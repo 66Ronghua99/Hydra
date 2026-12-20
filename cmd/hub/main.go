@@ -247,7 +247,7 @@ func runServe(args []string) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
-	mux.Handle("/", webui.Handler())
+	mux.Handle("/", webui.HandlerWithOptions(webui.Options{PublicURL: *publicURL}))
 
 	secCfg.Audit = st
 	secCfg.ClientIPFunc = authSvc.ClientIP

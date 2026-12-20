@@ -140,7 +140,7 @@ func TestHubTailscaleServeSecurityStackIntegration(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
-	mux.Handle("/", webui.Handler())
+	mux.Handle("/", webui.HandlerWithOptions(webui.Options{PublicURL: "https://hydra-box.tail1234.ts.net"}))
 
 	secured, err := security.Wrap(security.Config{
 		Addr:                  "127.0.0.1:8080",
@@ -186,8 +186,9 @@ func TestHubTailscaleServeSecurityStackIntegration(t *testing.T) {
 	if okRec.Code != http.StatusOK {
 		t.Fatalf("valid tailscale user SPA expected 200, got %d (%s)", okRec.Code, okRec.Body.String())
 	}
-	if okRec.Header().Get("Content-Security-Policy") != webui.ContentSecurityPolicy {
-		t.Fatalf("missing strict CSP on SPA response: %q", okRec.Header().Get("Content-Security-Policy"))
+	wantCSP := webui.BuildContentSecurityPolicy("https://hydra-box.tail1234.ts.net")
+	if okRec.Header().Get("Content-Security-Policy") != wantCSP {
+		t.Fatalf("missing strict CSP on SPA response:\n got: %q\nwant: %q", okRec.Header().Get("Content-Security-Policy"), wantCSP)
 	}
 
 	// 4. Tagged machine enroll (no Tailscale-User-Login, no Origin, no Cookie) reaches router (400 invalid body, not 403).
