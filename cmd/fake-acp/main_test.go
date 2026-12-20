@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -242,6 +243,64 @@ func TestFakeACPStreamErrorCancelAndPermission(t *testing.T) {
 	// 4. Path traversal must be rejected.
 	if err := safeWriteInsideDir(workDir, "../escape.txt", "bad"); err == nil {
 		t.Fatalf("expected path traversal rejection")
+	}
+}
+
+func TestFakeACPImmediateCancelHasNoRace(t *testing.T) {
+	inW, sc, _ := startTestServer(t, "")
+	workDir := t.TempDir()
+
+	sendRPC(t, inW, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": map[string]any{"cwd": workDir}})
+	var nr struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(readRPC(t, sc).Result, &nr)
+
+	// Send a quick turn followed immediately by a delayed turn + zero-sleep cancel,
+	// repeated back-to-back to cover both delayed goroutine scheduling and stale-turn defer cleanup.
+	for i := 0; i < 20; i++ {
+		quickID := 100 + i*2
+		slowID := quickID + 1
+
+		sendRPC(t, inW, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      quickID,
+			"method":  "session/prompt",
+			"params": map[string]any{
+				"sessionId": nr.SessionID,
+				"prompt":    []map[string]any{{"type": "text", "text": "[delay:0] quick turn"}},
+			},
+		})
+		for {
+			env := readRPC(t, sc)
+			if string(env.ID) == strconv.Itoa(quickID) {
+				break
+			}
+		}
+
+		sendRPC(t, inW, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      slowID,
+			"method":  "session/prompt",
+			"params": map[string]any{
+				"sessionId": nr.SessionID,
+				"prompt":    []map[string]any{{"type": "text", "text": "[delay:5000] slow turn"}},
+			},
+		})
+		sendRPC(t, inW, map[string]any{
+			"jsonrpc": "2.0",
+			"method":  "session/cancel",
+			"params":  map[string]any{"sessionId": nr.SessionID},
+		})
+		for {
+			env := readRPC(t, sc)
+			if string(env.ID) == strconv.Itoa(slowID) {
+				if !strings.Contains(string(env.Result), "cancelled") {
+					t.Fatalf("iteration %d: expected cancelled stopReason, got %s", i, string(env.Result))
+				}
+				break
+			}
+		}
 	}
 }
 

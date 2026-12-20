@@ -44,6 +44,7 @@ type sessionState struct {
 	CoworkerCLIPrefix string
 	CloseCh           chan struct{}
 	closeOnce         sync.Once
+	TurnSeq           uint64
 	CancelTurn        context.CancelFunc
 }
 
@@ -428,7 +429,22 @@ func (s *server) handleRequest(env rpcEnvelope) {
 		recvSummary := formatRecvAttachments(imageDescs, fileDescs)
 		st := s.getOrCreateSession(p.SessionID, "")
 		reqID := append(json.RawMessage(nil), env.ID...)
-		go s.handlePrompt(st, reqID, promptText, recvSummary, len(imageDescs)+len(fileDescs) > 0)
+		ctx, cancel := context.WithCancel(context.Background())
+		s.mu.Lock()
+		if st.CancelTurn != nil {
+			st.CancelTurn()
+		}
+		st.TurnSeq++
+		turnSeq := st.TurnSeq
+		st.CancelTurn = cancel
+		cwd := st.CWD
+		if m := reCWPrefix.FindStringSubmatch(promptText); len(m) == 2 {
+			st.CoworkerCLIPrefix = strings.TrimSpace(m[1])
+		}
+		cwPrefix := st.CoworkerCLIPrefix
+		closeCh := st.CloseCh
+		s.mu.Unlock()
+		go s.handlePrompt(ctx, cancel, st, turnSeq, cwd, cwPrefix, closeCh, reqID, promptText, recvSummary, len(imageDescs)+len(fileDescs) > 0)
 	default:
 		if len(env.ID) > 0 && string(env.ID) != "null" {
 			s.writeError(env.ID, -32601, "method not found: "+env.Method)
@@ -504,24 +520,13 @@ func formatRecvAttachments(imageDescs, fileDescs []string) string {
 	return imgPart + " " + filePart
 }
 
-func (s *server) handlePrompt(st *sessionState, reqID json.RawMessage, promptText, recvSummary string, hasAttachments bool) {
-	ctx, cancel := context.WithCancel(context.Background())
-	s.mu.Lock()
-	if st.CancelTurn != nil {
-		st.CancelTurn()
-	}
-	st.CancelTurn = cancel
-	cwd := st.CWD
-	if m := reCWPrefix.FindStringSubmatch(promptText); len(m) == 2 {
-		st.CoworkerCLIPrefix = strings.TrimSpace(m[1])
-	}
-	cwPrefix := st.CoworkerCLIPrefix
-	closeCh := st.CloseCh
-	s.mu.Unlock()
+func (s *server) handlePrompt(ctx context.Context, cancel context.CancelFunc, st *sessionState, turnSeq uint64, cwd, cwPrefix string, closeCh <-chan struct{}, reqID json.RawMessage, promptText, recvSummary string, hasAttachments bool) {
 	defer func() {
 		cancel()
 		s.mu.Lock()
-		st.CancelTurn = nil
+		if st.TurnSeq == turnSeq {
+			st.CancelTurn = nil
+		}
 		s.mu.Unlock()
 	}()
 
@@ -919,8 +924,11 @@ func safeWriteInsideDir(baseDir, relPath, content string) error {
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	if d <= 0 {
-		return ctx.Err() == nil
+		return true
 	}
 	t := time.NewTimer(d)
 	defer t.Stop()
