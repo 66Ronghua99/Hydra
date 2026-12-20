@@ -1,13 +1,15 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import type { SessionSummary } from "@hydra/protocol";
+import type { MachineInfo, SessionSummary } from "@hydra/protocol";
 import type { WorkbenchPaneState, WorkbenchTab } from "../workbench/types.js";
 import {
   WorkbenchAllTabsMenu,
   WorkbenchPaneTabBar,
+  WorkbenchTabTooltipCard,
   attachPopoverDismissListeners,
   attachTabStripObservers,
+  buildWorkbenchTabTooltipData,
   computeTabOverflowState,
   handleTabStripWheelEvent,
   scrollActiveTabIntoView,
@@ -367,6 +369,8 @@ describe("WorkbenchPaneTabBar & All Tabs overflow dropdown rendering and dismiss
     expect(html).not.toContain('aria-label="Scroll tabs left"');
     expect(html).not.toContain('aria-label="Scroll tabs right"');
     expect(html).not.toContain('aria-label="All open tabs"');
+    // Tabs must NOT carry native browser `title=` attributes that conflict with rich <Tooltip>
+    expect(html).not.toMatch(/role="tab"[^>]*title="/);
   });
 
   it("renders accessible left/right scroll buttons, edge fades, and All Tabs menu when overflowing", () => {
@@ -502,5 +506,191 @@ describe("WorkbenchPaneTabBar & All Tabs overflow dropdown rendering and dismiss
     cleanup();
     expect(fakeDoc.listeners.get("pointerdown")).toHaveLength(0);
     expect(fakeDoc.listeners.get("keydown")).toHaveLength(0);
+  });
+});
+
+describe("WorkbenchPaneTabBar rich tab hover tooltip builder & card", () => {
+  const machines: MachineInfo[] = [
+    {
+      machine_id: "m-online",
+      name: "mac-studio",
+      os: "darwin",
+      mode: "control",
+      online: true,
+      last_seen_at: 1796220000,
+    },
+    {
+      machine_id: "m-ro",
+      name: "prod-bastion",
+      os: "linux",
+      mode: "readonly",
+      online: true,
+      last_seen_at: 1796220000,
+    },
+    {
+      machine_id: "m-offline",
+      name: "gpu-worker",
+      os: "linux",
+      mode: "control",
+      online: false,
+      last_seen_at: 1796210000,
+    },
+  ];
+
+  it("builds complete tooltip data for all 7 WorkbenchTab kinds across Online, Read-Only, and Offline machines", () => {
+    const sessionTab: WorkbenchTab = {
+      id: "session:m-online:agy:s-1",
+      kind: "session",
+      machineId: "m-online",
+      agentType: "agy",
+      sessionId: "s-1",
+      projectId: "p-1",
+      projectName: "Hydra",
+      projectPath: "/Users/dev/codes/Hydra",
+      title: "Fallback Title",
+    };
+    const liveSession: SessionSummary = {
+      ...SAMPLE_SESSION,
+      machine_id: "m-online",
+      title: "Implement rich hover tooltips for all workbench tabs",
+    };
+    const sessionData = buildWorkbenchTabTooltipData(sessionTab, [liveSession], machines, "en");
+    expect(sessionData).toMatchObject({
+      kind: "session",
+      title: "Implement rich hover tooltips for all workbench tabs",
+      machineName: "mac-studio",
+      machineOs: "darwin",
+      machineStatus: "online",
+      machineStatusLabel: "Online",
+      agentType: "agy",
+      projectPath: "/Users/dev/codes/Hydra",
+      dragHint: "Drag to reorder or move between panes",
+    });
+
+    const projectTab: WorkbenchTab = {
+      id: "project:m-ro:p-2",
+      kind: "project",
+      machineId: "m-ro",
+      projectId: "p-2",
+      projectName: "infra-deploy",
+      projectPath: "/srv/infra-deploy",
+      title: "infra-deploy",
+    };
+    const projectData = buildWorkbenchTabTooltipData(projectTab, [], machines, "en");
+    expect(projectData).toMatchObject({
+      kind: "project",
+      title: "infra-deploy",
+      machineName: "prod-bastion",
+      machineStatus: "readonly",
+      machineStatusLabel: "Read-Only",
+      projectPath: "/srv/infra-deploy",
+    });
+
+    const fileTabWithRange: WorkbenchTab = {
+      id: "file:m-offline:/opt/ml:src/train.py",
+      kind: "file",
+      machineId: "m-offline",
+      projectPath: "/opt/ml",
+      projectName: "ml",
+      filePath: "src/train.py",
+      highlightStart: 42,
+      highlightEnd: 58,
+      title: "train.py",
+    };
+    const fileData = buildWorkbenchTabTooltipData(fileTabWithRange, [], machines, "en");
+    expect(fileData).toMatchObject({
+      kind: "file",
+      title: "train.py",
+      machineName: "gpu-worker",
+      machineStatus: "offline",
+      machineStatusLabel: "Offline",
+      filePath: "src/train.py:L42-L58",
+      projectPath: "/opt/ml",
+    });
+
+    const diffTab: WorkbenchTab = {
+      id: "diff:m-online:/Users/dev/codes/Hydra",
+      kind: "diff",
+      machineId: "m-online",
+      projectPath: "/Users/dev/codes/Hydra",
+      projectName: "Hydra",
+      title: "Diff: Hydra",
+    };
+    const diffData = buildWorkbenchTabTooltipData(diffTab, [], machines, "zh-CN");
+    expect(diffData).toMatchObject({
+      kind: "diff",
+      title: "变更：Hydra",
+      machineName: "mac-studio",
+      machineStatus: "online",
+      machineStatusLabel: "在线",
+      projectPath: "/Users/dev/codes/Hydra",
+      dragHint: "拖拽排序或跨分屏移动",
+    });
+
+    const inboxData = buildWorkbenchTabTooltipData(
+      { id: "inbox", kind: "inbox", title: "Inbox" },
+      [],
+      machines,
+      "en"
+    );
+    expect(inboxData).toMatchObject({
+      kind: "inbox",
+      title: "Inbox",
+      subtitle: "Human sessions needing attention",
+    });
+
+    const tasksData = buildWorkbenchTabTooltipData(
+      { id: "tasks", kind: "tasks", title: "Workflow" },
+      [],
+      machines,
+      "en"
+    );
+    expect(tasksData).toMatchObject({
+      kind: "tasks",
+      title: "Workflow",
+      subtitle: "Task-driven bot pipelines",
+    });
+
+    const coworkersData = buildWorkbenchTabTooltipData(
+      { id: "coworkers", kind: "coworkers", title: "Coworkers" },
+      [],
+      machines,
+      "zh-CN"
+    );
+    expect(coworkersData).toMatchObject({
+      kind: "coworkers",
+      title: "AI 同事",
+      subtitle: "自主 AI 同事与协作室",
+    });
+  });
+
+  it("renders WorkbenchTabTooltipCard with semantic theme tokens and full context metadata", () => {
+    const data = buildWorkbenchTabTooltipData(
+      {
+        id: "session:m-ro:codex:s-9",
+        kind: "session",
+        machineId: "m-ro",
+        agentType: "codex",
+        sessionId: "s-9",
+        projectId: "p-9",
+        projectName: "Hydra",
+        projectPath: "/srv/Hydra",
+        title: "Audit security boundaries",
+      },
+      [],
+      machines,
+      "en"
+    );
+    const html = renderToStaticMarkup(
+      React.createElement(WorkbenchTabTooltipCard, { data, locale: "en" })
+    );
+    expect(html).toContain('data-testid="workbench-tab-tooltip-card"');
+    expect(html).toContain("Audit security boundaries");
+    expect(html).toContain("prod-bastion");
+    expect(html).toContain("Read-Only");
+    expect(html).toContain("codex");
+    expect(html).toContain("/srv/Hydra");
+    expect(html).toContain("Drag to reorder or move between panes");
+    expect(html).not.toMatch(/\b(?:bg|text|border)-(?:slate|gray|zinc|neutral|stone)-\d{2,3}\b/);
   });
 });

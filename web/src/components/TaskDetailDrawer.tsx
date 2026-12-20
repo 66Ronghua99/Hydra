@@ -36,6 +36,7 @@ import {
   type WaitingReasonKind,
 } from "./tasks/tasksUtils.js";
 import { InteractionCard, type InteractionAnswerPayload } from "./InteractionCard.js";
+import { Tooltip } from "./Tooltip.js";
 import { DEFAULT_LOCALE, translate, useTranslation, type Locale } from "../i18n/index.js";
 
 export { statusBadgeClass, taskGroupStatusBadgeClass, waitingReasonBadgeClass };
@@ -448,36 +449,39 @@ export function TaskDetailDrawer({
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
             {latestSessionRun && (
+              <Tooltip content={t("tasks.detail.openBotSession")} side="bottom">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onOpenBotSession({
+                      machineId,
+                      agentType: latestSessionRun.agent_type,
+                      sessionId: latestSessionRun.session_id!,
+                      projectPath:
+                        latestSessionRun.worktree_path || detail?.task.project_root || "",
+                      title: `${detail?.task.assigned_bot_id || t("tasks.detail.botFallbackName")} · ${detail?.task.title || taskId}`,
+                      status: deriveBotSessionStatus(latestSessionRun.status, detail?.task.status),
+                    })
+                  }
+                  aria-label={t("tasks.detail.openBotSession")}
+                  className="h-7 inline-flex items-center gap-1 rounded-md border border-accent-line bg-accent-subtle hover:opacity-90 px-2 sm:px-2.5 text-xs font-medium text-accent-text transition"
+                >
+                  <ExternalLink className="h-3 w-3 shrink-0" />
+                  <span className="sm:hidden">{t("tasks.detail.sessionShort")}</span>
+                  <span className="hidden sm:inline">{t("tasks.detail.openBotSession")}</span>
+                </button>
+              </Tooltip>
+            )}
+            <Tooltip content={t("tasks.detail.closeAria")} side="bottom">
               <button
                 type="button"
-                onClick={() =>
-                  onOpenBotSession({
-                    machineId,
-                    agentType: latestSessionRun.agent_type,
-                    sessionId: latestSessionRun.session_id!,
-                    projectPath:
-                      latestSessionRun.worktree_path || detail?.task.project_root || "",
-                    title: `${detail?.task.assigned_bot_id || t("tasks.detail.botFallbackName")} · ${detail?.task.title || taskId}`,
-                    status: deriveBotSessionStatus(latestSessionRun.status, detail?.task.status),
-                  })
-                }
-                aria-label={t("tasks.detail.openBotSession")}
-                title={t("tasks.detail.openBotSession")}
-                className="h-7 inline-flex items-center gap-1 rounded-md border border-accent-line bg-accent-subtle hover:opacity-90 px-2 sm:px-2.5 text-xs font-medium text-accent-text transition"
+                onClick={onClose}
+                aria-label={t("tasks.detail.closeAria")}
+                className="h-7 w-7 inline-flex items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg"
               >
-                <ExternalLink className="h-3 w-3 shrink-0" />
-                <span className="sm:hidden">{t("tasks.detail.sessionShort")}</span>
-                <span className="hidden sm:inline">{t("tasks.detail.openBotSession")}</span>
+                <X className="h-4 w-4" />
               </button>
-            )}
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label={t("tasks.detail.closeAria")}
-              className="h-7 w-7 inline-flex items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg"
-            >
-              <X className="h-4 w-4" />
-            </button>
+            </Tooltip>
           </div>
         </div>
 
@@ -608,70 +612,86 @@ export function TaskDetailDrawer({
                         ) : (
                           <>
                             {ask.kind === "gate_exhausted" ? (
-                              <button
-                                type="button"
-                                disabled={busy}
-                                onClick={() =>
-                                  void sendSigned("resolve_task_ask", {
-                                    ask_id: ask.id,
-                                    decision: "retry",
-                                    note: noteByAsk[ask.id] ?? "",
-                                  })
-                                }
-                                className="h-7 rounded-md bg-success-solid hover:opacity-90 px-3 text-xs font-medium text-accent-fg disabled:opacity-50"
-                              >
-                                {t("tasks.detail.retryTask")}
-                              </button>
+                              <Tooltip content={t("tasks.detail.retryTitle")} side="top">
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() =>
+                                    void sendSigned("resolve_task_ask", {
+                                      ask_id: ask.id,
+                                      decision: "retry",
+                                      note: noteByAsk[ask.id] ?? "",
+                                    })
+                                  }
+                                  className="h-7 rounded-md bg-success-solid hover:opacity-90 px-3 text-xs font-medium text-accent-fg disabled:opacity-50"
+                                >
+                                  {t("tasks.detail.retryTask")}
+                                </button>
+                              </Tooltip>
                             ) : (
-                              <button
-                                type="button"
-                                disabled={busy}
-                                onClick={() =>
-                                  void sendSigned("resolve_task_ask", {
-                                    ask_id: ask.id,
-                                    decision: ask.kind === "human_finish" ? "acknowledge" : "approve",
-                                    note: noteByAsk[ask.id] ?? "",
-                                  })
+                              <Tooltip
+                                content={
+                                  ask.kind === "human_finish"
+                                    ? t("tasks.detail.acknowledgeTooltip")
+                                    : t("tasks.detail.approveTooltip")
                                 }
-                                className="h-7 rounded-md bg-success-solid hover:opacity-90 px-3 text-xs font-medium text-accent-fg disabled:opacity-50"
+                                side="top"
                               >
-                                {ask.kind === "human_finish"
-                                  ? t("tasks.detail.acknowledge")
-                                  : t("tasks.detail.approve")}
-                              </button>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() =>
+                                    void sendSigned("resolve_task_ask", {
+                                      ask_id: ask.id,
+                                      decision:
+                                        ask.kind === "human_finish" ? "acknowledge" : "approve",
+                                      note: noteByAsk[ask.id] ?? "",
+                                    })
+                                  }
+                                  className="h-7 rounded-md bg-success-solid hover:opacity-90 px-3 text-xs font-medium text-accent-fg disabled:opacity-50"
+                                >
+                                  {ask.kind === "human_finish"
+                                    ? t("tasks.detail.acknowledge")
+                                    : t("tasks.detail.approve")}
+                                </button>
+                              </Tooltip>
                             )}
                             {(ask.kind === "approval_complete" || ask.kind === "bot_question") && (
+                              <Tooltip content={t("tasks.detail.rejectTooltip")} side="top">
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() =>
+                                    void sendSigned("resolve_task_ask", {
+                                      ask_id: ask.id,
+                                      decision: "reject",
+                                      note: noteByAsk[ask.id] ?? "",
+                                    })
+                                  }
+                                  className="h-7 rounded-md border border-warning-line bg-surface hover:bg-hover px-3 text-xs font-medium text-warning disabled:opacity-50"
+                                >
+                                  {ask.kind === "approval_complete"
+                                    ? t("tasks.detail.rejectRetry")
+                                    : t("tasks.detail.reject")}
+                                </button>
+                              </Tooltip>
+                            )}
+                            <Tooltip content={t("tasks.detail.cancelTooltip")} side="top">
                               <button
                                 type="button"
                                 disabled={busy}
                                 onClick={() =>
                                   void sendSigned("resolve_task_ask", {
                                     ask_id: ask.id,
-                                    decision: "reject",
+                                    decision: "cancel",
                                     note: noteByAsk[ask.id] ?? "",
                                   })
                                 }
-                                className="h-7 rounded-md border border-warning-line bg-surface hover:bg-hover px-3 text-xs font-medium text-warning disabled:opacity-50"
+                                className="h-7 rounded-md border border-danger-line bg-danger-subtle hover:opacity-90 px-3 text-xs font-medium text-danger disabled:opacity-50"
                               >
-                                {ask.kind === "approval_complete"
-                                  ? t("tasks.detail.rejectRetry")
-                                  : t("tasks.detail.reject")}
+                                {t("tasks.detail.cancelTask")}
                               </button>
-                            )}
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() =>
-                                void sendSigned("resolve_task_ask", {
-                                  ask_id: ask.id,
-                                  decision: "cancel",
-                                  note: noteByAsk[ask.id] ?? "",
-                                })
-                              }
-                              className="h-7 rounded-md border border-danger-line bg-danger-subtle hover:opacity-90 px-3 text-xs font-medium text-danger disabled:opacity-50"
-                            >
-                              {t("tasks.detail.cancelTask")}
-                            </button>
+                            </Tooltip>
                           </>
                         )}
                       </div>
@@ -722,51 +742,55 @@ export function TaskDetailDrawer({
                       </span>
                     )}
                     {canResumeTask(detail.task.status, detail.task.type, detail.runs) && (
-                      <button
-                        type="button"
-                        disabled={busy}
-                        title={t("tasks.detail.resumeTitle")}
-                        onClick={() =>
-                          void sendSigned("resume_task", { task_id: detail.task.id })
-                        }
-                        className="h-6 inline-flex items-center gap-1 rounded border border-success-line bg-success-subtle hover:opacity-90 px-2 text-[11px] font-medium text-success disabled:opacity-50"
-                      >
-                        <Play className="h-3 w-3" />
-                        {t("tasks.detail.resume")}
-                      </button>
+                      <Tooltip content={t("tasks.detail.resumeTitle")} side="bottom">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            void sendSigned("resume_task", { task_id: detail.task.id })
+                          }
+                          className="h-6 inline-flex items-center gap-1 rounded border border-success-line bg-success-subtle hover:opacity-90 px-2 text-[11px] font-medium text-success disabled:opacity-50"
+                        >
+                          <Play className="h-3 w-3" />
+                          {t("tasks.detail.resume")}
+                        </button>
+                      </Tooltip>
                     )}
                     {detail.task.status !== "running" &&
                       detail.task.status !== "gate_checking" &&
                       detail.task.type !== "finish" && (
-                        <button
-                          type="button"
-                          disabled={busy}
-                          title={t("tasks.detail.retryTitle")}
-                          onClick={() =>
-                            void sendSigned("retry_task", { task_id: detail.task.id })
-                          }
-                          className="h-6 inline-flex items-center gap-1 rounded border border-line bg-surface hover:bg-hover px-2 text-[11px] text-fg-secondary disabled:opacity-50"
-                        >
-                          <RotateCcw className="h-3 w-3" />
-                          {t("common.retry")}
-                        </button>
+                        <Tooltip content={t("tasks.detail.retryTitle")} side="bottom">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              void sendSigned("retry_task", { task_id: detail.task.id })
+                            }
+                            className="h-6 inline-flex items-center gap-1 rounded border border-line bg-surface hover:bg-hover px-2 text-[11px] text-fg-secondary disabled:opacity-50"
+                          >
+                            <RotateCcw className="h-3 w-3" />
+                            {t("common.retry")}
+                          </button>
+                        </Tooltip>
                       )}
                     {detail.task.status !== "completed" &&
                       detail.task.status !== "cancelled" && (
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() =>
-                            void sendSigned("cancel_task", {
-                              task_id: detail.task.id,
-                              reason: "Cancelled by owner",
-                            })
-                          }
-                          className="h-6 inline-flex items-center gap-1 rounded border border-danger-line bg-danger-subtle hover:opacity-90 px-2 text-[11px] text-danger"
-                        >
-                          <XCircle className="h-3 w-3" />
-                          {t("common.cancel")}
-                        </button>
+                        <Tooltip content={t("tasks.detail.cancelTooltip")} side="bottom">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              void sendSigned("cancel_task", {
+                                task_id: detail.task.id,
+                                reason: "Cancelled by owner",
+                              })
+                            }
+                            className="h-6 inline-flex items-center gap-1 rounded border border-danger-line bg-danger-subtle hover:opacity-90 px-2 text-[11px] text-danger"
+                          >
+                            <XCircle className="h-3 w-3" />
+                            {t("common.cancel")}
+                          </button>
+                        </Tooltip>
                       )}
                   </div>
                 </div>

@@ -21,6 +21,7 @@ import {
 } from "../views/sorting.js";
 import { projectExpandKey, type FocusedProject, type MainSection } from "../views/workspaceState.js";
 import { AgentIcon, StatusDot } from "./AgentBadge.js";
+import { Tooltip } from "./Tooltip.js";
 import { useTranslation } from "../i18n/index.js";
 
 interface Props {
@@ -111,22 +112,31 @@ export function DesktopSidebar({
           {isFocused && (
             <span className="absolute left-0 top-1.5 bottom-1.5 w-0.5 rounded-r bg-accent" />
           )}
-          <button
-            type="button"
-            onClick={() => onToggleExpandProject(group.machineId, group.projectId)}
-            aria-label={
+          <Tooltip
+            content={
               isExpanded
                 ? t("nav.collapseProject", { name: group.projectName })
                 : t("nav.expandProject", { name: group.projectName })
             }
-            className="p-1.5 text-fg-muted hover:text-fg shrink-0"
+            side="right"
           >
-            {isExpanded ? (
-              <ChevronDown className="h-3.5 w-3.5" />
-            ) : (
-              <ChevronRight className="h-3.5 w-3.5" />
-            )}
-          </button>
+            <button
+              type="button"
+              onClick={() => onToggleExpandProject(group.machineId, group.projectId)}
+              aria-label={
+                isExpanded
+                  ? t("nav.collapseProject", { name: group.projectName })
+                  : t("nav.expandProject", { name: group.projectName })
+              }
+              className="p-1.5 text-fg-muted hover:text-fg shrink-0"
+            >
+              {isExpanded ? (
+                <ChevronDown className="h-3.5 w-3.5" />
+              ) : (
+                <ChevronRight className="h-3.5 w-3.5" />
+              )}
+            </button>
+          </Tooltip>
           <button
             type="button"
             onClick={() => onOpenProjectHistory(group.machineId, group.projectId)}
@@ -277,61 +287,64 @@ export function DesktopSidebar({
         aria-label={t("nav.collapsedSidebarAria")}
         className="flex flex-col items-center w-12 shrink-0 h-full border-r border-line-subtle bg-surface-subtle py-2.5 gap-2 select-none"
       >
-        <button
-          type="button"
-          onClick={onOpenInbox}
-          title={t("nav.inbox")}
-          aria-label={t("nav.inbox")}
-          className={`relative h-8 w-8 inline-flex items-center justify-center rounded-lg transition ${
-            inboxActive
-              ? "bg-active text-fg"
-              : "text-fg-muted hover:bg-hover hover:text-fg"
-          }`}
-        >
-          <InboxIcon className="h-4 w-4" />
-          {actionableCount > 0 && (
-            <span className="absolute -top-1 -right-1 min-w-[14px] h-3.5 rounded-full bg-success-solid px-1 text-[9px] font-bold text-fg dark:text-canvas flex items-center justify-center tabular-nums">
-              {actionableCount > 9 ? "9+" : actionableCount}
-            </span>
-          )}
-        </button>
-        <button
-          type="button"
-          onClick={onOpenTasks}
-          title={t("nav.workflow")}
-          aria-label={t("nav.workflow")}
-          className={`relative h-8 w-8 inline-flex items-center justify-center rounded-lg transition ${
-            tasksActive
-              ? "bg-active text-fg"
-              : "text-fg-muted hover:bg-hover hover:text-fg"
-          }`}
-        >
-          <Workflow className="h-4 w-4" />
-          {tasksNeedsYouCount > 0 && (
-            <span className="absolute -top-1 -right-1 min-w-[14px] h-3.5 rounded-full bg-warning-solid px-1 text-[9px] font-bold text-fg dark:text-canvas flex items-center justify-center tabular-nums">
-              {tasksNeedsYouCount > 9 ? "9+" : tasksNeedsYouCount}
-            </span>
-          )}
-        </button>
-        {onOpenCoworkers && (
+        <Tooltip content={t("nav.inbox")} side="right">
           <button
             type="button"
-            onClick={onOpenCoworkers}
-            title={t("nav.coworkers")}
-            aria-label={t("nav.coworkers")}
+            onClick={onOpenInbox}
+            aria-label={t("nav.inbox")}
             className={`relative h-8 w-8 inline-flex items-center justify-center rounded-lg transition ${
-              coworkersActive
+              inboxActive
                 ? "bg-active text-fg"
                 : "text-fg-muted hover:bg-hover hover:text-fg"
             }`}
           >
-            <Users className="h-4 w-4" />
-            {coworkersNeedsBossCount > 0 && (
-              <span className="absolute -top-1 -right-1 min-w-[14px] h-3.5 rounded-full bg-warning-solid px-1 text-[9px] font-bold text-fg dark:text-canvas flex items-center justify-center tabular-nums">
-                {coworkersNeedsBossCount > 9 ? "9+" : coworkersNeedsBossCount}
+            <InboxIcon className="h-4 w-4" />
+            {actionableCount > 0 && (
+              <span className="absolute -top-1 -right-1 min-w-[14px] h-3.5 rounded-full bg-success-solid px-1 text-[9px] font-bold text-fg dark:text-canvas flex items-center justify-center tabular-nums">
+                {actionableCount > 9 ? "9+" : actionableCount}
               </span>
             )}
           </button>
+        </Tooltip>
+        <Tooltip content={t("nav.workflow")} side="right">
+          <button
+            type="button"
+            onClick={onOpenTasks}
+            aria-label={t("nav.workflow")}
+            className={`relative h-8 w-8 inline-flex items-center justify-center rounded-lg transition ${
+              tasksActive
+                ? "bg-active text-fg"
+                : "text-fg-muted hover:bg-hover hover:text-fg"
+            }`}
+          >
+            <Workflow className="h-4 w-4" />
+            {tasksNeedsYouCount > 0 && (
+              <span className="absolute -top-1 -right-1 min-w-[14px] h-3.5 rounded-full bg-warning-solid px-1 text-[9px] font-bold text-fg dark:text-canvas flex items-center justify-center tabular-nums">
+                {tasksNeedsYouCount > 9 ? "9+" : tasksNeedsYouCount}
+              </span>
+            )}
+          </button>
+        </Tooltip>
+        {onOpenCoworkers && (
+          <Tooltip content={t("nav.coworkers")} side="right">
+            <button
+              type="button"
+              onClick={onOpenCoworkers}
+              aria-label={t("nav.coworkers")}
+              className={`relative h-8 w-8 inline-flex items-center justify-center rounded-lg transition ${
+                coworkersActive
+                  ? "bg-active text-fg"
+                  : "text-fg-muted hover:bg-hover hover:text-fg"
+              }`}
+            >
+              <Users className="h-4 w-4" />
+              {coworkersNeedsBossCount > 0 && (
+                <span className="absolute -top-1 -right-1 min-w-[14px] h-3.5 rounded-full bg-warning-solid px-1 text-[9px] font-bold text-fg dark:text-canvas flex items-center justify-center tabular-nums">
+                  {coworkersNeedsBossCount > 9 ? "9+" : coworkersNeedsBossCount}
+                </span>
+              )}
+            </button>
+          </Tooltip>
         )}
       </aside>
     );

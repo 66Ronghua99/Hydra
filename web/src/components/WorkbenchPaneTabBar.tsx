@@ -8,10 +8,12 @@ import {
   Columns2,
   PanelRightClose,
   PanelRightOpen,
+  Server,
   X,
 } from "lucide-react";
-import type { SessionSummary } from "@hydra/protocol";
+import type { MachineInfo, SessionSummary } from "@hydra/protocol";
 import type { PaneId, WorkbenchPaneState, WorkbenchTab } from "../workbench/types.js";
+import { Tooltip } from "./Tooltip.js";
 import { translate, useTranslation, type Locale, type MessageKey } from "../i18n/index.js";
 
 const PANE_LABEL_KEYS: Record<PaneId, MessageKey> = {
@@ -364,10 +366,237 @@ export function WorkbenchAllTabsMenu({
   );
 }
 
+export type MachineTooltipStatus = "online" | "offline" | "readonly";
+
+export interface WorkbenchTabTooltipData {
+  kind: WorkbenchTab["kind"];
+  title: string;
+  subtitle?: string;
+  machineName?: string;
+  machineOs?: string;
+  machineStatus?: MachineTooltipStatus;
+  machineStatusLabel?: string;
+  agentType?: string;
+  projectName?: string;
+  projectPath?: string;
+  filePath?: string;
+  dragHint: string;
+}
+
+export function buildWorkbenchTabTooltipData(
+  tab: WorkbenchTab,
+  sessions: ReadonlyArray<SessionSummary>,
+  machines: ReadonlyArray<MachineInfo> = [],
+  locale: Locale = "en"
+): WorkbenchTabTooltipData {
+  const title = resolveTabDisplayTitle(tab, sessions as SessionSummary[], locale);
+  const dragHint = translate(locale, "workbench.tooltip.dragHint");
+
+  if (tab.kind === "inbox") {
+    return {
+      kind: tab.kind,
+      title,
+      subtitle: translate(locale, "workbench.tooltip.inboxDesc"),
+      dragHint,
+    };
+  }
+  if (tab.kind === "tasks") {
+    return {
+      kind: tab.kind,
+      title,
+      subtitle: translate(locale, "workbench.tooltip.tasksDesc"),
+      dragHint,
+    };
+  }
+  if (tab.kind === "coworkers") {
+    return {
+      kind: tab.kind,
+      title,
+      subtitle: translate(locale, "workbench.tooltip.coworkersDesc"),
+      dragHint,
+    };
+  }
+
+  const machine = machines.find((m) => m.machine_id === tab.machineId);
+  const machineName =
+    machine?.name || tab.machineId || translate(locale, "workbench.tooltip.unknownMachine");
+  let machineStatus: MachineTooltipStatus = "offline";
+  let machineStatusLabel = translate(locale, "workbench.tooltip.statusOffline");
+  if (machine?.online) {
+    if (machine.mode === "readonly") {
+      machineStatus = "readonly";
+      machineStatusLabel = translate(locale, "workbench.tooltip.statusReadOnly");
+    } else {
+      machineStatus = "online";
+      machineStatusLabel = translate(locale, "workbench.tooltip.statusOnline");
+    }
+  }
+
+  const baseMachine = {
+    machineName,
+    machineOs: machine?.os || undefined,
+    machineStatus,
+    machineStatusLabel,
+  };
+
+  if (tab.kind === "session") {
+    return {
+      kind: tab.kind,
+      title,
+      ...baseMachine,
+      agentType: tab.agentType,
+      projectName: tab.projectName || undefined,
+      projectPath: tab.projectPath || undefined,
+      dragHint,
+    };
+  }
+
+  if (tab.kind === "project") {
+    return {
+      kind: tab.kind,
+      title,
+      ...baseMachine,
+      projectName: tab.projectName || undefined,
+      projectPath: tab.projectPath || undefined,
+      dragHint,
+    };
+  }
+
+  if (tab.kind === "file") {
+    let formattedFilePath = tab.filePath;
+    if (tab.highlightStart !== undefined) {
+      formattedFilePath =
+        tab.highlightEnd !== undefined && tab.highlightEnd !== tab.highlightStart
+          ? `${tab.filePath}:L${tab.highlightStart}-L${tab.highlightEnd}`
+          : `${tab.filePath}:L${tab.highlightStart}`;
+    }
+    return {
+      kind: tab.kind,
+      title,
+      ...baseMachine,
+      projectName: tab.projectName || undefined,
+      projectPath: tab.projectPath || undefined,
+      filePath: formattedFilePath,
+      dragHint,
+    };
+  }
+
+  return {
+    kind: tab.kind,
+    title,
+    ...baseMachine,
+    projectName: tab.projectName || undefined,
+    projectPath: tab.projectPath || undefined,
+    dragHint,
+  };
+}
+
+export function WorkbenchTabTooltipCard({
+  data,
+  locale,
+}: {
+  data: WorkbenchTabTooltipData;
+  locale: Locale;
+}) {
+  const statusBadgeClass =
+    data.machineStatus === "online"
+      ? "border-success-line bg-success-subtle text-success"
+      : data.machineStatus === "readonly"
+        ? "border-warning-line bg-warning-subtle text-warning"
+        : "border-line bg-surface text-fg-muted";
+
+  const statusDotClass =
+    data.machineStatus === "online"
+      ? "bg-success-solid"
+      : data.machineStatus === "readonly"
+        ? "bg-warning-solid"
+        : "bg-fg-faint";
+
+  return (
+    <div
+      data-testid="workbench-tab-tooltip-card"
+      className="min-w-[200px] max-w-[320px] space-y-1.5 text-left"
+    >
+      <div className="font-semibold text-xs text-fg break-words leading-snug">
+        {data.title}
+      </div>
+
+      {data.subtitle && (
+        <div className="text-[11px] text-fg-secondary leading-snug">{data.subtitle}</div>
+      )}
+
+      {(data.machineName || data.agentType || data.filePath || data.projectPath) && (
+        <div className="space-y-1 pt-1 border-t border-line-subtle text-[11px]">
+          {data.machineName && (
+            <div className="flex items-center justify-between gap-2 min-w-0">
+              <span className="inline-flex items-center gap-1 text-fg-muted shrink-0">
+                <Server className="h-3 w-3 shrink-0" />
+                <span>{translate(locale, "workbench.tooltip.machine")}</span>
+              </span>
+              <span className="inline-flex items-center gap-1.5 min-w-0">
+                <span className="font-medium text-fg truncate">
+                  {data.machineName}
+                  {data.machineOs ? ` · ${data.machineOs}` : ""}
+                </span>
+                {data.machineStatusLabel && (
+                  <span
+                    className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.25 text-[10px] font-medium shrink-0 ${statusBadgeClass}`}
+                  >
+                    <span className={`h-1.5 w-1.5 rounded-full ${statusDotClass}`} />
+                    <span>{data.machineStatusLabel}</span>
+                  </span>
+                )}
+              </span>
+            </div>
+          )}
+
+          {data.agentType && (
+            <div className="flex items-center justify-between gap-2 min-w-0">
+              <span className="text-fg-muted shrink-0">
+                {translate(locale, "workbench.tooltip.agent")}
+              </span>
+              <span className="rounded border border-line bg-surface px-1.5 py-0.25 font-mono text-[10.5px] text-fg-secondary truncate">
+                {data.agentType}
+              </span>
+            </div>
+          )}
+
+          {data.filePath && (
+            <div className="flex items-start justify-between gap-2 min-w-0">
+              <span className="text-fg-muted shrink-0">
+                {translate(locale, "workbench.tooltip.file")}
+              </span>
+              <span className="font-mono text-[10.5px] text-fg-secondary break-all text-right">
+                {data.filePath}
+              </span>
+            </div>
+          )}
+
+          {data.projectPath && (
+            <div className="flex items-start justify-between gap-2 min-w-0">
+              <span className="text-fg-muted shrink-0">
+                {translate(locale, "workbench.tooltip.project")}
+              </span>
+              <span className="font-mono text-[10.5px] text-fg-secondary break-all text-right">
+                {data.projectPath}
+              </span>
+            </div>
+          )}
+        </div>
+      )}
+
+      <div className="pt-1 border-t border-line-subtle text-[10px] text-fg-muted">
+        {data.dragHint}
+      </div>
+    </div>
+  );
+}
+
 export interface WorkbenchPaneTabBarProps {
   pane: WorkbenchPaneState;
   currentTab: WorkbenchTab | null;
   sessions: SessionSummary[];
+  machines?: MachineInfo[];
   isSplit: boolean;
   isFocused: boolean;
   isRightmostPane: boolean;
@@ -398,6 +627,7 @@ export function WorkbenchPaneTabBar({
   pane,
   currentTab,
   sessions,
+  machines = [],
   isSplit,
   isFocused,
   isRightmostPane,
@@ -580,20 +810,21 @@ export function WorkbenchPaneTabBar({
       }`}
     >
       {overflow.hasOverflow && (
-        <button
-          type="button"
-          onClick={() => handleScrollBy("left")}
-          disabled={!overflow.canScrollLeft}
-          title={t("workbench.scrollTabsLeft")}
-          aria-label={t("workbench.scrollTabsLeft")}
-          className={`h-full w-6 shrink-0 inline-flex items-center justify-center border-r border-line-subtle transition ${
-            overflow.canScrollLeft
-              ? "text-fg-muted hover:bg-hover hover:text-fg"
-              : "text-fg-faint opacity-40 cursor-default"
-          }`}
-        >
-          <ChevronLeft className="h-3.5 w-3.5" />
-        </button>
+        <Tooltip content={t("workbench.scrollTabsLeft")} side="bottom">
+          <button
+            type="button"
+            onClick={() => handleScrollBy("left")}
+            disabled={!overflow.canScrollLeft}
+            aria-label={t("workbench.scrollTabsLeft")}
+            className={`h-full w-6 shrink-0 inline-flex items-center justify-center border-r border-line-subtle transition ${
+              overflow.canScrollLeft
+                ? "text-fg-muted hover:bg-hover hover:text-fg"
+                : "text-fg-faint opacity-40 cursor-default"
+            }`}
+          >
+            <ChevronLeft className="h-3.5 w-3.5" />
+          </button>
+        </Tooltip>
       )}
 
       <div className="relative flex-1 min-w-0 h-full overflow-hidden">
@@ -618,107 +849,116 @@ export function WorkbenchPaneTabBar({
               dropIndicator.index === pane.tabs.length;
 
             const displayTitle = resolveTabDisplayTitle(tab, sessions, locale);
+            const tabTooltipData = buildWorkbenchTabTooltipData(tab, sessions, machines, locale);
 
             return (
-              <div
+              <Tooltip
                 key={tab.id}
-                ref={(node) => {
-                  if (node) {
-                    tabElementsRef.current.set(tab.id, node);
-                  } else {
-                    tabElementsRef.current.delete(tab.id);
-                  }
-                }}
-                role="tab"
-                aria-selected={isActiveTab}
-                data-tab-id={tab.id}
-                draggable
-                onDragStart={(ev) => {
-                  setAllTabsOpen(false);
-                  ev.dataTransfer.effectAllowed = "move";
-                  ev.dataTransfer.setData(
-                    TAB_DRAG_MIME,
-                    JSON.stringify({ paneId: pane.id, tabId: tab.id })
-                  );
-                  onStartTabDrag(pane.id, tab.id);
-                }}
-                onDragOver={(ev) => {
-                  if (!isTabDragEvent(ev)) return;
-                  ev.preventDefault();
-                  ev.stopPropagation();
-                  ev.dataTransfer.dropEffect = "move";
-                  const rect = ev.currentTarget.getBoundingClientRect();
-                  const insertIdx =
-                    ev.clientX < rect.left + rect.width / 2 ? tabIdx : tabIdx + 1;
-                  onUpdateDropIndicator({ paneId: pane.id, index: insertIdx });
-                }}
-                onDrop={(ev) => {
-                  if (!isTabDragEvent(ev) || !dragTab) return;
-                  ev.preventDefault();
-                  ev.stopPropagation();
-                  const rect = ev.currentTarget.getBoundingClientRect();
-                  const insertIdx =
-                    ev.clientX < rect.left + rect.width / 2 ? tabIdx : tabIdx + 1;
-                  onDropTab({
-                    fromPaneId: dragTab.paneId,
-                    tabId: dragTab.tabId,
-                    toPaneId: pane.id,
-                    toIndex: insertIdx,
-                  });
-                  onEndTabDrag();
-                }}
-                onDragEnd={() => {
-                  onEndTabDrag();
-                }}
-                onClick={() => onSelectTab(pane.id, tab.id)}
-                title={t("workbench.dragTabTitle", { title: displayTitle })}
-                className={`group relative h-full min-w-[88px] max-w-[200px] shrink-0 flex items-center gap-1.5 px-2.5 border-r border-line-subtle cursor-grab active:cursor-grabbing transition text-[11.5px] ${
-                  isBeingDragged ? "opacity-45" : ""
-                } ${
-                  isActiveTab
-                    ? `bg-elevated ${
-                        isFocused
-                          ? "text-fg border-t-2 border-t-accent"
-                          : "text-fg-secondary border-t-2 border-t-line-strong"
-                      }`
-                    : `${
-                        isFocused
-                          ? "text-fg-muted hover:text-fg-secondary"
-                          : "text-fg-faint hover:text-fg-muted"
-                      } hover:bg-hover border-t-2 border-t-transparent`
-                }`}
+                content={<WorkbenchTabTooltipCard data={tabTooltipData} locale={locale} />}
+                side="bottom"
+                maxWidthClass="max-w-sm"
+                disabled={Boolean(dragTab)}
               >
-                {showDropBefore && (
-                  <span
-                    aria-hidden="true"
-                    className="pointer-events-none absolute left-0 top-0.5 bottom-0.5 w-0.5 rounded-full bg-accent shadow-[0_0_6px_var(--accent-border)]"
-                  />
-                )}
-                {showDropAfter && (
-                  <span
-                    aria-hidden="true"
-                    className="pointer-events-none absolute right-0 top-0.5 bottom-0.5 w-0.5 rounded-full bg-accent shadow-[0_0_6px_var(--accent-border)]"
-                  />
-                )}
-                {renderTabIcon(tab)}
-                <span className="truncate font-medium flex-1">{displayTitle}</span>
-                <button
-                  type="button"
-                  draggable={false}
-                  aria-label={t("workbench.closeTab", { title: displayTitle })}
-                  onMouseDown={(ev) => ev.preventDefault()}
-                  onDragStart={(ev) => ev.preventDefault()}
-                  onClick={(ev) => {
-                    ev.stopPropagation();
-                    onCloseTab(pane.id, tab.id);
+                <div
+                  ref={(node) => {
+                    if (node) {
+                      tabElementsRef.current.set(tab.id, node);
+                    } else {
+                      tabElementsRef.current.delete(tab.id);
+                    }
                   }}
-                  className={`h-4 w-4 inline-flex items-center justify-center rounded hover:bg-active text-fg-muted hover:text-fg transition shrink-0 ${
-                    isActiveTab ? "opacity-80" : "opacity-0 group-hover:opacity-100"
+                  role="tab"
+                  aria-selected={isActiveTab}
+                  data-tab-id={tab.id}
+                  draggable
+                  onDragStart={(ev) => {
+                    setAllTabsOpen(false);
+                    ev.dataTransfer.effectAllowed = "move";
+                    ev.dataTransfer.setData(
+                      TAB_DRAG_MIME,
+                      JSON.stringify({ paneId: pane.id, tabId: tab.id })
+                    );
+                    onStartTabDrag(pane.id, tab.id);
+                  }}
+                  onDragOver={(ev) => {
+                    if (!isTabDragEvent(ev)) return;
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    ev.dataTransfer.dropEffect = "move";
+                    const rect = ev.currentTarget.getBoundingClientRect();
+                    const insertIdx =
+                      ev.clientX < rect.left + rect.width / 2 ? tabIdx : tabIdx + 1;
+                    onUpdateDropIndicator({ paneId: pane.id, index: insertIdx });
+                  }}
+                  onDrop={(ev) => {
+                    if (!isTabDragEvent(ev) || !dragTab) return;
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    const rect = ev.currentTarget.getBoundingClientRect();
+                    const insertIdx =
+                      ev.clientX < rect.left + rect.width / 2 ? tabIdx : tabIdx + 1;
+                    onDropTab({
+                      fromPaneId: dragTab.paneId,
+                      tabId: dragTab.tabId,
+                      toPaneId: pane.id,
+                      toIndex: insertIdx,
+                    });
+                    onEndTabDrag();
+                  }}
+                  onDragEnd={() => {
+                    onEndTabDrag();
+                  }}
+                  onClick={() => onSelectTab(pane.id, tab.id)}
+                  className={`group relative h-full min-w-[88px] max-w-[200px] shrink-0 flex items-center gap-1.5 px-2.5 border-r border-line-subtle cursor-grab active:cursor-grabbing transition text-[11.5px] ${
+                    isBeingDragged ? "opacity-45" : ""
+                  } ${
+                    isActiveTab
+                      ? `bg-elevated ${
+                          isFocused
+                            ? "text-fg border-t-2 border-t-accent"
+                            : "text-fg-secondary border-t-2 border-t-line-strong"
+                        }`
+                      : `${
+                          isFocused
+                            ? "text-fg-muted hover:text-fg-secondary"
+                            : "text-fg-faint hover:text-fg-muted"
+                        } hover:bg-hover border-t-2 border-t-transparent`
                   }`}
                 >
-                  <X className="h-3 w-3 pointer-events-none" />
-                </button>
-              </div>
+                  {showDropBefore && (
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute left-0 top-0.5 bottom-0.5 w-0.5 rounded-full bg-accent shadow-[0_0_6px_var(--accent-border)]"
+                    />
+                  )}
+                  {showDropAfter && (
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute right-0 top-0.5 bottom-0.5 w-0.5 rounded-full bg-accent shadow-[0_0_6px_var(--accent-border)]"
+                    />
+                  )}
+                  {renderTabIcon(tab)}
+                  <span className="truncate font-medium flex-1">{displayTitle}</span>
+                  <Tooltip content={t("workbench.closeTab", { title: displayTitle })} side="bottom">
+                    <button
+                      type="button"
+                      draggable={false}
+                      aria-label={t("workbench.closeTab", { title: displayTitle })}
+                      onMouseDown={(ev) => ev.preventDefault()}
+                      onDragStart={(ev) => ev.preventDefault()}
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        onCloseTab(pane.id, tab.id);
+                      }}
+                      className={`h-4 w-4 inline-flex items-center justify-center rounded hover:bg-active text-fg-muted hover:text-fg transition shrink-0 ${
+                        isActiveTab ? "opacity-80" : "opacity-0 group-hover:opacity-100"
+                      }`}
+                    >
+                      <X className="h-3 w-3 pointer-events-none" />
+                    </button>
+                  </Tooltip>
+                </div>
+              </Tooltip>
             );
           })}
         </div>
@@ -741,39 +981,45 @@ export function WorkbenchPaneTabBar({
 
       {overflow.hasOverflow && (
         <div className="h-full flex items-center shrink-0 border-l border-line-subtle">
-          <button
-            type="button"
-            onClick={() => handleScrollBy("right")}
-            disabled={!overflow.canScrollRight}
-            title={t("workbench.scrollTabsRight")}
-            aria-label={t("workbench.scrollTabsRight")}
-            className={`h-full w-6 shrink-0 inline-flex items-center justify-center border-r border-line-subtle transition ${
-              overflow.canScrollRight
-                ? "text-fg-muted hover:bg-hover hover:text-fg"
-                : "text-fg-faint opacity-40 cursor-default"
-            }`}
-          >
-            <ChevronRight className="h-3.5 w-3.5" />
-          </button>
-
-          <div ref={menuContainerRef} className="relative h-full flex items-center px-1">
+          <Tooltip content={t("workbench.scrollTabsRight")} side="bottom">
             <button
-              ref={menuTriggerRef}
               type="button"
-              onClick={() => setAllTabsOpen((v) => !v)}
-              aria-haspopup="menu"
-              aria-expanded={allTabsOpen}
-              aria-label={t("workbench.allOpenTabs")}
-              title={t("workbench.allOpenTabsCount", { count: pane.tabs.length })}
-              className={`h-6 px-1.5 inline-flex items-center gap-0.5 rounded text-[11px] transition ${
-                allTabsOpen
-                  ? "bg-active text-fg"
-                  : "text-fg-muted hover:bg-hover hover:text-fg"
+              onClick={() => handleScrollBy("right")}
+              disabled={!overflow.canScrollRight}
+              aria-label={t("workbench.scrollTabsRight")}
+              className={`h-full w-6 shrink-0 inline-flex items-center justify-center border-r border-line-subtle transition ${
+                overflow.canScrollRight
+                  ? "text-fg-muted hover:bg-hover hover:text-fg"
+                  : "text-fg-faint opacity-40 cursor-default"
               }`}
             >
-              <span className="tabular-nums font-medium">{pane.tabs.length}</span>
-              <ChevronDown className="h-3 w-3" />
+              <ChevronRight className="h-3.5 w-3.5" />
             </button>
+          </Tooltip>
+
+          <div ref={menuContainerRef} className="relative h-full flex items-center px-1">
+            <Tooltip
+              content={t("workbench.allOpenTabsCount", { count: pane.tabs.length })}
+              side="bottom"
+              disabled={allTabsOpen}
+            >
+              <button
+                ref={menuTriggerRef}
+                type="button"
+                onClick={() => setAllTabsOpen((v) => !v)}
+                aria-haspopup="menu"
+                aria-expanded={allTabsOpen}
+                aria-label={t("workbench.allOpenTabs")}
+                className={`h-6 px-1.5 inline-flex items-center gap-0.5 rounded text-[11px] transition ${
+                  allTabsOpen
+                    ? "bg-active text-fg"
+                    : "text-fg-muted hover:bg-hover hover:text-fg"
+                }`}
+              >
+                <span className="tabular-nums font-medium">{pane.tabs.length}</span>
+                <ChevronDown className="h-3 w-3" />
+              </button>
+            </Tooltip>
 
             {allTabsOpen && (
               <WorkbenchAllTabsMenu
@@ -794,75 +1040,86 @@ export function WorkbenchPaneTabBar({
       {/* Pane actions: Split Right (also accepts tab drop to split!), Move Tab, Right File Tree Toggle */}
       <div className="flex items-center gap-0.5 px-1.5 shrink-0 border-l border-line-subtle">
         {currentTab && (
-          <button
-            type="button"
-            onClick={() => onSplitRight(pane.id)}
-            onDragOver={(ev) => {
-              if (!isTabDragEvent(ev) || isSplit || pane.tabs.length <= 1) return;
-              ev.preventDefault();
-              ev.stopPropagation();
-              ev.dataTransfer.dropEffect = "move";
-              onUpdateDropIndicator({ paneId: "secondary", index: 0, edge: "split-right" });
-            }}
-            onDragLeave={(ev) => {
-              if (!dragTab) return;
-              if (!ev.currentTarget.contains(ev.relatedTarget as Node | null)) {
-                onUpdateDropIndicator(null);
-              }
-            }}
-            onDrop={(ev) => {
-              if (!isTabDragEvent(ev) || !dragTab || isSplit || pane.tabs.length <= 1) return;
-              ev.preventDefault();
-              ev.stopPropagation();
-              onDropTab({
-                fromPaneId: dragTab.paneId,
-                tabId: dragTab.tabId,
-                toPaneId: "secondary",
-              });
-              onEndTabDrag();
-            }}
-            title={t("workbench.splitPaneRightTitle")}
-            aria-label={t("workbench.splitPaneRight")}
-            className={`h-6 w-6 inline-flex items-center justify-center rounded transition ${
-              dropIndicator?.edge === "split-right"
-                ? "bg-accent-subtle text-accent-text"
-                : "text-fg-muted hover:bg-hover hover:text-fg"
-            }`}
+          <Tooltip
+            content={t("workbench.splitPaneRightDesc")}
+            shortcut="⌘\"
+            side="bottom"
           >
-            <Columns2 className="h-3.5 w-3.5" />
-          </button>
+            <button
+              type="button"
+              onClick={() => onSplitRight(pane.id)}
+              onDragOver={(ev) => {
+                if (!isTabDragEvent(ev) || isSplit || pane.tabs.length <= 1) return;
+                ev.preventDefault();
+                ev.stopPropagation();
+                ev.dataTransfer.dropEffect = "move";
+                onUpdateDropIndicator({ paneId: "secondary", index: 0, edge: "split-right" });
+              }}
+              onDragLeave={(ev) => {
+                if (!dragTab) return;
+                if (!ev.currentTarget.contains(ev.relatedTarget as Node | null)) {
+                  onUpdateDropIndicator(null);
+                }
+              }}
+              onDrop={(ev) => {
+                if (!isTabDragEvent(ev) || !dragTab || isSplit || pane.tabs.length <= 1) return;
+                ev.preventDefault();
+                ev.stopPropagation();
+                onDropTab({
+                  fromPaneId: dragTab.paneId,
+                  tabId: dragTab.tabId,
+                  toPaneId: "secondary",
+                });
+                onEndTabDrag();
+              }}
+              aria-label={t("workbench.splitPaneRight")}
+              className={`h-6 w-6 inline-flex items-center justify-center rounded transition ${
+                dropIndicator?.edge === "split-right"
+                  ? "bg-accent-subtle text-accent-text"
+                  : "text-fg-muted hover:bg-hover hover:text-fg"
+              }`}
+            >
+              <Columns2 className="h-3.5 w-3.5" />
+            </button>
+          </Tooltip>
         )}
         {isSplit && currentTab && (
-          <button
-            type="button"
-            onClick={() => onMoveTabToOtherPane(pane.id, currentTab.id)}
-            title={t("workbench.moveTabOtherPane")}
-            aria-label={t("workbench.moveTabOtherPane")}
-            className="h-6 w-6 inline-flex items-center justify-center rounded text-fg-muted hover:bg-hover hover:text-fg transition"
-          >
-            <ArrowLeftRight className="h-3.5 w-3.5" />
-          </button>
+          <Tooltip content={t("workbench.moveTabOtherPane")} side="bottom">
+            <button
+              type="button"
+              onClick={() => onMoveTabToOtherPane(pane.id, currentTab.id)}
+              aria-label={t("workbench.moveTabOtherPane")}
+              className="h-6 w-6 inline-flex items-center justify-center rounded text-fg-muted hover:bg-hover hover:text-fg transition"
+            >
+              <ArrowLeftRight className="h-3.5 w-3.5" />
+            </button>
+          </Tooltip>
         )}
         {isRightmostPane && (
-          <button
-            type="button"
-            onClick={onToggleRightSidebar}
-            title={t("workbench.toggleFileTreeTitle")}
-            aria-label={t("workbench.toggleFileTree")}
-            aria-pressed={rightSidebarOpen}
-            className={`h-6 px-1.5 inline-flex items-center gap-1 rounded text-[11px] transition ${
-              rightSidebarOpen
-                ? "bg-active text-fg"
-                : "text-fg-muted hover:bg-hover hover:text-fg"
-            }`}
+          <Tooltip
+            content={t("workbench.toggleFileTree")}
+            shortcut="⌘⇧E"
+            side="bottom"
           >
-            {rightSidebarOpen ? (
-              <PanelRightClose className="h-3.5 w-3.5" />
-            ) : (
-              <PanelRightOpen className="h-3.5 w-3.5" />
-            )}
-            <span className="hidden lg:inline">{t("nav.files")}</span>
-          </button>
+            <button
+              type="button"
+              onClick={onToggleRightSidebar}
+              aria-label={t("workbench.toggleFileTree")}
+              aria-pressed={rightSidebarOpen}
+              className={`h-6 px-1.5 inline-flex items-center gap-1 rounded text-[11px] transition ${
+                rightSidebarOpen
+                  ? "bg-active text-fg"
+                  : "text-fg-muted hover:bg-hover hover:text-fg"
+              }`}
+            >
+              {rightSidebarOpen ? (
+                <PanelRightClose className="h-3.5 w-3.5" />
+              ) : (
+                <PanelRightOpen className="h-3.5 w-3.5" />
+              )}
+              <span className="hidden lg:inline">{t("nav.files")}</span>
+            </button>
+          </Tooltip>
         )}
       </div>
     </div>
