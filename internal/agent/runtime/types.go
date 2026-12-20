@@ -178,20 +178,29 @@ func TurnOutcomeFromError(turnID string, err error) protocol.TurnOutcome {
 	}
 }
 
+// ContextTelemetry carries optional driver-level context window signals
+// (e.g. Codex contextCompaction or token usage updates).
+type ContextTelemetry struct {
+	Compacted     bool
+	InputTokens   int
+	ContextWindow int
+}
+
 // DriverCallbacks receives asynchronous real-time events from a Driver.
 // All callbacks must be safe for concurrent invocation by drivers.
 type DriverCallbacks struct {
-	OnConfigChanged        func(key SessionKey, cfg protocol.SessionConfigState)
-	OnCommandsChanged      func(key SessionKey, commands []protocol.SlashCommand)
-	OnActivity             func(key SessionKey, act protocol.LiveActivity)
-	OnTurnStarted          func(key SessionKey, turnID string)
-	OnContentDelta         func(key SessionKey, turnID, segmentID, deltaMarkdown string)
-	OnSegmentBoundary      func(key SessionKey, turnID, segmentID, reason string)
-	OnInteractionRequested func(key SessionKey, item protocol.PendingInteraction)
-	OnInteractionResolved  func(key SessionKey, interactionID string)
-	OnTurnFinished         func(key SessionKey, outcome protocol.TurnOutcome)
-	OnReplayDegraded       func(key SessionKey, droppedFrames uint64, reason string)
-	OnProcessExited        func(agentType string, sessionIDs []string, err error)
+	OnConfigChanged          func(key SessionKey, cfg protocol.SessionConfigState)
+	OnCommandsChanged        func(key SessionKey, commands []protocol.SlashCommand)
+	OnActivity               func(key SessionKey, act protocol.LiveActivity)
+	OnTurnStarted            func(key SessionKey, turnID string)
+	OnContentDelta           func(key SessionKey, turnID, segmentID, deltaMarkdown string)
+	OnSegmentBoundary        func(key SessionKey, turnID, segmentID, reason string)
+	OnInteractionRequested   func(key SessionKey, item protocol.PendingInteraction)
+	OnInteractionResolved    func(key SessionKey, interactionID string)
+	OnTurnFinished           func(key SessionKey, outcome protocol.TurnOutcome)
+	OnContextTelemetry       func(key SessionKey, ev ContextTelemetry)
+	OnReplayDegraded         func(key SessionKey, droppedFrames uint64, reason string)
+	OnProcessExited          func(agentType string, sessionIDs []string, err error)
 	OnAutoApproved           func(key SessionKey, title, optionID string)
 	OnPermissionDecision     func(key SessionKey, dec PermissionDecision)
 	CheckAdapterStillRunning func(key SessionKey) bool

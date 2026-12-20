@@ -26,7 +26,10 @@ import {
   getWorkroomPrimaryWorkspace,
 } from "./coworkersState.js";
 import {
+  contextHealthBadgeClass,
   dispatchSignedCoworkerAction,
+  formatContextHealthLabel,
+  formatContextHealthTooltip,
   formatRelativeTime,
   workroomMemberStatusDotClass,
 } from "./coworkerUtils.js";
@@ -211,6 +214,18 @@ export function WorkroomMemberView({
               >
                 <Star className="h-2.5 w-2.5 fill-current" />
                 <span className="hidden sm:inline">{t("rightRail.leadBadge")}</span>
+              </span>
+            )}
+
+            {inspectedMember.session_id && inspectedMember.context_health && (
+              <span
+                data-testid={`member-view-context-health-${inspectedMember.coworker_id}`}
+                title={formatContextHealthTooltip(inspectedMember.context_health, locale)}
+                className={`hidden md:inline-flex items-center shrink-0 whitespace-nowrap rounded border px-1.5 py-0.5 text-[10px] font-medium ${contextHealthBadgeClass(
+                  inspectedMember.context_health.level
+                )}`}
+              >
+                {formatContextHealthLabel(inspectedMember.context_health.level, locale)}
               </span>
             )}
           </div>

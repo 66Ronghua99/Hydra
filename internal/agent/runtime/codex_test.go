@@ -902,3 +902,48 @@ func TestCodexDriverDynamicEnvProvider(t *testing.T) {
 		t.Fatalf("unexpected second codex proxy env: %+v", second)
 	}
 }
+
+func TestCodexDriverContextTelemetryNotifications(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		events   []ContextTelemetry
+		keysSeen []SessionKey
+	)
+	drv := NewCodexDriver(CodexDriverOptions{})
+	drv.SetCallbacks(DriverCallbacks{
+		OnContextTelemetry: func(key SessionKey, ev ContextTelemetry) {
+			mu.Lock()
+			keysSeen = append(keysSeen, key)
+			events = append(events, ev)
+			mu.Unlock()
+		},
+	})
+
+	// 1. item/completed with contextCompaction emits Compacted=true.
+	drv.handleNotification("item/completed", json.RawMessage(`{"threadId":"thr-tel-1","item":{"type":"contextCompaction"}}`))
+
+	// 2. thread/tokenUsage/updated with camelCase fields emits InputTokens & ContextWindow.
+	drv.handleNotification("thread/tokenUsage/updated", json.RawMessage(`{"threadId":"thr-tel-1","tokenUsage":{"last":{"inputTokens":145000},"modelContextWindow":200000}}`))
+
+	// 3. thread/tokenUsage/updated with snake_case fallback fields also parses cleanly.
+	drv.handleNotification("thread/tokenUsage/updated", json.RawMessage(`{"thread_id":"thr-tel-2","token_usage":{"total":{"total_tokens":180000},"context_window":256000}}`))
+
+	// 4. Malformed / empty payload is ignored safely without emitting garbage.
+	drv.handleNotification("thread/tokenUsage/updated", json.RawMessage(`{"threadId":"thr-tel-2","tokenUsage":{}}`))
+	drv.handleNotification("thread/tokenUsage/updated", json.RawMessage(`not-json`))
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) != 3 {
+		t.Fatalf("expected 3 context telemetry events, got %d (%+v)", len(events), events)
+	}
+	if keysSeen[0].SessionID != "thr-tel-1" || !events[0].Compacted {
+		t.Fatalf("unexpected event[0]: key=%+v ev=%+v", keysSeen[0], events[0])
+	}
+	if keysSeen[1].SessionID != "thr-tel-1" || events[1].Compacted || events[1].InputTokens != 145000 || events[1].ContextWindow != 200000 {
+		t.Fatalf("unexpected event[1]: key=%+v ev=%+v", keysSeen[1], events[1])
+	}
+	if keysSeen[2].SessionID != "thr-tel-2" || events[2].InputTokens != 180000 || events[2].ContextWindow != 256000 {
+		t.Fatalf("unexpected event[2]: key=%+v ev=%+v", keysSeen[2], events[2])
+	}
+}

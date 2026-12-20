@@ -125,6 +125,17 @@ export interface WorkroomMemberSession {
 
 export type WorkroomMemberStatus = "idle" | "running" | "waiting_input" | "error";
 
+export type ContextHealthLevel = "fresh" | "warm" | "heavy";
+
+export interface WorkroomMemberContextHealth {
+  level: ContextHealthLevel;
+  turn_count: number;
+  total_bytes: number;
+  compaction_count: number;
+  last_input_tokens?: number;
+  context_window_tokens?: number;
+}
+
 export interface WorkroomMember {
   room_id: string;
   coworker_id: string;
@@ -142,6 +153,7 @@ export interface WorkroomMember {
   last_read_msg_id: number;
   unread_count?: number;
   pending_refresh_summary?: string;
+  context_health?: WorkroomMemberContextHealth;
   joined_at: number;
   last_active_at: number;
   sessions?: WorkroomMemberSession[];
@@ -168,6 +180,7 @@ export interface WorkroomSummary {
   soft_escalate_turns: number;
   autonomous_turns_since_owner: number;
   needs_owner_attention: boolean;
+  auto_rotate_on_idle?: boolean;
   completion_summary?: string;
   members: WorkroomMember[];
   message_count: number;
@@ -370,6 +383,7 @@ export interface CreateWorkroomRequest {
   members: WorkroomMemberSpec[];
   max_autonomous_turns?: number;
   soft_escalate_turns?: number;
+  auto_rotate_on_idle?: boolean;
 }
 
 export interface CreateWorkroomResponse {
@@ -385,6 +399,7 @@ export interface UpdateWorkroomRequest {
   workspaces?: WorkroomWorkspaceMount[];
   max_autonomous_turns?: number;
   soft_escalate_turns?: number;
+  auto_rotate_on_idle?: boolean;
 }
 
 export interface UpdateWorkroomResponse {

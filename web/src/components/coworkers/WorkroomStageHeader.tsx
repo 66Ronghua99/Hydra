@@ -79,10 +79,14 @@ export function WorkroomStageHeader({
   const [settingsSoftTurns, setSettingsSoftTurns] = useState(
     String(workroom.soft_escalate_turns || 10)
   );
+  const [settingsAutoRotate, setSettingsAutoRotate] = useState(
+    Boolean(workroom.auto_rotate_on_idle)
+  );
   const [savingSettings, setSavingSettings] = useState(false);
 
   useEffect(() => {
     setSettingsOpen(false);
+    setSettingsAutoRotate(Boolean(workroom.auto_rotate_on_idle));
   }, [workroom.id]);
 
   useEffect(() => {
@@ -96,6 +100,7 @@ export function WorkroomStageHeader({
     setSettingsGoal(workroom.goal ?? "");
     setSettingsMaxTurns(String(workroom.max_autonomous_turns || 20));
     setSettingsSoftTurns(String(workroom.soft_escalate_turns || 10));
+    setSettingsAutoRotate(Boolean(workroom.auto_rotate_on_idle));
     setSettingsOpen(true);
   };
 
@@ -110,6 +115,7 @@ export function WorkroomStageHeader({
       goal: settingsGoal.trim(),
       max_autonomous_turns: Math.max(1, parseInt(settingsMaxTurns, 10) || 20),
       soft_escalate_turns: Math.max(1, parseInt(settingsSoftTurns, 10) || 10),
+      auto_rotate_on_idle: settingsAutoRotate,
     };
     const res = await dispatchSignedCoworkerAction<UpdateWorkroomResponse>({
       client,
@@ -292,6 +298,7 @@ export function WorkroomStageHeader({
           )}
           <button
             type="button"
+            data-testid="workroom-settings-btn"
             disabled={writesDisabled}
             onClick={openRoomSettings}
             title={t("workroom.settings.aria")}
@@ -389,6 +396,23 @@ export function WorkroomStageHeader({
               />
             </label>
           </div>
+          <label className="flex items-start gap-2 rounded-lg border border-line-subtle bg-canvas px-2.5 py-2 cursor-pointer">
+            <input
+              type="checkbox"
+              data-testid="workroom-settings-auto-rotate"
+              checked={settingsAutoRotate}
+              onChange={(e) => setSettingsAutoRotate(e.target.checked)}
+              className="mt-0.5 rounded border-line accent-accent shrink-0"
+            />
+            <span className="min-w-0 flex-1 flex flex-col gap-0.5">
+              <span className="text-xs font-medium text-fg">
+                {t("workroom.settings.autoRotateLabel")}
+              </span>
+              <span className="text-[10.5px] text-fg-muted leading-snug">
+                {t("workroom.settings.autoRotateHint")}
+              </span>
+            </span>
+          </label>
           <div className="flex justify-end gap-1.5">
             <button
               type="button"

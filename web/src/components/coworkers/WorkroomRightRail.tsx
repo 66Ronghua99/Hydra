@@ -39,8 +39,11 @@ import { getAddressedMembersForMessage } from "./roomFeedHelpers.js";
 import { applyMemberStatusToWorkroom } from "./coworkersState.js";
 import { WorkroomMemoryCard } from "./WorkroomMemoryCard.js";
 import {
+  contextHealthBadgeClass,
   coworkerCompositeKey,
   dispatchSignedCoworkerAction,
+  formatContextHealthLabel,
+  formatContextHealthTooltip,
   formatCoworkerScopeLabel,
   formatWorkroomMemberStatus,
   getCoworkerColorToken,
@@ -360,10 +363,21 @@ export function WorkroomRightRail({
                           </span>
                         )}
                       </div>
-                      <div className="flex items-center gap-1.5 text-[10.5px] text-fg-muted truncate">
+                      <div className="flex items-center gap-1 text-[10.5px] text-fg-muted min-w-0">
                         <span className="truncate">
                           @{member.coworker_id} · {memberStatusLabel}
                         </span>
+                        {member.session_id && member.context_health && (
+                          <span
+                            data-testid={`member-context-health-${member.coworker_id}`}
+                            title={formatContextHealthTooltip(member.context_health, locale)}
+                            className={`shrink-0 whitespace-nowrap rounded border px-1 py-0.25 text-[9.5px] font-medium ${contextHealthBadgeClass(
+                              member.context_health.level
+                            )}`}
+                          >
+                            {formatContextHealthLabel(member.context_health.level, locale)}
+                          </span>
+                        )}
                         {unreadCount > 0 && (
                           <span
                             data-testid={`member-unread-badge-${member.coworker_id}`}

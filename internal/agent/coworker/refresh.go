@@ -366,6 +366,7 @@ func (m *Manager) refreshSingleMember(
 	// Graceful mode on an active/idle member with a live session.
 	m.mu.Lock()
 	st := m.ensureMemberStateLocked(mk)
+	m.stopAutoRotateTimerLocked(st)
 	if st.refreshPhase == refreshPhaseWrappingUp {
 		m.mu.Unlock()
 		return RefreshStatusWrappingUp, member, nil
@@ -425,6 +426,7 @@ func (m *Manager) forceResetMember(ctx context.Context, roomID string, member pr
 	st := m.ensureMemberStateLocked(mk)
 	m.stopTurnStallWatchLocked(st)
 	m.stopWrapupWatchLocked(st)
+	m.stopAutoRotateTimerLocked(st)
 	if st.inFlight || member.Status == MemberStatusRunning || member.Status == MemberStatusWaitingInput {
 		st.aborted = true
 	}

@@ -191,6 +191,7 @@ describe("WorkroomStageHeader", () => {
     expect(html).toContain("Workroom Settings");
     expect(html).toContain('value="Release Triage"');
     expect(html).toContain('value="Ship v1.2 cleanly"');
+    expect(html).toContain('data-testid="workroom-settings-auto-rotate"');
     expect(html).toContain("Save Settings");
   });
 
@@ -386,5 +387,45 @@ describe("WorkroomMemberView", () => {
       "Message @staff-eng in this workroom… (Enter to send · Shift+Enter for newline)"
     );
     expect(html).not.toContain("⌘↵ / Ctrl↵");
+  });
+
+  it("renders desktop-only context health pill in WorkroomMemberView control bar when session has telemetry", () => {
+    const member = makeMember({
+      context_health: {
+        level: "warm",
+        turn_count: 14,
+        total_bytes: 131072,
+        compaction_count: 1,
+      },
+    });
+    const room = makeRoom({ members: [member] });
+    const html = renderToStaticMarkup(
+      <WorkroomMemberView
+        client={createMockClient()}
+        vault={createMockVault()}
+        activeMachine={mockMachine}
+        activeMachineId="m1"
+        isOnline={true}
+        isReadOnly={false}
+        writesDisabled={false}
+        workroom={room}
+        inspectedMember={member}
+        roomActionBusy={null}
+        syncGeneration={0}
+        onBackToFeed={vi.fn()}
+        onSelectMemberId={vi.fn()}
+        onRunLifecycleAction={vi.fn().mockResolvedValue(true)}
+        onMessagePosted={vi.fn()}
+        onReloadWorkroom={vi.fn()}
+        onRoomActionErr={vi.fn()}
+        onOpenFileLink={vi.fn()}
+        onBrowseWorkspaceMount={vi.fn()}
+        onOpenWorkspaceMountDiff={vi.fn()}
+        onRequestUnlock={vi.fn()}
+      />
+    );
+    expect(html).toContain('data-testid="member-view-context-health-staff-eng"');
+    expect(html).toContain("hidden md:inline-flex");
+    expect(html).toContain("Warm");
   });
 });

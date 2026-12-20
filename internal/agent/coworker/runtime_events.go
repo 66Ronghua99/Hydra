@@ -200,6 +200,16 @@ func (m *Manager) handleTurnFinished(key runtime.SessionKey, turnErr error) {
 	}
 
 	// 3. Silent Turn Safeguard (sent_in_current_turn == 0 && !explicit_idle).
+	var finalAssistantText string
+	extractedAssistantText := false
+	getFinalAssistantText := func() string {
+		if !extractedAssistantText {
+			finalAssistantText = m.extractFinalAssistantText(key, room, member)
+			extractedAssistantText = true
+		}
+		return finalAssistantText
+	}
+
 	if sentCount == 0 && !explicitIdle {
 		if len(room.Members) > 1 && room.Status == WorkroomStatusActive && !nudgeAttempted && !m.isReadOnly() {
 			// 1-shot auto-nudge on the same persistent session.
@@ -222,7 +232,7 @@ func (m *Manager) handleTurnFinished(key runtime.SessionKey, turnErr error) {
 		}
 
 		// Already nudged (or solo room): check final assistant text and record fallback_reply if non-empty.
-		if fallbackText := m.extractFinalAssistantText(key, room, member); fallbackText != "" {
+		if fallbackText := getFinalAssistantText(); fallbackText != "" {
 			recipient := "@owner"
 			if room.LeadCoworkerID != "" && room.LeadCoworkerID != member.CoworkerID {
 				recipient = room.LeadCoworkerID
@@ -236,6 +246,12 @@ func (m *Manager) handleTurnFinished(key runtime.SessionKey, turnErr error) {
 				BodyMD:     fallbackText,
 			})
 		}
+	}
+
+	// Record Layer 1 assistant output bytes before marking idle so the emitted
+	// WorkroomMemberStatus event carries fresh ContextHealth telemetry.
+	if assistantText := getFinalAssistantText(); len(assistantText) > 0 {
+		_ = m.store.RecordSessionAssistantTelemetry(mk.roomID, mk.coworkerID, key.SessionID, len(assistantText))
 	}
 
 	// 4. Mark member idle & reset consecutive_failures.
@@ -261,6 +277,9 @@ func (m *Manager) handleTurnFinished(key runtime.SessionKey, turnErr error) {
 			return
 		}
 	}
+
+	// 4b. Optional opt-in idle auto-rotation when the session is Heavy and mailbox is empty.
+	m.maybeScheduleIdleAutoRotate(mk.roomID, mk.coworkerID)
 
 	// 5. Idle Room Watchdog (only if this was not already a watchdog turn).
 	if !watchdogTurn {

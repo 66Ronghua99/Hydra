@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -49,8 +50,9 @@ type mockRuntimeBridge struct {
 	autoFinishDraft      bool
 	syncFinishDraft      bool
 	draftOutputText      string
-	turnListeners         []func(key runtime.SessionKey, err error)
-	interactionListeners  []func(key runtime.SessionKey, item protocol.PendingInteraction)
+	turnListeners             []func(key runtime.SessionKey, err error)
+	contextTelemetryListeners []func(key runtime.SessionKey, ev runtime.ContextTelemetry)
+	interactionListeners      []func(key runtime.SessionKey, item protocol.PendingInteraction)
 	resolvedListeners     []func(key runtime.SessionKey, interactionID string)
 	completedMarkdown     map[runtime.SessionKey]string
 	onGetSessionLiveState func(key runtime.SessionKey)
@@ -265,6 +267,22 @@ func (m *mockRuntimeBridge) AddTurnFinishedListener(fn func(key runtime.SessionK
 	m.mu.Lock()
 	m.turnListeners = append(m.turnListeners, fn)
 	m.mu.Unlock()
+}
+
+func (m *mockRuntimeBridge) AddContextTelemetryListener(fn func(key runtime.SessionKey, ev runtime.ContextTelemetry)) {
+	m.mu.Lock()
+	m.contextTelemetryListeners = append(m.contextTelemetryListeners, fn)
+	m.mu.Unlock()
+}
+
+func (m *mockRuntimeBridge) EmitContextTelemetry(key runtime.SessionKey, ev runtime.ContextTelemetry) {
+	m.mu.Lock()
+	listeners := make([]func(runtime.SessionKey, runtime.ContextTelemetry), len(m.contextTelemetryListeners))
+	copy(listeners, m.contextTelemetryListeners)
+	m.mu.Unlock()
+	for _, fn := range listeners {
+		fn(key, ev)
+	}
 }
 
 func (m *mockRuntimeBridge) AddInteractionRequestedListener(fn func(key runtime.SessionKey, item protocol.PendingInteraction)) {
@@ -1696,8 +1714,9 @@ func TestStartRehydrationConcurrentTurnFinishedDoesNotWedgeInFlight(t *testing.T
 		h.rt.mu.Lock()
 		h.rt.liveSessions[key] = true
 		h.rt.liveStatus[key] = "running"
+		var hookFired atomic.Bool
 		h.rt.onGetSessionLiveState = func(k runtime.SessionKey) {
-			if k == key {
+			if k == key && hookFired.CompareAndSwap(false, true) {
 				// Simulate turn completing concurrently during GetSessionLiveState before Start() resumes.
 				_ = h.mgr.MarkCoworkerIdle(room.ID, "dev")
 				h.rt.EmitTurnFinished(k, nil)
@@ -1769,8 +1788,9 @@ func TestStartRehydrationConcurrentTurnFinishedDoesNotWedgeInFlight(t *testing.T
 		h.rt.mu.Lock()
 		h.rt.liveSessions[key] = true
 		h.rt.liveStatus[key] = "idle"
+		var hookFired atomic.Bool
 		h.rt.onGetSessionLiveState = func(k runtime.SessionKey) {
-			if k == key {
+			if k == key && hookFired.CompareAndSwap(false, true) {
 				_ = h.mgr.MarkCoworkerIdle(room.ID, "dev")
 				h.rt.EmitTurnFinished(k, nil)
 			}

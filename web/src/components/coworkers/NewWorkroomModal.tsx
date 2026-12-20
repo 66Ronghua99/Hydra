@@ -173,6 +173,7 @@ export function buildCreateWorkroomPayload(opts: {
   members: ReadonlyArray<SelectedMemberDraft>;
   leadCoworkerId: string;
   workspaces: ReadonlyArray<WorkspaceMountDraft>;
+  autoRotateOnIdle?: boolean;
 }): CreateWorkroomRequest {
   const normalizedWorkspaces = normalizeWorkspaceMounts(opts.workspaces);
   const memberSpecs: WorkroomMemberSpec[] = opts.members.map((m) => {
@@ -195,6 +196,7 @@ export function buildCreateWorkroomPayload(opts: {
     title: opts.title.trim(),
     goal: opts.goal.trim() || undefined,
     lead_coworker_id: effectiveLead || undefined,
+    ...(opts.autoRotateOnIdle ? { auto_rotate_on_idle: true } : {}),
     workspaces: normalizedWorkspaces.length > 0 ? normalizedWorkspaces : undefined,
     members: memberSpecs,
   };
@@ -283,6 +285,7 @@ export function NewWorkroomModal({
     )
   );
   const [workspaces, setWorkspaces] = useState<WorkspaceMountDraft[]>(initialWorkspaces);
+  const [autoRotateOnIdle, setAutoRotateOnIdle] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [probingPath, setProbingPath] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -404,6 +407,7 @@ export function NewWorkroomModal({
       members: selectedMembers,
       leadCoworkerId: effectiveLeadId,
       workspaces,
+      autoRotateOnIdle,
     });
     const res = await dispatchSignedCoworkerAction<CreateWorkroomResponse>({
       client,
@@ -763,6 +767,25 @@ export function NewWorkroomModal({
               </div>
             )}
           </section>
+
+          {/* Optional Auto-Rotate on Idle */}
+          <label className="flex items-start gap-2 rounded-xl border border-line bg-canvas px-3 py-2.5 cursor-pointer">
+            <input
+              type="checkbox"
+              data-testid="new-workroom-auto-rotate"
+              checked={autoRotateOnIdle}
+              onChange={(e) => setAutoRotateOnIdle(e.target.checked)}
+              className="mt-0.5 rounded border-line accent-accent shrink-0"
+            />
+            <span className="min-w-0 flex-1 flex flex-col gap-0.5">
+              <span className="text-xs font-medium text-fg">
+                {t("newWorkroom.autoRotateLabel")}
+              </span>
+              <span className="text-[11px] text-fg-muted leading-snug">
+                {t("newWorkroom.autoRotateHint")}
+              </span>
+            </span>
+          </label>
         </div>
 
         {/* Footer */}

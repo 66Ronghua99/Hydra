@@ -8,6 +8,7 @@ import {
   type CoworkerTrustStatus,
   type HydraClient,
   type VaultKeyManager,
+  type WorkroomMemberContextHealth,
   type WorkroomMemberStatus,
   type WorkroomStatus,
   type WorkroomSummary,
@@ -35,6 +36,59 @@ export function formatWorkroomMemberStatus(
     return translate(locale, MEMBER_STATUS_KEYS[status]!);
   }
   return status;
+}
+
+const CONTEXT_HEALTH_LABEL_KEYS: Record<string, MessageKey> = {
+  fresh: "contextHealth.fresh",
+  warm: "contextHealth.warm",
+  heavy: "contextHealth.heavy",
+};
+
+export function formatContextHealthLabel(
+  level: string,
+  locale: Locale = "en"
+): string {
+  if (Object.hasOwn(CONTEXT_HEALTH_LABEL_KEYS, level)) {
+    return translate(locale, CONTEXT_HEALTH_LABEL_KEYS[level]!);
+  }
+  return translate(locale, "contextHealth.fresh");
+}
+
+export function contextHealthBadgeClass(level: string): string {
+  switch (level) {
+    case "heavy":
+      return "border-danger-line bg-danger-subtle text-danger";
+    case "warm":
+      return "border-warning-line bg-warning-subtle text-warning";
+    default:
+      return "border-success-line bg-success-subtle text-success";
+  }
+}
+
+export function formatContextHealthTooltip(
+  health: WorkroomMemberContextHealth,
+  locale: Locale = "en"
+): string {
+  const levelLabel = formatContextHealthLabel(health.level, locale);
+  const kb = Math.max(0, Math.round((health.total_bytes || 0) / 1024));
+  const turns = health.turn_count || 0;
+  const compactions = health.compaction_count || 0;
+  if ((health.context_window_tokens ?? 0) > 0 && (health.last_input_tokens ?? 0) > 0) {
+    return translate(locale, "contextHealth.tooltipWithTokens", {
+      level: levelLabel,
+      turns,
+      kb,
+      compactions,
+      tokens: health.last_input_tokens ?? 0,
+      window: health.context_window_tokens ?? 0,
+    });
+  }
+  return translate(locale, "contextHealth.tooltip", {
+    level: levelLabel,
+    turns,
+    kb,
+    compactions,
+  });
 }
 
 export const COWORKER_CLI_OPTIONS = ["agy", "codex", "kimi-code", "omp"] as const;

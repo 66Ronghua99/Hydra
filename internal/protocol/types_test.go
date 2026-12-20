@@ -1593,6 +1593,50 @@ func TestCoworkerProtocolActionsAndSerialization(t *testing.T) {
 		t.Fatalf("rollback_memory_revision canonical mismatch:\n got: %s\nwant: %s", string(rollbackCanon), wantRollback)
 	}
 
+	// Phase 3 auto_rotate_on_idle canonical parity vectors (matched byte-for-byte in protocol-ts).
+	createAutoPayload, _ := json.Marshal(CreateWorkroomRequest{
+		Title:            "Long Running Room",
+		AutoRotateOnIdle: true,
+		Workspaces:       []WorkroomWorkspaceMount{},
+		Members:          []WorkroomMemberInviteSpec{{CoworkerID: "staff-eng"}},
+	})
+	createAutoCanon, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-cwr-auto-1",
+		MachineID: "m-01",
+		Action:    ActionCreateWorkroom,
+		IssuedAt:  1796220401,
+		Nonce:     "nonce-cwr-auto-1",
+		Payload:   createAutoPayload,
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(create_workroom auto_rotate): %v", err)
+	}
+	wantCreateAuto := `{"action":"create_workroom","issued_at":1796220401,"machine_id":"m-01","nonce":"nonce-cwr-auto-1","payload":{"auto_rotate_on_idle":true,"members":[{"coworker_id":"staff-eng"}],"title":"Long Running Room","workspaces":[]},"req_id":"req-cwr-auto-1"}`
+	if string(createAutoCanon) != wantCreateAuto {
+		t.Fatalf("create_workroom auto_rotate canonical mismatch:\n got: %s\nwant: %s", string(createAutoCanon), wantCreateAuto)
+	}
+
+	autoTrue := true
+	updAutoPayload, _ := json.Marshal(UpdateWorkroomRequest{
+		RoomID:           "rm-1a2b3c4d",
+		AutoRotateOnIdle: &autoTrue,
+	})
+	updAutoCanon, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-uwr-auto-1",
+		MachineID: "m-01",
+		Action:    ActionUpdateWorkroom,
+		IssuedAt:  1796220402,
+		Nonce:     "nonce-uwr-auto-1",
+		Payload:   updAutoPayload,
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(update_workroom auto_rotate): %v", err)
+	}
+	wantUpdAuto := `{"action":"update_workroom","issued_at":1796220402,"machine_id":"m-01","nonce":"nonce-uwr-auto-1","payload":{"auto_rotate_on_idle":true,"room_id":"rm-1a2b3c4d"},"req_id":"req-uwr-auto-1"}`
+	if string(updAutoCanon) != wantUpdAuto {
+		t.Fatalf("update_workroom auto_rotate canonical mismatch:\n got: %s\nwant: %s", string(updAutoCanon), wantUpdAuto)
+	}
+
 	readActions := []string{
 		ActionListCoworkers,
 		ActionGetCoworker,

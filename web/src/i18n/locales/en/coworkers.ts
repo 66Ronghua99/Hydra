@@ -84,6 +84,8 @@ export const EN_COWORKERS = {
   "workroom.settings.fieldGoal": "Goal",
   "workroom.settings.fieldSoftTurns": "Soft Escalate Turns",
   "workroom.settings.fieldMaxTurns": "Max Autonomous Turns",
+  "workroom.settings.autoRotateLabel": "Auto-rotate heavy context when idle (60s)",
+  "workroom.settings.autoRotateHint": "When enabled, members reaching Heavy context will gracefully summarize memory and rotate after 60s of inactivity.",
   "workroom.settings.save": "Save Settings",
   "workroom.settings.errUpdate": "Failed to update workroom settings",
   "workroom.dismissErrorAria": "Dismiss room error",
@@ -322,7 +324,16 @@ export const EN_COWORKERS = {
   "newWorkroom.removeWorkspaceAria": "Remove workspace {{label}}",
   "newWorkroom.isolateWorktree": "Isolate in Git Worktree",
   "newWorkroom.baseRefPlaceholder": "Base ref (optional, e.g. dev)",
+  "newWorkroom.autoRotateLabel": "Auto-rotate heavy context when idle",
+  "newWorkroom.autoRotateHint": "Optional (off by default). Automatically runs a graceful wrap-up & refresh after 60s idle once a member reaches Heavy context.",
   "newWorkroom.create": "Create Workroom",
+
+  // Phase 3: Context Telemetry Health Badges
+  "contextHealth.fresh": "Fresh",
+  "contextHealth.warm": "Warm",
+  "contextHealth.heavy": "Heavy",
+  "contextHealth.tooltip": "Context: {{level}} · {{turns}} turns · ~{{kb}} KB · {{compactions}} compactions",
+  "contextHealth.tooltipWithTokens": "Context: {{level}} · {{turns}} turns · ~{{kb}} KB · {{compactions}} compactions · {{tokens}}/{{window}} tokens",
 
   // Phase 2: Shared Room Memory, L2 Staging Candidates & Revision History
   "roomMemory.title": "Room Memory",

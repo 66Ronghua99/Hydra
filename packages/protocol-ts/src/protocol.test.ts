@@ -3203,4 +3203,42 @@ describe("Pending prompt queue contracts", () => {
       expect(fileAtt.path).toBe("src/app.ts");
     }
   });
+
+  it("matches Go canonical bytes for create_workroom and update_workroom with auto_rotate_on_idle", () => {
+    const createCanon = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-cwr-auto-1",
+        machine_id: "m-01",
+        action: ActionCreateWorkroom,
+        issued_at: 1796220401,
+        nonce: "nonce-cwr-auto-1",
+        payload: {
+          title: "Long Running Room",
+          auto_rotate_on_idle: true,
+          workspaces: [],
+          members: [{ coworker_id: "staff-eng" }],
+        } satisfies CreateWorkroomRequest,
+      })
+    );
+    expect(createCanon).toBe(
+      '{"action":"create_workroom","issued_at":1796220401,"machine_id":"m-01","nonce":"nonce-cwr-auto-1","payload":{"auto_rotate_on_idle":true,"members":[{"coworker_id":"staff-eng"}],"title":"Long Running Room","workspaces":[]},"req_id":"req-cwr-auto-1"}'
+    );
+
+    const updateCanon = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-uwr-auto-1",
+        machine_id: "m-01",
+        action: ActionUpdateWorkroom,
+        issued_at: 1796220402,
+        nonce: "nonce-uwr-auto-1",
+        payload: {
+          room_id: "rm-1a2b3c4d",
+          auto_rotate_on_idle: true,
+        } satisfies UpdateWorkroomRequest,
+      })
+    );
+    expect(updateCanon).toBe(
+      '{"action":"update_workroom","issued_at":1796220402,"machine_id":"m-01","nonce":"nonce-uwr-auto-1","payload":{"auto_rotate_on_idle":true,"room_id":"rm-1a2b3c4d"},"req_id":"req-uwr-auto-1"}'
+    );
+  });
 });
