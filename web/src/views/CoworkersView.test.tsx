@@ -246,9 +246,13 @@ describe("CoworkersView 3-pane assembly & states", () => {
     expect(html).toContain("UI Polish Sprint");
     expect(html).toContain("Q3 Retrospective");
     expect(html).toContain("Need your sign-off before rolling out v0.9.");
-    // Mobile responsive drawer buttons exist
+    // Mobile responsive drawer buttons exist & top/stage bars stay single-row
     expect(html).toContain('data-testid="mobile-workrooms-drawer-btn"');
     expect(html).toContain('data-testid="mobile-right-rail-btn"');
+    expect(html).toMatch(/<header[^>]*data-testid="coworkers-top-bar"[^>]*flex-nowrap/);
+    expect(html).not.toMatch(/<header[^>]*data-testid="coworkers-top-bar"[^>]*flex-wrap/);
+    expect(html).toMatch(/<div[^>]*data-testid="workroom-stage-header"[^>]*flex-nowrap/);
+    expect(html).not.toMatch(/<div[^>]*data-testid="workroom-stage-header"[^>]*flex-wrap/);
   });
 
   it("renders Team Roster sub-view with coworkers and untrusted badge", () => {
@@ -289,15 +293,25 @@ describe("CoworkersView 3-pane assembly & states", () => {
     );
 
     expect(html).toContain('data-testid="coworkers-member-view"');
+    expect(html).toContain('data-testid="member-view-control-bar"');
+    expect(html).toContain('data-testid="member-view-back-btn"');
+    expect(html).toContain('data-testid="member-view-right-rail-btn"');
     expect(html).toContain('data-testid="member-session-history-select"');
     expect(html).toContain("Current live session");
     expect(html).toContain('data-testid="member-view-abort-btn"');
     expect(html).toContain('data-testid="member-view-refresh-btn"');
+    // Duplicate SessionChatHeader Stop button and h-dvh overflow are eliminated
+    expect(html).not.toContain('data-testid="session-stop-button"');
+    expect(html).not.toContain("h-dvh");
+    // Mobile immersive mode hides outer top bar, left rail, and stage header below lg
+    expect(html).toMatch(/<header[^>]*data-testid="coworkers-top-bar"[^>]*hidden lg:flex/);
+    expect(html).toMatch(/<aside[^>]*data-testid="workrooms-left-rail"[^>]*hidden lg:flex/);
+    expect(html).toMatch(/<div[^>]*data-testid="workroom-stage-header"[^>]*hidden lg:flex/);
     // SessionChatView composer is rendered with member-specific placeholder
     expect(html).toContain("Message @staff-eng in this workroom");
   });
 
-  it("renders empty, offline, readonly, and mobile padded states gracefully", () => {
+  it("renders empty, offline, and readonly states without legacy mobileBottomPad spacing", () => {
     const noMachinesHtml = renderToStaticMarkup(
       <CoworkersView
         client={createMockClient()}
@@ -309,6 +323,7 @@ describe("CoworkersView 3-pane assembly & states", () => {
     );
     expect(noMachinesHtml).toContain('data-testid="coworkers-no-machines"');
     expect(noMachinesHtml).toContain("No machines are enrolled yet");
+    expect(noMachinesHtml).not.toContain("pb-24");
 
     const offlineHtml = renderToStaticMarkup(
       <CoworkersView
@@ -319,12 +334,11 @@ describe("CoworkersView 3-pane assembly & states", () => {
         onRequestUnlock={vi.fn()}
         initialWorkrooms={[]}
         initialCoworkers={[]}
-        mobileBottomPad={true}
       />
     );
     expect(offlineHtml).toContain('data-testid="coworkers-offline-banner"');
     expect(offlineHtml).toContain("Linux Build Box");
-    expect(offlineHtml).toContain("pb-14");
+    expect(offlineHtml).not.toContain("pb-14");
 
     const readonlyHtml = renderToStaticMarkup(
       <CoworkersView
@@ -655,12 +669,18 @@ describe("CoworkersView state helpers", () => {
     expect(afterEcho[0]?.message_count).toBe(1);
   });
 
-  it("disables room/member write controls and composer attachments appropriately when offline or using onCustomSendPrompt", () => {
+  it("disables room/member write controls when offline and enables Member View attachments appropriately when online", () => {
     const expectDisabledTag = (html: string, tag: "button" | "input", attrFragment: string) => {
       const re = new RegExp(`<${tag}\\b[^>]*${attrFragment}[^>]*>`, "g");
       const matches = html.match(re);
       expect(matches && matches.length > 0).toBe(true);
       expect(matches!.every((m) => /\bdisabled=""/.test(m))).toBe(true);
+    };
+    const expectEnabledTag = (html: string, tag: "button" | "input", attrFragment: string) => {
+      const re = new RegExp(`<${tag}\\b[^>]*${attrFragment}[^>]*>`, "g");
+      const matches = html.match(re);
+      expect(matches && matches.length > 0).toBe(true);
+      expect(matches!.every((m) => !/\bdisabled=""/.test(m))).toBe(true);
     };
 
     // 1. Offline machine disables Resume, Archive, Settings, Abort, Refresh Context, and composer controls
@@ -688,7 +708,7 @@ describe("CoworkersView state helpers", () => {
     expectDisabledTag(offlineMemberHtml, "button", 'aria-label="Attach image"');
     expectDisabledTag(offlineMemberHtml, "button", 'aria-label="Attach project file"');
 
-    // 2. Online Member View (with onCustomSendPrompt) still disables Attach Image and Attach File buttons
+    // 2. Online Member View (with customSendSupportsAttachments=true & mounted workspace) enables Attach Image and Attach File buttons
     const onlineMemberHtml = renderToStaticMarkup(
       <CoworkersView
         client={createMockClient()}
@@ -704,8 +724,32 @@ describe("CoworkersView state helpers", () => {
         initialInspectedMemberId="staff-eng"
       />
     );
-    expectDisabledTag(onlineMemberHtml, "button", 'aria-label="Attach image"');
-    expectDisabledTag(onlineMemberHtml, "button", 'aria-label="Attach project file"');
+    expectEnabledTag(onlineMemberHtml, "button", 'aria-label="Attach image"');
+    expectEnabledTag(onlineMemberHtml, "button", 'aria-label="Attach project file"');
+
+    // 2b. Online Member View in a 0-workspace workroom keeps Attach Image enabled but disables Attach File
+    const roomNoWorkspace: WorkroomSummary = {
+      ...mockWorkrooms[0]!,
+      id: "wr-no-ws",
+      workspaces: [],
+    };
+    const onlineNoWsMemberHtml = renderToStaticMarkup(
+      <CoworkersView
+        client={createMockClient()}
+        vault={createMockVault()}
+        machines={[mockOnlineMachine]}
+        selectedMachineId="m1"
+        onRequestUnlock={vi.fn()}
+        initialWorkrooms={[roomNoWorkspace]}
+        initialCoworkers={mockCoworkers}
+        initialSelectedWorkroomId="wr-no-ws"
+        initialMessages={mockMessages}
+        initialPerspective="member"
+        initialInspectedMemberId="staff-eng"
+      />
+    );
+    expectEnabledTag(onlineNoWsMemberHtml, "button", 'aria-label="Attach image"');
+    expectDisabledTag(onlineNoWsMemberHtml, "button", 'aria-label="Attach project file"');
 
     // 3. Offline member-wake form (when member has no session yet) disables input and send button
     const roomNoSession: WorkroomSummary = {

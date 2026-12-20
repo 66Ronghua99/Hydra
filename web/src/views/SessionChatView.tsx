@@ -21,6 +21,7 @@ import {
   type InteractionResolvedEvent,
   type MachineInfo,
   type ParsedFileLink,
+  type PromptAttachment,
   type RewindSessionResponse,
   type SendPromptResponse,
   type SessionConfigState,
@@ -141,6 +142,48 @@ import {
 } from "../utils/promptQueue.js";
 
 const BOTTOM_STICKY_PX = 100;
+export const SMOOTH_SCROLL_LOCK_MS = 1000;
+
+export function reconcileChatBottomScrollState(params: {
+  scrollHeight: number;
+  scrollTop: number;
+  clientHeight: number;
+  nowMs: number;
+  programmaticBottomScrollUntil: number;
+  stickyPx?: number;
+}): {
+  nearBottom: boolean;
+  nextLockUntil: number;
+  nextIsNearBottom: boolean | null;
+  nextShowJumpLatest: boolean | null;
+} {
+  const stickyPx = params.stickyPx ?? BOTTOM_STICKY_PX;
+  const distanceFromBottom = params.scrollHeight - params.scrollTop - params.clientHeight;
+  const nearBottom = distanceFromBottom <= stickyPx;
+  const bottomScrollLocked = params.nowMs < params.programmaticBottomScrollUntil;
+  if (nearBottom) {
+    return {
+      nearBottom: true,
+      nextLockUntil: 0,
+      nextIsNearBottom: true,
+      nextShowJumpLatest: false,
+    };
+  }
+  if (bottomScrollLocked) {
+    return {
+      nearBottom: false,
+      nextLockUntil: params.programmaticBottomScrollUntil,
+      nextIsNearBottom: null,
+      nextShowJumpLatest: null,
+    };
+  }
+  return {
+    nearBottom: false,
+    nextLockUntil: 0,
+    nextIsNearBottom: false,
+    nextShowJumpLatest: params.scrollHeight > params.clientHeight + stickyPx,
+  };
+}
 
 export {
   OptimisticUserMessageBubble,
@@ -163,6 +206,8 @@ interface Props {
   machine?: MachineInfo | null;
   pinnedSessions: SessionSummary[];
   embeddedInTab?: boolean;
+  hideAbortButton?: boolean;
+  hidePinButton?: boolean;
   onBack: () => void;
   onSelectSession: (s: SessionSummary) => void;
   onTogglePin: (s: SessionSummary) => void;
@@ -177,8 +222,10 @@ interface Props {
   pendingExternalFile?: ExternalFileAttachmentRequest | null;
   onConsumeExternalFile?: () => void;
   onCustomSendPrompt?: (
-    text: string
+    text: string,
+    attachments?: PromptAttachment[]
   ) => Promise<{ ok: boolean; error?: string; locked?: boolean }>;
+  customSendSupportsAttachments?: boolean;
   composerDisabled?: boolean;
   composerPlaceholder?: string;
 }
@@ -268,6 +315,8 @@ export function SessionChatView({
   machine = null,
   pinnedSessions,
   embeddedInTab = false,
+  hideAbortButton = false,
+  hidePinButton = false,
   onBack,
   onSelectSession,
   onTogglePin,
@@ -282,6 +331,7 @@ export function SessionChatView({
   pendingExternalFile,
   onConsumeExternalFile,
   onCustomSendPrompt,
+  customSendSupportsAttachments = false,
   composerDisabled = false,
   composerPlaceholder,
 }: Props) {
@@ -431,6 +481,8 @@ export function SessionChatView({
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const initialScrolledKeyRef = useRef<string>("");
   const isNearBottomRef = useRef<boolean>(true);
+  const programmaticBottomScrollUntilRef = useRef<number>(0);
+  const pendingOwnSendScrollRef = useRef<boolean>(false);
   const [showJumpLatest, setShowJumpLatest] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -458,12 +510,14 @@ export function SessionChatView({
       const el = scrollContainerRef.current;
       if (!el) return;
       if (behavior === "instant") {
+        programmaticBottomScrollUntilRef.current = 0;
         el.scrollTop = el.scrollHeight;
         isNearBottomRef.current = true;
         setShowJumpLatest(false);
         return;
       }
-      if (userTriggered) {
+      programmaticBottomScrollUntilRef.current = Date.now() + SMOOTH_SCROLL_LOCK_MS;
+      if (userTriggered || isNearBottomRef.current) {
         isNearBottomRef.current = true;
         setShowJumpLatest(false);
       }
@@ -477,6 +531,8 @@ export function SessionChatView({
       if (e && "deltaX" in e && Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
         return;
       }
+      programmaticBottomScrollUntilRef.current = 0;
+      pendingOwnSendScrollRef.current = false;
       const el = scrollContainerRef.current;
       if (!el) return;
       const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
@@ -525,10 +581,20 @@ export function SessionChatView({
   const handleScroll = useCallback(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const nearBottom = distanceFromBottom <= BOTTOM_STICKY_PX;
-    isNearBottomRef.current = nearBottom;
-    setShowJumpLatest(!nearBottom && el.scrollHeight > el.clientHeight + BOTTOM_STICKY_PX);
+    const next = reconcileChatBottomScrollState({
+      scrollHeight: el.scrollHeight,
+      scrollTop: el.scrollTop,
+      clientHeight: el.clientHeight,
+      nowMs: Date.now(),
+      programmaticBottomScrollUntil: programmaticBottomScrollUntilRef.current,
+    });
+    programmaticBottomScrollUntilRef.current = next.nextLockUntil;
+    if (next.nextIsNearBottom !== null) {
+      isNearBottomRef.current = next.nextIsNearBottom;
+    }
+    if (next.nextShowJumpLatest !== null) {
+      setShowJumpLatest(next.nextShowJumpLatest);
+    }
     updateActiveTurnFromScroll();
   }, [updateActiveTurnFromScroll]);
 
@@ -543,6 +609,8 @@ export function SessionChatView({
     const containerRect = container.getBoundingClientRect();
     const elRect = el.getBoundingClientRect();
     const targetTop = Math.max(0, container.scrollTop + (elRect.top - containerRect.top) - 16);
+    programmaticBottomScrollUntilRef.current = 0;
+    pendingOwnSendScrollRef.current = false;
     isNearBottomRef.current = false;
     container.scrollTo({ top: targetTop, behavior: "smooth" });
     setActiveTurnSeq(seq);
@@ -559,6 +627,8 @@ export function SessionChatView({
   const jumpToTop = useCallback(() => {
     const container = scrollContainerRef.current;
     if (!container) return;
+    programmaticBottomScrollUntilRef.current = 0;
+    pendingOwnSendScrollRef.current = false;
     isNearBottomRef.current = false;
     container.scrollTo({ top: 0, behavior: "smooth" });
   }, []);
@@ -787,6 +857,9 @@ export function SessionChatView({
     setDragActive(false);
     initialScrolledKeyRef.current = "";
     isNearBottomRef.current = true;
+    programmaticBottomScrollUntilRef.current = 0;
+    pendingOwnSendScrollRef.current = false;
+    setShowJumpLatest(false);
     lastMarkedRef.current = "";
     markInFlightRef.current = "";
     return () => {
@@ -1010,7 +1083,13 @@ export function SessionChatView({
     }
     if (initialScrolledKeyRef.current !== sessionKey) {
       initialScrolledKeyRef.current = sessionKey;
+      pendingOwnSendScrollRef.current = false;
       scrollToBottom("instant");
+      return;
+    }
+    if (pendingOwnSendScrollRef.current) {
+      pendingOwnSendScrollRef.current = false;
+      scrollToBottom("smooth", true);
       return;
     }
     if (isNearBottomRef.current) {
@@ -1246,7 +1325,7 @@ export function SessionChatView({
   const supportsImages =
     isNativeControl &&
     (liveConfig.prompt_capabilities ? liveConfig.prompt_capabilities.image : true);
-  const supportsFileContext = isNativeControl;
+  const supportsFileContext = isNativeControl && Boolean(session.project_path);
   const supportsSlashCommands = isNativeControl && availableCommands.length > 0;
   const allowDollarSkill = session.agent_type === "codex";
 
@@ -1507,21 +1586,34 @@ export function SessionChatView({
       ? t("chat.view.machineReadOnly")
       : undefined;
 
-  const attachmentsDisabled = Boolean(composerDisabled) || Boolean(onCustomSendPrompt);
-  const hasSendableContent = onCustomSendPrompt
-    ? input.trim().length > 0
-    : input.trim().length > 0 || attachedImages.length > 0 || attachedFiles.length > 0;
+  const customSendAllowsAttachments = Boolean(onCustomSendPrompt && customSendSupportsAttachments);
+  const attachmentsDisabled =
+    Boolean(composerDisabled) || (Boolean(onCustomSendPrompt) && !customSendAllowsAttachments);
+  const hasSendableContent =
+    Boolean(onCustomSendPrompt) && !customSendAllowsAttachments
+      ? input.trim().length > 0
+      : input.trim().length > 0 || attachedImages.length > 0 || attachedFiles.length > 0;
 
   const sendPrompt = async (textToSend: string) => {
     if (composerDisabled || sendingRef.current) return;
     const trimmed = textToSend.trim();
     if (onCustomSendPrompt) {
-      if (!trimmed) return;
+      const sentImages = customSendAllowsAttachments ? attachedImagesRef.current : [];
+      const sentFiles = customSendAllowsAttachments ? attachedFilesRef.current : [];
+      const attachments = customSendAllowsAttachments
+        ? toProtocolAttachments(sentImages, sentFiles)
+        : [];
+      if (!trimmed && attachments.length === 0) return;
+      const sentImageIds = new Set(sentImages.map((img) => img.id));
+      const sentFileIds = new Set(sentFiles.map((f) => f.id));
       sendingRef.current = true;
       setSending(true);
       setErr("");
       try {
-        const res = await onCustomSendPrompt(trimmed);
+        const res = await onCustomSendPrompt(
+          trimmed,
+          attachments.length > 0 ? attachments : undefined
+        );
         if (unmountedRef.current) return;
         if (res.locked) {
           return;
@@ -1531,8 +1623,29 @@ export function SessionChatView({
           return;
         }
         setInput((prev) => (prev === textToSend ? "" : prev));
+        if (sentImageIds.size > 0) {
+          const remainingImages: ComposerImageDraft[] = [];
+          for (const img of attachedImagesRef.current) {
+            if (sentImageIds.has(img.id)) {
+              revokeImageDraft(img);
+            } else {
+              remainingImages.push(img);
+            }
+          }
+          attachedImagesRef.current = remainingImages;
+          setAttachedImages(remainingImages);
+        }
+        if (sentFileIds.size > 0) {
+          const remainingFiles = attachedFilesRef.current.filter((f) => !sentFileIds.has(f.id));
+          attachedFilesRef.current = remainingFiles;
+          setAttachedFiles(remainingFiles);
+        }
         setActiveMention(null);
         setActiveSlash(null);
+        pendingOwnSendScrollRef.current = true;
+        isNearBottomRef.current = true;
+        setShowJumpLatest(false);
+        scrollToBottom("smooth", true);
         onSessionChanged();
       } catch (e: unknown) {
         if (!unmountedRef.current) {
@@ -1641,6 +1754,7 @@ export function SessionChatView({
         }));
         setDismissedErrorKey("");
         setLastSignalAtSec(Math.floor(Date.now() / 1000));
+        pendingOwnSendScrollRef.current = true;
         isNearBottomRef.current = true;
         if (resp.payload?.rebound_session_id && resp.payload.summary) {
           setOptimisticUserMsgs([]);
@@ -2149,13 +2263,15 @@ export function SessionChatView({
   ]);
 
   return (
-    <div className="flex flex-col h-dvh md:h-full bg-canvas">
+    <div className="flex flex-col h-full min-h-0 bg-canvas">
       <SessionChatHeader
         session={session}
         effectiveSession={effectiveSession}
         sessionKey={sessionKey}
         pinnedSessions={pinnedSessions}
         embeddedInTab={embeddedInTab}
+        hideAbortButton={hideAbortButton}
+        hidePinButton={hidePinButton}
         externalSourceLabel={externalSourceLabel}
         isActiveTurn={isActiveTurn}
         isNativeControl={isNativeControl}
@@ -2227,7 +2343,13 @@ export function SessionChatView({
           dragActive ? "ring-2 ring-inset ring-accent bg-accent-subtle" : ""
         }`}
         onDragOver={(e) => {
-          if (sending || !supportsImages || !Array.from(e.dataTransfer.types).includes("Files")) return;
+          if (
+            sending ||
+            attachmentsDisabled ||
+            !supportsImages ||
+            !Array.from(e.dataTransfer.types).includes("Files")
+          )
+            return;
           e.preventDefault();
           e.dataTransfer.dropEffect = "copy";
           if (!dragActive) setDragActive(true);
@@ -2239,7 +2361,13 @@ export function SessionChatView({
           }
         }}
         onDrop={(e) => {
-          if (sending || !supportsImages || !Array.from(e.dataTransfer.types).includes("Files")) return;
+          if (
+            sending ||
+            attachmentsDisabled ||
+            !supportsImages ||
+            !Array.from(e.dataTransfer.types).includes("Files")
+          )
+            return;
           e.preventDefault();
           setDragActive(false);
           const dropped = Array.from(e.dataTransfer.files).filter((f) =>

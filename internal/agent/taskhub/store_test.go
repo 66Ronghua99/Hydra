@@ -2236,3 +2236,92 @@ func TestClaimNextReadyEnforcesBotTrustAndEnabledAtomically(t *testing.T) {
 		t.Fatalf("expected trusted+enabled global bot to claim project fallback task, got task=%+v run=%+v err=%v", globalClaimed, globalRun, err)
 	}
 }
+
+func TestStoreUpdateTaskGroupDelegationEquivalence(t *testing.T) {
+	ctx := context.Background()
+	st, err := OpenStore(filepath.Join(t.TempDir(), "tasks.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer st.Close()
+
+	// Validation errors before DB lookup.
+	if _, err := st.UpdateTaskGroup(ctx, TaskGroup{}); err == nil {
+		t.Fatalf("expected error for empty task group id")
+	}
+	if _, err := st.UpdateTaskGroup(ctx, TaskGroup{ID: "tg-missing", Status: "bogus"}); err == nil {
+		t.Fatalf("expected error for invalid status")
+	}
+	if _, err := st.UpdateTaskGroup(ctx, TaskGroup{ID: "tg-missing", BotLimits: map[string]int{"": 1}}); err == nil {
+		t.Fatalf("expected error for empty bot_limits key")
+	}
+	if _, err := st.UpdateTaskGroup(ctx, TaskGroup{ID: "tg-missing", BotLimits: map[string]int{"dev-bot": -1}}); err == nil {
+		t.Fatalf("expected error for negative bot_limits value")
+	}
+	if _, err := st.UpdateTaskGroup(ctx, TaskGroup{ID: "tg-missing", Title: "New"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing group, got %v", err)
+	}
+
+	grp, err := st.CreateTaskGroup(ctx, TaskGroup{
+		ProjectRoot: "/repo/update-eq",
+		Title:       "Initial Title",
+		Description: "Initial Desc",
+		Status:      TaskGroupStatusDraft,
+		Context:     map[string]any{"branch": "dev"},
+		BotLimits:   map[string]int{"dev-bot": 2},
+	})
+	if err != nil {
+		t.Fatalf("CreateTaskGroup: %v", err)
+	}
+
+	// Partial update with nil maps and empty strings preserves existing fields.
+	preserved, err := st.UpdateTaskGroup(ctx, TaskGroup{
+		ID:    grp.ID,
+		Title: "   ",
+	})
+	if err != nil {
+		t.Fatalf("UpdateTaskGroup(preserve): %v", err)
+	}
+	if preserved.Title != "Initial Title" || preserved.Description != "Initial Desc" || preserved.Status != TaskGroupStatusDraft {
+		t.Fatalf("expected existing scalar fields preserved, got %+v", preserved)
+	}
+	if preserved.Context["branch"] != "dev" || preserved.BotLimits["dev-bot"] != 2 {
+		t.Fatalf("expected existing maps preserved, got context=%v limits=%v", preserved.Context, preserved.BotLimits)
+	}
+
+	// Full update with non-nil fields replaces values and transitions status without allowedFrom guard.
+	updated, err := st.UpdateTaskGroup(ctx, TaskGroup{
+		ID:          grp.ID,
+		Title:       "Updated Title",
+		Description: "Updated Desc",
+		Status:      TaskGroupStatusPaused,
+		Context:     map[string]any{"branch": "feat/split"},
+		BotLimits:   map[string]int{"dev-bot": 1, "review-bot": 3},
+	})
+	if err != nil {
+		t.Fatalf("UpdateTaskGroup(full): %v", err)
+	}
+	if updated.Title != "Updated Title" || updated.Description != "Updated Desc" || updated.Status != TaskGroupStatusPaused {
+		t.Fatalf("unexpected updated scalar fields: %+v", updated)
+	}
+	if updated.Context["branch"] != "feat/split" || updated.BotLimits["dev-bot"] != 1 || updated.BotLimits["review-bot"] != 3 {
+		t.Fatalf("unexpected updated maps: context=%v limits=%v", updated.Context, updated.BotLimits)
+	}
+
+	// Non-nil empty maps clear existing context/bot_limits.
+	cleared, err := st.UpdateTaskGroup(ctx, TaskGroup{
+		ID:        grp.ID,
+		Context:   map[string]any{},
+		BotLimits: map[string]int{},
+	})
+	if err != nil {
+		t.Fatalf("UpdateTaskGroup(clear maps): %v", err)
+	}
+	reloaded, err := st.GetTaskGroup(ctx, cleared.ID)
+	if err != nil {
+		t.Fatalf("GetTaskGroup: %v", err)
+	}
+	if len(reloaded.Context) != 0 || len(reloaded.BotLimits) != 0 {
+		t.Fatalf("expected cleared maps after reload, got context=%v limits=%v", reloaded.Context, reloaded.BotLimits)
+	}
+}

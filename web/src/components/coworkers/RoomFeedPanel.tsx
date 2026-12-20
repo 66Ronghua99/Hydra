@@ -6,6 +6,7 @@ import {
   ActionPostWorkroomMessage,
   ActionResumeWorkroom,
   ActionUnarchiveWorkroom,
+  type FileTreeEntry,
   type HydraClient,
   type ParsedFileLink,
   type PostWorkroomMessageRequest,
@@ -16,6 +17,18 @@ import {
   type WorkroomSummary,
 } from "@hydra/protocol";
 import { useChatComposerKeyboard } from "../../utils/composerKeyboard.js";
+import {
+  MAX_PROMPT_FILES,
+  MAX_PROMPT_IMAGES,
+  MAX_TOTAL_IMAGE_BYTES,
+  fileDraftKey,
+  processImageFile,
+  revokeImageDraft,
+  revokeImageDrafts,
+  toProtocolAttachments,
+  type ComposerFileDraft,
+  type ComposerImageDraft,
+} from "../../utils/imageAttachment.js";
 import { dispatchSignedCoworkerAction } from "./coworkerUtils.js";
 import {
   getBusyTargetedMembers,
@@ -71,6 +84,17 @@ export function RoomFeedPanel({
   const [recipientsManuallySet, setRecipientsManuallySet] = useState(false);
   const [quotedMsg, setQuotedMsg] = useState<WorkroomMessage | null>(null);
   const [draftBody, setDraftBody] = useState("");
+  const [attachedImages, setAttachedImages] = useState<ComposerImageDraft[]>([]);
+  const attachedImagesRef = useRef<ComposerImageDraft[]>([]);
+  const [attachedFiles, setAttachedFiles] = useState<ComposerFileDraft[]>([]);
+  const attachedFilesRef = useRef<ComposerFileDraft[]>([]);
+  const [processingImages, setProcessingImages] = useState(false);
+  const processingImagesCountRef = useRef<number>(0);
+  const attachmentGenRef = useRef<number>(0);
+  const [filePickerOpen, setFilePickerOpen] = useState(false);
+  const [dragActive, setDragActive] = useState(false);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
   const [bannerBusy, setBannerBusy] = useState<WorkroomBannerActionKind | null>(null);
@@ -85,6 +109,10 @@ export function RoomFeedPanel({
     unmountedRef.current = false;
     return () => {
       unmountedRef.current = true;
+      attachmentGenRef.current += 1;
+      revokeImageDrafts(attachedImagesRef.current);
+      attachedImagesRef.current = [];
+      attachedFilesRef.current = [];
     };
   }, []);
 
@@ -113,6 +141,16 @@ export function RoomFeedPanel({
     setRecipientsManuallySet(false);
     setQuotedMsg(null);
     setDraftBody("");
+    attachmentGenRef.current += 1;
+    processingImagesCountRef.current = 0;
+    setProcessingImages(false);
+    revokeImageDrafts(attachedImagesRef.current);
+    attachedImagesRef.current = [];
+    attachedFilesRef.current = [];
+    setAttachedImages([]);
+    setAttachedFiles([]);
+    setFilePickerOpen(false);
+    setDragActive(false);
     sendingRef.current = false;
     setSending(false);
     setBannerBusy(null);
@@ -144,6 +182,13 @@ export function RoomFeedPanel({
   const showActionBanner = shouldShowWorkroomActionBanner(workroom);
   const isArchived = workroom.status === "archived";
 
+  const attachedFilePathSet = useMemo(
+    () => new Set(attachedFiles.filter((f) => !f.startLine).map((f) => f.path)),
+    [attachedFiles]
+  );
+  const hasAttachments = attachedImages.length > 0 || attachedFiles.length > 0;
+  const hasSendableContent = draftBody.trim().length > 0 || hasAttachments;
+
   const { recipients: effectiveRecipients, fromMention: recipientsFromMention } = useMemo(
     () =>
       resolveComposerRecipients({
@@ -159,19 +204,143 @@ export function RoomFeedPanel({
     () =>
       getBusyTargetedMembers({
         draftBody,
+        hasAttachments,
         effectiveRecipients,
         room: workroom,
       }),
-    [draftBody, effectiveRecipients, workroom]
+    [draftBody, hasAttachments, effectiveRecipients, workroom]
   );
 
-  const registerMessageNode = useCallback((msgId: number, node: HTMLElement | null) => {
-    if (node) {
-      msgNodeRefs.current.set(msgId, node);
-    } else {
-      msgNodeRefs.current.delete(msgId);
-    }
-  }, [msgNodeRefs]);
+  const registerMessageNode = useCallback(
+    (msgId: number, node: HTMLElement | null) => {
+      if (node) {
+        msgNodeRefs.current.set(msgId, node);
+      } else {
+        msgNodeRefs.current.delete(msgId);
+      }
+    },
+    [msgNodeRefs]
+  );
+
+  const addImageFiles = useCallback(
+    async (rawFiles: FileList | File[]) => {
+      const list = Array.from(rawFiles);
+      if (list.length === 0) return;
+      const gen = attachmentGenRef.current;
+      processingImagesCountRef.current += 1;
+      setProcessingImages(true);
+      setError("");
+      const processed: ComposerImageDraft[] = [];
+      try {
+        for (const file of list) {
+          if (gen !== attachmentGenRef.current || unmountedRef.current) {
+            revokeImageDrafts(processed);
+            return;
+          }
+          const draft = await processImageFile(file);
+          if (gen !== attachmentGenRef.current || unmountedRef.current) {
+            revokeImageDraft(draft);
+            revokeImageDrafts(processed);
+            return;
+          }
+          processed.push(draft);
+        }
+
+        const current = attachedImagesRef.current;
+        let currentCount = current.length;
+        let currentBytes = current.reduce((sum, img) => sum + img.sizeBytes, 0);
+        const accepted: ComposerImageDraft[] = [];
+        let limitErr = "";
+
+        for (const draft of processed) {
+          if (currentCount >= MAX_PROMPT_IMAGES) {
+            revokeImageDraft(draft);
+            if (!limitErr) {
+              limitErr = t("chat.view.errMaxImages", { max: MAX_PROMPT_IMAGES });
+            }
+            continue;
+          }
+          if (currentBytes + draft.sizeBytes > MAX_TOTAL_IMAGE_BYTES) {
+            revokeImageDraft(draft);
+            if (!limitErr) {
+              limitErr = t("chat.view.errImageBytesLimit");
+            }
+            continue;
+          }
+          accepted.push(draft);
+          currentCount += 1;
+          currentBytes += draft.sizeBytes;
+        }
+        if (limitErr) {
+          setError(limitErr);
+        }
+        if (accepted.length > 0) {
+          const next = [...current, ...accepted];
+          attachedImagesRef.current = next;
+          setAttachedImages(next);
+        }
+      } catch (e) {
+        revokeImageDrafts(processed);
+        if (!unmountedRef.current && gen === attachmentGenRef.current) {
+          setError(e instanceof Error ? e.message : t("chat.view.errAttachImage"));
+        }
+      } finally {
+        if (!unmountedRef.current && gen === attachmentGenRef.current) {
+          processingImagesCountRef.current = Math.max(0, processingImagesCountRef.current - 1);
+          setProcessingImages(processingImagesCountRef.current > 0);
+        }
+      }
+    },
+    [t]
+  );
+
+  const removeAttachedImage = useCallback((id: string) => {
+    const next = attachedImagesRef.current.filter((img) => {
+      if (img.id === id) {
+        revokeImageDraft(img);
+        return false;
+      }
+      return true;
+    });
+    attachedImagesRef.current = next;
+    setAttachedImages(next);
+  }, []);
+
+  const addProjectFile = useCallback(
+    (entry: FileTreeEntry) => {
+      const cleanPath = entry.path.trim();
+      if (!cleanPath) return;
+      const key = fileDraftKey(cleanPath);
+      const current = attachedFilesRef.current;
+      if (current.some((f) => fileDraftKey(f.path, f.startLine, f.endLine) === key)) {
+        setFilePickerOpen(false);
+        return;
+      }
+      if (current.length >= MAX_PROMPT_FILES) {
+        setError(t("chat.view.errMaxFiles", { max: MAX_PROMPT_FILES }));
+        setFilePickerOpen(false);
+        return;
+      }
+      const next: ComposerFileDraft[] = [
+        ...current,
+        {
+          id: `file-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          path: cleanPath,
+        },
+      ];
+      attachedFilesRef.current = next;
+      setAttachedFiles(next);
+      setFilePickerOpen(false);
+      requestAnimationFrame(() => textareaRef.current?.focus());
+    },
+    [t]
+  );
+
+  const removeAttachedFile = useCallback((id: string) => {
+    const next = attachedFilesRef.current.filter((f) => f.id !== id);
+    attachedFilesRef.current = next;
+    setAttachedFiles(next);
+  }, []);
 
   const toggleRefreshMarker = (msgId: number) => {
     setExpandedRefreshes((prev) => ({ ...prev, [msgId]: !prev[msgId] }));
@@ -199,9 +368,23 @@ export function RoomFeedPanel({
   };
 
   const handleSend = async () => {
-    const body = draftBody.trim();
-    if (!body || isArchived || writesDisabled || sendingRef.current) return;
+    const rawDraft = draftBody;
+    const body = rawDraft.trim();
+    const sentImages = attachedImagesRef.current;
+    const sentFiles = attachedFilesRef.current;
+    const attachments = toProtocolAttachments(sentImages, sentFiles);
+    if (
+      (!body && attachments.length === 0) ||
+      isArchived ||
+      writesDisabled ||
+      sendingRef.current ||
+      processingImages
+    ) {
+      return;
+    }
     const targetRoomId = workroom.id;
+    const sentImageIds = new Set(sentImages.map((img) => img.id));
+    const sentFileIds = new Set(sentFiles.map((f) => f.id));
     sendingRef.current = true;
     setSending(true);
     setError("");
@@ -211,6 +394,7 @@ export function RoomFeedPanel({
         recipients: effectiveRecipients,
         body_md: body,
         ref_msg_id: quotedMsg?.id,
+        ...(attachments.length > 0 ? { attachments } : {}),
       };
       const res = await dispatchSignedCoworkerAction<PostWorkroomMessageResponse>({
         client,
@@ -229,7 +413,25 @@ export function RoomFeedPanel({
         return;
       }
       markPendingOwnSendScroll();
-      setDraftBody("");
+      setDraftBody((prev) => (prev === rawDraft ? "" : prev));
+      if (sentImageIds.size > 0) {
+        const remainingImages: ComposerImageDraft[] = [];
+        for (const img of attachedImagesRef.current) {
+          if (sentImageIds.has(img.id)) {
+            revokeImageDraft(img);
+          } else {
+            remainingImages.push(img);
+          }
+        }
+        attachedImagesRef.current = remainingImages;
+        setAttachedImages(remainingImages);
+      }
+      if (sentFileIds.size > 0) {
+        const remainingFiles = attachedFilesRef.current.filter((f) => !sentFileIds.has(f.id));
+        attachedFilesRef.current = remainingFiles;
+        setAttachedFiles(remainingFiles);
+      }
+      setFilePickerOpen(false);
       setQuotedMsg(null);
       setRecipientsManuallySet(false);
       setRecipients(getDefaultComposerRecipients(workroom));
@@ -249,7 +451,7 @@ export function RoomFeedPanel({
   };
 
   const composerKeyboard = useChatComposerKeyboard({
-    canSubmit: !isArchived && !writesDisabled && !sending && draftBody.trim().length > 0,
+    canSubmit: !isArchived && !writesDisabled && !sending && !processingImages && hasSendableContent,
     onSubmit: () => void handleSend(),
   });
 
@@ -420,21 +622,44 @@ export function RoomFeedPanel({
       </div>
 
       <RoomFeedComposer
+        client={client}
+        machineId={machineId}
         workroom={workroom}
+        primaryPath={primaryPath}
         isArchived={isArchived}
         writesDisabled={writesDisabled}
         sending={sending}
+        processingImages={processingImages}
         error={error}
         quotedMsg={quotedMsg}
         draftBody={draftBody}
+        attachedImages={attachedImages}
+        attachedFiles={attachedFiles}
+        attachedFilePathSet={attachedFilePathSet}
+        filePickerOpen={filePickerOpen}
+        dragActive={dragActive}
+        hasSendableContent={hasSendableContent}
         effectiveRecipients={effectiveRecipients}
         recipientsFromMention={recipientsFromMention}
         busyTargetedMembers={busyTargetedMembers}
         composerKeyboard={composerKeyboard}
+        imageInputRef={imageInputRef}
+        textareaRef={textareaRef}
         t={t}
         onDraftBodyChange={setDraftBody}
         onClearQuote={() => setQuotedMsg(null)}
         onToggleRecipient={toggleRecipient}
+        onAddImageFiles={(files) => void addImageFiles(files)}
+        onRemoveAttachedImage={removeAttachedImage}
+        onAddProjectFile={addProjectFile}
+        onRemoveAttachedFile={removeAttachedFile}
+        onToggleFilePicker={() => setFilePickerOpen((v) => !v)}
+        onCloseFilePicker={() => {
+          setFilePickerOpen(false);
+          requestAnimationFrame(() => textareaRef.current?.focus());
+        }}
+        onDragActiveChange={setDragActive}
+        onDropNonImageError={() => setError(t("chat.view.errOnlyImagesDrop"))}
         onSend={() => void handleSend()}
       />
     </div>

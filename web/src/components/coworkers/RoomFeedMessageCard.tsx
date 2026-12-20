@@ -4,11 +4,14 @@ import {
   ChevronDown,
   ChevronRight,
   CornerUpRight,
+  FileCode2,
+  Image as ImageIcon,
   RefreshCw,
   Star,
 } from "lucide-react";
 import type { ParsedFileLink, WorkroomMessage, WorkroomSummary } from "@hydra/protocol";
 import { MarkdownContent } from "../MarkdownContent.js";
+import { formatAttachmentBytes } from "../../utils/imageAttachment.js";
 import {
   formatRelativeTime,
   getCoworkerColorToken,
@@ -250,13 +253,83 @@ export function RoomFeedMessageCard({
       )}
 
       {/* Markdown Body */}
-      <div className="text-xs text-fg leading-relaxed">
-        <MarkdownContent
-          markdown={msg.body_md}
-          projectPath={primaryPath}
-          onOpenFileLink={onOpenFileLink ?? (() => {})}
-        />
-      </div>
+      {msg.body_md.trim().length > 0 && (
+        <div className="text-xs text-fg leading-relaxed">
+          <MarkdownContent
+            markdown={msg.body_md}
+            projectPath={primaryPath}
+            onOpenFileLink={onOpenFileLink ?? (() => {})}
+          />
+        </div>
+      )}
+
+      {/* Lightweight Message Attachments (never depends on data_base64) */}
+      {msg.attachments && msg.attachments.length > 0 && (
+        <div
+          data-testid={`workroom-msg-attachments-${msg.id}`}
+          aria-label={t("feed.attachmentsAria")}
+          className="flex flex-wrap items-center gap-1.5"
+        >
+          {msg.attachments.map((att, attIdx) => {
+            if (att.type === "image") {
+              const label = att.name?.trim() || t("feed.attachmentImageFallback");
+              const sizeText =
+                typeof att.size_bytes === "number" && att.size_bytes > 0
+                  ? formatAttachmentBytes(att.size_bytes)
+                  : "";
+              return (
+                <span
+                  key={`img-${attIdx}-${label}`}
+                  data-testid={`workroom-msg-image-${msg.id}-${attIdx}`}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-elevated px-2 py-1 text-[11px] text-fg-secondary max-w-[240px]"
+                  title={sizeText ? `${label} (${sizeText})` : label}
+                >
+                  <ImageIcon className="h-3.5 w-3.5 text-fg-muted shrink-0" />
+                  <span className="truncate font-medium text-fg">{label}</span>
+                  {sizeText && (
+                    <span className="text-[10px] text-fg-muted tabular-nums shrink-0">
+                      {sizeText}
+                    </span>
+                  )}
+                </span>
+              );
+            }
+            if (att.type === "project_file") {
+              const lineLabel =
+                att.start_line && att.start_line > 0
+                  ? att.end_line && att.end_line > att.start_line
+                    ? `:L${att.start_line}-L${att.end_line}`
+                    : `:L${att.start_line}`
+                  : "";
+              return (
+                <button
+                  key={`file-${attIdx}-${att.path}`}
+                  type="button"
+                  data-testid={`workroom-msg-file-${msg.id}-${attIdx}`}
+                  onClick={() =>
+                    onOpenFileLink?.({
+                      path: att.path,
+                      startLine: att.start_line,
+                      endLine: att.end_line,
+                    })
+                  }
+                  title={t("feed.openAttachedFileTitle", {
+                    path: `${att.path}${lineLabel}`,
+                  })}
+                  className="inline-flex items-center gap-1 rounded-lg border border-accent-line bg-accent-subtle hover:opacity-90 px-2 py-1 font-mono text-[11px] text-accent-text max-w-[260px] transition"
+                >
+                  <FileCode2 className="h-3.5 w-3.5 shrink-0" />
+                  <span className="truncate">
+                    @{att.path}
+                    {lineLabel && <span className="opacity-80">{lineLabel}</span>}
+                  </span>
+                </button>
+              );
+            }
+            return null;
+          })}
+        </div>
+      )}
     </article>
   );
 }

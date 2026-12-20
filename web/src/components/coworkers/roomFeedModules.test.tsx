@@ -5,6 +5,7 @@ import type { WorkroomMember, WorkroomMessage, WorkroomSummary } from "@hydra/pr
 import {
   formatRecipientBadge,
   getAddressedMembersForMessage,
+  getBusyTargetedMembers,
   getPrimaryWorkspacePath,
   kindBadgeLabel,
   resolveSenderLabel,
@@ -253,5 +254,142 @@ describe("RoomFeed stateless presentational subcomponents", () => {
     expect(html).toContain('data-testid="composer-mention-sync-hint"');
     expect(html).toContain('data-testid="composer-busy-queue-hint"');
     expect(html).toContain("Quoted context");
+  });
+
+  it("renders RoomFeedMessageCard lightweight image/@file attachments and omits empty body on attachment-only messages", () => {
+    const room = makeRoom();
+    const mixedHtml = renderToStaticMarkup(
+      <RoomFeedMessageCard
+        msg={makeMsg(20, {
+          sender_type: "owner",
+          sender_id: "owner",
+          recipients: ["lead"],
+          body_md: "Review attached files",
+          attachments: [
+            { type: "image", mime_type: "image/png", name: "shot.png", size_bytes: 2048 },
+            { type: "project_file", path: "src/index.ts", start_line: 5, end_line: 12 },
+          ],
+        })}
+        workroom={room}
+        primaryPath="/repo/hydra"
+        isArchived={false}
+        expanded={false}
+        isJumpHighlighted={false}
+        locale="en"
+        t={tEn}
+        onToggleRefreshMarker={vi.fn()}
+        onQuoteForward={vi.fn()}
+        onOpenFileLink={vi.fn()}
+        registerMessageNode={vi.fn()}
+      />
+    );
+    expect(mixedHtml).toContain('data-testid="workroom-msg-attachments-20"');
+    expect(mixedHtml).toContain('data-testid="workroom-msg-image-20-0"');
+    expect(mixedHtml).toContain("shot.png");
+    expect(mixedHtml).toContain("2 KB");
+    expect(mixedHtml).toContain('data-testid="workroom-msg-file-20-1"');
+    expect(mixedHtml).toContain("@src/index.ts");
+    expect(mixedHtml).toContain(":L5-L12");
+
+    const pureAttachmentHtml = renderToStaticMarkup(
+      <RoomFeedMessageCard
+        msg={makeMsg(21, {
+          sender_type: "owner",
+          sender_id: "owner",
+          recipients: ["lead"],
+          body_md: "   ",
+          attachments: [
+            { type: "image", mime_type: "image/jpeg", name: "only.jpg", size_bytes: 512 },
+          ],
+        })}
+        workroom={room}
+        primaryPath="/repo/hydra"
+        isArchived={false}
+        expanded={false}
+        isJumpHighlighted={false}
+        locale="en"
+        t={tEn}
+        onToggleRefreshMarker={vi.fn()}
+        onQuoteForward={vi.fn()}
+        registerMessageNode={vi.fn()}
+      />
+    );
+    expect(pureAttachmentHtml).toContain('data-testid="workroom-msg-attachments-21"');
+    expect(pureAttachmentHtml).toContain("only.jpg");
+    expect(pureAttachmentHtml).toContain("512 B");
+    expect(pureAttachmentHtml).not.toContain("leading-relaxed");
+  });
+
+  it("gates RoomFeedComposer attachment buttons, drag hint, pure-attachment Send, and busy-member hint", () => {
+    const room = makeRoom({
+      members: [makeMember("lead", { status: "running" }), makeMember("dev")],
+    });
+    const kb = {
+      onCompositionStart: vi.fn(),
+      onCompositionEnd: vi.fn(),
+      onBlur: vi.fn(),
+      onKeyDown: vi.fn(),
+    };
+
+    const noWsHtml = renderToStaticMarkup(
+      <RoomFeedComposer
+        workroom={{ ...room, workspaces: [] }}
+        primaryPath=""
+        isArchived={false}
+        writesDisabled={false}
+        sending={false}
+        error=""
+        quotedMsg={null}
+        draftBody=""
+        dragActive={true}
+        attachedImages={[
+          {
+            id: "img-1",
+            name: "pure.png",
+            mimeType: "image/png",
+            dataBase64: "AAAA",
+            sizeBytes: 68,
+            previewUrl: "blob:pure",
+          },
+        ]}
+        effectiveRecipients={["lead"]}
+        recipientsFromMention={false}
+        busyTargetedMembers={[]}
+        composerKeyboard={kb}
+        t={tEn}
+        onDraftBodyChange={vi.fn()}
+        onClearQuote={vi.fn()}
+        onToggleRecipient={vi.fn()}
+        onSend={vi.fn()}
+      />
+    );
+    expect(noWsHtml).toContain('data-testid="feed-attach-image-btn"');
+    expect(noWsHtml).toContain('data-testid="feed-image-input"');
+    expect(noWsHtml).toContain('data-testid="feed-attach-file-btn"');
+    expect(noWsHtml).toMatch(
+      /<button[^>]*data-testid="feed-attach-file-btn"[^>]*disabled=""|<button[^>]*disabled=""[^>]*data-testid="feed-attach-file-btn"/
+    );
+    expect(noWsHtml).toContain('title="Mount a workspace to attach project files"');
+    expect(noWsHtml).toContain("Drop images to attach");
+    // Pure attachment enables Send button even when draftBody is empty.
+    expect(noWsHtml).not.toMatch(/<button[^>]*disabled=""[^>]*title="Send \(Enter\)"/);
+
+    // getBusyTargetedMembers respects hasAttachments when draftBody is empty.
+    expect(
+      getBusyTargetedMembers({
+        draftBody: "",
+        hasAttachments: true,
+        effectiveRecipients: ["lead"],
+        room,
+      }).map((m) => m.coworker_id)
+    ).toEqual(["lead"]);
+    expect(
+      getBusyTargetedMembers({
+        draftBody: "",
+        hasAttachments: false,
+        effectiveRecipients: ["lead"],
+        room,
+      })
+    ).toEqual([]);
   });
 });

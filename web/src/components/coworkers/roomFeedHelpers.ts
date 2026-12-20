@@ -92,11 +92,12 @@ export function resolveComposerRecipients(opts: {
 
 export function getBusyTargetedMembers(opts: {
   draftBody: string;
+  hasAttachments?: boolean;
   effectiveRecipients: ReadonlyArray<string>;
   room: Pick<WorkroomSummary, "status" | "members">;
 }): WorkroomSummary["members"] {
-  const { draftBody, effectiveRecipients, room } = opts;
-  if (room.status === "archived" || draftBody.trim().length === 0) {
+  const { draftBody, hasAttachments = false, effectiveRecipients, room } = opts;
+  if (room.status === "archived" || (draftBody.trim().length === 0 && !hasAttachments)) {
     return [];
   }
   const targetSet = effectiveRecipients.includes("all")
