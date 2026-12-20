@@ -311,6 +311,8 @@ export const EN_CHAT = {
   "chat.ctrlCmd.notice.availableModes": "Available execution modes: {{options}}",
   "chat.ctrlCmd.err.renameReadOnly": "Machine is in Read-Only mode; cannot rename session",
   "chat.ctrlCmd.err.renameFailed": "Failed to rename session",
+  "chat.ctrlCmd.err.rewindRequiresNative": "Switch to Native Takeover to rewind session",
+  "chat.ctrlCmd.err.rewindWaitTurn": "Wait for current turn to finish before rewinding",
   "chat.ctrlCmd.err.noRewindPoints": "No rewindable user messages available in this session yet",
   "chat.ctrlCmd.err.notGitRepo": "Current project is not a Git repository",
   "chat.ctrlCmd.err.noMessagesExport": "No loaded messages to export",

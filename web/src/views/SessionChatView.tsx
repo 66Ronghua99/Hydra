@@ -64,13 +64,11 @@ import {
   type SlashSelectMode,
 } from "../components/SlashCommandPopover.js";
 import {
-  buildSessionMarkdownExport,
+  executeControlSlashCommandAction,
   isZeroArgControlCommand,
-  matchEffortOption,
-  matchModeOption,
-  matchModelOption,
   mergeControlAndCLISlashCommands,
   parseControlSlashCommand,
+  type ControlCommandExecutionContext,
   type ParsedControlSlashCommand,
 } from "../utils/controlSlashCommands.js";
 import {
@@ -1246,7 +1244,15 @@ export function SessionChatView({
     }, 4000);
   }, []);
 
-  const toggleWatch = async () => {
+  const machineReadOnly = machine?.mode === "readonly";
+  const machineOffline = Boolean(machine && !machine.online);
+
+  const toggleWatch = async (): Promise<boolean> => {
+    if (machineOffline) {
+      setErr(t("chat.view.machineOffline"));
+      return false;
+    }
+    const startedSessionKey = sessionKey;
     setWatchBusy(true);
     setErr("");
     try {
@@ -1255,23 +1261,38 @@ export function SessionChatView({
         session_id: session.session_id,
         watched: !session.watched,
       });
+      if (unmountedRef.current) return false;
+      const isStillActive = activeSessionKeyRef.current === startedSessionKey;
       if (resp.error) {
-        setErr(`${resp.error.code}: ${resp.error.message}`);
-      } else {
-        onSessionChanged();
+        if (isStillActive) {
+          setErr(`${resp.error.code}: ${resp.error.message}`);
+        }
+        return false;
       }
+      onSessionChanged();
+      return isStillActive;
     } catch (e) {
-      setErr(e instanceof Error ? e.message : t("chat.view.errToggleWatch"));
+      if (!unmountedRef.current && activeSessionKeyRef.current === startedSessionKey) {
+        setErr(e instanceof Error ? e.message : t("chat.view.errToggleWatch"));
+      }
+      return false;
     } finally {
-      setWatchBusy(false);
+      if (!unmountedRef.current && activeSessionKeyRef.current === startedSessionKey) {
+        setWatchBusy(false);
+      }
     }
   };
 
-  const updateSessionConfig = async (patch: ConfigUpdatePatch) => {
+  const updateSessionConfig = async (patch: ConfigUpdatePatch): Promise<boolean> => {
+    if (machineOffline) {
+      setErr(t("chat.view.machineOffline"));
+      return false;
+    }
     if (!vault.isUnlocked()) {
       onRequestUnlock();
-      return;
+      return false;
     }
+    const startedSessionKey = sessionKey;
     setConfigBusy(true);
     setErr("");
     try {
@@ -1295,16 +1316,28 @@ export function SessionChatView({
         "set_session_config",
         signed
       );
+      if (unmountedRef.current) return false;
+      const isStillActive = activeSessionKeyRef.current === startedSessionKey;
       if (resp.error) {
-        setErr(`${resp.error.code}: ${resp.error.message}`);
-      } else if (resp.payload) {
-        setLiveConfig(resp.payload);
-        onSessionChanged();
+        if (isStillActive) {
+          setErr(`${resp.error.code}: ${resp.error.message}`);
+        }
+        return false;
       }
+      if (isStillActive && resp.payload) {
+        setLiveConfig(resp.payload);
+      }
+      onSessionChanged();
+      return isStillActive;
     } catch (e) {
-      setErr(e instanceof Error ? e.message : t("chat.view.errUpdateConfig"));
+      if (!unmountedRef.current && activeSessionKeyRef.current === startedSessionKey) {
+        setErr(e instanceof Error ? e.message : t("chat.view.errUpdateConfig"));
+      }
+      return false;
     } finally {
-      setConfigBusy(false);
+      if (!unmountedRef.current && activeSessionKeyRef.current === startedSessionKey) {
+        setConfigBusy(false);
+      }
     }
   };
 
@@ -1554,9 +1587,6 @@ export function SessionChatView({
     [activeMention, addProjectFile, input]
   );
 
-  const machineReadOnly = machine?.mode === "readonly";
-  const machineOffline = Boolean(machine && !machine.online);
-
   useEffect(() => {
     setTitleOverride(null);
   }, [sessionKey, session.title]);
@@ -1640,220 +1670,28 @@ export function SessionChatView({
     ]
   );
 
-  const executeControlSlashCommand = useCallback(
-    async (parsed: ParsedControlSlashCommand) => {
-      setErr("");
-      switch (parsed.name) {
-        case "rename": {
-          if (!parsed.args) {
-            if (machineReadOnly) {
-              setErr(t("chat.ctrlCmd.err.renameReadOnly"));
-              return;
-            }
-            if (machineOffline) {
-              setErr(t("chat.view.machineOffline"));
-              return;
-            }
-            setEditingTitle(true);
-            return;
-          }
-          await handleRenameSession(parsed.args);
-          return;
-        }
-        case "fork": {
-          await forkFrom();
-          return;
-        }
-        case "rewind": {
-          const latestUser = [...messagesRef.current]
-            .reverse()
-            .find((m) => m.role === "user" && !m.pending);
-          if (!latestUser) {
-            setErr(t("chat.ctrlCmd.err.noRewindPoints"));
-            return;
-          }
-          setRewindErr("");
-          setRewindTarget(latestUser);
-          return;
-        }
-        case "new": {
-          if (!onOpenNewSession) {
-            setErr(t("chat.ctrlCmd.err.newUnavailable"));
-            return;
-          }
-          onOpenNewSession({
-            machineId: session.machine_id,
-            projectPath: session.project_path,
-            agent: session.agent_type,
-          });
-          return;
-        }
-        case "diff": {
-          if (!session.is_git_repo) {
-            setErr(t("chat.ctrlCmd.err.notGitRepo"));
-            return;
-          }
-          if (onOpenDiffTab) {
-            onOpenDiffTab();
-          } else {
-            setShowDiff(true);
-          }
-          return;
-        }
-        case "pin": {
-          const nextPinned = !effectiveSession.pinned;
-          onTogglePin(effectiveSession);
-          showCtrlNotice(
-            nextPinned ? t("chat.ctrlCmd.notice.pinned") : t("chat.ctrlCmd.notice.unpinned")
-          );
-          return;
-        }
-        case "watch": {
-          const nextWatched = !session.watched;
-          await toggleWatch();
-          showCtrlNotice(
-            nextWatched ? t("chat.ctrlCmd.notice.watchOn") : t("chat.ctrlCmd.notice.watchOff")
-          );
-          return;
-        }
-        case "export": {
-          const loaded = messagesRef.current.filter((m) => !m.pending);
-          if (loaded.length === 0) {
-            setErr(t("chat.ctrlCmd.err.noMessagesExport"));
-            return;
-          }
-          const { filename, markdown } = buildSessionMarkdownExport(effectiveSession, loaded);
-          if (typeof document !== "undefined" && typeof URL !== "undefined") {
-            const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
-            const url = URL.createObjectURL(blob);
-            const anchor = document.createElement("a");
-            anchor.href = url;
-            anchor.download = filename;
-            document.body.appendChild(anchor);
-            anchor.click();
-            document.body.removeChild(anchor);
-            URL.revokeObjectURL(url);
-          }
-          showCtrlNotice(
-            t("chat.ctrlCmd.notice.exported", { count: loaded.length, filename })
-          );
-          return;
-        }
-        case "model": {
-          const models = liveConfig.available_models ?? [];
-          if (models.length === 0) {
-            setErr(t("chat.ctrlCmd.err.noModels"));
-            return;
-          }
-          const optionsStr = models.map((m) => m.id).join(", ");
-          if (!parsed.args) {
-            showCtrlNotice(t("chat.ctrlCmd.notice.availableModels", { options: optionsStr }));
-            return;
-          }
-          if (machineReadOnly) {
-            setErr(t("chat.ctrlCmd.err.configReadOnly"));
-            return;
-          }
-          const matched = matchModelOption(parsed.args, models);
-          if (!matched) {
-            setErr(
-              t("chat.ctrlCmd.err.unknownModel", { arg: parsed.args, options: optionsStr })
-            );
-            return;
-          }
-          await updateSessionConfig({ model: matched.id });
-          showCtrlNotice(
-            t("chat.ctrlCmd.notice.modelSwitched", { model: matched.name || matched.id })
-          );
-          return;
-        }
-        case "effort": {
-          const efforts = liveConfig.available_efforts ?? [];
-          if (efforts.length === 0) {
-            setErr(t("chat.ctrlCmd.err.noEfforts"));
-            return;
-          }
-          const optionsStr = efforts.join(", ");
-          if (!parsed.args) {
-            showCtrlNotice(t("chat.ctrlCmd.notice.availableEfforts", { options: optionsStr }));
-            return;
-          }
-          if (machineReadOnly) {
-            setErr(t("chat.ctrlCmd.err.configReadOnly"));
-            return;
-          }
-          const matched = matchEffortOption(parsed.args, efforts);
-          if (!matched) {
-            setErr(
-              t("chat.ctrlCmd.err.unknownEffort", { arg: parsed.args, options: optionsStr })
-            );
-            return;
-          }
-          await updateSessionConfig({ effort: matched });
-          showCtrlNotice(t("chat.ctrlCmd.notice.effortSwitched", { effort: matched }));
-          return;
-        }
-        case "mode": {
-          const modes = liveConfig.available_agent_modes ?? [];
-          if (modes.length === 0) {
-            setErr(t("chat.ctrlCmd.err.noModes"));
-            return;
-          }
-          const optionsStr = modes.map((m) => m.id).join(", ");
-          if (!parsed.args) {
-            showCtrlNotice(t("chat.ctrlCmd.notice.availableModes", { options: optionsStr }));
-            return;
-          }
-          if (machineReadOnly) {
-            setErr(t("chat.ctrlCmd.err.configReadOnly"));
-            return;
-          }
-          const matched = matchModeOption(parsed.args, modes);
-          if (!matched) {
-            setErr(
-              t("chat.ctrlCmd.err.unknownMode", { arg: parsed.args, options: optionsStr })
-            );
-            return;
-          }
-          await updateSessionConfig({ agent_mode: matched.id });
-          showCtrlNotice(
-            t("chat.ctrlCmd.notice.modeSwitched", { mode: matched.name || matched.id })
-          );
-          return;
-        }
-      }
-    },
-    [
-      effectiveSession,
-      handleRenameSession,
-      liveConfig.available_agent_modes,
-      liveConfig.available_efforts,
-      liveConfig.available_models,
-      machineOffline,
-      machineReadOnly,
-      onOpenDiffTab,
-      onOpenNewSession,
-      onTogglePin,
-      session.agent_type,
-      session.is_git_repo,
-      session.machine_id,
-      session.project_path,
-      session.watched,
-      showCtrlNotice,
-      t,
-    ]
-  );
+  const controlCommandCtxRef = useRef<ControlCommandExecutionContext<ContentMessage> | null>(null);
+
+  const executeControlSlashCommand = useCallback(async (parsed: ParsedControlSlashCommand) => {
+    const ctx = controlCommandCtxRef.current;
+    if (!ctx) return { clearInput: false };
+    return executeControlSlashCommandAction(parsed, ctx);
+  }, []);
 
   const handleSelectSlash = useCallback(
     (cmd: SlashCommand, mode: SlashSelectMode = "execute") => {
       if (!activeSlash) return;
       if (mode === "execute" && !onCustomSendPrompt && isZeroArgControlCommand(cmd)) {
         const parsed = parseControlSlashCommand(`/${cmd.name}`);
-        setInput("");
         setActiveSlash(null);
         setActiveMention(null);
         if (parsed) {
-          void executeControlSlashCommand(parsed);
+          const prevInput = input;
+          void executeControlSlashCommand(parsed).then(({ clearInput }) => {
+            if (clearInput && !unmountedRef.current) {
+              setInput((curr) => (curr === prevInput ? "" : curr));
+            }
+          });
         }
         return;
       }
@@ -2030,10 +1868,12 @@ export function SessionChatView({
     if (trimmed && attachments.length === 0) {
       const parsedControl = parseControlSlashCommand(trimmed);
       if (parsedControl) {
-        setInput((prev) => (prev === textToSend ? "" : prev));
         setActiveSlash(null);
         setActiveMention(null);
-        await executeControlSlashCommand(parsedControl);
+        const { clearInput } = await executeControlSlashCommand(parsedControl);
+        if (clearInput && !unmountedRef.current) {
+          setInput((prev) => (prev === textToSend ? "" : prev));
+        }
         return;
       }
     }
@@ -2379,10 +2219,10 @@ export function SessionChatView({
     }
   };
 
-  const forkFrom = async (atSeq?: number) => {
+  const forkFrom = async (atSeq?: number): Promise<boolean> => {
     if (!vault.isUnlocked()) {
       onRequestUnlock();
-      return;
+      return false;
     }
     const startedSessionKey = sessionKey;
     setForkBusySeq(atSeq ?? -1);
@@ -2402,20 +2242,22 @@ export function SessionChatView({
         signed
       );
       if (unmountedRef.current || activeSessionKeyRef.current !== startedSessionKey) {
-        return;
+        return false;
       }
       if (resp.error) {
         setErr(`${resp.error.code}: ${resp.error.message}`);
-        return;
+        return false;
       }
       onSessionChanged();
       if (resp.payload?.summary?.session_id) {
         onSelectSession(resp.payload.summary);
       }
+      return true;
     } catch (e) {
       if (!unmountedRef.current && activeSessionKeyRef.current === startedSessionKey) {
         setErr(e instanceof Error ? e.message : t("chat.view.errFork"));
       }
+      return false;
     } finally {
       if (!unmountedRef.current && activeSessionKeyRef.current === startedSessionKey) {
         setForkBusySeq(null);
@@ -2487,6 +2329,55 @@ export function SessionChatView({
     effectiveStatus === "waiting_input" ||
     effectiveStatus === "cancelling" ||
     pendingInteractions.length > 0;
+
+  controlCommandCtxRef.current = {
+    session,
+    effectiveSession,
+    liveConfig,
+    messages: messagesRef.current,
+    machineReadOnly,
+    machineOffline,
+    isNativeControl,
+    isActiveTurn,
+    forkBusy: forkBusySeq !== null,
+    vaultUnlocked: vault.isUnlocked(),
+    hasOpenNewSession: Boolean(onOpenNewSession),
+    t,
+    setErr,
+    showNotice: showCtrlNotice,
+    requestUnlock: onRequestUnlock,
+    startEditTitle: () => setEditingTitle(true),
+    renameSession: handleRenameSession,
+    forkFrom: () => forkFrom(),
+    openRewind: (target) => {
+      setRewindErr("");
+      setRewindTarget(target);
+    },
+    openNewSession: (opts) => onOpenNewSession?.(opts),
+    openDiff: () => {
+      if (onOpenDiffTab) {
+        onOpenDiffTab();
+      } else {
+        setShowDiff(true);
+      }
+    },
+    togglePin: onTogglePin,
+    toggleWatch,
+    updateSessionConfig,
+    downloadMarkdown: (filename, markdown) => {
+      if (typeof document !== "undefined" && typeof URL !== "undefined") {
+        const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement("a");
+        anchor.href = url;
+        anchor.download = filename;
+        document.body.appendChild(anchor);
+        anchor.click();
+        document.body.removeChild(anchor);
+        URL.revokeObjectURL(url);
+      }
+    },
+  };
 
   const isControlCommandInput = !onCustomSendPrompt && parseControlSlashCommand(input) !== null;
   const composerCanSubmit =

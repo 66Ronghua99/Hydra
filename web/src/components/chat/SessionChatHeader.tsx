@@ -171,17 +171,21 @@ export function SessionChatHeader({
   const renameInputRef = useRef<HTMLInputElement | null>(null);
 
   const displayTitle = effectiveSession.title || session.title || session.session_id;
+  const displayTitleRef = useRef(displayTitle);
+  displayTitleRef.current = displayTitle;
   const renameSupported = Boolean(onStartEditTitle && onCommitTitle);
 
+  // Only initialize the inline draft when entering edit mode (or switching sessions),
+  // never when background `session.updated` refreshes `displayTitle` mid-typing.
   useEffect(() => {
     if (!editingTitle) return;
-    setDraftTitle(displayTitle);
+    setDraftTitle(displayTitleRef.current);
     const el = renameInputRef.current;
     if (el) {
       el.focus();
       el.select();
     }
-  }, [editingTitle, displayTitle]);
+  }, [editingTitle, sessionKey]);
 
   const submitRename = () => {
     if (renameBusy || !onCommitTitle) return;

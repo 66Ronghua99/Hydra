@@ -313,6 +313,8 @@ export const ZH_CN_CHAT: Record<keyof typeof EN_CHAT, string> = {
   "chat.ctrlCmd.notice.availableModes": "可用执行模式：{{options}}",
   "chat.ctrlCmd.err.renameReadOnly": "当前主机处于只读模式，无法重命名会话",
   "chat.ctrlCmd.err.renameFailed": "重命名会话失败",
+  "chat.ctrlCmd.err.rewindRequiresNative": "需先切换至原生接管模式才能回溯会话",
+  "chat.ctrlCmd.err.rewindWaitTurn": "请等待当前回合完成后再回溯会话",
   "chat.ctrlCmd.err.noRewindPoints": "当前会话暂无可回溯的用户消息",
   "chat.ctrlCmd.err.notGitRepo": "当前项目不是 Git 仓库",
   "chat.ctrlCmd.err.noMessagesExport": "当前没有可导出的消息",

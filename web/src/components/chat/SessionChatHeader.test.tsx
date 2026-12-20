@@ -349,6 +349,46 @@ describe("SessionChatHeader", () => {
     });
     expect(onCancelEditTitle).toHaveBeenCalledTimes(1);
   });
+
+  it("preserves in-progress inline rename draft when background session.updated changes displayTitle", () => {
+    const baseSession = makeSession({ title: "Initial Title" });
+    const baseProps = makeProps({
+      session: baseSession,
+      effectiveSession: baseSession,
+      editingTitle: true,
+      onStartEditTitle: vi.fn(),
+      onCommitTitle: vi.fn(),
+      onCancelEditTitle: vi.fn(),
+    });
+
+    // Enter edit mode -> draft initializes to "Initial Title"
+    renderWithHooks(baseProps);
+    let tree = renderWithHooks(baseProps);
+    const input1 = findElements(
+      tree,
+      (el) => el.props["data-testid"] === "session-rename-input"
+    )[0];
+    expect(input1.props.value).toBe("Initial Title");
+
+    // User types a new draft
+    (input1.props.onChange as (e: { target: { value: string } }) => void)({
+      target: { value: "My In-Progress Draft" },
+    });
+
+    // Background session.updated changes session.title while editingTitle stays true
+    const updatedSession = makeSession({ title: "CLI Auto-Generated Title" });
+    tree = renderWithHooks({
+      ...baseProps,
+      session: updatedSession,
+      effectiveSession: updatedSession,
+      editingTitle: true,
+    });
+    const input2 = findElements(
+      tree,
+      (el) => el.props["data-testid"] === "session-rename-input"
+    )[0];
+    expect(input2.props.value).toBe("My In-Progress Draft");
+  });
 });
 
 describe("computeMobileMenuPosition", () => {
