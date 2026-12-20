@@ -603,7 +603,8 @@ func (m *Manager) runGracefulWrapupTurn(roomID, coworkerID string, expectedGen u
 	}
 
 	cliPrefix := m.coworkerCLIPrefixForMember(room.ID, member.CoworkerID, tokenFilePath)
-	prompt := FormatGracefulWrapupPrompt(room, member, cliPrefix, note, len(detail.MemoryMD))
+	roomMem, _ := m.ReadRoomMemory(room.ID)
+	prompt := FormatGracefulWrapupPrompt(room, member, cliPrefix, note, len(detail.MemoryMD), len(roomMem))
 	key := runtime.SessionKey{AgentType: cli, SessionID: member.SessionID}
 
 	m.mu.Lock()

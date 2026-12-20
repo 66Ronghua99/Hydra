@@ -146,7 +146,7 @@ func BuildBootstrapPreamble(in BootstrapPreambleInput) string {
 		b.WriteString("</evolved_memory>\n")
 	}
 	if len(mem) > SoftMemoryCompactThresholdBytes {
-		fmt.Fprintf(&b, "\n> **Memory Compact Reminder**: Your `MEMORY.md` is currently %d / %d bytes (>75%% of inline budget). On your next context refresh, run `%s memory show` and deduplicate/compact it via `%s memory replace --expected-hash <sha256> --body-file - <<'EOF' ... EOF` (preserving any Owner Pinned Rules verbatim).\n",
+		fmt.Fprintf(&b, "\n> **Memory Compact Reminder**: Your `MEMORY.md` is currently %d / %d bytes (>75%% of inline budget). On your next context refresh, run `%s memory show`, prune project-specific/technical trivia (keep only Owner collaboration preferences and rare universal security/architecture principles), and compact via `%s memory replace --expected-hash <sha256> --body-file - <<'EOF' ... EOF` (preserving any Owner Pinned Rules verbatim).\n",
 			len(mem), MaxInlineMemoryBytes, cliPrefix, cliPrefix)
 	}
 
@@ -163,7 +163,7 @@ func BuildBootstrapPreamble(in BootstrapPreambleInput) string {
 		}
 		b.WriteString("</room_memory>\n")
 		if len(in.RoomMemoryMD) > SoftRoomMemoryCompactThresholdBytes {
-			fmt.Fprintf(&b, "\n> **Room Memory Compact Reminder**: Shared `ROOM_MEMORY.md` is currently %d / %d bytes (>75%% of inline budget). Run `%s room-memory show` and compact it via `%s room-memory replace --expected-hash <sha256> --body-file - <<'EOF' ... EOF`.\n",
+			fmt.Fprintf(&b, "\n> **Room Memory Compact Reminder**: Shared `ROOM_MEMORY.md` is currently %d / %d bytes (>75%% of inline budget). Room Lead (or solo member): run `%s room-memory show`, prune PR diaries, resolved tasks, and implementation trivia (keep only active room goal, Owner-approved decisions, scope boundaries, and baseline), and compact via `%s room-memory replace --expected-hash <sha256> --body-file - <<'EOF' ... EOF`.\n",
 				len(in.RoomMemoryMD), MaxInlineRoomMemoryBytes, cliPrefix, cliPrefix)
 		}
 	}
@@ -225,9 +225,9 @@ func BuildBootstrapPreamble(in BootstrapPreambleInput) string {
 	fmt.Fprintf(&b, "  ```sh\n  %s send --to @<coworker_id>[,@<id2>|@lead|@all|@owner] [--kind message|handoff|escalation] --body-file - <<'EOF'\n  <your Markdown message>\n  EOF\n  ```\n", cliPrefix)
 	fmt.Fprintf(&b, "- Check unread inbox mid-turn: `%s inbox` (or `%s inbox --peek`)\n", cliPrefix, cliPrefix)
 	fmt.Fprintf(&b, "- Explicitly end your turn with no message: `%s idle`\n", cliPrefix)
-	fmt.Fprintf(&b, "- Rotate context cleanly when long: `%s refresh --summary-file - <<'EOF' ... EOF` (or `--summary \"...\" [--continue \"...\"]`)\n", cliPrefix)
-	fmt.Fprintf(&b, "- Read, stage a global evolution candidate, or atomically compact your persistent memory: `%s memory show` / `%s memory append --body-file - <<'EOF' ... EOF` / `%s memory replace --expected-hash <sha256> --body-file - <<'EOF' ... EOF`\n", cliPrefix, cliPrefix, cliPrefix)
-	fmt.Fprintf(&b, "- Read, append, or atomically compact shared Workroom memory (ROOM_MEMORY.md): `%s room-memory show` / `%s room-memory append --body-file - <<'EOF' ... EOF` / `%s room-memory replace --expected-hash <sha256> --body-file - <<'EOF' ... EOF`\n", cliPrefix, cliPrefix, cliPrefix)
+	fmt.Fprintf(&b, "- Rotate context cleanly when long (single-rotation working-state handoff only): `%s refresh --summary-file - <<'EOF' ... EOF` (or `--summary \"...\" [--continue \"...\"]`)\n", cliPrefix)
+	fmt.Fprintf(&b, "- Personal long-term memory (`MEMORY.md` — ONLY Owner collaboration preferences/red lines or rare cross-project universal security/architecture principles; NEVER project/tech trivia; default: skip if no new Owner signal): `%s memory show` / `%s memory append --body-file - <<'EOF' ... EOF` / `%s memory replace --expected-hash <sha256> --body-file - <<'EOF' ... EOF`\n", cliPrefix, cliPrefix, cliPrefix)
+	fmt.Fprintf(&b, "- Shared Workroom memory (`ROOM_MEMORY.md` — concise current room goal, Owner-approved decisions, scope boundaries & baseline; NO PR diaries or code trivia; skip if unchanged): `%s room-memory show` / `%s room-memory append --body-file - <<'EOF' ... EOF` / `%s room-memory replace --expected-hash <sha256> --body-file - <<'EOF' ... EOF`\n", cliPrefix, cliPrefix, cliPrefix)
 	if isLead || isSolo {
 		fmt.Fprintf(&b, "- Mark the Workroom goal complete (Lead / solo only): `%s complete --summary-file - <<'EOF' ... EOF` (or `--summary \"...\"`)\n", cliPrefix)
 	}
@@ -411,26 +411,48 @@ func FormatWatchdogDigest(room protocol.WorkroomSummary, recent []protocol.Workr
 
 // FormatGracefulWrapupPrompt builds the controlled Phase 1 system wrap-up turn prompt
 // sent to a coworker's existing session before rotating to a fresh session.
-func FormatGracefulWrapupPrompt(room protocol.WorkroomSummary, member protocol.WorkroomMember, cliPrefix, note string, memBytes int) string {
+func FormatGracefulWrapupPrompt(room protocol.WorkroomSummary, member protocol.WorkroomMember, cliPrefix, note string, memBytes, roomMemBytes int) string {
 	prefix := strings.TrimSpace(cliPrefix)
 	if prefix == "" {
 		prefix = "hydra coworker"
 	}
+	isLead := room.LeadCoworkerID != "" && room.LeadCoworkerID == member.CoworkerID
+	isSolo := len(room.Members) <= 1
+
 	var b strings.Builder
 	fmt.Fprintf(&b, "[System Context Refresh — Graceful Wrap-up for @%s in %s (`%s`)]\n", member.CoworkerID, room.Title, room.ID)
 	b.WriteString("The Owner requested a graceful context refresh before rotating your session to a clean context window.\n")
 	if n := strings.TrimSpace(note); n != "" {
 		fmt.Fprintf(&b, "Owner note: %s\n", n)
 	}
-	b.WriteString("\nPlease complete these wrap-up steps in this turn:\n")
-	fmt.Fprintf(&b, "1. **Persist Shared Workroom Consensus (optional)**: Save workroom-specific architecture decisions, branch conventions, or milestone progress into shared `ROOM_MEMORY.md` via `%s room-memory append --body-file - <<'EOF' ... EOF` (never store secrets or tokens).\n", prefix)
-	if memBytes > SoftMemoryCompactThresholdBytes {
-		fmt.Fprintf(&b, "2. **Persist & Compact Personal Memory**: Your `MEMORY.md` is currently %d / %d bytes (>75%%). Run `%s memory show`, merge any cross-room reusable conventions/Owner preferences, deduplicate stale items, and compact via `%s memory replace --expected-hash <sha256> --body-file - <<'EOF' ... EOF` (keep any Owner Pinned Rules verbatim, and never store secrets or tokens).\n",
-			memBytes, MaxInlineMemoryBytes, prefix, prefix)
+	b.WriteString("\nPlease complete this wrap-up with strict layer separation (put transient technical/task state in Step 3 Handoff, NOT in Memory):\n")
+	if roomMemBytes > SoftRoomMemoryCompactThresholdBytes {
+		if isLead || isSolo {
+			fmt.Fprintf(&b, "1. **Compact Shared Workroom Memory (`ROOM_MEMORY.md` — %d / %d bytes, >75%% budget)**:\n", roomMemBytes, MaxInlineRoomMemoryBytes)
+			fmt.Fprintf(&b, "   - Run `%s room-memory show`, prune PR diaries, resolved tasks, and implementation trivia (keep at least the active room goal, Owner-approved decisions, scope boundaries, and baseline; `replace` rejects empty content), and compact via `%s room-memory replace --expected-hash <sha256> --body-file - <<'EOF' ... EOF` (never store secrets or tokens).\n", prefix, prefix)
+		} else {
+			fmt.Fprintf(&b, "1. **Shared Workroom Memory (`ROOM_MEMORY.md` — %d / %d bytes, >75%% budget)**: **Skip** updating `ROOM_MEMORY.md` during this refresh (Room Lead handles compaction to avoid CAS conflicts).\n", roomMemBytes, MaxInlineRoomMemoryBytes)
+		}
 	} else {
-		fmt.Fprintf(&b, "2. **Stage Cross-Room Durable Memory (optional)**: If you learned cross-room reusable lessons or Owner preferences, stage them for Owner promotion via `%s memory append --body-file - <<'EOF' ... EOF` (active immediately in this workroom; never store secrets or tokens).\n", prefix)
+		b.WriteString("1. **Shared Workroom Memory (`ROOM_MEMORY.md` — default: SKIP unless room consensus changed)**:\n")
+		b.WriteString("   - Update ONLY if the current room's goal, Owner-approved decisions, scope boundaries, or active baseline genuinely changed and is not yet recorded (in multi-member refreshes, avoid duplicating what Lead or teammates already recorded).\n")
+		b.WriteString("   - **NEVER** turn `ROOM_MEMORY.md` into a PR-by-PR changelog, commit log, file list, or implementation bug diary.\n")
+		fmt.Fprintf(&b, "   - If nothing substantial changed, **skip this step**. Otherwise append concisely via `%s room-memory append --body-file - <<'EOF' ... EOF` (never store secrets or tokens).\n", prefix)
 	}
-	fmt.Fprintf(&b, "3. **Submit Structured Handoff Summary (mandatory)**: Run:\n```sh\n%s refresh --summary-file - <<'EOF'\n- Current status:\n- Key decisions:\n- Open items / next steps:\n- Relevant files / branches:\nEOF\n```\n", prefix)
+	if memBytes > SoftMemoryCompactThresholdBytes {
+		fmt.Fprintf(&b, "2. **Compact Personal Long-Term Memory (`MEMORY.md` — %d / %d bytes, >75%% budget)**:\n", memBytes, MaxInlineMemoryBytes)
+		fmt.Fprintf(&b, "   - Run `%s memory show` and prune bloat via compaction-only `%s memory replace --expected-hash <sha256> --body-file - <<'EOF' ... EOF` (must shrink or clean existing content, preserving any Owner Pinned Rules verbatim; `replace` rejects empty content — if no Pinned Rules or preferences remain, keep a single concise placeholder line and let Owner clear it; never store secrets or tokens).\n", prefix, prefix)
+		b.WriteString("   - **Delete** project-specific facts, technique-specific implementation pitfalls, UI/component bug notes, and PR recaps; **retain only** Owner collaboration preferences/red lines and rare cross-project universal security/architecture principles.\n")
+		fmt.Fprintf(&b, "   - If (and only if) this round revealed a genuinely new Owner preference or rare universal principle not yet in `MEMORY.md`, stage it separately via `%s memory append --body-file - <<'EOF' ... EOF` — otherwise **skip `memory append`**.\n", prefix)
+	} else {
+		b.WriteString("2. **Personal Long-Term Memory (`MEMORY.md` — default: SKIP; high bar, quality over quantity)**:\n")
+		fmt.Fprintf(&b, "   - Stage via `%s memory append --body-file - <<'EOF' ... EOF` **ONLY** if this round produced clear, high-signal evidence of either:\n", prefix)
+		b.WriteString("     (a) **Owner collaboration style & personal preferences**: communication habits, aesthetic/UX taste, requirement focus, workflow/delivery standards, or explicit Owner corrections/red lines; OR\n")
+		b.WriteString("     (b) **Rare, cross-project universal principles**: strictly universal security defense or high-level system architecture/design principles.\n")
+		b.WriteString("   - **STRICTLY FORBIDDEN**: project-specific facts, technique-specific implementation pitfalls, component/UI bug details, file paths, or PR recaps (models do not need project trivia in long-term memory).\n")
+		b.WriteString("   - **If the Owner did not give clear preference feedback, pushback, or corrections in this round, SKIP `memory append` completely** — never write filler just to check off this step (and never store secrets or tokens).\n")
+	}
+	fmt.Fprintf(&b, "3. **Submit Single-Rotation Handoff Summary (mandatory)**: Capture ONLY the working state needed for your next clean context window to resume seamlessly (active technical details, files, and branches belong here, NOT in Memory). Run:\n```sh\n%s refresh --summary-file - <<'EOF'\n- Current status:\n- Key decisions:\n- Open items / next steps:\n- Relevant files / branches:\nEOF\n```\n", prefix)
 	b.WriteString("4. **Wrap-up Constraints**: Do NOT send routine business messages (`send`) to teammates or perform code edits during this wrap-up turn. Finish cleanly right after calling `refresh`.\n")
 	return b.String()
 }

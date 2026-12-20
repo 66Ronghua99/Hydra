@@ -179,15 +179,18 @@ func TestComputeContextHealthThresholdsAndTokenOverride(t *testing.T) {
 		t.Fatalf("expected warm with CompactionCount=2 under HeavyCompactions=3, got %+v", customCompact)
 	}
 
-	// FormatContextHealthReminder 3-branch label check (Fresh / Warm / Heavy).
+	// FormatContextHealthReminder 3-branch label check (Fresh / Warm / Heavy) & handoff-only wording.
 	if got := FormatContextHealthReminder(MemberSessionTelemetry{SessionID: "s1"}, &protocol.WorkroomMemberContextHealth{Level: ContextHealthFresh}); !strings.Contains(got, "[Context Health: Fresh ") {
 		t.Fatalf("expected Fresh label in reminder, got %q", got)
 	}
 	if got := FormatContextHealthReminder(MemberSessionTelemetry{SessionID: "s1"}, &protocol.WorkroomMemberContextHealth{Level: ContextHealthWarm}); !strings.Contains(got, "[Context Health: Warm ") {
 		t.Fatalf("expected Warm label in reminder, got %q", got)
 	}
-	if got := FormatContextHealthReminder(MemberSessionTelemetry{SessionID: "s1"}, &protocol.WorkroomMemberContextHealth{Level: ContextHealthHeavy}); !strings.Contains(got, "[Context Health: Heavy ") {
-		t.Fatalf("expected Heavy label in reminder, got %q", got)
+	heavyRem := FormatContextHealthReminder(MemberSessionTelemetry{SessionID: "s1"}, &protocol.WorkroomMemberContextHealth{Level: ContextHealthHeavy})
+	if !strings.Contains(heavyRem, "[Context Health: Heavy ") ||
+		!strings.Contains(heavyRem, "working-state handoff only; skip ROOM_MEMORY.md / personal memory unless room decisions or Owner preferences genuinely changed") ||
+		strings.Contains(heavyRem, "Consider persisting durable lessons") {
+		t.Fatalf("unexpected heavy reminder copy: %q", heavyRem)
 	}
 }
 
