@@ -116,4 +116,36 @@ describe("MarkdownContent", () => {
     expect(html).toContain("border-line-strong");
     expect(html).not.toMatch(/bg-\[#[0-9a-fA-F]+\]|border-white\/|bg-white\//);
   });
+
+  it("parses inline and display LaTeX delimiters while keeping currency and fenced math code blocks intact", () => {
+    const md = [
+      "Energy is $E = mc^2$ and angle is \\(\\alpha + \\beta\\).",
+      "",
+      "Costs $5 and $10, shell var $HOME/$USER, inline `$x + y$`.",
+      "",
+      "$$\\int_0^1 x^2\\,dx = \\frac{1}{3}$$",
+      "",
+      "\\[\\sum_{i=1}^{n} i = \\frac{n(n+1)}{2}\\]",
+      "",
+      "```math",
+      "raw fenced code block",
+      "```",
+    ].join("\n");
+
+    const html = renderToStaticMarkup(
+      React.createElement(MarkdownContent, {
+        markdown: md,
+        projectPath: "/tmp/proj",
+        onOpenFileLink: () => {},
+      })
+    );
+
+    expect(html).toContain("hydra-math-inline");
+    expect(html).toContain("hydra-math-display");
+    expect(html).toContain("overflow-x-auto overscroll-x-contain");
+    expect(html).toContain("Costs $5 and $10, shell var $HOME/$USER");
+    expect(html).toContain("<code>$x + y$</code>".replace("<code>", '<code class="rounded bg-code-inline border border-line-subtle px-1.5 py-0.5 font-mono text-[12px] text-code-fg">'));
+    expect(html).toContain("math (1 lines)");
+    expect(html).toContain("raw fenced code block");
+  });
 });
