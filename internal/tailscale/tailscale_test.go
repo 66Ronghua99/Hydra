@@ -3,6 +3,7 @@ package tailscale
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -257,5 +258,143 @@ exit 1
 	}
 	if _, err := GenerateSharedWorkerACL("hydra-mac.tail1234.ts.net", 443, "invalid-tag"); err == nil {
 		t.Fatalf("expected invalid worker tag rejected in ACL generator")
+	}
+}
+
+func TestEnsurePrivateDirAndBuildRootlessDaemonArgs(t *testing.T) {
+	base, err := os.MkdirTemp("/tmp", "hts-priv-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	defer os.RemoveAll(base)
+
+	privDir := filepath.Join(base, "ts")
+	if err := EnsurePrivateDir(privDir); err != nil {
+		t.Fatalf("EnsurePrivateDir create: %v", err)
+	}
+	info, err := os.Lstat(privDir)
+	if err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("expected 0700 private dir, got %v (err=%v)", info.Mode().Perm(), err)
+	}
+
+	sockPath := filepath.Join(privDir, "tailscaled.sock")
+	statePath := filepath.Join(privDir, "tailscaled.state")
+	args, err := BuildRootlessDaemonArgs(sockPath, statePath)
+	if err != nil {
+		t.Fatalf("BuildRootlessDaemonArgs: %v", err)
+	}
+	want := []string{
+		"--tun=userspace-networking",
+		"--socket=" + sockPath,
+		"--state=" + statePath,
+	}
+	if len(args) != len(want) {
+		t.Fatalf("args = %v, want %v", args, want)
+	}
+	for i := range want {
+		if args[i] != want[i] {
+			t.Fatalf("arg[%d] = %q, want %q", i, args[i], want[i])
+		}
+	}
+	joined := strings.Join(args, " ")
+	if strings.Contains(joined, "socks5") || strings.Contains(joined, "outbound-http-proxy") {
+		t.Fatalf("BuildRootlessDaemonArgs must never contain proxy flags: %s", joined)
+	}
+
+	// Overly permissive existing dir must fail closed.
+	wideDir := filepath.Join(base, "wide")
+	if err := os.MkdirAll(wideDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll wide: %v", err)
+	}
+	_ = os.Chmod(wideDir, 0o755)
+	if err := EnsurePrivateDir(wideDir); err == nil {
+		t.Fatalf("EnsurePrivateDir expected failure for 0755 dir")
+	}
+
+	// Symlink dir must fail closed.
+	linkDir := filepath.Join(base, "link")
+	if err := os.Symlink(privDir, linkDir); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	if err := EnsurePrivateDir(linkDir); err == nil {
+		t.Fatalf("EnsurePrivateDir expected failure for symlink dir")
+	}
+
+	// Overly permissive existing state file must fail closed.
+	if err := os.WriteFile(statePath, []byte("{}"), 0o644); err != nil {
+		t.Fatalf("WriteFile state: %v", err)
+	}
+	_ = os.Chmod(statePath, 0o644)
+	if _, err := BuildRootlessDaemonArgs(sockPath, statePath); err == nil {
+		t.Fatalf("BuildRootlessDaemonArgs expected failure for 0644 state file")
+	}
+}
+
+func TestSanitizedSubprocessEnvAndTailscaleClientStripsSecrets(t *testing.T) {
+	t.Setenv("HYDRA_PASSWORD", "pw-secret")
+	t.Setenv("HYDRA_VAULT_PASSPHRASE", "vault-secret")
+	t.Setenv("HYDRA_ENROLL_TOKEN", "tok-secret")
+	t.Setenv("ACTRLS_PASSWORD", "legacy-pw")
+	t.Setenv("ACTRLS_VAULT_PASSPHRASE", "legacy-vault")
+	t.Setenv("ACTRLS_ENROLL_TOKEN", "legacy-tok")
+	t.Setenv("HYDRA_SAFE_TEST_VAR", "keep-me")
+
+	sanitized := SanitizedSubprocessEnv(os.Environ())
+	joined := "\n" + strings.Join(sanitized, "\n") + "\n"
+	for _, forbidden := range []string{
+		"HYDRA_PASSWORD=",
+		"HYDRA_VAULT_PASSPHRASE=",
+		"HYDRA_ENROLL_TOKEN=",
+		"ACTRLS_PASSWORD=",
+		"ACTRLS_VAULT_PASSPHRASE=",
+		"ACTRLS_ENROLL_TOKEN=",
+	} {
+		if strings.Contains(joined, "\n"+forbidden) {
+			t.Fatalf("SanitizedSubprocessEnv leaked %s", forbidden)
+		}
+	}
+	if !strings.Contains(joined, "\nHYDRA_SAFE_TEST_VAR=keep-me\n") {
+		t.Fatalf("SanitizedSubprocessEnv unexpectedly stripped non-secret env var")
+	}
+
+	base, err := os.MkdirTemp("/tmp", "hts-env-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	defer os.RemoveAll(base)
+
+	envAudit := filepath.Join(base, "env.log")
+	stubBin := filepath.Join(base, "tailscale")
+	stub := fmt.Sprintf(`#!/bin/sh
+printf '%%s|PW=%%s|VAULT=%%s|TOK=%%s|LPW=%%s|LVAULT=%%s|LTOK=%%s\n' "$*" "$HYDRA_PASSWORD" "$HYDRA_VAULT_PASSPHRASE" "$HYDRA_ENROLL_TOKEN" "$ACTRLS_PASSWORD" "$ACTRLS_VAULT_PASSPHRASE" "$ACTRLS_ENROLL_TOKEN" >> %q
+case "$1" in
+  status)
+    printf '%%s\n' '{"BackendState":"Running","Self":{"HostName":"h","DNSName":"h.ts.net.","Online":true}}'
+    ;;
+  up)
+    echo "ok"
+    ;;
+esac
+`, envAudit)
+	if err := os.WriteFile(stubBin, []byte(stub), 0o700); err != nil {
+		t.Fatalf("WriteFile stub: %v", err)
+	}
+
+	c := &Client{Bin: stubBin}
+	ctx := context.Background()
+	if _, err := c.Status(ctx); err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if err := c.LoginInteractive(ctx, nil, nil); err != nil {
+		t.Fatalf("LoginInteractive: %v", err)
+	}
+	raw, err := os.ReadFile(envAudit)
+	if err != nil {
+		t.Fatalf("ReadFile envAudit: %v", err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if !strings.HasSuffix(line, "|PW=|VAULT=|TOK=|LPW=|LVAULT=|LTOK=") {
+			t.Fatalf("tailscale child inherited secret env: %s", line)
+		}
 	}
 }

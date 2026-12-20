@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"net/url"
 	"os"
@@ -238,6 +239,129 @@ func FindDaemonBinary(explicit string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("tailscaled binary not found in PATH or ~/.local/bin")
+}
+
+// DefaultRootlessDir returns the default private 0700 directory for rootless Tailscale state/sockets.
+func DefaultRootlessDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ".hydra/ts"
+	}
+	return filepath.Join(home, ".hydra", "ts")
+}
+
+// DefaultRootlessSocketPath returns ~/.hydra/ts/tailscaled.sock.
+func DefaultRootlessSocketPath() string {
+	return filepath.Join(DefaultRootlessDir(), "tailscaled.sock")
+}
+
+// DefaultRootlessStatePath returns ~/.hydra/ts/tailscaled.state.
+func DefaultRootlessStatePath() string {
+	return filepath.Join(DefaultRootlessDir(), "tailscaled.state")
+}
+
+// EnsurePrivateDir ensures dir exists as a non-symlink directory owned by the current UID
+// with permissions <= 0700. If dir already exists with overly permissive permissions or is
+// a symlink, it fails closed rather than silently accepting or masking a shared directory.
+func EnsurePrivateDir(dir string) error {
+	if err := ValidateSocketPath(dir); err != nil {
+		return fmt.Errorf("invalid private directory path: %w", err)
+	}
+	cleanDir := filepath.Clean(dir)
+	info, err := os.Lstat(cleanDir)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("lstat private dir %q: %w", cleanDir, err)
+		}
+		if mkErr := os.MkdirAll(filepath.Dir(cleanDir), 0o700); mkErr != nil {
+			return fmt.Errorf("create parent dir for %q: %w", cleanDir, mkErr)
+		}
+		if mkErr := os.Mkdir(cleanDir, 0o700); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+			return fmt.Errorf("create private dir %q: %w", cleanDir, mkErr)
+		}
+		if chErr := os.Chmod(cleanDir, 0o700); chErr != nil {
+			return fmt.Errorf("chmod private dir %q: %w", cleanDir, chErr)
+		}
+		info, err = os.Lstat(cleanDir)
+		if err != nil {
+			return fmt.Errorf("lstat created private dir %q: %w", cleanDir, err)
+		}
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("private dir %q must not be a symlink", cleanDir)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("private path %q is not a directory", cleanDir)
+	}
+	if err := checkOwnerUID(info, cleanDir); err != nil {
+		return err
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return fmt.Errorf("private dir %q permissions %#o are too permissive (must be <= 0700; run chmod 700 %q)", cleanDir, info.Mode().Perm(), cleanDir)
+	}
+	return nil
+}
+
+// ValidatePrivateStatePath validates a rootless tailscaled state file path inside a 0700 private directory.
+func ValidatePrivateStatePath(statePath string) error {
+	if err := ValidateSocketPath(statePath); err != nil {
+		return fmt.Errorf("invalid tailscale state path: %w", err)
+	}
+	cleanState := filepath.Clean(statePath)
+	parentDir := filepath.Dir(cleanState)
+	dirInfo, err := os.Lstat(parentDir)
+	if err != nil {
+		return fmt.Errorf("lstat tailscale state parent dir %q: %w", parentDir, err)
+	}
+	if dirInfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("tailscale state parent dir %q must not be a symlink", parentDir)
+	}
+	if !dirInfo.IsDir() {
+		return fmt.Errorf("tailscale state parent %q is not a directory", parentDir)
+	}
+	if err := checkOwnerUID(dirInfo, parentDir); err != nil {
+		return err
+	}
+	if dirInfo.Mode().Perm()&0o077 != 0 {
+		return fmt.Errorf("tailscale state parent dir %q permissions %#o are too permissive (must be <= 0700)", parentDir, dirInfo.Mode().Perm())
+	}
+	info, err := os.Lstat(cleanState)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("lstat tailscale state %q: %w", cleanState, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("tailscale state %q must not be a symlink", cleanState)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("tailscale state %q must be a regular file", cleanState)
+	}
+	if err := checkOwnerUID(info, cleanState); err != nil {
+		return err
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return fmt.Errorf("tailscale state %q permissions %#o are too permissive (must be <= 0600)", cleanState, info.Mode().Perm())
+	}
+	return nil
+}
+
+// BuildRootlessDaemonArgs constructs the exact static argument list for zero-port userspace
+// tailscaled on shared no-sudo Linux hosts. It NEVER includes --socks5-server or
+// --outbound-http-proxy-listen (SEC-PR4-3).
+func BuildRootlessDaemonArgs(socketPath, statePath string) ([]string, error) {
+	if err := ValidatePrivateSocketPath(socketPath, false); err != nil {
+		return nil, err
+	}
+	if err := ValidatePrivateStatePath(statePath); err != nil {
+		return nil, err
+	}
+	return []string{
+		"--tun=userspace-networking",
+		"--socket=" + filepath.Clean(socketPath),
+		"--state=" + filepath.Clean(statePath),
+	}, nil
 }
 
 // ValidatePrivateSocketPath verifies fail-closed that a rootless Tailscale UDS lives
@@ -474,6 +598,56 @@ func (c *Client) ServeReset(ctx context.Context) error {
 	return err
 }
 
+// LoginInteractive runs `tailscale [--socket=<sock>] up` without --auth-key on argv,
+// streaming stdout/stderr so the user can complete the interactive OAuth login URL flow.
+func (c *Client) LoginInteractive(ctx context.Context, stdout, stderr io.Writer) error {
+	bin, err := FindBinary(c.Bin)
+	if err != nil {
+		return err
+	}
+	args := make([]string, 0, 2)
+	if sock := strings.TrimSpace(c.SocketPath); sock != "" {
+		if err := ValidatePrivateSocketPath(sock, true); err != nil {
+			return err
+		}
+		args = append(args, "--socket="+filepath.Clean(sock))
+	}
+	args = append(args, "up")
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Env = SanitizedSubprocessEnv(os.Environ())
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("tailscale up failed: %w", err)
+	}
+	return nil
+}
+
+// SanitizedSubprocessEnv returns a copy of base with Hydra/ACtrls secret environment
+// variables stripped so third-party CLIs and long-lived daemons never inherit credentials.
+func SanitizedSubprocessEnv(base []string) []string {
+	out := make([]string, 0, len(base))
+	for _, kv := range base {
+		idx := strings.IndexByte(kv, '=')
+		if idx > 0 {
+			switch kv[:idx] {
+			case "HYDRA_PASSWORD",
+				"HYDRA_VAULT_PASSPHRASE",
+				"HYDRA_ENROLL_TOKEN",
+				"HYDRA_RUN_TOKEN",
+				"HYDRA_ROOM_TOKEN",
+				"ACTRLS_PASSWORD",
+				"ACTRLS_VAULT_PASSPHRASE",
+				"ACTRLS_ENROLL_TOKEN",
+				"ACTRLS_RUN_TOKEN":
+				continue
+			}
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
 func validateLoopbackHTTPTarget(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if err := ValidateArg("serve target", trimmed); err != nil {
@@ -574,6 +748,7 @@ func (c *Client) run(ctx context.Context, subArgs ...string) ([]byte, error) {
 	args = append(args, subArgs...)
 
 	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Env = SanitizedSubprocessEnv(os.Environ())
 	var stdout, stderr limitedBuffer
 	stdout.max = maxCLIOutputBytes
 	stderr.max = 64 << 10
