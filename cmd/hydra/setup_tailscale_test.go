@@ -1,0 +1,785 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func TestSetupHubRootlessRejected(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	err := runSetupCmd(
+		[]string{"--role", "hub", "--rootless"},
+		setupDeps{
+			stdin:  strings.NewReader(""),
+			stdout: &stdout,
+			stderr: &stderr,
+		},
+	)
+	if err == nil {
+		t.Fatalf("expected --role hub --rootless to fail closed")
+	}
+	if !strings.Contains(err.Error(), "shared no-sudo Linux") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestValidateAllowedRootsGuardrails(t *testing.T) {
+	base, err := os.MkdirTemp("/tmp", "hs-roots-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	defer os.RemoveAll(base)
+
+	projectDir := filepath.Join(base, "myproj")
+	if err := os.MkdirAll(projectDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+
+	// '/' must always be rejected (standard & rootless).
+	if _, err := validateAllowedRoots([]string{"/"}, false); err == nil {
+		t.Fatalf("expected '/' rejected in standard mode")
+	}
+	if _, err := validateAllowedRoots([]string{"/"}, true); err == nil {
+		t.Fatalf("expected '/' rejected in rootless mode")
+	}
+
+	// Broad shared directories must be rejected in rootless mode.
+	for _, broad := range []string{"/tmp", "/var", "/etc"} {
+		if _, statErr := os.Stat(broad); statErr == nil {
+			if _, err := validateAllowedRoots([]string{broad}, true); err == nil {
+				t.Fatalf("expected %q rejected in rootless mode", broad)
+			}
+		}
+	}
+
+	// Symlink to /tmp must be rejected in rootless mode.
+	linkToTmp := filepath.Join(base, "link-tmp")
+	if err := os.Symlink("/tmp", linkToTmp); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	if _, err := validateAllowedRoots([]string{linkToTmp}, true); err == nil {
+		t.Fatalf("expected symlink to /tmp rejected in rootless mode")
+	}
+
+	// Dedicated user project directory must be accepted.
+	got, err := validateAllowedRoots([]string{projectDir}, true)
+	if err != nil {
+		t.Fatalf("expected projectDir accepted: %v", err)
+	}
+	if len(got) != 1 || got[0] != projectDir {
+		t.Fatalf("got %v, want [%s]", got, projectDir)
+	}
+}
+
+func TestTailscaleStatusAndACL(t *testing.T) {
+	base, err := os.MkdirTemp("/tmp", "hs-st-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	defer os.RemoveAll(base)
+
+	privDir := filepath.Join(base, "ts")
+	if err := os.MkdirAll(privDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	_ = os.Chmod(privDir, 0o700)
+	sockPath := filepath.Join(privDir, "tailscaled.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("net.Listen unix: %v", err)
+	}
+	defer ln.Close()
+
+	fakeTS := filepath.Join(base, "tailscale")
+	stubScript := `#!/bin/sh
+case "$*" in
+  *"serve status --json"*)
+    printf '%s\n' '{"AllowFunnel":{"hydra-mac.tail1234.ts.net:443":true},"Web":{"hydra-mac.tail1234.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8080"}}}}}'
+    ;;
+  *"status --json"*)
+    printf '%s\n' '{"BackendState":"Running","MagicDNSSuffix":"tail1234.ts.net","CertDomains":["hydra-mac.tail1234.ts.net"],"CurrentTailnet":{"MagicDNSEnabled":true,"MagicDNSSuffix":"tail1234.ts.net"},"Self":{"ID":"self1","HostName":"hydra-mac","DNSName":"hydra-mac.tail1234.ts.net.","TailscaleIPs":["100.64.0.1"],"OS":"macOS","Online":true},"Peer":{"p1":{"ID":"p1","HostName":"gpu-box","DNSName":"gpu-box.tail1234.ts.net.","TailscaleIPs":["100.64.0.2"],"OS":"linux","Online":true,"Tags":["tag:hydra-worker"]}}}'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+`
+	if err := os.WriteFile(fakeTS, []byte(stubScript), 0o700); err != nil {
+		t.Fatalf("WriteFile fakeTS: %v", err)
+	}
+
+	// JSON status in rootless UDS mode with Funnel enabled.
+	var stdout, stderr bytes.Buffer
+	if err := runTailscaleCmd([]string{"status", "--socket", sockPath, "--tailscale-bin", fakeTS, "--json"}, false, &stdout, &stderr); err != nil {
+		t.Fatalf("tailscale status --json failed: %v", err)
+	}
+	var report tailscaleStatusReport
+	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+		t.Fatalf("unmarshal report: %v\n%s", err, stdout.String())
+	}
+	if report.Mode != "rootless_uds" || !report.Running || !report.LoggedIn || !report.MagicDNSEnabled || !report.HTTPSEnabled {
+		t.Fatalf("unexpected report: %+v", report)
+	}
+	if !report.FunnelEnabled || report.FunnelWarning == "" {
+		t.Fatalf("expected FunnelEnabled=true and FunnelWarning set, got %+v", report)
+	}
+	if report.SocketHealth == nil || !report.SocketHealth.PrivateOK {
+		t.Fatalf("expected SocketHealth.PrivateOK=true, got %+v", report.SocketHealth)
+	}
+
+	// Human output must print prominent Funnel WARNING to stderr.
+	stdout.Reset()
+	stderr.Reset()
+	if err := runTailscaleCmd([]string{"status", "--socket", sockPath, "--tailscale-bin", fakeTS}, false, &stdout, &stderr); err != nil {
+		t.Fatalf("tailscale status human failed: %v", err)
+	}
+	if !strings.Contains(stderr.String(), "WARNING:") || !strings.Contains(stderr.String(), "Funnel") {
+		t.Fatalf("expected Funnel warning on stderr, got: %q", stderr.String())
+	}
+
+	// Overly permissive rootless socket parent dir must fail closed.
+	wideDir := filepath.Join(base, "wide")
+	if err := os.MkdirAll(wideDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll wide: %v", err)
+	}
+	_ = os.Chmod(wideDir, 0o755)
+	stdout.Reset()
+	stderr.Reset()
+	if err := runTailscaleCmd([]string{"status", "--socket", filepath.Join(wideDir, "ts.sock"), "--tailscale-bin", fakeTS, "--json"}, false, &stdout, &stderr); err == nil {
+		t.Fatalf("expected 0755 rootless socket dir to fail closed")
+	}
+
+	// `hydra tailscale acl` auto-detects Self.DNSName and outputs valid JSON with tag:hydra-worker.
+	stdout.Reset()
+	stderr.Reset()
+	if err := runTailscaleCmd([]string{"acl", "--socket", sockPath, "--tailscale-bin", fakeTS}, false, &stdout, &stderr); err != nil {
+		t.Fatalf("tailscale acl failed: %v", err)
+	}
+	var aclDoc struct {
+		TagOwners map[string][]string `json:"tagOwners"`
+		ACLs      []struct {
+			Src []string `json:"src"`
+			Dst []string `json:"dst"`
+		} `json:"acls"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &aclDoc); err != nil {
+		t.Fatalf("acl JSON invalid: %v\n%s", err, stdout.String())
+	}
+	if len(aclDoc.ACLs) != 1 || aclDoc.ACLs[0].Dst[0] != "hydra-mac.tail1234.ts.net:443" || aclDoc.ACLs[0].Src[0] != "tag:hydra-worker" {
+		t.Fatalf("unexpected ACL doc: %+v", aclDoc)
+	}
+}
+
+func TestSetupHubFullFlowIdempotencyAndSecurity(t *testing.T) {
+	base, err := os.MkdirTemp("/tmp", "hs-hub-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	defer os.RemoveAll(base)
+
+	tsArgvLog := filepath.Join(base, "ts-argv.log")
+	hubArgvLog := filepath.Join(base, "hub-argv.log")
+	hubEnvLog := filepath.Join(base, "hub-env.log")
+	funnelFlagFile := filepath.Join(base, "funnel-on")
+	dbPath := filepath.Join(base, "data", "hub.db")
+
+	fakeTS := filepath.Join(base, "tailscale")
+	tsScript := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %q
+case "$*" in
+  "status --json")
+    printf '%%s\n' '{"BackendState":"Running","MagicDNSSuffix":"tail1234.ts.net","CertDomains":["hydra-mac.tail1234.ts.net"],"CurrentTailnet":{"MagicDNSEnabled":true,"MagicDNSSuffix":"tail1234.ts.net"},"Self":{"ID":"self1","HostName":"hydra-mac","DNSName":"hydra-mac.tail1234.ts.net.","TailscaleIPs":["100.64.0.1"],"OS":"macOS","Online":true}}'
+    ;;
+  "serve status --json")
+    if [ -f %q ]; then
+      printf '%%s\n' '{"AllowFunnel":{"hydra-mac.tail1234.ts.net:8443":true}}'
+    else
+      printf '%%s\n' '{"AllowFunnel":{"hydra-mac.tail1234.ts.net:8443":false},"Web":{"hydra-mac.tail1234.ts.net:8443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8080"}}}}}'
+    fi
+    ;;
+  "serve --bg --https=8443 http://127.0.0.1:8080")
+    exit 0
+    ;;
+  *)
+    echo "unexpected tailscale args: $*" >&2
+    exit 1
+    ;;
+esac
+`, tsArgvLog, funnelFlagFile)
+	if err := os.WriteFile(fakeTS, []byte(tsScript), 0o700); err != nil {
+		t.Fatalf("WriteFile fakeTS: %v", err)
+	}
+
+	fakeHub := filepath.Join(base, "hub")
+	hubScript := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %q
+printf 'PW=%%s\nVAULT=%%s\n' "$HYDRA_PASSWORD" "$HYDRA_VAULT_PASSPHRASE" > %q
+# Create non-empty db file at $3 (--db <path>)
+if [ "$1" = "init" ] && [ "$2" = "--db" ]; then
+  printf 'sqlite-dummy' > "$3"
+  echo "Hydra Hub initialized successfully."
+  echo "Owner Public Key Fingerprint: ed25519:deadbeef01"
+  exit 0
+fi
+exit 1
+`, hubArgvLog, hubEnvLog)
+	if err := os.WriteFile(fakeHub, []byte(hubScript), 0o700); err != nil {
+		t.Fatalf("WriteFile fakeHub: %v", err)
+	}
+
+	secretPW := "OwnerPass!123456"
+	secretVault := "VaultPass!654321"
+	envMap := map[string]string{
+		"HYDRA_PASSWORD":         secretPW,
+		"HYDRA_VAULT_PASSPHRASE": secretVault,
+	}
+
+	// 1. Non-loopback --addr must fail closed.
+	{
+		var out, errBuf bytes.Buffer
+		err := runSetupCmd(
+			[]string{"--role", "hub", "--addr", "0.0.0.0:8080", "--tailscale-bin", fakeTS, "--hub-bin", fakeHub, "--db", dbPath, "--yes"},
+			setupDeps{stdin: strings.NewReader(""), stdout: &out, stderr: &errBuf, getenv: func(k string) string { return envMap[k] }},
+		)
+		if err == nil || !strings.Contains(err.Error(), "loopback") {
+			t.Fatalf("expected non-loopback addr rejected, got err=%v", err)
+		}
+	}
+
+	// 2. Laptop detected + user declines -> must abort cleanly without touching hub.db.
+	{
+		var out, errBuf bytes.Buffer
+		err := runSetupCmd(
+			[]string{"--role", "hub", "--https-port", "8443", "--tailscale-bin", fakeTS, "--hub-bin", fakeHub, "--db", dbPath},
+			setupDeps{
+				stdin:        strings.NewReader("n\n"),
+				stdout:       &out,
+				stderr:       &errBuf,
+				getenv:       func(k string) string { return envMap[k] },
+				detectLaptop: func(context.Context) (bool, string) { return true, "TestBattery" },
+			},
+		)
+		if err == nil || !strings.Contains(err.Error(), "aborted Hub setup on laptop") {
+			t.Fatalf("expected laptop decline abort, got err=%v", err)
+		}
+		if !strings.Contains(errBuf.String(), "WARNING: Detected battery/laptop") {
+			t.Fatalf("expected laptop warning on stderr, got: %q", errBuf.String())
+		}
+		if _, statErr := os.Stat(dbPath); !os.IsNotExist(statErr) {
+			t.Fatalf("hub.db must not be created after abort")
+		}
+	}
+
+	// 3. Full Hub setup with --yes: initializes DB via env (0 secrets in argv), configures serve (0 funnel), prints terminal QR.
+	{
+		var out, errBuf bytes.Buffer
+		err := runSetupCmd(
+			[]string{
+				"--role", "hub",
+				"--db", dbPath,
+				"--addr", "127.0.0.1:8080",
+				"--https-port", "8443",
+				"--allowed-tailscale-users", "owner@example.com",
+				"--tailscale-bin", fakeTS,
+				"--hub-bin", fakeHub,
+				"--yes",
+			},
+			setupDeps{
+				stdin:        strings.NewReader(""),
+				stdout:       &out,
+				stderr:       &errBuf,
+				getenv:       func(k string) string { return envMap[k] },
+				detectLaptop: func(context.Context) (bool, string) { return true, "TestBattery" },
+			},
+		)
+		if err != nil {
+			t.Fatalf("Hub setup failed: %v\nstdout:\n%s\nstderr:\n%s", err, out.String(), errBuf.String())
+		}
+
+		hubArgvBytes, err := os.ReadFile(hubArgvLog)
+		if err != nil {
+			t.Fatalf("ReadFile hubArgvLog: %v", err)
+		}
+		hubArgv := string(hubArgvBytes)
+		if strings.Contains(hubArgv, secretPW) || strings.Contains(hubArgv, secretVault) || strings.Contains(hubArgv, "--password") || strings.Contains(hubArgv, "--vault-passphrase") {
+			t.Fatalf("SEC-PR4-1 violation: secret appeared in hub argv: %s", hubArgv)
+		}
+		if strings.TrimSpace(hubArgv) != "init --db "+dbPath {
+			t.Fatalf("unexpected hub argv: %q", hubArgv)
+		}
+
+		hubEnvBytes, err := os.ReadFile(hubEnvLog)
+		if err != nil {
+			t.Fatalf("ReadFile hubEnvLog: %v", err)
+		}
+		if !strings.Contains(string(hubEnvBytes), "PW="+secretPW) || !strings.Contains(string(hubEnvBytes), "VAULT="+secretVault) {
+			t.Fatalf("hub init did not receive expected env secrets: %q", string(hubEnvBytes))
+		}
+
+		tsArgvBytes, err := os.ReadFile(tsArgvLog)
+		if err != nil {
+			t.Fatalf("ReadFile tsArgvLog: %v", err)
+		}
+		if strings.Contains(string(tsArgvBytes), "funnel") {
+			t.Fatalf("tailscale argv must never invoke funnel: %s", string(tsArgvBytes))
+		}
+
+		stdoutStr := out.String()
+		if !strings.Contains(stdoutStr, "https://hydra-mac.tail1234.ts.net:8443") {
+			t.Fatalf("stdout missing Hub HTTPS URL:\n%s", stdoutStr)
+		}
+		if !strings.Contains(stdoutStr, "█") || !strings.ContainsAny(stdoutStr, "▀▄") {
+			t.Fatalf("stdout missing rendered terminal QR code:\n%s", stdoutStr)
+		}
+		if !strings.Contains(stdoutStr, "--tailscale-serve --secure-cookies=true") {
+			t.Fatalf("stdout missing recommended hub serve command:\n%s", stdoutStr)
+		}
+	}
+
+	// 4. Re-running setup on existing hub.db MUST skip `hub init` (idempotent preservation).
+	{
+		var out, errBuf bytes.Buffer
+		err := runSetupCmd(
+			[]string{"--role", "hub", "--db", dbPath, "--https-port", "8443", "--tailscale-bin", fakeTS, "--hub-bin", fakeHub, "--yes"},
+			setupDeps{
+				stdin:        strings.NewReader(""),
+				stdout:       &out,
+				stderr:       &errBuf,
+				getenv:       func(string) string { return "" }, // no secrets needed when DB exists!
+				detectLaptop: func(context.Context) (bool, string) { return false, "" },
+			},
+		)
+		if err != nil {
+			t.Fatalf("Idempotent Hub setup failed: %v", err)
+		}
+		if !strings.Contains(out.String(), "Existing Hub database found") {
+			t.Fatalf("expected existing DB notice, got:\n%s", out.String())
+		}
+		hubArgvBytes, _ := os.ReadFile(hubArgvLog)
+		if lines := strings.Split(strings.TrimSpace(string(hubArgvBytes)), "\n"); len(lines) != 1 {
+			t.Fatalf("hub init must only have been invoked once, got %d lines:\n%s", len(lines), string(hubArgvBytes))
+		}
+	}
+
+	// 5. If Funnel is enabled on the node, Hub setup MUST fail closed.
+	if err := os.WriteFile(funnelFlagFile, []byte("1"), 0o600); err != nil {
+		t.Fatalf("WriteFile funnelFlagFile: %v", err)
+	}
+	{
+		var out, errBuf bytes.Buffer
+		err := runSetupCmd(
+			[]string{"--role", "hub", "--db", dbPath, "--https-port", "8443", "--tailscale-bin", fakeTS, "--hub-bin", fakeHub, "--yes"},
+			setupDeps{
+				stdin:        strings.NewReader(""),
+				stdout:       &out,
+				stderr:       &errBuf,
+				detectLaptop: func(context.Context) (bool, string) { return false, "" },
+			},
+		)
+		if err == nil || !strings.Contains(err.Error(), "Funnel") {
+			t.Fatalf("expected fail-closed Funnel error, got err=%v", err)
+		}
+	}
+}
+
+func TestSetupWorkerRootlessZeroPortOAuthEnrollAndLinger(t *testing.T) {
+	base, err := os.MkdirTemp("/tmp", "hs-wrk-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	defer os.RemoveAll(base)
+
+	projectDir := filepath.Join(base, "work")
+	if err := os.MkdirAll(projectDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll projectDir: %v", err)
+	}
+	configDir := filepath.Join(base, "cfg")
+	tsDir := filepath.Join(base, "ts") // let hydra setup create it with 0700!
+	sockPath := filepath.Join(tsDir, "ts.sock")
+	statePath := filepath.Join(tsDir, "ts.state")
+
+	daemonArgvLog := filepath.Join(base, "tailscaled-argv.log")
+	daemonPIDFile := filepath.Join(base, "tailscaled.pid")
+	tsArgvLog := filepath.Join(base, "ts-argv.log")
+	loggedInFlag := filepath.Join(base, "logged-in")
+	enrollArgvLog := filepath.Join(base, "enroll-argv.log")
+	enrollStdinLog := filepath.Join(base, "enroll-stdin.log")
+	enrollEnvLog := filepath.Join(base, "enroll-env.log")
+
+	// Build a tiny Go helper binary for fake `tailscaled` so it creates a real Unix socket on all platforms.
+	fakeDaemonSrc := filepath.Join(base, "fake_tailscaled.go")
+	fakeDaemonBin := filepath.Join(base, "tailscaled")
+	daemonCode := fmt.Sprintf(`package main
+import (
+	"fmt"
+	"net"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+)
+func main() {
+	_ = os.WriteFile(%q, []byte(strings.Join(os.Args[1:], "\n")+"\n"), 0o600)
+	_ = os.WriteFile(%q, []byte(fmt.Sprintf("%%d", os.Getpid())), 0o600)
+	var sock string
+	for _, a := range os.Args[1:] {
+		if strings.HasPrefix(a, "--socket=") {
+			sock = strings.TrimPrefix(a, "--socket=")
+		}
+	}
+	if sock == "" {
+		os.Exit(2)
+	}
+	_ = os.Remove(sock)
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	defer ln.Close()
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
+	<-sig
+}
+`, daemonArgvLog, daemonPIDFile)
+	if err := os.WriteFile(fakeDaemonSrc, []byte(daemonCode), 0o600); err != nil {
+		t.Fatalf("WriteFile fakeDaemonSrc: %v", err)
+	}
+	buildCmd := exec.Command("go", "build", "-o", fakeDaemonBin, fakeDaemonSrc)
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build fake tailscaled: %v\n%s", err, string(out))
+	}
+	t.Cleanup(func() {
+		if b, err := os.ReadFile(daemonPIDFile); err == nil {
+			if pid, convErr := strconv.Atoi(strings.TrimSpace(string(b))); convErr == nil && pid > 0 {
+				_ = syscall.Kill(pid, syscall.SIGTERM)
+			}
+		}
+	})
+
+	fakeTS := filepath.Join(base, "tailscale")
+	tsScript := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %q
+case "$*" in
+  *" up")
+    echo "To authenticate, visit: https://login.tailscale.com/a/fake-oauth-123"
+    touch %q
+    exit 0
+    ;;
+  *" status --json")
+    if [ -f %q ]; then
+      printf '%%s\n' '{"BackendState":"Running","MagicDNSSuffix":"tail1234.ts.net","CurrentTailnet":{"MagicDNSEnabled":true,"MagicDNSSuffix":"tail1234.ts.net"},"Self":{"ID":"self-w","HostName":"shared-gpu","DNSName":"shared-gpu.tail1234.ts.net.","TailscaleIPs":["100.64.0.9"],"OS":"linux","Online":true},"Peer":{"p1":{"ID":"p1","HostName":"hydra-mac","DNSName":"hydra-mac.tail1234.ts.net.","TailscaleIPs":["100.64.0.1"],"OS":"macOS","Online":true}}}'
+    else
+      printf '%%s\n' '{"BackendState":"NeedsLogin","Self":{"ID":"self-w","HostName":"shared-gpu","DNSName":"","TailscaleIPs":[],"OS":"linux","Online":false}}'
+    fi
+    ;;
+  *)
+    echo "unexpected tailscale args: $*" >&2
+    exit 1
+    ;;
+esac
+`, tsArgvLog, loggedInFlag, loggedInFlag)
+	if err := os.WriteFile(fakeTS, []byte(tsScript), 0o700); err != nil {
+		t.Fatalf("WriteFile fakeTS: %v", err)
+	}
+
+	fakeAgent := filepath.Join(base, "agent-server")
+	agentScript := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" > %q
+cat > %q
+printf 'ENV_TOK=%%s\n' "$HYDRA_ENROLL_TOKEN" > %q
+echo "Enrolled successfully as machine_id=m-shared-1"
+`, enrollArgvLog, enrollStdinLog, enrollEnvLog)
+	if err := os.WriteFile(fakeAgent, []byte(agentScript), 0o700); err != nil {
+		t.Fatalf("WriteFile fakeAgent: %v", err)
+	}
+
+	secretToken := "pair_tok_super_secret_987654"
+	ownerFP := "ed25519:a1b2c3d4e5f6"
+
+	// 1. Mismatched Owner PubKey Fingerprint confirmation MUST hard-abort before agent-server enroll.
+	{
+		var out, errBuf bytes.Buffer
+		err := runSetupCmd(
+			[]string{
+				"--role", "worker",
+				"--rootless",
+				"--tailscale-bin", fakeTS,
+				"--tailscaled-bin", fakeDaemonBin,
+				"--tailscale-socket", sockPath,
+				"--tailscale-state", statePath,
+				"--agent-bin", fakeAgent,
+				"--hub", "https://hydra-mac.tail1234.ts.net",
+				"--owner-pubkey", ownerFP,
+				"--confirm-owner-pubkey", "ed25519:WRONG_FINGERPRINT",
+				"--allowed-roots", projectDir,
+				"--config-dir", configDir,
+			},
+			setupDeps{
+				stdin:             strings.NewReader(""),
+				stdout:            &out,
+				stderr:            &errBuf,
+				getenv:            func(k string) string { if k == "HYDRA_ENROLL_TOKEN" { return secretToken }; return "" },
+				goos:              "linux",
+				daemonWaitTimeout: 15 * time.Second,
+				daemonPollStep:    50 * time.Millisecond,
+			},
+		)
+		if err == nil || !strings.Contains(err.Error(), "does not match") {
+			t.Fatalf("expected fingerprint mismatch hard-abort, got err=%v", err)
+		}
+		if _, statErr := os.Stat(enrollArgvLog); !os.IsNotExist(statErr) {
+			t.Fatalf("agent-server enroll must NOT be called on fingerprint mismatch")
+		}
+	}
+
+	// Verify 0700 private dir was created and tailscaled launched with ZERO proxy ports!
+	dirInfo, err := os.Lstat(tsDir)
+	if err != nil || dirInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("expected %s to have 0700 permissions, got %v (err=%v)", tsDir, dirInfo.Mode().Perm(), err)
+	}
+	daemonArgvBytes, err := os.ReadFile(daemonArgvLog)
+	if err != nil {
+		t.Fatalf("ReadFile daemonArgvLog: %v", err)
+	}
+	daemonArgv := string(daemonArgvBytes)
+	if strings.Contains(daemonArgv, "socks5") || strings.Contains(daemonArgv, "outbound-http-proxy") || strings.Contains(daemonArgv, "auth-key") {
+		t.Fatalf("SEC-PR4-3 violation: forbidden flag in tailscaled argv:\n%s", daemonArgv)
+	}
+	if !strings.Contains(daemonArgv, "--tun=userspace-networking") || !strings.Contains(daemonArgv, "--socket="+sockPath) || !strings.Contains(daemonArgv, "--state="+statePath) {
+		t.Fatalf("unexpected tailscaled argv:\n%s", daemonArgv)
+	}
+
+	// 2. Full rootless worker setup with matching fingerprint + Linger=no -> enrolls via stdin pipe, warns about SSH disconnect, outputs tmux & ACL JSON.
+	{
+		var out, errBuf bytes.Buffer
+		err := runSetupCmd(
+			[]string{
+				"--role", "worker",
+				"--rootless",
+				"--tailscale-bin", fakeTS,
+				"--tailscaled-bin", fakeDaemonBin,
+				"--tailscale-socket", sockPath,
+				"--tailscale-state", statePath,
+				"--agent-bin", fakeAgent,
+				"--hub", "https://hydra-mac.tail1234.ts.net",
+				"--owner-pubkey", ownerFP,
+				"--confirm-owner-pubkey", ownerFP,
+				"--name", "shared-gpu-node",
+				"--allowed-roots", projectDir,
+				"--config-dir", configDir,
+			},
+			setupDeps{
+				stdin:  strings.NewReader(""),
+				stdout: &out,
+				stderr: &errBuf,
+				getenv: func(k string) string {
+					if k == "HYDRA_ENROLL_TOKEN" {
+						return secretToken
+					}
+					return ""
+				},
+				currentUser: func() string { return "alice" },
+				goos:        "linux",
+				detectPersistence: func(context.Context, string) persistenceInfo {
+					return persistenceInfo{
+						Checked:           true,
+						SystemdUserActive: true,
+						LingerEnabled:     false,
+						Detail:            "Linger=no",
+					}
+				},
+			},
+		)
+		if err != nil {
+			t.Fatalf("rootless worker setup failed: %v\nstdout:\n%s\nstderr:\n%s", err, out.String(), errBuf.String())
+		}
+
+		// Check tailscale argv never passed --auth-key.
+		tsArgvBytes, _ := os.ReadFile(tsArgvLog)
+		if strings.Contains(string(tsArgvBytes), "auth-key") {
+			t.Fatalf("SEC-PR4-1 violation: --auth-key passed on tailscale argv:\n%s", string(tsArgvBytes))
+		}
+
+		// Check agent-server enroll argv has 0 plaintext token, uses --token-file - and --hub-transport tailscale_uds.
+		enrollArgvBytes, err := os.ReadFile(enrollArgvLog)
+		if err != nil {
+			t.Fatalf("ReadFile enrollArgvLog: %v", err)
+		}
+		enrollArgv := string(enrollArgvBytes)
+		if strings.Contains(enrollArgv, secretToken) || strings.Contains(enrollArgv, "--token ") {
+			t.Fatalf("SEC-PR4-1 violation: plaintext token appeared in agent-server argv:\n%s", enrollArgv)
+		}
+		for _, wantFlag := range []string{
+			"--hub https://hydra-mac.tail1234.ts.net",
+			"--owner-pubkey " + ownerFP,
+			"--token-file -",
+			"--hub-transport tailscale_uds",
+			"--tailscale-socket " + sockPath,
+		} {
+			if !strings.Contains(enrollArgv, wantFlag) {
+				t.Fatalf("enroll argv missing %q:\n%s", wantFlag, enrollArgv)
+			}
+		}
+
+		// Check pairing token arrived strictly via stdin, and HYDRA_ENROLL_TOKEN was stripped from child env.
+		enrollStdinBytes, _ := os.ReadFile(enrollStdinLog)
+		if strings.TrimSpace(string(enrollStdinBytes)) != secretToken {
+			t.Fatalf("expected pairing token on agent-server stdin, got %q", string(enrollStdinBytes))
+		}
+		enrollEnvBytes, _ := os.ReadFile(enrollEnvLog)
+		if strings.TrimSpace(string(enrollEnvBytes)) != "ENV_TOK=" {
+			t.Fatalf("expected HYDRA_ENROLL_TOKEN stripped from agent-server child env, got %q", string(enrollEnvBytes))
+		}
+
+		// Verify read-only peer display, Linger=no warning, tmux fallback (zero proxy ports), loginctl hint, and ACL JSON.
+		stdoutStr := out.String()
+		stderrStr := errBuf.String()
+		if !strings.Contains(stdoutStr, "read-only reference") || !strings.Contains(stdoutStr, "hydra-mac.tail1234.ts.net") {
+			t.Fatalf("expected read-only peer listing in stdout:\n%s", stdoutStr)
+		}
+		if !strings.Contains(stderrStr, "WARNING: Persistent background services are NOT guaranteed") {
+			t.Fatalf("AC-4.4 violation: missing Linger=no warning on stderr:\n%s", stderrStr)
+		}
+		if !strings.Contains(stdoutStr, "tmux new-session -d -s hydra-ts") || !strings.Contains(stdoutStr, "sudo loginctl enable-linger 'alice'") {
+			t.Fatalf("AC-4.4 violation: missing tmux fallback or loginctl hint:\n%s", stdoutStr)
+		}
+		if strings.Contains(stdoutStr, "--socks5-server") || strings.Contains(stdoutStr, "--outbound-http-proxy") {
+			t.Fatalf("stdout tmux snippet must never suggest local proxy ports:\n%s", stdoutStr)
+		}
+		if !strings.Contains(stdoutStr, `"tag:hydra-worker"`) || !strings.Contains(stdoutStr, `"hydra-mac.tail1234.ts.net:443"`) {
+			t.Fatalf("stdout missing least-privilege ACL JSON template:\n%s", stdoutStr)
+		}
+	}
+
+	// 3. Linger=yes + SystemdUserActive=true + --token-file <0600 file>: succeeds with systemd guidance and no SSH-exit warning.
+	tokenFile := filepath.Join(base, "enroll.tok")
+	if err := os.WriteFile(tokenFile, []byte(secretToken+"\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile tokenFile: %v", err)
+	}
+	{
+		var out, errBuf bytes.Buffer
+		err := runSetupCmd(
+			[]string{
+				"--role", "worker",
+				"--rootless",
+				"--tailscale-bin", fakeTS,
+				"--tailscaled-bin", fakeDaemonBin,
+				"--tailscale-socket", sockPath,
+				"--tailscale-state", statePath,
+				"--agent-bin", fakeAgent,
+				"--hub", "https://hydra-mac.tail1234.ts.net",
+				"--owner-pubkey", ownerFP,
+				"--confirm-owner-pubkey", ownerFP,
+				"--token-file", tokenFile,
+				"--allowed-roots", projectDir,
+				"--config-dir", configDir,
+			},
+			setupDeps{
+				stdin:       strings.NewReader(""),
+				stdout:      &out,
+				stderr:      &errBuf,
+				currentUser: func() string { return "alice" },
+				goos:        "linux",
+				detectPersistence: func(context.Context, string) persistenceInfo {
+					return persistenceInfo{
+						Checked:           true,
+						SystemdUserActive: true,
+						LingerEnabled:     true,
+					}
+				},
+			},
+		)
+		if err != nil {
+			t.Fatalf("worker setup with token-file + Linger=yes failed: %v", err)
+		}
+		if strings.Contains(errBuf.String(), "WARNING: Persistent background services") {
+			t.Fatalf("did not expect Linger warning when Linger=yes, got stderr:\n%s", errBuf.String())
+		}
+		if !strings.Contains(out.String(), "Linger=yes") {
+			t.Fatalf("expected Linger=yes persistence message in stdout:\n%s", out.String())
+		}
+	}
+
+	// 4. Symlink --token-file must be rejected fail-closed.
+	symTok := filepath.Join(base, "sym.tok")
+	if err := os.Symlink(tokenFile, symTok); err != nil {
+		t.Fatalf("Symlink symTok: %v", err)
+	}
+	{
+		var out, errBuf bytes.Buffer
+		err := runSetupCmd(
+			[]string{
+				"--role", "worker",
+				"--rootless",
+				"--tailscale-bin", fakeTS,
+				"--tailscaled-bin", fakeDaemonBin,
+				"--tailscale-socket", sockPath,
+				"--tailscale-state", statePath,
+				"--agent-bin", fakeAgent,
+				"--hub", "https://hydra-mac.tail1234.ts.net",
+				"--owner-pubkey", ownerFP,
+				"--confirm-owner-pubkey", ownerFP,
+				"--token-file", symTok,
+				"--allowed-roots", projectDir,
+				"--config-dir", configDir,
+			},
+			setupDeps{
+				stdin:  strings.NewReader(""),
+				stdout: &out,
+				stderr: &errBuf,
+				goos:   "linux",
+			},
+		)
+		if err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("expected symlink --token-file rejected, got err=%v", err)
+		}
+	}
+
+	// 5. Pre-existing 0755 rootless socket directory must fail closed.
+	wideDir := filepath.Join(base, "wide-ts")
+	if err := os.MkdirAll(wideDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll wideDir: %v", err)
+	}
+	_ = os.Chmod(wideDir, 0o755)
+	{
+		var out, errBuf bytes.Buffer
+		err := runSetupCmd(
+			[]string{
+				"--role", "worker",
+				"--rootless",
+				"--tailscale-bin", fakeTS,
+				"--tailscaled-bin", fakeDaemonBin,
+				"--tailscale-socket", filepath.Join(wideDir, "ts.sock"),
+				"--tailscale-state", filepath.Join(wideDir, "ts.state"),
+				"--agent-bin", fakeAgent,
+				"--hub", "https://hydra-mac.tail1234.ts.net",
+				"--owner-pubkey", ownerFP,
+				"--confirm-owner-pubkey", ownerFP,
+				"--token-file", tokenFile,
+				"--allowed-roots", projectDir,
+				"--config-dir", configDir,
+			},
+			setupDeps{
+				stdin:  strings.NewReader(""),
+				stdout: &out,
+				stderr: &errBuf,
+				goos:   "linux",
+			},
+		)
+		if err == nil || !strings.Contains(err.Error(), "too permissive") {
+			t.Fatalf("expected 0755 rootless dir rejected, got err=%v", err)
+		}
+	}
+}

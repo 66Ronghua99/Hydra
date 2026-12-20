@@ -247,6 +247,11 @@ Commands:
   coworker idle [--note <reason>]
   coworker complete --summary <md>
 
+  Tailscale & Onboarding commands:
+  setup --role <hub|worker> [--rootless] [--yes] [...]
+  tailscale status [--socket <path>] [--tailscale-bin <path>] [--json]
+  tailscale acl [--hub-host <dns>] [--https-port <443>] [--worker-tag <tag:hydra-worker>]
+
   version
 
 Note: Privileged admin operations (trusting bots, cancelling/retrying/purging tasks,
@@ -334,6 +339,20 @@ func main() {
 			fmt.Println(string(b))
 		} else {
 			fmt.Println(version.Current().String())
+		}
+		return
+	}
+	if len(args) >= 1 && args[0] == "setup" {
+		if err := runSetupCmd(args[1:], defaultSetupDeps()); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(args) >= 1 && args[0] == "tailscale" {
+		if err := runTailscaleCmd(args[1:], *asJSON, os.Stdout, os.Stderr); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
 		}
 		return
 	}

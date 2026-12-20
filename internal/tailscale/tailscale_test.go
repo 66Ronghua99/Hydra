@@ -259,3 +259,72 @@ exit 1
 		t.Fatalf("expected invalid worker tag rejected in ACL generator")
 	}
 }
+
+func TestEnsurePrivateDirAndBuildRootlessDaemonArgs(t *testing.T) {
+	base, err := os.MkdirTemp("/tmp", "hts-priv-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	defer os.RemoveAll(base)
+
+	privDir := filepath.Join(base, "ts")
+	if err := EnsurePrivateDir(privDir); err != nil {
+		t.Fatalf("EnsurePrivateDir create: %v", err)
+	}
+	info, err := os.Lstat(privDir)
+	if err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("expected 0700 private dir, got %v (err=%v)", info.Mode().Perm(), err)
+	}
+
+	sockPath := filepath.Join(privDir, "tailscaled.sock")
+	statePath := filepath.Join(privDir, "tailscaled.state")
+	args, err := BuildRootlessDaemonArgs(sockPath, statePath)
+	if err != nil {
+		t.Fatalf("BuildRootlessDaemonArgs: %v", err)
+	}
+	want := []string{
+		"--tun=userspace-networking",
+		"--socket=" + sockPath,
+		"--state=" + statePath,
+	}
+	if len(args) != len(want) {
+		t.Fatalf("args = %v, want %v", args, want)
+	}
+	for i := range want {
+		if args[i] != want[i] {
+			t.Fatalf("arg[%d] = %q, want %q", i, args[i], want[i])
+		}
+	}
+	joined := strings.Join(args, " ")
+	if strings.Contains(joined, "socks5") || strings.Contains(joined, "outbound-http-proxy") {
+		t.Fatalf("BuildRootlessDaemonArgs must never contain proxy flags: %s", joined)
+	}
+
+	// Overly permissive existing dir must fail closed.
+	wideDir := filepath.Join(base, "wide")
+	if err := os.MkdirAll(wideDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll wide: %v", err)
+	}
+	_ = os.Chmod(wideDir, 0o755)
+	if err := EnsurePrivateDir(wideDir); err == nil {
+		t.Fatalf("EnsurePrivateDir expected failure for 0755 dir")
+	}
+
+	// Symlink dir must fail closed.
+	linkDir := filepath.Join(base, "link")
+	if err := os.Symlink(privDir, linkDir); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	if err := EnsurePrivateDir(linkDir); err == nil {
+		t.Fatalf("EnsurePrivateDir expected failure for symlink dir")
+	}
+
+	// Overly permissive existing state file must fail closed.
+	if err := os.WriteFile(statePath, []byte("{}"), 0o644); err != nil {
+		t.Fatalf("WriteFile state: %v", err)
+	}
+	_ = os.Chmod(statePath, 0o644)
+	if _, err := BuildRootlessDaemonArgs(sockPath, statePath); err == nil {
+		t.Fatalf("BuildRootlessDaemonArgs expected failure for 0644 state file")
+	}
+}
