@@ -87,7 +87,9 @@ export const EN_TASKS = {
   // TasksView shell & toolbar
   "tasks.viewMode.groupAria": "Workflow view mode",
   "tasks.viewMode.blocks": "Blocks",
+  "tasks.viewMode.blocksTooltip": "Grouped task blocks & list view",
   "tasks.viewMode.graph": "Graph",
+  "tasks.viewMode.graphTooltip": "Interactive workflow dependency DAG view",
   "tasks.noMachines": "No machines enrolled yet. Enroll an agent-server to use Workflows.",
   "tasks.machineOfflineLead": "{{name}}",
   "tasks.machineOfflineTail":
@@ -109,6 +111,14 @@ export const EN_TASKS = {
   "tasks.refreshAria": "Refresh Workflow",
   "tasks.newTaskShort": "Task",
   "tasks.newTask": "New Task",
+  "tasks.newTaskTooltip": "Create a new task in the current scope",
+  "tasks.viewCausalTooltip": "Showing causal parent-child tree; click for flat list",
+  "tasks.viewFlatTooltip": "Showing flat task list; click for causal tree",
+  "tasks.worktrees.cleanupTooltip": "Remove this isolated Git worktree from disk",
+  "tasks.detail.cancelTooltip": "Cancel this task and stop any active run",
+  "tasks.detail.approveTooltip": "Approve this request and unblock the bot",
+  "tasks.detail.acknowledgeTooltip": "Acknowledge completion and clear Needs You",
+  "tasks.detail.rejectTooltip": "Reject and send feedback to the bot",
 
   // Insights strip
   "tasks.insights.regionAria": "Task insights",

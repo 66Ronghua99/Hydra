@@ -458,7 +458,7 @@ describe("QueuedPromptsDock and SessionChatView busy composer UX", () => {
       'placeholder="Queue a follow-up message... (Enter to queue · Shift+Enter for newline)"'
     );
     expect(busyNativeHtml).toContain('aria-label="Queue"');
-    expect(busyNativeHtml).toContain('title="Queue message (auto-sends after current turn)"');
+    expect(busyNativeHtml).toContain('data-tooltip="Queue message (auto-sends after current turn)"');
     expect(busyNativeHtml).toContain('<span class="hidden sm:inline">Queue</span>');
     expect(busyNativeHtml).toContain("w-11 sm:w-auto sm:px-3");
     expect(busyNativeHtml).toContain("h-11 w-8 sm:w-9");
@@ -501,7 +501,7 @@ describe("QueuedPromptsDock and SessionChatView busy composer UX", () => {
         onSessionChanged={() => {}}
       />
     );
-    expect(readonlyMachineHtml).toContain('title="Machine is in read-only mode"');
+    expect(readonlyMachineHtml).toContain('data-tooltip="Machine is in read-only mode"');
     expect(readonlyMachineHtml).toContain("min-w-0");
   });
 });
@@ -567,7 +567,7 @@ describe("SessionChatView composer textarea sizing and scrollbar containment", (
     expect(html).toContain("border-0 bg-transparent");
     expect(html).toContain("overflow-y-hidden composer-textarea-scrollbar");
     expect(html).toContain("Enter to send · Shift+Enter for newline");
-    expect(html).toContain('title="Send (Enter)"');
+    expect(html).toContain('data-tooltip="Send (Enter)"');
   });
 
   it("uses flex-parent h-full min-h-0 without h-dvh and respects hideAbortButton/hidePinButton when embedded", () => {

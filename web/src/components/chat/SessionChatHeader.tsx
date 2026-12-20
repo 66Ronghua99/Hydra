@@ -15,6 +15,7 @@ import {
 import type { SessionSummary } from "@hydra/protocol";
 import { AgentBadge, StatusIndicator } from "../AgentBadge.js";
 import { PinnedStrip } from "../PinnedStrip.js";
+import { Tooltip } from "../Tooltip.js";
 import { useTranslation } from "../../i18n/index.js";
 
 export interface MobileMenuTriggerRect {
@@ -210,14 +211,16 @@ export function SessionChatHeader({
       >
         <div className="flex items-center gap-2 min-w-0">
           {!embeddedInTab && (
-            <button
-              type="button"
-              onClick={onBack}
-              aria-label={t("common.back")}
-              className="h-8 w-8 shrink-0 inline-flex items-center justify-center rounded-lg text-fg-muted hover:bg-hover hover:text-fg transition"
-            >
-              <ArrowLeft className="h-4 w-4" />
-            </button>
+            <Tooltip content={t("common.back")} side="bottom">
+              <button
+                type="button"
+                onClick={onBack}
+                aria-label={t("common.back")}
+                className="h-8 w-8 shrink-0 inline-flex items-center justify-center rounded-lg text-fg-muted hover:bg-hover hover:text-fg transition"
+              >
+                <ArrowLeft className="h-4 w-4" />
+              </button>
+            </Tooltip>
           )}
           {embeddedInTab ? (
             <div className="flex items-center gap-2 min-w-0 overflow-hidden text-[11px]">
@@ -254,126 +257,150 @@ export function SessionChatHeader({
         {/* Actions: Desktop inline, Mobile compact (Pin + Stop + overflow menu) */}
         <div className="flex items-center gap-1 shrink-0 relative">
           {!hidePinButton && (
-            <button
-              type="button"
-              onClick={() => onTogglePin(session)}
-              title={session.pinned ? t("workspace.unpin") : t("workspace.pin")}
-              aria-label={session.pinned ? t("workspace.unpin") : t("workspace.pin")}
-              className={`h-7 w-7 inline-flex items-center justify-center rounded-lg transition ${
-                session.pinned
-                  ? "bg-active text-fg"
-                  : "text-fg-muted hover:bg-hover hover:text-fg"
-              }`}
+            <Tooltip
+              content={session.pinned ? t("workspace.unpin") : t("workspace.pin")}
+              side="bottom"
             >
-              <Pin className={`h-3.5 w-3.5 ${session.pinned ? "fill-current" : ""}`} />
-            </button>
+              <button
+                type="button"
+                onClick={() => onTogglePin(session)}
+                aria-label={session.pinned ? t("workspace.unpin") : t("workspace.pin")}
+                className={`h-7 w-7 inline-flex items-center justify-center rounded-lg transition ${
+                  session.pinned
+                    ? "bg-active text-fg"
+                    : "text-fg-muted hover:bg-hover hover:text-fg"
+                }`}
+              >
+                <Pin className={`h-3.5 w-3.5 ${session.pinned ? "fill-current" : ""}`} />
+              </button>
+            </Tooltip>
           )}
 
           {/* Desktop inline secondary buttons */}
           <div className="hidden md:flex items-center gap-1">
-            <button
-              type="button"
-              disabled={watchBusy}
-              onClick={onToggleWatch}
-              title={session.watched ? t("chat.header.watchingTitle") : t("chat.header.watchTitle")}
-              aria-label={
-                session.watched ? t("chat.header.stopWatchingAria") : t("chat.header.watchTitle")
+            <Tooltip
+              content={
+                session.watched ? t("chat.header.watchingTitle") : t("chat.header.watchTitle")
               }
-              className={`h-7 inline-flex items-center gap-1 rounded-lg border text-[11px] transition ${
-                embeddedInTab ? "w-7 justify-center px-0" : "px-2"
-              } ${
-                session.watched
-                  ? "border-accent-line bg-accent-subtle text-accent-text"
-                  : "border-line-subtle text-fg-muted hover:bg-hover hover:text-fg"
-              }`}
+              side="bottom"
             >
-              {session.watched ? (
-                <Bell className="h-3.5 w-3.5" />
-              ) : (
-                <BellOff className="h-3.5 w-3.5" />
-              )}
-              {!embeddedInTab && (
-                <span>{session.watched ? t("chat.header.watching") : t("chat.header.watch")}</span>
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={onOpenFilesDesktop}
-              title={t("chat.header.toggleFilesTitle")}
-              aria-label={t("chat.header.files")}
-              className={`h-7 inline-flex items-center gap-1 rounded-lg border border-line-subtle text-[11px] text-fg-secondary hover:bg-hover hover:text-fg transition ${
-                embeddedInTab ? "w-7 justify-center px-0" : "px-2"
-              }`}
-            >
-              <FileCode2 className="h-3.5 w-3.5" />
-              {!embeddedInTab && <span>{t("chat.header.files")}</span>}
-            </button>
-            {session.is_git_repo && (
               <button
                 type="button"
-                onClick={onOpenDiffDesktop}
-                title={t("chat.header.openDiffTitle")}
-                aria-label={t("chat.header.diff")}
+                disabled={watchBusy}
+                onClick={onToggleWatch}
+                aria-label={
+                  session.watched ? t("chat.header.stopWatchingAria") : t("chat.header.watchTitle")
+                }
+                className={`h-7 inline-flex items-center gap-1 rounded-lg border text-[11px] transition ${
+                  embeddedInTab ? "w-7 justify-center px-0" : "px-2"
+                } ${
+                  session.watched
+                    ? "border-accent-line bg-accent-subtle text-accent-text"
+                    : "border-line-subtle text-fg-muted hover:bg-hover hover:text-fg"
+                }`}
+              >
+                {session.watched ? (
+                  <Bell className="h-3.5 w-3.5" />
+                ) : (
+                  <BellOff className="h-3.5 w-3.5" />
+                )}
+                {!embeddedInTab && (
+                  <span>
+                    {session.watched ? t("chat.header.watching") : t("chat.header.watch")}
+                  </span>
+                )}
+              </button>
+            </Tooltip>
+            <Tooltip content={t("chat.header.toggleFilesTitle")} side="bottom">
+              <button
+                type="button"
+                onClick={onOpenFilesDesktop}
+                aria-label={t("chat.header.files")}
                 className={`h-7 inline-flex items-center gap-1 rounded-lg border border-line-subtle text-[11px] text-fg-secondary hover:bg-hover hover:text-fg transition ${
                   embeddedInTab ? "w-7 justify-center px-0" : "px-2"
                 }`}
               >
-                <GitCompare className="h-3.5 w-3.5" />
-                {!embeddedInTab && <span>{t("chat.header.diff")}</span>}
+                <FileCode2 className="h-3.5 w-3.5" />
+                {!embeddedInTab && <span>{t("chat.header.files")}</span>}
               </button>
+            </Tooltip>
+            {session.is_git_repo && (
+              <Tooltip content={t("chat.header.openDiffTitle")} side="bottom">
+                <button
+                  type="button"
+                  onClick={onOpenDiffDesktop}
+                  aria-label={t("chat.header.diff")}
+                  className={`h-7 inline-flex items-center gap-1 rounded-lg border border-line-subtle text-[11px] text-fg-secondary hover:bg-hover hover:text-fg transition ${
+                    embeddedInTab ? "w-7 justify-center px-0" : "px-2"
+                  }`}
+                >
+                  <GitCompare className="h-3.5 w-3.5" />
+                  {!embeddedInTab && <span>{t("chat.header.diff")}</span>}
+                </button>
+              </Tooltip>
             )}
-            <button
-              type="button"
-              disabled={isActiveTurn || forkBusySeq !== null || !isNativeControl}
-              onClick={onForkSession}
-              title={
+            <Tooltip
+              content={
                 !isNativeControl
                   ? t("chat.header.forkRequiresNative")
                   : isActiveTurn
                     ? t("chat.header.forkWaitTurn")
                     : t("chat.header.forkTitle")
               }
-              aria-label={t("chat.header.forkSessionAria")}
-              className={`h-7 inline-flex items-center gap-1 rounded-lg border border-line-subtle text-[11px] text-fg-secondary hover:bg-hover hover:text-fg disabled:opacity-40 transition ${
-                embeddedInTab ? "w-7 justify-center px-0" : "px-2"
-              }`}
+              side="bottom"
             >
-              {forkBusySeq === -1 ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <GitBranch className="h-3.5 w-3.5" />
-              )}
-              {!embeddedInTab && <span>{t("chat.header.fork")}</span>}
-            </button>
-            {hasLocalTmux && (
               <button
                 type="button"
-                onClick={onToggleTmux}
-                title={t("chat.header.localTmuxTitle", { pane: session.pane_id ?? "" })}
-                aria-label={`tmux ${session.pane_id}`}
-                className={`h-7 inline-flex items-center gap-1 rounded-lg border px-2 text-[11px] font-mono transition ${
-                  showTmux
-                    ? "border-warning-line bg-warning-subtle text-warning"
-                    : "border-line-subtle text-fg-secondary hover:bg-hover hover:text-fg"
+                disabled={isActiveTurn || forkBusySeq !== null || !isNativeControl}
+                onClick={onForkSession}
+                aria-label={t("chat.header.forkSessionAria")}
+                className={`h-7 inline-flex items-center gap-1 rounded-lg border border-line-subtle text-[11px] text-fg-secondary hover:bg-hover hover:text-fg disabled:opacity-40 transition ${
+                  embeddedInTab ? "w-7 justify-center px-0" : "px-2"
                 }`}
               >
-                <Terminal className="h-3.5 w-3.5 shrink-0" />
-                <span>tmux {session.pane_id}</span>
+                {forkBusySeq === -1 ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <GitBranch className="h-3.5 w-3.5" />
+                )}
+                {!embeddedInTab && <span>{t("chat.header.fork")}</span>}
               </button>
+            </Tooltip>
+            {hasLocalTmux && (
+              <Tooltip
+                content={t("chat.header.localTmuxTitle", { pane: session.pane_id ?? "" })}
+                side="bottom"
+              >
+                <button
+                  type="button"
+                  onClick={onToggleTmux}
+                  aria-label={`tmux ${session.pane_id}`}
+                  className={`h-7 inline-flex items-center gap-1 rounded-lg border px-2 text-[11px] font-mono transition ${
+                    showTmux
+                      ? "border-warning-line bg-warning-subtle text-warning"
+                      : "border-line-subtle text-fg-secondary hover:bg-hover hover:text-fg"
+                  }`}
+                >
+                  <Terminal className="h-3.5 w-3.5 shrink-0" />
+                  <span>tmux {session.pane_id}</span>
+                </button>
+              </Tooltip>
             )}
           </div>
 
           {isActiveTurn && !hideAbortButton && (
-            <button
-              type="button"
-              data-testid="session-stop-button"
-              disabled={abortBusy}
-              onClick={onAbort}
-              className="h-8 min-w-[64px] inline-flex items-center justify-center gap-1 rounded-lg border border-danger-line bg-danger-subtle hover:bg-surface disabled:opacity-50 px-2.5 text-[11px] font-semibold text-danger transition"
-            >
-              <Square className="h-3 w-3 shrink-0 fill-current" />
-              <span>{abortBusy ? "..." : t("chat.header.stop")}</span>
-            </button>
+            <Tooltip content={t("chat.header.abortTurnTooltip")} side="bottom">
+              <button
+                type="button"
+                data-testid="session-stop-button"
+                disabled={abortBusy}
+                onClick={onAbort}
+                className="h-8 min-w-[64px] inline-flex items-center justify-center gap-1 rounded-lg border border-danger-line bg-danger-subtle hover:bg-surface disabled:opacity-50 px-2.5 text-[11px] font-semibold text-danger transition"
+              >
+                <Square className="h-3 w-3 shrink-0 fill-current" />
+                <span>{abortBusy ? "..." : t("chat.header.stop")}</span>
+              </button>
+            </Tooltip>
           )}
 
           {/* Mobile-only overflow menu (Watch, Files, Diff, local tmux) */}

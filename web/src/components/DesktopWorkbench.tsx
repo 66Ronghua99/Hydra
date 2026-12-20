@@ -26,6 +26,7 @@ import type {
 import { DesktopSidebar } from "./DesktopSidebar.js";
 import { GlobalMachineSelector } from "./GlobalMachineSelector.js";
 import { RightFileTreeSidebar } from "./RightFileTreeSidebar.js";
+import { Tooltip } from "./Tooltip.js";
 import {
   TAB_DRAG_MIME,
   WorkbenchPaneTabBar,
@@ -827,25 +828,26 @@ export function DesktopWorkbench({
       {/* Global Top Header Bar: Brand + Global Machine Selector + Session/Vault Controls */}
       <header className="h-11 shrink-0 border-b border-line-subtle bg-surface-subtle px-3 flex items-center justify-between gap-3 select-none z-30">
         <div className="flex items-center gap-2 min-w-0">
-          <button
-            type="button"
-            onClick={() =>
-              setWb((prev) => ({ ...prev, leftSidebarOpen: !prev.leftSidebarOpen }))
-            }
-            title={
-              wb.leftSidebarOpen
-                ? t("nav.collapseSidebarShortcut")
-                : t("nav.expandSidebarShortcut")
-            }
-            aria-label={wb.leftSidebarOpen ? t("nav.collapseSidebar") : t("nav.expandSidebar")}
-            className="h-7 w-7 inline-flex items-center justify-center rounded-lg text-fg-muted hover:bg-hover hover:text-fg transition shrink-0"
+          <Tooltip
+            content={wb.leftSidebarOpen ? t("nav.collapseSidebar") : t("nav.expandSidebar")}
+            shortcut="⌘B"
+            side="bottom"
           >
-            {wb.leftSidebarOpen ? (
-              <PanelLeftClose className="h-4 w-4" />
-            ) : (
-              <PanelLeftOpen className="h-4 w-4" />
-            )}
-          </button>
+            <button
+              type="button"
+              onClick={() =>
+                setWb((prev) => ({ ...prev, leftSidebarOpen: !prev.leftSidebarOpen }))
+              }
+              aria-label={wb.leftSidebarOpen ? t("nav.collapseSidebar") : t("nav.expandSidebar")}
+              className="h-7 w-7 inline-flex items-center justify-center rounded-lg text-fg-muted hover:bg-hover hover:text-fg transition shrink-0"
+            >
+              {wb.leftSidebarOpen ? (
+                <PanelLeftClose className="h-4 w-4" />
+              ) : (
+                <PanelLeftOpen className="h-4 w-4" />
+              )}
+            </button>
+          </Tooltip>
 
           <div className="flex items-center gap-2 shrink-0">
             <span
@@ -876,51 +878,61 @@ export function DesktopWorkbench({
 
         <div className="flex items-center gap-1.5 shrink-0">
           {activeMachine?.online && (
-            <button
-              type="button"
-              onClick={() => onOpenNewSession({ machineId: activeMachine.machine_id })}
-              title={t("nav.newSessionTitle")}
-              className="h-7 inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-elevated px-2.5 text-xs font-medium text-fg transition"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              <span>{t("nav.newSession")}</span>
-            </button>
+            <Tooltip content={t("nav.newSessionTitle")} side="bottom">
+              <button
+                type="button"
+                onClick={() => onOpenNewSession({ machineId: activeMachine.machine_id })}
+                className="h-7 inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-elevated px-2.5 text-xs font-medium text-fg transition"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>{t("nav.newSession")}</span>
+              </button>
+            </Tooltip>
           )}
-          <button
-            type="button"
-            data-testid="header-locale-toggle"
-            onClick={() => setLocale(locale === "en" ? "zh-CN" : "en")}
-            aria-label={t("locale.toggleAria")}
-            title={t("locale.switchTo", {
+          <Tooltip
+            content={t("locale.switchTo", {
               lang: locale === "en" ? "简体中文" : "English",
             })}
-            className="h-7 inline-flex items-center gap-1 rounded-lg border border-line px-2 text-[11px] font-medium text-fg-muted hover:bg-hover hover:text-fg transition"
+            side="bottom"
           >
-            <Languages className="h-3.5 w-3.5" />
-            <span>{locale === "en" ? "EN" : "中"}</span>
-          </button>
-          <button
-            type="button"
-            onClick={onToggleUnlock}
-            title={unlocked ? t("nav.signingKeyUnlocked") : t("nav.unlockSigningKey")}
-            className={`h-7 inline-flex items-center gap-1.5 rounded-lg border px-2.5 text-[11px] font-medium transition ${
-              unlocked
-                ? "border-success-line bg-success-subtle text-success hover:opacity-90"
-                : "border-warning-line bg-warning-subtle text-warning hover:opacity-90"
-            }`}
+            <button
+              type="button"
+              data-testid="header-locale-toggle"
+              onClick={() => setLocale(locale === "en" ? "zh-CN" : "en")}
+              aria-label={t("locale.toggleAria")}
+              className="h-7 inline-flex items-center gap-1 rounded-lg border border-line px-2 text-[11px] font-medium text-fg-muted hover:bg-hover hover:text-fg transition"
+            >
+              <Languages className="h-3.5 w-3.5" />
+              <span>{locale === "en" ? "EN" : "中"}</span>
+            </button>
+          </Tooltip>
+          <Tooltip
+            content={unlocked ? t("nav.signingKeyUnlocked") : t("nav.unlockSigningKey")}
+            side="bottom"
           >
-            {unlocked ? <KeyRound className="h-3.5 w-3.5" /> : <Lock className="h-3.5 w-3.5" />}
-            <span>{unlocked ? t("nav.unlocked") : t("nav.unlockKey")}</span>
-          </button>
-          <button
-            type="button"
-            onClick={onLogout}
-            title={t("nav.logout")}
-            aria-label={t("nav.logout")}
-            className="h-7 w-7 inline-flex items-center justify-center rounded-lg border border-line text-fg-muted hover:bg-hover hover:text-fg transition"
-          >
-            <LogOut className="h-3.5 w-3.5" />
-          </button>
+            <button
+              type="button"
+              onClick={onToggleUnlock}
+              className={`h-7 inline-flex items-center gap-1.5 rounded-lg border px-2.5 text-[11px] font-medium transition ${
+                unlocked
+                  ? "border-success-line bg-success-subtle text-success hover:opacity-90"
+                  : "border-warning-line bg-warning-subtle text-warning hover:opacity-90"
+              }`}
+            >
+              {unlocked ? <KeyRound className="h-3.5 w-3.5" /> : <Lock className="h-3.5 w-3.5" />}
+              <span>{unlocked ? t("nav.unlocked") : t("nav.unlockKey")}</span>
+            </button>
+          </Tooltip>
+          <Tooltip content={t("nav.logout")} side="bottom">
+            <button
+              type="button"
+              onClick={onLogout}
+              aria-label={t("nav.logout")}
+              className="h-7 w-7 inline-flex items-center justify-center rounded-lg border border-line text-fg-muted hover:bg-hover hover:text-fg transition"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+            </button>
+          </Tooltip>
         </div>
       </header>
 
@@ -1031,6 +1043,7 @@ export function DesktopWorkbench({
                     pane={pane}
                     currentTab={currentTab}
                     sessions={sessions}
+                    machines={machines}
                     isSplit={isSplit}
                     isFocused={isFocused}
                     isRightmostPane={isRightmostPane}

@@ -43,6 +43,10 @@ export const EN_AUTH = {
   "machine.settingsSystemUpdate": "Settings (System Update available)",
   "machine.settingsSkillsUpdate": "Settings (Hydra Platform Skills install/update available)",
   "machine.updateAvailable": "Update available",
+  "machine.selectorTooltip": "{{name}} ({{status}}) · Click to switch machine",
+  "machine.statusOnlineControl": "Online · Control",
+  "machine.statusOnlineReadOnly": "Online · Read-Only",
+  "machine.statusOffline": "Offline",
 
   // SettingsModal
   "settings.title": "Settings",
