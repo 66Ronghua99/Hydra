@@ -251,11 +251,11 @@ export function CoworkerMemoryPanels({
   };
 
   return (
-    <div className="flex flex-col gap-3">
+    <div data-testid="coworker-memory-panels" className="shrink-0 flex flex-col gap-3">
       {error && (
         <div
           role="alert"
-          className="rounded-lg border border-danger-line bg-danger-subtle px-3 py-2 text-xs text-danger flex items-start gap-2"
+          className="shrink-0 rounded-lg border border-danger-line bg-danger-subtle px-3 py-2 text-xs text-danger flex items-start gap-2"
         >
           <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
           <span>{error}</span>
@@ -265,7 +265,7 @@ export function CoworkerMemoryPanels({
       {/* L2 Pending Evolutions Staging Queue */}
       <section
         data-testid="memory-candidates-section"
-        className="rounded-xl border border-line bg-canvas p-3 flex flex-col gap-2"
+        className="shrink-0 rounded-xl border border-line bg-canvas p-3 flex flex-col gap-2"
       >
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5">
@@ -346,7 +346,10 @@ export function CoworkerMemoryPanels({
       </section>
 
       {/* Local Revision History (up to 20 snapshots) */}
-      <section className="rounded-xl border border-line bg-canvas overflow-hidden">
+      <section
+        data-testid="memory-revisions-section"
+        className="shrink-0 rounded-xl border border-line bg-canvas overflow-hidden"
+      >
         <button
           type="button"
           data-testid="memory-revisions-toggle"
@@ -374,7 +377,7 @@ export function CoworkerMemoryPanels({
             {revisions.length === 0 && !loadingRevisions ? (
               <p className="text-[11px] text-fg-faint italic">{t("memoryRevisions.empty")}</p>
             ) : (
-              <div className="flex flex-col gap-2 max-h-56 overflow-y-auto">
+              <div className="shrink-0 space-y-2 max-h-56 overflow-y-auto">
                 {revisions.map((rev) => (
                   <div
                     key={rev.id}

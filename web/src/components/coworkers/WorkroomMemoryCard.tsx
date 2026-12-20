@@ -258,7 +258,7 @@ export function WorkroomMemoryCard({
   return (
     <section
       data-testid="workroom-memory-card"
-      className="flex flex-col gap-2 pt-2 border-t border-line-subtle min-w-0"
+      className="shrink-0 flex flex-col gap-2 pt-2 border-t border-line-subtle min-w-0"
     >
       <div className="flex items-center justify-between gap-1.5 min-w-0">
         <button
@@ -300,7 +300,7 @@ export function WorkroomMemoryCard({
       </div>
 
       {expanded && (
-        <div className="rounded-xl border border-line bg-canvas p-2.5 flex flex-col gap-2 min-w-0">
+        <div className="shrink-0 rounded-xl border border-line bg-canvas p-2.5 flex flex-col gap-2 min-w-0">
           {error && (
             <div
               role="alert"
@@ -370,7 +370,7 @@ export function WorkroomMemoryCard({
               ) : content.trim() ? (
                 <pre
                   data-testid="room-memory-content"
-                  className="max-h-40 overflow-y-auto whitespace-pre-wrap break-words font-mono text-[10.5px] text-fg-secondary leading-relaxed"
+                  className="shrink-0 max-h-40 overflow-y-auto whitespace-pre-wrap break-words font-mono text-[10.5px] text-fg-secondary leading-relaxed"
                 >
                   {content}
                 </pre>
@@ -417,7 +417,7 @@ export function WorkroomMemoryCard({
               ) : revisions.length === 0 ? (
                 <p className="text-[10.5px] text-fg-faint italic">{t("roomMemory.historyEmpty")}</p>
               ) : (
-                <div className="flex flex-col gap-1.5 max-h-44 overflow-y-auto">
+                <div className="shrink-0 space-y-1.5 max-h-44 overflow-y-auto">
                   {revisions.map((rev) => (
                     <div
                       key={rev.id}

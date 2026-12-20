@@ -441,7 +441,7 @@ export function NewWorkroomModal({
         className="w-full max-w-2xl max-h-[90vh] rounded-2xl border border-line bg-surface shadow-2xl flex flex-col overflow-hidden"
       >
         {/* Header */}
-        <div className="px-4 py-3 border-b border-line-subtle bg-surface-subtle flex items-center justify-between gap-2">
+        <div className="shrink-0 px-4 py-3 border-b border-line-subtle bg-surface-subtle flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Users className="h-4 w-4 text-accent-text" />
             <h2 className="text-sm font-semibold text-fg">{t("newWorkroom.title")}</h2>
@@ -457,7 +457,7 @@ export function NewWorkroomModal({
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-4 flex flex-col gap-4">
+        <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
           {error && (
             <div
               role="alert"
@@ -789,7 +789,7 @@ export function NewWorkroomModal({
         </div>
 
         {/* Footer */}
-        <div className="px-4 py-3 border-t border-line-subtle bg-surface-subtle flex items-center justify-end gap-2">
+        <div className="shrink-0 px-4 py-3 border-t border-line-subtle bg-surface-subtle flex items-center justify-end gap-2">
           <button
             type="button"
             onClick={onClose}

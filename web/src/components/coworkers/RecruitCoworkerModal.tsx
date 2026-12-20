@@ -295,7 +295,7 @@ export function RecruitCoworkerModal({
         className="w-full max-w-3xl max-h-[88vh] rounded-2xl border border-line bg-surface shadow-2xl flex flex-col overflow-hidden"
       >
         {/* Header */}
-        <div className="px-4 py-3 border-b border-line-subtle bg-surface-subtle flex items-center justify-between gap-2">
+        <div className="shrink-0 px-4 py-3 border-b border-line-subtle bg-surface-subtle flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <UserPlus className="h-4 w-4 text-accent-text" />
             <h2 className="text-sm font-semibold text-fg">{t("recruit.title")}</h2>
@@ -311,7 +311,7 @@ export function RecruitCoworkerModal({
         </div>
 
         {/* 3 Creation Tabs */}
-        <div className="px-4 pt-3 pb-2 border-b border-line-subtle flex flex-wrap items-center gap-1.5">
+        <div className="shrink-0 px-4 pt-3 pb-2 border-b border-line-subtle flex flex-wrap items-center gap-1.5">
           {(
             [
               { id: "ai_draft", label: t("recruit.tab.ai"), icon: Wand2 },
@@ -343,7 +343,7 @@ export function RecruitCoworkerModal({
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-4 flex flex-col gap-4">
+        <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
           {error && (
             <div
               role="alert"
@@ -704,8 +704,8 @@ export function RecruitCoworkerModal({
         </div>
 
         {/* Footer */}
-        <div className="px-4 py-3 border-t border-line-subtle bg-surface-subtle flex items-center justify-between gap-2">
-          <span className="text-[11px] text-fg-muted">
+        <div className="shrink-0 px-4 py-3 border-t border-line-subtle bg-surface-subtle flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[11px] text-fg-muted min-w-0 truncate">
             {form.scopeRoot
               ? t("recruit.scopeRepo", { path: form.scopeRoot })
               : t("recruit.scopeGlobal")}
