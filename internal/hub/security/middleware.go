@@ -10,6 +10,14 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	defaultBlockedAuditLimit  = 30
+	defaultBlockedAuditWindow = time.Minute
+	maxAuditFieldBytes        = 128
 )
 
 // AuditLogger records Hub security audit events.
@@ -27,6 +35,53 @@ type Config struct {
 	AllowedTailscaleUsers []string
 	Audit                 AuditLogger
 	ClientIPFunc          func(r *http.Request) string
+	BlockedAuditLimit     int
+	BlockedAuditWindow    time.Duration
+	Now                   func() time.Time
+}
+
+type auditBudget struct {
+	mu          sync.Mutex
+	windowStart time.Time
+	count       int
+	limit       int
+	window      time.Duration
+	now         func() time.Time
+}
+
+func newAuditBudget(limit int, window time.Duration, nowFn func() time.Time) *auditBudget {
+	if limit <= 0 {
+		limit = defaultBlockedAuditLimit
+	}
+	if window <= 0 {
+		window = defaultBlockedAuditWindow
+	}
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return &auditBudget{
+		limit:  limit,
+		window: window,
+		now:    nowFn,
+	}
+}
+
+func (b *auditBudget) allow() bool {
+	if b == nil {
+		return true
+	}
+	now := b.now()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.windowStart.IsZero() || now.Sub(b.windowStart) >= b.window {
+		b.windowStart = now
+		b.count = 0
+	}
+	if b.count >= b.limit {
+		return false
+	}
+	b.count++
+	return true
 }
 
 type compiledConfig struct {
@@ -43,8 +98,9 @@ type compiledConfig struct {
 
 	allowedUsers map[string]struct{}
 
-	audit    AuditLogger
-	clientIP func(r *http.Request) string
+	audit        AuditLogger
+	auditLimiter *auditBudget
+	clientIP     func(r *http.Request) string
 }
 
 // ParseAllowedTailscaleUsers parses a comma-separated list of Tailscale user logins.
@@ -164,6 +220,7 @@ func compileConfig(cfg Config) (*compiledConfig, error) {
 		listenPort:       listenPort,
 		allowedUsers:     allowedUsers,
 		audit:            cfg.Audit,
+		auditLimiter:     newAuditBudget(cfg.BlockedAuditLimit, cfg.BlockedAuditWindow, cfg.Now),
 		clientIP:         ipFn,
 	}, nil
 }
@@ -185,11 +242,10 @@ func Wrap(cfg Config, next http.Handler) (http.Handler, error) {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		isHealthz := isExactPath(r, "/healthz") && (r.Method == http.MethodGet || r.Method == http.MethodHead)
 
-		// 1. Funnel Fail-Closed: block Tailscale-Funnel-Request unless explicitly allowed.
-		if !isHealthz && !cc.allowFunnel && strings.TrimSpace(r.Header.Get("Tailscale-Funnel-Request")) != "" {
-			if cc.audit != nil {
-				_ = cc.audit.AppendAudit("tailscale", "funnel_blocked", "path="+r.URL.Path, cc.clientIP(r))
-			}
+		// 1. Funnel Fail-Closed: block if ANY Tailscale-Funnel-Request header value is non-empty
+		//    unless --allow-funnel is explicitly enabled (prevents multi-header ["", "?1"] smuggling).
+		if !isHealthz && !cc.allowFunnel && hasAnyNonEmptyHeader(r.Header, "Tailscale-Funnel-Request") {
+			cc.recordBlockedAudit("funnel_blocked", "path="+sanitizeAuditField(r.URL.Path, maxAuditFieldBytes), r)
 			writeJSONError(w, http.StatusForbidden, "tailscale funnel requests are disabled")
 			return
 		}
@@ -201,25 +257,27 @@ func Wrap(cfg Config, next http.Handler) (http.Handler, error) {
 		}
 
 		// 3. Optional --allowed-tailscale-users outer wall (Owner paths only).
-		// Machine endpoints (/api/machines/enroll, /ws/agent) are exempted because
+		// Machine endpoints (POST /api/machines/enroll, GET /ws/agent) are exempted because
 		// tagged workers (e.g. tag:hydra-worker) do not carry Tailscale-User-Login.
 		if cc.tailscaleServe && len(cc.allowedUsers) > 0 && !isHealthz && !isMachineAuthPath(r) {
 			if !IsLoopbackRemoteAddr(r.RemoteAddr) {
 				writeJSONError(w, http.StatusForbidden, "tailscale user verification requires loopback proxy")
 				return
 			}
-			tsUser := strings.ToLower(strings.TrimSpace(r.Header.Get("Tailscale-User-Login")))
+			rawUser, singleOK := SingleHeaderValue(r.Header, "Tailscale-User-Login")
+			if !singleOK {
+				cc.recordBlockedAudit("tailscale_user_denied", "duplicate Tailscale-User-Login", r)
+				writeJSONError(w, http.StatusForbidden, "tailscale user not allowed")
+				return
+			}
+			tsUser := strings.ToLower(rawUser)
 			if tsUser == "" {
-				if cc.audit != nil {
-					_ = cc.audit.AppendAudit("tailscale", "tailscale_user_denied", "missing Tailscale-User-Login", cc.clientIP(r))
-				}
+				cc.recordBlockedAudit("tailscale_user_denied", "missing Tailscale-User-Login", r)
 				writeJSONError(w, http.StatusForbidden, "tailscale user not allowed")
 				return
 			}
 			if _, ok := cc.allowedUsers[tsUser]; !ok {
-				if cc.audit != nil {
-					_ = cc.audit.AppendAudit("tailscale", "tailscale_user_denied", "user="+tsUser, cc.clientIP(r))
-				}
+				cc.recordBlockedAudit("tailscale_user_denied", "user="+sanitizeAuditField(tsUser, maxAuditFieldBytes), r)
 				writeJSONError(w, http.StatusForbidden, "tailscale user not allowed")
 				return
 			}
@@ -249,12 +307,12 @@ func (cc *compiledConfig) isAllowedHost(r *http.Request) bool {
 			return true
 		}
 		// Allow tailscale serve reverse proxy rewriting Host to local loopback listen address
-		// ONLY when connection came from loopback and X-Forwarded-Host strictly matches --public-url.
+		// ONLY when connection came from loopback and a single X-Forwarded-Host strictly matches --public-url.
 		if IsLoopbackRemoteAddr(r.RemoteAddr) && cc.listenPort != "" {
 			_, localHost, localPort, localOK := parseAndNormalizeHostPort(r.Host, "80")
 			if localOK && isLoopbackHostString(localHost) && localPort == cc.listenPort {
-				xfh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host"))
-				if xfh != "" && !strings.Contains(xfh, ",") {
+				xfh, singleOK := SingleHeaderValue(r.Header, "X-Forwarded-Host")
+				if singleOK && xfh != "" && !strings.Contains(xfh, ",") {
 					xfhNorm, _, _, xfhOK := parseAndNormalizeHostPort(xfh, defaultPort)
 					if xfhOK && xfhNorm == cc.publicHostNorm {
 						return true
@@ -276,14 +334,19 @@ func (cc *compiledConfig) isAllowedHost(r *http.Request) bool {
 }
 
 func (cc *compiledConfig) checkCSRF(r *http.Request) string {
-	secFetch := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
-	if secFetch != "" {
-		if secFetch != "same-origin" && secFetch != "none" {
-			return "cross-site request blocked"
-		}
+	rawSecFetch, secOK := SingleHeaderValue(r.Header, "Sec-Fetch-Site")
+	if !secOK {
+		return "duplicate Sec-Fetch-Site header"
+	}
+	secFetch := strings.ToLower(rawSecFetch)
+	if secFetch != "" && secFetch != "same-origin" {
+		return "cross-site request blocked"
 	}
 
-	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	origin, originOK := SingleHeaderValue(r.Header, "Origin")
+	if !originOK {
+		return "duplicate Origin header"
+	}
 	if origin != "" {
 		if !cc.isAllowedOrigin(origin) {
 			return "origin not allowed"
@@ -351,7 +414,70 @@ func isExactPath(r *http.Request, target string) bool {
 }
 
 func isMachineAuthPath(r *http.Request) bool {
-	return isExactPath(r, "/api/machines/enroll") || isExactPath(r, "/ws/agent")
+	if r == nil {
+		return false
+	}
+	return (r.Method == http.MethodPost && isExactPath(r, "/api/machines/enroll")) ||
+		(r.Method == http.MethodGet && isExactPath(r, "/ws/agent"))
+}
+
+// SingleHeaderValue returns the trimmed value of key when at most one header line
+// is present. If multiple header lines exist for key (even empty ones), ok is false
+// so callers fail closed against header-smuggling attacks.
+func SingleHeaderValue(h http.Header, key string) (string, bool) {
+	if h == nil {
+		return "", true
+	}
+	vals := h.Values(key)
+	switch len(vals) {
+	case 0:
+		return "", true
+	case 1:
+		return strings.TrimSpace(vals[0]), true
+	default:
+		return "", false
+	}
+}
+
+func hasAnyNonEmptyHeader(h http.Header, key string) bool {
+	if h == nil {
+		return false
+	}
+	for _, v := range h.Values(key) {
+		if strings.TrimSpace(v) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (cc *compiledConfig) recordBlockedAudit(event, detail string, r *http.Request) {
+	if cc.audit == nil {
+		return
+	}
+	if !cc.auditLimiter.allow() {
+		return
+	}
+	_ = cc.audit.AppendAudit("tailscale", event, detail, sanitizeAuditField(cc.clientIP(r), maxAuditFieldBytes))
+}
+
+func sanitizeAuditField(raw string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(min(len(raw), maxBytes))
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		rl := len(string(r))
+		if b.Len()+rl > maxBytes {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 func hasAnyCookie(r *http.Request) bool {
@@ -367,15 +493,23 @@ func hasAnyCookie(r *http.Request) bool {
 }
 
 // ValidateClientWSOrigin validates browser Origin and Sec-Fetch-Site headers for
-// /ws/client WebSocket upgrades and returns an exact (non-wildcard) OriginPattern
-// suitable for websocket.Accept when rawOrigin is non-empty.
-func ValidateClientWSOrigin(publicURL string, tailscaleServe bool, reqHost, rawOrigin, secFetchSite string) (string, bool) {
-	secFetch := strings.ToLower(strings.TrimSpace(secFetchSite))
-	if secFetch != "" && secFetch != "same-origin" && secFetch != "none" {
+// /ws/client WebSocket upgrades (rejecting duplicate headers and any Sec-Fetch-Site
+// other than "same-origin") and returns an exact (non-wildcard) OriginPattern
+// suitable for websocket.Accept when Origin is non-empty.
+func ValidateClientWSOrigin(publicURL string, tailscaleServe bool, reqHost string, h http.Header) (string, bool) {
+	rawSecFetch, secOK := SingleHeaderValue(h, "Sec-Fetch-Site")
+	if !secOK {
+		return "", false
+	}
+	secFetch := strings.ToLower(rawSecFetch)
+	if secFetch != "" && secFetch != "same-origin" {
 		return "", false
 	}
 
-	origin := strings.TrimSpace(rawOrigin)
+	origin, originOK := SingleHeaderValue(h, "Origin")
+	if !originOK {
+		return "", false
+	}
 	if origin == "" {
 		return "", true
 	}

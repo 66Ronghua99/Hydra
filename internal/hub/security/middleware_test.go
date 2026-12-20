@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type recordingAudit struct {
@@ -188,6 +189,17 @@ func TestFunnelFailClosedAndHealthzExemption(t *testing.T) {
 			t.Fatalf("tsMode=%v funnel /ws/client expected 403, got %d", tsMode, wsRec.Code)
 		}
 
+		// Multi-value Tailscale-Funnel-Request ["", "?1"] must NOT bypass Funnel Fail-Closed.
+		smugReq := httptest.NewRequest(http.MethodGet, "https://hydra-host.tail1234.ts.net/api/machines", nil)
+		smugReq.RemoteAddr = "127.0.0.1:54324"
+		smugReq.Header.Add("Tailscale-Funnel-Request", "")
+		smugReq.Header.Add("Tailscale-Funnel-Request", "?1")
+		smugRec := httptest.NewRecorder()
+		h.ServeHTTP(smugRec, smugReq)
+		if smugRec.Code != http.StatusForbidden {
+			t.Fatalf("tsMode=%v multi-value funnel smuggling expected 403, got %d", tsMode, smugRec.Code)
+		}
+
 		// /healthz remains exempted and returns 200.
 		hzReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/healthz", nil)
 		hzReq.RemoteAddr = "127.0.0.1:54323"
@@ -353,7 +365,7 @@ func TestAllowedTailscaleUsersOuterWall(t *testing.T) {
 		t.Fatalf("allowlisted user expected 200, got %d", recAllowed.Code)
 	}
 
-	// Machine endpoints (/api/machines/enroll and /ws/agent) MUST be exempted for tagged workers lacking Tailscale-User-Login.
+	// Machine endpoints (POST /api/machines/enroll and GET /ws/agent) MUST be exempted for tagged workers lacking Tailscale-User-Login.
 	for _, tc := range []struct {
 		method string
 		path   string
@@ -367,6 +379,23 @@ func TestAllowedTailscaleUsersOuterWall(t *testing.T) {
 		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("machine path %s %s without Tailscale-User-Login expected 200, got %d (%s)", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Wrong HTTP methods on machine paths (GET /api/machines/enroll, POST /ws/agent) MUST NOT be exempted.
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api/machines/enroll"},
+		{http.MethodPost, "/ws/agent"},
+	} {
+		req := httptest.NewRequest(tc.method, "https://hydra-host.tail1234.ts.net"+tc.path, nil)
+		req.RemoteAddr = "127.0.0.1:40004"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("wrong-method machine path %s %s without Tailscale-User-Login expected 403, got %d", tc.method, tc.path, rec.Code)
 		}
 	}
 
@@ -410,6 +439,7 @@ func TestCSRFProtectionOnStateChangingEndpoints(t *testing.T) {
 		{name: "same-origin PUT allowed", method: http.MethodPut, path: "/api/system/network-config", origin: "https://hydra-host.tail1234.ts.net", cookie: "actrl_access=abc", wantCode: http.StatusOK},
 		{name: "cross-origin POST blocked", method: http.MethodPost, path: "/api/machines/m1/rpc", origin: "https://evil.example.com", secFetchSite: "cross-site", cookie: "actrl_access=abc", wantCode: http.StatusForbidden},
 		{name: "same-site sibling ts.net blocked", method: http.MethodPost, path: "/api/auth/refresh", origin: "https://other.tail9999.ts.net", secFetchSite: "same-site", cookie: "actrl_refresh=xyz", wantCode: http.StatusForbidden},
+		{name: "Sec-Fetch-Site none on POST blocked", method: http.MethodPost, path: "/api/auth/logout", origin: "https://hydra-host.tail1234.ts.net", secFetchSite: "none", cookie: "actrl_access=abc", wantCode: http.StatusForbidden},
 		{name: "scheme downgrade http origin blocked", method: http.MethodPost, path: "/api/auth/logout", origin: "http://hydra-host.tail1234.ts.net", cookie: "actrl_access=abc", wantCode: http.StatusForbidden},
 		{name: "cookie-bearing POST missing both Origin and Sec-Fetch-Site blocked", method: http.MethodPost, path: "/api/machines/pairing-token", cookie: "actrl_access=abc", wantCode: http.StatusForbidden},
 		{name: "cookie-less agent enroll POST without Origin allowed", method: http.MethodPost, path: "/api/machines/enroll", wantCode: http.StatusOK},
@@ -440,24 +470,231 @@ func TestCSRFProtectionOnStateChangingEndpoints(t *testing.T) {
 }
 
 func TestValidateClientWSOrigin(t *testing.T) {
+	hdr := func(origin, secFetch string) http.Header {
+		h := http.Header{}
+		if origin != "" {
+			h.Set("Origin", origin)
+		}
+		if secFetch != "" {
+			h.Set("Sec-Fetch-Site", secFetch)
+		}
+		return h
+	}
+
 	// Tailscale-serve mode: match --public-url even when r.Host was rewritten to 127.0.0.1:8080.
-	pat, ok := ValidateClientWSOrigin("https://hydra-host.tail1234.ts.net", true, "127.0.0.1:8080", "https://hydra-host.tail1234.ts.net", "same-origin")
+	pat, ok := ValidateClientWSOrigin("https://hydra-host.tail1234.ts.net", true, "127.0.0.1:8080", hdr("https://hydra-host.tail1234.ts.net", "same-origin"))
 	if !ok || pat != "hydra-host.tail1234.ts.net" {
 		t.Fatalf("expected valid ts origin pattern, got (%q, %v)", pat, ok)
 	}
-	if _, ok := ValidateClientWSOrigin("https://hydra-host.tail1234.ts.net", true, "127.0.0.1:8080", "http://hydra-host.tail1234.ts.net", "same-origin"); ok {
+	if _, ok := ValidateClientWSOrigin("https://hydra-host.tail1234.ts.net", true, "127.0.0.1:8080", hdr("http://hydra-host.tail1234.ts.net", "same-origin")); ok {
 		t.Fatalf("expected http scheme downgrade to fail")
 	}
-	if _, ok := ValidateClientWSOrigin("https://hydra-host.tail1234.ts.net", true, "127.0.0.1:8080", "https://hydra-host.tail1234.ts.net", "cross-site"); ok {
+	if _, ok := ValidateClientWSOrigin("https://hydra-host.tail1234.ts.net", true, "127.0.0.1:8080", hdr("https://hydra-host.tail1234.ts.net", "cross-site")); ok {
 		t.Fatalf("expected cross-site Sec-Fetch-Site to fail")
 	}
-	if _, ok := ValidateClientWSOrigin("https://hydra-host.tail1234.ts.net", true, "127.0.0.1:8080", "http://127.0.0.1:8080", "same-origin"); ok {
+	if _, ok := ValidateClientWSOrigin("https://hydra-host.tail1234.ts.net", true, "127.0.0.1:8080", hdr("https://hydra-host.tail1234.ts.net", "none")); ok {
+		t.Fatalf("expected Sec-Fetch-Site: none on /ws/client to fail")
+	}
+	if _, ok := ValidateClientWSOrigin("https://hydra-host.tail1234.ts.net", true, "127.0.0.1:8080", hdr("http://127.0.0.1:8080", "same-origin")); ok {
 		t.Fatalf("expected raw loopback origin to fail in tailscale-serve mode")
 	}
 
+	// Duplicate Origin or Sec-Fetch-Site headers (even empty) must fail closed.
+	dupOrigin := http.Header{}
+	dupOrigin.Add("Origin", "https://hydra-host.tail1234.ts.net")
+	dupOrigin.Add("Origin", "https://evil.example.com")
+	if _, ok := ValidateClientWSOrigin("https://hydra-host.tail1234.ts.net", true, "127.0.0.1:8080", dupOrigin); ok {
+		t.Fatalf("expected duplicate Origin headers to fail")
+	}
+	dupEmptyOrigin := http.Header{}
+	dupEmptyOrigin.Add("Origin", "")
+	dupEmptyOrigin.Add("Origin", "")
+	if _, ok := ValidateClientWSOrigin("https://hydra-host.tail1234.ts.net", true, "127.0.0.1:8080", dupEmptyOrigin); ok {
+		t.Fatalf("expected duplicate empty Origin headers to fail")
+	}
+	dupSec := http.Header{}
+	dupSec.Add("Origin", "https://hydra-host.tail1234.ts.net")
+	dupSec.Add("Sec-Fetch-Site", "same-origin")
+	dupSec.Add("Sec-Fetch-Site", "cross-site")
+	if _, ok := ValidateClientWSOrigin("https://hydra-host.tail1234.ts.net", true, "127.0.0.1:8080", dupSec); ok {
+		t.Fatalf("expected duplicate Sec-Fetch-Site headers to fail")
+	}
+
 	// Local dev loopback mode allows localhost alias on same port.
-	pat, ok = ValidateClientWSOrigin("http://127.0.0.1:8080", false, "127.0.0.1:8080", "http://localhost:8080", "same-origin")
+	pat, ok = ValidateClientWSOrigin("http://127.0.0.1:8080", false, "127.0.0.1:8080", hdr("http://localhost:8080", "same-origin"))
 	if !ok || pat != "localhost:8080" {
 		t.Fatalf("expected localhost dev alias allowed, got (%q, %v)", pat, ok)
+	}
+}
+
+func TestDuplicateSecurityHeadersFailClosed(t *testing.T) {
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	h, err := Wrap(Config{
+		Addr:                  "127.0.0.1:8080",
+		PublicURL:             "https://hydra-host.tail1234.ts.net",
+		SecureCookies:         true,
+		TailscaleServe:        true,
+		AllowedTailscaleUsers: []string{"owner@example.com"},
+	}, okHandler)
+	if err != nil {
+		t.Fatalf("Wrap: %v", err)
+	}
+
+	// 1. Duplicate X-Forwarded-Host -> 403
+	reqXFH := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/", nil)
+	reqXFH.Host = "127.0.0.1:8080"
+	reqXFH.RemoteAddr = "127.0.0.1:42001"
+	reqXFH.Header.Add("X-Forwarded-Host", "hydra-host.tail1234.ts.net")
+	reqXFH.Header.Add("X-Forwarded-Host", "evil.example.com")
+	reqXFH.Header.Set("Tailscale-User-Login", "owner@example.com")
+	recXFH := httptest.NewRecorder()
+	h.ServeHTTP(recXFH, reqXFH)
+	if recXFH.Code != http.StatusForbidden {
+		t.Fatalf("duplicate X-Forwarded-Host expected 403, got %d", recXFH.Code)
+	}
+
+	// 2. Duplicate Tailscale-User-Login (including empty duplicate) -> 403
+	for _, vals := range [][]string{{"owner@example.com", "attacker@example.com"}, {"", ""}} {
+		reqUser := httptest.NewRequest(http.MethodGet, "https://hydra-host.tail1234.ts.net/", nil)
+		reqUser.RemoteAddr = "127.0.0.1:42002"
+		for _, v := range vals {
+			reqUser.Header.Add("Tailscale-User-Login", v)
+		}
+		recUser := httptest.NewRecorder()
+		h.ServeHTTP(recUser, reqUser)
+		if recUser.Code != http.StatusForbidden {
+			t.Fatalf("duplicate Tailscale-User-Login %v expected 403, got %d", vals, recUser.Code)
+		}
+	}
+
+	// 3. Duplicate Origin on POST -> 403
+	for _, vals := range [][]string{{"https://hydra-host.tail1234.ts.net", "https://evil.example.com"}, {"", ""}} {
+		reqOrig := httptest.NewRequest(http.MethodPost, "https://hydra-host.tail1234.ts.net/api/auth/logout", nil)
+		reqOrig.RemoteAddr = "127.0.0.1:42003"
+		reqOrig.Header.Set("Tailscale-User-Login", "owner@example.com")
+		reqOrig.Header.Set("Cookie", "actrl_access=abc")
+		for _, v := range vals {
+			reqOrig.Header.Add("Origin", v)
+		}
+		recOrig := httptest.NewRecorder()
+		h.ServeHTTP(recOrig, reqOrig)
+		if recOrig.Code != http.StatusForbidden {
+			t.Fatalf("duplicate Origin %v expected 403, got %d", vals, recOrig.Code)
+		}
+	}
+
+	// 4. Duplicate Sec-Fetch-Site on POST -> 403
+	for _, vals := range [][]string{{"same-origin", "cross-site"}, {"", ""}} {
+		reqSec := httptest.NewRequest(http.MethodPost, "https://hydra-host.tail1234.ts.net/api/auth/logout", nil)
+		reqSec.RemoteAddr = "127.0.0.1:42004"
+		reqSec.Header.Set("Tailscale-User-Login", "owner@example.com")
+		reqSec.Header.Set("Origin", "https://hydra-host.tail1234.ts.net")
+		reqSec.Header.Set("Cookie", "actrl_access=abc")
+		for _, v := range vals {
+			reqSec.Header.Add("Sec-Fetch-Site", v)
+		}
+		recSec := httptest.NewRecorder()
+		h.ServeHTTP(recSec, reqSec)
+		if recSec.Code != http.StatusForbidden {
+			t.Fatalf("duplicate Sec-Fetch-Site %v expected 403, got %d", vals, recSec.Code)
+		}
+	}
+}
+
+func TestBlockedAuditSanitizationAndRateLimit(t *testing.T) {
+	audit := &recordingAudit{}
+	now := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		nowMu.Lock()
+		now = now.Add(d)
+		nowMu.Unlock()
+	}
+
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	h, err := Wrap(Config{
+		Addr:                  "127.0.0.1:8080",
+		PublicURL:             "https://hydra-host.tail1234.ts.net",
+		SecureCookies:         true,
+		TailscaleServe:        true,
+		AllowedTailscaleUsers: []string{"owner@example.com"},
+		Audit:                 audit,
+		Now:                   nowFn,
+	}, okHandler)
+	if err != nil {
+		t.Fatalf("Wrap: %v", err)
+	}
+
+	// 1. Oversized path and user with CR/LF/NUL control chars are sanitized and truncated <= 128 bytes.
+	reqDirty := httptest.NewRequest(http.MethodGet, "https://hydra-host.tail1234.ts.net/", nil)
+	reqDirty.URL.Path = "/evil\r\n\x00\x7f/" + strings.Repeat("a", 240)
+	reqDirty.RemoteAddr = "127.0.0.1:43001"
+	reqDirty.Header.Set("Tailscale-Funnel-Request", "?1")
+	recDirty := httptest.NewRecorder()
+	h.ServeHTTP(recDirty, reqDirty)
+	if recDirty.Code != http.StatusForbidden {
+		t.Fatalf("dirty funnel request expected 403, got %d", recDirty.Code)
+	}
+
+	reqUserDirty := httptest.NewRequest(http.MethodGet, "https://hydra-host.tail1234.ts.net/", nil)
+	reqUserDirty.RemoteAddr = "127.0.0.1:43002"
+	reqUserDirty.Header.Set("Tailscale-User-Login", "bad\r\nuser\x00@"+strings.Repeat("x", 200))
+	recUserDirty := httptest.NewRecorder()
+	h.ServeHTTP(recUserDirty, reqUserDirty)
+	if recUserDirty.Code != http.StatusForbidden {
+		t.Fatalf("dirty user request expected 403, got %d", recUserDirty.Code)
+	}
+
+	entries := audit.snapshot()
+	if len(entries) != 2 {
+		t.Fatalf("expected 2 audit entries, got %d", len(entries))
+	}
+	for _, e := range entries {
+		if strings.ContainsAny(e.detail, "\r\n\x00\x7f") {
+			t.Fatalf("audit detail still contains control chars: %q", e.detail)
+		}
+		_, val, _ := strings.Cut(e.detail, "=")
+		if len(val) > maxAuditFieldBytes {
+			t.Fatalf("audit field exceeded %d bytes (%d): %q", maxAuditFieldBytes, len(val), val)
+		}
+	}
+
+	// 2. Burst of 100 funnel requests: ALL 100 MUST return 403, while audit writes stay capped at defaultBlockedAuditLimit (30).
+	for i := 0; i < 100; i++ {
+		req := httptest.NewRequest(http.MethodGet, "https://hydra-host.tail1234.ts.net/burst", nil)
+		req.RemoteAddr = "127.0.0.1:43003"
+		req.Header.Set("Tailscale-Funnel-Request", "?1")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("burst[%d] expected 403, got %d", i, rec.Code)
+		}
+	}
+	if got := len(audit.snapshot()); got != defaultBlockedAuditLimit {
+		t.Fatalf("expected audit writes bounded at %d in window, got %d", defaultBlockedAuditLimit, got)
+	}
+
+	// 3. Advancing past the 1-minute window resumes bounded audit logging.
+	advance(defaultBlockedAuditWindow + time.Second)
+	reqNext := httptest.NewRequest(http.MethodGet, "https://hydra-host.tail1234.ts.net/next-window", nil)
+	reqNext.RemoteAddr = "127.0.0.1:43004"
+	reqNext.Header.Set("Tailscale-Funnel-Request", "?1")
+	recNext := httptest.NewRecorder()
+	h.ServeHTTP(recNext, reqNext)
+	if recNext.Code != http.StatusForbidden {
+		t.Fatalf("next-window funnel request expected 403, got %d", recNext.Code)
+	}
+	if got := len(audit.snapshot()); got != defaultBlockedAuditLimit+1 {
+		t.Fatalf("expected audit writes to resume to %d in next window, got %d", defaultBlockedAuditLimit+1, got)
 	}
 }

@@ -898,8 +898,7 @@ func (rt *Router) handleClientWS(w http.ResponseWriter, r *http.Request) {
 		rt.publicBaseURL,
 		rt.isTailscaleServe(),
 		r.Host,
-		r.Header.Get("Origin"),
-		r.Header.Get("Sec-Fetch-Site"),
+		r.Header,
 	)
 	if !originOK {
 		writeRelayError(w, http.StatusForbidden, "origin not allowed")

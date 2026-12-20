@@ -2734,9 +2734,50 @@ func TestClientWSTailscaleServeOriginAlignment(t *testing.T) {
 		{name: "cross-origin", origin: "https://evil.example.com", secFetch: "cross-site"},
 		{name: "cross-site fetch metadata", origin: "https://hydra-mac.tail1234.ts.net", secFetch: "cross-site"},
 		{name: "same-site sibling", origin: "https://hydra-mac.tail1234.ts.net", secFetch: "same-site"},
+		{name: "none fetch metadata rejected", origin: "https://hydra-mac.tail1234.ts.net", secFetch: "none"},
 	} {
 		badConn, resp, dialErr := websocket.Dial(ctx, clientWSURL, &websocket.DialOptions{
 			HTTPHeader: makeHeader(tc.origin, tc.secFetch),
+		})
+		if dialErr == nil {
+			_ = badConn.CloseNow()
+			t.Fatalf("%s: expected 403 rejection, got upgraded WS", tc.name)
+		}
+		if resp == nil || resp.StatusCode != http.StatusForbidden {
+			var code int
+			if resp != nil {
+				code = resp.StatusCode
+			}
+			t.Fatalf("%s: expected 403, got %d (err=%v)", tc.name, code, dialErr)
+		}
+	}
+
+	// 3. Duplicate Origin or Sec-Fetch-Site headers on /ws/client must fail closed (403).
+	for _, tc := range []struct {
+		name string
+		hdr  func() http.Header
+	}{
+		{
+			name: "duplicate Origin",
+			hdr: func() http.Header {
+				h := makeHeader("", "same-origin")
+				h.Add("Origin", "https://hydra-mac.tail1234.ts.net")
+				h.Add("Origin", "https://evil.example.com")
+				return h
+			},
+		},
+		{
+			name: "duplicate Sec-Fetch-Site",
+			hdr: func() http.Header {
+				h := makeHeader("https://hydra-mac.tail1234.ts.net", "")
+				h.Add("Sec-Fetch-Site", "same-origin")
+				h.Add("Sec-Fetch-Site", "cross-site")
+				return h
+			},
+		},
+	} {
+		badConn, resp, dialErr := websocket.Dial(ctx, clientWSURL, &websocket.DialOptions{
+			HTTPHeader: tc.hdr(),
 		})
 		if dialErr == nil {
 			_ = badConn.CloseNow()
