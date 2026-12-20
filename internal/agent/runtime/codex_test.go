@@ -928,14 +928,19 @@ func TestCodexDriverContextTelemetryNotifications(t *testing.T) {
 	// 3. thread/tokenUsage/updated with snake_case fallback fields also parses cleanly.
 	drv.handleNotification("thread/tokenUsage/updated", json.RawMessage(`{"thread_id":"thr-tel-2","token_usage":{"total":{"total_tokens":180000},"context_window":256000}}`))
 
-	// 4. Malformed / empty payload is ignored safely without emitting garbage.
+	// 4. Malformed / empty / negative / fractional / oversized (>100_000_000) payloads are ignored safely.
 	drv.handleNotification("thread/tokenUsage/updated", json.RawMessage(`{"threadId":"thr-tel-2","tokenUsage":{}}`))
+	drv.handleNotification("thread/tokenUsage/updated", json.RawMessage(`{"threadId":"thr-tel-2","tokenUsage":{"last":{"inputTokens":-10},"modelContextWindow":100000001}}`))
+	drv.handleNotification("thread/tokenUsage/updated", json.RawMessage(`{"threadId":"thr-tel-2","tokenUsage":{"last":{"inputTokens":123.45},"modelContextWindow":"200000"}}`))
 	drv.handleNotification("thread/tokenUsage/updated", json.RawMessage(`not-json`))
+	// 5. Partial valid: zero/0.0/negative/oversized primary fields fall through to valid fallback fields.
+	drv.handleNotification("thread/tokenUsage/updated", json.RawMessage(`{"threadId":"thr-tel-3","tokenUsage":{"last":{"inputTokens":0,"totalTokens":55000},"modelContextWindow":999999999}}`))
+	drv.handleNotification("thread/tokenUsage/updated", json.RawMessage(`{"threadId":"thr-tel-4","tokenUsage":{"last":{"inputTokens":-1,"totalTokens":62000},"modelContextWindow":0.0,"contextWindow":200000}}`))
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(events) != 3 {
-		t.Fatalf("expected 3 context telemetry events, got %d (%+v)", len(events), events)
+	if len(events) != 5 {
+		t.Fatalf("expected 5 context telemetry events, got %d (%+v)", len(events), events)
 	}
 	if keysSeen[0].SessionID != "thr-tel-1" || !events[0].Compacted {
 		t.Fatalf("unexpected event[0]: key=%+v ev=%+v", keysSeen[0], events[0])
@@ -945,5 +950,11 @@ func TestCodexDriverContextTelemetryNotifications(t *testing.T) {
 	}
 	if keysSeen[2].SessionID != "thr-tel-2" || events[2].InputTokens != 180000 || events[2].ContextWindow != 256000 {
 		t.Fatalf("unexpected event[2]: key=%+v ev=%+v", keysSeen[2], events[2])
+	}
+	if keysSeen[3].SessionID != "thr-tel-3" || events[3].InputTokens != 55000 || events[3].ContextWindow != 0 {
+		t.Fatalf("unexpected event[3]: key=%+v ev=%+v", keysSeen[3], events[3])
+	}
+	if keysSeen[4].SessionID != "thr-tel-4" || events[4].InputTokens != 62000 || events[4].ContextWindow != 200000 {
+		t.Fatalf("unexpected event[4]: key=%+v ev=%+v", keysSeen[4], events[4])
 	}
 }

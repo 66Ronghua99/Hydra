@@ -25,9 +25,17 @@ const (
 	defaultWarmCompactions = 1
 	defaultHeavyCompactions = 2
 
-	defaultAutoRotateIdleDelay = 60 * time.Second
-	imagePromptByteEstimate    = 8 * 1024
+	defaultAutoRotateIdleDelay      = 60 * time.Second
+	imagePromptByteEstimate         = 8 * 1024
+	maxEarlyContextTelemetryEntries = 64
 )
+
+type earlyTelemetryAcc struct {
+	CompactionDelta int
+	LastCompactedAt int64
+	InputTokens     int
+	ContextWindow   int
+}
 
 // ContextHealthThresholds controls Fresh / Warm / Heavy classification for active
 // coworker sessions. Zero fields fall back to production defaults.
@@ -85,29 +93,38 @@ type MemberSessionTelemetry struct {
 }
 
 // ComputeContextHealth computes Fresh / Warm / Heavy context health for an active session.
+// When valid driver-reported token telemetry (LastInputTokens > 0 && ContextWindowTokens > 0)
+// is present, classification relies strictly on tokenRatio + CompactionCount and isolates
+// Layer 1 TurnCount / TotalBytes to prevent false warm/heavy alerts on large-window models.
+// Layer 1 TurnCount / TotalBytes act only as a fallback when driver token telemetry is absent.
 func ComputeContextHealth(tel MemberSessionTelemetry, th ContextHealthThresholds) *protocol.WorkroomMemberContextHealth {
 	if strings.TrimSpace(tel.SessionID) == "" {
 		return nil
 	}
 	th = normalizeContextHealthThresholds(th)
 	totalBytes := tel.PromptBytes + tel.AssistantBytes
-	tokenRatio := 0.0
-	if tel.ContextWindowTokens > 0 && tel.LastInputTokens > 0 {
-		tokenRatio = float64(tel.LastInputTokens) / float64(tel.ContextWindowTokens)
-	}
+	hasTokenTelemetry := tel.ContextWindowTokens > 0 && tel.LastInputTokens > 0
 
 	level := ContextHealthFresh
-	switch {
-	case (tel.ContextWindowTokens > 0 && tokenRatio >= th.HeavyTokenRatio) ||
-		tel.TurnCount >= th.HeavyTurns ||
-		totalBytes >= th.HeavyBytes ||
-		tel.CompactionCount >= th.HeavyCompactions:
-		level = ContextHealthHeavy
-	case (tel.ContextWindowTokens > 0 && tokenRatio >= th.WarmTokenRatio) ||
-		tel.TurnCount >= th.WarmTurns ||
-		totalBytes >= th.WarmBytes ||
-		tel.CompactionCount >= th.WarmCompactions:
-		level = ContextHealthWarm
+	if hasTokenTelemetry {
+		tokenRatio := float64(tel.LastInputTokens) / float64(tel.ContextWindowTokens)
+		switch {
+		case tokenRatio >= th.HeavyTokenRatio || tel.CompactionCount >= th.HeavyCompactions:
+			level = ContextHealthHeavy
+		case tokenRatio >= th.WarmTokenRatio || tel.CompactionCount >= th.WarmCompactions:
+			level = ContextHealthWarm
+		}
+	} else {
+		switch {
+		case tel.TurnCount >= th.HeavyTurns ||
+			totalBytes >= th.HeavyBytes ||
+			tel.CompactionCount >= th.HeavyCompactions:
+			level = ContextHealthHeavy
+		case tel.TurnCount >= th.WarmTurns ||
+			totalBytes >= th.WarmBytes ||
+			tel.CompactionCount >= th.WarmCompactions:
+			level = ContextHealthWarm
+		}
 	}
 
 	return &protocol.WorkroomMemberContextHealth{
@@ -141,8 +158,11 @@ func FormatContextHealthReminder(tel MemberSessionTelemetry, health *protocol.Wo
 	if kb < 1 && health.TotalBytes > 0 {
 		kb = 1
 	}
-	label := "Heavy"
-	if health.Level == ContextHealthWarm {
+	label := "Fresh"
+	switch health.Level {
+	case ContextHealthHeavy:
+		label = "Heavy"
+	case ContextHealthWarm:
 		label = "Warm"
 	}
 	tokenPart := ""
@@ -228,18 +248,36 @@ func (s *Store) RecordSessionAssistantTelemetry(roomID, coworkerID, sessionID st
 	return nil
 }
 
-// RecordSessionRuntimeTelemetry applies Layer 2 driver telemetry (compaction / token usage).
+// RecordSessionRuntimeTelemetry applies a single Layer 2 driver telemetry event
+// (compaction / token usage) with upper-bound input sanitization.
 func (s *Store) RecordSessionRuntimeTelemetry(roomID, coworkerID, sessionID string, compacted bool, inputTokens, contextWindow int, now int64) error {
+	compactionDelta := 0
+	if compacted {
+		compactionDelta = 1
+	}
+	return s.RecordSessionRuntimeTelemetryDelta(roomID, coworkerID, sessionID, compactionDelta, inputTokens, contextWindow, now)
+}
+
+// RecordSessionRuntimeTelemetryDelta applies Layer 2 driver telemetry with an arbitrary
+// non-negative compaction delta (used for both live events and merged early-create replay).
+// Out-of-range or negative token counts are sanitized to 0 so they never overwrite valid rows.
+func (s *Store) RecordSessionRuntimeTelemetryDelta(roomID, coworkerID, sessionID string, compactionDelta, inputTokens, contextWindow int, now int64) error {
 	if strings.TrimSpace(sessionID) == "" {
+		return nil
+	}
+	if compactionDelta < 0 {
+		compactionDelta = 0
+	}
+	inputTokens = runtime.SanitizeContextTelemetryInt(inputTokens)
+	contextWindow = runtime.SanitizeContextTelemetryInt(contextWindow)
+	if compactionDelta == 0 && inputTokens == 0 && contextWindow == 0 {
 		return nil
 	}
 	if now <= 0 {
 		now = time.Now().Unix()
 	}
-	addCompact := 0
 	compactTs := int64(0)
-	if compacted {
-		addCompact = 1
+	if compactionDelta > 0 {
 		compactTs = now
 	}
 	_, err := s.db.Exec(
@@ -249,7 +287,7 @@ func (s *Store) RecordSessionRuntimeTelemetry(roomID, coworkerID, sessionID stri
 		     last_input_tokens = CASE WHEN ? > 0 THEN ? ELSE last_input_tokens END,
 		     context_window_tokens = CASE WHEN ? > 0 THEN ? ELSE context_window_tokens END
 		 WHERE room_id = ? AND coworker_id = ? AND session_id = ? AND ended_at = 0`,
-		addCompact, compactTs, compactTs,
+		compactionDelta, compactTs, compactTs,
 		inputTokens, inputTokens,
 		contextWindow, contextWindow,
 		roomID, coworkerID, sessionID,
@@ -334,24 +372,51 @@ func (m *Manager) cancelAutoRotateForRoom(roomID string) {
 	m.mu.Unlock()
 }
 
-// onRuntimeContextTelemetry handles Layer 2 driver telemetry (e.g. Codex contextCompaction
-// or tokenUsage updates) without ever holding m.mu across SQLite calls.
+// onRuntimeContextTelemetry handles Layer 2 driver telemetry (e.g. ACP usage_update,
+// Codex contextCompaction or tokenUsage updates) without ever holding m.mu across SQLite calls.
 func (m *Manager) onRuntimeContextTelemetry(key runtime.SessionKey, ev runtime.ContextTelemetry) {
-	if !ev.Compacted && ev.InputTokens <= 0 && ev.ContextWindow <= 0 {
-		return
-	}
-	m.mu.Lock()
-	mk, known := m.sessionIndex[key]
-	m.mu.Unlock()
-	if !known {
+	inputTokens := runtime.SanitizeContextTelemetryInt(ev.InputTokens)
+	contextWindow := runtime.SanitizeContextTelemetryInt(ev.ContextWindow)
+	if !ev.Compacted && inputTokens == 0 && contextWindow == 0 {
 		return
 	}
 	now := m.nowTime().Unix()
-	if err := m.store.RecordSessionRuntimeTelemetry(mk.roomID, mk.coworkerID, key.SessionID, ev.Compacted, ev.InputTokens, ev.ContextWindow, now); err != nil {
+
+	m.mu.Lock()
+	mk, known := m.sessionIndex[key]
+	if !known {
+		if m.pendingCreates > 0 {
+			acc, exists := m.earlyContextTelemetry[key]
+			if !exists && len(m.earlyContextTelemetry) < maxEarlyContextTelemetryEntries {
+				acc = &earlyTelemetryAcc{}
+				m.earlyContextTelemetry[key] = acc
+			}
+			if acc != nil {
+				if ev.Compacted {
+					acc.CompactionDelta++
+					acc.LastCompactedAt = now
+				}
+				if inputTokens > 0 {
+					acc.InputTokens = inputTokens
+				}
+				if contextWindow > 0 {
+					acc.ContextWindow = contextWindow
+				}
+			}
+		}
+		m.mu.Unlock()
+		return
+	}
+	m.mu.Unlock()
+
+	if err := m.store.RecordSessionRuntimeTelemetry(mk.roomID, mk.coworkerID, key.SessionID, ev.Compacted, inputTokens, contextWindow, now); err != nil {
 		return
 	}
 	if updated, err := m.store.GetWorkroomMember(mk.roomID, mk.coworkerID); err == nil {
 		m.emitMemberStatus(mk.roomID, updated)
+		if updated.Status == MemberStatusIdle {
+			m.maybeScheduleIdleAutoRotate(mk.roomID, mk.coworkerID)
+		}
 	}
 }
 
@@ -359,20 +424,24 @@ func (m *Manager) onRuntimeContextTelemetry(key runtime.SessionKey, ev runtime.C
 // when the workroom opted into AutoRotateOnIdle and the active session is Heavy.
 func (m *Manager) maybeScheduleIdleAutoRotate(roomID, coworkerID string) {
 	if m.isReadOnly() || m.rt == nil {
+		m.cancelAutoRotateForMember(roomID, coworkerID)
 		return
 	}
 	room, err := m.store.GetWorkroom(roomID)
 	if err != nil || room.Status != WorkroomStatusActive || !room.AutoRotateOnIdle {
+		m.cancelAutoRotateForMember(roomID, coworkerID)
 		return
 	}
 	member, err := m.store.GetWorkroomMember(roomID, coworkerID)
 	if err != nil || member.Status != MemberStatusIdle || strings.TrimSpace(member.SessionID) == "" {
 		return
 	}
-	if member.ContextHealth == nil || (member.ContextHealth.Level != ContextHealthHeavy && member.ContextHealth.CompactionCount < defaultHeavyCompactions) {
+	if member.ContextHealth == nil || member.ContextHealth.Level != ContextHealthHeavy {
+		m.cancelAutoRotateForMember(roomID, coworkerID)
 		return
 	}
 	if unread, uerr := m.unreadAddressedMessages(room, coworkerID, 1); uerr != nil || len(unread) > 0 {
+		m.cancelAutoRotateForMember(roomID, coworkerID)
 		return
 	}
 
@@ -389,7 +458,13 @@ func (m *Manager) maybeScheduleIdleAutoRotate(roomID, coworkerID string) {
 		m.mu.Unlock()
 		return
 	}
-	m.stopAutoRotateTimerLocked(st)
+	// Preserve an already-armed countdown while still Heavy to prevent timer starvation
+	// when repeated telemetry notifications arrive during idle.
+	if st.autoRotateTimer != nil {
+		m.mu.Unlock()
+		return
+	}
+	st.autoRotateGen++
 	expectedGen := st.autoRotateGen
 	st.autoRotateTimer = time.AfterFunc(delay, func() {
 		m.onIdleAutoRotateTimerFired(roomID, coworkerID, expectedGen)
@@ -423,7 +498,7 @@ func (m *Manager) onIdleAutoRotateTimerFired(roomID, coworkerID string, expected
 	if err != nil || member.Status != MemberStatusIdle || strings.TrimSpace(member.SessionID) == "" {
 		return
 	}
-	if member.ContextHealth == nil || (member.ContextHealth.Level != ContextHealthHeavy && member.ContextHealth.CompactionCount < defaultHeavyCompactions) {
+	if member.ContextHealth == nil || member.ContextHealth.Level != ContextHealthHeavy {
 		return
 	}
 	if unread, uerr := m.unreadAddressedMessages(room, coworkerID, 1); uerr != nil || len(unread) > 0 {

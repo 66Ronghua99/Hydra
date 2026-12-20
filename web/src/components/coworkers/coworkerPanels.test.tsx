@@ -18,6 +18,7 @@ import {
 import {
   DEFAULT_STARTER_TEMPLATES,
   dispatchSignedCoworkerAction,
+  formatContextHealthTooltip,
   getCoworkerColorToken,
   groupWorkroomsByAttention,
   shouldRefreshCoworkersOnEvent,
@@ -1683,7 +1684,8 @@ describe("Semantic theme token hygiene", () => {
     );
     expect(railHtml).toContain('data-testid="member-context-health-staff-eng"');
     expect(railHtml).toContain("Heavy");
-    expect(railHtml).toContain("170000/200000 tokens");
+    expect(railHtml).toContain("85% context");
+    expect(railHtml).not.toContain("170000/200000");
     expect(railHtml).not.toContain('data-testid="member-context-health-sec-rev"');
 
     const modalHtml = renderToStaticMarkup(
@@ -1708,5 +1710,70 @@ describe("Semantic theme token hygiene", () => {
         autoRotateOnIdle: true,
       }).auto_rotate_on_idle
     ).toBe(true);
+  });
+
+  it("formatContextHealthTooltip shows integer percentage without raw tokens or K/M units and guards invalid numbers", () => {
+    const enTip = formatContextHealthTooltip(
+      {
+        level: "fresh",
+        turn_count: 15,
+        total_bytes: 140 * 1024,
+        compaction_count: 0,
+        last_input_tokens: 13601,
+        context_window_tokens: 1048576,
+      },
+      "en"
+    );
+    expect(enTip).toBe("Context: Fresh · 15 turns · ~140 KB · 0 compactions · 1% context");
+    expect(enTip).not.toMatch(/13601|1048576|13\.6K|1\.05M|tokens/i);
+
+    const zhTip = formatContextHealthTooltip(
+      {
+        level: "warm",
+        turn_count: 8,
+        total_bytes: 64 * 1024,
+        compaction_count: 1,
+        last_input_tokens: 685000,
+        context_window_tokens: 1000000,
+      },
+      "zh-CN"
+    );
+    expect(zhTip).toBe("上下文：偏高 · 8 轮 · 约 64 KB · 1 次压缩 · 窗口 69%");
+
+    // Overflow >100% still renders cleanly as integer percent.
+    const overflowTip = formatContextHealthTooltip(
+      {
+        level: "heavy",
+        turn_count: 5,
+        total_bytes: 10 * 1024,
+        compaction_count: 0,
+        last_input_tokens: 210000,
+        context_window_tokens: 200000,
+      },
+      "en"
+    );
+    expect(overflowTip).toContain("105% context");
+
+    // Non-finite, zero, or missing window/tokens fall back cleanly to Layer 1 tooltip without % or NaN.
+    for (const bad of [
+      { last_input_tokens: 0, context_window_tokens: 1048576 },
+      { last_input_tokens: 50000, context_window_tokens: 0 },
+      { last_input_tokens: Number.NaN, context_window_tokens: 200000 },
+      { last_input_tokens: 50000, context_window_tokens: Number.POSITIVE_INFINITY },
+    ]) {
+      const tip = formatContextHealthTooltip(
+        {
+          level: "fresh",
+          turn_count: 2,
+          total_bytes: 2048,
+          compaction_count: 0,
+          ...bad,
+        },
+        "en"
+      );
+      expect(tip).toBe("Context: Fresh · 2 turns · ~2 KB · 0 compactions");
+      expect(tip).not.toContain("%");
+      expect(tip).not.toContain("NaN");
+    }
   });
 });

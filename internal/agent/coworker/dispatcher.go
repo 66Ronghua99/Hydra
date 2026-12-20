@@ -173,6 +173,7 @@ type Manager struct {
 	pendingCreates           int
 	earlyTurnFinished        map[runtime.SessionKey]error
 	earlyInteractions        map[runtime.SessionKey][]protocol.PendingInteraction
+	earlyContextTelemetry    map[runtime.SessionKey]*earlyTelemetryAcc
 	draftSessions            map[runtime.SessionKey]chan draftTurnResult
 	knownDraftSessions       map[runtime.SessionKey]struct{}
 	draftJobs                map[string]*draftJobRecord
@@ -248,6 +249,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		knownSessions:          make(map[runtime.SessionKey]struct{}),
 		earlyTurnFinished:      make(map[runtime.SessionKey]error),
 		earlyInteractions:      make(map[runtime.SessionKey][]protocol.PendingInteraction),
+		earlyContextTelemetry:  make(map[runtime.SessionKey]*earlyTelemetryAcc),
 		draftSessions:          make(map[runtime.SessionKey]chan draftTurnResult),
 		knownDraftSessions:     make(map[runtime.SessionKey]struct{}),
 		draftJobs:              make(map[string]*draftJobRecord),
@@ -1381,6 +1383,7 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 		earlyFinished bool
 		earlyErr      error
 		earlyInteract []protocol.PendingInteraction
+		earlyTel      *earlyTelemetryAcc
 	)
 	m.mu.Lock()
 	m.sessionIndex[key] = mk
@@ -1404,11 +1407,33 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 		earlyInteract = items
 		delete(m.earlyInteractions, key)
 	}
+	if telAcc, ok := m.earlyContextTelemetry[key]; ok {
+		earlyTel = telAcc
+		delete(m.earlyContextTelemetry, key)
+	}
 	if creatingSession {
 		creatingSession = false
 		m.endPendingCreateLocked()
 	}
 	m.mu.Unlock()
+
+	// Replay any context telemetry emitted during CreateSession strictly before
+	// reconciling earlyFinished so handleTurnFinished & maybeScheduleIdleAutoRotate
+	// observe persisted Layer 2 telemetry.
+	if earlyTel != nil && (earlyTel.CompactionDelta > 0 || earlyTel.InputTokens > 0 || earlyTel.ContextWindow > 0) {
+		ts := earlyTel.LastCompactedAt
+		if ts <= 0 {
+			ts = m.nowTime().Unix()
+		}
+		if err := m.store.RecordSessionRuntimeTelemetryDelta(
+			room.ID, member.CoworkerID, sessionID,
+			earlyTel.CompactionDelta, earlyTel.InputTokens, earlyTel.ContextWindow, ts,
+		); err == nil {
+			if refreshed, gerr := m.store.GetWorkroomMember(room.ID, member.CoworkerID); gerr == nil {
+				m.emitMemberStatus(room.ID, refreshed)
+			}
+		}
+	}
 
 	// Reconcile any interactions emitted before CreateSession returned.
 	if len(earlyInteract) > 0 {
@@ -1481,6 +1506,7 @@ func (m *Manager) endPendingCreateLocked() {
 	if m.pendingCreates == 0 {
 		clear(m.earlyTurnFinished)
 		clear(m.earlyInteractions)
+		clear(m.earlyContextTelemetry)
 	}
 }
 

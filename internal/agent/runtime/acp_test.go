@@ -3585,3 +3585,145 @@ func TestACPDriverUpdateConfigReadOnlyBlocksAndRevertsAutoMode(t *testing.T) {
 		t.Fatalf("expected plan mode to remain allowed in read-only, got %q", cfg.CurrentAgentMode)
 	}
 }
+
+func TestACPDriverContextTelemetryNotificationsAndBounds(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		telemetry  []ContextTelemetry
+		telKeys    []SessionKey
+		activities []protocol.LiveActivity
+		deltas     []string
+	)
+	drv := NewACPDriver(ACPDriverOptions{AgentType: "agy", DefaultBinary: "agy"})
+	defer drv.Shutdown(context.Background())
+
+	drv.SetCallbacks(DriverCallbacks{
+		OnContextTelemetry: func(key SessionKey, ev ContextTelemetry) {
+			mu.Lock()
+			telKeys = append(telKeys, key)
+			telemetry = append(telemetry, ev)
+			mu.Unlock()
+		},
+		OnActivity: func(_ SessionKey, act protocol.LiveActivity) {
+			mu.Lock()
+			activities = append(activities, act)
+			mu.Unlock()
+		},
+		OnContentDelta: func(_ SessionKey, _, _, delta string) {
+			mu.Lock()
+			deltas = append(deltas, delta)
+			mu.Unlock()
+		},
+	})
+
+	// Register idle, active, and cancelled sessions to verify suppression boundaries.
+	drv.mu.Lock()
+	drv.sessions["s-idle"] = &acpSessionMeta{sessionID: "s-idle", activeTurn: false}
+	drv.sessions["s-active"] = &acpSessionMeta{sessionID: "s-active", activeTurn: true, turnID: "t1"}
+	drv.sessions["s-cancelled"] = &acpSessionMeta{sessionID: "s-cancelled", activeTurn: true, turnID: "t-c", cancelledTurnID: "t-c"}
+	drv.mu.Unlock()
+
+	// 1. agy session/new emits usage_update with used=0, size=1048576 BEFORE session is in d.sessions.
+	drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"s-brand-new","update":{"sessionUpdate":"usage_update","used":0,"size":1048576}}`))
+
+	// 2. agy turn usage_update with _meta.antigravity.turnUsage on idle/post-turn session (kimi timing too).
+	drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"s-idle","update":{"sessionUpdate":"usage_update","used":13601,"size":1048576,"_meta":{"antigravity":{"turnUsage":{"inputTokens":2290,"outputTokens":20,"cachedReadTokens":11291,"totalTokens":13601}}}}}`))
+
+	// 3. omp usage_update with cost field and snake_case session_id/session_update aliases.
+	drv.handleNotification("session/update", json.RawMessage(`{"session_id":"s-omp","update":{"session_update":"usage_update","used_tokens":20606,"context_window":1000000,"cost":{"amount":0.00024,"currency":"USD"}}}`))
+
+	// 4. Malformed, negative, fractional, string, and oversized (>100_000_000) usage_update payloads MUST be ignored safely.
+	drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"s-idle","update":{"sessionUpdate":"usage_update","used":-5,"size":-100}}`))
+	drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"s-idle","update":{"sessionUpdate":"usage_update","used":12.5,"size":100000001}}`))
+	drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"s-idle","update":{"sessionUpdate":"usage_update","used":"13505","size":{"bad":true}}}`))
+	drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"s-idle","update":{"sessionUpdate":"usage_update","used":0,"size":0}}`))
+	// Partial valid: invalid used (overflow), valid size -> emits size only without poisoning InputTokens;
+	// invalid primary alias (-1) falls through to valid fallback alias (usedTokens).
+	drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"s-idle","update":{"sessionUpdate":"usage_update","used":200000000,"size":500000}}`))
+	drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"s-idle","update":{"sessionUpdate":"usage_update","used":-1,"usedTokens":4200,"size":0.0,"contextWindow":256000}}`))
+
+	// 5. Malformed usage_update MUST NOT break subsequent normal agent_message_chunk streaming.
+	drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"s-active","update":{"sessionUpdate":"usage_update","used":1e30,"size":"nope","content":"unexpected-type"}}`))
+	drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"s-active","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hello world"}}}`))
+
+	// 6. compaction_update:
+	// - in_progress MUST be suppressed on idle & cancelled sessions (never leaves stuck LiveActivity);
+	// - in_progress emits activity on active turn;
+	// - completed ALWAYS bypasses suppressTurnUpdates to record CompactionCount.
+	drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"s-idle","update":{"sessionUpdate":"compaction_update","compactionId":"cmp-idle","status":"in_progress"}}`))
+	drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"s-cancelled","update":{"sessionUpdate":"compaction_update","compactionId":"cmp-cancel-inprog","status":"in_progress"}}`))
+	drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"s-active","update":{"sessionUpdate":"compaction_update","compactionId":"cmp-1","status":"in_progress"}}`))
+	// completed with same compactionId emitted twice -> deduplicated to 1 telemetry event.
+	drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"s-idle","update":{"sessionUpdate":"compaction_update","compactionId":"cmp-1","status":"completed"}}`))
+	drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"s-idle","update":{"sessionUpdate":"compaction_update","compactionId":"cmp-1","status":"completed"}}`))
+	// completed with empty compactionId MUST NOT be deduplicated.
+	drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"s-idle","update":{"sessionUpdate":"compaction_update","status":"completed"}}`))
+	drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"s-idle","update":{"sessionUpdate":"compaction_update","compaction_id":"","status":"completed"}}`))
+	// oversized compactionId (>128 bytes) MUST be rejected.
+	longID := strings.Repeat("x", maxACPCompactionIDBytes+1)
+	drv.handleNotification("session/update", json.RawMessage(fmt.Sprintf(`{"sessionId":"s-idle","update":{"sessionUpdate":"compaction_update","compactionId":%q,"status":"completed"}}`, longID)))
+	// failed/cancelled compaction_update MUST NOT emit Compacted=true.
+	drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"s-idle","update":{"sessionUpdate":"compaction_update","compactionId":"cmp-fail","status":"failed"}}`))
+	drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"s-idle","update":{"sessionUpdate":"compaction_update","compactionId":"cmp-cancel","status":"cancelled"}}`))
+	// compaction_update for unknown session (nil d.sessions entry) MUST NOT panic.
+	drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"s-untracked","update":{"sessionUpdate":"compaction_update","compactionId":"cmp-u1","status":"completed"}}`))
+
+	// 7. Bounded compactionId ring buffer (max 16 IDs): inserting >16 unique IDs keeps slice capped at 16.
+	for i := 0; i < 20; i++ {
+		drv.handleNotification("session/update", json.RawMessage(fmt.Sprintf(`{"sessionId":"s-active","update":{"sessionUpdate":"compaction_update","compactionId":"ring-%d","status":"completed"}}`, i)))
+	}
+	drv.mu.Lock()
+	ringLen := len(drv.sessions["s-active"].seenCompactionIDs)
+	drv.mu.Unlock()
+	if ringLen != maxACPTrackedCompactionIDs {
+		t.Fatalf("expected bounded seenCompactionIDs len=%d, got %d", maxACPTrackedCompactionIDs, ringLen)
+	}
+
+	// 8. finishACPTurn with prompt result usage MUST NOT emit ContextTelemetry (prompt.usage is billing delta, not window occupancy).
+	drv.finishACPTurn("s-active", "t1", json.RawMessage(`{"stopReason":"end_turn","usage":{"inputTokens":500,"outputTokens":20,"totalTokens":520}}`), nil)
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	if len(deltas) != 1 || deltas[0] != "hello world" {
+		t.Fatalf("expected agent_message_chunk unaffected, got %+v", deltas)
+	}
+	if len(activities) != 1 || activities[0].Phase != "thinking" || activities[0].Label != "Compacting context..." {
+		t.Fatalf("expected 1 compacting activity, got %+v", activities)
+	}
+
+	// Expected telemetry events:
+	// [0] s-brand-new: {InputTokens: 0, ContextWindow: 1048576}
+	// [1] s-idle:      {InputTokens: 13601, ContextWindow: 1048576}
+	// [2] s-omp:       {InputTokens: 20606, ContextWindow: 1000000}
+	// [3] s-idle:      {InputTokens: 0, ContextWindow: 500000}
+	// [4] s-idle:      {InputTokens: 4200, ContextWindow: 256000}
+	// [5] s-idle:      {Compacted: true} (cmp-1, deduplicated)
+	// [6] s-idle:      {Compacted: true} (empty id #1)
+	// [7] s-idle:      {Compacted: true} (empty id #2)
+	// [8] s-untracked: {Compacted: true} (cmp-u1)
+	// [9..28] s-active: 20 ring compactions
+	if len(telemetry) != 29 {
+		t.Fatalf("expected 29 telemetry events, got %d (%+v)", len(telemetry), telemetry)
+	}
+	if telKeys[0].SessionID != "s-brand-new" || telemetry[0].InputTokens != 0 || telemetry[0].ContextWindow != 1048576 {
+		t.Fatalf("unexpected telemetry[0]: key=%+v ev=%+v", telKeys[0], telemetry[0])
+	}
+	if telKeys[1].SessionID != "s-idle" || telemetry[1].InputTokens != 13601 || telemetry[1].ContextWindow != 1048576 {
+		t.Fatalf("unexpected telemetry[1]: key=%+v ev=%+v", telKeys[1], telemetry[1])
+	}
+	if telKeys[2].SessionID != "s-omp" || telemetry[2].InputTokens != 20606 || telemetry[2].ContextWindow != 1000000 {
+		t.Fatalf("unexpected telemetry[2]: key=%+v ev=%+v", telKeys[2], telemetry[2])
+	}
+	if telKeys[3].SessionID != "s-idle" || telemetry[3].InputTokens != 0 || telemetry[3].ContextWindow != 500000 {
+		t.Fatalf("unexpected telemetry[3]: key=%+v ev=%+v", telKeys[3], telemetry[3])
+	}
+	if telKeys[4].SessionID != "s-idle" || telemetry[4].InputTokens != 4200 || telemetry[4].ContextWindow != 256000 {
+		t.Fatalf("unexpected telemetry[4]: key=%+v ev=%+v", telKeys[4], telemetry[4])
+	}
+	for idx := 5; idx <= 8; idx++ {
+		if !telemetry[idx].Compacted || telemetry[idx].InputTokens != 0 || telemetry[idx].ContextWindow != 0 {
+			t.Fatalf("expected Compacted=true at telemetry[%d], got %+v", idx, telemetry[idx])
+		}
+	}
+}

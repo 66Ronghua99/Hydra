@@ -333,7 +333,7 @@ export const EN_COWORKERS = {
   "contextHealth.warm": "Warm",
   "contextHealth.heavy": "Heavy",
   "contextHealth.tooltip": "Context: {{level}} · {{turns}} turns · ~{{kb}} KB · {{compactions}} compactions",
-  "contextHealth.tooltipWithTokens": "Context: {{level}} · {{turns}} turns · ~{{kb}} KB · {{compactions}} compactions · {{tokens}}/{{window}} tokens",
+  "contextHealth.tooltipWithTokens": "Context: {{level}} · {{turns}} turns · ~{{kb}} KB · {{compactions}} compactions · {{percent}}% context",
 
   // Phase 2: Shared Room Memory, L2 Staging Candidates & Revision History
   "roomMemory.title": "Room Memory",

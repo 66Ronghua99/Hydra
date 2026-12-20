@@ -73,14 +73,21 @@ export function formatContextHealthTooltip(
   const kb = Math.max(0, Math.round((health.total_bytes || 0) / 1024));
   const turns = health.turn_count || 0;
   const compactions = health.compaction_count || 0;
-  if ((health.context_window_tokens ?? 0) > 0 && (health.last_input_tokens ?? 0) > 0) {
+  const tokens = health.last_input_tokens ?? 0;
+  const windowSize = health.context_window_tokens ?? 0;
+  if (
+    Number.isFinite(tokens) &&
+    Number.isFinite(windowSize) &&
+    tokens > 0 &&
+    windowSize > 0
+  ) {
+    const percent = Math.round((tokens * 100) / windowSize);
     return translate(locale, "contextHealth.tooltipWithTokens", {
       level: levelLabel,
       turns,
       kb,
       compactions,
-      tokens: health.last_input_tokens ?? 0,
-      window: health.context_window_tokens ?? 0,
+      percent,
     });
   }
   return translate(locale, "contextHealth.tooltip", {
