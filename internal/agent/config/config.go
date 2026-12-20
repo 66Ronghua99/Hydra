@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/fspolicy"
+	"github.com/66Ronghua99/Hydra/internal/agent/hubdial"
 	"github.com/66Ronghua99/Hydra/internal/crypto"
 	"github.com/66Ronghua99/Hydra/internal/updater"
 	"gopkg.in/yaml.v3"
@@ -98,10 +99,11 @@ type Config struct {
 	RuntimeIdleEvictSec int                  `yaml:"runtime_idle_evict_sec,omitempty"`
 	Checkpoints         CheckpointConfig     `yaml:"checkpoints,omitempty"`
 	Accounts            AccountsConfig       `yaml:"accounts,omitempty"`
-	UpdateRepo          string                `yaml:"update_repo,omitempty"`
-	ServiceLabel        string                `yaml:"service_label,omitempty"`
-	ServiceName         string                `yaml:"service_name,omitempty"`
-	Network             updater.NetworkConfig `yaml:"network,omitempty"`
+	UpdateRepo          string                  `yaml:"update_repo,omitempty"`
+	ServiceLabel        string                  `yaml:"service_label,omitempty"`
+	ServiceName         string                  `yaml:"service_name,omitempty"`
+	Network             updater.NetworkConfig   `yaml:"network,omitempty"`
+	HubTransport        hubdial.TransportConfig `yaml:"hub_transport,omitempty"`
 }
 
 // EffectiveCheckpoints returns checkpoint settings with safe defaults applied.
@@ -590,6 +592,15 @@ func validateAndApplyDefaults(cfg *Config, strictGlobs bool, sourcePath string) 
 	cfg.Network.ProxyURL = strings.TrimSpace(cfg.Network.ProxyURL)
 	cfg.Network.MirrorURL = strings.TrimRight(strings.TrimSpace(cfg.Network.MirrorURL), "/")
 	cfg.Network.NoProxy = strings.TrimSpace(cfg.Network.NoProxy)
+	if err := hubdial.Validate(cfg.HubTransport); err != nil {
+		return err
+	}
+	if strings.TrimSpace(string(cfg.HubTransport.Mode)) != "" ||
+		strings.TrimSpace(cfg.HubTransport.TailscaleSocket) != "" ||
+		strings.TrimSpace(cfg.HubTransport.TailscaleBin) != "" ||
+		strings.TrimSpace(cfg.HubTransport.ProxyURL) != "" {
+		cfg.HubTransport = hubdial.Normalize(cfg.HubTransport)
+	}
 	return nil
 }
 
@@ -710,6 +721,7 @@ type EnrollOptions struct {
 	SecretDenyGlobs          []string
 	EnabledCLIs              []string
 	ConfigDir                string
+	HubTransport             hubdial.TransportConfig
 	HTTPClient               *http.Client
 }
 
@@ -772,13 +784,21 @@ func Enroll(ctx context.Context, opts EnrollOptions) (*Config, error) {
 		return nil, err
 	}
 
+	if err := hubdial.Validate(opts.HubTransport); err != nil {
+		return nil, err
+	}
 	client := opts.HTTPClient
 	if client == nil {
-		client = &http.Client{
-			Timeout: 15 * time.Second,
+		var clientErr error
+		client, clientErr = hubdial.NewHTTPClient(hubURL, opts.HubTransport, hubdial.Options{
+			DialTimeout:   15 * time.Second,
+			ClientTimeout: 15 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
+		})
+		if clientErr != nil {
+			return nil, clientErr
 		}
 	}
 	enrollURL := hubURL + "/api/machines/enroll"
@@ -831,6 +851,14 @@ func Enroll(ctx context.Context, opts EnrollOptions) (*Config, error) {
 		clis = []string{"codex", "omp", "kimi-code", "agy"}
 	}
 
+	var hubTransport hubdial.TransportConfig
+	if strings.TrimSpace(string(opts.HubTransport.Mode)) != "" ||
+		strings.TrimSpace(opts.HubTransport.TailscaleSocket) != "" ||
+		strings.TrimSpace(opts.HubTransport.TailscaleBin) != "" ||
+		strings.TrimSpace(opts.HubTransport.ProxyURL) != "" {
+		hubTransport = hubdial.Normalize(opts.HubTransport)
+	}
+
 	cfg := &Config{
 		HubURL:          hubURL,
 		MachineID:       out.MachineID,
@@ -840,6 +868,7 @@ func Enroll(ctx context.Context, opts EnrollOptions) (*Config, error) {
 		AllowedRoots:    roots,
 		SecretDenyGlobs: opts.SecretDenyGlobs,
 		EnabledCLIs:     clis,
+		HubTransport:    hubTransport,
 	}
 	if err := Save(filepath.Join(opts.ConfigDir, "config.yaml"), cfg); err != nil {
 		return nil, err

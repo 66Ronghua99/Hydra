@@ -2323,11 +2323,12 @@ func TestTunnelSelfUpdateTimeoutAndHubHTTPClientProxyBypass(t *testing.T) {
 	}
 
 	tc := NewTunnelClient(&config.Config{HubURL: "https://hub.example.com", MachineID: "m-proxy-bypass"}, nil, nil, nil, nil, nil, nil)
-	hc := tc.hubHTTPClient()
-	if hc == nil {
-		t.Fatalf("hubHTTPClient() returned nil")
+	hc, err := tc.hubHTTPClient()
+	if err != nil || hc == nil {
+		t.Fatalf("hubHTTPClient() = (%v, %v)", hc, err)
 	}
-	if hc != tc.hubHTTPClient() {
+	hc2, err := tc.hubHTTPClient()
+	if err != nil || hc != hc2 {
 		t.Fatalf("hubHTTPClient() should reuse the same client instance")
 	}
 	tr, ok := hc.Transport.(*http.Transport)

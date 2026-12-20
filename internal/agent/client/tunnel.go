@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -18,6 +17,7 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/agent/files"
 	"github.com/66Ronghua99/Hydra/internal/agent/guard"
+	"github.com/66Ronghua99/Hydra/internal/agent/hubdial"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
 	"github.com/66Ronghua99/Hydra/internal/agent/skillsmgr"
 	"github.com/66Ronghua99/Hydra/internal/agent/store"
@@ -164,6 +164,8 @@ type TunnelClient struct {
 
 	hubClientOnce sync.Once
 	hubClient     *http.Client
+	hubClientErr  error
+	hubTLSConfig  *tls.Config
 
 	mu     sync.Mutex
 	active *activeConn
@@ -351,27 +353,22 @@ func (tc *TunnelClient) networkConfigSetter() NetworkConfigSetter {
 }
 
 // hubHTTPClient returns a dedicated HTTP client for dialing the outbound Hub WSS
-// tunnel with Proxy explicitly disabled so local proxy settings never break
-// connectivity to the Hub.
-func (tc *TunnelClient) hubHTTPClient() *http.Client {
+// tunnel according to cfg.HubTransport (strictly isolated from updater/runtime proxy
+// settings). In direct mode Proxy is explicitly disabled so local proxy settings never
+// break connectivity to the Hub.
+func (tc *TunnelClient) hubHTTPClient() (*http.Client, error) {
 	tc.hubClientOnce.Do(func() {
-		tc.hubClient = &http.Client{
-			Transport: &http.Transport{
-				Proxy: nil,
-				DialContext: (&net.Dialer{
-					Timeout:   dialTimeout,
-					KeepAlive: 30 * time.Second,
-				}).DialContext,
-				TLSHandshakeTimeout:   15 * time.Second,
-				ResponseHeaderTimeout: 15 * time.Second,
-				IdleConnTimeout:       30 * time.Second,
-				TLSClientConfig: &tls.Config{
-					MinVersion: tls.VersionTLS12,
-				},
-			},
+		hc, err := hubdial.NewHTTPClient(tc.cfg.HubURL, tc.cfg.HubTransport, hubdial.Options{
+			DialTimeout: dialTimeout,
+			TLSConfig:   tc.hubTLSConfig,
+		})
+		if err != nil {
+			tc.hubClientErr = err
+			return
 		}
+		tc.hubClient = hc
 	})
-	return tc.hubClient
+	return tc.hubClient, tc.hubClientErr
 }
 
 func toRPCError(err error) *protocol.RPCError {
@@ -490,9 +487,13 @@ func (tc *TunnelClient) writeFrameTo(ctx context.Context, ac *activeConn, f prot
 }
 
 func (tc *TunnelClient) connectAndServe(ctx context.Context) (bool, error) {
+	hc, err := tc.hubHTTPClient()
+	if err != nil {
+		return false, err
+	}
 	dialCtx, dialCancel := context.WithTimeout(ctx, dialTimeout)
 	conn, _, err := websocket.Dial(dialCtx, tc.wsURL(), &websocket.DialOptions{
-		HTTPClient:      tc.hubHTTPClient(),
+		HTTPClient:      hc,
 		CompressionMode: websocket.CompressionNoContextTakeover,
 	})
 	dialCancel()

@@ -27,6 +27,7 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/agent/coworker"
 	"github.com/66Ronghua99/Hydra/internal/agent/files"
 	"github.com/66Ronghua99/Hydra/internal/agent/guard"
+	"github.com/66Ronghua99/Hydra/internal/agent/hubdial"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime/broker"
 	"github.com/66Ronghua99/Hydra/internal/agent/skillsmgr"
@@ -167,13 +168,30 @@ func runBotTrust(args []string) {
 func runEnroll(args []string) {
 	fs := flag.NewFlagSet("enroll", flag.ExitOnError)
 	hubURL := fs.String("hub", "", "Hub base URL")
-	token := fs.String("token", "", "One-time pairing token")
+	token := fs.String("token", "", "One-time pairing token (deprecated for shared hosts; prefer --token-file, HYDRA_ENROLL_TOKEN, or interactive prompt)")
+	tokenFile := fs.String("token-file", "", "Path to a regular file containing the one-time pairing token, or '-' to read from stdin")
 	ownerFP := fs.String("owner-pubkey", "", "Pinned owner public key fingerprint")
 	name := fs.String("name", "", "Machine display name")
 	roots := fs.String("allowed-roots", "", "Comma-separated allowed project roots")
 	dir := fs.String("config-dir", config.DefaultConfigDir(), "Config directory")
+	hubTransportMode := fs.String("hub-transport", "", "Hub transport mode (direct|tailscale_uds|proxy)")
+	tailscaleSocket := fs.String("tailscale-socket", "", "Private rootless Tailscale Unix socket path (for --hub-transport tailscale_uds)")
+	tailscaleBin := fs.String("tailscale-bin", "", "Optional explicit tailscale CLI binary path (for --hub-transport tailscale_uds)")
+	hubProxy := fs.String("hub-proxy", "", "Dedicated Hub proxy URL (http|https|socks5|socks5h; for --hub-transport proxy)")
 	if err := fs.Parse(args); err != nil {
 		log.Fatalf("parse flags: %v", err)
+	}
+
+	resolvedToken, err := resolveEnrollToken(enrollTokenSource{
+		flagToken: *token,
+		tokenFile: *tokenFile,
+		getenv:    os.Getenv,
+		stdin:     os.Stdin,
+		stdinFile: os.Stdin,
+		stderr:    os.Stderr,
+	})
+	if err != nil {
+		log.Fatalf("enroll failed: %v", err)
 	}
 
 	var allowedRoots []string
@@ -184,13 +202,20 @@ func runEnroll(args []string) {
 			}
 		}
 	}
+	hubTransport := hubdial.TransportConfig{
+		Mode:            hubdial.Mode(*hubTransportMode),
+		TailscaleSocket: *tailscaleSocket,
+		TailscaleBin:    *tailscaleBin,
+		ProxyURL:        *hubProxy,
+	}
 	cfg, err := config.Enroll(context.Background(), config.EnrollOptions{
 		HubURL:                   *hubURL,
-		Token:                    *token,
+		Token:                    resolvedToken,
 		ExpectedOwnerFingerprint: *ownerFP,
 		MachineName:              *name,
 		AllowedRoots:             allowedRoots,
 		ConfigDir:                *dir,
+		HubTransport:             hubTransport,
 	})
 	if err != nil {
 		log.Fatalf("enroll failed: %v", err)

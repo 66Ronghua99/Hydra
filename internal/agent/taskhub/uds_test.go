@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/udsauth"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
@@ -262,5 +265,84 @@ func TestUDSBotSchemaAndTaskGroupDraftFlow(t *testing.T) {
 	}
 	if detResp.Group.ID != createdTG.ID || len(detResp.Tasks) != 1 {
 		t.Fatalf("unexpected task group detail: %+v", detResp)
+	}
+}
+
+func TestTaskHubUDSControlAndRunSocketsEnforcePeerUID(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	repo := initTempGitRepo(t)
+	globalDir := t.TempDir()
+	sockDir, err := os.MkdirTemp("/tmp", "th-peer-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+
+	cfg, g := newTestGuard(t, []string{repo, globalDir})
+	st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer st.Close()
+	mgr := NewManager(cfg, g, st, nil, ManagerOptions{GlobalDir: globalDir})
+
+	udsClient := func(sockPath string) *http.Client {
+		return &http.Client{
+			Timeout: 3 * time.Second,
+			Transport: &http.Transport{
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					var d net.Dialer
+					return d.DialContext(ctx, "unix", sockPath)
+				},
+			},
+		}
+	}
+
+	for _, tc := range []struct {
+		name     string
+		mode     string
+		sockName string
+		method   string
+		path     string
+	}{
+		{name: "control.sock", mode: UDSModeControl, sockName: "control.sock", method: http.MethodGet, path: "/v1/bots/schema"},
+		{name: "run.sock", mode: UDSModeRun, sockName: "run.sock", method: http.MethodPost, path: "/v1/run/progress"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// 1. Default same-UID verifier succeeds (reaches HTTP handler).
+			okSock := filepath.Join(sockDir, "ok-"+tc.sockName)
+			srvOK := NewUDSServerWithMode(okSock, tc.mode, mgr)
+			if err := srvOK.Start(ctx); err != nil {
+				t.Fatalf("Start ok: %v", err)
+			}
+			defer srvOK.Close()
+
+			reqOK, _ := http.NewRequest(tc.method, "http://unix"+tc.path, nil)
+			respOK, err := udsClient(okSock).Do(reqOK)
+			if err != nil {
+				t.Fatalf("same-UID request to %s failed: %v", tc.name, err)
+			}
+			_ = respOK.Body.Close()
+
+			// 2. Mismatched peer UID is closed immediately at listener layer before HTTP.
+			badSock := filepath.Join(sockDir, "bad-"+tc.sockName)
+			srvBad := NewUDSServerWithMode(badSock, tc.mode, mgr)
+			srvBad.peerVerifier = func(conn net.Conn) error {
+				return udsauth.VerifyPeerUID(conn, os.Getuid()+1)
+			}
+			if err := srvBad.Start(ctx); err != nil {
+				t.Fatalf("Start bad: %v", err)
+			}
+			defer srvBad.Close()
+
+			reqBad, _ := http.NewRequest(tc.method, "http://unix"+tc.path, nil)
+			respBad, err := udsClient(badSock).Do(reqBad)
+			if err == nil {
+				_ = respBad.Body.Close()
+				t.Fatalf("expected mismatched peer UID on %s to be rejected before HTTP, got status %d", tc.name, respBad.StatusCode)
+			}
+		})
 	}
 }
