@@ -292,3 +292,193 @@ func TestStoreWorkroomValidationHardening(t *testing.T) {
 		t.Fatalf("UpdateWorkroom(duplicate mounts) = %v, want ErrInvalidInput", err)
 	}
 }
+
+func TestStoreMessagesAfterIDAndUnreadEquivalence(t *testing.T) {
+	st, err := OpenStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenStore(:memory:): %v", err)
+	}
+	defer st.Close()
+
+	room, err := st.CreateWorkroom(CreateWorkroomInput{
+		ID:    "rm-after-id",
+		Title: "AfterID Room",
+		Members: []protocol.WorkroomMember{
+			{CoworkerID: "alice", DisplayName: "Alice"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkroom: %v", err)
+	}
+
+	var ids []int64
+	for i := 1; i <= 4; i++ {
+		msg := protocol.WorkroomMessage{
+			RoomID:     room.ID,
+			SenderType: SenderTypeOwner,
+			SenderID:   "owner",
+			Recipients: []string{"alice"},
+			Kind:       MessageKindMessage,
+			BodyMD:     "message",
+		}
+		if i == 1 {
+			msg.Attachments = []protocol.PromptAttachment{
+				{Name: "shot.png", MIMEType: "image/png", DataBase64: "c2VjcmV0"},
+			}
+		}
+		m, err := st.AppendMessage(msg)
+		if err != nil {
+			t.Fatalf("AppendMessage %d: %v", i, err)
+		}
+		ids = append(ids, m.ID)
+	}
+
+	// Negative afterID behaves like 0 (ascending from beginning) and strips persisted base64 data.
+	allFromNeg, err := st.MessagesAfterID(room.ID, -5, 0)
+	if err != nil {
+		t.Fatalf("MessagesAfterID(-5, 0): %v", err)
+	}
+	if len(allFromNeg) != 4 || allFromNeg[0].ID != ids[0] || allFromNeg[3].ID != ids[3] {
+		t.Fatalf("unexpected MessagesAfterID(-5, 0): %+v", allFromNeg)
+	}
+	if len(allFromNeg[0].Attachments) != 1 || allFromNeg[0].Attachments[0].DataBase64 != "" {
+		t.Fatalf("expected stripped attachment base64, got %+v", allFromNeg[0].Attachments)
+	}
+
+	// UnreadMessagesForMember at watermark 0 matches MessagesAfterID(0) with limit applied.
+	unreadLim, err := st.UnreadMessagesForMember(room.ID, "alice", 2)
+	if err != nil {
+		t.Fatalf("UnreadMessagesForMember(limit=2): %v", err)
+	}
+	afterLim, err := st.MessagesAfterID(room.ID, 0, 2)
+	if err != nil {
+		t.Fatalf("MessagesAfterID(0, 2): %v", err)
+	}
+	if len(unreadLim) != 2 || len(afterLim) != 2 || unreadLim[0].ID != afterLim[0].ID || unreadLim[1].ID != afterLim[1].ID {
+		t.Fatalf("limit mismatch: unread=%+v after=%+v", unreadLim, afterLim)
+	}
+
+	// Advance watermark to ids[1]; both APIs return ids[2], ids[3].
+	if _, err := st.AdvanceMemberWatermark(room.ID, "alice", ids[1]); err != nil {
+		t.Fatalf("AdvanceMemberWatermark: %v", err)
+	}
+	unreadAfter, err := st.UnreadMessagesForMember(room.ID, "alice", 10)
+	if err != nil {
+		t.Fatalf("UnreadMessagesForMember after advance: %v", err)
+	}
+	directAfter, err := st.MessagesAfterID(room.ID, ids[1], 10)
+	if err != nil {
+		t.Fatalf("MessagesAfterID after ids[1]: %v", err)
+	}
+	if len(unreadAfter) != 2 || len(directAfter) != 2 ||
+		unreadAfter[0].ID != ids[2] || unreadAfter[1].ID != ids[3] ||
+		directAfter[0].ID != ids[2] || directAfter[1].ID != ids[3] {
+		t.Fatalf("post-watermark mismatch: unread=%+v direct=%+v", unreadAfter, directAfter)
+	}
+
+	if _, err := st.UnreadMessagesForMember(room.ID, "ghost", 10); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("UnreadMessagesForMember(ghost) = %v, want ErrNotFound", err)
+	}
+}
+
+func TestStoreMemoryRevisionTargetNormalizationAndScans(t *testing.T) {
+	// Unit-test normalizeMemoryRevisionTarget directly.
+	tt, scope, cw, rm, err := normalizeMemoryRevisionTarget(" CoWoRkEr ", " /repo ", " tech-lead ", "rm-ignored")
+	if err != nil {
+		t.Fatalf("normalizeMemoryRevisionTarget(coworker): %v", err)
+	}
+	if tt != MemoryTargetCoworker || scope != "/repo" || cw != "tech-lead" || rm != "" {
+		t.Fatalf("unexpected normalized coworker target: (%q, %q, %q, %q)", tt, scope, cw, rm)
+	}
+
+	tt, scope, cw, rm, err = normalizeMemoryRevisionTarget(" WORKROOM ", "/ignored", "ignored-cw", " rm-123 ")
+	if err != nil {
+		t.Fatalf("normalizeMemoryRevisionTarget(workroom): %v", err)
+	}
+	if tt != MemoryTargetWorkroom || scope != "" || cw != "" || rm != "rm-123" {
+		t.Fatalf("unexpected normalized workroom target: (%q, %q, %q, %q)", tt, scope, cw, rm)
+	}
+
+	for _, tc := range []struct {
+		name       string
+		targetType string
+		coworkerID string
+		roomID     string
+	}{
+		{name: "invalid target type", targetType: "unknown", coworkerID: "tech-lead", roomID: "rm-1"},
+		{name: "invalid coworker id", targetType: MemoryTargetCoworker, coworkerID: "../bad"},
+		{name: "invalid room id", targetType: MemoryTargetWorkroom, roomID: "../bad"},
+	} {
+		if _, _, _, _, err := normalizeMemoryRevisionTarget(tc.targetType, "", tc.coworkerID, tc.roomID); !errors.Is(err, ErrInvalidInput) {
+			t.Errorf("%s: got %v, want ErrInvalidInput", tc.name, err)
+		}
+	}
+
+	// Verify store-level candidate and revision helpers round-trip cleanly.
+	st, err := OpenStore(":memory:")
+	if err != nil {
+		t.Fatalf("OpenStore(:memory:): %v", err)
+	}
+	defer st.Close()
+
+	cand, err := st.CreateMemoryCandidate(protocol.MemoryCandidate{
+		ScopeRoot:     "/repo",
+		CoworkerID:    "tech-lead",
+		RoomID:        "rm-mem",
+		RoomTitle:     "Mem Room",
+		EntryMD:       "- Always verify migrations",
+		FlaggedReason: "needs review",
+	})
+	if err != nil {
+		t.Fatalf("CreateMemoryCandidate: %v", err)
+	}
+	gotCand, err := st.GetMemoryCandidate(cand.ID)
+	if err != nil || gotCand.EntryMD != cand.EntryMD || gotCand.Status != MemoryCandidateStatusPending {
+		t.Fatalf("GetMemoryCandidate = (%+v, %v)", gotCand, err)
+	}
+	listedCands, err := st.ListMemoryCandidates("/repo", "tech-lead", "rm-mem", "")
+	if err != nil || len(listedCands) != 1 || listedCands[0].ID != cand.ID {
+		t.Fatalf("ListMemoryCandidates = (%+v, %v)", listedCands, err)
+	}
+	roomCands, err := st.ListPendingCandidatesForRoom("/repo", "tech-lead", "rm-mem")
+	if err != nil || len(roomCands) != 1 || roomCands[0].ID != cand.ID {
+		t.Fatalf("ListPendingCandidatesForRoom = (%+v, %v)", roomCands, err)
+	}
+
+	if _, err := st.RecordMemoryRevision(protocol.MemoryRevision{
+		TargetType: "bad-target",
+		CoworkerID: "tech-lead",
+		ContentMD:  "# mem",
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("RecordMemoryRevision(bad-target) = %v, want ErrInvalidInput", err)
+	}
+	if _, err := st.ListMemoryRevisions("bad-target", "", "tech-lead", "", 10); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("ListMemoryRevisions(bad-target) = %v, want ErrInvalidInput", err)
+	}
+
+	rev, err := st.RecordMemoryRevision(protocol.MemoryRevision{
+		TargetType:  "WORKROOM",
+		ScopeRoot:   "/ignored",
+		CoworkerID:  "ignored",
+		RoomID:      "rm-mem",
+		DiffSummary: "initial",
+		ContentMD:   "# Room Memory\n",
+	})
+	if err != nil {
+		t.Fatalf("RecordMemoryRevision: %v", err)
+	}
+	if rev.TargetType != MemoryTargetWorkroom || rev.ScopeRoot != "" || rev.CoworkerID != "" || rev.RoomID != "rm-mem" {
+		t.Fatalf("unexpected recorded revision: %+v", rev)
+	}
+	gotRev, err := st.GetMemoryRevision(rev.ID)
+	if err != nil || gotRev.ID != rev.ID || gotRev.ContentMD != rev.ContentMD {
+		t.Fatalf("GetMemoryRevision = (%+v, %v)", gotRev, err)
+	}
+	revs, err := st.ListMemoryRevisions(MemoryTargetWorkroom, "", "", "rm-mem", 10)
+	if err != nil || len(revs) != 1 || revs[0].ID != rev.ID {
+		t.Fatalf("ListMemoryRevisions = (%+v, %v)", revs, err)
+	}
+	if _, err := st.GetMemoryRevision(999999); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetMemoryRevision(missing) = %v, want ErrNotFound", err)
+	}
+}
