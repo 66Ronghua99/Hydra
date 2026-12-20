@@ -1,0 +1,379 @@
+/**
+ * Pure-frontend ISO/IEC 18004 QR Code encoder (Byte mode, ECC Level M, Versions 1..10).
+ * Zero external network calls and zero third-party dependencies.
+ */
+
+export interface QRMatrix {
+  version: number;
+  size: number;
+  modules: boolean[][];
+}
+
+/**
+ * Strictly normalizes a Hub URL to its origin only (scheme + host + optional non-default port).
+ * Strips credentials, path, query, and hash so QR codes can NEVER leak tokens or secrets.
+ */
+export function normalizeHubOriginForQR(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let u: URL;
+  try {
+    u = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (u.protocol !== "https:" && u.protocol !== "http:") {
+    return null;
+  }
+  if (!u.hostname) {
+    return null;
+  }
+  return `${u.protocol}//${u.host}`;
+}
+
+interface VersionSpecM {
+  version: number;
+  totalCodewords: number;
+  ecPerBlock: number;
+  group1Blocks: number;
+  group1DataCodewords: number;
+  group2Blocks: number;
+  group2DataCodewords: number;
+  alignmentCenters: readonly number[];
+}
+
+const VERSION_SPECS_M: readonly VersionSpecM[] = [
+  { version: 1, totalCodewords: 26, ecPerBlock: 10, group1Blocks: 1, group1DataCodewords: 16, group2Blocks: 0, group2DataCodewords: 0, alignmentCenters: [] },
+  { version: 2, totalCodewords: 44, ecPerBlock: 16, group1Blocks: 1, group1DataCodewords: 28, group2Blocks: 0, group2DataCodewords: 0, alignmentCenters: [6, 18] },
+  { version: 3, totalCodewords: 70, ecPerBlock: 26, group1Blocks: 1, group1DataCodewords: 44, group2Blocks: 0, group2DataCodewords: 0, alignmentCenters: [6, 22] },
+  { version: 4, totalCodewords: 100, ecPerBlock: 18, group1Blocks: 2, group1DataCodewords: 32, group2Blocks: 0, group2DataCodewords: 0, alignmentCenters: [6, 26] },
+  { version: 5, totalCodewords: 134, ecPerBlock: 24, group1Blocks: 2, group1DataCodewords: 43, group2Blocks: 0, group2DataCodewords: 0, alignmentCenters: [6, 30] },
+  { version: 6, totalCodewords: 172, ecPerBlock: 16, group1Blocks: 4, group1DataCodewords: 27, group2Blocks: 0, group2DataCodewords: 0, alignmentCenters: [6, 34] },
+  { version: 7, totalCodewords: 196, ecPerBlock: 18, group1Blocks: 4, group1DataCodewords: 31, group2Blocks: 0, group2DataCodewords: 0, alignmentCenters: [6, 22, 38] },
+  { version: 8, totalCodewords: 242, ecPerBlock: 22, group1Blocks: 2, group1DataCodewords: 38, group2Blocks: 2, group2DataCodewords: 39, alignmentCenters: [6, 24, 42] },
+  { version: 9, totalCodewords: 292, ecPerBlock: 22, group1Blocks: 3, group1DataCodewords: 36, group2Blocks: 2, group2DataCodewords: 37, alignmentCenters: [6, 26, 46] },
+  { version: 10, totalCodewords: 346, ecPerBlock: 26, group1Blocks: 4, group1DataCodewords: 43, group2Blocks: 1, group2DataCodewords: 44, alignmentCenters: [6, 28, 50] },
+];
+
+const GF_EXP = new Uint8Array(512);
+const GF_LOG = new Uint8Array(256);
+(() => {
+  let x = 1;
+  for (let i = 0; i < 255; i++) {
+    GF_EXP[i] = x;
+    GF_LOG[x] = i;
+    x <<= 1;
+    if (x & 0x100) x ^= 0x11d;
+  }
+  for (let i = 255; i < 512; i++) GF_EXP[i] = GF_EXP[i - 255];
+})();
+
+function gfMul(a: number, b: number): number {
+  if (a === 0 || b === 0) return 0;
+  return GF_EXP[GF_LOG[a] + GF_LOG[b]];
+}
+
+function rsGeneratorPoly(degree: number): Uint8Array {
+  let poly = new Uint8Array([1]);
+  for (let i = 0; i < degree; i++) {
+    const next = new Uint8Array(poly.length + 1);
+    const factor = GF_EXP[i];
+    for (let j = 0; j < poly.length; j++) {
+      next[j] ^= poly[j];
+      next[j + 1] ^= gfMul(poly[j], factor);
+    }
+    poly = next;
+  }
+  return poly;
+}
+
+function rsComputeECC(data: Uint8Array, ecCount: number): Uint8Array {
+  const gen = rsGeneratorPoly(ecCount);
+  const rem = new Uint8Array(ecCount);
+  for (let i = 0; i < data.length; i++) {
+    const factor = data[i] ^ rem[0];
+    rem.copyWithin(0, 1);
+    rem[ecCount - 1] = 0;
+    if (factor !== 0) {
+      for (let j = 0; j < ecCount; j++) {
+        rem[j] ^= gfMul(gen[j + 1], factor);
+      }
+    }
+  }
+  return rem;
+}
+
+function selectVersionM(byteLen: number): VersionSpecM {
+  for (const spec of VERSION_SPECS_M) {
+    const totalDataCW =
+      spec.group1Blocks * spec.group1DataCodewords +
+      spec.group2Blocks * spec.group2DataCodewords;
+    const countBits = spec.version <= 9 ? 8 : 16;
+    if (4 + countBits + byteLen * 8 <= totalDataCW * 8) return spec;
+  }
+  throw new Error("Input exceeds QR Version 10-M capacity");
+}
+
+function encodeDataCodewords(bytes: Uint8Array, spec: VersionSpecM): Uint8Array {
+  const totalDataCW =
+    spec.group1Blocks * spec.group1DataCodewords +
+    spec.group2Blocks * spec.group2DataCodewords;
+  const totalDataBits = totalDataCW * 8;
+  const bits: number[] = [];
+  const pushBits = (val: number, len: number) => {
+    for (let i = len - 1; i >= 0; i--) bits.push((val >>> i) & 1);
+  };
+  pushBits(0b0100, 4);
+  pushBits(bytes.length, spec.version <= 9 ? 8 : 16);
+  for (let i = 0; i < bytes.length; i++) pushBits(bytes[i], 8);
+  pushBits(0, Math.min(4, totalDataBits - bits.length));
+  while (bits.length % 8 !== 0) bits.push(0);
+
+  const out = new Uint8Array(totalDataCW);
+  let byteIdx = 0;
+  for (let i = 0; i < bits.length; i += 8) {
+    let b = 0;
+    for (let k = 0; k < 8; k++) b = (b << 1) | bits[i + k];
+    out[byteIdx++] = b;
+  }
+  const padBytes = [0xec, 0x11];
+  for (let p = 0; byteIdx < totalDataCW; p++) out[byteIdx++] = padBytes[p % 2];
+  return out;
+}
+
+function interleaveBlocks(data: Uint8Array, spec: VersionSpecM): Uint8Array {
+  const dataBlocks: Uint8Array[] = [];
+  const ecBlocks: Uint8Array[] = [];
+  let offset = 0;
+  for (let i = 0; i < spec.group1Blocks; i++) {
+    const blk = data.subarray(offset, offset + spec.group1DataCodewords);
+    offset += spec.group1DataCodewords;
+    dataBlocks.push(blk);
+    ecBlocks.push(rsComputeECC(blk, spec.ecPerBlock));
+  }
+  for (let i = 0; i < spec.group2Blocks; i++) {
+    const blk = data.subarray(offset, offset + spec.group2DataCodewords);
+    offset += spec.group2DataCodewords;
+    dataBlocks.push(blk);
+    ecBlocks.push(rsComputeECC(blk, spec.ecPerBlock));
+  }
+  const out = new Uint8Array(spec.totalCodewords);
+  let pos = 0;
+  const maxDataLen = Math.max(spec.group1DataCodewords, spec.group2DataCodewords);
+  for (let i = 0; i < maxDataLen; i++) {
+    for (const blk of dataBlocks) if (i < blk.length) out[pos++] = blk[i];
+  }
+  for (let i = 0; i < spec.ecPerBlock; i++) {
+    for (const ec of ecBlocks) out[pos++] = ec[i];
+  }
+  return out;
+}
+
+function formatBits(mask: number): number {
+  const data = (0b00 << 3) | (mask & 0x7);
+  let rem = data << 10;
+  for (let i = 14; i >= 10; i--) {
+    if ((rem >>> i) & 1) rem ^= 0x537 << (i - 10);
+  }
+  return ((data << 10) | rem) ^ 0x5412;
+}
+
+function versionBits(version: number): number {
+  let rem = version << 12;
+  for (let i = 17; i >= 12; i--) {
+    if ((rem >>> i) & 1) rem ^= 0x1f25 << (i - 12);
+  }
+  return (version << 12) | rem;
+}
+
+function applyMaskPredicate(mask: number, r: number, c: number): boolean {
+  switch (mask) {
+    case 0: return (r + c) % 2 === 0;
+    case 1: return r % 2 === 0;
+    case 2: return c % 3 === 0;
+    case 3: return (r + c) % 3 === 0;
+    case 4: return (Math.floor(r / 2) + Math.floor(c / 3)) % 2 === 0;
+    case 5: return ((r * c) % 2) + ((r * c) % 3) === 0;
+    case 6: return (((r * c) % 2) + ((r * c) % 3)) % 2 === 0;
+    case 7: return (((r + c) % 2) + ((r * c) % 3)) % 2 === 0;
+    default: return false;
+  }
+}
+
+function penaltyScore(modules: boolean[][]): number {
+  const n = modules.length;
+  let score = 0;
+  for (let r = 0; r < n; r++) {
+    let runColor = modules[r][0];
+    let runLen = 1;
+    for (let c = 1; c < n; c++) {
+      if (modules[r][c] === runColor) runLen++;
+      else {
+        if (runLen >= 5) score += 3 + (runLen - 5);
+        runColor = modules[r][c];
+        runLen = 1;
+      }
+    }
+    if (runLen >= 5) score += 3 + (runLen - 5);
+  }
+  for (let c = 0; c < n; c++) {
+    let runColor = modules[0][c];
+    let runLen = 1;
+    for (let r = 1; r < n; r++) {
+      if (modules[r][c] === runColor) runLen++;
+      else {
+        if (runLen >= 5) score += 3 + (runLen - 5);
+        runColor = modules[r][c];
+        runLen = 1;
+      }
+    }
+    if (runLen >= 5) score += 3 + (runLen - 5);
+  }
+  for (let r = 0; r < n - 1; r++) {
+    for (let c = 0; c < n - 1; c++) {
+      const color = modules[r][c];
+      if (color === modules[r][c + 1] && color === modules[r + 1][c] && color === modules[r + 1][c + 1]) {
+        score += 3;
+      }
+    }
+  }
+  let dark = 0;
+  for (let r = 0; r < n; r++) {
+    for (let c = 0; c < n; c++) if (modules[r][c]) dark++;
+  }
+  score += Math.floor(Math.abs((dark * 100) / (n * n) - 50) / 5) * 10;
+  return score;
+}
+
+function placeFunctionPatterns(spec: VersionSpecM) {
+  const size = spec.version * 4 + 17;
+  const modules = Array.from({ length: size }, () => Array<boolean>(size).fill(false));
+  const isFunc = Array.from({ length: size }, () => Array<boolean>(size).fill(false));
+  const setFunc = (r: number, c: number, dark: boolean) => {
+    if (r >= 0 && r < size && c >= 0 && c < size) {
+      modules[r][c] = dark;
+      isFunc[r][c] = true;
+    }
+  };
+  const drawFinder = (top: number, left: number) => {
+    for (let dr = -1; dr <= 7; dr++) {
+      for (let dc = -1; dc <= 7; dc++) {
+        const r = top + dr;
+        const c = left + dc;
+        if (r < 0 || r >= size || c < 0 || c >= size) continue;
+        const inOuter = dr >= 0 && dr <= 6 && dc >= 0 && dc <= 6;
+        const dark = inOuter && (dr === 0 || dr === 6 || dc === 0 || dc === 6 || (dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4));
+        setFunc(r, c, dark);
+      }
+    }
+  };
+  drawFinder(0, 0);
+  drawFinder(0, size - 7);
+  drawFinder(size - 7, 0);
+  for (let i = 8; i < size - 8; i++) {
+    setFunc(6, i, i % 2 === 0);
+    setFunc(i, 6, i % 2 === 0);
+  }
+  const centers = spec.alignmentCenters;
+  for (let i = 0; i < centers.length; i++) {
+    for (let j = 0; j < centers.length; j++) {
+      if ((i === 0 && j === 0) || (i === 0 && j === centers.length - 1) || (i === centers.length - 1 && j === 0)) continue;
+      for (let dr = -2; dr <= 2; dr++) {
+        for (let dc = -2; dc <= 2; dc++) {
+          setFunc(centers[i] + dr, centers[j] + dc, Math.max(Math.abs(dr), Math.abs(dc)) !== 1);
+        }
+      }
+    }
+  }
+  for (let i = 0; i <= 8; i++) {
+    if (i !== 6) {
+      setFunc(8, i, false);
+      setFunc(i, 8, false);
+    }
+  }
+  for (let i = size - 8; i < size; i++) {
+    setFunc(8, i, false);
+    setFunc(i, 8, false);
+  }
+  setFunc(size - 8, 8, true);
+  if (spec.version >= 7) {
+    const vBits = versionBits(spec.version);
+    for (let i = 0; i < 18; i++) {
+      const bit = ((vBits >>> i) & 1) === 1;
+      setFunc(Math.floor(i / 3), size - 11 + (i % 3), bit);
+      setFunc(size - 11 + (i % 3), Math.floor(i / 3), bit);
+    }
+  }
+  return { modules, isFunc };
+}
+
+function drawFormatInfo(modules: boolean[][], mask: number): void {
+  const size = modules.length;
+  const bits = formatBits(mask);
+  const bitAt = (i: number) => ((bits >>> i) & 1) === 1;
+  for (let i = 0; i <= 5; i++) modules[8][i] = bitAt(14 - i);
+  modules[8][7] = bitAt(8);
+  modules[8][8] = bitAt(7);
+  modules[7][8] = bitAt(6);
+  for (let i = 0; i <= 5; i++) modules[5 - i][8] = bitAt(5 - i);
+  for (let i = 0; i < 7; i++) modules[size - 1 - i][8] = bitAt(14 - i);
+  for (let i = 0; i < 8; i++) modules[8][size - 8 + i] = bitAt(7 - i);
+}
+
+export function encodeQRMatrix(text: string): QRMatrix {
+  if (!text) throw new Error("QR payload must not be empty");
+  const bytes = new TextEncoder().encode(text);
+  const spec = selectVersionM(bytes.length);
+  const codewords = interleaveBlocks(encodeDataCodewords(bytes, spec), spec);
+  const { modules: base, isFunc } = placeFunctionPatterns(spec);
+  const size = base.length;
+  let bitIndex = 0;
+  const totalBits = codewords.length * 8;
+  let upward = true;
+  for (let right = size - 1; right >= 1; right -= 2) {
+    if (right === 6) right = 5;
+    for (let step = 0; step < size; step++) {
+      const r = upward ? size - 1 - step : step;
+      for (let dx = 0; dx < 2; dx++) {
+        const c = right - dx;
+        if (isFunc[r][c]) continue;
+        let dark = false;
+        if (bitIndex < totalBits) {
+          dark = ((codewords[bitIndex >>> 3] >>> (7 - (bitIndex & 7))) & 1) === 1;
+          bitIndex++;
+        }
+        base[r][c] = dark;
+      }
+    }
+    upward = !upward;
+  }
+  let bestScore = Number.POSITIVE_INFINITY;
+  let bestModules = base;
+  for (let mask = 0; mask < 8; mask++) {
+    const candidate = base.map((row, r) =>
+      row.map((val, c) => (!isFunc[r][c] && applyMaskPredicate(mask, r, c) ? !val : val))
+    );
+    drawFormatInfo(candidate, mask);
+    const s = penaltyScore(candidate);
+    if (s < bestScore) {
+      bestScore = s;
+      bestModules = candidate;
+    }
+  }
+  return { version: spec.version, size, modules: bestModules };
+}
+
+export function qrMatrixToSvgPath(matrix: QRMatrix, quietZone = 4) {
+  const parts: string[] = [];
+  for (let r = 0; r < matrix.size; r++) {
+    for (let c = 0; c < matrix.size; c++) {
+      if (matrix.modules[r][c]) {
+        parts.push(`M${c + quietZone},${r + quietZone}h1v1h-1z`);
+      }
+    }
+  }
+  return {
+    viewBoxSize: matrix.size + quietZone * 2,
+    pathData: parts.join(""),
+  };
+}

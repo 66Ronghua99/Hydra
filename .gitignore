@@ -34,6 +34,12 @@ packages/*/dist/
 .vite/
 *.tsbuildinfo
 
+# Desktop Companion App (Tauri v2)
+desktop/dist/
+desktop/node_modules/
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
+
 # OS & editor junk
 .DS_Store
 Thumbs.db

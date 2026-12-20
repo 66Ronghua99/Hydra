@@ -1,0 +1,29 @@
+[package]
+name = "hydra-companion"
+version = "0.1.0"
+description = "Hydra minimal desktop tray and settings companion (Tauri v2)"
+authors = ["Hydra Contributors"]
+edition = "2021"
+rust-version = "1.77"
+
+[lib]
+name = "hydra_companion_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-dialog = "2"
+url = "2"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true
