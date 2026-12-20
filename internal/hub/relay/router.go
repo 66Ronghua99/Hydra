@@ -1202,6 +1202,7 @@ func isKnownAction(action string) bool {
 		protocol.ActionTakeoverNative,
 		protocol.ActionRewindSession,
 		protocol.ActionForkSession,
+		protocol.ActionRenameSession,
 		protocol.ActionCancelQueuedPrompt,
 		protocol.ActionInsertQueuedPrompt,
 		protocol.ActionListSessions,

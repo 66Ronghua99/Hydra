@@ -40,6 +40,7 @@ type SessionState struct {
 	PendingContextSeed     bool
 	SeededProjectPath      string
 	SeededTitle            string
+	CustomTitle            string
 	DismissedErrorAt       int64
 	ParserVersion          int
 }
@@ -152,6 +153,7 @@ CREATE TABLE IF NOT EXISTS session_state (
 	pending_context_seed INTEGER NOT NULL DEFAULT 0,
 	seeded_project_path TEXT NOT NULL DEFAULT '',
 	seeded_title TEXT NOT NULL DEFAULT '',
+	custom_title TEXT NOT NULL DEFAULT '',
 	dismissed_error_at INTEGER NOT NULL DEFAULT 0,
 	parser_version INTEGER NOT NULL DEFAULT 0,
 	updated_at INTEGER NOT NULL,
@@ -242,7 +244,7 @@ func migrateSessionStateColumns(db *sql.DB) error {
 	}
 	for _, col := range []string{
 		"permission_mode", "model", "effort", "agent_mode", "native_takeover_pane_id",
-		"superseded_by", "pending_rewind_prompt", "history_prefix_json", "seeded_project_path", "seeded_title",
+		"superseded_by", "pending_rewind_prompt", "history_prefix_json", "seeded_project_path", "seeded_title", "custom_title",
 	} {
 		if !cols[col] {
 			if _, err := db.Exec(`ALTER TABLE session_state ADD COLUMN ` + col + ` TEXT NOT NULL DEFAULT ''`); err != nil {
@@ -277,7 +279,7 @@ func getSessionState(q rowScanner, agentType, sessionID string) (*SessionState, 
 		        watched, pinned, ever_remote, created_remotely, last_origin,
 		        permission_mode, model, effort, agent_mode, native_takeover_pane_id,
 		        hidden, superseded_by, pending_rewind_before_seq, pending_rewind_prompt,
-		        history_prefix_json, pending_context_seed, seeded_project_path, seeded_title,
+		        history_prefix_json, pending_context_seed, seeded_project_path, seeded_title, custom_title,
 		        dismissed_error_at, parser_version
 		 FROM session_state WHERE agent_type = ? AND session_id = ?`,
 		agentType, sessionID,
@@ -286,7 +288,7 @@ func getSessionState(q rowScanner, agentType, sessionID string) (*SessionState, 
 		&watched, &pinned, &everRemote, &createdRemotely, &st.LastOrigin,
 		&st.PermissionMode, &st.Model, &st.Effort, &st.AgentMode, &st.NativeTakeoverPaneID,
 		&hidden, &st.SupersededBy, &st.PendingRewindBeforeSeq, &st.PendingRewindPrompt,
-		&st.HistoryPrefixJSON, &pendingContextSeed, &st.SeededProjectPath, &st.SeededTitle,
+		&st.HistoryPrefixJSON, &pendingContextSeed, &st.SeededProjectPath, &st.SeededTitle, &st.CustomTitle,
 		&st.DismissedErrorAt, &st.ParserVersion,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -509,6 +511,20 @@ func (s *StateStore) SetPinned(agentType, sessionID string, pinned bool) error {
 			pinned = excluded.pinned,
 			updated_at = excluded.updated_at`,
 		agentType, sessionID, p, time.Now().Unix(),
+	)
+	return err
+}
+
+// SetCustomTitle persists or clears (when empty) an Owner-defined custom title for a session,
+// upserting the session_state row without overwriting pinned, watched, or cursor columns.
+func (s *StateStore) SetCustomTitle(agentType, sessionID, customTitle string) error {
+	_, err := s.db.Exec(
+		`INSERT INTO session_state (agent_type, session_id, custom_title, updated_at)
+		 VALUES (?, ?, ?, ?)
+		 ON CONFLICT(agent_type, session_id) DO UPDATE SET
+			custom_title = excluded.custom_title,
+			updated_at = excluded.updated_at`,
+		agentType, sessionID, customTitle, time.Now().Unix(),
 	)
 	return err
 }

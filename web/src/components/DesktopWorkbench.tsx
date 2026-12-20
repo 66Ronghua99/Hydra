@@ -764,6 +764,38 @@ export function DesktopWorkbench({
               setWb((prev) => ({ ...prev, rightSidebarOpen: !prev.rightSidebarOpen }));
             }}
             onOpenDiffTab={() => openDiffInWorkbench(projCtx, "side")}
+            onOpenNewSession={(opts) => onOpenNewSession(opts)}
+            onSessionRenamed={(renamedKey, nextTitle, summary) => {
+              setFallbackSessions((prev) => {
+                const existing = prev[renamedKey];
+                if (summary) {
+                  return { ...prev, [renamedKey]: summary };
+                }
+                if (!existing) return prev;
+                return { ...prev, [renamedKey]: { ...existing, title: nextTitle } };
+              });
+              setWb((prev) => {
+                let changed = false;
+                const panes = prev.panes.map((p) => {
+                  let paneChanged = false;
+                  const tabs = p.tabs.map((tb) => {
+                    if (
+                      tb.kind === "session" &&
+                      `${tb.machineId}:${tb.agentType}:${tb.sessionId}` === renamedKey &&
+                      nextTitle
+                    ) {
+                      paneChanged = true;
+                      return { ...tb, title: nextTitle };
+                    }
+                    return tb;
+                  });
+                  if (!paneChanged) return p;
+                  changed = true;
+                  return { ...p, tabs };
+                });
+                return changed ? { ...prev, panes } : prev;
+              });
+            }}
             pendingExternalFile={
               pendingChatFile && pendingChatFile.sessionKey === sKey ? pendingChatFile : null
             }

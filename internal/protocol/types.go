@@ -50,6 +50,7 @@ const (
 	ActionTakeoverNative     = "takeover_native"
 	ActionRewindSession        = "rewind_session"
 	ActionForkSession          = "fork_session"
+	ActionRenameSession        = "rename_session"
 	ActionCancelQueuedPrompt   = "cancel_queued_prompt"
 	ActionInsertQueuedPrompt   = "insert_queued_prompt"
 
@@ -296,7 +297,7 @@ type SlashCommand struct {
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
 	InputHint   string `json:"input_hint,omitempty"`
-	Kind        string `json:"kind"` // "command" | "skill"
+	Kind        string `json:"kind"` // "control" | "command" | "skill"
 }
 
 type PromptCapabilities struct {
@@ -519,6 +520,19 @@ type ForkSessionResponse struct {
 	Summary SessionSummary `json:"summary"`
 }
 
+type RenameSessionPayload struct {
+	Agent     string `json:"agent"`
+	SessionID string `json:"session_id"`
+	Title     string `json:"title"`
+}
+
+type RenameSessionResponse struct {
+	OK          bool            `json:"ok"`
+	Title       string          `json:"title"`
+	CustomTitle string          `json:"custom_title,omitempty"`
+	Summary     *SessionSummary `json:"summary,omitempty"`
+}
+
 type QueuedPromptView struct {
 	QueueID         string   `json:"queue_id"`
 	Text            string   `json:"text"`
@@ -641,6 +655,7 @@ func IsControlWriteAction(action string) bool {
 		ActionTakeoverNative,
 		ActionRewindSession,
 		ActionForkSession,
+		ActionRenameSession,
 		ActionCancelQueuedPrompt,
 		ActionInsertQueuedPrompt,
 		ActionCreateTask,

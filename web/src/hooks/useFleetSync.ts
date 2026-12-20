@@ -298,11 +298,14 @@ export function reduceSessionUpdated(
       agent_type?: unknown;
       session_id?: unknown;
       pinned?: unknown;
+      title?: unknown;
     };
+    const hasPinned = typeof patch.pinned === "boolean";
+    const hasTitle = typeof patch.title === "string";
     if (
       typeof patch.agent_type === "string" &&
       typeof patch.session_id === "string" &&
-      typeof patch.pinned === "boolean"
+      (hasPinned || hasTitle)
     ) {
       const list = prev[frameMachineId];
       const exists = Boolean(
@@ -312,18 +315,25 @@ export function reduceSessionUpdated(
       );
       if (!exists || !list) return { next: prev, handled: false };
       const key = `${frameMachineId}:${patch.agent_type}:${patch.session_id}`;
-      const effectivePinned =
-        pendingPinOverrides && pendingPinOverrides.has(key)
-          ? Boolean(pendingPinOverrides.get(key))
-          : (patch.pinned as boolean);
       return {
         next: {
           ...prev,
-          [frameMachineId]: list.map((item) =>
-            item.agent_type === patch.agent_type && item.session_id === patch.session_id
-              ? { ...item, pinned: effectivePinned }
-              : item
-          ),
+          [frameMachineId]: list.map((item) => {
+            if (item.agent_type !== patch.agent_type || item.session_id !== patch.session_id) {
+              return item;
+            }
+            const nextItem: SessionSummary = { ...item };
+            if (hasPinned) {
+              nextItem.pinned =
+                pendingPinOverrides && pendingPinOverrides.has(key)
+                  ? Boolean(pendingPinOverrides.get(key))
+                  : (patch.pinned as boolean);
+            }
+            if (hasTitle) {
+              nextItem.title = patch.title as string;
+            }
+            return nextItem;
+          }),
         },
         handled: true,
       };

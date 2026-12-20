@@ -3,14 +3,17 @@ import {
   ArrowLeft,
   Bell,
   BellOff,
+  Check,
   FileCode2,
   GitBranch,
   GitCompare,
   Loader2,
   MoreHorizontal,
+  Pencil,
   Pin,
   Square,
   Terminal,
+  X,
 } from "lucide-react";
 import type { SessionSummary } from "@hydra/protocol";
 import { AgentBadge, StatusIndicator } from "../AgentBadge.js";
@@ -104,6 +107,13 @@ export interface SessionChatHeaderProps {
   watchBusy: boolean;
   forkBusySeq: number | null;
   abortBusy: boolean;
+  canRename?: boolean;
+  renameDisabledReason?: string;
+  renameBusy?: boolean;
+  editingTitle?: boolean;
+  onStartEditTitle?: () => void;
+  onCancelEditTitle?: () => void;
+  onCommitTitle?: (nextTitle: string) => void;
   onBack: () => void;
   onSelectSession: (s: SessionSummary) => void;
   onTogglePin: (s: SessionSummary) => void;
@@ -133,6 +143,13 @@ export function SessionChatHeader({
   watchBusy,
   forkBusySeq,
   abortBusy,
+  canRename = true,
+  renameDisabledReason,
+  renameBusy = false,
+  editingTitle = false,
+  onStartEditTitle,
+  onCancelEditTitle,
+  onCommitTitle,
   onBack,
   onSelectSession,
   onTogglePin,
@@ -148,8 +165,110 @@ export function SessionChatHeader({
   const { t } = useTranslation();
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuPos, setMenuPos] = useState<MobileMenuPosition>(DEFAULT_MOBILE_MENU_POS);
+  const [draftTitle, setDraftTitle] = useState("");
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
+
+  const displayTitle = effectiveSession.title || session.title || session.session_id;
+  const displayTitleRef = useRef(displayTitle);
+  displayTitleRef.current = displayTitle;
+  const renameSupported = Boolean(onStartEditTitle && onCommitTitle);
+
+  // Only initialize the inline draft when entering edit mode (or switching sessions),
+  // never when background `session.updated` refreshes `displayTitle` mid-typing.
+  useEffect(() => {
+    if (!editingTitle) return;
+    setDraftTitle(displayTitleRef.current);
+    const el = renameInputRef.current;
+    if (el) {
+      el.focus();
+      el.select();
+    }
+  }, [editingTitle, sessionKey]);
+
+  const submitRename = () => {
+    if (renameBusy || !onCommitTitle) return;
+    onCommitTitle(draftTitle);
+  };
+
+  const renderInlineRenameEditor = () => (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        submitRename();
+      }}
+      className="flex items-center gap-1 min-w-0 flex-1 max-w-[320px]"
+    >
+      <input
+        ref={renameInputRef}
+        type="text"
+        data-testid="session-rename-input"
+        aria-label={t("chat.header.renameInputAria")}
+        placeholder={t("chat.header.renamePlaceholder")}
+        value={draftTitle}
+        disabled={renameBusy}
+        onChange={(e) => setDraftTitle(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") {
+            e.preventDefault();
+            onCancelEditTitle?.();
+          }
+        }}
+        className="h-6 min-w-[120px] flex-1 rounded-md border border-accent-line bg-input px-2 text-xs text-fg placeholder:text-fg-faint focus:outline-none"
+      />
+      <Tooltip content={t("chat.header.renameSaveAria")} side="bottom">
+        <button
+          type="submit"
+          data-testid="session-rename-save-btn"
+          disabled={renameBusy}
+          aria-label={t("chat.header.renameSaveAria")}
+          className="h-6 w-6 shrink-0 inline-flex items-center justify-center rounded-md bg-accent text-accent-fg hover:bg-accent-hover disabled:opacity-50 transition"
+        >
+          {renameBusy ? (
+            <Loader2 className="h-3 w-3 animate-spin" />
+          ) : (
+            <Check className="h-3 w-3" />
+          )}
+        </button>
+      </Tooltip>
+      <Tooltip content={t("chat.header.renameCancelAria")} side="bottom">
+        <button
+          type="button"
+          data-testid="session-rename-cancel-btn"
+          disabled={renameBusy}
+          onClick={() => onCancelEditTitle?.()}
+          aria-label={t("chat.header.renameCancelAria")}
+          className="h-6 w-6 shrink-0 inline-flex items-center justify-center rounded-md border border-line bg-surface text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-50 transition"
+        >
+          <X className="h-3 w-3" />
+        </button>
+      </Tooltip>
+    </form>
+  );
+
+  const renderRenameButton = () =>
+    renameSupported ? (
+      <Tooltip
+        content={
+          !canRename
+            ? renameDisabledReason || t("chat.header.renameReadOnlyTooltip")
+            : t("chat.header.renameTooltip")
+        }
+        side="bottom"
+      >
+        <button
+          type="button"
+          data-testid="session-rename-button"
+          disabled={!canRename || renameBusy}
+          onClick={() => onStartEditTitle?.()}
+          aria-label={t("chat.header.renameTooltip")}
+          className="h-6 w-6 shrink-0 inline-flex items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-40 transition"
+        >
+          <Pencil className="h-3 w-3" />
+        </button>
+      </Tooltip>
+    ) : null;
 
   const updateMenuPosition = useCallback(() => {
     if (typeof window === "undefined") {
@@ -223,22 +342,48 @@ export function SessionChatHeader({
             </Tooltip>
           )}
           {embeddedInTab ? (
-            <div className="flex items-center gap-2 min-w-0 overflow-hidden text-[11px]">
+            <div className="flex items-center gap-1.5 min-w-0 overflow-hidden text-[11px]">
               <AgentBadge agent={session.agent_type} compact />
               {externalSourceLabel && (
                 <span className="rounded border border-info-line bg-info-subtle px-1.5 py-0.5 text-[10px] font-medium text-info shrink-0">
                   {externalSourceLabel}
                 </span>
               )}
-              <span className="truncate text-fg-muted font-medium">{session.project_name}</span>
+              {editingTitle && renameSupported ? (
+                renderInlineRenameEditor()
+              ) : (
+                <>
+                  <span
+                    data-testid="session-header-title"
+                    className="truncate text-fg font-medium max-w-[260px]"
+                  >
+                    {displayTitle}
+                  </span>
+                  {renderRenameButton()}
+                  <span className="hidden sm:inline text-fg-faint shrink-0">·</span>
+                  <span className="hidden sm:inline truncate text-fg-muted font-medium">
+                    {session.project_name}
+                  </span>
+                </>
+              )}
               <StatusIndicator session={effectiveSession} />
             </div>
           ) : (
-            <div className="min-w-0">
-              <div className="flex items-center gap-2 min-w-0">
-                <span className="text-[13px] font-semibold tracking-tight text-fg truncate">
-                  {session.title || session.session_id}
-                </span>
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5 min-w-0">
+                {editingTitle && renameSupported ? (
+                  renderInlineRenameEditor()
+                ) : (
+                  <>
+                    <span
+                      data-testid="session-header-title"
+                      className="text-[13px] font-semibold tracking-tight text-fg truncate"
+                    >
+                      {displayTitle}
+                    </span>
+                    {renderRenameButton()}
+                  </>
+                )}
                 {externalSourceLabel && (
                   <span className="rounded border border-info-line bg-info-subtle px-1.5 py-0.5 text-[10px] font-medium text-info shrink-0">
                     {externalSourceLabel}

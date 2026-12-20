@@ -249,6 +249,24 @@ describe("canonicalWriteBytes", () => {
     expect(forkOut).toBe(
       `{"action":"fork_session","issued_at":1796220021,"machine_id":"m-01","nonce":"nonce-fk","payload":{"agent":"agy","at_seq":4,"session_id":"s-1"},"req_id":"req-fk"}`
     );
+
+    const renameOut = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-rn",
+        machine_id: "m-01",
+        action: "rename_session",
+        issued_at: 1796220022,
+        nonce: "nonce-rn",
+        payload: {
+          title: "Custom Session Title",
+          session_id: "s-1",
+          agent: "codex",
+        },
+      })
+    );
+    expect(renameOut).toBe(
+      `{"action":"rename_session","issued_at":1796220022,"machine_id":"m-01","nonce":"nonce-rn","payload":{"agent":"codex","session_id":"s-1","title":"Custom Session Title"},"req_id":"req-rn"}`
+    );
   });
 
   it("matches Go byte-for-byte for HTML chars, control chars, line separators, and UTF-16 key order", () => {

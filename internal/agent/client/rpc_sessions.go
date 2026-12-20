@@ -4,14 +4,45 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
 	"github.com/66Ronghua99/Hydra/internal/agent/tmux"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
+
+const maxSessionCustomTitleRunes = 200
+
+type sessionSummaryGetter interface {
+	GetSessionSummary(agentType, sessionID string) (protocol.SessionSummary, bool)
+}
+
+func normalizeSessionCustomTitle(raw string) (string, error) {
+	var b strings.Builder
+	b.Grow(len(raw))
+	lastSpace := false
+	for _, r := range raw {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			if !lastSpace {
+				b.WriteByte(' ')
+				lastSpace = true
+			}
+			continue
+		}
+		b.WriteRune(r)
+		lastSpace = false
+	}
+	cleaned := strings.TrimSpace(b.String())
+	if utf8.RuneCountInString(cleaned) > maxSessionCustomTitleRunes {
+		return "", fmt.Errorf("title exceeds maximum length of %d characters", maxSessionCustomTitleRunes)
+	}
+	return cleaned, nil
+}
 
 func (tc *TunnelClient) dispatchSessionRead(ctx context.Context, action string, rawPayload json.RawMessage) (any, *protocol.RPCError, bool) {
 	switch action {
@@ -589,6 +620,56 @@ func (tc *TunnelClient) dispatchSessionWrite(ctx context.Context, env protocol.S
 		}
 		res, rpcErr := sp.ForkSession(ctx, p)
 		return res, rpcErr, true
+
+	case protocol.ActionRenameSession:
+		var p protocol.RenameSessionPayload
+		if err := json.Unmarshal(env.Payload, &p); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid rename_session"}, true
+		}
+		p.Agent = strings.TrimSpace(p.Agent)
+		p.SessionID = strings.TrimSpace(p.SessionID)
+		if p.Agent == "" || p.SessionID == "" {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent and session_id are required"}, true
+		}
+		if rpcErr := tc.guard.ValidateCLIAndPath(p.Agent, ""); rpcErr != nil {
+			return nil, rpcErr, true
+		}
+		cleanedTitle, err := normalizeSessionCustomTitle(p.Title)
+		if err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}, true
+		}
+		if tc.state == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "state store not configured"}, true
+		}
+		if err := tc.state.SetCustomTitle(p.Agent, p.SessionID, cleanedTitle); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}, true
+		}
+		emitted := false
+		sp := tc.sessionProvider()
+		if notifier, ok := sp.(stateChangeNotifier); ok {
+			emitted = notifier.NotifySessionStateChanged(ctx, p.Agent, p.SessionID)
+		}
+		var summaryPtr *protocol.SessionSummary
+		effectiveTitle := cleanedTitle
+		if getter, ok := sp.(sessionSummaryGetter); ok {
+			if sum, found := getter.GetSessionSummary(p.Agent, p.SessionID); found {
+				summaryPtr = &sum
+				effectiveTitle = sum.Title
+			}
+		}
+		if !emitted {
+			_ = tc.EmitEvent(ctx, "session.updated", map[string]any{
+				"agent_type": p.Agent,
+				"session_id": p.SessionID,
+				"title":      effectiveTitle,
+			})
+		}
+		return &protocol.RenameSessionResponse{
+			OK:          true,
+			Title:       effectiveTitle,
+			CustomTitle: cleanedTitle,
+			Summary:     summaryPtr,
+		}, nil, true
 
 	case protocol.ActionSendPrompt:
 		var p struct {

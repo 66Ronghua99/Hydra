@@ -146,6 +146,17 @@ describe("reduceSessionUpdated", () => {
     expect(next["m-1"]?.[0]?.pinned).toBe(true);
   });
 
+  it("applies partial title patch for an existing session", () => {
+    const s1 = makeSession({ session_id: "sess-1", title: "Old Title" });
+    const { next, handled } = reduceSessionUpdated({ "m-1": [s1] }, "m-1", {
+      agent_type: "agy",
+      session_id: "sess-1",
+      title: "Renamed Session",
+    });
+    expect(handled).toBe(true);
+    expect(next["m-1"]?.[0]?.title).toBe("Renamed Session");
+  });
+
   it("returns handled=false for pin patch targeting an unknown session or invalid payload", () => {
     const prev = { "m-1": [makeSession({ session_id: "sess-1" })] };
     expect(
