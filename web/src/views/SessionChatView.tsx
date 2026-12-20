@@ -838,6 +838,9 @@ export function SessionChatView({
     setRewindErr("");
     setEditingTitle(false);
     setRenameBusy(false);
+    setWatchBusy(false);
+    setConfigBusy(false);
+    setTakeoverBusy(false);
     setCtrlNotice("");
     if (ctrlNoticeTimerRef.current !== null) {
       clearTimeout(ctrlNoticeTimerRef.current);
@@ -1346,6 +1349,7 @@ export function SessionChatView({
       onRequestUnlock();
       return;
     }
+    const startedSessionKey = sessionKey;
     setTakeoverBusy(true);
     setErr("");
     try {
@@ -1359,6 +1363,9 @@ export function SessionChatView({
         "takeover_native",
         signed
       );
+      if (unmountedRef.current || activeSessionKeyRef.current !== startedSessionKey) {
+        return;
+      }
       if (resp.error) {
         setErr(`${resp.error.code}: ${resp.error.message}`);
       } else {
@@ -1367,9 +1374,13 @@ export function SessionChatView({
         void loadLiveState();
       }
     } catch (e) {
-      setErr(e instanceof Error ? e.message : t("chat.view.errTakeover"));
+      if (!unmountedRef.current && activeSessionKeyRef.current === startedSessionKey) {
+        setErr(e instanceof Error ? e.message : t("chat.view.errTakeover"));
+      }
     } finally {
-      setTakeoverBusy(false);
+      if (!unmountedRef.current && activeSessionKeyRef.current === startedSessionKey) {
+        setTakeoverBusy(false);
+      }
     }
   };
 
