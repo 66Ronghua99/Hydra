@@ -171,7 +171,7 @@ func FormatContextHealthReminder(tel MemberSessionTelemetry, health *protocol.Wo
 		tokenPart = fmt.Sprintf(", %d%% context window", pct)
 	}
 	return fmt.Sprintf(
-		"[Context Health: %s (%d turns, ~%d KB, %d CLI compaction(s)%s). Consider persisting durable lessons to ROOM_MEMORY.md / memory and running 'hydra coworker refresh --summary-file -' at your next clean milestone.]",
+		"[Context Health: %s (%d turns, ~%d KB, %d CLI compaction(s)%s). At your next clean milestone, rotate cleanly with 'hydra coworker refresh --summary-file -' (working-state handoff only; skip ROOM_MEMORY.md / personal memory unless room decisions or Owner preferences genuinely changed).]",
 		label, health.TurnCount, kb, health.CompactionCount, tokenPart,
 	)
 }

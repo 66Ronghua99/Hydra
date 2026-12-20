@@ -383,3 +383,64 @@ func TestWrapupTimeoutAndTurnFinishedConcurrentPhotoFinishSingleMarker(t *testin
 		t.Fatalf("expected clean state after rotation (delivering=%v, phase=%v)", delivering, phase)
 	}
 }
+
+func TestGracefulRefreshPassesRoomMemoryBytesForLeadVsNonLeadBranching(t *testing.T) {
+	h := newTestHarness(t)
+	h.createCoworker(t, "lead", "agy", PermissionWorkspaceWrite)
+	h.createCoworker(t, "worker", "agy", PermissionWorkspaceWrite)
+	room := h.createRoom(t, "RoomMem Compact Room", "lead", []string{"lead", "worker"}, 20, 10, nil)
+
+	// Bootstrap both members to active idle sessions.
+	leadKey := bootstrapIdleMember(t, h, room.ID, "lead")
+	workerKey := bootstrapIdleMember(t, h, room.ID, "worker")
+
+	// Drain the one-shot idle-room watchdog turn sent to Lead after all members settle idle.
+	wdCall := h.rt.WaitForCall(t, 3*time.Second)
+	if !strings.Contains(wdCall.Prompt, "[Idle Room Watchdog") {
+		t.Fatalf("expected idle-room watchdog turn on lead, got:\n%s", wdCall.Prompt)
+	}
+	_ = h.mgr.MarkCoworkerIdle(room.ID, "lead")
+	h.rt.EmitTurnFinished(leadKey, nil)
+	waitUntil(t, 3*time.Second, "lead idle after watchdog", func() bool {
+		m, _ := h.store.GetWorkroomMember(room.ID, "lead")
+		return m.Status == MemberStatusIdle
+	})
+
+	// Fill ROOM_MEMORY.md above 75% soft compact threshold.
+	overBudget := "# Shared Consensus\n" + strings.Repeat("- baseline entry padding 0123456789\n", 150)
+	if len(overBudget) <= SoftRoomMemoryCompactThresholdBytes {
+		t.Fatalf("test setup error: expected room memory > %d bytes, got %d", SoftRoomMemoryCompactThresholdBytes, len(overBudget))
+	}
+	if _, err := h.mgr.UpdateWorkroomMemory(context.Background(), protocol.UpdateWorkroomMemoryRequest{
+		RoomID:    room.ID,
+		ContentMD: overBudget,
+	}); err != nil {
+		t.Fatalf("UpdateWorkroomMemory: %v", err)
+	}
+
+	// Trigger graceful refresh on Lead -> receives ROOM_MEMORY.md compaction prompt.
+	if _, err := h.mgr.RefreshWorkroomMember(context.Background(), protocol.RefreshWorkroomMemberRequest{
+		RoomID:     room.ID,
+		CoworkerID: "lead",
+		Mode:       RefreshModeGraceful,
+	}); err != nil {
+		t.Fatalf("RefreshWorkroomMember lead: %v", err)
+	}
+	leadCall := h.rt.WaitForCall(t, 3*time.Second)
+	if leadCall.SessionID != leadKey.SessionID || !strings.Contains(leadCall.Prompt, "Compact Shared Workroom Memory (`ROOM_MEMORY.md`") || !strings.Contains(leadCall.Prompt, "room-memory replace") {
+		t.Fatalf("expected Lead wrap-up prompt to include ROOM_MEMORY.md compaction, got:\n%s", leadCall.Prompt)
+	}
+
+	// Trigger graceful refresh on non-lead worker -> skips ROOM_MEMORY.md compaction to avoid CAS conflicts.
+	if _, err := h.mgr.RefreshWorkroomMember(context.Background(), protocol.RefreshWorkroomMemberRequest{
+		RoomID:     room.ID,
+		CoworkerID: "worker",
+		Mode:       RefreshModeGraceful,
+	}); err != nil {
+		t.Fatalf("RefreshWorkroomMember worker: %v", err)
+	}
+	workerCall := h.rt.WaitForCall(t, 3*time.Second)
+	if workerCall.SessionID != workerKey.SessionID || !strings.Contains(workerCall.Prompt, "**Skip** updating `ROOM_MEMORY.md`") || strings.Contains(workerCall.Prompt, "room-memory replace") {
+		t.Fatalf("expected non-lead worker wrap-up prompt to skip ROOM_MEMORY.md compaction, got:\n%s", workerCall.Prompt)
+	}
+}
