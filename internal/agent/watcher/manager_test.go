@@ -1593,6 +1593,29 @@ func TestWatcherAutomatedSuppressionEverRemoteExemptionAndPinned(t *testing.T) {
 	if got := rec.countAction("session.turn_completed"); got != 1 {
 		t.Fatalf("expected exactly 1 turn_completed (only for remote-exec-1), got %d", got)
 	}
+
+	// 3. CustomTitle overrides disk title in buildSummary & NotifySessionStateChanged,
+	//    and clearing it reverts cleanly to the disk title.
+	diskTitle := rem.Title
+	if err := st.SetCustomTitle("codex", "remote-exec-1", "Custom DB Title"); err != nil {
+		t.Fatalf("SetCustomTitle: %v", err)
+	}
+	if !mgr.NotifySessionStateChanged(ctx, "codex", "remote-exec-1") {
+		t.Fatalf("expected NotifySessionStateChanged to find cached session")
+	}
+	sumCustom, ok := mgr.GetSessionSummary("codex", "remote-exec-1")
+	if !ok || sumCustom.Title != "Custom DB Title" {
+		t.Fatalf("expected custom title in summary, got ok=%v title=%q", ok, sumCustom.Title)
+	}
+
+	if err := st.SetCustomTitle("codex", "remote-exec-1", ""); err != nil {
+		t.Fatalf("SetCustomTitle(clear): %v", err)
+	}
+	mgr.NotifySessionStateChanged(ctx, "codex", "remote-exec-1")
+	sumReverted, ok := mgr.GetSessionSummary("codex", "remote-exec-1")
+	if !ok || sumReverted.Title != diskTitle {
+		t.Fatalf("expected disk title %q after clearing custom_title, got ok=%v title=%q", diskTitle, ok, sumReverted.Title)
+	}
 }
 
 func TestWatcherTmuxPaneDoesNotHijackOtherOrRemoteSessions(t *testing.T) {

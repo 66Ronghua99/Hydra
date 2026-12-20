@@ -1442,6 +1442,137 @@ func TestDispatchCanonicalPayloadTamperPolicyAndTmuxScope(t *testing.T) {
 	}
 }
 
+type renameNotifyingSessionProvider struct {
+	*mockSessionProvider
+	notified []string
+	summary  protocol.SessionSummary
+}
+
+func (r *renameNotifyingSessionProvider) NotifySessionStateChanged(_ context.Context, agentType, sessionID string) bool {
+	r.notified = append(r.notified, agentType+":"+sessionID)
+	return true
+}
+
+func (r *renameNotifyingSessionProvider) GetSessionSummary(agentType, sessionID string) (protocol.SessionSummary, bool) {
+	if r.summary.AgentType == agentType && r.summary.SessionID == sessionID {
+		return r.summary, true
+	}
+	return protocol.SessionSummary{}, false
+}
+
+func TestDispatchRenameSessionGuardPersistenceAndBroadcast(t *testing.T) {
+	ownerPub, ownerPriv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, mPriv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workDir := t.TempDir()
+	cfg := &config.Config{
+		HubURL:       "https://hub.example.com",
+		MachineID:    "m-rename",
+		MachineName:  "rename-host",
+		Mode:         config.ModeControl,
+		OwnerPubKey:  crypto.EncodePublicKey(ownerPub),
+		AllowedRoots: []string{workDir},
+		EnabledCLIs:  []string{"codex", "agy"},
+	}
+	g, err := guard.New(cfg, filepath.Join(t.TempDir(), "audit.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := agentstore.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	sp := &renameNotifyingSessionProvider{
+		mockSessionProvider: &mockSessionProvider{},
+		summary: protocol.SessionSummary{
+			MachineID: "m-rename",
+			AgentType: "codex",
+			SessionID: "s1",
+			Title:     "Sprint 13 Release",
+		},
+	}
+	tc := NewTunnelClient(cfg, mPriv, g, st, tmux.NewBridge(), files.NewService(g, config.DefaultSecretDenyGlobs()), sp)
+	ctx := context.Background()
+
+	// 1. Unsigned rename_session must be rejected with ErrInvalidSignature.
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionRenameSession, json.RawMessage(`{"agent":"codex","session_id":"s1","title":"Hacked"}`)); rpcErr == nil || rpcErr.Code != protocol.ErrInvalidSignature {
+		t.Fatalf("expected unsigned rename_session rejected with ErrInvalidSignature, got %+v", rpcErr)
+	}
+
+	// 2. Signed rename_session with valid title persists normalized title in state.db.
+	rnEnv := signEnvelope(t, ownerPriv, cfg.MachineID, "r-rn-1", protocol.ActionRenameSession, "n-rn-1", map[string]any{
+		"agent":      "codex",
+		"session_id": "s1",
+		"title":      "  Sprint\n\t13\x00  Release  ",
+	})
+	rawRN, _ := json.Marshal(rnEnv)
+	res, rpcErr := tc.dispatch(ctx, protocol.ActionRenameSession, rawRN)
+	if rpcErr != nil {
+		t.Fatalf("expected signed rename_session to succeed, got %+v", rpcErr)
+	}
+	rr, ok := res.(*protocol.RenameSessionResponse)
+	if !ok || !rr.OK || rr.Title != "Sprint 13 Release" || rr.CustomTitle != "Sprint 13 Release" {
+		t.Fatalf("unexpected rename_session response: %+v", res)
+	}
+	persisted, err := st.Get("codex", "s1")
+	if err != nil || persisted == nil || persisted.CustomTitle != "Sprint 13 Release" {
+		t.Fatalf("expected normalized custom_title persisted, got %+v err=%v", persisted, err)
+	}
+	if len(sp.notified) != 1 || sp.notified[0] != "codex:s1" {
+		t.Fatalf("expected NotifySessionStateChanged called for codex:s1, got %+v", sp.notified)
+	}
+
+	// 3. Overlong title (>200 runes) must be rejected with ErrBadRequest.
+	longTitle := strings.Repeat("a", 201)
+	rnLongEnv := signEnvelope(t, ownerPriv, cfg.MachineID, "r-rn-long", protocol.ActionRenameSession, "n-rn-long", map[string]any{
+		"agent":      "codex",
+		"session_id": "s1",
+		"title":      longTitle,
+	})
+	rawLong, _ := json.Marshal(rnLongEnv)
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionRenameSession, rawLong); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected overlong rename_session rejected with ErrBadRequest, got %+v", rpcErr)
+	}
+
+	// 4. Empty title clears custom_title cleanly.
+	rnClearEnv := signEnvelope(t, ownerPriv, cfg.MachineID, "r-rn-clear", protocol.ActionRenameSession, "n-rn-clear", map[string]any{
+		"agent":      "codex",
+		"session_id": "s1",
+		"title":      "   ",
+	})
+	rawClear, _ := json.Marshal(rnClearEnv)
+	if res, rpcErr := tc.dispatch(ctx, protocol.ActionRenameSession, rawClear); rpcErr != nil {
+		t.Fatalf("expected clearing rename_session to succeed, got %+v", rpcErr)
+	} else if clr, ok := res.(*protocol.RenameSessionResponse); !ok || !clr.OK || clr.CustomTitle != "" {
+		t.Fatalf("unexpected clear rename_session response: %+v", res)
+	}
+	persistedCleared, _ := st.Get("codex", "s1")
+	if persistedCleared == nil || persistedCleared.CustomTitle != "" {
+		t.Fatalf("expected cleared custom_title in db, got %+v", persistedCleared)
+	}
+
+	// 5. Read-only mode must reject signed rename_session with ErrMachineReadOnly.
+	if err := g.SetMode(config.ModeReadOnly); err != nil {
+		t.Fatalf("SetMode readonly: %v", err)
+	}
+	rnROEnv := signEnvelope(t, ownerPriv, cfg.MachineID, "r-rn-ro", protocol.ActionRenameSession, "n-rn-ro", map[string]any{
+		"agent":      "codex",
+		"session_id": "s1",
+		"title":      "Blocked in RO",
+	})
+	rawRO, _ := json.Marshal(rnROEnv)
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionRenameSession, rawRO); rpcErr == nil || rpcErr.Code != protocol.ErrMachineReadOnly {
+		t.Fatalf("expected readonly rename_session rejected with ErrMachineReadOnly, got %+v", rpcErr)
+	}
+}
+
 func jsonInt64(v int64) string {
 	b, _ := json.Marshal(v)
 	return string(b)

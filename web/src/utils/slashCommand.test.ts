@@ -73,8 +73,43 @@ describe("filterSlashCommands", () => {
 
   it("restricts $ trigger strictly to skills", () => {
     const res = filterSlashCommands(SAMPLE_COMMANDS, "$", "");
+    expect(res.controls).toEqual([]);
     expect(res.commands).toEqual([]);
     expect(res.skills.map((c) => c.name)).toEqual(["skill:brainstorming", "writing-plans"]);
+  });
+
+  it("groups Hydra control commands separately before CLI commands and skills and excludes them on $", () => {
+    const withControls: SlashCommand[] = [
+      { name: "rename", description: "Rename session", input_hint: "<title>", kind: "control" },
+      { name: "pin", description: "Pin session", kind: "control" },
+      ...SAMPLE_COMMANDS,
+    ];
+    const all = filterSlashCommands(withControls, "/", "");
+    expect(all.controls.map((c) => c.name)).toEqual(["rename", "pin"]);
+    expect(all.commands.map((c) => c.name)).toEqual(["compact", "plan", "review"]);
+    expect(all.flat.map((c) => c.name)).toEqual([
+      "rename",
+      "pin",
+      "compact",
+      "plan",
+      "review",
+      "skill:brainstorming",
+      "writing-plans",
+    ]);
+
+    const filtered = filterSlashCommands(withControls, "/", "re");
+    expect(filtered.controls.map((c) => c.name)).toEqual(["rename"]);
+    // Exact prefix match ("review") ranks ahead of description match ("plan" -> "before")
+    expect(filtered.commands.map((c) => c.name)).toEqual(["review", "plan"]);
+
+    const prefixFiltered = filterSlashCommands(withControls, "/", "rev");
+    expect(prefixFiltered.controls).toEqual([]);
+    expect(prefixFiltered.commands.map((c) => c.name)).toEqual(["review"]);
+
+    const dollarOnly = filterSlashCommands(withControls, "$", "");
+    expect(dollarOnly.controls).toEqual([]);
+    expect(dollarOnly.commands).toEqual([]);
+    expect(dollarOnly.skills.map((c) => c.name)).toEqual(["skill:brainstorming", "writing-plans"]);
   });
 });
 

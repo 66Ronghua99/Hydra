@@ -3,6 +3,7 @@ import {
   ActionCancelQueuedPrompt,
   ActionDismissError,
   ActionInsertQueuedPrompt,
+  ActionRenameSession,
   EventSessionQueueUpdated,
   type HydraClient,
   type ContentMessage,
@@ -12,6 +13,7 @@ import {
   type MachineInfo,
   type ParsedFileLink,
   type PromptAttachment,
+  type RenameSessionResponse,
   type RewindSessionResponse,
   type SendPromptResponse,
   type SessionConfigState,
@@ -34,11 +36,18 @@ import { SessionMessageList } from "../components/chat/SessionMessageList.js";
 import { SessionChatComposerDock } from "../components/chat/SessionChatComposerDock.js";
 import { useSessionScrollNavigation } from "../components/chat/useSessionScrollNavigation.js";
 import {
+  canSubmitComposerDraft,
   useSessionComposerDraft,
   type ExternalFileAttachmentRequest,
 } from "../components/chat/useSessionComposerDraft.js";
 import type { ConfigUpdatePatch } from "../components/ComposerControlStrip.js";
 import type { InteractionAnswerPayload } from "../components/InteractionCard.js";
+import {
+  executeControlSlashCommandAction,
+  mergeControlAndCLISlashCommands,
+  type ControlCommandExecutionContext,
+  type ParsedControlSlashCommand,
+} from "../utils/controlSlashCommands.js";
 import { useChatComposerKeyboard } from "../utils/composerKeyboard.js";
 import { toProtocolAttachments } from "../utils/imageAttachment.js";
 import { sessionCompositeKey } from "./sorting.js";
@@ -135,6 +144,8 @@ interface Props {
   onOpenFileLinkTab?: (link: ParsedFileLink) => void;
   onOpenFilesPanel?: () => void;
   onOpenDiffTab?: () => void;
+  onOpenNewSession?: (opts?: { machineId?: string; projectPath?: string; agent?: string }) => void;
+  onSessionRenamed?: (sessionKey: string, nextTitle: string, summary?: SessionSummary) => void;
   pendingExternalFile?: ExternalFileAttachmentRequest | null;
   onConsumeExternalFile?: () => void;
   onCustomSendPrompt?: (
@@ -225,6 +236,8 @@ export function SessionChatView({
   onOpenFileLinkTab,
   onOpenFilesPanel,
   onOpenDiffTab,
+  onOpenNewSession,
+  onSessionRenamed,
   pendingExternalFile,
   onConsumeExternalFile,
   onCustomSendPrompt,
@@ -261,6 +274,11 @@ export function SessionChatView({
   const abortBusy = isAbortingSession(abortState, sessionKey);
   const [submittingInteractionId, setSubmittingInteractionId] = useState<string | null>(null);
   const [err, setErr] = useState("");
+  const [ctrlNotice, setCtrlNotice] = useState("");
+  const ctrlNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [renameBusy, setRenameBusy] = useState(false);
+  const [titleOverride, setTitleOverride] = useState<{ key: string; title: string } | null>(null);
   const [fileModal, setFileModal] = useState<ParsedFileLink | { path?: string } | null>(null);
   const [showDiff, setShowDiff] = useState(false);
   const [rewindTarget, setRewindTarget] = useState<ContentMessage | null>(null);
@@ -322,9 +340,14 @@ export function SessionChatView({
     key: sessionKey,
     status: effectiveStatus,
   });
+  const effectiveTitle =
+    titleOverride && titleOverride.key === sessionKey ? titleOverride.title : session.title;
   const effectiveSession = useMemo(
-    () => (summaryStatus === session.status ? session : { ...session, status: summaryStatus }),
-    [session, summaryStatus]
+    () =>
+      summaryStatus === session.status && effectiveTitle === session.title
+        ? session
+        : { ...session, status: summaryStatus, title: effectiveTitle },
+    [effectiveTitle, session, summaryStatus]
   );
   const pendingInteractions = projection.pendingInteractions;
   const [promptQueue, setPromptQueue] = useState<PromptQueueState>(EMPTY_PROMPT_QUEUE_STATE);
@@ -358,8 +381,25 @@ export function SessionChatView({
     isNativeControl &&
     (liveConfig.prompt_capabilities ? liveConfig.prompt_capabilities.image : true);
   const supportsFileContext = isNativeControl && Boolean(session.project_path);
-  const supportsSlashCommands = isNativeControl && availableCommands.length > 0;
+  const mergedSlashCommands = useMemo(
+    () =>
+      onCustomSendPrompt
+        ? availableCommands
+        : mergeControlAndCLISlashCommands(availableCommands, locale),
+    [availableCommands, locale, onCustomSendPrompt]
+  );
+  const supportsSlashCommands = onCustomSendPrompt
+    ? isNativeControl && availableCommands.length > 0
+    : mergedSlashCommands.length > 0;
   const allowDollarSkill = session.agent_type === "codex";
+
+  const controlCommandCtxRef = useRef<ControlCommandExecutionContext<ContentMessage> | null>(null);
+
+  const executeControlSlashCommand = useCallback(async (parsed: ParsedControlSlashCommand) => {
+    const ctx = controlCommandCtxRef.current;
+    if (!ctx) return { clearInput: false };
+    return executeControlSlashCommandAction(parsed, ctx);
+  }, []);
 
   const {
     scrollContainerRef,
@@ -407,6 +447,8 @@ export function SessionChatView({
     removeAttachedFile,
     handleSelectMention,
     handleSelectSlash,
+    isControlCommandInput,
+    tryExecuteControlSlashCommand,
     syncComposerTriggers,
     triggerSlashMenu,
     triggerAtMention,
@@ -420,6 +462,7 @@ export function SessionChatView({
     allowDollarSkill,
     pendingExternalFile,
     onConsumeExternalFile,
+    onExecuteControlSlashCommand: onCustomSendPrompt ? undefined : executeControlSlashCommand,
     onError: setErr,
   });
 
@@ -612,6 +655,16 @@ export function SessionChatView({
     setRewindTarget(null);
     setRewindBusy(false);
     setRewindErr("");
+    setEditingTitle(false);
+    setRenameBusy(false);
+    setWatchBusy(false);
+    setConfigBusy(false);
+    setTakeoverBusy(false);
+    setCtrlNotice("");
+    if (ctrlNoticeTimerRef.current !== null) {
+      clearTimeout(ctrlNoticeTimerRef.current);
+      ctrlNoticeTimerRef.current = null;
+    }
     setForkBusySeq(null);
     sendingRef.current = false;
     setSending(false);
@@ -915,7 +968,37 @@ export function SessionChatView({
     }
   }, [hasLocalTmux, showTmux]);
 
-  const toggleWatch = async () => {
+  useEffect(() => {
+    return () => {
+      if (ctrlNoticeTimerRef.current !== null) {
+        clearTimeout(ctrlNoticeTimerRef.current);
+        ctrlNoticeTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const showCtrlNotice = useCallback((message: string) => {
+    setCtrlNotice(message);
+    if (ctrlNoticeTimerRef.current !== null) {
+      clearTimeout(ctrlNoticeTimerRef.current);
+    }
+    ctrlNoticeTimerRef.current = setTimeout(() => {
+      ctrlNoticeTimerRef.current = null;
+      if (!unmountedRef.current) {
+        setCtrlNotice("");
+      }
+    }, 4000);
+  }, []);
+
+  const machineReadOnly = machine?.mode === "readonly";
+  const machineOffline = Boolean(machine && !machine.online);
+
+  const toggleWatch = async (): Promise<boolean> => {
+    if (machineOffline) {
+      setErr(t("chat.view.machineOffline"));
+      return false;
+    }
+    const startedSessionKey = sessionKey;
     setWatchBusy(true);
     setErr("");
     try {
@@ -924,23 +1007,38 @@ export function SessionChatView({
         session_id: session.session_id,
         watched: !session.watched,
       });
+      if (unmountedRef.current) return false;
+      const isStillActive = activeSessionKeyRef.current === startedSessionKey;
       if (resp.error) {
-        setErr(`${resp.error.code}: ${resp.error.message}`);
-      } else {
-        onSessionChanged();
+        if (isStillActive) {
+          setErr(`${resp.error.code}: ${resp.error.message}`);
+        }
+        return false;
       }
+      onSessionChanged();
+      return isStillActive;
     } catch (e) {
-      setErr(e instanceof Error ? e.message : t("chat.view.errToggleWatch"));
+      if (!unmountedRef.current && activeSessionKeyRef.current === startedSessionKey) {
+        setErr(e instanceof Error ? e.message : t("chat.view.errToggleWatch"));
+      }
+      return false;
     } finally {
-      setWatchBusy(false);
+      if (!unmountedRef.current && activeSessionKeyRef.current === startedSessionKey) {
+        setWatchBusy(false);
+      }
     }
   };
 
-  const updateSessionConfig = async (patch: ConfigUpdatePatch) => {
+  const updateSessionConfig = async (patch: ConfigUpdatePatch): Promise<boolean> => {
+    if (machineOffline) {
+      setErr(t("chat.view.machineOffline"));
+      return false;
+    }
     if (!vault.isUnlocked()) {
       onRequestUnlock();
-      return;
+      return false;
     }
+    const startedSessionKey = sessionKey;
     setConfigBusy(true);
     setErr("");
     try {
@@ -964,16 +1062,28 @@ export function SessionChatView({
         "set_session_config",
         signed
       );
+      if (unmountedRef.current) return false;
+      const isStillActive = activeSessionKeyRef.current === startedSessionKey;
       if (resp.error) {
-        setErr(`${resp.error.code}: ${resp.error.message}`);
-      } else if (resp.payload) {
-        setLiveConfig(resp.payload);
-        onSessionChanged();
+        if (isStillActive) {
+          setErr(`${resp.error.code}: ${resp.error.message}`);
+        }
+        return false;
       }
+      if (isStillActive && resp.payload) {
+        setLiveConfig(resp.payload);
+      }
+      onSessionChanged();
+      return isStillActive;
     } catch (e) {
-      setErr(e instanceof Error ? e.message : t("chat.view.errUpdateConfig"));
+      if (!unmountedRef.current && activeSessionKeyRef.current === startedSessionKey) {
+        setErr(e instanceof Error ? e.message : t("chat.view.errUpdateConfig"));
+      }
+      return false;
     } finally {
-      setConfigBusy(false);
+      if (!unmountedRef.current && activeSessionKeyRef.current === startedSessionKey) {
+        setConfigBusy(false);
+      }
     }
   };
 
@@ -982,6 +1092,7 @@ export function SessionChatView({
       onRequestUnlock();
       return;
     }
+    const startedSessionKey = sessionKey;
     setTakeoverBusy(true);
     setErr("");
     try {
@@ -995,6 +1106,9 @@ export function SessionChatView({
         "takeover_native",
         signed
       );
+      if (unmountedRef.current || activeSessionKeyRef.current !== startedSessionKey) {
+        return;
+      }
       if (resp.error) {
         setErr(`${resp.error.code}: ${resp.error.message}`);
       } else {
@@ -1003,9 +1117,13 @@ export function SessionChatView({
         void loadLiveState();
       }
     } catch (e) {
-      setErr(e instanceof Error ? e.message : t("chat.view.errTakeover"));
+      if (!unmountedRef.current && activeSessionKeyRef.current === startedSessionKey) {
+        setErr(e instanceof Error ? e.message : t("chat.view.errTakeover"));
+      }
     } finally {
-      setTakeoverBusy(false);
+      if (!unmountedRef.current && activeSessionKeyRef.current === startedSessionKey) {
+        setTakeoverBusy(false);
+      }
     }
   };
 
@@ -1045,8 +1163,89 @@ export function SessionChatView({
     }
   };
 
-  const machineReadOnly = machine?.mode === "readonly";
-  const machineOffline = Boolean(machine && !machine.online);
+  useEffect(() => {
+    setTitleOverride(null);
+  }, [sessionKey, session.title]);
+
+  const handleRenameSession = useCallback(
+    async (rawTitle: string): Promise<boolean> => {
+      if (renameBusy) return false;
+      if (machineOffline) {
+        setErr(t("chat.view.machineOffline"));
+        return false;
+      }
+      if (!vault.isUnlocked()) {
+        onRequestUnlock();
+        return false;
+      }
+      // Allow `/rename ""` to reset to original disk title cleanly.
+      const cleanedInput = rawTitle.trim() === '""' || rawTitle.trim() === "''" ? "" : rawTitle;
+      const startedSessionKey = sessionKey;
+      setRenameBusy(true);
+      setErr("");
+      try {
+        const signed = await vault.signWriteEnvelope(session.machine_id, ActionRenameSession, {
+          agent: session.agent_type,
+          session_id: session.session_id,
+          title: cleanedInput,
+        });
+        const resp = await client.rpc<RenameSessionResponse>(
+          session.machine_id,
+          ActionRenameSession,
+          signed
+        );
+        if (unmountedRef.current) return false;
+        const isStillActive = activeSessionKeyRef.current === startedSessionKey;
+        if (resp.error) {
+          if (isStillActive) {
+            setErr(`${resp.error.code}: ${resp.error.message}`);
+          }
+          return false;
+        }
+        const nextTitle =
+          resp.payload?.summary?.title ?? resp.payload?.title ?? cleanedInput.trim();
+        onSessionRenamed?.(startedSessionKey, nextTitle, resp.payload?.summary);
+        onSessionChanged();
+        if (isStillActive) {
+          setTitleOverride(nextTitle ? { key: startedSessionKey, title: nextTitle } : null);
+          setEditingTitle(false);
+          if (resp.payload?.custom_title) {
+            showCtrlNotice(t("chat.ctrlCmd.notice.renamed", { title: resp.payload.custom_title }));
+          } else if (!cleanedInput.trim()) {
+            showCtrlNotice(t("chat.ctrlCmd.notice.renameReset"));
+          } else if (nextTitle) {
+            showCtrlNotice(t("chat.ctrlCmd.notice.renamed", { title: nextTitle }));
+          }
+        }
+        return true;
+      } catch (e) {
+        if (!unmountedRef.current && activeSessionKeyRef.current === startedSessionKey) {
+          setErr(e instanceof Error ? e.message : t("chat.ctrlCmd.err.renameFailed"));
+        }
+        return false;
+      } finally {
+        if (!unmountedRef.current && activeSessionKeyRef.current === startedSessionKey) {
+          setRenameBusy(false);
+        }
+      }
+    },
+    [
+      client,
+      machineOffline,
+      onRequestUnlock,
+      onSessionChanged,
+      onSessionRenamed,
+      renameBusy,
+      session.agent_type,
+      session.machine_id,
+      session.session_id,
+      sessionKey,
+      showCtrlNotice,
+      t,
+      vault,
+    ]
+  );
+
   const queueActionsDisabled = machineReadOnly || machineOffline;
   const queueDisabledReason = machineOffline
     ? t("chat.view.machineOffline")
@@ -1107,6 +1306,11 @@ export function SessionChatView({
     const sentFiles = attachedFilesRef.current;
     const attachments = toProtocolAttachments(sentImages, sentFiles);
     if (!trimmed && attachments.length === 0) return;
+    // Intercept unified Hydra control-plane slash commands BEFORE queue/send_prompt
+    // so control commands like `/rename ...` never leak as raw prompts to the CLI agent.
+    if (await tryExecuteControlSlashCommand(textToSend, attachments.length > 0)) {
+      return;
+    }
     if (queueActionsDisabled) return;
     if (!vault.isUnlocked()) {
       onRequestUnlock();
@@ -1431,10 +1635,10 @@ export function SessionChatView({
     }
   };
 
-  const forkFrom = async (atSeq?: number) => {
+  const forkFrom = async (atSeq?: number): Promise<boolean> => {
     if (!vault.isUnlocked()) {
       onRequestUnlock();
-      return;
+      return false;
     }
     const startedSessionKey = sessionKey;
     setForkBusySeq(atSeq ?? -1);
@@ -1454,20 +1658,22 @@ export function SessionChatView({
         signed
       );
       if (unmountedRef.current || activeSessionKeyRef.current !== startedSessionKey) {
-        return;
+        return false;
       }
       if (resp.error) {
         setErr(`${resp.error.code}: ${resp.error.message}`);
-        return;
+        return false;
       }
       onSessionChanged();
       if (resp.payload?.summary?.session_id) {
         onSelectSession(resp.payload.summary);
       }
+      return true;
     } catch (e) {
       if (!unmountedRef.current && activeSessionKeyRef.current === startedSessionKey) {
         setErr(e instanceof Error ? e.message : t("chat.view.errFork"));
       }
+      return false;
     } finally {
       if (!unmountedRef.current && activeSessionKeyRef.current === startedSessionKey) {
         setForkBusySeq(null);
@@ -1540,13 +1746,65 @@ export function SessionChatView({
     effectiveStatus === "cancelling" ||
     pendingInteractions.length > 0;
 
-  const composerCanSubmit =
-    hasSendableContent &&
-    !sending &&
-    !processingImages &&
-    !queueActionsDisabled &&
-    !composerDisabled &&
-    pendingInteractions.length === 0;
+  controlCommandCtxRef.current = {
+    session,
+    effectiveSession,
+    liveConfig,
+    messages: messagesRef.current,
+    machineReadOnly,
+    machineOffline,
+    isNativeControl,
+    isActiveTurn,
+    forkBusy: forkBusySeq !== null,
+    vaultUnlocked: vault.isUnlocked(),
+    hasOpenNewSession: Boolean(onOpenNewSession),
+    t,
+    setErr,
+    showNotice: showCtrlNotice,
+    requestUnlock: onRequestUnlock,
+    startEditTitle: () => setEditingTitle(true),
+    renameSession: handleRenameSession,
+    forkFrom: () => forkFrom(),
+    openRewind: (target) => {
+      setRewindErr("");
+      setRewindTarget(target);
+    },
+    openNewSession: (opts) => onOpenNewSession?.(opts),
+    openDiff: () => {
+      if (onOpenDiffTab) {
+        onOpenDiffTab();
+      } else {
+        setShowDiff(true);
+      }
+    },
+    togglePin: onTogglePin,
+    toggleWatch,
+    updateSessionConfig,
+    downloadMarkdown: (filename, markdown) => {
+      if (typeof document !== "undefined" && typeof URL !== "undefined") {
+        const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement("a");
+        anchor.href = url;
+        anchor.download = filename;
+        document.body.appendChild(anchor);
+        anchor.click();
+        document.body.removeChild(anchor);
+        URL.revokeObjectURL(url);
+      }
+    },
+  };
+
+  const composerCanSubmit = canSubmitComposerDraft({
+    hasSendableContent,
+    sending,
+    processingImages,
+    queueActionsDisabled,
+    isControlCommandInput,
+    machineOffline,
+    composerDisabled,
+    hasPendingInteractions: pendingInteractions.length > 0,
+  });
 
   const composerKeyboard = useChatComposerKeyboard({
     canSubmit: composerCanSubmit,
@@ -1708,6 +1966,28 @@ export function SessionChatView({
         watchBusy={watchBusy}
         forkBusySeq={forkBusySeq}
         abortBusy={abortBusy}
+        canRename={!onCustomSendPrompt && !machineReadOnly && !machineOffline}
+        renameDisabledReason={
+          machineOffline
+            ? t("chat.view.machineOffline")
+            : machineReadOnly
+              ? t("chat.header.renameReadOnlyTooltip")
+              : undefined
+        }
+        renameBusy={renameBusy}
+        editingTitle={editingTitle}
+        onStartEditTitle={
+          onCustomSendPrompt
+            ? undefined
+            : () => {
+                setErr("");
+                setEditingTitle(true);
+              }
+        }
+        onCancelEditTitle={() => setEditingTitle(false)}
+        onCommitTitle={
+          onCustomSendPrompt ? undefined : (nextTitle) => void handleRenameSession(nextTitle)
+        }
         onBack={onBack}
         onSelectSession={onSelectSession}
         onTogglePin={onTogglePin}
@@ -1797,6 +2077,7 @@ export function SessionChatView({
         sending={sending}
         rewindBusy={rewindBusy}
         err={err}
+        ctrlNotice={ctrlNotice}
         pendingRewind={pendingRewind}
         undoRestoreCheckpointId={undoRestoreCheckpointId}
         input={input}
@@ -1807,14 +2088,14 @@ export function SessionChatView({
         dragActive={dragActive}
         activeMention={activeMention}
         activeSlash={activeSlash}
-        availableCommands={availableCommands}
+        slashCommands={mergedSlashCommands}
         supportsImages={supportsImages}
         supportsFileContext={supportsFileContext}
         supportsSlashCommands={supportsSlashCommands}
         allowDollarSkill={allowDollarSkill}
         attachmentsDisabled={attachmentsDisabled}
         composerDisabled={composerDisabled}
-        hasSendableContent={hasSendableContent}
+        composerCanSubmit={composerCanSubmit}
         composerPlaceholder={composerPlaceholder}
         composerQueue={composerQueue}
         composerKeyboard={composerKeyboard}
@@ -1826,6 +2107,7 @@ export function SessionChatView({
         onAddImageFiles={(files) => void addImageFiles(files)}
         onError={setErr}
         onClearError={() => setErr("")}
+        onDismissCtrlNotice={() => setCtrlNotice("")}
         onCancelPendingRewind={() => void cancelPendingRewind()}
         onUndoWorkspaceRestore={() => void undoWorkspaceRestore()}
         onDismissUndoRestore={() => setUndoRestoreCheckpointId(null)}

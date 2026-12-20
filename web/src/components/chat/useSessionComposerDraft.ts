@@ -2,7 +2,15 @@ import type React from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FileTreeEntry, SlashCommand } from "@hydra/protocol";
 import type { FileMentionPopoverHandle } from "../FileMentionPopover.js";
-import type { SlashCommandPopoverHandle } from "../SlashCommandPopover.js";
+import type {
+  SlashCommandPopoverHandle,
+  SlashSelectMode,
+} from "../SlashCommandPopover.js";
+import {
+  isZeroArgControlCommand,
+  parseControlSlashCommand,
+  type ParsedControlSlashCommand,
+} from "../../utils/controlSlashCommands.js";
 import {
   detectActiveFileMention,
   removeMentionToken,
@@ -45,6 +53,26 @@ export function syncComposerTextareaSize(
   return { height, overflowing };
 }
 
+export function canSubmitComposerDraft(opts: {
+  hasSendableContent: boolean;
+  sending: boolean;
+  processingImages: boolean;
+  queueActionsDisabled: boolean;
+  isControlCommandInput: boolean;
+  machineOffline: boolean;
+  composerDisabled?: boolean;
+  hasPendingInteractions: boolean;
+}): boolean {
+  return (
+    opts.hasSendableContent &&
+    !opts.sending &&
+    !opts.processingImages &&
+    (!opts.queueActionsDisabled || (opts.isControlCommandInput && !opts.machineOffline)) &&
+    !opts.composerDisabled &&
+    !opts.hasPendingInteractions
+  );
+}
+
 export interface ExternalFileAttachmentRequest {
   id: number;
   path: string;
@@ -61,6 +89,9 @@ export interface UseSessionComposerDraftParams {
   allowDollarSkill: boolean;
   pendingExternalFile?: ExternalFileAttachmentRequest | null;
   onConsumeExternalFile?: () => void;
+  onExecuteControlSlashCommand?: (
+    parsed: ParsedControlSlashCommand
+  ) => Promise<{ clearInput: boolean }>;
   onError: (msg: string) => void;
 }
 
@@ -88,7 +119,9 @@ export interface UseSessionComposerDraftResult {
   removeAttachedImage: (id: string) => void;
   removeAttachedFile: (id: string) => void;
   handleSelectMention: (entry: FileTreeEntry) => void;
-  handleSelectSlash: (cmd: SlashCommand) => void;
+  handleSelectSlash: (cmd: SlashCommand, mode?: SlashSelectMode) => void;
+  isControlCommandInput: boolean;
+  tryExecuteControlSlashCommand: (textToSend: string, hasAttachments: boolean) => Promise<boolean>;
   syncComposerTriggers: (value: string, caret: number | null) => void;
   triggerSlashMenu: () => void;
   triggerAtMention: () => void;
@@ -108,6 +141,7 @@ export function useSessionComposerDraft({
   allowDollarSkill,
   pendingExternalFile,
   onConsumeExternalFile,
+  onExecuteControlSlashCommand,
   onError,
 }: UseSessionComposerDraftParams): UseSessionComposerDraftResult {
   const { t } = useTranslation();
@@ -345,8 +379,22 @@ export function useSessionComposerDraft({
   );
 
   const handleSelectSlash = useCallback(
-    (cmd: SlashCommand) => {
+    (cmd: SlashCommand, mode: SlashSelectMode = "execute") => {
       if (!activeSlash) return;
+      if (mode === "execute" && onExecuteControlSlashCommand && isZeroArgControlCommand(cmd)) {
+        const parsed = parseControlSlashCommand(`/${cmd.name}`);
+        setActiveSlash(null);
+        setActiveMention(null);
+        if (parsed) {
+          const prevInput = input;
+          void onExecuteControlSlashCommand(parsed).then(({ clearInput }) => {
+            if (clearInput && !unmountedRef.current) {
+              setInput((curr) => (curr === prevInput ? "" : curr));
+            }
+          });
+        }
+        return;
+      }
       const next = applySlashCommand(input, activeSlash, cmd);
       setInput(next.text);
       setActiveSlash(null);
@@ -359,7 +407,29 @@ export function useSessionComposerDraft({
         }
       });
     },
-    [activeSlash, input]
+    [activeSlash, input, onExecuteControlSlashCommand]
+  );
+
+  const isControlCommandInput = Boolean(
+    onExecuteControlSlashCommand && parseControlSlashCommand(input) !== null
+  );
+
+  const tryExecuteControlSlashCommand = useCallback(
+    async (textToSend: string, hasAttachments: boolean): Promise<boolean> => {
+      if (!onExecuteControlSlashCommand || hasAttachments) return false;
+      const trimmed = textToSend.trim();
+      if (!trimmed) return false;
+      const parsedControl = parseControlSlashCommand(trimmed);
+      if (!parsedControl) return false;
+      setActiveSlash(null);
+      setActiveMention(null);
+      const { clearInput } = await onExecuteControlSlashCommand(parsedControl);
+      if (clearInput && !unmountedRef.current) {
+        setInput((prev) => (prev === textToSend ? "" : prev));
+      }
+      return true;
+    },
+    [onExecuteControlSlashCommand]
   );
 
   const syncComposerTriggers = useCallback(
@@ -488,6 +558,8 @@ export function useSessionComposerDraft({
     removeAttachedFile,
     handleSelectMention,
     handleSelectSlash,
+    isControlCommandInput,
+    tryExecuteControlSlashCommand,
     syncComposerTriggers,
     triggerSlashMenu,
     triggerAtMention,

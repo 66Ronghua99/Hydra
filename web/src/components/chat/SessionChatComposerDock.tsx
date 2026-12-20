@@ -22,6 +22,7 @@ import { SessionAlertBanners } from "../SessionAlertBanners.js";
 import {
   SlashCommandPopover,
   type SlashCommandPopoverHandle,
+  type SlashSelectMode,
 } from "../SlashCommandPopover.js";
 import { Tooltip } from "../Tooltip.js";
 import { useTranslation } from "../../i18n/index.js";
@@ -73,6 +74,7 @@ export interface SessionChatComposerDockProps {
   sending: boolean;
   rewindBusy: boolean;
   err: string;
+  ctrlNotice?: string;
   pendingRewind: { beforeSeq: number; prompt: string } | null;
   undoRestoreCheckpointId: string | null;
   input: string;
@@ -83,14 +85,14 @@ export interface SessionChatComposerDockProps {
   dragActive: boolean;
   activeMention: ActiveFileMention | null;
   activeSlash: ActiveSlashTrigger | null;
-  availableCommands: SlashCommand[];
+  slashCommands: SlashCommand[];
   supportsImages: boolean;
   supportsFileContext: boolean;
   supportsSlashCommands: boolean;
   allowDollarSkill: boolean;
   attachmentsDisabled: boolean;
   composerDisabled: boolean;
-  hasSendableContent: boolean;
+  composerCanSubmit: boolean;
   composerPlaceholder?: string;
   composerQueue: ReturnType<typeof getComposerQueuePresentation>;
   composerKeyboard: ReturnType<typeof useChatComposerKeyboard>;
@@ -102,6 +104,7 @@ export interface SessionChatComposerDockProps {
   onAddImageFiles: (files: FileList | File[]) => void;
   onError: (msg: string) => void;
   onClearError: () => void;
+  onDismissCtrlNotice?: () => void;
   onCancelPendingRewind: () => void;
   onUndoWorkspaceRestore: () => void;
   onDismissUndoRestore: () => void;
@@ -115,7 +118,7 @@ export interface SessionChatComposerDockProps {
   onTakeoverNative: () => void;
   onRemoveImage: (id: string) => void;
   onRemoveFile: (id: string) => void;
-  onSelectSlash: (cmd: SlashCommand) => void;
+  onSelectSlash: (cmd: SlashCommand, mode?: SlashSelectMode) => void;
   onCloseSlash: () => void;
   onSelectMention: (entry: FileTreeEntry) => void;
   onCloseMention: () => void;
@@ -158,6 +161,7 @@ export function SessionChatComposerDock({
   sending,
   rewindBusy,
   err,
+  ctrlNotice,
   pendingRewind,
   undoRestoreCheckpointId,
   input,
@@ -168,14 +172,14 @@ export function SessionChatComposerDock({
   dragActive,
   activeMention,
   activeSlash,
-  availableCommands,
+  slashCommands,
   supportsImages,
   supportsFileContext,
   supportsSlashCommands,
   allowDollarSkill,
   attachmentsDisabled,
   composerDisabled,
-  hasSendableContent,
+  composerCanSubmit,
   composerPlaceholder,
   composerQueue,
   composerKeyboard,
@@ -187,6 +191,7 @@ export function SessionChatComposerDock({
   onAddImageFiles,
   onError,
   onClearError,
+  onDismissCtrlNotice,
   onCancelPendingRewind,
   onUndoWorkspaceRestore,
   onDismissUndoRestore,
@@ -355,6 +360,23 @@ export function SessionChatComposerDock({
           onCancel={onCancelQueuedPrompt}
         />
 
+        {ctrlNotice && (
+          <div
+            role="status"
+            data-testid="session-control-notice"
+            className="rounded-lg border border-accent-line bg-accent-subtle px-3 py-1.5 text-xs text-accent-text flex items-center justify-between gap-2"
+          >
+            <span className="truncate">{ctrlNotice}</span>
+            <button
+              type="button"
+              onClick={onDismissCtrlNotice}
+              className="text-[11px] opacity-80 hover:opacity-100 shrink-0"
+            >
+              {t("common.dismiss")}
+            </button>
+          </div>
+        )}
+
         {/* Direct Permission / Model / Effort / Mode strip (Desktop & Mobile unified) */}
         <ComposerControlStrip
           controlMode={controlMode}
@@ -392,7 +414,7 @@ export function SessionChatComposerDock({
           {activeSlash && supportsSlashCommands && (
             <SlashCommandPopover
               ref={slashPopoverRef}
-              commands={availableCommands}
+              commands={slashCommands}
               trigger={activeSlash.trigger}
               query={activeSlash.query}
               onSelect={onSelectSlash}
@@ -413,13 +435,13 @@ export function SessionChatComposerDock({
           )}
           <Tooltip
             content={
-              !isNativeControl
-                ? t("chat.view.slashRequiresNative")
-                : availableCommands.length === 0
-                  ? t("chat.view.noSlashReported")
-                  : allowDollarSkill
-                    ? t("chat.view.slashAndDollarTitle")
-                    : t("chat.view.slashTitle")
+              !supportsSlashCommands
+                ? !isNativeControl
+                  ? t("chat.view.slashRequiresNative")
+                  : t("chat.view.noSlashReported")
+                : allowDollarSkill && isNativeControl
+                  ? t("chat.view.slashAndDollarTitle")
+                  : t("chat.view.slashTitle")
             }
             side="top"
           >
@@ -545,14 +567,7 @@ export function SessionChatComposerDock({
             <button
               type="button"
               data-testid="composer-submit-button"
-              disabled={
-                sending ||
-                processingImages ||
-                !hasSendableContent ||
-                queueActionsDisabled ||
-                composerDisabled ||
-                pendingInteractions.length > 0
-              }
+              disabled={!composerCanSubmit}
               onClick={onSubmit}
               aria-label={composerQueue.submitLabel}
               className={`h-11 shrink-0 inline-flex items-center justify-center gap-1 rounded-xl font-medium transition ${

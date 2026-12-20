@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   COMPOSER_TEXTAREA_MAX_HEIGHT,
+  canSubmitComposerDraft,
   syncComposerTextareaSize,
   useSessionComposerDraft,
   type UseSessionComposerDraftParams,
@@ -127,6 +128,7 @@ function makeImageDraft(id: string, sizeBytes = 1024): imageAttachment.ComposerI
 
 afterEach(() => {
   unmountHarness();
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
@@ -282,5 +284,125 @@ describe("useSessionComposerDraft", () => {
     state = renderHook(params);
     expect(state.attachedFiles).toHaveLength(imageAttachment.MAX_PROMPT_FILES);
     expect(onError).toHaveBeenCalled();
+  });
+
+  it("executes zero-arg control slash commands on execute mode and inserts on complete mode", async () => {
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      cb(0);
+      return 0;
+    });
+    const onExecuteControlSlashCommand = vi.fn().mockResolvedValue({ clearInput: true });
+    const params = makeParams({ onExecuteControlSlashCommand });
+    let state = renderHook(params);
+
+    state.setInput("/pi");
+    state.syncComposerTriggers("/pi", 3);
+    state = renderHook(params);
+    expect(state.activeSlash).not.toBeNull();
+
+    const pinCmd = { name: "pin", description: "Pin session", kind: "control" as const };
+    state.handleSelectSlash(pinCmd, "execute");
+    await Promise.resolve();
+    state = renderHook(params);
+
+    expect(onExecuteControlSlashCommand).toHaveBeenCalledTimes(1);
+    expect(onExecuteControlSlashCommand).toHaveBeenCalledWith(
+      expect.objectContaining({ name: "pin", args: "" })
+    );
+    expect(state.input).toBe("");
+    expect(state.activeSlash).toBeNull();
+
+    // Complete mode inserts the command instead of executing it immediately.
+    onExecuteControlSlashCommand.mockClear();
+    state.setInput("/pi");
+    state.syncComposerTriggers("/pi", 3);
+    state = renderHook(params);
+    state.handleSelectSlash(pinCmd, "complete");
+    state = renderHook(params);
+
+    expect(onExecuteControlSlashCommand).not.toHaveBeenCalled();
+    expect(state.input).toBe("/pin ");
+  });
+
+  it("intercepts control slash commands on submit only when enabled and without attachments", async () => {
+    const onExecuteControlSlashCommand = vi.fn().mockResolvedValue({ clearInput: true });
+    const params = makeParams({ onExecuteControlSlashCommand });
+    let state = renderHook(params);
+
+    state.setInput("/rename New Session Title");
+    state.syncComposerTriggers("/rename", 7);
+    state = renderHook(params);
+    expect(state.isControlCommandInput).toBe(true);
+
+    // With attachments, control slash interception is skipped.
+    expect(await state.tryExecuteControlSlashCommand("/rename New Session Title", true)).toBe(
+      false
+    );
+    expect(onExecuteControlSlashCommand).not.toHaveBeenCalled();
+
+    // Without attachments, control slash command is intercepted and input cleared.
+    expect(await state.tryExecuteControlSlashCommand("/rename New Session Title", false)).toBe(
+      true
+    );
+    state = renderHook(params);
+    expect(onExecuteControlSlashCommand).toHaveBeenCalledWith(
+      expect.objectContaining({ name: "rename", args: "New Session Title" })
+    );
+    expect(state.input).toBe("");
+    expect(state.activeSlash).toBeNull();
+
+    // Non-control slash command is not intercepted.
+    onExecuteControlSlashCommand.mockClear();
+    expect(await state.tryExecuteControlSlashCommand("/compact", false)).toBe(false);
+    expect(onExecuteControlSlashCommand).not.toHaveBeenCalled();
+
+    // Without onExecuteControlSlashCommand (e.g. custom send mode), interception is disabled.
+    const customParams = makeParams({ onExecuteControlSlashCommand: undefined });
+    state = renderHook(customParams);
+    state.setInput("/rename Ignored");
+    state = renderHook(customParams);
+    expect(state.isControlCommandInput).toBe(false);
+    expect(await state.tryExecuteControlSlashCommand("/rename Ignored", false)).toBe(false);
+  });
+
+  it("allows submitting control commands in readonly mode while still blocking when offline", () => {
+    expect(
+      canSubmitComposerDraft({
+        hasSendableContent: true,
+        sending: false,
+        processingImages: false,
+        queueActionsDisabled: true,
+        isControlCommandInput: true,
+        machineOffline: false,
+        composerDisabled: false,
+        hasPendingInteractions: false,
+      })
+    ).toBe(true);
+
+    expect(
+      canSubmitComposerDraft({
+        hasSendableContent: true,
+        sending: false,
+        processingImages: false,
+        queueActionsDisabled: true,
+        isControlCommandInput: false,
+        machineOffline: false,
+        composerDisabled: false,
+        hasPendingInteractions: false,
+      })
+    ).toBe(false);
+
+    expect(
+      canSubmitComposerDraft({
+        hasSendableContent: true,
+        sending: false,
+        processingImages: false,
+        queueActionsDisabled: true,
+        isControlCommandInput: true,
+        machineOffline: true,
+        composerDisabled: false,
+        hasPendingInteractions: false,
+      })
+    ).toBe(false);
   });
 });

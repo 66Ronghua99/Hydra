@@ -282,6 +282,113 @@ describe("SessionChatHeader", () => {
     expect(visibleHtml).toContain('aria-label="Pin session"');
     expect(visibleHtml).toContain("h-11 md:h-9");
   });
+
+  it("supports inline rename button, read-only disabled state, and Enter/Escape inline editing", () => {
+    const onStartEditTitle = vi.fn();
+    const onCancelEditTitle = vi.fn();
+    const onCommitTitle = vi.fn();
+
+    const roHtml = renderToStaticMarkup(
+      <SessionChatHeader
+        {...makeProps({
+          embeddedInTab: true,
+          canRename: false,
+          renameDisabledReason: "Cannot rename session in Read-Only mode",
+          onStartEditTitle,
+          onCancelEditTitle,
+          onCommitTitle,
+        })}
+      />
+    );
+    expect(roHtml).toContain('data-testid="session-rename-button"');
+    expect(roHtml).toContain('data-tooltip="Cannot rename session in Read-Only mode"');
+    expect(roHtml).toMatch(/data-testid="session-rename-button"[^>]*disabled=""/);
+
+    resetHarness();
+    let tree = renderWithHooks(
+      makeProps({
+        embeddedInTab: true,
+        canRename: true,
+        editingTitle: true,
+        onStartEditTitle,
+        onCancelEditTitle,
+        onCommitTitle,
+      })
+    );
+    const input = findElements(tree, (el) => el.props["data-testid"] === "session-rename-input")[0];
+    expect(input).toBeDefined();
+
+    // Update draft and submit form -> invokes onCommitTitle with new draft
+    (input.props.onChange as (e: { target: { value: string } }) => void)({
+      target: { value: "Renamed Header Title" },
+    });
+    tree = renderWithHooks(
+      makeProps({
+        embeddedInTab: true,
+        canRename: true,
+        editingTitle: true,
+        onStartEditTitle,
+        onCancelEditTitle,
+        onCommitTitle,
+      })
+    );
+    const form = findElements(tree, (el) => el.type === "form")[0];
+    (form.props.onSubmit as (e: { preventDefault: () => void }) => void)({
+      preventDefault: vi.fn(),
+    });
+    expect(onCommitTitle).toHaveBeenCalledWith("Renamed Header Title");
+
+    // Pressing Escape inside rename input cancels editing
+    const inputAfter = findElements(
+      tree,
+      (el) => el.props["data-testid"] === "session-rename-input"
+    )[0];
+    (inputAfter.props.onKeyDown as (e: { key: string; preventDefault: () => void }) => void)({
+      key: "Escape",
+      preventDefault: vi.fn(),
+    });
+    expect(onCancelEditTitle).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves in-progress inline rename draft when background session.updated changes displayTitle", () => {
+    const baseSession = makeSession({ title: "Initial Title" });
+    const baseProps = makeProps({
+      session: baseSession,
+      effectiveSession: baseSession,
+      editingTitle: true,
+      onStartEditTitle: vi.fn(),
+      onCommitTitle: vi.fn(),
+      onCancelEditTitle: vi.fn(),
+    });
+
+    // Enter edit mode -> draft initializes to "Initial Title"
+    renderWithHooks(baseProps);
+    let tree = renderWithHooks(baseProps);
+    const input1 = findElements(
+      tree,
+      (el) => el.props["data-testid"] === "session-rename-input"
+    )[0];
+    expect(input1.props.value).toBe("Initial Title");
+
+    // User types a new draft
+    (input1.props.onChange as (e: { target: { value: string } }) => void)({
+      target: { value: "My In-Progress Draft" },
+    });
+
+    // Background session.updated changes session.title while editingTitle stays true
+    const updatedSession = makeSession({ title: "CLI Auto-Generated Title" });
+    tree = renderWithHooks({
+      ...baseProps,
+      session: updatedSession,
+      effectiveSession: updatedSession,
+      editingTitle: true,
+    });
+    const input2 = findElements(
+      tree,
+      (el) => el.props["data-testid"] === "session-rename-input"
+    )[0];
+    expect(input2.props.value).toBe("My In-Progress Draft");
+  });
 });
 
 describe("computeMobileMenuPosition", () => {

@@ -621,3 +621,74 @@ func TestDismissErrorMonotonicityAndPersistence(t *testing.T) {
 		t.Fatalf("DismissedErrorAt did not persist across reopen: %+v err=%v", got2, err)
 	}
 }
+
+func TestSetCustomTitleAndLegacyDBMigration(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy-state.db")
+
+	// 1. Seed a legacy session_state table WITHOUT custom_title column to verify idempotent ALTER TABLE migration.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open legacy: %v", err)
+	}
+	_, err = rawDB.Exec(`
+CREATE TABLE session_state (
+	agent_type TEXT NOT NULL,
+	session_id TEXT NOT NULL,
+	last_content_seq INTEGER NOT NULL DEFAULT 0,
+	last_content_hash TEXT NOT NULL DEFAULT '',
+	last_user_seq INTEGER NOT NULL DEFAULT 0,
+	last_read_seq INTEGER NOT NULL DEFAULT 0,
+	watched INTEGER NOT NULL DEFAULT 0,
+	pinned INTEGER NOT NULL DEFAULT 0,
+	last_origin TEXT NOT NULL DEFAULT 'local',
+	updated_at INTEGER NOT NULL,
+	PRIMARY KEY (agent_type, session_id)
+);
+INSERT INTO session_state (agent_type, session_id, last_content_seq, last_read_seq, watched, pinned, updated_at)
+VALUES ('agy', 'legacy-sess', 7, 5, 1, 1, 1700000000);
+`)
+	if err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed legacy table: %v", err)
+	}
+	_ = rawDB.Close()
+
+	// 2. Open with StateStore: must migrate custom_title cleanly and preserve all existing row data.
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open migrated db: %v", err)
+	}
+	defer st.Close()
+
+	got, err := st.Get("agy", "legacy-sess")
+	if err != nil || got == nil {
+		t.Fatalf("Get legacy row after migration: got=%+v err=%v", got, err)
+	}
+	if got.LastContentSeq != 7 || got.LastReadSeq != 5 || !got.Watched || !got.Pinned || got.CustomTitle != "" {
+		t.Fatalf("migration corrupted existing columns: %+v", got)
+	}
+
+	// 3. SetCustomTitle updates custom_title without clobbering pinned, watched, or cursors.
+	if err := st.SetCustomTitle("agy", "legacy-sess", "Auth Refactor Sprint"); err != nil {
+		t.Fatalf("SetCustomTitle(set): %v", err)
+	}
+	got, err = st.Get("agy", "legacy-sess")
+	if err != nil || got == nil {
+		t.Fatalf("Get after SetCustomTitle: %v", err)
+	}
+	if got.CustomTitle != "Auth Refactor Sprint" || !got.Pinned || !got.Watched || got.LastReadSeq != 5 || got.LastContentSeq != 7 {
+		t.Fatalf("SetCustomTitle clobbered fields: %+v", got)
+	}
+
+	// 4. Upsert on a brand-new row + clear back to empty string.
+	if err := st.SetCustomTitle("codex", "brand-new", "Initial Title"); err != nil {
+		t.Fatalf("SetCustomTitle(upsert): %v", err)
+	}
+	if err := st.SetCustomTitle("codex", "brand-new", ""); err != nil {
+		t.Fatalf("SetCustomTitle(clear): %v", err)
+	}
+	cleared, err := st.Get("codex", "brand-new")
+	if err != nil || cleared == nil || cleared.CustomTitle != "" {
+		t.Fatalf("expected cleared custom_title, got %+v err=%v", cleared, err)
+	}
+}

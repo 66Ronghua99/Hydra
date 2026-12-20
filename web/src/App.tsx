@@ -906,6 +906,14 @@ export function App() {
                 onRequestUnlock={() => setShowUnlock(true)}
                 onSessionChanged={handleSessionChanged}
                 onSessionRebound={handleSessionRebound}
+                onOpenNewSession={(opts) => setNewSessionDefaults(opts ?? {})}
+                onSessionRenamed={(_key, nextTitle, summary) => {
+                  setFallbackActiveSession((prev) => {
+                    if (summary) return summary;
+                    if (!prev) return prev;
+                    return nextTitle ? { ...prev, title: nextTitle } : prev;
+                  });
+                }}
                 syncGeneration={syncGeneration}
               />
             </div>

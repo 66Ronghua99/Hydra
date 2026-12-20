@@ -335,7 +335,9 @@ func (m *Manager) buildSummary(cs cachedSession, st *store.SessionState) protoco
 		runningSince = cs.rec.UpdatedAt
 	}
 	title := cs.rec.Title
-	if st != nil && strings.TrimSpace(st.SeededTitle) != "" {
+	if st != nil && strings.TrimSpace(st.CustomTitle) != "" {
+		title = strings.TrimSpace(st.CustomTitle)
+	} else if st != nil && strings.TrimSpace(st.SeededTitle) != "" {
 		if strings.TrimSpace(title) == "" || strings.HasPrefix(strings.TrimSpace(title), rebindContextStartTag) || strings.HasPrefix(strings.TrimSpace(st.SeededTitle), "Fork: ") {
 			title = strings.TrimSpace(st.SeededTitle)
 		}
@@ -377,6 +379,20 @@ func (m *Manager) buildSummary(cs cachedSession, st *store.SessionState) protoco
 		LastErrorAt:             lastErrorAt,
 		Preview:                 adapters.TruncatePreview(cs.rec.LatestAssistantMarkdown, 160),
 	}
+}
+
+// GetSessionSummary returns the current SessionSummary for a cached session if present.
+func (m *Manager) GetSessionSummary(agentType, sessionID string) (protocol.SessionSummary, bool) {
+	key := m.runs.Key(agentType, sessionID)
+	cs, ok := m.getCachedSession(key)
+	if !ok {
+		return protocol.SessionSummary{}, false
+	}
+	var st *store.SessionState
+	if m.state != nil {
+		st, _ = m.state.Get(agentType, sessionID)
+	}
+	return m.buildSummary(cs, st), true
 }
 
 // NotifySessionStateChanged synchronizes the in-memory session cache after an RPC

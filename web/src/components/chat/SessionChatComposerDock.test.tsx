@@ -80,6 +80,7 @@ function makeProps(
     sending: false,
     rewindBusy: false,
     err: "",
+    ctrlNotice: "",
     pendingRewind: null,
     undoRestoreCheckpointId: null,
     input: "",
@@ -90,14 +91,14 @@ function makeProps(
     dragActive: false,
     activeMention: null,
     activeSlash: null,
-    availableCommands: [],
+    slashCommands: [],
     supportsImages: true,
     supportsFileContext: true,
     supportsSlashCommands: false,
     allowDollarSkill: false,
     attachmentsDisabled: false,
     composerDisabled: false,
-    hasSendableContent: false,
+    composerCanSubmit: false,
     composerQueue: getComposerQueuePresentation({
       isActiveTurn,
       hasPendingInteractions: false,
@@ -122,6 +123,7 @@ function makeProps(
     onAddImageFiles: vi.fn(),
     onError: vi.fn(),
     onClearError: vi.fn(),
+    onDismissCtrlNotice: vi.fn(),
     onCancelPendingRewind: vi.fn(),
     onUndoWorkspaceRestore: vi.fn(),
     onDismissUndoRestore: vi.fn(),
@@ -249,7 +251,7 @@ describe("SessionChatComposerDock", () => {
       makeProps({
         isActiveTurn: true,
         input: "queued prompt",
-        hasSendableContent: true,
+        composerCanSubmit: true,
         onSubmit,
       })
     ) as React.ReactElement;
@@ -268,11 +270,55 @@ describe("SessionChatComposerDock", () => {
         {...makeProps({
           isActiveTurn: true,
           input: "queued prompt",
-          hasSendableContent: true,
+          composerCanSubmit: true,
         })}
       />
     );
     expect(html).toContain('data-testid="composer-submit-button"');
     expect(html).toContain("Queue");
+  });
+
+  it("renders session-control-notice banner and dismisses it, and respects composerCanSubmit in readonly mode", () => {
+    const onDismissCtrlNotice = vi.fn();
+    const props = makeProps({
+      ctrlNotice: "Session renamed to Auth Refactor",
+      onDismissCtrlNotice,
+      queueActionsDisabled: true,
+      composerCanSubmit: true,
+    });
+
+    const html = renderToStaticMarkup(<SessionChatComposerDock {...props} />);
+    expect(html).toContain('data-testid="session-control-notice"');
+    expect(html).toContain('role="status"');
+    expect(html).toContain("Session renamed to Auth Refactor");
+
+    const tree = SessionChatComposerDock(props) as React.ReactElement;
+    const noticeDiv = findElements(
+      tree,
+      (el) => el.props["data-testid"] === "session-control-notice"
+    )[0];
+    expect(noticeDiv).toBeDefined();
+    const dismissBtn = findElements(noticeDiv, (el) => el.type === "button")[0];
+    (dismissBtn.props.onClick as () => void)();
+    expect(onDismissCtrlNotice).toHaveBeenCalledTimes(1);
+
+    // Submit button is driven by composerCanSubmit even when queueActionsDisabled is true.
+    const submitBtn = findElements(
+      tree,
+      (el) => el.type === "button" && el.props["data-testid"] === "composer-submit-button"
+    )[0];
+    expect(submitBtn.props.disabled).toBe(false);
+
+    const disabledTree = SessionChatComposerDock(
+      makeProps({
+        queueActionsDisabled: true,
+        composerCanSubmit: false,
+      })
+    ) as React.ReactElement;
+    const disabledSubmitBtn = findElements(
+      disabledTree,
+      (el) => el.type === "button" && el.props["data-testid"] === "composer-submit-button"
+    )[0];
+    expect(disabledSubmitBtn.props.disabled).toBe(true);
   });
 });
