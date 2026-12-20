@@ -1,9 +1,19 @@
+const ENCODED_TRAVERSAL_RE = /%(?:2e|2f|5c)/i;
+
 /**
  * Pure allowlist matching web/public/sw.js (SEC-PR3-1).
- * NEVER caches /api/*, /ws/*, /healthz, HTML navigation, or sensitive payloads.
+ * NEVER caches /api/*, /ws/*, /healthz, HTML navigation, query-bearing requests,
+ * traversal/encoded paths, no-cache resources, or sensitive payloads.
  */
-export function isCacheableStaticAssetPath(pathname: string): boolean {
-  if (!pathname) return false;
+export function isCacheableStaticAssetPath(pathname: string, search = ""): boolean {
+  if (!pathname || search) return false;
+  if (
+    pathname.includes("..") ||
+    pathname.includes("\\") ||
+    ENCODED_TRAVERSAL_RE.test(pathname)
+  ) {
+    return false;
+  }
   if (
     pathname === "/api" ||
     pathname.startsWith("/api/") ||
@@ -14,11 +24,7 @@ export function isCacheableStaticAssetPath(pathname: string): boolean {
   ) {
     return false;
   }
-  return (
-    pathname.startsWith("/assets/") ||
-    pathname.startsWith("/icons/") ||
-    pathname === "/manifest.webmanifest"
-  );
+  return pathname.startsWith("/assets/") || pathname.startsWith("/icons/");
 }
 
 /**

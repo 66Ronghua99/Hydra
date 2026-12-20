@@ -2,6 +2,7 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { EnrollMachineModal } from "./EnrollMachineModal.js";
+import { buildRootlessSharedEnrollGuide } from "../utils/tailscaleEnroll.js";
 
 describe("EnrollMachineModal", () => {
   it("renders accessible dialog with fingerprint, enrollment command, and action buttons", () => {
@@ -48,12 +49,17 @@ describe("EnrollMachineModal", () => {
     // Extract wizard and manual command blocks and verify NEITHER contains plaintext token or 127.0.0.1 SOCKS5.
     const wizardMatch = html.match(/data-testid="enroll-rootless-wizard-cmd"[^>]*>([^<]+)</);
     const manualMatch = html.match(/data-testid="enroll-rootless-manual-cmd"[^>]*>([^<]+)</);
-    expect(wizardMatch?.[1]).toContain("hydra setup --role worker --rootless --hub https://hydra-mac.tail1234.ts.net");
-    expect(manualMatch?.[1]).toContain("--hub-transport tailscale_uds");
-    expect(manualMatch?.[1]).toContain("--token-file -");
-    expect(wizardMatch?.[1]).not.toContain(secretToken);
-    expect(manualMatch?.[1]).not.toContain(secretToken);
-    expect(manualMatch?.[1]).not.toContain("--token ");
+    const decodeHtml = (s: string) => s.replace(/&#x27;/g, "'").replace(/&quot;/g, '"').replace(/&amp;/g, "&");
+    const wizardText = decodeHtml(wizardMatch?.[1] ?? "");
+    const manualText = decodeHtml(manualMatch?.[1] ?? "");
+    expect(wizardText).toContain("hydra setup --role worker --rootless --hub 'https://hydra-mac.tail1234.ts.net'");
+    expect(manualText).toContain("--hub 'https://hydra-mac.tail1234.ts.net'");
+    expect(manualText).toContain("--owner-pubkey 'ed25519:abcd1234'");
+    expect(manualText).toContain("--hub-transport tailscale_uds");
+    expect(manualText).toContain("--token-file -");
+    expect(wizardText).not.toContain(secretToken);
+    expect(manualText).not.toContain(secretToken);
+    expect(manualText).not.toContain("--token ");
     expect(html).not.toContain("--socks5-server=127.0.0.1");
 
     // Token is displayed only in the dedicated copy card.
@@ -76,5 +82,24 @@ describe("EnrollMachineModal", () => {
       src: ["tag:hydra-worker"],
       dst: ["hydra-mac.tail1234.ts.net:443"],
     });
+  });
+
+  it("POSIX single-quotes malicious fingerprint metacharacters and IPv6 origins safely", () => {
+    const guide = buildRootlessSharedEnrollGuide({
+      hubOrigin: "http://[::1]:8080",
+      fallbackCommand: "",
+      fingerprint: "ed25519:abc; $(id) `whoami` 'quote'\n",
+      token: "tok_secret",
+    });
+
+    // IPv6 origin is single-quoted so zsh does not treat [::1] as a glob.
+    expect(guide.wizardCommand).toBe("hydra setup --role worker --rootless --hub 'http://[::1]:8080'");
+    // Malicious metacharacters and single quotes in fingerprint are safely escaped inside POSIX single quotes; newlines stripped.
+    expect(guide.manualCommand).toContain("--hub 'http://[::1]:8080'");
+    expect(guide.manualCommand).toContain(
+      "--owner-pubkey 'ed25519:abc; $(id) `whoami` '\\''quote'\\'''"
+    );
+    expect(guide.manualCommand).not.toContain("\n");
+    expect(guide.manualCommand).not.toContain("tok_secret");
   });
 });

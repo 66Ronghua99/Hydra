@@ -13,6 +13,16 @@ export interface RootlessEnrollGuide {
 }
 
 /**
+ * POSIX single-quotes a shell argument (escaping embedded single quotes as '\'' and
+ * stripping ASCII control characters) so metacharacters like ; $() ` and IPv6 brackets
+ * [::1] can never cause shell injection or zsh globbing failures.
+ */
+export function shellSingleQuote(value: string): string {
+  const clean = value.replace(/[\x00-\x1f\x7f]/g, "");
+  return `'${clean.replace(/'/g, "'\\''")}'`;
+}
+
+/**
  * Extracts `--hub <url>` from a standard enroll command when window.location is unavailable.
  */
 export function extractHubOriginFromEnrollCommand(command: string): string | null {
@@ -79,12 +89,14 @@ export function buildRootlessSharedEnrollGuide(opts: {
       ? 443
       : 80;
 
-  const cleanFP = opts.fingerprint.trim();
+  const cleanFP = opts.fingerprint.replace(/[\x00-\x1f\x7f]/g, "").trim();
   const token = (opts.token ?? "").trim() || extractTokenFromEnrollCommand(opts.fallbackCommand);
 
-  const wizardCommand = `hydra setup --role worker --rootless --hub ${resolvedOrigin}`;
+  const quotedOrigin = shellSingleQuote(resolvedOrigin);
+  const quotedFP = shellSingleQuote(cleanFP);
+  const wizardCommand = `hydra setup --role worker --rootless --hub ${quotedOrigin}`;
   const manualCommand =
-    `agent-server enroll --hub ${resolvedOrigin} --owner-pubkey ${cleanFP} ` +
+    `agent-server enroll --hub ${quotedOrigin} --owner-pubkey ${quotedFP} ` +
     `--hub-transport tailscale_uds --tailscale-socket "$HOME/.hydra/ts/tailscaled.sock" --token-file -`;
   const aclJson = buildSharedWorkerAclJson(hubHost, hubPort, DEFAULT_SHARED_WORKER_TAG);
 

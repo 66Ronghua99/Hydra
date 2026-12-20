@@ -97,7 +97,7 @@ describe("qrcode & hub origin normalization (SEC-PR3-2)", () => {
 });
 
 describe("PWA Service Worker zero-business-caching policy (SEC-PR3-1)", () => {
-  it("never allows caching /api/*, /ws/*, /healthz, /sw.js, or HTML navigation paths", () => {
+  it("never allows caching /api/*, /ws/*, /healthz, /sw.js, traversal/encoded paths, query strings, or HTML navigation", () => {
     for (const forbidden of [
       "/",
       "/index.html",
@@ -112,28 +112,42 @@ describe("PWA Service Worker zero-business-caching policy (SEC-PR3-1)", () => {
       "/healthz",
       "/sw.js",
       "/theme-init.js",
+      "/manifest.webmanifest",
+      "/assets/../api/machines",
+      "/assets/%2e%2e/api/machines",
+      "/assets/%2E%2E/api/machines",
+      "/assets/%2f/secret",
+      "/icons/%5c../api/machines",
+      "/icons/foo\\bar.png",
     ]) {
       expect(isCacheableStaticAssetPath(forbidden), forbidden).toBe(false);
     }
+
+    // Query-bearing asset requests must never be cached.
+    expect(isCacheableStaticAssetPath("/assets/index-abc123.js", "?v=1")).toBe(false);
+    expect(isCacheableStaticAssetPath("/icons/icon-192.png", "?token=secret")).toBe(false);
 
     for (const allowed of [
       "/assets/index-abc123.js",
       "/assets/index-abc123.css",
       "/icons/icon-192.png",
       "/icons/icon-512.png",
-      "/manifest.webmanifest",
     ]) {
       expect(isCacheableStaticAssetPath(allowed), allowed).toBe(true);
     }
   });
 
-  it("verifies web/public/sw.js enforces denylist for /api/, /ws/, navigation, and no-store", () => {
+  it("verifies web/public/sw.js enforces denylist for /api/, /ws/, query strings, encoded traversal, navigation, and no-cache/no-store", () => {
     const swPath = path.resolve(__dirname, "../../public/sw.js");
     const src = fs.readFileSync(swPath, "utf8");
     expect(src).toContain('pathname.startsWith("/api/")');
     expect(src).toContain('pathname.startsWith("/ws/")');
     expect(src).toContain('req.mode === "navigate"');
+    expect(src).toContain("url.search");
+    expect(src).toContain("ENCODED_TRAVERSAL_RE");
+    expect(src).toContain('pathname.includes("..")');
     expect(src).toContain('cacheControl.includes("no-store")');
+    expect(src).toContain('cacheControl.includes("no-cache")');
     expect(src).toContain('contentType.includes("application/json")');
     expect(src).toContain('contentType.includes("text/html")');
   });
