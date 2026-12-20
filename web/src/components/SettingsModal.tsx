@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { ArrowUpCircle, KeyRound, Palette, Server, Settings, X } from "lucide-react";
+import { ArrowUpCircle, KeyRound, Palette, Server, Settings, Smartphone, X } from "lucide-react";
 import type {
   HydraClient,
   FleetUpdateSnapshot,
@@ -13,11 +13,17 @@ import type {
 } from "@hydra/protocol";
 import { AppearanceSection } from "./AppearanceSection.js";
 import { MachineSkillsSection } from "./MachineSkillsSection.js";
+import { MobileTailscaleSection } from "./MobileTailscaleSection.js";
 import { SystemUpdatesSection, type UpdateTab } from "./SystemUpdatesSection.js";
 import { AccountsSettingsSection } from "./accounts/AccountsSettingsSection.js";
 import { useTranslation } from "../i18n/index.js";
 
-export type SettingsSection = "appearance" | "machine_skills" | "accounts" | "system_updates";
+export type SettingsSection =
+  | "appearance"
+  | "mobile_tailscale"
+  | "machine_skills"
+  | "accounts"
+  | "system_updates";
 
 export interface SettingsModalProps {
   client: HydraClient;
@@ -43,6 +49,7 @@ export interface SettingsModalProps {
   initialHubNetworkConfig?: NetworkAccelConfigView | null;
   initialMachineNetworkConfigs?: Record<string, NetworkAccelConfigView>;
   initialAccountsData?: ListCLIAccountsResponse | null;
+  mobileHubOriginOverride?: string;
 }
 
 export function SettingsModal({
@@ -69,6 +76,7 @@ export function SettingsModal({
   initialHubNetworkConfig = null,
   initialMachineNetworkConfigs,
   initialAccountsData = null,
+  mobileHubOriginOverride,
 }: SettingsModalProps) {
   const { t } = useTranslation();
   const [section, setSection] = useState<SettingsSection>(initialSection);
@@ -99,6 +107,12 @@ export function SettingsModal({
       hasDot: false,
     },
     {
+      id: "mobile_tailscale",
+      label: t("settings.nav.mobileTailscale"),
+      icon: <Smartphone className="h-3.5 w-3.5 shrink-0" />,
+      hasDot: false,
+    },
+    {
       id: "machine_skills",
       label: t("settings.nav.machineSkills"),
       icon: <Server className="h-3.5 w-3.5 shrink-0" />,
@@ -121,6 +135,8 @@ export function SettingsModal({
   const sectionSubtitle =
     section === "appearance"
       ? t("settings.subtitle.appearance")
+      : section === "mobile_tailscale"
+      ? t("settings.subtitle.mobileTailscale")
       : section === "machine_skills"
       ? activeMachine
         ? t("settings.subtitle.machineSkillsNamed", { name: activeMachine.name })
@@ -236,6 +252,8 @@ export function SettingsModal({
           <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
             {section === "appearance" ? (
               <AppearanceSection />
+            ) : section === "mobile_tailscale" ? (
+              <MobileTailscaleSection hubOriginOverride={mobileHubOriginOverride} />
             ) : section === "machine_skills" ? (
               <MachineSkillsSection
                 client={client}

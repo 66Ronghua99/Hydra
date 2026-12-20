@@ -101,4 +101,46 @@ func TestSPAFallbackAndAPIIsolation(t *testing.T) {
 	if recTheme.Code != http.StatusOK || !strings.Contains(recTheme.Body.String(), "hydra.theme.v1") {
 		t.Fatalf("GET /theme-init.js expected 200 theme script, got status=%d", recTheme.Code)
 	}
+
+	// PWA Service Worker must be served with Cache-Control: no-cache and enforce zero /api/ or /ws/ caching.
+	reqSW := httptest.NewRequest(http.MethodGet, "/sw.js", nil)
+	recSW := httptest.NewRecorder()
+	h.ServeHTTP(recSW, reqSW)
+	if recSW.Code != http.StatusOK {
+		t.Fatalf("GET /sw.js expected 200, got %d", recSW.Code)
+	}
+	if cc := recSW.Header().Get("Cache-Control"); cc != "no-cache" {
+		t.Fatalf("GET /sw.js Cache-Control expected no-cache, got %q", cc)
+	}
+	if ct := recSW.Header().Get("Content-Type"); !strings.Contains(ct, "application/javascript") {
+		t.Fatalf("GET /sw.js Content-Type expected application/javascript, got %q", ct)
+	}
+	if !strings.Contains(recSW.Body.String(), `pathname.startsWith("/api/")`) || !strings.Contains(recSW.Body.String(), `pathname.startsWith("/ws/")`) {
+		t.Fatalf("sw.js missing /api/ or /ws/ denylist")
+	}
+
+	// PWA Web App Manifest must be served with manifest content-type and no-cache.
+	reqMan := httptest.NewRequest(http.MethodGet, "/manifest.webmanifest", nil)
+	recMan := httptest.NewRecorder()
+	h.ServeHTTP(recMan, reqMan)
+	if recMan.Code != http.StatusOK {
+		t.Fatalf("GET /manifest.webmanifest expected 200, got %d", recMan.Code)
+	}
+	if cc := recMan.Header().Get("Cache-Control"); cc != "no-cache" {
+		t.Fatalf("GET /manifest.webmanifest Cache-Control expected no-cache, got %q", cc)
+	}
+	if ct := recMan.Header().Get("Content-Type"); !strings.Contains(ct, "application/manifest+json") {
+		t.Fatalf("GET /manifest.webmanifest Content-Type expected application/manifest+json, got %q", ct)
+	}
+	if !strings.Contains(recMan.Body.String(), `"display": "standalone"`) {
+		t.Fatalf("manifest.webmanifest missing standalone display: %s", recMan.Body.String())
+	}
+
+	// PWA PNG icons must be embedded and served with valid PNG header.
+	reqIcon := httptest.NewRequest(http.MethodGet, "/icons/icon-192.png", nil)
+	recIcon := httptest.NewRecorder()
+	h.ServeHTTP(recIcon, reqIcon)
+	if recIcon.Code != http.StatusOK || !strings.HasPrefix(recIcon.Body.String(), "\x89PNG") {
+		t.Fatalf("GET /icons/icon-192.png expected valid PNG, got status=%d len=%d", recIcon.Code, recIcon.Body.Len())
+	}
 }
