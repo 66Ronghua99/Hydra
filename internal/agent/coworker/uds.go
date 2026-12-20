@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/udsauth"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
@@ -29,13 +30,14 @@ const (
 // UDSServer exposes the local HTTP-over-Unix-Socket API (~/.hydra/coworker.sock)
 // used by `hydra coworker` CLI commands inside Coworker sessions.
 type UDSServer struct {
-	sockPath  string
-	mgr       *Manager
-	mu        sync.Mutex
-	ln        net.Listener
-	srv       *http.Server
-	closedCh  chan struct{}
-	closeOnce sync.Once
+	sockPath     string
+	mgr          *Manager
+	peerVerifier udsauth.PeerVerifier
+	mu           sync.Mutex
+	ln           net.Listener
+	srv          *http.Server
+	closedCh     chan struct{}
+	closeOnce    sync.Once
 }
 
 // NewUDSServer constructs a Coworker UDS server bound to sockPath (defaulting to mgr.SockPath()).
@@ -105,6 +107,7 @@ func (u *UDSServer) Start(ctx context.Context) error {
 		_ = os.Remove(u.sockPath)
 		return fmt.Errorf("chmod coworker unix socket: %w", err)
 	}
+	ln = udsauth.WrapListener(ln, u.peerVerifier)
 
 	srv := &http.Server{
 		Handler:           u.Handler(),

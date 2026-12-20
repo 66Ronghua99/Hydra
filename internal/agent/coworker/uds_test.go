@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/udsauth"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
@@ -373,5 +374,51 @@ func TestUDSAuthenticationAntiSpoofingAndEndpoints(t *testing.T) {
 	})
 	if code != http.StatusOK {
 		t.Fatalf("expected 200 for solo member complete, got %d", code)
+	}
+}
+
+func TestCoworkerUDSServerRejectsMismatchedPeerUID(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dir, err := os.MkdirTemp("/tmp", "cw-peer-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	st, err := OpenStore(filepath.Join(dir, "coworkers.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer st.Close()
+
+	sockPath := filepath.Join(dir, "coworker.sock")
+	mgr, err := NewManager(ManagerConfig{
+		MachineID: "m1",
+		GlobalDir: dir,
+		SockPath:  sockPath,
+		Store:     st,
+		Roster:    NewRoster(dir, st, nil),
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	udsSrv := NewUDSServer(sockPath, mgr)
+	udsSrv.peerVerifier = func(conn net.Conn) error {
+		return udsauth.VerifyPeerUID(conn, os.Getuid()+1)
+	}
+	if err := udsSrv.Start(ctx); err != nil {
+		t.Fatalf("UDSServer.Start: %v", err)
+	}
+	defer udsSrv.Close()
+
+	cli := newUDSHTTPClient(sockPath)
+	req, _ := http.NewRequest(http.MethodPost, "http://unix/v1/coworker/inbox", strings.NewReader(`{}`))
+	resp, err := cli.Do(req)
+	if err == nil {
+		_ = resp.Body.Close()
+		t.Fatalf("expected mismatched peer UID connection to be rejected before HTTP, got status %d", resp.StatusCode)
 	}
 }

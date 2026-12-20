@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/udsauth"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
@@ -30,14 +31,15 @@ const (
 )
 
 type UDSServer struct {
-	sockPath string
-	mode     string
-	mgr      *Manager
-	mu       sync.Mutex
-	ln       net.Listener
-	srv      *http.Server
-	closedCh chan struct{}
-	closeOnce sync.Once
+	sockPath     string
+	mode         string
+	mgr          *Manager
+	peerVerifier udsauth.PeerVerifier
+	mu           sync.Mutex
+	ln           net.Listener
+	srv          *http.Server
+	closedCh     chan struct{}
+	closeOnce    sync.Once
 }
 
 func NewUDSServer(sockPath string, mgr *Manager) *UDSServer {
@@ -122,6 +124,7 @@ func (u *UDSServer) Start(ctx context.Context) error {
 		_ = ln.Close()
 		return fmt.Errorf("chmod unix socket: %w", err)
 	}
+	ln = udsauth.WrapListener(ln, u.peerVerifier)
 
 	srv := &http.Server{
 		Handler:           u.Handler(),
