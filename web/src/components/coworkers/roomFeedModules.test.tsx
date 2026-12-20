@@ -158,12 +158,16 @@ describe("roomFeedHelpers extracted pure helpers", () => {
 });
 
 describe("RoomFeed stateless presentational subcomponents", () => {
-  it("renders RoomFeedBanners action, archived, and dismissible error states", () => {
+  it("renders RoomFeedBanners action, completed long-summary, archived, and dismissible error states with mobile-safe responsive layout", () => {
     const html = renderToStaticMarkup(
       <RoomFeedBanners
-        workroom={makeRoom({ status: "paused", pause_reason: "hard_fuse", needs_owner_attention: true })}
+        workroom={makeRoom({
+          status: "completed",
+          needs_owner_attention: true,
+          completion_summary: "All PRs merged cleanly with full mobile and E2E verification.",
+        })}
         showActionBanner={true}
-        isArchived={false}
+        isArchived={true}
         writesDisabled={false}
         bannerBusy={null}
         bannerError="Action failed"
@@ -173,8 +177,17 @@ describe("RoomFeed stateless presentational subcomponents", () => {
       />
     );
     expect(html).toContain('data-testid="workroom-action-banner"');
+    expect(html).toContain('data-testid="workroom-action-banner-text"');
+    expect(html).toContain("flex flex-col sm:flex-row sm:flex-wrap sm:items-start sm:justify-between gap-2.5");
+    expect(html).toContain("sm:min-w-[220px] flex-1");
+    expect(html).toContain("break-words max-h-24 sm:max-h-32 overflow-y-auto");
+    expect(html).toContain("flex flex-wrap items-center gap-1.5 shrink-0");
     expect(html).toContain('data-testid="workroom-acknowledge-btn"');
     expect(html).toContain('data-testid="workroom-continue-btn"');
+    expect(html).toContain('data-testid="workroom-archive-btn"');
+    expect(html).toContain('data-testid="workroom-archived-banner"');
+    expect(html).toContain("flex flex-col sm:flex-row sm:flex-wrap sm:items-center sm:justify-between gap-2.5 shrink-0");
+    expect(html).toContain("self-start sm:self-auto");
     expect(html).toContain('data-testid="workroom-banner-error"');
     expect(html).toContain("Action failed");
   });

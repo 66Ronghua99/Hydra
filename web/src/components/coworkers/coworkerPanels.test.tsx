@@ -1304,6 +1304,62 @@ describe("WorkroomRightRail", () => {
     expect(merged.members[0]?.last_read_msg_id).toBe(13);
     expect(merged.members[0]?.unread_count).toBe(0);
     expect(merged.needs_owner_attention).toBe(true);
+
+    // mergePostMessageWorkroomSnapshot must not regress a newer WS completed/paused state
+    // back to stale HTTP "active" / empty completion_summary when HTTP response arrives late.
+    const liveCompletedRoom = makeWorkroom({
+      status: "completed",
+      pause_reason: "",
+      completion_summary: "All PRs verified and completed.",
+      autonomous_turns_since_owner: 3,
+      needs_owner_attention: true,
+      message_count: 17,
+      updated_at: 1700000500,
+      members: [
+        makeMember({ coworker_id: "staff-eng", status: "idle", last_read_msg_id: 16 }),
+      ],
+    });
+    const staleActiveHttpRoom = makeWorkroom({
+      status: "active",
+      pause_reason: "",
+      completion_summary: "",
+      autonomous_turns_since_owner: 0,
+      needs_owner_attention: false,
+      message_count: 16,
+      updated_at: 1700000499,
+      members: [
+        makeMember({ coworker_id: "staff-eng", status: "running", last_read_msg_id: 15 }),
+      ],
+    });
+    const mergedCompleted = mergePostMessageWorkroomSnapshot(
+      liveCompletedRoom,
+      staleActiveHttpRoom
+    );
+    expect(mergedCompleted.status).toBe("completed");
+    expect(mergedCompleted.completion_summary).toBe("All PRs verified and completed.");
+    expect(mergedCompleted.autonomous_turns_since_owner).toBe(3);
+    expect(mergedCompleted.needs_owner_attention).toBe(true);
+    expect(mergedCompleted.message_count).toBe(17);
+
+    // Conversely, when Owner posts a new follow-up resuming a completed room (incoming is newer),
+    // the fresh HTTP snapshot properly transitions status back to "active".
+    const resumedHttpRoom = makeWorkroom({
+      status: "active",
+      pause_reason: "",
+      completion_summary: "All PRs verified and completed.",
+      autonomous_turns_since_owner: 0,
+      needs_owner_attention: false,
+      message_count: 18,
+      updated_at: 1700000600,
+      members: [
+        makeMember({ coworker_id: "staff-eng", status: "running", last_read_msg_id: 16 }),
+      ],
+    });
+    const mergedResumed = mergePostMessageWorkroomSnapshot(liveCompletedRoom, resumedHttpRoom);
+    expect(mergedResumed.status).toBe("active");
+    expect(mergedResumed.autonomous_turns_since_owner).toBe(0);
+    expect(mergedResumed.needs_owner_attention).toBe(false);
+    expect(mergedResumed.message_count).toBe(18);
   });
 });
 

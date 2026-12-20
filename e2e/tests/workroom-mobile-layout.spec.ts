@@ -439,5 +439,97 @@ test.describe("Mobile 390×844 Coworkers & Embedded Member Live View Layout", ()
     await page.locator("header").getByRole("button", { name: "Back", exact: true }).click();
     await expect(globalHeader).toBeVisible();
     await expect(bottomNav).toBeVisible();
+
+    // =========================================================================
+    // 8. Completed workroom banner with long bilingual summary at 390x844:
+    //    text takes full width (never squashed into a narrow vertical ribbon),
+    //    3 action buttons stack cleanly below text inside 390px, and both the
+    //    Feed timeline and bottom Composer remain fully visible above bottom nav.
+    // =========================================================================
+    await page.getByTestId("mobile-nav-coworkers").click();
+    // Explicitly select this test's own workroom via the mobile drawer so multi-spec
+    // shared-worker runs cannot accidentally target a workroom created by a prior spec.
+    await page.getByTestId("mobile-workrooms-drawer-btn").click();
+    const drawerAside = page.getByRole("complementary", { name: "Workrooms mobile drawer" });
+    await expect(drawerAside).toBeVisible();
+    await drawerAside.getByText("Mobile Layout Verification").first().click();
+    await expect(drawerAside).toBeHidden();
+
+    const bannerFeedInput = page.getByLabel("Workroom message input");
+    await expect(bannerFeedInput).toBeVisible();
+    const longBilingualSummary =
+      "工作已完成：移动端布局修复 PR #86、协作室图片与文件附件 PR #87 以及 RoomFeedPanel 拆分重构 PR #85 均已通过完整单测与真机视口回归测试，所有横幅与按钮在 390px 宽度下应保持可读且不挤压下方消息流与输入框。All deliverables verified end-to-end across Go, TypeScript, Web, and Playwright regression suites without regressions.";
+    await bannerFeedInput.fill(`Finalize workroom [cw-complete:${longBilingualSummary}] [cw-idle]`);
+    await page.getByRole("button", { name: "Send", exact: true }).click();
+    await expect(bannerFeedInput).toHaveValue("");
+
+    const actionBanner = page.getByTestId("workroom-action-banner");
+    const actionBannerText = page.getByTestId("workroom-action-banner-text");
+    const ackBtn = page.getByTestId("workroom-acknowledge-btn");
+    const continueBtn = page.getByTestId("workroom-continue-btn");
+    const archiveBtn = page.getByTestId("workroom-archive-btn");
+
+    await expect(actionBanner).toBeVisible({ timeout: 25_000 });
+    await expect(ackBtn).toBeVisible();
+    await expect(continueBtn).toBeVisible();
+    await expect(archiveBtn).toBeVisible();
+
+    // Banner must not horizontally overflow its container or the 390px viewport.
+    const bannerScrollMetrics = await actionBanner.evaluate((el) => ({
+      scrollWidth: el.scrollWidth,
+      clientWidth: el.clientWidth,
+    }));
+    expect(
+      bannerScrollMetrics.scrollWidth,
+      `workroom-action-banner internal overflow: scrollWidth=${bannerScrollMetrics.scrollWidth}, clientWidth=${bannerScrollMetrics.clientWidth}`,
+    ).toBeLessThanOrEqual(bannerScrollMetrics.clientWidth + 1);
+    await expectNoHorizontalOverflow(page, "Completed long-summary banner");
+
+    // Text block must occupy full mobile width (>= 260px) and stay bounded in height (<= 180px).
+    const textBox = await mustBoundingBox(actionBannerText, "workroom-action-banner-text");
+    expect(
+      textBox.width,
+      `workroom-action-banner-text width (${textBox.width}px) must not be squashed into a narrow ribbon`,
+    ).toBeGreaterThanOrEqual(260);
+    expect(
+      textBox.height,
+      `workroom-action-banner-text height (${textBox.height}px) must stay bounded with max-h scrolling`,
+    ).toBeLessThanOrEqual(180);
+
+    // All 3 action buttons must sit cleanly below the text block and stay within 390px width.
+    for (const [label, btn] of [
+      ["Acknowledge", ackBtn],
+      ["Continue", continueBtn],
+      ["Archive", archiveBtn],
+    ] as const) {
+      const btnBox = await mustBoundingBox(btn, `workroom banner ${label} button`);
+      expect(
+        btnBox.y,
+        `${label} button (y=${btnBox.y}) must stack below banner text (bottom=${textBox.y + textBox.height})`,
+      ).toBeGreaterThanOrEqual(textBox.y + textBox.height - 2);
+      expect(
+        btnBox.x + btnBox.width,
+        `${label} button must stay inside 390px viewport`,
+      ).toBeLessThanOrEqual(MOBILE_VIEWPORT.width + 0.5);
+    }
+
+    // Feed timeline and bottom Composer must remain clearly visible above mobile-bottom-nav.
+    const navBoxAfterBanner = await mustBoundingBox(bottomNav, "mobile-bottom-nav (completed banner)");
+    const timelineBox = await mustBoundingBox(
+      page.getByTestId("room-feed-timeline"),
+      "room-feed-timeline (completed banner)",
+    );
+    const composerBoxAfterBanner = await mustBoundingBox(
+      bannerFeedInput,
+      "Workroom message input (completed banner)",
+    );
+    expect(
+      timelineBox.height,
+      "Feed timeline must retain visible height below completed long-summary banner",
+    ).toBeGreaterThan(80);
+    expect(
+      composerBoxAfterBanner.y + composerBoxAfterBanner.height,
+      "Feed composer must remain fully visible above mobile-bottom-nav when completed banner is shown",
+    ).toBeLessThanOrEqual(navBoxAfterBanner.y + 1);
   });
 });

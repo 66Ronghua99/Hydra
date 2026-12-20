@@ -116,6 +116,15 @@ export function mergePostMessageWorkroomSnapshot(
     prev.updated_at > incoming.updated_at;
   return {
     ...incoming,
+    status: hasNewerRoomState ? prev.status : incoming.status,
+    pause_reason: hasNewerRoomState ? prev.pause_reason : incoming.pause_reason,
+    completion_summary: hasNewerRoomState
+      ? prev.completion_summary
+      : incoming.completion_summary,
+    autonomous_turns_since_owner: hasNewerRoomState
+      ? prev.autonomous_turns_since_owner
+      : incoming.autonomous_turns_since_owner,
+    archived_at: hasNewerRoomState ? prev.archived_at : incoming.archived_at,
     members: mergedMembers,
     message_count: Math.max(prev.message_count, incoming.message_count),
     updated_at: Math.max(prev.updated_at, incoming.updated_at),
