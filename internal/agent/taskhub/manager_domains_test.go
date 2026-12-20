@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
@@ -500,6 +501,243 @@ func TestIsNotFoundErr(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := isNotFoundErr(tc.err); got != tc.want {
 				t.Fatalf("isNotFoundErr(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNormalizeDependsMode(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		raw     string
+		want    string
+		wantErr bool
+	}{
+		{name: "empty_defaults_to_task", raw: "", want: DependsModeTask},
+		{name: "whitespace_defaults_to_task", raw: " \t\n ", want: DependsModeTask},
+		{name: "task_exact", raw: "task", want: DependsModeTask},
+		{name: "task_mixed_case_trimmed", raw: "  TaSk ", want: DependsModeTask},
+		{name: "chain_exact", raw: "chain", want: DependsModeChain},
+		{name: "chain_uppercase_trimmed", raw: "  CHAIN\t", want: DependsModeChain},
+		{name: "invalid_mode", raw: "parallel", wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := normalizeDependsMode(tc.raw)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("normalizeDependsMode(%q) error = nil, want error", tc.raw)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("normalizeDependsMode(%q) unexpected error: %v", tc.raw, err)
+			}
+			if got != tc.want {
+				t.Fatalf("normalizeDependsMode(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestInheritGroupContextFields(t *testing.T) {
+	t.Parallel()
+
+	spec := TaskTypeSpec{
+		Fields: map[string]TaskFieldSpec{
+			"base_branch":   {Type: "string"},
+			"target_branch": {Type: "string"},
+			"auto_open_pr":  {Type: "boolean"},
+		},
+	}
+
+	t.Run("inherits_missing_nil_and_empty_schema_fields_only", func(t *testing.T) {
+		input := map[string]any{
+			"base_branch":   "feat/custom",
+			"target_branch": "",
+			"auto_open_pr":  nil,
+			"extra_input":   "keep",
+		}
+		groupCtx := map[string]any{
+			"base_branch":   "dev",
+			"target_branch": "feat/group",
+			"auto_open_pr":  true,
+			"undeclared":    "ignored",
+		}
+
+		got := inheritGroupContextFields(spec, input, groupCtx)
+		want := map[string]any{
+			"base_branch":   "feat/custom",
+			"target_branch": "feat/group",
+			"auto_open_pr":  true,
+			"extra_input":   "keep",
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("inheritGroupContextFields() = %#v, want %#v", got, want)
+		}
+		// Must not mutate input map in place.
+		if input["target_branch"] != "" || input["auto_open_pr"] != nil {
+			t.Fatalf("input map was mutated: %#v", input)
+		}
+	})
+
+	t.Run("skips_nil_or_empty_group_context_values", func(t *testing.T) {
+		input := map[string]any{}
+		groupCtx := map[string]any{
+			"base_branch":   "",
+			"target_branch": nil,
+		}
+		got := inheritGroupContextFields(spec, input, groupCtx)
+		if len(got) != 0 {
+			t.Fatalf("expected empty merged map, got %#v", got)
+		}
+	})
+
+	t.Run("empty_group_ctx_or_schema_returns_copy", func(t *testing.T) {
+		input := map[string]any{"base_branch": "dev"}
+		got := inheritGroupContextFields(TaskTypeSpec{}, input, map[string]any{"target_branch": "feat/x"})
+		if !reflect.DeepEqual(got, input) {
+			t.Fatalf("got %#v, want %#v", got, input)
+		}
+		got["base_branch"] = "mutated"
+		if input["base_branch"] != "dev" {
+			t.Fatalf("input map was mutated")
+		}
+	})
+}
+
+func TestShellQuoteArg(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{name: "empty", in: "", want: "''"},
+		{name: "safe_path", in: "/usr/local/bin/hydra_1.2-rc+0:a@b", want: "/usr/local/bin/hydra_1.2-rc+0:a@b"},
+		{name: "contains_space", in: "/path/with space/hydra", want: "'/path/with space/hydra'"},
+		{name: "contains_single_quote", in: "it's/a/path", want: `'it'\''s/a/path'`},
+		{name: "contains_shell_metachars", in: "$HOME;rm -rf /", want: "'$HOME;rm -rf /'"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shellQuoteArg(tc.in); got != tc.want {
+				t.Fatalf("shellQuoteArg(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBuildRuntimeConfigPatch(t *testing.T) {
+	t.Parallel()
+
+	t.Run("full_access_with_optional_overrides", func(t *testing.T) {
+		got := buildRuntimeConfigPatch(EffectivePolicy{
+			CLIPermission: CLIPermFullAccess,
+			Model:         "gpt-5",
+			Effort:        "high",
+			AgentMode:     "architect",
+		})
+		if !got.UseBotBroker {
+			t.Fatalf("expected UseBotBroker=true")
+		}
+		if got.PermissionMode == nil || *got.PermissionMode != "full-access" {
+			t.Fatalf("PermissionMode = %v, want full-access", got.PermissionMode)
+		}
+		if !got.AutoApproveTools || got.ToolApprovalMode != runtime.ToolApprovalAll {
+			t.Fatalf("unexpected tool approval config: auto=%v mode=%q", got.AutoApproveTools, got.ToolApprovalMode)
+		}
+		if got.Model == nil || *got.Model != "gpt-5" {
+			t.Fatalf("Model = %v, want gpt-5", got.Model)
+		}
+		if got.Effort == nil || *got.Effort != "high" {
+			t.Fatalf("Effort = %v, want high", got.Effort)
+		}
+		if got.AgentMode == nil || *got.AgentMode != "architect" {
+			t.Fatalf("AgentMode = %v, want architect", got.AgentMode)
+		}
+	})
+
+	t.Run("workspace_write_sets_default_permission_with_auto_approve", func(t *testing.T) {
+		got := buildRuntimeConfigPatch(EffectivePolicy{
+			CLIPermission: CLIPermWorkspaceWrite,
+		})
+		if got.PermissionMode == nil || *got.PermissionMode != "default" {
+			t.Fatalf("PermissionMode = %v, want default", got.PermissionMode)
+		}
+		if !got.AutoApproveTools || got.ToolApprovalMode != runtime.ToolApprovalAll {
+			t.Fatalf("expected AutoApproveTools=true and ToolApprovalAll, got auto=%v mode=%q", got.AutoApproveTools, got.ToolApprovalMode)
+		}
+		if got.Model != nil || got.Effort != nil || got.AgentMode != nil {
+			t.Fatalf("expected nil optional fields, got model=%v effort=%v agentMode=%v", got.Model, got.Effort, got.AgentMode)
+		}
+	})
+
+	t.Run("default_permission_does_not_auto_approve", func(t *testing.T) {
+		got := buildRuntimeConfigPatch(EffectivePolicy{
+			CLIPermission: CLIPermDefault,
+		})
+		if got.PermissionMode == nil || *got.PermissionMode != "default" {
+			t.Fatalf("PermissionMode = %v, want default", got.PermissionMode)
+		}
+		if got.AutoApproveTools || got.ToolApprovalMode != "" {
+			t.Fatalf("expected no auto-approve for read-only, got auto=%v mode=%q", got.AutoApproveTools, got.ToolApprovalMode)
+		}
+	})
+}
+
+func TestTruncatePreambleText(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name     string
+		in       string
+		maxBytes int
+		suffix   string
+		want     string
+	}{
+		{name: "within_limit_unchanged", in: "hello", maxBytes: 5, suffix: "...", want: "hello"},
+		{name: "shorter_than_limit_unchanged", in: "hi", maxBytes: 10, suffix: "...", want: "hi"},
+		{name: "ascii_truncated_with_suffix", in: "abcdefgh", maxBytes: 4, suffix: " [truncated]", want: "abcd [truncated]"},
+		{name: "utf8_boundary_preserved", in: "你好世界", maxBytes: 7, suffix: "...", want: "你好..."},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := truncatePreambleText(tc.in, tc.maxBytes, tc.suffix); got != tc.want {
+				t.Fatalf("truncatePreambleText(%q, %d, %q) = %q, want %q", tc.in, tc.maxBytes, tc.suffix, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAskContextInt(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name   string
+		in     any
+		want   int
+		wantOK bool
+	}{
+		{name: "int", in: int(3), want: 3, wantOK: true},
+		{name: "int64", in: int64(42), want: 42, wantOK: true},
+		{name: "float64", in: float64(7), want: 7, wantOK: true},
+		{name: "string_rejected", in: "5", want: 0, wantOK: false},
+		{name: "nil_rejected", in: nil, want: 0, wantOK: false},
+		{name: "bool_rejected", in: true, want: 0, wantOK: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := askContextInt(tc.in)
+			if ok != tc.wantOK || got != tc.want {
+				t.Fatalf("askContextInt(%#v) = (%d, %v), want (%d, %v)", tc.in, got, ok, tc.want, tc.wantOK)
 			}
 		})
 	}
