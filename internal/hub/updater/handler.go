@@ -386,7 +386,11 @@ func (h *Handler) handleSetNetworkConfig(w http.ResponseWriter, r *http.Request)
 	h.netSource = "store"
 	h.netUpdatedAt = nowUnix
 
-	_ = h.store.AppendAudit("owner", protocol.ActionSetHubNetworkConfig, formatNetworkAuditDetail(nextCfg), auth.ClientIP(r))
+	clientIP := auth.ClientIP(r)
+	if resolver, ok := h.auth.(interface{ ClientIP(*http.Request) string }); ok {
+		clientIP = resolver.ClientIP(r)
+	}
+	_ = h.store.AppendAudit("owner", protocol.ActionSetHubNetworkConfig, formatNetworkAuditDetail(nextCfg), clientIP)
 
 	writeJSON(w, http.StatusOK, buildNetworkConfigView(nextCfg, "store", nowUnix))
 }

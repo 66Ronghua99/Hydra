@@ -1,12 +1,19 @@
 package main
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/66Ronghua99/Hydra/internal/hub/auth"
+	"github.com/66Ronghua99/Hydra/internal/hub/notify"
+	"github.com/66Ronghua99/Hydra/internal/hub/relay"
+	"github.com/66Ronghua99/Hydra/internal/hub/security"
 	"github.com/66Ronghua99/Hydra/internal/hub/store"
 	hubupdater "github.com/66Ronghua99/Hydra/internal/hub/updater"
+	"github.com/66Ronghua99/Hydra/internal/hub/webui"
 	"github.com/66Ronghua99/Hydra/internal/updater"
 )
 
@@ -101,5 +108,94 @@ func TestResolveInitialNetworkConfigPrecedenceAndValidation(t *testing.T) {
 	}))
 	if err != nil || src != "store" || ts != 1700000999 || cfg.Mode != updater.NetworkModeMirror || cfg.MirrorURL != "https://stored.example.com" {
 		t.Fatalf("store precedence resolution: got (%+v, %q, %d, %v)", cfg, src, ts, err)
+	}
+}
+
+func TestHubTailscaleServeSecurityStackIntegration(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "hub.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	users, err := security.ParseAllowedTailscaleUsers("Owner@Example.com, , second@example.com")
+	if err != nil {
+		t.Fatalf("ParseAllowedTailscaleUsers: %v", err)
+	}
+	if len(users) != 2 || users[0] != "owner@example.com" || users[1] != "second@example.com" {
+		t.Fatalf("unexpected parsed users: %v", users)
+	}
+
+	disp := notify.NewDispatcher(st, nil)
+	authSvc := auth.NewService(st, true, nil)
+	authSvc.SetTrustTailscaleProxy(true)
+	rt := relay.NewRouter(st, authSvc, disp, "https://hydra-box.tail1234.ts.net")
+	rt.SetTailscaleServe(true)
+
+	mux := http.NewServeMux()
+	authSvc.RegisterRoutes(mux)
+	rt.RegisterRoutes(mux)
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
+	mux.Handle("/", webui.Handler())
+
+	secured, err := security.Wrap(security.Config{
+		Addr:                  "127.0.0.1:8080",
+		PublicURL:             "https://hydra-box.tail1234.ts.net",
+		SecureCookies:         true,
+		TailscaleServe:        true,
+		AllowFunnel:           false,
+		AllowedTailscaleUsers: users,
+		Audit:                 st,
+		ClientIPFunc:          authSvc.ClientIP,
+	}, mux)
+	if err != nil {
+		t.Fatalf("security.Wrap: %v", err)
+	}
+
+	// 1. /healthz works even with loopback Host and Funnel header.
+	hzReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/healthz", nil)
+	hzReq.RemoteAddr = "127.0.0.1:50001"
+	hzReq.Header.Set("Tailscale-Funnel-Request", "?1")
+	hzRec := httptest.NewRecorder()
+	secured.ServeHTTP(hzRec, hzReq)
+	if hzRec.Code != http.StatusOK || hzRec.Body.String() != "ok" {
+		t.Fatalf("/healthz expected 200 ok, got %d %q", hzRec.Code, hzRec.Body.String())
+	}
+
+	// 2. Funnel request to SPA is blocked with 403.
+	funnelReq := httptest.NewRequest(http.MethodGet, "https://hydra-box.tail1234.ts.net/", nil)
+	funnelReq.RemoteAddr = "127.0.0.1:50002"
+	funnelReq.Header.Set("Tailscale-User-Login", "owner@example.com")
+	funnelReq.Header.Set("Tailscale-Funnel-Request", "?1")
+	funnelRec := httptest.NewRecorder()
+	secured.ServeHTTP(funnelRec, funnelReq)
+	if funnelRec.Code != http.StatusForbidden {
+		t.Fatalf("funnel request expected 403, got %d", funnelRec.Code)
+	}
+
+	// 3. Legitimate allowlisted Tailscale user receives SPA with strict CSP.
+	okReq := httptest.NewRequest(http.MethodGet, "https://hydra-box.tail1234.ts.net/", nil)
+	okReq.RemoteAddr = "127.0.0.1:50003"
+	okReq.Header.Set("Tailscale-User-Login", "owner@example.com")
+	okRec := httptest.NewRecorder()
+	secured.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("valid tailscale user SPA expected 200, got %d (%s)", okRec.Code, okRec.Body.String())
+	}
+	if okRec.Header().Get("Content-Security-Policy") != webui.ContentSecurityPolicy {
+		t.Fatalf("missing strict CSP on SPA response: %q", okRec.Header().Get("Content-Security-Policy"))
+	}
+
+	// 4. Tagged machine enroll (no Tailscale-User-Login, no Origin, no Cookie) reaches router (400 invalid body, not 403).
+	enrollReq := httptest.NewRequest(http.MethodPost, "https://hydra-box.tail1234.ts.net/api/machines/enroll", strings.NewReader(`{}`))
+	enrollReq.RemoteAddr = "127.0.0.1:50004"
+	enrollRec := httptest.NewRecorder()
+	secured.ServeHTTP(enrollRec, enrollReq)
+	if enrollRec.Code != http.StatusBadRequest {
+		t.Fatalf("machine enroll expected 400 from router (not 403 from outer wall), got %d (%s)", enrollRec.Code, enrollRec.Body.String())
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -41,9 +42,10 @@ func DeviceIDFromContext(ctx context.Context) string {
 type AlertFunc func(title, body string)
 
 type Service struct {
-	store           *store.Store
-	secureCookies   bool
-	alert           AlertFunc
+	store               *store.Store
+	secureCookies       bool
+	trustTailscaleProxy bool
+	alert               AlertFunc
 	loginLimiter    *RateLimiter
 	refreshLimiter  *RateLimiter
 	publicLimiter   *RateLimiter
@@ -71,6 +73,24 @@ func (s *Service) SetOnDeviceRevoked(fn func(deviceID string)) {
 	s.hookMu.Lock()
 	s.onDeviceRevoked = fn
 	s.hookMu.Unlock()
+}
+
+// SetTrustTailscaleProxy enables loopback-only rightmost X-Forwarded-For resolution
+// when Hub runs behind local tailscale serve (--tailscale-serve).
+func (s *Service) SetTrustTailscaleProxy(trust bool) {
+	s.hookMu.Lock()
+	s.trustTailscaleProxy = trust
+	s.hookMu.Unlock()
+}
+
+// ClientIP resolves the effective client IP for rate limiting and audit logging.
+// When SetTrustTailscaleProxy(true) is active and r.RemoteAddr is loopback, it uses
+// the rightmost valid IP in X-Forwarded-For; otherwise it ignores proxy headers.
+func (s *Service) ClientIP(r *http.Request) string {
+	s.hookMu.RLock()
+	trust := s.trustTailscaleProxy
+	s.hookMu.RUnlock()
+	return ResolveClientIP(r, trust)
 }
 
 func (s *Service) notifyDeviceRevoked(deviceID string) {
@@ -117,7 +137,7 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := s.now()
-	ip := ClientIP(r)
+	ip := s.ClientIP(r)
 	if !s.loginLimiter.Allow(ip, now) || !s.loginLimiter.Allow(globalRateLimitKey, now) {
 		writeError(w, http.StatusTooManyRequests, "too many failed attempts, temporarily locked")
 		return
@@ -213,7 +233,7 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	now := s.now()
-	ip := ClientIP(r)
+	ip := s.ClientIP(r)
 	if !s.refreshLimiter.Allow(ip, now) {
 		writeError(w, http.StatusTooManyRequests, "too many failed attempts, temporarily locked")
 		return
@@ -309,7 +329,7 @@ func (s *Service) handleLogout(w http.ResponseWriter, r *http.Request) {
 	}
 	if revokedID != "" {
 		s.notifyDeviceRevoked(revokedID)
-		_ = s.store.AppendAudit("owner", "logout", "device_id="+revokedID, ClientIP(r))
+		_ = s.store.AppendAudit("owner", "logout", "device_id="+revokedID, s.ClientIP(r))
 	}
 	s.clearSessionCookies(w)
 	writeJSON(w, http.StatusOK, map[string]any{"status": "logged_out"})
@@ -355,7 +375,7 @@ func (s *Service) handleRevokeDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.notifyDeviceRevoked(id)
-	_ = s.store.AppendAudit("owner", "device_revoked", "device_id="+id, ClientIP(r))
+	_ = s.store.AppendAudit("owner", "device_revoked", "device_id="+id, s.ClientIP(r))
 	writeJSON(w, http.StatusOK, map[string]any{"revoked": id})
 }
 
@@ -366,7 +386,7 @@ func (s *Service) handleRevokeAllDevices(w http.ResponseWriter, r *http.Request)
 	}
 	s.notifyDeviceRevoked("")
 	s.clearSessionCookies(w)
-	_ = s.store.AppendAudit("owner", "all_devices_revoked", "all sessions invalidated", ClientIP(r))
+	_ = s.store.AppendAudit("owner", "all_devices_revoked", "all sessions invalidated", s.ClientIP(r))
 	writeJSON(w, http.StatusOK, map[string]any{"status": "all_revoked"})
 }
 
@@ -488,9 +508,49 @@ func (s *Service) clearSessionCookies(w http.ResponseWriter) {
 func ClientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		return strings.TrimSpace(r.RemoteAddr)
+		return strings.Trim(strings.TrimSpace(r.RemoteAddr), "[]")
 	}
-	return host
+	return strings.Trim(strings.TrimSpace(host), "[]")
+}
+
+// ResolveClientIP returns the peer IP from r.RemoteAddr, ignoring all proxy headers
+// unless trustTailscaleProxy is true AND r.RemoteAddr is a loopback IP.
+// When trusted, it extracts ONLY the rightmost (last) X-Forwarded-For entry appended
+// by the single-hop local tailscale serve proxy so clients cannot spoof earlier entries.
+func ResolveClientIP(r *http.Request, trustTailscaleProxy bool) string {
+	peerIP := ClientIP(r)
+	if !trustTailscaleProxy || r == nil {
+		return peerIP
+	}
+	peerAddr, err := netip.ParseAddr(peerIP)
+	if err != nil || !peerAddr.Unmap().IsLoopback() {
+		return peerIP
+	}
+	xffVals := r.Header.Values("X-Forwarded-For")
+	if len(xffVals) == 0 {
+		return peerIP
+	}
+	// Take the last non-empty X-Forwarded-For header line and its rightmost comma-delimited token.
+	var lastLine string
+	for i := len(xffVals) - 1; i >= 0; i-- {
+		if t := strings.TrimSpace(xffVals[i]); t != "" {
+			lastLine = t
+			break
+		}
+	}
+	if lastLine == "" {
+		return peerIP
+	}
+	parts := strings.Split(lastLine, ",")
+	candidate := strings.Trim(strings.TrimSpace(parts[len(parts)-1]), "[]")
+	if candidate == "" {
+		return peerIP
+	}
+	addr, err := netip.ParseAddr(candidate)
+	if err != nil || addr.Zone() != "" {
+		return peerIP
+	}
+	return addr.Unmap().String()
 }
 
 func writeError(w http.ResponseWriter, status int, msg string) {
