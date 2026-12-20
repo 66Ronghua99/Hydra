@@ -426,6 +426,54 @@ describe("WorkroomMemberView", () => {
     );
     expect(html).toContain('data-testid="member-view-context-health-staff-eng"');
     expect(html).toContain("hidden md:inline-flex");
-    expect(html).toContain("Warm");
+    expect(html).toContain("tabular-nums");
+    expect(html).toContain(">Warm<");
+    const warmBadgeTag = html.match(/<span[^>]*data-testid="member-view-context-health-staff-eng"[^>]*>/);
+    expect(warmBadgeTag?.[0]).toContain("aria-label=");
+    expect(warmBadgeTag?.[0]).not.toContain("title=");
+
+    // When real token telemetry is present, badge renders inline percentage with no native title.
+    const memberWithTokens = makeMember({
+      context_health: {
+        level: "fresh",
+        turn_count: 6,
+        total_bytes: 32768,
+        compaction_count: 0,
+        last_input_tokens: 140000,
+        context_window_tokens: 1000000,
+      },
+    });
+    const htmlWithTokens = renderToStaticMarkup(
+      <WorkroomMemberView
+        client={createMockClient()}
+        vault={createMockVault()}
+        activeMachine={mockMachine}
+        activeMachineId="m1"
+        isOnline={true}
+        isReadOnly={false}
+        writesDisabled={false}
+        workroom={makeRoom({ members: [memberWithTokens] })}
+        inspectedMember={memberWithTokens}
+        roomActionBusy={null}
+        syncGeneration={0}
+        onBackToFeed={vi.fn()}
+        onSelectMemberId={vi.fn()}
+        onRunLifecycleAction={vi.fn().mockResolvedValue(true)}
+        onMessagePosted={vi.fn()}
+        onReloadWorkroom={vi.fn()}
+        onRoomActionErr={vi.fn()}
+        onOpenFileLink={vi.fn()}
+        onBrowseWorkspaceMount={vi.fn()}
+        onOpenWorkspaceMountDiff={vi.fn()}
+        onRequestUnlock={vi.fn()}
+      />
+    );
+    expect(htmlWithTokens).toContain(">Fresh 14%<");
+    expect(htmlWithTokens).toContain("14% context");
+    const tokenBadgeTag = htmlWithTokens.match(
+      /<span[^>]*data-testid="member-view-context-health-staff-eng"[^>]*>/
+    );
+    expect(tokenBadgeTag?.[0]).toContain("aria-label=");
+    expect(tokenBadgeTag?.[0]).not.toContain("title=");
   });
 });

@@ -18,7 +18,9 @@ import {
 import {
   DEFAULT_STARTER_TEMPLATES,
   dispatchSignedCoworkerAction,
+  formatContextHealthBadgeText,
   formatContextHealthTooltip,
+  getContextHealthPercent,
   getCoworkerColorToken,
   groupWorkroomsByAttention,
   shouldRefreshCoworkersOnEvent,
@@ -1683,9 +1685,15 @@ describe("Semantic theme token hygiene", () => {
       />
     );
     expect(railHtml).toContain('data-testid="member-context-health-staff-eng"');
-    expect(railHtml).toContain("Heavy");
+    expect(railHtml).toContain("Heavy 85%");
+    expect(railHtml).toContain("tabular-nums");
     expect(railHtml).toContain("85% context");
     expect(railHtml).not.toContain("170000/200000");
+    // Context health pill must use portaled <Tooltip> + aria-label, NEVER native title=.
+    const badgeTagMatch = railHtml.match(/<span[^>]*data-testid="member-context-health-staff-eng"[^>]*>/);
+    expect(badgeTagMatch?.[0]).toBeTruthy();
+    expect(badgeTagMatch?.[0]).toContain("aria-label=");
+    expect(badgeTagMatch?.[0]).not.toContain("title=");
     expect(railHtml).not.toContain('data-testid="member-context-health-sec-rev"');
 
     const modalHtml = renderToStaticMarkup(
@@ -1774,6 +1782,100 @@ describe("Semantic theme token hygiene", () => {
       expect(tip).toBe("Context: Fresh · 2 turns · ~2 KB · 0 compactions");
       expect(tip).not.toContain("%");
       expect(tip).not.toContain("NaN");
+    }
+  });
+
+  it("getContextHealthPercent and formatContextHealthBadgeText display percent when telemetry is valid and omit it otherwise", () => {
+    expect(
+      getContextHealthPercent({ last_input_tokens: 140000, context_window_tokens: 1000000 })
+    ).toBe(14);
+    expect(
+      formatContextHealthBadgeText(
+        {
+          level: "fresh",
+          turn_count: 3,
+          total_bytes: 8192,
+          compaction_count: 0,
+          last_input_tokens: 140000,
+          context_window_tokens: 1000000,
+        },
+        "en"
+      )
+    ).toBe("Fresh 14%");
+    expect(
+      formatContextHealthBadgeText(
+        {
+          level: "fresh",
+          turn_count: 3,
+          total_bytes: 8192,
+          compaction_count: 0,
+          last_input_tokens: 140000,
+          context_window_tokens: 1000000,
+        },
+        "zh-CN"
+      )
+    ).toBe("清爽 14%");
+    expect(
+      formatContextHealthBadgeText(
+        {
+          level: "warm",
+          turn_count: 8,
+          total_bytes: 32768,
+          compaction_count: 1,
+          last_input_tokens: 680000,
+          context_window_tokens: 1000000,
+        },
+        "zh-CN"
+      )
+    ).toBe("偏高 68%");
+    expect(
+      formatContextHealthBadgeText(
+        {
+          level: "heavy",
+          turn_count: 12,
+          total_bytes: 65536,
+          compaction_count: 2,
+          last_input_tokens: 170000,
+          context_window_tokens: 200000,
+        },
+        "zh-CN"
+      )
+    ).toBe("过载 85%");
+
+    // Missing, zero, negative, or non-finite telemetry falls back cleanly with NO %, NaN, or 0%.
+    for (const bad of [
+      {},
+      { last_input_tokens: 0, context_window_tokens: 1048576 },
+      { last_input_tokens: 50000, context_window_tokens: 0 },
+      { last_input_tokens: -100, context_window_tokens: 200000 },
+      { last_input_tokens: Number.NaN, context_window_tokens: 200000 },
+      { last_input_tokens: 50000, context_window_tokens: Number.POSITIVE_INFINITY },
+    ]) {
+      expect(getContextHealthPercent(bad)).toBeNull();
+      const badgeEn = formatContextHealthBadgeText(
+        {
+          level: "fresh",
+          turn_count: 2,
+          total_bytes: 2048,
+          compaction_count: 0,
+          ...bad,
+        },
+        "en"
+      );
+      expect(badgeEn).toBe("Fresh");
+      expect(badgeEn).not.toContain("%");
+      expect(badgeEn).not.toContain("NaN");
+      const badgeZh = formatContextHealthBadgeText(
+        {
+          level: "warm",
+          turn_count: 2,
+          total_bytes: 2048,
+          compaction_count: 0,
+          ...bad,
+        },
+        "zh-CN"
+      );
+      expect(badgeZh).toBe("偏高");
     }
   });
 });

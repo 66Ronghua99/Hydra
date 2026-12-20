@@ -65,6 +65,38 @@ export function contextHealthBadgeClass(level: string): string {
   }
 }
 
+export function getContextHealthPercent(
+  health:
+    | Pick<WorkroomMemberContextHealth, "last_input_tokens" | "context_window_tokens">
+    | null
+    | undefined
+): number | null {
+  if (!health) return null;
+  const tokens = health.last_input_tokens ?? 0;
+  const windowSize = health.context_window_tokens ?? 0;
+  if (
+    !Number.isFinite(tokens) ||
+    !Number.isFinite(windowSize) ||
+    tokens <= 0 ||
+    windowSize <= 0
+  ) {
+    return null;
+  }
+  return Math.round((tokens * 100) / windowSize);
+}
+
+export function formatContextHealthBadgeText(
+  health: WorkroomMemberContextHealth,
+  locale: Locale = "en"
+): string {
+  const levelLabel = formatContextHealthLabel(health.level, locale);
+  const percent = getContextHealthPercent(health);
+  if (percent === null) {
+    return levelLabel;
+  }
+  return `${levelLabel} ${percent}%`;
+}
+
 export function formatContextHealthTooltip(
   health: WorkroomMemberContextHealth,
   locale: Locale = "en"
@@ -73,15 +105,8 @@ export function formatContextHealthTooltip(
   const kb = Math.max(0, Math.round((health.total_bytes || 0) / 1024));
   const turns = health.turn_count || 0;
   const compactions = health.compaction_count || 0;
-  const tokens = health.last_input_tokens ?? 0;
-  const windowSize = health.context_window_tokens ?? 0;
-  if (
-    Number.isFinite(tokens) &&
-    Number.isFinite(windowSize) &&
-    tokens > 0 &&
-    windowSize > 0
-  ) {
-    const percent = Math.round((tokens * 100) / windowSize);
+  const percent = getContextHealthPercent(health);
+  if (percent !== null) {
     return translate(locale, "contextHealth.tooltipWithTokens", {
       level: levelLabel,
       turns,
