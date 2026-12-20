@@ -160,3 +160,11 @@ body,
 ::-webkit-scrollbar-thumb:hover {
   background: var(--scrollbar-thumb-hover);
 }
+
+.hydra-math-display .katex-display {
+  margin: 0;
+}
+
+.hydra-math-inline .katex {
+  font-size: 1.05em;
+}

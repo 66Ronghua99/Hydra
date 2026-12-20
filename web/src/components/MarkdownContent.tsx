@@ -1,14 +1,17 @@
 import React, { useCallback, useMemo, useRef, useState } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
 import { parseProjectFileLink, type ParsedFileLink } from "@hydra/protocol";
 import { MermaidBlock, isMermaidLanguage } from "./MermaidBlock.js";
+import { MathExpression } from "./MathExpression.js";
+import { getMathDisplayMode, preprocessMarkdownMath } from "./markdownMath.js";
 import { useTranslation } from "../i18n/index.js";
 
 const SAFE_EXTERNAL_HREF_RE = /^(https?:|mailto:)/i;
 const SAFE_IMAGE_SRC_RE = /^https?:/i;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
-const REMARK_PLUGINS = [remarkGfm];
+const REMARK_PLUGINS = [remarkGfm, remarkMath];
 
 export type ClassifiedMarkdownHref =
   | { kind: "file"; link: ParsedFileLink }
@@ -144,6 +147,7 @@ function MarkdownContentInner({ markdown, projectPath, isStreaming = false, onOp
   projectPathRef.current = projectPath;
   const onOpenFileLinkRef = useRef(onOpenFileLink);
   onOpenFileLinkRef.current = onOpenFileLink;
+  const normalizedMarkdown = useMemo(() => preprocessMarkdownMath(markdown), [markdown]);
 
   const urlTransform = useCallback((url: string, key: string): string => {
     const trimmed = url.trim();
@@ -164,6 +168,16 @@ function MarkdownContentInner({ markdown, projectPath, isStreaming = false, onOp
       ...STATIC_MARKDOWN_COMPONENTS,
       code({ className, children }) {
         const raw = String(children ?? "");
+        const mathMode = getMathDisplayMode(className);
+        if (mathMode) {
+          return (
+            <MathExpression
+              tex={raw.replace(/\n$/, "")}
+              displayMode={mathMode === "display"}
+              isStreaming={isStreaming}
+            />
+          );
+        }
         const isBlock = Boolean(className) || raw.includes("\n");
         if (!isBlock) {
           return (
@@ -215,7 +229,7 @@ function MarkdownContentInner({ markdown, projectPath, isStreaming = false, onOp
         urlTransform={urlTransform}
         components={components}
       >
-        {markdown}
+        {normalizedMarkdown}
       </ReactMarkdown>
     </div>
   );
