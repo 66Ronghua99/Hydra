@@ -9,6 +9,7 @@ import {
   type ParsedFileLink,
   type PostWorkroomMessageRequest,
   type PostWorkroomMessageResponse,
+  type PromptAttachment,
   type VaultKeyManager,
   type WorkroomMember,
   type WorkroomSummary,
@@ -122,7 +123,10 @@ export function WorkroomMemberView({
   }, [activeMachineId, workroom, inspectedMember, selectedHistoricalSession]);
 
   const handleSendToInspectedMember = useCallback(
-    async (text: string): Promise<{ ok: boolean; error?: string; locked?: boolean }> => {
+    async (
+      text: string,
+      attachments?: PromptAttachment[]
+    ): Promise<{ ok: boolean; error?: string; locked?: boolean }> => {
       if (!activeMachineId || !inspectedMember) {
         return { ok: false, error: t("memberView.errNoMember") };
       }
@@ -130,6 +134,7 @@ export function WorkroomMemberView({
         room_id: workroom.id,
         recipients: [inspectedMember.coworker_id],
         body_md: text,
+        ...(attachments && attachments.length > 0 ? { attachments } : {}),
       };
       const res = await dispatchSignedCoworkerAction<PostWorkroomMessageResponse>({
         client,
@@ -341,6 +346,7 @@ export function WorkroomMemberView({
               if (primary) onOpenWorkspaceMountDiff(primary);
             }}
             onCustomSendPrompt={handleSendToInspectedMember}
+            customSendSupportsAttachments={true}
             composerDisabled={
               Boolean(selectedHistoricalSession) ||
               workroom.status === "archived" ||
