@@ -25,10 +25,11 @@ import {
   getHistoricalMemberSessions,
   getWorkroomPrimaryWorkspace,
 } from "./coworkersState.js";
+import { Tooltip } from "../Tooltip.js";
 import {
   contextHealthBadgeClass,
   dispatchSignedCoworkerAction,
-  formatContextHealthLabel,
+  formatContextHealthBadgeText,
   formatContextHealthTooltip,
   formatRelativeTime,
   workroomMemberStatusDotClass,
@@ -217,17 +218,27 @@ export function WorkroomMemberView({
               </span>
             )}
 
-            {inspectedMember.session_id && inspectedMember.context_health && (
-              <span
-                data-testid={`member-view-context-health-${inspectedMember.coworker_id}`}
-                title={formatContextHealthTooltip(inspectedMember.context_health, locale)}
-                className={`hidden md:inline-flex items-center shrink-0 whitespace-nowrap rounded border px-1.5 py-0.5 text-[10px] font-medium ${contextHealthBadgeClass(
-                  inspectedMember.context_health.level
-                )}`}
-              >
-                {formatContextHealthLabel(inspectedMember.context_health.level, locale)}
-              </span>
-            )}
+            {inspectedMember.session_id &&
+              inspectedMember.context_health &&
+              (() => {
+                const tooltipText = formatContextHealthTooltip(
+                  inspectedMember.context_health,
+                  locale
+                );
+                return (
+                  <Tooltip content={tooltipText} side="bottom">
+                    <span
+                      data-testid={`member-view-context-health-${inspectedMember.coworker_id}`}
+                      aria-label={tooltipText}
+                      className={`hidden md:inline-flex items-center shrink-0 whitespace-nowrap tabular-nums rounded border px-1.5 py-0.5 text-[10px] font-medium ${contextHealthBadgeClass(
+                        inspectedMember.context_health.level
+                      )}`}
+                    >
+                      {formatContextHealthBadgeText(inspectedMember.context_health, locale)}
+                    </span>
+                  </Tooltip>
+                );
+              })()}
           </div>
 
           <div className="flex items-center gap-1 shrink-0">

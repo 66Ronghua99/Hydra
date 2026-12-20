@@ -111,15 +111,26 @@ test.describe("Workroom Context Telemetry & Auto-Rotate Setting", () => {
 
     await expect(railHealthBadge).toBeVisible({ timeout: 10_000 });
     await expect(railHealthBadge).toHaveText("Fresh");
-    await expect(railHealthBadge).toHaveAttribute("title", /1 turns/);
+    await expect(railHealthBadge).not.toHaveAttribute("title");
+    await railHealthBadge.hover();
+    const activeTooltip = page.locator('[role="tooltip"]');
+    await expect(activeTooltip).toBeVisible({ timeout: 5_000 });
+    await expect(activeTooltip).toContainText(/1 turns/);
+    await page.mouse.move(0, 0);
+    await expect(activeTooltip).toHaveCount(0);
 
-    // Verify Member Live View desktop control bar also shows the badge cleanly.
+    // Verify Member Live View desktop control bar also shows the badge cleanly with instant <Tooltip>.
     await rightRail.getByTestId("rail-member-tel-dev").locator("button").first().click();
     await expect(page.getByTestId("coworkers-member-view")).toBeVisible();
     const memberViewBadge = page.getByTestId("member-view-context-health-tel-dev");
     await expect(memberViewBadge).toBeVisible();
     await expect(memberViewBadge).toHaveText("Fresh");
-    await expect(memberViewBadge).toHaveAttribute("title", /1 turns/);
+    await expect(memberViewBadge).not.toHaveAttribute("title");
+    await memberViewBadge.hover();
+    await expect(activeTooltip).toBeVisible({ timeout: 5_000 });
+    await expect(activeTooltip).toContainText(/1 turns/);
+    await page.mouse.move(0, 0);
+    await expect(activeTooltip).toHaveCount(0);
 
     await page.getByTestId("member-view-back-btn").click();
     await expect(page.getByLabel("Workroom message input")).toBeVisible();
@@ -136,7 +147,12 @@ test.describe("Workroom Context Telemetry & Auto-Rotate Setting", () => {
     await expect(rightRail.getByTestId("rail-member-tel-dev")).toContainText("idle", {
       timeout: 20_000,
     });
-    await expect(railHealthBadge).toHaveAttribute("title", /2 turns/, { timeout: 10_000 });
+    await expect(railHealthBadge).toHaveAttribute("aria-label", /2 turns/, { timeout: 10_000 });
+    await railHealthBadge.hover();
+    await expect(activeTooltip).toBeVisible({ timeout: 5_000 });
+    await expect(activeTooltip).toContainText(/2 turns/);
+    await page.mouse.move(0, 0);
+    await expect(activeTooltip).toHaveCount(0);
 
     const memberCardOverflow = await rightRail
       .getByTestId("rail-member-tel-dev")
@@ -211,6 +227,28 @@ test.describe("Workroom Context Telemetry & Auto-Rotate Setting", () => {
     });
     await expect(railHealthBadge).toBeVisible({ timeout: 10_000 });
     await expect(railHealthBadge).toHaveText("Fresh");
-    await expect(railHealthBadge).toHaveAttribute("title", /1 turns/);
+    await expect(railHealthBadge).not.toHaveAttribute("title");
+    await railHealthBadge.hover();
+    await expect(activeTooltip).toBeVisible({ timeout: 5_000 });
+    await expect(activeTooltip).toContainText(/1 turns/);
+    await page.mouse.move(0, 0);
+
+    // 7. Mobile viewport (390x844) smoke check: right info drawer badge renders without horizontal overflow.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.getByTestId("mobile-right-rail-btn").click();
+    const mobileDrawer = page.getByRole("complementary", { name: "Workroom info drawer" });
+    await expect(mobileDrawer).toBeVisible({ timeout: 5_000 });
+    const mobileHealthBadge = mobileDrawer.getByTestId("member-context-health-tel-dev");
+    await expect(mobileHealthBadge).toBeVisible();
+    await expect(mobileHealthBadge).toHaveText("Fresh");
+    await expect(mobileHealthBadge).not.toHaveAttribute("title");
+    const mobileOverflow = await mobileDrawer
+      .getByTestId("rail-member-tel-dev")
+      .evaluate((el) => el.scrollWidth > el.clientWidth + 1);
+    expect(mobileOverflow).toBe(false);
+    const docOverflow = await page.evaluate(
+      () => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
+    );
+    expect(docOverflow).toBe(false);
   });
 });

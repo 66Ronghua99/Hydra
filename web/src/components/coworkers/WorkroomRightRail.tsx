@@ -38,11 +38,12 @@ import {
 import { getAddressedMembersForMessage } from "./roomFeedHelpers.js";
 import { applyMemberStatusToWorkroom } from "./coworkersState.js";
 import { WorkroomMemoryCard } from "./WorkroomMemoryCard.js";
+import { Tooltip } from "../Tooltip.js";
 import {
   contextHealthBadgeClass,
   coworkerCompositeKey,
   dispatchSignedCoworkerAction,
-  formatContextHealthLabel,
+  formatContextHealthBadgeText,
   formatContextHealthTooltip,
   formatCoworkerScopeLabel,
   formatWorkroomMemberStatus,
@@ -364,20 +365,30 @@ export function WorkroomRightRail({
                         )}
                       </div>
                       <div className="flex items-center gap-1 text-[10.5px] text-fg-muted min-w-0">
-                        <span className="truncate">
+                        <span className="truncate min-w-0">
                           @{member.coworker_id} · {memberStatusLabel}
                         </span>
-                        {member.session_id && member.context_health && (
-                          <span
-                            data-testid={`member-context-health-${member.coworker_id}`}
-                            title={formatContextHealthTooltip(member.context_health, locale)}
-                            className={`shrink-0 whitespace-nowrap rounded border px-1 py-0.25 text-[9.5px] font-medium ${contextHealthBadgeClass(
-                              member.context_health.level
-                            )}`}
-                          >
-                            {formatContextHealthLabel(member.context_health.level, locale)}
-                          </span>
-                        )}
+                        {member.session_id &&
+                          member.context_health &&
+                          (() => {
+                            const tooltipText = formatContextHealthTooltip(
+                              member.context_health,
+                              locale
+                            );
+                            return (
+                              <Tooltip content={tooltipText} side="top">
+                                <span
+                                  data-testid={`member-context-health-${member.coworker_id}`}
+                                  aria-label={tooltipText}
+                                  className={`shrink-0 whitespace-nowrap tabular-nums rounded border px-1 py-0.25 text-[9.5px] font-medium ${contextHealthBadgeClass(
+                                    member.context_health.level
+                                  )}`}
+                                >
+                                  {formatContextHealthBadgeText(member.context_health, locale)}
+                                </span>
+                              </Tooltip>
+                            );
+                          })()}
                         {unreadCount > 0 && (
                           <span
                             data-testid={`member-unread-badge-${member.coworker_id}`}
