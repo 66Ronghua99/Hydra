@@ -164,6 +164,7 @@ const (
 	ActionRemoveWorkroomMember  = "remove_workroom_member"
 	ActionSetWorkroomLead       = "set_workroom_lead"
 	ActionRefreshWorkroomMember = "refresh_workroom_member"
+	ActionRefreshWorkroomAll    = "refresh_workroom_all"
 	ActionAbortWorkroomMember   = "abort_workroom_member"
 
 	// Coworkers & Workrooms ephemeral live events
@@ -681,6 +682,7 @@ func IsControlWriteAction(action string) bool {
 		ActionRemoveWorkroomMember,
 		ActionSetWorkroomLead,
 		ActionRefreshWorkroomMember,
+		ActionRefreshWorkroomAll,
 		ActionAbortWorkroomMember:
 		return true
 	default:

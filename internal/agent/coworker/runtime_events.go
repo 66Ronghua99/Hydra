@@ -54,6 +54,7 @@ func (m *Manager) handleTurnFinished(key runtime.SessionKey, turnErr error) {
 	st := m.ensureMemberStateLocked(mk)
 	st.turnFinishedSeq++
 	m.stopTurnStallWatchLocked(st)
+	m.stopWrapupWatchLocked(st)
 	if st.aborted || !st.inFlight {
 		st.aborted = false
 		st.inFlight = false
@@ -64,6 +65,16 @@ func (m *Manager) handleTurnFinished(key runtime.SessionKey, turnErr error) {
 	explicitIdle := st.explicitIdle
 	nudgeAttempted := st.nudgeAttempted
 	watchdogTurn := st.watchdogTurn
+	wasWrappingUp := st.refreshPhase == refreshPhaseWrappingUp
+	wasQueuedWrapup := st.refreshPhase == refreshPhaseQueuedForWrapup
+	queuedRefreshNote := st.pendingRefreshNote
+	if wasWrappingUp {
+		// Atomically claim sole ownership of Phase 1 wrap-up finalization so a
+		// concurrent wrapupTimeout or forceResetMember cannot also rotate.
+		st.refreshPhase = refreshPhaseNone
+		st.pendingRefreshNote = ""
+		st.turnGen++
+	}
 	m.mu.Unlock()
 
 	room, err := m.store.GetWorkroom(mk.roomID)
@@ -84,12 +95,52 @@ func (m *Manager) handleTurnFinished(key runtime.SessionKey, turnErr error) {
 
 	// 1. Deferred Context Refresh takes highest priority on turn completion.
 	if strings.TrimSpace(memberRT.PendingRefreshSummary) != "" {
+		m.mu.Lock()
+		if cur, exists := m.members[mk]; exists {
+			cur.refreshPhase = refreshPhaseNone
+			cur.pendingRefreshNote = ""
+		}
+		m.mu.Unlock()
 		m.executeDeferredRefresh(mk.roomID, mk.coworkerID, memberRT.PendingRefreshSummary, memberRT.PendingRefreshContinue)
+		return
+	}
+
+	// 1b. Graceful Refresh Phase 1 completion without explicit `hydra coworker refresh` CLI call:
+	//     NEVER trigger Silent Turn Nudge; extract final assistant text (or safe fallback) and rotate cleanly.
+	if wasWrappingUp {
+		m.mu.Lock()
+		if cur, exists := m.members[mk]; exists {
+			cur.refreshPhase = refreshPhaseNone
+			cur.pendingRefreshNote = ""
+		}
+		m.mu.Unlock()
+		summary := ""
+		if turnErr != nil {
+			summary = gracefulRefreshTimeoutSummary
+		} else if extracted := strings.TrimSpace(m.extractFinalAssistantText(key, room, member)); extracted != "" {
+			if len(extracted) > 4*1024 {
+				extracted = truncateUTF8Bytes(extracted, 4*1024)
+			}
+			summary = extracted
+		} else {
+			summary = gracefulRefreshFallbackSummary
+		}
+		m.completeRefreshWithSummary(mk.roomID, mk.coworkerID, summary, "")
 		return
 	}
 
 	// 2. Turn Error handling.
 	if turnErr != nil {
+		if wasQueuedWrapup {
+			m.mu.Lock()
+			if cur, exists := m.members[mk]; exists {
+				cur.refreshPhase = refreshPhaseNone
+				cur.pendingRefreshNote = ""
+			}
+			m.mu.Unlock()
+			m.completeRefreshWithSummary(mk.roomID, mk.coworkerID, "Context reset after turn error during queued refresh.", "")
+			return
+		}
 		errStatus := MemberStatusError
 		errMsg := turnErr.Error()
 		fails := member.ConsecutiveFailures + 1
@@ -103,6 +154,48 @@ func (m *Manager) handleTurnFinished(key runtime.SessionKey, turnErr error) {
 			m.emitMemberStatus(mk.roomID, updated)
 			m.notifyMemberFailure(room, updated, turnErr)
 		}
+		return
+	}
+
+	// 2b. Queued Graceful Refresh transitions directly into Phase 1 wrap-up turn right after
+	//     the in-flight business turn completes (before draining unread inbox messages).
+	if wasQueuedWrapup && room.Status != WorkroomStatusArchived && !m.isReadOnly() {
+		if sentCount == 0 && !explicitIdle {
+			if fallbackText := m.extractFinalAssistantText(key, room, member); fallbackText != "" {
+				recipient := "@owner"
+				if room.LeadCoworkerID != "" && room.LeadCoworkerID != member.CoworkerID {
+					recipient = room.LeadCoworkerID
+				}
+				_, _, _ = m.PostMessage(m.baseCtx(), PostMessageInput{
+					RoomID:     room.ID,
+					SenderType: SenderTypeCoworker,
+					SenderID:   member.CoworkerID,
+					Recipients: []string{recipient},
+					Kind:       MessageKindFallbackReply,
+					BodyMD:     fallbackText,
+				})
+			}
+		}
+		m.mu.Lock()
+		cur := m.ensureMemberStateLocked(mk)
+		cur.inFlight = true
+		cur.refreshPhase = refreshPhaseWrappingUp
+		cur.pendingRefreshNote = queuedRefreshNote
+		cur.sentInCurrentTurn = 0
+		cur.explicitIdle = false
+		cur.nudgeAttempted = false
+		cur.watchdogTurn = false
+		cur.aborted = false
+		cur.turnGen++
+		cur.turnStartedAt = m.nowTime()
+		wrapGen := cur.turnGen
+		m.mu.Unlock()
+
+		m.wg.Add(1)
+		go func() {
+			defer m.wg.Done()
+			m.runGracefulWrapupTurn(mk.roomID, mk.coworkerID, wrapGen, queuedRefreshNote)
+		}()
 		return
 	}
 
@@ -250,7 +343,7 @@ func (m *Manager) buildMemberCLIPrefix(roomID, coworkerID string) string {
 	tokenFilePath := ""
 	if m.store != nil {
 		if tok, err := m.store.GetWorkroomToken(roomID); err == nil && tok != "" {
-			if tf, werr := m.writeRoomTokenFile(roomID, tok); werr == nil {
+			if tf, werr := m.writeMemberTokenFile(roomID, coworkerID, tok); werr == nil {
 				tokenFilePath = tf
 			}
 		}

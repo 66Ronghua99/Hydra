@@ -1459,15 +1459,61 @@ func TestCoworkerProtocolActionsAndSerialization(t *testing.T) {
 		ActionRemoveWorkroomMember,
 		ActionSetWorkroomLead,
 		ActionRefreshWorkroomMember,
+		ActionRefreshWorkroomAll,
 		ActionAbortWorkroomMember,
 	}
-	if len(writeActions) != 18 {
-		t.Fatalf("expected 18 coworker write actions, got %d", len(writeActions))
+	if len(writeActions) != 19 {
+		t.Fatalf("expected 19 coworker write actions, got %d", len(writeActions))
 	}
 	for _, a := range writeActions {
 		if !IsControlWriteAction(a) {
 			t.Fatalf("expected coworker write action %q to require signed write", a)
 		}
+	}
+
+	// Byte-for-byte Go/TS canonical signing parity for refresh_workroom_member (mode+note) and refresh_workroom_all.
+	refMemberPayload, _ := json.Marshal(RefreshWorkroomMemberRequest{
+		RoomID:         "rm-1a2b3c4d",
+		CoworkerID:     "video-editor",
+		HandoffSummary: "Phase 1 cut approved",
+		Mode:           "graceful",
+		Note:           "Checkpoint before final render",
+	})
+	refMemberCanon, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-ref-1",
+		MachineID: "m-01",
+		Action:    ActionRefreshWorkroomMember,
+		IssuedAt:  1796220205,
+		Nonce:     "nonce-ref-1",
+		Payload:   refMemberPayload,
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(refresh_workroom_member): %v", err)
+	}
+	wantRefMember := `{"action":"refresh_workroom_member","issued_at":1796220205,"machine_id":"m-01","nonce":"nonce-ref-1","payload":{"coworker_id":"video-editor","handoff_summary":"Phase 1 cut approved","mode":"graceful","note":"Checkpoint before final render","room_id":"rm-1a2b3c4d"},"req_id":"req-ref-1"}`
+	if string(refMemberCanon) != wantRefMember {
+		t.Fatalf("refresh_workroom_member canonical mismatch:\n got: %s\nwant: %s", string(refMemberCanon), wantRefMember)
+	}
+
+	refAllPayload, _ := json.Marshal(RefreshWorkroomAllRequest{
+		RoomID: "rm-1a2b3c4d",
+		Mode:   "graceful",
+		Note:   "Sprint boundary rotation",
+	})
+	refAllCanon, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-refall-1",
+		MachineID: "m-01",
+		Action:    ActionRefreshWorkroomAll,
+		IssuedAt:  1796220206,
+		Nonce:     "nonce-refall-1",
+		Payload:   refAllPayload,
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(refresh_workroom_all): %v", err)
+	}
+	wantRefAll := `{"action":"refresh_workroom_all","issued_at":1796220206,"machine_id":"m-01","nonce":"nonce-refall-1","payload":{"mode":"graceful","note":"Sprint boundary rotation","room_id":"rm-1a2b3c4d"},"req_id":"req-refall-1"}`
+	if string(refAllCanon) != wantRefAll {
+		t.Fatalf("refresh_workroom_all canonical mismatch:\n got: %s\nwant: %s", string(refAllCanon), wantRefAll)
 	}
 
 	readActions := []string{

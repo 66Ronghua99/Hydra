@@ -4,6 +4,7 @@ import {
   Loader2,
   Pause,
   Play,
+  RefreshCw,
   RotateCcw,
   Settings2,
   SlidersHorizontal,
@@ -12,6 +13,7 @@ import {
 import {
   ActionArchiveWorkroom,
   ActionPauseWorkroom,
+  ActionRefreshWorkroomAll,
   ActionResumeWorkroom,
   ActionUnarchiveWorkroom,
   ActionUpdateWorkroom,
@@ -138,12 +140,12 @@ export function WorkroomStageHeader({
           hideBarOnMobile ? "hidden lg:flex" : "flex"
         }`}
       >
-        <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+        <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 overflow-hidden">
           {/* Dual Perspective Switcher */}
           <div
             role="tablist"
             aria-label={t("workroom.perspectiveAria")}
-            className="inline-flex items-center rounded-lg border border-line-subtle bg-surface-subtle p-0.5 min-w-0"
+            className="inline-flex items-center rounded-lg border border-line-subtle bg-surface-subtle p-0.5 shrink-0"
           >
             <button
               type="button"
@@ -173,7 +175,7 @@ export function WorkroomStageHeader({
                   : "text-fg-muted hover:text-fg-secondary"
               }`}
             >
-              <span className="hidden sm:inline">
+              <span className="hidden sm:inline max-w-[140px] lg:max-w-[160px] xl:max-w-[175px] truncate">
                 {inspectedMember
                   ? t("workroom.perspective.memberLive", { id: inspectedMember.coworker_id })
                   : t("workroom.perspective.member")}
@@ -186,13 +188,36 @@ export function WorkroomStageHeader({
             </button>
           </div>
 
-          <span className="hidden sm:inline text-xs font-medium text-fg-secondary truncate">
+          <span className="hidden 2xl:inline text-xs font-medium text-fg-secondary truncate">
             {workroom.title}
           </span>
         </div>
 
         {/* Quick Room Lifecycle & Mobile Info Drawer Controls */}
         <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+          {workroom.status !== "archived" && workroom.members.length > 0 && (
+            <button
+              type="button"
+              data-testid="workroom-refresh-all-btn"
+              disabled={roomActionBusy !== null || writesDisabled}
+              onClick={() =>
+                void onRunLifecycleAction("refresh-all", ActionRefreshWorkroomAll, {
+                  room_id: workroom.id,
+                  mode: "graceful",
+                })
+              }
+              title={t("workroom.action.refreshAllTitle")}
+              aria-label={t("workroom.action.refreshAllTitle")}
+              className="h-7 w-7 2xl:w-auto justify-center px-0 2xl:px-2 inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover disabled:opacity-40 text-[11px] font-medium text-fg-secondary transition"
+            >
+              {roomActionBusy === "refresh-all" ? (
+                <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+              ) : (
+                <RefreshCw className="h-3 w-3 shrink-0" />
+              )}
+              <span className="hidden 2xl:inline">{t("workroom.action.refreshAll")}</span>
+            </button>
+          )}
           {workroom.status === "active" && (
             <button
               type="button"
@@ -204,10 +229,10 @@ export function WorkroomStageHeader({
               }
               title={t("workroom.action.pauseTitle")}
               aria-label={t("workroom.action.pauseTitle")}
-              className="h-7 w-7 sm:w-auto justify-center px-0 sm:px-2 inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover disabled:opacity-40 text-[11px] font-medium text-fg-secondary transition"
+              className="h-7 w-7 2xl:w-auto justify-center px-0 2xl:px-2 inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover disabled:opacity-40 text-[11px] font-medium text-fg-secondary transition"
             >
               <Pause className="h-3 w-3 shrink-0" />
-              <span className="hidden sm:inline">{t("workroom.action.pause")}</span>
+              <span className="hidden 2xl:inline">{t("workroom.action.pause")}</span>
             </button>
           )}
           {(workroom.status === "paused" || workroom.status === "completed") && (
@@ -221,10 +246,10 @@ export function WorkroomStageHeader({
               }
               title={t("workroom.action.resumeTitle")}
               aria-label={t("workroom.action.resumeTitle")}
-              className="h-7 w-7 sm:w-auto justify-center px-0 sm:px-2 inline-flex items-center gap-1 rounded-lg border border-success-line bg-success-subtle hover:opacity-90 disabled:opacity-40 text-[11px] font-medium text-success transition"
+              className="h-7 w-7 2xl:w-auto justify-center px-0 2xl:px-2 inline-flex items-center gap-1 rounded-lg border border-success-line bg-success-subtle hover:opacity-90 disabled:opacity-40 text-[11px] font-medium text-success transition"
             >
               <Play className="h-3 w-3 shrink-0" />
-              <span className="hidden sm:inline">{t("workroom.action.resume")}</span>
+              <span className="hidden 2xl:inline">{t("workroom.action.resume")}</span>
             </button>
           )}
           {workroom.status !== "archived" ? (
@@ -238,10 +263,10 @@ export function WorkroomStageHeader({
               }
               title={t("workroom.action.archiveTitle")}
               aria-label={t("workroom.action.archiveTitle")}
-              className="h-7 w-7 sm:w-auto justify-center px-0 sm:px-2 inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover disabled:opacity-40 text-[11px] font-medium text-fg-muted transition"
+              className="h-7 w-7 2xl:w-auto justify-center px-0 2xl:px-2 inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover disabled:opacity-40 text-[11px] font-medium text-fg-muted transition"
             >
               <Archive className="h-3 w-3 shrink-0" />
-              <span className="hidden sm:inline">{t("workroom.action.archive")}</span>
+              <span className="hidden 2xl:inline">{t("workroom.action.archive")}</span>
             </button>
           ) : (
             <button
@@ -255,14 +280,14 @@ export function WorkroomStageHeader({
               }
               title={t("workroom.action.unarchiveTitle")}
               aria-label={t("workroom.action.unarchiveTitle")}
-              className="h-7 w-7 sm:w-auto justify-center px-0 sm:px-2 inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover disabled:opacity-40 text-[11px] font-medium text-fg-secondary transition"
+              className="h-7 w-7 2xl:w-auto justify-center px-0 2xl:px-2 inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover disabled:opacity-40 text-[11px] font-medium text-fg-secondary transition"
             >
               {roomActionBusy === "unarchive" ? (
                 <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
               ) : (
                 <RotateCcw className="h-3 w-3 shrink-0" />
               )}
-              <span className="hidden sm:inline">{t("workroom.action.unarchive")}</span>
+              <span className="hidden 2xl:inline">{t("workroom.action.unarchive")}</span>
             </button>
           )}
           <button

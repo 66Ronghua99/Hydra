@@ -275,11 +275,12 @@ export function WorkroomMemberView({
                     {
                       room_id: workroom.id,
                       coworker_id: inspectedMember.coworker_id,
+                      mode: "graceful",
                     }
                   )
                 }
                 aria-label={t("rightRail.refreshContext")}
-                title={t("rightRail.refreshContext")}
+                title={t("rightRail.refreshContextTitle")}
                 className="h-8 w-8 sm:w-auto sm:px-2 shrink-0 inline-flex items-center justify-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover disabled:opacity-40 text-[11px] font-medium text-fg-secondary transition"
               >
                 <RefreshCw className="h-3.5 w-3.5 sm:h-3 sm:w-3 shrink-0" />

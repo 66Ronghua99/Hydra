@@ -184,6 +184,7 @@ describe("WorkroomStageHeader", () => {
 
     expect(html).toContain('data-testid="perspective-tab-feed"');
     expect(html).toContain('data-testid="perspective-tab-member"');
+    expect(html).toContain('data-testid="workroom-refresh-all-btn"');
     expect(html).toContain('title="Pause autonomous turns"');
     expect(html).toContain('title="Archive workroom"');
     expect(html).toContain("Failed to pause room");

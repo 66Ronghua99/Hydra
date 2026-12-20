@@ -173,7 +173,7 @@ func TestUnarchiveWorkroom_StateMachineWorktreeValidationAndRollback(t *testing.
 	if _, err := h.mgr.ArchiveWorkroom(ctx, protocol.ArchiveWorkroomRequest{RoomID: noWSRoom.ID}); err != nil {
 		t.Fatalf("ArchiveWorkroom: %v", err)
 	}
-	tokPath := filepath.Join(h.mgr.roomTokenDir(), noWSRoom.ID+".tok")
+	tokPath := filepath.Join(h.mgr.roomTokenDir(), noWSRoom.ID+"__lead.tok")
 	if _, err := os.Stat(tokPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected token file deleted after archive, stat err=%v", err)
 	}
@@ -214,8 +214,8 @@ func TestUnarchiveWorkroom_StateMachineWorktreeValidationAndRollback(t *testing.
 	if err != nil {
 		t.Fatalf("GetWorkroomToken: %v", err)
 	}
-	if strings.TrimSpace(string(rawTok)) != dbTok {
-		t.Fatalf("restored token mismatch")
+	if strings.TrimSpace(string(rawTok)) != DeriveMemberToken(dbTok, "lead") {
+		t.Fatalf("restored derived token mismatch")
 	}
 
 	// 2. Room with managed Git worktree: archive (keep worktree) -> unarchive succeeds.
@@ -269,7 +269,7 @@ func TestUnarchiveWorkroom_StateMachineWorktreeValidationAndRollback(t *testing.
 	if _, err := os.Stat(wtPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("worktree must NOT be auto-recreated on failed unarchive, stat err=%v", err)
 	}
-	wtTokPath := filepath.Join(h.mgr.roomTokenDir(), wtRoom.ID+".tok")
+	wtTokPath := filepath.Join(h.mgr.roomTokenDir(), wtRoom.ID+"__lead.tok")
 	if _, err := os.Stat(wtTokPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("token file must NOT be created when worktree validation fails, stat err=%v", err)
 	}
@@ -308,7 +308,7 @@ func TestUnarchiveWorkroom_StateMachineWorktreeValidationAndRollback(t *testing.
 	if _, err := h.mgr.UnarchiveWorkroom(ctx, protocol.UnarchiveWorkroomRequest{RoomID: rollbackRoom.ID}); err == nil {
 		t.Fatalf("expected UnarchiveWorkroom to fail when DB update aborts")
 	}
-	rbTokPath := filepath.Join(h.mgr.roomTokenDir(), rollbackRoom.ID+".tok")
+	rbTokPath := filepath.Join(h.mgr.roomTokenDir(), rollbackRoom.ID+"__lead.tok")
 	if _, err := os.Stat(rbTokPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected token file rolled back via CleanupRoomTokenFile after DB failure, stat err=%v", err)
 	}

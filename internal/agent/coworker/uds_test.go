@@ -177,6 +177,10 @@ func TestUDSAuthenticationAntiSpoofingAndEndpoints(t *testing.T) {
 
 	tokA, _ := st.GetWorkroomToken(roomA.ID)
 	tokB, _ := st.GetWorkroomToken(roomB.ID)
+	leadTokA := DeriveMemberToken(tokA, "lead")
+	devTokA := DeriveMemberToken(tokA, "dev")
+	outsiderTokA := DeriveMemberToken(tokA, "outsider")
+	outsiderTokB := DeriveMemberToken(tokB, "outsider")
 
 	sockBase, err := os.MkdirTemp("/tmp", "hcw-*")
 	if err != nil {
@@ -208,9 +212,29 @@ func TestUDSAuthenticationAntiSpoofingAndEndpoints(t *testing.T) {
 		t.Fatalf("expected 401 on wrong token, got %d", code)
 	}
 
+	// 2b. Raw (non-derived) roomToken MUST be rejected with 401.
+	code, _ = doUDSPost(t, client, "/v1/coworker/idle", map[string]string{
+		HeaderRoomToken:  tokA,
+		HeaderRoomID:     roomA.ID,
+		HeaderCoworkerID: "lead",
+	}, map[string]any{})
+	if code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when presenting raw room token instead of derived member token, got %d", code)
+	}
+
+	// 2c. Cross-member spoofing inside same room (Member A's derived token claiming Member B) -> 401!
+	code, _ = doUDSPost(t, client, "/v1/coworker/idle", map[string]string{
+		HeaderRoomToken:  leadTokA,
+		HeaderRoomID:     roomA.ID,
+		HeaderCoworkerID: "dev",
+	}, map[string]any{})
+	if code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on same-room cross-member token spoof (lead token as dev), got %d", code)
+	}
+
 	// 3. Cross-room token spoofing (Room B token claiming Room A) -> 401.
 	code, _ = doUDSPost(t, client, "/v1/coworker/idle", map[string]string{
-		HeaderRoomToken:  tokB,
+		HeaderRoomToken:  outsiderTokB,
 		HeaderRoomID:     roomA.ID,
 		HeaderCoworkerID: "lead",
 	}, map[string]any{})
@@ -218,9 +242,9 @@ func TestUDSAuthenticationAntiSpoofingAndEndpoints(t *testing.T) {
 		t.Fatalf("expected 401 on cross-room token spoof, got %d", code)
 	}
 
-	// 4. Non-member coworker spoofing -> 403.
+	// 4. Non-member coworker spoofing even with derived token -> 403.
 	code, _ = doUDSPost(t, client, "/v1/coworker/idle", map[string]string{
-		HeaderRoomToken:  tokA,
+		HeaderRoomToken:  outsiderTokA,
 		HeaderRoomID:     roomA.ID,
 		HeaderCoworkerID: "outsider",
 	}, map[string]any{})
@@ -229,12 +253,12 @@ func TestUDSAuthenticationAntiSpoofingAndEndpoints(t *testing.T) {
 	}
 
 	leadHeaders := map[string]string{
-		HeaderRoomToken:  tokA,
+		HeaderRoomToken:  leadTokA,
 		HeaderRoomID:     roomA.ID,
 		HeaderCoworkerID: "lead",
 	}
 	devHeaders := map[string]string{
-		HeaderRoomToken:  tokA,
+		HeaderRoomToken:  devTokA,
 		HeaderRoomID:     roomA.ID,
 		HeaderCoworkerID: "dev",
 	}
@@ -340,7 +364,7 @@ func TestUDSAuthenticationAntiSpoofingAndEndpoints(t *testing.T) {
 
 	// 10. Solo member in 1-member room IS allowed to complete.
 	soloHeaders := map[string]string{
-		HeaderRoomToken:  tokB,
+		HeaderRoomToken:  outsiderTokB,
 		HeaderRoomID:     roomB.ID,
 		HeaderCoworkerID: "outsider",
 	}

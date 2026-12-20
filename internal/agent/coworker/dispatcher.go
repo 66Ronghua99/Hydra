@@ -51,6 +51,9 @@ type ManagerConfig struct {
 	TurnStallTimeout       time.Duration
 	TurnStallPollInterval  time.Duration
 	AbortSettleTimeout     time.Duration
+	WrapupTimeout          time.Duration
+	MaxMemoryWritesPerTurn int
+	MaxMemoryWritesPerHour int
 	EphemeralImageTTL      time.Duration
 	EphemeralImageMaxBytes int
 	Store                  *Store
@@ -116,6 +119,12 @@ type memberTurnState struct {
 	watchdogTurn         bool
 	aborted              bool
 	sessionKey           runtime.SessionKey
+	refreshPhase         refreshPhase
+	pendingRefreshNote   string
+	wrapupCancel         context.CancelFunc
+	memWritesTurnGen     uint64
+	memWritesInTurn      int
+	memWriteTimes        []time.Time
 }
 
 // Manager orchestrates persistent Coworker sessions, Addressed Actor Mailboxes,
@@ -129,6 +138,9 @@ type Manager struct {
 	turnStallTimeout       time.Duration
 	turnStallPollInterval  time.Duration
 	abortSettleTimeout     time.Duration
+	wrapupTimeout          time.Duration
+	maxMemWritesPerTurn    int
+	maxMemWritesPerHour    int
 	ephemeralImageTTL      time.Duration
 	ephemeralImageMaxBytes int
 	nowFn                  func() time.Time
@@ -207,6 +219,9 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		turnStallTimeout:       stallTimeout,
 		turnStallPollInterval:  stallPoll,
 		abortSettleTimeout:     abortSettle,
+		wrapupTimeout:          cfg.WrapupTimeout,
+		maxMemWritesPerTurn:    cfg.MaxMemoryWritesPerTurn,
+		maxMemWritesPerHour:    cfg.MaxMemoryWritesPerHour,
 		ephemeralImageTTL:      cfg.EphemeralImageTTL,
 		ephemeralImageMaxBytes: cfg.EphemeralImageMaxBytes,
 		store:                  cfg.Store,
@@ -772,24 +787,14 @@ func (m *Manager) RequestRefresh(ctx context.Context, roomID, coworkerID, summar
 
 // CoworkerMemory reads ("show") or appends ("append") to a coworker's own MEMORY.md.
 func (m *Manager) CoworkerMemory(roomID, coworkerID, action, entry string) (string, error) {
-	member, err := m.store.GetWorkroomMember(roomID, coworkerID)
+	res, err := m.CoworkerMemoryOp(roomID, coworkerID, CoworkerMemoryInput{
+		Action: action,
+		Entry:  entry,
+	})
 	if err != nil {
 		return "", err
 	}
-	switch strings.ToLower(strings.TrimSpace(action)) {
-	case "", "show":
-		return m.roster.ReadMemory(member.ScopeRoot, member.CoworkerID)
-	case "append":
-		if m.isReadOnly() {
-			return "", fmt.Errorf("%w: machine is in read-only mode", ErrReadOnly)
-		}
-		if strings.TrimSpace(entry) == "" {
-			return "", fmt.Errorf("%w: memory append entry is required", ErrInvalidInput)
-		}
-		return m.roster.AppendMemory(member.ScopeRoot, member.CoworkerID, entry)
-	default:
-		return "", fmt.Errorf("%w: unsupported memory action %q (want show or append)", ErrInvalidInput, action)
-	}
+	return res.MemoryMD, nil
 }
 
 // CompleteWorkroom marks a Workroom completed. Authorized only for the Room Lead
@@ -866,6 +871,12 @@ func (m *Manager) abortMemberInternal(ctx context.Context, roomID, coworkerID st
 	m.mu.Lock()
 	st := m.ensureMemberStateLocked(mk)
 	m.stopTurnStallWatchLocked(st)
+	m.stopWrapupWatchLocked(st)
+	st.delivering = false
+	st.deferredTurnFinished = false
+	st.deferredTurnErr = nil
+	st.refreshPhase = refreshPhaseNone
+	st.pendingRefreshNote = ""
 	wasActive := st.inFlight || member.Status == MemberStatusRunning || member.Status == MemberStatusWaitingInput
 	if wasActive {
 		st.aborted = true
@@ -1164,9 +1175,9 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 
 	patch := m.buildRuntimePatch(detail, cli, isMemberRO, additionalDirs)
 
-	// Always ensure the 0600 room token file exists before launching/resuming a turn,
+	// Always ensure the 0600 per-member derived token file exists before launching/resuming a turn,
 	// even when needsBootstrap is false, so resumed sessions self-heal if the file was removed.
-	tokenFilePath, err := m.writeRoomTokenFile(room.ID, roomToken)
+	tokenFilePath, err := m.writeMemberTokenFile(room.ID, member.CoworkerID, roomToken)
 	if err != nil {
 		m.handleDeliveryError(room, member, fmt.Errorf("write workroom token file: %w", err))
 		return
@@ -1378,6 +1389,7 @@ func (m *Manager) clearInFlight(roomID, coworkerID string) {
 	m.mu.Lock()
 	if st, ok := m.members[mk]; ok {
 		m.stopTurnStallWatchLocked(st)
+		m.stopWrapupWatchLocked(st)
 		st.inFlight = false
 	}
 	m.mu.Unlock()

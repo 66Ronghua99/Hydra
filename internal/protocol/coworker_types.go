@@ -473,17 +473,40 @@ type SetWorkroomLeadResponse struct {
 	Workroom WorkroomSummary `json:"workroom"`
 }
 
-// RefreshWorkroomMemberRequest rotates a Workroom member's underlying CLI session with a handoff summary.
+// RefreshWorkroomMemberRequest rotates a Workroom member's underlying CLI session.
+// Mode defaults to "graceful" (two-phase wrap-up + rotate) and supports "force" (immediate hard reset).
 type RefreshWorkroomMemberRequest struct {
 	RoomID         string `json:"room_id"`
 	CoworkerID     string `json:"coworker_id"`
 	HandoffSummary string `json:"handoff_summary,omitempty"`
+	Mode           string `json:"mode,omitempty"` // "graceful" (default) | "force"
+	Note           string `json:"note,omitempty"`
 }
 
-// RefreshWorkroomMemberResponse returns the refreshed member state.
+// RefreshWorkroomMemberResponse returns the refreshed member state and refresh disposition.
 type RefreshWorkroomMemberResponse struct {
 	OK     bool           `json:"ok"`
+	Mode   string         `json:"mode,omitempty"`
+	Status string         `json:"status,omitempty"` // "wrapping_up" | "queued" | "reset" | "skipped"
 	Member WorkroomMember `json:"member"`
+}
+
+// RefreshWorkroomAllRequest triggers a coordinated context refresh across all members of a Workroom.
+type RefreshWorkroomAllRequest struct {
+	RoomID string `json:"room_id"`
+	Mode   string `json:"mode,omitempty"` // "graceful" (default) | "force"
+	Note   string `json:"note,omitempty"`
+}
+
+// RefreshWorkroomAllResponse returns per-member refresh dispositions and the latest Workroom snapshot.
+type RefreshWorkroomAllResponse struct {
+	OK         bool            `json:"ok"`
+	Mode       string          `json:"mode,omitempty"`
+	WrappingUp []string        `json:"wrapping_up,omitempty"`
+	Queued     []string        `json:"queued,omitempty"`
+	Reset      []string        `json:"reset,omitempty"`
+	Skipped    []string        `json:"skipped,omitempty"`
+	Workroom   WorkroomSummary `json:"workroom"`
 }
 
 // AbortWorkroomMemberRequest aborts an in-flight turn for a Workroom member.
