@@ -614,12 +614,38 @@ func (c *Client) LoginInteractive(ctx context.Context, stdout, stderr io.Writer)
 	}
 	args = append(args, "up")
 	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Env = SanitizedSubprocessEnv(os.Environ())
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("tailscale up failed: %w", err)
 	}
 	return nil
+}
+
+// SanitizedSubprocessEnv returns a copy of base with Hydra/ACtrls secret environment
+// variables stripped so third-party CLIs and long-lived daemons never inherit credentials.
+func SanitizedSubprocessEnv(base []string) []string {
+	out := make([]string, 0, len(base))
+	for _, kv := range base {
+		idx := strings.IndexByte(kv, '=')
+		if idx > 0 {
+			switch kv[:idx] {
+			case "HYDRA_PASSWORD",
+				"HYDRA_VAULT_PASSPHRASE",
+				"HYDRA_ENROLL_TOKEN",
+				"HYDRA_RUN_TOKEN",
+				"HYDRA_ROOM_TOKEN",
+				"ACTRLS_PASSWORD",
+				"ACTRLS_VAULT_PASSPHRASE",
+				"ACTRLS_ENROLL_TOKEN",
+				"ACTRLS_RUN_TOKEN":
+				continue
+			}
+		}
+		out = append(out, kv)
+	}
+	return out
 }
 
 func validateLoopbackHTTPTarget(raw string) (string, error) {
@@ -722,6 +748,7 @@ func (c *Client) run(ctx context.Context, subArgs ...string) ([]byte, error) {
 	args = append(args, subArgs...)
 
 	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Env = SanitizedSubprocessEnv(os.Environ())
 	var stdout, stderr limitedBuffer
 	stdout.max = maxCLIOutputBytes
 	stderr.max = 64 << 10

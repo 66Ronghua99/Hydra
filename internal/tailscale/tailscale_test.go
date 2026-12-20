@@ -3,6 +3,7 @@ package tailscale
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -326,5 +327,74 @@ func TestEnsurePrivateDirAndBuildRootlessDaemonArgs(t *testing.T) {
 	_ = os.Chmod(statePath, 0o644)
 	if _, err := BuildRootlessDaemonArgs(sockPath, statePath); err == nil {
 		t.Fatalf("BuildRootlessDaemonArgs expected failure for 0644 state file")
+	}
+}
+
+func TestSanitizedSubprocessEnvAndTailscaleClientStripsSecrets(t *testing.T) {
+	t.Setenv("HYDRA_PASSWORD", "pw-secret")
+	t.Setenv("HYDRA_VAULT_PASSPHRASE", "vault-secret")
+	t.Setenv("HYDRA_ENROLL_TOKEN", "tok-secret")
+	t.Setenv("ACTRLS_PASSWORD", "legacy-pw")
+	t.Setenv("ACTRLS_VAULT_PASSPHRASE", "legacy-vault")
+	t.Setenv("ACTRLS_ENROLL_TOKEN", "legacy-tok")
+	t.Setenv("HYDRA_SAFE_TEST_VAR", "keep-me")
+
+	sanitized := SanitizedSubprocessEnv(os.Environ())
+	joined := "\n" + strings.Join(sanitized, "\n") + "\n"
+	for _, forbidden := range []string{
+		"HYDRA_PASSWORD=",
+		"HYDRA_VAULT_PASSPHRASE=",
+		"HYDRA_ENROLL_TOKEN=",
+		"ACTRLS_PASSWORD=",
+		"ACTRLS_VAULT_PASSPHRASE=",
+		"ACTRLS_ENROLL_TOKEN=",
+	} {
+		if strings.Contains(joined, "\n"+forbidden) {
+			t.Fatalf("SanitizedSubprocessEnv leaked %s", forbidden)
+		}
+	}
+	if !strings.Contains(joined, "\nHYDRA_SAFE_TEST_VAR=keep-me\n") {
+		t.Fatalf("SanitizedSubprocessEnv unexpectedly stripped non-secret env var")
+	}
+
+	base, err := os.MkdirTemp("/tmp", "hts-env-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	defer os.RemoveAll(base)
+
+	envAudit := filepath.Join(base, "env.log")
+	stubBin := filepath.Join(base, "tailscale")
+	stub := fmt.Sprintf(`#!/bin/sh
+printf '%%s|PW=%%s|VAULT=%%s|TOK=%%s|LPW=%%s|LVAULT=%%s|LTOK=%%s\n' "$*" "$HYDRA_PASSWORD" "$HYDRA_VAULT_PASSPHRASE" "$HYDRA_ENROLL_TOKEN" "$ACTRLS_PASSWORD" "$ACTRLS_VAULT_PASSPHRASE" "$ACTRLS_ENROLL_TOKEN" >> %q
+case "$1" in
+  status)
+    printf '%%s\n' '{"BackendState":"Running","Self":{"HostName":"h","DNSName":"h.ts.net.","Online":true}}'
+    ;;
+  up)
+    echo "ok"
+    ;;
+esac
+`, envAudit)
+	if err := os.WriteFile(stubBin, []byte(stub), 0o700); err != nil {
+		t.Fatalf("WriteFile stub: %v", err)
+	}
+
+	c := &Client{Bin: stubBin}
+	ctx := context.Background()
+	if _, err := c.Status(ctx); err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if err := c.LoginInteractive(ctx, nil, nil); err != nil {
+		t.Fatalf("LoginInteractive: %v", err)
+	}
+	raw, err := os.ReadFile(envAudit)
+	if err != nil {
+		t.Fatalf("ReadFile envAudit: %v", err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if !strings.HasSuffix(line, "|PW=|VAULT=|TOK=|LPW=|LVAULT=|LTOK=") {
+			t.Fatalf("tailscale child inherited secret env: %s", line)
+		}
 	}
 }

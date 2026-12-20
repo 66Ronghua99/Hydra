@@ -189,6 +189,7 @@ func TestSetupHubFullFlowIdempotencyAndSecurity(t *testing.T) {
 	defer os.RemoveAll(base)
 
 	tsArgvLog := filepath.Join(base, "ts-argv.log")
+	tsEnvLog := filepath.Join(base, "ts-env.log")
 	hubArgvLog := filepath.Join(base, "hub-argv.log")
 	hubEnvLog := filepath.Join(base, "hub-env.log")
 	funnelFlagFile := filepath.Join(base, "funnel-on")
@@ -197,6 +198,7 @@ func TestSetupHubFullFlowIdempotencyAndSecurity(t *testing.T) {
 	fakeTS := filepath.Join(base, "tailscale")
 	tsScript := fmt.Sprintf(`#!/bin/sh
 printf '%%s\n' "$*" >> %q
+printf 'PW=%%s|VAULT=%%s|TOK=%%s|LPW=%%s|LVAULT=%%s|LTOK=%%s\n' "$HYDRA_PASSWORD" "$HYDRA_VAULT_PASSPHRASE" "$HYDRA_ENROLL_TOKEN" "$ACTRLS_PASSWORD" "$ACTRLS_VAULT_PASSPHRASE" "$ACTRLS_ENROLL_TOKEN" >> %q
 case "$*" in
   "status --json")
     printf '%%s\n' '{"BackendState":"Running","MagicDNSSuffix":"tail1234.ts.net","CertDomains":["hydra-mac.tail1234.ts.net"],"CurrentTailnet":{"MagicDNSEnabled":true,"MagicDNSSuffix":"tail1234.ts.net"},"Self":{"ID":"self1","HostName":"hydra-mac","DNSName":"hydra-mac.tail1234.ts.net.","TailscaleIPs":["100.64.0.1"],"OS":"macOS","Online":true}}'
@@ -216,7 +218,7 @@ case "$*" in
     exit 1
     ;;
 esac
-`, tsArgvLog, funnelFlagFile)
+`, tsArgvLog, tsEnvLog, funnelFlagFile)
 	if err := os.WriteFile(fakeTS, []byte(tsScript), 0o700); err != nil {
 		t.Fatalf("WriteFile fakeTS: %v", err)
 	}
@@ -224,7 +226,7 @@ esac
 	fakeHub := filepath.Join(base, "hub")
 	hubScript := fmt.Sprintf(`#!/bin/sh
 printf '%%s\n' "$*" >> %q
-printf 'PW=%%s\nVAULT=%%s\n' "$HYDRA_PASSWORD" "$HYDRA_VAULT_PASSPHRASE" > %q
+printf 'PW=%%s\nVAULT=%%s\nTOK=%%s\nLTOK=%%s\n' "$HYDRA_PASSWORD" "$HYDRA_VAULT_PASSPHRASE" "$HYDRA_ENROLL_TOKEN" "$ACTRLS_ENROLL_TOKEN" > %q
 # Create non-empty db file at $3 (--db <path>)
 if [ "$1" = "init" ] && [ "$2" = "--db" ]; then
   printf 'sqlite-dummy' > "$3"
@@ -240,6 +242,10 @@ exit 1
 
 	secretPW := "OwnerPass!123456"
 	secretVault := "VaultPass!654321"
+	t.Setenv("HYDRA_PASSWORD", secretPW)
+	t.Setenv("HYDRA_VAULT_PASSPHRASE", secretVault)
+	t.Setenv("HYDRA_ENROLL_TOKEN", "should_not_leak_to_hub_or_ts")
+	t.Setenv("ACTRLS_PASSWORD", "legacy_pw_should_be_stripped")
 	envMap := map[string]string{
 		"HYDRA_PASSWORD":         secretPW,
 		"HYDRA_VAULT_PASSPHRASE": secretVault,
@@ -326,6 +332,19 @@ exit 1
 		if !strings.Contains(string(hubEnvBytes), "PW="+secretPW) || !strings.Contains(string(hubEnvBytes), "VAULT="+secretVault) {
 			t.Fatalf("hub init did not receive expected env secrets: %q", string(hubEnvBytes))
 		}
+		if !strings.Contains(string(hubEnvBytes), "TOK=\n") || !strings.Contains(string(hubEnvBytes), "LTOK=\n") {
+			t.Fatalf("hub init must strip unrelated enroll tokens from env: %q", string(hubEnvBytes))
+		}
+
+		tsEnvBytes, err := os.ReadFile(tsEnvLog)
+		if err != nil {
+			t.Fatalf("ReadFile tsEnvLog: %v", err)
+		}
+		for _, line := range strings.Split(strings.TrimSpace(string(tsEnvBytes)), "\n") {
+			if line != "PW=|VAULT=|TOK=|LPW=|LVAULT=|LTOK=" {
+				t.Fatalf("tailscale CLI inherited Hydra secret env during Hub setup: %q", line)
+			}
+		}
 
 		tsArgvBytes, err := os.ReadFile(tsArgvLog)
 		if err != nil {
@@ -410,8 +429,10 @@ func TestSetupWorkerRootlessZeroPortOAuthEnrollAndLinger(t *testing.T) {
 	statePath := filepath.Join(tsDir, "ts.state")
 
 	daemonArgvLog := filepath.Join(base, "tailscaled-argv.log")
+	daemonEnvLog := filepath.Join(base, "tailscaled-env.log")
 	daemonPIDFile := filepath.Join(base, "tailscaled.pid")
 	tsArgvLog := filepath.Join(base, "ts-argv.log")
+	tsEnvLog := filepath.Join(base, "ts-env.log")
 	loggedInFlag := filepath.Join(base, "logged-in")
 	enrollArgvLog := filepath.Join(base, "enroll-argv.log")
 	enrollStdinLog := filepath.Join(base, "enroll-stdin.log")
@@ -431,6 +452,15 @@ import (
 )
 func main() {
 	_ = os.WriteFile(%q, []byte(strings.Join(os.Args[1:], "\n")+"\n"), 0o600)
+	envSnap := fmt.Sprintf("PW=%%s|VAULT=%%s|TOK=%%s|LPW=%%s|LVAULT=%%s|LTOK=%%s",
+		os.Getenv("HYDRA_PASSWORD"),
+		os.Getenv("HYDRA_VAULT_PASSPHRASE"),
+		os.Getenv("HYDRA_ENROLL_TOKEN"),
+		os.Getenv("ACTRLS_PASSWORD"),
+		os.Getenv("ACTRLS_VAULT_PASSPHRASE"),
+		os.Getenv("ACTRLS_ENROLL_TOKEN"),
+	)
+	_ = os.WriteFile(%q, []byte(envSnap), 0o600)
 	_ = os.WriteFile(%q, []byte(fmt.Sprintf("%%d", os.Getpid())), 0o600)
 	var sock string
 	for _, a := range os.Args[1:] {
@@ -452,7 +482,7 @@ func main() {
 	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
 	<-sig
 }
-`, daemonArgvLog, daemonPIDFile)
+`, daemonArgvLog, daemonEnvLog, daemonPIDFile)
 	if err := os.WriteFile(fakeDaemonSrc, []byte(daemonCode), 0o600); err != nil {
 		t.Fatalf("WriteFile fakeDaemonSrc: %v", err)
 	}
@@ -471,6 +501,7 @@ func main() {
 	fakeTS := filepath.Join(base, "tailscale")
 	tsScript := fmt.Sprintf(`#!/bin/sh
 printf '%%s\n' "$*" >> %q
+printf 'PW=%%s|VAULT=%%s|TOK=%%s|LPW=%%s|LVAULT=%%s|LTOK=%%s\n' "$HYDRA_PASSWORD" "$HYDRA_VAULT_PASSPHRASE" "$HYDRA_ENROLL_TOKEN" "$ACTRLS_PASSWORD" "$ACTRLS_VAULT_PASSPHRASE" "$ACTRLS_ENROLL_TOKEN" >> %q
 case "$*" in
   *" up")
     echo "To authenticate, visit: https://login.tailscale.com/a/fake-oauth-123"
@@ -489,7 +520,7 @@ case "$*" in
     exit 1
     ;;
 esac
-`, tsArgvLog, loggedInFlag, loggedInFlag)
+`, tsArgvLog, tsEnvLog, loggedInFlag, loggedInFlag)
 	if err := os.WriteFile(fakeTS, []byte(tsScript), 0o700); err != nil {
 		t.Fatalf("WriteFile fakeTS: %v", err)
 	}
@@ -498,7 +529,7 @@ esac
 	agentScript := fmt.Sprintf(`#!/bin/sh
 printf '%%s\n' "$*" > %q
 cat > %q
-printf 'ENV_TOK=%%s\n' "$HYDRA_ENROLL_TOKEN" > %q
+printf 'PW=%%s|VAULT=%%s|TOK=%%s|LPW=%%s|LVAULT=%%s|LTOK=%%s\n' "$HYDRA_PASSWORD" "$HYDRA_VAULT_PASSPHRASE" "$HYDRA_ENROLL_TOKEN" "$ACTRLS_PASSWORD" "$ACTRLS_VAULT_PASSPHRASE" "$ACTRLS_ENROLL_TOKEN" > %q
 echo "Enrolled successfully as machine_id=m-shared-1"
 `, enrollArgvLog, enrollStdinLog, enrollEnvLog)
 	if err := os.WriteFile(fakeAgent, []byte(agentScript), 0o700); err != nil {
@@ -507,6 +538,12 @@ echo "Enrolled successfully as machine_id=m-shared-1"
 
 	secretToken := "pair_tok_super_secret_987654"
 	ownerFP := "ed25519:a1b2c3d4e5f6"
+	t.Setenv("HYDRA_PASSWORD", "parent_pw_must_not_leak")
+	t.Setenv("HYDRA_VAULT_PASSPHRASE", "parent_vault_must_not_leak")
+	t.Setenv("HYDRA_ENROLL_TOKEN", secretToken)
+	t.Setenv("ACTRLS_PASSWORD", "legacy_pw")
+	t.Setenv("ACTRLS_VAULT_PASSPHRASE", "legacy_vault")
+	t.Setenv("ACTRLS_ENROLL_TOKEN", "legacy_tok")
 
 	// 1. Mismatched Owner PubKey Fingerprint confirmation MUST hard-abort before agent-server enroll.
 	{
@@ -559,6 +596,13 @@ echo "Enrolled successfully as machine_id=m-shared-1"
 	}
 	if !strings.Contains(daemonArgv, "--tun=userspace-networking") || !strings.Contains(daemonArgv, "--socket="+sockPath) || !strings.Contains(daemonArgv, "--state="+statePath) {
 		t.Fatalf("unexpected tailscaled argv:\n%s", daemonArgv)
+	}
+	daemonEnvBytes, err := os.ReadFile(daemonEnvLog)
+	if err != nil {
+		t.Fatalf("ReadFile daemonEnvLog: %v", err)
+	}
+	if string(daemonEnvBytes) != "PW=|VAULT=|TOK=|LPW=|LVAULT=|LTOK=" {
+		t.Fatalf("long-lived tailscaled inherited Hydra secret env: %q", string(daemonEnvBytes))
 	}
 
 	// 2. Full rootless worker setup with matching fingerprint + Linger=no -> enrolls via stdin pipe, warns about SSH disconnect, outputs tmux & ACL JSON.
@@ -633,14 +677,20 @@ echo "Enrolled successfully as machine_id=m-shared-1"
 			}
 		}
 
-		// Check pairing token arrived strictly via stdin, and HYDRA_ENROLL_TOKEN was stripped from child env.
+		// Check pairing token arrived strictly via stdin, and all Hydra secret env vars were stripped from child env.
 		enrollStdinBytes, _ := os.ReadFile(enrollStdinLog)
 		if strings.TrimSpace(string(enrollStdinBytes)) != secretToken {
 			t.Fatalf("expected pairing token on agent-server stdin, got %q", string(enrollStdinBytes))
 		}
 		enrollEnvBytes, _ := os.ReadFile(enrollEnvLog)
-		if strings.TrimSpace(string(enrollEnvBytes)) != "ENV_TOK=" {
-			t.Fatalf("expected HYDRA_ENROLL_TOKEN stripped from agent-server child env, got %q", string(enrollEnvBytes))
+		if strings.TrimSpace(string(enrollEnvBytes)) != "PW=|VAULT=|TOK=|LPW=|LVAULT=|LTOK=" {
+			t.Fatalf("expected all Hydra secrets stripped from agent-server child env, got %q", string(enrollEnvBytes))
+		}
+		tsEnvBytes, _ := os.ReadFile(tsEnvLog)
+		for _, line := range strings.Split(strings.TrimSpace(string(tsEnvBytes)), "\n") {
+			if line != "PW=|VAULT=|TOK=|LPW=|LVAULT=|LTOK=" {
+				t.Fatalf("tailscale CLI inherited Hydra secret env during worker setup: %q", line)
+			}
 		}
 
 		// Verify read-only peer display, Linger=no warning, tmux fallback (zero proxy ports), loginctl hint, and ACL JSON.
@@ -781,5 +831,73 @@ echo "Enrolled successfully as machine_id=m-shared-1"
 		if err == nil || !strings.Contains(err.Error(), "too permissive") {
 			t.Fatalf("expected 0755 rootless dir rejected, got err=%v", err)
 		}
+	}
+}
+
+func TestEnsureRootlessDaemonKillsHungProcessOnTimeout(t *testing.T) {
+	base, err := os.MkdirTemp("/tmp", "hs-hung-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	defer os.RemoveAll(base)
+
+	tsDir := filepath.Join(base, "ts")
+	if err := os.MkdirAll(tsDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	_ = os.Chmod(tsDir, 0o700)
+	sockPath := filepath.Join(tsDir, "never.sock")
+	statePath := filepath.Join(tsDir, "never.state")
+	hungDaemon := filepath.Join(base, "hung-tailscaled")
+	script := "#!/bin/sh\nexec sleep 60\n"
+	if err := os.WriteFile(hungDaemon, []byte(script), 0o700); err != nil {
+		t.Fatalf("WriteFile hungDaemon: %v", err)
+	}
+
+	fakeTS := filepath.Join(base, "tailscale")
+	if err := os.WriteFile(fakeTS, []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
+		t.Fatalf("WriteFile fakeTS: %v", err)
+	}
+
+	var out, errBuf bytes.Buffer
+	err = runSetupCmd(
+		[]string{
+			"--role", "worker",
+			"--rootless",
+			"--tailscale-bin", fakeTS,
+			"--tailscaled-bin", hungDaemon,
+			"--tailscale-socket", sockPath,
+			"--tailscale-state", statePath,
+		},
+		setupDeps{
+			stdin:             strings.NewReader(""),
+			stdout:            &out,
+			stderr:            &errBuf,
+			daemonWaitTimeout: 600 * time.Millisecond,
+			daemonPollStep:    50 * time.Millisecond,
+		},
+	)
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("expected timeout error for hung tailscaled, got err=%v", err)
+	}
+
+	outStr := out.String()
+	idx := strings.Index(outStr, "(pid=")
+	if idx < 0 {
+		t.Fatalf("expected started pid in stdout, got %q", outStr)
+	}
+	rest := outStr[idx+len("(pid="):]
+	comma := strings.IndexByte(rest, ',')
+	if comma < 0 {
+		t.Fatalf("malformed pid output: %q", outStr)
+	}
+	pid, err := strconv.Atoi(rest[:comma])
+	if err != nil || pid <= 0 {
+		t.Fatalf("invalid hung daemon pid %q", rest[:comma])
+	}
+	// Hung daemon must have been killed and reaped on timeout.
+	if killErr := syscall.Kill(pid, 0); killErr == nil {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+		t.Fatalf("expected hung tailscaled pid %d to be killed on timeout, but it is still alive", pid)
 	}
 }

@@ -278,10 +278,11 @@ func runSetupHub(ctx context.Context, opts setupOptions, deps setupDeps, reader 
 			return err
 		}
 		initCmd := exec.CommandContext(ctx, hubBin, "init", "--db", cleanDBPath)
-		initCmd.Env = mergeEnvOverrides(os.Environ(), map[string]string{
-			"HYDRA_PASSWORD":         password,
-			"HYDRA_VAULT_PASSPHRASE": vaultPass,
-		}, "ACTRLS_PASSWORD", "ACTRLS_VAULT_PASSPHRASE")
+		initCmd.Env = append(
+			tailscale.SanitizedSubprocessEnv(os.Environ()),
+			"HYDRA_PASSWORD="+password,
+			"HYDRA_VAULT_PASSPHRASE="+vaultPass,
+		)
 		initCmd.Stdout = deps.stdout
 		initCmd.Stderr = deps.stderr
 		if err := initCmd.Run(); err != nil {
@@ -509,7 +510,7 @@ func runSetupWorker(ctx context.Context, opts setupOptions, deps setupDeps, read
 	}
 
 	enrollCmd := exec.CommandContext(ctx, agentBin, enrollArgs...)
-	enrollCmd.Env = mergeEnvOverrides(os.Environ(), nil, "HYDRA_ENROLL_TOKEN")
+	enrollCmd.Env = tailscale.SanitizedSubprocessEnv(os.Environ())
 	enrollCmd.Stdin = strings.NewReader(pairingToken + "\n")
 	enrollCmd.Stdout = deps.stdout
 	enrollCmd.Stderr = deps.stderr
@@ -592,6 +593,7 @@ func ensureRootlessDaemonRunning(
 	_ = logFile.Chmod(0o600)
 
 	cmd := exec.Command(daemonBin, daemonArgs...)
+	cmd.Env = tailscale.SanitizedSubprocessEnv(os.Environ())
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	detachDaemonProcess(cmd)
@@ -606,12 +608,22 @@ func ensureRootlessDaemonRunning(
 	go func() {
 		exited <- cmd.Wait()
 	}()
+	cleanupHungDaemon := func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+			select {
+			case <-exited:
+			case <-time.After(2 * time.Second):
+			}
+		}
+	}
 
 	deadline := time.Now().Add(deps.daemonWaitTimeout)
 	var lastErr error
 	for time.Now().Before(deadline) {
 		select {
 		case <-ctx.Done():
+			cleanupHungDaemon()
 			return nil, ctx.Err()
 		case exitErr := <-exited:
 			return nil, fmt.Errorf("rootless tailscaled exited unexpectedly before socket became ready (check %s): %v", logPath, exitErr)
@@ -630,12 +642,14 @@ func ensureRootlessDaemonRunning(
 		}
 		select {
 		case <-ctx.Done():
+			cleanupHungDaemon()
 			return nil, ctx.Err()
 		case exitErr := <-exited:
 			return nil, fmt.Errorf("rootless tailscaled exited unexpectedly before socket became ready (check %s): %v", logPath, exitErr)
 		case <-time.After(deps.daemonPollStep):
 		}
 	}
+	cleanupHungDaemon()
 	return nil, fmt.Errorf("timed out waiting for rootless tailscaled socket %q to become ready (check %s): %v", socketPath, logPath, lastErr)
 }
 
@@ -1002,7 +1016,9 @@ func detectLaptopHost(ctx context.Context) (bool, string) {
 	case "darwin":
 		cmdCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
-		out, err := exec.CommandContext(cmdCtx, "pmset", "-g", "batt").Output()
+		pmCmd := exec.CommandContext(cmdCtx, "pmset", "-g", "batt")
+		pmCmd.Env = tailscale.SanitizedSubprocessEnv(os.Environ())
+		out, err := pmCmd.Output()
 		if err == nil && strings.Contains(string(out), "InternalBattery") {
 			return true, "macOS InternalBattery"
 		}
@@ -1023,7 +1039,9 @@ func detectLinuxPersistence(ctx context.Context, username string) persistenceInf
 	}
 
 	sysCtx, cancelSys := context.WithTimeout(ctx, 2*time.Second)
-	sysOut, sysErr := exec.CommandContext(sysCtx, "systemctl", "--user", "is-system-running").CombinedOutput()
+	sysCmd := exec.CommandContext(sysCtx, "systemctl", "--user", "is-system-running")
+	sysCmd.Env = tailscale.SanitizedSubprocessEnv(os.Environ())
+	sysOut, sysErr := sysCmd.CombinedOutput()
 	cancelSys()
 	sysState := strings.TrimSpace(string(sysOut))
 	if sysErr == nil || sysState == "running" || sysState == "degraded" {
@@ -1032,7 +1050,9 @@ func detectLinuxPersistence(ctx context.Context, username string) persistenceInf
 
 	if strings.TrimSpace(username) != "" && tailscale.ValidateArg("username", username) == nil {
 		logCtx, cancelLog := context.WithTimeout(ctx, 2*time.Second)
-		logOut, logErr := exec.CommandContext(logCtx, "loginctl", "show-user", username, "-p", "Linger").CombinedOutput()
+		logCmd := exec.CommandContext(logCtx, "loginctl", "show-user", username, "-p", "Linger")
+		logCmd.Env = tailscale.SanitizedSubprocessEnv(os.Environ())
+		logOut, logErr := logCmd.CombinedOutput()
 		cancelLog()
 		trimmedLog := strings.TrimSpace(string(logOut))
 		if logErr == nil && strings.EqualFold(trimmedLog, "Linger=yes") {
@@ -1127,31 +1147,6 @@ func sanitizeFilePathArg(name, raw string) (string, error) {
 		return "", fmt.Errorf("resolve %s: %w", name, err)
 	}
 	return filepath.Clean(abs), nil
-}
-
-func mergeEnvOverrides(base []string, overrides map[string]string, stripKeys ...string) []string {
-	strip := make(map[string]bool, len(stripKeys))
-	for _, k := range stripKeys {
-		strip[k] = true
-	}
-	out := make([]string, 0, len(base)+len(overrides))
-	for _, kv := range base {
-		idx := strings.IndexByte(kv, '=')
-		if idx > 0 {
-			key := kv[:idx]
-			if strip[key] {
-				continue
-			}
-			if _, replaced := overrides[key]; replaced {
-				continue
-			}
-		}
-		out = append(out, kv)
-	}
-	for k, v := range overrides {
-		out = append(out, k+"="+v)
-	}
-	return out
 }
 
 func shellSingleQuote(v string) string {
