@@ -395,6 +395,123 @@ describe("CoworkerProfileDrawer", () => {
     expect(unloadedHtml).not.toContain('aria-label="SOUL.md editor"');
     expect(unloadedHtml).toMatch(/disabled=""[^>]*>.*Save Changes/s);
   });
+
+  it("prevents flex-shrink collapse on mobile drawers, modals, and rails (min-h-0 scroll body + shrink-0 cards/headers/footers)", () => {
+    const untrusted = makeCoworker({
+      id: "mob-check",
+      scope_root: "/Users/dev/codes/hydra",
+      trust_status: "modified",
+    });
+    const detail: CoworkerDetail = {
+      summary: untrusted,
+      soul_md: "# Mobile Check\nNever squash SOUL.md.",
+      memory_md: "- Keep cards uncollapsed.",
+    };
+
+    const drawerHtml = renderToStaticMarkup(
+      <CoworkerProfileDrawer
+        client={makeStubClient()}
+        vault={makeStubVault()}
+        machineId="m1"
+        coworker={untrusted}
+        initialDetail={detail}
+        onClose={vi.fn()}
+        onUpdated={vi.fn()}
+        onDeleted={vi.fn()}
+        onRequestUnlock={vi.fn()}
+      />
+    );
+
+    // Header & Footer stay pinned with shrink-0
+    expect(drawerHtml).toMatch(
+      /data-testid="coworker-profile-drawer-header"[^>]*class="[^"]*\bshrink-0\b/
+    );
+    expect(drawerHtml).toMatch(
+      /data-testid="coworker-profile-drawer-footer"[^>]*class="[^"]*\bshrink-0\b/
+    );
+    // Scrollable body uses min-h-0 + block flow (space-y-4) instead of flex-col
+    const bodyMatch = drawerHtml.match(
+      /data-testid="coworker-profile-drawer-body"[^>]*class="([^"]*)"/
+    );
+    expect(bodyMatch?.[1]).toContain("min-h-0");
+    expect(bodyMatch?.[1]).toContain("overflow-y-auto");
+    expect(bodyMatch?.[1]).toContain("space-y-4");
+    expect(bodyMatch?.[1]).not.toContain("flex-col");
+
+    // Trust review panel + scrollable soul preview + SOUL/MEMORY editor card all declare shrink-0
+    expect(drawerHtml).toMatch(
+      /data-testid="coworker-trust-review"[^>]*class="[^"]*\bshrink-0\b/
+    );
+    expect(drawerHtml).toMatch(
+      /class="[^"]*\bshrink-0\b[^"]*\bmax-h-36\b[^"]*\boverflow-y-auto\b/
+    );
+    expect(drawerHtml).toMatch(
+      /data-testid="coworker-doc-editor-card"[^>]*class="[^"]*\bshrink-0\b[^"]*\boverflow-hidden\b/
+    );
+
+    // CoworkerMemoryPanels root, candidates section, and overflow-hidden revision history section all declare shrink-0
+    const memPanelsHtml = renderToStaticMarkup(
+      <CoworkerMemoryPanels
+        client={makeStubClient()}
+        vault={makeStubVault()}
+        machineId="m1"
+        coworkerId="mob-check"
+        scopeRoot=""
+        onMemoryContentChanged={vi.fn()}
+        onRequestUnlock={vi.fn()}
+      />
+    );
+    expect(memPanelsHtml).toMatch(
+      /data-testid="coworker-memory-panels"[^>]*class="[^"]*\bshrink-0\b/
+    );
+    expect(memPanelsHtml).toMatch(
+      /data-testid="memory-candidates-section"[^>]*class="[^"]*\bshrink-0\b/
+    );
+    expect(memPanelsHtml).toMatch(
+      /data-testid="memory-revisions-section"[^>]*class="[^"]*\bshrink-0\b[^"]*\boverflow-hidden\b/
+    );
+
+    // Horizontal sweep: RecruitCoworkerModal, NewWorkroomModal, WorkroomRightRail, WorkroomMemoryCard
+    const recruitHtml = renderToStaticMarkup(
+      <RecruitCoworkerModal
+        client={makeStubClient()}
+        vault={makeStubVault()}
+        machineId="m1"
+        initialTab="custom"
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+        onRequestUnlock={vi.fn()}
+      />
+    );
+    expect(recruitHtml).toMatch(/class="[^"]*\bflex-1\b[^"]*\bmin-h-0\b[^"]*\boverflow-y-auto\b[^"]*\bspace-y-4\b/);
+
+    const newRoomHtml = renderToStaticMarkup(
+      <NewWorkroomModal
+        client={makeStubClient()}
+        vault={makeStubVault()}
+        machineId="m1"
+        coworkers={[makeCoworker()]}
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+        onRequestUnlock={vi.fn()}
+      />
+    );
+    expect(newRoomHtml).toMatch(/class="[^"]*\bflex-1\b[^"]*\bmin-h-0\b[^"]*\boverflow-y-auto\b[^"]*\bspace-y-4\b/);
+
+    const railHtml = renderToStaticMarkup(
+      <WorkroomRightRail
+        client={makeStubClient()}
+        vault={makeStubVault()}
+        machineId="m1"
+        workroom={makeWorkroom()}
+        availableCoworkers={[]}
+        onInspectMember={vi.fn()}
+        onRequestUnlock={vi.fn()}
+      />
+    );
+    expect(railHtml).toMatch(/<aside[^>]*class="[^"]*\bmin-h-0\b[^"]*\boverflow-y-auto\b/);
+    expect(railHtml).toMatch(/data-testid="workroom-memory-card"[^>]*class="[^"]*\bshrink-0\b/);
+  });
 });
 
 describe("RecruitCoworkerModal", () => {

@@ -753,7 +753,7 @@ export function CoworkersView({
                 aria-label={t("coworkers.workroomsDrawerAria")}
                 className="relative z-10 w-72 max-w-[85vw] h-full bg-surface-subtle border-r border-line flex flex-col"
               >
-                <div className="flex items-center justify-between px-3 py-2 border-b border-line-subtle">
+                <div className="shrink-0 flex items-center justify-between px-3 py-2 border-b border-line-subtle">
                   <span className="text-xs font-semibold text-fg">
                     {t("coworkers.tab.workrooms")}
                   </span>
@@ -895,7 +895,7 @@ export function CoworkersView({
             <aside
               aria-label={t("coworkers.rightRailAria")}
               data-testid="workrooms-right-rail"
-              className="hidden lg:flex flex-col w-76 shrink-0 border-l border-line-subtle bg-surface-subtle overflow-y-auto p-2.5"
+              className="hidden lg:flex flex-col w-76 shrink-0 min-h-0 border-l border-line-subtle bg-surface-subtle overflow-y-auto p-2.5"
             >
               <WorkroomRightRail
                 client={client}
@@ -926,7 +926,7 @@ export function CoworkersView({
                 aria-label={t("coworkers.rightDrawerAria")}
                 className="relative z-10 w-80 max-w-[90vw] h-full bg-surface-subtle border-l border-line flex flex-col"
               >
-                <div className="flex items-center justify-between px-3 py-2 border-b border-line-subtle">
+                <div className="shrink-0 flex items-center justify-between px-3 py-2 border-b border-line-subtle">
                   <span className="text-xs font-semibold text-fg">
                     {t("coworkers.membersAndWorkspaces")}
                   </span>
@@ -939,7 +939,7 @@ export function CoworkersView({
                     <X className="h-4 w-4" />
                   </button>
                 </div>
-                <div className="flex-1 overflow-y-auto p-2.5">
+                <div className="flex-1 min-h-0 overflow-y-auto p-2.5">
                   <WorkroomRightRail
                     client={client}
                     vault={vault}

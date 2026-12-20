@@ -185,12 +185,12 @@ export function WorkroomRightRail({
   return (
     <aside
       aria-label={t("rightRail.aria")}
-      className="flex flex-col gap-3 rounded-2xl border border-line bg-surface p-3 h-full overflow-y-auto"
+      className="flex flex-col gap-3 rounded-2xl border border-line bg-surface p-3 h-full min-h-0 overflow-y-auto"
     >
       {error && (
         <div
           role="alert"
-          className="rounded-lg border border-danger-line bg-danger-subtle px-2.5 py-2 text-[11px] text-danger flex items-start gap-1.5"
+          className="shrink-0 rounded-lg border border-danger-line bg-danger-subtle px-2.5 py-2 text-[11px] text-danger flex items-start gap-1.5"
         >
           <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
           <span>{error}</span>
@@ -198,7 +198,7 @@ export function WorkroomRightRail({
       )}
 
       {/* Members Section */}
-      <section className="flex flex-col gap-2">
+      <section className="shrink-0 flex flex-col gap-2">
         <div
           data-testid="right-rail-members-header"
           className="flex items-center justify-between gap-1.5 min-w-0"
@@ -532,7 +532,7 @@ export function WorkroomRightRail({
       </section>
 
       {/* Workspaces Section (0 / 1 / N) */}
-      <section className="flex flex-col gap-2 pt-2 border-t border-line-subtle">
+      <section className="shrink-0 flex flex-col gap-2 pt-2 border-t border-line-subtle">
         <div className="flex items-center justify-between gap-2">
           <h3 className="text-xs font-semibold text-fg">
             {t("rightRail.workspaces", { count: workroom.workspaces.length })}
@@ -643,7 +643,7 @@ export function WorkroomRightRail({
 
       {/* Room Controls Footer */}
       {!isArchived && (
-        <section className="mt-auto pt-2 border-t border-line-subtle flex items-center justify-between gap-2 text-[11px] text-fg-muted">
+        <section className="mt-auto shrink-0 pt-2 border-t border-line-subtle flex items-center justify-between gap-2 text-[11px] text-fg-muted">
           <span className="font-mono">
             {t("rightRail.turnsLabel", {
               current: workroom.autonomous_turns_since_owner,

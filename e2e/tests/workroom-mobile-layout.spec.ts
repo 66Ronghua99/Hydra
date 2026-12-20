@@ -558,4 +558,159 @@ test.describe("Mobile 390×844 Coworkers & Embedded Member Live View Layout", ()
       "Feed composer must remain fully visible above mobile-bottom-nav when completed banner is shown",
     ).toBeLessThanOrEqual(navBoxAfterBanner.y + 1);
   });
+
+  test("verifies CoworkerProfileDrawer SOUL.md/MEMORY.md editor and memory panels stay uncollapsed and scrollable at 390×844", async ({
+    page,
+    qaEnv,
+  }) => {
+    test.setTimeout(90_000);
+
+    await loginAndUnlock(page, qaEnv);
+    await setMachineMode(page, "control");
+
+    await page.getByTestId("mobile-nav-coworkers").click();
+    await expect(page.getByTestId("coworkers-view")).toBeVisible();
+
+    await recruitMobileCoworker(page, {
+      id: "mob-profile",
+      name: "Mobile Profile Dev",
+      title: "Full-Stack Engineer",
+    });
+
+    // Open CoworkerProfileDrawer from the Team Roster card.
+    await page.getByTestId("coworkers-tab-roster").click();
+    await page.getByTestId("coworker-card-mob-profile").click();
+
+    const drawer = page.getByRole("dialog", { name: /Coworker profile:/i });
+    await expect(drawer).toBeVisible();
+
+    const header = drawer.getByTestId("coworker-profile-drawer-header");
+    const body = drawer.getByTestId("coworker-profile-drawer-body");
+    const footer = drawer.getByTestId("coworker-profile-drawer-footer");
+    const docEditorCard = drawer.getByTestId("coworker-doc-editor-card");
+    const soulEditor = drawer.getByLabel("SOUL.md editor");
+
+    await expect(soulEditor).toBeVisible({ timeout: 10_000 });
+
+    const assertDrawerChromeAndOverflow = async (context: string) => {
+      const headerBox = await mustBoundingBox(header, `${context}: drawer header`);
+      const footerBox = await mustBoundingBox(footer, `${context}: drawer footer`);
+      expect(headerBox.y, `${context}: header pinned at top`).toBeLessThanOrEqual(2);
+      expect(headerBox.height, `${context}: header stays uncompressed`).toBeGreaterThanOrEqual(44);
+      expect(headerBox.height, `${context}: header height stays compact`).toBeLessThanOrEqual(80);
+      expect(
+        Math.abs(footerBox.y + footerBox.height - MOBILE_VIEWPORT.height),
+        `${context}: footer pinned to viewport bottom`,
+      ).toBeLessThanOrEqual(2);
+      expect(footerBox.height, `${context}: footer stays uncompressed`).toBeGreaterThanOrEqual(44);
+      expect(footerBox.height, `${context}: footer height stays compact`).toBeLessThanOrEqual(110);
+
+      for (const [label, loc] of [
+        ["drawer", drawer],
+        ["drawer body", body],
+      ] as const) {
+        const overflow = await loc.evaluate((el) => ({
+          scrollWidth: el.scrollWidth,
+          clientWidth: el.clientWidth,
+        }));
+        expect(
+          overflow.scrollWidth,
+          `${context}: ${label} horizontal overflow (scrollWidth=${overflow.scrollWidth}, clientWidth=${overflow.clientWidth})`,
+        ).toBeLessThanOrEqual(overflow.clientWidth);
+      }
+      await expectNoHorizontalOverflow(page, context);
+      return { headerBox, footerBox };
+    };
+
+    // Confirm body overflows vertically at 390x844 (the exact condition that triggered flex-shrink collapse).
+    const bodyScrollMetrics = await body.evaluate((el) => ({
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    }));
+    expect(
+      bodyScrollMetrics.scrollHeight,
+      "Profile drawer body should genuinely overflow vertically on 390x844 mobile viewport",
+    ).toBeGreaterThan(bodyScrollMetrics.clientHeight);
+
+    await assertDrawerChromeAndOverflow("CoworkerProfileDrawer SOUL.md initial");
+
+    // 1. SOUL.md editor card must NOT be collapsed to a 2px strip (>= 200px) and textarea must scroll into view & edit.
+    const soulCardBox = await mustBoundingBox(docEditorCard, "SOUL.md editor card");
+    expect(
+      soulCardBox.height,
+      `SOUL.md editor card height (${soulCardBox.height}px) must not be squashed by flexbox`,
+    ).toBeGreaterThanOrEqual(200);
+
+    await soulEditor.scrollIntoViewIfNeeded();
+    const { headerBox: soulHeaderBox, footerBox: soulFooterBox } =
+      await assertDrawerChromeAndOverflow("CoworkerProfileDrawer SOUL.md scrolled");
+    const soulTextareaBox = await mustBoundingBox(soulEditor, "SOUL.md textarea");
+    expect(soulTextareaBox.height, "SOUL.md textarea must remain tall and usable").toBeGreaterThanOrEqual(160);
+    expect(soulTextareaBox.y).toBeGreaterThanOrEqual(soulHeaderBox.y + soulHeaderBox.height - 2);
+    expect(soulTextareaBox.y).toBeLessThan(soulFooterBox.y);
+
+    const updatedSoul = "# Mobile Profile Dev\nRespond concisely to mobile layout checks.\n- Edited on 390x844 mobile.";
+    await soulEditor.fill(updatedSoul);
+    await expect(soulEditor).toHaveValue(updatedSoul);
+
+    // 2. Switch to MEMORY.md tab -> editor card, candidates section, and revision history (collapsed & expanded) stay uncollapsed and reachable.
+    await drawer.getByTestId("profile-tab-memory").click();
+    const memoryEditor = drawer.getByLabel("MEMORY.md editor");
+    await expect(memoryEditor).toBeVisible();
+
+    const memoryCardBox = await mustBoundingBox(docEditorCard, "MEMORY.md editor card");
+    expect(
+      memoryCardBox.height,
+      `MEMORY.md editor card height (${memoryCardBox.height}px) must stay >= 200px`,
+    ).toBeGreaterThanOrEqual(200);
+
+    await memoryEditor.scrollIntoViewIfNeeded();
+    const memoryTextareaBox = await mustBoundingBox(memoryEditor, "MEMORY.md textarea");
+    expect(memoryTextareaBox.height, "MEMORY.md textarea must remain tall").toBeGreaterThanOrEqual(160);
+
+    // Save a MEMORY.md entry so Local Revision History has real snapshots to expand and verify.
+    const updatedMemory = "- Mobile 390x844 memory edit verified.";
+    await memoryEditor.fill(updatedMemory);
+    await footer.getByRole("button", { name: "Save Changes" }).click();
+    await expect(drawer.getByText(/saved/i)).toBeVisible({ timeout: 10_000 });
+
+    // Scroll to Pending Evolutions staging queue section and verify non-collapsed geometry.
+    const candidatesSection = drawer.getByTestId("memory-candidates-section");
+    await candidatesSection.scrollIntoViewIfNeeded();
+    const { headerBox: candHeaderBox, footerBox: candFooterBox } =
+      await assertDrawerChromeAndOverflow("CoworkerProfileDrawer MEMORY.md candidates");
+    const candidatesBox = await mustBoundingBox(candidatesSection, "memory-candidates-section");
+    expect(candidatesBox.height, "memory-candidates-section must not be collapsed").toBeGreaterThanOrEqual(50);
+    expect(candidatesBox.y).toBeGreaterThanOrEqual(candHeaderBox.y + candHeaderBox.height - 2);
+    expect(candidatesBox.y + candidatesBox.height).toBeLessThanOrEqual(candFooterBox.y + 2);
+
+    // Scroll to Local Revision History toggle, verify visible & non-collapsed, then expand and verify restored rows.
+    const revisionsSection = drawer.getByTestId("memory-revisions-section");
+    const revisionsToggle = drawer.getByTestId("memory-revisions-toggle");
+    await revisionsToggle.scrollIntoViewIfNeeded();
+    const toggleBox = await mustBoundingBox(revisionsToggle, "memory-revisions-toggle");
+    expect(toggleBox.height, "memory-revisions-toggle must stay clickable").toBeGreaterThanOrEqual(30);
+
+    await revisionsToggle.click();
+    const firstRestoreBtn = drawer.locator('[data-testid^="memory-revision-restore-"]').first();
+    await expect(firstRestoreBtn).toBeVisible({ timeout: 10_000 });
+    await firstRestoreBtn.scrollIntoViewIfNeeded();
+
+    const { headerBox: revHeaderBox, footerBox: revFooterBox } =
+      await assertDrawerChromeAndOverflow("CoworkerProfileDrawer MEMORY.md revisions expanded");
+    const expandedRevisionsBox = await mustBoundingBox(
+      revisionsSection,
+      "memory-revisions-section (expanded)",
+    );
+    expect(
+      expandedRevisionsBox.height,
+      `Expanded memory-revisions-section (${expandedRevisionsBox.height}px) must not be squashed`,
+    ).toBeGreaterThanOrEqual(90);
+    const restoreBtnBox = await mustBoundingBox(firstRestoreBtn, "memory-revision-restore button");
+    expect(restoreBtnBox.y).toBeGreaterThanOrEqual(revHeaderBox.y + revHeaderBox.height - 2);
+    expect(restoreBtnBox.y + restoreBtnBox.height).toBeLessThanOrEqual(revFooterBox.y + 2);
+
+    await drawer.getByRole("button", { name: "Close coworker drawer" }).click();
+    await expect(drawer).toBeHidden();
+  });
 });

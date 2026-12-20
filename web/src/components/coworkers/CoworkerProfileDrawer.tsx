@@ -383,7 +383,10 @@ export function CoworkerProfileDrawer({
         className="w-full max-w-2xl h-full border-l border-line bg-surface shadow-2xl flex flex-col overflow-hidden"
       >
         {/* Header */}
-        <div className="px-4 py-3 border-b border-line-subtle flex items-center justify-between gap-3 bg-surface-subtle">
+        <div
+          data-testid="coworker-profile-drawer-header"
+          className="shrink-0 px-4 py-3 border-b border-line-subtle flex items-center justify-between gap-3 bg-surface-subtle"
+        >
           <div className="flex items-center gap-2.5 min-w-0">
             <div
               className={`h-9 w-9 rounded-xl border flex items-center justify-center text-sm font-semibold shrink-0 ${colorToken.avatar}`}
@@ -419,7 +422,10 @@ export function CoworkerProfileDrawer({
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-4 flex flex-col gap-4">
+        <div
+          data-testid="coworker-profile-drawer-body"
+          className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4"
+        >
           {error && (
             <div
               role="alert"
@@ -441,7 +447,7 @@ export function CoworkerProfileDrawer({
           {needsTrust && (
             <section
               data-testid="coworker-trust-review"
-              className="rounded-xl border border-warning-line bg-warning-subtle p-3.5 flex flex-col gap-2.5"
+              className="shrink-0 rounded-xl border border-warning-line bg-warning-subtle p-3.5 flex flex-col gap-2.5"
             >
               <div className="flex items-start justify-between gap-2">
                 <div className="flex items-start gap-2 min-w-0">
@@ -475,7 +481,7 @@ export function CoworkerProfileDrawer({
                 </span>
               </div>
 
-              <div className="rounded-lg border border-line bg-canvas p-2.5 max-h-36 overflow-y-auto">
+              <div className="shrink-0 rounded-lg border border-line bg-canvas p-2.5 max-h-36 overflow-y-auto">
                 <div className="text-[10px] font-medium uppercase tracking-wide text-fg-muted mb-1">
                   {t("profile.soulPreviewHeading")}
                 </div>
@@ -674,8 +680,11 @@ export function CoworkerProfileDrawer({
               </div>
 
               {/* Online Markdown Editors: SOUL.md & MEMORY.md */}
-              <div className="rounded-xl border border-line bg-canvas overflow-hidden flex flex-col">
-                <div className="px-3 py-2 border-b border-line-subtle bg-surface-subtle flex flex-wrap items-center justify-between gap-2">
+              <div
+                data-testid="coworker-doc-editor-card"
+                className="shrink-0 rounded-xl border border-line bg-canvas overflow-hidden flex flex-col"
+              >
+                <div className="shrink-0 px-3 py-2 border-b border-line-subtle bg-surface-subtle flex flex-wrap items-center justify-between gap-2">
                   <div className="inline-flex items-center gap-1">
                     <button
                       type="button"
@@ -758,7 +767,7 @@ export function CoworkerProfileDrawer({
                     className="w-full bg-canvas p-3 font-mono text-xs text-fg placeholder:text-fg-faint focus:outline-none resize-y leading-relaxed"
                   />
                 ) : (
-                  <div className="p-3.5 min-h-[220px] max-h-[360px] overflow-y-auto text-xs text-fg">
+                  <div className="shrink-0 p-3.5 min-h-[220px] max-h-[360px] overflow-y-auto text-xs text-fg">
                     {currentDocValue.trim() ? (
                       <MarkdownContent
                         markdown={currentDocValue}
@@ -797,7 +806,10 @@ export function CoworkerProfileDrawer({
         </div>
 
         {/* Footer */}
-        <div className="px-4 py-3 border-t border-line-subtle bg-surface-subtle flex flex-wrap items-center justify-between gap-2">
+        <div
+          data-testid="coworker-profile-drawer-footer"
+          className="shrink-0 px-4 py-3 border-t border-line-subtle bg-surface-subtle flex flex-wrap items-center justify-between gap-2"
+        >
           <div>
             {confirmDelete ? (
               <div className="flex items-center gap-2">
