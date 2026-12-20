@@ -45,6 +45,10 @@ export const ZH_CN_AUTH: Record<keyof typeof EN_AUTH, string> = {
   "machine.settingsSystemUpdate": "设置（系统更新可用）",
   "machine.settingsSkillsUpdate": "设置（Hydra 平台 Skills 可安装/更新）",
   "machine.updateAvailable": "有可用更新",
+  "machine.selectorTooltip": "{{name}}（{{status}}）· 点击切换主机",
+  "machine.statusOnlineControl": "在线 · 控制模式",
+  "machine.statusOnlineReadOnly": "在线 · 只读模式",
+  "machine.statusOffline": "离线",
 
   // SettingsModal
   "settings.title": "设置",

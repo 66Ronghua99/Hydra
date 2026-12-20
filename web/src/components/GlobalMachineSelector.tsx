@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronDown, Plus, Server, Settings, Shield, ShieldOff } from "lucide-react";
 import type { MachineInfo } from "@hydra/protocol";
+import { Tooltip } from "./Tooltip.js";
 import { useTranslation } from "../i18n/index.js";
 
 const EMPTY_COUNTS: Record<string, number> = {};
@@ -138,44 +139,59 @@ export function GlobalMachineSelector({
       ? t("machine.settingsSkillsUpdate")
       : t("nav.settings");
 
+  const machineStatusLabel = !activeMachine?.online
+    ? t("machine.statusOffline")
+    : isRO
+      ? t("machine.statusOnlineReadOnly")
+      : t("machine.statusOnlineControl");
+  const machineSelectorTooltip = activeMachine
+    ? t("machine.selectorTooltip", {
+        name: activeMachine.name,
+        status: machineStatusLabel,
+      })
+    : t("machine.selectAria");
+
   const settingsButton = onOpenSettings ? (
-    <button
-      type="button"
-      onClick={onOpenSettings}
-      title={settingsTitle}
-      aria-label={t("nav.settings")}
-      className={`relative shrink-0 inline-flex items-center justify-center gap-1 rounded-lg border border-line bg-surface text-fg-muted hover:bg-elevated hover:text-fg text-[11px] font-medium transition ${
-        compact ? "h-7 w-7 sm:h-8 sm:w-8" : "h-7 px-2"
-      }`}
-    >
-      <Settings className="h-3.5 w-3.5" />
-      {!compact && <span className="hidden xl:inline">{t("nav.settings")}</span>}
-      {showUpdateDot && (
-        <>
-          <span
-            data-testid="settings-update-dot"
-            aria-hidden="true"
-            className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-warning-solid ring-2 ring-surface-subtle"
-          />
-          <span className="sr-only">{t("machine.updateAvailable")}</span>
-        </>
-      )}
-    </button>
+    <Tooltip content={settingsTitle} side="bottom">
+      <button
+        type="button"
+        onClick={onOpenSettings}
+        aria-label={t("nav.settings")}
+        className={`relative shrink-0 inline-flex items-center justify-center gap-1 rounded-lg border border-line bg-surface text-fg-muted hover:bg-elevated hover:text-fg text-[11px] font-medium transition ${
+          compact ? "h-7 w-7 sm:h-8 sm:w-8" : "h-7 px-2"
+        }`}
+      >
+        <Settings className="h-3.5 w-3.5" />
+        {!compact && <span className="hidden xl:inline">{t("nav.settings")}</span>}
+        {showUpdateDot && (
+          <>
+            <span
+              data-testid="settings-update-dot"
+              aria-hidden="true"
+              className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-warning-solid ring-2 ring-surface-subtle"
+            />
+            <span className="sr-only">{settingsTitle}</span>
+          </>
+        )}
+      </button>
+    </Tooltip>
   ) : null;
 
   if (machines.length === 0) {
     return (
       <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
-        <button
-          type="button"
-          onClick={onOpenAddMachine}
-          className={`inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface hover:bg-elevated text-xs font-medium text-fg-secondary hover:text-fg transition shrink-0 ${
-            compact ? "h-7 sm:h-8 px-2 sm:px-2.5" : "h-7 px-2.5"
-          }`}
-        >
-          <Plus className="h-3.5 w-3.5" />
-          <span>{t("nav.addMachine")}</span>
-        </button>
+        <Tooltip content={t("nav.enrollNewMachine")} side="bottom">
+          <button
+            type="button"
+            onClick={onOpenAddMachine}
+            className={`inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface hover:bg-elevated text-xs font-medium text-fg-secondary hover:text-fg transition shrink-0 ${
+              compact ? "h-7 sm:h-8 px-2 sm:px-2.5" : "h-7 px-2.5"
+            }`}
+          >
+            <Plus className="h-3.5 w-3.5" />
+            <span>{t("nav.addMachine")}</span>
+          </button>
+        </Tooltip>
         {settingsButton}
       </div>
     );
@@ -189,17 +205,18 @@ export function GlobalMachineSelector({
         ref={containerRef}
         className={`relative min-w-0 ${compact ? "flex-1 max-w-[165px]" : "max-w-[260px]"}`}
       >
-        <button
-          ref={triggerRef}
-          type="button"
-          onClick={() => setOpen((v) => !v)}
-          aria-haspopup="menu"
-          aria-expanded={open}
-          aria-label={t("machine.selectAria")}
-          className={`w-full max-w-full overflow-hidden inline-flex items-center gap-1 sm:gap-1.5 rounded-lg border border-line bg-surface hover:bg-elevated text-xs text-fg transition min-w-0 ${
-            compact ? "h-7 sm:h-8 px-1.5 sm:px-2" : "h-7 px-2.5"
-          }`}
-        >
+        <Tooltip content={machineSelectorTooltip} side="bottom" disabled={open}>
+          <button
+            ref={triggerRef}
+            type="button"
+            onClick={() => setOpen((v) => !v)}
+            aria-haspopup="menu"
+            aria-expanded={open}
+            aria-label={t("machine.selectAria")}
+            className={`w-full max-w-full overflow-hidden inline-flex items-center gap-1 sm:gap-1.5 rounded-lg border border-line bg-surface hover:bg-elevated text-xs text-fg transition min-w-0 ${
+              compact ? "h-7 sm:h-8 px-1.5 sm:px-2" : "h-7 px-2.5"
+            }`}
+          >
           <span
             className={`h-2 w-2 rounded-full shrink-0 ${
               activeMachine?.online ? "bg-success-solid" : "bg-fg-faint"
@@ -246,6 +263,7 @@ export function GlobalMachineSelector({
           )}
           <ChevronDown className="h-3.5 w-3.5 text-fg-muted shrink-0" />
         </button>
+        </Tooltip>
 
         {open && (
           <div
@@ -340,28 +358,30 @@ export function GlobalMachineSelector({
       </div>
 
       {activeMachine?.online && (
-        <button
-          type="button"
-          onClick={() => onToggleMode(activeMachine.machine_id, isRO ? "control" : "readonly")}
-          title={
-            isRO ? t("machine.modeReadOnlyTitle") : t("machine.modeControlTitle")
-          }
-          aria-label={isRO ? t("machine.switchToControlAria") : t("machine.switchToReadOnlyAria")}
-          className={`shrink-0 inline-flex items-center justify-center gap-1 rounded-lg border text-[11px] font-medium transition ${
-            compact ? "h-7 w-7 sm:h-8 sm:w-8" : "h-7 px-2"
-          } ${
-            isRO
-              ? "border-warning-line bg-warning-subtle text-warning hover:opacity-90"
-              : "border-line bg-surface text-fg-muted hover:bg-elevated hover:text-fg"
-          }`}
+        <Tooltip
+          content={isRO ? t("machine.modeReadOnlyTitle") : t("machine.modeControlTitle")}
+          side="bottom"
         >
-          {isRO ? <ShieldOff className="h-3.5 w-3.5" /> : <Shield className="h-3.5 w-3.5" />}
-          {!compact && (
-            <span className="hidden md:inline">
-              {isRO ? t("common.readOnly") : t("common.control")}
-            </span>
-          )}
-        </button>
+          <button
+            type="button"
+            onClick={() => onToggleMode(activeMachine.machine_id, isRO ? "control" : "readonly")}
+            aria-label={isRO ? t("machine.switchToControlAria") : t("machine.switchToReadOnlyAria")}
+            className={`shrink-0 inline-flex items-center justify-center gap-1 rounded-lg border text-[11px] font-medium transition ${
+              compact ? "h-7 w-7 sm:h-8 sm:w-8" : "h-7 px-2"
+            } ${
+              isRO
+                ? "border-warning-line bg-warning-subtle text-warning hover:opacity-90"
+                : "border-line bg-surface text-fg-muted hover:bg-elevated hover:text-fg"
+            }`}
+          >
+            {isRO ? <ShieldOff className="h-3.5 w-3.5" /> : <Shield className="h-3.5 w-3.5" />}
+            {!compact && (
+              <span className="hidden md:inline">
+                {isRO ? t("common.readOnly") : t("common.control")}
+              </span>
+            )}
+          </button>
+        </Tooltip>
       )}
 
       {settingsButton}

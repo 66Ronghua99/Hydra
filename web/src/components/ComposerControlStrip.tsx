@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { Check, ChevronDown, Cpu, Gauge, Lock, Shield, ShieldAlert, Sparkles, Terminal, X } from "lucide-react";
 import type { SessionConfigState } from "@hydra/protocol";
+import { Tooltip } from "./Tooltip.js";
 import { translate, useTranslation, type Locale, type MessageKey } from "../i18n/index.js";
 
 export interface ConfigUpdatePatch {
@@ -76,17 +77,19 @@ export function ComposerControlStrip({
           </span>
         </span>
         {onTakeoverNative && (
-          <button
-            type="button"
-            disabled={takeoverBusy || busy}
-            onClick={onTakeoverNative}
-            className="shrink-0 inline-flex items-center gap-1 rounded-full border border-accent-line bg-accent-subtle hover:bg-surface disabled:opacity-50 px-2.5 py-1 text-[11px] font-medium text-accent-text transition"
-          >
-            <Sparkles className="h-3 w-3" />
-            <span>
-              {takeoverBusy ? t("chat.controls.takingOver") : t("chat.controls.takeoverNative")}
-            </span>
-          </button>
+          <Tooltip content={t("chat.controls.takeoverNativeTooltip")} side="top">
+            <button
+              type="button"
+              disabled={takeoverBusy || busy}
+              onClick={onTakeoverNative}
+              className="shrink-0 inline-flex items-center gap-1 rounded-full border border-accent-line bg-accent-subtle hover:bg-surface disabled:opacity-50 px-2.5 py-1 text-[11px] font-medium text-accent-text transition"
+            >
+              <Sparkles className="h-3 w-3" />
+              <span>
+                {takeoverBusy ? t("chat.controls.takingOver") : t("chat.controls.takeoverNative")}
+              </span>
+            </button>
+          </Tooltip>
         )}
       </div>
     );
@@ -121,83 +124,109 @@ export function ComposerControlStrip({
         className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5"
       >
         {/* One-tap Permission Toggle (always visible on Desktop & Mobile) */}
-        <button
-          type="button"
-          disabled={busy || (!allowFull && permMode === "default")}
-          onClick={togglePermission}
-          aria-pressed={permMode === "full-access"}
-          title={
+        <Tooltip
+          content={
             !allowFull && permMode === "default"
               ? t("chat.controls.permDisabledByPolicy")
               : permMode === "full-access"
                 ? t("chat.controls.permFullAccessTitle")
                 : t("chat.controls.permDefaultTitle")
           }
-          className={`shrink-0 inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition ${
-            permMode === "full-access"
-              ? "border-warning-line bg-warning-subtle text-warning hover:bg-surface"
-              : "border-line bg-surface text-fg-secondary hover:bg-hover hover:text-fg"
-          } disabled:opacity-45`}
+          side="top"
         >
-          {permMode === "full-access" ? (
-            <ShieldAlert className="h-3.5 w-3.5 text-warning" />
-          ) : !allowFull ? (
-            <Lock className="h-3 w-3 text-fg-faint" />
-          ) : (
-            <Shield className="h-3.5 w-3.5 text-fg-muted" />
-          )}
-          <span>
-            {permMode === "full-access"
-              ? t("chat.controls.fullAccess")
-              : t("chat.controls.default")}
-          </span>
-        </button>
+          <button
+            type="button"
+            disabled={busy || (!allowFull && permMode === "default")}
+            onClick={togglePermission}
+            aria-pressed={permMode === "full-access"}
+            className={`shrink-0 inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition ${
+              permMode === "full-access"
+                ? "border-warning-line bg-warning-subtle text-warning hover:bg-surface"
+                : "border-line bg-surface text-fg-secondary hover:bg-hover hover:text-fg"
+            } disabled:opacity-45`}
+          >
+            {permMode === "full-access" ? (
+              <ShieldAlert className="h-3.5 w-3.5 text-warning" />
+            ) : !allowFull ? (
+              <Lock className="h-3 w-3 text-fg-faint" />
+            ) : (
+              <Shield className="h-3.5 w-3.5 text-fg-muted" />
+            )}
+            <span>
+              {permMode === "full-access"
+                ? t("chat.controls.fullAccess")
+                : t("chat.controls.default")}
+            </span>
+          </button>
+        </Tooltip>
 
         {/* Model Selector Pill */}
         {(models.length > 0 || config?.current_model) && (
-          <button
-            type="button"
-            disabled={busy || models.length === 0}
-            onClick={() => setOpenPicker((p) => (p === "model" ? null : "model"))}
-            aria-label={t("chat.controls.selectModelAria")}
-            aria-expanded={openPicker === "model"}
-            className="shrink-0 inline-flex items-center gap-1 rounded-full border border-line bg-surface hover:bg-hover disabled:opacity-60 px-2.5 py-1 text-[11.5px] text-fg-secondary hover:text-fg max-w-[190px] transition"
+          <Tooltip
+            content={t("chat.controls.selectModelTooltip", { model: modelLabel })}
+            side="top"
+            disabled={openPicker === "model"}
           >
-            <Cpu className="h-3 w-3 text-fg-muted shrink-0" />
-            <span className="truncate">{modelLabel}</span>
-            {models.length > 0 && <ChevronDown className="h-3 w-3 text-fg-faint shrink-0" />}
-          </button>
+            <button
+              type="button"
+              disabled={busy || models.length === 0}
+              onClick={() => setOpenPicker((p) => (p === "model" ? null : "model"))}
+              aria-label={t("chat.controls.selectModelAria")}
+              aria-expanded={openPicker === "model"}
+              className="shrink-0 inline-flex items-center gap-1 rounded-full border border-line bg-surface hover:bg-hover disabled:opacity-60 px-2.5 py-1 text-[11.5px] text-fg-secondary hover:text-fg max-w-[190px] transition"
+            >
+              <Cpu className="h-3 w-3 text-fg-muted shrink-0" />
+              <span className="truncate">{modelLabel}</span>
+              {models.length > 0 && <ChevronDown className="h-3 w-3 text-fg-faint shrink-0" />}
+            </button>
+          </Tooltip>
         )}
 
         {/* Reasoning Effort Pill */}
         {efforts.length > 0 && (
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => setOpenPicker((p) => (p === "effort" ? null : "effort"))}
-            aria-label={t("chat.controls.selectEffortAria")}
-            aria-expanded={openPicker === "effort"}
-            className="shrink-0 inline-flex items-center gap-1 rounded-full border border-line bg-surface hover:bg-hover disabled:opacity-60 px-2.5 py-1 text-[11.5px] text-fg-secondary hover:text-fg transition"
+          <Tooltip
+            content={t("chat.controls.selectEffortTooltip", {
+              effort: effortLabel || t("common.default"),
+            })}
+            side="top"
+            disabled={openPicker === "effort"}
           >
-            <Gauge className="h-3 w-3 text-fg-muted shrink-0" />
-            <span>{effortLabel || t("chat.controls.effort")}</span>
-            <ChevronDown className="h-3 w-3 text-fg-faint shrink-0" />
-          </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setOpenPicker((p) => (p === "effort" ? null : "effort"))}
+              aria-label={t("chat.controls.selectEffortAria")}
+              aria-expanded={openPicker === "effort"}
+              className="shrink-0 inline-flex items-center gap-1 rounded-full border border-line bg-surface hover:bg-hover disabled:opacity-60 px-2.5 py-1 text-[11.5px] text-fg-secondary hover:text-fg transition"
+            >
+              <Gauge className="h-3 w-3 text-fg-muted shrink-0" />
+              <span>{effortLabel || t("chat.controls.effort")}</span>
+              <ChevronDown className="h-3 w-3 text-fg-faint shrink-0" />
+            </button>
+          </Tooltip>
         )}
 
         {/* Agent Workflow Mode Pill (e.g. Default / Plan) */}
         {modes.length > 1 && (
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => setOpenPicker((p) => (p === "mode" ? null : "mode"))}
-            aria-label={t("chat.controls.selectModeAria")}
-            aria-expanded={openPicker === "mode"}
-            className="shrink-0 inline-flex items-center gap-1 rounded-full border border-line bg-surface hover:bg-hover disabled:opacity-60 px-2.5 py-1 text-[11.5px] text-fg-secondary hover:text-fg transition"
+          <Tooltip
+            content={t("chat.controls.selectModeTooltip", {
+              mode: activeModeObj?.name || config?.current_agent_mode || t("common.default"),
+            })}
+            side="top"
+            disabled={openPicker === "mode"}
           >
-            <span>{activeModeObj?.name || config?.current_agent_mode || t("chat.controls.mode")}</span>
-            <ChevronDown className="h-3 w-3 text-fg-faint shrink-0" />
-          </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setOpenPicker((p) => (p === "mode" ? null : "mode"))}
+              aria-label={t("chat.controls.selectModeAria")}
+              aria-expanded={openPicker === "mode"}
+              className="shrink-0 inline-flex items-center gap-1 rounded-full border border-line bg-surface hover:bg-hover disabled:opacity-60 px-2.5 py-1 text-[11.5px] text-fg-secondary hover:text-fg transition"
+            >
+              <span>{activeModeObj?.name || config?.current_agent_mode || t("chat.controls.mode")}</span>
+              <ChevronDown className="h-3 w-3 text-fg-faint shrink-0" />
+            </button>
+          </Tooltip>
         )}
       </div>
 

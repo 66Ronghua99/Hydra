@@ -46,6 +46,7 @@ import {
   ComposerControlStrip,
   type ConfigUpdatePatch,
 } from "../components/ComposerControlStrip.js";
+import { Tooltip } from "../components/Tooltip.js";
 import {
   InteractionCard,
   type InteractionAnswerPayload,
@@ -2536,16 +2537,8 @@ export function SessionChatView({
                 onClose={() => setActiveMention(null)}
               />
             )}
-            <button
-              type="button"
-              disabled={
-                !supportsSlashCommands ||
-                Boolean(composerDisabled) ||
-                sending ||
-                pendingInteractions.length > 0
-              }
-              onClick={triggerSlashMenu}
-              title={
+            <Tooltip
+              content={
                 !isNativeControl
                   ? t("chat.view.slashRequiresNative")
                   : availableCommands.length === 0
@@ -2554,23 +2547,25 @@ export function SessionChatView({
                       ? t("chat.view.slashAndDollarTitle")
                       : t("chat.view.slashTitle")
               }
-              aria-label={t("chat.view.slashAria")}
-              className="h-11 w-8 sm:w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface hover:bg-hover text-fg-muted hover:text-fg disabled:opacity-40 transition"
+              side="top"
             >
-              <Slash className="h-4 w-4" />
-            </button>
-            <button
-              type="button"
-              disabled={
-                !supportsImages ||
-                attachmentsDisabled ||
-                sending ||
-                processingImages ||
-                pendingInteractions.length > 0 ||
-                attachedImages.length >= MAX_PROMPT_IMAGES
-              }
-              onClick={() => imageInputRef.current?.click()}
-              title={
+              <button
+                type="button"
+                disabled={
+                  !supportsSlashCommands ||
+                  Boolean(composerDisabled) ||
+                  sending ||
+                  pendingInteractions.length > 0
+                }
+                onClick={triggerSlashMenu}
+                aria-label={t("chat.view.slashAria")}
+                className="h-11 w-8 sm:w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface hover:bg-hover text-fg-muted hover:text-fg disabled:opacity-40 transition"
+              >
+                <Slash className="h-4 w-4" />
+              </button>
+            </Tooltip>
+            <Tooltip
+              content={
                 !isNativeControl
                   ? t("chat.view.imageRequiresNative")
                   : !supportsImages
@@ -2580,26 +2575,31 @@ export function SessionChatView({
                         max: MAX_PROMPT_IMAGES,
                       })
               }
-              aria-label={t("chat.view.attachImageAria")}
-              className="h-11 w-8 sm:w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface hover:bg-hover text-fg-muted hover:text-fg disabled:opacity-40 transition"
+              side="top"
             >
-              {processingImages ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
-                <ImagePlus className="h-4 w-4" />
-              )}
-            </button>
-            <button
-              type="button"
-              disabled={
-                !supportsFileContext ||
-                attachmentsDisabled ||
-                sending ||
-                pendingInteractions.length > 0 ||
-                attachedFiles.length >= MAX_PROMPT_FILES
-              }
-              onClick={triggerAtMention}
-              title={
+              <button
+                type="button"
+                disabled={
+                  !supportsImages ||
+                  attachmentsDisabled ||
+                  sending ||
+                  processingImages ||
+                  pendingInteractions.length > 0 ||
+                  attachedImages.length >= MAX_PROMPT_IMAGES
+                }
+                onClick={() => imageInputRef.current?.click()}
+                aria-label={t("chat.view.attachImageAria")}
+                className="h-11 w-8 sm:w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface hover:bg-hover text-fg-muted hover:text-fg disabled:opacity-40 transition"
+              >
+                {processingImages ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <ImagePlus className="h-4 w-4" />
+                )}
+              </button>
+            </Tooltip>
+            <Tooltip
+              content={
                 !supportsFileContext
                   ? t("chat.view.fileRequiresNative")
                   : t("chat.view.mentionFileCount", {
@@ -2607,11 +2607,24 @@ export function SessionChatView({
                       max: MAX_PROMPT_FILES,
                     })
               }
-              aria-label={t("chat.view.attachFileAria")}
-              className="h-11 w-8 sm:w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface hover:bg-hover text-fg-muted hover:text-fg disabled:opacity-40 transition"
+              side="top"
             >
-              <AtSign className="h-4 w-4" />
-            </button>
+              <button
+                type="button"
+                disabled={
+                  !supportsFileContext ||
+                  attachmentsDisabled ||
+                  sending ||
+                  pendingInteractions.length > 0 ||
+                  attachedFiles.length >= MAX_PROMPT_FILES
+                }
+                onClick={triggerAtMention}
+                aria-label={t("chat.view.attachFileAria")}
+                className="h-11 w-8 sm:w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface hover:bg-hover text-fg-muted hover:text-fg disabled:opacity-40 transition"
+              >
+                <AtSign className="h-4 w-4" />
+              </button>
+            </Tooltip>
             <div
               className={`flex-1 min-w-0 flex rounded-xl border border-line bg-input overflow-hidden focus-within:border-line-strong ${
                 pendingInteractions.length > 0 || composerDisabled ? "opacity-50" : ""
@@ -2657,31 +2670,32 @@ export function SessionChatView({
                 className="w-full min-w-0 resize-none border-0 bg-transparent px-3.5 py-2.5 text-sm text-fg placeholder:text-fg-faint focus:outline-none leading-snug overflow-y-hidden composer-textarea-scrollbar"
               />
             </div>
-            <button
-              type="button"
-              data-testid="composer-submit-button"
-              disabled={
-                sending ||
-                processingImages ||
-                !hasSendableContent ||
-                queueActionsDisabled ||
-                composerDisabled ||
-                pendingInteractions.length > 0
-              }
-              onClick={() => void sendPrompt(input)}
-              aria-label={composerQueue.submitLabel}
-              title={queueDisabledReason ?? composerQueue.submitTitle}
-              className={`h-11 shrink-0 inline-flex items-center justify-center gap-1 rounded-xl font-medium transition ${
-                composerQueue.willQueue
-                  ? "w-11 sm:w-auto sm:px-3 bg-info-solid hover:opacity-90 disabled:bg-hover disabled:text-fg-faint text-accent-fg text-xs"
-                  : "w-11 bg-accent hover:bg-accent-hover disabled:bg-hover disabled:text-fg-faint text-accent-fg"
-              }`}
-            >
-              <ArrowUp className="h-4 w-4 stroke-[2.25] shrink-0" />
-              {composerQueue.willQueue && (
-                <span className="hidden sm:inline">{t("chat.composer.queueLabel")}</span>
-              )}
-            </button>
+            <Tooltip content={queueDisabledReason ?? composerQueue.submitTitle} side="top">
+              <button
+                type="button"
+                data-testid="composer-submit-button"
+                disabled={
+                  sending ||
+                  processingImages ||
+                  !hasSendableContent ||
+                  queueActionsDisabled ||
+                  composerDisabled ||
+                  pendingInteractions.length > 0
+                }
+                onClick={() => void sendPrompt(input)}
+                aria-label={composerQueue.submitLabel}
+                className={`h-11 shrink-0 inline-flex items-center justify-center gap-1 rounded-xl font-medium transition ${
+                  composerQueue.willQueue
+                    ? "w-11 sm:w-auto sm:px-3 bg-info-solid hover:opacity-90 disabled:bg-hover disabled:text-fg-faint text-accent-fg text-xs"
+                    : "w-11 bg-accent hover:bg-accent-hover disabled:bg-hover disabled:text-fg-faint text-accent-fg"
+                }`}
+              >
+                <ArrowUp className="h-4 w-4 stroke-[2.25] shrink-0" />
+                {composerQueue.willQueue && (
+                  <span className="hidden sm:inline">{t("chat.composer.queueLabel")}</span>
+                )}
+              </button>
+            </Tooltip>
           </div>
         </div>
       </div>
