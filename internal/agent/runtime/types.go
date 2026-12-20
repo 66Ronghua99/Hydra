@@ -6,6 +6,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"math"
+	"strconv"
 	"strings"
 	"time"
 
@@ -178,12 +180,56 @@ func TurnOutcomeFromError(turnID string, err error) protocol.TurnOutcome {
 	}
 }
 
+// MaxContextTelemetryTokens is the upper bound accepted for driver-reported token counts
+// and context window sizes (100M tokens) to prevent malformed JSON or integer overflow
+// from poisoning context health calculations or SQLite telemetry rows.
+const MaxContextTelemetryTokens = 100_000_000
+
 // ContextTelemetry carries optional driver-level context window signals
-// (e.g. Codex contextCompaction or token usage updates).
+// (e.g. Codex contextCompaction or ACP/Codex token usage updates).
 type ContextTelemetry struct {
 	Compacted     bool
 	InputTokens   int
 	ContextWindow int
+}
+
+// SanitizeContextTelemetryInt validates an integer token count or context window size.
+// Non-positive values and values exceeding MaxContextTelemetryTokens return 0.
+func SanitizeContextTelemetryInt(v int) int {
+	if v <= 0 || v > MaxContextTelemetryTokens {
+		return 0
+	}
+	return v
+}
+
+// SanitizeContextTelemetryJSONNumber parses a raw JSON number representing a token count
+// or context window size. Non-numbers, negatives, non-integer fractions, NaN/Inf, and
+// values exceeding MaxContextTelemetryTokens return 0.
+func SanitizeContextTelemetryJSONNumber(raw json.RawMessage) int {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return 0
+	}
+	// Reject non-number JSON literals (strings, objects, arrays, booleans) and negatives.
+	if trimmed[0] < '0' || trimmed[0] > '9' {
+		return 0
+	}
+	if i64, err := strconv.ParseInt(string(trimmed), 10, 64); err == nil {
+		if i64 <= 0 || i64 > MaxContextTelemetryTokens {
+			return 0
+		}
+		return int(i64)
+	}
+	// Accept exact integral JSON numbers in float/scientific notation (e.g. 1e6, 13505.0),
+	// while rejecting NaN, Inf, non-integer fractions (e.g. 12.5), and out-of-range values.
+	f, err := strconv.ParseFloat(string(trimmed), 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 || f > float64(MaxContextTelemetryTokens) {
+		return 0
+	}
+	if math.Trunc(f) != f {
+		return 0
+	}
+	return int(f)
 }
 
 // DriverCallbacks receives asynchronous real-time events from a Driver.

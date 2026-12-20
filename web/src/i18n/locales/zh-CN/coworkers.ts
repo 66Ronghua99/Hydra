@@ -335,7 +335,7 @@ export const ZH_CN_COWORKERS: Record<keyof typeof EN_COWORKERS, string> = {
   "contextHealth.warm": "偏高",
   "contextHealth.heavy": "过载",
   "contextHealth.tooltip": "上下文：{{level}} · {{turns}} 轮 · 约 {{kb}} KB · {{compactions}} 次压缩",
-  "contextHealth.tooltipWithTokens": "上下文：{{level}} · {{turns}} 轮 · 约 {{kb}} KB · {{compactions}} 次压缩 · {{tokens}}/{{window}} tokens",
+  "contextHealth.tooltipWithTokens": "上下文：{{level}} · {{turns}} 轮 · 约 {{kb}} KB · {{compactions}} 次压缩 · 窗口 {{percent}}%",
 
   // Phase 2: Shared Room Memory, L2 Staging Candidates & Revision History
   "roomMemory.title": "协作室共享记忆",

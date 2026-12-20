@@ -118,6 +118,7 @@ type acpSessionMeta struct {
 	lastRetryLabel      string
 	activeTurnSnapshot  *ActiveTurnSnapshot
 	lastSnapshotLiveRev uint64
+	seenCompactionIDs   []string // bounded FIFO of up to maxACPTrackedCompactionIDs non-empty IDs
 }
 
 const (
@@ -125,7 +126,27 @@ const (
 	maxProjectCommandCacheEntries = 64
 	maxACPToolContentSummaryRunes = 300
 	maxACPToolContentDetailRunes  = 1200
+	maxACPCompactionIDBytes       = 128
+	maxACPTrackedCompactionIDs    = 16
 )
+
+func (m *acpSessionMeta) recordCompactionIDLocked(id string) bool {
+	if m == nil || id == "" {
+		return true
+	}
+	for _, seen := range m.seenCompactionIDs {
+		if seen == id {
+			return false
+		}
+	}
+	if len(m.seenCompactionIDs) >= maxACPTrackedCompactionIDs {
+		copy(m.seenCompactionIDs, m.seenCompactionIDs[1:])
+		m.seenCompactionIDs[len(m.seenCompactionIDs)-1] = id
+	} else {
+		m.seenCompactionIDs = append(m.seenCompactionIDs, id)
+	}
+	return true
+}
 
 func (m *acpSessionMeta) turnUpdateSuppressed() bool {
 	return m == nil || !m.activeTurn || (m.cancelledTurnID != "" && m.cancelledTurnID == m.turnID)
@@ -2792,37 +2813,71 @@ func (d *ACPDriver) handleNotification(method string, params json.RawMessage) {
 	if method != "session/update" {
 		return
 	}
-	var payload struct {
-		SessionID string `json:"sessionId"`
-		Update    struct {
-			SessionUpdate string `json:"sessionUpdate"`
-			ToolCallID    string `json:"toolCallId"`
-			ToolCallIDSnk string `json:"tool_call_id"`
-			Content       *struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
-			} `json:"content"`
-			Title             string                `json:"title"`
-			Kind              string                `json:"kind"`
-			Status            string                `json:"status"`
-			Message           string                `json:"message"`
-			Reason            string                `json:"reason"`
-			Error             json.RawMessage       `json:"error"`
-			Attempt           int                   `json:"attempt"`
-			MaxAttempts       int                   `json:"maxAttempts"`
-			WillRetry         *bool                 `json:"willRetry"`
-			WillRetrySnake    *bool                 `json:"will_retry"`
-			CurrentModeID     string                `json:"currentModeId"`
-			ConfigOptions     []acpConfigOption     `json:"configOptions"`
-			AvailableCommands []acpAvailableCommand `json:"availableCommands"`
-		} `json:"update"`
+	var envelope struct {
+		SessionID      string          `json:"sessionId"`
+		SessionIDSnake string          `json:"session_id"`
+		Update         json.RawMessage `json:"update"`
 	}
-	if json.Unmarshal(params, &payload) != nil || payload.SessionID == "" {
+	if json.Unmarshal(params, &envelope) != nil {
+		return
+	}
+	sid := strings.TrimSpace(firstNonEmpty(envelope.SessionID, envelope.SessionIDSnake))
+	if sid == "" || len(bytes.TrimSpace(envelope.Update)) == 0 {
+		return
+	}
+	var updateKind struct {
+		SessionUpdate      string `json:"sessionUpdate"`
+		SessionUpdateSnake string `json:"session_update"`
+	}
+	if json.Unmarshal(envelope.Update, &updateKind) != nil {
+		return
+	}
+	sessionUpdate := strings.TrimSpace(firstNonEmpty(updateKind.SessionUpdate, updateKind.SessionUpdateSnake))
+	if sessionUpdate == "" {
+		return
+	}
+
+	key := SessionKey{AgentType: d.opts.AgentType, SessionID: sid}
+
+	// Handle telemetry updates with dedicated, tolerant parsers and bypass
+	// suppressTurnUpdates: agy emits usage_update on session/new & session/load,
+	// and kimi emits usage_update asynchronously after session/prompt resolves.
+	switch sessionUpdate {
+	case "usage_update":
+		d.handleACPUsageUpdate(key, envelope.Update)
+		return
+	case "compaction_update":
+		d.handleACPCompactionUpdate(key, envelope.Update)
+		return
+	}
+
+	var update struct {
+		ToolCallID    string `json:"toolCallId"`
+		ToolCallIDSnk string `json:"tool_call_id"`
+		Content       *struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+		Title             string                `json:"title"`
+		Kind              string                `json:"kind"`
+		Status            string                `json:"status"`
+		Message           string                `json:"message"`
+		Reason            string                `json:"reason"`
+		Error             json.RawMessage       `json:"error"`
+		Attempt           int                   `json:"attempt"`
+		MaxAttempts       int                   `json:"maxAttempts"`
+		WillRetry         *bool                 `json:"willRetry"`
+		WillRetrySnake    *bool                 `json:"will_retry"`
+		CurrentModeID     string                `json:"currentModeId"`
+		ConfigOptions     []acpConfigOption     `json:"configOptions"`
+		AvailableCommands []acpAvailableCommand `json:"availableCommands"`
+	}
+	if json.Unmarshal(envelope.Update, &update) != nil {
 		return
 	}
 
 	d.mu.Lock()
-	meta, ok := d.sessions[payload.SessionID]
+	meta, ok := d.sessions[sid]
 	turnID := ""
 	suppressTurnUpdates := meta.turnUpdateSuppressed()
 	canTryBgWakeup := false
@@ -2837,20 +2892,19 @@ func (d *ACPDriver) handleNotification(method string, params json.RawMessage) {
 	cb := d.cb
 	d.mu.Unlock()
 
-	key := SessionKey{AgentType: d.opts.AgentType, SessionID: payload.SessionID}
 	if suppressTurnUpdates && canTryBgWakeup && cb.CheckAdapterStillRunning != nil && cb.CheckAdapterStillRunning(key) {
 		suppressTurnUpdates = false
 		turnID = ""
 	}
 
-	switch payload.Update.SessionUpdate {
+	switch sessionUpdate {
 	case "agent_message_chunk":
 		if suppressTurnUpdates {
 			return
 		}
-		if payload.Update.Content != nil && payload.Update.Content.Type == "text" && payload.Update.Content.Text != "" {
+		if update.Content != nil && update.Content.Type == "text" && update.Content.Text != "" {
 			if cb.OnContentDelta != nil {
-				cb.OnContentDelta(key, turnID, "", payload.Update.Content.Text)
+				cb.OnContentDelta(key, turnID, "", update.Content.Text)
 			}
 		}
 	case "agent_thought_chunk":
@@ -2865,11 +2919,11 @@ func (d *ACPDriver) handleNotification(method string, params json.RawMessage) {
 		if suppressTurnUpdates {
 			return
 		}
-		toolCallID := strings.TrimSpace(firstNonEmpty(payload.Update.ToolCallID, payload.Update.ToolCallIDSnk))
-		emitBoundary := payload.Update.SessionUpdate == "tool_call"
+		toolCallID := strings.TrimSpace(firstNonEmpty(update.ToolCallID, update.ToolCallIDSnk))
+		emitBoundary := sessionUpdate == "tool_call"
 		d.mu.Lock()
-		if cur, exists := d.sessions[payload.SessionID]; exists && cur != nil {
-			if payload.Update.SessionUpdate == "tool_call" {
+		if cur, exists := d.sessions[sid]; exists && cur != nil {
+			if sessionUpdate == "tool_call" {
 				cur.lastToolCallID = toolCallID
 			} else if toolCallID != "" && toolCallID != cur.lastToolCallID {
 				emitBoundary = true
@@ -2881,7 +2935,7 @@ func (d *ACPDriver) handleNotification(method string, params json.RawMessage) {
 			cb.OnSegmentBoundary(key, turnID, "", "tool_call")
 		}
 		if cb.OnActivity != nil {
-			label := strings.TrimSpace(payload.Update.Title)
+			label := strings.TrimSpace(update.Title)
 			if label == "" {
 				label = "Running tool..."
 			} else if len([]rune(label)) > 72 {
@@ -2894,11 +2948,11 @@ func (d *ACPDriver) handleNotification(method string, params json.RawMessage) {
 			return
 		}
 		if cb.OnActivity != nil {
-			detail := protocol.ExtractSanitizedError(payload.Update.Error, payload.Update.Message, payload.Update.Reason, payload.Update.Title)
-			if payload.Update.Attempt > 0 {
-				attemptTag := fmt.Sprintf("attempt %d", payload.Update.Attempt)
-				if payload.Update.MaxAttempts > 0 {
-					attemptTag = fmt.Sprintf("attempt %d/%d", payload.Update.Attempt, payload.Update.MaxAttempts)
+			detail := protocol.ExtractSanitizedError(update.Error, update.Message, update.Reason, update.Title)
+			if update.Attempt > 0 {
+				attemptTag := fmt.Sprintf("attempt %d", update.Attempt)
+				if update.MaxAttempts > 0 {
+					attemptTag = fmt.Sprintf("attempt %d/%d", update.Attempt, update.MaxAttempts)
 				}
 				if detail != "" {
 					detail = fmt.Sprintf("Retrying (%s): %s", attemptTag, detail)
@@ -2917,22 +2971,22 @@ func (d *ACPDriver) handleNotification(method string, params json.RawMessage) {
 		}
 		if cb.OnActivity != nil {
 			willRetry := false
-			if payload.Update.WillRetry != nil {
-				willRetry = *payload.Update.WillRetry
-			} else if payload.Update.WillRetrySnake != nil {
-				willRetry = *payload.Update.WillRetrySnake
+			if update.WillRetry != nil {
+				willRetry = *update.WillRetry
+			} else if update.WillRetrySnake != nil {
+				willRetry = *update.WillRetrySnake
 			}
-			statusLower := strings.ToLower(strings.TrimSpace(payload.Update.Status))
+			statusLower := strings.ToLower(strings.TrimSpace(update.Status))
 			if statusLower == "retry" || statusLower == "retrying" {
 				willRetry = true
 			}
-			detail := protocol.ExtractSanitizedError(payload.Update.Error, payload.Update.Message, payload.Update.Reason, payload.Update.Title)
+			detail := protocol.ExtractSanitizedError(update.Error, update.Message, update.Reason, update.Title)
 			if willRetry {
 				cb.OnActivity(key, protocol.LiveActivity{
 					Phase: "retrying",
 					Label: formatRetryActivityLabel(detail),
 				})
-			} else if payload.Update.SessionUpdate != "status_update" || statusLower == "error" || statusLower == "failed" {
+			} else if sessionUpdate != "status_update" || statusLower == "error" || statusLower == "failed" {
 				if detail == "" {
 					detail = "Agent encountered an error"
 				}
@@ -2943,17 +2997,17 @@ func (d *ACPDriver) handleNotification(method string, params json.RawMessage) {
 			}
 		}
 	case "config_option_update":
-		if len(payload.Update.ConfigOptions) > 0 {
-			d.applyConfigOptionsUpdate(payload.SessionID, payload.Update.ConfigOptions)
+		if len(update.ConfigOptions) > 0 {
+			d.applyConfigOptionsUpdate(sid, update.ConfigOptions)
 		}
 	case "current_mode_update":
-		if payload.Update.CurrentModeID != "" {
+		if update.CurrentModeID != "" {
 			d.mu.Lock()
-			if m, exists := d.sessions[payload.SessionID]; exists {
-				m.config.CurrentAgentMode = payload.Update.CurrentModeID
+			if m, exists := d.sessions[sid]; exists && m != nil {
+				m.config.CurrentAgentMode = update.CurrentModeID
 				cfgCopy := m.config
 				d.mu.Unlock()
-				d.syncLatestSessionMeta(payload.SessionID)
+				d.syncLatestSessionMeta(sid)
 				if cb.OnConfigChanged != nil {
 					cb.OnConfigChanged(key, cfgCopy)
 				}
@@ -2962,28 +3016,130 @@ func (d *ACPDriver) handleNotification(method string, params json.RawMessage) {
 			d.mu.Unlock()
 		}
 	case "available_commands_update":
-		cmds := parseACPAvailableCommands(d.opts.AgentType, payload.Update.AvailableCommands)
+		cmds := parseACPAvailableCommands(d.opts.AgentType, update.AvailableCommands)
 		d.mu.Lock()
 		if len(d.sessionCommands) >= 64 {
-			for sid := range d.sessionCommands {
-				if _, active := d.sessions[sid]; !active {
-					delete(d.sessionCommands, sid)
+			for s := range d.sessionCommands {
+				if _, active := d.sessions[s]; !active {
+					delete(d.sessionCommands, s)
 				}
 			}
 		}
-		d.sessionCommands[payload.SessionID] = cloneSlashCommands(cmds)
+		d.sessionCommands[sid] = cloneSlashCommands(cmds)
 		shouldEmit := false
-		if m, exists := d.sessions[payload.SessionID]; exists {
+		if m, exists := d.sessions[sid]; exists && m != nil {
 			m.commands = cloneSlashCommands(cmds)
 			d.setProjectCommandsLocked(m.projectPath, cmds)
 			shouldEmit = true
 		}
 		d.mu.Unlock()
 		if shouldEmit {
-			d.syncLatestSessionMeta(payload.SessionID)
+			d.syncLatestSessionMeta(sid)
 		}
 		if shouldEmit && cb.OnCommandsChanged != nil {
 			cb.OnCommandsChanged(key, cloneSlashCommands(cmds))
+		}
+	}
+}
+
+func firstPresentJSONRaw(vals ...json.RawMessage) json.RawMessage {
+	for _, v := range vals {
+		trimmed := bytes.TrimSpace(v)
+		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			return trimmed
+		}
+	}
+	return nil
+}
+
+func firstNonZeroJSONRaw(vals ...json.RawMessage) json.RawMessage {
+	for _, v := range vals {
+		trimmed := bytes.TrimSpace(v)
+		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) && !bytes.Equal(trimmed, []byte("0")) {
+			return trimmed
+		}
+	}
+	return nil
+}
+
+func (d *ACPDriver) handleACPUsageUpdate(key SessionKey, rawUpdate json.RawMessage) {
+	var u struct {
+		Used             json.RawMessage `json:"used"`
+		UsedTokens       json.RawMessage `json:"usedTokens"`
+		UsedTokensSnake  json.RawMessage `json:"used_tokens"`
+		Size             json.RawMessage `json:"size"`
+		ContextWindow    json.RawMessage `json:"contextWindow"`
+		ContextWindowSnk json.RawMessage `json:"context_window"`
+		MaxTokens        json.RawMessage `json:"maxTokens"`
+		MaxTokensSnake   json.RawMessage `json:"max_tokens"`
+	}
+	if json.Unmarshal(rawUpdate, &u) != nil {
+		return
+	}
+	used := SanitizeContextTelemetryJSONNumber(firstPresentJSONRaw(u.Used, u.UsedTokens, u.UsedTokensSnake))
+	size := SanitizeContextTelemetryJSONNumber(firstPresentJSONRaw(u.Size, u.ContextWindow, u.ContextWindowSnk, u.MaxTokens, u.MaxTokensSnake))
+	if used == 0 && size == 0 {
+		return
+	}
+	d.mu.Lock()
+	cb := d.cb
+	d.mu.Unlock()
+	if cb.OnContextTelemetry != nil {
+		cb.OnContextTelemetry(key, ContextTelemetry{
+			InputTokens:   used,
+			ContextWindow: size,
+		})
+	}
+}
+
+func (d *ACPDriver) handleACPCompactionUpdate(key SessionKey, rawUpdate json.RawMessage) {
+	var cu struct {
+		CompactionID      json.RawMessage `json:"compactionId"`
+		CompactionIDSnake json.RawMessage `json:"compaction_id"`
+		Status            json.RawMessage `json:"status"`
+	}
+	if json.Unmarshal(rawUpdate, &cu) != nil {
+		return
+	}
+	var statusStr string
+	if len(cu.Status) > 0 && json.Unmarshal(cu.Status, &statusStr) != nil {
+		return
+	}
+	status := strings.ToLower(strings.TrimSpace(statusStr))
+	if status == "" {
+		return
+	}
+	var compID string
+	if rawID := firstPresentJSONRaw(cu.CompactionID, cu.CompactionIDSnake); len(rawID) > 0 {
+		if json.Unmarshal(rawID, &compID) != nil {
+			return
+		}
+		compID = strings.TrimSpace(compID)
+		if len(compID) > maxACPCompactionIDBytes {
+			return
+		}
+	}
+
+	switch status {
+	case "in_progress":
+		d.mu.Lock()
+		cb := d.cb
+		d.mu.Unlock()
+		if cb.OnActivity != nil {
+			cb.OnActivity(key, protocol.LiveActivity{Phase: "thinking", Label: "Compacting context..."})
+		}
+	case "completed":
+		d.mu.Lock()
+		cb := d.cb
+		if cur, exists := d.sessions[key.SessionID]; exists && cur != nil {
+			if !cur.recordCompactionIDLocked(compID) {
+				d.mu.Unlock()
+				return
+			}
+		}
+		d.mu.Unlock()
+		if cb.OnContextTelemetry != nil {
+			cb.OnContextTelemetry(key, ContextTelemetry{Compacted: true})
 		}
 	}
 }

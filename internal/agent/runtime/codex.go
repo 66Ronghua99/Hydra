@@ -2931,69 +2931,47 @@ func (d *CodexDriver) handleNotification(method string, params json.RawMessage) 
 		}
 
 	case "thread/tokenUsage/updated":
+		type tokenUsageBucket struct {
+			InputTokens      json.RawMessage `json:"inputTokens"`
+			InputTokensSnake json.RawMessage `json:"input_tokens"`
+			TotalTokens      json.RawMessage `json:"totalTokens"`
+			TotalTokensSnake json.RawMessage `json:"total_tokens"`
+		}
 		type tokenUsagePayload struct {
-			ModelContextWindow      int `json:"modelContextWindow"`
-			ModelContextWindowSnake int `json:"model_context_window"`
-			ContextWindow           int `json:"contextWindow"`
-			ContextWindowSnake      int `json:"context_window"`
-			Last                    struct {
-				InputTokens      int `json:"inputTokens"`
-				InputTokensSnake int `json:"input_tokens"`
-				TotalTokens      int `json:"totalTokens"`
-				TotalTokensSnake int `json:"total_tokens"`
-			} `json:"last"`
-			Total struct {
-				InputTokens      int `json:"inputTokens"`
-				InputTokensSnake int `json:"input_tokens"`
-				TotalTokens      int `json:"totalTokens"`
-				TotalTokensSnake int `json:"total_tokens"`
-			} `json:"total"`
+			ModelContextWindow      json.RawMessage  `json:"modelContextWindow"`
+			ModelContextWindowSnake json.RawMessage  `json:"model_context_window"`
+			ContextWindow           json.RawMessage  `json:"contextWindow"`
+			ContextWindowSnake      json.RawMessage  `json:"context_window"`
+			Last                    tokenUsageBucket `json:"last"`
+			Total                   tokenUsageBucket `json:"total"`
 		}
 		var p struct {
-			ThreadID        string            `json:"threadId"`
-			ThreadIDSnake   string            `json:"thread_id"`
-			TokenUsage      tokenUsagePayload `json:"tokenUsage"`
-			TokenUsageSnake tokenUsagePayload `json:"token_usage"`
+			ThreadID        string          `json:"threadId"`
+			ThreadIDSnake   string          `json:"thread_id"`
+			TokenUsage      json.RawMessage `json:"tokenUsage"`
+			TokenUsageSnake json.RawMessage `json:"token_usage"`
 		}
 		if json.Unmarshal(params, &p) == nil {
-			tid := firstNonEmpty(p.ThreadID, p.ThreadIDSnake)
-			if tid != "" && cb.OnContextTelemetry != nil {
-				tu := p.TokenUsage
-				if tu == (tokenUsagePayload{}) {
-					tu = p.TokenUsageSnake
-				}
-				inputTokens := tu.Last.InputTokens
-				if inputTokens <= 0 {
-					inputTokens = tu.Last.InputTokensSnake
-				}
-				if inputTokens <= 0 {
-					inputTokens = tu.Last.TotalTokens
-				}
-				if inputTokens <= 0 {
-					inputTokens = tu.Last.TotalTokensSnake
-				}
-				if inputTokens <= 0 {
-					inputTokens = tu.Total.InputTokens
-				}
-				if inputTokens <= 0 {
-					inputTokens = tu.Total.InputTokensSnake
-				}
-				if inputTokens <= 0 {
-					inputTokens = tu.Total.TotalTokens
-				}
-				if inputTokens <= 0 {
-					inputTokens = tu.Total.TotalTokensSnake
-				}
-				ctxWindow := tu.ModelContextWindow
-				if ctxWindow <= 0 {
-					ctxWindow = tu.ModelContextWindowSnake
-				}
-				if ctxWindow <= 0 {
-					ctxWindow = tu.ContextWindow
-				}
-				if ctxWindow <= 0 {
-					ctxWindow = tu.ContextWindowSnake
-				}
+			tid := strings.TrimSpace(firstNonEmpty(p.ThreadID, p.ThreadIDSnake))
+			rawTU := firstPresentJSONRaw(p.TokenUsage, p.TokenUsageSnake)
+			var tu tokenUsagePayload
+			if tid != "" && len(rawTU) > 0 && cb.OnContextTelemetry != nil && json.Unmarshal(rawTU, &tu) == nil {
+				inputTokens := SanitizeContextTelemetryJSONNumber(firstNonZeroJSONRaw(
+					tu.Last.InputTokens,
+					tu.Last.InputTokensSnake,
+					tu.Last.TotalTokens,
+					tu.Last.TotalTokensSnake,
+					tu.Total.InputTokens,
+					tu.Total.InputTokensSnake,
+					tu.Total.TotalTokens,
+					tu.Total.TotalTokensSnake,
+				))
+				ctxWindow := SanitizeContextTelemetryJSONNumber(firstNonZeroJSONRaw(
+					tu.ModelContextWindow,
+					tu.ModelContextWindowSnake,
+					tu.ContextWindow,
+					tu.ContextWindowSnake,
+				))
 				if inputTokens > 0 || ctxWindow > 0 {
 					cb.OnContextTelemetry(SessionKey{AgentType: "codex", SessionID: tid}, ContextTelemetry{
 						InputTokens:   inputTokens,

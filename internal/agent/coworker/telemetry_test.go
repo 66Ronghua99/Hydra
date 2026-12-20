@@ -99,6 +99,96 @@ func TestComputeContextHealthThresholdsAndTokenOverride(t *testing.T) {
 	if heavyByTokens == nil || heavyByTokens.Level != ContextHealthHeavy {
 		t.Fatalf("expected heavy at 80%% token ratio, got %+v", heavyByTokens)
 	}
+
+	// Layer 2 isolation: high TurnCount & TotalBytes MUST NOT cause false warm/heavy
+	// when real token telemetry reports low context occupancy (e.g. 1M window).
+	freshDespiteHighTurnsAndBytes := ComputeContextHealth(MemberSessionTelemetry{
+		SessionID:           "s1",
+		TurnCount:           30,
+		PromptBytes:         300 * 1024,
+		AssistantBytes:      200 * 1024,
+		LastInputTokens:     40000,
+		ContextWindowTokens: 1000000,
+	}, th)
+	if freshDespiteHighTurnsAndBytes == nil || freshDespiteHighTurnsAndBytes.Level != ContextHealthFresh {
+		t.Fatalf("expected fresh when tokenRatio=4%% despite 30 turns/500KB, got %+v", freshDespiteHighTurnsAndBytes)
+	}
+
+	// Layer 2 warm at 65% token ratio.
+	warmByTokens := ComputeContextHealth(MemberSessionTelemetry{
+		SessionID:           "s1",
+		TurnCount:           2,
+		LastInputTokens:     650000,
+		ContextWindowTokens: 1000000,
+	}, th)
+	if warmByTokens == nil || warmByTokens.Level != ContextHealthWarm {
+		t.Fatalf("expected warm at 65%% token ratio, got %+v", warmByTokens)
+	}
+
+	// Layer 1 fallback still applies when ContextWindowTokens > 0 but LastInputTokens == 0.
+	fallbackWhenNoInputTokens := ComputeContextHealth(MemberSessionTelemetry{
+		SessionID:           "s1",
+		TurnCount:           25,
+		LastInputTokens:     0,
+		ContextWindowTokens: 1048576,
+	}, th)
+	if fallbackWhenNoInputTokens == nil || fallbackWhenNoInputTokens.Level != ContextHealthHeavy {
+		t.Fatalf("expected Layer 1 fallback heavy when LastInputTokens==0, got %+v", fallbackWhenNoInputTokens)
+	}
+
+	// CompactionCount state machine with real token telemetry:
+	// 1 compaction + token drop to 25% -> Warm (not Fresh, not Heavy).
+	compact1Dropped := ComputeContextHealth(MemberSessionTelemetry{
+		SessionID:           "s1",
+		TurnCount:           30,
+		CompactionCount:     1,
+		LastInputTokens:     50000,
+		ContextWindowTokens: 200000,
+	}, th)
+	if compact1Dropped == nil || compact1Dropped.Level != ContextHealthWarm {
+		t.Fatalf("expected warm after 1 compaction with 25%% tokens, got %+v", compact1Dropped)
+	}
+	// 1 compaction + token ratio climbs back to 85% -> Heavy.
+	compact1High := ComputeContextHealth(MemberSessionTelemetry{
+		SessionID:           "s1",
+		CompactionCount:     1,
+		LastInputTokens:     170000,
+		ContextWindowTokens: 200000,
+	}, th)
+	if compact1High == nil || compact1High.Level != ContextHealthHeavy {
+		t.Fatalf("expected heavy after 1 compaction with 85%% tokens, got %+v", compact1High)
+	}
+	// 2 compactions + token drop to 25% -> monotonically Heavy (anti-oscillation).
+	compact2Dropped := ComputeContextHealth(MemberSessionTelemetry{
+		SessionID:           "s1",
+		CompactionCount:     2,
+		LastInputTokens:     50000,
+		ContextWindowTokens: 200000,
+	}, th)
+	if compact2Dropped == nil || compact2Dropped.Level != ContextHealthHeavy {
+		t.Fatalf("expected sticky heavy after 2 compactions even at 25%% tokens, got %+v", compact2Dropped)
+	}
+	// Custom HeavyCompactions threshold respected.
+	customCompact := ComputeContextHealth(MemberSessionTelemetry{
+		SessionID:           "s1",
+		CompactionCount:     2,
+		LastInputTokens:     50000,
+		ContextWindowTokens: 200000,
+	}, ContextHealthThresholds{WarmCompactions: 1, HeavyCompactions: 3})
+	if customCompact == nil || customCompact.Level != ContextHealthWarm {
+		t.Fatalf("expected warm with CompactionCount=2 under HeavyCompactions=3, got %+v", customCompact)
+	}
+
+	// FormatContextHealthReminder 3-branch label check (Fresh / Warm / Heavy).
+	if got := FormatContextHealthReminder(MemberSessionTelemetry{SessionID: "s1"}, &protocol.WorkroomMemberContextHealth{Level: ContextHealthFresh}); !strings.Contains(got, "[Context Health: Fresh ") {
+		t.Fatalf("expected Fresh label in reminder, got %q", got)
+	}
+	if got := FormatContextHealthReminder(MemberSessionTelemetry{SessionID: "s1"}, &protocol.WorkroomMemberContextHealth{Level: ContextHealthWarm}); !strings.Contains(got, "[Context Health: Warm ") {
+		t.Fatalf("expected Warm label in reminder, got %q", got)
+	}
+	if got := FormatContextHealthReminder(MemberSessionTelemetry{SessionID: "s1"}, &protocol.WorkroomMemberContextHealth{Level: ContextHealthHeavy}); !strings.Contains(got, "[Context Health: Heavy ") {
+		t.Fatalf("expected Heavy label in reminder, got %q", got)
+	}
 }
 
 func TestLayer1AndLayer2TelemetryOneShotReminderAndRefreshReset(t *testing.T) {
@@ -417,4 +507,216 @@ func TestAutoRotateOnIdleFiresCancelsAndRespectsGuards(t *testing.T) {
 			t.Fatalf("auto-rotate fired in readonly mode")
 		}
 	})
+}
+
+func TestStoreRuntimeTelemetrySanitizationAndZeroPreserve(t *testing.T) {
+	h := newTelemetryHarness(t, ContextHealthThresholds{}, time.Hour)
+	h.createCoworker(t, "alice", "agy", PermissionWorkspaceWrite)
+	room := h.createRoom(t, "Sanitize Room", "", []string{"alice"}, 20, 10, nil)
+	if _, err := h.store.RecordMemberSession(room.ID, "alice", "agy", "sess-san-1", ""); err != nil {
+		t.Fatalf("RecordMemberSession: %v", err)
+	}
+
+	// Initial valid telemetry persisted.
+	if err := h.store.RecordSessionRuntimeTelemetry(room.ID, "alice", "sess-san-1", false, 45000, 1048576, 1700000000); err != nil {
+		t.Fatalf("RecordSessionRuntimeTelemetry valid: %v", err)
+	}
+
+	// Out-of-range (>100_000_000), negative, and zero values MUST NOT overwrite existing DB columns.
+	if err := h.store.RecordSessionRuntimeTelemetry(room.ID, "alice", "sess-san-1", false, -100, runtime.MaxContextTelemetryTokens+1, 1700000001); err != nil {
+		t.Fatalf("RecordSessionRuntimeTelemetry out-of-range: %v", err)
+	}
+	// agy session/new-style used=0, size=200000 updates window without clearing LastInputTokens.
+	if err := h.store.RecordSessionRuntimeTelemetry(room.ID, "alice", "sess-san-1", false, 0, 200000, 1700000002); err != nil {
+		t.Fatalf("RecordSessionRuntimeTelemetry zero used: %v", err)
+	}
+
+	tel, ok, err := h.store.GetActiveMemberSessionTelemetry(room.ID, "alice", "sess-san-1")
+	if err != nil || !ok {
+		t.Fatalf("GetActiveMemberSessionTelemetry: ok=%v err=%v", ok, err)
+	}
+	if tel.LastInputTokens != 45000 || tel.ContextWindowTokens != 200000 {
+		t.Fatalf("expected LastInputTokens=45000 preserved & ContextWindowTokens=200000 updated, got %+v", tel)
+	}
+}
+
+func TestLatePostTurnTelemetryTriggersAutoRotateWithoutStarvationAndCancelsOnDowngrade(t *testing.T) {
+	t.Run("late kimi-style usage_update schedules auto-rotate and repeated updates do not starve timer", func(t *testing.T) {
+		h := newTelemetryHarness(t, ContextHealthThresholds{
+			WarmTurns:       100,
+			HeavyTurns:      200,
+			WarmBytes:       10 * 1024 * 1024,
+			HeavyBytes:      20 * 1024 * 1024,
+			WarmTokenRatio:  0.65,
+			HeavyTokenRatio: 0.80,
+		}, 120*time.Millisecond)
+		h.createCoworker(t, "alice", "kimi-code", PermissionWorkspaceWrite)
+		resp, err := h.mgr.CreateWorkroom(context.Background(), protocol.CreateWorkroomRequest{
+			Title:            "Kimi Late Telemetry Room",
+			AutoRotateOnIdle: true,
+			Members:          []protocol.WorkroomMemberInviteSpec{{CoworkerID: "alice"}},
+		})
+		if err != nil {
+			t.Fatalf("CreateWorkroom: %v", err)
+		}
+
+		// Turn finishes while still Fresh (no token telemetry yet -> no timer armed).
+		key := bootstrapIdleMember(t, h, resp.Workroom.ID, "alice")
+		countAfterBoot := h.rt.CallCount()
+
+		// Late post-turn usage_update arrives pushing session to 85% (Heavy) while already idle.
+		h.rt.EmitContextTelemetry(key, runtime.ContextTelemetry{
+			InputTokens:   850000,
+			ContextWindow: 1000000,
+		})
+
+		// Repeated usage_update ticks every 40ms (< 120ms delay) MUST NOT reset/starve the countdown.
+		for i := 0; i < 2; i++ {
+			time.Sleep(40 * time.Millisecond)
+			h.rt.EmitContextTelemetry(key, runtime.ContextTelemetry{
+				InputTokens:   860000 + i*1000,
+				ContextWindow: 1000000,
+			})
+		}
+
+		wrapCall := h.rt.WaitForCall(t, 2*time.Second)
+		if wrapCall.Kind != "send" || wrapCall.SessionID != key.SessionID {
+			t.Fatalf("expected late telemetry to trigger auto-rotate on %s, got %+v", key.SessionID, wrapCall)
+		}
+		if h.rt.CallCount() <= countAfterBoot {
+			t.Fatalf("expected auto-rotate call after late heavy telemetry")
+		}
+	})
+
+	t.Run("downgrading health from Heavy to Warm while idle cancels stale timer", func(t *testing.T) {
+		h := newTelemetryHarness(t, ContextHealthThresholds{
+			WarmTurns:       100,
+			HeavyTurns:      200,
+			WarmBytes:       10 * 1024 * 1024,
+			HeavyBytes:      20 * 1024 * 1024,
+			WarmTokenRatio:  0.65,
+			HeavyTokenRatio: 0.80,
+		}, 150*time.Millisecond)
+		h.createCoworker(t, "alice", "agy", PermissionWorkspaceWrite)
+		resp, err := h.mgr.CreateWorkroom(context.Background(), protocol.CreateWorkroomRequest{
+			Title:            "Downgrade Cancel Room",
+			AutoRotateOnIdle: true,
+			Members:          []protocol.WorkroomMemberInviteSpec{{CoworkerID: "alice"}},
+		})
+		if err != nil {
+			t.Fatalf("CreateWorkroom: %v", err)
+		}
+
+		key := bootstrapIdleMember(t, h, resp.Workroom.ID, "alice")
+		countBefore := h.rt.CallCount()
+
+		// Arm timer via Heavy telemetry (85%).
+		h.rt.EmitContextTelemetry(key, runtime.ContextTelemetry{
+			InputTokens:   850000,
+			ContextWindow: 1000000,
+		})
+		time.Sleep(30 * time.Millisecond)
+
+		// 1st compaction drops tokens to 25% -> Warm -> MUST cancel pending timer!
+		h.rt.EmitContextTelemetry(key, runtime.ContextTelemetry{
+			Compacted:     true,
+			InputTokens:   250000,
+			ContextWindow: 1000000,
+		})
+
+		time.Sleep(220 * time.Millisecond)
+		if h.rt.CallCount() != countBefore {
+			t.Fatalf("expected stale auto-rotate timer cancelled after downgrade to Warm, calls %d -> %d", countBefore, h.rt.CallCount())
+		}
+		m, _ := h.store.GetWorkroomMember(resp.Workroom.ID, "alice")
+		if m.ContextHealth == nil || m.ContextHealth.Level != ContextHealthWarm || m.ContextHealth.CompactionCount != 1 {
+			t.Fatalf("expected Warm with CompactionCount=1, got %+v", m.ContextHealth)
+		}
+	})
+}
+
+func TestEarlyContextTelemetryBufferedReplayedBeforeEarlyFinishedAndCleared(t *testing.T) {
+	h := newTelemetryHarness(t, ContextHealthThresholds{
+		WarmTurns:        100,
+		HeavyTurns:       200,
+		WarmBytes:        10 * 1024 * 1024,
+		HeavyBytes:       20 * 1024 * 1024,
+		WarmCompactions:  1,
+		HeavyCompactions: 2,
+	}, 70*time.Millisecond)
+	h.createCoworker(t, "alice", "agy", PermissionWorkspaceWrite)
+
+	// Unrelated sessions while pendingCreates == 0 MUST NOT populate earlyContextTelemetry.
+	for i := 0; i < 80; i++ {
+		h.rt.EmitContextTelemetry(runtime.SessionKey{AgentType: "agy", SessionID: "unrelated-" + string(rune('a'+(i%26)))}, runtime.ContextTelemetry{
+			InputTokens:   1000,
+			ContextWindow: 100000,
+		})
+	}
+	h.mgr.mu.Lock()
+	earlyLen := len(h.mgr.earlyContextTelemetry)
+	h.mgr.mu.Unlock()
+	if earlyLen != 0 {
+		t.Fatalf("unrelated telemetry must not populate earlyContextTelemetry when pendingCreates==0, got %d", earlyLen)
+	}
+
+	resp, err := h.mgr.CreateWorkroom(context.Background(), protocol.CreateWorkroomRequest{
+		Title:            "Early Telemetry Room",
+		AutoRotateOnIdle: true,
+		Members:          []protocol.WorkroomMemberInviteSpec{{CoworkerID: "alice"}},
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkroom: %v", err)
+	}
+
+	// Simulate agy session/new (used=0, size=1048576), 2 early compactions, heavy usage_update,
+	// AND synchronous TurnFinished ALL inside CreateSession before it returns.
+	var createdKey runtime.SessionKey
+	h.rt.mu.Lock()
+	h.rt.onCreateSession = func(key runtime.SessionKey) {
+		createdKey = key
+		h.rt.EmitContextTelemetry(key, runtime.ContextTelemetry{InputTokens: 0, ContextWindow: 1048576})
+		h.rt.EmitContextTelemetry(key, runtime.ContextTelemetry{Compacted: true})
+		h.rt.EmitContextTelemetry(key, runtime.ContextTelemetry{Compacted: true, InputTokens: 850000, ContextWindow: 1000000})
+		_ = h.mgr.MarkCoworkerIdle(resp.Workroom.ID, "alice")
+		h.rt.EmitTurnFinished(key, nil)
+	}
+	h.rt.mu.Unlock()
+
+	if _, _, err := h.mgr.PostMessage(context.Background(), PostMessageInput{
+		RoomID:     resp.Workroom.ID,
+		SenderType: SenderTypeOwner,
+		SenderID:   "owner",
+		Recipients: []string{"alice"},
+		BodyMD:     "Instant turn 1",
+	}); err != nil {
+		t.Fatalf("PostMessage: %v", err)
+	}
+
+	// Wait for the turn-1 create call.
+	c1 := h.rt.WaitForCall(t, 3*time.Second)
+	if c1.Kind != "create" {
+		t.Fatalf("expected create call, got %+v", c1)
+	}
+
+	// Wait for early telemetry replay + earlyFinished -> idle -> Heavy -> auto-rotate wrap-up call!
+	wrapCall := h.rt.WaitForCall(t, 3*time.Second)
+	if wrapCall.Kind != "send" || wrapCall.SessionID != createdKey.SessionID {
+		t.Fatalf("expected early telemetry replay before earlyFinished to trigger auto-rotate on %s, got %+v", createdKey.SessionID, wrapCall)
+	}
+
+	m, err := h.store.GetWorkroomMember(resp.Workroom.ID, "alice")
+	if err != nil {
+		t.Fatalf("GetWorkroomMember: %v", err)
+	}
+	if m.ContextHealth == nil || m.ContextHealth.CompactionCount != 2 || m.ContextHealth.LastInputTokens != 850000 || m.ContextHealth.ContextWindowTokens != 1000000 || m.ContextHealth.Level != ContextHealthHeavy {
+		t.Fatalf("expected replayed early telemetry persisted (2 compactions, 850000/1000000, heavy), got %+v", m.ContextHealth)
+	}
+
+	h.mgr.mu.Lock()
+	remainingEarly := len(h.mgr.earlyContextTelemetry)
+	h.mgr.mu.Unlock()
+	if remainingEarly != 0 {
+		t.Fatalf("expected earlyContextTelemetry cleared when pendingCreates==0, got %d", remainingEarly)
+	}
 }

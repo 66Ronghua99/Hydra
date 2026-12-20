@@ -56,6 +56,7 @@ type mockRuntimeBridge struct {
 	resolvedListeners     []func(key runtime.SessionKey, interactionID string)
 	completedMarkdown     map[runtime.SessionKey]string
 	onGetSessionLiveState func(key runtime.SessionKey)
+	onCreateSession       func(key runtime.SessionKey)
 	onSendPrompt          func(key runtime.SessionKey)
 	callNotify            chan recordedPromptCall
 }
@@ -106,11 +107,16 @@ func (m *mockRuntimeBridge) CreateSession(ctx context.Context, agentType, projec
 	autoDraft := m.autoFinishDraft
 	syncDraft := m.syncFinishDraft
 	draftText := m.draftOutputText
+	onCreate := m.onCreateSession
 	m.mu.Unlock()
 
 	select {
 	case m.callNotify <- call:
 	default:
+	}
+
+	if onCreate != nil {
+		onCreate(key)
 	}
 
 	if autoDraft && strings.Contains(input.Text, "Hydra AI Coworker blueprint") {
