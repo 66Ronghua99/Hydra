@@ -719,6 +719,7 @@ export function App() {
         command: res.enroll_command,
         fingerprint: res.owner_fingerprint,
         expiresAt: res.expires_at,
+        token: res.token,
       });
     } catch (e) {
       setBannerErr(e instanceof Error ? e.message : t("app.failedPairingToken"));

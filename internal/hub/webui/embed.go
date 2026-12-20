@@ -109,7 +109,16 @@ func HandlerWithOptions(opts Options) http.Handler {
 				info, statErr := f.Stat()
 				_ = f.Close()
 				if statErr == nil && !info.IsDir() {
-					if strings.HasPrefix(clean, "assets/") {
+					switch {
+					case clean == "sw.js":
+						w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+						w.Header().Set("Cache-Control", "no-cache")
+					case clean == "manifest.webmanifest":
+						w.Header().Set("Content-Type", "application/manifest+json; charset=utf-8")
+						w.Header().Set("Cache-Control", "no-cache")
+					case clean == "theme-init.js":
+						w.Header().Set("Cache-Control", "no-cache")
+					case strings.HasPrefix(clean, "assets/"):
 						w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 					}
 					fileServer.ServeHTTP(w, r)
