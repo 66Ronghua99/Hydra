@@ -863,3 +863,77 @@ func TestOnDeviceRevokedHookOnLogoutRevokeAndRevokeAll(t *testing.T) {
 		t.Fatalf("onDeviceRevoked events: got %v, want %v", got, want)
 	}
 }
+
+func TestResolveClientIPTailscaleProxyTrustAndRateLimitIsolation(t *testing.T) {
+	// 1. Default (trustTailscaleProxy=false) strictly ignores X-Forwarded-For even on loopback.
+	reqLoop := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqLoop.RemoteAddr = "127.0.0.1:41234"
+	reqLoop.Header.Set("X-Forwarded-For", "9.9.9.9, 100.64.0.10")
+	if got := ResolveClientIP(reqLoop, false); got != "127.0.0.1" {
+		t.Fatalf("trust=false expected 127.0.0.1, got %q", got)
+	}
+
+	// 2. trustTailscaleProxy=true + loopback takes ONLY the rightmost valid IP (anti-spoof).
+	if got := ResolveClientIP(reqLoop, true); got != "100.64.0.10" {
+		t.Fatalf("trust=true rightmost XFF expected 100.64.0.10, got %q", got)
+	}
+
+	// 3. Invalid rightmost entry does NOT fall back to spoofed left entry; falls back to peer IP.
+	reqBadRight := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqBadRight.RemoteAddr = "[::1]:41235"
+	reqBadRight.Header.Set("X-Forwarded-For", "8.8.8.8, not-an-ip")
+	if got := ResolveClientIP(reqBadRight, true); got != "::1" {
+		t.Fatalf("invalid rightmost XFF expected ::1 fallback, got %q", got)
+	}
+
+	// 4. Non-loopback RemoteAddr strictly ignores X-Forwarded-For even when trustTailscaleProxy=true.
+	reqRemote := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqRemote.RemoteAddr = "203.0.113.5:5555"
+	reqRemote.Header.Set("X-Forwarded-For", "100.64.0.99")
+	if got := ResolveClientIP(reqRemote, true); got != "203.0.113.5" {
+		t.Fatalf("non-loopback remote expected 203.0.113.5, got %q", got)
+	}
+
+	// 5. Login rate-limit buckets are isolated per Tailscale client IP when trustTailscaleProxy=true
+	//    (prevents one peer failing login over 127.0.0.1 proxy from locking out other peers' IP bucket,
+	//    while spoofed left XFF entries cannot bypass lockout of the same real Tailscale IP).
+	env := newTestEnv(t)
+	env.svc.SetTrustTailscaleProxy(true)
+	badBody, _ := json.Marshal(loginRequest{Password: "wrong-pass", TOTPCode: "000000"})
+
+	for i := 0; i < 5; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewReader(badBody))
+		req.RemoteAddr = "127.0.0.1:50000"
+		// Attacker rotates spoofed left IP, but tailscale serve appends real IP 100.64.0.42 on the right.
+		req.Header.Set("X-Forwarded-For", fmt.Sprintf("198.51.100.%d, 100.64.0.42", i+1))
+		rec := httptest.NewRecorder()
+		env.mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d expected 401, got %d", i, rec.Code)
+		}
+	}
+
+	lockedReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewReader(badBody))
+	lockedReq.RemoteAddr = "127.0.0.1:50001"
+	lockedReq.Header.Set("X-Forwarded-For", "192.0.2.99, 100.64.0.42")
+	lockedRec := httptest.NewRecorder()
+	env.mux.ServeHTTP(lockedRec, lockedReq)
+	if lockedRec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 for locked rightmost Tailscale IP 100.64.0.42, got %d", lockedRec.Code)
+	}
+
+	// Verify lockout alert recorded the real Tailscale IP, not 127.0.0.1 or spoofed left IP.
+	env.alertsMu.Lock()
+	alertsCopy := append([]string(nil), env.alerts...)
+	env.alertsMu.Unlock()
+	found := false
+	for _, a := range alertsCopy {
+		if strings.Contains(a, "100.64.0.42") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected lockout alert to include rightmost Tailscale IP 100.64.0.42, got %v", alertsCopy)
+	}
+}

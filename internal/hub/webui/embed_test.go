@@ -46,4 +46,59 @@ func TestSPAFallbackAndAPIIsolation(t *testing.T) {
 	if recSPA.Header().Get("X-Frame-Options") != "DENY" || recSPA.Header().Get("X-Content-Type-Options") != "nosniff" {
 		t.Fatalf("missing security headers: %+v", recSPA.Header())
 	}
+	csp := recSPA.Header().Get("Content-Security-Policy")
+	if csp != ContentSecurityPolicy {
+		t.Fatalf("unexpected CSP header:\n got: %q\nwant: %q", csp, ContentSecurityPolicy)
+	}
+	if strings.Contains(csp, "script-src 'self' 'unsafe-inline'") || strings.Contains(csp, "'unsafe-eval'") {
+		t.Fatalf("CSP must not allow unsafe-inline script-src or unsafe-eval: %q", csp)
+	}
+	for _, required := range []string{
+		"script-src 'self' 'wasm-unsafe-eval'",
+		"connect-src 'self';",
+		"img-src 'self' data: blob:",
+		"media-src 'self' blob:",
+		"frame-src 'self' blob:",
+		"frame-ancestors 'none'",
+		"object-src 'none'",
+	} {
+		if !strings.Contains(csp, required) {
+			t.Fatalf("CSP missing required directive %q: %q", required, csp)
+		}
+	}
+	if strings.Contains(csp, "ws:") || strings.Contains(csp, "wss:") {
+		t.Fatalf("default CSP must not include wildcard ws:/wss:: %q", csp)
+	}
+
+	// HandlerWithOptions derives exact ws(s)://<public-host> connect-src without wildcards.
+	hTS := HandlerWithOptions(Options{PublicURL: "https://hydra-mac.tail1234.ts.net:443"})
+	reqTS := httptest.NewRequest(http.MethodGet, "/", nil)
+	recTS := httptest.NewRecorder()
+	hTS.ServeHTTP(recTS, reqTS)
+	cspTS := recTS.Header().Get("Content-Security-Policy")
+	if !strings.Contains(cspTS, "connect-src 'self' wss://hydra-mac.tail1234.ts.net;") {
+		t.Fatalf("expected exact wss connect-src in CSP, got %q", cspTS)
+	}
+	hCustomPort := HandlerWithOptions(Options{PublicURL: "https://hydra-mac.tail1234.ts.net:8443"})
+	recCustom := httptest.NewRecorder()
+	hCustomPort.ServeHTTP(recCustom, reqTS)
+	if !strings.Contains(recCustom.Header().Get("Content-Security-Policy"), "connect-src 'self' wss://hydra-mac.tail1234.ts.net:8443;") {
+		t.Fatalf("expected exact wss:8443 connect-src in CSP, got %q", recCustom.Header().Get("Content-Security-Policy"))
+	}
+	hLocal := HandlerWithOptions(Options{PublicURL: "http://127.0.0.1:8080"})
+	recLocal := httptest.NewRecorder()
+	hLocal.ServeHTTP(recLocal, reqTS)
+	if !strings.Contains(recLocal.Header().Get("Content-Security-Policy"), "connect-src 'self' ws://127.0.0.1:8080;") {
+		t.Fatalf("expected exact ws://127.0.0.1:8080 connect-src in CSP, got %q", recLocal.Header().Get("Content-Security-Policy"))
+	}
+	// Externalized anti-FOUC script must be embedded and served without inline <script> in index.html.
+	if strings.Contains(recSPA.Body.String(), "<script>") {
+		t.Fatalf("index.html must not contain inline <script> blocks under strict CSP")
+	}
+	reqTheme := httptest.NewRequest(http.MethodGet, "/theme-init.js", nil)
+	recTheme := httptest.NewRecorder()
+	h.ServeHTTP(recTheme, reqTheme)
+	if recTheme.Code != http.StatusOK || !strings.Contains(recTheme.Body.String(), "hydra.theme.v1") {
+		t.Fatalf("GET /theme-init.js expected 200 theme script, got status=%d", recTheme.Code)
+	}
 }

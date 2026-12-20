@@ -151,7 +151,10 @@ async function mintPairingToken(
 ): Promise<{ token: string; ownerFingerprint: string }> {
   const resp = await fetch(`${hubUrl}/api/machines/pairing-token`, {
     method: "POST",
-    headers: { Cookie: cookie },
+    headers: {
+      Cookie: cookie,
+      Origin: hubUrl,
+    },
   });
   if (!resp.ok) {
     const body = await resp.text();

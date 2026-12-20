@@ -2687,3 +2687,108 @@ func TestWorkroomNeedsAttentionOfflinePushAndSilentWhenOnline(t *testing.T) {
 		t.Fatalf("expected offline push suppressed while client online, got %d hits", got)
 	}
 }
+
+func TestClientWSTailscaleServeOriginAlignment(t *testing.T) {
+	env := newTestHubEnv(t)
+	cookies := env.loginOwner(t)
+
+	// Reconfigure router as running behind local tailscale serve with public MagicDNS HTTPS origin.
+	env.rt.publicBaseURL = "https://hydra-mac.tail1234.ts.net"
+	env.rt.SetTailscaleServe(true)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	clientWSURL := "ws" + strings.TrimPrefix(env.srv.URL, "http") + "/ws/client"
+	makeHeader := func(origin, secFetch string) http.Header {
+		h := http.Header{}
+		for _, c := range cookies {
+			h.Add("Cookie", c.Name+"="+c.Value)
+		}
+		if origin != "" {
+			h.Set("Origin", origin)
+		}
+		if secFetch != "" {
+			h.Set("Sec-Fetch-Site", secFetch)
+		}
+		return h
+	}
+
+	// 1. Valid public HTTPS MagicDNS Origin succeeds even though TCP Host is loopback 127.0.0.1:<port>.
+	conn, _, err := websocket.Dial(ctx, clientWSURL, &websocket.DialOptions{
+		HTTPHeader: makeHeader("https://hydra-mac.tail1234.ts.net", "same-origin"),
+	})
+	if err != nil {
+		t.Fatalf("expected tailscale public Origin to succeed over loopback proxy, got: %v", err)
+	}
+	_ = conn.CloseNow()
+
+	// 2. Reject HTTP scheme downgrade, raw loopback origin, cross-origin, and cross-site Sec-Fetch-Site.
+	for _, tc := range []struct {
+		name     string
+		origin   string
+		secFetch string
+	}{
+		{name: "http downgrade", origin: "http://hydra-mac.tail1234.ts.net", secFetch: "same-origin"},
+		{name: "raw loopback origin", origin: env.srv.URL, secFetch: "same-origin"},
+		{name: "cross-origin", origin: "https://evil.example.com", secFetch: "cross-site"},
+		{name: "cross-site fetch metadata", origin: "https://hydra-mac.tail1234.ts.net", secFetch: "cross-site"},
+		{name: "same-site sibling", origin: "https://hydra-mac.tail1234.ts.net", secFetch: "same-site"},
+		{name: "none fetch metadata rejected", origin: "https://hydra-mac.tail1234.ts.net", secFetch: "none"},
+	} {
+		badConn, resp, dialErr := websocket.Dial(ctx, clientWSURL, &websocket.DialOptions{
+			HTTPHeader: makeHeader(tc.origin, tc.secFetch),
+		})
+		if dialErr == nil {
+			_ = badConn.CloseNow()
+			t.Fatalf("%s: expected 403 rejection, got upgraded WS", tc.name)
+		}
+		if resp == nil || resp.StatusCode != http.StatusForbidden {
+			var code int
+			if resp != nil {
+				code = resp.StatusCode
+			}
+			t.Fatalf("%s: expected 403, got %d (err=%v)", tc.name, code, dialErr)
+		}
+	}
+
+	// 3. Duplicate Origin or Sec-Fetch-Site headers on /ws/client must fail closed (403).
+	for _, tc := range []struct {
+		name string
+		hdr  func() http.Header
+	}{
+		{
+			name: "duplicate Origin",
+			hdr: func() http.Header {
+				h := makeHeader("", "same-origin")
+				h.Add("Origin", "https://hydra-mac.tail1234.ts.net")
+				h.Add("Origin", "https://evil.example.com")
+				return h
+			},
+		},
+		{
+			name: "duplicate Sec-Fetch-Site",
+			hdr: func() http.Header {
+				h := makeHeader("https://hydra-mac.tail1234.ts.net", "")
+				h.Add("Sec-Fetch-Site", "same-origin")
+				h.Add("Sec-Fetch-Site", "cross-site")
+				return h
+			},
+		},
+	} {
+		badConn, resp, dialErr := websocket.Dial(ctx, clientWSURL, &websocket.DialOptions{
+			HTTPHeader: tc.hdr(),
+		})
+		if dialErr == nil {
+			_ = badConn.CloseNow()
+			t.Fatalf("%s: expected 403 rejection, got upgraded WS", tc.name)
+		}
+		if resp == nil || resp.StatusCode != http.StatusForbidden {
+			var code int
+			if resp != nil {
+				code = resp.StatusCode
+			}
+			t.Fatalf("%s: expected 403, got %d (err=%v)", tc.name, code, dialErr)
+		}
+	}
+}

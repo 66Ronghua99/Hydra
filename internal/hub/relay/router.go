@@ -16,6 +16,7 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/crypto"
 	"github.com/66Ronghua99/Hydra/internal/hub/auth"
 	"github.com/66Ronghua99/Hydra/internal/hub/notify"
+	"github.com/66Ronghua99/Hydra/internal/hub/security"
 	"github.com/66Ronghua99/Hydra/internal/hub/store"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 	"github.com/google/uuid"
@@ -201,10 +202,11 @@ func (cc *clientConn) enqueue(msg []byte) bool {
 }
 
 type Router struct {
-	store         *store.Store
-	auth          *auth.Service
-	notifier      *notify.Dispatcher
-	publicBaseURL string
+	store          *store.Store
+	auth           *auth.Service
+	notifier       *notify.Dispatcher
+	publicBaseURL  string
+	tailscaleServe bool
 
 	mu                 sync.RWMutex
 	machines           map[string]*machineConn
@@ -251,6 +253,28 @@ func NewRouter(st *store.Store, authSvc *auth.Service, disp *notify.Dispatcher, 
 		authSvc.SetOnDeviceRevoked(rt.DisconnectDevice)
 	}
 	return rt
+}
+
+// SetTailscaleServe configures strict --public-url WebSocket Origin validation
+// when Hub runs behind local tailscale serve.
+func (rt *Router) SetTailscaleServe(enabled bool) {
+	rt.mu.Lock()
+	rt.tailscaleServe = enabled
+	rt.mu.Unlock()
+}
+
+func (rt *Router) isTailscaleServe() bool {
+	rt.mu.RLock()
+	enabled := rt.tailscaleServe
+	rt.mu.RUnlock()
+	return enabled
+}
+
+func (rt *Router) clientIP(r *http.Request) string {
+	if rt != nil && rt.auth != nil {
+		return rt.auth.ClientIP(r)
+	}
+	return auth.ClientIP(r)
 }
 
 // DisconnectDevice immediately closes and unregisters all active /ws/client
@@ -324,7 +348,7 @@ type enrollRequest struct {
 }
 
 func (rt *Router) handleEnroll(w http.ResponseWriter, r *http.Request) {
-	ip := auth.ClientIP(r)
+	ip := rt.clientIP(r)
 	if !rt.auth.LimitPublicIP(ip) {
 		writeRelayError(w, http.StatusTooManyRequests, "rate limited")
 		return
@@ -491,7 +515,7 @@ func (rt *Router) handleRevokeMachine(w http.ResponseWriter, r *http.Request) {
 		rt.broadcastMachineStatus(id, false)
 	}
 
-	_ = rt.store.AppendAudit("owner", "machine_revoked", "machine_id="+id, auth.ClientIP(r))
+	_ = rt.store.AppendAudit("owner", "machine_revoked", "machine_id="+id, rt.clientIP(r))
 	writeRelayJSON(w, http.StatusOK, map[string]any{"revoked": id})
 }
 
@@ -624,7 +648,7 @@ func (rt *Router) handleStreamSessions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (rt *Router) handleAgentWS(w http.ResponseWriter, r *http.Request) {
-	ip := auth.ClientIP(r)
+	ip := rt.clientIP(r)
 	if !rt.auth.LimitPublicIP(ip) {
 		writeRelayError(w, http.StatusTooManyRequests, "rate limited")
 		return
@@ -867,19 +891,27 @@ func (rt *Router) handleClientWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Reject malformed Origin headers explicitly; websocket.Accept with
-	// InsecureSkipVerify=false and OriginPatterns=nil enforces same-origin
-	// CSRF protection for browser clients.
-	if origin := r.Header.Get("Origin"); origin != "" {
-		if u, err := url.Parse(origin); err != nil || u.Host == "" || !strings.EqualFold(u.Host, r.Host) {
-			writeRelayError(w, http.StatusForbidden, "origin not allowed")
-			return
-		}
+	// Enforce strict Origin and Fetch Metadata checks aligned with --public-url.
+	// Pass an explicit non-wildcard OriginPattern to websocket.Accept so tailscale serve
+	// loopback reverse proxies work even if r.Host differs from the public Origin host.
+	originPattern, originOK := security.ValidateClientWSOrigin(
+		rt.publicBaseURL,
+		rt.isTailscaleServe(),
+		r.Host,
+		r.Header,
+	)
+	if !originOK {
+		writeRelayError(w, http.StatusForbidden, "origin not allowed")
+		return
 	}
 
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+	acceptOpts := &websocket.AcceptOptions{
 		CompressionMode: websocket.CompressionNoContextTakeover,
-	})
+	}
+	if originPattern != "" && !strings.EqualFold(originPattern, r.Host) {
+		acceptOpts.OriginPatterns = []string{originPattern}
+	}
+	conn, err := websocket.Accept(w, r, acceptOpts)
 	if err != nil {
 		return
 	}

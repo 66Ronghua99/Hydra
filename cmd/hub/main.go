@@ -22,6 +22,7 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/hub/auth"
 	"github.com/66Ronghua99/Hydra/internal/hub/notify"
 	"github.com/66Ronghua99/Hydra/internal/hub/relay"
+	"github.com/66Ronghua99/Hydra/internal/hub/security"
 	"github.com/66Ronghua99/Hydra/internal/hub/store"
 	hubupdater "github.com/66Ronghua99/Hydra/internal/hub/updater"
 	"github.com/66Ronghua99/Hydra/internal/hub/webui"
@@ -139,6 +140,9 @@ func runServe(args []string) {
 	secureCookies := fs.Bool("secure-cookies", true, "Set Secure flag on auth cookies")
 	tlsCert := fs.String("tls-cert", "", "Optional TLS certificate PEM path (for direct HTTPS)")
 	tlsKey := fs.String("tls-key", "", "Optional TLS private key PEM path")
+	tailscaleServe := fs.Bool("tailscale-serve", false, "Run Hub behind local tailscale serve HTTPS reverse proxy (requires loopback --addr, https:// --public-url, and --secure-cookies=true)")
+	allowFunnel := fs.Bool("allow-funnel", false, "Allow Tailscale Funnel public internet requests (default false: fail-closed 403)")
+	allowedTailscaleUsersRaw := fs.String("allowed-tailscale-users", "", "Optional comma-separated Tailscale-User-Login allowlist for Owner routes (requires --tailscale-serve)")
 	updateRepo := fs.String("update-repo", updater.DefaultRepo, "GitHub owner/repo for release and dev self-updates")
 	updateMode := fs.String("update-mode", "", "Update network acceleration mode (direct|proxy|mirror; falls back to HYDRA_HUB_UPDATE_MODE)")
 	updateProxy := fs.String("update-proxy", "", "Update HTTP/HTTPS/SOCKS5 proxy URL (falls back to HYDRA_HUB_UPDATE_PROXY)")
@@ -152,6 +156,24 @@ func runServe(args []string) {
 
 	if (*tlsCert == "") != (*tlsKey == "") {
 		log.Fatalf("--tls-cert and --tls-key must either both be provided or both be empty")
+	}
+	allowedTailscaleUsers, err := security.ParseAllowedTailscaleUsers(*allowedTailscaleUsersRaw)
+	if err != nil {
+		log.Fatalf("invalid --allowed-tailscale-users: %v", err)
+	}
+	secCfg := security.Config{
+		Addr:                  *addr,
+		PublicURL:             *publicURL,
+		SecureCookies:         *secureCookies,
+		TailscaleServe:        *tailscaleServe,
+		AllowFunnel:           *allowFunnel,
+		AllowedTailscaleUsers: allowedTailscaleUsers,
+	}
+	if err := security.ValidateConfig(secCfg); err != nil {
+		log.Fatalf("invalid hub security config: %v", err)
+	}
+	if *allowFunnel {
+		log.Printf("WARNING: --allow-funnel is enabled; Tailscale Funnel requests from the public internet will NOT be blocked by Hub")
 	}
 
 	st, err := store.Open(*dbPath)
@@ -177,7 +199,9 @@ func runServe(args []string) {
 			disp.Send(ctx, title, body, *publicURL)
 		}()
 	})
+	authSvc.SetTrustTailscaleProxy(*tailscaleServe)
 	router := relay.NewRouter(st, authSvc, disp, *publicURL)
+	router.SetTailscaleServe(*tailscaleServe)
 
 	hubSelfUpdater := updater.New(updater.Options{
 		Role:          updater.RoleHub,
@@ -223,11 +247,18 @@ func runServe(args []string) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
-	mux.Handle("/", webui.Handler())
+	mux.Handle("/", webui.HandlerWithOptions(webui.Options{PublicURL: *publicURL}))
+
+	secCfg.Audit = st
+	secCfg.ClientIPFunc = authSvc.ClientIP
+	securedHandler, err := security.Wrap(secCfg, mux)
+	if err != nil {
+		log.Fatalf("init hub security middleware: %v", err)
+	}
 
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           mux,
+		Handler:           securedHandler,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
