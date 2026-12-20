@@ -41,19 +41,26 @@ type CoworkerMemoryInput struct {
 	Content      string
 }
 
-// CoworkerMemoryResult returns MEMORY.md content along with CAS hash and budget metadata.
+// CoworkerMemoryResult returns MEMORY.md or ROOM_MEMORY.md content along with CAS hash,
+// budget metadata, and L2 staging queue status.
 type CoworkerMemoryResult struct {
-	MemoryMD          string
-	SHA256            string
-	Bytes             int
-	LimitBytes        int
-	InlineBudgetBytes int
-	PinnedPresent     bool
+	OK                     bool
+	MemoryMD               string
+	SHA256                 string
+	Bytes                  int
+	LimitBytes             int
+	InlineBudgetBytes      int
+	PinnedPresent          bool
+	Staged                 bool
+	CandidateID            int64
+	FlaggedReason          string
+	PendingCandidatesCount int
 }
 
 func buildMemoryResult(content string) CoworkerMemoryResult {
 	_, _, hasPinned := ExtractPinnedMemoryBlock(content)
 	return CoworkerMemoryResult{
+		OK:                true,
 		MemoryMD:          content,
 		SHA256:            MemoryHash(content),
 		Bytes:             len(content),
@@ -156,7 +163,11 @@ func (m *Manager) CoworkerMemoryOp(roomID, coworkerID string, in CoworkerMemoryI
 		if err != nil {
 			return CoworkerMemoryResult{}, err
 		}
-		return buildMemoryResult(mem), nil
+		res := buildMemoryResult(mem)
+		if pending, perr := m.store.ListPendingCandidatesForRoom(member.ScopeRoot, member.CoworkerID, room.ID); perr == nil {
+			res.PendingCandidatesCount = len(pending)
+		}
+		return res, nil
 	}
 
 	if action != "append" && action != "replace" {
@@ -195,12 +206,33 @@ func (m *Manager) CoworkerMemoryOp(roomID, coworkerID string, in CoworkerMemoryI
 		if err != nil {
 			return CoworkerMemoryResult{}, err
 		}
-		updated, err := m.roster.AppendMemory(member.ScopeRoot, member.CoworkerID, trimmed)
+
+		// Stage into L2 candidate queue (scoped to this workroom until Owner promotes it)
+		// so other workrooms are never polluted by unreviewed global memory mutations.
+		flagged := DetectMemoryInjectionRisk(trimmed)
+		cand, err := m.store.CreateMemoryCandidate(protocol.MemoryCandidate{
+			ScopeRoot:     member.ScopeRoot,
+			CoworkerID:    member.CoworkerID,
+			RoomID:        room.ID,
+			RoomTitle:     room.Title,
+			EntryMD:       trimmed,
+			FlaggedReason: flagged,
+			Status:        MemoryCandidateStatusPending,
+		})
 		if err != nil {
 			refund()
 			return CoworkerMemoryResult{}, err
 		}
-		return buildMemoryResult(updated), nil
+
+		mem, _ := m.roster.ReadMemory(member.ScopeRoot, member.CoworkerID)
+		res := buildMemoryResult(mem)
+		res.Staged = true
+		res.CandidateID = cand.ID
+		res.FlaggedReason = cand.FlaggedReason
+		if pending, perr := m.store.ListPendingCandidatesForRoom(member.ScopeRoot, member.CoworkerID, room.ID); perr == nil {
+			res.PendingCandidatesCount = len(pending)
+		}
+		return res, nil
 
 	case "replace":
 		if strings.TrimSpace(in.ExpectedHash) == "" {
@@ -216,12 +248,18 @@ func (m *Manager) CoworkerMemoryOp(roomID, coworkerID string, in CoworkerMemoryI
 		if err != nil {
 			return CoworkerMemoryResult{}, err
 		}
-		updated, _, err := m.roster.ReplaceMemory(member.ScopeRoot, member.CoworkerID, in.ExpectedHash, in.Content)
+		oldMem, updated, _, err := m.roster.ReplaceMemory(member.ScopeRoot, member.CoworkerID, in.ExpectedHash, in.Content)
 		if err != nil {
 			refund()
 			return CoworkerMemoryResult{}, err
 		}
-		return buildMemoryResult(updated), nil
+		m.recordMemoryRevisionWithBaseline(MemoryTargetCoworker, member.ScopeRoot, member.CoworkerID, "", "@"+coworkerID, "replace", oldMem, updated)
+		m.emitRosterUpdated(member.ScopeRoot)
+		res := buildMemoryResult(updated)
+		if pending, perr := m.store.ListPendingCandidatesForRoom(member.ScopeRoot, member.CoworkerID, room.ID); perr == nil {
+			res.PendingCandidatesCount = len(pending)
+		}
+		return res, nil
 	}
 
 	return CoworkerMemoryResult{}, fmt.Errorf("%w: unsupported memory action %q", ErrInvalidInput, in.Action)

@@ -146,9 +146,16 @@ func (m *Manager) UpdateCoworker(_ context.Context, req protocol.UpdateCoworkerR
 			}
 		}
 	}
+	var oldMem string
+	if req.MemoryMD != nil {
+		oldMem, _ = m.roster.ReadMemory(req.ScopeRoot, req.ID)
+	}
 	detail, err := m.roster.Update(req)
 	if err != nil {
 		return nil, err
+	}
+	if req.MemoryMD != nil && detail.MemoryMD != oldMem {
+		m.recordMemoryRevisionWithBaseline(MemoryTargetCoworker, detail.Summary.ScopeRoot, detail.Summary.ID, "", "owner", "owner_edit", oldMem, detail.MemoryMD)
 	}
 	m.emitRosterUpdated(detail.Summary.ScopeRoot)
 	return &protocol.UpdateCoworkerResponse{

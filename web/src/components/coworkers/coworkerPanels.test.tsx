@@ -67,6 +67,8 @@ import {
   computeMemberUnreadCount,
   getInvitableCoworkers,
 } from "./WorkroomRightRail.js";
+import { WorkroomMemoryCard } from "./WorkroomMemoryCard.js";
+import { CoworkerMemoryPanels } from "./CoworkerMemoryPanels.js";
 import {
   applyMemberStatusToWorkroom,
   mergePostMessageWorkroomSnapshot,
@@ -1449,6 +1451,26 @@ describe("Semantic theme token hygiene", () => {
           workroom={room}
           availableCoworkers={[]}
           onInspectMember={vi.fn()}
+          onRequestUnlock={vi.fn()}
+        />
+      ),
+      renderToStaticMarkup(
+        <WorkroomMemoryCard
+          client={makeStubClient()}
+          vault={makeStubVault()}
+          machineId="m1"
+          workroom={room}
+          onRequestUnlock={vi.fn()}
+        />
+      ),
+      renderToStaticMarkup(
+        <CoworkerMemoryPanels
+          client={makeStubClient()}
+          vault={makeStubVault()}
+          machineId="m1"
+          coworkerId="staff-eng"
+          scopeRoot=""
+          onMemoryContentChanged={vi.fn()}
           onRequestUnlock={vi.fn()}
         />
       ),

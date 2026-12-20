@@ -106,6 +106,62 @@ func (s *stubCoworkerService) DeleteCoworker(_ context.Context, _ protocol.Delet
 	return &protocol.DeleteCoworkerResponse{OK: true}, nil
 }
 
+func (s *stubCoworkerService) GetWorkroomMemory(_ context.Context, req protocol.GetWorkroomMemoryRequest) (*protocol.GetWorkroomMemoryResponse, error) {
+	s.record("get_workroom_memory")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.GetWorkroomMemoryResponse{RoomID: req.RoomID, ContentMD: "", SHA256: "e3b0c442", LimitBytes: 32768, InlineBudgetBytes: 6144}, nil
+}
+
+func (s *stubCoworkerService) ListMemoryCandidates(_ context.Context, _ protocol.ListMemoryCandidatesRequest) (*protocol.ListMemoryCandidatesResponse, error) {
+	s.record("list_memory_candidates")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.ListMemoryCandidatesResponse{Candidates: []protocol.MemoryCandidate{}}, nil
+}
+
+func (s *stubCoworkerService) ListMemoryRevisions(_ context.Context, _ protocol.ListMemoryRevisionsRequest) (*protocol.ListMemoryRevisionsResponse, error) {
+	s.record("list_memory_revisions")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.ListMemoryRevisionsResponse{Revisions: []protocol.MemoryRevision{}}, nil
+}
+
+func (s *stubCoworkerService) UpdateWorkroomMemory(_ context.Context, req protocol.UpdateWorkroomMemoryRequest) (*protocol.UpdateWorkroomMemoryResponse, error) {
+	s.record("update_workroom_memory")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.UpdateWorkroomMemoryResponse{OK: true, RoomID: req.RoomID, ContentMD: req.ContentMD, Bytes: len(req.ContentMD), SHA256: "abc"}, nil
+}
+
+func (s *stubCoworkerService) PromoteMemoryCandidate(_ context.Context, req protocol.PromoteMemoryCandidateRequest) (*protocol.PromoteMemoryCandidateResponse, error) {
+	s.record("promote_memory_candidate")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.PromoteMemoryCandidateResponse{OK: true, Candidate: protocol.MemoryCandidate{ID: req.CandidateID, CoworkerID: "dev", Status: "promoted"}}, nil
+}
+
+func (s *stubCoworkerService) DismissMemoryCandidate(_ context.Context, req protocol.DismissMemoryCandidateRequest) (*protocol.DismissMemoryCandidateResponse, error) {
+	s.record("dismiss_memory_candidate")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.DismissMemoryCandidateResponse{OK: true, Candidate: protocol.MemoryCandidate{ID: req.CandidateID, CoworkerID: "dev", Status: "dismissed"}}, nil
+}
+
+func (s *stubCoworkerService) RollbackMemoryRevision(_ context.Context, _ protocol.RollbackMemoryRevisionRequest) (*protocol.RollbackMemoryRevisionResponse, error) {
+	s.record("rollback_memory_revision")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.RollbackMemoryRevisionResponse{OK: true, TargetType: "coworker", CoworkerID: "dev", ContentMD: "restored", SHA256: "abc"}, nil
+}
+
 func (s *stubCoworkerService) TrustCoworker(_ context.Context, req protocol.TrustCoworkerRequest) (*protocol.TrustCoworkerResponse, error) {
 	s.record("trust_coworker")
 	if s.errOverride != nil {
@@ -389,6 +445,9 @@ func TestCoworkerRPC_All4ReadAnd16SignedWrites(t *testing.T) {
 		{protocol.ActionGetCoworker, protocol.GetCoworkerRequest{ID: "dev"}},
 		{protocol.ActionListWorkrooms, protocol.ListWorkroomsRequest{}},
 		{protocol.ActionGetWorkroom, protocol.GetWorkroomRequest{RoomID: "rm-1"}},
+		{protocol.ActionGetWorkroomMemory, protocol.GetWorkroomMemoryRequest{RoomID: "rm-1"}},
+		{protocol.ActionListMemoryCandidates, protocol.ListMemoryCandidatesRequest{CoworkerID: "dev"}},
+		{protocol.ActionListMemoryRevisions, protocol.ListMemoryRevisionsRequest{TargetType: "coworker", CoworkerID: "dev"}},
 	}
 	for _, rc := range readCases {
 		raw, _ := json.Marshal(rc.payload)
@@ -438,10 +497,14 @@ func TestCoworkerRPC_All4ReadAnd16SignedWrites(t *testing.T) {
 		{protocol.ActionRefreshWorkroomMember, protocol.RefreshWorkroomMemberRequest{RoomID: "rm-1", CoworkerID: "dev", Mode: "graceful", Note: "milestone wrap"}},
 		{protocol.ActionRefreshWorkroomAll, protocol.RefreshWorkroomAllRequest{RoomID: "rm-1", Mode: "graceful", Note: "sprint rotation"}},
 		{protocol.ActionAbortWorkroomMember, protocol.AbortWorkroomMemberRequest{RoomID: "rm-1", CoworkerID: "dev"}},
+		{protocol.ActionUpdateWorkroomMemory, protocol.UpdateWorkroomMemoryRequest{RoomID: "rm-1", ContentMD: "- consensus\n"}},
+		{protocol.ActionPromoteMemoryCandidate, protocol.PromoteMemoryCandidateRequest{CandidateID: 1}},
+		{protocol.ActionDismissMemoryCandidate, protocol.DismissMemoryCandidateRequest{CandidateID: 2}},
+		{protocol.ActionRollbackMemoryRevision, protocol.RollbackMemoryRevisionRequest{RevisionID: 3}},
 	}
 
-	if len(writeCases) != 19 {
-		t.Fatalf("expected 19 write actions, got %d", len(writeCases))
+	if len(writeCases) != 23 {
+		t.Fatalf("expected 23 write actions, got %d", len(writeCases))
 	}
 
 	for i, wc := range writeCases {

@@ -446,6 +446,8 @@ var (
 	reCWSend       = regexp.MustCompile(`\[cw-send:([^:\]]+):([^\]]*)\]`)
 	reCWSendB64    = regexp.MustCompile(`\[cw-send-b64:([^:\]]+):([A-Za-z0-9+/=_-]+)\]`)
 	reCWComplete   = regexp.MustCompile(`\[cw-complete:([^\]]+)\]`)
+	reCWRoomMem    = regexp.MustCompile(`\[cw-room-mem:([^\]]+)\]`)
+	reCWMem        = regexp.MustCompile(`\[cw-mem:([^\]]+)\]`)
 )
 
 func runCoworkerShellCmd(ctx context.Context, cwd, script string) (string, error) {
@@ -663,15 +665,35 @@ func (s *server) handlePrompt(st *sessionState, reqID json.RawMessage, promptTex
 	}
 
 	bootstrapCheck := fmt.Sprintf(
-		"has_wrapup_mem=%t has_handoff=%t has_data_fence=%t",
+		"has_wrapup_mem=%t has_handoff=%t has_data_fence=%t has_room_mem=%t has_owner_room_edit=%t",
 		strings.Contains(promptText, "WRAPUP_MEMORY_FOR_"),
 		strings.Contains(promptText, "Graceful handoff from @"),
 		strings.Contains(promptText, `<evolved_memory trust="data_only">`),
+		strings.Contains(promptText, `<room_memory trust="data_only">`),
+		strings.Contains(promptText, "OWNER_ROOM_MEM_EDIT"),
 	)
 
 	// Deterministic Coworker CLI actions executed via /bin/sh with minimal PATH
 	// using the exact bootstrap preamble command and shell-safe <<'EOF' heredoc.
 	if cwPrefix != "" {
+		for _, m := range reCWRoomMem.FindAllStringSubmatch(directiveText, -1) {
+			script := fmt.Sprintf("%s room-memory append --body-file - <<'HYDRA_QA_EOF'\n%s\nHYDRA_QA_EOF\n", cwPrefix, m[1])
+			out, err := runCoworkerShellCmd(ctx, cwd, script)
+			if err != nil {
+				s.writeError(reqID, -32002, "cw-room-mem failed: "+err.Error())
+				return
+			}
+			cwOutputs = append(cwOutputs, strings.TrimSpace(out))
+		}
+		for _, m := range reCWMem.FindAllStringSubmatch(directiveText, -1) {
+			script := fmt.Sprintf("%s memory append --body-file - <<'HYDRA_QA_EOF'\n%s\nHYDRA_QA_EOF\n", cwPrefix, m[1])
+			out, err := runCoworkerShellCmd(ctx, cwd, script)
+			if err != nil {
+				s.writeError(reqID, -32002, "cw-mem failed: "+err.Error())
+				return
+			}
+			cwOutputs = append(cwOutputs, strings.TrimSpace(out))
+		}
 		for _, m := range reCWSend.FindAllStringSubmatch(directiveText, -1) {
 			to, kind := parseCWTargetAndKind(m[1])
 			body := strings.ReplaceAll(m[2], "{{RECV_ATTACHMENTS}}", recvSummary)

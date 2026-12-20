@@ -48,14 +48,23 @@ import {
 import {
   ActionGetCoworker,
   ActionGetWorkroom,
+  ActionGetWorkroomMemory,
   ActionListCoworkers,
+  ActionListMemoryCandidates,
+  ActionListMemoryRevisions,
   ActionListWorkrooms,
   type GetCoworkerRequest,
   type GetCoworkerResponse,
+  type GetWorkroomMemoryRequest,
+  type GetWorkroomMemoryResponse,
   type GetWorkroomRequest,
   type GetWorkroomResponse,
   type ListCoworkersRequest,
   type ListCoworkersResponse,
+  type ListMemoryCandidatesRequest,
+  type ListMemoryCandidatesResponse,
+  type ListMemoryRevisionsRequest,
+  type ListMemoryRevisionsResponse,
   type ListWorkroomsRequest,
   type ListWorkroomsResponse,
 } from "./coworkers.js";
@@ -547,6 +556,27 @@ export class HydraClient {
     req: GetWorkroomRequest
   ): Promise<WireFrame<GetWorkroomResponse>> {
     return this.rpc<GetWorkroomResponse>(machineId, ActionGetWorkroom, req);
+  }
+
+  async getWorkroomMemory(
+    machineId: string,
+    req: GetWorkroomMemoryRequest
+  ): Promise<WireFrame<GetWorkroomMemoryResponse>> {
+    return this.rpc<GetWorkroomMemoryResponse>(machineId, ActionGetWorkroomMemory, req);
+  }
+
+  async listMemoryCandidates(
+    machineId: string,
+    req: ListMemoryCandidatesRequest = {}
+  ): Promise<WireFrame<ListMemoryCandidatesResponse>> {
+    return this.rpc<ListMemoryCandidatesResponse>(machineId, ActionListMemoryCandidates, req);
+  }
+
+  async listMemoryRevisions(
+    machineId: string,
+    req: ListMemoryRevisionsRequest
+  ): Promise<WireFrame<ListMemoryRevisionsResponse>> {
+    return this.rpc<ListMemoryRevisionsResponse>(machineId, ActionListMemoryRevisions, req);
   }
 
   async dismissError(

@@ -16,13 +16,16 @@ import (
 // CoworkerService abstracts Coworker blueprint & Workroom RPC operations
 // (implemented by *coworker.Manager).
 type CoworkerService interface {
-	// Read RPCs (4)
+	// Read RPCs (7)
 	ListCoworkers(ctx context.Context, req protocol.ListCoworkersRequest) (*protocol.ListCoworkersResponse, error)
 	GetCoworker(ctx context.Context, req protocol.GetCoworkerRequest) (*protocol.GetCoworkerResponse, error)
 	ListWorkrooms(ctx context.Context, req protocol.ListWorkroomsRequest) (*protocol.ListWorkroomsResponse, error)
 	GetWorkroom(ctx context.Context, req protocol.GetWorkroomRequest) (*protocol.GetWorkroomResponse, error)
+	GetWorkroomMemory(ctx context.Context, req protocol.GetWorkroomMemoryRequest) (*protocol.GetWorkroomMemoryResponse, error)
+	ListMemoryCandidates(ctx context.Context, req protocol.ListMemoryCandidatesRequest) (*protocol.ListMemoryCandidatesResponse, error)
+	ListMemoryRevisions(ctx context.Context, req protocol.ListMemoryRevisionsRequest) (*protocol.ListMemoryRevisionsResponse, error)
 
-	// Signed Write RPCs (16)
+	// Signed Write RPCs (21)
 	CreateCoworker(ctx context.Context, req protocol.CreateCoworkerRequest) (*protocol.CreateCoworkerResponse, error)
 	UpdateCoworker(ctx context.Context, req protocol.UpdateCoworkerRequest) (*protocol.UpdateCoworkerResponse, error)
 	DeleteCoworker(ctx context.Context, req protocol.DeleteCoworkerRequest) (*protocol.DeleteCoworkerResponse, error)
@@ -44,6 +47,10 @@ type CoworkerService interface {
 	RefreshWorkroomMember(ctx context.Context, req protocol.RefreshWorkroomMemberRequest) (*protocol.RefreshWorkroomMemberResponse, error)
 	RefreshWorkroomAll(ctx context.Context, req protocol.RefreshWorkroomAllRequest) (*protocol.RefreshWorkroomAllResponse, error)
 	AbortWorkroomMember(ctx context.Context, req protocol.AbortWorkroomMemberRequest) (*protocol.AbortWorkroomMemberResponse, error)
+	UpdateWorkroomMemory(ctx context.Context, req protocol.UpdateWorkroomMemoryRequest) (*protocol.UpdateWorkroomMemoryResponse, error)
+	PromoteMemoryCandidate(ctx context.Context, req protocol.PromoteMemoryCandidateRequest) (*protocol.PromoteMemoryCandidateResponse, error)
+	DismissMemoryCandidate(ctx context.Context, req protocol.DismissMemoryCandidateRequest) (*protocol.DismissMemoryCandidateResponse, error)
+	RollbackMemoryRevision(ctx context.Context, req protocol.RollbackMemoryRevisionRequest) (*protocol.RollbackMemoryRevisionResponse, error)
 }
 
 // Compile-time check that *coworker.Manager implements CoworkerService.
@@ -181,6 +188,69 @@ func (tc *TunnelClient) dispatchCoworkerRead(ctx context.Context, action string,
 			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "room_id is required"}, true
 		}
 		resp, err := cw.GetWorkroom(ctx, req)
+		if err != nil {
+			return nil, mapCoworkerError(err), true
+		}
+		return resp, nil, true
+
+	case protocol.ActionGetWorkroomMemory:
+		cw := tc.coworkerService()
+		if cw == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "coworker manager not configured"}, true
+		}
+		var req protocol.GetWorkroomMemoryRequest
+		if err := json.Unmarshal(rawPayload, &req); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid get_workroom_memory payload"}, true
+		}
+		req.RoomID = strings.TrimSpace(req.RoomID)
+		if req.RoomID == "" {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "room_id is required"}, true
+		}
+		resp, err := cw.GetWorkroomMemory(ctx, req)
+		if err != nil {
+			return nil, mapCoworkerError(err), true
+		}
+		return resp, nil, true
+
+	case protocol.ActionListMemoryCandidates:
+		cw := tc.coworkerService()
+		if cw == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "coworker manager not configured"}, true
+		}
+		var req protocol.ListMemoryCandidatesRequest
+		if len(rawPayload) > 0 && string(bytes.TrimSpace(rawPayload)) != "null" {
+			if err := json.Unmarshal(rawPayload, &req); err != nil {
+				return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid list_memory_candidates payload"}, true
+			}
+		}
+		req.ScopeRoot = strings.TrimSpace(req.ScopeRoot)
+		if req.ScopeRoot != "" {
+			if rpcErr := tc.validateCoworkerScopeAndCLI("", req.ScopeRoot); rpcErr != nil {
+				return nil, rpcErr, true
+			}
+		}
+		resp, err := cw.ListMemoryCandidates(ctx, req)
+		if err != nil {
+			return nil, mapCoworkerError(err), true
+		}
+		return resp, nil, true
+
+	case protocol.ActionListMemoryRevisions:
+		cw := tc.coworkerService()
+		if cw == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "coworker manager not configured"}, true
+		}
+		var req protocol.ListMemoryRevisionsRequest
+		if err := json.Unmarshal(rawPayload, &req); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid list_memory_revisions payload"}, true
+		}
+		req.ScopeRoot = strings.TrimSpace(req.ScopeRoot)
+		if req.ScopeRoot != "" {
+			if rpcErr := tc.validateCoworkerScopeAndCLI("", req.ScopeRoot); rpcErr != nil {
+				return nil, rpcErr, true
+			}
+		}
+		resp, err := cw.ListMemoryRevisions(ctx, req)
 		if err != nil {
 			return nil, mapCoworkerError(err), true
 		}
@@ -812,6 +882,103 @@ func (tc *TunnelClient) dispatchCoworkerWrite(ctx context.Context, env protocol.
 			return nil, rpcErr, true
 		}
 		tc.guard.RecordAudit(env.Action, "ok", fmt.Sprintf("room_id=%s coworker=%s", req.RoomID, req.CoworkerID))
+		return resp, nil, true
+
+	case protocol.ActionUpdateWorkroomMemory:
+		cw := tc.coworkerService()
+		if cw == nil {
+			tc.guard.RecordAudit(env.Action, "rejected", "coworker_not_configured")
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "coworker manager not configured"}, true
+		}
+		var req protocol.UpdateWorkroomMemoryRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			tc.guard.RecordAudit(env.Action, "failed", "invalid_payload")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid update_workroom_memory payload"}, true
+		}
+		req.RoomID = strings.TrimSpace(req.RoomID)
+		if req.RoomID == "" {
+			tc.guard.RecordAudit(env.Action, "failed", "missing_room_id")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "room_id is required"}, true
+		}
+		resp, err := cw.UpdateWorkroomMemory(ctx, req)
+		if err != nil {
+			rpcErr := mapCoworkerError(err)
+			tc.guard.RecordAudit(env.Action, "failed", fmt.Sprintf("room_id=%s err=%s", req.RoomID, rpcErr.Code))
+			return nil, rpcErr, true
+		}
+		tc.guard.RecordAudit(env.Action, "ok", fmt.Sprintf("room_id=%s bytes=%d", req.RoomID, resp.Bytes))
+		return resp, nil, true
+
+	case protocol.ActionPromoteMemoryCandidate:
+		cw := tc.coworkerService()
+		if cw == nil {
+			tc.guard.RecordAudit(env.Action, "rejected", "coworker_not_configured")
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "coworker manager not configured"}, true
+		}
+		var req protocol.PromoteMemoryCandidateRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			tc.guard.RecordAudit(env.Action, "failed", "invalid_payload")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid promote_memory_candidate payload"}, true
+		}
+		if req.CandidateID <= 0 {
+			tc.guard.RecordAudit(env.Action, "failed", "missing_candidate_id")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "candidate_id is required"}, true
+		}
+		resp, err := cw.PromoteMemoryCandidate(ctx, req)
+		if err != nil {
+			rpcErr := mapCoworkerError(err)
+			tc.guard.RecordAudit(env.Action, "failed", fmt.Sprintf("candidate_id=%d err=%s", req.CandidateID, rpcErr.Code))
+			return nil, rpcErr, true
+		}
+		tc.guard.RecordAudit(env.Action, "ok", fmt.Sprintf("candidate_id=%d coworker=%s", req.CandidateID, resp.Candidate.CoworkerID))
+		return resp, nil, true
+
+	case protocol.ActionDismissMemoryCandidate:
+		cw := tc.coworkerService()
+		if cw == nil {
+			tc.guard.RecordAudit(env.Action, "rejected", "coworker_not_configured")
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "coworker manager not configured"}, true
+		}
+		var req protocol.DismissMemoryCandidateRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			tc.guard.RecordAudit(env.Action, "failed", "invalid_payload")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid dismiss_memory_candidate payload"}, true
+		}
+		if req.CandidateID <= 0 {
+			tc.guard.RecordAudit(env.Action, "failed", "missing_candidate_id")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "candidate_id is required"}, true
+		}
+		resp, err := cw.DismissMemoryCandidate(ctx, req)
+		if err != nil {
+			rpcErr := mapCoworkerError(err)
+			tc.guard.RecordAudit(env.Action, "failed", fmt.Sprintf("candidate_id=%d err=%s", req.CandidateID, rpcErr.Code))
+			return nil, rpcErr, true
+		}
+		tc.guard.RecordAudit(env.Action, "ok", fmt.Sprintf("candidate_id=%d", req.CandidateID))
+		return resp, nil, true
+
+	case protocol.ActionRollbackMemoryRevision:
+		cw := tc.coworkerService()
+		if cw == nil {
+			tc.guard.RecordAudit(env.Action, "rejected", "coworker_not_configured")
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "coworker manager not configured"}, true
+		}
+		var req protocol.RollbackMemoryRevisionRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			tc.guard.RecordAudit(env.Action, "failed", "invalid_payload")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid rollback_memory_revision payload"}, true
+		}
+		if req.RevisionID <= 0 {
+			tc.guard.RecordAudit(env.Action, "failed", "missing_revision_id")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "revision_id is required"}, true
+		}
+		resp, err := cw.RollbackMemoryRevision(ctx, req)
+		if err != nil {
+			rpcErr := mapCoworkerError(err)
+			tc.guard.RecordAudit(env.Action, "failed", fmt.Sprintf("revision_id=%d err=%s", req.RevisionID, rpcErr.Code))
+			return nil, rpcErr, true
+		}
+		tc.guard.RecordAudit(env.Action, "ok", fmt.Sprintf("revision_id=%d target=%s", req.RevisionID, resp.TargetType))
 		return resp, nil, true
 
 	default:

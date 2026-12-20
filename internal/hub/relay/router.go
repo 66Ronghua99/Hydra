@@ -1263,6 +1263,9 @@ func isKnownAction(action string) bool {
 		protocol.ActionGetCoworker,
 		protocol.ActionListWorkrooms,
 		protocol.ActionGetWorkroom,
+		protocol.ActionGetWorkroomMemory,
+		protocol.ActionListMemoryCandidates,
+		protocol.ActionListMemoryRevisions,
 		protocol.ActionCreateCoworker,
 		protocol.ActionUpdateCoworker,
 		protocol.ActionDeleteCoworker,
@@ -1283,7 +1286,11 @@ func isKnownAction(action string) bool {
 		protocol.ActionSetWorkroomLead,
 		protocol.ActionRefreshWorkroomMember,
 		protocol.ActionRefreshWorkroomAll,
-		protocol.ActionAbortWorkroomMember:
+		protocol.ActionAbortWorkroomMember,
+		protocol.ActionUpdateWorkroomMemory,
+		protocol.ActionPromoteMemoryCandidate,
+		protocol.ActionDismissMemoryCandidate,
+		protocol.ActionRollbackMemoryRevision:
 		return true
 	default:
 		return false

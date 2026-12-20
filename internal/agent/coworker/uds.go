@@ -63,6 +63,7 @@ func (u *UDSServer) Handler() http.Handler {
 	mux.HandleFunc("/v1/coworker/inbox", u.handleInbox)
 	mux.HandleFunc("/v1/coworker/refresh", u.handleRefresh)
 	mux.HandleFunc("/v1/coworker/memory", u.handleMemory)
+	mux.HandleFunc("/v1/coworker/room-memory", u.handleRoomMemory)
 	mux.HandleFunc("/v1/coworker/idle", u.handleIdle)
 	mux.HandleFunc("/v1/coworker/complete", u.handleComplete)
 	return mux
@@ -331,6 +332,52 @@ func (u *UDSServer) handleMemory(w http.ResponseWriter, r *http.Request) {
 		writeCoworkerUDSError(w, err)
 		return
 	}
+	payload := map[string]any{
+		"ok":                       true,
+		"memory_md":                res.MemoryMD,
+		"sha256":                   res.SHA256,
+		"bytes":                    res.Bytes,
+		"limit_bytes":              res.LimitBytes,
+		"inline_budget_bytes":      res.InlineBudgetBytes,
+		"pinned_present":           res.PinnedPresent,
+		"pending_candidates_count": res.PendingCandidatesCount,
+	}
+	if res.Staged {
+		payload["staged"] = true
+		payload["candidate_id"] = res.CandidateID
+		if res.FlaggedReason != "" {
+			payload["flagged_reason"] = res.FlaggedReason
+		}
+	}
+	writeCoworkerUDSJSON(w, http.StatusOK, payload)
+}
+
+func (u *UDSServer) handleRoomMemory(w http.ResponseWriter, r *http.Request) {
+	auth, ok := u.authenticate(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Action       string `json:"action,omitempty"`
+		Entry        string `json:"entry,omitempty"`
+		ExpectedHash string `json:"expected_hash,omitempty"`
+		Content      string `json:"content,omitempty"`
+	}
+	if err := decodeCoworkerUDSJSON(r, &req); err != nil {
+		writeCoworkerUDSError(w, fmt.Errorf("%w: %v", ErrInvalidInput, err))
+		return
+	}
+
+	res, err := u.mgr.CoworkerRoomMemoryOp(auth.roomID, auth.coworkerID, CoworkerMemoryInput{
+		Action:       req.Action,
+		Entry:        req.Entry,
+		ExpectedHash: req.ExpectedHash,
+		Content:      req.Content,
+	})
+	if err != nil {
+		writeCoworkerUDSError(w, err)
+		return
+	}
 	writeCoworkerUDSJSON(w, http.StatusOK, map[string]any{
 		"ok":                  true,
 		"memory_md":           res.MemoryMD,
@@ -338,7 +385,6 @@ func (u *UDSServer) handleMemory(w http.ResponseWriter, r *http.Request) {
 		"bytes":               res.Bytes,
 		"limit_bytes":         res.LimitBytes,
 		"inline_budget_bytes": res.InlineBudgetBytes,
-		"pinned_present":      res.PinnedPresent,
 	})
 }
 

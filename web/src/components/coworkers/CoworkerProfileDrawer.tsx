@@ -29,6 +29,7 @@ import {
   type VaultKeyManager,
 } from "@hydra/protocol";
 import { MarkdownContent } from "../MarkdownContent.js";
+import { CoworkerMemoryPanels } from "./CoworkerMemoryPanels.js";
 import {
   COWORKER_CLI_OPTIONS,
   COWORKER_EFFORT_OPTIONS,
@@ -140,6 +141,7 @@ export interface CoworkerProfileDrawerProps {
   onUpdated: (detail: CoworkerDetail) => void;
   onDeleted: (coworkerId: string, scopeRoot: string) => void;
   onTrusted?: (summary: CoworkerSummary) => void;
+  writesDisabled?: boolean;
   onRequestUnlock: () => void;
 }
 
@@ -153,6 +155,7 @@ export function CoworkerProfileDrawer({
   onUpdated,
   onDeleted,
   onTrusted,
+  writesDisabled = false,
   onRequestUnlock,
 }: CoworkerProfileDrawerProps) {
   const { t, locale } = useTranslation();
@@ -174,6 +177,8 @@ export function CoworkerProfileDrawer({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [activeDoc, setActiveDoc] = useState<"soul" | "memory">("soul");
   const [docMode, setDocMode] = useState<"edit" | "preview">("edit");
+  const [memoryRefreshSignal, setMemoryRefreshSignal] = useState(0);
+  const [pendingCandidateCount, setPendingCandidateCount] = useState(0);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
 
@@ -208,6 +213,22 @@ export function CoworkerProfileDrawer({
     setConfirmDelete(false);
     setError("");
     setNotice("");
+    setPendingCandidateCount(0);
+
+    if (machineId && typeof client.listMemoryCandidates === "function") {
+      void client
+        .listMemoryCandidates(machineId, {
+          scope_root: coworkerScopeRoot || undefined,
+          coworker_id: coworkerId,
+          status: "pending",
+        })
+        .then((resp) => {
+          if (alive && !resp.error) {
+            setPendingCandidateCount(resp.payload?.candidates?.length ?? 0);
+          }
+        })
+        .catch(() => {});
+    }
 
     if (matchingDetail) {
       setLoading(false);
@@ -287,6 +308,7 @@ export function CoworkerProfileDrawer({
       setFields(initFieldsFromSummary(res.payload.coworker.summary, res.payload.coworker));
       setLoadedSoulMd(res.payload.coworker.soul_md);
       setDetailLoaded(true);
+      setMemoryRefreshSignal((n) => n + 1);
       onUpdated(res.payload.coworker);
     }
     setNotice(t("profile.noticeSaved"));
@@ -669,6 +691,7 @@ export function CoworkerProfileDrawer({
                     </button>
                     <button
                       type="button"
+                      data-testid="profile-tab-memory"
                       onClick={() => setActiveDoc("memory")}
                       className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition ${
                         activeDoc === "memory"
@@ -678,6 +701,14 @@ export function CoworkerProfileDrawer({
                     >
                       <BookOpen className="h-3.5 w-3.5 text-success" />
                       <span>MEMORY.md</span>
+                      {pendingCandidateCount > 0 && (
+                        <span
+                          data-testid="profile-memory-pending-badge"
+                          className="rounded-full bg-accent-subtle border border-accent-line px-1.5 py-0.25 text-[10px] font-semibold text-accent-text tabular-nums"
+                        >
+                          {pendingCandidateCount}
+                        </span>
+                      )}
                     </button>
                   </div>
 
@@ -742,6 +773,25 @@ export function CoworkerProfileDrawer({
                   </div>
                 )}
               </div>
+
+              {activeDoc === "memory" && (
+                <CoworkerMemoryPanels
+                  client={client}
+                  vault={vault}
+                  machineId={machineId}
+                  coworkerId={summary.id}
+                  scopeRoot={summary.scope_root}
+                  writesDisabled={writesDisabled}
+                  refreshSignal={memoryRefreshSignal}
+                  onMemoryContentChanged={(nextMemoryMd, msg) => {
+                    setFields((prev) => ({ ...prev, memoryMd: nextMemoryMd }));
+                    setNotice(msg);
+                    setError("");
+                  }}
+                  onPendingCountChange={setPendingCandidateCount}
+                  onRequestUnlock={onRequestUnlock}
+                />
+              )}
             </>
           )}
         </div>

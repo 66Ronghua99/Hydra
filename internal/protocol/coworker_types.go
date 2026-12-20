@@ -521,6 +521,140 @@ type AbortWorkroomMemberResponse struct {
 	Member WorkroomMember `json:"member"`
 }
 
+// --- L1 Room Memory, L2 Staging Queue & Local Revision History ---
+
+// MemoryCandidate represents a pending or resolved coworker memory evolution
+// staged from a Workroom before Owner promotion into global MEMORY.md.
+type MemoryCandidate struct {
+	ID            int64  `json:"id"`
+	ScopeRoot     string `json:"scope_root,omitempty"`
+	CoworkerID    string `json:"coworker_id"`
+	RoomID        string `json:"room_id"`
+	RoomTitle     string `json:"room_title"`
+	EntryMD       string `json:"entry_md"`
+	FlaggedReason string `json:"flagged_reason,omitempty"`
+	Status        string `json:"status"` // "pending" | "promoted" | "dismissed"
+	CreatedAt     int64  `json:"created_at"`
+	ResolvedAt    int64  `json:"resolved_at,omitempty"`
+}
+
+// MemoryRevision represents a local snapshot of MEMORY.md or ROOM_MEMORY.md
+// retained in coworkers.db (up to 20 revisions per target).
+type MemoryRevision struct {
+	ID          int64  `json:"id"`
+	TargetType  string `json:"target_type"` // "coworker" | "workroom"
+	ScopeRoot   string `json:"scope_root,omitempty"`
+	CoworkerID  string `json:"coworker_id,omitempty"`
+	RoomID      string `json:"room_id,omitempty"`
+	Actor       string `json:"actor"`
+	Action      string `json:"action"` // "owner_edit" | "append" | "replace" | "promote" | "rollback"
+	DiffSummary string `json:"diff_summary,omitempty"`
+	ContentMD   string `json:"content_md"`
+	SHA256      string `json:"sha256"`
+	CreatedAt   int64  `json:"created_at"`
+}
+
+// GetWorkroomMemoryRequest fetches a Workroom's shared ROOM_MEMORY.md.
+type GetWorkroomMemoryRequest struct {
+	RoomID string `json:"room_id"`
+}
+
+// GetWorkroomMemoryResponse returns a Workroom's shared ROOM_MEMORY.md and budget metadata.
+type GetWorkroomMemoryResponse struct {
+	RoomID            string `json:"room_id"`
+	ContentMD         string `json:"content_md"`
+	SHA256            string `json:"sha256"`
+	Bytes             int    `json:"bytes"`
+	LimitBytes        int    `json:"limit_bytes"`
+	InlineBudgetBytes int    `json:"inline_budget_bytes"`
+}
+
+// UpdateWorkroomMemoryRequest replaces a Workroom's shared ROOM_MEMORY.md (Owner signed write).
+type UpdateWorkroomMemoryRequest struct {
+	RoomID       string `json:"room_id"`
+	ContentMD    string `json:"content_md"`
+	ExpectedHash string `json:"expected_hash,omitempty"`
+}
+
+// UpdateWorkroomMemoryResponse returns the updated ROOM_MEMORY.md and new hash.
+type UpdateWorkroomMemoryResponse struct {
+	OK                bool   `json:"ok"`
+	RoomID            string `json:"room_id"`
+	ContentMD         string `json:"content_md"`
+	SHA256            string `json:"sha256"`
+	Bytes             int    `json:"bytes"`
+	LimitBytes        int    `json:"limit_bytes"`
+	InlineBudgetBytes int    `json:"inline_budget_bytes"`
+}
+
+// ListMemoryCandidatesRequest lists staged L2 memory candidates filtered by coworker and/or room.
+type ListMemoryCandidatesRequest struct {
+	ScopeRoot  string `json:"scope_root,omitempty"`
+	CoworkerID string `json:"coworker_id,omitempty"`
+	RoomID     string `json:"room_id,omitempty"`
+	Status     string `json:"status,omitempty"` // default "pending"
+}
+
+// ListMemoryCandidatesResponse returns matching memory candidates.
+type ListMemoryCandidatesResponse struct {
+	Candidates []MemoryCandidate `json:"candidates"`
+}
+
+// PromoteMemoryCandidateRequest promotes a pending candidate into global MEMORY.md.
+type PromoteMemoryCandidateRequest struct {
+	CandidateID int64 `json:"candidate_id"`
+}
+
+// PromoteMemoryCandidateResponse returns the promoted candidate and updated global MEMORY.md.
+type PromoteMemoryCandidateResponse struct {
+	OK        bool            `json:"ok"`
+	Candidate MemoryCandidate `json:"candidate"`
+	MemoryMD  string          `json:"memory_md"`
+	SHA256    string          `json:"sha256"`
+}
+
+// DismissMemoryCandidateRequest dismisses a pending candidate without writing to MEMORY.md.
+type DismissMemoryCandidateRequest struct {
+	CandidateID int64 `json:"candidate_id"`
+}
+
+// DismissMemoryCandidateResponse returns the dismissed candidate.
+type DismissMemoryCandidateResponse struct {
+	OK        bool            `json:"ok"`
+	Candidate MemoryCandidate `json:"candidate"`
+}
+
+// ListMemoryRevisionsRequest lists up to 20 recent local revisions for a coworker or workroom memory target.
+type ListMemoryRevisionsRequest struct {
+	TargetType string `json:"target_type"` // "coworker" | "workroom"
+	ScopeRoot  string `json:"scope_root,omitempty"`
+	CoworkerID string `json:"coworker_id,omitempty"`
+	RoomID     string `json:"room_id,omitempty"`
+	Limit      int    `json:"limit,omitempty"`
+}
+
+// ListMemoryRevisionsResponse returns recent memory revisions newest-first.
+type ListMemoryRevisionsResponse struct {
+	Revisions []MemoryRevision `json:"revisions"`
+}
+
+// RollbackMemoryRevisionRequest restores a coworker MEMORY.md or workroom ROOM_MEMORY.md to a prior revision.
+type RollbackMemoryRevisionRequest struct {
+	RevisionID int64 `json:"revision_id"`
+}
+
+// RollbackMemoryRevisionResponse returns the restored content and the newly recorded rollback revision.
+type RollbackMemoryRevisionResponse struct {
+	OK         bool           `json:"ok"`
+	TargetType string         `json:"target_type"`
+	ScopeRoot  string         `json:"scope_root,omitempty"`
+	CoworkerID string         `json:"coworker_id,omitempty"`
+	RoomID     string         `json:"room_id,omitempty"`
+	ContentMD  string         `json:"content_md"`
+	SHA256     string         `json:"sha256"`
+	Revision   MemoryRevision `json:"revision"`
+}
+
 // --- Ephemeral WS Event Payloads ---
 
 // CoworkerRosterUpdatedEvent notifies clients when a machine's Coworker roster changes.

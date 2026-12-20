@@ -37,6 +37,7 @@ import {
 } from "@hydra/protocol";
 import { getAddressedMembersForMessage } from "./roomFeedHelpers.js";
 import { applyMemberStatusToWorkroom } from "./coworkersState.js";
+import { WorkroomMemoryCard } from "./WorkroomMemoryCard.js";
 import {
   coworkerCompositeKey,
   dispatchSignedCoworkerAction,
@@ -83,6 +84,7 @@ export interface WorkroomRightRailProps {
   onWorkroomUpdated?: (room: WorkroomSummary) => void;
   onBrowseWorkspace?: (mount: WorkroomWorkspaceMount) => void;
   onOpenWorkspaceDiff?: (mount: WorkroomWorkspaceMount) => void;
+  writesDisabled?: boolean;
   onRequestUnlock: () => void;
 }
 
@@ -97,6 +99,7 @@ export function WorkroomRightRail({
   onWorkroomUpdated,
   onBrowseWorkspace,
   onOpenWorkspaceDiff,
+  writesDisabled = false,
   onRequestUnlock,
 }: WorkroomRightRailProps) {
   const { t, locale } = useTranslation();
@@ -179,7 +182,7 @@ export function WorkroomRightRail({
   return (
     <aside
       aria-label={t("rightRail.aria")}
-      className="flex flex-col gap-3 rounded-2xl border border-line bg-surface p-3.5 h-full overflow-y-auto"
+      className="flex flex-col gap-3 rounded-2xl border border-line bg-surface p-3 h-full overflow-y-auto"
     >
       {error && (
         <div
@@ -195,9 +198,9 @@ export function WorkroomRightRail({
       <section className="flex flex-col gap-2">
         <div
           data-testid="right-rail-members-header"
-          className="flex items-center justify-between gap-2 min-w-0"
+          className="flex items-center justify-between gap-1.5 min-w-0"
         >
-          <div className="flex items-center gap-1.5 min-w-0">
+          <div className="flex items-center gap-1 min-w-0">
             <Users className="h-3.5 w-3.5 shrink-0 text-accent-text" />
             <h3 className="text-xs font-semibold text-fg whitespace-nowrap truncate">
               {t("rightRail.members", { count: workroom.members.length })}
@@ -209,7 +212,7 @@ export function WorkroomRightRail({
                 <button
                   type="button"
                   data-testid="right-rail-refresh-all-btn"
-                  disabled={busyKey !== null}
+                  disabled={busyKey !== null || writesDisabled}
                   onClick={() =>
                     void runAction("refresh-all", ActionRefreshWorkroomAll, {
                       room_id: workroom.id,
@@ -230,8 +233,9 @@ export function WorkroomRightRail({
               )}
               <button
                 type="button"
+                disabled={writesDisabled}
                 onClick={() => setInviteOpen((o) => !o)}
-                className="h-7 whitespace-nowrap inline-flex items-center gap-1 rounded-md border border-line bg-canvas hover:bg-hover px-2 text-[11px] font-medium text-fg-secondary hover:text-fg transition shrink-0"
+                className="h-7 whitespace-nowrap inline-flex items-center gap-1 rounded-md border border-line bg-canvas hover:bg-hover px-1.5 text-[11px] font-medium text-fg-secondary hover:text-fg disabled:opacity-50 transition shrink-0"
               >
                 <UserPlus className="h-3 w-3 shrink-0" />
                 <span>{t("rightRail.inviteCoworker")}</span>
@@ -612,6 +616,16 @@ export function WorkroomRightRail({
           </div>
         )}
       </section>
+
+      {/* Shared Workroom Memory (L1 ROOM_MEMORY.md) */}
+      <WorkroomMemoryCard
+        client={client}
+        vault={vault}
+        machineId={machineId}
+        workroom={workroom}
+        writesDisabled={writesDisabled}
+        onRequestUnlock={onRequestUnlock}
+      />
 
       {/* Room Controls Footer */}
       {!isArchived && (

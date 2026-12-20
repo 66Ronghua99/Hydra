@@ -639,43 +639,50 @@ func (r *Roster) WriteMemory(scopeRoot, id, content string) error {
 
 // AppendMemory atomically appends an entry to a Coworker's MEMORY.md and returns the updated content.
 func (r *Roster) AppendMemory(scopeRoot, id, entry string) (string, error) {
+	_, next, err := r.AppendMemoryWithPrev(scopeRoot, id, entry)
+	return next, err
+}
+
+// AppendMemoryWithPrev atomically appends an entry to a Coworker's MEMORY.md under r.mu
+// and returns both the previous content and the updated content.
+func (r *Roster) AppendMemoryWithPrev(scopeRoot, id, entry string) (oldContent string, updated string, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	_, dir, err := r.CoworkerDir(scopeRoot, id)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if _, err := os.Stat(dir); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return "", fmt.Errorf("%w: coworker %q", ErrNotFound, id)
+			return "", "", fmt.Errorf("%w: coworker %q", ErrNotFound, id)
 		}
-		return "", err
+		return "", "", err
 	}
 	memPath := filepath.Join(dir, coworkerMemoryFile)
 	if err := ensureContainedPath(dir, memPath); err != nil {
-		return "", err
+		return "", "", err
 	}
 	if info, lerr := os.Lstat(memPath); lerr == nil && (info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular()) {
-		return "", fmt.Errorf("%w: symlink or non-regular %s not permitted", ErrInvalidInput, coworkerMemoryFile)
+		return "", "", fmt.Errorf("%w: symlink or non-regular %s not permitted", ErrInvalidInput, coworkerMemoryFile)
 	}
 
 	var existing string
 	if b, err := os.ReadFile(memPath); err == nil {
 		existing = string(b)
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", fmt.Errorf("read %s: %w", coworkerMemoryFile, err)
+		return "", "", fmt.Errorf("read %s: %w", coworkerMemoryFile, err)
 	}
 
 	trimmedEntry := strings.TrimSpace(entry)
 	if trimmedEntry == "" {
-		return existing, nil
+		return existing, existing, nil
 	}
 	if ContainsPinnedMarker(trimmedEntry) {
-		return "", fmt.Errorf("%w: memory append may not contain Owner pinned rules markers", ErrInvalidInput)
+		return "", "", fmt.Errorf("%w: memory append may not contain Owner pinned rules markers", ErrInvalidInput)
 	}
 	if len(trimmedEntry) > MaxMemoryAppendBytes {
-		return "", fmt.Errorf("%w: memory append entry exceeds maximum size (%d > %d bytes)", ErrInvalidInput, len(trimmedEntry), MaxMemoryAppendBytes)
+		return "", "", fmt.Errorf("%w: memory append entry exceeds maximum size (%d > %d bytes)", ErrInvalidInput, len(trimmedEntry), MaxMemoryAppendBytes)
 	}
 
 	var next string
@@ -693,47 +700,49 @@ func (r *Roster) AppendMemory(scopeRoot, id, entry string) (string, error) {
 		next = existing + sep + trimmedEntry + "\n"
 	}
 	if len(next) > MaxMemoryFileBytes {
-		return "", fmt.Errorf("%w: MEMORY.md would exceed maximum disk size (%d > %d bytes); compact with 'hydra coworker memory replace' first", ErrInvalidInput, len(next), MaxMemoryFileBytes)
+		return "", "", fmt.Errorf("%w: MEMORY.md would exceed maximum disk size (%d > %d bytes); compact with 'hydra coworker memory replace' first", ErrInvalidInput, len(next), MaxMemoryFileBytes)
 	}
 
 	if err := atomicWriteFile(memPath, []byte(next), 0o600); err != nil {
-		return "", err
+		return "", "", err
 	}
-	return next, nil
+	return existing, next, nil
 }
 
-// ReplaceMemory atomically replaces a Coworker's MEMORY.md using Compare-And-Swap (SHA-256),
-// preserving any Owner-pinned immutable rules block verbatim and backing up the previous
-// content to MEMORY.md.prev (0600) before overwriting. It returns the normalized written
-// content and its SHA-256 hex digest.
-func (r *Roster) ReplaceMemory(scopeRoot, id, expectedHash, newContent string) (string, string, error) {
+// ReplaceMemory atomically compacts/replaces an existing non-empty Coworker MEMORY.md
+// using Compare-And-Swap (SHA-256). To prevent coworkers from bypassing the L2 staging
+// queue, ReplaceMemory strictly requires non-empty existing memory, forbids expanding
+// total byte size (len(new) <= len(existing)), rejects newly introduced prompt-injection
+// patterns, preserves any Owner-pinned immutable rules block verbatim, and backs up the
+// previous content to MEMORY.md.prev (0600) before overwriting.
+func (r *Roster) ReplaceMemory(scopeRoot, id, expectedHash, newContent string) (oldContent string, normalized string, newHash string, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	expectedHash = strings.ToLower(strings.TrimSpace(expectedHash))
 	if expectedHash == "" {
-		return "", "", fmt.Errorf("%w: expected_hash is required for memory replace", ErrInvalidInput)
+		return "", "", "", fmt.Errorf("%w: expected_hash is required for memory replace", ErrInvalidInput)
 	}
 
 	_, dir, err := r.CoworkerDir(scopeRoot, id)
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	if _, err := os.Stat(dir); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return "", "", fmt.Errorf("%w: coworker %q", ErrNotFound, id)
+			return "", "", "", fmt.Errorf("%w: coworker %q", ErrNotFound, id)
 		}
-		return "", "", err
+		return "", "", "", err
 	}
 
 	memPath := filepath.Join(dir, coworkerMemoryFile)
 	prevPath := filepath.Join(dir, coworkerMemoryPrevFile)
 	for _, p := range []string{memPath, prevPath} {
 		if err := ensureContainedPath(dir, p); err != nil {
-			return "", "", err
+			return "", "", "", err
 		}
 		if info, lerr := os.Lstat(p); lerr == nil && (info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular()) {
-			return "", "", fmt.Errorf("%w: symlink or non-regular file not permitted at %s", ErrInvalidInput, filepath.Base(p))
+			return "", "", "", fmt.Errorf("%w: symlink or non-regular file not permitted at %s", ErrInvalidInput, filepath.Base(p))
 		}
 	}
 
@@ -741,37 +750,98 @@ func (r *Roster) ReplaceMemory(scopeRoot, id, expectedHash, newContent string) (
 	if b, err := os.ReadFile(memPath); err == nil {
 		existing = string(b)
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", "", fmt.Errorf("read %s: %w", coworkerMemoryFile, err)
+		return "", "", "", fmt.Errorf("read %s: %w", coworkerMemoryFile, err)
 	}
 
 	curHash := MemoryHash(existing)
 	if expectedHash != curHash {
-		return "", "", fmt.Errorf("%w: MEMORY.md sha256 mismatch (expected %s, current %s); run 'hydra coworker memory show' and retry", ErrConflict, expectedHash, curHash)
+		return "", "", "", fmt.Errorf("%w: MEMORY.md sha256 mismatch (expected %s, current %s); run 'hydra coworker memory show' and retry", ErrConflict, expectedHash, curHash)
 	}
 
-	if strings.TrimSpace(existing) != "" && strings.TrimSpace(newContent) == "" {
-		return "", "", fmt.Errorf("%w: refusing to replace non-empty MEMORY.md with empty content", ErrInvalidInput)
+	if strings.TrimSpace(existing) == "" {
+		return "", "", "", fmt.Errorf("%w: MEMORY.md is empty; use 'hydra coworker memory append' to stage new entries for Owner promotion", ErrInvalidInput)
+	}
+	if strings.TrimSpace(newContent) == "" {
+		return "", "", "", fmt.Errorf("%w: refusing to replace non-empty MEMORY.md with empty content", ErrInvalidInput)
 	}
 
-	normalized := newContent
+	normalized = newContent
 	if strings.TrimSpace(normalized) != "" && !strings.HasSuffix(normalized, "\n") {
 		normalized += "\n"
 	}
 	if len(normalized) > MaxMemoryFileBytes {
-		return "", "", fmt.Errorf("%w: MEMORY.md exceeds maximum disk size (%d > %d bytes)", ErrInvalidInput, len(normalized), MaxMemoryFileBytes)
+		return "", "", "", fmt.Errorf("%w: MEMORY.md exceeds maximum disk size (%d > %d bytes)", ErrInvalidInput, len(normalized), MaxMemoryFileBytes)
+	}
+	if len(normalized) > len(existing) {
+		return "", "", "", fmt.Errorf("%w: memory replace is restricted to compacting existing MEMORY.md (%d > %d bytes); stage new knowledge via 'hydra coworker memory append'", ErrInvalidInput, len(normalized), len(existing))
 	}
 
 	if err := VerifyPinnedBlockPreserved(existing, normalized); err != nil {
-		return "", "", err
+		return "", "", "", err
+	}
+	if risk := DetectMemoryInjectionRisk(normalized); risk != "" && DetectMemoryInjectionRisk(existing) == "" {
+		return "", "", "", fmt.Errorf("%w: memory replace rejected by injection guard (rule: %s)", ErrInvalidInput, risk)
 	}
 
 	if err := atomicWriteFile(prevPath, []byte(existing), 0o600); err != nil {
-		return "", "", fmt.Errorf("backup %s: %w", coworkerMemoryPrevFile, err)
+		return "", "", "", fmt.Errorf("backup %s: %w", coworkerMemoryPrevFile, err)
 	}
 	if err := atomicWriteFile(memPath, []byte(normalized), 0o600); err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
-	return normalized, MemoryHash(normalized), nil
+	return existing, normalized, MemoryHash(normalized), nil
+}
+
+// RestoreMemory atomically restores a Coworker's MEMORY.md to a prior snapshot content
+// (Owner-authorized rollback), backing up the current content to MEMORY.md.prev (0600)
+// and enforcing symlink containment and the 32 KiB disk cap.
+func (r *Roster) RestoreMemory(scopeRoot, id, content string) (oldContent string, normalized string, newHash string, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	_, dir, err := r.CoworkerDir(scopeRoot, id)
+	if err != nil {
+		return "", "", "", err
+	}
+	if _, err := os.Stat(dir); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", "", "", fmt.Errorf("%w: coworker %q", ErrNotFound, id)
+		}
+		return "", "", "", err
+	}
+
+	memPath := filepath.Join(dir, coworkerMemoryFile)
+	prevPath := filepath.Join(dir, coworkerMemoryPrevFile)
+	for _, p := range []string{memPath, prevPath} {
+		if err := ensureContainedPath(dir, p); err != nil {
+			return "", "", "", err
+		}
+		if info, lerr := os.Lstat(p); lerr == nil && (info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular()) {
+			return "", "", "", fmt.Errorf("%w: symlink or non-regular file not permitted at %s", ErrInvalidInput, filepath.Base(p))
+		}
+	}
+
+	if b, rerr := os.ReadFile(memPath); rerr == nil {
+		oldContent = string(b)
+	} else if !errors.Is(rerr, os.ErrNotExist) {
+		return "", "", "", fmt.Errorf("read %s: %w", coworkerMemoryFile, rerr)
+	}
+
+	normalized = content
+	if strings.TrimSpace(normalized) != "" && !strings.HasSuffix(normalized, "\n") {
+		normalized += "\n"
+	}
+	if len(normalized) > MaxMemoryFileBytes {
+		return "", "", "", fmt.Errorf("%w: MEMORY.md exceeds maximum disk size (%d > %d bytes)", ErrInvalidInput, len(normalized), MaxMemoryFileBytes)
+	}
+
+	if err := atomicWriteFile(prevPath, []byte(oldContent), 0o600); err != nil {
+		return "", "", "", fmt.Errorf("backup %s: %w", coworkerMemoryPrevFile, err)
+	}
+	if err := atomicWriteFile(memPath, []byte(normalized), 0o600); err != nil {
+		return "", "", "", err
+	}
+	return oldContent, normalized, MemoryHash(normalized), nil
 }
 
 // StarterTemplates returns the 10 built-in multi-industry Coworker blueprints.

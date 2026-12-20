@@ -20,26 +20,32 @@ import {
   ActionDeleteCLIAccount,
   ActionDeleteCoworker,
   ActionDismissError,
+  ActionDismissMemoryCandidate,
   ActionGetBotSchema,
   ActionGetCLILoginStatus,
   ActionGetCoworker,
   ActionGetMachineNetworkConfig,
   ActionGetTaskGroupDetail,
   ActionGetWorkroom,
+  ActionGetWorkroomMemory,
   ActionHubSelfUpdate,
   ActionInsertQueuedPrompt,
   ActionInviteWorkroomMember,
   ActionListCLIAccounts,
   ActionListCoworkers,
+  ActionListMemoryCandidates,
+  ActionListMemoryRevisions,
   ActionListTaskGroups,
   ActionListWorkrooms,
   ActionPauseWorkroom,
   ActionPostWorkroomMessage,
+  ActionPromoteMemoryCandidate,
   ActionRefreshCLIAccount,
   ActionRefreshWorkroomAll,
   ActionRefreshWorkroomMember,
   ActionRemoveWorkroomMember,
   ActionResumeWorkroom,
+  ActionRollbackMemoryRevision,
   ActionSelfUpdate,
   ActionSetHubNetworkConfig,
   ActionSetMachineNetworkConfig,
@@ -52,6 +58,7 @@ import {
   ActionUpdateCoworker,
   ActionUpdateTaskGroup,
   ActionUpdateWorkroom,
+  ActionUpdateWorkroomMemory,
   AskKindRuntimeInteraction,
   ErrUpdateInProgress,
   EventCLIAccountUpdated,
@@ -2646,6 +2653,13 @@ describe("Pending prompt queue contracts", () => {
     expect(ActionRefreshWorkroomMember).toBe("refresh_workroom_member");
     expect(ActionRefreshWorkroomAll).toBe("refresh_workroom_all");
     expect(ActionAbortWorkroomMember).toBe("abort_workroom_member");
+    expect(ActionGetWorkroomMemory).toBe("get_workroom_memory");
+    expect(ActionListMemoryCandidates).toBe("list_memory_candidates");
+    expect(ActionListMemoryRevisions).toBe("list_memory_revisions");
+    expect(ActionUpdateWorkroomMemory).toBe("update_workroom_memory");
+    expect(ActionPromoteMemoryCandidate).toBe("promote_memory_candidate");
+    expect(ActionDismissMemoryCandidate).toBe("dismiss_memory_candidate");
+    expect(ActionRollbackMemoryRevision).toBe("rollback_memory_revision");
 
     // 4 WS events
     expect(EventCoworkerRosterUpdated).toBe("coworker.roster_updated");
@@ -2813,6 +2827,74 @@ describe("Pending prompt queue contracts", () => {
       `{"action":"refresh_workroom_all","issued_at":1796220206,"machine_id":"m-01","nonce":"nonce-refall-1","payload":{"mode":"graceful","note":"Sprint boundary rotation","room_id":"rm-1a2b3c4d"},"req_id":"req-refall-1"}`
     );
 
+    const updRoomMemPayload = {
+      room_id: "rm-1a2b3c4d",
+      content_md: "- Branch: feat/phase2\n",
+      expected_hash: "deadbeef",
+    };
+    expect(
+      new TextDecoder().decode(
+        canonicalWriteBytes({
+          req_id: "req-rmem-1",
+          machine_id: "m-01",
+          action: ActionUpdateWorkroomMemory,
+          issued_at: 1796220301,
+          nonce: "nonce-rmem-1",
+          payload: updRoomMemPayload,
+        })
+      )
+    ).toBe(
+      `{"action":"update_workroom_memory","issued_at":1796220301,"machine_id":"m-01","nonce":"nonce-rmem-1","payload":{"content_md":"- Branch: feat/phase2\\n","expected_hash":"deadbeef","room_id":"rm-1a2b3c4d"},"req_id":"req-rmem-1"}`
+    );
+
+    const promotePayload = { candidate_id: 42 };
+    expect(
+      new TextDecoder().decode(
+        canonicalWriteBytes({
+          req_id: "req-prom-1",
+          machine_id: "m-01",
+          action: ActionPromoteMemoryCandidate,
+          issued_at: 1796220302,
+          nonce: "nonce-prom-1",
+          payload: promotePayload,
+        })
+      )
+    ).toBe(
+      `{"action":"promote_memory_candidate","issued_at":1796220302,"machine_id":"m-01","nonce":"nonce-prom-1","payload":{"candidate_id":42},"req_id":"req-prom-1"}`
+    );
+
+    const dismissPayload = { candidate_id: 43 };
+    expect(
+      new TextDecoder().decode(
+        canonicalWriteBytes({
+          req_id: "req-dism-1",
+          machine_id: "m-01",
+          action: ActionDismissMemoryCandidate,
+          issued_at: 1796220303,
+          nonce: "nonce-dism-1",
+          payload: dismissPayload,
+        })
+      )
+    ).toBe(
+      `{"action":"dismiss_memory_candidate","issued_at":1796220303,"machine_id":"m-01","nonce":"nonce-dism-1","payload":{"candidate_id":43},"req_id":"req-dism-1"}`
+    );
+
+    const rollbackPayload = { revision_id: 7 };
+    expect(
+      new TextDecoder().decode(
+        canonicalWriteBytes({
+          req_id: "req-roll-1",
+          machine_id: "m-01",
+          action: ActionRollbackMemoryRevision,
+          issued_at: 1796220304,
+          nonce: "nonce-roll-1",
+          payload: rollbackPayload,
+        })
+      )
+    ).toBe(
+      `{"action":"rollback_memory_revision","issued_at":1796220304,"machine_id":"m-01","nonce":"nonce-roll-1","payload":{"revision_id":7},"req_id":"req-roll-1"}`
+    );
+
     // VaultKeyManager.signWriteEnvelope Ed25519 verification for all 6 key write actions
     const vm = new VaultKeyManager();
     await vm.unlockWithPassphrase(
@@ -2837,6 +2919,10 @@ describe("Pending prompt queue contracts", () => {
       [ActionAIDraftCoworker, aiDraftPayload],
       [ActionRefreshWorkroomMember, refreshMemberPayload],
       [ActionRefreshWorkroomAll, refreshAllPayload],
+      [ActionUpdateWorkroomMemory, updRoomMemPayload],
+      [ActionPromoteMemoryCandidate, promotePayload],
+      [ActionDismissMemoryCandidate, dismissPayload],
+      [ActionRollbackMemoryRevision, rollbackPayload],
     ];
     for (const [action, payload] of signedCases) {
       const env = await vm.signWriteEnvelope("m-01", action, payload);
