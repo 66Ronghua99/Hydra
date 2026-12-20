@@ -89,7 +89,9 @@ export const ZH_CN_TASKS = {
   // TasksView shell & toolbar
   "tasks.viewMode.groupAria": "任务流视图模式",
   "tasks.viewMode.blocks": "列表",
+  "tasks.viewMode.blocksTooltip": "分组任务块与列表视图",
   "tasks.viewMode.graph": "关系图",
+  "tasks.viewMode.graphTooltip": "交互式任务依赖关系图视图",
   "tasks.noMachines": "尚未注册主机。请先注册一台 agent-server 以使用任务流。",
   "tasks.machineOfflineLead": "{{name}}",
   "tasks.machineOfflineTail": " 当前离线。请在顶部切换到在线主机以管理任务流与 Bot。",
@@ -110,6 +112,14 @@ export const ZH_CN_TASKS = {
   "tasks.refreshAria": "刷新任务流",
   "tasks.newTaskShort": "任务",
   "tasks.newTask": "新建任务",
+  "tasks.newTaskTooltip": "在当前范围内新建任务",
+  "tasks.viewCausalTooltip": "当前为因果父子树视图；点击切换为平铺列表",
+  "tasks.viewFlatTooltip": "当前为平铺任务列表；点击切换为因果树视图",
+  "tasks.worktrees.cleanupTooltip": "从磁盘清理此隔离的 Git Worktree",
+  "tasks.detail.cancelTooltip": "取消此任务并停止运行",
+  "tasks.detail.approveTooltip": "批准此请求并放行 Bot 继续执行",
+  "tasks.detail.acknowledgeTooltip": "确认已完成并清除待你处理状态",
+  "tasks.detail.rejectTooltip": "驳回并将反馈发送给 Bot",
 
   // Insights strip
   "tasks.insights.regionAria": "任务概览指标",
