@@ -233,9 +233,16 @@ test.describe("Workroom Context Telemetry & Auto-Rotate Setting", () => {
     await expect(activeTooltip).toContainText(/1 turns/);
     await page.mouse.move(0, 0);
 
-    // 7. Mobile viewport (390x844) smoke check: right info drawer badge renders without horizontal overflow.
+    // 7. Mobile viewport (390x844) smoke check: switching to <lg renders mobile shell
+    //    defaulting to Inbox, so navigate via mobile Coworkers tab and inspect right drawer.
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.getByTestId("mobile-right-rail-btn").click();
+    const mobileCoworkersTab = page.getByTestId("mobile-nav-coworkers");
+    await expect(mobileCoworkersTab).toBeVisible({ timeout: 5_000 });
+    await mobileCoworkersTab.click();
+    await expect(page.getByTestId("coworkers-view")).toBeVisible({ timeout: 5_000 });
+    const mobileRightRailBtn = page.getByTestId("mobile-right-rail-btn");
+    await expect(mobileRightRailBtn).toBeVisible({ timeout: 10_000 });
+    await mobileRightRailBtn.click();
     const mobileDrawer = page.getByRole("complementary", { name: "Workroom info drawer" });
     await expect(mobileDrawer).toBeVisible({ timeout: 5_000 });
     const mobileHealthBadge = mobileDrawer.getByTestId("member-context-health-tel-dev");
