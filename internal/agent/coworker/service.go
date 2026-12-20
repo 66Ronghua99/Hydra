@@ -553,11 +553,13 @@ func (m *Manager) ResumeWorkroom(ctx context.Context, req protocol.ResumeWorkroo
 
 	status := WorkroomStatusActive
 	noReason := PauseReasonNone
+	emptySummary := ""
 	zero := 0
 	noAttention := false
 	updated, err := m.store.UpdateWorkroom(room.ID, WorkroomPatch{
 		Status:                    &status,
 		PauseReason:               &noReason,
+		CompletionSummary:         &emptySummary,
 		AutonomousTurnsSinceOwner: &zero,
 		NeedsOwnerAttention:       &noAttention,
 	})
@@ -701,15 +703,18 @@ func (m *Manager) UnarchiveWorkroom(ctx context.Context, req protocol.UnarchiveW
 		}
 	}
 
-	// Restore to paused (owner_paused) with archived_at = 0 & needs_owner_attention = false.
+	// Restore to paused (owner_paused) with archived_at = 0, needs_owner_attention = false,
+	// and empty completion_summary so stale prior completion text cannot leak into paused/active banners.
 	// Never set active, never wake members, never reset autonomous_turns_since_owner.
 	status := WorkroomStatusPaused
 	pauseReason := PauseReasonOwnerPaused
+	emptySummary := ""
 	noAttention := false
 	zeroArchivedAt := int64(0)
 	updated, err := m.store.UpdateWorkroom(room.ID, WorkroomPatch{
 		Status:              &status,
 		PauseReason:         &pauseReason,
+		CompletionSummary:   &emptySummary,
 		NeedsOwnerAttention: &noAttention,
 		ArchivedAt:          &zeroArchivedAt,
 	})

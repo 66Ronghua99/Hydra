@@ -321,3 +321,116 @@ func TestUnarchiveWorkroom_StateMachineWorktreeValidationAndRollback(t *testing.
 		t.Fatalf("UnarchiveWorkroom in read-only mode: expected ErrReadOnly, got %v", err)
 	}
 }
+
+func TestCompletionSummaryLifecycle_ClearedOnReactivationAndSelfHealed(t *testing.T) {
+	h := newTestHarness(t)
+	h.createCoworker(t, "lead", "codex", "workspace-write")
+	room := h.createRoom(t, "Completion Lifecycle Room", "lead", []string{"lead"}, 12, 6, nil)
+	ctx := context.Background()
+
+	// 1. CompleteWorkroom sets status=completed, needs_owner_attention=true, and completion_summary.
+	completed, err := h.mgr.CompleteWorkroom(ctx, room.ID, "lead", "Round 1 completed cleanly.")
+	if err != nil {
+		t.Fatalf("CompleteWorkroom(round 1): %v", err)
+	}
+	if completed.Status != WorkroomStatusCompleted || !completed.NeedsOwnerAttention || completed.CompletionSummary != "Round 1 completed cleanly." {
+		t.Fatalf("unexpected completed state: %+v", completed)
+	}
+
+	// 2. AcknowledgeWorkroom on a completed room clears needs_owner_attention ONLY,
+	// preserving status=completed and completion_summary.
+	ackResp, err := h.mgr.AcknowledgeWorkroom(ctx, protocol.AcknowledgeWorkroomRequest{RoomID: room.ID})
+	if err != nil {
+		t.Fatalf("AcknowledgeWorkroom(completed): %v", err)
+	}
+	if ackResp.Workroom.Status != WorkroomStatusCompleted || ackResp.Workroom.NeedsOwnerAttention || ackResp.Workroom.CompletionSummary != "Round 1 completed cleanly." {
+		t.Fatalf("AcknowledgeWorkroom mutated completed room unexpectedly: %+v", ackResp.Workroom)
+	}
+
+	// 3. Owner PostMessage reactivates completed -> active and clears completion_summary.
+	_, afterOwnerPost, err := h.mgr.PostMessage(ctx, PostMessageInput{
+		RoomID:     room.ID,
+		SenderType: SenderTypeOwner,
+		SenderID:   "owner",
+		Recipients: []string{"lead"},
+		Kind:       MessageKindMessage,
+		BodyMD:     "Start round 2",
+	})
+	if err != nil {
+		t.Fatalf("Owner PostMessage(reactivate): %v", err)
+	}
+	if afterOwnerPost.Status != WorkroomStatusActive || afterOwnerPost.CompletionSummary != "" {
+		t.Fatalf("expected active with empty completion_summary after owner message, got status=%q summary=%q", afterOwnerPost.Status, afterOwnerPost.CompletionSummary)
+	}
+
+	// Subsequent coworker @owner message raises NeedsOwnerAttention with CompletionSummary still empty.
+	_, afterCoworkerPing, err := h.mgr.PostMessage(ctx, PostMessageInput{
+		RoomID:     room.ID,
+		SenderType: SenderTypeCoworker,
+		SenderID:   "lead",
+		Recipients: []string{"owner"},
+		Kind:       MessageKindMessage,
+		BodyMD:     "Need review on round 2",
+	})
+	if err != nil {
+		t.Fatalf("Coworker PostMessage(@owner): %v", err)
+	}
+	if afterCoworkerPing.Status != WorkroomStatusActive || !afterCoworkerPing.NeedsOwnerAttention || afterCoworkerPing.CompletionSummary != "" {
+		t.Fatalf("expected active + needs_owner_attention + empty completion_summary, got %+v", afterCoworkerPing)
+	}
+
+	// 4. Self-heal legacy dirty data: active room with residual completion_summary in SQLite
+	// is scrubbed automatically when Owner posts a new message.
+	dirty := "Legacy stale summary in DB"
+	if _, err := h.store.UpdateWorkroom(room.ID, WorkroomPatch{CompletionSummary: &dirty}); err != nil {
+		t.Fatalf("seed dirty completion_summary: %v", err)
+	}
+	_, afterSelfHeal, err := h.mgr.PostMessage(ctx, PostMessageInput{
+		RoomID:     room.ID,
+		SenderType: SenderTypeOwner,
+		SenderID:   "owner",
+		Recipients: []string{"lead"},
+		Kind:       MessageKindMessage,
+		BodyMD:     "Follow-up on active room",
+	})
+	if err != nil {
+		t.Fatalf("Owner PostMessage(self-heal): %v", err)
+	}
+	if afterSelfHeal.CompletionSummary != "" {
+		t.Fatalf("expected legacy dirty completion_summary cleared on owner post, got %q", afterSelfHeal.CompletionSummary)
+	}
+	storedAfterHeal, err := h.store.GetWorkroom(room.ID)
+	if err != nil {
+		t.Fatalf("GetWorkroom(after self-heal): %v", err)
+	}
+	if storedAfterHeal.CompletionSummary != "" {
+		t.Fatalf("expected DB completion_summary cleared, got %q", storedAfterHeal.CompletionSummary)
+	}
+
+	// 5. CompleteWorkroom -> ResumeWorkroom clears completion_summary.
+	if _, err := h.mgr.CompleteWorkroom(ctx, room.ID, "lead", "Round 2 completed."); err != nil {
+		t.Fatalf("CompleteWorkroom(round 2): %v", err)
+	}
+	resumeResp, err := h.mgr.ResumeWorkroom(ctx, protocol.ResumeWorkroomRequest{RoomID: room.ID})
+	if err != nil {
+		t.Fatalf("ResumeWorkroom: %v", err)
+	}
+	if resumeResp.Workroom.Status != WorkroomStatusActive || resumeResp.Workroom.CompletionSummary != "" {
+		t.Fatalf("expected active + empty completion_summary after ResumeWorkroom, got status=%q summary=%q", resumeResp.Workroom.Status, resumeResp.Workroom.CompletionSummary)
+	}
+
+	// 6. CompleteWorkroom -> ArchiveWorkroom -> UnarchiveWorkroom clears completion_summary.
+	if _, err := h.mgr.CompleteWorkroom(ctx, room.ID, "lead", "Round 3 completed."); err != nil {
+		t.Fatalf("CompleteWorkroom(round 3): %v", err)
+	}
+	if _, err := h.mgr.ArchiveWorkroom(ctx, protocol.ArchiveWorkroomRequest{RoomID: room.ID}); err != nil {
+		t.Fatalf("ArchiveWorkroom: %v", err)
+	}
+	unarchResp, err := h.mgr.UnarchiveWorkroom(ctx, protocol.UnarchiveWorkroomRequest{RoomID: room.ID})
+	if err != nil {
+		t.Fatalf("UnarchiveWorkroom: %v", err)
+	}
+	if unarchResp.Workroom.Status != WorkroomStatusPaused || unarchResp.Workroom.PauseReason != PauseReasonOwnerPaused || unarchResp.Workroom.CompletionSummary != "" {
+		t.Fatalf("expected paused/owner_paused + empty completion_summary after UnarchiveWorkroom, got %+v", unarchResp.Workroom)
+	}
+}

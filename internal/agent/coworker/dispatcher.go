@@ -619,6 +619,10 @@ func (m *Manager) PostMessage(ctx context.Context, in PostMessageInput) (protoco
 			patch.Status = &active
 			patch.PauseReason = &none
 		}
+		if room.Status == WorkroomStatusCompleted || room.CompletionSummary != "" {
+			emptySummary := ""
+			patch.CompletionSummary = &emptySummary
+		}
 		if updated, uerr := m.store.UpdateWorkroom(room.ID, patch); uerr == nil {
 			room = updated
 			roomUpdated = true
