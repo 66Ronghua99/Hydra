@@ -3616,10 +3616,11 @@ func TestACPDriverContextTelemetryNotificationsAndBounds(t *testing.T) {
 		},
 	})
 
-	// Register one idle session (activeTurn=false) to verify telemetry bypasses suppressTurnUpdates.
+	// Register idle, active, and cancelled sessions to verify suppression boundaries.
 	drv.mu.Lock()
 	drv.sessions["s-idle"] = &acpSessionMeta{sessionID: "s-idle", activeTurn: false}
 	drv.sessions["s-active"] = &acpSessionMeta{sessionID: "s-active", activeTurn: true, turnID: "t1"}
+	drv.sessions["s-cancelled"] = &acpSessionMeta{sessionID: "s-cancelled", activeTurn: true, turnID: "t-c", cancelledTurnID: "t-c"}
 	drv.mu.Unlock()
 
 	// 1. agy session/new emits usage_update with used=0, size=1048576 BEFORE session is in d.sessions.
@@ -3636,15 +3637,22 @@ func TestACPDriverContextTelemetryNotificationsAndBounds(t *testing.T) {
 	drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"s-idle","update":{"sessionUpdate":"usage_update","used":12.5,"size":100000001}}`))
 	drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"s-idle","update":{"sessionUpdate":"usage_update","used":"13505","size":{"bad":true}}}`))
 	drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"s-idle","update":{"sessionUpdate":"usage_update","used":0,"size":0}}`))
-	// Partial valid: invalid used (overflow), valid size -> emits size only without poisoning InputTokens.
+	// Partial valid: invalid used (overflow), valid size -> emits size only without poisoning InputTokens;
+	// invalid primary alias (-1) falls through to valid fallback alias (usedTokens).
 	drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"s-idle","update":{"sessionUpdate":"usage_update","used":200000000,"size":500000}}`))
+	drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"s-idle","update":{"sessionUpdate":"usage_update","used":-1,"usedTokens":4200,"size":0.0,"contextWindow":256000}}`))
 
 	// 5. Malformed usage_update MUST NOT break subsequent normal agent_message_chunk streaming.
 	drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"s-active","update":{"sessionUpdate":"usage_update","used":1e30,"size":"nope","content":"unexpected-type"}}`))
 	drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"s-active","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hello world"}}}`))
 
-	// 6. compaction_update: in_progress bypasses suppressTurnUpdates -> emits activity.
-	drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"s-idle","update":{"sessionUpdate":"compaction_update","compactionId":"cmp-1","status":"in_progress"}}`))
+	// 6. compaction_update:
+	// - in_progress MUST be suppressed on idle & cancelled sessions (never leaves stuck LiveActivity);
+	// - in_progress emits activity on active turn;
+	// - completed ALWAYS bypasses suppressTurnUpdates to record CompactionCount.
+	drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"s-idle","update":{"sessionUpdate":"compaction_update","compactionId":"cmp-idle","status":"in_progress"}}`))
+	drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"s-cancelled","update":{"sessionUpdate":"compaction_update","compactionId":"cmp-cancel-inprog","status":"in_progress"}}`))
+	drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"s-active","update":{"sessionUpdate":"compaction_update","compactionId":"cmp-1","status":"in_progress"}}`))
 	// completed with same compactionId emitted twice -> deduplicated to 1 telemetry event.
 	drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"s-idle","update":{"sessionUpdate":"compaction_update","compactionId":"cmp-1","status":"completed"}}`))
 	drv.handleNotification("session/update", json.RawMessage(`{"sessionId":"s-idle","update":{"sessionUpdate":"compaction_update","compactionId":"cmp-1","status":"completed"}}`))
@@ -3689,13 +3697,14 @@ func TestACPDriverContextTelemetryNotificationsAndBounds(t *testing.T) {
 	// [1] s-idle:      {InputTokens: 13601, ContextWindow: 1048576}
 	// [2] s-omp:       {InputTokens: 20606, ContextWindow: 1000000}
 	// [3] s-idle:      {InputTokens: 0, ContextWindow: 500000}
-	// [4] s-idle:      {Compacted: true} (cmp-1, deduplicated)
-	// [5] s-idle:      {Compacted: true} (empty id #1)
-	// [6] s-idle:      {Compacted: true} (empty id #2)
-	// [7] s-untracked: {Compacted: true} (cmp-u1)
-	// [8..27] s-active: 20 ring compactions
-	if len(telemetry) != 28 {
-		t.Fatalf("expected 28 telemetry events, got %d (%+v)", len(telemetry), telemetry)
+	// [4] s-idle:      {InputTokens: 4200, ContextWindow: 256000}
+	// [5] s-idle:      {Compacted: true} (cmp-1, deduplicated)
+	// [6] s-idle:      {Compacted: true} (empty id #1)
+	// [7] s-idle:      {Compacted: true} (empty id #2)
+	// [8] s-untracked: {Compacted: true} (cmp-u1)
+	// [9..28] s-active: 20 ring compactions
+	if len(telemetry) != 29 {
+		t.Fatalf("expected 29 telemetry events, got %d (%+v)", len(telemetry), telemetry)
 	}
 	if telKeys[0].SessionID != "s-brand-new" || telemetry[0].InputTokens != 0 || telemetry[0].ContextWindow != 1048576 {
 		t.Fatalf("unexpected telemetry[0]: key=%+v ev=%+v", telKeys[0], telemetry[0])
@@ -3709,7 +3718,10 @@ func TestACPDriverContextTelemetryNotificationsAndBounds(t *testing.T) {
 	if telKeys[3].SessionID != "s-idle" || telemetry[3].InputTokens != 0 || telemetry[3].ContextWindow != 500000 {
 		t.Fatalf("unexpected telemetry[3]: key=%+v ev=%+v", telKeys[3], telemetry[3])
 	}
-	for idx := 4; idx <= 7; idx++ {
+	if telKeys[4].SessionID != "s-idle" || telemetry[4].InputTokens != 4200 || telemetry[4].ContextWindow != 256000 {
+		t.Fatalf("unexpected telemetry[4]: key=%+v ev=%+v", telKeys[4], telemetry[4])
+	}
+	for idx := 5; idx <= 8; idx++ {
 		if !telemetry[idx].Compacted || telemetry[idx].InputTokens != 0 || telemetry[idx].ContextWindow != 0 {
 			t.Fatalf("expected Compacted=true at telemetry[%d], got %+v", idx, telemetry[idx])
 		}

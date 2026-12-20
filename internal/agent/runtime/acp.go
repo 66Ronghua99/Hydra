@@ -3052,16 +3052,6 @@ func firstPresentJSONRaw(vals ...json.RawMessage) json.RawMessage {
 	return nil
 }
 
-func firstNonZeroJSONRaw(vals ...json.RawMessage) json.RawMessage {
-	for _, v := range vals {
-		trimmed := bytes.TrimSpace(v)
-		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) && !bytes.Equal(trimmed, []byte("0")) {
-			return trimmed
-		}
-	}
-	return nil
-}
-
 func (d *ACPDriver) handleACPUsageUpdate(key SessionKey, rawUpdate json.RawMessage) {
 	var u struct {
 		Used             json.RawMessage `json:"used"`
@@ -3076,8 +3066,8 @@ func (d *ACPDriver) handleACPUsageUpdate(key SessionKey, rawUpdate json.RawMessa
 	if json.Unmarshal(rawUpdate, &u) != nil {
 		return
 	}
-	used := SanitizeContextTelemetryJSONNumber(firstPresentJSONRaw(u.Used, u.UsedTokens, u.UsedTokensSnake))
-	size := SanitizeContextTelemetryJSONNumber(firstPresentJSONRaw(u.Size, u.ContextWindow, u.ContextWindowSnk, u.MaxTokens, u.MaxTokensSnake))
+	used := firstValidContextTelemetryJSONNumber(u.Used, u.UsedTokens, u.UsedTokensSnake)
+	size := firstValidContextTelemetryJSONNumber(u.Size, u.ContextWindow, u.ContextWindowSnk, u.MaxTokens, u.MaxTokensSnake)
 	if used == 0 && size == 0 {
 		return
 	}
@@ -3123,9 +3113,19 @@ func (d *ACPDriver) handleACPCompactionUpdate(key SessionKey, rawUpdate json.Raw
 	switch status {
 	case "in_progress":
 		d.mu.Lock()
+		meta := d.sessions[key.SessionID]
+		suppress := meta.turnUpdateSuppressed()
+		canTryBgWakeup := false
+		if meta != nil && !meta.activeTurn && clidesc.HasBackgroundRunState(d.opts.AgentType) &&
+			(meta.cancelledTurnID == "" || meta.cancelledTurnID != meta.turnID) {
+			canTryBgWakeup = true
+		}
 		cb := d.cb
 		d.mu.Unlock()
-		if cb.OnActivity != nil {
+		if suppress && canTryBgWakeup && cb.CheckAdapterStillRunning != nil && cb.CheckAdapterStillRunning(key) {
+			suppress = false
+		}
+		if !suppress && cb.OnActivity != nil {
 			cb.OnActivity(key, protocol.LiveActivity{Phase: "thinking", Label: "Compacting context..."})
 		}
 	case "completed":

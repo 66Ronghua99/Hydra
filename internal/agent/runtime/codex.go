@@ -2956,7 +2956,7 @@ func (d *CodexDriver) handleNotification(method string, params json.RawMessage) 
 			rawTU := firstPresentJSONRaw(p.TokenUsage, p.TokenUsageSnake)
 			var tu tokenUsagePayload
 			if tid != "" && len(rawTU) > 0 && cb.OnContextTelemetry != nil && json.Unmarshal(rawTU, &tu) == nil {
-				inputTokens := SanitizeContextTelemetryJSONNumber(firstNonZeroJSONRaw(
+				inputTokens := firstValidContextTelemetryJSONNumber(
 					tu.Last.InputTokens,
 					tu.Last.InputTokensSnake,
 					tu.Last.TotalTokens,
@@ -2965,13 +2965,13 @@ func (d *CodexDriver) handleNotification(method string, params json.RawMessage) 
 					tu.Total.InputTokensSnake,
 					tu.Total.TotalTokens,
 					tu.Total.TotalTokensSnake,
-				))
-				ctxWindow := SanitizeContextTelemetryJSONNumber(firstNonZeroJSONRaw(
+				)
+				ctxWindow := firstValidContextTelemetryJSONNumber(
 					tu.ModelContextWindow,
 					tu.ModelContextWindowSnake,
 					tu.ContextWindow,
 					tu.ContextWindowSnake,
-				))
+				)
 				if inputTokens > 0 || ctxWindow > 0 {
 					cb.OnContextTelemetry(SessionKey{AgentType: "codex", SessionID: tid}, ContextTelemetry{
 						InputTokens:   inputTokens,

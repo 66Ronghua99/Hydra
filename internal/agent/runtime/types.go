@@ -232,6 +232,18 @@ func SanitizeContextTelemetryJSONNumber(raw json.RawMessage) int {
 	return int(f)
 }
 
+// firstValidContextTelemetryJSONNumber returns the first positive, sanitized token
+// count or window size from vals, falling through past absent, null, zero, negative,
+// or malformed candidate fields.
+func firstValidContextTelemetryJSONNumber(vals ...json.RawMessage) int {
+	for _, raw := range vals {
+		if v := SanitizeContextTelemetryJSONNumber(raw); v > 0 {
+			return v
+		}
+	}
+	return 0
+}
+
 // DriverCallbacks receives asynchronous real-time events from a Driver.
 // All callbacks must be safe for concurrent invocation by drivers.
 type DriverCallbacks struct {
