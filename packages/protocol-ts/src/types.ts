@@ -111,7 +111,22 @@ export interface SlashCommand {
   name: string;
   description?: string;
   input_hint?: string;
-  kind: "command" | "skill";
+  kind: "control" | "command" | "skill";
+}
+
+export const ActionRenameSession = "rename_session" as const;
+
+export interface RenameSessionPayload {
+  agent: string;
+  session_id: string;
+  title: string;
+}
+
+export interface RenameSessionResponse {
+  ok: boolean;
+  title: string;
+  custom_title?: string;
+  summary?: SessionSummary;
 }
 
 export interface PromptCapabilities {

@@ -12,6 +12,7 @@ import {
   ActionCancelQueuedPrompt,
   ActionDismissError,
   ActionInsertQueuedPrompt,
+  ActionRenameSession,
   EventSessionQueueUpdated,
   type HydraClient,
   type ContentMessage,
@@ -22,6 +23,7 @@ import {
   type MachineInfo,
   type ParsedFileLink,
   type PromptAttachment,
+  type RenameSessionResponse,
   type RewindSessionResponse,
   type SendPromptResponse,
   type SessionConfigState,
@@ -59,7 +61,18 @@ import {
 import {
   SlashCommandPopover,
   type SlashCommandPopoverHandle,
+  type SlashSelectMode,
 } from "../components/SlashCommandPopover.js";
+import {
+  buildSessionMarkdownExport,
+  isZeroArgControlCommand,
+  matchEffortOption,
+  matchModeOption,
+  matchModelOption,
+  mergeControlAndCLISlashCommands,
+  parseControlSlashCommand,
+  type ParsedControlSlashCommand,
+} from "../utils/controlSlashCommands.js";
 import {
   detectActiveFileMention,
   removeMentionToken,
@@ -220,6 +233,8 @@ interface Props {
   onOpenFileLinkTab?: (link: ParsedFileLink) => void;
   onOpenFilesPanel?: () => void;
   onOpenDiffTab?: () => void;
+  onOpenNewSession?: (opts?: { machineId?: string; projectPath?: string; agent?: string }) => void;
+  onSessionRenamed?: (sessionKey: string, nextTitle: string, summary?: SessionSummary) => void;
   pendingExternalFile?: ExternalFileAttachmentRequest | null;
   onConsumeExternalFile?: () => void;
   onCustomSendPrompt?: (
@@ -329,6 +344,8 @@ export function SessionChatView({
   onOpenFileLinkTab,
   onOpenFilesPanel,
   onOpenDiffTab,
+  onOpenNewSession,
+  onSessionRenamed,
   pendingExternalFile,
   onConsumeExternalFile,
   onCustomSendPrompt,
@@ -366,6 +383,11 @@ export function SessionChatView({
   const abortBusy = isAbortingSession(abortState, sessionKey);
   const [submittingInteractionId, setSubmittingInteractionId] = useState<string | null>(null);
   const [err, setErr] = useState("");
+  const [ctrlNotice, setCtrlNotice] = useState("");
+  const ctrlNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [renameBusy, setRenameBusy] = useState(false);
+  const [titleOverride, setTitleOverride] = useState<{ key: string; title: string } | null>(null);
   const [fileModal, setFileModal] = useState<ParsedFileLink | { path?: string } | null>(null);
   const [showDiff, setShowDiff] = useState(false);
   const [rewindTarget, setRewindTarget] = useState<ContentMessage | null>(null);
@@ -447,9 +469,14 @@ export function SessionChatView({
     key: sessionKey,
     status: effectiveStatus,
   });
+  const effectiveTitle =
+    titleOverride && titleOverride.key === sessionKey ? titleOverride.title : session.title;
   const effectiveSession = useMemo(
-    () => (summaryStatus === session.status ? session : { ...session, status: summaryStatus }),
-    [session, summaryStatus]
+    () =>
+      summaryStatus === session.status && effectiveTitle === session.title
+        ? session
+        : { ...session, status: summaryStatus, title: effectiveTitle },
+    [effectiveTitle, session, summaryStatus]
   );
   const pendingInteractions = projection.pendingInteractions;
   const [promptQueue, setPromptQueue] = useState<PromptQueueState>(EMPTY_PROMPT_QUEUE_STATE);
@@ -811,6 +838,13 @@ export function SessionChatView({
     setRewindTarget(null);
     setRewindBusy(false);
     setRewindErr("");
+    setEditingTitle(false);
+    setRenameBusy(false);
+    setCtrlNotice("");
+    if (ctrlNoticeTimerRef.current !== null) {
+      clearTimeout(ctrlNoticeTimerRef.current);
+      ctrlNoticeTimerRef.current = null;
+    }
     setForkBusySeq(null);
     sendingRef.current = false;
     setSending(false);
@@ -1190,6 +1224,28 @@ export function SessionChatView({
     }
   }, [hasLocalTmux, showTmux]);
 
+  useEffect(() => {
+    return () => {
+      if (ctrlNoticeTimerRef.current !== null) {
+        clearTimeout(ctrlNoticeTimerRef.current);
+        ctrlNoticeTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const showCtrlNotice = useCallback((message: string) => {
+    setCtrlNotice(message);
+    if (ctrlNoticeTimerRef.current !== null) {
+      clearTimeout(ctrlNoticeTimerRef.current);
+    }
+    ctrlNoticeTimerRef.current = setTimeout(() => {
+      ctrlNoticeTimerRef.current = null;
+      if (!unmountedRef.current) {
+        setCtrlNotice("");
+      }
+    }, 4000);
+  }, []);
+
   const toggleWatch = async () => {
     setWatchBusy(true);
     setErr("");
@@ -1327,7 +1383,16 @@ export function SessionChatView({
     isNativeControl &&
     (liveConfig.prompt_capabilities ? liveConfig.prompt_capabilities.image : true);
   const supportsFileContext = isNativeControl && Boolean(session.project_path);
-  const supportsSlashCommands = isNativeControl && availableCommands.length > 0;
+  const mergedSlashCommands = useMemo(
+    () =>
+      onCustomSendPrompt
+        ? availableCommands
+        : mergeControlAndCLISlashCommands(availableCommands, locale),
+    [availableCommands, locale, onCustomSendPrompt]
+  );
+  const supportsSlashCommands = onCustomSendPrompt
+    ? isNativeControl && availableCommands.length > 0
+    : mergedSlashCommands.length > 0;
   const allowDollarSkill = session.agent_type === "codex";
 
   const attachedFilePathSet = useMemo(
@@ -1489,9 +1554,309 @@ export function SessionChatView({
     [activeMention, addProjectFile, input]
   );
 
+  const machineReadOnly = machine?.mode === "readonly";
+  const machineOffline = Boolean(machine && !machine.online);
+
+  useEffect(() => {
+    setTitleOverride(null);
+  }, [sessionKey, session.title]);
+
+  const handleRenameSession = useCallback(
+    async (rawTitle: string): Promise<boolean> => {
+      if (renameBusy) return false;
+      if (machineOffline) {
+        setErr(t("chat.view.machineOffline"));
+        return false;
+      }
+      if (!vault.isUnlocked()) {
+        onRequestUnlock();
+        return false;
+      }
+      // Allow `/rename ""` to reset to original disk title cleanly.
+      const cleanedInput = rawTitle.trim() === '""' || rawTitle.trim() === "''" ? "" : rawTitle;
+      const startedSessionKey = sessionKey;
+      setRenameBusy(true);
+      setErr("");
+      try {
+        const signed = await vault.signWriteEnvelope(session.machine_id, ActionRenameSession, {
+          agent: session.agent_type,
+          session_id: session.session_id,
+          title: cleanedInput,
+        });
+        const resp = await client.rpc<RenameSessionResponse>(
+          session.machine_id,
+          ActionRenameSession,
+          signed
+        );
+        if (unmountedRef.current) return false;
+        const isStillActive = activeSessionKeyRef.current === startedSessionKey;
+        if (resp.error) {
+          if (isStillActive) {
+            setErr(`${resp.error.code}: ${resp.error.message}`);
+          }
+          return false;
+        }
+        const nextTitle =
+          resp.payload?.summary?.title ?? resp.payload?.title ?? cleanedInput.trim();
+        onSessionRenamed?.(startedSessionKey, nextTitle, resp.payload?.summary);
+        onSessionChanged();
+        if (isStillActive) {
+          setTitleOverride(nextTitle ? { key: startedSessionKey, title: nextTitle } : null);
+          setEditingTitle(false);
+          if (resp.payload?.custom_title) {
+            showCtrlNotice(t("chat.ctrlCmd.notice.renamed", { title: resp.payload.custom_title }));
+          } else if (!cleanedInput.trim()) {
+            showCtrlNotice(t("chat.ctrlCmd.notice.renameReset"));
+          } else if (nextTitle) {
+            showCtrlNotice(t("chat.ctrlCmd.notice.renamed", { title: nextTitle }));
+          }
+        }
+        return true;
+      } catch (e) {
+        if (!unmountedRef.current && activeSessionKeyRef.current === startedSessionKey) {
+          setErr(e instanceof Error ? e.message : t("chat.ctrlCmd.err.renameFailed"));
+        }
+        return false;
+      } finally {
+        if (!unmountedRef.current && activeSessionKeyRef.current === startedSessionKey) {
+          setRenameBusy(false);
+        }
+      }
+    },
+    [
+      client,
+      machineOffline,
+      onRequestUnlock,
+      onSessionChanged,
+      onSessionRenamed,
+      renameBusy,
+      session.agent_type,
+      session.machine_id,
+      session.session_id,
+      sessionKey,
+      showCtrlNotice,
+      t,
+      vault,
+    ]
+  );
+
+  const executeControlSlashCommand = useCallback(
+    async (parsed: ParsedControlSlashCommand) => {
+      setErr("");
+      switch (parsed.name) {
+        case "rename": {
+          if (!parsed.args) {
+            if (machineReadOnly) {
+              setErr(t("chat.ctrlCmd.err.renameReadOnly"));
+              return;
+            }
+            if (machineOffline) {
+              setErr(t("chat.view.machineOffline"));
+              return;
+            }
+            setEditingTitle(true);
+            return;
+          }
+          await handleRenameSession(parsed.args);
+          return;
+        }
+        case "fork": {
+          await forkFrom();
+          return;
+        }
+        case "rewind": {
+          const latestUser = [...messagesRef.current]
+            .reverse()
+            .find((m) => m.role === "user" && !m.pending);
+          if (!latestUser) {
+            setErr(t("chat.ctrlCmd.err.noRewindPoints"));
+            return;
+          }
+          setRewindErr("");
+          setRewindTarget(latestUser);
+          return;
+        }
+        case "new": {
+          if (!onOpenNewSession) {
+            setErr(t("chat.ctrlCmd.err.newUnavailable"));
+            return;
+          }
+          onOpenNewSession({
+            machineId: session.machine_id,
+            projectPath: session.project_path,
+            agent: session.agent_type,
+          });
+          return;
+        }
+        case "diff": {
+          if (!session.is_git_repo) {
+            setErr(t("chat.ctrlCmd.err.notGitRepo"));
+            return;
+          }
+          if (onOpenDiffTab) {
+            onOpenDiffTab();
+          } else {
+            setShowDiff(true);
+          }
+          return;
+        }
+        case "pin": {
+          const nextPinned = !effectiveSession.pinned;
+          onTogglePin(effectiveSession);
+          showCtrlNotice(
+            nextPinned ? t("chat.ctrlCmd.notice.pinned") : t("chat.ctrlCmd.notice.unpinned")
+          );
+          return;
+        }
+        case "watch": {
+          const nextWatched = !session.watched;
+          await toggleWatch();
+          showCtrlNotice(
+            nextWatched ? t("chat.ctrlCmd.notice.watchOn") : t("chat.ctrlCmd.notice.watchOff")
+          );
+          return;
+        }
+        case "export": {
+          const loaded = messagesRef.current.filter((m) => !m.pending);
+          if (loaded.length === 0) {
+            setErr(t("chat.ctrlCmd.err.noMessagesExport"));
+            return;
+          }
+          const { filename, markdown } = buildSessionMarkdownExport(effectiveSession, loaded);
+          if (typeof document !== "undefined" && typeof URL !== "undefined") {
+            const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
+            const url = URL.createObjectURL(blob);
+            const anchor = document.createElement("a");
+            anchor.href = url;
+            anchor.download = filename;
+            document.body.appendChild(anchor);
+            anchor.click();
+            document.body.removeChild(anchor);
+            URL.revokeObjectURL(url);
+          }
+          showCtrlNotice(
+            t("chat.ctrlCmd.notice.exported", { count: loaded.length, filename })
+          );
+          return;
+        }
+        case "model": {
+          const models = liveConfig.available_models ?? [];
+          if (models.length === 0) {
+            setErr(t("chat.ctrlCmd.err.noModels"));
+            return;
+          }
+          const optionsStr = models.map((m) => m.id).join(", ");
+          if (!parsed.args) {
+            showCtrlNotice(t("chat.ctrlCmd.notice.availableModels", { options: optionsStr }));
+            return;
+          }
+          if (machineReadOnly) {
+            setErr(t("chat.ctrlCmd.err.configReadOnly"));
+            return;
+          }
+          const matched = matchModelOption(parsed.args, models);
+          if (!matched) {
+            setErr(
+              t("chat.ctrlCmd.err.unknownModel", { arg: parsed.args, options: optionsStr })
+            );
+            return;
+          }
+          await updateSessionConfig({ model: matched.id });
+          showCtrlNotice(
+            t("chat.ctrlCmd.notice.modelSwitched", { model: matched.name || matched.id })
+          );
+          return;
+        }
+        case "effort": {
+          const efforts = liveConfig.available_efforts ?? [];
+          if (efforts.length === 0) {
+            setErr(t("chat.ctrlCmd.err.noEfforts"));
+            return;
+          }
+          const optionsStr = efforts.join(", ");
+          if (!parsed.args) {
+            showCtrlNotice(t("chat.ctrlCmd.notice.availableEfforts", { options: optionsStr }));
+            return;
+          }
+          if (machineReadOnly) {
+            setErr(t("chat.ctrlCmd.err.configReadOnly"));
+            return;
+          }
+          const matched = matchEffortOption(parsed.args, efforts);
+          if (!matched) {
+            setErr(
+              t("chat.ctrlCmd.err.unknownEffort", { arg: parsed.args, options: optionsStr })
+            );
+            return;
+          }
+          await updateSessionConfig({ effort: matched });
+          showCtrlNotice(t("chat.ctrlCmd.notice.effortSwitched", { effort: matched }));
+          return;
+        }
+        case "mode": {
+          const modes = liveConfig.available_agent_modes ?? [];
+          if (modes.length === 0) {
+            setErr(t("chat.ctrlCmd.err.noModes"));
+            return;
+          }
+          const optionsStr = modes.map((m) => m.id).join(", ");
+          if (!parsed.args) {
+            showCtrlNotice(t("chat.ctrlCmd.notice.availableModes", { options: optionsStr }));
+            return;
+          }
+          if (machineReadOnly) {
+            setErr(t("chat.ctrlCmd.err.configReadOnly"));
+            return;
+          }
+          const matched = matchModeOption(parsed.args, modes);
+          if (!matched) {
+            setErr(
+              t("chat.ctrlCmd.err.unknownMode", { arg: parsed.args, options: optionsStr })
+            );
+            return;
+          }
+          await updateSessionConfig({ agent_mode: matched.id });
+          showCtrlNotice(
+            t("chat.ctrlCmd.notice.modeSwitched", { mode: matched.name || matched.id })
+          );
+          return;
+        }
+      }
+    },
+    [
+      effectiveSession,
+      handleRenameSession,
+      liveConfig.available_agent_modes,
+      liveConfig.available_efforts,
+      liveConfig.available_models,
+      machineOffline,
+      machineReadOnly,
+      onOpenDiffTab,
+      onOpenNewSession,
+      onTogglePin,
+      session.agent_type,
+      session.is_git_repo,
+      session.machine_id,
+      session.project_path,
+      session.watched,
+      showCtrlNotice,
+      t,
+    ]
+  );
+
   const handleSelectSlash = useCallback(
-    (cmd: SlashCommand) => {
+    (cmd: SlashCommand, mode: SlashSelectMode = "execute") => {
       if (!activeSlash) return;
+      if (mode === "execute" && !onCustomSendPrompt && isZeroArgControlCommand(cmd)) {
+        const parsed = parseControlSlashCommand(`/${cmd.name}`);
+        setInput("");
+        setActiveSlash(null);
+        setActiveMention(null);
+        if (parsed) {
+          void executeControlSlashCommand(parsed);
+        }
+        return;
+      }
       const next = applySlashCommand(input, activeSlash, cmd);
       setInput(next.text);
       setActiveSlash(null);
@@ -1504,7 +1869,7 @@ export function SessionChatView({
         }
       });
     },
-    [activeSlash, input]
+    [activeSlash, executeControlSlashCommand, input, onCustomSendPrompt]
   );
 
   const syncComposerTriggers = useCallback(
@@ -1578,8 +1943,6 @@ export function SessionChatView({
     });
   }, [input, supportsFileContext]);
 
-  const machineReadOnly = machine?.mode === "readonly";
-  const machineOffline = Boolean(machine && !machine.online);
   const queueActionsDisabled = machineReadOnly || machineOffline;
   const queueDisabledReason = machineOffline
     ? t("chat.view.machineOffline")
@@ -1662,6 +2025,18 @@ export function SessionChatView({
     const sentFiles = attachedFilesRef.current;
     const attachments = toProtocolAttachments(sentImages, sentFiles);
     if (!trimmed && attachments.length === 0) return;
+    // Intercept unified Hydra control-plane slash commands BEFORE queue/send_prompt
+    // so control commands like `/rename ...` never leak as raw prompts to the CLI agent.
+    if (trimmed && attachments.length === 0) {
+      const parsedControl = parseControlSlashCommand(trimmed);
+      if (parsedControl) {
+        setInput((prev) => (prev === textToSend ? "" : prev));
+        setActiveSlash(null);
+        setActiveMention(null);
+        await executeControlSlashCommand(parsedControl);
+        return;
+      }
+    }
     if (queueActionsDisabled) return;
     if (!vault.isUnlocked()) {
       onRequestUnlock();
@@ -2113,11 +2488,12 @@ export function SessionChatView({
     effectiveStatus === "cancelling" ||
     pendingInteractions.length > 0;
 
+  const isControlCommandInput = !onCustomSendPrompt && parseControlSlashCommand(input) !== null;
   const composerCanSubmit =
     hasSendableContent &&
     !sending &&
     !processingImages &&
-    !queueActionsDisabled &&
+    (!queueActionsDisabled || (isControlCommandInput && !machineOffline)) &&
     !composerDisabled &&
     pendingInteractions.length === 0;
 
@@ -2281,6 +2657,28 @@ export function SessionChatView({
         watchBusy={watchBusy}
         forkBusySeq={forkBusySeq}
         abortBusy={abortBusy}
+        canRename={!onCustomSendPrompt && !machineReadOnly && !machineOffline}
+        renameDisabledReason={
+          machineOffline
+            ? t("chat.view.machineOffline")
+            : machineReadOnly
+              ? t("chat.header.renameReadOnlyTooltip")
+              : undefined
+        }
+        renameBusy={renameBusy}
+        editingTitle={editingTitle}
+        onStartEditTitle={
+          onCustomSendPrompt
+            ? undefined
+            : () => {
+                setErr("");
+                setEditingTitle(true);
+              }
+        }
+        onCancelEditTitle={() => setEditingTitle(false)}
+        onCommitTitle={
+          onCustomSendPrompt ? undefined : (nextTitle) => void handleRenameSession(nextTitle)
+        }
         onBack={onBack}
         onSelectSession={onSelectSession}
         onTogglePin={onTogglePin}
@@ -2481,6 +2879,23 @@ export function SessionChatView({
             onCancel={(queueId) => void cancelQueuedPrompt(queueId)}
           />
 
+          {ctrlNotice && (
+            <div
+              role="status"
+              data-testid="session-control-notice"
+              className="rounded-lg border border-accent-line bg-accent-subtle px-3 py-1.5 text-xs text-accent-text flex items-center justify-between gap-2"
+            >
+              <span className="truncate">{ctrlNotice}</span>
+              <button
+                type="button"
+                onClick={() => setCtrlNotice("")}
+                className="text-[11px] opacity-80 hover:opacity-100 shrink-0"
+              >
+                {t("common.dismiss")}
+              </button>
+            </div>
+          )}
+
           {/* Direct Permission / Model / Effort / Mode strip (Desktop & Mobile unified) */}
           <ComposerControlStrip
             controlMode={session.control_mode}
@@ -2518,7 +2933,7 @@ export function SessionChatView({
             {activeSlash && supportsSlashCommands && (
               <SlashCommandPopover
                 ref={slashPopoverRef}
-                commands={availableCommands}
+                commands={mergedSlashCommands}
                 trigger={activeSlash.trigger}
                 query={activeSlash.query}
                 onSelect={handleSelectSlash}
@@ -2539,13 +2954,13 @@ export function SessionChatView({
             )}
             <Tooltip
               content={
-                !isNativeControl
-                  ? t("chat.view.slashRequiresNative")
-                  : availableCommands.length === 0
-                    ? t("chat.view.noSlashReported")
-                    : allowDollarSkill
-                      ? t("chat.view.slashAndDollarTitle")
-                      : t("chat.view.slashTitle")
+                !supportsSlashCommands
+                  ? !isNativeControl
+                    ? t("chat.view.slashRequiresNative")
+                    : t("chat.view.noSlashReported")
+                  : allowDollarSkill && isNativeControl
+                    ? t("chat.view.slashAndDollarTitle")
+                    : t("chat.view.slashTitle")
               }
               side="top"
             >
@@ -2674,14 +3089,7 @@ export function SessionChatView({
               <button
                 type="button"
                 data-testid="composer-submit-button"
-                disabled={
-                  sending ||
-                  processingImages ||
-                  !hasSendableContent ||
-                  queueActionsDisabled ||
-                  composerDisabled ||
-                  pendingInteractions.length > 0
-                }
+                disabled={!composerCanSubmit}
                 onClick={() => void sendPrompt(input)}
                 aria-label={composerQueue.submitLabel}
                 className={`h-11 shrink-0 inline-flex items-center justify-center gap-1 rounded-xl font-medium transition ${

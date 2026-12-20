@@ -104,4 +104,34 @@ describe("SlashCommandPopover", () => {
       cmd: COMMANDS[0],
     });
   });
+
+  it("renders dedicated Hydra Controls group alongside Commands and Skills with semantic tokens", () => {
+    const mixed: SlashCommand[] = [
+      { name: "rename", description: "Rename this session", input_hint: "<title>", kind: "control" },
+      { name: "pin", description: "Pin or unpin this session", kind: "control" },
+      ...COMMANDS,
+    ];
+    const html = renderToStaticMarkup(
+      React.createElement(SlashCommandPopover, {
+        commands: mixed,
+        trigger: "/",
+        query: "",
+        onSelect: () => {},
+        onClose: () => {},
+      })
+    );
+    expect(html).toContain('data-testid="slash-group-controls"');
+    expect(html).toContain("Hydra Controls");
+    expect(html).toContain('data-testid="slash-control-rename"');
+    expect(html).toContain("/rename");
+    expect(html).toContain("&lt;title&gt;");
+    expect(html).toContain('data-testid="slash-control-pin"');
+    expect(html).toContain("Commands");
+    expect(html).toContain("Skills");
+    // Controls group renders before CLI Commands section header
+    expect(html.indexOf('data-testid="slash-group-controls"')).toBeLessThan(
+      html.indexOf(">Commands<")
+    );
+    expect(html).not.toMatch(/\b(?:bg|text|border)-(?:slate|gray|zinc|neutral|stone)-\d{2,3}\b/);
+  });
 });
