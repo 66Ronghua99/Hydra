@@ -10,6 +10,7 @@ interface WorkroomDBRow {
   title: string;
   status: string;
   pause_reason: string;
+  completion_summary: string;
   autonomous_turns_since_owner: number;
   needs_owner_attention: number;
   archived_at: number;
@@ -19,7 +20,7 @@ interface WorkroomDBRow {
 function queryWorkroomRow(qaEnv: QAEnvHandle, title: string): WorkroomDBRow {
   const dbPath = path.join(qaEnv.agentConfigDir, "coworkers.db");
   const safeTitle = title.replace(/'/g, "''");
-  const sql = `SELECT id, title, status, pause_reason, autonomous_turns_since_owner, needs_owner_attention, archived_at, workspaces_json FROM workrooms WHERE title = '${safeTitle}' ORDER BY created_at DESC LIMIT 1;`;
+  const sql = `SELECT id, title, status, pause_reason, completion_summary, autonomous_turns_since_owner, needs_owner_attention, archived_at, workspaces_json FROM workrooms WHERE title = '${safeTitle}' ORDER BY created_at DESC LIMIT 1;`;
   const res = spawnSync("sqlite3", ["-json", dbPath, sql], { encoding: "utf8" });
   if (res.error) {
     throw new Error(`sqlite3 spawn failed: ${res.error.message}`);
@@ -363,5 +364,97 @@ test.describe("Issue #74: Workroom Acknowledge Attention & Unarchive Restore", (
 
     const rowAfterFailedUnarchive = queryWorkroomRow(qaEnv, roomTitle);
     expect(rowAfterFailedUnarchive.status).toBe("archived");
+  });
+
+  test("Completed room reactivated by Owner message clears stale completion_summary before subsequent Needs Boss Attention banner", async ({
+    page,
+    qaEnv,
+  }) => {
+    test.setTimeout(120_000);
+
+    await loginAndUnlock(page, qaEnv);
+    await setMachineMode(page, "control");
+    await openCoworkersView(page);
+
+    await recruitCoworker(page, {
+      id: "stale-lead",
+      name: "Stale Lead",
+      title: "Room Lead",
+    });
+
+    const roomTitle = "Stale Completion Summary Regression Room";
+    await page.getByTestId("coworkers-tab-workrooms").click();
+    await page.getByTestId("btn-new-workroom").click();
+    const roomModal = page.getByRole("dialog", { name: "New Workroom" });
+    await expect(roomModal).toBeVisible();
+
+    await roomModal.getByLabel("Workroom Title").fill(roomTitle);
+    await roomModal
+      .getByLabel(/Goal/i)
+      .fill("Verify reactivated completed workroom never leaks stale completion_summary into Needs Boss Attention banner.");
+    await roomModal
+      .getByTestId("workroom-member-option-stale-lead")
+      .getByRole("button")
+      .first()
+      .click();
+    await roomModal.getByRole("button", { name: "Create Workroom" }).click();
+    await expect(roomModal).toBeHidden();
+    await expect(page.getByLabel("Workroom message input")).toBeVisible();
+
+    const rightRail = page.getByTestId("workrooms-right-rail");
+    await expect(rightRail.getByTestId("rail-member-stale-lead")).toBeVisible();
+
+    // 1. Complete Round 1 with a distinctive summary and verify the green completion banner renders it.
+    const staleSummary = "ROUND_ONE_STALE_COMPLETION_SUMMARY_99";
+    await sendFeedMessage(
+      page,
+      `Finish round 1 [cw-complete:${staleSummary}] [cw-idle]`,
+    );
+
+    const actionBanner = page.getByTestId("workroom-action-banner");
+    await expect(actionBanner).toBeVisible({ timeout: 25_000 });
+    await expect(actionBanner).toContainText("Workroom Completed");
+    await expect(actionBanner).toContainText(staleSummary);
+    await expect(rightRail.getByTestId("rail-member-stale-lead")).toContainText("idle", {
+      timeout: 20_000,
+    });
+
+    const rowCompleted = queryWorkroomRow(qaEnv, roomTitle);
+    expect(rowCompleted.status).toBe("completed");
+    expect(rowCompleted.completion_summary).toBe(staleSummary);
+
+    // 2. Owner posts a follow-up message to reactivate the room, and the coworker sends a new @owner message
+    //    that raises the orange Needs Boss Attention banner with Acknowledge.
+    await sendFeedMessage(
+      page,
+      "Start round 2 [cw-send:@owner:ROUND_TWO_ATTENTION_PING] [cw-idle]",
+    );
+
+    const roundTwoMsg = page
+      .locator('article[data-testid^="workroom-message-"]')
+      .filter({ hasText: "Stale Lead" })
+      .filter({ hasText: "ROUND_TWO_ATTENTION_PING" });
+    await expect(roundTwoMsg.first()).toBeVisible({ timeout: 25_000 });
+    await expect(rightRail.getByTestId("rail-member-stale-lead")).toContainText("idle", {
+      timeout: 20_000,
+    });
+
+    // 3. Assert the Needs Boss Attention banner shows Acknowledge, NEVER shows the old completion_summary,
+    //    and renders the waiting-for-instruction copy instead; DB completion_summary is empty.
+    await expect(actionBanner).toBeVisible();
+    await expect(actionBanner).toContainText("Needs Boss Attention");
+    await expect(actionBanner).toContainText("The team is waiting for your decision or next instruction.");
+    await expect(actionBanner).not.toContainText(staleSummary);
+    await expect(page.getByTestId("workroom-acknowledge-btn")).toBeVisible();
+    await expect(page.getByTestId("workroom-continue-btn")).toBeHidden();
+
+    const rowReactivated = queryWorkroomRow(qaEnv, roomTitle);
+    expect(rowReactivated.status).toBe("active");
+    expect(rowReactivated.needs_owner_attention).toBe(1);
+    expect(rowReactivated.completion_summary).toBe("");
+
+    // 4. Clicking Acknowledge dismisses the banner cleanly.
+    await page.getByTestId("workroom-acknowledge-btn").click();
+    await expect(actionBanner).toBeHidden();
   });
 });

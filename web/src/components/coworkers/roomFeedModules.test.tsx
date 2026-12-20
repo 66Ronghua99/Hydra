@@ -192,6 +192,96 @@ describe("RoomFeed stateless presentational subcomponents", () => {
     expect(html).toContain("Action failed");
   });
 
+  it("renders completion_summary strictly when status === completed and never leaks stale summaries into active or paused banners", () => {
+    const staleSummary = "STALE_PREVIOUS_ROUND_COMPLETION_SUMMARY";
+
+    const completedHtml = renderToStaticMarkup(
+      <RoomFeedBanners
+        workroom={makeRoom({
+          status: "completed",
+          needs_owner_attention: true,
+          completion_summary: staleSummary,
+        })}
+        showActionBanner={true}
+        isArchived={false}
+        writesDisabled={false}
+        bannerBusy={null}
+        bannerError=""
+        t={tEn}
+        onBannerAction={vi.fn()}
+        onDismissBannerError={vi.fn()}
+      />
+    );
+    expect(completedHtml).toContain(staleSummary);
+
+    // Active Needs Boss Attention banner must ignore any stale completion_summary and render defaultDesc.
+    const activeHtml = renderToStaticMarkup(
+      <RoomFeedBanners
+        workroom={makeRoom({
+          status: "active",
+          needs_owner_attention: true,
+          completion_summary: staleSummary,
+        })}
+        showActionBanner={true}
+        isArchived={false}
+        writesDisabled={false}
+        bannerBusy={null}
+        bannerError=""
+        t={tEn}
+        onBannerAction={vi.fn()}
+        onDismissBannerError={vi.fn()}
+      />
+    );
+    expect(activeHtml).toContain(tEn("feed.banner.needsBossTitle"));
+    expect(activeHtml).not.toContain(staleSummary);
+    expect(activeHtml).toContain(tEn("feed.banner.defaultDesc"));
+
+    // Paused hard_fuse banner must render hardFuseDesc, never stale completion_summary.
+    const hardFuseHtml = renderToStaticMarkup(
+      <RoomFeedBanners
+        workroom={makeRoom({
+          status: "paused",
+          pause_reason: "hard_fuse",
+          autonomous_turns_since_owner: 12,
+          needs_owner_attention: true,
+          completion_summary: staleSummary,
+        })}
+        showActionBanner={true}
+        isArchived={false}
+        writesDisabled={false}
+        bannerBusy={null}
+        bannerError=""
+        t={tEn}
+        onBannerAction={vi.fn()}
+        onDismissBannerError={vi.fn()}
+      />
+    );
+    expect(hardFuseHtml).not.toContain(staleSummary);
+    expect(hardFuseHtml).toContain(tEn("feed.banner.hardFuseDesc"));
+
+    // Paused owner_paused banner must render defaultDesc, never stale completion_summary.
+    const ownerPausedHtml = renderToStaticMarkup(
+      <RoomFeedBanners
+        workroom={makeRoom({
+          status: "paused",
+          pause_reason: "owner_paused",
+          needs_owner_attention: false,
+          completion_summary: staleSummary,
+        })}
+        showActionBanner={true}
+        isArchived={false}
+        writesDisabled={false}
+        bannerBusy={null}
+        bannerError=""
+        t={tEn}
+        onBannerAction={vi.fn()}
+        onDismissBannerError={vi.fn()}
+      />
+    );
+    expect(ownerPausedHtml).not.toContain(staleSummary);
+    expect(ownerPausedHtml).toContain(tEn("feed.banner.defaultDesc"));
+  });
+
   it("renders RoomFeedMessageCard for both context_refresh and highlighted @owner messages", () => {
     const room = makeRoom();
     const refreshHtml = renderToStaticMarkup(

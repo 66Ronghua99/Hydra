@@ -1481,12 +1481,13 @@ describe("WorkroomRightRail", () => {
     expect(mergedCompleted.needs_owner_attention).toBe(true);
     expect(mergedCompleted.message_count).toBe(17);
 
-    // Conversely, when Owner posts a new follow-up resuming a completed room (incoming is newer),
-    // the fresh HTTP snapshot properly transitions status back to "active".
+    // Conversely, when Owner posts a new follow-up resuming a completed room (incoming is newer)
+    // and Go `omitempty` omits cleared completion_summary/pause_reason on the wire,
+    // the fresh HTTP snapshot transitions status back to "active" and clears completion_summary to "".
     const resumedHttpRoom = makeWorkroom({
       status: "active",
-      pause_reason: "",
-      completion_summary: "All PRs verified and completed.",
+      pause_reason: undefined,
+      completion_summary: undefined,
       autonomous_turns_since_owner: 0,
       needs_owner_attention: false,
       message_count: 18,
@@ -1497,6 +1498,8 @@ describe("WorkroomRightRail", () => {
     });
     const mergedResumed = mergePostMessageWorkroomSnapshot(liveCompletedRoom, resumedHttpRoom);
     expect(mergedResumed.status).toBe("active");
+    expect(mergedResumed.pause_reason).toBe("");
+    expect(mergedResumed.completion_summary).toBe("");
     expect(mergedResumed.autonomous_turns_since_owner).toBe(0);
     expect(mergedResumed.needs_owner_attention).toBe(false);
     expect(mergedResumed.message_count).toBe(18);

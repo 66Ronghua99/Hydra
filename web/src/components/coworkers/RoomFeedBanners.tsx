@@ -88,7 +88,7 @@ export function RoomFeedBanners({
                           ? t("feed.banner.readOnlyTitle")
                           : t("feed.banner.needsBossTitle")}
                 </div>
-                {workroom.completion_summary ? (
+                {workroom.status === "completed" && workroom.completion_summary ? (
                   <p className="text-[11px] text-fg-secondary mt-0.5 leading-relaxed break-words max-h-24 sm:max-h-32 overflow-y-auto">
                     {workroom.completion_summary}
                   </p>
