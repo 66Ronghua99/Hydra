@@ -1,0 +1,589 @@
+import React from "react";
+import { ArrowUp, AtSign, History, ImagePlus, Loader2, RotateCcw, Slash } from "lucide-react";
+import type {
+  FileTreeEntry,
+  HydraClient,
+  LiveActivity,
+  PendingInteraction,
+  SessionConfigState,
+  SessionSummary,
+  SlashCommand,
+  TurnOutcome,
+} from "@hydra/protocol";
+import { ComposerAttachmentBar } from "../ComposerAttachmentBar.js";
+import { ComposerControlStrip, type ConfigUpdatePatch } from "../ComposerControlStrip.js";
+import {
+  FileMentionPopover,
+  type FileMentionPopoverHandle,
+} from "../FileMentionPopover.js";
+import { InteractionCard, type InteractionAnswerPayload } from "../InteractionCard.js";
+import { QueuedPromptsDock } from "../QueuedPromptsDock.js";
+import { SessionAlertBanners } from "../SessionAlertBanners.js";
+import {
+  SlashCommandPopover,
+  type SlashCommandPopoverHandle,
+  type SlashSelectMode,
+} from "../SlashCommandPopover.js";
+import { Tooltip } from "../Tooltip.js";
+import { useTranslation } from "../../i18n/index.js";
+import type { useChatComposerKeyboard } from "../../utils/composerKeyboard.js";
+import type { ActiveFileMention } from "../../utils/fileMention.js";
+import {
+  ALLOWED_IMAGE_MIMES,
+  MAX_PROMPT_FILES,
+  MAX_PROMPT_IMAGES,
+  type ComposerFileDraft,
+  type ComposerImageDraft,
+} from "../../utils/imageAttachment.js";
+import type {
+  PromptQueueState,
+  getComposerQueuePresentation,
+} from "../../utils/promptQueue.js";
+import type { ActiveSlashTrigger } from "../../utils/slashCommand.js";
+import type { computeStallState } from "../../utils/stallDetection.js";
+
+export interface SessionChatComposerDockProps {
+  client: HydraClient;
+  machineId: string;
+  projectPath: string;
+  controlMode: SessionSummary["control_mode"];
+  paneId?: string;
+  isNativeControl: boolean;
+  isActiveTurn: boolean;
+  effectiveStatus: string;
+  liveConfig: SessionConfigState;
+  liveActivity: LiveActivity | null;
+  lastOutcome: TurnOutcome | null;
+  streamTruncated: boolean;
+  streamDegraded: boolean;
+  streamDegradedReason?: string;
+  showTerminalError: boolean;
+  effectiveErrorMsg: string;
+  effectiveErrorAt?: number;
+  dismissBusy: boolean;
+  stallState: ReturnType<typeof computeStallState>;
+  abortBusy: boolean;
+  pendingInteractions: PendingInteraction[];
+  submittingInteractionId: string | null;
+  promptQueue: PromptQueueState;
+  queueBusyIds: Set<string>;
+  queueActionsDisabled: boolean;
+  queueDisabledReason?: string;
+  configBusy: boolean;
+  takeoverBusy: boolean;
+  sending: boolean;
+  rewindBusy: boolean;
+  err: string;
+  ctrlNotice?: string;
+  pendingRewind: { beforeSeq: number; prompt: string } | null;
+  undoRestoreCheckpointId: string | null;
+  input: string;
+  attachedImages: ComposerImageDraft[];
+  attachedFiles: ComposerFileDraft[];
+  attachedFilePathSet: Set<string>;
+  processingImages: boolean;
+  dragActive: boolean;
+  activeMention: ActiveFileMention | null;
+  activeSlash: ActiveSlashTrigger | null;
+  slashCommands: SlashCommand[];
+  supportsImages: boolean;
+  supportsFileContext: boolean;
+  supportsSlashCommands: boolean;
+  allowDollarSkill: boolean;
+  attachmentsDisabled: boolean;
+  composerDisabled: boolean;
+  composerCanSubmit: boolean;
+  composerPlaceholder?: string;
+  composerQueue: ReturnType<typeof getComposerQueuePresentation>;
+  composerKeyboard: ReturnType<typeof useChatComposerKeyboard>;
+  imageInputRef: React.RefObject<HTMLInputElement | null>;
+  textareaRef: React.RefObject<HTMLTextAreaElement | null>;
+  mentionPopoverRef: React.RefObject<FileMentionPopoverHandle | null>;
+  slashPopoverRef: React.RefObject<SlashCommandPopoverHandle | null>;
+  onDragActiveChange: (active: boolean) => void;
+  onAddImageFiles: (files: FileList | File[]) => void;
+  onError: (msg: string) => void;
+  onClearError: () => void;
+  onDismissCtrlNotice?: () => void;
+  onCancelPendingRewind: () => void;
+  onUndoWorkspaceRestore: () => void;
+  onDismissUndoRestore: () => void;
+  onRecoverContinue: () => void;
+  onDismissError: () => void;
+  onAbort: () => void;
+  onRespondInteraction: (answer: InteractionAnswerPayload) => void;
+  onInsertQueuedPrompt: (queueId: string) => void;
+  onCancelQueuedPrompt: (queueId: string) => void;
+  onUpdateConfig: (patch: ConfigUpdatePatch) => void;
+  onTakeoverNative: () => void;
+  onRemoveImage: (id: string) => void;
+  onRemoveFile: (id: string) => void;
+  onSelectSlash: (cmd: SlashCommand, mode?: SlashSelectMode) => void;
+  onCloseSlash: () => void;
+  onSelectMention: (entry: FileTreeEntry) => void;
+  onCloseMention: () => void;
+  onTriggerSlashMenu: () => void;
+  onTriggerAtMention: () => void;
+  onInputChange: (value: string, selectionStart: number | null) => void;
+  onSyncTriggers: (value: string, selectionStart: number | null) => void;
+  onSubmit: () => void;
+}
+
+export function SessionChatComposerDock({
+  client,
+  machineId,
+  projectPath,
+  controlMode,
+  paneId,
+  isNativeControl,
+  isActiveTurn,
+  effectiveStatus,
+  liveConfig,
+  liveActivity,
+  lastOutcome,
+  streamTruncated,
+  streamDegraded,
+  streamDegradedReason,
+  showTerminalError,
+  effectiveErrorMsg,
+  effectiveErrorAt,
+  dismissBusy,
+  stallState,
+  abortBusy,
+  pendingInteractions,
+  submittingInteractionId,
+  promptQueue,
+  queueBusyIds,
+  queueActionsDisabled,
+  queueDisabledReason,
+  configBusy,
+  takeoverBusy,
+  sending,
+  rewindBusy,
+  err,
+  ctrlNotice,
+  pendingRewind,
+  undoRestoreCheckpointId,
+  input,
+  attachedImages,
+  attachedFiles,
+  attachedFilePathSet,
+  processingImages,
+  dragActive,
+  activeMention,
+  activeSlash,
+  slashCommands,
+  supportsImages,
+  supportsFileContext,
+  supportsSlashCommands,
+  allowDollarSkill,
+  attachmentsDisabled,
+  composerDisabled,
+  composerCanSubmit,
+  composerPlaceholder,
+  composerQueue,
+  composerKeyboard,
+  imageInputRef,
+  textareaRef,
+  mentionPopoverRef,
+  slashPopoverRef,
+  onDragActiveChange,
+  onAddImageFiles,
+  onError,
+  onClearError,
+  onDismissCtrlNotice,
+  onCancelPendingRewind,
+  onUndoWorkspaceRestore,
+  onDismissUndoRestore,
+  onRecoverContinue,
+  onDismissError,
+  onAbort,
+  onRespondInteraction,
+  onInsertQueuedPrompt,
+  onCancelQueuedPrompt,
+  onUpdateConfig,
+  onTakeoverNative,
+  onRemoveImage,
+  onRemoveFile,
+  onSelectSlash,
+  onCloseSlash,
+  onSelectMention,
+  onCloseMention,
+  onTriggerSlashMenu,
+  onTriggerAtMention,
+  onInputChange,
+  onSyncTriggers,
+  onSubmit,
+}: SessionChatComposerDockProps) {
+  const { t } = useTranslation();
+
+  return (
+    <div
+      className={`shrink-0 border-t border-line-subtle bg-surface-subtle/95 backdrop-blur px-3 pt-2 safe-pb transition ${
+        dragActive ? "ring-2 ring-inset ring-accent bg-accent-subtle" : ""
+      }`}
+      onDragOver={(e) => {
+        if (
+          sending ||
+          attachmentsDisabled ||
+          !supportsImages ||
+          !Array.from(e.dataTransfer.types).includes("Files")
+        )
+          return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "copy";
+        if (!dragActive) onDragActiveChange(true);
+      }}
+      onDragLeave={(e) => {
+        if (!dragActive) return;
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          onDragActiveChange(false);
+        }
+      }}
+      onDrop={(e) => {
+        if (
+          sending ||
+          attachmentsDisabled ||
+          !supportsImages ||
+          !Array.from(e.dataTransfer.types).includes("Files")
+        )
+          return;
+        e.preventDefault();
+        onDragActiveChange(false);
+        const dropped = Array.from(e.dataTransfer.files).filter((f) =>
+          f.type.startsWith("image/")
+        );
+        if (dropped.length > 0) {
+          onAddImageFiles(dropped);
+        } else {
+          onError(t("chat.view.errOnlyImagesDrop"));
+        }
+      }}
+    >
+      <div className="max-w-3xl mx-auto space-y-2">
+        {err && (
+          <div
+            role="alert"
+            className="rounded-lg border border-danger-line bg-danger-subtle px-3 py-1.5 text-xs text-danger flex items-center justify-between gap-2"
+          >
+            <span className="font-mono break-all">{err}</span>
+            <button
+              type="button"
+              onClick={onClearError}
+              className="text-[11px] text-danger/80 hover:text-danger shrink-0 transition"
+            >
+              {t("common.dismiss")}
+            </button>
+          </div>
+        )}
+
+        {pendingRewind && (
+          <div className="rounded-lg border border-info-line bg-info-subtle px-3 py-1.5 text-[11.5px] text-info flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 truncate">
+              <RotateCcw className="h-3.5 w-3.5 text-info shrink-0" />
+              <span className="truncate">{t("chat.view.rewoundBanner")}</span>
+            </span>
+            <button
+              type="button"
+              disabled={rewindBusy || sending}
+              onClick={onCancelPendingRewind}
+              className="shrink-0 rounded-md border border-info-line bg-surface hover:bg-hover disabled:opacity-40 px-2 py-0.5 text-[11px] font-medium text-info transition"
+            >
+              {t("common.cancel")}
+            </button>
+          </div>
+        )}
+
+        {undoRestoreCheckpointId && (
+          <div className="rounded-lg border border-warning-line bg-warning-subtle px-3 py-1.5 text-[11.5px] text-warning flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 truncate">
+              <History className="h-3.5 w-3.5 text-warning shrink-0" />
+              <span className="truncate">{t("chat.view.workspaceRestoredBanner")}</span>
+            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={rewindBusy}
+                onClick={onUndoWorkspaceRestore}
+                className="rounded-md border border-warning-line bg-surface hover:bg-hover disabled:opacity-40 px-2 py-0.5 text-[11px] font-medium text-warning transition"
+              >
+                {t("chat.view.undoRestore")}
+              </button>
+              <button
+                type="button"
+                onClick={onDismissUndoRestore}
+                className="text-[11px] text-warning/80 hover:text-warning transition"
+              >
+                {t("common.dismiss")}
+              </button>
+            </div>
+          </div>
+        )}
+
+        <SessionAlertBanners
+          showTerminalError={showTerminalError}
+          errorMessage={effectiveErrorMsg}
+          errorAt={effectiveErrorAt}
+          lastOutcome={lastOutcome}
+          status={effectiveStatus}
+          streamTruncated={streamTruncated}
+          streamDegraded={streamDegraded}
+          streamDegradedReason={streamDegradedReason}
+          onContinue={onRecoverContinue}
+          onDismissError={onDismissError}
+          dismissBusy={dismissBusy}
+          hasPendingInteractions={pendingInteractions.length > 0}
+          liveActivity={liveActivity}
+          stallState={stallState}
+          abortBusy={abortBusy}
+          onAbort={onAbort}
+        />
+
+        {/* Structured approval / ask_user_question card (always visible without scrolling) */}
+        {pendingInteractions.length > 0 && (
+          <InteractionCard
+            interactions={pendingInteractions}
+            submittingId={submittingInteractionId}
+            onRespond={onRespondInteraction}
+          />
+        )}
+
+        <QueuedPromptsDock
+          items={promptQueue.items}
+          paused={promptQueue.paused}
+          pauseReason={promptQueue.pauseReason}
+          isActiveTurn={isActiveTurn}
+          busyIds={queueBusyIds}
+          disabled={queueActionsDisabled}
+          disabledReason={queueDisabledReason}
+          onInsert={onInsertQueuedPrompt}
+          onCancel={onCancelQueuedPrompt}
+        />
+
+        {ctrlNotice && (
+          <div
+            role="status"
+            data-testid="session-control-notice"
+            className="rounded-lg border border-accent-line bg-accent-subtle px-3 py-1.5 text-xs text-accent-text flex items-center justify-between gap-2"
+          >
+            <span className="truncate">{ctrlNotice}</span>
+            <button
+              type="button"
+              onClick={onDismissCtrlNotice}
+              className="text-[11px] opacity-80 hover:opacity-100 shrink-0"
+            >
+              {t("common.dismiss")}
+            </button>
+          </div>
+        )}
+
+        {/* Direct Permission / Model / Effort / Mode strip (Desktop & Mobile unified) */}
+        <ComposerControlStrip
+          controlMode={controlMode}
+          paneId={paneId}
+          config={liveConfig}
+          busy={configBusy || sending}
+          takeoverBusy={takeoverBusy}
+          onUpdateConfig={onUpdateConfig}
+          onTakeoverNative={onTakeoverNative}
+        />
+
+        <ComposerAttachmentBar
+          images={attachedImages}
+          files={attachedFiles}
+          disabled={sending}
+          onRemoveImage={onRemoveImage}
+          onRemoveFile={onRemoveFile}
+        />
+
+        <input
+          ref={imageInputRef}
+          type="file"
+          accept={ALLOWED_IMAGE_MIMES.join(",")}
+          multiple
+          className="hidden"
+          onChange={(e) => {
+            if (e.target.files && e.target.files.length > 0) {
+              onAddImageFiles(e.target.files);
+            }
+            e.target.value = "";
+          }}
+        />
+
+        <div className="relative flex items-end gap-1.5">
+          {activeSlash && supportsSlashCommands && (
+            <SlashCommandPopover
+              ref={slashPopoverRef}
+              commands={slashCommands}
+              trigger={activeSlash.trigger}
+              query={activeSlash.query}
+              onSelect={onSelectSlash}
+              onClose={onCloseSlash}
+            />
+          )}
+          {!activeSlash && activeMention && supportsFileContext && !attachmentsDisabled && (
+            <FileMentionPopover
+              ref={mentionPopoverRef}
+              client={client}
+              machineId={machineId}
+              projectPath={projectPath}
+              query={activeMention.query}
+              attachedPaths={attachedFilePathSet}
+              onSelect={onSelectMention}
+              onClose={onCloseMention}
+            />
+          )}
+          <Tooltip
+            content={
+              !supportsSlashCommands
+                ? !isNativeControl
+                  ? t("chat.view.slashRequiresNative")
+                  : t("chat.view.noSlashReported")
+                : allowDollarSkill && isNativeControl
+                  ? t("chat.view.slashAndDollarTitle")
+                  : t("chat.view.slashTitle")
+            }
+            side="top"
+          >
+            <button
+              type="button"
+              disabled={
+                !supportsSlashCommands ||
+                Boolean(composerDisabled) ||
+                sending ||
+                pendingInteractions.length > 0
+              }
+              onClick={onTriggerSlashMenu}
+              aria-label={t("chat.view.slashAria")}
+              className="h-11 w-8 sm:w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface hover:bg-hover text-fg-muted hover:text-fg disabled:opacity-40 transition"
+            >
+              <Slash className="h-4 w-4" />
+            </button>
+          </Tooltip>
+          <Tooltip
+            content={
+              !isNativeControl
+                ? t("chat.view.imageRequiresNative")
+                : !supportsImages
+                  ? t("chat.view.imageUnsupported")
+                  : t("chat.view.attachImageCount", {
+                      count: attachedImages.length,
+                      max: MAX_PROMPT_IMAGES,
+                    })
+            }
+            side="top"
+          >
+            <button
+              type="button"
+              disabled={
+                !supportsImages ||
+                attachmentsDisabled ||
+                sending ||
+                processingImages ||
+                pendingInteractions.length > 0 ||
+                attachedImages.length >= MAX_PROMPT_IMAGES
+              }
+              onClick={() => imageInputRef.current?.click()}
+              aria-label={t("chat.view.attachImageAria")}
+              className="h-11 w-8 sm:w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface hover:bg-hover text-fg-muted hover:text-fg disabled:opacity-40 transition"
+            >
+              {processingImages ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <ImagePlus className="h-4 w-4" />
+              )}
+            </button>
+          </Tooltip>
+          <Tooltip
+            content={
+              !supportsFileContext
+                ? t("chat.view.fileRequiresNative")
+                : t("chat.view.mentionFileCount", {
+                    count: attachedFiles.length,
+                    max: MAX_PROMPT_FILES,
+                  })
+            }
+            side="top"
+          >
+            <button
+              type="button"
+              disabled={
+                !supportsFileContext ||
+                attachmentsDisabled ||
+                sending ||
+                pendingInteractions.length > 0 ||
+                attachedFiles.length >= MAX_PROMPT_FILES
+              }
+              onClick={onTriggerAtMention}
+              aria-label={t("chat.view.attachFileAria")}
+              className="h-11 w-8 sm:w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface hover:bg-hover text-fg-muted hover:text-fg disabled:opacity-40 transition"
+            >
+              <AtSign className="h-4 w-4" />
+            </button>
+          </Tooltip>
+          <div
+            className={`flex-1 min-w-0 flex rounded-xl border border-line bg-input overflow-hidden focus-within:border-line-strong ${
+              pendingInteractions.length > 0 || composerDisabled ? "opacity-50" : ""
+            }`}
+          >
+            <textarea
+              ref={textareaRef}
+              rows={1}
+              value={input}
+              disabled={pendingInteractions.length > 0 || composerDisabled}
+              onChange={(e) => onInputChange(e.target.value, e.target.selectionStart)}
+              onClick={(e) =>
+                onSyncTriggers(e.currentTarget.value, e.currentTarget.selectionStart)
+              }
+              onKeyUp={(e) => {
+                if (
+                  e.key === "ArrowLeft" ||
+                  e.key === "ArrowRight" ||
+                  e.key === "Home" ||
+                  e.key === "End"
+                ) {
+                  onSyncTriggers(e.currentTarget.value, e.currentTarget.selectionStart);
+                }
+              }}
+              onPaste={(e) => {
+                if (sending || attachmentsDisabled) return;
+                const items = Array.from(e.clipboardData?.files ?? []).filter((f) =>
+                  f.type.startsWith("image/")
+                );
+                if (items.length > 0) {
+                  e.preventDefault();
+                  onAddImageFiles(items);
+                }
+              }}
+              onCompositionStart={composerKeyboard.onCompositionStart}
+              onCompositionEnd={composerKeyboard.onCompositionEnd}
+              onBlur={composerKeyboard.onBlur}
+              onKeyDown={composerKeyboard.onKeyDown}
+              placeholder={composerPlaceholder ?? composerQueue.placeholder}
+              className="w-full min-w-0 resize-none border-0 bg-transparent px-3.5 py-2.5 text-sm text-fg placeholder:text-fg-faint focus:outline-none leading-snug overflow-y-hidden composer-textarea-scrollbar"
+            />
+          </div>
+          <Tooltip content={queueDisabledReason ?? composerQueue.submitTitle} side="top">
+            <button
+              type="button"
+              data-testid="composer-submit-button"
+              disabled={!composerCanSubmit}
+              onClick={onSubmit}
+              aria-label={composerQueue.submitLabel}
+              className={`h-11 shrink-0 inline-flex items-center justify-center gap-1 rounded-xl font-medium transition ${
+                composerQueue.willQueue
+                  ? "w-11 sm:w-auto sm:px-3 bg-info-solid hover:opacity-90 disabled:bg-hover disabled:text-fg-faint text-accent-fg text-xs"
+                  : "w-11 bg-accent hover:bg-accent-hover disabled:bg-hover disabled:text-fg-faint text-accent-fg"
+              }`}
+            >
+              <ArrowUp className="h-4 w-4 stroke-[2.25] shrink-0" />
+              {composerQueue.willQueue && (
+                <span className="hidden sm:inline">{t("chat.composer.queueLabel")}</span>
+              )}
+            </button>
+          </Tooltip>
+        </div>
+      </div>
+    </div>
+  );
+}

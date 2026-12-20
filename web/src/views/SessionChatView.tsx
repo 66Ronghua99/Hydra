@@ -1,13 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import {
-  ArrowUp,
-  AtSign,
-  History,
-  ImagePlus,
-  Loader2,
-  RotateCcw,
-  Slash,
-} from "lucide-react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActionCancelQueuedPrompt,
   ActionDismissError,
@@ -16,7 +7,6 @@ import {
   EventSessionQueueUpdated,
   type HydraClient,
   type ContentMessage,
-  type FileTreeEntry,
   type ForkSessionResponse,
   type InteractionRequestedEvent,
   type InteractionResolvedEvent,
@@ -40,61 +30,26 @@ import {
   RewindSessionModal,
   type RewindConfirmOptions,
 } from "../components/RewindSessionModal.js";
-import { extractTurnJumpItems } from "../components/TurnJumpRail.js";
 import { SessionChatHeader } from "../components/chat/SessionChatHeader.js";
 import { LocalTmuxDrawer } from "../components/chat/LocalTmuxDrawer.js";
 import { SessionMessageList } from "../components/chat/SessionMessageList.js";
+import { SessionChatComposerDock } from "../components/chat/SessionChatComposerDock.js";
+import { useSessionScrollNavigation } from "../components/chat/useSessionScrollNavigation.js";
 import {
-  ComposerControlStrip,
-  type ConfigUpdatePatch,
-} from "../components/ComposerControlStrip.js";
-import { Tooltip } from "../components/Tooltip.js";
-import {
-  InteractionCard,
-  type InteractionAnswerPayload,
-} from "../components/InteractionCard.js";
-import { ComposerAttachmentBar } from "../components/ComposerAttachmentBar.js";
-import {
-  FileMentionPopover,
-  type FileMentionPopoverHandle,
-} from "../components/FileMentionPopover.js";
-import {
-  SlashCommandPopover,
-  type SlashCommandPopoverHandle,
-  type SlashSelectMode,
-} from "../components/SlashCommandPopover.js";
+  canSubmitComposerDraft,
+  useSessionComposerDraft,
+  type ExternalFileAttachmentRequest,
+} from "../components/chat/useSessionComposerDraft.js";
+import type { ConfigUpdatePatch } from "../components/ComposerControlStrip.js";
+import type { InteractionAnswerPayload } from "../components/InteractionCard.js";
 import {
   executeControlSlashCommandAction,
-  isZeroArgControlCommand,
   mergeControlAndCLISlashCommands,
-  parseControlSlashCommand,
   type ControlCommandExecutionContext,
   type ParsedControlSlashCommand,
 } from "../utils/controlSlashCommands.js";
-import {
-  detectActiveFileMention,
-  removeMentionToken,
-  type ActiveFileMention,
-} from "../utils/fileMention.js";
 import { useChatComposerKeyboard } from "../utils/composerKeyboard.js";
-import {
-  applySlashCommand,
-  detectActiveSlashTrigger,
-  type ActiveSlashTrigger,
-} from "../utils/slashCommand.js";
-import {
-  ALLOWED_IMAGE_MIMES,
-  MAX_PROMPT_FILES,
-  MAX_PROMPT_IMAGES,
-  MAX_TOTAL_IMAGE_BYTES,
-  fileDraftKey,
-  processImageFile,
-  revokeImageDraft,
-  revokeImageDrafts,
-  toProtocolAttachments,
-  type ComposerFileDraft,
-  type ComposerImageDraft,
-} from "../utils/imageAttachment.js";
+import { toProtocolAttachments } from "../utils/imageAttachment.js";
 import { sessionCompositeKey } from "./sorting.js";
 import { computeStallState } from "../utils/stallDetection.js";
 import {
@@ -114,7 +69,6 @@ import {
   reconcileOptimisticUserMessages,
   type OptimisticUserMessage,
 } from "../utils/optimisticMessages.js";
-import { SessionAlertBanners } from "../components/SessionAlertBanners.js";
 import {
   applyDismissError,
   applyInteractionRequestedEvent,
@@ -131,7 +85,6 @@ import {
   selectDisplayTail,
   type LiveProjectionState,
 } from "../lib/conversationProjection.js";
-import { QueuedPromptsDock } from "../components/QueuedPromptsDock.js";
 import { useTranslation } from "../i18n/index.js";
 import {
   EMPTY_PROMPT_QUEUE_STATE,
@@ -153,49 +106,16 @@ import {
   type PromptQueueSyncCursor,
 } from "../utils/promptQueue.js";
 
-const BOTTOM_STICKY_PX = 100;
-export const SMOOTH_SCROLL_LOCK_MS = 1000;
+export {
+  SMOOTH_SCROLL_LOCK_MS,
+  reconcileChatBottomScrollState,
+} from "../components/chat/useSessionScrollNavigation.js";
 
-export function reconcileChatBottomScrollState(params: {
-  scrollHeight: number;
-  scrollTop: number;
-  clientHeight: number;
-  nowMs: number;
-  programmaticBottomScrollUntil: number;
-  stickyPx?: number;
-}): {
-  nearBottom: boolean;
-  nextLockUntil: number;
-  nextIsNearBottom: boolean | null;
-  nextShowJumpLatest: boolean | null;
-} {
-  const stickyPx = params.stickyPx ?? BOTTOM_STICKY_PX;
-  const distanceFromBottom = params.scrollHeight - params.scrollTop - params.clientHeight;
-  const nearBottom = distanceFromBottom <= stickyPx;
-  const bottomScrollLocked = params.nowMs < params.programmaticBottomScrollUntil;
-  if (nearBottom) {
-    return {
-      nearBottom: true,
-      nextLockUntil: 0,
-      nextIsNearBottom: true,
-      nextShowJumpLatest: false,
-    };
-  }
-  if (bottomScrollLocked) {
-    return {
-      nearBottom: false,
-      nextLockUntil: params.programmaticBottomScrollUntil,
-      nextIsNearBottom: null,
-      nextShowJumpLatest: null,
-    };
-  }
-  return {
-    nearBottom: false,
-    nextLockUntil: 0,
-    nextIsNearBottom: false,
-    nextShowJumpLatest: params.scrollHeight > params.clientHeight + stickyPx,
-  };
-}
+export {
+  COMPOSER_TEXTAREA_MAX_HEIGHT,
+  syncComposerTextareaSize,
+  type ExternalFileAttachmentRequest,
+} from "../components/chat/useSessionComposerDraft.js";
 
 export {
   OptimisticUserMessageBubble,
@@ -203,13 +123,6 @@ export {
   type OptimisticUserMessageBubbleProps,
   type LiveStreamTailProps,
 } from "../components/chat/SessionMessageList.js";
-
-export interface ExternalFileAttachmentRequest {
-  id: number;
-  path: string;
-  startLine?: number;
-  endLine?: number;
-}
 
 interface Props {
   client: HydraClient;
@@ -303,25 +216,6 @@ export function computeAutoMarkReadSeq(params: {
   return targetSeq;
 }
 
-export const COMPOSER_TEXTAREA_MAX_HEIGHT = 112;
-
-export function syncComposerTextareaSize(
-  el: Pick<HTMLTextAreaElement, "style" | "scrollHeight">,
-  maxHeight = COMPOSER_TEXTAREA_MAX_HEIGHT
-): { height: number; overflowing: boolean } {
-  el.style.height = "auto";
-  el.style.overflowY = "hidden";
-  const contentHeight = el.scrollHeight;
-  if (contentHeight <= 0) {
-    return { height: 0, overflowing: false };
-  }
-  const overflowing = contentHeight > maxHeight;
-  const height = Math.min(contentHeight, maxHeight);
-  el.style.height = `${height}px`;
-  el.style.overflowY = overflowing ? "auto" : "hidden";
-  return { height, overflowing };
-}
-
 export function SessionChatView({
   client,
   vault,
@@ -367,7 +261,6 @@ export function SessionChatView({
     [optimisticUserMsgs, sessionKey, messages]
   );
   const [loadingMessages, setLoadingMessages] = useState(true);
-  const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
   const [configBusy, setConfigBusy] = useState(false);
@@ -396,28 +289,8 @@ export function SessionChatView({
     null
   );
   const [undoRestoreCheckpointId, setUndoRestoreCheckpointId] = useState<string | null>(null);
-  const [activeTurnSeq, setActiveTurnSeq] = useState<number | null>(null);
-  const [highlightedTurnSeq, setHighlightedTurnSeq] = useState<number | null>(null);
-  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const userMsgRefs = useRef<Map<number, HTMLDivElement>>(new Map());
-
-  // Multimodal image & project file attachments + @ mention state.
-  const [attachedImages, setAttachedImages] = useState<ComposerImageDraft[]>([]);
-  const [attachedFiles, setAttachedFiles] = useState<ComposerFileDraft[]>([]);
-  const [processingImages, setProcessingImages] = useState(false);
-  const [dragActive, setDragActive] = useState(false);
-  const [activeMention, setActiveMention] = useState<ActiveFileMention | null>(null);
-  const attachedImagesRef = useRef<ComposerImageDraft[]>([]);
-  attachedImagesRef.current = attachedImages;
-  const attachedFilesRef = useRef<ComposerFileDraft[]>([]);
-  attachedFilesRef.current = attachedFiles;
   const activeSessionKeyRef = useRef<string>(sessionKey);
   activeSessionKeyRef.current = sessionKey;
-  const attachmentGenRef = useRef<number>(0);
-  const processingImagesCountRef = useRef<number>(0);
-  const imageInputRef = useRef<HTMLInputElement | null>(null);
-  const mentionPopoverRef = useRef<FileMentionPopoverHandle | null>(null);
-  const lastConsumedExtFileIdRef = useRef<number>(0);
 
   // Live native interactive state (warm re-attach + real-time WSS events, revision-gated).
   const [liveConfig, setLiveConfig] = useState<SessionConfigState>(() =>
@@ -496,21 +369,102 @@ export function SessionChatView({
     [messages, projection]
   );
   const [availableCommands, setAvailableCommands] = useState<SlashCommand[]>([]);
-  const [activeSlash, setActiveSlash] = useState<ActiveSlashTrigger | null>(null);
-  const slashPopoverRef = useRef<SlashCommandPopoverHandle | null>(null);
 
   // Local terminal tmux compatibility (user's own personal tmux panes only).
   const hasLocalTmux = session.control_mode === "local_tmux" && Boolean(session.pane_id);
   const [showTmux, setShowTmux] = useState(false);
 
-  // Smart scroll tracking: instant jump on initial load, smooth follow only when near bottom.
-  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
-  const initialScrolledKeyRef = useRef<string>("");
-  const isNearBottomRef = useRef<boolean>(true);
-  const programmaticBottomScrollUntilRef = useRef<number>(0);
-  const pendingOwnSendScrollRef = useRef<boolean>(false);
-  const [showJumpLatest, setShowJumpLatest] = useState(false);
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const isNativeControl = session.control_mode === "native";
+  const externalSourceLabel =
+    session.external_source === "orca" ? "Orca" : session.external_source || "";
+  const supportsImages =
+    isNativeControl &&
+    (liveConfig.prompt_capabilities ? liveConfig.prompt_capabilities.image : true);
+  const supportsFileContext = isNativeControl && Boolean(session.project_path);
+  const mergedSlashCommands = useMemo(
+    () =>
+      onCustomSendPrompt
+        ? availableCommands
+        : mergeControlAndCLISlashCommands(availableCommands, locale),
+    [availableCommands, locale, onCustomSendPrompt]
+  );
+  const supportsSlashCommands = onCustomSendPrompt
+    ? isNativeControl && availableCommands.length > 0
+    : mergedSlashCommands.length > 0;
+  const allowDollarSkill = session.agent_type === "codex";
+
+  const controlCommandCtxRef = useRef<ControlCommandExecutionContext<ContentMessage> | null>(null);
+
+  const executeControlSlashCommand = useCallback(async (parsed: ParsedControlSlashCommand) => {
+    const ctx = controlCommandCtxRef.current;
+    if (!ctx) return { clearInput: false };
+    return executeControlSlashCommandAction(parsed, ctx);
+  }, []);
+
+  const {
+    scrollContainerRef,
+    userMsgRefs,
+    turnJumpItems,
+    activeTurnSeq,
+    highlightedTurnSeq,
+    showJumpLatest,
+    scrollToBottom,
+    handleScroll,
+    handleUserScrollInterrupt,
+    jumpToTurn,
+    jumpToTop,
+    markOwnSendScroll,
+  } = useSessionScrollNavigation({
+    sessionKey,
+    locale,
+    messageState,
+    messages,
+    visibleOptimisticUserMsgs,
+    displayTail,
+  });
+
+  const {
+    input,
+    setInput,
+    attachedImages,
+    attachedFiles,
+    attachedImagesRef,
+    attachedFilesRef,
+    attachedFilePathSet,
+    processingImages,
+    dragActive,
+    setDragActive,
+    activeMention,
+    setActiveMention,
+    activeSlash,
+    setActiveSlash,
+    imageInputRef,
+    textareaRef,
+    mentionPopoverRef,
+    slashPopoverRef,
+    addImageFiles,
+    removeAttachedImage,
+    removeAttachedFile,
+    handleSelectMention,
+    handleSelectSlash,
+    isControlCommandInput,
+    tryExecuteControlSlashCommand,
+    syncComposerTriggers,
+    triggerSlashMenu,
+    triggerAtMention,
+    clearSentDraft,
+  } = useSessionComposerDraft({
+    sessionKey,
+    isNativeControl,
+    supportsImages,
+    supportsFileContext,
+    supportsSlashCommands,
+    allowDollarSkill,
+    pendingExternalFile,
+    onConsumeExternalFile,
+    onExecuteControlSlashCommand: onCustomSendPrompt ? undefined : executeControlSlashCommand,
+    onError: setErr,
+  });
 
   const lastMarkedRef = useRef<string>("");
   const markInFlightRef = useRef<string>("");
@@ -529,134 +483,6 @@ export function SessionChatView({
     } else {
       setFileModal(link);
     }
-  }, []);
-
-  const scrollToBottom = useCallback(
-    (behavior: ScrollBehavior = "instant", userTriggered = false) => {
-      const el = scrollContainerRef.current;
-      if (!el) return;
-      if (behavior === "instant") {
-        programmaticBottomScrollUntilRef.current = 0;
-        el.scrollTop = el.scrollHeight;
-        isNearBottomRef.current = true;
-        setShowJumpLatest(false);
-        return;
-      }
-      programmaticBottomScrollUntilRef.current = Date.now() + SMOOTH_SCROLL_LOCK_MS;
-      if (userTriggered || isNearBottomRef.current) {
-        isNearBottomRef.current = true;
-        setShowJumpLatest(false);
-      }
-      el.scrollTo({ top: el.scrollHeight, behavior });
-    },
-    []
-  );
-
-  const handleUserScrollInterrupt = useCallback(
-    (e?: React.WheelEvent<HTMLDivElement> | React.TouchEvent<HTMLDivElement>) => {
-      if (e && "deltaX" in e && Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
-        return;
-      }
-      programmaticBottomScrollUntilRef.current = 0;
-      pendingOwnSendScrollRef.current = false;
-      const el = scrollContainerRef.current;
-      if (!el) return;
-      const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-      if (distanceFromBottom > BOTTOM_STICKY_PX) {
-        isNearBottomRef.current = false;
-        setShowJumpLatest(true);
-      }
-    },
-    []
-  );
-
-  const turnJumpItems = useMemo(
-    () => extractTurnJumpItems(messages, locale),
-    [messages, locale]
-  );
-
-  const updateActiveTurnFromScroll = useCallback(() => {
-    const container = scrollContainerRef.current;
-    if (!container || turnJumpItems.length === 0) {
-      setActiveTurnSeq(null);
-      return;
-    }
-    const distanceFromBottom =
-      container.scrollHeight - container.scrollTop - container.clientHeight;
-    if (distanceFromBottom <= 24) {
-      const lastSeq = turnJumpItems[turnJumpItems.length - 1].seq;
-      setActiveTurnSeq((prev) => (prev === lastSeq ? prev : lastSeq));
-      return;
-    }
-    const containerRect = container.getBoundingClientRect();
-    const thresholdY = containerRect.top + 80;
-    let activeSeq = turnJumpItems[0].seq;
-    for (const turn of turnJumpItems) {
-      const el = userMsgRefs.current.get(turn.seq);
-      if (!el) continue;
-      const rect = el.getBoundingClientRect();
-      if (rect.top <= thresholdY) {
-        activeSeq = turn.seq;
-      } else {
-        break;
-      }
-    }
-    setActiveTurnSeq((prev) => (prev === activeSeq ? prev : activeSeq));
-  }, [turnJumpItems]);
-
-  const handleScroll = useCallback(() => {
-    const el = scrollContainerRef.current;
-    if (!el) return;
-    const next = reconcileChatBottomScrollState({
-      scrollHeight: el.scrollHeight,
-      scrollTop: el.scrollTop,
-      clientHeight: el.clientHeight,
-      nowMs: Date.now(),
-      programmaticBottomScrollUntil: programmaticBottomScrollUntilRef.current,
-    });
-    programmaticBottomScrollUntilRef.current = next.nextLockUntil;
-    if (next.nextIsNearBottom !== null) {
-      isNearBottomRef.current = next.nextIsNearBottom;
-    }
-    if (next.nextShowJumpLatest !== null) {
-      setShowJumpLatest(next.nextShowJumpLatest);
-    }
-    updateActiveTurnFromScroll();
-  }, [updateActiveTurnFromScroll]);
-
-  useEffect(() => {
-    updateActiveTurnFromScroll();
-  }, [updateActiveTurnFromScroll]);
-
-  const jumpToTurn = useCallback((seq: number) => {
-    const container = scrollContainerRef.current;
-    const el = userMsgRefs.current.get(seq);
-    if (!container || !el) return;
-    const containerRect = container.getBoundingClientRect();
-    const elRect = el.getBoundingClientRect();
-    const targetTop = Math.max(0, container.scrollTop + (elRect.top - containerRect.top) - 16);
-    programmaticBottomScrollUntilRef.current = 0;
-    pendingOwnSendScrollRef.current = false;
-    isNearBottomRef.current = false;
-    container.scrollTo({ top: targetTop, behavior: "smooth" });
-    setActiveTurnSeq(seq);
-    setHighlightedTurnSeq(seq);
-    if (highlightTimerRef.current !== null) {
-      clearTimeout(highlightTimerRef.current);
-    }
-    highlightTimerRef.current = setTimeout(() => {
-      highlightTimerRef.current = null;
-      setHighlightedTurnSeq((prev) => (prev === seq ? null : prev));
-    }, 1200);
-  }, []);
-
-  const jumpToTop = useCallback(() => {
-    const container = scrollContainerRef.current;
-    if (!container) return;
-    programmaticBottomScrollUntilRef.current = 0;
-    pendingOwnSendScrollRef.current = false;
-    isNearBottomRef.current = false;
-    container.scrollTo({ top: 0, behavior: "smooth" });
   }, []);
 
   const clearRetryTimer = useCallback(() => {
@@ -684,14 +510,8 @@ export function SessionChatView({
     unmountedRef.current = false;
     return () => {
       unmountedRef.current = true;
-      attachmentGenRef.current += 1;
       clearRetryTimer();
       clearAbortTimer();
-      if (highlightTimerRef.current !== null) {
-        clearTimeout(highlightTimerRef.current);
-        highlightTimerRef.current = null;
-      }
-      revokeImageDrafts(attachedImagesRef.current);
     };
   }, [clearAbortTimer, clearRetryTimer]);
 
@@ -832,7 +652,6 @@ export function SessionChatView({
     setOptimisticUserMsgs([]);
     setLoadingMessages(true);
     setErr("");
-    setShowJumpLatest(false);
     setRewindTarget(null);
     setRewindBusy(false);
     setRewindErr("");
@@ -851,13 +670,6 @@ export function SessionChatView({
     setSending(false);
     setPendingRewind(null);
     setUndoRestoreCheckpointId(null);
-    setActiveTurnSeq(null);
-    setHighlightedTurnSeq(null);
-    if (highlightTimerRef.current !== null) {
-      clearTimeout(highlightTimerRef.current);
-      highlightTimerRef.current = null;
-    }
-    userMsgRefs.current.clear();
     setShowTmux(false);
     setLiveConfig(initialConfigFromSummary(session));
     liveWsEpochRef.current += 1;
@@ -880,22 +692,6 @@ export function SessionChatView({
     );
     setNowSec(Math.floor(Date.now() / 1000));
     setAvailableCommands([]);
-    setActiveSlash(null);
-    attachmentGenRef.current += 1;
-    processingImagesCountRef.current = 0;
-    setProcessingImages(false);
-    revokeImageDrafts(attachedImagesRef.current);
-    attachedImagesRef.current = [];
-    attachedFilesRef.current = [];
-    setAttachedImages([]);
-    setAttachedFiles([]);
-    setActiveMention(null);
-    setDragActive(false);
-    initialScrolledKeyRef.current = "";
-    isNearBottomRef.current = true;
-    programmaticBottomScrollUntilRef.current = 0;
-    pendingOwnSendScrollRef.current = false;
-    setShowJumpLatest(false);
     lastMarkedRef.current = "";
     markInFlightRef.current = "";
     return () => {
@@ -1106,59 +902,6 @@ export function SessionChatView({
     }, 1000);
     return () => clearInterval(timer);
   }, [effectiveStatus, pendingInteractions.length]);
-
-  // Auto-scroll to bottom on initial load (instant) and on new messages / streaming updates (if near bottom).
-  useLayoutEffect(() => {
-    if (messageState.key !== sessionKey) return;
-    if (
-      messageState.list.length === 0 &&
-      visibleOptimisticUserMsgs.length === 0 &&
-      displayTail.length === 0
-    ) {
-      return;
-    }
-    if (initialScrolledKeyRef.current !== sessionKey) {
-      initialScrolledKeyRef.current = sessionKey;
-      pendingOwnSendScrollRef.current = false;
-      scrollToBottom("instant");
-      return;
-    }
-    if (pendingOwnSendScrollRef.current) {
-      pendingOwnSendScrollRef.current = false;
-      scrollToBottom("smooth", true);
-      return;
-    }
-    if (isNearBottomRef.current) {
-      scrollToBottom("smooth");
-    } else {
-      setShowJumpLatest(true);
-    }
-  }, [messageState, visibleOptimisticUserMsgs, displayTail, sessionKey, scrollToBottom]);
-
-  // Auto-grow textarea up to 4 lines and only enable vertical scroll when overflowing.
-  useEffect(() => {
-    const el = textareaRef.current;
-    if (!el) return;
-    syncComposerTextareaSize(el);
-  }, [input]);
-
-  useEffect(() => {
-    const el = textareaRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    let lastWidth = el.offsetWidth;
-    const observer = new ResizeObserver(() => {
-      const nextWidth = el.offsetWidth;
-      if (nextWidth === 0) {
-        lastWidth = 0;
-        return;
-      }
-      if (nextWidth === lastWidth) return;
-      lastWidth = nextWidth;
-      syncComposerTextareaSize(el);
-    });
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, []);
 
   useEffect(() => {
     if (messageState.key !== sessionKey) return;
@@ -1420,184 +1163,6 @@ export function SessionChatView({
     }
   };
 
-  const isNativeControl = session.control_mode === "native";
-  const externalSourceLabel =
-    session.external_source === "orca" ? "Orca" : session.external_source || "";
-  const supportsImages =
-    isNativeControl &&
-    (liveConfig.prompt_capabilities ? liveConfig.prompt_capabilities.image : true);
-  const supportsFileContext = isNativeControl && Boolean(session.project_path);
-  const mergedSlashCommands = useMemo(
-    () =>
-      onCustomSendPrompt
-        ? availableCommands
-        : mergeControlAndCLISlashCommands(availableCommands, locale),
-    [availableCommands, locale, onCustomSendPrompt]
-  );
-  const supportsSlashCommands = onCustomSendPrompt
-    ? isNativeControl && availableCommands.length > 0
-    : mergedSlashCommands.length > 0;
-  const allowDollarSkill = session.agent_type === "codex";
-
-  const attachedFilePathSet = useMemo(
-    () => new Set(attachedFiles.filter((f) => !f.startLine).map((f) => f.path)),
-    [attachedFiles]
-  );
-
-  const addImageFiles = useCallback(
-    async (rawFiles: FileList | File[]) => {
-      const list = Array.from(rawFiles);
-      if (list.length === 0) return;
-      if (!supportsImages) {
-        setErr(
-          isNativeControl
-            ? t("chat.view.errNoImageSupport")
-            : t("chat.view.errImageNeedsNative")
-        );
-        return;
-      }
-      const gen = attachmentGenRef.current;
-      processingImagesCountRef.current += 1;
-      setProcessingImages(true);
-      setErr("");
-      const processed: ComposerImageDraft[] = [];
-      try {
-        for (const file of list) {
-          if (gen !== attachmentGenRef.current || unmountedRef.current) {
-            revokeImageDrafts(processed);
-            return;
-          }
-          const draft = await processImageFile(file);
-          if (gen !== attachmentGenRef.current || unmountedRef.current) {
-            revokeImageDraft(draft);
-            revokeImageDrafts(processed);
-            return;
-          }
-          processed.push(draft);
-        }
-
-        // Enforce count & total byte limits atomically against latest live attachments
-        // right before committing state, revoking any overflow drafts immediately.
-        const current = attachedImagesRef.current;
-        let currentCount = current.length;
-        let currentBytes = current.reduce((sum, img) => sum + img.sizeBytes, 0);
-        const accepted: ComposerImageDraft[] = [];
-        let limitErr = "";
-
-        for (const draft of processed) {
-          if (currentCount >= MAX_PROMPT_IMAGES) {
-            revokeImageDraft(draft);
-            if (!limitErr) {
-              limitErr = t("chat.view.errMaxImages", { max: MAX_PROMPT_IMAGES });
-            }
-            continue;
-          }
-          if (currentBytes + draft.sizeBytes > MAX_TOTAL_IMAGE_BYTES) {
-            revokeImageDraft(draft);
-            if (!limitErr) {
-              limitErr = t("chat.view.errImageBytesLimit");
-            }
-            continue;
-          }
-          accepted.push(draft);
-          currentCount += 1;
-          currentBytes += draft.sizeBytes;
-        }
-        if (limitErr) {
-          setErr(limitErr);
-        }
-        if (accepted.length > 0) {
-          const next = [...current, ...accepted];
-          attachedImagesRef.current = next;
-          setAttachedImages(next);
-        }
-      } catch (e) {
-        revokeImageDrafts(processed);
-        if (!unmountedRef.current && gen === attachmentGenRef.current) {
-          setErr(e instanceof Error ? e.message : t("chat.view.errAttachImage"));
-        }
-      } finally {
-        if (!unmountedRef.current && gen === attachmentGenRef.current) {
-          processingImagesCountRef.current = Math.max(0, processingImagesCountRef.current - 1);
-          setProcessingImages(processingImagesCountRef.current > 0);
-        }
-      }
-    },
-    [isNativeControl, supportsImages, t]
-  );
-
-  const addProjectFile = useCallback(
-    (path: string, startLine?: number, endLine?: number) => {
-      if (!supportsFileContext) {
-        setErr(t("chat.view.errFileNeedsNative"));
-        return;
-      }
-      const cleanPath = path.trim();
-      if (!cleanPath) return;
-      const key = fileDraftKey(cleanPath, startLine, endLine);
-      const current = attachedFilesRef.current;
-      if (current.some((item) => item.id === key)) return;
-      if (current.length >= MAX_PROMPT_FILES) {
-        setErr(t("chat.view.errMaxFiles", { max: MAX_PROMPT_FILES }));
-        return;
-      }
-      const next = [...current, { id: key, path: cleanPath, startLine, endLine }];
-      attachedFilesRef.current = next;
-      setAttachedFiles(next);
-    },
-    [supportsFileContext, t]
-  );
-
-  useEffect(() => {
-    if (!pendingExternalFile || pendingExternalFile.id === lastConsumedExtFileIdRef.current) {
-      return;
-    }
-    lastConsumedExtFileIdRef.current = pendingExternalFile.id;
-    addProjectFile(
-      pendingExternalFile.path,
-      pendingExternalFile.startLine,
-      pendingExternalFile.endLine
-    );
-    onConsumeExternalFile?.();
-    textareaRef.current?.focus();
-  }, [pendingExternalFile, addProjectFile, onConsumeExternalFile]);
-
-  const removeAttachedImage = useCallback((id: string) => {
-    const current = attachedImagesRef.current;
-    const target = current.find((img) => img.id === id);
-    if (target) revokeImageDraft(target);
-    const next = current.filter((img) => img.id !== id);
-    attachedImagesRef.current = next;
-    setAttachedImages(next);
-  }, []);
-
-  const removeAttachedFile = useCallback((id: string) => {
-    const next = attachedFilesRef.current.filter((f) => f.id !== id);
-    attachedFilesRef.current = next;
-    setAttachedFiles(next);
-  }, []);
-
-  const handleSelectMention = useCallback(
-    (entry: FileTreeEntry) => {
-      addProjectFile(entry.path);
-      if (activeMention) {
-        const next = removeMentionToken(input, activeMention);
-        setInput(next.text);
-        setActiveMention(null);
-        requestAnimationFrame(() => {
-          const el = textareaRef.current;
-          if (el) {
-            el.focus();
-            el.setSelectionRange(next.caret, next.caret);
-          }
-        });
-      } else {
-        setActiveMention(null);
-      }
-    },
-    [activeMention, addProjectFile, input]
-  );
-
   useEffect(() => {
     setTitleOverride(null);
   }, [sessionKey, session.title]);
@@ -1681,117 +1246,6 @@ export function SessionChatView({
     ]
   );
 
-  const controlCommandCtxRef = useRef<ControlCommandExecutionContext<ContentMessage> | null>(null);
-
-  const executeControlSlashCommand = useCallback(async (parsed: ParsedControlSlashCommand) => {
-    const ctx = controlCommandCtxRef.current;
-    if (!ctx) return { clearInput: false };
-    return executeControlSlashCommandAction(parsed, ctx);
-  }, []);
-
-  const handleSelectSlash = useCallback(
-    (cmd: SlashCommand, mode: SlashSelectMode = "execute") => {
-      if (!activeSlash) return;
-      if (mode === "execute" && !onCustomSendPrompt && isZeroArgControlCommand(cmd)) {
-        const parsed = parseControlSlashCommand(`/${cmd.name}`);
-        setActiveSlash(null);
-        setActiveMention(null);
-        if (parsed) {
-          const prevInput = input;
-          void executeControlSlashCommand(parsed).then(({ clearInput }) => {
-            if (clearInput && !unmountedRef.current) {
-              setInput((curr) => (curr === prevInput ? "" : curr));
-            }
-          });
-        }
-        return;
-      }
-      const next = applySlashCommand(input, activeSlash, cmd);
-      setInput(next.text);
-      setActiveSlash(null);
-      setActiveMention(null);
-      requestAnimationFrame(() => {
-        const el = textareaRef.current;
-        if (el) {
-          el.focus();
-          el.setSelectionRange(next.caret, next.caret);
-        }
-      });
-    },
-    [activeSlash, executeControlSlashCommand, input, onCustomSendPrompt]
-  );
-
-  const syncComposerTriggers = useCallback(
-    (value: string, caret: number | null) => {
-      if (caret === null) {
-        setActiveSlash(null);
-        setActiveMention(null);
-        return;
-      }
-      if (supportsSlashCommands) {
-        const slash = detectActiveSlashTrigger(value, caret, allowDollarSkill);
-        if (slash) {
-          setActiveSlash(slash);
-          setActiveMention(null);
-          return;
-        }
-      }
-      setActiveSlash(null);
-      if (!supportsFileContext) {
-        setActiveMention(null);
-        return;
-      }
-      setActiveMention(detectActiveFileMention(value, caret));
-    },
-    [allowDollarSkill, supportsFileContext, supportsSlashCommands]
-  );
-
-  const triggerSlashMenu = useCallback(() => {
-    if (!supportsSlashCommands) return;
-    const el = textareaRef.current;
-    const trimmedStart = input.replace(/^\s+/, "");
-    let nextVal = input;
-    let nextCaret = 1;
-    if (trimmedStart.startsWith("/")) {
-      const leadLen = input.length - trimmedStart.length;
-      const spaceIdx = trimmedStart.search(/\s/);
-      nextCaret = leadLen + (spaceIdx < 0 ? trimmedStart.length : spaceIdx);
-    } else {
-      nextVal = `/${input}`;
-      nextCaret = 1;
-    }
-    setInput(nextVal);
-    setActiveMention(null);
-    setActiveSlash(detectActiveSlashTrigger(nextVal, nextCaret, allowDollarSkill));
-    requestAnimationFrame(() => {
-      if (el) {
-        el.focus();
-        el.setSelectionRange(nextCaret, nextCaret);
-      }
-    });
-  }, [allowDollarSkill, input, supportsSlashCommands]);
-
-  const triggerAtMention = useCallback(() => {
-    if (!supportsFileContext) return;
-    const el = textareaRef.current;
-    const caret = el?.selectionStart ?? input.length;
-    const before = input.slice(0, caret);
-    const after = input.slice(caret);
-    const needsSpace = before.length > 0 && !/\s$/.test(before);
-    const insert = needsSpace ? " @" : "@";
-    const nextVal = before + insert + after;
-    const nextCaret = before.length + insert.length;
-    setInput(nextVal);
-    setActiveSlash(null);
-    setActiveMention(detectActiveFileMention(nextVal, nextCaret));
-    requestAnimationFrame(() => {
-      if (el) {
-        el.focus();
-        el.setSelectionRange(nextCaret, nextCaret);
-      }
-    });
-  }, [input, supportsFileContext]);
-
   const queueActionsDisabled = machineReadOnly || machineOffline;
   const queueDisabledReason = machineOffline
     ? t("chat.view.machineOffline")
@@ -1835,30 +1289,8 @@ export function SessionChatView({
           setErr(res.error ?? t("chat.view.errSendMessage"));
           return;
         }
-        setInput((prev) => (prev === textToSend ? "" : prev));
-        if (sentImageIds.size > 0) {
-          const remainingImages: ComposerImageDraft[] = [];
-          for (const img of attachedImagesRef.current) {
-            if (sentImageIds.has(img.id)) {
-              revokeImageDraft(img);
-            } else {
-              remainingImages.push(img);
-            }
-          }
-          attachedImagesRef.current = remainingImages;
-          setAttachedImages(remainingImages);
-        }
-        if (sentFileIds.size > 0) {
-          const remainingFiles = attachedFilesRef.current.filter((f) => !sentFileIds.has(f.id));
-          attachedFilesRef.current = remainingFiles;
-          setAttachedFiles(remainingFiles);
-        }
-        setActiveMention(null);
-        setActiveSlash(null);
-        pendingOwnSendScrollRef.current = true;
-        isNearBottomRef.current = true;
-        setShowJumpLatest(false);
-        scrollToBottom("smooth", true);
+        clearSentDraft(textToSend, sentImageIds, sentFileIds);
+        markOwnSendScroll(true);
         onSessionChanged();
       } catch (e: unknown) {
         if (!unmountedRef.current) {
@@ -1876,17 +1308,8 @@ export function SessionChatView({
     if (!trimmed && attachments.length === 0) return;
     // Intercept unified Hydra control-plane slash commands BEFORE queue/send_prompt
     // so control commands like `/rename ...` never leak as raw prompts to the CLI agent.
-    if (trimmed && attachments.length === 0) {
-      const parsedControl = parseControlSlashCommand(trimmed);
-      if (parsedControl) {
-        setActiveSlash(null);
-        setActiveMention(null);
-        const { clearInput } = await executeControlSlashCommand(parsedControl);
-        if (clearInput && !unmountedRef.current) {
-          setInput((prev) => (prev === textToSend ? "" : prev));
-        }
-        return;
-      }
+    if (await tryExecuteControlSlashCommand(textToSend, attachments.length > 0)) {
+      return;
     }
     if (queueActionsDisabled) return;
     if (!vault.isUnlocked()) {
@@ -1931,24 +1354,7 @@ export function SessionChatView({
       if (resp.error) {
         setErr(`${resp.error.code}: ${resp.error.message}`);
       } else {
-        setInput((prev) => (prev === textToSend ? "" : prev));
-        const remainingImages: ComposerImageDraft[] = [];
-        for (const img of attachedImagesRef.current) {
-          if (sentImageIds.has(img.id)) {
-            revokeImageDraft(img);
-          } else {
-            remainingImages.push(img);
-          }
-        }
-        attachedImagesRef.current = remainingImages;
-        setAttachedImages(remainingImages);
-
-        const remainingFiles = attachedFilesRef.current.filter((f) => !sentFileIds.has(f.id));
-        attachedFilesRef.current = remainingFiles;
-        setAttachedFiles(remainingFiles);
-
-        setActiveMention(null);
-        setActiveSlash(null);
+        clearSentDraft(textToSend, sentImageIds, sentFileIds);
 
         if (resp.payload?.queued === true) {
           const queueCommit = commitMutationQueueSync(queueSyncRef.current, mutationSync.token);
@@ -1981,8 +1387,7 @@ export function SessionChatView({
         }));
         setDismissedErrorKey("");
         setLastSignalAtSec(Math.floor(Date.now() / 1000));
-        pendingOwnSendScrollRef.current = true;
-        isNearBottomRef.current = true;
+        markOwnSendScroll(false);
         if (resp.payload?.rebound_session_id && resp.payload.summary) {
           setOptimisticUserMsgs([]);
           onSessionRebound?.(sentSessionKey, resp.payload.summary);
@@ -2390,14 +1795,16 @@ export function SessionChatView({
     },
   };
 
-  const isControlCommandInput = !onCustomSendPrompt && parseControlSlashCommand(input) !== null;
-  const composerCanSubmit =
-    hasSendableContent &&
-    !sending &&
-    !processingImages &&
-    (!queueActionsDisabled || (isControlCommandInput && !machineOffline)) &&
-    !composerDisabled &&
-    pendingInteractions.length === 0;
+  const composerCanSubmit = canSubmitComposerDraft({
+    hasSendableContent,
+    sending,
+    processingImages,
+    queueActionsDisabled,
+    isControlCommandInput,
+    machineOffline,
+    composerDisabled,
+    hasPendingInteractions: pendingInteractions.length > 0,
+  });
 
   const composerKeyboard = useChatComposerKeyboard({
     canSubmit: composerCanSubmit,
@@ -2638,377 +2045,95 @@ export function SessionChatView({
         onJumpBottom={() => scrollToBottom("smooth", true)}
       />
 
-      {/* Interactive Confirmation Dock + Direct Runtime Controls + Composer */}
-      <div
-        className={`shrink-0 border-t border-line-subtle bg-surface-subtle/95 backdrop-blur px-3 pt-2 safe-pb transition ${
-          dragActive ? "ring-2 ring-inset ring-accent bg-accent-subtle" : ""
-        }`}
-        onDragOver={(e) => {
-          if (
-            sending ||
-            attachmentsDisabled ||
-            !supportsImages ||
-            !Array.from(e.dataTransfer.types).includes("Files")
-          )
-            return;
-          e.preventDefault();
-          e.dataTransfer.dropEffect = "copy";
-          if (!dragActive) setDragActive(true);
+      <SessionChatComposerDock
+        client={client}
+        machineId={session.machine_id}
+        projectPath={session.project_path}
+        controlMode={session.control_mode}
+        paneId={session.pane_id}
+        isNativeControl={isNativeControl}
+        isActiveTurn={isActiveTurn}
+        effectiveStatus={effectiveStatus}
+        liveConfig={liveConfig}
+        liveActivity={liveActivity}
+        lastOutcome={projection.lastOutcome}
+        streamTruncated={projection.truncated}
+        streamDegraded={projection.degraded}
+        streamDegradedReason={projection.degradedReason}
+        showTerminalError={showTerminalError}
+        effectiveErrorMsg={effectiveErrorMsg}
+        effectiveErrorAt={effectiveErrorAt}
+        dismissBusy={dismissBusy}
+        stallState={stallState}
+        abortBusy={abortBusy}
+        pendingInteractions={pendingInteractions}
+        submittingInteractionId={submittingInteractionId}
+        promptQueue={promptQueue}
+        queueBusyIds={queueBusyIds}
+        queueActionsDisabled={queueActionsDisabled}
+        queueDisabledReason={queueDisabledReason}
+        configBusy={configBusy}
+        takeoverBusy={takeoverBusy}
+        sending={sending}
+        rewindBusy={rewindBusy}
+        err={err}
+        ctrlNotice={ctrlNotice}
+        pendingRewind={pendingRewind}
+        undoRestoreCheckpointId={undoRestoreCheckpointId}
+        input={input}
+        attachedImages={attachedImages}
+        attachedFiles={attachedFiles}
+        attachedFilePathSet={attachedFilePathSet}
+        processingImages={processingImages}
+        dragActive={dragActive}
+        activeMention={activeMention}
+        activeSlash={activeSlash}
+        slashCommands={mergedSlashCommands}
+        supportsImages={supportsImages}
+        supportsFileContext={supportsFileContext}
+        supportsSlashCommands={supportsSlashCommands}
+        allowDollarSkill={allowDollarSkill}
+        attachmentsDisabled={attachmentsDisabled}
+        composerDisabled={composerDisabled}
+        composerCanSubmit={composerCanSubmit}
+        composerPlaceholder={composerPlaceholder}
+        composerQueue={composerQueue}
+        composerKeyboard={composerKeyboard}
+        imageInputRef={imageInputRef}
+        textareaRef={textareaRef}
+        mentionPopoverRef={mentionPopoverRef}
+        slashPopoverRef={slashPopoverRef}
+        onDragActiveChange={setDragActive}
+        onAddImageFiles={(files) => void addImageFiles(files)}
+        onError={setErr}
+        onClearError={() => setErr("")}
+        onDismissCtrlNotice={() => setCtrlNotice("")}
+        onCancelPendingRewind={() => void cancelPendingRewind()}
+        onUndoWorkspaceRestore={() => void undoWorkspaceRestore()}
+        onDismissUndoRestore={() => setUndoRestoreCheckpointId(null)}
+        onRecoverContinue={handleRecoverContinue}
+        onDismissError={() => void handleDismissError()}
+        onAbort={() => void abortRun()}
+        onRespondInteraction={(ans) => void respondToInteraction(ans)}
+        onInsertQueuedPrompt={(queueId) => void insertQueuedPrompt(queueId)}
+        onCancelQueuedPrompt={(queueId) => void cancelQueuedPrompt(queueId)}
+        onUpdateConfig={(patch) => void updateSessionConfig(patch)}
+        onTakeoverNative={() => void takeoverNative()}
+        onRemoveImage={removeAttachedImage}
+        onRemoveFile={removeAttachedFile}
+        onSelectSlash={handleSelectSlash}
+        onCloseSlash={() => setActiveSlash(null)}
+        onSelectMention={handleSelectMention}
+        onCloseMention={() => setActiveMention(null)}
+        onTriggerSlashMenu={triggerSlashMenu}
+        onTriggerAtMention={triggerAtMention}
+        onInputChange={(value, selectionStart) => {
+          setInput(value);
+          syncComposerTriggers(value, selectionStart);
         }}
-        onDragLeave={(e) => {
-          if (!dragActive) return;
-          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-            setDragActive(false);
-          }
-        }}
-        onDrop={(e) => {
-          if (
-            sending ||
-            attachmentsDisabled ||
-            !supportsImages ||
-            !Array.from(e.dataTransfer.types).includes("Files")
-          )
-            return;
-          e.preventDefault();
-          setDragActive(false);
-          const dropped = Array.from(e.dataTransfer.files).filter((f) =>
-            f.type.startsWith("image/")
-          );
-          if (dropped.length > 0) {
-            void addImageFiles(dropped);
-          } else {
-            setErr(t("chat.view.errOnlyImagesDrop"));
-          }
-        }}
-      >
-        <div className="max-w-3xl mx-auto space-y-2">
-          {err && (
-            <div
-              role="alert"
-              className="rounded-lg border border-danger-line bg-danger-subtle px-3 py-1.5 text-xs text-danger flex items-center justify-between gap-2"
-            >
-              <span className="font-mono break-all">{err}</span>
-              <button
-                type="button"
-                onClick={() => setErr("")}
-                className="text-[11px] text-danger/80 hover:text-danger shrink-0 transition"
-              >
-                {t("common.dismiss")}
-              </button>
-            </div>
-          )}
-
-          {pendingRewind && (
-            <div className="rounded-lg border border-info-line bg-info-subtle px-3 py-1.5 text-[11.5px] text-info flex items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 truncate">
-                <RotateCcw className="h-3.5 w-3.5 text-info shrink-0" />
-                <span className="truncate">{t("chat.view.rewoundBanner")}</span>
-              </span>
-              <button
-                type="button"
-                disabled={rewindBusy || sending}
-                onClick={() => void cancelPendingRewind()}
-                className="shrink-0 rounded-md border border-info-line bg-surface hover:bg-hover disabled:opacity-40 px-2 py-0.5 text-[11px] font-medium text-info transition"
-              >
-                {t("common.cancel")}
-              </button>
-            </div>
-          )}
-
-          {undoRestoreCheckpointId && (
-            <div className="rounded-lg border border-warning-line bg-warning-subtle px-3 py-1.5 text-[11.5px] text-warning flex items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 truncate">
-                <History className="h-3.5 w-3.5 text-warning shrink-0" />
-                <span className="truncate">{t("chat.view.workspaceRestoredBanner")}</span>
-              </span>
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  disabled={rewindBusy}
-                  onClick={() => void undoWorkspaceRestore()}
-                  className="rounded-md border border-warning-line bg-surface hover:bg-hover disabled:opacity-40 px-2 py-0.5 text-[11px] font-medium text-warning transition"
-                >
-                  {t("chat.view.undoRestore")}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setUndoRestoreCheckpointId(null)}
-                  className="text-[11px] text-warning/80 hover:text-warning transition"
-                >
-                  {t("common.dismiss")}
-                </button>
-              </div>
-            </div>
-          )}
-
-          <SessionAlertBanners
-            showTerminalError={showTerminalError}
-            errorMessage={effectiveErrorMsg}
-            errorAt={effectiveErrorAt}
-            lastOutcome={projection.lastOutcome}
-            status={effectiveStatus}
-            streamTruncated={projection.truncated}
-            streamDegraded={projection.degraded}
-            streamDegradedReason={projection.degradedReason}
-            onContinue={handleRecoverContinue}
-            onDismissError={() => void handleDismissError()}
-            dismissBusy={dismissBusy}
-            hasPendingInteractions={pendingInteractions.length > 0}
-            liveActivity={liveActivity}
-            stallState={stallState}
-            abortBusy={abortBusy}
-            onAbort={() => void abortRun()}
-          />
-
-          {/* Structured approval / ask_user_question card (always visible without scrolling) */}
-          {pendingInteractions.length > 0 && (
-            <InteractionCard
-              interactions={pendingInteractions}
-              submittingId={submittingInteractionId}
-              onRespond={(ans) => void respondToInteraction(ans)}
-            />
-          )}
-
-          <QueuedPromptsDock
-            items={promptQueue.items}
-            paused={promptQueue.paused}
-            pauseReason={promptQueue.pauseReason}
-            isActiveTurn={isActiveTurn}
-            busyIds={queueBusyIds}
-            disabled={queueActionsDisabled}
-            disabledReason={queueDisabledReason}
-            onInsert={(queueId) => void insertQueuedPrompt(queueId)}
-            onCancel={(queueId) => void cancelQueuedPrompt(queueId)}
-          />
-
-          {ctrlNotice && (
-            <div
-              role="status"
-              data-testid="session-control-notice"
-              className="rounded-lg border border-accent-line bg-accent-subtle px-3 py-1.5 text-xs text-accent-text flex items-center justify-between gap-2"
-            >
-              <span className="truncate">{ctrlNotice}</span>
-              <button
-                type="button"
-                onClick={() => setCtrlNotice("")}
-                className="text-[11px] opacity-80 hover:opacity-100 shrink-0"
-              >
-                {t("common.dismiss")}
-              </button>
-            </div>
-          )}
-
-          {/* Direct Permission / Model / Effort / Mode strip (Desktop & Mobile unified) */}
-          <ComposerControlStrip
-            controlMode={session.control_mode}
-            paneId={session.pane_id}
-            config={liveConfig}
-            busy={configBusy || sending}
-            takeoverBusy={takeoverBusy}
-            onUpdateConfig={(patch) => void updateSessionConfig(patch)}
-            onTakeoverNative={() => void takeoverNative()}
-          />
-
-          <ComposerAttachmentBar
-            images={attachedImages}
-            files={attachedFiles}
-            disabled={sending}
-            onRemoveImage={removeAttachedImage}
-            onRemoveFile={removeAttachedFile}
-          />
-
-          <input
-            ref={imageInputRef}
-            type="file"
-            accept={ALLOWED_IMAGE_MIMES.join(",")}
-            multiple
-            className="hidden"
-            onChange={(e) => {
-              if (e.target.files && e.target.files.length > 0) {
-                void addImageFiles(e.target.files);
-              }
-              e.target.value = "";
-            }}
-          />
-
-          <div className="relative flex items-end gap-1.5">
-            {activeSlash && supportsSlashCommands && (
-              <SlashCommandPopover
-                ref={slashPopoverRef}
-                commands={mergedSlashCommands}
-                trigger={activeSlash.trigger}
-                query={activeSlash.query}
-                onSelect={handleSelectSlash}
-                onClose={() => setActiveSlash(null)}
-              />
-            )}
-            {!activeSlash && activeMention && supportsFileContext && !attachmentsDisabled && (
-              <FileMentionPopover
-                ref={mentionPopoverRef}
-                client={client}
-                machineId={session.machine_id}
-                projectPath={session.project_path}
-                query={activeMention.query}
-                attachedPaths={attachedFilePathSet}
-                onSelect={handleSelectMention}
-                onClose={() => setActiveMention(null)}
-              />
-            )}
-            <Tooltip
-              content={
-                !supportsSlashCommands
-                  ? !isNativeControl
-                    ? t("chat.view.slashRequiresNative")
-                    : t("chat.view.noSlashReported")
-                  : allowDollarSkill && isNativeControl
-                    ? t("chat.view.slashAndDollarTitle")
-                    : t("chat.view.slashTitle")
-              }
-              side="top"
-            >
-              <button
-                type="button"
-                disabled={
-                  !supportsSlashCommands ||
-                  Boolean(composerDisabled) ||
-                  sending ||
-                  pendingInteractions.length > 0
-                }
-                onClick={triggerSlashMenu}
-                aria-label={t("chat.view.slashAria")}
-                className="h-11 w-8 sm:w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface hover:bg-hover text-fg-muted hover:text-fg disabled:opacity-40 transition"
-              >
-                <Slash className="h-4 w-4" />
-              </button>
-            </Tooltip>
-            <Tooltip
-              content={
-                !isNativeControl
-                  ? t("chat.view.imageRequiresNative")
-                  : !supportsImages
-                    ? t("chat.view.imageUnsupported")
-                    : t("chat.view.attachImageCount", {
-                        count: attachedImages.length,
-                        max: MAX_PROMPT_IMAGES,
-                      })
-              }
-              side="top"
-            >
-              <button
-                type="button"
-                disabled={
-                  !supportsImages ||
-                  attachmentsDisabled ||
-                  sending ||
-                  processingImages ||
-                  pendingInteractions.length > 0 ||
-                  attachedImages.length >= MAX_PROMPT_IMAGES
-                }
-                onClick={() => imageInputRef.current?.click()}
-                aria-label={t("chat.view.attachImageAria")}
-                className="h-11 w-8 sm:w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface hover:bg-hover text-fg-muted hover:text-fg disabled:opacity-40 transition"
-              >
-                {processingImages ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <ImagePlus className="h-4 w-4" />
-                )}
-              </button>
-            </Tooltip>
-            <Tooltip
-              content={
-                !supportsFileContext
-                  ? t("chat.view.fileRequiresNative")
-                  : t("chat.view.mentionFileCount", {
-                      count: attachedFiles.length,
-                      max: MAX_PROMPT_FILES,
-                    })
-              }
-              side="top"
-            >
-              <button
-                type="button"
-                disabled={
-                  !supportsFileContext ||
-                  attachmentsDisabled ||
-                  sending ||
-                  pendingInteractions.length > 0 ||
-                  attachedFiles.length >= MAX_PROMPT_FILES
-                }
-                onClick={triggerAtMention}
-                aria-label={t("chat.view.attachFileAria")}
-                className="h-11 w-8 sm:w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface hover:bg-hover text-fg-muted hover:text-fg disabled:opacity-40 transition"
-              >
-                <AtSign className="h-4 w-4" />
-              </button>
-            </Tooltip>
-            <div
-              className={`flex-1 min-w-0 flex rounded-xl border border-line bg-input overflow-hidden focus-within:border-line-strong ${
-                pendingInteractions.length > 0 || composerDisabled ? "opacity-50" : ""
-              }`}
-            >
-              <textarea
-                ref={textareaRef}
-                rows={1}
-                value={input}
-                disabled={pendingInteractions.length > 0 || composerDisabled}
-                onChange={(e) => {
-                  setInput(e.target.value);
-                  syncComposerTriggers(e.target.value, e.target.selectionStart);
-                }}
-                onClick={(e) =>
-                  syncComposerTriggers(e.currentTarget.value, e.currentTarget.selectionStart)
-                }
-                onKeyUp={(e) => {
-                  if (
-                    e.key === "ArrowLeft" ||
-                    e.key === "ArrowRight" ||
-                    e.key === "Home" ||
-                    e.key === "End"
-                  ) {
-                    syncComposerTriggers(e.currentTarget.value, e.currentTarget.selectionStart);
-                  }
-                }}
-                onPaste={(e) => {
-                  if (sending || attachmentsDisabled) return;
-                  const items = Array.from(e.clipboardData?.files ?? []).filter((f) =>
-                    f.type.startsWith("image/")
-                  );
-                  if (items.length > 0) {
-                    e.preventDefault();
-                    void addImageFiles(items);
-                  }
-                }}
-                onCompositionStart={composerKeyboard.onCompositionStart}
-                onCompositionEnd={composerKeyboard.onCompositionEnd}
-                onBlur={composerKeyboard.onBlur}
-                onKeyDown={composerKeyboard.onKeyDown}
-                placeholder={composerPlaceholder ?? composerQueue.placeholder}
-                className="w-full min-w-0 resize-none border-0 bg-transparent px-3.5 py-2.5 text-sm text-fg placeholder:text-fg-faint focus:outline-none leading-snug overflow-y-hidden composer-textarea-scrollbar"
-              />
-            </div>
-            <Tooltip content={queueDisabledReason ?? composerQueue.submitTitle} side="top">
-              <button
-                type="button"
-                data-testid="composer-submit-button"
-                disabled={!composerCanSubmit}
-                onClick={() => void sendPrompt(input)}
-                aria-label={composerQueue.submitLabel}
-                className={`h-11 shrink-0 inline-flex items-center justify-center gap-1 rounded-xl font-medium transition ${
-                  composerQueue.willQueue
-                    ? "w-11 sm:w-auto sm:px-3 bg-info-solid hover:opacity-90 disabled:bg-hover disabled:text-fg-faint text-accent-fg text-xs"
-                    : "w-11 bg-accent hover:bg-accent-hover disabled:bg-hover disabled:text-fg-faint text-accent-fg"
-                }`}
-              >
-                <ArrowUp className="h-4 w-4 stroke-[2.25] shrink-0" />
-                {composerQueue.willQueue && (
-                  <span className="hidden sm:inline">{t("chat.composer.queueLabel")}</span>
-                )}
-              </button>
-            </Tooltip>
-          </div>
-        </div>
-      </div>
+        onSyncTriggers={syncComposerTriggers}
+        onSubmit={() => void sendPrompt(input)}
+      />
 
       {fileModal && (
         <FileViewerModal
