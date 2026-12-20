@@ -2916,9 +2916,89 @@ func (d *CodexDriver) handleNotification(method string, params json.RawMessage) 
 				if cb.OnSegmentBoundary != nil {
 					cb.OnSegmentBoundary(key, p.TurnID, strings.TrimSpace(p.Item.ID), "item_completed")
 				}
-			case "commandExecution", "fileChange", "mcpToolCall", "contextCompaction", "enteredReviewMode":
+			case "commandExecution", "fileChange", "mcpToolCall", "enteredReviewMode":
 				if cb.OnActivity != nil {
 					cb.OnActivity(key, protocol.LiveActivity{Phase: "thinking", Label: "Thinking..."})
+				}
+			case "contextCompaction":
+				if cb.OnActivity != nil {
+					cb.OnActivity(key, protocol.LiveActivity{Phase: "thinking", Label: "Thinking..."})
+				}
+				if cb.OnContextTelemetry != nil {
+					cb.OnContextTelemetry(key, ContextTelemetry{Compacted: true})
+				}
+			}
+		}
+
+	case "thread/tokenUsage/updated":
+		type tokenUsagePayload struct {
+			ModelContextWindow      int `json:"modelContextWindow"`
+			ModelContextWindowSnake int `json:"model_context_window"`
+			ContextWindow           int `json:"contextWindow"`
+			ContextWindowSnake      int `json:"context_window"`
+			Last                    struct {
+				InputTokens      int `json:"inputTokens"`
+				InputTokensSnake int `json:"input_tokens"`
+				TotalTokens      int `json:"totalTokens"`
+				TotalTokensSnake int `json:"total_tokens"`
+			} `json:"last"`
+			Total struct {
+				InputTokens      int `json:"inputTokens"`
+				InputTokensSnake int `json:"input_tokens"`
+				TotalTokens      int `json:"totalTokens"`
+				TotalTokensSnake int `json:"total_tokens"`
+			} `json:"total"`
+		}
+		var p struct {
+			ThreadID        string            `json:"threadId"`
+			ThreadIDSnake   string            `json:"thread_id"`
+			TokenUsage      tokenUsagePayload `json:"tokenUsage"`
+			TokenUsageSnake tokenUsagePayload `json:"token_usage"`
+		}
+		if json.Unmarshal(params, &p) == nil {
+			tid := firstNonEmpty(p.ThreadID, p.ThreadIDSnake)
+			if tid != "" && cb.OnContextTelemetry != nil {
+				tu := p.TokenUsage
+				if tu == (tokenUsagePayload{}) {
+					tu = p.TokenUsageSnake
+				}
+				inputTokens := tu.Last.InputTokens
+				if inputTokens <= 0 {
+					inputTokens = tu.Last.InputTokensSnake
+				}
+				if inputTokens <= 0 {
+					inputTokens = tu.Last.TotalTokens
+				}
+				if inputTokens <= 0 {
+					inputTokens = tu.Last.TotalTokensSnake
+				}
+				if inputTokens <= 0 {
+					inputTokens = tu.Total.InputTokens
+				}
+				if inputTokens <= 0 {
+					inputTokens = tu.Total.InputTokensSnake
+				}
+				if inputTokens <= 0 {
+					inputTokens = tu.Total.TotalTokens
+				}
+				if inputTokens <= 0 {
+					inputTokens = tu.Total.TotalTokensSnake
+				}
+				ctxWindow := tu.ModelContextWindow
+				if ctxWindow <= 0 {
+					ctxWindow = tu.ModelContextWindowSnake
+				}
+				if ctxWindow <= 0 {
+					ctxWindow = tu.ContextWindow
+				}
+				if ctxWindow <= 0 {
+					ctxWindow = tu.ContextWindowSnake
+				}
+				if inputTokens > 0 || ctxWindow > 0 {
+					cb.OnContextTelemetry(SessionKey{AgentType: "codex", SessionID: tid}, ContextTelemetry{
+						InputTokens:   inputTokens,
+						ContextWindow: ctxWindow,
+					})
 				}
 			}
 		}

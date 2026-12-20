@@ -154,6 +154,7 @@ export function applyMemberStatusToWorkroom(
       consecutive_failures: ev.member.consecutive_failures ?? 0,
       pending_refresh_summary: ev.member.pending_refresh_summary ?? "",
       unread_count: ev.member.unread_count ?? 0,
+      context_health: ev.member.context_health,
       sessions: ev.member.sessions ?? m.sessions,
     };
   });

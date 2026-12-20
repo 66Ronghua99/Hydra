@@ -1494,6 +1494,12 @@ describe("Semantic theme token hygiene", () => {
           last_error: "hung turn",
           consecutive_failures: 3,
           pending_refresh_summary: "old summary",
+          context_health: {
+            level: "heavy",
+            turn_count: 22,
+            total_bytes: 260000,
+            compaction_count: 1,
+          },
         }),
       ],
     });
@@ -1519,5 +1525,68 @@ describe("Semantic theme token hygiene", () => {
     expect(m.last_error).toBe("");
     expect(m.consecutive_failures).toBe(0);
     expect(m.pending_refresh_summary).toBe("");
+    expect(m.context_health).toBeUndefined();
+  });
+
+  it("renders WorkroomRightRail context health pills and NewWorkroomModal auto-rotate toggle with semantic colors", () => {
+    const coworker = makeCoworker();
+    const room = makeWorkroom({
+      members: [
+        makeMember({
+          coworker_id: "staff-eng",
+          session_id: "sess-1",
+          context_health: {
+            level: "heavy",
+            turn_count: 21,
+            total_bytes: 256000,
+            compaction_count: 2,
+            last_input_tokens: 170000,
+            context_window_tokens: 200000,
+          },
+        }),
+        makeMember({
+          coworker_id: "sec-rev",
+          session_id: "",
+        }),
+      ],
+    });
+    const railHtml = renderToStaticMarkup(
+      <WorkroomRightRail
+        client={makeStubClient()}
+        vault={makeStubVault()}
+        machineId="m1"
+        workroom={room}
+        availableCoworkers={[coworker]}
+        onInspectMember={vi.fn()}
+        onRequestUnlock={vi.fn()}
+      />
+    );
+    expect(railHtml).toContain('data-testid="member-context-health-staff-eng"');
+    expect(railHtml).toContain("Heavy");
+    expect(railHtml).toContain("170000/200000 tokens");
+    expect(railHtml).not.toContain('data-testid="member-context-health-sec-rev"');
+
+    const modalHtml = renderToStaticMarkup(
+      <NewWorkroomModal
+        client={makeStubClient()}
+        vault={makeStubVault()}
+        machineId="m1"
+        coworkers={[coworker]}
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+        onRequestUnlock={vi.fn()}
+      />
+    );
+    expect(modalHtml).toContain('data-testid="new-workroom-auto-rotate"');
+    expect(
+      buildCreateWorkroomPayload({
+        title: "Auto Room",
+        goal: "",
+        members: [{ coworker_id: "staff-eng", scope_root: "", workspace_access: "rw" }],
+        leadCoworkerId: "staff-eng",
+        workspaces: [],
+        autoRotateOnIdle: true,
+      }).auto_rotate_on_idle
+    ).toBe(true);
   });
 });

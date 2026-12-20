@@ -224,6 +224,7 @@ type Manager struct {
 	listenersMu                  sync.RWMutex
 	activityListeners            []func(key SessionKey, act protocol.LiveActivity)
 	turnFinishedListeners        []func(key SessionKey, err error)
+	contextTelemetryListeners    []func(key SessionKey, ev ContextTelemetry)
 	interactionListeners         []func(key SessionKey, item protocol.PendingInteraction)
 	interactionResolvedListeners []func(key SessionKey, interactionID string)
 	permissionDecisionListeners  []func(key SessionKey, dec PermissionDecision)
@@ -278,10 +279,11 @@ func NewManager(
 			OnTurnStarted:          m.handleTurnStarted,
 			OnContentDelta:         m.handleContentDelta,
 			OnSegmentBoundary:      m.handleSegmentBoundary,
-			OnInteractionRequested: m.handleInteractionRequested,
-			OnInteractionResolved:  m.handleInteractionResolved,
-			OnTurnFinished:         m.handleTurnFinished,
-			OnReplayDegraded:       m.handleReplayDegraded,
+			OnInteractionRequested:   m.handleInteractionRequested,
+			OnInteractionResolved:    m.handleInteractionResolved,
+			OnTurnFinished:           m.handleTurnFinished,
+			OnContextTelemetry:       m.handleContextTelemetry,
+			OnReplayDegraded:         m.handleReplayDegraded,
 			OnProcessExited:        m.handleProcessExited,
 			OnAutoApproved:           m.handleAutoApproved,
 			OnPermissionDecision:     m.handlePermissionDecision,
@@ -3970,6 +3972,27 @@ func (m *Manager) AddTurnFinishedListener(fn func(key SessionKey, err error)) {
 	m.listenersMu.Lock()
 	m.turnFinishedListeners = append(m.turnFinishedListeners, fn)
 	m.listenersMu.Unlock()
+}
+
+// AddContextTelemetryListener registers a callback invoked on driver-level context
+// compaction or token-usage telemetry events.
+func (m *Manager) AddContextTelemetryListener(fn func(key SessionKey, ev ContextTelemetry)) {
+	if fn == nil {
+		return
+	}
+	m.listenersMu.Lock()
+	m.contextTelemetryListeners = append(m.contextTelemetryListeners, fn)
+	m.listenersMu.Unlock()
+}
+
+func (m *Manager) handleContextTelemetry(key SessionKey, ev ContextTelemetry) {
+	m.listenersMu.RLock()
+	listeners := make([]func(SessionKey, ContextTelemetry), len(m.contextTelemetryListeners))
+	copy(listeners, m.contextTelemetryListeners)
+	m.listenersMu.RUnlock()
+	for _, fn := range listeners {
+		fn(key, ev)
+	}
 }
 
 // AddInteractionRequestedListener registers a callback invoked whenever a native session pauses for human approval/input.

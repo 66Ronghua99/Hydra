@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -37,6 +38,7 @@ type CreateWorkroomInput struct {
 	Members            []protocol.WorkroomMember
 	MaxAutonomousTurns int
 	SoftEscalateTurns  int
+	AutoRotateOnIdle   bool
 }
 
 // WorkroomPatch updates mutable fields on a Workroom when non-nil.
@@ -51,6 +53,7 @@ type WorkroomPatch struct {
 	SoftEscalateTurns         *int
 	AutonomousTurnsSinceOwner *int
 	NeedsOwnerAttention       *bool
+	AutoRotateOnIdle          *bool
 	CompletionSummary         *string
 	ArchivedAt                *int64
 }
@@ -74,7 +77,24 @@ type MemberPatch struct {
 // Store persists Coworker trust records, Workrooms, members, session history,
 // and messages in a dedicated SQLite database (~/.hydra/coworkers.db).
 type Store struct {
-	db *sql.DB
+	db               *sql.DB
+	thresholdsMu     sync.RWMutex
+	healthThresholds ContextHealthThresholds
+}
+
+// SetContextHealthThresholds overrides the default Fresh/Warm/Heavy thresholds used
+// when hydrating WorkroomMember.ContextHealth.
+func (s *Store) SetContextHealthThresholds(th ContextHealthThresholds) {
+	s.thresholdsMu.Lock()
+	s.healthThresholds = normalizeContextHealthThresholds(th)
+	s.thresholdsMu.Unlock()
+}
+
+func (s *Store) getContextHealthThresholds() ContextHealthThresholds {
+	s.thresholdsMu.RLock()
+	th := s.healthThresholds
+	s.thresholdsMu.RUnlock()
+	return normalizeContextHealthThresholds(th)
 }
 
 func isFileDBPath(dbPath string) bool {
@@ -294,11 +314,28 @@ CREATE INDEX IF NOT EXISTS idx_coworker_memory_revisions_target
 	if err := s.ensureColumnExists("workrooms", "watchdog_nudged", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
+	if err := s.ensureColumnExists("workrooms", "auto_rotate_on_idle", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
 	if err := s.ensureColumnExists("workroom_members", "bootstrap_sent", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
 	if err := s.ensureColumnExists("workroom_members", "pending_refresh_continue", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
+	}
+	for _, col := range []string{
+		"turn_count",
+		"prompt_bytes",
+		"assistant_bytes",
+		"compaction_count",
+		"last_input_tokens",
+		"context_window_tokens",
+		"last_compacted_at",
+		"heavy_reminded_at",
+	} {
+		if err := s.ensureColumnExists("workroom_member_sessions", col, "INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -460,16 +497,21 @@ func (s *Store) CreateWorkroom(in CreateWorkroomInput) (protocol.WorkroomSummary
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	autoRotateVal := 0
+	if in.AutoRotateOnIdle {
+		autoRotateVal = 1
+	}
+
 	_, err = tx.Exec(
 		`INSERT INTO workrooms (
 			id, title, goal, status, pause_reason, lead_coworker_id,
 			workspaces_json, max_autonomous_turns, soft_escalate_turns,
-			autonomous_turns_since_owner, needs_owner_attention, completion_summary,
-			room_token, created_at, updated_at, archived_at
-		) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, 0, 0, '', ?, ?, ?, 0)`,
+			autonomous_turns_since_owner, needs_owner_attention, auto_rotate_on_idle,
+			completion_summary, room_token, created_at, updated_at, archived_at
+		) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, 0, 0, ?, '', ?, ?, ?, 0)`,
 		roomID, title, strings.TrimSpace(in.Goal), WorkroomStatusActive,
 		leadID, string(wsJSON),
-		maxTurns, softTurns, roomToken, now, now,
+		maxTurns, softTurns, autoRotateVal, roomToken, now, now,
 	)
 	if err != nil {
 		if isUniqueConstraintError(err) {
@@ -498,8 +540,8 @@ func (s *Store) GetWorkroom(roomID string) (protocol.WorkroomSummary, error) {
 	row := s.db.QueryRow(
 		`SELECT id, title, goal, status, pause_reason, lead_coworker_id,
 		        workspaces_json, max_autonomous_turns, soft_escalate_turns,
-		        autonomous_turns_since_owner, needs_owner_attention, completion_summary,
-		        created_at, updated_at, archived_at
+		        autonomous_turns_since_owner, needs_owner_attention, auto_rotate_on_idle,
+		        completion_summary, created_at, updated_at, archived_at
 		 FROM workrooms WHERE id = ?`,
 		roomID,
 	)
@@ -571,8 +613,8 @@ func (s *Store) ListWorkrooms(statusFilter string, includeArchived bool) ([]prot
 
 	query := `SELECT id, title, goal, status, pause_reason, lead_coworker_id,
 		        workspaces_json, max_autonomous_turns, soft_escalate_turns,
-		        autonomous_turns_since_owner, needs_owner_attention, completion_summary,
-		        created_at, updated_at, archived_at
+		        autonomous_turns_since_owner, needs_owner_attention, auto_rotate_on_idle,
+		        completion_summary, created_at, updated_at, archived_at
 		 FROM workrooms`
 	var args []any
 	var conds []string
@@ -698,6 +740,14 @@ func (s *Store) UpdateWorkroom(roomID string, patch WorkroomPatch) (protocol.Wor
 			v = 1
 		}
 		setClauses = append(setClauses, "needs_owner_attention = ?")
+		args = append(args, v)
+	}
+	if patch.AutoRotateOnIdle != nil {
+		v := 0
+		if *patch.AutoRotateOnIdle {
+			v = 1
+		}
+		setClauses = append(setClauses, "auto_rotate_on_idle = ?")
 		args = append(args, v)
 	}
 	if patch.CompletionSummary != nil {
@@ -872,6 +922,7 @@ func (s *Store) GetWorkroomMember(roomID, coworkerID string) (protocol.WorkroomM
 		return protocol.WorkroomMember{}, err
 	}
 	m.Sessions = sessions
+	s.populateMemberContextHealth(&m)
 	return m, nil
 }
 
@@ -1734,6 +1785,7 @@ func (s *Store) hydrateWorkroomSummary(summary *protocol.WorkroomSummary) error 
 			return err
 		}
 		members[i].Sessions = sessions
+		s.populateMemberContextHealth(&members[i])
 	}
 	summary.Members = members
 	s.populateMemberUnreadCounts(summary)
@@ -1839,16 +1891,18 @@ func scanWorkroomSummary(sc rowScanner) (protocol.WorkroomSummary, error) {
 		w          protocol.WorkroomSummary
 		wsJSON     string
 		needsOwner int
+		autoRotate int
 	)
 	if err := sc.Scan(
 		&w.ID, &w.Title, &w.Goal, &w.Status, &w.PauseReason, &w.LeadCoworkerID,
 		&wsJSON, &w.MaxAutonomousTurns, &w.SoftEscalateTurns,
-		&w.AutonomousTurnsSinceOwner, &needsOwner, &w.CompletionSummary,
-		&w.CreatedAt, &w.UpdatedAt, &w.ArchivedAt,
+		&w.AutonomousTurnsSinceOwner, &needsOwner, &autoRotate,
+		&w.CompletionSummary, &w.CreatedAt, &w.UpdatedAt, &w.ArchivedAt,
 	); err != nil {
 		return protocol.WorkroomSummary{}, err
 	}
 	w.NeedsOwnerAttention = needsOwner != 0
+	w.AutoRotateOnIdle = autoRotate != 0
 	if wsJSON != "" {
 		if err := json.Unmarshal([]byte(wsJSON), &w.Workspaces); err != nil {
 			return protocol.WorkroomSummary{}, fmt.Errorf("unmarshal workspaces_json: %w", err)

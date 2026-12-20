@@ -86,6 +86,8 @@ export const ZH_CN_COWORKERS: Record<keyof typeof EN_COWORKERS, string> = {
   "workroom.settings.fieldGoal": "目标",
   "workroom.settings.fieldSoftTurns": "软提醒轮次",
   "workroom.settings.fieldMaxTurns": "最大自主轮次",
+  "workroom.settings.autoRotateLabel": "上下文过载且空闲时自动优雅轮换（60 秒）",
+  "workroom.settings.autoRotateHint": "开启后，上下文达到过载水位的成员在空闲 60 秒无新消息时，将自动总结记忆并优雅轮换会话。",
   "workroom.settings.save": "保存设置",
   "workroom.settings.errUpdate": "更新协作室设置失败",
   "workroom.dismissErrorAria": "忽略协作室错误",
@@ -324,7 +326,16 @@ export const ZH_CN_COWORKERS: Record<keyof typeof EN_COWORKERS, string> = {
   "newWorkroom.removeWorkspaceAria": "移除工作区 {{label}}",
   "newWorkroom.isolateWorktree": "使用独立 Git Worktree 隔离",
   "newWorkroom.baseRefPlaceholder": "基线分支（可选，如 dev）",
+  "newWorkroom.autoRotateLabel": "上下文过载且空闲时自动优雅轮换",
+  "newWorkroom.autoRotateHint": "可选项（默认关闭）。成员上下文达到过载且空闲 60 秒后，自动沉淀记忆并优雅轮换会话。",
   "newWorkroom.create": "创建协作室",
+
+  // Phase 3: Context Telemetry Health Badges
+  "contextHealth.fresh": "清爽",
+  "contextHealth.warm": "偏高",
+  "contextHealth.heavy": "过载",
+  "contextHealth.tooltip": "上下文：{{level}} · {{turns}} 轮 · 约 {{kb}} KB · {{compactions}} 次压缩",
+  "contextHealth.tooltipWithTokens": "上下文：{{level}} · {{turns}} 轮 · 约 {{kb}} KB · {{compactions}} 次压缩 · {{tokens}}/{{window}} tokens",
 
   // Phase 2: Shared Room Memory, L2 Staging Candidates & Revision History
   "roomMemory.title": "协作室共享记忆",

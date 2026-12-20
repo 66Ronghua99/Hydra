@@ -82,27 +82,39 @@ type WorkroomMemberSession struct {
 	EndedAt          int64  `json:"ended_at,omitempty"`
 }
 
+// WorkroomMemberContextHealth reports the live context window pressure of a member's
+// currently active CLI session. Omitted when the member has no active session.
+type WorkroomMemberContextHealth struct {
+	Level               string `json:"level"` // "fresh" | "warm" | "heavy"
+	TurnCount           int    `json:"turn_count"`
+	TotalBytes          int    `json:"total_bytes"`
+	CompactionCount     int    `json:"compaction_count"`
+	LastInputTokens     int    `json:"last_input_tokens,omitempty"`
+	ContextWindowTokens int    `json:"context_window_tokens,omitempty"`
+}
+
 // WorkroomMember represents a Coworker participating in a Workroom.
 type WorkroomMember struct {
-	RoomID                string                  `json:"room_id"`
-	CoworkerID            string                  `json:"coworker_id"`
-	ScopeRoot             string                  `json:"scope_root"`
-	DisplayName           string                  `json:"display_name"`
-	Title                 string                  `json:"title,omitempty"`
-	Avatar                string                  `json:"avatar,omitempty"`
-	Color                 string                  `json:"color,omitempty"`
-	WorkspaceAccess       map[string]string       `json:"workspace_access,omitempty"`
-	SessionAgentType      string                  `json:"session_agent_type,omitempty"`
-	SessionID             string                  `json:"session_id,omitempty"`
-	Status                string                  `json:"status"` // "idle" | "running" | "waiting_input" | "error"
-	LastError             string                  `json:"last_error,omitempty"`
-	ConsecutiveFailures   int                     `json:"consecutive_failures,omitempty"`
-	LastReadMsgID         int64                   `json:"last_read_msg_id"`
-	UnreadCount           int                     `json:"unread_count"`
-	PendingRefreshSummary string                  `json:"pending_refresh_summary,omitempty"`
-	JoinedAt              int64                   `json:"joined_at"`
-	LastActiveAt          int64                   `json:"last_active_at,omitempty"`
-	Sessions              []WorkroomMemberSession `json:"sessions,omitempty"`
+	RoomID                string                       `json:"room_id"`
+	CoworkerID            string                       `json:"coworker_id"`
+	ScopeRoot             string                       `json:"scope_root"`
+	DisplayName           string                       `json:"display_name"`
+	Title                 string                       `json:"title,omitempty"`
+	Avatar                string                       `json:"avatar,omitempty"`
+	Color                 string                       `json:"color,omitempty"`
+	WorkspaceAccess       map[string]string            `json:"workspace_access,omitempty"`
+	SessionAgentType      string                       `json:"session_agent_type,omitempty"`
+	SessionID             string                       `json:"session_id,omitempty"`
+	Status                string                       `json:"status"` // "idle" | "running" | "waiting_input" | "error"
+	LastError             string                       `json:"last_error,omitempty"`
+	ConsecutiveFailures   int                          `json:"consecutive_failures,omitempty"`
+	LastReadMsgID         int64                        `json:"last_read_msg_id"`
+	UnreadCount           int                          `json:"unread_count"`
+	PendingRefreshSummary string                       `json:"pending_refresh_summary,omitempty"`
+	ContextHealth         *WorkroomMemberContextHealth `json:"context_health,omitempty"`
+	JoinedAt              int64                        `json:"joined_at"`
+	LastActiveAt          int64                        `json:"last_active_at,omitempty"`
+	Sessions              []WorkroomMemberSession      `json:"sessions,omitempty"`
 }
 
 // WorkroomSummary is the wire DTO for a Workroom. It MUST NEVER include room_token.
@@ -118,6 +130,7 @@ type WorkroomSummary struct {
 	SoftEscalateTurns         int                      `json:"soft_escalate_turns"`
 	AutonomousTurnsSinceOwner int                      `json:"autonomous_turns_since_owner"`
 	NeedsOwnerAttention       bool                     `json:"needs_owner_attention"`
+	AutoRotateOnIdle          bool                     `json:"auto_rotate_on_idle,omitempty"`
 	CompletionSummary         string                   `json:"completion_summary,omitempty"`
 	Members                   []WorkroomMember         `json:"members"`
 	MessageCount              int                      `json:"message_count"`
@@ -333,6 +346,7 @@ type CreateWorkroomRequest struct {
 	Members            []WorkroomMemberInviteSpec `json:"members,omitempty"`
 	MaxAutonomousTurns int                        `json:"max_autonomous_turns,omitempty"`
 	SoftEscalateTurns  int                        `json:"soft_escalate_turns,omitempty"`
+	AutoRotateOnIdle   bool                       `json:"auto_rotate_on_idle,omitempty"`
 }
 
 // CreateWorkroomResponse returns the newly created Workroom summary.
@@ -349,6 +363,7 @@ type UpdateWorkroomRequest struct {
 	Workspaces         *[]WorkroomWorkspaceMount `json:"workspaces,omitempty"`
 	MaxAutonomousTurns *int                      `json:"max_autonomous_turns,omitempty"`
 	SoftEscalateTurns  *int                      `json:"soft_escalate_turns,omitempty"`
+	AutoRotateOnIdle   *bool                     `json:"auto_rotate_on_idle,omitempty"`
 }
 
 // UpdateWorkroomResponse returns the updated Workroom summary.

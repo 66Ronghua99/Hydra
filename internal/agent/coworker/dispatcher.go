@@ -30,6 +30,7 @@ type RuntimeBridge interface {
 	LastCompletedMarkdown(agentType, sessionID string) string
 	CachedImageSupport(agentType string) (supported bool, known bool)
 	AddTurnFinishedListener(fn func(key runtime.SessionKey, err error))
+	AddContextTelemetryListener(fn func(key runtime.SessionKey, ev runtime.ContextTelemetry))
 	AddInteractionRequestedListener(fn func(key runtime.SessionKey, item protocol.PendingInteraction))
 	AddInteractionResolvedListener(fn func(key runtime.SessionKey, interactionID string))
 }
@@ -51,9 +52,11 @@ type ManagerConfig struct {
 	TurnStallTimeout       time.Duration
 	TurnStallPollInterval  time.Duration
 	AbortSettleTimeout     time.Duration
-	WrapupTimeout          time.Duration
-	MaxMemoryWritesPerTurn int
-	MaxMemoryWritesPerHour int
+	WrapupTimeout           time.Duration
+	AutoRotateIdleDelay     time.Duration
+	ContextHealthThresholds ContextHealthThresholds
+	MaxMemoryWritesPerTurn  int
+	MaxMemoryWritesPerHour  int
 	EphemeralImageTTL      time.Duration
 	EphemeralImageMaxBytes int
 	Store                  *Store
@@ -122,6 +125,8 @@ type memberTurnState struct {
 	refreshPhase         refreshPhase
 	pendingRefreshNote   string
 	wrapupCancel         context.CancelFunc
+	autoRotateTimer      *time.Timer
+	autoRotateGen        uint64
 	memWritesTurnGen     uint64
 	memWritesInTurn      int
 	memWriteTimes        []time.Time
@@ -139,6 +144,7 @@ type Manager struct {
 	turnStallPollInterval  time.Duration
 	abortSettleTimeout     time.Duration
 	wrapupTimeout          time.Duration
+	autoRotateIdleDelay    time.Duration
 	maxMemWritesPerTurn    int
 	maxMemWritesPerHour    int
 	ephemeralImageTTL      time.Duration
@@ -158,6 +164,7 @@ type Manager struct {
 	cancel                   context.CancelFunc
 	wg                       sync.WaitGroup
 	listenersAttached        bool
+	shuttingDown             bool
 	readOnly                 bool
 	members                  map[memberKey]*memberTurnState
 	sessionIndex             map[runtime.SessionKey]memberKey
@@ -221,6 +228,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		turnStallPollInterval:  stallPoll,
 		abortSettleTimeout:     abortSettle,
 		wrapupTimeout:          cfg.WrapupTimeout,
+		autoRotateIdleDelay:    cfg.AutoRotateIdleDelay,
 		maxMemWritesPerTurn:    cfg.MaxMemoryWritesPerTurn,
 		maxMemWritesPerHour:    cfg.MaxMemoryWritesPerHour,
 		ephemeralImageTTL:      cfg.EphemeralImageTTL,
@@ -244,6 +252,9 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		knownDraftSessions:     make(map[runtime.SessionKey]struct{}),
 		draftJobs:              make(map[string]*draftJobRecord),
 		ephemeralImages:        make(map[int64]*ephemeralImageEntry),
+	}
+	if cfg.ContextHealthThresholds != (ContextHealthThresholds{}) {
+		cfg.Store.SetContextHealthThresholds(cfg.ContextHealthThresholds)
 	}
 	mgr.hydrateKnownSessions()
 	return mgr, nil
@@ -271,6 +282,7 @@ func (m *Manager) Start(ctx context.Context) error {
 	if m.rt != nil && !m.listenersAttached {
 		m.listenersAttached = true
 		m.rt.AddTurnFinishedListener(m.onRuntimeTurnFinished)
+		m.rt.AddContextTelemetryListener(m.onRuntimeContextTelemetry)
 		m.rt.AddInteractionRequestedListener(m.onRuntimeInteractionRequested)
 		m.rt.AddInteractionResolvedListener(m.onRuntimeInteractionResolved)
 	}
@@ -466,6 +478,12 @@ func (m *Manager) Start(ctx context.Context) error {
 // Shutdown cancels internal background work and waits for in-flight dispatches to exit.
 func (m *Manager) Shutdown() {
 	m.mu.Lock()
+	m.shuttingDown = true
+	for _, st := range m.members {
+		m.stopAutoRotateTimerLocked(st)
+		m.stopTurnStallWatchLocked(st)
+		m.stopWrapupWatchLocked(st)
+	}
 	cancel := m.cancel
 	m.mu.Unlock()
 	if cancel != nil {
@@ -482,6 +500,11 @@ func (m *Manager) OnModeChange(mode string) {
 	m.mu.Lock()
 	prev := m.readOnly
 	m.readOnly = isRO
+	if isRO {
+		for _, st := range m.members {
+			m.stopAutoRotateTimerLocked(st)
+		}
+	}
 	m.mu.Unlock()
 
 	if prev && !isRO {
@@ -873,6 +896,7 @@ func (m *Manager) abortMemberInternal(ctx context.Context, roomID, coworkerID st
 	st := m.ensureMemberStateLocked(mk)
 	m.stopTurnStallWatchLocked(st)
 	m.stopWrapupWatchLocked(st)
+	m.stopAutoRotateTimerLocked(st)
 	st.delivering = false
 	st.deferredTurnFinished = false
 	st.deferredTurnErr = nil
@@ -995,6 +1019,7 @@ func (m *Manager) scheduleDeliveryWithOptions(roomID, coworkerID string, coworke
 	}
 
 	// Reserve execution slot before releasing lock.
+	m.stopAutoRotateTimerLocked(st)
 	st.inFlight = true
 	st.turnGen++
 	st.turnStartedAt = time.Now()
@@ -1232,6 +1257,18 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 	if len(batchUnread) > 0 {
 		promptParts = append(promptParts, FormatInboxBatchWithOptions(batchUnread, formatOpts))
 	}
+	emittedHeavyReminder := false
+	if member.SessionID != "" {
+		if tel, ok, terr := m.store.GetActiveMemberSessionTelemetry(room.ID, member.CoworkerID, member.SessionID); terr == nil && ok {
+			health := ComputeContextHealth(tel, m.store.getContextHealthThresholds())
+			if ShouldEmitHeavyReminder(tel, health) {
+				if reminder := FormatContextHealthReminder(tel, health); reminder != "" {
+					promptParts = append(promptParts, reminder)
+					emittedHeavyReminder = true
+				}
+			}
+		}
+	}
 	promptText := strings.Join(promptParts, "\n\n")
 	promptInput := runtime.PromptInput{
 		Text:   promptText,
@@ -1313,13 +1350,26 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 		emptySummary := ""
 		_ = m.store.UpdateMemberRuntimeState(room.ID, member.CoworkerID, &bootTrue, &emptySummary, nil)
 	}
+	// Record Layer 1 cross-CLI prompt telemetry & mark one-shot heavy reminder sent.
+	embeddedFileBytes := 0
+	for _, rf := range batchFiles {
+		if rf.Mode == "embedded" {
+			embeddedFileBytes += len(rf.Content)
+		}
+	}
+	promptBytes := len(promptText) + embeddedFileBytes + len(batchImages)*imagePromptByteEstimate
+	_ = m.store.RecordSessionPromptTelemetry(room.ID, member.CoworkerID, sessionID, 1, promptBytes)
+	if emittedHeavyReminder {
+		_ = m.store.MarkSessionHeavyReminded(room.ID, member.CoworkerID, sessionID, m.nowTime().Unix())
+	}
+
 	if len(batchUnread) > 0 {
 		if _, advErr := m.store.AdvanceMemberWatermark(room.ID, member.CoworkerID, batchUnread[len(batchUnread)-1].ID); advErr == nil {
 			m.releaseEphemeralImagesForTarget(batchUnread, member.CoworkerID)
-			if updatedMember, gerr := m.store.GetWorkroomMember(room.ID, member.CoworkerID); gerr == nil {
-				m.emitMemberStatus(room.ID, updatedMember)
-			}
 		}
+	}
+	if updatedMember, gerr := m.store.GetWorkroomMember(room.ID, member.CoworkerID); gerr == nil {
+		m.emitMemberStatus(room.ID, updatedMember)
 	}
 
 	key := runtime.SessionKey{AgentType: cli, SessionID: sessionID}
