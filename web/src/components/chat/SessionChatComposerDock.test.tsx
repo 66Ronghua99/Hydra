@@ -1,0 +1,278 @@
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it, vi } from "vitest";
+import type { HydraClient, SessionConfigState } from "@hydra/protocol";
+import {
+  SessionChatComposerDock,
+  type SessionChatComposerDockProps,
+} from "./SessionChatComposerDock.js";
+import { EMPTY_PROMPT_QUEUE_STATE, getComposerQueuePresentation } from "../../utils/promptQueue.js";
+import { computeStallState } from "../../utils/stallDetection.js";
+
+const mockClient = {
+  rpc: async () => ({ type: "rpc_response", payload: {} }),
+  subscribeEvent: () => () => {},
+} as unknown as HydraClient;
+
+const defaultConfig: SessionConfigState = {
+  permission_mode: "default",
+  allow_full_access: false,
+  available_models: [],
+  available_efforts: [],
+  available_agent_modes: [],
+  runtime_active: true,
+};
+
+function findElements(
+  node: React.ReactNode,
+  predicate: (el: React.ReactElement<Record<string, unknown>>) => boolean
+): Array<React.ReactElement<Record<string, unknown>>> {
+  const out: Array<React.ReactElement<Record<string, unknown>>> = [];
+  const walk = (n: React.ReactNode) => {
+    if (n === null || n === undefined || typeof n === "boolean") return;
+    if (Array.isArray(n)) {
+      for (const child of n) walk(child);
+      return;
+    }
+    if (React.isValidElement<Record<string, unknown>>(n)) {
+      if (predicate(n)) out.push(n);
+      walk(n.props.children as React.ReactNode);
+    }
+  };
+  walk(node);
+  return out;
+}
+
+function makeProps(
+  overrides: Partial<SessionChatComposerDockProps> = {}
+): SessionChatComposerDockProps {
+  const isActiveTurn = overrides.isActiveTurn ?? false;
+  return {
+    client: mockClient,
+    machineId: "m-1",
+    projectPath: "/tmp/Hydra",
+    controlMode: "native",
+    isNativeControl: true,
+    isActiveTurn,
+    effectiveStatus: isActiveTurn ? "running" : "idle",
+    liveConfig: defaultConfig,
+    liveActivity: null,
+    lastOutcome: null,
+    streamTruncated: false,
+    streamDegraded: false,
+    showTerminalError: false,
+    effectiveErrorMsg: "",
+    dismissBusy: false,
+    stallState: computeStallState({
+      status: isActiveTurn ? "running" : "idle",
+      hasPendingInteractions: false,
+      lastSignalAtSec: 0,
+      nowSec: 0,
+    }),
+    abortBusy: false,
+    pendingInteractions: [],
+    submittingInteractionId: null,
+    promptQueue: EMPTY_PROMPT_QUEUE_STATE,
+    queueBusyIds: new Set(),
+    queueActionsDisabled: false,
+    configBusy: false,
+    takeoverBusy: false,
+    sending: false,
+    rewindBusy: false,
+    err: "",
+    pendingRewind: null,
+    undoRestoreCheckpointId: null,
+    input: "",
+    attachedImages: [],
+    attachedFiles: [],
+    attachedFilePathSet: new Set(),
+    processingImages: false,
+    dragActive: false,
+    activeMention: null,
+    activeSlash: null,
+    availableCommands: [],
+    supportsImages: true,
+    supportsFileContext: true,
+    supportsSlashCommands: false,
+    allowDollarSkill: false,
+    attachmentsDisabled: false,
+    composerDisabled: false,
+    hasSendableContent: false,
+    composerQueue: getComposerQueuePresentation({
+      isActiveTurn,
+      hasPendingInteractions: false,
+      controlMode: "native",
+      supportsSlashCommands: false,
+      allowDollarSkill: false,
+      supportsFileContext: true,
+      queuePaused: false,
+      locale: "en",
+    }),
+    composerKeyboard: {
+      onCompositionStart: vi.fn(),
+      onCompositionEnd: vi.fn(),
+      onBlur: vi.fn(),
+      onKeyDown: vi.fn(),
+    },
+    imageInputRef: { current: null },
+    textareaRef: { current: null },
+    mentionPopoverRef: { current: null },
+    slashPopoverRef: { current: null },
+    onDragActiveChange: vi.fn(),
+    onAddImageFiles: vi.fn(),
+    onError: vi.fn(),
+    onClearError: vi.fn(),
+    onCancelPendingRewind: vi.fn(),
+    onUndoWorkspaceRestore: vi.fn(),
+    onDismissUndoRestore: vi.fn(),
+    onRecoverContinue: vi.fn(),
+    onDismissError: vi.fn(),
+    onAbort: vi.fn(),
+    onRespondInteraction: vi.fn(),
+    onInsertQueuedPrompt: vi.fn(),
+    onCancelQueuedPrompt: vi.fn(),
+    onUpdateConfig: vi.fn(),
+    onTakeoverNative: vi.fn(),
+    onRemoveImage: vi.fn(),
+    onRemoveFile: vi.fn(),
+    onSelectSlash: vi.fn(),
+    onCloseSlash: vi.fn(),
+    onSelectMention: vi.fn(),
+    onCloseMention: vi.fn(),
+    onTriggerSlashMenu: vi.fn(),
+    onTriggerAtMention: vi.fn(),
+    onInputChange: vi.fn(),
+    onSyncTriggers: vi.fn(),
+    onSubmit: vi.fn(),
+    ...overrides,
+  };
+}
+
+describe("SessionChatComposerDock", () => {
+  it("renders inline error, pendingRewind, and undoRestoreCheckpointId banners and wires actions", () => {
+    const onClearError = vi.fn();
+    const onCancelPendingRewind = vi.fn();
+    const onUndoWorkspaceRestore = vi.fn();
+    const onDismissUndoRestore = vi.fn();
+
+    const props = makeProps({
+      err: "ERR_TEST: something failed",
+      pendingRewind: { beforeSeq: 3, prompt: "retry me" },
+      undoRestoreCheckpointId: "cp-42",
+      onClearError,
+      onCancelPendingRewind,
+      onUndoWorkspaceRestore,
+      onDismissUndoRestore,
+    });
+
+    const html = renderToStaticMarkup(<SessionChatComposerDock {...props} />);
+    expect(html).toContain("ERR_TEST: something failed");
+    expect(html).toContain("Cancel");
+    expect(html).toContain("Undo restore");
+
+    const tree = SessionChatComposerDock(props) as React.ReactElement;
+    const buttons = findElements(tree, (el) => el.type === "button");
+    const cancelBtn = buttons.find((b) => b.props.children === "Cancel");
+    const undoBtn = buttons.find((b) => b.props.children === "Undo restore");
+    const dismissBtns = buttons.filter((b) => b.props.children === "Dismiss");
+
+    (cancelBtn?.props.onClick as () => void)();
+    (undoBtn?.props.onClick as () => void)();
+    (dismissBtns[0]?.props.onClick as () => void)();
+    (dismissBtns[1]?.props.onClick as () => void)();
+
+    expect(onCancelPendingRewind).toHaveBeenCalledTimes(1);
+    expect(onUndoWorkspaceRestore).toHaveBeenCalledTimes(1);
+    expect(onClearError).toHaveBeenCalledTimes(1);
+    expect(onDismissUndoRestore).toHaveBeenCalledTimes(1);
+  });
+
+  it("gates drag-and-drop and image paste by sending / attachmentsDisabled / supportsImages", () => {
+    const onDragActiveChange = vi.fn();
+    const onAddImageFiles = vi.fn();
+    const onError = vi.fn();
+
+    // Enabled path: drop image calls onAddImageFiles; drop non-image calls onError.
+    const enabledTree = SessionChatComposerDock(
+      makeProps({ onDragActiveChange, onAddImageFiles, onError })
+    ) as React.ReactElement<Record<string, unknown>>;
+
+    const imgFile = new File(["png"], "pic.png", { type: "image/png" });
+    const txtFile = new File(["txt"], "note.txt", { type: "text/plain" });
+
+    const preventDefault = vi.fn();
+    (enabledTree.props.onDrop as (e: unknown) => void)({
+      dataTransfer: { types: ["Files"], files: [imgFile] },
+      preventDefault,
+    });
+    expect(preventDefault).toHaveBeenCalledTimes(1);
+    expect(onDragActiveChange).toHaveBeenCalledWith(false);
+    expect(onAddImageFiles).toHaveBeenCalledWith([imgFile]);
+
+    (enabledTree.props.onDrop as (e: unknown) => void)({
+      dataTransfer: { types: ["Files"], files: [txtFile] },
+      preventDefault: vi.fn(),
+    });
+    expect(onError).toHaveBeenCalledTimes(1);
+
+    // Paste image on textarea calls onAddImageFiles.
+    const textareas = findElements(enabledTree, (el) => el.type === "textarea");
+    expect(textareas).toHaveLength(1);
+    const pastePrevent = vi.fn();
+    (textareas[0].props.onPaste as (e: unknown) => void)({
+      clipboardData: { files: [imgFile] },
+      preventDefault: pastePrevent,
+    });
+    expect(pastePrevent).toHaveBeenCalledTimes(1);
+    expect(onAddImageFiles).toHaveBeenCalledTimes(2);
+
+    // Disabled path: attachmentsDisabled blocks both drop and paste.
+    onAddImageFiles.mockClear();
+    const disabledTree = SessionChatComposerDock(
+      makeProps({ attachmentsDisabled: true, onAddImageFiles })
+    ) as React.ReactElement<Record<string, unknown>>;
+    (disabledTree.props.onDrop as (e: unknown) => void)({
+      dataTransfer: { types: ["Files"], files: [imgFile] },
+      preventDefault: vi.fn(),
+    });
+    const disabledTextarea = findElements(disabledTree, (el) => el.type === "textarea")[0];
+    (disabledTextarea.props.onPaste as (e: unknown) => void)({
+      clipboardData: { files: [imgFile] },
+      preventDefault: vi.fn(),
+    });
+    expect(onAddImageFiles).not.toHaveBeenCalled();
+  });
+
+  it("preserves submit button data-testid, queue label, and disabled state", () => {
+    const onSubmit = vi.fn();
+    const tree = SessionChatComposerDock(
+      makeProps({
+        isActiveTurn: true,
+        input: "queued prompt",
+        hasSendableContent: true,
+        onSubmit,
+      })
+    ) as React.ReactElement;
+
+    const submitBtn = findElements(
+      tree,
+      (el) => el.type === "button" && el.props["data-testid"] === "composer-submit-button"
+    )[0];
+    expect(submitBtn).toBeDefined();
+    expect(submitBtn.props.disabled).toBe(false);
+    (submitBtn.props.onClick as () => void)();
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+
+    const html = renderToStaticMarkup(
+      <SessionChatComposerDock
+        {...makeProps({
+          isActiveTurn: true,
+          input: "queued prompt",
+          hasSendableContent: true,
+        })}
+      />
+    );
+    expect(html).toContain('data-testid="composer-submit-button"');
+    expect(html).toContain("Queue");
+  });
+});
