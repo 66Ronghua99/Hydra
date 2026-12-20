@@ -10,6 +10,7 @@ import {
   Pause,
   Play,
   RefreshCw,
+  RotateCcw,
   Square,
   Star,
   UserMinus,
@@ -20,6 +21,7 @@ import {
   ActionAbortWorkroomMember,
   ActionInviteWorkroomMember,
   ActionPauseWorkroom,
+  ActionRefreshWorkroomAll,
   ActionRefreshWorkroomMember,
   ActionRemoveWorkroomMember,
   ActionResumeWorkroom,
@@ -34,6 +36,7 @@ import {
   type WorkroomWorkspaceMount,
 } from "@hydra/protocol";
 import { getAddressedMembersForMessage } from "./roomFeedHelpers.js";
+import { applyMemberStatusToWorkroom } from "./coworkersState.js";
 import {
   coworkerCompositeKey,
   dispatchSignedCoworkerAction,
@@ -123,7 +126,9 @@ export function WorkroomRightRail({
   ): Promise<boolean> => {
     setBusyKey(key);
     setError("");
-    const res = await dispatchSignedCoworkerAction<WorkroomActionResponse>({
+    const res = await dispatchSignedCoworkerAction<
+      WorkroomActionResponse & { member?: WorkroomMember }
+    >({
       client,
       vault,
       machineId,
@@ -139,6 +144,14 @@ export function WorkroomRightRail({
     }
     if (res.payload?.workroom) {
       onWorkroomUpdated?.(res.payload.workroom);
+    } else if (res.payload?.member && onWorkroomUpdated) {
+      onWorkroomUpdated(
+        applyMemberStatusToWorkroom(workroom, {
+          machine_id: machineId,
+          room_id: workroom.id,
+          member: res.payload.member,
+        })
+      );
     }
     return true;
   };
@@ -180,22 +193,50 @@ export function WorkroomRightRail({
 
       {/* Members Section */}
       <section className="flex flex-col gap-2">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5">
-            <Users className="h-3.5 w-3.5 text-accent-text" />
-            <h3 className="text-xs font-semibold text-fg">
+        <div
+          data-testid="right-rail-members-header"
+          className="flex items-center justify-between gap-2 min-w-0"
+        >
+          <div className="flex items-center gap-1.5 min-w-0">
+            <Users className="h-3.5 w-3.5 shrink-0 text-accent-text" />
+            <h3 className="text-xs font-semibold text-fg whitespace-nowrap truncate">
               {t("rightRail.members", { count: workroom.members.length })}
             </h3>
           </div>
           {!isArchived && (
-            <button
-              type="button"
-              onClick={() => setInviteOpen((o) => !o)}
-              className="inline-flex items-center gap-1 rounded-md border border-line bg-canvas hover:bg-hover px-2 py-1 text-[11px] font-medium text-fg-secondary hover:text-fg transition"
-            >
-              <UserPlus className="h-3 w-3" />
-              <span>{t("rightRail.inviteCoworker")}</span>
-            </button>
+            <div className="flex items-center gap-1 shrink-0">
+              {workroom.members.length > 0 && (
+                <button
+                  type="button"
+                  data-testid="right-rail-refresh-all-btn"
+                  disabled={busyKey !== null}
+                  onClick={() =>
+                    void runAction("refresh-all", ActionRefreshWorkroomAll, {
+                      room_id: workroom.id,
+                      mode: "graceful",
+                    })
+                  }
+                  title={t("rightRail.refreshAllTitle")}
+                  aria-label={t("rightRail.refreshAllTitle")}
+                  className="h-7 w-7 justify-center px-0 inline-flex items-center rounded-md border border-line bg-canvas hover:bg-hover text-[11px] font-medium text-fg-secondary hover:text-fg disabled:opacity-50 transition shrink-0"
+                >
+                  {busyKey === "refresh-all" ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <RefreshCw className="h-3 w-3" />
+                  )}
+                  <span className="sr-only">{t("rightRail.refreshAll")}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setInviteOpen((o) => !o)}
+                className="h-7 whitespace-nowrap inline-flex items-center gap-1 rounded-md border border-line bg-canvas hover:bg-hover px-2 text-[11px] font-medium text-fg-secondary hover:text-fg transition shrink-0"
+              >
+                <UserPlus className="h-3 w-3 shrink-0" />
+                <span>{t("rightRail.inviteCoworker")}</span>
+              </button>
+            </div>
           )}
         </div>
 
@@ -369,7 +410,11 @@ export function WorkroomRightRail({
                         void runAction(
                           `refresh-${member.coworker_id}`,
                           ActionRefreshWorkroomMember,
-                          { room_id: workroom.id, coworker_id: member.coworker_id }
+                          {
+                            room_id: workroom.id,
+                            coworker_id: member.coworker_id,
+                            mode: "graceful",
+                          }
                         )
                       }
                       title={t("rightRail.refreshContextTitle")}
@@ -378,6 +423,30 @@ export function WorkroomRightRail({
                       <RefreshCw className="h-2.5 w-2.5" />
                       <span>{t("rightRail.refreshContext")}</span>
                     </button>
+
+                    {(Boolean(member.session_id) || member.status === "error") && (
+                      <button
+                        type="button"
+                        data-testid={`right-rail-force-reset-${member.coworker_id}`}
+                        disabled={busyKey !== null}
+                        onClick={() =>
+                          void runAction(
+                            `force-reset-${member.coworker_id}`,
+                            ActionRefreshWorkroomMember,
+                            {
+                              room_id: workroom.id,
+                              coworker_id: member.coworker_id,
+                              mode: "force",
+                            }
+                          )
+                        }
+                        title={t("rightRail.forceResetTitle")}
+                        className="inline-flex items-center gap-1 rounded-md border border-warning-line bg-warning-subtle hover:opacity-90 px-1.5 py-0.5 text-[10px] font-medium text-warning disabled:opacity-50"
+                      >
+                        <RotateCcw className="h-2.5 w-2.5" />
+                        <span>{t("rightRail.forceReset")}</span>
+                      </button>
+                    )}
 
                     {isActiveRun && (
                       <button

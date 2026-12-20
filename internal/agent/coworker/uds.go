@@ -196,7 +196,7 @@ func (u *UDSServer) authenticate(w http.ResponseWriter, r *http.Request) (cowork
 		return coworkerAuthContext{}, false
 	}
 
-	expectedToken, err := u.mgr.Store().GetWorkroomToken(roomID)
+	expectedRoomToken, err := u.mgr.Store().GetWorkroomToken(roomID)
 	if err != nil {
 		writeCoworkerUDSJSON(w, http.StatusUnauthorized, map[string]string{
 			"code":  string(protocol.ErrUnauthorized),
@@ -204,7 +204,8 @@ func (u *UDSServer) authenticate(w http.ResponseWriter, r *http.Request) (cowork
 		})
 		return coworkerAuthContext{}, false
 	}
-	if len(expectedToken) != len(token) || subtle.ConstantTimeCompare([]byte(expectedToken), []byte(token)) != 1 {
+	expectedMemberToken := DeriveMemberToken(expectedRoomToken, coworkerID)
+	if len(expectedMemberToken) != len(token) || subtle.ConstantTimeCompare([]byte(expectedMemberToken), []byte(token)) != 1 {
 		writeCoworkerUDSJSON(w, http.StatusUnauthorized, map[string]string{
 			"code":  string(protocol.ErrUnauthorized),
 			"error": "invalid room token",
@@ -310,22 +311,34 @@ func (u *UDSServer) handleMemory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Action string `json:"action"`
-		Entry  string `json:"entry,omitempty"`
+		Action       string `json:"action"`
+		Entry        string `json:"entry,omitempty"`
+		ExpectedHash string `json:"expected_hash,omitempty"`
+		Content      string `json:"content,omitempty"`
 	}
 	if err := decodeCoworkerUDSJSON(r, &req); err != nil {
 		writeCoworkerUDSError(w, fmt.Errorf("%w: %v", ErrInvalidInput, err))
 		return
 	}
 
-	mem, err := u.mgr.CoworkerMemory(auth.roomID, auth.coworkerID, req.Action, req.Entry)
+	res, err := u.mgr.CoworkerMemoryOp(auth.roomID, auth.coworkerID, CoworkerMemoryInput{
+		Action:       req.Action,
+		Entry:        req.Entry,
+		ExpectedHash: req.ExpectedHash,
+		Content:      req.Content,
+	})
 	if err != nil {
 		writeCoworkerUDSError(w, err)
 		return
 	}
 	writeCoworkerUDSJSON(w, http.StatusOK, map[string]any{
-		"ok":        true,
-		"memory_md": mem,
+		"ok":                  true,
+		"memory_md":           res.MemoryMD,
+		"sha256":              res.SHA256,
+		"bytes":               res.Bytes,
+		"limit_bytes":         res.LimitBytes,
+		"inline_budget_bytes": res.InlineBudgetBytes,
+		"pinned_present":      res.PinnedPresent,
 	})
 }
 

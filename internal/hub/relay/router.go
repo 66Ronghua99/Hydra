@@ -1282,6 +1282,7 @@ func isKnownAction(action string) bool {
 		protocol.ActionRemoveWorkroomMember,
 		protocol.ActionSetWorkroomLead,
 		protocol.ActionRefreshWorkroomMember,
+		protocol.ActionRefreshWorkroomAll,
 		protocol.ActionAbortWorkroomMember:
 		return true
 	default:

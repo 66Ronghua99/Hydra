@@ -496,10 +496,10 @@ func TestDispatcherPersistentSessionBootstrapIncrementalAndEnv(t *testing.T) {
 	if len(call1.Patch.AdditionalDirs) != 2 {
 		t.Fatalf("expected codex writableRoots for 2 rw mounts, got %+v", call1.Patch.AdditionalDirs)
 	}
-	tokenFile := filepath.Join(h.tmp, "workrooms", "_tokens", room.ID+".tok")
+	tokenFile := filepath.Join(h.tmp, "workrooms", "_tokens", room.ID+"__lead.tok")
 	fi, err := os.Stat(tokenFile)
 	if err != nil {
-		t.Fatalf("expected 0600 room token file at %s: %v", tokenFile, err)
+		t.Fatalf("expected 0600 per-member token file at %s: %v", tokenFile, err)
 	}
 	if fi.Mode().Perm() != 0o600 {
 		t.Fatalf("expected token file mode 0600, got %o", fi.Mode().Perm())
@@ -508,10 +508,11 @@ func TestDispatcherPersistentSessionBootstrapIncrementalAndEnv(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read token file: %v", err)
 	}
-	expectedToken, err := h.store.GetWorkroomToken(room.ID)
+	rawRoomToken, err := h.store.GetWorkroomToken(room.ID)
 	if err != nil {
 		t.Fatalf("GetWorkroomToken: %v", err)
 	}
+	expectedToken := DeriveMemberToken(rawRoomToken, "lead")
 	if strings.TrimSpace(string(tokBytes)) != expectedToken {
 		t.Fatalf("token file mismatch: got %q, want %q", strings.TrimSpace(string(tokBytes)), expectedToken)
 	}
@@ -1620,7 +1621,7 @@ func TestPausedAndCompletedWorkroomRetainAndHealTokenFileAcrossRestart(t *testin
 
 	assertTokenFile := func(roomID string) {
 		t.Helper()
-		tokPath := filepath.Join(h.mgr.roomTokenDir(), roomID+".tok")
+		tokPath := filepath.Join(h.mgr.roomTokenDir(), roomID+"__dev.tok")
 		info, err := os.Lstat(tokPath)
 		if err != nil {
 			t.Fatalf("expected token file for room %s at %s: %v", roomID, tokPath, err)
@@ -1632,26 +1633,26 @@ func TestPausedAndCompletedWorkroomRetainAndHealTokenFileAcrossRestart(t *testin
 		if err != nil {
 			t.Fatalf("read token file %s: %v", tokPath, err)
 		}
-		wantTok, err := h.store.GetWorkroomToken(roomID)
+		wantRoomTok, err := h.store.GetWorkroomToken(roomID)
 		if err != nil {
 			t.Fatalf("GetWorkroomToken(%s): %v", roomID, err)
 		}
-		if strings.TrimSpace(string(raw)) != wantTok {
+		if strings.TrimSpace(string(raw)) != DeriveMemberToken(wantRoomTok, "dev") {
 			t.Fatalf("token file content mismatch for %s", roomID)
 		}
 	}
 
-	// Paused and completed rooms MUST retain their 0600 token files across Start();
+	// Paused and completed rooms MUST retain their 0600 per-member token files across Start();
 	// archived rooms MUST have their token files cleaned up.
 	assertTokenFile(pausedRoom.ID)
 	assertTokenFile(completedRoom.ID)
-	archivedTokPath := filepath.Join(h.mgr.roomTokenDir(), archivedRoom.ID+".tok")
+	archivedTokPath := filepath.Join(h.mgr.roomTokenDir(), archivedRoom.ID+"__dev.tok")
 	if _, err := os.Lstat(archivedTokPath); !os.IsNotExist(err) {
 		t.Fatalf("expected archived room token file to be removed, got err=%v", err)
 	}
 
 	// Manually delete completedRoom's token file to verify deliverTurn self-heals even when needsBootstrap == false.
-	completedTokPath := filepath.Join(h.mgr.roomTokenDir(), completedRoom.ID+".tok")
+	completedTokPath := filepath.Join(h.mgr.roomTokenDir(), completedRoom.ID+"__dev.tok")
 	if err := os.Remove(completedTokPath); err != nil {
 		t.Fatalf("remove completedRoom token file: %v", err)
 	}

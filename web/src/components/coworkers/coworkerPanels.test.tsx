@@ -1055,7 +1055,23 @@ describe("RoomFeedPanel", () => {
 
 describe("WorkroomRightRail", () => {
   it("renders members with status dots, Lead badge, RW/RO pills, and workspaces with Git worktree branch + Browse/Diff buttons", () => {
-    const room = makeWorkroom();
+    const room = makeWorkroom({
+      members: [
+        makeMember({
+          coworker_id: "staff-eng",
+          display_name: "Staff Engineer",
+          status: "running",
+          session_id: "sess-live-1",
+        }),
+        makeMember({
+          coworker_id: "sec-rev",
+          display_name: "Security Reviewer",
+          workspace_access: { "ws-hydra": "ro" },
+          status: "idle",
+          session_id: "",
+        }),
+      ],
+    });
     const extraTrusted = makeCoworker({ id: "writer", name: "Editorial Producer" });
     const extraUntrusted = makeCoworker({
       id: "untrusted-x",
@@ -1085,8 +1101,13 @@ describe("WorkroomRightRail", () => {
 
     expect(html).toContain("member-status-dot-staff-eng");
     expect(html).toContain("lead-badge-staff-eng");
+    expect(html).toContain('data-testid="right-rail-refresh-all-btn"');
+    expect(html).toContain('data-testid="right-rail-force-reset-staff-eng"');
+    expect(html).not.toContain('data-testid="right-rail-force-reset-sec-rev"');
     expect(html).toContain("Invite Coworker");
+    expect(html).toContain("Refresh All");
     expect(html).toContain("Refresh Context");
+    expect(html).toContain("Force Reset");
     expect(html).toContain("Abort");
     expect(html).toContain("Make Lead");
     expect(html).toContain("workroom/rm-1");
@@ -1437,5 +1458,44 @@ describe("Semantic theme token hygiene", () => {
     for (const html of renderedPanels) {
       expect(html).not.toMatch(rawColorRe);
     }
+  });
+
+  it("applyMemberStatusToWorkroom clears omitted omitempty runtime fields (session_id, last_error) after refresh/reset", () => {
+    const room = makeWorkroom({
+      members: [
+        makeMember({
+          coworker_id: "staff-eng",
+          display_name: "Staff Engineer",
+          status: "error",
+          session_id: "sess-old-1",
+          session_agent_type: "agy",
+          last_error: "hung turn",
+          consecutive_failures: 3,
+          pending_refresh_summary: "old summary",
+        }),
+      ],
+    });
+    // Simulate Go JSON payload where empty/zero fields with `omitempty` are absent.
+    const wireMember = {
+      room_id: room.id,
+      coworker_id: "staff-eng",
+      display_name: "Staff Engineer",
+      status: "idle",
+      last_read_msg_id: 5,
+      joined_at: 1700000000,
+      last_active_at: 1700000200,
+    } as unknown as WorkroomMember;
+
+    const updated = applyMemberStatusToWorkroom(room, {
+      machine_id: "m1",
+      room_id: room.id,
+      member: wireMember,
+    });
+    const m = updated.members[0]!;
+    expect(m.status).toBe("idle");
+    expect(m.session_id).toBe("");
+    expect(m.last_error).toBe("");
+    expect(m.consecutive_failures).toBe(0);
+    expect(m.pending_refresh_summary).toBe("");
   });
 });

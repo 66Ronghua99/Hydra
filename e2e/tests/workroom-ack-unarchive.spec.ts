@@ -236,7 +236,12 @@ test.describe("Issue #74: Workroom Acknowledge Attention & Unarchive Restore", (
     }
 
     // 4. Archive -> verify archived banner, header Unarchive button, disabled composer, and .tok cleanup.
-    const tokenFile = path.join(qaEnv.agentConfigDir, "workrooms", "_tokens", `${rowBeforeAck.id}.tok`);
+    const tokenFile = path.join(
+      qaEnv.agentConfigDir,
+      "workrooms",
+      "_tokens",
+      `${rowBeforeAck.id}__ack-lead.tok`,
+    );
     expect(fs.existsSync(tokenFile)).toBe(true);
 
     await page.getByTitle("Archive workroom").click();
@@ -333,7 +338,12 @@ test.describe("Issue #74: Workroom Acknowledge Attention & Unarchive Restore", (
     await page.getByTitle("Archive workroom").click();
     await expect(page.getByTestId("workroom-archived-banner")).toBeVisible();
 
-    const tokenFile = path.join(qaEnv.agentConfigDir, "workrooms", "_tokens", `${rowCreated.id}.tok`);
+    const tokenFile = path.join(
+      qaEnv.agentConfigDir,
+      "workrooms",
+      "_tokens",
+      `${rowCreated.id}__ack-lead.tok`,
+    );
     await expect.poll(() => fs.existsSync(tokenFile)).toBe(false);
 
     // Remove the managed Git worktree directory on disk to simulate pruned/deleted worktree.

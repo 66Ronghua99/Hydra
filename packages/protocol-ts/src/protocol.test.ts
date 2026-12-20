@@ -36,6 +36,7 @@ import {
   ActionPauseWorkroom,
   ActionPostWorkroomMessage,
   ActionRefreshCLIAccount,
+  ActionRefreshWorkroomAll,
   ActionRefreshWorkroomMember,
   ActionRemoveWorkroomMember,
   ActionResumeWorkroom,
@@ -104,6 +105,7 @@ import {
   type QueuedPromptState,
   type QueuedPromptView,
   type RefreshCLIAccountRequest,
+  type RefreshWorkroomAllRequest,
   type RefreshWorkroomMemberRequest,
   type ResolveTaskAskRequest,
   type SelfUpdateRequest,
@@ -2642,6 +2644,7 @@ describe("Pending prompt queue contracts", () => {
     expect(ActionRemoveWorkroomMember).toBe("remove_workroom_member");
     expect(ActionSetWorkroomLead).toBe("set_workroom_lead");
     expect(ActionRefreshWorkroomMember).toBe("refresh_workroom_member");
+    expect(ActionRefreshWorkroomAll).toBe("refresh_workroom_all");
     expect(ActionAbortWorkroomMember).toBe("abort_workroom_member");
 
     // 4 WS events
@@ -2774,6 +2777,8 @@ describe("Pending prompt queue contracts", () => {
       room_id: "rm-1a2b3c4d",
       coworker_id: "video-editor",
       handoff_summary: "Phase 1 cut approved",
+      mode: "graceful",
+      note: "Checkpoint before final render",
     };
     const refreshMemberCanon = new TextDecoder().decode(
       canonicalWriteBytes({
@@ -2786,7 +2791,26 @@ describe("Pending prompt queue contracts", () => {
       })
     );
     expect(refreshMemberCanon).toBe(
-      `{"action":"refresh_workroom_member","issued_at":1796220205,"machine_id":"m-01","nonce":"nonce-ref-1","payload":{"coworker_id":"video-editor","handoff_summary":"Phase 1 cut approved","room_id":"rm-1a2b3c4d"},"req_id":"req-ref-1"}`
+      `{"action":"refresh_workroom_member","issued_at":1796220205,"machine_id":"m-01","nonce":"nonce-ref-1","payload":{"coworker_id":"video-editor","handoff_summary":"Phase 1 cut approved","mode":"graceful","note":"Checkpoint before final render","room_id":"rm-1a2b3c4d"},"req_id":"req-ref-1"}`
+    );
+
+    const refreshAllPayload: RefreshWorkroomAllRequest = {
+      room_id: "rm-1a2b3c4d",
+      mode: "graceful",
+      note: "Sprint boundary rotation",
+    };
+    const refreshAllCanon = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-refall-1",
+        machine_id: "m-01",
+        action: ActionRefreshWorkroomAll,
+        issued_at: 1796220206,
+        nonce: "nonce-refall-1",
+        payload: refreshAllPayload,
+      })
+    );
+    expect(refreshAllCanon).toBe(
+      `{"action":"refresh_workroom_all","issued_at":1796220206,"machine_id":"m-01","nonce":"nonce-refall-1","payload":{"mode":"graceful","note":"Sprint boundary rotation","room_id":"rm-1a2b3c4d"},"req_id":"req-refall-1"}`
     );
 
     // VaultKeyManager.signWriteEnvelope Ed25519 verification for all 6 key write actions
@@ -2812,6 +2836,7 @@ describe("Pending prompt queue contracts", () => {
       [ActionTrustCoworker, trustPayload],
       [ActionAIDraftCoworker, aiDraftPayload],
       [ActionRefreshWorkroomMember, refreshMemberPayload],
+      [ActionRefreshWorkroomAll, refreshAllPayload],
     ];
     for (const [action, payload] of signedCases) {
       const env = await vm.signWriteEnvelope("m-01", action, payload);

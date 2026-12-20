@@ -42,6 +42,7 @@ type CoworkerService interface {
 	RemoveWorkroomMember(ctx context.Context, req protocol.RemoveWorkroomMemberRequest) (*protocol.RemoveWorkroomMemberResponse, error)
 	SetWorkroomLead(ctx context.Context, req protocol.SetWorkroomLeadRequest) (*protocol.SetWorkroomLeadResponse, error)
 	RefreshWorkroomMember(ctx context.Context, req protocol.RefreshWorkroomMemberRequest) (*protocol.RefreshWorkroomMemberResponse, error)
+	RefreshWorkroomAll(ctx context.Context, req protocol.RefreshWorkroomAllRequest) (*protocol.RefreshWorkroomAllResponse, error)
 	AbortWorkroomMember(ctx context.Context, req protocol.AbortWorkroomMemberRequest) (*protocol.AbortWorkroomMemberResponse, error)
 }
 
@@ -760,6 +761,31 @@ func (tc *TunnelClient) dispatchCoworkerWrite(ctx context.Context, env protocol.
 			return nil, rpcErr, true
 		}
 		tc.guard.RecordAudit(env.Action, "ok", fmt.Sprintf("room_id=%s coworker=%s", req.RoomID, req.CoworkerID))
+		return resp, nil, true
+
+	case protocol.ActionRefreshWorkroomAll:
+		cw := tc.coworkerService()
+		if cw == nil {
+			tc.guard.RecordAudit(env.Action, "rejected", "coworker_not_configured")
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "coworker manager not configured"}, true
+		}
+		var req protocol.RefreshWorkroomAllRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			tc.guard.RecordAudit(env.Action, "failed", "invalid_payload")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid refresh_workroom_all payload"}, true
+		}
+		req.RoomID = strings.TrimSpace(req.RoomID)
+		if req.RoomID == "" {
+			tc.guard.RecordAudit(env.Action, "failed", "missing_room_id")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "room_id is required"}, true
+		}
+		resp, err := cw.RefreshWorkroomAll(ctx, req)
+		if err != nil {
+			rpcErr := mapCoworkerError(err)
+			tc.guard.RecordAudit(env.Action, "failed", fmt.Sprintf("room_id=%s err=%s", req.RoomID, rpcErr.Code))
+			return nil, rpcErr, true
+		}
+		tc.guard.RecordAudit(env.Action, "ok", fmt.Sprintf("room_id=%s mode=%s", req.RoomID, resp.Mode))
 		return resp, nil, true
 
 	case protocol.ActionAbortWorkroomMember:

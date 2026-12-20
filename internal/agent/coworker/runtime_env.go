@@ -141,10 +141,18 @@ func (m *Manager) roomTokenDir() string {
 	return filepath.Join(m.globalDir, "workrooms", "_tokens")
 }
 
-// writeRoomTokenFile writes a 0600 per-room token file inside a 0700 directory,
-// refusing symlinks at both the directory and leaf file level.
-func (m *Manager) writeRoomTokenFile(roomID, token string) (string, error) {
+func memberTokenFilename(roomID, coworkerID string) string {
+	return roomID + "__" + coworkerID + ".tok"
+}
+
+// writeMemberTokenFile writes a 0600 per-member derived UDS token file inside a 0700
+// directory (<globalDir>/workrooms/_tokens/<roomID>__<coworkerID>.tok), refusing
+// symlinks at both the directory and leaf file level.
+func (m *Manager) writeMemberTokenFile(roomID, coworkerID, roomToken string) (string, error) {
 	if err := ValidateRoomID(roomID); err != nil {
+		return "", err
+	}
+	if err := ValidateCoworkerID(coworkerID); err != nil {
 		return "", err
 	}
 	workroomsDir := filepath.Join(m.globalDir, "workrooms")
@@ -155,7 +163,10 @@ func (m *Manager) writeRoomTokenFile(roomID, token string) (string, error) {
 	if err := ensureDirNoSymlink(tokenDir); err != nil {
 		return "", err
 	}
-	target := filepath.Join(tokenDir, roomID+".tok")
+	target := filepath.Join(tokenDir, memberTokenFilename(roomID, coworkerID))
+	if err := ensureContainedPath(tokenDir, target); err != nil {
+		return "", err
+	}
 	if info, err := os.Lstat(target); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 			return "", fmt.Errorf("symlink or non-regular token file not permitted at %q", target)
@@ -164,6 +175,7 @@ func (m *Manager) writeRoomTokenFile(roomID, token string) (string, error) {
 		return "", err
 	}
 
+	derived := DeriveMemberToken(roomToken, coworkerID)
 	tmp, err := os.CreateTemp(tokenDir, ".tok-*")
 	if err != nil {
 		return "", err
@@ -174,7 +186,7 @@ func (m *Manager) writeRoomTokenFile(roomID, token string) (string, error) {
 		_ = os.Remove(tmpPath)
 		return "", err
 	}
-	if _, err := tmp.WriteString(token + "\n"); err != nil {
+	if _, err := tmp.WriteString(derived + "\n"); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpPath)
 		return "", err
@@ -191,14 +203,47 @@ func (m *Manager) writeRoomTokenFile(roomID, token string) (string, error) {
 	return target, nil
 }
 
-// CleanupRoomTokenFile removes a workroom's local UDS token file if present.
+// CleanupMemberTokenFile removes a single member's derived UDS token file if present.
+func (m *Manager) CleanupMemberTokenFile(roomID, coworkerID string) {
+	if ValidateRoomID(roomID) != nil || ValidateCoworkerID(coworkerID) != nil {
+		return
+	}
+	tokenDir := m.roomTokenDir()
+	target := filepath.Join(tokenDir, memberTokenFilename(roomID, coworkerID))
+	if ensureContainedPath(tokenDir, target) != nil {
+		return
+	}
+	if fi, err := os.Lstat(target); err == nil && fi.Mode().IsRegular() {
+		_ = os.Remove(target)
+	}
+}
+
+// CleanupRoomTokenFile removes all local UDS token files belonging to a workroom
+// (both per-member `<roomID>__<coworkerID>.tok` files and any legacy `<roomID>.tok`).
 func (m *Manager) CleanupRoomTokenFile(roomID string) {
 	if ValidateRoomID(roomID) != nil {
 		return
 	}
-	target := filepath.Join(m.roomTokenDir(), roomID+".tok")
-	if fi, err := os.Lstat(target); err == nil && fi.Mode().IsRegular() {
-		_ = os.Remove(target)
+	dir := m.roomTokenDir()
+	info, err := os.Lstat(dir)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	memberPrefix := roomID + "__"
+	legacyName := roomID + ".tok"
+	for _, e := range entries {
+		name := e.Name()
+		if name != legacyName && !(strings.HasPrefix(name, memberPrefix) && strings.HasSuffix(name, ".tok")) {
+			continue
+		}
+		full := filepath.Join(dir, name)
+		if fi, statErr := os.Lstat(full); statErr == nil && fi.Mode().IsRegular() {
+			_ = os.Remove(full)
+		}
 	}
 }
 
@@ -217,10 +262,15 @@ func (m *Manager) cleanupStaleRoomTokenFiles(keepRoomIDs map[string]bool) {
 		if !strings.HasSuffix(name, ".tok") {
 			continue
 		}
-		roomID := strings.TrimSuffix(name, ".tok")
-		if keepRoomIDs[roomID] {
-			continue
+		base := strings.TrimSuffix(name, ".tok")
+		sepIdx := strings.Index(base, "__")
+		if sepIdx > 0 {
+			roomID := base[:sepIdx]
+			if keepRoomIDs[roomID] {
+				continue
+			}
 		}
+		// Remove stale room token files as well as any legacy bare `<roomID>.tok` files.
 		full := filepath.Join(dir, name)
 		if fi, statErr := os.Lstat(full); statErr == nil && fi.Mode().IsRegular() {
 			_ = os.Remove(full)

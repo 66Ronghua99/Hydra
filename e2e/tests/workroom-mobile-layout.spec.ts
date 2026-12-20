@@ -262,12 +262,38 @@ test.describe("Mobile 390×844 Coworkers & Embedded Member Live View Layout", ()
     ).toBeLessThanOrEqual(96);
     await expectNoHorizontalOverflow(page, "Member Live View");
 
-    // Mobile right-rail drawer remains reachable from member-view-right-rail-btn.
+    // Mobile right-rail drawer remains reachable from member-view-right-rail-btn,
+    // and its Members header + Refresh All + Invite Coworker stay strictly single-row (<= 32px / <= 28px).
     const memberRightRailBtn = page.getByTestId("member-view-right-rail-btn");
     await expect(memberRightRailBtn).toBeVisible();
     await memberRightRailBtn.click();
     const closeInfoDrawerBtn = page.getByRole("button", { name: "Close room info drawer" });
     await expect(closeInfoDrawerBtn).toBeVisible();
+    const drawerMembersHeader = page.locator('[data-testid="right-rail-members-header"]:visible');
+    const drawerMembersHeaderBox = await mustBoundingBox(
+      drawerMembersHeader,
+      "Mobile drawer right-rail-members-header (EN)",
+    );
+    expect(
+      drawerMembersHeaderBox.height,
+      "Mobile drawer Members header must stay single-row <= 32px",
+    ).toBeLessThanOrEqual(32);
+    const drawerRefreshAllBox = await mustBoundingBox(
+      drawerMembersHeader.getByTestId("right-rail-refresh-all-btn"),
+      "Mobile drawer right-rail-refresh-all-btn (EN)",
+    );
+    expect(
+      drawerRefreshAllBox.height,
+      "Mobile drawer Refresh All button must stay <= 28px",
+    ).toBeLessThanOrEqual(28);
+    const drawerInviteBox = await mustBoundingBox(
+      drawerMembersHeader.getByRole("button", { name: "Invite Coworker" }),
+      "Mobile drawer Invite Coworker button (EN)",
+    );
+    expect(
+      drawerInviteBox.height,
+      "Mobile drawer Invite Coworker button must stay <= 28px",
+    ).toBeLessThanOrEqual(28);
     await closeInfoDrawerBtn.click();
     await expect(closeInfoDrawerBtn).toBeHidden();
 

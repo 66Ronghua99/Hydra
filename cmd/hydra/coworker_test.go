@@ -13,7 +13,7 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
-func setupCoworkerUDSFixture(t *testing.T) (sockPath, roomID, roomToken, tokenFile string, mgr *coworker.Manager) {
+func setupCoworkerUDSFixture(t *testing.T) (sockPath, roomID, roomToken, leadTokenFile, devTokenFile string, mgr *coworker.Manager) {
 	t.Helper()
 	tmp := t.TempDir()
 	globalDir := filepath.Join(tmp, ".hydra")
@@ -70,9 +70,13 @@ func setupCoworkerUDSFixture(t *testing.T) (sockPath, roomID, roomToken, tokenFi
 	if err != nil {
 		t.Fatalf("GetWorkroomToken: %v", err)
 	}
-	tokenFile = filepath.Join(tmp, "room.tok")
-	if err := os.WriteFile(tokenFile, []byte(roomToken+"\n"), 0o600); err != nil {
-		t.Fatalf("write tokenFile: %v", err)
+	leadTokenFile = filepath.Join(tmp, "room__lead.tok")
+	if err := os.WriteFile(leadTokenFile, []byte(coworker.DeriveMemberToken(roomToken, "lead")+"\n"), 0o600); err != nil {
+		t.Fatalf("write leadTokenFile: %v", err)
+	}
+	devTokenFile = filepath.Join(tmp, "room__dev.tok")
+	if err := os.WriteFile(devTokenFile, []byte(coworker.DeriveMemberToken(roomToken, "dev")+"\n"), 0o600); err != nil {
+		t.Fatalf("write devTokenFile: %v", err)
 	}
 
 	srv := coworker.NewUDSServer(sockPath, mgr)
@@ -81,16 +85,16 @@ func setupCoworkerUDSFixture(t *testing.T) (sockPath, roomID, roomToken, tokenFi
 	}
 	t.Cleanup(func() { _ = srv.Close() })
 
-	return sockPath, roomID, roomToken, tokenFile, mgr
+	return sockPath, roomID, roomToken, leadTokenFile, devTokenFile, mgr
 }
 
 func TestCoworkerCLI_RoundTripEnvAndFlags(t *testing.T) {
-	sockPath, roomID, roomToken, tokenFile, _ := setupCoworkerUDSFixture(t)
+	sockPath, roomID, roomToken, _, devTokenFile, _ := setupCoworkerUDSFixture(t)
 
 	t.Setenv("HYDRA_COWORKER_SOCK", sockPath)
 	t.Setenv("HYDRA_WORKROOM_ID", roomID)
 	t.Setenv("HYDRA_COWORKER_ID", "lead")
-	t.Setenv("HYDRA_ROOM_TOKEN", roomToken)
+	t.Setenv("HYDRA_ROOM_TOKEN", coworker.DeriveMemberToken(roomToken, "lead"))
 
 	run := func(stdin string, args ...string) (string, error) {
 		var out bytes.Buffer
@@ -120,7 +124,7 @@ func TestCoworkerCLI_RoundTripEnvAndFlags(t *testing.T) {
 	}
 
 	// Dev sends a reply while still having unread messages -> verify piggybacked unread notice!
-	out, err = run("Replying from stdin", "--coworker", "dev", "--token-file", tokenFile, "send", "--to", "@lead")
+	out, err = run("Replying from stdin", "--coworker", "dev", "--token-file", devTokenFile, "send", "--to", "@lead")
 	if err != nil {
 		t.Fatalf("dev send via stdin failed: %v", err)
 	}
@@ -129,7 +133,7 @@ func TestCoworkerCLI_RoundTripEnvAndFlags(t *testing.T) {
 	}
 
 	// 3. inbox --peek does not advance watermark; inbox without --peek consumes.
-	peekOut, err := run("", "--coworker", "dev", "inbox", "--peek", "--json")
+	peekOut, err := run("", "--coworker", "dev", "--token-file", devTokenFile, "inbox", "--peek", "--json")
 	if err != nil {
 		t.Fatalf("inbox --peek failed: %v", err)
 	}
@@ -144,7 +148,7 @@ func TestCoworkerCLI_RoundTripEnvAndFlags(t *testing.T) {
 		t.Fatalf("expected 2 unread messages on peek, got %+v", peekResp)
 	}
 
-	consumeOut, err := run("", "--coworker", "dev", "inbox")
+	consumeOut, err := run("", "--coworker", "dev", "--token-file", devTokenFile, "inbox")
 	if err != nil {
 		t.Fatalf("inbox consume failed: %v", err)
 	}
@@ -152,7 +156,7 @@ func TestCoworkerCLI_RoundTripEnvAndFlags(t *testing.T) {
 		t.Fatalf("expected both messages in inbox output, got: %q", consumeOut)
 	}
 
-	emptyOut, err := run("", "--coworker", "dev", "inbox")
+	emptyOut, err := run("", "--coworker", "dev", "--token-file", devTokenFile, "inbox")
 	if err != nil {
 		t.Fatalf("second inbox failed: %v", err)
 	}
@@ -160,19 +164,42 @@ func TestCoworkerCLI_RoundTripEnvAndFlags(t *testing.T) {
 		t.Fatalf("expected empty inbox after consume, got: %q", emptyOut)
 	}
 
-	// 4. memory: both flag form (--append / --show) and preamble subcommand form (append / show)
+	// 4. memory: show --json, append (--append, positional, --body-file -), and atomic CAS replace
 	if _, err := run("", "memory", "--append", "Always verify Ed25519 signatures."); err != nil {
 		t.Fatalf("memory --append failed: %v", err)
 	}
-	if _, err := run("", "memory", "append", "Keep diffs minimal."); err != nil {
-		t.Fatalf("memory append failed: %v", err)
+	if _, err := run("Keep diffs minimal via stdin.", "memory", "append", "--body-file", "-"); err != nil {
+		t.Fatalf("memory append --body-file - failed: %v", err)
 	}
 	memOut, err := run("", "memory", "--show")
 	if err != nil {
 		t.Fatalf("memory --show failed: %v", err)
 	}
-	if !strings.Contains(memOut, "Always verify Ed25519 signatures.") || !strings.Contains(memOut, "Keep diffs minimal.") {
+	if !strings.Contains(memOut, "Always verify Ed25519 signatures.") || !strings.Contains(memOut, "Keep diffs minimal via stdin.") || !strings.Contains(memOut, "# sha256:") {
 		t.Fatalf("unexpected memory output: %q", memOut)
+	}
+	memJSONOut, err := run("", "memory", "show", "--json")
+	if err != nil {
+		t.Fatalf("memory show --json failed: %v", err)
+	}
+	var memJSON struct {
+		OK                bool   `json:"ok"`
+		MemoryMD          string `json:"memory_md"`
+		SHA256            string `json:"sha256"`
+		Bytes             int    `json:"bytes"`
+		LimitBytes        int    `json:"limit_bytes"`
+		InlineBudgetBytes int    `json:"inline_budget_bytes"`
+		PinnedPresent     bool   `json:"pinned_present"`
+	}
+	if err := json.Unmarshal([]byte(memJSONOut), &memJSON); err != nil || !memJSON.OK || memJSON.SHA256 == "" || memJSON.LimitBytes != coworker.MaxMemoryFileBytes {
+		t.Fatalf("unexpected memory show --json: err=%v resp=%+v", err, memJSON)
+	}
+	// Replace with stale hash must fail; replace with current hash must succeed.
+	if _, err := run("Compacted memory.", "memory", "replace", "--expected-hash", "deadbeef", "--body-file", "-"); err == nil {
+		t.Fatalf("expected CAS mismatch error on stale hash")
+	}
+	if repOut, err := run("- Compacted single rule.\n", "memory", "replace", "--expected-hash", memJSON.SHA256, "--body-file", "-"); err != nil || !strings.Contains(repOut, "Memory replaced.") {
+		t.Fatalf("memory replace failed: err=%v out=%q", err, repOut)
 	}
 
 	// 5. refresh
@@ -204,7 +231,7 @@ func TestCoworkerCLI_RoundTripEnvAndFlags(t *testing.T) {
 }
 
 func TestCoworkerCLI_AuthAndValidationErrors(t *testing.T) {
-	sockPath, roomID, _, _, _ := setupCoworkerUDSFixture(t)
+	sockPath, roomID, _, _, _, _ := setupCoworkerUDSFixture(t)
 	t.Setenv("HYDRA_COWORKER_SOCK", sockPath)
 	t.Setenv("HYDRA_WORKROOM_ID", roomID)
 	t.Setenv("HYDRA_COWORKER_ID", "lead")
@@ -224,11 +251,15 @@ func TestCoworkerCLI_AuthAndValidationErrors(t *testing.T) {
 }
 
 func TestCoworkerCLI_AtLeadAndStdinSummaryAndSpecialChars(t *testing.T) {
-	sockPath, roomID, _, tokenFile, mgr := setupCoworkerUDSFixture(t)
+	sockPath, roomID, _, leadTokenFile, devTokenFile, mgr := setupCoworkerUDSFixture(t)
 
 	run := func(coworkerID, stdin string, args ...string) (string, error) {
 		var out bytes.Buffer
-		full := append([]string{"--sock", sockPath, "--room", roomID, "--coworker", coworkerID, "--token-file", tokenFile}, args...)
+		tokFile := leadTokenFile
+		if coworkerID == "dev" {
+			tokFile = devTokenFile
+		}
+		full := append([]string{"--sock", sockPath, "--room", roomID, "--coworker", coworkerID, "--token-file", tokFile}, args...)
 		err := runCoworkerCmd(full, coworkerGlobalOverrides{
 			stdout: &out,
 			stdin:  strings.NewReader(stdin),

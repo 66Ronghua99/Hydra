@@ -441,7 +441,8 @@ var (
 	reRPCError     = regexp.MustCompile(`\[rpc-error:([^\]]+)\]`)
 	reWriteFile    = regexp.MustCompile(`\[write-file:([^:\]]+):([^\]]*)\]`)
 	reDraftOK      = regexp.MustCompile(`\[draft-ok:([a-z0-9_-]+):([^\]]+)\]`)
-	reCWPrefix     = regexp.MustCompile(`(?m)^\s*([^\n` + "`" + `]+?coworker --sock "[^"]+" --room "[^"]+" --coworker "[^"]+" --token-file "[^"]+")\s+send\b`)
+	reCWPrefix     = regexp.MustCompile(`(?m)^\s*([^\n` + "`" + `]+?coworker --sock "[^"]+" --room "[^"]+" --coworker "[^"]+" --token-file "[^"]+")\s+(?:send|memory|refresh)\b`)
+	reCWWrapupID   = regexp.MustCompile(`\[System Context Refresh — Graceful Wrap-up for @([a-z0-9_-]+)\s`)
 	reCWSend       = regexp.MustCompile(`\[cw-send:([^:\]]+):([^\]]*)\]`)
 	reCWSendB64    = regexp.MustCompile(`\[cw-send-b64:([^:\]]+):([A-Za-z0-9+/=_-]+)\]`)
 	reCWComplete   = regexp.MustCompile(`\[cw-complete:([^\]]+)\]`)
@@ -631,13 +632,50 @@ func (s *server) handlePrompt(st *sessionState, reqID json.RawMessage, promptTex
 		return
 	}
 
+	// Deterministic Graceful Refresh Phase 1 wrap-up: when prompted by the system
+	// wrap-up turn, execute real `hydra coworker memory append` and `hydra coworker refresh`
+	// so E2E proves durable MEMORY.md persistence and structured handoff summary rotation.
+	var cwOutputs []string
+	if cwPrefix != "" && strings.Contains(promptText, "[System Context Refresh — Graceful Wrap-up") {
+		memberID := "member"
+		if m := reCWWrapupID.FindStringSubmatch(promptText); len(m) == 2 {
+			memberID = strings.TrimSpace(m[1])
+		}
+		memEntry := fmt.Sprintf("- WRAPUP_MEMORY_FOR_%s: durable preference persisted before rotation.", memberID)
+		memScript := fmt.Sprintf("%s memory append --body-file - <<'HYDRA_QA_EOF'\n%s\nHYDRA_QA_EOF\n", cwPrefix, memEntry)
+		if out, err := runCoworkerShellCmd(ctx, cwd, memScript); err != nil {
+			s.writeError(reqID, -32002, "wrapup memory append failed: "+err.Error())
+			return
+		} else {
+			cwOutputs = append(cwOutputs, strings.TrimSpace(out))
+		}
+		handoffSummary := fmt.Sprintf("Graceful handoff from @%s: memory persisted and ready for next milestone.", memberID)
+		refScript := fmt.Sprintf("%s refresh --summary-file - <<'HYDRA_QA_EOF'\n%s\nHYDRA_QA_EOF\n", cwPrefix, handoffSummary)
+		if out, err := runCoworkerShellCmd(ctx, cwd, refScript); err != nil {
+			s.writeError(reqID, -32002, "wrapup refresh failed: "+err.Error())
+			return
+		} else {
+			cwOutputs = append(cwOutputs, strings.TrimSpace(out))
+		}
+		s.emitMessageAndPersist(st.ID, cwd, "WRAPUP_COMPLETE: "+strings.Join(cwOutputs, " | "))
+		s.writeResult(reqID, map[string]any{"stopReason": "end_turn"})
+		return
+	}
+
+	bootstrapCheck := fmt.Sprintf(
+		"has_wrapup_mem=%t has_handoff=%t has_data_fence=%t",
+		strings.Contains(promptText, "WRAPUP_MEMORY_FOR_"),
+		strings.Contains(promptText, "Graceful handoff from @"),
+		strings.Contains(promptText, `<evolved_memory trust="data_only">`),
+	)
+
 	// Deterministic Coworker CLI actions executed via /bin/sh with minimal PATH
 	// using the exact bootstrap preamble command and shell-safe <<'EOF' heredoc.
-	var cwOutputs []string
 	if cwPrefix != "" {
 		for _, m := range reCWSend.FindAllStringSubmatch(directiveText, -1) {
 			to, kind := parseCWTargetAndKind(m[1])
 			body := strings.ReplaceAll(m[2], "{{RECV_ATTACHMENTS}}", recvSummary)
+			body = strings.ReplaceAll(body, "{{BOOTSTRAP_CHECK}}", bootstrapCheck)
 			kindArg := ""
 			if kind != "" {
 				kindArg = fmt.Sprintf(" --kind %q", kind)

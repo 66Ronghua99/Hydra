@@ -444,8 +444,11 @@ func (c *coworkerClient) cmdRefresh(args []string) error {
 }
 
 func (c *coworkerClient) cmdMemory(args []string) error {
-	// Support both `hydra coworker memory show` / `append "<note>"` (preamble form)
-	// and `hydra coworker memory --show` / `--append "<note>"` (flag form).
+	// Support:
+	//   hydra coworker memory show [--json]
+	//   hydra coworker memory append [--body-file -|<path>] [--append "<note>"] [<note>]
+	//   hydra coworker memory replace --expected-hash <sha256> [--body-file -|<path> | --body "<md>"]
+	// and legacy flag form `hydra coworker memory --show` / `--append "<note>"`.
 	action := ""
 	entry := ""
 	rest := args
@@ -457,6 +460,9 @@ func (c *coworkerClient) cmdMemory(args []string) error {
 		case "append":
 			action = "append"
 			rest = rest[1:]
+		case "replace":
+			action = "replace"
+			rest = rest[1:]
 		}
 	}
 
@@ -464,33 +470,89 @@ func (c *coworkerClient) cmdMemory(args []string) error {
 	fs.SetOutput(io.Discard)
 	showFlag := fs.Bool("show", false, "Show current MEMORY.md")
 	appendFlag := fs.String("append", "", "Append note to MEMORY.md")
+	bodyFlag := fs.String("body", "", "Body content for append/replace")
+	bodyFile := fs.String("body-file", "", "Read content from file ('-' for stdin)")
+	expectedHash := fs.String("expected-hash", "", "Expected current SHA-256 hash for atomic CAS replace")
 	jsonFlag := fs.Bool("json", c.asJSON, "JSON output")
 	if err := fs.Parse(rest); err != nil {
 		return err
 	}
 
-	if *appendFlag != "" {
+	if *appendFlag != "" && action == "" {
 		action = "append"
 		entry = *appendFlag
-	} else if *showFlag {
+	} else if *showFlag && action == "" {
 		action = "show"
-	}
-	if action == "append" && strings.TrimSpace(entry) == "" && fs.NArg() > 0 {
-		entry = strings.Join(fs.Args(), " ")
 	}
 	if action == "" {
 		action = "show"
 	}
-	if action == "append" && strings.TrimSpace(entry) == "" {
-		return fmt.Errorf("memory append requires a non-empty note")
+
+	readBodyInput := func(inline string) (string, error) {
+		if bf := strings.TrimSpace(*bodyFile); bf != "" {
+			var (
+				b   []byte
+				err error
+			)
+			if bf == "-" {
+				b, err = io.ReadAll(c.stdin)
+			} else {
+				b, err = os.ReadFile(bf)
+			}
+			if err != nil {
+				return "", fmt.Errorf("read --body-file: %w", err)
+			}
+			return string(b), nil
+		}
+		if inline != "" {
+			return inline, nil
+		}
+		if *bodyFlag != "" {
+			return *bodyFlag, nil
+		}
+		if fs.NArg() > 0 {
+			return strings.Join(fs.Args(), " "), nil
+		}
+		if isStdinPiped(c.stdin) {
+			b, err := io.ReadAll(c.stdin)
+			if err != nil {
+				return "", fmt.Errorf("read stdin: %w", err)
+			}
+			return string(b), nil
+		}
+		return "", nil
 	}
 
 	payload := map[string]any{
 		"action": action,
 	}
-	if action == "append" {
-		payload["entry"] = entry
+	switch action {
+	case "show":
+		// no extra fields
+	case "append":
+		text, err := readBodyInput(entry)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(text) == "" {
+			return fmt.Errorf("memory append requires a non-empty note")
+		}
+		payload["entry"] = text
+	case "replace":
+		hash := strings.TrimSpace(*expectedHash)
+		if hash == "" {
+			return fmt.Errorf("memory replace requires --expected-hash <sha256>")
+		}
+		content, err := readBodyInput("")
+		if err != nil {
+			return err
+		}
+		payload["expected_hash"] = hash
+		payload["content"] = content
+	default:
+		return fmt.Errorf("unsupported memory action %q (want show, append, or replace)", action)
 	}
+
 	raw, err := c.doPost("/v1/coworker/memory", payload)
 	if err != nil {
 		return err
@@ -500,23 +562,34 @@ func (c *coworkerClient) cmdMemory(args []string) error {
 		return nil
 	}
 	var resp struct {
-		OK       bool   `json:"ok"`
-		MemoryMD string `json:"memory_md"`
+		OK                bool   `json:"ok"`
+		MemoryMD          string `json:"memory_md"`
+		SHA256            string `json:"sha256"`
+		Bytes             int    `json:"bytes"`
+		LimitBytes        int    `json:"limit_bytes"`
+		InlineBudgetBytes int    `json:"inline_budget_bytes"`
+		PinnedPresent     bool   `json:"pinned_present"`
 	}
 	_ = json.Unmarshal(raw, &resp)
-	if action == "append" {
-		fmt.Fprintln(c.stdout, "Memory updated.")
+	switch action {
+	case "append":
+		fmt.Fprintf(c.stdout, "Memory updated. # sha256:%s bytes:%d/%d\n", resp.SHA256, resp.Bytes, resp.LimitBytes)
+		return nil
+	case "replace":
+		fmt.Fprintf(c.stdout, "Memory replaced. # sha256:%s bytes:%d/%d\n", resp.SHA256, resp.Bytes, resp.LimitBytes)
+		return nil
+	default:
+		if resp.MemoryMD != "" {
+			fmt.Fprint(c.stdout, resp.MemoryMD)
+			if !strings.HasSuffix(resp.MemoryMD, "\n") {
+				fmt.Fprintln(c.stdout)
+			}
+		} else {
+			fmt.Fprintln(c.stdout, "(MEMORY.md is empty)")
+		}
+		fmt.Fprintf(c.stdout, "# sha256:%s bytes:%d/%d\n", resp.SHA256, resp.Bytes, resp.LimitBytes)
 		return nil
 	}
-	if resp.MemoryMD != "" {
-		fmt.Fprint(c.stdout, resp.MemoryMD)
-		if !strings.HasSuffix(resp.MemoryMD, "\n") {
-			fmt.Fprintln(c.stdout)
-		}
-	} else {
-		fmt.Fprintln(c.stdout, "(MEMORY.md is empty)")
-	}
-	return nil
 }
 
 func (c *coworkerClient) cmdIdle(args []string) error {

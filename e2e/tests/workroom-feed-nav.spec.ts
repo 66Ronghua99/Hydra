@@ -12,7 +12,11 @@ function listWorkroomTokenIds(qaEnv: QAEnvHandle): Set<string> {
     fs
       .readdirSync(tokensDir)
       .filter((f) => f.endsWith(".tok"))
-      .map((f) => f.slice(0, -4)),
+      .map((f) => {
+        const base = f.slice(0, -4);
+        const sep = base.indexOf("__");
+        return sep > 0 ? base.slice(0, sep) : base;
+      }),
   );
 }
 
@@ -27,7 +31,12 @@ function postCoworkerMessageViaCLI(
   },
 ): void {
   const sockPath = path.join(qaEnv.agentConfigDir, "coworker.sock");
-  const tokenFile = path.join(qaEnv.agentConfigDir, "workrooms", "_tokens", `${opts.roomId}.tok`);
+  const tokenFile = path.join(
+    qaEnv.agentConfigDir,
+    "workrooms",
+    "_tokens",
+    `${opts.roomId}__${opts.coworkerId}.tok`,
+  );
   const args = [
     "coworker",
     "--sock",

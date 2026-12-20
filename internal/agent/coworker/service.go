@@ -410,6 +410,11 @@ func (m *Manager) CreateWorkroom(ctx context.Context, req protocol.CreateWorkroo
 		cleanupWorktrees()
 		return nil, err
 	}
+	if tok, terr := m.store.GetWorkroomToken(room.ID); terr == nil && strings.TrimSpace(tok) != "" {
+		for _, mem := range room.Members {
+			_, _ = m.writeMemberTokenFile(room.ID, mem.CoworkerID, tok)
+		}
+	}
 
 	m.emitWorkroomUpdated(room)
 	return &protocol.CreateWorkroomResponse{
@@ -676,8 +681,11 @@ func (m *Manager) UnarchiveWorkroom(ctx context.Context, req protocol.UnarchiveW
 		return nil, fmt.Errorf("%w: workroom %q token is missing", ErrConflict, room.ID)
 	}
 
-	if _, err := m.writeRoomTokenFile(room.ID, roomToken); err != nil {
-		return nil, fmt.Errorf("restore workroom token file: %w", err)
+	for _, mem := range room.Members {
+		if _, err := m.writeMemberTokenFile(room.ID, mem.CoworkerID, roomToken); err != nil {
+			m.CleanupRoomTokenFile(room.ID)
+			return nil, fmt.Errorf("restore workroom token file: %w", err)
+		}
 	}
 
 	// Restore to paused (owner_paused) with archived_at = 0 & needs_owner_attention = false.
@@ -795,6 +803,9 @@ func (m *Manager) InviteWorkroomMember(_ context.Context, req protocol.InviteWor
 	if err != nil {
 		return nil, err
 	}
+	if tok, terr := m.store.GetWorkroomToken(room.ID); terr == nil && strings.TrimSpace(tok) != "" {
+		_, _ = m.writeMemberTokenFile(room.ID, added.CoworkerID, tok)
+	}
 
 	if req.SetAsLead {
 		leadID := added.CoworkerID
@@ -842,6 +853,7 @@ func (m *Manager) RemoveWorkroomMember(ctx context.Context, req protocol.RemoveW
 	m.mu.Unlock()
 
 	m.releaseEphemeralImagesForMember(room.ID, member.CoworkerID)
+	m.CleanupMemberTokenFile(room.ID, member.CoworkerID)
 
 	if err := m.store.RemoveWorkroomMember(room.ID, member.CoworkerID); err != nil {
 		return nil, err
@@ -890,21 +902,80 @@ func (m *Manager) SetWorkroomLead(_ context.Context, req protocol.SetWorkroomLea
 }
 
 func (m *Manager) RefreshWorkroomMember(ctx context.Context, req protocol.RefreshWorkroomMemberRequest) (*protocol.RefreshWorkroomMemberResponse, error) {
-	summary := strings.TrimSpace(req.HandoffSummary)
-	if summary == "" {
-		summary = "Owner requested manual context refresh."
+	if m.isReadOnly() {
+		return nil, fmt.Errorf("%w: machine is in read-only mode", ErrReadOnly)
 	}
-	if err := m.RequestRefresh(ctx, req.RoomID, req.CoworkerID, summary, ""); err != nil {
+	mode, err := normalizeRefreshMode(req.Mode)
+	if err != nil {
 		return nil, err
+	}
+	room, err := m.store.GetWorkroom(req.RoomID)
+	if err != nil {
+		return nil, err
+	}
+	if room.Status == WorkroomStatusArchived {
+		return nil, fmt.Errorf("%w: workroom %q is archived", ErrConflict, req.RoomID)
 	}
 	member, err := m.store.GetWorkroomMember(req.RoomID, req.CoworkerID)
 	if err != nil {
 		return nil, err
 	}
+
+	status, updated, err := m.refreshSingleMember(ctx, room, member, mode, req.Note, req.HandoffSummary)
+	if err != nil {
+		return nil, err
+	}
 	return &protocol.RefreshWorkroomMemberResponse{
 		OK:     true,
-		Member: member,
+		Mode:   mode,
+		Status: status,
+		Member: updated,
 	}, nil
+}
+
+func (m *Manager) RefreshWorkroomAll(ctx context.Context, req protocol.RefreshWorkroomAllRequest) (*protocol.RefreshWorkroomAllResponse, error) {
+	if m.isReadOnly() {
+		return nil, fmt.Errorf("%w: machine is in read-only mode", ErrReadOnly)
+	}
+	mode, err := normalizeRefreshMode(req.Mode)
+	if err != nil {
+		return nil, err
+	}
+	room, err := m.store.GetWorkroom(req.RoomID)
+	if err != nil {
+		return nil, err
+	}
+	if room.Status == WorkroomStatusArchived {
+		return nil, fmt.Errorf("%w: workroom %q is archived", ErrConflict, req.RoomID)
+	}
+
+	resp := &protocol.RefreshWorkroomAllResponse{
+		OK:   true,
+		Mode: mode,
+	}
+	for _, member := range room.Members {
+		status, _, rerr := m.refreshSingleMember(ctx, room, member, mode, req.Note, "")
+		if rerr != nil {
+			return nil, rerr
+		}
+		switch status {
+		case RefreshStatusWrappingUp:
+			resp.WrappingUp = append(resp.WrappingUp, member.CoworkerID)
+		case RefreshStatusQueued:
+			resp.Queued = append(resp.Queued, member.CoworkerID)
+		case RefreshStatusReset:
+			resp.Reset = append(resp.Reset, member.CoworkerID)
+		case RefreshStatusSkipped:
+			resp.Skipped = append(resp.Skipped, member.CoworkerID)
+		}
+	}
+	latest, err := m.store.GetWorkroom(room.ID)
+	if err != nil {
+		return nil, err
+	}
+	resp.Workroom = latest
+	m.emitWorkroomUpdated(latest)
+	return resp, nil
 }
 
 func (m *Manager) AbortWorkroomMember(ctx context.Context, req protocol.AbortWorkroomMemberRequest) (*protocol.AbortWorkroomMemberResponse, error) {

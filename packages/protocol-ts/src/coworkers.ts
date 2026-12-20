@@ -28,6 +28,7 @@ export const ActionInviteWorkroomMember = "invite_workroom_member" as const;
 export const ActionRemoveWorkroomMember = "remove_workroom_member" as const;
 export const ActionSetWorkroomLead = "set_workroom_lead" as const;
 export const ActionRefreshWorkroomMember = "refresh_workroom_member" as const;
+export const ActionRefreshWorkroomAll = "refresh_workroom_all" as const;
 export const ActionAbortWorkroomMember = "abort_workroom_member" as const;
 
 // WebSocket event constants
@@ -447,10 +448,38 @@ export interface SetWorkroomLeadRequest {
   lead_coworker_id: string;
 }
 
+export type WorkroomRefreshMode = "graceful" | "force";
+export type WorkroomRefreshStatus = "wrapping_up" | "queued" | "reset" | "skipped";
+
 export interface RefreshWorkroomMemberRequest {
   room_id: string;
   coworker_id: string;
   handoff_summary?: string;
+  mode?: WorkroomRefreshMode;
+  note?: string;
+}
+
+export interface RefreshWorkroomMemberResponse {
+  ok: boolean;
+  mode?: WorkroomRefreshMode;
+  status?: WorkroomRefreshStatus;
+  member: WorkroomMember;
+}
+
+export interface RefreshWorkroomAllRequest {
+  room_id: string;
+  mode?: WorkroomRefreshMode;
+  note?: string;
+}
+
+export interface RefreshWorkroomAllResponse {
+  ok: boolean;
+  mode?: WorkroomRefreshMode;
+  wrapping_up?: string[];
+  queued?: string[];
+  reset?: string[];
+  skipped?: string[];
+  workroom: WorkroomSummary;
 }
 
 export interface AbortWorkroomMemberRequest {

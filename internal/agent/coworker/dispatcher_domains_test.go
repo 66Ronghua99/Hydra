@@ -337,20 +337,27 @@ func TestResolveRuntimeWorkspaces(t *testing.T) {
 }
 
 func TestWriteRoomTokenFileAndEnsureDirNoSymlink(t *testing.T) {
-	t.Run("writes 0600 token file in 0700 dirs and cleans up", func(t *testing.T) {
+	t.Run("writes 0600 per-member derived token file in 0700 dirs and cleans up", func(t *testing.T) {
 		globalDir := t.TempDir()
 		mgr := &Manager{globalDir: globalDir}
 
-		tokPath, err := mgr.writeRoomTokenFile("rm-1234", "secret-tok-1")
+		tokPath, err := mgr.writeMemberTokenFile("rm-1234", "alice", "secret-tok-1")
 		if err != nil {
-			t.Fatalf("writeRoomTokenFile() error = %v", err)
+			t.Fatalf("writeMemberTokenFile() error = %v", err)
+		}
+		if filepath.Base(tokPath) != "rm-1234__alice.tok" {
+			t.Fatalf("token filename = %q, want rm-1234__alice.tok", filepath.Base(tokPath))
 		}
 		data, err := os.ReadFile(tokPath)
 		if err != nil {
 			t.Fatalf("ReadFile(%q) error = %v", tokPath, err)
 		}
-		if string(data) != "secret-tok-1\n" {
-			t.Fatalf("token file content = %q, want %q", string(data), "secret-tok-1\n")
+		wantDerived1 := DeriveMemberToken("secret-tok-1", "alice") + "\n"
+		if string(data) != wantDerived1 {
+			t.Fatalf("token file content = %q, want %q", string(data), wantDerived1)
+		}
+		if strings.Contains(string(data), "secret-tok-1") {
+			t.Fatalf("per-member token file must never store raw room token")
 		}
 
 		if fi, err := os.Lstat(tokPath); err != nil {
@@ -365,17 +372,26 @@ func TestWriteRoomTokenFileAndEnsureDirNoSymlink(t *testing.T) {
 		}
 
 		// Overwrite existing regular file cleanly.
-		if _, err := mgr.writeRoomTokenFile("rm-1234", "secret-tok-2"); err != nil {
-			t.Fatalf("overwrite writeRoomTokenFile() error = %v", err)
+		if _, err := mgr.writeMemberTokenFile("rm-1234", "alice", "secret-tok-2"); err != nil {
+			t.Fatalf("overwrite writeMemberTokenFile() error = %v", err)
 		}
 		data, _ = os.ReadFile(tokPath)
-		if string(data) != "secret-tok-2\n" {
-			t.Fatalf("overwritten content = %q, want %q", string(data), "secret-tok-2\n")
+		wantDerived2 := DeriveMemberToken("secret-tok-2", "alice") + "\n"
+		if string(data) != wantDerived2 {
+			t.Fatalf("overwritten content = %q, want %q", string(data), wantDerived2)
 		}
 
+		// Second member token file in same room is removed together by CleanupRoomTokenFile.
+		tokPathBob, err := mgr.writeMemberTokenFile("rm-1234", "bob", "secret-tok-2")
+		if err != nil {
+			t.Fatalf("writeMemberTokenFile(bob) error = %v", err)
+		}
 		mgr.CleanupRoomTokenFile("rm-1234")
 		if _, err := os.Lstat(tokPath); !os.IsNotExist(err) {
-			t.Fatalf("expected token file removed, got err=%v", err)
+			t.Fatalf("expected alice token file removed, got err=%v", err)
+		}
+		if _, err := os.Lstat(tokPathBob); !os.IsNotExist(err) {
+			t.Fatalf("expected bob token file removed, got err=%v", err)
 		}
 	})
 
@@ -392,7 +408,7 @@ func TestWriteRoomTokenFileAndEnsureDirNoSymlink(t *testing.T) {
 			t.Fatalf("Symlink error = %v", err)
 		}
 
-		if _, err := mgr.writeRoomTokenFile("rm-symdir", "tok"); err == nil {
+		if _, err := mgr.writeMemberTokenFile("rm-symdir", "alice", "tok"); err == nil {
 			t.Fatalf("expected error when _tokens dir is a symlink")
 		}
 	})
@@ -409,11 +425,11 @@ func TestWriteRoomTokenFileAndEnsureDirNoSymlink(t *testing.T) {
 		if err := os.WriteFile(victim, []byte("keep"), 0o600); err != nil {
 			t.Fatalf("WriteFile error = %v", err)
 		}
-		if err := os.Symlink(victim, filepath.Join(tokenDir, "rm-symfile.tok")); err != nil {
+		if err := os.Symlink(victim, filepath.Join(tokenDir, "rm-symfile__alice.tok")); err != nil {
 			t.Fatalf("Symlink error = %v", err)
 		}
 
-		if _, err := mgr.writeRoomTokenFile("rm-symfile", "tok"); err == nil {
+		if _, err := mgr.writeMemberTokenFile("rm-symfile", "alice", "tok"); err == nil {
 			t.Fatalf("expected error when leaf token file is a symlink")
 		}
 		got, _ := os.ReadFile(victim)

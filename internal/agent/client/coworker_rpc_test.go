@@ -276,7 +276,22 @@ func (s *stubCoworkerService) RefreshWorkroomMember(_ context.Context, req proto
 	}
 	return &protocol.RefreshWorkroomMemberResponse{
 		OK:     true,
+		Mode:   req.Mode,
+		Status: "wrapping_up",
 		Member: protocol.WorkroomMember{RoomID: req.RoomID, CoworkerID: req.CoworkerID},
+	}, nil
+}
+
+func (s *stubCoworkerService) RefreshWorkroomAll(_ context.Context, req protocol.RefreshWorkroomAllRequest) (*protocol.RefreshWorkroomAllResponse, error) {
+	s.record("refresh_workroom_all")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.RefreshWorkroomAllResponse{
+		OK:         true,
+		Mode:       req.Mode,
+		WrappingUp: []string{"dev"},
+		Workroom:   protocol.WorkroomSummary{ID: req.RoomID},
 	}, nil
 }
 
@@ -420,12 +435,13 @@ func TestCoworkerRPC_All4ReadAnd16SignedWrites(t *testing.T) {
 		{protocol.ActionInviteWorkroomMember, protocol.InviteWorkroomMemberRequest{RoomID: "rm-1", CoworkerID: "dev"}},
 		{protocol.ActionRemoveWorkroomMember, protocol.RemoveWorkroomMemberRequest{RoomID: "rm-1", CoworkerID: "dev"}},
 		{protocol.ActionSetWorkroomLead, protocol.SetWorkroomLeadRequest{RoomID: "rm-1", LeadCoworkerID: "dev"}},
-		{protocol.ActionRefreshWorkroomMember, protocol.RefreshWorkroomMemberRequest{RoomID: "rm-1", CoworkerID: "dev", HandoffSummary: "summary"}},
+		{protocol.ActionRefreshWorkroomMember, protocol.RefreshWorkroomMemberRequest{RoomID: "rm-1", CoworkerID: "dev", Mode: "graceful", Note: "milestone wrap"}},
+		{protocol.ActionRefreshWorkroomAll, protocol.RefreshWorkroomAllRequest{RoomID: "rm-1", Mode: "graceful", Note: "sprint rotation"}},
 		{protocol.ActionAbortWorkroomMember, protocol.AbortWorkroomMemberRequest{RoomID: "rm-1", CoworkerID: "dev"}},
 	}
 
-	if len(writeCases) != 18 {
-		t.Fatalf("expected 18 write actions, got %d", len(writeCases))
+	if len(writeCases) != 19 {
+		t.Fatalf("expected 19 write actions, got %d", len(writeCases))
 	}
 
 	for i, wc := range writeCases {

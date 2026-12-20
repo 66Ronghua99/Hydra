@@ -146,6 +146,13 @@ export function applyMemberStatusToWorkroom(
     return {
       ...m,
       ...ev.member,
+      // Go serializes empty strings with `omitempty`, so cleared runtime fields
+      // are absent from JSON and must overwrite stale client values explicitly.
+      session_id: ev.member.session_id ?? "",
+      session_agent_type: ev.member.session_agent_type ?? "",
+      last_error: ev.member.last_error ?? "",
+      consecutive_failures: ev.member.consecutive_failures ?? 0,
+      pending_refresh_summary: ev.member.pending_refresh_summary ?? "",
       unread_count: ev.member.unread_count ?? 0,
       sessions: ev.member.sessions ?? m.sessions,
     };
