@@ -1,5 +1,5 @@
 import React, { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
-import { Sparkles, Terminal } from "lucide-react";
+import { SlidersHorizontal, Sparkles, Terminal } from "lucide-react";
 import type { SlashCommand } from "@hydra/protocol";
 import { hasModifierKey } from "../utils/composerKeyboard.js";
 import { filterSlashCommands } from "../utils/slashCommand.js";
@@ -43,11 +43,13 @@ export function resolveSlashPopoverKeyAction(
   return { type: "passthrough" };
 }
 
+export type SlashSelectMode = "execute" | "complete";
+
 interface Props {
   commands: SlashCommand[];
   trigger: "/" | "$";
   query: string;
-  onSelect: (cmd: SlashCommand) => void;
+  onSelect: (cmd: SlashCommand, mode?: SlashSelectMode) => void;
   onClose: () => void;
 }
 
@@ -99,7 +101,7 @@ export const SlashCommandPopover = forwardRef<SlashCommandPopoverHandle, Props>(
           } else if (action.type === "move") {
             setActiveIdx(action.nextIdx);
           } else if (action.type === "select") {
-            onSelect(action.cmd);
+            onSelect(action.cmd, e.key === "Tab" ? "complete" : "execute");
           }
           return true;
         },
@@ -119,23 +121,27 @@ export const SlashCommandPopover = forwardRef<SlashCommandPopoverHandle, Props>(
     const renderRow = (cmd: SlashCommand, flatIdx: number) => {
       const isActive = flatIdx === activeIdx;
       const isSkill = cmd.kind === "skill";
+      const isControl = cmd.kind === "control";
       return (
         <button
           key={`${cmd.kind}:${cmd.name}`}
           type="button"
           role="option"
           aria-selected={isActive}
+          data-testid={isControl ? `slash-control-${cmd.name}` : undefined}
           onMouseEnter={() => setActiveIdx(flatIdx)}
           onMouseDown={(e) => {
             // Keep textarea focus intact while clicking an option.
             e.preventDefault();
-            onSelect(cmd);
+            onSelect(cmd, "execute");
           }}
           className={`w-full flex items-start gap-2 px-2.5 py-1.5 text-left text-xs transition ${
             isActive ? "bg-accent-subtle text-fg" : "text-fg-secondary hover:bg-hover hover:text-fg"
           }`}
         >
-          {isSkill ? (
+          {isControl ? (
+            <SlidersHorizontal className="h-3.5 w-3.5 text-accent-text shrink-0 mt-0.5" />
+          ) : isSkill ? (
             <Sparkles className="h-3.5 w-3.5 text-warning shrink-0 mt-0.5" />
           ) : (
             <Terminal className="h-3.5 w-3.5 text-info shrink-0 mt-0.5" />
@@ -160,8 +166,9 @@ export const SlashCommandPopover = forwardRef<SlashCommandPopoverHandle, Props>(
       );
     };
 
-    const cmdOffset = 0;
-    const skillOffset = grouped.commands.length;
+    const controlOffset = 0;
+    const cmdOffset = grouped.controls.length;
+    const skillOffset = grouped.controls.length + grouped.commands.length;
 
     return (
       <div
@@ -182,6 +189,15 @@ export const SlashCommandPopover = forwardRef<SlashCommandPopoverHandle, Props>(
         {entries.length === 0 && (
           <div className="px-2.5 py-2 text-[11px] text-fg-muted">
             {trigger === "$" ? t("chat.popover.noMatchSkills") : t("chat.popover.noMatchCommands")}
+          </div>
+        )}
+
+        {grouped.controls.length > 0 && (
+          <div data-testid="slash-group-controls">
+            <div className="px-2.5 pt-1.5 pb-0.5 text-[9.5px] font-semibold uppercase tracking-wider text-accent-text">
+              {t("chat.popover.hydraControls")}
+            </div>
+            {grouped.controls.map((cmd, idx) => renderRow(cmd, controlOffset + idx))}
           </div>
         )}
 

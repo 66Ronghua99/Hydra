@@ -348,6 +348,7 @@ func TestIsControlWriteAction(t *testing.T) {
 		ActionTakeoverNative,
 		ActionRewindSession,
 		ActionForkSession,
+		ActionRenameSession,
 		ActionCancelQueuedPrompt,
 		ActionInsertQueuedPrompt,
 	}

@@ -8,6 +8,7 @@ export interface ActiveSlashTrigger {
 }
 
 export interface FilteredSlashCommands {
+  controls: SlashCommand[];
   commands: SlashCommand[];
   skills: SlashCommand[];
   flat: SlashCommand[];
@@ -83,7 +84,7 @@ function matchScore(cmd: SlashCommand, q: string): number | null {
 }
 
 /**
- * Filters and groups slash commands and skills for the popover.
+ * Filters and groups Hydra control commands, CLI commands, and skills for the popover.
  * When triggered via `$`, restricts results to `kind === "skill"`.
  */
 export function filterSlashCommands(
@@ -95,11 +96,13 @@ export function filterSlashCommands(
   const q = query.trim().toLowerCase();
 
   if (!q) {
-    const commands = pool.filter((c) => c.kind !== "skill");
+    const controls = pool.filter((c) => c.kind === "control");
+    const commands = pool.filter((c) => c.kind !== "skill" && c.kind !== "control");
     const skills = pool.filter((c) => c.kind === "skill");
-    return { commands, skills, flat: [...commands, ...skills] };
+    return { controls, commands, skills, flat: [...controls, ...commands, ...skills] };
   }
 
+  const scoredControls: Array<{ cmd: SlashCommand; score: number; idx: number }> = [];
   const scoredCommands: Array<{ cmd: SlashCommand; score: number; idx: number }> = [];
   const scoredSkills: Array<{ cmd: SlashCommand; score: number; idx: number }> = [];
 
@@ -107,7 +110,9 @@ export function filterSlashCommands(
     const score = matchScore(cmd, q);
     if (score === null) return;
     const item = { cmd, score, idx };
-    if (cmd.kind === "skill") {
+    if (cmd.kind === "control") {
+      scoredControls.push(item);
+    } else if (cmd.kind === "skill") {
       scoredSkills.push(item);
     } else {
       scoredCommands.push(item);
@@ -119,12 +124,14 @@ export function filterSlashCommands(
     b: { score: number; idx: number }
   ) => (a.score !== b.score ? a.score - b.score : a.idx - b.idx);
 
+  scoredControls.sort(byScoreThenOrder);
   scoredCommands.sort(byScoreThenOrder);
   scoredSkills.sort(byScoreThenOrder);
 
+  const controls = scoredControls.map((x) => x.cmd);
   const commands = scoredCommands.map((x) => x.cmd);
   const skills = scoredSkills.map((x) => x.cmd);
-  return { commands, skills, flat: [...commands, ...skills] };
+  return { controls, commands, skills, flat: [...controls, ...commands, ...skills] };
 }
 
 /**
