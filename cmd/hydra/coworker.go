@@ -174,7 +174,7 @@ func runCoworkerCmd(args []string, overrides coworkerGlobalOverrides) error {
 	}
 	rem := fs.Args()
 	if len(rem) < 1 {
-		return fmt.Errorf("usage: hydra coworker <send|inbox|refresh|memory|idle|complete> [flags]")
+		return fmt.Errorf("usage: hydra coworker <send|inbox|refresh|memory|room-memory|idle|complete> [flags]")
 	}
 
 	resolvedToken := strings.TrimSpace(*token)
@@ -207,12 +207,14 @@ func runCoworkerCmd(args []string, overrides coworkerGlobalOverrides) error {
 		return cc.cmdRefresh(subArgs)
 	case "memory":
 		return cc.cmdMemory(subArgs)
+	case "room-memory":
+		return cc.cmdRoomMemory(subArgs)
 	case "idle":
 		return cc.cmdIdle(subArgs)
 	case "complete":
 		return cc.cmdComplete(subArgs)
 	default:
-		return fmt.Errorf("unknown coworker subcommand %q (expected send, inbox, refresh, memory, idle, or complete)", sub)
+		return fmt.Errorf("unknown coworker subcommand %q (expected send, inbox, refresh, memory, room-memory, idle, or complete)", sub)
 	}
 }
 
@@ -444,10 +446,18 @@ func (c *coworkerClient) cmdRefresh(args []string) error {
 }
 
 func (c *coworkerClient) cmdMemory(args []string) error {
+	return c.cmdMemoryEndpoint(args, "/v1/coworker/memory", "MEMORY.md", false)
+}
+
+func (c *coworkerClient) cmdRoomMemory(args []string) error {
+	return c.cmdMemoryEndpoint(args, "/v1/coworker/room-memory", "ROOM_MEMORY.md", true)
+}
+
+func (c *coworkerClient) cmdMemoryEndpoint(args []string, endpoint, docName string, isRoom bool) error {
 	// Support:
-	//   hydra coworker memory show [--json]
-	//   hydra coworker memory append [--body-file -|<path>] [--append "<note>"] [<note>]
-	//   hydra coworker memory replace --expected-hash <sha256> [--body-file -|<path> | --body "<md>"]
+	//   hydra coworker (memory|room-memory) show [--json]
+	//   hydra coworker (memory|room-memory) append [--body-file -|<path>] [--append "<note>"] [<note>]
+	//   hydra coworker (memory|room-memory) replace --expected-hash <sha256> [--body-file -|<path> | --body "<md>"]
 	// and legacy flag form `hydra coworker memory --show` / `--append "<note>"`.
 	action := ""
 	entry := ""
@@ -468,8 +478,8 @@ func (c *coworkerClient) cmdMemory(args []string) error {
 
 	fs := flag.NewFlagSet("coworker memory", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	showFlag := fs.Bool("show", false, "Show current MEMORY.md")
-	appendFlag := fs.String("append", "", "Append note to MEMORY.md")
+	showFlag := fs.Bool("show", false, "Show current "+docName)
+	appendFlag := fs.String("append", "", "Append note to "+docName)
 	bodyFlag := fs.String("body", "", "Body content for append/replace")
 	bodyFile := fs.String("body-file", "", "Read content from file ('-' for stdin)")
 	expectedHash := fs.String("expected-hash", "", "Expected current SHA-256 hash for atomic CAS replace")
@@ -535,13 +545,13 @@ func (c *coworkerClient) cmdMemory(args []string) error {
 			return err
 		}
 		if strings.TrimSpace(text) == "" {
-			return fmt.Errorf("memory append requires a non-empty note")
+			return fmt.Errorf("%s append requires a non-empty note", docName)
 		}
 		payload["entry"] = text
 	case "replace":
 		hash := strings.TrimSpace(*expectedHash)
 		if hash == "" {
-			return fmt.Errorf("memory replace requires --expected-hash <sha256>")
+			return fmt.Errorf("%s replace requires --expected-hash <sha256>", docName)
 		}
 		content, err := readBodyInput("")
 		if err != nil {
@@ -553,7 +563,7 @@ func (c *coworkerClient) cmdMemory(args []string) error {
 		return fmt.Errorf("unsupported memory action %q (want show, append, or replace)", action)
 	}
 
-	raw, err := c.doPost("/v1/coworker/memory", payload)
+	raw, err := c.doPost(endpoint, payload)
 	if err != nil {
 		return err
 	}
@@ -562,21 +572,29 @@ func (c *coworkerClient) cmdMemory(args []string) error {
 		return nil
 	}
 	var resp struct {
-		OK                bool   `json:"ok"`
-		MemoryMD          string `json:"memory_md"`
-		SHA256            string `json:"sha256"`
-		Bytes             int    `json:"bytes"`
-		LimitBytes        int    `json:"limit_bytes"`
-		InlineBudgetBytes int    `json:"inline_budget_bytes"`
-		PinnedPresent     bool   `json:"pinned_present"`
+		OK                     bool   `json:"ok"`
+		MemoryMD               string `json:"memory_md"`
+		SHA256                 string `json:"sha256"`
+		Bytes                  int    `json:"bytes"`
+		LimitBytes             int    `json:"limit_bytes"`
+		InlineBudgetBytes      int    `json:"inline_budget_bytes"`
+		PinnedPresent          bool   `json:"pinned_present"`
+		Staged                 bool   `json:"staged"`
+		CandidateID            int64  `json:"candidate_id"`
+		FlaggedReason          string `json:"flagged_reason"`
+		PendingCandidatesCount int    `json:"pending_candidates_count"`
 	}
 	_ = json.Unmarshal(raw, &resp)
 	switch action {
 	case "append":
-		fmt.Fprintf(c.stdout, "Memory updated. # sha256:%s bytes:%d/%d\n", resp.SHA256, resp.Bytes, resp.LimitBytes)
+		if !isRoom && resp.Staged {
+			fmt.Fprintf(c.stdout, "Memory candidate #%d staged for Owner promotion (active in this workroom). # pending_candidates:%d\n", resp.CandidateID, resp.PendingCandidatesCount)
+			return nil
+		}
+		fmt.Fprintf(c.stdout, "%s updated. # sha256:%s bytes:%d/%d\n", docName, resp.SHA256, resp.Bytes, resp.LimitBytes)
 		return nil
 	case "replace":
-		fmt.Fprintf(c.stdout, "Memory replaced. # sha256:%s bytes:%d/%d\n", resp.SHA256, resp.Bytes, resp.LimitBytes)
+		fmt.Fprintf(c.stdout, "%s replaced. # sha256:%s bytes:%d/%d\n", docName, resp.SHA256, resp.Bytes, resp.LimitBytes)
 		return nil
 	default:
 		if resp.MemoryMD != "" {
@@ -585,9 +603,13 @@ func (c *coworkerClient) cmdMemory(args []string) error {
 				fmt.Fprintln(c.stdout)
 			}
 		} else {
-			fmt.Fprintln(c.stdout, "(MEMORY.md is empty)")
+			fmt.Fprintf(c.stdout, "(%s is empty)\n", docName)
 		}
-		fmt.Fprintf(c.stdout, "# sha256:%s bytes:%d/%d\n", resp.SHA256, resp.Bytes, resp.LimitBytes)
+		if !isRoom && resp.PendingCandidatesCount > 0 {
+			fmt.Fprintf(c.stdout, "# sha256:%s bytes:%d/%d pending_candidates:%d\n", resp.SHA256, resp.Bytes, resp.LimitBytes, resp.PendingCandidatesCount)
+		} else {
+			fmt.Fprintf(c.stdout, "# sha256:%s bytes:%d/%d\n", resp.SHA256, resp.Bytes, resp.LimitBytes)
+		}
 		return nil
 	}
 }

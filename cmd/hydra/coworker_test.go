@@ -89,7 +89,7 @@ func setupCoworkerUDSFixture(t *testing.T) (sockPath, roomID, roomToken, leadTok
 }
 
 func TestCoworkerCLI_RoundTripEnvAndFlags(t *testing.T) {
-	sockPath, roomID, roomToken, _, devTokenFile, _ := setupCoworkerUDSFixture(t)
+	sockPath, roomID, roomToken, _, devTokenFile, mgr := setupCoworkerUDSFixture(t)
 
 	t.Setenv("HYDRA_COWORKER_SOCK", sockPath)
 	t.Setenv("HYDRA_WORKROOM_ID", roomID)
@@ -164,18 +164,20 @@ func TestCoworkerCLI_RoundTripEnvAndFlags(t *testing.T) {
 		t.Fatalf("expected empty inbox after consume, got: %q", emptyOut)
 	}
 
-	// 4. memory: show --json, append (--append, positional, --body-file -), and atomic CAS replace
-	if _, err := run("", "memory", "--append", "Always verify Ed25519 signatures."); err != nil {
-		t.Fatalf("memory --append failed: %v", err)
+	// 4. memory: append stages L2 candidates (does not pollute global MEMORY.md), show --json reports pending_candidates_count, and atomic CAS replace updates global MEMORY.md
+	appOut1, err := run("", "memory", "--append", "Always verify Ed25519 signatures.")
+	if err != nil || !strings.Contains(appOut1, "staged for Owner promotion") {
+		t.Fatalf("memory --append failed: err=%v out=%q", err, appOut1)
 	}
-	if _, err := run("Keep diffs minimal via stdin.", "memory", "append", "--body-file", "-"); err != nil {
-		t.Fatalf("memory append --body-file - failed: %v", err)
+	appOut2, err := run("Keep diffs minimal via stdin.", "memory", "append", "--body-file", "-")
+	if err != nil || !strings.Contains(appOut2, "pending_candidates:2") {
+		t.Fatalf("memory append --body-file - failed: err=%v out=%q", err, appOut2)
 	}
 	memOut, err := run("", "memory", "--show")
 	if err != nil {
 		t.Fatalf("memory --show failed: %v", err)
 	}
-	if !strings.Contains(memOut, "Always verify Ed25519 signatures.") || !strings.Contains(memOut, "Keep diffs minimal via stdin.") || !strings.Contains(memOut, "# sha256:") {
+	if !strings.Contains(memOut, "# sha256:") || !strings.Contains(memOut, "pending_candidates:2") {
 		t.Fatalf("unexpected memory output: %q", memOut)
 	}
 	memJSONOut, err := run("", "memory", "show", "--json")
@@ -183,23 +185,66 @@ func TestCoworkerCLI_RoundTripEnvAndFlags(t *testing.T) {
 		t.Fatalf("memory show --json failed: %v", err)
 	}
 	var memJSON struct {
-		OK                bool   `json:"ok"`
-		MemoryMD          string `json:"memory_md"`
-		SHA256            string `json:"sha256"`
-		Bytes             int    `json:"bytes"`
-		LimitBytes        int    `json:"limit_bytes"`
-		InlineBudgetBytes int    `json:"inline_budget_bytes"`
-		PinnedPresent     bool   `json:"pinned_present"`
+		OK                     bool   `json:"ok"`
+		MemoryMD               string `json:"memory_md"`
+		SHA256                 string `json:"sha256"`
+		Bytes                  int    `json:"bytes"`
+		LimitBytes             int    `json:"limit_bytes"`
+		InlineBudgetBytes      int    `json:"inline_budget_bytes"`
+		PinnedPresent          bool   `json:"pinned_present"`
+		PendingCandidatesCount int    `json:"pending_candidates_count"`
 	}
-	if err := json.Unmarshal([]byte(memJSONOut), &memJSON); err != nil || !memJSON.OK || memJSON.SHA256 == "" || memJSON.LimitBytes != coworker.MaxMemoryFileBytes {
+	if err := json.Unmarshal([]byte(memJSONOut), &memJSON); err != nil || !memJSON.OK || memJSON.SHA256 == "" || memJSON.LimitBytes != coworker.MaxMemoryFileBytes || memJSON.PendingCandidatesCount != 2 {
 		t.Fatalf("unexpected memory show --json: err=%v resp=%+v", err, memJSON)
 	}
-	// Replace with stale hash must fail; replace with current hash must succeed.
+	// Replace on empty MEMORY.md or with stale hash must fail; after seeding global MEMORY.md,
+	// a valid shrinking compaction with current hash must succeed.
 	if _, err := run("Compacted memory.", "memory", "replace", "--expected-hash", "deadbeef", "--body-file", "-"); err == nil {
 		t.Fatalf("expected CAS mismatch error on stale hash")
 	}
-	if repOut, err := run("- Compacted single rule.\n", "memory", "replace", "--expected-hash", memJSON.SHA256, "--body-file", "-"); err != nil || !strings.Contains(repOut, "Memory replaced.") {
+	if _, err := run("- Cannot write to empty MEMORY.md via replace.\n", "memory", "replace", "--expected-hash", memJSON.SHA256, "--body-file", "-"); err == nil {
+		t.Fatalf("expected error replacing empty MEMORY.md via coworker replace")
+	}
+	seedMem := "- Verbose initial global memory entry one.\n- Verbose initial global memory entry two.\n"
+	if _, err := mgr.UpdateCoworker(context.Background(), protocol.UpdateCoworkerRequest{
+		ID:       "lead",
+		MemoryMD: &seedMem,
+	}); err != nil {
+		t.Fatalf("seed lead MEMORY.md: %v", err)
+	}
+	seededJSONOut, err := run("", "memory", "show", "--json")
+	if err != nil {
+		t.Fatalf("memory show --json after seed failed: %v", err)
+	}
+	if err := json.Unmarshal([]byte(seededJSONOut), &memJSON); err != nil || !memJSON.OK || memJSON.SHA256 == "" {
+		t.Fatalf("unexpected seeded memory show --json: err=%v resp=%+v", err, memJSON)
+	}
+	if repOut, err := run("- Compacted single rule.\n", "memory", "replace", "--expected-hash", memJSON.SHA256, "--body-file", "-"); err != nil || !strings.Contains(repOut, "MEMORY.md replaced.") {
 		t.Fatalf("memory replace failed: err=%v out=%q", err, repOut)
+	}
+
+	// 4b. room-memory (as dev): show, append (--body-file -), and atomic CAS replace on shared ROOM_MEMORY.md
+	if rmAppOut, err := run("- Branch convention: PR to origin/dev", "--coworker", "dev", "--token-file", devTokenFile, "room-memory", "append", "--body-file", "-"); err != nil || !strings.Contains(rmAppOut, "ROOM_MEMORY.md updated.") {
+		t.Fatalf("room-memory append failed: err=%v out=%q", err, rmAppOut)
+	}
+	rmShowJSON, err := run("", "--coworker", "dev", "--token-file", devTokenFile, "room-memory", "show", "--json")
+	if err != nil {
+		t.Fatalf("room-memory show --json failed: %v", err)
+	}
+	var rmJSON struct {
+		OK                bool   `json:"ok"`
+		MemoryMD          string `json:"memory_md"`
+		SHA256            string `json:"sha256"`
+		InlineBudgetBytes int    `json:"inline_budget_bytes"`
+	}
+	if err := json.Unmarshal([]byte(rmShowJSON), &rmJSON); err != nil || !rmJSON.OK || !strings.Contains(rmJSON.MemoryMD, "PR to origin/dev") || rmJSON.InlineBudgetBytes != coworker.MaxInlineRoomMemoryBytes {
+		t.Fatalf("unexpected room-memory show --json: err=%v resp=%+v", err, rmJSON)
+	}
+	if _, err := run("- stale", "--coworker", "dev", "--token-file", devTokenFile, "room-memory", "replace", "--expected-hash", "0000", "--body-file", "-"); err == nil {
+		t.Fatalf("expected room-memory CAS mismatch error")
+	}
+	if rmRepOut, err := run("- Compacted room consensus.\n", "--coworker", "dev", "--token-file", devTokenFile, "room-memory", "replace", "--expected-hash", rmJSON.SHA256, "--body-file", "-"); err != nil || !strings.Contains(rmRepOut, "ROOM_MEMORY.md replaced.") {
+		t.Fatalf("room-memory replace failed: err=%v out=%q", err, rmRepOut)
 	}
 
 	// 5. refresh

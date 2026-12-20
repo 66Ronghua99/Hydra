@@ -1,7 +1,17 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { expect, loginAndUnlock, setMachineMode, test } from "../src/fixtures.js";
 import type { Page } from "@playwright/test";
+
+function queryPendingCandidates(dbPath: string, coworkerId: string): string {
+  if (!fs.existsSync(dbPath)) return "";
+  return execFileSync(
+    "sqlite3",
+    [dbPath, `SELECT entry_md FROM coworker_memory_candidates WHERE coworker_id='${coworkerId}' AND status='pending';`],
+    { encoding: "utf8" },
+  );
+}
 
 async function openCoworkersView(page: Page): Promise<void> {
   const navBtn = page.getByRole("button", { name: /Coworkers/i }).first();
@@ -148,13 +158,19 @@ test.describe("Workroom Graceful Refresh, Refresh All, Force Reset & Memory Evol
       timeout: 20_000,
     });
 
-    // Verify MEMORY.md on disk really received the wrap-up entry written via per-member derived UDS token!
-    const devMemoryPath = path.join(qaEnv.agentConfigDir, "coworkers", "gr-dev", "MEMORY.md");
+    // Verify the wrap-up `memory append` entry was staged in coworker_memory_candidates
+    // (preserving cross-room isolation by NOT polluting global MEMORY.md until Owner promotes it),
+    // while still being inherited seamlessly in this room after Graceful Refresh!
+    const coworkersDB = path.join(qaEnv.agentConfigDir, "coworkers.db");
     await expect
-      .poll(() => (fs.existsSync(devMemoryPath) ? fs.readFileSync(devMemoryPath, "utf8") : ""), {
+      .poll(() => queryPendingCandidates(coworkersDB, "gr-dev"), {
         timeout: 10_000,
       })
       .toContain("WRAPUP_MEMORY_FOR_gr-dev: durable preference persisted before rotation.");
+
+    const devMemoryPath = path.join(qaEnv.agentConfigDir, "coworkers", "gr-dev", "MEMORY.md");
+    const globalMem = fs.existsSync(devMemoryPath) ? fs.readFileSync(devMemoryPath, "utf8") : "";
+    expect(globalMem).not.toContain("WRAPUP_MEMORY_FOR_gr-dev");
 
     // 5. Wake @gr-dev in a brand-new session and assert the fresh session's bootstrap preamble
     //    actually received BOTH the newly persisted MEMORY.md (inside data_only fence) AND the real handoff_summary!

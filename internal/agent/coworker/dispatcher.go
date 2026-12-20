@@ -153,6 +153,7 @@ type Manager struct {
 	onNotifyOwner          func(roomID, title, body string)
 
 	mu                       sync.Mutex
+	roomMemMu                sync.Mutex
 	ctx                      context.Context
 	cancel                   context.CancelFunc
 	wg                       sync.WaitGroup
@@ -1207,12 +1208,16 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 		if cowDir != "" {
 			memPath = filepath.Join(cowDir, coworkerMemoryFile)
 		}
+		roomMem, _ := m.ReadRoomMemory(room.ID)
+		pendingCands, _ := m.store.ListPendingCandidatesForRoom(member.ScopeRoot, member.CoworkerID, room.ID)
 		preamble := BuildBootstrapPreamble(BootstrapPreambleInput{
-			Room:             room,
-			Member:           member,
-			Blueprint:        detail,
-			MemoryPath:       memPath,
-			ScratchDir:       scratchDir,
+			Room:              room,
+			Member:            member,
+			Blueprint:         detail,
+			MemoryPath:        memPath,
+			RoomMemoryMD:      roomMem,
+			PendingCandidates: pendingCands,
+			ScratchDir:        scratchDir,
 			HandoffSummary:   handoffSummary,
 			CoworkerSockPath: m.sockPath,
 			TokenFilePath:    tokenFilePath,

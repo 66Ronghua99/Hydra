@@ -2533,9 +2533,16 @@ func TestIsKnownActionCoversCoworkerRPCs(t *testing.T) {
 		protocol.ActionRefreshWorkroomMember,
 		protocol.ActionRefreshWorkroomAll,
 		protocol.ActionAbortWorkroomMember,
+		protocol.ActionGetWorkroomMemory,
+		protocol.ActionListMemoryCandidates,
+		protocol.ActionListMemoryRevisions,
+		protocol.ActionUpdateWorkroomMemory,
+		protocol.ActionPromoteMemoryCandidate,
+		protocol.ActionDismissMemoryCandidate,
+		protocol.ActionRollbackMemoryRevision,
 	}
-	if len(allowed) != 25 {
-		t.Fatalf("expected 25 coworker actions, got %d", len(allowed))
+	if len(allowed) != 32 {
+		t.Fatalf("expected 32 coworker actions, got %d", len(allowed))
 	}
 	for _, action := range allowed {
 		if !isKnownAction(action) {

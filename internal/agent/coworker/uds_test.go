@@ -315,16 +315,16 @@ func TestUDSAuthenticationAntiSpoofingAndEndpoints(t *testing.T) {
 		t.Fatalf("expected empty inbox after read, got %d %+v", code, emptyResp)
 	}
 
-	// 7. Memory append & show.
+	// 7. Memory append stages L2 candidate (does not pollute global MEMORY.md) & show reports pending count.
 	code, memResp := doUDSPost(t, client, "/v1/coworker/memory", devHeaders, map[string]any{
 		"action": "append",
 		"entry":  "- Prefer table-driven Go tests",
 	})
-	if code != http.StatusOK || !strings.Contains(memResp["memory_md"].(string), "Prefer table-driven Go tests") {
-		t.Fatalf("memory append failed: %d %+v", code, memResp)
+	if code != http.StatusOK || memResp["staged"] != true || memResp["pending_candidates_count"] != float64(1) {
+		t.Fatalf("memory append staging failed: %d %+v", code, memResp)
 	}
 	code, showResp := doUDSPost(t, client, "/v1/coworker/memory", devHeaders, map[string]any{"action": "show"})
-	if code != http.StatusOK || !strings.Contains(showResp["memory_md"].(string), "Prefer table-driven Go tests") {
+	if code != http.StatusOK || showResp["pending_candidates_count"] != float64(1) {
 		t.Fatalf("memory show failed: %d %+v", code, showResp)
 	}
 

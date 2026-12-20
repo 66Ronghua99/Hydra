@@ -908,6 +908,7 @@ export function CoworkersView({
                 onWorkroomUpdated={handleWorkroomUpdated}
                 onBrowseWorkspace={handleBrowseWorkspaceMount}
                 onOpenWorkspaceDiff={handleOpenWorkspaceMountDiff}
+                writesDisabled={writesDisabled}
                 onRequestUnlock={onRequestUnlock}
               />
             </aside>
@@ -950,6 +951,7 @@ export function CoworkersView({
                     onWorkroomUpdated={handleWorkroomUpdated}
                     onBrowseWorkspace={handleBrowseWorkspaceMount}
                     onOpenWorkspaceDiff={handleOpenWorkspaceMountDiff}
+                    writesDisabled={writesDisabled}
                     onRequestUnlock={onRequestUnlock}
                   />
                 </div>
@@ -988,6 +990,7 @@ export function CoworkersView({
               )
             );
           }}
+          writesDisabled={writesDisabled}
           onRequestUnlock={onRequestUnlock}
         />
       )}

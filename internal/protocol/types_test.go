@@ -1461,9 +1461,13 @@ func TestCoworkerProtocolActionsAndSerialization(t *testing.T) {
 		ActionRefreshWorkroomMember,
 		ActionRefreshWorkroomAll,
 		ActionAbortWorkroomMember,
+		ActionUpdateWorkroomMemory,
+		ActionPromoteMemoryCandidate,
+		ActionDismissMemoryCandidate,
+		ActionRollbackMemoryRevision,
 	}
-	if len(writeActions) != 19 {
-		t.Fatalf("expected 19 coworker write actions, got %d", len(writeActions))
+	if len(writeActions) != 23 {
+		t.Fatalf("expected 23 coworker write actions, got %d", len(writeActions))
 	}
 	for _, a := range writeActions {
 		if !IsControlWriteAction(a) {
@@ -1516,14 +1520,90 @@ func TestCoworkerProtocolActionsAndSerialization(t *testing.T) {
 		t.Fatalf("refresh_workroom_all canonical mismatch:\n got: %s\nwant: %s", string(refAllCanon), wantRefAll)
 	}
 
+	// Phase 2 memory evolution write actions canonical parity vectors (matched byte-for-byte in protocol-ts).
+	updRoomMemPayload, _ := json.Marshal(UpdateWorkroomMemoryRequest{
+		RoomID:       "rm-1a2b3c4d",
+		ContentMD:    "- Branch: feat/phase2\n",
+		ExpectedHash: "deadbeef",
+	})
+	updRoomMemCanon, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-rmem-1",
+		MachineID: "m-01",
+		Action:    ActionUpdateWorkroomMemory,
+		IssuedAt:  1796220301,
+		Nonce:     "nonce-rmem-1",
+		Payload:   updRoomMemPayload,
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(update_workroom_memory): %v", err)
+	}
+	wantUpdRoomMem := `{"action":"update_workroom_memory","issued_at":1796220301,"machine_id":"m-01","nonce":"nonce-rmem-1","payload":{"content_md":"- Branch: feat/phase2\n","expected_hash":"deadbeef","room_id":"rm-1a2b3c4d"},"req_id":"req-rmem-1"}`
+	if string(updRoomMemCanon) != wantUpdRoomMem {
+		t.Fatalf("update_workroom_memory canonical mismatch:\n got: %s\nwant: %s", string(updRoomMemCanon), wantUpdRoomMem)
+	}
+
+	promotePayload, _ := json.Marshal(PromoteMemoryCandidateRequest{CandidateID: 42})
+	promoteCanon, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-prom-1",
+		MachineID: "m-01",
+		Action:    ActionPromoteMemoryCandidate,
+		IssuedAt:  1796220302,
+		Nonce:     "nonce-prom-1",
+		Payload:   promotePayload,
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(promote_memory_candidate): %v", err)
+	}
+	wantPromote := `{"action":"promote_memory_candidate","issued_at":1796220302,"machine_id":"m-01","nonce":"nonce-prom-1","payload":{"candidate_id":42},"req_id":"req-prom-1"}`
+	if string(promoteCanon) != wantPromote {
+		t.Fatalf("promote_memory_candidate canonical mismatch:\n got: %s\nwant: %s", string(promoteCanon), wantPromote)
+	}
+
+	dismissPayload, _ := json.Marshal(DismissMemoryCandidateRequest{CandidateID: 43})
+	dismissCanon, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-dism-1",
+		MachineID: "m-01",
+		Action:    ActionDismissMemoryCandidate,
+		IssuedAt:  1796220303,
+		Nonce:     "nonce-dism-1",
+		Payload:   dismissPayload,
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(dismiss_memory_candidate): %v", err)
+	}
+	wantDismiss := `{"action":"dismiss_memory_candidate","issued_at":1796220303,"machine_id":"m-01","nonce":"nonce-dism-1","payload":{"candidate_id":43},"req_id":"req-dism-1"}`
+	if string(dismissCanon) != wantDismiss {
+		t.Fatalf("dismiss_memory_candidate canonical mismatch:\n got: %s\nwant: %s", string(dismissCanon), wantDismiss)
+	}
+
+	rollbackPayload, _ := json.Marshal(RollbackMemoryRevisionRequest{RevisionID: 7})
+	rollbackCanon, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-roll-1",
+		MachineID: "m-01",
+		Action:    ActionRollbackMemoryRevision,
+		IssuedAt:  1796220304,
+		Nonce:     "nonce-roll-1",
+		Payload:   rollbackPayload,
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(rollback_memory_revision): %v", err)
+	}
+	wantRollback := `{"action":"rollback_memory_revision","issued_at":1796220304,"machine_id":"m-01","nonce":"nonce-roll-1","payload":{"revision_id":7},"req_id":"req-roll-1"}`
+	if string(rollbackCanon) != wantRollback {
+		t.Fatalf("rollback_memory_revision canonical mismatch:\n got: %s\nwant: %s", string(rollbackCanon), wantRollback)
+	}
+
 	readActions := []string{
 		ActionListCoworkers,
 		ActionGetCoworker,
 		ActionListWorkrooms,
 		ActionGetWorkroom,
+		ActionGetWorkroomMemory,
+		ActionListMemoryCandidates,
+		ActionListMemoryRevisions,
 	}
-	if len(readActions) != 4 {
-		t.Fatalf("expected 4 coworker read actions, got %d", len(readActions))
+	if len(readActions) != 7 {
+		t.Fatalf("expected 7 coworker read actions, got %d", len(readActions))
 	}
 	for _, a := range readActions {
 		if IsControlWriteAction(a) {

@@ -7,6 +7,9 @@ export const ActionListCoworkers = "list_coworkers" as const;
 export const ActionGetCoworker = "get_coworker" as const;
 export const ActionListWorkrooms = "list_workrooms" as const;
 export const ActionGetWorkroom = "get_workroom" as const;
+export const ActionGetWorkroomMemory = "get_workroom_memory" as const;
+export const ActionListMemoryCandidates = "list_memory_candidates" as const;
+export const ActionListMemoryRevisions = "list_memory_revisions" as const;
 
 // Write RPC actions (Ed25519 signed via ControlGuard)
 export const ActionCreateCoworker = "create_coworker" as const;
@@ -30,6 +33,10 @@ export const ActionSetWorkroomLead = "set_workroom_lead" as const;
 export const ActionRefreshWorkroomMember = "refresh_workroom_member" as const;
 export const ActionRefreshWorkroomAll = "refresh_workroom_all" as const;
 export const ActionAbortWorkroomMember = "abort_workroom_member" as const;
+export const ActionUpdateWorkroomMemory = "update_workroom_memory" as const;
+export const ActionPromoteMemoryCandidate = "promote_memory_candidate" as const;
+export const ActionDismissMemoryCandidate = "dismiss_memory_candidate" as const;
+export const ActionRollbackMemoryRevision = "rollback_memory_revision" as const;
 
 // WebSocket event constants
 export const EventCoworkerRosterUpdated = "coworker.roster_updated" as const;
@@ -485,6 +492,125 @@ export interface RefreshWorkroomAllResponse {
 export interface AbortWorkroomMemberRequest {
   room_id: string;
   coworker_id: string;
+}
+
+// ---- L1 Room Memory, L2 Staging Queue & Local Revision History ----
+
+export type MemoryCandidateStatus = "pending" | "promoted" | "dismissed";
+export type MemoryRevisionTargetType = "coworker" | "workroom";
+
+export interface MemoryCandidate {
+  id: number;
+  scope_root?: string;
+  coworker_id: string;
+  room_id: string;
+  room_title: string;
+  entry_md: string;
+  flagged_reason?: string;
+  status: MemoryCandidateStatus;
+  created_at: number;
+  resolved_at?: number;
+}
+
+export interface MemoryRevision {
+  id: number;
+  target_type: MemoryRevisionTargetType;
+  scope_root?: string;
+  coworker_id?: string;
+  room_id?: string;
+  actor: string;
+  action: string;
+  diff_summary?: string;
+  content_md: string;
+  sha256: string;
+  created_at: number;
+}
+
+export interface GetWorkroomMemoryRequest {
+  room_id: string;
+}
+
+export interface GetWorkroomMemoryResponse {
+  room_id: string;
+  content_md: string;
+  sha256: string;
+  bytes: number;
+  limit_bytes: number;
+  inline_budget_bytes: number;
+}
+
+export interface UpdateWorkroomMemoryRequest {
+  room_id: string;
+  content_md: string;
+  expected_hash?: string;
+}
+
+export interface UpdateWorkroomMemoryResponse {
+  ok: boolean;
+  room_id: string;
+  content_md: string;
+  sha256: string;
+  bytes: number;
+  limit_bytes: number;
+  inline_budget_bytes: number;
+}
+
+export interface ListMemoryCandidatesRequest {
+  scope_root?: string;
+  coworker_id?: string;
+  room_id?: string;
+  status?: MemoryCandidateStatus | "all";
+}
+
+export interface ListMemoryCandidatesResponse {
+  candidates: MemoryCandidate[];
+}
+
+export interface PromoteMemoryCandidateRequest {
+  candidate_id: number;
+}
+
+export interface PromoteMemoryCandidateResponse {
+  ok: boolean;
+  candidate: MemoryCandidate;
+  memory_md: string;
+  sha256: string;
+}
+
+export interface DismissMemoryCandidateRequest {
+  candidate_id: number;
+}
+
+export interface DismissMemoryCandidateResponse {
+  ok: boolean;
+  candidate: MemoryCandidate;
+}
+
+export interface ListMemoryRevisionsRequest {
+  target_type: MemoryRevisionTargetType;
+  scope_root?: string;
+  coworker_id?: string;
+  room_id?: string;
+  limit?: number;
+}
+
+export interface ListMemoryRevisionsResponse {
+  revisions: MemoryRevision[];
+}
+
+export interface RollbackMemoryRevisionRequest {
+  revision_id: number;
+}
+
+export interface RollbackMemoryRevisionResponse {
+  ok: boolean;
+  target_type: MemoryRevisionTargetType;
+  scope_root?: string;
+  coworker_id?: string;
+  room_id?: string;
+  content_md: string;
+  sha256: string;
+  revision: MemoryRevision;
 }
 
 // ---- WebSocket Event Payloads ----

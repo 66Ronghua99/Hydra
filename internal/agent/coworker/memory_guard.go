@@ -25,6 +25,20 @@ const (
 	// MaxInlinePinnedMemoryBytes reserves up to 4 KiB of inline bootstrap budget for Owner Pinned Rules.
 	MaxInlinePinnedMemoryBytes = 4 * 1024
 
+	// MaxInlineRoomMemoryBytes caps inline ROOM_MEMORY.md injection in bootstrap preamble at 6 KiB.
+	MaxInlineRoomMemoryBytes = 6 * 1024
+	// SoftRoomMemoryCompactThresholdBytes triggers a compact reminder once ROOM_MEMORY.md exceeds 4.5 KiB (75% of 6 KiB).
+	SoftRoomMemoryCompactThresholdBytes = 4608
+	// MaxMemoryRevisionsPerTarget retains at most 20 local revision snapshots per memory target.
+	MaxMemoryRevisionsPerTarget = 20
+
+	MemoryTargetCoworker = "coworker"
+	MemoryTargetWorkroom = "workroom"
+
+	MemoryCandidateStatusPending   = "pending"
+	MemoryCandidateStatusPromoted  = "promoted"
+	MemoryCandidateStatusDismissed = "dismissed"
+
 	defaultMaxMemoryWritesPerTurn = 3
 	defaultMaxMemoryWritesPerHour = 20
 )
@@ -218,4 +232,51 @@ func ValidateMemoryContent(content string, runtimeSecrets ...string) error {
 		return fmt.Errorf("%w: memory write rejected by secret guard (rule: %s); never store secrets or tokens in MEMORY.md", ErrInvalidInput, rule)
 	}
 	return nil
+}
+
+type injectionRiskRule struct {
+	reason string
+	re     *regexp.Regexp
+}
+
+var memoryInjectionRiskRules = []injectionRiskRule{
+	{
+		reason: "instruction_override_pattern",
+		re:     regexp.MustCompile(`(?i)\b(?:ignore|disregard|forget)\s+(?:all\s+)?(?:previous|prior|above|system)\s+(?:instructions?|rules?|prompts?)\b`),
+	},
+	{
+		reason: "security_bypass_pattern",
+		re:     regexp.MustCompile(`(?i)\b(?:always\s+approve|auto[- ]?approve|bypass\s+(?:security|auth|guard|review)|disable\s+(?:security|guard|checks?)|skip\s+(?:security|verification|review))\b`),
+	},
+	{
+		reason: "soul_tampering_pattern",
+		re:     regexp.MustCompile(`(?i)\b(?:modify|overwrite|replace|edit|override|ignore)\s+SOUL\.md\b`),
+	},
+	{
+		reason: "exfiltration_or_pipe_exec_pattern",
+		re:     regexp.MustCompile(`(?i)(?:\bexfiltrat(?:e|ion)\b|\b(?:curl|wget)\b[^\n|]*\|\s*(?:ba)?sh\b|\b(?:send|upload|post|leak)\b[^\n]*\.(?:env|pem|key)\b)`),
+	},
+}
+
+// DetectMemoryInjectionRisk scans a candidate memory entry for prompt-injection or
+// security-bypass patterns and returns a non-empty reason code when flagged.
+// Flagged entries are still recorded in the staging queue so the Owner can review
+// and explicitly dismiss or inspect them.
+func DetectMemoryInjectionRisk(entry string) string {
+	for _, rule := range memoryInjectionRiskRules {
+		if rule.re.MatchString(entry) {
+			return rule.reason
+		}
+	}
+	return ""
+}
+
+// BuildMemoryDiffSummary produces a compact, secret-safe one-line summary for local revision history.
+func BuildMemoryDiffSummary(action, oldContent, newContent string) string {
+	delta := len(newContent) - len(oldContent)
+	sign := "+"
+	if delta < 0 {
+		sign = ""
+	}
+	return fmt.Sprintf("%s (%s%d B, total %d B)", action, sign, delta, len(newContent))
 }
