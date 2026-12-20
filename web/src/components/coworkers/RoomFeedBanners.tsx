@@ -51,14 +51,17 @@ export function RoomFeedBanners({
       {showActionBanner && (
         <div
           data-testid="workroom-action-banner"
-          className={`px-4 py-3 border-b flex flex-col gap-2 ${
+          className={`px-3 sm:px-4 py-2.5 sm:py-3 border-b flex flex-col gap-2 shrink-0 ${
             workroom.status === "completed"
               ? "border-success-line bg-success-subtle"
               : "border-warning-line bg-warning-subtle"
           }`}
         >
-          <div className="flex flex-wrap items-start justify-between gap-2">
-            <div className="flex items-start gap-2 min-w-0 flex-1">
+          <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-start sm:justify-between gap-2.5">
+            <div
+              data-testid="workroom-action-banner-text"
+              className="flex items-start gap-2 min-w-0 sm:min-w-[220px] flex-1"
+            >
               {workroom.status === "completed" ? (
                 <CheckCircle2 className="h-4 w-4 text-success shrink-0 mt-0.5" />
               ) : workroom.pause_reason === "owner_paused" ? (
@@ -66,7 +69,7 @@ export function RoomFeedBanners({
               ) : (
                 <AlertTriangle className="h-4 w-4 text-warning shrink-0 mt-0.5" />
               )}
-              <div className="min-w-0">
+              <div className="min-w-0 flex-1">
                 <div
                   className={`text-xs font-semibold ${
                     workroom.status === "completed" ? "text-success" : "text-warning"
@@ -86,22 +89,22 @@ export function RoomFeedBanners({
                           : t("feed.banner.needsBossTitle")}
                 </div>
                 {workroom.completion_summary ? (
-                  <p className="text-[11px] text-fg-secondary mt-0.5 leading-relaxed">
+                  <p className="text-[11px] text-fg-secondary mt-0.5 leading-relaxed break-words max-h-24 sm:max-h-32 overflow-y-auto">
                     {workroom.completion_summary}
                   </p>
                 ) : workroom.pause_reason === "hard_fuse" ? (
-                  <p className="text-[11px] text-fg-secondary mt-0.5">
+                  <p className="text-[11px] text-fg-secondary mt-0.5 break-words">
                     {t("feed.banner.hardFuseDesc")}
                   </p>
                 ) : (
-                  <p className="text-[11px] text-fg-secondary mt-0.5">
+                  <p className="text-[11px] text-fg-secondary mt-0.5 break-words">
                     {t("feed.banner.defaultDesc")}
                   </p>
                 )}
               </div>
             </div>
 
-            <div className="flex items-center gap-1.5 shrink-0">
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
               {workroom.needs_owner_attention && (
                 <button
                   type="button"
@@ -158,15 +161,15 @@ export function RoomFeedBanners({
       {isArchived && (
         <div
           data-testid="workroom-archived-banner"
-          className="px-4 py-3 border-b border-line bg-surface-subtle flex flex-wrap items-center justify-between gap-2"
+          className="px-3 sm:px-4 py-2.5 sm:py-3 border-b border-line bg-surface-subtle flex flex-col sm:flex-row sm:flex-wrap sm:items-center sm:justify-between gap-2.5 shrink-0"
         >
-          <div className="flex items-start gap-2 min-w-0 flex-1">
+          <div className="flex items-start gap-2 min-w-0 sm:min-w-[200px] flex-1">
             <Archive className="h-4 w-4 text-fg-muted shrink-0 mt-0.5" />
-            <div className="min-w-0">
+            <div className="min-w-0 flex-1">
               <div className="text-xs font-semibold text-fg">
                 {t("feed.banner.archivedTitle")}
               </div>
-              <p className="text-[11px] text-fg-muted mt-0.5">
+              <p className="text-[11px] text-fg-muted mt-0.5 break-words">
                 {t("feed.banner.archivedDesc")}
               </p>
             </div>
@@ -177,7 +180,7 @@ export function RoomFeedBanners({
             disabled={bannerBusy !== null || writesDisabled}
             onClick={() => onBannerAction("unarchive")}
             title={t("feed.banner.unarchiveTitle")}
-            className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover px-2.5 py-1.5 text-xs font-medium text-fg disabled:opacity-50 transition shrink-0"
+            className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover px-2.5 py-1.5 text-xs font-medium text-fg disabled:opacity-50 transition shrink-0 self-start sm:self-auto"
           >
             {bannerBusy === "unarchive" ? (
               <Loader2 className="h-3 w-3 animate-spin" />
@@ -194,7 +197,7 @@ export function RoomFeedBanners({
         <div
           role="alert"
           data-testid="workroom-banner-error"
-          className="px-4 py-2 border-b border-danger-line bg-danger-subtle flex items-center justify-between gap-2 text-xs text-danger"
+          className="px-4 py-2 border-b border-danger-line bg-danger-subtle flex items-center justify-between gap-2 text-xs text-danger shrink-0"
         >
           <span className="min-w-0 break-words">{bannerError}</span>
           <button
