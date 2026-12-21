@@ -5,11 +5,67 @@ on:
     branches:
       - dev
   workflow_dispatch:
+    inputs:
+      build_desktop:
+        description: "Also rebuild and upload Desktop Companion installers"
+        default: true
+        type: boolean
 
 permissions:
   contents: read
 
 jobs:
+  changes:
+    name: Detect Desktop Companion Changes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      desktop: ${{ steps.detect.outputs.desktop }}
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine whether Desktop Companion build is required
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_BUILD_DESKTOP: ${{ inputs.build_desktop }}
+          BEFORE_SHA: ${{ github.event.before }}
+          CURRENT_SHA: ${{ github.sha }}
+          REPO_SLUG: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          desktop="true"
+
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            if [[ "${INPUT_BUILD_DESKTOP}" == "true" ]]; then
+              desktop="true"
+            else
+              desktop="false"
+            fi
+          elif [[ "${EVENT_NAME}" == "push" ]]; then
+            if [[ -z "${BEFORE_SHA}" || "${BEFORE_SHA}" == "0000000000000000000000000000000000000000" ]] \
+              || ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              desktop="true"
+            else
+              changed="$(git diff --name-only "${BEFORE_SHA}" "${CURRENT_SHA}" -- desktop/ scripts/package-desktop.sh)"
+              if [[ -n "${changed}" ]]; then
+                desktop="true"
+              elif gh release view dev-latest --repo "${REPO_SLUG}" --json assets --jq '.assets[].name' 2>/dev/null | grep -Fxq 'hydra-companion-checksums.txt'; then
+                desktop="false"
+              else
+                desktop="true"
+              fi
+            fi
+          fi
+
+          echo "desktop=${desktop}" >> "${GITHUB_OUTPUT}"
+          echo "Desktop Companion build required: ${desktop}"
+
   test:
     name: Go & TypeScript Verification
     runs-on: ubuntu-latest
@@ -59,6 +115,8 @@ jobs:
 
   build-desktop:
     name: Build Desktop Companion (${{ matrix.platform }})
+    needs: [changes]
+    if: needs.changes.outputs.desktop == 'true'
     runs-on: ${{ matrix.os }}
     concurrency:
       group: dev-build-desktop-${{ matrix.platform }}
@@ -138,7 +196,7 @@ jobs:
 
   publish-dev:
     name: Build & Publish dev-latest Pre-release
-    needs: [test, build-desktop]
+    needs: [test]
     if: github.repository == '66Ronghua99/Hydra'
     runs-on: ubuntu-latest
     concurrency:
@@ -188,6 +246,54 @@ jobs:
             --repo "${REPO_SLUG}" \
             --out dist/dev
 
+      - name: Upload core artifacts and update dev-latest Pre-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.build.outputs.version }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="$(mktemp)"
+          trap 'rm -f "${NOTES_FILE}"' EXIT
+          python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["notes"])' dist/dev/manifest.json > "${NOTES_FILE}"
+
+          if gh release view dev-latest >/dev/null 2>&1; then
+            gh release upload dev-latest dist/dev/*.tar.gz dist/dev/checksums.txt dist/dev/uninstall.sh --clobber
+            gh release upload dev-latest dist/dev/manifest.json --clobber
+
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -f dev-latest HEAD
+            git push origin refs/tags/dev-latest --force
+
+            gh release edit dev-latest \
+              --prerelease \
+              --title "Hydra Dev Build (${VERSION})" \
+              --notes-file "${NOTES_FILE}" \
+              --target "${TARGET_SHA}"
+          else
+            gh release create dev-latest \
+              dist/dev/*.tar.gz \
+              dist/dev/checksums.txt \
+              dist/dev/uninstall.sh \
+              dist/dev/manifest.json \
+              --prerelease \
+              --title "Hydra Dev Build (${VERSION})" \
+              --notes-file "${NOTES_FILE}" \
+              --target "${TARGET_SHA}"
+          fi
+
+  publish-dev-desktop:
+    name: Publish dev-latest Desktop Companion
+    needs: [publish-dev, build-desktop]
+    if: github.repository == '66Ronghua99/Hydra' && needs.publish-dev.result == 'success' && needs.build-desktop.result == 'success'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: dev-build-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
       - name: Download desktop companion artifacts
         uses: actions/download-artifact@v4
         with:
@@ -212,50 +318,16 @@ jobs:
           sha256sum -c hydra-companion-checksums.txt
           rm -f checksums-*.sha256
 
-      - name: Upload artifacts and update dev-latest Pre-release
+      - name: Upload Desktop Companion installers to dev-latest
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ steps.build.outputs.version }}
-          TARGET_SHA: ${{ github.sha }}
+          REPO_SLUG: ${{ github.repository }}
         run: |
           set -euo pipefail
-          NOTES_FILE="$(mktemp)"
-          trap 'rm -f "${NOTES_FILE}"' EXIT
-          python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["notes"])' dist/dev/manifest.json > "${NOTES_FILE}"
-
-          if gh release view dev-latest >/dev/null 2>&1; then
-            gh release upload dev-latest dist/dev/*.tar.gz dist/dev/checksums.txt --clobber
-            gh release upload dev-latest \
-              dist/dev/uninstall.sh \
-              dist/desktop-all/hydra-companion-darwin-arm64.dmg \
-              dist/desktop-all/hydra-companion-darwin-arm64.app.tar.gz \
-              dist/desktop-all/hydra-companion-linux-amd64.deb \
-              dist/desktop-all/hydra-companion-checksums.txt \
-              --clobber
-            gh release upload dev-latest dist/dev/manifest.json --clobber
-
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git tag -f dev-latest HEAD
-            git push origin refs/tags/dev-latest --force
-
-            gh release edit dev-latest \
-              --prerelease \
-              --title "Hydra Dev Build (${VERSION})" \
-              --notes-file "${NOTES_FILE}" \
-              --target "${TARGET_SHA}"
-          else
-            gh release create dev-latest \
-              dist/dev/*.tar.gz \
-              dist/dev/checksums.txt \
-              dist/dev/uninstall.sh \
-              dist/dev/manifest.json \
-              dist/desktop-all/hydra-companion-darwin-arm64.dmg \
-              dist/desktop-all/hydra-companion-darwin-arm64.app.tar.gz \
-              dist/desktop-all/hydra-companion-linux-amd64.deb \
-              dist/desktop-all/hydra-companion-checksums.txt \
-              --prerelease \
-              --title "Hydra Dev Build (${VERSION})" \
-              --notes-file "${NOTES_FILE}" \
-              --target "${TARGET_SHA}"
-          fi
+          gh release upload dev-latest \
+            --repo "${REPO_SLUG}" \
+            dist/desktop-all/hydra-companion-darwin-arm64.dmg \
+            dist/desktop-all/hydra-companion-darwin-arm64.app.tar.gz \
+            dist/desktop-all/hydra-companion-linux-amd64.deb \
+            dist/desktop-all/hydra-companion-checksums.txt \
+            --clobber
