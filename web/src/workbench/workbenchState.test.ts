@@ -15,6 +15,8 @@ import {
   openWorkbenchTab,
   projectContextFromWorkroomMount,
   projectTab,
+  rebindWorkbenchSessionTab,
+  renameWorkbenchSessionTab,
   reorderOrMoveWorkbenchTab,
   resolveActiveProjectContext,
   resolveFocusedTabProjectContext,
@@ -639,5 +641,59 @@ describe("Desktop Workbench state machine", () => {
 
     const kSecondaryRoster = computeWorkbenchFocusContextKey(stSecondary, "m1", roster);
     expect(kSecondaryRoster).not.toBe(kSecondaryRoomA);
+  });
+
+  it("rebinds open session tabs in place across panes while preserving no-op identity when unmatched", () => {
+    const oldSession = mockSession({ session_id: "s-old", title: "Original" });
+    const otherSession = mockSession({ session_id: "s-other", title: "Other" });
+    const reboundSummary = mockSession({ session_id: "s-new", title: "Rebound" });
+    const oldKey = `${oldSession.machine_id}:${oldSession.agent_type}:${oldSession.session_id}`;
+
+    let st = createInitialWorkbenchState();
+    st = openWorkbenchTab(st, sessionTabFromSummary(oldSession), "active");
+    st = openWorkbenchTab(st, sessionTabFromSummary(otherSession), "side");
+    // Also place oldSession in secondary pane (inactive) so both active & inactive matches are tested
+    st = openWorkbenchTab(st, sessionTabFromSummary(oldSession), "secondary");
+    st = selectWorkbenchTab(st, "secondary", sessionTabFromSummary(otherSession).id);
+
+    const next = rebindWorkbenchSessionTab(st, oldKey, reboundSummary);
+    const expectedNewTab = sessionTabFromSummary(reboundSummary);
+
+    expect(next).not.toBe(st);
+    // Primary pane had oldSession active -> activeTabId updated to new tab id
+    expect(next.panes[0].tabs.map((t) => t.id)).toEqual(["inbox", expectedNewTab.id]);
+    expect(next.panes[0].activeTabId).toBe(expectedNewTab.id);
+    // Secondary pane had otherSession active -> activeTabId preserved, oldSession swapped in place
+    expect(next.panes[1].tabs.map((t) => t.id)).toEqual([
+      sessionTabFromSummary(otherSession).id,
+      expectedNewTab.id,
+    ]);
+    expect(next.panes[1].activeTabId).toBe(sessionTabFromSummary(otherSession).id);
+
+    // Unmatched key preserves exact state reference (strict no-op)
+    expect(rebindWorkbenchSessionTab(next, oldKey, reboundSummary)).toBe(next);
+  });
+
+  it("renames matching session tabs across panes while preserving no-op identity", () => {
+    const s1 = mockSession({ session_id: "s1", title: "Initial Title" });
+    const s2 = mockSession({ session_id: "s2", title: "Other Session" });
+    const s1Key = `${s1.machine_id}:${s1.agent_type}:${s1.session_id}`;
+
+    let st = createInitialWorkbenchState();
+    st = openWorkbenchTab(st, sessionTabFromSummary(s1), "active");
+    st = openWorkbenchTab(st, sessionTabFromSummary(s2), "side");
+
+    // Empty title is a strict no-op
+    expect(renameWorkbenchSessionTab(st, s1Key, "")).toBe(st);
+    // Same title is a strict no-op
+    expect(renameWorkbenchSessionTab(st, s1Key, "Initial Title")).toBe(st);
+    // Unmatched key is a strict no-op
+    expect(renameWorkbenchSessionTab(st, "m1:agy:missing", "Renamed")).toBe(st);
+
+    const renamed = renameWorkbenchSessionTab(st, s1Key, "Updated Title");
+    expect(renamed).not.toBe(st);
+    expect(renamed.panes[0].tabs[1].title).toBe("Updated Title");
+    // Unchanged sibling pane preserves exact object reference
+    expect(renamed.panes[1]).toBe(st.panes[1]);
   });
 });
