@@ -30,6 +30,8 @@ type fakeDriver struct {
 	canceled   []string
 	closed     []string
 	evictCalls int
+	openFn     func(ctx context.Context, req OpenSessionRequest) (*ActiveSessionSnapshot, error)
+	updateFn   func(ctx context.Context, sessionID string, patch ConfigPatch, policy config.CLIPolicy) (*protocol.SessionConfigState, error)
 }
 
 func newFakeDriver(agent string) *fakeDriver {
@@ -74,7 +76,10 @@ func (f *fakeDriver) ListCatalog(_ context.Context, _ config.CLIPolicy, projectP
 	return &cp, nil
 }
 
-func (f *fakeDriver) OpenSession(_ context.Context, req OpenSessionRequest) (*ActiveSessionSnapshot, error) {
+func (f *fakeDriver) OpenSession(ctx context.Context, req OpenSessionRequest) (*ActiveSessionSnapshot, error) {
+	if f.openFn != nil {
+		return f.openFn(ctx, req)
+	}
 	f.mu.Lock()
 	delay := f.openDelay
 	f.mu.Unlock()
@@ -112,7 +117,10 @@ func (f *fakeDriver) OpenSession(_ context.Context, req OpenSessionRequest) (*Ac
 	return &ActiveSessionSnapshot{SessionID: sid, Config: cfg, Commands: cloneSlashCommands(f.catalog.Commands)}, nil
 }
 
-func (f *fakeDriver) UpdateConfig(_ context.Context, sessionID string, patch ConfigPatch, _ config.CLIPolicy) (*protocol.SessionConfigState, error) {
+func (f *fakeDriver) UpdateConfig(ctx context.Context, sessionID string, patch ConfigPatch, policy config.CLIPolicy) (*protocol.SessionConfigState, error) {
+	if f.updateFn != nil {
+		return f.updateFn(ctx, sessionID, patch, policy)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	cfg := f.sessions[sessionID]
@@ -1035,5 +1043,90 @@ func TestRuntimeManagerEffortValidationAndCatalogDefaultModelFiltering(t *testin
 		if rpcErr := mgr.validatePatch("agy", ConfigPatch{Effort: &g}); rpcErr != nil {
 			t.Fatalf("validatePatch(effort=%q) unexpected error: %+v", good, rpcErr)
 		}
+	}
+}
+
+func TestManagerPersistsNormalizedModelAndEffortToStateDB(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	drv := newFakeDriver("agy")
+	// Simulate ACPDriver normalizing a legacy composite ID into pure model + inferred effort.
+	drv.openFn = func(_ context.Context, req OpenSessionRequest) (*ActiveSessionSnapshot, error) {
+		sid := req.SessionID
+		if sid == "" {
+			sid = "agy-norm-1"
+		}
+		cfg := protocol.SessionConfigState{
+			PermissionMode: "default",
+			CurrentModel:   "gemini-4-neon",
+			CurrentEffort:  "high",
+			AvailableModels: []protocol.ModelOption{
+				{ID: "gemini-4-neon", Name: "Gemini Neon", SupportedEfforts: []string{"low", "medium", "high", "xhigh"}},
+				{ID: "claude-opus-5-5", Name: "Claude Opus 5.5", SupportedEfforts: []string{"low", "medium", "high"}},
+			},
+			AvailableEfforts: []string{"low", "medium", "high", "xhigh"},
+			RuntimeActive:    true,
+		}
+		return &ActiveSessionSnapshot{SessionID: sid, Config: cfg}, nil
+	}
+	drv.updateFn = func(_ context.Context, _ string, patch ConfigPatch, _ config.CLIPolicy) (*protocol.SessionConfigState, error) {
+		curModel := "gemini-4-neon"
+		curEffort := "high"
+		if patch.Model != nil && strings.HasPrefix(*patch.Model, "claude-opus-5-5") {
+			curModel = "claude-opus-5-5"
+			curEffort = "medium"
+		}
+		if patch.Effort != nil && *patch.Effort != "" {
+			curEffort = *patch.Effort
+		}
+		return &protocol.SessionConfigState{
+			PermissionMode: "default",
+			CurrentModel:   curModel,
+			CurrentEffort:  curEffort,
+			RuntimeActive:  true,
+		}, nil
+	}
+
+	mgr := NewManager(&config.Config{
+		MachineID: "m-norm-state",
+		CLIPolicies: map[string]config.CLIPolicy{
+			"agy": {DefaultPermission: "default"},
+		},
+	}, st, []Driver{drv}, ManagerCallbacks{})
+	defer mgr.Shutdown(context.Background())
+
+	// 1. CreateSession with legacy composite ID persists pure model + effort to state.db.
+	dirtyCreate := "gemini-4-neon-high"
+	sid, _, rpcErr := mgr.CreateSession(ctx, "agy", t.TempDir(), PromptInput{Text: "hello"}, ConfigPatch{Model: &dirtyCreate})
+	if rpcErr != nil {
+		t.Fatalf("CreateSession: %+v", rpcErr)
+	}
+	sc, err := st.Get("agy", sid)
+	if err != nil || sc == nil {
+		t.Fatalf("Get after create: sc=%+v err=%v", sc, err)
+	}
+	if sc.Model != "gemini-4-neon" || sc.Effort != "high" {
+		t.Fatalf("state.db after CreateSession = {Model:%q, Effort:%q}, want {gemini-4-neon, high}", sc.Model, sc.Effort)
+	}
+
+	// 2. SetSessionConfig with composite Model and nil Effort persists normalized Model without clobbering stored Effort.
+	dirtyUpdate := "claude-opus-5-5-medium"
+	if _, rpcErr := mgr.SetSessionConfig(ctx, "agy", sid, t.TempDir(), ConfigPatch{Model: &dirtyUpdate}); rpcErr != nil {
+		t.Fatalf("SetSessionConfig: %+v", rpcErr)
+	}
+	sc2, err := st.Get("agy", sid)
+	if err != nil || sc2 == nil {
+		t.Fatalf("Get after update: sc=%+v err=%v", sc2, err)
+	}
+	if sc2.Model != "claude-opus-5-5" {
+		t.Fatalf("state.db Model after SetSessionConfig = %q, want normalized \"claude-opus-5-5\"", sc2.Model)
+	}
+	if sc2.Effort != "high" {
+		t.Fatalf("expected nil Effort patch to preserve existing persisted Effort=\"high\", got %q", sc2.Effort)
 	}
 }

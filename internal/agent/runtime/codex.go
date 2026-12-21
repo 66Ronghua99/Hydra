@@ -1045,7 +1045,14 @@ func cloneCLICatalog(cat *protocol.CLICatalog) *protocol.CLICatalog {
 	}
 	cp := *cat
 	if len(cat.Models) > 0 {
-		cp.Models = append([]protocol.ModelOption(nil), cat.Models...)
+		cp.Models = make([]protocol.ModelOption, len(cat.Models))
+		for i, m := range cat.Models {
+			mCopy := m
+			if m.SupportedEfforts != nil {
+				mCopy.SupportedEfforts = append([]string(nil), m.SupportedEfforts...)
+			}
+			cp.Models[i] = mCopy
+		}
 	}
 	if len(cat.Efforts) > 0 {
 		cp.Efforts = append([]string(nil), cat.Efforts...)

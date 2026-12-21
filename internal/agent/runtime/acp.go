@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -167,9 +168,11 @@ type ACPDriver struct {
 	sessionCommands       map[string][]protocol.SlashCommand
 	projectCommands       map[string][]protocol.SlashCommand
 	pending               map[string]*acpPendingReq
-	catalog               *protocol.CLICatalog
-	catalogFetchedAt      time.Time
-	promptCaps            *protocol.PromptCapabilities
+	catalog                  *protocol.CLICatalog
+	catalogFetchedAt         time.Time
+	agyModelEfforts          map[string]agyModelEffortMeta
+	agyModelEffortsFetchedAt time.Time
+	promptCaps               *protocol.PromptCapabilities
 	supportsFork          bool
 	brokerEnsureFn        func(ctx context.Context) (*broker.Client, error)
 	brokerBotEnsureFn     func(ctx context.Context) (*broker.Client, error)
@@ -981,6 +984,8 @@ func (d *ACPDriver) EvictIdleProcess(ctx context.Context, idleTTL time.Duration)
 func (d *ACPDriver) invalidateCatalogLocked() {
 	d.catalog = nil
 	d.catalogFetchedAt = time.Time{}
+	d.agyModelEfforts = nil
+	d.agyModelEffortsFetchedAt = time.Time{}
 }
 
 func (d *ACPDriver) invalidateCatalogCache() {
@@ -1072,41 +1077,69 @@ func (d *ACPDriver) ListCatalog(ctx context.Context, policy config.CLIPolicy, pr
 	d.mu.Lock()
 	cachedCmds := d.projectCommandsLocked(projectPath)
 	if d.catalog != nil && len(d.catalog.Models) > 0 && !d.catalogFetchedAt.IsZero() && now.Sub(d.catalogFetchedAt) < acpCatalogTTL {
-		cp := *d.catalog
-		cp.Commands = cachedCmds
+		cp := cloneCLICatalog(d.catalog)
+		needAgyEfforts := d.opts.AgentType == "agy" &&
+			(d.agyModelEfforts == nil || d.agyModelEffortsFetchedAt.IsZero() || now.Sub(d.agyModelEffortsFetchedAt) >= acpCatalogTTL)
 		d.mu.Unlock()
-		return &cp, nil
-	}
-	if d.catalog == nil {
-		for _, meta := range d.sessions {
-			if len(meta.config.AvailableModels) > 0 {
-				cat := catalogFromSessionConfig(d.opts.AgentType, meta.config)
-				d.catalog = cat
-				d.catalogFetchedAt = now
-				cp := *cat
-				cp.Commands = cachedCmds
+		if needAgyEfforts {
+			if efforts := d.ensureAgyModelEfforts(ctx, policy); len(efforts) > 0 {
+				cp = mergeAgyModelEfforts(cp, efforts)
+				d.mu.Lock()
+				if d.catalog != nil && !d.catalogFetchedAt.IsZero() && time.Since(d.catalogFetchedAt) < acpCatalogTTL {
+					d.catalog = mergeAgyModelEfforts(d.catalog, efforts)
+				}
+				cp.Commands = d.projectCommandsLocked(projectPath)
 				d.mu.Unlock()
-				return &cp, nil
+				return cp, nil
 			}
 		}
+		cp.Commands = cachedCmds
+		return cp, nil
 	}
+
+	// Prefer authoritative configOptions from any active session when catalog is
+	// uninitialized, or always for agy (even after TTL expiry) so live agy
+	// configOptions are never overwritten by probeAgyModelsCLI.
+	if d.catalog == nil || d.opts.AgentType == "agy" {
+		if activeCfg, ok := d.pickActiveSessionConfigLocked(); ok {
+			cat := catalogFromSessionConfig(d.opts.AgentType, activeCfg)
+			d.mu.Unlock()
+			if d.opts.AgentType == "agy" {
+				if efforts := d.ensureAgyModelEfforts(ctx, policy); len(efforts) > 0 {
+					cat = mergeAgyModelEfforts(cat, efforts)
+				}
+			}
+			d.mu.Lock()
+			d.catalog = cloneCLICatalog(cat)
+			d.catalogFetchedAt = time.Now()
+			cp := cloneCLICatalog(cat)
+			cp.Commands = d.projectCommandsLocked(projectPath)
+			d.mu.Unlock()
+			return cp, nil
+		}
+	}
+
 	var staleCatalog *protocol.CLICatalog
 	if d.catalog != nil && len(d.catalog.Models) > 0 {
-		cp := *d.catalog
-		staleCatalog = &cp
+		staleCatalog = cloneCLICatalog(d.catalog)
 	}
 	d.mu.Unlock()
 
 	// Fast non-invasive CLI model probe for agy (`agy models`).
 	if d.opts.AgentType == "agy" {
-		if cat, err := d.probeAgyModelsCLI(ctx, policy); err == nil && len(cat.Models) > 0 {
+		if cat, efforts, err := d.probeAgyModelsCLIWithMeta(ctx, policy); err == nil && len(cat.Models) > 0 {
+			fetchedAt := time.Now()
 			d.mu.Lock()
-			d.catalog = cat
-			d.catalogFetchedAt = time.Now()
-			cp := *cat
+			d.catalog = cloneCLICatalog(cat)
+			d.catalogFetchedAt = fetchedAt
+			if len(efforts) > 0 {
+				d.agyModelEfforts = cloneAgyModelEffortsMap(efforts)
+				d.agyModelEffortsFetchedAt = fetchedAt
+			}
+			cp := cloneCLICatalog(cat)
 			cp.Commands = d.projectCommandsLocked(projectPath)
 			d.mu.Unlock()
-			return &cp, nil
+			return cp, nil
 		}
 	}
 
@@ -1160,35 +1193,39 @@ func (d *ACPDriver) ListCatalog(ctx context.Context, policy config.CLIPolicy, pr
 				if !openedConcurrently {
 					_ = conn.Call(listCtx, "session/close", map[string]any{"sessionId": candSessionID}, nil)
 				}
-				cfg, _, _ := parseACPSessionConfig(res, "default", policy.AllowFullAccess)
+				cfg, _, _ := parseACPSessionConfigForAgent(d.opts.AgentType, res, "default", policy.AllowFullAccess)
 				cfg.PromptCapabilities = d.promptCapabilitiesCopy()
 				cat := catalogFromSessionConfig(d.opts.AgentType, cfg)
 				d.mu.Lock()
 				if _, nowOpen := d.sessions[candSessionID]; !nowOpen {
 					delete(d.sessionCommands, candSessionID)
 				}
-				d.catalog = cat
+				if d.opts.AgentType == "agy" && len(d.agyModelEfforts) > 0 {
+					cat = mergeAgyModelEfforts(cat, d.agyModelEfforts)
+				}
+				d.catalog = cloneCLICatalog(cat)
 				d.catalogFetchedAt = time.Now()
-				cp := *cat
+				cp := cloneCLICatalog(cat)
 				cp.Commands = d.projectCommandsLocked(projectPath)
 				d.mu.Unlock()
-				return &cp, nil
+				return cp, nil
 			}
 		}
 	}
 
 	d.mu.Lock()
 	fallbackCmds := d.projectCommandsLocked(projectPath)
-	for _, meta := range d.sessions {
-		if meta != nil && len(meta.config.AvailableModels) > 0 {
-			cat := catalogFromSessionConfig(d.opts.AgentType, meta.config)
-			d.catalog = cat
-			d.catalogFetchedAt = time.Now()
-			cp := *cat
-			cp.Commands = fallbackCmds
-			d.mu.Unlock()
-			return &cp, nil
+	if activeCfg, ok := d.pickActiveSessionConfigLocked(); ok {
+		cat := catalogFromSessionConfig(d.opts.AgentType, activeCfg)
+		if d.opts.AgentType == "agy" && len(d.agyModelEfforts) > 0 {
+			cat = mergeAgyModelEfforts(cat, d.agyModelEfforts)
 		}
+		d.catalog = cloneCLICatalog(cat)
+		d.catalogFetchedAt = time.Now()
+		cp := cloneCLICatalog(cat)
+		cp.Commands = fallbackCmds
+		d.mu.Unlock()
+		return cp, nil
 	}
 	d.mu.Unlock()
 	if staleCatalog != nil {
@@ -1204,7 +1241,301 @@ func (d *ACPDriver) ListCatalog(ctx context.Context, policy config.CLIPolicy, pr
 	}, nil
 }
 
-func (d *ACPDriver) probeAgyModelsCLI(ctx context.Context, policy config.CLIPolicy) (*protocol.CLICatalog, error) {
+type agyModelEffortMeta struct {
+	SupportedEfforts []string
+	DefaultEffort    string
+}
+
+var (
+	agyEffortOrder = map[string]int{
+		"minimal": 1,
+		"low":     2,
+		"medium":  3,
+		"high":    4,
+		"xhigh":   5,
+		"max":     6,
+	}
+	agyEffortSuffixes = []string{
+		"minimal",
+		"low",
+		"medium",
+		"high",
+		"xhigh",
+		"max",
+	}
+	agyEffortLabelRe      = regexp.MustCompile(`(?i)\s*\((?:minimal|low|medium|high|xhigh|max|extra)\)\s*$`)
+	agyModelsMultiSpaceRe = regexp.MustCompile(`\s{2,}`)
+)
+
+// splitAgyCompositeModel splits an agy composite model ID such as
+// "gemini-4-neon-high" / "Gemini Neon (High)" into ("gemini-4-neon", "Gemini Neon", "high", true).
+// Non-effort suffixes/parentheticals such as "gemini-pro-orchestrator-neon" /
+// "Orchestrator (Neon)" are returned untouched with stripped=false.
+func splitAgyCompositeModel(id, name string) (baseID, baseName, effort string, stripped bool) {
+	id = strings.TrimSpace(id)
+	name = strings.TrimSpace(name)
+	if id == "" {
+		return "", name, "", false
+	}
+	lowerID := strings.ToLower(id)
+	for _, eff := range agyEffortSuffixes {
+		suffix := "-" + eff
+		if strings.HasSuffix(lowerID, suffix) && len(id) > len(suffix) {
+			baseID = id[:len(id)-len(suffix)]
+			effort = eff
+			stripped = true
+			if name != "" {
+				baseName = strings.TrimSpace(agyEffortLabelRe.ReplaceAllString(name, ""))
+			}
+			if baseName == "" {
+				baseName = baseID
+			}
+			return baseID, baseName, effort, true
+		}
+	}
+	return id, name, "", false
+}
+
+func sortAgyEfforts(efforts []string) []string {
+	if len(efforts) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(efforts))
+	out := make([]string, 0, len(efforts))
+	for _, raw := range efforts {
+		e := strings.ToLower(strings.TrimSpace(raw))
+		if e == "" {
+			continue
+		}
+		if _, dup := seen[e]; dup {
+			continue
+		}
+		seen[e] = struct{}{}
+		out = append(out, e)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		ri, oki := agyEffortOrder[out[i]]
+		rj, okj := agyEffortOrder[out[j]]
+		if oki && okj {
+			return ri < rj
+		}
+		if oki != okj {
+			return oki
+		}
+		return out[i] < out[j]
+	})
+	return out
+}
+
+// normalizeAgyModelOptions collapses agy composite model-effort entries into
+// canonical pure models with per-model SupportedEfforts and DefaultEffort while
+// preserving first-appearance order.
+func normalizeAgyModelOptions(raw []protocol.ModelOption) ([]protocol.ModelOption, map[string]agyModelEffortMeta) {
+	type group struct {
+		id            string
+		name          string
+		efforts       []string
+		defaultEffort string
+	}
+	groups := make([]*group, 0, len(raw))
+	byID := make(map[string]*group, len(raw))
+
+	for _, m := range raw {
+		baseID, baseName, eff, stripped := splitAgyCompositeModel(m.ID, m.Name)
+		if baseID == "" {
+			continue
+		}
+		if baseName == "" {
+			baseName = baseID
+		}
+		g, exists := byID[baseID]
+		if !exists {
+			g = &group{
+				id:   baseID,
+				name: baseName,
+			}
+			byID[baseID] = g
+			groups = append(groups, g)
+		} else if (g.name == "" || g.name == g.id) && baseName != "" && baseName != baseID {
+			g.name = baseName
+		}
+
+		if stripped && eff != "" {
+			g.efforts = append(g.efforts, eff)
+			if g.defaultEffort == "" {
+				g.defaultEffort = eff
+			}
+		}
+		for _, se := range m.SupportedEfforts {
+			if s := strings.ToLower(strings.TrimSpace(se)); s != "" {
+				g.efforts = append(g.efforts, s)
+			}
+		}
+		if g.defaultEffort == "" && strings.TrimSpace(m.DefaultEffort) != "" {
+			g.defaultEffort = strings.ToLower(strings.TrimSpace(m.DefaultEffort))
+		}
+	}
+
+	models := make([]protocol.ModelOption, 0, len(groups))
+	metaMap := make(map[string]agyModelEffortMeta, len(groups))
+	for _, g := range groups {
+		sortedEfforts := sortAgyEfforts(g.efforts)
+		defEffort := g.defaultEffort
+		if defEffort != "" && len(sortedEfforts) > 0 && !hasString(sortedEfforts, defEffort) {
+			defEffort = sortedEfforts[0]
+		}
+		if len(sortedEfforts) == 0 {
+			sortedEfforts = nil
+			defEffort = ""
+		}
+		models = append(models, protocol.ModelOption{
+			ID:               g.id,
+			Name:             g.name,
+			SupportedEfforts: sortedEfforts,
+			DefaultEffort:    defEffort,
+		})
+		metaMap[g.id] = agyModelEffortMeta{
+			SupportedEfforts: append([]string(nil), sortedEfforts...),
+			DefaultEffort:    defEffort,
+		}
+	}
+	return models, metaMap
+}
+
+func parseAgyModelsCLIOutput(raw string) (*protocol.CLICatalog, map[string]agyModelEffortMeta) {
+	var rawModels []protocol.ModelOption
+	seenRaw := make(map[string]bool)
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "Fetching") {
+			continue
+		}
+		var parts []string
+		if strings.Contains(line, "\t") {
+			parts = strings.SplitN(line, "\t", 2)
+		} else {
+			parts = agyModelsMultiSpaceRe.Split(line, 2)
+		}
+		if len(parts) < 2 {
+			continue
+		}
+		id := strings.TrimSpace(parts[0])
+		name := strings.TrimSpace(parts[1])
+		if id == "" || seenRaw[id] {
+			continue
+		}
+		seenRaw[id] = true
+		rawModels = append(rawModels, protocol.ModelOption{ID: id, Name: name})
+	}
+
+	models, effortMeta := normalizeAgyModelOptions(rawModels)
+	cat := &protocol.CLICatalog{
+		AgentType:          "agy",
+		NativeSupported:    true,
+		Models:             models,
+		PromptCapabilities: &protocol.PromptCapabilities{Image: true, EmbeddedContext: true},
+	}
+	if len(models) > 0 {
+		cat.DefaultModel = models[0].ID
+		cat.DefaultEffort = models[0].DefaultEffort
+		if len(models[0].SupportedEfforts) > 0 {
+			cat.Efforts = append([]string(nil), models[0].SupportedEfforts...)
+		}
+	}
+	return cat, effortMeta
+}
+
+func cloneAgyModelEffortsMap(src map[string]agyModelEffortMeta) map[string]agyModelEffortMeta {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]agyModelEffortMeta, len(src))
+	for k, v := range src {
+		out[k] = agyModelEffortMeta{
+			SupportedEfforts: append([]string(nil), v.SupportedEfforts...),
+			DefaultEffort:    v.DefaultEffort,
+		}
+	}
+	return out
+}
+
+func mergeAgyModelEfforts(cat *protocol.CLICatalog, efforts map[string]agyModelEffortMeta) *protocol.CLICatalog {
+	cp := cloneCLICatalog(cat)
+	if cp == nil || cp.AgentType != "agy" || len(efforts) == 0 {
+		return cp
+	}
+	for i := range cp.Models {
+		if meta, ok := efforts[cp.Models[i].ID]; ok {
+			if len(meta.SupportedEfforts) > 0 {
+				cp.Models[i].SupportedEfforts = append([]string(nil), meta.SupportedEfforts...)
+			}
+			if cp.Models[i].DefaultEffort == "" && meta.DefaultEffort != "" {
+				cp.Models[i].DefaultEffort = meta.DefaultEffort
+			}
+		} else if cp.Models[i].ID == cp.DefaultModel && len(cp.Efforts) > 0 && len(cp.Models[i].SupportedEfforts) == 0 {
+			cp.Models[i].SupportedEfforts = append([]string(nil), cp.Efforts...)
+			if cp.Models[i].DefaultEffort == "" && cp.DefaultEffort != "" {
+				cp.Models[i].DefaultEffort = cp.DefaultEffort
+			}
+		}
+	}
+	return cp
+}
+
+func (d *ACPDriver) pickActiveSessionConfigLocked() (protocol.SessionConfigState, bool) {
+	var bestID string
+	var best *acpSessionMeta
+	for sid, meta := range d.sessions {
+		if meta == nil || len(meta.config.AvailableModels) == 0 {
+			continue
+		}
+		if best == nil {
+			best = meta
+			bestID = sid
+			continue
+		}
+		if best.forkUnowned && !meta.forkUnowned {
+			best = meta
+			bestID = sid
+			continue
+		}
+		if best.forkUnowned == meta.forkUnowned && sid < bestID {
+			best = meta
+			bestID = sid
+		}
+	}
+	if best == nil {
+		return protocol.SessionConfigState{}, false
+	}
+	return best.config, true
+}
+
+func (d *ACPDriver) ensureAgyModelEfforts(ctx context.Context, policy config.CLIPolicy) map[string]agyModelEffortMeta {
+	if d.opts.AgentType != "agy" {
+		return nil
+	}
+	now := time.Now()
+	d.mu.Lock()
+	if len(d.agyModelEfforts) > 0 && !d.agyModelEffortsFetchedAt.IsZero() && now.Sub(d.agyModelEffortsFetchedAt) < acpCatalogTTL {
+		cp := cloneAgyModelEffortsMap(d.agyModelEfforts)
+		d.mu.Unlock()
+		return cp
+	}
+	stale := cloneAgyModelEffortsMap(d.agyModelEfforts)
+	d.mu.Unlock()
+
+	_, efforts, err := d.probeAgyModelsCLIWithMeta(ctx, policy)
+	if err == nil && len(efforts) > 0 {
+		d.mu.Lock()
+		d.agyModelEfforts = cloneAgyModelEffortsMap(efforts)
+		d.agyModelEffortsFetchedAt = time.Now()
+		d.mu.Unlock()
+		return efforts
+	}
+	return stale
+}
+
+func (d *ACPDriver) probeAgyModelsCLIWithMeta(ctx context.Context, policy config.CLIPolicy) (*protocol.CLICatalog, map[string]agyModelEffortMeta, error) {
 	pCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	bin := d.resolveBinary(policy)
@@ -1214,34 +1545,16 @@ func (d *ACPDriver) probeAgyModelsCLI(ctx context.Context, policy config.CLIPoli
 	}
 	out, err := cmd.Output()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var models []protocol.ModelOption
-	seen := make(map[string]bool)
-	for _, line := range strings.Split(string(out), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "Fetching") {
-			continue
-		}
-		parts := strings.SplitN(line, "\t", 2)
-		if len(parts) < 2 {
-			continue
-		}
-		id := strings.TrimSpace(parts[0])
-		name := strings.TrimSpace(parts[1])
-		if id == "" || seen[id] {
-			continue
-		}
-		seen[id] = true
-		models = append(models, protocol.ModelOption{ID: id, Name: name})
-	}
-	return &protocol.CLICatalog{
-		AgentType:          d.opts.AgentType,
-		NativeSupported:    true,
-		Models:             models,
-		Efforts:            []string{"low", "medium", "high", "xhigh"},
-		PromptCapabilities: &protocol.PromptCapabilities{Image: true, EmbeddedContext: true},
-	}, nil
+	cat, efforts := parseAgyModelsCLIOutput(string(out))
+	cat.AgentType = d.opts.AgentType
+	return cat, efforts, nil
+}
+
+func (d *ACPDriver) probeAgyModelsCLI(ctx context.Context, policy config.CLIPolicy) (*protocol.CLICatalog, error) {
+	cat, _, err := d.probeAgyModelsCLIWithMeta(ctx, policy)
+	return cat, err
 }
 
 func catalogFromSessionConfig(agentType string, cfg protocol.SessionConfigState) *protocol.CLICatalog {
@@ -1296,6 +1609,10 @@ type acpSessionResponse struct {
 }
 
 func parseACPSessionConfig(res acpSessionResponse, permMode string, allowFull bool) (protocol.SessionConfigState, map[string]string, bool) {
+	return parseACPSessionConfigForAgent("", res, permMode, allowFull)
+}
+
+func parseACPSessionConfigForAgent(agentType string, res acpSessionResponse, permMode string, allowFull bool) (protocol.SessionConfigState, map[string]string, bool) {
 	cfg := protocol.SessionConfigState{
 		PermissionMode:  permMode,
 		AllowFullAccess: allowFull,
@@ -1347,13 +1664,33 @@ func parseACPSessionConfig(res acpSessionResponse, permMode string, allowFull bo
 
 	// Fallback to legacy models/modes fields if configOptions omitted them.
 	if len(cfg.AvailableModels) == 0 && res.Models != nil {
-		cfg.CurrentModel = res.Models.CurrentModelID
+		rawModels := make([]protocol.ModelOption, 0, len(res.Models.AvailableModels))
 		for _, m := range res.Models.AvailableModels {
 			name := strings.TrimSpace(m.Name)
 			if name == "" {
 				name = m.ModelID
 			}
-			cfg.AvailableModels = append(cfg.AvailableModels, protocol.ModelOption{ID: m.ModelID, Name: name})
+			rawModels = append(rawModels, protocol.ModelOption{ID: m.ModelID, Name: name})
+		}
+		if agentType == "agy" {
+			normModels, effortMeta := normalizeAgyModelOptions(rawModels)
+			cfg.AvailableModels = normModels
+			if baseID, _, inferredEffort, stripped := splitAgyCompositeModel(res.Models.CurrentModelID, ""); stripped {
+				cfg.CurrentModel = baseID
+				if cfg.CurrentEffort == "" && inferredEffort != "" {
+					cfg.CurrentEffort = inferredEffort
+				}
+			} else {
+				cfg.CurrentModel = strings.TrimSpace(res.Models.CurrentModelID)
+			}
+			if len(cfg.AvailableEfforts) == 0 && cfg.CurrentModel != "" {
+				if meta, ok := effortMeta[cfg.CurrentModel]; ok && len(meta.SupportedEfforts) > 0 {
+					cfg.AvailableEfforts = append([]string(nil), meta.SupportedEfforts...)
+				}
+			}
+		} else {
+			cfg.CurrentModel = res.Models.CurrentModelID
+			cfg.AvailableModels = rawModels
 		}
 	}
 	if len(cfg.AvailableAgentModes) == 0 && res.Modes != nil {
@@ -1418,7 +1755,7 @@ func (d *ACPDriver) OpenSession(ctx context.Context, req OpenSessionRequest) (*A
 	if req.Patch.PermissionMode != nil {
 		permMode = normalizePermissionMode(*req.Patch.PermissionMode, req.Policy)
 	}
-	cfg, configIDs, hasConfigOpts := parseACPSessionConfig(res, permMode, req.Policy.AllowFullAccess)
+	cfg, configIDs, hasConfigOpts := parseACPSessionConfigForAgent(d.opts.AgentType, res, permMode, req.Policy.AllowFullAccess)
 	cfg.PromptCapabilities = d.promptCapabilitiesCopy()
 
 	autoApproveTools := req.Patch.AutoApproveTools
@@ -1453,7 +1790,11 @@ func (d *ACPDriver) OpenSession(ctx context.Context, req OpenSessionRequest) (*A
 	meta.commands = initialCmds
 	d.sessions[sid] = meta
 	if len(cfg.AvailableModels) > 0 {
-		d.catalog = catalogFromSessionConfig(d.opts.AgentType, cfg)
+		cat := catalogFromSessionConfig(d.opts.AgentType, cfg)
+		if d.opts.AgentType == "agy" && len(d.agyModelEfforts) > 0 {
+			cat = mergeAgyModelEfforts(cat, d.agyModelEfforts)
+		}
+		d.catalog = cat
 		d.catalogFetchedAt = time.Now()
 	}
 	d.mu.Unlock()
@@ -1526,7 +1867,7 @@ func (d *ACPDriver) ForkSession(ctx context.Context, sessionID, projectPath, _ s
 		return "", fmt.Errorf("%s session/fork returned empty sessionId", d.opts.AgentType)
 	}
 
-	cfg, configIDs, hasConfigOpts := parseACPSessionConfig(res, srcPerm, policy.AllowFullAccess)
+	cfg, configIDs, hasConfigOpts := parseACPSessionConfigForAgent(d.opts.AgentType, res, srcPerm, policy.AllowFullAccess)
 	cfg.PromptCapabilities = d.promptCapabilitiesCopy()
 	d.mu.Lock()
 	forkCmds := cloneSlashCommands(d.sessionCommands[newID])
@@ -1571,6 +1912,8 @@ func (d *ACPDriver) UpdateConfig(ctx context.Context, sessionID string, patch Co
 	hasConfigOpts := meta.hasConfigOpts
 	currentPermMode := meta.permissionMode
 	currentAgentMode := meta.config.CurrentAgentMode
+	availableModels := append([]protocol.ModelOption(nil), meta.config.AvailableModels...)
+	availableEfforts := append([]string(nil), meta.config.AvailableEfforts...)
 	availableModes := append([]protocol.ModeOption(nil), meta.config.AvailableAgentModes...)
 	d.mu.Unlock()
 	if conn == nil {
@@ -1585,10 +1928,10 @@ func (d *ACPDriver) UpdateConfig(ctx context.Context, sessionID string, patch Co
 	callCtx, cancel := context.WithTimeout(ctx, d.opts.RequestTimeout)
 	defer cancel()
 
-	setOpt := func(category, fallbackMethod, fallbackField, val string) error {
+	setOpt := func(category, fallbackMethod, fallbackField, val string) (bool, error) {
 		val = strings.TrimSpace(val)
 		if val == "" {
-			return nil
+			return false, nil
 		}
 		if hasConfigOpts {
 			if cfgID := configIDs[category]; cfgID != "" {
@@ -1602,29 +1945,75 @@ func (d *ACPDriver) UpdateConfig(ctx context.Context, sessionID string, patch Co
 				}, &out); err == nil {
 					if len(out.ConfigOptions) > 0 {
 						d.applyConfigOptionsUpdate(sessionID, out.ConfigOptions)
+						return true, nil
 					}
-					return nil
+					return false, nil
 				}
 			}
 		}
 		if fallbackMethod != "" {
-			return conn.Call(callCtx, fallbackMethod, map[string]any{
+			return false, conn.Call(callCtx, fallbackMethod, map[string]any{
 				"sessionId":   sessionID,
 				fallbackField: val,
 			}, nil)
 		}
-		return nil
+		return false, nil
 	}
 
-	if patch.Model != nil && strings.TrimSpace(*patch.Model) != "" {
-		if err := setOpt("model", "session/set_model", "modelId", *patch.Model); err != nil {
-			return nil, fmt.Errorf("%s set model: %w", d.opts.AgentType, err)
+	desiredModel := ""
+	if patch.Model != nil {
+		desiredModel = strings.TrimSpace(*patch.Model)
+	}
+	desiredEffort := ""
+	if patch.Effort != nil {
+		desiredEffort = strings.TrimSpace(*patch.Effort)
+	}
+	inferredEffort := ""
+	if d.opts.AgentType == "agy" && hasConfigOpts && desiredModel != "" && !hasModelID(availableModels, desiredModel) {
+		if baseID, _, eff, stripped := splitAgyCompositeModel(desiredModel, ""); stripped && hasModelID(availableModels, baseID) {
+			desiredModel = baseID
+			if desiredEffort == "" && eff != "" {
+				inferredEffort = eff
+			}
 		}
 	}
-	if patch.Effort != nil && strings.TrimSpace(*patch.Effort) != "" {
-		if err := setOpt("thought_level", "", "", *patch.Effort); err != nil {
+
+	modelAppliedFromOpts := false
+	if desiredModel != "" {
+		applied, err := setOpt("model", "session/set_model", "modelId", desiredModel)
+		if err != nil {
+			return nil, fmt.Errorf("%s set model: %w", d.opts.AgentType, err)
+		}
+		modelAppliedFromOpts = applied
+		if modelAppliedFromOpts {
+			// Refresh configIDs & availableEfforts after model switch (e.g. thought_level options may change per model).
+			d.mu.Lock()
+			if cur, exists := d.sessions[sessionID]; exists && cur != nil {
+				configIDs = make(map[string]string, len(cur.configIDs))
+				for k, v := range cur.configIDs {
+					configIDs[k] = v
+				}
+				hasConfigOpts = cur.hasConfigOpts
+				availableEfforts = append([]string(nil), cur.config.AvailableEfforts...)
+				availableModes = append([]protocol.ModeOption(nil), cur.config.AvailableAgentModes...)
+			}
+			d.mu.Unlock()
+		}
+	}
+
+	effectiveEffort := desiredEffort
+	if effectiveEffort == "" && inferredEffort != "" {
+		if configIDs["thought_level"] != "" && (len(availableEfforts) == 0 || hasString(availableEfforts, inferredEffort)) {
+			effectiveEffort = inferredEffort
+		}
+	}
+	effortAppliedFromOpts := false
+	if effectiveEffort != "" {
+		applied, err := setOpt("thought_level", "", "", effectiveEffort)
+		if err != nil {
 			return nil, fmt.Errorf("%s set effort: %w", d.opts.AgentType, err)
 		}
+		effortAppliedFromOpts = applied
 	}
 
 	effectivePermMode := currentPermMode
@@ -1660,10 +2049,13 @@ func (d *ACPDriver) UpdateConfig(ctx context.Context, sessionID string, patch Co
 			}
 		}
 	}
+	modeAppliedFromOpts := false
 	if desiredAgentMode != "" {
-		if err := setOpt("mode", "session/set_mode", "modeId", desiredAgentMode); err != nil {
+		applied, err := setOpt("mode", "session/set_mode", "modeId", desiredAgentMode)
+		if err != nil {
 			return nil, fmt.Errorf("%s set mode: %w", d.opts.AgentType, err)
 		}
+		modeAppliedFromOpts = applied
 	}
 
 	d.mu.Lock()
@@ -1690,19 +2082,37 @@ func (d *ACPDriver) UpdateConfig(ctx context.Context, sessionID string, patch Co
 		}
 	}
 	meta.config.AllowFullAccess = policy.AllowFullAccess
-	if patch.Model != nil && strings.TrimSpace(*patch.Model) != "" {
-		meta.config.CurrentModel = strings.TrimSpace(*patch.Model)
+	if !modelAppliedFromOpts && desiredModel != "" {
+		meta.config.CurrentModel = desiredModel
 	}
-	if patch.Effort != nil && strings.TrimSpace(*patch.Effort) != "" {
-		meta.config.CurrentEffort = strings.TrimSpace(*patch.Effort)
+	if !effortAppliedFromOpts && effectiveEffort != "" {
+		meta.config.CurrentEffort = effectiveEffort
 	}
-	if desiredAgentMode != "" {
+	if !modeAppliedFromOpts && desiredAgentMode != "" {
 		meta.config.CurrentAgentMode = desiredAgentMode
 	}
 	outCfg := meta.config
 	d.mu.Unlock()
 	d.syncLatestSessionMeta(sessionID)
 	return &outCfg, nil
+}
+
+func hasModelID(models []protocol.ModelOption, id string) bool {
+	for _, m := range models {
+		if m.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func hasString(list []string, target string) bool {
+	for _, s := range list {
+		if s == target {
+			return true
+		}
+	}
+	return false
 }
 
 func hasModeID(modes []protocol.ModeOption, id string) bool {
@@ -1721,7 +2131,7 @@ func (d *ACPDriver) applyConfigOptionsUpdate(sessionID string, opts []acpConfigO
 		d.mu.Unlock()
 		return
 	}
-	cfg, ids, has := parseACPSessionConfig(acpSessionResponse{ConfigOptions: opts}, meta.permissionMode, meta.allowFull)
+	cfg, ids, has := parseACPSessionConfigForAgent(d.opts.AgentType, acpSessionResponse{ConfigOptions: opts}, meta.permissionMode, meta.allowFull)
 	if d.promptCaps != nil {
 		cp := *d.promptCaps
 		cfg.PromptCapabilities = &cp
@@ -2277,7 +2687,11 @@ func (d *ACPDriver) attachFromBroker(client *broker.Client, procs []broker.ProcS
 				d.setProjectCommandsLocked(meta.projectPath, cmds)
 			}
 			if len(cfg.AvailableModels) > 0 {
-				d.catalog = catalogFromSessionConfig(d.opts.AgentType, cfg)
+				cat := catalogFromSessionConfig(d.opts.AgentType, cfg)
+				if d.opts.AgentType == "agy" && len(d.agyModelEfforts) > 0 {
+					cat = mergeAgyModelEfforts(cat, d.agyModelEfforts)
+				}
+				d.catalog = cat
 				d.catalogFetchedAt = time.Now()
 			}
 			if meta.activeTurn {
