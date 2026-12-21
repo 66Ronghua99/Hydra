@@ -99,6 +99,80 @@ describe("GlobalMachineSelector & single-source machine selection", () => {
     expect(openHtml).toContain("bg-success-subtle");
   });
 
+  it("renders CoWorkers attention indicator on trigger for other machines and per-machine count in dropdown", () => {
+    const coworkersOnlyTriggerHtml = renderToStaticMarkup(
+      <GlobalMachineSelector
+        machines={[m1, m2]}
+        activeMachine={m1}
+        unreadByMachine={{}}
+        coworkersNeedsBossByMachine={{ "m-1": 1, "m-2": 2 }}
+        onSelectMachine={() => {}}
+        onToggleMode={() => {}}
+        onOpenAddMachine={() => {}}
+      />
+    );
+    expect(coworkersOnlyTriggerHtml).toContain('data-testid="other-machine-needs-you-dot"');
+    expect(coworkersOnlyTriggerHtml).toContain("bg-warning-solid");
+    expect(coworkersOnlyTriggerHtml).toContain(
+      "2 CoWorkers workroom(s) need attention on other machine(s)"
+    );
+
+    // Active-only CoWorkers attention should NOT trigger the other-machine dot.
+    const activeOnlyCoworkersHtml = renderToStaticMarkup(
+      <GlobalMachineSelector
+        machines={[m1, m2]}
+        activeMachine={m1}
+        unreadByMachine={{}}
+        coworkersNeedsBossByMachine={{ "m-1": 3, "m-2": 0 }}
+        onSelectMachine={() => {}}
+        onToggleMode={() => {}}
+        onOpenAddMachine={() => {}}
+      />
+    );
+    expect(activeOnlyCoworkersHtml).not.toContain('data-testid="other-machine-needs-you-dot"');
+
+    // Combined Tasks + CoWorkers attention on other machines shows combined accessible label.
+    const combinedTriggerHtml = renderToStaticMarkup(
+      <GlobalMachineSelector
+        machines={[m1, m2]}
+        activeMachine={m1}
+        unreadByMachine={{ "m-2": 1 }}
+        tasksNeedsYouByMachine={{ "m-2": 4 }}
+        coworkersNeedsBossByMachine={{ "m-2": 2 }}
+        onSelectMachine={() => {}}
+        onToggleMode={() => {}}
+        onOpenAddMachine={() => {}}
+      />
+    );
+    expect(combinedTriggerHtml).toContain('data-testid="other-machine-needs-you-dot"');
+    expect(combinedTriggerHtml).toContain(
+      "4 task approval(s) and 2 CoWorkers workroom(s) need attention on other machine(s)"
+    );
+
+    // Open dropdown shows per-machine CoWorkers badge alongside Tasks Needs You and unread badges.
+    const openHtml = renderToStaticMarkup(
+      <GlobalMachineSelector
+        machines={[m1, m2]}
+        activeMachine={m1}
+        unreadByMachine={{ "m-1": 1, "m-2": 3 }}
+        tasksNeedsYouByMachine={{ "m-1": 2, "m-2": 4 }}
+        coworkersNeedsBossByMachine={{ "m-1": 1, "m-2": 2 }}
+        onSelectMachine={() => {}}
+        onToggleMode={() => {}}
+        onOpenAddMachine={() => {}}
+        defaultOpen
+      />
+    );
+    expect(openHtml).toContain('data-testid="machine-needs-you-m-1"');
+    expect(openHtml).toContain('data-testid="machine-needs-you-m-2"');
+    expect(openHtml).toContain('data-testid="machine-coworkers-needs-boss-m-1"');
+    expect(openHtml).toContain('title="1 CoWorkers workroom(s) need attention"');
+    expect(openHtml).toContain('aria-label="1 CoWorkers workroom(s) need attention"');
+    expect(openHtml).toContain('data-testid="machine-coworkers-needs-boss-m-2"');
+    expect(openHtml).toContain('title="2 CoWorkers workroom(s) need attention"');
+    expect(openHtml).toContain('aria-label="2 CoWorkers workroom(s) need attention"');
+  });
+
   it("renders Add Machine CTA when no machines are enrolled", () => {
     const html = renderToStaticMarkup(
       <GlobalMachineSelector

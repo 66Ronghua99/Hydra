@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   EventCoworkerRosterUpdated,
   EventWorkroomMemberStatus,
@@ -133,11 +133,78 @@ export function pruneCoworkersNeedsBossByValidMachines(
   return changed ? next : prev;
 }
 
+export interface CoworkerHydrationTracker {
+  syncGeneration: number;
+  hydratedMachineIds: Set<string>;
+}
+
+/**
+ * Pure planner that selects which online machines need a `listWorkrooms`
+ * hydration pass while avoiding duplicate fetches on unrelated renders.
+ *
+ * - On a new `syncGeneration` (initial load or reconnect), all currently online
+ *   machines are returned.
+ * - Within the same `syncGeneration`, only newly-online machines (including
+ *   machines that went offline and came back online) are returned.
+ */
+export function selectMachinesToHydrateCoworkerAttention(
+  tracker: CoworkerHydrationTracker,
+  onlineMachineIds: ReadonlyArray<string>,
+  syncGeneration: number
+): string[] {
+  const uniqueOnline: string[] = [];
+  const onlineSet = new Set<string>();
+  for (const id of onlineMachineIds) {
+    if (id && !onlineSet.has(id)) {
+      onlineSet.add(id);
+      uniqueOnline.push(id);
+    }
+  }
+
+  if (tracker.syncGeneration !== syncGeneration) {
+    tracker.syncGeneration = syncGeneration;
+    tracker.hydratedMachineIds = new Set(uniqueOnline);
+    return uniqueOnline;
+  }
+
+  // Drop machines that went offline so coming back online triggers a fresh hydration.
+  for (const id of Array.from(tracker.hydratedMachineIds)) {
+    if (!onlineSet.has(id)) {
+      tracker.hydratedMachineIds.delete(id);
+    }
+  }
+
+  const toFetch: string[] = [];
+  for (const id of uniqueOnline) {
+    if (!tracker.hydratedMachineIds.has(id)) {
+      tracker.hydratedMachineIds.add(id);
+      toFetch.push(id);
+    }
+  }
+  return toFetch;
+}
+
+export async function hydrateOnlineMachinesNeedsBoss(
+  tracker: CoworkerHydrationTracker,
+  onlineMachineIds: ReadonlyArray<string>,
+  syncGeneration: number,
+  refreshMachine: (machineId: string) => Promise<void>
+): Promise<string[]> {
+  const toFetch = selectMachinesToHydrateCoworkerAttention(
+    tracker,
+    onlineMachineIds,
+    syncGeneration
+  );
+  await Promise.all(toFetch.map((machineId) => refreshMachine(machineId)));
+  return toFetch;
+}
+
 export interface UseCoworkerNotificationsOptions {
   client: HydraClient;
   authenticated: boolean;
   activeMachineId: string | null;
   activeMachineOnline: boolean;
+  onlineMachineIds?: readonly string[];
   syncGeneration: number;
 }
 
@@ -156,7 +223,14 @@ export interface UseCoworkerNotificationsResult {
 export function useCoworkerNotifications(
   options: UseCoworkerNotificationsOptions
 ): UseCoworkerNotificationsResult {
-  const { client, authenticated, activeMachineId, activeMachineOnline, syncGeneration } = options;
+  const {
+    client,
+    authenticated,
+    activeMachineId,
+    activeMachineOnline,
+    onlineMachineIds,
+    syncGeneration,
+  } = options;
 
   const [coworkersNeedsBossByMachine, setCoworkersNeedsBossByMachine] = useState<
     Record<string, number>
@@ -165,11 +239,19 @@ export function useCoworkerNotifications(
   const epochRef = useRef(0);
   const reqSeqRef = useRef<Record<string, number>>({});
   const attentionByMachineRef = useRef<Record<string, Record<string, boolean>>>({});
+  const hydrationTrackerRef = useRef<CoworkerHydrationTracker>({
+    syncGeneration: -1,
+    hydratedMachineIds: new Set(),
+  });
 
   const reset = useCallback(() => {
     epochRef.current += 1;
     reqSeqRef.current = {};
     attentionByMachineRef.current = {};
+    hydrationTrackerRef.current = {
+      syncGeneration: -1,
+      hydratedMachineIds: new Set(),
+    };
     setCoworkersNeedsBossByMachine({});
   }, []);
 
@@ -237,6 +319,11 @@ export function useCoworkerNotifications(
         delete attentionByMachineRef.current[id];
       }
     }
+    for (const id of Array.from(hydrationTrackerRef.current.hydratedMachineIds)) {
+      if (!validIds.has(id)) {
+        hydrationTrackerRef.current.hydratedMachineIds.delete(id);
+      }
+    }
     setCoworkersNeedsBossByMachine((prev) =>
       pruneCoworkersNeedsBossByValidMachines(prev, validIds)
     );
@@ -262,11 +349,36 @@ export function useCoworkerNotifications(
     });
   }, [client, authenticated]);
 
-  // Initial & reconnect fetch for active machine
+  const onlineMachineIdsKey = useMemo(() => {
+    const ids = new Set<string>();
+    if (onlineMachineIds) {
+      for (const id of onlineMachineIds) {
+        if (id) ids.add(id);
+      }
+    }
+    if (activeMachineId && activeMachineOnline) {
+      ids.add(activeMachineId);
+    }
+    return Array.from(ids).sort().join("\0");
+  }, [onlineMachineIds, activeMachineId, activeMachineOnline]);
+
+  // Initial, reconnect, and newly-online hydration across all online machines
   useEffect(() => {
-    if (!authenticated || !activeMachineId || !activeMachineOnline) return;
-    void refreshMachineNeedsBoss(activeMachineId);
-  }, [authenticated, activeMachineId, activeMachineOnline, syncGeneration, refreshMachineNeedsBoss]);
+    if (!authenticated) {
+      hydrationTrackerRef.current = {
+        syncGeneration: -1,
+        hydratedMachineIds: new Set(),
+      };
+      return;
+    }
+    const onlineIds = onlineMachineIdsKey ? onlineMachineIdsKey.split("\0") : [];
+    void hydrateOnlineMachinesNeedsBoss(
+      hydrationTrackerRef.current,
+      onlineIds,
+      syncGeneration,
+      refreshMachineNeedsBoss
+    );
+  }, [authenticated, onlineMachineIdsKey, syncGeneration, refreshMachineNeedsBoss]);
 
   return {
     coworkersNeedsBossByMachine,
