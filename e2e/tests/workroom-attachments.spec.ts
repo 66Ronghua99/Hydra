@@ -212,13 +212,13 @@ test.describe("Workroom Image & @file Attachments End-to-End", () => {
     await expect(page.getByText("HYDRA_ATT_FILE_CONTENT_OK").first()).toBeVisible({
       timeout: 15_000,
     });
-    // Close the opened file viewer tab or modal if a close button is present.
+    // Close the opened file viewer tab or modal so Coworkers restores wide tier and inline right rail.
     const closeViewerTab = page
-      .getByRole("button", { name: /Close tab hello-att\.ts|Close file viewer/i })
+      .getByRole("button", { name: /Close (?:tab )?hello-att\.ts|Close file viewer/i })
       .first();
-    if (await closeViewerTab.isVisible().catch(() => false)) {
-      await closeViewerTab.click();
-    }
+    await expect(closeViewerTab).toBeVisible();
+    await closeViewerTab.click();
+    await expect(rightRail).toBeVisible();
 
     // Assert fake-acp actually received 1 decoded PNG image + 1 embedded hello-att.ts file!
     const feedReply = page
