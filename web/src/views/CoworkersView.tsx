@@ -31,10 +31,24 @@ import {
   type WorkroomWorkspaceMount,
 } from "@hydra/protocol";
 import { CoworkerProfileDrawer } from "../components/coworkers/CoworkerProfileDrawer.js";
+import {
+  CoworkerTransferModal,
+  type CoworkerTransferModalMode,
+} from "../components/coworkers/CoworkerTransferModal.js";
+import {
+  buildPortableCoworkerBundle,
+  copyPortableBundleToClipboard,
+  downloadPortableBundleFile,
+  getWritableTargetMachines,
+  type PortableCoworkerBundle,
+} from "../components/coworkers/coworkerTransfer.js";
 import { NewWorkroomModal } from "../components/coworkers/NewWorkroomModal.js";
 import { RecruitCoworkerModal } from "../components/coworkers/RecruitCoworkerModal.js";
 import { RoomFeedPanel } from "../components/coworkers/RoomFeedPanel.js";
-import { TeamRosterPanel } from "../components/coworkers/TeamRosterPanel.js";
+import {
+  TeamRosterPanel,
+  type RosterExportAction,
+} from "../components/coworkers/TeamRosterPanel.js";
 import { WorkroomMemberView } from "../components/coworkers/WorkroomMemberView.js";
 import { WorkroomRightRail } from "../components/coworkers/WorkroomRightRail.js";
 import { WorkroomStageHeader } from "../components/coworkers/WorkroomStageHeader.js";
@@ -170,6 +184,20 @@ export function CoworkersView({
   const isReadOnly = activeMachine?.mode === "readonly";
   const writesDisabled = !isOnline || isReadOnly;
 
+  const writableOtherMachines = useMemo(
+    () => getWritableTargetMachines(machines, activeMachineId),
+    [machines, activeMachineId]
+  );
+
+  const [profileReloadTrigger, setProfileReloadTrigger] = useState(0);
+  const [transferModal, setTransferModal] = useState<{
+    mode: CoworkerTransferModalMode;
+    targetMachine: MachineInfo;
+    expectedCoworkerId?: string;
+    initialBundle?: PortableCoworkerBundle;
+    sourceMachineName?: string;
+  } | null>(null);
+
   const [completedDraftToast, setCompletedDraftToast] = useState<CoworkerSummary | null>(null);
 
   useEffect(() => {
@@ -229,6 +257,68 @@ export function CoworkersView({
   const failedDraftCount = useMemo(
     () => draftJobs.filter((j) => j.status === "failed").length,
     [draftJobs]
+  );
+
+  const handleExportCoworkers = useCallback(
+    async (
+      selected: ReadonlyArray<CoworkerSummary>,
+      action: RosterExportAction,
+      opts: { includeMemory: boolean }
+    ): Promise<string | void> => {
+      if (!activeMachineId || selected.length === 0) return;
+      const settled = await Promise.all(
+        selected.map(async (c) => {
+          try {
+            const resp = await client.getCoworker(activeMachineId, {
+              id: c.id,
+              scope_root: c.scope_root || undefined,
+            });
+            if (resp.error || !resp.payload?.coworker) {
+              return { id: c.id, detail: null as CoworkerDetail | null };
+            }
+            return { id: c.id, detail: resp.payload.coworker };
+          } catch {
+            return { id: c.id, detail: null as CoworkerDetail | null };
+          }
+        })
+      );
+
+      const failedIds = settled.filter((s) => !s.detail).map((s) => s.id);
+      if (failedIds.length > 0) {
+        throw new Error(
+          t("transfer.errExportPartialFailure", {
+            ids: failedIds.map((id) => `@${id}`).join(", "),
+          })
+        );
+      }
+
+      const details = settled.map((s) => s.detail!);
+      const bundle = buildPortableCoworkerBundle(details, {
+        includeMemory: opts.includeMemory,
+      });
+
+      if (action.kind === "copy") {
+        await copyPortableBundleToClipboard(bundle);
+        return bundle.coworkers.length === 1
+          ? t("transfer.copiedSingleNotice", {
+              name: bundle.coworkers[0]!.name,
+            })
+          : t("transfer.copiedMultipleNotice", {
+              count: bundle.coworkers.length,
+            });
+      }
+      if (action.kind === "download") {
+        const filename = downloadPortableBundleFile(bundle);
+        return t("transfer.downloadedNotice", { filename });
+      }
+      setTransferModal({
+        mode: "push_machine",
+        targetMachine: action.targetMachine,
+        initialBundle: bundle,
+        sourceMachineName: activeMachine?.name || activeMachineId,
+      });
+    },
+    [activeMachine, activeMachineId, client, t]
   );
 
   const handleCancelDraftJob = useCallback(
@@ -776,8 +866,20 @@ export function CoworkersView({
               loading={loading}
               error={error || undefined}
               selectedCoworkerKey={selectedRosterKey}
+              writesDisabled={writesDisabled}
+              writableOtherMachines={writableOtherMachines}
               onSelectCoworker={(c) => setSelectedRosterKey(coworkerCompositeKey(c))}
               onRecruitClick={() => setShowRecruitModal(true)}
+              onOpenImport={
+                activeMachine
+                  ? () =>
+                      setTransferModal({
+                        mode: "import",
+                        targetMachine: activeMachine,
+                      })
+                  : undefined
+              }
+              onExportCoworkers={isOnline ? handleExportCoworkers : undefined}
               onStartWorkroomWith={(c) => {
                 setNewWorkroomInitialMemberIds([c.id]);
                 setShowNewWorkroomModal(true);
@@ -1036,6 +1138,8 @@ export function CoworkersView({
           vault={vault}
           machineId={activeMachineId}
           coworker={selectedRosterCoworker}
+          reloadTrigger={profileReloadTrigger}
+          writableOtherMachines={writableOtherMachines}
           onClose={() => setSelectedRosterKey(null)}
           onUpdated={(detail: CoworkerDetail) => {
             setCoworkers((prev) =>
@@ -1058,7 +1162,53 @@ export function CoworkersView({
               )
             );
           }}
+          onOverwriteFromBundle={
+            activeMachine
+              ? (summary) =>
+                  setTransferModal({
+                    mode: "overwrite_single",
+                    targetMachine: activeMachine,
+                    expectedCoworkerId: summary.id,
+                  })
+              : undefined
+          }
+          onPushToMachine={(detail, targetMachine) => {
+            setTransferModal({
+              mode: "push_machine",
+              targetMachine,
+              initialBundle: buildPortableCoworkerBundle([detail]),
+              sourceMachineName: activeMachine?.name || activeMachineId,
+            });
+          }}
           writesDisabled={writesDisabled}
+          onRequestUnlock={onRequestUnlock}
+        />
+      )}
+
+      {/* Portable Transfer / Import / Sync Modal */}
+      {transferModal && (
+        <CoworkerTransferModal
+          mode={transferModal.mode}
+          client={client}
+          vault={vault}
+          targetMachine={transferModal.targetMachine}
+          initialTargetCoworkers={
+            transferModal.targetMachine.machine_id === activeMachineId
+              ? coworkers
+              : undefined
+          }
+          expectedCoworkerId={transferModal.expectedCoworkerId}
+          initialBundle={transferModal.initialBundle}
+          sourceMachineName={transferModal.sourceMachineName}
+          onClose={() => setTransferModal(null)}
+          onCompleted={(targetMachineId) => {
+            if (targetMachineId === activeMachineId) {
+              void loadAll();
+              if (selectedRosterCoworker) {
+                setProfileReloadTrigger((n) => n + 1);
+              }
+            }
+          }}
           onRequestUnlock={onRequestUnlock}
         />
       )}

@@ -536,3 +536,92 @@ func TestCoworkerMemoryReplaceCompactionOnlyBlocksBypassAndInjection(t *testing.
 		t.Fatalf("compacted mismatch: got %q want %q", res.MemoryMD, compacted)
 	}
 }
+
+func TestCoworkerCreateUpdateSecretGuardAndOverwriteBaselineSnapshot(t *testing.T) {
+	h := newTestHarness(t)
+	secretToken := "ghp_1234567890abcdefghijklmnopqrstuvwxyz1234"
+
+	// 1. CreateCoworker rejects MEMORY.md containing high-confidence secret without echoing raw secret.
+	_, err := h.mgr.CreateCoworker(context.Background(), protocol.CreateCoworkerRequest{
+		ID:       "secret-create",
+		Name:     "Secret Create",
+		Runtime:  protocol.CoworkerRuntimeSpec{CLI: "agy"},
+		SoulMD:   "# Soul\n",
+		MemoryMD: "- token: " + secretToken + "\n",
+	})
+	if !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("CreateCoworker(secret memory) = %v, want ErrInvalidInput", err)
+	}
+	if strings.Contains(err.Error(), secretToken) {
+		t.Fatalf("CreateCoworker error leaked raw secret token: %v", err)
+	}
+	if !strings.Contains(err.Error(), "github_token") {
+		t.Fatalf("CreateCoworker error should report rule category, got: %v", err)
+	}
+
+	// 2. Create a valid coworker with initial MEMORY.md.
+	initialMem := "- Original baseline memory before portable overwrite.\n"
+	if _, err := h.mgr.CreateCoworker(context.Background(), protocol.CreateCoworkerRequest{
+		ID:       "portable-dev",
+		Name:     "Portable Dev",
+		Runtime:  protocol.CoworkerRuntimeSpec{CLI: "agy"},
+		SoulMD:   "# Soul v1\n",
+		MemoryMD: initialMem,
+	}); err != nil {
+		t.Fatalf("CreateCoworker valid: %v", err)
+	}
+
+	// 3. UpdateCoworker rejects MEMORY.md containing secret and leaves original intact.
+	badMem := "OPENAI_API_KEY=sk-proj-1234567890abcdefghijklmnop\n"
+	_, err = h.mgr.UpdateCoworker(context.Background(), protocol.UpdateCoworkerRequest{
+		ID:       "portable-dev",
+		MemoryMD: &badMem,
+	})
+	if !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("UpdateCoworker(secret memory) = %v, want ErrInvalidInput", err)
+	}
+	if strings.Contains(err.Error(), "sk-proj-1234567890") {
+		t.Fatalf("UpdateCoworker error leaked raw secret token: %v", err)
+	}
+	stillOriginal, _ := h.roster.ReadMemory("", "portable-dev")
+	if stillOriginal != initialMem {
+		t.Fatalf("MEMORY.md was mutated despite secret guard failure: %q", stillOriginal)
+	}
+
+	// 4. Overwriting MEMORY.md via UpdateCoworker records BOTH baseline snapshot and new snapshot so Owner can roll back.
+	overwrittenMem := "- Overwritten memory imported from another machine.\n"
+	if _, err := h.mgr.UpdateCoworker(context.Background(), protocol.UpdateCoworkerRequest{
+		ID:       "portable-dev",
+		MemoryMD: &overwrittenMem,
+	}); err != nil {
+		t.Fatalf("UpdateCoworker(overwrite memory): %v", err)
+	}
+	revs, err := h.mgr.ListMemoryRevisions(context.Background(), protocol.ListMemoryRevisionsRequest{
+		TargetType: MemoryTargetCoworker,
+		CoworkerID: "portable-dev",
+	})
+	if err != nil {
+		t.Fatalf("ListMemoryRevisions: %v", err)
+	}
+	var baselineRevID int64
+	for _, rev := range revs.Revisions {
+		if rev.ContentMD == initialMem && rev.Action == "baseline" {
+			baselineRevID = rev.ID
+			break
+		}
+	}
+	if baselineRevID == 0 {
+		t.Fatalf("expected baseline MemoryRevision snapshot preserving pre-overwrite MEMORY.md, got: %+v", revs.Revisions)
+	}
+
+	// Roll back to baseline snapshot restores pre-overwrite MEMORY.md verbatim.
+	rb, err := h.mgr.RollbackMemoryRevision(context.Background(), protocol.RollbackMemoryRevisionRequest{
+		RevisionID: baselineRevID,
+	})
+	if err != nil {
+		t.Fatalf("RollbackMemoryRevision(baseline): %v", err)
+	}
+	if rb.ContentMD != initialMem {
+		t.Fatalf("rollback content = %q, want %q", rb.ContentMD, initialMem)
+	}
+}

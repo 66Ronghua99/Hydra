@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 
@@ -21,6 +22,9 @@ const (
 	coworkerSoulFile       = "SOUL.md"
 	coworkerMemoryFile     = "MEMORY.md"
 	coworkerMemoryPrevFile = "MEMORY.md.prev"
+
+	MaxCoworkerSkills      = 64
+	MaxCoworkerSkillLength = 64
 )
 
 type coworkerYAMLConfig struct {
@@ -371,6 +375,16 @@ func (r *Roster) Create(req protocol.CreateCoworkerRequest) (protocol.CoworkerDe
 	if err != nil {
 		return protocol.CoworkerDetail{}, err
 	}
+	if len(req.SoulMD) > MaxSoulFileBytes {
+		return protocol.CoworkerDetail{}, fmt.Errorf("%w: soul_md exceeds %d bytes", ErrInvalidInput, MaxSoulFileBytes)
+	}
+	if len(req.MemoryMD) > MaxMemoryFileBytes {
+		return protocol.CoworkerDetail{}, fmt.Errorf("%w: memory_md exceeds %d bytes", ErrInvalidInput, MaxMemoryFileBytes)
+	}
+	skills, err := validateAndSanitizeSkills(req.Skills)
+	if err != nil {
+		return protocol.CoworkerDetail{}, err
+	}
 
 	normScope, dir, err := r.CoworkerDir(req.ScopeRoot, req.ID)
 	if err != nil {
@@ -402,7 +416,7 @@ func (r *Roster) Create(req protocol.CreateCoworkerRequest) (protocol.CoworkerDe
 		Permissions: coworkerYAMLPermissions{
 			CLIPermission: perm,
 		},
-		Skills: sanitizeSkills(req.Skills),
+		Skills: skills,
 	}
 
 	yamlBytes, err := yaml.Marshal(&cfg)
@@ -479,7 +493,17 @@ func (r *Roster) Update(req protocol.UpdateCoworkerRequest) (protocol.CoworkerDe
 		summary.Permissions.CLIPermission = perm
 	}
 	if req.Skills != nil {
-		summary.Skills = sanitizeSkills(*req.Skills)
+		skills, err := validateAndSanitizeSkills(*req.Skills)
+		if err != nil {
+			return protocol.CoworkerDetail{}, err
+		}
+		summary.Skills = skills
+	}
+	if req.SoulMD != nil && len(*req.SoulMD) > MaxSoulFileBytes {
+		return protocol.CoworkerDetail{}, fmt.Errorf("%w: soul_md exceeds %d bytes", ErrInvalidInput, MaxSoulFileBytes)
+	}
+	if req.MemoryMD != nil && len(*req.MemoryMD) > MaxMemoryFileBytes {
+		return protocol.CoworkerDetail{}, fmt.Errorf("%w: memory_md exceeds %d bytes", ErrInvalidInput, MaxMemoryFileBytes)
 	}
 
 	if summary.Name == "" {
@@ -1075,15 +1099,59 @@ You are a rigorous Research Analyst who gathers primary evidence and synthesizes
 	}
 }
 
-func sanitizeSkills(skills []string) []string {
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func validateAndSanitizeSkills(skills []string) ([]string, error) {
 	if len(skills) == 0 {
-		return nil
+		return nil, nil
+	}
+	if len(skills) > MaxCoworkerSkills*4 {
+		return nil, fmt.Errorf("%w: too many skills (max %d)", ErrInvalidInput, MaxCoworkerSkills)
 	}
 	out := make([]string, 0, len(skills))
 	seen := make(map[string]struct{}, len(skills))
 	for _, s := range skills {
+		if hasControlChar(s) {
+			return nil, fmt.Errorf("%w: skill must not contain control characters", ErrInvalidInput)
+		}
 		trimmed := strings.TrimSpace(s)
 		if trimmed == "" {
+			continue
+		}
+		if utf8.RuneCountInString(trimmed) > MaxCoworkerSkillLength || len(trimmed) > MaxCoworkerSkillLength*4 {
+			return nil, fmt.Errorf("%w: skill exceeds %d characters", ErrInvalidInput, MaxCoworkerSkillLength)
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		if len(out) >= MaxCoworkerSkills {
+			return nil, fmt.Errorf("%w: too many skills (max %d)", ErrInvalidInput, MaxCoworkerSkills)
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out, nil
+}
+
+func sanitizeSkills(skills []string) []string {
+	if len(skills) == 0 {
+		return nil
+	}
+	out := make([]string, 0, min(len(skills), MaxCoworkerSkills))
+	seen := make(map[string]struct{}, min(len(skills), MaxCoworkerSkills))
+	for _, s := range skills {
+		if hasControlChar(s) {
+			continue
+		}
+		trimmed := strings.TrimSpace(s)
+		if trimmed == "" || utf8.RuneCountInString(trimmed) > MaxCoworkerSkillLength || len(trimmed) > MaxCoworkerSkillLength*4 {
 			continue
 		}
 		if _, dup := seen[trimmed]; dup {
@@ -1091,6 +1159,9 @@ func sanitizeSkills(skills []string) []string {
 		}
 		seen[trimmed] = struct{}{}
 		out = append(out, trimmed)
+		if len(out) >= MaxCoworkerSkills {
+			break
+		}
 	}
 	return out
 }

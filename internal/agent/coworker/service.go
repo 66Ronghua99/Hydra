@@ -144,6 +144,11 @@ func (m *Manager) CreateCoworker(_ context.Context, req protocol.CreateCoworkerR
 	if err := m.validateRuntimeSpec(req.Runtime.CLI, req.Runtime.Model, req.Runtime.Effort, req.Runtime.AgentMode); err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(req.MemoryMD) != "" {
+		if err := ValidateMemoryContent(req.MemoryMD); err != nil {
+			return nil, err
+		}
+	}
 	detail, err := m.roster.Create(req)
 	if err != nil {
 		return nil, err
@@ -164,6 +169,11 @@ func (m *Manager) UpdateCoworker(_ context.Context, req protocol.UpdateCoworkerR
 			}
 		}
 		if err := m.validateRuntimeSpec(cli, req.Runtime.Model, req.Runtime.Effort, req.Runtime.AgentMode); err != nil {
+			return nil, err
+		}
+	}
+	if req.MemoryMD != nil && strings.TrimSpace(*req.MemoryMD) != "" {
+		if err := ValidateMemoryContent(*req.MemoryMD); err != nil {
 			return nil, err
 		}
 	}
