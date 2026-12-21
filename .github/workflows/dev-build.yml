@@ -57,9 +57,88 @@ jobs:
       - name: Go test (with race detector)
         run: go test -race ./...
 
+  build-desktop:
+    name: Build Desktop Companion (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    concurrency:
+      group: dev-build-desktop-${{ matrix.platform }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            platform: darwin-arm64
+          - os: ubuntu-24.04
+            platform: linux-amd64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Tauri system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            patchelf
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: desktop/pnpm-lock.yaml
+
+      - name: Install desktop dependencies
+        run: pnpm --dir desktop install --frozen-lockfile
+
+      - name: Test desktop frontend
+        run: pnpm --dir desktop test
+
+      - name: Build desktop frontend
+        run: pnpm --dir desktop build
+
+      - name: Rust clippy (-D warnings)
+        run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Rust unit tests
+        run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
+
+      - name: Package desktop companion (${{ matrix.platform }})
+        run: ./scripts/package-desktop.sh --out dist/desktop
+
+      - name: Upload desktop companion artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-companion-${{ matrix.platform }}
+          path: dist/desktop/
+          if-no-files-found: error
+          retention-days: 1
+
   publish-dev:
     name: Build & Publish dev-latest Pre-release
-    needs: test
+    needs: [test, build-desktop]
     if: github.repository == '66Ronghua99/Hydra'
     runs-on: ubuntu-latest
     concurrency:
@@ -109,6 +188,30 @@ jobs:
             --repo "${REPO_SLUG}" \
             --out dist/dev
 
+      - name: Download desktop companion artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-companion-*
+          merge-multiple: true
+          path: dist/desktop-all
+
+      - name: Assemble and verify desktop companion checksums
+        run: |
+          set -euo pipefail
+          cd dist/desktop-all
+          for req in \
+            hydra-companion-darwin-arm64.dmg \
+            hydra-companion-darwin-arm64.app.tar.gz \
+            hydra-companion-linux-amd64.deb; do
+            if [[ ! -s "${req}" ]]; then
+              echo "Error: missing required desktop package '${req}'" >&2
+              exit 1
+            fi
+          done
+          LC_ALL=C sort -k2 checksums-*.sha256 > hydra-companion-checksums.txt
+          sha256sum -c hydra-companion-checksums.txt
+          rm -f checksums-*.sha256
+
       - name: Upload artifacts and update dev-latest Pre-release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -122,6 +225,12 @@ jobs:
 
           if gh release view dev-latest >/dev/null 2>&1; then
             gh release upload dev-latest dist/dev/*.tar.gz dist/dev/checksums.txt --clobber
+            gh release upload dev-latest \
+              dist/desktop-all/hydra-companion-darwin-arm64.dmg \
+              dist/desktop-all/hydra-companion-darwin-arm64.app.tar.gz \
+              dist/desktop-all/hydra-companion-linux-amd64.deb \
+              dist/desktop-all/hydra-companion-checksums.txt \
+              --clobber
             gh release upload dev-latest dist/dev/manifest.json --clobber
 
             git config user.name "github-actions[bot]"
@@ -139,6 +248,10 @@ jobs:
               dist/dev/*.tar.gz \
               dist/dev/checksums.txt \
               dist/dev/manifest.json \
+              dist/desktop-all/hydra-companion-darwin-arm64.dmg \
+              dist/desktop-all/hydra-companion-darwin-arm64.app.tar.gz \
+              dist/desktop-all/hydra-companion-linux-amd64.deb \
+              dist/desktop-all/hydra-companion-checksums.txt \
               --prerelease \
               --title "Hydra Dev Build (${VERSION})" \
               --notes-file "${NOTES_FILE}" \

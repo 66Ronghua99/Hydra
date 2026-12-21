@@ -121,9 +121,9 @@ jobs:
       matrix:
         include:
           - os: macos-latest
-            bundle: app
+            platform: darwin-arm64
           - os: ubuntu-24.04
-            bundle: deb
+            platform: linux-amd64
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -176,5 +176,8 @@ jobs:
       - name: Rust unit tests
         run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
 
-      - name: Build Tauri bundle (${{ matrix.bundle }})
-        run: pnpm --dir desktop tauri build --bundles ${{ matrix.bundle }}
+      - name: Package desktop companion (${{ matrix.platform }})
+        run: |
+          ./scripts/package-desktop.sh --out dist/desktop
+          ls -lh dist/desktop
+          cat dist/desktop/checksums-${{ matrix.platform }}.sha256
