@@ -4,174 +4,285 @@
 
 **Self-hosted remote control plane and AI-native Bot orchestrator for your native CLI coding agents.**
 
-Drive **`codex`**, **`agy`**, **`omp`**, and **`kimi-code`** running on your home workstation, laptop, or headless Linux servers—straight from your phone or browser—without giving up native CLI capabilities or uploading your code to a third-party cloud.
+Drive **`codex`**, **`agy`**, **`omp`**, and **`kimi-code`** on your Mac, workstation, or shared no-`sudo` headless Linux servers from your phone (PWA) or desktop—with **zero VPS required** over Tailscale HTTPS, **zero code or transcripts stored on the Hub**, and **end-to-end Ed25519 write verification**.
 
 ![Hydra Multi-CLI Desktop Workbench with Native Session Approval and Live Git Diff](docs/assets/workbench-native-cli.png)
 
 ---
 
-## What Makes Hydra Different
+## Architecture Highlights
 
-### 1. Native CLI First — A Thin Adapter, Not a Walled Garden
-Most remote coding tools force you into a proprietary desktop wrapper that breaks on headless servers or strips away your CLI's real features. Hydra takes the opposite approach:
-
-- **100% Native CLI Runtime**: Connects directly to the official CLI protocols (**ACP** stdio JSON-RPC for `agy`, `omp`, `kimi-code`; **App-Server** stdio for `codex`). You keep your native models, slash commands, skills, permissions, and checkpoints—on macOS desktops and headless Linux servers alike.
-- **Mobile & Desktop Workbench**: Stream clean Markdown responses anywhere (thinking traces and raw tool noise are stripped locally on your machine), respond to structured **tool approval & Q&A cards** in one tap, hot-swap **Model / Effort / Permission / Agent Mode** mid-session, inspect read-only **Files & Git Diff**, or **Takeover Native** from a local `tmux` session.
-- **Zero Inbound Ports**: Each machine runs a lightweight `agent-server` daemon that dials outbound over WSS to your Hub—no public IP, VPN, or firewall holes required on your dev boxes.
-
-### 2. AI-Native Workflows & Your Own Autonomous Bot Army
-Stop wiring fragile pipelines or hand-editing boilerplate YAML. In Hydra, **everything revolves around natural conversation with your native CLI session**:
-
-1. **Describe the Bot Army You Want**: Open any native session and say what you need—e.g. *"Set up parallel dev Bots on isolated worktrees, an independent read-only Codex reviewer, a serial feature-branch merger, and a release Bot that asks for my sign-off before touching `dev`."*
-2. **Self-Configuring via Bundled Skills**: Synced automatically into your CLIs (`hydra-bot-init`, `hydra-dispatch`, `hydra-task-ops`), your agent queries the live engine schema (`hydra bot schema`), scaffolds `.hydra/` (`task-types.yaml`, `bot.yaml`, `SOUL.md`, `MEMORY.md`), validates the graph (`hydra bot validate`), and dispatches structured **Task Groups** for you.
-3. **Highly Parallel, Worktree-Isolated Execution**: Every Bot runs in its own managed `git worktree` (`worktree`, `inherit_worktree`, `branch_worktree`) or scoped non-Git workspace (`direct`, `readonly`, `none`), so multiple Bots code, test, and review in parallel without colliding.
-4. **Deterministic Guardrails & 1-Click Human Sign-Off**:
-   - **Cross-bot resource locks** (`budget.locks`) serialize shared branches, deploys, or GPUs across different Bots automatically.
-   - **Chain-aware fan-in** (`--depends-mode chain`) waits for an entire `dev -> review -> merge` subtree before triggering final integration.
-   - **Verification gates** run your test/build suite (`go test -race ./...`, `pnpm test`, etc.) before a Bot can mark work complete.
-   - **`Needs You` Inbox** surfaces 1-click **Ed25519 batch approvals** for Task Groups, final merges, and escalations—with offline push notifications via **`ntfy`**, **`bark`**, or **`webhook`**.
+- **Pure Relay Hub (Zero Business Data on Disk)**: Your Hub handles Owner auth (`Password + TOTP`), relays WebSocket streams strictly in memory, and persists **zero** session transcripts, project names, or file contents.
+- **Independent Ed25519 Write Verification**: Every write action (prompts, tool approvals, Bot trust, Task Group sign-offs) is signed client-side with a non-extractable Web Crypto Vault key and independently verified locally on each machine by `agent-server`'s `ControlGuard` (replay nonces, clock skew checks, explicit `allowed_roots` / CLI allowlists, emergency `readonly` kill switch, and **zero generic shell RPC**).
+- **100% Native CLI Runtime & Content-Only Sync**: Connects directly to native protocols (**ACP** stdio JSON-RPC for `agy`, `omp`, `kimi-code`; **App-Server** stdio for `codex`) and strips reasoning traces and raw tool noise locally before syncing clean Markdown.
+- **Private Tailnet by Default + Mobile PWA + Desktop Companion**: Host your Hub on a dedicated home machine via `tailscale serve` (private HTTPS, Funnel hard-blocked), open the Workbench as an offline-safe **PWA** on iOS/Android, or launch from the lightweight **Hydra Companion** desktop tray app.
+- **Autonomous Bot Army**: Describe the Bot workflow you want in chat; bundled skills (`hydra-bot-init`, `hydra-dispatch`, `hydra-task-ops`) scaffold parallel `git worktree` Bots with deterministic gates and 1-click Ed25519 `Needs You` approvals. See the [Bots & Typed Task Hub Guide](docs/bots-guide.md).
 
 ![Hydra Autonomous Bot Army, Parallel Worktree Task Groups, and 1-Click Ed25519 Approvals](docs/assets/bot-army-tasks.png)
 
-> Built-in starter packs: `feature-branch-flow`, `dev-pr-flow`, `solo`, `cron-ops`, and `pr-ci-hardened`. See the [Bots & Typed Task Hub Guide](docs/bots-guide.md) for full details.
+---
 
-### 3. Zero-Trust by Design
-- **Pure Relay Hub**: Your public Hub stores **zero** session transcripts, project names, or source files on disk—it handles auth and relays frames strictly in memory.
-- **End-to-End Ed25519 Verification**: Every write action (prompts, approvals, Bot trust, task group sign-offs) is signed in your browser with a non-extractable Web Crypto Vault key and independently verified locally by `agent-server`'s `ControlGuard` (replay nonces, clock skew checks, path/CLI allowlists, local audit log, emergency `readonly` kill switch, and **zero generic shell RPC**).
-- **Tamper-Evident Bot Trust**: `agent-server` locks every Bot to a SHA-256 fingerprint of its `bot.yaml`, `SOUL.md`, and Task Types—any edit requires explicit Owner Ed25519 re-trust.
-- **1-Click OTA Fleet Updates**: Upgrade your Hub and connected machines directly from Web Settings with SHA-256 verification and automatic health-checked rollback.
+## Quick Start (Zero-Clone Tailscale Mode — Recommended)
+
+No `git clone`, no public VPS, and no exposed ports required. Every binary downloaded by `scripts/install.sh` and **Hydra Companion** is verified against its 64-hex **SHA-256** checksum from GitHub Releases before installation.
+
+### Step 0 — Prepare Tailscale
+
+1. **Install Tailscale** on your dedicated Hub host, desktop(s), and phone:
+   - Official download: https://tailscale.com/download
+2. **Enable MagicDNS & HTTPS Certificates** in the Tailscale Admin Console:
+   - Admin DNS settings: https://login.tailscale.com/admin/dns
+   - Turn on **MagicDNS** and **HTTPS Certificates** so your Hub receives a private TLS domain `https://<hostname>.<tailnet>.ts.net`.
+3. **Never enable Tailscale Funnel**:
+   - Hydra Hub runs strictly private inside your Tailnet. Under `--tailscale-serve`, Hub **fails closed with HTTP `403`** (and writes an audit log entry) on any `Tailscale-Funnel-Request`.
+4. **Using a local proxy app (Clash / Mihomo / Surge)?**
+   - Add `*.ts.net` and `100.64.0.0/10` to your proxy **bypass / direct rules** and **`fake-ip-filter`** so local DNS/TUN proxying does not hijack Tailscale MagicDNS (which causes `ERR_CONNECTION_CLOSED` in browsers).
 
 ---
 
-## Quick Start
+### Step 1 — Deploy Your Central Hub (Dedicated Personal Machine)
 
-Hydra supports both **100% local single-machine use** (no VPS, domain, or HTTPS proxy required—browsers treat `http://127.0.0.1` and `http://localhost` as a Secure Context for Ed25519 Vault signing) and **remote self-hosted deployment** across multiple machines.
+> **Security Rule:** Deploy Central Hub **only** on a dedicated single-owner machine (e.g., Mac mini, home desktop, NAS, or Raspberry Pi). **Never** deploy Central Hub on a shared multi-user Linux server (`install.sh --role hub --rootless` is hard-blocked by design).
 
----
+#### Option A — Zero-Clone One-Line Installer (macOS / Linux)
 
-### Option A — Local-Only Setup (Single Mac or Linux Machine)
+```bash
+# Dedicated Hub only:
+curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install.sh | bash -s -- --role hub
 
-Want to try Hydra or run autonomous Bot teams strictly on your own laptop/workstation without a server? Paste this prompt into your local coding agent (`codex`, `agy`, `omp`, or `kimi-code`) to set up both the local Hub (`http://127.0.0.1:8080`) and `agent-server` + `hydra` in one go:
-
-```text
-Please set up Hydra for local-only use on this machine (repo: https://github.com/66Ronghua99/Hydra.git), running both Hub and agent-server locally on http://127.0.0.1:8080 (no VPS, domain, or Caddy needed).
-1. Ask me for: (a) the allowed project root directories (allowed_roots), (b) whether to download prebuilt release binaries (hydra-hub-<os>-<arch>.tar.gz + hydra-agent-<os>-<arch>.tar.gz) or build from source, and (c) whether to configure boot-time auto-start for agent-server.
-2. Detect my OS/arch (macOS/Linux; note WSL2 is required on Windows) and installed coding CLIs (codex, agy, omp, kimi).
-3. Clone the repo (if not already present) and install `hub`, `agent-server`, and `hydra` (with SHA-256 verification from GitHub Releases, or by building from source if requested), ensuring `hydra` is in PATH (e.g. ~/.local/bin/hydra).
-4. Guide me to run `./scripts/init-hub.sh` interactively so I can set my Owner login password and Vault passphrase myself (never ask me to paste passwords into chat), and remind me to save the TOTP Secret, Owner Public Key Fingerprint, and 8 Recovery Codes.
-5. Start the local Hub with `./scripts/start-hub-dev.sh` (listens on 127.0.0.1:8080 with --secure-cookies=false) and verify `http://127.0.0.1:8080/healthz` responds.
-6. Ask me to open http://127.0.0.1:8080 in my browser, sign in, generate a one-time Pairing Token in Settings -> Machines, and provide the Pairing Token and Owner Public Key Fingerprint.
-7. Run `agent-server enroll --hub http://127.0.0.1:8080 --token <TOKEN> --owner-pubkey <FINGERPRINT> --name local --allowed-roots <ROOTS>`, then run `agent-server skills sync`.
-8. Start `agent-server` (via `./scripts/install-agent-service.sh` if I want auto-start, or `agent-server serve` otherwise) and verify this machine appears online in the local Hub.
-9. Never print, log, or commit ~/.hydra/machine.key or any sensitive credentials.
+# Dedicated Hub + enroll this same machine as a local Worker:
+curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install.sh | bash -s -- --role hub --with-worker
 ```
 
+> Want the latest `dev-latest` pre-release channel instead of the latest stable release?
+> ```bash
+> curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/dev/scripts/install.sh | bash -s -- --role hub --with-worker --channel dev
+> ```
+
+The installer downloads verified `hub` + `hydra` binaries into `~/.local/bin`, runs `hydra setup --role hub` interactively in your terminal (keeping Owner password, TOTP, and Vault passphrase strictly in your TTY—never in `argv`), configures `tailscale serve` with Funnel disabled, registers a persistent user service (`com.hydra.hub` on macOS LaunchAgents / `hydra-hub.service` on Linux `systemd --user`), prints a terminal QR code, and saves `~/.hydra/uninstall.sh`.
+
+Save the **TOTP Secret**, **Owner Public Key Fingerprint**, and **8 Recovery Codes** printed once during initialization.
+
+#### Option B — Hydra Companion Desktop App (macOS / Linux)
+
+Download the packaged **Hydra Companion** tray app from [GitHub Releases](https://github.com/66Ronghua99/Hydra/releases):
+
+- **macOS (Apple Silicon)**: `hydra-companion-darwin-arm64.dmg` (checksummed in `hydra-companion-checksums.txt`)
+- **Linux (x86_64)**: `hydra-companion-linux-amd64.deb`
+
+On macOS Apple Silicon, because open-source builds are unsigned, clear the browser quarantine attribute before opening the first downloaded DMG:
+
+```bash
+xattr -cr ~/Downloads/hydra-companion-darwin-arm64.dmg
+```
+
+Drag **Hydra Companion.app** to `/Applications`, launch it, and choose **Set Up as Personal Central Hub** in the 3-way welcome wizard to install verified Hub binaries, copy `hydra setup --role hub` to initialize credentials safely in your terminal, and register Tailscale HTTPS Serve + the local Hub service in one click. *(Subsequent Companion updates applied via the built-in self-updater replace the bundle locally without browser quarantine flags.)*
+
+---
+
+### Step 2 — Connect Your Phone (PWA) & Another Computer
+
+#### Phone (iOS / Android PWA)
+1. Ensure Tailscale is connected on your phone.
+2. Scan the QR code printed by `hydra setup --role hub` (or open **Mobile QR** in Hydra Companion / **Settings → Mobile & Tailscale** in Web UI). The QR code is generated 100% locally and encodes **only** your Hub origin `https://<hostname>.<tailnet>.ts.net` (zero tokens or secrets).
+3. Sign in with Password + TOTP and add the Workbench to your Home Screen:
+   - **iOS Safari**: Share → **Add to Home Screen**
+   - **Android Chrome**: Menu → **Install App / Add to Home Screen**
+   - *(Hydra's Service Worker caches only static UI shell assets and strictly never caches `/api/*`, `/ws/*`, HTML, or session/file contents.)*
+4. Optional offline push notifications: configure **`bark`**, **`ntfy`**, or **`webhook`** in Hub Web Settings.
+
+#### Another Computer — Launcher Only (No Local Worker Required)
+Just want a quick menu-bar launcher to open your remote Hub Workbench without registering this computer as a Worker?
+1. Open **Hydra Companion** and pick **Connect to Existing Hub**.
+2. Click your Hub from the read-only Tailnet peers list (or paste `https://<hostname>.<tailnet>.ts.net`) → **Save & Open Workbench**.
+3. Your pinned origin is saved privately in `~/.hydra/companion.json` (`0600`, zero secrets).
+
+#### Another Mac or Personal Linux Machine — Standard Worker
+First generate a one-time **Pairing Token** in Hub Web UI (**Settings → Machines → Enroll Machine**) and copy your **Owner Public Key Fingerprint**, then choose either:
+
+- **Hydra Companion**: Pick **Add This Machine as a Worker** → 1-click SHA-256 install of `agent-server` + `hydra` → verify Owner Fingerprint & enroll (token piped via `stdin`) → 1-click register user background service.
+- **Zero-Clone CLI**:
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install.sh | bash -s -- --role worker
+  ```
+
+---
+
+### Step 3 — Shared / No-`sudo` Headless Linux Servers (Rootless Worker)
+
+On shared multi-user Linux servers without `sudo`:
+- **Never** run Central Hub on a shared host (Worker-only).
+- **Never** expose `tailscaled --socks5-server=127.0.0.1:...` (any local Linux user could hijack an unauthenticated localhost proxy to reach your entire Tailnet).
+- **Never** pass `--token <secret>` on the command line (visible to other users via `/proc/<pid>/cmdline`).
+
+Hydra's **Rootless Worker** mode solves all three automatically:
+1. Downloads official static `tailscale` + `tailscaled` binaries (SHA-256 verified) to `~/.local/bin` (no `sudo`).
+2. Creates a private `0700` directory `~/.hydra/ts/` and launches `tailscaled --tun=userspace-networking --socket=~/.hydra/ts/tailscaled.sock` with **zero local TCP proxy ports**.
+3. Configures `agent-server` with `hub_transport.mode: tailscale_uds` so every Hub HTTPS/WSS connection dials strictly through the `0700` Unix socket (`tailscale --socket=... nc <hub-host> <port>`) with full TLS verification and target host pinning.
+4. Reads the one-time Pairing Token via hidden prompt / `stdin` (`--token-file -`)—never in `argv`.
+
+Run on the shared Linux host:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install.sh | bash -s -- --role worker --rootless
+```
+
+During setup:
+- Follow the printed **Tailscale OAuth login URL** in any browser to authenticate the node without passing auth keys on the command line.
+- Confirm your **Owner Public Key Fingerprint** and paste the one-time **Pairing Token** when prompted.
+- **Background persistence**: if `systemd --user` lingering is enabled (`loginctl show-user "$USER" -p Linger` is `Linger=yes`), `install.sh` registers `hydra-tailscaled.service` and `hydra-agent.service` automatically; otherwise pass `--start-tmux` (or run the printed detached `tmux` commands for `hydra-ts` and `hydra-agent`).
+- **Least-privilege Tailscale ACL** (strongly recommended for shared hosts): generate a ready-to-paste ACL restricting `tag:hydra-worker` nodes to dial **only** your Hub's HTTPS port:
+  ```bash
+  hydra tailscale acl --hub-host <hub-hostname>.<tailnet>.ts.net --https-port 443 --worker-tag tag:hydra-worker
+  ```
+- Inspect live Tailscale & private UDS socket health anytime:
+  ```bash
+  hydra tailscale status
+  ```
+
+---
+
+### Step 4 — Automatic Updates (Fleet OTA & Companion Self-Update)
+
+- **Hub & Connected Workers (Fleet OTA)**: Open **Settings → System Updates** in the Hydra Web UI to check GitHub Releases and trigger 1-click **SHA-256 verified** upgrades across your Hub and connected `agent-server` nodes with automatic health-checked rollback.
+- **Hydra Companion Desktop App**: Click **Check for Updates** inside the Companion dashboard (`auto` / `release` / `dev` channels). Every release asset is verified against `hydra-companion-checksums.txt`:
+  - **macOS (writable `.app` in `/Applications`)**: Click **Update & Restart** for atomic `.app` replacement with automatic rollback on failure.
+  - **macOS (read-only mount)**: Downloads a SHA-256 verified `.dmg` to `~/Downloads/`.
+  - **Linux**: Downloads a SHA-256 verified `.deb` to `~/Downloads/` and displays a copyable `sudo dpkg -i '...'` command (zero hidden privilege escalation).
+
+---
+
+### Step 5 — Download Acceleration (Proxy / Mirror) & Safe Uninstall
+
+#### Proxy & HTTPS Mirror Support
+Both `scripts/install.sh` and **Hydra Companion** support optional download acceleration:
+
+```bash
+# Via proxy (credentials are passed to curl via stdin config `-K -`, never visible in argv/logs):
+curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install.sh | bash -s -- \
+  --role worker --proxy http://127.0.0.1:7890
+
+# Via HTTPS mirror (must use https://, no credentials, public host only):
+curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install.sh | bash -s -- \
+  --role worker --mirror https://your-https-mirror.example.com
+```
+
+#### Symmetric Safe Uninstall
+Every zero-clone install drops a SHA-256 verified copy of the uninstaller at `~/.hydra/uninstall.sh`:
+
+```bash
+# Default uninstall: stops/removes Hydra OS services & ~/.local/bin/{hub,agent-server,hydra}.
+# PRESERVES ~/.hydra data (hub.db, config.yaml, machine.key) and leaves Tailscale untouched.
+~/.hydra/uninstall.sh
+
+# Full purge of ~/.hydra data (interactive prompt requires typing `DELETE HYDRA`;
+# unlinks nested symlinks first so external code repositories are NEVER traversed or deleted):
+~/.hydra/uninstall.sh --purge
+
+# Also remove Hydra-managed rootless tailscale/tailscaled binaries in ~/.local/bin
+# (only when ~/.hydra/.managed-tailscale exists; never touches system Tailscale):
+~/.hydra/uninstall.sh --remove-tailscale
+
+# Explicitly reset `tailscale serve` rules (never run automatically unless requested):
+~/.hydra/uninstall.sh --reset-tailscale-serve
+```
+
+*(To remove the macOS desktop app, drag `/Applications/Hydra Companion.app` to Trash; on Linux, run `sudo dpkg -r hydra-companion`.)*
+
+---
+
+## Advanced Deployment & Developer Reference
+
 <details>
-<summary><strong>Manual Local-Only Setup Steps</strong></summary>
+<summary><strong>Public VPS + Caddy Reverse Proxy Deployment</strong></summary>
 
-1. Download `hydra-hub-<os>-<arch>.tar.gz` and `hydra-agent-<os>-<arch>.tar.gz` from GitHub Releases into `bin/` (or build from source—see *Building from Source* below).
-2. Initialize and start the local Hub (listens on `127.0.0.1:8080`, no Caddy needed):
-   ```bash
-   ./scripts/init-hub.sh
-   ./scripts/start-hub-dev.sh
-   ```
-3. Open `http://127.0.0.1:8080` (or `http://localhost:8080`), sign in with your password + TOTP, and generate a one-time **Pairing Token** in **Settings -> Machines**.
-4. Enroll and start `agent-server` on the same machine:
-   ```bash
-   ./bin/agent-server enroll \
-     --hub http://127.0.0.1:8080 \
-     --token <PAIRING_TOKEN> \
-     --owner-pubkey <OWNER_PUBKEY_FINGERPRINT> \
-     --name local \
-     --allowed-roots /path/to/your/projects
+If you prefer exposing Hydra Hub on a public Linux VPS with a custom domain and automatic Let's Encrypt HTTPS via Caddy (instead of Tailscale):
 
-   ./bin/agent-server skills sync
-   ./bin/agent-server serve
-   # Or install as a persistent background service:
-   # ./scripts/install-agent-service.sh
-   ```
+```bash
+# Stable release with automatic Caddy HTTPS/WSS setup:
+curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install-hub.sh | bash -s -- --domain hub.example.com
+
+# Dev channel without Caddy (e.g., behind your own HTTPS reverse proxy):
+curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/dev/scripts/install-hub.sh | bash -s -- --channel dev --no-caddy
+```
+
+Then enroll your machines using `https://hub.example.com` as the Hub URL (`scripts/install.sh --role worker --hub https://hub.example.com`).
 
 </details>
 
----
-
-### Option B — Remote Deployment (VPS + Multiple Machines)
-
-#### Step 1 — Deploy the Hub on Your Server (One-Line Install)
-
-Run this on any Linux VPS (Ubuntu/Debian/RHEL/Fedora/Arch) with a domain pointed at it. The installer downloads the prebuilt Hub release tarball (`hydra-hub-<os>-<arch>.tar.gz`, with the Web UI embedded and SHA-256 checked—no Go or Node.js required on the server), initializes your Owner credentials & TOTP, automatically installs and configures **Caddy** for HTTPS/WSS, and registers a persistent **`systemd`** service ready for 1-click OTA updates:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install-hub.sh | bash -s -- --domain hub.example.com
-```
-
-> **Trying the latest `dev` channel or running without Caddy (e.g. behind your own HTTPS reverse proxy or SSH tunnel)?**
-> ```bash
-> curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/dev/scripts/install-hub.sh | bash -s -- --channel dev --no-caddy
-> ```
-> *Note: Browser Web Crypto (Ed25519 Vault signing) requires a Secure Context (`https://` or `http://localhost` / `http://127.0.0.1` via SSH port forwarding).*
-
-Save the **TOTP Secret**, **Owner Public Key Fingerprint**, and **8 Recovery Codes** printed once during setup, then open `https://hub.example.com`, sign in, and generate a one-time **Pairing Token** in **Settings -> Machines**.
-
----
-
-#### Step 2 — Connect Any Dev Machine (Copy-Paste to Your Coding Agent)
-
-Already using `codex`, `agy`, `omp`, or `kimi-code` on your Mac or Linux machine? Just paste this prompt into your agent—it will install `agent-server` + `hydra`, enroll your machine, sync the bundled Bot skills, and configure boot-time auto-start (`launchd` / `systemd --user`):
-
-```text
-Please install and connect Hydra agent-server on this machine (repo: https://github.com/66Ronghua99/Hydra.git).
-1. Ask me for: (a) my Hub URL, (b) a one-time Pairing Token, (c) my Owner Public Key Fingerprint, (d) the allowed project root directories (allowed_roots), and (e) whether to download prebuilt release binaries (hydra-agent-<os>-<arch>.tar.gz containing agent-server + hydra) or build from source.
-2. Detect my OS/arch and installed coding CLIs (codex, agy, omp, kimi).
-3. Install both `agent-server` and `hydra` (from GitHub Releases with SHA-256 verification of `hydra-agent-<os>-<arch>.tar.gz`, or by building `./cmd/agent-server` and `./cmd/hydra` with Go if requested) and ensure `hydra` is in PATH (e.g. ~/.local/bin/hydra).
-4. Run `agent-server enroll --hub <HUB_URL> --token <TOKEN> --owner-pubkey <FINGERPRINT> --name <HOSTNAME> --allowed-roots <ROOTS>`.
-5. Run `agent-server skills sync` so my local coding CLIs get the bundled Hydra Bot/Workflow skills (hydra-bot-init, hydra-dispatch, hydra-task-ops).
-6. Configure persistent auto-start on boot using `./scripts/install-agent-service.sh` (macOS LaunchAgent or Linux systemd --user with linger enabled) and verify the daemon is running and connected to the Hub.
-7. Never print, log, or commit ~/.hydra/machine.key or any sensitive credentials.
-```
-
-Once connected, open your Hub in a desktop or mobile browser, start a native CLI session, and tell your agent:
-
-> *"Set up a Bot army for this repository and dispatch my next feature in parallel worktrees."*
-
----
-
 <details>
-<summary><strong>Building from Source & Development Verification</strong></summary>
+<summary><strong>Local-Only Single-Machine Mode (http://127.0.0.1:8080)</strong></summary>
 
-Requires **Go 1.26+** and **Node.js 22+ / pnpm 10+** (Node/pnpm is only needed when building the Hub Web UI).
+Browsers treat `http://127.0.0.1` and `http://localhost` as a Secure Context for Ed25519 Web Crypto Vault signing, so you can run Hub + `agent-server` completely locally without Tailscale or a VPS:
 
 ```bash
 git clone https://github.com/66Ronghua99/Hydra.git
 cd Hydra
 
-# Build Web UI (embedded into Hub via go:embed)
+# Build or download binaries into bin/, then initialize and run local Hub:
+./scripts/init-hub.sh
+./scripts/start-hub-dev.sh
+```
+
+Open `http://127.0.0.1:8080`, generate a Pairing Token in **Settings → Machines**, and enroll locally (omit `--token` to enter the pairing token at the hidden interactive prompt, or pipe via `--token-file -`):
+
+```bash
+./bin/agent-server enroll \
+  --hub http://127.0.0.1:8080 \
+  --owner-pubkey <OWNER_PUBKEY_FINGERPRINT> \
+  --name local \
+  --allowed-roots /path/to/your/projects
+
+./bin/agent-server skills sync
+./bin/agent-server serve
+```
+
+</details>
+
+<details>
+<summary><strong>Building from Source & Development Verification</strong></summary>
+
+Requires **Go 1.26+**, **Node.js 22+ / pnpm 10+** (for Web UI & Desktop frontend), and **Rust stable** (only for building `desktop/` Tauri v2 Companion).
+
+```bash
+git clone https://github.com/66Ronghua99/Hydra.git
+cd Hydra
+
+# 1. Build Web UI (embedded into Hub via go:embed)
 pnpm install
 pnpm --dir web build
 
-# Build Hub, Agent Server, and hydra CLI
+# 2. Build Go binaries
 mkdir -p bin
 go build -o bin/hub ./cmd/hub
 go build -o bin/agent-server ./cmd/agent-server
 go build -o bin/hydra ./cmd/hydra
 
-# Initialize & install Hub as a persistent OS service
-./scripts/init-hub.sh
-./scripts/setup-caddy.sh hub.example.com
-./scripts/install-hub-service.sh --public-url https://hub.example.com --system
-```
-
-Run the test suites (see [AGENTS.md](AGENTS.md) for architecture invariants and contributor guidelines):
-
-```bash
+# 3. Run full Go & TypeScript verification suites
 go test -race ./...
 go vet ./...
 pnpm --dir packages/protocol-ts test
 pnpm --dir web test
 pnpm --dir web build
+
+# 4. Desktop Companion (Tauri v2) verification & packaging
+pnpm --dir desktop install
+pnpm --dir desktop test
+pnpm --dir desktop build
+cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path desktop/src-tauri/Cargo.toml
+./scripts/package-desktop.sh --out dist/desktop
 ```
 
+See [AGENTS.md](AGENTS.md) for hard security invariants, contributor guidelines, and safe remote hot-update workflows.
+
 </details>
+
+---
+
+## Deprecation Notice (`ACtrls` → `Hydra`)
+
+The legacy project name **`ACtrls`** (including legacy `~/.actrl` config paths, `actrl` CLI aliases, and `com.actrls.*` / `actrl-*` service names) is **officially deprecated**. All new installations, unified scripts, desktop companion preferences, and OS background services exclusively use **`Hydra`**, **`~/.hydra`**, **`com.hydra.*`** (macOS LaunchAgents), and **`hydra-*.service`** (Linux `systemd --user`).
 
 ---
 
