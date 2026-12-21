@@ -310,6 +310,7 @@ jobs:
           gh release create "${TAG}" \
             dist/release/*.tar.gz \
             dist/release/checksums.txt \
+            dist/release/uninstall.sh \
             dist/release/manifest.json \
             dist/desktop-all/hydra-companion-darwin-arm64.dmg \
             dist/desktop-all/hydra-companion-darwin-arm64.app.tar.gz \
