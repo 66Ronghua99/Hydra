@@ -213,11 +213,11 @@ test.describe("Workroom End-to-End Audit & Regression Suite", () => {
     fs.mkdirSync(qaEnv.artifactsDir, { recursive: true });
     await page.screenshot({ path: shotHandoff, fullPage: true });
 
-    // Close right file sidebar if opened.
-    const closeSidebarBtn = page.getByRole("button", { name: /Close files|Close panel|Close/i }).first();
-    if (await closeSidebarBtn.isVisible().catch(() => false)) {
-      await closeSidebarBtn.click().catch(() => {});
-    }
+    // Close right file sidebar so Coworkers container restores full wide tier and inline right rail.
+    const closeSidebarBtn = page.getByRole("button", { name: "Close File Tree" });
+    await expect(closeSidebarBtn).toBeVisible();
+    await closeSidebarBtn.click();
+    await expect(rightRail).toBeVisible();
 
     // 6. Feed @mention routing: type `@sunny ...` without clicking any To: pill!
     const feedInput = page.getByLabel("Workroom message input");

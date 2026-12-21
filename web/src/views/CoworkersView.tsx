@@ -426,6 +426,16 @@ export function CoworkersView({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [mobileLeftOpen, mobileRightOpen]);
 
+  const openLeftDrawer = useCallback(() => {
+    setMobileRightOpen(false);
+    setMobileLeftOpen(true);
+  }, []);
+
+  const openRightDrawer = useCallback(() => {
+    setMobileLeftOpen(false);
+    setMobileRightOpen(true);
+  }, []);
+
   const handleCollapseLeftRail = useCallback(() => {
     if (railLayout.tier !== "wide") return;
     setRailPrefs((prev) => {
@@ -437,7 +447,7 @@ export function CoworkersView({
 
   const handleExpandLeftRail = useCallback(() => {
     if (railLayout.leftExpandUsesDrawer) {
-      setMobileLeftOpen(true);
+      openLeftDrawer();
       return;
     }
     setRailPrefs((prev) => {
@@ -445,10 +455,11 @@ export function CoworkersView({
       saveCoworkersRailPref(LEFT_RAIL_COLLAPSED_STORAGE_KEY, false);
       return { ...prev, leftCollapsed: false };
     });
-  }, [railLayout.leftExpandUsesDrawer]);
+  }, [railLayout.leftExpandUsesDrawer, openLeftDrawer]);
 
   const handleToggleRightRail = useCallback(() => {
     if (railLayout.rightToggleUsesDrawer) {
+      setMobileLeftOpen(false);
       setMobileRightOpen((open) => !open);
       return;
     }
@@ -703,7 +714,7 @@ export function CoworkersView({
             (!hasMeasuredContainer || railLayout.showLeftDrawerTrigger) && (
               <button
                 type="button"
-                onClick={() => setMobileLeftOpen(true)}
+                onClick={openLeftDrawer}
                 aria-label={t("coworkers.openWorkroomsDrawerAria")}
                 data-testid="mobile-workrooms-drawer-btn"
                 className={`relative ${
@@ -1057,7 +1068,7 @@ export function CoworkersView({
                     }
                     setPerspective("member");
                   }}
-                  onOpenMobileRightRail={() => setMobileRightOpen(true)}
+                  onOpenMobileRightRail={openRightDrawer}
                   isRightRailVisible={isRightRailVisible}
                   onToggleRightRail={handleToggleRightRail}
                   onRunLifecycleAction={runRoomLifecycleAction}
@@ -1123,7 +1134,7 @@ export function CoworkersView({
                     onBrowseWorkspaceMount={handleBrowseWorkspaceMount}
                     onOpenWorkspaceMountDiff={handleOpenWorkspaceMountDiff}
                     onRequestUnlock={onRequestUnlock}
-                    onOpenMobileRightRail={() => setMobileRightOpen(true)}
+                    onOpenMobileRightRail={openRightDrawer}
                     showRightRailButton={
                       hasMeasuredContainer ? railLayout.isNarrowContainer : undefined
                     }
