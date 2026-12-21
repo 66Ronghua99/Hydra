@@ -488,6 +488,24 @@ describe("i18n component switchers & zh-CN rendering boundary", () => {
     expect(formatWorkroomMemberStatus("error", "zh-CN")).toBe("异常");
     expect(formatWorkroomMemberStatus("toString", "zh-CN")).toBe("toString");
 
+    const isolatedRoom: WorkroomSummary = {
+      ...room,
+      workspaces: [
+        {
+          id: "ws-iso",
+          path: "/Users/cory/codes/Hydra",
+          label: "Hydra",
+          access: "rw",
+          is_primary: true,
+          git_worktree: {
+            enabled: true,
+            branch: "workroom/rm-1",
+            worktree_path: "/Users/cory/.hydra/worktrees/rm-1/Hydra",
+          },
+        },
+      ],
+    };
+
     const rightRailZh = renderToStaticMarkup(
       React.createElement(
         I18nProvider,
@@ -496,7 +514,7 @@ describe("i18n component switchers & zh-CN rendering boundary", () => {
           client: fakeClient,
           vault: fakeVault,
           machineId: "m-1",
-          workroom: room,
+          workroom: isolatedRoom,
           messages: [msg],
           availableCoworkers: [],
           onInspectMember: () => {},
@@ -507,13 +525,17 @@ describe("i18n component switchers & zh-CN rendering boundary", () => {
     expect(rightRailZh).toContain("@xqc · 空闲");
     expect(rightRailZh).toContain('title="状态：空闲"');
     expect(rightRailZh).not.toContain("@xqc · idle");
+    expect(rightRailZh).toContain(">隔离<");
+    expect(rightRailZh).toContain(
+      "隔离工作树：/Users/cory/.hydra/worktrees/rm-1/Hydra · 源仓库：/Users/cory/codes/Hydra"
+    );
 
     const rightRailEn = renderToStaticMarkup(
       React.createElement(WorkroomRightRail, {
         client: fakeClient,
         vault: fakeVault,
         machineId: "m-1",
-        workroom: room,
+        workroom: isolatedRoom,
         messages: [msg],
         availableCoworkers: [],
         onInspectMember: () => {},
@@ -522,6 +544,10 @@ describe("i18n component switchers & zh-CN rendering boundary", () => {
     );
     expect(rightRailEn).toContain("@xqc · idle");
     expect(rightRailEn).toContain('title="Status: idle"');
+    expect(rightRailEn).toContain(">Isolated<");
+    expect(rightRailEn).toContain(
+      "Worktree: /Users/cory/.hydra/worktrees/rm-1/Hydra · Source: /Users/cory/codes/Hydra"
+    );
 
     const feedHtml = renderToStaticMarkup(
       React.createElement(

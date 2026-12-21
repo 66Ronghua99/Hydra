@@ -381,4 +381,65 @@ describe("Desktop Workbench state machine", () => {
       "/Users/cory/codes/Hydra"
     );
   });
+
+  it("prioritizes activeWorkroomProjectCtx over background tabs only while Coworkers tab is focused", () => {
+    let st = createInitialWorkbenchState();
+    const bgSession = sessionTabFromSummary(
+      mockSession({ project_name: "Hydra", project_path: "/Users/cory/codes/Hydra" })
+    );
+    const workroomWorktree = {
+      machineId: "m1",
+      projectPath: "/Users/cory/.hydra/worktrees/rm-1/Hydra",
+      projectName: "Hydra",
+    };
+    const secondaryMountManual = {
+      machineId: "m1",
+      projectPath: "/Users/cory/codes/DocsRepo",
+      projectName: "DocsRepo",
+    };
+    const fallbackProject = {
+      machineId: "m1",
+      projectPath: "/Users/cory/codes/Fallback",
+      projectName: "Fallback",
+    };
+
+    st = openWorkbenchTab(st, bgSession, "active");
+    st = openWorkbenchTab(st, coworkersTab(), "active");
+    expect(getActiveTab(st)?.kind).toBe("coworkers");
+
+    // 1. On Coworkers tab with no manualProjectCtx, activeWorkroomProjectCtx wins over background session tab
+    expect(
+      resolveRightFileTreeProjectContext(st, null, fallbackProject, workroomWorktree)
+    ).toEqual(workroomWorktree);
+
+    // 2. Explicit manualProjectCtx (e.g. clicking Browse Files on a secondary mount) still wins over activeWorkroomProjectCtx
+    expect(
+      resolveRightFileTreeProjectContext(
+        st,
+        secondaryMountManual,
+        fallbackProject,
+        workroomWorktree
+      )
+    ).toEqual(secondaryMountManual);
+
+    // 3. When focused tab switches to Inbox, activeWorkroomProjectCtx must NOT leak; background session tab wins
+    st = selectWorkbenchTab(st, "primary", "inbox");
+    expect(getActiveTab(st)?.kind).toBe("inbox");
+    expect(
+      resolveRightFileTreeProjectContext(st, null, fallbackProject, workroomWorktree)?.projectPath
+    ).toBe("/Users/cory/codes/Hydra");
+
+    // 4. When focused tab switches to Tasks, activeWorkroomProjectCtx must NOT leak
+    st = openWorkbenchTab(st, tasksTab(), "active");
+    expect(getActiveTab(st)?.kind).toBe("tasks");
+    expect(
+      resolveRightFileTreeProjectContext(st, null, fallbackProject, workroomWorktree)?.projectPath
+    ).toBe("/Users/cory/codes/Hydra");
+
+    // 5. When focused tab is a project-scoped session tab, focused tab wins over activeWorkroomProjectCtx
+    st = selectWorkbenchTab(st, "primary", bgSession.id);
+    expect(
+      resolveRightFileTreeProjectContext(st, null, fallbackProject, workroomWorktree)?.projectPath
+    ).toBe("/Users/cory/codes/Hydra");
+  });
 });
