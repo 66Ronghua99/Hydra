@@ -1536,7 +1536,7 @@ func (d *ACPDriver) ensureAgyModelEfforts(ctx context.Context, policy config.CLI
 }
 
 func (d *ACPDriver) probeAgyModelsCLIWithMeta(ctx context.Context, policy config.CLIPolicy) (*protocol.CLICatalog, map[string]agyModelEffortMeta, error) {
-	pCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	pCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	bin := d.resolveBinary(policy)
 	cmd := exec.CommandContext(pCtx, bin, "models")
@@ -1563,12 +1563,20 @@ func catalogFromSessionConfig(agentType string, cfg protocol.SessionConfigState)
 		cp := *cfg.PromptCapabilities
 		pc = &cp
 	}
+	models := make([]protocol.ModelOption, len(cfg.AvailableModels))
+	for i, m := range cfg.AvailableModels {
+		mCopy := m
+		if m.SupportedEfforts != nil {
+			mCopy.SupportedEfforts = append([]string(nil), m.SupportedEfforts...)
+		}
+		models[i] = mCopy
+	}
 	return &protocol.CLICatalog{
 		AgentType:          agentType,
 		NativeSupported:    true,
 		DefaultModel:       cfg.CurrentModel,
 		DefaultEffort:      cfg.CurrentEffort,
-		Models:             append([]protocol.ModelOption(nil), cfg.AvailableModels...),
+		Models:             models,
 		Efforts:            append([]string(nil), cfg.AvailableEfforts...),
 		Modes:              append([]protocol.ModeOption(nil), cfg.AvailableAgentModes...),
 		PromptCapabilities: pc,
@@ -1928,36 +1936,41 @@ func (d *ACPDriver) UpdateConfig(ctx context.Context, sessionID string, patch Co
 	callCtx, cancel := context.WithTimeout(ctx, d.opts.RequestTimeout)
 	defer cancel()
 
-	setOpt := func(category, fallbackMethod, fallbackField, val string) (bool, error) {
+	setOpt := func(category, fallbackMethod, fallbackField, val string) (appliedFromOpts bool, applied bool, err error) {
 		val = strings.TrimSpace(val)
 		if val == "" {
-			return false, nil
+			return false, false, nil
 		}
 		if hasConfigOpts {
 			if cfgID := configIDs[category]; cfgID != "" {
 				var out struct {
 					ConfigOptions []acpConfigOption `json:"configOptions"`
 				}
-				if err := conn.Call(callCtx, "session/set_config_option", map[string]any{
+				if callErr := conn.Call(callCtx, "session/set_config_option", map[string]any{
 					"sessionId": sessionID,
 					"configId":  cfgID,
 					"value":     val,
-				}, &out); err == nil {
+				}, &out); callErr == nil {
 					if len(out.ConfigOptions) > 0 {
 						d.applyConfigOptionsUpdate(sessionID, out.ConfigOptions)
-						return true, nil
+						return true, true, nil
 					}
-					return false, nil
+					return false, true, nil
+				} else if fallbackMethod == "" {
+					return false, false, callErr
 				}
 			}
 		}
 		if fallbackMethod != "" {
-			return false, conn.Call(callCtx, fallbackMethod, map[string]any{
+			if callErr := conn.Call(callCtx, fallbackMethod, map[string]any{
 				"sessionId":   sessionID,
 				fallbackField: val,
-			}, nil)
+			}, nil); callErr != nil {
+				return false, false, callErr
+			}
+			return false, true, nil
 		}
-		return false, nil
+		return false, false, nil
 	}
 
 	desiredModel := ""
@@ -1970,7 +1983,7 @@ func (d *ACPDriver) UpdateConfig(ctx context.Context, sessionID string, patch Co
 	}
 	inferredEffort := ""
 	if d.opts.AgentType == "agy" && hasConfigOpts && desiredModel != "" && !hasModelID(availableModels, desiredModel) {
-		if baseID, _, eff, stripped := splitAgyCompositeModel(desiredModel, ""); stripped && hasModelID(availableModels, baseID) {
+		if baseID, _, eff, stripped := splitAgyCompositeModel(desiredModel, ""); stripped && hasModelID(availableModels, baseID) && isAllowedModel(policy.AllowedModels, baseID) {
 			desiredModel = baseID
 			if desiredEffort == "" && eff != "" {
 				inferredEffort = eff
@@ -1979,12 +1992,14 @@ func (d *ACPDriver) UpdateConfig(ctx context.Context, sessionID string, patch Co
 	}
 
 	modelAppliedFromOpts := false
+	modelApplied := false
 	if desiredModel != "" {
-		applied, err := setOpt("model", "session/set_model", "modelId", desiredModel)
+		fromOpts, applied, err := setOpt("model", "session/set_model", "modelId", desiredModel)
 		if err != nil {
 			return nil, fmt.Errorf("%s set model: %w", d.opts.AgentType, err)
 		}
-		modelAppliedFromOpts = applied
+		modelAppliedFromOpts = fromOpts
+		modelApplied = applied
 		if modelAppliedFromOpts {
 			// Refresh configIDs & availableEfforts after model switch (e.g. thought_level options may change per model).
 			d.mu.Lock()
@@ -2008,12 +2023,14 @@ func (d *ACPDriver) UpdateConfig(ctx context.Context, sessionID string, patch Co
 		}
 	}
 	effortAppliedFromOpts := false
+	effortApplied := false
 	if effectiveEffort != "" {
-		applied, err := setOpt("thought_level", "", "", effectiveEffort)
+		fromOpts, applied, err := setOpt("thought_level", "", "", effectiveEffort)
 		if err != nil {
 			return nil, fmt.Errorf("%s set effort: %w", d.opts.AgentType, err)
 		}
-		effortAppliedFromOpts = applied
+		effortAppliedFromOpts = fromOpts
+		effortApplied = applied
 	}
 
 	effectivePermMode := currentPermMode
@@ -2050,12 +2067,14 @@ func (d *ACPDriver) UpdateConfig(ctx context.Context, sessionID string, patch Co
 		}
 	}
 	modeAppliedFromOpts := false
+	modeApplied := false
 	if desiredAgentMode != "" {
-		applied, err := setOpt("mode", "session/set_mode", "modeId", desiredAgentMode)
+		fromOpts, applied, err := setOpt("mode", "session/set_mode", "modeId", desiredAgentMode)
 		if err != nil {
 			return nil, fmt.Errorf("%s set mode: %w", d.opts.AgentType, err)
 		}
-		modeAppliedFromOpts = applied
+		modeAppliedFromOpts = fromOpts
+		modeApplied = applied
 	}
 
 	d.mu.Lock()
@@ -2082,19 +2101,35 @@ func (d *ACPDriver) UpdateConfig(ctx context.Context, sessionID string, patch Co
 		}
 	}
 	meta.config.AllowFullAccess = policy.AllowFullAccess
-	if !modelAppliedFromOpts && desiredModel != "" {
+	if modelApplied && !modelAppliedFromOpts && desiredModel != "" {
 		meta.config.CurrentModel = desiredModel
 	}
-	if !effortAppliedFromOpts && effectiveEffort != "" {
+	if effortApplied && !effortAppliedFromOpts && effectiveEffort != "" {
 		meta.config.CurrentEffort = effectiveEffort
 	}
-	if !modeAppliedFromOpts && desiredAgentMode != "" {
+	if modeApplied && !modeAppliedFromOpts && desiredAgentMode != "" {
 		meta.config.CurrentAgentMode = desiredAgentMode
 	}
 	outCfg := meta.config
 	d.mu.Unlock()
 	d.syncLatestSessionMeta(sessionID)
 	return &outCfg, nil
+}
+
+func isAllowedModel(allowed []string, modelID string) bool {
+	if len(allowed) == 0 {
+		return true
+	}
+	modelID = strings.TrimSpace(modelID)
+	if modelID == "" {
+		return false
+	}
+	for _, a := range allowed {
+		if strings.TrimSpace(a) == modelID {
+			return true
+		}
+	}
+	return false
 }
 
 func hasModelID(models []protocol.ModelOption, id string) bool {

@@ -91,31 +91,41 @@ func TestHelperACPServer(t *testing.T) {
 				},
 			}
 		}
-		return []map[string]any{
+		modelOpts := []map[string]any{
+			{"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+			{"value": "claude-opus-5-5", "name": "Claude Opus 5.5"},
+		}
+		if os.Getenv("ACP_INCLUDE_ORCHESTRATOR") == "1" {
+			modelOpts = append(modelOpts, map[string]any{
+				"value": "gemini-pro-orchestrator-neon",
+				"name":  "Orchestrator (Neon)",
+			})
+		}
+		opts := []map[string]any{
 			{
 				"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": curModel,
-				"options": []map[string]any{
-					{"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
-					{"value": "claude-opus-5-5", "name": "Claude Opus 5.5"},
-				},
+				"options": modelOpts,
 			},
-			{
+		}
+		if curModel != "gemini-pro-orchestrator-neon" {
+			opts = append(opts, map[string]any{
 				"id": "thought_level", "name": "Thinking Level", "category": "thought_level", "type": "select", "currentValue": curEffort,
 				"options": []map[string]any{
 					{"value": "low", "name": "Low"},
 					{"value": "high", "name": "High"},
 					{"value": "xhigh", "name": "Extra"},
 				},
-			},
-			{
-				"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": curMode,
-				"options": []map[string]any{
-					{"value": "default", "name": "Default"},
-					{"value": "auto", "name": "Auto"},
-					{"value": "plan", "name": "Plan"},
-				},
-			},
+			})
 		}
+		opts = append(opts, map[string]any{
+			"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": curMode,
+			"options": []map[string]any{
+				{"value": "default", "name": "Default"},
+				{"value": "auto", "name": "Auto"},
+				{"value": "plan", "name": "Plan"},
+			},
+		})
+		return opts
 	}
 
 	for scanner.Scan() {
@@ -205,6 +215,20 @@ func TestHelperACPServer(t *testing.T) {
 				Value    string `json:"value"`
 			}
 			_ = json.Unmarshal(env.Params, &p)
+			if cfgLogFile := strings.TrimSpace(os.Getenv("ACP_CONFIG_LOG")); cfgLogFile != "" {
+				if f, err := os.OpenFile(cfgLogFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
+					_, _ = fmt.Fprintf(f, "%s=%s\n", p.ConfigID, p.Value)
+					_ = f.Close()
+				}
+			}
+			if p.ConfigID == "thought_level" && os.Getenv("ACP_REJECT_THOUGHT_LEVEL") == "1" {
+				write(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      json.RawMessage(env.ID),
+					"error":   map[string]any{"code": -32602, "message": "unsupported thought_level"},
+				})
+				continue
+			}
 			switch p.ConfigID {
 			case "model":
 				curModel = p.Value
@@ -3960,4 +3984,142 @@ func TestAgyUpdateConfigNormalizesLegacyCompositeModelID(t *testing.T) {
 	if updated2.CurrentModel != "gemini-4-neon" || updated2.CurrentEffort != "low" {
 		t.Fatalf("expected gemini-4-neon / low, got %q / %q", updated2.CurrentModel, updated2.CurrentEffort)
 	}
+}
+
+func TestAgyUpdateConfigFailClosedAndAllowedModelsGuard(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	ctx := context.Background()
+
+	// 1. When thought_level session/set_config_option returns an error, UpdateConfig MUST fail closed
+	//    (return error) and leave meta.config.CurrentEffort untouched.
+	t.Run("thought_level_error_fails_closed", func(t *testing.T) {
+		drv := NewACPDriver(ACPDriverOptions{
+			AgentType:      "agy",
+			DefaultBinary:  exe,
+			ACPArgs:        []string{"-test.run=^TestHelperACPServer$"},
+			ExtraEnv:       []string{"GO_WANT_ACP_HELPER=1", "ACP_FLAVOR=agy", "ACP_REJECT_THOUGHT_LEVEL=1"},
+			InitTimeout:    5 * time.Second,
+			RequestTimeout: 5 * time.Second,
+		})
+		defer drv.Shutdown(context.Background())
+
+		policy := config.CLIPolicy{DefaultPermission: "default", AllowFullAccess: true}
+		snap, err := drv.OpenSession(ctx, OpenSessionRequest{
+			AgentType:   "agy",
+			CreateNew:   true,
+			ProjectPath: t.TempDir(),
+			Policy:      policy,
+		})
+		if err != nil {
+			t.Fatalf("OpenSession: %v", err)
+		}
+
+		badEffort := "xhigh"
+		if _, err := drv.UpdateConfig(ctx, snap.SessionID, ConfigPatch{Effort: &badEffort}, policy); err == nil {
+			t.Fatalf("expected UpdateConfig to return error when thought_level fails")
+		}
+		drv.mu.Lock()
+		curEffort := drv.sessions[snap.SessionID].config.CurrentEffort
+		drv.mu.Unlock()
+		if curEffort != "high" {
+			t.Fatalf("CurrentEffort was mutated after thought_level error: got %q, want \"high\"", curEffort)
+		}
+	})
+
+	// 2. Model without thought_level configOption (e.g. Orchestrator (Neon)): UpdateConfig(Effort: "high")
+	//    must NOT falsely write CurrentEffort into meta.config.
+	t.Run("model_without_thought_level_does_not_fabricate_effort", func(t *testing.T) {
+		drv := NewACPDriver(ACPDriverOptions{
+			AgentType:      "agy",
+			DefaultBinary:  exe,
+			ACPArgs:        []string{"-test.run=^TestHelperACPServer$"},
+			ExtraEnv:       []string{"GO_WANT_ACP_HELPER=1", "ACP_FLAVOR=agy", "ACP_INCLUDE_ORCHESTRATOR=1"},
+			InitTimeout:    5 * time.Second,
+			RequestTimeout: 5 * time.Second,
+		})
+		defer drv.Shutdown(context.Background())
+
+		policy := config.CLIPolicy{DefaultPermission: "default", AllowFullAccess: true}
+		snap, err := drv.OpenSession(ctx, OpenSessionRequest{
+			AgentType:   "agy",
+			CreateNew:   true,
+			ProjectPath: t.TempDir(),
+			Policy:      policy,
+		})
+		if err != nil {
+			t.Fatalf("OpenSession: %v", err)
+		}
+
+		orch := "gemini-pro-orchestrator-neon"
+		if _, err := drv.UpdateConfig(ctx, snap.SessionID, ConfigPatch{Model: &orch}, policy); err != nil {
+			t.Fatalf("switch to orchestrator: %v", err)
+		}
+		wantEff := "high"
+		after, err := drv.UpdateConfig(ctx, snap.SessionID, ConfigPatch{Effort: &wantEff}, policy)
+		if err != nil {
+			t.Fatalf("UpdateConfig(effort on no-thought_level model): %v", err)
+		}
+		if after.CurrentEffort != "" {
+			t.Fatalf("expected CurrentEffort to remain empty for model without thought_level, got %q", after.CurrentEffort)
+		}
+	})
+
+	// 3. Legacy composite normalization MUST NOT rewrite into a baseID excluded by policy.AllowedModels.
+	t.Run("composite_normalization_respects_allowed_models", func(t *testing.T) {
+		cfgLog := filepath.Join(t.TempDir(), "cfg.log")
+		drv := NewACPDriver(ACPDriverOptions{
+			AgentType:      "agy",
+			DefaultBinary:  exe,
+			ACPArgs:        []string{"-test.run=^TestHelperACPServer$"},
+			ExtraEnv:       []string{"GO_WANT_ACP_HELPER=1", "ACP_FLAVOR=agy", "ACP_CONFIG_LOG=" + cfgLog},
+			InitTimeout:    5 * time.Second,
+			RequestTimeout: 5 * time.Second,
+		})
+		defer drv.Shutdown(context.Background())
+
+		policy := config.CLIPolicy{
+			DefaultPermission: "default",
+			AllowFullAccess:   true,
+			AllowedModels:     []string{"claude-opus-5-5-low"}, // base "claude-opus-5-5" is NOT allowed
+		}
+		snap, err := drv.OpenSession(ctx, OpenSessionRequest{
+			AgentType:   "agy",
+			CreateNew:   true,
+			ProjectPath: t.TempDir(),
+			Policy:      policy,
+		})
+		if err != nil {
+			t.Fatalf("OpenSession: %v", err)
+		}
+
+		composite := "claude-opus-5-5-low"
+		if _, err := drv.UpdateConfig(ctx, snap.SessionID, ConfigPatch{Model: &composite}, policy); err != nil {
+			t.Fatalf("UpdateConfig: %v", err)
+		}
+		rawLog, err := os.ReadFile(cfgLog)
+		if err != nil {
+			t.Fatalf("read cfgLog: %v", err)
+		}
+		if strings.Contains(string(rawLog), "model=claude-opus-5-5\n") {
+			t.Fatalf("composite ID was rewritten to disallowed base model: log=%q", string(rawLog))
+		}
+	})
+
+	// 4. catalogFromSessionConfig deep-copies ModelOption.SupportedEfforts (no slice aliasing).
+	t.Run("catalog_from_session_config_deep_copies_supported_efforts", func(t *testing.T) {
+		src := protocol.SessionConfigState{
+			CurrentModel: "gemini-4-neon",
+			AvailableModels: []protocol.ModelOption{
+				{ID: "gemini-4-neon", Name: "Gemini Neon", SupportedEfforts: []string{"low", "high"}},
+			},
+		}
+		cat := catalogFromSessionConfig("agy", src)
+		cat.Models[0].SupportedEfforts[0] = "mutated"
+		if src.AvailableModels[0].SupportedEfforts[0] != "low" {
+			t.Fatalf("catalogFromSessionConfig aliased SupportedEfforts slice: src=%v", src.AvailableModels[0].SupportedEfforts)
+		}
+	})
 }
