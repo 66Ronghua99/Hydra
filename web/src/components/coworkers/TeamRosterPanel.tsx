@@ -36,6 +36,7 @@ import {
   getCoworkerColorToken,
   getCoworkerInitials,
 } from "./coworkerUtils.js";
+import { dedupeCoworkersForExport } from "./coworkerTransfer.js";
 import { useTranslation } from "../../i18n/index.js";
 
 export type RosterScopeFilter = "all" | "global" | "repo";
@@ -160,17 +161,29 @@ export function TeamRosterPanel({
   );
 
   const selectedForExport = useMemo(
-    () => coworkers.filter((c) => checkedKeys.has(coworkerCompositeKey(c))),
+    () =>
+      dedupeCoworkersForExport(
+        coworkers.filter((c) => checkedKeys.has(coworkerCompositeKey(c)))
+      ),
     [coworkers, checkedKeys]
   );
 
+  const visibleSelectableForExport = useMemo(
+    () => dedupeCoworkersForExport(visibleCoworkers),
+    [visibleCoworkers]
+  );
+
   const allVisibleSelected =
-    visibleCoworkers.length > 0 &&
-    visibleCoworkers.every((c) => checkedKeys.has(coworkerCompositeKey(c)));
+    visibleSelectableForExport.length > 0 &&
+    visibleSelectableForExport.every((c) =>
+      checkedKeys.has(coworkerCompositeKey(c))
+    );
 
   const enterSelectMode = () => {
     setSelectMode(true);
-    setCheckedKeys(new Set(visibleCoworkers.map(coworkerCompositeKey)));
+    setCheckedKeys(
+      new Set(visibleSelectableForExport.map(coworkerCompositeKey))
+    );
     setExportError("");
     setExportNotice("");
     setPushMenuOpen(false);
@@ -198,7 +211,9 @@ export function TeamRosterPanel({
       if (allVisibleSelected) {
         for (const c of visibleCoworkers) next.delete(coworkerCompositeKey(c));
       } else {
-        for (const c of visibleCoworkers) next.add(coworkerCompositeKey(c));
+        for (const c of visibleCoworkers) next.delete(coworkerCompositeKey(c));
+        for (const c of visibleSelectableForExport)
+          next.add(coworkerCompositeKey(c));
       }
       return next;
     });

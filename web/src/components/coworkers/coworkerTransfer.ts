@@ -14,6 +14,7 @@ export const MAX_SOUL_BYTES = 128 * 1024; // 128 KiB
 export const MAX_MEMORY_BYTES = 32 * 1024; // 32 KiB
 export const MAX_SKILLS_COUNT = 64;
 export const MAX_SKILL_LENGTH = 64;
+export const TRANSFER_RPC_CONCURRENCY = 4;
 
 const COWORKER_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 const COWORKER_EFFORT_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
@@ -943,6 +944,53 @@ export function getWritableTargetMachines(
       Boolean(m.online) &&
       m.mode !== "readonly"
   );
+}
+
+/**
+ * Deduplicates coworkers by `id` before building a portable bundle, preferring
+ * Global (`!scope_root`) over Repo-local entries when both share the same ID.
+ */
+export function dedupeCoworkersForExport(
+  selected: ReadonlyArray<CoworkerSummary>
+): CoworkerSummary[] {
+  const byId = new Map<string, CoworkerSummary>();
+  const order: string[] = [];
+  for (const c of selected) {
+    const existing = byId.get(c.id);
+    if (!existing) {
+      byId.set(c.id, c);
+      order.push(c.id);
+    } else if (existing.scope_root && !c.scope_root) {
+      // Prefer Global entry over Repo-local entry for the same ID.
+      byId.set(c.id, c);
+    }
+  }
+  return order.map((id) => byId.get(id)!);
+}
+
+/**
+ * Runs an async mapper across `items` with a bounded worker pool so batch
+ * `get_coworker` RPCs never exceed `agent-server`'s concurrent RPC limit.
+ */
+export async function mapWithConcurrency<T, R>(
+  items: ReadonlyArray<T>,
+  concurrency: number,
+  fn: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const limit = Math.max(1, Math.min(Math.floor(concurrency) || 1, items.length));
+  const results = new Array<R>(items.length);
+  let nextIdx = 0;
+
+  async function worker(): Promise<void> {
+    while (nextIdx < items.length) {
+      const idx = nextIdx++;
+      results[idx] = await fn(items[idx]!, idx);
+    }
+  }
+
+  await Promise.all(Array.from({ length: limit }, () => worker()));
+  return results;
 }
 
 export async function copyPortableBundleToClipboard(

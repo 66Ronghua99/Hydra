@@ -13,13 +13,16 @@ import {
   MAX_SKILL_LENGTH,
   MAX_SKILLS_COUNT,
   MAX_SOUL_BYTES,
+  TRANSFER_RPC_CONCURRENCY,
   buildPortableBundleFilename,
   buildPortableCoworkerBundle,
   buildPortableCoworkerItem,
   buildTransferCreatePayload,
   buildTransferUpdatePayload,
   computeCoworkerDiffTags,
+  dedupeCoworkersForExport,
   getWritableTargetMachines,
+  mapWithConcurrency,
   matchGlobalCoworkerById,
   parsePortableBundleText,
   scanPortableMemoryRisks,
@@ -404,5 +407,41 @@ describe("coworkerTransfer — global matching, memory preservation & diff tags"
     expect(
       getWritableTargetMachines(machines, "m-self").map((m) => m.machine_id)
     ).toEqual(["m-linux"]);
+  });
+
+  it("deduplicates same-ID coworkers for export preferring Global over Repo-local", () => {
+    const repoFirst: CoworkerSummary[] = [
+      makeDetail({ id: "swarm", scope_root: "/repo/a", name: "Repo Swarm" }).summary,
+      makeDetail({ id: "aegis", scope_root: "/repo/a", name: "Repo Aegis" }).summary,
+      makeDetail({ id: "swarm", scope_root: "", name: "Global Swarm" }).summary,
+    ];
+    const deduped = dedupeCoworkersForExport(repoFirst);
+    expect(deduped.map((c) => `${c.id}:${c.scope_root || "global"}`)).toEqual([
+      "swarm:global",
+      "aegis:/repo/a",
+    ]);
+  });
+
+  it("caps concurrent async RPC work via mapWithConcurrency and preserves output order", async () => {
+    let inFlight = 0;
+    let peak = 0;
+    const inputs = Array.from({ length: 15 }, (_, i) => i);
+
+    const out = await mapWithConcurrency(
+      inputs,
+      TRANSFER_RPC_CONCURRENCY,
+      async (n) => {
+        inFlight += 1;
+        peak = Math.max(peak, inFlight);
+        await new Promise((r) => setTimeout(r, (n % 3) * 2));
+        inFlight -= 1;
+        return n * 10;
+      }
+    );
+
+    expect(peak).toBeLessThanOrEqual(TRANSFER_RPC_CONCURRENCY);
+    expect(peak).toBeGreaterThan(1);
+    expect(out).toEqual(inputs.map((n) => n * 10));
+    expect(await mapWithConcurrency([], 4, async () => 1)).toEqual([]);
   });
 });

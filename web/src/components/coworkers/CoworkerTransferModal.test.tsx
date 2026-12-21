@@ -484,6 +484,192 @@ describe("CoworkerTransferModal — UI gates, overwrite single lock & push_machi
         .disabled
     ).toBe(false);
   });
+
+  it("fails closed when target listCoworkers returns WireFrame error (shows alert, disables submit)", async () => {
+    const bundle = buildPortableCoworkerBundle([makeDetail({ id: "swarm" })]);
+    const client = {
+      listCoworkers: vi.fn(async () => ({
+        error: { code: "ERR_OFFLINE", message: "target daemon unreachable" },
+      })),
+      getCoworker: vi.fn(async () => ({ payload: {} })),
+    } as unknown as HydraClient;
+    const vault = { isUnlocked: () => true } as unknown as VaultKeyManager;
+
+    const props = {
+      mode: "push_machine" as const,
+      client,
+      vault,
+      targetMachine: LINUX_MACHINE,
+      initialBundle: bundle,
+      sourceMachineName: "Mac Studio",
+      onClose: vi.fn(),
+      onCompleted: vi.fn(),
+      onRequestUnlock: vi.fn(),
+    };
+
+    let tree = await renderComponentWithHooks(CoworkerTransferModal, props);
+    await Promise.resolve();
+    await Promise.resolve();
+    tree = await renderComponentWithHooks(CoworkerTransferModal, props);
+
+    expect(
+      findElement(
+        tree,
+        (el) => el.props["data-testid"] === "transfer-target-roster-error"
+      )
+    ).toBeTruthy();
+    // Preview list must stay hidden so existing coworkers are never misclassified as New
+    expect(
+      findElement(tree, (el) => el.props["data-testid"] === "transfer-preview-list")
+    ).toBeNull();
+    expect(
+      findElement(tree, (el) => el.props["data-testid"] === "transfer-confirm-btn")?.props
+        .disabled
+    ).toBe(true);
+  });
+
+  it("caps overwrite diff get_coworker RPC concurrency strictly <= 4", async () => {
+    const existingList = Array.from({ length: 10 }, (_, i) =>
+      makeSummary({ id: `bot-${i}` })
+    );
+    const bundle = buildPortableCoworkerBundle(
+      existingList.map((s) => makeDetail({ id: s.id }, "# Updated Soul\n"))
+    );
+
+    let inFlight = 0;
+    let peak = 0;
+    const client = {
+      listCoworkers: vi.fn(async () => ({ payload: { coworkers: existingList } })),
+      getCoworker: vi.fn(async (_machineId: string, req: { id: string }) => {
+        inFlight += 1;
+        peak = Math.max(peak, inFlight);
+        await new Promise((r) => setTimeout(r, 3));
+        inFlight -= 1;
+        return { payload: { coworker: makeDetail({ id: req.id }, "# Old Soul\n") } };
+      }),
+    } as unknown as HydraClient;
+    const vault = { isUnlocked: () => true } as unknown as VaultKeyManager;
+
+    const props = {
+      mode: "push_machine" as const,
+      client,
+      vault,
+      targetMachine: LINUX_MACHINE,
+      initialBundle: bundle,
+      sourceMachineName: "Mac Studio",
+      onClose: vi.fn(),
+      onCompleted: vi.fn(),
+      onRequestUnlock: vi.fn(),
+    };
+
+    await renderComponentWithHooks(CoworkerTransferModal, props);
+    await Promise.resolve();
+    await Promise.resolve();
+    await renderComponentWithHooks(CoworkerTransferModal, props);
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(client.getCoworker).toHaveBeenCalledTimes(10);
+    expect(peak).toBeLessThanOrEqual(4);
+    expect(peak).toBeGreaterThan(0);
+  });
+
+  it("guards Retry Failed button and handler against needsPinnedDecision and readonly target", async () => {
+    const bundle = buildPortableCoworkerBundle([
+      makeDetail(
+        { id: "pinned-retry" },
+        "# Soul",
+        "<!-- HYDRA:PINNED:START -->\n- Rule\n<!-- HYDRA:PINNED:END -->\n"
+      ),
+    ]);
+
+    const rpc = vi.fn(async () => ({
+      error: { code: "ERR_INTERNAL", message: "transient failure" },
+    }));
+    const client = {
+      listCoworkers: vi.fn(async () => ({ payload: { coworkers: [] } })),
+      getCoworker: vi.fn(async () => ({ payload: {} })),
+      rpc,
+    } as unknown as HydraClient;
+    const vault = {
+      isUnlocked: () => true,
+      signWriteEnvelope: vi.fn(async (m: string, a: string, p: unknown) => ({ m, a, p })),
+    } as unknown as VaultKeyManager;
+
+    const props = {
+      mode: "push_machine" as const,
+      client,
+      vault,
+      targetMachine: LINUX_MACHINE,
+      initialBundle: bundle,
+      sourceMachineName: "Mac Studio",
+      onClose: vi.fn(),
+      onCompleted: vi.fn(),
+      onRequestUnlock: vi.fn(),
+    };
+
+    let tree = await renderComponentWithHooks(CoworkerTransferModal, props);
+    await Promise.resolve();
+    await Promise.resolve();
+    tree = await renderComponentWithHooks(CoworkerTransferModal, props);
+
+    // Enable stripPinned -> submit -> fails -> Retry Failed button appears
+    const stripBtn = findElement(
+      tree,
+      (el) => el.props["data-testid"] === "transfer-strip-pinned-btn"
+    );
+    (stripBtn!.props.onClick as () => void)();
+    tree = await renderComponentWithHooks(CoworkerTransferModal, props);
+
+    const confirmBtn = findElement(
+      tree,
+      (el) => el.props["data-testid"] === "transfer-confirm-btn"
+    );
+    await (confirmBtn!.props.onClick as () => Promise<void>)();
+    await Promise.resolve();
+    tree = await renderComponentWithHooks(CoworkerTransferModal, props);
+
+    expect(rpc).toHaveBeenCalledTimes(1);
+    let retryBtn = findElement(
+      tree,
+      (el) => el.props["data-testid"] === "transfer-retry-failed-btn"
+    );
+    expect(retryBtn).toBeTruthy();
+    expect(retryBtn?.props.disabled).toBe(false);
+
+    // Toggle stripPinned OFF again -> needsPinnedDecision becomes true -> Retry Failed disabled & blocked
+    const stripBtnAgain = findElement(
+      tree,
+      (el) => el.props["data-testid"] === "transfer-strip-pinned-btn"
+    );
+    (stripBtnAgain!.props.onClick as () => void)();
+    tree = await renderComponentWithHooks(CoworkerTransferModal, props);
+
+    retryBtn = findElement(
+      tree,
+      (el) => el.props["data-testid"] === "transfer-retry-failed-btn"
+    );
+    expect(retryBtn?.props.disabled).toBe(true);
+    await (retryBtn!.props.onClick as () => Promise<void>)();
+    expect(rpc).toHaveBeenCalledTimes(1);
+
+    // Re-enable stripPinned, switch targetMachine to readonly -> Retry Failed stays disabled & blocked
+    const stripBtnThird = findElement(
+      tree,
+      (el) => el.props["data-testid"] === "transfer-strip-pinned-btn"
+    );
+    (stripBtnThird!.props.onClick as () => void)();
+    tree = await renderComponentWithHooks(CoworkerTransferModal, {
+      ...props,
+      targetMachine: { ...LINUX_MACHINE, mode: "readonly" } as MachineInfo,
+    });
+    retryBtn = findElement(
+      tree,
+      (el) => el.props["data-testid"] === "transfer-retry-failed-btn"
+    );
+    expect(retryBtn?.props.disabled).toBe(true);
+    await (retryBtn!.props.onClick as () => Promise<void>)();
+    expect(rpc).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("TeamRosterPanel & CoworkerProfileDrawer — conditional multi-machine entries & i18n", () => {

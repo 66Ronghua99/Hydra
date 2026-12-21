@@ -36,10 +36,13 @@ import {
   type CoworkerTransferModalMode,
 } from "../components/coworkers/CoworkerTransferModal.js";
 import {
+  TRANSFER_RPC_CONCURRENCY,
   buildPortableCoworkerBundle,
   copyPortableBundleToClipboard,
+  dedupeCoworkersForExport,
   downloadPortableBundleFile,
   getWritableTargetMachines,
+  mapWithConcurrency,
   type PortableCoworkerBundle,
 } from "../components/coworkers/coworkerTransfer.js";
 import { NewWorkroomModal } from "../components/coworkers/NewWorkroomModal.js";
@@ -266,8 +269,11 @@ export function CoworkersView({
       opts: { includeMemory: boolean }
     ): Promise<string | void> => {
       if (!activeMachineId || selected.length === 0) return;
-      const settled = await Promise.all(
-        selected.map(async (c) => {
+      const uniqueSelected = dedupeCoworkersForExport(selected);
+      const settled = await mapWithConcurrency(
+        uniqueSelected,
+        TRANSFER_RPC_CONCURRENCY,
+        async (c) => {
           try {
             const resp = await client.getCoworker(activeMachineId, {
               id: c.id,
@@ -280,7 +286,7 @@ export function CoworkersView({
           } catch {
             return { id: c.id, detail: null as CoworkerDetail | null };
           }
-        })
+        }
       );
 
       const failedIds = settled.filter((s) => !s.detail).map((s) => s.id);

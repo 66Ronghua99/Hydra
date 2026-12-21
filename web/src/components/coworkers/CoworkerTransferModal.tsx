@@ -25,9 +25,11 @@ import {
   type VaultKeyManager,
 } from "@hydra/protocol";
 import {
+  TRANSFER_RPC_CONCURRENCY,
   buildTransferCreatePayload,
   buildTransferUpdatePayload,
   computeCoworkerDiffTags,
+  mapWithConcurrency,
   matchGlobalCoworkerById,
   parsePortableBundleText,
   serializePortableBundle,
@@ -284,7 +286,14 @@ export function CoworkerTransferModal({
       .listCoworkers(targetMachine.machine_id)
       .then((resp) => {
         if (cancelled) return;
-        setTargetCoworkers(resp.payload?.coworkers ?? []);
+        if (resp.error || !resp.payload) {
+          setTargetRosterError(
+            resp.error?.message || t("transfer.errLoadTargetRoster")
+          );
+          setTargetCoworkers([]);
+          return;
+        }
+        setTargetCoworkers(resp.payload.coworkers ?? []);
       })
       .catch((err) => {
         if (cancelled) return;
@@ -356,8 +365,11 @@ export function CoworkerTransferModal({
     const seq = ++diffFetchSeqRef.current;
     setLoadingDiffs(true);
 
-    void Promise.all(
-      ids.map(async (id) => {
+    void mapWithConcurrency(
+      ids,
+      TRANSFER_RPC_CONCURRENCY,
+      async (id) => {
+        if (diffFetchSeqRef.current !== seq) return null;
         try {
           const resp = await client.getCoworker(targetMachine.machine_id, {
             id,
@@ -366,7 +378,7 @@ export function CoworkerTransferModal({
         } catch {
           return null;
         }
-      })
+      }
     )
       .then((pairs) => {
         if (diffFetchSeqRef.current !== seq) return;
@@ -588,7 +600,7 @@ export function CoworkerTransferModal({
   };
 
   const handleRetryFailed = async () => {
-    if (!executionSummary || executing) return;
+    if (!executionSummary || executing || needsPinnedDecision || targetReadonly) return;
     const failedIds = new Set(
       executionSummary.results
         .filter((r) => r.outcome === "failed")
@@ -715,6 +727,7 @@ export function CoworkerTransferModal({
           {targetRosterError && (
             <div
               role="alert"
+              data-testid="transfer-target-roster-error"
               className="rounded-lg border border-danger-line bg-danger-subtle px-3 py-2 text-xs text-danger flex items-start gap-2"
             >
               <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
@@ -804,7 +817,10 @@ export function CoworkerTransferModal({
           )}
 
           {/* Options Bar (Conflict Strategy & Memory Toggle) */}
-          {parseResult.ok && !singleOverwriteLockError && !loadingTargetRoster && (
+          {parseResult.ok &&
+            !singleOverwriteLockError &&
+            !loadingTargetRoster &&
+            !targetRosterError && (
             <div className="rounded-xl border border-line-subtle bg-surface-subtle p-3 space-y-2.5">
               {mode !== "overwrite_single" && (
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -918,7 +934,10 @@ export function CoworkerTransferModal({
           )}
 
           {/* Preview List */}
-          {parseResult.ok && !singleOverwriteLockError && !loadingTargetRoster && (
+          {parseResult.ok &&
+            !singleOverwriteLockError &&
+            !loadingTargetRoster &&
+            !targetRosterError && (
             <div className="space-y-2" data-testid="transfer-preview-list">
               <div className="flex items-center justify-between text-[11px] text-fg-muted">
                 <span>
@@ -1119,9 +1138,10 @@ export function CoworkerTransferModal({
                 {executionSummary.failed > 0 && (
                   <button
                     type="button"
-                    disabled={executing}
+                    data-testid="transfer-retry-failed-btn"
+                    disabled={executing || needsPinnedDecision || targetReadonly}
                     onClick={() => void handleRetryFailed()}
-                    className="inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 py-1 text-[11px] font-medium text-fg transition"
+                    className="inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover disabled:opacity-50 px-2 py-1 text-[11px] font-medium text-fg transition"
                   >
                     <RotateCcw className="h-3 w-3" />
                     <span>{t("transfer.retryFailedBtn")}</span>
