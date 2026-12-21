@@ -427,6 +427,63 @@ export function getActiveTab(state: WorkbenchState): WorkbenchTab | null {
   return pane.tabs.find((t) => t.id === pane.activeTabId) ?? null;
 }
 
+export function rebindWorkbenchSessionTab(
+  state: WorkbenchState,
+  oldKey: string,
+  nextSummary: SessionSummary
+): WorkbenchState {
+  const nextTab = sessionTabFromSummary(nextSummary);
+  let changed = false;
+  const panes = state.panes.map((pane) => {
+    let paneChanged = false;
+    let nextActiveTabId = pane.activeTabId;
+    const tabs = pane.tabs.map((tab) => {
+      if (
+        tab.kind === "session" &&
+        `${tab.machineId}:${tab.agentType}:${tab.sessionId}` === oldKey
+      ) {
+        paneChanged = true;
+        if (pane.activeTabId === tab.id) {
+          nextActiveTabId = nextTab.id;
+        }
+        return nextTab;
+      }
+      return tab;
+    });
+    if (!paneChanged) return pane;
+    changed = true;
+    return { ...pane, tabs, activeTabId: nextActiveTabId };
+  });
+  return changed ? { ...state, panes } : state;
+}
+
+export function renameWorkbenchSessionTab(
+  state: WorkbenchState,
+  sessionKey: string,
+  nextTitle: string
+): WorkbenchState {
+  if (!nextTitle) return state;
+  let changed = false;
+  const panes = state.panes.map((pane) => {
+    let paneChanged = false;
+    const tabs = pane.tabs.map((tab) => {
+      if (
+        tab.kind === "session" &&
+        `${tab.machineId}:${tab.agentType}:${tab.sessionId}` === sessionKey &&
+        tab.title !== nextTitle
+      ) {
+        paneChanged = true;
+        return { ...tab, title: nextTitle };
+      }
+      return tab;
+    });
+    if (!paneChanged) return pane;
+    changed = true;
+    return { ...pane, tabs };
+  });
+  return changed ? { ...state, panes } : state;
+}
+
 function projectContextFromTab(
   tab: WorkbenchTab | null | undefined
 ): ActiveProjectContext | null {
