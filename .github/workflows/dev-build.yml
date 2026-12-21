@@ -226,6 +226,7 @@ jobs:
           if gh release view dev-latest >/dev/null 2>&1; then
             gh release upload dev-latest dist/dev/*.tar.gz dist/dev/checksums.txt --clobber
             gh release upload dev-latest \
+              dist/dev/uninstall.sh \
               dist/desktop-all/hydra-companion-darwin-arm64.dmg \
               dist/desktop-all/hydra-companion-darwin-arm64.app.tar.gz \
               dist/desktop-all/hydra-companion-linux-amd64.deb \
@@ -247,6 +248,7 @@ jobs:
             gh release create dev-latest \
               dist/dev/*.tar.gz \
               dist/dev/checksums.txt \
+              dist/dev/uninstall.sh \
               dist/dev/manifest.json \
               dist/desktop-all/hydra-companion-darwin-arm64.dmg \
               dist/desktop-all/hydra-companion-darwin-arm64.app.tar.gz \

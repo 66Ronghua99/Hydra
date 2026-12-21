@@ -32,7 +32,6 @@ START_TMUX=0
 # Optional test-only overrides (production defaults always enforce HTTPS).
 RELEASE_BASE_OVERRIDE="${HYDRA_INSTALL_RELEASE_BASE_URL:-}"
 TAILSCALE_BASE_URL="${HYDRA_INSTALL_TAILSCALE_BASE_URL:-https://pkgs.tailscale.com/stable}"
-UNINSTALL_URL_OVERRIDE="${HYDRA_INSTALL_UNINSTALL_URL:-}"
 
 usage() {
   cat <<EOF
@@ -299,8 +298,8 @@ if [[ ! "${REPO}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
 fi
 
 if [[ -n "${MIRROR_URL}" ]]; then
-  if [[ ! "${MIRROR_URL}" =~ ^https://[^[:space:]@?#]+$ ]] || [[ "${MIRROR_URL}" == *".."* ]]; then
-    echo "Error: --mirror must be a clean https:// URL prefix without credentials, query, fragment, or '..'" >&2
+  if [[ ! "${MIRROR_URL}" =~ ^https://[A-Za-z0-9._:-]+(/[^[:space:]@?#]*)?$ ]] || [[ "${MIRROR_URL}" == *".."* ]]; then
+    echo "Error: --mirror must be a clean https:// URL prefix with a valid host and without credentials, query, fragment, or '..'" >&2
     exit 1
   fi
   MIRROR_URL="${MIRROR_URL%/}"
@@ -439,9 +438,9 @@ curl_fetch() {
     exit 1
   fi
 
-  local curl_args=(-fsSL --proto "${proto_flag}" --tlsv1.2 --retry 2 --connect-timeout 15 -o "${out_file}")
+  local curl_args=(-fsSL --proto "${proto_flag}" --proto-redir "${proto_flag}" --tlsv1.2 --retry 2 --connect-timeout 15 -o "${out_file}")
   if [[ "${proto_flag}" == "=http,https" ]]; then
-    curl_args=(-fsSL --proto "${proto_flag}" --retry 2 --connect-timeout 15 -o "${out_file}")
+    curl_args=(-fsSL --proto "${proto_flag}" --proto-redir "${proto_flag}" --retry 2 --connect-timeout 15 -o "${out_file}")
   fi
 
   if [[ -n "${PROXY_URL}" ]]; then
@@ -478,8 +477,15 @@ ensure_dir_private() {
   fi
   if [[ ! -d "${dir}" ]]; then
     mkdir -p "${dir}"
-    chmod "${mode}" "${dir}"
   fi
+  chmod "${mode}" "${dir}"
+}
+
+shell_single_quote() {
+  local v="$1"
+  v="${v//$'\n'/}"
+  v="${v//$'\r'/}"
+  printf "'%s'" "${v//\'/\'\\\'\'}"
 }
 
 ensure_bin_dir_safe() {
@@ -508,7 +514,8 @@ install_binary_atomic() {
   mv -f "${tmp_dest}" "${dest}"
 }
 
-# Validate tar archive entries before extracting: reject '/', '..', symlinks, hardlinks, devices.
+# Validate tar archive entries before extracting: reject '/', '..', leading '-', symlinks,
+# hardlinks, devices, and any non-top-level or unexpected entries BEFORE checking trailing '/'.
 validate_tar_entries_strict() {
   local tarball="$1"
   shift
@@ -538,17 +545,22 @@ validate_tar_entries_strict() {
 
   while IFS= read -r raw_path; do
     [[ -z "${raw_path}" ]] && continue
-    local entry_path="${raw_path#./}"
-    [[ -z "${entry_path}" || "${entry_path}" == */ ]] && continue
-    if [[ "${entry_path}" == /* || "${entry_path}" == *".."* ]]; then
-      echo "Error: refusing archive entry with unsafe path '${entry_path}'" >&2
+    # Reject absolute paths, '..' traversal segments, and leading '-' BEFORE stripping or checking '/'.
+    if [[ "${raw_path}" == /* || "${raw_path}" == -* || "${raw_path}" =~ (^|/)(\.\.)(/|$) ]]; then
+      echo "Error: refusing archive entry with unsafe path '${raw_path}'" >&2
       exit 1
     fi
-    local base
-    base="$(basename "${entry_path}")"
+    if [[ "${raw_path}" == "." || "${raw_path}" == "./" ]]; then
+      continue
+    fi
+    local entry_path="${raw_path#./}"
+    if [[ "${entry_path}" == /* || "${entry_path}" == -* || "${entry_path}" == *"/"* ]]; then
+      echo "Error: refusing nested or unsafe archive entry '${raw_path}'" >&2
+      exit 1
+    fi
     local ok=0
     for allow_name in "${allowed[@]}"; do
-      if [[ "${base}" == "${allow_name}" ]]; then
+      if [[ "${entry_path}" == "${allow_name}" ]]; then
         ok=1
         break
       fi
@@ -694,48 +706,54 @@ print(tb)
   curl_fetch "${TAILSCALE_BASE_URL%/}/${ts_tarball}" "${ts_tgz_file}" "${allow_local}"
   verify_sha256 "${ts_tgz_file}" "${expected_sha}" "${ts_tarball}"
 
-  # Inspect tarball strictly before extraction: reject traversal or symlinked tailscale/tailscaled.
+  # Inspect tarball strictly before extraction: reject ALL symlinks/special entries, traversal,
+  # leading '-', and pin tailscale/tailscaled to the exact expected version directory prefix.
+  local ts_prefix="${ts_tarball%.tgz}"
   local ts_names ts_listing
   ts_names="$(tar -tzf "${ts_tgz_file}")"
   ts_listing="$(tar -tvzf "${ts_tgz_file}")"
-  local ts_entry=""
-  local tsd_entry=""
-  while IFS= read -r raw_path; do
-    [[ -z "${raw_path}" ]] && continue
-    local entry_path="${raw_path#./}"
-    if [[ "${entry_path}" == /* || "${entry_path}" == *".."* ]]; then
-      echo "Error: refusing unsafe path '${entry_path}' in Tailscale archive" >&2
-      exit 1
-    fi
-    local base
-    base="$(basename "${entry_path}")"
-    if [[ "${base}" == "tailscale" && "${entry_path}" != */ ]]; then
-      ts_entry="${raw_path}"
-    elif [[ "${base}" == "tailscaled" && "${entry_path}" != */ ]]; then
-      tsd_entry="${raw_path}"
-    fi
-  done <<< "${ts_names}"
 
   while IFS= read -r line; do
     [[ -z "${line}" ]] && continue
     local mode_char="${line:0:1}"
-    if [[ "${line}" == *"/tailscale" || "${line}" == *"/tailscaled" || "${line}" == *" tailscale" || "${line}" == *" tailscaled" || "${line}" == *"/tailscale -> "* || "${line}" == *"/tailscaled -> "* ]]; then
-      if [[ "${mode_char}" != "-" ]]; then
-        echo "Error: refusing non-regular tailscale binary entry in archive: ${line}" >&2
-        exit 1
-      fi
+    if [[ "${mode_char}" == "l" || "${mode_char}" == "h" || "${mode_char}" == "b" || "${mode_char}" == "c" || "${mode_char}" == "p" ]]; then
+      echo "Error: refusing Tailscale archive with symlink/special entry: ${line}" >&2
+      exit 1
+    fi
+    if [[ "${mode_char}" != "-" && "${mode_char}" != "d" ]]; then
+      echo "Error: refusing non-regular entry in Tailscale archive: ${line}" >&2
+      exit 1
     fi
   done <<< "${ts_listing}"
 
-  if [[ -z "${ts_entry}" || -z "${tsd_entry}" ]]; then
-    echo "Error: Tailscale archive did not contain both tailscale and tailscaled binaries" >&2
+  local ts_entry=""
+  local tsd_entry=""
+  local ts_count=0
+  local tsd_count=0
+  while IFS= read -r raw_path; do
+    [[ -z "${raw_path}" ]] && continue
+    if [[ "${raw_path}" == /* || "${raw_path}" == -* || "${raw_path}" =~ (^|/)(\.\.)(/|$) ]]; then
+      echo "Error: refusing unsafe path '${raw_path}' in Tailscale archive" >&2
+      exit 1
+    fi
+    if [[ "${raw_path}" =~ ^(\./)?${ts_prefix}/tailscale$ ]]; then
+      ts_entry="${raw_path}"
+      ts_count=$((ts_count + 1))
+    elif [[ "${raw_path}" =~ ^(\./)?${ts_prefix}/tailscaled$ ]]; then
+      tsd_entry="${raw_path}"
+      tsd_count=$((tsd_count + 1))
+    fi
+  done <<< "${ts_names}"
+
+  if [[ "${ts_count}" -ne 1 || "${tsd_count}" -ne 1 ]]; then
+    echo "Error: Tailscale archive must contain exactly one '${ts_prefix}/tailscale' and one '${ts_prefix}/tailscaled' (found ${ts_count}, ${tsd_count})" >&2
     exit 1
   fi
 
   local ts_extract="${STAGE_DIR}/ts-extract"
   mkdir -p "${ts_extract}"
   chmod 0700 "${ts_extract}"
-  tar -xzf "${ts_tgz_file}" -C "${ts_extract}" "${ts_entry}" "${tsd_entry}"
+  tar -xzf "${ts_tgz_file}" -C "${ts_extract}" -- "${ts_entry}" "${tsd_entry}"
 
   install_binary_atomic "${ts_extract}/${ts_entry}" "tailscale"
   install_binary_atomic "${ts_extract}/${tsd_entry}" "tailscaled"
@@ -753,6 +771,10 @@ print(tb)
 }
 
 install_local_uninstall_script() {
+  local release_base="$1"
+  local checksums_file="$2"
+  local allow_local="$3"
+
   ensure_dir_private "${CONFIG_DIR}" 0700
   local dest="${CONFIG_DIR}/uninstall.sh"
   if [[ -L "${dest}" ]]; then
@@ -761,7 +783,7 @@ install_local_uninstall_script() {
   fi
 
   local script_src=""
-  if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
+  if [[ "${HYDRA_INSTALL_SIMULATE_ZERO_CLONE:-0}" != "1" && -n "${BASH_SOURCE[0]:-}" ]]; then
     local self_dir
     self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
     if [[ -n "${self_dir}" && -f "${self_dir}/uninstall.sh" && ! -L "${self_dir}/uninstall.sh" ]]; then
@@ -773,18 +795,17 @@ install_local_uninstall_script() {
   if [[ -n "${script_src}" ]]; then
     cp "${script_src}" "${tmp_u}"
   else
-    local u_url="${UNINSTALL_URL_OVERRIDE}"
-    local allow_local=0
-    if [[ -n "${u_url}" ]]; then
-      [[ "${u_url}" =~ ^http://(127\.0\.0\.1|localhost|\[::1\]):[0-9]+/ ]] && allow_local=1
-    else
-      local ref="main"
-      [[ "${CHANNEL}" == "dev" || "${RESOLVED_TAG:-}" == "dev-latest" ]] && ref="dev"
-      u_url="https://raw.githubusercontent.com/${REPO}/${ref}/scripts/uninstall.sh"
-    fi
-    if ! curl_fetch "${u_url}" "${tmp_u}" "${allow_local}" 2>/dev/null; then
+    # Zero-clone mode: ONLY install uninstall.sh when checksummed in the same Release checksums.txt.
+    local expected_sha
+    expected_sha="$(lookup_checksum "${checksums_file}" "uninstall.sh")"
+    if [[ -z "${expected_sha}" ]]; then
+      echo "Note: release checksums.txt does not include uninstall.sh; skipping local uninstaller download (fail-closed: never downloading unverified script)." >&2
       return 0
     fi
+    local u_url
+    u_url="$(apply_mirror "${release_base}/uninstall.sh")"
+    curl_fetch "${u_url}" "${tmp_u}" "${allow_local}"
+    verify_sha256 "${tmp_u}" "${expected_sha}" "uninstall.sh"
   fi
 
   local tmp_dest="${CONFIG_DIR}/.uninstall.sh.tmp.$$"
@@ -908,6 +929,7 @@ EOF
       mv -f "${tmp_plist}" "${plist_path}"
       echo "Installed macOS Hub LaunchAgent: ${plist_path}"
       if [[ "${DO_START}" == "1" ]]; then
+        ensure_service_start_not_sandboxed
         local uid_num
         uid_num="$(id -u)"
         /bin/launchctl bootout "gui/${uid_num}/com.hydra.hub" >/dev/null 2>&1 || true
@@ -950,6 +972,7 @@ EOF
       mv -f "${tmp_unit}" "${unit_path}"
       echo "Installed Linux Hub systemd user unit: ${unit_path}"
       if [[ "${DO_START}" == "1" ]] && command -v systemctl >/dev/null 2>&1; then
+        ensure_service_start_not_sandboxed
         systemctl --user daemon-reload
         systemctl --user enable --now hydra-hub.service >/dev/null
       fi
@@ -1034,6 +1057,7 @@ EOF
       mv -f "${tmp_plist}" "${plist_path}"
       echo "Installed macOS Agent LaunchAgent: ${plist_path}"
       if [[ "${DO_START}" == "1" ]]; then
+        ensure_service_start_not_sandboxed
         local uid_num
         uid_num="$(id -u)"
         /bin/launchctl bootout "gui/${uid_num}/com.hydra.agent" >/dev/null 2>&1 || true
@@ -1074,6 +1098,7 @@ EOF
       mv -f "${tmp_unit}" "${unit_path}"
       echo "Installed Linux Agent systemd user unit: ${unit_path}"
       if [[ "${DO_START}" == "1" ]] && command -v systemctl >/dev/null 2>&1; then
+        ensure_service_start_not_sandboxed
         systemctl --user daemon-reload
         systemctl --user enable --now hydra-agent.service >/dev/null
       fi
@@ -1115,8 +1140,95 @@ EOF
   mv -f "${tmp_unit}" "${unit_path}"
   echo "Installed Linux Rootless Tailscaled systemd user unit: ${unit_path}"
   if [[ "${DO_START}" == "1" ]] && command -v systemctl >/dev/null 2>&1; then
+    ensure_service_start_not_sandboxed
     systemctl --user daemon-reload
     systemctl --user enable --now hydra-tailscaled.service >/dev/null
+  fi
+}
+
+resolve_real_user_home() {
+  local user_name=""
+  user_name="$(id -un 2>/dev/null || true)"
+  [[ -n "${user_name}" ]] || return 1
+  local real_home=""
+  case "$(uname -s)" in
+    Darwin)
+      real_home="$(dscl . -read "/Users/${user_name}" NFSHomeDirectory 2>/dev/null | awk '{print $2; exit}' || true)"
+      ;;
+    *)
+      if command -v getent >/dev/null 2>&1; then
+        real_home="$(getent passwd "${user_name}" 2>/dev/null | cut -d: -f6 || true)"
+      elif [[ -r /etc/passwd ]]; then
+        real_home="$(awk -F: -v u="${user_name}" '$1==u {print $6; exit}' /etc/passwd 2>/dev/null || true)"
+      fi
+      ;;
+  esac
+  [[ -n "${real_home}" ]] || return 1
+  printf '%s\n' "${real_home%/}"
+}
+
+is_sandboxed_home() {
+  local real_home=""
+  real_home="$(resolve_real_user_home || true)"
+  [[ -n "${real_home}" ]] || return 1
+  local cur_home="${HOME%/}"
+  if [[ "${cur_home}" == "${real_home}" ]]; then
+    return 1
+  fi
+  if [[ -d "${cur_home}" && -d "${real_home}" ]]; then
+    local cur_phys="" real_phys=""
+    cur_phys="$(cd -P "${cur_home}" 2>/dev/null && pwd -P || true)"
+    real_phys="$(cd -P "${real_home}" 2>/dev/null && pwd -P || true)"
+    if [[ -n "${cur_phys}" && "${cur_phys}" == "${real_phys}" ]]; then
+      return 1
+    fi
+  fi
+  return 0
+}
+
+ensure_service_start_not_sandboxed() {
+  if [[ "${HYDRA_INSTALL_ALLOW_SANDBOX_START:-0}" == "1" ]]; then
+    return 0
+  fi
+  if is_sandboxed_home; then
+    echo "Error: refusing to start or modify live user services while HOME ('${HOME}') differs from login home; pass --no-start for sandboxed installs." >&2
+    exit 1
+  fi
+}
+
+run_hydra_setup() {
+  if [[ ! -t 0 && "${TOKEN_FILE}" != "-" && -t 1 && -r /dev/tty ]]; then
+    "${BIN_DIR}/hydra" "$@" </dev/tty
+  else
+    "${BIN_DIR}/hydra" "$@"
+  fi
+}
+
+resolve_hub_https_url_from_tailscale() {
+  local json_out=""
+  json_out="$("${BIN_DIR}/hydra" tailscale status --json 2>/dev/null || true)"
+  [[ -n "${json_out}" ]] || return 1
+  local dns_name=""
+  if command -v python3 >/dev/null 2>&1; then
+    dns_name="$(python3 -c '
+import json, sys
+try:
+    doc = json.loads(sys.stdin.read())
+    s = doc.get("self") or {}
+    print((s.get("dns_name") or "").strip().rstrip("."))
+except Exception:
+    pass
+' <<< "${json_out}")"
+  else
+    dns_name="$(printf '%s\n' "${json_out}" | sed -n 's/.*"dns_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 | sed 's/\.$//')"
+  fi
+  if [[ -z "${dns_name}" || ! "${dns_name}" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]]; then
+    return 1
+  fi
+  if [[ "${HTTPS_PORT}" == "443" ]]; then
+    printf 'https://%s' "${dns_name}"
+  else
+    printf 'https://%s:%s' "${dns_name}" "${HTTPS_PORT}"
   fi
 }
 
@@ -1162,7 +1274,7 @@ else
   download_and_install_hydra_tarball "${RELEASE_BASE}" "${CHECKSUMS_PATH}" "hydra-agent-${GOOS}-${GOARCH}.tar.gz" "agent-server,hydra" "agent-server,hydra"
 fi
 
-install_local_uninstall_script
+install_local_uninstall_script "${RELEASE_BASE}" "${CHECKSUMS_PATH}" "${ALLOW_LOCAL_HTTP}"
 
 export PATH="${BIN_DIR}:${PATH}"
 
@@ -1179,11 +1291,15 @@ if [[ "${ROLE}" == "hub" ]]; then
   [[ "${YES}" == "1" ]] && SETUP_ARGS+=(--yes)
 
   SETUP_OUT="${STAGE_DIR}/hub-setup.out"
-  "${BIN_DIR}/hydra" "${SETUP_ARGS[@]}" | tee "${SETUP_OUT}"
+  run_hydra_setup "${SETUP_ARGS[@]}" | tee "${SETUP_OUT}"
 
   HUB_PUBLIC_URL="$(sed -n 's/.*Hub HTTPS URL[^:]*:[[:space:]]*\(https:\/\/[^[:space:]]*\).*/\1/p' "${SETUP_OUT}" | head -n 1)"
   if [[ -z "${HUB_PUBLIC_URL}" ]]; then
-    HUB_PUBLIC_URL="https://localhost:${HTTPS_PORT}"
+    HUB_PUBLIC_URL="$(resolve_hub_https_url_from_tailscale || true)"
+  fi
+  if [[ -z "${HUB_PUBLIC_URL}" || ! "${HUB_PUBLIC_URL}" =~ ^https://[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]+)?$ ]]; then
+    echo "Error: unable to determine Hub Tailscale HTTPS URL from setup output or 'hydra tailscale status --json'; refusing to fall back to https://localhost" >&2
+    exit 1
   fi
 
   register_hub_user_service "${BIN_DIR}/hub" "${DB_PATH}" "${ADDR}" "${HUB_PUBLIC_URL}" "${ALLOWED_TAILSCALE_USERS}"
@@ -1197,7 +1313,7 @@ if [[ "${ROLE}" == "hub" ]]; then
     [[ -n "${TOKEN_FILE}" ]] && W_ARGS+=(--token-file "${TOKEN_FILE}")
     [[ -n "${MACHINE_NAME}" ]] && W_ARGS+=(--name "${MACHINE_NAME}")
     [[ -n "${ALLOWED_ROOTS}" ]] && W_ARGS+=(--allowed-roots "${ALLOWED_ROOTS}")
-    "${BIN_DIR}/hydra" "${W_ARGS[@]}"
+    run_hydra_setup "${W_ARGS[@]}"
     "${BIN_DIR}/agent-server" skills sync || true
     register_agent_user_service "${BIN_DIR}/agent-server"
   fi
@@ -1234,7 +1350,7 @@ else
   [[ -n "${ALLOWED_ROOTS}" ]] && W_ARGS+=(--allowed-roots "${ALLOWED_ROOTS}")
   [[ "${YES}" == "1" ]] && W_ARGS+=(--yes)
 
-  "${BIN_DIR}/hydra" "${W_ARGS[@]}"
+  run_hydra_setup "${W_ARGS[@]}"
   "${BIN_DIR}/agent-server" skills sync || true
 
   if [[ "${ROOTLESS}" == "1" ]]; then
@@ -1245,16 +1361,30 @@ else
       echo ""
       echo "Note: systemd user lingering is not active on this shared Linux host."
       if [[ "${START_TMUX}" == "1" && "${DO_START}" == "1" ]] && command -v tmux >/dev/null 2>&1; then
-        if ! tmux has-session -t hydra-ts 2>/dev/null; then
-          tmux new-session -d -s hydra-ts "${ROOTLESS_TSD_BIN}" --tun=userspace-networking "--socket=${TS_SOCK}" "--state=${TS_STATE}"
+        ensure_service_start_not_sandboxed
+        TMUX_CLEAN_ENV=(
+          env
+          -u HYDRA_ENROLL_TOKEN
+          -u HYDRA_PASSWORD
+          -u HYDRA_VAULT_PASSPHRASE
+          -u HYDRA_RUN_TOKEN
+          -u HYDRA_ROOM_TOKEN
+          -u ACTRLS_ENROLL_TOKEN
+          -u ACTRLS_PASSWORD
+          -u ACTRLS_VAULT_PASSPHRASE
+          -u ACTRLS_RUN_TOKEN
+        )
+        if ! "${TMUX_CLEAN_ENV[@]}" tmux has-session -t hydra-ts 2>/dev/null; then
+          "${TMUX_CLEAN_ENV[@]}" tmux new-session -d -s hydra-ts "${ROOTLESS_TSD_BIN}" --tun=userspace-networking "--socket=${TS_SOCK}" "--state=${TS_STATE}"
         fi
-        if ! tmux has-session -t hydra-agent 2>/dev/null; then
-          tmux new-session -d -s hydra-agent "${BIN_DIR}/agent-server" serve --config-dir "${CONFIG_DIR}"
+        if ! "${TMUX_CLEAN_ENV[@]}" tmux has-session -t hydra-agent 2>/dev/null; then
+          "${TMUX_CLEAN_ENV[@]}" tmux new-session -d -s hydra-agent "${BIN_DIR}/agent-server" serve --config-dir "${CONFIG_DIR}"
         fi
         echo "Started detached tmux sessions: hydra-ts and hydra-agent"
       else
         echo "Start persistent background sessions with tmux (no sudo required):"
-        echo "  tmux new-session -d -s hydra-agent '${BIN_DIR}/agent-server' serve --config-dir '${CONFIG_DIR}'"
+        echo "  tmux new-session -d -s hydra-ts $(shell_single_quote "${ROOTLESS_TSD_BIN}") --tun=userspace-networking $(shell_single_quote "--socket=${TS_SOCK}") $(shell_single_quote "--state=${TS_STATE}")"
+        echo "  tmux new-session -d -s hydra-agent $(shell_single_quote "${BIN_DIR}/agent-server") serve --config-dir $(shell_single_quote "${CONFIG_DIR}")"
       fi
     fi
   else

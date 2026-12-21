@@ -209,10 +209,23 @@ if [[ ! -s "${ARTIFACTS_META}" ]]; then
   exit 1
 fi
 
+# Copy symmetric uninstaller to release output and include its SHA-256 in checksums.txt
+# (kept strictly outside manifest.json artifacts to preserve Hub/Agent OTA compatibility).
+UNINSTALL_SRC="${ROOT_DIR}/scripts/uninstall.sh"
+if [[ ! -f "${UNINSTALL_SRC}" ]]; then
+  echo "Error: missing ${UNINSTALL_SRC}" >&2
+  exit 1
+fi
+cp "${UNINSTALL_SRC}" "${OUT_DIR}/uninstall.sh"
+chmod 0755 "${OUT_DIR}/uninstall.sh"
+UNINSTALL_SHA="$(sha256_file "${OUT_DIR}/uninstall.sh")"
+
 # Write deterministic checksums.txt sorted by filename.
 CHECKSUMS_FILE="${OUT_DIR}/checksums.txt"
-LC_ALL=C sort -t $'\t' -k2,2 "${ARTIFACTS_META}" \
-  | awk -F '\t' '{printf "%s  %s\n", $3, $2}' > "${CHECKSUMS_FILE}"
+{
+  awk -F '\t' '{printf "%s  %s\n", $3, $2}' "${ARTIFACTS_META}"
+  printf '%s  %s\n' "${UNINSTALL_SHA}" "uninstall.sh"
+} | LC_ALL=C sort -k2,2 > "${CHECKSUMS_FILE}"
 
 # Determine base_tag (latest SemVer vX.Y.Z tag; for release channel exclude current TAG if already created).
 SEMVER_REGEX='^v[0-9]+\.[0-9]+\.[0-9]+$'

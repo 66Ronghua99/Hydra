@@ -504,3 +504,410 @@ exit 0
 		}
 	}
 }
+
+func TestUninstallPathCanonicalizationAndMustFixGuardrails(t *testing.T) {
+	root := repoRootDir(t)
+	uninstallSh := filepath.Join(root, "scripts", "uninstall.sh")
+
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	outside := filepath.Join(tmp, "outside")
+	outsideSub := filepath.Join(outside, "sub")
+	outsideFile := filepath.Join(outsideSub, "precious.txt")
+	homeFile := filepath.Join(home, "home-precious.txt")
+	binDir := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(outsideSub, 0o700); err != nil {
+		t.Fatalf("MkdirAll outsideSub: %v", err)
+	}
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll binDir: %v", err)
+	}
+	if err := os.WriteFile(outsideFile, []byte("keep-outside"), 0o600); err != nil {
+		t.Fatalf("WriteFile outsideFile: %v", err)
+	}
+	if err := os.WriteFile(homeFile, []byte("keep-home"), 0o600); err != nil {
+		t.Fatalf("WriteFile homeFile: %v", err)
+	}
+	symToOutside := filepath.Join(home, "link-out")
+	if err := os.Symlink(outside, symToOutside); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	// 1. ${HOME}///, ${HOME}/., and ${HOME}/link-out/sub must ALL be rejected by --purge --yes.
+	for _, badCfg := range []string{
+		home + "///",
+		home + "/.",
+		filepath.Join(symToOutside, "sub"),
+	} {
+		cmd := exec.Command("bash", uninstallSh, "--bin-dir", binDir, "--config-dir", badCfg, "--purge", "--yes")
+		cmd.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin", "HYDRA_INSTALL_OS=Linux"}
+		if out, err := cmd.CombinedOutput(); err == nil {
+			t.Fatalf("expected --purge --yes with %q to fail closed, out=%s", badCfg, string(out))
+		}
+	}
+	if _, err := os.Stat(homeFile); err != nil {
+		t.Fatalf("homeFile must remain intact: %v", err)
+	}
+	if _, err := os.Stat(outsideFile); err != nil {
+		t.Fatalf("outsideFile must remain intact: %v", err)
+	}
+
+	// 2. --remove-tailscale with /usr/bin/// or symlinked bin-dir outside HOME must never touch targets.
+	cfgDir := filepath.Join(home, ".hydra")
+	_ = os.MkdirAll(cfgDir, 0o700)
+	_ = os.WriteFile(filepath.Join(cfgDir, ".managed-tailscale"), []byte("bin_dir="+binDir+"\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(outside, "tailscale"), []byte("keep"), 0o700)
+
+	cmdSys := exec.Command("bash", uninstallSh, "--bin-dir", "/usr/bin///", "--config-dir", cfgDir, "--remove-tailscale")
+	cmdSys.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin", "HYDRA_INSTALL_OS=Linux"}
+	outSys, err := cmdSys.CombinedOutput()
+	if err != nil {
+		t.Fatalf("expected --remove-tailscale with /usr/bin/// to skip safely, err=%v out=%s", err, string(outSys))
+	}
+	if !strings.Contains(string(outSys), "Skipping --remove-tailscale") {
+		t.Fatalf("expected skip notice for /usr/bin///, got:\n%s", string(outSys))
+	}
+
+	cmdSymBin := exec.Command("bash", uninstallSh, "--bin-dir", symToOutside, "--config-dir", cfgDir, "--remove-tailscale")
+	cmdSymBin.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin", "HYDRA_INSTALL_OS=Linux"}
+	if out, err := cmdSymBin.CombinedOutput(); err != nil || !strings.Contains(string(out), "Skipping --remove-tailscale") {
+		t.Fatalf("expected skip notice for symlinked bin-dir, err=%v out=%s", err, string(out))
+	}
+	if _, err := os.Stat(filepath.Join(outside, "tailscale")); err != nil {
+		t.Fatalf("outside/tailscale must remain untouched: %v", err)
+	}
+}
+
+func TestInstallZeroCloneUninstallChecksumTarEdgeCasesHubFallbackAndTmuxEnv(t *testing.T) {
+	root := repoRootDir(t)
+	installSh := filepath.Join(root, "scripts", "install.sh")
+
+	goodBin := []byte("#!/bin/sh\necho ok\n")
+	agentTar, agentSHA := buildTarGz(t, []tarEntrySpec{
+		{Name: "agent-server", Body: goodBin},
+		{Name: "hydra", Body: goodBin},
+	})
+	dirTravTar, dirTravSHA := buildTarGz(t, []tarEntrySpec{
+		{Name: "../../evil/", Typeflag: tar.TypeDir, Mode: 0o755},
+		{Name: "agent-server", Body: goodBin},
+		{Name: "hydra", Body: goodBin},
+	})
+	dashTar, dashSHA := buildTarGz(t, []tarEntrySpec{
+		{Name: "-evil", Body: goodBin},
+		{Name: "agent-server", Body: goodBin},
+		{Name: "hydra", Body: goodBin},
+	})
+	uninstallBody := []byte("#!/usr/bin/env bash\necho verified-uninstaller\n")
+	uSum := sha256.Sum256(uninstallBody)
+	uninstallSHA := hex.EncodeToString(uSum[:])
+
+	var mode atomic.Value
+	mode.Store("valid_with_uninstall")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cur, _ := mode.Load().(string)
+		switch r.URL.Path {
+		case "/checksums.txt":
+			switch cur {
+			case "dir_trav":
+				fmt.Fprintf(w, "%s  hydra-agent-linux-amd64.tar.gz\n", dirTravSHA)
+			case "dash_entry":
+				fmt.Fprintf(w, "%s  hydra-agent-linux-amd64.tar.gz\n", dashSHA)
+			case "valid_with_uninstall":
+				fmt.Fprintf(w, "%s  hydra-agent-linux-amd64.tar.gz\n", agentSHA)
+				fmt.Fprintf(w, "%s  uninstall.sh\n", uninstallSHA)
+			case "tampered_uninstall":
+				fmt.Fprintf(w, "%s  hydra-agent-linux-amd64.tar.gz\n", agentSHA)
+				fmt.Fprintf(w, "%s  uninstall.sh\n", strings.Repeat("a", 64))
+			case "missing_uninstall":
+				fmt.Fprintf(w, "%s  hydra-agent-linux-amd64.tar.gz\n", agentSHA)
+			}
+		case "/hydra-agent-linux-amd64.tar.gz":
+			switch cur {
+			case "dir_trav":
+				_, _ = w.Write(dirTravTar)
+			case "dash_entry":
+				_, _ = w.Write(dashTar)
+			default:
+				_, _ = w.Write(agentTar)
+			}
+		case "/uninstall.sh":
+			_, _ = w.Write(uninstallBody)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	runZeroCloneWorker := func(testMode string) (string, string, error) {
+		mode.Store(testMode)
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		binDir := filepath.Join(home, ".local", "bin")
+		cfgDir := filepath.Join(home, ".hydra")
+		shims := filepath.Join(tmp, "shims")
+		_ = os.MkdirAll(shims, 0o700)
+		_ = os.WriteFile(filepath.Join(shims, "tailscale"), goodBin, 0o700)
+		_ = os.WriteFile(filepath.Join(shims, "systemctl"), []byte("#!/bin/sh\nexit 0\n"), 0o700)
+
+		cmd := exec.Command("bash", installSh, "--role", "worker", "--bin-dir", binDir, "--config-dir", cfgDir, "--no-start")
+		cmd.Env = []string{
+			"HOME=" + home,
+			"PATH=" + shims + ":/usr/bin:/bin",
+			"HYDRA_INSTALL_OS=Linux",
+			"HYDRA_INSTALL_ARCH=x86_64",
+			"HYDRA_INSTALL_RELEASE_BASE_URL=" + srv.URL,
+			"HYDRA_INSTALL_SIMULATE_ZERO_CLONE=1",
+		}
+		out, err := cmd.CombinedOutput()
+		return cfgDir, string(out), err
+	}
+
+	// 1. Directory traversal '../../evil/' and leading '-' entries must fail closed.
+	if _, out, err := runZeroCloneWorker("dir_trav"); err == nil || !strings.Contains(out, "unsafe path") {
+		t.Fatalf("expected ../../evil/ dir traversal rejected, err=%v out=%s", err, out)
+	}
+	if _, out, err := runZeroCloneWorker("dash_entry"); err == nil || !strings.Contains(out, "unsafe path") {
+		t.Fatalf("expected leading '-' tar member rejected, err=%v out=%s", err, out)
+	}
+
+	// 2. Zero-clone uninstall.sh verified via checksums.txt -> installed as 0700.
+	cfgValid, outValid, errValid := runZeroCloneWorker("valid_with_uninstall")
+	if errValid != nil {
+		t.Fatalf("expected verified zero-clone install to succeed: %v\n%s", errValid, outValid)
+	}
+	uInfo, err := os.Lstat(filepath.Join(cfgValid, "uninstall.sh"))
+	if err != nil || uInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("expected verified uninstall.sh with 0700 perms, got %v (err=%v)", uInfo, err)
+	}
+
+	// 3. Zero-clone tampered uninstall.sh SHA-256 -> hard fail, never written.
+	cfgTampered, outTampered, errTampered := runZeroCloneWorker("tampered_uninstall")
+	if errTampered == nil || !strings.Contains(outTampered, "SHA-256 checksum mismatch") {
+		t.Fatalf("expected tampered uninstall.sh rejected, err=%v out=%s", errTampered, outTampered)
+	}
+	if _, statErr := os.Stat(filepath.Join(cfgTampered, "uninstall.sh")); !os.IsNotExist(statErr) {
+		t.Fatalf("tampered uninstall.sh must never be written to disk")
+	}
+
+	// 4. Zero-clone missing uninstall.sh in checksums.txt -> fail-closed skip, never downloads raw script.
+	cfgMissing, outMissing, errMissing := runZeroCloneWorker("missing_uninstall")
+	if errMissing != nil {
+		t.Fatalf("expected missing uninstall.sh to skip cleanly: %v\n%s", errMissing, outMissing)
+	}
+	if _, statErr := os.Stat(filepath.Join(cfgMissing, "uninstall.sh")); !os.IsNotExist(statErr) {
+		t.Fatalf("must not write unverified uninstall.sh when absent from checksums.txt")
+	}
+
+	// 5. Hub HUB_PUBLIC_URL fallback to `hydra tailscale status --json`, and fail-closed when still unavailable.
+	for _, tc := range []struct {
+		name       string
+		statusJSON string
+		wantErr    bool
+		wantURL    string
+	}{
+		{
+			name:       "fallback_from_tailscale_status_json",
+			statusJSON: `{"self":{"dns_name":"fallback-hub.tail9999.ts.net"}}`,
+			wantErr:    false,
+			wantURL:    "https://fallback-hub.tail9999.ts.net",
+		},
+		{
+			name:       "fail_closed_no_localhost_fallback",
+			statusJSON: `{"self":{"dns_name":""}}`,
+			wantErr:    true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hubBin := []byte("#!/bin/sh\necho ok\n")
+			hydraStub := []byte(fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "setup" ]; then
+  echo "setup done without explicit URL line"
+  exit 0
+fi
+if [ "$1" = "tailscale" ] && [ "$2" = "status" ]; then
+  printf '%%s\n' %q
+  exit 0
+fi
+exit 0
+`, tc.statusJSON))
+			hTar, hSHA := buildTarGz(t, []tarEntrySpec{{Name: "hub", Body: hubBin}})
+			aTar, aSHA := buildTarGz(t, []tarEntrySpec{
+				{Name: "agent-server", Body: hubBin},
+				{Name: "hydra", Body: hydraStub},
+			})
+			hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/checksums.txt":
+					fmt.Fprintf(w, "%s  hydra-hub-darwin-arm64.tar.gz\n%s  hydra-agent-darwin-arm64.tar.gz\n", hSHA, aSHA)
+				case "/hydra-hub-darwin-arm64.tar.gz":
+					_, _ = w.Write(hTar)
+				case "/hydra-agent-darwin-arm64.tar.gz":
+					_, _ = w.Write(aTar)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer hubSrv.Close()
+
+			tmp := t.TempDir()
+			home := filepath.Join(tmp, "home")
+			binDir := filepath.Join(home, ".local", "bin")
+			shims := filepath.Join(tmp, "shims")
+			_ = os.MkdirAll(shims, 0o700)
+			_ = os.WriteFile(filepath.Join(shims, "tailscale"), hubBin, 0o700)
+
+			cmd := exec.Command("bash", installSh, "--role", "hub", "--bin-dir", binDir, "--config-dir", filepath.Join(home, ".hydra"), "--no-start")
+			cmd.Env = []string{
+				"HOME=" + home,
+				"PATH=" + shims + ":/usr/bin:/bin",
+				"HYDRA_INSTALL_OS=Darwin",
+				"HYDRA_INSTALL_ARCH=arm64",
+				"HYDRA_INSTALL_RELEASE_BASE_URL=" + hubSrv.URL,
+			}
+			out, err := cmd.CombinedOutput()
+			if tc.wantErr {
+				if err == nil || !strings.Contains(string(out), "refusing to fall back to https://localhost") {
+					t.Fatalf("expected fail-closed HUB_PUBLIC_URL error, err=%v out=%s", err, string(out))
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("expected fallback Hub install to succeed: %v\n%s", err, string(out))
+			}
+			plist, readErr := os.ReadFile(filepath.Join(home, "Library", "LaunchAgents", "com.hydra.hub.plist"))
+			if readErr != nil || !strings.Contains(string(plist), "<string>"+tc.wantURL+"</string>") {
+				t.Fatalf("expected plist to contain %q, err=%v plist:\n%s", tc.wantURL, readErr, string(plist))
+			}
+		})
+	}
+
+	// 6. --start-tmux must strip HYDRA_ENROLL_TOKEN / HYDRA_PASSWORD / HYDRA_VAULT_PASSPHRASE before launching tmux.
+	{
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		binDir := filepath.Join(home, ".local", "bin")
+		cfgDir := filepath.Join(home, ".hydra")
+		shims := filepath.Join(tmp, "shims")
+		tmuxEnvLog := filepath.Join(tmp, "tmux-env.log")
+		_ = os.MkdirAll(shims, 0o700)
+		_ = os.MkdirAll(binDir, 0o700)
+		_ = os.WriteFile(filepath.Join(binDir, "tailscale"), goodBin, 0o700)
+		_ = os.WriteFile(filepath.Join(binDir, "tailscaled"), goodBin, 0o700)
+		fakeTmux := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "has-session" ]; then
+  exit 1
+fi
+printf 'TOK=%%s|PW=%%s|VAULT=%%s|ARGS=%%s\n' "$HYDRA_ENROLL_TOKEN" "$HYDRA_PASSWORD" "$HYDRA_VAULT_PASSPHRASE" "$*" >> %q
+exit 0
+`, tmuxEnvLog)
+		_ = os.WriteFile(filepath.Join(shims, "tmux"), []byte(fakeTmux), 0o700)
+
+		mode.Store("missing_uninstall")
+		cmd := exec.Command("bash", installSh, "--role", "worker", "--rootless", "--bin-dir", binDir, "--config-dir", cfgDir, "--start-tmux")
+		cmd.Env = []string{
+			"HOME=" + home,
+			"PATH=" + shims + ":/usr/bin:/bin",
+			"HYDRA_INSTALL_OS=Linux",
+			"HYDRA_INSTALL_ARCH=x86_64",
+			"HYDRA_INSTALL_RELEASE_BASE_URL=" + srv.URL,
+			"HYDRA_INSTALL_ALLOW_SANDBOX_START=1",
+			"HYDRA_ENROLL_TOKEN=super_secret_tok",
+			"HYDRA_PASSWORD=super_secret_pw",
+			"HYDRA_VAULT_PASSPHRASE=super_secret_vault",
+		}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("--start-tmux install failed: %v\n%s", err, string(out))
+		}
+		rawLog, err := os.ReadFile(tmuxEnvLog)
+		if err != nil {
+			t.Fatalf("ReadFile tmuxEnvLog: %v", err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(rawLog)), "\n")
+		if len(lines) != 2 {
+			t.Fatalf("expected 2 tmux new-session calls (hydra-ts & hydra-agent), got %d:\n%s", len(lines), string(rawLog))
+		}
+		for _, line := range lines {
+			if !strings.HasPrefix(line, "TOK=|PW=|VAULT=|") {
+				t.Fatalf("secret env leaked into tmux session: %s", line)
+			}
+		}
+	}
+}
+
+func TestUninstallSandboxedHomeSkipsLiveServiceControl(t *testing.T) {
+	root := repoRootDir(t)
+	uninstallSh := filepath.Join(root, "scripts", "uninstall.sh")
+
+	// 1. Darwin sandboxed HOME: must skip /bin/launchctl bootout and still remove sandbox plist & binaries.
+	{
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "darwin-home")
+		binDir := filepath.Join(home, ".local", "bin")
+		cfgDir := filepath.Join(home, ".hydra")
+		agentsDir := filepath.Join(home, "Library", "LaunchAgents")
+		_ = os.MkdirAll(binDir, 0o700)
+		_ = os.MkdirAll(cfgDir, 0o700)
+		_ = os.MkdirAll(agentsDir, 0o700)
+		_ = os.WriteFile(filepath.Join(binDir, "hub"), []byte("#!/bin/sh\n"), 0o755)
+		_ = os.WriteFile(filepath.Join(agentsDir, "com.hydra.hub.plist"), []byte("<plist/>"), 0o644)
+		_ = os.WriteFile(filepath.Join(cfgDir, "hub.db"), []byte("keep"), 0o600)
+
+		cmd := exec.Command("bash", uninstallSh, "--bin-dir", binDir, "--config-dir", cfgDir)
+		cmd.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin", "HYDRA_INSTALL_OS=Darwin"}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("Darwin sandboxed uninstall failed: %v\n%s", err, string(out))
+		}
+		if !strings.Contains(string(out), "Skipping macOS launchctl bootout") {
+			t.Fatalf("expected sandboxed Darwin uninstall to skip launchctl bootout, got:\n%s", string(out))
+		}
+		if _, err := os.Stat(filepath.Join(agentsDir, "com.hydra.hub.plist")); !os.IsNotExist(err) {
+			t.Fatalf("expected sandbox plist removed")
+		}
+		if _, err := os.Stat(filepath.Join(binDir, "hub")); !os.IsNotExist(err) {
+			t.Fatalf("expected sandbox hub binary removed")
+		}
+		if _, err := os.Stat(filepath.Join(cfgDir, "hub.db")); err != nil {
+			t.Fatalf("expected sandbox hub.db preserved without --purge")
+		}
+	}
+
+	// 2. Linux sandboxed HOME: must NOT invoke systemctl --user or tmux against real UID session.
+	{
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "linux-home")
+		binDir := filepath.Join(home, ".local", "bin")
+		cfgDir := filepath.Join(home, ".hydra")
+		unitDir := filepath.Join(home, ".config", "systemd", "user")
+		shims := filepath.Join(tmp, "shims")
+		marker := filepath.Join(tmp, "live-service-touched")
+		_ = os.MkdirAll(binDir, 0o700)
+		_ = os.MkdirAll(cfgDir, 0o700)
+		_ = os.MkdirAll(unitDir, 0o700)
+		_ = os.MkdirAll(shims, 0o700)
+		_ = os.WriteFile(filepath.Join(binDir, "agent-server"), []byte("#!/bin/sh\n"), 0o755)
+		_ = os.WriteFile(filepath.Join(unitDir, "hydra-agent.service"), []byte("[Unit]\n"), 0o644)
+		sentinel := []byte("#!/bin/sh\necho touched >> " + marker + "\nexit 0\n")
+		_ = os.WriteFile(filepath.Join(shims, "systemctl"), sentinel, 0o700)
+		_ = os.WriteFile(filepath.Join(shims, "tmux"), sentinel, 0o700)
+
+		cmd := exec.Command("bash", uninstallSh, "--bin-dir", binDir, "--config-dir", cfgDir)
+		cmd.Env = []string{"HOME=" + home, "PATH=" + shims + ":/usr/bin:/bin", "HYDRA_INSTALL_OS=Linux"}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("Linux sandboxed uninstall failed: %v\n%s", err, string(out))
+		}
+		if !strings.Contains(string(out), "Skipping systemd --user service stop") {
+			t.Fatalf("expected sandboxed Linux uninstall to skip systemctl, got:\n%s", string(out))
+		}
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Fatalf("sandboxed uninstall must not invoke live systemctl or tmux")
+		}
+		if _, err := os.Stat(filepath.Join(unitDir, "hydra-agent.service")); !os.IsNotExist(err) {
+			t.Fatalf("expected sandbox systemd unit removed")
+		}
+		if _, err := os.Stat(filepath.Join(binDir, "agent-server")); !os.IsNotExist(err) {
+			t.Fatalf("expected sandbox agent-server binary removed")
+		}
+	}
+}
