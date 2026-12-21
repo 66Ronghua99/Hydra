@@ -288,6 +288,7 @@ type CoworkerDraftJob struct {
 	Prompt    string           `json:"prompt"`
 	CLI       string           `json:"cli"`
 	Model     string           `json:"model,omitempty"`
+	Effort    string           `json:"effort,omitempty"`
 	ScopeRoot string           `json:"scope_root,omitempty"`
 	StartedAt int64            `json:"started_at"`
 	UpdatedAt int64            `json:"updated_at"`
@@ -300,6 +301,7 @@ type AIDraftCoworkerRequest struct {
 	Prompt    string `json:"prompt"`
 	CLI       string `json:"cli,omitempty"`
 	Model     string `json:"model,omitempty"`
+	Effort    string `json:"effort,omitempty"`
 	ScopeRoot string `json:"scope_root,omitempty"`
 }
 

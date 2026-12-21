@@ -437,7 +437,7 @@ func (tc *TunnelClient) verifyTmuxPaneAllowed(ctx context.Context, paneID string
 	return &protocol.RPCError{Code: protocol.ErrNotFound, Message: "tmux pane not found"}
 }
 
-func (tc *TunnelClient) validateSessionConfigPatch(agent string, permissionMode, model, agentMode *string) *protocol.RPCError {
+func (tc *TunnelClient) validateSessionConfigPatch(agent string, permissionMode, model, effort, agentMode *string) *protocol.RPCError {
 	if tc.guard == nil {
 		return &protocol.RPCError{Code: protocol.ErrInternal, Message: "control guard not configured"}
 	}
@@ -446,6 +446,11 @@ func (tc *TunnelClient) validateSessionConfigPatch(agent string, permissionMode,
 	}
 	if model != nil {
 		if rpcErr := tc.guard.ValidateModel(agent, *model); rpcErr != nil {
+			return rpcErr
+		}
+	}
+	if effort != nil {
+		if rpcErr := tc.guard.ValidateEffort(*effort); rpcErr != nil {
 			return rpcErr
 		}
 	}
@@ -505,7 +510,7 @@ func (tc *TunnelClient) dispatchSessionWrite(ctx context.Context, env protocol.S
 		if rpcErr := tc.guard.ValidateCLIAndPath(p.Agent, p.ProjectPath); rpcErr != nil {
 			return nil, rpcErr, true
 		}
-		if rpcErr := tc.validateSessionConfigPatch(p.Agent, p.PermissionMode, p.Model, p.AgentMode); rpcErr != nil {
+		if rpcErr := tc.validateSessionConfigPatch(p.Agent, p.PermissionMode, p.Model, p.Effort, p.AgentMode); rpcErr != nil {
 			return nil, rpcErr, true
 		}
 		sp := tc.sessionProvider()
@@ -695,7 +700,7 @@ func (tc *TunnelClient) dispatchSessionWrite(ctx context.Context, env protocol.S
 		if rpcErr := tc.guard.ValidateCLIAndPath(p.Agent, p.ProjectPath); rpcErr != nil {
 			return nil, rpcErr, true
 		}
-		if rpcErr := tc.validateSessionConfigPatch(p.Agent, p.PermissionMode, p.Model, p.AgentMode); rpcErr != nil {
+		if rpcErr := tc.validateSessionConfigPatch(p.Agent, p.PermissionMode, p.Model, p.Effort, p.AgentMode); rpcErr != nil {
 			return nil, rpcErr, true
 		}
 		sp := tc.sessionProvider()
@@ -745,7 +750,7 @@ func (tc *TunnelClient) dispatchSessionWrite(ctx context.Context, env protocol.S
 		if rpcErr := tc.guard.ValidateCLIAndPath(p.Agent, p.ProjectPath); rpcErr != nil {
 			return nil, rpcErr, true
 		}
-		if rpcErr := tc.validateSessionConfigPatch(p.Agent, p.PermissionMode, p.Model, p.AgentMode); rpcErr != nil {
+		if rpcErr := tc.validateSessionConfigPatch(p.Agent, p.PermissionMode, p.Model, p.Effort, p.AgentMode); rpcErr != nil {
 			return nil, rpcErr, true
 		}
 		sp := tc.sessionProvider()

@@ -1405,3 +1405,64 @@ func TestCoworkerRPC_WorkroomHomeAllowedRootGitDiffAndIngress(t *testing.T) {
 		})
 	}
 }
+
+func TestCoworkerRPCEffortAndRuntimeGuards(t *testing.T) {
+	tc, _, ownerPriv, _, _ := newCoworkerTestTunnel(t, config.ModeControl)
+	stub := &stubCoworkerService{}
+	tc.SetCoworker(stub)
+	ctx := context.Background()
+
+	// 1. create_coworker rejects invalid effort and accepts non-4-level valid effort.
+	badCreate := signCoworkerRPC(t, ownerPriv, "m1", protocol.ActionCreateCoworker, 1, protocol.CreateCoworkerRequest{
+		ID:      "eff-bad",
+		Name:    "Bad",
+		Runtime: protocol.CoworkerRuntimeSpec{CLI: "codex", Effort: "high;id"},
+		SoulMD:  "# Bad",
+	})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionCreateCoworker, badCreate); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("create_coworker(invalid effort) = %+v, want ERR_BAD_REQUEST", rpcErr)
+	}
+	okCreate := signCoworkerRPC(t, ownerPriv, "m1", protocol.ActionCreateCoworker, 2, protocol.CreateCoworkerRequest{
+		ID:      "eff-ok",
+		Name:    "OK",
+		Runtime: protocol.CoworkerRuntimeSpec{CLI: "codex", Effort: "ultra"},
+		SoulMD:  "# OK",
+	})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionCreateCoworker, okCreate); rpcErr != nil {
+		t.Fatalf("create_coworker(ultra effort) unexpected error: %+v", rpcErr)
+	}
+
+	// 2. update_coworker rejects invalid effort AND rejects Runtime!=nil when resolved CLI is empty.
+	badUpdateEffort := signCoworkerRPC(t, ownerPriv, "m1", protocol.ActionUpdateCoworker, 3, protocol.UpdateCoworkerRequest{
+		ID:      "dev",
+		Runtime: &protocol.CoworkerRuntimeSpec{CLI: "codex", Effort: "bad\neffort"},
+	})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionUpdateCoworker, badUpdateEffort); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("update_coworker(invalid effort) = %+v, want ERR_BAD_REQUEST", rpcErr)
+	}
+	badUpdateEmptyCLI := signCoworkerRPC(t, ownerPriv, "m1", protocol.ActionUpdateCoworker, 4, protocol.UpdateCoworkerRequest{
+		ID:      "dev",
+		Runtime: &protocol.CoworkerRuntimeSpec{CLI: "  ", Model: "some-model"},
+	})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionUpdateCoworker, badUpdateEmptyCLI); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("update_coworker(empty resolved cli) = %+v, want ERR_BAD_REQUEST", rpcErr)
+	}
+
+	// 3. ai_draft_coworker rejects invalid effort and accepts valid non-4-level effort ("minimal").
+	badDraftEffort := signCoworkerRPC(t, ownerPriv, "m1", protocol.ActionAIDraftCoworker, 5, protocol.AIDraftCoworkerRequest{
+		Prompt: "Draft a reviewer",
+		CLI:    "codex",
+		Effort: "high$(id)",
+	})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionAIDraftCoworker, badDraftEffort); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("ai_draft_coworker(invalid effort) = %+v, want ERR_BAD_REQUEST", rpcErr)
+	}
+	okDraftEffort := signCoworkerRPC(t, ownerPriv, "m1", protocol.ActionAIDraftCoworker, 6, protocol.AIDraftCoworkerRequest{
+		Prompt: "Draft a reviewer",
+		CLI:    "codex",
+		Effort: "minimal",
+	})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionAIDraftCoworker, okDraftEffort); rpcErr != nil {
+		t.Fatalf("ai_draft_coworker(minimal effort) unexpected error: %+v", rpcErr)
+	}
+}

@@ -214,25 +214,31 @@ export function TeamRosterPanel({
                     : "border-accent-line/70 bg-accent-subtle/20"
                 }`}
               >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
+                <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
+                  <div className="flex items-center gap-2 min-w-0 shrink-0">
                     {isFailed ? (
                       <AlertTriangle className="h-4 w-4 text-danger shrink-0" />
                     ) : (
                       <Loader2 className="h-4 w-4 text-accent-text animate-spin shrink-0" />
                     )}
                     <span
-                      className={`text-xs font-semibold truncate ${
+                      className={`text-xs font-semibold whitespace-nowrap ${
                         isFailed ? "text-danger" : "text-accent-text"
                       }`}
                     >
                       {isFailed ? t("roster.generationFailed") : t("roster.generatingCoworker")}
                     </span>
                   </div>
-                  <span className="inline-flex items-center gap-1 rounded-md border border-line-subtle bg-elevated px-1.5 py-0.5 text-[10px] font-mono text-fg-secondary shrink-0">
-                    <Cpu className="h-2.5 w-2.5 text-fg-faint" />
-                    {job.cli}
-                    {job.model ? `/${job.model}` : ""}
+                  <span
+                    title={`${job.cli}${job.model ? `/${job.model}` : ""}${job.effort ? ` · ${job.effort}` : ""}`}
+                    className="inline-flex items-center gap-1 rounded-md border border-line-subtle bg-elevated px-1.5 py-0.5 text-[10px] font-mono text-fg-secondary min-w-0 max-w-full"
+                  >
+                    <Cpu className="h-2.5 w-2.5 text-fg-faint shrink-0" />
+                    <span className="truncate">
+                      {job.cli}
+                      {job.model ? `/${job.model}` : ""}
+                      {job.effort ? ` · ${job.effort}` : ""}
+                    </span>
                   </span>
                 </div>
 

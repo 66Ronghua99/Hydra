@@ -30,10 +30,13 @@ import {
 } from "@hydra/protocol";
 import { MarkdownContent } from "../MarkdownContent.js";
 import { CoworkerMemoryPanels } from "./CoworkerMemoryPanels.js";
+import { CoworkerRuntimeFields } from "./CoworkerRuntimeFields.js";
 import {
-  COWORKER_CLI_OPTIONS,
-  COWORKER_EFFORT_OPTIONS,
-  COWORKER_PERMISSION_OPTIONS,
+  reconcileEffortOnModelChange,
+  resolveInitialRuntimeFromCatalog,
+  useCoworkerCliCatalog,
+} from "./useCoworkerCliCatalog.js";
+import {
   coworkerPermissionBadgeClass,
   dispatchSignedCoworkerAction,
   formatCoworkerScopeLabel,
@@ -187,9 +190,76 @@ export function CoworkerProfileDrawer({
   const initialDetailRef = useRef(initialDetail);
   initialDetailRef.current = initialDetail;
   const lastReloadSeqRef = useRef(0);
+  const autoInitOnCliSwitchRef = useRef(false);
 
   const coworkerId = coworker.id;
   const coworkerScopeRoot = coworker.scope_root;
+
+  const catalogState = useCoworkerCliCatalog(
+    client,
+    machineId,
+    fields.cli,
+    detailLoaded
+  );
+
+  useEffect(() => {
+    if (
+      catalogState.loading ||
+      catalogState.fetchedForCli !== fields.cli ||
+      !autoInitOnCliSwitchRef.current
+    ) {
+      return;
+    }
+    if (!catalogState.catalog) {
+      autoInitOnCliSwitchRef.current = false;
+      return;
+    }
+    const cat = catalogState.catalog;
+    const init = resolveInitialRuntimeFromCatalog(cat);
+    setFields((prev) => ({
+      ...prev,
+      model: init.model,
+      effort: init.effort,
+      cliPermission:
+        cat.allow_full_access === false && prev.cliPermission === "full-access"
+          ? "default"
+          : prev.cliPermission,
+    }));
+    autoInitOnCliSwitchRef.current = false;
+  }, [
+    catalogState.catalog,
+    catalogState.loading,
+    catalogState.fetchedForCli,
+    fields.cli,
+  ]);
+
+  const handleCliChange = (nextCli: string) => {
+    autoInitOnCliSwitchRef.current = true;
+    setFields((prev) => ({
+      ...prev,
+      cli: nextCli,
+      model: "",
+      effort: "",
+    }));
+  };
+
+  const handleModelChange = (nextModel: string) => {
+    autoInitOnCliSwitchRef.current = false;
+    setFields((prev) => ({
+      ...prev,
+      model: nextModel,
+      effort: reconcileEffortOnModelChange(
+        catalogState.catalog,
+        nextModel,
+        prev.effort
+      ),
+    }));
+  };
+
+  const handleEffortChange = (nextEffort: string) => {
+    autoInitOnCliSwitchRef.current = false;
+    setFields((prev) => ({ ...prev, effort: nextEffort }));
+  };
 
   useEffect(() => {
     let alive = true;
@@ -208,6 +278,7 @@ export function CoworkerProfileDrawer({
     setFields(
       initFieldsFromSummary(matchingDetail?.summary ?? targetSummary, matchingDetail)
     );
+    autoInitOnCliSwitchRef.current = false;
     setLoadedSoulMd(matchingDetail?.soul_md ?? "");
     setDetailLoaded(Boolean(matchingDetail));
     setConfirmDelete(false);
@@ -534,124 +605,96 @@ export function CoworkerProfileDrawer({
             </div>
           ) : (
             <>
-              {/* Metadata Form */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <label className="flex flex-col gap-1">
-                  <span className="text-[11px] font-medium text-fg-secondary">
-                    {t("profile.fieldName")}
-                  </span>
-                  <input
-                    type="text"
-                    value={fields.name}
-                    onChange={(e) =>
-                      setFields((prev) => ({ ...prev, name: e.target.value }))
-                    }
-                    className="rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg focus:outline-none focus:border-accent-line"
-                  />
-                </label>
+              {/* Section 1: Identity */}
+              <section className="shrink-0 rounded-xl border border-line bg-canvas p-3.5 flex flex-col gap-3">
+                <h3 className="text-xs font-semibold text-fg">
+                  {t("runtime.sectionIdentity")}
+                </h3>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <label className="flex flex-col gap-1">
+                    <span className="text-[11px] font-medium text-fg-secondary">
+                      {t("profile.fieldName")}
+                    </span>
+                    <input
+                      type="text"
+                      value={fields.name}
+                      onChange={(e) =>
+                        setFields((prev) => ({ ...prev, name: e.target.value }))
+                      }
+                      className="rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg focus:outline-none focus:border-accent-line"
+                    />
+                  </label>
+
+                  <label className="flex flex-col gap-1">
+                    <span className="text-[11px] font-medium text-fg-secondary">
+                      {t("profile.fieldTitle")}
+                    </span>
+                    <input
+                      type="text"
+                      value={fields.title}
+                      onChange={(e) =>
+                        setFields((prev) => ({ ...prev, title: e.target.value }))
+                      }
+                      className="rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg focus:outline-none focus:border-accent-line"
+                    />
+                  </label>
+
+                  <label className="flex flex-col gap-1 sm:col-span-2">
+                    <span className="text-[11px] font-medium text-fg-secondary">
+                      {t("profile.fieldDesc")}
+                    </span>
+                    <input
+                      type="text"
+                      value={fields.description}
+                      onChange={(e) =>
+                        setFields((prev) => ({ ...prev, description: e.target.value }))
+                      }
+                      placeholder={t("profile.fieldDescPlaceholder")}
+                      className="rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line"
+                    />
+                  </label>
+                </div>
+              </section>
+
+              {/* Section 2: Runtime Configuration */}
+              <section
+                data-testid="profile-runtime-section"
+                className="shrink-0 rounded-xl border border-line bg-canvas p-3.5 flex flex-col gap-3"
+              >
+                <h3 className="text-xs font-semibold text-fg">
+                  {t("runtime.sectionTitle")}
+                </h3>
+
+                <CoworkerRuntimeFields
+                  cli={fields.cli}
+                  model={fields.model}
+                  effort={fields.effort}
+                  cliPermission={fields.cliPermission}
+                  showPermission={true}
+                  mode="edit"
+                  layout="two-col"
+                  catalog={catalogState.catalog}
+                  catalogLoading={catalogState.loading}
+                  catalogError={catalogState.error}
+                  catalogReadyForCli={catalogState.fetchedForCli === fields.cli}
+                  disabled={saving}
+                  onCliChange={handleCliChange}
+                  onModelChange={handleModelChange}
+                  onEffortChange={handleEffortChange}
+                  onPermissionChange={(nextPerm) =>
+                    setFields((prev) => ({ ...prev, cliPermission: nextPerm }))
+                  }
+                />
+              </section>
+
+              {/* Section 3: Skills & Instructions */}
+              <section className="shrink-0 rounded-xl border border-line bg-canvas p-3.5 flex flex-col gap-3">
+                <h3 className="text-xs font-semibold text-fg">
+                  {t("runtime.sectionSkillsAndSoul")}
+                </h3>
 
                 <label className="flex flex-col gap-1">
-                  <span className="text-[11px] font-medium text-fg-secondary">
-                    {t("profile.fieldTitle")}
-                  </span>
-                  <input
-                    type="text"
-                    value={fields.title}
-                    onChange={(e) =>
-                      setFields((prev) => ({ ...prev, title: e.target.value }))
-                    }
-                    className="rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg focus:outline-none focus:border-accent-line"
-                  />
-                </label>
-
-                <label className="flex flex-col gap-1 sm:col-span-2">
-                  <span className="text-[11px] font-medium text-fg-secondary">
-                    {t("profile.fieldDesc")}
-                  </span>
-                  <input
-                    type="text"
-                    value={fields.description}
-                    onChange={(e) =>
-                      setFields((prev) => ({ ...prev, description: e.target.value }))
-                    }
-                    placeholder={t("profile.fieldDescPlaceholder")}
-                    className="rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line"
-                  />
-                </label>
-
-                <label className="flex flex-col gap-1">
-                  <span className="text-[11px] font-medium text-fg-secondary">
-                    {t("profile.fieldCli")}
-                  </span>
-                  <select
-                    value={fields.cli}
-                    onChange={(e) =>
-                      setFields((prev) => ({ ...prev, cli: e.target.value }))
-                    }
-                    className="rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg focus:outline-none focus:border-accent-line"
-                  >
-                    {COWORKER_CLI_OPTIONS.map((cli) => (
-                      <option key={cli} value={cli}>
-                        {cli}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                <label className="flex flex-col gap-1">
-                  <span className="text-[11px] font-medium text-fg-secondary">
-                    {t("profile.fieldModel")}
-                  </span>
-                  <input
-                    type="text"
-                    value={fields.model}
-                    onChange={(e) =>
-                      setFields((prev) => ({ ...prev, model: e.target.value }))
-                    }
-                    placeholder="e.g. gemini-4-neon"
-                    className="rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line"
-                  />
-                </label>
-
-                <label className="flex flex-col gap-1">
-                  <span className="text-[11px] font-medium text-fg-secondary">
-                    {t("profile.fieldEffort")}
-                  </span>
-                  <select
-                    value={fields.effort}
-                    onChange={(e) =>
-                      setFields((prev) => ({ ...prev, effort: e.target.value }))
-                    }
-                    className="rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg focus:outline-none focus:border-accent-line"
-                  >
-                    {COWORKER_EFFORT_OPTIONS.map((eff) => (
-                      <option key={eff || "default"} value={eff}>
-                        {eff || t("common.default")}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                <label className="flex flex-col gap-1">
-                  <span className="text-[11px] font-medium text-fg-secondary">
-                    {t("profile.fieldPermission")}
-                  </span>
-                  <select
-                    value={fields.cliPermission}
-                    onChange={(e) =>
-                      setFields((prev) => ({ ...prev, cliPermission: e.target.value }))
-                    }
-                    className="rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg focus:outline-none focus:border-accent-line"
-                  >
-                    {COWORKER_PERMISSION_OPTIONS.map((perm) => (
-                      <option key={perm} value={perm}>
-                        {perm}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                <label className="flex flex-col gap-1 sm:col-span-2">
                   <span className="text-[11px] font-medium text-fg-secondary">
                     {t("profile.fieldSkills")}
                   </span>
@@ -677,7 +720,6 @@ export function CoworkerProfileDrawer({
                     </div>
                   )}
                 </label>
-              </div>
 
               {/* Online Markdown Editors: SOUL.md & MEMORY.md */}
               <div
@@ -801,6 +843,7 @@ export function CoworkerProfileDrawer({
                   onRequestUnlock={onRequestUnlock}
                 />
               )}
+              </section>
             </>
           )}
         </div>

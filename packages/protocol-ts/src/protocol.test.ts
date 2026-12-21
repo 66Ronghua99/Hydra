@@ -2805,6 +2805,26 @@ describe("Pending prompt queue contracts", () => {
       `{"action":"ai_draft_coworker","issued_at":1796220204,"machine_id":"m-01","nonce":"nonce-draft-1","payload":{"cli":"agy","model":"gemini-4-neon","prompt":"Recruit a sharp legal contract reviewer"},"req_id":"req-draft-1"}`
     );
 
+    const aiDraftWithEffortPayload: AIDraftCoworkerRequest = {
+      prompt: "Recruit a systems reliability engineer",
+      cli: "codex",
+      model: "gpt-5.4",
+      effort: "max",
+    };
+    const aiDraftWithEffortCanon = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-draft-2",
+        machine_id: "m-01",
+        action: ActionAIDraftCoworker,
+        issued_at: 1796220204,
+        nonce: "nonce-draft-2",
+        payload: aiDraftWithEffortPayload,
+      })
+    );
+    expect(aiDraftWithEffortCanon).toBe(
+      `{"action":"ai_draft_coworker","issued_at":1796220204,"machine_id":"m-01","nonce":"nonce-draft-2","payload":{"cli":"codex","effort":"max","model":"gpt-5.4","prompt":"Recruit a systems reliability engineer"},"req_id":"req-draft-2"}`
+    );
+
     const refreshMemberPayload: RefreshWorkroomMemberRequest = {
       room_id: "rm-1a2b3c4d",
       coworker_id: "video-editor",

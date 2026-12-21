@@ -309,6 +309,7 @@ export interface CoworkerDraftJob {
   prompt: string;
   cli: string;
   model?: string;
+  effort?: string;
   scope_root?: string;
   started_at: number;
   updated_at: number;
@@ -320,6 +321,7 @@ export interface AIDraftCoworkerRequest {
   prompt: string;
   cli?: string;
   model?: string;
+  effort?: string;
   scope_root?: string;
 }
 

@@ -131,8 +131,6 @@ export const COWORKER_PERMISSION_OPTIONS = [
   "full-access",
 ] as const;
 
-export const COWORKER_EFFORT_OPTIONS = ["", "low", "medium", "high"] as const;
-
 export const SINGLE_CWD_CLIS = new Set<string>(["kimi-code", "omp"]);
 
 export interface CoworkerColorToken {
@@ -459,7 +457,7 @@ export const DEFAULT_STARTER_TEMPLATES: ReadonlyArray<CoworkerTemplate> = [
     color: "info",
     description:
       "Designs clean modular changes, writes tests first, and coordinates code reviews across repositories.",
-    runtime: { cli: "agy", model: "gemini-4-neon", effort: "high" },
+    runtime: { cli: "agy", effort: "high" },
     permissions: { cli_permission: "workspace-write" },
     skills: ["architecture", "testing", "refactoring"],
     soul_md: `# Staff Engineer

@@ -852,3 +852,188 @@ func TestManagerPendingInteractionsPreservesOrderAndClearsOnResolve(t *testing.T
 		t.Fatalf("expected empty pending interactions after CancelTurn, got %+v", got3)
 	}
 }
+
+func TestRuntimeManagerEffortValidationAndCatalogDefaultModelFiltering(t *testing.T) {
+	drv := newFakeDriver("agy")
+	drv.catalog = &protocol.CLICatalog{
+		AgentType:       "agy",
+		NativeSupported: true,
+		DefaultModel:    "model-b", // disallowed by AllowedModels below!
+		DefaultEffort:   "medium",
+		Models: []protocol.ModelOption{
+			{ID: "model-a", Name: "Model A", SupportedEfforts: []string{"none", "minimal", "max"}, DefaultEffort: "minimal"},
+			{ID: "model-b", Name: "Model B", SupportedEfforts: []string{"low", "high"}, DefaultEffort: "high"},
+		},
+		Efforts: []string{"low", "medium", "high"},
+	}
+
+	cfg := &config.Config{
+		MachineID: "m-cat-def",
+		CLIPolicies: map[string]config.CLIPolicy{
+			"agy": {
+				DefaultPermission: "default",
+				AllowFullAccess:   false,
+				AllowedModels:     []string{"model-a"},
+			},
+		},
+	}
+	mgr := NewManager(cfg, nil, []Driver{drv}, ManagerCallbacks{})
+	defer mgr.Shutdown(context.Background())
+
+	ctx := context.Background()
+
+	// 1. ListCatalog must clear DefaultModel & DefaultEffort and recompute Efforts union when AllowedModels filters out DefaultModel.
+	drv.catalog.Models = append(drv.catalog.Models, protocol.ModelOption{
+		ID:               "model-c",
+		Name:             "Model C",
+		SupportedEfforts: []string{"minimal", "ultra"},
+		DefaultEffort:    "ultra",
+	})
+	cfg.CLIPolicies["agy"] = config.CLIPolicy{
+		DefaultPermission: "default",
+		AllowFullAccess:   false,
+		AllowedModels:     []string{"model-a", "model-c"},
+	}
+	cat, rpcErr := mgr.ListCatalog(ctx, "agy", "")
+	if rpcErr != nil {
+		t.Fatalf("ListCatalog: %v", rpcErr)
+	}
+	if len(cat.Models) != 2 || cat.Models[0].ID != "model-a" || cat.Models[1].ID != "model-c" {
+		t.Fatalf("expected model-a and model-c, got %+v", cat.Models)
+	}
+	if cat.DefaultModel != "" {
+		t.Fatalf("expected disallowed DefaultModel to be cleared, got %q", cat.DefaultModel)
+	}
+	if cat.DefaultEffort != "" {
+		t.Fatalf("expected DefaultEffort cleared when per-model DefaultModel filtered out, got %q", cat.DefaultEffort)
+	}
+	wantUnion := []string{"none", "minimal", "max", "ultra"}
+	if strings.Join(cat.Efforts, ",") != strings.Join(wantUnion, ",") {
+		t.Fatalf("expected deduplicated order-preserving Efforts union %v, got %v", wantUnion, cat.Efforts)
+	}
+
+	// 1b. When AllowedModels filters out ALL models, DefaultModel, DefaultEffort, and Efforts must all be cleared.
+	drvEmpty := newFakeDriver("omp")
+	drvEmpty.catalog = &protocol.CLICatalog{
+		AgentType:       "omp",
+		NativeSupported: true,
+		DefaultModel:    "model-x",
+		DefaultEffort:   "high",
+		Models: []protocol.ModelOption{
+			{ID: "model-x", Name: "Model X", SupportedEfforts: []string{"low", "high"}, DefaultEffort: "high"},
+		},
+		Efforts: []string{"low", "high"},
+	}
+	mgrEmpty := NewManager(&config.Config{
+		MachineID: "m-cat-empty",
+		CLIPolicies: map[string]config.CLIPolicy{
+			"omp": {AllowedModels: []string{"nonexistent-model"}},
+		},
+	}, nil, []Driver{drvEmpty}, ManagerCallbacks{})
+	defer mgrEmpty.Shutdown(context.Background())
+
+	catEmpty, rpcErr := mgrEmpty.ListCatalog(ctx, "omp", "")
+	if rpcErr != nil {
+		t.Fatalf("ListCatalog(omp): %v", rpcErr)
+	}
+	if len(catEmpty.Models) != 0 || catEmpty.DefaultModel != "" || catEmpty.DefaultEffort != "" || len(catEmpty.Efforts) != 0 {
+		t.Fatalf("expected empty Models/DefaultModel/DefaultEffort/Efforts when all models filtered out, got %+v", catEmpty)
+	}
+
+	// 1c. When remaining models have no per-model SupportedEfforts (e.g. agy), keep catalog Efforts and only clear DefaultEffort if absent from Efforts.
+	drvCLIWide := newFakeDriver("kimi-code")
+	drvCLIWide.catalog = &protocol.CLICatalog{
+		AgentType:       "kimi-code",
+		NativeSupported: true,
+		DefaultModel:    "disallowed-default",
+		DefaultEffort:   "medium",
+		Models: []protocol.ModelOption{
+			{ID: "allowed-kimi", Name: "Allowed Kimi"},
+			{ID: "disallowed-default", Name: "Disallowed Default"},
+		},
+		Efforts: []string{"low", "medium", "high"},
+	}
+	mgrCLIWide := NewManager(&config.Config{
+		MachineID: "m-cat-wide",
+		CLIPolicies: map[string]config.CLIPolicy{
+			"kimi-code": {AllowedModels: []string{"allowed-kimi"}},
+		},
+	}, nil, []Driver{drvCLIWide}, ManagerCallbacks{})
+	defer mgrCLIWide.Shutdown(context.Background())
+
+	catWide, rpcErr := mgrCLIWide.ListCatalog(ctx, "kimi-code", "")
+	if rpcErr != nil {
+		t.Fatalf("ListCatalog(kimi-code): %v", rpcErr)
+	}
+	if catWide.DefaultModel != "" || catWide.DefaultEffort != "medium" || strings.Join(catWide.Efforts, ",") != "low,medium,high" {
+		t.Fatalf("expected CLI-wide Efforts and valid DefaultEffort preserved, got %+v", catWide)
+	}
+
+	drvCLIWideStale := newFakeDriver("kimi-code")
+	drvCLIWideStale.catalog = &protocol.CLICatalog{
+		AgentType:       "kimi-code",
+		NativeSupported: true,
+		DefaultModel:    "disallowed-default",
+		DefaultEffort:   "ultra", // not in Efforts
+		Models: []protocol.ModelOption{
+			{ID: "allowed-kimi", Name: "Allowed Kimi"},
+		},
+		Efforts: []string{"low", "medium"},
+	}
+	mgrCLIWideStale := NewManager(&config.Config{
+		MachineID: "m-cat-wide-stale",
+		CLIPolicies: map[string]config.CLIPolicy{
+			"kimi-code": {AllowedModels: []string{"allowed-kimi"}},
+		},
+	}, nil, []Driver{drvCLIWideStale}, ManagerCallbacks{})
+	defer mgrCLIWideStale.Shutdown(context.Background())
+
+	catWideStale, rpcErr := mgrCLIWideStale.ListCatalog(ctx, "kimi-code", "")
+	if rpcErr != nil {
+		t.Fatalf("ListCatalog(kimi-code stale): %v", rpcErr)
+	}
+	if catWideStale.DefaultEffort != "" || strings.Join(catWideStale.Efforts, ",") != "low,medium" {
+		t.Fatalf("expected stale DefaultEffort cleared while keeping CLI-wide Efforts, got %+v", catWideStale)
+	}
+
+	// 2. When DefaultModel IS in AllowedModels, ListCatalog keeps it intact.
+	drvAllowed := newFakeDriver("codex")
+	drvAllowed.catalog = &protocol.CLICatalog{
+		AgentType:       "codex",
+		NativeSupported: true,
+		DefaultModel:    "model-a",
+		Models: []protocol.ModelOption{
+			{ID: "model-a", Name: "Model A"},
+			{ID: "model-b", Name: "Model B"},
+		},
+	}
+	mgr2 := NewManager(&config.Config{
+		MachineID: "m-cat-ok",
+		CLIPolicies: map[string]config.CLIPolicy{
+			"codex": {AllowedModels: []string{"model-a"}},
+		},
+	}, nil, []Driver{drvAllowed}, ManagerCallbacks{})
+	defer mgr2.Shutdown(context.Background())
+
+	cat2, rpcErr := mgr2.ListCatalog(ctx, "codex", "")
+	if rpcErr != nil {
+		t.Fatalf("ListCatalog(codex): %v", rpcErr)
+	}
+	if cat2.DefaultModel != "model-a" {
+		t.Fatalf("expected allowed DefaultModel=model-a to be preserved, got %q", cat2.DefaultModel)
+	}
+
+	// 3. validatePatch rejects invalid effort and accepts non-4-level effort values.
+	for _, bad := range []string{"high\n", "high;id", " high", "../bad", strings.Repeat("x", 65)} {
+		b := bad
+		if rpcErr := mgr.validatePatch("agy", ConfigPatch{Effort: &b}); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+			t.Fatalf("validatePatch(effort=%q) = %+v, want ERR_BAD_REQUEST", bad, rpcErr)
+		}
+	}
+	for _, good := range []string{"", "none", "minimal", "max", "ultra", "auto"} {
+		g := good
+		if rpcErr := mgr.validatePatch("agy", ConfigPatch{Effort: &g}); rpcErr != nil {
+			t.Fatalf("validatePatch(effort=%q) unexpected error: %+v", good, rpcErr)
+		}
+	}
+}

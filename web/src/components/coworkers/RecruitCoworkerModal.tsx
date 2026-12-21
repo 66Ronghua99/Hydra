@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Cpu,
@@ -23,9 +23,6 @@ import {
   type VaultKeyManager,
 } from "@hydra/protocol";
 import {
-  COWORKER_CLI_OPTIONS,
-  COWORKER_EFFORT_OPTIONS,
-  COWORKER_PERMISSION_OPTIONS,
   DEFAULT_STARTER_TEMPLATES,
   coworkerPermissionBadgeClass,
   dispatchSignedCoworkerAction,
@@ -35,6 +32,12 @@ import {
   parseSkillsInput,
   slugifyCoworkerId,
 } from "./coworkerUtils.js";
+import { CoworkerRuntimeFields } from "./CoworkerRuntimeFields.js";
+import {
+  reconcileEffortOnModelChange,
+  resolveInitialRuntimeFromCatalog,
+  useCoworkerCliCatalog,
+} from "./useCoworkerCliCatalog.js";
 import { useTranslation } from "../../i18n/index.js";
 
 export type RecruitTab = "ai_draft" | "templates" | "custom";
@@ -67,7 +70,7 @@ export function createBlankRecruitForm(defaultScopeRoot = ""): RecruitFormState 
     description: "",
     cli: "agy",
     model: "",
-    effort: "medium",
+    effort: "",
     cliPermission: "default",
     skillsText: "",
     soulMd: "# Mission\n\nDescribe this coworker's expertise, principles, and boundaries.\n",
@@ -189,6 +192,7 @@ export function RecruitCoworkerModal({
   const [prompt, setPrompt] = useState("");
   const [draftCli, setDraftCli] = useState("agy");
   const [draftModel, setDraftModel] = useState("");
+  const [draftEffort, setDraftEffort] = useState("");
   const [drafting, setDrafting] = useState(false);
   const [selectedCategory, setSelectedCategory] = useState("All");
   const [form, setForm] = useState<RecruitFormState>(() =>
@@ -197,6 +201,129 @@ export function RecruitCoworkerModal({
   const [idTouched, setIdTouched] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
+
+  const draftShouldAutoInitRef = useRef(true);
+  const customShouldAutoInitRef = useRef(true);
+  const customFromTemplateRef = useRef(false);
+
+  const draftCatalogState = useCoworkerCliCatalog(
+    client,
+    machineId,
+    draftCli,
+    tab === "ai_draft"
+  );
+  const customCatalogState = useCoworkerCliCatalog(
+    client,
+    machineId,
+    form.cli,
+    tab === "custom"
+  );
+
+  useEffect(() => {
+    if (
+      draftCatalogState.loading ||
+      !draftCatalogState.catalog ||
+      draftCatalogState.fetchedForCli !== draftCli
+    ) {
+      return;
+    }
+    if (!draftShouldAutoInitRef.current) return;
+    const init = resolveInitialRuntimeFromCatalog(draftCatalogState.catalog);
+    setDraftModel(init.model);
+    setDraftEffort(init.effort);
+    draftShouldAutoInitRef.current = false;
+  }, [
+    draftCatalogState.catalog,
+    draftCatalogState.loading,
+    draftCatalogState.fetchedForCli,
+    draftCli,
+  ]);
+
+  useEffect(() => {
+    if (
+      customCatalogState.loading ||
+      !customCatalogState.catalog ||
+      customCatalogState.fetchedForCli !== form.cli
+    ) {
+      return;
+    }
+    const cat = customCatalogState.catalog;
+    if (customShouldAutoInitRef.current) {
+      const init = resolveInitialRuntimeFromCatalog(cat);
+      setForm((prev) => ({
+        ...prev,
+        model: init.model,
+        effort: init.effort,
+        cliPermission:
+          cat.allow_full_access === false && prev.cliPermission === "full-access"
+            ? "default"
+            : prev.cliPermission,
+      }));
+      customShouldAutoInitRef.current = false;
+      return;
+    }
+    if (!customFromTemplateRef.current && cat.allow_full_access === false) {
+      setForm((prev) =>
+        prev.cliPermission === "full-access"
+          ? { ...prev, cliPermission: "default" }
+          : prev
+      );
+    }
+  }, [
+    customCatalogState.catalog,
+    customCatalogState.loading,
+    customCatalogState.fetchedForCli,
+    form.cli,
+  ]);
+
+  const handleDraftCliChange = (nextCli: string) => {
+    draftShouldAutoInitRef.current = true;
+    setDraftCli(nextCli);
+    setDraftModel("");
+    setDraftEffort("");
+  };
+
+  const handleDraftModelChange = (nextModel: string) => {
+    draftShouldAutoInitRef.current = false;
+    setDraftModel(nextModel);
+    setDraftEffort((prev) =>
+      reconcileEffortOnModelChange(draftCatalogState.catalog, nextModel, prev)
+    );
+  };
+
+  const handleDraftEffortChange = (nextEffort: string) => {
+    draftShouldAutoInitRef.current = false;
+    setDraftEffort(nextEffort);
+  };
+
+  const handleCustomCliChange = (nextCli: string) => {
+    customShouldAutoInitRef.current = true;
+    customFromTemplateRef.current = false;
+    setForm((prev) => ({
+      ...prev,
+      cli: nextCli,
+      model: "",
+      effort: "",
+    }));
+  };
+
+  const handleCustomModelChange = (nextModel: string) => {
+    customShouldAutoInitRef.current = false;
+    setForm((prev) => ({
+      ...prev,
+      model: nextModel,
+      effort: reconcileEffortOnModelChange(
+        customCatalogState.catalog,
+        nextModel,
+        prev.effort
+      ),
+    }));
+  };
+
+  const handleCustomEffortChange = (nextEffort: string) => {
+    customShouldAutoInitRef.current = false;
+    setForm((prev) => ({ ...prev, effort: nextEffort }));
+  };
 
   const allTemplates = useMemo(() => mergeStarterTemplates(templates), [templates]);
   const categories = useMemo(() => {
@@ -228,6 +355,7 @@ export function RecruitCoworkerModal({
         prompt: prompt.trim(),
         cli: draftCli || undefined,
         model: draftModel.trim() || undefined,
+        effort: draftEffort.trim() || undefined,
         scope_root: defaultScopeRoot || undefined,
       },
       onRequestUnlock,
@@ -243,6 +371,8 @@ export function RecruitCoworkerModal({
   };
 
   const handleSelectTemplate = (tpl: CoworkerTemplate) => {
+    customShouldAutoInitRef.current = false;
+    customFromTemplateRef.current = true;
     setForm(templateToFormState(tpl, defaultScopeRoot));
     setIdTouched(false);
     setError("");
@@ -356,60 +486,64 @@ export function RecruitCoworkerModal({
 
           {/* Tab 1: AI Draft */}
           {tab === "ai_draft" && (
-            <div className="rounded-xl border border-line bg-canvas p-3.5 flex flex-col gap-3">
-              <div className="flex items-start gap-2">
-                <Sparkles className="h-4 w-4 text-accent-text shrink-0 mt-0.5" />
-                <div>
-                  <h3 className="text-xs font-semibold text-fg">{t("recruit.aiHeading")}</h3>
-                  <p className="text-[11px] text-fg-muted mt-0.5">{t("recruit.aiDesc")}</p>
+            <div className="space-y-4">
+              {/* Block 1: Role Description */}
+              <div className="rounded-xl border border-line bg-canvas p-3.5 flex flex-col gap-3">
+                <div className="flex items-start gap-2">
+                  <Sparkles className="h-4 w-4 text-accent-text shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <h3 className="text-xs font-semibold text-fg">
+                      {t("recruit.aiHeading")}
+                    </h3>
+                    <p className="text-[11px] text-fg-muted mt-0.5">
+                      {t("recruit.aiDesc")}
+                    </p>
+                  </div>
                 </div>
+
+                <textarea
+                  aria-label={t("recruit.aiPromptAria")}
+                  value={prompt}
+                  onChange={(e) => setPrompt(e.target.value)}
+                  rows={4}
+                  placeholder={t("recruit.aiPromptPlaceholder")}
+                  className="w-full rounded-lg border border-line bg-input p-2.5 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line resize-y"
+                />
               </div>
 
-              <textarea
-                aria-label={t("recruit.aiPromptAria")}
-                value={prompt}
-                onChange={(e) => setPrompt(e.target.value)}
-                rows={3}
-                placeholder={t("recruit.aiPromptPlaceholder")}
-                className="w-full rounded-lg border border-line bg-input p-2.5 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line resize-y"
-              />
-
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-2">
-                  <select
-                    aria-label={t("recruit.draftCliAria")}
-                    value={draftCli}
-                    onChange={(e) => setDraftCli(e.target.value)}
-                    className="rounded-lg border border-line bg-input px-2 py-1 text-xs text-fg focus:outline-none focus:border-accent-line"
-                  >
-                    {COWORKER_CLI_OPTIONS.map((cli) => (
-                      <option key={cli} value={cli}>
-                        {cli}
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    type="text"
-                    value={draftModel}
-                    onChange={(e) => setDraftModel(e.target.value)}
-                    placeholder={t("recruit.optionalModelPlaceholder")}
-                    className="rounded-lg border border-line bg-input px-2.5 py-1 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line w-40"
-                  />
+              {/* Block 2: Runtime Configuration */}
+              <div
+                data-testid="ai-draft-runtime-section"
+                className="rounded-xl border border-line bg-canvas p-3.5 flex flex-col gap-2.5"
+              >
+                <div>
+                  <h3 className="text-xs font-semibold text-fg">
+                    {t("runtime.sectionTitle")}
+                  </h3>
+                  <p className="text-[11px] text-fg-muted mt-0.5">
+                    {t("runtime.aiDraftHint")}
+                  </p>
                 </div>
 
-                <button
-                  type="button"
+                <CoworkerRuntimeFields
+                  cli={draftCli}
+                  model={draftModel}
+                  effort={draftEffort}
+                  mode="create"
+                  layout="three-col"
+                  showPermission={false}
+                  catalog={draftCatalogState.catalog}
+                  catalogLoading={draftCatalogState.loading}
+                  catalogError={draftCatalogState.error}
+                  catalogReadyForCli={draftCatalogState.fetchedForCli === draftCli}
                   disabled={drafting}
-                  onClick={() => void handleGenerateDraft()}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover px-3 py-1.5 text-xs font-medium text-accent-fg disabled:opacity-50 transition"
-                >
-                  {drafting ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <Wand2 className="h-3.5 w-3.5" />
-                  )}
-                  <span>{drafting ? t("recruit.starting") : t("recruit.generateInBg")}</span>
-                </button>
+                  cliAriaLabel={t("recruit.draftCliAria")}
+                  modelAriaLabel={t("recruit.draftModelAria")}
+                  effortAriaLabel={t("recruit.draftEffortAria")}
+                  onCliChange={handleDraftCliChange}
+                  onModelChange={handleDraftModelChange}
+                  onEffortChange={handleDraftEffortChange}
+                />
               </div>
             </div>
           )}
@@ -501,175 +635,144 @@ export function RecruitCoworkerModal({
             </div>
           )}
 
-          {/* Editable Blueprint Form (Custom tab or AI Draft preview) */}
+          {/* Editable Blueprint Form (Custom tab) */}
           {showEditableForm && (
-            <div className="rounded-xl border border-line bg-canvas p-3.5 flex flex-col gap-3">
-              <div className="text-xs font-semibold text-fg">
-                {t("recruit.blueprintHeading")}
+            <div className="space-y-4">
+              {/* Section 1: Identity */}
+              <div className="rounded-xl border border-line bg-canvas p-3.5 flex flex-col gap-3">
+                <div className="text-xs font-semibold text-fg">
+                  {t("runtime.sectionIdentity")}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <label className="flex flex-col gap-1">
+                    <span className="text-[11px] font-medium text-fg-secondary">
+                      {t("profile.fieldName")}
+                    </span>
+                    <input
+                      type="text"
+                      value={form.name}
+                      onChange={(e) => {
+                        const nextName = e.target.value;
+                        setForm((prev) =>
+                          applyRecruitNameChange(prev, nextName, idTouched)
+                        );
+                      }}
+                      placeholder={t("recruit.fieldNamePlaceholder")}
+                      className="rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line"
+                    />
+                  </label>
+
+                  <label className="flex flex-col gap-1">
+                    <span className="text-[11px] font-medium text-fg-secondary">
+                      {t("recruit.fieldSlugId")}
+                    </span>
+                    <input
+                      type="text"
+                      value={form.id}
+                      onChange={(e) => {
+                        setIdTouched(true);
+                        setForm((prev) => ({
+                          ...prev,
+                          id: sanitizeSlugInputWhileTyping(e.target.value),
+                        }));
+                      }}
+                      onBlur={() =>
+                        setForm((prev) => ({
+                          ...prev,
+                          id: slugifyCoworkerId(prev.id),
+                        }))
+                      }
+                      placeholder="staff-engineer"
+                      className="rounded-lg border border-line bg-input px-2.5 py-1.5 font-mono text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line"
+                    />
+                  </label>
+
+                  <label className="flex flex-col gap-1">
+                    <span className="text-[11px] font-medium text-fg-secondary">
+                      {t("profile.fieldTitle")}
+                    </span>
+                    <input
+                      type="text"
+                      value={form.title}
+                      onChange={(e) =>
+                        setForm((prev) => ({ ...prev, title: e.target.value }))
+                      }
+                      placeholder={t("recruit.fieldTitlePlaceholder")}
+                      className="rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line"
+                    />
+                  </label>
+
+                  <label className="flex flex-col gap-1">
+                    <span className="text-[11px] font-medium text-fg-secondary">
+                      {t("recruit.fieldAvatar")}
+                    </span>
+                    <input
+                      type="text"
+                      value={form.avatar}
+                      onChange={(e) =>
+                        setForm((prev) => ({ ...prev, avatar: e.target.value }))
+                      }
+                      placeholder="🛠️"
+                      className="rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line"
+                    />
+                  </label>
+
+                  <label className="flex flex-col gap-1 sm:col-span-2">
+                    <span className="text-[11px] font-medium text-fg-secondary">
+                      {t("profile.fieldDesc")}
+                    </span>
+                    <input
+                      type="text"
+                      value={form.description}
+                      onChange={(e) =>
+                        setForm((prev) => ({ ...prev, description: e.target.value }))
+                      }
+                      placeholder={t("recruit.fieldDescPlaceholder")}
+                      className="rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line"
+                    />
+                  </label>
+                </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <label className="flex flex-col gap-1">
-                  <span className="text-[11px] font-medium text-fg-secondary">
-                    {t("profile.fieldName")}
-                  </span>
-                  <input
-                    type="text"
-                    value={form.name}
-                    onChange={(e) => {
-                      const nextName = e.target.value;
-                      setForm((prev) =>
-                        applyRecruitNameChange(prev, nextName, idTouched)
-                      );
-                    }}
-                    placeholder={t("recruit.fieldNamePlaceholder")}
-                    className="rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line"
-                  />
-                </label>
+              {/* Section 2: Runtime Configuration */}
+              <div
+                data-testid="custom-form-runtime-section"
+                className="rounded-xl border border-line bg-canvas p-3.5 flex flex-col gap-3"
+              >
+                <div className="text-xs font-semibold text-fg">
+                  {t("runtime.sectionTitle")}
+                </div>
+
+                <CoworkerRuntimeFields
+                  cli={form.cli}
+                  model={form.model}
+                  effort={form.effort}
+                  cliPermission={form.cliPermission}
+                  showPermission={true}
+                  mode={customFromTemplateRef.current ? "edit" : "create"}
+                  layout="two-col"
+                  catalog={customCatalogState.catalog}
+                  catalogLoading={customCatalogState.loading}
+                  catalogError={customCatalogState.error}
+                  catalogReadyForCli={customCatalogState.fetchedForCli === form.cli}
+                  disabled={submitting}
+                  onCliChange={handleCustomCliChange}
+                  onModelChange={handleCustomModelChange}
+                  onEffortChange={handleCustomEffortChange}
+                  onPermissionChange={(nextPerm) =>
+                    setForm((prev) => ({ ...prev, cliPermission: nextPerm }))
+                  }
+                />
+              </div>
+
+              {/* Section 3: Skills & Instructions */}
+              <div className="rounded-xl border border-line bg-canvas p-3.5 flex flex-col gap-3">
+                <div className="text-xs font-semibold text-fg">
+                  {t("runtime.sectionSkillsAndSoul")}
+                </div>
 
                 <label className="flex flex-col gap-1">
-                  <span className="text-[11px] font-medium text-fg-secondary">
-                    {t("recruit.fieldSlugId")}
-                  </span>
-                  <input
-                    type="text"
-                    value={form.id}
-                    onChange={(e) => {
-                      setIdTouched(true);
-                      setForm((prev) => ({
-                        ...prev,
-                        id: sanitizeSlugInputWhileTyping(e.target.value),
-                      }));
-                    }}
-                    onBlur={() =>
-                      setForm((prev) => ({
-                        ...prev,
-                        id: slugifyCoworkerId(prev.id),
-                      }))
-                    }
-                    placeholder="staff-engineer"
-                    className="rounded-lg border border-line bg-input px-2.5 py-1.5 font-mono text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line"
-                  />
-                </label>
-
-                <label className="flex flex-col gap-1">
-                  <span className="text-[11px] font-medium text-fg-secondary">
-                    {t("profile.fieldTitle")}
-                  </span>
-                  <input
-                    type="text"
-                    value={form.title}
-                    onChange={(e) =>
-                      setForm((prev) => ({ ...prev, title: e.target.value }))
-                    }
-                    placeholder={t("recruit.fieldTitlePlaceholder")}
-                    className="rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line"
-                  />
-                </label>
-
-                <label className="flex flex-col gap-1">
-                  <span className="text-[11px] font-medium text-fg-secondary">
-                    {t("recruit.fieldAvatar")}
-                  </span>
-                  <input
-                    type="text"
-                    value={form.avatar}
-                    onChange={(e) =>
-                      setForm((prev) => ({ ...prev, avatar: e.target.value }))
-                    }
-                    placeholder="🛠️"
-                    className="rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line"
-                  />
-                </label>
-
-                <label className="flex flex-col gap-1 sm:col-span-2">
-                  <span className="text-[11px] font-medium text-fg-secondary">
-                    {t("profile.fieldDesc")}
-                  </span>
-                  <input
-                    type="text"
-                    value={form.description}
-                    onChange={(e) =>
-                      setForm((prev) => ({ ...prev, description: e.target.value }))
-                    }
-                    placeholder={t("recruit.fieldDescPlaceholder")}
-                    className="rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line"
-                  />
-                </label>
-
-                <label className="flex flex-col gap-1">
-                  <span className="text-[11px] font-medium text-fg-secondary">
-                    {t("profile.fieldCli")}
-                  </span>
-                  <select
-                    value={form.cli}
-                    onChange={(e) =>
-                      setForm((prev) => ({ ...prev, cli: e.target.value }))
-                    }
-                    className="rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg focus:outline-none focus:border-accent-line"
-                  >
-                    {COWORKER_CLI_OPTIONS.map((cli) => (
-                      <option key={cli} value={cli}>
-                        {cli}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                <label className="flex flex-col gap-1">
-                  <span className="text-[11px] font-medium text-fg-secondary">
-                    {t("profile.fieldPermission")}
-                  </span>
-                  <select
-                    value={form.cliPermission}
-                    onChange={(e) =>
-                      setForm((prev) => ({ ...prev, cliPermission: e.target.value }))
-                    }
-                    className="rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg focus:outline-none focus:border-accent-line"
-                  >
-                    {COWORKER_PERMISSION_OPTIONS.map((perm) => (
-                      <option key={perm} value={perm}>
-                        {perm}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                <label className="flex flex-col gap-1">
-                  <span className="text-[11px] font-medium text-fg-secondary">
-                    {t("profile.fieldModel")}
-                  </span>
-                  <input
-                    type="text"
-                    value={form.model}
-                    onChange={(e) =>
-                      setForm((prev) => ({ ...prev, model: e.target.value }))
-                    }
-                    placeholder="gemini-4-neon"
-                    className="rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line"
-                  />
-                </label>
-
-                <label className="flex flex-col gap-1">
-                  <span className="text-[11px] font-medium text-fg-secondary">
-                    {t("recruit.fieldEffort")}
-                  </span>
-                  <select
-                    value={form.effort}
-                    onChange={(e) =>
-                      setForm((prev) => ({ ...prev, effort: e.target.value }))
-                    }
-                    className="rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg focus:outline-none focus:border-accent-line"
-                  >
-                    {COWORKER_EFFORT_OPTIONS.map((eff) => (
-                      <option key={eff || "default"} value={eff}>
-                        {eff || t("common.default")}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                <label className="flex flex-col gap-1 sm:col-span-2">
                   <span className="text-[11px] font-medium text-fg-secondary">
                     {t("profile.fieldSkills")}
                   </span>
@@ -684,7 +787,7 @@ export function RecruitCoworkerModal({
                   />
                 </label>
 
-                <label className="flex flex-col gap-1 sm:col-span-2">
+                <label className="flex flex-col gap-1">
                   <span className="text-[11px] font-medium text-fg-secondary">
                     SOUL.md
                   </span>
@@ -704,14 +807,17 @@ export function RecruitCoworkerModal({
         </div>
 
         {/* Footer */}
-        <div className="shrink-0 px-4 py-3 border-t border-line-subtle bg-surface-subtle flex flex-wrap items-center justify-between gap-2">
+        <div
+          data-testid="recruit-modal-footer"
+          className="shrink-0 px-4 py-3 border-t border-line-subtle bg-surface-subtle flex flex-wrap items-center justify-between gap-2"
+        >
           <span className="text-[11px] text-fg-muted min-w-0 truncate">
             {form.scopeRoot
               ? t("recruit.scopeRepo", { path: form.scopeRoot })
               : t("recruit.scopeGlobal")}
           </span>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={onClose}
@@ -719,6 +825,23 @@ export function RecruitCoworkerModal({
             >
               {t("common.cancel")}
             </button>
+            {tab === "ai_draft" && (
+              <button
+                type="button"
+                disabled={drafting}
+                onClick={() => void handleGenerateDraft()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover px-3.5 py-1.5 text-xs font-medium text-accent-fg disabled:opacity-50 transition"
+              >
+                {drafting ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Wand2 className="h-3.5 w-3.5" />
+                )}
+                <span>
+                  {drafting ? t("recruit.starting") : t("recruit.generateInBg")}
+                </span>
+              </button>
+            )}
             {showEditableForm && (
               <button
                 type="button"

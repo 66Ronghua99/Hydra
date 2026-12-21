@@ -496,3 +496,69 @@ func TestRosterRejectsDanglingSymlinks(t *testing.T) {
 		t.Fatalf("Create(dangling .hydra) = %v, want ErrInvalidInput", err)
 	}
 }
+
+func TestRosterEffortValidation(t *testing.T) {
+	tmp := t.TempDir()
+	roster := NewRoster(filepath.Join(tmp, "hydra-home"), nil, nil)
+
+	// Non-4-level valid effort levels must succeed.
+	for i, eff := range []string{"", "none", "minimal", "max", "ultra", "auto"} {
+		id := "eff-ok-" + string(rune('a'+i))
+		detail, err := roster.Create(protocol.CreateCoworkerRequest{
+			ID:      id,
+			Name:    "Effort OK " + id,
+			Runtime: protocol.CoworkerRuntimeSpec{CLI: "codex", Effort: eff},
+			SoulMD:  "# OK",
+		})
+		if err != nil {
+			t.Fatalf("Create(effort=%q): %v", eff, err)
+		}
+		if detail.Summary.Runtime.Effort != eff {
+			t.Fatalf("Summary.Runtime.Effort = %q, want %q", detail.Summary.Runtime.Effort, eff)
+		}
+	}
+
+	// Invalid effort must be rejected on Create and Update.
+	if _, err := roster.Create(protocol.CreateCoworkerRequest{
+		ID:      "eff-bad-create",
+		Name:    "Bad Create",
+		Runtime: protocol.CoworkerRuntimeSpec{CLI: "codex", Effort: "high; rm -rf /"},
+		SoulMD:  "# Bad",
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("Create(invalid effort) = %v, want ErrInvalidInput", err)
+	}
+
+	if _, err := roster.Update(protocol.UpdateCoworkerRequest{
+		ID:      "eff-ok-a",
+		Runtime: &protocol.CoworkerRuntimeSpec{CLI: "codex", Effort: "high\n"},
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("Update(invalid effort) = %v, want ErrInvalidInput", err)
+	}
+
+	// Tampered on-disk coworker.yaml with invalid effort must fail Get and surface ValidationError in List.
+	yamlPath := filepath.Join(roster.GlobalCoworkersDir(), "eff-ok-a", coworkerConfigFile)
+	tampered := "id: eff-ok-a\nname: Tampered\nruntime:\n  cli: codex\n  effort: \"bad;effort\"\n"
+	if err := os.WriteFile(yamlPath, []byte(tampered), 0o600); err != nil {
+		t.Fatalf("write tampered coworker.yaml: %v", err)
+	}
+	if _, err := roster.Get("", "eff-ok-a"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("Get(tampered effort) = %v, want ErrInvalidInput", err)
+	}
+	list, err := roster.List(nil)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	var found *protocol.CoworkerSummary
+	for i := range list {
+		if list[i].ID == "eff-ok-a" {
+			found = &list[i]
+			break
+		}
+	}
+	if found == nil {
+		t.Fatalf("expected tampered coworker in List with ValidationError")
+	}
+	if found.TrustStatus != TrustStatusUntrusted || !strings.Contains(found.ValidationError, "invalid effort") {
+		t.Fatalf("expected untrusted + invalid effort validation_error, got %+v", *found)
+	}
+}

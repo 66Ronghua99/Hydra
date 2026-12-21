@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -22,6 +23,8 @@ const (
 	NonceTTL        = 2 * time.Minute
 	MaxNonceEntries = 10000
 )
+
+var effortPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 
 type Guard struct {
 	mu              sync.Mutex
@@ -194,6 +197,26 @@ func (g *Guard) ValidateModel(agentType, model string) *protocol.RPCError {
 		}
 	}
 	return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "model not in local allowed_models policy: " + model}
+}
+
+// ValidateEffort verifies that effort (when non-empty) is a safe, bounded
+// identifier matching ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$ (max 64 bytes, no
+// control characters, whitespace, quotes, or path/shell metacharacters).
+// It intentionally avoids a hardcoded enum so CLI-specific levels such as
+// none, minimal, max, ultra, or auto remain valid.
+func ValidateEffort(effort string) *protocol.RPCError {
+	if effort == "" {
+		return nil
+	}
+	if len(effort) > 64 || !effortPattern.MatchString(effort) {
+		return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid effort identifier"}
+	}
+	return nil
+}
+
+// ValidateEffort delegates to the package-level ValidateEffort guard check.
+func (g *Guard) ValidateEffort(effort string) *protocol.RPCError {
+	return ValidateEffort(effort)
 }
 
 // ValidateAgentMode verifies that agentMode (when non-empty) is well-formed and does not

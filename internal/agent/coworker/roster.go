@@ -12,6 +12,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/fspolicy"
+	"github.com/66Ronghua99/Hydra/internal/agent/guard"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
@@ -269,6 +270,9 @@ func (r *Roster) loadCoworkerLocked(normScope, id, dir string) (protocol.Coworke
 	if strings.TrimSpace(cfg.Runtime.CLI) == "" {
 		return protocol.CoworkerDetail{}, fmt.Errorf("%w: runtime.cli is required", ErrInvalidInput)
 	}
+	if rpcErr := guard.ValidateEffort(cfg.Runtime.Effort); rpcErr != nil {
+		return protocol.CoworkerDetail{}, fmt.Errorf("%w: %s", ErrInvalidInput, rpcErr.Message)
+	}
 	perm, err := NormalizeCLIPermission(cfg.Permissions.CLIPermission)
 	if err != nil {
 		return protocol.CoworkerDetail{}, err
@@ -359,6 +363,9 @@ func (r *Roster) Create(req protocol.CreateCoworkerRequest) (protocol.CoworkerDe
 	}
 	if strings.TrimSpace(req.Runtime.CLI) == "" {
 		return protocol.CoworkerDetail{}, fmt.Errorf("%w: runtime.cli is required", ErrInvalidInput)
+	}
+	if rpcErr := guard.ValidateEffort(req.Runtime.Effort); rpcErr != nil {
+		return protocol.CoworkerDetail{}, fmt.Errorf("%w: %s", ErrInvalidInput, rpcErr.Message)
 	}
 	perm, err := NormalizeCLIPermission(req.Permissions.CLIPermission)
 	if err != nil {
@@ -454,10 +461,13 @@ func (r *Roster) Update(req protocol.UpdateCoworkerRequest) (protocol.CoworkerDe
 		summary.Description = strings.TrimSpace(*req.Description)
 	}
 	if req.Runtime != nil {
+		if rpcErr := guard.ValidateEffort(req.Runtime.Effort); rpcErr != nil {
+			return protocol.CoworkerDetail{}, fmt.Errorf("%w: %s", ErrInvalidInput, rpcErr.Message)
+		}
 		summary.Runtime = protocol.CoworkerRuntimeSpec{
 			CLI:       strings.TrimSpace(req.Runtime.CLI),
 			Model:     strings.TrimSpace(req.Runtime.Model),
-			Effort:    strings.TrimSpace(req.Runtime.Effort),
+			Effort:    req.Runtime.Effort,
 			AgentMode: strings.TrimSpace(req.Runtime.AgentMode),
 		}
 	}
