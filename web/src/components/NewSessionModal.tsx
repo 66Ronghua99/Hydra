@@ -12,6 +12,11 @@ import type {
 import { groupProjectsForMachine, splitProjectsByActivity } from "../views/sorting.js";
 import { DirectoryPicker } from "./DirectoryPicker.js";
 import { NewSessionAccountBar } from "./accounts/NewSessionAccountBar.js";
+import {
+  getAvailableEffortsForModel,
+  reconcileEffortOnModelChange,
+  resolveInitialRuntimeFromCatalog,
+} from "./coworkers/useCoworkerCliCatalog.js";
 import { ComposerAttachmentBar } from "./ComposerAttachmentBar.js";
 import {
   FileMentionPopover,
@@ -167,12 +172,9 @@ export function NewSessionModal({
           if (!payload.allow_full_access) {
             setPermMode("default");
           }
-          if (payload.default_model) {
-            setModel(payload.default_model);
-          }
-          if (payload.default_effort) {
-            setEffort(payload.default_effort);
-          }
+          const initial = resolveInitialRuntimeFromCatalog(payload);
+          setModel(initial.model);
+          setEffort(initial.effort);
         } else {
           setCatalog(null);
         }
@@ -241,17 +243,10 @@ export function NewSessionModal({
   const supportsSlashCommands = availableCommands.length > 0;
   const allowDollarSkill = agent === "codex";
 
-  const activeModelObj = useMemo(
-    () => catalog?.models.find((m) => m.id === model) ?? null,
+  const availableEfforts = useMemo(
+    () => getAvailableEffortsForModel(catalog, model),
     [catalog, model]
   );
-
-  const availableEfforts = useMemo(() => {
-    if (activeModelObj?.supported_efforts && activeModelObj.supported_efforts.length > 0) {
-      return activeModelObj.supported_efforts;
-    }
-    return catalog?.efforts ?? [];
-  }, [activeModelObj, catalog]);
 
   const recentPaths = useMemo(() => {
     if (!machineId) return [];
@@ -538,15 +533,9 @@ export function NewSessionModal({
                   onChange={(e) => {
                     const nextModel = e.target.value;
                     setModel(nextModel);
-                    const found = catalog?.models.find((m) => m.id === nextModel);
-                    const nextEfforts = found?.supported_efforts ?? catalog?.efforts ?? [];
-                    if (!nextModel) {
-                      setEffort(catalog?.default_effort ?? "");
-                    } else if (found?.default_effort) {
-                      setEffort(found.default_effort);
-                    } else if (effort && !nextEfforts.includes(effort)) {
-                      setEffort("");
-                    }
+                    setEffort((prevEffort) =>
+                      reconcileEffortOnModelChange(catalog, nextModel, prevEffort)
+                    );
                   }}
                   className="w-full rounded-lg bg-input border border-line px-3 py-2 text-xs text-fg disabled:opacity-55 focus:border-line-strong focus:outline-none"
                 >

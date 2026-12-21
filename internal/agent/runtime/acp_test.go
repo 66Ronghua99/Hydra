@@ -91,31 +91,41 @@ func TestHelperACPServer(t *testing.T) {
 				},
 			}
 		}
-		return []map[string]any{
+		modelOpts := []map[string]any{
+			{"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+			{"value": "claude-opus-5-5", "name": "Claude Opus 5.5"},
+		}
+		if os.Getenv("ACP_INCLUDE_ORCHESTRATOR") == "1" {
+			modelOpts = append(modelOpts, map[string]any{
+				"value": "gemini-pro-orchestrator-neon",
+				"name":  "Orchestrator (Neon)",
+			})
+		}
+		opts := []map[string]any{
 			{
 				"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": curModel,
-				"options": []map[string]any{
-					{"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
-					{"value": "claude-opus-5-5", "name": "Claude Opus 5.5"},
-				},
+				"options": modelOpts,
 			},
-			{
+		}
+		if curModel != "gemini-pro-orchestrator-neon" {
+			opts = append(opts, map[string]any{
 				"id": "thought_level", "name": "Thinking Level", "category": "thought_level", "type": "select", "currentValue": curEffort,
 				"options": []map[string]any{
 					{"value": "low", "name": "Low"},
 					{"value": "high", "name": "High"},
 					{"value": "xhigh", "name": "Extra"},
 				},
-			},
-			{
-				"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": curMode,
-				"options": []map[string]any{
-					{"value": "default", "name": "Default"},
-					{"value": "auto", "name": "Auto"},
-					{"value": "plan", "name": "Plan"},
-				},
-			},
+			})
 		}
+		opts = append(opts, map[string]any{
+			"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": curMode,
+			"options": []map[string]any{
+				{"value": "default", "name": "Default"},
+				{"value": "auto", "name": "Auto"},
+				{"value": "plan", "name": "Plan"},
+			},
+		})
+		return opts
 	}
 
 	for scanner.Scan() {
@@ -205,6 +215,20 @@ func TestHelperACPServer(t *testing.T) {
 				Value    string `json:"value"`
 			}
 			_ = json.Unmarshal(env.Params, &p)
+			if cfgLogFile := strings.TrimSpace(os.Getenv("ACP_CONFIG_LOG")); cfgLogFile != "" {
+				if f, err := os.OpenFile(cfgLogFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
+					_, _ = fmt.Fprintf(f, "%s=%s\n", p.ConfigID, p.Value)
+					_ = f.Close()
+				}
+			}
+			if p.ConfigID == "thought_level" && os.Getenv("ACP_REJECT_THOUGHT_LEVEL") == "1" {
+				write(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      json.RawMessage(env.ID),
+					"error":   map[string]any{"code": -32602, "message": "unsupported thought_level"},
+				})
+				continue
+			}
 			switch p.ConfigID {
 			case "model":
 				curModel = p.Value
@@ -3726,4 +3750,376 @@ func TestACPDriverContextTelemetryNotificationsAndBounds(t *testing.T) {
 			t.Fatalf("expected Compacted=true at telemetry[%d], got %+v", idx, telemetry[idx])
 		}
 	}
+}
+
+func TestAgyModelsCLINormalizationAndLegacyParse(t *testing.T) {
+	// Realistic `agy models` output mixing tab and multi-space delimiters.
+	rawOutput := strings.Join([]string{
+		"Fetching available models...",
+		"gemini-4-neon-high\tGemini Neon (High)",
+		"gemini-4-neon-xhigh\tGemini Neon (XHigh)",
+		"gemini-4-neon-medium   Gemini Neon (Medium)",
+		"gemini-4-neon-low\tGemini Neon (Low)",
+		"gemini-4-carbon-medium\tGemini Carbon (Medium)",
+		"gemini-4-carbon-high  Gemini Carbon (High)",
+		"gemini-4-carbon-low\tGemini Carbon (Low)",
+		"gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
+		"gemini-pro-orchestrator  Orchestrator (Carbon)",
+		"claude-opus-5-5-low\tClaude Opus 5.5 (Low)",
+		"claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)",
+		"claude-opus-5-5-high\tClaude Opus 5.5 (High)",
+		"claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)",
+		"claude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)",
+		"claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)",
+	}, "\n") + "\n"
+
+	// Exercise real subprocess probeAgyModelsCLI via a temporary fake `agy` script.
+	fakeBin := filepath.Join(t.TempDir(), "fake-agy")
+	script := "#!/bin/sh\nif [ \"$1\" = \"models\" ]; then\ncat <<'EOF'\n" + rawOutput + "EOF\nexit 0\nfi\nexit 1\n"
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake agy: %v", err)
+	}
+
+	drv := NewACPDriver(ACPDriverOptions{
+		AgentType:     "agy",
+		DefaultBinary: fakeBin,
+	})
+	defer drv.Shutdown(context.Background())
+
+	cat, err := drv.probeAgyModelsCLI(context.Background(), config.CLIPolicy{})
+	if err != nil {
+		t.Fatalf("probeAgyModelsCLI: %v", err)
+	}
+
+	wantOrder := []struct {
+		id         string
+		name       string
+		efforts    string
+		defEffort  string
+		nilEfforts bool
+	}{
+		{id: "gemini-4-neon", name: "Gemini Neon", efforts: "low,medium,high,xhigh", defEffort: "high"},
+		{id: "gemini-4-carbon", name: "Gemini Carbon", efforts: "low,medium,high", defEffort: "medium"},
+		{id: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)", nilEfforts: true},
+		{id: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)", nilEfforts: true},
+		{id: "claude-opus-5-5", name: "Claude Opus 5.5", efforts: "low,medium,high", defEffort: "low"},
+		{id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", efforts: "low,medium,high", defEffort: "medium"},
+	}
+
+	if len(cat.Models) != len(wantOrder) {
+		t.Fatalf("got %d normalized models, want %d: %+v", len(cat.Models), len(wantOrder), cat.Models)
+	}
+	for i, w := range wantOrder {
+		got := cat.Models[i]
+		if got.ID != w.id || got.Name != w.name {
+			t.Fatalf("model[%d] = {%q, %q}, want {%q, %q}", i, got.ID, got.Name, w.id, w.name)
+		}
+		if w.nilEfforts {
+			if len(got.SupportedEfforts) != 0 || got.DefaultEffort != "" {
+				t.Fatalf("model[%d] (%s) expected no efforts, got efforts=%v default=%q", i, got.ID, got.SupportedEfforts, got.DefaultEffort)
+			}
+		} else {
+			if strings.Join(got.SupportedEfforts, ",") != w.efforts || got.DefaultEffort != w.defEffort {
+				t.Fatalf("model[%d] (%s) efforts=%v default=%q, want %s / %q", i, got.ID, got.SupportedEfforts, got.DefaultEffort, w.efforts, w.defEffort)
+			}
+		}
+	}
+
+	if cat.DefaultModel != "gemini-4-neon" || cat.DefaultEffort != "high" || strings.Join(cat.Efforts, ",") != "low,medium,high,xhigh" {
+		t.Fatalf("unexpected top-level catalog defaults: DefaultModel=%q DefaultEffort=%q Efforts=%v", cat.DefaultModel, cat.DefaultEffort, cat.Efforts)
+	}
+
+	// Legacy `res.Models` fallback (without configOptions) for agy must also normalize composite IDs & CurrentModelID.
+	legacyRes := acpSessionResponse{
+		Models: &struct {
+			CurrentModelID  string `json:"currentModelId"`
+			AvailableModels []struct {
+				ModelID string `json:"modelId"`
+				Name    string `json:"name"`
+			} `json:"availableModels"`
+		}{
+			CurrentModelID: "gemini-4-neon-xhigh",
+			AvailableModels: []struct {
+				ModelID string `json:"modelId"`
+				Name    string `json:"name"`
+			}{
+				{ModelID: "gemini-4-neon-high", Name: "Gemini Neon (High)"},
+				{ModelID: "gemini-4-neon-xhigh", Name: "Gemini Neon (XHigh)"},
+				{ModelID: "gemini-pro-orchestrator-neon", Name: "Orchestrator (Neon)"},
+			},
+		},
+	}
+	legacyCfg, _, _ := parseACPSessionConfigForAgent("agy", legacyRes, "default", false)
+	if legacyCfg.CurrentModel != "gemini-4-neon" || legacyCfg.CurrentEffort != "xhigh" {
+		t.Fatalf("legacy agy parse expected CurrentModel=gemini-4-neon CurrentEffort=xhigh, got %q / %q", legacyCfg.CurrentModel, legacyCfg.CurrentEffort)
+	}
+	if len(legacyCfg.AvailableModels) != 2 || legacyCfg.AvailableModels[1].Name != "Orchestrator (Neon)" {
+		t.Fatalf("unexpected legacy normalized models: %+v", legacyCfg.AvailableModels)
+	}
+}
+
+func TestAgyListCatalogTTLExpiryPrefersActiveSessionAndMergesEfforts(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	// Wrapper script: responds to `models` with agy models output, and delegates `acp` to TestHelperACPServer.
+	wrapper := filepath.Join(t.TempDir(), "agy-wrapper")
+	script := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "models" ]; then
+cat <<'EOF'
+gemini-4-neon-high	Gemini Neon (High)
+gemini-4-neon-xhigh	Gemini Neon (XHigh)
+gemini-4-neon-medium	Gemini Neon (Medium)
+gemini-4-neon-low	Gemini Neon (Low)
+claude-opus-5-5-low	Claude Opus 5.5 (Low)
+claude-opus-5-5-medium	Claude Opus 5.5 (Medium)
+claude-opus-5-5-high	Claude Opus 5.5 (High)
+EOF
+exit 0
+fi
+exec %q -test.run=^TestHelperACPServer$
+`, exe)
+	if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
+		t.Fatalf("write wrapper: %v", err)
+	}
+
+	drv := NewACPDriver(ACPDriverOptions{
+		AgentType:      "agy",
+		DefaultBinary:  wrapper,
+		ACPArgs:        []string{"acp"},
+		ExtraEnv:       []string{"GO_WANT_ACP_HELPER=1", "ACP_FLAVOR=agy"},
+		InitTimeout:    5 * time.Second,
+		RequestTimeout: 5 * time.Second,
+	})
+	defer drv.Shutdown(context.Background())
+
+	ctx := context.Background()
+	policy := config.CLIPolicy{DefaultPermission: "default", AllowFullAccess: true}
+
+	if _, err := drv.OpenSession(ctx, OpenSessionRequest{
+		AgentType:   "agy",
+		CreateNew:   true,
+		ProjectPath: t.TempDir(),
+		Policy:      policy,
+	}); err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+
+	// Expire both catalog and efforts TTL so ListCatalog refreshes while the session is active.
+	drv.mu.Lock()
+	drv.catalogFetchedAt = time.Now().Add(-(acpCatalogTTL + time.Minute))
+	drv.agyModelEffortsFetchedAt = time.Now().Add(-(acpCatalogTTL + time.Minute))
+	drv.mu.Unlock()
+
+	cat, err := drv.ListCatalog(ctx, policy, "/tmp/proj")
+	if err != nil {
+		t.Fatalf("ListCatalog after TTL expiry: %v", err)
+	}
+	if cat.DefaultModel != "gemini-4-neon" || cat.DefaultEffort != "high" {
+		t.Fatalf("expected active session authoritative defaults (gemini-4-neon/high), got %q/%q", cat.DefaultModel, cat.DefaultEffort)
+	}
+	if len(cat.Modes) == 0 {
+		t.Fatalf("expected active session Modes preserved (proving configOptions took priority over probeAgyModelsCLI)")
+	}
+	byID := make(map[string]protocol.ModelOption, len(cat.Models))
+	for _, m := range cat.Models {
+		byID[m.ID] = m
+	}
+	if strings.Join(byID["gemini-4-neon"].SupportedEfforts, ",") != "low,medium,high,xhigh" {
+		t.Fatalf("expected merged SupportedEfforts on gemini-4-neon, got %v", byID["gemini-4-neon"].SupportedEfforts)
+	}
+	if strings.Join(byID["claude-opus-5-5"].SupportedEfforts, ",") != "low,medium,high" {
+		t.Fatalf("expected merged SupportedEfforts on claude-opus-5-5 (without xhigh), got %v", byID["claude-opus-5-5"].SupportedEfforts)
+	}
+}
+
+func TestAgyUpdateConfigNormalizesLegacyCompositeModelID(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	drv := NewACPDriver(ACPDriverOptions{
+		AgentType:      "agy",
+		DefaultBinary:  exe,
+		ACPArgs:        []string{"-test.run=^TestHelperACPServer$"},
+		ExtraEnv:       []string{"GO_WANT_ACP_HELPER=1", "ACP_FLAVOR=agy"},
+		InitTimeout:    5 * time.Second,
+		RequestTimeout: 5 * time.Second,
+	})
+	defer drv.Shutdown(context.Background())
+
+	ctx := context.Background()
+	policy := config.CLIPolicy{DefaultPermission: "default", AllowFullAccess: true}
+	snap, err := drv.OpenSession(ctx, OpenSessionRequest{
+		AgentType:   "agy",
+		CreateNew:   true,
+		ProjectPath: t.TempDir(),
+		Policy:      policy,
+	})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+
+	// 1. Legacy composite model ID with nil Effort -> normalizes to base model + inferred effort, never writes dirty composite ID into meta.config.
+	legacyComposite := "claude-opus-5-5-low"
+	updated, err := drv.UpdateConfig(ctx, snap.SessionID, ConfigPatch{Model: &legacyComposite}, policy)
+	if err != nil {
+		t.Fatalf("UpdateConfig(legacy composite): %v", err)
+	}
+	if updated.CurrentModel != "claude-opus-5-5" {
+		t.Fatalf("CurrentModel = %q, want normalized \"claude-opus-5-5\"", updated.CurrentModel)
+	}
+	if updated.CurrentEffort != "low" {
+		t.Fatalf("CurrentEffort = %q, want inferred \"low\"", updated.CurrentEffort)
+	}
+
+	// 2. Explicit Effort takes precedence over composite suffix while Model is still normalized.
+	compositeHigh := "gemini-4-neon-xhigh"
+	explicitLow := "low"
+	updated2, err := drv.UpdateConfig(ctx, snap.SessionID, ConfigPatch{Model: &compositeHigh, Effort: &explicitLow}, policy)
+	if err != nil {
+		t.Fatalf("UpdateConfig(composite + explicit effort): %v", err)
+	}
+	if updated2.CurrentModel != "gemini-4-neon" || updated2.CurrentEffort != "low" {
+		t.Fatalf("expected gemini-4-neon / low, got %q / %q", updated2.CurrentModel, updated2.CurrentEffort)
+	}
+}
+
+func TestAgyUpdateConfigFailClosedAndAllowedModelsGuard(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	ctx := context.Background()
+
+	// 1. When thought_level session/set_config_option returns an error, UpdateConfig MUST fail closed
+	//    (return error) and leave meta.config.CurrentEffort untouched.
+	t.Run("thought_level_error_fails_closed", func(t *testing.T) {
+		drv := NewACPDriver(ACPDriverOptions{
+			AgentType:      "agy",
+			DefaultBinary:  exe,
+			ACPArgs:        []string{"-test.run=^TestHelperACPServer$"},
+			ExtraEnv:       []string{"GO_WANT_ACP_HELPER=1", "ACP_FLAVOR=agy", "ACP_REJECT_THOUGHT_LEVEL=1"},
+			InitTimeout:    5 * time.Second,
+			RequestTimeout: 5 * time.Second,
+		})
+		defer drv.Shutdown(context.Background())
+
+		policy := config.CLIPolicy{DefaultPermission: "default", AllowFullAccess: true}
+		snap, err := drv.OpenSession(ctx, OpenSessionRequest{
+			AgentType:   "agy",
+			CreateNew:   true,
+			ProjectPath: t.TempDir(),
+			Policy:      policy,
+		})
+		if err != nil {
+			t.Fatalf("OpenSession: %v", err)
+		}
+
+		badEffort := "xhigh"
+		if _, err := drv.UpdateConfig(ctx, snap.SessionID, ConfigPatch{Effort: &badEffort}, policy); err == nil {
+			t.Fatalf("expected UpdateConfig to return error when thought_level fails")
+		}
+		drv.mu.Lock()
+		curEffort := drv.sessions[snap.SessionID].config.CurrentEffort
+		drv.mu.Unlock()
+		if curEffort != "high" {
+			t.Fatalf("CurrentEffort was mutated after thought_level error: got %q, want \"high\"", curEffort)
+		}
+	})
+
+	// 2. Model without thought_level configOption (e.g. Orchestrator (Neon)): UpdateConfig(Effort: "high")
+	//    must NOT falsely write CurrentEffort into meta.config.
+	t.Run("model_without_thought_level_does_not_fabricate_effort", func(t *testing.T) {
+		drv := NewACPDriver(ACPDriverOptions{
+			AgentType:      "agy",
+			DefaultBinary:  exe,
+			ACPArgs:        []string{"-test.run=^TestHelperACPServer$"},
+			ExtraEnv:       []string{"GO_WANT_ACP_HELPER=1", "ACP_FLAVOR=agy", "ACP_INCLUDE_ORCHESTRATOR=1"},
+			InitTimeout:    5 * time.Second,
+			RequestTimeout: 5 * time.Second,
+		})
+		defer drv.Shutdown(context.Background())
+
+		policy := config.CLIPolicy{DefaultPermission: "default", AllowFullAccess: true}
+		snap, err := drv.OpenSession(ctx, OpenSessionRequest{
+			AgentType:   "agy",
+			CreateNew:   true,
+			ProjectPath: t.TempDir(),
+			Policy:      policy,
+		})
+		if err != nil {
+			t.Fatalf("OpenSession: %v", err)
+		}
+
+		orch := "gemini-pro-orchestrator-neon"
+		if _, err := drv.UpdateConfig(ctx, snap.SessionID, ConfigPatch{Model: &orch}, policy); err != nil {
+			t.Fatalf("switch to orchestrator: %v", err)
+		}
+		wantEff := "high"
+		after, err := drv.UpdateConfig(ctx, snap.SessionID, ConfigPatch{Effort: &wantEff}, policy)
+		if err != nil {
+			t.Fatalf("UpdateConfig(effort on no-thought_level model): %v", err)
+		}
+		if after.CurrentEffort != "" {
+			t.Fatalf("expected CurrentEffort to remain empty for model without thought_level, got %q", after.CurrentEffort)
+		}
+	})
+
+	// 3. Legacy composite normalization MUST NOT rewrite into a baseID excluded by policy.AllowedModels.
+	t.Run("composite_normalization_respects_allowed_models", func(t *testing.T) {
+		cfgLog := filepath.Join(t.TempDir(), "cfg.log")
+		drv := NewACPDriver(ACPDriverOptions{
+			AgentType:      "agy",
+			DefaultBinary:  exe,
+			ACPArgs:        []string{"-test.run=^TestHelperACPServer$"},
+			ExtraEnv:       []string{"GO_WANT_ACP_HELPER=1", "ACP_FLAVOR=agy", "ACP_CONFIG_LOG=" + cfgLog},
+			InitTimeout:    5 * time.Second,
+			RequestTimeout: 5 * time.Second,
+		})
+		defer drv.Shutdown(context.Background())
+
+		policy := config.CLIPolicy{
+			DefaultPermission: "default",
+			AllowFullAccess:   true,
+			AllowedModels:     []string{"claude-opus-5-5-low"}, // base "claude-opus-5-5" is NOT allowed
+		}
+		snap, err := drv.OpenSession(ctx, OpenSessionRequest{
+			AgentType:   "agy",
+			CreateNew:   true,
+			ProjectPath: t.TempDir(),
+			Policy:      policy,
+		})
+		if err != nil {
+			t.Fatalf("OpenSession: %v", err)
+		}
+
+		composite := "claude-opus-5-5-low"
+		if _, err := drv.UpdateConfig(ctx, snap.SessionID, ConfigPatch{Model: &composite}, policy); err != nil {
+			t.Fatalf("UpdateConfig: %v", err)
+		}
+		rawLog, err := os.ReadFile(cfgLog)
+		if err != nil {
+			t.Fatalf("read cfgLog: %v", err)
+		}
+		if strings.Contains(string(rawLog), "model=claude-opus-5-5\n") {
+			t.Fatalf("composite ID was rewritten to disallowed base model: log=%q", string(rawLog))
+		}
+	})
+
+	// 4. catalogFromSessionConfig deep-copies ModelOption.SupportedEfforts (no slice aliasing).
+	t.Run("catalog_from_session_config_deep_copies_supported_efforts", func(t *testing.T) {
+		src := protocol.SessionConfigState{
+			CurrentModel: "gemini-4-neon",
+			AvailableModels: []protocol.ModelOption{
+				{ID: "gemini-4-neon", Name: "Gemini Neon", SupportedEfforts: []string{"low", "high"}},
+			},
+		}
+		cat := catalogFromSessionConfig("agy", src)
+		cat.Models[0].SupportedEfforts[0] = "mutated"
+		if src.AvailableModels[0].SupportedEfforts[0] != "low" {
+			t.Fatalf("catalogFromSessionConfig aliased SupportedEfforts slice: src=%v", src.AvailableModels[0].SupportedEfforts)
+		}
+	})
 }

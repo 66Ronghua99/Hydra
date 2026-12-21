@@ -2303,6 +2303,40 @@ func (m *Manager) persistConfig(agentType, sessionID string, patch ConfigPatch) 
 	_ = m.state.SetSessionConfig(agentType, sessionID, patch.PermissionMode, patch.Model, patch.Effort, patch.AgentMode)
 }
 
+// normalizedPersistPatch replaces non-nil Model/Effort fields in patch with the
+// driver's authoritative normalized config values (never persisting raw legacy
+// composite IDs into state.db) while leaving nil fields untouched unless fillMissing is true.
+func normalizedPersistPatch(patch ConfigPatch, cfg protocol.SessionConfigState, fillMissing bool) ConfigPatch {
+	out := patch
+	if fillMissing {
+		if out.PermissionMode == nil && strings.TrimSpace(cfg.PermissionMode) != "" {
+			v := strings.TrimSpace(cfg.PermissionMode)
+			out.PermissionMode = &v
+		}
+		if out.Model == nil && strings.TrimSpace(cfg.CurrentModel) != "" {
+			v := strings.TrimSpace(cfg.CurrentModel)
+			out.Model = &v
+		}
+		if out.Effort == nil && strings.TrimSpace(cfg.CurrentEffort) != "" {
+			v := strings.TrimSpace(cfg.CurrentEffort)
+			out.Effort = &v
+		}
+		if out.AgentMode == nil && strings.TrimSpace(cfg.CurrentAgentMode) != "" {
+			v := strings.TrimSpace(cfg.CurrentAgentMode)
+			out.AgentMode = &v
+		}
+	}
+	if out.Model != nil && strings.TrimSpace(cfg.CurrentModel) != "" {
+		v := strings.TrimSpace(cfg.CurrentModel)
+		out.Model = &v
+	}
+	if out.Effort != nil && strings.TrimSpace(cfg.CurrentEffort) != "" {
+		v := strings.TrimSpace(cfg.CurrentEffort)
+		out.Effort = &v
+	}
+	return out
+}
+
 func (m *Manager) normalizeSessionConfig(agentType string, cfg protocol.SessionConfigState, policy config.CLIPolicy) protocol.SessionConfigState {
 	cfg.AllowFullAccess = policy.AllowFullAccess
 	cfg.PermissionMode = normalizePermissionMode(cfg.PermissionMode, policy)
@@ -2825,23 +2859,7 @@ func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath stri
 	m.sessions[key] = ms
 	m.mu.Unlock()
 
-	effectivePersist := patch
-	if effectivePersist.PermissionMode == nil && cfg.PermissionMode != "" {
-		v := cfg.PermissionMode
-		effectivePersist.PermissionMode = &v
-	}
-	if effectivePersist.Model == nil && cfg.CurrentModel != "" {
-		v := cfg.CurrentModel
-		effectivePersist.Model = &v
-	}
-	if effectivePersist.Effort == nil && cfg.CurrentEffort != "" {
-		v := cfg.CurrentEffort
-		effectivePersist.Effort = &v
-	}
-	if effectivePersist.AgentMode == nil && cfg.CurrentAgentMode != "" {
-		v := cfg.CurrentAgentMode
-		effectivePersist.AgentMode = &v
-	}
+	effectivePersist := normalizedPersistPatch(patch, cfg, true)
 	m.persistConfig(agentType, sessionID, effectivePersist)
 
 	if err := d.SendPrompt(ctx, sessionID, input, &patch, policy); err != nil {
@@ -2946,7 +2964,7 @@ func (m *Manager) OpenNewEmptySession(ctx context.Context, agentType, projectPat
 	}
 	m.mu.Unlock()
 
-	m.persistConfig(agentType, sessionID, patch)
+	m.persistConfig(agentType, sessionID, normalizedPersistPatch(patch, cfg, false))
 	return sessionID, &cfg, nil
 }
 
@@ -3061,14 +3079,16 @@ func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, projectP
 		if err != nil {
 			return &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
 		}
+		effectivePersist := patch
 		if updatedCfg != nil {
 			norm := m.normalizeSessionConfig(agentType, *updatedCfg, policy)
 			norm.RuntimeActive = true
 			m.mu.Lock()
 			ms.config = norm
 			m.mu.Unlock()
+			effectivePersist = normalizedPersistPatch(patch, norm, false)
 		}
-		m.persistConfig(agentType, sessionID, patch)
+		m.persistConfig(agentType, sessionID, effectivePersist)
 	}
 
 	baseSeq, _ := m.lookupSessionSeqWatermark(key)
@@ -3214,7 +3234,7 @@ func (m *Manager) SetSessionConfig(ctx context.Context, agentType, sessionID, pr
 	ms.lastActiveAt = m.now()
 	m.mu.Unlock()
 
-	m.persistConfig(agentType, sessionID, patch)
+	m.persistConfig(agentType, sessionID, normalizedPersistPatch(patch, norm, false))
 	if m.callbacks.OnSessionUpdated != nil {
 		m.callbacks.OnSessionUpdated(ctx, agentType, sessionID)
 	}
