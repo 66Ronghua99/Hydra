@@ -54,6 +54,7 @@ import { GitDiffModal } from "../components/GitDiffModal.js";
 import {
   upsertDraftJobInList,
   useCoworkersData,
+  type LoadWorkroomDetailOptions,
 } from "../hooks/useCoworkersData.js";
 import { useTranslation } from "../i18n/index.js";
 
@@ -71,6 +72,20 @@ export {
   type HistoricalMemberSessionOption,
   type WorkroomCenterPerspective,
 } from "../components/coworkers/coworkersState.js";
+
+export async function refreshCoworkersView(opts: {
+  subView: CoworkersSubView;
+  selectedWorkroomId: string | null;
+  loadAll: () => Promise<void>;
+  loadWorkroomDetail: (roomId: string, opts?: LoadWorkroomDetailOptions) => Promise<void>;
+}): Promise<void> {
+  const { subView, selectedWorkroomId, loadAll, loadWorkroomDetail } = opts;
+  const tasks: Promise<void>[] = [loadAll()];
+  if (subView === "workrooms" && selectedWorkroomId) {
+    tasks.push(loadWorkroomDetail(selectedWorkroomId, { silent: true }));
+  }
+  await Promise.all(tasks);
+}
 
 export interface CoworkersViewProps {
   client: HydraClient;
@@ -620,7 +635,15 @@ export function CoworkersView({
         <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
-            onClick={() => void loadAll()}
+            data-testid="coworkers-refresh-btn"
+            onClick={() =>
+              void refreshCoworkersView({
+                subView,
+                selectedWorkroomId,
+                loadAll,
+                loadWorkroomDetail,
+              })
+            }
             disabled={loading || !isOnline}
             title={t("coworkers.refreshTitle")}
             aria-label={t("coworkers.refreshAria")}

@@ -56,6 +56,88 @@ export function mergeOlderWorkroomMessages(
   return merged.sort((a, b) => a.id - b.id);
 }
 
+/**
+ * Monotonically merges a fresh page of workroom messages into existing messages
+ * for the same room, deduplicating by message id (preferring the latest server
+ * copy on overlap) and sorting ascending by id. Preserves both paginated older
+ * messages and concurrent real-time EventWorkroomMessage arrivals.
+ */
+export function mergeWorkroomMessages(
+  prev: ReadonlyArray<WorkroomMessage>,
+  incoming: ReadonlyArray<WorkroomMessage>
+): WorkroomMessage[] {
+  if (prev.length === 0) {
+    return [...incoming].sort((a, b) => a.id - b.id);
+  }
+  if (incoming.length === 0) {
+    return [...prev];
+  }
+  const byId = new Map<number, WorkroomMessage>();
+  for (const msg of prev) {
+    byId.set(msg.id, msg);
+  }
+  for (const msg of incoming) {
+    byId.set(msg.id, msg);
+  }
+  return Array.from(byId.values()).sort((a, b) => a.id - b.id);
+}
+
+/**
+ * Computes the merged `hasMoreMessages` flag for a same-room reload.
+ * When `prevSameRoom` already contains messages older than `loadedMsgs`
+ * (e.g. from earlier pagination), the server's `loadedHasMore` only describes
+ * whether messages exist before `loadedMsgs[0].id`, so `prevHasMore` is preserved.
+ */
+export function computeMergedHasMore(
+  prevSameRoom: ReadonlyArray<WorkroomMessage>,
+  loadedMsgs: ReadonlyArray<WorkroomMessage>,
+  prevHasMore: boolean,
+  loadedHasMore: boolean
+): boolean {
+  if (prevSameRoom.length === 0) {
+    return loadedHasMore;
+  }
+  if (loadedMsgs.length === 0) {
+    return prevHasMore;
+  }
+  const prevOldestId = prevSameRoom.reduce((min, m) => Math.min(min, m.id), prevSameRoom[0]!.id);
+  const loadedOldestId = loadedMsgs.reduce((min, m) => Math.min(min, m.id), loadedMsgs[0]!.id);
+  if (prevOldestId < loadedOldestId) {
+    return prevHasMore;
+  }
+  return loadedHasMore;
+}
+
+export interface LoadWorkroomDetailOptions {
+  silent?: boolean;
+}
+
+export function resolveWorkroomEffectLoad(opts: {
+  selectedWorkroomId: string | null;
+  syncGeneration: number;
+  prevSyncGeneration: number;
+  initialMessagesProvided: boolean;
+  initialSelectedWorkroomId?: string | null;
+}): "clear" | "skip" | "load" | "silent_reload" {
+  const {
+    selectedWorkroomId,
+    syncGeneration,
+    prevSyncGeneration,
+    initialMessagesProvided,
+    initialSelectedWorkroomId,
+  } = opts;
+  if (!selectedWorkroomId) {
+    return "clear";
+  }
+  if (syncGeneration !== prevSyncGeneration) {
+    return "silent_reload";
+  }
+  if (initialMessagesProvided && selectedWorkroomId === initialSelectedWorkroomId) {
+    return "skip";
+  }
+  return "load";
+}
+
 export function upsertDraftJobInList(
   prev: ReadonlyArray<CoworkerDraftJob>,
   job: CoworkerDraftJob,
@@ -239,6 +321,8 @@ export async function fetchWorkroomDetail(opts: {
   activeMachineId: string;
   isOnline: boolean;
   roomId: string;
+  silent?: boolean;
+  getMessages?: () => ReadonlyArray<WorkroomMessage>;
   refs: Pick<
     CoworkersLoadRefs,
     | "unmountedRef"
@@ -252,8 +336,10 @@ export async function fetchWorkroomDetail(opts: {
   setLoadingMoreMessages: (loading: boolean) => void;
   setRoomActionErr: (err: string) => void;
   setSelectedWorkroomDetail: (room: WorkroomSummary | null) => void;
-  setMessages: (messages: WorkroomMessage[]) => void;
-  setHasMoreMessages: (hasMore: boolean) => void;
+  setMessages: (
+    updater: WorkroomMessage[] | ((prev: WorkroomMessage[]) => WorkroomMessage[])
+  ) => void;
+  setHasMoreMessages: (updater: boolean | ((prev: boolean) => boolean)) => void;
   setWorkrooms: (updater: (prev: WorkroomSummary[]) => WorkroomSummary[]) => void;
 }): Promise<void> {
   const {
@@ -261,6 +347,8 @@ export async function fetchWorkroomDetail(opts: {
     activeMachineId,
     isOnline,
     roomId,
+    silent = false,
+    getMessages,
     refs,
     recordSeenMessages,
     setLoadingRoom,
@@ -278,8 +366,15 @@ export async function fetchWorkroomDetail(opts: {
     setLoadingRoom(false);
     return;
   }
-  setLoadingRoom(true);
-  setRoomActionErr("");
+  const hasExistingSameRoomMessages = (getMessages?.() ?? []).some(
+    (m) => m.room_id === roomId
+  );
+  if (!silent && !hasExistingSameRoomMessages) {
+    setLoadingRoom(true);
+  }
+  if (!silent) {
+    setRoomActionErr("");
+  }
   try {
     const resp = await client.getWorkroom(activeMachineId, { room_id: roomId, limit: 80 });
     if (
@@ -290,14 +385,29 @@ export async function fetchWorkroomDetail(opts: {
       return;
     }
     if (resp.error) {
-      setRoomActionErr(resp.error.message);
+      if (!silent) {
+        setRoomActionErr(resp.error.message);
+      }
     } else if (resp.payload) {
       const loadedMsgs = resp.payload.messages ?? [];
       recordSeenMessages(roomId, loadedMsgs);
       refs.workroomsInitializedForMachineRef.current = activeMachineId;
       setSelectedWorkroomDetail(resp.payload.workroom);
-      setMessages(loadedMsgs);
-      setHasMoreMessages(Boolean(resp.payload.has_more));
+      const prevSameRoom = (getMessages?.() ?? []).filter((m) => m.room_id === roomId);
+      setMessages((prev) =>
+        mergeWorkroomMessages(
+          prev.filter((m) => m.room_id === roomId),
+          loadedMsgs
+        )
+      );
+      setHasMoreMessages((prevHasMore) =>
+        computeMergedHasMore(
+          prevSameRoom,
+          loadedMsgs,
+          prevHasMore,
+          Boolean(resp.payload!.has_more)
+        )
+      );
       setWorkrooms((prev) => mergeWorkroomInList(prev, resp.payload!.workroom));
     }
   } catch (e: unknown) {
@@ -308,7 +418,9 @@ export async function fetchWorkroomDetail(opts: {
     ) {
       return;
     }
-    setRoomActionErr(e instanceof Error ? e.message : "Failed to load workroom");
+    if (!silent) {
+      setRoomActionErr(e instanceof Error ? e.message : "Failed to load workroom");
+    }
   } finally {
     if (
       !refs.unmountedRef.current &&
@@ -440,6 +552,10 @@ export function useCoworkersData({
   onDraftJobCompletedRef.current = onDraftJobCompleted;
   const selectedWorkroomIdRef = useRef(selectedWorkroomId);
   selectedWorkroomIdRef.current = selectedWorkroomId;
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
+  const prevSnapshotSyncGenRef = useRef(syncGeneration);
+  const prevRoomSyncGenRef = useRef(syncGeneration);
   const unmountedRef = useRef(false);
   const loadAllSeqRef = useRef(0);
   const loadRoomSeqRef = useRef(0);
@@ -522,12 +638,14 @@ export function useCoworkersData({
   }, [client, activeMachineId, isOnline]);
 
   const loadWorkroomDetail = useCallback(
-    async (roomId: string) => {
+    async (roomId: string, opts?: LoadWorkroomDetailOptions) => {
       await fetchWorkroomDetail({
         client,
         activeMachineId,
         isOnline,
         roomId,
+        silent: opts?.silent,
+        getMessages: () => messagesRef.current,
         refs: {
           unmountedRef,
           loadRoomSeqRef,
@@ -569,25 +687,43 @@ export function useCoworkersData({
 
   // Initial load on machine change / reconnect
   useEffect(() => {
-    if (initialWorkrooms !== undefined || initialCoworkers !== undefined) {
+    const isSyncResync = syncGeneration !== prevSnapshotSyncGenRef.current;
+    prevSnapshotSyncGenRef.current = syncGeneration;
+    if (!isSyncResync && (initialWorkrooms !== undefined || initialCoworkers !== undefined)) {
       return;
     }
     void loadAll();
   }, [loadAll, syncGeneration, initialWorkrooms, initialCoworkers]);
 
-  // Load selected workroom messages & member detail
+  // Load selected workroom messages & member detail (and silently resync on reconnect/resume)
   useEffect(() => {
-    if (!selectedWorkroomId) {
+    const action = resolveWorkroomEffectLoad({
+      selectedWorkroomId,
+      syncGeneration,
+      prevSyncGeneration: prevRoomSyncGenRef.current,
+      initialMessagesProvided: initialMessages !== undefined,
+      initialSelectedWorkroomId,
+    });
+    prevRoomSyncGenRef.current = syncGeneration;
+    if (action === "clear") {
       setSelectedWorkroomDetail(null);
       setMessages([]);
       setHasMoreMessages(false);
       return;
     }
-    if (initialMessages !== undefined && selectedWorkroomId === initialSelectedWorkroomId) {
+    if (action === "skip") {
       return;
     }
-    void loadWorkroomDetail(selectedWorkroomId);
-  }, [selectedWorkroomId, loadWorkroomDetail, initialMessages, initialSelectedWorkroomId]);
+    void loadWorkroomDetail(selectedWorkroomId!, {
+      silent: action === "silent_reload",
+    });
+  }, [
+    selectedWorkroomId,
+    syncGeneration,
+    loadWorkroomDetail,
+    initialMessages,
+    initialSelectedWorkroomId,
+  ]);
 
   // Real-time WebSocket subscriptions
   useEffect(() => {

@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  EventCoworkerDraftJobUpdated,
+  EventCoworkerRosterUpdated,
   EventTaskAskOpened,
+  EventWorkroomMemberStatus,
+  EventWorkroomMessage,
+  EventWorkroomUpdated,
   type MachineInfo,
   type SessionSummary,
   type WireFrame,
@@ -9,6 +14,7 @@ import { executeSessionTeardown } from "../App.js";
 import {
   applyPendingPinOverridesToList,
   createPinMutationController,
+  isCoworkerOrWorkroomEvent,
   isFullSessionSummary,
   mergeMachineCapabilities,
   reduceMachineStatus,
@@ -406,6 +412,64 @@ describe("startFleetSyncSession teardown lifecycle", () => {
     // Reconcile interval must no longer fire after stop().
     await vi.advanceTimersByTimeAsync(90_000);
     expect(refreshAll).not.toHaveBeenCalled();
+  });
+
+  it("ignores coworker and workroom WS events instead of scheduling redundant fleet refreshes", () => {
+    const coworkerEvents = [
+      EventWorkroomMessage,
+      EventWorkroomMemberStatus,
+      EventWorkroomUpdated,
+      EventCoworkerRosterUpdated,
+      EventCoworkerDraftJobUpdated,
+    ];
+    for (const action of coworkerEvents) {
+      expect(isCoworkerOrWorkroomEvent(action)).toBe(true);
+    }
+    expect(isCoworkerOrWorkroomEvent("session.updated")).toBe(false);
+    expect(isCoworkerOrWorkroomEvent(undefined)).toBe(false);
+
+    let wsOnEvent: ((frame: WireFrame) => void) | null = null;
+    const scheduleRefresh = vi.fn();
+    const stop = startFleetSyncSession({
+      client: {
+        loadCachedSnapshot: vi.fn().mockResolvedValue(null),
+        connectWS: vi.fn((onEvent: (frame: WireFrame) => void) => {
+          wsOnEvent = onEvent;
+          return vi.fn();
+        }),
+      },
+      getSessions: () => ({}),
+      applyCachedSnapshot: vi.fn(),
+      refreshAll: vi.fn(async () => {}),
+      scheduleRefresh,
+      incrementSyncGeneration: vi.fn(),
+      applySessionUpdatedEvent: vi.fn(() => true),
+      applyMachineStatusEvent: vi.fn(() => false),
+      applySessionQueueUpdatedEvent: vi.fn(),
+      handleSessionRebound: vi.fn(),
+      onStopCleanup: vi.fn(),
+    });
+
+    for (const action of coworkerEvents) {
+      wsOnEvent!({
+        type: "event",
+        action,
+        machine_id: "m-1",
+        payload: { machine_id: "m-1" },
+      });
+    }
+    expect(scheduleRefresh).not.toHaveBeenCalled();
+
+    // Non-ignored unknown event still triggers scheduleRefresh
+    wsOnEvent!({
+      type: "event",
+      action: "custom.unhandled_event",
+      machine_id: "m-1",
+      payload: {},
+    });
+    expect(scheduleRefresh).toHaveBeenCalledTimes(1);
+
+    stop();
   });
 });
 

@@ -12,12 +12,15 @@ import {
   type WorkroomSummary,
 } from "@hydra/protocol";
 import {
+  computeMergedHasMore,
   dispatchCoworkersEventFrame,
   fetchCoworkersSnapshot,
   fetchOlderWorkroomMessages,
   fetchWorkroomDetail,
   mergeOlderWorkroomMessages,
+  mergeWorkroomMessages,
   pickDefaultWorkroomId,
+  resolveWorkroomEffectLoad,
   type CoworkersLoadRefs,
 } from "./useCoworkersData.js";
 
@@ -102,6 +105,83 @@ describe("pickDefaultWorkroomId & mergeOlderWorkroomMessages", () => {
     const older = [makeMessage({ id: 10 }), makeMessage({ id: 20 }), makeMessage({ id: 5 })];
     const merged = mergeOlderWorkroomMessages(prev, older);
     expect(merged.map((m) => m.id)).toEqual([5, 10, 20, 30]);
+  });
+
+  it("merges same-room messages monotonically by id while preserving older pages and newer WS arrivals", () => {
+    const prev = [
+      makeMessage({ id: 5, body_md: "paginated older" }),
+      makeMessage({ id: 10, body_md: "stale copy" }),
+      makeMessage({ id: 35, body_md: "concurrent WS arrival" }),
+    ];
+    const incoming = [
+      makeMessage({ id: 10, body_md: "fresh server copy" }),
+      makeMessage({ id: 20, body_md: "missed while backgrounded" }),
+      makeMessage({ id: 30, body_md: "also missed" }),
+    ];
+    const merged = mergeWorkroomMessages(prev, incoming);
+    expect(merged.map((m) => m.id)).toEqual([5, 10, 20, 30, 35]);
+    expect(merged.find((m) => m.id === 10)?.body_md).toBe("fresh server copy");
+    expect(merged.find((m) => m.id === 5)?.body_md).toBe("paginated older");
+    expect(merged.find((m) => m.id === 35)?.body_md).toBe("concurrent WS arrival");
+  });
+
+  it("preserves hasMoreMessages when paginated older messages precede the reloaded window", () => {
+    const paginatedPrev = [makeMessage({ id: 1 }), makeMessage({ id: 20 })];
+    const latestPage = [makeMessage({ id: 15 }), makeMessage({ id: 30 })];
+
+    // User already paginated to the very beginning (prevHasMore=false), even though server says
+    // there are messages before id 15 (loadedHasMore=true).
+    expect(computeMergedHasMore(paginatedPrev, latestPage, false, true)).toBe(false);
+    // If there were still older messages before id 1, preserve true.
+    expect(computeMergedHasMore(paginatedPrev, latestPage, true, false)).toBe(true);
+    // When the reloaded page starts at or before prev[0].id, adopt loadedHasMore.
+    expect(computeMergedHasMore([makeMessage({ id: 15 })], latestPage, true, false)).toBe(false);
+    expect(computeMergedHasMore([], latestPage, false, true)).toBe(true);
+    expect(computeMergedHasMore(paginatedPrev, [], true, false)).toBe(true);
+  });
+
+  it("resolves workroom effect loading for initial mount, room switch, and syncGeneration resync", () => {
+    expect(
+      resolveWorkroomEffectLoad({
+        selectedWorkroomId: null,
+        syncGeneration: 0,
+        prevSyncGeneration: 0,
+        initialMessagesProvided: false,
+      })
+    ).toBe("clear");
+
+    // Initial mount with initialMessages skips initial fetch
+    expect(
+      resolveWorkroomEffectLoad({
+        selectedWorkroomId: "wr-1",
+        syncGeneration: 0,
+        prevSyncGeneration: 0,
+        initialMessagesProvided: true,
+        initialSelectedWorkroomId: "wr-1",
+      })
+    ).toBe("skip");
+
+    // Subsequent syncGeneration increment triggers silent_reload even when initialMessages was set
+    expect(
+      resolveWorkroomEffectLoad({
+        selectedWorkroomId: "wr-1",
+        syncGeneration: 1,
+        prevSyncGeneration: 0,
+        initialMessagesProvided: true,
+        initialSelectedWorkroomId: "wr-1",
+      })
+    ).toBe("silent_reload");
+
+    // Normal mount / room switch triggers standard load
+    expect(
+      resolveWorkroomEffectLoad({
+        selectedWorkroomId: "wr-2",
+        syncGeneration: 1,
+        prevSyncGeneration: 1,
+        initialMessagesProvided: true,
+        initialSelectedWorkroomId: "wr-1",
+      })
+    ).toBe("load");
   });
 });
 
@@ -337,6 +417,83 @@ describe("sequence-guarded async loaders", () => {
     expect(setSelectedWorkroomDetail).not.toHaveBeenCalled();
     expect(setMessages).not.toHaveBeenCalled();
     expect(recordSeenMessages).not.toHaveBeenCalled();
+  });
+
+  it("silently reloads same room without loading flash, merges missed + concurrent WS messages, and preserves pagination", async () => {
+    let resolveRoom!: (v: unknown) => void;
+    const client = {
+      getWorkroom: vi.fn(
+        () =>
+          new Promise((resolve) => {
+            resolveRoom = resolve;
+          })
+      ),
+    };
+
+    const refs = makeRefs({ selectedWorkroomIdRef: { current: "wr-1" } });
+    // User already paginated back to id=1 (no more older messages) and has id=10
+    let messages: WorkroomMessage[] = [
+      makeMessage({ id: 1, room_id: "wr-1", body_md: "oldest" }),
+      makeMessage({ id: 10, room_id: "wr-1", body_md: "existing" }),
+    ];
+    let hasMore = false;
+    const loadingRoomCalls: boolean[] = [];
+    const seenByRoom = new Map<string, Set<number>>([["wr-1", new Set([1, 10])]]);
+    const recordSeenMessages = vi.fn((roomId: string, list: ReadonlyArray<Pick<WorkroomMessage, "id">>) => {
+      const set = seenByRoom.get(roomId) ?? new Set<number>();
+      for (const m of list) set.add(m.id);
+      seenByRoom.set(roomId, set);
+    });
+
+    const p = fetchWorkroomDetail({
+      client: client as never,
+      activeMachineId: "m1",
+      isOnline: true,
+      roomId: "wr-1",
+      silent: true,
+      getMessages: () => messages,
+      refs,
+      recordSeenMessages,
+      setLoadingRoom: (v) => loadingRoomCalls.push(v),
+      setLoadingMoreMessages: vi.fn(),
+      setRoomActionErr: vi.fn(),
+      setSelectedWorkroomDetail: vi.fn(),
+      setMessages: (updater) => {
+        messages = typeof updater === "function" ? updater(messages) : updater;
+      },
+      setHasMoreMessages: (updater) => {
+        hasMore = typeof updater === "function" ? updater(hasMore) : updater;
+      },
+      setWorkrooms: vi.fn(),
+    });
+
+    // While getWorkroom is in flight, a real-time WS message id=25 arrives
+    messages = [...messages, makeMessage({ id: 25, room_id: "wr-1", body_md: "live ws" })];
+    seenByRoom.get("wr-1")!.add(25);
+
+    // Server returns latest page [10, 15, 20] (missed 15 and 20) with has_more=true before id=10
+    resolveRoom({
+      payload: {
+        workroom: makeRoom({ id: "wr-1", message_count: 5 }),
+        messages: [
+          makeMessage({ id: 10, room_id: "wr-1", body_md: "existing" }),
+          makeMessage({ id: 15, room_id: "wr-1", body_md: "missed-1" }),
+          makeMessage({ id: 20, room_id: "wr-1", body_md: "missed-2" }),
+        ],
+        has_more: true,
+      },
+    });
+    await p;
+
+    // Never flashed loadingRoom=true
+    expect(loadingRoomCalls).not.toContain(true);
+    // Preserved paginated id=1, merged missed 15 & 20, preserved concurrent live WS id=25
+    expect(messages.map((m) => m.id)).toEqual([1, 10, 15, 20, 25]);
+    // Preserved hasMore=false because id=1 < loaded[0].id (10)
+    expect(hasMore).toBe(false);
+    // Newly fetched IDs recorded in seenMessageIdsByRoom
+    expect(seenByRoom.get("wr-1")?.has(15)).toBe(true);
+    expect(seenByRoom.get("wr-1")?.has(20)).toBe(true);
   });
 
   it("drops stale fetchOlderWorkroomMessages response when loadMoreSeqRef is bumped", async () => {

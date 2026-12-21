@@ -31,6 +31,7 @@ import {
   getHistoricalMemberSessions,
   markRoomMessageSeen,
   mergeWorkroomInList,
+  refreshCoworkersView,
 } from "./CoworkersView.js";
 
 function createMockClient(): HydraClient {
@@ -781,5 +782,44 @@ describe("CoworkersView state helpers", () => {
     );
     expectDisabledTag(offlineWakeHtml, "button", 'title="Pause autonomous turns"');
     expectDisabledTag(offlineWakeHtml, "input", 'placeholder="Send instructions to @staff-eng…"');
+  });
+
+  it("reloads both snapshot and active workroom detail on top Refresh in workrooms view", async () => {
+    const loadAll = vi.fn(async () => {});
+    const loadWorkroomDetail = vi.fn(async () => {});
+
+    await refreshCoworkersView({
+      subView: "workrooms",
+      selectedWorkroomId: "wr-needs-boss",
+      loadAll,
+      loadWorkroomDetail,
+    });
+    expect(loadAll).toHaveBeenCalledTimes(1);
+    expect(loadWorkroomDetail).toHaveBeenCalledTimes(1);
+    expect(loadWorkroomDetail).toHaveBeenCalledWith("wr-needs-boss", { silent: true });
+
+    // In roster sub-view, Refresh reloads only the snapshot
+    loadAll.mockClear();
+    loadWorkroomDetail.mockClear();
+    await refreshCoworkersView({
+      subView: "roster",
+      selectedWorkroomId: "wr-needs-boss",
+      loadAll,
+      loadWorkroomDetail,
+    });
+    expect(loadAll).toHaveBeenCalledTimes(1);
+    expect(loadWorkroomDetail).not.toHaveBeenCalled();
+
+    // When no workroom is selected, Refresh reloads only the snapshot
+    loadAll.mockClear();
+    loadWorkroomDetail.mockClear();
+    await refreshCoworkersView({
+      subView: "workrooms",
+      selectedWorkroomId: null,
+      loadAll,
+      loadWorkroomDetail,
+    });
+    expect(loadAll).toHaveBeenCalledTimes(1);
+    expect(loadWorkroomDetail).not.toHaveBeenCalled();
   });
 });
