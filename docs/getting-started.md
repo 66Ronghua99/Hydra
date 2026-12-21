@@ -28,18 +28,17 @@ Looking for a public VPS with Caddy or local-only mode? See [Self-Hosting & Buil
 ### Option A — CLI Installer (macOS & Linux)
 
 ```bash
-# Dedicated Hub only:
-curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install.sh | bash -s -- --role hub
+# Interactive setup wizard (choose Hub, Worker, or Rootless Shared Linux):
+curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/dev/scripts/install.sh | bash
+
+# Or pass the role directly:
+curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/dev/scripts/install.sh | bash -s -- --role hub
 
 # Dedicated Hub + also enroll this same machine as a local Worker:
-curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install.sh | bash -s -- --role hub --with-worker
+curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/dev/scripts/install.sh | bash -s -- --role hub --with-worker
 ```
 
-To install from the latest `dev-latest` pre-release channel:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/dev/scripts/install.sh | bash -s -- --role hub --with-worker --channel dev
-```
+By default `--channel auto` picks the latest stable release and falls back to `dev-latest` when no stable release is published yet; pass `--channel release` or `--channel dev` to pin explicitly.
 
 What the installer does:
 - Downloads SHA-256 verified `hub` and `hydra` binaries into `~/.local/bin` (plus `agent-server` when `--with-worker` is set).
@@ -90,7 +89,7 @@ If you only want a quick menu-bar launcher on a laptop to open your remote Hub W
    - **Hydra Companion**: Choose **Add This Machine as a Worker** → 1-click SHA-256 install of `agent-server` & `hydra` → verify Owner Fingerprint & enter Pairing Token (piped over `stdin`) → select allowed workspace folders → 1-click **Install & Start Agent Service**.
    - **CLI Installer**:
      ```bash
-     curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install.sh | bash -s -- --role worker
+     curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/dev/scripts/install.sh | bash -s -- --role worker
      ```
 
 For shared no-`sudo` Linux servers, follow [Shared Linux Servers](shared-linux.md).
@@ -125,11 +124,11 @@ Both `scripts/install.sh` and **Hydra Companion** support optional proxy and HTT
 
 ```bash
 # Download via proxy (credentials are passed to curl via stdin `-K -`, never visible in argv/logs):
-curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install.sh | bash -s -- \
+curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/dev/scripts/install.sh | bash -s -- \
   --role worker --proxy http://127.0.0.1:7890
 
 # Download via an HTTPS GitHub mirror (must be https://, public host, no credentials):
-curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install.sh | bash -s -- \
+curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/dev/scripts/install.sh | bash -s -- \
   --role worker --mirror https://your-https-mirror.example.com
 ```
 

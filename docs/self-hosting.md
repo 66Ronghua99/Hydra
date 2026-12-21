@@ -19,7 +19,7 @@ curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/dev/scripts/insta
 Save the printed **TOTP Secret**, **Owner Public Key Fingerprint**, and **8 Recovery Codes**, then open `https://hub.example.com` and enroll dev machines with:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install.sh | bash -s -- \
+curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/dev/scripts/install.sh | bash -s -- \
   --role worker --hub https://hub.example.com
 ```
 

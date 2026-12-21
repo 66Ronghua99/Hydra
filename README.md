@@ -74,14 +74,10 @@ Download **Hydra Companion**: [macOS Apple Silicon (.dmg)](https://github.com/66
 
 ### CLI (macOS & Linux)
 ```bash
-# Personal Hub (your dedicated Mac or home server)
-curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install.sh | bash -s -- --role hub
-
-# Dev machine (Mac or Linux worker)
-curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install.sh | bash -s -- --role worker
+curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/dev/scripts/install.sh | bash
 ```
 
-See the [Getting Started Guide](docs/getting-started.md) for Tailscale setup, shared Linux servers without `sudo`, proxy/mirrors, and uninstall.
+The interactive installer walks you through setting up a personal Hub, a desktop Worker, or a shared Linux server without `sudo`. See the [Getting Started Guide](docs/getting-started.md) for Tailscale setup, proxy/mirrors, and uninstall.
 
 ### Mobile (iOS & Android)
 Open your private Hub URL—or scan the QR code from Hydra Companion—on your phone, then tap **Add to Home Screen** to use Hydra as a full-screen PWA. [Mobile setup →](docs/getting-started.md#mobile-pwa)

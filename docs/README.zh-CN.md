@@ -74,14 +74,10 @@
 
 ### 命令行安装（macOS & Linux）
 ```bash
-# 部署个人中央 Hub（运行在你的独占 Mac 或家用主机上）
-curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install.sh | bash -s -- --role hub
-
-# 接入开发机（Mac 或个人 Linux 节点）
-curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install.sh | bash -s -- --role worker
+curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/dev/scripts/install.sh | bash
 ```
 
-Tailscale 前置配置、无 `sudo` 共享 Linux 接入、代理/镜像加速与完整卸载说明，请参阅 [快速上手指南](getting-started.md)。
+交互式安装向导会引导配置个人 Hub、桌面 Worker 或无 `sudo` 共享 Linux 节点；Tailscale 前置配置、代理/镜像加速与安全卸载说明请参阅 [快速上手指南](getting-started.md)。
 
 ### 手机端（iOS & Android）
 在手机浏览器打开你的私有 Hub 链接（或扫描桌面伴侣中的二维码），选择 **添加到主屏幕** 即可作为全屏 PWA 使用。[手机端配置 →](getting-started.md#mobile-pwa)
