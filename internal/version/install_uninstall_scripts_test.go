@@ -399,6 +399,7 @@ exit 0
 			"PATH=" + shims + ":/usr/bin:/bin",
 			"HYDRA_INSTALL_OS=Linux",
 			"HYDRA_INSTALL_ARCH=x86_64",
+			"HYDRA_INSTALL_ASSUME_LINGER=1",
 			"HYDRA_INSTALL_RELEASE_BASE_URL=" + srv.URL + "/releases",
 			"HYDRA_INSTALL_TAILSCALE_BASE_URL=" + srv.URL + "/ts",
 		}
@@ -789,8 +790,10 @@ exit 0
 		cfgDir := filepath.Join(home, ".hydra")
 		shims := filepath.Join(tmp, "shims")
 		tmuxEnvLog := filepath.Join(tmp, "tmux-env.log")
+		tmuxTmp := filepath.Join(home, "tmux-tmp")
 		_ = os.MkdirAll(shims, 0o700)
 		_ = os.MkdirAll(binDir, 0o700)
+		_ = os.MkdirAll(tmuxTmp, 0o700)
 		_ = os.WriteFile(filepath.Join(binDir, "tailscale"), goodBin, 0o700)
 		_ = os.WriteFile(filepath.Join(binDir, "tailscaled"), goodBin, 0o700)
 		fakeTmux := fmt.Sprintf(`#!/bin/sh
@@ -806,11 +809,11 @@ exit 0
 		cmd := exec.Command("bash", installSh, "--role", "worker", "--rootless", "--bin-dir", binDir, "--config-dir", cfgDir, "--start-tmux")
 		cmd.Env = []string{
 			"HOME=" + home,
+			"TMUX_TMPDIR=" + tmuxTmp,
 			"PATH=" + shims + ":/usr/bin:/bin",
 			"HYDRA_INSTALL_OS=Linux",
 			"HYDRA_INSTALL_ARCH=x86_64",
 			"HYDRA_INSTALL_RELEASE_BASE_URL=" + srv.URL,
-			"HYDRA_INSTALL_ALLOW_SANDBOX_START=1",
 			"HYDRA_ENROLL_TOKEN=super_secret_tok",
 			"HYDRA_PASSWORD=super_secret_pw",
 			"HYDRA_VAULT_PASSPHRASE=super_secret_vault",
@@ -861,6 +864,9 @@ func TestUninstallSandboxedHomeSkipsLiveServiceControl(t *testing.T) {
 		if !strings.Contains(string(out), "Skipping macOS launchctl bootout") {
 			t.Fatalf("expected sandboxed Darwin uninstall to skip launchctl bootout, got:\n%s", string(out))
 		}
+		if !strings.Contains(string(out), "Skipping tmux session stop") {
+			t.Fatalf("expected sandboxed Darwin uninstall to skip tmux session stop, got:\n%s", string(out))
+		}
 		if _, err := os.Stat(filepath.Join(agentsDir, "com.hydra.hub.plist")); !os.IsNotExist(err) {
 			t.Fatalf("expected sandbox plist removed")
 		}
@@ -872,42 +878,220 @@ func TestUninstallSandboxedHomeSkipsLiveServiceControl(t *testing.T) {
 		}
 	}
 
-	// 2. Linux sandboxed HOME: must NOT invoke systemctl --user or tmux against real UID session.
+	// 2. Linux sandboxed HOME (and explicit HYDRA_NO_SERVICE_CTL=1 even with TMUX_TMPDIR):
+	//    must NOT invoke systemctl --user or tmux against real UID session.
+	for _, tc := range []struct {
+		name  string
+		extra []string
+	}{
+		{name: "temp_home_without_tmux_tmpdir"},
+		{name: "explicit_hydra_no_service_ctl_blocks_scoped_tmux", extra: []string{"HYDRA_NO_SERVICE_CTL=1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			home := filepath.Join(tmp, "linux-home")
+			binDir := filepath.Join(home, ".local", "bin")
+			cfgDir := filepath.Join(home, ".hydra")
+			unitDir := filepath.Join(home, ".config", "systemd", "user")
+			tmuxTmp := filepath.Join(home, "tmux-tmp")
+			shims := filepath.Join(tmp, "shims")
+			marker := filepath.Join(tmp, "live-service-touched")
+			_ = os.MkdirAll(binDir, 0o700)
+			_ = os.MkdirAll(cfgDir, 0o700)
+			_ = os.MkdirAll(unitDir, 0o700)
+			_ = os.MkdirAll(tmuxTmp, 0o700)
+			_ = os.MkdirAll(shims, 0o700)
+			_ = os.WriteFile(filepath.Join(binDir, "agent-server"), []byte("#!/bin/sh\n"), 0o755)
+			_ = os.WriteFile(filepath.Join(unitDir, "hydra-agent.service"), []byte("[Unit]\n"), 0o644)
+			sentinel := []byte("#!/bin/sh\necho touched >> " + marker + "\nexit 0\n")
+			_ = os.WriteFile(filepath.Join(shims, "systemctl"), sentinel, 0o700)
+			_ = os.WriteFile(filepath.Join(shims, "tmux"), sentinel, 0o700)
+
+			cmd := exec.Command("bash", uninstallSh, "--bin-dir", binDir, "--config-dir", cfgDir)
+			env := []string{"HOME=" + home, "PATH=" + shims + ":/usr/bin:/bin", "HYDRA_INSTALL_OS=Linux"}
+			if len(tc.extra) > 0 {
+				env = append(env, "TMUX_TMPDIR="+tmuxTmp)
+				env = append(env, tc.extra...)
+			}
+			cmd.Env = env
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("Linux sandboxed uninstall failed: %v\n%s", err, string(out))
+			}
+			if !strings.Contains(string(out), "Skipping systemd --user service stop") {
+				t.Fatalf("expected sandboxed Linux uninstall to skip systemctl, got:\n%s", string(out))
+			}
+			if !strings.Contains(string(out), "Skipping tmux session stop") {
+				t.Fatalf("expected sandboxed Linux uninstall to skip tmux, got:\n%s", string(out))
+			}
+			if _, err := os.Stat(marker); !os.IsNotExist(err) {
+				t.Fatalf("sandboxed uninstall must not invoke live systemctl or tmux")
+			}
+			if _, err := os.Stat(filepath.Join(unitDir, "hydra-agent.service")); !os.IsNotExist(err) {
+				t.Fatalf("expected sandbox systemd unit removed")
+			}
+			if _, err := os.Stat(filepath.Join(binDir, "agent-server")); !os.IsNotExist(err) {
+				t.Fatalf("expected sandbox agent-server binary removed")
+			}
+		})
+	}
+
+	// 3. Sandboxed install.sh WITHOUT --no-start (Darwin + Linux + Linux rootless --start-tmux):
+	//    must print skip message and NEVER invoke launchctl, systemctl --user, or global tmux.
+	installSh := filepath.Join(root, "scripts", "install.sh")
+	fakeAgentBin := []byte("#!/bin/sh\nexit 0\n")
+	fakeHydraBin := []byte("#!/bin/sh\nif [ \"$1\" = \"setup\" ] && [ \"$3\" = \"hub\" ]; then\n  echo '  Hub HTTPS URL: https://sandbox-hub.tailnet.ts.net'\nfi\nexit 0\n")
+	hubTar, hubSum := buildTarGz(t, []tarEntrySpec{{Name: "hub", Mode: 0o755, Body: fakeAgentBin}})
+	agentTar, agentSum := buildTarGz(t, []tarEntrySpec{
+		{Name: "agent-server", Mode: 0o755, Body: fakeAgentBin},
+		{Name: "hydra", Mode: 0o755, Body: fakeHydraBin},
+	})
+	sumText := fmt.Sprintf("%s  hydra-hub-darwin-arm64.tar.gz\n%s  hydra-agent-darwin-arm64.tar.gz\n%s  hydra-hub-linux-amd64.tar.gz\n%s  hydra-agent-linux-amd64.tar.gz\n",
+		hubSum, agentSum, hubSum, agentSum)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch filepath.Base(r.URL.Path) {
+		case "checksums.txt":
+			_, _ = w.Write([]byte(sumText))
+		case "hydra-hub-darwin-arm64.tar.gz", "hydra-hub-linux-amd64.tar.gz":
+			_, _ = w.Write(hubTar)
+		case "hydra-agent-darwin-arm64.tar.gz", "hydra-agent-linux-amd64.tar.gz":
+			_, _ = w.Write(agentTar)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// 3a. Darwin install.sh --role hub WITHOUT --no-start
 	{
 		tmp := t.TempDir()
-		home := filepath.Join(tmp, "linux-home")
+		home := filepath.Join(tmp, "darwin-install")
 		binDir := filepath.Join(home, ".local", "bin")
 		cfgDir := filepath.Join(home, ".hydra")
-		unitDir := filepath.Join(home, ".config", "systemd", "user")
+		shims := filepath.Join(tmp, "shims")
+		_ = os.MkdirAll(shims, 0o700)
+		_ = os.WriteFile(filepath.Join(shims, "tailscale"), fakeAgentBin, 0o700)
+
+		cmd := exec.Command("bash", installSh, "--role", "hub", "--bin-dir", binDir, "--config-dir", cfgDir, "--yes")
+		cmd.Env = []string{
+			"HOME=" + home,
+			"PATH=" + shims + ":/usr/bin:/bin",
+			"HYDRA_INSTALL_OS=Darwin",
+			"HYDRA_INSTALL_ARCH=arm64",
+			"HYDRA_INSTALL_RELEASE_BASE_URL=" + srv.URL,
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("Darwin sandboxed install without --no-start failed: %v\n%s", err, string(out))
+		}
+		if !strings.Contains(string(out), "Skipping macOS launchctl service start") {
+			t.Fatalf("expected Darwin sandboxed install to skip launchctl, got:\n%s", string(out))
+		}
+	}
+
+	// 3b. Linux install.sh --role worker --rootless --start-tmux WITHOUT --no-start and WITHOUT TMUX_TMPDIR
+	{
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "linux-install")
+		binDir := filepath.Join(home, ".local", "bin")
+		cfgDir := filepath.Join(home, ".hydra")
 		shims := filepath.Join(tmp, "shims")
 		marker := filepath.Join(tmp, "live-service-touched")
-		_ = os.MkdirAll(binDir, 0o700)
-		_ = os.MkdirAll(cfgDir, 0o700)
-		_ = os.MkdirAll(unitDir, 0o700)
 		_ = os.MkdirAll(shims, 0o700)
-		_ = os.WriteFile(filepath.Join(binDir, "agent-server"), []byte("#!/bin/sh\n"), 0o755)
-		_ = os.WriteFile(filepath.Join(unitDir, "hydra-agent.service"), []byte("[Unit]\n"), 0o644)
+		_ = os.MkdirAll(binDir, 0o700)
+		_ = os.WriteFile(filepath.Join(binDir, "tailscale"), fakeAgentBin, 0o700)
+		_ = os.WriteFile(filepath.Join(binDir, "tailscaled"), fakeAgentBin, 0o700)
 		sentinel := []byte("#!/bin/sh\necho touched >> " + marker + "\nexit 0\n")
 		_ = os.WriteFile(filepath.Join(shims, "systemctl"), sentinel, 0o700)
 		_ = os.WriteFile(filepath.Join(shims, "tmux"), sentinel, 0o700)
+
+		cmd := exec.Command("bash", installSh, "--role", "worker", "--rootless", "--bin-dir", binDir, "--config-dir", cfgDir, "--start-tmux")
+		cmd.Env = []string{
+			"HOME=" + home,
+			"PATH=" + shims + ":/usr/bin:/bin",
+			"HYDRA_INSTALL_OS=Linux",
+			"HYDRA_INSTALL_ARCH=x86_64",
+			"HYDRA_INSTALL_RELEASE_BASE_URL=" + srv.URL,
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("Linux sandboxed rootless install without --no-start failed: %v\n%s", err, string(out))
+		}
+		if !strings.Contains(string(out), "Skipping tmux session start") {
+			t.Fatalf("expected Linux sandboxed rootless install to skip global tmux, got:\n%s", string(out))
+		}
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Fatalf("sandboxed Linux install must not invoke live systemctl or global tmux")
+		}
+	}
+
+	// 3c. Linux install.sh --role worker (standard) WITHOUT --no-start: must skip systemctl --user
+	{
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "linux-std-install")
+		binDir := filepath.Join(home, ".local", "bin")
+		cfgDir := filepath.Join(home, ".hydra")
+		shims := filepath.Join(tmp, "shims")
+		marker := filepath.Join(tmp, "live-service-touched")
+		_ = os.MkdirAll(shims, 0o700)
+		_ = os.WriteFile(filepath.Join(shims, "tailscale"), fakeAgentBin, 0o700)
+		sentinel := []byte("#!/bin/sh\necho touched >> " + marker + "\nexit 0\n")
+		_ = os.WriteFile(filepath.Join(shims, "systemctl"), sentinel, 0o700)
+
+		cmd := exec.Command("bash", installSh, "--role", "worker", "--bin-dir", binDir, "--config-dir", cfgDir)
+		cmd.Env = []string{
+			"HOME=" + home,
+			"PATH=" + shims + ":/usr/bin:/bin",
+			"HYDRA_INSTALL_OS=Linux",
+			"HYDRA_INSTALL_ARCH=x86_64",
+			"HYDRA_INSTALL_RELEASE_BASE_URL=" + srv.URL,
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("Linux sandboxed standard worker install without --no-start failed: %v\n%s", err, string(out))
+		}
+		if !strings.Contains(string(out), "Skipping systemd --user service start") {
+			t.Fatalf("expected Linux sandboxed standard worker install to skip systemctl, got:\n%s", string(out))
+		}
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Fatalf("sandboxed Linux standard worker install must not invoke live systemctl")
+		}
+	}
+
+	// 4. Temp-dir HOME under /tmp with broken/missing dscl & getent must still fail-closed as sandboxed.
+	{
+		tmpDir, err := os.MkdirTemp("/tmp", "hydra-sandbox-fc-*")
+		if err != nil {
+			t.Fatalf("MkdirTemp /tmp: %v", err)
+		}
+		defer os.RemoveAll(tmpDir)
+		home := filepath.Join(tmpDir, "home")
+		binDir := filepath.Join(home, ".local", "bin")
+		cfgDir := filepath.Join(home, ".hydra")
+		_ = os.MkdirAll(binDir, 0o700)
+		_ = os.MkdirAll(cfgDir, 0o700)
+		shims := filepath.Join(tmpDir, "shims")
+		marker := filepath.Join(tmpDir, "touched")
+		_ = os.MkdirAll(shims, 0o700)
+		sentinel := []byte("#!/bin/sh\necho touched >> " + marker + "\nexit 0\n")
+		_ = os.WriteFile(filepath.Join(shims, "systemctl"), sentinel, 0o700)
+		_ = os.WriteFile(filepath.Join(shims, "tmux"), sentinel, 0o700)
+		// Shadow dscl and getent to always fail so only fail-closed temp-path guard can save us.
+		failBin := []byte("#!/bin/sh\nexit 1\n")
+		_ = os.WriteFile(filepath.Join(shims, "dscl"), failBin, 0o700)
+		_ = os.WriteFile(filepath.Join(shims, "getent"), failBin, 0o700)
 
 		cmd := exec.Command("bash", uninstallSh, "--bin-dir", binDir, "--config-dir", cfgDir)
 		cmd.Env = []string{"HOME=" + home, "PATH=" + shims + ":/usr/bin:/bin", "HYDRA_INSTALL_OS=Linux"}
 		out, err := cmd.CombinedOutput()
 		if err != nil {
-			t.Fatalf("Linux sandboxed uninstall failed: %v\n%s", err, string(out))
+			t.Fatalf("/tmp fail-closed uninstall failed: %v\n%s", err, string(out))
 		}
-		if !strings.Contains(string(out), "Skipping systemd --user service stop") {
-			t.Fatalf("expected sandboxed Linux uninstall to skip systemctl, got:\n%s", string(out))
+		if !strings.Contains(string(out), "Skipping systemd --user service stop") || !strings.Contains(string(out), "Skipping tmux session stop") {
+			t.Fatalf("expected fail-closed skip notices for /tmp HOME, got:\n%s", string(out))
 		}
 		if _, err := os.Stat(marker); !os.IsNotExist(err) {
-			t.Fatalf("sandboxed uninstall must not invoke live systemctl or tmux")
-		}
-		if _, err := os.Stat(filepath.Join(unitDir, "hydra-agent.service")); !os.IsNotExist(err) {
-			t.Fatalf("expected sandbox systemd unit removed")
-		}
-		if _, err := os.Stat(filepath.Join(binDir, "agent-server")); !os.IsNotExist(err) {
-			t.Fatalf("expected sandbox agent-server binary removed")
+			t.Fatalf("/tmp HOME must fail-closed without invoking systemctl or tmux")
 		}
 	}
 }

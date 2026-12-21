@@ -929,11 +929,14 @@ EOF
       mv -f "${tmp_plist}" "${plist_path}"
       echo "Installed macOS Hub LaunchAgent: ${plist_path}"
       if [[ "${DO_START}" == "1" ]]; then
-        ensure_service_start_not_sandboxed
-        local uid_num
-        uid_num="$(id -u)"
-        /bin/launchctl bootout "gui/${uid_num}/com.hydra.hub" >/dev/null 2>&1 || true
-        /bin/launchctl bootstrap "gui/${uid_num}" "${plist_path}"
+        if is_sandboxed_home; then
+          echo "Skipping macOS launchctl service start: sandboxed HOME ('${HOME}') or HYDRA_NO_SERVICE_CTL=1; preserving live user services."
+        else
+          local uid_num
+          uid_num="$(id -u)"
+          /bin/launchctl bootout "gui/${uid_num}/com.hydra.hub" >/dev/null 2>&1 || true
+          /bin/launchctl bootstrap "gui/${uid_num}" "${plist_path}"
+        fi
       fi
       ;;
 
@@ -971,15 +974,18 @@ EOF
       chmod 0644 "${tmp_unit}"
       mv -f "${tmp_unit}" "${unit_path}"
       echo "Installed Linux Hub systemd user unit: ${unit_path}"
-      if [[ "${DO_START}" == "1" ]] && command -v systemctl >/dev/null 2>&1; then
-        ensure_service_start_not_sandboxed
-        systemctl --user daemon-reload
-        systemctl --user enable --now hydra-hub.service >/dev/null
+      if [[ "${DO_START}" == "1" ]]; then
+        if is_sandboxed_home; then
+          echo "Skipping systemd --user service start: sandboxed HOME ('${HOME}') or HYDRA_NO_SERVICE_CTL=1; preserving live user services."
+        elif command -v systemctl >/dev/null 2>&1; then
+          systemctl --user daemon-reload
+          systemctl --user enable --now hydra-hub.service >/dev/null
+        fi
       fi
       ;;
   esac
 
-  if [[ "${DO_START}" == "1" ]]; then
+  if [[ "${DO_START}" == "1" ]] && ! is_sandboxed_home; then
     local ok_health=0
     for _ in 1 2 3 4 5 6 7 8 9 10; do
       if curl -fsS --max-time 2 "http://${addr}/healthz" >/dev/null 2>&1; then
@@ -1057,11 +1063,14 @@ EOF
       mv -f "${tmp_plist}" "${plist_path}"
       echo "Installed macOS Agent LaunchAgent: ${plist_path}"
       if [[ "${DO_START}" == "1" ]]; then
-        ensure_service_start_not_sandboxed
-        local uid_num
-        uid_num="$(id -u)"
-        /bin/launchctl bootout "gui/${uid_num}/com.hydra.agent" >/dev/null 2>&1 || true
-        /bin/launchctl bootstrap "gui/${uid_num}" "${plist_path}"
+        if is_sandboxed_home; then
+          echo "Skipping macOS launchctl service start: sandboxed HOME ('${HOME}') or HYDRA_NO_SERVICE_CTL=1; preserving live user services."
+        else
+          local uid_num
+          uid_num="$(id -u)"
+          /bin/launchctl bootout "gui/${uid_num}/com.hydra.agent" >/dev/null 2>&1 || true
+          /bin/launchctl bootstrap "gui/${uid_num}" "${plist_path}"
+        fi
       fi
       ;;
 
@@ -1097,10 +1106,13 @@ EOF
       chmod 0644 "${tmp_unit}"
       mv -f "${tmp_unit}" "${unit_path}"
       echo "Installed Linux Agent systemd user unit: ${unit_path}"
-      if [[ "${DO_START}" == "1" ]] && command -v systemctl >/dev/null 2>&1; then
-        ensure_service_start_not_sandboxed
-        systemctl --user daemon-reload
-        systemctl --user enable --now hydra-agent.service >/dev/null
+      if [[ "${DO_START}" == "1" ]]; then
+        if is_sandboxed_home; then
+          echo "Skipping systemd --user service start: sandboxed HOME ('${HOME}') or HYDRA_NO_SERVICE_CTL=1; preserving live user services."
+        elif command -v systemctl >/dev/null 2>&1; then
+          systemctl --user daemon-reload
+          systemctl --user enable --now hydra-agent.service >/dev/null
+        fi
       fi
       ;;
   esac
@@ -1139,11 +1151,24 @@ EOF
   chmod 0644 "${tmp_unit}"
   mv -f "${tmp_unit}" "${unit_path}"
   echo "Installed Linux Rootless Tailscaled systemd user unit: ${unit_path}"
-  if [[ "${DO_START}" == "1" ]] && command -v systemctl >/dev/null 2>&1; then
-    ensure_service_start_not_sandboxed
-    systemctl --user daemon-reload
-    systemctl --user enable --now hydra-tailscaled.service >/dev/null
+  if [[ "${DO_START}" == "1" ]]; then
+    if is_sandboxed_home; then
+      echo "Skipping systemd --user service start: sandboxed HOME ('${HOME}') or HYDRA_NO_SERVICE_CTL=1; preserving live user services."
+    elif command -v systemctl >/dev/null 2>&1; then
+      systemctl --user daemon-reload
+      systemctl --user enable --now hydra-tailscaled.service >/dev/null
+    fi
   fi
+}
+
+is_temp_sandbox_path() {
+  local p="${1%/}"
+  case "${p}" in
+    /tmp|/tmp/*|/private/tmp|/private/tmp/*|/var/folders|/var/folders/*|/private/var/folders|/private/var/folders/*)
+      return 0
+      ;;
+  esac
+  return 1
 }
 
 resolve_real_user_home() {
@@ -1153,7 +1178,9 @@ resolve_real_user_home() {
   local real_home=""
   case "$(uname -s)" in
     Darwin)
-      real_home="$(dscl . -read "/Users/${user_name}" NFSHomeDirectory 2>/dev/null | awk '{print $2; exit}' || true)"
+      local dscl_bin="dscl"
+      [[ -x "/usr/bin/dscl" ]] && dscl_bin="/usr/bin/dscl"
+      real_home="$("${dscl_bin}" . -read "/Users/${user_name}" NFSHomeDirectory 2>/dev/null | awk '{print $2; exit}' || true)"
       ;;
     *)
       if command -v getent >/dev/null 2>&1; then
@@ -1167,33 +1194,49 @@ resolve_real_user_home() {
   printf '%s\n' "${real_home%/}"
 }
 
+# Strictly fail-closed sandbox detector:
+# Returns 0 (sandboxed / live service control forbidden) when:
+#  - HYDRA_NO_SERVICE_CTL=1 is set;
+#  - HOME (or its canonical pwd -P) is under /tmp, /private/tmp, /var/folders, or /private/var/folders;
+#  - real login home cannot be resolved via dscl/getent/passwd (fail-closed); or
+#  - canonical HOME differs from canonical real login home.
 is_sandboxed_home() {
-  local real_home=""
-  real_home="$(resolve_real_user_home || true)"
-  [[ -n "${real_home}" ]] || return 1
-  local cur_home="${HOME%/}"
-  if [[ "${cur_home}" == "${real_home}" ]]; then
-    return 1
-  fi
-  if [[ -d "${cur_home}" && -d "${real_home}" ]]; then
-    local cur_phys="" real_phys=""
-    cur_phys="$(cd -P "${cur_home}" 2>/dev/null && pwd -P || true)"
-    real_phys="$(cd -P "${real_home}" 2>/dev/null && pwd -P || true)"
-    if [[ -n "${cur_phys}" && "${cur_phys}" == "${real_phys}" ]]; then
-      return 1
-    fi
-  fi
-  return 0
-}
-
-ensure_service_start_not_sandboxed() {
-  if [[ "${HYDRA_INSTALL_ALLOW_SANDBOX_START:-0}" == "1" ]]; then
+  if [[ "${HYDRA_NO_SERVICE_CTL:-0}" == "1" ]]; then
     return 0
   fi
-  if is_sandboxed_home; then
-    echo "Error: refusing to start or modify live user services while HOME ('${HOME}') differs from login home; pass --no-start for sandboxed installs." >&2
-    exit 1
+  local cur_home="${HOME%/}"
+  if is_temp_sandbox_path "${cur_home}"; then
+    return 0
   fi
+  local cur_phys=""
+  if [[ -d "${cur_home}" ]]; then
+    cur_phys="$(cd -P "${cur_home}" 2>/dev/null && pwd -P || true)"
+    if [[ -n "${cur_phys}" ]] && is_temp_sandbox_path "${cur_phys}"; then
+      return 0
+    fi
+  fi
+  local real_home=""
+  real_home="$(resolve_real_user_home || true)"
+  if [[ -z "${real_home}" || ! -d "${cur_home}" || ! -d "${real_home}" ]]; then
+    return 0
+  fi
+  local real_phys=""
+  real_phys="$(cd -P "${real_home}" 2>/dev/null && pwd -P || true)"
+  if [[ -z "${cur_phys}" || -z "${real_phys}" || "${cur_phys}" != "${real_phys}" ]]; then
+    return 0
+  fi
+  return 1
+}
+
+is_tmux_scoped_to_home() {
+  if [[ "${HYDRA_NO_SERVICE_CTL:-0}" == "1" ]]; then
+    return 1
+  fi
+  [[ -n "${TMUX_TMPDIR:-}" && -d "${TMUX_TMPDIR}" && ! -L "${TMUX_TMPDIR}" ]] || return 1
+  local real_tmux="" real_cur_home=""
+  real_tmux="$(cd -P "${TMUX_TMPDIR}" 2>/dev/null && pwd -P || true)"
+  real_cur_home="$(cd -P "${HOME}" 2>/dev/null && pwd -P || true)"
+  [[ -n "${real_tmux}" && -n "${real_cur_home}" && "${real_tmux}" == "${real_cur_home}/"* ]]
 }
 
 run_hydra_setup() {
@@ -1233,6 +1276,12 @@ except Exception:
 }
 
 check_linux_systemd_linger() {
+  if [[ "${HYDRA_INSTALL_ASSUME_LINGER:-0}" == "1" ]]; then
+    return 0
+  fi
+  if is_sandboxed_home; then
+    return 1
+  fi
   if ! command -v systemctl >/dev/null 2>&1; then
     return 1
   fi
@@ -1361,26 +1410,29 @@ else
       echo ""
       echo "Note: systemd user lingering is not active on this shared Linux host."
       if [[ "${START_TMUX}" == "1" && "${DO_START}" == "1" ]] && command -v tmux >/dev/null 2>&1; then
-        ensure_service_start_not_sandboxed
-        TMUX_CLEAN_ENV=(
-          env
-          -u HYDRA_ENROLL_TOKEN
-          -u HYDRA_PASSWORD
-          -u HYDRA_VAULT_PASSPHRASE
-          -u HYDRA_RUN_TOKEN
-          -u HYDRA_ROOM_TOKEN
-          -u ACTRLS_ENROLL_TOKEN
-          -u ACTRLS_PASSWORD
-          -u ACTRLS_VAULT_PASSPHRASE
-          -u ACTRLS_RUN_TOKEN
-        )
-        if ! "${TMUX_CLEAN_ENV[@]}" tmux has-session -t hydra-ts 2>/dev/null; then
-          "${TMUX_CLEAN_ENV[@]}" tmux new-session -d -s hydra-ts "${ROOTLESS_TSD_BIN}" --tun=userspace-networking "--socket=${TS_SOCK}" "--state=${TS_STATE}"
+        if is_sandboxed_home && ! is_tmux_scoped_to_home; then
+          echo "Skipping tmux session start: sandboxed HOME ('${HOME}') or HYDRA_NO_SERVICE_CTL=1; preserving live user tmux sessions."
+        else
+          TMUX_CLEAN_ENV=(
+            env
+            -u HYDRA_ENROLL_TOKEN
+            -u HYDRA_PASSWORD
+            -u HYDRA_VAULT_PASSPHRASE
+            -u HYDRA_RUN_TOKEN
+            -u HYDRA_ROOM_TOKEN
+            -u ACTRLS_ENROLL_TOKEN
+            -u ACTRLS_PASSWORD
+            -u ACTRLS_VAULT_PASSPHRASE
+            -u ACTRLS_RUN_TOKEN
+          )
+          if ! "${TMUX_CLEAN_ENV[@]}" tmux has-session -t hydra-ts 2>/dev/null; then
+            "${TMUX_CLEAN_ENV[@]}" tmux new-session -d -s hydra-ts "${ROOTLESS_TSD_BIN}" --tun=userspace-networking "--socket=${TS_SOCK}" "--state=${TS_STATE}"
+          fi
+          if ! "${TMUX_CLEAN_ENV[@]}" tmux has-session -t hydra-agent 2>/dev/null; then
+            "${TMUX_CLEAN_ENV[@]}" tmux new-session -d -s hydra-agent "${BIN_DIR}/agent-server" serve --config-dir "${CONFIG_DIR}"
+          fi
+          echo "Started detached tmux sessions: hydra-ts and hydra-agent"
         fi
-        if ! "${TMUX_CLEAN_ENV[@]}" tmux has-session -t hydra-agent 2>/dev/null; then
-          "${TMUX_CLEAN_ENV[@]}" tmux new-session -d -s hydra-agent "${BIN_DIR}/agent-server" serve --config-dir "${CONFIG_DIR}"
-        fi
-        echo "Started detached tmux sessions: hydra-ts and hydra-agent"
       else
         echo "Start persistent background sessions with tmux (no sudo required):"
         echo "  tmux new-session -d -s hydra-ts $(shell_single_quote "${ROOTLESS_TSD_BIN}") --tun=userspace-networking $(shell_single_quote "--socket=${TS_SOCK}") $(shell_single_quote "--state=${TS_STATE}")"

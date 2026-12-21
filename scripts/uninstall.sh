@@ -221,6 +221,16 @@ safe_purge_config_dir() {
   echo "Purged Hydra data directory: ${target}"
 }
 
+is_temp_sandbox_path() {
+  local p="${1%/}"
+  case "${p}" in
+    /tmp|/tmp/*|/private/tmp|/private/tmp/*|/var/folders|/var/folders/*|/private/var/folders|/private/var/folders/*)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
 resolve_real_user_home() {
   local user_name=""
   user_name="$(id -un 2>/dev/null || true)"
@@ -228,7 +238,9 @@ resolve_real_user_home() {
   local real_home=""
   case "$(uname -s)" in
     Darwin)
-      real_home="$(dscl . -read "/Users/${user_name}" NFSHomeDirectory 2>/dev/null | awk '{print $2; exit}' || true)"
+      local dscl_bin="dscl"
+      [[ -x "/usr/bin/dscl" ]] && dscl_bin="/usr/bin/dscl"
+      real_home="$("${dscl_bin}" . -read "/Users/${user_name}" NFSHomeDirectory 2>/dev/null | awk '{print $2; exit}' || true)"
       ;;
     *)
       if command -v getent >/dev/null 2>&1; then
@@ -242,23 +254,48 @@ resolve_real_user_home() {
   printf '%s\n' "${real_home%/}"
 }
 
+# Strictly fail-closed sandbox detector:
+# Returns 0 (sandboxed / live service control forbidden) when:
+#  - HYDRA_NO_SERVICE_CTL=1 is set;
+#  - HOME (or its canonical pwd -P) is under /tmp, /private/tmp, /var/folders, or /private/var/folders;
+#  - real login home cannot be resolved via dscl/getent/passwd (fail-closed); or
+#  - canonical HOME differs from canonical real login home.
 is_sandboxed_home() {
-  local real_home=""
-  real_home="$(resolve_real_user_home || true)"
-  [[ -n "${real_home}" ]] || return 1
-  local cur_home="${HOME%/}"
-  if [[ "${cur_home}" == "${real_home}" ]]; then
-    return 1
+  if [[ "${HYDRA_NO_SERVICE_CTL:-0}" == "1" ]]; then
+    return 0
   fi
-  if [[ -d "${cur_home}" && -d "${real_home}" ]]; then
-    local cur_phys="" real_phys=""
+  local cur_home="${HOME%/}"
+  if is_temp_sandbox_path "${cur_home}"; then
+    return 0
+  fi
+  local cur_phys=""
+  if [[ -d "${cur_home}" ]]; then
     cur_phys="$(cd -P "${cur_home}" 2>/dev/null && pwd -P || true)"
-    real_phys="$(cd -P "${real_home}" 2>/dev/null && pwd -P || true)"
-    if [[ -n "${cur_phys}" && "${cur_phys}" == "${real_phys}" ]]; then
-      return 1
+    if [[ -n "${cur_phys}" ]] && is_temp_sandbox_path "${cur_phys}"; then
+      return 0
     fi
   fi
-  return 0
+  local real_home=""
+  real_home="$(resolve_real_user_home || true)"
+  if [[ -z "${real_home}" || ! -d "${cur_home}" || ! -d "${real_home}" ]]; then
+    return 0
+  fi
+  local real_phys=""
+  real_phys="$(cd -P "${real_home}" 2>/dev/null && pwd -P || true)"
+  if [[ -z "${cur_phys}" || -z "${real_phys}" || "${cur_phys}" != "${real_phys}" ]]; then
+    return 0
+  fi
+  return 1
+}
+
+is_tmux_scoped_to_home() {
+  if [[ "${HYDRA_NO_SERVICE_CTL:-0}" == "1" ]]; then
+    return 1
+  fi
+  [[ -n "${TMUX_TMPDIR:-}" && -d "${TMUX_TMPDIR}" && ! -L "${TMUX_TMPDIR}" ]] || return 1
+  local real_tmux=""
+  real_tmux="$(cd -P "${TMUX_TMPDIR}" 2>/dev/null && pwd -P || true)"
+  [[ -n "${real_tmux}" && "${real_tmux}" == "${REAL_HOME}/"* ]]
 }
 
 SANDBOXED_HOME=0
@@ -269,13 +306,13 @@ fi
 OS_RAW="${HYDRA_INSTALL_OS:-$(uname -s)}"
 
 # 1. Stop & remove user-level OS services (zero sudo).
-# Never touch live UID-global launchd/systemd services when HOME is overridden (e.g. sandboxed tests).
+# Never touch live UID-global launchd/systemd services when HOME is sandboxed or HYDRA_NO_SERVICE_CTL=1.
 case "${OS_RAW}" in
   Darwin)
     UID_NUM="$(id -u)"
     AGENTS_DIR="${HOME}/Library/LaunchAgents"
     if [[ "${SANDBOXED_HOME}" == "1" ]]; then
-      echo "Skipping macOS launchctl bootout: HOME ('${HOME}') differs from login home; preserving live user services."
+      echo "Skipping macOS launchctl bootout: sandboxed HOME ('${HOME}') or HYDRA_NO_SERVICE_CTL=1; preserving live user services."
     fi
     for label in com.hydra.agent com.hydra.hub; do
       if [[ "${SANDBOXED_HOME}" == "0" ]]; then
@@ -290,7 +327,7 @@ case "${OS_RAW}" in
   Linux)
     UNIT_DIR="${HOME}/.config/systemd/user"
     if [[ "${SANDBOXED_HOME}" == "1" ]]; then
-      echo "Skipping systemd --user service stop: HOME ('${HOME}') differs from login home; preserving live user services."
+      echo "Skipping systemd --user service stop: sandboxed HOME ('${HOME}') or HYDRA_NO_SERVICE_CTL=1; preserving live user services."
     fi
     for svc in hydra-agent.service hydra-hub.service hydra-tailscaled.service; do
       if [[ "${SANDBOXED_HOME}" == "0" ]] && command -v systemctl >/dev/null 2>&1; then
@@ -308,11 +345,11 @@ case "${OS_RAW}" in
 esac
 
 # 2. Stop managed rootless tmux sessions & private UDS tailscaled if running.
-# tmux uses a UID-global socket unless TMUX_TMPDIR is explicitly scoped inside HOME.
+# tmux uses a UID-global socket (/tmp/tmux-<uid>/default) unless TMUX_TMPDIR is explicitly scoped inside REAL_HOME.
 ALLOW_TMUX_STOP=0
 if [[ "${SANDBOXED_HOME}" == "0" ]]; then
   ALLOW_TMUX_STOP=1
-elif [[ -n "${TMUX_TMPDIR:-}" && "${TMUX_TMPDIR%/}" == "${HOME%/}/"* ]]; then
+elif is_tmux_scoped_to_home; then
   ALLOW_TMUX_STOP=1
 fi
 if [[ "${ALLOW_TMUX_STOP}" == "1" ]] && command -v tmux >/dev/null 2>&1; then
@@ -322,15 +359,24 @@ if [[ "${ALLOW_TMUX_STOP}" == "1" ]] && command -v tmux >/dev/null 2>&1; then
       echo "Stopped tmux session: ${sess}"
     fi
   done
+elif [[ "${SANDBOXED_HOME}" == "1" ]]; then
+  echo "Skipping tmux session stop: sandboxed HOME ('${HOME}') or HYDRA_NO_SERVICE_CTL=1; preserving live user tmux sessions."
 fi
 
 TS_SOCK="${CONFIG_DIR}/ts/tailscaled.sock"
-if [[ -S "${TS_SOCK}" ]] && command -v pgrep >/dev/null 2>&1; then
-  # Only terminate processes owned by current UID whose command line matches this exact private socket.
-  ESCAPED_TS_SOCK="$(escape_ere "${TS_SOCK}")"
-  while IFS= read -r pid; do
-    [[ -n "${pid}" ]] && kill "${pid}" 2>/dev/null || true
-  done < <(pgrep -u "$(id -u)" -f -- "--socket=${ESCAPED_TS_SOCK}" 2>/dev/null || true)
+if [[ "${HYDRA_NO_SERVICE_CTL:-0}" != "1" && -S "${TS_SOCK}" ]] && command -v pgrep >/dev/null 2>&1; then
+  # Only terminate processes owned by current UID whose command line matches this exact private socket
+  # AND whose socket directory canonically resides inside REAL_HOME.
+  TS_DIR_CANON=""
+  if [[ -d "${CONFIG_DIR}/ts" && ! -L "${CONFIG_DIR}/ts" ]]; then
+    TS_DIR_CANON="$(cd -P "${CONFIG_DIR}/ts" 2>/dev/null && pwd -P || true)"
+  fi
+  if [[ -n "${TS_DIR_CANON}" && "${TS_DIR_CANON}" == "${REAL_HOME}/"* ]]; then
+    ESCAPED_TS_SOCK="$(escape_ere "${TS_SOCK}")"
+    while IFS= read -r pid; do
+      [[ -n "${pid}" ]] && kill "${pid}" 2>/dev/null || true
+    done < <(pgrep -u "$(id -u)" -f -- "--socket=${ESCAPED_TS_SOCK}" 2>/dev/null || true)
+  fi
 fi
 
 # 3. Remove whitelisted managed Hydra binaries in BIN_DIR.
