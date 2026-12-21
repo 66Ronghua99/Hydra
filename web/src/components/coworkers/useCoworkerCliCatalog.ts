@@ -23,8 +23,19 @@ export function getAvailableEffortsForModel(
   const activeModel = trimmedModel
     ? catalog.models.find((m) => m.id === trimmedModel) ?? null
     : null;
-  if (activeModel?.supported_efforts && activeModel.supported_efforts.length > 0) {
-    return activeModel.supported_efforts;
+  if (activeModel) {
+    if (
+      activeModel.supported_efforts &&
+      activeModel.supported_efforts.length > 0
+    ) {
+      return activeModel.supported_efforts;
+    }
+    if (
+      Array.isArray(activeModel.supported_efforts) ||
+      catalog.models.some((m) => (m.supported_efforts?.length ?? 0) > 0)
+    ) {
+      return [];
+    }
   }
   return catalog.efforts ?? [];
 }

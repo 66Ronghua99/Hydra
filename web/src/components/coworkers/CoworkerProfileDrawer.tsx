@@ -205,10 +205,13 @@ export function CoworkerProfileDrawer({
   useEffect(() => {
     if (
       catalogState.loading ||
-      !catalogState.catalog ||
       catalogState.fetchedForCli !== fields.cli ||
       !autoInitOnCliSwitchRef.current
     ) {
+      return;
+    }
+    if (!catalogState.catalog) {
+      autoInitOnCliSwitchRef.current = false;
       return;
     }
     const cat = catalogState.catalog;

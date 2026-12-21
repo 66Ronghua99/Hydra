@@ -345,7 +345,7 @@ describe("coworker native runtime selector pure helpers", () => {
     expect(
       reconcileEffortOnModelChange(agyCatalog, "gemini-2.5-flash", "high")
     ).toBe("");
-    // Catalog fallback when model has no supported_efforts but catalog.efforts is populated
+    // Catalog fallback when model has no supported_efforts AND no model in catalog declares per-model efforts (e.g. agy)
     const fallbackCat: CLICatalog = {
       ...codexCatalog,
       models: [{ id: "m-generic", name: "Generic" }],
@@ -356,6 +356,70 @@ describe("coworker native runtime selector pure helpers", () => {
       "high",
     ]);
     expect(resolveDefaultEffortForModel(fallbackCat, "m-generic")).toBe("medium");
+
+    // Per-model effort catalog (Codex-style) with non-empty top-level catalog.efforts:
+    // non-reasoning models with supported_efforts=undefined (Go omitempty) OR [] MUST return []
+    const codexMixedCatalog: CLICatalog = {
+      agent_type: "codex",
+      native_supported: true,
+      allow_full_access: true,
+      default_permission: "default",
+      default_model: "gpt-5.4",
+      default_effort: "medium",
+      efforts: ["low", "medium", "high"],
+      models: [
+        {
+          id: "gpt-5.4",
+          name: "GPT-5.4",
+          supported_efforts: ["low", "medium", "high"],
+          default_effort: "medium",
+        },
+        {
+          id: "gpt-4.1-non-reasoning",
+          name: "GPT-4.1 (omitempty)",
+          // supported_efforts omitted by Go json omitempty
+        },
+        {
+          id: "gpt-4.1-explicit-empty",
+          name: "GPT-4.1 (empty array)",
+          supported_efforts: [],
+        },
+      ],
+    };
+    for (const nonReasoningId of [
+      "gpt-4.1-non-reasoning",
+      "gpt-4.1-explicit-empty",
+    ]) {
+      expect(getAvailableEffortsForModel(codexMixedCatalog, nonReasoningId)).toEqual(
+        []
+      );
+      expect(
+        reconcileEffortOnModelChange(codexMixedCatalog, nonReasoningId, "high")
+      ).toBe("");
+      expect(
+        isEffortSelectDisabled(codexMixedCatalog, false, nonReasoningId, "")
+      ).toBe(true);
+
+      const nonReasoningHtml = renderToStaticMarkup(
+        <CoworkerRuntimeFields
+          cli="codex"
+          model={nonReasoningId}
+          effort=""
+          mode="create"
+          catalog={codexMixedCatalog}
+          catalogLoading={false}
+          catalogError=""
+          catalogReadyForCli={true}
+          onCliChange={vi.fn()}
+          onModelChange={vi.fn()}
+          onEffortChange={vi.fn()}
+        />
+      );
+      expect(nonReasoningHtml).toMatch(
+        /data-testid="runtime-effort-select"[^>]*disabled=""/
+      );
+      expect(nonReasoningHtml).toContain('data-testid="runtime-no-efforts-hint"');
+    }
   });
 
   it("injects preserved options for unknown/deprecated values and distinguishes loaded vs loading/offline labels", () => {
@@ -938,6 +1002,8 @@ describe("Draft job badge, retry effort forwarding & i18n cleanup", () => {
       />
     );
     expect(rosterHtml).toContain("codex/gpt-5.4 · max");
+    expect(rosterHtml).toContain("whitespace-nowrap");
+    expect(rosterHtml).toContain("min-w-0 max-w-full");
 
     // Verify CoworkersView handleRetryDraftJob forwards effort: "max"
     await enableHarness();

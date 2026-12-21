@@ -2159,16 +2159,53 @@ func (m *Manager) ListCatalog(ctx context.Context, agentType, projectPath string
 	cat.AllowFullAccess = policy.AllowFullAccess
 	cat.DefaultPermission = defPerm
 	cat.Models = filterAllowedModels(cat.Models, policy.AllowedModels)
-	if len(policy.AllowedModels) > 0 && strings.TrimSpace(cat.DefaultModel) != "" {
-		foundDefault := false
-		for _, item := range cat.Models {
-			if item.ID == cat.DefaultModel {
-				foundDefault = true
-				break
-			}
-		}
-		if !foundDefault {
+	if len(policy.AllowedModels) > 0 {
+		if len(cat.Models) == 0 {
 			cat.DefaultModel = ""
+			cat.DefaultEffort = ""
+			cat.Efforts = nil
+		} else {
+			foundDefault := false
+			if strings.TrimSpace(cat.DefaultModel) != "" {
+				for _, item := range cat.Models {
+					if item.ID == cat.DefaultModel {
+						foundDefault = true
+						break
+					}
+				}
+			}
+			if !foundDefault {
+				cat.DefaultModel = ""
+				hasPerModelEfforts := false
+				seenEfforts := make(map[string]struct{})
+				unionEfforts := make([]string, 0)
+				for _, item := range cat.Models {
+					if len(item.SupportedEfforts) > 0 {
+						hasPerModelEfforts = true
+						for _, eff := range item.SupportedEfforts {
+							if _, dup := seenEfforts[eff]; !dup {
+								seenEfforts[eff] = struct{}{}
+								unionEfforts = append(unionEfforts, eff)
+							}
+						}
+					}
+				}
+				if hasPerModelEfforts {
+					cat.Efforts = unionEfforts
+					cat.DefaultEffort = ""
+				} else if cat.DefaultEffort != "" {
+					inEfforts := false
+					for _, eff := range cat.Efforts {
+						if eff == cat.DefaultEffort {
+							inEfforts = true
+							break
+						}
+					}
+					if !inEfforts {
+						cat.DefaultEffort = ""
+					}
+				}
+			}
 		}
 	}
 	cat.Modes = filterAllowedModes(agentType, cat.Modes, policy.AllowFullAccess)
