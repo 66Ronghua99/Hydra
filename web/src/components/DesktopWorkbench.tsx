@@ -181,6 +181,10 @@ export function DesktopWorkbench({
     return base;
   });
   const [manualProjectCtx, setManualProjectCtx] = useState<ActiveProjectContext | null>(null);
+  const [activeWorkroomProjectCtx, setActiveWorkroomProjectCtx] =
+    useState<ActiveProjectContext | null>(null);
+  const manualProjectSourceRef = useRef<"workroom" | "session" | "sidebar" | null>(null);
+  const lastWorkroomIdRef = useRef<string | null>(null);
   const [projectFilters, setProjectFilters] = useState<
     Record<string, { agentFilter: string; showAutomated: boolean }>
   >({});
@@ -395,11 +399,19 @@ export function DesktopWorkbench({
 
   const unreadByMachine = useMemo(() => countUnreadByMachine(sessions), [sessions]);
 
-  // Reset manual right-sidebar project override when switching the global machine.
+  // Reset manual & workroom right-sidebar project overrides when switching the global machine.
   useEffect(() => {
-    setManualProjectCtx((prev) =>
+    setManualProjectCtx((prev) => {
+      if (prev && prev.machineId !== activeMachineId) {
+        manualProjectSourceRef.current = null;
+        return null;
+      }
+      return prev;
+    });
+    setActiveWorkroomProjectCtx((prev) =>
       prev && prev.machineId !== activeMachineId ? null : prev
     );
+    lastWorkroomIdRef.current = null;
   }, [activeMachineId]);
 
   const isTasksTabVisible = useMemo(
@@ -445,11 +457,30 @@ export function DesktopWorkbench({
   }, [machineSessions, activeMachineId]);
 
   const rightFileTreeProject = useMemo(
-    () => resolveRightFileTreeProjectContext(wb, manualProjectCtx, availableProjects[0] ?? null),
-    [wb, manualProjectCtx, availableProjects]
+    () =>
+      resolveRightFileTreeProjectContext(
+        wb,
+        manualProjectCtx,
+        availableProjects[0] ?? null,
+        activeWorkroomProjectCtx
+      ),
+    [wb, manualProjectCtx, availableProjects, activeWorkroomProjectCtx]
   );
 
   const activeTab = useMemo(() => getActiveTab(wb), [wb]);
+  const prevActiveTabKindRef = useRef(activeTab?.kind ?? null);
+  useEffect(() => {
+    const nextKind = activeTab?.kind ?? null;
+    if (
+      nextKind === "coworkers" &&
+      prevActiveTabKindRef.current !== "coworkers" &&
+      manualProjectSourceRef.current === "session"
+    ) {
+      manualProjectSourceRef.current = null;
+      setManualProjectCtx(null);
+    }
+    prevActiveTabKindRef.current = nextKind;
+  }, [activeTab?.kind]);
   const activeSessionKey =
     activeTab?.kind === "session"
       ? `${activeTab.machineId}:${activeTab.agentType}:${activeTab.sessionId}`
@@ -652,6 +683,7 @@ export function DesktopWorkbench({
             onNeedsBossCountChange={onCoworkersNeedsBossCountChange}
             syncGeneration={syncGeneration}
             onBrowseWorkspace={({ machineId, mount, effectivePath }) => {
+              manualProjectSourceRef.current = "workroom";
               setManualProjectCtx({
                 machineId,
                 projectPath: effectivePath,
@@ -661,6 +693,30 @@ export function DesktopWorkbench({
                 ...focusWorkbenchPane(prev, pane.id),
                 rightSidebarOpen: true,
               }));
+            }}
+            onActiveWorkspaceChange={(next) => {
+              const nextRoomId = next?.roomId ?? null;
+              if (
+                lastWorkroomIdRef.current !== null &&
+                nextRoomId !== lastWorkroomIdRef.current &&
+                manualProjectSourceRef.current === "workroom"
+              ) {
+                manualProjectSourceRef.current = null;
+                setManualProjectCtx(null);
+              }
+              lastWorkroomIdRef.current = nextRoomId;
+              if (!next) {
+                setActiveWorkroomProjectCtx(null);
+                return;
+              }
+              setActiveWorkroomProjectCtx({
+                machineId: next.machineId,
+                projectPath: next.effectivePath,
+                projectName:
+                  next.mount.label ||
+                  next.effectivePath.split("/").filter(Boolean).pop() ||
+                  "Workspace",
+              });
             }}
             onOpenWorkspaceDiff={({ machineId, mount, effectivePath }) => {
               openDiffInWorkbench(
@@ -762,6 +818,7 @@ export function DesktopWorkbench({
               })
             }
             onOpenFilesPanel={() => {
+              manualProjectSourceRef.current = "session";
               setManualProjectCtx(projCtx);
               setWb((prev) => ({ ...prev, rightSidebarOpen: !prev.rightSidebarOpen }));
             }}
@@ -1177,7 +1234,10 @@ export function DesktopWorkbench({
           project={rightFileTreeProject}
           availableProjects={availableProjects}
           selectedFilePath={activeFilePath}
-          onSelectProject={(proj) => setManualProjectCtx(proj)}
+          onSelectProject={(proj) => {
+            manualProjectSourceRef.current = "sidebar";
+            setManualProjectCtx(proj);
+          }}
           onOpenFile={(filePath, target) => {
             if (!rightFileTreeProject) return;
             openFileInWorkbench(rightFileTreeProject, filePath, target);
