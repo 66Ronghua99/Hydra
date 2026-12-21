@@ -1645,21 +1645,7 @@ pub(crate) fn apply_companion_update_with_runtime(
                 let _ = fs::remove_dir_all(&backup_app);
                 let _ = fs::remove_dir_all(&sibling_stage);
 
-                let restarted = if is_sandboxed_service_env() {
-                    false
-                } else {
-                    #[cfg(target_os = "macos")]
-                    {
-                        sanitized_command(Path::new("/usr/bin/open"))
-                            .args(["-n", &current_app.to_string_lossy()])
-                            .spawn()
-                            .is_ok()
-                    }
-                    #[cfg(not(target_os = "macos"))]
-                    {
-                        false
-                    }
-                };
+                let restarted = relaunch_macos_app_if_allowed(current_app);
 
                 Ok(ApplyUpdateResult {
                     strategy: check.strategy,
@@ -1718,6 +1704,22 @@ pub(crate) fn apply_companion_update_with_runtime(
 
     let _ = fs::remove_dir_all(&staging_dir);
     outcome
+}
+
+#[cfg(target_os = "macos")]
+fn relaunch_macos_app_if_allowed(current_app: &Path) -> bool {
+    if is_sandboxed_service_env() {
+        return false;
+    }
+    sanitized_command(Path::new("/usr/bin/open"))
+        .args(["-n", &current_app.to_string_lossy()])
+        .spawn()
+        .is_ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn relaunch_macos_app_if_allowed(_current_app: &Path) -> bool {
+    false
 }
 
 pub fn install_hydra_binaries(
