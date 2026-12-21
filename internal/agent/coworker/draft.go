@@ -52,6 +52,10 @@ func (m *Manager) AIDraftCoworker(ctx context.Context, req protocol.AIDraftCowor
 		cli = "codex"
 	}
 	model := strings.TrimSpace(req.Model)
+	effort := req.Effort
+	if err := m.validateRuntimeSpec(cli, model, effort, ""); err != nil {
+		return protocol.CoworkerDetail{}, err
+	}
 
 	draftDir := filepath.Join(m.globalDir, "workrooms", "_drafts")
 	if err := os.MkdirAll(draftDir, 0o700); err != nil {
@@ -65,6 +69,9 @@ func (m *Manager) AIDraftCoworker(ctx context.Context, req protocol.AIDraftCowor
 	}
 	if model != "" {
 		patch.Model = &model
+	}
+	if effort != "" {
+		patch.Effort = &effort
 	}
 
 	draftPrompt := buildAIDraftPrompt(prompt)
@@ -124,7 +131,7 @@ func (m *Manager) AIDraftCoworker(ctx context.Context, req protocol.AIDraftCowor
 		}
 		rawText = extractLiveStateText(live)
 	}
-	return parseAIDraftOutput(rawText, cli, model)
+	return parseAIDraftOutput(rawText, cli, model, effort)
 }
 
 func newDraftJobID() (string, error) {
@@ -157,6 +164,10 @@ func (m *Manager) StartAIDraftCoworker(req protocol.AIDraftCoworkerRequest) (pro
 		cli = "codex"
 	}
 	model := strings.TrimSpace(req.Model)
+	effort := req.Effort
+	if err := m.validateRuntimeSpec(cli, model, effort, ""); err != nil {
+		return protocol.CoworkerDraftJob{}, err
+	}
 	jobID, err := newDraftJobID()
 	if err != nil {
 		return protocol.CoworkerDraftJob{}, err
@@ -170,6 +181,7 @@ func (m *Manager) StartAIDraftCoworker(req protocol.AIDraftCoworkerRequest) (pro
 		Prompt:    prompt,
 		CLI:       cli,
 		Model:     model,
+		Effort:    effort,
 		ScopeRoot: normScope,
 		StartedAt: now,
 		UpdatedAt: now,
@@ -202,6 +214,7 @@ func (m *Manager) StartAIDraftCoworker(req protocol.AIDraftCoworkerRequest) (pro
 		Prompt:    prompt,
 		CLI:       cli,
 		Model:     model,
+		Effort:    effort,
 		ScopeRoot: normScope,
 	}
 	m.wg.Add(1)
@@ -458,7 +471,7 @@ var (
 	slugCleanRe = regexp.MustCompile(`[^a-z0-9_-]+`)
 )
 
-func parseAIDraftOutput(raw, cli, model string) (protocol.CoworkerDetail, error) {
+func parseAIDraftOutput(raw, cli, model, effort string) (protocol.CoworkerDetail, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return protocol.CoworkerDetail{}, fmt.Errorf("%w: AI draft returned empty output", ErrInvalidInput)
@@ -523,8 +536,9 @@ func parseAIDraftOutput(raw, cli, model string) (protocol.CoworkerDetail, error)
 			Color:       strings.TrimSpace(parsed.Color),
 			Description: strings.TrimSpace(parsed.Description),
 			Runtime: protocol.CoworkerRuntimeSpec{
-				CLI:   cli,
-				Model: model,
+				CLI:    cli,
+				Model:  model,
+				Effort: effort,
 			},
 			Permissions: protocol.CoworkerPermissionsSpec{
 				CLIPermission: perm,

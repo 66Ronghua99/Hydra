@@ -289,6 +289,10 @@ func (tc *TunnelClient) dispatchCoworkerWrite(ctx context.Context, env protocol.
 			tc.guard.RecordAudit(env.Action, "rejected", fmt.Sprintf("id=%s model=%s", req.ID, req.Runtime.Model))
 			return nil, rpcErr, true
 		}
+		if rpcErr := tc.guard.ValidateEffort(req.Runtime.Effort); rpcErr != nil {
+			tc.guard.RecordAudit(env.Action, "rejected", fmt.Sprintf("id=%s invalid_effort", req.ID))
+			return nil, rpcErr, true
+		}
 		if rpcErr := tc.guard.ValidateAgentMode(req.Runtime.CLI, req.Runtime.AgentMode); rpcErr != nil {
 			tc.guard.RecordAudit(env.Action, "rejected", fmt.Sprintf("id=%s agent_mode=%s", req.ID, req.Runtime.AgentMode))
 			return nil, rpcErr, true
@@ -319,16 +323,39 @@ func (tc *TunnelClient) dispatchCoworkerWrite(ctx context.Context, env protocol.
 			tc.guard.RecordAudit(env.Action, "failed", "missing_id")
 			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "id is required"}, true
 		}
-		cli := ""
+		if req.ScopeRoot != "" {
+			if rpcErr := tc.validateCoworkerScopeAndCLI("", req.ScopeRoot); rpcErr != nil {
+				tc.guard.RecordAudit(env.Action, "rejected", fmt.Sprintf("id=%s scope_forbidden", req.ID))
+				return nil, rpcErr, true
+			}
+		}
 		if req.Runtime != nil {
+			if rpcErr := tc.guard.ValidateEffort(req.Runtime.Effort); rpcErr != nil {
+				tc.guard.RecordAudit(env.Action, "rejected", fmt.Sprintf("id=%s invalid_effort", req.ID))
+				return nil, rpcErr, true
+			}
 			req.Runtime.CLI = strings.TrimSpace(req.Runtime.CLI)
-			cli = req.Runtime.CLI
-		}
-		if rpcErr := tc.validateCoworkerScopeAndCLI(cli, req.ScopeRoot); rpcErr != nil {
-			tc.guard.RecordAudit(env.Action, "rejected", fmt.Sprintf("id=%s cli=%s", req.ID, cli))
-			return nil, rpcErr, true
-		}
-		if req.Runtime != nil && cli != "" {
+			cli := req.Runtime.CLI
+			if cli == "" {
+				existing, err := cw.GetCoworker(ctx, protocol.GetCoworkerRequest{
+					ID:        req.ID,
+					ScopeRoot: req.ScopeRoot,
+				})
+				if err != nil {
+					rpcErr := mapCoworkerError(err)
+					tc.guard.RecordAudit(env.Action, "failed", fmt.Sprintf("id=%s err=%s", req.ID, rpcErr.Code))
+					return nil, rpcErr, true
+				}
+				cli = strings.TrimSpace(existing.Coworker.Summary.Runtime.CLI)
+				if cli == "" {
+					tc.guard.RecordAudit(env.Action, "failed", fmt.Sprintf("id=%s missing_cli", req.ID))
+					return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "runtime.cli is required"}, true
+				}
+			}
+			if rpcErr := tc.validateCoworkerScopeAndCLI(cli, ""); rpcErr != nil {
+				tc.guard.RecordAudit(env.Action, "rejected", fmt.Sprintf("id=%s cli=%s", req.ID, cli))
+				return nil, rpcErr, true
+			}
 			if rpcErr := tc.guard.ValidateModel(cli, req.Runtime.Model); rpcErr != nil {
 				tc.guard.RecordAudit(env.Action, "rejected", fmt.Sprintf("id=%s model=%s", req.ID, req.Runtime.Model))
 				return nil, rpcErr, true
@@ -439,6 +466,10 @@ func (tc *TunnelClient) dispatchCoworkerWrite(ctx context.Context, env protocol.
 		}
 		if rpcErr := tc.guard.ValidateModel(effectiveCLI, req.Model); rpcErr != nil {
 			tc.guard.RecordAudit(env.Action, "rejected", "model="+req.Model)
+			return nil, rpcErr, true
+		}
+		if rpcErr := tc.guard.ValidateEffort(req.Effort); rpcErr != nil {
+			tc.guard.RecordAudit(env.Action, "rejected", "invalid_effort")
 			return nil, rpcErr, true
 		}
 		resp, err := cw.AIDraftCoworkerRPC(ctx, req)

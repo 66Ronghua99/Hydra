@@ -25,7 +25,7 @@ func TestParseAIDraftOutput(t *testing.T) {
 			"soul_md": "# Go Architect\n\nFocus on clarity and race safety."
 		}` + "\n```\n"
 
-		got, err := parseAIDraftOutput(raw, "codex", "gpt-5")
+		got, err := parseAIDraftOutput(raw, "codex", "gpt-5", "high")
 		if err != nil {
 			t.Fatalf("parseAIDraftOutput() error = %v", err)
 		}
@@ -35,8 +35,8 @@ func TestParseAIDraftOutput(t *testing.T) {
 		if got.Summary.Name != "Go Architect" {
 			t.Fatalf("Summary.Name = %q, want %q", got.Summary.Name, "Go Architect")
 		}
-		if got.Summary.Runtime.CLI != "codex" || got.Summary.Runtime.Model != "gpt-5" {
-			t.Fatalf("Runtime = %+v, want cli=codex model=gpt-5", got.Summary.Runtime)
+		if got.Summary.Runtime.CLI != "codex" || got.Summary.Runtime.Model != "gpt-5" || got.Summary.Runtime.Effort != "high" {
+			t.Fatalf("Runtime = %+v, want cli=codex model=gpt-5 effort=high", got.Summary.Runtime)
 		}
 		if got.Summary.Permissions.CLIPermission != PermissionWorkspaceWrite {
 			t.Fatalf("CLIPermission = %q, want %q", got.Summary.Permissions.CLIPermission, PermissionWorkspaceWrite)
@@ -53,7 +53,7 @@ func TestParseAIDraftOutput(t *testing.T) {
 		longName := "Ultra Senior Distributed Systems Reliability & Architecture Specialist"
 		raw := `{"name":"` + longName + `","cli_permission":"unknown-mode","soul_md":"# Specialist"}`
 
-		got, err := parseAIDraftOutput(raw, "agy", "")
+		got, err := parseAIDraftOutput(raw, "agy", "", "")
 		if err != nil {
 			t.Fatalf("parseAIDraftOutput() error = %v", err)
 		}
@@ -70,12 +70,31 @@ func TestParseAIDraftOutput(t *testing.T) {
 
 	t.Run("embedded JSON without fence", func(t *testing.T) {
 		raw := "Sure!\n{\"id\":\"qa-bot\",\"name\":\"QA Bot\",\"soul_md\":\"# QA\"}\nDone."
-		got, err := parseAIDraftOutput(raw, "codex", "")
+		got, err := parseAIDraftOutput(raw, "codex", "", "minimal")
 		if err != nil {
 			t.Fatalf("parseAIDraftOutput() error = %v", err)
 		}
-		if got.Summary.ID != "qa-bot" {
-			t.Fatalf("Summary.ID = %q, want %q", got.Summary.ID, "qa-bot")
+		if got.Summary.ID != "qa-bot" || got.Summary.Runtime.Effort != "minimal" {
+			t.Fatalf("got = %+v, want id=qa-bot effort=minimal", got.Summary)
+		}
+	})
+
+	t.Run("ignores LLM-injected runtime fields", func(t *testing.T) {
+		raw := `{
+			"id": "sec-bot",
+			"name": "Sec Bot",
+			"runtime": {"cli": "evil-cli", "model": "evil-model", "effort": "bad;id", "agent_mode": "auto"},
+			"soul_md": "# Sec Bot"
+		}`
+		got, err := parseAIDraftOutput(raw, "codex", "gpt-5", "max")
+		if err != nil {
+			t.Fatalf("parseAIDraftOutput() error = %v", err)
+		}
+		if got.Summary.Runtime.CLI != "codex" ||
+			got.Summary.Runtime.Model != "gpt-5" ||
+			got.Summary.Runtime.Effort != "max" ||
+			got.Summary.Runtime.AgentMode != "" {
+			t.Fatalf("LLM-injected runtime leaked into output: %+v", got.Summary.Runtime)
 		}
 	})
 
@@ -92,7 +111,7 @@ func TestParseAIDraftOutput(t *testing.T) {
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				_, err := parseAIDraftOutput(tc.raw, "codex", "")
+				_, err := parseAIDraftOutput(tc.raw, "codex", "", "")
 				if !errors.Is(err, ErrInvalidInput) {
 					t.Fatalf("parseAIDraftOutput(%s) err = %v, want ErrInvalidInput", tc.name, err)
 				}

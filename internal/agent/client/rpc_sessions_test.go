@@ -56,26 +56,29 @@ func TestValidateSessionConfigPatchAndCallers(t *testing.T) {
 
 	t.Run("helper unit checks", func(t *testing.T) {
 		nilGuardTC := &TunnelClient{}
-		if rpcErr := nilGuardTC.validateSessionConfigPatch("codex", strPtr("full-access"), nil, nil); rpcErr == nil || rpcErr.Code != protocol.ErrInternal {
+		if rpcErr := nilGuardTC.validateSessionConfigPatch("codex", strPtr("full-access"), nil, nil, nil); rpcErr == nil || rpcErr.Code != protocol.ErrInternal {
 			t.Fatalf("expected ERR_INTERNAL when guard is nil, got %+v", rpcErr)
 		}
 
-		if rpcErr := tc.validateSessionConfigPatch("codex", strPtr(" FULL-ACCESS "), nil, nil); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		if rpcErr := tc.validateSessionConfigPatch("codex", strPtr(" FULL-ACCESS "), nil, nil, nil); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
 			t.Fatalf("expected ERR_PATH_FORBIDDEN for codex full-access, got %+v", rpcErr)
 		}
-		if rpcErr := tc.validateSessionConfigPatch("omp", strPtr("full-access"), strPtr("claude-sonnet-4"), nil); rpcErr != nil {
-			t.Fatalf("expected omp full-access + allowed model to pass, got %+v", rpcErr)
+		if rpcErr := tc.validateSessionConfigPatch("omp", strPtr("full-access"), strPtr("claude-sonnet-4"), strPtr("ultra"), nil); rpcErr != nil {
+			t.Fatalf("expected omp full-access + allowed model + valid effort to pass, got %+v", rpcErr)
 		}
-		if rpcErr := tc.validateSessionConfigPatch("codex", nil, strPtr("disallowed-model"), nil); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		if rpcErr := tc.validateSessionConfigPatch("codex", nil, strPtr("disallowed-model"), nil, nil); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
 			t.Fatalf("expected ERR_PATH_FORBIDDEN for disallowed model, got %+v", rpcErr)
 		}
-		if rpcErr := tc.validateSessionConfigPatch("codex", nil, strPtr("bad\nmodel"), nil); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		if rpcErr := tc.validateSessionConfigPatch("codex", nil, strPtr("bad\nmodel"), nil, nil); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
 			t.Fatalf("expected ERR_BAD_REQUEST for control char in model, got %+v", rpcErr)
 		}
-		if rpcErr := tc.validateSessionConfigPatch("codex", nil, nil, strPtr("bad\nmode")); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		if rpcErr := tc.validateSessionConfigPatch("codex", nil, nil, strPtr("high;id"), nil); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+			t.Fatalf("expected ERR_BAD_REQUEST for shell metachar in effort, got %+v", rpcErr)
+		}
+		if rpcErr := tc.validateSessionConfigPatch("codex", nil, nil, nil, strPtr("bad\nmode")); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
 			t.Fatalf("expected ERR_BAD_REQUEST for control char in agent_mode, got %+v", rpcErr)
 		}
-		if rpcErr := tc.validateSessionConfigPatch("codex", strPtr("default"), strPtr("gpt-5.4"), strPtr("default")); rpcErr != nil {
+		if rpcErr := tc.validateSessionConfigPatch("codex", strPtr("default"), strPtr("gpt-5.4"), strPtr("minimal"), strPtr("default")); rpcErr != nil {
 			t.Fatalf("expected valid codex patch to pass, got %+v", rpcErr)
 		}
 	})
@@ -138,10 +141,13 @@ func TestValidateSessionConfigPatchAndCallers(t *testing.T) {
 			if _, rpcErr := callSigned(t, c.action, c.name+"-bad-model", c.payload(map[string]any{"model": "not-allowed"})); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
 				t.Fatalf("%s: expected ERR_PATH_FORBIDDEN for disallowed model, got %+v", c.name, rpcErr)
 			}
+			if _, rpcErr := callSigned(t, c.action, c.name+"-bad-effort", c.payload(map[string]any{"effort": "high\nrm"})); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+				t.Fatalf("%s: expected ERR_BAD_REQUEST for invalid effort, got %+v", c.name, rpcErr)
+			}
 			if _, rpcErr := callSigned(t, c.action, c.name+"-bad-agent-mode", c.payload(map[string]any{"agent_mode": "bad\nmode"})); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
 				t.Fatalf("%s: expected ERR_BAD_REQUEST for invalid agent_mode, got %+v", c.name, rpcErr)
 			}
-			if _, rpcErr := callSigned(t, c.action, c.name+"-ok", c.payload(map[string]any{"model": "gpt-5.4", "permission_mode": "default"})); rpcErr != nil {
+			if _, rpcErr := callSigned(t, c.action, c.name+"-ok", c.payload(map[string]any{"model": "gpt-5.4", "effort": "max", "permission_mode": "default"})); rpcErr != nil {
 				t.Fatalf("%s: expected valid config patch to succeed, got %+v", c.name, rpcErr)
 			}
 		})

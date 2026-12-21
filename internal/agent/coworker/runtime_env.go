@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/guard"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
@@ -80,8 +81,10 @@ func (m *Manager) buildRuntimePatch(detail protocol.CoworkerDetail, cli string, 
 			patch.Model = &model
 		}
 	}
-	if effort := strings.TrimSpace(detail.Summary.Runtime.Effort); effort != "" {
-		patch.Effort = &effort
+	if effort := detail.Summary.Runtime.Effort; effort != "" {
+		if guard.ValidateEffort(effort) == nil {
+			patch.Effort = &effort
+		}
 	}
 	if agentMode := strings.TrimSpace(detail.Summary.Runtime.AgentMode); agentMode != "" {
 		if m.guard == nil || m.guard.ValidateAgentMode(cli, agentMode) == nil {

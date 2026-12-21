@@ -258,6 +258,7 @@ export function CoworkersView({
           prompt: job.prompt,
           cli: job.cli || undefined,
           model: job.model || undefined,
+          effort: job.effort || undefined,
           scope_root: job.scope_root || undefined,
         },
         onRequestUnlock,

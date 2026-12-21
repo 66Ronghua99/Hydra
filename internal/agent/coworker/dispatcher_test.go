@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/guard"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
+	"github.com/66Ronghua99/Hydra/internal/crypto"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
@@ -2186,4 +2188,211 @@ func TestPostMessageReturnsFreshRunningMemberStatus(t *testing.T) {
 		t.Fatalf("expected PostMessage to return fresh member status=running (not stale idle), got %+v", returnedRoom.Members)
 	}
 	_ = h.rt.WaitForCall(t, 2*time.Second)
+}
+
+func TestAIDraftCoworkerEffortPropagationAndServiceRuntimeGuards(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := OpenStore(filepath.Join(tmp, "coworkers.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer st.Close()
+
+	ownerPub, _, err := crypto.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatalf("GenerateEd25519Keypair: %v", err)
+	}
+	g, err := guard.New(&config.Config{
+		MachineID:    "m-draft-sec",
+		OwnerPubKey:  crypto.EncodePublicKey(ownerPub),
+		Mode:         config.ModeControl,
+		EnabledCLIs:  []string{"codex"},
+		AllowedRoots: []string{tmp},
+		CLIPolicies: map[string]config.CLIPolicy{
+			"codex": {
+				AllowFullAccess: false,
+				AllowedModels:   []string{"allowed-model"},
+			},
+		},
+	}, "")
+	if err != nil {
+		t.Fatalf("guard.New: %v", err)
+	}
+
+	roster := NewRoster(tmp, st, g.FSPolicy())
+	rt := newMockRuntimeBridge()
+	rt.autoFinishDraft = true
+	rt.draftOutputText = "```json\n" + `{
+		"id": "perf-auditor",
+		"name": "Perf Auditor",
+		"title": "Performance Engineer",
+		"cli_permission": "workspace-write",
+		"runtime": {"cli": "evil-cli", "model": "evil-model", "effort": "bad;cmd", "agent_mode": "auto"},
+		"skills": ["profiling"],
+		"soul_md": "# Perf Auditor\nMeasure before optimizing."
+	}` + "\n```"
+
+	var evMu sync.Mutex
+	var draftEvents []protocol.CoworkerDraftJobEvent
+	mgr, err := NewManager(ManagerConfig{
+		MachineID: "m-draft-sec",
+		GlobalDir: tmp,
+		Store:     st,
+		Roster:    roster,
+		Runtime:   rt,
+		Guard:     g,
+		OnEvent: func(action string, payload any) {
+			if action == protocol.EventCoworkerDraftJobUpdated {
+				if ev, ok := payload.(protocol.CoworkerDraftJobEvent); ok {
+					evMu.Lock()
+					draftEvents = append(draftEvents, ev)
+					evMu.Unlock()
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Shutdown()
+	if err := mgr.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	// 1. Direct service CreateCoworker & UpdateCoworker enforce validateRuntimeSpec (no RPC-only bypass).
+	if _, err := mgr.CreateCoworker(context.Background(), protocol.CreateCoworkerRequest{
+		ID:      "blocked-cli",
+		Name:    "Blocked CLI",
+		Runtime: protocol.CoworkerRuntimeSpec{CLI: "agy"},
+		SoulMD:  "# X",
+	}); err == nil {
+		t.Fatalf("expected CreateCoworker to reject disallowed CLI")
+	}
+	if _, err := mgr.CreateCoworker(context.Background(), protocol.CreateCoworkerRequest{
+		ID:      "blocked-model",
+		Name:    "Blocked Model",
+		Runtime: protocol.CoworkerRuntimeSpec{CLI: "codex", Model: "disallowed-model"},
+		SoulMD:  "# X",
+	}); err == nil {
+		t.Fatalf("expected CreateCoworker to reject disallowed model")
+	}
+	if _, err := mgr.CreateCoworker(context.Background(), protocol.CreateCoworkerRequest{
+		ID:      "bad-effort",
+		Name:    "Bad Effort",
+		Runtime: protocol.CoworkerRuntimeSpec{CLI: "codex", Model: "allowed-model", Effort: "high;id"},
+		SoulMD:  "# X",
+	}); err == nil {
+		t.Fatalf("expected CreateCoworker to reject invalid effort")
+	}
+
+	// 2. StartAIDraftCoworker & AIDraftCoworker synchronously reject invalid CLI/model/effort BEFORE calling CreateSession.
+	badDrafts := []struct {
+		name     string
+		req      protocol.AIDraftCoworkerRequest
+		wantCode protocol.ErrorCode
+	}{
+		{"disallowed cli", protocol.AIDraftCoworkerRequest{Prompt: "p", CLI: "agy"}, protocol.ErrPathForbidden},
+		{"disallowed model", protocol.AIDraftCoworkerRequest{Prompt: "p", CLI: "codex", Model: "evil-m"}, protocol.ErrPathForbidden},
+		{"invalid effort", protocol.AIDraftCoworkerRequest{Prompt: "p", CLI: "codex", Model: "allowed-model", Effort: "high\nrm"}, protocol.ErrBadRequest},
+	}
+	for _, tc := range badDrafts {
+		if _, err := mgr.StartAIDraftCoworker(tc.req); err == nil {
+			t.Fatalf("StartAIDraftCoworker(%s): expected error", tc.name)
+		} else {
+			var rpcErr *protocol.RPCError
+			if !errors.As(err, &rpcErr) || rpcErr.Code != tc.wantCode {
+				t.Fatalf("StartAIDraftCoworker(%s): got err=%v, want %s", tc.name, err, tc.wantCode)
+			}
+		}
+		if _, err := mgr.AIDraftCoworker(context.Background(), tc.req); err == nil {
+			t.Fatalf("AIDraftCoworker(%s): expected error", tc.name)
+		} else {
+			var rpcErr *protocol.RPCError
+			if !errors.As(err, &rpcErr) || rpcErr.Code != tc.wantCode {
+				t.Fatalf("AIDraftCoworker(%s): got err=%v, want %s", tc.name, err, tc.wantCode)
+			}
+		}
+	}
+	rt.mu.Lock()
+	callsAfterRejects := len(rt.calls)
+	rt.mu.Unlock()
+	if callsAfterRejects != 0 {
+		t.Fatalf("expected 0 CreateSession calls after rejected drafts, got %d", callsAfterRejects)
+	}
+
+	// 3. Valid StartAIDraftCoworker propagates effort ("max"), locks read-only permission, broadcasts effort,
+	//    ignores LLM-injected runtime fields, and persists final coworker.yaml with caller's effort.
+	job, err := mgr.StartAIDraftCoworker(protocol.AIDraftCoworkerRequest{
+		Prompt: "Build a perf auditor",
+		CLI:    "codex",
+		Model:  "allowed-model",
+		Effort: "max",
+	})
+	if err != nil {
+		t.Fatalf("StartAIDraftCoworker(valid): %v", err)
+	}
+	if job.Effort != "max" || job.Model != "allowed-model" || job.CLI != "codex" {
+		t.Fatalf("unexpected started job runtime fields: %+v", job)
+	}
+
+	call := rt.WaitForCall(t, 2*time.Second)
+	if call.Patch.PermissionMode == nil || *call.Patch.PermissionMode != "read-only" {
+		t.Fatalf("draft session must lock permission_mode=read-only, got %+v", call.Patch.PermissionMode)
+	}
+	if call.Patch.Model == nil || *call.Patch.Model != "allowed-model" {
+		t.Fatalf("draft session model = %+v, want allowed-model", call.Patch.Model)
+	}
+	if call.Patch.Effort == nil || *call.Patch.Effort != "max" {
+		t.Fatalf("draft session effort = %+v, want max", call.Patch.Effort)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	var saved protocol.CoworkerDetail
+	for time.Now().Before(deadline) {
+		if d, gerr := roster.Get("", "perf-auditor"); gerr == nil {
+			saved = d
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if saved.Summary.ID != "perf-auditor" {
+		t.Fatalf("expected drafted coworker perf-auditor to be persisted")
+	}
+	if saved.Summary.Runtime.CLI != "codex" ||
+		saved.Summary.Runtime.Model != "allowed-model" ||
+		saved.Summary.Runtime.Effort != "max" ||
+		saved.Summary.Runtime.AgentMode != "" {
+		t.Fatalf("persisted coworker runtime mismatch (or LLM runtime leaked): %+v", saved.Summary.Runtime)
+	}
+
+	evMu.Lock()
+	sawEffortEvent := false
+	for _, ev := range draftEvents {
+		if ev.Job.JobID == job.JobID && ev.Job.Effort == "max" {
+			sawEffortEvent = true
+			break
+		}
+	}
+	evMu.Unlock()
+	if !sawEffortEvent {
+		t.Fatalf("expected EventCoworkerDraftJobUpdated to broadcast effort=max, got %+v", draftEvents)
+	}
+
+	// 4. buildRuntimePatch defense-in-depth strips invalid effort while preserving valid effort.
+	badPatch := mgr.buildRuntimePatch(protocol.CoworkerDetail{
+		Summary: protocol.CoworkerSummary{
+			Runtime: protocol.CoworkerRuntimeSpec{CLI: "codex", Effort: "bad;effort"},
+		},
+	}, "codex", false, nil)
+	if badPatch.Effort != nil {
+		t.Fatalf("expected buildRuntimePatch to strip invalid effort, got %q", *badPatch.Effort)
+	}
+	goodPatch := mgr.buildRuntimePatch(protocol.CoworkerDetail{
+		Summary: protocol.CoworkerSummary{
+			Runtime: protocol.CoworkerRuntimeSpec{CLI: "codex", Effort: "minimal"},
+		},
+	}, "codex", false, nil)
+	if goodPatch.Effort == nil || *goodPatch.Effort != "minimal" {
+		t.Fatalf("expected buildRuntimePatch to preserve valid effort=minimal, got %+v", goodPatch.Effort)
+	}
 }

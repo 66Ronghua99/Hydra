@@ -16,6 +16,7 @@ import (
 
 	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/guard"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime/broker"
 	"github.com/66Ronghua99/Hydra/internal/agent/store"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
@@ -2053,6 +2054,11 @@ func (m *Manager) validatePatch(agentType string, patch ConfigPatch) *protocol.R
 			}
 		}
 	}
+	if patch.Effort != nil {
+		if rpcErr := guard.ValidateEffort(*patch.Effort); rpcErr != nil {
+			return rpcErr
+		}
+	}
 	if patch.AgentMode != nil {
 		mode := strings.TrimSpace(*patch.AgentMode)
 		if mode != "" {
@@ -2153,6 +2159,18 @@ func (m *Manager) ListCatalog(ctx context.Context, agentType, projectPath string
 	cat.AllowFullAccess = policy.AllowFullAccess
 	cat.DefaultPermission = defPerm
 	cat.Models = filterAllowedModels(cat.Models, policy.AllowedModels)
+	if len(policy.AllowedModels) > 0 && strings.TrimSpace(cat.DefaultModel) != "" {
+		foundDefault := false
+		for _, item := range cat.Models {
+			if item.ID == cat.DefaultModel {
+				foundDefault = true
+				break
+			}
+		}
+		if !foundDefault {
+			cat.DefaultModel = ""
+		}
+	}
 	cat.Modes = filterAllowedModes(agentType, cat.Modes, policy.AllowFullAccess)
 	cat.Commands = cloneSlashCommands(cat.Commands)
 
@@ -2321,6 +2339,9 @@ func (m *Manager) ensureOpenSession(ctx context.Context, agentType, sessionID, p
 		// Re-validate persisted model and agent_mode against current local policy (in case admin tightened rules).
 		if merged.Model != nil && m.validatePatch(agentType, ConfigPatch{Model: merged.Model}) != nil {
 			merged.Model = nil
+		}
+		if merged.Effort != nil && m.validatePatch(agentType, ConfigPatch{Effort: merged.Effort}) != nil {
+			merged.Effort = nil
 		}
 		if merged.AgentMode != nil && m.validatePatch(agentType, ConfigPatch{AgentMode: merged.AgentMode}) != nil {
 			merged.AgentMode = nil

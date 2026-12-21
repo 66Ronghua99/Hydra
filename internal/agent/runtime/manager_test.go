@@ -852,3 +852,86 @@ func TestManagerPendingInteractionsPreservesOrderAndClearsOnResolve(t *testing.T
 		t.Fatalf("expected empty pending interactions after CancelTurn, got %+v", got3)
 	}
 }
+
+func TestRuntimeManagerEffortValidationAndCatalogDefaultModelFiltering(t *testing.T) {
+	drv := newFakeDriver("agy")
+	drv.catalog = &protocol.CLICatalog{
+		AgentType:       "agy",
+		NativeSupported: true,
+		DefaultModel:    "model-b", // disallowed by AllowedModels below!
+		DefaultEffort:   "medium",
+		Models: []protocol.ModelOption{
+			{ID: "model-a", Name: "Model A", SupportedEfforts: []string{"none", "minimal", "max"}, DefaultEffort: "minimal"},
+			{ID: "model-b", Name: "Model B", SupportedEfforts: []string{"low", "high"}, DefaultEffort: "high"},
+		},
+		Efforts: []string{"low", "medium", "high"},
+	}
+
+	cfg := &config.Config{
+		MachineID: "m-cat-def",
+		CLIPolicies: map[string]config.CLIPolicy{
+			"agy": {
+				DefaultPermission: "default",
+				AllowFullAccess:   false,
+				AllowedModels:     []string{"model-a"},
+			},
+		},
+	}
+	mgr := NewManager(cfg, nil, []Driver{drv}, ManagerCallbacks{})
+	defer mgr.Shutdown(context.Background())
+
+	ctx := context.Background()
+
+	// 1. ListCatalog must clear DefaultModel when AllowedModels filters it out.
+	cat, rpcErr := mgr.ListCatalog(ctx, "agy", "")
+	if rpcErr != nil {
+		t.Fatalf("ListCatalog: %v", rpcErr)
+	}
+	if len(cat.Models) != 1 || cat.Models[0].ID != "model-a" {
+		t.Fatalf("expected only model-a, got %+v", cat.Models)
+	}
+	if cat.DefaultModel != "" {
+		t.Fatalf("expected disallowed DefaultModel to be cleared, got %q", cat.DefaultModel)
+	}
+
+	// 2. When DefaultModel IS in AllowedModels, ListCatalog keeps it intact.
+	drvAllowed := newFakeDriver("codex")
+	drvAllowed.catalog = &protocol.CLICatalog{
+		AgentType:       "codex",
+		NativeSupported: true,
+		DefaultModel:    "model-a",
+		Models: []protocol.ModelOption{
+			{ID: "model-a", Name: "Model A"},
+			{ID: "model-b", Name: "Model B"},
+		},
+	}
+	mgr2 := NewManager(&config.Config{
+		MachineID: "m-cat-ok",
+		CLIPolicies: map[string]config.CLIPolicy{
+			"codex": {AllowedModels: []string{"model-a"}},
+		},
+	}, nil, []Driver{drvAllowed}, ManagerCallbacks{})
+	defer mgr2.Shutdown(context.Background())
+
+	cat2, rpcErr := mgr2.ListCatalog(ctx, "codex", "")
+	if rpcErr != nil {
+		t.Fatalf("ListCatalog(codex): %v", rpcErr)
+	}
+	if cat2.DefaultModel != "model-a" {
+		t.Fatalf("expected allowed DefaultModel=model-a to be preserved, got %q", cat2.DefaultModel)
+	}
+
+	// 3. validatePatch rejects invalid effort and accepts non-4-level effort values.
+	for _, bad := range []string{"high\n", "high;id", " high", "../bad", strings.Repeat("x", 65)} {
+		b := bad
+		if rpcErr := mgr.validatePatch("agy", ConfigPatch{Effort: &b}); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+			t.Fatalf("validatePatch(effort=%q) = %+v, want ERR_BAD_REQUEST", bad, rpcErr)
+		}
+	}
+	for _, good := range []string{"", "none", "minimal", "max", "ultra", "auto"} {
+		g := good
+		if rpcErr := mgr.validatePatch("agy", ConfigPatch{Effort: &g}); rpcErr != nil {
+			t.Fatalf("validatePatch(effort=%q) unexpected error: %+v", good, rpcErr)
+		}
+	}
+}

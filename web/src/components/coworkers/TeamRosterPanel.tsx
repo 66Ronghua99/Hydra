@@ -233,6 +233,7 @@ export function TeamRosterPanel({
                     <Cpu className="h-2.5 w-2.5 text-fg-faint" />
                     {job.cli}
                     {job.model ? `/${job.model}` : ""}
+                    {job.effort ? ` · ${job.effort}` : ""}
                   </span>
                 </div>
 

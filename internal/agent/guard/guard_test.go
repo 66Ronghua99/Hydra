@@ -676,6 +676,75 @@ func TestValidateModelPolicy(t *testing.T) {
 	}
 }
 
+func TestValidateEffort(t *testing.T) {
+	ownerPub, _, err := crypto.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatalf("GenerateEd25519Keypair: %v", err)
+	}
+	g, err := New(&config.Config{
+		MachineID:   "m_effort",
+		OwnerPubKey: crypto.EncodePublicKey(ownerPub),
+		Mode:        config.ModeControl,
+	}, "")
+	if err != nil {
+		t.Fatalf("New guard: %v", err)
+	}
+
+	valid := []string{
+		"",
+		"none",
+		"minimal",
+		"low",
+		"medium",
+		"high",
+		"xhigh",
+		"max",
+		"ultra",
+		"auto",
+		"tier_2.5-beta",
+		strings.Repeat("a", 64),
+	}
+	for _, eff := range valid {
+		if rpcErr := ValidateEffort(eff); rpcErr != nil {
+			t.Fatalf("ValidateEffort(%q) unexpected error: %+v", eff, rpcErr)
+		}
+		if rpcErr := g.ValidateEffort(eff); rpcErr != nil {
+			t.Fatalf("Guard.ValidateEffort(%q) unexpected error: %+v", eff, rpcErr)
+		}
+	}
+
+	invalid := []string{
+		" ",
+		" high",
+		"high ",
+		"high low",
+		"high\n",
+		"high\r",
+		"high\x00",
+		"high\t",
+		"high;id",
+		"high|cat",
+		"high$(whoami)",
+		"high`id`",
+		"'high'",
+		"\"high\"",
+		"../high",
+		"a/b",
+		"a\\b",
+		".hidden",
+		"-flag",
+		strings.Repeat("a", 65),
+	}
+	for _, eff := range invalid {
+		if rpcErr := ValidateEffort(eff); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+			t.Fatalf("ValidateEffort(%q) = %+v, want ERR_BAD_REQUEST", eff, rpcErr)
+		}
+		if rpcErr := g.ValidateEffort(eff); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+			t.Fatalf("Guard.ValidateEffort(%q) = %+v, want ERR_BAD_REQUEST", eff, rpcErr)
+		}
+	}
+}
+
 func TestControlGuardSelfUpdateVerificationAndAudit(t *testing.T) {
 	ownerPub, ownerPriv, err := crypto.GenerateEd25519Keypair()
 	if err != nil {

@@ -11,12 +11,35 @@ import (
 	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/fspolicy"
+	"github.com/66Ronghua99/Hydra/internal/agent/guard"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
 func (m *Manager) fsPolicy() *fspolicy.Policy {
 	if m.guard != nil {
 		return m.guard.FSPolicy()
+	}
+	return nil
+}
+
+func (m *Manager) validateRuntimeSpec(cli, model, effort, agentMode string) error {
+	cli = strings.TrimSpace(cli)
+	if cli == "" {
+		return fmt.Errorf("%w: runtime.cli is required", ErrInvalidInput)
+	}
+	if rpcErr := guard.ValidateEffort(effort); rpcErr != nil {
+		return rpcErr
+	}
+	if m.guard != nil {
+		if rpcErr := m.guard.ValidateCLIAndPath(cli, ""); rpcErr != nil {
+			return rpcErr
+		}
+		if rpcErr := m.guard.ValidateModel(cli, model); rpcErr != nil {
+			return rpcErr
+		}
+		if rpcErr := m.guard.ValidateAgentMode(cli, agentMode); rpcErr != nil {
+			return rpcErr
+		}
 	}
 	return nil
 }
@@ -118,6 +141,9 @@ func (m *Manager) GetWorkroom(_ context.Context, req protocol.GetWorkroomRequest
 // --- Write RPC Service Methods ---
 
 func (m *Manager) CreateCoworker(_ context.Context, req protocol.CreateCoworkerRequest) (*protocol.CreateCoworkerResponse, error) {
+	if err := m.validateRuntimeSpec(req.Runtime.CLI, req.Runtime.Model, req.Runtime.Effort, req.Runtime.AgentMode); err != nil {
+		return nil, err
+	}
 	detail, err := m.roster.Create(req)
 	if err != nil {
 		return nil, err
@@ -130,20 +156,15 @@ func (m *Manager) CreateCoworker(_ context.Context, req protocol.CreateCoworkerR
 }
 
 func (m *Manager) UpdateCoworker(_ context.Context, req protocol.UpdateCoworkerRequest) (*protocol.UpdateCoworkerResponse, error) {
-	if m.guard != nil && req.Runtime != nil {
+	if req.Runtime != nil {
 		cli := strings.TrimSpace(req.Runtime.CLI)
 		if cli == "" {
 			if existing, err := m.roster.Get(req.ScopeRoot, req.ID); err == nil {
 				cli = strings.TrimSpace(existing.Summary.Runtime.CLI)
 			}
 		}
-		if cli != "" {
-			if rpcErr := m.guard.ValidateModel(cli, req.Runtime.Model); rpcErr != nil {
-				return nil, rpcErr
-			}
-			if rpcErr := m.guard.ValidateAgentMode(cli, req.Runtime.AgentMode); rpcErr != nil {
-				return nil, rpcErr
-			}
+		if err := m.validateRuntimeSpec(cli, req.Runtime.Model, req.Runtime.Effort, req.Runtime.AgentMode); err != nil {
+			return nil, err
 		}
 	}
 	var oldMem string
@@ -328,16 +349,8 @@ func (m *Manager) validateAndBuildMember(roomID string, spec protocol.WorkroomMe
 	if detail.Summary.TrustStatus != TrustStatusTrusted {
 		return protocol.WorkroomMember{}, fmt.Errorf("%w: coworker %q is %s and must be trusted before joining a workroom", ErrUntrusted, cowID, detail.Summary.TrustStatus)
 	}
-	if m.guard != nil {
-		if rpcErr := m.guard.ValidateCLIAndPath(detail.Summary.Runtime.CLI, ""); rpcErr != nil {
-			return protocol.WorkroomMember{}, rpcErr
-		}
-		if rpcErr := m.guard.ValidateModel(detail.Summary.Runtime.CLI, detail.Summary.Runtime.Model); rpcErr != nil {
-			return protocol.WorkroomMember{}, rpcErr
-		}
-		if rpcErr := m.guard.ValidateAgentMode(detail.Summary.Runtime.CLI, detail.Summary.Runtime.AgentMode); rpcErr != nil {
-			return protocol.WorkroomMember{}, rpcErr
-		}
+	if err := m.validateRuntimeSpec(detail.Summary.Runtime.CLI, detail.Summary.Runtime.Model, detail.Summary.Runtime.Effort, detail.Summary.Runtime.AgentMode); err != nil {
+		return protocol.WorkroomMember{}, err
 	}
 	access := make(map[string]string, len(spec.WorkspaceAccess))
 	for k, v := range spec.WorkspaceAccess {
