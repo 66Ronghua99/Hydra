@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
-import type { SessionSummary } from "@hydra/protocol";
+import type { SessionSummary, WorkroomWorkspaceMount } from "@hydra/protocol";
+import type { CoworkersContextSnapshot } from "./types.js";
 import {
   clampSplitRatio,
   closeWorkbenchTab,
+  computeWorkbenchFocusContextKey,
   coworkersTab,
   createInitialWorkbenchState,
   diffTab,
@@ -11,11 +13,12 @@ import {
   getActiveTab,
   moveTabToOtherPane,
   openWorkbenchTab,
+  projectContextFromWorkroomMount,
   projectTab,
   reorderOrMoveWorkbenchTab,
   resolveActiveProjectContext,
   resolveFocusedTabProjectContext,
-  resolveRightFileTreeProjectContext,
+  resolveRightFileTreeState,
   selectWorkbenchTab,
   sessionTabFromSummary,
   splitActivePaneTab,
@@ -332,114 +335,309 @@ describe("Desktop Workbench state machine", () => {
     expect(st.panes[0].tabs.some((t) => t.kind === "coworkers")).toBe(false);
   });
 
-  it("prioritizes manualProjectCtx over background project tabs when focused tab has no project context", () => {
+  it("prevents pure discussion workrooms and Team Roster from bleeding into background sessions or sibling panes", () => {
     let st = createInitialWorkbenchState();
     const bgSession = sessionTabFromSummary(
       mockSession({ project_name: "Hydra", project_path: "/Users/cory/codes/Hydra" })
     );
-    const bgDiff = diffTab({
+    const siblingDiff = diffTab({
       machineId: "m1",
       projectPath: "/Users/cory/codes/Hydra",
       projectName: "Hydra",
     });
-    const manualWorkspace = {
-      machineId: "m1",
-      projectPath: "/Users/cory/codes/WorkroomRepo",
-      projectName: "WorkroomRepo",
-    };
-    const fallbackProject = {
-      machineId: "m1",
-      projectPath: "/Users/cory/codes/Fallback",
-      projectName: "Fallback",
-    };
 
-    // Open session in primary, diff in secondary, then focus coworkers tab in primary
+    // Primary has [inbox, bgSession, coworkers], Secondary has [siblingDiff]
     st = openWorkbenchTab(st, bgSession, "active");
-    st = openWorkbenchTab(st, bgDiff, "side");
+    st = openWorkbenchTab(st, siblingDiff, "side");
     st = focusWorkbenchPane(st, "primary");
     st = openWorkbenchTab(st, coworkersTab(), "active");
-
     expect(getActiveTab(st)?.kind).toBe("coworkers");
     expect(resolveFocusedTabProjectContext(st)).toBeNull();
-    // Background tabs still exist so resolveActiveProjectContext returns Hydra
-    expect(resolveActiveProjectContext(st)?.projectPath).toBe("/Users/cory/codes/Hydra");
 
-    // Explicit manualProjectCtx (e.g. clicking Browse in CoworkersView) MUST win over background tabs
-    expect(resolveRightFileTreeProjectContext(st, manualWorkspace, fallbackProject)).toEqual(
-      manualWorkspace
-    );
+    // 1. Pure discussion room (0 mounts) -> empty with workroom_no_workspace (NEVER bleeds into Hydra)
+    const pureDiscussionCtx: CoworkersContextSnapshot = {
+      machineId: "m1",
+      subView: "workrooms",
+      roomId: "rm-discuss",
+      roomTitle: "Strategy Chat",
+      mounts: [],
+      primaryMountId: null,
+    };
+    const discussRes = resolveRightFileTreeState({
+      state: st,
+      coworkersCtx: pureDiscussionCtx,
+      selectedMountByRoomId: {},
+      manualProjectCtx: null,
+    });
+    expect(discussRes.project).toBeNull();
+    expect(discussRes.source).toBeNull();
+    expect(discussRes.autoProject).toBeNull();
+    expect(discussRes.emptyReason).toBe("workroom_no_workspace");
 
-    // Without manualProjectCtx, background/sibling tab context is used before fallbackProject
-    expect(resolveRightFileTreeProjectContext(st, null, fallbackProject)?.projectPath).toBe(
-      "/Users/cory/codes/Hydra"
-    );
+    // 2. Team Roster -> empty with roster_view (NEVER bleeds into Hydra)
+    const rosterCtx: CoworkersContextSnapshot = {
+      machineId: "m1",
+      subView: "roster",
+      roomId: null,
+      roomTitle: "",
+      mounts: [],
+      primaryMountId: null,
+    };
+    const rosterRes = resolveRightFileTreeState({
+      state: st,
+      coworkersCtx: rosterCtx,
+      selectedMountByRoomId: {},
+      manualProjectCtx: null,
+    });
+    expect(rosterRes.project).toBeNull();
+    expect(rosterRes.source).toBeNull();
+    expect(rosterRes.emptyReason).toBe("roster_view");
 
-    // When a project-scoped tab is actively focused, it takes precedence over manualProjectCtx
+    // 3. Focusing secondary Diff tab immediately binds to Tab context (Hydra)
     st = focusWorkbenchPane(st, "secondary");
-    expect(resolveFocusedTabProjectContext(st)?.projectPath).toBe("/Users/cory/codes/Hydra");
-    expect(resolveRightFileTreeProjectContext(st, manualWorkspace, fallbackProject)?.projectPath).toBe(
-      "/Users/cory/codes/Hydra"
-    );
+    const diffRes = resolveRightFileTreeState({
+      state: st,
+      coworkersCtx: pureDiscussionCtx,
+      selectedMountByRoomId: {},
+      manualProjectCtx: null,
+    });
+    expect(diffRes.project?.projectPath).toBe("/Users/cory/codes/Hydra");
+    expect(diffRes.source).toBe("tab");
   });
 
-  it("prioritizes activeWorkroomProjectCtx over background tabs only while Coworkers tab is focused", () => {
+  it("tracks multi-workspace room selection (selectedMountByRoomId) and isolated worktree metadata as Auto", () => {
     let st = createInitialWorkbenchState();
+    st = openWorkbenchTab(st, coworkersTab(), "active");
+
+    const mount1: WorkroomWorkspaceMount = {
+      id: "ws-hydra",
+      path: "/Users/cory/codes/Hydra",
+      label: "Hydra",
+      access: "rw",
+      is_primary: true,
+      git_worktree: {
+        enabled: true,
+        branch: "workroom/rm-multi",
+        base_ref: "dev",
+        worktree_path: "/Users/cory/.hydra/workroom-worktrees/rm-multi/ws-hydra",
+      },
+    };
+    const mount2: WorkroomWorkspaceMount = {
+      id: "ws-docs",
+      path: "/Users/cory/codes/DocsRepo",
+      label: "DocsRepo",
+      access: "ro",
+      is_primary: false,
+    };
+
+    const multiCtx: CoworkersContextSnapshot = {
+      machineId: "m1",
+      subView: "workrooms",
+      roomId: "rm-multi",
+      roomTitle: "Multi Repo Room",
+      mounts: [mount1, mount2],
+      primaryMountId: "ws-hydra",
+    };
+
+    // Default resolves primary isolated worktree mount with full metadata
+    const defaultRes = resolveRightFileTreeState({
+      state: st,
+      coworkersCtx: multiCtx,
+      selectedMountByRoomId: {},
+      manualProjectCtx: null,
+    });
+    expect(defaultRes.source).toBe("workroom");
+    expect(defaultRes.project).toEqual({
+      machineId: "m1",
+      projectPath: "/Users/cory/.hydra/workroom-worktrees/rm-multi/ws-hydra",
+      projectName: "Hydra",
+      roomId: "rm-multi",
+      roomTitle: "Multi Repo Room",
+      mountId: "ws-hydra",
+      mountAccess: "rw",
+      isPrimaryMount: true,
+      isIsolatedWorktree: true,
+      branch: "workroom/rm-multi",
+      sourcePath: "/Users/cory/codes/Hydra",
+    });
+    expect(defaultRes.activeWorkroom?.selectedMountId).toBe("ws-hydra");
+
+    // Room-level remembered mount switches Auto binding to ws-docs (still source="workroom", NOT manual)
+    const rememberedRes = resolveRightFileTreeState({
+      state: st,
+      coworkersCtx: multiCtx,
+      selectedMountByRoomId: { "rm-multi": "ws-docs" },
+      manualProjectCtx: null,
+    });
+    expect(rememberedRes.source).toBe("workroom");
+    expect(rememberedRes.project?.projectPath).toBe("/Users/cory/codes/DocsRepo");
+    expect(rememberedRes.project?.mountId).toBe("ws-docs");
+    expect(rememberedRes.project?.mountAccess).toBe("ro");
+    expect(rememberedRes.project?.isIsolatedWorktree).toBe(false);
+    expect(rememberedRes.activeWorkroom?.selectedMountId).toBe("ws-docs");
+
+    // Stale/removed remembered mount id falls back cleanly to primary mount
+    const fallbackMountRes = resolveRightFileTreeState({
+      state: st,
+      coworkersCtx: multiCtx,
+      selectedMountByRoomId: { "rm-multi": "ws-deleted" },
+      manualProjectCtx: null,
+    });
+    expect(fallbackMountRes.project?.mountId).toBe("ws-hydra");
+    expect(
+      projectContextFromWorkroomMount("m1", "rm-multi", "Multi", mount1)?.isIsolatedWorktree
+    ).toBe(true);
+  });
+
+  it("handles Inbox/Tasks inheritance in split panes and empty state in single pane", () => {
     const bgSession = sessionTabFromSummary(
       mockSession({ project_name: "Hydra", project_path: "/Users/cory/codes/Hydra" })
     );
-    const workroomWorktree = {
-      machineId: "m1",
-      projectPath: "/Users/cory/.hydra/worktrees/rm-1/Hydra",
-      projectName: "Hydra",
+    const workroomMount: WorkroomWorkspaceMount = {
+      id: "ws-room",
+      path: "/Users/cory/codes/RoomRepo",
+      label: "RoomRepo",
+      access: "rw",
+      is_primary: true,
     };
-    const secondaryMountManual = {
+    const coworkersCtx: CoworkersContextSnapshot = {
       machineId: "m1",
-      projectPath: "/Users/cory/codes/DocsRepo",
-      projectName: "DocsRepo",
-    };
-    const fallbackProject = {
-      machineId: "m1",
-      projectPath: "/Users/cory/codes/Fallback",
-      projectName: "Fallback",
+      subView: "workrooms",
+      roomId: "rm-1",
+      roomTitle: "Cooking",
+      mounts: [workroomMount],
+      primaryMountId: "ws-room",
     };
 
+    // 1. Single pane with background session tab, focused on Inbox -> NEVER grabs background session
+    let st = createInitialWorkbenchState();
     st = openWorkbenchTab(st, bgSession, "active");
-    st = openWorkbenchTab(st, coworkersTab(), "active");
-    expect(getActiveTab(st)?.kind).toBe("coworkers");
-
-    // 1. On Coworkers tab with no manualProjectCtx, activeWorkroomProjectCtx wins over background session tab
-    expect(
-      resolveRightFileTreeProjectContext(st, null, fallbackProject, workroomWorktree)
-    ).toEqual(workroomWorktree);
-
-    // 2. Explicit manualProjectCtx (e.g. clicking Browse Files on a secondary mount) still wins over activeWorkroomProjectCtx
-    expect(
-      resolveRightFileTreeProjectContext(
-        st,
-        secondaryMountManual,
-        fallbackProject,
-        workroomWorktree
-      )
-    ).toEqual(secondaryMountManual);
-
-    // 3. When focused tab switches to Inbox, activeWorkroomProjectCtx must NOT leak; background session tab wins
     st = selectWorkbenchTab(st, "primary", "inbox");
-    expect(getActiveTab(st)?.kind).toBe("inbox");
-    expect(
-      resolveRightFileTreeProjectContext(st, null, fallbackProject, workroomWorktree)?.projectPath
-    ).toBe("/Users/cory/codes/Hydra");
+    const singleInbox = resolveRightFileTreeState({
+      state: st,
+      coworkersCtx,
+      selectedMountByRoomId: {},
+      manualProjectCtx: null,
+    });
+    expect(singleInbox.project).toBeNull();
+    expect(singleInbox.emptyReason).toBe("no_focused_project");
 
-    // 4. When focused tab switches to Tasks, activeWorkroomProjectCtx must NOT leak
+    // 2. Single pane Tasks -> also empty no_focused_project
     st = openWorkbenchTab(st, tasksTab(), "active");
-    expect(getActiveTab(st)?.kind).toBe("tasks");
-    expect(
-      resolveRightFileTreeProjectContext(st, null, fallbackProject, workroomWorktree)?.projectPath
-    ).toBe("/Users/cory/codes/Hydra");
+    const singleTasks = resolveRightFileTreeState({
+      state: st,
+      coworkersCtx,
+      selectedMountByRoomId: {},
+      manualProjectCtx: null,
+    });
+    expect(singleTasks.project).toBeNull();
+    expect(singleTasks.emptyReason).toBe("no_focused_project");
 
-    // 5. When focused tab is a project-scoped session tab, focused tab wins over activeWorkroomProjectCtx
-    st = selectWorkbenchTab(st, "primary", bgSession.id);
-    expect(
-      resolveRightFileTreeProjectContext(st, null, fallbackProject, workroomWorktree)?.projectPath
-    ).toBe("/Users/cory/codes/Hydra");
+    // 3. Split pane: primary=Tasks (focused), secondary=Session -> inherits secondary Session
+    st = openWorkbenchTab(st, bgSession, "side");
+    st = focusWorkbenchPane(st, "primary");
+    const splitTasksSession = resolveRightFileTreeState({
+      state: st,
+      coworkersCtx,
+      selectedMountByRoomId: {},
+      manualProjectCtx: null,
+    });
+    expect(splitTasksSession.source).toBe("session");
+    expect(splitTasksSession.project?.projectPath).toBe("/Users/cory/codes/Hydra");
+
+    // 4. Split pane: primary=Inbox (focused), secondary=Coworkers (Workroom with mount) -> inherits secondary Workroom
+    st = selectWorkbenchTab(st, "primary", "inbox");
+    st = openWorkbenchTab(st, coworkersTab(), "secondary");
+    st = focusWorkbenchPane(st, "primary");
+    const splitInboxWorkroom = resolveRightFileTreeState({
+      state: st,
+      coworkersCtx,
+      selectedMountByRoomId: {},
+      manualProjectCtx: null,
+    });
+    expect(splitInboxWorkroom.source).toBe("workroom");
+    expect(splitInboxWorkroom.project?.projectPath).toBe("/Users/cory/codes/RoomRepo");
+    expect(splitInboxWorkroom.activeWorkroom?.roomId).toBe("rm-1");
+  });
+
+  it("supports temporary Manual override with autoProject preservation and deterministic focus-key invalidation", () => {
+    const s1 = sessionTabFromSummary(
+      mockSession({ session_id: "s1", project_name: "RepoA", project_path: "/repo/a" })
+    );
+    const s2 = sessionTabFromSummary(
+      mockSession({ session_id: "s2", project_name: "RepoB", project_path: "/repo/b" })
+    );
+    const manualProj = {
+      machineId: "m1",
+      projectPath: "/repo/manual",
+      projectName: "ManualRepo",
+    };
+
+    let st = createInitialWorkbenchState();
+    st = openWorkbenchTab(st, s1, "active");
+    st = openWorkbenchTab(st, coworkersTab(), "side");
+    st = focusWorkbenchPane(st, "primary");
+
+    const roomA: CoworkersContextSnapshot = {
+      machineId: "m1",
+      subView: "workrooms",
+      roomId: "rm-a",
+      roomTitle: "Room A",
+      mounts: [{ id: "ws-a", path: "/repo/room-a", label: "RoomA", access: "rw", is_primary: true }],
+      primaryMountId: "ws-a",
+    };
+    const roomB: CoworkersContextSnapshot = {
+      ...roomA,
+      roomId: "rm-b",
+      roomTitle: "Room B",
+    };
+    const roster: CoworkersContextSnapshot = {
+      machineId: "m1",
+      subView: "roster",
+      roomId: null,
+      roomTitle: "",
+      mounts: [],
+      primaryMountId: null,
+    };
+
+    // Manual override displays ManualRepo while preserving underlying Auto session (RepoA) for Back button
+    const manualRes = resolveRightFileTreeState({
+      state: st,
+      coworkersCtx: roomA,
+      selectedMountByRoomId: {},
+      manualProjectCtx: manualProj,
+    });
+    expect(manualRes.source).toBe("manual");
+    expect(manualRes.project).toEqual(manualProj);
+    expect(manualRes.autoProject?.projectPath).toBe("/repo/a");
+    expect(manualRes.autoSource).toBe("session");
+
+    // Clearing manual override restores Auto seamlessly
+    const backRes = resolveRightFileTreeState({
+      state: st,
+      coworkersCtx: roomA,
+      selectedMountByRoomId: {},
+      manualProjectCtx: null,
+    });
+    expect(backRes.source).toBe("session");
+    expect(backRes.project?.projectPath).toBe("/repo/a");
+
+    // Focus context key MUST change on: machine switch, tab switch, split focus switch, room switch, roster switch
+    const kBase = computeWorkbenchFocusContextKey(st, "m1", roomA);
+    const kMachine = computeWorkbenchFocusContextKey(st, "m2", roomA);
+    expect(kMachine).not.toBe(kBase);
+
+    const stOtherTab = openWorkbenchTab(st, s2, "primary");
+    expect(computeWorkbenchFocusContextKey(stOtherTab, "m1", roomA)).not.toBe(kBase);
+
+    const stSecondary = focusWorkbenchPane(st, "secondary");
+    const kSecondaryRoomA = computeWorkbenchFocusContextKey(stSecondary, "m1", roomA);
+    expect(kSecondaryRoomA).not.toBe(kBase);
+
+    const kSecondaryRoomB = computeWorkbenchFocusContextKey(stSecondary, "m1", roomB);
+    expect(kSecondaryRoomB).not.toBe(kSecondaryRoomA);
+
+    const kSecondaryRoster = computeWorkbenchFocusContextKey(stSecondary, "m1", roster);
+    expect(kSecondaryRoster).not.toBe(kSecondaryRoomA);
   });
 });

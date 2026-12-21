@@ -1103,6 +1103,8 @@ export function WorkbenchPaneTabBar({
           >
             <button
               type="button"
+              data-testid="toggle-files-sidebar-btn"
+              onMouseDown={(e) => e.stopPropagation()}
               onClick={onToggleRightSidebar}
               aria-label={t("workbench.toggleFileTree")}
               aria-pressed={rightSidebarOpen}

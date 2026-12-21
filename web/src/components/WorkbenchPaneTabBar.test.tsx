@@ -366,6 +366,7 @@ describe("WorkbenchPaneTabBar & All Tabs overflow dropdown rendering and dismiss
     expect(html).toContain('draggable="true"');
     expect(html).toContain('aria-label="Split pane right"');
     expect(html).toContain('aria-label="Toggle File Tree sidebar"');
+    expect(html).toContain('data-testid="toggle-files-sidebar-btn"');
     expect(html).not.toContain('aria-label="Scroll tabs left"');
     expect(html).not.toContain('aria-label="Scroll tabs right"');
     expect(html).not.toContain('aria-label="All open tabs"');

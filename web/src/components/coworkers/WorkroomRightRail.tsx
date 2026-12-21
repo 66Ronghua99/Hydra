@@ -91,6 +91,7 @@ export interface WorkroomRightRailProps {
   onWorkroomUpdated?: (room: WorkroomSummary) => void;
   onBrowseWorkspace?: (mount: WorkroomWorkspaceMount) => void;
   onOpenWorkspaceDiff?: (mount: WorkroomWorkspaceMount) => void;
+  activeWorkspaceMountId?: string | null;
   writesDisabled?: boolean;
   onRequestUnlock: () => void;
 }
@@ -106,6 +107,7 @@ export function WorkroomRightRail({
   onWorkroomUpdated,
   onBrowseWorkspace,
   onOpenWorkspaceDiff,
+  activeWorkspaceMountId = null,
   writesDisabled = false,
   onRequestUnlock,
 }: WorkroomRightRailProps) {
@@ -582,11 +584,17 @@ export function WorkroomRightRail({
                   <div className="text-fg-muted">{sourceTooltipLine}</div>
                 </div>
               ) : null;
+              const isActiveMount = Boolean(
+                activeWorkspaceMountId && activeWorkspaceMountId === mount.id
+              );
               return (
                 <div
                   key={mount.id}
                   data-testid={`rail-workspace-${mount.id}`}
-                  className="rounded-xl border border-line bg-canvas p-2.5 flex flex-col gap-2"
+                  data-active-mount={isActiveMount ? "true" : undefined}
+                  className={`rounded-xl border bg-canvas p-2.5 flex flex-col gap-2 transition ${
+                    isActiveMount ? "border-accent-line" : "border-line"
+                  }`}
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="flex items-start gap-2 min-w-0">
