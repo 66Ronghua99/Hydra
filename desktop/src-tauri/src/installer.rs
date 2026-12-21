@@ -15,8 +15,8 @@ use tar::{Archive, EntryType};
 use url::Url;
 
 use crate::security::{
-    has_control_chars, is_blocked_ssrf_ip, is_sandboxed_service_env, redact_proxy_url,
-    sanitized_command, shell_single_quote, validate_mirror_url, validate_proxy_url,
+    has_control_chars, is_blocked_ssrf_ip, redact_proxy_url, sanitized_command, shell_single_quote,
+    validate_mirror_url, validate_proxy_url,
 };
 
 pub const DEFAULT_GITHUB_REPO: &str = "66Ronghua99/Hydra";
@@ -1708,7 +1708,7 @@ pub(crate) fn apply_companion_update_with_runtime(
 
 #[cfg(target_os = "macos")]
 fn relaunch_macos_app_if_allowed(current_app: &Path) -> bool {
-    if is_sandboxed_service_env() {
+    if crate::security::is_sandboxed_service_env() {
         return false;
     }
     sanitized_command(Path::new("/usr/bin/open"))
