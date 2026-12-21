@@ -382,11 +382,23 @@ export function App() {
     ? (tasksNeedsYouByMachine[activeMachineId] ?? 0)
     : 0;
 
+  const onlineMachineIdsKey = machines
+    .filter((m) => m.online)
+    .map((m) => m.machine_id)
+    .sort()
+    .join("\0");
+
+  const onlineMachineIds = useMemo(
+    () => (onlineMachineIdsKey ? onlineMachineIdsKey.split("\0") : []),
+    [onlineMachineIdsKey]
+  );
+
   const coworkerNotifications = useCoworkerNotifications({
     client,
     authenticated: Boolean(authMeta),
     activeMachineId,
     activeMachineOnline: Boolean(activeMachine?.online),
+    onlineMachineIds,
     syncGeneration,
   });
   coworkerNotificationsRef.current = coworkerNotifications;
@@ -818,6 +830,7 @@ export function App() {
           onTasksVisibleChange={handleDesktopTasksVisibleChange}
           externalOpenTasksSeq={externalOpenTasksSeq}
           coworkersNeedsBossCount={activeCoworkersNeedsBossCount}
+          coworkersNeedsBossByMachine={coworkersNeedsBossByMachine}
           onCoworkersNeedsBossCountChange={handleCoworkersNeedsBossCountChange}
         />
       ) : (
@@ -845,6 +858,7 @@ export function App() {
                   activeMachine={activeMachine}
                   unreadByMachine={unreadByMachine}
                   tasksNeedsYouByMachine={tasksNeedsYouByMachine}
+                  coworkersNeedsBossByMachine={coworkersNeedsBossByMachine}
                   onSelectMachine={handleSelectMachine}
                   onToggleMode={(id, mode) => void toggleMachineMode(id, mode)}
                   onOpenAddMachine={() => void openAddMachine()}
