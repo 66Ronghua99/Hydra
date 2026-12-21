@@ -579,6 +579,7 @@ export interface UseFleetSyncResult {
   togglePin: (session: SessionSummary) => Promise<void>;
   handleSessionChanged: () => void;
   handleSessionRebound: (oldSessionKey: string, nextSummary: SessionSummary) => void;
+  removeMachine: (machineId: string) => void;
   reset: () => void;
 }
 
@@ -868,6 +869,21 @@ export function useFleetSync(options: UseFleetSyncOptions): UseFleetSyncResult {
     setReboundEvent(null);
   }, []);
 
+  const removeMachine = useCallback((machineId: string) => {
+    setMachines((prev) => {
+      const next = prev.filter((m) => m.machine_id !== machineId);
+      machinesRef.current = next;
+      return next;
+    });
+    setSessionsByMachine((prev) => {
+      if (!(machineId in prev)) return prev;
+      const next = { ...prev };
+      delete next[machineId];
+      sessionsRef.current = next;
+      return next;
+    });
+  }, []);
+
   useEffect(() => {
     if (!authenticated) return;
     refreshEpochRef.current += 1;
@@ -936,6 +952,7 @@ export function useFleetSync(options: UseFleetSyncOptions): UseFleetSyncResult {
     togglePin,
     handleSessionChanged,
     handleSessionRebound,
+    removeMachine,
     reset,
   };
 }

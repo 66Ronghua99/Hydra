@@ -305,6 +305,22 @@ export const ZH_CN_SETTINGS = {
   "skills.noticeUninstalled": "已从 {{agents}} 移除 Hydra 受管 Skills 软链。",
   "skills.errUpdate": "更新主机 Skills 失败",
 
+  // Registered Machines & Revoke
+  "machines.registeredHeading": "已注册主机",
+  "machines.registeredCount": "共 {{count}} 台",
+  "machines.statusOnline": "在线",
+  "machines.statusOffline": "离线",
+  "machines.activeBadge": "当前",
+  "machines.removeButton": "移除",
+  "machines.removeAria": "移除主机 {{name}}",
+  "machines.confirmTitle": "确认移除主机 {{name}}？",
+  "machines.confirmDesc":
+    "移除后该主机将被立即踢断（若在线）并吊销访问权限；如需恢复连接，必须重新执行配对（enroll）。",
+  "machines.confirmRemove": "确认移除",
+  "machines.removing": "正在移除...",
+  "machines.noticeRemoved": "已从 Hub 移除主机 {{name}}。",
+  "machines.errRemove": "移除主机失败",
+
   // NetworkAccelCard
   "networkAccel.mode.direct": "直连",
   "networkAccel.mode.proxy": "代理",

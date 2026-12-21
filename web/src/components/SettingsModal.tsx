@@ -37,6 +37,7 @@ export interface SettingsModalProps {
   onToggleMode: (machineId: string, nextMode: "control" | "readonly") => void;
   onRequestUnlock: () => void;
   onSkillsStatusUpdated?: (machineId: string, status: MachineSkillsStatusResponse) => void;
+  onMachineRevoked?: (machineId: string) => void;
   onReleaseStatusChange?: (available: boolean, resp?: SystemUpdatesResponse) => void;
   onFleetUpdated?: () => void;
   onClose: () => void;
@@ -64,6 +65,7 @@ export function SettingsModal({
   onToggleMode,
   onRequestUnlock,
   onSkillsStatusUpdated,
+  onMachineRevoked,
   onReleaseStatusChange,
   onFleetUpdated,
   onClose,
@@ -259,9 +261,11 @@ export function SettingsModal({
                 client={client}
                 vault={vault}
                 machine={activeMachine}
+                machines={machines}
                 onToggleMode={onToggleMode}
                 onRequestUnlock={onRequestUnlock}
                 onStatusUpdated={onSkillsStatusUpdated}
+                onMachineRevoked={onMachineRevoked}
                 initialStatus={initialSkillsStatus}
                 initialNetworkConfig={initialMachineNetworkConfig}
               />

@@ -316,6 +316,22 @@ export const EN_SETTINGS = {
   "skills.noticeUninstalled": "Removed Hydra-managed skill links from {{agents}}.",
   "skills.errUpdate": "Failed to update machine skills",
 
+  // Registered Machines & Revoke (MachineSkillsSection)
+  "machines.registeredHeading": "Registered Machines",
+  "machines.registeredCount": "{{count}} total",
+  "machines.statusOnline": "Online",
+  "machines.statusOffline": "Offline",
+  "machines.activeBadge": "Active",
+  "machines.removeButton": "Remove",
+  "machines.removeAria": "Remove machine {{name}}",
+  "machines.confirmTitle": "Remove {{name}}?",
+  "machines.confirmDesc":
+    "This immediately disconnects the machine (if online) and revokes its access to this Hub. To reconnect it later, you must re-enroll it.",
+  "machines.confirmRemove": "Confirm Remove",
+  "machines.removing": "Removing...",
+  "machines.noticeRemoved": "Removed machine {{name}} from Hub.",
+  "machines.errRemove": "Failed to remove machine",
+
   // NetworkAccelCard
   "networkAccel.mode.direct": "Direct",
   "networkAccel.mode.proxy": "Proxy",
