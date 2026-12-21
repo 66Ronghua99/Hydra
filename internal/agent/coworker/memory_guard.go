@@ -16,6 +16,8 @@ const (
 	PinnedMemoryStartMarker = "<!-- HYDRA:PINNED:START -->"
 	PinnedMemoryEndMarker   = "<!-- HYDRA:PINNED:END -->"
 
+	// MaxSoulFileBytes caps on-disk SOUL.md size at 128 KiB.
+	MaxSoulFileBytes = 128 * 1024
 	// MaxMemoryAppendBytes caps a single `memory append` entry at 2 KiB.
 	MaxMemoryAppendBytes = 2 * 1024
 	// MaxMemoryFileBytes caps on-disk MEMORY.md size at 32 KiB.

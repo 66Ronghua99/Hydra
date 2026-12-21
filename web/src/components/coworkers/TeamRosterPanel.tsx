@@ -1,7 +1,13 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowUpRight,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  Copy,
   Cpu,
+  Download,
   Globe,
   FolderGit2,
   Loader2,
@@ -9,13 +15,19 @@ import {
   Plus,
   RotateCcw,
   Search,
+  Share2,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Upload,
   Users,
   X,
 } from "lucide-react";
-import type { CoworkerDraftJob, CoworkerSummary } from "@hydra/protocol";
+import type {
+  CoworkerDraftJob,
+  CoworkerSummary,
+  MachineInfo,
+} from "@hydra/protocol";
 import {
   coworkerCompositeKey,
   coworkerPermissionBadgeClass,
@@ -24,6 +36,7 @@ import {
   getCoworkerColorToken,
   getCoworkerInitials,
 } from "./coworkerUtils.js";
+import { dedupeCoworkersForExport } from "./coworkerTransfer.js";
 import { useTranslation } from "../../i18n/index.js";
 
 export type RosterScopeFilter = "all" | "global" | "repo";
@@ -53,14 +66,27 @@ export function filterRosterCoworkers(
   });
 }
 
+export type RosterExportAction =
+  | { kind: "copy" }
+  | { kind: "download" }
+  | { kind: "push"; targetMachine: MachineInfo };
+
 export interface TeamRosterPanelProps {
   coworkers: ReadonlyArray<CoworkerSummary>;
   draftJobs?: ReadonlyArray<CoworkerDraftJob>;
   loading?: boolean;
   error?: string;
   selectedCoworkerKey?: string | null;
+  writesDisabled?: boolean;
+  writableOtherMachines?: ReadonlyArray<MachineInfo>;
   onSelectCoworker: (coworker: CoworkerSummary) => void;
   onRecruitClick: () => void;
+  onOpenImport?: () => void;
+  onExportCoworkers?: (
+    selected: ReadonlyArray<CoworkerSummary>,
+    action: RosterExportAction,
+    opts: { includeMemory: boolean }
+  ) => Promise<string | void>;
   onStartWorkroomWith?: (coworker: CoworkerSummary) => void;
   onCancelDraftJob?: (jobId: string) => void;
   onDismissDraftJob?: (jobId: string) => void;
@@ -73,8 +99,12 @@ export function TeamRosterPanel({
   loading = false,
   error,
   selectedCoworkerKey,
+  writesDisabled = false,
+  writableOtherMachines = [],
   onSelectCoworker,
   onRecruitClick,
+  onOpenImport,
+  onExportCoworkers,
   onStartWorkroomWith,
   onCancelDraftJob,
   onDismissDraftJob,
@@ -83,6 +113,32 @@ export function TeamRosterPanel({
   const { t, locale } = useTranslation();
   const [scopeFilter, setScopeFilter] = useState<RosterScopeFilter>("all");
   const [search, setSearch] = useState("");
+  const [selectMode, setSelectMode] = useState(false);
+  const [checkedKeys, setCheckedKeys] = useState<Set<string>>(() => new Set());
+  const [includeMemory, setIncludeMemory] = useState(true);
+  const [pushMenuOpen, setPushMenuOpen] = useState(false);
+  const [exportBusy, setExportBusy] = useState(false);
+  const [exportNotice, setExportNotice] = useState("");
+  const [exportError, setExportError] = useState("");
+  const pushMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!pushMenuOpen || typeof document === "undefined") return;
+    const onDocDown = (e: MouseEvent) => {
+      if (pushMenuRef.current && !pushMenuRef.current.contains(e.target as Node)) {
+        setPushMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setPushMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onDocDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDocDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [pushMenuOpen]);
 
   const untrustedCount = useMemo(
     () => coworkers.filter((c) => c.trust_status !== "trusted").length,
@@ -103,6 +159,89 @@ export function TeamRosterPanel({
     () => filterRosterCoworkers(coworkers, scopeFilter, search),
     [coworkers, scopeFilter, search]
   );
+
+  const selectedForExport = useMemo(
+    () =>
+      dedupeCoworkersForExport(
+        coworkers.filter((c) => checkedKeys.has(coworkerCompositeKey(c)))
+      ),
+    [coworkers, checkedKeys]
+  );
+
+  const visibleSelectableForExport = useMemo(
+    () => dedupeCoworkersForExport(visibleCoworkers),
+    [visibleCoworkers]
+  );
+
+  const allVisibleSelected =
+    visibleSelectableForExport.length > 0 &&
+    visibleSelectableForExport.every((c) =>
+      checkedKeys.has(coworkerCompositeKey(c))
+    );
+
+  const enterSelectMode = () => {
+    setSelectMode(true);
+    setCheckedKeys(
+      new Set(visibleSelectableForExport.map(coworkerCompositeKey))
+    );
+    setExportError("");
+    setExportNotice("");
+    setPushMenuOpen(false);
+  };
+
+  const exitSelectMode = () => {
+    setSelectMode(false);
+    setCheckedKeys(new Set());
+    setPushMenuOpen(false);
+    setExportError("");
+  };
+
+  const toggleCheckedKey = (key: string) => {
+    setCheckedKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const toggleSelectAllVisible = () => {
+    setCheckedKeys((prev) => {
+      const next = new Set(prev);
+      if (allVisibleSelected) {
+        for (const c of visibleCoworkers) next.delete(coworkerCompositeKey(c));
+      } else {
+        for (const c of visibleCoworkers) next.delete(coworkerCompositeKey(c));
+        for (const c of visibleSelectableForExport)
+          next.add(coworkerCompositeKey(c));
+      }
+      return next;
+    });
+  };
+
+  const runExportAction = async (action: RosterExportAction) => {
+    if (!onExportCoworkers || selectedForExport.length === 0 || exportBusy) return;
+    setPushMenuOpen(false);
+    setExportBusy(true);
+    setExportError("");
+    setExportNotice("");
+    try {
+      const msg = await onExportCoworkers(selectedForExport, action, {
+        includeMemory,
+      });
+      if (msg) setExportNotice(msg);
+      if (action.kind === "push") {
+        setSelectMode(false);
+        setCheckedKeys(new Set());
+      }
+    } catch (err) {
+      setExportError(
+        err instanceof Error ? err.message : t("transfer.errExportFetch")
+      );
+    } finally {
+      setExportBusy(false);
+    }
+  };
 
   return (
     <section
@@ -137,15 +276,188 @@ export function TeamRosterPanel({
           )}
         </div>
 
-        <button
-          type="button"
-          onClick={onRecruitClick}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover px-3 py-1.5 text-xs font-medium text-accent-fg transition shrink-0"
-        >
-          <Plus className="h-3.5 w-3.5" />
-          <span>{t("coworkers.recruitCoworker")}</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+          {!selectMode && onExportCoworkers && coworkers.length > 0 && (
+            <button
+              type="button"
+              data-testid="roster-export-sync-btn"
+              onClick={enterSelectMode}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface hover:bg-hover px-2.5 py-1.5 text-xs font-medium text-fg-secondary hover:text-fg transition shrink-0"
+            >
+              <Share2 className="h-3.5 w-3.5" />
+              <span>{t("transfer.rosterExportSyncBtn")}</span>
+            </button>
+          )}
+          {!selectMode && onOpenImport && (
+            <button
+              type="button"
+              data-testid="roster-import-btn"
+              disabled={writesDisabled}
+              onClick={onOpenImport}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface hover:bg-hover disabled:opacity-40 px-2.5 py-1.5 text-xs font-medium text-fg-secondary hover:text-fg transition shrink-0"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              <span>{t("transfer.rosterImportBtn")}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={writesDisabled}
+            onClick={onRecruitClick}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-3 py-1.5 text-xs font-medium text-accent-fg transition shrink-0"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            <span>{t("coworkers.recruitCoworker")}</span>
+          </button>
+        </div>
       </div>
+
+      {/* Multi-select Export / Sync Bar */}
+      {selectMode && (
+        <div
+          data-testid="roster-export-bar"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-accent-line/60 bg-accent-subtle/30 px-3 py-2"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={toggleSelectAllVisible}
+              className="rounded-md border border-line bg-surface hover:bg-hover px-2 py-1 text-[11px] font-medium text-fg transition"
+            >
+              {allVisibleSelected
+                ? t("transfer.clearSelection")
+                : t("transfer.selectAll")}
+            </button>
+            <span className="text-[11px] font-medium text-fg-secondary">
+              {t("transfer.selectedCount", { count: selectedForExport.length })}
+            </span>
+            <label className="inline-flex items-center gap-1.5 text-[11px] text-fg-secondary cursor-pointer">
+              <input
+                type="checkbox"
+                checked={includeMemory}
+                onChange={(e) => setIncludeMemory(e.target.checked)}
+                className="rounded border-line accent-accent"
+              />
+              <span>{t("transfer.exportIncludeMemory")}</span>
+            </label>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              disabled={exportBusy || selectedForExport.length === 0}
+              onClick={() => void runExportAction({ kind: "copy" })}
+              data-testid="roster-copy-bundle-btn"
+              className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover disabled:opacity-40 px-2.5 py-1 text-[11px] font-medium text-fg transition"
+            >
+              {exportBusy ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <Copy className="h-3 w-3" />
+              )}
+              <span>{t("transfer.copyBundleBtn")}</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={exportBusy || selectedForExport.length === 0}
+              onClick={() => void runExportAction({ kind: "download" })}
+              data-testid="roster-download-bundle-btn"
+              className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover disabled:opacity-40 px-2.5 py-1 text-[11px] font-medium text-fg transition"
+            >
+              <Download className="h-3 w-3" />
+              <span>{t("transfer.downloadJsonBtn")}</span>
+            </button>
+
+            {writableOtherMachines.length > 0 && (
+              <div className="relative" ref={pushMenuRef}>
+                <button
+                  type="button"
+                  disabled={exportBusy || selectedForExport.length === 0}
+                  onClick={() => setPushMenuOpen((o) => !o)}
+                  data-testid="roster-push-machine-btn"
+                  className="inline-flex items-center gap-1 rounded-lg border border-accent-line bg-surface hover:bg-hover disabled:opacity-40 px-2.5 py-1 text-[11px] font-medium text-accent-text transition"
+                >
+                  <ArrowUpRight className="h-3 w-3" />
+                  <span>{t("transfer.syncToMachineBtn")}</span>
+                  <ChevronDown className="h-3 w-3" />
+                </button>
+                {pushMenuOpen && (
+                  <div
+                    data-testid="roster-push-machine-menu"
+                    className="absolute right-0 mt-1 w-52 rounded-xl border border-line bg-surface shadow-lg py-1 z-30"
+                  >
+                    <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wide text-fg-muted">
+                      {t("transfer.selectTargetMachine")}
+                    </div>
+                    {writableOtherMachines.map((m) => (
+                      <button
+                        key={m.machine_id}
+                        type="button"
+                        onClick={() =>
+                          void runExportAction({ kind: "push", targetMachine: m })
+                        }
+                        className="w-full px-2.5 py-1.5 text-left text-xs text-fg hover:bg-hover flex items-center justify-between gap-2 transition"
+                      >
+                        <span className="truncate">{m.name || m.machine_id}</span>
+                        <ArrowUpRight className="h-3 w-3 text-fg-faint shrink-0" />
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <button
+              type="button"
+              disabled={exportBusy}
+              onClick={exitSelectMode}
+              className="rounded-lg border border-line-subtle bg-surface-subtle hover:bg-hover px-2.5 py-1 text-[11px] font-medium text-fg-muted hover:text-fg transition"
+            >
+              {t("transfer.doneBtn")}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {exportNotice && (
+        <div
+          role="status"
+          data-testid="roster-export-notice"
+          className="rounded-lg border border-success-line bg-success-subtle px-3 py-2 text-xs text-success flex items-center justify-between gap-2"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">{exportNotice}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setExportNotice("")}
+            className="text-success hover:opacity-80 shrink-0"
+            aria-label={t("common.dismiss")}
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {exportError && (
+        <div
+          role="alert"
+          data-testid="roster-export-error"
+          className="rounded-lg border border-danger-line bg-danger-subtle px-3 py-2 text-xs text-danger flex items-center justify-between gap-2"
+        >
+          <span className="truncate">{exportError}</span>
+          <button
+            type="button"
+            onClick={() => setExportError("")}
+            className="text-danger hover:opacity-80 shrink-0"
+            aria-label={t("common.dismiss")}
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Filters */}
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -321,7 +633,9 @@ export function TeamRosterPanel({
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
           {visibleCoworkers.map((coworker) => {
             const key = coworkerCompositeKey(coworker);
-            const selected = selectedCoworkerKey === key;
+            const selected = selectMode
+              ? checkedKeys.has(key)
+              : selectedCoworkerKey === key;
             const colorToken = getCoworkerColorToken(coworker.color, coworker.id);
             const isRepoLocal = Boolean(coworker.scope_root);
             const needsTrust = coworker.trust_status !== "trusted";
@@ -342,9 +656,23 @@ export function TeamRosterPanel({
                 <div className="flex items-start justify-between gap-2">
                   <button
                     type="button"
-                    onClick={() => onSelectCoworker(coworker)}
+                    onClick={() =>
+                      selectMode ? toggleCheckedKey(key) : onSelectCoworker(coworker)
+                    }
                     className="flex items-start gap-2.5 min-w-0 text-left flex-1"
                   >
+                    {selectMode && (
+                      <span
+                        aria-hidden="true"
+                        className={`mt-1 h-4 w-4 rounded border flex items-center justify-center shrink-0 transition ${
+                          selected
+                            ? "border-accent bg-accent text-accent-fg"
+                            : "border-line bg-surface"
+                        }`}
+                      >
+                        {selected && <Check className="h-3 w-3" />}
+                      </span>
+                    )}
                     <div
                       className={`h-9 w-9 rounded-xl border flex items-center justify-center text-sm font-semibold shrink-0 ${colorToken.avatar}`}
                     >
@@ -366,7 +694,7 @@ export function TeamRosterPanel({
                     </div>
                   </button>
 
-                  {onStartWorkroomWith && !needsTrust && (
+                  {!selectMode && onStartWorkroomWith && !needsTrust && (
                     <button
                       type="button"
                       title={t("roster.startWorkroomWith", { name: coworker.name })}

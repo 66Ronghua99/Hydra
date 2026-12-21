@@ -562,3 +562,101 @@ func TestRosterEffortValidation(t *testing.T) {
 		t.Fatalf("expected untrusted + invalid effort validation_error, got %+v", *found)
 	}
 }
+
+func TestRosterSizeAndSkillBoundsFailClosed(t *testing.T) {
+	tmp := t.TempDir()
+	roster := NewRoster(filepath.Join(tmp, "hydra-home"), nil, nil)
+
+	// Valid baseline coworker right at the boundary limits succeeds.
+	exactSoul := strings.Repeat("s", MaxSoulFileBytes)
+	exactMem := strings.Repeat("m", MaxMemoryFileBytes)
+	exactSkills := make([]string, MaxCoworkerSkills)
+	for i := range exactSkills {
+		exactSkills[i] = strings.Repeat("k", MaxCoworkerSkillLength-3) + string(rune('a'+(i/26))) + string(rune('a'+(i%26))) + "1"
+	}
+	created, err := roster.Create(protocol.CreateCoworkerRequest{
+		ID:       "bound-ok",
+		Name:     "Bound OK",
+		Runtime:  protocol.CoworkerRuntimeSpec{CLI: "codex"},
+		Skills:   exactSkills,
+		SoulMD:   exactSoul,
+		MemoryMD: exactMem,
+	})
+	if err != nil {
+		t.Fatalf("Create at exact boundary failed: %v", err)
+	}
+	if len(created.Summary.Skills) != MaxCoworkerSkills {
+		t.Fatalf("expected %d skills, got %d", MaxCoworkerSkills, len(created.Summary.Skills))
+	}
+
+	// Create rejects oversized SOUL.md (>128 KiB).
+	overSoul := strings.Repeat("s", MaxSoulFileBytes+1)
+	if _, err := roster.Create(protocol.CreateCoworkerRequest{
+		ID:      "soul-too-big",
+		Name:    "Too Big Soul",
+		Runtime: protocol.CoworkerRuntimeSpec{CLI: "codex"},
+		SoulMD:  overSoul,
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("Create(oversized soul_md) = %v, want ErrInvalidInput", err)
+	}
+
+	// Create rejects oversized MEMORY.md (>32 KiB).
+	overMem := strings.Repeat("m", MaxMemoryFileBytes+1)
+	if _, err := roster.Create(protocol.CreateCoworkerRequest{
+		ID:       "mem-too-big",
+		Name:     "Too Big Mem",
+		Runtime:  protocol.CoworkerRuntimeSpec{CLI: "codex"},
+		SoulMD:   "# OK",
+		MemoryMD: overMem,
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("Create(oversized memory_md) = %v, want ErrInvalidInput", err)
+	}
+
+	// Create rejects >64 skills, skill >64 chars, and control chars in skill.
+	tooManySkills := append(append([]string{}, exactSkills...), "skill-65")
+	if _, err := roster.Create(protocol.CreateCoworkerRequest{
+		ID:      "skills-too-many",
+		Name:    "Too Many Skills",
+		Runtime: protocol.CoworkerRuntimeSpec{CLI: "codex"},
+		Skills:  tooManySkills,
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("Create(>64 skills) = %v, want ErrInvalidInput", err)
+	}
+	if _, err := roster.Create(protocol.CreateCoworkerRequest{
+		ID:      "skill-too-long",
+		Name:    "Too Long Skill",
+		Runtime: protocol.CoworkerRuntimeSpec{CLI: "codex"},
+		Skills:  []string{strings.Repeat("x", MaxCoworkerSkillLength+1)},
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("Create(skill >64 chars) = %v, want ErrInvalidInput", err)
+	}
+	if _, err := roster.Create(protocol.CreateCoworkerRequest{
+		ID:      "skill-ctrl-char",
+		Name:    "Ctrl Skill",
+		Runtime: protocol.CoworkerRuntimeSpec{CLI: "codex"},
+		Skills:  []string{"go\nreview"},
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("Create(skill with control char) = %v, want ErrInvalidInput", err)
+	}
+
+	// Update also fails closed for oversized soul_md / memory_md and bad skills without mutating disk.
+	if _, err := roster.Update(protocol.UpdateCoworkerRequest{
+		ID:     "bound-ok",
+		SoulMD: &overSoul,
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("Update(oversized soul_md) = %v, want ErrInvalidInput", err)
+	}
+	if _, err := roster.Update(protocol.UpdateCoworkerRequest{
+		ID:       "bound-ok",
+		MemoryMD: &overMem,
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("Update(oversized memory_md) = %v, want ErrInvalidInput", err)
+	}
+	badSkills := []string{"ok", "bad\x00skill"}
+	if _, err := roster.Update(protocol.UpdateCoworkerRequest{
+		ID:     "bound-ok",
+		Skills: &badSkills,
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("Update(control char skill) = %v, want ErrInvalidInput", err)
+	}
+}

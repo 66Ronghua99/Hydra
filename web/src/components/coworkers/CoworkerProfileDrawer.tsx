@@ -1,17 +1,23 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowUpRight,
   BookOpen,
   CheckCircle2,
+  ChevronDown,
+  Copy,
+  Download,
   Eye,
   FileEdit,
   Loader2,
   RefreshCw,
   Save,
+  Share2,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
   Trash2,
+  Upload,
   X,
 } from "lucide-react";
 import {
@@ -22,6 +28,7 @@ import {
   type CoworkerSummary,
   type DeleteCoworkerResponse,
   type HydraClient,
+  type MachineInfo,
   type TrustCoworkerRequest,
   type TrustCoworkerResponse,
   type UpdateCoworkerRequest,
@@ -31,6 +38,11 @@ import {
 import { MarkdownContent } from "../MarkdownContent.js";
 import { CoworkerMemoryPanels } from "./CoworkerMemoryPanels.js";
 import { CoworkerRuntimeFields } from "./CoworkerRuntimeFields.js";
+import {
+  buildPortableCoworkerBundle,
+  copyPortableBundleToClipboard,
+  downloadPortableBundleFile,
+} from "./coworkerTransfer.js";
 import {
   reconcileEffortOnModelChange,
   resolveInitialRuntimeFromCatalog,
@@ -140,10 +152,14 @@ export interface CoworkerProfileDrawerProps {
   machineId: string;
   coworker: CoworkerSummary;
   initialDetail?: CoworkerDetail | null;
+  reloadTrigger?: number;
+  writableOtherMachines?: ReadonlyArray<MachineInfo>;
   onClose: () => void;
   onUpdated: (detail: CoworkerDetail) => void;
   onDeleted: (coworkerId: string, scopeRoot: string) => void;
   onTrusted?: (summary: CoworkerSummary) => void;
+  onOverwriteFromBundle?: (coworker: CoworkerSummary) => void;
+  onPushToMachine?: (detail: CoworkerDetail, targetMachine: MachineInfo) => void;
   writesDisabled?: boolean;
   onRequestUnlock: () => void;
 }
@@ -154,10 +170,14 @@ export function CoworkerProfileDrawer({
   machineId,
   coworker,
   initialDetail,
+  reloadTrigger = 0,
+  writableOtherMachines = [],
   onClose,
   onUpdated,
   onDeleted,
   onTrusted,
+  onOverwriteFromBundle,
+  onPushToMachine,
   writesDisabled = false,
   onRequestUnlock,
 }: CoworkerProfileDrawerProps) {
@@ -170,6 +190,9 @@ export function CoworkerProfileDrawer({
   );
   const [loadedSoulMd, setLoadedSoulMd] = useState<string>(
     initialDetail?.soul_md ?? ""
+  );
+  const [loadedMemoryMd, setLoadedMemoryMd] = useState<string>(
+    initialDetail?.memory_md ?? ""
   );
   const [detailLoaded, setDetailLoaded] = useState<boolean>(Boolean(initialDetail));
   const [loading, setLoading] = useState(!initialDetail);
@@ -184,6 +207,35 @@ export function CoworkerProfileDrawer({
   const [pendingCandidateCount, setPendingCandidateCount] = useState(0);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [transferMenuOpen, setTransferMenuOpen] = useState(false);
+  const transferMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (reloadTrigger > 0) {
+      setReloadSeq((n) => n + 1);
+    }
+  }, [reloadTrigger]);
+
+  useEffect(() => {
+    if (!transferMenuOpen || typeof document === "undefined") return;
+    const onDocDown = (e: MouseEvent) => {
+      if (
+        transferMenuRef.current &&
+        !transferMenuRef.current.contains(e.target as Node)
+      ) {
+        setTransferMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setTransferMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onDocDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDocDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [transferMenuOpen]);
 
   const coworkerRef = useRef(coworker);
   coworkerRef.current = coworker;
@@ -280,6 +332,7 @@ export function CoworkerProfileDrawer({
     );
     autoInitOnCliSwitchRef.current = false;
     setLoadedSoulMd(matchingDetail?.soul_md ?? "");
+    setLoadedMemoryMd(matchingDetail?.memory_md ?? "");
     setDetailLoaded(Boolean(matchingDetail));
     setConfirmDelete(false);
     setError("");
@@ -324,6 +377,7 @@ export function CoworkerProfileDrawer({
           setSummary(detail.summary);
           setFields(initFieldsFromSummary(detail.summary, detail));
           setLoadedSoulMd(detail.soul_md);
+          setLoadedMemoryMd(detail.memory_md);
           setDetailLoaded(true);
           return;
         }
@@ -378,6 +432,7 @@ export function CoworkerProfileDrawer({
       setSummary(res.payload.coworker.summary);
       setFields(initFieldsFromSummary(res.payload.coworker.summary, res.payload.coworker));
       setLoadedSoulMd(res.payload.coworker.soul_md);
+      setLoadedMemoryMd(res.payload.coworker.memory_md);
       setDetailLoaded(true);
       setMemoryRefreshSignal((n) => n + 1);
       onUpdated(res.payload.coworker);
@@ -482,14 +537,133 @@ export function CoworkerProfileDrawer({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label={t("profile.closeAria")}
-            className="h-7 w-7 inline-flex items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg shrink-0"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {detailLoaded && (
+              <div className="relative" ref={transferMenuRef}>
+                <button
+                  type="button"
+                  data-testid="profile-transfer-menu-btn"
+                  onClick={() => setTransferMenuOpen((o) => !o)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover px-2.5 py-1 text-[11px] font-medium text-fg-secondary hover:text-fg transition"
+                >
+                  <Share2 className="h-3 w-3" />
+                  <span>{t("transfer.profileTransferBtn")}</span>
+                  <ChevronDown className="h-3 w-3" />
+                </button>
+                {transferMenuOpen && (
+                  <div
+                    data-testid="profile-transfer-menu"
+                    className="absolute right-0 mt-1 w-56 rounded-xl border border-line bg-surface shadow-lg py-1 z-30"
+                  >
+                    <button
+                      type="button"
+                      data-testid="profile-transfer-copy"
+                      onClick={() => {
+                        setTransferMenuOpen(false);
+                        const detail: CoworkerDetail = {
+                          summary,
+                          soul_md: loadedSoulMd,
+                          memory_md: loadedMemoryMd,
+                        };
+                        const bundle = buildPortableCoworkerBundle([detail]);
+                        void copyPortableBundleToClipboard(bundle)
+                          .then(() => {
+                            setError("");
+                            setNotice(t("transfer.copiedSingleNotice", { name: summary.name }));
+                          })
+                          .catch((err) => {
+                            setError(
+                              err instanceof Error
+                                ? err.message
+                                : t("transfer.errClipboardUnavailable")
+                            );
+                          });
+                      }}
+                      className="w-full px-3 py-1.5 text-left text-xs text-fg hover:bg-hover flex items-center gap-2 transition"
+                    >
+                      <Copy className="h-3.5 w-3.5 text-fg-muted shrink-0" />
+                      <span>{t("transfer.copyBundleBtn")}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid="profile-transfer-download"
+                      onClick={() => {
+                        setTransferMenuOpen(false);
+                        const detail: CoworkerDetail = {
+                          summary,
+                          soul_md: loadedSoulMd,
+                          memory_md: loadedMemoryMd,
+                        };
+                        const bundle = buildPortableCoworkerBundle([detail]);
+                        const filename = downloadPortableBundleFile(bundle);
+                        setError("");
+                        setNotice(t("transfer.downloadedNotice", { filename }));
+                      }}
+                      className="w-full px-3 py-1.5 text-left text-xs text-fg hover:bg-hover flex items-center gap-2 transition"
+                    >
+                      <Download className="h-3.5 w-3.5 text-fg-muted shrink-0" />
+                      <span>{t("transfer.downloadJsonBtn")}</span>
+                    </button>
+
+                    {!summary.scope_root && onOverwriteFromBundle && (
+                      <button
+                        type="button"
+                        disabled={writesDisabled}
+                        data-testid="profile-transfer-overwrite"
+                        onClick={() => {
+                          setTransferMenuOpen(false);
+                          onOverwriteFromBundle(summary);
+                        }}
+                        className="w-full px-3 py-1.5 text-left text-xs text-fg hover:bg-hover disabled:opacity-40 flex items-center gap-2 transition"
+                      >
+                        <Upload className="h-3.5 w-3.5 text-fg-muted shrink-0" />
+                        <span>{t("transfer.overwriteFromBundleBtn")}</span>
+                      </button>
+                    )}
+
+                    {writableOtherMachines.length > 0 && onPushToMachine && (
+                      <>
+                        <div className="my-1 border-t border-line-subtle" />
+                        <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wide text-fg-muted">
+                          {t("transfer.syncToMachineHeading")}
+                        </div>
+                        {writableOtherMachines.map((m) => (
+                          <button
+                            key={m.machine_id}
+                            type="button"
+                            data-testid={`profile-transfer-push-${m.machine_id}`}
+                            onClick={() => {
+                              setTransferMenuOpen(false);
+                              const detail: CoworkerDetail = {
+                                summary,
+                                soul_md: loadedSoulMd,
+                                memory_md: loadedMemoryMd,
+                              };
+                              onPushToMachine(detail, m);
+                            }}
+                            className="w-full px-3 py-1.5 text-left text-xs text-fg hover:bg-hover flex items-center justify-between gap-2 transition"
+                          >
+                            <span className="truncate">{m.name || m.machine_id}</span>
+                            <ArrowUpRight className="h-3.5 w-3.5 text-fg-faint shrink-0" />
+                          </button>
+                        ))}
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label={t("profile.closeAria")}
+              className="h-7 w-7 inline-flex items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg shrink-0"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
 
         {/* Body */}
@@ -836,6 +1010,7 @@ export function CoworkerProfileDrawer({
                   refreshSignal={memoryRefreshSignal}
                   onMemoryContentChanged={(nextMemoryMd, msg) => {
                     setFields((prev) => ({ ...prev, memoryMd: nextMemoryMd }));
+                    setLoadedMemoryMd(nextMemoryMd);
                     setNotice(msg);
                     setError("");
                   }}
