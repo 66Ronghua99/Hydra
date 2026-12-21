@@ -9,10 +9,10 @@ In addition to private Tailscale hosting ([Getting Started](getting-started.md))
 Deploy Hydra Hub on any Linux VPS with a domain pointed at it. `scripts/install-hub.sh` downloads the SHA-256 verified prebuilt Hub release archive (with embedded Web UI—no Go or Node.js required on the server), initializes your Owner account and Vault, installs and configures **Caddy** for automatic Let's Encrypt HTTPS/WSS, and registers a persistent `systemd` service:
 
 ```bash
-# Stable release with automatic Caddy HTTPS/WSS:
-curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install-hub.sh | bash -s -- --domain hub.example.com
+# Automatic Caddy HTTPS/WSS setup:
+curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/dev/scripts/install-hub.sh | bash -s -- --domain hub.example.com
 
-# Latest dev channel without Caddy (e.g., behind your own HTTPS reverse proxy):
+# Dev channel without Caddy (e.g., behind your own HTTPS reverse proxy):
 curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/dev/scripts/install-hub.sh | bash -s -- --channel dev --no-caddy
 ```
 
