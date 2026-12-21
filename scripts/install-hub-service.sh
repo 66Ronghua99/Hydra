@@ -12,6 +12,8 @@ PUBLIC_URL="${PUBLIC_URL:-https://localhost:8080}"
 SECURE_COOKIES="${SECURE_COOKIES:-true}"
 TLS_CERT="${TLS_CERT:-}"
 TLS_KEY="${TLS_KEY:-}"
+TAILSCALE_SERVE="${TAILSCALE_SERVE:-0}"
+ALLOWED_TAILSCALE_USERS="${ALLOWED_TAILSCALE_USERS:-}"
 LOG_DIR="${LOG_DIR:-${HOME}/.hydra/logs}"
 SERVICE_LABEL="${SERVICE_LABEL:-com.hydra.hub}"
 SERVICE_NAME="${SERVICE_NAME:-hydra-hub}"
@@ -37,6 +39,9 @@ Options:
   --secure-cookies <bool>   Set Secure flag on auth cookies: true|false (default: ${SECURE_COOKIES})
   --tls-cert <path>         Optional TLS certificate PEM path
   --tls-key <path>          Optional TLS private key PEM path
+  --tailscale-serve         Run Hub behind local tailscale serve HTTPS reverse proxy (requires loopback --addr, https:// --public-url, --secure-cookies=true)
+  --allowed-tailscale-users <csv>
+                            Optional comma-separated Tailscale-User-Login allowlist (requires --tailscale-serve)
   --log-dir <dir>           Log directory for macOS launchd output (default: ${LOG_DIR})
   --label <label>           macOS launchd label (default: ${SERVICE_LABEL})
   --service <name>          Linux systemd service name (default: ${SERVICE_NAME})
@@ -88,6 +93,19 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 && -n "$2" ]] || { echo "Error: missing value for --tls-key" >&2; exit 1; }
       TLS_KEY="$2"
       shift 2
+      ;;
+    --tailscale-serve)
+      TAILSCALE_SERVE=1
+      shift
+      ;;
+    --allowed-tailscale-users)
+      [[ $# -ge 2 && -n "$2" ]] || { echo "Error: missing value for --allowed-tailscale-users" >&2; exit 1; }
+      ALLOWED_TAILSCALE_USERS="$2"
+      shift 2
+      ;;
+    --allowed-tailscale-users=*)
+      ALLOWED_TAILSCALE_USERS="${1#*=}"
+      shift
       ;;
     --log-dir)
       [[ $# -ge 2 && -n "$2" ]] || { echo "Error: missing value for --log-dir" >&2; exit 1; }
@@ -149,6 +167,7 @@ reject_control_chars "--public-url" "${PUBLIC_URL}"
 reject_control_chars "--log-dir" "${LOG_DIR}"
 reject_control_chars "--tls-cert" "${TLS_CERT}"
 reject_control_chars "--tls-key" "${TLS_KEY}"
+reject_control_chars "--allowed-tailscale-users" "${ALLOWED_TAILSCALE_USERS}"
 
 if [[ ! "${SERVICE_LABEL}" =~ ^[A-Za-z0-9._-]+$ ]]; then
   echo "Error: invalid launchd label '${SERVICE_LABEL}'" >&2
@@ -178,6 +197,33 @@ fi
 if [[ ( -n "${TLS_CERT}" && -z "${TLS_KEY}" ) || ( -z "${TLS_CERT}" && -n "${TLS_KEY}" ) ]]; then
   echo "Error: --tls-cert and --tls-key must either both be provided or both be empty" >&2
   exit 1
+fi
+
+if [[ -n "${ALLOWED_TAILSCALE_USERS}" && "${TAILSCALE_SERVE}" != "1" ]]; then
+  echo "Error: --allowed-tailscale-users requires --tailscale-serve" >&2
+  exit 1
+fi
+
+if [[ -n "${ALLOWED_TAILSCALE_USERS}" ]]; then
+  if [[ "${ALLOWED_TAILSCALE_USERS}" =~ [[:space:]] || "${ALLOWED_TAILSCALE_USERS}" == -* ]]; then
+    echo "Error: --allowed-tailscale-users must be a comma-separated list without spaces or leading '-'" >&2
+    exit 1
+  fi
+fi
+
+if [[ "${TAILSCALE_SERVE}" == "1" ]]; then
+  if [[ "${SECURE_COOKIES}" != "true" ]]; then
+    echo "Error: --tailscale-serve requires --secure-cookies=true" >&2
+    exit 1
+  fi
+  if [[ ! "${PUBLIC_URL}" =~ ^https://[^[:space:]]+$ ]]; then
+    echo "Error: --tailscale-serve requires an https:// --public-url (got '${PUBLIC_URL}')" >&2
+    exit 1
+  fi
+  if [[ ! "${ADDR}" =~ ^(127\.0\.0\.1|localhost|\[::1\]):[0-9]+$ ]]; then
+    echo "Error: --tailscale-serve requires loopback --addr (127.0.0.1:<port>, [::1]:<port>, or localhost:<port>; got '${ADDR}')" >&2
+    exit 1
+  fi
 fi
 
 abs_path() {
@@ -280,6 +326,16 @@ case "${OS_NAME}" in
     <string>$(xml_escape "${TLS_KEY}")</string>"
     fi
 
+    TS_ARGS_XML=""
+    if [[ "${TAILSCALE_SERVE}" == "1" ]]; then
+      TS_ARGS_XML="    <string>--tailscale-serve</string>"
+      if [[ -n "${ALLOWED_TAILSCALE_USERS}" ]]; then
+        TS_ARGS_XML="${TS_ARGS_XML}
+    <string>--allowed-tailscale-users</string>
+    <string>$(xml_escape "${ALLOWED_TAILSCALE_USERS}")</string>"
+      fi
+    fi
+
     {
       cat <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -305,6 +361,9 @@ case "${OS_NAME}" in
 EOF
       if [[ -n "${TLS_ARGS_XML}" ]]; then
         printf '%s\n' "${TLS_ARGS_XML}"
+      fi
+      if [[ -n "${TS_ARGS_XML}" ]]; then
+        printf '%s\n' "${TS_ARGS_XML}"
       fi
       cat <<EOF
   </array>
@@ -351,6 +410,12 @@ EOF
     echo "  Database:   ${DB_PATH}"
     echo "  Listen:     ${ADDR}"
     echo "  Public URL: ${PUBLIC_URL}"
+    if [[ "${TAILSCALE_SERVE}" == "1" ]]; then
+      echo "  Tailscale:  serve enabled (Funnel blocked by default)"
+      if [[ -n "${ALLOWED_TAILSCALE_USERS}" ]]; then
+        echo "  TS Users:   ${ALLOWED_TAILSCALE_USERS}"
+      fi
+    fi
     echo "  Log file:   ${LOG_DIR}/hub.log"
 
     if [[ "${DO_START}" == "1" ]]; then
@@ -373,6 +438,12 @@ EOF
     fi
     if [[ -n "${TLS_CERT}" ]]; then
       EXEC_START="${EXEC_START} --tls-cert \"$(systemd_escape "${TLS_CERT}")\" --tls-key \"$(systemd_escape "${TLS_KEY}")\""
+    fi
+    if [[ "${TAILSCALE_SERVE}" == "1" ]]; then
+      EXEC_START="${EXEC_START} --tailscale-serve"
+      if [[ -n "${ALLOWED_TAILSCALE_USERS}" ]]; then
+        EXEC_START="${EXEC_START} --allowed-tailscale-users \"$(systemd_escape "${ALLOWED_TAILSCALE_USERS}")\""
+      fi
     fi
 
     if [[ "${SYSTEM_MODE}" == "1" ]]; then
@@ -424,6 +495,12 @@ EOF
       echo "  Database:   ${DB_PATH}"
       echo "  Listen:     ${ADDR}"
       echo "  Public URL: ${PUBLIC_URL}"
+      if [[ "${TAILSCALE_SERVE}" == "1" ]]; then
+        echo "  Tailscale:  serve enabled (Funnel blocked by default)"
+        if [[ -n "${ALLOWED_TAILSCALE_USERS}" ]]; then
+          echo "  TS Users:   ${ALLOWED_TAILSCALE_USERS}"
+        fi
+      fi
 
       if [[ "${DO_START}" == "1" ]]; then
         systemctl restart "${SERVICE_NAME}.service"
@@ -482,6 +559,12 @@ EOF
       echo "  Database:   ${DB_PATH}"
       echo "  Listen:     ${ADDR}"
       echo "  Public URL: ${PUBLIC_URL}"
+      if [[ "${TAILSCALE_SERVE}" == "1" ]]; then
+        echo "  Tailscale:  serve enabled (Funnel blocked by default)"
+        if [[ -n "${ALLOWED_TAILSCALE_USERS}" ]]; then
+          echo "  TS Users:   ${ALLOWED_TAILSCALE_USERS}"
+        fi
+      fi
 
       if [[ "${DO_START}" == "1" ]]; then
         systemctl --user restart "${SERVICE_NAME}.service"
