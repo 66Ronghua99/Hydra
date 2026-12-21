@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1092,6 +1093,53 @@ func TestUninstallSandboxedHomeSkipsLiveServiceControl(t *testing.T) {
 		}
 		if _, err := os.Stat(marker); !os.IsNotExist(err) {
 			t.Fatalf("/tmp HOME must fail-closed without invoking systemctl or tmux")
+		}
+	}
+
+	// 5. Sandboxed uninstall --reset-tailscale-serve must skip tailscale serve reset, and
+	//    --config-dir outside sandboxed HOME must NOT invoke pgrep against an external Unix socket.
+	{
+		tmpDir, err := os.MkdirTemp("/tmp", "hydra-sbx-p03-*")
+		if err != nil {
+			t.Fatalf("MkdirTemp /tmp: %v", err)
+		}
+		defer os.RemoveAll(tmpDir)
+		home := filepath.Join(tmpDir, "home")
+		binDir := filepath.Join(home, ".local", "bin")
+		outsideCfg := filepath.Join(tmpDir, "outside-cfg")
+		outsideTs := filepath.Join(outsideCfg, "ts")
+		shims := filepath.Join(tmpDir, "shims")
+		marker := filepath.Join(tmpDir, "host-touched")
+		_ = os.MkdirAll(binDir, 0o700)
+		_ = os.MkdirAll(outsideTs, 0o700)
+		_ = os.MkdirAll(shims, 0o700)
+
+		// Bind a short real Unix domain socket inside outsideCfg/ts/tailscaled.sock.
+		sockPath := filepath.Join(outsideTs, "tailscaled.sock")
+		ln, err := net.Listen("unix", sockPath)
+		if err != nil {
+			t.Fatalf("net.Listen unix %s: %v", sockPath, err)
+		}
+		defer ln.Close()
+
+		sentinel := []byte("#!/bin/sh\necho touched >> " + marker + "\nexit 0\n")
+		_ = os.WriteFile(filepath.Join(shims, "tailscale"), sentinel, 0o700)
+		_ = os.WriteFile(filepath.Join(shims, "pgrep"), sentinel, 0o700)
+
+		cmd := exec.Command("bash", uninstallSh, "--bin-dir", binDir, "--config-dir", outsideCfg, "--reset-tailscale-serve")
+		cmd.Env = []string{"HOME=" + home, "PATH=" + shims + ":/usr/bin:/bin", "HYDRA_INSTALL_OS=Linux"}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("sandboxed uninstall --reset-tailscale-serve failed: %v\n%s", err, string(out))
+		}
+		if !strings.Contains(string(out), "Skipping --reset-tailscale-serve") {
+			t.Fatalf("expected --reset-tailscale-serve skip notice, got:\n%s", string(out))
+		}
+		if !strings.Contains(string(out), "Skipping rootless tailscaled stop") {
+			t.Fatalf("expected outside-HOME pgrep skip notice, got:\n%s", string(out))
+		}
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Fatalf("sandboxed uninstall must not invoke tailscale serve reset or external pgrep")
 		}
 	}
 }

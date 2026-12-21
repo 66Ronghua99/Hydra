@@ -205,9 +205,16 @@ safe_purge_config_dir() {
   if [[ ! -d "${target}" ]]; then
     return 0
   fi
-  if [[ "${target}" == "${NORM_HOME}/"* ]] && ! assert_no_symlink_components_under "${target}" "${NORM_HOME}"; then
-    echo "Error: refusing to purge '${target}' across symlink path component" >&2
-    exit 1
+  if [[ "${target}" == "${NORM_HOME}/"* ]]; then
+    if ! assert_no_symlink_components_under "${target}" "${NORM_HOME}"; then
+      echo "Error: refusing to purge '${target}' across symlink path component" >&2
+      exit 1
+    fi
+  elif [[ "${target}" == "${REAL_HOME}/"* ]]; then
+    if ! assert_no_symlink_components_under "${target}" "${REAL_HOME}"; then
+      echo "Error: refusing to purge '${target}' across symlink path component" >&2
+      exit 1
+    fi
   fi
   local real_target
   real_target="$(cd "${target}" && pwd -P)"
@@ -366,16 +373,18 @@ fi
 TS_SOCK="${CONFIG_DIR}/ts/tailscaled.sock"
 if [[ "${HYDRA_NO_SERVICE_CTL:-0}" != "1" && -S "${TS_SOCK}" ]] && command -v pgrep >/dev/null 2>&1; then
   # Only terminate processes owned by current UID whose command line matches this exact private socket
-  # AND whose socket directory canonically resides inside REAL_HOME.
+  # AND whose config/socket directory canonically resides inside REAL_HOME.
   TS_DIR_CANON=""
   if [[ -d "${CONFIG_DIR}/ts" && ! -L "${CONFIG_DIR}/ts" ]]; then
     TS_DIR_CANON="$(cd -P "${CONFIG_DIR}/ts" 2>/dev/null && pwd -P || true)"
   fi
-  if [[ -n "${TS_DIR_CANON}" && "${TS_DIR_CANON}" == "${REAL_HOME}/"* ]]; then
+  if [[ ( "${CONFIG_DIR}" == "${NORM_HOME}/"* || "${CONFIG_DIR}" == "${REAL_HOME}/"* ) && -n "${TS_DIR_CANON}" && "${TS_DIR_CANON}" == "${REAL_HOME}/"* ]]; then
     ESCAPED_TS_SOCK="$(escape_ere "${TS_SOCK}")"
     while IFS= read -r pid; do
       [[ -n "${pid}" ]] && kill "${pid}" 2>/dev/null || true
     done < <(pgrep -u "$(id -u)" -f -- "--socket=${ESCAPED_TS_SOCK}" 2>/dev/null || true)
+  elif [[ "${SANDBOXED_HOME}" == "1" ]]; then
+    echo "Skipping rootless tailscaled stop: '${CONFIG_DIR}' is outside sandboxed HOME ('${REAL_HOME}')."
   fi
 fi
 
@@ -413,18 +422,22 @@ if [[ "${REMOVE_TAILSCALE}" == "1" ]]; then
   fi
 fi
 
-# 5. Optional explicit tailscale serve reset (never automatic by default).
+# 5. Optional explicit tailscale serve reset (never automatic by default, and never in sandboxed/no-service-ctl mode).
 if [[ "${RESET_TAILSCALE_SERVE}" == "1" ]]; then
-  TS_CLI=""
-  if command -v tailscale >/dev/null 2>&1; then
-    TS_CLI="$(command -v tailscale)"
-  elif [[ -x "/Applications/Tailscale.app/Contents/MacOS/Tailscale" ]]; then
-    TS_CLI="/Applications/Tailscale.app/Contents/MacOS/Tailscale"
-  fi
-  if [[ -n "${TS_CLI}" ]]; then
-    "${TS_CLI}" serve reset && echo "Reset Tailscale Serve configuration."
+  if [[ "${SANDBOXED_HOME}" == "1" ]]; then
+    echo "Skipping --reset-tailscale-serve: sandboxed HOME ('${HOME}') or HYDRA_NO_SERVICE_CTL=1; preserving live host Tailscale Serve configuration."
   else
-    echo "Warning: tailscale CLI not found; skipped --reset-tailscale-serve." >&2
+    TS_CLI=""
+    if command -v tailscale >/dev/null 2>&1; then
+      TS_CLI="$(command -v tailscale)"
+    elif [[ -x "/Applications/Tailscale.app/Contents/MacOS/Tailscale" ]]; then
+      TS_CLI="/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+    fi
+    if [[ -n "${TS_CLI}" ]]; then
+      "${TS_CLI}" serve reset && echo "Reset Tailscale Serve configuration."
+    else
+      echo "Warning: tailscale CLI not found; skipped --reset-tailscale-serve." >&2
+    fi
   fi
 fi
 
