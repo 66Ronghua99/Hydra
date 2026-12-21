@@ -1,6 +1,19 @@
 import React from "react";
-import { AlertTriangle, MessageSquare, Plus, Star, Users } from "lucide-react";
+import {
+  AlertTriangle,
+  MessageSquare,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Plus,
+  Star,
+  Users,
+} from "lucide-react";
 import type { WorkroomSummary } from "@hydra/protocol";
+import { Tooltip } from "../Tooltip.js";
+import {
+  getWorkroomMiniLabel,
+  getWorkroomMiniStatusDotClass,
+} from "./coworkersRailLayout.js";
 import {
   formatRelativeTime,
   formatWorkroomMemberStatus,
@@ -25,6 +38,9 @@ export interface WorkroomsListRailProps {
   writesDisabled: boolean;
   onSelectWorkroom: (roomId: string) => void;
   onNewWorkroom: () => void;
+  collapsed?: boolean;
+  onCollapseRail?: () => void;
+  onExpandRail?: () => void;
 }
 
 export function WorkroomsListRail({
@@ -34,8 +50,116 @@ export function WorkroomsListRail({
   writesDisabled,
   onSelectWorkroom,
   onNewWorkroom,
+  collapsed = false,
+  onCollapseRail,
+  onExpandRail,
 }: WorkroomsListRailProps) {
   const { t, locale } = useTranslation();
+
+  const resolveRoomStatusLabel = (room: WorkroomSummary): string =>
+    room.needs_owner_attention && room.status !== "archived"
+      ? t("workrooms.group.needsBoss")
+      : Object.hasOwn(WORKROOM_STATUS_KEYS, room.status)
+        ? t(WORKROOM_STATUS_KEYS[room.status]!)
+        : room.status;
+
+  if (collapsed) {
+    const orderedRooms = [
+      ...groupedWorkrooms.needsBoss,
+      ...groupedWorkrooms.active,
+      ...groupedWorkrooms.pausedArchived,
+    ];
+
+    return (
+      <div
+        data-testid="workrooms-left-rail-collapsed"
+        role="navigation"
+        aria-label={t("workrooms.collapsedRailAria")}
+        className="flex flex-col items-center w-12 shrink-0 h-full py-2 gap-2 select-none"
+      >
+        {/* Fixed top actions: expand + quick new */}
+        <div className="shrink-0 flex flex-col items-center gap-1.5 pb-2 border-b border-line-subtle w-full px-2">
+          <Tooltip content={t("workrooms.expandRail")} side="right">
+            <button
+              type="button"
+              data-testid="expand-left-rail-btn"
+              onClick={onExpandRail}
+              aria-label={t("workrooms.expandRail")}
+              className="h-8 w-8 inline-flex items-center justify-center rounded-lg text-fg-muted hover:bg-hover hover:text-fg transition"
+            >
+              <PanelLeftOpen className="h-4 w-4" />
+            </button>
+          </Tooltip>
+          <Tooltip content={t("coworkers.newWorkroom")} side="right">
+            <button
+              type="button"
+              data-testid="collapsed-new-workroom-btn"
+              onClick={onNewWorkroom}
+              disabled={writesDisabled}
+              aria-label={t("coworkers.newWorkroom")}
+              className="h-8 w-8 inline-flex items-center justify-center rounded-lg border border-line bg-surface hover:bg-hover disabled:opacity-40 text-fg-secondary hover:text-fg transition"
+            >
+              <Plus className="h-4 w-4" />
+            </button>
+          </Tooltip>
+        </div>
+
+        {/* Scrollable compact room switcher ordered Needs Boss -> Active -> Paused/Archived */}
+        <div className="flex-1 min-h-0 w-full overflow-y-auto flex flex-col items-center gap-1.5 px-2 py-0.5">
+          {orderedRooms.map((room) => {
+            const isSelected = room.id === selectedWorkroomId;
+            const statusLabel = resolveRoomStatusLabel(room);
+            const membersLabel = t("rightRail.members", { count: room.members.length });
+            const miniAriaLabel = `${room.title} · ${statusLabel} · ${membersLabel}`;
+            const dotClass = getWorkroomMiniStatusDotClass(room);
+
+            return (
+              <Tooltip
+                key={room.id}
+                side="right"
+                content={
+                  <div className="space-y-0.5">
+                    <div className="font-medium text-fg">{room.title}</div>
+                    <div className="text-[10.5px] text-fg-muted">
+                      {statusLabel} · {membersLabel}
+                    </div>
+                  </div>
+                }
+              >
+                <button
+                  type="button"
+                  data-testid={`workroom-mini-item-${room.id}`}
+                  onClick={() => onSelectWorkroom(room.id)}
+                  aria-label={miniAriaLabel}
+                  aria-current={isSelected ? "true" : undefined}
+                  className={`relative h-8 w-8 shrink-0 inline-flex items-center justify-center rounded-lg border text-[11px] font-semibold transition ${
+                    isSelected
+                      ? "bg-active text-fg border-accent-line"
+                      : room.needs_owner_attention && room.status !== "archived"
+                        ? "border-warning-line bg-warning-subtle/40 hover:bg-warning-subtle/70 text-fg"
+                        : "border-line-subtle bg-surface hover:bg-hover text-fg-secondary hover:text-fg"
+                  } ${room.status === "archived" || room.status === "paused" ? "opacity-80" : ""}`}
+                >
+                  {isSelected && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute -left-2 top-1.5 bottom-1.5 w-0.5 rounded-r bg-accent"
+                    />
+                  )}
+                  <span className="leading-none">{getWorkroomMiniLabel(room.title)}</span>
+                  <span
+                    aria-hidden="true"
+                    data-testid={`workroom-mini-dot-${room.id}`}
+                    className={`absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full ring-2 ring-surface-subtle ${dotClass}`}
+                  />
+                </button>
+              </Tooltip>
+            );
+          })}
+        </div>
+      </div>
+    );
+  }
 
   const renderWorkroomCard = (room: WorkroomSummary) => {
     const isSelected = room.id === selectedWorkroomId;
@@ -137,19 +261,34 @@ export function WorkroomsListRail({
 
   return (
     <div className="flex flex-col h-full">
-      <div className="flex items-center justify-between px-3 py-2.5 border-b border-line-subtle shrink-0">
-        <span className="text-[11px] font-semibold uppercase tracking-wider text-fg-muted">
+      <div className="flex items-center justify-between gap-1.5 px-3 py-2.5 border-b border-line-subtle shrink-0">
+        <span className="text-[11px] font-semibold uppercase tracking-wider text-fg-muted truncate">
           {t("workrooms.listHeader", { count: workrooms.length })}
         </span>
-        <button
-          type="button"
-          onClick={onNewWorkroom}
-          disabled={writesDisabled}
-          className="inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover disabled:opacity-40 px-2 py-1 text-[11px] font-medium text-fg transition"
-        >
-          <Plus className="h-3 w-3" />
-          <span>{t("workrooms.newShort")}</span>
-        </button>
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={onNewWorkroom}
+            disabled={writesDisabled}
+            className="inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover disabled:opacity-40 px-2 py-1 text-[11px] font-medium text-fg transition"
+          >
+            <Plus className="h-3 w-3" />
+            <span>{t("workrooms.newShort")}</span>
+          </button>
+          {onCollapseRail && (
+            <Tooltip content={t("workrooms.collapseRail")} side="bottom">
+              <button
+                type="button"
+                data-testid="collapse-left-rail-btn"
+                onClick={onCollapseRail}
+                aria-label={t("workrooms.collapseRail")}
+                className="h-7 w-7 inline-flex items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg transition shrink-0"
+              >
+                <PanelLeftClose className="h-3.5 w-3.5" />
+              </button>
+            </Tooltip>
+          )}
+        </div>
       </div>
 
       <div className="flex-1 overflow-y-auto p-2.5 space-y-4">

@@ -154,6 +154,64 @@ describe("WorkroomsListRail", () => {
     expect(html).toContain('data-testid="workroom-item-wr-boss"');
     expect(html).toContain("Lead: Dev 1");
     expect(html).toContain("+1");
+    expect(html).not.toContain('data-testid="collapse-left-rail-btn"');
+  });
+
+  it("renders inline collapse button when onCollapseRail is provided, and renders 48px collapsed quick-switcher rail", () => {
+    const rooms = [
+      makeRoom({ id: "wr-arch", title: "Old Sprint", status: "archived" }),
+      makeRoom({ id: "wr-act", title: "Feature Work", status: "active" }),
+      makeRoom({
+        id: "wr-boss",
+        title: "研发协作室",
+        status: "paused",
+        needs_owner_attention: true,
+      }),
+    ];
+
+    const expandedHtml = renderToStaticMarkup(
+      <WorkroomsListRail
+        workrooms={rooms}
+        groupedWorkrooms={groupWorkroomsByAttention(rooms)}
+        selectedWorkroomId="wr-boss"
+        writesDisabled={false}
+        onSelectWorkroom={vi.fn()}
+        onNewWorkroom={vi.fn()}
+        onCollapseRail={vi.fn()}
+      />
+    );
+    expect(expandedHtml).toContain('data-testid="collapse-left-rail-btn"');
+
+    const collapsedHtml = renderToStaticMarkup(
+      <WorkroomsListRail
+        workrooms={rooms}
+        groupedWorkrooms={groupWorkroomsByAttention(rooms)}
+        selectedWorkroomId="wr-boss"
+        writesDisabled={true}
+        onSelectWorkroom={vi.fn()}
+        onNewWorkroom={vi.fn()}
+        collapsed={true}
+        onExpandRail={vi.fn()}
+      />
+    );
+    expect(collapsedHtml).toContain('data-testid="workrooms-left-rail-collapsed"');
+    expect(collapsedHtml).toContain('data-testid="expand-left-rail-btn"');
+    expect(collapsedHtml).toMatch(
+      /<button\b[^>]*data-testid="collapsed-new-workroom-btn"[^>]*disabled=""/
+    );
+    // Ordered Needs Boss -> Active -> Paused/Archived with CJK & Latin monograms
+    const bossIdx = collapsedHtml.indexOf('data-testid="workroom-mini-item-wr-boss"');
+    const activeIdx = collapsedHtml.indexOf('data-testid="workroom-mini-item-wr-act"');
+    const archIdx = collapsedHtml.indexOf('data-testid="workroom-mini-item-wr-arch"');
+    expect(bossIdx).toBeGreaterThan(-1);
+    expect(activeIdx).toBeGreaterThan(bossIdx);
+    expect(archIdx).toBeGreaterThan(activeIdx);
+    expect(collapsedHtml).toContain(">研<");
+    expect(collapsedHtml).toContain(">FW<");
+    expect(collapsedHtml).toContain(">OS<");
+    expect(collapsedHtml).toContain('aria-current="true"');
+    expect(collapsedHtml).toContain('data-testid="workroom-mini-dot-wr-boss"');
+    expect(collapsedHtml).toContain("bg-warning-solid animate-pulse");
   });
 });
 
@@ -282,6 +340,70 @@ describe("WorkroomStageHeader", () => {
     expect(html).toMatch(/<div[^>]*data-testid="workroom-stage-header"[^>]*hidden lg:flex/);
     expect(html).toContain('role="alert"');
     expect(html).toContain("Abort failed: daemon offline");
+  });
+
+  it("renders right-rail toggle button in expanded and collapsed states with compact micro-indicators", () => {
+    const runningRoom = makeRoom({
+      members: [
+        makeMember({ coworker_id: "dev-1", status: "running" }),
+        makeMember({ coworker_id: "dev-2", status: "idle" }),
+      ],
+    });
+    const expandedHtml = renderToStaticMarkup(
+      <WorkroomStageHeader
+        client={createMockClient()}
+        vault={createMockVault()}
+        machineId="m1"
+        workroom={runningRoom}
+        perspective="feed"
+        inspectedMember={runningRoom.members[0]!}
+        writesDisabled={false}
+        roomActionBusy={null}
+        roomActionErr=""
+        isRightRailVisible={true}
+        onSelectFeed={vi.fn()}
+        onSelectMemberView={vi.fn()}
+        onOpenMobileRightRail={vi.fn()}
+        onToggleRightRail={vi.fn()}
+        onRunLifecycleAction={vi.fn().mockResolvedValue(true)}
+        onWorkroomUpdated={vi.fn()}
+        onRoomActionErr={vi.fn()}
+        onRequestUnlock={vi.fn()}
+      />
+    );
+    expect(expandedHtml).toContain('data-testid="toggle-right-rail-btn"');
+    expect(expandedHtml).toContain('aria-pressed="true"');
+    expect(expandedHtml).toContain('aria-label="Hide members &amp; workspaces"');
+    expect(expandedHtml).not.toContain('data-testid="toggle-right-rail-member-count"');
+
+    const collapsedHtml = renderToStaticMarkup(
+      <WorkroomStageHeader
+        client={createMockClient()}
+        vault={createMockVault()}
+        machineId="m1"
+        workroom={runningRoom}
+        perspective="feed"
+        inspectedMember={runningRoom.members[0]!}
+        writesDisabled={false}
+        roomActionBusy={null}
+        roomActionErr=""
+        isRightRailVisible={false}
+        onSelectFeed={vi.fn()}
+        onSelectMemberView={vi.fn()}
+        onOpenMobileRightRail={vi.fn()}
+        onToggleRightRail={vi.fn()}
+        onRunLifecycleAction={vi.fn().mockResolvedValue(true)}
+        onWorkroomUpdated={vi.fn()}
+        onRoomActionErr={vi.fn()}
+        onRequestUnlock={vi.fn()}
+      />
+    );
+    expect(collapsedHtml).toContain('aria-pressed="false"');
+    expect(collapsedHtml).toContain('aria-label="Show members &amp; workspaces"');
+    expect(collapsedHtml).toContain('data-testid="toggle-right-rail-member-count"');
+    expect(collapsedHtml).toContain(">2<");
+    expect(collapsedHtml).toContain('data-testid="toggle-right-rail-dot-running"');
+    expect(collapsedHtml).toContain("Members &amp; workspaces (2 members · 1 active)");
   });
 });
 

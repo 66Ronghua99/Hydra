@@ -41,6 +41,9 @@ export const EN_COWORKERS = {
   // WorkroomsListRail
   "workrooms.listHeader": "Workrooms ({{count}})",
   "workrooms.newShort": "New",
+  "workrooms.collapseRail": "Collapse workrooms",
+  "workrooms.expandRail": "Expand workrooms",
+  "workrooms.collapsedRailAria": "Workrooms quick switcher",
   "workrooms.group.needsBoss": "Needs Boss",
   "workrooms.group.needsBossAria": "Needs Boss workrooms",
   "workrooms.group.active": "Active",
@@ -90,6 +93,10 @@ export const EN_COWORKERS = {
   "workroom.settings.errUpdate": "Failed to update workroom settings",
   "workroom.dismissErrorAria": "Dismiss room error",
   "workroom.openRightRailAria": "Open room members and workspaces",
+  "workroom.collapseRightRail": "Hide members & workspaces",
+  "workroom.expandRightRail": "Show members & workspaces",
+  "workroom.rightRailToggleSummary": "Members & workspaces ({{members}} members)",
+  "workroom.rightRailToggleRunningSummary": "Members & workspaces ({{members}} members · {{running}} active)",
 
   // RoomFeedPanel
   "feed.banner.completedTitle": "Workroom Completed — Ready for Review",

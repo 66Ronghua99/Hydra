@@ -2,12 +2,13 @@ import React, { useEffect, useState } from "react";
 import {
   Archive,
   Loader2,
+  PanelRightClose,
+  PanelRightOpen,
   Pause,
   Play,
   RefreshCw,
   RotateCcw,
   Settings2,
-  SlidersHorizontal,
   X,
 } from "lucide-react";
 import {
@@ -24,6 +25,8 @@ import {
   type WorkroomMember,
   type WorkroomSummary,
 } from "@hydra/protocol";
+import { Tooltip } from "../Tooltip.js";
+import { getRightRailToggleIndicator } from "./coworkersRailLayout.js";
 import { dispatchSignedCoworkerAction } from "./coworkerUtils.js";
 import type { WorkroomCenterPerspective } from "./coworkersState.js";
 import { useTranslation } from "../../i18n/index.js";
@@ -41,11 +44,14 @@ export interface WorkroomStageHeaderProps {
   onSelectFeed: () => void;
   onSelectMemberView: () => void;
   onOpenMobileRightRail: () => void;
+  isRightRailVisible?: boolean;
+  onToggleRightRail?: () => void;
   onRunLifecycleAction: (key: string, action: string, payload: unknown) => Promise<boolean>;
   onWorkroomUpdated: (updated: WorkroomSummary) => void;
   onRoomActionErr: (err: string) => void;
   onRequestUnlock: () => void;
   hideBarOnMobile?: boolean;
+  hideBarCompletely?: boolean;
   initialSettingsOpen?: boolean;
 }
 
@@ -62,11 +68,14 @@ export function WorkroomStageHeader({
   onSelectFeed,
   onSelectMemberView,
   onOpenMobileRightRail,
+  isRightRailVisible = false,
+  onToggleRightRail,
   onRunLifecycleAction,
   onWorkroomUpdated,
   onRoomActionErr,
   onRequestUnlock,
   hideBarOnMobile = false,
+  hideBarCompletely = false,
   initialSettingsOpen = false,
 }: WorkroomStageHeaderProps) {
   const { t } = useTranslation();
@@ -90,10 +99,25 @@ export function WorkroomStageHeader({
   }, [workroom.id]);
 
   useEffect(() => {
-    if (hideBarOnMobile) {
+    if (hideBarOnMobile || hideBarCompletely) {
       setSettingsOpen(false);
     }
-  }, [hideBarOnMobile]);
+  }, [hideBarOnMobile, hideBarCompletely]);
+
+  const rightToggleIndicator = getRightRailToggleIndicator(workroom.members);
+  const rightRailSummaryText =
+    rightToggleIndicator.runningCount > 0
+      ? t("workroom.rightRailToggleRunningSummary", {
+          members: rightToggleIndicator.memberCount,
+          running: rightToggleIndicator.runningCount,
+        })
+      : t("workroom.rightRailToggleSummary", {
+          members: rightToggleIndicator.memberCount,
+        });
+  const rightRailTooltipText = isRightRailVisible
+    ? t("workroom.collapseRightRail")
+    : `${t("workroom.expandRightRail")} · ${rightRailSummaryText}`;
+  const handleRightRailClick = onToggleRightRail ?? onOpenMobileRightRail;
 
   const openRoomSettings = () => {
     setSettingsTitle(workroom.title);
@@ -143,7 +167,11 @@ export function WorkroomStageHeader({
       <div
         data-testid="workroom-stage-header"
         className={`shrink-0 border-b border-line-subtle bg-surface px-2.5 sm:px-3 py-1.5 flex-nowrap items-center justify-between gap-1.5 ${
-          hideBarOnMobile ? "hidden lg:flex" : "flex"
+          hideBarCompletely
+            ? "hidden"
+            : hideBarOnMobile
+              ? "hidden lg:flex"
+              : "flex"
         }`}
       >
         <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 overflow-hidden">
@@ -307,15 +335,51 @@ export function WorkroomStageHeader({
           >
             <Settings2 className="h-3.5 w-3.5" />
           </button>
-          <button
-            type="button"
-            onClick={onOpenMobileRightRail}
-            aria-label={t("workroom.openRightRailAria")}
-            data-testid="mobile-right-rail-btn"
-            className="lg:hidden h-7 w-7 justify-center px-0 inline-flex items-center rounded-lg border border-line bg-surface hover:bg-hover text-fg-secondary transition"
-          >
-            <SlidersHorizontal className="h-3.5 w-3.5" />
-          </button>
+          <Tooltip content={rightRailTooltipText} side="bottom">
+            <button
+              type="button"
+              onClick={handleRightRailClick}
+              aria-label={
+                isRightRailVisible
+                  ? t("workroom.collapseRightRail")
+                  : t("workroom.expandRightRail")
+              }
+              aria-pressed={isRightRailVisible}
+              data-testid="toggle-right-rail-btn"
+              className={`h-7 inline-flex items-center justify-center rounded-lg border text-[11px] font-medium transition shrink-0 ${
+                isRightRailVisible
+                  ? "w-7 px-0 border-accent-line bg-active text-fg"
+                  : "gap-1 px-1.5 border-line bg-surface hover:bg-hover text-fg-secondary hover:text-fg"
+              }`}
+            >
+              {isRightRailVisible ? (
+                <PanelRightClose className="h-3.5 w-3.5 shrink-0" />
+              ) : (
+                <>
+                  <PanelRightOpen className="h-3.5 w-3.5 shrink-0" />
+                  <span
+                    data-testid="toggle-right-rail-member-count"
+                    className="tabular-nums text-[10.5px] leading-none"
+                  >
+                    {rightToggleIndicator.memberCount}
+                  </span>
+                  {rightToggleIndicator.statusTone && (
+                    <span
+                      aria-hidden="true"
+                      data-testid={`toggle-right-rail-dot-${rightToggleIndicator.statusTone}`}
+                      className={`h-1.5 w-1.5 rounded-full shrink-0 ${
+                        rightToggleIndicator.statusTone === "error"
+                          ? "bg-danger-solid"
+                          : rightToggleIndicator.statusTone === "running"
+                            ? "bg-info-solid animate-pulse"
+                            : "bg-warning-solid"
+                      }`}
+                    />
+                  )}
+                </>
+              )}
+            </button>
+          </Tooltip>
         </div>
       </div>
 
