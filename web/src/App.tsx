@@ -40,6 +40,7 @@ import {
 import {
   closeProjectNav,
   closeSessionNav,
+  computeNextNavAfterMachineRevoked,
   initialNavState,
   openProjectNav,
   openSessionNav,
@@ -220,6 +221,7 @@ export function App() {
     togglePin,
     handleSessionChanged,
     handleSessionRebound,
+    removeMachine,
     reset: resetFleetSync,
   } = fleetSync;
 
@@ -505,6 +507,25 @@ export function App() {
           : prev.focusedProject,
     }));
   }, []);
+
+  const handleMachineRevoked = useCallback(
+    (revokedId: string) => {
+      const remaining = machinesRef.current.filter((m) => m.machine_id !== revokedId);
+      removeMachine(revokedId);
+      setSkillsNeedsUpdateByMachine((prev) => {
+        if (!(revokedId in prev)) return prev;
+        const next = { ...prev };
+        delete next[revokedId];
+        return next;
+      });
+      setFallbackActiveSession((prev) =>
+        prev && prev.machine_id === revokedId ? null : prev
+      );
+      setNav((prev) => computeNextNavAfterMachineRevoked(prev, remaining, revokedId));
+      void refreshAll();
+    },
+    [machinesRef, removeMachine, refreshAll]
+  );
 
   const syncedActiveSession = useMemo(() => {
     if (!nav.activeSessionKey) return null;
@@ -1173,6 +1194,7 @@ export function App() {
               [machineId]: Boolean(st.needs_update),
             }));
           }}
+          onMachineRevoked={handleMachineRevoked}
           onReleaseStatusChange={(avail) => setReleaseUpdateAvailable(avail)}
           onFleetUpdated={() => void refreshAll()}
           onClose={() => setSettingsModalSection(null)}

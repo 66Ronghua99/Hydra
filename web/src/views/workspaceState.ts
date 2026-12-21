@@ -1,4 +1,4 @@
-import type { SessionSummary } from "@hydra/protocol";
+import type { MachineInfo, SessionSummary } from "@hydra/protocol";
 import { sessionCompositeKey } from "./sorting.js";
 
 export type MainSection = "inbox" | "workspace" | "tasks" | "coworkers";
@@ -119,6 +119,39 @@ export function closeProjectNav(prev: WorkspaceNavState): WorkspaceNavState {
     section: "workspace",
     focusedProject: null,
     activeSessionKey: null,
+  };
+}
+
+export function computeNextNavAfterMachineRevoked(
+  prev: WorkspaceNavState,
+  remainingMachines: ReadonlyArray<Pick<MachineInfo, "machine_id" | "online">>,
+  revokedMachineId: string
+): WorkspaceNavState {
+  const nextSelectedMachineId =
+    prev.selectedMachineId === revokedMachineId
+      ? (remainingMachines.find((m) => m.online) ?? remainingMachines[0])?.machine_id ?? null
+      : prev.selectedMachineId;
+
+  const prefix = `${revokedMachineId}:`;
+  const nextExpanded: Record<string, boolean> = {};
+  for (const [k, v] of Object.entries(prev.expandedProjectIds)) {
+    if (!k.startsWith(prefix)) {
+      nextExpanded[k] = v;
+    }
+  }
+
+  return {
+    ...prev,
+    selectedMachineId: nextSelectedMachineId,
+    expandedProjectIds: nextExpanded,
+    focusedProject:
+      prev.focusedProject && prev.focusedProject.machineId === revokedMachineId
+        ? null
+        : prev.focusedProject,
+    activeSessionKey:
+      prev.activeSessionKey && prev.activeSessionKey.startsWith(prefix)
+        ? null
+        : prev.activeSessionKey,
   };
 }
 

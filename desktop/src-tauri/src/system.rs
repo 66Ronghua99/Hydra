@@ -1,17 +1,21 @@
+use std::collections::HashSet;
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::{read_config_summary, AgentConfigSummary};
 use crate::security::{
-    hydra_home_dir, normalize_hub_origin, sanitized_command, validate_allowed_root,
-    validate_cli_arg,
+    has_control_chars, hydra_home_dir, normalize_hub_origin, sanitized_command,
+    validate_allowed_root, validate_cli_arg,
 };
 use crate::tailscale::{query_tailscale_status, TailscaleStatus};
+
+const MAX_SERVICE_FILE_BYTES: u64 = 128 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BinaryCheck {
@@ -64,52 +68,340 @@ pub struct CommandOutputSummary {
     pub message: String,
 }
 
-pub fn find_tailscale_binary() -> Option<PathBuf> {
-    if let Some(p) = find_in_path("tailscale") {
-        return Some(p);
-    }
-    let mut candidates = vec![PathBuf::from(
-        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-    )];
-    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
-        candidates.push(home.join(".local/bin/tailscale"));
-        candidates.push(home.join(".hydra/ts/bin/tailscale"));
-    }
-    candidates.into_iter().find(|p| is_executable(p))
+/// Collects a deduplicated, safe list of binary search directories without ever invoking
+/// a shell (`sh -c`) or sourcing user shell rc files.
+///
+/// Sources (in priority order):
+/// 1. Current process `PATH`
+/// 2. Sibling directory of the current executable
+/// 3. Read-only, symlink-rejected parse of Hydra's own LaunchAgent plists & systemd user units
+///    (`com.hydra.agent.plist`, `com.hydra.hub.plist`, `hydra-agent.service`, `hydra-hub.service`)
+/// 4. Common static system & user bin directories (Homebrew, `~/.local/bin`, `~/.hydra/bin`,
+///    pnpm, npm-global, bun, cargo, newest `~/.nvm/versions/node/*/bin`)
+pub fn augmented_search_dirs() -> Vec<PathBuf> {
+    let base_path = env::var_os("PATH");
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let exe_dir = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    collect_augmented_search_dirs(base_path.as_deref(), home.as_deref(), exe_dir.as_deref())
 }
 
-pub fn find_hydra_binary(name: &str) -> Option<PathBuf> {
-    if let Some(p) = find_in_path(name) {
-        return Some(p);
+pub fn collect_augmented_search_dirs(
+    base_path: Option<&OsStr>,
+    home: Option<&Path>,
+    exe_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut seen = HashSet::new();
+
+    let mut push_dir = |candidate: PathBuf| {
+        if !candidate.is_absolute() {
+            return;
+        }
+        let s = candidate.to_string_lossy();
+        if s.is_empty() || has_control_chars(&s) {
+            return;
+        }
+        if seen.insert(candidate.clone()) {
+            dirs.push(candidate);
+        }
+    };
+
+    if let Some(path_os) = base_path {
+        for p in env::split_paths(path_os) {
+            push_dir(p);
+        }
     }
-    if let Ok(exe) = env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join(name);
-            if is_executable(&sibling) {
-                return Some(sibling);
+
+    if let Some(dir) = exe_dir {
+        push_dir(dir.to_path_buf());
+    }
+
+    if let Some(home_dir) = home {
+        for plist_rel in [
+            "Library/LaunchAgents/com.hydra.agent.plist",
+            "Library/LaunchAgents/com.hydra.hub.plist",
+        ] {
+            let plist_path = home_dir.join(plist_rel);
+            if let Some(xml) = read_regular_file_bounded(&plist_path) {
+                for p in parse_launchd_plist_dirs(&xml) {
+                    push_dir(p);
+                }
+            }
+        }
+
+        for unit_rel in [
+            ".config/systemd/user/hydra-agent.service",
+            ".config/systemd/user/hydra-hub.service",
+        ] {
+            let unit_path = home_dir.join(unit_rel);
+            if let Some(unit) = read_regular_file_bounded(&unit_path) {
+                for p in parse_systemd_unit_dirs(&unit) {
+                    push_dir(p);
+                }
             }
         }
     }
-    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
-        for rel in [".local/bin", ".hydra/bin", "bin"] {
-            let p = home.join(rel).join(name);
-            if is_executable(&p) {
-                return Some(p);
+
+    for sys_dir in ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"] {
+        push_dir(PathBuf::from(sys_dir));
+    }
+
+    if let Some(home_dir) = home {
+        for rel in [
+            ".local/bin",
+            ".hydra/bin",
+            "bin",
+            ".npm-global/bin",
+            "Library/pnpm",
+            ".local/share/pnpm",
+            ".bun/bin",
+            ".cargo/bin",
+        ] {
+            push_dir(home_dir.join(rel));
+        }
+
+        if let Some(nvm_bin) = newest_nvm_node_bin_dir(home_dir) {
+            push_dir(nvm_bin);
+        }
+    }
+
+    dirs
+}
+
+fn read_regular_file_bounded(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_SERVICE_FILE_BYTES {
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
+
+pub fn parse_launchd_plist_dirs(xml: &str) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+
+    // 1. Extract EnvironmentVariables -> PATH
+    if let Some(env_block) = extract_plist_section(xml, "EnvironmentVariables", "<dict>", "</dict>") {
+        if let Some(raw_path) = extract_plist_string_after_key(env_block, "PATH") {
+            let unescaped = xml_unescape(raw_path);
+            for p in env::split_paths(&unescaped) {
+                if p.is_absolute() && !has_control_chars(&p.to_string_lossy()) {
+                    dirs.push(p);
+                }
             }
         }
     }
-    None
+
+    // 2. Extract ProgramArguments[0] parent directory
+    if let Some(prog_block) = extract_plist_section(xml, "ProgramArguments", "<array>", "</array>") {
+        if let Some(first_arg) = extract_first_xml_tag_body(prog_block, "<string>", "</string>") {
+            let prog = xml_unescape(first_arg.trim());
+            if !prog.is_empty() && !has_control_chars(&prog) {
+                if let Some(parent) = Path::new(&prog).parent() {
+                    if parent.is_absolute() {
+                        dirs.push(parent.to_path_buf());
+                    }
+                }
+            }
+        }
+    }
+
+    dirs
 }
 
-fn find_in_path(bin: &str) -> Option<PathBuf> {
-    let path_var = env::var_os("PATH")?;
-    for dir in env::split_paths(&path_var) {
+fn extract_plist_section<'a>(
+    xml: &'a str,
+    key_name: &str,
+    open_tag: &str,
+    close_tag: &str,
+) -> Option<&'a str> {
+    let key_tag = format!("<key>{key_name}</key>");
+    let key_idx = xml.find(&key_tag)?;
+    let after_key = &xml[key_idx + key_tag.len()..];
+    let start = after_key.find(open_tag)? + open_tag.len();
+    let rest = &after_key[start..];
+    let end = rest.find(close_tag)?;
+    Some(&rest[..end])
+}
+
+fn extract_plist_string_after_key<'a>(xml: &'a str, key_name: &str) -> Option<&'a str> {
+    let key_tag = format!("<key>{key_name}</key>");
+    let key_idx = xml.find(&key_tag)?;
+    let after_key = &xml[key_idx + key_tag.len()..];
+    extract_first_xml_tag_body(after_key, "<string>", "</string>")
+}
+
+fn extract_first_xml_tag_body<'a>(xml: &'a str, open_tag: &str, close_tag: &str) -> Option<&'a str> {
+    let start = xml.find(open_tag)? + open_tag.len();
+    let rest = &xml[start..];
+    let end = rest.find(close_tag)?;
+    Some(&rest[..end])
+}
+
+fn xml_unescape(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+pub fn parse_systemd_unit_dirs(unit: &str) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut in_service = false;
+
+    for raw_line in unit.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_service = line.eq_ignore_ascii_case("[Service]");
+            continue;
+        }
+        if !in_service {
+            continue;
+        }
+
+        if let Some(rest) = line.strip_prefix("Environment=") {
+            for token in split_systemd_tokens(rest.trim()) {
+                if let Some(path_val) = token.strip_prefix("PATH=") {
+                    for p in env::split_paths(path_val) {
+                        if p.is_absolute() && !has_control_chars(&p.to_string_lossy()) {
+                            dirs.push(p);
+                        }
+                    }
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("ExecStart=") {
+            if let Some(first_tok) = split_systemd_tokens(rest.trim()).into_iter().next() {
+                let cleaned = first_tok.trim_start_matches(['-', '@', '+', '!', ':']);
+                if !cleaned.is_empty() && !has_control_chars(cleaned) {
+                    if let Some(parent) = Path::new(cleaned).parent() {
+                        if parent.is_absolute() {
+                            dirs.push(parent.to_path_buf());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    dirs
+}
+
+fn split_systemd_tokens(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+            }
+            '\\' if in_quotes => {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            '%' => {
+                if chars.peek() == Some(&'%') {
+                    chars.next();
+                    cur.push('%');
+                } else {
+                    cur.push('%');
+                }
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn newest_nvm_node_bin_dir(home: &Path) -> Option<PathBuf> {
+    let nvm_root = home.join(".nvm/versions/node");
+    let meta = fs::symlink_metadata(&nvm_root).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
+    }
+
+    let mut versions: Vec<((u64, u64, u64), PathBuf)> = Vec::new();
+    for entry in fs::read_dir(&nvm_root).ok()?.flatten() {
+        let name = entry.file_name();
+        let Some(ver) = parse_semver_dir_name(&name.to_string_lossy()) else {
+            continue;
+        };
+        let bin_dir = entry.path().join("bin");
+        if bin_dir.is_dir() {
+            versions.push((ver, bin_dir));
+        }
+    }
+    versions.sort_by_key(|a| std::cmp::Reverse(a.0));
+    versions.into_iter().next().map(|(_, p)| p)
+}
+
+fn parse_semver_dir_name(name: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = name.strip_prefix('v').unwrap_or(name);
+    let mut parts = trimmed.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+pub fn find_in_dirs(dirs: &[PathBuf], bin: &str) -> Option<PathBuf> {
+    if bin.is_empty() || bin.contains('/') || bin.contains('\\') || has_control_chars(bin) {
+        return None;
+    }
+    for dir in dirs {
         let candidate = dir.join(bin);
         if is_executable(&candidate) {
             return Some(candidate);
         }
     }
     None
+}
+
+pub fn sanitized_command_with_augmented_path(program: &Path) -> Command {
+    let mut cmd = sanitized_command(program);
+    let existing_dirs: Vec<PathBuf> = augmented_search_dirs()
+        .into_iter()
+        .filter(|d| d.is_dir())
+        .collect();
+    if let Ok(joined) = env::join_paths(existing_dirs) {
+        cmd.env("PATH", joined);
+    }
+    cmd
+}
+
+pub fn find_tailscale_binary() -> Option<PathBuf> {
+    let dirs = augmented_search_dirs();
+    if let Some(p) = find_in_dirs(&dirs, "tailscale") {
+        return Some(p);
+    }
+    let mut candidates = vec![PathBuf::from(
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+    )];
+    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+        candidates.push(home.join(".hydra/ts/bin/tailscale"));
+    }
+    candidates.into_iter().find(|p| is_executable(p))
+}
+
+pub fn find_hydra_binary(name: &str) -> Option<PathBuf> {
+    let dirs = augmented_search_dirs();
+    find_in_dirs(&dirs, name)
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -340,10 +632,12 @@ pub fn collect_environment_snapshot() -> Result<EnvironmentSnapshot, String> {
     let hub_db = inspect_hub_db(&hydra_dir);
     let service = query_user_service_status();
 
+    let search_dirs = augmented_search_dirs();
+
     let hydra_binaries = ["hydra", "agent-server", "hub"]
         .into_iter()
         .map(|name| {
-            let found = find_hydra_binary(name);
+            let found = find_in_dirs(&search_dirs, name);
             BinaryCheck {
                 id: name.to_string(),
                 installed: found.is_some(),
@@ -362,7 +656,7 @@ pub fn collect_environment_snapshot() -> Result<EnvironmentSnapshot, String> {
     ]
     .into_iter()
     .map(|(id, bin_name)| {
-        let found = find_in_path(bin_name).or_else(|| find_in_path(id));
+        let found = find_in_dirs(&search_dirs, bin_name).or_else(|| find_in_dirs(&search_dirs, id));
         BinaryCheck {
             id: id.to_string(),
             installed: found.is_some(),
@@ -415,7 +709,7 @@ pub fn run_skills_subcommand(sub: &str) -> Result<CommandOutputSummary, String> 
     }
     let agent_bin = find_hydra_binary("agent-server")
         .ok_or_else(|| "agent-server binary not found in PATH or ~/.local/bin".to_string())?;
-    let out = sanitized_command(&agent_bin)
+    let out = sanitized_command_with_augmented_path(&agent_bin)
         .args(["skills", sub])
         .output()
         .map_err(|e| format!("Failed to invoke agent-server skills {sub}: {e}"))?;
@@ -469,7 +763,7 @@ pub fn enroll_worker(req: WorkerEnrollRequest) -> Result<CommandOutputSummary, S
     let agent_bin = find_hydra_binary("agent-server")
         .ok_or_else(|| "agent-server binary not found in PATH or ~/.local/bin".to_string())?;
 
-    let mut child = sanitized_command(&agent_bin)
+    let mut child = sanitized_command_with_augmented_path(&agent_bin)
         .args([
             "enroll",
             "--hub",
@@ -549,5 +843,145 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.contains("unrestricted filesystem root"));
+    }
+
+    #[test]
+    fn test_parse_launchd_plist_extracts_path_and_program_parent() {
+        let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/alice/codes/Hydra/bin/agent-server</string>
+    <string>serve</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>/Users/alice</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/Users/alice/.nvm/versions/node/v22.12.0/bin:/usr/bin</string>
+  </dict>
+</dict>
+</plist>"#;
+        let dirs = parse_launchd_plist_dirs(plist);
+        assert!(dirs.contains(&PathBuf::from("/opt/homebrew/bin")));
+        assert!(dirs.contains(&PathBuf::from(
+            "/Users/alice/.nvm/versions/node/v22.12.0/bin"
+        )));
+        assert!(dirs.contains(&PathBuf::from("/Users/alice/codes/Hydra/bin")));
+    }
+
+    #[test]
+    fn test_parse_systemd_unit_extracts_path_and_execstart_parent() {
+        let unit = r#"[Unit]
+Description=Hydra Agent
+
+[Service]
+Type=simple
+Environment="HOME=/home/alice"
+Environment="PATH=/home/alice/.local/bin:/home/alice/tools/bin:/usr/bin"
+ExecStart="/home/alice/src/Hydra/bin/agent-server" serve --config-dir "/home/alice/.hydra"
+Restart=always
+"#;
+        let dirs = parse_systemd_unit_dirs(unit);
+        assert!(dirs.contains(&PathBuf::from("/home/alice/.local/bin")));
+        assert!(dirs.contains(&PathBuf::from("/home/alice/tools/bin")));
+        assert!(dirs.contains(&PathBuf::from("/home/alice/src/Hydra/bin")));
+    }
+
+    #[test]
+    fn test_augmented_search_dirs_discovers_nonstandard_bins_and_rejects_symlinks() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = env::temp_dir().join(format!("hydra-path-test-{}-{stamp}", std::process::id()));
+        let fake_home = tmp.join("home");
+        let custom_hydra_bin = tmp.join("repo/bin");
+        let custom_cli_bin = tmp.join("custom-cli/bin");
+        let nvm_old_bin = fake_home.join(".nvm/versions/node/v18.19.0/bin");
+        let nvm_new_bin = fake_home.join(".nvm/versions/node/v24.14.0/bin");
+        let launch_agents = fake_home.join("Library/LaunchAgents");
+        let systemd_user = fake_home.join(".config/systemd/user");
+        let poisoned_bin = tmp.join("poisoned-symlink-bin");
+
+        for d in [
+            &custom_hydra_bin,
+            &custom_cli_bin,
+            &nvm_old_bin,
+            &nvm_new_bin,
+            &launch_agents,
+            &systemd_user,
+            &poisoned_bin,
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        let make_exec = |dir: &Path, name: &str| {
+            let p = dir.join(name);
+            fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            p
+        };
+
+        let hydra_path = make_exec(&custom_hydra_bin, "hydra");
+        let hub_path = make_exec(&custom_hydra_bin, "hub");
+        let kimi_path = make_exec(&custom_cli_bin, "kimi");
+        let codex_path = make_exec(&nvm_new_bin, "codex");
+
+        // Regular LaunchAgent plist pointing to custom_hydra_bin & custom_cli_bin.
+        let agent_plist = format!(
+            r#"<plist><dict>
+<key>ProgramArguments</key><array><string>{}</string></array>
+<key>EnvironmentVariables</key><dict><key>PATH</key><string>{}:/usr/bin</string></dict>
+</dict></plist>"#,
+            custom_hydra_bin.join("agent-server").display(),
+            custom_cli_bin.display()
+        );
+        fs::write(launch_agents.join("com.hydra.agent.plist"), agent_plist).unwrap();
+
+        // Symlinked systemd unit pointing to poisoned_bin must be ignored!
+        let real_poisoned_unit = tmp.join("evil.service");
+        fs::write(
+            &real_poisoned_unit,
+            format!(
+                "[Service]\nEnvironment=\"PATH={}\"\nExecStart=\"{}/evil\"\n",
+                poisoned_bin.display(),
+                poisoned_bin.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            &real_poisoned_unit,
+            systemd_user.join("hydra-agent.service"),
+        )
+        .unwrap();
+
+        // Minimal macOS GUI PATH (/usr/bin:/bin).
+        let dirs = collect_augmented_search_dirs(
+            Some(OsStr::new("/usr/bin:/bin")),
+            Some(&fake_home),
+            None,
+        );
+
+        assert_eq!(find_in_dirs(&dirs, "hydra"), Some(hydra_path));
+        assert_eq!(find_in_dirs(&dirs, "hub"), Some(hub_path));
+        assert_eq!(find_in_dirs(&dirs, "kimi"), Some(kimi_path));
+        assert_eq!(find_in_dirs(&dirs, "codex"), Some(codex_path));
+        assert!(!dirs.contains(&nvm_old_bin), "should pick newest nvm node version");
+        assert!(
+            !dirs.contains(&poisoned_bin),
+            "symlinked service file must be ignored"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
