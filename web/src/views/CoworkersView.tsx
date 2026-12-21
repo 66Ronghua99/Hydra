@@ -13,71 +13,36 @@ import {
   X,
 } from "lucide-react";
 import {
-  ActionAIDraftCoworker,
-  ActionCancelCoworkerDraft,
-  ActionDismissCoworkerDraft,
-  type AIDraftCoworkerResponse,
-  type CoworkerDetail,
-  type CoworkerDraftJob,
   type CoworkerSummary,
   type HydraClient,
   type MachineInfo,
   type ParsedFileLink,
   type VaultKeyManager,
-  type WorkroomActionResponse,
   type WorkroomMember,
   type WorkroomMessage,
   type WorkroomSummary,
   type WorkroomWorkspaceMount,
 } from "@hydra/protocol";
-import { CoworkerProfileDrawer } from "../components/coworkers/CoworkerProfileDrawer.js";
 import {
-  CoworkerTransferModal,
-  type CoworkerTransferModalMode,
-} from "../components/coworkers/CoworkerTransferModal.js";
-import {
-  TRANSFER_RPC_CONCURRENCY,
-  buildPortableCoworkerBundle,
-  copyPortableBundleToClipboard,
-  dedupeCoworkersForExport,
-  downloadPortableBundleFile,
-  getWritableTargetMachines,
-  mapWithConcurrency,
-  type PortableCoworkerBundle,
-} from "../components/coworkers/coworkerTransfer.js";
-import { NewWorkroomModal } from "../components/coworkers/NewWorkroomModal.js";
-import { RecruitCoworkerModal } from "../components/coworkers/RecruitCoworkerModal.js";
+  CoworkersModalsHost,
+  type CoworkerTransferModalState,
+} from "../components/coworkers/CoworkersModalsHost.js";
+import { getWritableTargetMachines } from "../components/coworkers/coworkerTransfer.js";
 import { RoomFeedPanel } from "../components/coworkers/RoomFeedPanel.js";
-import {
-  TeamRosterPanel,
-  type RosterExportAction,
-} from "../components/coworkers/TeamRosterPanel.js";
+import { TeamRosterPanel } from "../components/coworkers/TeamRosterPanel.js";
 import { WorkroomMemberView } from "../components/coworkers/WorkroomMemberView.js";
 import { WorkroomRightRail } from "../components/coworkers/WorkroomRightRail.js";
 import { WorkroomStageHeader } from "../components/coworkers/WorkroomStageHeader.js";
 import { WorkroomsListRail } from "../components/coworkers/WorkroomsListRail.js";
 import {
   getWorkroomPrimaryWorkspace,
-  resolveEffectiveWorkspacePath,
   type CoworkersSubView,
   type WorkroomCenterPerspective,
 } from "../components/coworkers/coworkersState.js";
+import { coworkerCompositeKey } from "../components/coworkers/coworkerUtils.js";
+import { useCoworkersActions } from "../components/coworkers/useCoworkersActions.js";
+import { useCoworkersRailController } from "../components/coworkers/useCoworkersRailController.js";
 import {
-  LEFT_RAIL_COLLAPSED_STORAGE_KEY,
-  RIGHT_RAIL_COLLAPSED_STORAGE_KEY,
-  loadCoworkersRailPrefs,
-  resolveCoworkersRailLayout,
-  saveCoworkersRailPref,
-  type CoworkersRailPrefs,
-} from "../components/coworkers/coworkersRailLayout.js";
-import {
-  coworkerCompositeKey,
-  dispatchSignedCoworkerAction,
-} from "../components/coworkers/coworkerUtils.js";
-import { FileViewerModal } from "../components/FileViewerModal.js";
-import { GitDiffModal } from "../components/GitDiffModal.js";
-import {
-  upsertDraftJobInList,
   useCoworkersData,
   type LoadWorkroomDetailOptions,
 } from "../hooks/useCoworkersData.js";
@@ -225,13 +190,7 @@ export function CoworkersView({
   );
 
   const [profileReloadTrigger, setProfileReloadTrigger] = useState(0);
-  const [transferModal, setTransferModal] = useState<{
-    mode: CoworkerTransferModalMode;
-    targetMachine: MachineInfo;
-    expectedCoworkerId?: string;
-    initialBundle?: PortableCoworkerBundle;
-    sourceMachineName?: string;
-  } | null>(null);
+  const [transferModal, setTransferModal] = useState<CoworkerTransferModalState | null>(null);
 
   const [completedDraftToast, setCompletedDraftToast] = useState<CoworkerSummary | null>(null);
 
@@ -294,150 +253,37 @@ export function CoworkersView({
     [draftJobs]
   );
 
-  const handleExportCoworkers = useCallback(
-    async (
-      selected: ReadonlyArray<CoworkerSummary>,
-      action: RosterExportAction,
-      opts: { includeMemory: boolean }
-    ): Promise<string | void> => {
-      if (!activeMachineId || selected.length === 0) return;
-      const uniqueSelected = dedupeCoworkersForExport(selected);
-      const settled = await mapWithConcurrency(
-        uniqueSelected,
-        TRANSFER_RPC_CONCURRENCY,
-        async (c) => {
-          try {
-            const resp = await client.getCoworker(activeMachineId, {
-              id: c.id,
-              scope_root: c.scope_root || undefined,
-            });
-            if (resp.error || !resp.payload?.coworker) {
-              return { id: c.id, detail: null as CoworkerDetail | null };
-            }
-            return { id: c.id, detail: resp.payload.coworker };
-          } catch {
-            return { id: c.id, detail: null as CoworkerDetail | null };
-          }
-        }
-      );
-
-      const failedIds = settled.filter((s) => !s.detail).map((s) => s.id);
-      if (failedIds.length > 0) {
-        throw new Error(
-          t("transfer.errExportPartialFailure", {
-            ids: failedIds.map((id) => `@${id}`).join(", "),
-          })
-        );
-      }
-
-      const details = settled.map((s) => s.detail!);
-      const bundle = buildPortableCoworkerBundle(details, {
-        includeMemory: opts.includeMemory,
-      });
-
-      if (action.kind === "copy") {
-        await copyPortableBundleToClipboard(bundle);
-        return bundle.coworkers.length === 1
-          ? t("transfer.copiedSingleNotice", {
-              name: bundle.coworkers[0]!.name,
-            })
-          : t("transfer.copiedMultipleNotice", {
-              count: bundle.coworkers.length,
-            });
-      }
-      if (action.kind === "download") {
-        const filename = downloadPortableBundleFile(bundle);
-        return t("transfer.downloadedNotice", { filename });
-      }
-      setTransferModal({
-        mode: "push_machine",
-        targetMachine: action.targetMachine,
-        initialBundle: bundle,
-        sourceMachineName: activeMachine?.name || activeMachineId,
-      });
-    },
-    [activeMachine, activeMachineId, client, t]
-  );
-
-  const handleCancelDraftJob = useCallback(
-    async (jobId: string) => {
-      const res = await dispatchSignedCoworkerAction({
-        client,
-        vault,
-        machineId: activeMachineId,
-        action: ActionCancelCoworkerDraft,
-        payload: { job_id: jobId },
-        onRequestUnlock,
-      });
-      if (res.locked) return;
-      if (!res.ok) {
-        setError(res.error ?? t("coworkers.errCancelDraft"));
-        return;
-      }
-      setDraftJobs((prev) => prev.filter((j) => j.job_id !== jobId));
-    },
-    [client, vault, activeMachineId, onRequestUnlock, setError, setDraftJobs, t]
-  );
-
-  const handleDismissDraftJob = useCallback(
-    async (jobId: string) => {
-      const res = await dispatchSignedCoworkerAction({
-        client,
-        vault,
-        machineId: activeMachineId,
-        action: ActionDismissCoworkerDraft,
-        payload: { job_id: jobId },
-        onRequestUnlock,
-      });
-      if (res.locked) return;
-      if (!res.ok) {
-        setError(res.error ?? t("coworkers.errDismissDraft"));
-        return;
-      }
-      setDraftJobs((prev) => prev.filter((j) => j.job_id !== jobId));
-    },
-    [client, vault, activeMachineId, onRequestUnlock, setError, setDraftJobs, t]
-  );
-
-  const handleRetryDraftJob = useCallback(
-    async (job: CoworkerDraftJob) => {
-      const res = await dispatchSignedCoworkerAction<AIDraftCoworkerResponse>({
-        client,
-        vault,
-        machineId: activeMachineId,
-        action: ActionAIDraftCoworker,
-        payload: {
-          prompt: job.prompt,
-          cli: job.cli || undefined,
-          model: job.model || undefined,
-          effort: job.effort || undefined,
-          scope_root: job.scope_root || undefined,
-        },
-        onRequestUnlock,
-      });
-      if (res.locked) return;
-      if (!res.ok || !res.payload?.job) {
-        setError(res.error ?? t("coworkers.errRetryDraft"));
-        return;
-      }
-      setDraftJobs((prev) =>
-        upsertDraftJobInList(
-          prev.filter((j) => j.job_id !== job.job_id),
-          res.payload!.job,
-          false
-        )
-      );
-      void dispatchSignedCoworkerAction({
-        client,
-        vault,
-        machineId: activeMachineId,
-        action: ActionDismissCoworkerDraft,
-        payload: { job_id: job.job_id },
-        onRequestUnlock,
-      });
-    },
-    [client, vault, activeMachineId, onRequestUnlock, setError, setDraftJobs, t]
-  );
+  const {
+    roomActionBusy,
+    inlineFileModal,
+    setInlineFileModal,
+    inlineDiffModal,
+    setInlineDiffModal,
+    handleExportCoworkers,
+    handleCancelDraftJob,
+    handleDismissDraftJob,
+    handleRetryDraftJob,
+    runRoomLifecycleAction,
+    handleBrowseWorkspaceMount,
+    handleOpenWorkspaceMountDiff,
+    handleOpenFeedFileLink,
+  } = useCoworkersActions({
+    client,
+    vault,
+    activeMachine,
+    activeMachineId,
+    selectedWorkroom,
+    onRequestUnlock,
+    setError,
+    setRoomActionErr,
+    setDraftJobs,
+    handleWorkroomUpdated,
+    onOpenTransferModal: setTransferModal,
+    onBrowseWorkspace,
+    onOpenWorkspaceDiff,
+    onOpenFileLink,
+    t,
+  });
 
   const [subView, setSubView] = useState<CoworkersSubView>(initialSubView);
   const [perspective, setPerspective] = useState<WorkroomCenterPerspective>(initialPerspective);
@@ -450,132 +296,25 @@ export function CoworkersView({
   const [newWorkroomInitialMemberIds, setNewWorkroomInitialMemberIds] = useState<string[]>([]);
   const [showRecruitModal, setShowRecruitModal] = useState(false);
 
-  // Overlay drawers (medium/narrow containers & mobile) + desktop collapsible rails
-  const rootContainerRef = useRef<HTMLDivElement | null>(null);
-  const [containerWidth, setContainerWidth] = useState<number | null>(initialContainerWidth);
-  const [railPrefs, setRailPrefs] = useState<CoworkersRailPrefs>(() => {
-    const stored = loadCoworkersRailPrefs();
-    return {
-      leftCollapsed: initialLeftRailCollapsed ?? stored.leftCollapsed,
-      rightCollapsed: initialRightRailCollapsed ?? stored.rightCollapsed,
-    };
+  const {
+    rootContainerRef,
+    hasMeasuredContainer,
+    railLayout,
+    mobileLeftOpen,
+    mobileRightOpen,
+    openLeftDrawer,
+    closeLeftDrawer,
+    openRightDrawer,
+    closeRightDrawer,
+    handleCollapseLeftRail,
+    handleExpandLeftRail,
+    handleToggleRightRail,
+  } = useCoworkersRailController({
+    hasMachines: machines.length > 0,
+    initialContainerWidth,
+    initialLeftRailCollapsed,
+    initialRightRailCollapsed,
   });
-  const [mobileLeftOpen, setMobileLeftOpen] = useState(false);
-  const [mobileRightOpen, setMobileRightOpen] = useState(false);
-
-  const hasMachines = machines.length > 0;
-  useEffect(() => {
-    if (typeof initialContainerWidth === "number") {
-      setContainerWidth(initialContainerWidth);
-      return;
-    }
-    if (!hasMachines) return;
-    const el = rootContainerRef.current;
-    if (!el) return;
-
-    const measure = (nextWidth: number) => {
-      if (!Number.isFinite(nextWidth) || nextWidth <= 0) return;
-      const rounded = Math.round(nextWidth);
-      setContainerWidth((prev) => (prev === rounded ? prev : rounded));
-    };
-
-    measure(el.getBoundingClientRect().width);
-
-    if (typeof ResizeObserver === "undefined") {
-      return;
-    }
-    const observer = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        const w = entry.contentRect?.width ?? el.getBoundingClientRect().width;
-        measure(w);
-      }
-    });
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [initialContainerWidth, hasMachines]);
-
-  const railLayout = useMemo(
-    () => resolveCoworkersRailLayout(containerWidth, railPrefs),
-    [containerWidth, railPrefs]
-  );
-  const hasMeasuredContainer = containerWidth !== null;
-
-  useEffect(() => {
-    if (railLayout.tier === "wide") {
-      setMobileLeftOpen(false);
-      setMobileRightOpen(false);
-    }
-  }, [railLayout.tier]);
-
-  useEffect(() => {
-    if (!mobileLeftOpen && !mobileRightOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setMobileLeftOpen(false);
-        setMobileRightOpen(false);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [mobileLeftOpen, mobileRightOpen]);
-
-  const openLeftDrawer = useCallback(() => {
-    setMobileRightOpen(false);
-    setMobileLeftOpen(true);
-  }, []);
-
-  const openRightDrawer = useCallback(() => {
-    setMobileLeftOpen(false);
-    setMobileRightOpen(true);
-  }, []);
-
-  const handleCollapseLeftRail = useCallback(() => {
-    if (railLayout.tier !== "wide") return;
-    setRailPrefs((prev) => {
-      if (prev.leftCollapsed) return prev;
-      saveCoworkersRailPref(LEFT_RAIL_COLLAPSED_STORAGE_KEY, true);
-      return { ...prev, leftCollapsed: true };
-    });
-  }, [railLayout.tier]);
-
-  const handleExpandLeftRail = useCallback(() => {
-    if (railLayout.leftExpandUsesDrawer) {
-      openLeftDrawer();
-      return;
-    }
-    setRailPrefs((prev) => {
-      if (!prev.leftCollapsed) return prev;
-      saveCoworkersRailPref(LEFT_RAIL_COLLAPSED_STORAGE_KEY, false);
-      return { ...prev, leftCollapsed: false };
-    });
-  }, [railLayout.leftExpandUsesDrawer, openLeftDrawer]);
-
-  const handleToggleRightRail = useCallback(() => {
-    if (railLayout.rightToggleUsesDrawer) {
-      setMobileLeftOpen(false);
-      setMobileRightOpen((open) => !open);
-      return;
-    }
-    setRailPrefs((prev) => {
-      const nextCollapsed = !prev.rightCollapsed;
-      saveCoworkersRailPref(RIGHT_RAIL_COLLAPSED_STORAGE_KEY, nextCollapsed);
-      return { ...prev, rightCollapsed: nextCollapsed };
-    });
-  }, [railLayout.rightToggleUsesDrawer]);
-
-  // Shared busy state for signed room/member lifecycle actions
-  const [roomActionBusy, setRoomActionBusy] = useState<string | null>(null);
-
-  // Mobile / standalone FileViewer & GitDiff modals
-  const [inlineFileModal, setInlineFileModal] = useState<{
-    projectPath: string;
-    filePath?: string;
-    highlightStart?: number;
-    highlightEnd?: number;
-  } | null>(null);
-  const [inlineDiffModal, setInlineDiffModal] = useState<{
-    projectPath: string;
-  } | null>(null);
 
   const inspectedMember = useMemo(() => {
     if (!selectedWorkroom) return null;
@@ -699,107 +438,25 @@ export function CoworkersView({
       selectWorkroom(roomId);
       setPerspective("feed");
       setInspectedMemberId(null);
-      setMobileLeftOpen(false);
+      closeLeftDrawer();
     },
-    [selectWorkroom]
+    [selectWorkroom, closeLeftDrawer]
   );
 
-  const handleInspectMember = useCallback((member: WorkroomMember) => {
-    setInspectedMemberId(member.coworker_id);
-    setPerspective("member");
-    setMobileRightOpen(false);
-  }, []);
+  const handleInspectMember = useCallback(
+    (member: WorkroomMember) => {
+      setInspectedMemberId(member.coworker_id);
+      setPerspective("member");
+      closeRightDrawer();
+    },
+    [closeRightDrawer]
+  );
 
   const openNewWorkroomModal = useCallback(() => {
     setNewWorkroomInitialMemberIds([]);
     setShowNewWorkroomModal(true);
-    setMobileLeftOpen(false);
-  }, []);
-
-  const runRoomLifecycleAction = useCallback(
-    async (key: string, action: string, payload: unknown): Promise<boolean> => {
-      if (!activeMachineId) return false;
-      setRoomActionBusy(key);
-      setRoomActionErr("");
-      const res = await dispatchSignedCoworkerAction<WorkroomActionResponse>({
-        client,
-        vault,
-        machineId: activeMachineId,
-        action,
-        payload,
-        onRequestUnlock,
-      });
-      setRoomActionBusy(null);
-      if (res.locked) return false;
-      if (!res.ok) {
-        setRoomActionErr(res.error ?? t("coworkers.errActionFailed", { action }));
-        return false;
-      }
-      if (res.payload?.workroom) {
-        handleWorkroomUpdated(res.payload.workroom);
-      }
-      return true;
-    },
-    [activeMachineId, client, vault, onRequestUnlock, handleWorkroomUpdated, setRoomActionErr, t]
-  );
-
-  const handleBrowseWorkspaceMount = useCallback(
-    (mount: WorkroomWorkspaceMount) => {
-      if (!activeMachineId) return;
-      const effectivePath = resolveEffectiveWorkspacePath(mount);
-      if (!effectivePath) return;
-      if (onBrowseWorkspace) {
-        onBrowseWorkspace({
-          machineId: activeMachineId,
-          roomId: selectedWorkroom?.id,
-          mount,
-          effectivePath,
-        });
-      } else {
-        setInlineFileModal({ projectPath: effectivePath });
-      }
-    },
-    [activeMachineId, selectedWorkroom?.id, onBrowseWorkspace]
-  );
-
-  const handleOpenWorkspaceMountDiff = useCallback(
-    (mount: WorkroomWorkspaceMount) => {
-      if (!activeMachineId) return;
-      const effectivePath = resolveEffectiveWorkspacePath(mount);
-      if (!effectivePath) return;
-      if (onOpenWorkspaceDiff) {
-        onOpenWorkspaceDiff({ machineId: activeMachineId, mount, effectivePath });
-      } else {
-        setInlineDiffModal({ projectPath: effectivePath });
-      }
-    },
-    [activeMachineId, onOpenWorkspaceDiff]
-  );
-
-  const handleOpenFeedFileLink = useCallback(
-    (link: ParsedFileLink) => {
-      if (!activeMachineId || !selectedWorkroom) return;
-      const primary = getWorkroomPrimaryWorkspace(selectedWorkroom);
-      const projectPath = resolveEffectiveWorkspacePath(primary);
-      if (!projectPath) return;
-      if (onOpenFileLink) {
-        onOpenFileLink({
-          machineId: activeMachineId,
-          projectPath,
-          projectName: primary?.label || selectedWorkroom.title,
-          link,
-        });
-      } else {
-        setInlineFileModal({
-          projectPath,
-          filePath: link.path,
-          highlightStart: link.startLine,
-          highlightEnd: link.endLine,
-        });
-      }
-    },
-    [activeMachineId, selectedWorkroom, onOpenFileLink]
-  );
+    closeLeftDrawer();
+  }, [closeLeftDrawer]);
 
   // Empty state: no machines enrolled
   if (machines.length === 0) {
@@ -1136,7 +793,7 @@ export function CoworkersView({
             <div className="absolute inset-0 z-40 flex">
               <div
                 className="absolute inset-0 bg-overlay/50"
-                onClick={() => setMobileLeftOpen(false)}
+                onClick={closeLeftDrawer}
                 aria-hidden="true"
               />
               <aside
@@ -1149,7 +806,7 @@ export function CoworkersView({
                   </span>
                   <button
                     type="button"
-                    onClick={() => setMobileLeftOpen(false)}
+                    onClick={closeLeftDrawer}
                     aria-label={t("coworkers.closeWorkroomsDrawerAria")}
                     className="p-1 rounded-md text-fg-muted hover:text-fg"
                   >
@@ -1318,7 +975,7 @@ export function CoworkersView({
             <div className="absolute inset-0 z-40 flex justify-end">
               <div
                 className="absolute inset-0 bg-overlay/50"
-                onClick={() => setMobileRightOpen(false)}
+                onClick={closeRightDrawer}
                 aria-hidden="true"
               />
               <aside
@@ -1331,7 +988,7 @@ export function CoworkersView({
                   </span>
                   <button
                     type="button"
-                    onClick={() => setMobileRightOpen(false)}
+                    onClick={closeRightDrawer}
                     aria-label={t("coworkers.closeInfoDrawerAria")}
                     className="p-1 rounded-md text-fg-muted hover:text-fg"
                   >
@@ -1360,156 +1017,38 @@ export function CoworkersView({
         </div>
       )}
 
-      {/* Team Roster Profile Drawer */}
-      {selectedRosterCoworker && activeMachineId && (
-        <CoworkerProfileDrawer
-          client={client}
-          vault={vault}
-          machineId={activeMachineId}
-          coworker={selectedRosterCoworker}
-          reloadTrigger={profileReloadTrigger}
-          writableOtherMachines={writableOtherMachines}
-          onClose={() => setSelectedRosterKey(null)}
-          onUpdated={(detail: CoworkerDetail) => {
-            setCoworkers((prev) =>
-              prev.map((c) =>
-                coworkerCompositeKey(c) === coworkerCompositeKey(detail.summary)
-                  ? detail.summary
-                  : c
-              )
-            );
-          }}
-          onDeleted={(coworkerId, scopeRoot) => {
-            const removedKey = `${scopeRoot || ""}::${coworkerId}`;
-            setCoworkers((prev) => prev.filter((c) => coworkerCompositeKey(c) !== removedKey));
-            setSelectedRosterKey(null);
-          }}
-          onTrusted={(summary) => {
-            setCoworkers((prev) =>
-              prev.map((c) =>
-                coworkerCompositeKey(c) === coworkerCompositeKey(summary) ? summary : c
-              )
-            );
-          }}
-          onOverwriteFromBundle={
-            activeMachine
-              ? (summary) =>
-                  setTransferModal({
-                    mode: "overwrite_single",
-                    targetMachine: activeMachine,
-                    expectedCoworkerId: summary.id,
-                  })
-              : undefined
-          }
-          onPushToMachine={(detail, targetMachine) => {
-            setTransferModal({
-              mode: "push_machine",
-              targetMachine,
-              initialBundle: buildPortableCoworkerBundle([detail]),
-              sourceMachineName: activeMachine?.name || activeMachineId,
-            });
-          }}
-          writesDisabled={writesDisabled}
-          onRequestUnlock={onRequestUnlock}
-        />
-      )}
-
-      {/* Portable Transfer / Import / Sync Modal */}
-      {transferModal && (
-        <CoworkerTransferModal
-          mode={transferModal.mode}
-          client={client}
-          vault={vault}
-          targetMachine={transferModal.targetMachine}
-          initialTargetCoworkers={
-            transferModal.targetMachine.machine_id === activeMachineId
-              ? coworkers
-              : undefined
-          }
-          expectedCoworkerId={transferModal.expectedCoworkerId}
-          initialBundle={transferModal.initialBundle}
-          sourceMachineName={transferModal.sourceMachineName}
-          onClose={() => setTransferModal(null)}
-          onCompleted={(targetMachineId) => {
-            if (targetMachineId === activeMachineId) {
-              void loadAll();
-              if (selectedRosterCoworker) {
-                setProfileReloadTrigger((n) => n + 1);
-              }
-            }
-          }}
-          onRequestUnlock={onRequestUnlock}
-        />
-      )}
-
-      {/* New Workroom Modal */}
-      {showNewWorkroomModal && activeMachineId && (
-        <NewWorkroomModal
-          client={client}
-          vault={vault}
-          machineId={activeMachineId}
-          coworkers={coworkers}
-          initialMemberIds={newWorkroomInitialMemberIds}
-          onClose={() => setShowNewWorkroomModal(false)}
-          onCreated={(resp) => {
-            setShowNewWorkroomModal(false);
-            if (resp.workroom) {
-              handleWorkroomCreated(resp);
-              setSubView("workrooms");
-              setPerspective("feed");
-            }
-          }}
-          onRequestUnlock={onRequestUnlock}
-        />
-      )}
-
-      {/* Recruit Coworker Modal */}
-      {showRecruitModal && activeMachineId && (
-        <RecruitCoworkerModal
-          client={client}
-          vault={vault}
-          machineId={activeMachineId}
-          templates={templates}
-          onClose={() => setShowRecruitModal(false)}
-          onDraftStarted={(job) => {
-            setDraftJobs((prev) => upsertDraftJobInList(prev, job, false));
-          }}
-          onCreated={(detail) => {
-            setShowRecruitModal(false);
-            setCoworkers((prev) => {
-              const key = coworkerCompositeKey(detail.summary);
-              const exists = prev.some((c) => coworkerCompositeKey(c) === key);
-              return exists
-                ? prev.map((c) => (coworkerCompositeKey(c) === key ? detail.summary : c))
-                : [detail.summary, ...prev];
-            });
-            setSubView("roster");
-            setSelectedRosterKey(coworkerCompositeKey(detail.summary));
-          }}
-          onRequestUnlock={onRequestUnlock}
-        />
-      )}
-
-      {/* Inline File Viewer & Git Diff Modals (used on mobile / when parent doesn't supply workbench callbacks) */}
-      {inlineFileModal && activeMachineId && (
-        <FileViewerModal
-          client={client}
-          machineId={activeMachineId}
-          projectPath={inlineFileModal.projectPath}
-          initialPath={inlineFileModal.filePath}
-          highlightStart={inlineFileModal.highlightStart}
-          highlightEnd={inlineFileModal.highlightEnd}
-          onClose={() => setInlineFileModal(null)}
-        />
-      )}
-      {inlineDiffModal && activeMachineId && (
-        <GitDiffModal
-          client={client}
-          machineId={activeMachineId}
-          projectPath={inlineDiffModal.projectPath}
-          onClose={() => setInlineDiffModal(null)}
-        />
-      )}
+      <CoworkersModalsHost
+        client={client}
+        vault={vault}
+        activeMachine={activeMachine}
+        activeMachineId={activeMachineId}
+        writesDisabled={writesDisabled}
+        writableOtherMachines={writableOtherMachines}
+        coworkers={coworkers}
+        templates={templates}
+        selectedRosterCoworker={selectedRosterCoworker}
+        profileReloadTrigger={profileReloadTrigger}
+        transferModal={transferModal}
+        showNewWorkroomModal={showNewWorkroomModal}
+        newWorkroomInitialMemberIds={newWorkroomInitialMemberIds}
+        showRecruitModal={showRecruitModal}
+        inlineFileModal={inlineFileModal}
+        inlineDiffModal={inlineDiffModal}
+        setCoworkers={setCoworkers}
+        setDraftJobs={setDraftJobs}
+        setSelectedRosterKey={setSelectedRosterKey}
+        setProfileReloadTrigger={setProfileReloadTrigger}
+        setTransferModal={setTransferModal}
+        setShowNewWorkroomModal={setShowNewWorkroomModal}
+        setShowRecruitModal={setShowRecruitModal}
+        setInlineFileModal={setInlineFileModal}
+        setInlineDiffModal={setInlineDiffModal}
+        setSubView={setSubView}
+        setPerspective={setPerspective}
+        loadAll={loadAll}
+        handleWorkroomCreated={handleWorkroomCreated}
+        onRequestUnlock={onRequestUnlock}
+      />
     </div>
   );
 }

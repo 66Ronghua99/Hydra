@@ -1,0 +1,263 @@
+import React from "react";
+import type {
+  CoworkerDetail,
+  CoworkerDraftJob,
+  CoworkerSummary,
+  CoworkerTemplate,
+  CreateWorkroomResponse,
+  HydraClient,
+  MachineInfo,
+  VaultKeyManager,
+} from "@hydra/protocol";
+import { CoworkerProfileDrawer } from "./CoworkerProfileDrawer.js";
+import {
+  CoworkerTransferModal,
+  type CoworkerTransferModalMode,
+} from "./CoworkerTransferModal.js";
+import {
+  buildPortableCoworkerBundle,
+  type PortableCoworkerBundle,
+} from "./coworkerTransfer.js";
+import { NewWorkroomModal } from "./NewWorkroomModal.js";
+import { RecruitCoworkerModal } from "./RecruitCoworkerModal.js";
+import type {
+  CoworkersSubView,
+  WorkroomCenterPerspective,
+} from "./coworkersState.js";
+import { coworkerCompositeKey } from "./coworkerUtils.js";
+import type {
+  InlineDiffModalState,
+  InlineFileModalState,
+} from "./useCoworkersActions.js";
+import { FileViewerModal } from "../FileViewerModal.js";
+import { GitDiffModal } from "../GitDiffModal.js";
+import { upsertDraftJobInList } from "../../hooks/useCoworkersData.js";
+
+export interface CoworkerTransferModalState {
+  mode: CoworkerTransferModalMode;
+  targetMachine: MachineInfo;
+  expectedCoworkerId?: string;
+  initialBundle?: PortableCoworkerBundle;
+  sourceMachineName?: string;
+}
+
+export interface CoworkersModalsHostProps {
+  client: HydraClient;
+  vault: VaultKeyManager;
+  activeMachine: MachineInfo | null;
+  activeMachineId: string;
+  writesDisabled: boolean;
+  writableOtherMachines: MachineInfo[];
+  coworkers: CoworkerSummary[];
+  templates: CoworkerTemplate[];
+  selectedRosterCoworker: CoworkerSummary | null;
+  profileReloadTrigger: number;
+  transferModal: CoworkerTransferModalState | null;
+  showNewWorkroomModal: boolean;
+  newWorkroomInitialMemberIds: string[];
+  showRecruitModal: boolean;
+  inlineFileModal: InlineFileModalState | null;
+  inlineDiffModal: InlineDiffModalState | null;
+  setCoworkers: React.Dispatch<React.SetStateAction<CoworkerSummary[]>>;
+  setDraftJobs: React.Dispatch<React.SetStateAction<CoworkerDraftJob[]>>;
+  setSelectedRosterKey: React.Dispatch<React.SetStateAction<string | null>>;
+  setProfileReloadTrigger: React.Dispatch<React.SetStateAction<number>>;
+  setTransferModal: React.Dispatch<React.SetStateAction<CoworkerTransferModalState | null>>;
+  setShowNewWorkroomModal: React.Dispatch<React.SetStateAction<boolean>>;
+  setShowRecruitModal: React.Dispatch<React.SetStateAction<boolean>>;
+  setInlineFileModal: React.Dispatch<React.SetStateAction<InlineFileModalState | null>>;
+  setInlineDiffModal: React.Dispatch<React.SetStateAction<InlineDiffModalState | null>>;
+  setSubView: React.Dispatch<React.SetStateAction<CoworkersSubView>>;
+  setPerspective: React.Dispatch<React.SetStateAction<WorkroomCenterPerspective>>;
+  loadAll: () => Promise<void>;
+  handleWorkroomCreated: (resp: CreateWorkroomResponse) => void;
+  onRequestUnlock: () => void;
+}
+
+export function CoworkersModalsHost({
+  client,
+  vault,
+  activeMachine,
+  activeMachineId,
+  writesDisabled,
+  writableOtherMachines,
+  coworkers,
+  templates,
+  selectedRosterCoworker,
+  profileReloadTrigger,
+  transferModal,
+  showNewWorkroomModal,
+  newWorkroomInitialMemberIds,
+  showRecruitModal,
+  inlineFileModal,
+  inlineDiffModal,
+  setCoworkers,
+  setDraftJobs,
+  setSelectedRosterKey,
+  setProfileReloadTrigger,
+  setTransferModal,
+  setShowNewWorkroomModal,
+  setShowRecruitModal,
+  setInlineFileModal,
+  setInlineDiffModal,
+  setSubView,
+  setPerspective,
+  loadAll,
+  handleWorkroomCreated,
+  onRequestUnlock,
+}: CoworkersModalsHostProps) {
+  return (
+    <>
+      {/* Team Roster Profile Drawer */}
+      {selectedRosterCoworker && activeMachineId && (
+        <CoworkerProfileDrawer
+          client={client}
+          vault={vault}
+          machineId={activeMachineId}
+          coworker={selectedRosterCoworker}
+          reloadTrigger={profileReloadTrigger}
+          writableOtherMachines={writableOtherMachines}
+          onClose={() => setSelectedRosterKey(null)}
+          onUpdated={(detail: CoworkerDetail) => {
+            setCoworkers((prev) =>
+              prev.map((c) =>
+                coworkerCompositeKey(c) === coworkerCompositeKey(detail.summary)
+                  ? detail.summary
+                  : c
+              )
+            );
+          }}
+          onDeleted={(coworkerId, scopeRoot) => {
+            const removedKey = `${scopeRoot || ""}::${coworkerId}`;
+            setCoworkers((prev) => prev.filter((c) => coworkerCompositeKey(c) !== removedKey));
+            setSelectedRosterKey(null);
+          }}
+          onTrusted={(summary) => {
+            setCoworkers((prev) =>
+              prev.map((c) =>
+                coworkerCompositeKey(c) === coworkerCompositeKey(summary) ? summary : c
+              )
+            );
+          }}
+          onOverwriteFromBundle={
+            activeMachine
+              ? (summary) =>
+                  setTransferModal({
+                    mode: "overwrite_single",
+                    targetMachine: activeMachine,
+                    expectedCoworkerId: summary.id,
+                  })
+              : undefined
+          }
+          onPushToMachine={(detail, targetMachine) => {
+            setTransferModal({
+              mode: "push_machine",
+              targetMachine,
+              initialBundle: buildPortableCoworkerBundle([detail]),
+              sourceMachineName: activeMachine?.name || activeMachineId,
+            });
+          }}
+          writesDisabled={writesDisabled}
+          onRequestUnlock={onRequestUnlock}
+        />
+      )}
+
+      {/* Portable Transfer / Import / Sync Modal */}
+      {transferModal && (
+        <CoworkerTransferModal
+          mode={transferModal.mode}
+          client={client}
+          vault={vault}
+          targetMachine={transferModal.targetMachine}
+          initialTargetCoworkers={
+            transferModal.targetMachine.machine_id === activeMachineId
+              ? coworkers
+              : undefined
+          }
+          expectedCoworkerId={transferModal.expectedCoworkerId}
+          initialBundle={transferModal.initialBundle}
+          sourceMachineName={transferModal.sourceMachineName}
+          onClose={() => setTransferModal(null)}
+          onCompleted={(targetMachineId) => {
+            if (targetMachineId === activeMachineId) {
+              void loadAll();
+              if (selectedRosterCoworker) {
+                setProfileReloadTrigger((n) => n + 1);
+              }
+            }
+          }}
+          onRequestUnlock={onRequestUnlock}
+        />
+      )}
+
+      {/* New Workroom Modal */}
+      {showNewWorkroomModal && activeMachineId && (
+        <NewWorkroomModal
+          client={client}
+          vault={vault}
+          machineId={activeMachineId}
+          coworkers={coworkers}
+          initialMemberIds={newWorkroomInitialMemberIds}
+          onClose={() => setShowNewWorkroomModal(false)}
+          onCreated={(resp) => {
+            setShowNewWorkroomModal(false);
+            if (resp.workroom) {
+              handleWorkroomCreated(resp);
+              setSubView("workrooms");
+              setPerspective("feed");
+            }
+          }}
+          onRequestUnlock={onRequestUnlock}
+        />
+      )}
+
+      {/* Recruit Coworker Modal */}
+      {showRecruitModal && activeMachineId && (
+        <RecruitCoworkerModal
+          client={client}
+          vault={vault}
+          machineId={activeMachineId}
+          templates={templates}
+          onClose={() => setShowRecruitModal(false)}
+          onDraftStarted={(job) => {
+            setDraftJobs((prev) => upsertDraftJobInList(prev, job, false));
+          }}
+          onCreated={(detail) => {
+            setShowRecruitModal(false);
+            setCoworkers((prev) => {
+              const key = coworkerCompositeKey(detail.summary);
+              const exists = prev.some((c) => coworkerCompositeKey(c) === key);
+              return exists
+                ? prev.map((c) => (coworkerCompositeKey(c) === key ? detail.summary : c))
+                : [detail.summary, ...prev];
+            });
+            setSubView("roster");
+            setSelectedRosterKey(coworkerCompositeKey(detail.summary));
+          }}
+          onRequestUnlock={onRequestUnlock}
+        />
+      )}
+
+      {/* Inline File Viewer & Git Diff Modals (used on mobile / when parent doesn't supply workbench callbacks) */}
+      {inlineFileModal && activeMachineId && (
+        <FileViewerModal
+          client={client}
+          machineId={activeMachineId}
+          projectPath={inlineFileModal.projectPath}
+          initialPath={inlineFileModal.filePath}
+          highlightStart={inlineFileModal.highlightStart}
+          highlightEnd={inlineFileModal.highlightEnd}
+          onClose={() => setInlineFileModal(null)}
+        />
+      )}
+      {inlineDiffModal && activeMachineId && (
+        <GitDiffModal
+          client={client}
+          machineId={activeMachineId}
+          projectPath={inlineDiffModal.projectPath}
+          onClose={() => setInlineDiffModal(null)}
+        />
+      )}
+    </>
+  );
+}
