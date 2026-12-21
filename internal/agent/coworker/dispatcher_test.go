@@ -2094,14 +2094,20 @@ func TestTurnStallWatchdogRecoversHungTurnAndEscalates(t *testing.T) {
 	rt.overlays[oldKey] = ov
 	rt.mu.Unlock()
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		mem, _ := st.GetWorkroomMember(room.ID, "professor")
-		if mem.Status == MemberStatusError {
-			break
+	waitUntil(t, 2*time.Second, "stalled member enters error, flags NeedsOwnerAttention, and notifies owner", func() bool {
+		mem, merr := st.GetWorkroomMember(room.ID, "professor")
+		if merr != nil || mem.Status != MemberStatusError {
+			return false
 		}
-		time.Sleep(20 * time.Millisecond)
-	}
+		updatedRoom, rerr := st.GetWorkroom(room.ID)
+		if rerr != nil || !updatedRoom.NeedsOwnerAttention {
+			return false
+		}
+		notifMu.Lock()
+		notifCount := len(notifs)
+		notifMu.Unlock()
+		return notifCount > 0
+	})
 
 	mem, err := st.GetWorkroomMember(room.ID, "professor")
 	if err != nil {
