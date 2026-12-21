@@ -36,7 +36,10 @@ import {
   type WorkroomWorkspaceMount,
 } from "@hydra/protocol";
 import { getAddressedMembersForMessage } from "./roomFeedHelpers.js";
-import { applyMemberStatusToWorkroom } from "./coworkersState.js";
+import {
+  applyMemberStatusToWorkroom,
+  resolveEffectiveWorkspacePath,
+} from "./coworkersState.js";
 import { WorkroomMemoryCard } from "./WorkroomMemoryCard.js";
 import { Tooltip } from "../Tooltip.js";
 import {
@@ -558,6 +561,27 @@ export function WorkroomRightRail({
           <div className="flex flex-col gap-2">
             {workroom.workspaces.map((mount) => {
               const hasWorktree = Boolean(mount.git_worktree?.enabled);
+              const effectivePath = resolveEffectiveWorkspacePath(mount);
+              const hasIsolatedWorktreePath = Boolean(
+                hasWorktree &&
+                  mount.git_worktree?.worktree_path &&
+                  mount.git_worktree.worktree_path !== mount.path
+              );
+              const worktreeTooltipLine = hasIsolatedWorktreePath
+                ? t("rightRail.worktreePathTooltip", { worktreePath: effectivePath })
+                : "";
+              const sourceTooltipLine = hasIsolatedWorktreePath
+                ? t("rightRail.sourcePathTooltip", { sourcePath: mount.path })
+                : "";
+              const worktreeAriaLabel = hasIsolatedWorktreePath
+                ? `${worktreeTooltipLine} · ${sourceTooltipLine}`
+                : undefined;
+              const worktreeTooltipContent = hasIsolatedWorktreePath ? (
+                <div className="space-y-0.5 font-mono text-[10.5px] break-all">
+                  <div className="text-fg">{worktreeTooltipLine}</div>
+                  <div className="text-fg-muted">{sourceTooltipLine}</div>
+                </div>
+              ) : null;
               return (
                 <div
                   key={mount.id}
@@ -582,12 +606,29 @@ export function WorkroomRightRail({
                             </span>
                           )}
                         </div>
-                        <div
-                          title={mount.path}
-                          className="font-mono text-[10px] text-fg-muted truncate"
-                        >
-                          {shortenPathLabel(mount.path)}
-                        </div>
+                        {hasIsolatedWorktreePath ? (
+                          <Tooltip
+                            content={worktreeTooltipContent}
+                            side="top"
+                            maxWidthClass="max-w-sm"
+                          >
+                            <div
+                              data-testid={`rail-workspace-path-${mount.id}`}
+                              aria-label={worktreeAriaLabel}
+                              className="font-mono text-[10px] text-fg-muted truncate"
+                            >
+                              {shortenPathLabel(effectivePath)}
+                            </div>
+                          </Tooltip>
+                        ) : (
+                          <div
+                            data-testid={`rail-workspace-path-${mount.id}`}
+                            title={mount.path}
+                            className="font-mono text-[10px] text-fg-muted truncate"
+                          >
+                            {shortenPathLabel(mount.path)}
+                          </div>
+                        )}
                       </div>
                     </div>
 
@@ -602,14 +643,41 @@ export function WorkroomRightRail({
                     </span>
                   </div>
 
-                  {hasWorktree && (
-                    <div className="flex items-center gap-1 rounded-md border border-accent-line bg-accent-subtle/50 px-2 py-1 font-mono text-[10px] text-accent-text">
-                      <GitBranch className="h-3 w-3 shrink-0" />
-                      <span className="truncate">
-                        {mount.git_worktree?.branch || "worktree"}
-                      </span>
-                    </div>
-                  )}
+                  {hasWorktree &&
+                    (hasIsolatedWorktreePath ? (
+                      <Tooltip
+                        content={worktreeTooltipContent}
+                        side="top"
+                        maxWidthClass="max-w-sm"
+                      >
+                        <div
+                          data-testid={`rail-workspace-worktree-${mount.id}`}
+                          aria-label={worktreeAriaLabel}
+                          className="flex items-center gap-1 rounded-md border border-accent-line bg-accent-subtle/50 px-2 py-1 font-mono text-[10px] text-accent-text"
+                        >
+                          <GitBranch className="h-3 w-3 shrink-0" />
+                          <span className="truncate flex-1 min-w-0">
+                            {mount.git_worktree?.branch || "worktree"}
+                          </span>
+                          <span
+                            data-testid={`rail-workspace-isolated-badge-${mount.id}`}
+                            className="shrink-0 rounded border border-accent-line/70 bg-surface/60 px-1 py-0.25 font-sans text-[9px] font-medium text-accent-text"
+                          >
+                            {t("rightRail.isolatedBadge")}
+                          </span>
+                        </div>
+                      </Tooltip>
+                    ) : (
+                      <div
+                        data-testid={`rail-workspace-worktree-${mount.id}`}
+                        className="flex items-center gap-1 rounded-md border border-accent-line bg-accent-subtle/50 px-2 py-1 font-mono text-[10px] text-accent-text"
+                      >
+                        <GitBranch className="h-3 w-3 shrink-0" />
+                        <span className="truncate">
+                          {mount.git_worktree?.branch || "worktree"}
+                        </span>
+                      </div>
+                    ))}
 
                   {(onBrowseWorkspace || onOpenWorkspaceDiff) && (
                     <div className="flex items-center gap-1.5 pt-1 border-t border-line-subtle">
