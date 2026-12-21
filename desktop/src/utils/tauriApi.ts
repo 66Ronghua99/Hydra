@@ -62,15 +62,104 @@ export interface ServiceStatus {
   detail: string;
 }
 
+export type EffectiveCompanionMode = "unconfigured" | "launcher" | "worker" | "hub";
+export type CompanionUpdateChannel = "auto" | "release" | "dev";
+
+export interface CompanionPreferences {
+  role_mode?: "launcher" | "worker" | "hub";
+  pinned_hub_url?: string;
+  locale: "en" | "zh-CN" | string;
+  update_channel: CompanionUpdateChannel | string;
+  update_mirror_url?: string;
+  update_proxy_url?: string;
+}
+
+export interface CompanionPreferencesPatch {
+  role_mode?: string;
+  pinned_hub_url?: string;
+  locale?: "en" | "zh-CN";
+  update_channel?: CompanionUpdateChannel;
+  update_mirror_url?: string;
+  update_proxy_url?: string;
+}
+
+export interface SetPinnedHubUrlResult {
+  pinned_hub_url: string;
+  is_non_tailscale_warning: boolean;
+  worker_hub_url_conflict: boolean;
+  worker_hub_url: string;
+  preferences: CompanionPreferences;
+}
+
+export interface InstalledBinaryItem {
+  name: string;
+  path: string;
+  sha256: string;
+  version_output: string;
+}
+
+export interface InstallBinariesResult {
+  channel: string;
+  version_tag: string;
+  install_dir: string;
+  installed: InstalledBinaryItem[];
+}
+
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  release_tag: string;
+  channel: string;
+  update_available: boolean;
+  asset_name: string;
+  expected_sha256: string;
+  release_url: string;
+  strategy: "macos_self_replace" | "macos_dmg_download" | "linux_deb_download" | string;
+  app_bundle_path: string | null;
+  app_bundle_writable: boolean;
+}
+
+export interface ApplyUpdateResult {
+  strategy: "macos_self_replace" | "macos_dmg_download" | "linux_deb_download" | string;
+  release_tag: string;
+  asset_name: string;
+  sha256: string;
+  target_path: string;
+  restarted: boolean;
+  install_command: string | null;
+  message: string;
+}
+
+export interface ServiceInstallResult {
+  service_name: string;
+  manager: string;
+  unit_path: string;
+  installed: boolean;
+  started: boolean;
+  skipped_live_control: boolean;
+  detail: string;
+}
+
+export interface InstallNetworkOptions {
+  channel?: CompanionUpdateChannel;
+  mirrorUrl?: string;
+  proxyUrl?: string;
+}
+
 export interface EnvironmentSnapshot {
   platform: string;
   tailscale: TailscaleStatus;
   hub_db: HubDbStatus;
   config: AgentConfigSummary;
   service: ServiceStatus;
+  hub_service?: ServiceStatus;
   hydra_binaries: BinaryCheck[];
   coding_clis: BinaryCheck[];
   pinned_workbench_url: string;
+  effective_mode?: EffectiveCompanionMode | string;
+  effective_hub_url?: string;
+  companion_prefs?: CompanionPreferences;
+  companion_version?: string;
 }
 
 export interface AgentConfigPatch {
@@ -99,6 +188,70 @@ export function getEnvironmentSnapshot(): Promise<EnvironmentSnapshot> {
 
 export function openHydraWorkbench(url: string): Promise<string> {
   return invoke<string>("open_hydra_workbench", { url });
+}
+
+export function getCompanionPreferences(): Promise<CompanionPreferences> {
+  return invoke<CompanionPreferences>("get_companion_preferences");
+}
+
+export function saveCompanionPreferences(
+  patch: CompanionPreferencesPatch
+): Promise<CompanionPreferences> {
+  return invoke<CompanionPreferences>("save_companion_preferences", { patch });
+}
+
+export function setPinnedHubUrl(hubUrl: string): Promise<SetPinnedHubUrlResult> {
+  return invoke<SetPinnedHubUrlResult>("set_pinned_hub_url", { hubUrl });
+}
+
+export function installHydraBinaries(
+  components: Array<"agent" | "hub">,
+  opts?: InstallNetworkOptions
+): Promise<InstallBinariesResult> {
+  return invoke<InstallBinariesResult>("install_hydra_binaries", {
+    components,
+    channel: opts?.channel,
+    mirrorUrl: opts?.mirrorUrl,
+    proxyUrl: opts?.proxyUrl,
+  });
+}
+
+export function checkCompanionUpdate(
+  opts?: InstallNetworkOptions
+): Promise<UpdateCheckResult> {
+  return invoke<UpdateCheckResult>("check_companion_update", {
+    channel: opts?.channel,
+    mirrorUrl: opts?.mirrorUrl,
+    proxyUrl: opts?.proxyUrl,
+  });
+}
+
+export function applyCompanionUpdate(
+  opts?: InstallNetworkOptions
+): Promise<ApplyUpdateResult> {
+  return invoke<ApplyUpdateResult>("apply_companion_update", {
+    channel: opts?.channel,
+    mirrorUrl: opts?.mirrorUrl,
+    proxyUrl: opts?.proxyUrl,
+  });
+}
+
+export function installHubService(params: {
+  publicUrl: string;
+  addr?: string;
+  allowedUsers?: string;
+  dbPath?: string;
+}): Promise<ServiceInstallResult> {
+  return invoke<ServiceInstallResult>("install_hub_service", {
+    publicUrl: params.publicUrl,
+    addr: params.addr,
+    allowedUsers: params.allowedUsers,
+    dbPath: params.dbPath,
+  });
+}
+
+export function installAgentService(): Promise<ServiceInstallResult> {
+  return invoke<ServiceInstallResult>("install_agent_service");
 }
 
 export function updateAgentConfig(patch: AgentConfigPatch): Promise<AgentConfigSummary> {
