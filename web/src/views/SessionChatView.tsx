@@ -1,15 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActionCancelQueuedPrompt,
-  ActionDismissError,
   ActionInsertQueuedPrompt,
   ActionRenameSession,
-  EventSessionQueueUpdated,
   type HydraClient,
   type ContentMessage,
   type ForkSessionResponse,
-  type InteractionRequestedEvent,
-  type InteractionResolvedEvent,
   type MachineInfo,
   type ParsedFileLink,
   type PromptAttachment,
@@ -17,11 +13,7 @@ import {
   type RewindSessionResponse,
   type SendPromptResponse,
   type SessionConfigState,
-  type SessionLiveState,
-  type SessionLiveUpdateEvent,
-  type SessionQueueUpdatedEvent,
   type SessionSummary,
-  type SlashCommand,
   type VaultKeyManager,
 } from "@hydra/protocol";
 import { FileViewerModal } from "../components/FileViewerModal.js";
@@ -40,6 +32,7 @@ import {
   useSessionComposerDraft,
   type ExternalFileAttachmentRequest,
 } from "../components/chat/useSessionComposerDraft.js";
+import { useSessionLiveSync } from "../components/chat/useSessionLiveSync.js";
 import type { ConfigUpdatePatch } from "../components/ComposerControlStrip.js";
 import type { InteractionAnswerPayload } from "../components/InteractionCard.js";
 import {
@@ -51,59 +44,27 @@ import {
 import { useChatComposerKeyboard } from "../utils/composerKeyboard.js";
 import { toProtocolAttachments } from "../utils/imageAttachment.js";
 import { sessionCompositeKey } from "./sorting.js";
-import { computeStallState } from "../utils/stallDetection.js";
 import {
   ABORT_SAFETY_TIMEOUT_MS,
   IDLE_ABORT_STATE,
   beginAbortState,
   isAbortingSession,
   reconcileAbortState,
-  shouldSuppressLiveUpdateWhileAborting,
   type AbortState,
 } from "../utils/abortControl.js";
 import {
-  appendOptimisticUserMessage,
   countUserMessages,
   formatOptimisticUserMarkdown,
   maxMessageSeq,
-  reconcileOptimisticUserMessages,
-  type OptimisticUserMessage,
 } from "../utils/optimisticMessages.js";
 import {
-  applyDismissError,
-  applyInteractionRequestedEvent,
-  applyInteractionResolvedEvent,
-  applyLiveStateRPC,
-  applyLiveUpdateEvent,
   applyOptimisticAbort,
   applyOptimisticInteractionResolved,
-  createInitialLiveProjectionState,
-  isAbnormalOutcome,
-  isLiveStateRPCFresh,
-  isTerminalProjectionStatus,
-  reconcileSummaryStatus,
-  selectDisplayTail,
-  type LiveProjectionState,
 } from "../lib/conversationProjection.js";
 import { useTranslation } from "../i18n/index.js";
 import {
-  EMPTY_PROMPT_QUEUE_STATE,
-  applyQueueActionResponse,
-  applyQueueFromLiveState,
-  applyQueueUpdatedEvent,
-  applySendPromptQueueResponse,
-  beginLiveStateQueueSync,
-  beginMutationQueueSync,
-  commitLiveStateQueueSync,
-  commitMutationQueueSync,
-  createPromptQueueSyncCursor,
   executeSignedQueuedPromptAction,
   getComposerQueuePresentation,
-  matchesQueueEventSession,
-  recordQueueEventSync,
-  resetPromptQueueSync,
-  type PromptQueueState,
-  type PromptQueueSyncCursor,
 } from "../utils/promptQueue.js";
 
 export {
@@ -123,6 +84,11 @@ export {
   type OptimisticUserMessageBubbleProps,
   type LiveStreamTailProps,
 } from "../components/chat/SessionMessageList.js";
+
+export {
+  projectSummaryStatus,
+  computeAutoMarkReadSeq,
+} from "../components/chat/useSessionLiveSync.js";
 
 interface Props {
   client: HydraClient;
@@ -157,65 +123,6 @@ interface Props {
   composerPlaceholder?: string;
 }
 
-function initialConfigFromSummary(s: SessionSummary): SessionConfigState {
-  return {
-    permission_mode: s.permission_mode === "full-access" ? "full-access" : "default",
-    allow_full_access: false, // fail-closed until get_session_live_state confirms local policy
-    current_model: s.model,
-    available_models: [],
-    current_effort: s.effort,
-    available_efforts: [],
-    current_agent_mode: s.agent_mode,
-    available_agent_modes: [],
-    runtime_active: s.control_mode === "native",
-  };
-}
-
-export function projectSummaryStatus(effectiveStatus: string): SessionSummary["status"] {
-  if (
-    effectiveStatus === "running" ||
-    effectiveStatus === "waiting_input" ||
-    effectiveStatus === "error" ||
-    effectiveStatus === "idle"
-  ) {
-    return effectiveStatus;
-  }
-  if (effectiveStatus === "cancelling" || effectiveStatus === "background_running") {
-    return "running";
-  }
-  return "idle";
-}
-
-export function computeAutoMarkReadSeq(params: {
-  session: Pick<SessionSummary, "has_unread" | "status" | "last_content_seq" | "last_read_seq">;
-  summaryStatus: SessionSummary["status"];
-  messages: readonly ContentMessage[];
-}): number | null {
-  const { session, summaryStatus, messages } = params;
-  if (
-    !session.has_unread ||
-    session.status === "running" ||
-    session.status === "waiting_input" ||
-    summaryStatus === "running" ||
-    summaryStatus === "waiting_input"
-  ) {
-    return null;
-  }
-  let lastAssistant: ContentMessage | undefined;
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    if (!messages[i].pending && messages[i].role === "assistant") {
-      lastAssistant = messages[i];
-      break;
-    }
-  }
-  if (!lastAssistant) return null;
-  const targetSeq = Math.min(lastAssistant.seq, session.last_content_seq);
-  if (targetSeq <= 0 || targetSeq <= session.last_read_seq) {
-    return null;
-  }
-  return targetSeq;
-}
-
 export function SessionChatView({
   client,
   vault,
@@ -247,20 +154,6 @@ export function SessionChatView({
 }: Props) {
   const { t, locale } = useTranslation();
   const sessionKey = sessionCompositeKey(session);
-  const [messageState, setMessageState] = useState<{ key: string; list: ContentMessage[] }>({
-    key: sessionKey,
-    list: [],
-  });
-  const messages = messageState.key === sessionKey ? messageState.list : [];
-  const messagesRef = useRef<ContentMessage[]>(messages);
-  messagesRef.current = messages;
-  const [optimisticUserMsgs, setOptimisticUserMsgs] = useState<OptimisticUserMessage[]>([]);
-  const optimisticSeqRef = useRef(0);
-  const visibleOptimisticUserMsgs = useMemo(
-    () => reconcileOptimisticUserMessages(optimisticUserMsgs, sessionKey, messages),
-    [optimisticUserMsgs, sessionKey, messages]
-  );
-  const [loadingMessages, setLoadingMessages] = useState(true);
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
   const [configBusy, setConfigBusy] = useState(false);
@@ -285,61 +178,67 @@ export function SessionChatView({
   const [rewindBusy, setRewindBusy] = useState(false);
   const [rewindErr, setRewindErr] = useState("");
   const [forkBusySeq, setForkBusySeq] = useState<number | null>(null);
-  const [pendingRewind, setPendingRewind] = useState<{ beforeSeq: number; prompt: string } | null>(
-    null
-  );
   const [undoRestoreCheckpointId, setUndoRestoreCheckpointId] = useState<string | null>(null);
+  const [queueBusyIds, setQueueBusyIds] = useState<Set<string>>(() => new Set());
+  const queueBusyIdsRef = useRef<Set<string>>(new Set());
   const activeSessionKeyRef = useRef<string>(sessionKey);
   activeSessionKeyRef.current = sessionKey;
+  const unmountedRef = useRef(false);
+  const restorePendingRewindPromptRef = useRef<(prompt: string) => void>(() => {});
+  const handleRestorePendingRewindPrompt = useCallback((prompt: string) => {
+    restorePendingRewindPromptRef.current(prompt);
+  }, []);
 
-  // Live native interactive state (warm re-attach + real-time WSS events, revision-gated).
-  const [liveConfig, setLiveConfig] = useState<SessionConfigState>(() =>
-    initialConfigFromSummary(session)
-  );
-  const [projectionState, setProjectionState] = useState<{
-    key: string;
-    data: LiveProjectionState;
-  }>(() => ({
-    key: sessionKey,
-    data: createInitialLiveProjectionState(session.status),
-  }));
-  const projection =
-    projectionState.key === sessionKey
-      ? projectionState.data
-      : createInitialLiveProjectionState(session.status);
-  const projectionRef = useRef<LiveProjectionState>(projection);
-  projectionRef.current = projection;
-  const liveWsEpochRef = useRef<number>(0);
-  const sessionStatusRef = useRef<SessionSummary["status"]>(session.status);
-  sessionStatusRef.current = session.status;
-
-  const updateProjection = useCallback(
-    (updater: (prev: LiveProjectionState) => LiveProjectionState) => {
-      setProjectionState((curr) => {
-        const base =
-          curr.key === sessionKey
-            ? curr.data
-            : createInitialLiveProjectionState(sessionStatusRef.current);
-        const next = updater(base);
-        if (curr.key === sessionKey && next === base) {
-          return curr;
-        }
-        return { key: sessionKey, data: next };
-      });
-    },
-    [sessionKey]
-  );
-
-  const prevPropStatusRef = useRef<{ key: string; status: SessionSummary["status"] }>({
-    key: sessionKey,
-    status: session.status,
+  const {
+    messageState,
+    messages,
+    messagesRef,
+    visibleOptimisticUserMsgs,
+    loadingMessages,
+    loadMessages,
+    loadLiveState,
+    appendOptimisticUserMessageForSend,
+    clearOptimisticUserMessages,
+    liveConfig,
+    setLiveConfig,
+    projection,
+    updateProjection,
+    effectiveStatus,
+    summaryStatus,
+    isActiveTurn,
+    pendingInteractions,
+    liveActivity,
+    displayTail,
+    availableCommands,
+    pendingRewind,
+    setPendingRewind,
+    promptQueue,
+    beginQueueMutationSync,
+    commitSendPromptQueueMutation,
+    commitQueueActionMutation,
+    clearDismissedError,
+    markSignalNow,
+    showTerminalError,
+    effectiveErrorMsg,
+    effectiveErrorAt,
+    dismissBusy,
+    stallState,
+    handleDismissError,
+  } = useSessionLiveSync({
+    client,
+    session,
+    sessionKey,
+    syncGeneration,
+    abortStateRef,
+    activeSessionKeyRef,
+    unmountedRef,
+    onSessionChanged,
+    onDismissError,
+    onRestorePendingRewindPrompt: handleRestorePendingRewindPrompt,
+    onError: setErr,
+    t,
   });
-  const effectiveStatus: string = projection.hasLiveStatus ? projection.status : session.status;
-  const summaryStatus = projectSummaryStatus(effectiveStatus);
-  const prevEffectiveStatusRef = useRef<{ key: string; status: string }>({
-    key: sessionKey,
-    status: effectiveStatus,
-  });
+
   const effectiveTitle =
     titleOverride && titleOverride.key === sessionKey ? titleOverride.title : session.title;
   const effectiveSession = useMemo(
@@ -349,26 +248,6 @@ export function SessionChatView({
         : { ...session, status: summaryStatus, title: effectiveTitle },
     [effectiveTitle, session, summaryStatus]
   );
-  const pendingInteractions = projection.pendingInteractions;
-  const [promptQueue, setPromptQueue] = useState<PromptQueueState>(EMPTY_PROMPT_QUEUE_STATE);
-  const [queueBusyIds, setQueueBusyIds] = useState<Set<string>>(() => new Set());
-  const queueBusyIdsRef = useRef<Set<string>>(new Set());
-  const queueSyncRef = useRef<PromptQueueSyncCursor>(createPromptQueueSyncCursor());
-  const liveActivity = projection.activity;
-  const liveError = projection.lastError;
-  const [dismissedErrorKey, setDismissedErrorKey] = useState("");
-  const [dismissBusy, setDismissBusy] = useState(false);
-  const [lastSignalAtSec, setLastSignalAtSec] = useState<number>(() =>
-    session.status === "running"
-      ? session.last_activity_at || session.running_since || Math.floor(Date.now() / 1000)
-      : 0
-  );
-  const [nowSec, setNowSec] = useState<number>(() => Math.floor(Date.now() / 1000));
-  const displayTail = useMemo(
-    () => selectDisplayTail(messages, projection),
-    [messages, projection]
-  );
-  const [availableCommands, setAvailableCommands] = useState<SlashCommand[]>([]);
 
   // Local terminal tmux compatibility (user's own personal tmux panes only).
   const hasLocalTmux = session.control_mode === "local_tmux" && Boolean(session.pane_id);
@@ -466,12 +345,10 @@ export function SessionChatView({
     onError: setErr,
   });
 
-  const lastMarkedRef = useRef<string>("");
-  const markInFlightRef = useRef<string>("");
-  const reqSeqRef = useRef(0);
-  const liveReqSeqRef = useRef(0);
-  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const unmountedRef = useRef(false);
+  restorePendingRewindPromptRef.current = (savedPrompt: string) => {
+    setInput((prev) => (prev.trim() === "" ? savedPrompt : prev));
+  };
+
   const onSessionChangedRef = useRef(onSessionChanged);
   onSessionChangedRef.current = onSessionChanged;
   const onOpenFileLinkTabRef = useRef(onOpenFileLinkTab);
@@ -482,13 +359,6 @@ export function SessionChatView({
       onOpenFileLinkTabRef.current(link);
     } else {
       setFileModal(link);
-    }
-  }, []);
-
-  const clearRetryTimer = useCallback(() => {
-    if (retryTimerRef.current !== null) {
-      clearTimeout(retryTimerRef.current);
-      retryTimerRef.current = null;
     }
   }, []);
 
@@ -510,147 +380,13 @@ export function SessionChatView({
     unmountedRef.current = false;
     return () => {
       unmountedRef.current = true;
-      clearRetryTimer();
       clearAbortTimer();
     };
-  }, [clearAbortTimer, clearRetryTimer]);
+  }, [clearAbortTimer]);
 
-  const loadMessages = useCallback(
-    async (isRetry = false) => {
-      clearRetryTimer();
-      const reqId = ++reqSeqRef.current;
-      try {
-        const resp = await client.rpc<{ messages: ContentMessage[] }>(
-          session.machine_id,
-          "read_messages",
-          {
-            agent: session.agent_type,
-            session_id: session.session_id,
-            before_seq: 0,
-            limit: 80,
-          }
-        );
-        if (unmountedRef.current || reqId !== reqSeqRef.current) return;
-        if (resp.error) {
-          setErr(`${resp.error.code}: ${resp.error.message}`);
-          if (
-            !isRetry &&
-            resp.error.code !== "ERR_UNAUTHORIZED" &&
-            resp.error.code !== "ERR_PATH_FORBIDDEN"
-          ) {
-            retryTimerRef.current = setTimeout(() => {
-              retryTimerRef.current = null;
-              if (!unmountedRef.current && reqId === reqSeqRef.current) {
-                void loadMessages(true);
-              }
-            }, 1500);
-          }
-          return;
-        }
-        const nextList = resp.payload?.messages ?? [];
-        setErr("");
-        if (activeSessionKeyRef.current === sessionKey) {
-          messagesRef.current = nextList;
-        }
-        setMessageState({ key: sessionKey, list: nextList });
-        setOptimisticUserMsgs((prev) =>
-          reconcileOptimisticUserMessages(prev, sessionKey, nextList, reqId)
-        );
-      } catch (e) {
-        if (unmountedRef.current || reqId !== reqSeqRef.current) return;
-        setErr(e instanceof Error ? e.message : t("chat.view.errLoadMessages"));
-        if (!isRetry) {
-          retryTimerRef.current = setTimeout(() => {
-            retryTimerRef.current = null;
-            if (!unmountedRef.current && reqId === reqSeqRef.current) {
-              void loadMessages(true);
-            }
-          }, 1500);
-        }
-      } finally {
-        if (!unmountedRef.current && reqId === reqSeqRef.current) {
-          setLoadingMessages(false);
-        }
-      }
-    },
-    [clearRetryTimer, client, session.agent_type, session.machine_id, session.session_id, sessionKey, t]
-  );
-
-  const loadLiveState = useCallback(async () => {
-    const reqId = ++liveReqSeqRef.current;
-    const rpcEpoch = liveWsEpochRef.current;
-    const liveQueueSync = beginLiveStateQueueSync(queueSyncRef.current);
-    queueSyncRef.current = liveQueueSync.cursor;
-    try {
-      const resp = await client.rpc<SessionLiveState>(
-        session.machine_id,
-        "get_session_live_state",
-        {
-          agent: session.agent_type,
-          session_id: session.session_id,
-        }
-      );
-      if (unmountedRef.current || reqId !== liveReqSeqRef.current) return;
-      if (!resp.error && resp.payload) {
-        const payload = resp.payload;
-        const aborting = isAbortingSession(abortStateRef.current, sessionKey);
-        const payloadStatus: string = payload.status;
-        const isTerminalPayload = isTerminalProjectionStatus(payloadStatus);
-        setLiveConfig(payload.config);
-        const queueCommit = commitLiveStateQueueSync(queueSyncRef.current, liveQueueSync.token);
-        queueSyncRef.current = queueCommit.cursor;
-        if (queueCommit.applied) {
-          setPromptQueue(applyQueueFromLiveState(payload));
-        }
-        if (!aborting || isTerminalPayload) {
-          const isFresh = isLiveStateRPCFresh(
-            projectionRef.current,
-            payload,
-            rpcEpoch,
-            liveWsEpochRef.current
-          );
-          updateProjection((prev) =>
-            applyLiveStateRPC(prev, payload, rpcEpoch, liveWsEpochRef.current)
-          );
-          if (isFresh && payload.activity?.updated_at && payload.activity.updated_at > 0) {
-            setLastSignalAtSec((prev) => Math.max(prev, payload.activity!.updated_at));
-          }
-        }
-        if (Array.isArray(payload.available_commands)) {
-          setAvailableCommands(payload.available_commands);
-        }
-        if (payload.pending_rewind_before_seq && payload.pending_rewind_before_seq > 0) {
-          const savedPrompt = payload.pending_rewind_prompt ?? "";
-          setPendingRewind({
-            beforeSeq: payload.pending_rewind_before_seq,
-            prompt: savedPrompt,
-          });
-          if (savedPrompt) {
-            setInput((prev) => (prev.trim() === "" ? savedPrompt : prev));
-          }
-        } else {
-          setPendingRewind(null);
-        }
-      }
-    } catch {
-      // keep existing fallback config on transient fetch failure
-    }
-  }, [
-    client,
-    session.agent_type,
-    session.machine_id,
-    session.session_id,
-    sessionKey,
-    updateProjection,
-  ]);
-
-  // Reset per-session state when switching sessions.
+  // Reset per-session action & UI state when switching sessions.
   useEffect(() => {
-    clearRetryTimer();
     clearAbortState();
-    setMessageState({ key: sessionKey, list: [] });
-    setOptimisticUserMsgs([]);
-    setLoadingMessages(true);
     setErr("");
     setRewindTarget(null);
     setRewindBusy(false);
@@ -668,299 +404,11 @@ export function SessionChatView({
     setForkBusySeq(null);
     sendingRef.current = false;
     setSending(false);
-    setPendingRewind(null);
     setUndoRestoreCheckpointId(null);
     setShowTmux(false);
-    setLiveConfig(initialConfigFromSummary(session));
-    liveWsEpochRef.current += 1;
-    setProjectionState({
-      key: sessionKey,
-      data: createInitialLiveProjectionState(session.status),
-    });
-    prevPropStatusRef.current = { key: sessionKey, status: session.status };
-    prevEffectiveStatusRef.current = { key: sessionKey, status: session.status };
-    queueSyncRef.current = resetPromptQueueSync(queueSyncRef.current);
-    setPromptQueue(EMPTY_PROMPT_QUEUE_STATE);
     queueBusyIdsRef.current = new Set();
     setQueueBusyIds(new Set());
-    setDismissedErrorKey("");
-    setDismissBusy(false);
-    setLastSignalAtSec(
-      session.status === "running"
-        ? session.last_activity_at || session.running_since || Math.floor(Date.now() / 1000)
-        : 0
-    );
-    setNowSec(Math.floor(Date.now() / 1000));
-    setAvailableCommands([]);
-    lastMarkedRef.current = "";
-    markInFlightRef.current = "";
-    return () => {
-      clearRetryTimer();
-    };
-  }, [clearAbortState, clearRetryTimer, sessionKey]);
-
-  // Warm re-attach on open, reconnect (syncGeneration), or control_mode transition.
-  // Deliberately exclude pending_interaction_count so in-flight RPCs never race/overwrite newer WS events.
-  useEffect(() => {
-    void loadLiveState();
-  }, [loadLiveState, syncGeneration, session.control_mode]);
-
-  // Reconcile summary status when no monotonic live_revision stream governs this session.
-  useEffect(() => {
-    const prev = prevPropStatusRef.current;
-    if (prev.key !== sessionKey || prev.status !== session.status) {
-      prevPropStatusRef.current = { key: sessionKey, status: session.status };
-      updateProjection((curr) => reconcileSummaryStatus(curr, session.status));
-    }
-  }, [sessionKey, session.status, updateProjection]);
-
-  // Clear stale optimistic user bubbles when an active turn transitions to idle/error/background_running
-  // (e.g., commands like /compact that complete without persisting a user message on disk).
-  useEffect(() => {
-    const prev = prevEffectiveStatusRef.current;
-    const wasActive =
-      prev.key === sessionKey &&
-      (prev.status === "running" ||
-        prev.status === "waiting_input" ||
-        prev.status === "cancelling");
-    const isTerminal =
-      effectiveStatus === "idle" ||
-      effectiveStatus === "error" ||
-      effectiveStatus === "background_running";
-    if (wasActive && isTerminal) {
-      setOptimisticUserMsgs([]);
-    }
-    prevEffectiveStatusRef.current = { key: sessionKey, status: effectiveStatus };
-  }, [effectiveStatus, sessionKey]);
-
-  // Keep liveConfig synchronized with cross-device session.updated broadcasts and silence clock.
-  useEffect(() => {
-    setLiveConfig((prev) => ({
-      ...prev,
-      ...(session.permission_mode ? { permission_mode: session.permission_mode } : {}),
-      ...(session.model ? { current_model: session.model } : {}),
-      ...(session.effort ? { current_effort: session.effort } : {}),
-      ...(session.agent_mode ? { current_agent_mode: session.agent_mode } : {}),
-    }));
-    if (
-      effectiveStatus === "idle" ||
-      effectiveStatus === "error" ||
-      effectiveStatus === "background_running"
-    ) {
-      setLastSignalAtSec(0);
-    } else if (effectiveStatus === "running") {
-      setDismissedErrorKey("");
-      const candidate = session.last_activity_at || session.running_since || 0;
-      setLastSignalAtSec((prev) => {
-        if (candidate > 0) return Math.max(prev, candidate);
-        return prev > 0 ? prev : Math.floor(Date.now() / 1000);
-      });
-    }
-  }, [
-    session.permission_mode,
-    session.model,
-    session.effort,
-    session.agent_mode,
-    effectiveStatus,
-    session.last_activity_at,
-    session.running_since,
-  ]);
-
-  // Subscribe to real-time interaction & streaming events for this session.
-  useEffect(() => {
-    return client.subscribeEvent((frame) => {
-      if (frame.type !== "event") return;
-      if (frame.action === "session.interaction_requested") {
-        const ev = frame.payload as InteractionRequestedEvent | undefined;
-        const mid = ev?.machine_id || frame.machine_id;
-        if (
-          mid !== session.machine_id ||
-          ev?.agent_type !== session.agent_type ||
-          ev?.session_id !== session.session_id
-        ) {
-          return;
-        }
-        liveWsEpochRef.current += 1;
-        if (isAbortingSession(abortStateRef.current, sessionKey)) {
-          return;
-        }
-        updateProjection((prev) => applyInteractionRequestedEvent(prev, ev));
-      } else if (frame.action === "session.interaction_resolved") {
-        const ev = frame.payload as InteractionResolvedEvent | undefined;
-        const mid = ev?.machine_id || frame.machine_id;
-        if (
-          mid !== session.machine_id ||
-          ev?.agent_type !== session.agent_type ||
-          ev?.session_id !== session.session_id
-        ) {
-          return;
-        }
-        liveWsEpochRef.current += 1;
-        updateProjection((prev) => applyInteractionResolvedEvent(prev, ev));
-      } else if (frame.action === "session.live_update") {
-        const ev = frame.payload as SessionLiveUpdateEvent | undefined;
-        const mid = ev?.machine_id || frame.machine_id;
-        if (
-          mid !== session.machine_id ||
-          ev?.agent_type !== session.agent_type ||
-          ev?.session_id !== session.session_id
-        ) {
-          return;
-        }
-        liveWsEpochRef.current += 1;
-        const isTerminalOrCancelEv =
-          ev.status === "idle" ||
-          ev.status === "error" ||
-          ev.status === "background_running" ||
-          ev.status === "cancelling" ||
-          Boolean(ev.reset_stream) ||
-          Boolean(ev.outcome);
-        if (
-          !isTerminalOrCancelEv &&
-          (shouldSuppressLiveUpdateWhileAborting(abortStateRef.current, sessionKey, ev) ||
-            (isAbortingSession(abortStateRef.current, sessionKey) &&
-              Array.isArray(ev.live_segments) &&
-              ev.live_segments.length > 0))
-        ) {
-          if (Array.isArray(ev.available_commands)) {
-            setAvailableCommands(ev.available_commands);
-          }
-          return;
-        }
-        updateProjection((prev) => applyLiveUpdateEvent(prev, ev));
-        if (
-          ev.activity?.phase === "error" ||
-          (Boolean(ev.reset_stream) && isAbnormalOutcome(ev.outcome))
-        ) {
-          setDismissedErrorKey("");
-        }
-        if (
-          ev.status === "running" ||
-          ev.status === "waiting_input" ||
-          (ev.activity && ev.activity.phase !== "idle" && ev.activity.phase !== "error") ||
-          (Array.isArray(ev.live_segments) && ev.live_segments.length > 0) ||
-          (typeof ev.streaming_markdown === "string" && ev.streaming_markdown.length > 0)
-        ) {
-          setLastSignalAtSec(Math.floor(Date.now() / 1000));
-        }
-        if (Array.isArray(ev.available_commands)) {
-          setAvailableCommands(ev.available_commands);
-        }
-      } else if (frame.action === EventSessionQueueUpdated) {
-        const ev = frame.payload as Partial<SessionQueueUpdatedEvent> | undefined;
-        if (!matchesQueueEventSession(frame.machine_id, ev, session)) {
-          return;
-        }
-        queueSyncRef.current = recordQueueEventSync(queueSyncRef.current);
-        setPromptQueue(applyQueueUpdatedEvent(ev));
-      }
-    });
-  }, [
-    client,
-    session.agent_type,
-    session.machine_id,
-    session.session_id,
-    sessionKey,
-    updateProjection,
-  ]);
-
-  useEffect(() => {
-    void loadMessages();
-  }, [
-    loadMessages,
-    session.last_content_seq,
-    session.last_user_seq,
-    session.content_hash,
-    session.status,
-    effectiveStatus,
-    session.last_completed_at,
-    session.preview,
-    syncGeneration,
-  ]);
-
-  // Reset silence clock when new messages arrive for the active running session.
-  const prevMsgSigRef = useRef<string>("");
-  useEffect(() => {
-    const lastSeq = messages.length > 0 ? messages[messages.length - 1].seq : 0;
-    const sig = `${sessionKey}:${messages.length}:${lastSeq}:${session.content_hash ?? ""}`;
-    if (prevMsgSigRef.current && prevMsgSigRef.current.startsWith(`${sessionKey}:`) && prevMsgSigRef.current !== sig) {
-      if (effectiveStatus === "running") {
-        setLastSignalAtSec(Math.floor(Date.now() / 1000));
-      }
-    }
-    prevMsgSigRef.current = sig;
-  }, [messages, session.content_hash, effectiveStatus, sessionKey]);
-
-  // Lightweight 1s silence timer while running and not awaiting user input.
-  useEffect(() => {
-    if (effectiveStatus !== "running" || pendingInteractions.length > 0) {
-      return;
-    }
-    setNowSec(Math.floor(Date.now() / 1000));
-    const timer = setInterval(() => {
-      setNowSec(Math.floor(Date.now() / 1000));
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [effectiveStatus, pendingInteractions.length]);
-
-  useEffect(() => {
-    if (messageState.key !== sessionKey) return;
-    const targetSeq = computeAutoMarkReadSeq({
-      session,
-      summaryStatus,
-      messages: messageState.list,
-    });
-    if (targetSeq === null) return;
-
-    const markKey = `${sessionKey}:${targetSeq}:${session.content_hash ?? ""}`;
-    if (lastMarkedRef.current === markKey || markInFlightRef.current === markKey) {
-      return;
-    }
-
-    let cancelled = false;
-    markInFlightRef.current = markKey;
-
-    void (async () => {
-      try {
-        const markResp = await client.rpc(session.machine_id, "mark_read", {
-          agent: session.agent_type,
-          session_id: session.session_id,
-          seq: targetSeq,
-        });
-        if (cancelled) return;
-        if (!markResp.error) {
-          lastMarkedRef.current = markKey;
-          onSessionChangedRef.current();
-        }
-      } catch {
-        // retry cleanly on next render
-      } finally {
-        if (markInFlightRef.current === markKey) {
-          markInFlightRef.current = "";
-        }
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-      if (markInFlightRef.current === markKey) {
-        markInFlightRef.current = "";
-      }
-    };
-  }, [
-    client,
-    messageState,
-    session.agent_type,
-    session.content_hash,
-    session.has_unread,
-    session.last_content_seq,
-    session.last_read_seq,
-    session.machine_id,
-    session.session_id,
-    session.status,
-    sessionKey,
-    summaryStatus,
-  ]);
+  }, [clearAbortState, sessionKey]);
 
   useEffect(() => {
     if (!hasLocalTmux && showTmux) {
@@ -1317,8 +765,7 @@ export function SessionChatView({
       return;
     }
     const sentSessionKey = sessionKey;
-    const mutationSync = beginMutationQueueSync(queueSyncRef.current);
-    queueSyncRef.current = mutationSync.cursor;
+    const mutationToken = beginQueueMutationSync();
     const baseUserCount = countUserMessages(messagesRef.current);
     const baseLastSeq = maxMessageSeq(messagesRef.current);
     const optimisticMarkdown = formatOptimisticUserMarkdown(trimmed, sentImages.length, sentFiles);
@@ -1357,12 +804,7 @@ export function SessionChatView({
         clearSentDraft(textToSend, sentImageIds, sentFileIds);
 
         if (resp.payload?.queued === true) {
-          const queueCommit = commitMutationQueueSync(queueSyncRef.current, mutationSync.token);
-          queueSyncRef.current = queueCommit.cursor;
-          if (queueCommit.applied) {
-            const queuedPayload = resp.payload;
-            setPromptQueue((prev) => applySendPromptQueueResponse(prev, queuedPayload));
-          }
+          commitSendPromptQueueMutation(mutationToken, resp.payload);
           return;
         }
 
@@ -1370,12 +812,7 @@ export function SessionChatView({
           clearAbortState();
         }
         if (resp.payload && Array.isArray(resp.payload.queued_prompts)) {
-          const queueCommit = commitMutationQueueSync(queueSyncRef.current, mutationSync.token);
-          queueSyncRef.current = queueCommit.cursor;
-          if (queueCommit.applied) {
-            const immediatePayload = resp.payload;
-            setPromptQueue((prev) => applySendPromptQueueResponse(prev, immediatePayload));
-          }
+          commitSendPromptQueueMutation(mutationToken, resp.payload);
         }
         setPendingRewind(null);
         setUndoRestoreCheckpointId(null);
@@ -1385,32 +822,21 @@ export function SessionChatView({
           lastOutcome: null,
           unpersistedPartialSegments: [],
         }));
-        setDismissedErrorKey("");
-        setLastSignalAtSec(Math.floor(Date.now() / 1000));
+        clearDismissedError();
+        markSignalNow();
         markOwnSendScroll(false);
         if (resp.payload?.rebound_session_id && resp.payload.summary) {
-          setOptimisticUserMsgs([]);
+          clearOptimisticUserMessages();
           onSessionRebound?.(sentSessionKey, resp.payload.summary);
         } else {
           if (optimisticMarkdown) {
-            const optId = `opt-${++optimisticSeqRef.current}`;
-            const nowUnix = Math.floor(Date.now() / 1000);
-            const afterReqSeq = reqSeqRef.current;
-            setOptimisticUserMsgs((prev) =>
-              reconcileOptimisticUserMessages(
-                appendOptimisticUserMessage(prev, {
-                  id: optId,
-                  sessionKey: sentSessionKey,
-                  markdown: optimisticMarkdown,
-                  timestamp: nowUnix,
-                  baseUserCount,
-                  baseLastSeq,
-                  afterReqSeq,
-                }),
-                sentSessionKey,
-                messagesRef.current
-              )
-            );
+            appendOptimisticUserMessageForSend({
+              sessionKey: sentSessionKey,
+              markdown: optimisticMarkdown,
+              timestamp: Math.floor(Date.now() / 1000),
+              baseUserCount,
+              baseLastSeq,
+            });
           }
           onSessionChanged();
           void loadMessages();
@@ -1441,8 +867,7 @@ export function SessionChatView({
       return;
     }
     const startedSessionKey = sessionKey;
-    const mutationSync = beginMutationQueueSync(queueSyncRef.current);
-    queueSyncRef.current = mutationSync.cursor;
+    const mutationToken = beginQueueMutationSync();
     const nextBusy = new Set(queueBusyIdsRef.current);
     nextBusy.add(queueId);
     queueBusyIdsRef.current = nextBusy;
@@ -1464,11 +889,7 @@ export function SessionChatView({
       if (resp.error) {
         setErr(`${resp.error.code}: ${resp.error.message}`);
       } else if (resp.payload) {
-        const queueCommit = commitMutationQueueSync(queueSyncRef.current, mutationSync.token);
-        queueSyncRef.current = queueCommit.cursor;
-        if (queueCommit.applied) {
-          setPromptQueue(applyQueueActionResponse(resp.payload));
-        }
+        commitQueueActionMutation(mutationToken, resp.payload);
         if (action === ActionInsertQueuedPrompt) {
           if (isAbortingSession(abortStateRef.current, startedSessionKey)) {
             clearAbortState();
@@ -1479,7 +900,7 @@ export function SessionChatView({
             lastOutcome: null,
             unpersistedPartialSegments: [],
           }));
-          setDismissedErrorKey("");
+          clearDismissedError();
         }
       }
     } catch (e) {
@@ -1540,7 +961,7 @@ export function SessionChatView({
       const data = resp.payload;
       setRewindErr("");
       setRewindTarget(null);
-      setOptimisticUserMsgs([]);
+      clearOptimisticUserMessages();
       if (data?.workspace_restored && data.pre_restore_checkpoint_id) {
         setUndoRestoreCheckpointId(data.pre_restore_checkpoint_id);
       }
@@ -1726,7 +1147,7 @@ export function SessionChatView({
         setErr(`${resp.error.code}: ${resp.error.message}`);
       } else {
         updateProjection(applyOptimisticAbort);
-        setOptimisticUserMsgs([]);
+        clearOptimisticUserMessages();
       }
     } catch (e) {
       if (
@@ -1739,12 +1160,6 @@ export function SessionChatView({
       }
     }
   };
-
-  const isActiveTurn =
-    effectiveStatus === "running" ||
-    effectiveStatus === "waiting_input" ||
-    effectiveStatus === "cancelling" ||
-    pendingInteractions.length > 0;
 
   controlCommandCtxRef.current = {
     session,
@@ -1846,35 +1261,6 @@ export function SessionChatView({
     }
   }, [abortState, clearAbortTimer, isActiveTurn, session.last_user_seq, session.status, sessionKey]);
 
-  const hasAbnormalOutcome = isAbnormalOutcome(projection.lastOutcome);
-  const effectiveErrorMsg =
-    effectiveStatus === "error"
-      ? liveError?.message ||
-        projection.lastOutcome?.error ||
-        session.last_error ||
-        t("chat.alert.unexpectedDefault")
-      : liveError?.message || projection.lastOutcome?.error || "";
-  const effectiveErrorAt =
-    effectiveStatus === "error"
-      ? liveError?.at || projection.lastOutcome?.occurred_at || session.last_error_at
-      : liveError?.at || projection.lastOutcome?.occurred_at;
-  const errorInstanceKey = `${sessionKey}:${effectiveErrorAt ?? 0}:${projection.lastOutcome?.state ?? ""}:${projection.lastOutcome?.stop_reason ?? ""}:${effectiveErrorMsg}`;
-  const showTerminalError =
-    !isActiveTurn &&
-    (effectiveStatus === "error" || Boolean(liveError?.message) || hasAbnormalOutcome) &&
-    dismissedErrorKey !== errorInstanceKey;
-
-  const stallState = useMemo(
-    () =>
-      computeStallState({
-        status: summaryStatus,
-        hasPendingInteractions: pendingInteractions.length > 0,
-        lastSignalAtSec,
-        nowSec,
-      }),
-    [summaryStatus, pendingInteractions.length, lastSignalAtSec, nowSec]
-  );
-
   const handleRecoverContinue = useCallback(() => {
     const nextVal = input.trim() === "" ? "Continue" : input;
     if (nextVal !== input) {
@@ -1888,65 +1274,6 @@ export function SessionChatView({
       }
     });
   }, [input]);
-
-  const handleDismissError = useCallback(async () => {
-    if (dismissBusy) return;
-    const capturedKey = sessionKey;
-    const prevDismissed = dismissedErrorKey;
-    const prevProjection = projectionRef.current;
-
-    liveReqSeqRef.current += 1;
-    setDismissBusy(true);
-    setErr("");
-    setDismissedErrorKey(errorInstanceKey);
-    updateProjection(applyDismissError);
-
-    const restoreOnFailure = (msg: string) => {
-      if (unmountedRef.current || activeSessionKeyRef.current !== capturedKey) return;
-      setDismissedErrorKey(prevDismissed);
-      updateProjection(() => prevProjection);
-      setErr(msg);
-    };
-
-    try {
-      if (onDismissError) {
-        const errMsg = await onDismissError(session);
-        if (typeof errMsg === "string" && errMsg) {
-          restoreOnFailure(errMsg);
-          return;
-        }
-      } else {
-        const resp =
-          typeof client.dismissError === "function"
-            ? await client.dismissError(session.machine_id, session.agent_type, session.session_id)
-            : await client.rpc<{ ok: boolean }>(session.machine_id, ActionDismissError, {
-                agent: session.agent_type,
-                session_id: session.session_id,
-              });
-        if (resp.error) {
-          restoreOnFailure(`${resp.error.code}: ${resp.error.message}`);
-          return;
-        }
-        onSessionChangedRef.current();
-      }
-    } catch (e) {
-      restoreOnFailure(e instanceof Error ? e.message : t("chat.view.errDismissError"));
-    } finally {
-      if (!unmountedRef.current && activeSessionKeyRef.current === capturedKey) {
-        setDismissBusy(false);
-      }
-    }
-  }, [
-    client,
-    dismissBusy,
-    dismissedErrorKey,
-    errorInstanceKey,
-    onDismissError,
-    session,
-    sessionKey,
-    t,
-    updateProjection,
-  ]);
 
   return (
     <div className="flex flex-col h-full min-h-0 bg-canvas">
