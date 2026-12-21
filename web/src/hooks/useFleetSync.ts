@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  EventCoworkerDraftJobUpdated,
+  EventCoworkerRosterUpdated,
   EventSessionQueueUpdated,
+  EventWorkroomMemberStatus,
+  EventWorkroomMessage,
+  EventWorkroomUpdated,
   type HydraClient,
   type MachineInfo,
   type SessionQueueUpdatedEvent,
@@ -28,6 +33,16 @@ export interface QueueCountUpdate {
   agentType: string;
   sessionId: string;
   queuedPromptCount: number;
+}
+
+export function isCoworkerOrWorkroomEvent(action: string | undefined): boolean {
+  return (
+    action === EventWorkroomMessage ||
+    action === EventWorkroomMemberStatus ||
+    action === EventWorkroomUpdated ||
+    action === EventCoworkerRosterUpdated ||
+    action === EventCoworkerDraftJobUpdated
+  );
 }
 
 export function isFullSessionSummary(v: unknown): v is SessionSummary {
@@ -470,10 +485,11 @@ export function startFleetSyncSession(deps: FleetSyncSessionDeps): () => void {
         frame.action === "session.live_update" ||
         frame.action === "session.interaction_requested" ||
         frame.action === "session.interaction_resolved" ||
-        frame.action === "system.fleet_update"
+        frame.action === "system.fleet_update" ||
+        isCoworkerOrWorkroomEvent(frame.action)
       ) {
-        // Delivered directly to active view/modal subscribers via client.subscribeEvent;
-        // avoid redundant full refreshes on high-frequency progress frames.
+        // Delivered directly to active view/modal/coworker subscribers via client.subscribeEvent;
+        // avoid redundant full refreshes on high-frequency progress or coworker/workroom frames.
         return;
       } else if (frame.action === "session.turn_completed") {
         // session.updated already delivered the state transition; only fallback-refresh
