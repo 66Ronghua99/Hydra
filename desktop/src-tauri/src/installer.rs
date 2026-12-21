@@ -1,0 +1,1863 @@
+use std::collections::{BTreeMap, HashSet};
+use std::env;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use flate2::read::GzDecoder;
+use reqwest::blocking::Client;
+use reqwest::redirect::Policy;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tar::{Archive, EntryType};
+use url::Url;
+
+use crate::security::{
+    has_control_chars, is_blocked_ssrf_ip, is_sandboxed_service_env, redact_proxy_url,
+    sanitized_command, shell_single_quote, validate_mirror_url, validate_proxy_url,
+};
+
+pub const DEFAULT_GITHUB_REPO: &str = "66Ronghua99/Hydra";
+pub const MAX_METADATA_BYTES: u64 = 1024 * 1024; // 1 MiB
+pub const MAX_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB
+pub const MAX_REDIRECT_HOPS: usize = 5;
+
+pub const GITHUB_ALLOWED_REDIRECT_HOSTS: &[&str] = &[
+    "github.com",
+    "api.github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct InstallNetworkOptions {
+    pub channel: Option<String>,
+    pub mirror_url: Option<String>,
+    pub proxy_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstalledBinaryItem {
+    pub name: String,
+    pub path: String,
+    pub sha256: String,
+    pub version_output: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstallBinariesResult {
+    pub channel: String,
+    pub version_tag: String,
+    pub install_dir: String,
+    pub installed: Vec<InstalledBinaryItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateCheckResult {
+    pub current_version: String,
+    pub latest_version: String,
+    pub release_tag: String,
+    pub channel: String,
+    pub update_available: bool,
+    pub asset_name: String,
+    pub expected_sha256: String,
+    pub release_url: String,
+    pub strategy: String,
+    pub app_bundle_path: Option<String>,
+    pub app_bundle_writable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApplyUpdateResult {
+    pub strategy: String,
+    pub release_tag: String,
+    pub asset_name: String,
+    pub sha256: String,
+    pub target_path: String,
+    pub restarted: bool,
+    pub install_command: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct InstallerRuntimeConfig {
+    pub release_base_override: Option<String>,
+    pub latest_api_override: Option<String>,
+    pub allow_test_http_local: bool,
+    pub target_os: String,
+    pub target_arch: String,
+    pub current_version: String,
+    pub install_dir: PathBuf,
+    pub downloads_dir: PathBuf,
+    pub current_app_bundle: Option<(PathBuf, bool)>,
+}
+
+impl InstallerRuntimeConfig {
+    fn from_host() -> Result<Self, String> {
+        let home = env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| "Missing HOME environment variable".to_string())?;
+        let target_os = match env::consts::OS {
+            "macos" => "darwin".to_string(),
+            "linux" => "linux".to_string(),
+            other => {
+                return Err(format!(
+                    "Hydra Companion installer only supports macOS and Linux (got '{other}')"
+                ))
+            }
+        };
+        let target_arch = match env::consts::ARCH {
+            "aarch64" => "arm64".to_string(),
+            "x86_64" => "amd64".to_string(),
+            other => {
+                return Err(format!(
+                    "Unsupported CPU architecture '{other}' (expected arm64 or amd64)"
+                ))
+            }
+        };
+        let current_app_bundle = if target_os == "darwin" {
+            env::current_exe()
+                .ok()
+                .and_then(|exe| detect_macos_app_bundle(&exe))
+        } else {
+            None
+        };
+        Ok(Self {
+            release_base_override: None,
+            latest_api_override: None,
+            allow_test_http_local: false,
+            target_os,
+            target_arch,
+            current_version: env!("CARGO_PKG_VERSION").to_string(),
+            install_dir: home.join(".local/bin"),
+            downloads_dir: home.join("Downloads"),
+            current_app_bundle,
+        })
+    }
+}
+
+/// Detects whether `exe_path` is running inside a macOS `<Name>.app/Contents/MacOS/<bin>`
+/// bundle and whether its parent directory is writable (false when running from a read-only DMG).
+pub fn detect_macos_app_bundle(exe_path: &Path) -> Option<(PathBuf, bool)> {
+    let macos_dir = exe_path.parent()?;
+    if macos_dir.file_name()?.to_str()? != "MacOS" {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name()?.to_str()? != "Contents" {
+        return None;
+    }
+    let bundle_dir = contents_dir.parent()?;
+    let bundle_name = bundle_dir.file_name()?.to_str()?;
+    if !bundle_name.ends_with(".app") {
+        return None;
+    }
+    let writable = is_app_bundle_writable(bundle_dir);
+    Some((bundle_dir.to_path_buf(), writable))
+}
+
+fn is_app_bundle_writable(bundle_dir: &Path) -> bool {
+    let Some(parent) = bundle_dir.parent() else {
+        return false;
+    };
+    if parent.to_string_lossy().starts_with("/Volumes/") {
+        return false;
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let probe = parent.join(format!(
+        ".hydra-companion-write-probe.{}.{}",
+        std::process::id(),
+        stamp
+    ));
+    match OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn redact_err(msg: String, raw_proxy: Option<&str>) -> String {
+    let Some(proxy) = raw_proxy.map(str::trim).filter(|s| !s.is_empty()) else {
+        return msg;
+    };
+    let redacted = redact_proxy_url(proxy);
+    let mut out = msg.replace(proxy, &redacted);
+    if let Ok(parsed) = Url::parse(proxy) {
+        if let Some(pass) = parsed.password() {
+            if !pass.is_empty() {
+                out = out.replace(pass, "***");
+            }
+        }
+        if !parsed.username().is_empty() {
+            out = out.replace(parsed.username(), "***");
+        }
+    }
+    out
+}
+
+fn host_matches_allowlist(host: &str, allowed_mirror_host: Option<&str>) -> bool {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if GITHUB_ALLOWED_REDIRECT_HOSTS.contains(&lower.as_str()) {
+        return true;
+    }
+    if let Some(m) = allowed_mirror_host {
+        if lower == m.trim_end_matches('.').to_ascii_lowercase() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validates a redirect hop against downgrade (`https -> http`), host allowlist, and SSRF IP rules.
+pub fn validate_redirect_target(
+    previous_scheme: &str,
+    next_url: &Url,
+    allowed_mirror_host: Option<&str>,
+    allow_test_http_local: bool,
+) -> Result<(), String> {
+    let next_scheme = next_url.scheme();
+    if !allow_test_http_local {
+        if next_scheme != "https" {
+            return Err(format!(
+                "Blocked redirect to non-HTTPS scheme '{next_scheme}'"
+            ));
+        }
+    } else if previous_scheme == "https" && next_scheme != "https" {
+        return Err(format!(
+            "Blocked HTTPS downgrade redirect to '{next_scheme}'"
+        ));
+    }
+
+    if !next_url.username().is_empty() || next_url.password().is_some() {
+        return Err("Blocked redirect URL containing embedded credentials".to_string());
+    }
+    let host_raw = next_url
+        .host_str()
+        .ok_or_else(|| "Blocked redirect URL without host".to_string())?;
+    let host = host_raw
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+
+    if !allow_test_http_local {
+        if !host_matches_allowlist(&host, allowed_mirror_host) {
+            return Err(format!(
+                "Blocked redirect to non-allowlisted host '{host}'"
+            ));
+        }
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            if is_blocked_ssrf_ip(ip) {
+                return Err(format!("Blocked redirect to non-public IP '{ip}'"));
+            }
+        } else {
+            let port = next_url.port_or_known_default().unwrap_or(443);
+            let addrs: Vec<_> = (host.as_str(), port)
+                .to_socket_addrs()
+                .map_err(|e| format!("Failed to resolve redirect host '{host}': {e}"))?
+                .collect();
+            if addrs.is_empty() {
+                return Err(format!("Redirect host '{host}' resolved to no addresses"));
+            }
+            for addr in addrs {
+                if is_blocked_ssrf_ip(addr.ip()) {
+                    return Err(format!(
+                        "Blocked redirect host '{host}' resolving to non-public IP '{}'",
+                        addr.ip()
+                    ));
+                }
+            }
+        }
+    } else if let Some(m) = allowed_mirror_host {
+        if !host_matches_allowlist(&host, Some(m)) {
+            return Err(format!(
+                "Blocked redirect to non-allowlisted host '{host}'"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn resolve_pinned_mirror_addrs(
+    mirror_url: &Url,
+    allow_test_http_local: bool,
+) -> Result<Option<(String, Vec<SocketAddr>)>, String> {
+    if allow_test_http_local {
+        return Ok(None);
+    }
+    let host_raw = mirror_url
+        .host_str()
+        .ok_or_else(|| "mirror_url missing host".to_string())?;
+    let host = host_raw
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.parse::<IpAddr>().is_ok() {
+        return Ok(None);
+    }
+    let port = mirror_url.port_or_known_default().unwrap_or(443);
+    let addrs: Vec<SocketAddr> = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| format!("Failed to resolve mirror_url host '{host}': {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("mirror_url host '{host}' resolved to no addresses"));
+    }
+    for addr in &addrs {
+        if is_blocked_ssrf_ip(addr.ip()) {
+            return Err(format!(
+                "mirror_url host '{host}' resolved to blocked non-public IP '{}'",
+                addr.ip()
+            ));
+        }
+    }
+    Ok(Some((host, addrs)))
+}
+
+fn build_secure_http_client(
+    mirror_host: Option<String>,
+    pinned_mirror_addrs: Option<(String, Vec<SocketAddr>)>,
+    proxy_url: Option<&str>,
+    allow_test_http_local: bool,
+) -> Result<Client, String> {
+    let policy_mirror = mirror_host.clone();
+    let policy = Policy::custom(move |attempt| {
+        if attempt.previous().len() >= MAX_REDIRECT_HOPS {
+            return attempt.error("Too many HTTP redirects");
+        }
+        let prev_scheme = attempt
+            .previous()
+            .last()
+            .map(Url::scheme)
+            .unwrap_or("https");
+        match validate_redirect_target(
+            prev_scheme,
+            attempt.url(),
+            policy_mirror.as_deref(),
+            allow_test_http_local,
+        ) {
+            Ok(()) => attempt.follow(),
+            Err(reason) => attempt.error(reason),
+        }
+    });
+
+    let mut builder = Client::builder()
+        .https_only(!allow_test_http_local)
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(180))
+        .redirect(policy)
+        .user_agent(format!("hydra-companion/{}", env!("CARGO_PKG_VERSION")));
+
+    // Pin pre-validated public IPs for custom mirror hosts to prevent DNS-rebinding TOCTOU.
+    if let Some((host, addrs)) = pinned_mirror_addrs {
+        builder = builder.resolve_to_addrs(&host, &addrs);
+    }
+
+    if let Some(raw_proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let valid_proxy = validate_proxy_url(raw_proxy)?;
+        let req_proxy = reqwest::Proxy::all(&valid_proxy)
+            .map_err(|e| redact_err(format!("Configure proxy: {e}"), Some(&valid_proxy)))?;
+        builder = builder.proxy(req_proxy);
+    }
+
+    builder
+        .build()
+        .map_err(|e| redact_err(format!("Build HTTP client: {e}"), proxy_url))
+}
+
+fn apply_mirror_url(target_url: &str, mirror_base: Option<&Url>) -> String {
+    match mirror_base {
+        Some(m) if target_url.starts_with("https://github.com/") => {
+            format!("{}/{}", m.as_str().trim_end_matches('/'), target_url)
+        }
+        _ => target_url.to_string(),
+    }
+}
+
+fn fetch_bounded_text(
+    client: &Client,
+    url: &str,
+    max_bytes: u64,
+    proxy_url: Option<&str>,
+) -> Result<String, String> {
+    let mut resp = client
+        .get(url)
+        .send()
+        .map_err(|e| redact_err(format!("HTTP GET '{url}' failed: {e}"), proxy_url))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {} fetching '{url}'", resp.status()));
+    }
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes {
+            return Err(format!(
+                "Response from '{url}' exceeds maximum allowed size ({len} > {max_bytes} bytes)"
+            ));
+        }
+    }
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = resp
+            .read(&mut chunk)
+            .map_err(|e| redact_err(format!("Read response from '{url}': {e}"), proxy_url))?;
+        if n == 0 {
+            break;
+        }
+        if (buf.len() as u64).saturating_add(n as u64) > max_bytes {
+            return Err(format!(
+                "Response from '{url}' exceeded {max_bytes} byte safety limit"
+            ));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    String::from_utf8(buf).map_err(|e| format!("Invalid UTF-8 in '{url}': {e}"))
+}
+
+fn download_bounded_to_file_and_sha256(
+    client: &Client,
+    url: &str,
+    dest_path: &Path,
+    max_bytes: u64,
+    proxy_url: Option<&str>,
+) -> Result<String, String> {
+    let mut resp = client
+        .get(url)
+        .send()
+        .map_err(|e| redact_err(format!("HTTP GET '{url}' failed: {e}"), proxy_url))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {} downloading '{url}'", resp.status()));
+    }
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes {
+            return Err(format!(
+                "Download '{url}' exceeds maximum allowed size ({len} > {max_bytes} bytes)"
+            ));
+        }
+    }
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest_path)
+        .map_err(|e| format!("Create staging download '{}': {e}", dest_path.display()))?;
+
+    let mut hasher = Sha256::new();
+    let mut total: u64 = 0;
+    let mut buf = [0u8; 16384];
+    loop {
+        let n = resp
+            .read(&mut buf)
+            .map_err(|e| redact_err(format!("Read download '{url}': {e}"), proxy_url))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            let _ = fs::remove_file(dest_path);
+            return Err(format!(
+                "Download '{url}' exceeded {max_bytes} byte safety limit"
+            ));
+        }
+        hasher.update(&buf[..n]);
+        if let Err(e) = file.write_all(&buf[..n]) {
+            let _ = fs::remove_file(dest_path);
+            return Err(format!("Write download '{}': {e}", dest_path.display()));
+        }
+    }
+    file.sync_all()
+        .map_err(|e| format!("Flush download '{}': {e}", dest_path.display()))?;
+    Ok(hex_encode(&hasher.finalize()))
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Strictly parses a SHA-256 `checksums.txt` / `hydra-companion-checksums.txt`.
+/// Every accepted hash must be exactly 64 lowercase hex characters; filenames must be flat safe basenames.
+pub fn parse_checksums_file(raw: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(hash) = parts.next() else { continue };
+        let Some(name_raw) = parts.next() else {
+            continue;
+        };
+        if parts.next().is_some() {
+            continue;
+        }
+        if hash.len() != 64 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            continue;
+        }
+        let name = name_raw.trim_start_matches('*').trim_start_matches("./");
+        if name.is_empty()
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains("..")
+            || has_control_chars(name)
+        {
+            continue;
+        }
+        map.insert(name.to_string(), hash.to_string());
+    }
+    map
+}
+
+fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    let cleaned = raw.trim().trim_start_matches('v');
+    let main = cleaned.split(['-', '+']).next()?;
+    let mut parts = main.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+pub fn is_newer_version(current: &str, latest: &str) -> bool {
+    match (parse_semver(current), parse_semver(latest)) {
+        (Some(cur), Some(lat)) => lat > cur,
+        _ => {
+            let c = current.trim().trim_start_matches('v');
+            let l = latest.trim().trim_start_matches('v');
+            !l.is_empty() && l != c
+        }
+    }
+}
+
+fn normalize_channel(raw: Option<&str>) -> Result<String, String> {
+    let ch = raw.unwrap_or("auto").trim().to_ascii_lowercase();
+    if ch.is_empty() {
+        return Ok("auto".to_string());
+    }
+    if !matches!(ch.as_str(), "auto" | "release" | "dev") {
+        return Err(format!(
+            "Invalid channel '{ch}' (expected auto, release, or dev)"
+        ));
+    }
+    Ok(ch)
+}
+
+#[derive(Deserialize)]
+struct GitHubReleaseMeta {
+    tag_name: String,
+    #[serde(default)]
+    html_url: String,
+}
+
+fn resolve_release_endpoint(
+    client: &Client,
+    channel: &str,
+    mirror_base: Option<&Url>,
+    proxy_url: Option<&str>,
+    rt: &InstallerRuntimeConfig,
+) -> Result<(String, String, String, String), String> {
+    // Returns (resolved_channel, tag_name, download_base_url, release_html_url)
+    if let Some(override_base) = &rt.release_base_override {
+        let base = override_base.trim_end_matches('/').to_string();
+        let tag = if channel == "dev" {
+            "dev-latest".to_string()
+        } else if let Some(api_url) = &rt.latest_api_override {
+            let body = fetch_bounded_text(client, api_url, MAX_METADATA_BYTES, proxy_url)?;
+            let meta: GitHubReleaseMeta =
+                serde_json::from_str(&body).map_err(|e| format!("Parse release JSON: {e}"))?;
+            meta.tag_name.trim().to_string()
+        } else {
+            "v0.2.0".to_string()
+        };
+        return Ok((
+            if channel == "dev" {
+                "dev".to_string()
+            } else {
+                "release".to_string()
+            },
+            tag,
+            base.clone(),
+            base,
+        ));
+    }
+
+    if channel == "dev" {
+        let base = format!("https://github.com/{DEFAULT_GITHUB_REPO}/releases/download/dev-latest");
+        let html = format!("https://github.com/{DEFAULT_GITHUB_REPO}/releases/tag/dev-latest");
+        return Ok(("dev".to_string(), "dev-latest".to_string(), base, html));
+    }
+
+    let api_url = format!("https://api.github.com/repos/{DEFAULT_GITHUB_REPO}/releases/latest");
+    match fetch_bounded_text(client, &api_url, MAX_METADATA_BYTES, proxy_url) {
+        Ok(body) => {
+            let meta: GitHubReleaseMeta =
+                serde_json::from_str(&body).map_err(|e| format!("Parse GitHub release JSON: {e}"))?;
+            let tag = meta.tag_name.trim().to_string();
+            if tag.is_empty() || has_control_chars(&tag) || tag.contains('/') || tag.contains("..") {
+                return Err(format!("Invalid release tag '{tag}' from GitHub API"));
+            }
+            let base = format!("https://github.com/{DEFAULT_GITHUB_REPO}/releases/download/{tag}");
+            let html = if meta
+                .html_url
+                .trim()
+                .starts_with(&format!("https://github.com/{DEFAULT_GITHUB_REPO}/"))
+            {
+                meta.html_url.trim().to_string()
+            } else {
+                format!("https://github.com/{DEFAULT_GITHUB_REPO}/releases/tag/{tag}")
+            };
+            Ok(("release".to_string(), tag, base, html))
+        }
+        Err(err) if channel == "auto" => {
+            let _ = mirror_base;
+            let _ = err;
+            let base =
+                format!("https://github.com/{DEFAULT_GITHUB_REPO}/releases/download/dev-latest");
+            let html = format!("https://github.com/{DEFAULT_GITHUB_REPO}/releases/tag/dev-latest");
+            Ok(("dev".to_string(), "dev-latest".to_string(), base, html))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn create_private_staging_dir(prefix: &str) -> Result<PathBuf, String> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = env::temp_dir().join(format!("{prefix}-{}-{stamp}", std::process::id()));
+    fs::create_dir_all(&dir).map_err(|e| format!("Create staging dir '{}': {e}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("Chmod staging dir '{}': {e}", dir.display()))?;
+    }
+    Ok(dir)
+}
+
+/// Strictly validates a Hydra release tarball (`hydra-{agent,hub}-{os}-{arch}.tar.gz`) and
+/// extracts ONLY the allowlisted top-level regular binaries into `extract_dir`.
+/// Refuses symlinks, hardlinks, device nodes, absolute paths, `..`, leading `-`, and nested directories.
+pub fn extract_verified_hydra_tarball(
+    tarball_path: &Path,
+    extract_dir: &Path,
+    allowed_binaries: &[&str],
+) -> Result<Vec<(String, PathBuf)>, String> {
+    let file = File::open(tarball_path)
+        .map_err(|e| format!("Open tarball '{}': {e}", tarball_path.display()))?;
+    let gz = GzDecoder::new(file);
+    let mut archive = Archive::new(gz);
+
+    let mut extracted: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen = HashSet::new();
+
+    for entry_res in archive
+        .entries()
+        .map_err(|e| format!("Read tar entries: {e}"))?
+    {
+        let mut entry = entry_res.map_err(|e| format!("Inspect tar entry: {e}"))?;
+        let entry_type = entry.header().entry_type();
+        let raw_path = entry
+            .path()
+            .map_err(|e| format!("Read tar entry path: {e}"))?
+            .into_owned();
+        let raw_str = raw_path.to_string_lossy();
+
+        if has_control_chars(&raw_str) || raw_str.starts_with('/') || raw_str.starts_with('-') {
+            return Err(format!("Refusing unsafe tar entry path '{raw_str}'"));
+        }
+        for comp in raw_path.components() {
+            if matches!(comp, Component::RootDir | Component::Prefix(_) | Component::ParentDir) {
+                return Err(format!(
+                    "Refusing path traversal tar entry '{raw_str}'"
+                ));
+            }
+        }
+
+        if matches!(
+            entry_type,
+            EntryType::Symlink
+                | EntryType::Link
+                | EntryType::Block
+                | EntryType::Char
+                | EntryType::Fifo
+        ) {
+            return Err(format!(
+                "Refusing forbidden non-regular tar entry '{raw_str}' ({entry_type:?})"
+            ));
+        }
+
+        let trimmed = raw_str.trim_start_matches("./");
+        if entry_type == EntryType::Directory {
+            if trimmed.is_empty() || trimmed == "." {
+                continue;
+            }
+            return Err(format!(
+                "Refusing unexpected nested directory '{raw_str}' in Hydra archive"
+            ));
+        }
+
+        if entry_type != EntryType::Regular {
+            return Err(format!(
+                "Refusing unsupported tar entry type for '{raw_str}'"
+            ));
+        }
+
+        if trimmed.contains('/') || trimmed.contains('\\') || trimmed.starts_with('-') {
+            return Err(format!(
+                "Refusing non-top-level or unsafe binary path '{raw_str}' in Hydra archive"
+            ));
+        }
+        if !allowed_binaries.contains(&trimmed) {
+            return Err(format!(
+                "Refusing unexpected file '{trimmed}' in Hydra archive"
+            ));
+        }
+        if !seen.insert(trimmed.to_string()) {
+            return Err(format!("Duplicate binary '{trimmed}' in Hydra archive"));
+        }
+
+        let dest = extract_dir.join(trimmed);
+        let mut out_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)
+            .map_err(|e| format!("Create extracted binary '{}': {e}", dest.display()))?;
+        std::io::copy(&mut entry, &mut out_file)
+            .map_err(|e| format!("Extract binary '{trimmed}': {e}"))?;
+        out_file
+            .sync_all()
+            .map_err(|e| format!("Flush extracted binary '{trimmed}': {e}"))?;
+        drop(out_file);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dest, fs::Permissions::from_mode(0o755))
+                .map_err(|e| format!("Chmod extracted binary '{trimmed}': {e}"))?;
+        }
+
+        extracted.push((trimmed.to_string(), dest));
+    }
+
+    for &req_bin in allowed_binaries {
+        if !seen.contains(req_bin) {
+            return Err(format!(
+                "Hydra archive is missing required binary '{req_bin}'"
+            ));
+        }
+    }
+
+    Ok(extracted)
+}
+
+fn smoke_test_binary(bin_path: &Path, name: &str) -> Result<String, String> {
+    let out = sanitized_command(bin_path)
+        .arg("version")
+        .output()
+        .map_err(|e| format!("Smoke test '{name} version' failed to execute: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!(
+            "Smoke test '{name} version' failed ({}): {stderr}",
+            out.status
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Ok(stdout)
+}
+
+fn atomic_install_file(src: &Path, dest_dir: &Path, name: &str, mode: u32) -> Result<PathBuf, String> {
+    if let Ok(meta) = fs::symlink_metadata(dest_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "Refusing invalid or symlink install directory '{}'",
+                dest_dir.display()
+            ));
+        }
+    } else {
+        fs::create_dir_all(dest_dir)
+            .map_err(|e| format!("Create install directory '{}': {e}", dest_dir.display()))?;
+    }
+
+    let final_path = dest_dir.join(name);
+    if let Ok(meta) = fs::symlink_metadata(&final_path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to overwrite symlink destination '{}'",
+                final_path.display()
+            ));
+        }
+    }
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = dest_dir.join(format!(".{name}.tmp.{}.{stamp}", std::process::id()));
+
+    let mut reader = File::open(src)
+        .map_err(|e| format!("Open staged file '{}': {e}", src.display()))?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode);
+    }
+    let mut writer = opts
+        .open(&tmp_path)
+        .map_err(|e| format!("Create temp target '{}': {e}", tmp_path.display()))?;
+    if let Err(e) = std::io::copy(&mut reader, &mut writer).and_then(|_| writer.sync_all()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Copy to '{}': {e}", tmp_path.display()));
+    }
+    drop(writer);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode));
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(&final_path) {
+        if meta.file_type().is_symlink() {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Refusing to overwrite symlink destination '{}'",
+                final_path.display()
+            ));
+        }
+    }
+
+    fs::rename(&tmp_path, &final_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("Atomically install '{}': {e}", final_path.display())
+    })?;
+    Ok(final_path)
+}
+
+pub(crate) fn install_hydra_binaries_with_runtime(
+    components: Vec<String>,
+    opts: InstallNetworkOptions,
+    rt: &InstallerRuntimeConfig,
+) -> Result<InstallBinariesResult, String> {
+    if components.is_empty() {
+        return Err("Select at least one component to install (agent or hub)".to_string());
+    }
+    let mut clean_components: Vec<String> = Vec::new();
+    for c in components {
+        let norm = c.trim().to_ascii_lowercase();
+        if norm != "agent" && norm != "hub" {
+            return Err(format!(
+                "Unsupported component '{norm}' (expected agent or hub)"
+            ));
+        }
+        if !clean_components.contains(&norm) {
+            clean_components.push(norm);
+        }
+    }
+
+    let channel = normalize_channel(opts.channel.as_deref())?;
+    let mirror_url = match opts.mirror_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(m) => Some(validate_mirror_url(m, !rt.allow_test_http_local, rt.allow_test_http_local)?),
+        None => None,
+    };
+    let mirror_host = mirror_url
+        .as_ref()
+        .and_then(|u| u.host_str().map(str::to_string));
+    let pinned_mirror = match &mirror_url {
+        Some(u) => resolve_pinned_mirror_addrs(u, rt.allow_test_http_local)?,
+        None => None,
+    };
+
+    let client = build_secure_http_client(
+        mirror_host,
+        pinned_mirror,
+        opts.proxy_url.as_deref(),
+        rt.allow_test_http_local,
+    )?;
+
+    let (resolved_channel, version_tag, download_base, _) = resolve_release_endpoint(
+        &client,
+        &channel,
+        mirror_url.as_ref(),
+        opts.proxy_url.as_deref(),
+        rt,
+    )?;
+
+    let checksums_url = apply_mirror_url(&format!("{download_base}/checksums.txt"), mirror_url.as_ref());
+    let checksums_raw = fetch_bounded_text(
+        &client,
+        &checksums_url,
+        MAX_METADATA_BYTES,
+        opts.proxy_url.as_deref(),
+    )?;
+    let checksums = parse_checksums_file(&checksums_raw);
+
+    let staging_dir = create_private_staging_dir("hydra-bin-install")?;
+    let install_result = (|| -> Result<Vec<InstalledBinaryItem>, String> {
+        let mut installed_items = Vec::new();
+
+        for comp in &clean_components {
+            let (archive_name, allowlist): (String, &[&str]) = if comp == "agent" {
+                (
+                    format!("hydra-agent-{}-{}.tar.gz", rt.target_os, rt.target_arch),
+                    &["agent-server", "hydra"],
+                )
+            } else {
+                (
+                    format!("hydra-hub-{}-{}.tar.gz", rt.target_os, rt.target_arch),
+                    &["hub"],
+                )
+            };
+
+            let expected_sha = checksums.get(&archive_name).ok_or_else(|| {
+                format!("Release checksums.txt does not contain SHA-256 for '{archive_name}'")
+            })?;
+
+            let tarball_path = staging_dir.join(&archive_name);
+            let archive_url = apply_mirror_url(
+                &format!("{download_base}/{archive_name}"),
+                mirror_url.as_ref(),
+            );
+            let actual_sha = download_bounded_to_file_and_sha256(
+                &client,
+                &archive_url,
+                &tarball_path,
+                MAX_ARCHIVE_BYTES,
+                opts.proxy_url.as_deref(),
+            )?;
+
+            if actual_sha != *expected_sha {
+                return Err(format!(
+                    "SHA-256 checksum mismatch for '{archive_name}': expected {expected_sha}, got {actual_sha}"
+                ));
+            }
+
+            let extract_dir = staging_dir.join(format!("extract-{comp}"));
+            fs::create_dir_all(&extract_dir)
+                .map_err(|e| format!("Create extract dir '{}': {e}", extract_dir.display()))?;
+            let extracted = extract_verified_hydra_tarball(&tarball_path, &extract_dir, allowlist)?;
+
+            for (bin_name, staged_bin) in extracted {
+                let ver_out = smoke_test_binary(&staged_bin, &bin_name)?;
+                let installed_path =
+                    atomic_install_file(&staged_bin, &rt.install_dir, &bin_name, 0o755)?;
+                installed_items.push(InstalledBinaryItem {
+                    name: bin_name,
+                    path: installed_path.to_string_lossy().into_owned(),
+                    sha256: actual_sha.clone(),
+                    version_output: ver_out,
+                });
+            }
+        }
+
+        Ok(installed_items)
+    })();
+
+    let _ = fs::remove_dir_all(&staging_dir);
+    let installed = install_result?;
+
+    Ok(InstallBinariesResult {
+        channel: resolved_channel,
+        version_tag,
+        install_dir: rt.install_dir.to_string_lossy().into_owned(),
+        installed,
+    })
+}
+
+fn companion_strategy_and_asset(rt: &InstallerRuntimeConfig) -> Result<(&'static str, &'static str), String> {
+    match (rt.target_os.as_str(), rt.target_arch.as_str()) {
+        ("darwin", "arm64") => {
+            if let Some((_, true)) = &rt.current_app_bundle {
+                Ok((
+                    "macos_self_replace",
+                    "hydra-companion-darwin-arm64.app.tar.gz",
+                ))
+            } else {
+                Ok(("macos_dmg_download", "hydra-companion-darwin-arm64.dmg"))
+            }
+        }
+        ("linux", "amd64") => Ok(("linux_deb_download", "hydra-companion-linux-amd64.deb")),
+        (os, arch) => Err(format!(
+            "Companion packaged updates are not available for {os}-{arch}"
+        )),
+    }
+}
+
+pub(crate) fn check_companion_update_with_runtime(
+    opts: InstallNetworkOptions,
+    rt: &InstallerRuntimeConfig,
+) -> Result<UpdateCheckResult, String> {
+    let channel = normalize_channel(opts.channel.as_deref())?;
+    let mirror_url = match opts.mirror_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(m) => Some(validate_mirror_url(m, !rt.allow_test_http_local, rt.allow_test_http_local)?),
+        None => None,
+    };
+    let mirror_host = mirror_url
+        .as_ref()
+        .and_then(|u| u.host_str().map(str::to_string));
+    let pinned_mirror = match &mirror_url {
+        Some(u) => resolve_pinned_mirror_addrs(u, rt.allow_test_http_local)?,
+        None => None,
+    };
+
+    let client = build_secure_http_client(
+        mirror_host,
+        pinned_mirror,
+        opts.proxy_url.as_deref(),
+        rt.allow_test_http_local,
+    )?;
+
+    let (resolved_channel, release_tag, download_base, release_url) = resolve_release_endpoint(
+        &client,
+        &channel,
+        mirror_url.as_ref(),
+        opts.proxy_url.as_deref(),
+        rt,
+    )?;
+
+    let (strategy, asset_name) = companion_strategy_and_asset(rt)?;
+    let checksums_url = apply_mirror_url(
+        &format!("{download_base}/hydra-companion-checksums.txt"),
+        mirror_url.as_ref(),
+    );
+    let checksums_raw = fetch_bounded_text(
+        &client,
+        &checksums_url,
+        MAX_METADATA_BYTES,
+        opts.proxy_url.as_deref(),
+    )?;
+    let checksums = parse_checksums_file(&checksums_raw);
+    let expected_sha = checksums.get(asset_name).cloned().ok_or_else(|| {
+        format!("hydra-companion-checksums.txt is missing SHA-256 entry for '{asset_name}'")
+    })?;
+
+    let latest_version = release_tag.trim_start_matches('v').to_string();
+    let update_available = if resolved_channel == "dev" {
+        true
+    } else {
+        is_newer_version(&rt.current_version, &latest_version)
+    };
+
+    Ok(UpdateCheckResult {
+        current_version: rt.current_version.clone(),
+        latest_version,
+        release_tag,
+        channel: resolved_channel,
+        update_available,
+        asset_name: asset_name.to_string(),
+        expected_sha256: expected_sha,
+        release_url,
+        strategy: strategy.to_string(),
+        app_bundle_path: rt
+            .current_app_bundle
+            .as_ref()
+            .map(|(p, _)| p.to_string_lossy().into_owned()),
+        app_bundle_writable: rt
+            .current_app_bundle
+            .as_ref()
+            .map(|(_, w)| *w)
+            .unwrap_or(false),
+    })
+}
+
+/// Validates and extracts a macOS `Hydra Companion.app` tar.gz archive safely into `extract_dir`.
+/// Every entry MUST remain strictly inside `Hydra Companion.app/`; internal symlinks are only
+/// allowed if relative and resolving strictly inside `Hydra Companion.app/`.
+pub fn extract_verified_macos_app_bundle(
+    tarball_path: &Path,
+    extract_dir: &Path,
+) -> Result<PathBuf, String> {
+    let file = File::open(tarball_path)
+        .map_err(|e| format!("Open macOS app tarball '{}': {e}", tarball_path.display()))?;
+    let gz = GzDecoder::new(file);
+    let mut archive = Archive::new(gz);
+
+    let mut found_macos_exec = false;
+
+    for entry_res in archive
+        .entries()
+        .map_err(|e| format!("Read macOS app archive: {e}"))?
+    {
+        let mut entry = entry_res.map_err(|e| format!("Inspect macOS app entry: {e}"))?;
+        let entry_type = entry.header().entry_type();
+        let raw_path = entry
+            .path()
+            .map_err(|e| format!("Read entry path: {e}"))?
+            .into_owned();
+        let raw_str = raw_path.to_string_lossy();
+
+        if has_control_chars(&raw_str) || raw_str.starts_with('/') || raw_str.starts_with('-') {
+            return Err(format!("Refusing unsafe app archive entry '{raw_str}'"));
+        }
+
+        let mut clean_parts: Vec<String> = Vec::new();
+        for comp in raw_path.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::Normal(seg) => {
+                    let s = seg.to_string_lossy();
+                    if has_control_chars(&s) || s.contains('\\') {
+                        return Err(format!("Refusing invalid path component in '{raw_str}'"));
+                    }
+                    clean_parts.push(s.into_owned());
+                }
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(format!("Refusing traversal path '{raw_str}' in app archive"));
+                }
+            }
+        }
+
+        if clean_parts.is_empty() {
+            continue;
+        }
+        if clean_parts[0] != "Hydra Companion.app" {
+            return Err(format!(
+                "Refusing archive entry outside 'Hydra Companion.app': '{raw_str}'"
+            ));
+        }
+
+        let rel_path: PathBuf = clean_parts.iter().collect();
+        let dest_path = extract_dir.join(&rel_path);
+
+        match entry_type {
+            EntryType::Directory => {
+                fs::create_dir_all(&dest_path)
+                    .map_err(|e| format!("Create app dir '{}': {e}", dest_path.display()))?;
+            }
+            EntryType::Regular => {
+                if let Some(parent) = dest_path.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("Create parent dir '{}': {e}", parent.display()))?;
+                }
+                if clean_parts.len() == 4
+                    && clean_parts[1] == "Contents"
+                    && clean_parts[2] == "MacOS"
+                    && !clean_parts[3].is_empty()
+                {
+                    found_macos_exec = true;
+                }
+                let mode = entry.header().mode().unwrap_or(0o644) & 0o777;
+                let mut out_file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&dest_path)
+                    .map_err(|e| format!("Create app file '{}': {e}", dest_path.display()))?;
+                std::io::copy(&mut entry, &mut out_file)
+                    .map_err(|e| format!("Extract app file '{raw_str}': {e}"))?;
+                out_file
+                    .sync_all()
+                    .map_err(|e| format!("Flush app file '{raw_str}': {e}"))?;
+                drop(out_file);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&dest_path, fs::Permissions::from_mode(mode))
+                        .map_err(|e| format!("Chmod app file '{raw_str}': {e}"))?;
+                }
+            }
+            EntryType::Symlink => {
+                let link_target = entry
+                    .link_name()
+                    .map_err(|e| format!("Read symlink target for '{raw_str}': {e}"))?
+                    .ok_or_else(|| format!("Symlink '{raw_str}' missing link target"))?
+                    .into_owned();
+                let target_str = link_target.to_string_lossy();
+                if has_control_chars(&target_str) || link_target.is_absolute() {
+                    return Err(format!(
+                        "Refusing absolute or malformed symlink target '{target_str}' in app archive"
+                    ));
+                }
+                // Verify resolved link stays strictly inside `Hydra Companion.app/`.
+                let mut depth_stack = clean_parts[..clean_parts.len() - 1].to_vec();
+                for comp in link_target.components() {
+                    match comp {
+                        Component::CurDir => {}
+                        Component::ParentDir => {
+                            if depth_stack.len() <= 1 {
+                                return Err(format!(
+                                    "Refusing symlink escape '{raw_str}' -> '{target_str}'"
+                                ));
+                            }
+                            depth_stack.pop();
+                        }
+                        Component::Normal(seg) => {
+                            depth_stack.push(seg.to_string_lossy().into_owned());
+                        }
+                        Component::RootDir | Component::Prefix(_) => {
+                            return Err(format!(
+                                "Refusing absolute symlink '{raw_str}' -> '{target_str}'"
+                            ));
+                        }
+                    }
+                }
+                if depth_stack.first().map(String::as_str) != Some("Hydra Companion.app") {
+                    return Err(format!(
+                        "Refusing symlink outside app bundle '{raw_str}' -> '{target_str}'"
+                    ));
+                }
+                if let Some(parent) = dest_path.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("Create symlink parent '{}': {e}", parent.display()))?;
+                }
+                #[cfg(unix)]
+                {
+                    std::os::unix::fs::symlink(&link_target, &dest_path)
+                        .map_err(|e| format!("Create symlink '{}': {e}", dest_path.display()))?;
+                }
+            }
+            other => {
+                return Err(format!(
+                    "Refusing forbidden tar entry type {other:?} for '{raw_str}'"
+                ));
+            }
+        }
+    }
+
+    if !found_macos_exec {
+        return Err(
+            "Invalid macOS app archive: missing executable under 'Hydra Companion.app/Contents/MacOS/'"
+                .to_string(),
+        );
+    }
+
+    Ok(extract_dir.join("Hydra Companion.app"))
+}
+
+pub(crate) fn apply_companion_update_with_runtime(
+    opts: InstallNetworkOptions,
+    rt: &InstallerRuntimeConfig,
+) -> Result<ApplyUpdateResult, String> {
+    let check = check_companion_update_with_runtime(opts.clone(), rt)?;
+    let channel = normalize_channel(opts.channel.as_deref())?;
+    let mirror_url = match opts.mirror_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(m) => Some(validate_mirror_url(m, !rt.allow_test_http_local, rt.allow_test_http_local)?),
+        None => None,
+    };
+    let mirror_host = mirror_url
+        .as_ref()
+        .and_then(|u| u.host_str().map(str::to_string));
+    let pinned_mirror = match &mirror_url {
+        Some(u) => resolve_pinned_mirror_addrs(u, rt.allow_test_http_local)?,
+        None => None,
+    };
+    let client = build_secure_http_client(
+        mirror_host,
+        pinned_mirror,
+        opts.proxy_url.as_deref(),
+        rt.allow_test_http_local,
+    )?;
+
+    let (_, _, download_base, _) = resolve_release_endpoint(
+        &client,
+        &channel,
+        mirror_url.as_ref(),
+        opts.proxy_url.as_deref(),
+        rt,
+    )?;
+
+    let staging_dir = create_private_staging_dir("hydra-companion-upd")?;
+    let asset_path = staging_dir.join(&check.asset_name);
+    let asset_url = apply_mirror_url(
+        &format!("{download_base}/{}", check.asset_name),
+        mirror_url.as_ref(),
+    );
+
+    let outcome = (|| -> Result<ApplyUpdateResult, String> {
+        let actual_sha = download_bounded_to_file_and_sha256(
+            &client,
+            &asset_url,
+            &asset_path,
+            MAX_ARCHIVE_BYTES,
+            opts.proxy_url.as_deref(),
+        )?;
+        if actual_sha != check.expected_sha256 {
+            return Err(format!(
+                "SHA-256 checksum mismatch for '{}': expected {}, got {actual_sha}",
+                check.asset_name, check.expected_sha256
+            ));
+        }
+
+        match check.strategy.as_str() {
+            "macos_self_replace" => {
+                let (current_app, writable) = rt.current_app_bundle.as_ref().ok_or_else(|| {
+                    "Cannot self-replace: current macOS .app bundle not detected".to_string()
+                })?;
+                if !*writable {
+                    return Err("Current macOS .app bundle is not writable".to_string());
+                }
+                let parent_dir = current_app
+                    .parent()
+                    .ok_or_else(|| "Current .app bundle missing parent directory".to_string())?;
+                let stamp = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let sibling_stage = parent_dir.join(format!(
+                    ".hydra-companion-stage.{}.{stamp}",
+                    std::process::id()
+                ));
+                fs::create_dir_all(&sibling_stage).map_err(|e| {
+                    format!("Create sibling staging dir '{}': {e}", sibling_stage.display())
+                })?;
+
+                let extracted_app = match extract_verified_macos_app_bundle(&asset_path, &sibling_stage) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = fs::remove_dir_all(&sibling_stage);
+                        return Err(e);
+                    }
+                };
+
+                let backup_app = parent_dir.join(format!(
+                    ".Hydra Companion.app.bak.{}.{stamp}",
+                    std::process::id()
+                ));
+
+                // Atomic swap with rollback.
+                fs::rename(current_app, &backup_app).map_err(|e| {
+                    let _ = fs::remove_dir_all(&sibling_stage);
+                    format!("Backup current .app bundle: {e}")
+                })?;
+                if let Err(e) = fs::rename(&extracted_app, current_app) {
+                    let _ = fs::rename(&backup_app, current_app);
+                    let _ = fs::remove_dir_all(&sibling_stage);
+                    return Err(format!("Replace .app bundle (rolled back): {e}"));
+                }
+
+                let _ = fs::remove_dir_all(&backup_app);
+                let _ = fs::remove_dir_all(&sibling_stage);
+
+                let restarted = if is_sandboxed_service_env() {
+                    false
+                } else {
+                    #[cfg(target_os = "macos")]
+                    {
+                        sanitized_command(Path::new("/usr/bin/open"))
+                            .args(["-n", &current_app.to_string_lossy()])
+                            .spawn()
+                            .is_ok()
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        false
+                    }
+                };
+
+                Ok(ApplyUpdateResult {
+                    strategy: check.strategy,
+                    release_tag: check.release_tag,
+                    asset_name: check.asset_name,
+                    sha256: actual_sha,
+                    target_path: current_app.to_string_lossy().into_owned(),
+                    restarted,
+                    install_command: None,
+                    message: if restarted {
+                        "Updated Hydra Companion and launched the new version.".to_string()
+                    } else {
+                        "Updated Hydra Companion bundle on disk (restart skipped in sandbox/test mode)."
+                            .to_string()
+                    },
+                })
+            }
+            "macos_dmg_download" => {
+                let installed =
+                    atomic_install_file(&asset_path, &rt.downloads_dir, &check.asset_name, 0o644)?;
+                let target_str = installed.to_string_lossy().into_owned();
+                Ok(ApplyUpdateResult {
+                    strategy: check.strategy,
+                    release_tag: check.release_tag,
+                    asset_name: check.asset_name,
+                    sha256: actual_sha,
+                    target_path: target_str.clone(),
+                    restarted: false,
+                    install_command: None,
+                    message: format!(
+                        "Verified DMG saved to {target_str}. Open it and drag Hydra Companion.app to Applications."
+                    ),
+                })
+            }
+            "linux_deb_download" => {
+                let installed =
+                    atomic_install_file(&asset_path, &rt.downloads_dir, &check.asset_name, 0o644)?;
+                let target_str = installed.to_string_lossy().into_owned();
+                let cmd = format!("sudo dpkg -i {}", shell_single_quote(&target_str));
+                Ok(ApplyUpdateResult {
+                    strategy: check.strategy,
+                    release_tag: check.release_tag,
+                    asset_name: check.asset_name,
+                    sha256: actual_sha,
+                    target_path: target_str.clone(),
+                    restarted: false,
+                    install_command: Some(cmd.clone()),
+                    message: format!(
+                        "Verified .deb package saved to {target_str}. Run `{cmd}` in a terminal to upgrade."
+                    ),
+                })
+            }
+            other => Err(format!("Unsupported update strategy '{other}'")),
+        }
+    })();
+
+    let _ = fs::remove_dir_all(&staging_dir);
+    outcome
+}
+
+pub fn install_hydra_binaries(
+    components: Vec<String>,
+    opts: InstallNetworkOptions,
+) -> Result<InstallBinariesResult, String> {
+    let rt = InstallerRuntimeConfig::from_host()?;
+    install_hydra_binaries_with_runtime(components, opts, &rt)
+}
+
+pub fn check_companion_update(opts: InstallNetworkOptions) -> Result<UpdateCheckResult, String> {
+    let rt = InstallerRuntimeConfig::from_host()?;
+    check_companion_update_with_runtime(opts, &rt)
+}
+
+pub fn apply_companion_update(opts: InstallNetworkOptions) -> Result<ApplyUpdateResult, String> {
+    let rt = InstallerRuntimeConfig::from_host()?;
+    apply_companion_update_with_runtime(opts, &rt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::thread;
+
+    fn sha256_bytes(data: &[u8]) -> String {
+        let mut h = Sha256::new();
+        h.update(data);
+        hex_encode(&h.finalize())
+    }
+
+    type MockRouteMap = BTreeMap<String, (u16, Vec<(String, String)>, Vec<u8>)>;
+
+    fn build_tar_gz(entries: &[(&str, EntryType, &[u8], Option<&str>)]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        {
+            let gz = GzEncoder::new(&mut buf, Compression::default());
+            let mut builder = tar::Builder::new(gz);
+            for (name, etype, body, link) in entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(*etype);
+                header.set_mode(0o755);
+                header.set_size(if *etype == EntryType::Regular {
+                    body.len() as u64
+                } else {
+                    0
+                });
+                if let Some(target) = link {
+                    header.set_link_name(target).unwrap();
+                }
+                // Write raw path directly via header bytes so tests can inject `..` or `-foo`!
+                let name_bytes = name.as_bytes();
+                let hdr_bytes = header.as_gnu_mut().unwrap();
+                hdr_bytes.name[..name_bytes.len()].copy_from_slice(name_bytes);
+                header.set_cksum();
+                if *etype == EntryType::Regular {
+                    builder.append(&header, *body).unwrap();
+                } else {
+                    builder.append(&header, std::io::empty()).unwrap();
+                }
+            }
+            let gz = builder.into_inner().unwrap();
+            gz.finish().unwrap();
+        }
+        buf
+    }
+
+    fn spawn_mock_http_server(routes: MockRouteMap) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let routes = Arc::new(routes);
+        let handle = thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let routes = Arc::clone(&routes);
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).is_err() {
+                        return;
+                    }
+                    // Drain headers
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                    let mut writer = stream;
+                    if let Some((status, headers, body)) = routes.get(path) {
+                        let mut head = format!(
+                            "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n",
+                            body.len()
+                        );
+                        for (k, v) in headers {
+                            head.push_str(&format!("{k}: {v}\r\n"));
+                        }
+                        head.push_str("\r\n");
+                        let _ = writer.write_all(head.as_bytes());
+                        let _ = writer.write_all(body);
+                    } else {
+                        let _ = writer.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn test_install_hydra_binaries_happy_path_and_sha256_mismatch_and_tar_traversal() {
+        let fake_agent = b"#!/bin/sh\necho 'hydra agent-server v0.2.0'\nexit 0\n";
+        let fake_hydra = b"#!/bin/sh\necho 'hydra v0.2.0'\nexit 0\n";
+        let fake_hub = b"#!/bin/sh\necho 'hydra hub v0.2.0'\nexit 0\n";
+
+        let agent_tar = build_tar_gz(&[
+            ("agent-server", EntryType::Regular, fake_agent, None),
+            ("hydra", EntryType::Regular, fake_hydra, None),
+        ]);
+        let hub_tar = build_tar_gz(&[("hub", EntryType::Regular, fake_hub, None)]);
+
+        let checksums = format!(
+            "{}  hydra-agent-darwin-arm64.tar.gz\n{}  hydra-hub-darwin-arm64.tar.gz\n",
+            sha256_bytes(&agent_tar),
+            sha256_bytes(&hub_tar)
+        );
+
+        let mut routes = BTreeMap::new();
+        routes.insert(
+            "/checksums.txt".to_string(),
+            (200, vec![], checksums.into_bytes()),
+        );
+        routes.insert(
+            "/hydra-agent-darwin-arm64.tar.gz".to_string(),
+            (200, vec![], agent_tar),
+        );
+        routes.insert(
+            "/hydra-hub-darwin-arm64.tar.gz".to_string(),
+            (200, vec![], hub_tar.clone()),
+        );
+
+        let (base_url, _srv) = spawn_mock_http_server(routes);
+        let stage = create_private_staging_dir("hydra-test-inst").unwrap();
+        let install_dir = stage.join("bin");
+        let rt = InstallerRuntimeConfig {
+            release_base_override: Some(base_url),
+            latest_api_override: None,
+            allow_test_http_local: true,
+            target_os: "darwin".to_string(),
+            target_arch: "arm64".to_string(),
+            current_version: "0.1.0".to_string(),
+            install_dir: install_dir.clone(),
+            downloads_dir: stage.join("Downloads"),
+            current_app_bundle: None,
+        };
+
+        let res = install_hydra_binaries_with_runtime(
+            vec!["agent".to_string(), "hub".to_string()],
+            InstallNetworkOptions::default(),
+            &rt,
+        )
+        .unwrap();
+        assert_eq!(res.installed.len(), 3);
+        assert!(install_dir.join("hydra").is_file());
+        assert!(install_dir.join("agent-server").is_file());
+        assert!(install_dir.join("hub").is_file());
+
+        // SHA-256 mismatch must fail closed and leave install dir untouched.
+        let mut bad_routes = BTreeMap::new();
+        bad_routes.insert(
+            "/checksums.txt".to_string(),
+            (
+                200,
+                vec![],
+                format!("{}  hydra-hub-darwin-arm64.tar.gz\n", "0".repeat(64)).into_bytes(),
+            ),
+        );
+        bad_routes.insert(
+            "/hydra-hub-darwin-arm64.tar.gz".to_string(),
+            (200, vec![], hub_tar),
+        );
+        let (bad_url, _srv2) = spawn_mock_http_server(bad_routes);
+        let bad_dir = stage.join("bin-bad");
+        let bad_rt = InstallerRuntimeConfig {
+            release_base_override: Some(bad_url),
+            install_dir: bad_dir.clone(),
+            ..rt.clone()
+        };
+        let err = install_hydra_binaries_with_runtime(
+            vec!["hub".to_string()],
+            InstallNetworkOptions::default(),
+            &bad_rt,
+        )
+        .unwrap_err();
+        assert!(err.contains("SHA-256 checksum mismatch"));
+        assert!(!bad_dir.join("hub").exists());
+
+        // Tar traversal, symlink, leading '-', and nested dir must all be rejected.
+        for bad_tar_bytes in [
+            build_tar_gz(&[("../../evil", EntryType::Regular, b"x", None)]),
+            build_tar_gz(&[("-evil", EntryType::Regular, b"x", None)]),
+            build_tar_gz(&[("hub", EntryType::Symlink, b"", Some("/etc/passwd"))]),
+            build_tar_gz(&[("sub/hub", EntryType::Regular, b"x", None)]),
+        ] {
+            let p = stage.join(format!("bad-{}.tar.gz", sha256_bytes(&bad_tar_bytes)));
+            fs::write(&p, &bad_tar_bytes).unwrap();
+            let ex = stage.join(format!("ex-{}", sha256_bytes(&bad_tar_bytes)));
+            fs::create_dir_all(&ex).unwrap();
+            assert!(
+                extract_verified_hydra_tarball(&p, &ex, &["hub"]).is_err(),
+                "expected bad tarball to be rejected"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&stage);
+    }
+
+    #[test]
+    fn test_redirect_policy_blocks_downgrade_and_unlisted_host_and_proxy_redacts() {
+        let https_next = Url::parse("https://objects.githubusercontent.com/file.tar.gz").unwrap();
+        assert!(validate_redirect_target("https", &https_next, None, false).is_ok());
+
+        let http_downgrade = Url::parse("http://objects.githubusercontent.com/file.tar.gz").unwrap();
+        assert!(validate_redirect_target("https", &http_downgrade, None, false).is_err());
+        assert!(validate_redirect_target("https", &http_downgrade, None, true).is_err());
+
+        let evil_host = Url::parse("https://evil.example.com/file.tar.gz").unwrap();
+        assert!(validate_redirect_target("https", &evil_host, None, false).is_err());
+
+        let ssrf_redirect = Url::parse("https://169.254.169.254/latest").unwrap();
+        assert!(validate_redirect_target("https", &ssrf_redirect, Some("169.254.169.254"), false).is_err());
+
+        let leaked = redact_err(
+            "connect via http://bob:topsecret@proxy.internal:3128 failed".to_string(),
+            Some("http://bob:topsecret@proxy.internal:3128"),
+        );
+        assert!(!leaked.contains("topsecret"));
+        assert!(!leaked.contains("bob"));
+        assert!(leaked.contains("proxy.internal:3128"));
+
+        // Production-mode installer rejects private/metadata SSRF mirror URLs before dialing.
+        let prod_rt = InstallerRuntimeConfig {
+            release_base_override: None,
+            latest_api_override: None,
+            allow_test_http_local: false,
+            target_os: "darwin".to_string(),
+            target_arch: "arm64".to_string(),
+            current_version: "0.1.0".to_string(),
+            install_dir: env::temp_dir().join("hydra-never-used-bin"),
+            downloads_dir: env::temp_dir().join("hydra-never-used-dl"),
+            current_app_bundle: None,
+        };
+        for bad_mirror in [
+            "https://127.0.0.1:8443",
+            "https://169.254.169.254",
+            "https://10.0.0.5",
+            "https://[::1]:8443",
+            "http://mirror.example.com",
+        ] {
+            let err = install_hydra_binaries_with_runtime(
+                vec!["hub".to_string()],
+                InstallNetworkOptions {
+                    channel: Some("dev".to_string()),
+                    mirror_url: Some(bad_mirror.to_string()),
+                    proxy_url: None,
+                },
+                &prod_rt,
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("mirror_url"),
+                "expected mirror_url rejection for {bad_mirror}, got: {err}"
+            );
+        }
+
+        // Live HTTP client rejects redirect to non-allowlisted external host.
+        let mut redir_routes: MockRouteMap = BTreeMap::new();
+        redir_routes.insert(
+            "/checksums.txt".to_string(),
+            (
+                302,
+                vec![("Location".to_string(), "http://evil.example.com/checksums.txt".to_string())],
+                Vec::new(),
+            ),
+        );
+        let (redir_url, _srv) = spawn_mock_http_server(redir_routes);
+        let client =
+            build_secure_http_client(Some("127.0.0.1".to_string()), None, None, true).unwrap();
+        let redir_err =
+            fetch_bounded_text(&client, &format!("{redir_url}/checksums.txt"), MAX_METADATA_BYTES, None)
+                .unwrap_err();
+        assert!(
+            redir_err.contains("non-allowlisted") || redir_err.contains("redirect"),
+            "expected redirect block, got: {redir_err}"
+        );
+    }
+
+    #[test]
+    fn test_companion_update_macos_self_replace_dmg_fallback_and_linux_deb() {
+        let app_tar = build_tar_gz(&[
+            ("Hydra Companion.app", EntryType::Directory, b"", None),
+            ("Hydra Companion.app/Contents", EntryType::Directory, b"", None),
+            (
+                "Hydra Companion.app/Contents/MacOS",
+                EntryType::Directory,
+                b"",
+                None,
+            ),
+            (
+                "Hydra Companion.app/Contents/MacOS/hydra-companion",
+                EntryType::Regular,
+                b"new-binary-v0.2.0",
+                None,
+            ),
+        ]);
+        let dmg_bytes = b"fake-udzo-dmg-payload-v0.2.0".to_vec();
+        let deb_bytes = b"fake-debian-pkg-v0.2.0".to_vec();
+
+        let checksums = format!(
+            "{}  hydra-companion-darwin-arm64.app.tar.gz\n{}  hydra-companion-darwin-arm64.dmg\n{}  hydra-companion-linux-amd64.deb\n",
+            sha256_bytes(&app_tar),
+            sha256_bytes(&dmg_bytes),
+            sha256_bytes(&deb_bytes)
+        );
+        let mut routes = BTreeMap::new();
+        routes.insert(
+            "/hydra-companion-checksums.txt".to_string(),
+            (200, vec![], checksums.into_bytes()),
+        );
+        routes.insert(
+            "/hydra-companion-darwin-arm64.app.tar.gz".to_string(),
+            (200, vec![], app_tar),
+        );
+        routes.insert(
+            "/hydra-companion-darwin-arm64.dmg".to_string(),
+            (200, vec![], dmg_bytes),
+        );
+        routes.insert(
+            "/hydra-companion-linux-amd64.deb".to_string(),
+            (200, vec![], deb_bytes),
+        );
+        let (base_url, _srv) = spawn_mock_http_server(routes);
+
+        let stage = create_private_staging_dir("hydra-comp-upd-test").unwrap();
+
+        // 1. macOS writable .app -> self-replace atomically, restarted == false in test mode.
+        let apps_dir = stage.join("Applications");
+        let existing_app = apps_dir.join("Hydra Companion.app");
+        fs::create_dir_all(existing_app.join("Contents/MacOS")).unwrap();
+        fs::write(
+            existing_app.join("Contents/MacOS/hydra-companion"),
+            b"old-binary-v0.1.0",
+        )
+        .unwrap();
+
+        let rt_mac_writable = InstallerRuntimeConfig {
+            release_base_override: Some(base_url.clone()),
+            latest_api_override: None,
+            allow_test_http_local: true,
+            target_os: "darwin".to_string(),
+            target_arch: "arm64".to_string(),
+            current_version: "0.1.0".to_string(),
+            install_dir: stage.join("bin"),
+            downloads_dir: stage.join("Downloads"),
+            current_app_bundle: Some((existing_app.clone(), true)),
+        };
+
+        let check = check_companion_update_with_runtime(
+            InstallNetworkOptions::default(),
+            &rt_mac_writable,
+        )
+        .unwrap();
+        assert!(check.update_available);
+        assert_eq!(check.strategy, "macos_self_replace");
+
+        let applied = apply_companion_update_with_runtime(
+            InstallNetworkOptions::default(),
+            &rt_mac_writable,
+        )
+        .unwrap();
+        assert_eq!(applied.strategy, "macos_self_replace");
+        assert!(!applied.restarted);
+        assert_eq!(
+            fs::read(existing_app.join("Contents/MacOS/hydra-companion")).unwrap(),
+            b"new-binary-v0.2.0"
+        );
+
+        // 2. macOS non-writable .app (e.g. running from DMG) -> downloads verified DMG to ~/Downloads.
+        let rt_mac_ro = InstallerRuntimeConfig {
+            current_app_bundle: Some((existing_app, false)),
+            ..rt_mac_writable.clone()
+        };
+        let dmg_res = apply_companion_update_with_runtime(
+            InstallNetworkOptions::default(),
+            &rt_mac_ro,
+        )
+        .unwrap();
+        assert_eq!(dmg_res.strategy, "macos_dmg_download");
+        assert!(Path::new(&dmg_res.target_path).is_file());
+
+        // 3. Linux -> downloads verified .deb and returns POSIX-quoted `sudo dpkg -i '...'` (zero auto-sudo).
+        let rt_linux = InstallerRuntimeConfig {
+            target_os: "linux".to_string(),
+            target_arch: "amd64".to_string(),
+            current_app_bundle: None,
+            ..rt_mac_writable
+        };
+        let deb_res = apply_companion_update_with_runtime(
+            InstallNetworkOptions::default(),
+            &rt_linux,
+        )
+        .unwrap();
+        assert_eq!(deb_res.strategy, "linux_deb_download");
+        assert!(Path::new(&deb_res.target_path).is_file());
+        let cmd = deb_res.install_command.unwrap();
+        assert!(cmd.starts_with("sudo dpkg -i '"));
+
+        // 4. Reject macOS app tar containing escaping symlink.
+        let evil_app_tar = build_tar_gz(&[
+            ("Hydra Companion.app", EntryType::Directory, b"", None),
+            (
+                "Hydra Companion.app/Contents/escape",
+                EntryType::Symlink,
+                b"",
+                Some("../../../etc/passwd"),
+            ),
+        ]);
+        let evil_path = stage.join("evil-app.tar.gz");
+        fs::write(&evil_path, &evil_app_tar).unwrap();
+        let ex = stage.join("evil-ex");
+        fs::create_dir_all(&ex).unwrap();
+        assert!(extract_verified_macos_app_bundle(&evil_path, &ex).is_err());
+
+        let _ = fs::remove_dir_all(&stage);
+    }
+}

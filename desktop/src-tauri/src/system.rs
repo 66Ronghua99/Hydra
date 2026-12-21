@@ -8,11 +8,16 @@ use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 
+use crate::companion_state::{
+    companion_prefs_path, derive_effective_mode_and_url, read_companion_preferences,
+    CompanionPreferences,
+};
 use crate::config::{read_config_summary, AgentConfigSummary};
 use crate::security::{
-    has_control_chars, hydra_home_dir, normalize_hub_origin, sanitized_command,
-    validate_allowed_root, validate_cli_arg,
+    has_control_chars, hydra_home_dir, is_sandboxed_service_env, normalize_hub_origin,
+    sanitized_command, validate_allowed_root, validate_cli_arg,
 };
+use crate::service_install::query_hub_service_status;
 use crate::tailscale::{query_tailscale_status, TailscaleStatus};
 
 const MAX_SERVICE_FILE_BYTES: u64 = 128 * 1024;
@@ -47,9 +52,14 @@ pub struct EnvironmentSnapshot {
     pub hub_db: HubDbStatus,
     pub config: AgentConfigSummary,
     pub service: ServiceStatus,
+    pub hub_service: ServiceStatus,
     pub hydra_binaries: Vec<BinaryCheck>,
     pub coding_clis: Vec<BinaryCheck>,
     pub pinned_workbench_url: String,
+    pub effective_mode: String,
+    pub effective_hub_url: String,
+    pub companion_prefs: CompanionPreferences,
+    pub companion_version: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -478,19 +488,23 @@ pub fn query_user_service_status() -> ServiceStatus {
             .map(PathBuf::from)
             .map(|h| h.join("Library/LaunchAgents/com.hydra.agent.plist"));
         let installed = plist.as_ref().map(|p| p.is_file()).unwrap_or(false);
-        let uid = current_uid_string();
-        let target = format!("gui/{uid}/com.hydra.agent");
-        let running = sanitized_command(Path::new("/bin/launchctl"))
-            .args(["print", &target])
-            .output()
-            .map(|o| {
-                if !o.status.success() {
-                    return false;
-                }
-                let stdout = String::from_utf8_lossy(&o.stdout);
-                stdout.contains("state = running") || stdout.contains("pid =")
-            })
-            .unwrap_or(false);
+        let running = if is_sandboxed_service_env() {
+            false
+        } else {
+            let uid = current_uid_string();
+            let target = format!("gui/{uid}/com.hydra.agent");
+            sanitized_command(Path::new("/bin/launchctl"))
+                .args(["print", &target])
+                .output()
+                .map(|o| {
+                    if !o.status.success() {
+                        return false;
+                    }
+                    let stdout = String::from_utf8_lossy(&o.stdout);
+                    stdout.contains("state = running") || stdout.contains("pid =")
+                })
+                .unwrap_or(false)
+        };
         ServiceStatus {
             manager: "launchd (user)".to_string(),
             installed,
@@ -510,11 +524,15 @@ pub fn query_user_service_status() -> ServiceStatus {
             .map(PathBuf::from)
             .map(|h| h.join(".config/systemd/user/hydra-agent.service"));
         let installed = unit.as_ref().map(|p| p.is_file()).unwrap_or(false);
-        let running = sanitized_command(Path::new("systemctl"))
-            .args(["--user", "is-active", "--quiet", "hydra-agent.service"])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        let running = if is_sandboxed_service_env() {
+            false
+        } else {
+            sanitized_command(Path::new("systemctl"))
+                .args(["--user", "is-active", "--quiet", "hydra-agent.service"])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        };
         ServiceStatus {
             manager: "systemd --user".to_string(),
             installed,
@@ -539,10 +557,16 @@ pub fn query_user_service_status() -> ServiceStatus {
     }
 }
 
-/// Starts, stops, or restarts the user-level agent service (ZERO sudo).
+/// Starts, stops, or restarts the user-level agent service (ZERO sudo, P0 sandbox guarded).
 pub fn control_user_service(action: &str) -> Result<ServiceStatus, String> {
     if !matches!(action, "start" | "stop" | "restart") {
         return Err(format!("Unsupported service action '{action}'"));
+    }
+    if is_sandboxed_service_env() {
+        return Err(
+            "Live user service control is disabled in sandbox/test mode (HYDRA_NO_SERVICE_CTL=1 or sandboxed HOME)"
+                .to_string(),
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -628,9 +652,12 @@ pub fn collect_environment_snapshot() -> Result<EnvironmentSnapshot, String> {
     let hydra_dir = hydra_home_dir()?;
     let config_path = hydra_dir.join("config.yaml");
     let config = read_config_summary(&config_path)?;
+    let companion_prefs =
+        read_companion_preferences(&companion_prefs_path(&hydra_dir)).unwrap_or_default();
     let tailscale = query_tailscale_status();
     let hub_db = inspect_hub_db(&hydra_dir);
     let service = query_user_service_status();
+    let hub_service = query_hub_service_status();
 
     let search_dirs = augmented_search_dirs();
 
@@ -667,7 +694,13 @@ pub fn collect_environment_snapshot() -> Result<EnvironmentSnapshot, String> {
     })
     .collect();
 
-    let pinned_workbench_url = derive_pinned_workbench_url(&config, &tailscale);
+    let (effective_mode, effective_hub_url) =
+        derive_effective_mode_and_url(&hub_db, &hub_service, &config, &tailscale, &companion_prefs);
+    let pinned_workbench_url = if !effective_hub_url.is_empty() {
+        effective_hub_url.clone()
+    } else {
+        derive_pinned_workbench_url(&config, &tailscale)
+    };
 
     Ok(EnvironmentSnapshot {
         platform: env::consts::OS.to_string(),
@@ -675,9 +708,14 @@ pub fn collect_environment_snapshot() -> Result<EnvironmentSnapshot, String> {
         hub_db,
         config,
         service,
+        hub_service,
         hydra_binaries,
         coding_clis,
         pinned_workbench_url,
+        effective_mode,
+        effective_hub_url,
+        companion_prefs,
+        companion_version: env!("CARGO_PKG_VERSION").to_string(),
     })
 }
 
@@ -816,6 +854,12 @@ pub fn enroll_worker(req: WorkerEnrollRequest) -> Result<CommandOutputSummary, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_control_user_service_blocked_in_sandbox_test_mode() {
+        let err = control_user_service("restart").unwrap_err();
+        assert!(err.contains("disabled in sandbox/test mode"));
+    }
 
     #[test]
     fn test_enroll_worker_rejects_mismatched_fingerprint_before_spawning() {
