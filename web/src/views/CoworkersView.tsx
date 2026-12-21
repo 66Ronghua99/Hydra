@@ -55,6 +55,7 @@ import {
   upsertDraftJobInList,
   useCoworkersData,
 } from "../hooks/useCoworkersData.js";
+import type { CoworkersContextSnapshot } from "../workbench/types.js";
 import { useTranslation } from "../i18n/index.js";
 
 export {
@@ -85,6 +86,7 @@ export interface CoworkersViewProps {
   ) => void;
   onBrowseWorkspace?: (opts: {
     machineId: string;
+    roomId?: string;
     mount: WorkroomWorkspaceMount;
     effectivePath: string;
   }) => void;
@@ -93,14 +95,8 @@ export interface CoworkersViewProps {
     mount: WorkroomWorkspaceMount;
     effectivePath: string;
   }) => void;
-  onActiveWorkspaceChange?: (
-    ctx: {
-      machineId: string;
-      roomId: string;
-      mount: WorkroomWorkspaceMount;
-      effectivePath: string;
-    } | null
-  ) => void;
+  onActiveWorkspaceChange?: (ctx: CoworkersContextSnapshot | null) => void;
+  activeWorkspaceMountId?: string | null;
   onOpenFileLink?: (opts: {
     machineId: string;
     projectPath: string;
@@ -129,6 +125,7 @@ export function CoworkersView({
   onBrowseWorkspace,
   onOpenWorkspaceDiff,
   onActiveWorkspaceChange,
+  activeWorkspaceMountId = null,
   onOpenFileLink,
   syncGeneration = 0,
   onMobileImmersiveChange,
@@ -346,31 +343,63 @@ export function CoworkersView({
   const onActiveWorkspaceChangeRef = useRef(onActiveWorkspaceChange);
   onActiveWorkspaceChangeRef.current = onActiveWorkspaceChange;
 
-  const activePrimaryWorkspace = useMemo(() => {
-    if (subView !== "workrooms" || !activeMachineId || !selectedWorkroom) {
-      return null;
+  const coworkersContextSnapshot = useMemo<CoworkersContextSnapshot | null>(() => {
+    if (!activeMachineId) return null;
+    if (subView === "roster") {
+      return {
+        machineId: activeMachineId,
+        subView: "roster",
+        roomId: null,
+        roomTitle: "",
+        mounts: [],
+        primaryMountId: null,
+      };
+    }
+    if (!selectedWorkroom) {
+      return {
+        machineId: activeMachineId,
+        subView: "workrooms",
+        roomId: null,
+        roomTitle: "",
+        mounts: [],
+        primaryMountId: null,
+      };
     }
     const primary = getWorkroomPrimaryWorkspace(selectedWorkroom);
-    const effectivePath = resolveEffectiveWorkspacePath(primary);
-    if (!primary || !effectivePath) return null;
     return {
       machineId: activeMachineId,
+      subView: "workrooms",
       roomId: selectedWorkroom.id,
-      mount: primary,
-      effectivePath,
+      roomTitle: selectedWorkroom.title,
+      mounts: selectedWorkroom.workspaces,
+      primaryMountId: primary?.id ?? null,
     };
-  }, [subView, activeMachineId, selectedWorkroom]);
+  }, [activeMachineId, subView, selectedWorkroom]);
 
-  const activePrimaryWorkspaceKey = activePrimaryWorkspace
-    ? `${activePrimaryWorkspace.machineId}:${activePrimaryWorkspace.roomId}:${activePrimaryWorkspace.mount.id}:${activePrimaryWorkspace.effectivePath}:${activePrimaryWorkspace.mount.label}`
+  const coworkersContextKey = coworkersContextSnapshot
+    ? [
+        coworkersContextSnapshot.machineId,
+        coworkersContextSnapshot.subView,
+        coworkersContextSnapshot.roomId ?? "",
+        coworkersContextSnapshot.roomTitle,
+        coworkersContextSnapshot.primaryMountId ?? "",
+        coworkersContextSnapshot.mounts
+          .map(
+            (m) =>
+              `${m.id}|${m.path}|${m.label}|${m.access}|${m.is_primary ? "1" : "0"}|${
+                m.git_worktree?.enabled ? "1" : "0"
+              }|${m.git_worktree?.branch ?? ""}|${m.git_worktree?.worktree_path ?? ""}`
+          )
+          .join(","),
+      ].join("::")
     : "";
 
-  const activePrimaryWorkspaceRef = useRef(activePrimaryWorkspace);
-  activePrimaryWorkspaceRef.current = activePrimaryWorkspace;
+  const coworkersContextRef = useRef(coworkersContextSnapshot);
+  coworkersContextRef.current = coworkersContextSnapshot;
 
   useEffect(() => {
-    onActiveWorkspaceChangeRef.current?.(activePrimaryWorkspaceRef.current);
-  }, [activePrimaryWorkspaceKey]);
+    onActiveWorkspaceChangeRef.current?.(coworkersContextRef.current);
+  }, [coworkersContextKey]);
 
   useEffect(() => {
     return () => {
@@ -454,12 +483,17 @@ export function CoworkersView({
       const effectivePath = resolveEffectiveWorkspacePath(mount);
       if (!effectivePath) return;
       if (onBrowseWorkspace) {
-        onBrowseWorkspace({ machineId: activeMachineId, mount, effectivePath });
+        onBrowseWorkspace({
+          machineId: activeMachineId,
+          roomId: selectedWorkroom?.id,
+          mount,
+          effectivePath,
+        });
       } else {
         setInlineFileModal({ projectPath: effectivePath });
       }
     },
-    [activeMachineId, onBrowseWorkspace]
+    [activeMachineId, selectedWorkroom?.id, onBrowseWorkspace]
   );
 
   const handleOpenWorkspaceMountDiff = useCallback(
@@ -952,6 +986,7 @@ export function CoworkersView({
                 onWorkroomUpdated={handleWorkroomUpdated}
                 onBrowseWorkspace={handleBrowseWorkspaceMount}
                 onOpenWorkspaceDiff={handleOpenWorkspaceMountDiff}
+                activeWorkspaceMountId={activeWorkspaceMountId}
                 writesDisabled={writesDisabled}
                 onRequestUnlock={onRequestUnlock}
               />

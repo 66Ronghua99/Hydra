@@ -1,7 +1,11 @@
-import type { SessionSummary } from "@hydra/protocol";
+import type { SessionSummary, WorkroomWorkspaceMount } from "@hydra/protocol";
 import type {
   ActiveProjectContext,
+  CoworkersContextSnapshot,
   PaneId,
+  ResolvedRightFileTreeContext,
+  RightFileTreeContextSource,
+  RightFileTreeEmptyReason,
   WorkbenchPaneState,
   WorkbenchState,
   WorkbenchTab,
@@ -469,22 +473,261 @@ export function resolveActiveProjectContext(
   return null;
 }
 
-export function resolveRightFileTreeProjectContext(
-  state: WorkbenchState,
-  manualProjectCtx: ActiveProjectContext | null,
-  fallbackProject: ActiveProjectContext | null,
-  activeWorkroomProjectCtx: ActiveProjectContext | null = null
+export function projectContextFromWorkroomMount(
+  machineId: string,
+  roomId: string,
+  roomTitle: string,
+  mount: WorkroomWorkspaceMount
 ): ActiveProjectContext | null {
-  const focusedTab = getActiveTab(state);
-  const focusedTabCtx = projectContextFromTab(focusedTab);
-  const coworkersCtx =
-    focusedTab?.kind === "coworkers" ? activeWorkroomProjectCtx : null;
-  return (
-    focusedTabCtx ??
-    manualProjectCtx ??
-    coworkersCtx ??
-    resolveActiveProjectContext(state) ??
-    fallbackProject ??
-    null
+  const worktreeEnabled = Boolean(mount.git_worktree?.enabled);
+  const worktreePath = mount.git_worktree?.worktree_path?.trim() ?? "";
+  const sourcePath = mount.path.trim();
+  const effectivePath = worktreeEnabled && worktreePath ? worktreePath : sourcePath;
+  if (!machineId || !effectivePath) {
+    return null;
+  }
+  const isIsolatedWorktree = Boolean(
+    worktreeEnabled && worktreePath && worktreePath !== sourcePath
   );
+  const projectName =
+    mount.label?.trim() ||
+    effectivePath.split("/").filter(Boolean).pop() ||
+    "Workspace";
+  return {
+    machineId,
+    projectPath: effectivePath,
+    projectName,
+    roomId,
+    roomTitle,
+    mountId: mount.id,
+    mountAccess: mount.access,
+    isPrimaryMount: mount.is_primary,
+    isIsolatedWorktree,
+    branch: worktreeEnabled
+      ? mount.git_worktree?.branch?.trim() || "worktree"
+      : undefined,
+    sourcePath: isIsolatedWorktree ? sourcePath : undefined,
+  };
+}
+
+interface TabAutoResolution {
+  project: ActiveProjectContext | null;
+  source: Exclude<RightFileTreeContextSource, "manual"> | null;
+  activeWorkroom: ResolvedRightFileTreeContext["activeWorkroom"];
+  emptyReason: RightFileTreeEmptyReason | null;
+}
+
+function resolveCoworkersTabAutoContext(
+  coworkersCtx: CoworkersContextSnapshot | null,
+  selectedMountByRoomId: Record<string, string>
+): TabAutoResolution {
+  if (!coworkersCtx) {
+    return {
+      project: null,
+      source: null,
+      activeWorkroom: null,
+      emptyReason: "no_focused_project",
+    };
+  }
+  if (coworkersCtx.subView === "roster") {
+    return {
+      project: null,
+      source: null,
+      activeWorkroom: null,
+      emptyReason: "roster_view",
+    };
+  }
+  if (!coworkersCtx.roomId) {
+    return {
+      project: null,
+      source: null,
+      activeWorkroom: null,
+      emptyReason: "no_focused_project",
+    };
+  }
+  if (coworkersCtx.mounts.length === 0) {
+    return {
+      project: null,
+      source: null,
+      activeWorkroom: {
+        machineId: coworkersCtx.machineId,
+        roomId: coworkersCtx.roomId,
+        roomTitle: coworkersCtx.roomTitle,
+        mounts: [],
+        selectedMountId: null,
+      },
+      emptyReason: "workroom_no_workspace",
+    };
+  }
+
+  const rememberedMountId = selectedMountByRoomId[coworkersCtx.roomId];
+  const chosenMount =
+    (rememberedMountId
+      ? coworkersCtx.mounts.find((m) => m.id === rememberedMountId)
+      : undefined) ??
+    (coworkersCtx.primaryMountId
+      ? coworkersCtx.mounts.find((m) => m.id === coworkersCtx.primaryMountId)
+      : undefined) ??
+    coworkersCtx.mounts.find((m) => m.is_primary) ??
+    coworkersCtx.mounts[0]!;
+
+  const project = projectContextFromWorkroomMount(
+    coworkersCtx.machineId,
+    coworkersCtx.roomId,
+    coworkersCtx.roomTitle,
+    chosenMount
+  );
+  if (!project) {
+    return {
+      project: null,
+      source: null,
+      activeWorkroom: {
+        machineId: coworkersCtx.machineId,
+        roomId: coworkersCtx.roomId,
+        roomTitle: coworkersCtx.roomTitle,
+        mounts: coworkersCtx.mounts,
+        selectedMountId: null,
+      },
+      emptyReason: "workroom_no_workspace",
+    };
+  }
+  return {
+    project,
+    source: "workroom",
+    activeWorkroom: {
+      machineId: coworkersCtx.machineId,
+      roomId: coworkersCtx.roomId,
+      roomTitle: coworkersCtx.roomTitle,
+      mounts: coworkersCtx.mounts,
+      selectedMountId: chosenMount.id,
+    },
+    emptyReason: null,
+  };
+}
+
+function resolveTabAutoContext(
+  tab: WorkbenchTab | null | undefined,
+  coworkersCtx: CoworkersContextSnapshot | null,
+  selectedMountByRoomId: Record<string, string>
+): TabAutoResolution {
+  if (!tab) {
+    return {
+      project: null,
+      source: null,
+      activeWorkroom: null,
+      emptyReason: "no_focused_project",
+    };
+  }
+  if (tab.kind === "coworkers") {
+    return resolveCoworkersTabAutoContext(coworkersCtx, selectedMountByRoomId);
+  }
+  if (tab.kind === "inbox" || tab.kind === "tasks") {
+    return {
+      project: null,
+      source: null,
+      activeWorkroom: null,
+      emptyReason: "no_focused_project",
+    };
+  }
+  const ctx = projectContextFromTab(tab);
+  if (!ctx) {
+    return {
+      project: null,
+      source: null,
+      activeWorkroom: null,
+      emptyReason: "no_focused_project",
+    };
+  }
+  return {
+    project: ctx,
+    source: tab.kind === "session" ? "session" : "tab",
+    activeWorkroom: null,
+    emptyReason: null,
+  };
+}
+
+export function computeWorkbenchFocusContextKey(
+  state: WorkbenchState,
+  activeMachineId: string | null,
+  coworkersCtx: CoworkersContextSnapshot | null
+): string {
+  const focusedTab = getActiveTab(state);
+  const machinePart = activeMachineId ?? "";
+  const panePart = state.activePaneId;
+  const tabPart = focusedTab ? `${focusedTab.kind}:${focusedTab.id}` : "none";
+  let coworkersPart = "";
+  if (focusedTab?.kind === "coworkers") {
+    coworkersPart = coworkersCtx
+      ? `${coworkersCtx.subView}:${coworkersCtx.roomId ?? ""}`
+      : "none";
+  } else if (
+    (focusedTab?.kind === "inbox" || focusedTab?.kind === "tasks") &&
+    state.panes.length > 1
+  ) {
+    const siblingPane = state.panes.find((p) => p.id !== state.activePaneId);
+    const siblingTab = siblingPane?.tabs.find((t) => t.id === siblingPane.activeTabId);
+    if (siblingTab?.kind === "coworkers") {
+      coworkersPart = `sibling:${coworkersCtx?.subView ?? ""}:${coworkersCtx?.roomId ?? ""}`;
+    } else if (siblingTab) {
+      coworkersPart = `sibling:${siblingTab.kind}:${siblingTab.id}`;
+    }
+  }
+  return `${machinePart}|${panePart}|${tabPart}|${coworkersPart}`;
+}
+
+export function resolveRightFileTreeState(opts: {
+  state: WorkbenchState;
+  coworkersCtx: CoworkersContextSnapshot | null;
+  selectedMountByRoomId: Record<string, string>;
+  manualProjectCtx: ActiveProjectContext | null;
+}): ResolvedRightFileTreeContext {
+  const { state, coworkersCtx, selectedMountByRoomId, manualProjectCtx } = opts;
+  const focusedTab = getActiveTab(state);
+
+  let auto: TabAutoResolution;
+  if (focusedTab?.kind === "inbox" || focusedTab?.kind === "tasks") {
+    auto = {
+      project: null,
+      source: null,
+      activeWorkroom: null,
+      emptyReason: "no_focused_project",
+    };
+    if (state.panes.length > 1) {
+      for (const pane of state.panes) {
+        if (pane.id === state.activePaneId) continue;
+        const siblingTab = pane.tabs.find((t) => t.id === pane.activeTabId);
+        const siblingAuto = resolveTabAutoContext(
+          siblingTab,
+          coworkersCtx,
+          selectedMountByRoomId
+        );
+        if (siblingAuto.project) {
+          auto = siblingAuto;
+          break;
+        }
+      }
+    }
+  } else {
+    auto = resolveTabAutoContext(focusedTab, coworkersCtx, selectedMountByRoomId);
+  }
+
+  if (manualProjectCtx) {
+    return {
+      project: manualProjectCtx,
+      source: "manual",
+      autoProject: auto.project,
+      autoSource: auto.source,
+      activeWorkroom: auto.activeWorkroom,
+      emptyReason: null,
+    };
+  }
+
+  return {
+    project: auto.project,
+    source: auto.source,
+    autoProject: auto.project,
+    autoSource: auto.source,
+    activeWorkroom: auto.activeWorkroom,
+    emptyReason: auto.project ? null : auto.emptyReason,
+  };
 }
