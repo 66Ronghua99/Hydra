@@ -292,6 +292,10 @@ export function openLogsFolder(): Promise<string> {
   return invoke<string>("open_logs_folder");
 }
 
+export function syncTrayMenu(): Promise<void> {
+  return invoke<void>("sync_tray_menu");
+}
+
 export async function pickWorkspaceDirectory(): Promise<string | null> {
   const selected = await open({
     directory: true,

@@ -1,0 +1,790 @@
+import React, { useEffect, useState } from "react";
+import type { DesktopMessages } from "../i18n/en";
+import {
+  allCodingClisMissing,
+  getBinaryCheck,
+  isNonTailscaleRemoteUrl,
+  redactProxyUrlForDisplay,
+} from "../utils/companionHelpers";
+import {
+  getSkillsStatus,
+  installAgentService,
+  installHubService,
+  installHydraBinaries,
+  manageUserService,
+  openLogsFolder,
+  pickWorkspaceDirectory,
+  saveCompanionPreferences,
+  setPinnedHubUrl,
+  syncSkills,
+  toggleMachineMode,
+  updateAgentConfig,
+  type ApplyUpdateResult,
+  type CompanionUpdateChannel,
+  type EffectiveCompanionMode,
+  type EnvironmentSnapshot,
+  type UpdateCheckResult,
+} from "../utils/tauriApi";
+import { UpdateCard } from "./UpdateCard";
+
+const ALL_CLIS = ["agy", "codex", "omp", "kimi-code"] as const;
+
+export interface RoleDashboardProps {
+  snapshot: EnvironmentSnapshot;
+  mode: Exclude<EffectiveCompanionMode, "unconfigured">;
+  effectiveHubUrl: string;
+  t: DesktopMessages;
+  onOpenWorkbench: () => void;
+  onOpenQr: () => void;
+  onOpenWizard: (branch?: "choose" | "worker" | "hub") => void;
+  onRefresh: () => Promise<void>;
+  onBanner: (kind: "ok" | "error", text: string) => void;
+  initialSettingsOpen?: boolean;
+  initialUpdateCheck?: UpdateCheckResult | null;
+  initialApplyResult?: ApplyUpdateResult | null;
+}
+
+export function RoleDashboard({
+  snapshot,
+  mode,
+  effectiveHubUrl,
+  t,
+  onOpenWorkbench,
+  onOpenQr,
+  onOpenWizard,
+  onRefresh,
+  onBanner,
+  initialSettingsOpen = false,
+  initialUpdateCheck = null,
+  initialApplyResult = null,
+}: RoleDashboardProps) {
+  const [settingsOpen, setSettingsOpen] = useState(initialSettingsOpen);
+  const [channel, setChannel] = useState<CompanionUpdateChannel>(
+    (snapshot.companion_prefs?.update_channel as CompanionUpdateChannel) || "auto"
+  );
+  const [mirrorUrl, setMirrorUrl] = useState(snapshot.companion_prefs?.update_mirror_url ?? "");
+  const [proxyInput, setProxyInput] = useState("");
+  const [launcherUrlInput, setLauncherUrlInput] = useState(
+    snapshot.companion_prefs?.pinned_hub_url ?? effectiveHubUrl
+  );
+
+  const [allowedRoots, setAllowedRoots] = useState<string[]>(snapshot.config.allowed_roots);
+  const [enabledClis, setEnabledClis] = useState<string[]>(snapshot.config.enabled_clis);
+  const [machineMode, setMachineMode] = useState<"control" | "readonly">(
+    snapshot.config.mode === "control" ? "control" : "readonly"
+  );
+  const [skillsOutput, setSkillsOutput] = useState("");
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+
+  useEffect(() => {
+    setAllowedRoots(snapshot.config.allowed_roots);
+    setEnabledClis(snapshot.config.enabled_clis);
+    setMachineMode(snapshot.config.mode === "control" ? "control" : "readonly");
+    setChannel(
+      (snapshot.companion_prefs?.update_channel as CompanionUpdateChannel) || "auto"
+    );
+    setMirrorUrl(snapshot.companion_prefs?.update_mirror_url ?? "");
+    setLauncherUrlInput(snapshot.companion_prefs?.pinned_hub_url ?? effectiveHubUrl);
+  }, [snapshot, effectiveHubUrl]);
+
+  const agentBin = getBinaryCheck(snapshot, "agent-server");
+  const hydraBin = getBinaryCheck(snapshot, "hydra");
+  const hubBin = getBinaryCheck(snapshot, "hub");
+  const hasWorkerOnHost = mode === "worker" || (mode === "hub" && snapshot.config.config_exists);
+  const showNonTsWarning = isNonTailscaleRemoteUrl(effectiveHubUrl);
+  const workerConflict =
+    snapshot.config.config_exists &&
+    Boolean(snapshot.companion_prefs?.pinned_hub_url) &&
+    Boolean(snapshot.config.hub_url) &&
+    snapshot.companion_prefs?.pinned_hub_url !== snapshot.config.hub_url;
+  const savedRedactedProxy = redactProxyUrlForDisplay(snapshot.companion_prefs?.update_proxy_url);
+
+  const handleChannelChange = async (next: CompanionUpdateChannel) => {
+    setChannel(next);
+    try {
+      await saveCompanionPreferences({ update_channel: next });
+    } catch {
+      // Non-fatal in headless preview
+    }
+  };
+
+  const handleServiceAction = async (action: "start" | "stop" | "restart") => {
+    setBusyAction(action);
+    try {
+      await manageUserService(action);
+      await onRefresh();
+      onBanner("ok", `Agent service ${action} completed.`);
+    } catch (err) {
+      onBanner("error", String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleToggleMode = async () => {
+    setBusyAction("toggle_mode");
+    try {
+      const updated = await toggleMachineMode();
+      setMachineMode(updated.mode === "control" ? "control" : "readonly");
+      await onRefresh();
+    } catch (err) {
+      onBanner("error", String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleInstallBins = async (components: Array<"agent" | "hub">) => {
+    setBusyAction("install_bins");
+    try {
+      const res = await installHydraBinaries(components, {
+        channel,
+        mirrorUrl: mirrorUrl.trim() || undefined,
+        proxyUrl: proxyInput.trim() || snapshot.companion_prefs?.update_proxy_url || undefined,
+      });
+      await onRefresh();
+      onBanner(
+        "ok",
+        `Installed ${res.installed.map((i) => i.name).join(", ")} (${res.version_tag})`
+      );
+    } catch (err) {
+      onBanner("error", String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRegisterAgentService = async () => {
+    setBusyAction("install_agent_svc");
+    try {
+      const res = await installAgentService();
+      await onRefresh();
+      onBanner("ok", res.detail);
+    } catch (err) {
+      onBanner("error", String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRegisterHubService = async () => {
+    if (!effectiveHubUrl) {
+      onOpenWizard("hub");
+      return;
+    }
+    setBusyAction("install_hub_svc");
+    try {
+      const res = await installHubService({ publicUrl: effectiveHubUrl });
+      await onRefresh();
+      onBanner("ok", res.detail);
+    } catch (err) {
+      onBanner("error", String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSaveLauncherUrl = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusyAction("save_launcher");
+    try {
+      const res = await setPinnedHubUrl(launcherUrlInput);
+      await onRefresh();
+      onBanner(
+        "ok",
+        res.worker_hub_url_conflict
+          ? t.status.workerConflictWarning
+          : `${t.dashboard.heroConnectedTo} ${res.pinned_hub_url}`
+      );
+    } catch (err) {
+      onBanner("error", String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSaveNetworkPrefs = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusyAction("save_net");
+    try {
+      await saveCompanionPreferences({
+        update_channel: channel,
+        update_mirror_url: mirrorUrl.trim(),
+        ...(proxyInput.trim() ? { update_proxy_url: proxyInput.trim() } : {}),
+      });
+      setProxyInput("");
+      await onRefresh();
+      onBanner("ok", t.config.savedNotice);
+    } catch (err) {
+      onBanner("error", String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleAddFolder = async () => {
+    try {
+      const picked = await pickWorkspaceDirectory();
+      if (!picked) return;
+      if (picked.trim() === "/") {
+        onBanner("error", t.config.rootSlashWarning);
+        return;
+      }
+      if (!allowedRoots.includes(picked)) {
+        setAllowedRoots([...allowedRoots, picked]);
+      }
+    } catch (err) {
+      onBanner("error", String(err));
+    }
+  };
+
+  const handleSaveWorkerConfig = async () => {
+    setBusyAction("save_worker_cfg");
+    try {
+      const updated = await updateAgentConfig({
+        mode: machineMode,
+        allowed_roots: allowedRoots,
+        enabled_clis: enabledClis,
+      });
+      setAllowedRoots(updated.allowed_roots);
+      setEnabledClis(updated.enabled_clis);
+      setMachineMode(updated.mode === "control" ? "control" : "readonly");
+      await onRefresh();
+      onBanner("ok", t.config.savedNotice);
+    } catch (err) {
+      onBanner("error", String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSkills = async (sync: boolean) => {
+    try {
+      const res = sync ? await syncSkills() : await getSkillsStatus();
+      setSkillsOutput(res.message);
+    } catch (err) {
+      onBanner("error", String(err));
+    }
+  };
+
+  const handleOpenLogs = async () => {
+    try {
+      await openLogsFolder();
+    } catch (err) {
+      onBanner("error", String(err));
+    }
+  };
+
+  const roleBadgeLabel =
+    mode === "worker" && snapshot.config.machine_name
+      ? `${t.roles.worker} · ${snapshot.config.machine_name}`
+      : t.roles[mode];
+
+  const statusPill = (() => {
+    if (mode === "hub") {
+      return snapshot.hub_service?.running
+        ? { cls: "pill-ok", text: t.status.running }
+        : { cls: "pill-neutral", text: t.status.ready };
+    }
+    if (mode === "worker") {
+      return snapshot.service.running
+        ? { cls: "pill-ok", text: t.status.running }
+        : { cls: "pill-warn", text: t.status.stopped };
+    }
+    return { cls: "pill-ok", text: t.status.ready };
+  })();
+
+  const heroSubtitle =
+    mode === "hub"
+      ? t.dashboard.heroHubHostedAt
+      : mode === "worker"
+        ? t.dashboard.heroConnectedTo
+        : t.dashboard.heroLauncherReady;
+
+  return (
+    <div data-testid={`dashboard-mode-${mode}`}>
+      {/* Hero Card */}
+      <section className="hero-card" data-testid="dashboard-hero-card">
+        <div className="hero-header">
+          <div>
+            <div className="hero-badges">
+              <span className="pill pill-role" data-testid="dashboard-role-badge">
+                {roleBadgeLabel}
+              </span>
+              <span className={`pill ${statusPill.cls}`}>{statusPill.text}</span>
+              {hasWorkerOnHost && (
+                <span className="pill pill-neutral">
+                  {snapshot.config.mode === "control" ? t.status.control : t.status.readonly}
+                </span>
+              )}
+            </div>
+            <p className="muted" style={{ marginTop: 6 }}>
+              {heroSubtitle}
+            </p>
+          </div>
+        </div>
+
+        <div className="hero-url" data-testid="dashboard-hub-url">
+          {effectiveHubUrl || t.status.noPinnedHub}
+        </div>
+
+        {showNonTsWarning && (
+          <div className="alert alert-warn" style={{ marginBottom: 0 }}>
+            {t.status.nonTailscaleWarning}
+          </div>
+        )}
+        {workerConflict && (
+          <div className="alert alert-warn" style={{ marginBottom: 0 }}>
+            {t.status.workerConflictWarning}
+          </div>
+        )}
+
+        <div className="hero-actions">
+          <button
+            type="button"
+            className="btn btn-primary btn-hero"
+            disabled={!effectiveHubUrl}
+            onClick={onOpenWorkbench}
+            data-testid="open-workbench-btn"
+          >
+            {t.openWorkbench}
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-hero"
+            disabled={!effectiveHubUrl}
+            onClick={onOpenQr}
+            data-testid="open-qr-btn"
+          >
+            {t.mobileQrBtn}
+          </button>
+        </div>
+      </section>
+
+      {/* Role-Specific Health & Controls */}
+      {mode === "launcher" && (
+        <section className="card" data-testid="launcher-status-card">
+          <h2>{t.dashboard.tailscaleCardTitle}</h2>
+          <ul className="check-list">
+            <li>
+              <span>{t.status.tailscale}</span>
+              <span
+                className={`pill ${snapshot.tailscale.logged_in ? "pill-ok" : "pill-neutral"}`}
+              >
+                {snapshot.tailscale.logged_in
+                  ? t.status.loggedIn
+                  : snapshot.tailscale.installed
+                    ? t.status.loggedOut
+                    : t.status.optionalNotInstalled}
+              </span>
+            </li>
+            {snapshot.tailscale.self_node?.dns_name && (
+              <li>
+                <span>{t.status.magicDns}</span>
+                <code>{snapshot.tailscale.self_node.dns_name}</code>
+              </li>
+            )}
+          </ul>
+        </section>
+      )}
+
+      {mode === "hub" && (
+        <section className="card" data-testid="hub-role-card">
+          <h2>{t.dashboard.hubCardTitle}</h2>
+          {snapshot.hub_db.is_laptop && (
+            <div className="alert alert-warn">{t.setup.laptopWarning}</div>
+          )}
+          <div className="grid-cards">
+            <div className="stat-card">
+              <span className="label">{t.status.hubDb}</span>
+              <strong>
+                {snapshot.hub_db.initialized ? t.status.initialized : t.status.uninitialized}
+              </strong>
+              <span className="muted">{snapshot.hub_db.path}</span>
+            </div>
+            <div className="stat-card">
+              <span className="label">{t.status.hubService}</span>
+              <strong>
+                {snapshot.hub_service?.running ? t.status.running : t.status.stopped}
+              </strong>
+              <span className="muted">
+                {snapshot.hub_service?.detail || t.status.missing}
+              </span>
+            </div>
+          </div>
+
+          <div className="health-grid" style={{ marginTop: 10 }}>
+            <div>
+              <h3>{t.dashboard.hubBinariesCardTitle}</h3>
+              <ul className="check-list">
+                {[hubBin, hydraBin].map((b) => (
+                  <li key={b.id}>
+                    <code>{b.id}</code>
+                    <span className={`pill ${b.installed ? "pill-ok" : "pill-warn"}`}>
+                      {b.installed ? t.status.installed : t.status.missing}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+            <div>
+              <h3>{t.dashboard.tailscaleCardTitle}</h3>
+              <ul className="check-list">
+                <li>
+                  <span>{t.status.httpsCert}</span>
+                  <span
+                    className={`pill ${snapshot.tailscale.https_enabled ? "pill-ok" : "pill-warn"}`}
+                  >
+                    {snapshot.tailscale.https_enabled ? t.status.enabled : t.status.disabled}
+                  </span>
+                </li>
+                <li>
+                  <span>Serve</span>
+                  <span
+                    className={`pill ${
+                      Object.keys(snapshot.tailscale.serve_targets).length > 0
+                        ? "pill-ok"
+                        : "pill-warn"
+                    }`}
+                  >
+                    {Object.keys(snapshot.tailscale.serve_targets).length > 0
+                      ? t.status.enabled
+                      : t.status.disabled}
+                  </span>
+                </li>
+              </ul>
+            </div>
+          </div>
+
+          <div className="row-actions" style={{ marginTop: 12 }}>
+            {(!hubBin.installed || !hydraBin.installed) && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={busyAction !== null}
+                onClick={() => void handleInstallBins(["hub", "agent"])}
+              >
+                {t.dashboard.reinstallBinaries}
+              </button>
+            )}
+            {!snapshot.hub_service?.installed && (
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={busyAction !== null}
+                onClick={() => void handleRegisterHubService()}
+              >
+                {t.dashboard.installService}
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => onOpenWizard("hub")}
+            >
+              {t.setup.configureServe}
+            </button>
+          </div>
+        </section>
+      )}
+
+      {hasWorkerOnHost && (
+        <section className="card" data-testid="worker-role-card">
+          <div className="update-row">
+            <h2>{t.dashboard.serviceCardTitle}</h2>
+            <div className="row-actions">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={busyAction !== null}
+                onClick={() => void handleToggleMode()}
+              >
+                {t.dashboard.toggleMode}
+              </button>
+              {snapshot.service.installed ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleServiceAction("start")}
+                  >
+                    {t.dashboard.startService}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleServiceAction("restart")}
+                  >
+                    {t.dashboard.restartService}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleServiceAction("stop")}
+                  >
+                    {t.dashboard.stopService}
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={busyAction !== null}
+                  onClick={() => void handleRegisterAgentService()}
+                >
+                  {t.dashboard.installService}
+                </button>
+              )}
+            </div>
+          </div>
+          <p className="muted">{snapshot.service.detail}</p>
+
+          <div className="health-grid" style={{ marginTop: 10 }}>
+            <div>
+              <h3>{t.dashboard.binariesCardTitle}</h3>
+              <ul className="check-list">
+                {[agentBin, hydraBin].map((b) => (
+                  <li key={b.id}>
+                    <code>{b.id}</code>
+                    <span className={`pill ${b.installed ? "pill-ok" : "pill-warn"}`}>
+                      {b.installed ? t.status.installed : t.status.missing}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+              {(!agentBin.installed || !hydraBin.installed) && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  style={{ marginTop: 8 }}
+                  disabled={busyAction !== null}
+                  onClick={() => void handleInstallBins(["agent"])}
+                  data-testid="worker-install-bins-btn"
+                >
+                  {t.dashboard.reinstallBinaries}
+                </button>
+              )}
+            </div>
+
+            <div>
+              <h3>{t.dashboard.codingClisTitle}</h3>
+              <ul className="check-list" data-testid="coding-clis-list">
+                {snapshot.coding_clis.map((cli) => (
+                  <li key={cli.id}>
+                    <code>{cli.id}</code>
+                    <span
+                      className={`pill ${cli.installed ? "pill-ok" : "pill-neutral"}`}
+                      data-testid={`cli-pill-${cli.id}`}
+                    >
+                      {cli.installed ? t.status.installed : t.status.optionalNotInstalled}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+
+          {allCodingClisMissing(snapshot) && (
+            <div className="alert alert-info" style={{ marginTop: 10, marginBottom: 0 }}>
+              {t.dashboard.codingClisAllMissingHint}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Companion Self-Update Card */}
+      <UpdateCard
+        currentVersion={snapshot.companion_version || "0.1.0"}
+        channel={channel}
+        mirrorUrl={mirrorUrl}
+        proxyUrl={snapshot.companion_prefs?.update_proxy_url}
+        t={t}
+        onChannelChange={(ch) => void handleChannelChange(ch)}
+        onBanner={onBanner}
+        initialUpdateCheck={initialUpdateCheck}
+        initialApplyResult={initialApplyResult}
+      />
+
+      {/* Collapsible Settings / Advanced / Switch Role Drawer */}
+      <button
+        type="button"
+        className="drawer-toggle"
+        aria-expanded={settingsOpen}
+        onClick={() => setSettingsOpen((v) => !v)}
+        data-testid="settings-drawer-toggle"
+      >
+        <span>{t.dashboard.settingsDrawerToggle}</span>
+        <span>{settingsOpen ? "▴" : "▾"}</span>
+      </button>
+
+      {settingsOpen && (
+        <section className="drawer-panel" data-testid="settings-drawer">
+          {/* 1. Launcher Hub URL */}
+          <div className="drawer-section">
+            <h3>{t.dashboard.launcherUrlSection}</h3>
+            <form className="form-grid" onSubmit={handleSaveLauncherUrl}>
+              <label>
+                {t.wizard.launcherHubUrlLabel}
+                <input
+                  type="url"
+                  required
+                  value={launcherUrlInput}
+                  onChange={(e) => setLauncherUrlInput(e.target.value)}
+                />
+              </label>
+              {isNonTailscaleRemoteUrl(launcherUrlInput) && (
+                <div className="alert alert-warn" style={{ marginBottom: 0 }}>
+                  {t.status.nonTailscaleWarning}
+                </div>
+              )}
+              <div className="row-actions">
+                <button type="submit" className="btn btn-secondary" disabled={busyAction !== null}>
+                  {t.dashboard.saveLauncherUrl}
+                </button>
+              </div>
+            </form>
+          </div>
+
+          {/* 2. Worker workspace roots, CLIs & skills */}
+          {hasWorkerOnHost && (
+            <div className="drawer-section">
+              <h3>{t.config.rootsTitle}</h3>
+              <p className="muted">{t.config.rootsDesc}</p>
+              {snapshot.config.has_unrestricted_root && (
+                <div className="alert alert-danger">{t.config.rootSlashWarning}</div>
+              )}
+              <ul className="root-list" style={{ marginBottom: 8 }}>
+                {allowedRoots.length === 0 ? (
+                  <li className="muted">{t.config.noRoots}</li>
+                ) : (
+                  allowedRoots.map((r) => (
+                    <li key={r} className="root-item">
+                      <code>{r}</code>
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        onClick={() => setAllowedRoots(allowedRoots.filter((x) => x !== r))}
+                      >
+                        {t.config.remove}
+                      </button>
+                    </li>
+                  ))
+                )}
+              </ul>
+              <button type="button" className="btn btn-secondary" onClick={handleAddFolder}>
+                {t.config.addFolder}
+              </button>
+
+              <h3>{t.config.clisTitle}</h3>
+              <div className="cli-checks">
+                {ALL_CLIS.map((cli) => (
+                  <label key={cli} className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={enabledClis.includes(cli)}
+                      onChange={() =>
+                        setEnabledClis((prev) =>
+                          prev.includes(cli) ? prev.filter((x) => x !== cli) : [...prev, cli]
+                        )
+                      }
+                    />
+                    <code>{cli}</code>
+                  </label>
+                ))}
+              </div>
+
+              <div className="row-actions" style={{ marginTop: 8 }}>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={busyAction !== null}
+                  onClick={() => void handleSaveWorkerConfig()}
+                >
+                  {t.config.saveConfig}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => void handleSkills(false)}
+                >
+                  {t.config.skillsCheck}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => void handleSkills(true)}
+                >
+                  {t.config.skillsSync}
+                </button>
+              </div>
+              {skillsOutput && <pre className="output-pre">{skillsOutput}</pre>}
+            </div>
+          )}
+
+          {/* 3. Update channel / mirror / proxy */}
+          <div className="drawer-section">
+            <h3>{t.dashboard.updatePrefsSection}</h3>
+            <form className="form-grid" onSubmit={handleSaveNetworkPrefs}>
+              <label>
+                {t.wizard.mirrorLabel}
+                <input
+                  type="url"
+                  placeholder="https://mirror.example.com"
+                  value={mirrorUrl}
+                  onChange={(e) => setMirrorUrl(e.target.value)}
+                />
+              </label>
+              <label>
+                {t.wizard.proxyLabel}
+                <input
+                  type="text"
+                  placeholder={savedRedactedProxy || "http://127.0.0.1:7890"}
+                  value={proxyInput}
+                  onChange={(e) => setProxyInput(e.target.value)}
+                />
+              </label>
+              {savedRedactedProxy && (
+                <p className="muted" data-testid="redacted-proxy-display">
+                  {t.dashboard.currentProxyRedacted} <code>{savedRedactedProxy}</code>
+                </p>
+              )}
+              <div className="row-actions">
+                <button type="submit" className="btn btn-secondary" disabled={busyAction !== null}>
+                  {t.dashboard.saveUpdatePrefs}
+                </button>
+              </div>
+            </form>
+          </div>
+
+          {/* 4. Role switching, re-pairing & logs */}
+          <div className="drawer-section">
+            <h3>{t.dashboard.switchRoleSection}</h3>
+            <div className="row-actions">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => onOpenWizard("worker")}
+              >
+                {t.dashboard.repairWorkerBtn}
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => onOpenWizard("choose")}
+                data-testid="switch-role-wizard-btn"
+              >
+                {t.dashboard.switchRoleBtn}
+              </button>
+              <button type="button" className="btn btn-secondary" onClick={handleOpenLogs}>
+                {t.openLogs}
+              </button>
+            </div>
+          </div>
+        </section>
+      )}
+    </div>
+  );
+}
