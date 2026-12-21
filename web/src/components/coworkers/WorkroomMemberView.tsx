@@ -59,6 +59,7 @@ export interface WorkroomMemberViewProps {
   onOpenWorkspaceMountDiff: (mount: WorkroomWorkspaceMount) => void;
   onRequestUnlock: () => void;
   onOpenMobileRightRail?: () => void;
+  showRightRailButton?: boolean;
   initialHistorySessionId?: string;
 }
 
@@ -85,6 +86,7 @@ export function WorkroomMemberView({
   onOpenWorkspaceMountDiff,
   onRequestUnlock,
   onOpenMobileRightRail,
+  showRightRailButton,
   initialHistorySessionId = "live",
 }: WorkroomMemberViewProps) {
   const { t, locale } = useTranslation();
@@ -314,14 +316,16 @@ export function WorkroomMemberView({
               </button>
             )}
 
-            {onOpenMobileRightRail && (
+            {onOpenMobileRightRail && showRightRailButton !== false && (
               <button
                 type="button"
                 data-testid="member-view-right-rail-btn"
                 onClick={onOpenMobileRightRail}
                 aria-label={t("workroom.openRightRailAria")}
                 title={t("workroom.openRightRailAria")}
-                className="lg:hidden h-8 w-8 shrink-0 inline-flex items-center justify-center rounded-lg border border-line bg-surface hover:bg-hover text-fg-secondary transition"
+                className={`${
+                  showRightRailButton === true ? "inline-flex" : "lg:hidden inline-flex"
+                } h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-line bg-surface hover:bg-hover text-fg-secondary transition`}
               >
                 <SlidersHorizontal className="h-3.5 w-3.5" />
               </button>

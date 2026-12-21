@@ -46,6 +46,14 @@ import {
   type WorkroomCenterPerspective,
 } from "../components/coworkers/coworkersState.js";
 import {
+  LEFT_RAIL_COLLAPSED_STORAGE_KEY,
+  RIGHT_RAIL_COLLAPSED_STORAGE_KEY,
+  loadCoworkersRailPrefs,
+  resolveCoworkersRailLayout,
+  saveCoworkersRailPref,
+  type CoworkersRailPrefs,
+} from "../components/coworkers/coworkersRailLayout.js";
+import {
   coworkerCompositeKey,
   dispatchSignedCoworkerAction,
 } from "../components/coworkers/coworkerUtils.js";
@@ -72,6 +80,27 @@ export {
   type HistoricalMemberSessionOption,
   type WorkroomCenterPerspective,
 } from "../components/coworkers/coworkersState.js";
+
+export {
+  COWORKERS_MEDIUM_MIN_WIDTH,
+  COWORKERS_WIDE_MIN_WIDTH,
+  DEFAULT_COWORKERS_RAIL_PREFS,
+  LEFT_RAIL_COLLAPSED_STORAGE_KEY,
+  RIGHT_RAIL_COLLAPSED_STORAGE_KEY,
+  getRightRailToggleIndicator,
+  getWorkroomMiniLabel,
+  getWorkroomMiniStatusDotClass,
+  loadCoworkersRailPrefs,
+  resolveCoworkersRailLayout,
+  saveCoworkersRailPref,
+  type CoworkersContainerTier,
+  type CoworkersLeftRailMode,
+  type CoworkersRailLayout,
+  type CoworkersRailPrefs,
+  type CoworkersRightRailMode,
+  type RightRailStatusTone,
+  type RightRailToggleIndicator,
+} from "../components/coworkers/coworkersRailLayout.js";
 
 export async function refreshCoworkersView(opts: {
   subView: CoworkersSubView;
@@ -132,6 +161,9 @@ export interface CoworkersViewProps {
   initialMessages?: WorkroomMessage[];
   initialPerspective?: WorkroomCenterPerspective;
   initialInspectedMemberId?: string | null;
+  initialContainerWidth?: number | null;
+  initialLeftRailCollapsed?: boolean;
+  initialRightRailCollapsed?: boolean;
 }
 
 export function CoworkersView({
@@ -154,6 +186,9 @@ export function CoworkersView({
   initialMessages,
   initialPerspective = "feed",
   initialInspectedMemberId = null,
+  initialContainerWidth = null,
+  initialLeftRailCollapsed,
+  initialRightRailCollapsed,
 }: CoworkersViewProps) {
   const { t } = useTranslation();
   const activeMachine = useMemo(() => {
@@ -322,9 +357,107 @@ export function CoworkersView({
   const [newWorkroomInitialMemberIds, setNewWorkroomInitialMemberIds] = useState<string[]>([]);
   const [showRecruitModal, setShowRecruitModal] = useState(false);
 
-  // Mobile responsive drawers
+  // Overlay drawers (medium/narrow containers & mobile) + desktop collapsible rails
+  const rootContainerRef = useRef<HTMLDivElement | null>(null);
+  const [containerWidth, setContainerWidth] = useState<number | null>(initialContainerWidth);
+  const [railPrefs, setRailPrefs] = useState<CoworkersRailPrefs>(() => {
+    const stored = loadCoworkersRailPrefs();
+    return {
+      leftCollapsed: initialLeftRailCollapsed ?? stored.leftCollapsed,
+      rightCollapsed: initialRightRailCollapsed ?? stored.rightCollapsed,
+    };
+  });
   const [mobileLeftOpen, setMobileLeftOpen] = useState(false);
   const [mobileRightOpen, setMobileRightOpen] = useState(false);
+
+  const hasMachines = machines.length > 0;
+  useEffect(() => {
+    if (typeof initialContainerWidth === "number") {
+      setContainerWidth(initialContainerWidth);
+      return;
+    }
+    if (!hasMachines) return;
+    const el = rootContainerRef.current;
+    if (!el) return;
+
+    const measure = (nextWidth: number) => {
+      if (!Number.isFinite(nextWidth) || nextWidth <= 0) return;
+      const rounded = Math.round(nextWidth);
+      setContainerWidth((prev) => (prev === rounded ? prev : rounded));
+    };
+
+    measure(el.getBoundingClientRect().width);
+
+    if (typeof ResizeObserver === "undefined") {
+      return;
+    }
+    const observer = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const w = entry.contentRect?.width ?? el.getBoundingClientRect().width;
+        measure(w);
+      }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [initialContainerWidth, hasMachines]);
+
+  const railLayout = useMemo(
+    () => resolveCoworkersRailLayout(containerWidth, railPrefs),
+    [containerWidth, railPrefs]
+  );
+  const hasMeasuredContainer = containerWidth !== null;
+
+  useEffect(() => {
+    if (railLayout.tier === "wide") {
+      setMobileLeftOpen(false);
+      setMobileRightOpen(false);
+    }
+  }, [railLayout.tier]);
+
+  useEffect(() => {
+    if (!mobileLeftOpen && !mobileRightOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setMobileLeftOpen(false);
+        setMobileRightOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [mobileLeftOpen, mobileRightOpen]);
+
+  const handleCollapseLeftRail = useCallback(() => {
+    if (railLayout.tier !== "wide") return;
+    setRailPrefs((prev) => {
+      if (prev.leftCollapsed) return prev;
+      saveCoworkersRailPref(LEFT_RAIL_COLLAPSED_STORAGE_KEY, true);
+      return { ...prev, leftCollapsed: true };
+    });
+  }, [railLayout.tier]);
+
+  const handleExpandLeftRail = useCallback(() => {
+    if (railLayout.leftExpandUsesDrawer) {
+      setMobileLeftOpen(true);
+      return;
+    }
+    setRailPrefs((prev) => {
+      if (!prev.leftCollapsed) return prev;
+      saveCoworkersRailPref(LEFT_RAIL_COLLAPSED_STORAGE_KEY, false);
+      return { ...prev, leftCollapsed: false };
+    });
+  }, [railLayout.leftExpandUsesDrawer]);
+
+  const handleToggleRightRail = useCallback(() => {
+    if (railLayout.rightToggleUsesDrawer) {
+      setMobileRightOpen((open) => !open);
+      return;
+    }
+    setRailPrefs((prev) => {
+      const nextCollapsed = !prev.rightCollapsed;
+      saveCoworkersRailPref(RIGHT_RAIL_COLLAPSED_STORAGE_KEY, nextCollapsed);
+      return { ...prev, rightCollapsed: nextCollapsed };
+    });
+  }, [railLayout.rightToggleUsesDrawer]);
 
   // Shared busy state for signed room/member lifecycle actions
   const [roomActionBusy, setRoomActionBusy] = useState<string | null>(null);
@@ -349,12 +482,22 @@ export function CoworkersView({
     return selectedWorkroom.members[0] ?? null;
   }, [selectedWorkroom, inspectedMemberId]);
 
-  const isMemberImmersive =
+  const isMemberPerspective =
     machines.length > 0 &&
     subView === "workrooms" &&
     perspective === "member" &&
     Boolean(selectedWorkroom) &&
     Boolean(inspectedMember);
+
+  const isMemberImmersive = hasMeasuredContainer
+    ? isMemberPerspective && railLayout.isNarrowContainer
+    : isMemberPerspective;
+
+  const isRightRailVisible =
+    Boolean(selectedWorkroom) &&
+    (railLayout.rightToggleUsesDrawer
+      ? mobileRightOpen
+      : railLayout.rightRailMode === "expanded");
 
   const onMobileImmersiveChangeRef = useRef(onMobileImmersiveChange);
   onMobileImmersiveChangeRef.current = onMobileImmersiveChange;
@@ -539,28 +682,45 @@ export function CoworkersView({
 
   return (
     <div
+      ref={rootContainerRef}
       data-testid="coworkers-view"
-      className="h-full min-h-0 flex flex-col bg-canvas text-fg overflow-hidden"
+      data-container-tier={railLayout.tier}
+      className="relative h-full min-h-0 flex flex-col bg-canvas text-fg overflow-hidden"
     >
       {/* Top Bar */}
       <header
         data-testid="coworkers-top-bar"
         className={`shrink-0 border-b border-line-subtle bg-surface-subtle px-2.5 sm:px-3 py-1.5 flex-nowrap items-center justify-between gap-1.5 ${
-          isMemberImmersive ? "hidden lg:flex" : "flex"
+          isMemberImmersive
+            ? hasMeasuredContainer
+              ? "hidden"
+              : "hidden lg:flex"
+            : "flex"
         }`}
       >
         <div className="flex items-center gap-1.5 sm:gap-2.5 min-w-0">
-          {subView === "workrooms" && (
-            <button
-              type="button"
-              onClick={() => setMobileLeftOpen(true)}
-              aria-label={t("coworkers.openWorkroomsDrawerAria")}
-              data-testid="mobile-workrooms-drawer-btn"
-              className="md:hidden h-8 w-8 shrink-0 inline-flex items-center justify-center rounded-lg border border-line bg-surface text-fg-secondary hover:bg-hover transition"
-            >
-              <Menu className="h-4 w-4" />
-            </button>
-          )}
+          {subView === "workrooms" &&
+            (!hasMeasuredContainer || railLayout.showLeftDrawerTrigger) && (
+              <button
+                type="button"
+                onClick={() => setMobileLeftOpen(true)}
+                aria-label={t("coworkers.openWorkroomsDrawerAria")}
+                data-testid="mobile-workrooms-drawer-btn"
+                className={`relative ${
+                  hasMeasuredContainer ? "inline-flex" : "md:hidden inline-flex"
+                } h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-line bg-surface text-fg-secondary hover:bg-hover transition`}
+              >
+                <Menu className="h-4 w-4" />
+                {needsBossCount > 0 && (
+                  <span
+                    data-testid="mobile-workrooms-needs-boss-badge"
+                    className="absolute -top-1 -right-1 min-w-[14px] h-3.5 rounded-full bg-warning-solid px-1 text-[9px] font-bold text-fg dark:text-canvas flex items-center justify-center tabular-nums"
+                  >
+                    {needsBossCount > 9 ? "9+" : needsBossCount}
+                  </span>
+                )}
+              </button>
+            )}
           <Users className="hidden md:block h-4 w-4 text-accent-text shrink-0" />
           <h1 className="sr-only md:not-sr-only text-sm font-semibold text-fg truncate">
             {t("coworkers.title")}
@@ -791,35 +951,44 @@ export function CoworkersView({
       ) : (
         /* 3-Pane Workrooms Layout */
         <div className="flex-1 min-h-0 flex overflow-hidden relative">
-          {/* Desktop Left Rail */}
-          <aside
-            aria-label={t("coworkers.workroomsRailAria")}
-            data-testid="workrooms-left-rail"
-            className={`hidden ${
-              isMemberImmersive ? "lg:flex" : "md:flex"
-            } flex-col w-68 shrink-0 border-r border-line-subtle bg-surface-subtle overflow-hidden`}
-          >
-            <WorkroomsListRail
-              workrooms={workrooms}
-              groupedWorkrooms={groupedWorkrooms}
-              selectedWorkroomId={selectedWorkroomId}
-              writesDisabled={writesDisabled}
-              onSelectWorkroom={handleSelectWorkroom}
-              onNewWorkroom={openNewWorkroomModal}
-            />
-          </aside>
+          {/* Desktop / Container-Adaptive Left Rail (expanded w-68, collapsed w-12, or hidden 0px) */}
+          {railLayout.leftRailMode !== "hidden" && (
+            <aside
+              aria-label={t("coworkers.workroomsRailAria")}
+              data-testid="workrooms-left-rail"
+              className={`${
+                hasMeasuredContainer
+                  ? "flex"
+                  : `hidden ${isMemberImmersive ? "lg:flex" : "md:flex"}`
+              } flex-col ${
+                railLayout.leftRailMode === "collapsed" ? "w-12" : "w-68"
+              } shrink-0 border-r border-line-subtle bg-surface-subtle overflow-hidden`}
+            >
+              <WorkroomsListRail
+                workrooms={workrooms}
+                groupedWorkrooms={groupedWorkrooms}
+                selectedWorkroomId={selectedWorkroomId}
+                writesDisabled={writesDisabled}
+                onSelectWorkroom={handleSelectWorkroom}
+                onNewWorkroom={openNewWorkroomModal}
+                collapsed={railLayout.leftRailMode === "collapsed"}
+                onCollapseRail={railLayout.tier === "wide" ? handleCollapseLeftRail : undefined}
+                onExpandRail={handleExpandLeftRail}
+              />
+            </aside>
+          )}
 
-          {/* Mobile Left Drawer */}
+          {/* Left Overlay Drawer (medium / narrow containers & mobile) */}
           {mobileLeftOpen && (
-            <div className="md:hidden fixed inset-0 z-40 flex">
+            <div className="absolute inset-0 z-40 flex">
               <div
-                className="fixed inset-0 bg-black/50"
+                className="absolute inset-0 bg-overlay/50"
                 onClick={() => setMobileLeftOpen(false)}
                 aria-hidden="true"
               />
               <aside
                 aria-label={t("coworkers.workroomsDrawerAria")}
-                className="relative z-10 w-72 max-w-[85vw] h-full bg-surface-subtle border-r border-line flex flex-col"
+                className="relative z-10 w-72 max-w-[85%] h-full bg-surface-subtle border-r border-line flex flex-col shadow-2xl"
               >
                 <div className="shrink-0 flex items-center justify-between px-3 py-2 border-b border-line-subtle">
                   <span className="text-xs font-semibold text-fg">
@@ -889,11 +1058,14 @@ export function CoworkersView({
                     setPerspective("member");
                   }}
                   onOpenMobileRightRail={() => setMobileRightOpen(true)}
+                  isRightRailVisible={isRightRailVisible}
+                  onToggleRightRail={handleToggleRightRail}
                   onRunLifecycleAction={runRoomLifecycleAction}
                   onWorkroomUpdated={handleWorkroomUpdated}
                   onRoomActionErr={setRoomActionErr}
                   onRequestUnlock={onRequestUnlock}
-                  hideBarOnMobile={isMemberImmersive}
+                  hideBarOnMobile={!hasMeasuredContainer && isMemberImmersive}
+                  hideBarCompletely={hasMeasuredContainer && isMemberImmersive}
                 />
 
                 {/* Center Body: Room Feed OR Live Member View */}
@@ -952,18 +1124,23 @@ export function CoworkersView({
                     onOpenWorkspaceMountDiff={handleOpenWorkspaceMountDiff}
                     onRequestUnlock={onRequestUnlock}
                     onOpenMobileRightRail={() => setMobileRightOpen(true)}
+                    showRightRailButton={
+                      hasMeasuredContainer ? railLayout.isNarrowContainer : undefined
+                    }
                   />
                 )}
               </>
             )}
           </main>
 
-          {/* Desktop Right Rail */}
-          {selectedWorkroom && (
+          {/* Desktop / Container-Adaptive Right Rail (expanded w-76 or hidden 0px) */}
+          {selectedWorkroom && railLayout.rightRailMode === "expanded" && (
             <aside
               aria-label={t("coworkers.rightRailAria")}
               data-testid="workrooms-right-rail"
-              className="hidden lg:flex flex-col w-76 shrink-0 min-h-0 border-l border-line-subtle bg-surface-subtle overflow-y-auto p-2.5"
+              className={`${
+                hasMeasuredContainer ? "flex" : "hidden lg:flex"
+              } flex-col w-76 shrink-0 min-h-0 border-l border-line-subtle bg-surface-subtle overflow-y-auto p-2.5`}
             >
               <WorkroomRightRail
                 client={client}
@@ -982,17 +1159,17 @@ export function CoworkersView({
             </aside>
           )}
 
-          {/* Mobile / Tablet Right Drawer */}
+          {/* Right Overlay Drawer (medium / narrow containers & mobile) */}
           {mobileRightOpen && selectedWorkroom && (
-            <div className="lg:hidden fixed inset-0 z-40 flex justify-end">
+            <div className="absolute inset-0 z-40 flex justify-end">
               <div
-                className="fixed inset-0 bg-black/50"
+                className="absolute inset-0 bg-overlay/50"
                 onClick={() => setMobileRightOpen(false)}
                 aria-hidden="true"
               />
               <aside
                 aria-label={t("coworkers.rightDrawerAria")}
-                className="relative z-10 w-80 max-w-[90vw] h-full bg-surface-subtle border-l border-line flex flex-col"
+                className="relative z-10 w-80 max-w-[90%] h-full bg-surface-subtle border-l border-line flex flex-col shadow-2xl"
               >
                 <div className="shrink-0 flex items-center justify-between px-3 py-2 border-b border-line-subtle">
                   <span className="text-xs font-semibold text-fg">

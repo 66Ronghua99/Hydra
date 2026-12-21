@@ -549,6 +549,17 @@ describe("i18n component switchers & zh-CN rendering boundary", () => {
       "Worktree: /Users/cory/.hydra/worktrees/rm-1/Hydra · Source: /Users/cory/codes/Hydra"
     );
 
+    // Verify collapsible rail EN/zh-CN labels & right-rail summary strings
+    expect(translate("en", "workrooms.collapseRail")).toBe("Collapse workrooms");
+    expect(translate("zh-CN", "workrooms.collapseRail")).toBe("折叠协作室列表");
+    expect(translate("en", "workrooms.expandRail")).toBe("Expand workrooms");
+    expect(translate("zh-CN", "workrooms.expandRail")).toBe("展开协作室列表");
+    expect(translate("en", "workroom.collapseRightRail")).toBe("Hide members & workspaces");
+    expect(translate("zh-CN", "workroom.collapseRightRail")).toBe("收起成员与工作区");
+    expect(
+      translate("zh-CN", "workroom.rightRailToggleRunningSummary", { members: 3, running: 1 })
+    ).toBe("成员与工作区（3 位成员 · 1 运行中）");
+
     const feedHtml = renderToStaticMarkup(
       React.createElement(
         I18nProvider,

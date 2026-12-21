@@ -24,14 +24,22 @@ import {
 } from "../hooks/useCoworkerNotifications.js";
 import {
   CoworkersView,
+  LEFT_RAIL_COLLAPSED_STORAGE_KEY,
+  RIGHT_RAIL_COLLAPSED_STORAGE_KEY,
   appendUniqueWorkroomMessage,
   applyMemberStatusToWorkroom,
   applyWorkroomMessageToList,
   buildMemberSessionSummary,
   getHistoricalMemberSessions,
+  getRightRailToggleIndicator,
+  getWorkroomMiniLabel,
+  getWorkroomMiniStatusDotClass,
+  loadCoworkersRailPrefs,
   markRoomMessageSeen,
   mergeWorkroomInList,
   refreshCoworkersView,
+  resolveCoworkersRailLayout,
+  saveCoworkersRailPref,
 } from "./CoworkersView.js";
 
 function createMockClient(): HydraClient {
@@ -249,7 +257,7 @@ describe("CoworkersView 3-pane assembly & states", () => {
     expect(html).toContain("Need your sign-off before rolling out v0.9.");
     // Mobile responsive drawer buttons exist & top/stage bars stay single-row
     expect(html).toContain('data-testid="mobile-workrooms-drawer-btn"');
-    expect(html).toContain('data-testid="mobile-right-rail-btn"');
+    expect(html).toContain('data-testid="toggle-right-rail-btn"');
     expect(html).toMatch(/<header[^>]*data-testid="coworkers-top-bar"[^>]*flex-nowrap/);
     expect(html).not.toMatch(/<header[^>]*data-testid="coworkers-top-bar"[^>]*flex-wrap/);
     expect(html).toMatch(/<div[^>]*data-testid="workroom-stage-header"[^>]*flex-nowrap/);
@@ -821,5 +829,270 @@ describe("CoworkersView state helpers", () => {
     });
     expect(loadAll).toHaveBeenCalledTimes(1);
     expect(loadWorkroomDetail).not.toHaveBeenCalled();
+  });
+});
+
+describe("Coworkers collapsible rails & 3-tier container-responsive layout", () => {
+  it("resolves 3-tier container breakpoints (>=1060, 760-1059, <760) and restores wide prefs without mutation", () => {
+    const defaultPrefs = { leftCollapsed: false, rightCollapsed: false };
+    const customPrefs = { leftCollapsed: true, rightCollapsed: true };
+
+    // 1. SSR / unmeasured falls back to wide tier
+    expect(resolveCoworkersRailLayout(null, defaultPrefs)).toEqual({
+      tier: "wide",
+      leftRailMode: "expanded",
+      leftExpandUsesDrawer: false,
+      showLeftDrawerTrigger: false,
+      rightRailMode: "expanded",
+      rightToggleUsesDrawer: false,
+      isNarrowContainer: false,
+    });
+
+    // 2. Wide (>=1060px) honors persisted desktop preferences
+    expect(resolveCoworkersRailLayout(1280, defaultPrefs)).toMatchObject({
+      tier: "wide",
+      leftRailMode: "expanded",
+      rightRailMode: "expanded",
+      leftExpandUsesDrawer: false,
+      rightToggleUsesDrawer: false,
+    });
+    expect(resolveCoworkersRailLayout(1060, customPrefs)).toMatchObject({
+      tier: "wide",
+      leftRailMode: "collapsed",
+      rightRailMode: "hidden",
+      leftExpandUsesDrawer: false,
+      rightToggleUsesDrawer: false,
+    });
+
+    // 3. Medium (760..1059px) auto-yields left to 48px slim strip + right to 0px (both use overlay drawers)
+    expect(resolveCoworkersRailLayout(1059, defaultPrefs)).toEqual({
+      tier: "medium",
+      leftRailMode: "collapsed",
+      leftExpandUsesDrawer: true,
+      showLeftDrawerTrigger: false,
+      rightRailMode: "hidden",
+      rightToggleUsesDrawer: true,
+      isNarrowContainer: false,
+    });
+    expect(resolveCoworkersRailLayout(760, defaultPrefs)).toMatchObject({
+      tier: "medium",
+      leftRailMode: "collapsed",
+      rightRailMode: "hidden",
+      isNarrowContainer: false,
+    });
+
+    // 4. Narrow (<760px) hides both rails to 0px and enables top-bar drawer trigger + narrow immersive mode
+    expect(resolveCoworkersRailLayout(759, defaultPrefs)).toEqual({
+      tier: "narrow",
+      leftRailMode: "hidden",
+      leftExpandUsesDrawer: true,
+      showLeftDrawerTrigger: true,
+      rightRailMode: "hidden",
+      rightToggleUsesDrawer: true,
+      isNarrowContainer: true,
+    });
+
+    // 5. Returning to wide (>=1060px) restores untouched user preferences seamlessly
+    expect(defaultPrefs).toEqual({ leftCollapsed: false, rightCollapsed: false });
+    expect(resolveCoworkersRailLayout(1100, defaultPrefs)).toMatchObject({
+      tier: "wide",
+      leftRailMode: "expanded",
+      rightRailMode: "expanded",
+    });
+  });
+
+  it("persists rail preferences under Hydra-only localStorage keys and degrades safely when storage throws", () => {
+    const store = new Map<string, string>();
+    const memStorage: Pick<Storage, "getItem" | "setItem"> = {
+      getItem: (k) => store.get(k) ?? null,
+      setItem: (k, v) => {
+        store.set(k, v);
+      },
+    };
+
+    expect(loadCoworkersRailPrefs(memStorage)).toEqual({
+      leftCollapsed: false,
+      rightCollapsed: false,
+    });
+
+    saveCoworkersRailPref(LEFT_RAIL_COLLAPSED_STORAGE_KEY, true, memStorage);
+    saveCoworkersRailPref(RIGHT_RAIL_COLLAPSED_STORAGE_KEY, true, memStorage);
+    expect(store.get("hydra.coworkers.leftRailCollapsed")).toBe("1");
+    expect(store.get("hydra.coworkers.rightRailCollapsed")).toBe("1");
+    expect(loadCoworkersRailPrefs(memStorage)).toEqual({
+      leftCollapsed: true,
+      rightCollapsed: true,
+    });
+
+    saveCoworkersRailPref(LEFT_RAIL_COLLAPSED_STORAGE_KEY, false, memStorage);
+    expect(store.get("hydra.coworkers.leftRailCollapsed")).toBe("0");
+    expect(loadCoworkersRailPrefs(memStorage)).toEqual({
+      leftCollapsed: false,
+      rightCollapsed: true,
+    });
+
+    // Throwing / disabled storage must degrade safely to defaults without crashing
+    const throwingStorage: Pick<Storage, "getItem" | "setItem"> = {
+      getItem: () => {
+        throw new Error("SecurityError");
+      },
+      setItem: () => {
+        throw new Error("QuotaExceededError");
+      },
+    };
+    expect(loadCoworkersRailPrefs(throwingStorage)).toEqual({
+      leftCollapsed: false,
+      rightCollapsed: false,
+    });
+    expect(() =>
+      saveCoworkersRailPref(LEFT_RAIL_COLLAPSED_STORAGE_KEY, true, throwingStorage)
+    ).not.toThrow();
+  });
+
+  it("derives compact workroom mini labels, status dots, and right-rail micro-indicator priority accurately", () => {
+    expect(getWorkroomMiniLabel("研发协作室")).toBe("研");
+    expect(getWorkroomMiniLabel("Release Blocker Triage")).toBe("RB");
+    expect(getWorkroomMiniLabel("Mega-Cooking Hydra")).toBe("MC");
+    expect(getWorkroomMiniLabel("Hydra")).toBe("HY");
+    expect(getWorkroomMiniLabel("   ")).toBe("?");
+
+    expect(
+      getWorkroomMiniStatusDotClass({ status: "paused", needs_owner_attention: true })
+    ).toBe("bg-warning-solid animate-pulse");
+    expect(
+      getWorkroomMiniStatusDotClass({ status: "active", needs_owner_attention: false })
+    ).toBe("bg-info-solid");
+    expect(
+      getWorkroomMiniStatusDotClass({ status: "completed", needs_owner_attention: false })
+    ).toBe("bg-success-solid");
+    expect(
+      getWorkroomMiniStatusDotClass({ status: "archived", needs_owner_attention: true })
+    ).toBe("bg-fg-faint");
+
+    // Priority: error > running > waiting_input > null
+    expect(
+      getRightRailToggleIndicator([
+        { status: "idle" },
+        { status: "waiting_input" },
+        { status: "running" },
+        { status: "error" },
+      ])
+    ).toEqual({ memberCount: 4, runningCount: 1, statusTone: "error" });
+    expect(
+      getRightRailToggleIndicator([{ status: "waiting_input" }, { status: "running" }])
+    ).toEqual({ memberCount: 2, runningCount: 1, statusTone: "running" });
+    expect(
+      getRightRailToggleIndicator([{ status: "idle" }, { status: "waiting_input" }])
+    ).toEqual({ memberCount: 2, runningCount: 0, statusTone: "waiting_input" });
+    expect(getRightRailToggleIndicator([{ status: "idle" }])).toEqual({
+      memberCount: 1,
+      runningCount: 0,
+      statusTone: null,
+    });
+  });
+
+  it("renders wide (manual collapse), medium (auto-yield), and narrow (split/mobile) container tiers cleanly with zero hardcoded colors", () => {
+    // 1. Wide container with manual left collapse + right collapse
+    const wideCollapsedHtml = renderToStaticMarkup(
+      <CoworkersView
+        client={createMockClient()}
+        vault={createMockVault()}
+        machines={[mockOnlineMachine]}
+        selectedMachineId="m1"
+        onRequestUnlock={vi.fn()}
+        initialWorkrooms={mockWorkrooms}
+        initialCoworkers={mockCoworkers}
+        initialSelectedWorkroomId="wr-needs-boss"
+        initialMessages={mockMessages}
+        initialContainerWidth={1280}
+        initialLeftRailCollapsed={true}
+        initialRightRailCollapsed={true}
+      />
+    );
+    expect(wideCollapsedHtml).toContain('data-container-tier="wide"');
+    expect(wideCollapsedHtml).toContain('data-testid="workrooms-left-rail-collapsed"');
+    expect(wideCollapsedHtml).toContain('data-testid="expand-left-rail-btn"');
+    expect(wideCollapsedHtml).toContain('data-testid="workroom-mini-item-wr-needs-boss"');
+    expect(wideCollapsedHtml).toContain('data-testid="workroom-mini-item-wr-active"');
+    expect(wideCollapsedHtml).not.toContain('data-testid="workrooms-right-rail"');
+    expect(wideCollapsedHtml).toContain('data-testid="toggle-right-rail-btn"');
+    expect(wideCollapsedHtml).toContain('aria-pressed="false"');
+    expect(wideCollapsedHtml).toContain('data-testid="toggle-right-rail-member-count"');
+    expect(wideCollapsedHtml).toContain('data-testid="toggle-right-rail-dot-running"');
+    expect(wideCollapsedHtml).not.toContain('data-testid="mobile-workrooms-drawer-btn"');
+
+    // 2. Medium container (860px) auto-yields left to 48px slim rail and right to 0px even when prefs are expanded
+    const mediumHtml = renderToStaticMarkup(
+      <CoworkersView
+        client={createMockClient()}
+        vault={createMockVault()}
+        machines={[mockOnlineMachine]}
+        selectedMachineId="m1"
+        onRequestUnlock={vi.fn()}
+        initialWorkrooms={mockWorkrooms}
+        initialCoworkers={mockCoworkers}
+        initialSelectedWorkroomId="wr-needs-boss"
+        initialMessages={mockMessages}
+        initialContainerWidth={860}
+        initialLeftRailCollapsed={false}
+        initialRightRailCollapsed={false}
+      />
+    );
+    expect(mediumHtml).toContain('data-container-tier="medium"');
+    expect(mediumHtml).toContain('data-testid="workrooms-left-rail-collapsed"');
+    expect(mediumHtml).not.toContain('data-testid="workrooms-right-rail"');
+    expect(mediumHtml).not.toContain('data-testid="mobile-workrooms-drawer-btn"');
+
+    // 3. Narrow container (620px split pane) hides both inline rails, shows top-bar drawer button with Needs Boss badge,
+    //    and hides top/stage chrome in Member View while keeping member-view-right-rail-btn visible
+    const narrowFeedHtml = renderToStaticMarkup(
+      <CoworkersView
+        client={createMockClient()}
+        vault={createMockVault()}
+        machines={[mockOnlineMachine]}
+        selectedMachineId="m1"
+        onRequestUnlock={vi.fn()}
+        initialWorkrooms={mockWorkrooms}
+        initialCoworkers={mockCoworkers}
+        initialSelectedWorkroomId="wr-needs-boss"
+        initialMessages={mockMessages}
+        initialContainerWidth={620}
+      />
+    );
+    expect(narrowFeedHtml).toContain('data-container-tier="narrow"');
+    expect(narrowFeedHtml).not.toContain('data-testid="workrooms-left-rail"');
+    expect(narrowFeedHtml).not.toContain('data-testid="workrooms-right-rail"');
+    expect(narrowFeedHtml).toContain('data-testid="mobile-workrooms-drawer-btn"');
+    expect(narrowFeedHtml).toContain('data-testid="mobile-workrooms-needs-boss-badge"');
+
+    const narrowMemberHtml = renderToStaticMarkup(
+      <CoworkersView
+        client={createMockClient()}
+        vault={createMockVault()}
+        machines={[mockOnlineMachine]}
+        selectedMachineId="m1"
+        onRequestUnlock={vi.fn()}
+        initialWorkrooms={mockWorkrooms}
+        initialCoworkers={mockCoworkers}
+        initialSelectedWorkroomId="wr-needs-boss"
+        initialMessages={mockMessages}
+        initialPerspective="member"
+        initialInspectedMemberId="staff-eng"
+        initialContainerWidth={620}
+      />
+    );
+    expect(narrowMemberHtml).toMatch(/<header[^>]*data-testid="coworkers-top-bar"[^>]*hidden/);
+    expect(narrowMemberHtml).not.toMatch(/<header[^>]*data-testid="coworkers-top-bar"[^>]*lg:flex/);
+    expect(narrowMemberHtml).toMatch(/<div[^>]*data-testid="workroom-stage-header"[^>]*hidden/);
+    expect(narrowMemberHtml).toContain('data-testid="member-view-right-rail-btn"');
+    expect(narrowMemberHtml).not.toMatch(
+      /<button[^>]*data-testid="member-view-right-rail-btn"[^>]*lg:hidden/
+    );
+
+    // Semantic theme token hygiene across all rendered views
+    for (const html of [wideCollapsedHtml, mediumHtml, narrowFeedHtml, narrowMemberHtml]) {
+      expect(html).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+      expect(html).not.toMatch(/\b(slate|gray|zinc|neutral|stone)-\d{2,3}\b/);
+    }
   });
 });

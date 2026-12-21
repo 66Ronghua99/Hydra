@@ -43,6 +43,9 @@ export const ZH_CN_COWORKERS: Record<keyof typeof EN_COWORKERS, string> = {
   // WorkroomsListRail
   "workrooms.listHeader": "协作室 ({{count}})",
   "workrooms.newShort": "新建",
+  "workrooms.collapseRail": "折叠协作室列表",
+  "workrooms.expandRail": "展开协作室列表",
+  "workrooms.collapsedRailAria": "协作室快捷切换栏",
   "workrooms.group.needsBoss": "待拍板",
   "workrooms.group.needsBossAria": "待拍板协作室",
   "workrooms.group.active": "活跃中",
@@ -92,6 +95,10 @@ export const ZH_CN_COWORKERS: Record<keyof typeof EN_COWORKERS, string> = {
   "workroom.settings.errUpdate": "更新协作室设置失败",
   "workroom.dismissErrorAria": "忽略协作室错误",
   "workroom.openRightRailAria": "打开成员与工作区面板",
+  "workroom.collapseRightRail": "收起成员与工作区",
+  "workroom.expandRightRail": "展开成员与工作区",
+  "workroom.rightRailToggleSummary": "成员与工作区（{{members}} 位成员）",
+  "workroom.rightRailToggleRunningSummary": "成员与工作区（{{members}} 位成员 · {{running}} 运行中）",
 
   // RoomFeedPanel
   "feed.banner.completedTitle": "协作室已完成 — 等待验收",
