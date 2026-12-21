@@ -184,18 +184,32 @@ export function selectMachinesToHydrateCoworkerAttention(
   return toFetch;
 }
 
+export function createCoworkerHydrationTracker(): CoworkerHydrationTracker {
+  return {
+    syncGeneration: -1,
+    hydratedMachineIds: new Set(),
+  };
+}
+
 export async function hydrateOnlineMachinesNeedsBoss(
   tracker: CoworkerHydrationTracker,
   onlineMachineIds: ReadonlyArray<string>,
   syncGeneration: number,
-  refreshMachine: (machineId: string) => Promise<void>
+  refreshMachine: (machineId: string) => Promise<boolean>
 ): Promise<string[]> {
   const toFetch = selectMachinesToHydrateCoworkerAttention(
     tracker,
     onlineMachineIds,
     syncGeneration
   );
-  await Promise.all(toFetch.map((machineId) => refreshMachine(machineId)));
+  await Promise.all(
+    toFetch.map(async (machineId) => {
+      const ok = await refreshMachine(machineId);
+      if (!ok && tracker.syncGeneration === syncGeneration) {
+        tracker.hydratedMachineIds.delete(machineId);
+      }
+    })
+  );
   return toFetch;
 }
 
@@ -210,7 +224,7 @@ export interface UseCoworkerNotificationsOptions {
 
 export interface UseCoworkerNotificationsResult {
   coworkersNeedsBossByMachine: Record<string, number>;
-  refreshMachineNeedsBoss: (machineId: string) => Promise<void>;
+  refreshMachineNeedsBoss: (machineId: string) => Promise<boolean>;
   handleCoworkersNeedsBossCountChange: (
     machineId: string,
     count: number,
@@ -239,40 +253,35 @@ export function useCoworkerNotifications(
   const epochRef = useRef(0);
   const reqSeqRef = useRef<Record<string, number>>({});
   const attentionByMachineRef = useRef<Record<string, Record<string, boolean>>>({});
-  const hydrationTrackerRef = useRef<CoworkerHydrationTracker>({
-    syncGeneration: -1,
-    hydratedMachineIds: new Set(),
-  });
+  const hydrationTrackerRef = useRef<CoworkerHydrationTracker>(createCoworkerHydrationTracker());
 
   const reset = useCallback(() => {
     epochRef.current += 1;
     reqSeqRef.current = {};
     attentionByMachineRef.current = {};
-    hydrationTrackerRef.current = {
-      syncGeneration: -1,
-      hydratedMachineIds: new Set(),
-    };
+    hydrationTrackerRef.current = createCoworkerHydrationTracker();
     setCoworkersNeedsBossByMachine({});
   }, []);
 
   useEffect(() => {
     return () => {
       epochRef.current += 1;
+      hydrationTrackerRef.current = createCoworkerHydrationTracker();
     };
   }, []);
 
   const refreshMachineNeedsBoss = useCallback(
-    async (machineId: string) => {
-      if (!machineId) return;
+    async (machineId: string): Promise<boolean> => {
+      if (!machineId) return true;
       const epoch = epochRef.current;
       const seq = (reqSeqRef.current[machineId] ?? 0) + 1;
       reqSeqRef.current[machineId] = seq;
       try {
         const resp = await client.listWorkrooms(machineId, { include_archived: false });
         if (epoch !== epochRef.current || seq !== reqSeqRef.current[machineId]) {
-          return;
+          return true;
         }
-        if (resp.error || !resp.payload) return;
+        if (resp.error || !resp.payload) return false;
         const rooms = resp.payload.workrooms ?? [];
         const map = buildAttentionMapFromWorkrooms(rooms);
         attentionByMachineRef.current[machineId] = map;
@@ -280,8 +289,10 @@ export function useCoworkerNotifications(
         setCoworkersNeedsBossByMachine((prev) =>
           prev[machineId] === count ? prev : { ...prev, [machineId]: count }
         );
+        return true;
       } catch {
-        // Fail silently on transient offline/RPC errors
+        // Fail silently on transient offline/RPC errors; signal failure so hydration can retry
+        return false;
       }
     },
     [client]
@@ -365,10 +376,7 @@ export function useCoworkerNotifications(
   // Initial, reconnect, and newly-online hydration across all online machines
   useEffect(() => {
     if (!authenticated) {
-      hydrationTrackerRef.current = {
-        syncGeneration: -1,
-        hydratedMachineIds: new Set(),
-      };
+      hydrationTrackerRef.current = createCoworkerHydrationTracker();
       return;
     }
     const onlineIds = onlineMachineIdsKey ? onlineMachineIdsKey.split("\0") : [];
