@@ -472,11 +472,17 @@ export function resolveActiveProjectContext(
 export function resolveRightFileTreeProjectContext(
   state: WorkbenchState,
   manualProjectCtx: ActiveProjectContext | null,
-  fallbackProject: ActiveProjectContext | null
+  fallbackProject: ActiveProjectContext | null,
+  activeWorkroomProjectCtx: ActiveProjectContext | null = null
 ): ActiveProjectContext | null {
+  const focusedTab = getActiveTab(state);
+  const focusedTabCtx = projectContextFromTab(focusedTab);
+  const coworkersCtx =
+    focusedTab?.kind === "coworkers" ? activeWorkroomProjectCtx : null;
   return (
-    resolveFocusedTabProjectContext(state) ??
+    focusedTabCtx ??
     manualProjectCtx ??
+    coworkersCtx ??
     resolveActiveProjectContext(state) ??
     fallbackProject ??
     null

@@ -1237,6 +1237,90 @@ describe("WorkroomRightRail", () => {
     expect(html).toContain("Git Diff");
   });
 
+  it("clearly indicates isolated worktree path and dual-path tooltip on workspace card while keeping non-worktree mounts unchanged", () => {
+    const isolatedPath = "/Users/dev/.hydra/worktrees/rm-1/hydra";
+    const sourcePath = "/Users/dev/codes/hydra";
+    const plainPath = "/Users/dev/codes/docs-site";
+    const fallbackWtPath = "/Users/dev/codes/shared-lib";
+
+    const room = makeWorkroom({
+      workspaces: [
+        {
+          id: "ws-isolated",
+          path: sourcePath,
+          label: "hydra",
+          access: "rw",
+          is_primary: true,
+          git_worktree: {
+            enabled: true,
+            branch: "workroom/rm-1",
+            base_ref: "dev",
+            worktree_path: isolatedPath,
+          },
+        },
+        {
+          id: "ws-plain",
+          path: plainPath,
+          label: "docs-site",
+          access: "ro",
+          is_primary: false,
+        },
+        {
+          id: "ws-wt-no-path",
+          path: fallbackWtPath,
+          label: "shared-lib",
+          access: "rw",
+          is_primary: false,
+          git_worktree: {
+            enabled: true,
+            branch: "workroom/shared",
+          },
+        },
+      ],
+    });
+
+    const html = renderToStaticMarkup(
+      <WorkroomRightRail
+        client={makeStubClient()}
+        vault={makeStubVault()}
+        machineId="m1"
+        workroom={room}
+        availableCoworkers={[]}
+        onInspectMember={vi.fn()}
+        onBrowseWorkspace={vi.fn()}
+        onOpenWorkspaceDiff={vi.fn()}
+        onRequestUnlock={vi.fn()}
+      />
+    );
+
+    // Isolated worktree card shows effective worktree short path, Isolated badge, and dual-path aria-label
+    expect(html).toContain('data-testid="rail-workspace-path-ws-isolated"');
+    expect(html).toContain("…/rm-1/hydra");
+    expect(html).not.toContain(">…/codes/hydra<");
+    expect(html).toContain('data-testid="rail-workspace-isolated-badge-ws-isolated"');
+    expect(html).toContain(">Isolated<");
+    expect(html).toContain(
+      `aria-label="Worktree: ${isolatedPath} · Source: ${sourcePath}"`
+    );
+
+    // Non-worktree mount remains unchanged: shows source path with native title and no worktree/isolated badges
+    expect(html).toContain('data-testid="rail-workspace-path-ws-plain"');
+    expect(html).toContain(`title="${plainPath}"`);
+    expect(html).toContain("…/codes/docs-site");
+    expect(html).not.toContain('data-testid="rail-workspace-worktree-ws-plain"');
+    expect(html).not.toContain('data-testid="rail-workspace-isolated-badge-ws-plain"');
+
+    // Worktree enabled without distinct worktree_path falls back cleanly to mount.path without Isolated badge
+    expect(html).toContain('data-testid="rail-workspace-path-ws-wt-no-path"');
+    expect(html).toContain(`title="${fallbackWtPath}"`);
+    expect(html).toContain('data-testid="rail-workspace-worktree-ws-wt-no-path"');
+    expect(html).not.toContain('data-testid="rail-workspace-isolated-badge-ws-wt-no-path"');
+
+    // Semantic theme token hygiene on isolated worktree card
+    expect(html).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+    expect(html).not.toMatch(/\b(slate|gray|zinc|neutral|stone)-\d{2,3}\b/);
+  });
+
   it("parses @mention body routing, delivery status, and member unread backlog accurately", () => {
     const room = makeWorkroom({
       lead_coworker_id: "staff-eng",

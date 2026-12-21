@@ -108,6 +108,14 @@ export interface CoworkersViewProps {
     mount: WorkroomWorkspaceMount;
     effectivePath: string;
   }) => void;
+  onActiveWorkspaceChange?: (
+    ctx: {
+      machineId: string;
+      roomId: string;
+      mount: WorkroomWorkspaceMount;
+      effectivePath: string;
+    } | null
+  ) => void;
   onOpenFileLink?: (opts: {
     machineId: string;
     projectPath: string;
@@ -135,6 +143,7 @@ export function CoworkersView({
   onNeedsBossCountChange,
   onBrowseWorkspace,
   onOpenWorkspaceDiff,
+  onActiveWorkspaceChange,
   onOpenFileLink,
   syncGeneration = 0,
   onMobileImmersiveChange,
@@ -348,6 +357,41 @@ export function CoworkersView({
 
   const onMobileImmersiveChangeRef = useRef(onMobileImmersiveChange);
   onMobileImmersiveChangeRef.current = onMobileImmersiveChange;
+
+  const onActiveWorkspaceChangeRef = useRef(onActiveWorkspaceChange);
+  onActiveWorkspaceChangeRef.current = onActiveWorkspaceChange;
+
+  const activePrimaryWorkspace = useMemo(() => {
+    if (subView !== "workrooms" || !activeMachineId || !selectedWorkroom) {
+      return null;
+    }
+    const primary = getWorkroomPrimaryWorkspace(selectedWorkroom);
+    const effectivePath = resolveEffectiveWorkspacePath(primary);
+    if (!primary || !effectivePath) return null;
+    return {
+      machineId: activeMachineId,
+      roomId: selectedWorkroom.id,
+      mount: primary,
+      effectivePath,
+    };
+  }, [subView, activeMachineId, selectedWorkroom]);
+
+  const activePrimaryWorkspaceKey = activePrimaryWorkspace
+    ? `${activePrimaryWorkspace.machineId}:${activePrimaryWorkspace.roomId}:${activePrimaryWorkspace.mount.id}:${activePrimaryWorkspace.effectivePath}:${activePrimaryWorkspace.mount.label}`
+    : "";
+
+  const activePrimaryWorkspaceRef = useRef(activePrimaryWorkspace);
+  activePrimaryWorkspaceRef.current = activePrimaryWorkspace;
+
+  useEffect(() => {
+    onActiveWorkspaceChangeRef.current?.(activePrimaryWorkspaceRef.current);
+  }, [activePrimaryWorkspaceKey]);
+
+  useEffect(() => {
+    return () => {
+      onActiveWorkspaceChangeRef.current?.(null);
+    };
+  }, []);
 
   useEffect(() => {
     if (perspective === "member" && selectedWorkroom && selectedWorkroom.members.length === 0) {
