@@ -44,7 +44,7 @@ export function QrModal({ open, hubUrl, t, onClose }: QrModalProps) {
             {t.close}
           </button>
         </div>
-        <HubQrCard hubUrl={hubUrl} t={t} />
+        <HubQrCard hubUrl={hubUrl} t={t} hideTitle />
       </div>
     </div>
   );

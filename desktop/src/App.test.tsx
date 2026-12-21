@@ -139,6 +139,9 @@ describe("Hydra Desktop Companion v2 — State-Aware UI & Security Invariants", 
       />
     );
     expect(html).toContain('data-testid="wizard-launcher-flow"');
+    expect(html).toContain('data-testid="launcher-tailnet-peers"');
+    expect(html).toContain("linux-dev.tail1234.ts.net");
+    expect(html).toContain('data-testid="launcher-fill-peer-linux-dev"');
     expect(html).toContain('data-testid="non-tailscale-warning"');
     expect(html).toContain("not a Tailscale MagicDNS (*.ts.net)");
   });
@@ -188,14 +191,22 @@ describe("Hydra Desktop Companion v2 — State-Aware UI & Security Invariants", 
         pinned_hub_url: "https://mac-mini.tail1234.ts.net",
         locale: "en",
         update_channel: "auto",
+        update_proxy_url: "http://u:secret@proxy.local:8080",
       },
     });
-    const html = renderToStaticMarkup(<App initialSnapshot={launcherSnap} initialLocale="en" />);
+    const html = renderToStaticMarkup(
+      <App initialSnapshot={launcherSnap} initialLocale="en" initialSettingsOpen />
+    );
     expect(html).toContain('data-testid="dashboard-mode-launcher"');
     expect(html).toContain('data-testid="open-workbench-btn"');
     expect(html).toContain('data-testid="open-qr-btn"');
     expect(html).toContain("https://mac-mini.tail1234.ts.net");
     expect(html).toContain('data-testid="companion-update-card"');
+    // Unregistered host shows "Add This Machine as Worker" (not "Re-pair Worker") and Clear Saved Proxy.
+    expect(html).toContain("Add This Machine as Worker");
+    expect(html).not.toContain("Re-pair Worker");
+    expect(html).toContain('data-testid="clear-proxy-btn"');
+    expect(html).not.toContain("secret");
     // Must completely hide Hub, Agent Service, binaries, and Coding CLIs!
     expect(html).not.toContain('data-testid="hub-role-card"');
     expect(html).not.toContain('data-testid="worker-role-card"');
@@ -306,6 +317,9 @@ describe("Hydra Desktop Companion v2 — State-Aware UI & Security Invariants", 
     expect(html).toContain("<svg");
     expect(html).toContain("https://hydra-mac.tail1234.ts.net");
     expect(html).toContain("iOS Safari");
+    // QrModal must render the visible title once in modal header (no duplicate inner <h2>).
+    expect(html).toContain("<strong>手机端扫码与 PWA 访问</strong>");
+    expect(html).not.toContain("<h2>手机端扫码与 PWA 访问</h2>");
   });
 
   it("renders Companion self-update actions for all 3 platform strategies (macOS self-replace, macOS DMG, Linux .deb)", () => {

@@ -126,7 +126,7 @@ export function WelcomeWizard({
       await onRefresh();
       onBanner(
         "ok",
-        `Installed ${res.installed.map((i) => i.name).join(", ")} (${res.version_tag}) to ${res.install_dir}`
+        `${t.wizard.installedBinariesToDir} ${res.installed.map((i) => i.name).join(", ")} (${res.version_tag}) -> ${res.install_dir}`
       );
     } catch (err) {
       onBanner("error", String(err));
@@ -200,7 +200,7 @@ export function WelcomeWizard({
     e.preventDefault();
     const portNum = Number.parseInt(servePort, 10);
     if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
-      onBanner("error", "Invalid HTTPS port (1..65535).");
+      onBanner("error", t.setup.invalidPortError);
       return;
     }
     setInstallingSvc(true);
@@ -354,6 +354,34 @@ export function WelcomeWizard({
         </div>
         <p className="muted">{t.wizard.launcherDesc}</p>
 
+        {snapshot.tailscale.peers.length > 0 && (
+          <div style={{ marginTop: 8, marginBottom: 10 }} data-testid="launcher-tailnet-peers">
+            <div className="label">{t.setup.peersTitle}</div>
+            <ul className="peer-list" style={{ marginTop: 6 }}>
+              {snapshot.tailscale.peers.map((peer) => (
+                <li key={peer.id || peer.dns_name} className="peer-item">
+                  <div>
+                    <strong>{peer.host_name}</strong> <code>{peer.dns_name}</code>{" "}
+                    <span className={`pill ${peer.online ? "pill-ok" : "pill-neutral"}`}>
+                      {peer.online ? t.status.online : t.status.offline}
+                    </span>
+                  </div>
+                  {peer.dns_name && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={() => setLauncherUrl(`https://${peer.dns_name}`)}
+                      data-testid={`launcher-fill-peer-${peer.host_name}`}
+                    >
+                      {t.setup.usePeerAsHub}
+                    </button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
         <form
           className="form-grid"
           onSubmit={(e) => {
@@ -473,7 +501,7 @@ export function WelcomeWizard({
                     <div>
                       <strong>{peer.host_name}</strong> <code>{peer.dns_name}</code>{" "}
                       <span className={`pill ${peer.online ? "pill-ok" : "pill-neutral"}`}>
-                        {peer.online ? "online" : "offline"}
+                        {peer.online ? t.status.online : t.status.offline}
                       </span>
                     </div>
                     {peer.dns_name && (

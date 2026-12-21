@@ -113,7 +113,7 @@ export function RoleDashboard({
     try {
       await manageUserService(action);
       await onRefresh();
-      onBanner("ok", `Agent service ${action} completed.`);
+      onBanner("ok", `${t.dashboard.serviceActionDone} ${action}`);
     } catch (err) {
       onBanner("error", String(err));
     } finally {
@@ -145,7 +145,7 @@ export function RoleDashboard({
       await onRefresh();
       onBanner(
         "ok",
-        `Installed ${res.installed.map((i) => i.name).join(", ")} (${res.version_tag})`
+        `${t.dashboard.installedBinariesDone} ${res.installed.map((i) => i.name).join(", ")} (${res.version_tag})`
       );
     } catch (err) {
       onBanner("error", String(err));
@@ -212,6 +212,20 @@ export function RoleDashboard({
         update_mirror_url: mirrorUrl.trim(),
         ...(proxyInput.trim() ? { update_proxy_url: proxyInput.trim() } : {}),
       });
+      setProxyInput("");
+      await onRefresh();
+      onBanner("ok", t.config.savedNotice);
+    } catch (err) {
+      onBanner("error", String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleClearProxy = async () => {
+    setBusyAction("clear_proxy");
+    try {
+      await saveCompanionPreferences({ update_proxy_url: "" });
       setProxyInput("");
       await onRefresh();
       onBanner("ok", t.config.savedNotice);
@@ -439,7 +453,7 @@ export function RoleDashboard({
                   </span>
                 </li>
                 <li>
-                  <span>Serve</span>
+                  <span>{t.status.tailscaleServe}</span>
                   <span
                     className={`pill ${
                       Object.keys(snapshot.tailscale.serve_targets).length > 0
@@ -747,9 +761,20 @@ export function RoleDashboard({
                 />
               </label>
               {savedRedactedProxy && (
-                <p className="muted" data-testid="redacted-proxy-display">
-                  {t.dashboard.currentProxyRedacted} <code>{savedRedactedProxy}</code>
-                </p>
+                <div className="row-actions" data-testid="redacted-proxy-display">
+                  <span className="muted">
+                    {t.dashboard.currentProxyRedacted} <code>{savedRedactedProxy}</code>
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleClearProxy()}
+                    data-testid="clear-proxy-btn"
+                  >
+                    {t.dashboard.clearProxyBtn}
+                  </button>
+                </div>
               )}
               <div className="row-actions">
                 <button type="submit" className="btn btn-secondary" disabled={busyAction !== null}>
@@ -767,8 +792,9 @@ export function RoleDashboard({
                 type="button"
                 className="btn btn-secondary"
                 onClick={() => onOpenWizard("worker")}
+                data-testid="drawer-worker-action-btn"
               >
-                {t.dashboard.repairWorkerBtn}
+                {hasWorkerOnHost ? t.dashboard.repairWorkerBtn : t.dashboard.addWorkerBtn}
               </button>
               <button
                 type="button"
