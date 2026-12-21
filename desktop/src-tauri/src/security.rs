@@ -440,11 +440,15 @@ pub fn validate_mirror_url(raw: &str, resolve_dns: bool, allow_test_local: bool)
     let host_raw = parsed
         .host_str()
         .ok_or_else(|| "mirror_url must include a host".to_string())?;
-    let host = host_raw
+    let host_unbracketed = host_raw
         .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+        .trim_end_matches(']');
+    if host_unbracketed.ends_with('.') {
+        return Err(format!(
+            "mirror_url host '{host_raw}' must not end with a trailing dot"
+        ));
+    }
+    let host = host_unbracketed.to_ascii_lowercase();
     if host.is_empty() || host.starts_with('-') {
         return Err(format!("Invalid mirror_url host '{host_raw}'"));
     }
@@ -786,6 +790,7 @@ mod tests {
         assert!(validate_mirror_url("https://169.254.169.254", false, false).is_err());
         assert!(validate_mirror_url("https://[::1]:8443", false, false).is_err());
         assert!(validate_mirror_url("https://localhost", false, false).is_err());
+        assert!(validate_mirror_url("https://mirror.example.com.", false, false).is_err());
         assert!(validate_mirror_url("https://mirror.example.com/gh", false, false).is_ok());
 
         // Proxy redaction never leaks user/password.

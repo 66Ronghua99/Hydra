@@ -1,7 +1,7 @@
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -44,28 +44,52 @@ pub fn xml_escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+fn strip_control_chars(s: &str) -> String {
+    s.chars()
+        .filter(|&c| !c.is_control())
+        .collect()
+}
+
 pub fn systemd_escape(s: &str) -> String {
-    s.replace('\\', "\\\\")
+    strip_control_chars(s)
+        .replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('%', "%%")
         .replace('$', "$$")
 }
 
 pub fn systemd_env_escape(s: &str) -> String {
-    s.replace('\\', "\\\\")
+    strip_control_chars(s)
+        .replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('%', "%%")
 }
 
 pub fn systemd_path_escape(s: &str) -> String {
-    s.replace('%', "%%")
+    strip_control_chars(s).replace('%', "%%")
 }
 
 /// Validates a loopback-only bind address (`127.0.0.1:8080`, `localhost:8080`, `[::1]:8080`).
+/// Rejects embedded credentials, query, fragment, and non-empty path segments.
 pub fn validate_loopback_bind_addr(raw: &str) -> Result<String, String> {
     let trimmed = validate_cli_arg("addr", raw)?;
+    if trimmed.contains('/') || trimmed.contains('?') || trimmed.contains('#') || trimmed.contains('@') {
+        return Err(format!(
+            "Invalid bind address '{trimmed}': must be plain host:port without credentials, path, query, or fragment"
+        ));
+    }
     let parsed = Url::parse(&format!("http://{trimmed}"))
         .map_err(|e| format!("Invalid bind address '{trimmed}': {e}"))?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || (parsed.path() != "" && parsed.path() != "/")
+    {
+        return Err(format!(
+            "Invalid bind address '{trimmed}': must be plain host:port without credentials, path, query, or fragment"
+        ));
+    }
     let host = parsed
         .host_str()
         .ok_or_else(|| format!("Bind address '{trimmed}' missing host"))?;
@@ -443,10 +467,45 @@ fn atomic_write_service_file(
 }
 
 fn static_service_path_string() -> String {
-    let dirs = augmented_search_dirs();
+    let dirs: Vec<PathBuf> = augmented_search_dirs()
+        .into_iter()
+        .filter(|d| !has_control_chars(&d.to_string_lossy()))
+        .collect();
     env::join_paths(dirs)
+        .ok()
         .map(|os| os.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".to_string())
+        .filter(|s| !has_control_chars(s))
+        .unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".to_string())
+}
+
+fn validate_db_path(custom: &str) -> Result<PathBuf, String> {
+    let clean = validate_cli_arg("db_path", custom)?;
+    let p = PathBuf::from(&clean);
+    if !p.is_absolute() {
+        return Err("db_path must be an absolute path".to_string());
+    }
+    if p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("db_path must not contain '..' path traversal segments".to_string());
+    }
+    if let Ok(meta) = fs::symlink_metadata(&p) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("Refusing symlink db_path '{}'", p.display()));
+        }
+        if meta.is_dir() {
+            return Err(format!("db_path '{}' must not be a directory", p.display()));
+        }
+    }
+    if let Some(parent) = p.parent() {
+        if let Ok(meta) = fs::symlink_metadata(parent) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Refusing symlink parent directory '{}' for db_path",
+                    parent.display()
+                ));
+            }
+        }
+    }
+    Ok(p)
 }
 
 #[cfg(target_os = "macos")]
@@ -562,14 +621,7 @@ pub fn install_hub_service_at(
     let allowed_users = validate_allowed_tailscale_users(req.allowed_users.as_deref())?;
 
     let db_path = match req.db_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(custom) => {
-            let clean = validate_cli_arg("db_path", custom)?;
-            let p = PathBuf::from(clean);
-            if !p.is_absolute() {
-                return Err("db_path must be an absolute path".to_string());
-            }
-            p
-        }
+        Some(custom) => validate_db_path(custom)?,
         None => hydra_dir.join("hub.db"),
     };
 
@@ -842,6 +894,42 @@ mod tests {
         assert!(agent_plist.contains("<string>com.hydra.agent</string>"));
         assert!(agent_plist.contains("<string>--config-dir</string>"));
 
+        // Reject userinfo/path/query/fragment in bind address.
+        for bad_addr in [
+            "user:pass@127.0.0.1:8080",
+            "127.0.0.1:8080/foo",
+            "127.0.0.1:8080?x=1",
+            "127.0.0.1:8080#frag",
+            "user:pass@127.0.0.1:8080/foo",
+        ] {
+            assert!(
+                validate_loopback_bind_addr(bad_addr).is_err(),
+                "expected bad bind addr rejected: {bad_addr}"
+            );
+        }
+
+        // Reject '..' in db_path and symlink db_path / symlink parent dir.
+        assert!(validate_db_path("/tmp/foo/../hub.db").is_err());
+        #[cfg(unix)]
+        {
+            let real_db = dir.join("real.db");
+            fs::write(&real_db, "").unwrap();
+            let sym_db = dir.join("sym.db");
+            std::os::unix::fs::symlink(&real_db, &sym_db).unwrap();
+            assert!(validate_db_path(&sym_db.to_string_lossy()).is_err());
+
+            let real_dir = dir.join("real-parent");
+            fs::create_dir_all(&real_dir).unwrap();
+            let sym_dir = dir.join("sym-parent");
+            std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+            assert!(validate_db_path(&sym_dir.join("hub.db").to_string_lossy()).is_err());
+        }
+
+        // systemd_*_escape must strip control characters so newlines cannot inject directives.
+        assert!(!systemd_escape("foo\nExecStartPost=/bin/evil").contains('\n'));
+        assert!(!systemd_env_escape("bar\r\nUser=root").contains('\n'));
+        assert!(!systemd_path_escape("/tmp/a\nb").contains('\n'));
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -919,6 +1007,42 @@ mod tests {
             std::os::unix::fs::symlink(&real, &agent_res.unit_path).unwrap();
             assert!(install_agent_service_at(&home, &hydra_dir, &agent_bin, "linux").is_err());
         }
+
+        // Reject userinfo/path/query/fragment in bind address.
+        for bad_addr in [
+            "user:pass@127.0.0.1:8080",
+            "127.0.0.1:8080/foo",
+            "127.0.0.1:8080?x=1",
+            "127.0.0.1:8080#frag",
+            "user:pass@127.0.0.1:8080/foo",
+        ] {
+            assert!(
+                validate_loopback_bind_addr(bad_addr).is_err(),
+                "expected bad bind addr rejected: {bad_addr}"
+            );
+        }
+
+        // Reject '..' in db_path and symlink db_path / symlink parent dir.
+        assert!(validate_db_path("/tmp/foo/../hub.db").is_err());
+        #[cfg(unix)]
+        {
+            let real_db = dir.join("real.db");
+            fs::write(&real_db, "").unwrap();
+            let sym_db = dir.join("sym.db");
+            std::os::unix::fs::symlink(&real_db, &sym_db).unwrap();
+            assert!(validate_db_path(&sym_db.to_string_lossy()).is_err());
+
+            let real_dir = dir.join("real-parent");
+            fs::create_dir_all(&real_dir).unwrap();
+            let sym_dir = dir.join("sym-parent");
+            std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+            assert!(validate_db_path(&sym_dir.join("hub.db").to_string_lossy()).is_err());
+        }
+
+        // systemd_*_escape must strip control characters so newlines cannot inject directives.
+        assert!(!systemd_escape("foo\nExecStartPost=/bin/evil").contains('\n'));
+        assert!(!systemd_env_escape("bar\r\nUser=root").contains('\n'));
+        assert!(!systemd_path_escape("/tmp/a\nb").contains('\n'));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -22,6 +22,7 @@ use crate::security::{
 pub const DEFAULT_GITHUB_REPO: &str = "66Ronghua99/Hydra";
 pub const MAX_METADATA_BYTES: u64 = 1024 * 1024; // 1 MiB
 pub const MAX_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB
+pub const MAX_UNCOMPRESSED_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
 pub const MAX_REDIRECT_HOPS: usize = 5;
 
 pub const GITHUB_ALLOWED_REDIRECT_HOSTS: &[&str] = &[
@@ -650,13 +651,77 @@ fn create_private_staging_dir(prefix: &str) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+fn copy_bounded_entry<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    total_written: &mut u64,
+    max_uncompressed_bytes: u64,
+    entry_label: &str,
+) -> Result<(), String> {
+    let remaining = max_uncompressed_bytes.saturating_sub(*total_written);
+    let mut limited = reader.take(remaining.saturating_add(1));
+    let copied = std::io::copy(&mut limited, writer)
+        .map_err(|e| format!("Extract '{entry_label}': {e}"))?;
+    if copied > remaining {
+        return Err(format!(
+            "Archive uncompressed size exceeded safety limit ({max_uncompressed_bytes} bytes) while extracting '{entry_label}'"
+        ));
+    }
+    *total_written = total_written.saturating_add(copied);
+    Ok(())
+}
+
+/// Verifies that no existing path component from `base_dir` down to `target_path` (inclusive of
+/// existing prefixes) is a symlink. Prevents symlink traversal during archive extraction.
+fn assert_no_symlink_components_under(base_dir: &Path, rel_path: &Path) -> Result<(), String> {
+    let mut cur = base_dir.to_path_buf();
+    for comp in rel_path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                cur.push(seg);
+                if let Ok(meta) = fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "Refusing extraction across symlink component '{}'",
+                            cur.display()
+                        ));
+                    }
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "Refusing invalid path component in '{}'",
+                    rel_path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Strictly validates a Hydra release tarball (`hydra-{agent,hub}-{os}-{arch}.tar.gz`) and
 /// extracts ONLY the allowlisted top-level regular binaries into `extract_dir`.
-/// Refuses symlinks, hardlinks, device nodes, absolute paths, `..`, leading `-`, and nested directories.
+/// Refuses symlinks, hardlinks, device nodes, absolute paths, `..`, leading `-`, nested directories,
+/// and enforces cumulative uncompressed byte limit to mitigate gzip bombs.
 pub fn extract_verified_hydra_tarball(
     tarball_path: &Path,
     extract_dir: &Path,
     allowed_binaries: &[&str],
+) -> Result<Vec<(String, PathBuf)>, String> {
+    extract_verified_hydra_tarball_with_limit(
+        tarball_path,
+        extract_dir,
+        allowed_binaries,
+        MAX_UNCOMPRESSED_ARCHIVE_BYTES,
+    )
+}
+
+pub(crate) fn extract_verified_hydra_tarball_with_limit(
+    tarball_path: &Path,
+    extract_dir: &Path,
+    allowed_binaries: &[&str],
+    max_uncompressed_bytes: u64,
 ) -> Result<Vec<(String, PathBuf)>, String> {
     let file = File::open(tarball_path)
         .map_err(|e| format!("Open tarball '{}': {e}", tarball_path.display()))?;
@@ -665,6 +730,7 @@ pub fn extract_verified_hydra_tarball(
 
     let mut extracted: Vec<(String, PathBuf)> = Vec::new();
     let mut seen = HashSet::new();
+    let mut total_uncompressed: u64 = 0;
 
     for entry_res in archive
         .entries()
@@ -738,8 +804,17 @@ pub fn extract_verified_hydra_tarball(
             .create_new(true)
             .open(&dest)
             .map_err(|e| format!("Create extracted binary '{}': {e}", dest.display()))?;
-        std::io::copy(&mut entry, &mut out_file)
-            .map_err(|e| format!("Extract binary '{trimmed}': {e}"))?;
+        if let Err(e) = copy_bounded_entry(
+            &mut entry,
+            &mut out_file,
+            &mut total_uncompressed,
+            max_uncompressed_bytes,
+            trimmed,
+        ) {
+            drop(out_file);
+            let _ = fs::remove_file(&dest);
+            return Err(e);
+        }
         out_file
             .sync_all()
             .map_err(|e| format!("Flush extracted binary '{trimmed}': {e}"))?;
@@ -1001,10 +1076,17 @@ fn companion_strategy_and_asset(rt: &InstallerRuntimeConfig) -> Result<(&'static
     }
 }
 
-pub(crate) fn check_companion_update_with_runtime(
-    opts: InstallNetworkOptions,
+struct ResolvedUpdateSession {
+    client: Client,
+    mirror_url: Option<Url>,
+    download_base: String,
+    check: UpdateCheckResult,
+}
+
+fn prepare_companion_update_session(
+    opts: &InstallNetworkOptions,
     rt: &InstallerRuntimeConfig,
-) -> Result<UpdateCheckResult, String> {
+) -> Result<ResolvedUpdateSession, String> {
     let channel = normalize_channel(opts.channel.as_deref())?;
     let mirror_url = match opts.mirror_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(m) => Some(validate_mirror_url(m, !rt.allow_test_http_local, rt.allow_test_http_local)?),
@@ -1056,7 +1138,7 @@ pub(crate) fn check_companion_update_with_runtime(
         is_newer_version(&rt.current_version, &latest_version)
     };
 
-    Ok(UpdateCheckResult {
+    let check = UpdateCheckResult {
         current_version: rt.current_version.clone(),
         latest_version,
         release_tag,
@@ -1075,15 +1157,184 @@ pub(crate) fn check_companion_update_with_runtime(
             .as_ref()
             .map(|(_, w)| *w)
             .unwrap_or(false),
+    };
+
+    Ok(ResolvedUpdateSession {
+        client,
+        mirror_url,
+        download_base,
+        check,
     })
 }
 
-/// Validates and extracts a macOS `Hydra Companion.app` tar.gz archive safely into `extract_dir`.
-/// Every entry MUST remain strictly inside `Hydra Companion.app/`; internal symlinks are only
-/// allowed if relative and resolving strictly inside `Hydra Companion.app/`.
+pub(crate) fn check_companion_update_with_runtime(
+    opts: InstallNetworkOptions,
+    rt: &InstallerRuntimeConfig,
+) -> Result<UpdateCheckResult, String> {
+    let session = prepare_companion_update_session(&opts, rt)?;
+    Ok(session.check)
+}
+
+/// Verifies after symlink creation that a symlink (even if chained or dangling) resolves strictly
+/// within `canon_bundle_root` and never escapes outside the `.app` bundle.
+fn verify_symlink_stays_inside_bundle(
+    canon_bundle_root: &Path,
+    link_path: &Path,
+) -> Result<(), String> {
+    if let Ok(canon_target) = fs::canonicalize(link_path) {
+        if canon_target == canon_bundle_root || canon_target.starts_with(canon_bundle_root) {
+            return Ok(());
+        }
+        return Err(format!(
+            "Refusing symlink '{}' resolving outside bundle to '{}'",
+            link_path.display(),
+            canon_target.display()
+        ));
+    }
+
+    // Dangling or chained-dangling symlink: follow symlink hops manually (max 16) while
+    // resolving every existing prefix via canonicalize and rejecting any escape above bundle root.
+    let mut cur = link_path.to_path_buf();
+    for _ in 0..16 {
+        let meta = match fs::symlink_metadata(&cur) {
+            Ok(m) => m,
+            Err(_) => {
+                // Non-existent final path: verify its deepest existing ancestor stays inside bundle_root
+                // and normalize remaining relative components against that ancestor.
+                let mut existing = cur.as_path();
+                let mut tail_parts = Vec::new();
+                while !existing.exists() && fs::symlink_metadata(existing).is_err() {
+                    let Some(name) = existing.file_name() else {
+                        return Err(format!(
+                            "Refusing symlink '{}' escaping bundle root",
+                            link_path.display()
+                        ));
+                    };
+                    tail_parts.push(name.to_os_string());
+                    let Some(parent) = existing.parent() else {
+                        return Err(format!(
+                            "Refusing symlink '{}' escaping bundle root",
+                            link_path.display()
+                        ));
+                    };
+                    existing = parent;
+                }
+                let canon_anc = fs::canonicalize(existing).map_err(|e| {
+                    format!(
+                        "Failed to canonicalize symlink ancestor '{}': {e}",
+                        existing.display()
+                    )
+                })?;
+                if canon_anc != canon_bundle_root && !canon_anc.starts_with(canon_bundle_root) {
+                    return Err(format!(
+                        "Refusing dangling symlink '{}' escaping bundle via '{}'",
+                        link_path.display(),
+                        canon_anc.display()
+                    ));
+                }
+                let mut resolved = canon_anc;
+                for part in tail_parts.into_iter().rev() {
+                    resolved.push(part);
+                }
+                if resolved == canon_bundle_root || resolved.starts_with(canon_bundle_root) {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "Refusing symlink '{}' resolving outside bundle",
+                    link_path.display()
+                ));
+            }
+        };
+
+        if !meta.file_type().is_symlink() {
+            let canon = fs::canonicalize(&cur).map_err(|e| {
+                format!("Failed to canonicalize symlink target '{}': {e}", cur.display())
+            })?;
+            if canon == canon_bundle_root || canon.starts_with(canon_bundle_root) {
+                return Ok(());
+            }
+            return Err(format!(
+                "Refusing symlink '{}' resolving outside bundle to '{}'",
+                link_path.display(),
+                canon.display()
+            ));
+        }
+
+        let target = fs::read_link(&cur)
+            .map_err(|e| format!("Read symlink '{}': {e}", cur.display()))?;
+        if target.is_absolute() {
+            return Err(format!(
+                "Refusing absolute symlink '{}' -> '{}'",
+                cur.display(),
+                target.display()
+            ));
+        }
+        let parent = cur.parent().ok_or_else(|| "Symlink missing parent".to_string())?;
+        let canon_parent = fs::canonicalize(parent).map_err(|e| {
+            format!("Canonicalize symlink parent '{}': {e}", parent.display())
+        })?;
+        if canon_parent != canon_bundle_root && !canon_parent.starts_with(canon_bundle_root) {
+            return Err(format!(
+                "Refusing symlink with parent outside bundle '{}'",
+                canon_parent.display()
+            ));
+        }
+        let mut next_path = canon_parent;
+        for comp in target.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !next_path.pop()
+                        || (next_path != canon_bundle_root
+                            && !next_path.starts_with(canon_bundle_root))
+                    {
+                        return Err(format!(
+                            "Refusing symlink escape '{}' -> '{}'",
+                            link_path.display(),
+                            target.display()
+                        ));
+                    }
+                }
+                Component::Normal(seg) => next_path.push(seg),
+                Component::RootDir | Component::Prefix(_) => {
+                    return Err(format!(
+                        "Refusing absolute symlink '{}' -> '{}'",
+                        link_path.display(),
+                        target.display()
+                    ));
+                }
+            }
+        }
+        cur = next_path;
+    }
+
+    Err(format!(
+        "Refusing excessive or cyclic symlink chain at '{}'",
+        link_path.display()
+    ))
+}
+
+/// Two-phase safe extraction for macOS `Hydra Companion.app` tar.gz archives:
+/// - Phase 1: Extracts ONLY `Directory` and `Regular` entries (rejecting duplicates, parent symlinks,
+///   traversal, and cumulative uncompressed size > 256 MiB); buffers `Symlink` entries.
+/// - Phase 2: Creates buffered relative symlinks only under verified non-symlink real parent dirs
+///   at unoccupied paths, then physically canonicalizes and verifies EVERY symlink stays strictly
+///   inside `canonicalize(extract_dir/Hydra Companion.app)` (blocking chained symlink escapes).
 pub fn extract_verified_macos_app_bundle(
     tarball_path: &Path,
     extract_dir: &Path,
+) -> Result<PathBuf, String> {
+    extract_verified_macos_app_bundle_with_limit(
+        tarball_path,
+        extract_dir,
+        MAX_UNCOMPRESSED_ARCHIVE_BYTES,
+    )
+}
+
+pub(crate) fn extract_verified_macos_app_bundle_with_limit(
+    tarball_path: &Path,
+    extract_dir: &Path,
+    max_uncompressed_bytes: u64,
 ) -> Result<PathBuf, String> {
     let file = File::open(tarball_path)
         .map_err(|e| format!("Open macOS app tarball '{}': {e}", tarball_path.display()))?;
@@ -1091,7 +1342,11 @@ pub fn extract_verified_macos_app_bundle(
     let mut archive = Archive::new(gz);
 
     let mut found_macos_exec = false;
+    let mut total_uncompressed: u64 = 0;
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    let mut pending_symlinks: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new(); // (rel_path, dest_path, link_target)
 
+    // Phase 1: directories and regular files only; defer all symlinks.
     for entry_res in archive
         .entries()
         .map_err(|e| format!("Read macOS app archive: {e}"))?
@@ -1135,18 +1390,28 @@ pub fn extract_verified_macos_app_bundle(
         }
 
         let rel_path: PathBuf = clean_parts.iter().collect();
+        if !seen_paths.insert(rel_path.clone()) {
+            return Err(format!(
+                "Refusing duplicate archive entry '{}'",
+                rel_path.display()
+            ));
+        }
+
         let dest_path = extract_dir.join(&rel_path);
 
         match entry_type {
             EntryType::Directory => {
+                assert_no_symlink_components_under(extract_dir, &rel_path)?;
                 fs::create_dir_all(&dest_path)
                     .map_err(|e| format!("Create app dir '{}': {e}", dest_path.display()))?;
             }
             EntryType::Regular => {
+                assert_no_symlink_components_under(extract_dir, &rel_path)?;
                 if let Some(parent) = dest_path.parent() {
                     fs::create_dir_all(parent)
                         .map_err(|e| format!("Create parent dir '{}': {e}", parent.display()))?;
                 }
+                assert_no_symlink_components_under(extract_dir, &rel_path)?;
                 if clean_parts.len() == 4
                     && clean_parts[1] == "Contents"
                     && clean_parts[2] == "MacOS"
@@ -1160,8 +1425,17 @@ pub fn extract_verified_macos_app_bundle(
                     .create_new(true)
                     .open(&dest_path)
                     .map_err(|e| format!("Create app file '{}': {e}", dest_path.display()))?;
-                std::io::copy(&mut entry, &mut out_file)
-                    .map_err(|e| format!("Extract app file '{raw_str}': {e}"))?;
+                if let Err(e) = copy_bounded_entry(
+                    &mut entry,
+                    &mut out_file,
+                    &mut total_uncompressed,
+                    max_uncompressed_bytes,
+                    &raw_str,
+                ) {
+                    drop(out_file);
+                    let _ = fs::remove_file(&dest_path);
+                    return Err(e);
+                }
                 out_file
                     .sync_all()
                     .map_err(|e| format!("Flush app file '{raw_str}': {e}"))?;
@@ -1185,7 +1459,7 @@ pub fn extract_verified_macos_app_bundle(
                         "Refusing absolute or malformed symlink target '{target_str}' in app archive"
                     ));
                 }
-                // Verify resolved link stays strictly inside `Hydra Companion.app/`.
+                // Static logical check before deferring.
                 let mut depth_stack = clean_parts[..clean_parts.len() - 1].to_vec();
                 for comp in link_target.components() {
                     match comp {
@@ -1213,15 +1487,7 @@ pub fn extract_verified_macos_app_bundle(
                         "Refusing symlink outside app bundle '{raw_str}' -> '{target_str}'"
                     ));
                 }
-                if let Some(parent) = dest_path.parent() {
-                    fs::create_dir_all(parent)
-                        .map_err(|e| format!("Create symlink parent '{}': {e}", parent.display()))?;
-                }
-                #[cfg(unix)]
-                {
-                    std::os::unix::fs::symlink(&link_target, &dest_path)
-                        .map_err(|e| format!("Create symlink '{}': {e}", dest_path.display()))?;
-                }
+                pending_symlinks.push((rel_path, dest_path, link_target));
             }
             other => {
                 return Err(format!(
@@ -1238,51 +1504,67 @@ pub fn extract_verified_macos_app_bundle(
         );
     }
 
-    Ok(extract_dir.join("Hydra Companion.app"))
+    let bundle_dir = extract_dir.join("Hydra Companion.app");
+    let bundle_meta = fs::symlink_metadata(&bundle_dir)
+        .map_err(|e| format!("Inspect extracted app bundle: {e}"))?;
+    if bundle_meta.file_type().is_symlink() || !bundle_meta.is_dir() {
+        return Err("Extracted 'Hydra Companion.app' is not a regular directory".to_string());
+    }
+    let canon_bundle_root = fs::canonicalize(&bundle_dir)
+        .map_err(|e| format!("Canonicalize extracted app bundle: {e}"))?;
+
+    // Phase 2: create symlinks ONLY under verified real (non-symlink) parent directories
+    // at non-existent destinations, then physically verify every symlink stays inside bundle.
+    for (rel_path, dest_path, link_target) in &pending_symlinks {
+        if let Some(rel_parent) = rel_path.parent() {
+            assert_no_symlink_components_under(extract_dir, rel_parent)?;
+        }
+        if fs::symlink_metadata(dest_path).is_ok() {
+            return Err(format!(
+                "Refusing to create symlink over existing path '{}'",
+                rel_path.display()
+            ));
+        }
+        if let Some(parent) = dest_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Create symlink parent '{}': {e}", parent.display()))?;
+        }
+        if let Some(rel_parent) = rel_path.parent() {
+            assert_no_symlink_components_under(extract_dir, rel_parent)?;
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(link_target, dest_path)
+                .map_err(|e| format!("Create symlink '{}': {e}", dest_path.display()))?;
+        }
+    }
+
+    // Also verify NO Phase-1 regular/dir file collided under any symlink path, and verify every
+    // symlink target (including chained symlinks) stays physically inside `canon_bundle_root`.
+    for (_, dest_path, _) in &pending_symlinks {
+        verify_symlink_stays_inside_bundle(&canon_bundle_root, dest_path)?;
+    }
+
+    Ok(bundle_dir)
 }
 
 pub(crate) fn apply_companion_update_with_runtime(
     opts: InstallNetworkOptions,
     rt: &InstallerRuntimeConfig,
 ) -> Result<ApplyUpdateResult, String> {
-    let check = check_companion_update_with_runtime(opts.clone(), rt)?;
-    let channel = normalize_channel(opts.channel.as_deref())?;
-    let mirror_url = match opts.mirror_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(m) => Some(validate_mirror_url(m, !rt.allow_test_http_local, rt.allow_test_http_local)?),
-        None => None,
-    };
-    let mirror_host = mirror_url
-        .as_ref()
-        .and_then(|u| u.host_str().map(str::to_string));
-    let pinned_mirror = match &mirror_url {
-        Some(u) => resolve_pinned_mirror_addrs(u, rt.allow_test_http_local)?,
-        None => None,
-    };
-    let client = build_secure_http_client(
-        mirror_host,
-        pinned_mirror,
-        opts.proxy_url.as_deref(),
-        rt.allow_test_http_local,
-    )?;
-
-    let (_, _, download_base, _) = resolve_release_endpoint(
-        &client,
-        &channel,
-        mirror_url.as_ref(),
-        opts.proxy_url.as_deref(),
-        rt,
-    )?;
+    let session = prepare_companion_update_session(&opts, rt)?;
+    let check = session.check;
 
     let staging_dir = create_private_staging_dir("hydra-companion-upd")?;
     let asset_path = staging_dir.join(&check.asset_name);
     let asset_url = apply_mirror_url(
-        &format!("{download_base}/{}", check.asset_name),
-        mirror_url.as_ref(),
+        &format!("{}/{}", session.download_base, check.asset_name),
+        session.mirror_url.as_ref(),
     );
 
     let outcome = (|| -> Result<ApplyUpdateResult, String> {
         let actual_sha = download_bounded_to_file_and_sha256(
-            &client,
+            &session.client,
             &asset_url,
             &asset_path,
             MAX_ARCHIVE_BYTES,
@@ -1303,6 +1585,15 @@ pub(crate) fn apply_companion_update_with_runtime(
                 if !*writable {
                     return Err("Current macOS .app bundle is not writable".to_string());
                 }
+                let cur_meta = fs::symlink_metadata(current_app).map_err(|e| {
+                    format!("Inspect current .app bundle '{}': {e}", current_app.display())
+                })?;
+                if cur_meta.file_type().is_symlink() || !cur_meta.is_dir() {
+                    return Err(format!(
+                        "Refusing to self-replace non-directory or symlink .app bundle '{}'",
+                        current_app.display()
+                    ));
+                }
                 let parent_dir = current_app
                     .parent()
                     .ok_or_else(|| "Current .app bundle missing parent directory".to_string())?;
@@ -1317,6 +1608,15 @@ pub(crate) fn apply_companion_update_with_runtime(
                 fs::create_dir_all(&sibling_stage).map_err(|e| {
                     format!("Create sibling staging dir '{}': {e}", sibling_stage.display())
                 })?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&sibling_stage, fs::Permissions::from_mode(0o700))
+                        .map_err(|e| {
+                            let _ = fs::remove_dir_all(&sibling_stage);
+                            format!("Chmod sibling staging dir '{}': {e}", sibling_stage.display())
+                        })?;
+                }
 
                 let extracted_app = match extract_verified_macos_app_bundle(&asset_path, &sibling_stage) {
                     Ok(p) => p,
@@ -1857,6 +2157,115 @@ mod tests {
         let ex = stage.join("evil-ex");
         fs::create_dir_all(&ex).unwrap();
         assert!(extract_verified_macos_app_bundle(&evil_path, &ex).is_err());
+
+        // 5. Must Fix 1: Reject chained relative symlink escapes (both shallow & deep chains that
+        //    would pass naive lexical depth checks) AND verify zero files written outside extract_dir.
+        for chained_entries in [
+            vec![
+                ("Hydra Companion.app", EntryType::Directory, b"".as_slice(), None),
+                ("Hydra Companion.app/Contents", EntryType::Directory, b"".as_slice(), None),
+                ("Hydra Companion.app/Contents/MacOS", EntryType::Directory, b"".as_slice(), None),
+                (
+                    "Hydra Companion.app/Contents/MacOS/hydra-companion",
+                    EntryType::Regular,
+                    b"bin".as_slice(),
+                    None,
+                ),
+                ("Hydra Companion.app/A", EntryType::Directory, b"".as_slice(), None),
+                ("Hydra Companion.app/A/B", EntryType::Symlink, b"".as_slice(), Some("../..")),
+                ("Hydra Companion.app/A/B/escape", EntryType::Symlink, b"".as_slice(), Some("../..")),
+                ("Hydra Companion.app/A/B/escape/pwned", EntryType::Regular, b"pwned".as_slice(), None),
+            ],
+            vec![
+                ("Hydra Companion.app", EntryType::Directory, b"".as_slice(), None),
+                ("Hydra Companion.app/Contents", EntryType::Directory, b"".as_slice(), None),
+                ("Hydra Companion.app/Contents/MacOS", EntryType::Directory, b"".as_slice(), None),
+                (
+                    "Hydra Companion.app/Contents/MacOS/hydra-companion",
+                    EntryType::Regular,
+                    b"bin".as_slice(),
+                    None,
+                ),
+                ("Hydra Companion.app/A", EntryType::Directory, b"".as_slice(), None),
+                ("Hydra Companion.app/A/B", EntryType::Directory, b"".as_slice(), None),
+                ("Hydra Companion.app/A/B/C", EntryType::Symlink, b"".as_slice(), Some("../..")),
+                ("Hydra Companion.app/A/B/C/escape", EntryType::Symlink, b"".as_slice(), Some("../..")),
+                ("Hydra Companion.app/A/B/C/escape/pwned", EntryType::Regular, b"pwned".as_slice(), None),
+            ],
+        ] {
+            let chained_tar = build_tar_gz(&chained_entries);
+            let chained_outer = stage.join(format!("chained-outer-{}", sha256_bytes(&chained_tar)));
+            let chained_ex = chained_outer.join("extract");
+            fs::create_dir_all(&chained_ex).unwrap();
+            let chained_path = stage.join(format!("chained-{}.tar.gz", sha256_bytes(&chained_tar)));
+            fs::write(&chained_path, &chained_tar).unwrap();
+            assert!(
+                extract_verified_macos_app_bundle(&chained_path, &chained_ex).is_err(),
+                "chained relative symlink escape must be rejected"
+            );
+            assert!(
+                !chained_outer.join("pwned").exists() && !stage.join("pwned").exists(),
+                "zero files may be written outside extract_dir"
+            );
+        }
+
+        // Legitimate internal relative symlink inside macOS bundle must still succeed.
+        let valid_sym_tar = build_tar_gz(&[
+            ("Hydra Companion.app", EntryType::Directory, b"", None),
+            ("Hydra Companion.app/Contents", EntryType::Directory, b"", None),
+            ("Hydra Companion.app/Contents/MacOS", EntryType::Directory, b"", None),
+            (
+                "Hydra Companion.app/Contents/MacOS/hydra-companion",
+                EntryType::Regular,
+                b"bin",
+                None,
+            ),
+            ("Hydra Companion.app/Contents/Resources", EntryType::Directory, b"", None),
+            ("Hydra Companion.app/Contents/Resources/v1", EntryType::Regular, b"ok", None),
+            ("Hydra Companion.app/Contents/Resources/current", EntryType::Symlink, b"", Some("v1")),
+        ]);
+        let valid_sym_path = stage.join("valid-sym.tar.gz");
+        fs::write(&valid_sym_path, &valid_sym_tar).unwrap();
+        let valid_sym_ex = stage.join("valid-sym-ex");
+        fs::create_dir_all(&valid_sym_ex).unwrap();
+        assert!(extract_verified_macos_app_bundle(&valid_sym_path, &valid_sym_ex).is_ok());
+
+        // 6. Must Fix 2: Enforce cumulative uncompressed byte limit (gzip bomb mitigation) on both extractors.
+        let big_payload = vec![b'A'; 4096];
+        let hydra_bomb = build_tar_gz(&[("hub", EntryType::Regular, &big_payload, None)]);
+        let hydra_bomb_path = stage.join("hydra-bomb.tar.gz");
+        fs::write(&hydra_bomb_path, &hydra_bomb).unwrap();
+        let hydra_bomb_ex = stage.join("hydra-bomb-ex");
+        fs::create_dir_all(&hydra_bomb_ex).unwrap();
+        let bomb_err = extract_verified_hydra_tarball_with_limit(
+            &hydra_bomb_path,
+            &hydra_bomb_ex,
+            &["hub"],
+            1024,
+        )
+        .unwrap_err();
+        assert!(bomb_err.contains("uncompressed size exceeded"));
+        assert!(!hydra_bomb_ex.join("hub").exists());
+
+        let app_bomb = build_tar_gz(&[
+            ("Hydra Companion.app", EntryType::Directory, b"", None),
+            ("Hydra Companion.app/Contents", EntryType::Directory, b"", None),
+            ("Hydra Companion.app/Contents/MacOS", EntryType::Directory, b"", None),
+            (
+                "Hydra Companion.app/Contents/MacOS/hydra-companion",
+                EntryType::Regular,
+                &big_payload,
+                None,
+            ),
+        ]);
+        let app_bomb_path = stage.join("app-bomb.tar.gz");
+        fs::write(&app_bomb_path, &app_bomb).unwrap();
+        let app_bomb_ex = stage.join("app-bomb-ex");
+        fs::create_dir_all(&app_bomb_ex).unwrap();
+        let app_bomb_err =
+            extract_verified_macos_app_bundle_with_limit(&app_bomb_path, &app_bomb_ex, 1024)
+                .unwrap_err();
+        assert!(app_bomb_err.contains("uncompressed size exceeded"));
 
         let _ = fs::remove_dir_all(&stage);
     }

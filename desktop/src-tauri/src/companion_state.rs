@@ -1,5 +1,5 @@
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -180,8 +180,21 @@ pub fn read_companion_preferences(path: &Path) -> Result<CompanionPreferences, S
         ));
     }
 
-    let raw = fs::read_to_string(path)
+    let file = File::open(path)
+        .map_err(|e| format!("Open companion preferences '{}': {e}", path.display()))?;
+    let mut raw_bytes = Vec::new();
+    file.take(MAX_COMPANION_JSON_BYTES + 1)
+        .read_to_end(&mut raw_bytes)
         .map_err(|e| format!("Read companion preferences '{}': {e}", path.display()))?;
+    if raw_bytes.len() as u64 > MAX_COMPANION_JSON_BYTES {
+        return Err(format!(
+            "Preferences file '{}' exceeds {} byte safety cap",
+            path.display(),
+            MAX_COMPANION_JSON_BYTES
+        ));
+    }
+    let raw = String::from_utf8(raw_bytes)
+        .map_err(|e| format!("Invalid UTF-8 in companion preferences '{}': {e}", path.display()))?;
     let parsed: CompanionPreferences = serde_json::from_str(&raw)
         .map_err(|e| format!("Parse companion preferences '{}': {e}", path.display()))?;
     normalize_and_validate_preferences(parsed)
