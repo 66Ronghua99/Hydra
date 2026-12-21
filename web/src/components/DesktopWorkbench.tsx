@@ -115,6 +115,7 @@ interface Props {
   onTasksVisibleChange?: (visible: boolean) => void;
   externalOpenTasksSeq?: number;
   coworkersNeedsBossCount?: number;
+  coworkersNeedsBossByMachine?: Record<string, number>;
   onCoworkersNeedsBossCountChange?: (
     machineId: string,
     count: number,
@@ -160,6 +161,7 @@ export function DesktopWorkbench({
   onTasksVisibleChange,
   externalOpenTasksSeq = 0,
   coworkersNeedsBossCount = 0,
+  coworkersNeedsBossByMachine,
   onCoworkersNeedsBossCountChange,
 }: Props) {
   const { t, locale, setLocale } = useTranslation();
@@ -899,6 +901,7 @@ export function DesktopWorkbench({
             activeMachine={activeMachine}
             unreadByMachine={unreadByMachine}
             tasksNeedsYouByMachine={tasksNeedsYouByMachine}
+            coworkersNeedsBossByMachine={coworkersNeedsBossByMachine}
             onSelectMachine={onSelectMachine}
             onToggleMode={onToggleMode}
             onOpenAddMachine={onOpenAddMachine}

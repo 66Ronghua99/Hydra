@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronDown, Plus, Server, Settings, Shield, ShieldOff } from "lucide-react";
+import { Check, ChevronDown, Plus, Server, Settings, Shield, ShieldOff, Users } from "lucide-react";
 import type { MachineInfo } from "@hydra/protocol";
 import { Tooltip } from "./Tooltip.js";
 import { useTranslation } from "../i18n/index.js";
@@ -11,6 +11,7 @@ interface Props {
   activeMachine: MachineInfo | null;
   unreadByMachine: Record<string, number>;
   tasksNeedsYouByMachine?: Record<string, number>;
+  coworkersNeedsBossByMachine?: Record<string, number>;
   onSelectMachine: (machineId: string) => void;
   onToggleMode: (machineId: string, nextMode: "control" | "readonly") => void;
   onOpenAddMachine: () => void;
@@ -26,6 +27,7 @@ export function GlobalMachineSelector({
   activeMachine,
   unreadByMachine,
   tasksNeedsYouByMachine = EMPTY_COUNTS,
+  coworkersNeedsBossByMachine = EMPTY_COUNTS,
   onSelectMachine,
   onToggleMode,
   onOpenAddMachine,
@@ -126,6 +128,29 @@ export function GlobalMachineSelector({
     return sum;
   }, [machines, activeMachine, tasksNeedsYouByMachine]);
 
+  const otherCoworkersNeedsBossCount = useMemo(() => {
+    let sum = 0;
+    for (const m of machines) {
+      if (m.machine_id !== activeMachine?.machine_id) {
+        sum += coworkersNeedsBossByMachine[m.machine_id] ?? 0;
+      }
+    }
+    return sum;
+  }, [machines, activeMachine, coworkersNeedsBossByMachine]);
+
+  const otherAttentionCount = otherTasksNeedsYouCount + otherCoworkersNeedsBossCount;
+  const otherAttentionLabel =
+    otherTasksNeedsYouCount > 0 && otherCoworkersNeedsBossCount > 0
+      ? t("machine.otherTasksAndCoworkersNeedsAttention", {
+          tasksCount: otherTasksNeedsYouCount,
+          coworkersCount: otherCoworkersNeedsBossCount,
+        })
+      : otherTasksNeedsYouCount > 0
+        ? t("machine.otherTasksNeedsYou", { count: otherTasksNeedsYouCount })
+        : otherCoworkersNeedsBossCount > 0
+          ? t("machine.otherCoworkersNeedsAttention", { count: otherCoworkersNeedsBossCount })
+          : "";
+
   const isRO = activeMachine?.mode === "readonly";
   const showSkillsDot = Boolean(skillsNeedsUpdate && activeMachine?.online);
   const showUpdateDot = showSkillsDot || Boolean(releaseUpdateAvailable);
@@ -144,12 +169,15 @@ export function GlobalMachineSelector({
     : isRO
       ? t("machine.statusOnlineReadOnly")
       : t("machine.statusOnlineControl");
-  const machineSelectorTooltip = activeMachine
+  const baseSelectorTooltip = activeMachine
     ? t("machine.selectorTooltip", {
         name: activeMachine.name,
         status: machineStatusLabel,
       })
     : t("machine.selectAria");
+  const machineSelectorTooltip = otherAttentionLabel
+    ? `${baseSelectorTooltip} · ${otherAttentionLabel}`
+    : baseSelectorTooltip;
 
   const settingsButton = onOpenSettings ? (
     <Tooltip content={settingsTitle} side="bottom">
@@ -236,17 +264,15 @@ export function GlobalMachineSelector({
               {t("common.offline")}
             </span>
           )}
-          {otherTasksNeedsYouCount > 0 && (
+          {otherAttentionCount > 0 && (
             <>
               <span
                 data-testid="other-machine-needs-you-dot"
-                title={t("machine.otherTasksNeedsYou", { count: otherTasksNeedsYouCount })}
+                title={otherAttentionLabel}
                 aria-hidden="true"
                 className="h-1.5 w-1.5 rounded-full bg-warning-solid shrink-0"
               />
-              <span className="sr-only">
-                {t("machine.otherTasksNeedsYou", { count: otherTasksNeedsYouCount })}
-              </span>
+              <span className="sr-only">{otherAttentionLabel}</span>
             </>
           )}
           {otherUnreadCount > 0 && (
@@ -286,6 +312,7 @@ export function GlobalMachineSelector({
                 const isSelected = m.machine_id === activeMachine?.machine_id;
                 const unread = unreadByMachine[m.machine_id] ?? 0;
                 const needsYou = tasksNeedsYouByMachine[m.machine_id] ?? 0;
+                const coworkersNeedsBoss = coworkersNeedsBossByMachine[m.machine_id] ?? 0;
                 return (
                   <button
                     key={m.machine_id}
@@ -325,6 +352,21 @@ export function GlobalMachineSelector({
                           className="tabular-nums rounded bg-warning-subtle px-1.5 py-0.5 text-[10px] font-medium text-warning"
                         >
                           {needsYou}
+                        </span>
+                      )}
+                      {coworkersNeedsBoss > 0 && (
+                        <span
+                          data-testid={`machine-coworkers-needs-boss-${m.machine_id}`}
+                          title={t("machine.coworkersNeedAttention", {
+                            count: coworkersNeedsBoss,
+                          })}
+                          aria-label={t("machine.coworkersNeedAttention", {
+                            count: coworkersNeedsBoss,
+                          })}
+                          className="inline-flex items-center gap-0.5 tabular-nums rounded bg-warning-subtle px-1.5 py-0.5 text-[10px] font-medium text-warning"
+                        >
+                          <Users className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                          <span>{coworkersNeedsBoss}</span>
                         </span>
                       )}
                       {unread > 0 && (
