@@ -79,14 +79,19 @@ fn get_companion_preferences() -> Result<CompanionPreferences, String> {
 
 #[tauri::command]
 fn save_companion_preferences(
+    app: AppHandle,
     patch: CompanionPreferencesPatch,
 ) -> Result<CompanionPreferences, String> {
-    save_default_companion_preferences(patch)
+    let saved = save_default_companion_preferences(patch)?;
+    let _ = refresh_tray_menu_for_app(&app);
+    Ok(saved)
 }
 
 #[tauri::command]
-fn set_pinned_hub_url(hub_url: String) -> Result<SetPinnedHubUrlResult, String> {
-    set_default_pinned_hub_url(&hub_url)
+fn set_pinned_hub_url(app: AppHandle, hub_url: String) -> Result<SetPinnedHubUrlResult, String> {
+    let res = set_default_pinned_hub_url(&hub_url)?;
+    let _ = refresh_tray_menu_for_app(&app);
+    Ok(res)
 }
 
 #[tauri::command]
@@ -146,32 +151,45 @@ async fn apply_companion_update(
 
 #[tauri::command]
 fn install_hub_service(
+    app: AppHandle,
     public_url: String,
     addr: Option<String>,
     allowed_users: Option<String>,
     db_path: Option<String>,
 ) -> Result<ServiceInstallResult, String> {
-    run_install_hub_service(HubServiceInstallRequest {
+    let res = run_install_hub_service(HubServiceInstallRequest {
         public_url,
         addr,
         allowed_users,
         db_path,
-    })
+    })?;
+    let _ = refresh_tray_menu_for_app(&app);
+    Ok(res)
 }
 
 #[tauri::command]
-fn install_agent_service() -> Result<ServiceInstallResult, String> {
-    run_install_agent_service()
+fn install_agent_service(app: AppHandle) -> Result<ServiceInstallResult, String> {
+    let res = run_install_agent_service()?;
+    let _ = refresh_tray_menu_for_app(&app);
+    Ok(res)
 }
 
 #[tauri::command]
-fn update_agent_config(patch: AgentConfigPatch) -> Result<AgentConfigSummary, String> {
+fn update_agent_config(app: AppHandle, patch: AgentConfigPatch) -> Result<AgentConfigSummary, String> {
     let config_path = hydra_home_dir()?.join("config.yaml");
-    update_config_fields(&config_path, patch)
+    let updated = update_config_fields(&config_path, patch)?;
+    let _ = refresh_tray_menu_for_app(&app);
+    Ok(updated)
 }
 
 #[tauri::command]
-fn toggle_machine_mode() -> Result<AgentConfigSummary, String> {
+fn toggle_machine_mode(app: AppHandle) -> Result<AgentConfigSummary, String> {
+    let updated = toggle_machine_mode_inner()?;
+    let _ = refresh_tray_menu_for_app(&app);
+    Ok(updated)
+}
+
+fn toggle_machine_mode_inner() -> Result<AgentConfigSummary, String> {
     let config_path = hydra_home_dir()?.join("config.yaml");
     let current = config::read_config_summary(&config_path)?;
     let next_mode = if current.mode == "control" {
@@ -190,15 +208,20 @@ fn toggle_machine_mode() -> Result<AgentConfigSummary, String> {
 
 #[tauri::command]
 fn configure_tailscale_serve(
+    app: AppHandle,
     https_port: u16,
     local_target: String,
 ) -> Result<TailscaleStatus, String> {
-    configure_tailscale_serve_https(https_port, &local_target)
+    let status = configure_tailscale_serve_https(https_port, &local_target)?;
+    let _ = refresh_tray_menu_for_app(&app);
+    Ok(status)
 }
 
 #[tauri::command]
-fn manage_user_service(action: String) -> Result<ServiceStatus, String> {
-    control_user_service(&action)
+fn manage_user_service(app: AppHandle, action: String) -> Result<ServiceStatus, String> {
+    let status = control_user_service(&action)?;
+    let _ = refresh_tray_menu_for_app(&app);
+    Ok(status)
 }
 
 #[tauri::command]
@@ -212,14 +235,24 @@ fn sync_skills() -> Result<CommandOutputSummary, String> {
 }
 
 #[tauri::command]
-fn enroll_desktop_worker(request: WorkerEnrollRequest) -> Result<CommandOutputSummary, String> {
-    enroll_worker(request)
+fn enroll_desktop_worker(
+    app: AppHandle,
+    request: WorkerEnrollRequest,
+) -> Result<CommandOutputSummary, String> {
+    let res = enroll_worker(request)?;
+    let _ = refresh_tray_menu_for_app(&app);
+    Ok(res)
 }
 
 #[tauri::command]
 fn open_logs_folder() -> Result<String, String> {
     let hydra_dir = hydra_home_dir()?;
     open_hydra_logs_dir(&hydra_dir)
+}
+
+#[tauri::command]
+fn sync_tray_menu(app: AppHandle) -> Result<(), String> {
+    refresh_tray_menu_for_app(&app)
 }
 
 fn show_main_window(app: &AppHandle, tab: Option<&str>) {
@@ -233,71 +266,164 @@ fn show_main_window(app: &AppHandle, tab: Option<&str>) {
     }
 }
 
-fn build_tray(app: &tauri::App) -> tauri::Result<()> {
-    let open_workbench =
-        MenuItem::with_id(app, "open_workbench", "Open Hydra Workbench", true, None::<&str>)?;
-    let toggle_mode = MenuItem::with_id(
+fn tray_status_summary(snap: Option<&EnvironmentSnapshot>) -> (String, String) {
+    let Some(s) = snap else {
+        return ("Hydra Companion".to_string(), "Hydra Companion".to_string());
+    };
+    let hub_url = if !s.effective_hub_url.is_empty() {
+        s.effective_hub_url.as_str()
+    } else {
+        s.pinned_workbench_url.as_str()
+    };
+    let role_line = match s.effective_mode.as_str() {
+        "hub" => {
+            if s.hub_service.running {
+                "Role: Central Hub · Running".to_string()
+            } else {
+                "Role: Central Hub".to_string()
+            }
+        }
+        "worker" => {
+            let name = if s.config.machine_name.is_empty() {
+                "Worker"
+            } else {
+                s.config.machine_name.as_str()
+            };
+            let state = if s.service.running { "Running" } else { "Stopped" };
+            format!("Role: Worker ({name}) · {state}")
+        }
+        "launcher" => "Role: Launcher Only".to_string(),
+        _ => "Not configured yet".to_string(),
+    };
+    let tooltip = if hub_url.is_empty() {
+        format!("Hydra Companion — {role_line}")
+    } else {
+        format!("Hydra Companion — {role_line} ({hub_url})")
+    };
+    (role_line, tooltip)
+}
+
+fn build_dynamic_tray_menu(
+    app: &AppHandle,
+    snap: Option<&EnvironmentSnapshot>,
+) -> tauri::Result<Menu<tauri::Wry>> {
+    let has_hub_url = snap
+        .map(|s| !s.effective_hub_url.is_empty() || !s.pinned_workbench_url.is_empty())
+        .unwrap_or(false);
+    let is_worker_or_hub = snap
+        .map(|s| matches!(s.effective_mode.as_str(), "worker" | "hub"))
+        .unwrap_or(false);
+    let has_worker_config = snap.map(|s| s.config.config_exists).unwrap_or(false);
+    let has_agent_service = snap.map(|s| s.service.installed).unwrap_or(false);
+    let (status_line, _) = tray_status_summary(snap);
+
+    let status_item = MenuItem::with_id(app, "status_info", status_line, false, None::<&str>)?;
+    let open_workbench = MenuItem::with_id(
         app,
-        "toggle_mode",
-        "Toggle Control / Read-Only",
+        "open_workbench",
+        "Open Hydra Workbench",
+        has_hub_url,
+        None::<&str>,
+    )?;
+    let show_qr = MenuItem::with_id(
+        app,
+        "show_qr",
+        "Show Mobile QR Code",
+        has_hub_url,
+        None::<&str>,
+    )?;
+    let show_companion = MenuItem::with_id(
+        app,
+        "show_companion",
+        "Show Hydra Companion",
         true,
         None::<&str>,
     )?;
-    let show_qr =
-        MenuItem::with_id(app, "show_qr", "Show Mobile QR Code", true, None::<&str>)?;
-    let open_settings =
-        MenuItem::with_id(app, "open_settings", "Open Companion Settings", true, None::<&str>)?;
-    let restart_service = MenuItem::with_id(
-        app,
-        "restart_service",
-        "Restart Agent Service",
-        true,
-        None::<&str>,
-    )?;
-    let sep1 = PredefinedMenuItem::separator(app)?;
-    let sep2 = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Hydra Companion", true, None::<&str>)?;
 
-    let menu = Menu::with_items(
-        app,
-        &[
-            &open_workbench,
-            &show_qr,
-            &sep1,
-            &toggle_mode,
-            &restart_service,
-            &open_settings,
-            &sep2,
-            &quit,
-        ],
-    )?;
+    let menu = Menu::new(app)?;
+    menu.append(&status_item)?;
+    menu.append(&PredefinedMenuItem::separator(app)?)?;
+    menu.append(&open_workbench)?;
+    if has_hub_url {
+        menu.append(&show_qr)?;
+    }
+    if is_worker_or_hub && (has_worker_config || has_agent_service) {
+        menu.append(&PredefinedMenuItem::separator(app)?)?;
+        if has_worker_config {
+            let mode_label = snap
+                .filter(|s| s.config.mode == "control")
+                .map(|_| "Switch to Read-Only Mode")
+                .unwrap_or("Switch to Control Mode");
+            let toggle_mode = MenuItem::with_id(app, "toggle_mode", mode_label, true, None::<&str>)?;
+            menu.append(&toggle_mode)?;
+        }
+        if has_agent_service {
+            let restart_service = MenuItem::with_id(
+                app,
+                "restart_service",
+                "Restart Agent Service",
+                true,
+                None::<&str>,
+            )?;
+            menu.append(&restart_service)?;
+        }
+    }
+    menu.append(&PredefinedMenuItem::separator(app)?)?;
+    menu.append(&show_companion)?;
+    menu.append(&quit)?;
+    Ok(menu)
+}
+
+fn refresh_tray_menu_for_app(app: &AppHandle) -> Result<(), String> {
+    let snap = collect_environment_snapshot().ok();
+    let Some(tray) = app.tray_by_id("hydra-tray") else {
+        return Ok(());
+    };
+    let menu = build_dynamic_tray_menu(app, snap.as_ref())
+        .map_err(|e| format!("Build dynamic tray menu: {e}"))?;
+    let (_, tooltip) = tray_status_summary(snap.as_ref());
+    tray.set_menu(Some(menu))
+        .map_err(|e| format!("Update tray menu: {e}"))?;
+    let _ = tray.set_tooltip(Some(tooltip));
+    Ok(())
+}
+
+fn build_tray(app: &tauri::App) -> tauri::Result<()> {
+    let initial_snap = collect_environment_snapshot().ok();
+    let menu = build_dynamic_tray_menu(app.handle(), initial_snap.as_ref())?;
+    let (_, tooltip) = tray_status_summary(initial_snap.as_ref());
 
     let mut tray_builder = TrayIconBuilder::with_id("hydra-tray")
         .menu(&menu)
-        .tooltip("Hydra Companion")
+        .tooltip(tooltip)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open_workbench" => {
                 if let Ok(snap) = collect_environment_snapshot() {
-                    if !snap.pinned_workbench_url.is_empty() {
-                        if let Ok(validated) = validate_workbench_url(
-                            &snap.pinned_workbench_url,
-                            Some(&snap.pinned_workbench_url),
-                        ) {
+                    let target = if !snap.effective_hub_url.is_empty() {
+                        snap.effective_hub_url.as_str()
+                    } else {
+                        snap.pinned_workbench_url.as_str()
+                    };
+                    if !target.is_empty() {
+                        if let Ok(validated) = validate_workbench_url(target, Some(target)) {
                             let _ = open_validated_url_in_browser(&validated);
                             return;
                         }
                     }
                 }
-                show_main_window(app, Some("setup"));
+                show_main_window(app, Some("wizard"));
             }
             "toggle_mode" => {
-                let _ = toggle_machine_mode();
+                let _ = toggle_machine_mode_inner();
+                let _ = refresh_tray_menu_for_app(app);
                 let _ = app.emit("hydra://refresh", ());
             }
             "show_qr" => show_main_window(app, Some("mobile")),
-            "open_settings" => show_main_window(app, Some("overview")),
+            "show_companion" | "open_settings" => show_main_window(app, Some("dashboard")),
             "restart_service" => {
                 let _ = control_user_service("restart");
+                let _ = refresh_tray_menu_for_app(app);
                 let _ = app.emit("hydra://refresh", ());
             }
             "quit" => {
@@ -358,7 +484,83 @@ pub fn run() {
             sync_skills,
             enroll_desktop_worker,
             open_logs_folder,
+            sync_tray_menu,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Hydra Companion");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::companion_state::CompanionPreferences;
+    use crate::config::AgentConfigSummary;
+    use crate::system::{HubDbStatus, ServiceStatus};
+    use crate::tailscale::TailscaleStatus;
+
+    fn sample_snapshot(mode: &str, url: &str) -> EnvironmentSnapshot {
+        EnvironmentSnapshot {
+            platform: "macos".to_string(),
+            tailscale: TailscaleStatus::default(),
+            hub_db: HubDbStatus {
+                path: "/tmp/hub.db".to_string(),
+                initialized: mode == "hub",
+                is_laptop: false,
+                laptop_detail: String::new(),
+            },
+            config: AgentConfigSummary {
+                config_exists: mode == "worker",
+                machine_name: "Cory-MacBook".to_string(),
+                hub_url: url.to_string(),
+                mode: "control".to_string(),
+                ..Default::default()
+            },
+            service: ServiceStatus {
+                manager: "launchd (user)".to_string(),
+                installed: mode == "worker",
+                running: mode == "worker",
+                detail: String::new(),
+            },
+            hub_service: ServiceStatus {
+                manager: "launchd (user)".to_string(),
+                installed: mode == "hub",
+                running: mode == "hub",
+                detail: String::new(),
+            },
+            hydra_binaries: vec![],
+            coding_clis: vec![],
+            pinned_workbench_url: url.to_string(),
+            effective_mode: mode.to_string(),
+            effective_hub_url: url.to_string(),
+            companion_prefs: CompanionPreferences::default(),
+            companion_version: "0.1.0".to_string(),
+        }
+    }
+
+    #[test]
+    fn test_tray_status_summary_reflects_all_roles() {
+        let (unconf_line, _) = tray_status_summary(Some(&sample_snapshot("unconfigured", "")));
+        assert!(unconf_line.contains("Not configured"));
+
+        let (launch_line, launch_tip) = tray_status_summary(Some(&sample_snapshot(
+            "launcher",
+            "https://hub.tail1234.ts.net",
+        )));
+        assert!(launch_line.contains("Launcher"));
+        assert!(launch_tip.contains("https://hub.tail1234.ts.net"));
+
+        let (worker_line, _) = tray_status_summary(Some(&sample_snapshot(
+            "worker",
+            "https://hub.tail1234.ts.net",
+        )));
+        assert!(worker_line.contains("Cory-MacBook"));
+        assert!(worker_line.contains("Running"));
+
+        let (hub_line, _) = tray_status_summary(Some(&sample_snapshot(
+            "hub",
+            "https://hub.tail1234.ts.net",
+        )));
+        assert!(hub_line.contains("Central Hub"));
+        assert!(hub_line.contains("Running"));
+    }
 }

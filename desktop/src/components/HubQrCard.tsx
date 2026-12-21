@@ -5,9 +5,10 @@ import { encodeQRMatrix, normalizeHubOriginForQR, qrMatrixToSvgPath } from "../u
 export interface HubQrCardProps {
   hubUrl: string;
   t: DesktopMessages;
+  hideTitle?: boolean;
 }
 
-export function HubQrCard({ hubUrl, t }: HubQrCardProps) {
+export function HubQrCard({ hubUrl, t, hideTitle = false }: HubQrCardProps) {
   const [copied, setCopied] = useState(false);
 
   const normalizedOrigin = useMemo(() => normalizeHubOriginForQR(hubUrl), [hubUrl]);
@@ -34,7 +35,7 @@ export function HubQrCard({ hubUrl, t }: HubQrCardProps) {
   if (!normalizedOrigin || !qrSvg) {
     return (
       <section className="card">
-        <h2>{t.mobile.title}</h2>
+        {!hideTitle && <h2>{t.mobile.title}</h2>}
         <p className="muted">{t.mobile.noOrigin}</p>
       </section>
     );
@@ -42,7 +43,7 @@ export function HubQrCard({ hubUrl, t }: HubQrCardProps) {
 
   return (
     <section className="card" data-testid="desktop-mobile-qr-card">
-      <h2>{t.mobile.title}</h2>
+      {!hideTitle && <h2>{t.mobile.title}</h2>}
       <p className="muted">{t.mobile.desc}</p>
       <div className="qr-layout">
         <div className="qr-frame">

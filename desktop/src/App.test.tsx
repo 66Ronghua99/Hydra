@@ -2,118 +2,405 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { App } from "./App";
-import type { EnvironmentSnapshot } from "./utils/tauriApi";
+import {
+  isNonTailscaleRemoteUrl,
+  redactProxyUrlForDisplay,
+  resolveEffectiveHubUrl,
+  resolveEffectiveMode,
+} from "./utils/companionHelpers";
+import type {
+  ApplyUpdateResult,
+  EnvironmentSnapshot,
+  UpdateCheckResult,
+} from "./utils/tauriApi";
 
-const mockSnapshot: EnvironmentSnapshot = {
-  platform: "macos",
-  tailscale: {
-    installed: true,
-    binary_path: "/usr/local/bin/tailscale",
-    backend_state: "Running",
-    running: true,
-    logged_in: true,
-    magic_dns_enabled: true,
-    magic_dns_suffix: "tail1234.ts.net",
-    https_enabled: true,
-    self_node: {
-      id: "self1",
-      host_name: "hydra-mac",
-      dns_name: "hydra-mac.tail1234.ts.net",
-      tailscale_ips: ["100.64.0.1"],
-      os: "macOS",
-      online: true,
-      tags: [],
-    },
-    peers: [
-      {
-        id: "p1",
-        host_name: "linux-dev",
-        dns_name: "linux-dev.tail1234.ts.net",
-        tailscale_ips: ["100.64.0.2"],
-        os: "linux",
+function makeSnapshot(overrides: Partial<EnvironmentSnapshot> = {}): EnvironmentSnapshot {
+  return {
+    platform: "macos",
+    tailscale: {
+      installed: true,
+      binary_path: "/usr/local/bin/tailscale",
+      backend_state: "Running",
+      running: true,
+      logged_in: true,
+      magic_dns_enabled: true,
+      magic_dns_suffix: "tail1234.ts.net",
+      https_enabled: true,
+      self_node: {
+        id: "self1",
+        host_name: "hydra-mac",
+        dns_name: "hydra-mac.tail1234.ts.net",
+        tailscale_ips: ["100.64.0.1"],
+        os: "macOS",
         online: true,
-        tags: ["tag:hydra-worker"],
+        tags: [],
       },
+      peers: [
+        {
+          id: "p1",
+          host_name: "linux-dev",
+          dns_name: "linux-dev.tail1234.ts.net",
+          tailscale_ips: ["100.64.0.2"],
+          os: "linux",
+          online: true,
+          tags: ["tag:hydra-worker"],
+        },
+      ],
+      funnel_enabled: false,
+      serve_targets: {},
+      error: null,
+    },
+    hub_db: {
+      path: "/Users/alice/.hydra/hub.db",
+      initialized: false,
+      is_laptop: true,
+      laptop_detail: "macOS InternalBattery",
+    },
+    config: {
+      config_exists: false,
+      config_path: "/Users/alice/.hydra/config.yaml",
+      hub_url: "",
+      machine_id: "",
+      machine_name: "",
+      owner_pubkey: "",
+      mode: "readonly",
+      allowed_roots: [],
+      enabled_clis: [],
+      hub_transport_mode: "direct",
+      has_unrestricted_root: false,
+    },
+    service: {
+      manager: "launchd (user)",
+      installed: false,
+      running: false,
+      detail: "LaunchAgent not installed",
+    },
+    hub_service: {
+      manager: "launchd (user)",
+      installed: false,
+      running: false,
+      detail: "Hub LaunchAgent not installed",
+    },
+    hydra_binaries: [
+      { id: "hydra", installed: false, path: "" },
+      { id: "agent-server", installed: false, path: "" },
+      { id: "hub", installed: false, path: "" },
     ],
-    funnel_enabled: false,
-    serve_targets: { "hydra-mac.tail1234.ts.net:443/": "http://127.0.0.1:8080" },
-    error: null,
-  },
-  hub_db: {
-    path: "/Users/alice/.hydra/hub.db",
-    initialized: false,
-    is_laptop: true,
-    laptop_detail: "macOS InternalBattery",
-  },
-  config: {
-    config_exists: true,
-    config_path: "/Users/alice/.hydra/config.yaml",
-    hub_url: "https://hydra-mac.tail1234.ts.net",
-    machine_id: "m-1",
-    machine_name: "hydra-mac",
-    owner_pubkey: "ed25519:abcd1234",
-    mode: "readonly",
-    allowed_roots: ["/Users/alice/projects"],
-    enabled_clis: ["codex", "agy"],
-    hub_transport_mode: "direct",
-    has_unrestricted_root: false,
-  },
-  service: {
-    manager: "launchd (user)",
-    installed: true,
-    running: true,
-    detail: "com.hydra.agent running",
-  },
-  hydra_binaries: [
-    { id: "hydra", installed: true, path: "/usr/local/bin/hydra" },
-    { id: "agent-server", installed: true, path: "/usr/local/bin/agent-server" },
-    { id: "hub", installed: true, path: "/usr/local/bin/hub" },
-  ],
-  coding_clis: [
-    { id: "agy", installed: true, path: "/usr/local/bin/agy" },
-    { id: "codex", installed: true, path: "/usr/local/bin/codex" },
-    { id: "omp", installed: false, path: "" },
-    { id: "kimi-code", installed: false, path: "" },
-  ],
-  pinned_workbench_url: "https://hydra-mac.tail1234.ts.net",
-};
+    coding_clis: [
+      { id: "agy", installed: true, path: "/usr/local/bin/agy" },
+      { id: "codex", installed: false, path: "" },
+      { id: "omp", installed: false, path: "" },
+      { id: "kimi-code", installed: false, path: "" },
+    ],
+    pinned_workbench_url: "",
+    effective_mode: "unconfigured",
+    effective_hub_url: "",
+    companion_prefs: {
+      locale: "en",
+      update_channel: "auto",
+    },
+    companion_version: "0.1.0",
+    ...overrides,
+  };
+}
 
-describe("Hydra Desktop Companion App", () => {
-  it("guides uninitialized Hub to terminal `hydra setup --role hub` with ZERO Hub credential inputs in WebView", () => {
-    const html = renderToStaticMarkup(
-      <App initialSnapshot={mockSnapshot} initialLocale="en" initialTab="setup" />
+describe("Hydra Desktop Companion v2 — State-Aware UI & Security Invariants", () => {
+  it("renders 3-way Welcome Wizard when unconfigured (EN & zh-CN)", () => {
+    const unconfigured = makeSnapshot({ effective_mode: "unconfigured" });
+    const htmlEn = renderToStaticMarkup(<App initialSnapshot={unconfigured} initialLocale="en" />);
+    expect(htmlEn).toContain('data-testid="welcome-wizard-choose"');
+    expect(htmlEn).toContain("Connect to Existing Hub");
+    expect(htmlEn).toContain("Add This Machine as a Worker");
+    expect(htmlEn).toContain("Set Up as Personal Central Hub");
+
+    const htmlZh = renderToStaticMarkup(
+      <App initialSnapshot={unconfigured} initialLocale="zh-CN" />
     );
-    expect(html).toContain("hydra setup --role hub");
-    expect(html).toContain("Battery/laptop detected");
-    // Hub setup card must never render any password/secret input (only HTTPS Port + Loopback Target).
-    const hubSection = html.match(/data-testid="hub-setup-card"[\s\S]*?<\/section>/)?.[0] ?? "";
-    expect(hubSection).not.toContain('type="password"');
-    expect(hubSection).not.toMatch(/<input[^>]*vault/i);
-    expect(hubSection).not.toMatch(/<input[^>]*totp/i);
-    expect(hubSection).not.toMatch(/<input[^>]*password/i);
-    // Read-only peer display + mandatory fingerprint confirmation input.
+    expect(htmlZh).toContain("仅连接已有 Hub");
+    expect(htmlZh).toContain("将本机作为受控机器接入");
+    expect(htmlZh).toContain("将本机设为个人中心 Hub");
+  });
+
+  it("renders Launcher wizard with non-Tailscale custom domain trust warning", () => {
+    const snap = makeSnapshot({
+      effective_mode: "unconfigured",
+      companion_prefs: {
+        locale: "en",
+        update_channel: "auto",
+        pinned_hub_url: "https://hydra.example.com",
+      },
+    });
+    const html = renderToStaticMarkup(
+      <App
+        initialSnapshot={snap}
+        initialLocale="en"
+        initialWizardOpen
+        initialWizardBranch="launcher"
+      />
+    );
+    expect(html).toContain('data-testid="wizard-launcher-flow"');
+    expect(html).toContain('data-testid="launcher-tailnet-peers"');
+    expect(html).toContain("linux-dev.tail1234.ts.net");
+    expect(html).toContain('data-testid="launcher-fill-peer-linux-dev"');
+    expect(html).toContain('data-testid="non-tailscale-warning"');
+    expect(html).toContain("not a Tailscale MagicDNS (*.ts.net)");
+  });
+
+  it("renders Worker wizard with 1-click SHA-256 install, read-only peers, and mandatory fingerprint confirmation", () => {
+    const snap = makeSnapshot({ effective_mode: "unconfigured" });
+    const html = renderToStaticMarkup(
+      <App
+        initialSnapshot={snap}
+        initialLocale="en"
+        initialWizardOpen
+        initialWizardBranch="worker"
+      />
+    );
+    expect(html).toContain('data-testid="wizard-worker-flow"');
+    expect(html).toContain('data-testid="install-agent-bins-btn"');
     expect(html).toContain("linux-dev.tail1234.ts.net");
     expect(html).toContain("Re-enter Owner Public Key Fingerprint to Confirm");
+    expect(html).toContain('data-testid="install-agent-service-btn"');
   });
 
-  it("renders offline SVG QR card encoding ONLY pinned Hub origin in zh-CN", () => {
+  it("renders Hub wizard with terminal `hydra setup --role hub`, laptop warning, and ZERO Hub credential inputs", () => {
+    const snap = makeSnapshot({ effective_mode: "unconfigured" });
     const html = renderToStaticMarkup(
-      <App initialSnapshot={mockSnapshot} initialLocale="zh-CN" initialTab="mobile" />
+      <App initialSnapshot={snap} initialLocale="en" initialWizardOpen initialWizardBranch="hub" />
     );
-    expect(html).toContain("Hydra 桌面伴侣");
-    expect(html).toContain("https://hydra-mac.tail1234.ts.net");
+    expect(html).toContain('data-testid="hub-setup-card"');
+    expect(html).toContain("hydra setup --role hub");
+    expect(html).toContain("Battery/laptop detected");
+    expect(html).toContain("https://tailscale.com/download");
+    expect(html).toContain("https://login.tailscale.com/admin/dns");
+    expect(html).toContain('data-testid="install-hub-bins-btn"');
+    // Hard security invariant: zero password/TOTP/Vault inputs inside Hub setup card.
+    expect(html).not.toContain('type="password"');
+    expect(html).not.toMatch(/<input[^>]*vault/i);
+    expect(html).not.toMatch(/<input[^>]*totp/i);
+    expect(html).not.toMatch(/<input[^>]*password/i);
+  });
+
+  it("renders Launcher Dashboard hiding hub, agent-server, hydra, and Coding CLIs", () => {
+    const launcherSnap = makeSnapshot({
+      effective_mode: "launcher",
+      effective_hub_url: "https://mac-mini.tail1234.ts.net",
+      pinned_workbench_url: "https://mac-mini.tail1234.ts.net",
+      companion_prefs: {
+        role_mode: "launcher",
+        pinned_hub_url: "https://mac-mini.tail1234.ts.net",
+        locale: "en",
+        update_channel: "auto",
+        update_proxy_url: "http://u:secret@proxy.local:8080",
+      },
+    });
+    const html = renderToStaticMarkup(
+      <App initialSnapshot={launcherSnap} initialLocale="en" initialSettingsOpen />
+    );
+    expect(html).toContain('data-testid="dashboard-mode-launcher"');
+    expect(html).toContain('data-testid="open-workbench-btn"');
+    expect(html).toContain('data-testid="open-qr-btn"');
+    expect(html).toContain("https://mac-mini.tail1234.ts.net");
+    expect(html).toContain('data-testid="companion-update-card"');
+    // Unregistered host shows "Add This Machine as Worker" (not "Re-pair Worker") and Clear Saved Proxy.
+    expect(html).toContain("Add This Machine as Worker");
+    expect(html).not.toContain("Re-pair Worker");
+    expect(html).toContain('data-testid="clear-proxy-btn"');
+    expect(html).not.toContain("secret");
+    // Must completely hide Hub, Agent Service, binaries, and Coding CLIs!
+    expect(html).not.toContain('data-testid="hub-role-card"');
+    expect(html).not.toContain('data-testid="worker-role-card"');
+    expect(html).not.toContain('data-testid="coding-clis-list"');
+    expect(html).not.toContain("<code>hub</code>");
+    expect(html).not.toContain("<code>agent-server</code>");
+  });
+
+  it("renders Worker Dashboard hiding `hub`, showing neutral-gray uninstalled Coding CLIs, and redacting proxy credentials", () => {
+    const workerSnap = makeSnapshot({
+      effective_mode: "worker",
+      effective_hub_url: "https://mac-mini.tail1234.ts.net",
+      pinned_workbench_url: "https://mac-mini.tail1234.ts.net",
+      config: {
+        config_exists: true,
+        config_path: "/Users/alice/.hydra/config.yaml",
+        hub_url: "https://mac-mini.tail1234.ts.net",
+        machine_id: "m-1",
+        machine_name: "Cory-MacBook",
+        owner_pubkey: "ed25519:abcd1234",
+        mode: "control",
+        allowed_roots: ["/Users/alice/projects"],
+        enabled_clis: ["agy"],
+        hub_transport_mode: "direct",
+        has_unrestricted_root: false,
+      },
+      service: {
+        manager: "launchd (user)",
+        installed: true,
+        running: true,
+        detail: "com.hydra.agent running",
+      },
+      hydra_binaries: [
+        { id: "hydra", installed: true, path: "/Users/alice/.local/bin/hydra" },
+        { id: "agent-server", installed: false, path: "" },
+        { id: "hub", installed: false, path: "" },
+      ],
+      companion_prefs: {
+        locale: "en",
+        update_channel: "release",
+        update_proxy_url: "http://alice:supersecret@proxy.internal:8080",
+      },
+    });
+
+    const html = renderToStaticMarkup(
+      <App initialSnapshot={workerSnap} initialLocale="en" initialSettingsOpen />
+    );
+    expect(html).toContain('data-testid="dashboard-mode-worker"');
+    expect(html).toContain("Cory-MacBook");
+    expect(html).toContain('data-testid="worker-install-bins-btn"');
+    // Must completely hide `hub` binary and Hub role card!
+    expect(html).not.toContain('data-testid="hub-role-card"');
+    expect(html).not.toContain("<code>hub</code>");
+    // Uninstalled Coding CLI must use neutral pill (`pill-neutral`), NEVER yellow `pill-warn`!
+    expect(html).toContain('class="pill pill-ok" data-testid="cli-pill-agy"');
+    expect(html).toContain('class="pill pill-neutral" data-testid="cli-pill-codex"');
+    expect(html).not.toContain('class="pill pill-warn" data-testid="cli-pill-codex"');
+    // Settings drawer must redact proxy credentials cleanly!
+    expect(html).toContain('data-testid="redacted-proxy-display"');
+    expect(html).not.toContain("supersecret");
+    expect(html).toContain("proxy.internal:8080");
+
+    // When ALL 4 coding CLIs are missing, show gentle info hint.
+    const noClisSnap = makeSnapshot({
+      ...workerSnap,
+      coding_clis: [
+        { id: "agy", installed: false, path: "" },
+        { id: "codex", installed: false, path: "" },
+        { id: "omp", installed: false, path: "" },
+        { id: "kimi-code", installed: false, path: "" },
+      ],
+    });
+    const noClisHtml = renderToStaticMarkup(<App initialSnapshot={noClisSnap} initialLocale="en" />);
+    expect(noClisHtml).toContain("No supported coding CLIs detected yet");
+  });
+
+  it("renders Hub Dashboard with global Funnel red security alert and offline Mobile QR modal in zh-CN", () => {
+    const hubSnap = makeSnapshot({
+      effective_mode: "hub",
+      effective_hub_url: "https://hydra-mac.tail1234.ts.net",
+      pinned_workbench_url: "https://hydra-mac.tail1234.ts.net",
+      tailscale: {
+        ...makeSnapshot().tailscale,
+        funnel_enabled: true,
+        serve_targets: { "hydra-mac.tail1234.ts.net:443/": "http://127.0.0.1:8080" },
+      },
+      hub_db: {
+        path: "/Users/alice/.hydra/hub.db",
+        initialized: true,
+        is_laptop: false,
+        laptop_detail: "",
+      },
+      hub_service: {
+        manager: "launchd (user)",
+        installed: true,
+        running: true,
+        detail: "com.hydra.hub running",
+      },
+    });
+    const html = renderToStaticMarkup(
+      <App initialSnapshot={hubSnap} initialLocale="zh-CN" initialQrOpen />
+    );
+    expect(html).toContain('data-testid="dashboard-mode-hub"');
+    expect(html).toContain('data-testid="hub-role-card"');
+    expect(html).toContain('data-testid="funnel-security-alert"');
+    expect(html).toContain("安全告警：当前节点开启了 Tailscale Funnel");
+    expect(html).toContain('data-testid="mobile-qr-modal"');
     expect(html).toContain("<svg");
+    expect(html).toContain("https://hydra-mac.tail1234.ts.net");
     expect(html).toContain("iOS Safari");
+    // QrModal must render the visible title once in modal header (no duplicate inner <h2>).
+    expect(html).toContain("<strong>手机端扫码与 PWA 访问</strong>");
+    expect(html).not.toContain("<h2>手机端扫码与 PWA 访问</h2>");
   });
 
-  it("renders Funnel security alert prominently when funnel_enabled is true", () => {
-    const funnelSnap: EnvironmentSnapshot = {
-      ...mockSnapshot,
-      tailscale: { ...mockSnapshot.tailscale, funnel_enabled: true },
+  it("renders Companion self-update actions for all 3 platform strategies (macOS self-replace, macOS DMG, Linux .deb)", () => {
+    const baseSnap = makeSnapshot({
+      effective_mode: "launcher",
+      effective_hub_url: "https://mac-mini.tail1234.ts.net",
+      pinned_workbench_url: "https://mac-mini.tail1234.ts.net",
+    });
+
+    const macReplaceCheck: UpdateCheckResult = {
+      current_version: "0.1.0",
+      latest_version: "0.2.0",
+      release_tag: "v0.2.0",
+      channel: "release",
+      update_available: true,
+      asset_name: "hydra-companion-darwin-arm64.app.tar.gz",
+      expected_sha256: "a".repeat(64),
+      release_url: "https://github.com/66Ronghua99/Hydra/releases/tag/v0.2.0",
+      strategy: "macos_self_replace",
+      app_bundle_path: "/Applications/Hydra Companion.app",
+      app_bundle_writable: true,
     };
-    const html = renderToStaticMarkup(
-      <App initialSnapshot={funnelSnap} initialLocale="en" initialTab="overview" />
+    const htmlMacReplace = renderToStaticMarkup(
+      <App initialSnapshot={baseSnap} initialLocale="en" initialUpdateCheck={macReplaceCheck} />
     );
-    expect(html).toContain("SECURITY WARNING: Tailscale Funnel is enabled");
+    expect(htmlMacReplace).toContain("Update &amp; Restart");
+    expect(htmlMacReplace).toContain("aaaaaaaaaaaaaaaa");
+
+    const macDmgCheck: UpdateCheckResult = {
+      ...macReplaceCheck,
+      asset_name: "hydra-companion-darwin-arm64.dmg",
+      strategy: "macos_dmg_download",
+      app_bundle_writable: false,
+    };
+    const htmlMacDmg = renderToStaticMarkup(
+      <App initialSnapshot={baseSnap} initialLocale="en" initialUpdateCheck={macDmgCheck} />
+    );
+    expect(htmlMacDmg).toContain("Download Verified DMG");
+
+    const linuxDebCheck: UpdateCheckResult = {
+      ...macReplaceCheck,
+      asset_name: "hydra-companion-linux-amd64.deb",
+      strategy: "linux_deb_download",
+      app_bundle_path: null,
+      app_bundle_writable: false,
+    };
+    const linuxDebApplied: ApplyUpdateResult = {
+      strategy: "linux_deb_download",
+      release_tag: "v0.2.0",
+      asset_name: "hydra-companion-linux-amd64.deb",
+      sha256: "b".repeat(64),
+      target_path: "/home/alice/Downloads/hydra-companion-linux-amd64.deb",
+      restarted: false,
+      install_command: "sudo dpkg -i '/home/alice/Downloads/hydra-companion-linux-amd64.deb'",
+      message: "Verified .deb package saved.",
+    };
+    const htmlLinuxDeb = renderToStaticMarkup(
+      <App
+        initialSnapshot={baseSnap}
+        initialLocale="en"
+        initialUpdateCheck={linuxDebCheck}
+        initialApplyResult={linuxDebApplied}
+      />
+    );
+    expect(htmlLinuxDeb).toContain("Download Verified .deb");
+    expect(htmlLinuxDeb).toContain('data-testid="linux-deb-install-cmd"');
+    expect(htmlLinuxDeb).toContain(
+      "sudo dpkg -i &#x27;/home/alice/Downloads/hydra-companion-linux-amd64.deb&#x27;"
+    );
+  });
+
+  it("validates companion helper edge cases cleanly", () => {
+    expect(isNonTailscaleRemoteUrl("https://hydra.example.com")).toBe(true);
+    expect(isNonTailscaleRemoteUrl("https://mac.tail1234.ts.net")).toBe(false);
+    expect(isNonTailscaleRemoteUrl("http://127.0.0.1:8080")).toBe(false);
+    expect(redactProxyUrlForDisplay("http://u:secret@proxy.local:8080")).not.toContain("secret");
+    expect(resolveEffectiveMode(makeSnapshot())).toBe("unconfigured");
+    expect(
+      resolveEffectiveHubUrl(
+        makeSnapshot({ effective_hub_url: "https://a.tail1234.ts.net" })
+      )
+    ).toBe("https://a.tail1234.ts.net");
   });
 });
