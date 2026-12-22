@@ -161,6 +161,55 @@ func (s *Store) ListPendingCandidatesForRoom(scopeRoot, coworkerID, roomID strin
 	return out, rows.Err()
 }
 
+// CountPendingMemoryCandidatesByCoworker returns the number of pending memory candidates
+// grouped by (scope_root, coworker_id) across all Workrooms.
+func (s *Store) CountPendingMemoryCandidatesByCoworker() (map[[2]string]int, error) {
+	rows, err := s.db.Query(
+		`SELECT scope_root, coworker_id, COUNT(*)
+		 FROM coworker_memory_candidates
+		 WHERE status = ?
+		 GROUP BY scope_root, coworker_id`,
+		MemoryCandidateStatusPending,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("count pending memory candidates: %w", err)
+	}
+	defer rows.Close()
+
+	counts := make(map[[2]string]int)
+	for rows.Next() {
+		var scopeRoot, coworkerID string
+		var cnt int
+		if err := rows.Scan(&scopeRoot, &coworkerID, &cnt); err != nil {
+			return nil, fmt.Errorf("scan pending memory candidate count: %w", err)
+		}
+		if cnt > 0 {
+			counts[[2]string{scopeRoot, coworkerID}] = cnt
+		}
+	}
+	return counts, rows.Err()
+}
+
+// CountPendingMemoryCandidatesForCoworker returns the total number of pending memory
+// candidates across all Workrooms for a specific coworker.
+func (s *Store) CountPendingMemoryCandidatesForCoworker(scopeRoot, coworkerID string) (int, error) {
+	scopeRoot = strings.TrimSpace(scopeRoot)
+	coworkerID = strings.TrimSpace(coworkerID)
+	if coworkerID == "" {
+		return 0, nil
+	}
+	var cnt int
+	if err := s.db.QueryRow(
+		`SELECT COUNT(*)
+		 FROM coworker_memory_candidates
+		 WHERE scope_root = ? AND coworker_id = ? AND status = ?`,
+		scopeRoot, coworkerID, MemoryCandidateStatusPending,
+	).Scan(&cnt); err != nil {
+		return 0, fmt.Errorf("count pending memory candidates for coworker: %w", err)
+	}
+	return cnt, nil
+}
+
 // TransitionMemoryCandidateStatus atomically transitions a candidate from fromStatus to toStatus.
 func (s *Store) TransitionMemoryCandidateStatus(id int64, fromStatus, toStatus string) (protocol.MemoryCandidate, error) {
 	if id <= 0 {

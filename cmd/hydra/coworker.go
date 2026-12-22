@@ -836,7 +836,7 @@ func (c *coworkerClient) cmdMemoryEndpoint(args []string, endpoint, docName stri
 	// Support:
 	//   hydra coworker (memory|room-memory) show [--json]
 	//   hydra coworker (memory|room-memory) append [--body-file -|<path>] [--append "<note>"] [<note>]
-	//   hydra coworker (memory|room-memory) replace --expected-hash <sha256> [--body-file -|<path> | --body "<md>"]
+	//   hydra coworker (memory|room-memory) edit|replace --expected-hash <sha256> [--body-file -|<path> | --body "<md>"]
 	// and legacy flag form `hydra coworker memory --show` / `--append "<note>"`.
 	action := ""
 	entry := ""
@@ -849,6 +849,9 @@ func (c *coworkerClient) cmdMemoryEndpoint(args []string, endpoint, docName stri
 		case "append":
 			action = "append"
 			rest = rest[1:]
+		case "edit":
+			action = "edit"
+			rest = rest[1:]
 		case "replace":
 			action = "replace"
 			rest = rest[1:]
@@ -859,9 +862,9 @@ func (c *coworkerClient) cmdMemoryEndpoint(args []string, endpoint, docName stri
 	fs.SetOutput(io.Discard)
 	showFlag := fs.Bool("show", false, "Show current "+docName)
 	appendFlag := fs.String("append", "", "Append note to "+docName)
-	bodyFlag := fs.String("body", "", "Body content for append/replace")
+	bodyFlag := fs.String("body", "", "Body content for append/edit")
 	bodyFile := fs.String("body-file", "", "Read content from file ('-' for stdin)")
-	expectedHash := fs.String("expected-hash", "", "Expected current SHA-256 hash for atomic CAS replace")
+	expectedHash := fs.String("expected-hash", "", "Expected current SHA-256 hash for atomic CAS edit")
 	jsonFlag := fs.Bool("json", c.asJSON, "JSON output")
 	if err := fs.Parse(rest); err != nil {
 		return err
@@ -927,10 +930,10 @@ func (c *coworkerClient) cmdMemoryEndpoint(args []string, endpoint, docName stri
 			return fmt.Errorf("%s append requires a non-empty note", docName)
 		}
 		payload["entry"] = text
-	case "replace":
+	case "edit", "replace":
 		hash := strings.TrimSpace(*expectedHash)
 		if hash == "" {
-			return fmt.Errorf("%s replace requires --expected-hash <sha256>", docName)
+			return fmt.Errorf("%s %s requires --expected-hash <sha256>", docName, action)
 		}
 		content, err := readBodyInput("")
 		if err != nil {
@@ -939,7 +942,7 @@ func (c *coworkerClient) cmdMemoryEndpoint(args []string, endpoint, docName stri
 		payload["expected_hash"] = hash
 		payload["content"] = content
 	default:
-		return fmt.Errorf("unsupported memory action %q (want show, append, or replace)", action)
+		return fmt.Errorf("unsupported memory action %q (want show, append, edit, or replace)", action)
 	}
 
 	raw, err := c.doPost(endpoint, payload)
@@ -967,9 +970,20 @@ func (c *coworkerClient) cmdMemoryEndpoint(args []string, endpoint, docName stri
 	switch action {
 	case "append":
 		if !isRoom && resp.Staged {
-			fmt.Fprintf(c.stdout, "Memory candidate #%d staged for Owner promotion (active in this workroom). # pending_candidates:%d\n", resp.CandidateID, resp.PendingCandidatesCount)
+			reason := strings.TrimSpace(resp.FlaggedReason)
+			if reason == "" {
+				reason = "manual_review"
+			}
+			fmt.Fprintf(c.stdout, "Memory entry quarantined for Owner review as candidate #%d (reason: %s). # pending_candidates:%d\n", resp.CandidateID, reason, resp.PendingCandidatesCount)
 			return nil
 		}
+		if !isRoom && resp.PendingCandidatesCount > 0 {
+			fmt.Fprintf(c.stdout, "%s updated. # sha256:%s bytes:%d/%d pending_candidates:%d\n", docName, resp.SHA256, resp.Bytes, resp.LimitBytes, resp.PendingCandidatesCount)
+			return nil
+		}
+		fmt.Fprintf(c.stdout, "%s updated. # sha256:%s bytes:%d/%d\n", docName, resp.SHA256, resp.Bytes, resp.LimitBytes)
+		return nil
+	case "edit":
 		fmt.Fprintf(c.stdout, "%s updated. # sha256:%s bytes:%d/%d\n", docName, resp.SHA256, resp.Bytes, resp.LimitBytes)
 		return nil
 	case "replace":

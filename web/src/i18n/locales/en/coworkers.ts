@@ -219,6 +219,9 @@ export const EN_COWORKERS = {
   // TeamRosterPanel
   "roster.title": "Team Roster",
   "roster.needsTrustCount": "{{count}} Needs Trust",
+  "roster.pendingMemoryCount": "{{count}} Memory Review",
+  "roster.pendingMemoryBadge": "{{count}} memory review",
+  "roster.pendingMemoryBadgeAria": "Review {{count}} flagged memory item(s) for {{name}}",
   "roster.generatingCount": "{{count}} Generating",
   "roster.scopeAll": "All",
   "roster.scopeGlobal": "Global",
@@ -374,8 +377,8 @@ export const EN_COWORKERS = {
   "roomMemory.errRestore": "Failed to restore room memory revision.",
   "roomMemory.archivedHint": "Archived workroom — room memory is read-only.",
 
-  "memoryEvolution.pendingTitle": "Pending Evolutions ({{count}})",
-  "memoryEvolution.pendingEmpty": "No pending memory candidates awaiting promotion.",
+  "memoryEvolution.pendingTitle": "Flagged Memory Review ({{count}})",
+  "memoryEvolution.pendingEmpty": "No flagged memory items awaiting review. Routine memory updates are saved directly; only high-risk entries are held here.",
   "memoryEvolution.fromRoom": "From {{room}}",
   "memoryEvolution.flaggedBadge": "Security flag: {{reason}}",
   "memoryEvolution.promote": "Promote",

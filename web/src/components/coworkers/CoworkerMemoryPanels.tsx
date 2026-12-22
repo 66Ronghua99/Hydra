@@ -54,6 +54,7 @@ export function CoworkerMemoryPanels({
 }: CoworkerMemoryPanelsProps) {
   const { t, locale } = useTranslation();
   const [candidates, setCandidates] = useState<MemoryCandidate[]>([]);
+  const [candidatesLoaded, setCandidatesLoaded] = useState(false);
   const [loadingCandidates, setLoadingCandidates] = useState(false);
   const [busyCandidateId, setBusyCandidateId] = useState<number | null>(null);
 
@@ -88,6 +89,7 @@ export function CoworkerMemoryPanels({
         return;
       }
       setCandidates(resp.payload?.candidates ?? []);
+      setCandidatesLoaded(true);
     } catch {
       // Ignore transient load error if drawer closed
     } finally {
@@ -125,10 +127,12 @@ export function CoworkerMemoryPanels({
     }
   }, [client, coworkerId, machineId, scopeRoot, t]);
 
-  // Synchronize pending badge count cleanly outside state updater functions (React 19 StrictMode safe).
+  // Synchronize pending badge count cleanly outside state updater functions (React 19 StrictMode safe),
+  // waiting until the first load completes so initial empty state never flickers counts back to 0.
   useEffect(() => {
+    if (!candidatesLoaded) return;
     onPendingCountChangeRef.current?.(candidates.length);
-  }, [candidates.length]);
+  }, [candidates.length, candidatesLoaded]);
 
   // Reset coworker-scoped panel state and cancel in-flight mutations when target changes or unmounts.
   useEffect(() => {
@@ -136,6 +140,7 @@ export function CoworkerMemoryPanels({
     revSeqRef.current += 1;
     actionSeqRef.current += 1;
     setCandidates([]);
+    setCandidatesLoaded(false);
     setBusyCandidateId(null);
     setRevisionsOpen(false);
     setRevisions([]);
@@ -269,7 +274,11 @@ export function CoworkerMemoryPanels({
       >
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5">
-            <Sparkles className="h-3.5 w-3.5 text-accent-text shrink-0" />
+            {candidates.length > 0 ? (
+              <ShieldAlert className="h-3.5 w-3.5 text-warning shrink-0" />
+            ) : (
+              <Sparkles className="h-3.5 w-3.5 text-accent-text shrink-0" />
+            )}
             <h4 className="text-xs font-semibold text-fg">
               {t("memoryEvolution.pendingTitle", { count: candidates.length })}
             </h4>

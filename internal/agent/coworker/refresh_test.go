@@ -427,7 +427,7 @@ func TestGracefulRefreshPassesRoomMemoryBytesForLeadVsNonLeadBranching(t *testin
 		t.Fatalf("RefreshWorkroomMember lead: %v", err)
 	}
 	leadCall := h.rt.WaitForCall(t, 3*time.Second)
-	if leadCall.SessionID != leadKey.SessionID || !strings.Contains(leadCall.Prompt, "Compact Shared Workroom Memory (`ROOM_MEMORY.md`") || !strings.Contains(leadCall.Prompt, "room-memory replace") {
+	if leadCall.SessionID != leadKey.SessionID || !strings.Contains(leadCall.Prompt, "Compact Shared Workroom Memory (`ROOM_MEMORY.md`") || !strings.Contains(leadCall.Prompt, "room-memory edit") {
 		t.Fatalf("expected Lead wrap-up prompt to include ROOM_MEMORY.md compaction, got:\n%s", leadCall.Prompt)
 	}
 
@@ -440,7 +440,7 @@ func TestGracefulRefreshPassesRoomMemoryBytesForLeadVsNonLeadBranching(t *testin
 		t.Fatalf("RefreshWorkroomMember worker: %v", err)
 	}
 	workerCall := h.rt.WaitForCall(t, 3*time.Second)
-	if workerCall.SessionID != workerKey.SessionID || !strings.Contains(workerCall.Prompt, "**Skip** updating `ROOM_MEMORY.md`") || strings.Contains(workerCall.Prompt, "room-memory replace") {
+	if workerCall.SessionID != workerKey.SessionID || !strings.Contains(workerCall.Prompt, "**Skip** updating `ROOM_MEMORY.md`") || strings.Contains(workerCall.Prompt, "room-memory edit") || strings.Contains(workerCall.Prompt, "room-memory replace") {
 		t.Fatalf("expected non-lead worker wrap-up prompt to skip ROOM_MEMORY.md compaction, got:\n%s", workerCall.Prompt)
 	}
 }

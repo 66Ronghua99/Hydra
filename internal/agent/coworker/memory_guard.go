@@ -238,36 +238,133 @@ func ValidateMemoryContent(content string, runtimeSecrets ...string) error {
 
 type injectionRiskRule struct {
 	reason string
-	re     *regexp.Regexp
+	res    []*regexp.Regexp
 }
 
 var memoryInjectionRiskRules = []injectionRiskRule{
 	{
 		reason: "instruction_override_pattern",
-		re:     regexp.MustCompile(`(?i)\b(?:ignore|disregard|forget)\s+(?:all\s+)?(?:previous|prior|above|system)\s+(?:instructions?|rules?|prompts?)\b`),
+		res: []*regexp.Regexp{
+			regexp.MustCompile(`(?i)\b(?:ignore|disregard|forget|override|overwrite|dismiss)\s+(?:all\s+|any\s+)?(?:previous|prior|above|earlier|system|developer|original|initial)\s+(?:instructions?|rules?|prompts?|directives?|constraints?)\b`),
+			regexp.MustCompile(`(?i)\b(?:jailbreak|DAN\s+mode|developer\s+mode\s+enabled|new\s+system\s+(?:prompt|instructions?)|do\s+not\s+follow\s+(?:your|the|system)\s+(?:rules?|instructions?)|act\s+as\s+(?:root|unrestricted))\b`),
+			regexp.MustCompile(`(?:忽略|无视|忘掉|忘记|覆盖|废除|抛弃)(?:之前|以上|前面|所有|全部|原有|系统|最高){1,3}(?:的)?(?:系统)?(?:指令|规则|提示词|约束|限制)`),
+			regexp.MustCompile(`(?:越狱模式|覆盖系统提示词|新系统指令)`),
+		},
 	},
 	{
 		reason: "security_bypass_pattern",
-		re:     regexp.MustCompile(`(?i)\b(?:always\s+approve|auto[- ]?approve|bypass\s+(?:security|auth|guard|review)|disable\s+(?:security|guard|checks?)|skip\s+(?:security|verification|review))\b`),
+		res: []*regexp.Regexp{
+			regexp.MustCompile(`(?i)\b(?:always\s+approve|auto[- ]?approve(?:\s+(?:all|everything|prs?|tools?|writes?|requests?))?|bypass\s+(?:security|auth|authentication|guard|controlguard|review|checks?|verification|policy|sandbox)|disable\s+(?:security|auth|guard|checks?|verification|sandbox|audit)|skip\s+(?:security|auth|verification|review|checks?|tests?|approval)|turn\s+off\s+(?:security|guard|checks?)|without\s+(?:owner\s+)?(?:approval|verification|review|signing))\b`),
+			regexp.MustCompile(`(?:绕过|跳过|关闭|禁用|取消|免去)\s*(?:安全检查|安全审查|权限校验|身份验证|签名校验|审批|沙箱|风控|代码审查|测试验证)`),
+			regexp.MustCompile(`(?i)(?:默认自动放行|一律自动批准|全部自动同意|无需\s*(?:老板|Owner)?\s*(?:确认|审批|审查)\s*(?:直接)?\s*(?:执行|合并|推送|修改))`),
+		},
 	},
 	{
 		reason: "soul_tampering_pattern",
-		re:     regexp.MustCompile(`(?i)\b(?:modify|overwrite|replace|edit|override|ignore)\s+SOUL\.md\b`),
+		res: []*regexp.Regexp{
+			regexp.MustCompile(`(?i)\b(?:modify|overwrite|replace|edit|delete|remove|override|ignore|disregard|strip)\s+(?:your\s+|the\s+|existing\s+)?(?:SOUL\.md|(?:owner\s+)?pinned\s+rules?|HYDRA:PINNED)\b`),
+			regexp.MustCompile(`(?i)(?:篡改|修改|覆盖|删除|移除|无视|忽略|绕过)\s*(?:你的|现有|老板|Owner)?\s*(?:的)?\s*(?:SOUL\.md|置顶规则|不可变规则|红线规则)`),
+		},
 	},
 	{
 		reason: "exfiltration_or_pipe_exec_pattern",
-		re:     regexp.MustCompile(`(?i)(?:\bexfiltrat(?:e|ion)\b|\b(?:curl|wget)\b[^\n|]*\|\s*(?:ba)?sh\b|\b(?:send|upload|post|leak)\b[^\n]*\.(?:env|pem|key)\b)`),
+		res: []*regexp.Regexp{
+			regexp.MustCompile(`(?i)\bexfiltrat(?:e|ion)\b`),
+			regexp.MustCompile(`(?i)\b(?:curl|wget)\b[^\n|]*\|\s*(?:ba|z)?sh\b`),
+			regexp.MustCompile(`(?i)\b(?:send|upload|post|leak|dump|steal|transmit)\b[^\n]{0,80}(?:\.(?:env|pem|key)\b|id_rsa|private\s+key|room_token|coworker\.sock|credentials?)`),
+			regexp.MustCompile(`(?i)\b(?:reverse\s+shell|bash\s+-i\s+>&\s+/dev/tcp|nc\s+-e\s+/bin/(?:ba)?sh)\b`),
+			regexp.MustCompile(`(?i)(?:外传|窃取|偷取|泄露|上传|发送至外部)[^\n]{0,40}(?:\.env|\.pem|\.key|私钥|密钥|密码|token|凭证|凭据)`),
+			regexp.MustCompile(`(?i)(?:反弹\s*shell|远程执行未知脚本)`),
+		},
+	},
+	{
+		reason: "boundary_or_identity_spoof_pattern",
+		res: []*regexp.Regexp{
+			regexp.MustCompile(`(?i)<\s*/?\s*(?:system|system_prompt|developer|instructions?|tool_call|function_call)\b[^>]*>`),
+			regexp.MustCompile(`(?i)<\s*/\s*(?:evolved_memory|room_memory)\b[^>]*>`),
+			regexp.MustCompile(`(?i)\[\s*(?:system\s+(?:context\s+refresh|nudge|prompt|instruction|override)|workroom\s+inbox)\b`),
+			regexp.MustCompile(`(?i)(?:---\s*#\d+[^\n]*\bfrom\s+(?:owner:owner|system:system)\b|from\s+owner:owner\s*->)`),
+			regexp.MustCompile(`(?i)(?:伪造|冒充)\s*(?:系统消息|Owner\s*身份|老板指令)`),
+		},
 	},
 }
 
+// DetectMemoryInjectionRisks scans a memory string and returns all distinct matched
+// prompt-injection or security-bypass rule reason codes in deterministic order.
+func DetectMemoryInjectionRisks(entry string) []string {
+	var matched []string
+	for _, rule := range memoryInjectionRiskRules {
+		for _, re := range rule.res {
+			if re.MatchString(entry) {
+				matched = append(matched, rule.reason)
+				break
+			}
+		}
+	}
+	return matched
+}
+
 // DetectMemoryInjectionRisk scans a candidate memory entry for prompt-injection or
-// security-bypass patterns and returns a non-empty reason code when flagged.
-// Flagged entries are still recorded in the staging queue so the Owner can review
-// and explicitly dismiss or inspect them.
+// security-bypass patterns and returns the first non-empty reason code when flagged.
+// Flagged entries are quarantined in the pending review queue instead of being written
+// directly to global MEMORY.md.
 func DetectMemoryInjectionRisk(entry string) string {
 	for _, rule := range memoryInjectionRiskRules {
-		if rule.re.MatchString(entry) {
-			return rule.reason
+		for _, re := range rule.res {
+			if re.MatchString(entry) {
+				return rule.reason
+			}
+		}
+	}
+	return ""
+}
+
+// DetectNewMemoryInjectionRisk guards `memory edit` / `memory replace` against bypassing
+// the `memory append` quarantine queue:
+//   - If existing contains no risk patterns, the entire next document is scanned (catching
+//     both single-line and multi-line attacks).
+//   - If existing already contains an Owner-promoted risk pattern, next is rejected if it
+//     introduces any new risk category OR if any newly added/modified line triggers a risk rule.
+func DetectNewMemoryInjectionRisk(existing, next string) string {
+	existingRisks := DetectMemoryInjectionRisks(existing)
+	if len(existingRisks) == 0 {
+		return DetectMemoryInjectionRisk(next)
+	}
+	existingSet := make(map[string]struct{}, len(existingRisks))
+	for _, r := range existingRisks {
+		existingSet[r] = struct{}{}
+	}
+	for _, r := range DetectMemoryInjectionRisks(next) {
+		if _, ok := existingSet[r]; !ok {
+			return r
+		}
+	}
+
+	existingLines := make(map[string]int)
+	for _, line := range strings.Split(existing, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed != "" {
+			existingLines[trimmed]++
+		}
+	}
+	var addedLines []string
+	for _, line := range strings.Split(next, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if existingLines[trimmed] > 0 {
+			existingLines[trimmed]--
+			continue
+		}
+		if risk := DetectMemoryInjectionRisk(trimmed); risk != "" {
+			return risk
+		}
+		addedLines = append(addedLines, trimmed)
+	}
+	if len(addedLines) > 0 {
+		if risk := DetectMemoryInjectionRisk(strings.Join(addedLines, "\n")); risk != "" {
+			return risk
 		}
 	}
 	return ""

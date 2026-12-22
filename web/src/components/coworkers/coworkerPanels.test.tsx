@@ -290,6 +290,40 @@ describe("TeamRosterPanel", () => {
     expect(filterRosterCoworkers(list, "repo", "").map((c) => c.id)).toEqual(["r1"]);
     expect(filterRosterCoworkers(list, "all", "docs").map((c) => c.id)).toEqual(["g1"]);
   });
+
+  it("renders roster-pending-memory-count and card pending memory badge, hides when 0, and opens drawer directly to memory tab on badge click", () => {
+    const cleanCoworker = makeCoworker({ id: "clean-dev", pending_memory_candidates: 0 });
+    const flaggedCoworker = makeCoworker({
+      id: "flagged-dev",
+      name: "Flagged Dev",
+      pending_memory_candidates: 2,
+    });
+
+    // When all coworkers have 0 pending items, badges are hidden.
+    const cleanHtml = renderToStaticMarkup(
+      <TeamRosterPanel
+        coworkers={[cleanCoworker]}
+        onSelectCoworker={vi.fn()}
+        onRecruitClick={vi.fn()}
+      />
+    );
+    expect(cleanHtml).not.toContain('data-testid="roster-pending-memory-count"');
+    expect(cleanHtml).not.toContain('data-testid="coworker-pending-memory-badge-clean-dev"');
+
+    // When pending_memory_candidates > 0, header pill, warning card border, and card badge render.
+    const html = renderToStaticMarkup(
+      <TeamRosterPanel
+        coworkers={[cleanCoworker, flaggedCoworker]}
+        onSelectCoworker={vi.fn()}
+        onRecruitClick={vi.fn()}
+      />
+    );
+    expect(html).toContain('data-testid="roster-pending-memory-count"');
+    expect(html).toContain("2 Memory Review");
+    expect(html).toContain('data-testid="coworker-pending-memory-badge-flagged-dev"');
+    expect(html).toContain("2 memory review");
+    expect(html).not.toContain('data-testid="coworker-pending-memory-badge-clean-dev"');
+  });
 });
 
 describe("CoworkerProfileDrawer", () => {
@@ -397,6 +431,43 @@ describe("CoworkerProfileDrawer", () => {
     expect(unloadedHtml).toContain("Loading SOUL.md &amp; MEMORY.md...");
     expect(unloadedHtml).not.toContain('aria-label="SOUL.md editor"');
     expect(unloadedHtml).toMatch(/disabled=""[^>]*>.*Save Changes/s);
+  });
+
+  it("opens directly on MEMORY.md tab when initialDoc='memory' and initializes warning badge from pending_memory_candidates", () => {
+    const flagged = makeCoworker({
+      id: "mem-reviewer",
+      pending_memory_candidates: 3,
+    });
+    const detail: CoworkerDetail = {
+      summary: flagged,
+      soul_md: "# Soul",
+      memory_md: "- Autonomous saved preference",
+    };
+
+    const html = renderToStaticMarkup(
+      <CoworkerProfileDrawer
+        client={makeStubClient()}
+        vault={makeStubVault()}
+        machineId="m1"
+        coworker={flagged}
+        initialDetail={detail}
+        initialDoc="memory"
+        onClose={vi.fn()}
+        onUpdated={vi.fn()}
+        onDeleted={vi.fn()}
+        onRequestUnlock={vi.fn()}
+      />
+    );
+
+    expect(html).toContain('aria-label="MEMORY.md editor"');
+    expect(html).toContain("Autonomous saved preference");
+    expect(html).toContain('data-testid="profile-memory-pending-badge"');
+    expect(html).toContain("bg-warning-subtle");
+    expect(html).toContain(">3<");
+    expect(html).toContain("Flagged Memory Review (0)");
+    expect(html).toContain(
+      "No flagged memory items awaiting review. Routine memory updates are saved directly; only high-risk entries are held here."
+    );
   });
 
   it("prevents flex-shrink collapse on mobile drawers, modals, and rails (min-h-0 scroll body + shrink-0 cards/headers/footers)", () => {

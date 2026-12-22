@@ -182,7 +182,7 @@ func (m *Manager) recordMemoryRevisionWithBaseline(targetType, scopeRoot, cowork
 	})
 }
 
-// CoworkerRoomMemoryOp executes "show", "append", or atomic CAS "replace" on L1 ROOM_MEMORY.md,
+// CoworkerRoomMemoryOp executes "show", "append", or atomic CAS "edit"/"replace" on L1 ROOM_MEMORY.md,
 // enforcing read-only mode, active/completed room state, secret scanning, size caps, shared
 // per-member write rate quotas, symlink containment, and local 20-revision snapshots.
 func (m *Manager) CoworkerRoomMemoryOp(roomID, coworkerID string, in CoworkerMemoryInput) (CoworkerMemoryResult, error) {
@@ -203,8 +203,8 @@ func (m *Manager) CoworkerRoomMemoryOp(roomID, coworkerID string, in CoworkerMem
 		return buildRoomMemoryResult(mem), nil
 	}
 
-	if action != "append" && action != "replace" {
-		return CoworkerMemoryResult{}, fmt.Errorf("%w: unsupported room-memory action %q (want show, append, or replace)", ErrInvalidInput, in.Action)
+	if action != "append" && action != "edit" && action != "replace" {
+		return CoworkerMemoryResult{}, fmt.Errorf("%w: unsupported room-memory action %q (want show, append, edit, or replace)", ErrInvalidInput, in.Action)
 	}
 	if m.isReadOnly() {
 		return CoworkerMemoryResult{}, fmt.Errorf("%w: machine is in read-only mode", ErrReadOnly)
@@ -253,7 +253,7 @@ func (m *Manager) CoworkerRoomMemoryOp(roomID, coworkerID string, in CoworkerMem
 		if len(next) > MaxMemoryFileBytes {
 			m.roomMemMu.Unlock()
 			refund()
-			return CoworkerMemoryResult{}, fmt.Errorf("%w: ROOM_MEMORY.md would exceed maximum disk size (%d > %d bytes); compact with 'hydra coworker room-memory replace' first", ErrInvalidInput, len(next), MaxMemoryFileBytes)
+			return CoworkerMemoryResult{}, fmt.Errorf("%w: ROOM_MEMORY.md would exceed maximum disk size (%d > %d bytes); compact with 'hydra coworker room-memory edit' first", ErrInvalidInput, len(next), MaxMemoryFileBytes)
 		}
 		if err := atomicWriteFile(memPath, []byte(next), 0o600); err != nil {
 			m.roomMemMu.Unlock()
@@ -265,10 +265,10 @@ func (m *Manager) CoworkerRoomMemoryOp(roomID, coworkerID string, in CoworkerMem
 		m.recordMemoryRevisionWithBaseline(MemoryTargetWorkroom, "", "", roomID, "@"+coworkerID, "append", existing, next)
 		return buildRoomMemoryResult(next), nil
 
-	case "replace":
+	case "edit", "replace":
 		expectedHash := strings.ToLower(strings.TrimSpace(in.ExpectedHash))
 		if expectedHash == "" {
-			return CoworkerMemoryResult{}, fmt.Errorf("%w: expected_hash is required for room-memory replace", ErrInvalidInput)
+			return CoworkerMemoryResult{}, fmt.Errorf("%w: expected_hash is required for room-memory %s", ErrInvalidInput, action)
 		}
 		normalized := normalizeMemoryContent(in.Content)
 		if len(normalized) > MaxMemoryFileBytes {
@@ -318,7 +318,7 @@ func (m *Manager) CoworkerRoomMemoryOp(roomID, coworkerID string, in CoworkerMem
 		}
 		m.roomMemMu.Unlock()
 
-		m.recordMemoryRevisionWithBaseline(MemoryTargetWorkroom, "", "", roomID, "@"+coworkerID, "replace", existing, normalized)
+		m.recordMemoryRevisionWithBaseline(MemoryTargetWorkroom, "", "", roomID, "@"+coworkerID, action, existing, normalized)
 		return buildRoomMemoryResult(normalized), nil
 	}
 
@@ -473,6 +473,7 @@ func (m *Manager) DismissMemoryCandidate(_ context.Context, req protocol.Dismiss
 	if err != nil {
 		return nil, err
 	}
+	m.emitRosterUpdated(dismissed.ScopeRoot)
 	return &protocol.DismissMemoryCandidateResponse{
 		OK:        true,
 		Candidate: dismissed,

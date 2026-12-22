@@ -152,12 +152,18 @@ export interface CoworkerProfileDrawerProps {
   machineId: string;
   coworker: CoworkerSummary;
   initialDetail?: CoworkerDetail | null;
+  initialDoc?: "soul" | "memory";
   reloadTrigger?: number;
   writableOtherMachines?: ReadonlyArray<MachineInfo>;
   onClose: () => void;
   onUpdated: (detail: CoworkerDetail) => void;
   onDeleted: (coworkerId: string, scopeRoot: string) => void;
   onTrusted?: (summary: CoworkerSummary) => void;
+  onPendingMemoryCountChanged?: (
+    coworkerId: string,
+    scopeRoot: string,
+    count: number
+  ) => void;
   onOverwriteFromBundle?: (coworker: CoworkerSummary) => void;
   onPushToMachine?: (detail: CoworkerDetail, targetMachine: MachineInfo) => void;
   writesDisabled?: boolean;
@@ -170,12 +176,14 @@ export function CoworkerProfileDrawer({
   machineId,
   coworker,
   initialDetail,
+  initialDoc = "soul",
   reloadTrigger = 0,
   writableOtherMachines = [],
   onClose,
   onUpdated,
   onDeleted,
   onTrusted,
+  onPendingMemoryCountChanged,
   onOverwriteFromBundle,
   onPushToMachine,
   writesDisabled = false,
@@ -201,10 +209,12 @@ export function CoworkerProfileDrawer({
   const [trusting, setTrusting] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [activeDoc, setActiveDoc] = useState<"soul" | "memory">("soul");
+  const [activeDoc, setActiveDoc] = useState<"soul" | "memory">(initialDoc);
   const [docMode, setDocMode] = useState<"edit" | "preview">("edit");
   const [memoryRefreshSignal, setMemoryRefreshSignal] = useState(0);
-  const [pendingCandidateCount, setPendingCandidateCount] = useState(0);
+  const [pendingCandidateCount, setPendingCandidateCount] = useState(
+    () => (initialDetail?.summary ?? coworker).pending_memory_candidates ?? 0
+  );
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [transferMenuOpen, setTransferMenuOpen] = useState(false);
@@ -246,6 +256,12 @@ export function CoworkerProfileDrawer({
 
   const coworkerId = coworker.id;
   const coworkerScopeRoot = coworker.scope_root;
+  const onPendingMemoryCountChangedRef = useRef(onPendingMemoryCountChanged);
+  onPendingMemoryCountChangedRef.current = onPendingMemoryCountChanged;
+
+  useEffect(() => {
+    setActiveDoc(initialDoc);
+  }, [coworkerId, coworkerScopeRoot, initialDoc]);
 
   const catalogState = useCoworkerCliCatalog(
     client,
@@ -337,7 +353,9 @@ export function CoworkerProfileDrawer({
     setConfirmDelete(false);
     setError("");
     setNotice("");
-    setPendingCandidateCount(0);
+    setPendingCandidateCount(
+      (matchingDetail?.summary ?? targetSummary).pending_memory_candidates ?? 0
+    );
 
     if (machineId && typeof client.listMemoryCandidates === "function") {
       void client
@@ -348,7 +366,13 @@ export function CoworkerProfileDrawer({
         })
         .then((resp) => {
           if (alive && !resp.error) {
-            setPendingCandidateCount(resp.payload?.candidates?.length ?? 0);
+            const count = resp.payload?.candidates?.length ?? 0;
+            setPendingCandidateCount(count);
+            onPendingMemoryCountChangedRef.current?.(
+              coworkerId,
+              coworkerScopeRoot,
+              count
+            );
           }
         })
         .catch(() => {});
@@ -929,7 +953,7 @@ export function CoworkerProfileDrawer({
                       {pendingCandidateCount > 0 && (
                         <span
                           data-testid="profile-memory-pending-badge"
-                          className="rounded-full bg-accent-subtle border border-accent-line px-1.5 py-0.25 text-[10px] font-semibold text-accent-text tabular-nums"
+                          className="rounded-full bg-warning-subtle border border-warning-line px-1.5 py-0.25 text-[10px] font-semibold text-warning tabular-nums"
                         >
                           {pendingCandidateCount}
                         </span>
@@ -1014,7 +1038,14 @@ export function CoworkerProfileDrawer({
                     setNotice(msg);
                     setError("");
                   }}
-                  onPendingCountChange={setPendingCandidateCount}
+                  onPendingCountChange={(count) => {
+                    setPendingCandidateCount(count);
+                    onPendingMemoryCountChangedRef.current?.(
+                      summary.id,
+                      summary.scope_root,
+                      count
+                    );
+                  }}
                   onRequestUnlock={onRequestUnlock}
                 />
               )}
