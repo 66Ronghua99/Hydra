@@ -770,6 +770,9 @@ func (m *Manager) RequestRefresh(ctx context.Context, roomID, coworkerID, summar
 	if summary == "" {
 		return fmt.Errorf("%w: refresh summary is required", ErrInvalidInput)
 	}
+	if len(summary) > MaxRefreshSummaryBytes {
+		return fmt.Errorf("%w: refresh summary exceeds maximum size (%d > %d bytes)", ErrInvalidInput, len(summary), MaxRefreshSummaryBytes)
+	}
 	continuePrompt = strings.TrimSpace(continuePrompt)
 
 	room, err := m.store.GetWorkroom(roomID)
@@ -1207,11 +1210,11 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 
 	patch := m.buildRuntimePatch(detail, cli, isMemberRO, additionalDirs)
 
-	// Always ensure the 0600 per-member derived token file exists before launching/resuming a turn,
-	// even when needsBootstrap is false, so resumed sessions self-heal if the file was removed.
-	tokenFilePath, err := m.writeMemberTokenFile(room.ID, member.CoworkerID, roomToken)
+	// Always ensure the 0600 per-member derived token & context files exist before launching/resuming a turn,
+	// even when needsBootstrap is false, so resumed sessions self-heal if either file was removed.
+	tokenFilePath, ctxFilePath, err := m.writeMemberAuthFiles(room.ID, member.CoworkerID, roomToken)
 	if err != nil {
-		m.handleDeliveryError(room, member, fmt.Errorf("write workroom token file: %w", err))
+		m.handleDeliveryError(room, member, fmt.Errorf("write workroom auth files: %w", err))
 		return
 	}
 
@@ -1252,6 +1255,7 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 			HandoffSummary:   handoffSummary,
 			CoworkerSockPath: m.sockPath,
 			TokenFilePath:    tokenFilePath,
+			ContextFilePath:  ctxFilePath,
 			HydraBin:         m.hydraBin,
 			EffectiveCLI:     cli,
 		})

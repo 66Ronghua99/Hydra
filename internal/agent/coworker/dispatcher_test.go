@@ -542,15 +542,20 @@ func TestDispatcherPersistentSessionBootstrapIncrementalAndEnv(t *testing.T) {
 	if strings.TrimSpace(string(tokBytes)) != expectedToken {
 		t.Fatalf("token file mismatch: got %q, want %q", strings.TrimSpace(string(tokBytes)), expectedToken)
 	}
-	for _, flag := range []string{
-		fmt.Sprintf("--sock %q", h.mgr.SockPath()),
-		fmt.Sprintf("--room %q", room.ID),
-		`--coworker "lead"`,
-		fmt.Sprintf("--token-file %q", tokenFile),
-	} {
-		if !strings.Contains(call1.Prompt, flag) {
-			t.Fatalf("missing CLI flag %q in bootstrap prompt:\n%s", flag, call1.Prompt)
-		}
+	ctxFile := filepath.Join(h.tmp, "workrooms", "_tokens", room.ID+"__lead.ctx")
+	ctxInfo, err := os.Stat(ctxFile)
+	if err != nil {
+		t.Fatalf("expected 0600 per-member context file at %s: %v", ctxFile, err)
+	}
+	if ctxInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("expected context file mode 0600, got %o", ctxInfo.Mode().Perm())
+	}
+	wantCtxFlag := "--ctx " + shellQuoteArg(ctxFile)
+	if !strings.Contains(call1.Prompt, wantCtxFlag) {
+		t.Fatalf("missing CLI context flag %q in bootstrap prompt:\n%s", wantCtxFlag, call1.Prompt)
+	}
+	if strings.Contains(call1.Prompt, "--token-file") {
+		t.Fatalf("expected slim --ctx bootstrap prompt without --token-file:\n%s", call1.Prompt)
 	}
 
 	// Verify watermark advanced after CreateSession succeeded.

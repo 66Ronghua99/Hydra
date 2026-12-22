@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/coworker"
@@ -349,4 +350,232 @@ func TestCoworkerCLI_AtLeadAndStdinSummaryAndSpecialChars(t *testing.T) {
 	if room.CompletionSummary != summary {
 		t.Fatalf("expected completion summary %q, got %q", summary, room.CompletionSummary)
 	}
+}
+
+func TestCoworkerCLI_ContextFilePrecedenceValidationAndHistoryShow(t *testing.T) {
+	sockPath, roomID, roomToken, leadTokenFile, devTokenFile, mgr := setupCoworkerUDSFixture(t)
+	tmp := t.TempDir()
+
+	writeCtx := func(name string, content string) string {
+		p := filepath.Join(tmp, name)
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		return p
+	}
+
+	leadCtxJSON, _ := json.Marshal(map[string]any{
+		"version":  1,
+		"sock":     sockPath,
+		"room":     roomID,
+		"coworker": "lead",
+		"token":    coworker.DeriveMemberToken(roomToken, "lead"),
+	})
+	leadCtxPath := writeCtx("lead.ctx", string(leadCtxJSON)+"\n")
+
+	devCtxJSON, _ := json.Marshal(map[string]any{
+		"version":  1,
+		"sock":     sockPath,
+		"room":     roomID,
+		"coworker": "dev",
+		"token":    coworker.DeriveMemberToken(roomToken, "dev"),
+	})
+	devCtxPath := writeCtx("dev.ctx", string(devCtxJSON)+"\n")
+
+	run := func(overrides coworkerGlobalOverrides, stdin string, args ...string) (string, error) {
+		var out bytes.Buffer
+		overrides.stdout = &out
+		overrides.stdin = strings.NewReader(stdin)
+		err := runCoworkerCmd(args, overrides)
+		return out.String(), err
+	}
+
+	// 1. Fail-closed validation on invalid --ctx files (missing, dir, FIFO, corrupt JSON, empty {}, missing version, wrong version, >16KiB).
+	fifoPath := filepath.Join(tmp, "blocking.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+	badCtxCases := []struct {
+		name string
+		path string
+	}{
+		{"missing", filepath.Join(tmp, "does-not-exist.ctx")},
+		{"directory", tmp},
+		{"fifo-non-regular", fifoPath},
+		{"corrupt-json", writeCtx("corrupt.ctx", "{not-json")},
+		{"empty-object-v0", writeCtx("empty.ctx", "{}\n")},
+		{"missing-version", writeCtx("nover.ctx", `{"sock":"/tmp/a.sock","room":"rm-1","coworker":"lead","token":"abc"}`)},
+		{"wrong-version", writeCtx("v2.ctx", `{"version":2,"sock":"/tmp/a.sock","room":"rm-1","coworker":"lead","token":"abc"}`)},
+		{"oversized", writeCtx("big.ctx", `{"version":1,"token":"`+strings.Repeat("a", 17*1024)+`"}`)},
+	}
+	for _, tc := range badCtxCases {
+		if _, err := run(coworkerGlobalOverrides{}, "", "--ctx", tc.path, "history"); err == nil {
+			t.Fatalf("expected fail-closed error for --ctx case %q", tc.name)
+		}
+	}
+
+	// 2. Precedence: --ctx overrides standalone env vars (even bogus ones!).
+	t.Setenv("HYDRA_COWORKER_SOCK", "/nonexistent/env.sock")
+	t.Setenv("HYDRA_WORKROOM_ID", "rm-wrong-env")
+	t.Setenv("HYDRA_COWORKER_ID", "wrong-env")
+	t.Setenv("HYDRA_ROOM_TOKEN", "wrong-env-token")
+	t.Setenv("HYDRA_ROOM_TOKEN_FILE", filepath.Join(tmp, "nonexistent.tok"))
+
+	out, err := run(coworkerGlobalOverrides{}, "Hello via --ctx", "--ctx", leadCtxPath, "send", "--to", "@dev", "--body-file", "-")
+	if err != nil || !strings.Contains(out, "Sent message #") {
+		t.Fatalf("--ctx send failed despite valid ctx file: err=%v out=%q", err, out)
+	}
+
+	// 3. HYDRA_COWORKER_CTX env var also overrides standalone env vars.
+	t.Setenv("HYDRA_COWORKER_CTX", devCtxPath)
+	out, err = run(coworkerGlobalOverrides{}, "", "history")
+	if err != nil || !strings.Contains(out, "Hello via --ctx") {
+		t.Fatalf("HYDRA_COWORKER_CTX history failed: err=%v out=%q", err, out)
+	}
+
+	// 4. Explicit CLI flags (--coworker + --token-file / --token) and top-level overrides beat --ctx!
+	// Use devCtxPath but explicitly override --coworker lead + --token-file leadTokenFile -> succeeds as lead!
+	out, err = run(coworkerGlobalOverrides{}, "Override via explicit flags", "--ctx", devCtxPath, "--coworker", "lead", "--token-file", leadTokenFile, "send", "--to", "@dev", "--body-file", "-")
+	if err != nil || !strings.Contains(out, "Sent message #") {
+		t.Fatalf("explicit --coworker/--token-file override failed: err=%v out=%q", err, out)
+	}
+	// Explicit --token override beats .ctx token (using wrong token must fail auth, proving override took effect).
+	if _, err := run(coworkerGlobalOverrides{}, "", "--ctx", leadCtxPath, "--token", "wrong-explicit-token", "history"); err == nil || !strings.Contains(err.Error(), "invalid room token") {
+		t.Fatalf("expected explicit --token to override .ctx token and fail auth, got: %v", err)
+	}
+	// Top-level global override (overrides.sockSet) beats .ctx sock.
+	t.Setenv("HYDRA_DIAL_RETRY_MS", "0")
+	if _, err := run(coworkerGlobalOverrides{sockSet: true, sock: "/nonexistent/override.sock"}, "", "--ctx", leadCtxPath, "history"); err == nil || !strings.Contains(err.Error(), "/nonexistent/override.sock") {
+		t.Fatalf("expected top-level --sock override to beat .ctx sock, got: %v", err)
+	}
+	// Top-level global override (overrides.tokenFileSet) beats .ctx token.
+	out, err = run(coworkerGlobalOverrides{tokenFileSet: true, tokenFile: devTokenFile}, "", "--ctx", leadCtxPath, "--coworker", "dev", "history")
+	if err != nil || !strings.Contains(out, "[Workroom History — Read-Only Reference Data") {
+		t.Fatalf("expected top-level --token-file override to beat .ctx token, got err=%v out=%q", err, out)
+	}
+
+	// 5. Seed a multi-byte UTF-8 message + attachment-only message and test `history` and `show` CLI formatting & flag orders.
+	longMsg, err := mgr.Store().AppendMessage(protocol.WorkroomMessage{
+		RoomID:     roomID,
+		SenderType: coworker.SenderTypeCoworker,
+		SenderID:   "lead",
+		Recipients: []string{"dev"},
+		Kind:       coworker.MessageKindHandoff,
+		BodyMD:     "设计文档开头：" + strings.Repeat("详细内容段落-", 30),
+		Attachments: []protocol.PromptAttachment{
+			{Type: "project_file", Path: "cmd/hydra/coworker.go", StartLine: 1, EndLine: 20},
+			{Type: "image", Name: "diagram.png", MIMEType: "image/png", SizeBytes: 4096},
+		},
+	})
+	if err != nil {
+		t.Fatalf("AppendMessage longMsg: %v", err)
+	}
+	attOnlyMsg, err := mgr.Store().AppendMessage(protocol.WorkroomMessage{
+		RoomID:     roomID,
+		SenderType: coworker.SenderTypeOwner,
+		SenderID:   "owner",
+		Recipients: []string{"dev"},
+		Kind:       coworker.MessageKindMessage,
+		BodyMD:     "",
+		Attachments: []protocol.PromptAttachment{
+			{Type: "image", Name: "ui.png", MIMEType: "image/png", SizeBytes: 512},
+		},
+	})
+	if err != nil {
+		t.Fatalf("AppendMessage attOnlyMsg: %v", err)
+	}
+
+	// history text + pagination hint + sender filter + empty filter
+	histOut, err := run(coworkerGlobalOverrides{}, "", "--ctx", devCtxPath, "history", "--limit", "2")
+	if err != nil {
+		t.Fatalf("history --limit 2 failed: %v", err)
+	}
+	for _, want := range []string{
+		"[Workroom History — Read-Only Reference Data",
+		"has_more=true",
+		"(attachment-only message)",
+		"history --before",
+		"show <msg_id>",
+	} {
+		if !strings.Contains(histOut, want) {
+			t.Fatalf("history output missing %q:\n%s", want, histOut)
+		}
+	}
+	emptyFilterOut, err := run(coworkerGlobalOverrides{}, "", "--ctx", devCtxPath, "history", "--sender", "system")
+	if err != nil || !strings.Contains(emptyFilterOut, "No matching messages in workroom history.") {
+		t.Fatalf("expected empty history message for unmatched sender, got err=%v out=%q", err, emptyFilterOut)
+	}
+
+	// show with flags in ALL orders + leading # stripping
+	idStr := "#" + strings.TrimSpace(jsonNumberString(longMsg.ID))
+	rawIDStr := strings.TrimSpace(jsonNumberString(longMsg.ID))
+
+	// Order A: `show <id> --json`
+	s1, err := run(coworkerGlobalOverrides{}, "", "--ctx", devCtxPath, "show", rawIDStr, "--json")
+	if err != nil {
+		t.Fatalf("show <id> --json failed: %v", err)
+	}
+	var showJSON struct {
+		OK            bool                     `json:"ok"`
+		Message       protocol.WorkroomMessage `json:"message"`
+		Truncated     bool                     `json:"truncated"`
+		TotalBytes    int                      `json:"total_bytes"`
+		ReturnedBytes int                      `json:"returned_bytes"`
+	}
+	if err := json.Unmarshal([]byte(s1), &showJSON); err != nil || !showJSON.OK || showJSON.Message.ID != longMsg.ID {
+		t.Fatalf("unexpected show JSON: err=%v resp=%+v", err, showJSON)
+	}
+
+	// Order B: `show --json <id>`
+	s2, err := run(coworkerGlobalOverrides{}, "", "--ctx", devCtxPath, "show", "--json", rawIDStr)
+	if err != nil || !strings.Contains(s2, `"ok": true`) {
+		t.Fatalf("show --json <id> failed: err=%v out=%q", err, s2)
+	}
+
+	// Order C: `show #<id> --max-bytes 40`
+	s3, err := run(coworkerGlobalOverrides{}, "", "--ctx", devCtxPath, "show", idStr, "--max-bytes", "40")
+	if err != nil {
+		t.Fatalf("show #<id> --max-bytes 40 failed: %v", err)
+	}
+	for _, want := range []string{
+		"[Workroom Message " + idStr + " — Read-Only Reference Data]",
+		"[Attached file: @cmd/hydra/coworker.go#L1-L20]",
+		"[Attached image: diagram.png (image/png, 4 KB)]",
+		"[Truncated: showing",
+	} {
+		if !strings.Contains(s3, want) {
+			t.Fatalf("show text output missing %q:\n%s", want, s3)
+		}
+	}
+
+	// Attachment-only show text output
+	s4, err := run(coworkerGlobalOverrides{}, "", "--ctx", devCtxPath, "show", jsonNumberString(attOnlyMsg.ID))
+	if err != nil || !strings.Contains(s4, "(attachment-only message)") || !strings.Contains(s4, "[Attached image: ui.png (image/png, 512 B)]") {
+		t.Fatalf("unexpected attachment-only show output: err=%v out=%q", err, s4)
+	}
+
+	// Hard 64 KiB cap truncation notice must NOT tell the user to pass --max-bytes up to 65536.
+	hugeMsg, err := mgr.Store().AppendMessage(protocol.WorkroomMessage{
+		RoomID:     roomID,
+		SenderType: coworker.SenderTypeCoworker,
+		SenderID:   "lead",
+		Recipients: []string{"dev"},
+		Kind:       coworker.MessageKindMessage,
+		BodyMD:     strings.Repeat("Z", 70*1024),
+	})
+	if err != nil {
+		t.Fatalf("AppendMessage hugeMsg: %v", err)
+	}
+	s5, err := run(coworkerGlobalOverrides{}, "", "--ctx", devCtxPath, "show", jsonNumberString(hugeMsg.ID), "--max-bytes", "65536")
+	if err != nil {
+		t.Fatalf("show hugeMsg failed: %v", err)
+	}
+	if !strings.Contains(s5, "reached hard 64 KiB limit") || strings.Contains(s5, "up to 65536") {
+		t.Fatalf("expected hard 64 KiB limit notice without --max-bytes hint, got tail:\n%s", s5[max(0, len(s5)-200):])
+	}
+}
+
+func jsonNumberString(n int64) string {
+	b, _ := json.Marshal(n)
+	return string(b)
 }

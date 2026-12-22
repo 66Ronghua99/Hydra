@@ -391,13 +391,119 @@ func TestBuildBootstrapPreambleMemoryGuidanceAndTrustBoundariesVerbatim(t *testi
 		"**Room Memory Compact Reminder**",
 		"Room Lead (or solo member): run",
 		"prune PR diaries, resolved tasks, and implementation trivia",
-		// Updated Communication Protocol descriptions.
-		"Rotate context cleanly when long (single-rotation working-state handoff only):",
-		"ONLY Owner collaboration preferences/red lines or rare cross-project universal security/architecture principles; NEVER project/tech trivia; default: skip if no new Owner signal",
-		"NO PR diaries or code trivia; skip if unchanged",
+		// Updated slim Communication Protocol descriptions.
+		"single-rotation handoff only; target <= 2 KiB",
+		"Owner prefs/red lines or rare universal principles only; skip if none",
+		"room goal/decisions/baseline; no PR diaries; skip if unchanged",
+		"### Targeted Delivery Rules",
+		"<cw> history [--limit N] [--before <id>] [--sender <id>] [--json]",
+		"<cw> show <msg_id> [--max-bytes N] [--json]",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("bootstrap preamble missing %q\n--- preamble ---\n%s", want, out)
 		}
+	}
+}
+
+func TestBuildBootstrapPreambleSlimCtxGatingAndHandoffTruncation(t *testing.T) {
+	multiRoom := protocol.WorkroomSummary{
+		ID:             "rm-slim",
+		Title:          "Slim Room",
+		Goal:           "Keep bootstrap crisp",
+		LeadCoworkerID: "lead",
+		Members: []protocol.WorkroomMember{
+			{CoworkerID: "lead", DisplayName: "Lead"},
+			{CoworkerID: "dev", DisplayName: "Dev"},
+		},
+	}
+	bigRoomMem := strings.Repeat("r", SoftRoomMemoryCompactThresholdBytes+64)
+
+	// 1. --ctx POSIX-safe quoting with spaces, $, and single quotes + slim protocol byte ceiling.
+	trickyCtx := "/Users/My Dir/$HOME's/.hydra/workrooms/_tokens/rm-slim__dev.ctx"
+	quotedCtx := shellQuoteArg(trickyCtx)
+	if !strings.HasPrefix(quotedCtx, "'") || !strings.Contains(quotedCtx, `'\''`) {
+		t.Fatalf("expected POSIX single-quoted path, got %q", quotedCtx)
+	}
+
+	devOut := BuildBootstrapPreamble(BootstrapPreambleInput{
+		Room:             multiRoom,
+		Member:           multiRoom.Members[1],
+		Blueprint:        protocol.CoworkerDetail{Summary: protocol.CoworkerSummary{ID: "dev", Name: "Dev"}, SoulMD: "# Dev"},
+		RoomMemoryMD:     bigRoomMem,
+		CoworkerSockPath: "/Users/cory/.hydra/coworker.sock",
+		TokenFilePath:    "/Users/cory/.hydra/workrooms/_tokens/rm-slim__dev.tok",
+		ContextFilePath:  trickyCtx,
+		HydraBin:         "/Users/cory/.local/bin/hydra",
+		EffectiveCLI:     "codex",
+	})
+
+	wantPrefix := "/Users/cory/.local/bin/hydra coworker --ctx " + quotedCtx
+	if !strings.Contains(devOut, wantPrefix) {
+		t.Fatalf("expected POSIX-quoted --ctx prefix %q in preamble:\n%s", wantPrefix, devOut)
+	}
+	if strings.Contains(devOut, "--token-file") || strings.Contains(devOut, "--sock ") {
+		t.Fatalf("did not expect legacy --sock/--token-file flags when ContextFilePath is provided:\n%s", devOut)
+	}
+	// Prefix should appear at most 3 times (base declaration + send example + escalation example).
+	if count := strings.Count(devOut, wantPrefix); count != 3 {
+		t.Fatalf("expected --ctx prefix exactly 3 times (base + send + escalation), got %d", count)
+	}
+	// Protocol section must remain slim (< 2600 bytes).
+	protoIdx := strings.Index(devOut, "## Hydra Coworker Communication Protocol (Mandatory)")
+	if protoIdx < 0 {
+		t.Fatalf("missing communication protocol section")
+	}
+	protoBytes := len(devOut[protoIdx:])
+	if protoBytes > 2600 {
+		t.Fatalf("expected slim communication protocol <= 2600 bytes, got %d bytes:\n%s", protoBytes, devOut[protoIdx:])
+	}
+
+	// 2. Non-lead in multi-member room must NOT receive Room Memory Compact Reminder.
+	if strings.Contains(devOut, "Room Memory Compact Reminder") {
+		t.Fatalf("non-lead member in multi-member room must not receive Room Memory Compact Reminder")
+	}
+	// Lead in multi-member room MUST receive Room Memory Compact Reminder.
+	leadOut := BuildBootstrapPreamble(BootstrapPreambleInput{
+		Room:            multiRoom,
+		Member:          multiRoom.Members[0],
+		Blueprint:       protocol.CoworkerDetail{Summary: protocol.CoworkerSummary{ID: "lead", Name: "Lead"}, SoulMD: "# Lead"},
+		RoomMemoryMD:    bigRoomMem,
+		ContextFilePath: "/Users/cory/.hydra/workrooms/_tokens/rm-slim__lead.ctx",
+		HydraBin:        "/Users/cory/.local/bin/hydra",
+	})
+	if !strings.Contains(leadOut, "Room Memory Compact Reminder") {
+		t.Fatalf("Lead in multi-member room must receive Room Memory Compact Reminder")
+	}
+
+	// 3. HandoffSummary > 4 KiB preserves BOTH ~25% head AND ~75% tail on valid UTF-8 boundaries.
+	bigHandoff := "- Current status: HEAD_STATUS_MARKER_MUST_SURVIVE\n" +
+		strings.Repeat("- 中间历史细节记录条目-middle-padding-0123456789\n", 180) +
+		"- Open items / next steps: TAIL_NEXT_STEPS_MARKER_MUST_SURVIVE\n"
+	if len(bigHandoff) <= MaxInlineHandoffSummaryBytes {
+		t.Fatalf("test setup error: expected bigHandoff > %d bytes", MaxInlineHandoffSummaryBytes)
+	}
+	handoffOut := BuildBootstrapPreamble(BootstrapPreambleInput{
+		Room:           multiRoom,
+		Member:         multiRoom.Members[1],
+		Blueprint:      protocol.CoworkerDetail{Summary: protocol.CoworkerSummary{ID: "dev", Name: "Dev"}},
+		HandoffSummary: bigHandoff,
+	})
+	if !strings.Contains(handoffOut, "HEAD_STATUS_MARKER_MUST_SURVIVE") {
+		t.Fatalf("bounded handoff must preserve head status marker")
+	}
+	if !strings.Contains(handoffOut, "TAIL_NEXT_STEPS_MARKER_MUST_SURVIVE") {
+		t.Fatalf("bounded handoff must preserve tail next-steps marker")
+	}
+	if !strings.Contains(handoffOut, "omitted") || !strings.Contains(handoffOut, "history") || !strings.Contains(handoffOut, "show <msg_id>") {
+		t.Fatalf("bounded handoff must include omission notice pointing to history/show")
+	}
+	if !strings.HasPrefix(handoffOut, "# Hydra Workroom Session Bootstrap") {
+		t.Fatalf("unexpected preamble header")
+	}
+
+	// 4. FormatGracefulWrapupPrompt Step 3 includes concise budget & #msg_id guidance.
+	wrapup := FormatGracefulWrapupPrompt(multiRoom, multiRoom.Members[1], wantPrefix, "", 100, 100)
+	if !strings.Contains(wrapup, "target <= 2 KiB, inline cap 4 KiB") || !strings.Contains(wrapup, "#msg_id") {
+		t.Fatalf("FormatGracefulWrapupPrompt Step 3 missing concise handoff guidance:\n%s", wrapup)
 	}
 }

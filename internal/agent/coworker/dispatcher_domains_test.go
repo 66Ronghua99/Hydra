@@ -1,6 +1,7 @@
 package coworker
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -477,6 +478,99 @@ func TestWriteRoomTokenFileAndEnsureDirNoSymlink(t *testing.T) {
 		}
 		if err := ensureDirNoSymlink(symDir); err == nil {
 			t.Fatalf("expected error for symlink dir")
+		}
+	})
+
+	t.Run("writes 0600 per-member .ctx JSON with derived token only, refuses symlinks, and cleans up", func(t *testing.T) {
+		globalDir := t.TempDir()
+		sockPath := filepath.Join(globalDir, "coworker.sock")
+		mgr := &Manager{globalDir: globalDir, sockPath: sockPath}
+
+		tokPath, ctxPath, err := mgr.writeMemberAuthFiles("rm-ctx1", "alice", "raw-room-secret")
+		if err != nil {
+			t.Fatalf("writeMemberAuthFiles() error = %v", err)
+		}
+		if filepath.Base(tokPath) != "rm-ctx1__alice.tok" || filepath.Base(ctxPath) != "rm-ctx1__alice.ctx" {
+			t.Fatalf("unexpected filenames: tok=%q ctx=%q", tokPath, ctxPath)
+		}
+		fi, err := os.Lstat(ctxPath)
+		if err != nil {
+			t.Fatalf("Lstat(ctxPath) error = %v", err)
+		}
+		if fi.Mode().Perm() != 0o600 {
+			t.Fatalf("ctx file perm = %o, want 0600", fi.Mode().Perm())
+		}
+		raw, err := os.ReadFile(ctxPath)
+		if err != nil {
+			t.Fatalf("ReadFile(ctxPath) error = %v", err)
+		}
+		if !strings.HasSuffix(string(raw), "\n") {
+			t.Fatalf("expected trailing newline in .ctx file: %q", string(raw))
+		}
+		if strings.Contains(string(raw), "raw-room-secret") {
+			t.Fatalf(".ctx file must NEVER contain raw room token")
+		}
+		var parsed memberContextFile
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			t.Fatalf("Unmarshal .ctx: %v", err)
+		}
+		wantDerived := DeriveMemberToken("raw-room-secret", "alice")
+		if parsed.Version != 1 || parsed.Sock != sockPath || parsed.Room != "rm-ctx1" || parsed.Coworker != "alice" || parsed.Token != wantDerived {
+			t.Fatalf("unexpected .ctx payload: %+v", parsed)
+		}
+
+		// Symlink leaf .ctx must be rejected without touching victim.
+		victim := filepath.Join(globalDir, "ctx-victim.txt")
+		if err := os.WriteFile(victim, []byte("untouched"), 0o600); err != nil {
+			t.Fatalf("WriteFile victim: %v", err)
+		}
+		symCtx := filepath.Join(mgr.roomTokenDir(), "rm-ctx1__bob.ctx")
+		if err := os.Symlink(victim, symCtx); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+		if _, err := mgr.writeMemberContextFile("rm-ctx1", "bob", "raw-room-secret"); err == nil {
+			t.Fatalf("expected symlink leaf .ctx file to be rejected")
+		}
+		if got, _ := os.ReadFile(victim); string(got) != "untouched" {
+			t.Fatalf("victim file was modified: %q", string(got))
+		}
+		// CleanupMemberTokenFile must NOT delete symlinks, and MUST delete regular .tok + .ctx.
+		mgr.CleanupMemberTokenFile("rm-ctx1", "bob")
+		if _, err := os.Lstat(symCtx); err != nil {
+			t.Fatalf("CleanupMemberTokenFile must not delete symlink .ctx: %v", err)
+		}
+		_ = os.Remove(symCtx)
+
+		mgr.CleanupMemberTokenFile("rm-ctx1", "alice")
+		if _, err := os.Lstat(tokPath); !os.IsNotExist(err) {
+			t.Fatalf("expected alice .tok removed, got err=%v", err)
+		}
+		if _, err := os.Lstat(ctxPath); !os.IsNotExist(err) {
+			t.Fatalf("expected alice .ctx removed, got err=%v", err)
+		}
+
+		// CleanupRoomTokenFile & cleanupStaleRoomTokenFiles remove both .tok and .ctx.
+		_, ctxKeep, err := mgr.writeMemberAuthFiles("rm-keep", "alice", "tok-keep")
+		if err != nil {
+			t.Fatalf("writeMemberAuthFiles(keep): %v", err)
+		}
+		tokStale, ctxStale, err := mgr.writeMemberAuthFiles("rm-stale", "alice", "tok-stale")
+		if err != nil {
+			t.Fatalf("writeMemberAuthFiles(stale): %v", err)
+		}
+		mgr.cleanupStaleRoomTokenFiles(map[string]bool{"rm-keep": true})
+		if _, err := os.Lstat(ctxKeep); err != nil {
+			t.Fatalf("expected kept room .ctx preserved: %v", err)
+		}
+		if _, err := os.Lstat(tokStale); !os.IsNotExist(err) {
+			t.Fatalf("expected stale .tok removed, got err=%v", err)
+		}
+		if _, err := os.Lstat(ctxStale); !os.IsNotExist(err) {
+			t.Fatalf("expected stale .ctx removed, got err=%v", err)
+		}
+		mgr.CleanupRoomTokenFile("rm-keep")
+		if _, err := os.Lstat(ctxKeep); !os.IsNotExist(err) {
+			t.Fatalf("expected CleanupRoomTokenFile to remove .ctx, got err=%v", err)
 		}
 	})
 }

@@ -239,13 +239,16 @@ Commands:
 
   worktree list [--project <path>]
 
-  Coworker Workroom commands (uses $HYDRA_COWORKER_SOCK, $HYDRA_WORKROOM_ID, $HYDRA_COWORKER_ID, $HYDRA_ROOM_TOKEN):
-  coworker send --to <@id[,@id|@all|@lead|@owner]> [--ref <msg-id>] [--kind <message|handoff|escalation>] [--body <md> | --body-file <path> | <message>]
-  coworker inbox [--peek] [--limit <n>]
-  coworker refresh --summary <md> [--continue <prompt>]
-  coworker memory [--show | --append <note> | show | append <note>]
-  coworker idle [--note <reason>]
-  coworker complete --summary <md>
+  Coworker Workroom commands (uses --ctx <path> / $HYDRA_COWORKER_CTX, or $HYDRA_COWORKER_SOCK, $HYDRA_WORKROOM_ID, $HYDRA_COWORKER_ID, $HYDRA_ROOM_TOKEN):
+  coworker [--ctx <path>] send --to <@id[,@id|@all|@lead|@owner]> [--ref <msg-id>] [--kind <message|handoff|escalation>] [--body <md> | --body-file <path> | <message>]
+  coworker [--ctx <path>] inbox [--peek] [--limit <n>]
+  coworker [--ctx <path>] history [--limit <n>] [--before <msg-id>] [--sender <id>] [--json]
+  coworker [--ctx <path>] show <msg-id> [--max-bytes <n>] [--json]
+  coworker [--ctx <path>] refresh --summary <md> [--continue <prompt>]
+  coworker [--ctx <path>] memory [show | append [--body-file <path>] | replace --expected-hash <sha256> [--body-file <path>]]
+  coworker [--ctx <path>] room-memory [show | append [--body-file <path>] | replace --expected-hash <sha256> [--body-file <path>]]
+  coworker [--ctx <path>] idle [--note <reason>]
+  coworker [--ctx <path>] complete --summary <md>
 
   Tailscale & Onboarding commands:
   setup --role <hub|worker> [--rootless] [--yes] [...]
