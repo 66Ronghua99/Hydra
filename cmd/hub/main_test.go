@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/66Ronghua99/Hydra/internal/hub/auth"
+	"github.com/66Ronghua99/Hydra/internal/hub/compress"
 	"github.com/66Ronghua99/Hydra/internal/hub/notify"
 	"github.com/66Ronghua99/Hydra/internal/hub/relay"
 	"github.com/66Ronghua99/Hydra/internal/hub/security"
@@ -151,36 +152,39 @@ func TestHubTailscaleServeSecurityStackIntegration(t *testing.T) {
 		AllowedTailscaleUsers: users,
 		Audit:                 st,
 		ClientIPFunc:          authSvc.ClientIP,
-	}, mux)
+	}, compress.Wrap(mux))
 	if err != nil {
 		t.Fatalf("security.Wrap: %v", err)
 	}
 
-	// 1. /healthz works even with loopback Host and Funnel header.
+	// 1. /healthz works even with loopback Host and Funnel header, and is never gzip-compressed.
 	hzReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/healthz", nil)
 	hzReq.RemoteAddr = "127.0.0.1:50001"
 	hzReq.Header.Set("Tailscale-Funnel-Request", "?1")
+	hzReq.Header.Set("Accept-Encoding", "gzip")
 	hzRec := httptest.NewRecorder()
 	secured.ServeHTTP(hzRec, hzReq)
-	if hzRec.Code != http.StatusOK || hzRec.Body.String() != "ok" {
-		t.Fatalf("/healthz expected 200 ok, got %d %q", hzRec.Code, hzRec.Body.String())
+	if hzRec.Code != http.StatusOK || hzRec.Body.String() != "ok" || hzRec.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("/healthz expected uncompressed 200 ok, got %d CE=%q %q", hzRec.Code, hzRec.Header().Get("Content-Encoding"), hzRec.Body.String())
 	}
 
-	// 2. Funnel request to SPA is blocked with 403.
+	// 2. Funnel request to SPA is blocked with uncompressed 403 (security.Wrap sits outside compress.Wrap).
 	funnelReq := httptest.NewRequest(http.MethodGet, "https://hydra-box.tail1234.ts.net/", nil)
 	funnelReq.RemoteAddr = "127.0.0.1:50002"
 	funnelReq.Header.Set("Tailscale-User-Login", "owner@example.com")
 	funnelReq.Header.Set("Tailscale-Funnel-Request", "?1")
+	funnelReq.Header.Set("Accept-Encoding", "gzip")
 	funnelRec := httptest.NewRecorder()
 	secured.ServeHTTP(funnelRec, funnelReq)
-	if funnelRec.Code != http.StatusForbidden {
-		t.Fatalf("funnel request expected 403, got %d", funnelRec.Code)
+	if funnelRec.Code != http.StatusForbidden || funnelRec.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("funnel request expected uncompressed 403, got %d CE=%q", funnelRec.Code, funnelRec.Header().Get("Content-Encoding"))
 	}
 
-	// 3. Legitimate allowlisted Tailscale user receives SPA with strict CSP.
+	// 3. Legitimate allowlisted Tailscale user receives SPA with strict CSP and Vary: Accept-Encoding.
 	okReq := httptest.NewRequest(http.MethodGet, "https://hydra-box.tail1234.ts.net/", nil)
 	okReq.RemoteAddr = "127.0.0.1:50003"
 	okReq.Header.Set("Tailscale-User-Login", "owner@example.com")
+	okReq.Header.Set("Accept-Encoding", "gzip")
 	okRec := httptest.NewRecorder()
 	secured.ServeHTTP(okRec, okReq)
 	if okRec.Code != http.StatusOK {
@@ -190,13 +194,17 @@ func TestHubTailscaleServeSecurityStackIntegration(t *testing.T) {
 	if okRec.Header().Get("Content-Security-Policy") != wantCSP {
 		t.Fatalf("missing strict CSP on SPA response:\n got: %q\nwant: %q", okRec.Header().Get("Content-Security-Policy"), wantCSP)
 	}
+	if !strings.Contains(okRec.Header().Get("Vary"), "Accept-Encoding") {
+		t.Fatalf("expected Vary: Accept-Encoding on SPA response, got %v", okRec.Header().Values("Vary"))
+	}
 
-	// 4. Tagged machine enroll (no Tailscale-User-Login, no Origin, no Cookie) reaches router (400 invalid body, not 403).
+	// 4. Tagged machine enroll (no Tailscale-User-Login, no Origin, no Cookie) reaches router (400 invalid body, uncompressed).
 	enrollReq := httptest.NewRequest(http.MethodPost, "https://hydra-box.tail1234.ts.net/api/machines/enroll", strings.NewReader(`{}`))
 	enrollReq.RemoteAddr = "127.0.0.1:50004"
+	enrollReq.Header.Set("Accept-Encoding", "gzip")
 	enrollRec := httptest.NewRecorder()
 	secured.ServeHTTP(enrollRec, enrollReq)
-	if enrollRec.Code != http.StatusBadRequest {
-		t.Fatalf("machine enroll expected 400 from router (not 403 from outer wall), got %d (%s)", enrollRec.Code, enrollRec.Body.String())
+	if enrollRec.Code != http.StatusBadRequest || enrollRec.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("machine enroll expected uncompressed 400 from router (not 403 from outer wall), got %d CE=%q (%s)", enrollRec.Code, enrollRec.Header().Get("Content-Encoding"), enrollRec.Body.String())
 	}
 }

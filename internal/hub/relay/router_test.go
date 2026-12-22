@@ -3,10 +3,13 @@ package relay
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/ed25519"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -20,6 +23,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/66Ronghua99/Hydra/internal/crypto"
 	"github.com/66Ronghua99/Hydra/internal/hub/auth"
+	"github.com/66Ronghua99/Hydra/internal/hub/compress"
 	"github.com/66Ronghua99/Hydra/internal/hub/notify"
 	"github.com/66Ronghua99/Hydra/internal/hub/store"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
@@ -2791,4 +2795,421 @@ func TestClientWSTailscaleServeOriginAlignment(t *testing.T) {
 			t.Fatalf("%s: expected 403, got %d (err=%v)", tc.name, code, dialErr)
 		}
 	}
+}
+
+type wsReadSpyConn struct {
+	net.Conn
+	mu        sync.Mutex
+	capturing bool
+	buf       bytes.Buffer
+}
+
+func (c *wsReadSpyConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.mu.Lock()
+		if c.capturing {
+			_, _ = c.buf.Write(p[:n])
+		}
+		c.mu.Unlock()
+	}
+	return n, err
+}
+
+func (c *wsReadSpyConn) startCapture() {
+	c.mu.Lock()
+	c.buf.Reset()
+	c.capturing = true
+	c.mu.Unlock()
+}
+
+func (c *wsReadSpyConn) takeCaptured() []byte {
+	c.mu.Lock()
+	out := append([]byte(nil), c.buf.Bytes()...)
+	c.buf.Reset()
+	c.mu.Unlock()
+	return out
+}
+
+type wsRawFrameInfo struct {
+	rsv1       bool
+	opcode     byte
+	payloadLen int
+}
+
+// parseServerWSFrames parses one or more unmasked server->client RFC 6455 frames.
+func parseServerWSFrames(raw []byte) ([]wsRawFrameInfo, error) {
+	var frames []wsRawFrameInfo
+	off := 0
+	for off < len(raw) {
+		if off+2 > len(raw) {
+			return nil, fmt.Errorf("truncated ws frame header at %d/%d", off, len(raw))
+		}
+		b0, b1 := raw[off], raw[off+1]
+		off += 2
+		rsv1 := (b0 & 0x40) != 0
+		opcode := b0 & 0x0f
+		masked := (b1 & 0x80) != 0
+		plen := int(b1 & 0x7f)
+		switch plen {
+		case 126:
+			if off+2 > len(raw) {
+				return nil, fmt.Errorf("truncated 16-bit ws length")
+			}
+			plen = int(binary.BigEndian.Uint16(raw[off : off+2]))
+			off += 2
+		case 127:
+			if off+8 > len(raw) {
+				return nil, fmt.Errorf("truncated 64-bit ws length")
+			}
+			plen = int(binary.BigEndian.Uint64(raw[off : off+8]))
+			off += 8
+		}
+		if masked {
+			off += 4
+		}
+		if off+plen > len(raw) {
+			return nil, fmt.Errorf("truncated ws payload: need %d have %d", plen, len(raw)-off)
+		}
+		off += plen
+		frames = append(frames, wsRawFrameInfo{rsv1: rsv1, opcode: opcode, payloadLen: plen})
+	}
+	return frames, nil
+}
+
+func TestClientWSCompressionThreshold8KiBAndReadLimits(t *testing.T) {
+	if clientCompressionThreshold != 8<<10 {
+		t.Fatalf("clientCompressionThreshold = %d, want %d (8 KiB)", clientCompressionThreshold, 8<<10)
+	}
+
+	env := newTestHubEnv(t)
+	cookies := env.loginOwner(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	var (
+		spyMu sync.Mutex
+		spy   *wsReadSpyConn
+	)
+	spyClient := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+				rawConn, err := (&net.Dialer{}).DialContext(dctx, network, addr)
+				if err != nil {
+					return nil, err
+				}
+				wrapped := &wsReadSpyConn{Conn: rawConn}
+				spyMu.Lock()
+				spy = wrapped
+				spyMu.Unlock()
+				return wrapped, nil
+			},
+		},
+	}
+
+	clientWSURL := "ws" + strings.TrimPrefix(env.srv.URL, "http") + "/ws/client"
+	hdr := http.Header{}
+	for _, c := range cookies {
+		hdr.Add("Cookie", c.Name+"="+c.Value)
+	}
+	hdr.Set("Origin", env.srv.URL)
+
+	compConn, compResp, err := websocket.Dial(ctx, clientWSURL, &websocket.DialOptions{
+		HTTPClient:      spyClient,
+		HTTPHeader:      hdr,
+		CompressionMode: websocket.CompressionNoContextTakeover,
+	})
+	if err != nil {
+		t.Fatalf("dial /ws/client: %v", err)
+	}
+	defer compConn.CloseNow()
+	compConn.SetReadLimit(1 << 20)
+
+	ext := compResp.Header.Get("Sec-WebSocket-Extensions")
+	if !strings.Contains(ext, "permessage-deflate") ||
+		!strings.Contains(ext, "server_no_context_takeover") ||
+		!strings.Contains(ext, "client_no_context_takeover") {
+		t.Fatalf("expected permessage-deflate with no_context_takeover, got %q", ext)
+	}
+
+	// Wait for client registration.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		env.rt.mu.RLock()
+		n := len(env.rt.clients)
+		env.rt.mu.RUnlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	spyMu.Lock()
+	activeSpy := spy
+	spyMu.Unlock()
+	if activeSpy == nil {
+		t.Fatalf("expected spy conn to be captured")
+	}
+
+	// 1. Small event (< 8 KiB, ~1 KiB streaming delta): RSV1 MUST be 0 (uncompressed).
+	activeSpy.startCapture()
+	smallDelta := strings.Repeat("delta-token-", 80) // ~960 B
+	if delivered := env.rt.BroadcastEvent("session.live_update", map[string]any{"delta": smallDelta}); delivered != 1 {
+		t.Fatalf("small BroadcastEvent delivered=%d, want 1", delivered)
+	}
+	_, smallDecoded, err := compConn.Read(ctx)
+	if err != nil {
+		t.Fatalf("read small event: %v", err)
+	}
+	if len(smallDecoded) >= clientCompressionThreshold {
+		t.Fatalf("expected small event < %d B, got %d", clientCompressionThreshold, len(smallDecoded))
+	}
+	smallWire := activeSpy.takeCaptured()
+	smallFrames, err := parseServerWSFrames(smallWire)
+	if err != nil || len(smallFrames) == 0 {
+		t.Fatalf("parse small wire frames failed: frames=%+v err=%v", smallFrames, err)
+	}
+	for _, f := range smallFrames {
+		if f.opcode == 1 && f.rsv1 {
+			t.Fatalf("expected RSV1=0 for < 8 KiB WS frame (%d B), got RSV1=1", len(smallDecoded))
+		}
+	}
+
+	// 2. Large event (> 8 KiB, ~24 KiB Workroom batch): RSV1 MUST be 1 and wire reduction >= 60%.
+	activeSpy.startCapture()
+	type batchMsg struct {
+		ID   int    `json:"id"`
+		From string `json:"from"`
+		Body string `json:"body"`
+	}
+	batch := make([]batchMsg, 180)
+	for i := range batch {
+		batch[i] = batchMsg{
+			ID:   i + 1,
+			From: "coworker:zerg",
+			Body: fmt.Sprintf("Message #%d: Verified Hub HTTP gzip + 8 KiB /ws/client threshold with zero context takeover.", i+1),
+		}
+	}
+	if delivered := env.rt.BroadcastEvent("workroom.message", map[string]any{"room_id": "rm-bench", "messages": batch}); delivered != 1 {
+		t.Fatalf("large BroadcastEvent delivered=%d, want 1", delivered)
+	}
+	_, largeDecoded, err := compConn.Read(ctx)
+	if err != nil {
+		t.Fatalf("read large event: %v", err)
+	}
+	if len(largeDecoded) < 20*1024 {
+		t.Fatalf("expected large event >= 20 KiB, got %d", len(largeDecoded))
+	}
+	largeWire := activeSpy.takeCaptured()
+	largeFrames, err := parseServerWSFrames(largeWire)
+	if err != nil || len(largeFrames) == 0 {
+		t.Fatalf("parse large wire frames failed: frames=%+v err=%v", largeFrames, err)
+	}
+	sawCompressed := false
+	wirePayloadBytes := 0
+	for _, f := range largeFrames {
+		if f.opcode == 1 || f.opcode == 0 {
+			if f.opcode == 1 && f.rsv1 {
+				sawCompressed = true
+			}
+			wirePayloadBytes += f.payloadLen
+		}
+	}
+	if !sawCompressed {
+		t.Fatalf("expected RSV1=1 for > 8 KiB WS frame (%d B), frames=%+v", len(largeDecoded), largeFrames)
+	}
+	reduction := 1.0 - float64(wirePayloadBytes)/float64(len(largeDecoded))
+	if reduction < 0.60 {
+		t.Fatalf("expected >= 60%% WS wire reduction on ~24KB event, got %.1f%% (%d -> %d B)", reduction*100, len(largeDecoded), wirePayloadBytes)
+	}
+	t.Logf("/ws/client >8KiB deflate reduction: %d B -> %d B (%.1f%% saved)", len(largeDecoded), wirePayloadBytes, reduction*100)
+
+	// 3. clientReadLimit (64 KiB) enforced on DECOMPRESSED payload (zip-bomb defense [G1-4]).
+	// A 128 KiB highly-compressible frame compresses to < 1 KiB on the wire, yet Hub MUST reject it.
+	bombConn, _, err := websocket.Dial(ctx, clientWSURL, &websocket.DialOptions{
+		HTTPHeader:      hdr,
+		CompressionMode: websocket.CompressionNoContextTakeover,
+	})
+	if err != nil {
+		t.Fatalf("dial clientReadLimit conn: %v", err)
+	}
+	defer bombConn.CloseNow()
+	clientBomb := bytes.Repeat([]byte("Z"), clientReadLimit+64*1024)
+	_ = bombConn.Write(ctx, websocket.MessageText, clientBomb)
+	if _, _, err := bombConn.Read(ctx); err == nil {
+		t.Fatalf("expected compressed >64KiB client->Hub frame to be rejected by clientReadLimit")
+	}
+
+	// 4. agentReadLimit (16 MiB) enforced on DECOMPRESSED payload (zip-bomb defense [G1-4]).
+	machineID, _, mPriv := env.enrollMachine(t, cookies, "zipbomb-agent")
+	agentConn, _, err := dialAndAuthAgentWithOpts(t, ctx, env.srv.URL, machineID, mPriv, &websocket.DialOptions{
+		CompressionMode: websocket.CompressionNoContextTakeover,
+	})
+	if err != nil {
+		t.Fatalf("dial agentReadLimit conn: %v", err)
+	}
+	defer agentConn.CloseNow()
+	agentBomb := bytes.Repeat([]byte("A"), agentReadLimit+1024*1024)
+	_ = agentConn.Write(ctx, websocket.MessageText, agentBomb)
+	if _, _, err := agentConn.Read(ctx); err == nil {
+		t.Fatalf("expected compressed >16MiB agent->Hub frame to be rejected by agentReadLimit")
+	}
+}
+
+func TestStreamSessionsWithGzipMiddlewareRealTimeFlush(t *testing.T) {
+	// Verify real Router.handleStreamSessions wrapped by compress.Wrap delivers
+	// machine A's gzipped NDJSON line immediately (< 150ms) while machine B delays 400ms.
+	dbPath := filepath.Join(t.TempDir(), "hub.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	pwHash, _ := crypto.HashPassword("owner-pass-123")
+	totpSecret, _ := crypto.GenerateTOTPSecret()
+	ownerPub, _, _ := crypto.DeriveOwnerKeyFromPassphrase("vault-pass-123", []byte("0123456789abcdef"))
+	if err := st.InitOwner(store.OwnerAuth{
+		PasswordHash:   pwHash,
+		TOTPSecret:     totpSecret,
+		VaultSalt:      []byte("0123456789abcdef"),
+		OwnerPubKey:    crypto.EncodePublicKey(ownerPub),
+		RecoveryHashes: []string{},
+		JWTSecret:      []byte("0123456789abcdef0123456789abcdef"),
+	}); err != nil {
+		t.Fatalf("InitOwner: %v", err)
+	}
+
+	authSvc := auth.NewService(st, false, nil)
+	mux := http.NewServeMux()
+	authSvc.RegisterRoutes(mux)
+	srv := httptest.NewServer(compress.Wrap(mux))
+	t.Cleanup(srv.Close)
+
+	rt := NewRouter(st, authSvc, nil, srv.URL)
+	rt.RegisterRoutes(mux)
+
+	env := &testHubEnv{
+		st:         st,
+		authSvc:    authSvc,
+		rt:         rt,
+		srv:        srv,
+		totpSecret: totpSecret,
+		ownerPub:   ownerPub,
+	}
+	cookies := env.loginOwner(t)
+	fastID, _, fastPriv := env.enrollMachine(t, cookies, "fast-box")
+	slowID, _, slowPriv := env.enrollMachine(t, cookies, "slow-box")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	fastConn, err := dialAndAuthAgent(t, ctx, srv.URL, fastID, fastPriv)
+	if err != nil {
+		t.Fatalf("dial fast agent: %v", err)
+	}
+	defer fastConn.CloseNow()
+
+	slowConn, err := dialAndAuthAgent(t, ctx, srv.URL, slowID, slowPriv)
+	if err != nil {
+		t.Fatalf("dial slow agent: %v", err)
+	}
+	defer slowConn.CloseNow()
+
+	serveAgent := func(conn *websocket.Conn, machineID string, delay time.Duration) {
+		payload, _ := json.Marshal(map[string]any{
+			"mode": "control",
+			"sessions": []map[string]any{
+				{"id": "s-" + machineID, "title": strings.Repeat("session-title-", 35)},
+			},
+		})
+		for {
+			_, raw, rErr := conn.Read(ctx)
+			if rErr != nil {
+				return
+			}
+			var req protocol.WireFrame
+			if json.Unmarshal(raw, &req) != nil || req.Type != protocol.FrameTypeRPCRequest {
+				continue
+			}
+			time.Sleep(delay)
+			respBytes, _ := json.Marshal(protocol.WireFrame{
+				Type:      protocol.FrameTypeRPCResponse,
+				ID:        req.ID,
+				Action:    req.Action,
+				MachineID: machineID,
+				Payload:   payload,
+			})
+			_ = conn.Write(ctx, websocket.MessageText, respBytes)
+		}
+	}
+	go serveAgent(fastConn, fastID, 10*time.Millisecond)
+	go serveAgent(slowConn, slowID, 400*time.Millisecond)
+
+	rawClient := &http.Client{Transport: &http.Transport{DisableCompression: true}}
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/machines/sessions/stream", nil)
+	for _, c := range cookies {
+		req.AddCookie(c)
+	}
+	req.Header.Set("Accept-Encoding", "gzip")
+
+	start := time.Now()
+	resp, err := rawClient.Do(req)
+	if err != nil {
+		t.Fatalf("stream request: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status=%d, want 200", resp.StatusCode)
+	}
+	if ce := resp.Header.Get("Content-Encoding"); ce != "gzip" {
+		t.Fatalf("Content-Encoding=%q, want gzip", ce)
+	}
+	if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("Cache-Control=%q, want no-store", cc)
+	}
+	if cl := resp.Header.Get("Content-Length"); cl != "" {
+		t.Fatalf("unexpected Content-Length=%q on gzipped stream", cl)
+	}
+
+	gr, err := gzip.NewReader(resp.Body)
+	if err != nil {
+		t.Fatalf("gzip.NewReader: %v", err)
+	}
+	defer gr.Close()
+
+	sc := bufio.NewScanner(gr)
+	if !sc.Scan() {
+		t.Fatalf("expected first NDJSON line, err=%v", sc.Err())
+	}
+	firstElapsed := time.Since(start)
+	if firstElapsed >= 250*time.Millisecond {
+		t.Fatalf("first machine NDJSON line took %v (expected < 250ms before slow machine 400ms)", firstElapsed)
+	}
+	var firstObj map[string]any
+	if err := json.Unmarshal(sc.Bytes(), &firstObj); err != nil {
+		t.Fatalf("unmarshal line 1: %v", err)
+	}
+	if firstObj["machine_id"] != fastID {
+		t.Fatalf("expected fast machine %s first, got %v", fastID, firstObj["machine_id"])
+	}
+
+	if !sc.Scan() {
+		t.Fatalf("expected second NDJSON line, err=%v", sc.Err())
+	}
+	var secondObj map[string]any
+	if err := json.Unmarshal(sc.Bytes(), &secondObj); err != nil {
+		t.Fatalf("unmarshal line 2: %v", err)
+	}
+	if secondObj["machine_id"] != slowID {
+		t.Fatalf("expected slow machine %s second, got %v", slowID, secondObj["machine_id"])
+	}
+	if sc.Scan() {
+		t.Fatalf("unexpected extra line: %s", sc.Text())
+	}
+	if err := sc.Err(); err != nil {
+		t.Fatalf("scanner error: %v", err)
+	}
+	t.Logf("real Router handleStreamSessions gzip first line arrived in %v (slow machine delayed 400ms)", firstElapsed)
 }

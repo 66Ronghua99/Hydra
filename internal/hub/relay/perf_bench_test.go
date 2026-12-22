@@ -15,6 +15,24 @@ import (
 )
 
 func BenchmarkHubRelayFanout50Clients64KBx2(b *testing.B) {
+	benchmarkHubRelayFanout50Clients(b, buildBenchEventFrame(64*1024))
+}
+
+func BenchmarkHubRelayFanout50ClientsSmallDelta1KB(b *testing.B) {
+	benchmarkHubRelayFanout50Clients(b, buildBenchEventFrame(512))
+}
+
+func buildBenchEventFrame(segBytes int) []byte {
+	chunk := strings.Repeat("x", segBytes)
+	payload, _ := json.Marshal(map[string]any{
+		"session_id": "s-bench",
+		"seg_a":      chunk,
+		"seg_b":      chunk,
+	})
+	return buildEventWireBytes("session.live_update", "m_bench", payload)
+}
+
+func benchmarkHubRelayFanout50Clients(b *testing.B, rawFrame []byte) {
 	// Spin up an isolated real Hub router + httptest server with 50 real /ws/client connections
 	// negotiating CompressionNoContextTakeover (matching production Web clients).
 	tStub := &testing.T{}
@@ -95,15 +113,6 @@ func BenchmarkHubRelayFanout50Clients64KBx2(b *testing.B) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-
-	// Build a realistic 128KB (64KB x 2) session.live_update raw event frame as sent by agent-server.
-	chunk := strings.Repeat("x", 64*1024)
-	payload, _ := json.Marshal(map[string]any{
-		"session_id": "s-bench",
-		"seg_a":      chunk,
-		"seg_b":      chunk,
-	})
-	rawFrame := buildEventWireBytes("session.live_update", "m_bench", payload)
 
 	b.ReportAllocs()
 	b.ResetTimer()
