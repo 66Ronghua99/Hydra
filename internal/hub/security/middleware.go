@@ -564,6 +564,64 @@ func ValidateClientWSOrigin(publicURL string, tailscaleServe bool, reqHost strin
 	return "", false
 }
 
+// ValidateRawFileFetch enforces fail-closed same-origin fetch metadata and header
+// checks for GET /api/machines/{id}/files/raw (blocking cross-site <img>/<iframe>
+// probes, top-level navigation, and header smuggling).
+func ValidateRawFileFetch(publicURL string, tailscaleServe bool, r *http.Request) (string, bool) {
+	if r == nil {
+		return "invalid request", false
+	}
+	rawSecSite, siteOK := SingleHeaderValue(r.Header, "Sec-Fetch-Site")
+	if !siteOK {
+		return "duplicate Sec-Fetch-Site header", false
+	}
+	rawSecMode, modeOK := SingleHeaderValue(r.Header, "Sec-Fetch-Mode")
+	if !modeOK {
+		return "duplicate Sec-Fetch-Mode header", false
+	}
+	rawSecDest, destOK := SingleHeaderValue(r.Header, "Sec-Fetch-Dest")
+	if !destOK {
+		return "duplicate Sec-Fetch-Dest header", false
+	}
+	rawOrigin, originOK := SingleHeaderValue(r.Header, "Origin")
+	if !originOK {
+		return "duplicate Origin header", false
+	}
+	if _, inmOK := SingleHeaderValue(r.Header, "If-None-Match"); !inmOK {
+		return "duplicate If-None-Match header", false
+	}
+	rawHydraFetch, hydraFetchOK := SingleHeaderValue(r.Header, "X-Hydra-Fetch")
+	if !hydraFetchOK {
+		return "duplicate X-Hydra-Fetch header", false
+	}
+
+	secSite := strings.ToLower(rawSecSite)
+	if secSite != "" && secSite != "same-origin" {
+		return "cross-site request blocked", false
+	}
+	secMode := strings.ToLower(rawSecMode)
+	if secMode == "navigate" || secMode == "nested-navigate" {
+		return "navigation request blocked", false
+	}
+	secDest := strings.ToLower(rawSecDest)
+	if secDest != "" && secDest != "empty" {
+		return "non-fetch destination blocked", false
+	}
+
+	if rawOrigin != "" {
+		if _, ok := ValidateClientWSOrigin(publicURL, tailscaleServe, r.Host, r.Header); !ok {
+			return "origin not allowed", false
+		}
+	}
+
+	// Defense-in-depth when Fetch Metadata is absent on cookie-authenticated requests:
+	// require the non-simple custom header X-Hydra-Fetch: 1.
+	if secSite == "" && hasAnyCookie(r) && rawHydraFetch != "1" {
+		return "missing fetch metadata or X-Hydra-Fetch header", false
+	}
+	return "", true
+}
+
 // IsLoopbackRemoteAddr reports whether remoteAddr is a loopback IP address.
 func IsLoopbackRemoteAddr(remoteAddr string) bool {
 	host := rawRemoteAddrHost(remoteAddr)
