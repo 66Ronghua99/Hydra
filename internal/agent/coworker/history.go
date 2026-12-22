@@ -50,11 +50,13 @@ type ShowMessageResult struct {
 }
 
 func normalizeHistorySender(raw string) (string, error) {
-	s := strings.TrimSpace(raw)
-	s = strings.TrimPrefix(s, "@")
-	s = strings.TrimSpace(s)
-	if s == "" {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
 		return "", nil
+	}
+	s := strings.TrimSpace(strings.TrimPrefix(trimmed, "@"))
+	if s == "" {
+		return "", fmt.Errorf("%w: invalid sender filter %q", ErrInvalidInput, raw)
 	}
 	if s == "owner" || s == "system" {
 		return s, nil

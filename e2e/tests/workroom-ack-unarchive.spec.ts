@@ -236,14 +236,21 @@ test.describe("Issue #74: Workroom Acknowledge Attention & Unarchive Restore", (
       await expect(needsBossBadge).toHaveText(String(baselineNeedsBoss));
     }
 
-    // 4. Archive -> verify archived banner, header Unarchive button, disabled composer, and .tok cleanup.
+    // 4. Archive -> verify archived banner, header Unarchive button, disabled composer, and .tok + .ctx cleanup.
     const tokenFile = path.join(
       qaEnv.agentConfigDir,
       "workrooms",
       "_tokens",
       `${rowBeforeAck.id}__ack-lead.tok`,
     );
+    const ctxFile = path.join(
+      qaEnv.agentConfigDir,
+      "workrooms",
+      "_tokens",
+      `${rowBeforeAck.id}__ack-lead.ctx`,
+    );
     expect(fs.existsSync(tokenFile)).toBe(true);
+    expect(fs.existsSync(ctxFile)).toBe(true);
 
     await page.getByTitle("Archive workroom").click();
     const archivedBanner = page.getByTestId("workroom-archived-banner");
@@ -253,12 +260,13 @@ test.describe("Issue #74: Workroom Acknowledge Attention & Unarchive Restore", (
     await expect(page.getByLabel("Workroom message input")).toBeDisabled();
 
     await expect.poll(() => fs.existsSync(tokenFile)).toBe(false);
+    await expect.poll(() => fs.existsSync(ctxFile)).toBe(false);
     const rowArchived = queryWorkroomRow(qaEnv, roomTitle);
     expect(rowArchived.status).toBe("archived");
     expect(rowArchived.archived_at).toBeGreaterThan(0);
 
     // 5. Unarchive via top banner -> restores in PAUSED state (NOT active), does NOT wake members,
-    //    recreates 0600 UDS token file, preserves turn counter, and exposes Continue button.
+    //    recreates 0600 UDS token & context files, preserves turn counter, and exposes Continue button.
     await page.getByTestId("workroom-unarchive-btn").click();
     await expect(archivedBanner).toBeHidden();
     await expect(page.getByTestId("header-unarchive-btn")).toBeHidden();
@@ -269,6 +277,8 @@ test.describe("Issue #74: Workroom Acknowledge Attention & Unarchive Restore", (
 
     await expect.poll(() => fs.existsSync(tokenFile)).toBe(true);
     expect(fs.statSync(tokenFile).mode & 0o777).toBe(0o600);
+    await expect.poll(() => fs.existsSync(ctxFile)).toBe(true);
+    expect(fs.statSync(ctxFile).mode & 0o777).toBe(0o600);
 
     const rowUnarchived = queryWorkroomRow(qaEnv, roomTitle);
     expect(rowUnarchived.status).toBe("paused");
@@ -343,16 +353,23 @@ test.describe("Issue #74: Workroom Acknowledge Attention & Unarchive Restore", (
       qaEnv.agentConfigDir,
       "workrooms",
       "_tokens",
-      `${rowCreated.id}__ack-lead.tok`,
+      `${rowCreated.id}__wt-guard.tok`,
+    );
+    const ctxFile = path.join(
+      qaEnv.agentConfigDir,
+      "workrooms",
+      "_tokens",
+      `${rowCreated.id}__wt-guard.ctx`,
     );
     await expect.poll(() => fs.existsSync(tokenFile)).toBe(false);
+    await expect.poll(() => fs.existsSync(ctxFile)).toBe(false);
 
     // Remove the managed Git worktree directory on disk to simulate pruned/deleted worktree.
     fs.rmSync(worktreePath, { recursive: true, force: true });
     expect(fs.existsSync(worktreePath)).toBe(false);
 
     // Click Unarchive: must fail closed, display workroom-banner-error, keep archived status,
-    // and never recreate either the worktree or the UDS token file.
+    // and never recreate either the worktree or the UDS token/context files.
     await page.getByTestId("workroom-unarchive-btn").click();
     const bannerErr = page.getByTestId("workroom-banner-error");
     await expect(bannerErr).toBeVisible({ timeout: 15_000 });
@@ -361,6 +378,7 @@ test.describe("Issue #74: Workroom Acknowledge Attention & Unarchive Restore", (
     await expect(page.getByTestId("workroom-archived-banner")).toBeVisible();
     expect(fs.existsSync(worktreePath)).toBe(false);
     expect(fs.existsSync(tokenFile)).toBe(false);
+    expect(fs.existsSync(ctxFile)).toBe(false);
 
     const rowAfterFailedUnarchive = queryWorkroomRow(qaEnv, roomTitle);
     expect(rowAfterFailedUnarchive.status).toBe("archived");

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/coworker"
@@ -389,13 +390,18 @@ func TestCoworkerCLI_ContextFilePrecedenceValidationAndHistoryShow(t *testing.T)
 		return out.String(), err
 	}
 
-	// 1. Fail-closed validation on invalid --ctx files (missing, dir, corrupt JSON, empty {}, missing version, wrong version, >16KiB).
+	// 1. Fail-closed validation on invalid --ctx files (missing, dir, FIFO, corrupt JSON, empty {}, missing version, wrong version, >16KiB).
+	fifoPath := filepath.Join(tmp, "blocking.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
 	badCtxCases := []struct {
 		name string
 		path string
 	}{
 		{"missing", filepath.Join(tmp, "does-not-exist.ctx")},
 		{"directory", tmp},
+		{"fifo-non-regular", fifoPath},
 		{"corrupt-json", writeCtx("corrupt.ctx", "{not-json")},
 		{"empty-object-v0", writeCtx("empty.ctx", "{}\n")},
 		{"missing-version", writeCtx("nover.ctx", `{"sock":"/tmp/a.sock","room":"rm-1","coworker":"lead","token":"abc"}`)},
@@ -438,6 +444,7 @@ func TestCoworkerCLI_ContextFilePrecedenceValidationAndHistoryShow(t *testing.T)
 		t.Fatalf("expected explicit --token to override .ctx token and fail auth, got: %v", err)
 	}
 	// Top-level global override (overrides.sockSet) beats .ctx sock.
+	t.Setenv("HYDRA_DIAL_RETRY_MS", "0")
 	if _, err := run(coworkerGlobalOverrides{sockSet: true, sock: "/nonexistent/override.sock"}, "", "--ctx", leadCtxPath, "history"); err == nil || !strings.Contains(err.Error(), "/nonexistent/override.sock") {
 		t.Fatalf("expected top-level --sock override to beat .ctx sock, got: %v", err)
 	}
@@ -545,6 +552,26 @@ func TestCoworkerCLI_ContextFilePrecedenceValidationAndHistoryShow(t *testing.T)
 	s4, err := run(coworkerGlobalOverrides{}, "", "--ctx", devCtxPath, "show", jsonNumberString(attOnlyMsg.ID))
 	if err != nil || !strings.Contains(s4, "(attachment-only message)") || !strings.Contains(s4, "[Attached image: ui.png (image/png, 512 B)]") {
 		t.Fatalf("unexpected attachment-only show output: err=%v out=%q", err, s4)
+	}
+
+	// Hard 64 KiB cap truncation notice must NOT tell the user to pass --max-bytes up to 65536.
+	hugeMsg, err := mgr.Store().AppendMessage(protocol.WorkroomMessage{
+		RoomID:     roomID,
+		SenderType: coworker.SenderTypeCoworker,
+		SenderID:   "lead",
+		Recipients: []string{"dev"},
+		Kind:       coworker.MessageKindMessage,
+		BodyMD:     strings.Repeat("Z", 70*1024),
+	})
+	if err != nil {
+		t.Fatalf("AppendMessage hugeMsg: %v", err)
+	}
+	s5, err := run(coworkerGlobalOverrides{}, "", "--ctx", devCtxPath, "show", jsonNumberString(hugeMsg.ID), "--max-bytes", "65536")
+	if err != nil {
+		t.Fatalf("show hugeMsg failed: %v", err)
+	}
+	if !strings.Contains(s5, "reached hard 64 KiB limit") || strings.Contains(s5, "up to 65536") {
+		t.Fatalf("expected hard 64 KiB limit notice without --max-bytes hint, got tail:\n%s", s5[max(0, len(s5)-200):])
 	}
 }
 

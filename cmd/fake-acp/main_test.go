@@ -385,3 +385,55 @@ func TestFakeACPDraftAndHangIgnoreCancelDirectives(t *testing.T) {
 		}
 	}
 }
+
+func TestExtractCoworkerCLIPrefixSupportsCtxAndLegacyFormats(t *testing.T) {
+	cases := []struct {
+		name   string
+		prompt string
+		want   string
+	}{
+		{
+			name: "slim --ctx bare path in bootstrap preamble",
+			prompt: "## Hydra Coworker Communication Protocol (Mandatory)\n" +
+				"- Base command (`<cw>`): `/usr/local/bin/hydra coworker --ctx /tmp/hydra/workrooms/_tokens/rm-1__dev.ctx`\n" +
+				"```sh\n" +
+				"  /usr/local/bin/hydra coworker --ctx /tmp/hydra/workrooms/_tokens/rm-1__dev.ctx send --to @all --body-file - <<'EOF'\n" +
+				"hello\nEOF\n```",
+			want: "/usr/local/bin/hydra coworker --ctx /tmp/hydra/workrooms/_tokens/rm-1__dev.ctx",
+		},
+		{
+			name: "slim --ctx POSIX single-quoted path with spaces and escaped quote",
+			prompt: "```sh\n" +
+				"  '/Users/My Apps/hydra' coworker --ctx '/Users/My Dir/$HOME'\\''s/rm-1__dev.ctx' send --to @lead --body-file - <<'EOF'\n" +
+				"hello\nEOF\n```",
+			want: `'/Users/My Apps/hydra' coworker --ctx '/Users/My Dir/$HOME'\''s/rm-1__dev.ctx'`,
+		},
+		{
+			name: "slim --ctx double-quoted path in wrap-up refresh prompt",
+			prompt: "3. Submit Handoff:\n```sh\n" +
+				`/usr/local/bin/hydra coworker --ctx "/tmp/my dir/rm-1__dev.ctx" refresh --summary-file - <<'EOF'` + "\n" +
+				"- Current status:\nEOF\n```",
+			want: `/usr/local/bin/hydra coworker --ctx "/tmp/my dir/rm-1__dev.ctx"`,
+		},
+		{
+			name: "legacy --sock --room --coworker --token-file format",
+			prompt: "```sh\n" +
+				`  /usr/local/bin/hydra coworker --sock "/tmp/cw.sock" --room "rm-1" --coworker "dev" --token-file "/tmp/rm-1__dev.tok" send --to @owner --body-file - <<'EOF'` + "\n" +
+				"hi\nEOF\n```",
+			want: `/usr/local/bin/hydra coworker --sock "/tmp/cw.sock" --room "rm-1" --coworker "dev" --token-file "/tmp/rm-1__dev.tok"`,
+		},
+		{
+			name:   "no coworker prefix present",
+			prompt: "Regular prompt without coworker CLI command",
+			want:   "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := extractCoworkerCLIPrefix(tc.prompt); got != tc.want {
+				t.Fatalf("extractCoworkerCLIPrefix() =\n  %q\nwant:\n  %q", got, tc.want)
+			}
+		})
+	}
+}

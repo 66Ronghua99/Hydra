@@ -39,6 +39,16 @@ func loadCoworkerContextFile(path string) (coworkerContextFile, error) {
 	if p == "" {
 		return coworkerContextFile{}, fmt.Errorf("invalid --ctx path: path must not be empty")
 	}
+	// Pre-open Stat check rejects directories, FIFOs, sockets, and device files before
+	// os.Open so opening a FIFO can never block indefinitely.
+	preInfo, err := os.Stat(p)
+	if err != nil {
+		return coworkerContextFile{}, fmt.Errorf("stat --ctx %q: %w", p, err)
+	}
+	if !preInfo.Mode().IsRegular() {
+		return coworkerContextFile{}, fmt.Errorf("invalid --ctx %q: must be a regular file", p)
+	}
+
 	f, err := os.Open(p)
 	if err != nil {
 		return coworkerContextFile{}, fmt.Errorf("read --ctx %q: %w", p, err)
@@ -49,8 +59,8 @@ func loadCoworkerContextFile(path string) (coworkerContextFile, error) {
 	if err != nil {
 		return coworkerContextFile{}, fmt.Errorf("stat --ctx %q: %w", p, err)
 	}
-	if info.IsDir() {
-		return coworkerContextFile{}, fmt.Errorf("invalid --ctx %q: path is a directory", p)
+	if !info.Mode().IsRegular() {
+		return coworkerContextFile{}, fmt.Errorf("invalid --ctx %q: must be a regular file", p)
 	}
 
 	raw, err := io.ReadAll(io.LimitReader(f, maxCoworkerContextFileBytes+1))
@@ -748,8 +758,13 @@ func (c *coworkerClient) cmdShow(args []string) error {
 		}
 	}
 	if resp.Truncated {
-		fmt.Fprintf(c.stdout, "\n[Truncated: showing %d / %d bytes (limit %d bytes). Re-run with --max-bytes <n> up to 65536.]\n",
-			resp.ReturnedBytes, resp.TotalBytes, resp.MaxBytes)
+		if resp.MaxBytes >= 65536 {
+			fmt.Fprintf(c.stdout, "\n[Truncated: showing %d / %d bytes (reached hard 64 KiB limit).]\n",
+				resp.ReturnedBytes, resp.TotalBytes)
+		} else {
+			fmt.Fprintf(c.stdout, "\n[Truncated: showing %d / %d bytes (limit %d bytes). Re-run with --max-bytes <n> up to 65536.]\n",
+				resp.ReturnedBytes, resp.TotalBytes, resp.MaxBytes)
+		}
 	}
 	return nil
 }

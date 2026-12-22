@@ -262,6 +262,8 @@ func TestUDSHistoryAndShowIsolationPaginationUTF8AndZeroSideEffects(t *testing.T
 	for _, badReq := range []map[string]any{
 		{"limit": -1},
 		{"before_msg_id": -5},
+		{"sender": "@"},
+		{"sender": "@   "},
 		{"sender": "../etc/passwd"},
 		{"sender": "BAD UPPER"},
 	} {

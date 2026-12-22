@@ -438,8 +438,8 @@ func (s *server) handleRequest(env rpcEnvelope) {
 		turnSeq := st.TurnSeq
 		st.CancelTurn = cancel
 		cwd := st.CWD
-		if m := reCWPrefix.FindStringSubmatch(promptText); len(m) == 2 {
-			st.CoworkerCLIPrefix = strings.TrimSpace(m[1])
+		if prefix := extractCoworkerCLIPrefix(promptText); prefix != "" {
+			st.CoworkerCLIPrefix = prefix
 		}
 		cwPrefix := st.CoworkerCLIPrefix
 		closeCh := st.CloseCh
@@ -457,7 +457,7 @@ var (
 	reRPCError     = regexp.MustCompile(`\[rpc-error:([^\]]+)\]`)
 	reWriteFile    = regexp.MustCompile(`\[write-file:([^:\]]+):([^\]]*)\]`)
 	reDraftOK      = regexp.MustCompile(`\[draft-ok:([a-z0-9_-]+):([^\]]+)\]`)
-	reCWPrefix     = regexp.MustCompile(`(?m)^\s*([^\n` + "`" + `]+?coworker --sock "[^"]+" --room "[^"]+" --coworker "[^"]+" --token-file "[^"]+")\s+(?:send|memory|refresh)\b`)
+	reCWPrefix     = regexp.MustCompile(`(?m)^\s*([^\n` + "`" + `]+?coworker (?:--ctx (?:'[^']*(?:'\\''[^']*)*'|"[^"]+"|\S+)|--sock "[^"]+" --room "[^"]+" --coworker "[^"]+" --token-file "[^"]+"))\s+(?:send|memory|room-memory|refresh|complete|idle|inbox|history|show)\b`)
 	reCWWrapupID   = regexp.MustCompile(`\[System Context Refresh — Graceful Wrap-up for @([a-z0-9_-]+)\s`)
 	reCWSend       = regexp.MustCompile(`\[cw-send:([^:\]]+):([^\]]*)\]`)
 	reCWSendB64    = regexp.MustCompile(`\[cw-send-b64:([^:\]]+):([A-Za-z0-9+/=_-]+)\]`)
@@ -465,6 +465,13 @@ var (
 	reCWRoomMem    = regexp.MustCompile(`\[cw-room-mem:([^\]]+)\]`)
 	reCWMem        = regexp.MustCompile(`\[cw-mem:([^\]]+)\]`)
 )
+
+func extractCoworkerCLIPrefix(promptText string) string {
+	if m := reCWPrefix.FindStringSubmatch(promptText); len(m) == 2 {
+		return strings.TrimSpace(m[1])
+	}
+	return ""
+}
 
 func runCoworkerShellCmd(ctx context.Context, cwd, script string) (string, error) {
 	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", script)
