@@ -430,6 +430,7 @@ export function useSessionLiveSync({
     async (isRetry = false) => {
       clearRetryTimer();
       const reqId = ++reqSeqRef.current;
+      const cacheEpoch = runtimeMemoryCache.captureEpoch(session.machine_id);
       loadInFlightRef.current = true;
       try {
         const resp = await client.rpc<{ messages: ContentMessage[] }>(
@@ -442,7 +443,13 @@ export function useSessionLiveSync({
             limit: 80,
           }
         );
-        if (unmountedRef.current || activeSessionKeyRef.current !== sessionKey) return;
+        if (
+          unmountedRef.current ||
+          activeSessionKeyRef.current !== sessionKey ||
+          !runtimeMemoryCache.isEpochCurrent(session.machine_id, cacheEpoch)
+        ) {
+          return;
+        }
         const isLatest = reqId === reqSeqRef.current;
         // #805 first-paint starvation protection: if an initial read_messages response
         // arrives while a newer reqId is still in flight and the screen is still empty/loading,
@@ -490,7 +497,13 @@ export function useSessionLiveSync({
           setLoadingMessages(false);
         }
       } catch (e) {
-        if (unmountedRef.current || reqId !== reqSeqRef.current) return;
+        if (
+          unmountedRef.current ||
+          reqId !== reqSeqRef.current ||
+          !runtimeMemoryCache.isEpochCurrent(session.machine_id, cacheEpoch)
+        ) {
+          return;
+        }
         onErrorRef.current(e instanceof Error ? e.message : t("chat.view.errLoadMessages"));
         if (!isRetry) {
           retryTimerRef.current = setTimeout(() => {

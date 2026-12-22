@@ -90,18 +90,33 @@ export function estimateFileCacheByteSize(data: FileContentResponse, blobSize?: 
   return Math.max(reported, contentBytes, 1);
 }
 
+export interface CacheClearEpochSnapshot {
+  global: number;
+  machine: number;
+}
+
 /**
  * Returns true for security/not-found errors that must never be negatively cached
  * and must immediately evict any previously cached copy + revoke its blob URL.
+ * Includes `ERR_UNAUTHORIZED` because HydraClient maps Hub HTTP 401/403 to it.
  */
 export function isEvictingFileErrorCode(code: string | undefined): boolean {
-  return code === "ERR_PATH_FORBIDDEN" || code === "ERR_NOT_FOUND";
+  return (
+    code === "ERR_PATH_FORBIDDEN" ||
+    code === "ERR_NOT_FOUND" ||
+    code === "ERR_UNAUTHORIZED"
+  );
 }
 
 class RuntimeMemoryCacheStore {
   // All structures below live strictly in JS heap (RAM-only). Never persisted to storage.
   private readonly files = new Map<string, FileCacheEntry>();
   private totalFileBytes = 0;
+
+  // Monotonic clear epochs prevent unmount cleanups or in-flight RPC responses from
+  // resurrecting stale entries after logout / 401 / machine revocation ([C2-1]).
+  private globalClearEpoch = 0;
+  private readonly machineClearEpochs = new Map<string, number>();
 
   // Ref-counted blob URL ownership so mounted / keep-alive views never observe a
   // revoked blob URL mid-render, while logout / 401 / machine revoke force-revokes all.
@@ -113,6 +128,27 @@ class RuntimeMemoryCacheStore {
   private readonly sessions = new Map<string, SessionMessagesCacheEntry>();
   private readonly lastSelectedWorkroom = new Map<string, string>();
   private readonly coworkerTemplates = new Map<string, CoworkerTemplate[]>();
+
+  captureEpoch(machineId?: string): CacheClearEpochSnapshot {
+    if (machineId && !this.machineClearEpochs.has(machineId)) {
+      // Register machine so pruneMachines() invalidates in-flight RPCs even before first cache write.
+      this.machineClearEpochs.set(machineId, 0);
+    }
+    return {
+      global: this.globalClearEpoch,
+      machine: machineId ? (this.machineClearEpochs.get(machineId) ?? 0) : 0,
+    };
+  }
+
+  isEpochCurrent(machineId: string | undefined, snapshot: CacheClearEpochSnapshot): boolean {
+    if (this.globalClearEpoch !== snapshot.global) {
+      return false;
+    }
+    if (machineId && (this.machineClearEpochs.get(machineId) ?? 0) !== snapshot.machine) {
+      return false;
+    }
+    return true;
+  }
 
   private safeRevoke(url: string, api?: URLRevokeApi | null): void {
     const resolved = api ?? defaultUrlApi();
@@ -500,6 +536,7 @@ class RuntimeMemoryCacheStore {
 
   clearMachine(machineId: string, api?: URLRevokeApi | null): void {
     if (!machineId) return;
+    this.machineClearEpochs.set(machineId, (this.machineClearEpochs.get(machineId) ?? 0) + 1);
     for (const [key, entry] of Array.from(this.files.entries())) {
       if (entry.machineId === machineId) {
         this.evictFileKeyInternal(key, true, api);
@@ -545,12 +582,16 @@ class RuntimeMemoryCacheStore {
     for (const mid of this.coworkerTemplates.keys()) {
       if (!validMachineIds.has(mid)) staleMachines.add(mid);
     }
+    for (const mid of this.machineClearEpochs.keys()) {
+      if (!validMachineIds.has(mid)) staleMachines.add(mid);
+    }
     for (const stale of staleMachines) {
       this.clearMachine(stale, api);
     }
   }
 
   clearAll(api?: URLRevokeApi | null): void {
+    this.globalClearEpoch += 1;
     const urlsToRevoke = new Set<string>();
     for (const entry of this.files.values()) {
       if (entry.blobUrl) urlsToRevoke.add(entry.blobUrl);

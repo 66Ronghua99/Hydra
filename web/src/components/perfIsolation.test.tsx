@@ -10,6 +10,8 @@ import type {
   WorkroomSummary,
 } from "@hydra/protocol";
 import { DesktopSidebar } from "./DesktopSidebar.js";
+import { FileViewerContent } from "./FileViewerContent.js";
+import { FileViewerModal } from "./FileViewerModal.js";
 import { MarkdownContent } from "./MarkdownContent.js";
 import { MathExpression } from "./MathExpression.js";
 import { MermaidBlock } from "./MermaidBlock.js";
@@ -30,7 +32,7 @@ import {
   computeWorkroomUnreadCountsByMember,
 } from "./coworkers/WorkroomRightRail.js";
 import { appendUniqueWorkroomMessage } from "./coworkers/coworkersState.js";
-import { mergeWorkroomMessages } from "../hooks/useCoworkersData.js";
+import { mergeWorkroomMessages, useCoworkersData } from "../hooks/useCoworkersData.js";
 import { CoworkersView } from "../views/CoworkersView.js";
 import { SessionChatView } from "../views/SessionChatView.js";
 import { TabVisibilityContext } from "../workbench/tabVisibilityContext.js";
@@ -52,6 +54,7 @@ import {
 } from "../App.js";
 import {
   clearAllRuntimeMemoryCaches,
+  clearMachineRuntimeMemoryCaches,
   runtimeMemoryCache,
 } from "../cache/memoryCache.js";
 
@@ -62,6 +65,15 @@ const hookHarness = vi.hoisted(() => ({
   prevDeps: [] as Array<unknown[] | undefined>,
   cleanups: [] as Array<(() => void) | undefined>,
   tabVisible: true,
+}));
+
+vi.mock("@tanstack/react-virtual", () => ({
+  useVirtualizer: () => ({
+    getTotalSize: () => 0,
+    getVirtualItems: () => [],
+    measureElement: () => {},
+    scrollToIndex: () => {},
+  }),
 }));
 
 vi.mock("react", async (importOriginal) => {
@@ -105,6 +117,16 @@ vi.mock("react", async (importOriginal) => {
   const useEffect = ((fn: () => void | (() => void), deps?: unknown[]) => {
     hookHarness.effects.push({ deps, fn });
   }) as unknown as typeof actual.useEffect;
+  const useReducer = ((reducer: (s: unknown, a: unknown) => unknown, init: unknown, initFn?: (i: unknown) => unknown) => {
+    const idx = hookHarness.cursor++;
+    if (idx >= hookHarness.slots.length) {
+      hookHarness.slots.push(initFn ? initFn(init) : init);
+    }
+    const dispatch = (action: unknown) => {
+      hookHarness.slots[idx] = reducer(hookHarness.slots[idx], action);
+    };
+    return [hookHarness.slots[idx], dispatch];
+  }) as unknown as typeof actual.useReducer;
   const useContext = ((ctx: unknown) => {
     if (ctx === TabVisibilityContext) {
       return hookHarness.tabVisible;
@@ -116,6 +138,7 @@ vi.mock("react", async (importOriginal) => {
     default: {
       ...actual,
       useState,
+      useReducer,
       useRef,
       useMemo,
       useCallback,
@@ -124,6 +147,7 @@ vi.mock("react", async (importOriginal) => {
       useContext,
     },
     useState,
+    useReducer,
     useRef,
     useMemo,
     useCallback,
@@ -386,6 +410,46 @@ describe("reconcileKeepAliveTabIds (bounded per-pane LRU keep-alive)", () => {
     const prunedWb = closeWorkbenchTabsForRemovedMachines(wb, new Set(["m1"]));
     expect(prunedWb.panes[0]?.tabs.some((t) => "machineId" in t && t.machineId === "m1")).toBe(false);
     expect(prunedWb.panes[0]?.tabs.some((t) => "machineId" in t && t.machineId === "m2")).toBe(true);
+
+    // Split-pane regression (#843 Must Fix #2): primary has ONLY 1 m1 tab and secondary ALSO has m1 tabs.
+    // Closing primary's last tab collapses split and promotes secondary -> primary; ALL m1 tabs must be removed!
+    const m1FilePrimary = fileTab({
+      machineId: "m1",
+      projectPath: "/repo",
+      projectName: "Repo",
+      filePath: "primary.pdf",
+    });
+    const m1FileSecondary = fileTab({
+      machineId: "m1",
+      projectPath: "/repo",
+      projectName: "Repo",
+      filePath: "secondary.pdf",
+    });
+    const m1DiffSecondary = diffTab({
+      machineId: "m1",
+      projectPath: "/repo",
+      projectName: "Repo",
+    });
+    const splitWb = {
+      ...createInitialWorkbenchState(),
+      panes: [
+        { id: "primary" as const, tabs: [m1FilePrimary], activeTabId: m1FilePrimary.id },
+        {
+          id: "secondary" as const,
+          tabs: [m1FileSecondary, m1DiffSecondary],
+          activeTabId: m1FileSecondary.id,
+        },
+      ],
+      activePaneId: "primary" as const,
+    };
+    const prunedSplit = closeWorkbenchTabsForRemovedMachines(splitWb, new Set(["m1"]));
+    expect(prunedSplit.panes).toHaveLength(1);
+    expect(
+      prunedSplit.panes.some((p) =>
+        p.tabs.some((t) => "machineId" in t && t.machineId === "m1")
+      )
+    ).toBe(false);
+    expect(prunedSplit.panes[0]?.tabs[0]?.kind).toBe("inbox");
 
     // Mobile keep-alive sessions LRU cap = 2 and machine pruning
     expect(MAX_MOBILE_KEEP_ALIVE_SESSIONS).toBe(2);
@@ -797,5 +861,171 @@ describe("Keep-Alive TabVisibilityContext isolation (P1 regressions)", () => {
       })
     );
     expect(onActiveWorkspaceChange).not.toHaveBeenCalled();
+  });
+
+  it("does not resurrect Workroom RAM cache on unmount after clearAll or clearMachine (#843 Must Fix #1)", () => {
+    clearAllRuntimeMemoryCaches();
+    const mockClient = {
+      subscribeEvent: () => () => {},
+      listWorkrooms: vi.fn(async () => ({ type: "rpc_response", payload: { workrooms: [] } })),
+      listCoworkers: vi.fn(async () => ({ type: "rpc_response", payload: { coworkers: [] } })),
+      getWorkroom: vi.fn(async () => ({ type: "rpc_response", payload: null })),
+    } as unknown as HydraClient;
+    const room: WorkroomSummary = {
+      id: "wr-secret",
+      title: "Secret Room",
+      status: "active",
+      workspaces: [],
+      max_autonomous_turns: 20,
+      soft_escalate_turns: 10,
+      autonomous_turns_since_owner: 0,
+      needs_owner_attention: false,
+      members: [],
+      message_count: 1,
+      created_at: 1000,
+      updated_at: 1000,
+    };
+    const msg = makeWorkroomMessage(1);
+    msg.room_id = "wr-secret";
+
+    // (a) Mount useCoworkersData -> clearAllRuntimeMemoryCaches() (logout/401) -> unmount => cache MUST stay empty.
+    renderHarness(() =>
+      useCoworkersData({
+        client: mockClient,
+        activeMachineId: "m1",
+        isOnline: true,
+        syncGeneration: 0,
+        initialWorkrooms: [room],
+        initialCoworkers: [],
+        initialSelectedWorkroomId: "wr-secret",
+        initialMessages: [msg],
+      })
+    );
+    clearAllRuntimeMemoryCaches();
+    resetHarness();
+    expect(runtimeMemoryCache.workroomCacheSize).toBe(0);
+    expect(runtimeMemoryCache.getWorkroom("m1", "wr-secret")).toBeUndefined();
+
+    // (b) Mount useCoworkersData -> clearMachineRuntimeMemoryCaches("m1") (revoke) -> unmount => m1 MUST stay empty.
+    renderHarness(() =>
+      useCoworkersData({
+        client: mockClient,
+        activeMachineId: "m1",
+        isOnline: true,
+        syncGeneration: 0,
+        initialWorkrooms: [room],
+        initialCoworkers: [],
+        initialSelectedWorkroomId: "wr-secret",
+        initialMessages: [msg],
+      })
+    );
+    clearMachineRuntimeMemoryCaches("m1");
+    resetHarness();
+    expect(runtimeMemoryCache.getWorkroom("m1", "wr-secret")).toBeUndefined();
+
+    // (c) Normal unmount (without logout/revoke) still snapshots to RAM cache for 0ms re-entry.
+    renderHarness(() =>
+      useCoworkersData({
+        client: mockClient,
+        activeMachineId: "m1",
+        isOnline: true,
+        syncGeneration: 0,
+        initialWorkrooms: [room],
+        initialCoworkers: [],
+        initialSelectedWorkroomId: "wr-secret",
+        initialMessages: [msg],
+      })
+    );
+    resetHarness();
+    expect(runtimeMemoryCache.getWorkroom("m1", "wr-secret")?.messages).toHaveLength(1);
+    clearAllRuntimeMemoryCaches();
+  });
+
+  it("ignores in-flight file_read responses after clearAll + unmount in FileViewerContent and FileViewerModal (#843 Must Fix #1)", async () => {
+    clearAllRuntimeMemoryCaches();
+    let resolveContentRead!: (val: unknown) => void;
+    let resolveModalRead!: (val: unknown) => void;
+
+    const contentClient = {
+      rpc: vi.fn(
+        () =>
+          new Promise((resolve) => {
+            resolveContentRead = resolve;
+          })
+      ),
+    } as unknown as HydraClient;
+
+    // 1. FileViewerContent in-flight file_read -> logout (clearAll) + unmount -> late resolution must NOT repopulate cache.
+    renderHarness(() =>
+      FileViewerContent({
+        client: contentClient,
+        machineId: "m1",
+        projectPath: "/repo",
+        filePath: "secret.txt",
+        onOpenFileLink: () => {},
+      })
+    );
+    clearAllRuntimeMemoryCaches();
+    resetHarness();
+    resolveContentRead({
+      type: "rpc_response",
+      payload: {
+        path: "secret.txt",
+        content: "top-secret",
+        encoding: "utf-8",
+        mime_type: "text/plain",
+        size: 10,
+        truncated: false,
+      },
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(runtimeMemoryCache.fileCacheSize).toBe(0);
+
+    // 2. FileViewerModal in-flight file_read -> logout (clearAll) + unmount -> late resolution must NOT repopulate cache.
+    const modalClient = {
+      rpc: vi.fn((_mid: string, action: string) => {
+        if (action === "file_read") {
+          return new Promise((resolve) => {
+            resolveModalRead = resolve;
+          });
+        }
+        return Promise.resolve({ type: "rpc_response", payload: { entries: [] } });
+      }),
+    } as unknown as HydraClient;
+
+    vi.stubGlobal("window", {
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+    try {
+      renderHarness(() =>
+        FileViewerModal({
+          client: modalClient,
+          machineId: "m1",
+          projectPath: "/repo",
+          initialPath: "modal-secret.txt",
+          onClose: () => {},
+        })
+      );
+      clearAllRuntimeMemoryCaches();
+      resetHarness();
+      resolveModalRead({
+        type: "rpc_response",
+        payload: {
+          path: "modal-secret.txt",
+          content: "modal-top-secret",
+          encoding: "utf-8",
+          mime_type: "text/plain",
+          size: 16,
+          truncated: false,
+        },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(runtimeMemoryCache.fileCacheSize).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

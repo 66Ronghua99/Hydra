@@ -541,7 +541,8 @@ export function renameWorkbenchSessionTab(
 /**
  * Closes all machine-scoped tabs (`session`, `project`, `file`, `diff`) belonging to
  * machines in `removedMachineIds` so revoked/removed machines never retain kept-alive
- * views or DOM state.
+ * views or DOM state. Re-scans `next.panes` dynamically so split-pane collapse/promotion
+ * (`secondary` -> `primary`) can never orphan remaining tabs.
  */
 export function closeWorkbenchTabsForRemovedMachines(
   state: WorkbenchState,
@@ -549,12 +550,21 @@ export function closeWorkbenchTabsForRemovedMachines(
 ): WorkbenchState {
   if (removedMachineIds.size === 0) return state;
   let next = state;
-  for (const pane of state.panes) {
-    for (const tab of pane.tabs) {
-      if ("machineId" in tab && removedMachineIds.has(tab.machineId)) {
-        next = closeWorkbenchTab(next, pane.id, tab.id);
+  while (true) {
+    let target: { paneId: PaneId; tabId: string } | null = null;
+    for (const pane of next.panes) {
+      const match = pane.tabs.find(
+        (tab) => "machineId" in tab && removedMachineIds.has(tab.machineId)
+      );
+      if (match) {
+        target = { paneId: pane.id, tabId: match.id };
+        break;
       }
     }
+    if (!target) break;
+    const closed = closeWorkbenchTab(next, target.paneId, target.tabId);
+    if (closed === next) break;
+    next = closed;
   }
   return next;
 }

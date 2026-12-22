@@ -312,6 +312,7 @@ export async function fetchCoworkersSnapshot(opts: {
   }
   setLoading(true);
   setError("");
+  const cacheEpoch = runtimeMemoryCache.captureEpoch(activeMachineId);
   try {
     const workroomsPromise = fetchWorkroomsShared
       ? fetchWorkroomsShared(activeMachineId).then((rooms) =>
@@ -324,7 +325,13 @@ export async function fetchCoworkersSnapshot(opts: {
       workroomsPromise,
       client.listCoworkers(activeMachineId, { include_templates: includeTemplates }),
     ]);
-    if (refs.unmountedRef.current || refs.loadAllSeqRef.current !== seq) return;
+    if (
+      refs.unmountedRef.current ||
+      refs.loadAllSeqRef.current !== seq ||
+      !runtimeMemoryCache.isEpochCurrent(activeMachineId, cacheEpoch)
+    ) {
+      return;
+    }
     if (roomsResp.error) {
       setError(roomsResp.error.message);
     } else if (roomsResp.payload) {
@@ -435,10 +442,12 @@ export async function fetchWorkroomDetail(opts: {
     setRoomActionErr("");
   }
 
+  const cacheEpoch = runtimeMemoryCache.captureEpoch(activeMachineId);
   const isStale = () =>
     refs.unmountedRef.current ||
     refs.loadRoomSeqRef.current !== seq ||
-    refs.selectedWorkroomIdRef.current !== roomId;
+    refs.selectedWorkroomIdRef.current !== roomId ||
+    !runtimeMemoryCache.isEpochCurrent(activeMachineId, cacheEpoch);
 
   const localMaxId =
     incremental && hasExistingSameRoomMessages
@@ -921,9 +930,12 @@ export function useCoworkersData({
     }
     if (templatesLoadingRef.current) return;
     templatesLoadingRef.current = true;
+    const cacheEpoch = runtimeMemoryCache.captureEpoch(activeMachineId);
     try {
       const resp = await client.listCoworkers(activeMachineId, { include_templates: true });
-      if (unmountedRef.current) return;
+      if (unmountedRef.current || !runtimeMemoryCache.isEpochCurrent(activeMachineId, cacheEpoch)) {
+        return;
+      }
       if (!resp.error && resp.payload?.templates) {
         runtimeMemoryCache.setCoworkerTemplates(activeMachineId, resp.payload.templates);
         setTemplates(resp.payload.templates);
@@ -1051,12 +1063,18 @@ export function useCoworkersData({
     }
   }, [activeMachineId, selectedWorkroomId]);
 
-  // Persist current active room state back into RAM cache on unmount so returning is 0ms.
+  // Persist current active room state back into RAM cache on normal unmount / machine switch
+  // so returning is 0ms, while strictly skipping write-back if logout / 401 / machine revocation
+  // advanced the cache clear epoch ([C2-1]).
   useEffect(() => {
+    const mountEpoch = runtimeMemoryCache.captureEpoch(activeMachineId);
     return () => {
+      if (!activeMachineId || !runtimeMemoryCache.isEpochCurrent(activeMachineId, mountEpoch)) {
+        return;
+      }
       const curRoomId = selectedWorkroomIdRef.current;
       const curDetail = selectedWorkroomDetailRef.current;
-      if (activeMachineId && curRoomId && curDetail && curDetail.id === curRoomId) {
+      if (curRoomId && curDetail && curDetail.id === curRoomId) {
         runtimeMemoryCache.setWorkroom({
           machineId: activeMachineId,
           roomId: curRoomId,

@@ -56,10 +56,14 @@ export function FileViewerContent({
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const reqSeqRef = useRef(0);
+  const unmountedRef = useRef(false);
   const attachedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
+    unmountedRef.current = false;
     return () => {
+      unmountedRef.current = true;
+      reqSeqRef.current += 1;
       if (attachedTimerRef.current !== null) {
         clearTimeout(attachedTimerRef.current);
       }
@@ -115,6 +119,7 @@ export function FileViewerContent({
     async (force = false) => {
       const reqId = ++reqSeqRef.current;
       const reqKey = buildFileTargetKey(machineId, projectPath, filePath);
+      const cacheEpoch = runtimeMemoryCache.captureEpoch(machineId);
       if (!force) {
         const cached = runtimeMemoryCache.getFile(reqKey);
         if (cached) {
@@ -131,7 +136,13 @@ export function FileViewerContent({
           project_path: projectPath,
           path: filePath,
         });
-        if (reqId !== reqSeqRef.current) return;
+        if (
+          unmountedRef.current ||
+          reqId !== reqSeqRef.current ||
+          !runtimeMemoryCache.isEpochCurrent(machineId, cacheEpoch)
+        ) {
+          return;
+        }
         if (resp.error) {
           if (isEvictingFileErrorCode(resp.error.code)) {
             runtimeMemoryCache.evictFile(reqKey);
@@ -146,14 +157,20 @@ export function FileViewerContent({
           setLoadedFile({ key: reqKey, data: resp.payload });
         }
       } catch (e) {
-        if (reqId !== reqSeqRef.current) return;
+        if (
+          unmountedRef.current ||
+          reqId !== reqSeqRef.current ||
+          !runtimeMemoryCache.isEpochCurrent(machineId, cacheEpoch)
+        ) {
+          return;
+        }
         setLoadedFile(null);
         setLoadedErr({
           key: reqKey,
           message: e instanceof Error ? e.message : t("files.readFileFailed"),
         });
       } finally {
-        if (reqId === reqSeqRef.current) {
+        if (!unmountedRef.current && reqId === reqSeqRef.current) {
           setLoading(false);
         }
       }

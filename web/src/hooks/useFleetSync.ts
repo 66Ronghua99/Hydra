@@ -488,6 +488,7 @@ export async function executeParallelFleetRefresh(opts: {
     signal?: AbortSignal
   ) => Promise<void>;
   signal: AbortSignal;
+  abort?: () => void;
   isStale: () => boolean;
   getPrevMachines: () => MachineInfo[];
   setMachines: (next: MachineInfo[]) => void;
@@ -560,6 +561,7 @@ export async function executeParallelFleetRefresh(opts: {
   try {
     ms = await machinesPromise;
   } catch (err) {
+    opts.abort?.();
     await streamPromise.catch(() => {});
     throw err;
   }
@@ -915,6 +917,7 @@ export function useFleetSync(options: UseFleetSyncOptions): UseFleetSyncResult {
         listMachines: (sig) => client.listMachines(sig),
         streamSessions: (onChunk, sig) => client.streamSessions(onChunk, sig),
         signal: abortCtrl.signal,
+        abort: () => abortCtrl.abort(),
         isStale: () => epoch !== refreshEpochRef.current,
         getPrevMachines: () => machinesRef.current,
         setMachines: (nextMachines) => {

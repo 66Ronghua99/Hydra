@@ -315,10 +315,34 @@ describe("runtimeMemoryCache (RAM-only LRU + blob pin/unpin + security teardown)
     expect(lastSess?.messages[0]?.seq).toBe(11);
   });
 
-  it("identifies security/not-found evicting error codes accurately", () => {
+  it("identifies security/not-found evicting error codes accurately (including ERR_UNAUTHORIZED for HTTP 403/401)", () => {
     expect(isEvictingFileErrorCode("ERR_PATH_FORBIDDEN")).toBe(true);
     expect(isEvictingFileErrorCode("ERR_NOT_FOUND")).toBe(true);
+    expect(isEvictingFileErrorCode("ERR_UNAUTHORIZED")).toBe(true);
     expect(isEvictingFileErrorCode("ERR_MACHINE_OFFLINE")).toBe(false);
-    expect(isEvictingFileErrorCode("ERR_UNAUTHORIZED")).toBe(false);
+    expect(isEvictingFileErrorCode("ERR_INTERNAL")).toBe(false);
+  });
+
+  it("invalidates captured cache clear epochs on clearAll, clearMachine, and pruneMachines (even before first write)", () => {
+    const epM1 = runtimeMemoryCache.captureEpoch("m1");
+    const epM2 = runtimeMemoryCache.captureEpoch("m2");
+    expect(runtimeMemoryCache.isEpochCurrent("m1", epM1)).toBe(true);
+    expect(runtimeMemoryCache.isEpochCurrent("m2", epM2)).toBe(true);
+
+    // Revoking m1 invalidates m1 epoch only; m2 stays valid.
+    clearMachineRuntimeMemoryCaches("m1");
+    expect(runtimeMemoryCache.isEpochCurrent("m1", epM1)).toBe(false);
+    expect(runtimeMemoryCache.isEpochCurrent("m2", epM2)).toBe(true);
+
+    // Prune drops m3 even though m3 has never written a cache entry yet.
+    const epM3 = runtimeMemoryCache.captureEpoch("m3");
+    expect(runtimeMemoryCache.isEpochCurrent("m3", epM3)).toBe(true);
+    pruneRuntimeMemoryCaches(new Set(["m2"]));
+    expect(runtimeMemoryCache.isEpochCurrent("m3", epM3)).toBe(false);
+    expect(runtimeMemoryCache.isEpochCurrent("m2", epM2)).toBe(true);
+
+    // clearAll invalidates every machine epoch globally.
+    clearAllRuntimeMemoryCaches();
+    expect(runtimeMemoryCache.isEpochCurrent("m2", epM2)).toBe(false);
   });
 });

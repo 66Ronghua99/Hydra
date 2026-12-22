@@ -981,4 +981,36 @@ describe("PR-2 visibilitychange debounce & M1 cold-start parallelization", () =>
     expect(capsCallback).toHaveBeenCalledTimes(1);
     expect(capsCallback).toHaveBeenCalledWith("m-1", { tmux_available: false, tasks_needs_you: 2 });
   });
+
+  it("M1: aborts streamSessions immediately when listMachines rejects", async () => {
+    const abortCtrl = new AbortController();
+    let streamAborted = false;
+
+    await expect(
+      executeParallelFleetRefresh({
+        listMachines: async () => {
+          throw new Error("hub 500");
+        },
+        streamSessions: (_onChunk, sig) =>
+          new Promise<void>((_resolve, reject) => {
+            sig?.addEventListener("abort", () => {
+              streamAborted = true;
+              reject(new Error("aborted"));
+            });
+          }),
+        signal: abortCtrl.signal,
+        abort: () => abortCtrl.abort(),
+        isStale: () => false,
+        getPrevMachines: () => [],
+        setMachines: vi.fn(),
+        getPrevSessions: () => ({}),
+        setSessions: vi.fn(),
+        applySessionList: (_mid, list) => list,
+        initialDirty: false,
+      })
+    ).rejects.toThrow("hub 500");
+
+    expect(streamAborted).toBe(true);
+    expect(abortCtrl.signal.aborted).toBe(true);
+  });
 });

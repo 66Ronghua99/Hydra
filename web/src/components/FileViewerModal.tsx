@@ -64,6 +64,15 @@ export function FileViewerModal({
   const [previewMode, setPreviewMode] = useState(highlightStart === undefined);
   const lineRef = useRef<HTMLDivElement | null>(null);
   const fileReqSeqRef = useRef(0);
+  const unmountedRef = useRef(false);
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      fileReqSeqRef.current += 1;
+    };
+  }, []);
 
   const loadDir = useCallback(
     async (relDir: string) => {
@@ -93,6 +102,7 @@ export function FileViewerModal({
     async (relPath: string, nextHighlight?: HighlightRange, force = false) => {
       const reqId = ++fileReqSeqRef.current;
       const reqKey = buildFileTargetKey(machineId, projectPath, relPath);
+      const cacheEpoch = runtimeMemoryCache.captureEpoch(machineId);
       const range = nextHighlight ?? {};
       setSelectedPath(relPath);
       setActiveHighlight(range);
@@ -113,7 +123,13 @@ export function FileViewerModal({
           project_path: projectPath,
           path: relPath,
         });
-        if (reqId !== fileReqSeqRef.current) return;
+        if (
+          unmountedRef.current ||
+          reqId !== fileReqSeqRef.current ||
+          !runtimeMemoryCache.isEpochCurrent(machineId, cacheEpoch)
+        ) {
+          return;
+        }
         if (resp.error) {
           if (isEvictingFileErrorCode(resp.error.code)) {
             runtimeMemoryCache.evictFile(reqKey);
@@ -128,14 +144,20 @@ export function FileViewerModal({
           setLoadedFile({ key: reqKey, data: resp.payload });
         }
       } catch (err) {
-        if (reqId !== fileReqSeqRef.current) return;
+        if (
+          unmountedRef.current ||
+          reqId !== fileReqSeqRef.current ||
+          !runtimeMemoryCache.isEpochCurrent(machineId, cacheEpoch)
+        ) {
+          return;
+        }
         setLoadedFile(null);
         setLoadedErr({
           key: reqKey,
           message: err instanceof Error ? err.message : t("files.readFileFailed"),
         });
       } finally {
-        if (reqId === fileReqSeqRef.current) {
+        if (!unmountedRef.current && reqId === fileReqSeqRef.current) {
           setLoadingFile(false);
         }
       }
