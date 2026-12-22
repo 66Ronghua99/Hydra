@@ -181,6 +181,110 @@ func (s *Store) ListMessages(roomID string, beforeMsgID, afterMsgID int64, limit
 	return msgs, hasMore, nil
 }
 
+// ListHistoryForCoworker returns read-only paginated Workroom timeline messages
+// for a coworker, excluding context_refresh markers, ordered ascending by id.
+func (s *Store) ListHistoryForCoworker(roomID string, beforeMsgID int64, senderID string, limit int) ([]protocol.WorkroomMessage, bool, error) {
+	if err := ValidateRoomID(roomID); err != nil {
+		return nil, false, err
+	}
+	if beforeMsgID < 0 {
+		return nil, false, fmt.Errorf("%w: before_msg_id must be >= 0", ErrInvalidInput)
+	}
+	if limit < 0 {
+		return nil, false, fmt.Errorf("%w: limit must be >= 0", ErrInvalidInput)
+	}
+	if limit == 0 {
+		limit = DefaultHistoryLimit
+	}
+	if limit > MaxHistoryLimit {
+		limit = MaxHistoryLimit
+	}
+	normSender, err := normalizeHistorySender(senderID)
+	if err != nil {
+		return nil, false, err
+	}
+
+	var (
+		clauses = []string{"room_id = ?", "kind != ?"}
+		args    = []any{roomID, MessageKindContextRefresh}
+	)
+	if beforeMsgID > 0 {
+		clauses = append(clauses, "id < ?")
+		args = append(args, beforeMsgID)
+	}
+	if normSender != "" {
+		clauses = append(clauses, "sender_id = ?")
+		args = append(args, normSender)
+	}
+	fetchLimit := limit + 1
+	args = append(args, fetchLimit)
+
+	query := `SELECT id, room_id, sender_type, sender_id, recipients_json, kind, ref_msg_id, body_md, attachments_json, created_at
+		 FROM workroom_messages
+		 WHERE ` + strings.Join(clauses, " AND ") + `
+		 ORDER BY id DESC
+		 LIMIT ?`
+
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, false, fmt.Errorf("list coworker history: %w", err)
+	}
+	defer rows.Close()
+
+	msgs := make([]protocol.WorkroomMessage, 0, limit)
+	for rows.Next() {
+		m, err := scanWorkroomMessage(rows)
+		if err != nil {
+			return nil, false, fmt.Errorf("scan coworker history message: %w", err)
+		}
+		for i := range m.Attachments {
+			m.Attachments[i].DataBase64 = ""
+		}
+		msgs = append(msgs, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, fmt.Errorf("iterate coworker history: %w", err)
+	}
+
+	hasMore := false
+	if len(msgs) > limit {
+		hasMore = true
+		msgs = msgs[:limit]
+	}
+	for i, j := 0, len(msgs)-1; i < j; i, j = i+1, j-1 {
+		msgs[i], msgs[j] = msgs[j], msgs[i]
+	}
+	return msgs, hasMore, nil
+}
+
+// GetMessageForRoom fetches a single non-context_refresh message strictly scoped to roomID.
+// Missing messages, cross-room IDs, and context_refresh markers uniformly return ErrNotFound.
+func (s *Store) GetMessageForRoom(roomID string, msgID int64) (protocol.WorkroomMessage, error) {
+	if err := ValidateRoomID(roomID); err != nil {
+		return protocol.WorkroomMessage{}, err
+	}
+	if msgID <= 0 {
+		return protocol.WorkroomMessage{}, fmt.Errorf("%w: message #%d", ErrNotFound, msgID)
+	}
+	row := s.db.QueryRow(
+		`SELECT id, room_id, sender_type, sender_id, recipients_json, kind, ref_msg_id, body_md, attachments_json, created_at
+		 FROM workroom_messages
+		 WHERE id = ? AND room_id = ? AND kind != ?`,
+		msgID, roomID, MessageKindContextRefresh,
+	)
+	m, err := scanWorkroomMessage(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return protocol.WorkroomMessage{}, fmt.Errorf("%w: message #%d", ErrNotFound, msgID)
+	}
+	if err != nil {
+		return protocol.WorkroomMessage{}, fmt.Errorf("get workroom message: %w", err)
+	}
+	for i := range m.Attachments {
+		m.Attachments[i].DataBase64 = ""
+	}
+	return m, nil
+}
+
 // UnreadMessagesForMember returns all messages in roomID with id > member.last_read_msg_id,
 // ordered ascending by id.
 func (s *Store) UnreadMessagesForMember(roomID, coworkerID string, limit int) ([]protocol.WorkroomMessage, error) {

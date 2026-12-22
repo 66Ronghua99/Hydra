@@ -443,7 +443,7 @@ func (m *Manager) CreateWorkroom(ctx context.Context, req protocol.CreateWorkroo
 	}
 	if tok, terr := m.store.GetWorkroomToken(room.ID); terr == nil && strings.TrimSpace(tok) != "" {
 		for _, mem := range room.Members {
-			_, _ = m.writeMemberTokenFile(room.ID, mem.CoworkerID, tok)
+			_, _, _ = m.writeMemberAuthFiles(room.ID, mem.CoworkerID, tok)
 		}
 	}
 
@@ -720,9 +720,9 @@ func (m *Manager) UnarchiveWorkroom(ctx context.Context, req protocol.UnarchiveW
 	}
 
 	for _, mem := range room.Members {
-		if _, err := m.writeMemberTokenFile(room.ID, mem.CoworkerID, roomToken); err != nil {
+		if _, _, err := m.writeMemberAuthFiles(room.ID, mem.CoworkerID, roomToken); err != nil {
 			m.CleanupRoomTokenFile(room.ID)
-			return nil, fmt.Errorf("restore workroom token file: %w", err)
+			return nil, fmt.Errorf("restore workroom auth files: %w", err)
 		}
 	}
 
@@ -846,7 +846,7 @@ func (m *Manager) InviteWorkroomMember(_ context.Context, req protocol.InviteWor
 		return nil, err
 	}
 	if tok, terr := m.store.GetWorkroomToken(room.ID); terr == nil && strings.TrimSpace(tok) != "" {
-		_, _ = m.writeMemberTokenFile(room.ID, added.CoworkerID, tok)
+		_, _, _ = m.writeMemberAuthFiles(room.ID, added.CoworkerID, tok)
 	}
 
 	if req.SetAsLead {

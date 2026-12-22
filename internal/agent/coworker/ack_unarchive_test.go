@@ -312,6 +312,10 @@ func TestUnarchiveWorkroom_StateMachineWorktreeValidationAndRollback(t *testing.
 	if _, err := os.Stat(rbTokPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected token file rolled back via CleanupRoomTokenFile after DB failure, stat err=%v", err)
 	}
+	rbCtxPath := filepath.Join(h.mgr.roomTokenDir(), rollbackRoom.ID+"__lead.ctx")
+	if _, err := os.Stat(rbCtxPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected context file rolled back via CleanupRoomTokenFile after DB failure, stat err=%v", err)
+	}
 
 	// 6. Read-only mode must be rejected with ErrReadOnly.
 	h.mgr.mu.Lock()

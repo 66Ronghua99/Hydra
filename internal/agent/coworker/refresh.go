@@ -596,13 +596,13 @@ func (m *Manager) runGracefulWrapupTurn(roomID, coworkerID string, expectedGen u
 		fallbackRotate(gracefulRefreshFallbackSummary)
 		return
 	}
-	tokenFilePath, err := m.writeMemberTokenFile(room.ID, member.CoworkerID, roomToken)
+	tokenFilePath, ctxFilePath, err := m.writeMemberAuthFiles(room.ID, member.CoworkerID, roomToken)
 	if err != nil {
 		fallbackRotate(gracefulRefreshFallbackSummary)
 		return
 	}
 
-	cliPrefix := m.coworkerCLIPrefixForMember(room.ID, member.CoworkerID, tokenFilePath)
+	cliPrefix := m.coworkerCLIPrefixForMember(room.ID, member.CoworkerID, tokenFilePath, ctxFilePath)
 	roomMem, _ := m.ReadRoomMemory(room.ID)
 	prompt := FormatGracefulWrapupPrompt(room, member, cliPrefix, note, len(detail.MemoryMD), len(roomMem))
 	key := runtime.SessionKey{AgentType: cli, SessionID: member.SessionID}

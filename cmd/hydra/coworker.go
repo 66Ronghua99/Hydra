@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -20,7 +21,55 @@ const (
 	coworkerHeaderRoomToken  = "X-Hydra-Room-Token"
 	coworkerHeaderRoomID     = "X-Hydra-Room-Id"
 	coworkerHeaderCoworkerID = "X-Hydra-Coworker-Id"
+
+	coworkerContextFileVersion  = 1
+	maxCoworkerContextFileBytes = 16 * 1024
 )
+
+type coworkerContextFile struct {
+	Version  int    `json:"version"`
+	Sock     string `json:"sock"`
+	Room     string `json:"room"`
+	Coworker string `json:"coworker"`
+	Token    string `json:"token"`
+}
+
+func loadCoworkerContextFile(path string) (coworkerContextFile, error) {
+	p := strings.TrimSpace(path)
+	if p == "" {
+		return coworkerContextFile{}, fmt.Errorf("invalid --ctx path: path must not be empty")
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return coworkerContextFile{}, fmt.Errorf("read --ctx %q: %w", p, err)
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return coworkerContextFile{}, fmt.Errorf("stat --ctx %q: %w", p, err)
+	}
+	if info.IsDir() {
+		return coworkerContextFile{}, fmt.Errorf("invalid --ctx %q: path is a directory", p)
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(f, maxCoworkerContextFileBytes+1))
+	if err != nil {
+		return coworkerContextFile{}, fmt.Errorf("read --ctx %q: %w", p, err)
+	}
+	if len(raw) > maxCoworkerContextFileBytes {
+		return coworkerContextFile{}, fmt.Errorf("invalid --ctx %q: exceeds 16 KiB limit", p)
+	}
+
+	var ctxFile coworkerContextFile
+	if err := json.Unmarshal(raw, &ctxFile); err != nil {
+		return coworkerContextFile{}, fmt.Errorf("parse --ctx %q: %w", p, err)
+	}
+	if ctxFile.Version != coworkerContextFileVersion {
+		return coworkerContextFile{}, fmt.Errorf("invalid --ctx %q: unsupported version %d (expected %d)", p, ctxFile.Version, coworkerContextFileVersion)
+	}
+	return ctxFile, nil
+}
 
 type coworkerClient struct {
 	sockPath   string
@@ -33,12 +82,16 @@ type coworkerClient struct {
 	hc         *http.Client
 }
 
+func defaultCoworkerSockFallback() string {
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".hydra", "coworker.sock")
+}
+
 func defaultCoworkerSockPath() string {
 	if env := strings.TrimSpace(os.Getenv("HYDRA_COWORKER_SOCK")); env != "" {
 		return env
 	}
-	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".hydra", "coworker.sock")
+	return defaultCoworkerSockFallback()
 }
 
 func newCoworkerClient(sockPath, roomID, coworkerID, roomToken string, asJSON bool, stdout io.Writer, stdin io.Reader) *coworkerClient {
@@ -70,13 +123,13 @@ func newCoworkerClient(sockPath, roomID, coworkerID, roomToken string, asJSON bo
 
 func (c *coworkerClient) doPost(path string, body any) ([]byte, error) {
 	if strings.TrimSpace(c.roomID) == "" {
-		return nil, fmt.Errorf("workroom id is required (set --room or HYDRA_WORKROOM_ID)")
+		return nil, fmt.Errorf("workroom id is required (set --ctx, --room, HYDRA_COWORKER_CTX, or HYDRA_WORKROOM_ID)")
 	}
 	if strings.TrimSpace(c.coworkerID) == "" {
-		return nil, fmt.Errorf("coworker id is required (set --coworker or HYDRA_COWORKER_ID)")
+		return nil, fmt.Errorf("coworker id is required (set --ctx, --coworker, HYDRA_COWORKER_CTX, or HYDRA_COWORKER_ID)")
 	}
 	if strings.TrimSpace(c.roomToken) == "" {
-		return nil, fmt.Errorf("room token is required (set --token-file, --token, HYDRA_ROOM_TOKEN_FILE, or HYDRA_ROOM_TOKEN)")
+		return nil, fmt.Errorf("room token is required (set --ctx, --token-file, --token, HYDRA_COWORKER_CTX, HYDRA_ROOM_TOKEN_FILE, or HYDRA_ROOM_TOKEN)")
 	}
 
 	var rdr io.Reader
@@ -146,24 +199,12 @@ func runCoworkerCmd(args []string, overrides coworkerGlobalOverrides) error {
 	fs := flag.NewFlagSet("coworker", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 
-	defaultSock := defaultCoworkerSockPath()
-	if overrides.sockSet && strings.TrimSpace(overrides.sock) != "" {
-		defaultSock = strings.TrimSpace(overrides.sock)
-	}
-	defaultTokenFile := strings.TrimSpace(os.Getenv("HYDRA_ROOM_TOKEN_FILE"))
-	if overrides.tokenFileSet && strings.TrimSpace(overrides.tokenFile) != "" {
-		defaultTokenFile = strings.TrimSpace(overrides.tokenFile)
-	}
-	defaultToken := strings.TrimSpace(os.Getenv("HYDRA_ROOM_TOKEN"))
-	if overrides.tokenSet && strings.TrimSpace(overrides.token) != "" {
-		defaultToken = strings.TrimSpace(overrides.token)
-	}
-
-	sock := fs.String("sock", defaultSock, "Path to coworker Unix socket")
-	room := fs.String("room", strings.TrimSpace(os.Getenv("HYDRA_WORKROOM_ID")), "Workroom ID")
-	coworkerID := fs.String("coworker", strings.TrimSpace(os.Getenv("HYDRA_COWORKER_ID")), "Coworker ID")
-	tokenFile := fs.String("token-file", defaultTokenFile, "Path to 0600 room token file")
-	token := fs.String("token", defaultToken, "Workroom auth token")
+	ctxPath := fs.String("ctx", "", "Path to 0600 coworker context JSON file")
+	sock := fs.String("sock", "", "Path to coworker Unix socket")
+	room := fs.String("room", "", "Workroom ID")
+	coworkerID := fs.String("coworker", "", "Coworker ID")
+	tokenFile := fs.String("token-file", "", "Path to 0600 room token file")
+	token := fs.String("token", "", "Workroom auth token")
 	asJSON := fs.Bool("json", overrides.asJSON, "JSON output")
 
 	if err := fs.Parse(args); err != nil {
@@ -174,22 +215,111 @@ func runCoworkerCmd(args []string, overrides coworkerGlobalOverrides) error {
 	}
 	rem := fs.Args()
 	if len(rem) < 1 {
-		return fmt.Errorf("usage: hydra coworker <send|inbox|refresh|memory|room-memory|idle|complete> [flags]")
+		return fmt.Errorf("usage: hydra coworker [--ctx <path>] <send|inbox|history|show|refresh|memory|room-memory|idle|complete> [flags]")
 	}
 
-	resolvedToken := strings.TrimSpace(*token)
-	if tf := strings.TrimSpace(*tokenFile); tf != "" {
+	explicit := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		explicit[f.Name] = true
+	})
+
+	var (
+		ctxData coworkerContextFile
+		hasCtx  bool
+	)
+	if explicit["ctx"] {
+		loaded, err := loadCoworkerContextFile(*ctxPath)
+		if err != nil {
+			return err
+		}
+		ctxData = loaded
+		hasCtx = true
+	} else if envCtx := strings.TrimSpace(os.Getenv("HYDRA_COWORKER_CTX")); envCtx != "" {
+		loaded, err := loadCoworkerContextFile(envCtx)
+		if err != nil {
+			return err
+		}
+		ctxData = loaded
+		hasCtx = true
+	}
+
+	// Field precedence (highest -> lowest):
+	//   1. Explicit CLI flags (coworker-level or top-level global overrides)
+	//   2. --ctx / HYDRA_COWORKER_CTX JSON file
+	//   3. Standalone env vars (HYDRA_COWORKER_SOCK, HYDRA_WORKROOM_ID, HYDRA_COWORKER_ID, HYDRA_ROOM_TOKEN_FILE, HYDRA_ROOM_TOKEN)
+	//   4. Default ~/.hydra/coworker.sock
+	var resolvedSock string
+	switch {
+	case explicit["sock"]:
+		resolvedSock = strings.TrimSpace(*sock)
+	case overrides.sockSet && strings.TrimSpace(overrides.sock) != "":
+		resolvedSock = strings.TrimSpace(overrides.sock)
+	case hasCtx && strings.TrimSpace(ctxData.Sock) != "":
+		resolvedSock = strings.TrimSpace(ctxData.Sock)
+	case strings.TrimSpace(os.Getenv("HYDRA_COWORKER_SOCK")) != "":
+		resolvedSock = strings.TrimSpace(os.Getenv("HYDRA_COWORKER_SOCK"))
+	default:
+		resolvedSock = defaultCoworkerSockFallback()
+	}
+
+	var resolvedRoom string
+	switch {
+	case explicit["room"]:
+		resolvedRoom = strings.TrimSpace(*room)
+	case hasCtx && strings.TrimSpace(ctxData.Room) != "":
+		resolvedRoom = strings.TrimSpace(ctxData.Room)
+	default:
+		resolvedRoom = strings.TrimSpace(os.Getenv("HYDRA_WORKROOM_ID"))
+	}
+
+	var resolvedCoworker string
+	switch {
+	case explicit["coworker"]:
+		resolvedCoworker = strings.TrimSpace(*coworkerID)
+	case hasCtx && strings.TrimSpace(ctxData.Coworker) != "":
+		resolvedCoworker = strings.TrimSpace(ctxData.Coworker)
+	default:
+		resolvedCoworker = strings.TrimSpace(os.Getenv("HYDRA_COWORKER_ID"))
+	}
+
+	var resolvedToken string
+	switch {
+	case explicit["token-file"]:
+		tf := strings.TrimSpace(*tokenFile)
+		if tf == "" {
+			return fmt.Errorf("read --token-file: path must not be empty")
+		}
 		b, err := os.ReadFile(tf)
 		if err != nil {
 			return fmt.Errorf("read --token-file: %w", err)
 		}
 		resolvedToken = strings.TrimSpace(string(b))
+	case explicit["token"]:
+		resolvedToken = strings.TrimSpace(*token)
+	case overrides.tokenFileSet && strings.TrimSpace(overrides.tokenFile) != "":
+		b, err := os.ReadFile(strings.TrimSpace(overrides.tokenFile))
+		if err != nil {
+			return fmt.Errorf("read --token-file: %w", err)
+		}
+		resolvedToken = strings.TrimSpace(string(b))
+	case overrides.tokenSet && strings.TrimSpace(overrides.token) != "":
+		resolvedToken = strings.TrimSpace(overrides.token)
+	case hasCtx && strings.TrimSpace(ctxData.Token) != "":
+		resolvedToken = strings.TrimSpace(ctxData.Token)
+	case strings.TrimSpace(os.Getenv("HYDRA_ROOM_TOKEN_FILE")) != "":
+		b, err := os.ReadFile(strings.TrimSpace(os.Getenv("HYDRA_ROOM_TOKEN_FILE")))
+		if err != nil {
+			return fmt.Errorf("read HYDRA_ROOM_TOKEN_FILE: %w", err)
+		}
+		resolvedToken = strings.TrimSpace(string(b))
+	default:
+		resolvedToken = strings.TrimSpace(os.Getenv("HYDRA_ROOM_TOKEN"))
 	}
 
 	cc := newCoworkerClient(
-		strings.TrimSpace(*sock),
-		strings.TrimSpace(*room),
-		strings.TrimSpace(*coworkerID),
+		resolvedSock,
+		resolvedRoom,
+		resolvedCoworker,
 		resolvedToken,
 		*asJSON,
 		overrides.stdout,
@@ -203,6 +333,10 @@ func runCoworkerCmd(args []string, overrides coworkerGlobalOverrides) error {
 		return cc.cmdSend(subArgs)
 	case "inbox":
 		return cc.cmdInbox(subArgs)
+	case "history":
+		return cc.cmdHistory(subArgs)
+	case "show":
+		return cc.cmdShow(subArgs)
 	case "refresh":
 		return cc.cmdRefresh(subArgs)
 	case "memory":
@@ -214,7 +348,7 @@ func runCoworkerCmd(args []string, overrides coworkerGlobalOverrides) error {
 	case "complete":
 		return cc.cmdComplete(subArgs)
 	default:
-		return fmt.Errorf("unknown coworker subcommand %q (expected send, inbox, refresh, memory, room-memory, idle, or complete)", sub)
+		return fmt.Errorf("unknown coworker subcommand %q (expected send, inbox, history, show, refresh, memory, room-memory, idle, or complete)", sub)
 	}
 }
 
@@ -386,6 +520,236 @@ func (c *coworkerClient) cmdInbox(args []string) error {
 	for _, m := range resp.Messages {
 		fmt.Fprintf(c.stdout, "\n--- #%d [%s] from %s:%s -> [%s] ---\n%s\n",
 			m.ID, m.Kind, m.SenderType, m.SenderID, strings.Join(m.Recipients, ", "), strings.TrimSpace(m.BodyMD))
+	}
+	return nil
+}
+
+func formatCLIBytes(n int) string {
+	if n <= 0 {
+		return "0 B"
+	}
+	if n < 1024 {
+		return fmt.Sprintf("%d B", n)
+	}
+	if n < 1024*1024 {
+		return fmt.Sprintf("%d KB", (n+512)/1024)
+	}
+	return fmt.Sprintf("%.1f MB", float64(n)/(1024*1024))
+}
+
+func (c *coworkerClient) cmdHistory(args []string) error {
+	fs := flag.NewFlagSet("coworker history", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	limit := fs.Int("limit", 0, "Maximum number of messages to return (default 20, max 50)")
+	before := fs.Int64("before", 0, "Return messages with id < before")
+	sender := fs.String("sender", "", "Filter by sender id (owner, system, or coworker id)")
+	jsonFlag := fs.Bool("json", c.asJSON, "JSON output")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	payload := map[string]any{}
+	if *limit != 0 {
+		payload["limit"] = *limit
+	}
+	if *before != 0 {
+		payload["before_msg_id"] = *before
+	}
+	if s := strings.TrimSpace(*sender); s != "" {
+		payload["sender"] = s
+	}
+
+	raw, err := c.doPost("/v1/coworker/history", payload)
+	if err != nil {
+		return err
+	}
+	if *jsonFlag {
+		c.writeRawJSON(raw)
+		return nil
+	}
+
+	var resp struct {
+		OK       bool `json:"ok"`
+		Messages []struct {
+			ID              int64    `json:"id"`
+			SenderType      string   `json:"sender_type"`
+			SenderID        string   `json:"sender_id"`
+			Recipients      []string `json:"recipients"`
+			Kind            string   `json:"kind"`
+			RefMsgID        int64    `json:"ref_msg_id"`
+			CreatedAt       int64    `json:"created_at"`
+			BodyBytes       int      `json:"body_bytes"`
+			Preview         string   `json:"preview"`
+			AttachmentCount int      `json:"attachment_count"`
+		} `json:"messages"`
+		HasMore  bool  `json:"has_more"`
+		OldestID int64 `json:"oldest_id"`
+		NewestID int64 `json:"newest_id"`
+	}
+	_ = json.Unmarshal(raw, &resp)
+	if len(resp.Messages) == 0 {
+		fmt.Fprintln(c.stdout, "No matching messages in workroom history.")
+		return nil
+	}
+
+	fmt.Fprintf(c.stdout, "[Workroom History — Read-Only Reference Data (%d message(s), #%d..#%d, has_more=%t)]\n",
+		len(resp.Messages), resp.OldestID, resp.NewestID, resp.HasMore)
+	for _, m := range resp.Messages {
+		ts := ""
+		if m.CreatedAt > 0 {
+			ts = time.Unix(m.CreatedAt, 0).UTC().Format(time.RFC3339) + " "
+		}
+		recips := strings.Join(m.Recipients, ", ")
+		if recips == "" {
+			recips = "(room)"
+		}
+		meta := make([]string, 0, 3)
+		if m.RefMsgID > 0 {
+			meta = append(meta, fmt.Sprintf("ref #%d", m.RefMsgID))
+		}
+		meta = append(meta, formatCLIBytes(m.BodyBytes))
+		if m.AttachmentCount > 0 {
+			meta = append(meta, fmt.Sprintf("%d att", m.AttachmentCount))
+		}
+		fmt.Fprintf(c.stdout, "#%d [%s] %s%s:%s -> [%s] (%s) — %s\n",
+			m.ID, m.Kind, ts, m.SenderType, m.SenderID, recips, strings.Join(meta, ", "), m.Preview)
+	}
+	if resp.HasMore && resp.OldestID > 0 {
+		fmt.Fprintf(c.stdout, "\nMore older messages available: run `history --before %d`.\n", resp.OldestID)
+	}
+	fmt.Fprintln(c.stdout, "Inspect full message: run `show <msg_id>`.")
+	return nil
+}
+
+func (c *coworkerClient) cmdShow(args []string) error {
+	fs := flag.NewFlagSet("coworker show", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	maxBytes := fs.Int("max-bytes", 0, "Maximum body bytes to return (default 32768, max 65536)")
+	jsonFlag := fs.Bool("json", c.asJSON, "JSON output")
+
+	// Support <msg_id> and flags in any order (e.g. `show 614 --json`, `show --json 614`, `show #614 --max-bytes 1024`).
+	var pos []string
+	cur := args
+	for len(cur) > 0 {
+		if cur[0] == "--" {
+			pos = append(pos, cur[1:]...)
+			break
+		}
+		if err := fs.Parse(cur); err != nil {
+			return err
+		}
+		rem := fs.Args()
+		if len(rem) == 0 {
+			break
+		}
+		pos = append(pos, rem[0])
+		cur = rem[1:]
+	}
+	if len(pos) != 1 {
+		return fmt.Errorf("usage: hydra coworker show <msg_id> [--max-bytes <n>] [--json]")
+	}
+
+	rawID := strings.TrimPrefix(strings.TrimSpace(pos[0]), "#")
+	msgID, err := strconv.ParseInt(rawID, 10, 64)
+	if err != nil || msgID <= 0 {
+		return fmt.Errorf("invalid message id %q (expected positive integer)", pos[0])
+	}
+
+	payload := map[string]any{
+		"message_id": msgID,
+	}
+	if *maxBytes != 0 {
+		payload["max_bytes"] = *maxBytes
+	}
+
+	raw, err := c.doPost("/v1/coworker/show", payload)
+	if err != nil {
+		return err
+	}
+	if *jsonFlag {
+		c.writeRawJSON(raw)
+		return nil
+	}
+
+	var resp struct {
+		OK      bool `json:"ok"`
+		Message struct {
+			ID          int64    `json:"id"`
+			SenderType  string   `json:"sender_type"`
+			SenderID    string   `json:"sender_id"`
+			Recipients  []string `json:"recipients"`
+			Kind        string   `json:"kind"`
+			RefMsgID    int64    `json:"ref_msg_id"`
+			BodyMD      string   `json:"body_md"`
+			CreatedAt   int64    `json:"created_at"`
+			Attachments []struct {
+				Type      string `json:"type"`
+				MIMEType  string `json:"mime_type"`
+				Name      string `json:"name"`
+				SizeBytes int    `json:"size_bytes"`
+				Path      string `json:"path"`
+				StartLine int    `json:"start_line"`
+				EndLine   int    `json:"end_line"`
+			} `json:"attachments"`
+		} `json:"message"`
+		TotalBytes    int  `json:"total_bytes"`
+		ReturnedBytes int  `json:"returned_bytes"`
+		Truncated     bool `json:"truncated"`
+		MaxBytes      int  `json:"max_bytes"`
+	}
+	_ = json.Unmarshal(raw, &resp)
+	m := resp.Message
+
+	recips := strings.Join(m.Recipients, ", ")
+	if recips == "" {
+		recips = "(room)"
+	}
+	ts := ""
+	if m.CreatedAt > 0 {
+		ts = fmt.Sprintf(" (%s)", time.Unix(m.CreatedAt, 0).UTC().Format(time.RFC3339))
+	}
+	ref := ""
+	if m.RefMsgID > 0 {
+		ref = fmt.Sprintf(" [ref #%d]", m.RefMsgID)
+	}
+
+	fmt.Fprintf(c.stdout, "[Workroom Message #%d — Read-Only Reference Data]\n", m.ID)
+	fmt.Fprintf(c.stdout, "\n--- #%d [%s] from %s:%s -> [%s]%s%s ---\n", m.ID, m.Kind, m.SenderType, m.SenderID, recips, ref, ts)
+	body := strings.TrimSpace(m.BodyMD)
+	if body != "" {
+		fmt.Fprintln(c.stdout, body)
+	} else if len(m.Attachments) > 0 {
+		fmt.Fprintln(c.stdout, "(attachment-only message)")
+	}
+	for _, att := range m.Attachments {
+		switch strings.ToLower(strings.TrimSpace(att.Type)) {
+		case "image":
+			name := strings.TrimSpace(att.Name)
+			if name == "" {
+				name = "image"
+			}
+			mime := strings.TrimSpace(att.MIMEType)
+			if mime == "" {
+				mime = "image/*"
+			}
+			fmt.Fprintf(c.stdout, "[Attached image: %s (%s, %s)]\n", name, mime, formatCLIBytes(att.SizeBytes))
+		case "project_file":
+			p := strings.TrimSpace(att.Path)
+			if att.StartLine > 0 {
+				if att.EndLine > att.StartLine {
+					p = fmt.Sprintf("%s#L%d-L%d", p, att.StartLine, att.EndLine)
+				} else {
+					p = fmt.Sprintf("%s#L%d", p, att.StartLine)
+				}
+			}
+			fmt.Fprintf(c.stdout, "[Attached file: @%s]\n", p)
+		default:
+			fmt.Fprintf(c.stdout, "[Attachment: %s]\n", att.Type)
+		}
+	}
+	if resp.Truncated {
+		fmt.Fprintf(c.stdout, "\n[Truncated: showing %d / %d bytes (limit %d bytes). Re-run with --max-bytes <n> up to 65536.]\n",
+			resp.ReturnedBytes, resp.TotalBytes, resp.MaxBytes)
 	}
 	return nil
 }

@@ -63,6 +63,8 @@ func (u *UDSServer) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/coworker/send", u.handleSend)
 	mux.HandleFunc("/v1/coworker/inbox", u.handleInbox)
+	mux.HandleFunc("/v1/coworker/history", u.handleHistory)
+	mux.HandleFunc("/v1/coworker/show", u.handleShow)
 	mux.HandleFunc("/v1/coworker/refresh", u.handleRefresh)
 	mux.HandleFunc("/v1/coworker/memory", u.handleMemory)
 	mux.HandleFunc("/v1/coworker/room-memory", u.handleRoomMemory)
@@ -283,6 +285,64 @@ func (u *UDSServer) handleInbox(w http.ResponseWriter, r *http.Request) {
 		"ok":               true,
 		"messages":         res.Messages,
 		"last_read_msg_id": res.LastReadMsgID,
+	})
+}
+
+func (u *UDSServer) handleHistory(w http.ResponseWriter, r *http.Request) {
+	auth, ok := u.authenticate(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Limit       int    `json:"limit,omitempty"`
+		BeforeMsgID int64  `json:"before_msg_id,omitempty"`
+		Sender      string `json:"sender,omitempty"`
+	}
+	if err := decodeCoworkerUDSJSON(r, &req); err != nil {
+		writeCoworkerUDSError(w, fmt.Errorf("%w: %v", ErrInvalidInput, err))
+		return
+	}
+
+	res, err := u.mgr.HistoryForCoworker(auth.roomID, auth.coworkerID, req.BeforeMsgID, req.Sender, req.Limit)
+	if err != nil {
+		writeCoworkerUDSError(w, err)
+		return
+	}
+	writeCoworkerUDSJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"messages":  res.Messages,
+		"has_more":  res.HasMore,
+		"oldest_id": res.OldestID,
+		"newest_id": res.NewestID,
+	})
+}
+
+func (u *UDSServer) handleShow(w http.ResponseWriter, r *http.Request) {
+	auth, ok := u.authenticate(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		MessageID int64 `json:"message_id"`
+		MaxBytes  int   `json:"max_bytes,omitempty"`
+	}
+	if err := decodeCoworkerUDSJSON(r, &req); err != nil {
+		writeCoworkerUDSError(w, fmt.Errorf("%w: %v", ErrInvalidInput, err))
+		return
+	}
+
+	res, err := u.mgr.ShowMessageForCoworker(auth.roomID, auth.coworkerID, req.MessageID, req.MaxBytes)
+	if err != nil {
+		writeCoworkerUDSError(w, err)
+		return
+	}
+	writeCoworkerUDSJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"message":        res.Message,
+		"total_bytes":    res.TotalBytes,
+		"returned_bytes": res.ReturnedBytes,
+		"truncated":      res.Truncated,
+		"max_bytes":      res.MaxBytes,
 	})
 }
 

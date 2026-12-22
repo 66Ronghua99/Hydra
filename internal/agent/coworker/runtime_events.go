@@ -360,14 +360,16 @@ func (m *Manager) sendSameSessionFollowup(room protocol.WorkroomSummary, member 
 
 func (m *Manager) buildMemberCLIPrefix(roomID, coworkerID string) string {
 	tokenFilePath := ""
+	ctxFilePath := ""
 	if m.store != nil {
 		if tok, err := m.store.GetWorkroomToken(roomID); err == nil && tok != "" {
-			if tf, werr := m.writeMemberTokenFile(roomID, coworkerID, tok); werr == nil {
+			if tf, cf, werr := m.writeMemberAuthFiles(roomID, coworkerID, tok); werr == nil {
 				tokenFilePath = tf
+				ctxFilePath = cf
 			}
 		}
 	}
-	return m.coworkerCLIPrefixForMember(roomID, coworkerID, tokenFilePath)
+	return m.coworkerCLIPrefixForMember(roomID, coworkerID, tokenFilePath, ctxFilePath)
 }
 
 func (m *Manager) stopTurnStallWatchLocked(st *memberTurnState) {

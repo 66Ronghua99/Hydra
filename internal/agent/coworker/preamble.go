@@ -18,6 +18,10 @@ var (
 const (
 	// MaxInlineMemoryBytes caps inline MEMORY.md injection in the bootstrap preamble at 8 KiB.
 	MaxInlineMemoryBytes = 8 * 1024
+	// MaxInlineHandoffSummaryBytes caps inline [Context Refresh Handoff] injection at 4 KiB.
+	MaxInlineHandoffSummaryBytes = 4 * 1024
+	// MaxRefreshSummaryBytes caps incoming `hydra coworker refresh` summary payloads at 16 KiB.
+	MaxRefreshSummaryBytes = 16 * 1024
 )
 
 // BootstrapPreambleInput supplies all context needed to construct a one-time
@@ -31,10 +35,11 @@ type BootstrapPreambleInput struct {
 	PendingCandidates []protocol.MemoryCandidate
 	ScratchDir        string
 	HandoffSummary    string
-	CoworkerSockPath string
-	TokenFilePath    string
-	HydraBin         string
-	EffectiveCLI     string
+	CoworkerSockPath  string
+	TokenFilePath     string
+	ContextFilePath   string
+	HydraBin          string
+	EffectiveCLI      string
 }
 
 // BuildBootstrapPreamble builds the one-time Room Bootstrap Preamble sent when
@@ -146,8 +151,8 @@ func BuildBootstrapPreamble(in BootstrapPreambleInput) string {
 		b.WriteString("</evolved_memory>\n")
 	}
 	if len(mem) > SoftMemoryCompactThresholdBytes {
-		fmt.Fprintf(&b, "\n> **Memory Compact Reminder**: Your `MEMORY.md` is currently %d / %d bytes (>75%% of inline budget). On your next context refresh, run `%s memory show`, prune project-specific/technical trivia (keep only Owner collaboration preferences and rare universal security/architecture principles), and compact via `%s memory replace --expected-hash <sha256> --body-file - <<'EOF' ... EOF` (preserving any Owner Pinned Rules verbatim).\n",
-			len(mem), MaxInlineMemoryBytes, cliPrefix, cliPrefix)
+		fmt.Fprintf(&b, "\n> **Memory Compact Reminder**: Your `MEMORY.md` is currently %d / %d bytes (>75%% of inline budget). On your next context refresh, run `hydra coworker memory show`, prune project-specific/technical trivia (keep only Owner collaboration preferences and rare universal security/architecture principles), and compact via `hydra coworker memory replace --expected-hash <sha256> --body-file - <<'EOF' ... EOF` (preserving any Owner Pinned Rules verbatim).\n",
+			len(mem), MaxInlineMemoryBytes)
 	}
 
 	roomMem := strings.TrimSpace(in.RoomMemoryMD)
@@ -162,9 +167,9 @@ func BuildBootstrapPreamble(in BootstrapPreambleInput) string {
 			b.WriteString("\n")
 		}
 		b.WriteString("</room_memory>\n")
-		if len(in.RoomMemoryMD) > SoftRoomMemoryCompactThresholdBytes {
-			fmt.Fprintf(&b, "\n> **Room Memory Compact Reminder**: Shared `ROOM_MEMORY.md` is currently %d / %d bytes (>75%% of inline budget). Room Lead (or solo member): run `%s room-memory show`, prune PR diaries, resolved tasks, and implementation trivia (keep only active room goal, Owner-approved decisions, scope boundaries, and baseline), and compact via `%s room-memory replace --expected-hash <sha256> --body-file - <<'EOF' ... EOF`.\n",
-				len(in.RoomMemoryMD), MaxInlineRoomMemoryBytes, cliPrefix, cliPrefix)
+		if (isLead || isSolo) && len(in.RoomMemoryMD) > SoftRoomMemoryCompactThresholdBytes {
+			fmt.Fprintf(&b, "\n> **Room Memory Compact Reminder**: Shared `ROOM_MEMORY.md` is currently %d / %d bytes (>75%% of inline budget). Room Lead (or solo member): run `hydra coworker room-memory show`, prune PR diaries, resolved tasks, and implementation trivia (keep only active room goal, Owner-approved decisions, scope boundaries, and baseline), and compact via `hydra coworker room-memory replace --expected-hash <sha256> --body-file - <<'EOF' ... EOF`.\n",
+				len(in.RoomMemoryMD), MaxInlineRoomMemoryBytes)
 		}
 	}
 
@@ -213,24 +218,34 @@ func BuildBootstrapPreamble(in BootstrapPreambleInput) string {
 	}
 
 	if handoff := strings.TrimSpace(in.HandoffSummary); handoff != "" {
+		boundedHandoff, _, _ := formatBoundedHandoffSummary(handoff, MaxInlineHandoffSummaryBytes)
 		b.WriteString("\n## [Context Refresh Handoff]\n\n")
-		b.WriteString(handoff)
-		b.WriteString("\n")
+		b.WriteString(boundedHandoff)
+		if !strings.HasSuffix(boundedHandoff, "\n") {
+			b.WriteString("\n")
+		}
 	}
 
 	b.WriteString("\n## Hydra Coworker Communication Protocol (Mandatory)\n\n")
-	b.WriteString("You are participating in a persistent multi-agent Workroom. Normal assistant prose is **not** automatically delivered to teammates or the Owner unless you send a message via the `hydra coworker` CLI.\n\n")
-	b.WriteString("**IMPORTANT (Shell Safety)**: Always send messages via `--body-file -` with a single-quoted heredoc (`<<'EOF'`) so Markdown backticks (`` `...` ``), `$vars`, quotes, and newlines are never interpreted or executed by the shell. **NEVER** pass Markdown containing backticks or `$` inside double-quoted `--body \"...\"`.\n\n")
-	b.WriteString("- Send a message (preferred shell-safe heredoc):\n")
-	fmt.Fprintf(&b, "  ```sh\n  %s send --to @<coworker_id>[,@<id2>|@lead|@all|@owner] [--kind message|handoff|escalation] --body-file - <<'EOF'\n  <your Markdown message>\n  EOF\n  ```\n", cliPrefix)
-	fmt.Fprintf(&b, "- Check unread inbox mid-turn: `%s inbox` (or `%s inbox --peek`)\n", cliPrefix, cliPrefix)
-	fmt.Fprintf(&b, "- Explicitly end your turn with no message: `%s idle`\n", cliPrefix)
-	fmt.Fprintf(&b, "- Rotate context cleanly when long (single-rotation working-state handoff only): `%s refresh --summary-file - <<'EOF' ... EOF` (or `--summary \"...\" [--continue \"...\"]`)\n", cliPrefix)
-	fmt.Fprintf(&b, "- Personal long-term memory (`MEMORY.md` — ONLY Owner collaboration preferences/red lines or rare cross-project universal security/architecture principles; NEVER project/tech trivia; default: skip if no new Owner signal): `%s memory show` / `%s memory append --body-file - <<'EOF' ... EOF` / `%s memory replace --expected-hash <sha256> --body-file - <<'EOF' ... EOF`\n", cliPrefix, cliPrefix, cliPrefix)
-	fmt.Fprintf(&b, "- Shared Workroom memory (`ROOM_MEMORY.md` — concise current room goal, Owner-approved decisions, scope boundaries & baseline; NO PR diaries or code trivia; skip if unchanged): `%s room-memory show` / `%s room-memory append --body-file - <<'EOF' ... EOF` / `%s room-memory replace --expected-hash <sha256> --body-file - <<'EOF' ... EOF`\n", cliPrefix, cliPrefix, cliPrefix)
+	b.WriteString("Normal assistant prose is **not** delivered to teammates or `@owner`. Use the Workroom CLI below:\n")
+	fmt.Fprintf(&b, "- Base command (`<cw>`): `%s`\n", cliPrefix)
+	b.WriteString("- **Shell Safety**: Always use `--body-file - <<'EOF'` (single-quoted heredoc) so backticks (`` `...` ``), `$vars`, quotes, and newlines are never shell-expanded. **NEVER** put backticks or `$` in double-quoted `--body \"...\"`.\n\n")
+	b.WriteString("### Commands\n")
+	b.WriteString("- Send (shell-safe heredoc):\n")
+	fmt.Fprintf(&b, "  ```sh\n  %s send --to @<id>[,@<id2>|@lead|@all|@owner] [--kind message|handoff|escalation] [--ref <id>] --body-file - <<'EOF'\n  <your Markdown message>\n  EOF\n  ```\n", cliPrefix)
+	b.WriteString("- `<cw> inbox [--peek]` — unread messages (`--peek` keeps watermark).\n")
+	b.WriteString("- `<cw> history [--limit N] [--before <id>] [--sender <id>] [--json]` — read-only index (default 20, max 50).\n")
+	b.WriteString("- `<cw> show <msg_id> [--max-bytes N] [--json]` — read-only full message (default 32 KiB, max 64 KiB).\n")
+	b.WriteString("- `<cw> idle` — end turn with no message.\n")
+	b.WriteString("- Other: `<cw> refresh --summary-file - <<'EOF' ... EOF` (single-rotation handoff only; target <= 2 KiB); `<cw> memory show|append|replace --expected-hash <sha256>` (Owner prefs/red lines or rare universal principles only; skip if none); `<cw> room-memory show|append|replace --expected-hash <sha256>` (room goal/decisions/baseline; no PR diaries; skip if unchanged)")
 	if isLead || isSolo {
-		fmt.Fprintf(&b, "- Mark the Workroom goal complete (Lead / solo only): `%s complete --summary-file - <<'EOF' ... EOF` (or `--summary \"...\"`)\n", cliPrefix)
+		b.WriteString("; `<cw> complete --summary-file - <<'EOF' ... EOF` (Lead/solo only)")
 	}
+	b.WriteString(".\n\n")
+	b.WriteString("### Targeted Delivery Rules\n")
+	b.WriteString("1. Use multiple `--to` **only** when the exact same brief message applies identically to all recipients.\n")
+	b.WriteString("2. Send different instructions/updates to different teammates as separate targeted `send` calls (chain multiple `<<'EOF'` sends in one shell call).\n")
+	b.WriteString("3. Post long specs/reviews **once** to the primary recipient to get `#<id>`, then send brief directives referencing `#<id>` so others read on demand via `<cw> show <id>`.\n")
 	b.WriteString("\n### Non-Negotiable Escalation & Safety Rules\n")
 	b.WriteString("1. **NEVER** invoke CLI built-in interactive question tools (`ask_question`, `ask_user_question`, `requestUserInput`, etc.) — they block silently inside background sessions and cannot be seen in the Workroom.\n")
 	b.WriteString("2. Whenever Owner approval, clarification, or a decision is required, escalate explicitly via:\n")
@@ -243,7 +258,18 @@ func BuildBootstrapPreamble(in BootstrapPreambleInput) string {
 }
 
 func coworkerCLIPrefix(in BootstrapPreambleInput) string {
+	if strings.TrimSpace(in.ContextFilePath) != "" {
+		return formatCoworkerContextCLIPrefix(in.HydraBin, in.ContextFilePath)
+	}
 	return formatCoworkerCLIPrefix(in.HydraBin, in.CoworkerSockPath, in.Room.ID, in.Member.CoworkerID, in.TokenFilePath)
+}
+
+func formatCoworkerContextCLIPrefix(hydraBin, contextFilePath string) string {
+	bin := strings.TrimSpace(hydraBin)
+	if bin == "" {
+		bin = "hydra"
+	}
+	return bin + " coworker --ctx " + shellQuoteArg(strings.TrimSpace(contextFilePath))
 }
 
 func formatCoworkerCLIPrefix(hydraBin, sockPath, roomID, coworkerID, tokenFilePath string) string {
@@ -452,9 +478,28 @@ func FormatGracefulWrapupPrompt(room protocol.WorkroomSummary, member protocol.W
 		b.WriteString("   - **STRICTLY FORBIDDEN**: project-specific facts, technique-specific implementation pitfalls, component/UI bug details, file paths, or PR recaps (models do not need project trivia in long-term memory).\n")
 		b.WriteString("   - **If the Owner did not give clear preference feedback, pushback, or corrections in this round, SKIP `memory append` completely** — never write filler just to check off this step (and never store secrets or tokens).\n")
 	}
-	fmt.Fprintf(&b, "3. **Submit Single-Rotation Handoff Summary (mandatory)**: Capture ONLY the working state needed for your next clean context window to resume seamlessly (active technical details, files, and branches belong here, NOT in Memory). Run:\n```sh\n%s refresh --summary-file - <<'EOF'\n- Current status:\n- Key decisions:\n- Open items / next steps:\n- Relevant files / branches:\nEOF\n```\n", prefix)
+	fmt.Fprintf(&b, "3. **Submit Single-Rotation Handoff Summary (mandatory)**: Capture ONLY the working state needed for your next clean context window to resume seamlessly (active technical details, files, and branches belong here, NOT in Memory; target <= 2 KiB, inline cap 4 KiB; reference `#msg_id` instead of pasting long specs). Run:\n```sh\n%s refresh --summary-file - <<'EOF'\n- Current status:\n- Key decisions:\n- Open items / next steps:\n- Relevant files / branches:\nEOF\n```\n", prefix)
 	b.WriteString("4. **Wrap-up Constraints**: Do NOT send routine business messages (`send`) to teammates or perform code edits during this wrap-up turn. Finish cleanly right after calling `refresh`.\n")
 	return b.String()
+}
+
+// formatBoundedHandoffSummary caps inline handoff summary injection at maxBytes
+// while preserving ~25% head (current status/context) and ~75% tail (open items/next steps)
+// on valid UTF-8 boundaries with a middle omission note pointing to history/show.
+func formatBoundedHandoffSummary(content string, maxBytes int) (string, bool, int) {
+	if maxBytes <= 0 || len(content) <= maxBytes {
+		return content, false, 0
+	}
+	headBudget := maxBytes / 4
+	tailBudget := maxBytes - headBudget
+	head := headUTF8Lines(content, headBudget)
+	tail := tailUTF8Lines(content, tailBudget)
+	omitted := len(content) - len(head) - len(tail)
+	if omitted <= 0 {
+		return content, false, 0
+	}
+	notice := fmt.Sprintf("\n\n[... omitted %d bytes in middle (inline handoff cap %d bytes); use `history` / `show <msg_id>` to inspect earlier workroom messages ...]\n\n", omitted, maxBytes)
+	return strings.TrimRight(head, "\n") + notice + strings.TrimLeft(tail, "\n"), true, omitted
 }
 
 // formatBoundedMemory caps evolved MEMORY.md content to maxBytes while ALWAYS preserving
