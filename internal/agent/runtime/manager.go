@@ -2425,8 +2425,8 @@ func (m *Manager) ensureOpenSession(ctx context.Context, agentType, sessionID, p
 		}()
 
 		merged := mergePatches(m.persistedPatch(agentType, sessionID), patch)
-		if merged.PermissionMode != nil && *merged.PermissionMode == "full-access" && !policy.AllowFullAccess {
-			def := "default"
+		if merged.PermissionMode != nil && strings.EqualFold(strings.TrimSpace(*merged.PermissionMode), protocol.PermissionModeFullAccess) && !policy.AllowFullAccess {
+			def := protocol.PermissionModeDefault
 			merged.PermissionMode = &def
 		}
 		// Re-validate persisted model and agent_mode against current local policy (in case admin tightened rules).

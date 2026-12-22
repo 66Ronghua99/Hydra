@@ -13,31 +13,23 @@ const PERMISSION_OVERLAPPING_AGENT_MODES = new Set<string>([
   "default",
   "auto",
   "yolo",
-  "full-access",
-  "full_access",
   "fullaccess",
+  "fullauto",
   "bypass",
   "bypasspermissions",
-  "bypass_permissions",
-  "bypass-permissions",
-  "danger-full-access",
-  "danger_full_access",
+  "dangerfullaccess",
+  "dangerouslyskippermissions",
   "dontask",
-  "dont_ask",
-  "dont-ask",
-  "accept-edits",
+  "neverask",
   "acceptedits",
-  "accept_edits",
-  "auto-edit",
   "autoedit",
-  "auto_edit",
-  "workspace-write",
-  "workspace_write",
-  "read-only",
+  "workspacewrite",
   "readonly",
-  "read_only",
   "ask",
   "safe",
+  "unrestricted",
+  "suggest",
+  "normal",
 ]);
 
 export function normalizePermissionMode(raw?: string | null): PermissionMode {
@@ -49,7 +41,7 @@ export function normalizePermissionMode(raw?: string | null): PermissionMode {
 }
 
 export function isPermissionOverlappingAgentMode(modeId: string): boolean {
-  const normalized = modeId.trim().toLowerCase();
+  const normalized = modeId.trim().toLowerCase().replace(/[\s_-]+/g, "");
   if (!normalized) return true;
   return PERMISSION_OVERLAPPING_AGENT_MODES.has(normalized);
 }

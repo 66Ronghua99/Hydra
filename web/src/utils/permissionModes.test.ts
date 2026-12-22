@@ -39,6 +39,16 @@ describe("permissionModes helpers", () => {
     ];
     expect(isPermissionOverlappingAgentMode("auto")).toBe(true);
     expect(isPermissionOverlappingAgentMode("default")).toBe(true);
+    expect(isPermissionOverlappingAgentMode("full-auto")).toBe(true);
+    expect(isPermissionOverlappingAgentMode("full_auto")).toBe(true);
+    expect(isPermissionOverlappingAgentMode("Full Auto")).toBe(true);
+    expect(isPermissionOverlappingAgentMode("never-ask")).toBe(true);
+    expect(isPermissionOverlappingAgentMode("never_ask")).toBe(true);
+    expect(isPermissionOverlappingAgentMode("dangerously-skip-permissions")).toBe(true);
+    expect(isPermissionOverlappingAgentMode("dangerously_skip_permissions")).toBe(true);
+    expect(isPermissionOverlappingAgentMode("unrestricted")).toBe(true);
+    expect(isPermissionOverlappingAgentMode("suggest")).toBe(true);
+    expect(isPermissionOverlappingAgentMode("normal")).toBe(true);
     expect(isPermissionOverlappingAgentMode("plan")).toBe(false);
 
     const filtered = filterNonPermissionAgentModes(rawModes);

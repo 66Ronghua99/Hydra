@@ -1810,18 +1810,42 @@ func (d *ACPDriver) OpenSession(ctx context.Context, req OpenSessionRequest) (*A
 
 	openPatch := req.Patch
 	hasExplicitAgentMode := openPatch.AgentMode != nil && strings.TrimSpace(*openPatch.AgentMode) != ""
-	if !hasExplicitAgentMode &&
+	mustDowngradePrivileged := !hasExplicitAgentMode &&
 		clidesc.IsPrivilegedAgentMode(d.opts.AgentType, cfg.CurrentAgentMode) &&
-		(permMode != protocol.PermissionModeFullAccess || !req.Policy.AllowFullAccess) {
+		(permMode != protocol.PermissionModeFullAccess || !req.Policy.AllowFullAccess)
+	if mustDowngradePrivileged {
 		// Downgrade any residual privileged CLI mode (e.g. "auto" on resumed session)
 		// back to the safe native mode for permMode.
 		pm := permMode
 		openPatch.PermissionMode = &pm
+	} else if !hasExplicitAgentMode &&
+		!strings.EqualFold(strings.TrimSpace(cfg.CurrentAgentMode), "plan") &&
+		(permMode == protocol.PermissionModeReadOnly || (permMode == protocol.PermissionModeFullAccess && req.Policy.AllowFullAccess)) {
+		if wantMode := nativeAgentModeForPermission(permMode, req.Policy.AllowFullAccess, cfg.AvailableAgentModes); wantMode != "" && !strings.EqualFold(strings.TrimSpace(cfg.CurrentAgentMode), wantMode) {
+			pm := permMode
+			openPatch.PermissionMode = &pm
+		}
 	}
 	if !openPatch.IsEmpty() {
-		updated, err := d.UpdateConfig(ctx, sid, openPatch, req.Policy)
-		if err == nil && updated != nil {
+		updated, updateErr := d.UpdateConfig(ctx, sid, openPatch, req.Policy)
+		if updateErr == nil && updated != nil {
 			cfg = *updated
+		}
+		if mustDowngradePrivileged && (updateErr != nil || clidesc.IsPrivilegedAgentMode(d.opts.AgentType, cfg.CurrentAgentMode)) {
+			d.mu.Lock()
+			if cur, exists := d.sessions[sid]; exists && cur == meta {
+				delete(d.sessions, sid)
+			}
+			d.mu.Unlock()
+			if conn.IsBrokerBacked() {
+				if bc := conn.BrokerClient(); bc != nil {
+					_ = bc.DeleteSession(conn.BrokerProcID(), sid)
+				}
+			}
+			if updateErr != nil {
+				return nil, fmt.Errorf("%s failed to downgrade privileged agent mode %q for permission %q: %w", d.opts.AgentType, cfg.CurrentAgentMode, permMode, updateErr)
+			}
+			return nil, fmt.Errorf("%s refused to open session with residual privileged agent mode %q under permission %q", d.opts.AgentType, cfg.CurrentAgentMode, permMode)
 		}
 	}
 
@@ -2049,6 +2073,7 @@ func (d *ACPDriver) UpdateConfig(ctx context.Context, sessionID string, patch Co
 	}
 	inPlan := strings.EqualFold(strings.TrimSpace(currentAgentMode), "plan")
 	explicitClearAgentMode := patch.AgentMode != nil && strings.TrimSpace(*patch.AgentMode) == ""
+	disallowPrivileged := !policy.AllowFullAccess || effectivePermMode == protocol.PermissionModeReadOnly
 
 	desiredAgentMode := ""
 	switch {
@@ -2057,8 +2082,11 @@ func (d *ACPDriver) UpdateConfig(ctx context.Context, sessionID string, patch Co
 		if rawMode == "" {
 			// Explicit clear override (e.g. exiting Plan mode): restore permission-aligned native mode.
 			desiredAgentMode = nativeAgentModeForPermission(effectivePermMode, policy.AllowFullAccess, availableModes)
-		} else if effectivePermMode == protocol.PermissionModeReadOnly && clidesc.IsPrivilegedAgentMode(d.opts.AgentType, rawMode) {
+		} else if disallowPrivileged && clidesc.IsPrivilegedAgentMode(d.opts.AgentType, rawMode) {
 			desiredAgentMode = nativeAgentModeForPermission(effectivePermMode, policy.AllowFullAccess, availableModes)
+			if desiredAgentMode == "" {
+				return nil, fmt.Errorf("%s privileged agent mode %q is not allowed under permission %q", d.opts.AgentType, rawMode, effectivePermMode)
+			}
 		} else {
 			desiredAgentMode = rawMode
 		}
@@ -2068,8 +2096,11 @@ func (d *ACPDriver) UpdateConfig(ctx context.Context, sessionID string, patch Co
 		if !inPlan {
 			desiredAgentMode = nativeAgentModeForPermission(effectivePermMode, policy.AllowFullAccess, availableModes)
 		}
-	case effectivePermMode == protocol.PermissionModeReadOnly && clidesc.IsPrivilegedAgentMode(d.opts.AgentType, currentAgentMode):
+	case disallowPrivileged && clidesc.IsPrivilegedAgentMode(d.opts.AgentType, currentAgentMode):
 		desiredAgentMode = nativeAgentModeForPermission(effectivePermMode, policy.AllowFullAccess, availableModes)
+		if desiredAgentMode == "" {
+			return nil, fmt.Errorf("%s residual privileged agent mode %q cannot be downgraded under permission %q", d.opts.AgentType, currentAgentMode, effectivePermMode)
+		}
 	}
 	modeAppliedFromOpts := false
 	modeApplied := false
@@ -2094,10 +2125,14 @@ func (d *ACPDriver) UpdateConfig(ctx context.Context, sessionID string, patch Co
 		meta.permissionMode = normalizePermissionMode(*patch.PermissionMode, policy)
 		meta.config.PermissionMode = meta.permissionMode
 	}
-	if meta.permissionMode == protocol.PermissionModeReadOnly {
+	switch {
+	case meta.permissionMode == protocol.PermissionModeReadOnly:
 		meta.autoApproveTools = false
 		meta.toolApprovalMode = ToolApprovalNone
-	} else {
+	case patch.PermissionMode != nil && meta.permissionMode == protocol.PermissionModeDefault && !patch.AutoApproveTools && patch.EffectiveToolApprovalMode() == ToolApprovalNone:
+		meta.autoApproveTools = false
+		meta.toolApprovalMode = ToolApprovalNone
+	default:
 		if patch.AutoApproveTools {
 			meta.autoApproveTools = true
 		}
