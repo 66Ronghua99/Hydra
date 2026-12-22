@@ -43,6 +43,13 @@ const (
 // Compile-time check that *runtime.Manager implements RuntimeBridge.
 var _ RuntimeBridge = (*runtime.Manager)(nil)
 
+// runtimeTurnSeqProvider is optionally implemented by *runtime.Manager (and test
+// mocks) to expose the exact monotonic count of runtime handleTurnFinished
+// transitions that occurred under runtime.mu before listeners were invoked.
+type runtimeTurnSeqProvider interface {
+	TurnFinishedSeq(agentType, sessionID string) uint64
+}
+
 // ManagerConfig configures the Coworker Workroom orchestrator.
 type ManagerConfig struct {
 	MachineID             string
@@ -108,12 +115,15 @@ type memberKey struct {
 }
 
 type memberTurnState struct {
-	inFlight             bool
-	delivering           bool
-	deferredTurnFinished bool
-	deferredTurnErr      error
-	turnFinishedSeq      uint64
-	turnGen              uint64
+	inFlight                  bool
+	turnDispatched            bool
+	aborting                  bool
+	delivering                bool
+	deferredTurnFinished      bool
+	deferredTurnErr           error
+	staleTurnFinishesToIgnore int
+	turnFinishedSeq           uint64
+	turnGen                   uint64
 	turnStartedAt        time.Time
 	turnWatchCancel      context.CancelFunc
 	sentInCurrentTurn    int
@@ -364,6 +374,7 @@ func (m *Manager) Start(ctx context.Context) error {
 				var rehydratedGen uint64
 				if wasActive {
 					st.inFlight = true
+					st.turnDispatched = true
 					st.turnGen++
 					st.turnStartedAt = time.Now()
 					rehydratedGen = st.turnGen
@@ -379,6 +390,7 @@ func (m *Manager) Start(ctx context.Context) error {
 						shouldReconcile := st.inFlight && st.turnFinishedSeq == startTurnSeq
 						if shouldReconcile {
 							st.inFlight = false
+							st.turnDispatched = false
 						}
 						m.mu.Unlock()
 						if !shouldReconcile {
@@ -404,6 +416,7 @@ func (m *Manager) Start(ctx context.Context) error {
 						shouldReconcile := st.inFlight && st.turnFinishedSeq == startTurnSeq
 						if shouldReconcile {
 							st.inFlight = false
+							st.turnDispatched = false
 						}
 						m.mu.Unlock()
 						if !shouldReconcile {
@@ -915,14 +928,32 @@ func (m *Manager) abortMemberInternal(ctx context.Context, roomID, coworkerID st
 	if wasActive {
 		st.aborted = true
 	}
+	if member.SessionID != "" && member.SessionAgentType != "" {
+		key := runtime.SessionKey{AgentType: member.SessionAgentType, SessionID: member.SessionID}
+		m.sessionIndex[key] = mk
+		st.sessionKey = key
+	}
+	st.aborting = true
+	st.turnDispatched = false
 	st.turnGen++
 	// Keep inFlight=true while CancelTurn settles so concurrent scheduleDelivery calls
 	// cannot race into SendPrompt and hit SESSION_BUSY.
 	st.inFlight = true
+	abortGen := st.turnGen
+	preAbortCallbackSeq := st.turnFinishedSeq
 	m.mu.Unlock()
 
+	var (
+		forceClosed   bool
+		rtSeqProvider runtimeTurnSeqProvider
+		rtSeqBefore   uint64
+	)
 	if m.rt != nil && member.SessionID != "" && member.SessionAgentType != "" {
 		key := runtime.SessionKey{AgentType: member.SessionAgentType, SessionID: member.SessionID}
+		if tp, ok := m.rt.(runtimeTurnSeqProvider); ok {
+			rtSeqProvider = tp
+			rtSeqBefore = tp.TurnFinishedSeq(key.AgentType, key.SessionID)
+		}
 		cancelErr := m.rt.CancelTurn(ctx, key.AgentType, key.SessionID)
 
 		// Wait briefly for cooperative cancel to settle in runtime.Manager.
@@ -944,6 +975,7 @@ func (m *Manager) abortMemberInternal(ctx context.Context, roomID, coworkerID st
 		// background child process), force-close and archive the wedged session so
 		// future turns start clean instead of hanging or failing on the wedged session.
 		if cancelErr != nil || m.rt.IsSessionBusy(key.AgentType, key.SessionID) {
+			forceClosed = true
 			m.mu.Lock()
 			if cur, ok := m.sessionIndex[key]; ok && cur == mk {
 				delete(m.sessionIndex, key)
@@ -951,6 +983,31 @@ func (m *Manager) abortMemberInternal(ctx context.Context, roomID, coworkerID st
 			m.mu.Unlock()
 			m.rt.CloseSession(context.Background(), key.AgentType, key.SessionID)
 			_ = m.store.ArchiveActiveMemberSession(roomID, coworkerID, "Previous session was aborted after becoming unresponsive and was reset.")
+		} else if rtSeqProvider != nil {
+			// runtime.Manager clears busy and bumps TurnFinishedSeq under runtime.mu
+			// BEFORE invoking turnFinishedListeners. Wait briefly for those in-flight
+			// aborted-turn callback(s) to arrive while aborting/inFlight is still held.
+			rtSeqAfter := rtSeqProvider.TurnFinishedSeq(key.AgentType, key.SessionID)
+			if rtSeqAfter > rtSeqBefore {
+				expected := rtSeqAfter - rtSeqBefore
+				waitCap := settleTimeout
+				if waitCap > 250*time.Millisecond {
+					waitCap = 250 * time.Millisecond
+				}
+				cbDeadline := time.Now().Add(waitCap)
+				for {
+					m.mu.Lock()
+					received := st.turnFinishedSeq - preAbortCallbackSeq
+					m.mu.Unlock()
+					if received >= expected || time.Now().After(cbDeadline) {
+						break
+					}
+					if ctx != nil && ctx.Err() != nil {
+						break
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+			}
 		}
 	}
 
@@ -960,9 +1017,27 @@ func (m *Manager) abortMemberInternal(ctx context.Context, roomID, coworkerID st
 		Status:    &idle,
 		LastError: &emptyErr,
 	})
+	// Snapshot runtime TurnFinishedSeq BEFORE acquiring m.mu (st.aborting && st.inFlight
+	// still guard the member slot, avoiding coworker.mu -> runtime.mu lock nesting).
+	var rtSeqAfter uint64
+	if !forceClosed && rtSeqProvider != nil && member.SessionID != "" && member.SessionAgentType != "" {
+		rtSeqAfter = rtSeqProvider.TurnFinishedSeq(member.SessionAgentType, member.SessionID)
+	}
 	m.mu.Lock()
-	if cur, ok := m.members[mk]; ok {
+	if cur, ok := m.members[mk]; ok && cur.turnGen == abortGen {
+		if forceClosed {
+			cur.staleTurnFinishesToIgnore = 0
+		} else if rtSeqAfter > rtSeqBefore {
+			expected := rtSeqAfter - rtSeqBefore
+			received := cur.turnFinishedSeq - preAbortCallbackSeq
+			if expected > received {
+				cur.staleTurnFinishesToIgnore += int(expected - received)
+			}
+		}
+		cur.aborting = false
+		cur.aborted = false
 		cur.inFlight = false
+		cur.turnDispatched = false
 		cur.nudgeAttempted = false
 		cur.explicitIdle = false
 	}
@@ -1030,6 +1105,7 @@ func (m *Manager) scheduleDeliveryWithOptions(roomID, coworkerID string, coworke
 	// Reserve execution slot before releasing lock.
 	m.stopAutoRotateTimerLocked(st)
 	st.inFlight = true
+	st.turnDispatched = false
 	st.turnGen++
 	st.turnStartedAt = time.Now()
 	st.sentInCurrentTurn = 0
@@ -1045,7 +1121,10 @@ func (m *Manager) scheduleDeliveryWithOptions(roomID, coworkerID string, coworke
 		blocked, softNoticeForTarget := m.checkAndAdvanceFuse(room, coworkerID)
 		if blocked {
 			m.mu.Lock()
-			st.inFlight = false
+			if cur, ok := m.members[mk]; ok && cur.turnGen == turnGen {
+				cur.inFlight = false
+				cur.turnDispatched = false
+			}
 			m.mu.Unlock()
 			return
 		}
@@ -1067,7 +1146,10 @@ func (m *Manager) scheduleDeliveryWithOptions(roomID, coworkerID string, coworke
 	})
 	if uerr != nil {
 		m.mu.Lock()
-		st.inFlight = false
+		if cur, ok := m.members[mk]; ok && cur.turnGen == turnGen {
+			cur.inFlight = false
+			cur.turnDispatched = false
+		}
 		m.mu.Unlock()
 		return
 	}
@@ -1311,6 +1393,16 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 
 	mk := memberKey{roomID: room.ID, coworkerID: member.CoworkerID}
 	if member.SessionID == "" {
+		m.mu.Lock()
+		stCur, ok := m.members[mk]
+		stale := !ok || stCur.turnGen != turnGen || !stCur.inFlight || stCur.aborting
+		if !stale {
+			stCur.staleTurnFinishesToIgnore = 0
+		}
+		m.mu.Unlock()
+		if stale {
+			return
+		}
 		m.beginPendingCreate()
 		creatingSession = true
 		sessionID, _, rpcErr = m.rt.CreateSession(ctx, cli, primaryDir, promptInput, patch)
@@ -1322,12 +1414,12 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 				m.releaseEphemeralImagesForTarget(batchUnread, member.CoworkerID)
 			}
 			// Watermark is intentionally NOT advanced on CreateSession failure.
-			m.handleDeliveryError(room, member, errors.New(rpcErr.Message))
+			m.handleDeliveryErrorForGen(room, member, errors.New(rpcErr.Message), turnGen)
 			return
 		}
 		if _, err := m.store.RecordMemberSession(room.ID, member.CoworkerID, cli, sessionID, handoffSummary); err != nil {
 			m.rt.CloseSession(context.Background(), cli, sessionID)
-			m.handleDeliveryError(room, member, fmt.Errorf("record member session: %w", err))
+			m.handleDeliveryErrorForGen(room, member, fmt.Errorf("record member session: %w", err), turnGen)
 			return
 		}
 		m.recordKnownSession(cli, sessionID)
@@ -1335,28 +1427,108 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 		sessionID = member.SessionID
 		key := runtime.SessionKey{AgentType: cli, SessionID: sessionID}
 		m.mu.Lock()
+		st, ok := m.members[mk]
+		if !ok || st.turnGen != turnGen || !st.inFlight || st.aborting {
+			m.mu.Unlock()
+			return
+		}
 		m.sessionIndex[key] = mk
-		st := m.ensureMemberStateLocked(mk)
 		st.sessionKey = key
 		st.delivering = true
+		st.turnDispatched = true
 		st.deferredTurnFinished = false
 		st.deferredTurnErr = nil
 		m.mu.Unlock()
 
 		rpcErr = m.rt.SendPrompt(ctx, cli, sessionID, primaryDir, promptInput, patch)
-		if rpcErr != nil {
+		if rpcErr != nil && rpcErr.Code == protocol.ErrSessionBusy {
+			// Runtime session is busy with an active turn. Keep cur.delivering=true
+			// while checking IsSessionBusy so any OnTurnFinished arriving during this
+			// window lands safely in deferredTurnFinished instead of racing concurrently
+			// into handleTurnFinished while we decide whether to retry.
+			var (
+				staleGen    bool
+				shouldRetry bool
+			)
 			m.mu.Lock()
-			if st, ok := m.members[mk]; ok {
-				st.delivering = false
-				st.deferredTurnFinished = false
-				st.deferredTurnErr = nil
+			if cur, exists := m.members[mk]; !exists || !cur.inFlight || cur.turnGen != turnGen || cur.aborting {
+				staleGen = true
+			} else if cur.deferredTurnFinished {
+				cur.deferredTurnFinished = false
+				cur.deferredTurnErr = nil
+				shouldRetry = true
+			}
+			m.mu.Unlock()
+			if staleGen {
+				return
+			}
+			if !shouldRetry && !m.rt.IsSessionBusy(cli, sessionID) {
+				m.mu.Lock()
+				if cur, exists := m.members[mk]; !exists || !cur.inFlight || cur.turnGen != turnGen || cur.aborting {
+					staleGen = true
+				} else {
+					cur.delivering = true
+					cur.turnDispatched = true
+					cur.deferredTurnFinished = false
+					cur.deferredTurnErr = nil
+					shouldRetry = true
+				}
+				m.mu.Unlock()
+				if staleGen {
+					return
+				}
+			}
+			if shouldRetry {
+				rpcErr = m.rt.SendPrompt(ctx, cli, sessionID, primaryDir, promptInput, patch)
+			}
+		}
+		if rpcErr != nil {
+			if rpcErr.Code == protocol.ErrSessionBusy {
+				var (
+					active      bool
+					deferredErr error
+					seqBefore   uint64
+				)
+				m.mu.Lock()
+				if cur, exists := m.members[mk]; exists && cur.inFlight && cur.turnGen == turnGen && !cur.aborting {
+					m.sessionIndex[key] = mk
+					cur.sessionKey = key
+					cur.delivering = false
+					deferredErr = cur.deferredTurnErr
+					cur.deferredTurnFinished = false
+					cur.deferredTurnErr = nil
+					cur.inFlight = true
+					cur.turnDispatched = true
+					cur.aborted = false
+					seqBefore = cur.turnFinishedSeq
+					active = true
+				}
+				m.mu.Unlock()
+				if !active {
+					return
+				}
+				// Watermark is intentionally NOT advanced; unread messages will drain when
+				// the real active runtime turn completes. If the active turn already finished
+				// before delivering was cleared, finalize strictly for (turnGen, seqBefore).
+				if !m.rt.IsSessionBusy(cli, sessionID) {
+					m.handleTurnFinishedForGen(key, deferredErr, turnGen, seqBefore)
+					return
+				}
+				m.startTurnStallWatch(mk, key, turnGen)
+				return
+			}
+			m.mu.Lock()
+			if cur, exists := m.members[mk]; exists && cur.turnGen == turnGen {
+				cur.delivering = false
+				cur.deferredTurnFinished = false
+				cur.deferredTurnErr = nil
 			}
 			m.mu.Unlock()
 			if len(batchImages) > 0 && isUnsupportedImageError(rpcErr) {
 				m.releaseEphemeralImagesForTarget(batchUnread, member.CoworkerID)
 			}
 			// Watermark is intentionally NOT advanced on SendPrompt failure.
-			m.handleDeliveryError(room, member, errors.New(rpcErr.Message))
+			m.handleDeliveryErrorForGen(room, member, errors.New(rpcErr.Message), turnGen)
 			return
 		}
 	}
@@ -1396,27 +1568,37 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 		earlyErr      error
 		earlyInteract []protocol.PendingInteraction
 		earlyTel      *earlyTelemetryAcc
+		seqBefore     uint64
 	)
 	m.mu.Lock()
 	m.sessionIndex[key] = mk
 	st := m.ensureMemberStateLocked(mk)
-	st.sessionKey = key
-	if st.delivering {
-		st.delivering = false
-		if st.deferredTurnFinished {
-			earlyFinished = true
-			earlyErr = st.deferredTurnErr
-			st.deferredTurnFinished = false
-			st.deferredTurnErr = nil
+	sameGen := st.inFlight && st.turnGen == turnGen && !st.aborting
+	if sameGen {
+		st.sessionKey = key
+		st.turnDispatched = true
+		if st.delivering {
+			st.delivering = false
+			if st.deferredTurnFinished {
+				earlyFinished = true
+				earlyErr = st.deferredTurnErr
+				st.deferredTurnFinished = false
+				st.deferredTurnErr = nil
+			}
 		}
+		seqBefore = st.turnFinishedSeq
 	}
 	if eErr, ok := m.earlyTurnFinished[key]; ok {
-		earlyFinished = true
-		earlyErr = eErr
+		if sameGen {
+			earlyFinished = true
+			earlyErr = eErr
+		}
 		delete(m.earlyTurnFinished, key)
 	}
 	if items, ok := m.earlyInteractions[key]; ok {
-		earlyInteract = items
+		if sameGen {
+			earlyInteract = items
+		}
 		delete(m.earlyInteractions, key)
 	}
 	if telAcc, ok := m.earlyContextTelemetry[key]; ok {
@@ -1428,6 +1610,10 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 		m.endPendingCreateLocked()
 	}
 	m.mu.Unlock()
+
+	if !sameGen {
+		return
+	}
 
 	// Replay any context telemetry emitted during CreateSession strictly before
 	// reconciling earlyFinished so handleTurnFinished & maybeScheduleIdleAutoRotate
@@ -1454,9 +1640,11 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 		m.handleInteractionRequested(key, pending[0])
 	}
 
-	// Reconcile if turn already finished synchronously during CreateSession.
-	if earlyFinished {
-		m.handleTurnFinished(key, earlyErr)
+	// Reconcile if turn already finished synchronously during CreateSession/SendPrompt.
+	// Guard with !IsSessionBusy so a delayed callback from an earlier turn that arrived
+	// while st.delivering=true cannot prematurely terminate the newly started active turn.
+	if earlyFinished && (m.rt == nil || !m.rt.IsSessionBusy(key.AgentType, key.SessionID)) {
+		m.handleTurnFinishedForGen(key, earlyErr, turnGen, seqBefore)
 		return
 	}
 
@@ -1465,6 +1653,20 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 }
 
 func (m *Manager) handleDeliveryError(room protocol.WorkroomSummary, member protocol.WorkroomMember, err error) {
+	m.handleDeliveryErrorForGen(room, member, err, 0)
+}
+
+func (m *Manager) handleDeliveryErrorForGen(room protocol.WorkroomSummary, member protocol.WorkroomMember, err error, expectedGen uint64) {
+	if expectedGen > 0 {
+		mk := memberKey{roomID: room.ID, coworkerID: member.CoworkerID}
+		m.mu.Lock()
+		st, ok := m.members[mk]
+		stale := !ok || st.turnGen != expectedGen || st.aborting
+		m.mu.Unlock()
+		if stale {
+			return
+		}
+	}
 	errStatus := MemberStatusError
 	errMsg := err.Error()
 	fails := member.ConsecutiveFailures + 1
@@ -1487,6 +1689,7 @@ func (m *Manager) clearInFlight(roomID, coworkerID string) {
 		m.stopTurnStallWatchLocked(st)
 		m.stopWrapupWatchLocked(st)
 		st.inFlight = false
+		st.turnDispatched = false
 	}
 	m.mu.Unlock()
 }

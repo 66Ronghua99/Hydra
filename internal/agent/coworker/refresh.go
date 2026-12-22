@@ -404,6 +404,7 @@ func (m *Manager) refreshSingleMember(
 
 	// Member is idle with an existing session: atomically claim Phase 1 wrap-up turn.
 	st.inFlight = true
+	st.turnDispatched = false
 	st.refreshPhase = refreshPhaseWrappingUp
 	st.pendingRefreshNote = note
 	st.sentInCurrentTurn = 0
@@ -448,8 +449,10 @@ func (m *Manager) forceResetMember(ctx context.Context, roomID string, member pr
 		st.aborted = true
 	}
 	st.delivering = false
+	st.turnDispatched = false
 	st.deferredTurnFinished = false
 	st.deferredTurnErr = nil
+	st.staleTurnFinishesToIgnore = 0
 	st.refreshPhase = refreshPhaseNone
 	st.pendingRefreshNote = ""
 	st.turnGen++
@@ -633,6 +636,7 @@ func (m *Manager) runGracefulWrapupTurn(roomID, coworkerID string, expectedGen u
 	m.sessionIndex[key] = mk
 	st.sessionKey = key
 	st.delivering = true
+	st.turnDispatched = true
 	st.deferredTurnFinished = false
 	st.deferredTurnErr = nil
 	m.mu.Unlock()
@@ -648,9 +652,12 @@ func (m *Manager) runGracefulWrapupTurn(roomID, coworkerID string, expectedGen u
 	var (
 		earlyFinished bool
 		earlyErr      error
+		seqBefore     uint64
+		sameGen       bool
 	)
 	m.mu.Lock()
-	if cur, exists := m.members[mk]; exists && cur.turnGen == expectedGen {
+	if cur, exists := m.members[mk]; exists && cur.inFlight && cur.turnGen == expectedGen && !cur.aborting {
+		sameGen = true
 		cur.delivering = false
 		if cur.deferredTurnFinished {
 			earlyFinished = true
@@ -658,10 +665,11 @@ func (m *Manager) runGracefulWrapupTurn(roomID, coworkerID string, expectedGen u
 			cur.deferredTurnFinished = false
 			cur.deferredTurnErr = nil
 		}
+		seqBefore = cur.turnFinishedSeq
 	}
 	m.mu.Unlock()
 
-	if earlyFinished {
-		m.handleTurnFinished(key, earlyErr)
+	if sameGen && earlyFinished && (m.rt == nil || !m.rt.IsSessionBusy(key.AgentType, key.SessionID)) {
+		m.handleTurnFinishedForGen(key, earlyErr, expectedGen, seqBefore)
 	}
 }
