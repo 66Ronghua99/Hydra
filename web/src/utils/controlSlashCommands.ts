@@ -7,7 +7,10 @@ import type {
   SlashCommand,
 } from "@hydra/protocol";
 import { translate, type Locale, type MessageKey } from "../i18n/index.js";
-import { filterNonPermissionAgentModes } from "./permissionModes.js";
+import {
+  filterNonPermissionAgentModes,
+  isPermissionOverlappingAgentMode,
+} from "./permissionModes.js";
 
 export type ControlSlashCommandName =
   | "rename"
@@ -476,6 +479,16 @@ export async function executeControlSlashCommandAction<
     }
 
     case "mode": {
+      const argLower = parsed.args.trim().toLowerCase();
+      if (
+        argLower &&
+        argLower !== "off" &&
+        argLower !== "default" &&
+        isPermissionOverlappingAgentMode(parsed.args)
+      ) {
+        ctx.setErr(t("chat.ctrlCmd.err.modeUsePermissionPicker", { arg: parsed.args }));
+        return { clearInput: true };
+      }
       const modes = filterNonPermissionAgentModes(ctx.liveConfig.available_agent_modes);
       if (modes.length === 0) {
         ctx.setErr(t("chat.ctrlCmd.err.noModes"));
@@ -494,7 +507,6 @@ export async function executeControlSlashCommandAction<
         ctx.setErr(t("chat.ctrlCmd.err.configReadOnly"));
         return { clearInput: true };
       }
-      const argLower = parsed.args.trim().toLowerCase();
       if (argLower === "off" || argLower === "default") {
         if (!ctx.vaultUnlocked) {
           ctx.requestUnlock();

@@ -325,10 +325,31 @@ describe("executeControlSlashCommandAction guards & notice honesty", () => {
     expect(modeCtx.showNotice).toHaveBeenCalledWith(expect.stringContaining("plan, off"));
     expect(modeCtx.showNotice).not.toHaveBeenCalledWith(expect.stringContaining("auto"));
 
-    // `/mode auto` is rejected.
+    // `/mode auto` and other permission-overlapping terms direct the user to the permission selector.
     await executeControlSlashCommandAction(parseControlSlashCommand("/mode auto")!, modeCtx);
-    expect(modeCtx.setErr).toHaveBeenCalled();
+    expect(modeCtx.setErr).toHaveBeenCalledWith(
+      expect.stringContaining("permission selector")
+    );
     expect(modeCtx.updateSessionConfig).not.toHaveBeenCalled();
+
+    await executeControlSlashCommandAction(parseControlSlashCommand("/mode full-access")!, modeCtx);
+    expect(modeCtx.setErr).toHaveBeenCalledWith(
+      expect.stringContaining("permission selector")
+    );
+    expect(modeCtx.updateSessionConfig).not.toHaveBeenCalled();
+
+    // Non-permission unknown mode still reports unknownMode.
+    await executeControlSlashCommandAction(parseControlSlashCommand("/mode bogus")!, modeCtx);
+    expect(modeCtx.setErr).toHaveBeenCalledWith(expect.stringContaining('Unknown mode "bogus"'));
+
+    // Even when CLI exposes no non-permission modes (e.g. codex), `/mode auto` still guides to the permission selector.
+    const noModeCtx = makeExecCtx({
+      liveConfig: { available_models: [], available_efforts: [], available_agent_modes: [] },
+    });
+    await executeControlSlashCommandAction(parseControlSlashCommand("/mode auto")!, noModeCtx);
+    expect(noModeCtx.setErr).toHaveBeenCalledWith(
+      expect.stringContaining("permission selector")
+    );
 
     // `/mode plan` enables plan mode.
     await executeControlSlashCommandAction(parseControlSlashCommand("/mode plan")!, modeCtx);

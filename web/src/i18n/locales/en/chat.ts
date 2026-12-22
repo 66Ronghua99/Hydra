@@ -344,5 +344,6 @@ export const EN_CHAT = {
   "chat.ctrlCmd.err.unknownModel": "Unknown model \"{{arg}}\". Available: {{options}}",
   "chat.ctrlCmd.err.unknownEffort": "Unknown effort \"{{arg}}\". Available: {{options}}",
   "chat.ctrlCmd.err.unknownMode": "Unknown mode \"{{arg}}\". Available: {{options}}",
+  "chat.ctrlCmd.err.modeUsePermissionPicker": "Permission level \"{{arg}}\" cannot be changed via /mode — use the permission selector in the composer bar instead",
   "chat.ctrlCmd.err.configReadOnly": "Machine is in Read-Only mode; cannot update session config",
 } as const;

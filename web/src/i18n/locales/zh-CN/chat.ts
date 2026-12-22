@@ -346,5 +346,6 @@ export const ZH_CN_CHAT: Record<keyof typeof EN_CHAT, string> = {
   "chat.ctrlCmd.err.unknownModel": "未知模型「{{arg}}」。可用选项：{{options}}",
   "chat.ctrlCmd.err.unknownEffort": "未知推理强度「{{arg}}」。可用选项：{{options}}",
   "chat.ctrlCmd.err.unknownMode": "未知执行模式「{{arg}}」。可用选项：{{options}}",
+  "chat.ctrlCmd.err.modeUsePermissionPicker": "权限级别「{{arg}}」无法通过 /mode 切换，请使用底栏权限选择器切换",
   "chat.ctrlCmd.err.configReadOnly": "当前主机处于只读模式，无法修改会话配置",
 };
