@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"path/filepath"
 	"strings"
 	"time"
@@ -22,13 +21,27 @@ const (
 	DefaultMaxSingleRingBytes = 128 * 1024
 	DefaultCriticalMaxFrames  = 64
 	DefaultPendingMaxReqs     = 64
-	DefaultIdleExitTTL        = 5 * time.Minute
-	DefaultOrphanEvictTTL     = 30 * time.Minute
+	DefaultIdleExitTTL            = 5 * time.Minute
+	DefaultOrphanEvictTTL         = 30 * time.Minute
+	DefaultOrphanSilentTurnTTL    = 5 * time.Minute
+	DefaultMaxOrphanActiveTurnTTL = 2 * time.Hour
 
-	maxChildRPCLineBytes = 16 * 1024 * 1024
-	maxStderrTailBytes   = 4096
-	maxStderrLineBytes   = 2048
-	maxTombstones        = 128
+	// Production lower bounds enforced when EnforceProdTTLBounds is true so
+	// misconfiguration cannot prematurely reap active turns on live hosts.
+	MinProdOrphanEvictTTL         = 15 * time.Minute
+	MinProdMaxOrphanActiveTurnTTL = 30 * time.Minute
+
+	maxChildRPCLineBytes          = 16 * 1024 * 1024
+	maxStderrTailBytes            = 4096
+	maxStderrLineBytes            = 2048
+	maxTombstones                 = 128
+	maxSessionMetaBytes           = 2 * 1024 * 1024
+	maxProcTotalSessionsMetaBytes = 8 * 1024 * 1024
+
+	// wireTagFastStdout identifies a compact binary proc.stdout wire frame
+	// distinct from JSON wireMessage frames (which always begin with '{' = 0x7B).
+	wireTagFastStdout byte = 0x01
+	fastStdoutHdrLen       = 1 + 8 + 1 + 2 // tag + seq + flags + procIDLen
 
 	envBrokerRole   = "HYDRA_RUNTIME_BROKER_ROLE"
 	envBrokerSocket = "HYDRA_RUNTIME_BROKER_SOCK"
@@ -39,6 +52,10 @@ const (
 	// to file-backed OAuth storage without requiring systemd service edits.
 	CapabilityAgySSHConnectionEnv = "agy_ssh_connection_env"
 
+	// CapabilityBinaryStdoutFrame advertises support for compact binary proc.stdout
+	// frames that forward raw JSON-RPC stdout lines without nested JSON re-encoding.
+	CapabilityBinaryStdoutFrame = "binary_stdout_frame"
+
 	// DefaultAgyLinuxSSHConnectionEnv forces Linux `agy` processes to select pure
 	// file-based OAuth storage via composite_token_storage rather than failing
 	// against a locked headless gnome-keyring.
@@ -47,7 +64,7 @@ const (
 
 // CurrentCapabilities returns the capability tokens advertised by this broker binary.
 func CurrentCapabilities() []string {
-	return []string{CapabilityAgySSHConnectionEnv}
+	return []string{CapabilityAgySSHConnectionEnv, CapabilityBinaryStdoutFrame}
 }
 
 // DefaultSocketPath returns the canonical Unix domain socket path for the runtime broker.
@@ -107,13 +124,18 @@ func ProcID(agentType, appDataDir string) string {
 
 // Options configures a standalone runtime broker Server.
 type Options struct {
-	ConfigDir      string
-	SocketPath     string
-	LockPath       string
-	GeminiDir      string
-	BotMode        bool
-	IdleExitTTL    time.Duration
-	OrphanEvictTTL time.Duration
+	ConfigDir              string
+	SocketPath             string
+	LockPath               string
+	GeminiDir              string
+	BotMode                bool
+	IdleExitTTL            time.Duration
+	OrphanEvictTTL         time.Duration
+	OrphanSilentTurnTTL    time.Duration
+	MaxOrphanActiveTurnTTL time.Duration
+	// EnforceProdTTLBounds clamps OrphanEvictTTL >= 15m and MaxOrphanActiveTurnTTL >= 30m
+	// for production runtime-broker processes while allowing tests to pass short TTLs.
+	EnforceProdTTLBounds bool
 }
 
 // SpawnOptions configures DialOrSpawn for connecting to or lazily launching the broker.
@@ -269,7 +291,9 @@ type BrokerStatus struct {
 type ClientHandlers struct {
 	// ManualAck disables automatic batched acknowledgement in Client.readLoop so the
 	// caller can call Client.RecordAck (or Client.Ack) only after dispatching a frame.
-	ManualAck      bool
+	ManualAck bool
+	// OnStdout receives a child stdout JSON-RPC line. The line slice is only guaranteed
+	// valid for the duration of the callback; callers retaining it asynchronously must copy it.
 	OnStdout       func(procID string, seq uint64, line []byte, replayed bool)
 	OnStderr       func(procID, line string)
 	OnProcExited   func(procID, agentType string, sessionIDs []string, exitErr string)
@@ -301,12 +325,29 @@ type wireMessage struct {
 	ReqID   uint64          `json:"req_id,omitempty"`
 	Error   string          `json:"error,omitempty"`
 	Payload json.RawMessage `json:"payload,omitempty"`
+
+	// Fast-path binary proc.stdout fields (never serialized as JSON).
+	fastStdout   bool
+	fastProcID   string
+	fastSeq      uint64
+	fastReplayed bool
+	fastLine     []byte
 }
 
 type helloPayload struct {
-	ProtocolVersion int  `json:"protocol_version"`
-	ClientPID       int  `json:"client_pid"`
-	ReadOnly        bool `json:"read_only,omitempty"`
+	ProtocolVersion int      `json:"protocol_version"`
+	ClientPID       int      `json:"client_pid"`
+	ReadOnly        bool     `json:"read_only,omitempty"`
+	Capabilities    []string `json:"capabilities,omitempty"`
+}
+
+func hasCapabilityToken(caps []string, want string) bool {
+	for _, c := range caps {
+		if c == want {
+			return true
+		}
+	}
+	return false
 }
 
 type setInitResultPayload struct {
@@ -383,6 +424,9 @@ func isWireEncodeError(err error) bool {
 }
 
 func writeWireFrame(w io.Writer, msg wireMessage) error {
+	if msg.fastStdout {
+		return writeFastStdoutFrame(w, msg.fastProcID, msg.fastSeq, msg.fastReplayed, msg.fastLine)
+	}
 	data, err := json.Marshal(msg)
 	if err != nil {
 		return &wireEncodeError{err: fmt.Errorf("marshal wire frame: %w", err)}
@@ -392,14 +436,50 @@ func writeWireFrame(w io.Writer, msg wireMessage) error {
 	}
 	var hdr [4]byte
 	binary.BigEndian.PutUint32(hdr[:], uint32(len(data)))
-	bufs := net.Buffers{hdr[:], data}
-	if _, err := bufs.WriteTo(w); err != nil {
+	if _, err := w.Write(hdr[:]); err != nil {
 		return err
+	}
+	_, err = w.Write(data)
+	return err
+}
+
+func writeFastStdoutFrame(w io.Writer, procID string, seq uint64, replayed bool, line []byte) error {
+	if len(procID) > 0xFFFF {
+		return &wireEncodeError{err: fmt.Errorf("proc_id length %d exceeds 65535", len(procID))}
+	}
+	totalLen := fastStdoutHdrLen + len(procID) + len(line)
+	if totalLen <= 0 || totalLen > MaxFrameBytes {
+		return &wireEncodeError{err: fmt.Errorf("fast stdout frame size %d exceeds limit %d", totalLen, MaxFrameBytes)}
+	}
+	var hdr [4 + fastStdoutHdrLen]byte
+	binary.BigEndian.PutUint32(hdr[0:4], uint32(totalLen))
+	hdr[4] = wireTagFastStdout
+	binary.BigEndian.PutUint64(hdr[5:13], seq)
+	if replayed {
+		hdr[13] = 1
+	}
+	binary.BigEndian.PutUint16(hdr[14:16], uint16(len(procID)))
+	if _, err := w.Write(hdr[:]); err != nil {
+		return err
+	}
+	if len(procID) > 0 {
+		if _, err := io.WriteString(w, procID); err != nil {
+			return err
+		}
+	}
+	if len(line) > 0 {
+		if _, err := w.Write(line); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
 func readWireFrame(r io.Reader) (wireMessage, error) {
+	return readWireFrameInto(r, nil, nil)
+}
+
+func readWireFrameInto(r io.Reader, scratch *[]byte, procIDIntern map[string]string) (wireMessage, error) {
 	var hdr [4]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
 		return wireMessage{}, err
@@ -408,10 +488,58 @@ func readWireFrame(r io.Reader) (wireMessage, error) {
 	if n == 0 || n > uint32(MaxFrameBytes) {
 		return wireMessage{}, fmt.Errorf("invalid wire frame length %d (max %d)", n, MaxFrameBytes)
 	}
-	buf := make([]byte, n)
+
+	var buf []byte
+	const maxReusableScratch = 64 * 1024
+	if scratch != nil && int(n) <= maxReusableScratch {
+		if cap(*scratch) < int(n) {
+			*scratch = make([]byte, n)
+		} else {
+			*scratch = (*scratch)[:n]
+		}
+		buf = *scratch
+	} else {
+		buf = make([]byte, n)
+	}
 	if _, err := io.ReadFull(r, buf); err != nil {
 		return wireMessage{}, err
 	}
+
+	if buf[0] == wireTagFastStdout {
+		if len(buf) < fastStdoutHdrLen {
+			return wireMessage{}, fmt.Errorf("truncated fast stdout frame (%d bytes)", len(buf))
+		}
+		seq := binary.BigEndian.Uint64(buf[1:9])
+		replayed := (buf[9] & 1) != 0
+		procLen := int(binary.BigEndian.Uint16(buf[10:12]))
+		if fastStdoutHdrLen+procLen > len(buf) {
+			return wireMessage{}, fmt.Errorf("truncated fast stdout proc_id (%d > %d)", procLen, len(buf)-fastStdoutHdrLen)
+		}
+		procBytes := buf[fastStdoutHdrLen : fastStdoutHdrLen+procLen]
+		var procID string
+		if procIDIntern != nil {
+			if existing, ok := procIDIntern[string(procBytes)]; ok {
+				procID = existing
+			} else {
+				procID = string(procBytes)
+				if len(procIDIntern) < 256 {
+					procIDIntern[procID] = procID
+				}
+			}
+		} else {
+			procID = string(procBytes)
+		}
+		line := buf[fastStdoutHdrLen+procLen:]
+		return wireMessage{
+			Type:         msgTypeEventStdout,
+			fastStdout:   true,
+			fastProcID:   procID,
+			fastSeq:      seq,
+			fastReplayed: replayed,
+			fastLine:     line,
+		}, nil
+	}
+
 	var msg wireMessage
 	if err := json.Unmarshal(buf, &msg); err != nil {
 		return wireMessage{}, fmt.Errorf("decode wire frame: %w", err)

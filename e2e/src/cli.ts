@@ -76,6 +76,8 @@ async function main() {
       repoDir: handle.repoDir,
       remoteDir: handle.remoteDir,
       agentConfigDir: handle.agentConfigDir,
+      agentServerBin: handle.agentServerBin,
+      qaHomeDir: handle.qaHomeDir,
       agyBrainDir: handle.agyBrainDir,
       liveAgyAppDataDir: handle.liveAgyAppDataDir,
       hydraBin: handle.hydraBin,

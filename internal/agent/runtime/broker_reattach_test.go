@@ -1060,7 +1060,7 @@ func TestACPMidTurnRestartCompletesAfterReattach(t *testing.T) {
 	part1Seen := make(chan uint64, 1)
 	mgr1 := env.newManager(ManagerCallbacks{
 		OnLiveUpdate: func(_ context.Context, ev protocol.SessionLiveUpdateEvent) {
-			if strings.Contains(ev.StreamingMarkdown, "part1-") {
+			if strings.Contains(liveEventMarkdown(ev), "part1-") {
 				select {
 				case part1Seen <- ev.LiveRevision:
 				default:
@@ -1103,8 +1103,8 @@ func TestACPMidTurnRestartCompletesAfterReattach(t *testing.T) {
 		OnLiveUpdate: func(_ context.Context, ev protocol.SessionLiveUpdateEvent) {
 			liveMu.Lock()
 			liveRevisions = append(liveRevisions, ev.LiveRevision)
-			if ev.StreamingMarkdown != "" {
-				liveSnapshots = append(liveSnapshots, ev.StreamingMarkdown)
+			if md := liveEventMarkdown(ev); md != "" {
+				liveSnapshots = append(liveSnapshots, md)
 			}
 			liveMu.Unlock()
 		},
@@ -1129,8 +1129,8 @@ func TestACPMidTurnRestartCompletesAfterReattach(t *testing.T) {
 	if rpcErr != nil {
 		t.Fatalf("mgr2.GetSessionLiveState after AttachExisting: %v", rpcErr)
 	}
-	if !strings.Contains(restoredLive.StreamingMarkdown, "part1-") {
-		t.Fatalf("expected restored active-turn snapshot to preserve part1- before ReplayBuffered, got %q", restoredLive.StreamingMarkdown)
+	if !strings.Contains(liveStateMarkdown(restoredLive), "part1-") {
+		t.Fatalf("expected restored active-turn snapshot to preserve part1- before ReplayBuffered, got %q", liveStateMarkdown(restoredLive))
 	}
 	if restoredLive.LiveRevision < revBefore {
 		t.Fatalf("expected restored LiveRevision (%d) >= pre-detach rev (%d)", restoredLive.LiveRevision, revBefore)
@@ -1210,7 +1210,7 @@ func TestACPMidTurnRestartCompletesDuringDisconnect(t *testing.T) {
 	part1Seen := make(chan uint64, 1)
 	mgr1 := env.newManager(ManagerCallbacks{
 		OnLiveUpdate: func(_ context.Context, ev protocol.SessionLiveUpdateEvent) {
-			if strings.Contains(ev.StreamingMarkdown, "part1-") {
+			if strings.Contains(liveEventMarkdown(ev), "part1-") {
 				select {
 				case part1Seen <- ev.LiveRevision:
 				default:
@@ -1253,7 +1253,7 @@ func TestACPMidTurnRestartCompletesDuringDisconnect(t *testing.T) {
 			if ev.LiveRevision > maxRev {
 				maxRev = ev.LiveRevision
 			}
-			if strings.Contains(ev.StreamingMarkdown, "part1-part2") {
+			if strings.Contains(liveEventMarkdown(ev), "part1-part2") {
 				sawFull = true
 			}
 			deltaMu.Unlock()
@@ -1271,8 +1271,8 @@ func TestACPMidTurnRestartCompletesDuringDisconnect(t *testing.T) {
 	if rpcErr != nil {
 		t.Fatalf("mgr2.GetSessionLiveState: %v", rpcErr)
 	}
-	if !strings.Contains(restoredLive.StreamingMarkdown, "part1-") {
-		t.Fatalf("expected restored part1- before ReplayBuffered, got %q", restoredLive.StreamingMarkdown)
+	if !strings.Contains(liveStateMarkdown(restoredLive), "part1-") {
+		t.Fatalf("expected restored part1- before ReplayBuffered, got %q", liveStateMarkdown(restoredLive))
 	}
 
 	// Register TurnFinished listener AFTER AttachExisting and BEFORE ReplayBuffered (TaskHub startup order).
@@ -1401,7 +1401,7 @@ func TestACPPendingPermissionRequestSurvivesRestart(t *testing.T) {
 		beforePermSeen := make(chan struct{}, 1)
 		mgr1 := env.newManager(ManagerCallbacks{
 			OnLiveUpdate: func(_ context.Context, ev protocol.SessionLiveUpdateEvent) {
-				if strings.Contains(ev.StreamingMarkdown, "before-perm-") {
+				if strings.Contains(liveEventMarkdown(ev), "before-perm-") {
 					select {
 					case beforePermSeen <- struct{}{}:
 					default:
@@ -1527,9 +1527,9 @@ func TestCodexMidTurnRestartAndApprovalSurvives(t *testing.T) {
 	var deltas []string
 	mgr2 := env.newManager(ManagerCallbacks{
 		OnLiveUpdate: func(_ context.Context, ev protocol.SessionLiveUpdateEvent) {
-			if ev.StreamingMarkdown != "" {
+			if md := liveEventMarkdown(ev); md != "" {
 				deltaMu.Lock()
-				deltas = append(deltas, ev.StreamingMarkdown)
+				deltas = append(deltas, md)
 				deltaMu.Unlock()
 			}
 		},
@@ -1653,7 +1653,7 @@ func TestBrokerTombstoneAndKillAllAndDisconnectRecovery(t *testing.T) {
 		deltaSeen := make(chan struct{}, 1)
 		mgr1 := env.newManager(ManagerCallbacks{
 			OnLiveUpdate: func(_ context.Context, ev protocol.SessionLiveUpdateEvent) {
-				if strings.Contains(ev.StreamingMarkdown, "crashing-soon") {
+				if strings.Contains(liveEventMarkdown(ev), "crashing-soon") {
 					select {
 					case deltaSeen <- struct{}{}:
 					default:
@@ -1856,7 +1856,7 @@ func TestBrokerReattachHoldWindowDoesNotAutoAckUnreplayedFrames(t *testing.T) {
 	// Wait until sid1's initial chunk arrives, then detach mgr1.
 	waitCondition(t, 5*time.Second, func() bool {
 		st, _ := mgr1.GetSessionLiveState(ctx, "agy", sid1, env.projDir, false)
-		return st != nil && strings.Contains(st.StreamingMarkdown, "part1-")
+		return st != nil && strings.Contains(liveStateMarkdown(st), "part1-")
 	}, "sid1 part1- before detach")
 
 	mgr1.Detach()
@@ -1874,9 +1874,9 @@ func TestBrokerReattachHoldWindowDoesNotAutoAckUnreplayedFrames(t *testing.T) {
 	var finMu sync.Mutex
 	mgr2 := env.newManager(ManagerCallbacks{
 		OnLiveUpdate: func(_ context.Context, ev protocol.SessionLiveUpdateEvent) {
-			if ev.StreamingMarkdown != "" {
+			if md := liveEventMarkdown(ev); md != "" {
 				finMu.Lock()
-				streamed[ev.SessionID] = ev.StreamingMarkdown
+				streamed[ev.SessionID] = md
 				finMu.Unlock()
 			}
 		},
@@ -1926,7 +1926,7 @@ func TestBrokerReattachHoldWindowDoesNotAutoAckUnreplayedFrames(t *testing.T) {
 	// finishRelease (which resets streamingBuf on turn completion).
 	waitCondition(t, 5*time.Second, func() bool {
 		st2, _ := mgr2.GetSessionLiveState(ctx, "agy", sid2, env.projDir, false)
-		return st2 != nil && strings.Contains(st2.StreamingMarkdown, "b0-") && strings.Contains(st2.StreamingMarkdown, "b39-")
+		return st2 != nil && strings.Contains(liveStateMarkdown(st2), "b0-") && strings.Contains(liveStateMarkdown(st2), "b39-")
 	}, "sid2 live burst chunks b0-..b39- in live state")
 
 	// Now complete sid2 cleanly.
@@ -2165,7 +2165,7 @@ func TestBrokerHoldWindowUnblocksPostAttachRPCs(t *testing.T) {
 		}
 		waitCondition(t, 5*time.Second, func() bool {
 			st, _ := mgr1.GetSessionLiveState(ctx, "agy", sid1, env.projDir, false)
-			return st != nil && strings.Contains(st.StreamingMarkdown, "part1-")
+			return st != nil && strings.Contains(liveStateMarkdown(st), "part1-")
 		}, "sid1 part1-")
 
 		mgr1.Detach()
@@ -2181,9 +2181,9 @@ func TestBrokerHoldWindowUnblocksPostAttachRPCs(t *testing.T) {
 		streamed := make(map[string]string)
 		mgr2 := env.newManager(ManagerCallbacks{
 			OnLiveUpdate: func(_ context.Context, ev protocol.SessionLiveUpdateEvent) {
-				if ev.StreamingMarkdown != "" {
+				if md := liveEventMarkdown(ev); md != "" {
 					streamMu.Lock()
-					streamed[ev.SessionID] = ev.StreamingMarkdown
+					streamed[ev.SessionID] = md
 					streamMu.Unlock()
 				}
 			},
@@ -2260,8 +2260,8 @@ func TestBrokerHoldWindowUnblocksPostAttachRPCs(t *testing.T) {
 		waitCondition(t, 5*time.Second, func() bool {
 			st1, _ := mgr1.GetSessionLiveState(ctx, "codex", tid1, env.projDir, false)
 			st2, _ := mgr1.GetSessionLiveState(ctx, "codex", tid2, env.projDir, false)
-			return st1 != nil && strings.Contains(st1.StreamingMarkdown, "codex-wait-part1-") &&
-				st2 != nil && strings.Contains(st2.StreamingMarkdown, "codex-wait-part1-")
+			return st1 != nil && strings.Contains(liveStateMarkdown(st1), "codex-wait-part1-") &&
+				st2 != nil && strings.Contains(liveStateMarkdown(st2), "codex-wait-part1-")
 		}, "codex tid1 and tid2 part1")
 
 		mgr1.Detach()
@@ -2277,9 +2277,9 @@ func TestBrokerHoldWindowUnblocksPostAttachRPCs(t *testing.T) {
 		streamed := make(map[string]string)
 		mgr2 := env.newManager(ManagerCallbacks{
 			OnLiveUpdate: func(_ context.Context, ev protocol.SessionLiveUpdateEvent) {
-				if ev.StreamingMarkdown != "" {
+				if md := liveEventMarkdown(ev); md != "" {
 					streamMu.Lock()
-					streamed[ev.SessionID] = ev.StreamingMarkdown
+					streamed[ev.SessionID] = md
 					streamMu.Unlock()
 				}
 			},
@@ -2588,7 +2588,7 @@ func TestBrokerAttachExistingPublishesClientAtomicallyAndGuardsStopping(t *testi
 					}
 					waitCondition(t, 5*time.Second, func() bool {
 						st, _ := mgr1.GetSessionLiveState(ctx, "agy", sid, env.projDir, false)
-						return st != nil && strings.Contains(st.StreamingMarkdown, "part1-")
+						return st != nil && strings.Contains(liveStateMarkdown(st), "part1-")
 					}, "agy part1- before detach")
 					sessID = sid
 				} else {
@@ -2821,7 +2821,7 @@ func TestBrokerReplayFromBrokerDetachDoesNotAckUndispatchedFrames(t *testing.T) 
 		}
 		waitCondition(t, 5*time.Second, func() bool {
 			st, _ := mgr1.GetSessionLiveState(ctx, "agy", sid, env.projDir, false)
-			return st != nil && strings.Contains(st.StreamingMarkdown, "part1-")
+			return st != nil && strings.Contains(liveStateMarkdown(st), "part1-")
 		}, "acp part1- before detach")
 
 		mgr1.Detach()
@@ -2878,9 +2878,9 @@ func TestBrokerReplayFromBrokerDetachDoesNotAckUndispatchedFrames(t *testing.T) 
 		var streamed strings.Builder
 		mgr3 := env.newManager(ManagerCallbacks{
 			OnLiveUpdate: func(_ context.Context, ev protocol.SessionLiveUpdateEvent) {
-				if ev.SessionID == sid && ev.StreamingMarkdown != "" {
+				if md := liveEventMarkdown(ev); ev.SessionID == sid && md != "" {
 					streamMu.Lock()
-					streamed.WriteString(ev.StreamingMarkdown)
+					streamed.WriteString(md)
 					streamMu.Unlock()
 				}
 			},
@@ -2936,7 +2936,7 @@ func TestBrokerReplayFromBrokerDetachDoesNotAckUndispatchedFrames(t *testing.T) 
 		}
 		waitCondition(t, 5*time.Second, func() bool {
 			st, _ := mgr1.GetSessionLiveState(ctx, "codex", tid, env.projDir, false)
-			return st != nil && strings.Contains(st.StreamingMarkdown, "codex-wait-part1-")
+			return st != nil && strings.Contains(liveStateMarkdown(st), "codex-wait-part1-")
 		}, "codex-wait-part1- before detach")
 
 		mgr1.Detach()
@@ -2987,9 +2987,9 @@ func TestBrokerReplayFromBrokerDetachDoesNotAckUndispatchedFrames(t *testing.T) 
 		var streamed strings.Builder
 		mgr3 := env.newManager(ManagerCallbacks{
 			OnLiveUpdate: func(_ context.Context, ev protocol.SessionLiveUpdateEvent) {
-				if ev.SessionID == tid && ev.StreamingMarkdown != "" {
+				if md := liveEventMarkdown(ev); ev.SessionID == tid && md != "" {
 					streamMu.Lock()
-					streamed.WriteString(ev.StreamingMarkdown)
+					streamed.WriteString(md)
 					streamMu.Unlock()
 				}
 			},
@@ -3538,8 +3538,8 @@ func TestDedicatedBotBrokerIsolationAndDualReattach(t *testing.T) {
 	waitCondition(t, 5*time.Second, func() bool {
 		humanLive, _ := mgr1.GetSessionLiveState(ctx, "agy", humanSID, env.projDir, false)
 		botLive, _ := mgr1.GetSessionLiveState(ctx, "agy", botSID, env.projDir, false)
-		return humanLive != nil && strings.Contains(humanLive.StreamingMarkdown, "part1-") &&
-			botLive != nil && strings.Contains(botLive.StreamingMarkdown, "part1-") &&
+		return humanLive != nil && strings.Contains(liveStateMarkdown(humanLive), "part1-") &&
+			botLive != nil && strings.Contains(liveStateMarkdown(botLive), "part1-") &&
 			brokerHasSession(ctx, env.sockPath, broker.ProcID("codex", ""), humanCodexTID) &&
 			brokerHasSession(ctx, botSock, broker.ProcID("codex", ""), botCodexTID)
 	}, "human and bot wait: turns to emit part1- and Codex sessions persisted in brokers before detach")
@@ -4000,7 +4000,7 @@ func TestCodexMidTurnRestartPart1Part2AndSkillsDurability(t *testing.T) {
 			part1Seen := make(chan uint64, 1)
 			mgr1 := env.newManager(ManagerCallbacks{
 				OnLiveUpdate: func(_ context.Context, ev protocol.SessionLiveUpdateEvent) {
-					if strings.Contains(ev.StreamingMarkdown, "codex-wait-part1-") {
+					if strings.Contains(liveEventMarkdown(ev), "codex-wait-part1-") {
 						select {
 						case part1Seen <- ev.LiveRevision:
 						default:
@@ -4048,8 +4048,8 @@ func TestCodexMidTurnRestartPart1Part2AndSkillsDurability(t *testing.T) {
 					if ev.LiveRevision > maxRev {
 						maxRev = ev.LiveRevision
 					}
-					if ev.StreamingMarkdown != "" {
-						liveSnapshots = append(liveSnapshots, ev.StreamingMarkdown)
+					if md := liveEventMarkdown(ev); md != "" {
+						liveSnapshots = append(liveSnapshots, md)
 					}
 					liveMu.Unlock()
 				},
@@ -4063,8 +4063,8 @@ func TestCodexMidTurnRestartPart1Part2AndSkillsDurability(t *testing.T) {
 			if rpcErr != nil {
 				t.Fatalf("mgr2.GetSessionLiveState after AttachExisting: %v", rpcErr)
 			}
-			if !strings.Contains(restoredLive.StreamingMarkdown, "codex-wait-part1-") {
-				t.Fatalf("expected restored Codex snapshot to preserve codex-wait-part1-, got %q", restoredLive.StreamingMarkdown)
+			if !strings.Contains(liveStateMarkdown(restoredLive), "codex-wait-part1-") {
+				t.Fatalf("expected restored Codex snapshot to preserve codex-wait-part1-, got %q", liveStateMarkdown(restoredLive))
 			}
 			if restoredLive.LiveRevision < revBefore {
 				t.Fatalf("expected restored LiveRevision (%d) >= pre-detach rev (%d)", restoredLive.LiveRevision, revBefore)
@@ -4126,7 +4126,7 @@ func TestBrokerRingOverflowTriggersReplayDegraded(t *testing.T) {
 	part1Seen := make(chan struct{}, 1)
 	mgr1 := env.newManager(ManagerCallbacks{
 		OnLiveUpdate: func(_ context.Context, ev protocol.SessionLiveUpdateEvent) {
-			if strings.Contains(ev.StreamingMarkdown, "part1-") {
+			if strings.Contains(liveEventMarkdown(ev), "part1-") {
 				select {
 				case part1Seen <- struct{}{}:
 				default:
@@ -4245,7 +4245,7 @@ func TestCodexMidTurnStartRestartRecovery(t *testing.T) {
 		var sawDelta bool
 		mgr2 := env.newManager(ManagerCallbacks{
 			OnLiveUpdate: func(_ context.Context, ev protocol.SessionLiveUpdateEvent) {
-				if strings.Contains(ev.StreamingMarkdown, "delayed-turn-ok") {
+				if strings.Contains(liveEventMarkdown(ev), "delayed-turn-ok") {
 					deltaMu.Lock()
 					sawDelta = true
 					deltaMu.Unlock()
@@ -4477,7 +4477,7 @@ func TestDetachDrainsInFlightStdoutBeforeSnapshotSync(t *testing.T) {
 
 	mgr := env.newManager(ManagerCallbacks{
 		OnLiveUpdate: func(_ context.Context, ev protocol.SessionLiveUpdateEvent) {
-			if strings.Contains(ev.StreamingMarkdown, "INFLIGHT-DELTA") {
+			if strings.Contains(liveEventMarkdown(ev), "INFLIGHT-DELTA") {
 				blockedOnce.Do(func() {
 					close(inFlightStarted)
 					<-releaseInFlight
@@ -4701,16 +4701,16 @@ sleep 30
 		if rpcErr != nil {
 			t.Fatalf("GetSessionLiveState(th-A): %v", rpcErr)
 		}
-		if liveA.StreamingMarkdown != "A1-A2" {
-			t.Fatalf("expected th-A to receive full replayed text 'A1-A2', got %q", liveA.StreamingMarkdown)
+		if liveStateMarkdown(liveA) != "A1-A2" {
+			t.Fatalf("expected th-A to receive full replayed text 'A1-A2', got %q", liveStateMarkdown(liveA))
 		}
 
 		liveB, rpcErr := mgr.GetSessionLiveState(ctx, "codex", "th-B", env.projDir, false)
 		if rpcErr != nil {
 			t.Fatalf("GetSessionLiveState(th-B): %v", rpcErr)
 		}
-		if liveB.StreamingMarkdown != "B1-B2-B3" {
-			t.Fatalf("expected th-B to deduplicate already-snapshotted seq<=3 and apply seq=4 ('B1-B2-B3'), got %q", liveB.StreamingMarkdown)
+		if liveStateMarkdown(liveB) != "B1-B2-B3" {
+			t.Fatalf("expected th-B to deduplicate already-snapshotted seq<=3 and apply seq=4 ('B1-B2-B3'), got %q", liveStateMarkdown(liveB))
 		}
 	})
 
@@ -4803,16 +4803,16 @@ sleep 30
 		if rpcErr != nil {
 			t.Fatalf("GetSessionLiveState(s-A): %v", rpcErr)
 		}
-		if liveA.StreamingMarkdown != "A1-A2" {
-			t.Fatalf("expected s-A to receive full replayed text 'A1-A2', got %q", liveA.StreamingMarkdown)
+		if liveStateMarkdown(liveA) != "A1-A2" {
+			t.Fatalf("expected s-A to receive full replayed text 'A1-A2', got %q", liveStateMarkdown(liveA))
 		}
 
 		liveB, rpcErr := mgr.GetSessionLiveState(ctx, "agy", "s-B", env.projDir, false)
 		if rpcErr != nil {
 			t.Fatalf("GetSessionLiveState(s-B): %v", rpcErr)
 		}
-		if liveB.StreamingMarkdown != "B1-B2-B3" {
-			t.Fatalf("expected s-B to deduplicate already-snapshotted seq<=3 and apply seq=4 ('B1-B2-B3'), got %q", liveB.StreamingMarkdown)
+		if liveStateMarkdown(liveB) != "B1-B2-B3" {
+			t.Fatalf("expected s-B to deduplicate already-snapshotted seq<=3 and apply seq=4 ('B1-B2-B3'), got %q", liveStateMarkdown(liveB))
 		}
 	})
 }

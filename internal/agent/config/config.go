@@ -29,7 +29,8 @@ const (
 	ModeControl  = "control"
 	ModeReadOnly = "readonly"
 
-	DefaultRuntimeIdleEvictSec = 1800 // 30 minutes
+	DefaultRuntimeIdleEvictSec = 600 // 10 minutes
+	DefaultMaxResidentProcs    = 4
 
 	DefaultCheckpointMaxFiles      = 20000
 	DefaultCheckpointMaxMB         = 200
@@ -97,6 +98,7 @@ type Config struct {
 	GraceWindowSec      int                  `yaml:"grace_window_sec"`
 	SecretDenyGlobs     []string             `yaml:"secret_deny_globs"`
 	RuntimeIdleEvictSec int                  `yaml:"runtime_idle_evict_sec,omitempty"`
+	MaxResidentProcs    int                  `yaml:"max_resident_procs,omitempty"`
 	Checkpoints         CheckpointConfig     `yaml:"checkpoints,omitempty"`
 	Accounts            AccountsConfig       `yaml:"accounts,omitempty"`
 	UpdateRepo          string                  `yaml:"update_repo,omitempty"`
@@ -162,12 +164,21 @@ func (c *Config) EffectiveAccounts() EffectiveAccountsConfig {
 	return eff
 }
 
-// EffectiveRuntimeIdleEvictSec returns the configured native runtime idle eviction TTL or the 30-minute default.
+// EffectiveRuntimeIdleEvictSec returns the configured native runtime idle eviction TTL or the 10-minute default.
 func (c *Config) EffectiveRuntimeIdleEvictSec() int {
 	if c == nil || c.RuntimeIdleEvictSec <= 0 {
 		return DefaultRuntimeIdleEvictSec
 	}
 	return c.RuntimeIdleEvictSec
+}
+
+// EffectiveMaxResidentProcs returns the configured global maximum number of resident
+// runtime CLI processes before idle LRU eviction triggers (default: 4).
+func (c *Config) EffectiveMaxResidentProcs() int {
+	if c == nil || c.MaxResidentProcs <= 0 {
+		return DefaultMaxResidentProcs
+	}
+	return c.MaxResidentProcs
 }
 
 // EffectiveNetworkConfig resolves the effective machine network acceleration config
@@ -552,6 +563,9 @@ func validateAndApplyDefaults(cfg *Config, strictGlobs bool, sourcePath string) 
 	}
 	if cfg.RuntimeIdleEvictSec <= 0 {
 		cfg.RuntimeIdleEvictSec = DefaultRuntimeIdleEvictSec
+	}
+	if cfg.MaxResidentProcs <= 0 {
+		cfg.MaxResidentProcs = DefaultMaxResidentProcs
 	}
 	if strictGlobs {
 		if err := fspolicy.ValidateSecretDenyGlobs(cfg.SecretDenyGlobs); err != nil {

@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -44,6 +45,7 @@ type Server struct {
 	mu             sync.Mutex
 	ln             net.Listener
 	activeConn     *serverConn
+	connGen        uint64
 	procs          map[string]*managedProc
 	tombstones     []ExitedTombstone
 	zeroProcsSince time.Time
@@ -92,6 +94,20 @@ func NewServer(opts Options) (*Server, error) {
 	}
 	if opts.OrphanEvictTTL <= 0 {
 		opts.OrphanEvictTTL = DefaultOrphanEvictTTL
+	}
+	if opts.OrphanSilentTurnTTL <= 0 {
+		opts.OrphanSilentTurnTTL = DefaultOrphanSilentTurnTTL
+	}
+	if opts.MaxOrphanActiveTurnTTL <= 0 {
+		opts.MaxOrphanActiveTurnTTL = DefaultMaxOrphanActiveTurnTTL
+	}
+	if opts.EnforceProdTTLBounds {
+		if opts.OrphanEvictTTL < MinProdOrphanEvictTTL {
+			opts.OrphanEvictTTL = MinProdOrphanEvictTTL
+		}
+		if opts.MaxOrphanActiveTurnTTL < MinProdMaxOrphanActiveTurnTTL {
+			opts.MaxOrphanActiveTurnTTL = MinProdMaxOrphanActiveTurnTTL
+		}
 	}
 	return &Server{
 		opts:      opts,
@@ -247,8 +263,14 @@ func (s *Server) triggerStop() {
 
 func (s *Server) reaperLoop() {
 	minTTL := s.opts.IdleExitTTL
-	if s.opts.OrphanEvictTTL < minTTL {
-		minTTL = s.opts.OrphanEvictTTL
+	for _, ttl := range []time.Duration{
+		s.opts.OrphanEvictTTL,
+		s.opts.OrphanSilentTurnTTL,
+		s.opts.MaxOrphanActiveTurnTTL,
+	} {
+		if ttl > 0 && ttl < minTTL {
+			minTTL = ttl
+		}
 	}
 	tick := minTTL / 4
 	if tick < 20*time.Millisecond {
@@ -276,26 +298,45 @@ func (s *Server) reapOnce(now time.Time) {
 	shouldIdleExit := false
 
 	s.mu.Lock()
+	// s.mu serializes reapOnce with handleConn (which promotes a new controller,
+	// increments s.connGen, and clears s.disconnectedAt), so an active reconnect
+	// atomically cancels orphan eviction.
 	if len(s.procs) == 0 {
 		if s.activeConn == nil && !s.zeroProcsSince.IsZero() && now.Sub(s.zeroProcsSince) >= s.opts.IdleExitTTL {
 			s.stopped = true
 			shouldIdleExit = true
 		}
-	} else if s.activeConn == nil && !s.disconnectedAt.IsZero() && now.Sub(s.disconnectedAt) >= s.opts.OrphanEvictTTL {
+	} else if s.activeConn == nil && !s.disconnectedAt.IsZero() {
+		disconnectedFor := now.Sub(s.disconnectedAt)
 		for id, p := range s.procs {
+			var evictReason string
 			if !p.hasActiveTurn() {
-				sessionIDs, _ := p.exitMetadata()
-				p.setIntentionalKill()
-				delete(s.procs, id)
-				s.recordTombstoneLocked(ExitedTombstone{
-					ProcID:     p.procID,
-					AgentType:  p.agentType,
-					SessionIDs: sessionIDs,
-					ExitErr:    "evicted: orphan idle timeout",
-					ExitedAt:   now.Unix(),
-				})
-				orphanEvict = append(orphanEvict, p)
+				if disconnectedFor >= s.opts.OrphanEvictTTL {
+					evictReason = "evicted: orphan idle timeout"
+				}
+			} else {
+				// Two-tier hard cap for orphaned active turns so a crashed/migrated
+				// controller with stale active_turn=true can never leak processes forever.
+				if disconnectedFor >= s.opts.MaxOrphanActiveTurnTTL {
+					evictReason = "evicted: orphan active turn hard timeout"
+				} else if disconnectedFor >= s.opts.OrphanEvictTTL && now.Sub(p.lastStdoutTime()) >= s.opts.OrphanSilentTurnTTL {
+					evictReason = "evicted: orphan silent active turn timeout"
+				}
 			}
+			if evictReason == "" {
+				continue
+			}
+			sessionIDs, _ := p.exitMetadata()
+			p.setIntentionalKill()
+			delete(s.procs, id)
+			s.recordTombstoneLocked(ExitedTombstone{
+				ProcID:     p.procID,
+				AgentType:  p.agentType,
+				SessionIDs: sessionIDs,
+				ExitErr:    evictReason,
+				ExitedAt:   now.Unix(),
+			})
+			orphanEvict = append(orphanEvict, p)
 		}
 		if len(orphanEvict) > 0 && len(s.procs) == 0 {
 			s.zeroProcsSince = now
@@ -351,21 +392,26 @@ type queuedEvent struct {
 }
 
 type serverConn struct {
-	conn         net.Conn
-	writeMu      sync.Mutex
-	eventMu      sync.Mutex
-	eventBytes   int
-	eventsClosed bool
-	eventCh      chan queuedEvent
-	eventSpaceCh chan struct{}
-	done         chan struct{}
-	closeOnce    sync.Once
-	writerDone   chan struct{}
+	conn          net.Conn
+	br            *bufio.Reader
+	bw            *bufio.Writer
+	useFastStdout bool
+	writeMu       sync.Mutex
+	eventMu       sync.Mutex
+	eventBytes    int
+	eventsClosed  bool
+	eventCh       chan queuedEvent
+	eventSpaceCh  chan struct{}
+	done          chan struct{}
+	closeOnce     sync.Once
+	writerDone    chan struct{}
 }
 
 func newServerConn(conn net.Conn) *serverConn {
 	return &serverConn{
 		conn:         conn,
+		br:           bufio.NewReaderSize(conn, 64*1024),
+		bw:           bufio.NewWriterSize(conn, 64*1024),
 		eventCh:      make(chan queuedEvent, eventChannelSize),
 		eventSpaceCh: make(chan struct{}, 1),
 		done:         make(chan struct{}),
@@ -427,13 +473,88 @@ func (sc *serverConn) closeWrite() {
 func (sc *serverConn) writeSync(msg wireMessage) error {
 	sc.writeMu.Lock()
 	_ = sc.conn.SetWriteDeadline(time.Now().Add(connWriteTimeout))
-	err := writeWireFrame(sc.conn, msg)
+	err := writeWireFrame(sc.bw, msg)
+	if err == nil {
+		err = sc.bw.Flush()
+	}
 	_ = sc.conn.SetWriteDeadline(time.Time{})
 	sc.writeMu.Unlock()
 	if err != nil && !isWireEncodeError(err) {
 		sc.Close()
 	}
 	return err
+}
+
+func (sc *serverConn) writeEventBatch(first queuedEvent) bool {
+	sc.writeMu.Lock()
+	_ = sc.conn.SetWriteDeadline(time.Now().Add(connWriteTimeout))
+	err := writeWireFrame(sc.bw, first.msg)
+	if err != nil {
+		_ = sc.conn.SetWriteDeadline(time.Time{})
+		sc.writeMu.Unlock()
+		if first.onUndelivered != nil {
+			first.onUndelivered()
+		}
+		if !isWireEncodeError(err) {
+			sc.Close()
+			return false
+		}
+		return true
+	}
+
+	// Drain up to 31 immediately queued events into the same bufio.Writer buffer
+	// before flushing so bursty streaming stdout coalesces UDS write syscalls.
+	var pendingCallbacks []func()
+	if first.onUndelivered != nil {
+		pendingCallbacks = append(pendingCallbacks, first.onUndelivered)
+	}
+	for batch := 1; batch < 32; batch++ {
+		select {
+		case <-sc.done:
+			goto flushNow
+		case next := <-sc.eventCh:
+			sc.eventMu.Lock()
+			sc.eventBytes -= next.size
+			if sc.eventBytes < 0 {
+				sc.eventBytes = 0
+			}
+			sc.eventMu.Unlock()
+			sc.signalEventSpace()
+			if wErr := writeWireFrame(sc.bw, next.msg); wErr != nil {
+				if next.onUndelivered != nil {
+					next.onUndelivered()
+				}
+				if !isWireEncodeError(wErr) {
+					_ = sc.conn.SetWriteDeadline(time.Time{})
+					sc.writeMu.Unlock()
+					for _, cb := range pendingCallbacks {
+						cb()
+					}
+					sc.Close()
+					return false
+				}
+				continue
+			}
+			if next.onUndelivered != nil {
+				pendingCallbacks = append(pendingCallbacks, next.onUndelivered)
+			}
+		default:
+			goto flushNow
+		}
+	}
+
+flushNow:
+	flushErr := sc.bw.Flush()
+	_ = sc.conn.SetWriteDeadline(time.Time{})
+	sc.writeMu.Unlock()
+	if flushErr != nil {
+		for _, cb := range pendingCallbacks {
+			cb()
+		}
+		sc.Close()
+		return false
+	}
+	return true
 }
 
 func (sc *serverConn) writeResp(reqID uint64, payload any, respErr error) error {
@@ -461,7 +582,7 @@ func (sc *serverConn) enqueueEvent(msg wireMessage) bool {
 }
 
 func (sc *serverConn) enqueueEventWithCallback(msg wireMessage, onUndelivered func()) bool {
-	size := len(msg.Payload) + 64
+	size := len(msg.Payload) + len(msg.fastLine) + len(msg.fastProcID) + 64
 	ev := queuedEvent{
 		msg:           msg,
 		size:          size,
@@ -553,15 +674,9 @@ func (sc *serverConn) startEventWriter() {
 				default:
 				}
 
-				if err := sc.writeSync(ev.msg); err != nil {
-					if ev.onUndelivered != nil {
-						ev.onUndelivered()
-					}
-					if !isWireEncodeError(err) {
-						sc.Close()
-						sc.drainUndeliveredEvents()
-						return
-					}
+				if !sc.writeEventBatch(ev) {
+					sc.drainUndeliveredEvents()
+					return
 				}
 			}
 		}
@@ -578,7 +693,7 @@ func (s *Server) handleConn(raw net.Conn) {
 	defer sc.Close()
 
 	_ = raw.SetReadDeadline(time.Now().Add(helloReadTimeout))
-	firstMsg, err := readWireFrame(raw)
+	firstMsg, err := readWireFrame(sc.br)
 	if err != nil {
 		return
 	}
@@ -599,6 +714,7 @@ func (s *Server) handleConn(raw net.Conn) {
 		_ = sc.writeResp(firstMsg.ReqID, nil, fmt.Errorf("unsupported protocol_version %d (server supports %d)", hello.ProtocolVersion, ProtocolVersion))
 		return
 	}
+	sc.useFastStdout = hasCapabilityToken(hello.Capabilities, CapabilityBinaryStdoutFrame)
 
 	// Read-only status probes return a point-in-time BrokerStatus snapshot without
 	// displacing the active controller connection or draining exited tombstones.
@@ -635,6 +751,7 @@ func (s *Server) handleConn(raw net.Conn) {
 	}
 	oldConn = s.activeConn
 	s.activeConn = sc
+	s.connGen++
 	s.disconnectedAt = time.Time{}
 	tombstones = s.tombstones
 	s.tombstones = nil
@@ -696,8 +813,9 @@ func (s *Server) handleConn(raw net.Conn) {
 		s.mu.Unlock()
 	}()
 
+	var readScratch []byte
 	for {
-		msg, err := readWireFrame(raw)
+		msg, err := readWireFrameInto(sc.br, &readScratch, nil)
 		if err != nil {
 			return
 		}
@@ -1024,10 +1142,12 @@ type managedProc struct {
 	stderrDone    chan struct{}
 	done          chan struct{}
 	killOnce      sync.Once
+	lastStdoutAt  atomic.Int64
 
 	mu              sync.Mutex
 	initResult      json.RawMessage
 	sessions        map[string]json.RawMessage
+	sessionsBytes   int
 	stderrBuf       bytes.Buffer
 	intentionalKill bool
 }
@@ -1062,14 +1182,15 @@ func startManagedProc(spec resolvedSpawnSpec) (*managedProc, error) {
 		return nil, fmt.Errorf("start %s: %w", spec.Binary, err)
 	}
 
-	return &managedProc{
+	now := time.Now()
+	mp := &managedProc{
 		procID:      spec.ProcID,
 		agentType:   spec.AgentType,
 		appDataDir:  spec.AppDataDir,
 		binary:      spec.Binary,
 		cmd:         cmd,
 		pid:         cmd.Process.Pid,
-		startedAt:   time.Now().Unix(),
+		startedAt:   now.Unix(),
 		stdin:       stdin,
 		stdout:      stdout,
 		stderr:      stderr,
@@ -1079,7 +1200,32 @@ func startManagedProc(spec resolvedSpawnSpec) (*managedProc, error) {
 		stderrDone:  make(chan struct{}),
 		done:        make(chan struct{}),
 		sessions:    make(map[string]json.RawMessage),
-	}, nil
+	}
+	mp.lastStdoutAt.Store(now.UnixNano())
+	return mp, nil
+}
+
+func (p *managedProc) lastStdoutTime() time.Time {
+	ns := p.lastStdoutAt.Load()
+	if ns <= 0 {
+		if p.startedAt > 0 {
+			return time.Unix(p.startedAt, 0)
+		}
+		return time.Time{}
+	}
+	return time.Unix(0, ns)
+}
+
+func (p *managedProc) isDone() bool {
+	if p == nil || p.done == nil {
+		return true
+	}
+	select {
+	case <-p.done:
+		return true
+	default:
+		return false
+	}
 }
 
 func (p *managedProc) startIO(s *Server) {
@@ -1220,20 +1366,35 @@ func (p *managedProc) stderrLoop(s *Server) {
 
 func (p *managedProc) stdoutLoop(s *Server) {
 	reader := bufio.NewReaderSize(p.stdout, 64*1024)
+	var lineBuf []byte
 	var readErr error
 	for {
-		line, oversized, err := readLineLimited(reader, maxChildRPCLineBytes)
+		var line []byte
+		var oversized bool
+		var err error
+		line, oversized, err = readLineLimitedInto(reader, lineBuf[:0], maxChildRPCLineBytes)
+		if cap(line) <= 64*1024 {
+			lineBuf = line
+		} else {
+			lineBuf = nil
+		}
 		if !oversized && len(line) > 0 {
-			trimmed := bytes.TrimSpace(line)
-			if len(trimmed) > 0 && trimmed[0] == '{' && json.Valid(trimmed) {
-				frame := p.buf.AppendStdout(trimmed)
+			p.lastStdoutAt.Store(time.Now().UnixNano())
+			if frame, ok := p.buf.AppendStdoutValidated(line); ok {
 				if sc := s.currentConn(); sc != nil {
-					payload, mErr := json.Marshal(stdoutEventPayload{
+					if sc.useFastStdout {
+						sc.enqueueEvent(wireMessage{
+							Type:       msgTypeEventStdout,
+							fastStdout: true,
+							fastProcID: p.procID,
+							fastSeq:    frame.Seq,
+							fastLine:   frame.Line,
+						})
+					} else if payload, mErr := json.Marshal(stdoutEventPayload{
 						ProcID: p.procID,
 						Seq:    frame.Seq,
 						Line:   frame.Line,
-					})
-					if mErr == nil {
+					}); mErr == nil {
 						sc.enqueueEvent(wireMessage{
 							Type:    msgTypeEventStdout,
 							Payload: payload,
@@ -1284,17 +1445,30 @@ func (p *managedProc) upsertSession(sessionID string, meta json.RawMessage) {
 	if len(trimmed) == 0 {
 		trimmed = json.RawMessage("{}")
 	}
-	if !json.Valid(trimmed) {
+	if len(trimmed) > maxSessionMetaBytes || !json.Valid(trimmed) {
 		return
 	}
 	p.mu.Lock()
+	prevLen := len(p.sessions[sessionID])
+	nextTotal := p.sessionsBytes - prevLen + len(trimmed)
+	if nextTotal > maxProcTotalSessionsMetaBytes {
+		p.mu.Unlock()
+		return
+	}
 	p.sessions[sessionID] = cloneRaw(trimmed)
+	p.sessionsBytes = nextTotal
 	p.mu.Unlock()
 }
 
 func (p *managedProc) deleteSession(sessionID string) {
 	p.mu.Lock()
-	delete(p.sessions, sessionID)
+	if prev, ok := p.sessions[sessionID]; ok {
+		p.sessionsBytes -= len(prev)
+		if p.sessionsBytes < 0 {
+			p.sessionsBytes = 0
+		}
+		delete(p.sessions, sessionID)
+	}
 	p.mu.Unlock()
 }
 
@@ -1367,38 +1541,55 @@ func (p *managedProc) snapshot() ProcSnapshot {
 	}
 }
 
+func safeKillPGID(pid int, sig syscall.Signal) bool {
+	if pid <= 1 || pid == os.Getpid() || pid == os.Getppid() {
+		return false
+	}
+	_ = syscall.Kill(-pid, sig)
+	return true
+}
+
 func (p *managedProc) terminate(ctx context.Context) {
 	p.killOnce.Do(func() {
 		p.stopStdin()
 
+		if p.isDone() {
+			return
+		}
 		waitGrace := func(d time.Duration) bool {
+			if p.isDone() {
+				return true
+			}
 			timer := time.NewTimer(d)
 			defer timer.Stop()
 			select {
 			case <-p.done:
 				return true
 			case <-timer.C:
-				return false
+				return p.isDone()
 			}
 		}
 
 		if waitGrace(800 * time.Millisecond) {
 			return
 		}
-		if p.pid > 0 {
-			_ = syscall.Kill(-p.pid, syscall.SIGINT)
+		if !p.isDone() {
+			safeKillPGID(p.pid, syscall.SIGINT)
 		}
 		if waitGrace(1500 * time.Millisecond) {
 			return
 		}
-		if p.pid > 0 {
-			_ = syscall.Kill(-p.pid, syscall.SIGTERM)
+		if !p.isDone() {
+			safeKillPGID(p.pid, syscall.SIGTERM)
 		}
 		if waitGrace(1500 * time.Millisecond) {
 			return
 		}
-		if p.pid > 0 {
-			_ = syscall.Kill(-p.pid, syscall.SIGKILL)
+		if !p.isDone() {
+			safeKillPGID(p.pid, syscall.SIGKILL)
+		}
+		if p.isDone() {
+			return
 		}
 		killTimer := time.NewTimer(2 * time.Second)
 		defer killTimer.Stop()
@@ -1411,7 +1602,10 @@ func (p *managedProc) terminate(ctx context.Context) {
 }
 
 func readLineLimited(r *bufio.Reader, maxBytes int) ([]byte, bool, error) {
-	var buf []byte
+	return readLineLimitedInto(r, nil, maxBytes)
+}
+
+func readLineLimitedInto(r *bufio.Reader, buf []byte, maxBytes int) ([]byte, bool, error) {
 	oversized := false
 	for {
 		frag, err := r.ReadSlice('\n')

@@ -981,6 +981,158 @@ func (d *ACPDriver) EvictIdleProcess(ctx context.Context, idleTTL time.Duration)
 	}
 }
 
+func formatACPProcKey(k acpConnKey) string {
+	if k.botBroker {
+		return "bot:" + k.dirKey
+	}
+	return "human:" + k.dirKey
+}
+
+func parseACPProcKey(procKey string) (acpConnKey, bool) {
+	if strings.HasPrefix(procKey, "bot:") {
+		return acpConnKey{dirKey: strings.TrimPrefix(procKey, "bot:"), botBroker: true}, true
+	}
+	if strings.HasPrefix(procKey, "human:") {
+		return acpConnKey{dirKey: strings.TrimPrefix(procKey, "human:"), botBroker: false}, true
+	}
+	return acpConnKey{}, false
+}
+
+// ResidentProcesses returns snapshots of all live ACP child processes managed by this driver.
+func (d *ACPDriver) ResidentProcesses() []ResidentProcessInfo {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.conns) == 0 {
+		return nil
+	}
+	out := make([]ResidentProcessInfo, 0, len(d.conns))
+	for k, entry := range d.conns {
+		if entry == nil || entry.conn == nil {
+			continue
+		}
+		select {
+		case <-entry.conn.Done():
+			continue
+		default:
+		}
+		busy := entry.inUse > 0
+		var sids []string
+		for sid, meta := range d.sessions {
+			if meta == nil || meta.conn != entry.conn {
+				continue
+			}
+			sids = append(sids, sid)
+			if meta.activeTurn {
+				busy = true
+			}
+		}
+		if !busy {
+			for _, pr := range d.pending {
+				if pr == nil {
+					continue
+				}
+				if pr.sessionID == "" {
+					busy = true
+					break
+				}
+				if meta, ok := d.sessions[pr.sessionID]; ok && meta != nil && meta.conn == entry.conn {
+					busy = true
+					break
+				}
+			}
+		}
+		out = append(out, ResidentProcessInfo{
+			ProcKey:    formatACPProcKey(k),
+			AgentType:  d.opts.AgentType,
+			AppDataDir: k.dirKey,
+			BotBroker:  k.botBroker,
+			LastUsedAt: entry.lastUsedAt,
+			InUse:      entry.inUse,
+			Busy:       busy,
+			SessionIDs: sids,
+		})
+	}
+	return out
+}
+
+// EvictIdleProcessByKey evicts a single idle ACP process identified by procKey when it
+// has zero in-flight RPCs, zero active turns, zero pending interactions, and no bound
+// sessions outside expectedSessionIDs.
+func (d *ACPDriver) EvictIdleProcessByKey(ctx context.Context, procKey string, expectedSessionIDs []string) (bool, []string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	k, ok := parseACPProcKey(procKey)
+	if !ok {
+		return false, nil
+	}
+	expectedSet := make(map[string]struct{}, len(expectedSessionIDs))
+	for _, sid := range expectedSessionIDs {
+		expectedSet[sid] = struct{}{}
+	}
+
+	d.mu.Lock()
+	entry := d.conns[k]
+	if entry == nil || entry.conn == nil || entry.inUse > 0 {
+		d.mu.Unlock()
+		return false, nil
+	}
+	var sessionIDs []string
+	for sid, meta := range d.sessions {
+		if meta == nil || meta.conn != entry.conn {
+			continue
+		}
+		if _, expected := expectedSet[sid]; !expected {
+			// A new session attached to this process after Manager's snapshot; abort eviction.
+			d.mu.Unlock()
+			return false, nil
+		}
+		if meta.activeTurn {
+			d.mu.Unlock()
+			return false, nil
+		}
+		sessionIDs = append(sessionIDs, sid)
+	}
+	for _, pr := range d.pending {
+		if pr == nil {
+			continue
+		}
+		if pr.sessionID == "" {
+			d.mu.Unlock()
+			return false, nil
+		}
+		if meta, exists := d.sessions[pr.sessionID]; exists && meta != nil && meta.conn == entry.conn {
+			d.mu.Unlock()
+			return false, nil
+		}
+	}
+	// Atomically drop all idle session metadata (including autoApproveTools) and the conn entry.
+	for _, sid := range sessionIDs {
+		if meta := d.sessions[sid]; meta != nil {
+			meta.autoApproveTools = false
+			meta.toolApprovalMode = ToolApprovalNone
+		}
+		delete(d.sessions, sid)
+		delete(d.sessionCommands, sid)
+	}
+	conn := entry.conn
+	delete(d.conns, k)
+	humanUnreg := d.brokerUnregisterFn
+	botUnreg := d.brokerBotUnregisterFn
+	d.mu.Unlock()
+
+	if conn.IsBrokerBacked() {
+		if bc := conn.BrokerClient(); bc != nil {
+			for _, sid := range sessionIDs {
+				_ = bc.DeleteSession(conn.BrokerProcID(), sid)
+			}
+		}
+	}
+	unregisterBrokerConn(conn, humanUnreg, botUnreg)
+	_ = conn.Close(ctx)
+	return true, sessionIDs
+}
+
 func (d *ACPDriver) invalidateCatalogLocked() {
 	d.catalog = nil
 	d.catalogFetchedAt = time.Time{}

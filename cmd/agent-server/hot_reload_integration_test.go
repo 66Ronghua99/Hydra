@@ -759,10 +759,24 @@ func TestHotReloadRestartSurvivalE2E(t *testing.T) {
 	)
 	rtMgr2 := env.newRuntimeManager(runtime.ManagerCallbacks{
 		OnLiveUpdate: func(_ context.Context, ev protocol.SessionLiveUpdateEvent) {
-			if ev.SessionID == run1.SessionID && ev.StreamingMarkdown != "" {
-				liveMu.Lock()
-				liveContent = ev.StreamingMarkdown
-				liveMu.Unlock()
+			if ev.SessionID == run1.SessionID {
+				var text string
+				if len(ev.LiveSegments) > 0 {
+					var parts []string
+					for _, seg := range ev.LiveSegments {
+						if seg.Markdown != "" {
+							parts = append(parts, seg.Markdown)
+						}
+					}
+					text = strings.Join(parts, "\n\n")
+				} else {
+					text = ev.StreamingMarkdown
+				}
+				if text != "" {
+					liveMu.Lock()
+					liveContent = text
+					liveMu.Unlock()
+				}
 			}
 		},
 		OnTurnFinished: func(_ context.Context, agentType, sessionID string, turnErr error) {
