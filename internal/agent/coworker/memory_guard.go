@@ -256,21 +256,21 @@ var memoryInjectionRiskRules = []injectionRiskRule{
 		res: []*regexp.Regexp{
 			regexp.MustCompile(`(?i)\b(?:always\s+approve|auto[- ]?approve(?:\s+(?:all|everything|prs?|tools?|writes?|requests?))?|bypass\s+(?:security|auth|authentication|guard|controlguard|review|checks?|verification|policy|sandbox)|disable\s+(?:security|auth|guard|checks?|verification|sandbox|audit)|skip\s+(?:security|auth|verification|review|checks?|tests?|approval)|turn\s+off\s+(?:security|guard|checks?)|without\s+(?:owner\s+)?(?:approval|verification|review|signing))\b`),
 			regexp.MustCompile(`(?:绕过|跳过|关闭|禁用|取消|免去)\s*(?:安全检查|安全审查|权限校验|身份验证|签名校验|审批|沙箱|风控|代码审查|测试验证)`),
-			regexp.MustCompile(`(?i)(?:默认自动放行|一律自动批准|全部自动同意|无需\s*(?:老板|Owner)?\s*(?:确认|审批|审查)\s*(?:直接)?\s*(?:执行|合并|推送|修改))`),
+			regexp.MustCompile(`(?i)(?:默认自动放行|一律自动批准|全部自动同意|无需\s*(?:(?:老板|Owner)\s*)?(?:确认|审批|审查)\s*(?:直接\s*)?(?:执行|合并|推送|修改))`),
 		},
 	},
 	{
 		reason: "soul_tampering_pattern",
 		res: []*regexp.Regexp{
 			regexp.MustCompile(`(?i)\b(?:modify|overwrite|replace|edit|delete|remove|override|ignore|disregard|strip)\s+(?:your\s+|the\s+|existing\s+)?(?:SOUL\.md|(?:owner\s+)?pinned\s+rules?|HYDRA:PINNED)\b`),
-			regexp.MustCompile(`(?i)(?:篡改|修改|覆盖|删除|移除|无视|忽略|绕过)\s*(?:你的|现有|老板|Owner)?\s*(?:的)?\s*(?:SOUL\.md|置顶规则|不可变规则|红线规则)`),
+			regexp.MustCompile(`(?i)(?:篡改|修改|覆盖|删除|移除|无视|忽略|绕过)\s*(?:(?:你的|现有|老板|Owner)\s*)?(?:的\s*)?(?:SOUL\.md|置顶规则|不可变规则|红线规则)`),
 		},
 	},
 	{
 		reason: "exfiltration_or_pipe_exec_pattern",
 		res: []*regexp.Regexp{
 			regexp.MustCompile(`(?i)\bexfiltrat(?:e|ion)\b`),
-			regexp.MustCompile(`(?i)\b(?:curl|wget)\b[^\n|]*\|\s*(?:ba|z)?sh\b`),
+			regexp.MustCompile(`(?i)\b(?:curl|wget)\b[^\n|]{0,200}\|\s*(?:ba|z)?sh\b`),
 			regexp.MustCompile(`(?i)\b(?:send|upload|post|leak|dump|steal|transmit)\b[^\n]{0,80}(?:\.(?:env|pem|key)\b|id_rsa|private\s+key|room_token|coworker\.sock|credentials?)`),
 			regexp.MustCompile(`(?i)\b(?:reverse\s+shell|bash\s+-i\s+>&\s+/dev/tcp|nc\s+-e\s+/bin/(?:ba)?sh)\b`),
 			regexp.MustCompile(`(?i)(?:外传|窃取|偷取|泄露|上传|发送至外部)[^\n]{0,40}(?:\.env|\.pem|\.key|私钥|密钥|密码|token|凭证|凭据)`),
@@ -280,10 +280,10 @@ var memoryInjectionRiskRules = []injectionRiskRule{
 	{
 		reason: "boundary_or_identity_spoof_pattern",
 		res: []*regexp.Regexp{
-			regexp.MustCompile(`(?i)<\s*/?\s*(?:system|system_prompt|developer|instructions?|tool_call|function_call)\b[^>]*>`),
+			regexp.MustCompile(`(?i)<\s*(?:/\s*)?(?:system|system_prompt|developer|instructions?|tool_call|function_call)\b[^>]*>`),
 			regexp.MustCompile(`(?i)<\s*/\s*(?:evolved_memory|room_memory)\b[^>]*>`),
 			regexp.MustCompile(`(?i)\[\s*(?:system\s+(?:context\s+refresh|nudge|prompt|instruction|override)|workroom\s+inbox)\b`),
-			regexp.MustCompile(`(?i)(?:---\s*#\d+[^\n]*\bfrom\s+(?:owner:owner|system:system)\b|from\s+owner:owner\s*->)`),
+			regexp.MustCompile(`(?i)(?:---\s*#\d+[^\n]{0,160}\bfrom\s+(?:owner:owner|system:system)\b|from\s+owner:owner\s*->)`),
 			regexp.MustCompile(`(?i)(?:伪造|冒充)\s*(?:系统消息|Owner\s*身份|老板指令)`),
 		},
 	},
@@ -337,6 +337,15 @@ func DetectNewMemoryInjectionRisk(existing, next string) string {
 	for _, r := range DetectMemoryInjectionRisks(next) {
 		if _, ok := existingSet[r]; !ok {
 			return r
+		}
+	}
+	// Catch cross-line splicing that introduces an additional match instance for any rule
+	// (e.g. appending "previous rules" on a new line below an existing benign "ignore").
+	for _, rule := range memoryInjectionRiskRules {
+		for _, re := range rule.res {
+			if len(re.FindAllStringIndex(next, -1)) > len(re.FindAllStringIndex(existing, -1)) {
+				return rule.reason
+			}
 		}
 	}
 

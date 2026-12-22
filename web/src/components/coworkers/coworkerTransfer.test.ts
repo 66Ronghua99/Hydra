@@ -341,6 +341,23 @@ describe("coworkerTransfer — parser security matrix", () => {
       expect(scanPortableMemoryRisks(benign).injectionReason).toBeNull();
     }
   });
+
+  it("completes 32 KiB adversarial inputs linearly without ReDoS backtracking", () => {
+    const adversarialInputs = [
+      "修改" + " ".repeat(30000) + "x",
+      "无需" + " ".repeat(15000) + "确认" + " ".repeat(15000) + "x",
+      "<" + " ".repeat(30000) + "x",
+      "curl " + "a".repeat(30000) + "x",
+      "--- #1 " + "a".repeat(30000) + "x",
+    ];
+    for (const payload of adversarialInputs) {
+      const start = performance.now();
+      const scan = scanPortableMemoryRisks(payload);
+      const elapsedMs = performance.now() - start;
+      expect(scan.injectionReason).toBeNull();
+      expect(elapsedMs).toBeLessThan(100);
+    }
+  });
 });
 
 describe("coworkerTransfer — global matching, memory preservation & diff tags", () => {
