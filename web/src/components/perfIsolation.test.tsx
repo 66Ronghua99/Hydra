@@ -36,6 +36,7 @@ import { SessionChatView } from "../views/SessionChatView.js";
 import { TabVisibilityContext } from "../workbench/tabVisibilityContext.js";
 import {
   MAX_KEEP_ALIVE_TABS_PER_PANE,
+  isKeepAliveEligibleTab,
   reconcileKeepAliveTabIds,
 } from "../workbench/workbenchState.js";
 
@@ -265,37 +266,92 @@ describe("PR-F1 React.memo isolation boundaries", () => {
 });
 
 describe("reconcileKeepAliveTabIds (bounded per-pane LRU keep-alive)", () => {
-  it("caps mounted tabs at MAX_KEEP_ALIVE_TABS_PER_PANE, promotes active, and evicts closed tabs", () => {
+  it("caps heavy timeline tabs (coworkers/session) at MAX_KEEP_ALIVE_TABS_PER_PANE, promotes active, and evicts closed tabs", () => {
     expect(MAX_KEEP_ALIVE_TABS_PER_PANE).toBe(4);
-    const tabs = ["t1", "t2", "t3", "t4", "t5"].map((id) => ({ id }));
+    const tabs = [
+      { id: "coworkers", kind: "coworkers" as const },
+      { id: "s1", kind: "session" as const },
+      { id: "s2", kind: "session" as const },
+      { id: "s3", kind: "session" as const },
+      { id: "s4", kind: "session" as const },
+    ];
 
-    let keep = reconcileKeepAliveTabIds([], tabs, "t1");
-    expect(keep).toEqual(["t1"]);
+    let keep = reconcileKeepAliveTabIds([], tabs, "coworkers");
+    expect(keep).toEqual(["coworkers"]);
 
-    keep = reconcileKeepAliveTabIds(keep, tabs, "t2");
-    keep = reconcileKeepAliveTabIds(keep, tabs, "t3");
-    keep = reconcileKeepAliveTabIds(keep, tabs, "t4");
-    expect(keep).toEqual(["t1", "t2", "t3", "t4"]);
+    keep = reconcileKeepAliveTabIds(keep, tabs, "s1");
+    keep = reconcileKeepAliveTabIds(keep, tabs, "s2");
+    keep = reconcileKeepAliveTabIds(keep, tabs, "s3");
+    expect(keep).toEqual(["coworkers", "s1", "s2", "s3"]);
 
-    // Activating t1 promotes it to MRU so t2 becomes LRU.
-    keep = reconcileKeepAliveTabIds(keep, tabs, "t1");
-    expect(keep).toEqual(["t2", "t3", "t4", "t1"]);
+    // Activating coworkers promotes it to MRU so s1 becomes LRU.
+    keep = reconcileKeepAliveTabIds(keep, tabs, "coworkers");
+    expect(keep).toEqual(["s1", "s2", "s3", "coworkers"]);
 
-    // Adding t5 evicts LRU (t2).
-    keep = reconcileKeepAliveTabIds(keep, tabs, "t5");
-    expect(keep).toEqual(["t3", "t4", "t1", "t5"]);
+    // Adding s4 evicts LRU (s1).
+    keep = reconcileKeepAliveTabIds(keep, tabs, "s4");
+    expect(keep).toEqual(["s2", "s3", "coworkers", "s4"]);
 
     // No-op update returns the exact same array reference.
-    const sameRef = reconcileKeepAliveTabIds(keep, tabs, "t5");
+    const sameRef = reconcileKeepAliveTabIds(keep, tabs, "s4");
     expect(sameRef).toBe(keep);
 
-    // Closing t4 immediately removes it from the keep-alive set.
+    // Closing s3 immediately removes it from the keep-alive set.
     const afterClose = reconcileKeepAliveTabIds(
       keep,
-      tabs.filter((t) => t.id !== "t4"),
-      "t5"
+      tabs.filter((t) => t.id !== "s3"),
+      "s4"
     );
-    expect(afterClose).toEqual(["t3", "t1", "t5"]);
+    expect(afterClose).toEqual(["s2", "coworkers", "s4"]);
+  });
+
+  it("unmounts lightweight tabs (inbox/project/file/diff/tasks) immediately on deactivation while keeping coworkers/session alive", () => {
+    expect(isKeepAliveEligibleTab({ kind: "coworkers" })).toBe(true);
+    expect(isKeepAliveEligibleTab({ kind: "session" })).toBe(true);
+    expect(isKeepAliveEligibleTab({ kind: "inbox" })).toBe(false);
+    expect(isKeepAliveEligibleTab({ kind: "project" })).toBe(false);
+    expect(isKeepAliveEligibleTab({ kind: "file" })).toBe(false);
+    expect(isKeepAliveEligibleTab({ kind: "diff" })).toBe(false);
+    expect(isKeepAliveEligibleTab({ kind: "tasks" })).toBe(false);
+
+    const mixedTabs = [
+      { id: "inbox", kind: "inbox" as const },
+      { id: "project:p1", kind: "project" as const },
+      { id: "file:f1", kind: "file" as const },
+      { id: "diff:d1", kind: "diff" as const },
+      { id: "tasks", kind: "tasks" as const },
+      { id: "coworkers", kind: "coworkers" as const },
+      { id: "s1", kind: "session" as const },
+    ];
+
+    // Active inbox tab mounts when active...
+    let keep = reconcileKeepAliveTabIds([], mixedTabs, "inbox");
+    expect(keep).toEqual(["inbox"]);
+
+    // ...and unmounts immediately when switching to session s1 (prevents duplicate DOM previews).
+    keep = reconcileKeepAliveTabIds(keep, mixedTabs, "s1");
+    expect(keep).toEqual(["s1"]);
+
+    // Switching through project -> file -> diff -> tasks -> coworkers:
+    // s1 stays alive, every lightweight tab unmounts as soon as it becomes inactive.
+    keep = reconcileKeepAliveTabIds(keep, mixedTabs, "project:p1");
+    expect(keep).toEqual(["s1", "project:p1"]);
+
+    keep = reconcileKeepAliveTabIds(keep, mixedTabs, "file:f1");
+    expect(keep).toEqual(["s1", "file:f1"]);
+
+    keep = reconcileKeepAliveTabIds(keep, mixedTabs, "diff:d1");
+    expect(keep).toEqual(["s1", "diff:d1"]);
+
+    keep = reconcileKeepAliveTabIds(keep, mixedTabs, "tasks");
+    expect(keep).toEqual(["s1", "tasks"]);
+
+    keep = reconcileKeepAliveTabIds(keep, mixedTabs, "coworkers");
+    expect(keep).toEqual(["s1", "coworkers"]);
+
+    // Switching back to inbox keeps both s1 & coworkers alive while mounting inbox as active.
+    keep = reconcileKeepAliveTabIds(keep, mixedTabs, "inbox");
+    expect(keep).toEqual(["s1", "coworkers", "inbox"]);
   });
 });
 

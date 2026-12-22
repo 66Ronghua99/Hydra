@@ -17,26 +17,38 @@ export const DEFAULT_SPLIT_RATIO = 0.5;
 export const MAX_KEEP_ALIVE_TABS_PER_PANE = 4;
 
 /**
+ * Only heavy stateful timeline tabs (`coworkers`, `session`) remain mounted when inactive.
+ * Lightweight tabs (`inbox`, `project`, `tasks`, `file`, `diff`) unmount immediately when
+ * deactivated to avoid duplicate DOM text (e.g. Inbox reply previews) and wasted memory.
+ */
+export function isKeepAliveEligibleTab(tab: Pick<WorkbenchTab, "kind">): boolean {
+  return tab.kind === "coworkers" || tab.kind === "session";
+}
+
+/**
  * Maintains a bounded LRU list of mounted tab IDs per pane (oldest -> newest).
  * - Immediately drops tabs that were closed (no longer in `openTabs`).
- * - Promotes `activeTabId` to most-recently-used.
+ * - Keeps inactive tabs only when `isKeepAliveEligibleTab(tab)` is true.
+ * - Always mounts and promotes the active tab (regardless of `kind`) to most-recently-used.
  * - Evicts the least-recently-used non-active tabs whenever length exceeds `maxCached`.
  */
 export function reconcileKeepAliveTabIds(
   prevIds: ReadonlyArray<string>,
-  openTabs: ReadonlyArray<Pick<WorkbenchTab, "id">>,
+  openTabs: ReadonlyArray<Pick<WorkbenchTab, "id" | "kind">>,
   activeTabId: string | null,
   maxCached: number = MAX_KEEP_ALIVE_TABS_PER_PANE
 ): string[] {
-  const openSet = new Set(openTabs.map((t) => t.id));
+  const openById = new Map(openTabs.map((t) => [t.id, t]));
+  const resolvedActive =
+    activeTabId && openById.has(activeTabId) ? activeTabId : (openTabs[0]?.id ?? null);
   const kept: string[] = [];
   for (const id of prevIds) {
-    if (openSet.has(id) && id !== activeTabId) {
+    if (id === resolvedActive) continue;
+    const tab = openById.get(id);
+    if (tab && isKeepAliveEligibleTab(tab)) {
       kept.push(id);
     }
   }
-  const resolvedActive =
-    activeTabId && openSet.has(activeTabId) ? activeTabId : (openTabs[0]?.id ?? null);
   if (resolvedActive) {
     kept.push(resolvedActive);
   }
