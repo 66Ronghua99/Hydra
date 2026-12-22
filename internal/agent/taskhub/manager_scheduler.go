@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
@@ -712,18 +713,23 @@ func buildRuntimeConfigPatch(eff EffectivePolicy) runtime.ConfigPatch {
 		UseBotBroker: true,
 	}
 	switch eff.CLIPermission {
+	case CLIPermReadOnly:
+		v := CLIPermReadOnly
+		patch.PermissionMode = &v
+		patch.AutoApproveTools = false
+		patch.ToolApprovalMode = runtime.ToolApprovalNone
 	case CLIPermFullAccess:
-		v := "full-access"
+		v := CLIPermFullAccess
 		patch.PermissionMode = &v
 		patch.AutoApproveTools = true
 		patch.ToolApprovalMode = runtime.ToolApprovalAll
 	case CLIPermWorkspaceWrite:
-		v := "default"
+		v := CLIPermWorkspaceWrite
 		patch.PermissionMode = &v
 		patch.AutoApproveTools = true
 		patch.ToolApprovalMode = runtime.ToolApprovalAll
 	default:
-		v := "default"
+		v := CLIPermDefault
 		patch.PermissionMode = &v
 	}
 	if eff.Model != "" {
@@ -735,8 +741,10 @@ func buildRuntimeConfigPatch(eff EffectivePolicy) runtime.ConfigPatch {
 		patch.Effort = &v
 	}
 	if eff.AgentMode != "" {
-		v := eff.AgentMode
-		patch.AgentMode = &v
+		if eff.CLIPermission != CLIPermReadOnly || !clidesc.IsPrivilegedAgentMode(eff.CLI, eff.AgentMode) {
+			v := eff.AgentMode
+			patch.AgentMode = &v
+		}
 	}
 	return patch
 }

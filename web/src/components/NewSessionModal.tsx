@@ -5,6 +5,7 @@ import type {
   CLICatalog,
   FileTreeEntry,
   MachineInfo,
+  PermissionMode,
   SessionSummary,
   SlashCommand,
   VaultKeyManager,
@@ -51,6 +52,11 @@ import {
   type ComposerImageDraft,
 } from "../utils/imageAttachment.js";
 import { useTranslation } from "../i18n/index.js";
+import {
+  PERMISSION_MODE_ORDER,
+  permissionModeDescriptionKey,
+  permissionModeLabelKey,
+} from "../utils/permissionModes.js";
 
 const SUPPORTED_CLIS = ["codex", "agy", "omp", "kimi-code"] as const;
 
@@ -92,7 +98,7 @@ export function NewSessionModal({
   const [agent, setAgent] = useState(defaultAgent || "codex");
   const [projectPath, setProjectPath] = useState(defaultProjectPath || "");
   const [pickerOpen, setPickerOpen] = useState(!defaultProjectPath);
-  const [permMode, setPermMode] = useState<"default" | "full-access">("default");
+  const [permMode, setPermMode] = useState<PermissionMode>("default");
   const [model, setModel] = useState("");
   const [effort, setEffort] = useState("");
   const [catalog, setCatalog] = useState<CLICatalog | null>(null);
@@ -170,7 +176,7 @@ export function NewSessionModal({
             return payload;
           });
           if (!payload.allow_full_access) {
-            setPermMode("default");
+            setPermMode((prev) => (prev === "full-access" ? "default" : prev));
           }
           const initial = resolveInitialRuntimeFromCatalog(payload);
           setModel(initial.model);
@@ -396,11 +402,13 @@ export function NewSessionModal({
     setBusy(true);
     setErr("");
     try {
+      const effectivePermMode: PermissionMode =
+        !allowFullAccess && permMode === "full-access" ? "default" : permMode;
       const payload: Record<string, unknown> = {
         agent,
         project_path: trimmedPath,
         text: trimmedPrompt,
-        permission_mode: allowFullAccess ? permMode : "default",
+        permission_mode: effectivePermMode,
       };
       if (attachments.length > 0) {
         payload.attachments = attachments;
@@ -499,19 +507,35 @@ export function NewSessionModal({
               <label className="block space-y-1.5">
                 <span className="text-[11px] font-medium text-fg-muted">{t("newSession.permission")}</span>
                 <select
-                  value={allowFullAccess ? permMode : "default"}
-                  onChange={(e) => setPermMode(e.target.value as "default" | "full-access")}
+                  data-testid="new-session-permission-select"
+                  value={!allowFullAccess && permMode === "full-access" ? "default" : permMode}
+                  onChange={(e) => setPermMode(e.target.value as PermissionMode)}
                   className="w-full rounded-lg bg-input border border-line px-3 py-2 text-sm text-fg focus:border-line-strong focus:outline-none"
                 >
-                  <option value="default">{t("newSession.permDefault")}</option>
-                  <option value="full-access" disabled={!allowFullAccess}>
-                    {allowFullAccess
-                      ? t("newSession.permFullAccess")
-                      : t("newSession.permFullAccessDisabled")}
-                  </option>
+                  {PERMISSION_MODE_ORDER.map((mode) => {
+                    const isDisabledFull = mode === "full-access" && !allowFullAccess;
+                    return (
+                      <option key={mode} value={mode} disabled={isDisabledFull}>
+                        {isDisabledFull
+                          ? t("newSession.permFullAccessDisabled")
+                          : t(permissionModeLabelKey(mode))}
+                      </option>
+                    );
+                  })}
                 </select>
               </label>
             </div>
+            <p
+              data-testid="new-session-permission-desc"
+              className="text-[11px] text-fg-muted leading-snug -mt-2"
+            >
+              {t(
+                permissionModeDescriptionKey(
+                  !allowFullAccess && permMode === "full-access" ? "default" : permMode,
+                  agent
+                )
+              )}
+            </p>
 
             <NewSessionAccountBar
               client={client}

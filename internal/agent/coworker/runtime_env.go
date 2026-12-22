@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
 	"github.com/66Ronghua99/Hydra/internal/agent/guard"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
@@ -95,17 +96,25 @@ func (m *Manager) buildRuntimePatch(detail protocol.CoworkerDetail, cli string, 
 	}
 
 	if isMemberRO {
-		roPerm := "read-only"
+		roPerm := PermissionReadOnly
 		patch.PermissionMode = &roPerm
 		patch.AutoApproveTools = false
 		patch.ToolApprovalMode = runtime.ToolApprovalNone
-		if patch.AgentMode != nil && strings.EqualFold(strings.TrimSpace(*patch.AgentMode), "auto") {
+		if patch.AgentMode != nil && clidesc.IsPrivilegedAgentMode(cli, *patch.AgentMode) {
 			patch.AgentMode = nil
 		}
 		return patch
 	}
 
 	switch detail.Summary.Permissions.CLIPermission {
+	case PermissionReadOnly:
+		roPerm := PermissionReadOnly
+		patch.PermissionMode = &roPerm
+		patch.AutoApproveTools = false
+		patch.ToolApprovalMode = runtime.ToolApprovalNone
+		if patch.AgentMode != nil && clidesc.IsPrivilegedAgentMode(cli, *patch.AgentMode) {
+			patch.AgentMode = nil
+		}
 	case PermissionFullAccess:
 		if m.guard == nil || m.guard.AllowFullAccess(cli) {
 			full := PermissionFullAccess
@@ -115,12 +124,15 @@ func (m *Manager) buildRuntimePatch(detail protocol.CoworkerDetail, cli string, 
 		} else {
 			def := PermissionDefault
 			patch.PermissionMode = &def
-			patch.AutoApproveTools = true
-			patch.ToolApprovalMode = runtime.ToolApprovalAll
+			patch.AutoApproveTools = false
+			patch.ToolApprovalMode = runtime.ToolApprovalNone
+			if patch.AgentMode != nil && clidesc.IsPrivilegedAgentMode(cli, *patch.AgentMode) {
+				patch.AgentMode = nil
+			}
 		}
 	case PermissionWorkspaceWrite:
-		def := PermissionDefault
-		patch.PermissionMode = &def
+		ws := PermissionWorkspaceWrite
+		patch.PermissionMode = &ws
 		patch.AutoApproveTools = true
 		patch.ToolApprovalMode = runtime.ToolApprovalAll
 	default:

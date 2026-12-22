@@ -1808,8 +1808,18 @@ func (d *ACPDriver) OpenSession(ctx context.Context, req OpenSessionRequest) (*A
 	d.mu.Unlock()
 	d.syncLatestSessionMeta(sid)
 
-	if !req.Patch.IsEmpty() {
-		updated, err := d.UpdateConfig(ctx, sid, req.Patch, req.Policy)
+	openPatch := req.Patch
+	hasExplicitAgentMode := openPatch.AgentMode != nil && strings.TrimSpace(*openPatch.AgentMode) != ""
+	if !hasExplicitAgentMode &&
+		clidesc.IsPrivilegedAgentMode(d.opts.AgentType, cfg.CurrentAgentMode) &&
+		(permMode != protocol.PermissionModeFullAccess || !req.Policy.AllowFullAccess) {
+		// Downgrade any residual privileged CLI mode (e.g. "auto" on resumed session)
+		// back to the safe native mode for permMode.
+		pm := permMode
+		openPatch.PermissionMode = &pm
+	}
+	if !openPatch.IsEmpty() {
+		updated, err := d.UpdateConfig(ctx, sid, openPatch, req.Policy)
 		if err == nil && updated != nil {
 			cfg = *updated
 		}
@@ -2037,34 +2047,29 @@ func (d *ACPDriver) UpdateConfig(ctx context.Context, sessionID string, patch Co
 	if patch.PermissionMode != nil {
 		effectivePermMode = normalizePermissionMode(*patch.PermissionMode, policy)
 	}
+	inPlan := strings.EqualFold(strings.TrimSpace(currentAgentMode), "plan")
+	explicitClearAgentMode := patch.AgentMode != nil && strings.TrimSpace(*patch.AgentMode) == ""
 
 	desiredAgentMode := ""
-	if patch.AgentMode != nil && strings.TrimSpace(*patch.AgentMode) != "" {
-		desiredAgentMode = strings.TrimSpace(*patch.AgentMode)
-	}
-	if effectivePermMode == "read-only" {
-		// Never allow CLI-native "auto" mode when permissionMode is read-only.
-		if strings.EqualFold(desiredAgentMode, "auto") {
-			desiredAgentMode = ""
+	switch {
+	case patch.AgentMode != nil:
+		rawMode := strings.TrimSpace(*patch.AgentMode)
+		if rawMode == "" {
+			// Explicit clear override (e.g. exiting Plan mode): restore permission-aligned native mode.
+			desiredAgentMode = nativeAgentModeForPermission(effectivePermMode, policy.AllowFullAccess, availableModes)
+		} else if effectivePermMode == protocol.PermissionModeReadOnly && clidesc.IsPrivilegedAgentMode(d.opts.AgentType, rawMode) {
+			desiredAgentMode = nativeAgentModeForPermission(effectivePermMode, policy.AllowFullAccess, availableModes)
+		} else {
+			desiredAgentMode = rawMode
 		}
-		if desiredAgentMode == "" && (patch.PermissionMode != nil || strings.EqualFold(strings.TrimSpace(currentAgentMode), "auto")) {
-			if hasModeID(availableModes, "read-only") {
-				desiredAgentMode = "read-only"
-			} else if hasModeID(availableModes, "default") {
-				desiredAgentMode = "default"
-			}
+	case patch.PermissionMode != nil:
+		// Permission change without explicit agent_mode: keep "plan" while in Plan mode;
+		// otherwise immediately sync native mode (e.g. downgrade out of "auto").
+		if !inPlan {
+			desiredAgentMode = nativeAgentModeForPermission(effectivePermMode, policy.AllowFullAccess, availableModes)
 		}
-	} else if desiredAgentMode == "" && patch.PermissionMode != nil {
-		// Sync CLI-native mode cleanly when switching default <-> full-access if supported by CLI.
-		if effectivePermMode == "full-access" {
-			if hasModeID(availableModes, "auto") {
-				desiredAgentMode = "auto"
-			}
-		} else if effectivePermMode == "default" {
-			if hasModeID(availableModes, "default") {
-				desiredAgentMode = "default"
-			}
-		}
+	case effectivePermMode == protocol.PermissionModeReadOnly && clidesc.IsPrivilegedAgentMode(d.opts.AgentType, currentAgentMode):
+		desiredAgentMode = nativeAgentModeForPermission(effectivePermMode, policy.AllowFullAccess, availableModes)
 	}
 	modeAppliedFromOpts := false
 	modeApplied := false
@@ -2089,7 +2094,7 @@ func (d *ACPDriver) UpdateConfig(ctx context.Context, sessionID string, patch Co
 		meta.permissionMode = normalizePermissionMode(*patch.PermissionMode, policy)
 		meta.config.PermissionMode = meta.permissionMode
 	}
-	if meta.permissionMode == "read-only" {
+	if meta.permissionMode == protocol.PermissionModeReadOnly {
 		meta.autoApproveTools = false
 		meta.toolApprovalMode = ToolApprovalNone
 	} else {
@@ -2109,11 +2114,43 @@ func (d *ACPDriver) UpdateConfig(ctx context.Context, sessionID string, patch Co
 	}
 	if modeApplied && !modeAppliedFromOpts && desiredAgentMode != "" {
 		meta.config.CurrentAgentMode = desiredAgentMode
+	} else if explicitClearAgentMode && desiredAgentMode == "" {
+		meta.config.CurrentAgentMode = ""
 	}
 	outCfg := meta.config
 	d.mu.Unlock()
 	d.syncLatestSessionMeta(sessionID)
 	return &outCfg, nil
+}
+
+// nativeAgentModeForPermission maps Hydra's 4-tier permission mode to the safest
+// CLI-native ACP agent mode advertised in availableModes. Importantly, "workspace-write"
+// stays on native "default" (never native "auto") so ACP approvals are mediated locally
+// by handlePermissionRequest with Plan-mode and interactive-question awareness.
+func nativeAgentModeForPermission(permMode string, allowFull bool, availableModes []protocol.ModeOption) string {
+	switch permMode {
+	case protocol.PermissionModeReadOnly:
+		if hasModeID(availableModes, "read-only") {
+			return "read-only"
+		}
+		if hasModeID(availableModes, "default") {
+			return "default"
+		}
+		return ""
+	case protocol.PermissionModeFullAccess:
+		if allowFull && hasModeID(availableModes, "auto") {
+			return "auto"
+		}
+		if hasModeID(availableModes, "default") {
+			return "default"
+		}
+		return ""
+	default:
+		if hasModeID(availableModes, "default") {
+			return "default"
+		}
+		return ""
+	}
 }
 
 func isAllowedModel(allowed []string, modelID string) bool {
@@ -3656,9 +3693,11 @@ func (d *ACPDriver) handlePermissionRequest(ctx context.Context, params json.Raw
 		emitDecision(cb, "cancelled", "", "turn_cancelled")
 		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
 	}
-	isReadOnly := meta != nil && meta.permissionMode == "read-only"
-	isFullAccess := meta != nil && meta.permissionMode == "full-access" && meta.allowFull
-	autoApproveAll := !isQuestion && !isReadOnly && meta != nil && (meta.autoApproveTools || meta.toolApprovalMode == ToolApprovalAll || isFullAccess)
+	isReadOnly := meta != nil && meta.permissionMode == protocol.PermissionModeReadOnly
+	isWorkspaceWrite := meta != nil && meta.permissionMode == protocol.PermissionModeWorkspaceWrite
+	isFullAccess := meta != nil && meta.permissionMode == protocol.PermissionModeFullAccess && meta.allowFull
+	isPlanMode := meta != nil && strings.EqualFold(strings.TrimSpace(meta.config.CurrentAgentMode), "plan")
+	autoApproveAll := !isQuestion && !isReadOnly && !isPlanMode && meta != nil && (meta.autoApproveTools || meta.toolApprovalMode == ToolApprovalAll || isWorkspaceWrite || isFullAccess)
 	d.mu.Unlock()
 
 	if autoApproveAll {
@@ -3667,8 +3706,11 @@ func (d *ACPDriver) handlePermissionRequest(ctx context.Context, params json.Raw
 				cb.OnAutoApproved(sessionKey, toolTitle, optID)
 			}
 			reason := "auto_approve_tools"
-			if isFullAccess {
+			switch {
+			case isFullAccess:
 				reason = "full_access"
+			case isWorkspaceWrite:
+				reason = "workspace_write"
 			}
 			emitDecision(cb, "auto_approved", optID, reason)
 			return map[string]any{

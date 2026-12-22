@@ -13,6 +13,10 @@ import {
   isModelSelectDisabled,
 } from "./useCoworkerCliCatalog.js";
 import { useTranslation } from "../../i18n/index.js";
+import {
+  normalizePermissionMode,
+  permissionModeDescriptionKey,
+} from "../../utils/permissionModes.js";
 
 export interface CoworkerRuntimeFieldsProps {
   cli: string;
@@ -241,6 +245,15 @@ export function CoworkerRuntimeFields({
           </label>
         )}
       </div>
+
+      {showPermission && (
+        <p
+          data-testid="runtime-permission-desc"
+          className="text-[11px] text-fg-muted leading-snug"
+        >
+          {t(permissionModeDescriptionKey(normalizePermissionMode(cliPermission), cli))}
+        </p>
+      )}
 
       {/* Subtle status & degradation hints */}
       {showCatalogUnavailableHint && (

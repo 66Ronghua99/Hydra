@@ -60,10 +60,11 @@ import {
   type PromptQueueSyncCursor,
 } from "../../utils/promptQueue.js";
 import { computeStallState, type StallState } from "../../utils/stallDetection.js";
+import { normalizePermissionMode } from "../../utils/permissionModes.js";
 
 export function initialConfigFromSummary(s: SessionSummary): SessionConfigState {
   return {
-    permission_mode: s.permission_mode === "full-access" ? "full-access" : "default",
+    permission_mode: normalizePermissionMode(s.permission_mode),
     allow_full_access: false, // fail-closed until get_session_live_state confirms local policy
     current_model: s.model,
     available_models: [],

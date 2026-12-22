@@ -77,7 +77,7 @@ type EffectiveAccountsConfig struct {
 }
 
 type CLIPolicy struct {
-	DefaultPermission    string   `yaml:"default_permission"` // "default" | "workspace-write" | "full-access"
+	DefaultPermission    string   `yaml:"default_permission"` // "read-only" | "default" | "workspace-write" | "full-access"
 	AllowFullAccess      bool     `yaml:"allow_full_access"`
 	BinaryPath           string   `yaml:"binary_path,omitempty"`
 	AllowedModels        []string `yaml:"allowed_models,omitempty"`
@@ -565,9 +565,9 @@ func validateAndApplyDefaults(cfg *Config, strictGlobs bool, sourcePath string) 
 	cfg.SecretDenyGlobs = mergedGlobs
 	if cfg.CLIPolicies == nil {
 		cfg.CLIPolicies = map[string]CLIPolicy{
-			"codex":     {DefaultPermission: "workspace-write", AllowFullAccess: true},
-			"omp":       {DefaultPermission: "workspace-write", AllowFullAccess: true},
-			"kimi-code": {DefaultPermission: "workspace-write", AllowFullAccess: true},
+			"codex":     {DefaultPermission: "default", AllowFullAccess: true},
+			"omp":       {DefaultPermission: "default", AllowFullAccess: true},
+			"kimi-code": {DefaultPermission: "default", AllowFullAccess: true},
 			"agy":       {DefaultPermission: "default", AllowFullAccess: true},
 		}
 	}

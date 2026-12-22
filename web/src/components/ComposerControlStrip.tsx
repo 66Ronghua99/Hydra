@@ -1,12 +1,34 @@
 import React, { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
-import { Check, ChevronDown, Cpu, Gauge, Lock, Shield, ShieldAlert, Sparkles, Terminal, X } from "lucide-react";
-import type { SessionConfigState } from "@hydra/protocol";
+import {
+  Check,
+  ChevronDown,
+  Compass,
+  Cpu,
+  Gauge,
+  Lock,
+  Shield,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  Terminal,
+  X,
+} from "lucide-react";
+import type { PermissionMode, SessionConfigState } from "@hydra/protocol";
 import { Tooltip } from "./Tooltip.js";
 import { translate, useTranslation, type Locale, type MessageKey } from "../i18n/index.js";
+import {
+  PERMISSION_MODE_ORDER,
+  findPlanModeOption,
+  isPlanAgentMode,
+  normalizePermissionMode,
+  permissionModeDescriptionKey,
+  permissionModeLabelKey,
+  permissionModePillClass,
+} from "../utils/permissionModes.js";
 
 export interface ConfigUpdatePatch {
-  permission_mode?: "default" | "full-access";
+  permission_mode?: PermissionMode;
   model?: string;
   effort?: string;
   agent_mode?: string;
@@ -14,6 +36,7 @@ export interface ConfigUpdatePatch {
 
 interface Props {
   controlMode: "native" | "managed" | "local_tmux" | "local_readonly";
+  agentType?: string;
   paneId?: string;
   config: SessionConfigState | null;
   busy?: boolean;
@@ -22,7 +45,7 @@ interface Props {
   onTakeoverNative?: () => void;
 }
 
-type PickerKind = "model" | "effort" | "mode" | null;
+type PickerKind = "permission" | "model" | "effort" | null;
 
 const EFFORT_LABEL_KEYS: Record<string, MessageKey> = {
   none: "chat.controls.effort.none",
@@ -44,8 +67,29 @@ function formatEffortLabel(effort: string, locale: Locale = "en"): string {
   return effort;
 }
 
+function PermissionModeIcon({
+  mode,
+  className = "h-3.5 w-3.5 shrink-0",
+}: {
+  mode: PermissionMode;
+  className?: string;
+}) {
+  switch (mode) {
+    case "read-only":
+      return <Lock className={`${className} text-fg-muted`} />;
+    case "workspace-write":
+      return <ShieldCheck className={`${className} text-info`} />;
+    case "full-access":
+      return <ShieldAlert className={`${className} text-warning`} />;
+    case "default":
+    default:
+      return <Shield className={`${className} text-fg-muted`} />;
+  }
+}
+
 export function ComposerControlStrip({
   controlMode,
+  agentType,
   paneId,
   config,
   busy = false,
@@ -95,26 +139,18 @@ export function ComposerControlStrip({
     );
   }
 
-  const permMode = config?.permission_mode === "full-access" ? "full-access" : "default";
+  const permMode = normalizePermissionMode(config?.permission_mode);
+  const permLabel = t(permissionModeLabelKey(permMode));
   const allowFull = config?.allow_full_access ?? false;
   const models = config?.available_models ?? [];
   const efforts = config?.available_efforts ?? [];
   const modes = config?.available_agent_modes ?? [];
+  const planOption = findPlanModeOption(modes);
+  const planActive = isPlanAgentMode(config?.current_agent_mode);
 
   const activeModelObj = models.find((m) => m.id === config?.current_model);
   const modelLabel = activeModelObj?.name || config?.current_model || t("chat.controls.defaultModel");
   const effortLabel = config?.current_effort ? formatEffortLabel(config.current_effort, locale) : "";
-  const activeModeObj = modes.find((m) => m.id === config?.current_agent_mode);
-
-  const togglePermission = () => {
-    if (busy) return;
-    if (permMode === "default") {
-      if (!allowFull) return;
-      onUpdateConfig({ permission_mode: "full-access" });
-    } else {
-      onUpdateConfig({ permission_mode: "default" });
-    }
-  };
 
   return (
     <div className="relative">
@@ -123,42 +159,56 @@ export function ComposerControlStrip({
         aria-label={t("chat.controls.toolbarAria")}
         className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5"
       >
-        {/* One-tap Permission Toggle (always visible on Desktop & Mobile) */}
+        {/* Unified 4-Tier Permission Selector Pill (always clickable even when allow_full_access=false) */}
         <Tooltip
-          content={
-            !allowFull && permMode === "default"
-              ? t("chat.controls.permDisabledByPolicy")
-              : permMode === "full-access"
-                ? t("chat.controls.permFullAccessTitle")
-                : t("chat.controls.permDefaultTitle")
-          }
+          content={t("chat.controls.selectPermissionTooltip", { mode: permLabel })}
           side="top"
+          disabled={openPicker === "permission"}
         >
           <button
             type="button"
-            disabled={busy || (!allowFull && permMode === "default")}
-            onClick={togglePermission}
-            aria-pressed={permMode === "full-access"}
-            className={`shrink-0 inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition ${
-              permMode === "full-access"
-                ? "border-warning-line bg-warning-subtle text-warning hover:bg-surface"
-                : "border-line bg-surface text-fg-secondary hover:bg-hover hover:text-fg"
-            } disabled:opacity-45`}
+            data-testid="composer-permission-pill"
+            disabled={busy}
+            onClick={() => setOpenPicker((p) => (p === "permission" ? null : "permission"))}
+            aria-label={t("chat.controls.selectPermissionAria")}
+            aria-expanded={openPicker === "permission"}
+            className={`shrink-0 inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition ${permissionModePillClass(permMode)} disabled:opacity-50`}
           >
-            {permMode === "full-access" ? (
-              <ShieldAlert className="h-3.5 w-3.5 text-warning" />
-            ) : !allowFull ? (
-              <Lock className="h-3 w-3 text-fg-faint" />
-            ) : (
-              <Shield className="h-3.5 w-3.5 text-fg-muted" />
-            )}
-            <span>
-              {permMode === "full-access"
-                ? t("chat.controls.fullAccess")
-                : t("chat.controls.default")}
-            </span>
+            <PermissionModeIcon mode={permMode} />
+            <span>{permLabel}</span>
+            <ChevronDown className="h-3 w-3 opacity-60 shrink-0" />
           </button>
         </Tooltip>
+
+        {/* Orthogonal Plan Mode Toggle Pill (only rendered when CLI advertises Plan mode) */}
+        {planOption && (
+          <Tooltip
+            content={
+              planActive ? t("chat.controls.planOnTooltip") : t("chat.controls.planOffTooltip")
+            }
+            side="top"
+          >
+            <button
+              type="button"
+              data-testid="composer-plan-toggle"
+              disabled={busy}
+              aria-label={t("chat.controls.planAria")}
+              aria-pressed={planActive}
+              onClick={() => {
+                if (busy) return;
+                onUpdateConfig({ agent_mode: planActive ? "" : planOption.id });
+              }}
+              className={`shrink-0 inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition ${
+                planActive
+                  ? "border-accent-line bg-accent-subtle text-accent-text hover:bg-surface"
+                  : "border-line bg-surface text-fg-secondary hover:bg-hover hover:text-fg"
+              } disabled:opacity-50`}
+            >
+              <Compass className="h-3.5 w-3.5 shrink-0" />
+              <span>{t("chat.controls.planLabel")}</span>
+            </button>
+          </Tooltip>
+        )}
 
         {/* Model Selector Pill */}
         {(models.length > 0 || config?.current_model) && (
@@ -205,32 +255,9 @@ export function ComposerControlStrip({
             </button>
           </Tooltip>
         )}
-
-        {/* Agent Workflow Mode Pill (e.g. Default / Plan) */}
-        {modes.length > 1 && (
-          <Tooltip
-            content={t("chat.controls.selectModeTooltip", {
-              mode: activeModeObj?.name || config?.current_agent_mode || t("common.default"),
-            })}
-            side="top"
-            disabled={openPicker === "mode"}
-          >
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => setOpenPicker((p) => (p === "mode" ? null : "mode"))}
-              aria-label={t("chat.controls.selectModeAria")}
-              aria-expanded={openPicker === "mode"}
-              className="shrink-0 inline-flex items-center gap-1 rounded-full border border-line bg-surface hover:bg-hover disabled:opacity-60 px-2.5 py-1 text-[11.5px] text-fg-secondary hover:text-fg transition"
-            >
-              <span>{activeModeObj?.name || config?.current_agent_mode || t("chat.controls.mode")}</span>
-              <ChevronDown className="h-3 w-3 text-fg-faint shrink-0" />
-            </button>
-          </Tooltip>
-        )}
       </div>
 
-      {/* Picker Popover (Desktop) / Viewport-Anchored Bottom Sheet via Portal (avoids backdrop-blur containing block trap on mobile) */}
+      {/* Picker Popover (Desktop) / Viewport-Anchored Bottom Sheet via Portal */}
       {openPicker && (() => {
         const sheet = (
           <div>
@@ -242,21 +269,21 @@ export function ComposerControlStrip({
             <div
               role="listbox"
               aria-label={
-                openPicker === "model"
-                  ? t("chat.controls.availableModelsAria")
-                  : openPicker === "effort"
-                    ? t("chat.controls.effortOptionsAria")
-                    : t("chat.controls.modeOptionsAria")
+                openPicker === "permission"
+                  ? t("chat.controls.permissionOptionsAria")
+                  : openPicker === "model"
+                    ? t("chat.controls.availableModelsAria")
+                    : t("chat.controls.effortOptionsAria")
               }
-              className="fixed inset-x-0 bottom-0 md:left-1/2 md:right-auto md:bottom-16 md:-translate-x-1/2 z-50 w-full md:w-80 max-h-[60dvh] md:max-h-80 overflow-y-auto rounded-t-2xl md:rounded-xl border border-line bg-surface p-2 shadow-2xl space-y-1 safe-pb"
+              className="fixed inset-x-0 bottom-0 md:left-1/2 md:right-auto md:bottom-16 md:-translate-x-1/2 z-50 w-full md:w-88 max-h-[60dvh] md:max-h-96 overflow-y-auto rounded-t-2xl md:rounded-xl border border-line bg-surface p-2 shadow-2xl space-y-1 safe-pb"
             >
               <div className="flex items-center justify-between px-2 py-1 border-b border-line-subtle mb-1">
                 <span className="text-[11px] font-semibold text-fg-secondary">
-                  {openPicker === "model"
-                    ? t("chat.controls.pickerModelTitle")
-                    : openPicker === "effort"
-                      ? t("chat.controls.pickerEffortTitle")
-                      : t("chat.controls.pickerModeTitle")}
+                  {openPicker === "permission"
+                    ? t("chat.controls.pickerPermissionTitle")
+                    : openPicker === "model"
+                      ? t("chat.controls.pickerModelTitle")
+                      : t("chat.controls.pickerEffortTitle")}
                 </span>
                 <button
                   type="button"
@@ -267,6 +294,55 @@ export function ComposerControlStrip({
                   <X className="h-3.5 w-3.5" />
                 </button>
               </div>
+
+              {openPicker === "permission" &&
+                PERMISSION_MODE_ORDER.map((mode) => {
+                  const selected = mode === permMode;
+                  const disabledByPolicy = mode === "full-access" && !allowFull;
+                  return (
+                    <button
+                      key={mode}
+                      type="button"
+                      role="option"
+                      data-testid={`permission-option-${mode}`}
+                      aria-selected={selected}
+                      aria-disabled={disabledByPolicy}
+                      disabled={disabledByPolicy}
+                      onClick={() => {
+                        if (disabledByPolicy) return;
+                        setOpenPicker(null);
+                        if (mode !== permMode) {
+                          onUpdateConfig({ permission_mode: mode });
+                        }
+                      }}
+                      className={`w-full flex items-start justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition ${
+                        selected
+                          ? "bg-active text-fg"
+                          : "text-fg-secondary hover:bg-hover hover:text-fg"
+                      } disabled:opacity-45 disabled:cursor-not-allowed disabled:hover:bg-transparent`}
+                    >
+                      <div className="flex items-start gap-2 min-w-0">
+                        <PermissionModeIcon mode={mode} className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="font-medium">{t(permissionModeLabelKey(mode))}</span>
+                            {disabledByPolicy && (
+                              <span className="rounded bg-elevated border border-line px-1.5 py-0.5 text-[10px] text-fg-muted">
+                                {t("chat.controls.fullAccessDisabledBadge")}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[10.5px] text-fg-muted leading-snug mt-0.5">
+                            {disabledByPolicy
+                              ? t("chat.controls.permDisabledByPolicy")
+                              : t(permissionModeDescriptionKey(mode, agentType))}
+                          </div>
+                        </div>
+                      </div>
+                      {selected && <Check className="h-3.5 w-3.5 text-success shrink-0 mt-0.5" />}
+                    </button>
+                  );
+                })}
 
               {openPicker === "model" &&
                 models.map((m) => {
@@ -318,38 +394,6 @@ export function ComposerControlStrip({
                       }`}
                     >
                       <span className="font-medium">{formatEffortLabel(eff, locale)}</span>
-                      {selected && <Check className="h-3.5 w-3.5 text-success shrink-0" />}
-                    </button>
-                  );
-                })}
-
-              {openPicker === "mode" &&
-                modes.map((md) => {
-                  const selected = md.id === config?.current_agent_mode;
-                  return (
-                    <button
-                      key={md.id}
-                      type="button"
-                      role="option"
-                      aria-selected={selected}
-                      onClick={() => {
-                        setOpenPicker(null);
-                        onUpdateConfig({ agent_mode: md.id });
-                      }}
-                      className={`w-full flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition ${
-                        selected
-                          ? "bg-active text-fg"
-                          : "text-fg-secondary hover:bg-hover hover:text-fg"
-                      }`}
-                    >
-                      <div className="min-w-0">
-                        <div className="font-medium truncate">{md.name}</div>
-                        {md.description && (
-                          <div className="text-[10.5px] text-fg-muted line-clamp-2">
-                            {md.description}
-                          </div>
-                        )}
-                      </div>
                       {selected && <Check className="h-3.5 w-3.5 text-success shrink-0" />}
                     </button>
                   );

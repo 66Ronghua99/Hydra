@@ -58,9 +58,10 @@ const (
 	DependsModeTask  = "task"
 	DependsModeChain = "chain"
 
-	CLIPermDefault        = "default"
-	CLIPermWorkspaceWrite = "workspace-write"
-	CLIPermFullAccess     = "full-access"
+	CLIPermReadOnly       = protocol.PermissionModeReadOnly
+	CLIPermDefault        = protocol.PermissionModeDefault
+	CLIPermWorkspaceWrite = protocol.PermissionModeWorkspaceWrite
+	CLIPermFullAccess     = protocol.PermissionModeFullAccess
 
 	DefaultTaskTypeGeneral = "general.task"
 	DefaultTaskTypeFinish  = "finish"

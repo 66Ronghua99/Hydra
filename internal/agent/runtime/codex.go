@@ -1176,16 +1176,22 @@ func codexPolicyArgs(permMode string, allowFull bool, autoApproveTools bool) (ap
 }
 
 func codexPolicyArgsForMode(permMode string, allowFull bool, toolApprovalMode string) (approvalPolicy string, sandboxMode string, sandboxPolicy map[string]any) {
-	if permMode == "read-only" {
+	switch permMode {
+	case protocol.PermissionModeReadOnly:
 		return "on-request", "read-only", map[string]any{"type": "readOnly"}
-	}
-	if permMode == "full-access" && allowFull {
-		return "never", "danger-full-access", map[string]any{"type": "dangerFullAccess"}
-	}
-	if toolApprovalMode == ToolApprovalAll {
+	case protocol.PermissionModeFullAccess:
+		if allowFull {
+			return "never", "danger-full-access", map[string]any{"type": "dangerFullAccess"}
+		}
+		return "on-request", "workspace-write", map[string]any{"type": "workspaceWrite"}
+	case protocol.PermissionModeWorkspaceWrite:
 		return "never", "workspace-write", map[string]any{"type": "workspaceWrite"}
+	default:
+		if toolApprovalMode == ToolApprovalAll {
+			return "never", "workspace-write", map[string]any{"type": "workspaceWrite"}
+		}
+		return "on-request", "workspace-write", map[string]any{"type": "workspaceWrite"}
 	}
-	return "on-request", "workspace-write", map[string]any{"type": "workspaceWrite"}
 }
 
 func effortsForCodexModel(models []protocol.ModelOption, modelID string) []string {

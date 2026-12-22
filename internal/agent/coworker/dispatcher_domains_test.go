@@ -258,6 +258,37 @@ func TestAddressingAndRecipientRouting(t *testing.T) {
 	})
 }
 
+func TestCoworkerBuildRuntimePatchFourTierPermissions(t *testing.T) {
+	mgr := &Manager{}
+	makeDetail := func(perm, agentMode string) protocol.CoworkerDetail {
+		return protocol.CoworkerDetail{
+			Summary: protocol.CoworkerSummary{
+				ID:          "dev",
+				Runtime:     protocol.CoworkerRuntimeSpec{CLI: "agy", AgentMode: agentMode},
+				Permissions: protocol.CoworkerPermissionsSpec{CLIPermission: perm},
+			},
+		}
+	}
+
+	// 1. PermissionReadOnly sets read-only, disables auto-approve, and strips privileged agent_mode.
+	ro := mgr.buildRuntimePatch(makeDetail(PermissionReadOnly, "auto"), "agy", false, nil)
+	if ro.PermissionMode == nil || *ro.PermissionMode != PermissionReadOnly || ro.AutoApproveTools || ro.ToolApprovalMode != "" || ro.AgentMode != nil {
+		t.Fatalf("unexpected read-only patch: %+v", ro)
+	}
+
+	// 2. PermissionWorkspaceWrite sets workspace-write + ToolApprovalAll.
+	ws := mgr.buildRuntimePatch(makeDetail(PermissionWorkspaceWrite, ""), "agy", false, nil)
+	if ws.PermissionMode == nil || *ws.PermissionMode != PermissionWorkspaceWrite || !ws.AutoApproveTools || ws.ToolApprovalMode != "all" {
+		t.Fatalf("unexpected workspace-write patch: %+v", ws)
+	}
+
+	// 3. Workroom RO member overrides even full-access down to read-only.
+	memRO := mgr.buildRuntimePatch(makeDetail(PermissionFullAccess, "auto"), "agy", true, nil)
+	if memRO.PermissionMode == nil || *memRO.PermissionMode != PermissionReadOnly || memRO.AutoApproveTools || memRO.AgentMode != nil {
+		t.Fatalf("expected workroom RO member forced to read-only, got %+v", memRO)
+	}
+}
+
 func TestResolveRuntimeWorkspaces(t *testing.T) {
 	globalDir := t.TempDir()
 	mgr := &Manager{globalDir: globalDir}

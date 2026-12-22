@@ -2005,34 +2005,38 @@ func (m *Manager) policyFor(agentType string) config.CLIPolicy {
 
 func normalizePermissionMode(raw string, policy config.CLIPolicy) string {
 	v := strings.ToLower(strings.TrimSpace(raw))
+	if v == "" {
+		v = strings.ToLower(strings.TrimSpace(policy.DefaultPermission))
+	}
 	switch v {
-	case "full-access":
+	case protocol.PermissionModeFullAccess:
 		if policy.AllowFullAccess {
-			return "full-access"
+			return protocol.PermissionModeFullAccess
 		}
-		return "default"
-	case "read-only":
-		return "read-only"
-	case "default", "workspace-write", "":
-		if v == "" && strings.EqualFold(strings.TrimSpace(policy.DefaultPermission), "full-access") && policy.AllowFullAccess {
-			return "full-access"
-		}
-		return "default"
+		return protocol.PermissionModeDefault
+	case protocol.PermissionModeWorkspaceWrite:
+		return protocol.PermissionModeWorkspaceWrite
+	case protocol.PermissionModeReadOnly:
+		return protocol.PermissionModeReadOnly
+	case protocol.PermissionModeDefault, "":
+		return protocol.PermissionModeDefault
 	default:
-		return "default"
+		return protocol.PermissionModeDefault
 	}
 }
 
 func (m *Manager) validatePatch(agentType string, patch ConfigPatch) *protocol.RPCError {
 	policy := m.policyFor(agentType)
+	effectivePM := ""
 	if patch.PermissionMode != nil {
 		pm := strings.ToLower(strings.TrimSpace(*patch.PermissionMode))
-		if pm != "" && pm != "default" && pm != "read-only" && pm != "full-access" {
+		if pm != "" && !protocol.IsValidPermissionMode(pm) {
 			return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid permission_mode: " + pm}
 		}
-		if pm == "full-access" && !policy.AllowFullAccess {
+		if pm == protocol.PermissionModeFullAccess && !policy.AllowFullAccess {
 			return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "full-access permission mode is disabled by local machine policy"}
 		}
+		effectivePM = pm
 	}
 	if patch.Model != nil {
 		model := strings.TrimSpace(*patch.Model)
@@ -2064,6 +2068,9 @@ func (m *Manager) validatePatch(agentType string, patch ConfigPatch) *protocol.R
 		if mode != "" {
 			if strings.ContainsAny(mode, "\x00\r\n") || len(mode) > 128 {
 				return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid agent_mode identifier"}
+			}
+			if effectivePM == protocol.PermissionModeReadOnly && clidesc.IsPrivilegedAgentMode(agentType, mode) {
+				return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "privileged agent_mode is not allowed with read-only permission_mode"}
 			}
 			if clidesc.IsPrivilegedAgentMode(agentType, mode) && !policy.AllowFullAccess {
 				return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "auto-approval agent_mode is disabled by local machine policy"}
@@ -2326,6 +2333,10 @@ func normalizedPersistPatch(patch ConfigPatch, cfg protocol.SessionConfigState, 
 			out.AgentMode = &v
 		}
 	}
+	if out.PermissionMode != nil && strings.TrimSpace(cfg.PermissionMode) != "" {
+		v := strings.TrimSpace(cfg.PermissionMode)
+		out.PermissionMode = &v
+	}
 	if out.Model != nil && strings.TrimSpace(cfg.CurrentModel) != "" {
 		v := strings.TrimSpace(cfg.CurrentModel)
 		out.Model = &v
@@ -2333,6 +2344,17 @@ func normalizedPersistPatch(patch ConfigPatch, cfg protocol.SessionConfigState, 
 	if out.Effort != nil && strings.TrimSpace(cfg.CurrentEffort) != "" {
 		v := strings.TrimSpace(cfg.CurrentEffort)
 		out.Effort = &v
+	}
+	if out.AgentMode != nil {
+		// Persist the driver's authoritative CurrentAgentMode (including when explicit
+		// agent_mode="" exits Plan and restores the permission-aligned native mode).
+		v := strings.TrimSpace(cfg.CurrentAgentMode)
+		out.AgentMode = &v
+	} else if out.PermissionMode != nil && strings.TrimSpace(cfg.CurrentAgentMode) != "" {
+		// Keep persisted agent_mode aligned when a permission change syncs native mode
+		// (e.g. full-access -> workspace-write exits native "auto", while Plan stays "plan").
+		v := strings.TrimSpace(cfg.CurrentAgentMode)
+		out.AgentMode = &v
 	}
 	return out
 }
@@ -2414,7 +2436,7 @@ func (m *Manager) ensureOpenSession(ctx context.Context, agentType, sessionID, p
 		if merged.Effort != nil && m.validatePatch(agentType, ConfigPatch{Effort: merged.Effort}) != nil {
 			merged.Effort = nil
 		}
-		if merged.AgentMode != nil && m.validatePatch(agentType, ConfigPatch{AgentMode: merged.AgentMode}) != nil {
+		if merged.AgentMode != nil && m.validatePatch(agentType, ConfigPatch{PermissionMode: merged.PermissionMode, AgentMode: merged.AgentMode}) != nil {
 			merged.AgentMode = nil
 		}
 

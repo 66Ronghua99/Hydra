@@ -771,9 +771,9 @@ func cleanCodexPlainUserInputAnswer(raw string) string {
 
 func (a *Adapter) buildExecArgs(opts adapters.PromptOptions) []string {
 	args := []string{"exec"}
-	perm := opts.PermissionMode
+	perm := strings.ToLower(strings.TrimSpace(opts.PermissionMode))
 	if perm == "" {
-		perm = opts.Policy.DefaultPermission
+		perm = strings.ToLower(strings.TrimSpace(opts.Policy.DefaultPermission))
 	}
 	switch perm {
 	case "full-access":

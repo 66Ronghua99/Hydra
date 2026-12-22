@@ -663,12 +663,12 @@ func TestBuildRuntimeConfigPatch(t *testing.T) {
 		}
 	})
 
-	t.Run("workspace_write_sets_default_permission_with_auto_approve", func(t *testing.T) {
+	t.Run("workspace_write_sets_workspace_write_permission_with_auto_approve", func(t *testing.T) {
 		got := buildRuntimeConfigPatch(EffectivePolicy{
 			CLIPermission: CLIPermWorkspaceWrite,
 		})
-		if got.PermissionMode == nil || *got.PermissionMode != "default" {
-			t.Fatalf("PermissionMode = %v, want default", got.PermissionMode)
+		if got.PermissionMode == nil || *got.PermissionMode != CLIPermWorkspaceWrite {
+			t.Fatalf("PermissionMode = %v, want %q", got.PermissionMode, CLIPermWorkspaceWrite)
 		}
 		if !got.AutoApproveTools || got.ToolApprovalMode != runtime.ToolApprovalAll {
 			t.Fatalf("expected AutoApproveTools=true and ToolApprovalAll, got auto=%v mode=%q", got.AutoApproveTools, got.ToolApprovalMode)
@@ -678,15 +678,32 @@ func TestBuildRuntimeConfigPatch(t *testing.T) {
 		}
 	})
 
+	t.Run("read_only_permission_does_not_auto_approve_and_strips_privileged_agent_mode", func(t *testing.T) {
+		got := buildRuntimeConfigPatch(EffectivePolicy{
+			CLI:           "agy",
+			CLIPermission: CLIPermReadOnly,
+			AgentMode:     "auto",
+		})
+		if got.PermissionMode == nil || *got.PermissionMode != CLIPermReadOnly {
+			t.Fatalf("PermissionMode = %v, want %q", got.PermissionMode, CLIPermReadOnly)
+		}
+		if got.AutoApproveTools || got.ToolApprovalMode != "" {
+			t.Fatalf("expected no auto-approve for read-only, got auto=%v mode=%q", got.AutoApproveTools, got.ToolApprovalMode)
+		}
+		if got.AgentMode != nil {
+			t.Fatalf("expected privileged agent_mode stripped for read-only, got %q", *got.AgentMode)
+		}
+	})
+
 	t.Run("default_permission_does_not_auto_approve", func(t *testing.T) {
 		got := buildRuntimeConfigPatch(EffectivePolicy{
 			CLIPermission: CLIPermDefault,
 		})
-		if got.PermissionMode == nil || *got.PermissionMode != "default" {
-			t.Fatalf("PermissionMode = %v, want default", got.PermissionMode)
+		if got.PermissionMode == nil || *got.PermissionMode != CLIPermDefault {
+			t.Fatalf("PermissionMode = %v, want %q", got.PermissionMode, CLIPermDefault)
 		}
 		if got.AutoApproveTools || got.ToolApprovalMode != "" {
-			t.Fatalf("expected no auto-approve for read-only, got auto=%v mode=%q", got.AutoApproveTools, got.ToolApprovalMode)
+			t.Fatalf("expected no auto-approve for default, got auto=%v mode=%q", got.AutoApproveTools, got.ToolApprovalMode)
 		}
 	})
 }

@@ -10,6 +10,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
 	"github.com/66Ronghua99/Hydra/internal/agent/tmux"
@@ -441,8 +442,16 @@ func (tc *TunnelClient) validateSessionConfigPatch(agent string, permissionMode,
 	if tc.guard == nil {
 		return &protocol.RPCError{Code: protocol.ErrInternal, Message: "control guard not configured"}
 	}
-	if permissionMode != nil && strings.EqualFold(strings.TrimSpace(*permissionMode), "full-access") && !tc.guard.AllowFullAccess(agent) {
-		return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "full-access permission mode is disabled by local machine policy"}
+	effectivePM := ""
+	if permissionMode != nil {
+		pm := strings.ToLower(strings.TrimSpace(*permissionMode))
+		if pm != "" && !protocol.IsValidPermissionMode(pm) {
+			return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid permission_mode: " + pm}
+		}
+		if pm == protocol.PermissionModeFullAccess && !tc.guard.AllowFullAccess(agent) {
+			return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "full-access permission mode is disabled by local machine policy"}
+		}
+		effectivePM = pm
 	}
 	if model != nil {
 		if rpcErr := tc.guard.ValidateModel(agent, *model); rpcErr != nil {
@@ -457,6 +466,9 @@ func (tc *TunnelClient) validateSessionConfigPatch(agent string, permissionMode,
 	if agentMode != nil {
 		if rpcErr := tc.guard.ValidateAgentMode(agent, *agentMode); rpcErr != nil {
 			return rpcErr
+		}
+		if effectivePM == protocol.PermissionModeReadOnly && clidesc.IsPrivilegedAgentMode(agent, strings.TrimSpace(*agentMode)) {
+			return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "privileged agent_mode is not allowed with read-only permission_mode"}
 		}
 	}
 	return nil

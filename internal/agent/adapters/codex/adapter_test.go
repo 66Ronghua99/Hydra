@@ -304,6 +304,31 @@ func TestCodexRunFollowUpAndNewSessionSecurityGuards(t *testing.T) {
 	if cmdDash.Stdin == nil {
 		t.Fatalf("expected non-nil Stdin when prompt is literal '-'")
 	}
+
+	// Non-full-access tiers (read-only, default, workspace-write) must NEVER emit bypass flag.
+	for _, tc := range []struct {
+		perm        string
+		wantSandbox string
+	}{
+		{"read-only", "read-only"},
+		{"default", "workspace-write"},
+		{"workspace-write", "workspace-write"},
+	} {
+		cmdTier, err := a.RunNewSession(ctx, "/tmp/proj", "check", adapters.PromptOptions{
+			PermissionMode: tc.perm,
+			Policy:         config.CLIPolicy{AllowFullAccess: true},
+		})
+		if err != nil {
+			t.Fatalf("RunNewSession(%s): %v", tc.perm, err)
+		}
+		if slices.Contains(cmdTier.Args, "--dangerously-bypass-approvals-and-sandbox") {
+			t.Fatalf("%s must never pass bypass flag: %v", tc.perm, cmdTier.Args)
+		}
+		want := []string{"codex", "exec", "--sandbox", tc.wantSandbox, "--", "check"}
+		if !slices.Equal(cmdTier.Args, want) {
+			t.Fatalf("perm=%s got %v want %v", tc.perm, cmdTier.Args, want)
+		}
+	}
 }
 
 func TestCodexAutomatedClassificationStaleRunningAndSystemPromptStripping(t *testing.T) {

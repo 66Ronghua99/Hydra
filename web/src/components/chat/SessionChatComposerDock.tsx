@@ -47,6 +47,7 @@ export interface SessionChatComposerDockProps {
   machineId: string;
   projectPath: string;
   controlMode: SessionSummary["control_mode"];
+  agentType?: string;
   paneId?: string;
   isNativeControl: boolean;
   isActiveTurn: boolean;
@@ -134,6 +135,7 @@ export function SessionChatComposerDock({
   machineId,
   projectPath,
   controlMode,
+  agentType,
   paneId,
   isNativeControl,
   isActiveTurn,
@@ -380,6 +382,7 @@ export function SessionChatComposerDock({
         {/* Direct Permission / Model / Effort / Mode strip (Desktop & Mobile unified) */}
         <ComposerControlStrip
           controlMode={controlMode}
+          agentType={agentType}
           paneId={paneId}
           config={liveConfig}
           busy={configBusy || sending}

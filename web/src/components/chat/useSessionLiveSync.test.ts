@@ -783,4 +783,36 @@ describe("useSessionLiveSync", () => {
     expect(state.dismissBusy).toBe(false);
     expect(onSessionChanged).toHaveBeenCalledTimes(1);
   });
+
+  it("initialConfigFromSummary preserves all 4 permission modes", () => {
+    const base: SessionSummary = {
+      machine_id: "m1",
+      agent_type: "agy",
+      session_id: "s1",
+      project_id: "p1",
+      project_path: "/proj",
+      project_name: "proj",
+      is_git_repo: true,
+      title: "t",
+      status: "idle",
+      control_mode: "native",
+      watched: false,
+      has_unread: false,
+      last_content_seq: 0,
+      last_read_seq: 0,
+    };
+
+    expect(initialConfigFromSummary({ ...base, permission_mode: "read-only" }).permission_mode).toBe(
+      "read-only"
+    );
+    expect(initialConfigFromSummary({ ...base, permission_mode: "default" }).permission_mode).toBe(
+      "default"
+    );
+    expect(
+      initialConfigFromSummary({ ...base, permission_mode: "workspace-write" }).permission_mode
+    ).toBe("workspace-write");
+    expect(
+      initialConfigFromSummary({ ...base, permission_mode: "full-access" }).permission_mode
+    ).toBe("full-access");
+  });
 });

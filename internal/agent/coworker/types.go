@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/fspolicy"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
 // Domain constants matching the frozen wire contract.
@@ -19,9 +20,10 @@ const (
 	TrustStatusUntrusted = "untrusted"
 	TrustStatusModified  = "modified"
 
-	PermissionDefault        = "default"
-	PermissionWorkspaceWrite = "workspace-write"
-	PermissionFullAccess     = "full-access"
+	PermissionReadOnly       = protocol.PermissionModeReadOnly
+	PermissionDefault        = protocol.PermissionModeDefault
+	PermissionWorkspaceWrite = protocol.PermissionModeWorkspaceWrite
+	PermissionFullAccess     = protocol.PermissionModeFullAccess
 
 	WorkspaceAccessRW = "rw"
 	WorkspaceAccessRO = "ro"
@@ -102,12 +104,12 @@ func ValidateRoomID(id string) error {
 
 // NormalizeCLIPermission validates and normalizes a CLI permission mode.
 func NormalizeCLIPermission(perm string) (string, error) {
-	p := strings.TrimSpace(perm)
+	p := strings.ToLower(strings.TrimSpace(perm))
 	if p == "" {
 		return PermissionDefault, nil
 	}
 	switch p {
-	case PermissionDefault, PermissionWorkspaceWrite, PermissionFullAccess:
+	case PermissionReadOnly, PermissionDefault, PermissionWorkspaceWrite, PermissionFullAccess:
 		return p, nil
 	default:
 		return "", fmt.Errorf("%w: unsupported cli_permission %q", ErrInvalidInput, perm)

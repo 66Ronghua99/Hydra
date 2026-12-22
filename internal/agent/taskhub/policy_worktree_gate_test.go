@@ -93,6 +93,37 @@ func TestPolicyIntersectionAndEscalationRejection(t *testing.T) {
 	if _, err := ResolveEffectivePolicy(&config.Config{}, reviewBot, nil, nil); err == nil {
 		t.Fatalf("expected empty enabled_clis to fail closed")
 	}
+
+	// WorkspaceNone must NEVER elevate read-only to default, while capping workspace-write down to default.
+	roBot := BotSpec{
+		ID:          "ro-bot",
+		Runtime:     BotRuntimeSpec{CLI: "agy", Model: "gemini-4-neon"},
+		Workspace:   BotWorkspaceSpec{Mode: WorkspaceNone},
+		Permissions: BotPermissionsSpec{CLIPermission: CLIPermReadOnly},
+	}
+	effRO, err := ResolveEffectivePolicy(cfg, roBot, nil, nil)
+	if err != nil {
+		t.Fatalf("resolve ro-bot policy: %v", err)
+	}
+	if effRO.CLIPermission != CLIPermReadOnly {
+		t.Fatalf("WorkspaceNone must preserve read-only (never elevate to default), got %q", effRO.CLIPermission)
+	}
+	if _, err := ResolveEffectivePolicy(cfg, roBot, &protocol.TaskPermissionGrant{CLIPermission: CLIPermDefault}, nil); err == nil {
+		t.Fatalf("expected read-only -> default escalation error")
+	}
+	wsNoneBot := BotSpec{
+		ID:          "ws-none-bot",
+		Runtime:     BotRuntimeSpec{CLI: "agy", Model: "gemini-4-neon"},
+		Workspace:   BotWorkspaceSpec{Mode: WorkspaceNone},
+		Permissions: BotPermissionsSpec{CLIPermission: CLIPermWorkspaceWrite},
+	}
+	effNoneClamp, err := ResolveEffectivePolicy(cfg, wsNoneBot, nil, nil)
+	if err != nil {
+		t.Fatalf("resolve ws-none-bot policy: %v", err)
+	}
+	if effNoneClamp.CLIPermission != CLIPermDefault {
+		t.Fatalf("WorkspaceNone must clamp workspace-write down to default, got %q", effNoneClamp.CLIPermission)
+	}
 }
 
 func TestWorktreeProvisionSharedPathsEscapeAndCleanup(t *testing.T) {

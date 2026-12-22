@@ -78,6 +78,14 @@ func (m *Manager) policyChecker() PromptPolicyChecker {
 }
 
 func (m *Manager) validateQueuedPromptPolicy(agentType, projectPath string, patch runtime.ConfigPatch) *protocol.RPCError {
+	effectivePM := ""
+	if patch.PermissionMode != nil {
+		pm := strings.ToLower(strings.TrimSpace(*patch.PermissionMode))
+		if pm != "" && !protocol.IsValidPermissionMode(pm) {
+			return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid permission_mode: " + pm}
+		}
+		effectivePM = pm
+	}
 	checker := m.policyChecker()
 	if checker != nil {
 		if checker.Mode() == config.ModeReadOnly {
@@ -86,7 +94,7 @@ func (m *Manager) validateQueuedPromptPolicy(agentType, projectPath string, patc
 		if rpcErr := checker.ValidateCLIAndPath(agentType, projectPath); rpcErr != nil {
 			return rpcErr
 		}
-		if patch.PermissionMode != nil && strings.EqualFold(strings.TrimSpace(*patch.PermissionMode), "full-access") && !checker.AllowFullAccess(agentType) {
+		if effectivePM == protocol.PermissionModeFullAccess && !checker.AllowFullAccess(agentType) {
 			return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "full-access permission mode is disabled by local machine policy"}
 		}
 		if patch.Model != nil {
@@ -97,6 +105,9 @@ func (m *Manager) validateQueuedPromptPolicy(agentType, projectPath string, patc
 		if patch.AgentMode != nil {
 			if rpcErr := checker.ValidateAgentMode(agentType, *patch.AgentMode); rpcErr != nil {
 				return rpcErr
+			}
+			if effectivePM == protocol.PermissionModeReadOnly && clidesc.IsPrivilegedAgentMode(agentType, strings.TrimSpace(*patch.AgentMode)) {
+				return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "privileged agent_mode is not allowed with read-only permission_mode"}
 			}
 		}
 		return nil
@@ -120,7 +131,7 @@ func (m *Manager) validateQueuedPromptPolicy(agentType, projectPath string, patc
 		}
 		policy = m.cfg.CLIPolicies[agentType]
 	}
-	if patch.PermissionMode != nil && strings.EqualFold(strings.TrimSpace(*patch.PermissionMode), "full-access") && !policy.AllowFullAccess {
+	if effectivePM == protocol.PermissionModeFullAccess && !policy.AllowFullAccess {
 		return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "full-access permission mode is disabled by local machine policy"}
 	}
 	if patch.Model != nil {
@@ -148,6 +159,9 @@ func (m *Manager) validateQueuedPromptPolicy(agentType, projectPath string, patc
 		if mode != "" {
 			if strings.ContainsAny(mode, "\x00\r\n") || len(mode) > 128 {
 				return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid agent_mode identifier"}
+			}
+			if effectivePM == protocol.PermissionModeReadOnly && clidesc.IsPrivilegedAgentMode(agentType, mode) {
+				return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "privileged agent_mode is not allowed with read-only permission_mode"}
 			}
 			if clidesc.IsPrivilegedAgentMode(agentType, mode) && !policy.AllowFullAccess {
 				return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "auto-approval agent_mode is disabled by local machine policy"}

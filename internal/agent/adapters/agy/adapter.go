@@ -179,9 +179,9 @@ func (a *Adapter) ExtraWatchFiles() []string {
 }
 
 func (a *Adapter) buildPermissionArgs(opts adapters.PromptOptions) []string {
-	perm := opts.PermissionMode
+	perm := strings.ToLower(strings.TrimSpace(opts.PermissionMode))
 	if perm == "" {
-		perm = opts.Policy.DefaultPermission
+		perm = strings.ToLower(strings.TrimSpace(opts.Policy.DefaultPermission))
 	}
 	if perm == "full-access" && opts.Policy.AllowFullAccess {
 		return []string{"--dangerously-skip-permissions"}

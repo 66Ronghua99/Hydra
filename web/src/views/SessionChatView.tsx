@@ -498,7 +498,7 @@ export function SessionChatView({
       if (patch.permission_mode) payload.permission_mode = patch.permission_mode;
       if (patch.model) payload.model = patch.model;
       if (patch.effort) payload.effort = patch.effort;
-      if (patch.agent_mode) payload.agent_mode = patch.agent_mode;
+      if (patch.agent_mode !== undefined) payload.agent_mode = patch.agent_mode;
 
       const signed = await vault.signWriteEnvelope(
         session.machine_id,
@@ -1377,6 +1377,7 @@ export function SessionChatView({
         machineId={session.machine_id}
         projectPath={session.project_path}
         controlMode={session.control_mode}
+        agentType={session.agent_type}
         paneId={session.pane_id}
         isNativeControl={isNativeControl}
         isActiveTurn={isActiveTurn}
