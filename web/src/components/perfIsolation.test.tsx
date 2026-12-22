@@ -10,6 +10,8 @@ import type {
   WorkroomSummary,
 } from "@hydra/protocol";
 import { DesktopSidebar } from "./DesktopSidebar.js";
+import { FileViewerContent } from "./FileViewerContent.js";
+import { FileViewerModal } from "./FileViewerModal.js";
 import { MarkdownContent } from "./MarkdownContent.js";
 import { MathExpression } from "./MathExpression.js";
 import { MermaidBlock } from "./MermaidBlock.js";
@@ -30,15 +32,31 @@ import {
   computeWorkroomUnreadCountsByMember,
 } from "./coworkers/WorkroomRightRail.js";
 import { appendUniqueWorkroomMessage } from "./coworkers/coworkersState.js";
-import { mergeWorkroomMessages } from "../hooks/useCoworkersData.js";
+import { mergeWorkroomMessages, useCoworkersData } from "../hooks/useCoworkersData.js";
 import { CoworkersView } from "../views/CoworkersView.js";
 import { SessionChatView } from "../views/SessionChatView.js";
 import { TabVisibilityContext } from "../workbench/tabVisibilityContext.js";
 import {
   MAX_KEEP_ALIVE_TABS_PER_PANE,
+  closeWorkbenchTabsForRemovedMachines,
+  createInitialWorkbenchState,
+  diffTab,
+  fileTab,
   isKeepAliveEligibleTab,
+  openWorkbenchTab,
   reconcileKeepAliveTabIds,
 } from "../workbench/workbenchState.js";
+import {
+  MAX_MOBILE_KEEP_ALIVE_SESSIONS,
+  executeSessionTeardown,
+  pruneMobileKeepAliveSessions,
+  reconcileMobileKeepAliveSessions,
+} from "../App.js";
+import {
+  clearAllRuntimeMemoryCaches,
+  clearMachineRuntimeMemoryCaches,
+  runtimeMemoryCache,
+} from "../cache/memoryCache.js";
 
 const hookHarness = vi.hoisted(() => ({
   slots: [] as unknown[],
@@ -47,6 +65,15 @@ const hookHarness = vi.hoisted(() => ({
   prevDeps: [] as Array<unknown[] | undefined>,
   cleanups: [] as Array<(() => void) | undefined>,
   tabVisible: true,
+}));
+
+vi.mock("@tanstack/react-virtual", () => ({
+  useVirtualizer: () => ({
+    getTotalSize: () => 0,
+    getVirtualItems: () => [],
+    measureElement: () => {},
+    scrollToIndex: () => {},
+  }),
 }));
 
 vi.mock("react", async (importOriginal) => {
@@ -90,6 +117,16 @@ vi.mock("react", async (importOriginal) => {
   const useEffect = ((fn: () => void | (() => void), deps?: unknown[]) => {
     hookHarness.effects.push({ deps, fn });
   }) as unknown as typeof actual.useEffect;
+  const useReducer = ((reducer: (s: unknown, a: unknown) => unknown, init: unknown, initFn?: (i: unknown) => unknown) => {
+    const idx = hookHarness.cursor++;
+    if (idx >= hookHarness.slots.length) {
+      hookHarness.slots.push(initFn ? initFn(init) : init);
+    }
+    const dispatch = (action: unknown) => {
+      hookHarness.slots[idx] = reducer(hookHarness.slots[idx], action);
+    };
+    return [hookHarness.slots[idx], dispatch];
+  }) as unknown as typeof actual.useReducer;
   const useContext = ((ctx: unknown) => {
     if (ctx === TabVisibilityContext) {
       return hookHarness.tabVisible;
@@ -101,6 +138,7 @@ vi.mock("react", async (importOriginal) => {
     default: {
       ...actual,
       useState,
+      useReducer,
       useRef,
       useMemo,
       useCallback,
@@ -109,6 +147,7 @@ vi.mock("react", async (importOriginal) => {
       useContext,
     },
     useState,
+    useReducer,
     useRef,
     useMemo,
     useCallback,
@@ -266,14 +305,16 @@ describe("PR-F1 React.memo isolation boundaries", () => {
 });
 
 describe("reconcileKeepAliveTabIds (bounded per-pane LRU keep-alive)", () => {
-  it("caps heavy timeline tabs (coworkers/session) at MAX_KEEP_ALIVE_TABS_PER_PANE, promotes active, and evicts closed tabs", () => {
-    expect(MAX_KEEP_ALIVE_TABS_PER_PANE).toBe(4);
+  it("caps heavy stateful tabs (coworkers/session/file/diff) at MAX_KEEP_ALIVE_TABS_PER_PANE (6), promotes active, and evicts closed tabs", () => {
+    expect(MAX_KEEP_ALIVE_TABS_PER_PANE).toBe(6);
     const tabs = [
       { id: "coworkers", kind: "coworkers" as const },
       { id: "s1", kind: "session" as const },
       { id: "s2", kind: "session" as const },
+      { id: "f1", kind: "file" as const },
+      { id: "f2", kind: "file" as const },
+      { id: "d1", kind: "diff" as const },
       { id: "s3", kind: "session" as const },
-      { id: "s4", kind: "session" as const },
     ];
 
     let keep = reconcileKeepAliveTabIds([], tabs, "coworkers");
@@ -281,37 +322,39 @@ describe("reconcileKeepAliveTabIds (bounded per-pane LRU keep-alive)", () => {
 
     keep = reconcileKeepAliveTabIds(keep, tabs, "s1");
     keep = reconcileKeepAliveTabIds(keep, tabs, "s2");
-    keep = reconcileKeepAliveTabIds(keep, tabs, "s3");
-    expect(keep).toEqual(["coworkers", "s1", "s2", "s3"]);
+    keep = reconcileKeepAliveTabIds(keep, tabs, "f1");
+    keep = reconcileKeepAliveTabIds(keep, tabs, "f2");
+    keep = reconcileKeepAliveTabIds(keep, tabs, "d1");
+    expect(keep).toEqual(["coworkers", "s1", "s2", "f1", "f2", "d1"]);
 
     // Activating coworkers promotes it to MRU so s1 becomes LRU.
     keep = reconcileKeepAliveTabIds(keep, tabs, "coworkers");
-    expect(keep).toEqual(["s1", "s2", "s3", "coworkers"]);
+    expect(keep).toEqual(["s1", "s2", "f1", "f2", "d1", "coworkers"]);
 
-    // Adding s4 evicts LRU (s1).
-    keep = reconcileKeepAliveTabIds(keep, tabs, "s4");
-    expect(keep).toEqual(["s2", "s3", "coworkers", "s4"]);
+    // Adding s3 evicts LRU (s1).
+    keep = reconcileKeepAliveTabIds(keep, tabs, "s3");
+    expect(keep).toEqual(["s2", "f1", "f2", "d1", "coworkers", "s3"]);
 
     // No-op update returns the exact same array reference.
-    const sameRef = reconcileKeepAliveTabIds(keep, tabs, "s4");
+    const sameRef = reconcileKeepAliveTabIds(keep, tabs, "s3");
     expect(sameRef).toBe(keep);
 
-    // Closing s3 immediately removes it from the keep-alive set.
+    // Closing f1 immediately removes it from the keep-alive set.
     const afterClose = reconcileKeepAliveTabIds(
       keep,
-      tabs.filter((t) => t.id !== "s3"),
-      "s4"
+      tabs.filter((t) => t.id !== "f1"),
+      "s3"
     );
-    expect(afterClose).toEqual(["s2", "coworkers", "s4"]);
+    expect(afterClose).toEqual(["s2", "f2", "d1", "coworkers", "s3"]);
   });
 
-  it("unmounts lightweight tabs (inbox/project/file/diff/tasks) immediately on deactivation while keeping coworkers/session alive", () => {
+  it("unmounts lightweight tabs (inbox/project/tasks) immediately on deactivation while keeping coworkers/session/file/diff alive", () => {
     expect(isKeepAliveEligibleTab({ kind: "coworkers" })).toBe(true);
     expect(isKeepAliveEligibleTab({ kind: "session" })).toBe(true);
+    expect(isKeepAliveEligibleTab({ kind: "file" })).toBe(true);
+    expect(isKeepAliveEligibleTab({ kind: "diff" })).toBe(true);
     expect(isKeepAliveEligibleTab({ kind: "inbox" })).toBe(false);
     expect(isKeepAliveEligibleTab({ kind: "project" })).toBe(false);
-    expect(isKeepAliveEligibleTab({ kind: "file" })).toBe(false);
-    expect(isKeepAliveEligibleTab({ kind: "diff" })).toBe(false);
     expect(isKeepAliveEligibleTab({ kind: "tasks" })).toBe(false);
 
     const mixedTabs = [
@@ -333,7 +376,7 @@ describe("reconcileKeepAliveTabIds (bounded per-pane LRU keep-alive)", () => {
     expect(keep).toEqual(["s1"]);
 
     // Switching through project -> file -> diff -> tasks -> coworkers:
-    // s1 stays alive, every lightweight tab unmounts as soon as it becomes inactive.
+    // s1, file:f1, diff:d1 stay alive; inbox/project/tasks unmount on deactivation.
     keep = reconcileKeepAliveTabIds(keep, mixedTabs, "project:p1");
     expect(keep).toEqual(["s1", "project:p1"]);
 
@@ -341,17 +384,123 @@ describe("reconcileKeepAliveTabIds (bounded per-pane LRU keep-alive)", () => {
     expect(keep).toEqual(["s1", "file:f1"]);
 
     keep = reconcileKeepAliveTabIds(keep, mixedTabs, "diff:d1");
-    expect(keep).toEqual(["s1", "diff:d1"]);
+    expect(keep).toEqual(["s1", "file:f1", "diff:d1"]);
 
     keep = reconcileKeepAliveTabIds(keep, mixedTabs, "tasks");
-    expect(keep).toEqual(["s1", "tasks"]);
+    expect(keep).toEqual(["s1", "file:f1", "diff:d1", "tasks"]);
 
     keep = reconcileKeepAliveTabIds(keep, mixedTabs, "coworkers");
-    expect(keep).toEqual(["s1", "coworkers"]);
+    expect(keep).toEqual(["s1", "file:f1", "diff:d1", "coworkers"]);
 
-    // Switching back to inbox keeps both s1 & coworkers alive while mounting inbox as active.
+    // Switching back to inbox keeps s1/file/diff/coworkers alive while mounting inbox as active.
     keep = reconcileKeepAliveTabIds(keep, mixedTabs, "inbox");
-    expect(keep).toEqual(["s1", "coworkers", "inbox"]);
+    expect(keep).toEqual(["s1", "file:f1", "diff:d1", "coworkers", "inbox"]);
+  });
+
+  it("closes all keep-alive tabs for revoked machines and enforces Mobile LRU session keep-alive + logout cache purge", async () => {
+    let wb = createInitialWorkbenchState();
+    wb = openWorkbenchTab(
+      wb,
+      fileTab({ machineId: "m1", projectPath: "/repo", projectName: "Repo", filePath: "a.pdf" })
+    );
+    wb = openWorkbenchTab(
+      wb,
+      diffTab({ machineId: "m2", projectPath: "/repo2", projectName: "Repo2" })
+    );
+    const prunedWb = closeWorkbenchTabsForRemovedMachines(wb, new Set(["m1"]));
+    expect(prunedWb.panes[0]?.tabs.some((t) => "machineId" in t && t.machineId === "m1")).toBe(false);
+    expect(prunedWb.panes[0]?.tabs.some((t) => "machineId" in t && t.machineId === "m2")).toBe(true);
+
+    // Split-pane regression (#843 Must Fix #2): primary has ONLY 1 m1 tab and secondary ALSO has m1 tabs.
+    // Closing primary's last tab collapses split and promotes secondary -> primary; ALL m1 tabs must be removed!
+    const m1FilePrimary = fileTab({
+      machineId: "m1",
+      projectPath: "/repo",
+      projectName: "Repo",
+      filePath: "primary.pdf",
+    });
+    const m1FileSecondary = fileTab({
+      machineId: "m1",
+      projectPath: "/repo",
+      projectName: "Repo",
+      filePath: "secondary.pdf",
+    });
+    const m1DiffSecondary = diffTab({
+      machineId: "m1",
+      projectPath: "/repo",
+      projectName: "Repo",
+    });
+    const splitWb = {
+      ...createInitialWorkbenchState(),
+      panes: [
+        { id: "primary" as const, tabs: [m1FilePrimary], activeTabId: m1FilePrimary.id },
+        {
+          id: "secondary" as const,
+          tabs: [m1FileSecondary, m1DiffSecondary],
+          activeTabId: m1FileSecondary.id,
+        },
+      ],
+      activePaneId: "primary" as const,
+    };
+    const prunedSplit = closeWorkbenchTabsForRemovedMachines(splitWb, new Set(["m1"]));
+    expect(prunedSplit.panes).toHaveLength(1);
+    expect(
+      prunedSplit.panes.some((p) =>
+        p.tabs.some((t) => "machineId" in t && t.machineId === "m1")
+      )
+    ).toBe(false);
+    expect(prunedSplit.panes[0]?.tabs[0]?.kind).toBe("inbox");
+
+    // Mobile keep-alive sessions LRU cap = 2 and machine pruning
+    expect(MAX_MOBILE_KEEP_ALIVE_SESSIONS).toBe(2);
+    let mobileKeys = reconcileMobileKeepAliveSessions([], "m1:agy:s1");
+    mobileKeys = reconcileMobileKeepAliveSessions(mobileKeys, "m1:agy:s2");
+    expect(mobileKeys).toEqual(["m1:agy:s1", "m1:agy:s2"]);
+    // Returning to list (null) retains both recent sessions for 0ms reopen
+    expect(reconcileMobileKeepAliveSessions(mobileKeys, null)).toBe(mobileKeys);
+    // Opening a 3rd evicts LRU (s1)
+    mobileKeys = reconcileMobileKeepAliveSessions(mobileKeys, "m2:codex:s3");
+    expect(mobileKeys).toEqual(["m1:agy:s2", "m2:codex:s3"]);
+    expect(pruneMobileKeepAliveSessions(mobileKeys, new Set(["m2"]))).toEqual(["m2:codex:s3"]);
+
+    // executeSessionTeardown clears all runtime RAM caches & force-revokes pinned blob URLs
+    const revoked: string[] = [];
+    const origRevoke = URL.revokeObjectURL;
+    URL.revokeObjectURL = vi.fn((u: string) => {
+      revoked.push(u);
+    });
+    try {
+      runtimeMemoryCache.setFile("m1\0/repo\0spec.pdf", {
+        machineId: "m1",
+        data: { path: "spec.pdf", content: "", encoding: "base64", mime_type: "application/pdf", size: 10, truncated: false },
+        blobUrl: "blob:teardown-pinned",
+      });
+      runtimeMemoryCache.pinBlobUrl("blob:teardown-pinned", "m1");
+      runtimeMemoryCache.setSessionMessages("m1:agy:s1", [
+        { seq: 1, role: "user", markdown: "hi", timestamp: 1, origin: "remote" },
+      ]);
+      runtimeMemoryCache.setLastSelectedWorkroom("m1", "wr-1");
+
+      await executeSessionTeardown(
+        {
+          resetFleetSync: vi.fn(),
+          resetTaskNotifications: vi.fn(),
+          clearLocalSessionState: vi.fn(),
+          logout: vi.fn(async () => {}),
+          clearCachedSnapshot: vi.fn(async () => {}),
+          lockVault: vi.fn(async () => {}),
+        },
+        { callServerLogout: false, clearPersistedVault: false }
+      );
+
+      expect(runtimeMemoryCache.fileCacheSize).toBe(0);
+      expect(runtimeMemoryCache.sessionCacheSize).toBe(0);
+      expect(runtimeMemoryCache.lastSelectedWorkroomSize).toBe(0);
+      expect(revoked).toContain("blob:teardown-pinned");
+    } finally {
+      URL.revokeObjectURL = origRevoke;
+      clearAllRuntimeMemoryCaches();
+    }
   });
 });
 
@@ -712,5 +861,265 @@ describe("Keep-Alive TabVisibilityContext isolation (P1 regressions)", () => {
       })
     );
     expect(onActiveWorkspaceChange).not.toHaveBeenCalled();
+  });
+
+  it("does not resurrect Workroom RAM cache on unmount after clearAll or clearMachine (#843 Must Fix #1)", () => {
+    clearAllRuntimeMemoryCaches();
+    const mockClient = {
+      subscribeEvent: () => () => {},
+      listWorkrooms: vi.fn(async () => ({ type: "rpc_response", payload: { workrooms: [] } })),
+      listCoworkers: vi.fn(async () => ({ type: "rpc_response", payload: { coworkers: [] } })),
+      getWorkroom: vi.fn(async () => ({ type: "rpc_response", payload: null })),
+    } as unknown as HydraClient;
+    const room: WorkroomSummary = {
+      id: "wr-secret",
+      title: "Secret Room",
+      status: "active",
+      workspaces: [],
+      max_autonomous_turns: 20,
+      soft_escalate_turns: 10,
+      autonomous_turns_since_owner: 0,
+      needs_owner_attention: false,
+      members: [],
+      message_count: 1,
+      created_at: 1000,
+      updated_at: 1000,
+    };
+    const msg = makeWorkroomMessage(1);
+    msg.room_id = "wr-secret";
+
+    // (a) Mount useCoworkersData -> clearAllRuntimeMemoryCaches() (logout/401) -> unmount => cache MUST stay empty.
+    renderHarness(() =>
+      useCoworkersData({
+        client: mockClient,
+        activeMachineId: "m1",
+        isOnline: true,
+        syncGeneration: 0,
+        initialWorkrooms: [room],
+        initialCoworkers: [],
+        initialSelectedWorkroomId: "wr-secret",
+        initialMessages: [msg],
+      })
+    );
+    clearAllRuntimeMemoryCaches();
+    resetHarness();
+    expect(runtimeMemoryCache.workroomCacheSize).toBe(0);
+    expect(runtimeMemoryCache.getWorkroom("m1", "wr-secret")).toBeUndefined();
+
+    // (b) Mount useCoworkersData -> clearMachineRuntimeMemoryCaches("m1") (revoke) -> unmount => m1 MUST stay empty.
+    renderHarness(() =>
+      useCoworkersData({
+        client: mockClient,
+        activeMachineId: "m1",
+        isOnline: true,
+        syncGeneration: 0,
+        initialWorkrooms: [room],
+        initialCoworkers: [],
+        initialSelectedWorkroomId: "wr-secret",
+        initialMessages: [msg],
+      })
+    );
+    clearMachineRuntimeMemoryCaches("m1");
+    resetHarness();
+    expect(runtimeMemoryCache.getWorkroom("m1", "wr-secret")).toBeUndefined();
+
+    // (c) Normal unmount (without logout/revoke) still snapshots to RAM cache for 0ms re-entry.
+    renderHarness(() =>
+      useCoworkersData({
+        client: mockClient,
+        activeMachineId: "m1",
+        isOnline: true,
+        syncGeneration: 0,
+        initialWorkrooms: [room],
+        initialCoworkers: [],
+        initialSelectedWorkroomId: "wr-secret",
+        initialMessages: [msg],
+      })
+    );
+    resetHarness();
+    expect(runtimeMemoryCache.getWorkroom("m1", "wr-secret")?.messages).toHaveLength(1);
+    clearAllRuntimeMemoryCaches();
+  });
+
+  it("ignores in-flight file_read responses after clearAll + unmount in FileViewerContent and FileViewerModal (#843 Must Fix #1)", async () => {
+    clearAllRuntimeMemoryCaches();
+    let resolveContentRead!: (val: unknown) => void;
+    let resolveModalRead!: (val: unknown) => void;
+
+    const contentClient = {
+      rpc: vi.fn(
+        () =>
+          new Promise((resolve) => {
+            resolveContentRead = resolve;
+          })
+      ),
+    } as unknown as HydraClient;
+
+    // 1. FileViewerContent in-flight file_read -> logout (clearAll) + unmount -> late resolution must NOT repopulate cache.
+    renderHarness(() =>
+      FileViewerContent({
+        client: contentClient,
+        machineId: "m1",
+        projectPath: "/repo",
+        filePath: "secret.txt",
+        onOpenFileLink: () => {},
+      })
+    );
+    clearAllRuntimeMemoryCaches();
+    resetHarness();
+    resolveContentRead({
+      type: "rpc_response",
+      payload: {
+        path: "secret.txt",
+        content: "top-secret",
+        encoding: "utf-8",
+        mime_type: "text/plain",
+        size: 10,
+        truncated: false,
+      },
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(runtimeMemoryCache.fileCacheSize).toBe(0);
+
+    // 2. FileViewerModal in-flight file_read -> logout (clearAll) + unmount -> late resolution must NOT repopulate cache.
+    const modalClient = {
+      rpc: vi.fn((_mid: string, action: string) => {
+        if (action === "file_read") {
+          return new Promise((resolve) => {
+            resolveModalRead = resolve;
+          });
+        }
+        return Promise.resolve({ type: "rpc_response", payload: { entries: [] } });
+      }),
+    } as unknown as HydraClient;
+
+    vi.stubGlobal("window", {
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+    try {
+      renderHarness(() =>
+        FileViewerModal({
+          client: modalClient,
+          machineId: "m1",
+          projectPath: "/repo",
+          initialPath: "modal-secret.txt",
+          onClose: () => {},
+        })
+      );
+      clearAllRuntimeMemoryCaches();
+      resetHarness();
+      resolveModalRead({
+        type: "rpc_response",
+        payload: {
+          path: "modal-secret.txt",
+          content: "modal-top-secret",
+          encoding: "utf-8",
+          mime_type: "text/plain",
+          size: 16,
+          truncated: false,
+        },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(runtimeMemoryCache.fileCacheSize).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("issues list_workrooms === 1 total across cold-start prewarm + first Coworkers entry, while allowing manual refresh & new syncGeneration (#854 P1 #2)", async () => {
+    clearAllRuntimeMemoryCaches();
+    const prewarmedRoom: WorkroomSummary = {
+      id: "wr-prewarmed",
+      title: "Prewarmed Room",
+      status: "active",
+      workspaces: [],
+      max_autonomous_turns: 20,
+      soft_escalate_turns: 10,
+      autonomous_turns_since_owner: 0,
+      needs_owner_attention: false,
+      members: [],
+      message_count: 1,
+      created_at: 1000,
+      updated_at: 1000,
+    };
+
+    let listWorkroomsCalls = 0;
+    const fetchWorkroomsShared = vi.fn(async (_mid: string) => {
+      listWorkroomsCalls += 1;
+      return [prewarmedRoom];
+    });
+    const listWorkrooms = vi.fn(async () => {
+      listWorkroomsCalls += 1;
+      return { type: "rpc_response", payload: { machine_id: "m1", workrooms: [prewarmedRoom] } };
+    });
+    const listCoworkers = vi.fn(async () => ({
+      type: "rpc_response",
+      payload: { machine_id: "m1", coworkers: [], templates: [], draft_jobs: [] },
+    }));
+    const getWorkroom = vi.fn(async () => ({
+      type: "rpc_response",
+      payload: {
+        machine_id: "m1",
+        workroom: prewarmedRoom,
+        messages: [makeWorkroomMessage(1)],
+        has_more: false,
+      },
+    }));
+    const mockClient = {
+      subscribeEvent: () => () => {},
+      listWorkrooms,
+      listCoworkers,
+      getWorkroom,
+    } as unknown as HydraClient;
+
+    // Step 1: Cold-start prewarm in useCoworkerNotifications completes during syncGeneration = 0.
+    const prewarmedList = (await fetchWorkroomsShared("m1")) ?? [];
+    expect(listWorkroomsCalls).toBe(1);
+
+    // Step 2: User enters Coworkers for the first time in the same syncGeneration = 0.
+    const hookState = renderHarness(() =>
+      useCoworkersData({
+        client: mockClient,
+        activeMachineId: "m1",
+        isOnline: true,
+        syncGeneration: 0,
+        sharedWorkrooms: prewarmedList,
+        sharedWorkroomsSyncGeneration: 0,
+        fetchWorkroomsShared,
+      })
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Total list_workrooms across cold-start prewarm + first Coworkers mount MUST be strictly 1!
+    expect(listWorkroomsCalls).toBe(1);
+    expect(listWorkrooms).not.toHaveBeenCalled();
+    expect(listCoworkers).toHaveBeenCalledWith("m1", { include_templates: false });
+    expect(getWorkroom).toHaveBeenCalledWith("m1", { room_id: "wr-prewarmed", limit: 80 });
+
+    // Step 3: Manual refresh (forceWorkrooms: true) still fetches fresh workrooms.
+    await hookState.loadAll({ forceWorkrooms: true });
+    expect(listWorkroomsCalls).toBe(2);
+
+    // Step 4: New syncGeneration (reconnect/resync) fetches fresh workrooms when shared gen lags behind.
+    renderHarness(() =>
+      useCoworkersData({
+        client: mockClient,
+        activeMachineId: "m1",
+        isOnline: true,
+        syncGeneration: 1,
+        sharedWorkrooms: prewarmedList,
+        sharedWorkroomsSyncGeneration: 0,
+        fetchWorkroomsShared,
+      })
+    );
+    await Promise.resolve();
+    expect(listWorkroomsCalls).toBe(3);
+
+    resetHarness();
+    clearAllRuntimeMemoryCaches();
   });
 });

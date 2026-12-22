@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   EventCoworkerDraftJobUpdated,
   EventCoworkerRosterUpdated,
@@ -11,6 +11,8 @@ import {
   type WorkroomMessage,
   type WorkroomSummary,
 } from "@hydra/protocol";
+import { clearAllRuntimeMemoryCaches, runtimeMemoryCache } from "../cache/memoryCache.js";
+import { buildMemberSessionSummary } from "../components/coworkers/coworkersState.js";
 import {
   computeMergedHasMore,
   dispatchCoworkersEventFrame,
@@ -625,5 +627,253 @@ describe("sequence-guarded async loaders", () => {
     );
     expect(jobs.map((j) => j.job_id)).toEqual(["draft-prof"]);
     expect(onDraftJobCompleted).toHaveBeenCalledWith(createdDanny);
+  });
+});
+
+describe("PR-2 after_msg_id delta sync (all 4 branches + dual epoch check), M13 templates & #805 member summary", () => {
+  afterEach(() => {
+    clearAllRuntimeMemoryCaches();
+  });
+
+  function makeLoadHarness(
+    initialMessages: WorkroomMessage[],
+    initialHasMore: boolean,
+    initialEpochMsgId = 0,
+    initialEpochCount = 0
+  ) {
+    let messages = [...initialMessages];
+    let hasMore = initialHasMore;
+    let historyExpanded = false;
+    let epochMsgId = initialEpochMsgId;
+    let epochCount = initialEpochCount;
+    const refs: CoworkersLoadRefs = {
+      unmountedRef: { current: false },
+      loadAllSeqRef: { current: 0 },
+      loadRoomSeqRef: { current: 0 },
+      loadMoreSeqRef: { current: 0 },
+      selectedWorkroomIdRef: { current: "wr-1" },
+      workroomsInitializedForMachineRef: { current: "m1" },
+    };
+    return {
+      refs,
+      getState: () => ({ messages, hasMore, historyExpanded, epochMsgId, epochCount }),
+      opts: {
+        activeMachineId: "m1",
+        isOnline: true,
+        roomId: "wr-1",
+        silent: true,
+        incremental: true,
+        getMessages: () => messages,
+        getHasMoreMessages: () => hasMore,
+        getHistoryExpanded: () => historyExpanded,
+        getAppliedEpochMsgId: () => epochMsgId,
+        setAppliedEpochMsgId: (_id: string, next: number) => {
+          epochMsgId = next;
+        },
+        getAppliedEpochCount: () => epochCount,
+        setAppliedEpochCount: (_id: string, next: number) => {
+          epochCount = next;
+        },
+        setHistoryExpanded: (v: boolean) => {
+          historyExpanded = v;
+        },
+        refs,
+        recordSeenMessages: vi.fn(),
+        setLoadingRoom: vi.fn(),
+        setLoadingMoreMessages: vi.fn(),
+        setRoomActionErr: vi.fn(),
+        setSelectedWorkroomDetail: vi.fn(),
+        setMessages: (next: WorkroomMessage[] | ((p: WorkroomMessage[]) => WorkroomMessage[])) => {
+          messages = typeof next === "function" ? next(messages) : next;
+        },
+        setHasMoreMessages: (next: boolean | ((p: boolean) => boolean)) => {
+          hasMore = typeof next === "function" ? next(hasMore) : next;
+        },
+        setWorkrooms: vi.fn(),
+      },
+    };
+  }
+
+  it("Branch 3 (!epochAdvanced && !has_more): merges delta and strictly preserves top hasMoreMessages=true", async () => {
+    const h = makeLoadHarness([makeMessage({ id: 10 }), makeMessage({ id: 11 })], true, 0, 0);
+    const getWorkroom = vi.fn(async () => ({
+      type: "rpc_response" as const,
+      payload: {
+        machine_id: "m1",
+        workroom: makeRoom(),
+        messages: [makeMessage({ id: 12 })],
+        has_more: false,
+      },
+    }));
+
+    await fetchWorkroomDetail({ client: { getWorkroom }, ...h.opts });
+
+    expect(getWorkroom).toHaveBeenCalledTimes(1);
+    expect(getWorkroom).toHaveBeenCalledWith("m1", { room_id: "wr-1", after_msg_id: 11, limit: 80 });
+    expect(h.getState().messages.map((m) => m.id)).toEqual([10, 11, 12]);
+    expect(h.getState().hasMore).toBe(true);
+  });
+
+  it("Branch 1 (epochAdvanced && !has_more): atomically switches to new cycle with 0 extra RTT (detects feed_epoch_count too)", async () => {
+    const h = makeLoadHarness([makeMessage({ id: 10 }), makeMessage({ id: 11 })], true, 5, 1);
+    const getWorkroom = vi.fn(async () => ({
+      type: "rpc_response" as const,
+      payload: {
+        machine_id: "m1",
+        workroom: makeRoom({ feed_epoch_msg_id: 15, feed_epoch_count: 2 }),
+        messages: [makeMessage({ id: 15 }), makeMessage({ id: 16 })],
+        has_more: false,
+      },
+    }));
+
+    await fetchWorkroomDetail({ client: { getWorkroom }, ...h.opts });
+
+    expect(getWorkroom).toHaveBeenCalledTimes(1);
+    expect(h.getState().messages.map((m) => m.id)).toEqual([16]);
+    expect(h.getState().hasMore).toBe(false);
+    expect(h.getState().epochMsgId).toBe(15);
+    expect(h.getState().epochCount).toBe(2);
+  });
+
+  it("Branch 2 (epochAdvanced && has_more): issues 1 cursorless follow-up to fetch authoritative latest 80 in new epoch", async () => {
+    const h = makeLoadHarness([makeMessage({ id: 10 })], false, 0, 0);
+    const getWorkroom = vi
+      .fn()
+      .mockResolvedValueOnce({
+        type: "rpc_response" as const,
+        payload: {
+          machine_id: "m1",
+          workroom: makeRoom({ feed_epoch_msg_id: 20, feed_epoch_count: 1 }),
+          messages: [makeMessage({ id: 21 })],
+          has_more: true,
+        },
+      })
+      .mockResolvedValueOnce({
+        type: "rpc_response" as const,
+        payload: {
+          machine_id: "m1",
+          workroom: makeRoom({ feed_epoch_msg_id: 20, feed_epoch_count: 1 }),
+          messages: [makeMessage({ id: 120 }), makeMessage({ id: 121 })],
+          has_more: true,
+        },
+      });
+
+    await fetchWorkroomDetail({ client: { getWorkroom }, ...h.opts });
+
+    expect(getWorkroom).toHaveBeenCalledTimes(2);
+    expect(getWorkroom).toHaveBeenNthCalledWith(1, "m1", { room_id: "wr-1", after_msg_id: 10, limit: 80 });
+    expect(getWorkroom).toHaveBeenNthCalledWith(2, "m1", { room_id: "wr-1", limit: 80 });
+    expect(h.getState().messages.map((m) => m.id)).toEqual([120, 121]);
+    expect(h.getState().hasMore).toBe(true);
+  });
+
+  it("Branch 4 (!epochAdvanced && has_more): resets cleanly to authoritative latest 80 with hasMore=true (no mid-gap)", async () => {
+    const h = makeLoadHarness([makeMessage({ id: 10 })], false, 0, 0);
+    const getWorkroom = vi
+      .fn()
+      .mockResolvedValueOnce({
+        type: "rpc_response" as const,
+        payload: {
+          machine_id: "m1",
+          workroom: makeRoom(),
+          messages: [makeMessage({ id: 11 })],
+          has_more: true,
+        },
+      })
+      .mockResolvedValueOnce({
+        type: "rpc_response" as const,
+        payload: {
+          machine_id: "m1",
+          workroom: makeRoom(),
+          messages: [makeMessage({ id: 200 }), makeMessage({ id: 201 })],
+          has_more: false,
+        },
+      });
+
+    await fetchWorkroomDetail({ client: { getWorkroom }, ...h.opts });
+
+    expect(getWorkroom).toHaveBeenCalledTimes(2);
+    expect(h.getState().messages.map((m) => m.id)).toEqual([200, 201]);
+    expect(h.getState().hasMore).toBe(true);
+    expect(runtimeMemoryCache.getWorkroom("m1", "wr-1")?.messages.map((m) => m.id)).toEqual([
+      200, 201,
+    ]);
+  });
+
+  it("M13: fetchCoworkersSnapshot defaults to include_templates=false and reuses shared workrooms fetcher", async () => {
+    const listWorkrooms = vi.fn();
+    const listCoworkers = vi.fn(async () => ({
+      type: "rpc_response" as const,
+      payload: { machine_id: "m1", coworkers: [], templates: [], draft_jobs: [] },
+    }));
+    const fetchWorkroomsShared = vi.fn(async () => [makeRoom()]);
+
+    await fetchCoworkersSnapshot({
+      client: { listWorkrooms, listCoworkers },
+      activeMachineId: "m1",
+      isOnline: true,
+      fetchWorkroomsShared,
+      refs: {
+        unmountedRef: { current: false },
+        loadAllSeqRef: { current: 0 },
+        workroomsInitializedForMachineRef: { current: null },
+      },
+      setLoading: vi.fn(),
+      setError: vi.fn(),
+      setWorkrooms: vi.fn(),
+      setSelectedWorkroomId: vi.fn(),
+      setCoworkers: vi.fn(),
+      setTemplates: vi.fn(),
+    });
+
+    expect(fetchWorkroomsShared).toHaveBeenCalledWith("m1");
+    expect(listWorkrooms).not.toHaveBeenCalled();
+    expect(listCoworkers).toHaveBeenCalledWith("m1", { include_templates: false });
+
+    // Prewarmed workrooms for current syncGeneration skips even fetchWorkroomsShared (0 extra list_workrooms RPC).
+    fetchWorkroomsShared.mockClear();
+    listCoworkers.mockClear();
+    const setWorkrooms = vi.fn();
+    await fetchCoworkersSnapshot({
+      client: { listWorkrooms, listCoworkers },
+      activeMachineId: "m1",
+      isOnline: true,
+      prewarmedWorkrooms: [makeRoom({ id: "wr-warm" })],
+      fetchWorkroomsShared,
+      refs: {
+        unmountedRef: { current: false },
+        loadAllSeqRef: { current: 0 },
+        workroomsInitializedForMachineRef: { current: null },
+      },
+      setLoading: vi.fn(),
+      setError: vi.fn(),
+      setWorkrooms,
+      setSelectedWorkroomId: vi.fn(),
+      setCoworkers: vi.fn(),
+      setTemplates: vi.fn(),
+    });
+    expect(fetchWorkroomsShared).not.toHaveBeenCalled();
+    expect(listWorkrooms).not.toHaveBeenCalled();
+    expect(listCoworkers).toHaveBeenCalledWith("m1", { include_templates: false });
+    expect(setWorkrooms).toHaveBeenCalledWith([expect.objectContaining({ id: "wr-warm" })]);
+  });
+
+  it("#805: buildMemberSessionSummary ignores volatile workroom.updated_at and running member.last_active_at", () => {
+    const room1 = makeRoom({ updated_at: 1700000100 });
+    const room2 = makeRoom({ updated_at: 1700000999 });
+    const runningMember = { ...room1.members[0]!, status: "running" as const, last_active_at: 1700000555 };
+    const idleMember = { ...room1.members[0]!, status: "idle" as const, last_active_at: 1700000333 };
+
+    const sRun1 = buildMemberSessionSummary({ machineId: "m1", workroom: room1, member: runningMember });
+    const sRun2 = buildMemberSessionSummary({
+      machineId: "m1",
+      workroom: room2,
+      member: { ...runningMember, last_active_at: 1700000888 },
+    });
+    expect(sRun1?.last_completed_at).toBe(0);
+    expect(sRun2?.last_completed_at).toBe(0);
+
+    const sIdle = buildMemberSessionSummary({ machineId: "m1", workroom: room2, member: idleMember });
+    expect(sIdle?.last_completed_at).toBe(1700000333);
   });
 });

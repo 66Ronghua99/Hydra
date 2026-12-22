@@ -10,6 +10,7 @@ import {
   type WireFrame,
 } from "@hydra/protocol";
 import { IDLE_ABORT_STATE, beginAbortState, type AbortState } from "../../utils/abortControl.js";
+import { clearAllRuntimeMemoryCaches, runtimeMemoryCache } from "../../cache/memoryCache.js";
 import {
   computeAutoMarkReadSeq,
   initialConfigFromSummary,
@@ -115,6 +116,7 @@ function unmountHarness() {
   hookHarness.prevDeps = [];
   hookHarness.cleanups = [];
   hookHarness.stateUpdates = 0;
+  clearAllRuntimeMemoryCaches();
 }
 
 function createDeferred<T>() {
@@ -942,5 +944,122 @@ describe("useSessionLiveSync", () => {
       session_id: "sess-1",
       seq: 4,
     });
+  });
+
+  it("prevents #805 first-paint starvation when a 2nd read_messages fires before the 1st resolves", async () => {
+    const { client, rpc } = makeMockClient();
+    const firstRead = createDeferred<MockRpcResponse>();
+    const secondRead = createDeferred<MockRpcResponse>();
+    let readCount = 0;
+
+    rpc.mockImplementation(async (_mid, action) => {
+      if (action === "read_messages") {
+        readCount += 1;
+        return readCount === 1 ? firstRead.promise : secondRead.promise;
+      }
+      if (action === "get_session_live_state") {
+        return {
+          type: "rpc_response",
+          payload: {
+            agent_type: "agy",
+            session_id: "sess-805",
+            status: "running",
+            config: mockConfig,
+            pending_interactions: [],
+          } satisfies SessionLiveState,
+        };
+      }
+      return { type: "rpc_response", payload: { ok: true } };
+    });
+
+    const baseSession = makeSession({
+      session_id: "sess-805",
+      status: "running",
+      last_completed_at: 1700000100,
+    });
+    const params1 = makeParams(client, { session: baseSession });
+
+    // Initial mount starts read_messages #1.
+    let state = renderHook(params1);
+    expect(state.loadingMessages).toBe(true);
+    expect(readCount).toBe(1);
+
+    // Before #1 resolves, last_completed_at changes and triggers read_messages #2 (older bug #805).
+    const params2 = makeParams(client, {
+      session: { ...baseSession, last_completed_at: 1700000200 },
+    });
+    state = renderHook(params2);
+    expect(readCount).toBe(2);
+    expect(state.loadingMessages).toBe(true);
+
+    // First response arrives while #2 is still in flight -> MUST immediately paint & clear loadingMessages!
+    const firstMsgs: ContentMessage[] = [
+      { seq: 1, role: "user", markdown: "Fix #805", timestamp: 10, origin: "remote" },
+      { seq: 2, role: "assistant", markdown: "Working on it", timestamp: 11, origin: "local" },
+    ];
+    firstRead.resolve({ type: "rpc_response", payload: { messages: firstMsgs } });
+    await flushMicrotasks();
+
+    state = renderHook(params2);
+    expect(state.loadingMessages).toBe(false);
+    expect(state.messages).toEqual(firstMsgs);
+
+    // When #2 arrives later with newer messages, it cleanly supersedes #1.
+    const secondMsgs: ContentMessage[] = [
+      ...firstMsgs,
+      { seq: 3, role: "assistant", markdown: "Done!", timestamp: 12, origin: "local" },
+    ];
+    secondRead.resolve({ type: "rpc_response", payload: { messages: secondMsgs } });
+    await flushMicrotasks();
+
+    state = renderHook(params2);
+    expect(state.loadingMessages).toBe(false);
+    expect(state.messages).toEqual(secondMsgs);
+  });
+
+  it("renders cached session messages in 0ms on remount and reconciles shorter rewind lists", async () => {
+    const { client, rpc } = makeMockClient();
+    const initialMsgs: ContentMessage[] = [
+      { seq: 1, role: "user", markdown: "Hello", timestamp: 10, origin: "remote" },
+      { seq: 2, role: "assistant", markdown: "Hi", timestamp: 11, origin: "local" },
+      { seq: 3, role: "user", markdown: "Rewind target", timestamp: 12, origin: "remote" },
+    ];
+    runtimeMemoryCache.setSessionMessages("m-1:agy:sess-cached", initialMsgs, "m-1");
+
+    const rewoundMsgs: ContentMessage[] = [initialMsgs[0]!];
+    const readDeferred = createDeferred<MockRpcResponse>();
+    rpc.mockImplementation(async (_mid, action) => {
+      if (action === "read_messages") {
+        return readDeferred.promise;
+      }
+      return {
+        type: "rpc_response",
+        payload: {
+          agent_type: "agy",
+          session_id: "sess-cached",
+          status: "idle",
+          config: mockConfig,
+          pending_interactions: [],
+        } satisfies SessionLiveState,
+      };
+    });
+
+    const params = makeParams(client, {
+      session: makeSession({ session_id: "sess-cached" }),
+    });
+    // First render hits RAM cache immediately: 0ms paint, no loading spinner.
+    let state = renderHook(params);
+    expect(state.loadingMessages).toBe(false);
+    expect(state.messages).toEqual(initialMsgs);
+
+    // Background silent fetch returns shorter rewound list -> replaces cleanly & updates cache.
+    readDeferred.resolve({ type: "rpc_response", payload: { messages: rewoundMsgs } });
+    await flushMicrotasks();
+
+    state = renderHook(params);
+    expect(state.messages).toEqual(rewoundMsgs);
+    expect(runtimeMemoryCache.getSessionMessages("m-1:agy:sess-cached")?.messages).toEqual(
+      rewoundMsgs
+    );
   });
 });

@@ -14,15 +14,22 @@ import type {
 export const MIN_SPLIT_RATIO = 0.25;
 export const MAX_SPLIT_RATIO = 0.75;
 export const DEFAULT_SPLIT_RATIO = 0.5;
-export const MAX_KEEP_ALIVE_TABS_PER_PANE = 4;
+export const MAX_KEEP_ALIVE_TABS_PER_PANE = 6;
 
 /**
- * Only heavy stateful timeline tabs (`coworkers`, `session`) remain mounted when inactive.
- * Lightweight tabs (`inbox`, `project`, `tasks`, `file`, `diff`) unmount immediately when
- * deactivated to avoid duplicate DOM text (e.g. Inbox reply previews) and wasted memory.
+ * Stateful timeline and document tabs (`coworkers`, `session`, `file`, `diff`) remain
+ * mounted when inactive (bounded by `MAX_KEEP_ALIVE_TABS_PER_PANE`) so switching back
+ * to PDFs, diffs, chats, or workrooms is instant with 0 network refetches.
+ * Lightweight list tabs (`inbox`, `project`, `tasks`) unmount immediately to avoid
+ * duplicate DOM text and wasted memory.
  */
 export function isKeepAliveEligibleTab(tab: Pick<WorkbenchTab, "kind">): boolean {
-  return tab.kind === "coworkers" || tab.kind === "session";
+  return (
+    tab.kind === "coworkers" ||
+    tab.kind === "session" ||
+    tab.kind === "file" ||
+    tab.kind === "diff"
+  );
 }
 
 /**
@@ -529,6 +536,37 @@ export function renameWorkbenchSessionTab(
     return { ...pane, tabs };
   });
   return changed ? { ...state, panes } : state;
+}
+
+/**
+ * Closes all machine-scoped tabs (`session`, `project`, `file`, `diff`) belonging to
+ * machines in `removedMachineIds` so revoked/removed machines never retain kept-alive
+ * views or DOM state. Re-scans `next.panes` dynamically so split-pane collapse/promotion
+ * (`secondary` -> `primary`) can never orphan remaining tabs.
+ */
+export function closeWorkbenchTabsForRemovedMachines(
+  state: WorkbenchState,
+  removedMachineIds: ReadonlySet<string>
+): WorkbenchState {
+  if (removedMachineIds.size === 0) return state;
+  let next = state;
+  while (true) {
+    let target: { paneId: PaneId; tabId: string } | null = null;
+    for (const pane of next.panes) {
+      const match = pane.tabs.find(
+        (tab) => "machineId" in tab && removedMachineIds.has(tab.machineId)
+      );
+      if (match) {
+        target = { paneId: pane.id, tabId: match.id };
+        break;
+      }
+    }
+    if (!target) break;
+    const closed = closeWorkbenchTab(next, target.paneId, target.tabId);
+    if (closed === next) break;
+    next = closed;
+  }
+  return next;
 }
 
 function projectContextFromTab(

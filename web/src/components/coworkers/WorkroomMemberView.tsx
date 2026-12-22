@@ -134,6 +134,15 @@ export function WorkroomMemberView({
     ? `${primaryWs.id}|${primaryWs.label}|${primaryWs.path}|${primaryWs.git_worktree?.enabled ? "1" : "0"}|${primaryWs.git_worktree?.worktree_path ?? ""}`
     : "";
 
+  // Stabilize last_active_at while the live member is actively running so periodic
+  // heartbeats / workroom.updated_at ticks never churn memberSessionSummary (#805).
+  const isLiveMemberRunning =
+    !selectedHistoricalSession &&
+    (inspectedMember?.status === "running" || inspectedMember?.status === "waiting_input");
+  const stableMemberLastActiveAt = isLiveMemberRunning
+    ? 0
+    : (inspectedMember?.last_active_at ?? 0);
+
   const memberSessionSummary = useMemo(() => {
     if (!activeMachineId || !inspectedMember) return null;
     return buildMemberSessionSummary({
@@ -153,7 +162,7 @@ export function WorkroomMemberView({
     inspectedMember?.session_agent_type,
     inspectedMember?.status,
     inspectedMember?.last_error,
-    inspectedMember?.last_active_at,
+    stableMemberLastActiveAt,
     selectedHistoricalSession,
   ]);
 

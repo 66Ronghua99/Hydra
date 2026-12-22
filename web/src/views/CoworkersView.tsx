@@ -89,11 +89,11 @@ export {
 export async function refreshCoworkersView(opts: {
   subView: CoworkersSubView;
   selectedWorkroomId: string | null;
-  loadAll: () => Promise<void>;
+  loadAll: (opts?: { forceWorkrooms?: boolean }) => Promise<void>;
   loadWorkroomDetail: (roomId: string, opts?: LoadWorkroomDetailOptions) => Promise<void>;
 }): Promise<void> {
   const { subView, selectedWorkroomId, loadAll, loadWorkroomDetail } = opts;
-  const tasks: Promise<void>[] = [loadAll()];
+  const tasks: Promise<void>[] = [loadAll({ forceWorkrooms: true })];
   if (subView === "workrooms" && selectedWorkroomId) {
     tasks.push(loadWorkroomDetail(selectedWorkroomId, { silent: true }));
   }
@@ -132,6 +132,9 @@ export interface CoworkersViewProps {
   }) => void;
   syncGeneration?: number;
   onMobileImmersiveChange?: (immersive: boolean) => void;
+  sharedWorkrooms?: WorkroomSummary[];
+  sharedWorkroomsSyncGeneration?: number;
+  fetchWorkroomsShared?: (machineId: string) => Promise<WorkroomSummary[] | null>;
   // Optional initial state props for deterministic SSR / unit tests
   initialSubView?: CoworkersSubView;
   initialWorkrooms?: WorkroomSummary[];
@@ -159,6 +162,9 @@ function CoworkersViewInner({
   onOpenFileLink,
   syncGeneration = 0,
   onMobileImmersiveChange,
+  sharedWorkrooms,
+  sharedWorkroomsSyncGeneration,
+  fetchWorkroomsShared,
   initialSubView = "workrooms",
   initialWorkrooms,
   initialCoworkers,
@@ -226,6 +232,7 @@ function CoworkersViewInner({
     needsBossCount,
     untrustedCoworkerCount,
     loadAll,
+    loadTemplatesOnDemand,
     loadWorkroomDetail,
     handleLoadMoreMessages,
     handleCollapseHistory,
@@ -242,6 +249,9 @@ function CoworkersViewInner({
     onDraftJobCompleted: (created) => {
       setCompletedDraftToast(created);
     },
+    sharedWorkrooms,
+    sharedWorkroomsSyncGeneration,
+    fetchWorkroomsShared,
     initialWorkrooms,
     initialCoworkers,
     initialSelectedWorkroomId,
@@ -317,6 +327,13 @@ function CoworkersViewInner({
   const [showNewWorkroomModal, setShowNewWorkroomModal] = useState(false);
   const [newWorkroomInitialMemberIds, setNewWorkroomInitialMemberIds] = useState<string[]>([]);
   const [showRecruitModal, setShowRecruitModal] = useState(false);
+
+  // M13: Fetch starter templates lazily on first Recruit modal open (RAM-cached per machine).
+  useEffect(() => {
+    if (showRecruitModal) {
+      void loadTemplatesOnDemand();
+    }
+  }, [showRecruitModal, loadTemplatesOnDemand]);
 
   const {
     rootContainerRef,
