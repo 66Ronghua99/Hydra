@@ -33,18 +33,65 @@ func (m *Manager) onRuntimeTurnFinished(key runtime.SessionKey, turnErr error) {
 		return
 	}
 	st := m.ensureMemberStateLocked(mk)
+	// Absorb callbacks arriving while AbortMember is settling CancelTurn without
+	// clearing inFlight (abortMemberInternal owns the inFlight slot until settled).
+	if st.aborting {
+		st.turnFinishedSeq++
+		st.aborted = false
+		m.mu.Unlock()
+		return
+	}
+	// Absorb delayed callbacks from a previously aborted turn on the same SessionKey
+	// before they can defer onto or prematurely end a newly started turn.
+	if st.staleTurnFinishesToIgnore > 0 {
+		st.staleTurnFinishesToIgnore--
+		st.turnFinishedSeq++
+		m.mu.Unlock()
+		return
+	}
+	// If a new turn reserved inFlight in scheduleDeliveryWithOptions but has not yet
+	// dispatched CreateSession/SendPrompt to the runtime, any callback is strictly stale.
+	if st.inFlight && !st.turnDispatched {
+		st.turnFinishedSeq++
+		m.mu.Unlock()
+		return
+	}
 	if st.delivering {
 		st.deferredTurnFinished = true
 		st.deferredTurnErr = turnErr
 		m.mu.Unlock()
 		return
 	}
+	inFlight := st.inFlight
+	gen := st.turnGen
 	m.mu.Unlock()
+
+	// Defense-in-depth (outside m.mu to avoid lock nesting): runtime.Manager always
+	// clears busy state BEFORE firing turnFinishedListeners. If the runtime session
+	// is currently busy on an active turn, this callback must be a delayed stale
+	// notification from an earlier turn and must NOT terminate the active turn.
+	if inFlight && m.rt != nil && m.rt.IsSessionBusy(key.AgentType, key.SessionID) {
+		m.mu.Lock()
+		if cur, ok := m.members[mk]; ok && cur.inFlight && cur.turnGen == gen {
+			cur.turnFinishedSeq++
+			m.mu.Unlock()
+			return
+		}
+		m.mu.Unlock()
+	}
 
 	m.handleTurnFinished(key, turnErr)
 }
 
 func (m *Manager) handleTurnFinished(key runtime.SessionKey, turnErr error) {
+	m.handleTurnFinishedInternal(key, turnErr, false, 0, 0)
+}
+
+func (m *Manager) handleTurnFinishedForGen(key runtime.SessionKey, turnErr error, expectedGen uint64, expectedSeq uint64) {
+	m.handleTurnFinishedInternal(key, turnErr, true, expectedGen, expectedSeq)
+}
+
+func (m *Manager) handleTurnFinishedInternal(key runtime.SessionKey, turnErr error, checkGen bool, expectedGen uint64, expectedSeq uint64) {
 	m.mu.Lock()
 	mk, ok := m.sessionIndex[key]
 	if !ok {
@@ -52,13 +99,32 @@ func (m *Manager) handleTurnFinished(key runtime.SessionKey, turnErr error) {
 		return
 	}
 	st := m.ensureMemberStateLocked(mk)
+	if checkGen {
+		if !st.inFlight || st.aborting || st.turnGen != expectedGen || st.turnFinishedSeq != expectedSeq {
+			m.mu.Unlock()
+			return
+		}
+	}
 	st.turnFinishedSeq++
 	m.stopTurnStallWatchLocked(st)
 	m.stopWrapupWatchLocked(st)
-	if st.aborted || !st.inFlight {
+	if st.aborted {
 		st.aborted = false
-		st.inFlight = false
+		if !st.aborting {
+			st.inFlight = false
+			st.turnDispatched = false
+		}
 		m.mu.Unlock()
+		return
+	}
+	if !st.inFlight {
+		m.mu.Unlock()
+		// Self-heal: when a bound session's real turn finishes cleanly (turnErr == nil)
+		// while st.inFlight was unexpectedly false, recover any member left stuck in
+		// error/running/waiting_input back to idle and drain unread messages.
+		if turnErr == nil && (m.rt == nil || !m.rt.IsSessionBusy(key.AgentType, key.SessionID)) {
+			m.reconcileCleanTurnWithoutInFlight(mk, key)
+		}
 		return
 	}
 	sentCount := st.sentInCurrentTurn
@@ -179,6 +245,7 @@ func (m *Manager) handleTurnFinished(key runtime.SessionKey, turnErr error) {
 		m.mu.Lock()
 		cur := m.ensureMemberStateLocked(mk)
 		cur.inFlight = true
+		cur.turnDispatched = false
 		cur.refreshPhase = refreshPhaseWrappingUp
 		cur.pendingRefreshNote = queuedRefreshNote
 		cur.sentInCurrentTurn = 0
@@ -216,6 +283,7 @@ func (m *Manager) handleTurnFinished(key runtime.SessionKey, turnErr error) {
 			m.mu.Lock()
 			st.nudgeAttempted = true
 			st.inFlight = true
+			st.turnDispatched = false
 			st.turnGen++
 			st.turnStartedAt = time.Now()
 			nudgeGen := st.turnGen
@@ -301,6 +369,9 @@ func (m *Manager) executeDeferredRefresh(roomID, coworkerID, summary, continuePr
 		}
 		m.mu.Lock()
 		delete(m.sessionIndex, oldKey)
+		if cur, ok := m.members[memberKey{roomID: roomID, coworkerID: coworkerID}]; ok {
+			cur.staleTurnFinishesToIgnore = 0
+		}
 		m.mu.Unlock()
 		if m.rt != nil {
 			m.rt.CloseSession(m.baseCtx(), oldKey.AgentType, oldKey.SessionID)
@@ -333,6 +404,56 @@ func (m *Manager) executeDeferredRefresh(roomID, coworkerID, summary, continuePr
 	}
 }
 
+func (m *Manager) reconcileCleanTurnWithoutInFlight(mk memberKey, key runtime.SessionKey) {
+	member, err := m.store.GetWorkroomMember(mk.roomID, mk.coworkerID)
+	if err != nil {
+		return
+	}
+	if member.SessionID != key.SessionID || member.SessionAgentType != key.AgentType {
+		return
+	}
+	if member.Status != MemberStatusError &&
+		member.Status != MemberStatusRunning &&
+		member.Status != MemberStatusWaitingInput {
+		return
+	}
+	room, rerr := m.store.GetWorkroom(mk.roomID)
+	if rerr != nil || room.Status == WorkroomStatusArchived {
+		return
+	}
+	m.mu.Lock()
+	if cur, ok := m.members[mk]; ok && (cur.inFlight || cur.aborting || cur.delivering) {
+		m.mu.Unlock()
+		return
+	}
+	m.mu.Unlock()
+	if m.rt != nil && m.rt.IsSessionBusy(key.AgentType, key.SessionID) {
+		return
+	}
+
+	idle := MemberStatusIdle
+	zero := 0
+	emptyErr := ""
+	now := m.nowTime().Unix()
+	updated, uerr := m.store.UpdateWorkroomMember(mk.roomID, mk.coworkerID, MemberPatch{
+		Status:              &idle,
+		LastError:           &emptyErr,
+		ConsecutiveFailures: &zero,
+		LastActiveAt:        &now,
+	})
+	if uerr == nil {
+		m.emitMemberStatus(mk.roomID, updated)
+	}
+
+	if room.Status == WorkroomStatusActive && !m.isReadOnly() {
+		if freshRoom, ferr := m.store.GetWorkroom(mk.roomID); ferr == nil && freshRoom.Status == WorkroomStatusActive {
+			if unread, uerr := m.unreadAddressedMessages(freshRoom, mk.coworkerID, MaxMessagePageLimit); uerr == nil && len(unread) > 0 {
+				m.scheduleDelivery(mk.roomID, mk.coworkerID, isCoworkerTriggeredBatch(unread))
+			}
+		}
+	}
+}
+
 func (m *Manager) sendSameSessionFollowup(room protocol.WorkroomSummary, member protocol.WorkroomMember, key runtime.SessionKey, prompt string, turnGen uint64) {
 	ctx := m.baseCtx()
 	if ctx.Err() != nil {
@@ -341,21 +462,100 @@ func (m *Manager) sendSameSessionFollowup(room protocol.WorkroomSummary, member 
 	}
 	detail, err := m.roster.Get(member.ScopeRoot, member.CoworkerID)
 	if err != nil {
-		m.handleDeliveryError(room, member, fmt.Errorf("load coworker blueprint: %w", err))
+		m.handleDeliveryErrorForGen(room, member, fmt.Errorf("load coworker blueprint: %w", err), turnGen)
 		return
 	}
 	primaryDir, additionalDirs, isMemberRO, _, err := m.resolveRuntimeWorkspaces(room, member, key.AgentType)
 	if err != nil {
-		m.handleDeliveryError(room, member, err)
+		m.handleDeliveryErrorForGen(room, member, err, turnGen)
 		return
 	}
 	patch := m.buildRuntimePatch(detail, key.AgentType, isMemberRO, additionalDirs)
-	rpcErr := m.rt.SendPrompt(ctx, key.AgentType, key.SessionID, primaryDir, runtime.PromptInput{Text: prompt}, patch)
-	if rpcErr != nil {
-		m.handleDeliveryError(room, member, errors.New(rpcErr.Message))
+	mk := memberKey{roomID: room.ID, coworkerID: member.CoworkerID}
+
+	m.mu.Lock()
+	st, ok := m.members[mk]
+	if !ok || st.turnGen != turnGen || !st.inFlight || st.aborting {
+		m.mu.Unlock()
 		return
 	}
-	m.startTurnStallWatch(memberKey{roomID: room.ID, coworkerID: member.CoworkerID}, key, turnGen)
+	m.sessionIndex[key] = mk
+	st.sessionKey = key
+	st.delivering = true
+	st.turnDispatched = true
+	st.deferredTurnFinished = false
+	st.deferredTurnErr = nil
+	m.mu.Unlock()
+
+	rpcErr := m.rt.SendPrompt(ctx, key.AgentType, key.SessionID, primaryDir, runtime.PromptInput{Text: prompt}, patch)
+	if rpcErr != nil {
+		if rpcErr.Code == protocol.ErrSessionBusy {
+			var (
+				active      bool
+				deferredErr error
+				seqBefore   uint64
+			)
+			m.mu.Lock()
+			if cur, exists := m.members[mk]; exists && cur.inFlight && cur.turnGen == turnGen && !cur.aborting {
+				cur.delivering = false
+				deferredErr = cur.deferredTurnErr
+				cur.deferredTurnFinished = false
+				cur.deferredTurnErr = nil
+				cur.inFlight = true
+				cur.turnDispatched = true
+				cur.aborted = false
+				seqBefore = cur.turnFinishedSeq
+				active = true
+			}
+			m.mu.Unlock()
+			if !active {
+				return
+			}
+			if !m.rt.IsSessionBusy(key.AgentType, key.SessionID) {
+				m.handleTurnFinishedForGen(key, deferredErr, turnGen, seqBefore)
+				return
+			}
+			m.startTurnStallWatch(mk, key, turnGen)
+			return
+		}
+		m.mu.Lock()
+		if cur, exists := m.members[mk]; exists && cur.turnGen == turnGen {
+			cur.delivering = false
+			cur.deferredTurnFinished = false
+			cur.deferredTurnErr = nil
+		}
+		m.mu.Unlock()
+		m.handleDeliveryErrorForGen(room, member, errors.New(rpcErr.Message), turnGen)
+		return
+	}
+
+	var (
+		earlyFinished bool
+		earlyErr      error
+		sameGen       bool
+		seqBefore     uint64
+	)
+	m.mu.Lock()
+	if cur, exists := m.members[mk]; exists && cur.inFlight && cur.turnGen == turnGen && !cur.aborting {
+		sameGen = true
+		cur.delivering = false
+		if cur.deferredTurnFinished {
+			earlyFinished = true
+			earlyErr = cur.deferredTurnErr
+			cur.deferredTurnFinished = false
+			cur.deferredTurnErr = nil
+		}
+		seqBefore = cur.turnFinishedSeq
+	}
+	m.mu.Unlock()
+	if !sameGen {
+		return
+	}
+	if earlyFinished && (m.rt == nil || !m.rt.IsSessionBusy(key.AgentType, key.SessionID)) {
+		m.handleTurnFinishedForGen(key, earlyErr, turnGen, seqBefore)
+		return
+	}
+	m.startTurnStallWatch(mk, key, turnGen)
 }
 
 func (m *Manager) buildMemberCLIPrefix(roomID, coworkerID string) string {
@@ -462,6 +662,8 @@ func (m *Manager) handleTurnStallTimeout(mk memberKey, key runtime.SessionKey, e
 	st.turnGen++
 	st.aborted = true
 	st.inFlight = false
+	st.turnDispatched = false
+	st.staleTurnFinishesToIgnore = 0
 	st.turnWatchCancel = nil
 	if curMK, exists := m.sessionIndex[key]; exists && curMK == mk {
 		delete(m.sessionIndex, key)

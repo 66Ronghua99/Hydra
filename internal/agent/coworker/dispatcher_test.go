@@ -40,27 +40,30 @@ type mockRuntimeBridge struct {
 	calls                []recordedPromptCall
 	closed               []runtime.SessionKey
 	liveSessions         map[runtime.SessionKey]bool
-	liveStatus           map[runtime.SessionKey]string
-	busySessions         map[runtime.SessionKey]bool
-	hangOnCancel         map[runtime.SessionKey]bool
-	imageSupport         map[string]mockImageCap
-	overlays             map[runtime.SessionKey]runtime.SessionOverlay
-	pendingInteractions   map[runtime.SessionKey][]protocol.PendingInteraction
-	assistantText        map[runtime.SessionKey]string
-	failNextCreate       *protocol.RPCError
-	failNextSend         *protocol.RPCError
-	autoFinishDraft      bool
-	syncFinishDraft      bool
-	draftOutputText      string
+	liveStatus                map[runtime.SessionKey]string
+	busySessions              map[runtime.SessionKey]bool
+	turnFinishedSeq           map[runtime.SessionKey]uint64
+	hangOnCancel              map[runtime.SessionKey]bool
+	imageSupport              map[string]mockImageCap
+	overlays                  map[runtime.SessionKey]runtime.SessionOverlay
+	pendingInteractions       map[runtime.SessionKey][]protocol.PendingInteraction
+	assistantText             map[runtime.SessionKey]string
+	failNextCreate            *protocol.RPCError
+	failNextSend              *protocol.RPCError
+	autoFinishDraft           bool
+	syncFinishDraft           bool
+	draftOutputText           string
 	turnListeners             []func(key runtime.SessionKey, err error)
 	contextTelemetryListeners []func(key runtime.SessionKey, ev runtime.ContextTelemetry)
 	interactionListeners      []func(key runtime.SessionKey, item protocol.PendingInteraction)
-	resolvedListeners     []func(key runtime.SessionKey, interactionID string)
-	completedMarkdown     map[runtime.SessionKey]string
-	onGetSessionLiveState func(key runtime.SessionKey)
-	onCreateSession       func(key runtime.SessionKey)
-	onSendPrompt          func(key runtime.SessionKey)
-	callNotify            chan recordedPromptCall
+	resolvedListeners         []func(key runtime.SessionKey, interactionID string)
+	completedMarkdown         map[runtime.SessionKey]string
+	onGetSessionLiveState     func(key runtime.SessionKey)
+	onCreateSession           func(key runtime.SessionKey)
+	onSendPrompt              func(key runtime.SessionKey)
+	onCancelTurn              func(key runtime.SessionKey)
+	onIsSessionBusy           func(key runtime.SessionKey)
+	callNotify                chan recordedPromptCall
 }
 
 func newMockRuntimeBridge() *mockRuntimeBridge {
@@ -68,6 +71,7 @@ func newMockRuntimeBridge() *mockRuntimeBridge {
 		liveSessions:        make(map[runtime.SessionKey]bool),
 		liveStatus:          make(map[runtime.SessionKey]string),
 		busySessions:        make(map[runtime.SessionKey]bool),
+		turnFinishedSeq:     make(map[runtime.SessionKey]uint64),
 		hangOnCancel:        make(map[runtime.SessionKey]bool),
 		imageSupport:        make(map[string]mockImageCap),
 		overlays:            make(map[runtime.SessionKey]runtime.SessionOverlay),
@@ -188,8 +192,36 @@ func (m *mockRuntimeBridge) CancelTurn(ctx context.Context, agentType, sessionID
 			m.overlays[key] = ov
 		}
 	}
+	hook := m.onCancelTurn
 	m.mu.Unlock()
+	if hook != nil {
+		hook(key)
+	}
 	return nil
+}
+
+func (m *mockRuntimeBridge) TurnFinishedSeq(agentType, sessionID string) uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.turnFinishedSeq[runtime.SessionKey{AgentType: agentType, SessionID: sessionID}]
+}
+
+func (m *mockRuntimeBridge) BumpTurnFinishedSeq(key runtime.SessionKey) {
+	m.mu.Lock()
+	m.turnFinishedSeq[key]++
+	m.mu.Unlock()
+}
+
+// EmitStaleTurnFinished invokes turnListeners without mutating busySessions[key],
+// matching real runtime.Manager where handleTurnFinished unlocked & cleared busy
+// BEFORE turnListeners ran and a new turn already started on the same SessionKey.
+func (m *mockRuntimeBridge) EmitStaleTurnFinished(key runtime.SessionKey, err error) {
+	m.mu.Lock()
+	listeners := append([]func(runtime.SessionKey, error){}, m.turnListeners...)
+	m.mu.Unlock()
+	for _, fn := range listeners {
+		fn(key, err)
+	}
 }
 
 func (m *mockRuntimeBridge) CloseSession(ctx context.Context, agentType, sessionID string) {
@@ -209,9 +241,16 @@ func (m *mockRuntimeBridge) HasLiveSession(agentType, sessionID string) bool {
 }
 
 func (m *mockRuntimeBridge) IsSessionBusy(agentType, sessionID string) bool {
+	key := runtime.SessionKey{AgentType: agentType, SessionID: sessionID}
+	m.mu.Lock()
+	hook := m.onIsSessionBusy
+	m.mu.Unlock()
+	if hook != nil {
+		hook(key)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.busySessions[runtime.SessionKey{AgentType: agentType, SessionID: sessionID}]
+	return m.busySessions[key]
 }
 
 func (m *mockRuntimeBridge) OverlaySummary(agentType, sessionID string) (runtime.SessionOverlay, bool) {
@@ -314,6 +353,7 @@ func (m *mockRuntimeBridge) SetAssistantText(key runtime.SessionKey, text string
 func (m *mockRuntimeBridge) EmitTurnFinished(key runtime.SessionKey, err error) {
 	m.mu.Lock()
 	m.busySessions[key] = false
+	m.turnFinishedSeq[key]++
 	if ov, ok := m.overlays[key]; ok {
 		ov.Status = "idle"
 		m.overlays[key] = ov
@@ -2406,4 +2446,730 @@ func TestAIDraftCoworkerEffortPropagationAndServiceRuntimeGuards(t *testing.T) {
 	if goodPatch.Effort == nil || *goodPatch.Effort != "minimal" {
 		t.Fatalf("expected buildRuntimePatch to preserve valid effort=minimal, got %+v", goodPatch.Effort)
 	}
+}
+
+func TestAbortMemberDelayedTurnFinishedDoesNotCorruptNextTurnOrTriggerSessionBusy(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		abortSettleTimeout time.Duration
+		callbackDelay      time.Duration
+	}{
+		{
+			name:               "SettlesWithinGraceWindow",
+			abortSettleTimeout: 250 * time.Millisecond,
+			callbackDelay:      50 * time.Millisecond,
+		},
+		{
+			name:               "DelayedBeyondGraceWindowWhileTurn2Running",
+			abortSettleTimeout: 15 * time.Millisecond,
+			callbackDelay:      60 * time.Millisecond,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTestHarness(t)
+			h.mgr.abortSettleTimeout = tc.abortSettleTimeout
+			h.createCoworker(t, "lead", "codex", PermissionWorkspaceWrite)
+			h.createCoworker(t, "dev", "codex", PermissionWorkspaceWrite)
+			room := h.createRoom(t, "Abort Race Room", "lead", []string{"lead", "dev"}, 40, 10, nil)
+
+			// Track every status event emitted for dev to assert zero transient status='error'.
+			var (
+				evMu         sync.Mutex
+				sawErrorEv   bool
+				errorEvMsg   string
+			)
+			h.mgr.onEvent = func(evType string, payload any) {
+				if evType != protocol.EventWorkroomMemberStatus {
+					return
+				}
+				if ev, ok := payload.(protocol.WorkroomMemberStatusEvent); ok && ev.Member.CoworkerID == "dev" {
+					if ev.Member.Status == MemberStatusError {
+						evMu.Lock()
+						sawErrorEv = true
+						errorEvMsg = ev.Member.LastError
+						evMu.Unlock()
+					}
+				}
+			}
+
+			// 1. Start Turn 1 on dev.
+			if _, _, err := h.mgr.PostMessage(context.Background(), PostMessageInput{
+				RoomID:     room.ID,
+				SenderType: SenderTypeOwner,
+				SenderID:   "owner",
+				Recipients: []string{"dev"},
+				BodyMD:     "Turn 1 initial work",
+			}); err != nil {
+				t.Fatalf("PostMessage 1: %v", err)
+			}
+			call1 := h.rt.WaitForCall(t, 2*time.Second)
+			key := runtime.SessionKey{AgentType: "codex", SessionID: call1.SessionID}
+
+			// 2. Enqueue unread msg2 while Turn 1 is still active.
+			msg2, _, err := h.mgr.PostMessage(context.Background(), PostMessageInput{
+				RoomID:     room.ID,
+				SenderType: SenderTypeOwner,
+				SenderID:   "owner",
+				Recipients: []string{"dev"},
+				BodyMD:     "Queued unread msg2 while Turn 1 running",
+			})
+			if err != nil {
+				t.Fatalf("PostMessage 2: %v", err)
+			}
+
+			// 3. Configure CancelTurn to mirror real runtime.Manager:
+			//    busySessions[key]=false + TurnFinishedSeq++ happen synchronously,
+			//    while the aborted Turn 1's OnTurnFinished listener fires after callbackDelay.
+			staleDelivered := make(chan struct{})
+			h.rt.mu.Lock()
+			h.rt.onCancelTurn = func(k runtime.SessionKey) {
+				if k != key {
+					return
+				}
+				h.rt.BumpTurnFinishedSeq(k)
+				go func() {
+					time.Sleep(tc.callbackDelay)
+					h.rt.EmitStaleTurnFinished(k, nil)
+					close(staleDelivered)
+				}()
+			}
+			h.rt.mu.Unlock()
+
+			// 4. Abort Turn 1 -> triggers abort settlement and automatic drain of msg2 (Turn 2).
+			if _, err := h.mgr.AbortMember(context.Background(), room.ID, "dev"); err != nil {
+				t.Fatalf("AbortMember: %v", err)
+			}
+
+			// Turn 2 should be dispatched for msg2 on the same session.
+			call2 := h.rt.WaitForCall(t, 2*time.Second)
+			if call2.Kind != "send" || call2.SessionID != call1.SessionID {
+				t.Fatalf("expected Turn 2 SendPrompt on %s, got %+v", call1.SessionID, call2)
+			}
+
+			// Wait for the stale Turn 1 callback to fire while Turn 2 is running.
+			select {
+			case <-staleDelivered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for delayed stale Turn 1 callback")
+			}
+
+			// Give any buggy handler time to erroneously clear inFlight or fire Silent Turn Nudge / ErrSessionBusy.
+			time.Sleep(40 * time.Millisecond)
+
+			// Verify Turn 2 is STILL inFlight and dev is still running (NOT prematurely marked idle or error).
+			h.mgr.mu.Lock()
+			st := h.mgr.members[memberKey{roomID: room.ID, coworkerID: "dev"}]
+			inFlightDuringTurn2 := st != nil && st.inFlight
+			h.mgr.mu.Unlock()
+			if !inFlightDuringTurn2 {
+				t.Fatalf("stale Turn 1 OnTurnFinished prematurely cleared Turn 2 inFlight!")
+			}
+
+			// Enqueue msg3 while Turn 2 is STILL running: must NOT trigger concurrent SendPrompt / ErrSessionBusy!
+			msg3, _, err := h.mgr.PostMessage(context.Background(), PostMessageInput{
+				RoomID:     room.ID,
+				SenderType: SenderTypeOwner,
+				SenderID:   "owner",
+				Recipients: []string{"dev"},
+				BodyMD:     "msg3 queued while Turn 2 is actively running",
+			})
+			if err != nil {
+				t.Fatalf("PostMessage 3: %v", err)
+			}
+			time.Sleep(30 * time.Millisecond)
+			if h.rt.CallCount() != 2 {
+				t.Fatalf("expected still 2 runtime calls while Turn 2 is busy, got %d (duplicate dispatch!)", h.rt.CallCount())
+			}
+
+			// 5. Complete Turn 2 cleanly -> msg3 drains as Turn 3 -> complete Turn 3 cleanly.
+			_ = h.mgr.MarkCoworkerIdle(room.ID, "dev")
+			h.rt.EmitTurnFinished(key, nil)
+
+			call3 := h.rt.WaitForCall(t, 2*time.Second)
+			if call3.Kind != "send" || !strings.Contains(call3.Prompt, "msg3 queued") {
+				t.Fatalf("expected Turn 3 to drain msg3 cleanly, got %+v", call3)
+			}
+			_ = h.mgr.MarkCoworkerIdle(room.ID, "dev")
+			h.rt.EmitTurnFinished(key, nil)
+
+			waitUntil(t, 2*time.Second, "dev idle with msg3 consumed", func() bool {
+				m, _ := h.store.GetWorkroomMember(room.ID, "dev")
+				return m.Status == MemberStatusIdle && m.LastReadMsgID == msg3.ID
+			})
+
+			finalMember, err := h.store.GetWorkroomMember(room.ID, "dev")
+			if err != nil {
+				t.Fatalf("GetWorkroomMember: %v", err)
+			}
+			if finalMember.Status != MemberStatusIdle || finalMember.LastError != "" || finalMember.ConsecutiveFailures != 0 {
+				t.Fatalf("expected clean idle member, got status=%q lastErr=%q failures=%d",
+					finalMember.Status, finalMember.LastError, finalMember.ConsecutiveFailures)
+			}
+			if finalMember.LastReadMsgID < msg2.ID || finalMember.LastReadMsgID != msg3.ID {
+				t.Fatalf("expected msg2 & msg3 consumed, got lastRead=%d", finalMember.LastReadMsgID)
+			}
+
+			evMu.Lock()
+			gotErrEv := sawErrorEv
+			gotErrMsg := errorEvMsg
+			evMu.Unlock()
+			if gotErrEv {
+				t.Fatalf("expected zero status='error' transitions, observed error event: %q", gotErrMsg)
+			}
+
+			// Verify zero fake error alert messages were posted to Lead or Owner.
+			msgs, _, err := h.store.ListMessages(room.ID, 0, 0, 50)
+			if err != nil {
+				t.Fatalf("ListMessages: %v", err)
+			}
+			for _, m := range msgs {
+				if strings.Contains(m.BodyMD, "session is currently running") || strings.Contains(m.BodyMD, "encountered an error") {
+					t.Fatalf("unexpected fake error alert posted to room: %+v", m)
+				}
+			}
+		})
+	}
+}
+
+func TestSendPromptErrSessionBusyKeepsRunningAndRecoversOnTurnFinished(t *testing.T) {
+	h := newTestHarness(t)
+	h.createCoworker(t, "lead", "codex", PermissionWorkspaceWrite)
+	h.createCoworker(t, "dev", "codex", PermissionWorkspaceWrite)
+	room := h.createRoom(t, "SessionBusy Recovery Room", "lead", []string{"lead", "dev"}, 40, 10, nil)
+
+	// 1. Bootstrap Turn 1 and finish it cleanly so dev has a persistent session.
+	if _, _, err := h.mgr.PostMessage(context.Background(), PostMessageInput{
+		RoomID:     room.ID,
+		SenderType: SenderTypeOwner,
+		SenderID:   "owner",
+		Recipients: []string{"dev"},
+		BodyMD:     "Initial task",
+	}); err != nil {
+		t.Fatalf("PostMessage 1: %v", err)
+	}
+	call1 := h.rt.WaitForCall(t, 2*time.Second)
+	key := runtime.SessionKey{AgentType: "codex", SessionID: call1.SessionID}
+	_ = h.mgr.MarkCoworkerIdle(room.ID, "dev")
+	h.rt.EmitTurnFinished(key, nil)
+	waitUntil(t, 2*time.Second, "dev idle after bootstrap", func() bool {
+		m, _ := h.store.GetWorkroomMember(room.ID, "dev")
+		return m.Status == MemberStatusIdle
+	})
+
+	// 2. Simulate runtime session being genuinely busy when next SendPrompt runs.
+	h.rt.mu.Lock()
+	h.rt.busySessions[key] = true
+	h.rt.failNextSend = &protocol.RPCError{
+		Code:    protocol.ErrSessionBusy,
+		Message: "session is currently running",
+	}
+	h.rt.mu.Unlock()
+
+	msg2, _, err := h.mgr.PostMessage(context.Background(), PostMessageInput{
+		RoomID:     room.ID,
+		SenderType: SenderTypeOwner,
+		SenderID:   "owner",
+		Recipients: []string{"dev"},
+		BodyMD:     "Follow-up arriving while runtime is still busy",
+	})
+	if err != nil {
+		t.Fatalf("PostMessage 2: %v", err)
+	}
+
+	// Wait until failNextSend has been consumed by deliverTurn.
+	waitUntil(t, 2*time.Second, "failNextSend consumed", func() bool {
+		h.rt.mu.Lock()
+		defer h.rt.mu.Unlock()
+		return h.rt.failNextSend == nil
+	})
+	time.Sleep(40 * time.Millisecond)
+
+	// Member MUST stay running (NOT error), zero consecutive_failures, watermark NOT advanced, inFlight STILL true!
+	midMember, err := h.store.GetWorkroomMember(room.ID, "dev")
+	if err != nil {
+		t.Fatalf("GetWorkroomMember: %v", err)
+	}
+	if midMember.Status != MemberStatusRunning {
+		t.Fatalf("expected status=running on ErrSessionBusy (never error!), got status=%q lastErr=%q", midMember.Status, midMember.LastError)
+	}
+	if midMember.LastError != "" || midMember.ConsecutiveFailures != 0 {
+		t.Fatalf("expected empty lastErr and 0 failures on ErrSessionBusy, got err=%q failures=%d", midMember.LastError, midMember.ConsecutiveFailures)
+	}
+	if midMember.LastReadMsgID >= msg2.ID {
+		t.Fatalf("watermark must not advance when SendPrompt bounced with ErrSessionBusy (lastRead=%d msg2=%d)", midMember.LastReadMsgID, msg2.ID)
+	}
+	h.mgr.mu.Lock()
+	st := h.mgr.members[memberKey{roomID: room.ID, coworkerID: "dev"}]
+	stillInFlight := st != nil && st.inFlight
+	h.mgr.mu.Unlock()
+	if !stillInFlight {
+		t.Fatalf("expected st.inFlight to remain true while runtime session is genuinely busy")
+	}
+
+	// 3. Real active turn finishes cleanly -> msg2 automatically drains -> Turn 2 completes cleanly -> idle!
+	_ = h.mgr.MarkCoworkerIdle(room.ID, "dev")
+	h.rt.EmitTurnFinished(key, nil)
+
+	call2 := h.rt.WaitForCall(t, 2*time.Second)
+	if call2.Kind != "send" || !strings.Contains(call2.Prompt, "Follow-up arriving") {
+		t.Fatalf("expected queued msg2 to drain after real turn finished, got %+v", call2)
+	}
+	_ = h.mgr.MarkCoworkerIdle(room.ID, "dev")
+	h.rt.EmitTurnFinished(key, nil)
+
+	waitUntil(t, 2*time.Second, "dev idle with msg2 consumed", func() bool {
+		m, _ := h.store.GetWorkroomMember(room.ID, "dev")
+		return m.Status == MemberStatusIdle && m.LastReadMsgID == msg2.ID
+	})
+
+	finalMember, _ := h.store.GetWorkroomMember(room.ID, "dev")
+	if finalMember.Status != MemberStatusIdle || finalMember.LastError != "" || finalMember.ConsecutiveFailures != 0 {
+		t.Fatalf("expected clean idle after recovery, got %+v", finalMember)
+	}
+
+	// Verify zero fake error alerts posted to Lead/Owner.
+	msgs, _, _ := h.store.ListMessages(room.ID, 0, 0, 50)
+	for _, m := range msgs {
+		if strings.Contains(m.BodyMD, "session is currently running") || strings.Contains(m.BodyMD, "encountered an error") {
+			t.Fatalf("unexpected error alert posted on ErrSessionBusy: %+v", m)
+		}
+	}
+}
+
+func TestHandleTurnFinishedNilSelfHealsStuckErrorMember(t *testing.T) {
+	h := newTestHarness(t)
+	h.createCoworker(t, "dev", "codex", PermissionWorkspaceWrite)
+	room := h.createRoom(t, "SelfHeal Error Room", "", []string{"dev"}, 40, 10, nil)
+
+	// 1. Bootstrap Turn 1 so dev has a bound persistent session.
+	if _, _, err := h.mgr.PostMessage(context.Background(), PostMessageInput{
+		RoomID:     room.ID,
+		SenderType: SenderTypeOwner,
+		SenderID:   "owner",
+		Recipients: []string{"dev"},
+		BodyMD:     "Bootstrap",
+	}); err != nil {
+		t.Fatalf("PostMessage 1: %v", err)
+	}
+	call1 := h.rt.WaitForCall(t, 2*time.Second)
+	key := runtime.SessionKey{AgentType: "codex", SessionID: call1.SessionID}
+	waitUntil(t, 2*time.Second, "bootstrap session bound in DB and sessionIndex", func() bool {
+		m, _ := h.store.GetWorkroomMember(room.ID, "dev")
+		h.mgr.mu.Lock()
+		_, indexed := h.mgr.sessionIndex[key]
+		h.mgr.mu.Unlock()
+		return m.SessionID == call1.SessionID && indexed
+	})
+
+	// 2. Simulate the broken stuck state: DB status='error' with last_error & failures=1
+	//    AND in-memory st.inFlight=false while the real runtime turn is still finishing.
+	errStatus := MemberStatusError
+	errMsg := "session is currently running"
+	fails := 1
+	if _, err := h.store.UpdateWorkroomMember(room.ID, "dev", MemberPatch{
+		Status:              &errStatus,
+		LastError:           &errMsg,
+		ConsecutiveFailures: &fails,
+	}); err != nil {
+		t.Fatalf("UpdateWorkroomMember: %v", err)
+	}
+	h.mgr.clearInFlight(room.ID, "dev")
+
+	// 3. Real turn completes cleanly (turnErr == nil) -> MUST recover DB back to idle/0/"".
+	h.rt.EmitTurnFinished(key, nil)
+
+	waitUntil(t, 2*time.Second, "dev self-healed to idle", func() bool {
+		m, _ := h.store.GetWorkroomMember(room.ID, "dev")
+		return m.Status == MemberStatusIdle && m.LastError == "" && m.ConsecutiveFailures == 0
+	})
+}
+
+func TestAbortMemberStaleCallbackDuringDeliveringDoesNotKillTurn2(t *testing.T) {
+	h := newTestHarness(t)
+	h.createCoworker(t, "lead", "codex", PermissionWorkspaceWrite)
+	h.createCoworker(t, "dev", "codex", PermissionWorkspaceWrite)
+	room := h.createRoom(t, "Stale Delivering Room", "lead", []string{"lead", "dev"}, 40, 10, nil)
+
+	// 1. Start Turn 1.
+	if _, _, err := h.mgr.PostMessage(context.Background(), PostMessageInput{
+		RoomID:     room.ID,
+		SenderType: SenderTypeOwner,
+		SenderID:   "owner",
+		Recipients: []string{"dev"},
+		BodyMD:     "Turn 1",
+	}); err != nil {
+		t.Fatalf("PostMessage 1: %v", err)
+	}
+	call1 := h.rt.WaitForCall(t, 2*time.Second)
+	key := runtime.SessionKey{AgentType: "codex", SessionID: call1.SessionID}
+
+	// 2. Queue msg2 while Turn 1 is active.
+	msg2, _, err := h.mgr.PostMessage(context.Background(), PostMessageInput{
+		RoomID:     room.ID,
+		SenderType: SenderTypeOwner,
+		SenderID:   "owner",
+		Recipients: []string{"dev"},
+		BodyMD:     "Turn 2 queued message",
+	})
+	if err != nil {
+		t.Fatalf("PostMessage 2: %v", err)
+	}
+
+	// 3. Simulate Turn 1 already transitioning out of busy + bumping TurnFinishedSeq BEFORE
+	//    AbortMember runs (so rtSeqBefore == rtSeqAfter == 1 and staleTurnFinishesToIgnore == 0),
+	//    while Turn 1's listener goroutine is stalled until Turn 2 is inside SendPrompt (delivering=true).
+	h.rt.mu.Lock()
+	h.rt.busySessions[key] = false
+	h.rt.turnFinishedSeq[key]++
+	staleFiredDuringSend := false
+	h.rt.onSendPrompt = func(k runtime.SessionKey) {
+		if k == key && !staleFiredDuringSend {
+			staleFiredDuringSend = true
+			// Fires while Turn 2 is actively busy (busySessions[key]==true) AND st.delivering==true!
+			h.rt.EmitStaleTurnFinished(k, nil)
+		}
+	}
+	h.rt.mu.Unlock()
+
+	if _, err := h.mgr.AbortMember(context.Background(), room.ID, "dev"); err != nil {
+		t.Fatalf("AbortMember: %v", err)
+	}
+	call2 := h.rt.WaitForCall(t, 2*time.Second)
+	if call2.Kind != "send" || call2.SessionID != call1.SessionID {
+		t.Fatalf("expected Turn 2 SendPrompt on %s, got %+v", call1.SessionID, call2)
+	}
+
+	time.Sleep(50 * time.Millisecond)
+
+	// Turn 2 MUST STILL be running/inFlight (stale earlyFinished during delivering=true was discarded!).
+	h.mgr.mu.Lock()
+	st := h.mgr.members[memberKey{roomID: room.ID, coworkerID: "dev"}]
+	inFlight := st != nil && st.inFlight
+	delivering := st != nil && st.delivering
+	h.mgr.mu.Unlock()
+	if !inFlight || delivering {
+		t.Fatalf("expected Turn 2 inFlight=true, delivering=false after stale callback during SendPrompt; got inFlight=%v delivering=%v", inFlight, delivering)
+	}
+	midMember, _ := h.store.GetWorkroomMember(room.ID, "dev")
+	if midMember.Status != MemberStatusRunning {
+		t.Fatalf("expected dev to remain running during Turn 2, got %q", midMember.Status)
+	}
+	if h.rt.CallCount() != 2 {
+		t.Fatalf("expected no duplicate dispatch/nudge while Turn 2 is busy, got %d calls", h.rt.CallCount())
+	}
+
+	// 4. Complete Turn 2 cleanly -> dev returns to idle with msg2 consumed.
+	_ = h.mgr.MarkCoworkerIdle(room.ID, "dev")
+	h.rt.EmitTurnFinished(key, nil)
+	waitUntil(t, 2*time.Second, "dev idle after Turn 2", func() bool {
+		m, _ := h.store.GetWorkroomMember(room.ID, "dev")
+		return m.Status == MemberStatusIdle && m.LastReadMsgID == msg2.ID && m.LastError == "" && m.ConsecutiveFailures == 0
+	})
+}
+
+func TestSendPromptErrSessionBusyRetryWindowNoConcurrentRace(t *testing.T) {
+	h := newTestHarness(t)
+	h.createCoworker(t, "dev", "codex", PermissionWorkspaceWrite)
+	room := h.createRoom(t, "Busy Retry Window Room", "", []string{"dev"}, 40, 10, nil)
+
+	// 1. Bootstrap Turn 1 and finish cleanly.
+	if _, _, err := h.mgr.PostMessage(context.Background(), PostMessageInput{
+		RoomID:     room.ID,
+		SenderType: SenderTypeOwner,
+		SenderID:   "owner",
+		Recipients: []string{"dev"},
+		BodyMD:     "Bootstrap",
+	}); err != nil {
+		t.Fatalf("PostMessage 1: %v", err)
+	}
+	call1 := h.rt.WaitForCall(t, 2*time.Second)
+	key := runtime.SessionKey{AgentType: "codex", SessionID: call1.SessionID}
+	_ = h.mgr.MarkCoworkerIdle(room.ID, "dev")
+	h.rt.EmitTurnFinished(key, nil)
+	waitUntil(t, 2*time.Second, "dev idle after bootstrap", func() bool {
+		m, _ := h.store.GetWorkroomMember(room.ID, "dev")
+		return m.Status == MemberStatusIdle
+	})
+
+	// 2. First SendPrompt returns ErrSessionBusy while busy=true.
+	//    When deliverTurn checks IsSessionBusy right after ErrSessionBusy, the old turn
+	//    finishes synchronously inside the hook: delivering MUST STILL be true so the
+	//    callback lands in deferredTurnFinished rather than racing into handleTurnFinished!
+	var (
+		hookFired          atomic.Bool
+		sawDeliveringTrue  atomic.Bool
+	)
+	mk := memberKey{roomID: room.ID, coworkerID: "dev"}
+	h.rt.mu.Lock()
+	h.rt.busySessions[key] = true
+	h.rt.failNextSend = &protocol.RPCError{
+		Code:    protocol.ErrSessionBusy,
+		Message: "session is currently running",
+	}
+	h.rt.onIsSessionBusy = func(k runtime.SessionKey) {
+		if k != key || !hookFired.CompareAndSwap(false, true) {
+			return
+		}
+		h.mgr.mu.Lock()
+		st := h.mgr.members[mk]
+		if st != nil && st.delivering {
+			sawDeliveringTrue.Store(true)
+		}
+		h.mgr.mu.Unlock()
+		// Old turn finishes right in the ErrSessionBusy -> IsSessionBusy window!
+		h.rt.EmitTurnFinished(k, nil)
+	}
+	h.rt.mu.Unlock()
+
+	msg2, _, err := h.mgr.PostMessage(context.Background(), PostMessageInput{
+		RoomID:     room.ID,
+		SenderType: SenderTypeOwner,
+		SenderID:   "owner",
+		Recipients: []string{"dev"},
+		BodyMD:     "Retried seamlessly across busy window",
+	})
+	if err != nil {
+		t.Fatalf("PostMessage 2: %v", err)
+	}
+
+	// Retry SendPrompt must succeed once!
+	call2 := h.rt.WaitForCall(t, 2*time.Second)
+	if call2.Kind != "send" || !strings.Contains(call2.Prompt, "Retried seamlessly") {
+		t.Fatalf("expected retried SendPrompt for msg2, got %+v", call2)
+	}
+	if !sawDeliveringTrue.Load() {
+		t.Fatalf("expected st.delivering to remain true while checking IsSessionBusy after ErrSessionBusy")
+	}
+
+	time.Sleep(40 * time.Millisecond)
+
+	// Retried turn must still be inFlight and running (NOT clobbered by concurrent handleTurnFinished!).
+	h.mgr.mu.Lock()
+	st := h.mgr.members[mk]
+	curGen := st.turnGen
+	curSeq := st.turnFinishedSeq
+	inFlight := st.inFlight
+	h.mgr.mu.Unlock()
+	if !inFlight {
+		t.Fatalf("retried turn inFlight was clobbered by concurrent handleTurnFinished!")
+	}
+
+	// Stale handleTurnFinishedForGen (wrong turnGen or wrong seq) MUST be a strict no-op!
+	h.mgr.handleTurnFinishedForGen(key, nil, curGen-1, curSeq)
+	h.mgr.handleTurnFinishedForGen(key, nil, curGen, curSeq+1)
+	h.mgr.mu.Lock()
+	stillInFlight := h.mgr.members[mk].inFlight
+	h.mgr.mu.Unlock()
+	if !stillInFlight {
+		t.Fatalf("handleTurnFinishedForGen with mismatched gen/seq erroneously terminated active turn")
+	}
+
+	// Complete retried turn cleanly.
+	_ = h.mgr.MarkCoworkerIdle(room.ID, "dev")
+	h.rt.EmitTurnFinished(key, nil)
+	waitUntil(t, 2*time.Second, "dev idle with msg2 consumed", func() bool {
+		m, _ := h.store.GetWorkroomMember(room.ID, "dev")
+		return m.Status == MemberStatusIdle && m.LastReadMsgID == msg2.ID && m.LastError == "" && m.ConsecutiveFailures == 0
+	})
+	if h.rt.CallCount() != 2 {
+		t.Fatalf("expected exactly 2 successful runtime calls (create + retried send), got %d", h.rt.CallCount())
+	}
+}
+
+func TestAbortMemberWithoutSessionIndexDoesNotOvercountStaleFinishes(t *testing.T) {
+	h := newTestHarness(t)
+	h.createCoworker(t, "dev", "codex", PermissionWorkspaceWrite)
+	room := h.createRoom(t, "Unindexed Abort Room", "", []string{"dev"}, 40, 10, nil)
+
+	// 1. Bootstrap Turn 1 so dev has a persisted session in SQLite.
+	if _, _, err := h.mgr.PostMessage(context.Background(), PostMessageInput{
+		RoomID:     room.ID,
+		SenderType: SenderTypeOwner,
+		SenderID:   "owner",
+		Recipients: []string{"dev"},
+		BodyMD:     "Turn 1 before restart",
+	}); err != nil {
+		t.Fatalf("PostMessage 1: %v", err)
+	}
+	call1 := h.rt.WaitForCall(t, 2*time.Second)
+	key := runtime.SessionKey{AgentType: "codex", SessionID: call1.SessionID}
+
+	// 2. Simulate restart on a previously paused room where sessionIndex[key] is absent
+	//    even though member.SessionID is persisted and runtime session is busy.
+	mk := memberKey{roomID: room.ID, coworkerID: "dev"}
+	h.mgr.mu.Lock()
+	delete(h.mgr.sessionIndex, key)
+	delete(h.mgr.members, mk)
+	h.mgr.mu.Unlock()
+
+	h.rt.mu.Lock()
+	h.rt.busySessions[key] = true
+	h.rt.onCancelTurn = func(k runtime.SessionKey) {
+		if k == key {
+			// Real runtime.Manager bumps TurnFinishedSeq and invokes listeners synchronously/shortly.
+			h.rt.EmitTurnFinished(k, nil)
+		}
+	}
+	h.rt.mu.Unlock()
+
+	// 3. AbortMember must register sessionIndex[key] before CancelTurn so the callback is
+	//    counted cleanly and staleTurnFinishesToIgnore stays 0.
+	if _, err := h.mgr.AbortMember(context.Background(), room.ID, "dev"); err != nil {
+		t.Fatalf("AbortMember: %v", err)
+	}
+	h.mgr.mu.Lock()
+	staleCount := h.mgr.members[mk].staleTurnFinishesToIgnore
+	h.mgr.mu.Unlock()
+	if staleCount != 0 {
+		t.Fatalf("expected staleTurnFinishesToIgnore == 0 after synchronous cancel callback, got %d", staleCount)
+	}
+
+	// 4. Next real turn (Turn 2) must complete cleanly without its OnTurnFinished being swallowed!
+	msg2, _, err := h.mgr.PostMessage(context.Background(), PostMessageInput{
+		RoomID:     room.ID,
+		SenderType: SenderTypeOwner,
+		SenderID:   "owner",
+		Recipients: []string{"dev"},
+		BodyMD:     "Turn 2 must finish cleanly",
+	})
+	if err != nil {
+		t.Fatalf("PostMessage 2: %v", err)
+	}
+	call2 := h.rt.WaitForCall(t, 2*time.Second)
+	if call2.Kind != "send" || call2.SessionID != call1.SessionID {
+		t.Fatalf("expected Turn 2 SendPrompt on %s, got %+v", call1.SessionID, call2)
+	}
+	_ = h.mgr.MarkCoworkerIdle(room.ID, "dev")
+	h.rt.EmitTurnFinished(key, nil)
+
+	waitUntil(t, 2*time.Second, "dev idle after Turn 2 (callback not swallowed)", func() bool {
+		m, _ := h.store.GetWorkroomMember(room.ID, "dev")
+		return m.Status == MemberStatusIdle && m.LastReadMsgID == msg2.ID
+	})
+}
+
+func TestReconcileCleanTurnWithoutInFlightGuardsArchivedAndRotatedSession(t *testing.T) {
+	t.Run("ArchivedRoomNotMutated", func(t *testing.T) {
+		h := newTestHarness(t)
+		h.createCoworker(t, "dev", "codex", PermissionWorkspaceWrite)
+		room := h.createRoom(t, "Archived Guard Room", "", []string{"dev"}, 40, 10, nil)
+
+		var (
+			armed         atomic.Bool
+			emittedStatus atomic.Bool
+		)
+		h.mgr.onEvent = func(evType string, _ any) {
+			if armed.Load() && evType == protocol.EventWorkroomMemberStatus {
+				emittedStatus.Store(true)
+			}
+		}
+
+		if _, _, err := h.mgr.PostMessage(context.Background(), PostMessageInput{
+			RoomID:     room.ID,
+			SenderType: SenderTypeOwner,
+			SenderID:   "owner",
+			Recipients: []string{"dev"},
+			BodyMD:     "Bootstrap",
+		}); err != nil {
+			t.Fatalf("PostMessage 1: %v", err)
+		}
+		call1 := h.rt.WaitForCall(t, 2*time.Second)
+		key := runtime.SessionKey{AgentType: "codex", SessionID: call1.SessionID}
+		waitUntil(t, 2*time.Second, "bootstrap session bound in DB and sessionIndex", func() bool {
+			m, _ := h.store.GetWorkroomMember(room.ID, "dev")
+			h.mgr.mu.Lock()
+			_, indexed := h.mgr.sessionIndex[key]
+			h.mgr.mu.Unlock()
+			return m.SessionID == call1.SessionID && indexed
+		})
+
+		errStatus := MemberStatusError
+		errMsg := "archived error must stay"
+		fails := 1
+		if _, err := h.store.UpdateWorkroomMember(room.ID, "dev", MemberPatch{
+			Status:              &errStatus,
+			LastError:           &errMsg,
+			ConsecutiveFailures: &fails,
+		}); err != nil {
+			t.Fatalf("UpdateWorkroomMember: %v", err)
+		}
+		h.mgr.clearInFlight(room.ID, "dev")
+
+		archived := WorkroomStatusArchived
+		now := time.Now().Unix()
+		if _, err := h.store.UpdateWorkroom(room.ID, WorkroomPatch{
+			Status:     &archived,
+			ArchivedAt: &now,
+		}); err != nil {
+			t.Fatalf("UpdateWorkroom(archived): %v", err)
+		}
+
+		armed.Store(true)
+		h.rt.EmitTurnFinished(key, nil)
+		time.Sleep(40 * time.Millisecond)
+
+		got, err := h.store.GetWorkroomMember(room.ID, "dev")
+		if err != nil {
+			t.Fatalf("GetWorkroomMember: %v", err)
+		}
+		if got.Status != MemberStatusError || got.LastError != errMsg || got.ConsecutiveFailures != 1 {
+			t.Fatalf("archived room member must NOT be mutated by late callback, got %+v", got)
+		}
+		if emittedStatus.Load() {
+			t.Fatalf("archived room must NOT emit member status events on late callback")
+		}
+	})
+
+	t.Run("RotatedOldSessionKeyIgnored", func(t *testing.T) {
+		h := newTestHarness(t)
+		h.createCoworker(t, "dev", "codex", PermissionWorkspaceWrite)
+		room := h.createRoom(t, "Rotated Guard Room", "", []string{"dev"}, 40, 10, nil)
+
+		if _, _, err := h.mgr.PostMessage(context.Background(), PostMessageInput{
+			RoomID:     room.ID,
+			SenderType: SenderTypeOwner,
+			SenderID:   "owner",
+			Recipients: []string{"dev"},
+			BodyMD:     "Bootstrap",
+		}); err != nil {
+			t.Fatalf("PostMessage 1: %v", err)
+		}
+		call1 := h.rt.WaitForCall(t, 2*time.Second)
+		oldKey := runtime.SessionKey{AgentType: "codex", SessionID: call1.SessionID}
+		waitUntil(t, 2*time.Second, "bootstrap session bound in DB and sessionIndex", func() bool {
+			m, _ := h.store.GetWorkroomMember(room.ID, "dev")
+			h.mgr.mu.Lock()
+			_, indexed := h.mgr.sessionIndex[oldKey]
+			h.mgr.mu.Unlock()
+			return m.SessionID == call1.SessionID && indexed
+		})
+
+		// Rotate member to a brand-new session that is currently in error state.
+		if _, err := h.store.RecordMemberSession(room.ID, "dev", "codex", "sess-rotated-new", "rotated"); err != nil {
+			t.Fatalf("RecordMemberSession: %v", err)
+		}
+		errStatus := MemberStatusError
+		errMsg := "new session real error"
+		fails := 2
+		if _, err := h.store.UpdateWorkroomMember(room.ID, "dev", MemberPatch{
+			Status:              &errStatus,
+			LastError:           &errMsg,
+			ConsecutiveFailures: &fails,
+		}); err != nil {
+			t.Fatalf("UpdateWorkroomMember: %v", err)
+		}
+		h.mgr.clearInFlight(room.ID, "dev")
+
+		// Late clean callback for the OLD rotated-out session key must NOT clear the new session's error!
+		h.rt.EmitTurnFinished(oldKey, nil)
+		time.Sleep(40 * time.Millisecond)
+
+		got, err := h.store.GetWorkroomMember(room.ID, "dev")
+		if err != nil {
+			t.Fatalf("GetWorkroomMember: %v", err)
+		}
+		if got.SessionID != "sess-rotated-new" || got.Status != MemberStatusError || got.LastError != errMsg || got.ConsecutiveFailures != 2 {
+			t.Fatalf("old rotated session callback must NOT overwrite new session error state, got %+v", got)
+		}
+	})
 }
