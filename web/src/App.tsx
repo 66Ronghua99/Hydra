@@ -25,6 +25,12 @@ import {
   type UseCoworkerNotificationsResult,
 } from "./hooks/useCoworkerNotifications.js";
 import { hasFleetUpdateAvailable } from "./utils/systemUpdates.js";
+import {
+  clearAllRuntimeMemoryCaches,
+  clearMachineRuntimeMemoryCaches,
+  pruneRuntimeMemoryCaches,
+} from "./cache/memoryCache.js";
+import { TabVisibilityContext } from "./workbench/tabVisibilityContext.js";
 import { InboxView } from "./views/InboxView.js";
 import { WorkspaceView } from "./views/WorkspaceView.js";
 import { ProjectDetailView } from "./views/ProjectDetailView.js";
@@ -65,10 +71,44 @@ interface NewSessionDefaults {
   agent?: string;
 }
 
+export const MAX_MOBILE_KEEP_ALIVE_SESSIONS = 2;
+
+export function reconcileMobileKeepAliveSessions(
+  prevKeys: ReadonlyArray<string>,
+  activeSessionKey: string | null,
+  maxCached = MAX_MOBILE_KEEP_ALIVE_SESSIONS
+): string[] {
+  const cap = Math.max(1, maxCached);
+  const next = prevKeys.filter((k) => k && k !== activeSessionKey);
+  if (activeSessionKey) {
+    next.push(activeSessionKey);
+  }
+  while (next.length > cap) {
+    next.shift();
+  }
+  if (next.length === prevKeys.length && next.every((k, i) => k === prevKeys[i])) {
+    return prevKeys as string[];
+  }
+  return next;
+}
+
+export function pruneMobileKeepAliveSessions(
+  prevKeys: ReadonlyArray<string>,
+  validMachineIds: ReadonlySet<string>
+): string[] {
+  const next = prevKeys.filter((key) => {
+    const idx = key.indexOf(":");
+    const machineId = idx > 0 ? key.slice(0, idx) : "";
+    return Boolean(machineId) && validMachineIds.has(machineId);
+  });
+  return next.length === prevKeys.length ? (prevKeys as string[]) : next;
+}
+
 export interface SessionTeardownDeps {
   resetFleetSync: () => void;
   resetTaskNotifications: () => void;
   clearLocalSessionState: () => void;
+  clearRuntimeCaches?: () => void;
   logout: () => Promise<void>;
   clearCachedSnapshot: () => Promise<void>;
   lockVault: (clearPersisted: boolean) => Promise<void>;
@@ -78,6 +118,8 @@ export async function executeSessionTeardown(
   deps: SessionTeardownDeps,
   opts: { callServerLogout: boolean; clearPersistedVault: boolean }
 ): Promise<void> {
+  const clearCaches = deps.clearRuntimeCaches ?? clearAllRuntimeMemoryCaches;
+  clearCaches();
   deps.resetFleetSync();
   deps.resetTaskNotifications();
   if (opts.callServerLogout) {
@@ -88,6 +130,7 @@ export async function executeSessionTeardown(
     }
     await deps.clearCachedSnapshot().catch(() => {});
     await deps.lockVault(opts.clearPersistedVault).catch(() => {});
+    clearCaches();
     deps.resetFleetSync();
     deps.resetTaskNotifications();
   } else {
@@ -141,6 +184,15 @@ export function App() {
     typeof window !== "undefined" ? parseNavFromHash(window.location.hash) : initialNavState()
   );
   const [fallbackActiveSession, setFallbackActiveSession] = useState<SessionSummary | null>(null);
+  const [mountedMobileSections, setMountedMobileSections] = useState<
+    WorkspaceNavState["section"][]
+  >(() => [nav.section]);
+  const [mobileKeepAliveSessionKeys, setMobileKeepAliveSessionKeys] = useState<string[]>(() =>
+    nav.activeSessionKey ? [nav.activeSessionKey] : []
+  );
+  const [mobileKeepAliveSnapshots, setMobileKeepAliveSnapshots] = useState<
+    Record<string, SessionSummary>
+  >({});
   const [coworkersMobileImmersive, setCoworkersMobileImmersive] = useState(false);
   const [bannerErr, setBannerErr] = useState("");
   const [externalOpenTasksSeq, setExternalOpenTasksSeq] = useState(0);
@@ -168,6 +220,20 @@ export function App() {
     onMachinesPruned: (validIds) => {
       taskNotificationsRef.current?.pruneRemovedMachines(validIds);
       coworkerNotificationsRef.current?.pruneRemovedMachines(validIds);
+      pruneRuntimeMemoryCaches(validIds);
+      setMobileKeepAliveSessionKeys((prev) => pruneMobileKeepAliveSessions(prev, validIds));
+      setMobileKeepAliveSnapshots((prev) => {
+        let changed = false;
+        const next: Record<string, SessionSummary> = {};
+        for (const [key, s] of Object.entries(prev)) {
+          if (validIds.has(s.machine_id)) {
+            next[key] = s;
+          } else {
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
     },
     onStreamMachineCaps: (machineId, caps) => {
       taskNotificationsRef.current?.syncStreamNeedsYou(machineId, caps?.tasks_needs_you);
@@ -193,6 +259,15 @@ export function App() {
       setFallbackActiveSession((prev) =>
         prev && sessionCompositeKey(prev) === oldSessionKey ? nextSummary : prev
       );
+      setMobileKeepAliveSessionKeys((prev) =>
+        prev.map((k) => (k === oldSessionKey ? newSessionKey : k))
+      );
+      setMobileKeepAliveSnapshots((prev) => {
+        if (!(oldSessionKey in prev)) return prev;
+        const next = { ...prev, [newSessionKey]: nextSummary };
+        delete next[oldSessionKey];
+        return next;
+      });
       setNav((prev) =>
         prev.activeSessionKey === oldSessionKey ? { ...prev, activeSessionKey: newSessionKey } : prev
       );
@@ -285,6 +360,9 @@ export function App() {
     setEnrollModal(null);
     setNewSessionDefaults(null);
     setFallbackActiveSession(null);
+    setMountedMobileSections(["inbox"]);
+    setMobileKeepAliveSessionKeys([]);
+    setMobileKeepAliveSnapshots({});
     setCoworkersMobileImmersive(false);
     setCreatedSessionForDesktop(null);
     setNav(initialNavState());
@@ -302,6 +380,7 @@ export function App() {
             coworkerNotificationsRef.current?.reset();
           },
           clearLocalSessionState,
+          clearRuntimeCaches: clearAllRuntimeMemoryCaches,
           logout: () => client.logout(),
           clearCachedSnapshot: () => client.clearCachedSnapshot(),
           lockVault: (clearPersisted) => vault.lock(clearPersisted),
@@ -413,8 +492,14 @@ export function App() {
 
   const {
     coworkersNeedsBossByMachine,
+    workroomsByMachine,
+    fetchWorkroomsShared,
     handleCoworkersNeedsBossCountChange,
   } = coworkerNotifications;
+
+  const activeMachineSharedWorkrooms = activeMachineId
+    ? workroomsByMachine[activeMachineId]
+    : undefined;
 
   const activeCoworkersNeedsBossCount = activeMachineId
     ? (coworkersNeedsBossByMachine[activeMachineId] ?? 0)
@@ -532,6 +617,22 @@ export function App() {
     (revokedId: string) => {
       const remaining = machinesRef.current.filter((m) => m.machine_id !== revokedId);
       removeMachine(revokedId);
+      clearMachineRuntimeMemoryCaches(revokedId);
+      setMobileKeepAliveSessionKeys((prev) =>
+        prev.filter((key) => !key.startsWith(`${revokedId}:`))
+      );
+      setMobileKeepAliveSnapshots((prev) => {
+        let changed = false;
+        const next: Record<string, SessionSummary> = {};
+        for (const [k, s] of Object.entries(prev)) {
+          if (s.machine_id === revokedId) {
+            changed = true;
+          } else {
+            next[k] = s;
+          }
+        }
+        return changed ? next : prev;
+      });
       setSkillsNeedsUpdateByMachine((prev) => {
         if (!(revokedId in prev)) return prev;
         const next = { ...prev };
@@ -554,9 +655,55 @@ export function App() {
     if (fallbackActiveSession && sessionCompositeKey(fallbackActiveSession) === nav.activeSessionKey) {
       return fallbackActiveSession;
     }
-    return null;
-  }, [allSessions, nav.activeSessionKey, fallbackActiveSession]);
+    return mobileKeepAliveSnapshots[nav.activeSessionKey] ?? null;
+  }, [allSessions, nav.activeSessionKey, fallbackActiveSession, mobileKeepAliveSnapshots]);
   syncedActiveSessionRef.current = syncedActiveSession;
+
+  // Track visited mobile top-level sections for lazy-mount + hidden Keep-Alive.
+  useEffect(() => {
+    if (isDesktop) return;
+    setMountedMobileSections((prev) =>
+      prev.includes(nav.section) ? prev : [...prev, nav.section]
+    );
+  }, [isDesktop, nav.section]);
+
+  // Track recent mobile sessions (LRU cap = MAX_MOBILE_KEEP_ALIVE_SESSIONS) so returning
+  // to a recently opened chat renders in 0ms without remounting or refetching.
+  useEffect(() => {
+    if (isDesktop) return;
+    const activeKey = syncedActiveSession ? sessionCompositeKey(syncedActiveSession) : null;
+    setMobileKeepAliveSessionKeys((prev) => {
+      const next = reconcileMobileKeepAliveSessions(prev, activeKey);
+      if (next !== prev && activeKey) {
+        // Evict snapshots no longer in the LRU set
+        setMobileKeepAliveSnapshots((snaps) => {
+          const keep = new Set(next);
+          let changed = false;
+          const pruned: Record<string, SessionSummary> = {};
+          for (const [k, s] of Object.entries(snaps)) {
+            if (keep.has(k)) {
+              pruned[k] = s;
+            } else {
+              changed = true;
+            }
+          }
+          if (syncedActiveSession && pruned[activeKey] !== syncedActiveSession) {
+            pruned[activeKey] = syncedActiveSession;
+            changed = true;
+          }
+          return changed ? pruned : snaps;
+        });
+      }
+      return next;
+    });
+    if (activeKey && syncedActiveSession) {
+      setMobileKeepAliveSnapshots((prev) =>
+        prev[activeKey] === syncedActiveSession
+          ? prev
+          : { ...prev, [activeKey]: syncedActiveSession }
+      );
+    }
+  }, [isDesktop, syncedActiveSession]);
 
   // Preserve & restore scroll positions on mobile when navigating between lists and SessionChatView.
   const currentMainViewKey = syncedActiveSession
@@ -840,6 +987,8 @@ export function App() {
           coworkersNeedsBossCount={activeCoworkersNeedsBossCount}
           coworkersNeedsBossByMachine={coworkersNeedsBossByMachine}
           onCoworkersNeedsBossCountChange={handleCoworkersNeedsBossCountChange}
+          workroomsByMachine={workroomsByMachine}
+          fetchWorkroomsShared={fetchWorkroomsShared}
         />
       ) : (
         /* Mobile (< 1024px): Global Header + Standalone Full-Screen Pages */
@@ -933,163 +1082,265 @@ export function App() {
             </div>
           )}
 
-          {syncedActiveSession ? (
-            <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-              <SessionChatView
-                client={client}
-                vault={vault}
-                session={syncedActiveSession}
-                machine={
-                  machines.find((m) => m.machine_id === syncedActiveSession.machine_id) ?? null
+          {/* Mobile Keep-Alive Sessions (LRU cap = 2) with strict TabVisibilityContext */}
+          {mobileKeepAliveSessionKeys.map((sKey) => {
+            const liveSession =
+              allSessions.find((s) => sessionCompositeKey(s) === sKey) ??
+              (fallbackActiveSession && sessionCompositeKey(fallbackActiveSession) === sKey
+                ? fallbackActiveSession
+                : undefined) ??
+              mobileKeepAliveSnapshots[sKey];
+            if (!liveSession) return null;
+            const isVisibleSession =
+              Boolean(syncedActiveSession) && sessionCompositeKey(syncedActiveSession!) === sKey;
+            return (
+              <div
+                key={sKey}
+                aria-hidden={!isVisibleSession || undefined}
+                className={
+                  isVisibleSession
+                    ? "flex-1 min-h-0 flex flex-col overflow-hidden"
+                    : "hidden"
                 }
-                pinnedSessions={pinnedSessions}
-                onBack={handleBackFromSession}
-                onSelectSession={(s) => handleSelectSession(s, nav.returnTo)}
-                onTogglePin={(s) => void handleTogglePin(s)}
-                onDismissError={handleDismissError}
-                onRequestUnlock={() => setShowUnlock(true)}
-                onSessionChanged={handleSessionChanged}
-                onSessionRebound={handleSessionRebound}
-                onOpenNewSession={(opts) => setNewSessionDefaults(opts ?? {})}
-                onSessionRenamed={(_key, nextTitle, summary) => {
-                  setFallbackActiveSession((prev) => {
-                    if (summary) return summary;
-                    if (!prev) return prev;
-                    return nextTitle ? { ...prev, title: nextTitle } : prev;
-                  });
-                }}
-                syncGeneration={syncGeneration}
-              />
-            </div>
-          ) : (
-            <main
-              ref={mainScrollRef}
-              className={`flex-1 min-h-0 ${
-                nav.section === "tasks" || nav.section === "coworkers"
-                  ? "flex flex-col overflow-hidden"
-                  : "overflow-y-auto"
-              }`}
-            >
-              {nav.section === "inbox" ? (
-                <InboxView
-                  machines={machines}
-                  sessions={machineSessions}
-                  activeSessionKey={nav.activeSessionKey}
-                  onSelectSession={(s) => handleSelectSession(s, "inbox")}
-                  onTogglePin={(s) => void handleTogglePin(s)}
-                  onDismissError={handleDismissError}
-                />
-              ) : nav.section === "tasks" ? (
-                <React.Suspense
-                  fallback={
-                    <div className="h-full flex items-center justify-center text-xs text-fg-muted">
-                      {t("common.loading")}
-                    </div>
-                  }
-                >
-                  <LazyTasksView
-                    key={activeMachineId ?? "none"}
+              >
+                <TabVisibilityContext.Provider value={isVisibleSession}>
+                  <SessionChatView
                     client={client}
                     vault={vault}
-                    machines={machines}
-                    selectedMachineId={activeMachineId}
+                    session={liveSession}
+                    machine={
+                      machines.find((m) => m.machine_id === liveSession.machine_id) ?? null
+                    }
+                    pinnedSessions={pinnedSessions}
+                    onBack={handleBackFromSession}
+                    onSelectSession={(s) => handleSelectSession(s, nav.returnTo)}
+                    onTogglePin={(s) => void handleTogglePin(s)}
+                    onDismissError={handleDismissError}
                     onRequestUnlock={() => setShowUnlock(true)}
-                    onNeedsYouCountChange={handleActiveTasksNeedsYouCountChange}
-                    onOpenMachineSettings={() => openSettings("machine_skills")}
-                    skillsNeedsUpdate={activeMachineSkillsNeedsUpdate}
-                    onOpenBotSession={(opts) => {
-                      const sKey = `${opts.machineId}:${opts.agentType}:${opts.sessionId}`;
-                      const existing = allSessions.find((s) => sessionCompositeKey(s) === sKey);
-                      const target: SessionSummary = existing ?? {
-                        machine_id: opts.machineId,
-                        agent_type: opts.agentType,
-                        project_id: opts.projectPath || "bot-task",
-                        project_name:
-                          opts.projectPath.split("/").filter(Boolean).pop() || "Bot Task",
-                        project_path: opts.projectPath,
-                        is_git_repo: true,
-                        session_id: opts.sessionId,
-                        title: opts.title,
-                        status: opts.status ?? "idle",
-                        control_mode: "managed",
-                        is_automated: true,
-                        is_bot: true,
-                        last_content_seq: 0,
-                        last_read_seq: 0,
-                        has_unread: false,
-                        watched: false,
-                        last_completed_at: Math.floor(Date.now() / 1000),
-                      };
-                      setFallbackActiveSession(target);
-                      handleSelectSession(target, "tasks");
+                    onSessionChanged={handleSessionChanged}
+                    onSessionRebound={handleSessionRebound}
+                    onOpenNewSession={(opts) => setNewSessionDefaults(opts ?? {})}
+                    onSessionRenamed={(_key, nextTitle, summary) => {
+                      setFallbackActiveSession((prev) => {
+                        if (summary) return summary;
+                        if (!prev) return prev;
+                        return nextTitle ? { ...prev, title: nextTitle } : prev;
+                      });
+                      setMobileKeepAliveSnapshots((prev) => {
+                        const existing = prev[sKey];
+                        if (!existing) return prev;
+                        const updated = summary ?? (nextTitle ? { ...existing, title: nextTitle } : existing);
+                        return updated === existing ? prev : { ...prev, [sKey]: updated };
+                      });
                     }}
-                  />
-                </React.Suspense>
-              ) : nav.section === "coworkers" ? (
-                <React.Suspense
-                  fallback={
-                    <div className="h-full flex items-center justify-center text-xs text-fg-muted">
-                      {t("common.loading")}
-                    </div>
-                  }
-                >
-                  <LazyCoworkersView
-                    key={activeMachineId ?? "none"}
-                    client={client}
-                    vault={vault}
-                    machines={machines}
-                    selectedMachineId={activeMachineId}
-                    onRequestUnlock={() => setShowUnlock(true)}
-                    onNeedsBossCountChange={handleCoworkersNeedsBossCountChange}
-                    onMobileImmersiveChange={setCoworkersMobileImmersive}
                     syncGeneration={syncGeneration}
                   />
-                </React.Suspense>
-              ) : nav.focusedProject ? (
-                <ProjectDetailView
-                  machine={focusedMachineObj}
-                  sessions={allSessions}
-                  machineId={nav.focusedProject.machineId}
-                  projectId={nav.focusedProject.projectId}
-                  agentFilter={nav.agentFilter}
-                  showAutomated={nav.showAutomated}
-                  activeSessionKey={nav.activeSessionKey}
-                  onBack={() => {
-                    saveCurrentScroll();
-                    setNav((prev) => closeProjectNav(prev));
-                  }}
-                  onChangeAgentFilter={(agent) =>
-                    setNav((prev) => ({ ...prev, agentFilter: agent }))
-                  }
-                  onToggleShowAutomated={() =>
-                    setNav((prev) => ({ ...prev, showAutomated: !prev.showAutomated }))
-                  }
-                  onSelectSession={(s) => handleSelectSession(s, "project")}
-                  onTogglePin={(s) => void handleTogglePin(s)}
-                  onOpenNewSession={(opts) => setNewSessionDefaults(opts)}
-                />
-              ) : (
-                <WorkspaceView
-                  machines={machines}
-                  sessions={machineSessions}
-                  selectedMachineId={activeMachineId}
-                  expandedProjectIds={nav.expandedProjectIds}
-                  activeSessionKey={nav.activeSessionKey}
-                  onToggleExpandProject={(mId, pId) =>
-                    setNav((prev) => toggleProjectExpandedNav(prev, mId, pId))
-                  }
-                  onOpenProjectHistory={(mId, pId) => {
-                    saveCurrentScroll();
-                    setNav((prev) => openProjectNav(prev, mId, pId));
-                  }}
-                  onSelectSession={(s) => handleSelectSession(s, "workspace")}
-                  onTogglePin={(s) => void handleTogglePin(s)}
-                  onOpenAddMachine={() => void openAddMachine()}
-                  onOpenNewSession={(opts) => setNewSessionDefaults(opts ?? {})}
-                />
-              )}
-            </main>
-          )}
+                </TabVisibilityContext.Provider>
+              </div>
+            );
+          })}
+
+          {/* Mobile Keep-Alive Main Sections (lazy-mounted & hidden when inactive or viewing a session) */}
+          <main
+            ref={mainScrollRef}
+            aria-hidden={Boolean(syncedActiveSession) || undefined}
+            className={
+              syncedActiveSession
+                ? "hidden"
+                : "flex-1 min-h-0 flex flex-col overflow-hidden"
+            }
+          >
+            {mountedMobileSections.includes("inbox") && (
+              <div
+                aria-hidden={Boolean(syncedActiveSession) || nav.section !== "inbox" || undefined}
+                className={
+                  !syncedActiveSession && nav.section === "inbox"
+                    ? "flex-1 min-h-0 overflow-y-auto"
+                    : "hidden"
+                }
+              >
+                <TabVisibilityContext.Provider
+                  value={!syncedActiveSession && nav.section === "inbox"}
+                >
+                  <InboxView
+                    machines={machines}
+                    sessions={machineSessions}
+                    activeSessionKey={nav.activeSessionKey}
+                    onSelectSession={(s) => handleSelectSession(s, "inbox")}
+                    onTogglePin={(s) => void handleTogglePin(s)}
+                    onDismissError={handleDismissError}
+                  />
+                </TabVisibilityContext.Provider>
+              </div>
+            )}
+
+            {mountedMobileSections.includes("tasks") && (
+              <div
+                aria-hidden={Boolean(syncedActiveSession) || nav.section !== "tasks" || undefined}
+                className={
+                  !syncedActiveSession && nav.section === "tasks"
+                    ? "flex-1 min-h-0 flex flex-col overflow-hidden"
+                    : "hidden"
+                }
+              >
+                <TabVisibilityContext.Provider
+                  value={!syncedActiveSession && nav.section === "tasks"}
+                >
+                  <React.Suspense
+                    fallback={
+                      <div className="h-full flex items-center justify-center text-xs text-fg-muted">
+                        {t("common.loading")}
+                      </div>
+                    }
+                  >
+                    <LazyTasksView
+                      key={activeMachineId ?? "none"}
+                      client={client}
+                      vault={vault}
+                      machines={machines}
+                      selectedMachineId={activeMachineId}
+                      onRequestUnlock={() => setShowUnlock(true)}
+                      onNeedsYouCountChange={handleActiveTasksNeedsYouCountChange}
+                      onOpenMachineSettings={() => openSettings("machine_skills")}
+                      skillsNeedsUpdate={activeMachineSkillsNeedsUpdate}
+                      onOpenBotSession={(opts) => {
+                        const sKey = `${opts.machineId}:${opts.agentType}:${opts.sessionId}`;
+                        const existing = allSessions.find((s) => sessionCompositeKey(s) === sKey);
+                        const target: SessionSummary = existing ?? {
+                          machine_id: opts.machineId,
+                          agent_type: opts.agentType,
+                          project_id: opts.projectPath || "bot-task",
+                          project_name:
+                            opts.projectPath.split("/").filter(Boolean).pop() || "Bot Task",
+                          project_path: opts.projectPath,
+                          is_git_repo: true,
+                          session_id: opts.sessionId,
+                          title: opts.title,
+                          status: opts.status ?? "idle",
+                          control_mode: "managed",
+                          is_automated: true,
+                          is_bot: true,
+                          last_content_seq: 0,
+                          last_read_seq: 0,
+                          has_unread: false,
+                          watched: false,
+                          last_completed_at: Math.floor(Date.now() / 1000),
+                        };
+                        setFallbackActiveSession(target);
+                        handleSelectSession(target, "tasks");
+                      }}
+                    />
+                  </React.Suspense>
+                </TabVisibilityContext.Provider>
+              </div>
+            )}
+
+            {mountedMobileSections.includes("coworkers") && (
+              <div
+                aria-hidden={
+                  Boolean(syncedActiveSession) || nav.section !== "coworkers" || undefined
+                }
+                className={
+                  !syncedActiveSession && nav.section === "coworkers"
+                    ? "flex-1 min-h-0 flex flex-col overflow-hidden"
+                    : "hidden"
+                }
+              >
+                <TabVisibilityContext.Provider
+                  value={!syncedActiveSession && nav.section === "coworkers"}
+                >
+                  <React.Suspense
+                    fallback={
+                      <div className="h-full flex items-center justify-center text-xs text-fg-muted">
+                        {t("common.loading")}
+                      </div>
+                    }
+                  >
+                    <LazyCoworkersView
+                      key={activeMachineId ?? "none"}
+                      client={client}
+                      vault={vault}
+                      machines={machines}
+                      selectedMachineId={activeMachineId}
+                      onRequestUnlock={() => setShowUnlock(true)}
+                      onNeedsBossCountChange={handleCoworkersNeedsBossCountChange}
+                      onMobileImmersiveChange={setCoworkersMobileImmersive}
+                      syncGeneration={syncGeneration}
+                      sharedWorkrooms={activeMachineSharedWorkrooms}
+                      fetchWorkroomsShared={fetchWorkroomsShared}
+                    />
+                  </React.Suspense>
+                </TabVisibilityContext.Provider>
+              </div>
+            )}
+
+            {mountedMobileSections.includes("workspace") && (
+              <div
+                aria-hidden={
+                  Boolean(syncedActiveSession) || nav.section !== "workspace" || undefined
+                }
+                className={
+                  !syncedActiveSession && nav.section === "workspace"
+                    ? "flex-1 min-h-0 flex flex-col overflow-hidden"
+                    : "hidden"
+                }
+              >
+                <TabVisibilityContext.Provider
+                  value={!syncedActiveSession && nav.section === "workspace"}
+                >
+                  {nav.focusedProject && (
+                    <div className="flex-1 min-h-0 overflow-y-auto">
+                      <ProjectDetailView
+                        machine={focusedMachineObj}
+                        sessions={allSessions}
+                        machineId={nav.focusedProject.machineId}
+                        projectId={nav.focusedProject.projectId}
+                        agentFilter={nav.agentFilter}
+                        showAutomated={nav.showAutomated}
+                        activeSessionKey={nav.activeSessionKey}
+                        onBack={() => {
+                          saveCurrentScroll();
+                          setNav((prev) => closeProjectNav(prev));
+                        }}
+                        onChangeAgentFilter={(agent) =>
+                          setNav((prev) => ({ ...prev, agentFilter: agent }))
+                        }
+                        onToggleShowAutomated={() =>
+                          setNav((prev) => ({ ...prev, showAutomated: !prev.showAutomated }))
+                        }
+                        onSelectSession={(s) => handleSelectSession(s, "project")}
+                        onTogglePin={(s) => void handleTogglePin(s)}
+                        onOpenNewSession={(opts) => setNewSessionDefaults(opts)}
+                      />
+                    </div>
+                  )}
+                  <div
+                    aria-hidden={Boolean(nav.focusedProject) || undefined}
+                    className={nav.focusedProject ? "hidden" : "flex-1 min-h-0 overflow-y-auto"}
+                  >
+                    <WorkspaceView
+                      machines={machines}
+                      sessions={machineSessions}
+                      selectedMachineId={activeMachineId}
+                      expandedProjectIds={nav.expandedProjectIds}
+                      activeSessionKey={nav.activeSessionKey}
+                      onToggleExpandProject={(mId, pId) =>
+                        setNav((prev) => toggleProjectExpandedNav(prev, mId, pId))
+                      }
+                      onOpenProjectHistory={(mId, pId) => {
+                        saveCurrentScroll();
+                        setNav((prev) => openProjectNav(prev, mId, pId));
+                      }}
+                      onSelectSession={(s) => handleSelectSession(s, "workspace")}
+                      onTogglePin={(s) => void handleTogglePin(s)}
+                      onOpenAddMachine={() => void openAddMachine()}
+                      onOpenNewSession={(opts) => setNewSessionDefaults(opts ?? {})}
+                    />
+                  </div>
+                </TabVisibilityContext.Provider>
+              </div>
+            )}
+          </main>
 
           {!hideMobileChrome && (
             <nav

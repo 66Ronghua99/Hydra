@@ -61,7 +61,30 @@ import {
 } from "../../utils/promptQueue.js";
 import { computeStallState, type StallState } from "../../utils/stallDetection.js";
 import { normalizePermissionMode } from "../../utils/permissionModes.js";
+import { runtimeMemoryCache } from "../../cache/memoryCache.js";
 import { useTabVisibility } from "../../workbench/tabVisibilityContext.js";
+
+export function areContentMessageListsEqual(
+  a: ReadonlyArray<ContentMessage>,
+  b: ReadonlyArray<ContentMessage>
+): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i]!;
+    const y = b[i]!;
+    if (
+      x.seq !== y.seq ||
+      x.role !== y.role ||
+      x.markdown !== y.markdown ||
+      Boolean(x.pending) !== Boolean(y.pending) ||
+      x.timestamp !== y.timestamp
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 
 export function initialConfigFromSummary(s: SessionSummary): SessionConfigState {
   return {
@@ -213,9 +236,12 @@ export function useSessionLiveSync({
 }: UseSessionLiveSyncParams): UseSessionLiveSyncResult {
   const tabVisible = useTabVisibility();
   const effectiveVisible = isVisible ?? tabVisible;
-  const [messageState, setMessageState] = useState<{ key: string; list: ContentMessage[] }>({
-    key: sessionKey,
-    list: [],
+  const [messageState, setMessageState] = useState<{ key: string; list: ContentMessage[] }>(() => {
+    const cached = runtimeMemoryCache.getSessionMessages(sessionKey);
+    return {
+      key: sessionKey,
+      list: cached ? cached.messages : [],
+    };
   });
   const messages = messageState.key === sessionKey ? messageState.list : [];
   const messagesRef = useRef<ContentMessage[]>(messages);
@@ -226,7 +252,13 @@ export function useSessionLiveSync({
     () => reconcileOptimisticUserMessages(optimisticUserMsgs, sessionKey, messages),
     [optimisticUserMsgs, sessionKey, messages]
   );
-  const [loadingMessages, setLoadingMessages] = useState(true);
+  const [loadingMessages, setLoadingMessages] = useState<boolean>(
+    () => !runtimeMemoryCache.getSessionMessages(sessionKey)
+  );
+  const loadingMessagesRef = useRef(loadingMessages);
+  loadingMessagesRef.current = loadingMessages;
+  const lastLoadParamsSigRef = useRef<string>("");
+  const loadInFlightRef = useRef<boolean>(false);
   const [pendingRewind, setPendingRewind] = useState<PendingRewindState | null>(null);
 
   // Live native interactive state (warm re-attach + real-time WSS events, revision-gated).
@@ -398,6 +430,7 @@ export function useSessionLiveSync({
     async (isRetry = false) => {
       clearRetryTimer();
       const reqId = ++reqSeqRef.current;
+      loadInFlightRef.current = true;
       try {
         const resp = await client.rpc<{ messages: ContentMessage[] }>(
           session.machine_id,
@@ -409,7 +442,18 @@ export function useSessionLiveSync({
             limit: 80,
           }
         );
-        if (unmountedRef.current || reqId !== reqSeqRef.current) return;
+        if (unmountedRef.current || activeSessionKeyRef.current !== sessionKey) return;
+        const isLatest = reqId === reqSeqRef.current;
+        // #805 first-paint starvation protection: if an initial read_messages response
+        // arrives while a newer reqId is still in flight and the screen is still empty/loading,
+        // apply this valid payload immediately and clear loadingMessages so the user never
+        // gets stuck on "Loading conversation...". The newer reqId will overwrite once it lands.
+        const isFirstPaintRescue =
+          !isLatest &&
+          !resp.error &&
+          messagesRef.current.length === 0 &&
+          loadingMessagesRef.current;
+        if (!isLatest && !isFirstPaintRescue) return;
         if (resp.error) {
           onErrorRef.current(`${resp.error.code}: ${resp.error.message}`);
           if (
@@ -428,13 +472,23 @@ export function useSessionLiveSync({
         }
         const nextList = resp.payload?.messages ?? [];
         onErrorRef.current("");
-        if (activeSessionKeyRef.current === sessionKey) {
+        runtimeMemoryCache.setSessionMessages(sessionKey, nextList, session.machine_id);
+        const unchanged = areContentMessageListsEqual(messagesRef.current, nextList);
+        if (!unchanged) {
           messagesRef.current = nextList;
         }
-        setMessageState({ key: sessionKey, list: nextList });
+        setMessageState((prev) =>
+          prev.key === sessionKey && areContentMessageListsEqual(prev.list, nextList)
+            ? prev
+            : { key: sessionKey, list: nextList }
+        );
         setOptimisticUserMsgs((prev) =>
           reconcileOptimisticUserMessages(prev, sessionKey, nextList, reqId)
         );
+        if (isFirstPaintRescue) {
+          loadingMessagesRef.current = false;
+          setLoadingMessages(false);
+        }
       } catch (e) {
         if (unmountedRef.current || reqId !== reqSeqRef.current) return;
         onErrorRef.current(e instanceof Error ? e.message : t("chat.view.errLoadMessages"));
@@ -448,6 +502,8 @@ export function useSessionLiveSync({
         }
       } finally {
         if (!unmountedRef.current && reqId === reqSeqRef.current) {
+          loadInFlightRef.current = false;
+          loadingMessagesRef.current = false;
           setLoadingMessages(false);
         }
       }
@@ -538,9 +594,16 @@ export function useSessionLiveSync({
   // Reset per-session live-sync state when switching sessions.
   useEffect(() => {
     clearRetryTimer();
-    setMessageState({ key: sessionKey, list: [] });
+    const cached = runtimeMemoryCache.getSessionMessages(sessionKey);
+    const cachedList = cached ? cached.messages : [];
+    messagesRef.current = cachedList;
+    setMessageState({ key: sessionKey, list: cachedList });
     setOptimisticUserMsgs([]);
-    setLoadingMessages(true);
+    const shouldShowLoading = !cached;
+    loadingMessagesRef.current = shouldShowLoading;
+    setLoadingMessages(shouldShowLoading);
+    lastLoadParamsSigRef.current = "";
+    loadInFlightRef.current = false;
     setPendingRewind(null);
     setLiveConfig(initialConfigFromSummary(session));
     liveWsEpochRef.current += 1;
@@ -801,9 +864,46 @@ export function useSessionLiveSync({
   ]);
 
   useEffect(() => {
+    const loadTriggerSig = [
+      sessionKey,
+      session.last_content_seq,
+      session.last_user_seq ?? "",
+      session.content_hash ?? "",
+      session.status,
+      effectiveStatus,
+      session.last_completed_at ?? "",
+      session.preview ?? "",
+      syncGeneration,
+    ].join("\0");
+    if (lastLoadParamsSigRef.current === loadTriggerSig) {
+      return;
+    }
+    const prevSig = lastLoadParamsSigRef.current;
+    lastLoadParamsSigRef.current = loadTriggerSig;
+    // Avoid cancelling/restarting an already in-flight initial load solely because
+    // live state promoted effectiveStatus to "running" with identical content markers.
+    if (loadInFlightRef.current && prevSig) {
+      const prevParts = prevSig.split("\0");
+      const contentMarkersUnchanged =
+        prevParts[0] === sessionKey &&
+        prevParts[1] === String(session.last_content_seq) &&
+        prevParts[2] === String(session.last_user_seq ?? "") &&
+        prevParts[3] === (session.content_hash ?? "") &&
+        prevParts[6] === String(session.last_completed_at ?? "") &&
+        prevParts[7] === (session.preview ?? "") &&
+        prevParts[8] === String(syncGeneration);
+      const isNonTerminalStatusPulse =
+        effectiveStatus === "running" ||
+        effectiveStatus === "waiting_input" ||
+        effectiveStatus === "cancelling";
+      if (contentMarkersUnchanged && isNonTerminalStatusPulse) {
+        return;
+      }
+    }
     void loadMessages();
   }, [
     loadMessages,
+    sessionKey,
     session.last_content_seq,
     session.last_user_seq,
     session.content_hash,
@@ -834,15 +934,24 @@ export function useSessionLiveSync({
   // Stall ticking is intentionally localized inside `SessionAlertBanners` so
   // `SessionChatView` & `SessionMessageList` perform 0 renders while a turn runs silently.
 
-  useEffect(() => {
-    if (!effectiveVisible) return;
-    if (messageState.key !== sessionKey) return;
-    const targetSeq = computeAutoMarkReadSeq({
+  const autoMarkReadTargetSeq = useMemo(() => {
+    if (!effectiveVisible || messageState.key !== sessionKey) return null;
+    return computeAutoMarkReadSeq({
       session,
       summaryStatus,
       messages: messageState.list,
     });
-    if (targetSeq === null) return;
+  }, [
+    effectiveVisible,
+    messageState,
+    session,
+    sessionKey,
+    summaryStatus,
+  ]);
+
+  useEffect(() => {
+    if (!effectiveVisible || autoMarkReadTargetSeq === null) return;
+    const targetSeq = autoMarkReadTargetSeq;
 
     const markKey = `${sessionKey}:${targetSeq}:${session.content_hash ?? ""}`;
     if (lastMarkedRef.current === markKey || markInFlightRef.current === markKey) {
@@ -880,19 +989,14 @@ export function useSessionLiveSync({
       }
     };
   }, [
+    autoMarkReadTargetSeq,
     client,
     effectiveVisible,
-    messageState,
     session.agent_type,
     session.content_hash,
-    session.has_unread,
-    session.last_content_seq,
-    session.last_read_seq,
     session.machine_id,
     session.session_id,
-    session.status,
     sessionKey,
-    summaryStatus,
   ]);
 
   const isActiveTurn =

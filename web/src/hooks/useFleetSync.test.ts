@@ -12,10 +12,12 @@ import {
 } from "@hydra/protocol";
 import { executeSessionTeardown } from "../App.js";
 import {
+  VISIBILITY_RESYNC_MIN_AWAY_MS,
   applyPendingPinOverridesToList,
   areMachineListsEqual,
   areSessionListsEqual,
   createPinMutationController,
+  executeParallelFleetRefresh,
   isCoworkerOrWorkroomEvent,
   isFullSessionSummary,
   mergeMachineCapabilities,
@@ -798,5 +800,185 @@ describe("areMachineListsEqual & areSessionListsEqual (PR-F2 reconcile dedupe)",
         makeSession({ session_id: "s-2", title: "Beta updated", status: "running", has_unread: true }),
       ])
     ).toBe(false);
+  });
+});
+
+describe("PR-2 visibilitychange debounce & M1 cold-start parallelization", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("skips full resync on short (<15s) backgrounding when WS stays OPEN, and resyncs on >=15s or disconnected WS", async () => {
+    const docListeners = new Map<string, Set<EventListener>>();
+    const winListeners = new Map<string, Set<EventListener>>();
+    let visibilityState: DocumentVisibilityState = "visible";
+
+    vi.stubGlobal("document", {
+      get visibilityState() {
+        return visibilityState;
+      },
+      addEventListener: vi.fn((type: string, cb: EventListener) => {
+        if (!docListeners.has(type)) docListeners.set(type, new Set());
+        docListeners.get(type)!.add(cb);
+      }),
+      removeEventListener: vi.fn((type: string, cb: EventListener) => {
+        docListeners.get(type)?.delete(cb);
+      }),
+    });
+    vi.stubGlobal("window", {
+      addEventListener: vi.fn((type: string, cb: EventListener) => {
+        if (!winListeners.has(type)) winListeners.set(type, new Set());
+        winListeners.get(type)!.add(cb);
+      }),
+      removeEventListener: vi.fn((type: string, cb: EventListener) => {
+        winListeners.get(type)?.delete(cb);
+      }),
+    });
+
+    let currentTime = 100_000;
+    let wsConnected = true;
+    const refreshAll = vi.fn(async () => {});
+    const incrementSyncGeneration = vi.fn();
+
+    // Slow snapshot never blocks cold-start refreshAll (M1).
+    let resolveSlowIdb!: (v: null) => void;
+    const loadCachedSnapshot = vi.fn(
+      () =>
+        new Promise<null>((resolve) => {
+          resolveSlowIdb = resolve;
+        })
+    );
+
+    const stop = startFleetSyncSession({
+      client: {
+        loadCachedSnapshot,
+        connectWS: vi.fn(() => () => {}),
+        isWSConnected: () => wsConnected,
+      },
+      getSessions: () => ({}),
+      applyCachedSnapshot: vi.fn(),
+      refreshAll,
+      scheduleRefresh: vi.fn(),
+      incrementSyncGeneration,
+      applySessionUpdatedEvent: vi.fn(() => false),
+      applyMachineStatusEvent: vi.fn(() => false),
+      applySessionQueueUpdatedEvent: vi.fn(),
+      handleSessionRebound: vi.fn(),
+      onStopCleanup: vi.fn(),
+      now: () => currentTime,
+    });
+
+    // M1: refreshAll starts on the very first microtask without awaiting loadCachedSnapshot!
+    await Promise.resolve();
+    expect(refreshAll).toHaveBeenCalledTimes(1);
+    resolveSlowIdb(null);
+    await Promise.resolve();
+
+    const fireVis = (next: DocumentVisibilityState) => {
+      visibilityState = next;
+      for (const cb of docListeners.get("visibilitychange") ?? []) {
+        cb(new Event("visibilitychange"));
+      }
+    };
+
+    // Short backgrounding (5s < 15s) while WS is OPEN -> 0 resync!
+    fireVis("hidden");
+    currentTime += 5_000;
+    fireVis("visible");
+    expect(incrementSyncGeneration).not.toHaveBeenCalled();
+    expect(refreshAll).toHaveBeenCalledTimes(1);
+
+    // Long backgrounding (20s >= 15s) while WS is OPEN -> triggers full resync!
+    expect(VISIBILITY_RESYNC_MIN_AWAY_MS).toBe(15_000);
+    fireVis("hidden");
+    currentTime += 20_000;
+    fireVis("visible");
+    expect(incrementSyncGeneration).toHaveBeenCalledTimes(1);
+    expect(refreshAll).toHaveBeenCalledTimes(2);
+
+    // Short backgrounding (2s < 15s) when WS is disconnected -> triggers full resync!
+    wsConnected = false;
+    fireVis("hidden");
+    currentTime += 2_000;
+    fireVis("visible");
+    expect(incrementSyncGeneration).toHaveBeenCalledTimes(2);
+    expect(refreshAll).toHaveBeenCalledTimes(3);
+
+    stop();
+  });
+
+  it("M1: runs listMachines() and streamSessions() concurrently and deterministically prunes revoked machines even when stream arrives first", async () => {
+    let machines: MachineInfo[] = [
+      makeMachine({ machine_id: "m-1", mode: "control", tmux_available: true }),
+      makeMachine({ machine_id: "m-revoked", mode: "control" }),
+    ];
+    let sessionsByMachine: Record<string, SessionSummary[]> = {
+      "m-revoked": [makeSession({ machine_id: "m-revoked", session_id: "s-old" })],
+    };
+    const prunedCallback = vi.fn();
+    const capsCallback = vi.fn();
+    let resolveMachines!: (ms: MachineInfo[]) => void;
+    let streamStartedBeforeMachinesResolved = false;
+    let machinesResolved = false;
+
+    const abortCtrl = new AbortController();
+    const refreshPromise = executeParallelFleetRefresh({
+      listMachines: () =>
+        new Promise<MachineInfo[]>((resolve) => {
+          resolveMachines = (ms) => {
+            machinesResolved = true;
+            resolve(ms);
+          };
+        }),
+      streamSessions: async (onChunk) => {
+        streamStartedBeforeMachinesResolved = !machinesResolved;
+        // Stream beats listMachines(): emits BOTH a revoked machine chunk AND an updated valid machine chunk!
+        onChunk("m-revoked", "control", [makeSession({ machine_id: "m-revoked", session_id: "s-zombie" })]);
+        onChunk(
+          "m-1",
+          "readonly",
+          [makeSession({ machine_id: "m-1", session_id: "s-fresh" })],
+          { tmux_available: false, tasks_needs_you: 2 }
+        );
+      },
+      signal: abortCtrl.signal,
+      isStale: () => false,
+      getPrevMachines: () => machines,
+      setMachines: (next) => {
+        machines = next;
+      },
+      getPrevSessions: () => sessionsByMachine,
+      setSessions: (next) => {
+        sessionsByMachine = next;
+      },
+      applySessionList: (_mid, list) => list,
+      onMachinesPruned: prunedCallback,
+      onStreamMachineCaps: capsCallback,
+      initialDirty: false,
+    });
+
+    // Wait one tick so streamSessions has already emitted its chunks before listMachines resolves.
+    await Promise.resolve();
+    expect(streamStartedBeforeMachinesResolved).toBe(true);
+    // Revoked zombie chunk must NOT be applied before listMachines resolves!
+    expect(sessionsByMachine["m-revoked"]?.[0]?.session_id).toBe("s-old");
+
+    // Now listMachines resolves without m-revoked.
+    resolveMachines([makeMachine({ machine_id: "m-1", online: true })]);
+    const res = await refreshPromise;
+
+    expect(res.aborted).toBe(false);
+    expect(res.snapshotDirty).toBe(true);
+    expect(prunedCallback).toHaveBeenCalledWith(new Set(["m-1"]));
+    expect(machines).toHaveLength(1);
+    // Replayed buffered stream chunk updated mode & tmux_available deterministically on m-1
+    expect(machines[0]?.mode).toBe("readonly");
+    expect(machines[0]?.tmux_available).toBe(false);
+    // Revoked machine sessions are pruned and zombie chunk was dropped
+    expect(sessionsByMachine["m-revoked"]).toBeUndefined();
+    expect(sessionsByMachine["m-1"]?.map((s) => s.session_id)).toEqual(["s-fresh"]);
+    expect(capsCallback).toHaveBeenCalledTimes(1);
+    expect(capsCallback).toHaveBeenCalledWith("m-1", { tmux_available: false, tasks_needs_you: 2 });
   });
 });

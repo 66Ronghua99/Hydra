@@ -463,8 +463,151 @@ export function reduceSessionRebound(
   };
 }
 
+export interface ParallelFleetRefreshResult {
+  machines: MachineInfo[];
+  sessionsByMachine: Record<string, SessionSummary[]>;
+  validIds: Set<string>;
+  snapshotDirty: boolean;
+}
+
+/**
+ * M1: Runs `listMachines()` and `streamSessions()` concurrently while guaranteeing
+ * deterministic pruning and capability merging regardless of which settles first:
+ * any stream chunk arriving before `listMachines()` resolves is buffered and replayed
+ * strictly after machine pruning and `mergeMachineCapabilities()` complete.
+ */
+export async function executeParallelFleetRefresh(opts: {
+  listMachines: (signal?: AbortSignal) => Promise<MachineInfo[]>;
+  streamSessions: (
+    onChunk: (
+      machineId: string,
+      mode: string,
+      list: SessionSummary[],
+      caps?: StreamMachineCapabilities
+    ) => void,
+    signal?: AbortSignal
+  ) => Promise<void>;
+  signal: AbortSignal;
+  isStale: () => boolean;
+  getPrevMachines: () => MachineInfo[];
+  setMachines: (next: MachineInfo[]) => void;
+  getPrevSessions: () => Record<string, SessionSummary[]>;
+  setSessions: (next: Record<string, SessionSummary[]>) => void;
+  applySessionList: (machineId: string, list: SessionSummary[]) => SessionSummary[];
+  onMachinesPruned?: (validIds: ReadonlySet<string>) => void;
+  onStreamMachineCaps?: (machineId: string, caps: StreamMachineCapabilities | undefined) => void;
+  initialDirty: boolean;
+}): Promise<{ aborted: boolean; snapshotDirty: boolean }> {
+  let snapshotDirty = opts.initialDirty;
+  let validIds: Set<string> | null = null;
+  const bufferedChunks: Array<{
+    machineId: string;
+    mode: string;
+    list: SessionSummary[];
+    caps?: StreamMachineCapabilities;
+  }> = [];
+
+  const applyStreamChunk = (
+    machineId: string,
+    mode: string,
+    list: SessionSummary[],
+    caps?: StreamMachineCapabilities
+  ) => {
+    if (opts.signal.aborted || opts.isStale()) return;
+    if (validIds !== null && !validIds.has(machineId)) return;
+    const normalizedMode: "control" | "readonly" =
+      mode === "readonly" ? "readonly" : "control";
+    const mergedList = opts.applySessionList(machineId, list);
+    const curMachines = opts.getPrevMachines();
+    const currentMachine = curMachines.find((m) => m.machine_id === machineId);
+    const machineCapsChanged =
+      Boolean(currentMachine) &&
+      (currentMachine!.mode !== normalizedMode ||
+        currentMachine!.tmux_available !== caps?.tmux_available);
+    if (machineCapsChanged) {
+      snapshotDirty = true;
+      opts.setMachines(
+        curMachines.map((m) =>
+          m.machine_id === machineId
+            ? {
+                ...m,
+                mode: normalizedMode,
+                tmux_available: caps?.tmux_available,
+              }
+            : m
+        )
+      );
+    }
+    const curSessions = opts.getPrevSessions();
+    if (!areSessionListsEqual(curSessions[machineId], mergedList)) {
+      snapshotDirty = true;
+      opts.setSessions({ ...curSessions, [machineId]: mergedList });
+    }
+    opts.onStreamMachineCaps?.(machineId, caps);
+  };
+
+  const machinesPromise = opts.listMachines(opts.signal);
+  const streamPromise = opts.streamSessions((machineId, mode, list, caps) => {
+    if (opts.signal.aborted || opts.isStale()) return;
+    if (validIds === null) {
+      bufferedChunks.push({ machineId, mode, list, caps });
+    } else {
+      applyStreamChunk(machineId, mode, list, caps);
+    }
+  }, opts.signal);
+
+  let ms: MachineInfo[];
+  try {
+    ms = await machinesPromise;
+  } catch (err) {
+    await streamPromise.catch(() => {});
+    throw err;
+  }
+  if (opts.signal.aborted || opts.isStale()) {
+    await streamPromise.catch(() => {});
+    return { aborted: true, snapshotDirty };
+  }
+
+  const prevMachines = opts.getPrevMachines();
+  const latestMachines = mergeMachineCapabilities(ms, prevMachines);
+  validIds = new Set(ms.map((m) => m.machine_id));
+  opts.onMachinesPruned?.(validIds);
+
+  if (!areMachineListsEqual(prevMachines, latestMachines)) {
+    snapshotDirty = true;
+    opts.setMachines(latestMachines);
+  }
+
+  const prevSessions = opts.getPrevSessions();
+  let prunedAnySessions = false;
+  const prunedSessions: Record<string, SessionSummary[]> = {};
+  for (const [id, list] of Object.entries(prevSessions)) {
+    if (validIds.has(id)) {
+      prunedSessions[id] = list;
+    } else {
+      prunedAnySessions = true;
+    }
+  }
+  if (prunedAnySessions) {
+    snapshotDirty = true;
+    opts.setSessions(prunedSessions);
+  }
+
+  for (const chunk of bufferedChunks) {
+    applyStreamChunk(chunk.machineId, chunk.mode, chunk.list, chunk.caps);
+  }
+  bufferedChunks.length = 0;
+
+  await streamPromise;
+  return { aborted: opts.signal.aborted || opts.isStale(), snapshotDirty };
+}
+
+export const VISIBILITY_RESYNC_MIN_AWAY_MS = 15_000;
+
 export interface FleetSyncSessionDeps {
-  client: Pick<HydraClient, "loadCachedSnapshot" | "connectWS">;
+  client: Pick<HydraClient, "loadCachedSnapshot" | "connectWS"> & {
+    isWSConnected?: () => boolean;
+  };
   getSessions: () => Record<string, SessionSummary[]>;
   applyCachedSnapshot: (cached: {
     machines: MachineInfo[];
@@ -480,6 +623,8 @@ export interface FleetSyncSessionDeps {
   onTaskNeedsYouEvent?: (machineId: string, frame: WireFrame) => void;
   onStopCleanup: () => void;
   reconcileIntervalMs?: number;
+  visibilityResyncMinAwayMs?: number;
+  now?: () => number;
 }
 
 /**
@@ -488,7 +633,13 @@ export interface FleetSyncSessionDeps {
  */
 export function startFleetSyncSession(deps: FleetSyncSessionDeps): () => void {
   let cancelled = false;
+  let hiddenAt: number | null = null;
+  const nowFn = deps.now ?? Date.now;
+  const minAwayMs = deps.visibilityResyncMinAwayMs ?? VISIBILITY_RESYNC_MIN_AWAY_MS;
 
+  // M1: Run IndexedDB snapshot hydration and live network refresh in parallel on cold start
+  // so the first network RTT never waits on IndexedDB open/read latency, while deferring to
+  // a microtask so synchronous teardown (e.g. StrictMode double-mount / logout) cancels cleanly.
   void (async () => {
     try {
       const cached = await deps.client.loadCachedSnapshot();
@@ -498,10 +649,12 @@ export function startFleetSyncSession(deps: FleetSyncSessionDeps): () => void {
     } catch {
       // ignore cache read errors
     }
+  })();
+  queueMicrotask(() => {
     if (!cancelled) {
       void deps.refreshAll();
     }
-  })();
+  });
 
   const triggerFullResync = () => {
     if (cancelled) return;
@@ -587,7 +740,20 @@ export function startFleetSyncSession(deps: FleetSyncSessionDeps): () => void {
   );
 
   const onVisibilityChange = () => {
-    if (typeof document !== "undefined" && document.visibilityState === "visible") {
+    if (typeof document === "undefined") return;
+    if (document.visibilityState === "hidden") {
+      hiddenAt = nowFn();
+      return;
+    }
+    if (document.visibilityState === "visible") {
+      const awayMs = hiddenAt !== null ? Math.max(0, nowFn() - hiddenAt) : Infinity;
+      hiddenAt = null;
+      const wsConnected =
+        typeof deps.client.isWSConnected === "function" ? deps.client.isWSConnected() : false;
+      if (wsConnected && awayMs < minAwayMs) {
+        // Short backgrounding while WS stayed OPEN: real-time events already kept state current.
+        return;
+      }
       triggerFullResync();
     }
   };
@@ -745,86 +911,36 @@ export function useFleetSync(options: UseFleetSyncOptions): UseFleetSyncResult {
     streamAbortRef.current = abortCtrl;
 
     try {
-      let snapshotDirty = !hasSavedSnapshotRef.current;
-      const ms = await client.listMachines(abortCtrl.signal);
-      if (abortCtrl.signal.aborted || epoch !== refreshEpochRef.current) return;
-
-      const latestMachines = mergeMachineCapabilities(ms, machinesRef.current);
-      const validIds = new Set(ms.map((m) => m.machine_id));
-      callbacksRef.current.onMachinesPruned?.(validIds);
-
-      if (!areMachineListsEqual(machinesRef.current, latestMachines)) {
-        snapshotDirty = true;
-        machinesRef.current = latestMachines;
-        setMachines(latestMachines);
-      }
-
-      let prunedAnySessions = false;
-      const prunedSessionsRef: Record<string, SessionSummary[]> = {};
-      for (const [id, list] of Object.entries(sessionsRef.current)) {
-        if (validIds.has(id)) {
-          prunedSessionsRef[id] = list;
-        } else {
-          prunedAnySessions = true;
-        }
-      }
-      if (prunedAnySessions) {
-        snapshotDirty = true;
-        sessionsRef.current = prunedSessionsRef;
-        setSessionsByMachine((prev) => {
-          let changed = false;
-          const pruned: Record<string, SessionSummary[]> = {};
-          for (const [id, list] of Object.entries(prev)) {
-            if (validIds.has(id)) {
-              pruned[id] = list;
-            } else {
-              changed = true;
-            }
-          }
-          return changed ? pruned : prev;
-        });
-      }
-
-      await client.streamSessions((machineId, mode, list, caps) => {
-        if (abortCtrl.signal.aborted || epoch !== refreshEpochRef.current) return;
-        const normalizedMode: "control" | "readonly" =
-          mode === "readonly" ? "readonly" : "control";
-        const mergedList = applyPendingPinOverridesToList(
-          list,
-          pinControllerRef.current?.getOverridesForRefresh(myRefreshSeq)
-        );
-        const currentMachine = machinesRef.current.find((m) => m.machine_id === machineId);
-        const machineCapsChanged =
-          Boolean(currentMachine) &&
-          (currentMachine!.mode !== normalizedMode ||
-            currentMachine!.tmux_available !== caps?.tmux_available);
-        if (machineCapsChanged) {
-          snapshotDirty = true;
-          const nextMachines = machinesRef.current.map((m) =>
-            m.machine_id === machineId
-              ? {
-                  ...m,
-                  mode: normalizedMode,
-                  tmux_available: caps?.tmux_available,
-                }
-              : m
-          );
+      const { aborted, snapshotDirty } = await executeParallelFleetRefresh({
+        listMachines: (sig) => client.listMachines(sig),
+        streamSessions: (onChunk, sig) => client.streamSessions(onChunk, sig),
+        signal: abortCtrl.signal,
+        isStale: () => epoch !== refreshEpochRef.current,
+        getPrevMachines: () => machinesRef.current,
+        setMachines: (nextMachines) => {
           machinesRef.current = nextMachines;
           setMachines(nextMachines);
-        }
-        if (!areSessionListsEqual(sessionsRef.current[machineId], mergedList)) {
-          snapshotDirty = true;
-          sessionsRef.current = { ...sessionsRef.current, [machineId]: mergedList };
-          setSessionsByMachine((prev) =>
-            areSessionListsEqual(prev[machineId], mergedList)
-              ? prev
-              : { ...prev, [machineId]: mergedList }
-          );
-        }
-        callbacksRef.current.onStreamMachineCaps?.(machineId, caps);
-      }, abortCtrl.signal);
+        },
+        getPrevSessions: () => sessionsRef.current,
+        setSessions: (nextSessions) => {
+          sessionsRef.current = nextSessions;
+          setSessionsByMachine(nextSessions);
+        },
+        applySessionList: (_machineId, list) =>
+          applyPendingPinOverridesToList(
+            list,
+            pinControllerRef.current?.getOverridesForRefresh(myRefreshSeq)
+          ),
+        onMachinesPruned: (validIds) => {
+          callbacksRef.current.onMachinesPruned?.(validIds);
+        },
+        onStreamMachineCaps: (machineId, caps) => {
+          callbacksRef.current.onStreamMachineCaps?.(machineId, caps);
+        },
+        initialDirty: !hasSavedSnapshotRef.current,
+      });
 
-      if (!abortCtrl.signal.aborted && epoch === refreshEpochRef.current && snapshotDirty) {
+      if (!aborted && snapshotDirty) {
         hasSavedSnapshotRef.current = true;
         await client
           .saveCachedSnapshot({
@@ -837,7 +953,9 @@ export function useFleetSync(options: UseFleetSyncOptions): UseFleetSyncResult {
           });
       }
     } catch (e) {
-      if (!abortCtrl.signal.aborted && epoch === refreshEpochRef.current) {
+      const wasAbortedBeforeCatch = abortCtrl.signal.aborted;
+      abortCtrl.abort();
+      if (!wasAbortedBeforeCatch && epoch === refreshEpochRef.current) {
         callbacksRef.current.onRefreshError?.(
           e instanceof Error ? e.message : "Failed to refresh machines"
         );

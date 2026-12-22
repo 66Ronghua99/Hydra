@@ -12,8 +12,13 @@ import {
   buildFileTargetKey,
   deriveFileViewerState,
   formatFileSize,
+  type MediaPreviewKind,
   type ScopedFileContent,
 } from "../utils/mediaPreview.js";
+import {
+  isEvictingFileErrorCode,
+  runtimeMemoryCache,
+} from "../cache/memoryCache.js";
 import { useTranslation } from "../i18n/index.js";
 
 interface Props {
@@ -38,8 +43,12 @@ export function FileViewerContent({
   onAttachToChat,
 }: Props) {
   const { t } = useTranslation();
-  const [loadedFile, setLoadedFile] = useState<ScopedFileContent | null>(null);
-  const [loading, setLoading] = useState(true);
+  const initialKey = buildFileTargetKey(machineId, projectPath, filePath);
+  const [loadedFile, setLoadedFile] = useState<ScopedFileContent | null>(() => {
+    const cached = runtimeMemoryCache.getFile(initialKey);
+    return cached ? { key: initialKey, data: cached.data } : null;
+  });
+  const [loading, setLoading] = useState<boolean>(() => !runtimeMemoryCache.getFile(initialKey));
   const [loadedErr, setLoadedErr] = useState<{ key: string; message: string } | null>(null);
   const [previewMode, setPreviewMode] = useState(highlightStart === undefined);
   const [copied, setCopied] = useState(false);
@@ -74,43 +83,90 @@ export function FileViewerContent({
   });
   const activeErr = loadedErr?.key === targetKey ? loadedErr.message : "";
 
-  const loadFile = useCallback(async () => {
-    const reqId = ++reqSeqRef.current;
-    const reqKey = buildFileTargetKey(machineId, projectPath, filePath);
-    setLoading(true);
-    setLoadedErr(null);
-    try {
-      const resp = await client.rpc<FileContentResponse>(machineId, "file_read", {
-        project_path: projectPath,
-        path: filePath,
-      });
-      if (reqId !== reqSeqRef.current) return;
-      if (resp.error) {
-        setLoadedFile(null);
-        setLoadedErr({ key: reqKey, message: `${resp.error.code}: ${resp.error.message}` });
-      } else if (resp.payload) {
-        setLoadedFile({ key: reqKey, data: resp.payload });
-      }
-    } catch (e) {
-      if (reqId !== reqSeqRef.current) return;
-      setLoadedFile(null);
-      setLoadedErr({
-        key: reqKey,
-        message: e instanceof Error ? e.message : t("files.readFileFailed"),
-      });
-    } finally {
-      if (reqId === reqSeqRef.current) {
-        setLoading(false);
-      }
+  const mediaPreviewKind: MediaPreviewKind | null = showMediaPreview
+    ? previewKind === "svg"
+      ? "svg"
+      : previewKind === "pdf"
+        ? "pdf"
+        : "image"
+    : null;
+
+  const cachedMedia = useMemo(() => {
+    if (!activeFile || !mediaPreviewKind) {
+      return { url: null as string | null, error: "" };
     }
-  }, [client, machineId, projectPath, filePath, t]);
+    try {
+      const url = runtimeMemoryCache.ensureMediaBlobUrl(
+        targetKey,
+        machineId,
+        activeFile,
+        mediaPreviewKind
+      );
+      return { url, error: "" };
+    } catch (err) {
+      return {
+        url: null,
+        error: err instanceof Error ? err.message : t("media.decodeFailed"),
+      };
+    }
+  }, [activeFile, machineId, mediaPreviewKind, t, targetKey]);
+
+  const loadFile = useCallback(
+    async (force = false) => {
+      const reqId = ++reqSeqRef.current;
+      const reqKey = buildFileTargetKey(machineId, projectPath, filePath);
+      if (!force) {
+        const cached = runtimeMemoryCache.getFile(reqKey);
+        if (cached) {
+          setLoadedErr(null);
+          setLoadedFile({ key: reqKey, data: cached.data });
+          setLoading(false);
+          return;
+        }
+      }
+      setLoading(true);
+      setLoadedErr(null);
+      try {
+        const resp = await client.rpc<FileContentResponse>(machineId, "file_read", {
+          project_path: projectPath,
+          path: filePath,
+        });
+        if (reqId !== reqSeqRef.current) return;
+        if (resp.error) {
+          if (isEvictingFileErrorCode(resp.error.code)) {
+            runtimeMemoryCache.evictFile(reqKey);
+          }
+          setLoadedFile(null);
+          setLoadedErr({ key: reqKey, message: `${resp.error.code}: ${resp.error.message}` });
+        } else if (resp.payload) {
+          runtimeMemoryCache.setFile(reqKey, {
+            machineId,
+            data: resp.payload,
+          });
+          setLoadedFile({ key: reqKey, data: resp.payload });
+        }
+      } catch (e) {
+        if (reqId !== reqSeqRef.current) return;
+        setLoadedFile(null);
+        setLoadedErr({
+          key: reqKey,
+          message: e instanceof Error ? e.message : t("files.readFileFailed"),
+        });
+      } finally {
+        if (reqId === reqSeqRef.current) {
+          setLoading(false);
+        }
+      }
+    },
+    [client, machineId, projectPath, filePath, t]
+  );
 
   useEffect(() => {
     setPreviewMode(highlightStart === undefined);
   }, [filePath, highlightStart]);
 
   useEffect(() => {
-    void loadFile();
+    void loadFile(false);
   }, [loadFile]);
 
   const lines = useMemo(
@@ -236,7 +292,7 @@ export function FileViewerContent({
           <button
             type="button"
             disabled={loading}
-            onClick={() => void loadFile()}
+            onClick={() => void loadFile(true)}
             title={t("files.reloadFile")}
             aria-label={t("files.reloadFile")}
             className="h-6 w-6 inline-flex items-center justify-center rounded-md border border-line bg-surface hover:bg-hover text-fg-muted hover:text-fg disabled:opacity-40 transition"
@@ -291,13 +347,16 @@ export function FileViewerContent({
                   })}
                 </div>
               </div>
-            ) : showMediaPreview ? (
+            ) : showMediaPreview && mediaPreviewKind ? (
               <div className="flex-1 min-h-0 flex flex-col">
                 <MediaFilePreview
-                  key={`${targetKey}:${previewKind}`}
+                  key={`${targetKey}:${mediaPreviewKind}`}
                   file={activeFile}
                   filePath={filePath}
-                  kind={previewKind === "svg" ? "svg" : previewKind === "pdf" ? "pdf" : "image"}
+                  kind={mediaPreviewKind}
+                  cachedBlobUrl={cachedMedia.url}
+                  cachedDecodeErr={cachedMedia.error}
+                  machineId={machineId}
                 />
               </div>
             ) : previewKind === "markdown" && previewMode ? (

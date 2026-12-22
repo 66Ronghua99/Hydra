@@ -36,9 +36,24 @@ import { SessionChatView } from "../views/SessionChatView.js";
 import { TabVisibilityContext } from "../workbench/tabVisibilityContext.js";
 import {
   MAX_KEEP_ALIVE_TABS_PER_PANE,
+  closeWorkbenchTabsForRemovedMachines,
+  createInitialWorkbenchState,
+  diffTab,
+  fileTab,
   isKeepAliveEligibleTab,
+  openWorkbenchTab,
   reconcileKeepAliveTabIds,
 } from "../workbench/workbenchState.js";
+import {
+  MAX_MOBILE_KEEP_ALIVE_SESSIONS,
+  executeSessionTeardown,
+  pruneMobileKeepAliveSessions,
+  reconcileMobileKeepAliveSessions,
+} from "../App.js";
+import {
+  clearAllRuntimeMemoryCaches,
+  runtimeMemoryCache,
+} from "../cache/memoryCache.js";
 
 const hookHarness = vi.hoisted(() => ({
   slots: [] as unknown[],
@@ -266,14 +281,16 @@ describe("PR-F1 React.memo isolation boundaries", () => {
 });
 
 describe("reconcileKeepAliveTabIds (bounded per-pane LRU keep-alive)", () => {
-  it("caps heavy timeline tabs (coworkers/session) at MAX_KEEP_ALIVE_TABS_PER_PANE, promotes active, and evicts closed tabs", () => {
-    expect(MAX_KEEP_ALIVE_TABS_PER_PANE).toBe(4);
+  it("caps heavy stateful tabs (coworkers/session/file/diff) at MAX_KEEP_ALIVE_TABS_PER_PANE (6), promotes active, and evicts closed tabs", () => {
+    expect(MAX_KEEP_ALIVE_TABS_PER_PANE).toBe(6);
     const tabs = [
       { id: "coworkers", kind: "coworkers" as const },
       { id: "s1", kind: "session" as const },
       { id: "s2", kind: "session" as const },
+      { id: "f1", kind: "file" as const },
+      { id: "f2", kind: "file" as const },
+      { id: "d1", kind: "diff" as const },
       { id: "s3", kind: "session" as const },
-      { id: "s4", kind: "session" as const },
     ];
 
     let keep = reconcileKeepAliveTabIds([], tabs, "coworkers");
@@ -281,37 +298,39 @@ describe("reconcileKeepAliveTabIds (bounded per-pane LRU keep-alive)", () => {
 
     keep = reconcileKeepAliveTabIds(keep, tabs, "s1");
     keep = reconcileKeepAliveTabIds(keep, tabs, "s2");
-    keep = reconcileKeepAliveTabIds(keep, tabs, "s3");
-    expect(keep).toEqual(["coworkers", "s1", "s2", "s3"]);
+    keep = reconcileKeepAliveTabIds(keep, tabs, "f1");
+    keep = reconcileKeepAliveTabIds(keep, tabs, "f2");
+    keep = reconcileKeepAliveTabIds(keep, tabs, "d1");
+    expect(keep).toEqual(["coworkers", "s1", "s2", "f1", "f2", "d1"]);
 
     // Activating coworkers promotes it to MRU so s1 becomes LRU.
     keep = reconcileKeepAliveTabIds(keep, tabs, "coworkers");
-    expect(keep).toEqual(["s1", "s2", "s3", "coworkers"]);
+    expect(keep).toEqual(["s1", "s2", "f1", "f2", "d1", "coworkers"]);
 
-    // Adding s4 evicts LRU (s1).
-    keep = reconcileKeepAliveTabIds(keep, tabs, "s4");
-    expect(keep).toEqual(["s2", "s3", "coworkers", "s4"]);
+    // Adding s3 evicts LRU (s1).
+    keep = reconcileKeepAliveTabIds(keep, tabs, "s3");
+    expect(keep).toEqual(["s2", "f1", "f2", "d1", "coworkers", "s3"]);
 
     // No-op update returns the exact same array reference.
-    const sameRef = reconcileKeepAliveTabIds(keep, tabs, "s4");
+    const sameRef = reconcileKeepAliveTabIds(keep, tabs, "s3");
     expect(sameRef).toBe(keep);
 
-    // Closing s3 immediately removes it from the keep-alive set.
+    // Closing f1 immediately removes it from the keep-alive set.
     const afterClose = reconcileKeepAliveTabIds(
       keep,
-      tabs.filter((t) => t.id !== "s3"),
-      "s4"
+      tabs.filter((t) => t.id !== "f1"),
+      "s3"
     );
-    expect(afterClose).toEqual(["s2", "coworkers", "s4"]);
+    expect(afterClose).toEqual(["s2", "f2", "d1", "coworkers", "s3"]);
   });
 
-  it("unmounts lightweight tabs (inbox/project/file/diff/tasks) immediately on deactivation while keeping coworkers/session alive", () => {
+  it("unmounts lightweight tabs (inbox/project/tasks) immediately on deactivation while keeping coworkers/session/file/diff alive", () => {
     expect(isKeepAliveEligibleTab({ kind: "coworkers" })).toBe(true);
     expect(isKeepAliveEligibleTab({ kind: "session" })).toBe(true);
+    expect(isKeepAliveEligibleTab({ kind: "file" })).toBe(true);
+    expect(isKeepAliveEligibleTab({ kind: "diff" })).toBe(true);
     expect(isKeepAliveEligibleTab({ kind: "inbox" })).toBe(false);
     expect(isKeepAliveEligibleTab({ kind: "project" })).toBe(false);
-    expect(isKeepAliveEligibleTab({ kind: "file" })).toBe(false);
-    expect(isKeepAliveEligibleTab({ kind: "diff" })).toBe(false);
     expect(isKeepAliveEligibleTab({ kind: "tasks" })).toBe(false);
 
     const mixedTabs = [
@@ -333,7 +352,7 @@ describe("reconcileKeepAliveTabIds (bounded per-pane LRU keep-alive)", () => {
     expect(keep).toEqual(["s1"]);
 
     // Switching through project -> file -> diff -> tasks -> coworkers:
-    // s1 stays alive, every lightweight tab unmounts as soon as it becomes inactive.
+    // s1, file:f1, diff:d1 stay alive; inbox/project/tasks unmount on deactivation.
     keep = reconcileKeepAliveTabIds(keep, mixedTabs, "project:p1");
     expect(keep).toEqual(["s1", "project:p1"]);
 
@@ -341,17 +360,83 @@ describe("reconcileKeepAliveTabIds (bounded per-pane LRU keep-alive)", () => {
     expect(keep).toEqual(["s1", "file:f1"]);
 
     keep = reconcileKeepAliveTabIds(keep, mixedTabs, "diff:d1");
-    expect(keep).toEqual(["s1", "diff:d1"]);
+    expect(keep).toEqual(["s1", "file:f1", "diff:d1"]);
 
     keep = reconcileKeepAliveTabIds(keep, mixedTabs, "tasks");
-    expect(keep).toEqual(["s1", "tasks"]);
+    expect(keep).toEqual(["s1", "file:f1", "diff:d1", "tasks"]);
 
     keep = reconcileKeepAliveTabIds(keep, mixedTabs, "coworkers");
-    expect(keep).toEqual(["s1", "coworkers"]);
+    expect(keep).toEqual(["s1", "file:f1", "diff:d1", "coworkers"]);
 
-    // Switching back to inbox keeps both s1 & coworkers alive while mounting inbox as active.
+    // Switching back to inbox keeps s1/file/diff/coworkers alive while mounting inbox as active.
     keep = reconcileKeepAliveTabIds(keep, mixedTabs, "inbox");
-    expect(keep).toEqual(["s1", "coworkers", "inbox"]);
+    expect(keep).toEqual(["s1", "file:f1", "diff:d1", "coworkers", "inbox"]);
+  });
+
+  it("closes all keep-alive tabs for revoked machines and enforces Mobile LRU session keep-alive + logout cache purge", async () => {
+    let wb = createInitialWorkbenchState();
+    wb = openWorkbenchTab(
+      wb,
+      fileTab({ machineId: "m1", projectPath: "/repo", projectName: "Repo", filePath: "a.pdf" })
+    );
+    wb = openWorkbenchTab(
+      wb,
+      diffTab({ machineId: "m2", projectPath: "/repo2", projectName: "Repo2" })
+    );
+    const prunedWb = closeWorkbenchTabsForRemovedMachines(wb, new Set(["m1"]));
+    expect(prunedWb.panes[0]?.tabs.some((t) => "machineId" in t && t.machineId === "m1")).toBe(false);
+    expect(prunedWb.panes[0]?.tabs.some((t) => "machineId" in t && t.machineId === "m2")).toBe(true);
+
+    // Mobile keep-alive sessions LRU cap = 2 and machine pruning
+    expect(MAX_MOBILE_KEEP_ALIVE_SESSIONS).toBe(2);
+    let mobileKeys = reconcileMobileKeepAliveSessions([], "m1:agy:s1");
+    mobileKeys = reconcileMobileKeepAliveSessions(mobileKeys, "m1:agy:s2");
+    expect(mobileKeys).toEqual(["m1:agy:s1", "m1:agy:s2"]);
+    // Returning to list (null) retains both recent sessions for 0ms reopen
+    expect(reconcileMobileKeepAliveSessions(mobileKeys, null)).toBe(mobileKeys);
+    // Opening a 3rd evicts LRU (s1)
+    mobileKeys = reconcileMobileKeepAliveSessions(mobileKeys, "m2:codex:s3");
+    expect(mobileKeys).toEqual(["m1:agy:s2", "m2:codex:s3"]);
+    expect(pruneMobileKeepAliveSessions(mobileKeys, new Set(["m2"]))).toEqual(["m2:codex:s3"]);
+
+    // executeSessionTeardown clears all runtime RAM caches & force-revokes pinned blob URLs
+    const revoked: string[] = [];
+    const origRevoke = URL.revokeObjectURL;
+    URL.revokeObjectURL = vi.fn((u: string) => {
+      revoked.push(u);
+    });
+    try {
+      runtimeMemoryCache.setFile("m1\0/repo\0spec.pdf", {
+        machineId: "m1",
+        data: { path: "spec.pdf", content: "", encoding: "base64", mime_type: "application/pdf", size: 10, truncated: false },
+        blobUrl: "blob:teardown-pinned",
+      });
+      runtimeMemoryCache.pinBlobUrl("blob:teardown-pinned", "m1");
+      runtimeMemoryCache.setSessionMessages("m1:agy:s1", [
+        { seq: 1, role: "user", markdown: "hi", timestamp: 1, origin: "remote" },
+      ]);
+      runtimeMemoryCache.setLastSelectedWorkroom("m1", "wr-1");
+
+      await executeSessionTeardown(
+        {
+          resetFleetSync: vi.fn(),
+          resetTaskNotifications: vi.fn(),
+          clearLocalSessionState: vi.fn(),
+          logout: vi.fn(async () => {}),
+          clearCachedSnapshot: vi.fn(async () => {}),
+          lockVault: vi.fn(async () => {}),
+        },
+        { callServerLogout: false, clearPersistedVault: false }
+      );
+
+      expect(runtimeMemoryCache.fileCacheSize).toBe(0);
+      expect(runtimeMemoryCache.sessionCacheSize).toBe(0);
+      expect(runtimeMemoryCache.lastSelectedWorkroomSize).toBe(0);
+      expect(revoked).toContain("blob:teardown-pinned");
+    } finally {
+      URL.revokeObjectURL = origRevoke;
+      clearAllRuntimeMemoryCaches();
+    }
   });
 });
 

@@ -33,6 +33,7 @@ import { useDesktopWorkbenchInteractions } from "../workbench/useDesktopWorkbenc
 import { TabVisibilityContext } from "../workbench/tabVisibilityContext.js";
 import {
   closeWorkbenchTab,
+  closeWorkbenchTabsForRemovedMachines,
   computeWorkbenchFocusContextKey,
   coworkersTab,
   createInitialWorkbenchState,
@@ -98,6 +99,8 @@ interface Props {
     count: number,
     rooms?: ReadonlyArray<WorkroomSummary>
   ) => void;
+  workroomsByMachine?: Record<string, WorkroomSummary[]>;
+  fetchWorkroomsShared?: (machineId: string) => Promise<WorkroomSummary[] | null>;
 }
 
 export function DesktopWorkbench({
@@ -138,6 +141,8 @@ export function DesktopWorkbench({
   coworkersNeedsBossCount = 0,
   coworkersNeedsBossByMachine,
   onCoworkersNeedsBossCountChange,
+  workroomsByMachine,
+  fetchWorkroomsShared,
 }: Props) {
   const { t } = useTranslation();
   const [wb, setWb] = useState<WorkbenchState>(() => {
@@ -172,8 +177,8 @@ export function DesktopWorkbench({
   const extFileSeqRef = useRef(0);
   const prevExternalOpenTasksSeqRef = useRef(externalOpenTasksSeq);
 
-  // Bounded per-pane LRU keep-alive cache (max 4 tabs/pane) so switching between
-  // open tabs (e.g. Coworkers <-> Session) preserves DOM & state without 20k-node remounts.
+  // Bounded per-pane LRU keep-alive cache (max 6 tabs/pane) so switching between
+  // open tabs (Coworkers, Sessions, Files/PDFs, Diffs) preserves DOM & state without remounts.
   // Closed tabs and evicted LRU tabs unmount immediately.
   const keepAliveByPaneRef = useRef<Record<PaneId, string[]>>({
     primary: [],
@@ -190,6 +195,34 @@ export function DesktopWorkbench({
   if (wb.panes.length < 2 && keepAliveByPaneRef.current.secondary.length > 0) {
     keepAliveByPaneRef.current.secondary = [];
   }
+
+  // Close & unmount all machine-scoped keep-alive tabs whenever a previously known machine is revoked/removed.
+  const seenMachineIdsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const currentIds = new Set(machines.map((m) => m.machine_id));
+    const removed = new Set<string>();
+    for (const prevId of seenMachineIdsRef.current) {
+      if (!currentIds.has(prevId)) {
+        removed.add(prevId);
+      }
+    }
+    seenMachineIdsRef.current = currentIds;
+    if (removed.size > 0) {
+      setWb((prev) => closeWorkbenchTabsForRemovedMachines(prev, removed));
+      setFallbackSessions((prev) => {
+        let changed = false;
+        const next: Record<string, SessionSummary> = {};
+        for (const [k, s] of Object.entries(prev)) {
+          if (removed.has(s.machine_id)) {
+            changed = true;
+          } else {
+            next[k] = s;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }
+  }, [machines]);
 
   const {
     centerAreaRef,
@@ -914,6 +947,10 @@ export function DesktopWorkbench({
                                 onOpenSettings={onOpenSettings}
                                 onTasksNeedsYouCountChange={handleActiveTasksNeedsYouCountChange}
                                 onCoworkersNeedsBossCountChange={onCoworkersNeedsBossCountChange}
+                                sharedWorkrooms={
+                                  activeMachineId ? workroomsByMachine?.[activeMachineId] : undefined
+                                }
+                                fetchWorkroomsShared={fetchWorkroomsShared}
                                 onBrowseWorkspace={handleBrowseWorkspace}
                                 onActiveWorkspaceChange={setCoworkersCtx}
                                 onOpenFileInWorkbench={openFileInWorkbench}

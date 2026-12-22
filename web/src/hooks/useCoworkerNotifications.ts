@@ -213,6 +213,32 @@ export async function hydrateOnlineMachinesNeedsBoss(
   return toFetch;
 }
 
+export function createWorkroomsSingleflight() {
+  const inFlight = new Map<string, Promise<WorkroomSummary[] | null>>();
+  return {
+    run(
+      machineId: string,
+      loader: () => Promise<WorkroomSummary[] | null>
+    ): Promise<WorkroomSummary[] | null> {
+      const existing = inFlight.get(machineId);
+      if (existing) return existing;
+      const pending = loader().finally(() => {
+        if (inFlight.get(machineId) === pending) {
+          inFlight.delete(machineId);
+        }
+      });
+      inFlight.set(machineId, pending);
+      return pending;
+    },
+    delete(machineId: string) {
+      inFlight.delete(machineId);
+    },
+    clear() {
+      inFlight.clear();
+    },
+  };
+}
+
 export interface UseCoworkerNotificationsOptions {
   client: HydraClient;
   authenticated: boolean;
@@ -224,11 +250,13 @@ export interface UseCoworkerNotificationsOptions {
 
 export interface UseCoworkerNotificationsResult {
   coworkersNeedsBossByMachine: Record<string, number>;
+  workroomsByMachine: Record<string, WorkroomSummary[]>;
+  fetchWorkroomsShared: (machineId: string) => Promise<WorkroomSummary[] | null>;
   refreshMachineNeedsBoss: (machineId: string) => Promise<boolean>;
   handleCoworkersNeedsBossCountChange: (
     machineId: string,
     count: number,
-    rooms?: ReadonlyArray<Pick<WorkroomSummary, "id" | "status" | "needs_owner_attention">>
+    rooms?: ReadonlyArray<WorkroomSummary>
   ) => void;
   pruneRemovedMachines: (validIds: ReadonlySet<string>) => void;
   reset: () => void;
@@ -249,60 +277,79 @@ export function useCoworkerNotifications(
   const [coworkersNeedsBossByMachine, setCoworkersNeedsBossByMachine] = useState<
     Record<string, number>
   >({});
+  const [workroomsByMachine, setWorkroomsByMachine] = useState<
+    Record<string, WorkroomSummary[]>
+  >({});
 
   const epochRef = useRef(0);
   const reqSeqRef = useRef<Record<string, number>>({});
   const attentionByMachineRef = useRef<Record<string, Record<string, boolean>>>({});
   const hydrationTrackerRef = useRef<CoworkerHydrationTracker>(createCoworkerHydrationTracker());
+  const inFlightWorkroomsRef = useRef(createWorkroomsSingleflight());
 
   const reset = useCallback(() => {
     epochRef.current += 1;
     reqSeqRef.current = {};
     attentionByMachineRef.current = {};
     hydrationTrackerRef.current = createCoworkerHydrationTracker();
+    inFlightWorkroomsRef.current.clear();
     setCoworkersNeedsBossByMachine({});
+    setWorkroomsByMachine({});
   }, []);
 
   useEffect(() => {
     return () => {
       epochRef.current += 1;
       hydrationTrackerRef.current = createCoworkerHydrationTracker();
+      inFlightWorkroomsRef.current.clear();
     };
   }, []);
+
+  const fetchWorkroomsShared = useCallback(
+    async (machineId: string): Promise<WorkroomSummary[] | null> => {
+      if (!machineId) return null;
+      return inFlightWorkroomsRef.current.run(machineId, async () => {
+        const epoch = epochRef.current;
+        const seq = (reqSeqRef.current[machineId] ?? 0) + 1;
+        reqSeqRef.current[machineId] = seq;
+        try {
+          const resp = await client.listWorkrooms(machineId, { include_archived: true });
+          if (epoch !== epochRef.current || seq !== reqSeqRef.current[machineId]) {
+            return resp.payload?.workrooms ?? null;
+          }
+          if (resp.error || !resp.payload) return null;
+          const rooms = resp.payload.workrooms ?? [];
+          const map = buildAttentionMapFromWorkrooms(rooms);
+          attentionByMachineRef.current[machineId] = map;
+          const count = countAttentionMap(map);
+          setCoworkersNeedsBossByMachine((prev) =>
+            prev[machineId] === count ? prev : { ...prev, [machineId]: count }
+          );
+          setWorkroomsByMachine((prev) => ({ ...prev, [machineId]: rooms }));
+          return rooms;
+        } catch {
+          // Fail silently on transient offline/RPC errors; signal failure so hydration can retry
+          return null;
+        }
+      });
+    },
+    [client]
+  );
 
   const refreshMachineNeedsBoss = useCallback(
     async (machineId: string): Promise<boolean> => {
       if (!machineId) return true;
-      const epoch = epochRef.current;
-      const seq = (reqSeqRef.current[machineId] ?? 0) + 1;
-      reqSeqRef.current[machineId] = seq;
-      try {
-        const resp = await client.listWorkrooms(machineId, { include_archived: false });
-        if (epoch !== epochRef.current || seq !== reqSeqRef.current[machineId]) {
-          return true;
-        }
-        if (resp.error || !resp.payload) return false;
-        const rooms = resp.payload.workrooms ?? [];
-        const map = buildAttentionMapFromWorkrooms(rooms);
-        attentionByMachineRef.current[machineId] = map;
-        const count = countAttentionMap(map);
-        setCoworkersNeedsBossByMachine((prev) =>
-          prev[machineId] === count ? prev : { ...prev, [machineId]: count }
-        );
-        return true;
-      } catch {
-        // Fail silently on transient offline/RPC errors; signal failure so hydration can retry
-        return false;
-      }
+      const rooms = await fetchWorkroomsShared(machineId);
+      return rooms !== null;
     },
-    [client]
+    [fetchWorkroomsShared]
   );
 
   const handleCoworkersNeedsBossCountChange = useCallback(
     (
       machineId: string,
       count: number,
-      rooms?: ReadonlyArray<Pick<WorkroomSummary, "id" | "status" | "needs_owner_attention">>
+      rooms?: ReadonlyArray<WorkroomSummary>
     ) => {
       if (!machineId) return;
       reqSeqRef.current[machineId] = (reqSeqRef.current[machineId] ?? 0) + 1;
@@ -311,6 +358,9 @@ export function useCoworkerNotifications(
         const map = buildAttentionMapFromWorkrooms(rooms);
         attentionByMachineRef.current[machineId] = map;
         resolvedCount = countAttentionMap(map);
+        setWorkroomsByMachine((prev) =>
+          prev[machineId] === rooms ? prev : { ...prev, [machineId]: [...rooms] }
+        );
       }
       setCoworkersNeedsBossByMachine((prev) =>
         prev[machineId] === resolvedCount ? prev : { ...prev, [machineId]: resolvedCount }
@@ -328,6 +378,7 @@ export function useCoworkerNotifications(
     for (const id of Object.keys(attentionByMachineRef.current)) {
       if (!validIds.has(id)) {
         delete attentionByMachineRef.current[id];
+        inFlightWorkroomsRef.current.delete(id);
       }
     }
     for (const id of Array.from(hydrationTrackerRef.current.hydratedMachineIds)) {
@@ -338,6 +389,18 @@ export function useCoworkerNotifications(
     setCoworkersNeedsBossByMachine((prev) =>
       pruneCoworkersNeedsBossByValidMachines(prev, validIds)
     );
+    setWorkroomsByMachine((prev) => {
+      let changed = false;
+      const next: Record<string, WorkroomSummary[]> = {};
+      for (const [id, list] of Object.entries(prev)) {
+        if (validIds.has(id)) {
+          next[id] = list;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
   }, []);
 
   // Subscribe to WS events for real-time anti-noise badge updates
@@ -390,6 +453,8 @@ export function useCoworkerNotifications(
 
   return {
     coworkersNeedsBossByMachine,
+    workroomsByMachine,
+    fetchWorkroomsShared,
     refreshMachineNeedsBoss,
     handleCoworkersNeedsBossCountChange,
     pruneRemovedMachines,

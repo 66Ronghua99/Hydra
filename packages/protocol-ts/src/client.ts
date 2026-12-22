@@ -267,10 +267,19 @@ export class HydraClient {
   private onUnauthorized?: () => void;
   private refreshInFlight: Promise<"ok" | "unauthorized" | "error"> | null = null;
   private eventListeners = new Set<(frame: WireFrame) => void>();
+  private activeWS: WebSocket | null = null;
 
   constructor(baseURL = "", onUnauthorized?: () => void) {
     this.baseURL = baseURL.replace(/\/+$/, "");
     this.onUnauthorized = onUnauthorized;
+  }
+
+  /** Returns true when the active client WebSocket is currently in the OPEN state. */
+  isWSConnected(): boolean {
+    const ws = this.activeWS;
+    if (!ws) return false;
+    const openState = typeof WebSocket !== "undefined" ? WebSocket.OPEN : 1;
+    return ws.readyState === openState;
   }
 
   subscribeEvent(listener: (frame: WireFrame) => void): () => void {
@@ -826,6 +835,7 @@ export class HydraClient {
 
       const socket = new WebSocket(url);
       ws = socket;
+      this.activeWS = socket;
 
       socket.onopen = () => {
         if (closed) {
@@ -860,6 +870,9 @@ export class HydraClient {
         if (ws === socket) {
           ws = null;
         }
+        if (this.activeWS === socket) {
+          this.activeWS = null;
+        }
         if (closed) return;
         void (async () => {
           const status = await this.refreshAuth();
@@ -882,12 +895,16 @@ export class HydraClient {
       closed = true;
       clearReconnectTimer();
       if (ws) {
+        const closing = ws;
         ws.onopen = null;
         ws.onmessage = null;
         ws.onclose = null;
         ws.onerror = null;
         ws.close();
         ws = null;
+        if (this.activeWS === closing) {
+          this.activeWS = null;
+        }
       }
     };
   }
