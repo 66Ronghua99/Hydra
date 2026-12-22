@@ -54,7 +54,7 @@ test.describe("Suite 1: Auth, Vault Signing & ControlGuard Security", () => {
             await dialog.locator("#hydra-project-path-input").fill(qaEnv.repoDir);
             await dialog.locator("textarea").fill("MUST_BE_BLOCKED_IN_READONLY");
             await dialog.getByRole("button", { name: "Create Session" }).click();
-            await expect(dialog.getByText(/read[- ]?only|ERR_READ_ONLY/i)).toBeVisible();
+            await expect(dialog.getByRole("alert")).toContainText(/read[- ]?only|ERR_READ_ONLY/i);
             await dialog.getByRole("button", { name: "Close" }).click();
           }
         }
