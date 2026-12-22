@@ -7,6 +7,10 @@ import type {
   SlashCommand,
 } from "@hydra/protocol";
 import { translate, type Locale, type MessageKey } from "../i18n/index.js";
+import {
+  filterNonPermissionAgentModes,
+  isPermissionOverlappingAgentMode,
+} from "./permissionModes.js";
 
 export type ControlSlashCommandName =
   | "rename"
@@ -475,12 +479,22 @@ export async function executeControlSlashCommandAction<
     }
 
     case "mode": {
-      const modes = ctx.liveConfig.available_agent_modes ?? [];
+      const argLower = parsed.args.trim().toLowerCase();
+      if (
+        argLower &&
+        argLower !== "off" &&
+        argLower !== "default" &&
+        isPermissionOverlappingAgentMode(parsed.args)
+      ) {
+        ctx.setErr(t("chat.ctrlCmd.err.modeUsePermissionPicker", { arg: parsed.args }));
+        return { clearInput: true };
+      }
+      const modes = filterNonPermissionAgentModes(ctx.liveConfig.available_agent_modes);
       if (modes.length === 0) {
         ctx.setErr(t("chat.ctrlCmd.err.noModes"));
         return { clearInput: true };
       }
-      const optionsStr = modes.map((m) => m.id).join(", ");
+      const optionsStr = [...modes.map((m) => m.id), "off"].join(", ");
       if (!parsed.args) {
         ctx.showNotice(t("chat.ctrlCmd.notice.availableModes", { options: optionsStr }));
         return { clearInput: true };
@@ -491,6 +505,17 @@ export async function executeControlSlashCommandAction<
       }
       if (ctx.machineReadOnly) {
         ctx.setErr(t("chat.ctrlCmd.err.configReadOnly"));
+        return { clearInput: true };
+      }
+      if (argLower === "off" || argLower === "default") {
+        if (!ctx.vaultUnlocked) {
+          ctx.requestUnlock();
+          return { clearInput: false };
+        }
+        const ok = await ctx.updateSessionConfig({ agent_mode: "" });
+        if (ok) {
+          ctx.showNotice(t("chat.ctrlCmd.notice.modeSwitched", { mode: t("common.default") }));
+        }
         return { clearInput: true };
       }
       const matched = matchModeOption(parsed.args, modes);

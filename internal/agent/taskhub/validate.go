@@ -85,7 +85,7 @@ func ValidateRegistry(reg *ScopeRegistry, cfg *config.Config) ValidationReport {
 			}
 		}
 		switch bot.Permissions.CLIPermission {
-		case CLIPermDefault, CLIPermWorkspaceWrite, CLIPermFullAccess:
+		case CLIPermReadOnly, CLIPermDefault, CLIPermWorkspaceWrite, CLIPermFullAccess:
 		default:
 			addBotErr(id, fmt.Sprintf("invalid cli_permission %q", bot.Permissions.CLIPermission))
 		}

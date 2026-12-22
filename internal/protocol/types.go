@@ -316,11 +316,29 @@ type PromptAttachment struct {
 	EndLine    int    `json:"end_line,omitempty"`
 }
 
+// Unified 4-tier permission modes shared across sessions, Coworkers, and TaskHub Bots.
+const (
+	PermissionModeReadOnly       = "read-only"
+	PermissionModeDefault        = "default"
+	PermissionModeWorkspaceWrite = "workspace-write"
+	PermissionModeFullAccess     = "full-access"
+)
+
+// IsValidPermissionMode reports whether mode is one of the 4 canonical permission modes.
+func IsValidPermissionMode(mode string) bool {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case PermissionModeReadOnly, PermissionModeDefault, PermissionModeWorkspaceWrite, PermissionModeFullAccess:
+		return true
+	default:
+		return false
+	}
+}
+
 type CLICatalog struct {
 	AgentType          string              `json:"agent_type"`
 	NativeSupported    bool                `json:"native_supported"`
 	AllowFullAccess    bool                `json:"allow_full_access"`
-	DefaultPermission  string              `json:"default_permission"`
+	DefaultPermission  string              `json:"default_permission"` // "read-only" | "default" | "workspace-write" | "full-access"
 	DefaultModel       string              `json:"default_model,omitempty"`
 	DefaultEffort      string              `json:"default_effort,omitempty"`
 	Models             []ModelOption       `json:"models"`
@@ -332,7 +350,7 @@ type CLICatalog struct {
 }
 
 type SessionConfigState struct {
-	PermissionMode      string              `json:"permission_mode"`
+	PermissionMode      string              `json:"permission_mode"` // "read-only" | "default" | "workspace-write" | "full-access"
 	AllowFullAccess     bool                `json:"allow_full_access"`
 	CurrentModel        string              `json:"current_model,omitempty"`
 	AvailableModels     []ModelOption       `json:"available_models"`

@@ -22,6 +22,7 @@ const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
 const ALLOWED_CLI_PERMISSIONS = new Set([
   "",
+  "read-only",
   "default",
   "workspace-write",
   "full-access",
@@ -107,7 +108,7 @@ export interface PortableCoworkerRuntime {
 }
 
 export interface PortableCoworkerPermissions {
-  cli_permission: "default" | "workspace-write" | "full-access";
+  cli_permission: "read-only" | "default" | "workspace-write" | "full-access";
 }
 
 export interface PortableCoworkerItem {
@@ -302,7 +303,7 @@ export function buildPortableCoworkerItem(
 
   const rawPerm = (s.permissions?.cli_permission ?? "default").trim();
   const normalizedPerm: PortableCoworkerPermissions["cli_permission"] =
-    rawPerm === "workspace-write" || rawPerm === "full-access"
+    rawPerm === "read-only" || rawPerm === "workspace-write" || rawPerm === "full-access"
       ? rawPerm
       : "default";
 
@@ -509,9 +510,10 @@ function parseSinglePortableEntry(
           const permTrim = rawCliPerm.trim();
           if (!ALLOWED_CLI_PERMISSIONS.has(permTrim)) {
             errors.push(
-              `Invalid cli_permission "${permTrim}" (allowed: default, workspace-write, full-access).`
+              `Invalid cli_permission "${permTrim}" (allowed: read-only, default, workspace-write, full-access).`
             );
           } else if (
+            permTrim === "read-only" ||
             permTrim === "workspace-write" ||
             permTrim === "full-access"
           ) {

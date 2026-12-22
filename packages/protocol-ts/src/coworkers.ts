@@ -1,6 +1,6 @@
 // ---- Coworkers & Persistent Multi-Agent Workrooms ----
 
-import type { PromptAttachment } from "./types.js";
+import type { PermissionMode, PromptAttachment } from "./types.js";
 
 // Read RPC actions
 export const ActionListCoworkers = "list_coworkers" as const;
@@ -55,7 +55,7 @@ export interface CoworkerRuntimeSpec {
 }
 
 export interface CoworkerPermissionsSpec {
-  cli_permission: "default" | "workspace-write" | "full-access" | (string & {});
+  cli_permission: PermissionMode | (string & {});
 }
 
 export type CoworkerTrustStatus = "trusted" | "untrusted" | "modified";

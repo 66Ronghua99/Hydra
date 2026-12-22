@@ -57,6 +57,15 @@ export interface MachineInfo {
   tmux_available?: boolean;
 }
 
+export const PERMISSION_MODES = [
+  "read-only",
+  "default",
+  "workspace-write",
+  "full-access",
+] as const;
+
+export type PermissionMode = (typeof PERMISSION_MODES)[number];
+
 export interface SessionSummary {
   machine_id: string;
   agent_type: "agy" | "omp" | "kimi-code" | "codex" | string;
@@ -70,7 +79,7 @@ export interface SessionSummary {
   control_mode: "native" | "managed" | "local_tmux" | "local_readonly";
   external_source?: string;
   pane_id?: string;
-  permission_mode?: "default" | "full-access" | string;
+  permission_mode?: PermissionMode | (string & {});
   model?: string;
   effort?: string;
   agent_mode?: string;
@@ -155,7 +164,7 @@ export interface CLICatalog {
   agent_type: string;
   native_supported: boolean;
   allow_full_access: boolean;
-  default_permission: "default" | "full-access" | string;
+  default_permission: PermissionMode | (string & {});
   default_model?: string;
   default_effort?: string;
   models: ModelOption[];
@@ -167,7 +176,7 @@ export interface CLICatalog {
 }
 
 export interface SessionConfigState {
-  permission_mode: "default" | "full-access" | string;
+  permission_mode: PermissionMode | (string & {});
   allow_full_access: boolean;
   current_model?: string;
   available_models: ModelOption[];
@@ -546,7 +555,7 @@ export interface BotWorkspaceSummary {
   retain_hours?: number;
 }
 
-export type BotCLIPermission = "default" | "workspace-write" | "full-access";
+export type BotCLIPermission = PermissionMode;
 
 export interface BotPermissionsSummary {
   cli_permission: BotCLIPermission;

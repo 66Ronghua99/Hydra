@@ -444,4 +444,21 @@ describe("coworkerTransfer — global matching, memory preservation & diff tags"
     expect(out).toEqual(inputs.map((n) => n * 10));
     expect(await mapWithConcurrency([], 4, async () => 1)).toEqual([]);
   });
+
+  it("preserves read-only cli_permission across portable export and import", () => {
+    const detail = makeDetail({
+      id: "auditor",
+      permissions: { cli_permission: "read-only" },
+    });
+    const bundle = buildPortableCoworkerBundle([detail], {
+      includeMemory: false,
+    });
+    expect(bundle.coworkers[0]?.permissions.cli_permission).toBe("read-only");
+
+    const parsed = parsePortableBundleText(JSON.stringify(bundle));
+    expect(parsed.ok).toBe(true);
+    expect(parsed.entries).toHaveLength(1);
+    expect(parsed.entries[0]?.errors).toEqual([]);
+    expect(parsed.entries[0]?.item?.permissions.cli_permission).toBe("read-only");
+  });
 });

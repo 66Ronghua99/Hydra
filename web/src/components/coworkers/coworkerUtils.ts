@@ -3,6 +3,7 @@ import {
   EventWorkroomMemberStatus,
   EventWorkroomMessage,
   EventWorkroomUpdated,
+  PERMISSION_MODES,
   type CoworkerSummary,
   type CoworkerTemplate,
   type CoworkerTrustStatus,
@@ -20,6 +21,7 @@ import {
   type Locale,
   type MessageKey,
 } from "../../i18n/index.js";
+import { permissionModeBadgeClass } from "../../utils/permissionModes.js";
 
 const MEMBER_STATUS_KEYS: Record<string, MessageKey> = {
   idle: "workrooms.memberStatus.idle",
@@ -125,11 +127,7 @@ export function formatContextHealthTooltip(
 
 export const COWORKER_CLI_OPTIONS = ["agy", "codex", "kimi-code", "omp"] as const;
 
-export const COWORKER_PERMISSION_OPTIONS = [
-  "default",
-  "workspace-write",
-  "full-access",
-] as const;
+export const COWORKER_PERMISSION_OPTIONS = PERMISSION_MODES;
 
 export const SINGLE_CWD_CLIS = new Set<string>(["kimi-code", "omp"]);
 
@@ -375,14 +373,7 @@ export function coworkerTrustBadgeClass(status: CoworkerTrustStatus): string {
 }
 
 export function coworkerPermissionBadgeClass(permission: string): string {
-  switch (permission) {
-    case "full-access":
-      return "bg-danger-subtle text-danger border-danger-line";
-    case "workspace-write":
-      return "bg-info-subtle text-info border-info-line";
-    default:
-      return "bg-elevated text-fg-secondary border-line";
-  }
+  return permissionModeBadgeClass(permission);
 }
 
 export function workroomMemberStatusDotClass(status: WorkroomMemberStatus): string {

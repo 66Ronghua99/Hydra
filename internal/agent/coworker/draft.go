@@ -457,7 +457,7 @@ Return ONLY a single valid JSON object (no surrounding commentary) with these fi
   "avatar": "2-letter initials",
   "color": "#6366f1",
   "description": "One-sentence summary of this coworker's expertise",
-  "cli_permission": "default" | "workspace-write" | "full-access",
+  "cli_permission": "read-only" | "default" | "workspace-write" | "full-access",
   "skills": ["skill-1", "skill-2"],
   "soul_md": "# Role Name\n\nFull markdown SOUL.md instructions..."
 }

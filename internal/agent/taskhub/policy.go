@@ -44,12 +44,14 @@ func workspaceRank(mode string) (int, bool) {
 
 func cliPermRank(perm string) (int, bool) {
 	switch perm {
-	case CLIPermDefault:
+	case CLIPermReadOnly:
 		return 0, true
-	case CLIPermWorkspaceWrite:
+	case CLIPermDefault:
 		return 1, true
-	case CLIPermFullAccess:
+	case CLIPermWorkspaceWrite:
 		return 2, true
+	case CLIPermFullAccess:
+		return 3, true
 	default:
 		return -1, false
 	}
@@ -163,11 +165,14 @@ func ResolveEffectivePolicy(
 		}
 	}
 
-	// WorkspaceNone has no repository workspace and only permits "default".
-	// WorkspaceReadOnly and WorkspaceInheritWorktree permit "default" and "workspace-write"
-	// (backed by post-run readonly-clean-tree verification), never "full-access".
-	if eff.WorkspaceMode == WorkspaceNone && eff.CLIPermission != CLIPermDefault {
-		eff.CLIPermission = CLIPermDefault
+	// WorkspaceNone has no repository workspace and caps permissions at "default"
+	// (never elevating "read-only" to "default").
+	// WorkspaceReadOnly and WorkspaceInheritWorktree never permit "full-access".
+	if eff.WorkspaceMode == WorkspaceNone {
+		defaultRank, _ := cliPermRank(CLIPermDefault)
+		if curRank, ok := cliPermRank(eff.CLIPermission); ok && curRank > defaultRank {
+			eff.CLIPermission = CLIPermDefault
+		}
 	}
 	if (eff.WorkspaceMode == WorkspaceReadOnly || eff.WorkspaceMode == WorkspaceInheritWorktree) &&
 		eff.CLIPermission == CLIPermFullAccess {

@@ -348,6 +348,20 @@ func TestKimiRunFollowUpAndNewSessionSecurity(t *testing.T) {
 	if !reflect.DeepEqual(newCmd.Args, wantNewArgs) {
 		t.Fatalf("unexpected RunNewSession args:\ngot:  %#v\nwant: %#v", newCmd.Args, wantNewArgs)
 	}
+
+	// Non-full-access tiers (read-only, default, workspace-write) must never pass --yolo even when AllowFullAccess=true.
+	for _, perm := range []string{"read-only", "default", "workspace-write"} {
+		cmdTier, err := a.RunNewSession(context.Background(), "/tmp/proj", "check", adapters.PromptOptions{
+			PermissionMode: perm,
+			Policy:         config.CLIPolicy{AllowFullAccess: true},
+		})
+		if err != nil {
+			t.Fatalf("RunNewSession(%s): %v", perm, err)
+		}
+		if containsArg(cmdTier.Args, "--yolo") {
+			t.Fatalf("%s must never pass --yolo: %#v", perm, cmdTier.Args)
+		}
+	}
 	if newCmd.Dir != "/tmp/proj" {
 		t.Fatalf("expected newCmd.Dir=/tmp/proj, got %q", newCmd.Dir)
 	}

@@ -625,9 +625,9 @@ func formatOMPAskAnswersRaw(raw json.RawMessage) string {
 }
 
 func (a *Adapter) approvalMode(opts adapters.PromptOptions) string {
-	perm := strings.TrimSpace(opts.PermissionMode)
+	perm := strings.ToLower(strings.TrimSpace(opts.PermissionMode))
 	if perm == "" {
-		perm = strings.TrimSpace(opts.Policy.DefaultPermission)
+		perm = strings.ToLower(strings.TrimSpace(opts.Policy.DefaultPermission))
 	}
 	if perm == "full-access" && opts.Policy.AllowFullAccess {
 		return "yolo"

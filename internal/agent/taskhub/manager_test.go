@@ -2501,8 +2501,8 @@ func TestBotSchemaCompleteness(t *testing.T) {
 			t.Fatalf("unexpected workspace mode entry %+v", entry)
 		}
 	}
-	if len(schema.CLIPermissions) != 3 {
-		t.Fatalf("expected 3 cli permissions, got %d", len(schema.CLIPermissions))
+	if len(schema.CLIPermissions) != 4 {
+		t.Fatalf("expected 4 cli permissions, got %d", len(schema.CLIPermissions))
 	}
 	if len(schema.LockPlaceholders) != 5 {
 		t.Fatalf("expected 5 lock placeholders, got %d", len(schema.LockPlaceholders))

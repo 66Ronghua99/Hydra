@@ -325,6 +325,20 @@ func TestAgyRunFollowUpAndNewSessionSecurityGuards(t *testing.T) {
 	if cmdNew.Dir != "/tmp/proj" {
 		t.Fatalf("unexpected RunNewSession Dir: %q", cmdNew.Dir)
 	}
+
+	// Non-full-access tiers (read-only, default, workspace-write) must never pass skip-permissions even when AllowFullAccess=true.
+	for _, perm := range []string{"read-only", "default", "workspace-write"} {
+		cmdTier, err := a.RunNewSession(ctx, "/tmp/proj", "check", adapters.PromptOptions{
+			PermissionMode: perm,
+			Policy:         config.CLIPolicy{AllowFullAccess: true},
+		})
+		if err != nil {
+			t.Fatalf("RunNewSession(%s): %v", perm, err)
+		}
+		if slices.Contains(cmdTier.Args, "--dangerously-skip-permissions") {
+			t.Fatalf("%s must never pass skip-permissions flag: %v", perm, cmdTier.Args)
+		}
+	}
 }
 
 func TestAgyConversationSummariesDBAndUserRequestUnwrapping(t *testing.T) {

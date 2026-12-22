@@ -43,6 +43,10 @@ func BotSchema() protocol.BotSchemaResponse {
 		},
 		CLIPermissions: []protocol.BotSchemaEntry{
 			{
+				Name:        CLIPermReadOnly,
+				Description: "Strict read-only mode; file edits and destructive commands are disallowed.",
+			},
+			{
 				Name:        CLIPermDefault,
 				Description: "Default interactive permission mode; safest baseline with no automatic write approval.",
 			},

@@ -1176,16 +1176,22 @@ func codexPolicyArgs(permMode string, allowFull bool, autoApproveTools bool) (ap
 }
 
 func codexPolicyArgsForMode(permMode string, allowFull bool, toolApprovalMode string) (approvalPolicy string, sandboxMode string, sandboxPolicy map[string]any) {
-	if permMode == "read-only" {
+	switch permMode {
+	case protocol.PermissionModeReadOnly:
 		return "on-request", "read-only", map[string]any{"type": "readOnly"}
-	}
-	if permMode == "full-access" && allowFull {
-		return "never", "danger-full-access", map[string]any{"type": "dangerFullAccess"}
-	}
-	if toolApprovalMode == ToolApprovalAll {
+	case protocol.PermissionModeFullAccess:
+		if allowFull {
+			return "never", "danger-full-access", map[string]any{"type": "dangerFullAccess"}
+		}
+		return "on-request", "workspace-write", map[string]any{"type": "workspaceWrite"}
+	case protocol.PermissionModeWorkspaceWrite:
 		return "never", "workspace-write", map[string]any{"type": "workspaceWrite"}
+	default:
+		if toolApprovalMode == ToolApprovalAll {
+			return "never", "workspace-write", map[string]any{"type": "workspaceWrite"}
+		}
+		return "on-request", "workspace-write", map[string]any{"type": "workspaceWrite"}
 	}
-	return "on-request", "workspace-write", map[string]any{"type": "workspaceWrite"}
 }
 
 func effortsForCodexModel(models []protocol.ModelOption, modelID string) []string {
@@ -1224,7 +1230,12 @@ func (d *CodexDriver) OpenSession(ctx context.Context, req OpenSessionRequest) (
 	if req.Patch.PermissionMode != nil {
 		permMode = normalizePermissionMode(*req.Patch.PermissionMode, req.Policy)
 	}
+	autoApproveTools := req.Patch.AutoApproveTools
 	toolApprovalMode := req.Patch.EffectiveToolApprovalMode()
+	if permMode == protocol.PermissionModeReadOnly {
+		autoApproveTools = false
+		toolApprovalMode = ToolApprovalNone
+	}
 	approvalPolicy, sandboxMode, _ := codexPolicyArgsForMode(permMode, req.Policy.AllowFullAccess, toolApprovalMode)
 
 	callCtx, cancel := context.WithTimeout(ctx, d.opts.RequestTimeout)
@@ -1307,7 +1318,7 @@ func (d *CodexDriver) OpenSession(ctx context.Context, req OpenSessionRequest) (
 		conn:             conn,
 		permissionMode:   permMode,
 		allowFull:        req.Policy.AllowFullAccess,
-		autoApproveTools: req.Patch.AutoApproveTools,
+		autoApproveTools: autoApproveTools,
 		toolApprovalMode: toolApprovalMode,
 		config:           cfg,
 	}
@@ -1477,12 +1488,24 @@ func (d *CodexDriver) UpdateConfig(ctx context.Context, sessionID string, patch 
 	if patch.PermissionMode != nil {
 		nextPerm = normalizePermissionMode(*patch.PermissionMode, policy)
 	}
-	nextAutoApprove := meta.autoApproveTools || patch.AutoApproveTools
+	nextAutoApprove := meta.autoApproveTools
 	nextToolMode := meta.toolApprovalMode
-	if m := patch.EffectiveToolApprovalMode(); m != ToolApprovalNone {
-		nextToolMode = m
-	} else if nextAutoApprove {
-		nextToolMode = ToolApprovalAll
+	switch {
+	case nextPerm == protocol.PermissionModeReadOnly:
+		nextAutoApprove = false
+		nextToolMode = ToolApprovalNone
+	case patch.PermissionMode != nil && nextPerm == protocol.PermissionModeDefault && !patch.AutoApproveTools && patch.EffectiveToolApprovalMode() == ToolApprovalNone:
+		nextAutoApprove = false
+		nextToolMode = ToolApprovalNone
+	default:
+		if patch.AutoApproveTools {
+			nextAutoApprove = true
+		}
+		if m := patch.EffectiveToolApprovalMode(); m != ToolApprovalNone {
+			nextToolMode = m
+		} else if nextAutoApprove {
+			nextToolMode = ToolApprovalAll
+		}
 	}
 	nextModel := meta.config.CurrentModel
 	if patch.Model != nil && strings.TrimSpace(*patch.Model) != "" {
@@ -1574,8 +1597,12 @@ func (d *CodexDriver) SendPrompt(ctx context.Context, sessionID string, input Pr
 	if patch != nil {
 		if patch.PermissionMode != nil {
 			permMode = normalizePermissionMode(*patch.PermissionMode, policy)
+			if permMode == protocol.PermissionModeReadOnly ||
+				(permMode == protocol.PermissionModeDefault && !patch.AutoApproveTools && patch.EffectiveToolApprovalMode() == ToolApprovalNone) {
+				toolApprovalMode = ToolApprovalNone
+			}
 		}
-		if m := patch.EffectiveToolApprovalMode(); m != ToolApprovalNone {
+		if m := patch.EffectiveToolApprovalMode(); m != ToolApprovalNone && permMode != protocol.PermissionModeReadOnly {
 			toolApprovalMode = m
 		}
 		if patch.Model != nil && strings.TrimSpace(*patch.Model) != "" {
