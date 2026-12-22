@@ -7,8 +7,18 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
+)
+
+const desktopIdleCacheTTL = 5 * time.Second
+
+var (
+	desktopIdleMu     sync.Mutex
+	desktopIdleCached int64
+	desktopIdleOK     bool
+	desktopIdleExpiry time.Time
 )
 
 // Decision is the presence engine's notification / auto-read verdict.
@@ -108,16 +118,42 @@ func SampleTTYIdleSec(ttyPath string, now time.Time) (int64, bool) {
 	return idle, true
 }
 
-// SampleDesktopIdleSec returns macOS HID idle seconds via ioreg (no-op on headless Linux).
+// SampleDesktopIdleSec returns macOS HID idle seconds via narrowed ioreg output
+// with a bounded 5s TTL cache (pure Go, no CGO, no-op on headless Linux).
 func SampleDesktopIdleSec(ctx context.Context) (int64, bool) {
 	if runtime.GOOS != "darwin" {
 		return 0, false
 	}
-	out, err := exec.CommandContext(ctx, "ioreg", "-c", "IOHIDSystem").Output()
+	now := time.Now()
+	desktopIdleMu.Lock()
+	if now.Before(desktopIdleExpiry) {
+		val, ok := desktopIdleCached, desktopIdleOK
+		desktopIdleMu.Unlock()
+		return val, ok
+	}
+	desktopIdleMu.Unlock()
+	return SampleDesktopIdleSecFresh(ctx)
+}
+
+// SampleDesktopIdleSecFresh queries macOS IOHIDSystem HIDIdleTime directly (bypassing
+// the 5s TTL cache) and refreshes the cache. Used for post-grace presence comparisons.
+func SampleDesktopIdleSecFresh(ctx context.Context) (int64, bool) {
+	if runtime.GOOS != "darwin" {
+		return 0, false
+	}
+	// -r -d 1 narrows IOKit output from ~308 KiB to ~4 KiB (~75x smaller) while remaining
+	// pure Go / CGO_ENABLED=0 cross-compile safe.
+	out, err := exec.CommandContext(ctx, "ioreg", "-r", "-d", "1", "-c", "IOHIDSystem").Output()
 	if err != nil {
 		return 0, false
 	}
-	return parseHIDIdleTime(string(out))
+	val, ok := parseHIDIdleTime(string(out))
+	desktopIdleMu.Lock()
+	desktopIdleCached = val
+	desktopIdleOK = ok
+	desktopIdleExpiry = time.Now().Add(desktopIdleCacheTTL)
+	desktopIdleMu.Unlock()
+	return val, ok
 }
 
 func parseHIDIdleTime(raw string) (int64, bool) {

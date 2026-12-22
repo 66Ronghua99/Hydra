@@ -24,13 +24,19 @@ import (
 const runningStaleWindow = 5 * time.Minute
 
 var (
-	_ adapters.AgentAdapter   = (*Adapter)(nil)
-	_ adapters.WatchDirFilter = (*Adapter)(nil)
+	_ adapters.AgentAdapter     = (*Adapter)(nil)
+	_ adapters.WatchDirFilter   = (*Adapter)(nil)
+	_ adapters.MetadataParser   = (*Adapter)(nil)
+	_ adapters.CacheInvalidator = (*Adapter)(nil)
 )
 
 type cachedSession struct {
 	key               adapters.FileStatKey
-	rec               *adapters.SessionRecord
+	meta              adapters.SessionRecord
+	baseMsgs          []protocol.ContentMessage
+	tailMsgs          []protocol.ContentMessage
+	tailOffset        int64
+	seq               int64
 	hasOpenTurn       bool
 	hasUnrecoveredErr bool
 	lastErr           string
@@ -39,12 +45,35 @@ type cachedSession struct {
 	modTime           time.Time
 }
 
+func (c *cachedSession) materializeMessages() []protocol.ContentMessage {
+	total := len(c.baseMsgs) + len(c.tailMsgs)
+	if total == 0 {
+		return nil
+	}
+	out := make([]protocol.ContentMessage, total)
+	copy(out, c.baseMsgs)
+	copy(out[len(c.baseMsgs):], c.tailMsgs)
+	return out
+}
+
+const ompMaxTailMsgsBeforeConsolidate = 256
+
 type Adapter struct {
-	sessionsRoot string
-	binary       string
-	nowFunc      func() time.Time
-	cache        adapters.FileParseCache[*cachedSession]
-	parseCount   atomic.Int64
+	sessionsRoot   string
+	binary         string
+	nowFunc        func() time.Time
+	cache          adapters.FileParseCache[*cachedSession]
+	parseCount     atomic.Int64
+	fullParseCount atomic.Int64
+	tailParseCount atomic.Int64
+}
+
+// InvalidateCaches drops all cached parsed OMP session entries.
+func (a *Adapter) InvalidateCaches() {
+	if a == nil {
+		return
+	}
+	a.cache.Clear()
 }
 
 func New(sessionsRoot, binary string) *Adapter {
@@ -81,6 +110,7 @@ func (a *Adapter) Discover(ctx context.Context, allowedRoots []string) ([]adapte
 	}
 
 	seenPaths := make(map[string]struct{})
+	pathMatcher := adapters.NewAllowedPathMatcher(ctx, allowedRoots)
 	walkIncomplete := false
 	var out []adapters.SessionRecord
 	walkErr := filepath.WalkDir(a.sessionsRoot, func(path string, d fs.DirEntry, err error) error {
@@ -96,17 +126,27 @@ func (a *Adapter) Discover(ctx context.Context, allowedRoots []string) ([]adapte
 		if d == nil || d.IsDir() || !strings.HasSuffix(path, ".jsonl") {
 			return nil
 		}
-		if !adapters.IsUnderAnyRoot(path, []string{a.sessionsRoot}) {
+		if d.Type()&os.ModeSymlink != 0 {
+			if !adapters.IsUnderAnyRoot(path, []string{a.sessionsRoot}) {
+				a.cache.Delete(filepath.Clean(path))
+				return nil
+			}
+		} else if !d.Type().IsRegular() {
+			a.cache.Delete(filepath.Clean(path))
 			return nil
 		}
-		rec, perr := a.ParseSessionFile(path)
-		if !errors.Is(perr, os.ErrNotExist) {
+		var statInfo os.FileInfo
+		if d.Type()&os.ModeSymlink == 0 {
+			statInfo, _ = d.Info()
+		}
+		rec, perr := a.parseSessionFileWithStat(path, statInfo, false)
+		if !errors.Is(perr, os.ErrNotExist) && !errors.Is(perr, os.ErrPermission) {
 			seenPaths[filepath.Clean(path)] = struct{}{}
 		}
 		if perr != nil || rec == nil || strings.TrimSpace(rec.SessionID) == "" {
 			return nil
 		}
-		if !adapters.IsProjectPathAllowedInContext(ctx, rec.ProjectPath, allowedRoots) {
+		if !pathMatcher.Allowed(rec.ProjectPath) {
 			return nil
 		}
 		out = append(out, *rec)
@@ -140,47 +180,140 @@ func (a *Adapter) applyStatus(rec *adapters.SessionRecord, entry *cachedSession)
 }
 
 func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, error) {
+	return a.parseSessionFileWithStat(filePath, nil, true)
+}
+
+// ParseSessionMetadata parses or returns cached OMP session metadata without cloning Messages.
+func (a *Adapter) ParseSessionMetadata(filePath string) (*adapters.SessionRecord, error) {
+	return a.parseSessionFileWithStat(filePath, nil, false)
+}
+
+func (a *Adapter) cloneOMPRec(filePath string, entry *cachedSession, includeMessages bool) *adapters.SessionRecord {
+	cp := entry.meta
+	cp.FilePath = filePath
+	if includeMessages {
+		cp.Messages = entry.materializeMessages()
+	} else {
+		cp.Messages = nil
+	}
+	a.applyStatus(&cp, entry)
+	return &cp
+}
+
+func (a *Adapter) parseSessionFileWithStat(filePath string, preStat os.FileInfo, includeMessages bool) (*adapters.SessionRecord, error) {
 	cleanPath := filepath.Clean(filePath)
-	if statInfo, statErr := os.Stat(filePath); statErr != nil {
-		if errors.Is(statErr, os.ErrNotExist) {
+	statInfo := preStat
+	if statInfo == nil {
+		var statErr error
+		statInfo, statErr = adapters.ValidateSessionFilePath(filePath, a.WatchRoots())
+		if statErr != nil {
 			a.cache.Delete(cleanPath)
+			return nil, statErr
 		}
-		return nil, statErr
-	} else if key, ok := adapters.NewFileStatKey(cleanPath, statInfo); ok {
-		if entry, hit := a.cache.Get(cleanPath); hit && entry.key == key {
-			rec := adapters.CloneSessionRecord(entry.rec)
-			rec.FilePath = filePath
-			a.applyStatus(rec, entry)
-			return rec, nil
+	} else if !statInfo.Mode().IsRegular() {
+		a.cache.Delete(cleanPath)
+		return nil, os.ErrPermission
+	}
+	var prev *cachedSession
+	if key, ok := adapters.NewFileStatKey(cleanPath, statInfo); ok {
+		if entry, hit := a.cache.Get(cleanPath); hit {
+			if entry.key == key {
+				return a.cloneOMPRec(filePath, entry, includeMessages), nil
+			}
+			prev = entry
 		}
 	}
 
 	f, err := os.Open(filePath)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
 			a.cache.Delete(cleanPath)
 		}
 		return nil, err
 	}
 	defer f.Close()
 
+	info, statErr := f.Stat()
+	if statErr != nil || !info.Mode().IsRegular() {
+		a.cache.Delete(cleanPath)
+		if statErr != nil {
+			return nil, statErr
+		}
+		return nil, os.ErrPermission
+	}
+	key, hasKey := adapters.NewFileStatKey(cleanPath, info)
+	if hasKey && prev != nil && prev.key == key {
+		return a.cloneOMPRec(filePath, prev, includeMessages), nil
+	}
+
 	a.parseCount.Add(1)
 
-	info, _ := f.Stat()
-	rec := &adapters.SessionRecord{
-		AgentType: "omp",
-		FilePath:  filePath,
-		Status:    "idle",
+	var (
+		rec           *adapters.SessionRecord
+		seq           int64
+		state         *ompParseState
+		startOffset   int64
+		readerBufSize = 64 * 1024
+	)
+
+	canTail := prev != nil &&
+		hasKey &&
+		prev.tailOffset > 0 &&
+		prev.key.Inode != 0 &&
+		prev.key.Inode == key.Inode &&
+		key.Size > prev.tailOffset
+	if canTail {
+		if _, serr := f.Seek(prev.tailOffset, io.SeekStart); serr == nil {
+			a.tailParseCount.Add(1)
+			startOffset = prev.tailOffset
+			delta := key.Size - prev.tailOffset
+			if delta+256 < int64(readerBufSize) {
+				readerBufSize = int(delta) + 256
+				if readerBufSize < 4096 {
+					readerBufSize = 4096
+				}
+			}
+			cp := prev.meta
+			cp.FilePath = filePath
+			cp.Messages = nil
+			rec = &cp
+			if info != nil && info.ModTime().Unix() > rec.UpdatedAt {
+				rec.UpdatedAt = info.ModTime().Unix()
+			}
+			seq = prev.seq
+			state = &ompParseState{
+				hasOpenTurn:       prev.hasOpenTurn,
+				hasUnrecoveredErr: prev.hasUnrecoveredErr,
+				lastErr:           prev.lastErr,
+				lastErrAt:         prev.lastErrAt,
+			}
+		} else {
+			_, _ = f.Seek(0, io.SeekStart)
+			canTail = false
+		}
 	}
-	if info != nil {
-		rec.UpdatedAt = info.ModTime().Unix()
+	if !canTail {
+		a.fullParseCount.Add(1)
+		rec = &adapters.SessionRecord{
+			AgentType: "omp",
+			FilePath:  filePath,
+			Status:    "idle",
+		}
+		if info != nil {
+			rec.UpdatedAt = info.ModTime().Unix()
+		}
+		state = &ompParseState{}
 	}
 
-	reader := bufio.NewReaderSize(f, 64*1024)
-	var seq int64
-	state := &ompParseState{}
+	reader := bufio.NewReaderSize(f, readerBufSize)
+	var consumedBytes int64
+	endedCleanNL := true
 	for {
-		rawLine, oversized, readErr := adapters.ReadLineCapped(reader, adapters.MaxJSONLLineBytes)
+		rawLine, consumed, endedNL, oversized, readErr := adapters.ReadLineCappedCount(reader, adapters.MaxJSONLLineBytes)
+		consumedBytes += consumed
+		if consumed > 0 && !endedNL {
+			endedCleanNL = false
+		}
 		if !oversized && len(rawLine) > 0 {
 			line := strings.TrimSpace(string(rawLine))
 			if line != "" {
@@ -194,7 +327,41 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 			return rec, readErr
 		}
 	}
+	var nextTailOffset int64
+	if endedCleanNL {
+		nextTailOffset = startOffset + consumedBytes
+	}
+	deltaMsgs := rec.Messages
+	meta := *rec
+	meta.Messages = nil
+
+	var baseMsgs, tailMsgs []protocol.ContentMessage
+	if canTail {
+		baseMsgs = prev.baseMsgs
+		if len(deltaMsgs) == 0 {
+			tailMsgs = prev.tailMsgs
+		} else if len(prev.tailMsgs)+len(deltaMsgs) > ompMaxTailMsgsBeforeConsolidate {
+			combined := make([]protocol.ContentMessage, len(prev.baseMsgs)+len(prev.tailMsgs)+len(deltaMsgs))
+			copy(combined, prev.baseMsgs)
+			copy(combined[len(prev.baseMsgs):], prev.tailMsgs)
+			copy(combined[len(prev.baseMsgs)+len(prev.tailMsgs):], deltaMsgs)
+			baseMsgs = combined
+		} else {
+			tailMsgs = make([]protocol.ContentMessage, len(prev.tailMsgs)+len(deltaMsgs))
+			copy(tailMsgs, prev.tailMsgs)
+			copy(tailMsgs[len(prev.tailMsgs):], deltaMsgs)
+		}
+	} else {
+		baseMsgs = deltaMsgs
+	}
+
 	entry := &cachedSession{
+		key:               key,
+		meta:              meta,
+		baseMsgs:          baseMsgs,
+		tailMsgs:          tailMsgs,
+		tailOffset:        nextTailOffset,
+		seq:               seq,
 		hasOpenTurn:       state.hasOpenTurn,
 		hasUnrecoveredErr: state.hasUnrecoveredErr,
 		lastErr:           state.lastErr,
@@ -204,18 +371,14 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 		entry.hasModTime = true
 		entry.modTime = info.ModTime()
 	}
-	if key, ok := adapters.NewFileStatKey(cleanPath, info); ok {
+	if hasKey {
 		if postInfo, postErr := f.Stat(); postErr == nil &&
 			postInfo.Size() == info.Size() &&
 			postInfo.ModTime().UnixNano() == info.ModTime().UnixNano() {
-			stored := *entry
-			stored.key = key
-			stored.rec = adapters.CloneSessionRecord(rec)
-			a.cache.Set(cleanPath, &stored)
+			a.cache.Set(cleanPath, entry)
 		}
 	}
-	a.applyStatus(rec, entry)
-	return rec, nil
+	return a.cloneOMPRec(filePath, entry, includeMessages), nil
 }
 
 type ompParseState struct {
@@ -296,6 +459,7 @@ func parseOMPLine(line string, rec *adapters.SessionRecord, seq *int64, state *o
 						Timestamp: ts,
 						Origin:    "local",
 					})
+					rec.UserMessageCount++
 					rec.LatestUserSeq = *seq
 				}
 			}
@@ -341,6 +505,7 @@ func parseOMPLine(line string, rec *adapters.SessionRecord, seq *int64, state *o
 			Origin:    "local",
 		})
 		if msg.Role == "user" {
+			rec.UserMessageCount++
 			rec.LatestUserSeq = *seq
 			if rec.Title == "" {
 				rec.Title = adapters.TruncatePreview(text, 60)

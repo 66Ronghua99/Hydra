@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
 )
@@ -134,23 +136,58 @@ func matchFullHydrationRow(tgt fullHydrationTarget, rowType, fullContent string,
 }
 
 func (a *Adapter) hydrateFullContents(compactPath string, targets []fullHydrationTarget) (map[int]hydratedFullRow, adapters.FileStatSnapshot, bool) {
+	hydrated, fullStat, stable, _, _, _ := a.hydrateFullContentsFrom(compactPath, targets, nil, "", 0, 0, true)
+	return hydrated, fullStat, stable
+}
+
+func (a *Adapter) hydrateFullContentsFrom(
+	compactPath string,
+	targets []fullHydrationTarget,
+	root *os.Root,
+	relFull string,
+	startOffset int64,
+	startLineNum int,
+	startAligned bool,
+) (map[int]hydratedFullRow, adapters.FileStatSnapshot, bool, int64, int, bool) {
 	if len(targets) == 0 {
-		return nil, adapters.FileStatSnapshot{}, true
+		return nil, adapters.FileStatSnapshot{}, true, startOffset, startLineNum, startAligned
 	}
-	fullPath := filepath.Join(filepath.Dir(compactPath), "transcript_full.jsonl")
-	f, fi, _, err := a.openRegularUnderBrain(fullPath)
+	var (
+		f   *os.File
+		fi  os.FileInfo
+		err error
+	)
+	if root != nil && relFull != "" {
+		f, err = root.OpenFile(relFull, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+		if err == nil {
+			fi, err = f.Stat()
+			if err != nil || !fi.Mode().IsRegular() {
+				_ = f.Close()
+				f = nil
+				err = errors.New("full transcript is not a regular file")
+			}
+		}
+	} else {
+		fullPath := filepath.Join(filepath.Dir(compactPath), "transcript_full.jsonl")
+		f, fi, _, err = a.openRegularUnderBrain(fullPath)
+	}
 	if err != nil {
-		return nil, adapters.FileStatSnapshot{}, true
+		return nil, adapters.FileStatSnapshot{}, true, 0, 0, false
 	}
 	defer f.Close()
+	a.fullHydrateScans.Add(1)
 	fullStat := adapters.SnapshotFileStat(fi)
 
 	byLine := make(map[int]fullHydrationTarget, len(targets))
 	byStep := make(map[int][]fullHydrationTarget, len(targets))
+	minNeededLine := 0
 	maxNeededLine := 0
 	remainingGenericSteps := 0
 	for _, tgt := range targets {
 		byLine[tgt.lineNum] = tgt
+		if minNeededLine == 0 || tgt.lineNum < minNeededLine {
+			minNeededLine = tgt.lineNum
+		}
 		if tgt.lineNum > maxNeededLine {
 			maxNeededLine = tgt.lineNum
 		}
@@ -162,11 +199,20 @@ func (a *Adapter) hydrateFullContents(compactPath string, targets []fullHydratio
 		}
 	}
 
-	hydrated := make(map[int]hydratedFullRow, len(targets))
-	reader := bufio.NewReaderSize(f, readBufSize)
+	lineNum := 0
+	curOffset := int64(0)
 	lineAligned := true
 	rewound := false
-	lineNum := 0
+	// Resume from the previously hydrated byte offset when all new targets lie after startLineNum.
+	if startAligned && startOffset > 0 && startLineNum > 0 && minNeededLine > startLineNum && fi.Size() >= startOffset {
+		if _, serr := f.Seek(startOffset, io.SeekStart); serr == nil {
+			lineNum = startLineNum
+			curOffset = startOffset
+		}
+	}
+
+	hydrated := make(map[int]hydratedFullRow, len(targets))
+	reader := bufio.NewReaderSize(f, readBufSize)
 
 	removeStepTarget := func(stepIdx, entryIdx int) {
 		cands := byStep[stepIdx]
@@ -230,12 +276,29 @@ func (a *Adapter) hydrateFullContents(compactPath string, targets []fullHydratio
 			}
 			tgt, wanted := byLine[lineNum]
 			if !wanted {
-				if derr := discardLine(reader); derr != nil {
+				skipped, endedNL, derr := discardLineCount(reader)
+				if !endedNL || derr != nil {
+					curOffset = 0
+					lineAligned = false
+					if startOffset > 0 && !rewound && len(byStep) > 0 {
+						rewound = true
+						if _, serr := f.Seek(0, io.SeekStart); serr == nil {
+							reader.Reset(f)
+							continue
+						}
+					}
 					break
 				}
+				curOffset += skipped
 				continue
 			}
-			rawLine, oversized, readErr := adapters.ReadLineCapped(reader, adapters.MaxJSONLLineBytes)
+			rawLine, consumed, endedNL, oversized, readErr := adapters.ReadLineCappedCount(reader, adapters.MaxJSONLLineBytes)
+			if endedNL {
+				curOffset += consumed
+			} else {
+				curOffset = 0
+				lineAligned = false
+			}
 			if !oversized && len(rawLine) > 0 {
 				line := bytes.TrimSpace(rawLine)
 				if len(line) > 0 {
@@ -274,6 +337,7 @@ func (a *Adapter) hydrateFullContents(compactPath string, targets []fullHydratio
 				}
 				if !rewound {
 					rewound = true
+					curOffset = 0
 					if _, serr := f.Seek(0, io.SeekStart); serr != nil {
 						break
 					}
@@ -318,18 +382,24 @@ func (a *Adapter) hydrateFullContents(compactPath string, targets []fullHydratio
 	stable := postErr == nil && fi != nil &&
 		postFI.Size() == fi.Size() &&
 		postFI.ModTime().UnixNano() == fi.ModTime().UnixNano()
-	return hydrated, fullStat, stable
+	if !lineAligned {
+		curOffset = 0
+		lineNum = 0
+	}
+	return hydrated, fullStat, stable, curOffset, lineNum, lineAligned
 }
 
-func discardLine(r *bufio.Reader) error {
+func discardLineCount(r *bufio.Reader) (int64, bool, error) {
+	var total int64
 	for {
-		_, err := r.ReadSlice('\n')
+		chunk, err := r.ReadSlice('\n')
+		total += int64(len(chunk))
 		if err == nil {
-			return nil
+			return total, true, nil
 		}
 		if errors.Is(err, bufio.ErrBufferFull) {
 			continue
 		}
-		return err
+		return total, false, err
 	}
 }

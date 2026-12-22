@@ -115,7 +115,8 @@ func (m *Manager) verifyLiveTmuxPane(ctx context.Context, adapter adapters.Agent
 	if m.tmux == nil || adapter == nil || strings.TrimSpace(cs.paneID) == "" {
 		return false, false
 	}
-	panes, err := m.tmux.ListPanes(ctx)
+	// Per [W2-3], write-path pane verification MUST bypass cached tmux state.
+	panes, err := m.listTmuxPanesFresh(ctx)
 	if err != nil {
 		return false, false
 	}

@@ -43,6 +43,7 @@ func (m *Manager) SetBotSessionResolver(worktreeDir string, fn func(agentType, s
 	m.managedWorktreeDir = cleaned
 	m.botSessionResolver = fn
 	m.lifeMu.Unlock()
+	m.invalidateAdapterCaches()
 }
 
 func (m *Manager) isBotSession(agentType, sessionID string) bool {
@@ -98,6 +99,7 @@ func (m *Manager) AddManagedWorktreeDirs(dirs ...string) {
 			m.extraManagedWorktrees = append(m.extraManagedWorktrees, cleaned)
 		}
 	}
+	m.invalidateAdapterCaches()
 }
 
 func (m *Manager) managedWorktreeDirsLocked() []string {

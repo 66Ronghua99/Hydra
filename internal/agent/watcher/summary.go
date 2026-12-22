@@ -20,7 +20,7 @@ func (m *Manager) handleTurnCompleted(ctx context.Context, cs cachedSession, st 
 	}
 	rec := cs.rec
 	key := m.runs.Key(rec.AgentType, rec.SessionID)
-	snap := m.samplePresence(ctx, cs.paneID)
+	snap := m.samplePresence(ctx, cs.paneID, false)
 	decision := presence.EvaluateTurnCompletion(st.LastOrigin, st.Watched, snap, int64(m.cfg.IdleThresholdSec))
 	if decision == presence.DecisionNotifyNow {
 		m.cancelGraceTimer(key)
@@ -107,7 +107,7 @@ func (m *Manager) startGraceTimer(
 			return
 		}
 
-		afterSnap := m.samplePresence(graceCtx, curCS.paneID)
+		afterSnap := m.samplePresence(graceCtx, curCS.paneID, true)
 		if graceCtx.Err() != nil {
 			return
 		}
@@ -188,10 +188,10 @@ func (m *Manager) graceParentCtx(fallback context.Context) context.Context {
 
 // samplePresence queries live tmux pane state for paneID (when present) so
 // EvaluateAfterGrace compares fresh post-grace activity against pre-grace activity.
-func (m *Manager) samplePresence(ctx context.Context, paneID string) presence.ActivitySnapshot {
+func (m *Manager) samplePresence(ctx context.Context, paneID string, freshDesktop bool) presence.ActivitySnapshot {
 	snap := presence.ActivitySnapshot{}
 	if paneID != "" && m.tmux != nil {
-		if panes, err := m.tmux.ListPanes(ctx); err == nil {
+		if panes, err := m.listTmuxPanesFresh(ctx); err == nil {
 			for _, p := range panes {
 				if p.PaneID == paneID {
 					snap.HasTmux = true
@@ -202,11 +202,21 @@ func (m *Manager) samplePresence(ctx context.Context, paneID string) presence.Ac
 			}
 		}
 	}
+	var (
+		idle int64
+		ok   bool
+	)
 	if m.sampleDesktopIdle != nil {
-		if idle, ok := m.sampleDesktopIdle(ctx); ok {
-			snap.HasDesktopHID = true
-			snap.DesktopIdleSec = idle
-		}
+		// Honor test-injected desktop idle hook directly.
+		idle, ok = m.sampleDesktopIdle(ctx)
+	} else if freshDesktop {
+		idle, ok = presence.SampleDesktopIdleSecFresh(ctx)
+	} else {
+		idle, ok = presence.SampleDesktopIdleSec(ctx)
+	}
+	if ok {
+		snap.HasDesktopHID = true
+		snap.DesktopIdleSec = idle
 	}
 	return snap
 }

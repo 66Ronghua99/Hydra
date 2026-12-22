@@ -185,7 +185,13 @@ func workspacePaths(urisRaw string) []string {
 	return out
 }
 
-func selectWorkspacePath(ctx context.Context, paths []string, allowedRoots []string) string {
+func selectWorkspacePathWithMatcher(paths []string, matcher *adapters.AllowedPathMatcher) string {
+	if len(paths) == 0 {
+		return ""
+	}
+	if len(paths) == 1 {
+		return paths[0]
+	}
 	// Keep only the most specific (leaf) workspace paths so an ancestor such as $HOME
 	// does not shadow a nested project or sensitive/internal directory (e.g. ~/.hydra/...).
 	leaves := make([]string, 0, len(paths))
@@ -202,7 +208,7 @@ func selectWorkspacePath(ctx context.Context, paths []string, allowedRoots []str
 		}
 	}
 	for _, p := range leaves {
-		if adapters.IsProjectPathAllowedInContext(ctx, p, allowedRoots) {
+		if matcher != nil && matcher.Allowed(p) {
 			return p
 		}
 	}
@@ -210,6 +216,10 @@ func selectWorkspacePath(ctx context.Context, paths []string, allowedRoots []str
 		return leaves[0]
 	}
 	return ""
+}
+
+func selectWorkspacePath(ctx context.Context, paths []string, allowedRoots []string) string {
+	return selectWorkspacePathWithMatcher(paths, adapters.NewAllowedPathMatcher(ctx, allowedRoots))
 }
 
 func isSubpath(parent, candidate string) bool {

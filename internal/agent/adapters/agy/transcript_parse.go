@@ -8,7 +8,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
@@ -51,6 +53,15 @@ type transcriptRow struct {
 }
 
 func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, error) {
+	return a.parseSessionFile(filePath, true)
+}
+
+// ParseSessionMetadata returns lightweight session metadata without cloning rec.Messages.
+func (a *Adapter) ParseSessionMetadata(filePath string) (*adapters.SessionRecord, error) {
+	return a.parseSessionFile(filePath, false)
+}
+
+func (a *Adapter) parseSessionFile(filePath string, includeMessages bool) (*adapters.SessionRecord, error) {
 	cleanPath := filepath.Clean(filePath)
 	f, info, fromOrca, err := a.openRegularUnderBrain(filePath)
 	if err != nil {
@@ -66,45 +77,244 @@ func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, er
 		fullPath := filepath.Join(filepath.Dir(cleanPath), "transcript_full.jsonl")
 		fullStat = a.statRegularUnderBrain(fullPath)
 	}
+	var logsDirInode uint64
+	if li, lerr := os.Lstat(filepath.Dir(cleanPath)); lerr == nil && li.IsDir() && li.Mode()&os.ModeSymlink == 0 {
+		logsDirInode = adapters.FileInfoInode(li)
+	}
+	return a.parseOpenFile(f, nil, "", filePath, cleanPath, info, key, hasKey, fullStat, logsDirInode, fromOrca, isFullTranscript, includeMessages)
+}
+
+func (a *Adapter) parseSessionFileFromRoot(
+	root *os.Root,
+	relTarget, relFull, filePath string,
+	lstatInfo os.FileInfo,
+	fullStat adapters.FileStatSnapshot,
+	logsDirInode uint64,
+	fromOrca, isFullTranscript, includeMessages bool,
+) (*adapters.SessionRecord, error) {
+	cleanPath := filepath.Clean(filePath)
+	key, hasKey := adapters.NewFileStatKey(cleanPath, lstatInfo)
 	if hasKey {
 		if entry, hit := a.cache.Get(cleanPath); hit &&
 			entry.key == key &&
 			entry.fromOrca == fromOrca &&
-			entry.fullStat == fullStat {
-			rec := adapters.CloneSessionRecord(entry.rec)
-			rec.FilePath = filePath
-			return rec, nil
+			entry.fullStat == fullStat &&
+			(logsDirInode == 0 || entry.logsDirInode == logsDirInode) {
+			return entry.toRecord(filePath, includeMessages), nil
+		}
+	}
+
+	f, err := root.OpenFile(relTarget, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		a.cache.Delete(cleanPath)
+		return nil, err
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		a.cache.Delete(cleanPath)
+		if err != nil {
+			return nil, err
+		}
+		return nil, errors.New("transcript path is not a regular file")
+	}
+	key, hasKey = adapters.NewFileStatKey(cleanPath, info)
+	return a.parseOpenFile(f, root, relFull, filePath, cleanPath, info, key, hasKey, fullStat, logsDirInode, fromOrca, isFullTranscript, includeMessages)
+}
+
+const agyMaxTailMsgsBeforeConsolidate = 256
+
+func (a *Adapter) parseOpenFile(
+	f *os.File,
+	root *os.Root,
+	relFull, filePath, cleanPath string,
+	info os.FileInfo,
+	key adapters.FileStatKey,
+	hasKey bool,
+	fullStat adapters.FileStatSnapshot,
+	logsDirInode uint64,
+	fromOrca, isFullTranscript, includeMessages bool,
+) (*adapters.SessionRecord, error) {
+	var prev *cachedSession
+	if hasKey {
+		if entry, hit := a.cache.Get(cleanPath); hit {
+			if entry.key == key && entry.fromOrca == fromOrca && entry.fullStat == fullStat {
+				return entry.toRecord(filePath, includeMessages), nil
+			}
+			prev = entry
 		}
 	}
 
 	a.parseCount.Add(1)
+
+	// Incremental byte-offset tail fast path: same inode, file strictly grew past a
+	// newline-terminated cached offset, and transcript_full.jsonl was not rewritten
+	// (or has no unresolved historical hydration entries).
+	canTail := prev != nil &&
+		hasKey &&
+		prev.fromOrca == fromOrca &&
+		prev.tailOffset > 0 &&
+		prev.key.Inode != 0 &&
+		prev.key.Inode == key.Inode &&
+		key.Size > prev.tailOffset &&
+		(isFullTranscript ||
+			prev.fullStat == fullStat ||
+			(prev.unresolvedHydrationCount == 0 &&
+				(!prev.fullStat.Exists || (fullStat.Exists && fullStat.Inode == prev.fullStat.Inode && fullStat.Size >= prev.fullStat.Size))))
+
+	if canTail {
+		if _, serr := f.Seek(prev.tailOffset, io.SeekStart); serr == nil {
+			a.tailParseCount.Add(1)
+			deltaBytes := key.Size - prev.tailOffset
+			bufSz := readBufSize
+			if deltaBytes+256 < int64(bufSz) {
+				bufSz = int(deltaBytes) + 256
+				if bufSz < 4096 {
+					bufSz = 4096
+				}
+			}
+			rec := prev.meta
+			rec.FilePath = filePath
+			rec.Messages = nil
+			if info != nil && info.ModTime().Unix() > rec.UpdatedAt {
+				rec.UpdatedAt = info.ModTime().Unix()
+			}
+			entries, needHydration, consumedBytes, endedCleanNL, newLineNum, newPendingTools, err := scanTranscriptEntriesFromSized(f, &rec, prev.lineNum, prev.pendingToolCalls, bufSz)
+			if err != nil {
+				return nil, err
+			}
+			hydrationStable := true
+			newFullStat := fullStat
+			newFullOffset := prev.fullOffset
+			newFullLineNum := prev.fullLineNum
+			newFullAligned := prev.fullLineAligned
+			unresolved := prev.unresolvedHydrationCount
+
+			if needHydration && !isFullTranscript {
+				var addUnresolved int
+				newFullStat, hydrationStable, addUnresolved, newFullOffset, newFullLineNum, newFullAligned = a.hydrateParsedEntriesFrom(
+					filePath, entries, root, relFull, prev.fullOffset, prev.fullLineNum, prev.fullLineAligned,
+				)
+				unresolved += addUnresolved
+			}
+
+			projState := agyProjectState{
+				seq:               prev.seq,
+				hasUnrecoveredErr: prev.hasUnrecoveredErr,
+				lastErr:           prev.lastErr,
+				lastErrAt:         prev.lastErrAt,
+			}
+			projectTranscriptEntriesInto(&rec, entries, &projState)
+			deltaMsgs := rec.Messages
+			rec.Messages = nil
+
+			// Zero-copy sharing of immutable prev.baseMsgs; only copy tiny prev.tailMsgs.
+			baseMsgs := prev.baseMsgs
+			var tailMsgs []protocol.ContentMessage
+			if len(deltaMsgs) == 0 {
+				tailMsgs = prev.tailMsgs
+			} else if len(prev.tailMsgs)+len(deltaMsgs) > agyMaxTailMsgsBeforeConsolidate {
+				combined := make([]protocol.ContentMessage, len(prev.baseMsgs)+len(prev.tailMsgs)+len(deltaMsgs))
+				copy(combined, prev.baseMsgs)
+				copy(combined[len(prev.baseMsgs):], prev.tailMsgs)
+				copy(combined[len(prev.baseMsgs)+len(prev.tailMsgs):], deltaMsgs)
+				baseMsgs = combined
+				tailMsgs = nil
+			} else {
+				tailMsgs = make([]protocol.ContentMessage, len(prev.tailMsgs)+len(deltaMsgs))
+				copy(tailMsgs, prev.tailMsgs)
+				copy(tailMsgs[len(prev.tailMsgs):], deltaMsgs)
+			}
+
+			stored := &cachedSession{
+				key:                      key,
+				fullStat:                 newFullStat,
+				logsDirInode:             logsDirInode,
+				fromOrca:                 fromOrca,
+				meta:                     rec,
+				baseMsgs:                 baseMsgs,
+				tailMsgs:                 tailMsgs,
+				lineNum:                  newLineNum,
+				pendingToolCalls:         slices.Clone(newPendingTools),
+				seq:                      projState.seq,
+				hasUnrecoveredErr:        projState.hasUnrecoveredErr,
+				lastErr:                  projState.lastErr,
+				lastErrAt:                projState.lastErrAt,
+				unresolvedHydrationCount: unresolved,
+				fullOffset:               newFullOffset,
+				fullLineNum:              newFullLineNum,
+				fullLineAligned:          newFullAligned,
+			}
+			if endedCleanNL {
+				stored.tailOffset = prev.tailOffset + consumedBytes
+			}
+			if hydrationStable {
+				if postInfo, postErr := f.Stat(); postErr == nil &&
+					postInfo.Size() == info.Size() &&
+					postInfo.ModTime().UnixNano() == info.ModTime().UnixNano() {
+					a.cache.Set(cleanPath, stored)
+				}
+			}
+			return stored.toRecord(filePath, includeMessages), nil
+		}
+		_, _ = f.Seek(0, io.SeekStart)
+	}
+
+	a.fullParseCount.Add(1)
 	rec := a.newSessionRecord(filePath, info, fromOrca)
 
-	entries, needHydration, err := scanTranscriptEntries(f, rec)
+	entries, needHydration, consumedBytes, endedCleanNL, lineNum, pendingTools, err := scanTranscriptEntriesFromSized(f, rec, 0, nil, readBufSize)
 	if err != nil {
 		return nil, err
 	}
 
 	hydrationStable := true
+	unresolved := 0
+	var fullOffset int64
+	fullLineNum := 0
+	fullAligned := false
 	if needHydration && !isFullTranscript {
-		fullStat, hydrationStable = a.hydrateParsedEntries(filePath, entries)
+		fullStat, hydrationStable, unresolved, fullOffset, fullLineNum, fullAligned = a.hydrateParsedEntriesFrom(
+			filePath, entries, root, relFull, 0, 0, true,
+		)
 	}
 
-	projectTranscriptEntries(rec, entries)
+	var projState agyProjectState
+	projectTranscriptEntriesInto(rec, entries, &projState)
 
+	baseMsgs := rec.Messages
+	meta := *rec
+	meta.Messages = nil
+	stored := &cachedSession{
+		key:                      key,
+		fullStat:                 fullStat,
+		logsDirInode:             logsDirInode,
+		fromOrca:                 fromOrca,
+		meta:                     meta,
+		baseMsgs:                 baseMsgs,
+		lineNum:                  lineNum,
+		pendingToolCalls:         slices.Clone(pendingTools),
+		seq:                      projState.seq,
+		hasUnrecoveredErr:        projState.hasUnrecoveredErr,
+		lastErr:                  projState.lastErr,
+		lastErrAt:                projState.lastErrAt,
+		unresolvedHydrationCount: unresolved,
+		fullOffset:               fullOffset,
+		fullLineNum:              fullLineNum,
+		fullLineAligned:          fullAligned,
+	}
+	if endedCleanNL {
+		stored.tailOffset = consumedBytes
+	}
 	if hasKey && hydrationStable {
 		if postInfo, postErr := f.Stat(); postErr == nil &&
 			postInfo.Size() == info.Size() &&
 			postInfo.ModTime().UnixNano() == info.ModTime().UnixNano() {
-			a.cache.Set(cleanPath, &cachedSession{
-				key:      key,
-				fullStat: fullStat,
-				fromOrca: fromOrca,
-				rec:      adapters.CloneSessionRecord(rec),
-			})
+			a.cache.Set(cleanPath, stored)
 		}
 	}
-	return rec, nil
+	return stored.toRecord(filePath, includeMessages), nil
 }
 
 func (a *Adapter) newSessionRecord(filePath string, info os.FileInfo, fromOrca bool) *adapters.SessionRecord {
@@ -137,14 +347,38 @@ func (a *Adapter) newSessionRecord(filePath string, info os.FileInfo, fromOrca b
 	return rec
 }
 
-func scanTranscriptEntries(r io.Reader, rec *adapters.SessionRecord) ([]parsedEntry, bool, error) {
-	reader := bufio.NewReaderSize(r, readBufSize)
+func scanTranscriptEntriesFrom(
+	r io.Reader,
+	rec *adapters.SessionRecord,
+	startLineNum int,
+	initialPendingTools []string,
+) ([]parsedEntry, bool, int64, bool, int, []string, error) {
+	return scanTranscriptEntriesFromSized(r, rec, startLineNum, initialPendingTools, readBufSize)
+}
+
+func scanTranscriptEntriesFromSized(
+	r io.Reader,
+	rec *adapters.SessionRecord,
+	startLineNum int,
+	initialPendingTools []string,
+	bufSize int,
+) ([]parsedEntry, bool, int64, bool, int, []string, error) {
+	if bufSize <= 0 {
+		bufSize = readBufSize
+	}
+	reader := bufio.NewReaderSize(r, bufSize)
 	var entries []parsedEntry
-	var pendingToolCalls []string
+	pendingToolCalls := slices.Clone(initialPendingTools)
 	needHydration := false
-	lineNum := 0
+	lineNum := startLineNum
+	var totalConsumed int64
+	endedCleanNL := true
 	for {
-		rawLine, oversized, readErr := adapters.ReadLineCapped(reader, adapters.MaxJSONLLineBytes)
+		rawLine, consumed, endedNL, oversized, readErr := adapters.ReadLineCappedCount(reader, adapters.MaxJSONLLineBytes)
+		totalConsumed += consumed
+		if consumed > 0 && !endedNL {
+			endedCleanNL = false
+		}
 		if len(rawLine) > 0 || oversized || readErr == nil {
 			lineNum++
 		}
@@ -186,10 +420,10 @@ func scanTranscriptEntries(r io.Reader, rec *adapters.SessionRecord) ([]parsedEn
 			if errors.Is(readErr, io.EOF) {
 				break
 			}
-			return nil, false, readErr
+			return nil, false, totalConsumed, false, lineNum, pendingToolCalls, readErr
 		}
 	}
-	return entries, needHydration, nil
+	return entries, needHydration, totalConsumed, endedCleanNL, lineNum, pendingToolCalls, nil
 }
 
 func decodeTranscriptRow(lineNum int, ts int64, row *transcriptRow, pendingToolCalls *[]string) (parsedEntry, bool, bool) {
@@ -296,7 +530,15 @@ func decodeTranscriptRow(lineNum int, ts int64, row *transcriptRow, pendingToolC
 	}
 }
 
-func (a *Adapter) hydrateParsedEntries(filePath string, entries []parsedEntry) (adapters.FileStatSnapshot, bool) {
+func (a *Adapter) hydrateParsedEntriesFrom(
+	filePath string,
+	entries []parsedEntry,
+	root *os.Root,
+	relFull string,
+	startOffset int64,
+	startLineNum int,
+	startAligned bool,
+) (adapters.FileStatSnapshot, bool, int, int64, int, bool) {
 	fullTargets := make([]fullHydrationTarget, 0, len(entries))
 	for i := range entries {
 		if entries[i].needsFullText || entries[i].needsFullAskArgs {
@@ -313,7 +555,9 @@ func (a *Adapter) hydrateParsedEntries(filePath string, entries []parsedEntry) (
 			})
 		}
 	}
-	hydrated, hydratedStat, stable := a.hydrateFullContents(filePath, fullTargets)
+	hydrated, hydratedStat, stable, nextOffset, nextLineNum, nextAligned := a.hydrateFullContentsFrom(
+		filePath, fullTargets, root, relFull, startOffset, startLineNum, startAligned,
+	)
 	if len(hydrated) > 0 {
 		for idx, h := range hydrated {
 			if h.hasContent && strings.TrimSpace(h.content) != "" {
@@ -324,31 +568,39 @@ func (a *Adapter) hydrateParsedEntries(filePath string, entries []parsedEntry) (
 			}
 		}
 	}
-	return hydratedStat, stable
+	unresolved := len(fullTargets) - len(hydrated)
+	if unresolved < 0 {
+		unresolved = 0
+	}
+	return hydratedStat, stable, unresolved, nextOffset, nextLineNum, nextAligned
 }
 
-func projectTranscriptEntries(rec *adapters.SessionRecord, entries []parsedEntry) {
-	var seq int64
-	hasUnrecoveredErr := false
-	var lastErr string
-	var lastErrAt int64
+type agyProjectState struct {
+	seq               int64
+	hasUnrecoveredErr bool
+	lastErr           string
+	lastErrAt         int64
+}
+
+func projectTranscriptEntriesInto(rec *adapters.SessionRecord, entries []parsedEntry, st *agyProjectState) {
 	for _, entry := range entries {
 		switch entry.rowType {
 		case "USER_INPUT":
 			c := adapters.AppendImageMarker(cleanAgyUserInput(entry.content), entry.imgCount)
 			if c != "" {
-				hasUnrecoveredErr = false
-				lastErr = ""
-				lastErrAt = 0
-				seq++
+				st.hasUnrecoveredErr = false
+				st.lastErr = ""
+				st.lastErrAt = 0
+				st.seq++
 				rec.Messages = append(rec.Messages, protocol.ContentMessage{
-					Seq:       seq,
+					Seq:       st.seq,
 					Role:      "user",
 					Markdown:  c,
 					Timestamp: entry.ts,
 					Origin:    "local",
 				})
-				rec.LatestUserSeq = seq
+				rec.UserMessageCount++
+				rec.LatestUserSeq = st.seq
 				if rec.Title == "" {
 					rec.Title = adapters.TruncatePreview(c, 60)
 				}
@@ -363,18 +615,18 @@ func projectTranscriptEntries(rec *adapters.SessionRecord, entries []parsedEntry
 				}
 			}
 			if c != "" {
-				hasUnrecoveredErr = false
-				lastErr = ""
-				lastErrAt = 0
-				seq++
+				st.hasUnrecoveredErr = false
+				st.lastErr = ""
+				st.lastErrAt = 0
+				st.seq++
 				rec.Messages = append(rec.Messages, protocol.ContentMessage{
-					Seq:       seq,
+					Seq:       st.seq,
 					Role:      "assistant",
 					Markdown:  c,
 					Timestamp: entry.ts,
 					Origin:    "local",
 				})
-				rec.LatestAssistantSeq = seq
+				rec.LatestAssistantSeq = st.seq
 				rec.LatestAssistantMarkdown = c
 			}
 		case "GENERIC":
@@ -383,30 +635,35 @@ func projectTranscriptEntries(rec *adapters.SessionRecord, entries []parsedEntry
 			}
 			c := cleanAgyAskQuestionReply(entry.content)
 			if c != "" {
-				hasUnrecoveredErr = false
-				lastErr = ""
-				lastErrAt = 0
-				seq++
+				st.hasUnrecoveredErr = false
+				st.lastErr = ""
+				st.lastErrAt = 0
+				st.seq++
 				rec.Messages = append(rec.Messages, protocol.ContentMessage{
-					Seq:       seq,
+					Seq:       st.seq,
 					Role:      "user",
 					Markdown:  c,
 					Timestamp: entry.ts,
 					Origin:    "local",
 				})
-				rec.LatestUserSeq = seq
+				rec.UserMessageCount++
+				rec.LatestUserSeq = st.seq
 			}
 		case "ERROR_MESSAGE":
 			// Content-Only Sync: never emit ERROR_MESSAGE into rec.Messages or advance seq.
-			hasUnrecoveredErr = true
-			lastErr = entry.content
-			lastErrAt = entry.ts
+			st.hasUnrecoveredErr = true
+			st.lastErr = entry.content
+			st.lastErrAt = entry.ts
 		}
 	}
-	if hasUnrecoveredErr {
+	if st.hasUnrecoveredErr {
 		rec.Status = "error"
-		rec.LastError = lastErr
-		rec.LastErrorAt = lastErrAt
+		rec.LastError = st.lastErr
+		rec.LastErrorAt = st.lastErrAt
+	} else {
+		rec.Status = "idle"
+		rec.LastError = ""
+		rec.LastErrorAt = 0
 	}
 }
 

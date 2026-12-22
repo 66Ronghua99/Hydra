@@ -260,7 +260,7 @@ func TestRunWatchLoopRegistersWatchesBeforeBaseline(t *testing.T) {
 	var calls []bool
 	done := make(chan error, 1)
 	go func() {
-		done <- mgr.runWatchLoop(ctx, 30*time.Millisecond, func(scanCtx context.Context, baseline bool) {
+		done <- mgr.runWatchLoop(ctx, 30*time.Millisecond, func(scanCtx context.Context, baseline bool, _ []string) {
 			mu.Lock()
 			calls = append(calls, baseline)
 			mu.Unlock()

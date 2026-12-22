@@ -15,7 +15,6 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
 	"github.com/66Ronghua99/Hydra/internal/agent/client"
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
-	"github.com/66Ronghua99/Hydra/internal/agent/presence"
 	"github.com/66Ronghua99/Hydra/internal/agent/promptinput"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
 	"github.com/66Ronghua99/Hydra/internal/agent/store"
@@ -25,7 +24,8 @@ import (
 
 const (
 	fsDebounceInterval     = 250 * time.Millisecond
-	fallbackScanInterval   = 5 * time.Second
+	fallbackScanInterval   = 30 * time.Second
+	watchTreeSyncInterval  = 45 * time.Second
 	pendingCreateExitGrace = 2 * time.Minute
 )
 
@@ -50,6 +50,19 @@ type TmuxBridge interface {
 	SendPrompt(ctx context.Context, paneID, text string) error
 	SendQuickKey(ctx context.Context, paneID, key string) error
 	CaptureTail(ctx context.Context, paneID string, lines int) (string, error)
+}
+
+// FreshTmuxBridge is optionally implemented by *tmux.Bridge so write/takeover
+// RPCs and presence checks can strictly bypass the short background TTL cache ([W2-3]).
+type FreshTmuxBridge interface {
+	ListPanesFresh(ctx context.Context) ([]tmux.PaneInfo, error)
+	InvalidateCache()
+}
+
+// AgentBinaryConfigurableTmuxBridge is optionally implemented by *tmux.Bridge
+// so ps inspection runs only when at least one pane matches an enabled CLI binary.
+type AgentBinaryConfigurableTmuxBridge interface {
+	SetAgentBinaries(binaries []string)
 }
 
 type cachedSession struct {
@@ -123,16 +136,17 @@ type Manager struct {
 	checkpoints *checkpoint.Manager
 	emit        EventSink
 
-	sampleDesktopIdle     func(ctx context.Context) (int64, bool)
-	auditFn               func(action, status, detail string)
-	nowFunc               func() time.Time
-	botSessionLookup      func(agentType, sessionID string) bool
-	internalPathLookup    func(projectPath string) bool
-	botSessionResolver    func(agentType, sessionID string) (workDir, projectRoot string, ok bool)
-	managedWorktreeDir    string
-	extraManagedWorktrees []string
-	debounceInterval      time.Duration
-	fallbackInterval      time.Duration
+	sampleDesktopIdle      func(ctx context.Context) (int64, bool)
+	auditFn                func(action, status, detail string)
+	nowFunc                func() time.Time
+	botSessionLookup       func(agentType, sessionID string) bool
+	internalPathLookup     func(projectPath string) bool
+	botSessionResolver     func(agentType, sessionID string) (workDir, projectRoot string, ok bool)
+	managedWorktreeDir     string
+	extraManagedWorktrees  []string
+	debounceInterval       time.Duration
+	fallbackInterval       time.Duration
+	watchTreeSyncPeriod    time.Duration
 
 	tmuxOpsMu     sync.Mutex
 	tmuxBusy      map[string]bool
@@ -195,25 +209,32 @@ func NewManager(
 		}
 	}
 	amap := make(map[string]adapters.AgentAdapter)
+	agentBins := make([]string, 0, len(list))
 	for _, a := range list {
 		if a == nil {
 			continue
 		}
 		if enabled[a.Name()] {
 			amap[a.Name()] = a
+			if bin := strings.TrimSpace(a.BinaryName()); bin != "" {
+				agentBins = append(agentBins, bin)
+			}
 		}
+	}
+	if cfgTB, ok := tb.(AgentBinaryConfigurableTmuxBridge); ok && len(agentBins) > 0 {
+		cfgTB.SetAgentBinaries(agentBins)
 	}
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &Manager{
-		cfg:                   cfg,
-		state:                 st,
-		tmux:                  tb,
-		runs:                  adapters.NewRunManager(),
-		adapters:              amap,
-		emit:                  emit,
-		sampleDesktopIdle:     presence.SampleDesktopIdleSec,
-		debounceInterval:      fsDebounceInterval,
-		fallbackInterval:      fallbackScanInterval,
+		cfg:                    cfg,
+		state:                  st,
+		tmux:                   tb,
+		runs:                   adapters.NewRunManager(),
+		adapters:               amap,
+		emit:                   emit,
+		debounceInterval:       fsDebounceInterval,
+		fallbackInterval:       fallbackScanInterval,
+		watchTreeSyncPeriod:    watchTreeSyncInterval,
 		tmuxBusy:              make(map[string]bool),
 		sessionOpBusy:         make(map[string]bool),
 		scanSem:               make(chan struct{}, 1),
@@ -543,13 +564,52 @@ func (m *Manager) Start(ctx context.Context) error {
 		m.bgWG.Wait()
 	}()
 
-	return m.runWatchLoop(runCtx, m.debounceInterval, func(scanCtx context.Context, baseline bool) {
+	return m.runWatchLoop(runCtx, m.debounceInterval, func(scanCtx context.Context, baseline bool, dirtyPaths []string) {
 		if baseline {
 			m.scanAllOrBaseline(scanCtx)
+		} else if len(dirtyPaths) > 0 {
+			m.scanDirty(scanCtx, dirtyPaths)
 		} else {
 			m.scanAll(scanCtx, false)
 		}
 	})
+}
+
+func (m *Manager) listTmuxPanesFresh(ctx context.Context) ([]tmux.PaneInfo, error) {
+	if m.tmux == nil {
+		return nil, nil
+	}
+	if fb, ok := m.tmux.(FreshTmuxBridge); ok {
+		return fb.ListPanesFresh(ctx)
+	}
+	return m.tmux.ListPanes(ctx)
+}
+
+func (m *Manager) invalidateTmuxCache() {
+	if m == nil || m.tmux == nil {
+		return
+	}
+	if fb, ok := m.tmux.(FreshTmuxBridge); ok {
+		fb.InvalidateCache()
+	}
+}
+
+func (m *Manager) invalidateAdapterCaches() {
+	if m == nil {
+		return
+	}
+	for _, a := range m.adapters {
+		if inv, ok := a.(adapters.CacheInvalidator); ok {
+			inv.InvalidateCaches()
+		}
+	}
+}
+
+// InvalidateCaches clears both tmux and adapter in-memory caches (e.g. when
+// AllowedRoots, managedWorktreeDirs, or EnabledCLIs are updated per [W2-3]).
+func (m *Manager) InvalidateCaches() {
+	m.invalidateTmuxCache()
+	m.invalidateAdapterCaches()
 }
 
 func (m *Manager) managedRunContext() (context.Context, bool) {
