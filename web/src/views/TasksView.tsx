@@ -14,18 +14,9 @@ import {
   Workflow,
 } from "lucide-react";
 import {
-  ActionListTaskGroups,
   type HydraClient,
-  type BotSummary,
-  type ListBotsResponse,
-  type ListTaskGroupsResponse,
-  type ListTasksResponse,
-  type ListWorktreesResponse,
   type MachineInfo,
   type SessionSummary,
-  type TaskGroupSummary,
-  type TaskMetricsResponse,
-  type TaskSummary,
   type VaultKeyManager,
   type WorktreeInfo,
 } from "@hydra/protocol";
@@ -37,20 +28,34 @@ import {
   BotGroupCard,
   ColdStartCard,
   GlobalBotsSection,
-  type SignedActionItem,
 } from "../components/tasks/BotRegistryPanels.js";
 import { NeedsYouBanner } from "../components/tasks/NeedsYouBanner.js";
 import { TaskGroupsAndStandaloneSection } from "../components/tasks/TaskGroupSection.js";
 import { TaskList } from "../components/tasks/TaskList.js";
+import { TasksScopeRail } from "../components/tasks/TasksScopeRail.js";
+import {
+  buildPendingGroupsByScope,
+  buildTaskCountByScope,
+  groupGlobalTasksByProject,
+  indexBotsByScopeAndId,
+  indexTasksById,
+  resolveActiveMachine,
+  resolveTaskScopes,
+  selectPendingApprovalGroups,
+  selectScopedBots,
+  selectScopedGroups,
+  selectScopedOpenAsks,
+  selectScopedTaskGroups,
+  selectScopedTasks,
+} from "../components/tasks/tasksSelectors.js";
+import { useTasksActions } from "../components/tasks/useTasksActions.js";
+import { useTasksData } from "../components/tasks/useTasksData.js";
 import { WorkflowGraphPanel } from "../components/tasks/workflow/WorkflowGraphPanel.js";
 import {
-  computeNeedsYouCount,
-  dispatchSignedTaskAction,
   filterVisibleTaskScopes,
   formatDuration,
   formatTaskStatus,
   getTaskStatusFilterOptions,
-  shouldRefreshTasksOnEvent,
   statusBadgeClass,
 } from "../components/tasks/tasksUtils.js";
 import { useTranslation } from "../i18n/index.js";
@@ -187,14 +192,10 @@ export function TasksView({
 }: Props) {
   const { t, locale } = useTranslation();
   const statusFilterOptions = useMemo(() => getTaskStatusFilterOptions(locale), [locale]);
-  const activeMachine = useMemo(() => {
-    if (machines.length === 0) return null;
-    if (selectedMachineId) {
-      const found = machines.find((m) => m.machine_id === selectedMachineId);
-      if (found) return found;
-    }
-    return machines.find((m) => m.online) ?? machines[0];
-  }, [machines, selectedMachineId]);
+  const activeMachine = useMemo(
+    () => resolveActiveMachine(machines, selectedMachineId),
+    [machines, selectedMachineId]
+  );
 
   const machineId = activeMachine?.machine_id ?? "";
 
@@ -211,17 +212,7 @@ export function TasksView({
     writeStoredTasksViewMode(next);
   }, []);
 
-  const [botsData, setBotsData] = useState<ListBotsResponse | null>(null);
-  const [tasksData, setTasksData] = useState<ListTasksResponse | null>(null);
-  const [taskGroups, setTaskGroups] = useState<TaskGroupSummary[]>([]);
   const [collapsedTaskGroups, setCollapsedTaskGroups] = useState<Record<string, boolean>>({});
-  const [worktrees, setWorktrees] = useState<WorktreeInfo[]>([]);
-  const activeWorktrees = useMemo(() => filterActiveWorktrees(worktrees), [worktrees]);
-  const [metrics, setMetrics] = useState<TaskMetricsResponse | null>(null);
-
-  const [loading, setLoading] = useState(false);
-  const [busyAction, setBusyAction] = useState(false);
-  const [err, setErr] = useState("");
   const [copiedPrompt, setCopiedPrompt] = useState(false);
   const [bulkTrustTarget, setBulkTrustTarget] = useState<string | null>(null);
 
@@ -241,7 +232,6 @@ export function TasksView({
     null
   );
 
-  const reqSeqRef = useRef(0);
   const copiedPromptTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -252,18 +242,8 @@ export function TasksView({
     };
   }, []);
 
-  const prevMachineIdRef = useRef(machineId);
-
-  // Reset scoped state cleanly when switching machines so Machine A data never leaks into Machine B.
-  useEffect(() => {
-    if (prevMachineIdRef.current === machineId) return;
-    prevMachineIdRef.current = machineId;
-    setBotsData(null);
-    setTasksData(null);
-    setTaskGroups([]);
+  const handleMachineSwitch = useCallback(() => {
     setCollapsedTaskGroups({});
-    setWorktrees([]);
-    setMetrics(null);
     setSelectedScope("");
     setGroupFilter("all");
     setDetailTaskId(null);
@@ -272,166 +252,41 @@ export function TasksView({
     setConfirmArchive(false);
     setConfirmCancelGroupId(null);
     setGlobalBotsExpandedOverride(null);
-  }, [machineId]);
+  }, []);
 
-  const refreshAll = useCallback(async () => {
-    if (!machineId || !activeMachine?.online) return;
-    const seq = ++reqSeqRef.current;
-    setLoading(true);
-    setErr("");
-    try {
-      const [bResp, tResp, tgResp, mResp, wResp] = await Promise.all([
-        client.rpc<ListBotsResponse>(machineId, "list_bots", {}),
-        client.rpc<ListTasksResponse>(machineId, "list_tasks", { scope: "all", limit: 300 }),
-        client.rpc<ListTaskGroupsResponse>(machineId, ActionListTaskGroups, { scope: "all" }),
-        client.rpc<TaskMetricsResponse>(machineId, "get_task_metrics", {
-          project_root: selectedScope || undefined,
-        }),
-        client.rpc<ListWorktreesResponse>(machineId, "list_worktrees", {
-          project_root: selectedScope || undefined,
-        }),
-      ]);
-      if (seq !== reqSeqRef.current) return;
-      if (bResp.error) setErr(bResp.error.message);
-      else if (bResp.payload) setBotsData(bResp.payload);
+  const {
+    botsData,
+    tasksData,
+    taskGroups,
+    worktrees,
+    metrics,
+    loading,
+    err,
+    setErr,
+    refreshAll,
+  } = useTasksData({
+    client,
+    machineId,
+    machineOnline: Boolean(activeMachine?.online),
+    selectedScope,
+    onNeedsYouCountChange,
+    onMachineSwitch: handleMachineSwitch,
+    t,
+  });
 
-      if (tResp.error) setErr(tResp.error.message);
-      else if (tResp.payload) setTasksData(tResp.payload);
+  const activeWorktrees = useMemo(() => filterActiveWorktrees(worktrees), [worktrees]);
 
-      if (tgResp.error) setErr(tgResp.error.message);
-      else if (tgResp.payload) setTaskGroups(tgResp.payload.groups ?? []);
+  const { busyAction, sendSigned, sendSignedBatch } = useTasksActions({
+    client,
+    vault,
+    machineId,
+    refreshAll,
+    onRequestUnlock,
+    setErr,
+    t,
+  });
 
-      if (tResp.payload && tgResp.payload) {
-        onNeedsYouCountChange?.(
-          computeNeedsYouCount(tResp.payload.open_asks ?? [], tgResp.payload.groups ?? [])
-        );
-      }
-
-      if (mResp.payload) setMetrics(mResp.payload);
-      if (wResp.payload) setWorktrees(wResp.payload.worktrees ?? []);
-    } catch (e) {
-      if (seq !== reqSeqRef.current) return;
-      setErr(e instanceof Error ? e.message : t("tasks.loadFailed"));
-    } finally {
-      if (seq === reqSeqRef.current) {
-        setLoading(false);
-      }
-    }
-  }, [client, machineId, activeMachine?.online, selectedScope, onNeedsYouCountChange, t]);
-
-  useEffect(() => {
-    void refreshAll();
-  }, [refreshAll]);
-
-  // Debounced live refresh scoped strictly to the active machine's ephemeral task.* / task_group.updated / bot.registry events.
-  useEffect(() => {
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const unsub = client.subscribeEvent((frame) => {
-      if (frame.type !== "event") return;
-      if (frame.machine_id && frame.machine_id !== machineId) return;
-      if (shouldRefreshTasksOnEvent(frame.action)) {
-        if (timer !== null) clearTimeout(timer);
-        timer = setTimeout(() => {
-          timer = null;
-          void refreshAll();
-        }, 250);
-      }
-    });
-    return () => {
-      unsub();
-      if (timer !== null) clearTimeout(timer);
-    };
-  }, [client, machineId, refreshAll]);
-
-  const sendSigned = async (action: string, payload: unknown) => {
-    if (!machineId) return;
-    if (!vault.isUnlocked()) {
-      onRequestUnlock();
-      return;
-    }
-    setBusyAction(true);
-    setErr("");
-    try {
-      const res = await dispatchSignedTaskAction({
-        client,
-        vault,
-        machineId,
-        action,
-        payload,
-        onRequestUnlock,
-      });
-      if (!res.ok) {
-        if (res.error) setErr(res.error);
-        return;
-      }
-      await refreshAll();
-    } finally {
-      setBusyAction(false);
-    }
-  };
-
-  const sendSignedBatch = async (actions: SignedActionItem[]) => {
-    if (!machineId || actions.length === 0) return;
-    if (!vault.isUnlocked()) {
-      onRequestUnlock();
-      return;
-    }
-    setBusyAction(true);
-    setErr("");
-    const failures: string[] = [];
-    let succeeded = 0;
-    try {
-      for (const item of actions) {
-        const res = await dispatchSignedTaskAction({
-          client,
-          vault,
-          machineId,
-          action: item.action,
-          payload: item.payload,
-          onRequestUnlock,
-        });
-        if (res.ok) {
-          succeeded++;
-        } else {
-          if (!vault.isUnlocked()) break;
-          if (res.error) failures.push(res.error);
-        }
-      }
-      if (failures.length > 0) {
-        setErr(
-          failures.length === 1
-            ? failures[0]
-            : t("tasks.batchFailed", {
-                failed: failures.length,
-                total: actions.length,
-                first: failures[0],
-              })
-        );
-      }
-      if (succeeded > 0 || failures.length === 0) {
-        await refreshAll();
-      }
-    } finally {
-      setBusyAction(false);
-    }
-  };
-
-  const scopes = useMemo(() => {
-    const raw = botsData?.scopes ?? [];
-    if (raw.length === 0) {
-      return [
-        {
-          scope_root: "",
-          name: "Global",
-          is_git_repo: false,
-          bot_count: 0,
-          running_tasks: 0,
-          needs_you_count: 0,
-        },
-      ];
-    }
-    return raw;
-  }, [botsData]);
+  const scopes = useMemo(() => resolveTaskScopes(botsData), [botsData]);
 
   const allTasks = tasksData?.tasks ?? [];
   const allOpenAsks = tasksData?.open_asks ?? [];
@@ -444,118 +299,58 @@ export function TasksView({
     [scopes, allTasks, taskGroups, selectedScope]
   );
 
-  const taskCountByScope = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const t of allTasks) {
-      if (!t.project_root) continue;
-      map.set(t.project_root, (map.get(t.project_root) ?? 0) + 1);
-    }
-    return map;
-  }, [allTasks]);
+  const taskCountByScope = useMemo(() => buildTaskCountByScope(allTasks), [allTasks]);
 
   const isGlobalView = selectedScope === "";
 
   const scopedBots = useMemo(
-    () => (isGlobalView ? allBots : allBots.filter((b) => b.scope_root === selectedScope)),
-    [allBots, isGlobalView, selectedScope]
+    () => selectScopedBots(allBots, selectedScope),
+    [allBots, selectedScope]
   );
 
   const scopedGroups = useMemo(
-    () => allGroups.filter((g) => g.scope_root === selectedScope),
+    () => selectScopedGroups(allGroups, selectedScope),
     [allGroups, selectedScope]
   );
 
   const scopedTaskGroups = useMemo(
-    () =>
-      isGlobalView
-        ? taskGroups
-        : taskGroups.filter((g) => g.project_root === selectedScope),
-    [taskGroups, isGlobalView, selectedScope]
+    () => selectScopedTaskGroups(taskGroups, selectedScope),
+    [taskGroups, selectedScope]
   );
 
   const allPendingApprovalGroups = useMemo(
-    () => taskGroups.filter((g) => g.status === "pending_approval"),
+    () => selectPendingApprovalGroups(taskGroups),
     [taskGroups]
   );
 
   const scopedPendingApprovalGroups = useMemo(
-    () => scopedTaskGroups.filter((g) => g.status === "pending_approval"),
+    () => selectPendingApprovalGroups(scopedTaskGroups),
     [scopedTaskGroups]
   );
 
-  const pendingGroupsByScope = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const g of allPendingApprovalGroups) {
-      map.set(g.project_root, (map.get(g.project_root) ?? 0) + 1);
-    }
-    return map;
-  }, [allPendingApprovalGroups]);
+  const pendingGroupsByScope = useMemo(
+    () => buildPendingGroupsByScope(allPendingApprovalGroups),
+    [allPendingApprovalGroups]
+  );
 
-  const scopedTasks = useMemo(() => {
-    let list = isGlobalView
-      ? allTasks
-      : allTasks.filter((t) => t.project_root === selectedScope);
-    if (statusFilter !== "all") {
-      list = list.filter((t) => t.status === statusFilter);
-    }
-    if (!isGlobalView && groupFilter !== "all") {
-      list = list.filter((t) => t.group_id === groupFilter);
-    }
-    return list;
-  }, [allTasks, isGlobalView, selectedScope, statusFilter, groupFilter]);
+  const scopedTasks = useMemo(
+    () => selectScopedTasks(allTasks, selectedScope, statusFilter, groupFilter),
+    [allTasks, selectedScope, statusFilter, groupFilter]
+  );
 
-  const scopedOpenAsks = useMemo(() => {
-    if (isGlobalView) return allOpenAsks;
-    const taskIds = new Set(
-      allTasks.filter((t) => t.project_root === selectedScope).map((t) => t.id)
-    );
-    return allOpenAsks.filter((a) => taskIds.has(a.task_id));
-  }, [allOpenAsks, allTasks, isGlobalView, selectedScope]);
+  const scopedOpenAsks = useMemo(
+    () => selectScopedOpenAsks(allOpenAsks, allTasks, selectedScope),
+    [allOpenAsks, allTasks, selectedScope]
+  );
 
-  const taskById = useMemo(() => {
-    const map = new Map<string, TaskSummary>();
-    for (const t of allTasks) map.set(t.id, t);
-    return map;
-  }, [allTasks]);
+  const taskById = useMemo(() => indexTasksById(allTasks), [allTasks]);
 
-  const botById = useMemo(() => {
-    const map = new Map<string, BotSummary>();
-    for (const b of scopedBots) map.set(`${b.scope_root}|${b.id}`, b);
-    return map;
-  }, [scopedBots]);
+  const botById = useMemo(() => indexBotsByScopeAndId(scopedBots), [scopedBots]);
 
-  const globalTasksByProject = useMemo(() => {
-    const map = new Map<
-      string,
-      { name: string; root: string; tasks: TaskSummary[]; groups: TaskGroupSummary[] }
-    >();
-    for (const tItem of scopedTasks) {
-      const key = tItem.project_root || "";
-      const cur = map.get(key) ?? {
-        name: tItem.project_root ? tItem.project_name || tItem.project_root : t("common.global"),
-        root: key,
-        tasks: [],
-        groups: [],
-      };
-      cur.tasks.push(tItem);
-      map.set(key, cur);
-    }
-    for (const g of taskGroups) {
-      const key = g.project_root || "";
-      const existing = map.get(key);
-      if (existing) {
-        existing.groups.push(g);
-      } else if (statusFilter === "all") {
-        map.set(key, {
-          name: g.project_root ? g.project_name || g.project_root : t("common.global"),
-          root: key,
-          tasks: [],
-          groups: [g],
-        });
-      }
-    }
-    return Array.from(map.values());
-  }, [scopedTasks, taskGroups, statusFilter, t]);
+  const globalTasksByProject = useMemo(
+    () => groupGlobalTasksByProject(scopedTasks, taskGroups, statusFilter, t("common.global")),
+    [scopedTasks, taskGroups, statusFilter, t]
+  );
 
   const copyInitPrompt = () => {
     const text =
@@ -764,71 +559,19 @@ export function TasksView({
       {/* Main 2-column layout inside standalone Tasks Tab: Scope Rail + Content */}
       <div className="flex-1 min-h-0 flex flex-col md:flex-row overflow-hidden">
         {/* Left/Top Scope Navigation Rail (Global + Active Projects/Git Repos) */}
-        <aside
-          aria-label={t("tasks.scopes.aria")}
-          className="md:w-56 shrink-0 border-b md:border-b-0 md:border-r border-line-subtle bg-surface-subtle p-2 flex md:flex-col gap-1 overflow-x-auto md:overflow-y-auto"
-        >
-          {visibleScopes.map((sc) => {
-            const active = selectedScope === sc.scope_root;
-            const isGlob = sc.scope_root === "";
-            const scopeNeedsYou = isGlob
-              ? computeNeedsYouCount(allOpenAsks, taskGroups)
-              : sc.needs_you_count + (pendingGroupsByScope.get(sc.scope_root) ?? 0);
-            const scopeTaskCount = isGlob
-              ? allTasks.length
-              : (taskCountByScope.get(sc.scope_root) ?? 0);
-            return (
-              <button
-                key={sc.scope_root || "__global"}
-                type="button"
-                title={t("tasks.scopes.tooltip", {
-                  tasks: scopeTaskCount,
-                  taskUnit:
-                    scopeTaskCount === 1
-                      ? t("tasks.scopes.taskSingular")
-                      : t("tasks.scopes.taskPlural"),
-                  bots: sc.bot_count,
-                  botUnit:
-                    sc.bot_count === 1
-                      ? t("tasks.scopes.botSingular")
-                      : t("tasks.scopes.botPlural"),
-                })}
-                onClick={() => {
-                  setSelectedScope(sc.scope_root);
-                  setGroupFilter("all");
-                }}
-                className={`shrink-0 md:w-full flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-xs transition ${
-                  active
-                    ? "bg-active text-fg font-medium"
-                    : "text-fg-muted hover:bg-hover hover:text-fg-secondary"
-                }`}
-              >
-                <span className="flex items-center gap-2 min-w-0">
-                  {isGlob ? (
-                    <Globe className="h-3.5 w-3.5 text-accent-text shrink-0" />
-                  ) : (
-                    <FolderGit2 className="h-3.5 w-3.5 text-success shrink-0" />
-                  )}
-                  <span className="truncate">{isGlob ? t("common.global") : sc.name}</span>
-                </span>
-                <span className="flex items-center gap-1 shrink-0">
-                  {sc.running_tasks > 0 && (
-                    <span
-                      title={t("tasks.scopes.runningTitle", { count: sc.running_tasks })}
-                      className="h-1.5 w-1.5 rounded-full bg-info-solid animate-pulse"
-                    />
-                  )}
-                  {scopeNeedsYou > 0 && (
-                    <span className="rounded-full bg-warning-subtle border border-warning-line px-1.5 py-0.5 text-[10px] font-semibold text-warning tabular-nums">
-                      {scopeNeedsYou}
-                    </span>
-                  )}
-                  <span className="text-[10px] text-fg-muted tabular-nums">{scopeTaskCount}</span>
-                </span>
-              </button>
-            );
-          })}
-        </aside>
+        <TasksScopeRail
+          visibleScopes={visibleScopes}
+          selectedScope={selectedScope}
+          allTasksCount={allTasks.length}
+          allOpenAsks={allOpenAsks}
+          taskGroups={taskGroups}
+          taskCountByScope={taskCountByScope}
+          pendingGroupsByScope={pendingGroupsByScope}
+          onSelectScope={(scopeRoot) => {
+            setSelectedScope(scopeRoot);
+            setGroupFilter("all");
+          }}
+        />
 
         {/* Right Main Content */}
         <div
