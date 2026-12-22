@@ -20,6 +20,7 @@ import (
 
 	"github.com/66Ronghua99/Hydra/internal/crypto"
 	"github.com/66Ronghua99/Hydra/internal/hub/auth"
+	"github.com/66Ronghua99/Hydra/internal/hub/compress"
 	"github.com/66Ronghua99/Hydra/internal/hub/notify"
 	"github.com/66Ronghua99/Hydra/internal/hub/relay"
 	"github.com/66Ronghua99/Hydra/internal/hub/security"
@@ -251,7 +252,7 @@ func runServe(args []string) {
 
 	secCfg.Audit = st
 	secCfg.ClientIPFunc = authSvc.ClientIP
-	securedHandler, err := security.Wrap(secCfg, mux)
+	securedHandler, err := security.Wrap(secCfg, compress.Wrap(mux))
 	if err != nil {
 		log.Fatalf("init hub security middleware: %v", err)
 	}

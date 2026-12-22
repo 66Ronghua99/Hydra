@@ -40,9 +40,9 @@ const (
 	selfUpdateRPCTimeout      = 6*time.Minute + 15*time.Second
 	streamSessionTimeout      = 8 * time.Second
 	notifyTimeout         = 15 * time.Second
-	clientSendBuffer         = 64
-	clientWriteTimeout       = 5 * time.Second
-	clientCompressionThreshold = 256 << 10
+	clientSendBuffer           = 64
+	clientWriteTimeout         = 5 * time.Second
+	clientCompressionThreshold = 8 << 10
 )
 
 var (
