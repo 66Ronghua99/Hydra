@@ -706,3 +706,23 @@ func TestHubSettingsRoundTripOverwriteAndValidation(t *testing.T) {
 		t.Fatalf("GetHubSetting overwrite mismatch: got (%q, %d), want (%q, %d)", gotVal, gotTS, secondVal, 1700000200)
 	}
 }
+
+func TestHubStoreEnforcesSynchronousFullAndForeignKeys(t *testing.T) {
+	s := openTestStore(t)
+
+	var syncMode int
+	if err := s.db.QueryRow(`PRAGMA synchronous`).Scan(&syncMode); err != nil {
+		t.Fatalf("PRAGMA synchronous: %v", err)
+	}
+	if syncMode != 2 { // FULL = 2
+		t.Fatalf("security invariant [S3-1]: hub.db MUST maintain synchronous=FULL (2), got %d", syncMode)
+	}
+
+	var fk int
+	if err := s.db.QueryRow(`PRAGMA foreign_keys`).Scan(&fk); err != nil {
+		t.Fatalf("PRAGMA foreign_keys: %v", err)
+	}
+	if fk != 1 {
+		t.Fatalf("expected hub.db foreign_keys=ON (1), got %d", fk)
+	}
+}

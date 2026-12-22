@@ -42,6 +42,106 @@ func (m *Manager) collectScopes(ctx context.Context) []string {
 	return scopes
 }
 
+type cachedScopeRegistry struct {
+	fingerprint string
+	reg         *ScopeRegistry
+}
+
+func appendDirRegistryFingerprint(sb *strings.Builder, dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return true
+	}
+	if dInfo, dErr := os.Lstat(dir); dErr == nil {
+		if dInfo.Mode()&os.ModeSymlink != 0 || !dInfo.IsDir() {
+			return false
+		}
+	} else if !os.IsNotExist(dErr) {
+		return false
+	}
+	// Stat task-types.yaml
+	ttPath := filepath.Join(dir, "task-types.yaml")
+	if info, err := os.Lstat(ttPath); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return false
+		}
+		fmt.Fprintf(sb, "tt:%s:%d:%d;", ttPath, info.ModTime().UnixNano(), info.Size())
+	} else if !os.IsNotExist(err) {
+		return false
+	}
+	botsDir := filepath.Join(dir, "bots")
+	bInfo, bErr := os.Lstat(botsDir)
+	if bErr != nil {
+		if os.IsNotExist(bErr) {
+			sb.WriteString("nb;")
+			return true
+		}
+		return false
+	}
+	if bInfo.Mode()&os.ModeSymlink != 0 || !bInfo.IsDir() {
+		return false
+	}
+	entries, rErr := os.ReadDir(botsDir)
+	if rErr != nil {
+		return false
+	}
+	fmt.Fprintf(sb, "bd:%s:%d:", botsDir, len(entries))
+	for _, e := range entries {
+		if e.Type()&os.ModeSymlink != 0 {
+			return false
+		}
+		name := e.Name()
+		if !e.IsDir() || strings.HasPrefix(name, ".") {
+			continue
+		}
+		botDir := filepath.Join(botsDir, name)
+		sb.WriteString(name)
+		sb.WriteByte('(')
+		for _, fname := range []string{"bot.yaml", "SOUL.md"} {
+			fp := filepath.Join(botDir, fname)
+			if fi, ferr := os.Lstat(fp); ferr == nil {
+				if fi.Mode()&os.ModeSymlink != 0 {
+					return false
+				}
+				fmt.Fprintf(sb, "%s:%d:%d,", fname, fi.ModTime().UnixNano(), fi.Size())
+			} else if !os.IsNotExist(ferr) {
+				return false
+			}
+		}
+		sb.WriteString(");")
+	}
+	return true
+}
+
+func (m *Manager) scopeRegistryFingerprint(canonProj string) (string, bool) {
+	var sb strings.Builder
+	sb.Grow(256)
+	if m.opts.GlobalDir != "" {
+		if !appendDirRegistryFingerprint(&sb, m.opts.GlobalDir) {
+			return "", false
+		}
+	}
+	if canonProj != "" {
+		if gitInfo, gErr := os.Lstat(filepath.Join(canonProj, ".git")); gErr == nil {
+			fmt.Fprintf(&sb, "|git:%d:%v", gitInfo.ModTime().UnixNano(), gitInfo.IsDir())
+		} else {
+			sb.WriteString("|nogit")
+		}
+		projRel, err := resolveProjectBotConfigRelDir(canonProj)
+		if err != nil {
+			return "", false
+		}
+		sb.WriteString("|p:")
+		sb.WriteString(projRel)
+		sb.WriteByte('|')
+		if projRel != "" {
+			if !appendDirRegistryFingerprint(&sb, filepath.Join(canonProj, projRel)) {
+				return "", false
+			}
+		}
+	}
+	return sb.String(), true
+}
+
 func (m *Manager) loadRegistryForScope(scopeRoot string) (*ScopeRegistry, error) {
 	if scopeRoot != "" {
 		canon, _, err := CanonicalProjectRoot(scopeRoot)
@@ -53,7 +153,32 @@ func (m *Manager) loadRegistryForScope(scopeRoot string) (*ScopeRegistry, error)
 		}
 		scopeRoot = canon
 	}
-	return LoadScopeRegistry(m.opts.GlobalDir, scopeRoot)
+	fp, fpOK := m.scopeRegistryFingerprint(scopeRoot)
+	if fpOK {
+		m.regCacheMu.Lock()
+		if cached, hit := m.regCache[scopeRoot]; hit && cached.fingerprint == fp {
+			reg := cached.reg
+			m.regCacheMu.Unlock()
+			return reg, nil
+		}
+		m.regCacheMu.Unlock()
+	}
+	reg, err := LoadScopeRegistry(m.opts.GlobalDir, scopeRoot)
+	if err != nil {
+		return nil, err
+	}
+	if fpOK {
+		m.regCacheMu.Lock()
+		if m.regCache == nil {
+			m.regCache = make(map[string]*cachedScopeRegistry)
+		}
+		m.regCache[scopeRoot] = &cachedScopeRegistry{
+			fingerprint: fp,
+			reg:         reg,
+		}
+		m.regCacheMu.Unlock()
+	}
+	return reg, nil
 }
 
 func (m *Manager) trustStateForBot(ctx context.Context, bot BotSpec) (status string, enabled bool) {

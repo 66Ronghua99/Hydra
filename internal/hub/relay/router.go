@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -39,8 +40,9 @@ const (
 	selfUpdateRPCTimeout      = 6*time.Minute + 15*time.Second
 	streamSessionTimeout      = 8 * time.Second
 	notifyTimeout         = 15 * time.Second
-	clientSendBuffer      = 64
-	clientWriteTimeout    = 5 * time.Second
+	clientSendBuffer         = 64
+	clientWriteTimeout       = 5 * time.Second
+	clientCompressionThreshold = 256 << 10
 )
 
 var (
@@ -211,6 +213,7 @@ type Router struct {
 	mu                 sync.RWMutex
 	machines           map[string]*machineConn
 	clients            map[string]*clientConn
+	clientsSnap        atomic.Pointer[[]*clientConn]
 	onMachineConnected func(MachineRuntimeMeta)
 
 	// Optional test timing overrides (zero means package defaults).
@@ -277,6 +280,16 @@ func (rt *Router) clientIP(r *http.Request) string {
 	return auth.ClientIP(r)
 }
 
+// refreshClientsSnapLocked publishes an immutable snapshot of active clientConns
+// for lock-free, zero-allocation broadcast fan-out. Caller must hold rt.mu.
+func (rt *Router) refreshClientsSnapLocked() {
+	snap := make([]*clientConn, 0, len(rt.clients))
+	for _, cc := range rt.clients {
+		snap = append(snap, cc)
+	}
+	rt.clientsSnap.Store(&snap)
+}
+
 // DisconnectDevice immediately closes and unregisters all active /ws/client
 // connections for deviceID (or all active clients when deviceID is empty).
 func (rt *Router) DisconnectDevice(deviceID string) {
@@ -287,6 +300,9 @@ func (rt *Router) DisconnectDevice(deviceID string) {
 			toClose = append(toClose, cc)
 			delete(rt.clients, id)
 		}
+	}
+	if len(toClose) > 0 {
+		rt.refreshClientsSnapLocked()
 	}
 	rt.mu.Unlock()
 	for _, cc := range toClose {
@@ -858,6 +874,19 @@ func (rt *Router) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return
 		}
+		if hdr, ok := parseAgentEventFrameFast(raw); ok {
+			// Authenticated machine_id enforcement [S3-2]: only reuse raw verbatim
+			// when it contains a single exact machine_id matching rec.ID; otherwise
+			// construct canonical immutable bytes with rec.ID.
+			var outBytes []byte
+			if hdr.machineIDCount == 1 && hdr.machineID == rec.ID {
+				outBytes = raw
+			} else {
+				outBytes = buildEventWireBytes(hdr.action, rec.ID, hdr.payload)
+			}
+			rt.handleAgentEventBytes(rec.ID, hdr.action, hdr.payload, outBytes)
+			continue
+		}
 		var frame protocol.WireFrame
 		if err := json.Unmarshal(raw, &frame); err != nil {
 			continue
@@ -906,7 +935,8 @@ func (rt *Router) handleClientWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	acceptOpts := &websocket.AcceptOptions{
-		CompressionMode: websocket.CompressionNoContextTakeover,
+		CompressionMode:      websocket.CompressionNoContextTakeover,
+		CompressionThreshold: clientCompressionThreshold,
 	}
 	if originPattern != "" && !strings.EqualFold(originPattern, r.Host) {
 		acceptOpts.OriginPatterns = []string{originPattern}
@@ -927,11 +957,13 @@ func (rt *Router) handleClientWS(w http.ResponseWriter, r *http.Request) {
 
 	rt.mu.Lock()
 	rt.clients[cc.id] = cc
+	rt.refreshClientsSnapLocked()
 	rt.mu.Unlock()
 
 	if active, err := rt.store.IsDeviceActive(deviceID); err != nil || !active {
 		rt.mu.Lock()
 		delete(rt.clients, cc.id)
+		rt.refreshClientsSnapLocked()
 		rt.mu.Unlock()
 		cc.close()
 		return
@@ -942,21 +974,32 @@ func (rt *Router) handleClientWS(w http.ResponseWriter, r *http.Request) {
 		defer close(writerDone)
 		ticker := time.NewTicker(rt.effectiveWSPingInterval())
 		defer ticker.Stop()
+
+		// Reuse one cancellable context and one timer for the connection lifetime
+		// to eliminate per-message context.WithTimeout allocations; any write or ping
+		// timeout immediately closes the slow/dead client anyway.
+		writeCtx, writeCancel := context.WithCancel(r.Context())
+		defer writeCancel()
+		writeTimer := time.AfterFunc(time.Hour, writeCancel)
+		writeTimer.Stop()
+		defer writeTimer.Stop()
+
+		pingTimeout := rt.effectiveWSPingTimeout()
 		for {
 			select {
 			case msg := <-cc.send:
-				wctx, cancel := context.WithTimeout(r.Context(), clientWriteTimeout)
-				err := conn.Write(wctx, websocket.MessageText, msg)
-				cancel()
-				if err != nil {
+				writeTimer.Reset(clientWriteTimeout)
+				err := conn.Write(writeCtx, websocket.MessageText, msg)
+				stopped := writeTimer.Stop()
+				if err != nil || !stopped || writeCtx.Err() != nil {
 					cc.close()
 					return
 				}
 			case <-ticker.C:
-				pctx, cancel := context.WithTimeout(r.Context(), rt.effectiveWSPingTimeout())
-				err := conn.Ping(pctx)
-				cancel()
-				if err != nil {
+				writeTimer.Reset(pingTimeout)
+				err := conn.Ping(writeCtx)
+				stopped := writeTimer.Stop()
+				if err != nil || !stopped || writeCtx.Err() != nil {
 					cc.close()
 					return
 				}
@@ -972,6 +1015,7 @@ func (rt *Router) handleClientWS(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		rt.mu.Lock()
 		delete(rt.clients, cc.id)
+		rt.refreshClientsSnapLocked()
 		rt.mu.Unlock()
 		cc.close()
 		<-writerDone
@@ -985,24 +1029,35 @@ func (rt *Router) handleClientWS(w http.ResponseWriter, r *http.Request) {
 }
 
 func (rt *Router) handleAgentEvent(frame protocol.WireFrame) {
-	if frame.Action == "machine.status" {
+	outBytes := buildEventWireBytes(frame.Action, frame.MachineID, frame.Payload)
+	rt.handleAgentEventBytes(frame.MachineID, frame.Action, frame.Payload, outBytes)
+}
+
+func (rt *Router) handleAgentEventBytes(machineID, action string, payload json.RawMessage, outBytes []byte) {
+	if action == "machine.status" {
 		var st struct {
 			Mode string `json:"mode"`
 		}
-		if json.Unmarshal(frame.Payload, &st) == nil {
+		if json.Unmarshal(payload, &st) == nil {
 			mode := strings.TrimSpace(st.Mode)
 			if mode == "control" || mode == "readonly" {
 				rt.mu.Lock()
-				if mc, ok := rt.machines[frame.MachineID]; ok {
+				if mc, ok := rt.machines[machineID]; ok {
 					mc.mode = mode
 				}
 				rt.mu.Unlock()
 			}
 		}
 	}
-	onlineClients := rt.broadcastToClients(frame)
+	onlineClients := rt.broadcastRawToClients(outBytes)
 	if onlineClients > 0 || rt.notifier == nil {
 		return
+	}
+	frame := protocol.WireFrame{
+		Type:      protocol.FrameTypeEvent,
+		Action:    action,
+		MachineID: machineID,
+		Payload:   payload,
 	}
 	switch frame.Action {
 	case "session.turn_completed":
@@ -1201,15 +1256,34 @@ func (rt *Router) BroadcastEvent(action string, payload any) int {
 }
 
 func (rt *Router) broadcastToClients(frame protocol.WireFrame) int {
+	if frame.Type == protocol.FrameTypeEvent && frame.ID == "" && frame.Error == nil {
+		return rt.broadcastRawToClients(buildEventWireBytes(frame.Action, frame.MachineID, frame.Payload))
+	}
 	b, err := marshalNoEscape(frame)
 	if err != nil {
 		return 0
 	}
+	return rt.broadcastRawToClients(b)
+}
 
+// broadcastRawToClients fans out a shared, strictly immutable JSON frame slice to all
+// currently connected /ws/client connections without allocating on the steady-state path.
+// Callers MUST NEVER mutate or recycle b after calling broadcastRawToClients [S3-2].
+func (rt *Router) broadcastRawToClients(b []byte) int {
 	rt.mu.RLock()
-	targets := make([]*clientConn, 0, len(rt.clients))
-	for _, cc := range rt.clients {
-		targets = append(targets, cc)
+	n := len(rt.clients)
+	if n == 0 {
+		rt.mu.RUnlock()
+		return 0
+	}
+	var targets []*clientConn
+	if snapPtr := rt.clientsSnap.Load(); snapPtr != nil && len(*snapPtr) == n {
+		targets = *snapPtr
+	} else {
+		targets = make([]*clientConn, 0, n)
+		for _, cc := range rt.clients {
+			targets = append(targets, cc)
+		}
 	}
 	rt.mu.RUnlock()
 
@@ -1220,6 +1294,263 @@ func (rt *Router) broadcastToClients(frame protocol.WireFrame) int {
 		}
 	}
 	return delivered
+}
+
+type parsedAgentEventHeader struct {
+	action         string
+	machineID      string
+	machineIDCount int
+	payload        json.RawMessage
+}
+
+// parseAgentEventFrameFast validates raw as RFC 8259 JSON and extracts top-level
+// fields for FrameTypeEvent without copying or re-encoding large Payload objects.
+// Returns (_, false) for non-event frames or frames with escaped header strings
+// so callers cleanly fall back to json.Unmarshal.
+func parseAgentEventFrameFast(raw []byte) (parsedAgentEventHeader, bool) {
+	if !json.Valid(raw) {
+		return parsedAgentEventHeader{}, false
+	}
+	n := len(raw)
+	i := skipWS(raw, 0)
+	if i >= n || raw[i] != '{' {
+		return parsedAgentEventHeader{}, false
+	}
+	i++
+
+	var (
+		out          parsedAgentEventHeader
+		frameType    string
+		typeCount    int
+		actionCount  int
+		payloadCount int
+	)
+	for {
+		i = skipWS(raw, i)
+		if i >= n {
+			return parsedAgentEventHeader{}, false
+		}
+		if raw[i] == '}' {
+			break
+		}
+		if raw[i] != '"' {
+			return parsedAgentEventHeader{}, false
+		}
+		kStart, kEnd, kEsc, ok := scanJSONStringSpan(raw, i)
+		if !ok || kEsc {
+			return parsedAgentEventHeader{}, false
+		}
+		keyBytes := raw[kStart:kEnd]
+		i = skipWS(raw, kEnd+1)
+		if i >= n || raw[i] != ':' {
+			return parsedAgentEventHeader{}, false
+		}
+		i = skipWS(raw, i+1)
+		vStart := i
+		vEnd, ok := skipJSONValue(raw, i)
+		if !ok {
+			return parsedAgentEventHeader{}, false
+		}
+		switch string(keyBytes) {
+		case "type":
+			typeCount++
+			if raw[vStart] != '"' {
+				return parsedAgentEventHeader{}, false
+			}
+			sStart, sEnd, sEsc, sOK := scanJSONStringSpan(raw, vStart)
+			if !sOK || sEsc {
+				return parsedAgentEventHeader{}, false
+			}
+			frameType = string(raw[sStart:sEnd])
+			if frameType != protocol.FrameTypeEvent {
+				return parsedAgentEventHeader{}, false
+			}
+		case "action":
+			actionCount++
+			if raw[vStart] != '"' {
+				return parsedAgentEventHeader{}, false
+			}
+			sStart, sEnd, sEsc, sOK := scanJSONStringSpan(raw, vStart)
+			if !sOK || sEsc {
+				return parsedAgentEventHeader{}, false
+			}
+			out.action = string(raw[sStart:sEnd])
+		case "machine_id":
+			out.machineIDCount++
+			if raw[vStart] == '"' {
+				sStart, sEnd, sEsc, sOK := scanJSONStringSpan(raw, vStart)
+				if !sOK || sEsc {
+					return parsedAgentEventHeader{}, false
+				}
+				out.machineID = string(raw[sStart:sEnd])
+			} else {
+				out.machineID = ""
+			}
+		case "payload":
+			payloadCount++
+			out.payload = raw[vStart:vEnd]
+		default:
+			// Unknown or non-event top-level field (e.g. id/error) -> fall back to full WireFrame unmarshal.
+			return parsedAgentEventHeader{}, false
+		}
+		i = skipWS(raw, vEnd)
+		if i >= n {
+			return parsedAgentEventHeader{}, false
+		}
+		if raw[i] == ',' {
+			i++
+			continue
+		}
+		if raw[i] == '}' {
+			break
+		}
+		return parsedAgentEventHeader{}, false
+	}
+	if typeCount != 1 || frameType != protocol.FrameTypeEvent || actionCount > 1 || payloadCount > 1 {
+		return parsedAgentEventHeader{}, false
+	}
+	return out, true
+}
+
+func skipWS(b []byte, i int) int {
+	for i < len(b) {
+		switch b[i] {
+		case ' ', '\t', '\n', '\r':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+// scanJSONStringSpan scans a JSON string starting at raw[i] == '"' and returns
+// the inner byte range [start, end), whether any backslash escape was seen, and ok.
+func scanJSONStringSpan(raw []byte, i int) (int, int, bool, bool) {
+	n := len(raw)
+	if i >= n || raw[i] != '"' {
+		return 0, 0, false, false
+	}
+	i++
+	start := i
+	escaped := false
+	for i < n {
+		c := raw[i]
+		if c == '\\' {
+			escaped = true
+			i += 2
+			continue
+		}
+		if c == '"' {
+			return start, i, escaped, true
+		}
+		i++
+	}
+	return 0, 0, false, false
+}
+
+// skipJSONValue advances past one valid JSON value starting at raw[i].
+// Caller has already verified json.Valid(raw).
+func skipJSONValue(raw []byte, i int) (int, bool) {
+	n := len(raw)
+	if i >= n {
+		return 0, false
+	}
+	switch raw[i] {
+	case '"':
+		_, end, _, ok := scanJSONStringSpan(raw, i)
+		if !ok {
+			return 0, false
+		}
+		return end + 1, true
+	case '{', '[':
+		depth := 0
+		for i < n {
+			c := raw[i]
+			switch c {
+			case '"':
+				i++
+				for i < n {
+					// Fast-forward to next '"' or '\' using stdlib SIMD bytes.IndexByte.
+					q := bytes.IndexByte(raw[i:], '"')
+					if q < 0 {
+						return 0, false
+					}
+					bs := bytes.IndexByte(raw[i:i+q], '\\')
+					if bs < 0 {
+						i += q + 1
+						break
+					}
+					i += bs + 2
+				}
+				continue
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					return i + 1, true
+				}
+			}
+			i++
+		}
+		return 0, false
+	default:
+		for i < n {
+			switch raw[i] {
+			case ',', '}', ']', ' ', '\t', '\n', '\r':
+				return i, true
+			}
+			i++
+		}
+		return n, true
+	}
+}
+
+// buildEventWireBytes builds an immutable JSON FrameTypeEvent WireFrame byte slice
+// in a single exact-sized allocation without reflection or re-scanning payload.
+func buildEventWireBytes(action, machineID string, payload json.RawMessage) []byte {
+	trimmedPayload := bytes.TrimSpace(payload)
+	size := 24 + len(action) + len(machineID) + len(trimmedPayload) + 32
+	b := make([]byte, 0, size)
+	b = append(b, `{"type":"event"`...)
+	if action != "" {
+		b = append(b, `,"action":`...)
+		b = appendJSONStringNoEscape(b, action)
+	}
+	if machineID != "" {
+		b = append(b, `,"machine_id":`...)
+		b = appendJSONStringNoEscape(b, machineID)
+	}
+	if len(trimmedPayload) > 0 {
+		b = append(b, `,"payload":`...)
+		b = append(b, trimmedPayload...)
+	}
+	b = append(b, '}')
+	return b
+}
+
+func appendJSONStringNoEscape(dst []byte, s string) []byte {
+	needsEscape := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c == '"' || c == '\\' {
+			needsEscape = true
+			break
+		}
+	}
+	if !needsEscape {
+		dst = append(dst, '"')
+		dst = append(dst, s...)
+		dst = append(dst, '"')
+		return dst
+	}
+	encoded, err := marshalNoEscape(s)
+	if err != nil {
+		dst = append(dst, `""`...)
+		return dst
+	}
+	return append(dst, encoded...)
 }
 
 func isKnownAction(action string) bool {

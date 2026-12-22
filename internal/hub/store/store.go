@@ -107,7 +107,17 @@ func Open(dbPath string) (*Store, error) {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
-	if _, err := db.Exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;`); err != nil {
+	// Security Invariant [S3-1]: hub.db stores owner auth, TOTP, recovery hashes,
+	// machine enrollment keys, and device revocations; synchronous MUST stay FULL.
+	if _, err := db.Exec(`
+		PRAGMA journal_mode=WAL;
+		PRAGMA synchronous=FULL;
+		PRAGMA foreign_keys=ON;
+		PRAGMA busy_timeout=5000;
+		PRAGMA cache_size=-8000;
+		PRAGMA temp_store=MEMORY;
+		PRAGMA journal_size_limit=33554432;
+	`); err != nil {
 		_ = db.Close()
 		cleanupOnErr()
 		return nil, err
@@ -125,6 +135,7 @@ func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil
 	}
+	_, _ = s.db.Exec(`PRAGMA optimize;`)
 	return s.db.Close()
 }
 

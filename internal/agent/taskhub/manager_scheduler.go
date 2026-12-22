@@ -24,7 +24,27 @@ func (m *Manager) scheduleOnce(ctx context.Context) {
 	if m.isReadOnly() || m.isShuttingDown() || ctx.Err() != nil || m.rt == nil {
 		return
 	}
-	scopes := m.collectScopes(ctx)
+	// Fast short-circuit: if zero non-archived ready tasks exist anywhere in tasks.db
+	// (single covering index lookup on idx_tasks_claim), skip YAML registry loading
+	// and all per-bot ClaimNextReady transactions.
+	readyScopes, err := m.store.ListReadyProjectRoots(ctx)
+	if err == nil && len(readyScopes) == 0 {
+		return
+	}
+	var scopes []string
+	if err == nil {
+		scopes = make([]string, 0, len(readyScopes))
+		for _, sc := range readyScopes {
+			if sc == "" || m.isPathAllowed(sc) {
+				scopes = append(scopes, sc)
+			}
+		}
+		if len(scopes) == 0 {
+			return
+		}
+	} else {
+		scopes = m.collectScopes(ctx)
+	}
 
 	// Load global registry once so global bots can also serve project scopes lacking a local acceptor.
 	globalReg, _ := m.loadRegistryForScope("")

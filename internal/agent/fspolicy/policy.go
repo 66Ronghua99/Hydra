@@ -227,11 +227,162 @@ type Options struct {
 	WorktreeDir     string
 }
 
+type compiledMultiGlob struct {
+	clean string
+	segs  int
+}
+
+type compiledSecretMatcher struct {
+	caseInsensitive bool
+	exact           map[string]struct{}
+	prefixes        []string
+	suffixes        []string
+	globs           []string
+	multiSeg        []compiledMultiGlob
+}
+
+func hasGlobMeta(s string) bool {
+	return strings.ContainsAny(s, "*?[\\")
+}
+
+func compileSecretMatcher(globs []string, caseInsensitive bool) *compiledSecretMatcher {
+	m := &compiledSecretMatcher{
+		caseInsensitive: caseInsensitive,
+		exact:           make(map[string]struct{}, len(globs)),
+	}
+	for _, raw := range globs {
+		p := raw
+		if caseInsensitive {
+			p = strings.ToLower(p)
+		}
+		patClean := strings.Trim(p, "/")
+		if patClean == "" {
+			continue
+		}
+		if strings.Contains(patClean, "/") {
+			segs := strings.Count(patClean, "/") + 1
+			m.multiSeg = append(m.multiSeg, compiledMultiGlob{clean: patClean, segs: segs})
+			continue
+		}
+		if !hasGlobMeta(patClean) {
+			m.exact[patClean] = struct{}{}
+			continue
+		}
+		if strings.HasSuffix(patClean, "*") && !hasGlobMeta(patClean[:len(patClean)-1]) {
+			m.prefixes = append(m.prefixes, patClean[:len(patClean)-1])
+			continue
+		}
+		if strings.HasPrefix(patClean, "*") && !hasGlobMeta(patClean[1:]) {
+			m.suffixes = append(m.suffixes, patClean[1:])
+			continue
+		}
+		m.globs = append(m.globs, patClean)
+	}
+	return m
+}
+
+func (m *compiledSecretMatcher) matchSegmentNormalized(seg string) bool {
+	if _, ok := m.exact[seg]; ok {
+		return true
+	}
+	for _, pre := range m.prefixes {
+		if strings.HasPrefix(seg, pre) {
+			return true
+		}
+	}
+	for _, suf := range m.suffixes {
+		if strings.HasSuffix(seg, suf) {
+			return true
+		}
+	}
+	for _, g := range m.globs {
+		if ok, err := path.Match(g, seg); err == nil && ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *compiledSecretMatcher) matchRelPath(relPath string) bool {
+	trimmed := strings.TrimSpace(relPath)
+	if trimmed == "" || trimmed == "." {
+		return false
+	}
+	// Fast path: single-segment basename (no '/' or '\\') — zero slice allocations.
+	if !strings.ContainsAny(trimmed, "/\\") {
+		if trimmed == ".." {
+			return false
+		}
+		seg := trimmed
+		if m.caseInsensitive {
+			seg = toLowerASCIIFast(seg)
+		}
+		return m.matchSegmentNormalized(seg)
+	}
+	norm := filepath.ToSlash(trimmed)
+	norm = strings.TrimPrefix(norm, "./")
+	norm = strings.Trim(norm, "/")
+	if norm == "" || norm == "." {
+		return false
+	}
+	var segs []string
+	start := 0
+	for i := 0; i <= len(norm); i++ {
+		if i < len(norm) && norm[i] != '/' {
+			continue
+		}
+		part := norm[start:i]
+		start = i + 1
+		if part == "" || part == "." || part == ".." {
+			continue
+		}
+		if m.caseInsensitive {
+			part = toLowerASCIIFast(part)
+		}
+		if m.matchSegmentNormalized(part) {
+			return true
+		}
+		if len(m.multiSeg) > 0 {
+			segs = append(segs, part)
+		}
+	}
+	if len(m.multiSeg) == 0 || len(segs) < 2 {
+		return false
+	}
+	for _, mg := range m.multiSeg {
+		n := mg.segs
+		if n > len(segs) {
+			continue
+		}
+		for i := 0; i <= len(segs)-n; i++ {
+			window := strings.Join(segs[i:i+n], "/")
+			if ok, err := path.Match(mg.clean, window); err == nil && ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func toLowerASCIIFast(s string) string {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			return strings.ToLower(s)
+		}
+		if c >= 0x80 {
+			return strings.ToLower(s)
+		}
+	}
+	return s
+}
+
 // Policy is the single source of truth for workspace allowlists, canonical host
 // hard-deny paths, secret file deny globs, and managed worktree path validation.
 type Policy struct {
 	allowedRoots           []string
 	secretDenyGlobs        []string
+	secretMatcher          *compiledSecretMatcher
 	hardDenyPaths          []string
 	systemHardDenyPaths    []string
 	worktreeExemptPrefixes []string
@@ -287,6 +438,7 @@ func New(opts Options) *Policy {
 	return &Policy{
 		allowedRoots:           roots,
 		secretDenyGlobs:        mergedGlobs,
+		secretMatcher:          compileSecretMatcher(mergedGlobs, caseInsensitive),
 		hardDenyPaths:          hardDeny,
 		systemHardDenyPaths:    sysHardDeny,
 		worktreeExemptPrefixes: wtExempt,
@@ -366,6 +518,7 @@ func (p *Policy) WithExtraSecretGlobs(extra []string) *Policy {
 
 	cp := *p
 	cp.secretDenyGlobs = merged
+	cp.secretMatcher = compileSecretMatcher(merged, cp.caseInsensitive)
 	return &cp
 }
 
@@ -501,6 +654,47 @@ func (p *Policy) IsPathAllowed(target string) bool {
 	return false
 }
 
+// IsHostHardDeniedCanonical checks whether an ALREADY canonical, symlink-free
+// absolute path falls on or beneath any host hard-deny path without re-running EvalSymlinks.
+func (p *Policy) IsHostHardDeniedCanonical(cleanAbs string) bool {
+	if p == nil || cleanAbs == "" {
+		return true
+	}
+	return p.matchesHardDeny(cleanAbs)
+}
+
+// IsHostHardDeniedCanonicalWithinManagedRoot checks whether an ALREADY canonical,
+// symlink-free absolute path inside a verified managedRoot hits any non-exempt hard-deny.
+func (p *Policy) IsHostHardDeniedCanonicalWithinManagedRoot(cleanAbs, cleanManaged string) bool {
+	if p == nil || cleanAbs == "" {
+		return true
+	}
+	return p.isHardDeniedForWorktreeTarget(cleanAbs, cleanManaged)
+}
+
+// HasRelevantChildHardDeny reports whether cleanDir (already verified not itself
+// hard-denied) could possibly contain a direct non-symlink child matching any
+// host hard-deny rule (i.e., cleanDir is a strict ancestor of a hard-deny path,
+// or $HOME could not be resolved, or managedRoot nested-sensitive check applies).
+// When this returns false, callers listing non-symlink children inside cleanDir
+// can skip per-child hard-deny prefix scans completely.
+func (p *Policy) HasRelevantChildHardDeny(cleanDir, cleanManaged string) bool {
+	if p == nil || !p.homeResolved {
+		return true
+	}
+	if cleanManaged != "" {
+		// Inside managed roots, nested sensitive dir names (e.g. .ssh/.hydra/.config/gh)
+		// are still checked per child via IsSensitiveDirName; return true to preserve exact check.
+		return true
+	}
+	for _, deny := range p.hardDenyPaths {
+		if isSameOrUnder(deny, cleanDir, p.caseInsensitive) {
+			return true
+		}
+	}
+	return false
+}
+
 // IsSecretPath reports whether a relative path matches any configured secret deny
 // glob (supporting both single-segment basename globs and multi-segment path globs
 // such as ".git/config"). Matching is case-insensitive on macOS and Windows.
@@ -508,66 +702,10 @@ func (p *Policy) IsSecretPath(relPath string) bool {
 	if p == nil {
 		return true
 	}
-	trimmed := strings.TrimSpace(relPath)
-	if trimmed == "" || trimmed == "." {
-		return false
+	if p.secretMatcher != nil {
+		return p.secretMatcher.matchRelPath(relPath)
 	}
-	norm := filepath.ToSlash(trimmed)
-	norm = strings.TrimPrefix(norm, "./")
-	norm = strings.Trim(norm, "/")
-	if norm == "" || norm == "." {
-		return false
-	}
-	rawSegs := strings.Split(norm, "/")
-	segs := make([]string, 0, len(rawSegs))
-	for _, s := range rawSegs {
-		if s == "" || s == "." || s == ".." {
-			continue
-		}
-		if p.caseInsensitive {
-			segs = append(segs, strings.ToLower(s))
-		} else {
-			segs = append(segs, s)
-		}
-	}
-	if len(segs) == 0 {
-		return false
-	}
-
-	for _, pat := range p.secretDenyGlobs {
-		if matchSecretGlob(pat, segs, p.caseInsensitive) {
-			return true
-		}
-	}
-	return false
-}
-
-func matchSecretGlob(pat string, segs []string, caseInsensitive bool) bool {
-	p := pat
-	if caseInsensitive {
-		p = strings.ToLower(p)
-	}
-	if !strings.Contains(p, "/") {
-		for _, seg := range segs {
-			if ok, err := path.Match(p, seg); err == nil && ok {
-				return true
-			}
-		}
-		return false
-	}
-	patClean := strings.Trim(p, "/")
-	patSegs := strings.Split(patClean, "/")
-	n := len(patSegs)
-	if n == 0 || n > len(segs) {
-		return false
-	}
-	for i := 0; i <= len(segs)-n; i++ {
-		window := strings.Join(segs[i:i+n], "/")
-		if ok, err := path.Match(patClean, window); err == nil && ok {
-			return true
-		}
-	}
-	return false
+	return compileSecretMatcher(p.secretDenyGlobs, p.caseInsensitive).matchRelPath(relPath)
 }
 
 // IsSecretFile reports whether absPath (relative to root when provided) is a secret

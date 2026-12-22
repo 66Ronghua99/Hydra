@@ -47,6 +47,9 @@ func OpenStore(dbPath string) (*Store, error) {
 		`PRAGMA busy_timeout=5000;`,
 		`PRAGMA foreign_keys=ON;`,
 		`PRAGMA synchronous=NORMAL;`,
+		`PRAGMA cache_size=-16000;`,
+		`PRAGMA temp_store=MEMORY;`,
+		`PRAGMA journal_size_limit=33554432;`,
 	}
 	for _, p := range pragmas {
 		if _, err := db.Exec(p); err != nil {
@@ -67,6 +70,7 @@ func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil
 	}
+	_, _ = s.db.Exec(`PRAGMA optimize; PRAGMA wal_checkpoint(PASSIVE);`)
 	return s.db.Close()
 }
 
@@ -231,6 +235,15 @@ func (s *Store) migrate() error {
 	postIndexStmts := []string{
 		`CREATE INDEX IF NOT EXISTS idx_tasks_task_group ON tasks(task_group_id);`,
 		`CREATE INDEX IF NOT EXISTS idx_task_runs_status ON task_runs(status);`,
+		`CREATE INDEX IF NOT EXISTS idx_tasks_archived_proj_created ON tasks(archived, project_root, created_at DESC, id DESC);`,
+		`CREATE INDEX IF NOT EXISTS idx_tasks_archived_created ON tasks(archived, created_at DESC, id DESC);`,
+		`CREATE INDEX IF NOT EXISTS idx_tasks_claim ON tasks(archived, status, project_root, type, created_at ASC, id ASC);`,
+		`CREATE INDEX IF NOT EXISTS idx_tasks_group_archived_created ON tasks(task_group_id, archived, created_at DESC, id DESC);`,
+		`CREATE INDEX IF NOT EXISTS idx_tasks_proj_created ON tasks(project_root, created_at, archived, status, assigned_bot_id);`,
+		`CREATE INDEX IF NOT EXISTS idx_task_events_kind_created ON task_events(kind, created_at, task_id, summary);`,
+		`CREATE INDEX IF NOT EXISTS idx_task_runs_worktree ON task_runs(worktree_inherited ASC, started_at DESC) WHERE worktree_path != '';`,
+		`CREATE INDEX IF NOT EXISTS idx_task_runs_started ON task_runs(started_at, finished_at, task_id) WHERE finished_at > started_at;`,
+		`CREATE INDEX IF NOT EXISTS idx_task_groups_status ON task_groups(status, project_root);`,
 	}
 	for _, stmt := range postIndexStmts {
 		if _, err := s.db.Exec(stmt); err != nil {
