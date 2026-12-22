@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useCallback, useRef } from "react";
 import {
   FileCode2,
   FileText,
@@ -33,8 +33,6 @@ import type {
   ActiveProjectContext,
   CoworkersContextSnapshot,
   PaneId,
-  ResolvedRightFileTreeContext,
-  WorkbenchPaneState,
   WorkbenchTab,
 } from "../workbench/types.js";
 
@@ -77,7 +75,7 @@ export function renderWorkbenchTabIcon(
 }
 
 export interface WorkbenchTabContentProps {
-  pane: WorkbenchPaneState;
+  paneId: PaneId;
   tab: WorkbenchTab;
   client: HydraClient;
   vault: VaultKeyManager;
@@ -88,8 +86,7 @@ export interface WorkbenchTabContentProps {
   fallbackSessions: Record<string, SessionSummary>;
   activeMachineId: string | null;
   activeSessionKey: string | null;
-  rightSidebarOpen: boolean;
-  rightFileTreeResolved: ResolvedRightFileTreeContext;
+  activeWorkspaceMountId: string | null;
   projectFilters: Record<string, { agentFilter: string; showAutomated: boolean }>;
   pendingChatFile: (ExternalFileAttachmentRequest & { sessionKey: string }) | null;
   skillsNeedsUpdate: boolean;
@@ -146,8 +143,8 @@ export interface WorkbenchTabContentProps {
   onConsumeExternalFile: () => void;
 }
 
-export function WorkbenchTabContent({
-  pane,
+function WorkbenchTabContentInner({
+  paneId,
   tab,
   client,
   vault,
@@ -158,8 +155,7 @@ export function WorkbenchTabContent({
   fallbackSessions,
   activeMachineId,
   activeSessionKey,
-  rightSidebarOpen,
-  rightFileTreeResolved,
+  activeWorkspaceMountId,
   projectFilters,
   pendingChatFile,
   skillsNeedsUpdate,
@@ -188,6 +184,219 @@ export function WorkbenchTabContent({
 }: WorkbenchTabContentProps) {
   const { t } = useTranslation();
 
+  // Keep latest prop refs so memoized child views (`CoworkersView`, `SessionChatView`, etc.)
+  // receive referentially stable callbacks across parent focus/sash/tab renders.
+  const latestRef = useRef({
+    paneId,
+    tab,
+    sessions,
+    projectFilters,
+    onOpenSession,
+    onCloseTab,
+    onOpenNewSession,
+    onOpenSettings,
+    onBrowseWorkspace,
+    onOpenFileInWorkbench,
+    onOpenDiffInWorkbench,
+    onToggleFilesPanel,
+    onChangeProjectFilter,
+    onAttachFileToVisibleSession,
+  });
+  latestRef.current = {
+    paneId,
+    tab,
+    sessions,
+    projectFilters,
+    onOpenSession,
+    onCloseTab,
+    onOpenNewSession,
+    onOpenSettings,
+    onBrowseWorkspace,
+    onOpenFileInWorkbench,
+    onOpenDiffInWorkbench,
+    onToggleFilesPanel,
+    onChangeProjectFilter,
+    onAttachFileToVisibleSession,
+  };
+
+  const handleOpenSessionInPane = useCallback((s: SessionSummary) => {
+    latestRef.current.onOpenSession(s, latestRef.current.paneId);
+  }, []);
+
+  const handleCloseCurrentTab = useCallback(() => {
+    latestRef.current.onCloseTab(latestRef.current.paneId, latestRef.current.tab.id);
+  }, []);
+
+  const handleOpenMachineSkillsSettings = useCallback(() => {
+    latestRef.current.onOpenSettings?.("machine_skills");
+  }, []);
+
+  const handleOpenBotSession = useCallback(
+    (opts: {
+      machineId: string;
+      agentType: string;
+      sessionId: string;
+      projectPath: string;
+      title: string;
+      status?: SessionSummary["status"];
+    }) => {
+      const sKey = `${opts.machineId}:${opts.agentType}:${opts.sessionId}`;
+      const existing = latestRef.current.sessions.find((s) => sessionCompositeKey(s) === sKey);
+      const target: SessionSummary = existing ?? {
+        machine_id: opts.machineId,
+        agent_type: opts.agentType,
+        project_id: opts.projectPath || "bot-task",
+        project_name: opts.projectPath.split("/").filter(Boolean).pop() || "Bot Task",
+        project_path: opts.projectPath,
+        is_git_repo: true,
+        session_id: opts.sessionId,
+        title: opts.title,
+        status: opts.status ?? "idle",
+        control_mode: "managed",
+        is_automated: true,
+        is_bot: true,
+        last_content_seq: 0,
+        last_read_seq: 0,
+        has_unread: false,
+        watched: false,
+        last_completed_at: Math.floor(Date.now() / 1000),
+      };
+      latestRef.current.onOpenSession(target, "side");
+    },
+    []
+  );
+
+  const handleCoworkersBrowseWorkspace = useCallback(
+    (opts: {
+      machineId: string;
+      roomId?: string;
+      mount: WorkroomWorkspaceMount;
+      effectivePath: string;
+    }) => {
+      latestRef.current.onBrowseWorkspace(latestRef.current.paneId, opts);
+    },
+    []
+  );
+
+  const handleCoworkersOpenWorkspaceDiff = useCallback(
+    ({
+      machineId,
+      mount,
+      effectivePath,
+    }: {
+      machineId: string;
+      mount: WorkroomWorkspaceMount;
+      effectivePath: string;
+    }) => {
+      latestRef.current.onOpenDiffInWorkbench(
+        {
+          machineId,
+          projectPath: effectivePath,
+          projectName:
+            mount.label ||
+            effectivePath.split("/").filter(Boolean).pop() ||
+            "Workspace",
+        },
+        "side"
+      );
+    },
+    []
+  );
+
+  const handleCoworkersOpenFileLink = useCallback(
+    ({
+      machineId,
+      projectPath,
+      projectName,
+      link,
+    }: {
+      machineId: string;
+      projectPath: string;
+      projectName: string;
+      link: ParsedFileLink;
+    }) => {
+      latestRef.current.onOpenFileInWorkbench(
+        { machineId, projectPath, projectName },
+        link.path,
+        "side",
+        { start: link.startLine, end: link.endLine }
+      );
+    },
+    []
+  );
+
+  const handleToggleCurrentFilesPanel = useCallback(() => {
+    latestRef.current.onToggleFilesPanel(latestRef.current.paneId);
+  }, []);
+
+  const handleOpenNewSessionStable = useCallback(
+    (opts?: { machineId?: string; projectPath?: string; agent?: string }) => {
+      latestRef.current.onOpenNewSession(opts);
+    },
+    []
+  );
+
+  const sessionLiveRef = useRef<SessionSummary | null>(null);
+  const handleSessionOpenFileLinkTab = useCallback((link: ParsedFileLink) => {
+    const live = sessionLiveRef.current;
+    if (!live) return;
+    latestRef.current.onOpenFileInWorkbench(
+      {
+        machineId: live.machine_id,
+        projectId: live.project_id,
+        projectName: live.project_name || live.project_id,
+        projectPath: live.project_path,
+      },
+      link.path,
+      "side",
+      { start: link.startLine, end: link.endLine }
+    );
+  }, []);
+
+  const handleSessionOpenDiffTab = useCallback(() => {
+    const live = sessionLiveRef.current;
+    if (!live) return;
+    latestRef.current.onOpenDiffInWorkbench(
+      {
+        machineId: live.machine_id,
+        projectId: live.project_id,
+        projectName: live.project_name || live.project_id,
+        projectPath: live.project_path,
+      },
+      "side"
+    );
+  }, []);
+
+  const handleFileOpenLink = useCallback((link: ParsedFileLink) => {
+    const curTab = latestRef.current.tab;
+    if (curTab.kind !== "file") return;
+    latestRef.current.onOpenFileInWorkbench(
+      {
+        machineId: curTab.machineId,
+        projectName: curTab.projectName,
+        projectPath: curTab.projectPath,
+      },
+      link.path,
+      latestRef.current.paneId,
+      { start: link.startLine, end: link.endLine }
+    );
+  }, []);
+
+  const handleFileAttachToChat = useCallback(
+    (fp: string, sLine?: number, eLine?: number) => {
+      const curTab = latestRef.current.tab;
+      if (curTab.kind !== "file") return;
+      latestRef.current.onAttachFileToVisibleSession(
+        curTab.machineId,
+        curTab.projectPath,
+        fp,
+        sLine,
+        eLine
+      );
+    },
+    []
+  );
+
   switch (tab.kind) {
     case "inbox":
       return (
@@ -196,7 +405,7 @@ export function WorkbenchTabContent({
             machines={machines}
             sessions={machineSessions}
             activeSessionKey={activeSessionKey}
-            onSelectSession={(s) => onOpenSession(s, pane.id)}
+            onSelectSession={handleOpenSessionInPane}
             onTogglePin={onTogglePin}
             onDismissError={onDismissError}
           />
@@ -213,34 +422,9 @@ export function WorkbenchTabContent({
           selectedMachineId={activeMachineId}
           onRequestUnlock={onRequestUnlock}
           onNeedsYouCountChange={onTasksNeedsYouCountChange}
-          onOpenMachineSettings={
-            onOpenSettings ? () => onOpenSettings("machine_skills") : undefined
-          }
+          onOpenMachineSettings={onOpenSettings ? handleOpenMachineSkillsSettings : undefined}
           skillsNeedsUpdate={skillsNeedsUpdate}
-          onOpenBotSession={(opts) => {
-            const sKey = `${opts.machineId}:${opts.agentType}:${opts.sessionId}`;
-            const existing = sessions.find((s) => sessionCompositeKey(s) === sKey);
-            const target: SessionSummary = existing ?? {
-              machine_id: opts.machineId,
-              agent_type: opts.agentType,
-              project_id: opts.projectPath || "bot-task",
-              project_name: opts.projectPath.split("/").filter(Boolean).pop() || "Bot Task",
-              project_path: opts.projectPath,
-              is_git_repo: true,
-              session_id: opts.sessionId,
-              title: opts.title,
-              status: opts.status ?? "idle",
-              control_mode: "managed",
-              is_automated: true,
-              is_bot: true,
-              last_content_seq: 0,
-              last_read_seq: 0,
-              has_unread: false,
-              watched: false,
-              last_completed_at: Math.floor(Date.now() / 1000),
-            };
-            onOpenSession(target, "side");
-          }}
+          onOpenBotSession={handleOpenBotSession}
         />
       );
 
@@ -255,34 +439,11 @@ export function WorkbenchTabContent({
           onRequestUnlock={onRequestUnlock}
           onNeedsBossCountChange={onCoworkersNeedsBossCountChange}
           syncGeneration={syncGeneration}
-          onBrowseWorkspace={(opts) => onBrowseWorkspace(pane.id, opts)}
+          onBrowseWorkspace={handleCoworkersBrowseWorkspace}
           onActiveWorkspaceChange={onActiveWorkspaceChange}
-          activeWorkspaceMountId={
-            rightSidebarOpen && rightFileTreeResolved.source === "workroom"
-              ? rightFileTreeResolved.activeWorkroom?.selectedMountId ?? null
-              : null
-          }
-          onOpenWorkspaceDiff={({ machineId, mount, effectivePath }) => {
-            onOpenDiffInWorkbench(
-              {
-                machineId,
-                projectPath: effectivePath,
-                projectName:
-                  mount.label ||
-                  effectivePath.split("/").filter(Boolean).pop() ||
-                  "Workspace",
-              },
-              "side"
-            );
-          }}
-          onOpenFileLink={({ machineId, projectPath, projectName, link }) => {
-            onOpenFileInWorkbench(
-              { machineId, projectPath, projectName },
-              link.path,
-              "side",
-              { start: link.startLine, end: link.endLine }
-            );
-          }}
+          activeWorkspaceMountId={activeWorkspaceMountId}
+          onOpenWorkspaceDiff={handleCoworkersOpenWorkspaceDiff}
+          onOpenFileLink={handleCoworkersOpenFileLink}
         />
       );
 
@@ -303,7 +464,7 @@ export function WorkbenchTabContent({
             agentFilter={fState.agentFilter}
             showAutomated={fState.showAutomated}
             activeSessionKey={activeSessionKey}
-            onBack={() => onCloseTab(pane.id, tab.id)}
+            onBack={handleCloseCurrentTab}
             onChangeAgentFilter={(agent) =>
               onChangeProjectFilter(filterKey, { ...fState, agentFilter: agent })
             }
@@ -313,9 +474,9 @@ export function WorkbenchTabContent({
                 showAutomated: !fState.showAutomated,
               })
             }
-            onSelectSession={(s) => onOpenSession(s, pane.id)}
+            onSelectSession={handleOpenSessionInPane}
             onTogglePin={onTogglePin}
-            onOpenNewSession={(opts) => onOpenNewSession(opts)}
+            onOpenNewSession={handleOpenNewSessionStable}
           />
         </div>
       );
@@ -325,6 +486,7 @@ export function WorkbenchTabContent({
       const sKey = `${tab.machineId}:${tab.agentType}:${tab.sessionId}`;
       const live =
         sessions.find((s) => sessionCompositeKey(s) === sKey) ?? fallbackSessions[sKey];
+      sessionLiveRef.current = live ?? null;
       if (!live) {
         return (
           <div className="h-full flex items-center justify-center text-xs text-fg-muted">
@@ -332,12 +494,6 @@ export function WorkbenchTabContent({
           </div>
         );
       }
-      const projCtx: ActiveProjectContext = {
-        machineId: live.machine_id,
-        projectId: live.project_id,
-        projectName: live.project_name || live.project_id,
-        projectPath: live.project_path,
-      };
       return (
         <SessionChatView
           client={client}
@@ -346,23 +502,18 @@ export function WorkbenchTabContent({
           machine={machines.find((m) => m.machine_id === live.machine_id) ?? null}
           pinnedSessions={pinnedSessions}
           embeddedInTab
-          onBack={() => onCloseTab(pane.id, tab.id)}
-          onSelectSession={(s) => onOpenSession(s, pane.id)}
+          onBack={handleCloseCurrentTab}
+          onSelectSession={handleOpenSessionInPane}
           onTogglePin={onTogglePin}
           onDismissError={onDismissError}
           onRequestUnlock={onRequestUnlock}
           onSessionChanged={onSessionChanged}
           onSessionRebound={onSessionRebound}
           syncGeneration={syncGeneration}
-          onOpenFileLinkTab={(link: ParsedFileLink) =>
-            onOpenFileInWorkbench(projCtx, link.path, "side", {
-              start: link.startLine,
-              end: link.endLine,
-            })
-          }
-          onOpenFilesPanel={() => onToggleFilesPanel(pane.id)}
-          onOpenDiffTab={() => onOpenDiffInWorkbench(projCtx, "side")}
-          onOpenNewSession={(opts) => onOpenNewSession(opts)}
+          onOpenFileLinkTab={handleSessionOpenFileLinkTab}
+          onOpenFilesPanel={handleToggleCurrentFilesPanel}
+          onOpenDiffTab={handleSessionOpenDiffTab}
+          onOpenNewSession={handleOpenNewSessionStable}
           onSessionRenamed={onSessionRenamed}
           pendingExternalFile={
             pendingChatFile && pendingChatFile.sessionKey === sKey ? pendingChatFile : null
@@ -373,11 +524,6 @@ export function WorkbenchTabContent({
     }
 
     case "file": {
-      const projCtx: ActiveProjectContext = {
-        machineId: tab.machineId,
-        projectName: tab.projectName,
-        projectPath: tab.projectPath,
-      };
       const canAttachFile = Boolean(
         findVisibleNativeSessionKey(tab.machineId, tab.projectPath)
       );
@@ -389,18 +535,8 @@ export function WorkbenchTabContent({
           filePath={tab.filePath}
           highlightStart={tab.highlightStart}
           highlightEnd={tab.highlightEnd}
-          onOpenFileLink={(link) =>
-            onOpenFileInWorkbench(projCtx, link.path, pane.id, {
-              start: link.startLine,
-              end: link.endLine,
-            })
-          }
-          onAttachToChat={
-            canAttachFile
-              ? (fp, sLine, eLine) =>
-                  onAttachFileToVisibleSession(tab.machineId, tab.projectPath, fp, sLine, eLine)
-              : undefined
-          }
+          onOpenFileLink={handleFileOpenLink}
+          onAttachToChat={canAttachFile ? handleFileAttachToChat : undefined}
         />
       );
     }
@@ -415,3 +551,5 @@ export function WorkbenchTabContent({
       );
   }
 }
+
+export const WorkbenchTabContent = React.memo(WorkbenchTabContentInner);

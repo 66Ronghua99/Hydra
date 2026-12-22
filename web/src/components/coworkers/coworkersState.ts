@@ -165,10 +165,37 @@ export function appendUniqueWorkroomMessage(
   prev: ReadonlyArray<WorkroomMessage>,
   msg: WorkroomMessage
 ): WorkroomMessage[] {
-  if (prev.some((m) => m.id === msg.id)) {
-    return [...prev];
+  const len = prev.length;
+  if (len === 0) {
+    return [msg];
   }
-  return [...prev, msg].sort((a, b) => a.id - b.id);
+  const last = prev[len - 1]!;
+  if (msg.id > last.id) {
+    // O(1) strictly increasing append fast-path (normal real-time WS arrival).
+    return [...prev, msg];
+  }
+  if (msg.id === last.id) {
+    // Duplicate ID: preserve referential equality so React skips unnecessary re-renders.
+    return prev as WorkroomMessage[];
+  }
+  // Binary search for duplicate check + exact insertion index in O(log N) comparisons.
+  let lo = 0;
+  let hi = len;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    const midId = prev[mid]!.id;
+    if (midId === msg.id) {
+      return prev as WorkroomMessage[];
+    }
+    if (midId < msg.id) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  const next = prev.slice();
+  next.splice(lo, 0, msg);
+  return next;
 }
 
 export interface HistoricalMemberSessionOption {

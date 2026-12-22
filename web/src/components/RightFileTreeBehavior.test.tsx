@@ -171,6 +171,17 @@ function findElements(
   return out;
 }
 
+function invokeMemo<P>(
+  comp: React.FunctionComponent<P> | React.MemoExoticComponent<React.FunctionComponent<P>>,
+  props: P
+): React.ReactNode {
+  const fn =
+    typeof comp === "function"
+      ? (comp as (p: P) => React.ReactNode)
+      : (comp as unknown as { type: (p: P) => React.ReactNode }).type;
+  return fn(props);
+}
+
 afterEach(() => {
   resetHarness();
 });
@@ -185,7 +196,7 @@ describe("WorkbenchPaneTabBar Files button focus-steal prevention", () => {
     const onToggleRightSidebar = vi.fn();
 
     const tree = renderHarness(() =>
-      WorkbenchPaneTabBar({
+      invokeMemo(WorkbenchPaneTabBar, {
         pane,
         currentTab: pane.tabs[0]!,
         sessions: [],
@@ -279,7 +290,7 @@ describe("RightFileTreeSidebar interactive switcher & Back-to-Auto callbacks", (
     const onReturnToAuto = vi.fn();
 
     const tree = renderHarness(() =>
-      RightFileTreeSidebar({
+      invokeMemo(RightFileTreeSidebar, {
         client,
         resolvedContext: resolved,
         availableProjects: [manualProj],
@@ -371,7 +382,7 @@ describe("CoworkersView full CoworkersContextSnapshot reporting", () => {
 
     const renderView = (initialRoomId: string, subView: "workrooms" | "roster" = "workrooms") =>
       renderHarness(() =>
-        CoworkersView({
+        invokeMemo(CoworkersView, {
           client,
           vault,
           machines: [machine],

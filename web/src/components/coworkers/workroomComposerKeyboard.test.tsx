@@ -70,8 +70,12 @@ function findElements(
     if (React.isValidElement(n)) {
       const el = n as React.ReactElement<Record<string, unknown>>;
       if (predicate(el)) out.push(el);
-      if (typeof el.type === "function" && el.type.name.startsWith("RoomFeed")) {
-        walk((el.type as (props: Record<string, unknown>) => React.ReactNode)(el.props));
+      const rawType = el.type as
+        | ((props: Record<string, unknown>) => React.ReactNode)
+        | { type?: (props: Record<string, unknown>) => React.ReactNode };
+      const fn = typeof rawType === "function" ? rawType : rawType?.type;
+      if (typeof fn === "function" && fn.name.startsWith("RoomFeed")) {
+        walk(fn(el.props));
       } else {
         walk(el.props.children as React.ReactNode);
       }
@@ -182,9 +186,13 @@ describe("RoomFeedPanel composer keyboard & re-entrancy lock", () => {
       onRequestUnlock: vi.fn(),
     };
 
+    const callRoomFeedPanel =
+      typeof RoomFeedPanel === "function"
+        ? RoomFeedPanel
+        : (RoomFeedPanel as unknown as { type: (p: typeof props) => React.ReactNode }).type;
     const renderPanel = () => {
       hookState.cursor = 0;
-      const tree = RoomFeedPanel(props);
+      const tree = callRoomFeedPanel(props);
       const textarea = findElements(
         tree,
         (el) => el.type === "textarea" && el.props["aria-label"] === "Workroom message input"

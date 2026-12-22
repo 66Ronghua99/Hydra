@@ -3,6 +3,7 @@ import {
   LEFT_RAIL_COLLAPSED_STORAGE_KEY,
   RIGHT_RAIL_COLLAPSED_STORAGE_KEY,
   loadCoworkersRailPrefs,
+  resolveCoworkersContainerTier,
   resolveCoworkersRailLayout,
   saveCoworkersRailPref,
   type CoworkersRailLayout,
@@ -62,7 +63,17 @@ export function useCoworkersRailController({
     const measure = (nextWidth: number) => {
       if (!Number.isFinite(nextWidth) || nextWidth <= 0) return;
       const rounded = Math.round(nextWidth);
-      setContainerWidth((prev) => (prev === rounded ? prev : rounded));
+      setContainerWidth((prev) => {
+        if (prev === rounded) return prev;
+        // Skip intra-tier 1px ResizeObserver updates (e.g. during sash drag) when layout tier is unchanged.
+        if (
+          prev !== null &&
+          resolveCoworkersContainerTier(prev) === resolveCoworkersContainerTier(rounded)
+        ) {
+          return prev;
+        }
+        return rounded;
+      });
     };
 
     measure(el.getBoundingClientRect().width);

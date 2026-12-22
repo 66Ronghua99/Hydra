@@ -144,7 +144,7 @@ export interface CoworkersViewProps {
   initialRightRailCollapsed?: boolean;
 }
 
-export function CoworkersView({
+function CoworkersViewInner({
   client,
   vault,
   machines,
@@ -468,6 +468,10 @@ export function CoworkersView({
     },
     [closeRightDrawer]
   );
+
+  const handleLoadMoreFeed = useCallback(() => {
+    void handleLoadMoreMessages();
+  }, [handleLoadMoreMessages]);
 
   const openNewWorkroomModal = useCallback(() => {
     setNewWorkroomInitialMemberIds([]);
@@ -927,7 +931,7 @@ export function CoworkersView({
                           hasMore={hasMoreMessages}
                           loadingMore={loadingMoreMessages}
                           writesDisabled={writesDisabled}
-                          onLoadMore={() => void handleLoadMoreMessages()}
+                          onLoadMore={handleLoadMoreFeed}
                           onMessagePosted={handleMessagePosted}
                           onWorkroomUpdated={handleWorkroomUpdated}
                           onOpenFileLink={handleOpenFeedFileLink}
@@ -1083,3 +1087,5 @@ export function CoworkersView({
     </div>
   );
 }
+
+export const CoworkersView = React.memo(CoworkersViewInner);

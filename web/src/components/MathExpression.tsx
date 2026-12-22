@@ -1,8 +1,27 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useContext, useEffect, useMemo, useRef, useState } from "react";
 import type { KatexRenderer } from "./katexLoader.js";
+import { BoundedLRUCache } from "./lruCache.js";
+import { MarkdownStreamingContext } from "./markdownStreamingContext.js";
 
 let loadedRenderer: KatexRenderer | null = null;
 let loaderPromise: Promise<KatexRenderer> | null = null;
+
+// Bounded LRU cache for compiled KaTeX HTML (max 512 formulas, 2 MiB total).
+// Keyed strictly by (displayMode, trimmedTeX); KaTeX uses semantic CSS inheritance
+// so output is independent of projectPath and appearance.
+const MATH_HTML_LRU = new BoundedLRUCache<string, string>({
+  maxEntries: 512,
+  maxBytes: 2 * 1024 * 1024,
+  sizeOf: (html) => html.length * 2,
+});
+
+export function clearMathHtmlCache(): void {
+  MATH_HTML_LRU.clear();
+}
+
+export function getMathHtmlCacheSize(): number {
+  return MATH_HTML_LRU.size;
+}
 
 function loadKatex(): Promise<KatexRenderer> {
   if (loadedRenderer) {
@@ -32,11 +51,17 @@ export function renderMathHtml(
   if (!trimmed) {
     return { ok: false };
   }
+  const cacheKey = `${displayMode ? "D" : "I"}\0${trimmed}`;
+  const cached = MATH_HTML_LRU.get(cacheKey);
+  if (cached !== undefined) {
+    return { ok: true, html: cached };
+  }
   try {
     const html = renderer.renderToString(trimmed, {
       displayMode,
       throwOnError: isStreaming,
     });
+    MATH_HTML_LRU.set(cacheKey, html);
     return { ok: true, html };
   } catch {
     return { ok: false };
@@ -49,7 +74,9 @@ interface Props {
   isStreaming?: boolean;
 }
 
-export function MathExpression({ tex, displayMode, isStreaming = false }: Props) {
+function MathExpressionInner({ tex, displayMode, isStreaming }: Props) {
+  const ctxStreaming = useContext(MarkdownStreamingContext);
+  const effectiveStreaming = isStreaming ?? ctxStreaming;
   const [renderer, setRenderer] = useState<KatexRenderer | null>(() => loadedRenderer);
   const lastValidHtmlRef = useRef<string>("");
 
@@ -72,14 +99,14 @@ export function MathExpression({ tex, displayMode, isStreaming = false }: Props)
 
   const result = useMemo<MathRenderResult | null>(() => {
     if (!renderer) return null;
-    return renderMathHtml(renderer, tex, displayMode, isStreaming);
-  }, [renderer, tex, displayMode, isStreaming]);
+    return renderMathHtml(renderer, tex, displayMode, effectiveStreaming);
+  }, [renderer, tex, displayMode, effectiveStreaming]);
 
   let html = "";
   if (result?.ok) {
     html = result.html;
     lastValidHtmlRef.current = result.html;
-  } else if (isStreaming && lastValidHtmlRef.current) {
+  } else if (effectiveStreaming && lastValidHtmlRef.current) {
     html = lastValidHtmlRef.current;
   } else {
     lastValidHtmlRef.current = "";
@@ -124,3 +151,5 @@ export function MathExpression({ tex, displayMode, isStreaming = false }: Props)
     </span>
   );
 }
+
+export const MathExpression = React.memo(MathExpressionInner);

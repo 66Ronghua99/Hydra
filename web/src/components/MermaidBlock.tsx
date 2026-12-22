@@ -1,8 +1,10 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useContext, useEffect, useRef, useState } from "react";
 import { Check, Copy, Maximize2, Minus, Plus, RotateCcw, X } from "lucide-react";
 import type { Mermaid, MermaidConfig } from "mermaid";
 import { useTheme, type ThemeAppearance } from "../theme/index.js";
 import { useTranslation } from "../i18n/index.js";
+import { BoundedLRUCache } from "./lruCache.js";
+import { MarkdownStreamingContext } from "./markdownStreamingContext.js";
 
 const MERMAID_LANGUAGE_RE = /^language-mermaid(?:\s|$)/;
 const MIN_ZOOM = 0.25;
@@ -11,6 +13,26 @@ const MAX_ZOOM = 3;
 let nextRenderId = 0;
 let mermaidPromise: Promise<Mermaid> | null = null;
 let initializedAppearance: ThemeAppearance | null = null;
+
+// Bounded LRU cache for Mermaid SVGs (max 64 diagrams, 8 MiB total).
+// Key includes `appearance` so light/dark theme SVGs never cross-contaminate.
+const MERMAID_SVG_LRU = new BoundedLRUCache<string, string>({
+  maxEntries: 64,
+  maxBytes: 8 * 1024 * 1024,
+  sizeOf: (svg) => svg.length * 2,
+});
+
+function mermaidCacheKey(source: string, appearance: ThemeAppearance): string {
+  return `${appearance}\0${source}`;
+}
+
+export function clearMermaidSvgCache(): void {
+  MERMAID_SVG_LRU.clear();
+}
+
+export function getMermaidSvgCacheSize(): number {
+  return MERMAID_SVG_LRU.size;
+}
 
 export type MermaidViewMode = "diagram" | "source";
 
@@ -85,6 +107,11 @@ export async function renderMermaidToSvg(
   source: string,
   appearance: ThemeAppearance
 ): Promise<string> {
+  const key = mermaidCacheKey(source, appearance);
+  const cached = MERMAID_SVG_LRU.get(key);
+  if (cached !== undefined) {
+    return cached;
+  }
   const mermaid = await loadMermaid();
   if (initializedAppearance !== appearance) {
     mermaid.initialize(buildMermaidConfig(appearance));
@@ -92,6 +119,7 @@ export async function renderMermaidToSvg(
   }
   const id = `hydra-mermaid-${++nextRenderId}`;
   const { svg } = await mermaid.render(id, source);
+  MERMAID_SVG_LRU.set(key, svg);
   return svg;
 }
 
@@ -100,22 +128,44 @@ interface Props {
   isStreaming?: boolean;
 }
 
-export function MermaidBlock({ text, isStreaming = false }: Props) {
+function MermaidBlockInner({ text, isStreaming }: Props) {
+  const ctxStreaming = useContext(MarkdownStreamingContext);
+  const effectiveStreaming = isStreaming ?? ctxStreaming;
   const { appearance } = useTheme();
   const { t } = useTranslation();
   const [requestedView, setRequestedView] = useState<MermaidViewMode>("diagram");
-  const [renderState, setRenderState] = useState<MermaidRenderState>({
-    svg: "",
-    renderFailed: false,
+  const [renderState, setRenderState] = useState<MermaidRenderState>(() => {
+    const cached = text.trim() ? MERMAID_SVG_LRU.get(mermaidCacheKey(text, appearance)) : undefined;
+    return cached ? { svg: cached, renderFailed: false } : { svg: "", renderFailed: false };
   });
   const [copied, setCopied] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [zoom, setZoom] = useState(1);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastSuccessfulKeyRef = useRef<string>(
+    text.trim() && MERMAID_SVG_LRU.has(mermaidCacheKey(text, appearance))
+      ? mermaidCacheKey(text, appearance)
+      : ""
+  );
 
   useEffect(() => {
     if (!text.trim()) {
+      lastSuccessfulKeyRef.current = "";
       setRenderState({ svg: "", renderFailed: false });
+      return;
+    }
+    const cacheKey = mermaidCacheKey(text, appearance);
+    const cached = MERMAID_SVG_LRU.get(cacheKey);
+    if (cached !== undefined) {
+      lastSuccessfulKeyRef.current = cacheKey;
+      setRenderState((prev) =>
+        prev.svg === cached && !prev.renderFailed ? prev : { svg: cached, renderFailed: false }
+      );
+      return;
+    }
+    // Skip redundant re-render when only `isStreaming` flipped true -> false
+    // for an already-rendered identical (text, appearance) pair.
+    if (lastSuccessfulKeyRef.current === cacheKey) {
       return;
     }
     let cancelled = false;
@@ -124,26 +174,27 @@ export function MermaidBlock({ text, isStreaming = false }: Props) {
         renderMermaidToSvg(text, appearance)
           .then((svg) => {
             if (!cancelled) {
+              lastSuccessfulKeyRef.current = cacheKey;
               setRenderState((prev) =>
-                applyMermaidRenderResult(prev, { ok: true, svg }, isStreaming)
+                applyMermaidRenderResult(prev, { ok: true, svg }, effectiveStreaming)
               );
             }
           })
           .catch(() => {
             if (!cancelled) {
               setRenderState((prev) =>
-                applyMermaidRenderResult(prev, { ok: false }, isStreaming)
+                applyMermaidRenderResult(prev, { ok: false }, effectiveStreaming)
               );
             }
           });
       },
-      isStreaming ? 300 : 0
+      effectiveStreaming ? 300 : 0
     );
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [text, appearance, isStreaming]);
+  }, [text, appearance, effectiveStreaming]);
 
   useEffect(() => {
     if (!expanded) return;
@@ -176,7 +227,7 @@ export function MermaidBlock({ text, isStreaming = false }: Props) {
 
   const { svg, renderFailed } = renderState;
   const visibleView = resolveVisibleMermaidView(requestedView, Boolean(svg));
-  const showParseError = shouldShowParseError(text, isStreaming, renderFailed);
+  const showParseError = shouldShowParseError(text, effectiveStreaming, renderFailed);
 
   return (
     <div className="my-2.5 rounded-lg border border-line bg-code overflow-hidden">
@@ -302,3 +353,5 @@ export function MermaidBlock({ text, isStreaming = false }: Props) {
     </div>
   );
 }
+
+export const MermaidBlock = React.memo(MermaidBlockInner);

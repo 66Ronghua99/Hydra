@@ -61,7 +61,7 @@ export function sampleCollapsedTicks(
     .map((idx) => turns[idx]);
 }
 
-export function TurnJumpRail({
+function TurnJumpRailInner({
   turns,
   activeTurnSeq,
   onJumpToTurn,
@@ -242,3 +242,5 @@ export function TurnJumpRail({
     </div>
   );
 }
+
+export const TurnJumpRail = React.memo(TurnJumpRailInner);

@@ -20,7 +20,7 @@ export interface OptimisticUserMessageBubbleProps {
   onOpenFileLink: (link: ParsedFileLink) => void;
 }
 
-export function OptimisticUserMessageBubble({
+function OptimisticUserMessageBubbleInner({
   message,
   projectPath,
   isNativeControl,
@@ -85,6 +85,8 @@ export function OptimisticUserMessageBubble({
   );
 }
 
+export const OptimisticUserMessageBubble = React.memo(OptimisticUserMessageBubbleInner);
+
 export interface LiveStreamTailProps {
   segments: LiveSegment[];
   projection: Pick<LiveProjectionState, "status">;
@@ -93,7 +95,7 @@ export interface LiveStreamTailProps {
   onOpenFileLink: (link: ParsedFileLink) => void;
 }
 
-export function LiveStreamTail({
+function LiveStreamTailInner({
   segments,
   projection,
   isActiveTurn,
@@ -143,6 +145,8 @@ export function LiveStreamTail({
   );
 }
 
+export const LiveStreamTail = React.memo(LiveStreamTailInner);
+
 export interface SessionMessageListProps {
   sessionKey: string;
   projectPath: string;
@@ -173,7 +177,7 @@ export interface SessionMessageListProps {
   onJumpBottom: () => void;
 }
 
-export function SessionMessageList({
+function SessionMessageListInner({
   sessionKey,
   projectPath,
   messages,
@@ -501,3 +505,5 @@ export function SessionMessageList({
     </div>
   );
 }
+
+export const SessionMessageList = React.memo(SessionMessageListInner);

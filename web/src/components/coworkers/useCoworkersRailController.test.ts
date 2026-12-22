@@ -312,4 +312,54 @@ describe("useCoworkersRailController", () => {
     state = renderAtWidth();
     expect(fakeWindow.storage.get(LEFT_RAIL_COLLAPSED_STORAGE_KEY)).toBe("0");
   });
+
+  it("ignores intra-tier ResizeObserver width jitter to avoid redundant layout re-renders", () => {
+    const fakeWindow = createFakeWindow();
+    const observerState: {
+      cb: ((entries: Array<{ contentRect: { width: number } }>) => void) | null;
+    } = { cb: null };
+
+    class FakeResizeObserver {
+      constructor(cb: (entries: Array<{ contentRect: { width: number } }>) => void) {
+        observerState.cb = cb;
+      }
+      observe() {}
+      disconnect() {}
+    }
+
+    vi.stubGlobal("window", fakeWindow);
+    vi.stubGlobal("ResizeObserver", FakeResizeObserver);
+
+    const opts: UseCoworkersRailControllerOptions = {
+      hasMachines: true,
+    };
+
+    let state = renderHook(() => {
+      const res = useCoworkersRailController(opts);
+      if (!res.rootContainerRef.current) {
+        (res.rootContainerRef as { current: unknown }).current = {
+          getBoundingClientRect: () => ({ width: 1200 }),
+        };
+      }
+      return res;
+    });
+    expect(state.railLayout.tier).toBe("wide");
+
+    // Intra-tier resize within wide (>= 1024px) must NOT mark state dirty.
+    hookState.dirty = false;
+    observerState.cb?.([{ contentRect: { width: 1320 } }]);
+    observerState.cb?.([{ contentRect: { width: 1080 } }]);
+    expect(hookState.dirty).toBe(false);
+
+    // Crossing from wide -> medium MUST update state.
+    observerState.cb?.([{ contentRect: { width: 900 } }]);
+    expect(hookState.dirty).toBe(true);
+    state = renderHook(() => useCoworkersRailController(opts));
+    expect(state.railLayout.tier).toBe("medium");
+
+    // Intra-tier resize within medium (720..1023px) must NOT mark state dirty.
+    hookState.dirty = false;
+    observerState.cb?.([{ contentRect: { width: 820 } }]);
+    expect(hookState.dirty).toBe(false);
+  });
 });

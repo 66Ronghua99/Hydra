@@ -200,10 +200,38 @@ export function useSessionComposerDraft({
   }, []);
 
   // Auto-grow textarea up to 4 lines and only enable vertical scroll when overflowing.
+  // Skip forced synchronous layout (`style.height = "auto"` + `scrollHeight`) when typing
+  // short single-line input that cannot shrink or wrap beyond current height.
+  const prevSizedInputRef = useRef<{ length: number; newlines: number; height: number }>({
+    length: 0,
+    newlines: 0,
+    height: 0,
+  });
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
-    syncComposerTextareaSize(el);
+    let newlines = 0;
+    for (let i = 0; i < input.length; i++) {
+      if (input.charCodeAt(i) === 10) newlines++;
+    }
+    const prev = prevSizedInputRef.current;
+    const isShortSingleLineGrow =
+      newlines === 0 &&
+      prev.newlines === 0 &&
+      prev.height > 0 &&
+      prev.height < COMPOSER_TEXTAREA_MAX_HEIGHT &&
+      input.length > prev.length &&
+      input.length < 48;
+    if (isShortSingleLineGrow) {
+      prevSizedInputRef.current = { length: input.length, newlines, height: prev.height };
+      return;
+    }
+    const measured = syncComposerTextareaSize(el);
+    prevSizedInputRef.current = {
+      length: input.length,
+      newlines,
+      height: measured.height,
+    };
   }, [input]);
 
   useEffect(() => {

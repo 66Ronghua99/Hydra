@@ -1031,8 +1031,16 @@ describe("Draft job badge, retry effort forwarding & i18n cleanup", () => {
       last_seen_at: 1700000000,
     };
 
+    const renderCoworkersView =
+      typeof CoworkersView === "function"
+        ? CoworkersView
+        : (
+            CoworkersView as unknown as {
+              type: (p: Parameters<typeof CoworkersView>[0]) => React.ReactNode;
+            }
+          ).type;
     const tree = renderHarness(() =>
-      CoworkersView({
+      renderCoworkersView({
         client,
         vault,
         machines: [machine],

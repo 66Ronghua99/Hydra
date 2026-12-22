@@ -26,6 +26,8 @@ import {
 } from "./roomFeedHelpers.js";
 import type { Locale, TranslateFn } from "../../i18n/index.js";
 
+const NOOP_OPEN_FILE_LINK = (_link: ParsedFileLink) => {};
+
 export interface RoomFeedMessageCardProps {
   msg: WorkroomMessage;
   workroom: WorkroomSummary;
@@ -42,7 +44,7 @@ export interface RoomFeedMessageCardProps {
   registerMessageNode: (msgId: number, node: HTMLElement | null) => void;
 }
 
-export function RoomFeedMessageCard({
+function RoomFeedMessageCardInner({
   msg,
   workroom,
   primaryPath,
@@ -57,6 +59,7 @@ export function RoomFeedMessageCard({
   onOpenFileLink,
   registerMessageNode,
 }: RoomFeedMessageCardProps) {
+  const safeOpenFileLink = onOpenFileLink ?? NOOP_OPEN_FILE_LINK;
   if (msg.kind === "context_refresh") {
     const sender = resolveSenderLabel(msg, workroom, locale);
     return (
@@ -89,7 +92,7 @@ export function RoomFeedMessageCard({
             <MarkdownContent
               markdown={msg.body_md || t("feed.noHandoffSummary")}
               projectPath={primaryPath}
-              onOpenFileLink={onOpenFileLink ?? (() => {})}
+              onOpenFileLink={safeOpenFileLink}
             />
           </div>
         )}
@@ -258,7 +261,7 @@ export function RoomFeedMessageCard({
           <MarkdownContent
             markdown={msg.body_md}
             projectPath={primaryPath}
-            onOpenFileLink={onOpenFileLink ?? (() => {})}
+            onOpenFileLink={safeOpenFileLink}
           />
         </div>
       )}
@@ -333,3 +336,5 @@ export function RoomFeedMessageCard({
     </article>
   );
 }
+
+export const RoomFeedMessageCard = React.memo(RoomFeedMessageCardInner);

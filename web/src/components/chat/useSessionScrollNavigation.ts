@@ -94,6 +94,7 @@ export function useSessionScrollNavigation({
   const isNearBottomRef = useRef<boolean>(true);
   const programmaticBottomScrollUntilRef = useRef<number>(0);
   const pendingOwnSendScrollRef = useRef<boolean>(false);
+  const streamScrollRafRef = useRef<number | null>(null);
   const [showJumpLatest, setShowJumpLatest] = useState(false);
 
   const scrollToBottom = useCallback(
@@ -104,13 +105,13 @@ export function useSessionScrollNavigation({
         programmaticBottomScrollUntilRef.current = 0;
         el.scrollTop = el.scrollHeight;
         isNearBottomRef.current = true;
-        setShowJumpLatest(false);
+        setShowJumpLatest((prev) => (prev ? false : prev));
         return;
       }
       programmaticBottomScrollUntilRef.current = Date.now() + SMOOTH_SCROLL_LOCK_MS;
       if (userTriggered || isNearBottomRef.current) {
         isNearBottomRef.current = true;
-        setShowJumpLatest(false);
+        setShowJumpLatest((prev) => (prev ? false : prev));
       }
       el.scrollTo({ top: el.scrollHeight, behavior });
     },
@@ -184,7 +185,8 @@ export function useSessionScrollNavigation({
       isNearBottomRef.current = next.nextIsNearBottom;
     }
     if (next.nextShowJumpLatest !== null) {
-      setShowJumpLatest(next.nextShowJumpLatest);
+      const nextVal = next.nextShowJumpLatest;
+      setShowJumpLatest((prev) => (prev === nextVal ? prev : nextVal));
     }
     updateActiveTurnFromScroll();
   }, [updateActiveTurnFromScroll]);
@@ -252,12 +254,16 @@ export function useSessionScrollNavigation({
     pendingOwnSendScrollRef.current = false;
   }, [sessionKey]);
 
-  // Clear highlight timer on unmount.
+  // Clear highlight timer and pending streaming scroll rAF on unmount.
   useEffect(() => {
     return () => {
       if (highlightTimerRef.current !== null) {
         clearTimeout(highlightTimerRef.current);
         highlightTimerRef.current = null;
+      }
+      if (streamScrollRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(streamScrollRafRef.current);
+        streamScrollRafRef.current = null;
       }
     };
   }, []);
@@ -284,7 +290,20 @@ export function useSessionScrollNavigation({
       return;
     }
     if (isNearBottomRef.current) {
-      scrollToBottom("smooth");
+      // Coalesce high-frequency streaming auto-follow scrolls into one rAF to avoid
+      // forcing synchronous `scrollHeight` layout reads on every single chunk commit.
+      if (displayTail.length > 0 && typeof requestAnimationFrame === "function") {
+        if (streamScrollRafRef.current === null) {
+          streamScrollRafRef.current = requestAnimationFrame(() => {
+            streamScrollRafRef.current = null;
+            if (isNearBottomRef.current) {
+              scrollToBottom("instant");
+            }
+          });
+        }
+      } else {
+        scrollToBottom("smooth");
+      }
     } else {
       setShowJumpLatest(true);
     }

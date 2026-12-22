@@ -623,7 +623,7 @@ export interface WorkbenchPaneTabBarProps {
   initialAllTabsOpen?: boolean;
 }
 
-export function WorkbenchPaneTabBar({
+function WorkbenchPaneTabBarInner({
   pane,
   currentTab,
   sessions,
@@ -1127,3 +1127,5 @@ export function WorkbenchPaneTabBar({
     </div>
   );
 }
+
+export const WorkbenchPaneTabBar = React.memo(WorkbenchPaneTabBarInner);

@@ -70,7 +70,7 @@ export function mergeWorkroomMessages(
     return [...incoming].sort((a, b) => a.id - b.id);
   }
   if (incoming.length === 0) {
-    return [...prev];
+    return prev as WorkroomMessage[];
   }
   const byId = new Map<number, WorkroomMessage>();
   for (const msg of prev) {

@@ -14,6 +14,41 @@ import type {
 export const MIN_SPLIT_RATIO = 0.25;
 export const MAX_SPLIT_RATIO = 0.75;
 export const DEFAULT_SPLIT_RATIO = 0.5;
+export const MAX_KEEP_ALIVE_TABS_PER_PANE = 4;
+
+/**
+ * Maintains a bounded LRU list of mounted tab IDs per pane (oldest -> newest).
+ * - Immediately drops tabs that were closed (no longer in `openTabs`).
+ * - Promotes `activeTabId` to most-recently-used.
+ * - Evicts the least-recently-used non-active tabs whenever length exceeds `maxCached`.
+ */
+export function reconcileKeepAliveTabIds(
+  prevIds: ReadonlyArray<string>,
+  openTabs: ReadonlyArray<Pick<WorkbenchTab, "id">>,
+  activeTabId: string | null,
+  maxCached: number = MAX_KEEP_ALIVE_TABS_PER_PANE
+): string[] {
+  const openSet = new Set(openTabs.map((t) => t.id));
+  const kept: string[] = [];
+  for (const id of prevIds) {
+    if (openSet.has(id) && id !== activeTabId) {
+      kept.push(id);
+    }
+  }
+  const resolvedActive =
+    activeTabId && openSet.has(activeTabId) ? activeTabId : (openTabs[0]?.id ?? null);
+  if (resolvedActive) {
+    kept.push(resolvedActive);
+  }
+  const cap = Math.max(1, maxCached);
+  while (kept.length > cap) {
+    kept.shift();
+  }
+  if (kept.length === prevIds.length && kept.every((id, i) => id === prevIds[i])) {
+    return prevIds as string[];
+  }
+  return kept;
+}
 
 export function inboxTab(): WorkbenchTab {
   return { id: "inbox", kind: "inbox", title: "Inbox" };

@@ -127,7 +127,7 @@ export interface SessionChatHeaderProps {
   onAbort: () => void;
 }
 
-export function SessionChatHeader({
+function SessionChatHeaderInner({
   session,
   effectiveSession,
   sessionKey,
@@ -678,3 +678,5 @@ export function SessionChatHeader({
     </>
   );
 }
+
+export const SessionChatHeader = React.memo(SessionChatHeaderInner);

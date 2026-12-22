@@ -87,6 +87,15 @@ function resetHooks() {
   hookState.effectCursor = 0;
 }
 
+function callRoomFeedPanel(props: Parameters<typeof RoomFeedPanel>[0]): React.ReactElement {
+  const fn =
+    typeof RoomFeedPanel === "function"
+      ? RoomFeedPanel
+      : (RoomFeedPanel as unknown as { type: (p: Parameters<typeof RoomFeedPanel>[0]) => React.ReactNode })
+          .type;
+  return fn(props) as React.ReactElement;
+}
+
 function findElements(
   node: React.ReactNode,
   predicate: (el: React.ReactElement<Record<string, unknown>>) => boolean
@@ -101,8 +110,12 @@ function findElements(
     if (React.isValidElement(n)) {
       const el = n as React.ReactElement<Record<string, unknown>>;
       if (predicate(el)) out.push(el);
-      if (typeof el.type === "function" && el.type.name.startsWith("RoomFeed")) {
-        walk((el.type as (props: Record<string, unknown>) => React.ReactNode)(el.props));
+      const rawType = el.type as
+        | ((props: Record<string, unknown>) => React.ReactNode)
+        | { type?: (props: Record<string, unknown>) => React.ReactNode };
+      const fn = typeof rawType === "function" ? rawType : rawType?.type;
+      if (typeof fn === "function" && fn.name.startsWith("RoomFeed")) {
+        walk(fn(el.props));
       } else {
         walk(el.props.children as React.ReactNode);
       }
@@ -174,7 +187,7 @@ describe("RoomFeedPanel Acknowledge & Unarchive interactive flows", () => {
     const room = makeRoom("rm-1", { status: "active", needs_owner_attention: true });
     hookState.cursor = 0;
     hookState.effectCursor = 0;
-    const tree = RoomFeedPanel({
+    const tree = callRoomFeedPanel({
       client,
       vault,
       machineId: "m1",
@@ -222,7 +235,7 @@ describe("RoomFeedPanel Acknowledge & Unarchive interactive flows", () => {
     const render = (room: WorkroomSummary) => {
       hookState.cursor = 0;
       hookState.effectCursor = 0;
-      const tree = RoomFeedPanel({
+      const tree = callRoomFeedPanel({
         client,
         vault,
         machineId: "m1",

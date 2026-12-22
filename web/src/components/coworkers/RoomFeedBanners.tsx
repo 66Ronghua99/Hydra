@@ -31,7 +31,7 @@ export interface RoomFeedBannersProps {
   onDismissBannerError: () => void;
 }
 
-export function RoomFeedBanners({
+function RoomFeedBannersInner({
   workroom,
   showActionBanner,
   isArchived,
@@ -213,3 +213,5 @@ export function RoomFeedBanners({
     </>
   );
 }
+
+export const RoomFeedBanners = React.memo(RoomFeedBannersInner);

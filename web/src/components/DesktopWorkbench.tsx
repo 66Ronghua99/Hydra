@@ -40,10 +40,12 @@ import {
   focusWorkbenchPane,
   getActiveTab,
   inboxTab,
+  MAX_KEEP_ALIVE_TABS_PER_PANE,
   moveTabToOtherPane,
   openWorkbenchTab,
   projectTab,
   rebindWorkbenchSessionTab,
+  reconcileKeepAliveTabIds,
   renameWorkbenchSessionTab,
   reorderOrMoveWorkbenchTab,
   resolveRightFileTreeState,
@@ -169,6 +171,25 @@ export function DesktopWorkbench({
   const extFileSeqRef = useRef(0);
   const prevExternalOpenTasksSeqRef = useRef(externalOpenTasksSeq);
 
+  // Bounded per-pane LRU keep-alive cache (max 4 tabs/pane) so switching between
+  // open tabs (e.g. Coworkers <-> Session) preserves DOM & state without 20k-node remounts.
+  // Closed tabs and evicted LRU tabs unmount immediately.
+  const keepAliveByPaneRef = useRef<Record<PaneId, string[]>>({
+    primary: [],
+    secondary: [],
+  });
+  for (const pane of wb.panes) {
+    keepAliveByPaneRef.current[pane.id] = reconcileKeepAliveTabIds(
+      keepAliveByPaneRef.current[pane.id] ?? [],
+      pane.tabs,
+      pane.activeTabId,
+      MAX_KEEP_ALIVE_TABS_PER_PANE
+    );
+  }
+  if (wb.panes.length < 2 && keepAliveByPaneRef.current.secondary.length > 0) {
+    keepAliveByPaneRef.current.secondary = [];
+  }
+
   const {
     centerAreaRef,
     draggingSplit,
@@ -185,11 +206,21 @@ export function DesktopWorkbench({
     handleSashDoubleClick,
   } = useDesktopWorkbenchInteractions(setWb);
 
+  const wbRef = useRef(wb);
+  wbRef.current = wb;
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
+  const fallbackSessionsRef = useRef(fallbackSessions);
+  fallbackSessionsRef.current = fallbackSessions;
+
   const findVisibleNativeSessionKey = useCallback(
     (machineId: string, projectPath: string): string | null => {
+      const currWb = wbRef.current;
+      const currSessions = sessionsRef.current;
+      const currFallback = fallbackSessionsRef.current;
       const orderedPanes = [
-        ...wb.panes.filter((p) => p.id === wb.activePaneId),
-        ...wb.panes.filter((p) => p.id !== wb.activePaneId),
+        ...currWb.panes.filter((p) => p.id === currWb.activePaneId),
+        ...currWb.panes.filter((p) => p.id !== currWb.activePaneId),
       ];
       for (const pane of orderedPanes) {
         const active =
@@ -197,7 +228,7 @@ export function DesktopWorkbench({
         if (!active || active.kind !== "session") continue;
         const sKey = `${active.machineId}:${active.agentType}:${active.sessionId}`;
         const live =
-          sessions.find((s) => sessionCompositeKey(s) === sKey) ?? fallbackSessions[sKey];
+          currSessions.find((s) => sessionCompositeKey(s) === sKey) ?? currFallback[sKey];
         if (
           live &&
           live.machine_id === machineId &&
@@ -209,7 +240,7 @@ export function DesktopWorkbench({
       }
       return null;
     },
-    [wb.panes, wb.activePaneId, sessions, fallbackSessions]
+    []
   );
 
   const attachFileToVisibleSession = useCallback(
@@ -499,10 +530,134 @@ export function DesktopWorkbench({
   );
 
   const handleConsumeExternalFile = useCallback(() => {
-    setPendingChatFile((prev) =>
-      prev && pendingChatFile && prev.id === pendingChatFile.id ? null : prev
+    setPendingChatFile(null);
+  }, []);
+
+  const handleToggleLeftSidebar = useCallback(() => {
+    setWb((prev) => ({ ...prev, leftSidebarOpen: !prev.leftSidebarOpen }));
+  }, []);
+
+  const handleOpenSettingsDefault = useCallback(() => {
+    onOpenSettings?.();
+  }, [onOpenSettings]);
+
+  const handleOpenInbox = useCallback(() => {
+    setWb((prev) => openWorkbenchTab(prev, inboxTab(), "active"));
+  }, []);
+
+  const handleOpenTasks = useCallback(() => {
+    setWb((prev) => openWorkbenchTab(prev, tasksTab(), "active"));
+  }, []);
+
+  const handleOpenCoworkers = useCallback(() => {
+    setWb((prev) => openWorkbenchTab(prev, coworkersTab(), "active"));
+  }, []);
+
+  const handleSelectSidebarSession = useCallback(
+    (s: SessionSummary) => {
+      openSession(s, "active");
+    },
+    [openSession]
+  );
+
+  const handleDropTab = useCallback(
+    (params: {
+      fromPaneId: PaneId;
+      tabId: string;
+      toPaneId: PaneId;
+      toIndex?: number;
+    }) => {
+      setWb((prev) => reorderOrMoveWorkbenchTab(prev, params));
+    },
+    []
+  );
+
+  const handleSelectTab = useCallback((paneId: PaneId, tabId: string) => {
+    setWb((prev) => selectWorkbenchTab(prev, paneId, tabId));
+  }, []);
+
+  const handleSplitRight = useCallback((paneId: PaneId) => {
+    setWb((prev) => splitActivePaneTab(prev, paneId));
+  }, []);
+
+  const handleMoveTabToOtherPane = useCallback((paneId: PaneId, tabId: string) => {
+    setWb((prev) => moveTabToOtherPane(prev, paneId, tabId));
+  }, []);
+
+  const handleToggleRightSidebar = useCallback(() => {
+    setWb((prev) => ({
+      ...prev,
+      rightSidebarOpen: !prev.rightSidebarOpen,
+    }));
+  }, []);
+
+  const handleCloseRightSidebar = useCallback(() => {
+    setWb((prev) => ({ ...prev, rightSidebarOpen: false }));
+  }, []);
+
+  const handleSelectWorkroomMount = useCallback((roomId: string, mountId: string) => {
+    setSelectedMountByRoomId((prev) =>
+      prev[roomId] === mountId ? prev : { ...prev, [roomId]: mountId }
     );
-  }, [pendingChatFile]);
+    setManualProjectCtx(null);
+  }, []);
+
+  const rightFileTreeResolvedRef = useRef(rightFileTreeResolved);
+  rightFileTreeResolvedRef.current = rightFileTreeResolved;
+
+  const handleSelectRightTreeProject = useCallback((proj: ActiveProjectContext) => {
+    const autoProject = rightFileTreeResolvedRef.current.autoProject;
+    if (
+      autoProject &&
+      autoProject.machineId === proj.machineId &&
+      autoProject.projectPath === proj.projectPath
+    ) {
+      setManualProjectCtx(null);
+      return;
+    }
+    setManualProjectCtx(proj);
+  }, []);
+
+  const handleReturnToAuto = useCallback(() => {
+    setManualProjectCtx(null);
+  }, []);
+
+  const handleOpenRightTreeFile = useCallback(
+    (filePath: string, target: "active" | "side") => {
+      const proj = rightFileTreeResolvedRef.current.project;
+      if (!proj) return;
+      openFileInWorkbench(proj, filePath, target);
+    },
+    [openFileInWorkbench]
+  );
+
+  const handleAttachRightTreeFile = useCallback(
+    (filePath: string) => {
+      const proj = rightFileTreeResolvedRef.current.project;
+      if (!proj) return;
+      attachFileToVisibleSession(proj.machineId, proj.projectPath, filePath);
+    },
+    [attachFileToVisibleSession]
+  );
+
+  const handleOpenRightTreeDiff = useCallback(() => {
+    const proj = rightFileTreeResolvedRef.current.project;
+    if (!proj) return;
+    openDiffInWorkbench(proj, "side");
+  }, [openDiffInWorkbench]);
+
+  const canAttachRightTreeFile = Boolean(
+    rightFileTreeProject &&
+      findVisibleNativeSessionKey(
+        rightFileTreeProject.machineId,
+        rightFileTreeProject.projectPath
+      )
+  );
+
+  const activeCoworkersMountId =
+    wb.rightSidebarOpen && rightFileTreeResolved.source === "workroom"
+      ? (rightFileTreeResolved.activeWorkroom?.selectedMountId ?? null)
+      : null;
 
   const renderTabIcon = useCallback(
     (tab: WorkbenchTab) => renderWorkbenchTabIcon(tab, sessions),
@@ -517,9 +672,7 @@ export function DesktopWorkbench({
       {/* Global Top Header Bar: Brand + Global Machine Selector + Session/Vault Controls */}
       <DesktopWorkbenchHeader
         leftSidebarOpen={wb.leftSidebarOpen}
-        onToggleLeftSidebar={() =>
-          setWb((prev) => ({ ...prev, leftSidebarOpen: !prev.leftSidebarOpen }))
-        }
+        onToggleLeftSidebar={handleToggleLeftSidebar}
         onlineCount={onlineCount}
         machines={machines}
         activeMachine={activeMachine}
@@ -529,7 +682,7 @@ export function DesktopWorkbench({
         onSelectMachine={onSelectMachine}
         onToggleMode={onToggleMode}
         onOpenAddMachine={onOpenAddMachine}
-        onOpenSettings={onOpenSettings ? () => onOpenSettings() : undefined}
+        onOpenSettings={onOpenSettings ? handleOpenSettingsDefault : undefined}
         skillsNeedsUpdate={skillsNeedsUpdate}
         releaseUpdateAvailable={releaseUpdateAvailable}
         onOpenNewSession={onOpenNewSession}
@@ -559,14 +712,14 @@ export function DesktopWorkbench({
           focusedProject={focusedProject}
           activeSessionKey={activeSessionKey}
           collapsed={!wb.leftSidebarOpen}
-          onOpenInbox={() => setWb((prev) => openWorkbenchTab(prev, inboxTab(), "active"))}
-          onOpenTasks={() => setWb((prev) => openWorkbenchTab(prev, tasksTab(), "active"))}
+          onOpenInbox={handleOpenInbox}
+          onOpenTasks={handleOpenTasks}
           tasksNeedsYouCount={tasksNeedsYouCount}
-          onOpenCoworkers={() => setWb((prev) => openWorkbenchTab(prev, coworkersTab(), "active"))}
+          onOpenCoworkers={handleOpenCoworkers}
           coworkersNeedsBossCount={coworkersNeedsBossCount}
           onToggleExpandProject={onToggleExpandProject}
           onOpenProjectHistory={openProject}
-          onSelectSession={(s) => openSession(s, "active")}
+          onSelectSession={handleSelectSidebarSession}
         />
 
         {/* Zone 2: Center Multi-Tab + Resizable Split Panes */}
@@ -596,12 +749,17 @@ export function DesktopWorkbench({
               const currentTab =
                 pane.tabs.find((t) => t.id === pane.activeTabId) ?? pane.tabs[0] ?? null;
 
+              const keptIds = keepAliveByPaneRef.current[pane.id] ?? [];
+              const renderedTabs = keptIds
+                .map((id) => pane.tabs.find((t) => t.id === id))
+                .filter((t): t is WorkbenchTab => Boolean(t));
+              if (currentTab && !renderedTabs.some((t) => t.id === currentTab.id)) {
+                renderedTabs.push(currentTab);
+              }
+
               const style: React.CSSProperties = isSplit
                 ? {
-                    width:
-                      idx === 0
-                        ? `${wb.splitRatio * 100}%`
-                        : `${(1 - wb.splitRatio) * 100}%`,
+                    width: `${(idx === 0 ? wb.splitRatio : 1 - wb.splitRatio) * 100}%`,
                   }
                 : { flex: 1 };
 
@@ -654,26 +812,13 @@ export function DesktopWorkbench({
                       renderTabIcon={renderTabIcon}
                       onStartTabDrag={startTabDrag}
                       onUpdateDropIndicator={updateDropIndicator}
-                      onDropTab={(params) =>
-                        setWb((prev) => reorderOrMoveWorkbenchTab(prev, params))
-                      }
+                      onDropTab={handleDropTab}
                       onEndTabDrag={endTabDrag}
-                      onSelectTab={(paneId, tabId) =>
-                        setWb((prev) => selectWorkbenchTab(prev, paneId, tabId))
-                      }
+                      onSelectTab={handleSelectTab}
                       onCloseTab={handleCloseTab}
-                      onSplitRight={(paneId) =>
-                        setWb((prev) => splitActivePaneTab(prev, paneId))
-                      }
-                      onMoveTabToOtherPane={(paneId, tabId) =>
-                        setWb((prev) => moveTabToOtherPane(prev, paneId, tabId))
-                      }
-                      onToggleRightSidebar={() =>
-                        setWb((prev) => ({
-                          ...prev,
-                          rightSidebarOpen: !prev.rightSidebarOpen,
-                        }))
-                      }
+                      onSplitRight={handleSplitRight}
+                      onMoveTabToOtherPane={handleMoveTabToOtherPane}
+                      onToggleRightSidebar={handleToggleRightSidebar}
                     />
 
                     {/* Active Tab Content (plus right-edge drop overlay when dragging a tab in single-pane mode) */}
@@ -712,48 +857,70 @@ export function DesktopWorkbench({
                         }
                       }}
                     >
-                      {currentTab ? (
-                        <WorkbenchTabContent
-                          pane={pane}
-                          tab={currentTab}
-                          client={client}
-                          vault={vault}
-                          machines={machines}
-                          sessions={sessions}
-                          machineSessions={machineSessions}
-                          pinnedSessions={pinnedSessions}
-                          fallbackSessions={fallbackSessions}
-                          activeMachineId={activeMachineId}
-                          activeSessionKey={activeSessionKey}
-                          rightSidebarOpen={wb.rightSidebarOpen}
-                          rightFileTreeResolved={rightFileTreeResolved}
-                          projectFilters={projectFilters}
-                          pendingChatFile={pendingChatFile}
-                          skillsNeedsUpdate={skillsNeedsUpdate}
-                          syncGeneration={syncGeneration}
-                          onOpenSession={openSession}
-                          onCloseTab={handleCloseTab}
-                          onTogglePin={onTogglePin}
-                          onDismissError={onDismissError}
-                          onRequestUnlock={onRequestUnlock}
-                          onSessionChanged={onSessionChanged}
-                          onSessionRebound={onSessionRebound}
-                          onSessionRenamed={handleSessionRenamed}
-                          onOpenNewSession={onOpenNewSession}
-                          onOpenSettings={onOpenSettings}
-                          onTasksNeedsYouCountChange={handleActiveTasksNeedsYouCountChange}
-                          onCoworkersNeedsBossCountChange={onCoworkersNeedsBossCountChange}
-                          onBrowseWorkspace={handleBrowseWorkspace}
-                          onActiveWorkspaceChange={setCoworkersCtx}
-                          onOpenFileInWorkbench={openFileInWorkbench}
-                          onOpenDiffInWorkbench={openDiffInWorkbench}
-                          onToggleFilesPanel={handleToggleFilesPanel}
-                          onChangeProjectFilter={handleChangeProjectFilter}
-                          findVisibleNativeSessionKey={findVisibleNativeSessionKey}
-                          onAttachFileToVisibleSession={attachFileToVisibleSession}
-                          onConsumeExternalFile={handleConsumeExternalFile}
-                        />
-                      ) : null}
+                      {renderedTabs.map((paneTab) => {
+                        const isActiveTab = paneTab.id === currentTab?.id;
+                        const tabSessionKey =
+                          paneTab.kind === "session"
+                            ? `${paneTab.machineId}:${paneTab.agentType}:${paneTab.sessionId}`
+                            : null;
+                        return (
+                          <div
+                            key={paneTab.id}
+                            aria-hidden={!isActiveTab || undefined}
+                            className={isActiveTab ? "h-full min-h-0" : "hidden"}
+                          >
+                            <WorkbenchTabContent
+                              paneId={pane.id}
+                              tab={paneTab}
+                              client={client}
+                              vault={vault}
+                              machines={machines}
+                              sessions={sessions}
+                              machineSessions={machineSessions}
+                              pinnedSessions={pinnedSessions}
+                              fallbackSessions={fallbackSessions}
+                              activeMachineId={activeMachineId}
+                              activeSessionKey={
+                                paneTab.kind === "inbox" || paneTab.kind === "project"
+                                  ? activeSessionKey
+                                  : null
+                              }
+                              activeWorkspaceMountId={
+                                paneTab.kind === "coworkers" ? activeCoworkersMountId : null
+                              }
+                              projectFilters={projectFilters}
+                              pendingChatFile={
+                                tabSessionKey && pendingChatFile?.sessionKey === tabSessionKey
+                                  ? pendingChatFile
+                                  : null
+                              }
+                              skillsNeedsUpdate={skillsNeedsUpdate}
+                              syncGeneration={syncGeneration}
+                              onOpenSession={openSession}
+                              onCloseTab={handleCloseTab}
+                              onTogglePin={onTogglePin}
+                              onDismissError={onDismissError}
+                              onRequestUnlock={onRequestUnlock}
+                              onSessionChanged={onSessionChanged}
+                              onSessionRebound={onSessionRebound}
+                              onSessionRenamed={handleSessionRenamed}
+                              onOpenNewSession={onOpenNewSession}
+                              onOpenSettings={onOpenSettings}
+                              onTasksNeedsYouCountChange={handleActiveTasksNeedsYouCountChange}
+                              onCoworkersNeedsBossCountChange={onCoworkersNeedsBossCountChange}
+                              onBrowseWorkspace={handleBrowseWorkspace}
+                              onActiveWorkspaceChange={setCoworkersCtx}
+                              onOpenFileInWorkbench={openFileInWorkbench}
+                              onOpenDiffInWorkbench={openDiffInWorkbench}
+                              onToggleFilesPanel={handleToggleFilesPanel}
+                              onChangeProjectFilter={handleChangeProjectFilter}
+                              findVisibleNativeSessionKey={findVisibleNativeSessionKey}
+                              onAttachFileToVisibleSession={attachFileToVisibleSession}
+                              onConsumeExternalFile={handleConsumeExternalFile}
+                            />
+                          </div>
+                        );
+                      })}
                       {dragTab && !isSplit && pane.tabs.length > 1 && dropIndicator?.edge === "split-right" && (
                         <div
                           aria-hidden="true"
@@ -777,47 +944,13 @@ export function DesktopWorkbench({
             resolvedContext={rightFileTreeResolved}
             availableProjects={availableProjects}
             selectedFilePath={activeFilePath}
-            onSelectWorkroomMount={(roomId, mountId) => {
-              setSelectedMountByRoomId((prev) =>
-                prev[roomId] === mountId ? prev : { ...prev, [roomId]: mountId }
-              );
-              setManualProjectCtx(null);
-            }}
-            onSelectProject={(proj) => {
-              if (
-                rightFileTreeResolved.autoProject &&
-                rightFileTreeResolved.autoProject.machineId === proj.machineId &&
-                rightFileTreeResolved.autoProject.projectPath === proj.projectPath
-              ) {
-                setManualProjectCtx(null);
-                return;
-              }
-              setManualProjectCtx(proj);
-            }}
-            onReturnToAuto={() => setManualProjectCtx(null)}
-            onOpenFile={(filePath, target) => {
-              if (!rightFileTreeProject) return;
-              openFileInWorkbench(rightFileTreeProject, filePath, target);
-            }}
-            onAttachFile={
-              rightFileTreeProject &&
-              findVisibleNativeSessionKey(
-                rightFileTreeProject.machineId,
-                rightFileTreeProject.projectPath
-              )
-                ? (filePath) =>
-                    attachFileToVisibleSession(
-                      rightFileTreeProject.machineId,
-                      rightFileTreeProject.projectPath,
-                      filePath
-                    )
-                : undefined
-            }
-            onOpenDiff={() => {
-              if (!rightFileTreeProject) return;
-              openDiffInWorkbench(rightFileTreeProject, "side");
-            }}
-            onClose={() => setWb((prev) => ({ ...prev, rightSidebarOpen: false }))}
+            onSelectWorkroomMount={handleSelectWorkroomMount}
+            onSelectProject={handleSelectRightTreeProject}
+            onReturnToAuto={handleReturnToAuto}
+            onOpenFile={handleOpenRightTreeFile}
+            onAttachFile={canAttachRightTreeFile ? handleAttachRightTreeFile : undefined}
+            onOpenDiff={handleOpenRightTreeDiff}
+            onClose={handleCloseRightSidebar}
           />
         )}
       </div>

@@ -14,26 +14,26 @@ import { RewindSessionModal } from "../components/RewindSessionModal.js";
 import { SessionChatHeader } from "../components/chat/SessionChatHeader.js";
 import { LocalTmuxDrawer } from "../components/chat/LocalTmuxDrawer.js";
 import { SessionMessageList } from "../components/chat/SessionMessageList.js";
-import { SessionChatComposerDock } from "../components/chat/SessionChatComposerDock.js";
-import { useSessionScrollNavigation } from "../components/chat/useSessionScrollNavigation.js";
 import {
-  canSubmitComposerDraft,
-  useSessionComposerDraft,
-  type ExternalFileAttachmentRequest,
-} from "../components/chat/useSessionComposerDraft.js";
+  SessionComposerContainer,
+  type SessionComposerBridge,
+} from "../components/chat/SessionComposerContainer.js";
+import { useSessionScrollNavigation } from "../components/chat/useSessionScrollNavigation.js";
+import { type ExternalFileAttachmentRequest } from "../components/chat/useSessionComposerDraft.js";
 import { useSessionLiveSync } from "../components/chat/useSessionLiveSync.js";
 import { useSessionActions } from "../components/chat/useSessionActions.js";
+import type { ConfigUpdatePatch } from "../components/ComposerControlStrip.js";
+import type { InteractionAnswerPayload } from "../components/InteractionCard.js";
 import {
   executeControlSlashCommandAction,
   mergeControlAndCLISlashCommands,
   type ControlCommandExecutionContext,
   type ParsedControlSlashCommand,
 } from "../utils/controlSlashCommands.js";
-import { useChatComposerKeyboard } from "../utils/composerKeyboard.js";
+import type { ComposerFileDraft, ComposerImageDraft } from "../utils/imageAttachment.js";
 import { sessionCompositeKey } from "./sorting.js";
 import { IDLE_ABORT_STATE, type AbortState } from "../utils/abortControl.js";
 import { useTranslation } from "../i18n/index.js";
-import { getComposerQueuePresentation } from "../utils/promptQueue.js";
 
 export {
   SMOOTH_SCROLL_LOCK_MS,
@@ -91,7 +91,7 @@ interface Props {
   composerPlaceholder?: string;
 }
 
-export function SessionChatView({
+function SessionChatViewInner({
   client,
   vault,
   session,
@@ -129,10 +129,44 @@ export function SessionChatView({
   const activeSessionKeyRef = useRef<string>(sessionKey);
   activeSessionKeyRef.current = sessionKey;
   const unmountedRef = useRef(false);
-  const restorePendingRewindPromptRef = useRef<(prompt: string) => void>(() => {});
+
+  // Imperative refs bridged to `SessionComposerContainer` so typing never re-renders SessionChatView.
+  const composerBridgeRef = useRef<SessionComposerBridge | null>(null);
+  const composerInputRef = useRef<string>("");
+  const composerAttachedImagesRef = useRef<ComposerImageDraft[]>([]);
+  const composerAttachedFilesRef = useRef<ComposerFileDraft[]>([]);
+  const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+
   const handleRestorePendingRewindPrompt = useCallback((prompt: string) => {
-    restorePendingRewindPromptRef.current(prompt);
+    composerBridgeRef.current?.restorePromptIfEmpty(prompt);
   }, []);
+
+  const setComposerInputProxy = useCallback<React.Dispatch<React.SetStateAction<string>>>(
+    (next) => {
+      composerBridgeRef.current?.setInput(next);
+    },
+    []
+  );
+
+  const tryExecuteControlSlashCommandProxy = useCallback(
+    async (textToSend: string, hasAttachments: boolean): Promise<boolean> => {
+      const bridge = composerBridgeRef.current;
+      if (!bridge) return false;
+      return bridge.tryExecuteControlSlashCommand(textToSend, hasAttachments);
+    },
+    []
+  );
+
+  const clearSentDraftProxy = useCallback(
+    (
+      textToSend: string,
+      sentImageIds: ReadonlySet<string>,
+      sentFileIds: ReadonlySet<string>
+    ) => {
+      composerBridgeRef.current?.clearSentDraft(textToSend, sentImageIds, sentFileIds);
+    },
+    []
+  );
 
   const {
     messageState,
@@ -167,7 +201,7 @@ export function SessionChatView({
     effectiveErrorMsg,
     effectiveErrorAt,
     dismissBusy,
-    stallState,
+    lastSignalAtSec,
     handleDismissError,
   } = useSessionLiveSync({
     client,
@@ -236,53 +270,6 @@ export function SessionChatView({
     visibleOptimisticUserMsgs,
     displayTail,
   });
-
-  const {
-    input,
-    setInput,
-    attachedImages,
-    attachedFiles,
-    attachedImagesRef,
-    attachedFilesRef,
-    attachedFilePathSet,
-    processingImages,
-    dragActive,
-    setDragActive,
-    activeMention,
-    setActiveMention,
-    activeSlash,
-    setActiveSlash,
-    imageInputRef,
-    textareaRef,
-    mentionPopoverRef,
-    slashPopoverRef,
-    addImageFiles,
-    removeAttachedImage,
-    removeAttachedFile,
-    handleSelectMention,
-    handleSelectSlash,
-    isControlCommandInput,
-    tryExecuteControlSlashCommand,
-    syncComposerTriggers,
-    triggerSlashMenu,
-    triggerAtMention,
-    clearSentDraft,
-  } = useSessionComposerDraft({
-    sessionKey,
-    isNativeControl,
-    supportsImages,
-    supportsFileContext,
-    supportsSlashCommands,
-    allowDollarSkill,
-    pendingExternalFile,
-    onConsumeExternalFile,
-    onExecuteControlSlashCommand: onCustomSendPrompt ? undefined : executeControlSlashCommand,
-    onError: setErr,
-  });
-
-  restorePendingRewindPromptRef.current = (savedPrompt: string) => {
-    setInput((prev) => (prev.trim() === "" ? savedPrompt : prev));
-  };
 
   const onOpenFileLinkTabRef = useRef(onOpenFileLinkTab);
   onOpenFileLinkTabRef.current = onOpenFileLinkTab;
@@ -372,16 +359,16 @@ export function SessionChatView({
     abortStateRef,
     activeSessionKeyRef,
     unmountedRef,
-    input,
-    setInput,
-    attachedImagesRef,
-    attachedFilesRef,
-    textareaRef,
+    inputRef: composerInputRef,
+    setInput: setComposerInputProxy,
+    attachedImagesRef: composerAttachedImagesRef,
+    attachedFilesRef: composerAttachedFilesRef,
+    textareaRef: composerTextareaRef,
     composerDisabled,
     onCustomSendPrompt,
     customSendSupportsAttachments,
-    tryExecuteControlSlashCommand,
-    clearSentDraft,
+    tryExecuteControlSlashCommand: tryExecuteControlSlashCommandProxy,
+    clearSentDraft: clearSentDraftProxy,
     markOwnSendScroll,
     beginQueueMutationSync,
     commitSendPromptQueueMutation,
@@ -415,10 +402,43 @@ export function SessionChatView({
 
   const attachmentsDisabled =
     Boolean(composerDisabled) || (Boolean(onCustomSendPrompt) && !customSendAllowsAttachments);
-  const hasSendableContent =
-    Boolean(onCustomSendPrompt) && !customSendAllowsAttachments
-      ? input.trim().length > 0
-      : input.trim().length > 0 || attachedImages.length > 0 || attachedFiles.length > 0;
+
+  // Keep latest action refs so memoized children receive referentially stable callbacks
+  // without stale closures across session/config updates.
+  const actionsRef = useRef({
+    toggleWatch,
+    updateSessionConfig,
+    takeoverNative,
+    respondToInteraction,
+    handleRenameSession,
+    sendPrompt,
+    insertQueuedPrompt,
+    cancelQueuedPrompt,
+    cancelPendingRewind,
+    undoWorkspaceRestore,
+    forkFrom,
+    abortRun,
+    handleDismissError,
+    onOpenFilesPanel,
+    onOpenDiffTab,
+  });
+  actionsRef.current = {
+    toggleWatch,
+    updateSessionConfig,
+    takeoverNative,
+    respondToInteraction,
+    handleRenameSession,
+    sendPrompt,
+    insertQueuedPrompt,
+    cancelQueuedPrompt,
+    cancelPendingRewind,
+    undoWorkspaceRestore,
+    forkFrom,
+    abortRun,
+    handleDismissError,
+    onOpenFilesPanel,
+    onOpenDiffTab,
+  };
 
   controlCommandCtxRef.current = {
     session,
@@ -469,55 +489,89 @@ export function SessionChatView({
     },
   };
 
-  const composerCanSubmit = canSubmitComposerDraft({
-    hasSendableContent,
-    sending,
-    processingImages,
-    queueActionsDisabled,
-    isControlCommandInput,
-    machineOffline,
-    composerDisabled,
-    hasPendingInteractions: pendingInteractions.length > 0,
-  });
-
-  const composerKeyboard = useChatComposerKeyboard({
-    canSubmit: composerCanSubmit,
-    onBeforeEnter: (e) => {
-      if (activeSlash && slashPopoverRef.current?.handleKeyDown(e)) {
-        return true;
-      }
-      if (activeMention && mentionPopoverRef.current?.handleKeyDown(e)) {
-        return true;
-      }
-      return false;
-    },
-    onSubmit: () => void sendPrompt(input),
-  });
-
-  const composerQueue = getComposerQueuePresentation({
-    isActiveTurn,
-    hasPendingInteractions: pendingInteractions.length > 0,
-    controlMode: session.control_mode,
-    supportsSlashCommands,
-    allowDollarSkill,
-    supportsFileContext,
-    queuePaused: promptQueue.paused,
-    locale,
-  });
-
-  const handleRecoverContinue = useCallback(() => {
-    const nextVal = input.trim() === "" ? "Continue" : input;
-    if (nextVal !== input) {
-      setInput(nextVal);
+  // Stable memoized callbacks for `SessionChatHeader`, `SessionMessageList`, and `SessionComposerContainer`.
+  const handleStartEditTitle = useCallback(() => {
+    setErr("");
+    setEditingTitle(true);
+  }, [setEditingTitle]);
+  const handleCancelEditTitle = useCallback(() => setEditingTitle(false), [setEditingTitle]);
+  const handleCommitTitle = useCallback((nextTitle: string) => {
+    void actionsRef.current.handleRenameSession(nextTitle);
+  }, []);
+  const handleToggleWatch = useCallback(() => {
+    void actionsRef.current.toggleWatch();
+  }, []);
+  const handleOpenFilesDesktop = useCallback(() => {
+    if (actionsRef.current.onOpenFilesPanel) {
+      actionsRef.current.onOpenFilesPanel();
+    } else {
+      setFileModal({});
     }
-    requestAnimationFrame(() => {
-      const el = textareaRef.current;
-      if (el) {
-        el.focus();
-        el.setSelectionRange(nextVal.length, nextVal.length);
-      }
-    });
-  }, [input]);
+  }, []);
+  const handleOpenFilesMobile = useCallback(() => setFileModal({}), []);
+  const handleOpenDiffDesktop = useCallback(() => {
+    if (actionsRef.current.onOpenDiffTab) {
+      actionsRef.current.onOpenDiffTab();
+    } else {
+      setShowDiff(true);
+    }
+  }, []);
+  const handleOpenDiffMobile = useCallback(() => setShowDiff(true), []);
+  const handleForkSession = useCallback(() => {
+    void actionsRef.current.forkFrom();
+  }, []);
+  const handleToggleTmux = useCallback(() => setShowTmux((v) => !v), []);
+  const handleAbort = useCallback(() => {
+    void actionsRef.current.abortRun();
+  }, []);
+
+  const handleSelectRewindTarget = useCallback(
+    (m: ContentMessage) => {
+      setRewindErr("");
+      setRewindTarget(m);
+    },
+    [setRewindErr, setRewindTarget]
+  );
+  const handleForkFromSeq = useCallback((seq: number) => {
+    void actionsRef.current.forkFrom(seq);
+  }, []);
+  const handleJumpBottom = useCallback(() => {
+    scrollToBottom("smooth", true);
+  }, [scrollToBottom]);
+
+  const handleClearErr = useCallback(() => setErr(""), []);
+  const handleDismissCtrlNotice = useCallback(() => setCtrlNotice(""), [setCtrlNotice]);
+  const handleCancelPendingRewind = useCallback(() => {
+    void actionsRef.current.cancelPendingRewind();
+  }, []);
+  const handleUndoWorkspaceRestore = useCallback(() => {
+    void actionsRef.current.undoWorkspaceRestore();
+  }, []);
+  const handleDismissUndoRestore = useCallback(
+    () => setUndoRestoreCheckpointId(null),
+    [setUndoRestoreCheckpointId]
+  );
+  const handleDismissErrorStable = useCallback(() => {
+    void actionsRef.current.handleDismissError();
+  }, []);
+  const handleRespondInteractionStable = useCallback((ans: InteractionAnswerPayload) => {
+    void actionsRef.current.respondToInteraction(ans);
+  }, []);
+  const handleInsertQueuedPromptStable = useCallback((queueId: string) => {
+    void actionsRef.current.insertQueuedPrompt(queueId);
+  }, []);
+  const handleCancelQueuedPromptStable = useCallback((queueId: string) => {
+    void actionsRef.current.cancelQueuedPrompt(queueId);
+  }, []);
+  const handleUpdateConfigStable = useCallback((patch: ConfigUpdatePatch) => {
+    void actionsRef.current.updateSessionConfig(patch);
+  }, []);
+  const handleTakeoverNativeStable = useCallback(() => {
+    void actionsRef.current.takeoverNative();
+  }, []);
+  const handleSendPromptStable = useCallback((text: string) => {
+    void actionsRef.current.sendPrompt(text);
+  }, []);
 
   return (
     <div className="flex flex-col h-full min-h-0 bg-canvas">
@@ -547,29 +601,20 @@ export function SessionChatView({
         }
         renameBusy={renameBusy}
         editingTitle={editingTitle}
-        onStartEditTitle={
-          onCustomSendPrompt
-            ? undefined
-            : () => {
-                setErr("");
-                setEditingTitle(true);
-              }
-        }
-        onCancelEditTitle={() => setEditingTitle(false)}
-        onCommitTitle={
-          onCustomSendPrompt ? undefined : (nextTitle) => void handleRenameSession(nextTitle)
-        }
+        onStartEditTitle={onCustomSendPrompt ? undefined : handleStartEditTitle}
+        onCancelEditTitle={handleCancelEditTitle}
+        onCommitTitle={onCustomSendPrompt ? undefined : handleCommitTitle}
         onBack={onBack}
         onSelectSession={onSelectSession}
         onTogglePin={onTogglePin}
-        onToggleWatch={() => void toggleWatch()}
-        onOpenFilesDesktop={() => (onOpenFilesPanel ? onOpenFilesPanel() : setFileModal({}))}
-        onOpenFilesMobile={() => setFileModal({})}
-        onOpenDiffDesktop={() => (onOpenDiffTab ? onOpenDiffTab() : setShowDiff(true))}
-        onOpenDiffMobile={() => setShowDiff(true)}
-        onForkSession={() => void forkFrom()}
-        onToggleTmux={() => setShowTmux((v) => !v)}
-        onAbort={() => void abortRun()}
+        onToggleWatch={handleToggleWatch}
+        onOpenFilesDesktop={handleOpenFilesDesktop}
+        onOpenFilesMobile={handleOpenFilesMobile}
+        onOpenDiffDesktop={handleOpenDiffDesktop}
+        onOpenDiffMobile={handleOpenDiffMobile}
+        onForkSession={handleForkSession}
+        onToggleTmux={handleToggleTmux}
+        onAbort={handleAbort}
       />
 
       {hasLocalTmux && showTmux && session.pane_id && (
@@ -606,18 +651,16 @@ export function SessionChatView({
         onScroll={handleScroll}
         onUserScrollInterrupt={handleUserScrollInterrupt}
         onOpenFileLink={handleOpenFileLink}
-        onSelectRewindTarget={(m) => {
-          setRewindErr("");
-          setRewindTarget(m);
-        }}
-        onForkFrom={(seq) => void forkFrom(seq)}
+        onSelectRewindTarget={handleSelectRewindTarget}
+        onForkFrom={handleForkFromSeq}
         onJumpToTurn={jumpToTurn}
         onJumpTop={jumpToTop}
-        onJumpBottom={() => scrollToBottom("smooth", true)}
+        onJumpBottom={handleJumpBottom}
       />
 
-      <SessionChatComposerDock
+      <SessionComposerContainer
         client={client}
+        sessionKey={sessionKey}
         machineId={session.machine_id}
         projectPath={session.project_path}
         controlMode={session.control_mode}
@@ -626,6 +669,8 @@ export function SessionChatView({
         isNativeControl={isNativeControl}
         isActiveTurn={isActiveTurn}
         effectiveStatus={effectiveStatus}
+        summaryStatus={summaryStatus}
+        lastSignalAtSec={lastSignalAtSec}
         liveConfig={liveConfig}
         liveActivity={liveActivity}
         lastOutcome={projection.lastOutcome}
@@ -636,7 +681,6 @@ export function SessionChatView({
         effectiveErrorMsg={effectiveErrorMsg}
         effectiveErrorAt={effectiveErrorAt}
         dismissBusy={dismissBusy}
-        stallState={stallState}
         abortBusy={abortBusy}
         pendingInteractions={pendingInteractions}
         submittingInteractionId={submittingInteractionId}
@@ -652,59 +696,39 @@ export function SessionChatView({
         ctrlNotice={ctrlNotice}
         pendingRewind={pendingRewind}
         undoRestoreCheckpointId={undoRestoreCheckpointId}
-        input={input}
-        attachedImages={attachedImages}
-        attachedFiles={attachedFiles}
-        attachedFilePathSet={attachedFilePathSet}
-        processingImages={processingImages}
-        dragActive={dragActive}
-        activeMention={activeMention}
-        activeSlash={activeSlash}
         slashCommands={mergedSlashCommands}
         supportsImages={supportsImages}
         supportsFileContext={supportsFileContext}
         supportsSlashCommands={supportsSlashCommands}
         allowDollarSkill={allowDollarSkill}
+        machineOffline={machineOffline}
         attachmentsDisabled={attachmentsDisabled}
         composerDisabled={composerDisabled}
-        composerCanSubmit={composerCanSubmit}
         composerPlaceholder={composerPlaceholder}
-        composerQueue={composerQueue}
-        composerKeyboard={composerKeyboard}
-        imageInputRef={imageInputRef}
-        textareaRef={textareaRef}
-        mentionPopoverRef={mentionPopoverRef}
-        slashPopoverRef={slashPopoverRef}
-        onDragActiveChange={setDragActive}
-        onAddImageFiles={(files) => void addImageFiles(files)}
+        hasCustomSendPrompt={Boolean(onCustomSendPrompt)}
+        customSendAllowsAttachments={customSendAllowsAttachments}
+        pendingExternalFile={pendingExternalFile}
+        onConsumeExternalFile={onConsumeExternalFile}
+        onExecuteControlSlashCommand={onCustomSendPrompt ? undefined : executeControlSlashCommand}
+        bridgeRef={composerBridgeRef}
+        inputRef={composerInputRef}
+        attachedImagesRef={composerAttachedImagesRef}
+        attachedFilesRef={composerAttachedFilesRef}
+        textareaRef={composerTextareaRef}
         onError={setErr}
-        onClearError={() => setErr("")}
-        onDismissCtrlNotice={() => setCtrlNotice("")}
-        onCancelPendingRewind={() => void cancelPendingRewind()}
-        onUndoWorkspaceRestore={() => void undoWorkspaceRestore()}
-        onDismissUndoRestore={() => setUndoRestoreCheckpointId(null)}
-        onRecoverContinue={handleRecoverContinue}
-        onDismissError={() => void handleDismissError()}
-        onAbort={() => void abortRun()}
-        onRespondInteraction={(ans) => void respondToInteraction(ans)}
-        onInsertQueuedPrompt={(queueId) => void insertQueuedPrompt(queueId)}
-        onCancelQueuedPrompt={(queueId) => void cancelQueuedPrompt(queueId)}
-        onUpdateConfig={(patch) => void updateSessionConfig(patch)}
-        onTakeoverNative={() => void takeoverNative()}
-        onRemoveImage={removeAttachedImage}
-        onRemoveFile={removeAttachedFile}
-        onSelectSlash={handleSelectSlash}
-        onCloseSlash={() => setActiveSlash(null)}
-        onSelectMention={handleSelectMention}
-        onCloseMention={() => setActiveMention(null)}
-        onTriggerSlashMenu={triggerSlashMenu}
-        onTriggerAtMention={triggerAtMention}
-        onInputChange={(value, selectionStart) => {
-          setInput(value);
-          syncComposerTriggers(value, selectionStart);
-        }}
-        onSyncTriggers={syncComposerTriggers}
-        onSubmit={() => void sendPrompt(input)}
+        onClearError={handleClearErr}
+        onDismissCtrlNotice={handleDismissCtrlNotice}
+        onCancelPendingRewind={handleCancelPendingRewind}
+        onUndoWorkspaceRestore={handleUndoWorkspaceRestore}
+        onDismissUndoRestore={handleDismissUndoRestore}
+        onDismissError={handleDismissErrorStable}
+        onAbort={handleAbort}
+        onRespondInteraction={handleRespondInteractionStable}
+        onInsertQueuedPrompt={handleInsertQueuedPromptStable}
+        onCancelQueuedPrompt={handleCancelQueuedPromptStable}
+        onUpdateConfig={handleUpdateConfigStable}
+        onTakeoverNative={handleTakeoverNativeStable}
+        onSendPrompt={handleSendPromptStable}
       />
 
       {fileModal && (
@@ -747,3 +771,5 @@ export function SessionChatView({
     </div>
   );
 }
+
+export const SessionChatView = React.memo(SessionChatViewInner);

@@ -24,6 +24,10 @@ export function useDesktopWorkbenchInteractions(
   const [dragTab, setDragTab] = useState<DraggedWorkbenchTab | null>(null);
   const [dropIndicator, setDropIndicator] = useState<TabDropIndicatorState | null>(null);
   const centerAreaRef = useRef<HTMLDivElement | null>(null);
+  const draggingSplitRef = useRef(false);
+  const pendingSplitRatioRef = useRef<number | null>(null);
+  const primaryPaneElRef = useRef<HTMLElement | null>(null);
+  const secondaryPaneElRef = useRef<HTMLElement | null>(null);
 
   const updateDropIndicator = useCallback((next: TabDropIndicatorState | null) => {
     setDropIndicator((prev) => {
@@ -114,28 +118,79 @@ export function useDesktopWorkbenchInteractions(
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [setWb]);
 
-  // Draggable resize sash handlers (primary button only, cleanly cancelled on OS interruption)
-  const handleSashPointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0) return;
-    e.preventDefault();
-    e.currentTarget.setPointerCapture(e.pointerId);
-    setDraggingSplit(true);
+  const resolveSplitPaneElements = useCallback(() => {
+    const container = centerAreaRef.current;
+    if (!container || typeof container.querySelector !== "function") {
+      primaryPaneElRef.current = null;
+      secondaryPaneElRef.current = null;
+      return;
+    }
+    primaryPaneElRef.current = container.querySelector<HTMLElement>(
+      ':scope > section[data-pane="primary"]'
+    );
+    secondaryPaneElRef.current = container.querySelector<HTMLElement>(
+      ':scope > section[data-pane="secondary"]'
+    );
   }, []);
+
+  const applySplitRatioToDom = useCallback((ratio: number) => {
+    const primary = primaryPaneElRef.current;
+    const secondary = secondaryPaneElRef.current;
+    if (primary && secondary) {
+      // Mutate non-inherited `width` directly on the two pane `<section>` nodes rather than
+      // an inherited CSS custom property on `centerAreaRef` (which triggers O(DOM_nodes)
+      // descendant style invalidation across 20k-45k nodes in Chromium).
+      primary.style.width = `${ratio * 100}%`;
+      secondary.style.width = `${(1 - ratio) * 100}%`;
+    } else {
+      centerAreaRef.current?.style?.setProperty("--wb-split-ratio", String(ratio));
+    }
+  }, []);
+
+  const commitPendingSplitRatio = useCallback(() => {
+    const finalRatio = pendingSplitRatioRef.current;
+    pendingSplitRatioRef.current = null;
+    primaryPaneElRef.current = null;
+    secondaryPaneElRef.current = null;
+    if (finalRatio !== null) {
+      setWb((prev) =>
+        prev.splitRatio === finalRatio ? prev : { ...prev, splitRatio: finalRatio }
+      );
+    }
+  }, [setWb]);
+
+  // Draggable resize sash handlers (primary button only, cleanly cancelled on OS interruption).
+  // During pointermove, updates the two pane `<section>` widths directly in DOM for zero React
+  // re-renders and zero inherited CSS-variable style invalidation, committing once on pointerup.
+  const handleSashPointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      e.currentTarget.setPointerCapture(e.pointerId);
+      draggingSplitRef.current = true;
+      pendingSplitRatioRef.current = null;
+      resolveSplitPaneElements();
+      setDraggingSplit(true);
+    },
+    [resolveSplitPaneElements]
+  );
 
   const handleSashPointerMove = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
-      if (!draggingSplit || !centerAreaRef.current) return;
+      if (!draggingSplitRef.current || !centerAreaRef.current) return;
       const rect = centerAreaRef.current.getBoundingClientRect();
       if (rect.width <= 0) return;
-      const ratio = (e.clientX - rect.left) / rect.width;
-      setWb((prev) => ({ ...prev, splitRatio: clampSplitRatio(ratio) }));
+      const clamped = clampSplitRatio((e.clientX - rect.left) / rect.width);
+      pendingSplitRatioRef.current = clamped;
+      applySplitRatioToDom(clamped);
     },
-    [draggingSplit, setWb]
+    [applySplitRatioToDom]
   );
 
   const endSashDrag = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
-      if (!draggingSplit) return;
+      if (!draggingSplitRef.current) return;
+      draggingSplitRef.current = false;
       try {
         if (e.currentTarget.hasPointerCapture(e.pointerId)) {
           e.currentTarget.releasePointerCapture(e.pointerId);
@@ -143,18 +198,29 @@ export function useDesktopWorkbenchInteractions(
       } catch {
         // ignore if already released
       }
+      commitPendingSplitRatio();
       setDraggingSplit(false);
     },
-    [draggingSplit]
+    [commitPendingSplitRatio]
   );
 
   const handleSashLostPointerCapture = useCallback(() => {
+    if (!draggingSplitRef.current) return;
+    draggingSplitRef.current = false;
+    commitPendingSplitRatio();
     setDraggingSplit(false);
-  }, []);
+  }, [commitPendingSplitRatio]);
 
   const handleSashDoubleClick = useCallback(() => {
-    setWb((prev) => ({ ...prev, splitRatio: DEFAULT_SPLIT_RATIO }));
-  }, [setWb]);
+    pendingSplitRatioRef.current = null;
+    resolveSplitPaneElements();
+    applySplitRatioToDom(DEFAULT_SPLIT_RATIO);
+    primaryPaneElRef.current = null;
+    secondaryPaneElRef.current = null;
+    setWb((prev) =>
+      prev.splitRatio === DEFAULT_SPLIT_RATIO ? prev : { ...prev, splitRatio: DEFAULT_SPLIT_RATIO }
+    );
+  }, [applySplitRatioToDom, resolveSplitPaneElements, setWb]);
 
   return {
     centerAreaRef,

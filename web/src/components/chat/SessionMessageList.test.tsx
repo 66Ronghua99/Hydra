@@ -74,7 +74,11 @@ function depsChanged(prev: unknown[] | undefined, next: unknown[] | undefined): 
 function renderList(props: SessionMessageListProps): React.ReactElement {
   hookHarness.cursor = 0;
   hookHarness.effects = [];
-  const tree = SessionMessageList(props) as React.ReactElement;
+  const fn =
+    typeof SessionMessageList === "function"
+      ? SessionMessageList
+      : (SessionMessageList as unknown as { type: (p: SessionMessageListProps) => React.ReactNode }).type;
+  const tree = fn(props) as React.ReactElement;
   hookHarness.effects.forEach((eff, idx) => {
     if (depsChanged(hookHarness.prevDeps[idx], eff.deps)) {
       hookHarness.cleanups[idx]?.();

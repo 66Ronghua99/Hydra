@@ -62,7 +62,9 @@ export interface SessionChatComposerDockProps {
   effectiveErrorMsg: string;
   effectiveErrorAt?: number;
   dismissBusy: boolean;
-  stallState: ReturnType<typeof computeStallState>;
+  stallState?: ReturnType<typeof computeStallState>;
+  summaryStatus?: SessionSummary["status"];
+  lastSignalAtSec?: number;
   abortBusy: boolean;
   pendingInteractions: PendingInteraction[];
   submittingInteractionId: string | null;
@@ -151,6 +153,8 @@ export function SessionChatComposerDock({
   effectiveErrorAt,
   dismissBusy,
   stallState,
+  summaryStatus,
+  lastSignalAtSec,
   abortBusy,
   pendingInteractions,
   submittingInteractionId,
@@ -337,6 +341,8 @@ export function SessionChatComposerDock({
           hasPendingInteractions={pendingInteractions.length > 0}
           liveActivity={liveActivity}
           stallState={stallState}
+          summaryStatus={summaryStatus}
+          lastSignalAtSec={lastSignalAtSec}
           abortBusy={abortBusy}
           onAbort={onAbort}
         />
