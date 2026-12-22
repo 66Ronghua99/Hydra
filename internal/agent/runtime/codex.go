@@ -802,6 +802,151 @@ func (d *CodexDriver) EvictIdleProcess(ctx context.Context, idleTTL time.Duratio
 	}
 }
 
+// ResidentProcesses returns snapshots of live human/bot Codex app-server processes.
+func (d *CodexDriver) ResidentProcesses() []ResidentProcessInfo {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	var out []ResidentProcessInfo
+	addConn := func(procKey string, conn *jsonrpcConn, inUse int, lastUsed time.Time, botBroker bool) {
+		if conn == nil {
+			return
+		}
+		select {
+		case <-conn.Done():
+			return
+		default:
+		}
+		busy := inUse > 0
+		var tids []string
+		for tid, meta := range d.threads {
+			if meta == nil || meta.conn != conn {
+				continue
+			}
+			tids = append(tids, tid)
+			if meta.turnActive || meta.activeTurnID != "" || meta.pendingCancel {
+				busy = true
+			}
+		}
+		if !busy {
+			for _, pr := range d.pending {
+				if pr == nil {
+					continue
+				}
+				if pr.threadID == "" {
+					busy = true
+					break
+				}
+				if meta, ok := d.threads[pr.threadID]; ok && meta != nil && meta.conn == conn {
+					busy = true
+					break
+				}
+			}
+		}
+		out = append(out, ResidentProcessInfo{
+			ProcKey:    procKey,
+			AgentType:  "codex",
+			BotBroker:  botBroker,
+			LastUsedAt: lastUsed,
+			InUse:      inUse,
+			Busy:       busy,
+			SessionIDs: tids,
+		})
+	}
+	addConn("human:", d.conn, d.connInUse, d.lastUsedAt, false)
+	addConn("bot:", d.botConn, d.botConnInUse, d.botLastUsedAt, true)
+	return out
+}
+
+// EvictIdleProcessByKey evicts an idle human or bot Codex app-server process when it
+// has zero in-flight RPCs, zero active turns, zero pending interactions, and no bound
+// threads outside expectedSessionIDs.
+func (d *CodexDriver) EvictIdleProcessByKey(ctx context.Context, procKey string, expectedSessionIDs []string) (bool, []string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	isBot := procKey == "bot:"
+	if !isBot && procKey != "human:" {
+		return false, nil
+	}
+	expectedSet := make(map[string]struct{}, len(expectedSessionIDs))
+	for _, tid := range expectedSessionIDs {
+		expectedSet[tid] = struct{}{}
+	}
+
+	d.mu.Lock()
+	var conn *jsonrpcConn
+	var inUse int
+	if isBot {
+		conn = d.botConn
+		inUse = d.botConnInUse
+	} else {
+		conn = d.conn
+		inUse = d.connInUse
+	}
+	if conn == nil || inUse > 0 {
+		d.mu.Unlock()
+		return false, nil
+	}
+	var threadIDs []string
+	for tid, meta := range d.threads {
+		if meta == nil || meta.conn != conn {
+			continue
+		}
+		if _, expected := expectedSet[tid]; !expected {
+			// A new thread attached to this process after Manager's snapshot; abort eviction.
+			d.mu.Unlock()
+			return false, nil
+		}
+		if meta.turnActive || meta.activeTurnID != "" || meta.pendingCancel {
+			d.mu.Unlock()
+			return false, nil
+		}
+		threadIDs = append(threadIDs, tid)
+	}
+	for _, pr := range d.pending {
+		if pr == nil {
+			continue
+		}
+		if pr.threadID == "" {
+			d.mu.Unlock()
+			return false, nil
+		}
+		if meta, exists := d.threads[pr.threadID]; exists && meta != nil && meta.conn == conn {
+			d.mu.Unlock()
+			return false, nil
+		}
+	}
+	for _, tid := range threadIDs {
+		if meta := d.threads[tid]; meta != nil {
+			meta.autoApproveTools = false
+			meta.toolApprovalMode = ToolApprovalNone
+		}
+		delete(d.threads, tid)
+	}
+	if isBot {
+		d.botConn = nil
+		d.botConnInUse = 0
+	} else {
+		d.conn = nil
+		d.connInUse = 0
+	}
+	humanUnreg := d.brokerUnregisterFn
+	botUnreg := d.brokerBotUnregisterFn
+	d.mu.Unlock()
+
+	if conn.IsBrokerBacked() {
+		if bc := conn.BrokerClient(); bc != nil {
+			for _, tid := range threadIDs {
+				_ = bc.DeleteSession(conn.BrokerProcID(), tid)
+			}
+		}
+	}
+	unregisterBrokerConn(conn, humanUnreg, botUnreg)
+	_ = conn.Close(ctx)
+	return true, threadIDs
+}
+
 func (d *CodexDriver) invalidateCatalogLocked() {
 	d.catalog = nil
 	d.catalogFetchedAt = time.Time{}

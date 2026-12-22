@@ -346,3 +346,26 @@ type BotBrokerAwareDriver interface {
 type IdleRecyclableDriver interface {
 	RecycleIdle(ctx context.Context) (recycled bool, activeTurns int)
 }
+
+// ResidentProcessInfo describes a live CLI runtime process hosted by a Driver
+// for global max_resident_procs LRU eviction decisions.
+type ResidentProcessInfo struct {
+	ProcKey    string
+	AgentType  string
+	AppDataDir string
+	BotBroker  bool
+	LastUsedAt time.Time
+	InUse      int
+	Busy       bool
+	SessionIDs []string
+}
+
+// ResidentProcessManager is optionally implemented by Drivers to report live CLI
+// child processes and evict a specific idle process under LRU memory pressure.
+type ResidentProcessManager interface {
+	ResidentProcesses() []ResidentProcessInfo
+	// EvictIdleProcessByKey evicts procKey only if it is idle AND has no bound
+	// sessions outside expectedSessionIDs (closing the TOCTOU window for newly
+	// attached sessions). Returns (true, evictedSessionIDs) on eviction.
+	EvictIdleProcessByKey(ctx context.Context, procKey string, expectedSessionIDs []string) (evicted bool, evictedSessionIDs []string)
+}

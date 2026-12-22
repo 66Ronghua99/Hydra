@@ -91,6 +91,18 @@ describe("abortControl state lifecycle", () => {
         streaming_markdown: "trailing delta only",
       })
     ).toBe(true);
+    expect(
+      shouldSuppressLiveUpdateWhileAborting(aborting, key, {
+        live_segments: [
+          {
+            segment_id: "seg-1",
+            status: "streaming",
+            markdown: "trailing segment without legacy streaming_markdown",
+            updated_at: 1700000105,
+          },
+        ],
+      })
+    ).toBe(true);
 
     // Terminal idle and error live updates MUST pass through so the turn finishes cleanly.
     expect(

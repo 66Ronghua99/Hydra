@@ -63,7 +63,7 @@ export function reconcileAbortState(
 export function shouldSuppressLiveUpdateWhileAborting(
   state: AbortState,
   sessionKey: string,
-  ev: Pick<SessionLiveUpdateEvent, "activity" | "streaming_markdown" | "reset_stream">
+  ev: Pick<SessionLiveUpdateEvent, "activity" | "live_segments" | "streaming_markdown" | "reset_stream">
 ): boolean {
   if (state.sessionKey !== sessionKey) return false;
   const phase = ev.activity?.phase;
@@ -72,6 +72,7 @@ export function shouldSuppressLiveUpdateWhileAborting(
   }
   return (
     Boolean(ev.activity) ||
+    (Array.isArray(ev.live_segments) && ev.live_segments.length > 0) ||
     (typeof ev.streaming_markdown === "string" && ev.streaming_markdown.length > 0)
   );
 }

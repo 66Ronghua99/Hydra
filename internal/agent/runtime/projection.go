@@ -14,15 +14,87 @@ import (
 
 // activeTurnState tracks the single-source-of-truth streaming projection for an in-flight turn.
 type activeTurnState struct {
-	turnID         string
-	turnBaseSeq    int64
-	segments       []protocol.LiveSegment
-	segSeq         int
-	totalBytes     int
-	truncated      bool
-	degraded       bool
-	degradedReason string
-	lastBrokerSeq  uint64
+	turnID           string
+	turnBaseSeq      int64
+	segments         []protocol.LiveSegment
+	activeBuilder    strings.Builder
+	activeBuilderIdx int // index in segments whose Markdown is buffered in activeBuilder, or -1 if none
+	segSeq           int
+	totalBytes       int
+	truncated        bool
+	degraded         bool
+	degradedReason   string
+	lastBrokerSeq    uint64
+}
+
+func newActiveTurnState(turnID string, turnBaseSeq int64) *activeTurnState {
+	return &activeTurnState{
+		turnID:           turnID,
+		turnBaseSeq:      turnBaseSeq,
+		activeBuilderIdx: -1,
+	}
+}
+
+// flushActiveBuilder materializes any buffered streaming delta into segments[activeBuilderIdx].Markdown
+// and resets the builder so subsequent appends or seals stay consistent.
+func (at *activeTurnState) flushActiveBuilder() {
+	if at == nil {
+		return
+	}
+	if at.activeBuilderIdx >= 0 && at.activeBuilderIdx < len(at.segments) {
+		if at.activeBuilder.Len() > 0 {
+			at.segments[at.activeBuilderIdx].Markdown = at.activeBuilder.String()
+		}
+	}
+	at.activeBuilder.Reset()
+	at.activeBuilderIdx = -1
+}
+
+// cloneSegments returns a defensive copy of segments with any in-flight builder
+// content materialized into the active streaming segment without flushing or
+// reallocating the builder.
+func (at *activeTurnState) cloneSegments() []protocol.LiveSegment {
+	if at == nil || len(at.segments) == 0 {
+		return nil
+	}
+	out := make([]protocol.LiveSegment, len(at.segments))
+	copy(out, at.segments)
+	if at.activeBuilderIdx >= 0 && at.activeBuilderIdx < len(out) && at.activeBuilder.Len() > 0 {
+		out[at.activeBuilderIdx].Markdown = at.activeBuilder.String()
+	}
+	return out
+}
+
+// joinedMarkdown returns the full joined markdown across all segments (including
+// any un-flushed builder content in the active segment).
+func (at *activeTurnState) joinedMarkdown() string {
+	if at == nil || len(at.segments) == 0 {
+		return ""
+	}
+	if len(at.segments) == 1 {
+		if at.activeBuilderIdx == 0 && at.activeBuilder.Len() > 0 {
+			return at.activeBuilder.String()
+		}
+		return at.segments[0].Markdown
+	}
+	var b strings.Builder
+	b.Grow(at.totalBytes + (len(at.segments)-1)*2)
+	wrote := false
+	for i := range at.segments {
+		md := at.segments[i].Markdown
+		if i == at.activeBuilderIdx && at.activeBuilder.Len() > 0 {
+			md = at.activeBuilder.String()
+		}
+		if md == "" {
+			continue
+		}
+		if wrote {
+			b.WriteString("\n\n")
+		}
+		b.WriteString(md)
+		wrote = true
+	}
+	return b.String()
 }
 
 // snapshot returns a deep copy of the active turn projection.
@@ -33,7 +105,7 @@ func (at *activeTurnState) snapshot() *ActiveTurnSnapshot {
 	return &ActiveTurnSnapshot{
 		TurnID:             at.turnID,
 		TurnBaseSeq:        at.turnBaseSeq,
-		Segments:           cloneLiveSegments(at.segments),
+		Segments:           at.cloneSegments(),
 		Truncated:          at.truncated,
 		Degraded:           at.degraded,
 		DegradedReason:     at.degradedReason,
@@ -66,37 +138,40 @@ func restoreActiveTurnState(snap *ActiveTurnSnapshot) *activeTurnState {
 		}
 	}
 	return &activeTurnState{
-		turnID:         snap.TurnID,
-		turnBaseSeq:    snap.TurnBaseSeq,
-		segments:       segs,
-		segSeq:         segSeq,
-		totalBytes:     totalBytes,
-		truncated:      snap.Truncated,
-		degraded:       snap.Degraded,
-		degradedReason: snap.DegradedReason,
-		lastBrokerSeq:  snap.LastAckedBrokerSeq,
+		turnID:           snap.TurnID,
+		turnBaseSeq:      snap.TurnBaseSeq,
+		segments:         segs,
+		activeBuilderIdx: -1,
+		segSeq:           segSeq,
+		totalBytes:       totalBytes,
+		truncated:        snap.Truncated,
+		degraded:         snap.Degraded,
+		degradedReason:   snap.DegradedReason,
+		lastBrokerSeq:    snap.LastAckedBrokerSeq,
 	}
 }
 
 // appendDelta appends deltaMarkdown to the current streaming segment (or starts a new segment
-// when none is streaming or segmentID changed). Once the 512 KiB budget is exceeded, it latches
-// truncated=true after appending up to the last valid UTF-8 rune boundary within budget and
-// drops all subsequent deltas for the rest of the turn.
+// when none is streaming or segmentID changed) in amortized O(1) using strings.Builder.
+// Once the 512 KiB budget is exceeded, it latches truncated=true after appending up to the
+// last valid UTF-8 rune boundary within budget and drops all subsequent deltas for the rest of the turn.
 func (at *activeTurnState) appendDelta(segmentID, deltaMarkdown string, nowUnix int64) bool {
 	if at == nil || deltaMarkdown == "" || at.truncated {
 		return false
 	}
 
-	var cur *protocol.LiveSegment
+	var curIdx int = -1
 	if n := len(at.segments); n > 0 && at.segments[n-1].Status == "streaming" {
 		if segmentID == "" || at.segments[n-1].SegmentID == segmentID {
-			cur = &at.segments[n-1]
+			curIdx = n - 1
 		} else {
+			at.flushActiveBuilder()
 			at.segments[n-1].Status = "sealed"
 			at.segments[n-1].UpdatedAt = nowUnix
 		}
 	}
-	if cur == nil {
+	if curIdx < 0 {
+		at.flushActiveBuilder()
 		id := segmentID
 		if id == "" {
 			at.segSeq++
@@ -107,12 +182,23 @@ func (at *activeTurnState) appendDelta(segmentID, deltaMarkdown string, nowUnix 
 			Status:    "streaming",
 			UpdatedAt: nowUnix,
 		})
-		cur = &at.segments[len(at.segments)-1]
+		curIdx = len(at.segments) - 1
+		at.activeBuilder.Reset()
+		at.activeBuilderIdx = curIdx
+	} else if at.activeBuilderIdx != curIdx || at.activeBuilder.Len() == 0 {
+		// Initialize builder for this segment (e.g. zero-value struct or restored snapshot).
+		at.activeBuilder.Reset()
+		if at.segments[curIdx].Markdown != "" {
+			at.activeBuilder.WriteString(at.segments[curIdx].Markdown)
+			at.segments[curIdx].Markdown = ""
+		}
+		at.activeBuilderIdx = curIdx
 	}
 
+	cur := &at.segments[curIdx]
 	remaining := maxStreamingBytes - at.totalBytes
 	if len(deltaMarkdown) <= remaining {
-		cur.Markdown += deltaMarkdown
+		at.activeBuilder.WriteString(deltaMarkdown)
 		at.totalBytes += len(deltaMarkdown)
 		cur.UpdatedAt = nowUnix
 		return true
@@ -125,10 +211,11 @@ func (at *activeTurnState) appendDelta(segmentID, deltaMarkdown string, nowUnix 
 	if remaining > 0 {
 		prefix := truncateUTF8Prefix(deltaMarkdown, remaining)
 		if prefix != "" {
-			cur.Markdown += prefix
+			at.activeBuilder.WriteString(prefix)
 			at.totalBytes += len(prefix)
 		}
 	}
+	at.flushActiveBuilder()
 	cur.UpdatedAt = nowUnix
 	return true
 }
@@ -142,6 +229,9 @@ func (at *activeTurnState) sealActiveSegment(segmentID string, nowUnix int64) bo
 		for i := len(at.segments) - 1; i >= 0; i-- {
 			if at.segments[i].SegmentID == segmentID {
 				if at.segments[i].Status == "streaming" {
+					if i == at.activeBuilderIdx {
+						at.flushActiveBuilder()
+					}
 					at.segments[i].Status = "sealed"
 					at.segments[i].UpdatedAt = nowUnix
 					return true
@@ -150,8 +240,12 @@ func (at *activeTurnState) sealActiveSegment(segmentID string, nowUnix int64) bo
 			}
 		}
 	}
-	last := &at.segments[len(at.segments)-1]
+	lastIdx := len(at.segments) - 1
+	last := &at.segments[lastIdx]
 	if last.Status == "streaming" {
+		if lastIdx == at.activeBuilderIdx {
+			at.flushActiveBuilder()
+		}
 		last.Status = "sealed"
 		last.UpdatedAt = nowUnix
 		return true
@@ -164,6 +258,7 @@ func (at *activeTurnState) sealAllSegments(nowUnix int64) bool {
 	if at == nil {
 		return false
 	}
+	at.flushActiveBuilder()
 	changed := false
 	for i := range at.segments {
 		if at.segments[i].Status == "streaming" {

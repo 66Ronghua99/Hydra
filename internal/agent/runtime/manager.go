@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,8 +30,10 @@ const (
 	defaultIdleCheckPeriod      = 60 * time.Second
 	defaultCatalogCacheTTL      = 5 * time.Minute
 	defaultCancelGraceTimeout   = 10 * time.Second
-	isolatedAppDataMaxIdleTTL   = 3 * time.Minute
-	maxStreamingBytes           = 512 * 1024
+	isolatedAppDataMaxIdleTTL = 3 * time.Minute
+	maxStreamingBytes         = 512 * 1024
+	maxBrokerHoldQueueBytes   = 8 * 1024 * 1024
+	maxBrokerHoldQueueEvents  = 4096
 )
 
 // ManagerCallbacks bridges runtime events into watcher.Manager and TunnelClient.
@@ -120,10 +123,7 @@ func (ms *managedSession) startTurnLocked(turnID string, baseSeq int64) {
 	ms.unpersistedPartialSegments = nil
 	ms.lastOutcome = nil
 	ms.lastCompletedMarkdown = ""
-	ms.activeTurn = &activeTurnState{
-		turnID:      turnID,
-		turnBaseSeq: baseSeq,
-	}
+	ms.activeTurn = newActiveTurnState(turnID, baseSeq)
 }
 
 func (ms *managedSession) liveEventStatusLocked() string {
@@ -173,6 +173,43 @@ type queuedBrokerEvent struct {
 	exitErr    string
 }
 
+func (e queuedBrokerEvent) approxBytes() int {
+	return len(e.line) + len(e.stderrLine) + len(e.exitErr) + 64
+}
+
+type procHoldQueue struct {
+	events []queuedBrokerEvent
+	bytes  int
+}
+
+func appendBoundedBrokerEvent(queues *map[string]*procHoldQueue, procID string, ev queuedBrokerEvent) {
+	if *queues == nil {
+		*queues = make(map[string]*procHoldQueue)
+	}
+	q := (*queues)[procID]
+	if q == nil {
+		q = &procHoldQueue{}
+		(*queues)[procID] = q
+	}
+	evBytes := ev.approxBytes()
+	// Always preserve brokerEvExited; evict oldest non-exited entries when cap is exceeded.
+	if ev.kind != brokerEvExited {
+		for len(q.events) > 0 && (len(q.events) >= maxBrokerHoldQueueEvents || q.bytes+evBytes > maxBrokerHoldQueueBytes) {
+			if q.events[0].kind == brokerEvExited {
+				break
+			}
+			q.bytes -= q.events[0].approxBytes()
+			q.events[0] = queuedBrokerEvent{}
+			q.events = q.events[1:]
+		}
+		if len(q.events) >= maxBrokerHoldQueueEvents || (len(q.events) > 0 && q.bytes+evBytes > maxBrokerHoldQueueBytes) {
+			return
+		}
+	}
+	q.events = append(q.events, ev)
+	q.bytes += evBytes
+}
+
 type botBrokerState struct {
 	dialMu          sync.Mutex
 	enabled         bool
@@ -183,7 +220,7 @@ type botBrokerState struct {
 	conns           map[string]*jsonrpcConn
 	dialHolding     bool
 	holdingProcs    map[string]struct{}
-	queuedByProc    map[string][]queuedBrokerEvent
+	queuedByProc    map[string]*procHoldQueue
 }
 
 // Manager coordinates native interactive Drivers, session pools, idle eviction,
@@ -219,7 +256,7 @@ type Manager struct {
 	brokerConns           map[string]*jsonrpcConn
 	brokerDialHolding     bool
 	brokerHoldingProcs    map[string]struct{}
-	brokerQueuedByProc    map[string][]queuedBrokerEvent
+	brokerQueuedByProc    map[string]*procHoldQueue
 	botBroker             botBrokerState
 
 	listenersMu                  sync.RWMutex
@@ -557,7 +594,6 @@ func (m *Manager) brokerClientHandlers(gen uint64) broker.ClientHandlers {
 	return broker.ClientHandlers{
 		ManualAck: true,
 		OnStdout: func(procID string, seq uint64, line []byte, _ bool) {
-			lineCopy := append([]byte(nil), line...)
 			m.brokerMu.Lock()
 			if m.brokerClientGen != gen || m.brokerStopping {
 				m.brokerMu.Unlock()
@@ -565,10 +601,8 @@ func (m *Manager) brokerClientHandlers(gen uint64) broker.ClientHandlers {
 			}
 			_, holding := m.brokerHoldingProcs[procID]
 			if m.brokerDialHolding || holding {
-				if m.brokerQueuedByProc == nil {
-					m.brokerQueuedByProc = make(map[string][]queuedBrokerEvent)
-				}
-				m.brokerQueuedByProc[procID] = append(m.brokerQueuedByProc[procID], queuedBrokerEvent{
+				lineCopy := append([]byte(nil), line...)
+				appendBoundedBrokerEvent(&m.brokerQueuedByProc, procID, queuedBrokerEvent{
 					kind:   brokerEvStdout,
 					procID: procID,
 					seq:    seq,
@@ -595,7 +629,7 @@ func (m *Manager) brokerClientHandlers(gen uint64) broker.ClientHandlers {
 			m.brokerMu.Unlock()
 			if conn != nil {
 				defer m.brokerDispatchWG.Done()
-				if !m.isStopping() && conn.InjectIncomingLineWithSeq(seq, lineCopy) {
+				if !m.isStopping() && conn.InjectIncomingLineWithSeq(seq, line) {
 					if !m.isStopping() {
 						if bc := conn.BrokerClient(); bc != nil {
 							bc.RecordAck(procID, seq)
@@ -612,10 +646,7 @@ func (m *Manager) brokerClientHandlers(gen uint64) broker.ClientHandlers {
 			}
 			_, holding := m.brokerHoldingProcs[procID]
 			if m.brokerDialHolding || holding {
-				if m.brokerQueuedByProc == nil {
-					m.brokerQueuedByProc = make(map[string][]queuedBrokerEvent)
-				}
-				m.brokerQueuedByProc[procID] = append(m.brokerQueuedByProc[procID], queuedBrokerEvent{
+				appendBoundedBrokerEvent(&m.brokerQueuedByProc, procID, queuedBrokerEvent{
 					kind:       brokerEvStderr,
 					procID:     procID,
 					stderrLine: line,
@@ -637,10 +668,7 @@ func (m *Manager) brokerClientHandlers(gen uint64) broker.ClientHandlers {
 			}
 			_, holding := m.brokerHoldingProcs[procID]
 			if m.brokerDialHolding || holding {
-				if m.brokerQueuedByProc == nil {
-					m.brokerQueuedByProc = make(map[string][]queuedBrokerEvent)
-				}
-				m.brokerQueuedByProc[procID] = append(m.brokerQueuedByProc[procID], queuedBrokerEvent{
+				appendBoundedBrokerEvent(&m.brokerQueuedByProc, procID, queuedBrokerEvent{
 					kind:       brokerEvExited,
 					procID:     procID,
 					agentType:  agentType,
@@ -779,7 +807,6 @@ func (m *Manager) botBrokerClientHandlers(gen uint64) broker.ClientHandlers {
 	return broker.ClientHandlers{
 		ManualAck: true,
 		OnStdout: func(procID string, seq uint64, line []byte, _ bool) {
-			lineCopy := append([]byte(nil), line...)
 			m.brokerMu.Lock()
 			if m.botBroker.clientGen != gen || m.brokerStopping {
 				m.brokerMu.Unlock()
@@ -787,10 +814,8 @@ func (m *Manager) botBrokerClientHandlers(gen uint64) broker.ClientHandlers {
 			}
 			_, holding := m.botBroker.holdingProcs[procID]
 			if m.botBroker.dialHolding || holding {
-				if m.botBroker.queuedByProc == nil {
-					m.botBroker.queuedByProc = make(map[string][]queuedBrokerEvent)
-				}
-				m.botBroker.queuedByProc[procID] = append(m.botBroker.queuedByProc[procID], queuedBrokerEvent{
+				lineCopy := append([]byte(nil), line...)
+				appendBoundedBrokerEvent(&m.botBroker.queuedByProc, procID, queuedBrokerEvent{
 					kind:   brokerEvStdout,
 					procID: procID,
 					seq:    seq,
@@ -815,7 +840,7 @@ func (m *Manager) botBrokerClientHandlers(gen uint64) broker.ClientHandlers {
 			m.brokerMu.Unlock()
 			if conn != nil {
 				defer m.brokerDispatchWG.Done()
-				if !m.isStopping() && conn.InjectIncomingLineWithSeq(seq, lineCopy) {
+				if !m.isStopping() && conn.InjectIncomingLineWithSeq(seq, line) {
 					if !m.isStopping() {
 						if bc := conn.BrokerClient(); bc != nil {
 							bc.RecordAck(procID, seq)
@@ -832,10 +857,7 @@ func (m *Manager) botBrokerClientHandlers(gen uint64) broker.ClientHandlers {
 			}
 			_, holding := m.botBroker.holdingProcs[procID]
 			if m.botBroker.dialHolding || holding {
-				if m.botBroker.queuedByProc == nil {
-					m.botBroker.queuedByProc = make(map[string][]queuedBrokerEvent)
-				}
-				m.botBroker.queuedByProc[procID] = append(m.botBroker.queuedByProc[procID], queuedBrokerEvent{
+				appendBoundedBrokerEvent(&m.botBroker.queuedByProc, procID, queuedBrokerEvent{
 					kind:       brokerEvStderr,
 					procID:     procID,
 					stderrLine: line,
@@ -857,10 +879,7 @@ func (m *Manager) botBrokerClientHandlers(gen uint64) broker.ClientHandlers {
 			}
 			_, holding := m.botBroker.holdingProcs[procID]
 			if m.botBroker.dialHolding || holding {
-				if m.botBroker.queuedByProc == nil {
-					m.botBroker.queuedByProc = make(map[string][]queuedBrokerEvent)
-				}
-				m.botBroker.queuedByProc[procID] = append(m.botBroker.queuedByProc[procID], queuedBrokerEvent{
+				appendBoundedBrokerEvent(&m.botBroker.queuedByProc, procID, queuedBrokerEvent{
 					kind:       brokerEvExited,
 					procID:     procID,
 					agentType:  agentType,
@@ -1033,7 +1052,7 @@ func (m *Manager) attachExistingHuman(ctx context.Context) error {
 	m.brokerClientGen = gen
 	m.brokerDialHolding = true
 	m.brokerHoldingProcs = make(map[string]struct{})
-	m.brokerQueuedByProc = make(map[string][]queuedBrokerEvent)
+	m.brokerQueuedByProc = make(map[string]*procHoldQueue)
 	m.brokerMu.Unlock()
 
 	client, welcome, err := broker.Dial(ctx, sockPath, m.brokerClientHandlers(gen))
@@ -1159,10 +1178,7 @@ func (m *Manager) attachExistingHuman(ctx context.Context) error {
 				}
 			} else if rs.Running || rs.TurnID != "" {
 				baseSeq, _ := m.lookupSessionSeqWatermark(key)
-				activeTurn = &activeTurnState{
-					turnID:      rs.TurnID,
-					turnBaseSeq: baseSeq,
-				}
+				activeTurn = newActiveTurnState(rs.TurnID, baseSeq)
 			}
 			ms := &managedSession{
 				key:             key,
@@ -1272,7 +1288,7 @@ func (m *Manager) attachExistingBot(ctx context.Context) error {
 	m.botBroker.clientGen = gen
 	m.botBroker.dialHolding = true
 	m.botBroker.holdingProcs = make(map[string]struct{})
-	m.botBroker.queuedByProc = make(map[string][]queuedBrokerEvent)
+	m.botBroker.queuedByProc = make(map[string]*procHoldQueue)
 	m.brokerMu.Unlock()
 
 	client, welcome, err := broker.Dial(ctx, sockPath, m.botBrokerClientHandlers(gen))
@@ -1398,10 +1414,7 @@ func (m *Manager) attachExistingBot(ctx context.Context) error {
 				}
 			} else if rs.Running || rs.TurnID != "" {
 				baseSeq, _ := m.lookupSessionSeqWatermark(key)
-				activeTurn = &activeTurnState{
-					turnID:      rs.TurnID,
-					turnBaseSeq: baseSeq,
-				}
+				activeTurn = newActiveTurnState(rs.TurnID, baseSeq)
 			}
 			ms := &managedSession{
 				key:             key,
@@ -1543,7 +1556,11 @@ func (m *Manager) ReplayBuffered(ctx context.Context) {
 				return
 			}
 			m.brokerMu.Lock()
-			queued := m.brokerQueuedByProc[procID]
+			q := m.brokerQueuedByProc[procID]
+			var queued []queuedBrokerEvent
+			if q != nil {
+				queued = q.events
+			}
 			if len(queued) == 0 {
 				delete(m.brokerQueuedByProc, procID)
 				delete(m.brokerHoldingProcs, procID)
@@ -1571,7 +1588,11 @@ func (m *Manager) ReplayBuffered(ctx context.Context) {
 				return
 			}
 			m.brokerMu.Lock()
-			queued := m.botBroker.queuedByProc[procID]
+			q := m.botBroker.queuedByProc[procID]
+			var queued []queuedBrokerEvent
+			if q != nil {
+				queued = q.events
+			}
 			if len(queued) == 0 {
 				delete(m.botBroker.queuedByProc, procID)
 				delete(m.botBroker.holdingProcs, procID)
@@ -2477,6 +2498,7 @@ func (m *Manager) ensureOpenSession(ctx context.Context, agentType, sessionID, p
 		}
 		m.sessions[key] = ms
 		m.mu.Unlock()
+		m.evictLRUProcesses(ctx, &key)
 		return ms, d, nil
 	}
 }
@@ -2685,7 +2707,7 @@ func (m *Manager) LastCompletedMarkdown(agentType, sessionID string) string {
 		return ""
 	}
 	if ms.activeTurn != nil {
-		if md := strings.TrimSpace(joinLiveSegmentsMarkdown(ms.activeTurn.segments)); md != "" {
+		if md := strings.TrimSpace(ms.activeTurn.joinedMarkdown()); md != "" {
 			return md
 		}
 	}
@@ -2763,8 +2785,7 @@ func (m *Manager) buildLiveUpdateEventLocked(ms *managedSession, resetStream boo
 	if ms.activeTurn != nil {
 		ev.TurnID = ms.activeTurn.turnID
 		ev.TurnBaseSeq = ms.activeTurn.turnBaseSeq
-		ev.LiveSegments = cloneLiveSegments(ms.activeTurn.segments)
-		ev.StreamingMarkdown = joinLiveSegmentsMarkdown(ms.activeTurn.segments)
+		ev.LiveSegments = ms.activeTurn.cloneSegments()
 		ev.StreamTruncated = ms.activeTurn.truncated
 		ev.StreamDegraded = ms.activeTurn.degraded
 		ev.StreamDegradedReason = ms.activeTurn.degradedReason
@@ -2804,8 +2825,7 @@ func (m *Manager) snapshotLiveStateLocked(ms *managedSession) *protocol.SessionL
 	if ms.activeTurn != nil {
 		state.TurnID = ms.activeTurn.turnID
 		state.TurnBaseSeq = ms.activeTurn.turnBaseSeq
-		state.LiveSegments = cloneLiveSegments(ms.activeTurn.segments)
-		state.StreamingMarkdown = joinLiveSegmentsMarkdown(ms.activeTurn.segments)
+		state.LiveSegments = ms.activeTurn.cloneSegments()
 		state.StreamTruncated = ms.activeTurn.truncated
 		state.StreamDegraded = ms.activeTurn.degraded
 		state.StreamDegradedReason = ms.activeTurn.degradedReason
@@ -2866,10 +2886,8 @@ func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath stri
 		hasExecutedTurn:   true,
 		lastTurnStartedAt: createNow.Unix(),
 		liveRevision:      1,
-		activeTurn: &activeTurnState{
-			turnBaseSeq: baseSeq,
-		},
-		pending:      make(map[string]protocol.PendingInteraction),
+		activeTurn:        newActiveTurnState("", baseSeq),
+		pending:           make(map[string]protocol.PendingInteraction),
 		resolving:    make(map[string]bool),
 		lastActiveAt: createNow,
 		activity: &protocol.LiveActivity{
@@ -2883,6 +2901,7 @@ func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath stri
 
 	effectivePersist := normalizedPersistPatch(patch, cfg, true)
 	m.persistConfig(agentType, sessionID, effectivePersist)
+	m.evictLRUProcesses(ctx, &key)
 
 	if err := d.SendPrompt(ctx, sessionID, input, &patch, policy); err != nil {
 		m.mu.Lock()
@@ -2987,6 +3006,7 @@ func (m *Manager) OpenNewEmptySession(ctx context.Context, agentType, projectPat
 	m.mu.Unlock()
 
 	m.persistConfig(agentType, sessionID, normalizedPersistPatch(patch, cfg, false))
+	m.evictLRUProcesses(ctx, &key)
 	return sessionID, &cfg, nil
 }
 
@@ -3090,58 +3110,87 @@ func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, projectP
 	}
 	m.mu.Unlock()
 
-	ms, d, rpcErr := m.ensureOpenSession(ctx, agentType, sessionID, projectPath, patch)
-	if rpcErr != nil {
-		return rpcErr
-	}
-
 	policy := m.policyFor(agentType)
-	if !patch.IsEmpty() {
-		updatedCfg, err := d.UpdateConfig(ctx, sessionID, patch, policy)
-		if err != nil {
-			return &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+	var (
+		ms                    *managedSession
+		d                     Driver
+		prevTurnStartedAt     int64
+		prevBackgroundRunning bool
+		startEv               protocol.SessionLiveUpdateEvent
+	)
+	for attempt := 0; attempt < 5; attempt++ {
+		var rpcErr *protocol.RPCError
+		ms, d, rpcErr = m.ensureOpenSession(ctx, agentType, sessionID, projectPath, patch)
+		if rpcErr != nil {
+			return rpcErr
 		}
-		effectivePersist := patch
-		if updatedCfg != nil {
-			norm := m.normalizeSessionConfig(agentType, *updatedCfg, policy)
-			norm.RuntimeActive = true
-			m.mu.Lock()
-			ms.config = norm
-			m.mu.Unlock()
-			effectivePersist = normalizedPersistPatch(patch, norm, false)
-		}
-		m.persistConfig(agentType, sessionID, effectivePersist)
-	}
 
-	baseSeq, _ := m.lookupSessionSeqWatermark(key)
-	m.mu.Lock()
-	if ms.status == "waiting_input" || len(ms.pending) > 0 {
+		if !patch.IsEmpty() {
+			updatedCfg, err := d.UpdateConfig(ctx, sessionID, patch, policy)
+			if err != nil {
+				m.mu.Lock()
+				evicted := m.sessions[key] != ms
+				m.mu.Unlock()
+				if evicted && attempt < 4 {
+					continue
+				}
+				return &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+			}
+			effectivePersist := patch
+			if updatedCfg != nil {
+				norm := m.normalizeSessionConfig(agentType, *updatedCfg, policy)
+				norm.RuntimeActive = true
+				m.mu.Lock()
+				if m.sessions[key] == ms {
+					ms.config = norm
+				}
+				m.mu.Unlock()
+				effectivePersist = normalizedPersistPatch(patch, norm, false)
+			}
+			m.persistConfig(agentType, sessionID, effectivePersist)
+		}
+
+		baseSeq, _ := m.lookupSessionSeqWatermark(key)
+		m.mu.Lock()
+		if cur, ok := m.sessions[key]; !ok || cur != ms {
+			// Session was concurrently evicted (e.g. LRU or idle eviction) between
+			// ensureOpenSession and turn start; retry so ensureOpenSession waits on
+			// any eviction barrier and transparently cold-reopens with full policy checks.
+			m.mu.Unlock()
+			if attempt < 4 {
+				continue
+			}
+			return &protocol.RPCError{Code: protocol.ErrInternal, Message: "session was evicted before prompt dispatch"}
+		}
+		if ms.status == "waiting_input" || len(ms.pending) > 0 {
+			m.mu.Unlock()
+			return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is waiting for interaction response; answer or abort first"}
+		}
+		if ms.status == "running" {
+			m.mu.Unlock()
+			return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is currently running"}
+		}
+		sendNow := m.now()
+		prevTurnStartedAt = ms.lastTurnStartedAt
+		prevBackgroundRunning = ms.backgroundRunning
+		ms.status = "running"
+		ms.cancelling = false
+		ms.hasExecutedTurn = true
+		ms.lastTurnStartedAt = sendNow.Unix()
+		ms.lastError = ""
+		ms.lastErrorAt = 0
+		ms.startTurnLocked("", baseSeq)
+		ms.lastActiveAt = sendNow
+		ms.activity = &protocol.LiveActivity{
+			Phase:     "thinking",
+			Label:     "Thinking...",
+			UpdatedAt: sendNow.Unix(),
+		}
+		ms.bumpRevision()
+		startEv = m.buildLiveUpdateEventLocked(ms, true, nil)
 		m.mu.Unlock()
-		return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is waiting for interaction response; answer or abort first"}
+		break
 	}
-	if ms.status == "running" {
-		m.mu.Unlock()
-		return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is currently running"}
-	}
-	sendNow := m.now()
-	prevTurnStartedAt := ms.lastTurnStartedAt
-	prevBackgroundRunning := ms.backgroundRunning
-	ms.status = "running"
-	ms.cancelling = false
-	ms.hasExecutedTurn = true
-	ms.lastTurnStartedAt = sendNow.Unix()
-	ms.lastError = ""
-	ms.lastErrorAt = 0
-	ms.startTurnLocked("", baseSeq)
-	ms.lastActiveAt = sendNow
-	ms.activity = &protocol.LiveActivity{
-		Phase:     "thinking",
-		Label:     "Thinking...",
-		UpdatedAt: sendNow.Unix(),
-	}
-	ms.bumpRevision()
-	startEv := m.buildLiveUpdateEventLocked(ms, true, nil)
-	m.mu.Unlock()
 
 	if err := d.SendPrompt(ctx, sessionID, input, &patch, policy); err != nil {
 		var rpcErr *protocol.RPCError
@@ -3670,8 +3719,250 @@ func (m *Manager) EvictIdleSessions(ctx context.Context) int {
 	for _, d := range allDrivers {
 		d.EvictIdleProcess(ctx, 60*time.Second)
 	}
+	lruEvicted := m.EvictLRUProcesses(ctx)
 	m.rolloverIdleStaleBrokers(ctx)
-	return len(victims)
+	return len(victims) + lruEvicted
+}
+
+// EvictLRUProcesses enforces cfg.EffectiveMaxResidentProcs() across all drivers
+// implementing ResidentProcessManager by evicting the least-recently-used idle
+// runtime processes. Active, waiting, cancelling, background-running, in-flight
+// opening, or pending-interaction processes are never evicted.
+func (m *Manager) EvictLRUProcesses(ctx context.Context) int {
+	return m.evictLRUProcesses(ctx, nil)
+}
+
+func (m *Manager) evictLRUProcesses(ctx context.Context, protectKey *SessionKey) int {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	maxProcs := m.cfg.EffectiveMaxResidentProcs()
+	if maxProcs <= 0 {
+		return 0
+	}
+
+	m.mu.Lock()
+	if m.stopping {
+		m.mu.Unlock()
+		return 0
+	}
+	type drvEntry struct {
+		agentType string
+		rpm       ResidentProcessManager
+	}
+	var rpms []drvEntry
+	for name, d := range m.drivers {
+		if rpm, ok := d.(ResidentProcessManager); ok {
+			rpms = append(rpms, drvEntry{agentType: name, rpm: rpm})
+		}
+	}
+	m.mu.Unlock()
+
+	type candidate struct {
+		info        ResidentProcessInfo
+		rpm         ResidentProcessManager
+		lastActive  time.Time
+		sessionKeys []SessionKey
+	}
+	totalResident := 0
+	var idleCandidates []candidate
+
+	for _, de := range rpms {
+		procs := de.rpm.ResidentProcesses()
+		totalResident += len(procs)
+		for _, p := range procs {
+			if p.Busy || p.InUse > 0 {
+				continue
+			}
+			idleCandidates = append(idleCandidates, candidate{
+				info:       p,
+				rpm:        de.rpm,
+				lastActive: p.LastUsedAt,
+			})
+		}
+	}
+	if totalResident <= maxProcs || len(idleCandidates) == 0 {
+		return 0
+	}
+
+	// Filter candidates against Manager's authoritative session + opening state.
+	filtered := make([]candidate, 0, len(idleCandidates))
+	m.mu.Lock()
+	if m.stopping {
+		m.mu.Unlock()
+		return 0
+	}
+	for _, cand := range idleCandidates {
+		// Never evict any process for an agentType that currently has an in-flight
+		// session open handshake (opening sessions may attach to this process).
+		agentOpening := false
+		for openKey := range m.opening {
+			if openKey.AgentType == cand.info.AgentType {
+				agentOpening = true
+				break
+			}
+		}
+		if agentOpening {
+			continue
+		}
+		busy := false
+		lastAct := cand.lastActive
+		var keys []SessionKey
+		for _, sid := range cand.info.SessionIDs {
+			sk := SessionKey{AgentType: cand.info.AgentType, SessionID: sid}
+			if protectKey != nil && sk == *protectKey {
+				busy = true
+				break
+			}
+			if ms, exists := m.sessions[sk]; exists && ms != nil {
+				if ms.status == "running" || ms.status == "waiting_input" || ms.cancelling || ms.backgroundRunning || len(ms.pending) > 0 {
+					busy = true
+					break
+				}
+				if ms.lastActiveAt.After(lastAct) {
+					lastAct = ms.lastActiveAt
+				}
+				keys = append(keys, sk)
+			}
+		}
+		if busy {
+			continue
+		}
+		cand.lastActive = lastAct
+		cand.sessionKeys = keys
+		filtered = append(filtered, cand)
+	}
+	m.mu.Unlock()
+
+	if len(filtered) == 0 {
+		return 0
+	}
+
+	sort.Slice(filtered, func(i, j int) bool {
+		if !filtered[i].lastActive.Equal(filtered[j].lastActive) {
+			return filtered[i].lastActive.Before(filtered[j].lastActive)
+		}
+		if filtered[i].info.AgentType != filtered[j].info.AgentType {
+			return filtered[i].info.AgentType < filtered[j].info.AgentType
+		}
+		return filtered[i].info.ProcKey < filtered[j].info.ProcKey
+	})
+
+	evicted := 0
+	for _, cand := range filtered {
+		if totalResident <= maxProcs {
+			break
+		}
+		// Atomically re-verify manager session states and install eviction barriers
+		// in m.opening before unlocking m.mu so concurrent SendPrompt / ensureOpenSession
+		// calls targeting any session on this process wait on barrierCh instead of
+		// racing into d.SendPrompt while EvictIdleProcessByKey tears down the process.
+		barrierCh := make(chan struct{})
+		stashed := make(map[SessionKey]*managedSession, len(cand.info.SessionIDs))
+		barrierKeys := make([]SessionKey, 0, len(cand.info.SessionIDs))
+		expectedSessionIDs := make([]string, 0, len(cand.info.SessionIDs))
+
+		m.mu.Lock()
+		if m.stopping {
+			m.mu.Unlock()
+			break
+		}
+		racedBusy := false
+		for openKey := range m.opening {
+			if openKey.AgentType == cand.info.AgentType {
+				racedBusy = true
+				break
+			}
+		}
+		if !racedBusy {
+			for _, sid := range cand.info.SessionIDs {
+				sk := SessionKey{AgentType: cand.info.AgentType, SessionID: sid}
+				if protectKey != nil && sk == *protectKey {
+					racedBusy = true
+					break
+				}
+				if ms, exists := m.sessions[sk]; exists && ms != nil {
+					if ms.status == "running" || ms.status == "waiting_input" || ms.cancelling || ms.backgroundRunning || len(ms.pending) > 0 {
+						racedBusy = true
+						break
+					}
+				}
+			}
+		}
+		if racedBusy {
+			m.mu.Unlock()
+			continue
+		}
+		for _, sid := range cand.info.SessionIDs {
+			sk := SessionKey{AgentType: cand.info.AgentType, SessionID: sid}
+			expectedSessionIDs = append(expectedSessionIDs, sid)
+			if ms, exists := m.sessions[sk]; exists && ms != nil {
+				stashed[sk] = ms
+				delete(m.sessions, sk)
+			}
+			m.opening[sk] = barrierCh
+			barrierKeys = append(barrierKeys, sk)
+		}
+		m.mu.Unlock()
+
+		evictCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		ok, evictedSIDs := cand.rpm.EvictIdleProcessByKey(evictCtx, cand.info.ProcKey, expectedSessionIDs)
+		cancel()
+
+		m.mu.Lock()
+		if ok {
+			// Purge stashed sessions + any evicted driver session IDs cleanly so
+			// waking callers transparently cold-resume through full policy checks.
+			for _, ms := range stashed {
+				ms.stopTimersLocked()
+				ms.pending = nil
+				ms.pendingOrder = nil
+				ms.resolving = nil
+				ms.activeTurn = nil
+			}
+			for _, sid := range evictedSIDs {
+				sk := SessionKey{AgentType: cand.info.AgentType, SessionID: sid}
+				if ms, exists := m.sessions[sk]; exists && ms != nil {
+					ms.stopTimersLocked()
+					ms.pending = nil
+					ms.pendingOrder = nil
+					ms.resolving = nil
+					ms.activeTurn = nil
+					delete(m.sessions, sk)
+				}
+			}
+		} else {
+			// Eviction aborted (e.g. concurrent attach or active turn on driver);
+			// restore stashed idle sessions before releasing the barrier.
+			for sk, ms := range stashed {
+				if m.stopping {
+					ms.stopTimersLocked()
+					continue
+				}
+				if _, exists := m.sessions[sk]; !exists {
+					m.sessions[sk] = ms
+				}
+			}
+		}
+		for _, sk := range barrierKeys {
+			if ch, exists := m.opening[sk]; exists && ch == barrierCh {
+				delete(m.opening, sk)
+			}
+		}
+		close(barrierCh)
+		m.mu.Unlock()
+
+		if !ok {
+			continue
+		}
+
+		totalResident--
+		evicted++
+		if m.callbacks.Audit != nil {
+			m.callbacks.Audit("runtime_lru_evict", "ok", fmt.Sprintf("agent=%s proc=%s sessions=%d", cand.info.AgentType, cand.info.ProcKey, len(evictedSIDs)))
+		}
+	}
+	return evicted
 }
 
 type catalogInvalidatorDriver interface {
@@ -4367,7 +4658,7 @@ func (m *Manager) handleReplayDegraded(key SessionKey, droppedFrames uint64, rea
 		return
 	}
 	if ms.activeTurn == nil && (ms.status == "running" || ms.status == "waiting_input") {
-		ms.activeTurn = &activeTurnState{}
+		ms.activeTurn = newActiveTurnState("", 0)
 	}
 	if ms.activeTurn != nil {
 		ms.activeTurn.degraded = true
@@ -4615,7 +4906,7 @@ func (m *Manager) handleTurnFinished(key SessionKey, outcome protocol.TurnOutcom
 			if ms.activeTurn != nil {
 				ms.activeTurn.sealAllSegments(nowUnix)
 				turnBaseSeq = ms.activeTurn.turnBaseSeq
-				clonedSegs = cloneLiveSegments(ms.activeTurn.segments)
+				clonedSegs = ms.activeTurn.cloneSegments()
 				if outcome.TurnID == "" {
 					outcome.TurnID = ms.activeTurn.turnID
 				}

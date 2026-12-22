@@ -267,7 +267,7 @@ func TestManagerLifecycleInteractionsPolicyAndEviction(t *testing.T) {
 	if rpcErr != nil {
 		t.Fatalf("GetSessionLiveState: %v", rpcErr)
 	}
-	if live.Status != "waiting_input" || len(live.PendingInteractions) != 1 || live.StreamingMarkdown != "Hello world" {
+	if live.Status != "waiting_input" || len(live.PendingInteractions) != 1 || liveStateMarkdown(live) != "Hello world" || live.StreamingMarkdown != "" {
 		t.Fatalf("unexpected warm re-attach live state: %+v", live)
 	}
 
@@ -288,7 +288,7 @@ func TestManagerLifecycleInteractionsPolicyAndEviction(t *testing.T) {
 	// 4. Finish turn -> status idle, streaming cleared.
 	drv.cb.OnTurnFinished(key, TurnOutcomeFromError("t1", nil))
 	live, _ = mgr.GetSessionLiveState(ctx, "codex", sid, "/proj", false)
-	if live.Status != "idle" || live.StreamingMarkdown != "" {
+	if live.Status != "idle" || liveStateMarkdown(live) != "" {
 		t.Fatalf("expected idle & cleared stream after turn finish, got %+v", live)
 	}
 
@@ -620,7 +620,7 @@ func TestManagerCancelTurnSuppressesTrailingDeltasTimersAndActivities(t *testing
 	if rpcErr != nil {
 		t.Fatalf("GetSessionLiveState: %v", rpcErr)
 	}
-	if live.StreamingMarkdown != "" || live.Activity != nil || len(live.PendingInteractions) != 0 {
+	if liveStateMarkdown(live) != "" || live.Activity != nil || len(live.PendingInteractions) != 0 {
 		t.Fatalf("expected cleared stream/activity/interactions while cancelling, got %+v", live)
 	}
 
@@ -654,7 +654,7 @@ func TestManagerCancelTurnSuppressesTrailingDeltasTimersAndActivities(t *testing
 	drv.cb.OnContentDelta(key, "t2", "", "Fresh reply")
 
 	liveNext, _ := mgr.GetSessionLiveState(ctx, "agy", "s-cancel", "/proj", false)
-	if liveNext.Status != "running" || liveNext.StreamingMarkdown != "Fresh reply" {
+	if liveNext.Status != "running" || liveStateMarkdown(liveNext) != "Fresh reply" || liveNext.StreamingMarkdown != "" {
 		t.Fatalf("expected second turn to stream normally, got %+v", liveNext)
 	}
 
@@ -794,7 +794,7 @@ func TestManagerHandleTurnFinishedFlushesDirtyThrottledStreamingDelta(t *testing
 	part2Idx := -1
 	resetIdx := -1
 	for i, ev := range snapshot {
-		if strings.Contains(ev.StreamingMarkdown, "part2") {
+		if strings.Contains(liveEventMarkdown(ev), "part2") {
 			part2Idx = i
 		}
 		if ev.ResetStream {

@@ -37,6 +37,8 @@ export interface QAEnvMetadata {
   repoDir: string;
   remoteDir: string;
   agentConfigDir: string;
+  agentServerBin?: string;
+  qaHomeDir?: string;
   agyBrainDir: string;
   liveAgyAppDataDir?: string;
   hydraBin: string;
@@ -51,6 +53,152 @@ export interface QAEnvMetadata {
 export interface QAEnvHandle extends QAEnvMetadata {
   hubProc: ChildProcess;
   agentProc: ChildProcess;
+}
+
+const STRIPPED_QA_ENV_KEYS = new Set([
+  "HYDRA_SOCK",
+  "ACTRL_SOCK",
+  "TMUX",
+  "TMUX_PANE",
+]);
+
+const STRIPPED_QA_ENV_PREFIXES = [
+  "HYDRA_WORKROOM_",
+  "HYDRA_RUNTIME_BROKER_",
+];
+
+export function buildSanitizedQAEnv(
+  overrides: Record<string, string | undefined> = {},
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (value === undefined) continue;
+    if (STRIPPED_QA_ENV_KEYS.has(key)) continue;
+    if (STRIPPED_QA_ENV_PREFIXES.some((prefix) => key.startsWith(prefix))) continue;
+    env[key] = value;
+  }
+  // Fail-closed sandbox guard: never touch host launchd/systemd/global services.
+  env.HYDRA_NO_SERVICE_CTL = "1";
+  for (const [key, value] of Object.entries(overrides)) {
+    if (value === undefined) {
+      delete env[key];
+    } else {
+      env[key] = value;
+    }
+  }
+  return env;
+}
+
+interface TrackedQAEnv {
+  qaDir: string;
+  agentConfigDir: string;
+  agentServerBin: string;
+  qaHomeDir?: string;
+  liveAgyAppDataDir?: string;
+  hubPid: number;
+  agentPid: number;
+  keepDir: boolean;
+}
+
+const activeTrackedEnvs = new Map<string, TrackedQAEnv>();
+let signalCleanupInstalled = false;
+let signalCleanupRunning = false;
+
+function runRuntimeKillAllSync(
+  agentServerBin: string,
+  agentConfigDir: string,
+  qaHomeDir?: string,
+): void {
+  if (!agentServerBin || !agentConfigDir || !fs.existsSync(agentServerBin)) {
+    return;
+  }
+  const env = buildSanitizedQAEnv(qaHomeDir ? { HOME: qaHomeDir } : {});
+  try {
+    spawnSync(agentServerBin, ["runtime", "kill-all", "--config-dir", agentConfigDir], {
+      cwd: REPO_ROOT,
+      env,
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+  } catch {
+    // Best-effort during teardown; residual process scan below catches any leak.
+  }
+}
+
+function signalProcessGroupSync(pid: number, sig: NodeJS.Signals): void {
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  try {
+    process.kill(-pid, sig);
+  } catch {
+    try {
+      process.kill(pid, sig);
+    } catch {
+      // Already exited.
+    }
+  }
+}
+
+function installSignalCleanupHooks(): void {
+  if (signalCleanupInstalled) return;
+  signalCleanupInstalled = true;
+
+  const handleSignal = (sig: NodeJS.Signals, exitCode: number) => {
+    if (signalCleanupRunning) return;
+    signalCleanupRunning = true;
+    for (const tracked of Array.from(activeTrackedEnvs.values())) {
+      // Terminate agent-server and hub FIRST so agent-server cannot respawn a
+      // detached runtime-broker while runtime kill-all is shutting brokers down.
+      signalProcessGroupSync(tracked.agentPid, "SIGTERM");
+      signalProcessGroupSync(tracked.hubPid, "SIGTERM");
+      signalProcessGroupSync(tracked.agentPid, "SIGKILL");
+      signalProcessGroupSync(tracked.hubPid, "SIGKILL");
+      runRuntimeKillAllSync(tracked.agentServerBin, tracked.agentConfigDir, tracked.qaHomeDir);
+      if (!tracked.keepDir) {
+        if (tracked.qaDir && fs.existsSync(tracked.qaDir)) {
+          fs.rmSync(tracked.qaDir, { recursive: true, force: true });
+        }
+        if (tracked.liveAgyAppDataDir && fs.existsSync(tracked.liveAgyAppDataDir)) {
+          fs.rmSync(tracked.liveAgyAppDataDir, { recursive: true, force: true });
+        }
+      }
+      activeTrackedEnvs.delete(tracked.qaDir);
+    }
+    process.exit(exitCode);
+  };
+
+  process.on("SIGINT", () => handleSignal("SIGINT", 130));
+  process.on("SIGTERM", () => handleSignal("SIGTERM", 143));
+}
+
+export function findResidualQAProcesses(qaDir: string): Array<{ pid: number; command: string }> {
+  const target = qaDir.trim();
+  if (!target || process.platform === "win32") {
+    return [];
+  }
+  const res = spawnSync("ps", ["-eo", "pid=,args="], {
+    encoding: "utf8",
+    maxBuffer: 8 * 1024 * 1024,
+  });
+  if (res.error || res.status !== 0) {
+    return [];
+  }
+  const selfPid = process.pid;
+  const leaks: Array<{ pid: number; command: string }> = [];
+  for (const rawLine of (res.stdout ?? "").split("\n")) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const match = line.match(/^(\d+)\s+(.*)$/);
+    if (!match) continue;
+    const pid = Number.parseInt(match[1], 10);
+    const command = match[2] ?? "";
+    if (!Number.isInteger(pid) || pid <= 0 || pid === selfPid) continue;
+    if (command.startsWith("ps ") || command === "ps") continue;
+    if (command.includes(target)) {
+      leaks.push({ pid, command });
+    }
+  }
+  return leaks;
 }
 
 function getFreePort(): Promise<number> {
@@ -405,7 +553,9 @@ export async function startQAEnv(opts: QAEnvOptions = {}): Promise<QAEnvHandle> 
   const rawQaDir = fs.mkdtempSync(path.join(tmpBase, "hqa-"));
   const qaDir = fs.realpathSync(rawQaDir);
   const binDir = path.join(qaDir, "bin");
+  const agentServerBin = path.join(binDir, "agent-server");
   const agentConfigDir = path.join(qaDir, "agent");
+  const qaHomeDir = mode === "fake" ? path.join(qaDir, "home") : undefined;
   const workspaceRoot = path.join(qaDir, "workspace");
   const repoDir = path.join(workspaceRoot, "demo-repo");
   const remoteDir = path.join(qaDir, "remotes", "demo-repo.git");
@@ -428,9 +578,15 @@ export async function startQAEnv(opts: QAEnvOptions = {}): Promise<QAEnvHandle> 
   fs.mkdirSync(tmuxDir, { recursive: true });
   fs.mkdirSync(logsDir, { recursive: true });
   fs.mkdirSync(agyBrainDir, { recursive: true });
+  if (qaHomeDir) {
+    fs.mkdirSync(qaHomeDir, { recursive: true });
+  }
   for (const emptySub of ["empty-codex", "empty-omp", "empty-kimi"]) {
     fs.mkdirSync(path.join(qaDir, emptySub), { recursive: true });
   }
+
+  const baseQAEnv = buildSanitizedQAEnv(qaHomeDir ? { HOME: qaHomeDir } : {});
+  installSignalCleanupHooks();
 
   let hubProc: ChildProcess | undefined;
   let agentProc: ChildProcess | undefined;
@@ -453,7 +609,7 @@ export async function startQAEnv(opts: QAEnvOptions = {}): Promise<QAEnvHandle> 
         "--vault-passphrase",
         vaultPassphrase,
       ],
-      { label: "hub init" },
+      { label: "hub init", env: baseQAEnv },
     );
 
     const totpMatch = initOut.match(/TOTP Secret \(add to authenticator app\):\s*([A-Z2-7]+)/i);
@@ -481,7 +637,7 @@ export async function startQAEnv(opts: QAEnvOptions = {}): Promise<QAEnvHandle> 
         "--secure-cookies=false",
       ],
       hubLogPath,
-      { ...process.env },
+      baseQAEnv,
     );
 
     await waitForHTTP(`${hubUrl}/healthz`, 15_000);
@@ -489,7 +645,7 @@ export async function startQAEnv(opts: QAEnvOptions = {}): Promise<QAEnvHandle> 
     const pairing = await mintPairingToken(hubUrl, cookie);
 
     runChecked(
-      path.join(binDir, "agent-server"),
+      agentServerBin,
       [
         "enroll",
         "--config-dir",
@@ -505,7 +661,7 @@ export async function startQAEnv(opts: QAEnvOptions = {}): Promise<QAEnvHandle> 
         "--allowed-roots",
         workspaceRoot,
       ],
-      { label: "agent-server enroll" },
+      { label: "agent-server enroll", env: baseQAEnv },
     );
 
     const configPath = path.join(agentConfigDir, "config.yaml");
@@ -587,13 +743,13 @@ export async function startQAEnv(opts: QAEnvOptions = {}): Promise<QAEnvHandle> 
     fs.writeFileSync(path.join(qaBotDir, "MEMORY.md"), "# QA Bot Memory\n");
 
     runChecked(
-      path.join(binDir, "agent-server"),
+      agentServerBin,
       ["bot-trust", "--dir", agentConfigDir, "--bot", "qa-worker-bot"],
-      { label: "agent-server bot-trust qa-worker-bot" },
+      { label: "agent-server bot-trust qa-worker-bot", env: baseQAEnv },
     );
 
-    const agentEnv: NodeJS.ProcessEnv = {
-      ...process.env,
+    const agentEnv: NodeJS.ProcessEnv = buildSanitizedQAEnv({
+      ...(qaHomeDir ? { HOME: qaHomeDir } : {}),
       PATH: `${binDir}:${process.env.PATH ?? ""}`,
       TMUX_TMPDIR: tmuxDir,
       HYDRA_AGY_BRAIN_DIR: agyBrainDir,
@@ -601,14 +757,25 @@ export async function startQAEnv(opts: QAEnvOptions = {}): Promise<QAEnvHandle> 
       HYDRA_CODEX_SESSIONS_DIR: path.join(qaDir, "empty-codex"),
       HYDRA_OMP_SESSIONS_DIR: path.join(qaDir, "empty-omp"),
       HYDRA_KIMI_DIR: path.join(qaDir, "empty-kimi"),
-    };
+    });
 
     agentProc = spawnLogged(
-      path.join(binDir, "agent-server"),
+      agentServerBin,
       ["serve", "--config-dir", agentConfigDir],
       agentLogPath,
       agentEnv,
     );
+
+    activeTrackedEnvs.set(qaDir, {
+      qaDir,
+      agentConfigDir,
+      agentServerBin,
+      qaHomeDir,
+      liveAgyAppDataDir,
+      hubPid: hubProc.pid ?? -1,
+      agentPid: agentProc.pid ?? -1,
+      keepDir: Boolean(opts.keepDir || process.env.HYDRA_QA_KEEP_DIR === "1"),
+    });
 
     await waitForMachineOnline(hubUrl, cookie, machineId, 20_000);
 
@@ -627,6 +794,8 @@ export async function startQAEnv(opts: QAEnvOptions = {}): Promise<QAEnvHandle> 
       repoDir,
       remoteDir,
       agentConfigDir,
+      agentServerBin,
+      qaHomeDir,
       agyBrainDir,
       liveAgyAppDataDir,
       hydraBin: path.join(binDir, "hydra"),
@@ -645,8 +814,10 @@ export async function startQAEnv(opts: QAEnvOptions = {}): Promise<QAEnvHandle> 
       agentProc,
     };
   } catch (err) {
+    activeTrackedEnvs.delete(qaDir);
     if (agentProc?.pid) await killProcessGroup(agentProc.pid).catch(() => {});
     if (hubProc?.pid) await killProcessGroup(hubProc.pid).catch(() => {});
+    runRuntimeKillAllSync(agentServerBin, agentConfigDir, qaHomeDir);
     const hubTail = tailFile(hubLogPath, 4096);
     const agentTail = tailFile(agentLogPath, 4096);
     const details = [
@@ -667,16 +838,47 @@ export async function startQAEnv(opts: QAEnvOptions = {}): Promise<QAEnvHandle> 
 }
 
 export async function stopQAEnv(
-  handle: Pick<QAEnvMetadata, "qaDir" | "liveAgyAppDataDir" | "hubPid" | "agentPid">,
+  handle: Pick<QAEnvMetadata, "qaDir" | "liveAgyAppDataDir" | "hubPid" | "agentPid"> &
+    Partial<Pick<QAEnvMetadata, "agentConfigDir" | "agentServerBin" | "qaHomeDir" | "mode">>,
   opts: { keepDir?: boolean } = {},
 ): Promise<void> {
+  activeTrackedEnvs.delete(handle.qaDir);
+
+  const agentConfigDir = handle.agentConfigDir ?? path.join(handle.qaDir, "agent");
+  const agentServerBin = handle.agentServerBin ?? path.join(handle.qaDir, "bin", "agent-server");
+  const qaHomeDir =
+    handle.qaHomeDir ??
+    (handle.mode === "fake" && fs.existsSync(path.join(handle.qaDir, "home"))
+      ? path.join(handle.qaDir, "home")
+      : undefined);
+
+  // Stop agent-server and hub FIRST and wait for exit so agent-server cannot
+  // respawn detached brokers via DialOrSpawn, then kill both human & bot brokers
+  // via UDS before deleting qaDir.
   await killProcessGroup(handle.agentPid);
   await killProcessGroup(handle.hubPid);
+  runRuntimeKillAllSync(agentServerBin, agentConfigDir, qaHomeDir);
+
   const keep = opts.keepDir ?? process.env.HYDRA_QA_KEEP_DIR === "1";
   if (!keep && handle.qaDir && fs.existsSync(handle.qaDir)) {
     fs.rmSync(handle.qaDir, { recursive: true, force: true });
   }
   if (!keep && handle.liveAgyAppDataDir && fs.existsSync(handle.liveAgyAppDataDir)) {
     fs.rmSync(handle.liveAgyAppDataDir, { recursive: true, force: true });
+  }
+
+  // Hard 0-leak assertion scoped strictly to this QA run's unique qaDir.
+  if (handle.qaDir) {
+    let leaks = findResidualQAProcesses(handle.qaDir);
+    if (leaks.length > 0) {
+      await sleep(300);
+      leaks = findResidualQAProcesses(handle.qaDir);
+    }
+    if (leaks.length > 0) {
+      const summary = leaks.map((p) => `  pid=${p.pid} ${p.command}`).join("\n");
+      throw new Error(
+        `QA teardown leaked ${leaks.length} residual process(es) referencing ${handle.qaDir}:\n${summary}`,
+      );
+    }
   }
 }

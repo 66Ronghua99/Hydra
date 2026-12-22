@@ -15,6 +15,23 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
+func liveEventMarkdown(ev protocol.SessionLiveUpdateEvent) string {
+	if len(ev.LiveSegments) > 0 {
+		return joinLiveSegmentsMarkdown(ev.LiveSegments)
+	}
+	return ev.StreamingMarkdown
+}
+
+func liveStateMarkdown(st *protocol.SessionLiveState) string {
+	if st == nil {
+		return ""
+	}
+	if len(st.LiveSegments) > 0 {
+		return joinLiveSegmentsMarkdown(st.LiveSegments)
+	}
+	return st.StreamingMarkdown
+}
+
 func TestDeterministicInteractionID(t *testing.T) {
 	idInt := DeterministicInteractionID("codex", "sess-1", json.RawMessage(`42`))
 	idFloat := DeterministicInteractionID("codex", "sess-1", json.RawMessage(`42.0`))
@@ -137,8 +154,11 @@ func TestSessionLiveProjectionMonotonicRevisionAndSegmentation(t *testing.T) {
 		liveWait.LiveSegments[1].Markdown != "Part B1 Part B2" {
 		t.Fatalf("expected 2 sealed segments on waiting_input, got %+v", liveWait.LiveSegments)
 	}
-	if liveWait.StreamingMarkdown != "Part A1 Part A2\n\nPart B1 Part B2" {
-		t.Fatalf("expected legacy streaming_markdown joined by \\n\\n, got %q", liveWait.StreamingMarkdown)
+	if liveWait.StreamingMarkdown != "" {
+		t.Fatalf("expected streaming_markdown omitted when live_segments is populated, got %q", liveWait.StreamingMarkdown)
+	}
+	if got := liveStateMarkdown(liveWait); got != "Part A1 Part A2\n\nPart B1 Part B2" {
+		t.Fatalf("expected derived markdown joined by \\n\\n, got %q", got)
 	}
 
 	// Verify waiting_input live_update and interaction_requested share the same bumped revision.

@@ -32,7 +32,73 @@ type pendingReqEntry struct {
 	req   PendingServerRequest
 }
 
-// tieredBuffer maintains a strictly bounded streaming ring buffer alongside
+// frameRing is a true circular ring buffer for BufferedFrame items with zero
+// backing-array drift under continuous push + pop/ack streaming workloads.
+type frameRing struct {
+	items []BufferedFrame
+	head  int
+	count int
+	bytes int
+}
+
+func (r *frameRing) len() int { return r.count }
+
+func (r *frameRing) at(i int) BufferedFrame {
+	return r.items[(r.head+i)%len(r.items)]
+}
+
+func (r *frameRing) push(f BufferedFrame, maxCap int) {
+	if r.count == len(r.items) {
+		newCap := len(r.items) * 2
+		if newCap < 16 {
+			newCap = 16
+		}
+		if maxCap > 0 && newCap > maxCap {
+			// Allow 1 extra slot transiently when push precedes evict.
+			newCap = maxCap + 1
+		}
+		if newCap <= r.count {
+			newCap = r.count + 1
+		}
+		next := make([]BufferedFrame, newCap)
+		if r.count > 0 {
+			first := len(r.items) - r.head
+			if first > r.count {
+				first = r.count
+			}
+			copy(next, r.items[r.head:r.head+first])
+			if first < r.count {
+				copy(next[first:], r.items[:r.count-first])
+			}
+		}
+		r.items = next
+		r.head = 0
+	}
+	tail := (r.head + r.count) % len(r.items)
+	r.items[tail] = f
+	r.count++
+	r.bytes += len(f.Line)
+}
+
+func (r *frameRing) popFront() BufferedFrame {
+	evicted := r.items[r.head]
+	r.items[r.head] = BufferedFrame{}
+	r.head++
+	if r.head == len(r.items) {
+		r.head = 0
+	}
+	r.count--
+	r.bytes -= len(evicted.Line)
+	if r.count == 0 {
+		r.head = 0
+		r.bytes = 0
+	} else if r.bytes < 0 {
+		r.bytes = 0
+	}
+	return evicted
+}
+
+// tieredBuffer maintains a strictly bounded circular streaming ring buffer alongside
 // dedicated retention queues for critical JSON-RPC responses/lifecycle events
 // and unanswered server-initiated requests.
 type tieredBuffer struct {
@@ -47,9 +113,8 @@ type tieredBuffer struct {
 	pendingMaxBytes    int
 
 	nextSeq       uint64
-	ring          []BufferedFrame
-	ringBytes     int
-	critical      []BufferedFrame
+	ring          frameRing
+	critical      frameRing
 	criticalBytes int
 	criticalSeqs  map[uint64]struct{}
 	pendingOrder  []string
@@ -142,25 +207,252 @@ func isTurnLifecycleMethod(method string) bool {
 	}
 }
 
+func isTurnLifecycleMethodBytes(method []byte) bool {
+	switch string(method) {
+	case "turn/started", "turn/completed", "turn/failed", "thread/status/changed":
+		return true
+	default:
+		return false
+	}
+}
+
+// scanJSONRPCHeaderFast extracts top-level "id" and "method" slices from a single
+// JSON object in one zero-allocation pass. Returns fallback=true if the object contains
+// escaped keys/method values or non-trivial syntax so callers can fall back to json.Unmarshal.
+func skipJSONWS(data []byte, i int) int {
+	for i < len(data) {
+		switch data[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func scanJSONString(data []byte, i int) (start, end, next int, hasEscape, ok bool) {
+	n := len(data)
+	if i >= n || data[i] != '"' {
+		return 0, 0, i, false, false
+	}
+	i++
+	start = i
+	for i < n {
+		c := data[i]
+		if c == '"' {
+			return start, i, i + 1, hasEscape, true
+		}
+		if c == '\\' {
+			hasEscape = true
+			i += 2
+			if i > n {
+				return 0, 0, i, true, false
+			}
+			continue
+		}
+		if c < 0x20 {
+			return 0, 0, i, hasEscape, false
+		}
+		i++
+	}
+	return 0, 0, i, hasEscape, false
+}
+
+func skipJSONValue(data []byte, i int) (valStart, valEnd, next int, ok bool) {
+	n := len(data)
+	i = skipJSONWS(data, i)
+	if i >= n {
+		return 0, 0, i, false
+	}
+	valStart = i
+	switch data[i] {
+	case '"':
+		_, _, nextIdx, _, sok := scanJSONString(data, i)
+		if !sok {
+			return 0, 0, nextIdx, false
+		}
+		return valStart, nextIdx, nextIdx, true
+	case '{', '[':
+		depth := 0
+		inStr := false
+		for i < n {
+			c := data[i]
+			if inStr {
+				if c == '\\' {
+					i += 2
+					if i > n {
+						return 0, 0, i, false
+					}
+					continue
+				}
+				if c == '"' {
+					inStr = false
+				}
+				i++
+				continue
+			}
+			if c == '"' {
+				inStr = true
+			} else if c == '{' || c == '[' {
+				depth++
+			} else if c == '}' || c == ']' {
+				depth--
+				if depth == 0 {
+					i++
+					return valStart, i, i, true
+				}
+			}
+			i++
+		}
+		return 0, 0, i, false
+	default:
+		for i < n {
+			c := data[i]
+			if c == ',' || c == '}' || c == ']' || c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+				break
+			}
+			i++
+		}
+		if i == valStart {
+			return 0, 0, i, false
+		}
+		return valStart, i, i, true
+	}
+}
+
+func scanJSONRPCHeaderFast(data []byte) (idRaw []byte, methodRaw []byte, hasMethod bool, valid bool, fallback bool) {
+	n := len(data)
+	i := skipJSONWS(data, 0)
+	if i >= n || data[i] != '{' {
+		return nil, nil, false, false, false
+	}
+	i = skipJSONWS(data, i+1)
+	if i < n && data[i] == '}' {
+		i = skipJSONWS(data, i+1)
+		return nil, nil, false, i == n, false
+	}
+
+	for {
+		i = skipJSONWS(data, i)
+		ks, ke, nextI, kEsc, kok := scanJSONString(data, i)
+		if !kok {
+			return nil, nil, false, false, false
+		}
+		if kEsc {
+			return nil, nil, false, false, true
+		}
+		key := data[ks:ke]
+		i = skipJSONWS(data, nextI)
+		if i >= n || data[i] != ':' {
+			return nil, nil, false, false, false
+		}
+		i = skipJSONWS(data, i+1)
+		if len(key) == 6 && string(key) == "method" {
+			if i < n && data[i] == '"' {
+				ms, me, nextVal, mEsc, mok := scanJSONString(data, i)
+				if !mok {
+					return nil, nil, false, false, false
+				}
+				if mEsc {
+					return nil, nil, false, false, true
+				}
+				methodRaw = data[ms:me]
+				hasMethod = true
+				i = nextVal
+			} else {
+				_, _, nextVal, vok := skipJSONValue(data, i)
+				if !vok {
+					return nil, nil, false, false, false
+				}
+				// Last-key-wins semantics (RFC 8259 / encoding/json): a subsequent
+				// non-string "method" (e.g. null) clears any earlier string "method".
+				methodRaw = nil
+				hasMethod = false
+				i = nextVal
+			}
+		} else if len(key) == 2 && string(key) == "id" {
+			vs, ve, nextVal, vok := skipJSONValue(data, i)
+			if !vok {
+				return nil, nil, false, false, false
+			}
+			idRaw = data[vs:ve]
+			i = nextVal
+		} else {
+			_, _, nextVal, vok := skipJSONValue(data, i)
+			if !vok {
+				return nil, nil, false, false, false
+			}
+			i = nextVal
+		}
+		i = skipJSONWS(data, i)
+		if i >= n {
+			return nil, nil, false, false, false
+		}
+		if data[i] == ',' {
+			i++
+			continue
+		}
+		if data[i] == '}' {
+			i = skipJSONWS(data, i+1)
+			return idRaw, methodRaw, hasMethod, i == n, false
+		}
+		return nil, nil, false, false, false
+	}
+}
+
+// AppendStdoutValidated validates line as a strict RFC 8259 JSON object via
+// stdlib json.Valid (0-alloc), extracts id/method in a single pass, and stores
+// it in the tiered buffer. Returns (frame, false) if line is not valid JSON.
+func (b *tieredBuffer) AppendStdoutValidated(line []byte) (BufferedFrame, bool) {
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(trimmed) {
+		return BufferedFrame{}, false
+	}
+	idRaw, methodRaw, hasMethod, valid, fallback := scanJSONRPCHeaderFast(trimmed)
+	if fallback || !valid {
+		var hdr jsonRPCHeader
+		if err := json.Unmarshal(trimmed, &hdr); err != nil {
+			return BufferedFrame{}, false
+		}
+		idRaw = hdr.ID
+		methodRaw = []byte(strings.TrimSpace(hdr.Method))
+		hasMethod = len(methodRaw) > 0
+	}
+	return b.appendClassified(trimmed, idRaw, methodRaw, hasMethod), true
+}
+
 // AppendStdout classifies and stores a single JSON-RPC stdout line from a child CLI.
 func (b *tieredBuffer) AppendStdout(line []byte) BufferedFrame {
 	trimmed := bytes.TrimSpace(line)
+	idRaw, methodRaw, hasMethod, valid, fallback := scanJSONRPCHeaderFast(trimmed)
+	if fallback || !valid {
+		var hdr jsonRPCHeader
+		_ = json.Unmarshal(trimmed, &hdr)
+		idRaw = hdr.ID
+		methodRaw = []byte(strings.TrimSpace(hdr.Method))
+		hasMethod = len(methodRaw) > 0
+	}
+	return b.appendClassified(trimmed, idRaw, methodRaw, hasMethod)
+}
+
+func (b *tieredBuffer) appendClassified(trimmed, idRaw, methodRaw []byte, hasMethod bool) BufferedFrame {
 	lineCopy := make(json.RawMessage, len(trimmed))
 	copy(lineCopy, trimmed)
 
-	var hdr jsonRPCHeader
-	_ = json.Unmarshal(lineCopy, &hdr)
+	trimmedMethod := bytes.TrimSpace(methodRaw)
+	hasID := hasNonNullID(idRaw)
+	nonEmptyMethod := hasMethod && len(trimmedMethod) > 0
 
-	hasID := hasNonNullID(hdr.ID)
-	method := strings.TrimSpace(hdr.Method)
-
-	isResponse := hasID && method == ""
-	isTurnLifecycle := !hasID && isTurnLifecycleMethod(method)
-	isServerReq := hasID && method != ""
+	isResponse := hasID && !nonEmptyMethod
+	isTurnLifecycle := !hasID && nonEmptyMethod && isTurnLifecycleMethodBytes(trimmedMethod)
+	isServerReq := hasID && nonEmptyMethod
 	isCritical := isResponse || isTurnLifecycle
 
+	var method string
 	var paramsCopy json.RawMessage
 	if isServerReq {
+		method = string(trimmedMethod)
 		var p jsonRPCParamsPeek
 		if err := json.Unmarshal(lineCopy, &p); err == nil && len(p.Params) > 0 {
 			paramsCopy = cloneRaw(p.Params)
@@ -180,35 +472,28 @@ func (b *tieredBuffer) AppendStdout(line []byte) BufferedFrame {
 
 	inRing := false
 	if len(lineCopy) <= b.maxSingleRingBytes {
-		b.ring = append(b.ring, frame)
-		b.ringBytes += len(lineCopy)
+		b.ring.push(frame, b.ringMaxFrames)
 		inRing = true
 	}
 
 	inCritical := false
 	if isCritical && len(lineCopy) <= b.criticalMaxBytes {
-		b.critical = append(b.critical, frame)
-		b.criticalBytes += len(lineCopy)
+		b.critical.push(frame, b.criticalMaxFrames)
 		b.criticalSeqs[seq] = struct{}{}
 		inCritical = true
-		for len(b.critical) > 0 && (len(b.critical) > b.criticalMaxFrames || b.criticalBytes > b.criticalMaxBytes) {
-			evicted := b.critical[0]
-			b.critical[0] = BufferedFrame{}
-			b.critical = b.critical[1:]
-			b.criticalBytes -= len(evicted.Line)
-			if b.criticalBytes < 0 {
-				b.criticalBytes = 0
-			}
+		for b.critical.len() > 0 && (b.critical.len() > b.criticalMaxFrames || b.critical.bytes > b.criticalMaxBytes) {
+			evicted := b.critical.popFront()
 			delete(b.criticalSeqs, evicted.Seq)
 			if !b.hasSeqInRingLocked(evicted.Seq) {
 				b.droppedFrames++
 			}
 		}
+		b.criticalBytes = b.critical.bytes
 	}
 
 	inPending := false
 	if isServerReq {
-		key := canonicalJSONID(hdr.ID)
+		key := canonicalJSONID(idRaw)
 		entryBytes := len(lineCopy) + len(paramsCopy)
 		if key != "" && entryBytes <= b.pendingMaxBytes {
 			inPending = true
@@ -218,7 +503,7 @@ func (b *tieredBuffer) AppendStdout(line []byte) BufferedFrame {
 				existing.seq = seq
 				existing.bytes = entryBytes
 				existing.req = PendingServerRequest{
-					RawID:      cloneRaw(bytes.TrimSpace(hdr.ID)),
+					RawID:      cloneRaw(bytes.TrimSpace(idRaw)),
 					Method:     method,
 					Params:     paramsCopy,
 					RawLine:    cloneRaw(lineCopy),
@@ -232,7 +517,7 @@ func (b *tieredBuffer) AppendStdout(line []byte) BufferedFrame {
 					seq:   seq,
 					bytes: entryBytes,
 					req: PendingServerRequest{
-						RawID:      cloneRaw(bytes.TrimSpace(hdr.ID)),
+						RawID:      cloneRaw(bytes.TrimSpace(idRaw)),
 						Method:     method,
 						Params:     paramsCopy,
 						RawLine:    cloneRaw(lineCopy),
@@ -271,41 +556,30 @@ func (b *tieredBuffer) AppendStdout(line []byte) BufferedFrame {
 	// evicted from the streaming ring are not miscounted as dropped.
 	b.evictRingLocked()
 
-	return BufferedFrame{
-		Seq:      frame.Seq,
-		Line:     cloneRaw(frame.Line),
-		Critical: frame.Critical,
-	}
+	// frame.Line is immutable once stored in the ring; returning it directly avoids
+	// an unnecessary full-line heap copy on every stdout event.
+	return frame
 }
 
 func (b *tieredBuffer) hasSeqInRingLocked(seq uint64) bool {
-	if len(b.ring) == 0 || seq < b.ring[0].Seq || seq > b.ring[len(b.ring)-1].Seq {
+	n := b.ring.len()
+	if n == 0 || seq < b.ring.at(0).Seq || seq > b.ring.at(n-1).Seq {
 		return false
 	}
-	idx := sort.Search(len(b.ring), func(i int) bool {
-		return b.ring[i].Seq >= seq
+	idx := sort.Search(n, func(i int) bool {
+		return b.ring.at(i).Seq >= seq
 	})
-	return idx < len(b.ring) && b.ring[idx].Seq == seq
+	return idx < n && b.ring.at(idx).Seq == seq
 }
 
 func (b *tieredBuffer) evictRingLocked() {
-	for len(b.ring) > 0 && (b.ringBytes > b.ringMaxBytes || len(b.ring) > b.ringMaxFrames) {
-		evicted := b.ring[0]
-		b.ring[0] = BufferedFrame{}
-		b.ring = b.ring[1:]
-		b.ringBytes -= len(evicted.Line)
-		if b.ringBytes < 0 {
-			b.ringBytes = 0
-		}
+	for b.ring.len() > 0 && (b.ring.bytes > b.ringMaxBytes || b.ring.len() > b.ringMaxFrames) {
+		evicted := b.ring.popFront()
 		_, inCritical := b.criticalSeqs[evicted.Seq]
 		_, inPending := b.pendingSeqs[evicted.Seq]
 		if !inCritical && !inPending {
 			b.droppedFrames++
 		}
-	}
-	if len(b.ring) == 0 {
-		b.ring = nil
-		b.ringBytes = 0
 	}
 }
 
@@ -376,42 +650,15 @@ func (b *tieredBuffer) Ack(seq uint64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	if len(b.ring) > 0 {
-		keepIdx := 0
-		for keepIdx < len(b.ring) && b.ring[keepIdx].Seq <= seq {
-			b.ringBytes -= len(b.ring[keepIdx].Line)
-			b.ring[keepIdx] = BufferedFrame{}
-			keepIdx++
-		}
-		if keepIdx > 0 {
-			b.ring = b.ring[keepIdx:]
-			if len(b.ring) == 0 {
-				b.ring = nil
-				b.ringBytes = 0
-			} else if b.ringBytes < 0 {
-				b.ringBytes = 0
-			}
-		}
+	for b.ring.len() > 0 && b.ring.at(0).Seq <= seq {
+		b.ring.popFront()
 	}
 
-	if len(b.critical) > 0 {
-		keepIdx := 0
-		for keepIdx < len(b.critical) && b.critical[keepIdx].Seq <= seq {
-			b.criticalBytes -= len(b.critical[keepIdx].Line)
-			delete(b.criticalSeqs, b.critical[keepIdx].Seq)
-			b.critical[keepIdx] = BufferedFrame{}
-			keepIdx++
-		}
-		if keepIdx > 0 {
-			b.critical = b.critical[keepIdx:]
-			if len(b.critical) == 0 {
-				b.critical = nil
-				b.criticalBytes = 0
-			} else if b.criticalBytes < 0 {
-				b.criticalBytes = 0
-			}
-		}
+	for b.critical.len() > 0 && b.critical.at(0).Seq <= seq {
+		evicted := b.critical.popFront()
+		delete(b.criticalSeqs, evicted.Seq)
 	}
+	b.criticalBytes = b.critical.bytes
 }
 
 // ReplaySince returns the merge-deduplicated sequence of buffered ring and critical
@@ -421,8 +668,11 @@ func (b *tieredBuffer) ReplaySince(afterSeq uint64) ReplayResult {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	bySeq := make(map[uint64]BufferedFrame, len(b.ring)+len(b.critical))
-	for _, f := range b.ring {
+	ringLen := b.ring.len()
+	critLen := b.critical.len()
+	bySeq := make(map[uint64]BufferedFrame, ringLen+critLen)
+	for i := 0; i < ringLen; i++ {
+		f := b.ring.at(i)
 		if f.Seq > afterSeq {
 			bySeq[f.Seq] = BufferedFrame{
 				Seq:      f.Seq,
@@ -431,7 +681,8 @@ func (b *tieredBuffer) ReplaySince(afterSeq uint64) ReplayResult {
 			}
 		}
 	}
-	for _, f := range b.critical {
+	for i := 0; i < critLen; i++ {
+		f := b.critical.at(i)
 		if f.Seq > afterSeq {
 			bySeq[f.Seq] = BufferedFrame{
 				Seq:      f.Seq,
@@ -450,11 +701,11 @@ func (b *tieredBuffer) ReplaySince(afterSeq uint64) ReplayResult {
 	})
 
 	var startSeq uint64
-	if len(b.ring) > 0 {
-		startSeq = b.ring[0].Seq
+	if ringLen > 0 {
+		startSeq = b.ring.at(0).Seq
 	}
-	if len(b.critical) > 0 && (startSeq == 0 || b.critical[0].Seq < startSeq) {
-		startSeq = b.critical[0].Seq
+	if critLen > 0 && (startSeq == 0 || b.critical.at(0).Seq < startSeq) {
+		startSeq = b.critical.at(0).Seq
 	}
 
 	return ReplayResult{
@@ -480,17 +731,19 @@ func (b *tieredBuffer) stats() bufferStats {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	ringLen := b.ring.len()
+	critLen := b.critical.len()
 	var startSeq uint64
-	if len(b.ring) > 0 {
-		startSeq = b.ring[0].Seq
+	if ringLen > 0 {
+		startSeq = b.ring.at(0).Seq
 	}
-	if len(b.critical) > 0 && (startSeq == 0 || b.critical[0].Seq < startSeq) {
-		startSeq = b.critical[0].Seq
+	if critLen > 0 && (startSeq == 0 || b.critical.at(0).Seq < startSeq) {
+		startSeq = b.critical.at(0).Seq
 	}
 
-	bufferedFrames := len(b.critical)
-	for _, f := range b.ring {
-		if _, dup := b.criticalSeqs[f.Seq]; !dup {
+	bufferedFrames := critLen
+	for i := 0; i < ringLen; i++ {
+		if _, dup := b.criticalSeqs[b.ring.at(i).Seq]; !dup {
 			bufferedFrames++
 		}
 	}
@@ -499,7 +752,7 @@ func (b *tieredBuffer) stats() bufferStats {
 		startSeq:       startSeq,
 		endSeq:         b.nextSeq,
 		droppedFrames:  b.droppedFrames,
-		bufferedBytes:  b.ringBytes,
+		bufferedBytes:  b.ring.bytes,
 		bufferedFrames: bufferedFrames,
 		nextRPCIDFloor: b.nextRPCIDFloor,
 		pending:        b.copyPendingLocked(),

@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -29,6 +30,8 @@ const (
 // Client is a multiplexed Unix domain socket client connected to a runtime broker Server.
 type Client struct {
 	conn     net.Conn
+	br       *bufio.Reader
+	bw       *bufio.Writer
 	handlers ClientHandlers
 
 	binaryVersion string
@@ -149,12 +152,15 @@ func Dial(ctx context.Context, sockPath string, handlers ClientHandlers) (*Clien
 	helloRaw, err := json.Marshal(helloPayload{
 		ProtocolVersion: ProtocolVersion,
 		ClientPID:       os.Getpid(),
+		Capabilities:    CurrentCapabilities(),
 	})
 	if err != nil {
 		_ = conn.Close()
 		return nil, nil, err
 	}
-	if err := writeWireFrame(conn, wireMessage{
+	br := bufio.NewReaderSize(conn, 64*1024)
+	bw := bufio.NewWriterSize(conn, 64*1024)
+	if err := writeWireFrame(bw, wireMessage{
 		Type:    msgTypeHello,
 		ReqID:   1,
 		Payload: helloRaw,
@@ -162,8 +168,12 @@ func Dial(ctx context.Context, sockPath string, handlers ClientHandlers) (*Clien
 		_ = conn.Close()
 		return nil, nil, fmt.Errorf("broker hello write: %w", err)
 	}
+	if err := bw.Flush(); err != nil {
+		_ = conn.Close()
+		return nil, nil, fmt.Errorf("broker hello flush: %w", err)
+	}
 
-	resp, err := readWireFrame(conn)
+	resp, err := readWireFrame(br)
 	if err != nil {
 		_ = conn.Close()
 		return nil, nil, fmt.Errorf("broker welcome read: %w", err)
@@ -193,6 +203,8 @@ func Dial(ctx context.Context, sockPath string, handlers ClientHandlers) (*Clien
 	}
 	c := &Client{
 		conn:          conn,
+		br:            br,
+		bw:            bw,
 		handlers:      handlers,
 		binaryVersion: welcome.BinaryVersion,
 		binaryCommit:  welcome.BinaryCommit,
@@ -687,8 +699,14 @@ func (c *Client) writeFrame(msg wireMessage) error {
 
 func (c *Client) writeFrameWithTimeout(msg wireMessage, timeout time.Duration) error {
 	c.writeMu.Lock()
+	if c.bw == nil && c.conn != nil {
+		c.bw = bufio.NewWriterSize(c.conn, 64*1024)
+	}
 	_ = c.conn.SetWriteDeadline(time.Now().Add(timeout))
-	err := writeWireFrame(c.conn, msg)
+	err := writeWireFrame(c.bw, msg)
+	if err == nil {
+		err = c.bw.Flush()
+	}
 	_ = c.conn.SetWriteDeadline(time.Time{})
 	c.writeMu.Unlock()
 	if err != nil && !isWireEncodeError(err) {
@@ -781,8 +799,14 @@ func (c *Client) flushAcksWithTimeout(timeout time.Duration) {
 
 func (c *Client) readLoop() {
 	var readErr error
+	var readScratch []byte
+	procIDIntern := make(map[string]string, 16)
+	reader := c.br
+	if reader == nil && c.conn != nil {
+		reader = bufio.NewReaderSize(c.conn, 64*1024)
+	}
 	for {
-		msg, err := readWireFrame(c.conn)
+		msg, err := readWireFrameInto(reader, &readScratch, procIDIntern)
 		if err != nil {
 			readErr = err
 			break
@@ -800,6 +824,15 @@ func (c *Client) readLoop() {
 			}
 
 		case msgTypeEventStdout:
+			if msg.fastStdout {
+				if c.handlers.OnStdout != nil {
+					c.handlers.OnStdout(msg.fastProcID, msg.fastSeq, msg.fastLine, msg.fastReplayed)
+				}
+				if !c.handlers.ManualAck {
+					c.recordBatchedAck(msg.fastProcID, msg.fastSeq)
+				}
+				continue
+			}
 			var ev stdoutEventPayload
 			if err := json.Unmarshal(msg.Payload, &ev); err == nil {
 				if c.handlers.OnStdout != nil {
