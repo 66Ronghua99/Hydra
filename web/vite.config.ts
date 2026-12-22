@@ -33,27 +33,6 @@ export default defineConfig({
   build: {
     outDir,
     emptyOutDir: true,
-    rollupOptions: {
-      output: {
-        manualChunks(id) {
-          // Deduplicate KaTeX (imported by both katexLoader and mermaid) into a single shared chunk.
-          if (id.includes("/node_modules/katex/") || id.includes("/node_modules/.pnpm/katex@")) {
-            return "katex-vendor";
-          }
-          if (
-            id.includes("/node_modules/react-markdown/") ||
-            id.includes("/node_modules/remark-") ||
-            id.includes("/node_modules/micromark") ||
-            id.includes("/node_modules/mdast-") ||
-            id.includes("/node_modules/hast-") ||
-            id.includes("/node_modules/unified/")
-          ) {
-            return "markdown-vendor";
-          }
-          return undefined;
-        },
-      },
-    },
   },
   server: {
     proxy: {

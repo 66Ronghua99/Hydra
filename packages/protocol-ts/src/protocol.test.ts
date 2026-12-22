@@ -3409,6 +3409,25 @@ describe("PR-F2 protocol-ts NDJSON cursor & persistent IDB cache", () => {
       expect(loaded?.updatedAt).toBe(2000);
       expect(openCalls).toBe(1);
       expect(fakeDb.close).not.toHaveBeenCalled();
+
+      // If the persistent handle throws InvalidStateError (e.g. closing race),
+      // withCacheDB evicts the stale entry so the next call re-opens cleanly.
+      const origTx = fakeDb.transaction;
+      let throwOnce = true;
+      fakeDb.transaction = ((name: string, mode: string) => {
+        if (throwOnce) {
+          throwOnce = false;
+          const err = new Error("The database connection is closing.");
+          err.name = "InvalidStateError";
+          throw err;
+        }
+        return origTx(name, mode);
+      }) as typeof fakeDb.transaction;
+
+      await expect(client.loadCachedSnapshot()).rejects.toThrow("The database connection is closing.");
+      const reloaded = await client.loadCachedSnapshot();
+      expect(reloaded?.updatedAt).toBe(2000);
+      expect(openCalls).toBe(2);
     } finally {
       Object.defineProperty(globalThis, "indexedDB", {
         value: origIdb,

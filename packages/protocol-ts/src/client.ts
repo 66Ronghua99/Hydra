@@ -197,8 +197,21 @@ function getPersistentCacheDB(): Promise<IDBDatabase> {
 
 async function withCacheDB<T>(dbName: string, fn: (db: IDBDatabase) => Promise<T>): Promise<T> {
   if (dbName === CACHE_IDB_NAME) {
+    const factory = indexedDB;
     const db = await getPersistentCacheDB();
-    return fn(db);
+    try {
+      return await fn(db);
+    } catch (err) {
+      if (
+        err !== null &&
+        typeof err === "object" &&
+        "name" in err &&
+        (err as { name?: unknown }).name === "InvalidStateError"
+      ) {
+        sharedCacheDBs.delete(factory);
+      }
+      throw err;
+    }
   }
   const db = await openCacheDB(dbName);
   try {

@@ -246,6 +246,15 @@ export function FileViewerContent({
         </div>
       </div>
 
+      {activeFile?.truncated && (
+        <div
+          data-testid="file-truncated-banner"
+          className="mx-4 mt-3 shrink-0 rounded-lg border border-warning-line bg-warning-subtle px-3 py-1.5 text-xs text-warning"
+        >
+          {t("files.truncatedTab")}
+        </div>
+      )}
+
       {/* Scrollable File Body */}
       <div
         ref={scrollContainerRef}
@@ -270,11 +279,6 @@ export function FileViewerContent({
         )}
         {activeFile && (
           <>
-            {activeFile.truncated && (
-              <div className="mx-4 mt-3 shrink-0 rounded-lg border border-warning-line bg-warning-subtle px-3 py-1.5 text-xs text-warning">
-                {t("files.truncatedTab")}
-              </div>
-            )}
             {isUnsupportedBinary ? (
               <div className="p-4">
                 <div
