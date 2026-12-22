@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { RefreshCw } from "lucide-react";
 import type {
   HydraClient,
-  FileContentResponse,
   FileTreeEntry,
   ParsedFileLink,
 } from "@hydra/protocol";
@@ -15,10 +14,8 @@ import {
   type MediaPreviewKind,
   type ScopedFileContent,
 } from "../utils/mediaPreview.js";
-import {
-  isEvictingFileErrorCode,
-  runtimeMemoryCache,
-} from "../cache/memoryCache.js";
+import { loadViewerFile } from "../utils/loadViewerFile.js";
+import { runtimeMemoryCache } from "../cache/memoryCache.js";
 import { useTranslation } from "../i18n/index.js";
 import { useTabVisibility } from "../workbench/tabVisibilityContext.js";
 
@@ -102,7 +99,6 @@ export function FileViewerModal({
     async (relPath: string, nextHighlight?: HighlightRange, force = false) => {
       const reqId = ++fileReqSeqRef.current;
       const reqKey = buildFileTargetKey(machineId, projectPath, relPath);
-      const cacheEpoch = runtimeMemoryCache.captureEpoch(machineId);
       const range = nextHighlight ?? {};
       setSelectedPath(relPath);
       setActiveHighlight(range);
@@ -112,50 +108,31 @@ export function FileViewerModal({
       if (!force) {
         const cached = runtimeMemoryCache.getFile(reqKey);
         if (cached) {
-          setLoadedFile({ key: reqKey, data: cached.data });
+          setLoadedFile({ key: reqKey, data: cached.data, blobUrl: cached.blobUrl });
           setLoadingFile(false);
           return;
         }
       }
       setLoadingFile(true);
       try {
-        const resp = await client.rpc<FileContentResponse>(machineId, "file_read", {
-          project_path: projectPath,
-          path: relPath,
+        const result = await loadViewerFile({
+          client,
+          machineId,
+          projectPath,
+          filePath: relPath,
+          force,
+          isStillActive: () => !unmountedRef.current && reqId === fileReqSeqRef.current,
+          fallbackErrorText: t("files.readFileFailed"),
         });
-        if (
-          unmountedRef.current ||
-          reqId !== fileReqSeqRef.current ||
-          !runtimeMemoryCache.isEpochCurrent(machineId, cacheEpoch)
-        ) {
+        if (result.status === "aborted") {
           return;
         }
-        if (resp.error) {
-          if (isEvictingFileErrorCode(resp.error.code)) {
-            runtimeMemoryCache.evictFile(reqKey);
-          }
+        if (result.status === "error") {
           setLoadedFile(null);
-          setLoadedErr({ key: reqKey, message: `${resp.error.code}: ${resp.error.message}` });
-        } else if (resp.payload) {
-          runtimeMemoryCache.setFile(reqKey, {
-            machineId,
-            data: resp.payload,
-          });
-          setLoadedFile({ key: reqKey, data: resp.payload });
+          setLoadedErr({ key: reqKey, message: result.message });
+        } else {
+          setLoadedFile({ key: reqKey, data: result.data, blobUrl: result.blobUrl });
         }
-      } catch (err) {
-        if (
-          unmountedRef.current ||
-          reqId !== fileReqSeqRef.current ||
-          !runtimeMemoryCache.isEpochCurrent(machineId, cacheEpoch)
-        ) {
-          return;
-        }
-        setLoadedFile(null);
-        setLoadedErr({
-          key: reqKey,
-          message: err instanceof Error ? err.message : t("files.readFileFailed"),
-        });
       } finally {
         if (!unmountedRef.current && reqId === fileReqSeqRef.current) {
           setLoadingFile(false);
@@ -194,7 +171,8 @@ export function FileViewerModal({
     projectPath,
     filePath: selectedPath,
     previewMode,
-    suppressWhileLoading: loadingFile,
+    suppressWhileLoading:
+      loadingFile && loadedFile?.key !== buildFileTargetKey(machineId, projectPath, selectedPath),
   });
   const activeFileErr = loadedErr?.key === targetKey ? loadedErr.message : "";
 
@@ -206,9 +184,14 @@ export function FileViewerModal({
         : "image"
     : null;
 
+  const scopedBlobUrl = loadedFile?.key === targetKey ? loadedFile.blobUrl : undefined;
+
   const cachedMedia = useMemo(() => {
     if (!activeFile || !mediaPreviewKind) {
       return { url: null as string | null, error: "" };
+    }
+    if (activeFile.encoding === "raw" && scopedBlobUrl) {
+      return { url: scopedBlobUrl, error: "" };
     }
     try {
       const url = runtimeMemoryCache.ensureMediaBlobUrl(
@@ -224,7 +207,7 @@ export function FileViewerModal({
         error: err instanceof Error ? err.message : t("media.decodeFailed"),
       };
     }
-  }, [activeFile, machineId, mediaPreviewKind, t, targetKey]);
+  }, [activeFile, machineId, mediaPreviewKind, scopedBlobUrl, t, targetKey]);
 
   useEffect(() => {
     if (lineRef.current) {
@@ -403,7 +386,7 @@ export function FileViewerModal({
               {activeFileErr}
             </div>
           )}
-          {loadingFile && (
+          {loadingFile && !activeFile && (
             <p className="text-xs text-fg-muted">
               {t("files.loadingFile", { path: selectedPath })}
             </p>
@@ -411,7 +394,7 @@ export function FileViewerModal({
           {!loadingFile && !activeFile && !activeFileErr && (
             <p className="text-xs text-fg-muted">{t("files.selectFilePrompt")}</p>
           )}
-          {!loadingFile && activeFile && (
+          {activeFile && (
             <>
               {activeFile.truncated && (
                 <div

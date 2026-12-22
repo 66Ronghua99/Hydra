@@ -276,6 +276,58 @@ class RuntimeMemoryCacheStore {
     this.evictFileKeyInternal(key, false, api);
   }
 
+  /**
+   * Stores a zero-Base64 binary media Blob fetched from GET /api/machines/{id}/files/raw,
+   * creating and owning its `blob:` URL under the standard RAM LRU + ref-counted lifecycle.
+   */
+  setRawMediaBlob(
+    key: string,
+    input: {
+      machineId: string;
+      data: FileContentResponse;
+      blob: Blob;
+      blobKind: MediaPreviewKind;
+      etag?: string;
+      cachedAt?: number;
+    },
+    api?: URLRevokeApi | null
+  ): FileCacheEntry {
+    const resolvedApi = api ?? defaultUrlApi();
+    if (!resolvedApi) {
+      throw new Error("URL.createObjectURL is unavailable");
+    }
+    const createdUrl = resolvedApi.createObjectURL(input.blob);
+    this.blobMachineByUrl.set(createdUrl, input.machineId);
+    const byteSize = estimateFileCacheByteSize(input.data, input.blob.size);
+    return this.setFile(
+      key,
+      {
+        machineId: input.machineId,
+        data: input.data,
+        etag: input.etag,
+        blobUrl: createdUrl,
+        blobKind: input.blobKind,
+        byteSize,
+        cachedAt: input.cachedAt,
+      },
+      resolvedApi
+    );
+  }
+
+  /**
+   * Refreshes LRU position, timestamp, and optional ETag on 304 Not Modified without
+   * rebuilding or revoking the existing `blob:` URL (zero PDF/image flicker).
+   */
+  touchFileEtag(key: string, etag?: string): FileCacheEntry | undefined {
+    const existing = this.getFile(key);
+    if (!existing) return undefined;
+    if (etag) {
+      existing.etag = etag;
+    }
+    existing.cachedAt = Date.now();
+    return existing;
+  }
+
   ensureMediaBlobUrl(
     key: string,
     machineId: string,
@@ -292,6 +344,9 @@ class RuntimeMemoryCacheStore {
       !this.pendingRevokeBlobUrls.has(existing.blobUrl)
     ) {
       return existing.blobUrl;
+    }
+    if (file.encoding === "raw") {
+      throw new Error("Raw media blob is no longer cached; reload file");
     }
     const resolvedApi = api ?? defaultUrlApi();
     if (!resolvedApi) {
