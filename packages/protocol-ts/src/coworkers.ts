@@ -185,6 +185,9 @@ export interface WorkroomSummary {
   completion_summary?: string;
   members: WorkroomMember[];
   message_count: number;
+  feed_epoch_msg_id?: number;
+  feed_epoch_count?: number;
+  earlier_message_count?: number;
   created_at: number;
   updated_at: number;
   archived_at?: number;
@@ -359,10 +362,14 @@ export interface ListWorkroomsResponse {
   needs_boss_count: number;
 }
 
+export type GetWorkroomScope = "current_epoch" | "all";
+
 export interface GetWorkroomRequest {
   room_id: string;
   before_msg_id?: number;
+  after_msg_id?: number;
   limit?: number;
+  scope?: GetWorkroomScope;
 }
 
 export interface GetWorkroomResponse {
@@ -370,6 +377,7 @@ export interface GetWorkroomResponse {
   workroom: WorkroomSummary;
   messages: WorkroomMessage[];
   has_more: boolean;
+  referenced_messages?: WorkroomMessage[];
 }
 
 export interface WorkroomMemberSpec {
@@ -504,6 +512,7 @@ export interface RefreshWorkroomAllResponse {
   queued?: string[];
   reset?: string[];
   skipped?: string[];
+  epoch_marker_msg_id?: number;
   workroom: WorkroomSummary;
 }
 

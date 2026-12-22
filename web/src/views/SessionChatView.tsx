@@ -254,6 +254,7 @@ function SessionChatViewInner({
   const {
     scrollContainerRef,
     userMsgRefs,
+    virtualizerBridgeRef,
     turnJumpItems,
     activeTurnSeq,
     highlightedTurnSeq,
@@ -264,6 +265,7 @@ function SessionChatViewInner({
     jumpToTurn,
     jumpToTop,
     markOwnSendScroll,
+    notifyVirtualSizeChange,
   } = useSessionScrollNavigation({
     sessionKey,
     locale,
@@ -654,6 +656,8 @@ function SessionChatViewInner({
         forkBusySeq={forkBusySeq}
         scrollContainerRef={scrollContainerRef}
         userMsgRefs={userMsgRefs}
+        virtualizerBridgeRef={virtualizerBridgeRef}
+        onVirtualSizeChange={notifyVirtualSizeChange}
         turnJumpItems={turnJumpItems}
         activeTurnSeq={activeTurnSeq}
         highlightedTurnSeq={highlightedTurnSeq}

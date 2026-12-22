@@ -22,11 +22,16 @@ import { FileViewerContent } from "./FileViewerContent.js";
 import { GitDiffContent } from "./GitDiffContent.js";
 import type { SettingsSection } from "./SettingsModal.js";
 import { useTranslation } from "../i18n/index.js";
-import { CoworkersView } from "../views/CoworkersView.js";
 import { InboxView } from "../views/InboxView.js";
 import { ProjectDetailView } from "../views/ProjectDetailView.js";
 import { SessionChatView, type ExternalFileAttachmentRequest } from "../views/SessionChatView.js";
-import { TasksView } from "../views/TasksView.js";
+
+const LazyCoworkersView = React.lazy(() =>
+  import("../views/CoworkersView.js").then((m) => ({ default: m.CoworkersView }))
+);
+const LazyTasksView = React.lazy(() =>
+  import("../views/TasksView.js").then((m) => ({ default: m.TasksView }))
+);
 import { sessionCompositeKey } from "../views/sorting.js";
 import { projectExpandKey } from "../views/workspaceState.js";
 import type {
@@ -414,37 +419,53 @@ function WorkbenchTabContentInner({
 
     case "tasks":
       return (
-        <TasksView
-          key={activeMachineId ?? "none"}
-          client={client}
-          vault={vault}
-          machines={machines}
-          selectedMachineId={activeMachineId}
-          onRequestUnlock={onRequestUnlock}
-          onNeedsYouCountChange={onTasksNeedsYouCountChange}
-          onOpenMachineSettings={onOpenSettings ? handleOpenMachineSkillsSettings : undefined}
-          skillsNeedsUpdate={skillsNeedsUpdate}
-          onOpenBotSession={handleOpenBotSession}
-        />
+        <React.Suspense
+          fallback={
+            <div className="h-full flex items-center justify-center text-xs text-fg-muted">
+              {t("common.loading")}
+            </div>
+          }
+        >
+          <LazyTasksView
+            key={activeMachineId ?? "none"}
+            client={client}
+            vault={vault}
+            machines={machines}
+            selectedMachineId={activeMachineId}
+            onRequestUnlock={onRequestUnlock}
+            onNeedsYouCountChange={onTasksNeedsYouCountChange}
+            onOpenMachineSettings={onOpenSettings ? handleOpenMachineSkillsSettings : undefined}
+            skillsNeedsUpdate={skillsNeedsUpdate}
+            onOpenBotSession={handleOpenBotSession}
+          />
+        </React.Suspense>
       );
 
     case "coworkers":
       return (
-        <CoworkersView
-          key={activeMachineId ?? "none"}
-          client={client}
-          vault={vault}
-          machines={machines}
-          selectedMachineId={activeMachineId}
-          onRequestUnlock={onRequestUnlock}
-          onNeedsBossCountChange={onCoworkersNeedsBossCountChange}
-          syncGeneration={syncGeneration}
-          onBrowseWorkspace={handleCoworkersBrowseWorkspace}
-          onActiveWorkspaceChange={onActiveWorkspaceChange}
-          activeWorkspaceMountId={activeWorkspaceMountId}
-          onOpenWorkspaceDiff={handleCoworkersOpenWorkspaceDiff}
-          onOpenFileLink={handleCoworkersOpenFileLink}
-        />
+        <React.Suspense
+          fallback={
+            <div className="h-full flex items-center justify-center text-xs text-fg-muted">
+              {t("common.loading")}
+            </div>
+          }
+        >
+          <LazyCoworkersView
+            key={activeMachineId ?? "none"}
+            client={client}
+            vault={vault}
+            machines={machines}
+            selectedMachineId={activeMachineId}
+            onRequestUnlock={onRequestUnlock}
+            onNeedsBossCountChange={onCoworkersNeedsBossCountChange}
+            syncGeneration={syncGeneration}
+            onBrowseWorkspace={handleCoworkersBrowseWorkspace}
+            onActiveWorkspaceChange={onActiveWorkspaceChange}
+            activeWorkspaceMountId={activeWorkspaceMountId}
+            onOpenWorkspaceDiff={handleCoworkersOpenWorkspaceDiff}
+            onOpenFileLink={handleCoworkersOpenFileLink}
+          />
+        </React.Suspense>
       );
 
     case "project": {

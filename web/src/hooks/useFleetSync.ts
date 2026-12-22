@@ -59,6 +59,64 @@ export function isFullSessionSummary(v: unknown): v is SessionSummary {
   );
 }
 
+function shallowRecordEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  const aRec = a as Record<string, unknown>;
+  const bRec = b as Record<string, unknown>;
+  const aKeys = Object.keys(aRec);
+  const bKeys = Object.keys(bRec);
+  if (aKeys.length !== bKeys.length) return false;
+  for (let i = 0; i < aKeys.length; i++) {
+    const key = aKeys[i]!;
+    if (!Object.prototype.hasOwnProperty.call(bRec, key)) return false;
+    const av = aRec[key];
+    const bv = bRec[key];
+    if (Object.is(av, bv)) continue;
+    if (Array.isArray(av) && Array.isArray(bv)) {
+      if (av.length !== bv.length) return false;
+      for (let j = 0; j < av.length; j++) {
+        if (!Object.is(av[j], bv[j])) return false;
+      }
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Shallow equality check for machine lists so unchanged 30s reconcile frames
+ * retain previous array/object references and avoid cascading re-renders.
+ */
+export function areMachineListsEqual(
+  prev: ReadonlyArray<MachineInfo>,
+  next: ReadonlyArray<MachineInfo>
+): boolean {
+  if (prev === next) return true;
+  if (prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i++) {
+    if (!shallowRecordEqual(prev[i], next[i])) return false;
+  }
+  return true;
+}
+
+/**
+ * Shallow equality check for per-machine session summaries so unchanged
+ * streamSessions reconcile frames preserve references and skip IDB rewrites.
+ */
+export function areSessionListsEqual(
+  prev: ReadonlyArray<SessionSummary> | undefined,
+  next: ReadonlyArray<SessionSummary>
+): boolean {
+  if (prev === next) return true;
+  if (!prev || prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i++) {
+    if (!shallowRecordEqual(prev[i], next[i])) return false;
+  }
+  return true;
+}
+
 /**
  * Preserve runtime capabilities (mode, tmux_available) from previous machine
  * snapshots while streaming fresh summaries so toggles never flicker off.
@@ -626,6 +684,7 @@ export function useFleetSync(options: UseFleetSyncOptions): UseFleetSyncResult {
   const streamAbortRef = useRef<AbortController | null>(null);
   const stopActiveSyncRef = useRef<(() => void) | null>(null);
   const refreshAllRef = useRef<() => Promise<void>>(async () => {});
+  const hasSavedSnapshotRef = useRef(false);
 
   const pinControllerRef = useRef<PinMutationController | null>(null);
   if (pinControllerRef.current === null) {
@@ -686,6 +745,7 @@ export function useFleetSync(options: UseFleetSyncOptions): UseFleetSyncResult {
     streamAbortRef.current = abortCtrl;
 
     try {
+      let snapshotDirty = !hasSavedSnapshotRef.current;
       const ms = await client.listMachines(abortCtrl.signal);
       if (abortCtrl.signal.aborted || epoch !== refreshEpochRef.current) return;
 
@@ -693,27 +753,37 @@ export function useFleetSync(options: UseFleetSyncOptions): UseFleetSyncResult {
       const validIds = new Set(ms.map((m) => m.machine_id));
       callbacksRef.current.onMachinesPruned?.(validIds);
 
-      machinesRef.current = latestMachines;
-      setMachines(latestMachines);
+      if (!areMachineListsEqual(machinesRef.current, latestMachines)) {
+        snapshotDirty = true;
+        machinesRef.current = latestMachines;
+        setMachines(latestMachines);
+      }
+
+      let prunedAnySessions = false;
       const prunedSessionsRef: Record<string, SessionSummary[]> = {};
       for (const [id, list] of Object.entries(sessionsRef.current)) {
         if (validIds.has(id)) {
           prunedSessionsRef[id] = list;
+        } else {
+          prunedAnySessions = true;
         }
       }
-      sessionsRef.current = prunedSessionsRef;
-      setSessionsByMachine((prev) => {
-        let changed = false;
-        const pruned: Record<string, SessionSummary[]> = {};
-        for (const [id, list] of Object.entries(prev)) {
-          if (validIds.has(id)) {
-            pruned[id] = list;
-          } else {
-            changed = true;
+      if (prunedAnySessions) {
+        snapshotDirty = true;
+        sessionsRef.current = prunedSessionsRef;
+        setSessionsByMachine((prev) => {
+          let changed = false;
+          const pruned: Record<string, SessionSummary[]> = {};
+          for (const [id, list] of Object.entries(prev)) {
+            if (validIds.has(id)) {
+              pruned[id] = list;
+            } else {
+              changed = true;
+            }
           }
-        }
-        return changed ? pruned : prev;
-      });
+          return changed ? pruned : prev;
+        });
+      }
 
       await client.streamSessions((machineId, mode, list, caps) => {
         if (abortCtrl.signal.aborted || epoch !== refreshEpochRef.current) return;
@@ -723,17 +793,14 @@ export function useFleetSync(options: UseFleetSyncOptions): UseFleetSyncResult {
           list,
           pinControllerRef.current?.getOverridesForRefresh(myRefreshSeq)
         );
-        machinesRef.current = machinesRef.current.map((m) =>
-          m.machine_id === machineId
-            ? {
-                ...m,
-                mode: normalizedMode,
-                tmux_available: caps?.tmux_available,
-              }
-            : m
-        );
-        setMachines((prev) =>
-          prev.map((m) =>
+        const currentMachine = machinesRef.current.find((m) => m.machine_id === machineId);
+        const machineCapsChanged =
+          Boolean(currentMachine) &&
+          (currentMachine!.mode !== normalizedMode ||
+            currentMachine!.tmux_available !== caps?.tmux_available);
+        if (machineCapsChanged) {
+          snapshotDirty = true;
+          const nextMachines = machinesRef.current.map((m) =>
             m.machine_id === machineId
               ? {
                   ...m,
@@ -741,14 +808,24 @@ export function useFleetSync(options: UseFleetSyncOptions): UseFleetSyncResult {
                   tmux_available: caps?.tmux_available,
                 }
               : m
-          )
-        );
-        sessionsRef.current = { ...sessionsRef.current, [machineId]: mergedList };
-        setSessionsByMachine((prev) => ({ ...prev, [machineId]: mergedList }));
+          );
+          machinesRef.current = nextMachines;
+          setMachines(nextMachines);
+        }
+        if (!areSessionListsEqual(sessionsRef.current[machineId], mergedList)) {
+          snapshotDirty = true;
+          sessionsRef.current = { ...sessionsRef.current, [machineId]: mergedList };
+          setSessionsByMachine((prev) =>
+            areSessionListsEqual(prev[machineId], mergedList)
+              ? prev
+              : { ...prev, [machineId]: mergedList }
+          );
+        }
         callbacksRef.current.onStreamMachineCaps?.(machineId, caps);
       }, abortCtrl.signal);
 
-      if (!abortCtrl.signal.aborted && epoch === refreshEpochRef.current) {
+      if (!abortCtrl.signal.aborted && epoch === refreshEpochRef.current && snapshotDirty) {
+        hasSavedSnapshotRef.current = true;
         await client
           .saveCachedSnapshot({
             updated_at: Date.now(),

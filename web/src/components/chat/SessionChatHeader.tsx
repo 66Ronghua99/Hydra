@@ -334,7 +334,7 @@ function SessionChatHeaderInner({
       <header
         className={`relative z-20 ${
           embeddedInTab ? "h-9" : "h-11 md:h-9"
-        } shrink-0 flex items-center justify-between gap-2 border-b border-line-subtle bg-surface-subtle/95 backdrop-blur px-2.5 md:px-3`}
+        } shrink-0 flex items-center justify-between gap-2 border-b border-line-subtle bg-surface-subtle px-2.5 md:px-3`}
       >
         <div className="flex items-center gap-2 min-w-0">
           {!embeddedInTab && (

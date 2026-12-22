@@ -34,12 +34,14 @@ export interface RoomFeedMessageCardProps {
   primaryPath: string;
   isArchived: boolean;
   expanded: boolean;
+  cycleNumber?: number;
   referencedMsg?: WorkroomMessage;
   isJumpHighlighted: boolean;
   locale: Locale;
   t: TranslateFn;
   onToggleRefreshMarker: (msgId: number) => void;
   onQuoteForward: (msg: WorkroomMessage) => void;
+  onJumpToRef?: (refMsgId: number) => void;
   onOpenFileLink?: (link: ParsedFileLink) => void;
   registerMessageNode: (msgId: number, node: HTMLElement | null) => void;
 }
@@ -50,22 +52,82 @@ function RoomFeedMessageCardInner({
   primaryPath,
   isArchived,
   expanded,
+  cycleNumber,
   referencedMsg,
   isJumpHighlighted,
   locale,
   t,
   onToggleRefreshMarker,
   onQuoteForward,
+  onJumpToRef,
   onOpenFileLink,
   registerMessageNode,
 }: RoomFeedMessageCardProps) {
   const safeOpenFileLink = onOpenFileLink ?? NOOP_OPEN_FILE_LINK;
   if (msg.kind === "context_refresh") {
+    if (msg.sender_type === "system") {
+      const noteText = msg.body_md.trim();
+      const hasNote = noteText.length > 0;
+      const dividerLabel = t("feed.epoch.divider", {
+        num: cycleNumber ?? Math.max(1, workroom.feed_epoch_count ?? 1),
+      });
+      return (
+        <div
+          ref={(node) => registerMessageNode(msg.id, node)}
+          data-testid={`epoch-divider-${msg.id}`}
+          data-workroom-msg-id={msg.id}
+          className="hydra-card-contain py-1.5 flex flex-col gap-1.5"
+        >
+          <div className="flex items-center gap-2.5">
+            <div className="h-px flex-1 bg-line-subtle" />
+            {hasNote ? (
+              <button
+                type="button"
+                onClick={() => onToggleRefreshMarker(msg.id)}
+                aria-expanded={expanded}
+                className="inline-flex items-center gap-1.5 rounded-full border border-line-subtle bg-surface-subtle hover:bg-hover px-2.5 py-0.5 text-[11px] font-medium text-fg-secondary transition shrink-0"
+              >
+                <RefreshCw className="h-3 w-3 text-info shrink-0" />
+                <span>{dividerLabel}</span>
+                <span className="text-[10px] text-fg-muted font-normal">
+                  · {formatRelativeTime(msg.created_at, Date.now(), locale)}
+                </span>
+                {expanded ? (
+                  <ChevronDown className="h-3 w-3 text-fg-muted" />
+                ) : (
+                  <ChevronRight className="h-3 w-3 text-fg-muted" />
+                )}
+              </button>
+            ) : (
+              <div className="inline-flex items-center gap-1.5 rounded-full border border-line-subtle bg-surface-subtle px-2.5 py-0.5 text-[11px] font-medium text-fg-secondary shrink-0">
+                <RefreshCw className="h-3 w-3 text-info shrink-0" />
+                <span>{dividerLabel}</span>
+                <span className="text-[10px] text-fg-muted font-normal">
+                  · {formatRelativeTime(msg.created_at, Date.now(), locale)}
+                </span>
+              </div>
+            )}
+            <div className="h-px flex-1 bg-line-subtle" />
+          </div>
+          {hasNote && expanded && (
+            <div className="rounded-xl border border-line-subtle bg-surface-subtle px-3 py-2 text-xs text-fg-secondary">
+              <MarkdownContent
+                markdown={noteText}
+                projectPath={primaryPath}
+                onOpenFileLink={safeOpenFileLink}
+              />
+            </div>
+          )}
+        </div>
+      );
+    }
     const sender = resolveSenderLabel(msg, workroom, locale);
     return (
       <div
+        ref={(node) => registerMessageNode(msg.id, node)}
         data-testid={`context-refresh-marker-${msg.id}`}
-        className="rounded-xl border border-line-subtle bg-surface-subtle px-3 py-2 flex flex-col gap-1.5"
+        data-workroom-msg-id={msg.id}
+        className="hydra-card-contain rounded-xl border border-line-subtle bg-surface-subtle px-3 py-2 flex flex-col gap-1.5"
       >
         <button
           type="button"
@@ -138,7 +200,7 @@ function RoomFeedMessageCardInner({
       data-testid={`workroom-message-${msg.id}`}
       data-workroom-msg-id={msg.id}
       data-addressed-to-owner={isToOwner ? "true" : undefined}
-      className={`rounded-xl border p-3.5 flex flex-col gap-2 transition-shadow ${cardToneClass} ${jumpHighlightClass}`}
+      className={`hydra-card-contain rounded-xl border p-3.5 flex flex-col gap-2 transition-shadow ${cardToneClass} ${jumpHighlightClass}`}
     >
       {/* From -> To Header */}
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -241,7 +303,22 @@ function RoomFeedMessageCardInner({
       {msg.ref_msg_id !== undefined && msg.ref_msg_id > 0 && (
         <div
           data-testid={`quoted-ref-${msg.id}`}
-          className="rounded-lg border-l-2 border-accent-line bg-surface-subtle px-2.5 py-1.5 text-[11px] text-fg-muted"
+          role={onJumpToRef ? "button" : undefined}
+          tabIndex={onJumpToRef ? 0 : undefined}
+          onClick={onJumpToRef ? () => onJumpToRef(msg.ref_msg_id!) : undefined}
+          onKeyDown={
+            onJumpToRef
+              ? (e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    onJumpToRef(msg.ref_msg_id!);
+                  }
+                }
+              : undefined
+          }
+          className={`rounded-lg border-l-2 border-accent-line bg-surface-subtle px-2.5 py-1.5 text-[11px] text-fg-muted ${
+            onJumpToRef ? "cursor-pointer hover:bg-hover/60 transition" : ""
+          }`}
         >
           <div className="font-mono text-[10px] text-fg-secondary">
             Re: #{msg.ref_msg_id}

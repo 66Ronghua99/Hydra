@@ -120,7 +120,8 @@ func (s *Store) GetWorkroom(roomID string) (protocol.WorkroomSummary, error) {
 		`SELECT id, title, goal, status, pause_reason, lead_coworker_id,
 		        workspaces_json, max_autonomous_turns, soft_escalate_turns,
 		        autonomous_turns_since_owner, needs_owner_attention, auto_rotate_on_idle,
-		        completion_summary, created_at, updated_at, archived_at
+		        completion_summary, feed_epoch_msg_id, feed_epoch_count,
+		        created_at, updated_at, archived_at
 		 FROM workrooms WHERE id = ?`,
 		roomID,
 	)
@@ -193,7 +194,8 @@ func (s *Store) ListWorkrooms(statusFilter string, includeArchived bool) ([]prot
 	query := `SELECT id, title, goal, status, pause_reason, lead_coworker_id,
 		        workspaces_json, max_autonomous_turns, soft_escalate_turns,
 		        autonomous_turns_since_owner, needs_owner_attention, auto_rotate_on_idle,
-		        completion_summary, created_at, updated_at, archived_at
+		        completion_summary, feed_epoch_msg_id, feed_epoch_count,
+		        created_at, updated_at, archived_at
 		 FROM workrooms`
 	var args []any
 	var conds []string
@@ -388,14 +390,106 @@ func (s *Store) DeleteWorkroom(roomID string) error {
 	return tx.Commit()
 }
 
+// MaxRefreshNoteBytes bounds the optional note stored on room-level context_refresh epoch markers.
+const MaxRefreshNoteBytes = 4096
+
+// AdvanceFeedEpoch atomically records a room-level system context_refresh boundary marker
+// and increments feed_epoch_msg_id / feed_epoch_count when at least one non-context_refresh
+// message exists after the current epoch boundary. Returns (0, nil) when idempotently skipped.
+func (s *Store) AdvanceFeedEpoch(roomID, note string, now int64) (int64, error) {
+	if err := ValidateRoomID(roomID); err != nil {
+		return 0, err
+	}
+	trimmedNote := strings.TrimSpace(note)
+	if len(trimmedNote) > MaxRefreshNoteBytes {
+		return 0, fmt.Errorf("%w: refresh note exceeds maximum length (%d > %d bytes)", ErrInvalidInput, len(trimmedNote), MaxRefreshNoteBytes)
+	}
+	if now == 0 {
+		now = time.Now().Unix()
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var (
+		status     string
+		curEpochID int64
+	)
+	err = tx.QueryRow(`SELECT status, feed_epoch_msg_id FROM workrooms WHERE id = ?`, roomID).Scan(&status, &curEpochID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, fmt.Errorf("%w: workroom %q", ErrNotFound, roomID)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("load workroom epoch state: %w", err)
+	}
+	if status == WorkroomStatusArchived {
+		return 0, fmt.Errorf("%w: workroom %q is archived", ErrConflict, roomID)
+	}
+
+	var hasBusinessMsg int
+	if err := tx.QueryRow(
+		`SELECT EXISTS (
+			SELECT 1 FROM workroom_messages
+			WHERE room_id = ? AND id > ? AND kind != ?
+		)`,
+		roomID, curEpochID, MessageKindContextRefresh,
+	).Scan(&hasBusinessMsg); err != nil {
+		return 0, fmt.Errorf("check current epoch messages: %w", err)
+	}
+	if hasBusinessMsg == 0 {
+		return 0, nil
+	}
+
+	res, err := tx.Exec(
+		`INSERT INTO workroom_messages (
+			room_id, sender_type, sender_id, recipients_json, kind, ref_msg_id, body_md, attachments_json, created_at
+		) VALUES (?, ?, ?, '[]', ?, 0, ?, '[]', ?)`,
+		roomID, SenderTypeSystem, SenderTypeSystem, MessageKindContextRefresh, trimmedNote, now,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("insert feed epoch marker: %w", err)
+	}
+	markerID, err := res.LastInsertId()
+	if err != nil {
+		return 0, fmt.Errorf("get feed epoch marker id: %w", err)
+	}
+
+	if _, err := tx.Exec(
+		`UPDATE workrooms
+		 SET feed_epoch_msg_id = ?, feed_epoch_count = feed_epoch_count + 1, updated_at = ?
+		 WHERE id = ?`,
+		markerID, now, roomID,
+	); err != nil {
+		return 0, fmt.Errorf("advance workroom feed epoch: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return markerID, nil
+}
+
 // --- Workroom Hydration & Unread Count Helpers ---
 
 func (s *Store) hydrateWorkroomSummary(summary *protocol.WorkroomSummary) error {
-	var msgCount int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM workroom_messages WHERE room_id = ?`, summary.ID).Scan(&msgCount); err != nil {
+	var (
+		msgCount     int
+		earlierCount int
+	)
+	if err := s.db.QueryRow(
+		`SELECT COUNT(*),
+		        COALESCE(SUM(CASE WHEN ? > 0 AND id < ? AND kind != ? THEN 1 ELSE 0 END), 0)
+		 FROM workroom_messages
+		 WHERE room_id = ?`,
+		summary.FeedEpochMsgID, summary.FeedEpochMsgID, MessageKindContextRefresh, summary.ID,
+	).Scan(&msgCount, &earlierCount); err != nil {
 		return fmt.Errorf("count workroom messages: %w", err)
 	}
 	summary.MessageCount = msgCount
+	summary.EarlierMessageCount = earlierCount
 
 	rows, err := s.db.Query(
 		`SELECT room_id, coworker_id, scope_root, display_name, title, avatar, color,
@@ -539,7 +633,8 @@ func scanWorkroomSummary(sc rowScanner) (protocol.WorkroomSummary, error) {
 		&w.ID, &w.Title, &w.Goal, &w.Status, &w.PauseReason, &w.LeadCoworkerID,
 		&wsJSON, &w.MaxAutonomousTurns, &w.SoftEscalateTurns,
 		&w.AutonomousTurnsSinceOwner, &needsOwner, &autoRotate,
-		&w.CompletionSummary, &w.CreatedAt, &w.UpdatedAt, &w.ArchivedAt,
+		&w.CompletionSummary, &w.FeedEpochMsgID, &w.FeedEpochCount,
+		&w.CreatedAt, &w.UpdatedAt, &w.ArchivedAt,
 	); err != nil {
 		return protocol.WorkroomSummary{}, err
 	}

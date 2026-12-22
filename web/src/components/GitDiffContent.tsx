@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import { RefreshCw } from "lucide-react";
 import type { HydraClient, GitDiffResponse } from "@hydra/protocol";
 import { shortenPath } from "../views/sorting.js";
@@ -16,6 +17,20 @@ export function GitDiffContent({ client, machineId, projectPath }: Props) {
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState("");
   const reqSeqRef = useRef(0);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+
+  const diffLines = useMemo(
+    () => (data?.unified_diff ? data.unified_diff.split("\n") : []),
+    [data?.unified_diff]
+  );
+
+  const diffVirtualizer = useVirtualizer({
+    count: diffLines.length,
+    getScrollElement: () => scrollContainerRef.current,
+    estimateSize: () => 20,
+    overscan: 25,
+    initialRect: { width: 900, height: 700 },
+  });
 
   const loadDiff = useCallback(async () => {
     const reqId = ++reqSeqRef.current;
@@ -65,7 +80,10 @@ export function GitDiffContent({ client, machineId, projectPath }: Props) {
         </button>
       </div>
 
-      <div className="flex-1 min-h-0 overflow-auto p-4 space-y-4 font-mono text-xs">
+      <div
+        ref={scrollContainerRef}
+        className="flex-1 min-h-0 overflow-auto p-4 space-y-4 font-mono text-xs"
+      >
         {err && (
           <div
             role="alert"
@@ -91,26 +109,47 @@ export function GitDiffContent({ client, machineId, projectPath }: Props) {
                 </pre>
               </section>
             )}
-            {data.unified_diff && (
+            {diffLines.length > 0 && (
               <section>
                 <h3 className="text-fg-muted mb-1.5 text-[11px]">git diff</h3>
                 <div className="rounded-lg border border-line-subtle bg-code p-3 overflow-x-auto leading-5">
-                  {data.unified_diff.split("\n").map((line, i) => (
-                    <div
-                      key={i}
-                      className={
-                        line.startsWith("+") && !line.startsWith("+++")
-                          ? "text-diff-add bg-diff-add-bg px-1 -mx-1 rounded-xs"
-                          : line.startsWith("-") && !line.startsWith("---")
-                            ? "text-diff-del bg-diff-del-bg px-1 -mx-1 rounded-xs"
-                            : line.startsWith("@@")
-                              ? "text-diff-hunk bg-diff-hunk-bg px-1 -mx-1 rounded-xs"
-                              : "text-code-fg"
-                      }
-                    >
-                      {line || " "}
-                    </div>
-                  ))}
+                  <div
+                    style={{
+                      height: `${diffVirtualizer.getTotalSize()}px`,
+                      width: "100%",
+                      position: "relative",
+                      flexShrink: 0,
+                    }}
+                  >
+                    {diffVirtualizer.getVirtualItems().map((vRow) => {
+                      const line = diffLines[vRow.index] ?? "";
+                      return (
+                        <div
+                          key={vRow.key}
+                          data-index={vRow.index}
+                          ref={diffVirtualizer.measureElement}
+                          style={{
+                            position: "absolute",
+                            top: 0,
+                            left: 0,
+                            width: "100%",
+                            transform: `translateY(${vRow.start}px)`,
+                          }}
+                          className={`whitespace-pre ${
+                            line.startsWith("+") && !line.startsWith("+++")
+                              ? "text-diff-add bg-diff-add-bg px-1 -mx-1 rounded-xs"
+                              : line.startsWith("-") && !line.startsWith("---")
+                                ? "text-diff-del bg-diff-del-bg px-1 -mx-1 rounded-xs"
+                                : line.startsWith("@@")
+                                  ? "text-diff-hunk bg-diff-hunk-bg px-1 -mx-1 rounded-xs"
+                                  : "text-code-fg"
+                          }`}
+                        >
+                          {line || " "}
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
               </section>
             )}

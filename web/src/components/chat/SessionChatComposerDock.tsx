@@ -225,7 +225,7 @@ export function SessionChatComposerDock({
 
   return (
     <div
-      className={`shrink-0 border-t border-line-subtle bg-surface-subtle/95 backdrop-blur px-3 pt-2 safe-pb transition ${
+      className={`shrink-0 border-t border-line-subtle bg-surface-subtle px-3 pt-2 safe-pb transition ${
         dragActive ? "ring-2 ring-inset ring-accent bg-accent-subtle" : ""
       }`}
       onDragOver={(e) => {

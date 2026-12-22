@@ -1,6 +1,7 @@
 import type { SignedWriteEnvelope } from "./types.js";
 
 const MAX_CANONICAL_JSON_DEPTH = 64;
+const TEXT_ENCODER = new TextEncoder();
 
 function resolveToJSON(val: unknown): unknown {
   if (
@@ -99,5 +100,5 @@ export function canonicalWriteBytes(
     `,"payload":${payloadJSON}` +
     `,"req_id":${JSON.stringify(env.req_id)}}`;
 
-  return new TextEncoder().encode(canonical);
+  return TEXT_ENCODER.encode(canonical);
 }

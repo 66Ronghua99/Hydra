@@ -26,7 +26,9 @@ import {
   applyWorkroomMessageToList,
   markRoomMessageSeen,
   mergePostMessageWorkroomSnapshot,
+  mergeReferencedMessages,
   mergeWorkroomInList,
+  mergeWorkroomSummary,
 } from "../components/coworkers/coworkersState.js";
 import { groupWorkroomsByAttention } from "../components/coworkers/coworkerUtils.js";
 import { countNeedsBossWorkrooms } from "./useCoworkerNotifications.js";
@@ -165,6 +167,7 @@ export interface CoworkersEventHandlers {
       | ((prev: WorkroomSummary | null) => WorkroomSummary | null)
   ) => void;
   setMessages: (updater: (prev: WorkroomMessage[]) => WorkroomMessage[]) => void;
+  onWorkroomEpochAdvanced?: (roomId: string, nextEpochMsgId: number) => void;
 }
 
 export function dispatchCoworkersEventFrame(
@@ -205,7 +208,12 @@ export function dispatchCoworkersEventFrame(
     handlers.markWorkroomsInitialized(activeMachineId);
     handlers.setWorkrooms((prev) => mergeWorkroomInList(prev, updatedRoom));
     if (handlers.getSelectedWorkroomId() === updatedRoom.id) {
-      handlers.setSelectedWorkroomDetail(updatedRoom);
+      handlers.setSelectedWorkroomDetail((prev) =>
+        prev && prev.id === updatedRoom.id ? mergeWorkroomSummary(prev, updatedRoom) : updatedRoom
+      );
+      if ((updatedRoom.feed_epoch_msg_id ?? 0) > 0) {
+        handlers.onWorkroomEpochAdvanced?.(updatedRoom.id, updatedRoom.feed_epoch_msg_id!);
+      }
     }
     return true;
   }
@@ -323,6 +331,12 @@ export async function fetchWorkroomDetail(opts: {
   roomId: string;
   silent?: boolean;
   getMessages?: () => ReadonlyArray<WorkroomMessage>;
+  getAppliedEpochMsgId?: (roomId: string) => number;
+  setAppliedEpochMsgId?: (roomId: string, epochMsgId: number) => void;
+  setHistoryExpanded?: (expanded: boolean) => void;
+  setReferencedMessagesById?: (
+    updater: (prev: Record<number, WorkroomMessage>) => Record<number, WorkroomMessage>
+  ) => void;
   refs: Pick<
     CoworkersLoadRefs,
     | "unmountedRef"
@@ -349,6 +363,10 @@ export async function fetchWorkroomDetail(opts: {
     roomId,
     silent = false,
     getMessages,
+    getAppliedEpochMsgId,
+    setAppliedEpochMsgId,
+    setHistoryExpanded,
+    setReferencedMessagesById,
     refs,
     recordSeenMessages,
     setLoadingRoom,
@@ -390,25 +408,49 @@ export async function fetchWorkroomDetail(opts: {
       }
     } else if (resp.payload) {
       const loadedMsgs = resp.payload.messages ?? [];
+      const loadedRoom = resp.payload.workroom;
+      const nextEpoch = loadedRoom.feed_epoch_msg_id ?? 0;
+      const prevEpoch = getAppliedEpochMsgId?.(roomId) ?? 0;
+      const epochAdvanced = nextEpoch > prevEpoch;
+      setAppliedEpochMsgId?.(roomId, Math.max(prevEpoch, nextEpoch));
+
       recordSeenMessages(roomId, loadedMsgs);
       refs.workroomsInitializedForMachineRef.current = activeMachineId;
-      setSelectedWorkroomDetail(resp.payload.workroom);
+      setSelectedWorkroomDetail(loadedRoom);
+      if (resp.payload.referenced_messages && resp.payload.referenced_messages.length > 0) {
+        setReferencedMessagesById?.((prev) =>
+          mergeReferencedMessages(prev, resp.payload!.referenced_messages)
+        );
+      }
+
       const prevSameRoom = (getMessages?.() ?? []).filter((m) => m.room_id === roomId);
-      setMessages((prev) =>
-        mergeWorkroomMessages(
-          prev.filter((m) => m.room_id === roomId),
-          loadedMsgs
-        )
-      );
-      setHasMoreMessages((prevHasMore) =>
-        computeMergedHasMore(
-          prevSameRoom,
-          loadedMsgs,
-          prevHasMore,
-          Boolean(resp.payload!.has_more)
-        )
-      );
-      setWorkrooms((prev) => mergeWorkroomInList(prev, resp.payload!.workroom));
+      if (epochAdvanced) {
+        // New Refresh All epoch occurred (locally or while disconnected): switch atomically to new cycle.
+        setHistoryExpanded?.(false);
+        setMessages((prev) =>
+          mergeWorkroomMessages(
+            prev.filter((m) => m.room_id === roomId && m.id > nextEpoch),
+            loadedMsgs
+          )
+        );
+        setHasMoreMessages(Boolean(resp.payload.has_more));
+      } else {
+        setMessages((prev) =>
+          mergeWorkroomMessages(
+            prev.filter((m) => m.room_id === roomId),
+            loadedMsgs
+          )
+        );
+        setHasMoreMessages((prevHasMore) =>
+          computeMergedHasMore(
+            prevSameRoom,
+            loadedMsgs,
+            prevHasMore,
+            Boolean(resp.payload!.has_more)
+          )
+        );
+      }
+      setWorkrooms((prev) => mergeWorkroomInList(prev, loadedRoom));
     }
   } catch (e: unknown) {
     if (
@@ -438,29 +480,39 @@ export async function fetchOlderWorkroomMessages(opts: {
   roomId: string | null;
   loadingMoreMessages: boolean;
   messages: ReadonlyArray<WorkroomMessage>;
+  feedEpochMsgId?: number;
   refs: Pick<CoworkersLoadRefs, "unmountedRef" | "loadMoreSeqRef" | "selectedWorkroomIdRef">;
   recordSeenMessages: (roomId: string, list: ReadonlyArray<Pick<WorkroomMessage, "id">>) => void;
   setLoadingMoreMessages: (loading: boolean) => void;
   setMessages: (updater: (prev: WorkroomMessage[]) => WorkroomMessage[]) => void;
   setHasMoreMessages: (hasMore: boolean) => void;
-}): Promise<void> {
+  setHistoryExpanded?: (expanded: boolean) => void;
+  setReferencedMessagesById?: (
+    updater: (prev: Record<number, WorkroomMessage>) => Record<number, WorkroomMessage>
+  ) => void;
+}): Promise<WorkroomMessage[]> {
   const {
     client,
     activeMachineId,
     roomId,
     loadingMoreMessages,
     messages,
+    feedEpochMsgId = 0,
     refs,
     recordSeenMessages,
     setLoadingMoreMessages,
     setMessages,
     setHasMoreMessages,
+    setHistoryExpanded,
+    setReferencedMessagesById,
   } = opts;
-  if (!activeMachineId || !roomId || loadingMoreMessages || messages.length === 0) {
-    return;
+  if (!activeMachineId || !roomId || loadingMoreMessages) {
+    return [];
   }
-  const oldestId = messages[0]?.id;
-  if (!oldestId) return;
+  // Empty current cycle boundary (#694): when current epoch has 0 messages,
+  // expand history using `before_msg_id = workroom.feed_epoch_msg_id`.
+  const oldestId = messages[0]?.id ?? (feedEpochMsgId > 0 ? feedEpochMsgId : 0);
+  if (!oldestId) return [];
   const seq = ++refs.loadMoreSeqRef.current;
   setLoadingMoreMessages(true);
   try {
@@ -474,14 +526,27 @@ export async function fetchOlderWorkroomMessages(opts: {
       refs.loadMoreSeqRef.current !== seq ||
       refs.selectedWorkroomIdRef.current !== roomId
     ) {
-      return;
+      return [];
     }
     if (!resp.error && resp.payload) {
       const older = resp.payload.messages ?? [];
       recordSeenMessages(roomId, older);
+      if (resp.payload.referenced_messages && resp.payload.referenced_messages.length > 0) {
+        setReferencedMessagesById?.((prev) =>
+          mergeReferencedMessages(prev, resp.payload!.referenced_messages)
+        );
+      }
       setMessages((prev) => mergeOlderWorkroomMessages(prev, older));
       setHasMoreMessages(Boolean(resp.payload.has_more));
+      if (
+        feedEpochMsgId > 0 &&
+        (oldestId <= feedEpochMsgId || older.some((m) => m.id <= feedEpochMsgId))
+      ) {
+        setHistoryExpanded?.(true);
+      }
+      return older;
     }
+    return [];
   } finally {
     if (
       !refs.unmountedRef.current &&
@@ -542,6 +607,10 @@ export function useCoworkersData({
     }
   );
   const [messages, setMessages] = useState<WorkroomMessage[]>(initialMessages ?? []);
+  const [referencedMessagesById, setReferencedMessagesById] = useState<
+    Record<number, WorkroomMessage>
+  >({});
+  const [historyExpanded, setHistoryExpanded] = useState(false);
   const [hasMoreMessages, setHasMoreMessages] = useState(false);
   const [loadingRoom, setLoadingRoom] = useState(false);
   const [loadingMoreMessages, setLoadingMoreMessages] = useState(false);
@@ -554,6 +623,19 @@ export function useCoworkersData({
   selectedWorkroomIdRef.current = selectedWorkroomId;
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
+  const appliedEpochByRoomRef = useRef<Map<string, number>>(
+    (() => {
+      const map = new Map<string, number>();
+      if (initialWorkrooms) {
+        for (const r of initialWorkrooms) {
+          if ((r.feed_epoch_msg_id ?? 0) > 0) {
+            map.set(r.id, r.feed_epoch_msg_id!);
+          }
+        }
+      }
+      return map;
+    })()
+  );
   const prevSnapshotSyncGenRef = useRef(syncGeneration);
   const prevRoomSyncGenRef = useRef(syncGeneration);
   const unmountedRef = useRef(false);
@@ -637,6 +719,17 @@ export function useCoworkersData({
     });
   }, [client, activeMachineId, isOnline]);
 
+  const applyEpochAdvanceIfNewer = useCallback((roomId: string, nextEpochMsgId: number) => {
+    const prevEpoch = appliedEpochByRoomRef.current.get(roomId) ?? 0;
+    if (nextEpochMsgId <= prevEpoch) return;
+    appliedEpochByRoomRef.current.set(roomId, nextEpochMsgId);
+    if (selectedWorkroomIdRef.current === roomId) {
+      setMessages((prev) => prev.filter((m) => m.id > nextEpochMsgId));
+      setHistoryExpanded(false);
+      setHasMoreMessages(false);
+    }
+  }, []);
+
   const loadWorkroomDetail = useCallback(
     async (roomId: string, opts?: LoadWorkroomDetailOptions) => {
       await fetchWorkroomDetail({
@@ -646,6 +739,12 @@ export function useCoworkersData({
         roomId,
         silent: opts?.silent,
         getMessages: () => messagesRef.current,
+        getAppliedEpochMsgId: (id) => appliedEpochByRoomRef.current.get(id) ?? 0,
+        setAppliedEpochMsgId: (id, epochId) => {
+          appliedEpochByRoomRef.current.set(id, epochId);
+        },
+        setHistoryExpanded,
+        setReferencedMessagesById,
         refs: {
           unmountedRef,
           loadRoomSeqRef,
@@ -666,13 +765,16 @@ export function useCoworkersData({
     [client, activeMachineId, isOnline, recordSeenMessages]
   );
 
+  const selectedWorkroomEpochMsgId = selectedWorkroom?.feed_epoch_msg_id ?? 0;
+
   const handleLoadMoreMessages = useCallback(async () => {
     await fetchOlderWorkroomMessages({
       client,
       activeMachineId,
       roomId: selectedWorkroomId,
       loadingMoreMessages,
-      messages,
+      messages: messagesRef.current,
+      feedEpochMsgId: selectedWorkroomEpochMsgId,
       refs: {
         unmountedRef,
         loadMoreSeqRef,
@@ -682,8 +784,24 @@ export function useCoworkersData({
       setLoadingMoreMessages,
       setMessages,
       setHasMoreMessages,
+      setHistoryExpanded,
+      setReferencedMessagesById,
     });
-  }, [client, activeMachineId, selectedWorkroomId, loadingMoreMessages, messages, recordSeenMessages]);
+  }, [
+    client,
+    activeMachineId,
+    selectedWorkroomId,
+    loadingMoreMessages,
+    selectedWorkroomEpochMsgId,
+    recordSeenMessages,
+  ]);
+
+  const handleCollapseHistory = useCallback(() => {
+    if (selectedWorkroomEpochMsgId <= 0) return;
+    setMessages((prev) => prev.filter((m) => m.id > selectedWorkroomEpochMsgId));
+    setHistoryExpanded(false);
+    setHasMoreMessages(false);
+  }, [selectedWorkroomEpochMsgId]);
 
   // Initial load on machine change / reconnect
   useEffect(() => {
@@ -743,19 +861,25 @@ export function useCoworkersData({
         setWorkrooms,
         setSelectedWorkroomDetail,
         setMessages,
+        onWorkroomEpochAdvanced: applyEpochAdvanceIfNewer,
       });
     });
-  }, [client, activeMachineId]);
+  }, [client, activeMachineId, applyEpochAdvanceIfNewer]);
 
   const handleWorkroomUpdated = useCallback(
     (updated: WorkroomSummary) => {
       workroomsInitializedForMachineRef.current = activeMachineId;
       setWorkrooms((prev) => mergeWorkroomInList(prev, updated));
       if (selectedWorkroomIdRef.current === updated.id) {
-        setSelectedWorkroomDetail(updated);
+        setSelectedWorkroomDetail((prev) =>
+          prev && prev.id === updated.id ? mergeWorkroomSummary(prev, updated) : updated
+        );
+        if ((updated.feed_epoch_msg_id ?? 0) > 0) {
+          applyEpochAdvanceIfNewer(updated.id, updated.feed_epoch_msg_id!);
+        }
       }
     },
-    [activeMachineId]
+    [activeMachineId, applyEpochAdvanceIfNewer]
   );
 
   const handleMessagePosted = useCallback(
@@ -816,6 +940,8 @@ export function useCoworkersData({
       loadMoreSeqRef.current += 1;
       setSelectedWorkroomDetail(null);
       setMessages([]);
+      setReferencedMessagesById({});
+      setHistoryExpanded(false);
       setHasMoreMessages(false);
       setLoadingMoreMessages(false);
       setRoomActionErr("");
@@ -838,6 +964,8 @@ export function useCoworkersData({
     selectedWorkroomId,
     selectedWorkroom,
     messages,
+    referencedMessagesById,
+    historyExpanded,
     hasMoreMessages,
     loadingRoom,
     loadingMoreMessages,
@@ -847,6 +975,7 @@ export function useCoworkersData({
     loadAll,
     loadWorkroomDetail,
     handleLoadMoreMessages,
+    handleCollapseHistory,
     handleWorkroomUpdated,
     handleMessagePosted,
     handleWorkroomCreated,

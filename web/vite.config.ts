@@ -26,11 +26,34 @@ export default defineConfig({
   resolve: {
     alias: {
       "@hydra/protocol": path.resolve(__dirname, "../packages/protocol-ts/src/index.ts"),
+      // Deduplicate KaTeX (mermaid depends on katex@0.16 while web uses katex@0.19).
+      katex: path.resolve(__dirname, "node_modules/katex"),
     },
   },
   build: {
     outDir,
     emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          // Deduplicate KaTeX (imported by both katexLoader and mermaid) into a single shared chunk.
+          if (id.includes("/node_modules/katex/") || id.includes("/node_modules/.pnpm/katex@")) {
+            return "katex-vendor";
+          }
+          if (
+            id.includes("/node_modules/react-markdown/") ||
+            id.includes("/node_modules/remark-") ||
+            id.includes("/node_modules/micromark") ||
+            id.includes("/node_modules/mdast-") ||
+            id.includes("/node_modules/hast-") ||
+            id.includes("/node_modules/unified/")
+          ) {
+            return "markdown-vendor";
+          }
+          return undefined;
+        },
+      },
+    },
   },
   server: {
     proxy: {

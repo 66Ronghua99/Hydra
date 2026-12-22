@@ -181,6 +181,128 @@ func (s *Store) ListMessages(roomID string, beforeMsgID, afterMsgID int64, limit
 	return msgs, hasMore, nil
 }
 
+const (
+	// MaxReferencedMessages caps cross-page referenced_messages returned by GetWorkroom.
+	MaxReferencedMessages = 50
+	// MaxReferencedPreviewBytes caps referenced_messages[i].BodyMD to prevent payload amplification.
+	MaxReferencedPreviewBytes = 512
+)
+
+// ListMessagesInEpoch returns the latest `limit` messages strictly after `epochMsgID`
+// ordered ascending by id, with hasMore indicating whether earlier messages exist
+// within the same epoch (`id > epochMsgID`).
+func (s *Store) ListMessagesInEpoch(roomID string, epochMsgID int64, limit int) ([]protocol.WorkroomMessage, bool, error) {
+	if err := ValidateRoomID(roomID); err != nil {
+		return nil, false, err
+	}
+	if epochMsgID <= 0 {
+		return s.ListMessages(roomID, 0, 0, limit)
+	}
+	if limit <= 0 {
+		limit = DefaultMessagePageLimit
+	}
+	if limit > MaxMessagePageLimit {
+		limit = MaxMessagePageLimit
+	}
+	fetchLimit := limit + 1
+
+	rows, err := s.db.Query(
+		`SELECT id, room_id, sender_type, sender_id, recipients_json, kind, ref_msg_id, body_md, attachments_json, created_at
+		 FROM workroom_messages
+		 WHERE room_id = ? AND id > ?
+		 ORDER BY id DESC
+		 LIMIT ?`,
+		roomID, epochMsgID, fetchLimit,
+	)
+	if err != nil {
+		return nil, false, fmt.Errorf("list workroom epoch messages: %w", err)
+	}
+	defer rows.Close()
+
+	msgs := make([]protocol.WorkroomMessage, 0, limit)
+	for rows.Next() {
+		m, err := scanWorkroomMessage(rows)
+		if err != nil {
+			return nil, false, fmt.Errorf("scan workroom message: %w", err)
+		}
+		msgs = append(msgs, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, fmt.Errorf("iterate workroom epoch messages: %w", err)
+	}
+
+	hasMore := false
+	if len(msgs) > limit {
+		hasMore = true
+		msgs = msgs[:limit]
+	}
+	for i, j := 0, len(msgs)-1; i < j; i, j = i+1, j-1 {
+		msgs[i], msgs[j] = msgs[j], msgs[i]
+	}
+	return msgs, hasMore, nil
+}
+
+// ListReferencedMessagePreviews fetches truncated preview stubs for cross-page ref_msg_id targets
+// strictly scoped to roomID and excluding context_refresh markers.
+// Callers must pass only server-derived IDs from the returned page's messages.
+func (s *Store) ListReferencedMessagePreviews(roomID string, rawIDs []int64) ([]protocol.WorkroomMessage, error) {
+	if err := ValidateRoomID(roomID); err != nil {
+		return nil, err
+	}
+	seen := make(map[int64]struct{}, len(rawIDs))
+	ids := make([]int64, 0, min(len(rawIDs), MaxReferencedMessages))
+	for _, id := range rawIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+		if len(ids) >= MaxReferencedMessages {
+			break
+		}
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+	args := make([]any, 0, 2+len(ids))
+	args = append(args, roomID, MessageKindContextRefresh)
+	for _, id := range ids {
+		args = append(args, id)
+	}
+
+	rows, err := s.db.Query(
+		`SELECT id, room_id, sender_type, sender_id, recipients_json, kind, ref_msg_id, body_md, attachments_json, created_at
+		 FROM workroom_messages
+		 WHERE room_id = ? AND kind != ? AND id IN (`+placeholders+`)
+		 ORDER BY id ASC`,
+		args...,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list referenced workroom messages: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]protocol.WorkroomMessage, 0, len(ids))
+	for rows.Next() {
+		m, err := scanWorkroomMessage(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan referenced workroom message: %w", err)
+		}
+		m.BodyMD = truncateUTF8Bytes(m.BodyMD, MaxReferencedPreviewBytes)
+		m.Attachments = nil
+		out = append(out, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate referenced workroom messages: %w", err)
+	}
+	return out, nil
+}
+
 // ListHistoryForCoworker returns read-only paginated Workroom timeline messages
 // for a coworker, excluding context_refresh markers, ordered ascending by id.
 func (s *Store) ListHistoryForCoworker(roomID string, beforeMsgID int64, senderID string, limit int) ([]protocol.WorkroomMessage, bool, error) {

@@ -128,7 +128,7 @@ export function ProjectDetailView({
   return (
     <div className="max-w-3xl mx-auto">
       {/* Sticky Project Header + Agent Filter Bar */}
-      <div className="sticky top-0 z-20 border-b border-line-subtle bg-canvas/92 backdrop-blur px-3 py-3 md:px-6 space-y-2.5">
+      <div className="sticky top-0 z-20 border-b border-line-subtle bg-canvas px-3 py-3 md:px-6 space-y-2.5">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
             <button

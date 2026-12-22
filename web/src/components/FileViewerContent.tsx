@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import { Check, Code2, Copy, Eye, Plus, RefreshCw } from "lucide-react";
 import type {
   HydraClient,
@@ -44,7 +45,7 @@ export function FileViewerContent({
   const [copied, setCopied] = useState(false);
   const [attached, setAttached] = useState(false);
 
-  const lineRef = useRef<HTMLDivElement | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const reqSeqRef = useRef(0);
   const attachedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -112,16 +113,36 @@ export function FileViewerContent({
     void loadFile();
   }, [loadFile]);
 
+  const lines = useMemo(
+    () =>
+      activeFile && !isBinaryMedia && !isUnsupportedBinary ? activeFile.content.split("\n") : [],
+    [activeFile, isBinaryMedia, isUnsupportedBinary]
+  );
+
+  const showRawLines =
+    Boolean(activeFile) &&
+    !isUnsupportedBinary &&
+    !showMediaPreview &&
+    !(previewKind === "markdown" && previewMode);
+
+  const lineVirtualizer = useVirtualizer({
+    count: showRawLines ? lines.length : 0,
+    getScrollElement: () => scrollContainerRef.current,
+    estimateSize: () => 20,
+    overscan: 25,
+    initialRect: { width: 900, height: 700 },
+  });
+
   useEffect(() => {
     if (
-      lineRef.current &&
-      (!isPreviewableText || !previewMode) &&
-      !isBinaryMedia &&
-      !isUnsupportedBinary
+      showRawLines &&
+      highlightStart !== undefined &&
+      highlightStart >= 1 &&
+      highlightStart <= lines.length
     ) {
-      lineRef.current.scrollIntoView({ block: "center" });
+      lineVirtualizer.scrollToIndex(highlightStart - 1, { align: "center" });
     }
-  }, [activeFile, highlightStart, isPreviewableText, previewMode, isBinaryMedia, isUnsupportedBinary]);
+  }, [activeFile, highlightStart, lines.length, lineVirtualizer, showRawLines]);
 
   const copyContent = async () => {
     if (!activeFile || isBinaryMedia || isUnsupportedBinary) return;
@@ -133,9 +154,6 @@ export function FileViewerContent({
       // ignore clipboard errors
     }
   };
-
-  const lines =
-    activeFile && !isBinaryMedia && !isUnsupportedBinary ? activeFile.content.split("\n") : [];
 
   return (
     <div className="flex flex-col h-full bg-canvas">
@@ -230,6 +248,7 @@ export function FileViewerContent({
 
       {/* Scrollable File Body */}
       <div
+        ref={scrollContainerRef}
         className={`flex-1 min-h-0 ${
           showMediaPreview ? "flex flex-col overflow-hidden" : "overflow-auto"
         }`}
@@ -287,29 +306,47 @@ export function FileViewerContent({
               </div>
             ) : (
               <div className="min-h-full bg-code py-3 font-mono text-xs leading-5">
-                {lines.map((line, i) => {
-                  const num = i + 1;
-                  const highlighted =
-                    highlightStart !== undefined &&
-                    num >= highlightStart &&
-                    num <= (highlightEnd ?? highlightStart);
-                  return (
-                    <div
-                      key={num}
-                      ref={num === highlightStart ? lineRef : undefined}
-                      className={`flex gap-4 px-3 ${
-                        highlighted ? "bg-accent-subtle border-l-2 border-accent" : ""
-                      }`}
-                    >
-                      <span className="w-10 shrink-0 select-none text-right tabular-nums text-fg-faint">
-                        {num}
-                      </span>
-                      <span className="whitespace-pre-wrap break-all text-code-fg">
-                        {line || " "}
-                      </span>
-                    </div>
-                  );
-                })}
+                <div
+                  style={{
+                    height: `${lineVirtualizer.getTotalSize()}px`,
+                    width: "100%",
+                    position: "relative",
+                    flexShrink: 0,
+                  }}
+                >
+                  {lineVirtualizer.getVirtualItems().map((vRow) => {
+                    const num = vRow.index + 1;
+                    const line = lines[vRow.index] ?? "";
+                    const highlighted =
+                      highlightStart !== undefined &&
+                      num >= highlightStart &&
+                      num <= (highlightEnd ?? highlightStart);
+                    return (
+                      <div
+                        key={vRow.key}
+                        data-index={vRow.index}
+                        ref={lineVirtualizer.measureElement}
+                        style={{
+                          position: "absolute",
+                          top: 0,
+                          left: 0,
+                          width: "100%",
+                          transform: `translateY(${vRow.start}px)`,
+                        }}
+                        className={`flex gap-4 px-3 ${
+                          highlighted ? "bg-accent-subtle border-l-2 border-accent" : ""
+                        }`}
+                      >
+                        <span className="w-10 shrink-0 select-none text-right tabular-nums text-fg-faint">
+                          {num}
+                        </span>
+                        <span className="whitespace-pre-wrap break-all text-code-fg">
+                          {line || " "}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             )}
           </>

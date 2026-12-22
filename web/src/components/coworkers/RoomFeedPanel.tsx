@@ -1,5 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, ChevronDown, ChevronUp, Loader2 } from "lucide-react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import { ArrowDown, ChevronDown, ChevronUp, History, Loader2, RefreshCw } from "lucide-react";
 import {
   ActionAcknowledgeWorkroom,
   ActionArchiveWorkroom,
@@ -39,7 +40,10 @@ import {
   resolveComposerRecipients,
   shouldShowWorkroomActionBanner,
 } from "./roomFeedHelpers.js";
-import { useRoomFeedScrollNavigation } from "./useRoomFeedScrollNavigation.js";
+import {
+  useRoomFeedScrollNavigation,
+  type RoomFeedVirtualizerBridge,
+} from "./useRoomFeedScrollNavigation.js";
 import { RoomFeedBanners, type WorkroomBannerActionKind } from "./RoomFeedBanners.js";
 import { RoomFeedMessageCard } from "./RoomFeedMessageCard.js";
 import { RoomFeedComposer } from "./RoomFeedComposer.js";
@@ -51,14 +55,148 @@ export interface RoomFeedPanelProps {
   machineId: string;
   workroom: WorkroomSummary;
   messages: ReadonlyArray<WorkroomMessage>;
+  referencedMessagesById?: Readonly<Record<number, WorkroomMessage>>;
+  historyExpanded?: boolean;
   hasMore?: boolean;
   loadingMore?: boolean;
   writesDisabled?: boolean;
   onLoadMore?: () => void;
+  onCollapseHistory?: () => void;
   onMessagePosted?: (resp: PostWorkroomMessageResponse) => void;
   onWorkroomUpdated?: (room: WorkroomSummary) => void;
   onOpenFileLink?: (link: ParsedFileLink) => void;
   onRequestUnlock: () => void;
+}
+
+function estimateRoomMessageHeight(msg: WorkroomMessage | undefined): number {
+  if (!msg) return 110;
+  if (msg.kind === "context_refresh") {
+    return msg.sender_type === "system" ? 34 : 44;
+  }
+  const len = msg.body_md.length;
+  const attExtra = msg.attachments && msg.attachments.length > 0 ? 36 : 0;
+  const refExtra = msg.ref_msg_id ? 48 : 0;
+  return Math.min(620, Math.max(88, 64 + Math.ceil(len / 95) * 22 + attExtra + refExtra));
+}
+
+interface VirtualizedRoomMessagesProps {
+  messages: ReadonlyArray<WorkroomMessage>;
+  timelineRef: React.MutableRefObject<HTMLDivElement | null>;
+  virtualizerBridgeRef: React.MutableRefObject<RoomFeedVirtualizerBridge | null>;
+  onVirtualSizeChange: () => void;
+  renderCard: (msg: WorkroomMessage) => React.ReactNode;
+}
+
+function VirtualizedRoomMessages({
+  messages,
+  timelineRef,
+  virtualizerBridgeRef,
+  onVirtualSizeChange,
+  renderCard,
+}: VirtualizedRoomMessagesProps) {
+  const virtualizer = useVirtualizer({
+    count: messages.length,
+    getScrollElement: () => timelineRef.current,
+    estimateSize: (index) => estimateRoomMessageHeight(messages[index]),
+    getItemKey: (index) => messages[index]?.id ?? index,
+    overscan: 8,
+    gap: 12,
+    initialRect: { width: 800, height: 700 },
+  });
+
+  // Compensate scrollTop when above-viewport cards expand/collapse (e.g., CodeBlock,
+  // context_refresh summary, KaTeX/Mermaid/image async layout).
+  virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) => {
+    return item.start < (instance.scrollOffset ?? 0);
+  };
+
+  virtualizerBridgeRef.current = {
+    getVisibleIndexRange: () => {
+      const items = virtualizer.getVirtualItems();
+      if (items.length === 0) return null;
+      const el = timelineRef.current;
+      const scrollTop = el?.scrollTop ?? 0;
+      const scrollBottom = scrollTop + (el?.clientHeight ?? 700);
+      let startIndex = items[0]!.index;
+      let endIndex = items[items.length - 1]!.index;
+      for (let i = 0; i < items.length; i++) {
+        if (items[i]!.end > scrollTop) {
+          startIndex = items[i]!.index;
+          break;
+        }
+      }
+      for (let i = items.length - 1; i >= 0; i--) {
+        if (items[i]!.start < scrollBottom) {
+          endIndex = items[i]!.index;
+          break;
+        }
+      }
+      return { startIndex, endIndex };
+    },
+    getFirstVisibleAnchor: () => {
+      const items = virtualizer.getVirtualItems();
+      if (items.length === 0) return null;
+      const scrollTop = timelineRef.current?.scrollTop ?? 0;
+      const first = items.find((item) => item.end > scrollTop) ?? items[0]!;
+      const msg = messages[first.index];
+      if (!msg) return null;
+      return {
+        msgId: msg.id,
+        offsetInItem: Math.max(0, scrollTop - first.start),
+      };
+    },
+    scrollToIndex: (index, opts) => {
+      virtualizer.scrollToIndex(index, opts);
+    },
+    measure: () => {
+      virtualizer.measure();
+    },
+  };
+
+  useEffect(() => {
+    return () => {
+      virtualizerBridgeRef.current = null;
+    };
+  }, [virtualizerBridgeRef]);
+
+  const virtualItems = virtualizer.getVirtualItems();
+  const totalSize = virtualizer.getTotalSize();
+
+  useLayoutEffect(() => {
+    onVirtualSizeChange();
+  }, [totalSize, onVirtualSizeChange]);
+
+  return (
+    <div
+      style={{
+        height: `${totalSize}px`,
+        width: "100%",
+        position: "relative",
+        flexShrink: 0,
+      }}
+    >
+      {virtualItems.map((vItem) => {
+        const msg = messages[vItem.index];
+        if (!msg) return null;
+        return (
+          <div
+            key={vItem.key}
+            data-index={vItem.index}
+            ref={virtualizer.measureElement}
+            style={{
+              position: "absolute",
+              top: 0,
+              left: 0,
+              width: "100%",
+              transform: `translateY(${vItem.start}px)`,
+            }}
+          >
+            {renderCard(msg)}
+          </div>
+        );
+      })}
+    </div>
+  );
 }
 
 interface RoomFeedComposerContainerProps {
@@ -486,10 +624,13 @@ function RoomFeedPanelInner({
   machineId,
   workroom,
   messages,
+  referencedMessagesById,
+  historyExpanded = false,
   hasMore = false,
   loadingMore = false,
   writesDisabled = false,
   onLoadMore,
+  onCollapseHistory,
   onMessagePosted,
   onWorkroomUpdated,
   onOpenFileLink,
@@ -499,22 +640,35 @@ function RoomFeedPanelInner({
   const [expandedRefreshes, setExpandedRefreshes] = useState<Record<number, boolean>>({});
   const [bannerBusy, setBannerBusy] = useState<WorkroomBannerActionKind | null>(null);
   const [bannerError, setBannerError] = useState("");
+  const [refNotice, setRefNotice] = useState("");
 
   const activeRoomIdRef = useRef<string>(workroom.id);
   activeRoomIdRef.current = workroom.id;
   const unmountedRef = useRef<boolean>(false);
   const quoteHandlerRef = useRef<((msg: WorkroomMessage) => void) | null>(null);
+  const pendingJumpRefIdRef = useRef<number | null>(null);
+  const refNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     unmountedRef.current = false;
     return () => {
       unmountedRef.current = true;
+      if (refNoticeTimerRef.current !== null) {
+        clearTimeout(refNoticeTimerRef.current);
+        refNoticeTimerRef.current = null;
+      }
     };
   }, []);
+
+  const feedEpochMsgId = workroom.feed_epoch_msg_id ?? 0;
+  const feedEpochCount = workroom.feed_epoch_count ?? 0;
+  const earlierMessageCount = workroom.earlier_message_count ?? 0;
+  const currentCycleNum = feedEpochCount + 1;
 
   const {
     timelineRef,
     msgNodeRefs,
+    virtualizerBridgeRef,
     showJumpBottom,
     activeOwnerIndex,
     highlightedOwnerMsgId,
@@ -525,8 +679,12 @@ function RoomFeedPanelInner({
     handleUserScrollInterrupt,
     handleLoadMoreClick,
     jumpToOwnerMessage,
+    jumpToMessageById,
+    resetForHistoryCollapse,
+    notifyVirtualSizeChange,
   } = useRoomFeedScrollNavigation({
     roomId: workroom.id,
+    feedEpochMsgId,
     messages,
     loadingMore,
     onLoadMore,
@@ -536,6 +694,8 @@ function RoomFeedPanelInner({
     setBannerBusy(null);
     setBannerError("");
     setExpandedRefreshes({});
+    setRefNotice("");
+    pendingJumpRefIdRef.current = null;
   }, [workroom.id]);
 
   const messagesById = useMemo(() => {
@@ -543,6 +703,87 @@ function RoomFeedPanelInner({
     for (const m of messages) map.set(m.id, m);
     return map;
   }, [messages]);
+
+  const cycleNumberByMarkerId = useMemo(() => {
+    const map = new Map<number, number>();
+    let cycleNum = currentCycleNum;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i]!;
+      if (m.sender_type === "system" && m.kind === "context_refresh") {
+        map.set(m.id, Math.max(2, cycleNum));
+        cycleNum -= 1;
+      }
+    }
+    return map;
+  }, [messages, currentCycleNum]);
+
+  const showRefNotLoadedNotice = useCallback(
+    (refId: number) => {
+      setRefNotice(t("feed.epoch.refNotLoaded", { id: refId }));
+      if (refNoticeTimerRef.current !== null) {
+        clearTimeout(refNoticeTimerRef.current);
+      }
+      refNoticeTimerRef.current = setTimeout(() => {
+        refNoticeTimerRef.current = null;
+        setRefNotice("");
+      }, 4000);
+    },
+    [t]
+  );
+
+  // Complete deferred cross-epoch #id jump after upward load settles.
+  useEffect(() => {
+    const pendingId = pendingJumpRefIdRef.current;
+    if (pendingId === null || loadingMore) return;
+    pendingJumpRefIdRef.current = null;
+    if (!jumpToMessageById(pendingId)) {
+      showRefNotLoadedNotice(pendingId);
+    }
+  }, [loadingMore, messages, jumpToMessageById, showRefNotLoadedNotice]);
+
+  const showEarlierEpochBar =
+    !hasMore &&
+    !historyExpanded &&
+    feedEpochMsgId > 0 &&
+    earlierMessageCount > 0 &&
+    Boolean(onLoadMore);
+
+  const canLoadAnyEarlier = Boolean(onLoadMore) && (hasMore || showEarlierEpochBar);
+
+  const handleJumpToRef = useCallback(
+    (refMsgId: number) => {
+      setRefNotice("");
+      if (jumpToMessageById(refMsgId)) {
+        return;
+      }
+      if (canLoadAnyEarlier && !loadingMore) {
+        pendingJumpRefIdRef.current = refMsgId;
+        handleLoadMoreClick();
+        return;
+      }
+      showRefNotLoadedNotice(refMsgId);
+    },
+    [canLoadAnyEarlier, handleLoadMoreClick, jumpToMessageById, loadingMore, showRefNotLoadedNotice]
+  );
+
+  const handleCollapseHistoryClick = useCallback(() => {
+    if (!onCollapseHistory) return;
+    setRefNotice("");
+    onCollapseHistory();
+    resetForHistoryCollapse();
+  }, [onCollapseHistory, resetForHistoryCollapse]);
+
+  const useVirtualized =
+    typeof window !== "undefined" && typeof ResizeObserver !== "undefined";
+
+  const hasCurrentEpochMarkerInMessages =
+    feedEpochMsgId > 0 && messages.some((m) => m.id === feedEpochMsgId);
+  const showTrailingBoundaryDivider =
+    historyExpanded &&
+    feedEpochMsgId > 0 &&
+    messages.length > 0 &&
+    !hasCurrentEpochMarkerInMessages &&
+    messages[messages.length - 1]!.id < feedEpochMsgId;
 
   const primaryPath = useMemo(() => getPrimaryWorkspacePath(workroom), [workroom]);
   const showActionBanner = shouldShowWorkroomActionBanner(workroom);
@@ -641,31 +882,123 @@ function RoomFeedPanelInner({
           onTouchMove={handleUserScrollInterrupt}
           className="flex-1 overflow-y-auto p-4 pb-14 flex flex-col gap-3 min-h-0"
         >
-          {hasMore && onLoadMore && (
-            <div className="flex justify-center">
-              <button
-                type="button"
-                disabled={loadingMore}
-                onClick={handleLoadMoreClick}
-                className="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface hover:bg-hover px-3 py-1 text-[11px] text-fg-secondary disabled:opacity-50 transition"
-              >
-                {loadingMore && <Loader2 className="h-3 w-3 animate-spin" />}
-                <span>{t("feed.loadOlder")}</span>
-              </button>
+          {/* Non-sticky top history controls: Load older / Earlier epoch bar / Collapse history */}
+          {(hasMore || showEarlierEpochBar || (historyExpanded && feedEpochMsgId > 0 && onCollapseHistory)) && (
+            <div className="shrink-0 flex flex-wrap items-center justify-center gap-2">
+              {hasMore && onLoadMore && (
+                <button
+                  type="button"
+                  disabled={loadingMore}
+                  onClick={handleLoadMoreClick}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface hover:bg-hover px-3 py-1 text-[11px] text-fg-secondary disabled:opacity-50 transition"
+                >
+                  {loadingMore && <Loader2 className="h-3 w-3 animate-spin" />}
+                  <span>{t("feed.loadOlder")}</span>
+                </button>
+              )}
+
+              {showEarlierEpochBar && (
+                <div
+                  data-testid="feed-earlier-epoch-bar"
+                  className="inline-flex flex-wrap items-center justify-center gap-2 rounded-full border border-line bg-surface-subtle px-3 py-1 text-[11px] text-fg-secondary"
+                >
+                  <History className="h-3 w-3 text-fg-muted shrink-0" />
+                  <span>{t("feed.epoch.earlierBar", { count: earlierMessageCount })}</span>
+                  <button
+                    type="button"
+                    data-testid="feed-show-earlier-btn"
+                    disabled={loadingMore}
+                    onClick={handleLoadMoreClick}
+                    className="inline-flex items-center gap-1 font-medium text-accent-text hover:underline disabled:opacity-50 transition"
+                  >
+                    {loadingMore && <Loader2 className="h-3 w-3 animate-spin" />}
+                    <span>{t("feed.epoch.showEarlier")}</span>
+                  </button>
+                </div>
+              )}
+
+              {historyExpanded && feedEpochMsgId > 0 && onCollapseHistory && (
+                <button
+                  type="button"
+                  data-testid="feed-collapse-history-btn"
+                  onClick={handleCollapseHistoryClick}
+                  className="inline-flex items-center gap-1 rounded-full border border-line bg-surface hover:bg-hover px-3 py-1 text-[11px] font-medium text-fg-secondary hover:text-fg transition"
+                >
+                  <span>{t("feed.epoch.collapseHistory")}</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          {refNotice && (
+            <div
+              role="status"
+              data-testid="feed-ref-not-loaded-notice"
+              className="shrink-0 mx-auto rounded-lg border border-info-line bg-info-subtle px-3 py-1.5 text-[11px] text-info"
+            >
+              {refNotice}
             </div>
           )}
 
           {messages.length === 0 ? (
             <div className="flex-1 flex flex-col items-center justify-center py-12 text-center gap-1.5">
-              <p className="text-xs font-medium text-fg-secondary">{t("feed.emptyTitle")}</p>
-              <p className="text-[11px] text-fg-muted max-w-sm">
-                {t("feed.emptyDesc", {
-                  target: workroom.lead_coworker_id
-                    ? `@${workroom.lead_coworker_id}`
-                    : t("feed.emptyTargetTeam"),
-                })}
-              </p>
+              {feedEpochMsgId > 0 ? (
+                <>
+                  <p
+                    data-testid="feed-empty-current-cycle"
+                    className="text-xs font-medium text-fg-secondary"
+                  >
+                    {t("feed.epoch.emptyCurrentTitle", { num: currentCycleNum })}
+                  </p>
+                  <p className="text-[11px] text-fg-muted max-w-sm">
+                    {t("feed.epoch.emptyCurrentDesc")}
+                  </p>
+                </>
+              ) : (
+                <>
+                  <p className="text-xs font-medium text-fg-secondary">{t("feed.emptyTitle")}</p>
+                  <p className="text-[11px] text-fg-muted max-w-sm">
+                    {t("feed.emptyDesc", {
+                      target: workroom.lead_coworker_id
+                        ? `@${workroom.lead_coworker_id}`
+                        : t("feed.emptyTargetTeam"),
+                    })}
+                  </p>
+                </>
+              )}
             </div>
+          ) : useVirtualized ? (
+            <VirtualizedRoomMessages
+              messages={messages}
+              timelineRef={timelineRef}
+              virtualizerBridgeRef={virtualizerBridgeRef}
+              onVirtualSizeChange={notifyVirtualSizeChange}
+              renderCard={(msg) => (
+                <RoomFeedMessageCard
+                  key={msg.id}
+                  msg={msg}
+                  workroom={workroom}
+                  primaryPath={primaryPath}
+                  isArchived={isArchived}
+                  expanded={Boolean(expandedRefreshes[msg.id])}
+                  cycleNumber={cycleNumberByMarkerId.get(msg.id)}
+                  referencedMsg={
+                    msg.ref_msg_id
+                      ? (messagesById.get(msg.ref_msg_id) ??
+                        referencedMessagesById?.[msg.ref_msg_id])
+                      : undefined
+                  }
+                  isJumpHighlighted={highlightedOwnerMsgId === msg.id}
+                  locale={locale}
+                  t={t}
+                  onToggleRefreshMarker={toggleRefreshMarker}
+                  onQuoteForward={handleQuoteForward}
+                  onJumpToRef={handleJumpToRef}
+                  onOpenFileLink={onOpenFileLink}
+                  registerMessageNode={registerMessageNode}
+                />
+              )}
+            />
           ) : (
             messages.map((msg) => (
               <RoomFeedMessageCard
@@ -675,16 +1008,37 @@ function RoomFeedPanelInner({
                 primaryPath={primaryPath}
                 isArchived={isArchived}
                 expanded={Boolean(expandedRefreshes[msg.id])}
-                referencedMsg={msg.ref_msg_id ? messagesById.get(msg.ref_msg_id) : undefined}
+                cycleNumber={cycleNumberByMarkerId.get(msg.id)}
+                referencedMsg={
+                  msg.ref_msg_id
+                    ? (messagesById.get(msg.ref_msg_id) ??
+                      referencedMessagesById?.[msg.ref_msg_id])
+                    : undefined
+                }
                 isJumpHighlighted={highlightedOwnerMsgId === msg.id}
                 locale={locale}
                 t={t}
                 onToggleRefreshMarker={toggleRefreshMarker}
                 onQuoteForward={handleQuoteForward}
+                onJumpToRef={handleJumpToRef}
                 onOpenFileLink={onOpenFileLink}
                 registerMessageNode={registerMessageNode}
               />
             ))
+          )}
+
+          {showTrailingBoundaryDivider && (
+            <div
+              data-testid={`epoch-divider-${feedEpochMsgId}`}
+              className="shrink-0 py-1.5 flex items-center gap-2.5 text-[11px] text-fg-muted"
+            >
+              <span className="h-px flex-1 bg-line-subtle" />
+              <span className="inline-flex items-center gap-1.5 px-1">
+                <RefreshCw className="h-3 w-3 text-info shrink-0" />
+                <span>{t("feed.epoch.divider", { num: currentCycleNum })}</span>
+              </span>
+              <span className="h-px flex-1 bg-line-subtle" />
+            </div>
           )}
         </div>
 
@@ -696,7 +1050,7 @@ function RoomFeedPanelInner({
                 data-testid="owner-jump-nav"
                 role="group"
                 aria-label={t("feed.ownerJumpAria")}
-                className="pointer-events-auto inline-flex items-center gap-0.5 rounded-full border border-info-line bg-elevated/95 backdrop-blur px-2 py-1 text-[11px] font-medium text-fg shadow-lg"
+                className="pointer-events-auto inline-flex items-center gap-0.5 rounded-full border border-info-line bg-elevated px-2 py-1 text-[11px] font-medium text-fg shadow-lg"
               >
                 <span className="font-mono text-[10.5px] text-info pl-1 pr-1">@owner</span>
                 <span
@@ -737,7 +1091,7 @@ function RoomFeedPanelInner({
                 onClick={() => scrollToBottom("smooth", true)}
                 aria-label={t("feed.jumpLatestAria")}
                 title={t("feed.jumpLatestAria")}
-                className="pointer-events-auto inline-flex items-center gap-1 rounded-full border border-line bg-elevated/95 backdrop-blur px-3 py-1.5 text-[11px] font-medium text-fg shadow-lg hover:bg-active transition"
+                className="pointer-events-auto inline-flex items-center gap-1 rounded-full border border-line bg-elevated px-3 py-1.5 text-[11px] font-medium text-fg shadow-lg hover:bg-active transition"
               >
                 <ArrowDown className="h-3.5 w-3.5" />
                 <span>{t("feed.jumpLatest")}</span>

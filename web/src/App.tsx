@@ -10,7 +10,7 @@ import { useTranslation } from "./i18n/index.js";
 import { LoginView } from "./components/LoginView.js";
 import { VaultUnlockModal } from "./components/VaultUnlockModal.js";
 import { NewSessionModal } from "./components/NewSessionModal.js";
-import { SettingsModal, type SettingsSection } from "./components/SettingsModal.js";
+import type { SettingsSection } from "./components/SettingsModal.js";
 import { DesktopWorkbench } from "./components/DesktopWorkbench.js";
 import { GlobalMachineSelector } from "./components/GlobalMachineSelector.js";
 import { TaskApprovalToast, type TaskApprovalToastItem } from "./components/TaskApprovalToast.js";
@@ -26,11 +26,19 @@ import {
 } from "./hooks/useCoworkerNotifications.js";
 import { hasFleetUpdateAvailable } from "./utils/systemUpdates.js";
 import { InboxView } from "./views/InboxView.js";
-import { CoworkersView } from "./views/CoworkersView.js";
 import { WorkspaceView } from "./views/WorkspaceView.js";
 import { ProjectDetailView } from "./views/ProjectDetailView.js";
 import { SessionChatView } from "./views/SessionChatView.js";
-import { TasksView } from "./views/TasksView.js";
+
+const LazyCoworkersView = React.lazy(() =>
+  import("./views/CoworkersView.js").then((m) => ({ default: m.CoworkersView }))
+);
+const LazyTasksView = React.lazy(() =>
+  import("./views/TasksView.js").then((m) => ({ default: m.TasksView }))
+);
+const LazySettingsModal = React.lazy(() =>
+  import("./components/SettingsModal.js").then((m) => ({ default: m.SettingsModal }))
+);
 import {
   countUnreadByMachine,
   filterActionableInbox,
@@ -972,55 +980,71 @@ export function App() {
                   onDismissError={handleDismissError}
                 />
               ) : nav.section === "tasks" ? (
-                <TasksView
-                  key={activeMachineId ?? "none"}
-                  client={client}
-                  vault={vault}
-                  machines={machines}
-                  selectedMachineId={activeMachineId}
-                  onRequestUnlock={() => setShowUnlock(true)}
-                  onNeedsYouCountChange={handleActiveTasksNeedsYouCountChange}
-                  onOpenMachineSettings={() => openSettings("machine_skills")}
-                  skillsNeedsUpdate={activeMachineSkillsNeedsUpdate}
-                  onOpenBotSession={(opts) => {
-                    const sKey = `${opts.machineId}:${opts.agentType}:${opts.sessionId}`;
-                    const existing = allSessions.find((s) => sessionCompositeKey(s) === sKey);
-                    const target: SessionSummary = existing ?? {
-                      machine_id: opts.machineId,
-                      agent_type: opts.agentType,
-                      project_id: opts.projectPath || "bot-task",
-                      project_name:
-                        opts.projectPath.split("/").filter(Boolean).pop() || "Bot Task",
-                      project_path: opts.projectPath,
-                      is_git_repo: true,
-                      session_id: opts.sessionId,
-                      title: opts.title,
-                      status: opts.status ?? "idle",
-                      control_mode: "managed",
-                      is_automated: true,
-                      is_bot: true,
-                      last_content_seq: 0,
-                      last_read_seq: 0,
-                      has_unread: false,
-                      watched: false,
-                      last_completed_at: Math.floor(Date.now() / 1000),
-                    };
-                    setFallbackActiveSession(target);
-                    handleSelectSession(target, "tasks");
-                  }}
-                />
+                <React.Suspense
+                  fallback={
+                    <div className="h-full flex items-center justify-center text-xs text-fg-muted">
+                      {t("common.loading")}
+                    </div>
+                  }
+                >
+                  <LazyTasksView
+                    key={activeMachineId ?? "none"}
+                    client={client}
+                    vault={vault}
+                    machines={machines}
+                    selectedMachineId={activeMachineId}
+                    onRequestUnlock={() => setShowUnlock(true)}
+                    onNeedsYouCountChange={handleActiveTasksNeedsYouCountChange}
+                    onOpenMachineSettings={() => openSettings("machine_skills")}
+                    skillsNeedsUpdate={activeMachineSkillsNeedsUpdate}
+                    onOpenBotSession={(opts) => {
+                      const sKey = `${opts.machineId}:${opts.agentType}:${opts.sessionId}`;
+                      const existing = allSessions.find((s) => sessionCompositeKey(s) === sKey);
+                      const target: SessionSummary = existing ?? {
+                        machine_id: opts.machineId,
+                        agent_type: opts.agentType,
+                        project_id: opts.projectPath || "bot-task",
+                        project_name:
+                          opts.projectPath.split("/").filter(Boolean).pop() || "Bot Task",
+                        project_path: opts.projectPath,
+                        is_git_repo: true,
+                        session_id: opts.sessionId,
+                        title: opts.title,
+                        status: opts.status ?? "idle",
+                        control_mode: "managed",
+                        is_automated: true,
+                        is_bot: true,
+                        last_content_seq: 0,
+                        last_read_seq: 0,
+                        has_unread: false,
+                        watched: false,
+                        last_completed_at: Math.floor(Date.now() / 1000),
+                      };
+                      setFallbackActiveSession(target);
+                      handleSelectSession(target, "tasks");
+                    }}
+                  />
+                </React.Suspense>
               ) : nav.section === "coworkers" ? (
-                <CoworkersView
-                  key={activeMachineId ?? "none"}
-                  client={client}
-                  vault={vault}
-                  machines={machines}
-                  selectedMachineId={activeMachineId}
-                  onRequestUnlock={() => setShowUnlock(true)}
-                  onNeedsBossCountChange={handleCoworkersNeedsBossCountChange}
-                  onMobileImmersiveChange={setCoworkersMobileImmersive}
-                  syncGeneration={syncGeneration}
-                />
+                <React.Suspense
+                  fallback={
+                    <div className="h-full flex items-center justify-center text-xs text-fg-muted">
+                      {t("common.loading")}
+                    </div>
+                  }
+                >
+                  <LazyCoworkersView
+                    key={activeMachineId ?? "none"}
+                    client={client}
+                    vault={vault}
+                    machines={machines}
+                    selectedMachineId={activeMachineId}
+                    onRequestUnlock={() => setShowUnlock(true)}
+                    onNeedsBossCountChange={handleCoworkersNeedsBossCountChange}
+                    onMobileImmersiveChange={setCoworkersMobileImmersive}
+                    syncGeneration={syncGeneration}
+                  />
+                </React.Suspense>
               ) : nav.focusedProject ? (
                 <ProjectDetailView
                   machine={focusedMachineObj}
@@ -1071,7 +1095,7 @@ export function App() {
             <nav
               data-testid="mobile-bottom-nav"
               aria-label={t("nav.primary")}
-              className="shrink-0 relative z-30 border-t border-line-subtle bg-surface-subtle/95 backdrop-blur safe-nav-pb"
+              className="shrink-0 relative z-30 border-t border-line-subtle bg-surface-subtle safe-nav-pb"
             >
               <div className="grid grid-cols-4 px-2 pt-1.5">
                 <button
@@ -1191,28 +1215,30 @@ export function App() {
       )}
 
       {settingsModalSection && (
-        <SettingsModal
-          client={client}
-          vault={vault}
-          machines={machines}
-          activeMachine={activeMachine}
-          sessions={allSessions}
-          initialSection={settingsModalSection}
-          skillsNeedsUpdate={activeMachineSkillsNeedsUpdate}
-          releaseUpdateAvailable={releaseUpdateAvailable}
-          onToggleMode={(id, mode) => void toggleMachineMode(id, mode)}
-          onRequestUnlock={() => setShowUnlock(true)}
-          onSkillsStatusUpdated={(machineId, st) => {
-            setSkillsNeedsUpdateByMachine((prev) => ({
-              ...prev,
-              [machineId]: Boolean(st.needs_update),
-            }));
-          }}
-          onMachineRevoked={handleMachineRevoked}
-          onReleaseStatusChange={(avail) => setReleaseUpdateAvailable(avail)}
-          onFleetUpdated={() => void refreshAll()}
-          onClose={() => setSettingsModalSection(null)}
-        />
+        <React.Suspense fallback={null}>
+          <LazySettingsModal
+            client={client}
+            vault={vault}
+            machines={machines}
+            activeMachine={activeMachine}
+            sessions={allSessions}
+            initialSection={settingsModalSection}
+            skillsNeedsUpdate={activeMachineSkillsNeedsUpdate}
+            releaseUpdateAvailable={releaseUpdateAvailable}
+            onToggleMode={(id, mode) => void toggleMachineMode(id, mode)}
+            onRequestUnlock={() => setShowUnlock(true)}
+            onSkillsStatusUpdated={(machineId, st) => {
+              setSkillsNeedsUpdateByMachine((prev) => ({
+                ...prev,
+                [machineId]: Boolean(st.needs_update),
+              }));
+            }}
+            onMachineRevoked={handleMachineRevoked}
+            onReleaseStatusChange={(avail) => setReleaseUpdateAvailable(avail)}
+            onFleetUpdated={() => void refreshAll()}
+            onClose={() => setSettingsModalSection(null)}
+          />
+        </React.Suspense>
       )}
 
       {showUnlock && (

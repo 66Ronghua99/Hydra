@@ -373,11 +373,13 @@ test.describe("Issue #76: Workroom Feed Auto-Scroll, @owner Highlighting & Quick
       kind: "message",
       body: makeTallBody("LIVE_NO_YANK_MSG [cw-idle]", 5),
     });
-    await expect(
-      page
-        .locator('article[data-testid^="workroom-message-"]')
-        .filter({ hasText: "LIVE_NO_YANK_MSG" }),
-    ).toBeVisible({ timeout: 15_000 });
+    // With virtualization active, an off-screen message appended at the bottom
+    // grows virtual scrollHeight without mounting off-screen DOM or yanking scrollTop.
+    await expect
+      .poll(async () => (await getTimelineScrollMetrics(timeline)).scrollHeight, {
+        timeout: 15_000,
+      })
+      .toBeGreaterThan(scrollBeforeLiveMsg.scrollHeight);
 
     const scrollAfterLiveMsg = await getTimelineScrollMetrics(timeline);
     expect(Math.abs(scrollAfterLiveMsg.scrollTop - scrollBeforeLiveMsg.scrollTop)).toBeLessThanOrEqual(
@@ -386,8 +388,13 @@ test.describe("Issue #76: Workroom Feed Auto-Scroll, @owner Highlighting & Quick
     expect(scrollAfterLiveMsg.distanceFromBottom).toBeGreaterThan(200);
     await expect(page.getByTestId("feed-jump-bottom-btn")).toBeVisible();
 
-    // Click Latest -> smoothly scrolls back to bottom and hides Latest button.
+    // Click Latest -> smoothly scrolls back to bottom, mounts LIVE_NO_YANK_MSG, and hides Latest button.
     await page.getByTestId("feed-jump-bottom-btn").click();
+    await expect(
+      page
+        .locator('article[data-testid^="workroom-message-"]')
+        .filter({ hasText: "LIVE_NO_YANK_MSG" }),
+    ).toBeVisible({ timeout: 15_000 });
     await expect
       .poll(async () => (await getTimelineScrollMetrics(timeline)).distanceFromBottom)
       .toBeLessThanOrEqual(2);
@@ -401,7 +408,10 @@ test.describe("Issue #76: Workroom Feed Auto-Scroll, @owner Highlighting & Quick
       timeout: 20_000,
     });
 
-    // 4. @owner visual distinction: check attributes, recipient pills, and Lead -> You badge.
+    // 4 & 5. @owner visual distinction + Prev/Next (@owner jump nav) under virtualization:
+    //    metadata counter tracks all 3 @owner messages even when off-screen/unmounted,
+    //    first click on prev from bottom jumps to #3 (3 / 3) without skipping, then
+    //    cycles #2 -> #1 -> #3 and next #1 -> #2 while asserting visual distinction on each card.
     const ownerCard1 = page
       .locator('article[data-testid^="workroom-message-"]')
       .filter({ hasText: "OWNER_TARGET_1_LEAD" })
@@ -415,46 +425,13 @@ test.describe("Issue #76: Workroom Feed Auto-Scroll, @owner Highlighting & Quick
       .filter({ hasText: "OWNER_TARGET_3_ESCALATION" })
       .first();
 
-    const internalCard = page
-      .locator('article[data-testid^="workroom-message-"]')
-      .filter({ hasText: "INTERNAL_CHATTER_1" })
-      .first();
-    const broadcastCard = page
-      .locator('article[data-testid^="workroom-message-"]')
-      .filter({ hasText: "BROADCAST_ALL_1" })
-      .first();
     const ownerSelfCard = page
       .locator('article[data-testid^="workroom-message-"]')
       .filter({ hasText: "TAIL_OWNER_SELF_3" })
       .first();
+    await expect(ownerSelfCard).toBeVisible();
+    await expect(ownerSelfCard).not.toHaveAttribute("data-addressed-to-owner", "true");
 
-    // Exactly 3 cards marked addressed-to-owner.
-    await expect(timeline.locator('article[data-addressed-to-owner="true"]')).toHaveCount(3);
-
-    for (const card of [ownerCard1, ownerCard2, ownerCard3]) {
-      await expect(card).toHaveAttribute("data-addressed-to-owner", "true");
-      await expect(card.locator('[data-recipient="owner"]')).toBeVisible();
-    }
-
-    // Lead -> You badge shown on Lead messages (#1 and #3), absent on non-Lead (#2).
-    const id1 = await ownerCard1.getAttribute("data-workroom-msg-id");
-    const id2 = await ownerCard2.getAttribute("data-workroom-msg-id");
-    const id3 = await ownerCard3.getAttribute("data-workroom-msg-id");
-    expect(id1).toBeTruthy();
-    expect(id2).toBeTruthy();
-    expect(id3).toBeTruthy();
-
-    await expect(ownerCard1.getByTestId(`lead-to-owner-badge-${id1}`)).toContainText("Lead → You");
-    await expect(ownerCard2.getByTestId(`lead-to-owner-badge-${id2}`)).toHaveCount(0);
-    await expect(ownerCard3.getByTestId(`lead-to-owner-badge-${id3}`)).toContainText("Lead → You");
-
-    // Non-@owner messages must NOT have data-addressed-to-owner.
-    for (const nonOwnerCard of [internalCard, broadcastCard, ownerSelfCard]) {
-      await expect(nonOwnerCard).not.toHaveAttribute("data-addressed-to-owner", "true");
-    }
-
-    // 5. Prev/Next (@owner jump nav): confirm latest @owner (#3) is scrolled ABOVE viewport at bottom,
-    //    first click on prev jumps to #3 (does NOT skip it), then cycles #2 -> #1 -> #3 and next #1 -> #2.
     const jumpNav = page.getByTestId("owner-jump-nav");
     const jumpCounter = page.getByTestId("owner-jump-counter");
     const prevBtn = page.getByTestId("owner-jump-prev");
@@ -463,32 +440,59 @@ test.describe("Issue #76: Workroom Feed Auto-Scroll, @owner Highlighting & Quick
     await expect(jumpNav).toBeVisible();
     await expect(jumpCounter).toHaveText("– / 3");
 
-    // Verify OWNER_TARGET_3_ESCALATION is strictly above the visible viewport while at bottom.
-    const isCard3AboveViewport = await page.evaluate(
-      ({ msgId }) => {
-        const container = document.querySelector('[data-testid="room-feed-timeline"]');
-        const card = document.querySelector(`[data-workroom-msg-id="${msgId}"]`);
-        if (!container || !card) return false;
-        return card.getBoundingClientRect().bottom <= container.getBoundingClientRect().top + 1;
-      },
-      { msgId: id3 },
-    );
-    expect(isCard3AboveViewport).toBe(true);
+    // Verify OWNER_TARGET_3_ESCALATION is strictly above the visible viewport (or unmounted) while at bottom.
+    const isCard3AboveOrUnmounted = await page.evaluate(() => {
+      const container = document.querySelector('[data-testid="room-feed-timeline"]');
+      const cards = Array.from(
+        document.querySelectorAll('article[data-testid^="workroom-message-"]'),
+      );
+      const card = cards.find((el) => el.textContent?.includes("OWNER_TARGET_3_ESCALATION"));
+      if (!container) return false;
+      if (!card) return true;
+      return card.getBoundingClientRect().bottom <= container.getBoundingClientRect().top + 1;
+    });
+    expect(isCard3AboveOrUnmounted).toBe(true);
 
     // First click on ↑ from bottom MUST land on #3 (3 / 3), NOT skip to #2!
     await prevBtn.click();
     await expect(jumpCounter).toHaveText("3 / 3");
     await expectCardVisibleInTimeline(timeline, ownerCard3);
+    await expect(ownerCard3).toHaveAttribute("data-addressed-to-owner", "true");
+    await expect(ownerCard3.locator('[data-recipient="owner"]')).toBeVisible();
+    const id3 = await ownerCard3.getAttribute("data-workroom-msg-id");
+    expect(id3).toBeTruthy();
+    await expect(ownerCard3.getByTestId(`lead-to-owner-badge-${id3}`)).toContainText("Lead → You");
 
-    // Second click on ↑ -> #2 (2 / 3)
+    // Second click on ↑ -> #2 (2 / 3), non-Lead @owner card has no Lead -> You badge.
     await prevBtn.click();
     await expect(jumpCounter).toHaveText("2 / 3");
     await expectCardVisibleInTimeline(timeline, ownerCard2);
+    await expect(ownerCard2).toHaveAttribute("data-addressed-to-owner", "true");
+    await expect(ownerCard2.locator('[data-recipient="owner"]')).toBeVisible();
+    const id2 = await ownerCard2.getAttribute("data-workroom-msg-id");
+    expect(id2).toBeTruthy();
+    await expect(ownerCard2.getByTestId(`lead-to-owner-badge-${id2}`)).toHaveCount(0);
 
-    // Third click on ↑ -> #1 (1 / 3)
+    // Third click on ↑ -> #1 (1 / 3), Lead @owner card + verify nearby internal/broadcast cards are NOT @owner.
     await prevBtn.click();
     await expect(jumpCounter).toHaveText("1 / 3");
     await expectCardVisibleInTimeline(timeline, ownerCard1);
+    await expect(ownerCard1).toHaveAttribute("data-addressed-to-owner", "true");
+    await expect(ownerCard1.locator('[data-recipient="owner"]')).toBeVisible();
+    const id1 = await ownerCard1.getAttribute("data-workroom-msg-id");
+    expect(id1).toBeTruthy();
+    await expect(ownerCard1.getByTestId(`lead-to-owner-badge-${id1}`)).toContainText("Lead → You");
+
+    const internalCard = page
+      .locator('article[data-testid^="workroom-message-"]')
+      .filter({ hasText: "INTERNAL_CHATTER_1" })
+      .first();
+    const broadcastCard = page
+      .locator('article[data-testid^="workroom-message-"]')
+      .filter({ hasText: "BROADCAST_ALL_1" })
+      .first();
+    await expect(internalCard).not.toHaveAttribute("data-addressed-to-owner", "true");
+    await expect(broadcastCard).not.toHaveAttribute("data-addressed-to-owner", "true");
 
     // Fourth click on ↑ -> wrap around to #3 (3 / 3)
     await prevBtn.click();

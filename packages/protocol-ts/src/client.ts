@@ -144,6 +144,10 @@ async function hasCacheDB(dbName: string): Promise<boolean> {
   return true;
 }
 
+// Reuse one long-lived IndexedDB handle per IDBFactory for the primary cache DB
+// so 30s fleet syncs avoid repeated open/close churn (WeakMap isolates test stubs).
+const sharedCacheDBs = new WeakMap<IDBFactory, Promise<IDBDatabase>>();
+
 function openCacheDB(dbName = CACHE_IDB_NAME): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(dbName, 1);
@@ -157,26 +161,69 @@ function openCacheDB(dbName = CACHE_IDB_NAME): Promise<IDBDatabase> {
   });
 }
 
-async function loadSnapshotFromDB(dbName: string): Promise<CachedSnapshot | null> {
+function getPersistentCacheDB(): Promise<IDBDatabase> {
+  const factory = indexedDB;
+  const existing = sharedCacheDBs.get(factory);
+  if (existing) {
+    return existing;
+  }
+  const opening = openCacheDB(CACHE_IDB_NAME)
+    .then((db) => {
+      const evict = () => {
+        if (sharedCacheDBs.get(factory) === opening) {
+          sharedCacheDBs.delete(factory);
+        }
+      };
+      if ("onclose" in db) {
+        db.onclose = evict;
+      }
+      if ("onversionchange" in db) {
+        db.onversionchange = () => {
+          evict();
+          db.close();
+        };
+      }
+      return db;
+    })
+    .catch((err) => {
+      if (sharedCacheDBs.get(factory) === opening) {
+        sharedCacheDBs.delete(factory);
+      }
+      throw err;
+    });
+  sharedCacheDBs.set(factory, opening);
+  return opening;
+}
+
+async function withCacheDB<T>(dbName: string, fn: (db: IDBDatabase) => Promise<T>): Promise<T> {
+  if (dbName === CACHE_IDB_NAME) {
+    const db = await getPersistentCacheDB();
+    return fn(db);
+  }
   const db = await openCacheDB(dbName);
   try {
-    if (!db.objectStoreNames.contains(CACHE_IDB_STORE)) {
-      return null;
-    }
-    return await new Promise<CachedSnapshot | null>((resolve, reject) => {
-      const tx = db.transaction(CACHE_IDB_STORE, "readonly");
-      const req = tx.objectStore(CACHE_IDB_STORE).get(CACHE_IDB_KEY);
-      req.onsuccess = () => resolve((req.result as CachedSnapshot | undefined) ?? null);
-      req.onerror = () => reject(req.error ?? new Error("Failed to load cached snapshot"));
-    });
+    return await fn(db);
   } finally {
     db.close();
   }
 }
 
+async function loadSnapshotFromDB(dbName: string): Promise<CachedSnapshot | null> {
+  return withCacheDB(dbName, async (db) => {
+    if (!db.objectStoreNames.contains(CACHE_IDB_STORE)) {
+      return null;
+    }
+    return new Promise<CachedSnapshot | null>((resolve, reject) => {
+      const tx = db.transaction(CACHE_IDB_STORE, "readonly");
+      const req = tx.objectStore(CACHE_IDB_STORE).get(CACHE_IDB_KEY);
+      req.onsuccess = () => resolve((req.result as CachedSnapshot | undefined) ?? null);
+      req.onerror = () => reject(req.error ?? new Error("Failed to load cached snapshot"));
+    });
+  });
+}
+
 async function saveSnapshotToDB(snapshot: CachedSnapshot, dbName: string): Promise<void> {
-  const db = await openCacheDB(dbName);
-  try {
+  return withCacheDB(dbName, async (db) => {
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(CACHE_IDB_STORE, "readwrite");
       tx.objectStore(CACHE_IDB_STORE).put(snapshot, CACHE_IDB_KEY);
@@ -184,14 +231,11 @@ async function saveSnapshotToDB(snapshot: CachedSnapshot, dbName: string): Promi
       tx.onerror = () => reject(tx.error ?? new Error("Failed to save cached snapshot"));
       tx.onabort = () => reject(tx.error ?? new Error("Snapshot cache transaction aborted"));
     });
-  } finally {
-    db.close();
-  }
+  });
 }
 
 async function clearSnapshotFromDB(dbName: string): Promise<void> {
-  const db = await openCacheDB(dbName);
-  try {
+  return withCacheDB(dbName, async (db) => {
     if (!db.objectStoreNames.contains(CACHE_IDB_STORE)) {
       return;
     }
@@ -202,9 +246,7 @@ async function clearSnapshotFromDB(dbName: string): Promise<void> {
       tx.onerror = () => reject(tx.error ?? new Error("Failed to clear cached snapshot"));
       tx.onabort = () => reject(tx.error ?? new Error("Snapshot cache clear transaction aborted"));
     });
-  } finally {
-    db.close();
-  }
+  });
 }
 
 export class HydraClient {
@@ -727,10 +769,15 @@ export class HydraClient {
         const { value, done } = await reader.read();
         if (done) break;
         buf += dec.decode(value, { stream: true });
+        // O(N) cursor scan avoids O(L^2) repeated prefix copies across multi-line chunks.
+        let offset = 0;
         let idx: number;
-        while ((idx = buf.indexOf("\n")) >= 0) {
-          handleLine(buf.slice(0, idx));
-          buf = buf.slice(idx + 1);
+        while ((idx = buf.indexOf("\n", offset)) >= 0) {
+          handleLine(buf.slice(offset, idx));
+          offset = idx + 1;
+        }
+        if (offset > 0) {
+          buf = offset < buf.length ? buf.slice(offset) : "";
         }
       }
       buf += dec.decode();
