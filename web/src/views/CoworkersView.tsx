@@ -253,6 +253,15 @@ export function CoworkersView({
     [draftJobs]
   );
 
+  const pendingMemoryReviewCount = useMemo(
+    () =>
+      coworkers.reduce(
+        (sum, c) => sum + (c.pending_memory_candidates ?? 0),
+        0
+      ),
+    [coworkers]
+  );
+
   const {
     roomActionBusy,
     inlineFileModal,
@@ -292,6 +301,14 @@ export function CoworkersView({
   );
 
   const [selectedRosterKey, setSelectedRosterKey] = useState<string | null>(null);
+  const [selectedRosterInitialDoc, setSelectedRosterInitialDoc] = useState<
+    "soul" | "memory"
+  >("soul");
+  useEffect(() => {
+    if (!selectedRosterKey) {
+      setSelectedRosterInitialDoc("soul");
+    }
+  }, [selectedRosterKey]);
   const [showNewWorkroomModal, setShowNewWorkroomModal] = useState(false);
   const [newWorkroomInitialMemberIds, setNewWorkroomInitialMemberIds] = useState<string[]>([]);
   const [showRecruitModal, setShowRecruitModal] = useState(false);
@@ -585,6 +602,15 @@ export function CoworkersView({
                   {untrustedCoworkerCount}
                 </span>
               )}
+              {pendingMemoryReviewCount > 0 && (
+                <span
+                  data-testid="roster-tab-pending-memory-badge"
+                  className="inline-flex items-center gap-0.5 tabular-nums rounded-full bg-warning-subtle px-1.5 py-0.25 text-[10px] font-semibold text-warning"
+                >
+                  <ShieldAlert className="h-2.5 w-2.5" />
+                  {pendingMemoryReviewCount}
+                </span>
+              )}
             </button>
           </div>
         </div>
@@ -705,6 +731,7 @@ export function CoworkersView({
               type="button"
               onClick={() => {
                 setSubView("roster");
+                setSelectedRosterInitialDoc("soul");
                 setSelectedRosterKey(coworkerCompositeKey(completedDraftToast));
                 setCompletedDraftToast(null);
               }}
@@ -736,7 +763,10 @@ export function CoworkersView({
               selectedCoworkerKey={selectedRosterKey}
               writesDisabled={writesDisabled}
               writableOtherMachines={writableOtherMachines}
-              onSelectCoworker={(c) => setSelectedRosterKey(coworkerCompositeKey(c))}
+              onSelectCoworker={(c, opts) => {
+                setSelectedRosterInitialDoc(opts?.initialDoc ?? "soul");
+                setSelectedRosterKey(coworkerCompositeKey(c));
+              }}
               onRecruitClick={() => setShowRecruitModal(true)}
               onOpenImport={
                 activeMachine
@@ -1027,6 +1057,7 @@ export function CoworkersView({
         coworkers={coworkers}
         templates={templates}
         selectedRosterCoworker={selectedRosterCoworker}
+        selectedRosterInitialDoc={selectedRosterInitialDoc}
         profileReloadTrigger={profileReloadTrigger}
         transferModal={transferModal}
         showNewWorkroomModal={showNewWorkroomModal}

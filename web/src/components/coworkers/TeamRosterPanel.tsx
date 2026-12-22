@@ -79,7 +79,10 @@ export interface TeamRosterPanelProps {
   selectedCoworkerKey?: string | null;
   writesDisabled?: boolean;
   writableOtherMachines?: ReadonlyArray<MachineInfo>;
-  onSelectCoworker: (coworker: CoworkerSummary) => void;
+  onSelectCoworker: (
+    coworker: CoworkerSummary,
+    opts?: { initialDoc?: "soul" | "memory" }
+  ) => void;
   onRecruitClick: () => void;
   onOpenImport?: () => void;
   onExportCoworkers?: (
@@ -142,6 +145,15 @@ export function TeamRosterPanel({
 
   const untrustedCount = useMemo(
     () => coworkers.filter((c) => c.trust_status !== "trusted").length,
+    [coworkers]
+  );
+
+  const pendingMemoryReviewCount = useMemo(
+    () =>
+      coworkers.reduce(
+        (sum, c) => sum + (c.pending_memory_candidates ?? 0),
+        0
+      ),
     [coworkers]
   );
 
@@ -263,6 +275,15 @@ export function TeamRosterPanel({
             >
               <ShieldAlert className="h-3 w-3" />
               {t("roster.needsTrustCount", { count: untrustedCount })}
+            </span>
+          )}
+          {pendingMemoryReviewCount > 0 && (
+            <span
+              data-testid="roster-pending-memory-count"
+              className="inline-flex items-center gap-1 rounded-full border border-warning-line bg-warning-subtle px-2 py-0.5 text-[11px] font-medium text-warning"
+            >
+              <ShieldAlert className="h-3 w-3" />
+              {t("roster.pendingMemoryCount", { count: pendingMemoryReviewCount })}
             </span>
           )}
           {runningDraftCount > 0 && (
@@ -639,6 +660,7 @@ export function TeamRosterPanel({
             const colorToken = getCoworkerColorToken(coworker.color, coworker.id);
             const isRepoLocal = Boolean(coworker.scope_root);
             const needsTrust = coworker.trust_status !== "trusted";
+            const pendingMemoryCount = coworker.pending_memory_candidates ?? 0;
             const skills = coworker.skills ?? [];
 
             return (
@@ -648,7 +670,7 @@ export function TeamRosterPanel({
                 className={`group rounded-xl border p-3.5 transition flex flex-col gap-2.5 bg-canvas ${
                   selected
                     ? "border-accent-line ring-1 ring-accent-line"
-                    : needsTrust
+                    : needsTrust || pendingMemoryCount > 0
                       ? "border-warning-line hover:bg-hover"
                       : "border-line hover:border-line-strong hover:bg-hover"
                 }`}
@@ -762,6 +784,31 @@ export function TeamRosterPanel({
                         <span>{t("roster.trusted")}</span>
                       </span>
                     )
+                  )}
+
+                  {pendingMemoryCount > 0 && (
+                    <button
+                      type="button"
+                      data-testid={`coworker-pending-memory-badge-${coworker.id}`}
+                      aria-label={t("roster.pendingMemoryBadgeAria", {
+                        count: pendingMemoryCount,
+                        name: coworker.name,
+                      })}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (selectMode) {
+                          toggleCheckedKey(key);
+                        } else {
+                          onSelectCoworker(coworker, { initialDoc: "memory" });
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-warning-line bg-warning-subtle hover:opacity-90 px-1.5 py-0.5 text-[10px] font-medium text-warning transition cursor-pointer"
+                    >
+                      <ShieldAlert className="h-2.5 w-2.5" />
+                      <span>
+                        {t("roster.pendingMemoryBadge", { count: pendingMemoryCount })}
+                      </span>
+                    </button>
                   )}
                 </div>
 

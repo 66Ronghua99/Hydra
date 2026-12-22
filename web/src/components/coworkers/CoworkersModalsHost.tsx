@@ -51,6 +51,7 @@ export interface CoworkersModalsHostProps {
   coworkers: CoworkerSummary[];
   templates: CoworkerTemplate[];
   selectedRosterCoworker: CoworkerSummary | null;
+  selectedRosterInitialDoc?: "soul" | "memory";
   profileReloadTrigger: number;
   transferModal: CoworkerTransferModalState | null;
   showNewWorkroomModal: boolean;
@@ -84,6 +85,7 @@ export function CoworkersModalsHost({
   coworkers,
   templates,
   selectedRosterCoworker,
+  selectedRosterInitialDoc = "soul",
   profileReloadTrigger,
   transferModal,
   showNewWorkroomModal,
@@ -115,6 +117,7 @@ export function CoworkersModalsHost({
           vault={vault}
           machineId={activeMachineId}
           coworker={selectedRosterCoworker}
+          initialDoc={selectedRosterInitialDoc}
           reloadTrigger={profileReloadTrigger}
           writableOtherMachines={writableOtherMachines}
           onClose={() => setSelectedRosterKey(null)}
@@ -138,6 +141,19 @@ export function CoworkersModalsHost({
                 coworkerCompositeKey(c) === coworkerCompositeKey(summary) ? summary : c
               )
             );
+          }}
+          onPendingMemoryCountChanged={(coworkerId, scopeRoot, count) => {
+            const key = `${scopeRoot || ""}::${coworkerId}`;
+            setCoworkers((prev) => {
+              let changed = false;
+              const next = prev.map((c) => {
+                if (coworkerCompositeKey(c) !== key) return c;
+                if ((c.pending_memory_candidates ?? 0) === count) return c;
+                changed = true;
+                return { ...c, pending_memory_candidates: count };
+              });
+              return changed ? next : prev;
+            });
           }}
           onOverwriteFromBundle={
             activeMachine

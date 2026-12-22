@@ -44,6 +44,30 @@ func (m *Manager) validateRuntimeSpec(cli, model, effort, agentMode string) erro
 	return nil
 }
 
+func (m *Manager) attachPendingMemoryCounts(list []protocol.CoworkerSummary) {
+	if m.store == nil || len(list) == 0 {
+		return
+	}
+	counts, err := m.store.CountPendingMemoryCandidatesByCoworker()
+	if err != nil || len(counts) == 0 {
+		return
+	}
+	for i := range list {
+		if cnt := counts[[2]string{list[i].ScopeRoot, list[i].ID}]; cnt > 0 {
+			list[i].PendingMemoryCandidates = cnt
+		}
+	}
+}
+
+func (m *Manager) attachPendingMemoryCount(summary *protocol.CoworkerSummary) {
+	if m.store == nil || summary == nil {
+		return
+	}
+	if cnt, err := m.store.CountPendingMemoryCandidatesForCoworker(summary.ScopeRoot, summary.ID); err == nil && cnt > 0 {
+		summary.PendingMemoryCandidates = cnt
+	}
+}
+
 func (m *Manager) emitRosterUpdated(scopeRoot string) {
 	if m.onEvent == nil || m.roster == nil {
 		return
@@ -56,6 +80,7 @@ func (m *Manager) emitRosterUpdated(scopeRoot string) {
 	if err != nil {
 		return
 	}
+	m.attachPendingMemoryCounts(list)
 	m.onEvent(protocol.EventCoworkerRosterUpdated, protocol.CoworkerRosterUpdatedEvent{
 		MachineID: m.machineID,
 		ScopeRoot: strings.TrimSpace(scopeRoot),
@@ -85,6 +110,7 @@ func (m *Manager) ListCoworkers(_ context.Context, req protocol.ListCoworkersReq
 	if coworkers == nil {
 		coworkers = []protocol.CoworkerSummary{}
 	}
+	m.attachPendingMemoryCounts(coworkers)
 	resp := &protocol.ListCoworkersResponse{
 		MachineID: m.machineID,
 		Coworkers: coworkers,
@@ -101,6 +127,7 @@ func (m *Manager) GetCoworker(_ context.Context, req protocol.GetCoworkerRequest
 	if err != nil {
 		return nil, err
 	}
+	m.attachPendingMemoryCount(&detail.Summary)
 	return &protocol.GetCoworkerResponse{Coworker: detail}, nil
 }
 
@@ -153,6 +180,7 @@ func (m *Manager) CreateCoworker(_ context.Context, req protocol.CreateCoworkerR
 	if err != nil {
 		return nil, err
 	}
+	m.attachPendingMemoryCount(&detail.Summary)
 	m.emitRosterUpdated(detail.Summary.ScopeRoot)
 	return &protocol.CreateCoworkerResponse{
 		OK:       true,
@@ -188,6 +216,7 @@ func (m *Manager) UpdateCoworker(_ context.Context, req protocol.UpdateCoworkerR
 	if req.MemoryMD != nil && detail.MemoryMD != oldMem {
 		m.recordMemoryRevisionWithBaseline(MemoryTargetCoworker, detail.Summary.ScopeRoot, detail.Summary.ID, "", "owner", "owner_edit", oldMem, detail.MemoryMD)
 	}
+	m.attachPendingMemoryCount(&detail.Summary)
 	m.emitRosterUpdated(detail.Summary.ScopeRoot)
 	return &protocol.UpdateCoworkerResponse{
 		OK:       true,
@@ -212,11 +241,39 @@ func (m *Manager) TrustCoworker(_ context.Context, req protocol.TrustCoworkerReq
 	if err != nil {
 		return nil, err
 	}
+	m.attachPendingMemoryCount(&summary)
 	m.emitRosterUpdated(summary.ScopeRoot)
 	return &protocol.TrustCoworkerResponse{
 		OK:       true,
 		Coworker: summary,
 	}, nil
+}
+
+// DeleteWorkroom deletes a Workroom, cleans up its room-scoped disk state, and
+// emits roster updates when any pending memory candidates were cascade-deleted.
+func (m *Manager) DeleteWorkroom(roomID string) error {
+	roomID = strings.TrimSpace(roomID)
+	var affectedScopes []string
+	if m.store != nil {
+		if pending, err := m.store.ListMemoryCandidates("", "", roomID, MemoryCandidateStatusPending); err == nil && len(pending) > 0 {
+			seen := make(map[string]struct{}, len(pending))
+			for _, cand := range pending {
+				if _, ok := seen[cand.ScopeRoot]; !ok {
+					seen[cand.ScopeRoot] = struct{}{}
+					affectedScopes = append(affectedScopes, cand.ScopeRoot)
+				}
+			}
+		}
+	}
+	if err := m.store.DeleteWorkroom(roomID); err != nil {
+		return err
+	}
+	m.CleanupRoomMemoryDir(roomID)
+	m.CleanupRoomTokenFile(roomID)
+	for _, scopeRoot := range affectedScopes {
+		m.emitRosterUpdated(scopeRoot)
+	}
+	return nil
 }
 
 func (m *Manager) AIDraftCoworkerRPC(_ context.Context, req protocol.AIDraftCoworkerRequest) (*protocol.AIDraftCoworkerResponse, error) {

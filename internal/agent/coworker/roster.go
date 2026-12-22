@@ -734,7 +734,7 @@ func (r *Roster) AppendMemoryWithPrev(scopeRoot, id, entry string) (oldContent s
 		next = existing + sep + trimmedEntry + "\n"
 	}
 	if len(next) > MaxMemoryFileBytes {
-		return "", "", fmt.Errorf("%w: MEMORY.md would exceed maximum disk size (%d > %d bytes); compact with 'hydra coworker memory replace' first", ErrInvalidInput, len(next), MaxMemoryFileBytes)
+		return "", "", fmt.Errorf("%w: MEMORY.md would exceed maximum disk size (%d > %d bytes); edit or compact with 'hydra coworker memory edit' first", ErrInvalidInput, len(next), MaxMemoryFileBytes)
 	}
 
 	if err := atomicWriteFile(memPath, []byte(next), 0o600); err != nil {
@@ -743,19 +743,19 @@ func (r *Roster) AppendMemoryWithPrev(scopeRoot, id, entry string) (oldContent s
 	return existing, next, nil
 }
 
-// ReplaceMemory atomically compacts/replaces an existing non-empty Coworker MEMORY.md
-// using Compare-And-Swap (SHA-256). To prevent coworkers from bypassing the L2 staging
-// queue, ReplaceMemory strictly requires non-empty existing memory, forbids expanding
-// total byte size (len(new) <= len(existing)), rejects newly introduced prompt-injection
-// patterns, preserves any Owner-pinned immutable rules block verbatim, and backs up the
-// previous content to MEMORY.md.prev (0600) before overwriting.
+// ReplaceMemory atomically edits/replaces a Coworker's MEMORY.md using Compare-And-Swap
+// (SHA-256). It supports first-time writes when MEMORY.md is absent/empty (using the SHA-256
+// of "") and free editing/expansion/compaction up to MaxMemoryFileBytes (32 KiB), while
+// strictly rejecting empty writes, newly introduced prompt-injection patterns, symlink
+// escapes, or modifications to Owner-pinned immutable rules, and backing up the previous
+// content to MEMORY.md.prev (0600) before overwriting.
 func (r *Roster) ReplaceMemory(scopeRoot, id, expectedHash, newContent string) (oldContent string, normalized string, newHash string, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	expectedHash = strings.ToLower(strings.TrimSpace(expectedHash))
 	if expectedHash == "" {
-		return "", "", "", fmt.Errorf("%w: expected_hash is required for memory replace", ErrInvalidInput)
+		return "", "", "", fmt.Errorf("%w: expected_hash is required for memory edit", ErrInvalidInput)
 	}
 
 	_, dir, err := r.CoworkerDir(scopeRoot, id)
@@ -792,29 +792,23 @@ func (r *Roster) ReplaceMemory(scopeRoot, id, expectedHash, newContent string) (
 		return "", "", "", fmt.Errorf("%w: MEMORY.md sha256 mismatch (expected %s, current %s); run 'hydra coworker memory show' and retry", ErrConflict, expectedHash, curHash)
 	}
 
-	if strings.TrimSpace(existing) == "" {
-		return "", "", "", fmt.Errorf("%w: MEMORY.md is empty; use 'hydra coworker memory append' to stage new entries for Owner promotion", ErrInvalidInput)
-	}
 	if strings.TrimSpace(newContent) == "" {
-		return "", "", "", fmt.Errorf("%w: refusing to replace non-empty MEMORY.md with empty content", ErrInvalidInput)
+		return "", "", "", fmt.Errorf("%w: refusing to write empty MEMORY.md content", ErrInvalidInput)
 	}
 
 	normalized = newContent
-	if strings.TrimSpace(normalized) != "" && !strings.HasSuffix(normalized, "\n") {
+	if !strings.HasSuffix(normalized, "\n") {
 		normalized += "\n"
 	}
 	if len(normalized) > MaxMemoryFileBytes {
 		return "", "", "", fmt.Errorf("%w: MEMORY.md exceeds maximum disk size (%d > %d bytes)", ErrInvalidInput, len(normalized), MaxMemoryFileBytes)
 	}
-	if len(normalized) > len(existing) {
-		return "", "", "", fmt.Errorf("%w: memory replace is restricted to compacting existing MEMORY.md (%d > %d bytes); stage new knowledge via 'hydra coworker memory append'", ErrInvalidInput, len(normalized), len(existing))
-	}
 
 	if err := VerifyPinnedBlockPreserved(existing, normalized); err != nil {
 		return "", "", "", err
 	}
-	if risk := DetectMemoryInjectionRisk(normalized); risk != "" && DetectMemoryInjectionRisk(existing) == "" {
-		return "", "", "", fmt.Errorf("%w: memory replace rejected by injection guard (rule: %s)", ErrInvalidInput, risk)
+	if risk := DetectNewMemoryInjectionRisk(existing, normalized); risk != "" {
+		return "", "", "", fmt.Errorf("%w: memory edit rejected by injection guard (rule: %s); remove risky phrasing or submit via 'hydra coworker memory append' for Owner review", ErrInvalidInput, risk)
 	}
 
 	if err := atomicWriteFile(prevPath, []byte(existing), 0o600); err != nil {

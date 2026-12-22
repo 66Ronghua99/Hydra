@@ -158,19 +158,18 @@ test.describe("Workroom Graceful Refresh, Refresh All, Force Reset & Memory Evol
       timeout: 20_000,
     });
 
-    // Verify the wrap-up `memory append` entry was staged in coworker_memory_candidates
-    // (preserving cross-room isolation by NOT polluting global MEMORY.md until Owner promotes it),
-    // while still being inherited seamlessly in this room after Graceful Refresh!
-    const coworkersDB = path.join(qaEnv.agentConfigDir, "coworkers.db");
+    // Verify the clean wrap-up `memory append` entry was saved DIRECTLY to global MEMORY.md
+    // (autonomous write with zero quarantine candidates) and is inherited seamlessly after Graceful Refresh!
+    const devMemoryPath = path.join(qaEnv.agentConfigDir, "coworkers", "gr-dev", "MEMORY.md");
     await expect
-      .poll(() => queryPendingCandidates(coworkersDB, "gr-dev"), {
-        timeout: 10_000,
-      })
+      .poll(
+        () => (fs.existsSync(devMemoryPath) ? fs.readFileSync(devMemoryPath, "utf8") : ""),
+        { timeout: 10_000 },
+      )
       .toContain("WRAPUP_MEMORY_FOR_gr-dev: durable preference persisted before rotation.");
 
-    const devMemoryPath = path.join(qaEnv.agentConfigDir, "coworkers", "gr-dev", "MEMORY.md");
-    const globalMem = fs.existsSync(devMemoryPath) ? fs.readFileSync(devMemoryPath, "utf8") : "";
-    expect(globalMem).not.toContain("WRAPUP_MEMORY_FOR_gr-dev");
+    const coworkersDB = path.join(qaEnv.agentConfigDir, "coworkers.db");
+    expect(queryPendingCandidates(coworkersDB, "gr-dev")).toBe("");
 
     // 5. Wake @gr-dev in a brand-new session and assert the fresh session's bootstrap preamble
     //    actually received BOTH the newly persisted MEMORY.md (inside data_only fence) AND the real handoff_summary!

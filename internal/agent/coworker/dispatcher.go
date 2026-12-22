@@ -1243,7 +1243,15 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 			memPath = filepath.Join(cowDir, coworkerMemoryFile)
 		}
 		roomMem, _ := m.ReadRoomMemory(room.ID)
-		pendingCands, _ := m.store.ListPendingCandidatesForRoom(member.ScopeRoot, member.CoworkerID, room.ID)
+		rawPendingCands, _ := m.store.ListPendingCandidatesForRoom(member.ScopeRoot, member.CoworkerID, room.ID)
+		var pendingCands []protocol.MemoryCandidate
+		for _, cand := range rawPendingCands {
+			// Never inject quarantined high-risk prompt-injection candidates back into any session preamble.
+			if strings.TrimSpace(cand.FlaggedReason) != "" {
+				continue
+			}
+			pendingCands = append(pendingCands, cand)
+		}
 		preamble := BuildBootstrapPreamble(BootstrapPreambleInput{
 			Room:              room,
 			Member:            member,

@@ -1095,4 +1095,41 @@ describe("Coworkers collapsible rails & 3-tier container-responsive layout", () 
       expect(html).not.toMatch(/\b(slate|gray|zinc|neutral|stone)-\d{2,3}\b/);
     }
   });
+
+  it("displays total pending memory review count badge on Team Roster tab only when pending_memory_candidates > 0", () => {
+    const cleanHtml = renderToStaticMarkup(
+      <CoworkersView
+        client={createMockClient()}
+        vault={createMockVault()}
+        machines={[mockOnlineMachine]}
+        selectedMachineId="m1"
+        onRequestUnlock={vi.fn()}
+        initialWorkrooms={mockWorkrooms}
+        initialCoworkers={mockCoworkers}
+        initialSelectedWorkroomId="wr-needs-boss"
+      />
+    );
+    expect(cleanHtml).not.toContain('data-testid="roster-tab-pending-memory-badge"');
+
+    const withPending: CoworkerSummary[] = [
+      { ...mockCoworkers[0]!, pending_memory_candidates: 2 },
+      { ...mockCoworkers[1]!, pending_memory_candidates: 1 },
+    ];
+    const flaggedHtml = renderToStaticMarkup(
+      <CoworkersView
+        client={createMockClient()}
+        vault={createMockVault()}
+        machines={[mockOnlineMachine]}
+        selectedMachineId="m1"
+        onRequestUnlock={vi.fn()}
+        initialWorkrooms={mockWorkrooms}
+        initialCoworkers={withPending}
+        initialSelectedWorkroomId="wr-needs-boss"
+      />
+    );
+    expect(flaggedHtml).toContain('data-testid="roster-tab-pending-memory-badge"');
+    expect(flaggedHtml).toMatch(
+      /data-testid="roster-tab-pending-memory-badge"[^>]*>.*?3<\/span>/
+    );
+  });
 });

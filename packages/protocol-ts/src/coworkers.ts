@@ -75,6 +75,7 @@ export interface CoworkerSummary {
   config_hash: string;
   soul_preview?: string;
   validation_error?: string;
+  pending_memory_candidates?: number;
   updated_at: number;
 }
 

@@ -221,6 +221,9 @@ export const ZH_CN_COWORKERS: Record<keyof typeof EN_COWORKERS, string> = {
   // TeamRosterPanel
   "roster.title": "团队阵容",
   "roster.needsTrustCount": "{{count}} 位待信任",
+  "roster.pendingMemoryCount": "待审记忆 {{count}}",
+  "roster.pendingMemoryBadge": "待审记忆 {{count}}",
+  "roster.pendingMemoryBadgeAria": "审核 {{name}} 的 {{count}} 条待审风控记忆",
   "roster.generatingCount": "{{count}} 位生成中",
   "roster.scopeAll": "全部",
   "roster.scopeGlobal": "全局",
@@ -376,8 +379,8 @@ export const ZH_CN_COWORKERS: Record<keyof typeof EN_COWORKERS, string> = {
   "roomMemory.errRestore": "回滚协作室记忆版本失败。",
   "roomMemory.archivedHint": "协作室已归档 — 共享记忆为只读。",
 
-  "memoryEvolution.pendingTitle": "待晋升记忆候补 ({{count}})",
-  "memoryEvolution.pendingEmpty": "暂无等待晋升的记忆候补。",
+  "memoryEvolution.pendingTitle": "待审风控记忆 ({{count}})",
+  "memoryEvolution.pendingEmpty": "暂无高危待审记忆。常规记忆更新已直接自治生效，仅命中安全风控的条目会在此隔离待审。",
   "memoryEvolution.fromRoom": "来自 {{room}}",
   "memoryEvolution.flaggedBadge": "安全警示：{{reason}}",
   "memoryEvolution.promote": "晋升",

@@ -245,8 +245,8 @@ Commands:
   coworker [--ctx <path>] history [--limit <n>] [--before <msg-id>] [--sender <id>] [--json]
   coworker [--ctx <path>] show <msg-id> [--max-bytes <n>] [--json]
   coworker [--ctx <path>] refresh --summary <md> [--continue <prompt>]
-  coworker [--ctx <path>] memory [show | append [--body-file <path>] | replace --expected-hash <sha256> [--body-file <path>]]
-  coworker [--ctx <path>] room-memory [show | append [--body-file <path>] | replace --expected-hash <sha256> [--body-file <path>]]
+  coworker [--ctx <path>] memory [show | append [--body-file <path>] | edit --expected-hash <sha256> [--body-file <path>]]  (alias: replace)
+  coworker [--ctx <path>] room-memory [show | append [--body-file <path>] | edit --expected-hash <sha256> [--body-file <path>]]  (alias: replace)
   coworker [--ctx <path>] idle [--note <reason>]
   coworker [--ctx <path>] complete --summary <md>
 

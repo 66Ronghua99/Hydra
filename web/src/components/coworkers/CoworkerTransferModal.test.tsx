@@ -714,6 +714,31 @@ describe("TeamRosterPanel & CoworkerProfileDrawer — conditional multi-machine 
     ).toBeTruthy();
   });
 
+  it("invokes onSelectCoworker with { initialDoc: 'memory' } when clicking pending memory badge in TeamRosterPanel", async () => {
+    const flagged = makeSummary({
+      id: "mem-review-bot",
+      name: "Memory Bot",
+      pending_memory_candidates: 2,
+    });
+    const onSelectCoworker = vi.fn();
+    const tree = await renderComponentWithHooks(TeamRosterPanel, {
+      coworkers: [flagged],
+      onSelectCoworker,
+      onRecruitClick: vi.fn(),
+    });
+    const badgeBtn = findElement(
+      tree,
+      (el) => el.props["data-testid"] === "coworker-pending-memory-badge-mem-review-bot"
+    );
+    expect(badgeBtn).toBeTruthy();
+    const stopPropagation = vi.fn();
+    (badgeBtn!.props.onClick as (e: { stopPropagation: () => void }) => void)({
+      stopPropagation,
+    });
+    expect(stopPropagation).toHaveBeenCalledTimes(1);
+    expect(onSelectCoworker).toHaveBeenCalledWith(flagged, { initialDoc: "memory" });
+  });
+
   it("renders CoworkerProfileDrawer Transfer menu with conditional Push and global-only Overwrite", async () => {
     const client = {
       rpc: vi.fn(async () => ({ payload: { models: [] } })),

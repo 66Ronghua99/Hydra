@@ -58,7 +58,7 @@ func TestBuildBootstrapPreambleFullAndTruncatedMemory(t *testing.T) {
 		"LATEST_TAIL_MEMORY_MUST_SURVIVE",
 		"omitted",
 		"Memory Compact Reminder",
-		"memory replace --expected-hash",
+		"memory edit --expected-hash",
 		"single `cwd`",
 		"[Context Refresh Handoff]",
 		"Completed phase 1 API wiring; next step is UDS tests.",
@@ -309,21 +309,24 @@ func TestFormatGracefulWrapupPromptLayerSeparationAndRoleBranching(t *testing.T)
 		}
 	}
 
-	// 2. MEMORY.md > 75% compaction branch (with empty-replace safeguard + separate staging append).
+	// 2. MEMORY.md > 75% compaction branch (with memory edit + empty-edit safeguard).
 	overMem := SoftMemoryCompactThresholdBytes + 128
 	compactMem := FormatGracefulWrapupPrompt(multiRoom, multiRoom.Members[1], prefix, "", overMem, 256)
 	for _, want := range []string{
 		"Compact Personal Long-Term Memory (`MEMORY.md`",
-		"compaction-only",
 		prefix + " memory show",
-		prefix + " memory replace --expected-hash <sha256> --body-file - <<'EOF' ... EOF",
+		prefix + " memory edit --expected-hash <sha256> --body-file - <<'EOF' ... EOF",
 		"preserving any Owner Pinned Rules verbatim",
-		"`replace` rejects empty content — if no Pinned Rules or preferences remain, keep a single concise placeholder line and let Owner clear it",
+		"`edit` rejects empty content — if no Pinned Rules or preferences remain, keep a single concise placeholder line and let Owner clear it",
 		"Delete** project-specific facts, technique-specific implementation pitfalls, UI/component bug notes, and PR recaps",
-		"stage it separately via `" + prefix + " memory append --body-file - <<'EOF' ... EOF` — otherwise **skip `memory append`**",
 	} {
 		if !strings.Contains(compactMem, want) {
 			t.Errorf("over-75%% MEMORY.md wrap-up prompt missing %q\n--- prompt ---\n%s", want, compactMem)
+		}
+	}
+	for _, forbidden := range []string{"compaction-only", "must shrink", "stage it separately"} {
+		if strings.Contains(compactMem, forbidden) {
+			t.Errorf("over-75%% MEMORY.md wrap-up prompt must not contain legacy wording %q\n--- prompt ---\n%s", forbidden, compactMem)
 		}
 	}
 
@@ -333,8 +336,8 @@ func TestFormatGracefulWrapupPromptLayerSeparationAndRoleBranching(t *testing.T)
 	for _, want := range []string{
 		"Compact Shared Workroom Memory (`ROOM_MEMORY.md`",
 		prefix + " room-memory show",
-		"`replace` rejects empty content",
-		prefix + " room-memory replace --expected-hash <sha256> --body-file - <<'EOF' ... EOF",
+		"`edit` rejects empty content",
+		prefix + " room-memory edit --expected-hash <sha256> --body-file - <<'EOF' ... EOF",
 	} {
 		if !strings.Contains(leadCompact, want) {
 			t.Errorf("Lead over-75%% ROOM_MEMORY.md prompt missing %q\n--- prompt ---\n%s", want, leadCompact)
@@ -345,13 +348,13 @@ func TestFormatGracefulWrapupPromptLayerSeparationAndRoleBranching(t *testing.T)
 	if !strings.Contains(nonLeadSkip, "**Skip** updating `ROOM_MEMORY.md` during this refresh (Room Lead handles compaction to avoid CAS conflicts)") {
 		t.Errorf("non-lead over-75%% ROOM_MEMORY.md prompt should instruct SKIP:\n%s", nonLeadSkip)
 	}
-	if strings.Contains(nonLeadSkip, "room-memory replace") {
-		t.Errorf("non-lead over-75%% ROOM_MEMORY.md prompt must not instruct room-memory replace:\n%s", nonLeadSkip)
+	if strings.Contains(nonLeadSkip, "room-memory edit") || strings.Contains(nonLeadSkip, "room-memory replace") {
+		t.Errorf("non-lead over-75%% ROOM_MEMORY.md prompt must not instruct room-memory edit/replace:\n%s", nonLeadSkip)
 	}
 
 	// 4. Solo member (no LeadCoworkerID set) also gets ROOM_MEMORY.md compaction instructions when >75%.
 	soloCompact := FormatGracefulWrapupPrompt(soloRoom, soloRoom.Members[0], prefix, "", 256, overRoom)
-	if !strings.Contains(soloCompact, "Compact Shared Workroom Memory (`ROOM_MEMORY.md`") || !strings.Contains(soloCompact, "room-memory replace") {
+	if !strings.Contains(soloCompact, "Compact Shared Workroom Memory (`ROOM_MEMORY.md`") || !strings.Contains(soloCompact, "room-memory edit") {
 		t.Errorf("solo member over-75%% ROOM_MEMORY.md prompt should compact:\n%s", soloCompact)
 	}
 }
@@ -394,6 +397,8 @@ func TestBuildBootstrapPreambleMemoryGuidanceAndTrustBoundariesVerbatim(t *testi
 		// Updated slim Communication Protocol descriptions.
 		"single-rotation handoff only; target <= 2 KiB",
 		"Owner prefs/red lines or rare universal principles only; skip if none",
+		"memory show|append|edit --expected-hash <sha256>",
+		"room-memory show|append|edit --expected-hash <sha256>",
 		"room goal/decisions/baseline; no PR diaries; skip if unchanged",
 		"### Targeted Delivery Rules",
 		"<cw> history [--limit N] [--before <id>] [--sender <id>] [--json]",

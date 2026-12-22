@@ -28,8 +28,9 @@ type CoworkerSummary struct {
 	TrustStatus     string                  `json:"trust_status"` // "trusted" | "untrusted" | "modified"
 	ConfigHash      string                  `json:"config_hash"`
 	SoulPreview     string                  `json:"soul_preview,omitempty"`
-	ValidationError string                  `json:"validation_error,omitempty"`
-	UpdatedAt       int64                   `json:"updated_at"`
+	ValidationError         string                  `json:"validation_error,omitempty"`
+	PendingMemoryCandidates int                     `json:"pending_memory_candidates,omitempty"`
+	UpdatedAt               int64                   `json:"updated_at"`
 }
 
 // CoworkerDetail returns the full blueprint including SOUL.md and MEMORY.md contents.
@@ -564,7 +565,7 @@ type MemoryRevision struct {
 	CoworkerID  string `json:"coworker_id,omitempty"`
 	RoomID      string `json:"room_id,omitempty"`
 	Actor       string `json:"actor"`
-	Action      string `json:"action"` // "owner_edit" | "append" | "replace" | "promote" | "rollback"
+	Action      string `json:"action"` // "owner_edit" | "append" | "edit" | "replace" | "promote" | "rollback"
 	DiffSummary string `json:"diff_summary,omitempty"`
 	ContentMD   string `json:"content_md"`
 	SHA256      string `json:"sha256"`

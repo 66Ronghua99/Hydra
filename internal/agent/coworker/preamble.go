@@ -105,24 +105,25 @@ func BuildBootstrapPreamble(in BootstrapPreambleInput) string {
 	b.WriteString("\n## Persistent Memory (MEMORY.md)\n\n")
 	combinedEvolved := strings.TrimSpace(evolvedMem)
 	if len(in.PendingCandidates) > 0 {
-		var stagedBuf strings.Builder
-		stagedBuf.WriteString("### Pending Global Promotion (this workroom only)\n")
+		var stagedLines []string
 		for _, cand := range in.PendingCandidates {
+			// Never inject quarantined high-risk prompt-injection candidates into any session preamble.
+			if strings.TrimSpace(cand.FlaggedReason) != "" {
+				continue
+			}
 			entry := strings.TrimSpace(cand.EntryMD)
 			if entry == "" {
 				continue
 			}
-			if cand.FlaggedReason != "" {
-				fmt.Fprintf(&stagedBuf, "- [Flagged for Owner review: %s] %s\n", cand.FlaggedReason, entry)
-			} else {
-				fmt.Fprintf(&stagedBuf, "- %s\n", entry)
-			}
+			stagedLines = append(stagedLines, "- "+entry)
 		}
-		stagedText := strings.TrimSpace(stagedBuf.String())
-		if combinedEvolved == "" {
-			combinedEvolved = stagedText
-		} else {
-			combinedEvolved = combinedEvolved + "\n\n" + stagedText
+		if len(stagedLines) > 0 {
+			stagedText := "### Pending Global Promotion (this workroom only)\n" + strings.Join(stagedLines, "\n")
+			if combinedEvolved == "" {
+				combinedEvolved = stagedText
+			} else {
+				combinedEvolved = combinedEvolved + "\n\n" + stagedText
+			}
 		}
 	}
 
@@ -151,7 +152,7 @@ func BuildBootstrapPreamble(in BootstrapPreambleInput) string {
 		b.WriteString("</evolved_memory>\n")
 	}
 	if len(mem) > SoftMemoryCompactThresholdBytes {
-		fmt.Fprintf(&b, "\n> **Memory Compact Reminder**: Your `MEMORY.md` is currently %d / %d bytes (>75%% of inline budget). On your next context refresh, run `hydra coworker memory show`, prune project-specific/technical trivia (keep only Owner collaboration preferences and rare universal security/architecture principles), and compact via `hydra coworker memory replace --expected-hash <sha256> --body-file - <<'EOF' ... EOF` (preserving any Owner Pinned Rules verbatim).\n",
+		fmt.Fprintf(&b, "\n> **Memory Compact Reminder**: Your `MEMORY.md` is currently %d / %d bytes (>75%% of inline budget). On your next context refresh, run `hydra coworker memory show`, prune project-specific/technical trivia (keep only Owner collaboration preferences and rare universal security/architecture principles), and edit via `hydra coworker memory edit --expected-hash <sha256> --body-file - <<'EOF' ... EOF` (preserving any Owner Pinned Rules verbatim).\n",
 			len(mem), MaxInlineMemoryBytes)
 	}
 
@@ -168,7 +169,7 @@ func BuildBootstrapPreamble(in BootstrapPreambleInput) string {
 		}
 		b.WriteString("</room_memory>\n")
 		if (isLead || isSolo) && len(in.RoomMemoryMD) > SoftRoomMemoryCompactThresholdBytes {
-			fmt.Fprintf(&b, "\n> **Room Memory Compact Reminder**: Shared `ROOM_MEMORY.md` is currently %d / %d bytes (>75%% of inline budget). Room Lead (or solo member): run `hydra coworker room-memory show`, prune PR diaries, resolved tasks, and implementation trivia (keep only active room goal, Owner-approved decisions, scope boundaries, and baseline), and compact via `hydra coworker room-memory replace --expected-hash <sha256> --body-file - <<'EOF' ... EOF`.\n",
+			fmt.Fprintf(&b, "\n> **Room Memory Compact Reminder**: Shared `ROOM_MEMORY.md` is currently %d / %d bytes (>75%% of inline budget). Room Lead (or solo member): run `hydra coworker room-memory show`, prune PR diaries, resolved tasks, and implementation trivia (keep only active room goal, Owner-approved decisions, scope boundaries, and baseline), and edit via `hydra coworker room-memory edit --expected-hash <sha256> --body-file - <<'EOF' ... EOF`.\n",
 				len(in.RoomMemoryMD), MaxInlineRoomMemoryBytes)
 		}
 	}
@@ -237,7 +238,7 @@ func BuildBootstrapPreamble(in BootstrapPreambleInput) string {
 	b.WriteString("- `<cw> history [--limit N] [--before <id>] [--sender <id>] [--json]` — read-only index (default 20, max 50).\n")
 	b.WriteString("- `<cw> show <msg_id> [--max-bytes N] [--json]` — read-only full message (default 32 KiB, max 64 KiB).\n")
 	b.WriteString("- `<cw> idle` — end turn with no message.\n")
-	b.WriteString("- Other: `<cw> refresh --summary-file - <<'EOF' ... EOF` (single-rotation handoff only; target <= 2 KiB); `<cw> memory show|append|replace --expected-hash <sha256>` (Owner prefs/red lines or rare universal principles only; skip if none); `<cw> room-memory show|append|replace --expected-hash <sha256>` (room goal/decisions/baseline; no PR diaries; skip if unchanged)")
+	b.WriteString("- Other: `<cw> refresh --summary-file - <<'EOF' ... EOF` (single-rotation handoff only; target <= 2 KiB); `<cw> memory show|append|edit --expected-hash <sha256>` (Owner prefs/red lines or rare universal principles only; skip if none); `<cw> room-memory show|append|edit --expected-hash <sha256>` (room goal/decisions/baseline; no PR diaries; skip if unchanged)")
 	if isLead || isSolo {
 		b.WriteString("; `<cw> complete --summary-file - <<'EOF' ... EOF` (Lead/solo only)")
 	}
@@ -455,7 +456,7 @@ func FormatGracefulWrapupPrompt(room protocol.WorkroomSummary, member protocol.W
 	if roomMemBytes > SoftRoomMemoryCompactThresholdBytes {
 		if isLead || isSolo {
 			fmt.Fprintf(&b, "1. **Compact Shared Workroom Memory (`ROOM_MEMORY.md` — %d / %d bytes, >75%% budget)**:\n", roomMemBytes, MaxInlineRoomMemoryBytes)
-			fmt.Fprintf(&b, "   - Run `%s room-memory show`, prune PR diaries, resolved tasks, and implementation trivia (keep at least the active room goal, Owner-approved decisions, scope boundaries, and baseline; `replace` rejects empty content), and compact via `%s room-memory replace --expected-hash <sha256> --body-file - <<'EOF' ... EOF` (never store secrets or tokens).\n", prefix, prefix)
+			fmt.Fprintf(&b, "   - Run `%s room-memory show`, prune PR diaries, resolved tasks, and implementation trivia (keep at least the active room goal, Owner-approved decisions, scope boundaries, and baseline; `edit` rejects empty content), and update via `%s room-memory edit --expected-hash <sha256> --body-file - <<'EOF' ... EOF` (never store secrets or tokens).\n", prefix, prefix)
 		} else {
 			fmt.Fprintf(&b, "1. **Shared Workroom Memory (`ROOM_MEMORY.md` — %d / %d bytes, >75%% budget)**: **Skip** updating `ROOM_MEMORY.md` during this refresh (Room Lead handles compaction to avoid CAS conflicts).\n", roomMemBytes, MaxInlineRoomMemoryBytes)
 		}
@@ -467,12 +468,11 @@ func FormatGracefulWrapupPrompt(room protocol.WorkroomSummary, member protocol.W
 	}
 	if memBytes > SoftMemoryCompactThresholdBytes {
 		fmt.Fprintf(&b, "2. **Compact Personal Long-Term Memory (`MEMORY.md` — %d / %d bytes, >75%% budget)**:\n", memBytes, MaxInlineMemoryBytes)
-		fmt.Fprintf(&b, "   - Run `%s memory show` and prune bloat via compaction-only `%s memory replace --expected-hash <sha256> --body-file - <<'EOF' ... EOF` (must shrink or clean existing content, preserving any Owner Pinned Rules verbatim; `replace` rejects empty content — if no Pinned Rules or preferences remain, keep a single concise placeholder line and let Owner clear it; never store secrets or tokens).\n", prefix, prefix)
+		fmt.Fprintf(&b, "   - Run `%s memory show` and rewrite/dedupe/merge/compact freely via `%s memory edit --expected-hash <sha256> --body-file - <<'EOF' ... EOF` (preserving any Owner Pinned Rules verbatim; `edit` rejects empty content — if no Pinned Rules or preferences remain, keep a single concise placeholder line and let Owner clear it; never store secrets or tokens).\n", prefix, prefix)
 		b.WriteString("   - **Delete** project-specific facts, technique-specific implementation pitfalls, UI/component bug notes, and PR recaps; **retain only** Owner collaboration preferences/red lines and rare cross-project universal security/architecture principles.\n")
-		fmt.Fprintf(&b, "   - If (and only if) this round revealed a genuinely new Owner preference or rare universal principle not yet in `MEMORY.md`, stage it separately via `%s memory append --body-file - <<'EOF' ... EOF` — otherwise **skip `memory append`**.\n", prefix)
 	} else {
 		b.WriteString("2. **Personal Long-Term Memory (`MEMORY.md` — default: SKIP; high bar, quality over quantity)**:\n")
-		fmt.Fprintf(&b, "   - Stage via `%s memory append --body-file - <<'EOF' ... EOF` **ONLY** if this round produced clear, high-signal evidence of either:\n", prefix)
+		fmt.Fprintf(&b, "   - Update directly via `%s memory append --body-file - <<'EOF' ... EOF` (or reorganize with `%s memory edit --expected-hash <sha256> --body-file - <<'EOF' ... EOF`) **ONLY** if this round produced clear, high-signal evidence of either:\n", prefix, prefix)
 		b.WriteString("     (a) **Owner collaboration style & personal preferences**: communication habits, aesthetic/UX taste, requirement focus, workflow/delivery standards, or explicit Owner corrections/red lines; OR\n")
 		b.WriteString("     (b) **Rare, cross-project universal principles**: strictly universal security defense or high-level system architecture/design principles.\n")
 		b.WriteString("   - **STRICTLY FORBIDDEN**: project-specific facts, technique-specific implementation pitfalls, component/UI bug details, file paths, or PR recaps (models do not need project trivia in long-term memory).\n")
@@ -518,7 +518,7 @@ func formatBoundedMemoryWithCmd(content string, maxBytes int, hasPinned bool, cm
 		if omitted < 0 {
 			omitted = 0
 		}
-		notice := fmt.Sprintf("[... omitted %d earlier bytes; run 'hydra coworker %s show' / 'replace --expected-hash ...' to compact ...]\n\n", omitted, cmdName)
+		notice := fmt.Sprintf("[... omitted %d earlier bytes; run 'hydra coworker %s show' / 'edit --expected-hash ...' to compact ...]\n\n", omitted, cmdName)
 		return notice + tail, true, omitted
 	}
 	// Preserve 25% head (2 KiB for 8 KiB MEMORY.md, 1.5 KiB for 6 KiB ROOM_MEMORY.md)
@@ -534,7 +534,7 @@ func formatBoundedMemoryWithCmd(content string, maxBytes int, hasPinned bool, cm
 	if omitted <= 0 {
 		return content, false, 0
 	}
-	notice := fmt.Sprintf("\n\n[... omitted %d bytes in middle; run 'hydra coworker %s show' / 'replace --expected-hash ...' to compact ...]\n\n", omitted, cmdName)
+	notice := fmt.Sprintf("\n\n[... omitted %d bytes in middle; run 'hydra coworker %s show' / 'edit --expected-hash ...' to compact ...]\n\n", omitted, cmdName)
 	return strings.TrimRight(head, "\n") + notice + strings.TrimLeft(tail, "\n"), true, omitted
 }
 
