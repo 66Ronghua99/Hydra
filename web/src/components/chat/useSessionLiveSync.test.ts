@@ -881,4 +881,66 @@ describe("useSessionLiveSync", () => {
 
     vi.unstubAllGlobals();
   });
+
+  it("suppresses auto mark_read while keep-alive tab is hidden and marks read once when returning visible", async () => {
+    const { client, rpc } = makeMockClient();
+    const msgs: ContentMessage[] = [
+      { seq: 1, role: "user", markdown: "hello", timestamp: 1, origin: "remote" },
+      { seq: 2, role: "assistant", markdown: "world", timestamp: 2, origin: "local" },
+      { seq: 3, role: "user", markdown: "follow up", timestamp: 3, origin: "remote" },
+      { seq: 4, role: "assistant", markdown: "background reply", timestamp: 4, origin: "local" },
+    ];
+    rpc.mockImplementation(async (_mid, action) => {
+      if (action === "read_messages") {
+        return { type: "rpc_response", payload: { messages: msgs } };
+      }
+      if (action === "get_session_live_state") {
+        return {
+          type: "rpc_response",
+          payload: {
+            agent_type: "agy",
+            session_id: "sess-1",
+            status: "idle",
+            config: mockConfig,
+            pending_interactions: [],
+          } satisfies SessionLiveState,
+        };
+      }
+      return { type: "rpc_response", payload: { ok: true } };
+    });
+
+    const unreadSession = makeSession({
+      status: "idle",
+      has_unread: true,
+      last_content_seq: 4,
+      last_read_seq: 2,
+      content_hash: "hash-4",
+    });
+
+    // Render hidden keep-alive tab: messages load, but mark_read MUST NOT fire.
+    const hiddenParams = makeParams(client, {
+      session: unreadSession,
+      isVisible: false,
+    });
+    renderHook(hiddenParams);
+    await flushMicrotasks();
+    renderHook(hiddenParams);
+    await flushMicrotasks();
+
+    const markReadCallsWhileHidden = rpc.mock.calls.filter(([, action]) => action === "mark_read");
+    expect(markReadCallsWhileHidden).toHaveLength(0);
+
+    // Switch tab back to visible: mark_read fires immediately once with seq=4.
+    const visibleParams = { ...hiddenParams, isVisible: true };
+    renderHook(visibleParams);
+    await flushMicrotasks();
+
+    const markReadCallsAfterReturn = rpc.mock.calls.filter(([, action]) => action === "mark_read");
+    expect(markReadCallsAfterReturn).toHaveLength(1);
+    expect(markReadCallsAfterReturn[0]?.[2]).toMatchObject({
+      agent: "agy",
+      session_id: "sess-1",
+      seq: 4,
+    });
+  });
 });

@@ -20,6 +20,7 @@ import { AgentBadge, StatusIndicator } from "../AgentBadge.js";
 import { PinnedStrip } from "../PinnedStrip.js";
 import { Tooltip } from "../Tooltip.js";
 import { useTranslation } from "../../i18n/index.js";
+import { useTabVisibility } from "../../workbench/tabVisibilityContext.js";
 
 export interface MobileMenuTriggerRect {
   top: number;
@@ -163,6 +164,7 @@ function SessionChatHeaderInner({
   onAbort,
 }: SessionChatHeaderProps) {
   const { t } = useTranslation();
+  const isTabVisible = useTabVisibility();
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuPos, setMenuPos] = useState<MobileMenuPosition>(DEFAULT_MOBILE_MENU_POS);
   const [draftTitle, setDraftTitle] = useState("");
@@ -300,7 +302,13 @@ function SessionChatHeaderInner({
   }, [sessionKey]);
 
   useEffect(() => {
-    if (!menuOpen) return;
+    if (!isTabVisible) {
+      setMenuOpen(false);
+    }
+  }, [isTabVisible]);
+
+  useEffect(() => {
+    if (!menuOpen || !isTabVisible) return;
     updateMenuPosition();
     if (typeof window === "undefined") return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -318,7 +326,7 @@ function SessionChatHeaderInner({
       window.removeEventListener("scroll", updateMenuPosition, true);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [menuOpen, updateMenuPosition]);
+  }, [menuOpen, isTabVisible, updateMenuPosition]);
 
   return (
     <>

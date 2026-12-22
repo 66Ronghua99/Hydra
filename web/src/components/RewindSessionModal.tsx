@@ -7,6 +7,7 @@ import type {
   SessionSummary,
 } from "@hydra/protocol";
 import { translate, useTranslation, type Locale } from "../i18n/index.js";
+import { useTabVisibility } from "../workbench/tabVisibilityContext.js";
 
 export interface RewindConfirmOptions {
   rewindConversation: boolean;
@@ -64,6 +65,7 @@ export function RewindSessionModal({
   onConfirm,
 }: Props) {
   const { t, locale } = useTranslation();
+  const isTabVisible = useTabVisibility();
   const hasCheckpoint = Boolean(targetMessage.has_checkpoint);
   const [rewindConversation, setRewindConversation] = useState(true);
   const [restoreWorkspace, setRestoreWorkspace] = useState(
@@ -76,6 +78,7 @@ export function RewindSessionModal({
   const userToggledWorkspaceRef = useRef(false);
 
   useEffect(() => {
+    if (!isTabVisible) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !submitting) {
         onClose();
@@ -83,7 +86,7 @@ export function RewindSessionModal({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose, submitting]);
+  }, [isTabVisible, onClose, submitting]);
 
   useEffect(() => {
     if (!hasCheckpoint || initialDiff !== null) {

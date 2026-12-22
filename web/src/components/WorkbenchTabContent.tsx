@@ -140,7 +140,7 @@ export interface WorkbenchTabContentProps {
     startLine?: number,
     endLine?: number
   ) => void;
-  onConsumeExternalFile: () => void;
+  onConsumeExternalFile: (consumedId?: number) => void;
 }
 
 function WorkbenchTabContentInner({

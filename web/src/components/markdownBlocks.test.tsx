@@ -339,6 +339,26 @@ describe("BoundedLRUCache & Math/Mermaid caches", () => {
     expect(getMathHtmlCacheSize()).toBe(2);
   });
 
+  it("does not cache KaTeX error fallback HTML so streaming flicker protection is never poisoned", () => {
+    const renderToString = vi.fn((tex: string, opts: { throwOnError: boolean }) => {
+      if (opts.throwOnError) {
+        throw new Error("KaTeX parse error");
+      }
+      return `<span class="katex-error" title="ParseError">${tex}</span>`;
+    });
+    const renderer = { renderToString };
+
+    // Non-streaming render returns KaTeX red error fallback HTML, but MUST NOT cache it.
+    const nonStreaming = renderMathHtml(renderer, "\\frac{1}{", false, false);
+    expect(nonStreaming.ok).toBe(true);
+    expect(getMathHtmlCacheSize()).toBe(0);
+
+    // Subsequent streaming render with same partial TeX must miss cache and return { ok: false }.
+    const streaming = renderMathHtml(renderer, "\\frac{1}{", false, true);
+    expect(streaming).toEqual({ ok: false });
+    expect(renderToString).toHaveBeenCalledTimes(2);
+  });
+
   it("keeps Mermaid strict security config and theme isolation", () => {
     const darkCfg = buildMermaidConfig("dark");
     const lightCfg = buildMermaidConfig("light");

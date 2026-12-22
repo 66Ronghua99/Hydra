@@ -14,6 +14,7 @@ import {
   type ScopedFileContent,
 } from "../utils/mediaPreview.js";
 import { useTranslation } from "../i18n/index.js";
+import { useTabVisibility } from "../workbench/tabVisibilityContext.js";
 
 interface Props {
   client: HydraClient;
@@ -160,7 +161,10 @@ export function FileViewerModal({
     }
   }, [activeFile, activeHighlight.start, previewMode]);
 
+  const isTabVisible = useTabVisibility();
+
   useEffect(() => {
+    if (!isTabVisible) return;
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === "Escape") {
         onClose();
@@ -168,7 +172,7 @@ export function FileViewerModal({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose]);
+  }, [isTabVisible, onClose]);
 
   const toggleDir = (path: string) => {
     const next = !expanded[path];

@@ -30,6 +30,7 @@ import type {
   WorkbenchTab,
 } from "../workbench/types.js";
 import { useDesktopWorkbenchInteractions } from "../workbench/useDesktopWorkbenchInteractions.js";
+import { TabVisibilityContext } from "../workbench/tabVisibilityContext.js";
 import {
   closeWorkbenchTab,
   computeWorkbenchFocusContextKey,
@@ -529,8 +530,12 @@ export function DesktopWorkbench({
     []
   );
 
-  const handleConsumeExternalFile = useCallback(() => {
-    setPendingChatFile(null);
+  const handleConsumeExternalFile = useCallback((consumedId?: number) => {
+    setPendingChatFile((prev) => {
+      if (!prev) return null;
+      if (consumedId !== undefined && prev.id !== consumedId) return prev;
+      return null;
+    });
   }, []);
 
   const handleToggleLeftSidebar = useCallback(() => {
@@ -869,55 +874,57 @@ export function DesktopWorkbench({
                             aria-hidden={!isActiveTab || undefined}
                             className={isActiveTab ? "h-full min-h-0" : "hidden"}
                           >
-                            <WorkbenchTabContent
-                              paneId={pane.id}
-                              tab={paneTab}
-                              client={client}
-                              vault={vault}
-                              machines={machines}
-                              sessions={sessions}
-                              machineSessions={machineSessions}
-                              pinnedSessions={pinnedSessions}
-                              fallbackSessions={fallbackSessions}
-                              activeMachineId={activeMachineId}
-                              activeSessionKey={
-                                paneTab.kind === "inbox" || paneTab.kind === "project"
-                                  ? activeSessionKey
-                                  : null
-                              }
-                              activeWorkspaceMountId={
-                                paneTab.kind === "coworkers" ? activeCoworkersMountId : null
-                              }
-                              projectFilters={projectFilters}
-                              pendingChatFile={
-                                tabSessionKey && pendingChatFile?.sessionKey === tabSessionKey
-                                  ? pendingChatFile
-                                  : null
-                              }
-                              skillsNeedsUpdate={skillsNeedsUpdate}
-                              syncGeneration={syncGeneration}
-                              onOpenSession={openSession}
-                              onCloseTab={handleCloseTab}
-                              onTogglePin={onTogglePin}
-                              onDismissError={onDismissError}
-                              onRequestUnlock={onRequestUnlock}
-                              onSessionChanged={onSessionChanged}
-                              onSessionRebound={onSessionRebound}
-                              onSessionRenamed={handleSessionRenamed}
-                              onOpenNewSession={onOpenNewSession}
-                              onOpenSettings={onOpenSettings}
-                              onTasksNeedsYouCountChange={handleActiveTasksNeedsYouCountChange}
-                              onCoworkersNeedsBossCountChange={onCoworkersNeedsBossCountChange}
-                              onBrowseWorkspace={handleBrowseWorkspace}
-                              onActiveWorkspaceChange={setCoworkersCtx}
-                              onOpenFileInWorkbench={openFileInWorkbench}
-                              onOpenDiffInWorkbench={openDiffInWorkbench}
-                              onToggleFilesPanel={handleToggleFilesPanel}
-                              onChangeProjectFilter={handleChangeProjectFilter}
-                              findVisibleNativeSessionKey={findVisibleNativeSessionKey}
-                              onAttachFileToVisibleSession={attachFileToVisibleSession}
-                              onConsumeExternalFile={handleConsumeExternalFile}
-                            />
+                            <TabVisibilityContext.Provider value={isActiveTab}>
+                              <WorkbenchTabContent
+                                paneId={pane.id}
+                                tab={paneTab}
+                                client={client}
+                                vault={vault}
+                                machines={machines}
+                                sessions={sessions}
+                                machineSessions={machineSessions}
+                                pinnedSessions={pinnedSessions}
+                                fallbackSessions={fallbackSessions}
+                                activeMachineId={activeMachineId}
+                                activeSessionKey={
+                                  paneTab.kind === "inbox" || paneTab.kind === "project"
+                                    ? activeSessionKey
+                                    : null
+                                }
+                                activeWorkspaceMountId={
+                                  paneTab.kind === "coworkers" ? activeCoworkersMountId : null
+                                }
+                                projectFilters={projectFilters}
+                                pendingChatFile={
+                                  tabSessionKey && pendingChatFile?.sessionKey === tabSessionKey
+                                    ? pendingChatFile
+                                    : null
+                                }
+                                skillsNeedsUpdate={skillsNeedsUpdate}
+                                syncGeneration={syncGeneration}
+                                onOpenSession={openSession}
+                                onCloseTab={handleCloseTab}
+                                onTogglePin={onTogglePin}
+                                onDismissError={onDismissError}
+                                onRequestUnlock={onRequestUnlock}
+                                onSessionChanged={onSessionChanged}
+                                onSessionRebound={onSessionRebound}
+                                onSessionRenamed={handleSessionRenamed}
+                                onOpenNewSession={onOpenNewSession}
+                                onOpenSettings={onOpenSettings}
+                                onTasksNeedsYouCountChange={handleActiveTasksNeedsYouCountChange}
+                                onCoworkersNeedsBossCountChange={onCoworkersNeedsBossCountChange}
+                                onBrowseWorkspace={handleBrowseWorkspace}
+                                onActiveWorkspaceChange={setCoworkersCtx}
+                                onOpenFileInWorkbench={openFileInWorkbench}
+                                onOpenDiffInWorkbench={openDiffInWorkbench}
+                                onToggleFilesPanel={handleToggleFilesPanel}
+                                onChangeProjectFilter={handleChangeProjectFilter}
+                                findVisibleNativeSessionKey={findVisibleNativeSessionKey}
+                                onAttachFileToVisibleSession={attachFileToVisibleSession}
+                                onConsumeExternalFile={handleConsumeExternalFile}
+                              />
+                            </TabVisibilityContext.Provider>
                           </div>
                         );
                       })}

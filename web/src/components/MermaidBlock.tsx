@@ -5,6 +5,7 @@ import { useTheme, type ThemeAppearance } from "../theme/index.js";
 import { useTranslation } from "../i18n/index.js";
 import { BoundedLRUCache } from "./lruCache.js";
 import { MarkdownStreamingContext } from "./markdownStreamingContext.js";
+import { useTabVisibility } from "../workbench/tabVisibilityContext.js";
 
 const MERMAID_LANGUAGE_RE = /^language-mermaid(?:\s|$)/;
 const MIN_ZOOM = 0.25;
@@ -133,6 +134,7 @@ function MermaidBlockInner({ text, isStreaming }: Props) {
   const effectiveStreaming = isStreaming ?? ctxStreaming;
   const { appearance } = useTheme();
   const { t } = useTranslation();
+  const isTabVisible = useTabVisibility();
   const [requestedView, setRequestedView] = useState<MermaidViewMode>("diagram");
   const [renderState, setRenderState] = useState<MermaidRenderState>(() => {
     const cached = text.trim() ? MERMAID_SVG_LRU.get(mermaidCacheKey(text, appearance)) : undefined;
@@ -197,7 +199,13 @@ function MermaidBlockInner({ text, isStreaming }: Props) {
   }, [text, appearance, effectiveStreaming]);
 
   useEffect(() => {
-    if (!expanded) return;
+    if (!isTabVisible) {
+      setExpanded(false);
+    }
+  }, [isTabVisible]);
+
+  useEffect(() => {
+    if (!expanded || !isTabVisible) return;
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === "Escape") {
         setExpanded(false);
@@ -205,7 +213,7 @@ function MermaidBlockInner({ text, isStreaming }: Props) {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [expanded]);
+  }, [expanded, isTabVisible]);
 
   useEffect(
     () => () => {

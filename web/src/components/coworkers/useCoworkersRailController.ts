@@ -9,6 +9,7 @@ import {
   type CoworkersRailLayout,
   type CoworkersRailPrefs,
 } from "./coworkersRailLayout.js";
+import { useTabVisibility } from "../../workbench/tabVisibilityContext.js";
 
 export interface UseCoworkersRailControllerOptions {
   hasMachines: boolean;
@@ -50,6 +51,7 @@ export function useCoworkersRailController({
   });
   const [mobileLeftOpen, setMobileLeftOpen] = useState(false);
   const [mobileRightOpen, setMobileRightOpen] = useState(false);
+  const isTabVisible = useTabVisibility();
 
   useEffect(() => {
     if (typeof initialContainerWidth === "number") {
@@ -105,7 +107,14 @@ export function useCoworkersRailController({
   }, [railLayout.tier]);
 
   useEffect(() => {
-    if (!mobileLeftOpen && !mobileRightOpen) return;
+    if (!isTabVisible) {
+      setMobileLeftOpen(false);
+      setMobileRightOpen(false);
+    }
+  }, [isTabVisible]);
+
+  useEffect(() => {
+    if (!isTabVisible || (!mobileLeftOpen && !mobileRightOpen)) return;
     if (typeof window === "undefined") return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -115,7 +124,7 @@ export function useCoworkersRailController({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [mobileLeftOpen, mobileRightOpen]);
+  }, [isTabVisible, mobileLeftOpen, mobileRightOpen]);
 
   const openLeftDrawer = useCallback(() => {
     setMobileRightOpen(false);

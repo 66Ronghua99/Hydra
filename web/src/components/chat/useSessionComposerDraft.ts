@@ -88,7 +88,7 @@ export interface UseSessionComposerDraftParams {
   supportsSlashCommands: boolean;
   allowDollarSkill: boolean;
   pendingExternalFile?: ExternalFileAttachmentRequest | null;
-  onConsumeExternalFile?: () => void;
+  onConsumeExternalFile?: (consumedId?: number) => void;
   onExecuteControlSlashCommand?: (
     parsed: ParsedControlSlashCommand
   ) => Promise<{ clearInput: boolean }>;
@@ -366,7 +366,7 @@ export function useSessionComposerDraft({
       pendingExternalFile.startLine,
       pendingExternalFile.endLine
     );
-    onConsumeExternalFile?.();
+    onConsumeExternalFile?.(pendingExternalFile.id);
     textareaRef.current?.focus();
   }, [pendingExternalFile, addProjectFile, onConsumeExternalFile]);
 

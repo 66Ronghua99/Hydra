@@ -47,6 +47,7 @@ import {
   type LoadWorkroomDetailOptions,
 } from "../hooks/useCoworkersData.js";
 import type { CoworkersContextSnapshot } from "../workbench/types.js";
+import { useTabVisibility } from "../workbench/tabVisibilityContext.js";
 import { useTranslation } from "../i18n/index.js";
 
 export {
@@ -170,6 +171,7 @@ function CoworkersViewInner({
   initialRightRailCollapsed,
 }: CoworkersViewProps) {
   const { t } = useTranslation();
+  const isTabVisible = useTabVisibility();
   const activeMachine = useMemo(() => {
     if (machines.length === 0) return null;
     if (selectedMachineId) {
@@ -420,8 +422,9 @@ function CoworkersViewInner({
   coworkersContextRef.current = coworkersContextSnapshot;
 
   useEffect(() => {
+    if (!isTabVisible) return;
     onActiveWorkspaceChangeRef.current?.(coworkersContextRef.current);
-  }, [coworkersContextKey]);
+  }, [coworkersContextKey, isTabVisible]);
 
   useEffect(() => {
     return () => {
@@ -436,8 +439,9 @@ function CoworkersViewInner({
   }, [perspective, selectedWorkroom]);
 
   useEffect(() => {
+    if (!isTabVisible) return;
     onMobileImmersiveChange?.(isMemberImmersive);
-  }, [isMemberImmersive, onMobileImmersiveChange]);
+  }, [isMemberImmersive, isTabVisible, onMobileImmersiveChange]);
 
   useEffect(() => {
     return () => {

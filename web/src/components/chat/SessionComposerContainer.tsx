@@ -87,7 +87,7 @@ export interface SessionComposerContainerProps {
   hasCustomSendPrompt: boolean;
   customSendAllowsAttachments: boolean;
   pendingExternalFile?: ExternalFileAttachmentRequest | null;
-  onConsumeExternalFile?: () => void;
+  onConsumeExternalFile?: (consumedId?: number) => void;
   onExecuteControlSlashCommand?: (
     parsed: ParsedControlSlashCommand
   ) => Promise<{ clearInput: boolean }>;

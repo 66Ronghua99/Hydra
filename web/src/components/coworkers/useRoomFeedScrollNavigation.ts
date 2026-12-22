@@ -16,6 +16,7 @@ import {
   scrollContainerTo,
   shouldShowFeedJumpBottom,
 } from "./roomFeedNavigation.js";
+import { useTabVisibility } from "../../workbench/tabVisibilityContext.js";
 
 const useIsomorphicLayoutEffect =
   typeof window !== "undefined" ? useLayoutEffect : useEffect;
@@ -25,6 +26,8 @@ export interface UseRoomFeedScrollNavigationOptions {
   messages: ReadonlyArray<WorkroomMessage>;
   loadingMore: boolean;
   onLoadMore?: () => void;
+  /** Optional visibility override (defaults to `useTabVisibility()`). */
+  isVisible?: boolean;
 }
 
 export interface RoomFeedScrollNavigation {
@@ -50,7 +53,14 @@ export function useRoomFeedScrollNavigation({
   messages,
   loadingMore,
   onLoadMore,
+  isVisible,
 }: UseRoomFeedScrollNavigationOptions): RoomFeedScrollNavigation {
+  const tabVisible = useTabVisibility();
+  const effectiveVisible = isVisible ?? tabVisible;
+  const effectiveVisibleRef = useRef(effectiveVisible);
+  effectiveVisibleRef.current = effectiveVisible;
+  const wasVisibleRef = useRef(effectiveVisible);
+  const visibilityRestoreRafRef = useRef<number | null>(null);
   const [showJumpBottom, setShowJumpBottom] = useState(false);
   const [activeOwnerMsgId, setActiveOwnerMsgId] = useState<number | null>(null);
   const [highlightedOwnerMsgId, setHighlightedOwnerMsgId] = useState<number | null>(null);
@@ -102,6 +112,13 @@ export function useRoomFeedScrollNavigation({
       unmountedRef.current = true;
       programmaticJumpUntilRef.current = 0;
       programmaticBottomScrollUntilRef.current = 0;
+      if (
+        visibilityRestoreRafRef.current !== null &&
+        typeof cancelAnimationFrame === "function"
+      ) {
+        cancelAnimationFrame(visibilityRestoreRafRef.current);
+        visibilityRestoreRafRef.current = null;
+      }
       clearHighlightTimer();
     };
   }, [clearHighlightTimer]);
@@ -118,8 +135,9 @@ export function useRoomFeedScrollNavigation({
 
   const syncViewportIndicators = useCallback(
     (allowActiveUpdate: boolean) => {
+      if (!effectiveVisibleRef.current) return;
       const el = timelineRef.current;
-      if (!el) return;
+      if (!el || (el.clientHeight === 0 && el.scrollHeight === 0)) return;
       const nearBottom = isNearFeedBottom(el, FEED_BOTTOM_STICKY_PX);
       const bottomScrollLocked = Date.now() < programmaticBottomScrollUntilRef.current;
       if (nearBottom) {
@@ -164,7 +182,7 @@ export function useRoomFeedScrollNavigation({
   const scrollToBottom = useCallback(
     (behavior: ScrollBehavior = "instant", userTriggered = false) => {
       const el = timelineRef.current;
-      if (!el) return;
+      if (!el || !effectiveVisibleRef.current) return;
       if (userTriggered) {
         programmaticJumpUntilRef.current = 0;
         setActiveOwnerMsgId(null);
@@ -189,6 +207,7 @@ export function useRoomFeedScrollNavigation({
   }, []);
 
   const handleTimelineScroll = useCallback(() => {
+    if (!effectiveVisibleRef.current) return;
     const allowActiveUpdate = Date.now() >= programmaticJumpUntilRef.current;
     syncViewportIndicators(allowActiveUpdate);
   }, [syncViewportIndicators]);
@@ -335,6 +354,12 @@ export function useRoomFeedScrollNavigation({
       return;
     }
 
+    if (!effectiveVisible) {
+      // Keep-alive hidden tab (`display: none`): never read/write zeroed scrollHeight
+      // or clobber sticky-bottom state; visibility restoration handles snapping on return.
+      return;
+    }
+
     if (el) {
       if (messages.length === 0) {
         setShowJumpBottom(false);
@@ -404,7 +429,39 @@ export function useRoomFeedScrollNavigation({
       firstId,
       lastId,
     };
-  }, [roomId, messages, clearHighlightTimer, scrollToBottom, syncViewportIndicators]);
+  }, [effectiveVisible, roomId, messages, clearHighlightTimer, scrollToBottom, syncViewportIndicators]);
+
+  // Restore sticky bottom immediately when a keep-alive Workroom tab transitions hidden -> visible.
+  useEffect(() => {
+    const wasVisible = wasVisibleRef.current;
+    wasVisibleRef.current = effectiveVisible;
+    if (!effectiveVisible) {
+      if (
+        visibilityRestoreRafRef.current !== null &&
+        typeof cancelAnimationFrame === "function"
+      ) {
+        cancelAnimationFrame(visibilityRestoreRafRef.current);
+        visibilityRestoreRafRef.current = null;
+      }
+      return;
+    }
+    if (!wasVisible && (isNearBottomRef.current || needsInitialScrollRef.current)) {
+      const restore = () => {
+        visibilityRestoreRafRef.current = null;
+        if (!effectiveVisibleRef.current) return;
+        if (isNearBottomRef.current || needsInitialScrollRef.current) {
+          scrollToBottom("instant");
+          needsInitialScrollRef.current = false;
+          syncViewportIndicators(true);
+        }
+      };
+      if (typeof requestAnimationFrame === "function") {
+        visibilityRestoreRafRef.current = requestAnimationFrame(restore);
+      } else {
+        restore();
+      }
+    }
+  }, [effectiveVisible, scrollToBottom, syncViewportIndicators]);
 
   return {
     timelineRef,

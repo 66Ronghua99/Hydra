@@ -61,7 +61,12 @@ export function renderMathHtml(
       displayMode,
       throwOnError: isStreaming,
     });
-    MATH_HTML_LRU.set(cacheKey, html);
+    // Never cache KaTeX error fallback HTML (produced when `throwOnError: false`
+    // renders invalid TeX) so future streaming turns never inherit red error markup
+    // instead of keeping their previous valid snapshot.
+    if (!html.includes("katex-error")) {
+      MATH_HTML_LRU.set(cacheKey, html);
+    }
     return { ok: true, html };
   } catch {
     return { ok: false };

@@ -61,6 +61,7 @@ import {
 } from "../../utils/promptQueue.js";
 import { computeStallState, type StallState } from "../../utils/stallDetection.js";
 import { normalizePermissionMode } from "../../utils/permissionModes.js";
+import { useTabVisibility } from "../../workbench/tabVisibilityContext.js";
 
 export function initialConfigFromSummary(s: SessionSummary): SessionConfigState {
   return {
@@ -147,6 +148,8 @@ export interface UseSessionLiveSyncParams {
   onRestorePendingRewindPrompt: (prompt: string) => void;
   onError: (msg: string) => void;
   t: TranslateFn;
+  /** Optional visibility override (defaults to `useTabVisibility()`, which is `true` outside keep-alive tabs). */
+  isVisible?: boolean;
 }
 
 export interface UseSessionLiveSyncResult {
@@ -206,7 +209,10 @@ export function useSessionLiveSync({
   onRestorePendingRewindPrompt,
   onError,
   t,
+  isVisible,
 }: UseSessionLiveSyncParams): UseSessionLiveSyncResult {
+  const tabVisible = useTabVisibility();
+  const effectiveVisible = isVisible ?? tabVisible;
   const [messageState, setMessageState] = useState<{ key: string; list: ContentMessage[] }>({
     key: sessionKey,
     list: [],
@@ -829,6 +835,7 @@ export function useSessionLiveSync({
   // `SessionChatView` & `SessionMessageList` perform 0 renders while a turn runs silently.
 
   useEffect(() => {
+    if (!effectiveVisible) return;
     if (messageState.key !== sessionKey) return;
     const targetSeq = computeAutoMarkReadSeq({
       session,
@@ -874,6 +881,7 @@ export function useSessionLiveSync({
     };
   }, [
     client,
+    effectiveVisible,
     messageState,
     session.agent_type,
     session.content_hash,

@@ -34,6 +34,7 @@ import type { ComposerFileDraft, ComposerImageDraft } from "../utils/imageAttach
 import { sessionCompositeKey } from "./sorting.js";
 import { IDLE_ABORT_STATE, type AbortState } from "../utils/abortControl.js";
 import { useTranslation } from "../i18n/index.js";
+import { useTabVisibility } from "../workbench/tabVisibilityContext.js";
 
 export {
   SMOOTH_SCROLL_LOCK_MS,
@@ -81,7 +82,7 @@ interface Props {
   onOpenNewSession?: (opts?: { machineId?: string; projectPath?: string; agent?: string }) => void;
   onSessionRenamed?: (sessionKey: string, nextTitle: string, summary?: SessionSummary) => void;
   pendingExternalFile?: ExternalFileAttachmentRequest | null;
-  onConsumeExternalFile?: () => void;
+  onConsumeExternalFile?: (consumedId?: number) => void;
   onCustomSendPrompt?: (
     text: string,
     attachments?: PromptAttachment[]
@@ -121,6 +122,7 @@ function SessionChatViewInner({
   composerPlaceholder,
 }: Props) {
   const { t, locale } = useTranslation();
+  const isTabVisible = useTabVisibility();
   const sessionKey = sessionCompositeKey(session);
   const abortStateRef = useRef<AbortState>(IDLE_ABORT_STATE);
   const [err, setErr] = useState("");
@@ -292,6 +294,14 @@ function SessionChatViewInner({
   useEffect(() => {
     setShowTmux(false);
   }, [sessionKey]);
+
+  useEffect(() => {
+    if (!isTabVisible) {
+      setFileModal(null);
+      setShowDiff(false);
+      setShowTmux(false);
+    }
+  }, [isTabVisible]);
 
   useEffect(() => {
     if (!hasLocalTmux && showTmux) {
