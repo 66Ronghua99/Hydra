@@ -493,12 +493,16 @@ export function App() {
   const {
     coworkersNeedsBossByMachine,
     workroomsByMachine,
+    workroomsSyncGenByMachine,
     fetchWorkroomsShared,
     handleCoworkersNeedsBossCountChange,
   } = coworkerNotifications;
 
   const activeMachineSharedWorkrooms = activeMachineId
     ? workroomsByMachine[activeMachineId]
+    : undefined;
+  const activeMachineSharedWorkroomsSyncGen = activeMachineId
+    ? workroomsSyncGenByMachine[activeMachineId]
     : undefined;
 
   const activeCoworkersNeedsBossCount = activeMachineId
@@ -988,6 +992,7 @@ export function App() {
           coworkersNeedsBossByMachine={coworkersNeedsBossByMachine}
           onCoworkersNeedsBossCountChange={handleCoworkersNeedsBossCountChange}
           workroomsByMachine={workroomsByMachine}
+          workroomsSyncGenByMachine={workroomsSyncGenByMachine}
           fetchWorkroomsShared={fetchWorkroomsShared}
         />
       ) : (
@@ -1082,65 +1087,7 @@ export function App() {
             </div>
           )}
 
-          {/* Mobile Keep-Alive Sessions (LRU cap = 2) with strict TabVisibilityContext */}
-          {mobileKeepAliveSessionKeys.map((sKey) => {
-            const liveSession =
-              allSessions.find((s) => sessionCompositeKey(s) === sKey) ??
-              (fallbackActiveSession && sessionCompositeKey(fallbackActiveSession) === sKey
-                ? fallbackActiveSession
-                : undefined) ??
-              mobileKeepAliveSnapshots[sKey];
-            if (!liveSession) return null;
-            const isVisibleSession =
-              Boolean(syncedActiveSession) && sessionCompositeKey(syncedActiveSession!) === sKey;
-            return (
-              <div
-                key={sKey}
-                aria-hidden={!isVisibleSession || undefined}
-                className={
-                  isVisibleSession
-                    ? "flex-1 min-h-0 flex flex-col overflow-hidden"
-                    : "hidden"
-                }
-              >
-                <TabVisibilityContext.Provider value={isVisibleSession}>
-                  <SessionChatView
-                    client={client}
-                    vault={vault}
-                    session={liveSession}
-                    machine={
-                      machines.find((m) => m.machine_id === liveSession.machine_id) ?? null
-                    }
-                    pinnedSessions={pinnedSessions}
-                    onBack={handleBackFromSession}
-                    onSelectSession={(s) => handleSelectSession(s, nav.returnTo)}
-                    onTogglePin={(s) => void handleTogglePin(s)}
-                    onDismissError={handleDismissError}
-                    onRequestUnlock={() => setShowUnlock(true)}
-                    onSessionChanged={handleSessionChanged}
-                    onSessionRebound={handleSessionRebound}
-                    onOpenNewSession={(opts) => setNewSessionDefaults(opts ?? {})}
-                    onSessionRenamed={(_key, nextTitle, summary) => {
-                      setFallbackActiveSession((prev) => {
-                        if (summary) return summary;
-                        if (!prev) return prev;
-                        return nextTitle ? { ...prev, title: nextTitle } : prev;
-                      });
-                      setMobileKeepAliveSnapshots((prev) => {
-                        const existing = prev[sKey];
-                        if (!existing) return prev;
-                        const updated = summary ?? (nextTitle ? { ...existing, title: nextTitle } : existing);
-                        return updated === existing ? prev : { ...prev, [sKey]: updated };
-                      });
-                    }}
-                    syncGeneration={syncGeneration}
-                  />
-                </TabVisibilityContext.Provider>
-              </div>
-            );
-          })}
-
-          {/* Mobile Keep-Alive Main Sections (lazy-mounted & hidden when inactive or viewing a session) */}
+          {/* Mobile Keep-Alive Main Sections (rendered before foreground overlays so active foreground matches DOM order) */}
           <main
             ref={mainScrollRef}
             aria-hidden={Boolean(syncedActiveSession) || undefined}
@@ -1267,6 +1214,7 @@ export function App() {
                       onMobileImmersiveChange={setCoworkersMobileImmersive}
                       syncGeneration={syncGeneration}
                       sharedWorkrooms={activeMachineSharedWorkrooms}
+                      sharedWorkroomsSyncGeneration={activeMachineSharedWorkroomsSyncGen}
                       fetchWorkroomsShared={fetchWorkroomsShared}
                     />
                   </React.Suspense>
@@ -1288,6 +1236,29 @@ export function App() {
                 <TabVisibilityContext.Provider
                   value={!syncedActiveSession && nav.section === "workspace"}
                 >
+                  <div
+                    aria-hidden={Boolean(nav.focusedProject) || undefined}
+                    className={nav.focusedProject ? "hidden" : "flex-1 min-h-0 overflow-y-auto"}
+                  >
+                    <WorkspaceView
+                      machines={machines}
+                      sessions={machineSessions}
+                      selectedMachineId={activeMachineId}
+                      expandedProjectIds={nav.expandedProjectIds}
+                      activeSessionKey={nav.activeSessionKey}
+                      onToggleExpandProject={(mId, pId) =>
+                        setNav((prev) => toggleProjectExpandedNav(prev, mId, pId))
+                      }
+                      onOpenProjectHistory={(mId, pId) => {
+                        saveCurrentScroll();
+                        setNav((prev) => openProjectNav(prev, mId, pId));
+                      }}
+                      onSelectSession={(s) => handleSelectSession(s, "workspace")}
+                      onTogglePin={(s) => void handleTogglePin(s)}
+                      onOpenAddMachine={() => void openAddMachine()}
+                      onOpenNewSession={(opts) => setNewSessionDefaults(opts ?? {})}
+                    />
+                  </div>
                   {nav.focusedProject && (
                     <div className="flex-1 min-h-0 overflow-y-auto">
                       <ProjectDetailView
@@ -1314,33 +1285,68 @@ export function App() {
                       />
                     </div>
                   )}
-                  <div
-                    aria-hidden={Boolean(nav.focusedProject) || undefined}
-                    className={nav.focusedProject ? "hidden" : "flex-1 min-h-0 overflow-y-auto"}
-                  >
-                    <WorkspaceView
-                      machines={machines}
-                      sessions={machineSessions}
-                      selectedMachineId={activeMachineId}
-                      expandedProjectIds={nav.expandedProjectIds}
-                      activeSessionKey={nav.activeSessionKey}
-                      onToggleExpandProject={(mId, pId) =>
-                        setNav((prev) => toggleProjectExpandedNav(prev, mId, pId))
-                      }
-                      onOpenProjectHistory={(mId, pId) => {
-                        saveCurrentScroll();
-                        setNav((prev) => openProjectNav(prev, mId, pId));
-                      }}
-                      onSelectSession={(s) => handleSelectSession(s, "workspace")}
-                      onTogglePin={(s) => void handleTogglePin(s)}
-                      onOpenAddMachine={() => void openAddMachine()}
-                      onOpenNewSession={(opts) => setNewSessionDefaults(opts ?? {})}
-                    />
-                  </div>
                 </TabVisibilityContext.Provider>
               </div>
             )}
           </main>
+
+          {/* Mobile Keep-Alive Standalone Sessions (LRU cap = 2; rendered AFTER main sections so active foreground matches DOM order) */}
+          {mobileKeepAliveSessionKeys.map((sKey) => {
+            const liveSession =
+              allSessions.find((s) => sessionCompositeKey(s) === sKey) ??
+              (fallbackActiveSession && sessionCompositeKey(fallbackActiveSession) === sKey
+                ? fallbackActiveSession
+                : undefined) ??
+              mobileKeepAliveSnapshots[sKey];
+            if (!liveSession) return null;
+            const isVisibleSession =
+              Boolean(syncedActiveSession) && sessionCompositeKey(syncedActiveSession!) === sKey;
+            return (
+              <div
+                key={sKey}
+                aria-hidden={!isVisibleSession || undefined}
+                className={
+                  isVisibleSession
+                    ? "flex-1 min-h-0 flex flex-col overflow-hidden"
+                    : "hidden"
+                }
+              >
+                <TabVisibilityContext.Provider value={isVisibleSession}>
+                  <SessionChatView
+                    client={client}
+                    vault={vault}
+                    session={liveSession}
+                    machine={
+                      machines.find((m) => m.machine_id === liveSession.machine_id) ?? null
+                    }
+                    pinnedSessions={pinnedSessions}
+                    onBack={handleBackFromSession}
+                    onSelectSession={(s) => handleSelectSession(s, nav.returnTo)}
+                    onTogglePin={(s) => void handleTogglePin(s)}
+                    onDismissError={handleDismissError}
+                    onRequestUnlock={() => setShowUnlock(true)}
+                    onSessionChanged={handleSessionChanged}
+                    onSessionRebound={handleSessionRebound}
+                    onOpenNewSession={(opts) => setNewSessionDefaults(opts ?? {})}
+                    onSessionRenamed={(_key, nextTitle, summary) => {
+                      setFallbackActiveSession((prev) => {
+                        if (summary) return summary;
+                        if (!prev) return prev;
+                        return nextTitle ? { ...prev, title: nextTitle } : prev;
+                      });
+                      setMobileKeepAliveSnapshots((prev) => {
+                        const existing = prev[sKey];
+                        if (!existing) return prev;
+                        const updated = summary ?? (nextTitle ? { ...existing, title: nextTitle } : existing);
+                        return updated === existing ? prev : { ...prev, [sKey]: updated };
+                      });
+                    }}
+                    syncGeneration={syncGeneration}
+                  />
+                </TabVisibilityContext.Provider>
+              </div>
+            );
+          })}
 
           {!hideMobileChrome && (
             <nav

@@ -277,6 +277,7 @@ export async function fetchCoworkersSnapshot(opts: {
   activeMachineId: string;
   isOnline: boolean;
   includeTemplates?: boolean;
+  prewarmedWorkrooms?: ReadonlyArray<WorkroomSummary>;
   fetchWorkroomsShared?: (machineId: string) => Promise<WorkroomSummary[] | null>;
   refs: Pick<
     CoworkersLoadRefs,
@@ -295,6 +296,7 @@ export async function fetchCoworkersSnapshot(opts: {
     activeMachineId,
     isOnline,
     includeTemplates = false,
+    prewarmedWorkrooms,
     fetchWorkroomsShared,
     refs,
     setLoading,
@@ -314,13 +316,19 @@ export async function fetchCoworkersSnapshot(opts: {
   setError("");
   const cacheEpoch = runtimeMemoryCache.captureEpoch(activeMachineId);
   try {
-    const workroomsPromise = fetchWorkroomsShared
-      ? fetchWorkroomsShared(activeMachineId).then((rooms) =>
-          rooms !== null
-            ? { payload: { workrooms: rooms }, error: undefined }
-            : { payload: undefined, error: { message: "Failed to load workrooms" } }
-        )
-      : client.listWorkrooms(activeMachineId, { include_archived: true });
+    const workroomsPromise =
+      prewarmedWorkrooms !== undefined
+        ? Promise.resolve({
+            payload: { workrooms: [...prewarmedWorkrooms] },
+            error: undefined,
+          })
+        : fetchWorkroomsShared
+          ? fetchWorkroomsShared(activeMachineId).then((rooms) =>
+              rooms !== null
+                ? { payload: { workrooms: rooms }, error: undefined }
+                : { payload: undefined, error: { message: "Failed to load workrooms" } }
+            )
+          : client.listWorkrooms(activeMachineId, { include_archived: true });
     const [roomsResp, rosterResp] = await Promise.all([
       workroomsPromise,
       client.listCoworkers(activeMachineId, { include_templates: includeTemplates }),
@@ -704,6 +712,7 @@ export interface UseCoworkersDataOptions {
   ) => void;
   onDraftJobCompleted?: (coworker: CoworkerSummary) => void;
   sharedWorkrooms?: WorkroomSummary[];
+  sharedWorkroomsSyncGeneration?: number;
   fetchWorkroomsShared?: (machineId: string) => Promise<WorkroomSummary[] | null>;
   initialWorkrooms?: WorkroomSummary[];
   initialCoworkers?: CoworkerSummary[];
@@ -719,6 +728,7 @@ export function useCoworkersData({
   onNeedsBossCountChange,
   onDraftJobCompleted,
   sharedWorkrooms,
+  sharedWorkroomsSyncGeneration,
   fetchWorkroomsShared,
   initialWorkrooms,
   initialCoworkers,
@@ -898,27 +908,42 @@ export function useCoworkersData({
     );
   }, [activeMachineId, workrooms]);
 
-  const loadAll = useCallback(async () => {
-    await fetchCoworkersSnapshot({
-      client,
-      activeMachineId,
-      isOnline,
-      includeTemplates: false,
-      fetchWorkroomsShared,
-      refs: {
-        unmountedRef,
-        loadAllSeqRef,
-        workroomsInitializedForMachineRef,
-      },
-      setLoading,
-      setError,
-      setWorkrooms,
-      setSelectedWorkroomId,
-      setCoworkers,
-      setTemplates,
-      setDraftJobs,
-    });
-  }, [client, activeMachineId, isOnline, fetchWorkroomsShared]);
+  const sharedWorkroomsRef = useRef(sharedWorkrooms);
+  sharedWorkroomsRef.current = sharedWorkrooms;
+  const sharedWorkroomsSyncGenRef = useRef(sharedWorkroomsSyncGeneration);
+  sharedWorkroomsSyncGenRef.current = sharedWorkroomsSyncGeneration;
+  const syncGenerationRef = useRef(syncGeneration);
+  syncGenerationRef.current = syncGeneration;
+
+  const loadAll = useCallback(
+    async (opts?: { forceWorkrooms?: boolean }) => {
+      const canReusePrewarmedWorkrooms =
+        !opts?.forceWorkrooms &&
+        sharedWorkroomsRef.current !== undefined &&
+        sharedWorkroomsSyncGenRef.current === syncGenerationRef.current;
+      await fetchCoworkersSnapshot({
+        client,
+        activeMachineId,
+        isOnline,
+        includeTemplates: false,
+        prewarmedWorkrooms: canReusePrewarmedWorkrooms ? sharedWorkroomsRef.current : undefined,
+        fetchWorkroomsShared,
+        refs: {
+          unmountedRef,
+          loadAllSeqRef,
+          workroomsInitializedForMachineRef,
+        },
+        setLoading,
+        setError,
+        setWorkrooms,
+        setSelectedWorkroomId,
+        setCoworkers,
+        setTemplates,
+        setDraftJobs,
+      });
+    },
+    [client, activeMachineId, isOnline, fetchWorkroomsShared]
+  );
 
   // M13: Lazy-load recruit templates once per machine on modal open & keep in RAM cache.
   const loadTemplatesOnDemand = useCallback(async () => {

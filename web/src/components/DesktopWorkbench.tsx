@@ -100,6 +100,7 @@ interface Props {
     rooms?: ReadonlyArray<WorkroomSummary>
   ) => void;
   workroomsByMachine?: Record<string, WorkroomSummary[]>;
+  workroomsSyncGenByMachine?: Record<string, number>;
   fetchWorkroomsShared?: (machineId: string) => Promise<WorkroomSummary[] | null>;
 }
 
@@ -142,6 +143,7 @@ export function DesktopWorkbench({
   coworkersNeedsBossByMachine,
   onCoworkersNeedsBossCountChange,
   workroomsByMachine,
+  workroomsSyncGenByMachine,
   fetchWorkroomsShared,
 }: Props) {
   const { t } = useTranslation();
@@ -949,6 +951,11 @@ export function DesktopWorkbench({
                                 onCoworkersNeedsBossCountChange={onCoworkersNeedsBossCountChange}
                                 sharedWorkrooms={
                                   activeMachineId ? workroomsByMachine?.[activeMachineId] : undefined
+                                }
+                                sharedWorkroomsSyncGeneration={
+                                  activeMachineId
+                                    ? workroomsSyncGenByMachine?.[activeMachineId]
+                                    : undefined
                                 }
                                 fetchWorkroomsShared={fetchWorkroomsShared}
                                 onBrowseWorkspace={handleBrowseWorkspace}

@@ -829,6 +829,33 @@ describe("PR-2 after_msg_id delta sync (all 4 branches + dual epoch check), M13 
     expect(fetchWorkroomsShared).toHaveBeenCalledWith("m1");
     expect(listWorkrooms).not.toHaveBeenCalled();
     expect(listCoworkers).toHaveBeenCalledWith("m1", { include_templates: false });
+
+    // Prewarmed workrooms for current syncGeneration skips even fetchWorkroomsShared (0 extra list_workrooms RPC).
+    fetchWorkroomsShared.mockClear();
+    listCoworkers.mockClear();
+    const setWorkrooms = vi.fn();
+    await fetchCoworkersSnapshot({
+      client: { listWorkrooms, listCoworkers },
+      activeMachineId: "m1",
+      isOnline: true,
+      prewarmedWorkrooms: [makeRoom({ id: "wr-warm" })],
+      fetchWorkroomsShared,
+      refs: {
+        unmountedRef: { current: false },
+        loadAllSeqRef: { current: 0 },
+        workroomsInitializedForMachineRef: { current: null },
+      },
+      setLoading: vi.fn(),
+      setError: vi.fn(),
+      setWorkrooms,
+      setSelectedWorkroomId: vi.fn(),
+      setCoworkers: vi.fn(),
+      setTemplates: vi.fn(),
+    });
+    expect(fetchWorkroomsShared).not.toHaveBeenCalled();
+    expect(listWorkrooms).not.toHaveBeenCalled();
+    expect(listCoworkers).toHaveBeenCalledWith("m1", { include_templates: false });
+    expect(setWorkrooms).toHaveBeenCalledWith([expect.objectContaining({ id: "wr-warm" })]);
   });
 
   it("#805: buildMemberSessionSummary ignores volatile workroom.updated_at and running member.last_active_at", () => {

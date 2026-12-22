@@ -1028,4 +1028,98 @@ describe("Keep-Alive TabVisibilityContext isolation (P1 regressions)", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("issues list_workrooms === 1 total across cold-start prewarm + first Coworkers entry, while allowing manual refresh & new syncGeneration (#854 P1 #2)", async () => {
+    clearAllRuntimeMemoryCaches();
+    const prewarmedRoom: WorkroomSummary = {
+      id: "wr-prewarmed",
+      title: "Prewarmed Room",
+      status: "active",
+      workspaces: [],
+      max_autonomous_turns: 20,
+      soft_escalate_turns: 10,
+      autonomous_turns_since_owner: 0,
+      needs_owner_attention: false,
+      members: [],
+      message_count: 1,
+      created_at: 1000,
+      updated_at: 1000,
+    };
+
+    let listWorkroomsCalls = 0;
+    const fetchWorkroomsShared = vi.fn(async (_mid: string) => {
+      listWorkroomsCalls += 1;
+      return [prewarmedRoom];
+    });
+    const listWorkrooms = vi.fn(async () => {
+      listWorkroomsCalls += 1;
+      return { type: "rpc_response", payload: { machine_id: "m1", workrooms: [prewarmedRoom] } };
+    });
+    const listCoworkers = vi.fn(async () => ({
+      type: "rpc_response",
+      payload: { machine_id: "m1", coworkers: [], templates: [], draft_jobs: [] },
+    }));
+    const getWorkroom = vi.fn(async () => ({
+      type: "rpc_response",
+      payload: {
+        machine_id: "m1",
+        workroom: prewarmedRoom,
+        messages: [makeWorkroomMessage(1)],
+        has_more: false,
+      },
+    }));
+    const mockClient = {
+      subscribeEvent: () => () => {},
+      listWorkrooms,
+      listCoworkers,
+      getWorkroom,
+    } as unknown as HydraClient;
+
+    // Step 1: Cold-start prewarm in useCoworkerNotifications completes during syncGeneration = 0.
+    const prewarmedList = (await fetchWorkroomsShared("m1")) ?? [];
+    expect(listWorkroomsCalls).toBe(1);
+
+    // Step 2: User enters Coworkers for the first time in the same syncGeneration = 0.
+    const hookState = renderHarness(() =>
+      useCoworkersData({
+        client: mockClient,
+        activeMachineId: "m1",
+        isOnline: true,
+        syncGeneration: 0,
+        sharedWorkrooms: prewarmedList,
+        sharedWorkroomsSyncGeneration: 0,
+        fetchWorkroomsShared,
+      })
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Total list_workrooms across cold-start prewarm + first Coworkers mount MUST be strictly 1!
+    expect(listWorkroomsCalls).toBe(1);
+    expect(listWorkrooms).not.toHaveBeenCalled();
+    expect(listCoworkers).toHaveBeenCalledWith("m1", { include_templates: false });
+    expect(getWorkroom).toHaveBeenCalledWith("m1", { room_id: "wr-prewarmed", limit: 80 });
+
+    // Step 3: Manual refresh (forceWorkrooms: true) still fetches fresh workrooms.
+    await hookState.loadAll({ forceWorkrooms: true });
+    expect(listWorkroomsCalls).toBe(2);
+
+    // Step 4: New syncGeneration (reconnect/resync) fetches fresh workrooms when shared gen lags behind.
+    renderHarness(() =>
+      useCoworkersData({
+        client: mockClient,
+        activeMachineId: "m1",
+        isOnline: true,
+        syncGeneration: 1,
+        sharedWorkrooms: prewarmedList,
+        sharedWorkroomsSyncGeneration: 0,
+        fetchWorkroomsShared,
+      })
+    );
+    await Promise.resolve();
+    expect(listWorkroomsCalls).toBe(3);
+
+    resetHarness();
+    clearAllRuntimeMemoryCaches();
+  });
 });

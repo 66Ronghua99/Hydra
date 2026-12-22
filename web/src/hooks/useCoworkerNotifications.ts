@@ -10,6 +10,8 @@ import {
   type WorkroomUpdatedEvent,
 } from "@hydra/protocol";
 
+import { mergeWorkroomInList } from "../components/coworkers/coworkersState.js";
+
 export function countNeedsBossWorkrooms(
   rooms: ReadonlyArray<Pick<WorkroomSummary, "status" | "needs_owner_attention">>
 ): number {
@@ -251,6 +253,7 @@ export interface UseCoworkerNotificationsOptions {
 export interface UseCoworkerNotificationsResult {
   coworkersNeedsBossByMachine: Record<string, number>;
   workroomsByMachine: Record<string, WorkroomSummary[]>;
+  workroomsSyncGenByMachine: Record<string, number>;
   fetchWorkroomsShared: (machineId: string) => Promise<WorkroomSummary[] | null>;
   refreshMachineNeedsBoss: (machineId: string) => Promise<boolean>;
   handleCoworkersNeedsBossCountChange: (
@@ -280,8 +283,13 @@ export function useCoworkerNotifications(
   const [workroomsByMachine, setWorkroomsByMachine] = useState<
     Record<string, WorkroomSummary[]>
   >({});
+  const [workroomsSyncGenByMachine, setWorkroomsSyncGenByMachine] = useState<
+    Record<string, number>
+  >({});
 
   const epochRef = useRef(0);
+  const syncGenerationRef = useRef(syncGeneration);
+  syncGenerationRef.current = syncGeneration;
   const reqSeqRef = useRef<Record<string, number>>({});
   const attentionByMachineRef = useRef<Record<string, Record<string, boolean>>>({});
   const hydrationTrackerRef = useRef<CoworkerHydrationTracker>(createCoworkerHydrationTracker());
@@ -295,6 +303,7 @@ export function useCoworkerNotifications(
     inFlightWorkroomsRef.current.clear();
     setCoworkersNeedsBossByMachine({});
     setWorkroomsByMachine({});
+    setWorkroomsSyncGenByMachine({});
   }, []);
 
   useEffect(() => {
@@ -310,6 +319,7 @@ export function useCoworkerNotifications(
       if (!machineId) return null;
       return inFlightWorkroomsRef.current.run(machineId, async () => {
         const epoch = epochRef.current;
+        const capturedSyncGen = syncGenerationRef.current;
         const seq = (reqSeqRef.current[machineId] ?? 0) + 1;
         reqSeqRef.current[machineId] = seq;
         try {
@@ -326,6 +336,9 @@ export function useCoworkerNotifications(
             prev[machineId] === count ? prev : { ...prev, [machineId]: count }
           );
           setWorkroomsByMachine((prev) => ({ ...prev, [machineId]: rooms }));
+          setWorkroomsSyncGenByMachine((prev) =>
+            prev[machineId] === capturedSyncGen ? prev : { ...prev, [machineId]: capturedSyncGen }
+          );
           return rooms;
         } catch {
           // Fail silently on transient offline/RPC errors; signal failure so hydration can retry
@@ -360,6 +373,10 @@ export function useCoworkerNotifications(
         resolvedCount = countAttentionMap(map);
         setWorkroomsByMachine((prev) =>
           prev[machineId] === rooms ? prev : { ...prev, [machineId]: [...rooms] }
+        );
+        const curSyncGen = syncGenerationRef.current;
+        setWorkroomsSyncGenByMachine((prev) =>
+          prev[machineId] === curSyncGen ? prev : { ...prev, [machineId]: curSyncGen }
         );
       }
       setCoworkersNeedsBossByMachine((prev) =>
@@ -401,9 +418,21 @@ export function useCoworkerNotifications(
       }
       return changed ? next : prev;
     });
+    setWorkroomsSyncGenByMachine((prev) => {
+      let changed = false;
+      const next: Record<string, number> = {};
+      for (const [id, gen] of Object.entries(prev)) {
+        if (validIds.has(id)) {
+          next[id] = gen;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
   }, []);
 
-  // Subscribe to WS events for real-time anti-noise badge updates
+  // Subscribe to WS events for real-time anti-noise badge updates & shared list freshness
   useEffect(() => {
     if (!authenticated) return;
     return client.subscribeEvent((frame) => {
@@ -419,6 +448,15 @@ export function useCoworkerNotifications(
         setCoworkersNeedsBossByMachine((prev) =>
           prev[mid] === count ? prev : { ...prev, [mid]: count }
         );
+      }
+      const updatedRoom = (frame.payload as WorkroomUpdatedEvent | undefined)?.workroom;
+      if (updatedRoom?.id) {
+        const mid = result.machineId;
+        setWorkroomsByMachine((prev) => {
+          const existing = prev[mid];
+          if (!existing) return prev;
+          return { ...prev, [mid]: mergeWorkroomInList(existing, updatedRoom) };
+        });
       }
     });
   }, [client, authenticated]);
@@ -454,6 +492,7 @@ export function useCoworkerNotifications(
   return {
     coworkersNeedsBossByMachine,
     workroomsByMachine,
+    workroomsSyncGenByMachine,
     fetchWorkroomsShared,
     refreshMachineNeedsBoss,
     handleCoworkersNeedsBossCountChange,

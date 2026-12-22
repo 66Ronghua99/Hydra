@@ -89,11 +89,11 @@ export {
 export async function refreshCoworkersView(opts: {
   subView: CoworkersSubView;
   selectedWorkroomId: string | null;
-  loadAll: () => Promise<void>;
+  loadAll: (opts?: { forceWorkrooms?: boolean }) => Promise<void>;
   loadWorkroomDetail: (roomId: string, opts?: LoadWorkroomDetailOptions) => Promise<void>;
 }): Promise<void> {
   const { subView, selectedWorkroomId, loadAll, loadWorkroomDetail } = opts;
-  const tasks: Promise<void>[] = [loadAll()];
+  const tasks: Promise<void>[] = [loadAll({ forceWorkrooms: true })];
   if (subView === "workrooms" && selectedWorkroomId) {
     tasks.push(loadWorkroomDetail(selectedWorkroomId, { silent: true }));
   }
@@ -133,6 +133,7 @@ export interface CoworkersViewProps {
   syncGeneration?: number;
   onMobileImmersiveChange?: (immersive: boolean) => void;
   sharedWorkrooms?: WorkroomSummary[];
+  sharedWorkroomsSyncGeneration?: number;
   fetchWorkroomsShared?: (machineId: string) => Promise<WorkroomSummary[] | null>;
   // Optional initial state props for deterministic SSR / unit tests
   initialSubView?: CoworkersSubView;
@@ -162,6 +163,7 @@ function CoworkersViewInner({
   syncGeneration = 0,
   onMobileImmersiveChange,
   sharedWorkrooms,
+  sharedWorkroomsSyncGeneration,
   fetchWorkroomsShared,
   initialSubView = "workrooms",
   initialWorkrooms,
@@ -248,6 +250,7 @@ function CoworkersViewInner({
       setCompletedDraftToast(created);
     },
     sharedWorkrooms,
+    sharedWorkroomsSyncGeneration,
     fetchWorkroomsShared,
     initialWorkrooms,
     initialCoworkers,
