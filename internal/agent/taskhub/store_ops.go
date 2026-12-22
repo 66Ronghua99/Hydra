@@ -65,6 +65,27 @@ func (s *Store) GetBotTrust(ctx context.Context, scopeRoot, botID string) (*BotT
 	return &rec, nil
 }
 
+func (s *Store) ListReadyProjectRoots(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT DISTINCT project_root
+		FROM tasks
+		WHERE archived = 0 AND status = ?
+		ORDER BY project_root ASC`, TaskStatusReady)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]string, 0, 4)
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) ListKnownProjectRoots(ctx context.Context) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT DISTINCT project_root FROM (
@@ -239,39 +260,43 @@ func (s *Store) GetMetrics(ctx context.Context, machineID, projectRoot string, w
 		args = append(args, since)
 	}
 
-	rows, err := s.db.QueryContext(ctx, `SELECT status, assigned_bot_id, archived FROM tasks WHERE `+strings.Join(where, " AND "), args...)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT status, assigned_bot_id, archived, COUNT(*)
+		FROM tasks
+		WHERE `+strings.Join(where, " AND ")+`
+		GROUP BY status, assigned_bot_id, archived`, args...)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var status, botID string
-		var archived int
-		if err := rows.Scan(&status, &botID, &archived); err != nil {
+		var archived, cnt int
+		if err := rows.Scan(&status, &botID, &archived, &cnt); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
 		if archived != 0 {
-			resp.ArchivedCount++
+			resp.ArchivedCount += cnt
 			continue
 		}
-		resp.TotalTasks++
-		resp.ByStatus[status]++
+		resp.TotalTasks += cnt
+		resp.ByStatus[status] += cnt
 		if botID != "" {
-			resp.ByBot[botID]++
+			resp.ByBot[botID] += cnt
 		}
 		switch status {
 		case TaskStatusCompleted:
-			resp.CompletedTasks++
+			resp.CompletedTasks += cnt
 		case TaskStatusFailed:
-			resp.FailedTasks++
+			resp.FailedTasks += cnt
 		case TaskStatusCancelled:
-			resp.CancelledTasks++
+			resp.CancelledTasks += cnt
 		case TaskStatusRunning, TaskStatusGateChecking:
-			resp.RunningTasks++
+			resp.RunningTasks += cnt
 		case TaskStatusReady, TaskStatusPendingApproval, TaskStatusStaged:
-			resp.QueuedTasks++
+			resp.QueuedTasks += cnt
 		case TaskStatusNeedsYou:
-			resp.NeedsYouTasks++
+			resp.NeedsYouTasks += cnt
 		}
 	}
 	_ = rows.Close()
@@ -303,7 +328,7 @@ func (s *Store) GetMetrics(ctx context.Context, machineID, projectRoot string, w
 		resp.AvgDurationSec = avgDur.Float64
 	}
 
-	// Gate block rate from task_events.
+	// Gate block rate from task_events (aggregated in SQL).
 	evWhere := []string{"e.kind = 'gate'"}
 	evArgs := make([]any, 0, 2)
 	if projectRoot != "" {
@@ -314,24 +339,16 @@ func (s *Store) GetMetrics(ctx context.Context, machineID, projectRoot string, w
 		evWhere = append(evWhere, "e.created_at >= ?")
 		evArgs = append(evArgs, since)
 	}
-	evRows, err := s.db.QueryContext(ctx, `
-		SELECT e.summary FROM task_events e
+	var gatePassed, gateFailed int
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT
+			COALESCE(SUM(CASE WHEN LOWER(e.summary) LIKE '%passed%' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN LOWER(e.summary) NOT LIKE '%passed%' AND LOWER(e.summary) LIKE '%failed%' THEN 1 ELSE 0 END), 0)
+		FROM task_events e
 		JOIN tasks t ON t.id = e.task_id
-		WHERE `+strings.Join(evWhere, " AND "), evArgs...)
-	if err == nil {
-		for evRows.Next() {
-			var summary string
-			if evRows.Scan(&summary) == nil {
-				lower := strings.ToLower(summary)
-				if strings.Contains(lower, "passed") {
-					resp.GateRuns++
-				} else if strings.Contains(lower, "failed") {
-					resp.GateRuns++
-					resp.GateFailures++
-				}
-			}
-		}
-		_ = evRows.Close()
+		WHERE `+strings.Join(evWhere, " AND "), evArgs...).Scan(&gatePassed, &gateFailed); err == nil {
+		resp.GateRuns = gatePassed + gateFailed
+		resp.GateFailures = gateFailed
 	}
 	if resp.GateRuns > 0 {
 		resp.GateBlockPct = float64(resp.GateFailures) * 100.0 / float64(resp.GateRuns)

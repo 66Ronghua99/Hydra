@@ -524,25 +524,81 @@ func (s *Service) ListTree(projectPath, relDir string, includeIgnored bool) ([]p
 		return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
 	}
 
+	// Precompute managed workroom root, hard-deny relevance, and slash-normalized relative
+	// prefix once per directory listing (dirRoot was already verified step-by-step under projReal).
+	workroomRoot, isWorkroomProj := s.resolveWorkroomRoot(projReal)
+	checkChildHardDeny := s.policy.HasRelevantChildHardDeny(dirReal, workroomRoot)
+	relPrefix := ""
+	if relDirClean != "." && relDirClean != "" {
+		relPrefix = filepath.ToSlash(relDirClean) + "/"
+	}
+	dirPrefix := dirReal
+	if !strings.HasSuffix(dirPrefix, string(filepath.Separator)) {
+		dirPrefix += string(filepath.Separator)
+	}
+
 	out := make([]protocol.FileTreeEntry, 0, len(entries))
 	for _, e := range entries {
 		name := e.Name()
+		isSymlink := e.Type()&os.ModeSymlink != 0
+		if !isSymlink && !includeIgnored && e.IsDir() && isDefaultIgnoredDir(name) {
+			continue
+		}
 		entryRel := name
-		if relDirClean != "." && relDirClean != "" {
-			entryRel = filepath.Join(relDirClean, name)
+		if relPrefix != "" {
+			entryRel = relPrefix + name
 		}
 		// Always block secret names and multi-segment secret paths (e.g. .git/config)
 		// even when includeIgnored=true.
-		if s.isSecretName(name) || s.hasSecretSegment(entryRel) {
+		if s.policy.IsSecretPath(entryRel) {
 			continue
 		}
-		full := filepath.Join(dirReal, name)
-		// Skip symlinks pointing outside project or dangling targets.
+
+		if !isSymlink {
+			// Safe non-symlink fast path: dirRoot is already confined step-by-step under
+			// canonical projReal/dirReal. Check host hard-deny only when dirReal is an
+			// ancestor of a hard-deny target (or managed root), and stat via dirRoot.Lstat(name)
+			// (re-verifying non-symlink to prevent TOCTOU).
+			if checkChildHardDeny {
+				full := dirPrefix + name
+				if isWorkroomProj {
+					if s.policy.IsHostHardDeniedCanonicalWithinManagedRoot(full, workroomRoot) {
+						continue
+					}
+				} else if s.policy.IsHostHardDeniedCanonical(full) {
+					continue
+				}
+			}
+			info, lerr := dirRoot.Lstat(name)
+			if lerr != nil {
+				continue
+			}
+			if info.Mode()&os.ModeSymlink == 0 {
+				isDir := info.IsDir()
+				if !includeIgnored && isDir && isDefaultIgnoredDir(name) {
+					continue
+				}
+				item := protocol.FileTreeEntry{
+					Name:  name,
+					Path:  entryRel,
+					IsDir: isDir,
+				}
+				if !isDir {
+					item.Size = info.Size()
+				}
+				out = append(out, item)
+				continue
+			}
+			// Entry swapped to a symlink between ReadDir and Lstat -> fall through to strict symlink path.
+		}
+
+		// Strict symlink path: resolve target, enforce project + allowed root confinement,
+		// and check secret target rules identically to ReadFile.
+		full := dirPrefix + name
 		_, targetReal, safeErr := s.resolveSafePath(projReal, full)
 		if safeErr != nil {
 			continue
 		}
-		// Skip symlinks targeting secret files or directories.
 		if s.isSecretTarget(projReal, projReal, full, targetReal) {
 			continue
 		}
@@ -554,13 +610,9 @@ func (s *Service) ListTree(projectPath, relDir string, includeIgnored bool) ([]p
 		if !includeIgnored && isDir && isDefaultIgnoredDir(name) {
 			continue
 		}
-		rel, err := filepath.Rel(projReal, full)
-		if err != nil {
-			continue
-		}
 		item := protocol.FileTreeEntry{
 			Name:  name,
-			Path:  filepath.ToSlash(rel),
+			Path:  entryRel,
 			IsDir: isDir,
 		}
 		if !isDir {
@@ -572,13 +624,53 @@ func (s *Service) ListTree(projectPath, relDir string, includeIgnored bool) ([]p
 		if out[i].IsDir != out[j].IsDir {
 			return out[i].IsDir
 		}
-		li, lj := strings.ToLower(out[i].Name), strings.ToLower(out[j].Name)
-		if li != lj {
-			return li < lj
+		if cmp := compareFoldFast(out[i].Name, out[j].Name); cmp != 0 {
+			return cmp < 0
 		}
 		return out[i].Name < out[j].Name
 	})
 	return out, nil
+}
+
+// compareFoldFast performs zero-allocation case-insensitive ASCII comparison,
+// falling back to strings.ToLower only if non-ASCII bytes are encountered.
+func compareFoldFast(a, b string) int {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	for i := 0; i < n; i++ {
+		ca, cb := a[i], b[i]
+		if ca >= 0x80 || cb >= 0x80 {
+			la, lb := strings.ToLower(a), strings.ToLower(b)
+			if la < lb {
+				return -1
+			}
+			if la > lb {
+				return 1
+			}
+			return 0
+		}
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			if ca < cb {
+				return -1
+			}
+			return 1
+		}
+	}
+	if len(a) < len(b) {
+		return -1
+	}
+	if len(a) > len(b) {
+		return 1
+	}
+	return 0
 }
 
 // ListDirs lists readable subdirectories of reqPath for project/folder selection.

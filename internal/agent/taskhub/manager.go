@@ -175,6 +175,8 @@ type Manager struct {
 	resumingTasks        map[string]bool   // serializes concurrent ResumeTask calls on the same taskID
 	untrustedAlert       map[string]string // scope|botID -> alerted hash
 	knownProjects        map[string]bool
+	regCacheMu           sync.Mutex
+	regCache             map[string]*cachedScopeRegistry
 	started              bool
 	shuttingDown         bool
 
@@ -253,6 +255,7 @@ func NewManager(
 		resumingTasks:        make(map[string]bool),
 		untrustedAlert:       make(map[string]string),
 		knownProjects:        make(map[string]bool),
+		regCache:             make(map[string]*cachedScopeRegistry),
 		baseCtx:              baseCtx,
 		baseCancel:           baseCancel,
 	}

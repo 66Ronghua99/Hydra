@@ -145,7 +145,15 @@ func OpenStore(dbPath string) (*Store, error) {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
-	if _, err := db.Exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;`); err != nil {
+	if _, err := db.Exec(`
+		PRAGMA journal_mode=WAL;
+		PRAGMA synchronous=NORMAL;
+		PRAGMA foreign_keys=ON;
+		PRAGMA busy_timeout=5000;
+		PRAGMA cache_size=-16000;
+		PRAGMA temp_store=MEMORY;
+		PRAGMA journal_size_limit=33554432;
+	`); err != nil {
 		_ = db.Close()
 		cleanupOnErr()
 		return nil, fmt.Errorf("configure coworker sqlite pragmas: %w", err)
@@ -160,11 +168,12 @@ func OpenStore(dbPath string) (*Store, error) {
 	return s, nil
 }
 
-// Close closes the underlying SQLite connection.
+// Close flushes SQLite planner stats / passive WAL checkpoint and closes the connection.
 func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil
 	}
+	_, _ = s.db.Exec(`PRAGMA optimize; PRAGMA wal_checkpoint(PASSIVE);`)
 	return s.db.Close()
 }
 
@@ -259,8 +268,18 @@ CREATE TABLE IF NOT EXISTS workroom_messages (
 	created_at INTEGER NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_workrooms_status_updated
+	ON workrooms(status, updated_at DESC, created_at DESC, id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_workrooms_attention
+	ON workrooms(needs_owner_attention, status)
+	WHERE needs_owner_attention = 1;
+
 CREATE INDEX IF NOT EXISTS idx_workroom_messages_room_id
 	ON workroom_messages(room_id, id);
+
+CREATE INDEX IF NOT EXISTS idx_workroom_messages_room_sender
+	ON workroom_messages(room_id, sender_type, sender_id, id);
 
 CREATE TABLE IF NOT EXISTS coworker_draft_sessions (
 	agent_type TEXT NOT NULL,
@@ -287,6 +306,9 @@ CREATE INDEX IF NOT EXISTS idx_coworker_memory_candidates_coworker
 
 CREATE INDEX IF NOT EXISTS idx_coworker_memory_candidates_room
 	ON coworker_memory_candidates(room_id, coworker_id, status);
+
+CREATE INDEX IF NOT EXISTS idx_coworker_memory_candidates_status
+	ON coworker_memory_candidates(status, scope_root, coworker_id);
 
 CREATE TABLE IF NOT EXISTS coworker_memory_revisions (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -322,6 +344,62 @@ CREATE INDEX IF NOT EXISTS idx_coworker_memory_revisions_target
 	}
 	if err := s.ensureColumnExists("workrooms", "feed_epoch_count", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
+	}
+	addedMsgCount, err := s.ensureColumnExistsReport("workrooms", "message_count", "INTEGER NOT NULL DEFAULT 0")
+	if err != nil {
+		return err
+	}
+	addedLastMsgID, err := s.ensureColumnExistsReport("workrooms", "last_msg_id", "INTEGER NOT NULL DEFAULT 0")
+	if err != nil {
+		return err
+	}
+	addedEarlierCount, err := s.ensureColumnExistsReport("workrooms", "earlier_message_count", "INTEGER NOT NULL DEFAULT 0")
+	if err != nil {
+		return err
+	}
+	// Maintain workrooms message_count / last_msg_id via SQLite triggers so ListWorkrooms
+	// never has to scan all historical workroom_messages rows (even for raw SQL inserts).
+	const triggerSQL = `
+CREATE TRIGGER IF NOT EXISTS trg_workroom_messages_ai
+AFTER INSERT ON workroom_messages
+BEGIN
+	UPDATE workrooms
+	SET message_count = message_count + 1,
+	    last_msg_id = CASE WHEN NEW.id > last_msg_id THEN NEW.id ELSE last_msg_id END
+	WHERE id = NEW.room_id;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_workroom_messages_ad
+AFTER DELETE ON workroom_messages
+BEGIN
+	UPDATE workrooms
+	SET message_count = MAX(0, message_count - 1),
+	    last_msg_id = COALESCE((SELECT MAX(id) FROM workroom_messages WHERE room_id = OLD.room_id), 0),
+	    earlier_message_count = CASE
+	        WHEN feed_epoch_msg_id > 0 AND OLD.id < feed_epoch_msg_id AND OLD.kind != 'context_refresh'
+	        THEN MAX(0, earlier_message_count - 1)
+	        ELSE earlier_message_count
+	    END
+	WHERE id = OLD.room_id;
+END;
+`
+	if _, err := s.db.Exec(triggerSQL); err != nil {
+		return fmt.Errorf("create workroom message triggers: %w", err)
+	}
+	if addedMsgCount || addedLastMsgID || addedEarlierCount {
+		if _, err := s.db.Exec(`
+			UPDATE workrooms SET
+				message_count = (SELECT COUNT(*) FROM workroom_messages m WHERE m.room_id = workrooms.id),
+				last_msg_id = COALESCE((SELECT MAX(m.id) FROM workroom_messages m WHERE m.room_id = workrooms.id), 0),
+				earlier_message_count = (
+					SELECT COUNT(*) FROM workroom_messages m
+					WHERE m.room_id = workrooms.id
+					  AND workrooms.feed_epoch_msg_id > 0
+					  AND m.id < workrooms.feed_epoch_msg_id
+					  AND m.kind != 'context_refresh'
+				)
+		`); err != nil {
+			return fmt.Errorf("backfill workroom message counters: %w", err)
+		}
 	}
 	if err := s.ensureColumnExists("workroom_members", "bootstrap_sent", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
@@ -376,6 +454,38 @@ func (s *Store) ensureColumnExists(table, column, colDef string) error {
 		return fmt.Errorf("alter table %s add %s: %w", table, column, err)
 	}
 	return nil
+}
+
+func (s *Store) ensureColumnExistsReport(table, column, colDef string) (bool, error) {
+	rows, err := s.db.Query(fmt.Sprintf(`PRAGMA table_info(%s)`, table))
+	if err != nil {
+		return false, fmt.Errorf("inspect %s columns: %w", table, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			colType   string
+			notNull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
+			return false, fmt.Errorf("scan %s column: %w", table, err)
+		}
+		if name == column {
+			return false, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, fmt.Errorf("iterate %s columns: %w", table, err)
+	}
+	rows.Close()
+	if _, err := s.db.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, table, column, colDef)); err != nil {
+		return false, fmt.Errorf("alter table %s add %s: %w", table, column, err)
+	}
+	return true, nil
 }
 
 // --- Coworker Trust CRUD ---

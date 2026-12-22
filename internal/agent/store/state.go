@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -63,9 +64,18 @@ func (st SessionState) HasUnread() bool {
 	return st.LastContentSeq > st.LastReadSeq
 }
 
-// StateStore persists local session cursors and metadata in SQLite (~/.hydra/state.db).
+type stateKey struct {
+	agentType string
+	sessionID string
+}
+
+// StateStore persists local session cursors and metadata in SQLite (~/.hydra/state.db)
+// with an in-memory write-through cache for O(1) steady-state reads and zero-SQL no-op syncs.
 type StateStore struct {
-	db *sql.DB
+	db      *sql.DB
+	writeMu sync.Mutex
+	cacheMu sync.RWMutex
+	cache   map[stateKey]SessionState
 }
 
 func isFileDBPath(dbPath string) bool {
@@ -118,7 +128,14 @@ func Open(dbPath string) (*StateStore, error) {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
-	if _, err := db.Exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;`); err != nil {
+	if _, err := db.Exec(`
+		PRAGMA journal_mode=WAL;
+		PRAGMA synchronous=NORMAL;
+		PRAGMA busy_timeout=5000;
+		PRAGMA cache_size=-16000;
+		PRAGMA temp_store=MEMORY;
+		PRAGMA journal_size_limit=33554432;
+	`); err != nil {
 		_ = db.Close()
 		cleanupOnErr()
 		return nil, err
@@ -171,7 +188,9 @@ CREATE TABLE IF NOT EXISTS session_checkpoints (
 	created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_session_checkpoints_lookup
-	ON session_checkpoints(agent_type, session_id, kind, user_msg_seq);`
+	ON session_checkpoints(agent_type, session_id, kind, user_msg_seq);
+CREATE INDEX IF NOT EXISTS idx_session_checkpoints_created
+	ON session_checkpoints(agent_type, session_id, kind, created_at DESC);`
 	if _, err := db.Exec(schema); err != nil {
 		_ = db.Close()
 		cleanupOnErr()
@@ -182,7 +201,18 @@ CREATE INDEX IF NOT EXISTS idx_session_checkpoints_lookup
 		cleanupOnErr()
 		return nil, err
 	}
-	return &StateStore{db: db}, nil
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_session_state_seeded ON session_state(agent_type, session_id) WHERE hidden = 0 AND pending_context_seed = 1;`); err != nil {
+		_ = db.Close()
+		cleanupOnErr()
+		return nil, err
+	}
+	initialCache, err := loadAllSessionStates(db)
+	if err != nil {
+		_ = db.Close()
+		cleanupOnErr()
+		return nil, err
+	}
+	return &StateStore{db: db, cache: initialCache}, nil
 }
 
 func migrateSessionStateColumns(db *sql.DB) error {
@@ -262,9 +292,86 @@ func migrateSessionStateColumns(db *sql.DB) error {
 	return nil
 }
 
-// Close closes the underlying SQLite database.
+// Close flushes SQLite planner stats / passive WAL checkpoint and closes the database.
 func (s *StateStore) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	_, _ = s.db.Exec(`PRAGMA optimize; PRAGMA wal_checkpoint(PASSIVE);`)
 	return s.db.Close()
+}
+
+func loadAllSessionStates(db *sql.DB) (map[stateKey]SessionState, error) {
+	rows, err := db.Query(
+		`SELECT agent_type, session_id, last_content_seq, last_content_hash, last_user_seq, last_read_seq,
+		        watched, pinned, ever_remote, created_remotely, last_origin,
+		        permission_mode, model, effort, agent_mode, native_takeover_pane_id,
+		        hidden, superseded_by, pending_rewind_before_seq, pending_rewind_prompt,
+		        history_prefix_json, pending_context_seed, seeded_project_path, seeded_title, custom_title,
+		        dismissed_error_at, parser_version
+		 FROM session_state`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[stateKey]SessionState, 64)
+	for rows.Next() {
+		var st SessionState
+		var watched, pinned, everRemote, createdRemotely, hidden, pendingContextSeed int
+		if err := rows.Scan(
+			&st.AgentType, &st.SessionID, &st.LastContentSeq, &st.LastContentHash, &st.LastUserSeq, &st.LastReadSeq,
+			&watched, &pinned, &everRemote, &createdRemotely, &st.LastOrigin,
+			&st.PermissionMode, &st.Model, &st.Effort, &st.AgentMode, &st.NativeTakeoverPaneID,
+			&hidden, &st.SupersededBy, &st.PendingRewindBeforeSeq, &st.PendingRewindPrompt,
+			&st.HistoryPrefixJSON, &pendingContextSeed, &st.SeededProjectPath, &st.SeededTitle, &st.CustomTitle,
+			&st.DismissedErrorAt, &st.ParserVersion,
+		); err != nil {
+			return nil, err
+		}
+		st.Watched = watched != 0
+		st.Pinned = pinned != 0
+		st.EverRemote = everRemote != 0
+		st.CreatedRemotely = createdRemotely != 0
+		st.Hidden = hidden != 0
+		st.PendingContextSeed = pendingContextSeed != 0
+		out[stateKey{agentType: st.AgentType, sessionID: st.SessionID}] = st
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (s *StateStore) putCache(st SessionState) {
+	k := stateKey{agentType: st.AgentType, sessionID: st.SessionID}
+	s.cacheMu.Lock()
+	if s.cache == nil {
+		s.cache = make(map[stateKey]SessionState)
+	}
+	s.cache[k] = st
+	s.cacheMu.Unlock()
+}
+
+func (s *StateStore) deleteCache(agentType, sessionID string) {
+	k := stateKey{agentType: agentType, sessionID: sessionID}
+	s.cacheMu.Lock()
+	delete(s.cache, k)
+	s.cacheMu.Unlock()
+}
+
+// reloadCacheKeyLocked refreshes the cached entry for (agentType, sessionID) from SQLite.
+// Caller must hold s.writeMu.
+func (s *StateStore) reloadCacheKeyLocked(agentType, sessionID string) {
+	st, err := getSessionState(s.db, agentType, sessionID)
+	if err != nil {
+		return
+	}
+	if st == nil {
+		s.deleteCache(agentType, sessionID)
+		return
+	}
+	s.putCache(*st)
 }
 
 type rowScanner interface {
@@ -307,8 +414,49 @@ func getSessionState(q rowScanner, agentType, sessionID string) (*SessionState, 
 }
 
 // Get returns the persisted SessionState for (agentType, sessionID), or nil if absent.
+// Served in O(1) from the write-through in-memory cache with zero SQLite queries.
 func (s *StateStore) Get(agentType, sessionID string) (*SessionState, error) {
-	return getSessionState(s.db, agentType, sessionID)
+	k := stateKey{agentType: agentType, sessionID: sessionID}
+	s.cacheMu.RLock()
+	st, ok := s.cache[k]
+	s.cacheMu.RUnlock()
+	if !ok {
+		return nil, nil
+	}
+	cp := st
+	return &cp, nil
+}
+
+// evalSyncNoOp checks whether SyncSessionBaselineOrUpdate on cur is a pure no-op
+// requiring zero SQLite writes.
+func evalSyncNoOp(cur SessionState, contentSeq int64, contentHash string, latestUserSeq int64, initialBaseline bool, parserVersion int) bool {
+	hasSyncedCursors := cur.LastContentSeq > 0 || cur.LastUserSeq > 0 || cur.LastReadSeq > 0
+	rebaseline := (cur.ParserVersion < parserVersion && hasSyncedCursors) ||
+		(cur.ParserVersion == parserVersion && initialBaseline && contentSeq < cur.LastContentSeq && latestUserSeq <= cur.LastUserSeq)
+	if rebaseline {
+		return false
+	}
+	if cur.ParserVersion < parserVersion {
+		return false
+	}
+	prevUserSeq := cur.LastUserSeq
+	prevContentSeq := cur.LastContentSeq
+	userSeq := cur.LastUserSeq
+	if latestUserSeq > userSeq {
+		return false
+	}
+	if contentSeq > cur.LastContentSeq && (contentHash != cur.LastContentHash || latestUserSeq > prevUserSeq || userSeq > prevContentSeq) {
+		return false
+	}
+	if contentSeq == cur.LastContentSeq && cur.LastContentSeq > 0 && contentHash != cur.LastContentHash {
+		return false
+	}
+	if initialBaseline || userSeq > cur.LastContentSeq {
+		if cur.LastContentSeq > cur.LastReadSeq {
+			return false
+		}
+	}
+	return true
 }
 
 // SyncSessionBaselineOrUpdate atomically updates persisted content/user cursors
@@ -334,6 +482,24 @@ func (s *StateStore) SyncSessionBaselineOrUpdate(
 	}
 	if parserVersion < 0 {
 		parserVersion = 0
+	}
+
+	k := stateKey{agentType: agentType, sessionID: sessionID}
+	s.cacheMu.RLock()
+	cachedCur, cachedOK := s.cache[k]
+	s.cacheMu.RUnlock()
+	if cachedOK && evalSyncNoOp(cachedCur, contentSeq, contentHash, latestUserSeq, initialBaseline, parserVersion) {
+		return cachedCur, false, nil
+	}
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	s.cacheMu.RLock()
+	cachedCur, cachedOK = s.cache[k]
+	s.cacheMu.RUnlock()
+	if cachedOK && evalSyncNoOp(cachedCur, contentSeq, contentHash, latestUserSeq, initialBaseline, parserVersion) {
+		return cachedCur, false, nil
 	}
 
 	tx, err := s.db.Begin()
@@ -373,6 +539,7 @@ func (s *StateStore) SyncSessionBaselineOrUpdate(
 		if err := tx.Commit(); err != nil {
 			return SessionState{}, false, err
 		}
+		s.putCache(st)
 		hasNewAssistant := !initialBaseline && contentSeq > 0 && latestUserSeq <= contentSeq
 		return st, hasNewAssistant, nil
 	}
@@ -401,6 +568,7 @@ func (s *StateStore) SyncSessionBaselineOrUpdate(
 		if err := tx.Commit(); err != nil {
 			return SessionState{}, false, err
 		}
+		s.putCache(*cur)
 		return *cur, false, nil
 	}
 
@@ -461,6 +629,9 @@ func (s *StateStore) SyncSessionBaselineOrUpdate(
 		if err := tx.Commit(); err != nil {
 			return SessionState{}, false, err
 		}
+		s.putCache(*cur)
+	} else {
+		s.putCache(*cur)
 	}
 	return *cur, hasNewAssistant, nil
 }
@@ -470,6 +641,8 @@ func (s *StateStore) MarkRead(agentType, sessionID string, seq int64) error {
 	if seq < 0 {
 		seq = 0
 	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	_, err := s.db.Exec(
 		`INSERT INTO session_state (agent_type, session_id, last_read_seq, updated_at)
 		 VALUES (?, ?, ?, ?)
@@ -478,6 +651,9 @@ func (s *StateStore) MarkRead(agentType, sessionID string, seq int64) error {
 			updated_at = excluded.updated_at`,
 		agentType, sessionID, seq, time.Now().Unix(),
 	)
+	if err == nil {
+		s.reloadCacheKeyLocked(agentType, sessionID)
+	}
 	return err
 }
 
@@ -487,6 +663,8 @@ func (s *StateStore) SetWatched(agentType, sessionID string, watched bool) error
 	if watched {
 		w = 1
 	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	_, err := s.db.Exec(
 		`INSERT INTO session_state (agent_type, session_id, watched, updated_at)
 		 VALUES (?, ?, ?, ?)
@@ -495,6 +673,9 @@ func (s *StateStore) SetWatched(agentType, sessionID string, watched bool) error
 			updated_at = excluded.updated_at`,
 		agentType, sessionID, w, time.Now().Unix(),
 	)
+	if err == nil {
+		s.reloadCacheKeyLocked(agentType, sessionID)
+	}
 	return err
 }
 
@@ -504,6 +685,8 @@ func (s *StateStore) SetPinned(agentType, sessionID string, pinned bool) error {
 	if pinned {
 		p = 1
 	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	_, err := s.db.Exec(
 		`INSERT INTO session_state (agent_type, session_id, pinned, updated_at)
 		 VALUES (?, ?, ?, ?)
@@ -512,12 +695,17 @@ func (s *StateStore) SetPinned(agentType, sessionID string, pinned bool) error {
 			updated_at = excluded.updated_at`,
 		agentType, sessionID, p, time.Now().Unix(),
 	)
+	if err == nil {
+		s.reloadCacheKeyLocked(agentType, sessionID)
+	}
 	return err
 }
 
 // SetCustomTitle persists or clears (when empty) an Owner-defined custom title for a session,
 // upserting the session_state row without overwriting pinned, watched, or cursor columns.
 func (s *StateStore) SetCustomTitle(agentType, sessionID, customTitle string) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	_, err := s.db.Exec(
 		`INSERT INTO session_state (agent_type, session_id, custom_title, updated_at)
 		 VALUES (?, ?, ?, ?)
@@ -526,6 +714,9 @@ func (s *StateStore) SetCustomTitle(agentType, sessionID, customTitle string) er
 			updated_at = excluded.updated_at`,
 		agentType, sessionID, customTitle, time.Now().Unix(),
 	)
+	if err == nil {
+		s.reloadCacheKeyLocked(agentType, sessionID)
+	}
 	return err
 }
 
@@ -536,6 +727,8 @@ func (s *StateStore) DismissError(agentType, sessionID string, dismissedAt int64
 	if dismissedAt <= 0 {
 		dismissedAt = now
 	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	_, err := s.db.Exec(
 		`INSERT INTO session_state (agent_type, session_id, dismissed_error_at, updated_at)
 		 VALUES (?, ?, ?, ?)
@@ -544,6 +737,9 @@ func (s *StateStore) DismissError(agentType, sessionID string, dismissedAt int64
 			updated_at = excluded.updated_at`,
 		agentType, sessionID, dismissedAt, now,
 	)
+	if err == nil {
+		s.reloadCacheKeyLocked(agentType, sessionID)
+	}
 	return err
 }
 
@@ -556,6 +752,8 @@ func (s *StateStore) MarkRemoteOrigin(agentType, sessionID string, remote bool) 
 		origin = "remote"
 		everRemote = 1
 	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	_, err := s.db.Exec(
 		`INSERT INTO session_state (agent_type, session_id, last_origin, ever_remote, updated_at)
 		 VALUES (?, ?, ?, ?, ?)
@@ -565,11 +763,16 @@ func (s *StateStore) MarkRemoteOrigin(agentType, sessionID string, remote bool) 
 			updated_at = excluded.updated_at`,
 		agentType, sessionID, origin, everRemote, time.Now().Unix(),
 	)
+	if err == nil {
+		s.reloadCacheKeyLocked(agentType, sessionID)
+	}
 	return err
 }
 
 // MarkCreatedRemotely latches created_remotely=1 and ever_remote=1 for a session spawned via CreateSession.
 func (s *StateStore) MarkCreatedRemotely(agentType, sessionID string) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	_, err := s.db.Exec(
 		`INSERT INTO session_state (agent_type, session_id, last_origin, ever_remote, created_remotely, updated_at)
 		 VALUES (?, ?, 'remote', 1, 1, ?)
@@ -580,11 +783,16 @@ func (s *StateStore) MarkCreatedRemotely(agentType, sessionID string) error {
 			updated_at = excluded.updated_at`,
 		agentType, sessionID, time.Now().Unix(),
 	)
+	if err == nil {
+		s.reloadCacheKeyLocked(agentType, sessionID)
+	}
 	return err
 }
 
 // SetSessionConfig persists non-nil session runtime configuration fields (permission_mode, model, effort, agent_mode).
 func (s *StateStore) SetSessionConfig(agentType, sessionID string, permMode, model, effort, agentMode *string) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -625,7 +833,11 @@ func (s *StateStore) SetSessionConfig(agentType, sessionID string, permMode, mod
 	); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.reloadCacheKeyLocked(agentType, sessionID)
+	return nil
 }
 
 // SetNativeTakeover records that (agentType, sessionID) was explicitly taken over by the native runtime
@@ -636,6 +848,8 @@ func (s *StateStore) SetNativeTakeover(agentType, sessionID, paneID string) erro
 	if paneID == "" {
 		paneID = "*"
 	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	_, err := s.db.Exec(
 		`INSERT INTO session_state (agent_type, session_id, last_origin, ever_remote, native_takeover_pane_id, updated_at)
 		 VALUES (?, ?, 'remote', 1, ?, ?)
@@ -646,6 +860,9 @@ func (s *StateStore) SetNativeTakeover(agentType, sessionID, paneID string) erro
 			updated_at = excluded.updated_at`,
 		agentType, sessionID, paneID, time.Now().Unix(),
 	)
+	if err == nil {
+		s.reloadCacheKeyLocked(agentType, sessionID)
+	}
 	return err
 }
 
@@ -665,6 +882,8 @@ func (s *StateStore) ResetCursorsAfterRewind(agentType, sessionID string, lastCo
 	} else {
 		lastContentSeq = 0
 	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	_, err := s.db.Exec(
 		`INSERT INTO session_state (agent_type, session_id, last_content_seq, last_content_hash, last_user_seq, last_read_seq, pending_rewind_before_seq, pending_rewind_prompt, updated_at)
 		 VALUES (?, ?, ?, ?, ?, ?, 0, '', ?)
@@ -678,6 +897,9 @@ func (s *StateStore) ResetCursorsAfterRewind(agentType, sessionID string, lastCo
 			updated_at = excluded.updated_at`,
 		agentType, sessionID, lastContentSeq, contentHash, lastUserSeq, lastContentSeq, time.Now().Unix(),
 	)
+	if err == nil {
+		s.reloadCacheKeyLocked(agentType, sessionID)
+	}
 	return err
 }
 
@@ -687,6 +909,8 @@ func (s *StateStore) SetPendingRewind(agentType, sessionID string, beforeSeq int
 		beforeSeq = 0
 		prompt = ""
 	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	_, err := s.db.Exec(
 		`INSERT INTO session_state (agent_type, session_id, pending_rewind_before_seq, pending_rewind_prompt, updated_at)
 		 VALUES (?, ?, ?, ?, ?)
@@ -696,11 +920,16 @@ func (s *StateStore) SetPendingRewind(agentType, sessionID string, beforeSeq int
 			updated_at = excluded.updated_at`,
 		agentType, sessionID, beforeSeq, prompt, time.Now().Unix(),
 	)
+	if err == nil {
+		s.reloadCacheKeyLocked(agentType, sessionID)
+	}
 	return err
 }
 
 // MarkSuperseded hides oldSessionID from ListSessions and records the replacement session ID.
 func (s *StateStore) MarkSuperseded(agentType, oldSessionID, newSessionID string) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	_, err := s.db.Exec(
 		`INSERT INTO session_state (agent_type, session_id, hidden, superseded_by, pending_rewind_before_seq, pending_rewind_prompt, pending_context_seed, updated_at)
 		 VALUES (?, ?, 1, ?, 0, '', 0, ?)
@@ -713,6 +942,9 @@ func (s *StateStore) MarkSuperseded(agentType, oldSessionID, newSessionID string
 			updated_at = excluded.updated_at`,
 		agentType, oldSessionID, strings.TrimSpace(newSessionID), time.Now().Unix(),
 	)
+	if err == nil {
+		s.reloadCacheKeyLocked(agentType, oldSessionID)
+	}
 	return err
 }
 
@@ -741,6 +973,8 @@ func (s *StateStore) SaveReboundSession(st SessionState) error {
 	if origin == "" {
 		origin = "remote"
 	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	_, err := s.db.Exec(
 		`INSERT INTO session_state (
 			agent_type, session_id, last_content_seq, last_content_hash, last_user_seq, last_read_seq,
@@ -780,15 +1014,23 @@ func (s *StateStore) SaveReboundSession(st SessionState) error {
 		hidden, st.SupersededBy, st.PendingRewindBeforeSeq, st.PendingRewindPrompt,
 		st.HistoryPrefixJSON, pendingSeed, st.SeededProjectPath, st.SeededTitle, st.DismissedErrorAt, st.ParserVersion, time.Now().Unix(),
 	)
+	if err == nil {
+		s.reloadCacheKeyLocked(st.AgentType, st.SessionID)
+	}
 	return err
 }
 
 // ClearPendingContextSeed clears pending_context_seed after the first prompt is dispatched on a mid-history ACP fork.
 func (s *StateStore) ClearPendingContextSeed(agentType, sessionID string) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	_, err := s.db.Exec(
 		`UPDATE session_state SET pending_context_seed = 0, updated_at = ? WHERE agent_type = ? AND session_id = ?`,
 		time.Now().Unix(), agentType, sessionID,
 	)
+	if err == nil {
+		s.reloadCacheKeyLocked(agentType, sessionID)
+	}
 	return err
 }
 
@@ -1143,6 +1385,11 @@ func (s *StateStore) DeleteSessionCheckpoints(agentType, sessionID string) ([]st
 
 // DeleteSessionState removes a session_state row (used to clean up an uncommitted replacement session on send failure).
 func (s *StateStore) DeleteSessionState(agentType, sessionID string) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	_, err := s.db.Exec(`DELETE FROM session_state WHERE agent_type = ? AND session_id = ?`, agentType, sessionID)
+	if err == nil {
+		s.deleteCache(agentType, sessionID)
+	}
 	return err
 }

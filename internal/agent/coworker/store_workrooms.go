@@ -121,21 +121,23 @@ func (s *Store) GetWorkroom(roomID string) (protocol.WorkroomSummary, error) {
 		        workspaces_json, max_autonomous_turns, soft_escalate_turns,
 		        autonomous_turns_since_owner, needs_owner_attention, auto_rotate_on_idle,
 		        completion_summary, feed_epoch_msg_id, feed_epoch_count,
+		        message_count, earlier_message_count, last_msg_id,
 		        created_at, updated_at, archived_at
 		 FROM workrooms WHERE id = ?`,
 		roomID,
 	)
-	summary, err := scanWorkroomSummary(row)
+	summary, lastMsgID, err := scanWorkroomSummaryWithMeta(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return protocol.WorkroomSummary{}, fmt.Errorf("%w: workroom %q", ErrNotFound, roomID)
 	}
 	if err != nil {
 		return protocol.WorkroomSummary{}, fmt.Errorf("get workroom: %w", err)
 	}
-	if err := s.hydrateWorkroomSummary(&summary); err != nil {
+	rooms := []protocol.WorkroomSummary{summary}
+	if err := s.hydrateWorkroomSummariesWithMaxID(rooms, []int64{lastMsgID}); err != nil {
 		return protocol.WorkroomSummary{}, err
 	}
-	return summary, nil
+	return rooms[0], nil
 }
 
 // GetWorkroomToken returns the local UDS authentication token for roomID.
@@ -195,6 +197,7 @@ func (s *Store) ListWorkrooms(statusFilter string, includeArchived bool) ([]prot
 		        workspaces_json, max_autonomous_turns, soft_escalate_turns,
 		        autonomous_turns_since_owner, needs_owner_attention, auto_rotate_on_idle,
 		        completion_summary, feed_epoch_msg_id, feed_epoch_count,
+		        message_count, earlier_message_count, last_msg_id,
 		        created_at, updated_at, archived_at
 		 FROM workrooms`
 	var args []any
@@ -218,22 +221,22 @@ func (s *Store) ListWorkrooms(statusFilter string, includeArchived bool) ([]prot
 	defer rows.Close()
 
 	rooms := make([]protocol.WorkroomSummary, 0)
+	maxMsgIDs := make([]int64, 0)
 	for rows.Next() {
-		rm, err := scanWorkroomSummary(rows)
+		rm, lastMsgID, err := scanWorkroomSummaryWithMeta(rows)
 		if err != nil {
 			return nil, 0, fmt.Errorf("scan workroom: %w", err)
 		}
 		rooms = append(rooms, rm)
+		maxMsgIDs = append(maxMsgIDs, lastMsgID)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, 0, fmt.Errorf("iterate workrooms: %w", err)
 	}
 	rows.Close()
 
-	for i := range rooms {
-		if err := s.hydrateWorkroomSummary(&rooms[i]); err != nil {
-			return nil, 0, err
-		}
+	if err := s.hydrateWorkroomSummariesWithMaxID(rooms, maxMsgIDs); err != nil {
+		return nil, 0, err
 	}
 	return rooms, needsBossCount, nil
 }
@@ -459,9 +462,15 @@ func (s *Store) AdvanceFeedEpoch(roomID, note string, now int64) (int64, error) 
 
 	if _, err := tx.Exec(
 		`UPDATE workrooms
-		 SET feed_epoch_msg_id = ?, feed_epoch_count = feed_epoch_count + 1, updated_at = ?
+		 SET feed_epoch_msg_id = ?,
+		     feed_epoch_count = feed_epoch_count + 1,
+		     earlier_message_count = (
+		         SELECT COUNT(*) FROM workroom_messages
+		         WHERE room_id = ? AND id < ? AND kind != ?
+		     ),
+		     updated_at = ?
 		 WHERE id = ?`,
-		markerID, now, roomID,
+		markerID, roomID, markerID, MessageKindContextRefresh, now, roomID,
 	); err != nil {
 		return 0, fmt.Errorf("advance workroom feed epoch: %w", err)
 	}
@@ -474,62 +483,268 @@ func (s *Store) AdvanceFeedEpoch(roomID, note string, now int64) (int64, error) 
 
 // --- Workroom Hydration & Unread Count Helpers ---
 
-func (s *Store) hydrateWorkroomSummary(summary *protocol.WorkroomSummary) error {
-	var (
-		msgCount     int
-		earlierCount int
-	)
-	if err := s.db.QueryRow(
-		`SELECT COUNT(*),
-		        COALESCE(SUM(CASE WHEN ? > 0 AND id < ? AND kind != ? THEN 1 ELSE 0 END), 0)
-		 FROM workroom_messages
-		 WHERE room_id = ?`,
-		summary.FeedEpochMsgID, summary.FeedEpochMsgID, MessageKindContextRefresh, summary.ID,
-	).Scan(&msgCount, &earlierCount); err != nil {
-		return fmt.Errorf("count workroom messages: %w", err)
-	}
-	summary.MessageCount = msgCount
-	summary.EarlierMessageCount = earlierCount
+const hydrateBatchSize = 200
 
-	rows, err := s.db.Query(
+// hydrateWorkroomSummariesWithMaxID batch-hydrates members, session histories,
+// active ContextHealth telemetry, and unread counts across all rooms in O(1) queries
+// per batch (message_count, earlier_message_count, and last_msg_id are already loaded
+// directly from the trigger-maintained workrooms columns without scanning workroom_messages).
+func (s *Store) hydrateWorkroomSummariesWithMaxID(rooms []protocol.WorkroomSummary, maxMsgIDs []int64) error {
+	if len(rooms) == 0 {
+		return nil
+	}
+	th := s.getContextHealthThresholds()
+	for start := 0; start < len(rooms); start += hydrateBatchSize {
+		end := start + hydrateBatchSize
+		if end > len(rooms) {
+			end = len(rooms)
+		}
+		if err := s.hydrateWorkroomBatch(rooms[start:end], maxMsgIDs[start:end], th); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) hydrateWorkroomBatch(rooms []protocol.WorkroomSummary, maxMsgIDByRoom []int64, th ContextHealthThresholds) error {
+	n := len(rooms)
+	if n == 0 {
+		return nil
+	}
+	idxByID := make(map[string]int, n)
+	placeholders := make([]string, n)
+	idArgs := make([]any, n)
+	for i := range rooms {
+		idxByID[rooms[i].ID] = i
+		placeholders[i] = "?"
+		idArgs[i] = rooms[i].ID
+		rooms[i].Members = make([]protocol.WorkroomMember, 0)
+	}
+	inClause := strings.Join(placeholders, ",")
+
+	// 1. Batch all members for these rooms in exact (joined_at ASC, coworker_id ASC) order.
+	type memRef struct {
+		roomIdx int
+		memIdx  int
+	}
+	memIndex := make(map[memberKey]memRef, n*4)
+	memRows, err := s.db.Query(
 		`SELECT room_id, coworker_id, scope_root, display_name, title, avatar, color,
 		        workspace_access_json, session_agent_type, session_id, status,
 		        last_error, consecutive_failures, last_read_msg_id, pending_refresh_summary,
 		        joined_at, last_active_at
 		 FROM workroom_members
-		 WHERE room_id = ?
-		 ORDER BY joined_at ASC, coworker_id ASC`,
-		summary.ID,
+		 WHERE room_id IN (`+inClause+`)
+		 ORDER BY room_id ASC, joined_at ASC, coworker_id ASC`,
+		idArgs...,
 	)
 	if err != nil {
-		return fmt.Errorf("list workroom members: %w", err)
+		return fmt.Errorf("batch list workroom members: %w", err)
 	}
-	defer rows.Close()
-
-	members := make([]protocol.WorkroomMember, 0)
-	for rows.Next() {
-		m, err := scanWorkroomMember(rows)
-		if err != nil {
-			return fmt.Errorf("scan workroom member: %w", err)
+	for memRows.Next() {
+		m, scanErr := scanWorkroomMember(memRows)
+		if scanErr != nil {
+			_ = memRows.Close()
+			return fmt.Errorf("scan workroom member: %w", scanErr)
 		}
-		members = append(members, m)
+		rIdx, ok := idxByID[m.RoomID]
+		if !ok {
+			continue
+		}
+		m.Sessions = make([]protocol.WorkroomMemberSession, 0)
+		mIdx := len(rooms[rIdx].Members)
+		rooms[rIdx].Members = append(rooms[rIdx].Members, m)
+		memIndex[memberKey{roomID: m.RoomID, coworkerID: m.CoworkerID}] = memRef{roomIdx: rIdx, memIdx: mIdx}
 	}
-	if err := rows.Err(); err != nil {
+	if err := memRows.Close(); err != nil {
+		return err
+	}
+	if err := memRows.Err(); err != nil {
 		return fmt.Errorf("iterate workroom members: %w", err)
 	}
-	rows.Close()
 
-	for i := range members {
-		sessions, err := s.ListMemberSessions(summary.ID, members[i].CoworkerID)
-		if err != nil {
-			return err
-		}
-		members[i].Sessions = sessions
-		s.populateMemberContextHealth(&members[i])
+	// 3. Batch all member sessions AND active session ContextHealth telemetry in ONE query.
+	// Rows are ordered by started_at ASC, rowid ASC (matching ListMemberSessions), so the
+	// last open (ended_at == 0) row matching member.SessionID equals ORDER BY started_at DESC, rowid DESC LIMIT 1.
+	activeTel := make(map[memberKey]MemberSessionTelemetry, len(memIndex))
+	sessRows, err := s.db.Query(
+		`SELECT id, room_id, coworker_id, session_agent_type, session_id, handoff_summary, started_at, ended_at,
+		        turn_count, prompt_bytes, assistant_bytes, compaction_count,
+		        last_input_tokens, context_window_tokens, last_compacted_at, heavy_reminded_at
+		 FROM workroom_member_sessions
+		 WHERE room_id IN (`+inClause+`)
+		 ORDER BY room_id ASC, coworker_id ASC, started_at ASC, rowid ASC`,
+		idArgs...,
+	)
+	if err != nil {
+		return fmt.Errorf("batch list member sessions: %w", err)
 	}
-	summary.Members = members
-	s.populateMemberUnreadCounts(summary)
+	for sessRows.Next() {
+		var (
+			roomID     string
+			coworkerID string
+			sess       protocol.WorkroomMemberSession
+			tel        MemberSessionTelemetry
+		)
+		if scanErr := sessRows.Scan(
+			&sess.ID, &roomID, &coworkerID, &sess.SessionAgentType, &sess.SessionID,
+			&sess.HandoffSummary, &sess.StartedAt, &sess.EndedAt,
+			&tel.TurnCount, &tel.PromptBytes, &tel.AssistantBytes, &tel.CompactionCount,
+			&tel.LastInputTokens, &tel.ContextWindowTokens, &tel.LastCompactedAt, &tel.HeavyRemindedAt,
+		); scanErr != nil {
+			_ = sessRows.Close()
+			return fmt.Errorf("scan member session: %w", scanErr)
+		}
+		mk := memberKey{roomID: roomID, coworkerID: coworkerID}
+		ref, ok := memIndex[mk]
+		if !ok {
+			continue
+		}
+		member := &rooms[ref.roomIdx].Members[ref.memIdx]
+		member.Sessions = append(member.Sessions, sess)
+		if sess.EndedAt == 0 && member.SessionID != "" && sess.SessionID == member.SessionID {
+			tel.SessionID = sess.SessionID
+			activeTel[mk] = tel
+		}
+	}
+	if err := sessRows.Close(); err != nil {
+		return err
+	}
+	if err := sessRows.Err(); err != nil {
+		return fmt.Errorf("iterate member sessions: %w", err)
+	}
+	for mk, tel := range activeTel {
+		ref := memIndex[mk]
+		rooms[ref.roomIdx].Members[ref.memIdx].ContextHealth = ComputeContextHealth(tel, th)
+	}
+
+	// 4. Populate member unread counts ONLY for rooms with messages newer than min(last_read_msg_id),
+	// using zero-allocation recipient array parsing (eliminating per-row json.Unmarshal).
+	var recipsBuf []string
+	for i := range rooms {
+		rm := &rooms[i]
+		if len(rm.Members) == 0 || rm.MessageCount == 0 {
+			continue
+		}
+		minRead := rm.Members[0].LastReadMsgID
+		for _, m := range rm.Members[1:] {
+			if m.LastReadMsgID < minRead {
+				minRead = m.LastReadMsgID
+			}
+		}
+		if minRead >= maxMsgIDByRoom[i] {
+			continue
+		}
+		recipsBuf = s.populateMemberUnreadCountsFast(rm, minRead, recipsBuf)
+	}
 	return nil
+}
+
+// parseJSONStringArrayInto parses a JSON string array (e.g. `["@all"]`, `["dev","qa"]`)
+// into dst[:0] without per-row heap allocations for plain strings, falling back to
+// encoding/json only when escape sequences or unusual syntax are present.
+func parseJSONStringArrayInto(raw []byte, dst []string) []string {
+	dst = dst[:0]
+	s := trimSpaceBytes(raw)
+	if len(s) < 2 || s[0] != '[' || s[len(s)-1] != ']' {
+		return dst
+	}
+	inner := trimSpaceBytes(s[1 : len(s)-1])
+	if len(inner) == 0 {
+		return dst
+	}
+	for _, b := range inner {
+		if b == '\\' {
+			if err := json.Unmarshal(s, &dst); err != nil {
+				dst = dst[:0]
+			}
+			return dst
+		}
+	}
+	i := 0
+	for i < len(inner) {
+		for i < len(inner) && (inner[i] == ' ' || inner[i] == '\t' || inner[i] == '\n' || inner[i] == '\r' || inner[i] == ',') {
+			i++
+		}
+		if i >= len(inner) {
+			break
+		}
+		if inner[i] != '"' {
+			dst = dst[:0]
+			if err := json.Unmarshal(s, &dst); err != nil {
+				dst = dst[:0]
+			}
+			return dst
+		}
+		i++
+		start := i
+		for i < len(inner) && inner[i] != '"' {
+			i++
+		}
+		if i >= len(inner) {
+			dst = dst[:0]
+			if err := json.Unmarshal(s, &dst); err != nil {
+				dst = dst[:0]
+			}
+			return dst
+		}
+		dst = append(dst, string(inner[start:i]))
+		i++
+	}
+	return dst
+}
+
+func trimSpaceBytes(b []byte) []byte {
+	start := 0
+	for start < len(b) && (b[start] == ' ' || b[start] == '\t' || b[start] == '\n' || b[start] == '\r') {
+		start++
+	}
+	end := len(b)
+	for end > start && (b[end-1] == ' ' || b[end-1] == '\t' || b[end-1] == '\n' || b[end-1] == '\r') {
+		end--
+	}
+	return b[start:end]
+}
+
+// recipientsBytesMatchCoworker evaluates isMessageAddressedTo directly on raw SQLite
+// byte slices with zero heap allocations for plain JSON recipient arrays.
+func recipientsBytesMatchCoworker(leadCoworkerID, coworkerID string, senderType, senderID, recipsJSON, kind []byte, recipsBuf []string) (bool, []string) {
+	if string(kind) == MessageKindContextRefresh {
+		return false, recipsBuf
+	}
+	if string(senderType) == SenderTypeCoworker && string(senderID) == coworkerID {
+		return false, recipsBuf
+	}
+	// Fast empty-array check (`[]` or empty).
+	trimmed := trimSpaceBytes(recipsJSON)
+	if len(trimmed) == 0 || (len(trimmed) == 2 && trimmed[0] == '[' && trimmed[1] == ']') {
+		if string(senderType) == SenderTypeOwner {
+			if leadCoworkerID != "" {
+				return coworkerID == leadCoworkerID, recipsBuf
+			}
+			return true, recipsBuf
+		}
+		return false, recipsBuf
+	}
+	recipsBuf = parseJSONStringArrayInto(trimmed, recipsBuf)
+	if len(recipsBuf) == 0 {
+		if string(senderType) == SenderTypeOwner {
+			if leadCoworkerID != "" {
+				return coworkerID == leadCoworkerID, recipsBuf
+			}
+			return true, recipsBuf
+		}
+		return false, recipsBuf
+	}
+	for _, r := range recipsBuf {
+		if r == "@all" || r == "all" {
+			return true, recipsBuf
+		}
+		if strings.TrimPrefix(r, "@") == coworkerID {
+			return true, recipsBuf
+		}
+	}
+	return false, recipsBuf
 }
 
 // CountUnreadForMember returns the count of unread messages addressed to coworkerID
@@ -546,24 +761,16 @@ func (s *Store) CountUnreadForMember(roomID, leadCoworkerID, coworkerID string, 
 		return 0
 	}
 	defer rows.Close()
-	roomStub := protocol.WorkroomSummary{ID: roomID, LeadCoworkerID: leadCoworkerID}
 	count := 0
+	recipsBuf := make([]string, 0, 8)
 	for rows.Next() {
-		var senderType, senderID, recipsJSON, kind string
+		var senderType, senderID, recipsJSON, kind sql.RawBytes
 		if err := rows.Scan(&senderType, &senderID, &recipsJSON, &kind); err != nil {
 			continue
 		}
-		var recips []string
-		if recipsJSON != "" {
-			_ = json.Unmarshal([]byte(recipsJSON), &recips)
-		}
-		msg := protocol.WorkroomMessage{
-			SenderType: senderType,
-			SenderID:   senderID,
-			Recipients: recips,
-			Kind:       kind,
-		}
-		if isMessageAddressedTo(roomStub, msg, coworkerID) {
+		var matched bool
+		matched, recipsBuf = recipientsBytesMatchCoworker(leadCoworkerID, coworkerID, senderType, senderID, recipsJSON, kind, recipsBuf)
+		if matched {
 			count++
 		}
 	}
@@ -580,6 +787,10 @@ func (s *Store) populateMemberUnreadCounts(summary *protocol.WorkroomSummary) {
 			minRead = m.LastReadMsgID
 		}
 	}
+	_ = s.populateMemberUnreadCountsFast(summary, minRead, nil)
+}
+
+func (s *Store) populateMemberUnreadCountsFast(summary *protocol.WorkroomSummary, minRead int64, recipsBuf []string) []string {
 	rows, err := s.db.Query(
 		`SELECT id, sender_type, sender_id, recipients_json, kind
 		 FROM workroom_messages
@@ -588,66 +799,101 @@ func (s *Store) populateMemberUnreadCounts(summary *protocol.WorkroomSummary) {
 		summary.ID, minRead,
 	)
 	if err != nil {
-		return
+		return recipsBuf
 	}
 	defer rows.Close()
 
+	leadID := summary.LeadCoworkerID
 	for rows.Next() {
 		var (
 			id         int64
-			senderType string
-			senderID   string
-			recipsJSON string
-			kind       string
+			senderType sql.RawBytes
+			senderID   sql.RawBytes
+			recipsJSON sql.RawBytes
+			kind       sql.RawBytes
 		)
 		if err := rows.Scan(&id, &senderType, &senderID, &recipsJSON, &kind); err != nil {
 			continue
 		}
-		var recips []string
-		if recipsJSON != "" {
-			_ = json.Unmarshal([]byte(recipsJSON), &recips)
+		if string(kind) == MessageKindContextRefresh {
+			continue
 		}
-		msg := protocol.WorkroomMessage{
-			ID:         id,
-			SenderType: senderType,
-			SenderID:   senderID,
-			Recipients: recips,
-			Kind:       kind,
+		trimmed := trimSpaceBytes(recipsJSON)
+		isEmptyRecips := len(trimmed) == 0 || (len(trimmed) == 2 && trimmed[0] == '[' && trimmed[1] == ']')
+		var isBroadcastAll bool
+		if !isEmptyRecips {
+			recipsBuf = parseJSONStringArrayInto(trimmed, recipsBuf)
+			if len(recipsBuf) == 0 {
+				isEmptyRecips = true
+			} else {
+				for _, r := range recipsBuf {
+					if r == "@all" || r == "all" {
+						isBroadcastAll = true
+						break
+					}
+				}
+			}
 		}
+		isCoworkerSender := string(senderType) == SenderTypeCoworker
+		isOwnerSender := string(senderType) == SenderTypeOwner
+
 		for i := range summary.Members {
-			if id > summary.Members[i].LastReadMsgID && isMessageAddressedTo(*summary, msg, summary.Members[i].CoworkerID) {
+			if id <= summary.Members[i].LastReadMsgID {
+				continue
+			}
+			cid := summary.Members[i].CoworkerID
+			if isCoworkerSender && string(senderID) == cid {
+				continue
+			}
+			if isEmptyRecips {
+				if isOwnerSender && (leadID == "" || cid == leadID) {
+					summary.Members[i].UnreadCount++
+				}
+				continue
+			}
+			if isBroadcastAll {
 				summary.Members[i].UnreadCount++
+				continue
+			}
+			for _, r := range recipsBuf {
+				if strings.TrimPrefix(r, "@") == cid {
+					summary.Members[i].UnreadCount++
+					break
+				}
 			}
 		}
 	}
+	return recipsBuf
 }
 
-func scanWorkroomSummary(sc rowScanner) (protocol.WorkroomSummary, error) {
+func scanWorkroomSummaryWithMeta(sc rowScanner) (protocol.WorkroomSummary, int64, error) {
 	var (
 		w          protocol.WorkroomSummary
 		wsJSON     string
 		needsOwner int
 		autoRotate int
+		lastMsgID  int64
 	)
 	if err := sc.Scan(
 		&w.ID, &w.Title, &w.Goal, &w.Status, &w.PauseReason, &w.LeadCoworkerID,
 		&wsJSON, &w.MaxAutonomousTurns, &w.SoftEscalateTurns,
 		&w.AutonomousTurnsSinceOwner, &needsOwner, &autoRotate,
 		&w.CompletionSummary, &w.FeedEpochMsgID, &w.FeedEpochCount,
+		&w.MessageCount, &w.EarlierMessageCount, &lastMsgID,
 		&w.CreatedAt, &w.UpdatedAt, &w.ArchivedAt,
 	); err != nil {
-		return protocol.WorkroomSummary{}, err
+		return protocol.WorkroomSummary{}, 0, err
 	}
 	w.NeedsOwnerAttention = needsOwner != 0
 	w.AutoRotateOnIdle = autoRotate != 0
-	if wsJSON != "" {
+	if wsJSON != "" && wsJSON != "[]" {
 		if err := json.Unmarshal([]byte(wsJSON), &w.Workspaces); err != nil {
-			return protocol.WorkroomSummary{}, fmt.Errorf("unmarshal workspaces_json: %w", err)
+			return protocol.WorkroomSummary{}, 0, fmt.Errorf("unmarshal workspaces_json: %w", err)
 		}
 	}
 	if w.Workspaces == nil {
 		w.Workspaces = []protocol.WorkroomWorkspaceMount{}
 	}
 	w.Members = []protocol.WorkroomMember{}
-	return w, nil
+	return w, lastMsgID, nil
 }
