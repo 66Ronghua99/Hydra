@@ -80,6 +80,51 @@ export function computeMemberUnreadCount(
   return Math.max(member.unread_count ?? 0, fromMessages);
 }
 
+/**
+ * Single-pass O(N) precomputation of unread message counts across all workroom
+ * members (walks backward from newest message and stops early once `msg.id <= minLastReadId`).
+ */
+export function computeWorkroomUnreadCountsByMember(
+  room: WorkroomSummary,
+  messages?: ReadonlyArray<WorkroomMessage>
+): Map<string, number> {
+  const counts = new Map<string, number>();
+  if (room.members.length === 0) return counts;
+
+  let minLastReadId = Number.POSITIVE_INFINITY;
+  const lastReadById = new Map<string, number>();
+  for (const m of room.members) {
+    counts.set(m.coworker_id, 0);
+    lastReadById.set(m.coworker_id, m.last_read_msg_id);
+    if (m.last_read_msg_id < minLastReadId) {
+      minLastReadId = m.last_read_msg_id;
+    }
+  }
+
+  if (messages && messages.length > 0) {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const msg = messages[i]!;
+      if (msg.id <= minLastReadId) break;
+      const targets = getAddressedMembersForMessage(msg, room);
+      for (const target of targets) {
+        const lastRead = lastReadById.get(target.coworker_id) ?? 0;
+        if (msg.id > lastRead) {
+          counts.set(target.coworker_id, (counts.get(target.coworker_id) ?? 0) + 1);
+        }
+      }
+    }
+  }
+
+  for (const m of room.members) {
+    const computed = counts.get(m.coworker_id) ?? 0;
+    const serverUnread = m.unread_count ?? 0;
+    if (serverUnread > computed) {
+      counts.set(m.coworker_id, serverUnread);
+    }
+  }
+  return counts;
+}
+
 export interface WorkroomRightRailProps {
   client: HydraClient;
   vault: VaultKeyManager;
@@ -96,7 +141,7 @@ export interface WorkroomRightRailProps {
   onRequestUnlock: () => void;
 }
 
-export function WorkroomRightRail({
+function WorkroomRightRailInner({
   client,
   vault,
   machineId,
@@ -127,6 +172,11 @@ export function WorkroomRightRail({
   const invitable = useMemo(
     () => getInvitableCoworkers(availableCoworkers, workroom.members),
     [availableCoworkers, workroom.members]
+  );
+
+  const unreadCountsByMember = useMemo(
+    () => computeWorkroomUnreadCountsByMember(workroom, messages),
+    [workroom, messages]
   );
 
   const isArchived = workroom.status === "archived";
@@ -323,7 +373,8 @@ export function WorkroomRightRail({
             const token = getCoworkerColorToken(member.color, member.coworker_id);
             const isActiveRun =
               member.status === "running" || member.status === "waiting_input";
-            const unreadCount = computeMemberUnreadCount(workroom, member, messages);
+            const unreadCount =
+              unreadCountsByMember.get(member.coworker_id) ?? member.unread_count ?? 0;
             const memberStatusLabel = formatWorkroomMemberStatus(member.status, locale);
 
             return (
@@ -771,3 +822,5 @@ export function WorkroomRightRail({
     </aside>
   );
 }
+
+export const WorkroomRightRail = React.memo(WorkroomRightRailInner);

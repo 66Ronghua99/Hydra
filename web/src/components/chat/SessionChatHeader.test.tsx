@@ -71,7 +71,11 @@ function depsChanged(prev: unknown[] | undefined, next: unknown[] | undefined): 
 function renderWithHooks(props: SessionChatHeaderProps): React.ReactElement {
   hookHarness.cursor = 0;
   hookHarness.effects = [];
-  const tree = SessionChatHeader(props) as React.ReactElement;
+  const fn =
+    typeof SessionChatHeader === "function"
+      ? SessionChatHeader
+      : (SessionChatHeader as unknown as { type: (p: SessionChatHeaderProps) => React.ReactNode }).type;
+  const tree = fn(props) as React.ReactElement;
   hookHarness.effects.forEach((eff, idx) => {
     if (depsChanged(hookHarness.prevDeps[idx], eff.deps)) {
       hookHarness.cleanups[idx]?.();

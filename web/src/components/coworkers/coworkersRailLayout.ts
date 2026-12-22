@@ -40,16 +40,29 @@ export interface CoworkersRailLayout {
  *
  * Yielding in medium/narrow never mutates persisted desktop preferences.
  */
-export function resolveCoworkersRailLayout(
-  containerWidth: number | null,
-  prefs: CoworkersRailPrefs = DEFAULT_COWORKERS_RAIL_PREFS
-): CoworkersRailLayout {
+export function resolveCoworkersContainerTier(
+  containerWidth: number | null
+): CoworkersContainerTier {
   if (
     containerWidth === null ||
     !Number.isFinite(containerWidth) ||
     containerWidth <= 0 ||
     containerWidth >= COWORKERS_WIDE_MIN_WIDTH
   ) {
+    return "wide";
+  }
+  if (containerWidth >= COWORKERS_MEDIUM_MIN_WIDTH) {
+    return "medium";
+  }
+  return "narrow";
+}
+
+export function resolveCoworkersRailLayout(
+  containerWidth: number | null,
+  prefs: CoworkersRailPrefs = DEFAULT_COWORKERS_RAIL_PREFS
+): CoworkersRailLayout {
+  const tier = resolveCoworkersContainerTier(containerWidth);
+  if (tier === "wide") {
     return {
       tier: "wide",
       leftRailMode: prefs.leftCollapsed ? "collapsed" : "expanded",
@@ -61,7 +74,7 @@ export function resolveCoworkersRailLayout(
     };
   }
 
-  if (containerWidth >= COWORKERS_MEDIUM_MIN_WIDTH) {
+  if (tier === "medium") {
     return {
       tier: "medium",
       leftRailMode: "collapsed",

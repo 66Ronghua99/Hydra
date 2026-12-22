@@ -43,6 +43,7 @@ import {
   copyPortableBundleToClipboard,
   downloadPortableBundleFile,
 } from "./coworkerTransfer.js";
+import { useTabVisibility } from "../../workbench/tabVisibilityContext.js";
 import {
   reconcileEffortOnModelChange,
   resolveInitialRuntimeFromCatalog,
@@ -226,8 +227,16 @@ export function CoworkerProfileDrawer({
     }
   }, [reloadTrigger]);
 
+  const isTabVisible = useTabVisibility();
+
   useEffect(() => {
-    if (!transferMenuOpen || typeof document === "undefined") return;
+    if (!isTabVisible) {
+      setTransferMenuOpen(false);
+    }
+  }, [isTabVisible]);
+
+  useEffect(() => {
+    if (!transferMenuOpen || !isTabVisible || typeof document === "undefined") return;
     const onDocDown = (e: MouseEvent) => {
       if (
         transferMenuRef.current &&
@@ -245,7 +254,7 @@ export function CoworkerProfileDrawer({
       document.removeEventListener("mousedown", onDocDown);
       document.removeEventListener("keydown", onKey);
     };
-  }, [transferMenuOpen]);
+  }, [transferMenuOpen, isTabVisible]);
 
   const coworkerRef = useRef(coworker);
   coworkerRef.current = coworker;

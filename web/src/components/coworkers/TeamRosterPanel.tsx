@@ -38,6 +38,7 @@ import {
 } from "./coworkerUtils.js";
 import { dedupeCoworkersForExport } from "./coworkerTransfer.js";
 import { useTranslation } from "../../i18n/index.js";
+import { useTabVisibility } from "../../workbench/tabVisibilityContext.js";
 
 export type RosterScopeFilter = "all" | "global" | "repo";
 
@@ -124,9 +125,16 @@ export function TeamRosterPanel({
   const [exportNotice, setExportNotice] = useState("");
   const [exportError, setExportError] = useState("");
   const pushMenuRef = useRef<HTMLDivElement | null>(null);
+  const isTabVisible = useTabVisibility();
 
   useEffect(() => {
-    if (!pushMenuOpen || typeof document === "undefined") return;
+    if (!isTabVisible) {
+      setPushMenuOpen(false);
+    }
+  }, [isTabVisible]);
+
+  useEffect(() => {
+    if (!pushMenuOpen || !isTabVisible || typeof document === "undefined") return;
     const onDocDown = (e: MouseEvent) => {
       if (pushMenuRef.current && !pushMenuRef.current.contains(e.target as Node)) {
         setPushMenuOpen(false);
@@ -141,7 +149,7 @@ export function TeamRosterPanel({
       document.removeEventListener("mousedown", onDocDown);
       document.removeEventListener("keydown", onKey);
     };
-  }, [pushMenuOpen]);
+  }, [pushMenuOpen, isTabVisible]);
 
   const untrustedCount = useMemo(
     () => coworkers.filter((c) => c.trust_status !== "trusted").length,

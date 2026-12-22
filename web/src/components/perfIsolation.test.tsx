@@ -1,0 +1,716 @@
+import React from "react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type {
+  ContentMessage,
+  HydraClient,
+  MachineInfo,
+  VaultKeyManager,
+  WorkroomMember,
+  WorkroomMessage,
+  WorkroomSummary,
+} from "@hydra/protocol";
+import { DesktopSidebar } from "./DesktopSidebar.js";
+import { MarkdownContent } from "./MarkdownContent.js";
+import { MathExpression } from "./MathExpression.js";
+import { MermaidBlock } from "./MermaidBlock.js";
+import { RightFileTreeSidebar } from "./RightFileTreeSidebar.js";
+import { TurnJumpRail } from "./TurnJumpRail.js";
+import { WorkbenchPaneTabBar } from "./WorkbenchPaneTabBar.js";
+import { WorkbenchTabContent } from "./WorkbenchTabContent.js";
+import { SessionChatHeader } from "./chat/SessionChatHeader.js";
+import { LiveStreamTail, SessionMessageList } from "./chat/SessionMessageList.js";
+import { useSessionScrollNavigation } from "./chat/useSessionScrollNavigation.js";
+import { RoomFeedBanners } from "./coworkers/RoomFeedBanners.js";
+import { RoomFeedMessageCard } from "./coworkers/RoomFeedMessageCard.js";
+import { RoomFeedPanel } from "./coworkers/RoomFeedPanel.js";
+import { useRoomFeedScrollNavigation } from "./coworkers/useRoomFeedScrollNavigation.js";
+import {
+  WorkroomRightRail,
+  computeMemberUnreadCount,
+  computeWorkroomUnreadCountsByMember,
+} from "./coworkers/WorkroomRightRail.js";
+import { appendUniqueWorkroomMessage } from "./coworkers/coworkersState.js";
+import { mergeWorkroomMessages } from "../hooks/useCoworkersData.js";
+import { CoworkersView } from "../views/CoworkersView.js";
+import { SessionChatView } from "../views/SessionChatView.js";
+import { TabVisibilityContext } from "../workbench/tabVisibilityContext.js";
+import {
+  MAX_KEEP_ALIVE_TABS_PER_PANE,
+  isKeepAliveEligibleTab,
+  reconcileKeepAliveTabIds,
+} from "../workbench/workbenchState.js";
+
+const hookHarness = vi.hoisted(() => ({
+  slots: [] as unknown[],
+  cursor: 0,
+  effects: [] as Array<{ deps: unknown[] | undefined; fn: () => void | (() => void) }>,
+  prevDeps: [] as Array<unknown[] | undefined>,
+  cleanups: [] as Array<(() => void) | undefined>,
+  tabVisible: true,
+}));
+
+vi.mock("react", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("react")>();
+  const useState = ((init: unknown) => {
+    const idx = hookHarness.cursor++;
+    if (idx >= hookHarness.slots.length) {
+      hookHarness.slots.push(typeof init === "function" ? (init as () => unknown)() : init);
+    }
+    const setState = (next: unknown) => {
+      hookHarness.slots[idx] =
+        typeof next === "function"
+          ? (next as (prev: unknown) => unknown)(hookHarness.slots[idx])
+          : next;
+    };
+    return [hookHarness.slots[idx], setState];
+  }) as unknown as typeof actual.useState;
+  const useRef = ((init: unknown) => {
+    const idx = hookHarness.cursor++;
+    if (idx >= hookHarness.slots.length) {
+      hookHarness.slots.push({ current: init });
+    }
+    return hookHarness.slots[idx];
+  }) as unknown as typeof actual.useRef;
+  const useMemo = ((fn: () => unknown, deps?: unknown[]) => {
+    const idx = hookHarness.cursor++;
+    const prev = hookHarness.slots[idx] as { val: unknown; deps?: unknown[] } | undefined;
+    if (!prev || depsChanged(prev.deps, deps)) {
+      hookHarness.slots[idx] = { val: fn(), deps };
+    }
+    return (hookHarness.slots[idx] as { val: unknown }).val;
+  }) as unknown as typeof actual.useMemo;
+  const useCallback = ((fn: unknown, deps?: unknown[]) => {
+    const idx = hookHarness.cursor++;
+    const prev = hookHarness.slots[idx] as { fn: unknown; deps?: unknown[] } | undefined;
+    if (!prev || depsChanged(prev.deps, deps)) {
+      hookHarness.slots[idx] = { fn, deps };
+    }
+    return (hookHarness.slots[idx] as { fn: unknown }).fn;
+  }) as unknown as typeof actual.useCallback;
+  const useEffect = ((fn: () => void | (() => void), deps?: unknown[]) => {
+    hookHarness.effects.push({ deps, fn });
+  }) as unknown as typeof actual.useEffect;
+  const useContext = ((ctx: unknown) => {
+    if (ctx === TabVisibilityContext) {
+      return hookHarness.tabVisible;
+    }
+    return (ctx as { _currentValue?: unknown })?._currentValue;
+  }) as unknown as typeof actual.useContext;
+  return {
+    ...actual,
+    default: {
+      ...actual,
+      useState,
+      useRef,
+      useMemo,
+      useCallback,
+      useEffect,
+      useLayoutEffect: useEffect,
+      useContext,
+    },
+    useState,
+    useRef,
+    useMemo,
+    useCallback,
+    useEffect,
+    useLayoutEffect: useEffect,
+    useContext,
+  };
+});
+
+function depsChanged(prev: unknown[] | undefined, next: unknown[] | undefined): boolean {
+  if (!prev || !next || prev.length !== next.length) return true;
+  return next.some((v, i) => !Object.is(v, prev[i]));
+}
+
+function renderHarness<T>(fn: () => T): T {
+  hookHarness.cursor = 0;
+  hookHarness.effects = [];
+  const res = fn();
+  hookHarness.effects.forEach((eff, idx) => {
+    if (depsChanged(hookHarness.prevDeps[idx], eff.deps)) {
+      hookHarness.cleanups[idx]?.();
+      const cleanup = eff.fn();
+      hookHarness.cleanups[idx] = typeof cleanup === "function" ? cleanup : undefined;
+      hookHarness.prevDeps[idx] = eff.deps;
+    }
+  });
+  return res;
+}
+
+function resetHarness() {
+  for (const cleanup of hookHarness.cleanups) {
+    cleanup?.();
+  }
+  hookHarness.slots = [];
+  hookHarness.cursor = 0;
+  hookHarness.effects = [];
+  hookHarness.prevDeps = [];
+  hookHarness.cleanups = [];
+  hookHarness.tabVisible = true;
+}
+
+function findElements(
+  node: React.ReactNode,
+  pred: (el: React.ReactElement<Record<string, unknown>>) => boolean
+): Array<React.ReactElement<Record<string, unknown>>> {
+  const out: Array<React.ReactElement<Record<string, unknown>>> = [];
+  const walk = (n: React.ReactNode) => {
+    if (Array.isArray(n)) {
+      n.forEach(walk);
+      return;
+    }
+    if (!React.isValidElement(n)) return;
+    const el = n as React.ReactElement<Record<string, unknown>>;
+    if (pred(el)) out.push(el);
+    walk(el.props.children as React.ReactNode);
+  };
+  walk(node);
+  return out;
+}
+
+afterEach(() => {
+  resetHarness();
+  vi.unstubAllGlobals();
+});
+
+const REACT_MEMO_SYMBOL = Symbol.for("react.memo");
+
+function isMemoComponent(comp: unknown): boolean {
+  return (
+    typeof comp === "object" &&
+    comp !== null &&
+    (comp as { $$typeof?: symbol }).$$typeof === REACT_MEMO_SYMBOL
+  );
+}
+
+function makeWorkroomMessage(id: number, over: Partial<WorkroomMessage> = {}): WorkroomMessage {
+  return {
+    id,
+    room_id: "rm-1",
+    sender_type: "coworker",
+    sender_id: "swarm",
+    recipients: ["zerg"],
+    kind: "message",
+    body_md: `Message #${id}`,
+    created_at: 1_700_000_000 + id,
+    ...over,
+  };
+}
+
+function makeMember(coworkerId: string, lastReadMsgId: number): WorkroomMember {
+  return {
+    room_id: "rm-1",
+    coworker_id: coworkerId,
+    display_name: coworkerId,
+    scope_root: "/workspace/proj",
+    status: "idle",
+    consecutive_failures: 0,
+    last_read_msg_id: lastReadMsgId,
+    joined_at: 1_700_000_000,
+    last_active_at: 1_700_000_000,
+  };
+}
+
+function makeRoom(members: WorkroomMember[]): WorkroomSummary {
+  return {
+    id: "rm-1",
+    title: "Perf Room",
+    status: "active",
+    workspaces: [
+      {
+        id: "actrls",
+        label: "ACtrls",
+        path: "/workspace/proj",
+        access: "rw",
+        is_primary: true,
+      },
+    ],
+    members,
+    unread_count: 0,
+    message_count: 0,
+    created_at: 1_700_000_000,
+    updated_at: 1_700_000_000,
+    lead_coworker_id: "xqc",
+    goal: "Perf",
+    pinned_rules: "",
+  } as unknown as WorkroomSummary;
+}
+
+describe("PR-F1 React.memo isolation boundaries", () => {
+  it("wraps all heavy feed, chat, markdown, and workbench components in React.memo", () => {
+    const components = [
+      ["MarkdownContent", MarkdownContent],
+      ["MathExpression", MathExpression],
+      ["MermaidBlock", MermaidBlock],
+      ["RoomFeedMessageCard", RoomFeedMessageCard],
+      ["RoomFeedBanners", RoomFeedBanners],
+      ["RoomFeedPanel", RoomFeedPanel],
+      ["WorkroomRightRail", WorkroomRightRail],
+      ["SessionMessageList", SessionMessageList],
+      ["SessionChatHeader", SessionChatHeader],
+      ["LiveStreamTail", LiveStreamTail],
+      ["TurnJumpRail", TurnJumpRail],
+      ["SessionChatView", SessionChatView],
+      ["CoworkersView", CoworkersView],
+      ["WorkbenchTabContent", WorkbenchTabContent],
+      ["WorkbenchPaneTabBar", WorkbenchPaneTabBar],
+      ["DesktopSidebar", DesktopSidebar],
+      ["RightFileTreeSidebar", RightFileTreeSidebar],
+    ] as const;
+
+    for (const [name, comp] of components) {
+      expect(isMemoComponent(comp), `${name} must be wrapped in React.memo`).toBe(true);
+    }
+  });
+});
+
+describe("reconcileKeepAliveTabIds (bounded per-pane LRU keep-alive)", () => {
+  it("caps heavy timeline tabs (coworkers/session) at MAX_KEEP_ALIVE_TABS_PER_PANE, promotes active, and evicts closed tabs", () => {
+    expect(MAX_KEEP_ALIVE_TABS_PER_PANE).toBe(4);
+    const tabs = [
+      { id: "coworkers", kind: "coworkers" as const },
+      { id: "s1", kind: "session" as const },
+      { id: "s2", kind: "session" as const },
+      { id: "s3", kind: "session" as const },
+      { id: "s4", kind: "session" as const },
+    ];
+
+    let keep = reconcileKeepAliveTabIds([], tabs, "coworkers");
+    expect(keep).toEqual(["coworkers"]);
+
+    keep = reconcileKeepAliveTabIds(keep, tabs, "s1");
+    keep = reconcileKeepAliveTabIds(keep, tabs, "s2");
+    keep = reconcileKeepAliveTabIds(keep, tabs, "s3");
+    expect(keep).toEqual(["coworkers", "s1", "s2", "s3"]);
+
+    // Activating coworkers promotes it to MRU so s1 becomes LRU.
+    keep = reconcileKeepAliveTabIds(keep, tabs, "coworkers");
+    expect(keep).toEqual(["s1", "s2", "s3", "coworkers"]);
+
+    // Adding s4 evicts LRU (s1).
+    keep = reconcileKeepAliveTabIds(keep, tabs, "s4");
+    expect(keep).toEqual(["s2", "s3", "coworkers", "s4"]);
+
+    // No-op update returns the exact same array reference.
+    const sameRef = reconcileKeepAliveTabIds(keep, tabs, "s4");
+    expect(sameRef).toBe(keep);
+
+    // Closing s3 immediately removes it from the keep-alive set.
+    const afterClose = reconcileKeepAliveTabIds(
+      keep,
+      tabs.filter((t) => t.id !== "s3"),
+      "s4"
+    );
+    expect(afterClose).toEqual(["s2", "coworkers", "s4"]);
+  });
+
+  it("unmounts lightweight tabs (inbox/project/file/diff/tasks) immediately on deactivation while keeping coworkers/session alive", () => {
+    expect(isKeepAliveEligibleTab({ kind: "coworkers" })).toBe(true);
+    expect(isKeepAliveEligibleTab({ kind: "session" })).toBe(true);
+    expect(isKeepAliveEligibleTab({ kind: "inbox" })).toBe(false);
+    expect(isKeepAliveEligibleTab({ kind: "project" })).toBe(false);
+    expect(isKeepAliveEligibleTab({ kind: "file" })).toBe(false);
+    expect(isKeepAliveEligibleTab({ kind: "diff" })).toBe(false);
+    expect(isKeepAliveEligibleTab({ kind: "tasks" })).toBe(false);
+
+    const mixedTabs = [
+      { id: "inbox", kind: "inbox" as const },
+      { id: "project:p1", kind: "project" as const },
+      { id: "file:f1", kind: "file" as const },
+      { id: "diff:d1", kind: "diff" as const },
+      { id: "tasks", kind: "tasks" as const },
+      { id: "coworkers", kind: "coworkers" as const },
+      { id: "s1", kind: "session" as const },
+    ];
+
+    // Active inbox tab mounts when active...
+    let keep = reconcileKeepAliveTabIds([], mixedTabs, "inbox");
+    expect(keep).toEqual(["inbox"]);
+
+    // ...and unmounts immediately when switching to session s1 (prevents duplicate DOM previews).
+    keep = reconcileKeepAliveTabIds(keep, mixedTabs, "s1");
+    expect(keep).toEqual(["s1"]);
+
+    // Switching through project -> file -> diff -> tasks -> coworkers:
+    // s1 stays alive, every lightweight tab unmounts as soon as it becomes inactive.
+    keep = reconcileKeepAliveTabIds(keep, mixedTabs, "project:p1");
+    expect(keep).toEqual(["s1", "project:p1"]);
+
+    keep = reconcileKeepAliveTabIds(keep, mixedTabs, "file:f1");
+    expect(keep).toEqual(["s1", "file:f1"]);
+
+    keep = reconcileKeepAliveTabIds(keep, mixedTabs, "diff:d1");
+    expect(keep).toEqual(["s1", "diff:d1"]);
+
+    keep = reconcileKeepAliveTabIds(keep, mixedTabs, "tasks");
+    expect(keep).toEqual(["s1", "tasks"]);
+
+    keep = reconcileKeepAliveTabIds(keep, mixedTabs, "coworkers");
+    expect(keep).toEqual(["s1", "coworkers"]);
+
+    // Switching back to inbox keeps both s1 & coworkers alive while mounting inbox as active.
+    keep = reconcileKeepAliveTabIds(keep, mixedTabs, "inbox");
+    expect(keep).toEqual(["s1", "coworkers", "inbox"]);
+  });
+});
+
+describe("appendUniqueWorkroomMessage & mergeWorkroomMessages O(1) fast paths", () => {
+  it("appends strictly increasing messages in O(1), binary-inserts out-of-order, and preserves prev ref on duplicates", () => {
+    let list: WorkroomMessage[] = [];
+    for (let i = 1; i <= 10; i++) {
+      list = appendUniqueWorkroomMessage(list, makeWorkroomMessage(i * 2));
+    }
+    expect(list.map((m) => m.id)).toEqual([2, 4, 6, 8, 10, 12, 14, 16, 18, 20]);
+
+    // Duplicate at tail or middle returns exact previous reference.
+    expect(appendUniqueWorkroomMessage(list, makeWorkroomMessage(20))).toBe(list);
+    expect(appendUniqueWorkroomMessage(list, makeWorkroomMessage(6))).toBe(list);
+
+    // Out-of-order insertion preserves sorted id order.
+    const inserted = appendUniqueWorkroomMessage(list, makeWorkroomMessage(7));
+    expect(inserted.map((m) => m.id)).toEqual([2, 4, 6, 7, 8, 10, 12, 14, 16, 18, 20]);
+
+    // Empty merge returns exact previous reference.
+    expect(mergeWorkroomMessages(inserted, [])).toBe(inserted);
+  });
+});
+
+describe("computeWorkroomUnreadCountsByMember (O(N) single-pass unread map)", () => {
+  it("matches computeMemberUnreadCount identically across all members and edge cases", () => {
+    const members: WorkroomMember[] = [
+      makeMember("swarm", 0),
+      makeMember("zerg", 3),
+      makeMember("aegis", 5),
+      makeMember("buzzkill", 10),
+    ];
+    const room = makeRoom(members);
+
+    const messages: WorkroomMessage[] = [
+      makeWorkroomMessage(1, { sender_id: "xqc", recipients: ["all"] }),
+      makeWorkroomMessage(2, { sender_id: "swarm", recipients: ["zerg", "aegis"] }),
+      makeWorkroomMessage(3, { sender_id: "xqc", recipients: ["zerg"] }),
+      makeWorkroomMessage(4, { sender_id: "zerg", recipients: ["swarm", "zerg"] }),
+      makeWorkroomMessage(5, { sender_id: "xqc", recipients: ["aegis", "zerg"] }),
+      makeWorkroomMessage(6, { sender_id: "owner", sender_type: "owner", recipients: ["all"] }),
+      makeWorkroomMessage(7, { sender_id: "xqc", recipients: ["swarm"] }),
+      makeWorkroomMessage(8, { sender_id: "aegis", recipients: ["zerg", "buzzkill"] }),
+    ];
+
+    const map = computeWorkroomUnreadCountsByMember(room, messages);
+    for (const member of members) {
+      expect(map.get(member.coworker_id)).toBe(computeMemberUnreadCount(room, member, messages));
+    }
+    expect(map.get("swarm")).toBe(4);
+    expect(map.get("zerg")).toBe(3);
+    expect(map.get("aegis")).toBe(1);
+    expect(map.get("buzzkill")).toBe(0);
+  });
+});
+
+describe("Keep-Alive TabVisibilityContext isolation (P1 regressions)", () => {
+  it("detaches TurnJumpRail global Escape listener on tab hide without leaking or hijacking focus", () => {
+    const windowKeydown = new Set<(e: KeyboardEvent) => void>();
+    const docListeners = new Map<string, Set<(...args: unknown[]) => void>>();
+
+    vi.stubGlobal("window", {
+      addEventListener: (ev: string, cb: (e: KeyboardEvent) => void) => {
+        if (ev === "keydown") windowKeydown.add(cb);
+      },
+      removeEventListener: (ev: string, cb: (e: KeyboardEvent) => void) => {
+        if (ev === "keydown") windowKeydown.delete(cb);
+      },
+    });
+    vi.stubGlobal("document", {
+      addEventListener: (ev: string, cb: (...args: unknown[]) => void) => {
+        const set = docListeners.get(ev) ?? new Set();
+        set.add(cb);
+        docListeners.set(ev, set);
+      },
+      removeEventListener: (ev: string, cb: (...args: unknown[]) => void) => {
+        docListeners.get(ev)?.delete(cb);
+      },
+    });
+
+    const turns = [
+      { index: 1, seq: 1, preview: "Turn 1", timestamp: 1, hasCheckpoint: false },
+      { index: 2, seq: 3, preview: "Turn 2", timestamp: 2, hasCheckpoint: false },
+    ];
+    const TurnJumpRailFn = (
+      TurnJumpRail as unknown as {
+        type: (p: Parameters<typeof TurnJumpRail>[0]) => React.ReactNode;
+      }
+    ).type;
+    const renderRail = () =>
+      renderHarness(() =>
+        TurnJumpRailFn({
+          turns,
+          activeTurnSeq: 3,
+          onJumpToTurn: () => {},
+          onJumpTop: () => {},
+          onJumpBottom: () => {},
+        })
+      );
+
+    // 1. Visible tab: open TurnJumpRail dialog -> global keydown listener attached.
+    hookHarness.tabVisible = true;
+    let tree = renderRail();
+    const triggerBtn = findElements(
+      tree,
+      (el) => el.type === "button" && typeof el.props.onClick === "function"
+    )[0]!;
+    const triggerFocus = vi.fn();
+    // Attach mock trigger ref (slot 2 is triggerRef in TurnJumpRail).
+    const refSlots = hookHarness.slots.filter(
+      (s): s is { current: unknown } => typeof s === "object" && s !== null && "current" in s
+    );
+    // refSlots[1] is triggerRef
+    refSlots[1]!.current = { focus: triggerFocus };
+
+    (triggerBtn.props.onClick as () => void)();
+    tree = renderRail();
+    expect(findElements(tree, (el) => el.props.role === "dialog")).toHaveLength(1);
+    expect(windowKeydown.size).toBe(1);
+
+    // 2. Switch to another tab (hidden keep-alive): dialog closes, global Escape listener is removed,
+    //    and triggerRef.focus() is NEVER called (zero focus hijack into hidden tab).
+    hookHarness.tabVisible = false;
+    tree = renderRail();
+    tree = renderRail();
+    expect(findElements(tree, (el) => el.props.role === "dialog")).toHaveLength(0);
+    expect(windowKeydown.size).toBe(0);
+    expect(triggerFocus).not.toHaveBeenCalled();
+
+    // Pressing Escape in the newly visible tab invokes zero hidden-tab listeners.
+    for (const cb of windowKeydown) {
+      cb({ key: "Escape" } as KeyboardEvent);
+    }
+    expect(triggerFocus).not.toHaveBeenCalled();
+  });
+
+  it("preserves sticky bottom while keep-alive Session and Workroom tabs are hidden and restores via rAF on return", () => {
+    const rafQueue: Array<() => void> = [];
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      rafQueue.push(() => cb(performance.now()));
+      return rafQueue.length;
+    });
+    vi.stubGlobal("cancelAnimationFrame", vi.fn());
+
+    // --- Session scroll navigation ---
+    const initialMsgs: ContentMessage[] = [
+      { seq: 1, role: "user", markdown: "q1", timestamp: 1, origin: "remote" },
+      { seq: 2, role: "assistant", markdown: "a1", timestamp: 2, origin: "local" },
+    ];
+    const el = {
+      scrollHeight: 1200,
+      scrollTop: 0,
+      clientHeight: 400,
+      scrollTo: vi.fn((opts: { top: number }) => {
+        el.scrollTop = opts.top;
+      }),
+      getBoundingClientRect: () => ({ top: 0, bottom: 400 } as DOMRect),
+    };
+
+    hookHarness.tabVisible = true;
+    let nav = renderHarness(() => {
+      const res = useSessionScrollNavigation({
+        sessionKey: "m1:agy:s1",
+        locale: "en",
+        messageState: { key: "m1:agy:s1", list: initialMsgs },
+        messages: initialMsgs,
+        visibleOptimisticUserMsgs: [],
+        displayTail: [],
+      });
+      res.scrollContainerRef.current = el as unknown as HTMLDivElement;
+      return res;
+    });
+    // Re-run once container ref is populated so initial scroll completes.
+    nav = renderHarness(() =>
+      useSessionScrollNavigation({
+        sessionKey: "m1:agy:s1",
+        locale: "en",
+        messageState: { key: "m1:agy:s1", list: initialMsgs },
+        messages: initialMsgs,
+        visibleOptimisticUserMsgs: [],
+        displayTail: [],
+      })
+    );
+    expect(el.scrollTop).toBe(1200);
+
+    // Hide tab (display: none zeros scrollHeight/clientHeight) and receive new background messages.
+    hookHarness.tabVisible = false;
+    el.scrollHeight = 0;
+    el.clientHeight = 0;
+    const moreMsgs: ContentMessage[] = [
+      ...initialMsgs,
+      { seq: 3, role: "user", markdown: "q2", timestamp: 3, origin: "remote" },
+      { seq: 4, role: "assistant", markdown: "a2", timestamp: 4, origin: "local" },
+    ];
+    nav = renderHarness(() =>
+      useSessionScrollNavigation({
+        sessionKey: "m1:agy:s1",
+        locale: "en",
+        messageState: { key: "m1:agy:s1", list: moreMsgs },
+        messages: moreMsgs,
+        visibleOptimisticUserMsgs: [],
+        displayTail: [],
+      })
+    );
+    // Must NOT clobber scrollTop with 0 while hidden.
+    expect(el.scrollTop).toBe(1200);
+    expect(nav.showJumpLatest).toBe(false);
+
+    // Return tab to visible (layout restores scrollHeight = 1800) -> rAF snaps instantly to bottom!
+    hookHarness.tabVisible = true;
+    el.scrollHeight = 1800;
+    el.clientHeight = 400;
+    nav = renderHarness(() =>
+      useSessionScrollNavigation({
+        sessionKey: "m1:agy:s1",
+        locale: "en",
+        messageState: { key: "m1:agy:s1", list: moreMsgs },
+        messages: moreMsgs,
+        visibleOptimisticUserMsgs: [],
+        displayTail: [],
+      })
+    );
+    expect(rafQueue.length).toBeGreaterThanOrEqual(1);
+    while (rafQueue.length > 0) rafQueue.shift()?.();
+    expect(el.scrollTop).toBe(1800);
+
+    // --- Workroom feed scroll navigation ---
+    resetHarness();
+    const roomEl = {
+      scrollHeight: 1500,
+      scrollTop: 0,
+      clientHeight: 500,
+      scrollTo: vi.fn((opts: { top: number }) => {
+        roomEl.scrollTop = opts.top;
+      }),
+      getBoundingClientRect: () => ({ top: 0, bottom: 500 } as DOMRect),
+    };
+    const rmMsgs1 = [makeWorkroomMessage(1), makeWorkroomMessage(2)];
+    hookHarness.tabVisible = true;
+    renderHarness(() => {
+      const res = useRoomFeedScrollNavigation({
+        roomId: "rm-1",
+        messages: rmMsgs1,
+        loadingMore: false,
+      });
+      res.timelineRef.current = roomEl as unknown as HTMLDivElement;
+      return res;
+    });
+    renderHarness(() =>
+      useRoomFeedScrollNavigation({
+        roomId: "rm-1",
+        messages: rmMsgs1,
+        loadingMore: false,
+      })
+    );
+    expect(roomEl.scrollTop).toBe(1500);
+
+    // Hide Workroom tab -> zeroed display:none geometry must not overwrite scrollTop.
+    hookHarness.tabVisible = false;
+    roomEl.scrollHeight = 0;
+    roomEl.clientHeight = 0;
+    const rmMsgs2 = [...rmMsgs1, makeWorkroomMessage(3)];
+    renderHarness(() =>
+      useRoomFeedScrollNavigation({
+        roomId: "rm-1",
+        messages: rmMsgs2,
+        loadingMore: false,
+      })
+    );
+    expect(roomEl.scrollTop).toBe(1500);
+
+    // Return visible -> rAF snaps instantly to updated bottom (2100).
+    hookHarness.tabVisible = true;
+    roomEl.scrollHeight = 2100;
+    roomEl.clientHeight = 500;
+    renderHarness(() =>
+      useRoomFeedScrollNavigation({
+        roomId: "rm-1",
+        messages: rmMsgs2,
+        loadingMore: false,
+      })
+    );
+    while (rafQueue.length > 0) rafQueue.shift()?.();
+    expect(roomEl.scrollTop).toBe(2100);
+  });
+
+  it("suppresses CoworkersView onActiveWorkspaceChange while hidden and syncs cleanly when visible", () => {
+    const onActiveWorkspaceChange = vi.fn();
+    const mockClient = {
+      subscribeEvent: () => () => {},
+      listWorkrooms: async () => ({ type: "rpc_response", payload: { workrooms: [] } }),
+      listCoworkers: async () => ({
+        type: "rpc_response",
+        payload: { coworkers: [], templates: [], draft_jobs: [] },
+      }),
+      rpc: async () => ({ type: "rpc_response", payload: {} }),
+    } as unknown as HydraClient;
+    const mockVault = { isUnlocked: () => true } as unknown as VaultKeyManager;
+    const machines: MachineInfo[] = [
+      {
+        machine_id: "m1",
+        name: "Mac",
+        os: "darwin",
+        online: true,
+        mode: "control",
+        tmux_available: false,
+        last_seen_at: 1_700_000_000,
+      },
+    ];
+    const CoworkersViewFn = (
+      CoworkersView as unknown as {
+        type: (p: Parameters<typeof CoworkersView>[0]) => React.ReactNode;
+      }
+    ).type;
+
+    // 1. Mount hidden keep-alive CoworkersView -> MUST NOT invoke onActiveWorkspaceChange.
+    hookHarness.tabVisible = false;
+    renderHarness(() =>
+      CoworkersViewFn({
+        client: mockClient,
+        vault: mockVault,
+        machines,
+        selectedMachineId: "m1",
+        onRequestUnlock: () => {},
+        onActiveWorkspaceChange,
+      })
+    );
+    expect(onActiveWorkspaceChange).not.toHaveBeenCalled();
+
+    // 2. Switch CoworkersView to visible -> syncs context immediately once.
+    hookHarness.tabVisible = true;
+    renderHarness(() =>
+      CoworkersViewFn({
+        client: mockClient,
+        vault: mockVault,
+        machines,
+        selectedMachineId: "m1",
+        onRequestUnlock: () => {},
+        onActiveWorkspaceChange,
+      })
+    );
+    expect(onActiveWorkspaceChange).toHaveBeenCalledTimes(1);
+    expect(onActiveWorkspaceChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({ machineId: "m1" })
+    );
+
+    // 3. Hide CoworkersView again -> MUST NOT emit null or overwrite another visible tab's context.
+    onActiveWorkspaceChange.mockClear();
+    hookHarness.tabVisible = false;
+    renderHarness(() =>
+      CoworkersViewFn({
+        client: mockClient,
+        vault: mockVault,
+        machines,
+        selectedMachineId: "m1",
+        onRequestUnlock: () => {},
+        onActiveWorkspaceChange,
+      })
+    );
+    expect(onActiveWorkspaceChange).not.toHaveBeenCalled();
+  });
+});

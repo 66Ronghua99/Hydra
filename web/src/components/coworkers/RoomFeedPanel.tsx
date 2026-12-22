@@ -43,7 +43,7 @@ import { useRoomFeedScrollNavigation } from "./useRoomFeedScrollNavigation.js";
 import { RoomFeedBanners, type WorkroomBannerActionKind } from "./RoomFeedBanners.js";
 import { RoomFeedMessageCard } from "./RoomFeedMessageCard.js";
 import { RoomFeedComposer } from "./RoomFeedComposer.js";
-import { useTranslation } from "../../i18n/index.js";
+import { useTranslation, type TranslateFn } from "../../i18n/index.js";
 
 export interface RoomFeedPanelProps {
   client: HydraClient;
@@ -61,23 +61,41 @@ export interface RoomFeedPanelProps {
   onRequestUnlock: () => void;
 }
 
-export function RoomFeedPanel({
+interface RoomFeedComposerContainerProps {
+  client: HydraClient;
+  vault: VaultKeyManager;
+  machineId: string;
+  workroom: WorkroomSummary;
+  primaryPath: string;
+  isArchived: boolean;
+  writesDisabled: boolean;
+  t: TranslateFn;
+  markPendingOwnSendScroll: () => void;
+  onMessagePosted?: (resp: PostWorkroomMessageResponse) => void;
+  onWorkroomUpdated?: (room: WorkroomSummary) => void;
+  onRequestUnlock: () => void;
+  quoteHandlerRef: React.MutableRefObject<((msg: WorkroomMessage) => void) | null>;
+}
+
+/**
+ * Owns all high-frequency composer draft/attachment/popover state so typing in
+ * the Workroom textarea NEVER re-renders `RoomFeedPanel` or its message cards.
+ */
+function RoomFeedComposerContainer({
   client,
   vault,
   machineId,
   workroom,
-  messages,
-  hasMore = false,
-  loadingMore = false,
-  writesDisabled = false,
-  onLoadMore,
+  primaryPath,
+  isArchived,
+  writesDisabled,
+  t,
+  markPendingOwnSendScroll,
   onMessagePosted,
   onWorkroomUpdated,
-  onOpenFileLink,
   onRequestUnlock,
-}: RoomFeedPanelProps) {
-  const { t, locale } = useTranslation();
-  const [expandedRefreshes, setExpandedRefreshes] = useState<Record<number, boolean>>({});
+  quoteHandlerRef,
+}: RoomFeedComposerContainerProps) {
   const [recipients, setRecipients] = useState<string[]>(() =>
     getDefaultComposerRecipients(workroom)
   );
@@ -97,12 +115,12 @@ export function RoomFeedPanel({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
-  const [bannerBusy, setBannerBusy] = useState<WorkroomBannerActionKind | null>(null);
-  const [bannerError, setBannerError] = useState("");
   const [error, setError] = useState("");
 
   const activeRoomIdRef = useRef<string>(workroom.id);
   activeRoomIdRef.current = workroom.id;
+  const workroomRef = useRef<WorkroomSummary>(workroom);
+  workroomRef.current = workroom;
   const unmountedRef = useRef<boolean>(false);
 
   useEffect(() => {
@@ -115,26 +133,6 @@ export function RoomFeedPanel({
       attachedFilesRef.current = [];
     };
   }, []);
-
-  const {
-    timelineRef,
-    msgNodeRefs,
-    showJumpBottom,
-    activeOwnerIndex,
-    highlightedOwnerMsgId,
-    ownerMessageIds,
-    scrollToBottom,
-    markPendingOwnSendScroll,
-    handleTimelineScroll,
-    handleUserScrollInterrupt,
-    handleLoadMoreClick,
-    jumpToOwnerMessage,
-  } = useRoomFeedScrollNavigation({
-    roomId: workroom.id,
-    messages,
-    loadingMore,
-    onLoadMore,
-  });
 
   useEffect(() => {
     setRecipients(getDefaultComposerRecipients(workroom));
@@ -153,10 +151,7 @@ export function RoomFeedPanel({
     setDragActive(false);
     sendingRef.current = false;
     setSending(false);
-    setBannerBusy(null);
-    setBannerError("");
     setError("");
-    setExpandedRefreshes({});
   }, [workroom.id]);
 
   useEffect(() => {
@@ -172,15 +167,17 @@ export function RoomFeedPanel({
     });
   }, [workroom.members, workroom.lead_coworker_id]);
 
-  const messagesById = useMemo(() => {
-    const map = new Map<number, WorkroomMessage>();
-    for (const m of messages) map.set(m.id, m);
-    return map;
-  }, [messages]);
+  quoteHandlerRef.current = (msg: WorkroomMessage) => {
+    setQuotedMsg(msg);
+    setRecipients(getQuoteForwardRecipients(msg, workroomRef.current));
+    setRecipientsManuallySet(true);
+  };
 
-  const primaryPath = useMemo(() => getPrimaryWorkspacePath(workroom), [workroom]);
-  const showActionBanner = shouldShowWorkroomActionBanner(workroom);
-  const isArchived = workroom.status === "archived";
+  useEffect(() => {
+    return () => {
+      quoteHandlerRef.current = null;
+    };
+  }, [quoteHandlerRef]);
 
   const attachedFilePathSet = useMemo(
     () => new Set(attachedFiles.filter((f) => !f.startLine).map((f) => f.path)),
@@ -209,17 +206,6 @@ export function RoomFeedPanel({
         room: workroom,
       }),
     [draftBody, hasAttachments, effectiveRecipients, workroom]
-  );
-
-  const registerMessageNode = useCallback(
-    (msgId: number, node: HTMLElement | null) => {
-      if (node) {
-        msgNodeRefs.current.set(msgId, node);
-      } else {
-        msgNodeRefs.current.delete(msgId);
-      }
-    },
-    [msgNodeRefs]
   );
 
   const addImageFiles = useCallback(
@@ -342,30 +328,23 @@ export function RoomFeedPanel({
     setAttachedFiles(next);
   }, []);
 
-  const toggleRefreshMarker = (msgId: number) => {
-    setExpandedRefreshes((prev) => ({ ...prev, [msgId]: !prev[msgId] }));
-  };
-
-  const handleQuoteForward = (msg: WorkroomMessage) => {
-    setQuotedMsg(msg);
-    setRecipients(getQuoteForwardRecipients(msg, workroom));
-    setRecipientsManuallySet(true);
-  };
-
-  const toggleRecipient = (id: string) => {
-    setRecipientsManuallySet(true);
-    if (id === "all") {
-      setRecipients(["all"]);
-      return;
-    }
-    const base = effectiveRecipients.filter((r) => r !== "all");
-    if (base.includes(id)) {
-      const next = base.filter((r) => r !== id);
-      setRecipients(next.length > 0 ? next : getDefaultComposerRecipients(workroom));
-    } else {
-      setRecipients([...base, id]);
-    }
-  };
+  const toggleRecipient = useCallback(
+    (id: string) => {
+      setRecipientsManuallySet(true);
+      if (id === "all") {
+        setRecipients(["all"]);
+        return;
+      }
+      const base = effectiveRecipients.filter((r) => r !== "all");
+      if (base.includes(id)) {
+        const next = base.filter((r) => r !== id);
+        setRecipients(next.length > 0 ? next : getDefaultComposerRecipients(workroom));
+      } else {
+        setRecipients([...base, id]);
+      }
+    },
+    [effectiveRecipients, workroom]
+  );
 
   const handleSend = async () => {
     const rawDraft = draftBody;
@@ -389,6 +368,7 @@ export function RoomFeedPanel({
     setSending(true);
     setError("");
     try {
+      // Fresh Ed25519 signing at send time from the atomic targetRoomId/machineId snapshot.
       const payload: PostWorkroomMessageRequest = {
         room_id: targetRoomId,
         recipients: effectiveRecipients,
@@ -455,40 +435,186 @@ export function RoomFeedPanel({
     onSubmit: () => void handleSend(),
   });
 
-  const handleBannerAction = async (kind: WorkroomBannerActionKind) => {
-    if (writesDisabled) return;
-    const targetRoomId = workroom.id;
-    setBannerBusy(kind);
-    setBannerError("");
-    const action =
-      kind === "acknowledge"
-        ? ActionAcknowledgeWorkroom
-        : kind === "resume"
-          ? ActionResumeWorkroom
-          : kind === "unarchive"
-            ? ActionUnarchiveWorkroom
-            : ActionArchiveWorkroom;
-    const res = await dispatchSignedCoworkerAction<WorkroomActionResponse>({
-      client,
-      vault,
-      machineId,
-      action,
-      payload: { room_id: targetRoomId },
-      onRequestUnlock,
-    });
-    if (unmountedRef.current || activeRoomIdRef.current !== targetRoomId) {
-      return;
-    }
+  return (
+    <RoomFeedComposer
+      client={client}
+      machineId={machineId}
+      workroom={workroom}
+      primaryPath={primaryPath}
+      isArchived={isArchived}
+      writesDisabled={writesDisabled}
+      sending={sending}
+      processingImages={processingImages}
+      error={error}
+      quotedMsg={quotedMsg}
+      draftBody={draftBody}
+      attachedImages={attachedImages}
+      attachedFiles={attachedFiles}
+      attachedFilePathSet={attachedFilePathSet}
+      filePickerOpen={filePickerOpen}
+      dragActive={dragActive}
+      hasSendableContent={hasSendableContent}
+      effectiveRecipients={effectiveRecipients}
+      recipientsFromMention={recipientsFromMention}
+      busyTargetedMembers={busyTargetedMembers}
+      composerKeyboard={composerKeyboard}
+      imageInputRef={imageInputRef}
+      textareaRef={textareaRef}
+      t={t}
+      onDraftBodyChange={setDraftBody}
+      onClearQuote={() => setQuotedMsg(null)}
+      onToggleRecipient={toggleRecipient}
+      onAddImageFiles={(files) => void addImageFiles(files)}
+      onRemoveAttachedImage={removeAttachedImage}
+      onAddProjectFile={addProjectFile}
+      onRemoveAttachedFile={removeAttachedFile}
+      onToggleFilePicker={() => setFilePickerOpen((v) => !v)}
+      onCloseFilePicker={() => {
+        setFilePickerOpen(false);
+        requestAnimationFrame(() => textareaRef.current?.focus());
+      }}
+      onDragActiveChange={setDragActive}
+      onDropNonImageError={() => setError(t("chat.view.errOnlyImagesDrop"))}
+      onSend={() => void handleSend()}
+    />
+  );
+}
+
+function RoomFeedPanelInner({
+  client,
+  vault,
+  machineId,
+  workroom,
+  messages,
+  hasMore = false,
+  loadingMore = false,
+  writesDisabled = false,
+  onLoadMore,
+  onMessagePosted,
+  onWorkroomUpdated,
+  onOpenFileLink,
+  onRequestUnlock,
+}: RoomFeedPanelProps) {
+  const { t, locale } = useTranslation();
+  const [expandedRefreshes, setExpandedRefreshes] = useState<Record<number, boolean>>({});
+  const [bannerBusy, setBannerBusy] = useState<WorkroomBannerActionKind | null>(null);
+  const [bannerError, setBannerError] = useState("");
+
+  const activeRoomIdRef = useRef<string>(workroom.id);
+  activeRoomIdRef.current = workroom.id;
+  const unmountedRef = useRef<boolean>(false);
+  const quoteHandlerRef = useRef<((msg: WorkroomMessage) => void) | null>(null);
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+    };
+  }, []);
+
+  const {
+    timelineRef,
+    msgNodeRefs,
+    showJumpBottom,
+    activeOwnerIndex,
+    highlightedOwnerMsgId,
+    ownerMessageIds,
+    scrollToBottom,
+    markPendingOwnSendScroll,
+    handleTimelineScroll,
+    handleUserScrollInterrupt,
+    handleLoadMoreClick,
+    jumpToOwnerMessage,
+  } = useRoomFeedScrollNavigation({
+    roomId: workroom.id,
+    messages,
+    loadingMore,
+    onLoadMore,
+  });
+
+  useEffect(() => {
     setBannerBusy(null);
-    if (res.locked) return;
-    if (!res.ok) {
-      setBannerError(res.error ?? t("feed.banner.errAction", { kind }));
-      return;
-    }
-    if (res.payload?.workroom) {
-      onWorkroomUpdated?.(res.payload.workroom);
-    }
-  };
+    setBannerError("");
+    setExpandedRefreshes({});
+  }, [workroom.id]);
+
+  const messagesById = useMemo(() => {
+    const map = new Map<number, WorkroomMessage>();
+    for (const m of messages) map.set(m.id, m);
+    return map;
+  }, [messages]);
+
+  const primaryPath = useMemo(() => getPrimaryWorkspacePath(workroom), [workroom]);
+  const showActionBanner = shouldShowWorkroomActionBanner(workroom);
+  const isArchived = workroom.status === "archived";
+
+  const registerMessageNode = useCallback(
+    (msgId: number, node: HTMLElement | null) => {
+      if (node) {
+        msgNodeRefs.current.set(msgId, node);
+      } else {
+        msgNodeRefs.current.delete(msgId);
+      }
+    },
+    [msgNodeRefs]
+  );
+
+  const toggleRefreshMarker = useCallback((msgId: number) => {
+    setExpandedRefreshes((prev) => ({ ...prev, [msgId]: !prev[msgId] }));
+  }, []);
+
+  const handleQuoteForward = useCallback((msg: WorkroomMessage) => {
+    quoteHandlerRef.current?.(msg);
+  }, []);
+
+  const handleDismissBannerError = useCallback(() => {
+    setBannerError("");
+  }, []);
+
+  const handleBannerAction = useCallback(
+    async (kind: WorkroomBannerActionKind) => {
+      if (writesDisabled) return;
+      const targetRoomId = workroom.id;
+      setBannerBusy(kind);
+      setBannerError("");
+      const action =
+        kind === "acknowledge"
+          ? ActionAcknowledgeWorkroom
+          : kind === "resume"
+            ? ActionResumeWorkroom
+            : kind === "unarchive"
+              ? ActionUnarchiveWorkroom
+              : ActionArchiveWorkroom;
+      const res = await dispatchSignedCoworkerAction<WorkroomActionResponse>({
+        client,
+        vault,
+        machineId,
+        action,
+        payload: { room_id: targetRoomId },
+        onRequestUnlock,
+      });
+      if (unmountedRef.current || activeRoomIdRef.current !== targetRoomId) {
+        return;
+      }
+      setBannerBusy(null);
+      if (res.locked) return;
+      if (!res.ok) {
+        setBannerError(res.error ?? t("feed.banner.errAction", { kind }));
+        return;
+      }
+      if (res.payload?.workroom) {
+        onWorkroomUpdated?.(res.payload.workroom);
+      }
+    },
+    [client, machineId, onRequestUnlock, onWorkroomUpdated, t, vault, workroom.id, writesDisabled]
+  );
+
+  const onBannerActionStable = useCallback(
+    (kind: WorkroomBannerActionKind) => {
+      void handleBannerAction(kind);
+    },
+    [handleBannerAction]
+  );
 
   return (
     <div className="flex flex-col h-full min-h-0 bg-canvas rounded-2xl border border-line overflow-hidden">
@@ -500,8 +626,8 @@ export function RoomFeedPanel({
         bannerBusy={bannerBusy}
         bannerError={bannerError}
         t={t}
-        onBannerAction={(kind) => void handleBannerAction(kind)}
-        onDismissBannerError={() => setBannerError("")}
+        onBannerAction={onBannerActionStable}
+        onDismissBannerError={handleDismissBannerError}
       />
 
       {/* Message Timeline + Floating Jump Controls */}
@@ -621,47 +747,23 @@ export function RoomFeedPanel({
         )}
       </div>
 
-      <RoomFeedComposer
+      <RoomFeedComposerContainer
         client={client}
+        vault={vault}
         machineId={machineId}
         workroom={workroom}
         primaryPath={primaryPath}
         isArchived={isArchived}
         writesDisabled={writesDisabled}
-        sending={sending}
-        processingImages={processingImages}
-        error={error}
-        quotedMsg={quotedMsg}
-        draftBody={draftBody}
-        attachedImages={attachedImages}
-        attachedFiles={attachedFiles}
-        attachedFilePathSet={attachedFilePathSet}
-        filePickerOpen={filePickerOpen}
-        dragActive={dragActive}
-        hasSendableContent={hasSendableContent}
-        effectiveRecipients={effectiveRecipients}
-        recipientsFromMention={recipientsFromMention}
-        busyTargetedMembers={busyTargetedMembers}
-        composerKeyboard={composerKeyboard}
-        imageInputRef={imageInputRef}
-        textareaRef={textareaRef}
         t={t}
-        onDraftBodyChange={setDraftBody}
-        onClearQuote={() => setQuotedMsg(null)}
-        onToggleRecipient={toggleRecipient}
-        onAddImageFiles={(files) => void addImageFiles(files)}
-        onRemoveAttachedImage={removeAttachedImage}
-        onAddProjectFile={addProjectFile}
-        onRemoveAttachedFile={removeAttachedFile}
-        onToggleFilePicker={() => setFilePickerOpen((v) => !v)}
-        onCloseFilePicker={() => {
-          setFilePickerOpen(false);
-          requestAnimationFrame(() => textareaRef.current?.focus());
-        }}
-        onDragActiveChange={setDragActive}
-        onDropNonImageError={() => setError(t("chat.view.errOnlyImagesDrop"))}
-        onSend={() => void handleSend()}
+        markPendingOwnSendScroll={markPendingOwnSendScroll}
+        onMessagePosted={onMessagePosted}
+        onWorkroomUpdated={onWorkroomUpdated}
+        onRequestUnlock={onRequestUnlock}
+        quoteHandlerRef={quoteHandlerRef}
       />
     </div>
   );
 }
+
+export const RoomFeedPanel = React.memo(RoomFeedPanelInner);

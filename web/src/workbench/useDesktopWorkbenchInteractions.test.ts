@@ -277,16 +277,25 @@ describe("useDesktopWorkbenchInteractions", () => {
     expect(api.dropIndicator).toBeNull();
   });
 
-  it("handles sash drag clamping, primary-button guard, capture release, and double-click reset", () => {
+  it("handles sash drag clamping via direct pane widths with zero mid-drag state churn, commits once on pointerup, and resets on double-click", () => {
     let wb = createInitialWorkbenchState();
+    let setWbCalls = 0;
     const setWb: React.Dispatch<React.SetStateAction<WorkbenchState>> = (next) => {
+      setWbCalls += 1;
       wb = typeof next === "function" ? next(wb) : next;
     };
 
     let api = renderHook(() => useDesktopWorkbenchInteractions(setWb));
+    const primaryPaneEl = { style: { width: "50%" } };
+    const secondaryPaneEl = { style: { width: "50%" } };
     api.centerAreaRef.current = {
       getBoundingClientRect: () => ({ left: 100, width: 1000 } as DOMRect),
-    } as HTMLDivElement;
+      querySelector: (selector: string) => {
+        if (selector.includes("primary")) return primaryPaneEl;
+        if (selector.includes("secondary")) return secondaryPaneEl;
+        return null;
+      },
+    } as unknown as HTMLDivElement;
 
     // Non-primary mouse button is ignored
     const setPointerCapture = vi.fn();
@@ -315,19 +324,25 @@ describe("useDesktopWorkbenchInteractions", () => {
     expect(leftClickEv.preventDefault).toHaveBeenCalledTimes(1);
     expect(setPointerCapture).toHaveBeenCalledWith(7);
 
-    // Move to 60% -> splitRatio = 0.6
+    // Move to 60% -> updates pane widths directly without calling setWb
     api.handleSashPointerMove({ clientX: 700 } as React.PointerEvent<HTMLDivElement>);
-    expect(wb.splitRatio).toBeCloseTo(0.6);
+    expect(primaryPaneEl.style.width).toBe("60%");
+    expect(secondaryPaneEl.style.width).toBe("40%");
+    expect(setWbCalls).toBe(0);
 
     // Move far left -> clamped to MIN_SPLIT_RATIO (0.25)
     api.handleSashPointerMove({ clientX: 150 } as React.PointerEvent<HTMLDivElement>);
-    expect(wb.splitRatio).toBe(MIN_SPLIT_RATIO);
+    expect(primaryPaneEl.style.width).toBe(`${MIN_SPLIT_RATIO * 100}%`);
+    expect(secondaryPaneEl.style.width).toBe(`${(1 - MIN_SPLIT_RATIO) * 100}%`);
+    expect(setWbCalls).toBe(0);
 
     // Move far right -> clamped to MAX_SPLIT_RATIO (0.75)
     api.handleSashPointerMove({ clientX: 1050 } as React.PointerEvent<HTMLDivElement>);
-    expect(wb.splitRatio).toBe(MAX_SPLIT_RATIO);
+    expect(primaryPaneEl.style.width).toBe(`${MAX_SPLIT_RATIO * 100}%`);
+    expect(secondaryPaneEl.style.width).toBe(`${(1 - MAX_SPLIT_RATIO) * 100}%`);
+    expect(setWbCalls).toBe(0);
 
-    // End drag releases capture and clears draggingSplit
+    // End drag commits final ratio ONCE to React state, releases capture, and clears draggingSplit
     api.endSashDrag({
       pointerId: 7,
       currentTarget: { hasPointerCapture: () => true, releasePointerCapture },
@@ -335,9 +350,13 @@ describe("useDesktopWorkbenchInteractions", () => {
     api = renderHook(() => useDesktopWorkbenchInteractions(setWb));
     expect(api.draggingSplit).toBe(false);
     expect(releasePointerCapture).toHaveBeenCalledWith(7);
+    expect(setWbCalls).toBe(1);
+    expect(wb.splitRatio).toBe(MAX_SPLIT_RATIO);
 
     // Double-click resets splitRatio to DEFAULT_SPLIT_RATIO
     api.handleSashDoubleClick();
     expect(wb.splitRatio).toBe(DEFAULT_SPLIT_RATIO);
+    expect(primaryPaneEl.style.width).toBe(`${DEFAULT_SPLIT_RATIO * 100}%`);
+    expect(secondaryPaneEl.style.width).toBe(`${(1 - DEFAULT_SPLIT_RATIO) * 100}%`);
   });
 });

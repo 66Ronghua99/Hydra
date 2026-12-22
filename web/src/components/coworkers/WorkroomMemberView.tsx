@@ -10,6 +10,7 @@ import {
   type PostWorkroomMessageRequest,
   type PostWorkroomMessageResponse,
   type PromptAttachment,
+  type SessionSummary,
   type VaultKeyManager,
   type WorkroomMember,
   type WorkroomSummary,
@@ -35,6 +36,9 @@ import {
   workroomMemberStatusDotClass,
 } from "./coworkerUtils.js";
 import { useTranslation } from "../../i18n/index.js";
+
+const EMPTY_PINNED_SESSIONS: SessionSummary[] = [];
+const NOOP_SESSION_CB = (_s: SessionSummary) => {};
 
 export interface WorkroomMemberViewProps {
   client: HydraClient;
@@ -118,15 +122,50 @@ export function WorkroomMemberView({
     );
   }, [inspectedMember, historicalMemberSessions, selectedHistorySessionId]);
 
+  const workroomRef = useRef(workroom);
+  workroomRef.current = workroom;
+  const onBrowseWorkspaceMountRef = useRef(onBrowseWorkspaceMount);
+  onBrowseWorkspaceMountRef.current = onBrowseWorkspaceMount;
+  const onOpenWorkspaceMountDiffRef = useRef(onOpenWorkspaceMountDiff);
+  onOpenWorkspaceMountDiffRef.current = onOpenWorkspaceMountDiff;
+
+  const primaryWs = getWorkroomPrimaryWorkspace(workroom);
+  const primaryWsKey = primaryWs
+    ? `${primaryWs.id}|${primaryWs.label}|${primaryWs.path}|${primaryWs.git_worktree?.enabled ? "1" : "0"}|${primaryWs.git_worktree?.worktree_path ?? ""}`
+    : "";
+
   const memberSessionSummary = useMemo(() => {
     if (!activeMachineId || !inspectedMember) return null;
     return buildMemberSessionSummary({
       machineId: activeMachineId,
-      workroom,
+      workroom: workroomRef.current,
       member: inspectedMember,
       historicalSession: selectedHistoricalSession,
     });
-  }, [activeMachineId, workroom, inspectedMember, selectedHistoricalSession]);
+  }, [
+    activeMachineId,
+    workroom.id,
+    workroom.title,
+    primaryWsKey,
+    inspectedMember?.coworker_id,
+    inspectedMember?.display_name,
+    inspectedMember?.session_id,
+    inspectedMember?.session_agent_type,
+    inspectedMember?.status,
+    inspectedMember?.last_error,
+    inspectedMember?.last_active_at,
+    selectedHistoricalSession,
+  ]);
+
+  const handleOpenFilesPanel = useCallback(() => {
+    const primary = getWorkroomPrimaryWorkspace(workroomRef.current);
+    if (primary) onBrowseWorkspaceMountRef.current(primary);
+  }, []);
+
+  const handleOpenDiffTab = useCallback(() => {
+    const primary = getWorkroomPrimaryWorkspace(workroomRef.current);
+    if (primary) onOpenWorkspaceMountDiffRef.current(primary);
+  }, []);
 
   const handleSendToInspectedMember = useCallback(
     async (
@@ -357,25 +396,19 @@ export function WorkroomMemberView({
             vault={vault}
             session={memberSessionSummary}
             machine={activeMachine}
-            pinnedSessions={[]}
+            pinnedSessions={EMPTY_PINNED_SESSIONS}
             embeddedInTab={true}
             hideAbortButton={true}
             hidePinButton={true}
             onBack={onBackToFeed}
-            onSelectSession={() => {}}
-            onTogglePin={() => {}}
+            onSelectSession={NOOP_SESSION_CB}
+            onTogglePin={NOOP_SESSION_CB}
             onRequestUnlock={onRequestUnlock}
             onSessionChanged={onReloadWorkroom}
             syncGeneration={syncGeneration}
             onOpenFileLinkTab={onOpenFileLink}
-            onOpenFilesPanel={() => {
-              const primary = getWorkroomPrimaryWorkspace(workroom);
-              if (primary) onBrowseWorkspaceMount(primary);
-            }}
-            onOpenDiffTab={() => {
-              const primary = getWorkroomPrimaryWorkspace(workroom);
-              if (primary) onOpenWorkspaceMountDiff(primary);
-            }}
+            onOpenFilesPanel={handleOpenFilesPanel}
+            onOpenDiffTab={handleOpenDiffTab}
             onCustomSendPrompt={handleSendToInspectedMember}
             customSendSupportsAttachments={true}
             composerDisabled={

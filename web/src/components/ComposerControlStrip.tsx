@@ -17,6 +17,7 @@ import {
 import type { PermissionMode, SessionConfigState } from "@hydra/protocol";
 import { Tooltip } from "./Tooltip.js";
 import { translate, useTranslation, type Locale, type MessageKey } from "../i18n/index.js";
+import { useTabVisibility } from "../workbench/tabVisibilityContext.js";
 import {
   PERMISSION_MODE_ORDER,
   findPlanModeOption,
@@ -98,16 +99,23 @@ export function ComposerControlStrip({
   onTakeoverNative,
 }: Props) {
   const { t, locale } = useTranslation();
+  const isTabVisible = useTabVisibility();
   const [openPicker, setOpenPicker] = useState<PickerKind>(null);
 
   useEffect(() => {
-    if (!openPicker) return;
+    if (!isTabVisible) {
+      setOpenPicker(null);
+    }
+  }, [isTabVisible]);
+
+  useEffect(() => {
+    if (!openPicker || !isTabVisible) return;
     const onKey = (ev: KeyboardEvent) => {
       if (ev.key === "Escape") setOpenPicker(null);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [openPicker]);
+  }, [openPicker, isTabVisible]);
 
   if (controlMode === "local_tmux") {
     return (

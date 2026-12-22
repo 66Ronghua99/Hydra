@@ -47,6 +47,7 @@ import {
   type LoadWorkroomDetailOptions,
 } from "../hooks/useCoworkersData.js";
 import type { CoworkersContextSnapshot } from "../workbench/types.js";
+import { useTabVisibility } from "../workbench/tabVisibilityContext.js";
 import { useTranslation } from "../i18n/index.js";
 
 export {
@@ -144,7 +145,7 @@ export interface CoworkersViewProps {
   initialRightRailCollapsed?: boolean;
 }
 
-export function CoworkersView({
+function CoworkersViewInner({
   client,
   vault,
   machines,
@@ -170,6 +171,7 @@ export function CoworkersView({
   initialRightRailCollapsed,
 }: CoworkersViewProps) {
   const { t } = useTranslation();
+  const isTabVisible = useTabVisibility();
   const activeMachine = useMemo(() => {
     if (machines.length === 0) return null;
     if (selectedMachineId) {
@@ -420,8 +422,9 @@ export function CoworkersView({
   coworkersContextRef.current = coworkersContextSnapshot;
 
   useEffect(() => {
+    if (!isTabVisible) return;
     onActiveWorkspaceChangeRef.current?.(coworkersContextRef.current);
-  }, [coworkersContextKey]);
+  }, [coworkersContextKey, isTabVisible]);
 
   useEffect(() => {
     return () => {
@@ -436,8 +439,9 @@ export function CoworkersView({
   }, [perspective, selectedWorkroom]);
 
   useEffect(() => {
+    if (!isTabVisible) return;
     onMobileImmersiveChange?.(isMemberImmersive);
-  }, [isMemberImmersive, onMobileImmersiveChange]);
+  }, [isMemberImmersive, isTabVisible, onMobileImmersiveChange]);
 
   useEffect(() => {
     return () => {
@@ -468,6 +472,10 @@ export function CoworkersView({
     },
     [closeRightDrawer]
   );
+
+  const handleLoadMoreFeed = useCallback(() => {
+    void handleLoadMoreMessages();
+  }, [handleLoadMoreMessages]);
 
   const openNewWorkroomModal = useCallback(() => {
     setNewWorkroomInitialMemberIds([]);
@@ -927,7 +935,7 @@ export function CoworkersView({
                           hasMore={hasMoreMessages}
                           loadingMore={loadingMoreMessages}
                           writesDisabled={writesDisabled}
-                          onLoadMore={() => void handleLoadMoreMessages()}
+                          onLoadMore={handleLoadMoreFeed}
                           onMessagePosted={handleMessagePosted}
                           onWorkroomUpdated={handleWorkroomUpdated}
                           onOpenFileLink={handleOpenFeedFileLink}
@@ -1083,3 +1091,5 @@ export function CoworkersView({
     </div>
   );
 }
+
+export const CoworkersView = React.memo(CoworkersViewInner);

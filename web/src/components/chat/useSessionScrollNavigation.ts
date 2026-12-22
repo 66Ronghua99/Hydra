@@ -4,6 +4,7 @@ import type { ContentMessage } from "@hydra/protocol";
 import { extractTurnJumpItems, type TurnJumpItem } from "../TurnJumpRail.js";
 import type { Locale } from "../../i18n/index.js";
 import type { OptimisticUserMessage } from "../../utils/optimisticMessages.js";
+import { useTabVisibility } from "../../workbench/tabVisibilityContext.js";
 
 export const BOTTOM_STICKY_PX = 100;
 export const SMOOTH_SCROLL_LOCK_MS = 1000;
@@ -56,6 +57,8 @@ export interface UseSessionScrollNavigationParams {
   messages: ContentMessage[];
   visibleOptimisticUserMsgs: OptimisticUserMessage[];
   displayTail: readonly unknown[];
+  /** Optional visibility override (defaults to `useTabVisibility()`). */
+  isVisible?: boolean;
 }
 
 export interface UseSessionScrollNavigationResult {
@@ -82,7 +85,14 @@ export function useSessionScrollNavigation({
   messages,
   visibleOptimisticUserMsgs,
   displayTail,
+  isVisible,
 }: UseSessionScrollNavigationParams): UseSessionScrollNavigationResult {
+  const tabVisible = useTabVisibility();
+  const effectiveVisible = isVisible ?? tabVisible;
+  const effectiveVisibleRef = useRef(effectiveVisible);
+  effectiveVisibleRef.current = effectiveVisible;
+  const wasVisibleRef = useRef(effectiveVisible);
+  const visibilityRestoreRafRef = useRef<number | null>(null);
   const [activeTurnSeq, setActiveTurnSeq] = useState<number | null>(null);
   const [highlightedTurnSeq, setHighlightedTurnSeq] = useState<number | null>(null);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -94,23 +104,24 @@ export function useSessionScrollNavigation({
   const isNearBottomRef = useRef<boolean>(true);
   const programmaticBottomScrollUntilRef = useRef<number>(0);
   const pendingOwnSendScrollRef = useRef<boolean>(false);
+  const streamScrollRafRef = useRef<number | null>(null);
   const [showJumpLatest, setShowJumpLatest] = useState(false);
 
   const scrollToBottom = useCallback(
     (behavior: ScrollBehavior = "instant", userTriggered = false) => {
       const el = scrollContainerRef.current;
-      if (!el) return;
+      if (!el || !effectiveVisibleRef.current) return;
       if (behavior === "instant") {
         programmaticBottomScrollUntilRef.current = 0;
         el.scrollTop = el.scrollHeight;
         isNearBottomRef.current = true;
-        setShowJumpLatest(false);
+        setShowJumpLatest((prev) => (prev ? false : prev));
         return;
       }
       programmaticBottomScrollUntilRef.current = Date.now() + SMOOTH_SCROLL_LOCK_MS;
       if (userTriggered || isNearBottomRef.current) {
         isNearBottomRef.current = true;
-        setShowJumpLatest(false);
+        setShowJumpLatest((prev) => (prev ? false : prev));
       }
       el.scrollTo({ top: el.scrollHeight, behavior });
     },
@@ -141,9 +152,13 @@ export function useSessionScrollNavigation({
   );
 
   const updateActiveTurnFromScroll = useCallback(() => {
+    if (!effectiveVisibleRef.current) return;
     const container = scrollContainerRef.current;
     if (!container || turnJumpItems.length === 0) {
       setActiveTurnSeq(null);
+      return;
+    }
+    if (container.clientHeight === 0 && container.scrollHeight === 0) {
       return;
     }
     const distanceFromBottom =
@@ -170,8 +185,9 @@ export function useSessionScrollNavigation({
   }, [turnJumpItems]);
 
   const handleScroll = useCallback(() => {
+    if (!effectiveVisibleRef.current) return;
     const el = scrollContainerRef.current;
-    if (!el) return;
+    if (!el || (el.clientHeight === 0 && el.scrollHeight === 0)) return;
     const next = reconcileChatBottomScrollState({
       scrollHeight: el.scrollHeight,
       scrollTop: el.scrollTop,
@@ -184,7 +200,8 @@ export function useSessionScrollNavigation({
       isNearBottomRef.current = next.nextIsNearBottom;
     }
     if (next.nextShowJumpLatest !== null) {
-      setShowJumpLatest(next.nextShowJumpLatest);
+      const nextVal = next.nextShowJumpLatest;
+      setShowJumpLatest((prev) => (prev === nextVal ? prev : nextVal));
     }
     updateActiveTurnFromScroll();
   }, [updateActiveTurnFromScroll]);
@@ -252,18 +269,63 @@ export function useSessionScrollNavigation({
     pendingOwnSendScrollRef.current = false;
   }, [sessionKey]);
 
-  // Clear highlight timer on unmount.
+  // Clear highlight timer and pending streaming scroll rAF on unmount.
   useEffect(() => {
     return () => {
       if (highlightTimerRef.current !== null) {
         clearTimeout(highlightTimerRef.current);
         highlightTimerRef.current = null;
       }
+      if (streamScrollRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(streamScrollRafRef.current);
+        streamScrollRafRef.current = null;
+      }
+      if (
+        visibilityRestoreRafRef.current !== null &&
+        typeof cancelAnimationFrame === "function"
+      ) {
+        cancelAnimationFrame(visibilityRestoreRafRef.current);
+        visibilityRestoreRafRef.current = null;
+      }
     };
   }, []);
 
+  // Restore sticky bottom immediately when a keep-alive tab transitions hidden -> visible.
+  useEffect(() => {
+    const wasVisible = wasVisibleRef.current;
+    wasVisibleRef.current = effectiveVisible;
+    if (!effectiveVisible) {
+      if (streamScrollRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(streamScrollRafRef.current);
+        streamScrollRafRef.current = null;
+      }
+      if (
+        visibilityRestoreRafRef.current !== null &&
+        typeof cancelAnimationFrame === "function"
+      ) {
+        cancelAnimationFrame(visibilityRestoreRafRef.current);
+        visibilityRestoreRafRef.current = null;
+      }
+      return;
+    }
+    if (!wasVisible && isNearBottomRef.current) {
+      const restore = () => {
+        visibilityRestoreRafRef.current = null;
+        if (effectiveVisibleRef.current && isNearBottomRef.current) {
+          scrollToBottom("instant");
+        }
+      };
+      if (typeof requestAnimationFrame === "function") {
+        visibilityRestoreRafRef.current = requestAnimationFrame(restore);
+      } else {
+        restore();
+      }
+    }
+  }, [effectiveVisible, scrollToBottom]);
+
   // Auto-scroll to bottom on initial load (instant) and on new messages / streaming updates (if near bottom).
   useLayoutEffect(() => {
+    if (!effectiveVisible) return;
     if (messageState.key !== sessionKey) return;
     if (
       messageState.list.length === 0 &&
@@ -284,11 +346,24 @@ export function useSessionScrollNavigation({
       return;
     }
     if (isNearBottomRef.current) {
-      scrollToBottom("smooth");
+      // Coalesce high-frequency streaming auto-follow scrolls into one rAF to avoid
+      // forcing synchronous `scrollHeight` layout reads on every single chunk commit.
+      if (displayTail.length > 0 && typeof requestAnimationFrame === "function") {
+        if (streamScrollRafRef.current === null) {
+          streamScrollRafRef.current = requestAnimationFrame(() => {
+            streamScrollRafRef.current = null;
+            if (effectiveVisibleRef.current && isNearBottomRef.current) {
+              scrollToBottom("instant");
+            }
+          });
+        }
+      } else {
+        scrollToBottom("smooth");
+      }
     } else {
       setShowJumpLatest(true);
     }
-  }, [messageState, visibleOptimisticUserMsgs, displayTail, sessionKey, scrollToBottom]);
+  }, [effectiveVisible, messageState, visibleOptimisticUserMsgs, displayTail, sessionKey, scrollToBottom]);
 
   return {
     scrollContainerRef,

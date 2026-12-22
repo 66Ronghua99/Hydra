@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import type { HydraClient, GitDiffResponse } from "@hydra/protocol";
 import { useTranslation } from "../i18n/index.js";
+import { useTabVisibility } from "../workbench/tabVisibilityContext.js";
 
 interface Props {
   client: HydraClient;
@@ -11,6 +12,7 @@ interface Props {
 
 export function GitDiffModal({ client, machineId, projectPath, onClose }: Props) {
   const { t } = useTranslation();
+  const isTabVisible = useTabVisibility();
   const [data, setData] = useState<GitDiffResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState("");
@@ -41,6 +43,7 @@ export function GitDiffModal({ client, machineId, projectPath, onClose }: Props)
   }, [loadDiff]);
 
   useEffect(() => {
+    if (!isTabVisible) return;
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === "Escape") {
         onClose();
@@ -48,7 +51,7 @@ export function GitDiffModal({ client, machineId, projectPath, onClose }: Props)
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose]);
+  }, [isTabVisible, onClose]);
 
   return (
     <div

@@ -68,7 +68,8 @@ export interface UseSessionActionsParams {
   abortStateRef: React.RefObject<AbortState>;
   activeSessionKeyRef: React.RefObject<string>;
   unmountedRef: React.RefObject<boolean>;
-  input: string;
+  input?: string;
+  inputRef?: React.RefObject<string>;
   setInput: React.Dispatch<React.SetStateAction<string>>;
   attachedImagesRef: React.RefObject<ComposerImageDraft[]>;
   attachedFilesRef: React.RefObject<ComposerFileDraft[]>;
@@ -171,6 +172,7 @@ export function useSessionActions({
   activeSessionKeyRef,
   unmountedRef,
   input,
+  inputRef,
   setInput,
   attachedImagesRef,
   attachedFilesRef,
@@ -878,7 +880,8 @@ export function useSessionActions({
         setErr(`${resp.error.code}: ${resp.error.message}`);
         return;
       }
-      if (pendingRewind && input === pendingRewind.prompt) {
+      const currentInput = inputRef ? inputRef.current : (input ?? "");
+      if (pendingRewind && currentInput === pendingRewind.prompt) {
         setInput("");
       }
       setPendingRewind(null);

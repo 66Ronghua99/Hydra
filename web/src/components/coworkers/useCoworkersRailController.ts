@@ -3,11 +3,13 @@ import {
   LEFT_RAIL_COLLAPSED_STORAGE_KEY,
   RIGHT_RAIL_COLLAPSED_STORAGE_KEY,
   loadCoworkersRailPrefs,
+  resolveCoworkersContainerTier,
   resolveCoworkersRailLayout,
   saveCoworkersRailPref,
   type CoworkersRailLayout,
   type CoworkersRailPrefs,
 } from "./coworkersRailLayout.js";
+import { useTabVisibility } from "../../workbench/tabVisibilityContext.js";
 
 export interface UseCoworkersRailControllerOptions {
   hasMachines: boolean;
@@ -49,6 +51,7 @@ export function useCoworkersRailController({
   });
   const [mobileLeftOpen, setMobileLeftOpen] = useState(false);
   const [mobileRightOpen, setMobileRightOpen] = useState(false);
+  const isTabVisible = useTabVisibility();
 
   useEffect(() => {
     if (typeof initialContainerWidth === "number") {
@@ -62,7 +65,17 @@ export function useCoworkersRailController({
     const measure = (nextWidth: number) => {
       if (!Number.isFinite(nextWidth) || nextWidth <= 0) return;
       const rounded = Math.round(nextWidth);
-      setContainerWidth((prev) => (prev === rounded ? prev : rounded));
+      setContainerWidth((prev) => {
+        if (prev === rounded) return prev;
+        // Skip intra-tier 1px ResizeObserver updates (e.g. during sash drag) when layout tier is unchanged.
+        if (
+          prev !== null &&
+          resolveCoworkersContainerTier(prev) === resolveCoworkersContainerTier(rounded)
+        ) {
+          return prev;
+        }
+        return rounded;
+      });
     };
 
     measure(el.getBoundingClientRect().width);
@@ -94,7 +107,14 @@ export function useCoworkersRailController({
   }, [railLayout.tier]);
 
   useEffect(() => {
-    if (!mobileLeftOpen && !mobileRightOpen) return;
+    if (!isTabVisible) {
+      setMobileLeftOpen(false);
+      setMobileRightOpen(false);
+    }
+  }, [isTabVisible]);
+
+  useEffect(() => {
+    if (!isTabVisible || (!mobileLeftOpen && !mobileRightOpen)) return;
     if (typeof window === "undefined") return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -104,7 +124,7 @@ export function useCoworkersRailController({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [mobileLeftOpen, mobileRightOpen]);
+  }, [isTabVisible, mobileLeftOpen, mobileRightOpen]);
 
   const openLeftDrawer = useCallback(() => {
     setMobileRightOpen(false);

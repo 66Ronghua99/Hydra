@@ -14,6 +14,53 @@ import type {
 export const MIN_SPLIT_RATIO = 0.25;
 export const MAX_SPLIT_RATIO = 0.75;
 export const DEFAULT_SPLIT_RATIO = 0.5;
+export const MAX_KEEP_ALIVE_TABS_PER_PANE = 4;
+
+/**
+ * Only heavy stateful timeline tabs (`coworkers`, `session`) remain mounted when inactive.
+ * Lightweight tabs (`inbox`, `project`, `tasks`, `file`, `diff`) unmount immediately when
+ * deactivated to avoid duplicate DOM text (e.g. Inbox reply previews) and wasted memory.
+ */
+export function isKeepAliveEligibleTab(tab: Pick<WorkbenchTab, "kind">): boolean {
+  return tab.kind === "coworkers" || tab.kind === "session";
+}
+
+/**
+ * Maintains a bounded LRU list of mounted tab IDs per pane (oldest -> newest).
+ * - Immediately drops tabs that were closed (no longer in `openTabs`).
+ * - Keeps inactive tabs only when `isKeepAliveEligibleTab(tab)` is true.
+ * - Always mounts and promotes the active tab (regardless of `kind`) to most-recently-used.
+ * - Evicts the least-recently-used non-active tabs whenever length exceeds `maxCached`.
+ */
+export function reconcileKeepAliveTabIds(
+  prevIds: ReadonlyArray<string>,
+  openTabs: ReadonlyArray<Pick<WorkbenchTab, "id" | "kind">>,
+  activeTabId: string | null,
+  maxCached: number = MAX_KEEP_ALIVE_TABS_PER_PANE
+): string[] {
+  const openById = new Map(openTabs.map((t) => [t.id, t]));
+  const resolvedActive =
+    activeTabId && openById.has(activeTabId) ? activeTabId : (openTabs[0]?.id ?? null);
+  const kept: string[] = [];
+  for (const id of prevIds) {
+    if (id === resolvedActive) continue;
+    const tab = openById.get(id);
+    if (tab && isKeepAliveEligibleTab(tab)) {
+      kept.push(id);
+    }
+  }
+  if (resolvedActive) {
+    kept.push(resolvedActive);
+  }
+  const cap = Math.max(1, maxCached);
+  while (kept.length > cap) {
+    kept.shift();
+  }
+  if (kept.length === prevIds.length && kept.every((id, i) => id === prevIds[i])) {
+    return prevIds as string[];
+  }
+  return kept;
+}
 
 export function inboxTab(): WorkbenchTab {
   return { id: "inbox", kind: "inbox", title: "Inbox" };

@@ -6,6 +6,8 @@ import { parseProjectFileLink, type ParsedFileLink } from "@hydra/protocol";
 import { MermaidBlock, isMermaidLanguage } from "./MermaidBlock.js";
 import { MathExpression } from "./MathExpression.js";
 import { getMathDisplayMode, preprocessMarkdownMath } from "./markdownMath.js";
+import { splitMarkdownBlocks } from "./markdownBlocks.js";
+import { MarkdownStreamingContext } from "./markdownStreamingContext.js";
 import { useTranslation } from "../i18n/index.js";
 
 const SAFE_EXTERNAL_HREF_RE = /^(https?:|mailto:)/i;
@@ -43,7 +45,13 @@ interface Props {
   onOpenFileLink: (link: ParsedFileLink) => void;
 }
 
-function CodeBlock({ children, className }: { children: React.ReactNode; className?: string }) {
+const CodeBlock = React.memo(function CodeBlock({
+  children,
+  className,
+}: {
+  children: React.ReactNode;
+  className?: string;
+}) {
   const { t } = useTranslation();
   const text = String(children ?? "").replace(/\n$/, "");
   const lines = text.split("\n").length;
@@ -89,7 +97,7 @@ function CodeBlock({ children, className }: { children: React.ReactNode; classNa
       )}
     </div>
   );
-}
+});
 
 const STATIC_MARKDOWN_COMPONENTS: Components = {
   pre({ children }) {
@@ -142,11 +150,46 @@ const STATIC_MARKDOWN_COMPONENTS: Components = {
   },
 };
 
-function MarkdownContentInner({ markdown, projectPath, isStreaming = false, onOpenFileLink }: Props) {
+interface MemoizedReactMarkdownProps {
+  markdown: string;
+  projectPath: string;
+  urlTransform: (url: string, key: string) => string;
+  components: Components;
+}
+
+const MemoizedReactMarkdown = React.memo(function MemoizedReactMarkdown({
+  markdown,
+  projectPath: _projectPath,
+  urlTransform,
+  components,
+}: MemoizedReactMarkdownProps) {
+  return (
+    <ReactMarkdown
+      remarkPlugins={REMARK_PLUGINS}
+      urlTransform={urlTransform}
+      components={components}
+    >
+      {markdown}
+    </ReactMarkdown>
+  );
+});
+
+interface MarkdownBlockProps {
+  markdown: string;
+  projectPath: string;
+  isStreaming: boolean;
+  onOpenFileLinkRef: React.RefObject<(link: ParsedFileLink) => void>;
+}
+
+const MarkdownBlock = React.memo(function MarkdownBlock({
+  markdown,
+  projectPath,
+  isStreaming,
+  onOpenFileLinkRef,
+}: MarkdownBlockProps) {
   const projectPathRef = useRef(projectPath);
   projectPathRef.current = projectPath;
-  const onOpenFileLinkRef = useRef(onOpenFileLink);
-  onOpenFileLinkRef.current = onOpenFileLink;
+
   const normalizedMarkdown = useMemo(() => preprocessMarkdownMath(markdown), [markdown]);
 
   const urlTransform = useCallback((url: string, key: string): string => {
@@ -163,6 +206,10 @@ function MarkdownContentInner({ markdown, projectPath, isStreaming = false, onOp
     return "";
   }, []);
 
+  // Referentially static components object (zero dependency on `isStreaming`).
+  // `MathExpression` and `MermaidBlock` read `MarkdownStreamingContext`, so flipping
+  // `isStreaming` true -> false NEVER unmounts/remounts code blocks, math, or diagrams,
+  // and `MemoizedReactMarkdown` avoids re-parsing unchanged block markdown on seal.
   const components = useMemo<Components>(
     () => ({
       ...STATIC_MARKDOWN_COMPONENTS,
@@ -174,7 +221,6 @@ function MarkdownContentInner({ markdown, projectPath, isStreaming = false, onOp
             <MathExpression
               tex={raw.replace(/\n$/, "")}
               displayMode={mathMode === "display"}
-              isStreaming={isStreaming}
             />
           );
         }
@@ -187,7 +233,7 @@ function MarkdownContentInner({ markdown, projectPath, isStreaming = false, onOp
           );
         }
         if (isMermaidLanguage(className)) {
-          return <MermaidBlock text={raw.replace(/\n$/, "")} isStreaming={isStreaming} />;
+          return <MermaidBlock text={raw.replace(/\n$/, "")} />;
         }
         return <CodeBlock className={className}>{children}</CodeBlock>;
       },
@@ -219,18 +265,38 @@ function MarkdownContentInner({ markdown, projectPath, isStreaming = false, onOp
         return <span className="text-fg-muted">{children}</span>;
       },
     }),
-    [isStreaming]
+    [onOpenFileLinkRef]
   );
 
   return (
-    <div className="text-sm leading-relaxed text-fg-secondary max-w-none break-words space-y-2">
-      <ReactMarkdown
-        remarkPlugins={REMARK_PLUGINS}
+    <MarkdownStreamingContext.Provider value={isStreaming}>
+      <MemoizedReactMarkdown
+        markdown={normalizedMarkdown}
+        projectPath={projectPath}
         urlTransform={urlTransform}
         components={components}
-      >
-        {normalizedMarkdown}
-      </ReactMarkdown>
+      />
+    </MarkdownStreamingContext.Provider>
+  );
+});
+
+function MarkdownContentInner({ markdown, projectPath, isStreaming = false, onOpenFileLink }: Props) {
+  const onOpenFileLinkRef = useRef(onOpenFileLink);
+  onOpenFileLinkRef.current = onOpenFileLink;
+
+  const { blocks } = useMemo(() => splitMarkdownBlocks(markdown), [markdown]);
+
+  return (
+    <div className="text-sm leading-relaxed text-fg-secondary max-w-none break-words space-y-2">
+      {blocks.map((block, idx) => (
+        <MarkdownBlock
+          key={idx}
+          markdown={block}
+          projectPath={projectPath}
+          isStreaming={isStreaming && idx === blocks.length - 1}
+          onOpenFileLinkRef={onOpenFileLinkRef}
+        />
+      ))}
     </div>
   );
 }

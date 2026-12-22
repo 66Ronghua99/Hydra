@@ -61,6 +61,7 @@ import {
 } from "../../utils/promptQueue.js";
 import { computeStallState, type StallState } from "../../utils/stallDetection.js";
 import { normalizePermissionMode } from "../../utils/permissionModes.js";
+import { useTabVisibility } from "../../workbench/tabVisibilityContext.js";
 
 export function initialConfigFromSummary(s: SessionSummary): SessionConfigState {
   return {
@@ -147,6 +148,8 @@ export interface UseSessionLiveSyncParams {
   onRestorePendingRewindPrompt: (prompt: string) => void;
   onError: (msg: string) => void;
   t: TranslateFn;
+  /** Optional visibility override (defaults to `useTabVisibility()`, which is `true` outside keep-alive tabs). */
+  isVisible?: boolean;
 }
 
 export interface UseSessionLiveSyncResult {
@@ -188,6 +191,7 @@ export interface UseSessionLiveSyncResult {
   effectiveErrorMsg: string;
   effectiveErrorAt: number | undefined;
   dismissBusy: boolean;
+  lastSignalAtSec: number;
   stallState: StallState;
   handleDismissError: () => Promise<void>;
 }
@@ -205,7 +209,10 @@ export function useSessionLiveSync({
   onRestorePendingRewindPrompt,
   onError,
   t,
+  isVisible,
 }: UseSessionLiveSyncParams): UseSessionLiveSyncResult {
+  const tabVisible = useTabVisibility();
+  const effectiveVisible = isVisible ?? tabVisible;
   const [messageState, setMessageState] = useState<{ key: string; list: ContentMessage[] }>({
     key: sessionKey,
     list: [],
@@ -273,7 +280,17 @@ export function useSessionLiveSync({
   const pendingInteractions = projection.pendingInteractions;
   const [promptQueue, setPromptQueue] = useState<PromptQueueState>(EMPTY_PROMPT_QUEUE_STATE);
   const queueSyncRef = useRef<PromptQueueSyncCursor>(createPromptQueueSyncCursor());
-  const liveActivity = projection.activity;
+  const rawLiveActivity = projection.activity;
+  const stableLiveActivityRef = useRef<LiveProjectionState["activity"]>(rawLiveActivity);
+  if (
+    rawLiveActivity === null ||
+    stableLiveActivityRef.current === null ||
+    rawLiveActivity.phase !== stableLiveActivityRef.current.phase ||
+    rawLiveActivity.label !== stableLiveActivityRef.current.label
+  ) {
+    stableLiveActivityRef.current = rawLiveActivity;
+  }
+  const liveActivity = stableLiveActivityRef.current;
   const liveError = projection.lastError;
   const [dismissedErrorKey, setDismissedErrorKey] = useState("");
   const [dismissBusy, setDismissBusy] = useState(false);
@@ -282,7 +299,6 @@ export function useSessionLiveSync({
       ? session.last_activity_at || session.running_since || Math.floor(Date.now() / 1000)
       : 0
   );
-  const [nowSec, setNowSec] = useState<number>(() => Math.floor(Date.now() / 1000));
   const displayTail = useMemo(
     () => selectDisplayTail(messages, projection),
     [messages, projection]
@@ -543,7 +559,6 @@ export function useSessionLiveSync({
         ? session.last_activity_at || session.running_since || Math.floor(Date.now() / 1000)
         : 0
     );
-    setNowSec(Math.floor(Date.now() / 1000));
     setAvailableCommands([]);
     lastMarkedRef.current = "";
     markInFlightRef.current = "";
@@ -620,8 +635,63 @@ export function useSessionLiveSync({
   ]);
 
   // Subscribe to real-time interaction & streaming events for this session.
+  // Coalesce high-frequency non-terminal `session.live_update` streaming frames per animation frame
+  // so burst deltas never trigger multiple synchronous commits in a single paint frame.
   useEffect(() => {
-    return client.subscribeEvent((frame) => {
+    let pendingLiveUpdates: SessionLiveUpdateEvent[] = [];
+    let rafId: number | null = null;
+
+    const flushPendingLiveUpdates = () => {
+      rafId = null;
+      if (pendingLiveUpdates.length === 0) return;
+      const batch = pendingLiveUpdates;
+      pendingLiveUpdates = [];
+      let shouldClearDismissedError = false;
+      let shouldBumpSignal = false;
+      let latestCommands: SlashCommand[] | undefined;
+
+      updateProjection((prev) => {
+        let next = prev;
+        for (const ev of batch) {
+          next = applyLiveUpdateEvent(next, ev);
+        }
+        return next;
+      });
+      for (const ev of batch) {
+        if (
+          ev.activity?.phase === "error" ||
+          (Boolean(ev.reset_stream) && isAbnormalOutcome(ev.outcome))
+        ) {
+          shouldClearDismissedError = true;
+        }
+        if (
+          ev.status === "running" ||
+          ev.status === "waiting_input" ||
+          (ev.activity && ev.activity.phase !== "idle" && ev.activity.phase !== "error") ||
+          (Array.isArray(ev.live_segments) && ev.live_segments.length > 0) ||
+          (typeof ev.streaming_markdown === "string" && ev.streaming_markdown.length > 0)
+        ) {
+          shouldBumpSignal = true;
+        }
+        if (Array.isArray(ev.available_commands)) {
+          latestCommands = ev.available_commands;
+        }
+      }
+      if (shouldClearDismissedError) {
+        setDismissedErrorKey("");
+      }
+      if (shouldBumpSignal) {
+        const now = Math.floor(Date.now() / 1000);
+        // 5s quantization avoids waking the composer/alert subtree every second
+        // during streaming while staying 12x finer than the 60s stall threshold.
+        setLastSignalAtSec((prev) => (prev > 0 && now - prev < 5 ? prev : now));
+      }
+      if (latestCommands) {
+        setAvailableCommands(latestCommands);
+      }
+    };
+
+    const unsubscribe = client.subscribeEvent((frame) => {
       if (frame.type !== "event") return;
       if (frame.action === "session.interaction_requested") {
         const ev = frame.payload as InteractionRequestedEvent | undefined;
@@ -637,6 +707,10 @@ export function useSessionLiveSync({
         if (isAbortingSession(abortStateRef.current, sessionKey)) {
           return;
         }
+        if (rafId !== null && typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(rafId);
+        }
+        flushPendingLiveUpdates();
         updateProjection((prev) => applyInteractionRequestedEvent(prev, ev));
       } else if (frame.action === "session.interaction_resolved") {
         const ev = frame.payload as InteractionResolvedEvent | undefined;
@@ -649,6 +723,10 @@ export function useSessionLiveSync({
           return;
         }
         liveWsEpochRef.current += 1;
+        if (rafId !== null && typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(rafId);
+        }
+        flushPendingLiveUpdates();
         updateProjection((prev) => applyInteractionResolvedEvent(prev, ev));
       } else if (frame.action === "session.live_update") {
         const ev = frame.payload as SessionLiveUpdateEvent | undefined;
@@ -680,24 +758,20 @@ export function useSessionLiveSync({
           }
           return;
         }
-        updateProjection((prev) => applyLiveUpdateEvent(prev, ev));
-        if (
-          ev.activity?.phase === "error" ||
-          (Boolean(ev.reset_stream) && isAbnormalOutcome(ev.outcome))
-        ) {
-          setDismissedErrorKey("");
-        }
-        if (
-          ev.status === "running" ||
-          ev.status === "waiting_input" ||
-          (ev.activity && ev.activity.phase !== "idle" && ev.activity.phase !== "error") ||
-          (Array.isArray(ev.live_segments) && ev.live_segments.length > 0) ||
-          (typeof ev.streaming_markdown === "string" && ev.streaming_markdown.length > 0)
-        ) {
-          setLastSignalAtSec(Math.floor(Date.now() / 1000));
-        }
-        if (Array.isArray(ev.available_commands)) {
-          setAvailableCommands(ev.available_commands);
+        pendingLiveUpdates.push(ev);
+        const canBatchWithRaf =
+          !isTerminalOrCancelEv &&
+          ev.status === "running" &&
+          typeof requestAnimationFrame === "function";
+        if (canBatchWithRaf) {
+          if (rafId === null) {
+            rafId = requestAnimationFrame(flushPendingLiveUpdates);
+          }
+        } else {
+          if (rafId !== null && typeof cancelAnimationFrame === "function") {
+            cancelAnimationFrame(rafId);
+          }
+          flushPendingLiveUpdates();
         }
       } else if (frame.action === EventSessionQueueUpdated) {
         const ev = frame.payload as Partial<SessionQueueUpdatedEvent> | undefined;
@@ -708,6 +782,14 @@ export function useSessionLiveSync({
         setPromptQueue(applyQueueUpdatedEvent(ev));
       }
     });
+
+    return () => {
+      if (rafId !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rafId);
+      }
+      pendingLiveUpdates = [];
+      unsubscribe();
+    };
   }, [
     abortStateRef,
     client,
@@ -749,19 +831,11 @@ export function useSessionLiveSync({
     prevMsgSigRef.current = sig;
   }, [messages, session.content_hash, effectiveStatus, sessionKey]);
 
-  // Lightweight 1s silence timer while running and not awaiting user input.
-  useEffect(() => {
-    if (effectiveStatus !== "running" || pendingInteractions.length > 0) {
-      return;
-    }
-    setNowSec(Math.floor(Date.now() / 1000));
-    const timer = setInterval(() => {
-      setNowSec(Math.floor(Date.now() / 1000));
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [effectiveStatus, pendingInteractions.length]);
+  // Stall ticking is intentionally localized inside `SessionAlertBanners` so
+  // `SessionChatView` & `SessionMessageList` perform 0 renders while a turn runs silently.
 
   useEffect(() => {
+    if (!effectiveVisible) return;
     if (messageState.key !== sessionKey) return;
     const targetSeq = computeAutoMarkReadSeq({
       session,
@@ -807,6 +881,7 @@ export function useSessionLiveSync({
     };
   }, [
     client,
+    effectiveVisible,
     messageState,
     session.agent_type,
     session.content_hash,
@@ -850,9 +925,9 @@ export function useSessionLiveSync({
         status: summaryStatus,
         hasPendingInteractions: pendingInteractions.length > 0,
         lastSignalAtSec,
-        nowSec,
+        nowSec: Math.floor(Date.now() / 1000),
       }),
-    [summaryStatus, pendingInteractions.length, lastSignalAtSec, nowSec]
+    [summaryStatus, pendingInteractions.length, lastSignalAtSec]
   );
 
   const handleDismissError = useCallback(async () => {
@@ -949,6 +1024,7 @@ export function useSessionLiveSync({
     effectiveErrorMsg,
     effectiveErrorAt,
     dismissBusy,
+    lastSignalAtSec,
     stallState,
     handleDismissError,
   };

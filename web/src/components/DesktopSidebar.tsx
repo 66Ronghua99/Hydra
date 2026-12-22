@@ -44,7 +44,7 @@ interface Props {
   onSelectSession: (s: SessionSummary) => void;
 }
 
-export function DesktopSidebar({
+function DesktopSidebarInner({
   machines,
   sessions,
   actionableCount,
@@ -537,3 +537,5 @@ export function DesktopSidebar({
     </aside>
   );
 }
+
+export const DesktopSidebar = React.memo(DesktopSidebarInner);

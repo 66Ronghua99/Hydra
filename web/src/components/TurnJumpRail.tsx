@@ -3,6 +3,7 @@ import { ArrowDownToLine, ArrowUpToLine, History, X } from "lucide-react";
 import type { ContentMessage } from "@hydra/protocol";
 import { formatRelativeTime } from "../views/sorting.js";
 import { translate, useTranslation, type Locale } from "../i18n/index.js";
+import { useTabVisibility } from "../workbench/tabVisibilityContext.js";
 
 export interface TurnJumpItem {
   index: number;
@@ -61,7 +62,7 @@ export function sampleCollapsedTicks(
     .map((idx) => turns[idx]);
 }
 
-export function TurnJumpRail({
+function TurnJumpRailInner({
   turns,
   activeTurnSeq,
   onJumpToTurn,
@@ -69,6 +70,7 @@ export function TurnJumpRail({
   onJumpBottom,
 }: Props) {
   const { t, locale } = useTranslation();
+  const isTabVisible = useTabVisibility();
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
@@ -77,7 +79,14 @@ export function TurnJumpRail({
   const wasOpenRef = useRef(false);
 
   useEffect(() => {
-    if (!open) return;
+    if (!isTabVisible) {
+      wasOpenRef.current = false;
+      setOpen(false);
+    }
+  }, [isTabVisible]);
+
+  useEffect(() => {
+    if (!open || !isTabVisible) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setOpen(false);
@@ -96,9 +105,13 @@ export function TurnJumpRail({
       document.removeEventListener("mousedown", onPointerDown);
       document.removeEventListener("touchstart", onPointerDown);
     };
-  }, [open]);
+  }, [open, isTabVisible]);
 
   useEffect(() => {
+    if (!isTabVisible) {
+      wasOpenRef.current = false;
+      return;
+    }
     if (open) {
       const target = activeItemRef.current ?? firstItemRef.current;
       if (target) {
@@ -109,7 +122,7 @@ export function TurnJumpRail({
       triggerRef.current?.focus();
     }
     wasOpenRef.current = open;
-  }, [open]);
+  }, [open, isTabVisible]);
 
   if (turns.length < 2) return null;
 
@@ -242,3 +255,5 @@ export function TurnJumpRail({
     </div>
   );
 }
+
+export const TurnJumpRail = React.memo(TurnJumpRailInner);

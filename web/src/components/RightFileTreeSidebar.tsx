@@ -153,7 +153,7 @@ export interface RightFileTreeSidebarProps {
   initialSwitcherOpen?: boolean;
 }
 
-export function RightFileTreeSidebar({
+function RightFileTreeSidebarInner({
   client,
   resolvedContext,
   availableProjects,
@@ -738,3 +738,5 @@ export function RightFileTreeSidebar({
     </aside>
   );
 }
+
+export const RightFileTreeSidebar = React.memo(RightFileTreeSidebarInner);

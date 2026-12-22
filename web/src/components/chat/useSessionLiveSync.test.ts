@@ -25,6 +25,7 @@ const hookHarness = vi.hoisted(() => ({
   effects: [] as Array<{ deps: unknown[] | undefined; fn: () => void | (() => void) }>,
   prevDeps: [] as Array<unknown[] | undefined>,
   cleanups: [] as Array<(() => void) | undefined>,
+  stateUpdates: 0,
 }));
 
 vi.mock("react", async (importOriginal) => {
@@ -35,10 +36,15 @@ vi.mock("react", async (importOriginal) => {
       hookHarness.slots.push(typeof init === "function" ? (init as () => unknown)() : init);
     }
     const setState = (next: unknown) => {
-      hookHarness.slots[idx] =
+      const prev = hookHarness.slots[idx];
+      const computed =
         typeof next === "function"
-          ? (next as (prev: unknown) => unknown)(hookHarness.slots[idx])
+          ? (next as (prev: unknown) => unknown)(prev)
           : next;
+      if (!Object.is(prev, computed)) {
+        hookHarness.slots[idx] = computed;
+        hookHarness.stateUpdates += 1;
+      }
     };
     return [hookHarness.slots[idx], setState];
   }) as unknown as typeof actual.useState;
@@ -108,6 +114,7 @@ function unmountHarness() {
   hookHarness.effects = [];
   hookHarness.prevDeps = [];
   hookHarness.cleanups = [];
+  hookHarness.stateUpdates = 0;
 }
 
 function createDeferred<T>() {
@@ -814,5 +821,126 @@ describe("useSessionLiveSync", () => {
     expect(
       initialConfigFromSummary({ ...base, permission_mode: "full-access" }).permission_mode
     ).toBe("full-access");
+  });
+
+  it("causes 0 state updates over 10s of healthy running idle time and rAF-batches rapid streaming live_update chunks", async () => {
+    vi.useFakeTimers();
+    const rafQueue: Array<() => void> = [];
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      rafQueue.push(() => cb(performance.now()));
+      return rafQueue.length;
+    });
+    vi.stubGlobal("cancelAnimationFrame", vi.fn());
+
+    const { client, emit } = makeMockClient();
+    const params = makeParams(client, {
+      session: makeSession({ status: "running" }),
+    });
+
+    renderHook(params);
+    await flushMicrotasks();
+    renderHook(params);
+
+    // Zero 1s nowSec timer updates during 10 seconds of healthy running state.
+    hookHarness.stateUpdates = 0;
+    vi.advanceTimersByTime(10_000);
+    expect(hookHarness.stateUpdates).toBe(0);
+
+    // Multiple streaming session.live_update chunks within one frame coalesce into 1 liveSegments update.
+    for (let i = 1; i <= 5; i++) {
+      emit({
+        type: "event",
+        machine_id: "m-1",
+        action: "session.live_update",
+        payload: {
+          agent_type: "agy",
+          session_id: "sess-1",
+          status: "running",
+          live_revision: i,
+          live_segments: [
+            {
+              segment_id: "seg-1",
+              status: "streaming",
+              markdown: `chunk-${i}`,
+              updated_at: 1_700_000_000 + i,
+            },
+          ],
+          config: mockConfig,
+          pending_interactions: [],
+        } satisfies SessionLiveState,
+      });
+    }
+    // Not flushed yet until the rAF tick fires.
+    expect(rafQueue.length).toBe(1);
+    const updatesBeforeRaf = hookHarness.stateUpdates;
+    rafQueue.shift()?.();
+    expect(hookHarness.stateUpdates - updatesBeforeRaf).toBeGreaterThanOrEqual(1);
+
+    const state = renderHook(params);
+    expect(state.projection.segments[0]?.markdown).toBe("chunk-5");
+
+    vi.unstubAllGlobals();
+  });
+
+  it("suppresses auto mark_read while keep-alive tab is hidden and marks read once when returning visible", async () => {
+    const { client, rpc } = makeMockClient();
+    const msgs: ContentMessage[] = [
+      { seq: 1, role: "user", markdown: "hello", timestamp: 1, origin: "remote" },
+      { seq: 2, role: "assistant", markdown: "world", timestamp: 2, origin: "local" },
+      { seq: 3, role: "user", markdown: "follow up", timestamp: 3, origin: "remote" },
+      { seq: 4, role: "assistant", markdown: "background reply", timestamp: 4, origin: "local" },
+    ];
+    rpc.mockImplementation(async (_mid, action) => {
+      if (action === "read_messages") {
+        return { type: "rpc_response", payload: { messages: msgs } };
+      }
+      if (action === "get_session_live_state") {
+        return {
+          type: "rpc_response",
+          payload: {
+            agent_type: "agy",
+            session_id: "sess-1",
+            status: "idle",
+            config: mockConfig,
+            pending_interactions: [],
+          } satisfies SessionLiveState,
+        };
+      }
+      return { type: "rpc_response", payload: { ok: true } };
+    });
+
+    const unreadSession = makeSession({
+      status: "idle",
+      has_unread: true,
+      last_content_seq: 4,
+      last_read_seq: 2,
+      content_hash: "hash-4",
+    });
+
+    // Render hidden keep-alive tab: messages load, but mark_read MUST NOT fire.
+    const hiddenParams = makeParams(client, {
+      session: unreadSession,
+      isVisible: false,
+    });
+    renderHook(hiddenParams);
+    await flushMicrotasks();
+    renderHook(hiddenParams);
+    await flushMicrotasks();
+
+    const markReadCallsWhileHidden = rpc.mock.calls.filter(([, action]) => action === "mark_read");
+    expect(markReadCallsWhileHidden).toHaveLength(0);
+
+    // Switch tab back to visible: mark_read fires immediately once with seq=4.
+    const visibleParams = { ...hiddenParams, isVisible: true };
+    renderHook(visibleParams);
+    await flushMicrotasks();
+
+    const markReadCallsAfterReturn = rpc.mock.calls.filter(([, action]) => action === "mark_read");
+    expect(markReadCallsAfterReturn).toHaveLength(1);
+    expect(markReadCallsAfterReturn[0]?.[2]).toMatchObject({
+      agent: "agy",
+      session_id: "sess-1",
+      seq: 4,
+    });
   });
 });
