@@ -344,7 +344,7 @@ export function HeadlessLoginModal({
   return (
     <div
       ref={modalRef}
-      className="fixed inset-0 z-[60] flex items-end sm:items-center justify-center bg-overlay backdrop-blur-xs p-0 sm:p-4"
+      className="fixed inset-0 z-[60] flex items-end sm:items-center justify-center bg-overlay p-0 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-label={

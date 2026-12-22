@@ -13,6 +13,8 @@ import {
 import { executeSessionTeardown } from "../App.js";
 import {
   applyPendingPinOverridesToList,
+  areMachineListsEqual,
+  areSessionListsEqual,
   createPinMutationController,
   isCoworkerOrWorkroomEvent,
   isFullSessionSummary,
@@ -757,5 +759,44 @@ describe("pending pin override shielding & createPinMutationController", () => {
     expect(onError).not.toHaveBeenCalled();
     expect(onRevert).not.toHaveBeenCalled();
     expect(controller.getOverridesForEvent().size).toBe(0);
+  });
+});
+
+describe("areMachineListsEqual & areSessionListsEqual (PR-F2 reconcile dedupe)", () => {
+  it("returns true for structurally identical machine lists and false on any field change", () => {
+    const a = [makeMachine({ machine_id: "m-1", online: true, mode: "control" })];
+    const b = [makeMachine({ machine_id: "m-1", online: true, mode: "control" })];
+    expect(areMachineListsEqual(a, b)).toBe(true);
+    expect(
+      areMachineListsEqual(a, [makeMachine({ machine_id: "m-1", online: false, mode: "control" })])
+    ).toBe(false);
+    expect(
+      areMachineListsEqual(a, [makeMachine({ machine_id: "m-1", online: true, mode: "readonly" })])
+    ).toBe(false);
+    expect(areMachineListsEqual(a, [...b, makeMachine({ machine_id: "m-2" })])).toBe(false);
+  });
+
+  it("returns true for structurally identical session lists and false on unread/status/title change", () => {
+    const a = [
+      makeSession({ session_id: "s-1", title: "Alpha", status: "idle", has_unread: false }),
+      makeSession({ session_id: "s-2", title: "Beta", status: "running", has_unread: true }),
+    ];
+    const b = [
+      makeSession({ session_id: "s-1", title: "Alpha", status: "idle", has_unread: false }),
+      makeSession({ session_id: "s-2", title: "Beta", status: "running", has_unread: true }),
+    ];
+    expect(areSessionListsEqual(a, b)).toBe(true);
+    expect(
+      areSessionListsEqual(a, [
+        makeSession({ session_id: "s-1", title: "Alpha", status: "idle", has_unread: true }),
+        b[1]!,
+      ])
+    ).toBe(false);
+    expect(
+      areSessionListsEqual(a, [
+        b[0]!,
+        makeSession({ session_id: "s-2", title: "Beta updated", status: "running", has_unread: true }),
+      ])
+    ).toBe(false);
   });
 });

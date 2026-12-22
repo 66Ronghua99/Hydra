@@ -135,6 +135,9 @@ type WorkroomSummary struct {
 	CompletionSummary         string                   `json:"completion_summary,omitempty"`
 	Members                   []WorkroomMember         `json:"members"`
 	MessageCount              int                      `json:"message_count"`
+	FeedEpochMsgID            int64                    `json:"feed_epoch_msg_id,omitempty"`
+	FeedEpochCount            int                      `json:"feed_epoch_count,omitempty"`
+	EarlierMessageCount       int                      `json:"earlier_message_count,omitempty"`
 	CreatedAt                 int64                    `json:"created_at"`
 	UpdatedAt                 int64                    `json:"updated_at"`
 	ArchivedAt                int64                    `json:"archived_at,omitempty"`
@@ -200,13 +203,15 @@ type GetWorkroomRequest struct {
 	BeforeMsgID int64  `json:"before_msg_id,omitempty"`
 	AfterMsgID  int64  `json:"after_msg_id,omitempty"`
 	Limit       int    `json:"limit,omitempty"`
+	Scope       string `json:"scope,omitempty"` // "" | "current_epoch" (default) | "all"
 }
 
 // GetWorkroomResponse returns a Workroom summary along with its messages and pagination flag.
 type GetWorkroomResponse struct {
-	Workroom WorkroomSummary   `json:"workroom"`
-	Messages []WorkroomMessage `json:"messages"`
-	HasMore  bool              `json:"has_more"`
+	Workroom           WorkroomSummary   `json:"workroom"`
+	Messages           []WorkroomMessage `json:"messages"`
+	HasMore            bool              `json:"has_more"`
+	ReferencedMessages []WorkroomMessage `json:"referenced_messages,omitempty"`
 }
 
 // --- Write RPC Request/Response pairs ---
@@ -518,13 +523,14 @@ type RefreshWorkroomAllRequest struct {
 
 // RefreshWorkroomAllResponse returns per-member refresh dispositions and the latest Workroom snapshot.
 type RefreshWorkroomAllResponse struct {
-	OK         bool            `json:"ok"`
-	Mode       string          `json:"mode,omitempty"`
-	WrappingUp []string        `json:"wrapping_up,omitempty"`
-	Queued     []string        `json:"queued,omitempty"`
-	Reset      []string        `json:"reset,omitempty"`
-	Skipped    []string        `json:"skipped,omitempty"`
-	Workroom   WorkroomSummary `json:"workroom"`
+	OK               bool            `json:"ok"`
+	Mode             string          `json:"mode,omitempty"`
+	WrappingUp       []string        `json:"wrapping_up,omitempty"`
+	Queued           []string        `json:"queued,omitempty"`
+	Reset            []string        `json:"reset,omitempty"`
+	Skipped          []string        `json:"skipped,omitempty"`
+	EpochMarkerMsgID int64           `json:"epoch_marker_msg_id,omitempty"`
+	Workroom         WorkroomSummary `json:"workroom"`
 }
 
 // AbortWorkroomMemberRequest aborts an in-flight turn for a Workroom member.

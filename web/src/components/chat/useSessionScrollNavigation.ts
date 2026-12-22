@@ -61,9 +61,19 @@ export interface UseSessionScrollNavigationParams {
   isVisible?: boolean;
 }
 
+export interface SessionMessageVirtualizerBridge {
+  getVisibleIndexRange: () => { startIndex: number; endIndex: number } | null;
+  scrollToIndex: (
+    index: number,
+    opts?: { align?: "start" | "center" | "end" | "auto"; behavior?: "auto" | "smooth" }
+  ) => void;
+  measure: () => void;
+}
+
 export interface UseSessionScrollNavigationResult {
   scrollContainerRef: React.RefObject<HTMLDivElement | null>;
   userMsgRefs: React.RefObject<Map<number, HTMLDivElement>>;
+  virtualizerBridgeRef: React.RefObject<SessionMessageVirtualizerBridge | null>;
   turnJumpItems: TurnJumpItem[];
   activeTurnSeq: number | null;
   highlightedTurnSeq: number | null;
@@ -76,6 +86,7 @@ export interface UseSessionScrollNavigationResult {
   jumpToTurn: (seq: number) => void;
   jumpToTop: () => void;
   markOwnSendScroll: (scrollNow?: boolean) => void;
+  notifyVirtualSizeChange: () => void;
 }
 
 export function useSessionScrollNavigation({
@@ -96,7 +107,11 @@ export function useSessionScrollNavigation({
   const [activeTurnSeq, setActiveTurnSeq] = useState<number | null>(null);
   const [highlightedTurnSeq, setHighlightedTurnSeq] = useState<number | null>(null);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const jumpRefineRafRef = useRef<number | null>(null);
   const userMsgRefs = useRef<Map<number, HTMLDivElement>>(new Map());
+  const virtualizerBridgeRef = useRef<SessionMessageVirtualizerBridge | null>(null);
+  const messagesRef = useRef<ContentMessage[]>(messages);
+  messagesRef.current = messages;
 
   // Smart scroll tracking: instant jump on initial load, smooth follow only when near bottom.
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
@@ -112,7 +127,14 @@ export function useSessionScrollNavigation({
       const el = scrollContainerRef.current;
       if (!el || !effectiveVisibleRef.current) return;
       if (behavior === "instant") {
-        programmaticBottomScrollUntilRef.current = 0;
+        programmaticBottomScrollUntilRef.current = virtualizerBridgeRef.current
+          ? Date.now() + 180
+          : 0;
+        if (virtualizerBridgeRef.current && messagesRef.current.length > 0) {
+          virtualizerBridgeRef.current.scrollToIndex(messagesRef.current.length - 1, {
+            align: "end",
+          });
+        }
         el.scrollTop = el.scrollHeight;
         isNearBottomRef.current = true;
         setShowJumpLatest((prev) => (prev ? false : prev));
@@ -127,6 +149,16 @@ export function useSessionScrollNavigation({
     },
     []
   );
+
+  const notifyVirtualSizeChange = useCallback(() => {
+    if (!effectiveVisibleRef.current || !isNearBottomRef.current) return;
+    const el = scrollContainerRef.current;
+    if (!el || (el.clientHeight === 0 && el.scrollHeight === 0)) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distanceFromBottom > 1) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, []);
 
   const handleUserScrollInterrupt = useCallback(
     (e?: React.WheelEvent<HTMLDivElement> | React.TouchEvent<HTMLDivElement>) => {
@@ -151,6 +183,19 @@ export function useSessionScrollNavigation({
     [messages, locale]
   );
 
+  const turnMessageIndexBySeq = useMemo(() => {
+    const map = new Map<number, number>();
+    for (let i = 0; i < messages.length; i++) {
+      const m = messages[i]!;
+      if (m.role === "user") {
+        map.set(m.seq, i);
+      }
+    }
+    return map;
+  }, [messages]);
+  const turnMessageIndexBySeqRef = useRef(turnMessageIndexBySeq);
+  turnMessageIndexBySeqRef.current = turnMessageIndexBySeq;
+
   const updateActiveTurnFromScroll = useCallback(() => {
     if (!effectiveVisibleRef.current) return;
     const container = scrollContainerRef.current;
@@ -168,6 +213,29 @@ export function useSessionScrollNavigation({
       setActiveTurnSeq((prev) => (prev === lastSeq ? prev : lastSeq));
       return;
     }
+
+    // O(1) virtualizer path: zero `getBoundingClientRect()` DOM reflows during scrolling.
+    const bridge = virtualizerBridgeRef.current;
+    if (bridge) {
+      const range = bridge.getVisibleIndexRange();
+      if (range) {
+        const indexMap = turnMessageIndexBySeqRef.current;
+        let activeSeq = turnJumpItems[0].seq;
+        for (let i = 0; i < turnJumpItems.length; i++) {
+          const turn = turnJumpItems[i]!;
+          const msgIdx = indexMap.get(turn.seq);
+          if (msgIdx !== undefined && msgIdx <= range.startIndex) {
+            activeSeq = turn.seq;
+          } else if (msgIdx !== undefined) {
+            break;
+          }
+        }
+        setActiveTurnSeq((prev) => (prev === activeSeq ? prev : activeSeq));
+        return;
+      }
+    }
+
+    // Non-virtualized fallback (Node unit tests).
     const containerRect = container.getBoundingClientRect();
     const thresholdY = containerRect.top + 80;
     let activeSeq = turnJumpItems[0].seq;
@@ -212,15 +280,34 @@ export function useSessionScrollNavigation({
 
   const jumpToTurn = useCallback((seq: number) => {
     const container = scrollContainerRef.current;
-    const el = userMsgRefs.current.get(seq);
-    if (!container || !el) return;
-    const containerRect = container.getBoundingClientRect();
-    const elRect = el.getBoundingClientRect();
-    const targetTop = Math.max(0, container.scrollTop + (elRect.top - containerRect.top) - 16);
+    if (!container) return;
     programmaticBottomScrollUntilRef.current = 0;
     pendingOwnSendScrollRef.current = false;
     isNearBottomRef.current = false;
-    container.scrollTo({ top: targetTop, behavior: "smooth" });
+
+    const bridge = virtualizerBridgeRef.current;
+    const msgIdx = turnMessageIndexBySeqRef.current.get(seq);
+    if (bridge && msgIdx !== undefined) {
+      // Two-pass scrollToIndex settles cleanly even when target turn was unmounted/unmeasured.
+      bridge.scrollToIndex(msgIdx, { align: "start" });
+      if (jumpRefineRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(jumpRefineRafRef.current);
+      }
+      if (typeof requestAnimationFrame === "function") {
+        jumpRefineRafRef.current = requestAnimationFrame(() => {
+          jumpRefineRafRef.current = null;
+          virtualizerBridgeRef.current?.scrollToIndex(msgIdx, { align: "start" });
+        });
+      }
+    } else {
+      const el = userMsgRefs.current.get(seq);
+      if (!el) return;
+      const containerRect = container.getBoundingClientRect();
+      const elRect = el.getBoundingClientRect();
+      const targetTop = Math.max(0, container.scrollTop + (elRect.top - containerRect.top) - 16);
+      container.scrollTo({ top: targetTop, behavior: "smooth" });
+    }
+
     setActiveTurnSeq(seq);
     setHighlightedTurnSeq(seq);
     if (highlightTimerRef.current !== null) {
@@ -286,6 +373,10 @@ export function useSessionScrollNavigation({
       ) {
         cancelAnimationFrame(visibilityRestoreRafRef.current);
         visibilityRestoreRafRef.current = null;
+      }
+      if (jumpRefineRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(jumpRefineRafRef.current);
+        jumpRefineRafRef.current = null;
       }
     };
   }, []);
@@ -368,6 +459,7 @@ export function useSessionScrollNavigation({
   return {
     scrollContainerRef,
     userMsgRefs,
+    virtualizerBridgeRef,
     turnJumpItems,
     activeTurnSeq,
     highlightedTurnSeq,
@@ -378,5 +470,6 @@ export function useSessionScrollNavigation({
     jumpToTurn,
     jumpToTop,
     markOwnSendScroll,
+    notifyVirtualSizeChange,
   };
 }

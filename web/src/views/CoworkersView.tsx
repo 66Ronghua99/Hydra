@@ -217,6 +217,8 @@ function CoworkersViewInner({
     selectedWorkroomId,
     selectedWorkroom,
     messages,
+    referencedMessagesById,
+    historyExpanded,
     hasMoreMessages,
     loadingRoom,
     loadingMoreMessages,
@@ -226,6 +228,7 @@ function CoworkersViewInner({
     loadAll,
     loadWorkroomDetail,
     handleLoadMoreMessages,
+    handleCollapseHistory,
     handleWorkroomUpdated,
     handleMessagePosted,
     handleWorkroomCreated,
@@ -932,10 +935,13 @@ function CoworkersViewInner({
                           machineId={activeMachineId}
                           workroom={selectedWorkroom}
                           messages={messages}
+                          referencedMessagesById={referencedMessagesById}
+                          historyExpanded={historyExpanded}
                           hasMore={hasMoreMessages}
                           loadingMore={loadingMoreMessages}
                           writesDisabled={writesDisabled}
                           onLoadMore={handleLoadMoreFeed}
+                          onCollapseHistory={handleCollapseHistory}
                           onMessagePosted={handleMessagePosted}
                           onWorkroomUpdated={handleWorkroomUpdated}
                           onOpenFileLink={handleOpenFeedFileLink}

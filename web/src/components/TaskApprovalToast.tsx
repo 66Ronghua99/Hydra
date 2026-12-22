@@ -43,7 +43,7 @@ export function TaskApprovalToast({ toasts, onViewTasks, onDismiss }: Props) {
           key={toast.id}
           role="status"
           data-testid={`task-approval-toast-${toast.id}`}
-          className="pointer-events-auto rounded-xl border border-warning-line bg-surface/95 backdrop-blur-md p-3 shadow-2xl space-y-2"
+          className="pointer-events-auto rounded-xl border border-warning-line bg-surface p-3 shadow-2xl space-y-2"
         >
           <div className="flex items-start justify-between gap-2">
             <div className="flex items-center gap-1.5 min-w-0">

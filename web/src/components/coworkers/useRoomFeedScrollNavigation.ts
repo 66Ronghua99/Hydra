@@ -21,8 +21,19 @@ import { useTabVisibility } from "../../workbench/tabVisibilityContext.js";
 const useIsomorphicLayoutEffect =
   typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
+export interface RoomFeedVirtualizerBridge {
+  getVisibleIndexRange: () => { startIndex: number; endIndex: number } | null;
+  getFirstVisibleAnchor: () => { msgId: number; offsetInItem: number } | null;
+  scrollToIndex: (
+    index: number,
+    opts?: { align?: "start" | "center" | "end" | "auto"; behavior?: "auto" | "smooth" }
+  ) => void;
+  measure: () => void;
+}
+
 export interface UseRoomFeedScrollNavigationOptions {
   roomId: string;
+  feedEpochMsgId?: number;
   messages: ReadonlyArray<WorkroomMessage>;
   loadingMore: boolean;
   onLoadMore?: () => void;
@@ -33,6 +44,7 @@ export interface UseRoomFeedScrollNavigationOptions {
 export interface RoomFeedScrollNavigation {
   timelineRef: React.MutableRefObject<HTMLDivElement | null>;
   msgNodeRefs: React.MutableRefObject<Map<number, HTMLElement>>;
+  virtualizerBridgeRef: React.MutableRefObject<RoomFeedVirtualizerBridge | null>;
   showJumpBottom: boolean;
   activeOwnerMsgId: number | null;
   activeOwnerIndex: number;
@@ -46,10 +58,14 @@ export interface RoomFeedScrollNavigation {
   ) => void;
   handleLoadMoreClick: () => void;
   jumpToOwnerMessage: (direction: "prev" | "next") => void;
+  jumpToMessageById: (msgId: number) => boolean;
+  resetForHistoryCollapse: () => void;
+  notifyVirtualSizeChange: () => void;
 }
 
 export function useRoomFeedScrollNavigation({
   roomId,
+  feedEpochMsgId = 0,
   messages,
   loadingMore,
   onLoadMore,
@@ -61,6 +77,9 @@ export function useRoomFeedScrollNavigation({
   effectiveVisibleRef.current = effectiveVisible;
   const wasVisibleRef = useRef(effectiveVisible);
   const visibilityRestoreRafRef = useRef<number | null>(null);
+  const jumpRefineRafRef = useRef<number | null>(null);
+  const prependRefineRafRef = useRef<number | null>(null);
+  const virtualizerBridgeRef = useRef<RoomFeedVirtualizerBridge | null>(null);
   const [showJumpBottom, setShowJumpBottom] = useState(false);
   const [activeOwnerMsgId, setActiveOwnerMsgId] = useState<number | null>(null);
   const [highlightedOwnerMsgId, setHighlightedOwnerMsgId] = useState<number | null>(null);
@@ -69,6 +88,8 @@ export function useRoomFeedScrollNavigation({
   const msgNodeRefs = useRef<Map<number, HTMLElement>>(new Map());
   const activeRoomIdRef = useRef<string>(roomId);
   activeRoomIdRef.current = roomId;
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
   const unmountedRef = useRef<boolean>(false);
   const isNearBottomRef = useRef<boolean>(true);
   const needsInitialScrollRef = useRef<boolean>(true);
@@ -76,11 +97,17 @@ export function useRoomFeedScrollNavigation({
   const programmaticJumpUntilRef = useRef<number>(0);
   const programmaticBottomScrollUntilRef = useRef<number>(0);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const prevEpochRef = useRef<{ roomId: string; epochMsgId: number }>({
+    roomId,
+    epochMsgId: feedEpochMsgId,
+  });
   const prependAnchorRef = useRef<{
     roomId: string;
     prevScrollHeight: number;
     prevScrollTop: number;
     prevFirstId: number | null;
+    anchorMsgId?: number;
+    offsetInItem?: number;
   } | null>(null);
   const lastKnownMetricsRef = useRef<{
     roomId: string;
@@ -119,6 +146,14 @@ export function useRoomFeedScrollNavigation({
         cancelAnimationFrame(visibilityRestoreRafRef.current);
         visibilityRestoreRafRef.current = null;
       }
+      if (jumpRefineRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(jumpRefineRafRef.current);
+        jumpRefineRafRef.current = null;
+      }
+      if (prependRefineRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(prependRefineRafRef.current);
+        prependRefineRafRef.current = null;
+      }
       clearHighlightTimer();
     };
   }, [clearHighlightTimer]);
@@ -127,6 +162,16 @@ export function useRoomFeedScrollNavigation({
     () => getOwnerAddressedMessageIds(messages),
     [messages]
   );
+
+  const messageIndexById = useMemo(() => {
+    const map = new Map<number, number>();
+    for (let i = 0; i < messages.length; i++) {
+      map.set(messages[i]!.id, i);
+    }
+    return map;
+  }, [messages]);
+  const messageIndexByIdRef = useRef(messageIndexById);
+  messageIndexByIdRef.current = messageIndexById;
 
   const activeOwnerIndex = useMemo(
     () => (activeOwnerMsgId !== null ? ownerMessageIds.indexOf(activeOwnerMsgId) : -1),
@@ -143,10 +188,11 @@ export function useRoomFeedScrollNavigation({
       if (nearBottom) {
         programmaticBottomScrollUntilRef.current = 0;
         isNearBottomRef.current = true;
-        setShowJumpBottom(false);
+        setShowJumpBottom((prev) => (prev ? false : prev));
       } else if (!bottomScrollLocked) {
         isNearBottomRef.current = false;
-        setShowJumpBottom(shouldShowFeedJumpBottom(el, FEED_BOTTOM_STICKY_PX));
+        const nextShow = shouldShowFeedJumpBottom(el, FEED_BOTTOM_STICKY_PX);
+        setShowJumpBottom((prev) => (prev === nextShow ? prev : nextShow));
       }
       lastKnownMetricsRef.current = {
         roomId: activeRoomIdRef.current,
@@ -156,9 +202,37 @@ export function useRoomFeedScrollNavigation({
 
       if (!allowActiveUpdate) return;
       if (ownerMessageIds.length === 0) {
-        setActiveOwnerMsgId(null);
+        setActiveOwnerMsgId((prev) => (prev === null ? prev : null));
         return;
       }
+
+      // O(1) virtualizer path: zero `getBoundingClientRect()` DOM reflows on scroll.
+      const bridge = virtualizerBridgeRef.current;
+      if (bridge) {
+        const range = bridge.getVisibleIndexRange();
+        if (!range) return;
+        const idxMap = messageIndexByIdRef.current;
+        const visibleIds: number[] = [];
+        for (let i = 0; i < ownerMessageIds.length; i++) {
+          const id = ownerMessageIds[i]!;
+          const idx = idxMap.get(id);
+          if (idx !== undefined && idx >= range.startIndex && idx <= range.endIndex) {
+            visibleIds.push(id);
+          }
+        }
+        if (visibleIds.length === 0) {
+          setActiveOwnerMsgId((prev) => (prev === null ? prev : null));
+          return;
+        }
+        setActiveOwnerMsgId((prev) => {
+          if (prev !== null && visibleIds.includes(prev)) {
+            return prev;
+          }
+          return visibleIds[visibleIds.length - 1] ?? null;
+        });
+        return;
+      }
+
       const viewport = computeOwnerViewportState(
         el.getBoundingClientRect(),
         ownerMessageIds,
@@ -188,9 +262,16 @@ export function useRoomFeedScrollNavigation({
         setActiveOwnerMsgId(null);
       }
       programmaticBottomScrollUntilRef.current =
-        behavior === "smooth" ? Date.now() + FEED_BOTTOM_SMOOTH_LOCK_MS : 0;
+        behavior === "smooth"
+          ? Date.now() + FEED_BOTTOM_SMOOTH_LOCK_MS
+          : Date.now() + 180;
       isNearBottomRef.current = true;
       setShowJumpBottom(false);
+      if (behavior === "instant" && virtualizerBridgeRef.current && messagesRef.current.length > 0) {
+        virtualizerBridgeRef.current.scrollToIndex(messagesRef.current.length - 1, {
+          align: "end",
+        });
+      }
       scrollContainerTo(el, el.scrollHeight, behavior);
       lastKnownMetricsRef.current = {
         roomId: activeRoomIdRef.current,
@@ -200,6 +281,28 @@ export function useRoomFeedScrollNavigation({
     },
     []
   );
+
+  // Re-pin to exact bottom when TanStack Virtual measures newly mounted tail
+  // cards (initial open, perspective switch, or live message growth) while the
+  // user is already pinned at bottom. Never yanks when scrolled up, prepending
+  // older history, or during a programmatic @owner/ref jump.
+  const notifyVirtualSizeChange = useCallback(() => {
+    if (!effectiveVisibleRef.current) return;
+    if (prependAnchorRef.current) return;
+    if (Date.now() < programmaticJumpUntilRef.current) return;
+    if (!isNearBottomRef.current) return;
+    const el = timelineRef.current;
+    if (!el || (el.clientHeight === 0 && el.scrollHeight === 0)) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distanceFromBottom > 1) {
+      el.scrollTop = el.scrollHeight;
+      lastKnownMetricsRef.current = {
+        roomId: activeRoomIdRef.current,
+        scrollHeight: el.scrollHeight,
+        scrollTop: el.scrollTop,
+      };
+    }
+  }, []);
 
   const markPendingOwnSendScroll = useCallback(() => {
     pendingOwnSendScrollRef.current = true;
@@ -233,42 +336,26 @@ export function useRoomFeedScrollNavigation({
     if (!onLoadMore || loadingMore) return;
     const el = timelineRef.current;
     if (el) {
+      const virtualAnchor = virtualizerBridgeRef.current?.getFirstVisibleAnchor() ?? null;
       prependAnchorRef.current = {
         roomId: activeRoomIdRef.current,
         prevScrollHeight: el.scrollHeight,
         prevScrollTop: el.scrollTop,
-        prevFirstId: messages[0]?.id ?? null,
+        prevFirstId: messagesRef.current[0]?.id ?? null,
+        anchorMsgId: virtualAnchor?.msgId,
+        offsetInItem: virtualAnchor?.offsetInItem,
       };
     }
     onLoadMore();
-  }, [onLoadMore, loadingMore, messages]);
+  }, [onLoadMore, loadingMore]);
 
-  const jumpToOwnerMessage = useCallback(
-    (direction: "prev" | "next") => {
-      if (ownerMessageIds.length === 0) return;
-      const container = timelineRef.current;
-      const viewport = container
-        ? computeOwnerViewportState(
-            container.getBoundingClientRect(),
-            ownerMessageIds,
-            (id) => msgNodeRefs.current.get(id)?.getBoundingClientRect()
-          )
-        : null;
-      const activeLocked = Date.now() < programmaticJumpUntilRef.current;
-      const resolved = resolveNextOwnerJumpId({
-        ownerMessageIds,
-        direction,
-        activeId: activeOwnerMsgId,
-        viewport,
-        activeLocked,
-      });
-      if (!resolved) return;
-
-      const targetId = resolved.targetId;
+  const jumpToMessageById = useCallback(
+    (targetId: number): boolean => {
+      const targetIdx = messageIndexByIdRef.current.get(targetId);
+      if (targetIdx === undefined) return false;
       const targetRoomId = activeRoomIdRef.current;
       programmaticBottomScrollUntilRef.current = 0;
       programmaticJumpUntilRef.current = Date.now() + OWNER_JUMP_PROGRAMMATIC_LOCK_MS;
-      setActiveOwnerMsgId(targetId);
 
       clearHighlightTimer();
       setHighlightedOwnerMsgId(targetId);
@@ -277,6 +364,24 @@ export function useRoomFeedScrollNavigation({
         if (unmountedRef.current || activeRoomIdRef.current !== targetRoomId) return;
         setHighlightedOwnerMsgId((prev) => (prev === targetId ? null : prev));
       }, OWNER_JUMP_HIGHLIGHT_MS);
+
+      const bridge = virtualizerBridgeRef.current;
+      const container = timelineRef.current;
+      if (bridge) {
+        bridge.scrollToIndex(targetIdx, { align: "center" });
+        if (jumpRefineRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(jumpRefineRafRef.current);
+        }
+        if (typeof requestAnimationFrame === "function") {
+          jumpRefineRafRef.current = requestAnimationFrame(() => {
+            jumpRefineRafRef.current = null;
+            if (unmountedRef.current || activeRoomIdRef.current !== targetRoomId) return;
+            virtualizerBridgeRef.current?.scrollToIndex(targetIdx, { align: "center" });
+            syncViewportIndicators(false);
+          });
+        }
+        return true;
+      }
 
       const targetEl = msgNodeRefs.current.get(targetId);
       if (container && targetEl) {
@@ -307,9 +412,79 @@ export function useRoomFeedScrollNavigation({
           )
         );
       }
+      return true;
     },
-    [ownerMessageIds, activeOwnerMsgId, clearHighlightTimer]
+    [clearHighlightTimer, syncViewportIndicators]
   );
+
+  const jumpToOwnerMessage = useCallback(
+    (direction: "prev" | "next") => {
+      if (ownerMessageIds.length === 0) return;
+      const container = timelineRef.current;
+      const bridge = virtualizerBridgeRef.current;
+      let viewport: ReturnType<typeof computeOwnerViewportState> = null;
+      if (bridge) {
+        const range = bridge.getVisibleIndexRange();
+        if (range) {
+          const idxMap = messageIndexByIdRef.current;
+          const aboveIds: number[] = [];
+          const visibleIds: number[] = [];
+          const belowIds: number[] = [];
+          for (let i = 0; i < ownerMessageIds.length; i++) {
+            const id = ownerMessageIds[i]!;
+            const idx = idxMap.get(id);
+            if (idx === undefined) continue;
+            if (idx < range.startIndex) {
+              aboveIds.push(id);
+            } else if (idx > range.endIndex) {
+              belowIds.push(id);
+            } else {
+              visibleIds.push(id);
+            }
+          }
+          viewport = { aboveIds, visibleIds, belowIds };
+        }
+      } else if (container) {
+        viewport = computeOwnerViewportState(
+          container.getBoundingClientRect(),
+          ownerMessageIds,
+          (id) => msgNodeRefs.current.get(id)?.getBoundingClientRect()
+        );
+      }
+      const activeLocked = Date.now() < programmaticJumpUntilRef.current;
+      const resolved = resolveNextOwnerJumpId({
+        ownerMessageIds,
+        direction,
+        activeId: activeOwnerMsgId,
+        viewport,
+        activeLocked,
+      });
+      if (!resolved) return;
+      setActiveOwnerMsgId(resolved.targetId);
+      jumpToMessageById(resolved.targetId);
+    },
+    [ownerMessageIds, activeOwnerMsgId, jumpToMessageById]
+  );
+
+  const resetForHistoryCollapse = useCallback(() => {
+    clearHighlightTimer();
+    setHighlightedOwnerMsgId(null);
+    setActiveOwnerMsgId(null);
+    setShowJumpBottom(false);
+    isNearBottomRef.current = true;
+    prependAnchorRef.current = null;
+    virtualizerBridgeRef.current?.measure();
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => {
+        if (!unmountedRef.current && effectiveVisibleRef.current) {
+          virtualizerBridgeRef.current?.measure();
+          scrollToBottom("instant");
+        }
+      });
+    } else {
+      scrollToBottom("instant");
+    }
+  }, [clearHighlightTimer, scrollToBottom]);
 
   useEffect(() => {
     if (!loadingMore && prependAnchorRef.current?.roomId === roomId) {
@@ -334,7 +509,13 @@ export function useRoomFeedScrollNavigation({
     const roomChanged = prev.roomId !== roomId;
     const messagesMatchRoom = doMessagesMatchWorkroom(messages, roomId);
 
-    if (roomChanged) {
+    const epochAdvanced =
+      prevEpochRef.current.roomId === roomId &&
+      feedEpochMsgId > 0 &&
+      feedEpochMsgId > prevEpochRef.current.epochMsgId;
+    prevEpochRef.current = { roomId, epochMsgId: feedEpochMsgId };
+
+    if (roomChanged || epochAdvanced) {
       clearHighlightTimer();
       setHighlightedOwnerMsgId(null);
       setActiveOwnerMsgId(null);
@@ -346,6 +527,7 @@ export function useRoomFeedScrollNavigation({
       programmaticBottomScrollUntilRef.current = 0;
       prependAnchorRef.current = null;
       lastKnownMetricsRef.current = null;
+      virtualizerBridgeRef.current?.measure();
     }
 
     if (!messagesMatchRoom) {
@@ -386,9 +568,37 @@ export function useRoomFeedScrollNavigation({
                 ? {
                     prevScrollHeight: lastKnownMetricsRef.current.scrollHeight,
                     prevScrollTop: lastKnownMetricsRef.current.scrollTop,
+                    anchorMsgId: undefined,
+                    offsetInItem: undefined,
                   }
                 : null;
-          if (anchor) {
+          const bridge = virtualizerBridgeRef.current;
+          if (bridge && anchor?.anchorMsgId !== undefined) {
+            const targetIdx = messageIndexByIdRef.current.get(anchor.anchorMsgId);
+            if (targetIdx !== undefined) {
+              const offsetInItem = anchor.offsetInItem ?? 0;
+              const alignAnchor = () => {
+                bridge.scrollToIndex(targetIdx, { align: "start" });
+                if (offsetInItem > 0 && timelineRef.current) {
+                  timelineRef.current.scrollTop += offsetInItem;
+                }
+              };
+              alignAnchor();
+              if (
+                prependRefineRafRef.current !== null &&
+                typeof cancelAnimationFrame === "function"
+              ) {
+                cancelAnimationFrame(prependRefineRafRef.current);
+              }
+              if (typeof requestAnimationFrame === "function") {
+                prependRefineRafRef.current = requestAnimationFrame(() => {
+                  prependRefineRafRef.current = null;
+                  alignAnchor();
+                  syncViewportIndicators(false);
+                });
+              }
+            }
+          } else if (anchor) {
             const nextTop = computePrependScrollTop(
               anchor.prevScrollTop,
               anchor.prevScrollHeight,
@@ -429,7 +639,7 @@ export function useRoomFeedScrollNavigation({
       firstId,
       lastId,
     };
-  }, [effectiveVisible, roomId, messages, clearHighlightTimer, scrollToBottom, syncViewportIndicators]);
+  }, [effectiveVisible, roomId, feedEpochMsgId, messages, clearHighlightTimer, scrollToBottom, syncViewportIndicators]);
 
   // Restore sticky bottom immediately when a keep-alive Workroom tab transitions hidden -> visible.
   useEffect(() => {
@@ -466,6 +676,7 @@ export function useRoomFeedScrollNavigation({
   return {
     timelineRef,
     msgNodeRefs,
+    virtualizerBridgeRef,
     showJumpBottom,
     activeOwnerMsgId,
     activeOwnerIndex,
@@ -477,5 +688,8 @@ export function useRoomFeedScrollNavigation({
     handleUserScrollInterrupt,
     handleLoadMoreClick,
     jumpToOwnerMessage,
+    jumpToMessageById,
+    resetForHistoryCollapse,
+    notifyVirtualSizeChange,
   };
 }

@@ -320,4 +320,55 @@ describe("useSessionScrollNavigation", () => {
     expect(state.activeTurnSeq).toBeNull();
     expect(state.showJumpLatest).toBe(false);
   });
+
+  it("uses O(1) virtualizer bridge with zero getBoundingClientRect calls on scroll and jumps to unmounted turns", () => {
+    vi.useFakeTimers();
+    const msgs = makeMessages(50);
+    let state = renderHook({
+      sessionKey: "m1:agy:virt-1",
+      locale: "en",
+      messageState: { key: "m1:agy:virt-1", list: msgs },
+      messages: msgs,
+      visibleOptimisticUserMsgs: [],
+      displayTail: [],
+    });
+
+    const containerBcrSpy = vi.fn(() => ({ top: 100 }));
+    const nodeBcrSpy = vi.fn(() => ({ top: 200 }));
+    const container = makeScrollContainer({ scrollHeight: 15000, scrollTop: 6000, clientHeight: 600 });
+    container.getBoundingClientRect = containerBcrSpy as unknown as typeof container.getBoundingClientRect;
+    state.scrollContainerRef.current = container;
+    state.userMsgRefs.current.set(1, {
+      getBoundingClientRect: nodeBcrSpy,
+    } as unknown as HTMLDivElement);
+
+    const scrollToIndex = vi.fn();
+    state.virtualizerBridgeRef.current = {
+      getVisibleIndexRange: () => ({ startIndex: 20, endIndex: 26 }),
+      scrollToIndex,
+      measure: vi.fn(),
+    };
+
+    // Scrolling updates activeTurnSeq from virtualizer index range with ZERO BCR calls.
+    state.handleScroll();
+    expect(containerBcrSpy).not.toHaveBeenCalled();
+    expect(nodeBcrSpy).not.toHaveBeenCalled();
+
+    state = renderHook({
+      sessionKey: "m1:agy:virt-1",
+      locale: "en",
+      messageState: { key: "m1:agy:virt-1", list: msgs },
+      messages: msgs,
+      visibleOptimisticUserMsgs: [],
+      displayTail: [],
+    });
+    // Index 20 corresponds to seq 21 (user turn)
+    expect(state.activeTurnSeq).toBe(21);
+
+    // Jumping to an unmounted historical turn (seq 5, index 4) delegates to bridge.scrollToIndex.
+    state.jumpToTurn(5);
+    expect(scrollToIndex).toHaveBeenCalledWith(4, { align: "start" });
+    expect(containerBcrSpy).not.toHaveBeenCalled();
+    expect(nodeBcrSpy).not.toHaveBeenCalled();
+  });
 });

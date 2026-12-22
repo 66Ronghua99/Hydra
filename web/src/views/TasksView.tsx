@@ -50,7 +50,11 @@ import {
 } from "../components/tasks/tasksSelectors.js";
 import { useTasksActions } from "../components/tasks/useTasksActions.js";
 import { useTasksData } from "../components/tasks/useTasksData.js";
-import { WorkflowGraphPanel } from "../components/tasks/workflow/WorkflowGraphPanel.js";
+const LazyWorkflowGraphPanel = React.lazy(() =>
+  import("../components/tasks/workflow/WorkflowGraphPanel.js").then((m) => ({
+    default: m.WorkflowGraphPanel,
+  }))
+);
 import {
   filterVisibleTaskScopes,
   formatDuration,
@@ -634,20 +638,31 @@ export function TasksView({
 
               {viewMode === "workflow" ? (
                 <div className="flex-1 min-h-0 flex flex-col">
-                  <WorkflowGraphPanel
-                    key="__global"
-                    machineId={machineId}
-                    tasks={scopedTasks}
-                    groups={scopedTaskGroups}
-                    hasActiveFilter={statusFilter !== "all"}
-                    includeProjectBadge
-                    busyAction={busyAction}
-                    onSelectTask={setDetailTaskId}
-                    onOpenBotSession={onOpenBotSession}
-                    onSignedAction={sendSigned}
-                    onCreateTask={() => setNewTaskDefaults({ scopeRoot: selectedScope })}
-                    onClearFilters={clearFilters}
-                  />
+                  <React.Suspense
+                    fallback={
+                      <div
+                        data-testid="workflow-graph-panel"
+                        className="flex-1 min-h-0 flex items-center justify-center text-xs text-fg-muted"
+                      >
+                        {t("common.loading")}
+                      </div>
+                    }
+                  >
+                    <LazyWorkflowGraphPanel
+                      key="__global"
+                      machineId={machineId}
+                      tasks={scopedTasks}
+                      groups={scopedTaskGroups}
+                      hasActiveFilter={statusFilter !== "all"}
+                      includeProjectBadge
+                      busyAction={busyAction}
+                      onSelectTask={setDetailTaskId}
+                      onOpenBotSession={onOpenBotSession}
+                      onSignedAction={sendSigned}
+                      onCreateTask={() => setNewTaskDefaults({ scopeRoot: selectedScope })}
+                      onClearFilters={clearFilters}
+                    />
+                  </React.Suspense>
                 </div>
               ) : (
                 <>
@@ -816,19 +831,30 @@ export function TasksView({
               {projectSubTab === "tasks" &&
                 (viewMode === "workflow" ? (
                   <div className="flex-1 min-h-0 flex flex-col">
-                    <WorkflowGraphPanel
-                      key={selectedScope}
-                      machineId={machineId}
-                      tasks={scopedTasks}
-                      groups={scopedTaskGroups}
-                      hasActiveFilter={statusFilter !== "all" || groupFilter !== "all"}
-                      busyAction={busyAction}
-                      onSelectTask={setDetailTaskId}
-                      onOpenBotSession={onOpenBotSession}
-                      onSignedAction={sendSigned}
-                      onCreateTask={() => setNewTaskDefaults({ scopeRoot: selectedScope })}
-                      onClearFilters={clearFilters}
-                    />
+                    <React.Suspense
+                      fallback={
+                        <div
+                          data-testid="workflow-graph-panel"
+                          className="flex-1 min-h-0 flex items-center justify-center text-xs text-fg-muted"
+                        >
+                          {t("common.loading")}
+                        </div>
+                      }
+                    >
+                      <LazyWorkflowGraphPanel
+                        key={selectedScope}
+                        machineId={machineId}
+                        tasks={scopedTasks}
+                        groups={scopedTaskGroups}
+                        hasActiveFilter={statusFilter !== "all" || groupFilter !== "all"}
+                        busyAction={busyAction}
+                        onSelectTask={setDetailTaskId}
+                        onOpenBotSession={onOpenBotSession}
+                        onSignedAction={sendSigned}
+                        onCreateTask={() => setNewTaskDefaults({ scopeRoot: selectedScope })}
+                        onClearFilters={clearFilters}
+                      />
+                    </React.Suspense>
                   </div>
                 ) : (
                   <TaskGroupsAndStandaloneSection

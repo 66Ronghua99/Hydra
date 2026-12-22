@@ -147,21 +147,66 @@ func (m *Manager) ListWorkrooms(_ context.Context, req protocol.ListWorkroomsReq
 }
 
 func (m *Manager) GetWorkroom(_ context.Context, req protocol.GetWorkroomRequest) (*protocol.GetWorkroomResponse, error) {
+	if req.BeforeMsgID < 0 {
+		return nil, fmt.Errorf("%w: before_msg_id must be >= 0", ErrInvalidInput)
+	}
+	if req.AfterMsgID < 0 {
+		return nil, fmt.Errorf("%w: after_msg_id must be >= 0", ErrInvalidInput)
+	}
+	scope := strings.TrimSpace(req.Scope)
+	switch scope {
+	case "", "current_epoch", "all":
+	default:
+		return nil, fmt.Errorf("%w: unsupported scope %q (want current_epoch or all)", ErrInvalidInput, req.Scope)
+	}
+
 	room, err := m.store.GetWorkroom(req.RoomID)
 	if err != nil {
 		return nil, err
 	}
-	msgs, hasMore, err := m.store.ListMessages(req.RoomID, req.BeforeMsgID, req.AfterMsgID, req.Limit)
+
+	var (
+		msgs    []protocol.WorkroomMessage
+		hasMore bool
+	)
+	if req.BeforeMsgID == 0 && req.AfterMsgID == 0 && scope != "all" && room.FeedEpochMsgID > 0 {
+		msgs, hasMore, err = m.store.ListMessagesInEpoch(req.RoomID, room.FeedEpochMsgID, req.Limit)
+	} else {
+		msgs, hasMore, err = m.store.ListMessages(req.RoomID, req.BeforeMsgID, req.AfterMsgID, req.Limit)
+	}
 	if err != nil {
 		return nil, err
 	}
 	if msgs == nil {
 		msgs = []protocol.WorkroomMessage{}
 	}
+
+	// Derive missing ref_msg_id targets strictly server-side from returned messages.
+	presentIDs := make(map[int64]struct{}, len(msgs))
+	for _, msg := range msgs {
+		presentIDs[msg.ID] = struct{}{}
+	}
+	var missingRefIDs []int64
+	for _, msg := range msgs {
+		if msg.RefMsgID > 0 {
+			if _, ok := presentIDs[msg.RefMsgID]; !ok {
+				missingRefIDs = append(missingRefIDs, msg.RefMsgID)
+			}
+		}
+	}
+	var refMsgs []protocol.WorkroomMessage
+	if len(missingRefIDs) > 0 {
+		refMsgs, err = m.store.ListReferencedMessagePreviews(req.RoomID, missingRefIDs)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	return &protocol.GetWorkroomResponse{
-		Workroom: room,
-		Messages: msgs,
-		HasMore:  hasMore,
+		Workroom:           room,
+		Messages:           msgs,
+		HasMore:            hasMore,
+		ReferencedMessages: refMsgs,
 	}, nil
 }
 
@@ -1048,13 +1093,26 @@ func (m *Manager) RefreshWorkroomAll(ctx context.Context, req protocol.RefreshWo
 	if room.Status == WorkroomStatusArchived {
 		return nil, fmt.Errorf("%w: workroom %q is archived", ErrConflict, req.RoomID)
 	}
+	trimmedNote := strings.TrimSpace(req.Note)
+	if len(trimmedNote) > MaxRefreshNoteBytes {
+		return nil, fmt.Errorf("%w: refresh note exceeds maximum length (%d > %d bytes)", ErrInvalidInput, len(trimmedNote), MaxRefreshNoteBytes)
+	}
+
+	// Atomically record room-level feed epoch marker BEFORE member refreshes so all
+	// member context_refresh rows deterministically land at id > epochMarkerID, and
+	// do not emitWorkroomMessage separately (broadcast atomically via emitWorkroomUpdated).
+	epochMarkerID, err := m.store.AdvanceFeedEpoch(room.ID, trimmedNote, m.nowTime().Unix())
+	if err != nil {
+		return nil, err
+	}
 
 	resp := &protocol.RefreshWorkroomAllResponse{
-		OK:   true,
-		Mode: mode,
+		OK:               true,
+		Mode:             mode,
+		EpochMarkerMsgID: epochMarkerID,
 	}
 	for _, member := range room.Members {
-		status, _, rerr := m.refreshSingleMember(ctx, room, member, mode, req.Note, "")
+		status, _, rerr := m.refreshSingleMember(ctx, room, member, mode, trimmedNote, "")
 		if rerr != nil {
 			return nil, rerr
 		}

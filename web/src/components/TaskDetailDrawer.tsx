@@ -413,7 +413,7 @@ export function TaskDetailDrawer({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex justify-end bg-overlay backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex justify-end bg-overlay"
       onClick={onClose}
     >
       <div

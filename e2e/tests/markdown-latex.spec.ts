@@ -16,7 +16,7 @@ test.describe("Suite: Markdown LaTeX Math Rendering & Lazy Loading", () => {
     const katexRequests: string[] = [];
     const onRequest = (req: { url(): string }) => {
       const url = req.url();
-      if (/katexLoader|KaTeX_/i.test(url)) {
+      if (/katexLoader|katex(?:-vendor)?-|KaTeX_/i.test(url)) {
         katexRequests.push(url);
       }
     };
@@ -63,7 +63,10 @@ test.describe("Suite: Markdown LaTeX Math Rendering & Lazy Loading", () => {
         .poll(() => katexRequests.some((u) => /katexLoader-.*\.js/i.test(u)))
         .toBe(true);
       await expect
-        .poll(() => katexRequests.some((u) => /katexLoader-.*\.css/i.test(u)))
+        .poll(() => katexRequests.some((u) => /katex(?:-vendor)?-.*\.js/i.test(u)))
+        .toBe(true);
+      await expect
+        .poll(() => katexRequests.some((u) => /(?:katexLoader|katex-vendor)-.*\.css/i.test(u)))
         .toBe(true);
 
       // Both user bubble and assistant reply render inline and display math via KaTeX.

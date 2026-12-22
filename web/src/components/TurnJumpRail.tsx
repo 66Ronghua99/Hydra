@@ -137,7 +137,7 @@ function TurnJumpRailInner({
         <div
           role="dialog"
           aria-label={t("chat.turnJump.dialogAria")}
-          className="pointer-events-auto w-64 sm:w-72 max-w-[78vw] max-h-[60vh] flex flex-col rounded-xl border border-line bg-surface/95 backdrop-blur-md shadow-2xl overflow-hidden"
+          className="pointer-events-auto w-64 sm:w-72 max-w-[78vw] max-h-[60vh] flex flex-col rounded-xl border border-line bg-surface shadow-2xl overflow-hidden"
         >
           <div className="shrink-0 flex items-center justify-between gap-2 border-b border-line-subtle px-3 py-2">
             <span className="text-[11px] font-semibold tracking-tight text-fg tabular-nums">
@@ -232,7 +232,7 @@ function TurnJumpRailInner({
         aria-label={t("chat.turnJump.triggerAria", { count: turns.length })}
         aria-expanded={open}
         title={t("chat.turnJump.triggerTitle", { count: turns.length })}
-        className={`pointer-events-auto group flex flex-col items-end justify-center gap-1.5 rounded-full border px-1.5 py-2.5 backdrop-blur-sm transition ${
+        className={`pointer-events-auto group flex flex-col items-end justify-center gap-1.5 rounded-full border px-1.5 py-2.5 transition ${
           open
             ? "border-accent-line bg-elevated/95 shadow-lg"
             : "border-line bg-surface/80 hover:bg-elevated/95 hover:border-line-strong"

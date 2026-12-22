@@ -3280,3 +3280,160 @@ describe("Pending prompt queue contracts", () => {
     );
   });
 });
+
+describe("PR-F2 protocol-ts NDJSON cursor & persistent IDB cache", () => {
+  it("parses multi-line and chunk-split NDJSON frames without losing lines", async () => {
+    const encoder = new TextEncoder();
+    const lines = Array.from({ length: 6 }, (_, i) =>
+      JSON.stringify({
+        machine_id: `m-${i}`,
+        data: {
+          mode: "control",
+          sessions: [{ session_id: `s-${i}`, title: `Session ${i}` }],
+        },
+      })
+    ).join("\n");
+    const payload = lines.replace("\n", "\n\n");
+    // Split at awkward mid-JSON boundaries (including trailing partial frame without newline)
+    const chunks = [
+      payload.slice(0, 37),
+      payload.slice(37, 190),
+      payload.slice(190, 310),
+      payload.slice(310),
+    ];
+    let idx = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (idx >= chunks.length) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(encoder.encode(chunks[idx++]!));
+      },
+    });
+
+    const fakeFetch = vi.fn(
+      async () =>
+        new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "application/x-ndjson" },
+        })
+    );
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = fakeFetch as unknown as typeof fetch;
+    try {
+      const client = new HydraClient("https://hub.example");
+      const received: string[] = [];
+      await client.streamSessions((machineId) => {
+        received.push(machineId);
+      });
+      expect(received).toEqual(["m-0", "m-1", "m-2", "m-3", "m-4", "m-5"]);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("reuses a single persistent IndexedDB connection per IDBFactory across save/load calls", async () => {
+    const storeMap = new Map<string, unknown>();
+    let openCalls = 0;
+    const fakeDb = {
+      objectStoreNames: { contains: () => true },
+      createObjectStore: () => ({}),
+      close: vi.fn(),
+      onclose: null as null | (() => void),
+      onversionchange: null as null | (() => void),
+      transaction: (_name: string, _mode: string) => {
+        const tx: Record<string, unknown> = {
+          oncomplete: null as null | (() => void),
+          onerror: null as null | (() => void),
+          error: null,
+          objectStore: () => ({
+            put: (val: unknown, key: string) => {
+              storeMap.set(key, val);
+              queueMicrotask(() => {
+                (tx.oncomplete as null | (() => void))?.();
+              });
+            },
+            get: (key: string) => {
+              const req: Record<string, unknown> = {
+                result: undefined,
+                onsuccess: null,
+                onerror: null,
+              };
+              queueMicrotask(() => {
+                req.result = storeMap.get(key);
+                (req.onsuccess as null | (() => void))?.();
+              });
+              return req;
+            },
+          }),
+        };
+        return tx;
+      },
+    };
+    const fakeFactory = {
+      databases: vi.fn(async () => [{ name: "hydra_cache_v1" }]),
+      open: vi.fn(() => {
+        openCalls++;
+        const req: Record<string, unknown> = {
+          result: fakeDb,
+          onsuccess: null,
+          onerror: null,
+          onupgradeneeded: null,
+        };
+        queueMicrotask(() => {
+          (req.onsuccess as null | (() => void))?.();
+        });
+        return req;
+      }),
+    };
+    const origIdb = (globalThis as Record<string, unknown>).indexedDB;
+    Object.defineProperty(globalThis, "indexedDB", {
+      value: fakeFactory,
+      configurable: true,
+      writable: true,
+    });
+    try {
+      const client = new HydraClient("https://hub.example");
+      await client.saveCachedSnapshot({
+        updatedAt: 1000,
+        machines: [],
+        sessionsByMachine: {},
+      });
+      await client.saveCachedSnapshot({
+        updatedAt: 2000,
+        machines: [],
+        sessionsByMachine: {},
+      });
+      const loaded = await client.loadCachedSnapshot();
+      expect(loaded?.updatedAt).toBe(2000);
+      expect(openCalls).toBe(1);
+      expect(fakeDb.close).not.toHaveBeenCalled();
+
+      // If the persistent handle throws InvalidStateError (e.g. closing race),
+      // withCacheDB evicts the stale entry so the next call re-opens cleanly.
+      const origTx = fakeDb.transaction;
+      let throwOnce = true;
+      fakeDb.transaction = ((name: string, mode: string) => {
+        if (throwOnce) {
+          throwOnce = false;
+          const err = new Error("The database connection is closing.");
+          err.name = "InvalidStateError";
+          throw err;
+        }
+        return origTx(name, mode);
+      }) as typeof fakeDb.transaction;
+
+      await expect(client.loadCachedSnapshot()).rejects.toThrow("The database connection is closing.");
+      const reloaded = await client.loadCachedSnapshot();
+      expect(reloaded?.updatedAt).toBe(2000);
+      expect(openCalls).toBe(2);
+    } finally {
+      Object.defineProperty(globalThis, "indexedDB", {
+        value: origIdb,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
+});

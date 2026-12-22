@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowDown, Check, Copy, GitBranch, History, Loader2, RotateCcw } from "lucide-react";
 import type { ContentMessage, LiveSegment, ParsedFileLink } from "@hydra/protocol";
 import { MarkdownContent } from "../MarkdownContent.js";
@@ -9,7 +10,125 @@ import {
   isSegmentActivelyStreaming,
   type LiveProjectionState,
 } from "../../lib/conversationProjection.js";
+import type { SessionMessageVirtualizerBridge } from "./useSessionScrollNavigation.js";
 import { useTranslation } from "../../i18n/index.js";
+
+function estimateSessionMessageHeight(m: ContentMessage | undefined): number {
+  if (!m) return 96;
+  const len = m.markdown.length;
+  if (m.role === "user") {
+    return Math.min(320, Math.max(64, 52 + Math.ceil(len / 80) * 22));
+  }
+  return Math.min(640, Math.max(88, 64 + Math.ceil(len / 110) * 24));
+}
+
+interface VirtualizedSessionMessagesProps {
+  messages: ContentMessage[];
+  scrollContainerRef: React.RefObject<HTMLDivElement | null>;
+  virtualizerBridgeRef?: React.RefObject<SessionMessageVirtualizerBridge | null>;
+  onVirtualSizeChange?: () => void;
+  renderItem: (m: ContentMessage, idx: number) => React.ReactNode;
+}
+
+function VirtualizedSessionMessages({
+  messages,
+  scrollContainerRef,
+  virtualizerBridgeRef,
+  onVirtualSizeChange,
+  renderItem,
+}: VirtualizedSessionMessagesProps) {
+  const virtualizer = useVirtualizer({
+    count: messages.length,
+    getScrollElement: () => scrollContainerRef.current,
+    estimateSize: (index) => estimateSessionMessageHeight(messages[index]),
+    getItemKey: (index) => messages[index]?.seq ?? index,
+    overscan: 8,
+    gap: 20,
+    initialRect: { width: 800, height: 700 },
+  });
+
+  // Preserve viewport stability when items above the current scroll offset expand/collapse
+  // (e.g., CodeBlock toggle, KaTeX/Mermaid async render, or image load).
+  virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) => {
+    return item.start < (instance.scrollOffset ?? 0);
+  };
+
+  if (virtualizerBridgeRef) {
+    virtualizerBridgeRef.current = {
+      getVisibleIndexRange: () => {
+        const items = virtualizer.getVirtualItems();
+        if (items.length === 0) return null;
+        const scrollTop = scrollContainerRef.current?.scrollTop ?? 0;
+        const threshold = scrollTop + 80;
+        let firstIdx = items[0]!.index;
+        for (let i = 0; i < items.length; i++) {
+          if (items[i]!.start <= threshold) {
+            firstIdx = items[i]!.index;
+          } else {
+            break;
+          }
+        }
+        return {
+          startIndex: firstIdx,
+          endIndex: items[items.length - 1]!.index,
+        };
+      },
+      scrollToIndex: (index, opts) => {
+        virtualizer.scrollToIndex(index, opts);
+      },
+      measure: () => {
+        virtualizer.measure();
+      },
+    };
+  }
+
+  useEffect(() => {
+    return () => {
+      if (virtualizerBridgeRef) {
+        virtualizerBridgeRef.current = null;
+      }
+    };
+  }, [virtualizerBridgeRef]);
+
+  const virtualItems = virtualizer.getVirtualItems();
+  const totalSize = virtualizer.getTotalSize();
+
+  useLayoutEffect(() => {
+    onVirtualSizeChange?.();
+  }, [totalSize, onVirtualSizeChange]);
+
+  return (
+    <div
+      style={{
+        height: `${totalSize}px`,
+        width: "100%",
+        position: "relative",
+        flexShrink: 0,
+      }}
+    >
+      {virtualItems.map((vItem) => {
+        const m = messages[vItem.index];
+        if (!m) return null;
+        return (
+          <div
+            key={vItem.key}
+            data-index={vItem.index}
+            ref={virtualizer.measureElement}
+            style={{
+              position: "absolute",
+              top: 0,
+              left: 0,
+              width: "100%",
+              transform: `translateY(${vItem.start}px)`,
+            }}
+          >
+            {renderItem(m, vItem.index)}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
 
 export interface OptimisticUserMessageBubbleProps {
   message: OptimisticUserMessage;
@@ -161,6 +280,8 @@ export interface SessionMessageListProps {
   forkBusySeq: number | null;
   scrollContainerRef: React.RefObject<HTMLDivElement | null>;
   userMsgRefs: React.MutableRefObject<Map<number, HTMLDivElement>>;
+  virtualizerBridgeRef?: React.RefObject<SessionMessageVirtualizerBridge | null>;
+  onVirtualSizeChange?: () => void;
   turnJumpItems: TurnJumpItem[];
   activeTurnSeq: number | null;
   highlightedTurnSeq: number | null;
@@ -191,6 +312,8 @@ function SessionMessageListInner({
   forkBusySeq,
   scrollContainerRef,
   userMsgRefs,
+  virtualizerBridgeRef,
+  onVirtualSizeChange,
   turnJumpItems,
   activeTurnSeq,
   highlightedTurnSeq,
@@ -276,6 +399,167 @@ function SessionMessageListInner({
     [clearCopyTimer]
   );
 
+  const useVirtualized =
+    typeof window !== "undefined" && typeof ResizeObserver !== "undefined";
+
+  const renderMessageItem = (m: ContentMessage, idx: number) => {
+    const rel = formatRelativeTime(m.timestamp, Date.now(), locale);
+    const subsequentCount = messages.length - 1 - idx;
+    const isPendingMsg = Boolean(m.pending);
+    const actionDisabled =
+      isActiveTurn || rewindBusy || forkBusySeq !== null || isPendingMsg;
+    const msgCopyKey = String(m.seq);
+    const isCopied = copiedKey === msgCopyKey;
+    if (m.role === "user") {
+      return (
+        <div
+          key={m.seq}
+          data-turn-seq={m.seq}
+          ref={(el) => {
+            if (el) {
+              userMsgRefs.current.set(m.seq, el);
+            } else {
+              userMsgRefs.current.delete(m.seq);
+            }
+          }}
+          className="hydra-card-contain group flex justify-end"
+        >
+          <div
+            className={`max-w-[88%] md:max-w-[78%] rounded-2xl rounded-br-md border bg-elevated px-3.5 py-2.5 space-y-1 transition ${
+              highlightedTurnSeq === m.seq
+                ? "border-accent ring-2 ring-accent-line"
+                : "border-line-subtle"
+            }`}
+          >
+            <MarkdownContent
+              markdown={m.markdown}
+              projectPath={projectPath}
+              onOpenFileLink={onOpenFileLink}
+            />
+            <div className="flex items-center justify-between gap-3 pt-1">
+              <div className="flex items-center gap-1 opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 transition-opacity">
+                <button
+                  type="button"
+                  onClick={() => void copyMessageText(msgCopyKey, m.markdown)}
+                  title={isCopied ? t("chat.messages.copied") : t("chat.messages.copyMessage")}
+                  aria-label={
+                    isCopied
+                      ? t("chat.messages.copiedMessage")
+                      : t("chat.messages.copyMessage")
+                  }
+                  className="inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-1.5 py-0.5 text-[10.5px] text-fg-secondary hover:text-fg transition"
+                >
+                  {isCopied ? (
+                    <Check className="h-2.5 w-2.5 text-success" />
+                  ) : (
+                    <Copy className="h-2.5 w-2.5" />
+                  )}
+                  <span>{isCopied ? t("chat.messages.copied") : t("common.copy")}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={actionDisabled}
+                  onClick={() => onSelectRewindTarget(m)}
+                  title={
+                    isPendingMsg
+                      ? t("chat.messages.waitRecorded")
+                      : isActiveTurn
+                        ? t("chat.messages.waitTurnFinish")
+                        : t("chat.messages.backToMessageTitle")
+                  }
+                  className="inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover disabled:opacity-40 px-1.5 py-0.5 text-[10.5px] text-fg-secondary hover:text-fg transition"
+                >
+                  <RotateCcw className="h-2.5 w-2.5" />
+                  <span>{t("common.back")}</span>
+                </button>
+                {isNativeControl && (
+                  <button
+                    type="button"
+                    disabled={actionDisabled}
+                    onClick={() => onForkFrom(m.seq)}
+                    title={
+                      isPendingMsg
+                        ? t("chat.messages.waitRecorded")
+                        : t("chat.messages.forkFromTurnTitle")
+                    }
+                    className="inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover disabled:opacity-40 px-1.5 py-0.5 text-[10.5px] text-fg-secondary hover:text-fg transition"
+                  >
+                    {forkBusySeq === m.seq ? (
+                      <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                    ) : (
+                      <GitBranch className="h-2.5 w-2.5" />
+                    )}
+                    <span>{t("chat.header.fork")}</span>
+                  </button>
+                )}
+              </div>
+              <div className="flex items-center justify-end gap-1.5 text-[10px] text-fg-muted tabular-nums">
+                {m.has_checkpoint && (
+                  <span
+                    title={t("chat.messages.checkpointRecordedTitle")}
+                    className="inline-flex items-center text-warning"
+                  >
+                    <History className="h-2.5 w-2.5" />
+                  </span>
+                )}
+                {m.origin === "remote" && <span>{t("chat.messages.remoteOrigin")}</span>}
+                {rel && <span>{rel}</span>}
+              </div>
+            </div>
+          </div>
+        </div>
+      );
+    }
+    return (
+      <div key={m.seq} className="hydra-card-contain group space-y-1.5 px-0.5">
+        <MarkdownContent
+          markdown={m.markdown}
+          projectPath={projectPath}
+          onOpenFileLink={onOpenFileLink}
+        />
+        <div className="flex items-center gap-1.5 text-[11px] text-fg-muted tabular-nums">
+          {rel && <span>{rel}</span>}
+          <button
+            type="button"
+            onClick={() => void copyMessageText(msgCopyKey, m.markdown)}
+            title={isCopied ? t("chat.messages.copied") : t("chat.messages.copyReply")}
+            aria-label={
+              isCopied ? t("chat.messages.copiedReply") : t("chat.messages.copyReply")
+            }
+            className="inline-flex items-center gap-1 rounded-md border border-line-subtle bg-surface hover:bg-hover px-1.5 py-0.5 text-[10.5px] text-fg-muted hover:text-fg opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 transition"
+          >
+            {isCopied ? (
+              <Check className="h-2.5 w-2.5 text-success" />
+            ) : (
+              <Copy className="h-2.5 w-2.5" />
+            )}
+            <span>{isCopied ? t("chat.messages.copied") : t("common.copy")}</span>
+          </button>
+          {isNativeControl && (
+            <button
+              type="button"
+              disabled={actionDisabled}
+              onClick={() => onForkFrom(m.seq)}
+              title={
+                subsequentCount === 0
+                  ? t("chat.messages.forkFromHereTitle")
+                  : t("chat.messages.forkFromReplyTitle")
+              }
+              className="inline-flex items-center gap-1 rounded-md border border-line-subtle bg-surface hover:bg-hover disabled:opacity-40 px-1.5 py-0.5 text-[10.5px] text-fg-muted hover:text-fg opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 transition"
+            >
+              {forkBusySeq === m.seq ? (
+                <Loader2 className="h-2.5 w-2.5 animate-spin" />
+              ) : (
+                <GitBranch className="h-2.5 w-2.5" />
+              )}
+              <span>{t("chat.header.fork")}</span>
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div className="relative flex-1 min-h-0">
       <div
@@ -300,163 +584,18 @@ function SessionMessageListInner({
             displayTail.length === 0 && (
               <p className="text-xs text-fg-muted text-center py-8">{t("chat.messages.empty")}</p>
             )}
-          {messages.map((m, idx) => {
-            const rel = formatRelativeTime(m.timestamp, Date.now(), locale);
-            const subsequentCount = messages.length - 1 - idx;
-            const isPendingMsg = Boolean(m.pending);
-            const actionDisabled =
-              isActiveTurn || rewindBusy || forkBusySeq !== null || isPendingMsg;
-            const msgCopyKey = String(m.seq);
-            const isCopied = copiedKey === msgCopyKey;
-            if (m.role === "user") {
-              return (
-                <div
-                  key={m.seq}
-                  data-turn-seq={m.seq}
-                  ref={(el) => {
-                    if (el) {
-                      userMsgRefs.current.set(m.seq, el);
-                    } else {
-                      userMsgRefs.current.delete(m.seq);
-                    }
-                  }}
-                  className="group flex justify-end"
-                >
-                  <div
-                    className={`max-w-[88%] md:max-w-[78%] rounded-2xl rounded-br-md border bg-elevated px-3.5 py-2.5 space-y-1 transition ${
-                      highlightedTurnSeq === m.seq
-                        ? "border-accent ring-2 ring-accent-line"
-                        : "border-line-subtle"
-                    }`}
-                  >
-                    <MarkdownContent
-                      markdown={m.markdown}
-                      projectPath={projectPath}
-                      onOpenFileLink={onOpenFileLink}
-                    />
-                    <div className="flex items-center justify-between gap-3 pt-1">
-                      <div className="flex items-center gap-1 opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 transition-opacity">
-                        <button
-                          type="button"
-                          onClick={() => void copyMessageText(msgCopyKey, m.markdown)}
-                          title={isCopied ? t("chat.messages.copied") : t("chat.messages.copyMessage")}
-                          aria-label={
-                            isCopied
-                              ? t("chat.messages.copiedMessage")
-                              : t("chat.messages.copyMessage")
-                          }
-                          className="inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-1.5 py-0.5 text-[10.5px] text-fg-secondary hover:text-fg transition"
-                        >
-                          {isCopied ? (
-                            <Check className="h-2.5 w-2.5 text-success" />
-                          ) : (
-                            <Copy className="h-2.5 w-2.5" />
-                          )}
-                          <span>{isCopied ? t("chat.messages.copied") : t("common.copy")}</span>
-                        </button>
-                        <button
-                          type="button"
-                          disabled={actionDisabled}
-                          onClick={() => onSelectRewindTarget(m)}
-                          title={
-                            isPendingMsg
-                              ? t("chat.messages.waitRecorded")
-                              : isActiveTurn
-                                ? t("chat.messages.waitTurnFinish")
-                                : t("chat.messages.backToMessageTitle")
-                          }
-                          className="inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover disabled:opacity-40 px-1.5 py-0.5 text-[10.5px] text-fg-secondary hover:text-fg transition"
-                        >
-                          <RotateCcw className="h-2.5 w-2.5" />
-                          <span>{t("common.back")}</span>
-                        </button>
-                        {isNativeControl && (
-                          <button
-                            type="button"
-                            disabled={actionDisabled}
-                            onClick={() => onForkFrom(m.seq)}
-                            title={
-                              isPendingMsg
-                                ? t("chat.messages.waitRecorded")
-                                : t("chat.messages.forkFromTurnTitle")
-                            }
-                            className="inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover disabled:opacity-40 px-1.5 py-0.5 text-[10.5px] text-fg-secondary hover:text-fg transition"
-                          >
-                            {forkBusySeq === m.seq ? (
-                              <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                            ) : (
-                              <GitBranch className="h-2.5 w-2.5" />
-                            )}
-                            <span>{t("chat.header.fork")}</span>
-                          </button>
-                        )}
-                      </div>
-                      <div className="flex items-center justify-end gap-1.5 text-[10px] text-fg-muted tabular-nums">
-                        {m.has_checkpoint && (
-                          <span
-                            title={t("chat.messages.checkpointRecordedTitle")}
-                            className="inline-flex items-center text-warning"
-                          >
-                            <History className="h-2.5 w-2.5" />
-                          </span>
-                        )}
-                        {m.origin === "remote" && <span>{t("chat.messages.remoteOrigin")}</span>}
-                        {rel && <span>{rel}</span>}
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              );
-            }
-            return (
-              <div key={m.seq} className="group space-y-1.5 px-0.5">
-                <MarkdownContent
-                  markdown={m.markdown}
-                  projectPath={projectPath}
-                  onOpenFileLink={onOpenFileLink}
-                />
-                <div className="flex items-center gap-1.5 text-[11px] text-fg-muted tabular-nums">
-                  {rel && <span>{rel}</span>}
-                  <button
-                    type="button"
-                    onClick={() => void copyMessageText(msgCopyKey, m.markdown)}
-                    title={isCopied ? t("chat.messages.copied") : t("chat.messages.copyReply")}
-                    aria-label={
-                      isCopied ? t("chat.messages.copiedReply") : t("chat.messages.copyReply")
-                    }
-                    className="inline-flex items-center gap-1 rounded-md border border-line-subtle bg-surface hover:bg-hover px-1.5 py-0.5 text-[10.5px] text-fg-muted hover:text-fg opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 transition"
-                  >
-                    {isCopied ? (
-                      <Check className="h-2.5 w-2.5 text-success" />
-                    ) : (
-                      <Copy className="h-2.5 w-2.5" />
-                    )}
-                    <span>{isCopied ? t("chat.messages.copied") : t("common.copy")}</span>
-                  </button>
-                  {isNativeControl && (
-                    <button
-                      type="button"
-                      disabled={actionDisabled}
-                      onClick={() => onForkFrom(m.seq)}
-                      title={
-                        subsequentCount === 0
-                          ? t("chat.messages.forkFromHereTitle")
-                          : t("chat.messages.forkFromReplyTitle")
-                      }
-                      className="inline-flex items-center gap-1 rounded-md border border-line-subtle bg-surface hover:bg-hover disabled:opacity-40 px-1.5 py-0.5 text-[10.5px] text-fg-muted hover:text-fg opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 transition"
-                    >
-                      {forkBusySeq === m.seq ? (
-                        <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                      ) : (
-                        <GitBranch className="h-2.5 w-2.5" />
-                      )}
-                      <span>{t("chat.header.fork")}</span>
-                    </button>
-                  )}
-                </div>
-              </div>
-            );
-          })}
+          {messages.length > 0 &&
+            (useVirtualized ? (
+              <VirtualizedSessionMessages
+                messages={messages}
+                scrollContainerRef={scrollContainerRef}
+                virtualizerBridgeRef={virtualizerBridgeRef}
+                onVirtualSizeChange={onVirtualSizeChange}
+                renderItem={renderMessageItem}
+              />
+            ) : (
+              messages.map((m, idx) => renderMessageItem(m, idx))
+            ))}
 
           {/* Session-scoped optimistic user bubbles shown immediately while waiting for read_messages */}
           {visibleOptimisticUserMsgs.map((opt) => (
@@ -496,7 +635,7 @@ function SessionMessageListInner({
         <button
           type="button"
           onClick={onJumpBottom}
-          className="absolute bottom-3 left-1/2 -translate-x-1/2 inline-flex items-center gap-1.5 rounded-full border border-line bg-elevated/95 backdrop-blur px-3.5 py-2 text-xs font-medium text-fg shadow-lg hover:bg-active transition"
+          className="absolute bottom-3 left-1/2 -translate-x-1/2 inline-flex items-center gap-1.5 rounded-full border border-line bg-elevated px-3.5 py-2 text-xs font-medium text-fg shadow-lg hover:bg-active transition"
         >
           <ArrowDown className="h-3.5 w-3.5" />
           <span>{t("chat.messages.latest")}</span>

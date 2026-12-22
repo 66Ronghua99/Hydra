@@ -194,6 +194,8 @@ CREATE TABLE IF NOT EXISTS workrooms (
 	watchdog_nudged INTEGER NOT NULL DEFAULT 0,
 	needs_owner_attention INTEGER NOT NULL DEFAULT 0,
 	completion_summary TEXT NOT NULL DEFAULT '',
+	feed_epoch_msg_id INTEGER NOT NULL DEFAULT 0,
+	feed_epoch_count INTEGER NOT NULL DEFAULT 0,
 	room_token TEXT NOT NULL,
 	created_at INTEGER NOT NULL,
 	updated_at INTEGER NOT NULL,
@@ -313,6 +315,12 @@ CREATE INDEX IF NOT EXISTS idx_coworker_memory_revisions_target
 		return err
 	}
 	if err := s.ensureColumnExists("workrooms", "auto_rotate_on_idle", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := s.ensureColumnExists("workrooms", "feed_epoch_msg_id", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := s.ensureColumnExists("workrooms", "feed_epoch_count", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
 	if err := s.ensureColumnExists("workroom_members", "bootstrap_sent", "INTEGER NOT NULL DEFAULT 0"); err != nil {

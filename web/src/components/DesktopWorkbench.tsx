@@ -931,7 +931,7 @@ export function DesktopWorkbench({
                       {dragTab && !isSplit && pane.tabs.length > 1 && dropIndicator?.edge === "split-right" && (
                         <div
                           aria-hidden="true"
-                          className="pointer-events-none absolute inset-y-2 right-2 w-[38%] rounded-xl border border-accent-line bg-accent-subtle backdrop-blur-[1px] flex items-center justify-center text-xs font-medium text-accent-text"
+                          className="pointer-events-none absolute inset-y-2 right-2 w-[38%] rounded-xl border border-accent-line bg-accent-subtle flex items-center justify-center text-xs font-medium text-accent-text"
                         >
                           {t("workbench.paneDropSplit")}
                         </div>
