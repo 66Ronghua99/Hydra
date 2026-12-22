@@ -14,14 +14,17 @@ import (
 )
 
 const (
-	maxWatchDepth  = 6
-	maxWatchedDirs = 2048
+	maxWatchDepth     = 6
+	maxWatchedDirs    = 2048
+	maxDirtyBatchSize = 64
 )
 
 // runWatchLoop registers fsnotify watches before the initial baseline scan, then
-// services fallback ticker, debounced scan, event, and error channels until ctx
-// is cancelled. The onScan callback receives baseline=true for the initial scan.
-func (m *Manager) runWatchLoop(ctx context.Context, debounceInterval time.Duration, onScan func(ctx context.Context, baseline bool)) error {
+// services fallback ticker, periodic watch-tree sync, debounced dirty-path scan,
+// event, and error channels until ctx is cancelled. The onScan callback receives
+// baseline=true for the initial scan, non-empty dirtyPaths for targeted incremental
+// fsnotify refreshes, and nil dirtyPaths for full fallback/error scans.
+func (m *Manager) runWatchLoop(ctx context.Context, debounceInterval time.Duration, onScan func(ctx context.Context, baseline bool, dirtyPaths []string)) error {
 	// 1. Register fsnotify watches BEFORE the initial baseline scan so changes
 	// written while the baseline scan completes are never missed in the gap.
 	roots := m.collectWatchRoots()
@@ -40,7 +43,7 @@ func (m *Manager) runWatchLoop(ctx context.Context, debounceInterval time.Durati
 	}
 
 	// 2. Initial baseline scan so existing sessions never flood unread badges.
-	onScan(ctx, true)
+	onScan(ctx, true, nil)
 
 	if debounceInterval <= 0 {
 		debounceInterval = fsDebounceInterval
@@ -49,9 +52,20 @@ func (m *Manager) runWatchLoop(ctx context.Context, debounceInterval time.Durati
 	if fallbackInterval <= 0 {
 		fallbackInterval = fallbackScanInterval
 	}
+	treeSyncPeriod := m.watchTreeSyncPeriod
+	if treeSyncPeriod <= 0 {
+		treeSyncPeriod = watchTreeSyncInterval
+	}
+	if fallbackInterval > treeSyncPeriod {
+		// Respect tests that set fallbackInterval = time.Hour to suppress background ticks.
+		treeSyncPeriod = fallbackInterval
+	}
 
 	ticker := time.NewTicker(fallbackInterval)
 	defer ticker.Stop()
+
+	treeSyncTicker := time.NewTicker(treeSyncPeriod)
+	defer treeSyncTicker.Stop()
 
 	var debounceTimer *time.Timer
 	var debounceC <-chan time.Time
@@ -60,6 +74,9 @@ func (m *Manager) runWatchLoop(ctx context.Context, debounceInterval time.Durati
 			debounceTimer.Stop()
 		}
 	}()
+	dirtySet := make(map[string]struct{})
+	forceFullScan := false
+
 	triggerDebounce := func() {
 		if debounceTimer == nil {
 			debounceTimer = time.NewTimer(debounceInterval)
@@ -67,6 +84,18 @@ func (m *Manager) runWatchLoop(ctx context.Context, debounceInterval time.Durati
 		} else {
 			debounceTimer.Reset(debounceInterval)
 		}
+	}
+	recordDirty := func(path string, full bool) {
+		if full {
+			forceFullScan = true
+		} else if !forceFullScan {
+			if len(dirtySet) >= maxDirtyBatchSize {
+				forceFullScan = true
+			} else if path != "" {
+				dirtySet[path] = struct{}{}
+			}
+		}
+		triggerDebounce()
 	}
 
 	var eventsCh chan fsnotify.Event
@@ -80,16 +109,27 @@ func (m *Manager) runWatchLoop(ctx context.Context, debounceInterval time.Durati
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-ticker.C:
+		case <-treeSyncTicker.C:
 			if fw != nil {
 				m.syncWatchTrees(fw, roots, watched)
 				syncExtraWatchFiles(fw, extraFiles, watched, watchedExtra)
 			}
-			onScan(ctx, false)
+		case <-ticker.C:
+			onScan(ctx, false, nil)
 		case <-debounceC:
 			debounceTimer = nil
 			debounceC = nil
-			onScan(ctx, false)
+			var batch []string
+			if !forceFullScan && len(dirtySet) > 0 {
+				batch = make([]string, 0, len(dirtySet))
+				for p := range dirtySet {
+					batch = append(batch, p)
+				}
+				sort.Strings(batch)
+			}
+			clear(dirtySet)
+			forceFullScan = false
+			onScan(ctx, false, batch)
 		case ev, ok := <-eventsCh:
 			if !ok {
 				eventsCh = nil
@@ -117,20 +157,25 @@ func (m *Manager) runWatchLoop(ctx context.Context, debounceInterval time.Durati
 					}
 				}
 				if ev.Op&(fsnotify.Create|fsnotify.Write|fsnotify.Remove|fsnotify.Rename) != 0 {
-					triggerDebounce()
+					recordDirty(cleanName, false)
 				}
 				continue
 			}
+			dirMutated := false
 			if ev.Has(fsnotify.Create) {
 				if info, statErr := os.Lstat(cleanName); statErr == nil && info.IsDir() {
 					m.addWatchTree(fw, cleanName, roots, watched)
+					dirMutated = true
 				}
 			}
 			if ev.Has(fsnotify.Remove) || ev.Has(fsnotify.Rename) {
+				if _, wasDir := watched[cleanName]; wasDir {
+					dirMutated = true
+				}
 				pruneWatchedDir(fw, cleanName, watched)
 			}
 			if ev.Op&(fsnotify.Create|fsnotify.Write|fsnotify.Remove|fsnotify.Rename) != 0 {
-				triggerDebounce()
+				recordDirty(cleanName, dirMutated)
 			}
 		case _, ok := <-errorsCh:
 			if !ok {
@@ -141,7 +186,7 @@ func (m *Manager) runWatchLoop(ctx context.Context, debounceInterval time.Durati
 				m.resyncWatchTrees(fw, roots, watched)
 				resyncExtraWatchFiles(fw, extraFiles, watched, watchedExtra)
 			}
-			triggerDebounce()
+			recordDirty("", true)
 		}
 	}
 }

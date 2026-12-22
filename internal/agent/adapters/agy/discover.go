@@ -25,10 +25,11 @@ func (a *Adapter) Discover(ctx context.Context, allowedRoots []string) ([]adapte
 
 	seenPaths := make(map[string]struct{})
 	scanComplete := true
+	pathMatcher := adapters.NewAllowedPathMatcher(ctx, allowedRoots)
 
 	primaryRoot := filepath.Dir(a.brainRoot)
 	primaryDB := filepath.Join(primaryRoot, "conversation_summaries.db")
-	out, primaryComplete, err := a.discoverBrainRoot(ctx, primaryRoot, a.brainRoot, primaryDB, allowedRoots, now, "", "", seenPaths)
+	out, primaryComplete, err := a.discoverBrainRoot(ctx, primaryRoot, a.brainRoot, primaryDB, allowedRoots, pathMatcher, now, "", "", seenPaths)
 	if err != nil {
 		return nil, err
 	}
@@ -68,7 +69,7 @@ func (a *Adapter) Discover(ctx context.Context, allowedRoots []string) ([]adapte
 		subDir := filepath.Join(a.orcaSessionsRoot, sub.Name())
 		brainDir := filepath.Join(subDir, "brain")
 		dbPath := filepath.Join(subDir, "conversation_summaries.db")
-		recs, subComplete, derr := a.discoverBrainRoot(ctx, subDir, brainDir, dbPath, allowedRoots, now, subDir, "orca", seenPaths)
+		recs, subComplete, derr := a.discoverBrainRoot(ctx, subDir, brainDir, dbPath, allowedRoots, pathMatcher, now, subDir, "orca", seenPaths)
 		if derr != nil {
 			return nil, derr
 		}
@@ -106,6 +107,7 @@ func (a *Adapter) discoverBrainRoot(
 	ctx context.Context,
 	summaryRootDir, brainDir, dbPath string,
 	allowedRoots []string,
+	pathMatcher *adapters.AllowedPathMatcher,
 	now time.Time,
 	appDataDir string,
 	externalSource string,
@@ -121,6 +123,28 @@ func (a *Adapter) discoverBrainRoot(
 	if !brainInfo.IsDir() || brainInfo.Mode()&os.ModeSymlink != 0 {
 		return nil, true, nil
 	}
+	var (
+		brainReal string
+		brainRoot *os.Root
+	)
+	ensureBrainRoot := func() (*os.Root, error) {
+		if brainRoot != nil {
+			return brainRoot, nil
+		}
+		var err error
+		brainReal, err = filepath.EvalSymlinks(filepath.Clean(brainDir))
+		if err != nil {
+			return nil, err
+		}
+		brainRoot, err = os.OpenRoot(brainReal)
+		return brainRoot, err
+	}
+	defer func() {
+		if brainRoot != nil {
+			_ = brainRoot.Close()
+		}
+	}()
+
 	entries, err := os.ReadDir(brainDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -129,7 +153,8 @@ func (a *Adapter) discoverBrainRoot(
 		return nil, false, nil
 	}
 	metas := a.loadSummaryMetadata(ctx, summaryRootDir, dbPath)
-	var out []adapters.SessionRecord
+	fromOrca := appDataDir != ""
+	out := make([]adapters.SessionRecord, 0, len(entries))
 	for _, e := range entries {
 		if err := ctx.Err(); err != nil {
 			return nil, false, err
@@ -137,45 +162,104 @@ func (a *Adapter) discoverBrainRoot(
 		if !e.IsDir() || e.Type()&os.ModeSymlink != 0 || strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
-		logsDir := filepath.Join(brainDir, e.Name(), ".system_generated", "logs")
-		tp := filepath.Join(logsDir, "transcript.jsonl")
-		if !adapters.IsUnderAnyRoot(tp, []string{brainDir}) {
+		convName := e.Name()
+		sysGenDir := filepath.Join(brainDir, convName, ".system_generated")
+		sysGenInfo, sysGenErr := os.Lstat(sysGenDir)
+		if sysGenErr != nil || !sysGenInfo.IsDir() || sysGenInfo.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
-		info, err := os.Stat(tp)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				fullTP := filepath.Join(logsDir, "transcript_full.jsonl")
-				if !adapters.IsUnderAnyRoot(fullTP, []string{brainDir}) {
-					continue
-				}
-				info, err = os.Stat(fullTP)
-				if err != nil {
+		logsDir := filepath.Join(sysGenDir, "logs")
+		logsInfo, logsErr := os.Lstat(logsDir)
+		if logsErr != nil || !logsInfo.IsDir() || logsInfo.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		logsDirInode := adapters.FileInfoInode(logsInfo)
+
+		tp := filepath.Join(logsDir, "transcript.jsonl")
+		fullTP := filepath.Join(logsDir, "transcript_full.jsonl")
+		isFullTranscript := false
+		info, lstatErr := os.Lstat(tp)
+		if lstatErr != nil {
+			if errors.Is(lstatErr, os.ErrNotExist) {
+				info, lstatErr = os.Lstat(fullTP)
+				if lstatErr != nil {
 					continue
 				}
 				tp = fullTP
+				isFullTranscript = true
 			} else {
 				continue
 			}
 		}
-		rec, err := a.ParseSessionFile(tp)
-		if !errors.Is(err, os.ErrNotExist) {
-			seenPaths[filepath.Clean(tp)] = struct{}{}
-		}
-		if err != nil || rec == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			a.cache.Delete(filepath.Clean(tp))
 			continue
 		}
-		rec.SessionID = e.Name()
+
+		cleanTP := filepath.Clean(tp)
+		var rec *adapters.SessionRecord
+		var fullStat adapters.FileStatSnapshot
+		fullStatChecked := false
+		if key, hasKey := adapters.NewFileStatKey(cleanTP, info); hasKey {
+			if entry, hit := a.cache.Get(cleanTP); hit &&
+				entry.key == key &&
+				entry.fromOrca == fromOrca &&
+				logsDirInode != 0 &&
+				entry.logsDirInode == logsDirInode {
+				// Only stat transcript_full.jsonl on cache hit when it previously existed
+				// or this session has unresolved truncated entries waiting for hydration.
+				if !isFullTranscript && (entry.fullStat.Exists || entry.unresolvedHydrationCount > 0) {
+					if fiFull, ferr := os.Lstat(fullTP); ferr == nil &&
+						fiFull.Mode()&os.ModeSymlink == 0 && fiFull.Mode().IsRegular() {
+						fullStat = adapters.SnapshotFileStat(fiFull)
+					}
+					fullStatChecked = true
+				}
+				if !fullStatChecked || entry.fullStat == fullStat {
+					rec = entry.toRecord(tp, false)
+					seenPaths[cleanTP] = struct{}{}
+				}
+			}
+		}
+		if rec == nil {
+			if !isFullTranscript && !fullStatChecked {
+				if fiFull, ferr := os.Lstat(fullTP); ferr == nil &&
+					fiFull.Mode()&os.ModeSymlink == 0 && fiFull.Mode().IsRegular() {
+					fullStat = adapters.SnapshotFileStat(fiFull)
+				}
+			}
+			br, berr := ensureBrainRoot()
+			if berr != nil {
+				if errors.Is(berr, os.ErrNotExist) {
+					return nil, true, nil
+				}
+				return nil, false, nil
+			}
+			relTarget := filepath.Join(convName, ".system_generated", "logs", "transcript.jsonl")
+			relFull := filepath.Join(convName, ".system_generated", "logs", "transcript_full.jsonl")
+			if isFullTranscript {
+				relTarget = relFull
+			}
+			var perr error
+			rec, perr = a.parseSessionFileFromRoot(br, relTarget, relFull, tp, info, fullStat, logsDirInode, fromOrca, isFullTranscript, false)
+			if !errors.Is(perr, os.ErrNotExist) {
+				seenPaths[cleanTP] = struct{}{}
+			}
+			if perr != nil || rec == nil {
+				continue
+			}
+		}
+		rec.SessionID = convName
 		if appDataDir != "" {
 			rec.AppDataDir = filepath.Clean(appDataDir)
 			rec.ExternalSource = externalSource
 		}
-		if meta, ok := metas[e.Name()]; ok {
-			selectedPath := selectWorkspacePath(ctx, meta.WorkspacePaths, allowedRoots)
+		if meta, ok := metas[convName]; ok {
+			selectedPath := selectWorkspacePathWithMatcher(meta.WorkspacePaths, pathMatcher)
 			if selectedPath == "" {
 				selectedPath = meta.ProjectPath
 			}
-			if selectedPath != "" && (strings.TrimSpace(rec.ProjectPath) == "" || !adapters.IsProjectPathAllowedInContext(ctx, rec.ProjectPath, allowedRoots)) {
+			if selectedPath != "" && (strings.TrimSpace(rec.ProjectPath) == "" || !pathMatcher.Allowed(rec.ProjectPath)) {
 				rec.ProjectPath = selectedPath
 			}
 			if meta.Title != "" {
@@ -209,7 +293,7 @@ func (a *Adapter) discoverBrainRoot(
 				}
 			}
 		}
-		if strings.TrimSpace(rec.ProjectPath) == "" || !adapters.IsProjectPathAllowedInContext(ctx, rec.ProjectPath, allowedRoots) {
+		if strings.TrimSpace(rec.ProjectPath) == "" || !pathMatcher.Allowed(rec.ProjectPath) {
 			continue
 		}
 		out = append(out, *rec)

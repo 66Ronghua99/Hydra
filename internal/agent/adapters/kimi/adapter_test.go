@@ -3,6 +3,7 @@ package kimi
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -50,18 +51,25 @@ func TestKimiDiscoveryAndContentFiltering(t *testing.T) {
 	if rec.SessionID != "abc" || rec.ProjectPath != workDir || rec.Title != "Explain auth" {
 		t.Fatalf("unexpected metadata: %+v", rec)
 	}
-	if len(rec.Messages) != 3 {
-		t.Fatalf("expected 3 content messages, got %d: %+v", len(rec.Messages), rec.Messages)
+	if len(rec.Messages) != 0 {
+		t.Fatalf("expected Discover to return lightweight metadata without Messages slice, got %d", len(rec.Messages))
 	}
-	if rec.Messages[0].Timestamp != 1700000002 {
-		t.Fatalf("expected ms timestamp normalized to seconds (1700000002), got %d", rec.Messages[0].Timestamp)
+	fullRec, err := a.ParseSessionFile(rec.FilePath)
+	if err != nil {
+		t.Fatalf("ParseSessionFile: %v", err)
+	}
+	if len(fullRec.Messages) != 3 {
+		t.Fatalf("expected 3 content messages, got %d: %+v", len(fullRec.Messages), fullRec.Messages)
+	}
+	if fullRec.Messages[0].Timestamp != 1700000002 {
+		t.Fatalf("expected ms timestamp normalized to seconds (1700000002), got %d", fullRec.Messages[0].Timestamp)
 	}
 	wantAssistant := "Auth uses Ed25519.\n\nVerified locally."
-	if rec.Messages[1].Markdown != wantAssistant || rec.LatestAssistantSeq != 2 || rec.LatestAssistantMarkdown != wantAssistant {
-		t.Fatalf("unexpected assistant message: %+v (latestSeq=%d md=%q)", rec.Messages[1], rec.LatestAssistantSeq, rec.LatestAssistantMarkdown)
+	if fullRec.Messages[1].Markdown != wantAssistant || rec.LatestAssistantSeq != 2 || rec.LatestAssistantMarkdown != wantAssistant {
+		t.Fatalf("unexpected assistant message: %+v (latestSeq=%d md=%q)", fullRec.Messages[1], rec.LatestAssistantSeq, rec.LatestAssistantMarkdown)
 	}
-	if rec.Messages[2].Role != "user" || rec.Messages[2].Markdown != "Thanks!" || rec.LatestUserSeq != 3 {
-		t.Fatalf("unexpected string content user message: %+v", rec.Messages[2])
+	if fullRec.Messages[2].Role != "user" || fullRec.Messages[2].Markdown != "Thanks!" || rec.LatestUserSeq != 3 {
+		t.Fatalf("unexpected string content user message: %+v", fullRec.Messages[2])
 	}
 }
 
@@ -146,11 +154,15 @@ func TestKimiCorruptAndOversizedLinesDegradeCleanly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Discover: %v", err)
 	}
-	if len(recs) != 1 || len(recs[0].Messages) != 2 {
-		t.Fatalf("expected 1 session with 2 messages, got %+v", recs)
+	if len(recs) != 1 || recs[0].LatestUserSeq != 1 || recs[0].LatestAssistantSeq != 2 {
+		t.Fatalf("expected 1 session with metadata seqs (user=1, assistant=2), got %+v", recs)
 	}
 	if recs[0].LatestAssistantMarkdown != "Build succeeded." {
 		t.Fatalf("unexpected final assistant message: %q", recs[0].LatestAssistantMarkdown)
+	}
+	parsed, err := a.ParseSessionFile(recs[0].FilePath)
+	if err != nil || len(parsed.Messages) != 2 {
+		t.Fatalf("expected 2 full messages from ParseSessionFile, err=%v parsed=%+v", err, parsed)
 	}
 }
 
@@ -814,5 +826,116 @@ func TestKimiV210OriginKindAndSkillPrefixGoldenFixture(t *testing.T) {
 	}
 	if rec.Status != "idle" {
 		t.Fatalf("expected idle after turn.end, got %q", rec.Status)
+	}
+}
+
+func TestKimiDiscoverRejectsIntermediateDirSymlinkEscapes(t *testing.T) {
+	base := t.TempDir()
+	kimiDir := filepath.Join(base, "kimi")
+	outsideDir := filepath.Join(base, "outside")
+	allowedRoot := filepath.Join(base, "workspace")
+	projPath := filepath.Join(allowedRoot, "proj")
+	for _, d := range []string{kimiDir, outsideDir, projPath} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	secretWire := `{"type":"turn.begin","payload":{"user_input":"TOP_SECRET_LEAK"}}` + "\n" +
+		`{"type":"content","payload":{"type":"text","text":"SECRET_EXTERNAL_CONTENT"}}` + "\n" +
+		`{"type":"turn.end"}` + "\n"
+
+	// Case A: <sessDir>/agents is a symlink to an external directory.
+	extAgents := filepath.Join(outsideDir, "ext-agents")
+	if err := os.MkdirAll(filepath.Join(extAgents, "main"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(extAgents, "main", "wire.jsonl"), []byte(secretWire), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sessADir := filepath.Join(kimiDir, "sessions", "wd1", "sess-a")
+	if err := os.MkdirAll(sessADir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(extAgents, filepath.Join(sessADir, "agents")); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+
+	// Case B: <baseDir>/link is a symlink to an external directory and sessionDir is "link/sess-b".
+	extLinkTarget := filepath.Join(outsideDir, "ext-root")
+	if err := os.MkdirAll(filepath.Join(extLinkTarget, "sess-b", "agents", "main"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(extLinkTarget, "sess-b", "agents", "main", "wire.jsonl"), []byte(secretWire), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(extLinkTarget, filepath.Join(kimiDir, "link")); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+
+	// Case C: Valid session initially cached, then <sessDir>/agents is swapped to an external symlink
+	// (moving the original main directory outside to preserve its directory inode).
+	sessCDir := filepath.Join(kimiDir, "sessions", "wd1", "sess-c")
+	sessCMain := filepath.Join(sessCDir, "agents", "main")
+	if err := os.MkdirAll(sessCMain, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	validWire := `{"type":"turn.begin","payload":{"user_input":"Safe prompt"}}` + "\n" +
+		`{"type":"content","payload":{"type":"text","text":"Safe reply"}}` + "\n" +
+		`{"type":"turn.end"}` + "\n"
+	sessCWire := filepath.Join(sessCMain, "wire.jsonl")
+	if err := os.WriteFile(sessCWire, []byte(validWire), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	idxContent := fmt.Sprintf(`{"sessionId":"sess-a","workDir":%q,"sessionDir":"sessions/wd1/sess-a"}`+"\n"+
+		`{"sessionId":"sess-b","workDir":%q,"sessionDir":"link/sess-b"}`+"\n"+
+		`{"sessionId":"sess-c","workDir":%q,"sessionDir":"sessions/wd1/sess-c"}`+"\n",
+		projPath, projPath, projPath)
+	if err := os.WriteFile(filepath.Join(kimiDir, "session_index.jsonl"), []byte(idxContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	a := New(kimiDir, "kimi")
+	recs, err := a.Discover(context.Background(), []string{allowedRoot})
+	if err != nil {
+		t.Fatalf("Discover failed: %v", err)
+	}
+	if len(recs) != 1 || recs[0].SessionID != "sess-c" {
+		t.Fatalf("expected only valid sess-c to be discovered (cases A and B strictly rejected), got %+v", recs)
+	}
+	if strings.Contains(recs[0].LatestAssistantMarkdown, "SECRET") {
+		t.Fatalf("unexpected external secret leaked: %q", recs[0].LatestAssistantMarkdown)
+	}
+
+	// Direct ParseSessionFile on intermediate-dir symlink paths under WatchRoots must also fail closed.
+	if _, perr := a.ParseSessionFile(filepath.Join(sessADir, "agents", "main", "wire.jsonl")); perr == nil {
+		t.Fatalf("expected ParseSessionFile to reject intermediate symlink escape (Case A)")
+	}
+	if _, perr := a.ParseSessionFile(filepath.Join(kimiDir, "link", "sess-b", "agents", "main", "wire.jsonl")); perr == nil {
+		t.Fatalf("expected ParseSessionFile to reject intermediate symlink escape (Case B)")
+	}
+
+	// Runtime swap for Case C: move agents/main outside (preserving inode) and symlink agents -> outside.
+	extSwapped := filepath.Join(outsideDir, "swapped-agents")
+	if err := os.MkdirAll(extSwapped, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(sessCMain, filepath.Join(extSwapped, "main")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(sessCDir, "agents")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(extSwapped, filepath.Join(sessCDir, "agents")); err != nil {
+		t.Fatal(err)
+	}
+
+	recsAfterSwap, err := a.Discover(context.Background(), []string{allowedRoot})
+	if err != nil {
+		t.Fatalf("Discover after swap failed: %v", err)
+	}
+	if len(recsAfterSwap) != 0 {
+		t.Fatalf("expected swapped cached session sess-c to be rejected and pruned, got %+v", recsAfterSwap)
 	}
 }

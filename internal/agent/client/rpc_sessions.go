@@ -423,7 +423,17 @@ func (tc *TunnelClient) verifyTmuxPaneAllowed(ctx context.Context, paneID string
 	if tc.guard == nil {
 		return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "control guard not configured"}
 	}
-	panes, err := tc.tmux.ListPanes(ctx)
+	var (
+		panes []tmux.PaneInfo
+		err   error
+	)
+	if fb, ok := tc.tmux.(interface {
+		ListPanesFresh(context.Context) ([]tmux.PaneInfo, error)
+	}); ok {
+		panes, err = fb.ListPanesFresh(ctx)
+	} else {
+		panes, err = tc.tmux.ListPanes(ctx)
+	}
 	if err != nil {
 		return &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
 	}

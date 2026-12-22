@@ -408,8 +408,12 @@ INSERT INTO conversation_summaries VALUES
 	if human.ProjectPath != filepath.Clean(projPath) || human.Title != "Refactor Dashboard UI" || human.IsAutomated {
 		t.Fatalf("unexpected human record: %+v", human)
 	}
-	if len(human.Messages) != 2 || human.Messages[0].Markdown != "Refactor dashboard" || human.Messages[1].Markdown != "Dashboard refactored." {
-		t.Fatalf("expected unwrapped USER_REQUEST and clean assistant reply, got %+v", human.Messages)
+	if len(human.Messages) != 0 || human.LatestAssistantMarkdown != "Dashboard refactored." || human.LatestUserSeq != 1 || human.LatestAssistantSeq != 2 {
+		t.Fatalf("expected lightweight metadata from Discover, got %+v", human)
+	}
+	humanFull, err := a.ParseSessionFile(human.FilePath)
+	if err != nil || len(humanFull.Messages) != 2 || humanFull.Messages[0].Markdown != "Refactor dashboard" || humanFull.Messages[1].Markdown != "Dashboard refactored." {
+		t.Fatalf("expected unwrapped USER_REQUEST and clean assistant reply from ParseSessionFile, err=%v msgs=%+v", err, humanFull)
 	}
 
 	sub := byID["conv-subagent"]
@@ -659,8 +663,12 @@ func TestAgyDiscoverFallsBackToFullTranscriptWhenCompactMissing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Discover: %v", err)
 	}
-	if len(recs) != 1 || recs[0].SessionID != "conv-only-full" || len(recs[0].Messages) != 1 || recs[0].Messages[0].Markdown != "only full transcript" {
-		t.Fatalf("expected fallback discovery of transcript_full.jsonl, got %+v", recs)
+	if len(recs) != 1 || recs[0].SessionID != "conv-only-full" || recs[0].Title != "only full transcript" || recs[0].LatestUserSeq != 1 {
+		t.Fatalf("expected fallback discovery of transcript_full.jsonl metadata, got %+v", recs)
+	}
+	parsed, err := a.ParseSessionFile(recs[0].FilePath)
+	if err != nil || len(parsed.Messages) != 1 || parsed.Messages[0].Markdown != "only full transcript" {
+		t.Fatalf("expected full messages from ParseSessionFile, err=%v parsed=%+v", err, parsed)
 	}
 }
 
@@ -894,8 +902,12 @@ func TestAgyDiscoverOrcaSessionsReadOnlyDedupAndWatchPruning(t *testing.T) {
 	if o1.AppDataDir != orcaHash1 || o1.ExternalSource != "orca" || o1.ProjectPath != proj || o1.Title != "Benchmark Planning" {
 		t.Fatalf("unexpected conv-orca-1 metadata: %+v", o1)
 	}
-	if len(o1.Messages) != 2 || o1.Messages[1].Markdown != "hi full hydrated response from orca" {
-		t.Fatalf("expected Orca transcript_full.jsonl hydration to work, got %+v", o1.Messages)
+	if len(o1.Messages) != 0 || o1.LatestAssistantMarkdown != "hi full hydrated response from orca" {
+		t.Fatalf("expected hydrated lightweight metadata from Orca Discover, got %+v", o1)
+	}
+	o1Full, err := a.ParseSessionFile(o1.FilePath)
+	if err != nil || len(o1Full.Messages) != 2 || o1Full.Messages[1].Markdown != "hi full hydrated response from orca" {
+		t.Fatalf("expected Orca transcript_full.jsonl hydration to work, err=%v msgs=%+v", err, o1Full)
 	}
 	o2 := byID["conv-orca-2"]
 	if o2.AppDataDir != orcaHash2 || o2.ExternalSource != "orca" || o2.Title != "Second Orca" {

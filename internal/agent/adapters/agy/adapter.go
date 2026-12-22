@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
 const (
@@ -24,13 +25,51 @@ var (
 	_ adapters.AgentAdapter            = (*Adapter)(nil)
 	_ adapters.WatchDirFilter          = (*Adapter)(nil)
 	_ adapters.ExtraWatchFilesProvider = (*Adapter)(nil)
+	_ adapters.MetadataParser          = (*Adapter)(nil)
+	_ adapters.CacheInvalidator        = (*Adapter)(nil)
 )
 
 type cachedSession struct {
-	key      adapters.FileStatKey
-	fullStat adapters.FileStatSnapshot
-	fromOrca bool
-	rec      *adapters.SessionRecord
+	key                      adapters.FileStatKey
+	fullStat                 adapters.FileStatSnapshot
+	logsDirInode             uint64
+	fromOrca                 bool
+	meta                     adapters.SessionRecord // metadata only (Messages == nil)
+	baseMsgs                 []protocol.ContentMessage
+	tailMsgs                 []protocol.ContentMessage
+	tailOffset               int64
+	lineNum                  int
+	pendingToolCalls         []string
+	seq                      int64
+	hasUnrecoveredErr        bool
+	lastErr                  string
+	lastErrAt                int64
+	unresolvedHydrationCount int
+	fullOffset               int64
+	fullLineNum              int
+	fullLineAligned          bool
+}
+
+func (c *cachedSession) materializeMessages() []protocol.ContentMessage {
+	total := len(c.baseMsgs) + len(c.tailMsgs)
+	if total == 0 {
+		return nil
+	}
+	out := make([]protocol.ContentMessage, total)
+	copy(out, c.baseMsgs)
+	copy(out[len(c.baseMsgs):], c.tailMsgs)
+	return out
+}
+
+func (c *cachedSession) toRecord(filePath string, includeMessages bool) *adapters.SessionRecord {
+	cp := c.meta
+	cp.FilePath = filePath
+	if includeMessages {
+		cp.Messages = c.materializeMessages()
+	} else {
+		cp.Messages = nil
+	}
+	return &cp
 }
 
 type Adapter struct {
@@ -40,9 +79,23 @@ type Adapter struct {
 	nowFunc           func() time.Time
 	cache             adapters.FileParseCache[*cachedSession]
 	parseCount        atomic.Int64
+	fullParseCount    atomic.Int64
+	tailParseCount    atomic.Int64
+	fullHydrateScans  atomic.Int64
 	summaryMu         sync.Mutex
 	summaryCache      map[string]cachedSummaryDB
 	summaryQueryCount atomic.Int64
+}
+
+// InvalidateCaches drops all in-memory transcript parse and summary DB caches.
+func (a *Adapter) InvalidateCaches() {
+	if a == nil {
+		return
+	}
+	a.cache.Clear()
+	a.summaryMu.Lock()
+	a.summaryCache = nil
+	a.summaryMu.Unlock()
 }
 
 func defaultOrcaSessionsRoot() string {

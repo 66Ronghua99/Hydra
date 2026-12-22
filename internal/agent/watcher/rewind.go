@@ -483,6 +483,7 @@ func (m *Manager) pinCopiedCheckpointRefs(ctx context.Context, projectPath strin
 }
 
 func (m *Manager) RewindSession(ctx context.Context, req protocol.RewindSessionPayload) (*protocol.RewindSessionResponse, *protocol.RPCError) {
+	m.invalidateTmuxCache()
 	agentType := strings.TrimSpace(req.Agent)
 	sessionID := strings.TrimSpace(req.SessionID)
 	key := m.runs.Key(agentType, sessionID)
@@ -883,6 +884,7 @@ func (m *Manager) executeACPRebindSend(
 // ForkSession branches a new independent session from either the current end (native thread/fork or ACP session/fork)
 // or an earlier historical message (Codex native lastTurnId, or ACP context-seeded new session keeping original intact).
 func (m *Manager) ForkSession(ctx context.Context, req protocol.ForkSessionPayload) (*protocol.ForkSessionResponse, *protocol.RPCError) {
+	m.invalidateTmuxCache()
 	agentType := strings.TrimSpace(req.Agent)
 	sessionID := strings.TrimSpace(req.SessionID)
 	key := m.runs.Key(agentType, sessionID)

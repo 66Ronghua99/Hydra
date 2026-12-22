@@ -239,6 +239,7 @@ func (m *Manager) GetSessionLiveState(ctx context.Context, agentType, sessionID 
 }
 
 func (m *Manager) SetSessionConfig(ctx context.Context, agentType, sessionID, projectPath string, patch runtime.ConfigPatch) (*protocol.SessionConfigState, *protocol.RPCError) {
+	m.invalidateTmuxCache()
 	cs, _, rpcErr := m.lookupSessionForAction(agentType, sessionID)
 	if rpcErr != nil {
 		return nil, rpcErr
@@ -285,6 +286,7 @@ func (m *Manager) RespondInteraction(ctx context.Context, agentType, sessionID s
 }
 
 func (m *Manager) TakeoverNative(ctx context.Context, agentType, sessionID, projectPath string) (*protocol.SessionSummary, *protocol.RPCError) {
+	m.invalidateTmuxCache()
 	if _, ok := m.adapters[agentType]; !ok {
 		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "adapter not enabled"}
 	}
@@ -448,6 +450,7 @@ func (m *Manager) executeNativeSend(
 }
 
 func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, text string, attachments []protocol.PromptAttachment, patch runtime.ConfigPatch) (*protocol.SendPromptResponse, *protocol.RPCError) {
+	m.invalidateTmuxCache()
 	key := m.runs.Key(agentType, sessionID)
 	if !m.tryAcquireSessionOp(key) {
 		return nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "another session mutation is already in progress"}
@@ -592,6 +595,7 @@ func (m *Manager) markSessionRunning(ctx context.Context, key string) {
 }
 
 func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath, text string, attachments []protocol.PromptAttachment, patch runtime.ConfigPatch) (*protocol.SessionSummary, *protocol.RPCError) {
+	m.invalidateTmuxCache()
 	adapter, ok := m.adapters[agentType]
 	if !ok {
 		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "adapter not enabled"}
@@ -771,6 +775,7 @@ func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath, tex
 }
 
 func (m *Manager) AbortSession(ctx context.Context, agentType, sessionID string) *protocol.RPCError {
+	m.invalidateTmuxCache()
 	m.ClearNativeTurnError(agentType, sessionID)
 	hadPending := m.ClearPendingUserMessages(agentType, sessionID)
 	// Plain user Stop pauses any pending prompt queue and clears any Insert target

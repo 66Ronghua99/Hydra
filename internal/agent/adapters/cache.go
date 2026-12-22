@@ -4,15 +4,17 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 )
 
 // FileStatKey identifies a specific on-disk version of a regular file using
-// its cleaned path, byte size, and nanosecond modification timestamp.
+// its cleaned path, byte size, nanosecond modification timestamp, and inode.
 type FileStatKey struct {
 	Path            string
 	Size            int64
 	ModTimeUnixNano int64
+	Inode           uint64
 }
 
 // NewFileStatKey builds a FileStatKey from filePath and info.
@@ -25,15 +27,63 @@ func NewFileStatKey(filePath string, info os.FileInfo) (FileStatKey, bool) {
 		Path:            filepath.Clean(filePath),
 		Size:            info.Size(),
 		ModTimeUnixNano: info.ModTime().UnixNano(),
+		Inode:           fileInfoInode(info),
 	}, true
 }
 
-// FileStatSnapshot captures the presence, byte size, and nanosecond
-// modification timestamp of an optional companion regular file.
+// ValidateSessionFilePath performs a defensive Lstat/root check for direct
+// ParseSessionFile / ParseSessionMetadata calls where no pre-verified FileInfo
+// was supplied by Discover:
+//   - Rejects non-regular files (directories, FIFOs, devices).
+//   - Rejects symlinks whose resolved target escapes watchRoots.
+//   - Rejects paths lexically under watchRoots whose resolved target escapes
+//     watchRoots (e.g. an intermediate directory replaced by a symlink).
+func ValidateSessionFilePath(filePath string, watchRoots []string) (os.FileInfo, error) {
+	lInfo, err := os.Lstat(filePath)
+	if err != nil {
+		return nil, err
+	}
+	if lInfo.Mode()&os.ModeSymlink != 0 {
+		if !IsUnderAnyRoot(filePath, watchRoots) {
+			return nil, os.ErrPermission
+		}
+		sInfo, sErr := os.Stat(filePath)
+		if sErr != nil {
+			return nil, sErr
+		}
+		if !sInfo.Mode().IsRegular() {
+			return nil, os.ErrPermission
+		}
+		return sInfo, nil
+	}
+	if !lInfo.Mode().IsRegular() {
+		return nil, os.ErrPermission
+	}
+	cleanPath := filepath.Clean(filePath)
+	for _, root := range watchRoots {
+		trimmed := strings.TrimSpace(root)
+		if trimmed == "" {
+			continue
+		}
+		cleanRoot := filepath.Clean(trimmed)
+		rel, rErr := filepath.Rel(cleanRoot, cleanPath)
+		if rErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
+			if !IsUnderAnyRoot(filePath, watchRoots) {
+				return nil, os.ErrPermission
+			}
+			break
+		}
+	}
+	return lInfo, nil
+}
+
+// FileStatSnapshot captures the presence, byte size, nanosecond modification
+// timestamp, and inode of an optional companion regular file (e.g. SQLite -wal).
 type FileStatSnapshot struct {
 	Exists          bool
 	Size            int64
 	ModTimeUnixNano int64
+	Inode           uint64
 }
 
 // SnapshotFileStat creates a FileStatSnapshot from info.
@@ -46,6 +96,7 @@ func SnapshotFileStat(info os.FileInfo) FileStatSnapshot {
 		Exists:          true,
 		Size:            info.Size(),
 		ModTimeUnixNano: info.ModTime().UnixNano(),
+		Inode:           fileInfoInode(info),
 	}
 }
 
@@ -57,6 +108,18 @@ func CloneSessionRecord(rec *SessionRecord) *SessionRecord {
 	}
 	cp := *rec
 	cp.Messages = slices.Clone(rec.Messages)
+	return &cp
+}
+
+// CloneSessionMetadata returns a lightweight copy of rec without cloning its
+// Messages slice. Used by Discover() and metadata-only refreshes to eliminate
+// multi-megabyte slice cloning across hundreds of cached sessions.
+func CloneSessionMetadata(rec *SessionRecord) *SessionRecord {
+	if rec == nil {
+		return nil
+	}
+	cp := *rec
+	cp.Messages = nil
 	return &cp
 }
 

@@ -7,10 +7,18 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
+)
+
+const (
+	defaultPaneCacheTTL         = 3 * time.Second
+	defaultNoServerBackoffTTL   = 8 * time.Second
+	defaultLookPathNegCacheTTL  = 10 * time.Second
 )
 
 // PaneInfo describes a single tmux pane and the minimum idle time of clients attached to its session.
@@ -35,48 +43,202 @@ var allowedQuickKeys = map[string]string{
 // Bridge interacts with a local tmux server to inspect panes and inject bounded control inputs.
 type Bridge struct {
 	bufSeq atomic.Uint64
+
+	nowFunc func() time.Time
+
+	lookPathMu       sync.Mutex
+	tmuxBin          string
+	lookPathChecked  bool
+	lookPathRetryAt  time.Time
+
+	cacheMu          sync.Mutex
+	cachedPanes      []PaneInfo
+	cacheExpiresAt   time.Time
+	cacheValid       bool
+	cacheTTL         time.Duration
+	noServerCacheTTL time.Duration
+	agentBinaries    map[string]struct{}
+
+	// Test/observability counters for subprocess invocations.
+	listPanesExecCount atomic.Int64
+	psExecCount        atomic.Int64
 }
 
 // NewBridge returns a new tmux Bridge.
-func NewBridge() *Bridge { return &Bridge{} }
+func NewBridge() *Bridge {
+	return &Bridge{
+		cacheTTL:         defaultPaneCacheTTL,
+		noServerCacheTTL: defaultNoServerBackoffTTL,
+	}
+}
+
+func (b *Bridge) now() time.Time {
+	if b.nowFunc != nil {
+		return b.nowFunc()
+	}
+	return time.Now()
+}
+
+// SetAgentBinaries restricts ps process-tree inspection to panes running one of the
+// enabled CLI binary names (e.g. "agy", "codex", "omp", "kimi"). When no pane matches
+// an enabled CLI binary, ListPanes skips forking `ps` completely.
+func (b *Bridge) SetAgentBinaries(binaries []string) {
+	set := make(map[string]struct{}, len(binaries))
+	for _, bin := range binaries {
+		bin = strings.TrimSpace(bin)
+		if bin == "" {
+			continue
+		}
+		set[filepath.Base(bin)] = struct{}{}
+	}
+	b.cacheMu.Lock()
+	if len(set) == 0 {
+		b.agentBinaries = nil
+	} else {
+		b.agentBinaries = set
+	}
+	b.cacheValid = false
+	b.cacheMu.Unlock()
+}
+
+// InvalidateCache clears the cached tmux pane snapshot so the next query reads live state.
+func (b *Bridge) InvalidateCache() {
+	if b == nil {
+		return
+	}
+	b.cacheMu.Lock()
+	b.cacheValid = false
+	b.cachedPanes = nil
+	b.cacheExpiresAt = time.Time{}
+	b.cacheMu.Unlock()
+}
+
+func (b *Bridge) resolveTmuxPath() (string, bool) {
+	now := b.now()
+	b.lookPathMu.Lock()
+	if b.lookPathChecked {
+		if b.tmuxBin != "" {
+			bin := b.tmuxBin
+			b.lookPathMu.Unlock()
+			return bin, true
+		}
+		if now.Before(b.lookPathRetryAt) {
+			b.lookPathMu.Unlock()
+			return "", false
+		}
+	}
+	b.lookPathMu.Unlock()
+
+	bin, err := exec.LookPath("tmux")
+
+	b.lookPathMu.Lock()
+	b.lookPathChecked = true
+	if err == nil && bin != "" {
+		b.tmuxBin = bin
+		b.lookPathRetryAt = time.Time{}
+		b.lookPathMu.Unlock()
+		return bin, true
+	}
+	b.tmuxBin = ""
+	b.lookPathRetryAt = now.Add(defaultLookPathNegCacheTTL)
+	b.lookPathMu.Unlock()
+	return "", false
+}
 
 // Available reports whether the tmux binary is available in PATH.
 func (b *Bridge) Available() bool {
-	_, err := exec.LookPath("tmux")
-	return err == nil
+	_, ok := b.resolveTmuxPath()
+	return ok
 }
 
-// ListPanes lists all live tmux panes along with per-session attached client idle times.
-// If tmux is not installed or no server is running, it returns (nil, nil).
+// ListPanes returns live tmux panes using a bounded short TTL cache (<=3s when active,
+// <=8s negative backoff when no tmux server is running) for background scans.
+// Write/takeover paths MUST call ListPanesFresh to bypass the cache.
 func (b *Bridge) ListPanes(ctx context.Context) ([]PaneInfo, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if _, err := exec.LookPath("tmux"); err != nil {
+	now := b.now()
+	b.cacheMu.Lock()
+	if b.cacheValid && now.Before(b.cacheExpiresAt) {
+		cloned := slices.Clone(b.cachedPanes)
+		b.cacheMu.Unlock()
+		return cloned, nil
+	}
+	b.cacheMu.Unlock()
+	return b.listPanesLive(ctx)
+}
+
+// ListPanesFresh bypasses the TTL cache, queries tmux live, updates the cache, and returns
+// a fresh pane snapshot. Used by write RPCs and presence checks per [W2-3].
+func (b *Bridge) ListPanesFresh(ctx context.Context) ([]PaneInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return b.listPanesLive(ctx)
+}
+
+func (b *Bridge) listPanesLive(ctx context.Context) ([]PaneInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	tmuxBin, ok := b.resolveTmuxPath()
+	if !ok {
+		b.storePaneCache(nil, false)
 		return nil, nil
 	}
-	clientIdle := b.clientIdleBySession(ctx)
-	out, err := exec.CommandContext(ctx, "tmux", "list-panes", "-a", "-F",
+	b.listPanesExecCount.Add(1)
+	out, err := exec.CommandContext(ctx, tmuxBin, "list-panes", "-a", "-F",
 		"#{pane_id}\t#{session_name}\t#{pane_current_command}\t#{pane_current_path}\t#{session_attached}\t#{pane_pid}",
 	).Output()
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
+		// No tmux server running or empty server: apply bounded negative backoff (<=8s).
+		b.storePaneCache(nil, false)
 		return nil, nil
 	}
-	panes := parsePaneList(string(out), clientIdle)
+	rawOut := string(out)
+	if strings.TrimSpace(rawOut) == "" {
+		b.storePaneCache(nil, false)
+		return nil, nil
+	}
+	// Only query list-clients once list-panes confirms an active tmux server with panes.
+	clientIdle := b.clientIdleBySession(ctx, tmuxBin)
+	panes := parsePaneList(rawOut, clientIdle)
 	b.enrichBoundSessionIDs(ctx, panes)
-	return panes, nil
+	b.storePaneCache(panes, true)
+	return slices.Clone(panes), nil
 }
 
-func (b *Bridge) clientIdleBySession(ctx context.Context) map[string]int64 {
+func (b *Bridge) storePaneCache(panes []PaneInfo, serverRunning bool) {
+	ttl := b.cacheTTL
+	if ttl <= 0 {
+		ttl = defaultPaneCacheTTL
+	}
+	if !serverRunning {
+		neg := b.noServerCacheTTL
+		if neg <= 0 {
+			neg = defaultNoServerBackoffTTL
+		}
+		ttl = neg
+	}
+	now := b.now()
+	b.cacheMu.Lock()
+	b.cachedPanes = slices.Clone(panes)
+	b.cacheExpiresAt = now.Add(ttl)
+	b.cacheValid = true
+	b.cacheMu.Unlock()
+}
+
+func (b *Bridge) clientIdleBySession(ctx context.Context, tmuxBin string) map[string]int64 {
 	res := make(map[string]int64)
-	out, err := exec.CommandContext(ctx, "tmux", "list-clients", "-F", "#{session_name}\t#{client_activity}").Output()
+	out, err := exec.CommandContext(ctx, tmuxBin, "list-clients", "-F", "#{session_name}\t#{client_activity}").Output()
 	if err != nil {
 		return res
 	}
-	now := time.Now().Unix()
+	now := b.now().Unix()
 	for _, line := range strings.Split(strings.TrimRight(string(out), "\r\n"), "\n") {
 		if line == "" {
 			continue
@@ -144,16 +306,28 @@ type procEntry struct {
 }
 
 func (b *Bridge) enrichBoundSessionIDs(ctx context.Context, panes []PaneInfo) {
-	hasPID := false
+	b.cacheMu.Lock()
+	filterBins := b.agentBinaries
+	b.cacheMu.Unlock()
+
+	needsPS := false
 	for _, p := range panes {
-		if p.PanePID > 0 {
-			hasPID = true
+		if p.PanePID <= 0 {
+			continue
+		}
+		if len(filterBins) == 0 {
+			needsPS = true
+			break
+		}
+		if _, match := filterBins[p.CurrentCommand]; match {
+			needsPS = true
 			break
 		}
 	}
-	if !hasPID {
+	if !needsPS {
 		return
 	}
+	b.psExecCount.Add(1)
 	out, err := exec.CommandContext(ctx, "ps", "-eo", "pid=,ppid=,args=").Output()
 	if err != nil {
 		return

@@ -41,6 +41,7 @@ type SessionRecord struct {
 	IsAutomated             bool
 	UpdatedAt               int64
 	Messages                []protocol.ContentMessage
+	UserMessageCount        int
 	LatestUserSeq           int64
 	LatestAssistantSeq      int64
 	LatestAssistantMarkdown string
@@ -74,6 +75,18 @@ type WatchDirFilter interface {
 // conversation_summaries.db and its SQLite WAL file).
 type ExtraWatchFilesProvider interface {
 	ExtraWatchFiles() []string
+}
+
+// MetadataParser is optionally implemented by adapters to parse or fetch cached
+// session metadata for a single file without cloning the full Messages slice.
+type MetadataParser interface {
+	ParseSessionMetadata(filePath string) (*SessionRecord, error)
+}
+
+// CacheInvalidator is optionally implemented by adapters to drop all in-memory
+// parse/index/summary caches when AllowedRoots, managedWorktreeDirs, or EnabledCLIs change.
+type CacheInvalidator interface {
+	InvalidateCaches()
 }
 
 type activeRun struct {
@@ -444,6 +457,104 @@ func IsUnderAnyRoot(path string, roots []string) bool {
 		}
 	}
 	return false
+}
+
+// AllowedPathMatcher pre-resolves allowedRoots and managedWorktreeDirs once for
+// the duration of a single Discover() call (never cached across calls or config
+// changes per [W2-1]) so checking hundreds of sessions avoids redundant EvalSymlinks.
+type AllowedPathMatcher struct {
+	rawRoots       []string
+	resolvedRoots  []string
+	managedWTDirs  []string
+	decisionByPath map[string]bool
+}
+
+// NewAllowedPathMatcher builds a single-scan path allowlist matcher.
+func NewAllowedPathMatcher(ctx context.Context, allowedRoots []string) *AllowedPathMatcher {
+	m := &AllowedPathMatcher{
+		rawRoots:       allowedRoots,
+		resolvedRoots:  make([]string, 0, len(allowedRoots)),
+		managedWTDirs:  ManagedWorktreeDirsFromContext(ctx),
+		decisionByPath: make(map[string]bool, 16),
+	}
+	for _, r := range allowedRoots {
+		if resolved, ok := resolvePathWithSymlinks(r); ok {
+			m.resolvedRoots = append(m.resolvedRoots, resolved)
+		}
+	}
+	return m
+}
+
+// Allowed reports whether projectPath is permitted under allowedRoots (with real-time
+// symlink & sensitive-directory checks) or a managed worktree directory in ctx.
+func (m *AllowedPathMatcher) Allowed(projectPath string) bool {
+	trimmed := strings.TrimSpace(projectPath)
+	if trimmed == "" || !filepath.IsAbs(trimmed) {
+		return false
+	}
+	if cached, ok := m.decisionByPath[trimmed]; ok {
+		return cached
+	}
+	allowed := m.evaluate(trimmed)
+	m.decisionByPath[trimmed] = allowed
+	return allowed
+}
+
+func (m *AllowedPathMatcher) evaluate(trimmed string) bool {
+	if len(m.resolvedRoots) > 0 {
+		if resolvedPath, ok := resolvePathWithSymlinks(trimmed); ok {
+			under := false
+			for _, resolvedRoot := range m.resolvedRoots {
+				if isSameOrUnder(resolvedPath, resolvedRoot) {
+					under = true
+					break
+				}
+			}
+			if under && !config.IsSensitivePath(trimmed) {
+				return true
+			}
+		}
+	}
+	for _, wtDir := range m.managedWTDirs {
+		if wtDir != "" && IsManagedWorktreePath(trimmed, wtDir) {
+			return true
+		}
+	}
+	return false
+}
+
+// ReadLineCappedCount reads a single newline-delimited line from r like ReadLineCapped,
+// and also returns the exact number of bytes consumed from r plus whether the line
+// ended with a '\n' terminator (for safe byte-offset incremental tailing).
+func ReadLineCappedCount(r *bufio.Reader, maxBytes int) ([]byte, int64, bool, bool, error) {
+	if maxBytes <= 0 {
+		maxBytes = MaxJSONLLineBytes
+	}
+	var buf []byte
+	var consumed int64
+	oversized := false
+	for {
+		chunk, err := r.ReadSlice('\n')
+		consumed += int64(len(chunk))
+		if !oversized {
+			if len(buf)+len(chunk) > maxBytes {
+				oversized = true
+				buf = nil
+			} else if len(chunk) > 0 {
+				buf = append(buf, chunk...)
+			}
+		}
+		if err == nil {
+			return buf, consumed, true, oversized, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			return buf, consumed, false, oversized, io.EOF
+		}
+		return nil, consumed, false, oversized, err
+	}
 }
 
 // ReadLineCapped reads a single newline-delimited line from r without allowing
