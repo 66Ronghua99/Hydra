@@ -3,6 +3,7 @@ package coworker
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -442,5 +443,79 @@ func TestGracefulRefreshPassesRoomMemoryBytesForLeadVsNonLeadBranching(t *testin
 	workerCall := h.rt.WaitForCall(t, 3*time.Second)
 	if workerCall.SessionID != workerKey.SessionID || !strings.Contains(workerCall.Prompt, "**Skip** updating `ROOM_MEMORY.md`") || strings.Contains(workerCall.Prompt, "room-memory edit") || strings.Contains(workerCall.Prompt, "room-memory replace") {
 		t.Fatalf("expected non-lead worker wrap-up prompt to skip ROOM_MEMORY.md compaction, got:\n%s", workerCall.Prompt)
+	}
+}
+
+func TestRefreshWorkroomAllEmitsWorkroomUpdatedBeforeWrapupRotation(t *testing.T) {
+	h := newTestHarness(t)
+	h.createCoworker(t, "gr-dev", "agy", PermissionWorkspaceWrite)
+	room := h.createRoom(t, "Event Ordering Room", "", []string{"gr-dev"}, 20, 10, nil)
+	oldKey := bootstrapIdleMember(t, h, room.ID, "gr-dev")
+
+	var (
+		evMu   sync.Mutex
+		events []string
+	)
+	h.mgr.onEvent = func(action string, payload any) {
+		evMu.Lock()
+		defer evMu.Unlock()
+		switch action {
+		case protocol.EventWorkroomUpdated:
+			if ev, ok := payload.(protocol.WorkroomUpdatedEvent); ok {
+				for _, m := range ev.Workroom.Members {
+					if m.CoworkerID == "gr-dev" {
+						events = append(events, "workroom.updated:"+m.Status)
+					}
+				}
+			}
+		case protocol.EventWorkroomMemberStatus:
+			if ev, ok := payload.(protocol.WorkroomMemberStatusEvent); ok && ev.Member.CoworkerID == "gr-dev" {
+				events = append(events, "member_status:"+ev.Member.Status)
+			}
+		}
+	}
+
+	allResp, err := h.mgr.RefreshWorkroomAll(context.Background(), protocol.RefreshWorkroomAllRequest{
+		RoomID: room.ID,
+		Mode:   RefreshModeGraceful,
+	})
+	if err != nil {
+		t.Fatalf("RefreshWorkroomAll: %v", err)
+	}
+	if len(allResp.WrappingUp) != 1 || allResp.WrappingUp[0] != "gr-dev" {
+		t.Fatalf("expected WrappingUp=[gr-dev], got %+v", allResp.WrappingUp)
+	}
+
+	// Wait for wrap-up prompt to dispatch, then simulate instant completion.
+	call := h.rt.WaitForCall(t, 3*time.Second)
+	if call.SessionID != oldKey.SessionID {
+		t.Fatalf("expected wrap-up on %s, got %s", oldKey.SessionID, call.SessionID)
+	}
+	if err := h.mgr.RequestRefresh(context.Background(), room.ID, "gr-dev", "Graceful handoff from @gr-dev", ""); err != nil {
+		t.Fatalf("RequestRefresh: %v", err)
+	}
+	h.rt.EmitTurnFinished(oldKey, nil)
+
+	waitUntil(t, 3*time.Second, "gr-dev rotated to idle", func() bool {
+		m, err := h.store.GetWorkroomMember(room.ID, "gr-dev")
+		return err == nil && m.Status == MemberStatusIdle && m.SessionID == ""
+	})
+
+	evMu.Lock()
+	got := append([]string(nil), events...)
+	evMu.Unlock()
+
+	updatedIdx := -1
+	idleIdx := -1
+	for i, ev := range got {
+		if ev == "workroom.updated:running" && updatedIdx == -1 {
+			updatedIdx = i
+		}
+		if ev == "member_status:idle" {
+			idleIdx = i
+		}
+	}
+	if updatedIdx == -1 || idleIdx == -1 || updatedIdx > idleIdx {
+		t.Fatalf("expected workroom.updated:running before member_status:idle, got event sequence: %v", got)
 	}
 }

@@ -107,6 +107,88 @@ describe("PR-F2 Workroom Feed Epoch state helpers (#696 [E2][E3])", () => {
     expect(listAfterStale[0]?.feed_epoch_count).toBe(3);
   });
 
+  it("mergeWorkroomSummary does not regress a gracefully rotated idle member back to running on stale RefreshAll HTTP snapshot", () => {
+    const rotatedRoom = makeWorkroom({
+      feed_epoch_msg_id: 10,
+      feed_epoch_count: 1,
+      earlier_message_count: 9,
+      members: [
+        {
+          room_id: "rm-epoch",
+          coworker_id: "gr-dev",
+          scope_root: "",
+          display_name: "Grace Dev",
+          status: "idle",
+          session_id: "",
+          session_agent_type: "agy",
+          last_read_msg_id: 5,
+          unread_count: 0,
+          consecutive_failures: 0,
+          pending_refresh_summary: "Graceful handoff from @gr-dev: memory persisted.",
+          joined_at: 1700000000,
+          last_active_at: 1700000000,
+        },
+      ],
+    });
+    const staleRefreshAllSnapshot = makeWorkroom({
+      feed_epoch_msg_id: 10,
+      feed_epoch_count: 1,
+      earlier_message_count: 9,
+      members: [
+        {
+          room_id: "rm-epoch",
+          coworker_id: "gr-dev",
+          scope_root: "",
+          display_name: "Grace Dev",
+          status: "running",
+          session_id: "sess-old-1",
+          session_agent_type: "agy",
+          last_read_msg_id: 5,
+          unread_count: 0,
+          consecutive_failures: 0,
+          pending_refresh_summary: "",
+          joined_at: 1700000000,
+          last_active_at: 1700000000,
+        },
+      ],
+    });
+
+    const merged = mergeWorkroomSummary(rotatedRoom, staleRefreshAllSnapshot);
+    expect(merged.members[0]?.status).toBe("idle");
+    expect(merged.members[0]?.session_id).toBe("");
+    expect(merged.members[0]?.pending_refresh_summary).toBe(
+      "Graceful handoff from @gr-dev: memory persisted."
+    );
+
+    // Legitimate next-turn wakeup (new message advances last_read_msg_id) still transitions cleanly to running.
+    const nextTurnWakeup = makeWorkroom({
+      feed_epoch_msg_id: 10,
+      feed_epoch_count: 1,
+      earlier_message_count: 9,
+      members: [
+        {
+          room_id: "rm-epoch",
+          coworker_id: "gr-dev",
+          scope_root: "",
+          display_name: "Grace Dev",
+          status: "running",
+          session_id: "sess-new-2",
+          session_agent_type: "agy",
+          last_read_msg_id: 12,
+          unread_count: 0,
+          consecutive_failures: 0,
+          pending_refresh_summary: "",
+          joined_at: 1700000000,
+          last_active_at: 1700000010,
+        },
+      ],
+    });
+    const woken = mergeWorkroomSummary(merged, nextTurnWakeup);
+    expect(woken.members[0]?.status).toBe("running");
+    expect(woken.members[0]?.session_id).toBe("sess-new-2");
+    expect(woken.members[0]?.last_read_msg_id).toBe(12);
+  });
+
   it("mergeReferencedMessages keeps cross-epoch previews isolated and preserves ref equality when unchanged", () => {
     const refA = makeMsg({ id: 5, body_md: "Truncated old message" });
     const first = mergeReferencedMessages({}, [refA]);

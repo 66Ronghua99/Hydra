@@ -71,11 +71,34 @@ export function buildMemberSessionSummary(opts: {
 }
 
 /**
+ * Detects an out-of-order pre-rotation snapshot (e.g. an HTTP `RefreshWorkroomAll`
+ * response or delayed `workroom.updated` frame carrying the member's pre-rotation
+ * `running` status and old `session_id`) arriving after `workroom.member_status`
+ * has already rotated the member to `idle` with a cleared `session_id` and persisted
+ * `pending_refresh_summary`.
+ */
+function isStalePreRefreshMemberSnapshot(
+  cur: WorkroomMember,
+  inc: WorkroomMember
+): boolean {
+  return (
+    cur.status === "idle" &&
+    !cur.session_id &&
+    Boolean(cur.pending_refresh_summary) &&
+    (inc.status === "running" || inc.status === "waiting_input") &&
+    Boolean(inc.session_id) &&
+    !inc.pending_refresh_summary &&
+    inc.last_read_msg_id <= cur.last_read_msg_id
+  );
+}
+
+/**
  * Monotonically merges an incoming WorkroomSummary (e.g. from `workroom.updated`,
  * `GetWorkroom`, or `RefreshWorkroomAll`) onto existing client state so stale or
- * out-of-order WebSocket snapshots can never regress `feed_epoch_msg_id` /
- * `feed_epoch_count` / `earlier_message_count` (`#696 [E3]`) or wipe cached
- * member session histories.
+ * out-of-order WebSocket/HTTP snapshots can never regress `feed_epoch_msg_id` /
+ * `feed_epoch_count` / `earlier_message_count` (`#696 [E3]`), overwrite members
+ * whose watermark or graceful rotation already completed, or wipe cached member
+ * session histories.
  */
 export function mergeWorkroomSummary(
   prev: WorkroomSummary | null | undefined,
@@ -93,6 +116,15 @@ export function mergeWorkroomSummary(
   const mergedMembers = incoming.members.map((inc) => {
     const cur = prevById.get(inc.coworker_id);
     if (!cur) return inc;
+    if (cur.last_read_msg_id > inc.last_read_msg_id) {
+      return cur;
+    }
+    if (isStalePreRefreshMemberSnapshot(cur, inc)) {
+      return {
+        ...cur,
+        sessions: cur.sessions ?? inc.sessions,
+      };
+    }
     return {
       ...inc,
       sessions: inc.sessions ?? cur.sessions,
