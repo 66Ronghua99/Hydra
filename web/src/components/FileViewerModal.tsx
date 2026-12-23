@@ -1,7 +1,7 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { RefreshCw } from "lucide-react";
 import type {
   HydraClient,
-  FileContentResponse,
   FileTreeEntry,
   ParsedFileLink,
 } from "@hydra/protocol";
@@ -11,8 +11,11 @@ import {
   buildFileTargetKey,
   deriveFileViewerState,
   formatFileSize,
+  type MediaPreviewKind,
   type ScopedFileContent,
 } from "../utils/mediaPreview.js";
+import { loadViewerFile } from "../utils/loadViewerFile.js";
+import { runtimeMemoryCache } from "../cache/memoryCache.js";
 import { useTranslation } from "../i18n/index.js";
 import { useTabVisibility } from "../workbench/tabVisibilityContext.js";
 
@@ -58,6 +61,15 @@ export function FileViewerModal({
   const [previewMode, setPreviewMode] = useState(highlightStart === undefined);
   const lineRef = useRef<HTMLDivElement | null>(null);
   const fileReqSeqRef = useRef(0);
+  const unmountedRef = useRef(false);
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      fileReqSeqRef.current += 1;
+    };
+  }, []);
 
   const loadDir = useCallback(
     async (relDir: string) => {
@@ -84,7 +96,7 @@ export function FileViewerModal({
   );
 
   const openFile = useCallback(
-    async (relPath: string, nextHighlight?: HighlightRange) => {
+    async (relPath: string, nextHighlight?: HighlightRange, force = false) => {
       const reqId = ++fileReqSeqRef.current;
       const reqKey = buildFileTargetKey(machineId, projectPath, relPath);
       const range = nextHighlight ?? {};
@@ -92,29 +104,37 @@ export function FileViewerModal({
       setActiveHighlight(range);
       setPreviewMode(range.start === undefined);
       setLoadedErr(null);
-      setLoadingFile(true);
       setDrawerOpen(false);
-      try {
-        const resp = await client.rpc<FileContentResponse>(machineId, "file_read", {
-          project_path: projectPath,
-          path: relPath,
-        });
-        if (reqId !== fileReqSeqRef.current) return;
-        if (resp.error) {
-          setLoadedFile(null);
-          setLoadedErr({ key: reqKey, message: `${resp.error.code}: ${resp.error.message}` });
-        } else if (resp.payload) {
-          setLoadedFile({ key: reqKey, data: resp.payload });
+      if (!force) {
+        const cached = runtimeMemoryCache.getFile(reqKey);
+        if (cached) {
+          setLoadedFile({ key: reqKey, data: cached.data, blobUrl: cached.blobUrl });
+          setLoadingFile(false);
+          return;
         }
-      } catch (err) {
-        if (reqId !== fileReqSeqRef.current) return;
-        setLoadedFile(null);
-        setLoadedErr({
-          key: reqKey,
-          message: err instanceof Error ? err.message : t("files.readFileFailed"),
+      }
+      setLoadingFile(true);
+      try {
+        const result = await loadViewerFile({
+          client,
+          machineId,
+          projectPath,
+          filePath: relPath,
+          force,
+          isStillActive: () => !unmountedRef.current && reqId === fileReqSeqRef.current,
+          fallbackErrorText: t("files.readFileFailed"),
         });
+        if (result.status === "aborted") {
+          return;
+        }
+        if (result.status === "error") {
+          setLoadedFile(null);
+          setLoadedErr({ key: reqKey, message: result.message });
+        } else {
+          setLoadedFile({ key: reqKey, data: result.data, blobUrl: result.blobUrl });
+        }
       } finally {
-        if (reqId === fileReqSeqRef.current) {
+        if (!unmountedRef.current && reqId === fileReqSeqRef.current) {
           setLoadingFile(false);
         }
       }
@@ -151,9 +171,43 @@ export function FileViewerModal({
     projectPath,
     filePath: selectedPath,
     previewMode,
-    suppressWhileLoading: loadingFile,
+    suppressWhileLoading:
+      loadingFile && loadedFile?.key !== buildFileTargetKey(machineId, projectPath, selectedPath),
   });
   const activeFileErr = loadedErr?.key === targetKey ? loadedErr.message : "";
+
+  const mediaPreviewKind: MediaPreviewKind | null = showMediaPreview
+    ? previewKind === "svg"
+      ? "svg"
+      : previewKind === "pdf"
+        ? "pdf"
+        : "image"
+    : null;
+
+  const scopedBlobUrl = loadedFile?.key === targetKey ? loadedFile.blobUrl : undefined;
+
+  const cachedMedia = useMemo(() => {
+    if (!activeFile || !mediaPreviewKind) {
+      return { url: null as string | null, error: "" };
+    }
+    if (activeFile.encoding === "raw" && scopedBlobUrl) {
+      return { url: scopedBlobUrl, error: "" };
+    }
+    try {
+      const url = runtimeMemoryCache.ensureMediaBlobUrl(
+        targetKey,
+        machineId,
+        activeFile,
+        mediaPreviewKind
+      );
+      return { url, error: "" };
+    } catch (err) {
+      return {
+        url: null,
+        error: err instanceof Error ? err.message : t("media.decodeFailed"),
+      };
+    }
+  }, [activeFile, machineId, mediaPreviewKind, scopedBlobUrl, t, targetKey]);
 
   useEffect(() => {
     if (lineRef.current) {
@@ -254,6 +308,18 @@ export function FileViewerModal({
               {previewMode ? t("files.raw") : t("files.preview")}
             </button>
           )}
+          {selectedPath && (
+            <button
+              type="button"
+              disabled={loadingFile}
+              onClick={() => void openFile(selectedPath, activeHighlight, true)}
+              title={t("files.reloadFile")}
+              aria-label={t("files.reloadFile")}
+              className="h-7 w-7 inline-flex items-center justify-center rounded-lg border border-line bg-surface text-fg-secondary hover:bg-hover hover:text-fg disabled:opacity-40 transition"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loadingFile ? "animate-spin" : ""}`} />
+            </button>
+          )}
           <button
             type="button"
             onClick={onClose}
@@ -320,7 +386,7 @@ export function FileViewerModal({
               {activeFileErr}
             </div>
           )}
-          {loadingFile && (
+          {loadingFile && !activeFile && (
             <p className="text-xs text-fg-muted">
               {t("files.loadingFile", { path: selectedPath })}
             </p>
@@ -328,7 +394,7 @@ export function FileViewerModal({
           {!loadingFile && !activeFile && !activeFileErr && (
             <p className="text-xs text-fg-muted">{t("files.selectFilePrompt")}</p>
           )}
-          {!loadingFile && activeFile && (
+          {activeFile && (
             <>
               {activeFile.truncated && (
                 <div
@@ -349,13 +415,16 @@ export function FileViewerModal({
                     size: formatFileSize(activeFile.size),
                   })}
                 </div>
-              ) : showMediaPreview ? (
+              ) : showMediaPreview && mediaPreviewKind ? (
                 <div className="flex-1 min-h-0 flex flex-col">
                   <MediaFilePreview
-                    key={`${targetKey}:${previewKind}`}
+                    key={`${targetKey}:${mediaPreviewKind}`}
                     file={activeFile}
                     filePath={selectedPath}
-                    kind={previewKind === "svg" ? "svg" : previewKind === "pdf" ? "pdf" : "image"}
+                    kind={mediaPreviewKind}
+                    cachedBlobUrl={cachedMedia.url}
+                    cachedDecodeErr={cachedMedia.error}
+                    machineId={machineId}
                   />
                 </div>
               ) : previewKind === "markdown" && previewMode ? (

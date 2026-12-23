@@ -80,6 +80,7 @@ type machineConn struct {
 	writeMu      sync.Mutex
 	pendMu       sync.Mutex
 	pending      map[string]chan protocol.WireFrame
+	pendingRaw   map[string]chan rawFileReply
 	closed       chan struct{}
 	closeOnce    sync.Once
 }
@@ -316,6 +317,7 @@ func (rt *Router) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /api/machines", rt.auth.RequireAuth(http.HandlerFunc(rt.handleListMachines)))
 	mux.Handle("DELETE /api/machines/{id}", rt.auth.RequireAuth(http.HandlerFunc(rt.handleRevokeMachine)))
 	mux.Handle("GET /api/machines/sessions/stream", rt.auth.RequireAuth(http.HandlerFunc(rt.handleStreamSessions)))
+	mux.Handle("GET /api/machines/{id}/files/raw", rt.auth.RequireAuth(http.HandlerFunc(rt.handleRawFile)))
 	mux.Handle("POST /api/machines/{id}/rpc", rt.auth.RequireAuth(http.HandlerFunc(rt.handleMachineRPC)))
 	mux.HandleFunc("GET /ws/agent", rt.handleAgentWS)
 	mux.Handle("GET /ws/client", rt.auth.RequireAuth(http.HandlerFunc(rt.handleClientWS)))
@@ -698,9 +700,14 @@ func (rt *Router) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 	if err := conn.Write(hsCtx, websocket.MessageText, chalBytes); err != nil {
 		return
 	}
-	_, msg, err := conn.Read(hsCtx)
+	msgType, msg, err := conn.Read(hsCtx)
 	if err != nil {
 		rt.auth.RecordPublicFailure(ip)
+		return
+	}
+	if msgType != websocket.MessageText {
+		rt.auth.RecordPublicFailure(ip)
+		_ = conn.Close(websocket.StatusPolicyViolation, "binary frames not permitted before auth")
 		return
 	}
 	var respFrame protocol.WireFrame
@@ -753,6 +760,7 @@ func (rt *Router) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 		connCtx:      connCtx,
 		writeTimeout: rt.effectiveAgentWriteTimeout(),
 		pending:      make(map[string]chan protocol.WireFrame),
+		pendingRaw:   make(map[string]chan rawFileReply),
 		closed:       make(chan struct{}),
 	}
 
@@ -870,9 +878,17 @@ func (rt *Router) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 
 	// 3. Relay read loop
 	for {
-		_, raw, err := conn.Read(connCtx)
+		msgType, raw, err := conn.Read(connCtx)
 		if err != nil {
 			return
+		}
+		if msgType == websocket.MessageBinary {
+			hdr, body, decErr := protocol.DecodeRawFileFrame(raw)
+			if decErr != nil {
+				continue
+			}
+			mc.deliverRawBinary(hdr, body)
+			continue
 		}
 		if hdr, ok := parseAgentEventFrameFast(raw); ok {
 			// Authenticated machine_id enforcement [S3-2]: only reuse raw verbatim
@@ -896,10 +912,20 @@ func (rt *Router) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 		case protocol.FrameTypeRPCResponse:
 			mc.pendMu.Lock()
 			ch, ok := mc.pending[frame.ID]
+			var rawCh chan rawFileReply
+			if !ok && mc.pendingRaw != nil {
+				rawCh = mc.pendingRaw[frame.ID]
+			}
 			mc.pendMu.Unlock()
 			if ok {
 				select {
 				case ch <- frame:
+				default:
+				}
+			} else if rawCh != nil {
+				fCopy := frame
+				select {
+				case rawCh <- rawFileReply{textFrame: &fCopy}:
 				default:
 				}
 			}

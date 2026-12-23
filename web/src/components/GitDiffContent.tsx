@@ -4,6 +4,7 @@ import { RefreshCw } from "lucide-react";
 import type { HydraClient, GitDiffResponse } from "@hydra/protocol";
 import { shortenPath } from "../views/sorting.js";
 import { useTranslation } from "../i18n/index.js";
+import { useTabVisibility } from "../workbench/tabVisibilityContext.js";
 
 /**
  * Computes the vertical offset (in px) of `listEl` inside `scrollEl`'s
@@ -31,6 +32,7 @@ interface Props {
 
 export function GitDiffContent({ client, machineId, projectPath }: Props) {
   const { t } = useTranslation();
+  const isTabVisible = useTabVisibility();
   const [data, setData] = useState<GitDiffResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState("");
@@ -51,6 +53,7 @@ export function GitDiffContent({ client, machineId, projectPath }: Props) {
   }, []);
 
   useLayoutEffect(() => {
+    if (!isTabVisible) return;
     syncScrollMargin();
     if (typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(() => {
@@ -61,7 +64,7 @@ export function GitDiffContent({ client, machineId, projectPath }: Props) {
     return () => {
       ro.disconnect();
     };
-  }, [data, syncScrollMargin]);
+  }, [data, isTabVisible, syncScrollMargin]);
 
   const diffVirtualizer = useVirtualizer({
     count: diffLines.length,

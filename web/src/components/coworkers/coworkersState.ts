@@ -38,6 +38,9 @@ export function buildMemberSessionSummary(opts: {
   const projectPath = resolveEffectiveWorkspacePath(primaryWs);
   const projectName = primaryWs?.label || workroom.title || "Workroom";
 
+  const isLiveRunning =
+    !historicalSession && (member.status === "running" || member.status === "waiting_input");
+
   return {
     machine_id: machineId,
     agent_type: agentType,
@@ -56,7 +59,14 @@ export function buildMemberSessionSummary(opts: {
     last_read_seq: 0,
     has_unread: false,
     watched: false,
-    last_completed_at: historicalSession?.ended_at || member.last_active_at || workroom.updated_at,
+    // Never mirror volatile `workroom.updated_at` or in-flight `member.last_active_at`
+    // while a member turn is actively running (#805), so `useSessionLiveSync` does not
+    // repeatedly restart & starve its initial `read_messages` RPC.
+    last_completed_at: historicalSession
+      ? historicalSession.ended_at || historicalSession.started_at || 0
+      : isLiveRunning
+        ? 0
+        : member.last_active_at || 0,
   };
 }
 

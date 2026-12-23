@@ -8,6 +8,7 @@ import {
   triggerBlobDownload,
   type MediaPreviewKind,
 } from "../utils/mediaPreview.js";
+import { runtimeMemoryCache } from "../cache/memoryCache.js";
 import { DEFAULT_LOCALE, translate, useTranslation, type Locale } from "../i18n/index.js";
 
 export type ImageZoomMode = "fit" | "actual";
@@ -21,6 +22,16 @@ export interface MediaFilePreviewProps {
   file: FileContentResponse;
   filePath: string;
   kind: MediaPreviewKind;
+  /**
+   * Optional cache-owned `blob:` URL (managed by `runtimeMemoryCache`).
+   * When provided, this component pins the URL for its mounted lifetime and
+   * NEVER revokes it on unmount; ownership & eviction stay with the cache.
+   */
+  cachedBlobUrl?: string | null;
+  /** Optional decode error precomputed when creating `cachedBlobUrl`. */
+  cachedDecodeErr?: string;
+  /** Machine scope for cache-owned blob URL pinning. */
+  machineId?: string;
 }
 
 export interface MediaFilePreviewViewProps {
@@ -259,32 +270,53 @@ export function MediaFilePreviewView({
   );
 }
 
-export function MediaFilePreview({ file, filePath, kind }: MediaFilePreviewProps) {
+export function MediaFilePreview({
+  file,
+  filePath,
+  kind,
+  cachedBlobUrl,
+  cachedDecodeErr,
+  machineId,
+}: MediaFilePreviewProps) {
   const { locale } = useTranslation();
-  const [blobUrl, setBlobUrl] = useState<string | null>(null);
-  const [decodeErr, setDecodeErr] = useState("");
+  const usesExternalCache = cachedBlobUrl !== undefined || cachedDecodeErr !== undefined;
+  const [localBlobUrl, setLocalBlobUrl] = useState<string | null>(null);
+  const [localDecodeErr, setLocalDecodeErr] = useState("");
   const [imgLoadErr, setImgLoadErr] = useState(false);
   const [zoomMode, setZoomMode] = useState<ImageZoomMode>("fit");
   const [naturalSize, setNaturalSize] = useState<ImageDimensions | null>(null);
 
   useEffect(() => {
-    setBlobUrl(null);
-    setDecodeErr("");
     setImgLoadErr(false);
     setNaturalSize(null);
     setZoomMode("fit");
+
+    if (usesExternalCache) {
+      setLocalBlobUrl(null);
+      setLocalDecodeErr("");
+      if (!cachedBlobUrl) {
+        return;
+      }
+      return runtimeMemoryCache.pinBlobUrl(cachedBlobUrl, machineId);
+    }
+
+    setLocalBlobUrl(null);
+    setLocalDecodeErr("");
 
     return bindMediaPreviewObjectUrl(
       file,
       kind,
       {
-        onUrl: setBlobUrl,
-        onError: setDecodeErr,
+        onUrl: setLocalBlobUrl,
+        onError: setLocalDecodeErr,
       },
       URL,
       locale
     );
-  }, [file, kind, locale]);
+  }, [cachedBlobUrl, cachedDecodeErr, file, kind, locale, machineId, usesExternalCache]);
+
+  const blobUrl = usesExternalCache ? (cachedBlobUrl ?? null) : localBlobUrl;
+  const decodeErr = usesExternalCache ? (cachedDecodeErr ?? "") : localDecodeErr;
 
   const handleDownload = () => {
     if (!blobUrl) return;

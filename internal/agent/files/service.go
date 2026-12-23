@@ -3,7 +3,9 @@ package files
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -885,45 +887,71 @@ func expandUserHome(raw string) (string, *protocol.RPCError) {
 	return raw, nil
 }
 
-func (s *Service) ReadFile(projectPath, reqPath string) (*protocol.FileContentResponse, *protocol.RPCError) {
+// RawMediaResult holds a validated allowlisted binary media file (or 304 metadata)
+// for zero-Base64 streaming over GET /api/machines/{id}/files/raw.
+type RawMediaResult struct {
+	Path        string
+	MIMEType    string
+	Size        int64
+	ETag        string
+	NotModified bool
+	Data        []byte
+}
+
+// openValidatedFile enforces the single-source read-only security chain shared by
+// ReadFile and ReadMediaRaw: resolveSafePath -> isSecretTarget -> openFileStepByStep
+// (zero-TOCTOU *os.Root + O_NOFOLLOW) -> regular file check.
+func (s *Service) openValidatedFile(projectPath, reqPath string) (*os.File, os.FileInfo, string, *protocol.RPCError) {
 	if strings.TrimSpace(reqPath) == "" {
-		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "file path is required"}
+		return nil, nil, "", &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "file path is required"}
 	}
 	projReal, fileReal, rpcErr := s.resolveSafePath(projectPath, reqPath)
 	if rpcErr != nil {
-		return nil, rpcErr
+		return nil, nil, "", rpcErr
 	}
 	if s.isSecretTarget(projectPath, projReal, reqPath, fileReal) {
-		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "reading secret files is blocked"}
+		return nil, nil, "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "reading secret files is blocked"}
 	}
 
 	rel, err := filepath.Rel(projReal, fileReal)
 	if err != nil {
-		return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+		return nil, nil, "", &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
 	}
 	if rel == "." || rel == "" {
-		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "cannot read directory as file"}
+		return nil, nil, "", &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "cannot read directory as file"}
 	}
 	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "path escapes project directory"}
+		return nil, nil, "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "path escapes project directory"}
 	}
 
 	f, rpcErr := openFileStepByStep(projReal, rel)
 	if rpcErr != nil {
-		return nil, rpcErr
+		return nil, nil, "", rpcErr
 	}
-	defer f.Close()
 
 	finfo, err := f.Stat()
 	if err != nil {
-		return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+		_ = f.Close()
+		return nil, nil, "", &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
 	}
 	if finfo.IsDir() {
-		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "cannot read directory as file"}
+		_ = f.Close()
+		return nil, nil, "", &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "cannot read directory as file"}
 	}
 	if !finfo.Mode().IsRegular() {
-		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "cannot read non-regular file"}
+		_ = f.Close()
+		return nil, nil, "", &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "cannot read non-regular file"}
 	}
+
+	return f, finfo, rel, nil
+}
+
+func (s *Service) ReadFile(projectPath, reqPath string) (*protocol.FileContentResponse, *protocol.RPCError) {
+	f, finfo, rel, rpcErr := s.openValidatedFile(projectPath, reqPath)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	defer f.Close()
 
 	probe := make([]byte, mediaMagicProbeBytes)
 	n, err := io.ReadFull(f, probe)
@@ -933,26 +961,13 @@ func (s *Service) ReadFile(projectPath, reqPath string) (*protocol.FileContentRe
 	probe = probe[:n]
 
 	if mimeType, ok := detectAllowedBinaryMIME(probe, rel); ok {
-		if finfo.Size() > MaxBinaryFileReadBytes {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "binary preview exceeds 10 MiB limit"}
+		allBytes, binErr := readBoundedBinary(f, finfo, probe)
+		if binErr != nil {
+			if binErr.Code == protocol.ErrPayloadTooLarge {
+				return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: binErr.Message}
+			}
+			return nil, binErr
 		}
-		initCap := int(finfo.Size())
-		if initCap < len(probe) {
-			initCap = len(probe)
-		}
-		if initCap > MaxBinaryFileReadBytes+1 {
-			initCap = MaxBinaryFileReadBytes + 1
-		}
-		buf := bytes.NewBuffer(make([]byte, 0, initCap))
-		buf.Write(probe)
-		restLimit := int64(MaxBinaryFileReadBytes) - int64(len(probe)) + 1
-		if _, err := buf.ReadFrom(io.LimitReader(f, restLimit)); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
-		}
-		if buf.Len() > MaxBinaryFileReadBytes {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "binary preview exceeds 10 MiB limit"}
-		}
-		allBytes := buf.Bytes()
 		return &protocol.FileContentResponse{
 			Path:      filepath.ToSlash(rel),
 			Content:   base64.StdEncoding.EncodeToString(allBytes),
@@ -993,6 +1008,143 @@ func (s *Service) ReadFile(projectPath, reqPath string) (*protocol.FileContentRe
 		Truncated: truncated,
 		Size:      finfo.Size(),
 	}, nil
+}
+
+// ReadMediaRaw validates a read-only allowlisted binary media file (8 magic-verified
+// formats only; SVG/HTML/text/unknown binaries are strictly rejected with ERR_UNSUPPORTED_MEDIA),
+// enforces the 10 MiB LimitReader cap (ERR_PAYLOAD_TOO_LARGE), computes a pure anonymous
+// content SHA-256 strong ETag ("sha256:<64hex>"), and evaluates If-None-Match ONLY after
+// all security and content checks succeed.
+func (s *Service) ReadMediaRaw(projectPath, reqPath, ifNoneMatch string) (*RawMediaResult, *protocol.RPCError) {
+	if len(ifNoneMatch) > protocol.MaxIfNoneMatchBytes {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "If-None-Match header too large"}
+	}
+
+	f, finfo, rel, rpcErr := s.openValidatedFile(projectPath, reqPath)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	defer f.Close()
+
+	probe := make([]byte, mediaMagicProbeBytes)
+	n, err := io.ReadFull(f, probe)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+	}
+	probe = probe[:n]
+
+	mimeType, ok := detectAllowedBinaryMIME(probe, rel)
+	if !ok || !protocol.IsAllowedRawBinaryMIME(mimeType) {
+		return nil, &protocol.RPCError{Code: protocol.ErrUnsupportedMedia, Message: "file is not an allowlisted binary media"}
+	}
+
+	allBytes, binErr := readBoundedBinary(f, finfo, probe)
+	if binErr != nil {
+		return nil, binErr
+	}
+
+	sum := sha256.Sum256(allBytes)
+	etag := `"sha256:` + hex.EncodeToString(sum[:]) + `"`
+	relSlash := filepath.ToSlash(rel)
+
+	if matchesIfNoneMatch(ifNoneMatch, etag) {
+		return &RawMediaResult{
+			Path:        relSlash,
+			MIMEType:    mimeType,
+			Size:        int64(len(allBytes)),
+			ETag:        etag,
+			NotModified: true,
+		}, nil
+	}
+
+	return &RawMediaResult{
+		Path:     relSlash,
+		MIMEType: mimeType,
+		Size:     int64(len(allBytes)),
+		ETag:     etag,
+		Data:     allBytes,
+	}, nil
+}
+
+func readBoundedBinary(f *os.File, finfo os.FileInfo, probe []byte) ([]byte, *protocol.RPCError) {
+	if finfo.Size() > MaxBinaryFileReadBytes {
+		return nil, &protocol.RPCError{Code: protocol.ErrPayloadTooLarge, Message: "binary preview exceeds 10 MiB limit"}
+	}
+	initCap := int(finfo.Size())
+	if initCap < len(probe) {
+		initCap = len(probe)
+	}
+	if initCap > MaxBinaryFileReadBytes+1 {
+		initCap = MaxBinaryFileReadBytes + 1
+	}
+	buf := bytes.NewBuffer(make([]byte, 0, initCap))
+	buf.Write(probe)
+	restLimit := int64(MaxBinaryFileReadBytes) - int64(len(probe)) + 1
+	if _, err := buf.ReadFrom(io.LimitReader(f, restLimit)); err != nil {
+		return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+	}
+	if buf.Len() > MaxBinaryFileReadBytes {
+		return nil, &protocol.RPCError{Code: protocol.ErrPayloadTooLarge, Message: "binary preview exceeds 10 MiB limit"}
+	}
+	return buf.Bytes(), nil
+}
+
+// matchesIfNoneMatch checks whether rawHeader matches targetETag using RFC 9110 weak
+// comparison (stripping optional W/ prefix) while unconditionally rejecting wildcard "*"
+// to prevent file-existence oracle attacks.
+func matchesIfNoneMatch(rawHeader, targetETag string) bool {
+	if len(rawHeader) == 0 || len(rawHeader) > protocol.MaxIfNoneMatchBytes || targetETag == "" {
+		return false
+	}
+	s := strings.TrimSpace(rawHeader)
+	if s == "" {
+		return false
+	}
+	for s != "" {
+		s = strings.TrimLeft(s, " \t,")
+		if s == "" {
+			break
+		}
+		// Unconditionally reject wildcard "*" anywhere in If-None-Match.
+		if s[0] == '*' {
+			return false
+		}
+		var tok string
+		if strings.HasPrefix(s, `W/"`) || s[0] == '"' {
+			startQuote := strings.IndexByte(s, '"')
+			endRel := strings.IndexByte(s[startQuote+1:], '"')
+			if endRel < 0 {
+				return false
+			}
+			end := startQuote + 1 + endRel + 1
+			tok = s[:end]
+			s = s[end:]
+			s = strings.TrimLeft(s, " \t")
+			if s != "" && s[0] != ',' {
+				return false
+			}
+		} else {
+			if idx := strings.IndexByte(s, ','); idx >= 0 {
+				tok = strings.TrimSpace(s[:idx])
+				s = s[idx+1:]
+			} else {
+				tok = strings.TrimSpace(s)
+				s = ""
+			}
+			if tok == "*" {
+				return false
+			}
+		}
+		norm := strings.TrimPrefix(tok, "W/")
+		if norm == targetETag {
+			// Continue scanning remaining tokens to ensure no wildcard "*" is smuggled later.
+			if strings.Contains(s, "*") {
+				return false
+			}
+			return true
+		}
+	}
+	return false
 }
 
 // SearchFiles searches non-secret, non-ignored project files by relative path/basename.

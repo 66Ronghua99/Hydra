@@ -13,6 +13,32 @@ export const PREVIEWABLE_IMAGE_MIMES: ReadonlySet<string> = new Set([
 export const PREVIEWABLE_PDF_MIME = "application/pdf" as const;
 export const SVG_MIME = "image/svg+xml" as const;
 
+/**
+ * File extensions eligible for direct zero-Base64 binary streaming via
+ * GET /api/machines/{id}/files/raw. Strictly excludes .svg (served via UTF-8
+ * text + gzip, never raw endpoint [R3-2]).
+ */
+export const BINARY_MEDIA_CANDIDATE_EXTENSIONS: ReadonlySet<string> = new Set([
+  ".pdf",
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".gif",
+  ".webp",
+  ".bmp",
+  ".ico",
+  ".avif",
+]);
+
+export function isBinaryMediaCandidatePath(filePath: string): boolean {
+  const lower = filePath.trim().toLowerCase();
+  const slashIdx = Math.max(lower.lastIndexOf("/"), lower.lastIndexOf("\\"));
+  const base = slashIdx >= 0 ? lower.slice(slashIdx + 1) : lower;
+  const dotIdx = base.lastIndexOf(".");
+  if (dotIdx <= 0) return false;
+  return BINARY_MEDIA_CANDIDATE_EXTENSIONS.has(base.slice(dotIdx));
+}
+
 export type FilePreviewKind =
   | "image"
   | "pdf"
@@ -26,6 +52,7 @@ export type MediaPreviewKind = "image" | "svg" | "pdf";
 export interface ScopedFileContent {
   key: string;
   data: FileContentResponse;
+  blobUrl?: string;
 }
 
 export interface FileViewerState {
@@ -105,7 +132,7 @@ export function classifyFilePreview(
   const normalizedMime = file?.mime_type?.trim().toLowerCase() ?? "";
   const lowerPath = filePath.trim().toLowerCase();
 
-  if (file?.encoding === "base64") {
+  if (file?.encoding === "base64" || file?.encoding === "raw") {
     if (PREVIEWABLE_IMAGE_MIMES.has(normalizedMime)) {
       return "image";
     }

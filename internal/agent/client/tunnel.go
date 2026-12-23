@@ -486,6 +486,31 @@ func (tc *TunnelClient) writeFrameTo(ctx context.Context, ac *activeConn, f prot
 	return ac.conn.Write(wctx, websocket.MessageText, b)
 }
 
+func (tc *TunnelClient) writeBinaryTo(ctx context.Context, ac *activeConn, data []byte) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if ac.ctx != nil && ac.ctx.Err() != nil {
+		return ac.ctx.Err()
+	}
+	ac.writeMu.Lock()
+	defer ac.writeMu.Unlock()
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if ac.ctx != nil && ac.ctx.Err() != nil {
+		return ac.ctx.Err()
+	}
+
+	baseCtx := ac.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	wctx, cancel := context.WithTimeout(baseCtx, tc.effectiveWriteTimeout())
+	defer cancel()
+	return ac.conn.Write(wctx, websocket.MessageBinary, data)
+}
+
 func (tc *TunnelClient) connectAndServe(ctx context.Context) (bool, error) {
 	hc, err := tc.hubHTTPClient()
 	if err != nil {
@@ -659,6 +684,11 @@ func (tc *TunnelClient) handleRPC(connCtx context.Context, ac *activeConn, req p
 	}
 	rpcCtx, rpcCancel := context.WithTimeout(connCtx, timeout)
 	defer rpcCancel()
+
+	if req.Action == protocol.ActionFileReadRaw {
+		tc.handleFileReadRawRPC(rpcCtx, connCtx, ac, req)
+		return
+	}
 
 	payload, rpcErr := tc.dispatch(rpcCtx, req.Action, req.Payload)
 	if rpcCtx.Err() != nil || connCtx.Err() != nil {
