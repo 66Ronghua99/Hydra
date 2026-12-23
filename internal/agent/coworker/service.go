@@ -490,6 +490,10 @@ func (m *Manager) CreateWorkroom(ctx context.Context, req protocol.CreateWorkroo
 	if title == "" {
 		return nil, fmt.Errorf("%w: title is required", ErrInvalidInput)
 	}
+	stallWarnSec, stallHardSec, err := ResolveTurnStallConfig(req.TurnStallWarnSec, req.TurnStallHardSec, m.defaultTurnStallHardSec)
+	if err != nil {
+		return nil, err
+	}
 	roomID, err := newWorkroomID()
 	if err != nil {
 		return nil, err
@@ -537,6 +541,8 @@ func (m *Manager) CreateWorkroom(ctx context.Context, req protocol.CreateWorkroo
 		Members:            members,
 		MaxAutonomousTurns: req.MaxAutonomousTurns,
 		SoftEscalateTurns:  req.SoftEscalateTurns,
+		TurnStallWarnSec:   &stallWarnSec,
+		TurnStallHardSec:   &stallHardSec,
 		AutoRotateOnIdle:   req.AutoRotateOnIdle,
 	})
 	if err != nil {
@@ -570,6 +576,8 @@ func (m *Manager) UpdateWorkroom(ctx context.Context, req protocol.UpdateWorkroo
 		Goal:               req.Goal,
 		MaxAutonomousTurns: req.MaxAutonomousTurns,
 		SoftEscalateTurns:  req.SoftEscalateTurns,
+		TurnStallWarnSec:   req.TurnStallWarnSec,
+		TurnStallHardSec:   req.TurnStallHardSec,
 		AutoRotateOnIdle:   req.AutoRotateOnIdle,
 	}
 	var createdWorktrees []RemoveWorktreeOptions

@@ -285,7 +285,7 @@ func (m *Manager) handleTurnFinishedInternal(key runtime.SessionKey, turnErr err
 			st.inFlight = true
 			st.turnDispatched = false
 			st.turnGen++
-			st.turnStartedAt = time.Now()
+			st.turnStartedAt = m.nowTime()
 			nudgeGen := st.turnGen
 			m.mu.Unlock()
 
@@ -579,6 +579,65 @@ func (m *Manager) stopTurnStallWatchLocked(st *memberTurnState) {
 	}
 }
 
+func (m *Manager) resolveEffectiveTurnStallThresholds(roomID string) (warnDur, hardDur time.Duration) {
+	// Sub-minute override mode preserves deterministic fast unit tests.
+	if m.turnStallTimeout > 0 && m.turnStallTimeout < time.Minute {
+		hardDur = m.turnStallTimeout
+		if m.turnStallWarnTimeout > 0 && m.turnStallWarnTimeout < hardDur {
+			warnDur = m.turnStallWarnTimeout
+		}
+		return warnDur, hardDur
+	}
+
+	warnSec := DefaultTurnStallWarnSec
+	hardSec := m.defaultTurnStallHardSec
+	if hardSec < MinTurnStallHardSec || hardSec > MaxTurnStallHardSec {
+		hardSec = DefaultTurnStallHardSec
+	}
+	if m.store != nil {
+		if dbWarn, dbHard, err := m.store.GetWorkroomStallConfig(roomID); err == nil {
+			warnSec = dbWarn
+			hardSec = dbHard
+		}
+	}
+
+	// Fail-safe runtime clamp in case SQLite values were manually altered.
+	if hardSec < MinTurnStallHardSec {
+		hardSec = MinTurnStallHardSec
+	} else if hardSec > MaxTurnStallHardSec {
+		hardSec = MaxTurnStallHardSec
+	}
+	if warnSec < 0 || warnSec >= hardSec || (warnSec > 0 && warnSec < MinTurnStallWarnSec) {
+		warnSec = 0
+	}
+
+	return time.Duration(warnSec) * time.Second, time.Duration(hardSec) * time.Second
+}
+
+func formatCompactDuration(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	if d < time.Second {
+		return d.Round(time.Millisecond).String()
+	}
+	totalSec := int64(d.Round(time.Second) / time.Second)
+	hours := totalSec / 3600
+	mins := (totalSec % 3600) / 60
+	secs := totalSec % 60
+	var b strings.Builder
+	if hours > 0 {
+		fmt.Fprintf(&b, "%dh", hours)
+	}
+	if mins > 0 {
+		fmt.Fprintf(&b, "%dm", mins)
+	}
+	if secs > 0 || b.Len() == 0 {
+		fmt.Fprintf(&b, "%ds", secs)
+	}
+	return b.String()
+}
+
 func (m *Manager) startTurnStallWatch(mk memberKey, key runtime.SessionKey, expectedGen uint64) {
 	if m.turnStallTimeout <= 0 || m.rt == nil {
 		return
@@ -595,7 +654,7 @@ func (m *Manager) startTurnStallWatch(mk memberKey, key runtime.SessionKey, expe
 	st.turnWatchCancel = watchCancel
 	startedAt := st.turnStartedAt
 	if startedAt.IsZero() {
-		startedAt = time.Now()
+		startedAt = m.nowTime()
 	}
 	m.mu.Unlock()
 
@@ -603,7 +662,6 @@ func (m *Manager) startTurnStallWatch(mk memberKey, key runtime.SessionKey, expe
 	if poll <= 0 {
 		poll = 15 * time.Second
 	}
-	stallTimeout := m.turnStallTimeout
 
 	m.wg.Add(1)
 	go func() {
@@ -614,11 +672,14 @@ func (m *Manager) startTurnStallWatch(mk memberKey, key runtime.SessionKey, expe
 		defer ticker.Stop()
 
 		lastActivity := startedAt
+		softWarned := false
 		for {
 			select {
 			case <-watchCtx.Done():
 				return
-			case now := <-ticker.C:
+			case <-ticker.C:
+				now := m.nowTime()
+
 				m.mu.Lock()
 				cur, exists := m.members[mk]
 				active := exists && cur.inFlight && cur.turnGen == expectedGen
@@ -629,27 +690,92 @@ func (m *Manager) startTurnStallWatch(mk memberKey, key runtime.SessionKey, expe
 
 				if len(m.rt.PendingInteractions(key.AgentType, key.SessionID)) > 0 {
 					lastActivity = now
+					softWarned = false
 					continue
 				}
 				if ov, hasOv := m.rt.OverlaySummary(key.AgentType, key.SessionID); hasOv {
 					if ov.Status == "waiting_input" || ov.PendingInteractionCount > 0 {
 						lastActivity = now
+						softWarned = false
 						continue
 					}
 					if ov.LastActivityAt > 0 {
 						if act := time.Unix(ov.LastActivityAt, 0); act.After(lastActivity) {
 							lastActivity = act
+							softWarned = false
 						}
 					}
 				}
 
-				if now.Sub(lastActivity) >= stallTimeout {
-					m.handleTurnStallTimeout(mk, key, expectedGen, stallTimeout)
+				warnDur, hardDur := m.resolveEffectiveTurnStallThresholds(mk.roomID)
+				idleFor := now.Sub(lastActivity)
+
+				// Hard timeout strictly takes precedence over soft warning so a tick that
+				// crosses hardDur never emits a spurious "still running" soft notice first.
+				if idleFor >= hardDur {
+					m.handleTurnStallTimeout(mk, key, expectedGen, hardDur)
 					return
+				}
+
+				if warnDur > 0 && idleFor >= warnDur && !softWarned {
+					softWarned = true
+					m.emitTurnStallSoftWarning(mk, expectedGen, idleFor, hardDur)
 				}
 			}
 		}
 	}()
+}
+
+// emitTurnStallSoftWarning posts a single non-disruptive system_notice to @owner and
+// sends one owner notification without cancelling the turn, altering member status,
+// flagging needs_owner_attention, incrementing autonomous_turns_since_owner, or waking
+// any coworker. Never calls store or notify while holding m.mu.
+func (m *Manager) emitTurnStallSoftWarning(mk memberKey, expectedGen uint64, idleFor, hardDur time.Duration) {
+	m.mu.Lock()
+	cur, ok := m.members[mk]
+	active := ok && cur.inFlight && cur.turnGen == expectedGen
+	m.mu.Unlock()
+	if !active || m.store == nil {
+		return
+	}
+
+	room, err := m.store.GetWorkroom(mk.roomID)
+	if err != nil || room.Status == WorkroomStatusArchived {
+		return
+	}
+
+	remaining := hardDur - idleFor
+	if remaining < 0 {
+		remaining = 0
+	}
+	elapsedStr := formatCompactDuration(idleFor)
+	remainingStr := formatCompactDuration(remaining)
+	hardStr := formatCompactDuration(hardDur)
+	bodyMD := fmt.Sprintf(
+		"Coworker `@%s` has had no runtime output for %s (still running — possibly waiting on a long build/test or background command). Hard reset will trigger in %s (at %s) if silence continues. You can inspect `@%s` or manually Abort / Force Reset if it looks stuck.",
+		mk.coworkerID,
+		elapsedStr,
+		remainingStr,
+		hardStr,
+		mk.coworkerID,
+	)
+
+	msg, merr := m.store.AppendMessage(protocol.WorkroomMessage{
+		RoomID:     room.ID,
+		SenderType: SenderTypeSystem,
+		SenderID:   "system",
+		Recipients: []string{"@owner"},
+		Kind:       MessageKindSystemNotice,
+		BodyMD:     bodyMD,
+	})
+	if merr == nil {
+		m.emitWorkroomMessage(room.ID, msg)
+	}
+	m.notifyOwner(
+		room.ID,
+		fmt.Sprintf("[%s] @%s silent for %s", room.Title, mk.coworkerID, elapsedStr),
+		singleLinePreview(bodyMD, 200),
+	)
 }
 
 func (m *Manager) handleTurnStallTimeout(mk memberKey, key runtime.SessionKey, expectedGen uint64, stallTimeout time.Duration) {

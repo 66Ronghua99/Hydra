@@ -29,6 +29,12 @@ import { Tooltip } from "../Tooltip.js";
 import { ConfirmActionModal } from "../ConfirmActionModal.js";
 import { getRightRailToggleIndicator } from "./coworkersRailLayout.js";
 import { dispatchSignedCoworkerAction } from "./coworkerUtils.js";
+import {
+  DEFAULT_STALL_HARD_MIN,
+  DEFAULT_STALL_WARN_MIN,
+  parseAndValidateStallMinutes,
+  secondsToStallMinutes,
+} from "./stallConfig.js";
 import type { WorkroomCenterPerspective } from "./coworkersState.js";
 import { buildWorkroomConfirmation } from "./workroomConfirmations.js";
 import { useTranslation } from "../../i18n/index.js";
@@ -95,6 +101,12 @@ export function WorkroomStageHeader({
   const [settingsSoftTurns, setSettingsSoftTurns] = useState(
     String(workroom.soft_escalate_turns || 10)
   );
+  const [settingsStallWarnMin, setSettingsStallWarnMin] = useState(() =>
+    secondsToStallMinutes(workroom.turn_stall_warn_sec, DEFAULT_STALL_WARN_MIN)
+  );
+  const [settingsStallHardMin, setSettingsStallHardMin] = useState(() =>
+    secondsToStallMinutes(workroom.turn_stall_hard_sec, DEFAULT_STALL_HARD_MIN)
+  );
   const [settingsAutoRotate, setSettingsAutoRotate] = useState(
     Boolean(workroom.auto_rotate_on_idle)
   );
@@ -102,6 +114,12 @@ export function WorkroomStageHeader({
 
   useEffect(() => {
     setSettingsOpen(false);
+    setSettingsStallWarnMin(
+      secondsToStallMinutes(workroom.turn_stall_warn_sec, DEFAULT_STALL_WARN_MIN)
+    );
+    setSettingsStallHardMin(
+      secondsToStallMinutes(workroom.turn_stall_hard_sec, DEFAULT_STALL_HARD_MIN)
+    );
     setSettingsAutoRotate(Boolean(workroom.auto_rotate_on_idle));
     setPendingConfirm(null);
   }, [workroom.id, machineId]);
@@ -146,6 +164,12 @@ export function WorkroomStageHeader({
     setSettingsGoal(workroom.goal ?? "");
     setSettingsMaxTurns(String(workroom.max_autonomous_turns || 20));
     setSettingsSoftTurns(String(workroom.soft_escalate_turns || 10));
+    setSettingsStallWarnMin(
+      secondsToStallMinutes(workroom.turn_stall_warn_sec, DEFAULT_STALL_WARN_MIN)
+    );
+    setSettingsStallHardMin(
+      secondsToStallMinutes(workroom.turn_stall_hard_sec, DEFAULT_STALL_HARD_MIN)
+    );
     setSettingsAutoRotate(Boolean(workroom.auto_rotate_on_idle));
     setSettingsOpen(true);
   };
@@ -153,6 +177,14 @@ export function WorkroomStageHeader({
   const handleSaveRoomSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!machineId) return;
+    const stallValidation = parseAndValidateStallMinutes(
+      settingsStallWarnMin,
+      settingsStallHardMin
+    );
+    if (!stallValidation.ok) {
+      onRoomActionErr(t(stallValidation.errorKey));
+      return;
+    }
     setSavingSettings(true);
     onRoomActionErr("");
     const payload: UpdateWorkroomRequest = {
@@ -161,6 +193,8 @@ export function WorkroomStageHeader({
       goal: settingsGoal.trim(),
       max_autonomous_turns: Math.max(1, parseInt(settingsMaxTurns, 10) || 20),
       soft_escalate_turns: Math.max(1, parseInt(settingsSoftTurns, 10) || 10),
+      turn_stall_warn_sec: stallValidation.warnSec,
+      turn_stall_hard_sec: stallValidation.hardSec,
       auto_rotate_on_idle: settingsAutoRotate,
     };
     const res = await dispatchSignedCoworkerAction<UpdateWorkroomResponse>({
@@ -413,6 +447,7 @@ export function WorkroomStageHeader({
       {/* Inline Workroom Settings Drawer/Bar */}
       {settingsOpen && (
         <form
+          noValidate
           onSubmit={(e) => void handleSaveRoomSettings(e)}
           className="shrink-0 border-b border-line bg-surface-subtle px-3 py-2.5 space-y-2"
         >
@@ -470,7 +505,40 @@ export function WorkroomStageHeader({
                 className="w-full rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg focus:outline-none focus:border-line-strong"
               />
             </label>
+            <label className="space-y-1">
+              <span className="text-[11px] text-fg-muted">
+                {t("workroom.settings.fieldStallWarnMin")}
+              </span>
+              <input
+                type="number"
+                min={0}
+                max={59}
+                step={1}
+                data-testid="workroom-settings-stall-warn-min"
+                value={settingsStallWarnMin}
+                onChange={(e) => setSettingsStallWarnMin(e.target.value)}
+                className="w-full rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg focus:outline-none focus:border-line-strong"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-[11px] text-fg-muted">
+                {t("workroom.settings.fieldStallHardMin")}
+              </span>
+              <input
+                type="number"
+                min={1}
+                max={60}
+                step={1}
+                data-testid="workroom-settings-stall-hard-min"
+                value={settingsStallHardMin}
+                onChange={(e) => setSettingsStallHardMin(e.target.value)}
+                className="w-full rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg focus:outline-none focus:border-line-strong"
+              />
+            </label>
           </div>
+          <p className="text-[10.5px] text-fg-muted leading-snug">
+            {t("workroom.settings.stallHint")}
+          </p>
           <label className="flex items-start gap-2 rounded-lg border border-line-subtle bg-canvas px-2.5 py-2 cursor-pointer">
             <input
               type="checkbox"

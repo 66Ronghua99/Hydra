@@ -1880,3 +1880,70 @@ func TestPostWorkroomMessageAttachmentsCanonicalAndWireMetadata(t *testing.T) {
 		t.Fatalf("WorkroomMessage attachments round-trip mismatch: %+v", decoded.Attachments)
 	}
 }
+
+func TestWorkroomStallConfigCanonicalWriteParity(t *testing.T) {
+	zero := 0
+	hard1800 := 1800
+
+	// 1. CreateWorkroomRequest with explicit turn_stall_warn_sec: 0 and turn_stall_hard_sec: 1800.
+	//    *int + omitempty MUST preserve explicit 0 to match JS JSON.stringify canonical bytes.
+	createPayload, err := json.Marshal(CreateWorkroomRequest{
+		Title:            "Stall Room",
+		Workspaces:       []WorkroomWorkspaceMount{},
+		Members:          []WorkroomMemberInviteSpec{{CoworkerID: "zerg"}},
+		TurnStallWarnSec: &zero,
+		TurnStallHardSec: &hard1800,
+	})
+	if err != nil {
+		t.Fatalf("marshal CreateWorkroomRequest: %v", err)
+	}
+	canonCreate, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-wrm-stall-create-1",
+		MachineID: "m-01",
+		Action:    ActionCreateWorkroom,
+		IssuedAt:  1796220700,
+		Nonce:     "nonce-wrm-stall-1",
+		Payload:   createPayload,
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(create_workroom): %v", err)
+	}
+	wantCreate := `{"action":"create_workroom","issued_at":1796220700,"machine_id":"m-01","nonce":"nonce-wrm-stall-1","payload":{"members":[{"coworker_id":"zerg"}],"title":"Stall Room","turn_stall_hard_sec":1800,"turn_stall_warn_sec":0,"workspaces":[]},"req_id":"req-wrm-stall-create-1"}`
+	if string(canonCreate) != wantCreate {
+		t.Fatalf("create_workroom stall canonical mismatch:\ngot:  %s\nwant: %s", string(canonCreate), wantCreate)
+	}
+
+	// 2. UpdateWorkroomRequest with explicit turn_stall_warn_sec: 0 and turn_stall_hard_sec: 1800.
+	updatePayload, err := json.Marshal(UpdateWorkroomRequest{
+		RoomID:           "rm-001",
+		TurnStallWarnSec: &zero,
+		TurnStallHardSec: &hard1800,
+	})
+	if err != nil {
+		t.Fatalf("marshal UpdateWorkroomRequest: %v", err)
+	}
+	canonUpdate, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-wrm-stall-update-1",
+		MachineID: "m-01",
+		Action:    ActionUpdateWorkroom,
+		IssuedAt:  1796220701,
+		Nonce:     "nonce-wrm-stall-2",
+		Payload:   updatePayload,
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(update_workroom): %v", err)
+	}
+	wantUpdate := `{"action":"update_workroom","issued_at":1796220701,"machine_id":"m-01","nonce":"nonce-wrm-stall-2","payload":{"room_id":"rm-001","turn_stall_hard_sec":1800,"turn_stall_warn_sec":0},"req_id":"req-wrm-stall-update-1"}`
+	if string(canonUpdate) != wantUpdate {
+		t.Fatalf("update_workroom stall canonical mismatch:\ngot:  %s\nwant: %s", string(canonUpdate), wantUpdate)
+	}
+
+	// 3. Omitting both optional *int fields omits them cleanly (backward compatibility).
+	legacyPayload, err := json.Marshal(UpdateWorkroomRequest{RoomID: "rm-001"})
+	if err != nil {
+		t.Fatalf("marshal legacy UpdateWorkroomRequest: %v", err)
+	}
+	if strings.Contains(string(legacyPayload), "turn_stall_") {
+		t.Fatalf("omitted *int stall fields must not serialize: %s", string(legacyPayload))
+	}
+}

@@ -129,6 +129,8 @@ type WorkroomSummary struct {
 	Workspaces                []WorkroomWorkspaceMount `json:"workspaces"`
 	MaxAutonomousTurns        int                      `json:"max_autonomous_turns"`
 	SoftEscalateTurns         int                      `json:"soft_escalate_turns"`
+	TurnStallWarnSec          int                      `json:"turn_stall_warn_sec"`
+	TurnStallHardSec          int                      `json:"turn_stall_hard_sec"`
 	AutonomousTurnsSinceOwner int                      `json:"autonomous_turns_since_owner"`
 	NeedsOwnerAttention       bool                     `json:"needs_owner_attention"`
 	AutoRotateOnIdle          bool                     `json:"auto_rotate_on_idle,omitempty"`
@@ -354,6 +356,8 @@ type CreateWorkroomRequest struct {
 	Members            []WorkroomMemberInviteSpec `json:"members,omitempty"`
 	MaxAutonomousTurns int                        `json:"max_autonomous_turns,omitempty"`
 	SoftEscalateTurns  int                        `json:"soft_escalate_turns,omitempty"`
+	TurnStallWarnSec   *int                       `json:"turn_stall_warn_sec,omitempty"`
+	TurnStallHardSec   *int                       `json:"turn_stall_hard_sec,omitempty"`
 	AutoRotateOnIdle   bool                       `json:"auto_rotate_on_idle,omitempty"`
 }
 
@@ -371,6 +375,8 @@ type UpdateWorkroomRequest struct {
 	Workspaces         *[]WorkroomWorkspaceMount `json:"workspaces,omitempty"`
 	MaxAutonomousTurns *int                      `json:"max_autonomous_turns,omitempty"`
 	SoftEscalateTurns  *int                      `json:"soft_escalate_turns,omitempty"`
+	TurnStallWarnSec   *int                      `json:"turn_stall_warn_sec,omitempty"`
+	TurnStallHardSec   *int                      `json:"turn_stall_hard_sec,omitempty"`
 	AutoRotateOnIdle   *bool                     `json:"auto_rotate_on_idle,omitempty"`
 }
 
