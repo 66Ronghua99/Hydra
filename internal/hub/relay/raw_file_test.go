@@ -3,9 +3,11 @@ package relay
 import (
 	"bytes"
 	"context"
+	cryptorand "crypto/rand"
 	"encoding/binary"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -13,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -753,4 +756,513 @@ func BenchmarkRawMediaTransfer5MiBvsBase64(b *testing.B) {
 		b.StopTimer()
 		b.ReportMetric(float64(wireBytes), "wire_B")
 	})
+}
+
+func startPacedUpstreamTCPProxy(t *testing.T, upstreamAddr string, stepBytes int, stepDelay time.Duration) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen paced proxy: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		for {
+			clientConn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				up, dialErr := net.Dial("tcp", upstreamAddr)
+				if dialErr != nil {
+					return
+				}
+				defer up.Close()
+
+				var wg sync.WaitGroup
+				wg.Add(2)
+				// Agent -> Hub direction: pace large bursts so 1.5 MiB takes ~500ms while
+				// small interleaved RPC / Pong frames still flow between 128 KiB chunks.
+				go func() {
+					defer wg.Done()
+					buf := make([]byte, stepBytes)
+					for {
+						n, rErr := c.Read(buf)
+						if n > 0 {
+							if _, wErr := up.Write(buf[:n]); wErr != nil {
+								return
+							}
+							if n >= stepBytes/2 {
+								time.Sleep(stepDelay)
+							}
+						}
+						if rErr != nil {
+							return
+						}
+					}
+				}()
+				// Hub -> Agent direction: unpaced.
+				go func() {
+					defer wg.Done()
+					_, _ = io.Copy(c, up)
+				}()
+				wg.Wait()
+			}(clientConn)
+		}
+	}()
+	return "http://" + ln.Addr().String()
+}
+
+func TestRawMediaChunkedConcurrentFileTreeAndHeartbeatNoHoLBlocking(t *testing.T) {
+	logBuf := captureRelayStdLog(t)
+
+	dbPath := filepath.Join(t.TempDir(), "hub.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	pwHash, _ := crypto.HashPassword("owner-pass-123")
+	totpSecret, _ := crypto.GenerateTOTPSecret()
+	ownerPub, ownerPriv, _ := crypto.DeriveOwnerKeyFromPassphrase("vault-pass-123", []byte("0123456789abcdef"))
+	if err := st.InitOwner(store.OwnerAuth{
+		PasswordHash:   pwHash,
+		TOTPSecret:     totpSecret,
+		VaultSalt:      []byte("0123456789abcdef"),
+		OwnerPubKey:    crypto.EncodePublicKey(ownerPub),
+		RecoveryHashes: []string{},
+		JWTSecret:      []byte("0123456789abcdef0123456789abcdef"),
+	}); err != nil {
+		t.Fatalf("InitOwner: %v", err)
+	}
+
+	authSvc := auth.NewService(st, false, nil)
+	mux := http.NewServeMux()
+	authSvc.RegisterRoutes(mux)
+
+	var handler http.Handler
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handler.ServeHTTP(w, r)
+	}))
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	rt := NewRouter(st, authSvc, notify.NewDispatcher(st, nil), srv.URL)
+	rt.wsPingIntervalOverride = 120 * time.Millisecond
+	rt.wsPingTimeoutOverride = 400 * time.Millisecond
+	rt.RegisterRoutes(mux)
+	handler = compress.Wrap(mux)
+
+	env := &testHubEnv{
+		dbPath:     dbPath,
+		st:         st,
+		authSvc:    authSvc,
+		rt:         rt,
+		srv:        srv,
+		totpSecret: totpSecret,
+		ownerPub:   ownerPub,
+		ownerPriv:  ownerPriv,
+	}
+	cookies := env.loginOwner(t)
+
+	// Enroll agent directly via Hub.
+	pairReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/machines/pairing-token", nil)
+	for _, c := range cookies {
+		pairReq.AddCookie(c)
+	}
+	pairReq.Header.Set("Origin", srv.URL)
+	pairReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	pairResp, err := http.DefaultClient.Do(pairReq)
+	if err != nil || pairResp.StatusCode != http.StatusOK {
+		t.Fatalf("pairing token failed: err=%v resp=%v", err, pairResp)
+	}
+	var pairData struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(pairResp.Body).Decode(&pairData)
+	_ = pairResp.Body.Close()
+
+	mPub, mPriv, _ := crypto.GenerateEd25519Keypair()
+	enrollBody, _ := json.Marshal(enrollRequest{
+		Token:         pairData.Token,
+		Name:          "paced-nas-box",
+		OS:            "linux",
+		MachinePubKey: crypto.EncodePublicKey(mPub),
+	})
+	enrollResp, err := http.Post(srv.URL+"/api/machines/enroll", "application/json", bytes.NewReader(enrollBody))
+	if err != nil || enrollResp.StatusCode != http.StatusOK {
+		t.Fatalf("enroll failed: err=%v resp=%v", err, enrollResp)
+	}
+	var enrollData struct {
+		MachineID string `json:"machine_id"`
+	}
+	_ = json.NewDecoder(enrollResp.Body).Decode(&enrollData)
+	_ = enrollResp.Body.Close()
+	machineID := enrollData.MachineID
+
+	// Connect real TunnelClient through paced TCP proxy (~2.5 MiB/s upstream).
+	proxyURL := startPacedUpstreamTCPProxy(t, srv.Listener.Addr().String(), 16<<10, 6*time.Millisecond)
+	root := t.TempDir()
+	proj := filepath.Join(root, "paper")
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatalf("mkdir proj: %v", err)
+	}
+	// 1.5 MiB incompressible (random) PDF -> 12 chunks of 128 KiB, takes ~550ms over paced proxy.
+	const pdfSize = 1536 * 1024
+	pdfBytes := make([]byte, pdfSize)
+	copy(pdfBytes, "%PDF-1.7\n%paced concurrent test\n")
+	if _, err := cryptorand.Read(pdfBytes[64:]); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(proj, "main.pdf"), pdfBytes, 0o644); err != nil {
+		t.Fatalf("write main.pdf: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(proj, "README.md"), []byte("# Paper\n"), 0o644); err != nil {
+		t.Fatalf("write README.md: %v", err)
+	}
+
+	g, err := guard.New(&config.Config{
+		MachineID:    machineID,
+		OwnerPubKey:  crypto.EncodePublicKey(ownerPub),
+		Mode:         config.ModeControl,
+		AllowedRoots: []string{root},
+	}, "")
+	if err != nil {
+		t.Fatalf("guard.New: %v", err)
+	}
+	tc := agentclient.NewTunnelClient(&config.Config{
+		HubURL:      proxyURL,
+		MachineID:   machineID,
+		MachineName: "paced-nas-box",
+	}, mPriv, g, nil, nil, files.NewService(g, config.DefaultSecretDenyGlobs()), nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		_ = tc.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-runDone
+	})
+
+	waitForMachineOnlineState(t, rt, machineID, true, 5*time.Second)
+
+	httpClient := &http.Client{Transport: &http.Transport{DisableCompression: true}}
+	rawURL := srv.URL + "/api/machines/" + machineID + "/files/raw?project_path=" + url.QueryEscape(proj) + "&path=main.pdf"
+
+	type rawResult struct {
+		status   int
+		body     []byte
+		elapsed  time.Duration
+		finished time.Time
+		err      error
+	}
+	rawDone := make(chan rawResult, 1)
+	go func() {
+		start := time.Now()
+		req, _ := http.NewRequest(http.MethodGet, rawURL, nil)
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.Header.Set("Sec-Fetch-Dest", "empty")
+		req.Header.Set("X-Hydra-Fetch", "1")
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			rawDone <- rawResult{err: err}
+			return
+		}
+		b, rErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		rawDone <- rawResult{
+			status:   resp.StatusCode,
+			body:     b,
+			elapsed:  time.Since(start),
+			finished: time.Now(),
+			err:      rErr,
+		}
+	}()
+
+	// Wait briefly so chunked PDF transfer is actively in-flight, then issue file_tree.
+	time.Sleep(80 * time.Millisecond)
+	treeStart := time.Now()
+	rpcBody, _ := json.Marshal(rpcHTTPRequest{
+		Action:  protocol.ActionFileTree,
+		Payload: json.RawMessage(mustJSON(t, map[string]any{"project_path": proj})),
+	})
+	treeReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/machines/"+machineID+"/rpc", bytes.NewReader(rpcBody))
+	for _, c := range cookies {
+		treeReq.AddCookie(c)
+	}
+	treeReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	treeReq.Header.Set("Origin", srv.URL)
+	treeResp, err := httpClient.Do(treeReq)
+	if err != nil {
+		t.Fatalf("concurrent file_tree failed: %v", err)
+	}
+	treeRaw, _ := io.ReadAll(treeResp.Body)
+	_ = treeResp.Body.Close()
+	treeFinished := time.Now()
+	treeElapsed := treeFinished.Sub(treeStart)
+	if treeResp.StatusCode != http.StatusOK || !strings.Contains(string(treeRaw), "main.pdf") {
+		t.Fatalf("concurrent file_tree unexpected response: status=%d body=%s", treeResp.StatusCode, string(treeRaw))
+	}
+
+	res := <-rawDone
+	if res.err != nil {
+		t.Fatalf("chunked GET /files/raw failed: %v", res.err)
+	}
+	if res.status != http.StatusOK || !bytes.Equal(res.body, pdfBytes) {
+		t.Fatalf("chunked PDF mismatch: status=%d len=%d want=%d", res.status, len(res.body), len(pdfBytes))
+	}
+	if !treeFinished.Before(res.finished) {
+		t.Fatalf("expected concurrent file_tree (%v) to finish BEFORE chunked 1.5MiB PDF (%v) completed (head-of-line blocking detected)", treeElapsed, res.elapsed)
+	}
+	if strings.Contains(logBuf.String(), "agent ping timeout") {
+		t.Fatalf("unexpected heartbeat ping timeout during chunked transfer; logs:\n%s", logBuf.String())
+	}
+	t.Logf("concurrent file_tree completed in %v while 1.5 MiB chunked PDF completed in %v (0 ping timeouts)", treeElapsed, res.elapsed)
+}
+
+func TestRawMediaChunkedCompatAndFailClosed502(t *testing.T) {
+	env := newTestHubEnv(t)
+	env.rt.rawFileTimeoutOverride = 250 * time.Millisecond
+	cookies := env.loginOwner(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	machineID, _, mPriv := env.enrollMachine(t, cookies, "chunk-edge-agent")
+	agentConn, err := dialAndAuthAgent(t, ctx, env.srv.URL, machineID, mPriv)
+	if err != nil {
+		t.Fatalf("dialAndAuthAgent: %v", err)
+	}
+	defer agentConn.CloseNow()
+
+	const validETag = `"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"`
+	legacyBigPDF := append([]byte("%PDF-1.7\n"), bytes.Repeat([]byte("L"), (200<<10))...)
+
+	modeCh := make(chan string, 1)
+	sawChunkedFlag := make(chan bool, 16)
+
+	writeRawHYB1 := func(hdr protocol.RawFileFrameHeader, body []byte) {
+		j, _ := json.Marshal(hdr)
+		frame := make([]byte, 8+len(j)+len(body))
+		copy(frame[:4], protocol.RawFileFrameMagic)
+		binary.BigEndian.PutUint32(frame[4:8], uint32(len(j)))
+		copy(frame[8:8+len(j)], j)
+		copy(frame[8+len(j):], body)
+		_ = agentConn.Write(ctx, websocket.MessageBinary, frame)
+	}
+
+	go func() {
+		for {
+			_, raw, rErr := agentConn.Read(ctx)
+			if rErr != nil {
+				return
+			}
+			var req protocol.WireFrame
+			if json.Unmarshal(raw, &req) != nil || req.Type != protocol.FrameTypeRPCRequest {
+				continue
+			}
+			var fileReq protocol.FileReadRawRequest
+			_ = json.Unmarshal(req.Payload, &fileReq)
+			sawChunkedFlag <- fileReq.Chunked
+
+			mode := <-modeCh
+			switch mode {
+			case "old_agent_single_frame":
+				frame, _ := protocol.EncodeRawFileFrame(protocol.RawFileFrameHeader{
+					ID: req.ID, Path: "legacy.pdf", MIMEType: "application/pdf",
+					Size: int64(len(legacyBigPDF)), ETag: validETag,
+				}, legacyBigPDF)
+				_ = agentConn.Write(ctx, websocket.MessageBinary, frame)
+
+			case "out_of_order_first":
+				writeRawHYB1(protocol.RawFileFrameHeader{
+					ID: req.ID, Path: "a.pdf", MIMEType: "application/pdf",
+					Size: 10, ETag: validETag, ChunkIndex: 1, TotalChunks: 2,
+				}, []byte("12345"))
+
+			case "out_of_order_second":
+				writeRawHYB1(protocol.RawFileFrameHeader{
+					ID: req.ID, Path: "a.pdf", MIMEType: "application/pdf",
+					Size: 15, ETag: validETag, ChunkIndex: 0, TotalChunks: 3,
+				}, []byte("12345"))
+				writeRawHYB1(protocol.RawFileFrameHeader{
+					ID: req.ID, Path: "a.pdf", MIMEType: "application/pdf",
+					Size: 15, ETag: validETag, ChunkIndex: 2, TotalChunks: 3,
+				}, []byte("67890"))
+
+			case "tampered_mime":
+				writeRawHYB1(protocol.RawFileFrameHeader{
+					ID: req.ID, Path: "a.pdf", MIMEType: "application/pdf",
+					Size: 10, ETag: validETag, ChunkIndex: 0, TotalChunks: 2,
+				}, []byte("12345"))
+				writeRawHYB1(protocol.RawFileFrameHeader{
+					ID: req.ID, Path: "a.pdf", MIMEType: "image/png",
+					Size: 10, ETag: validETag, ChunkIndex: 1, TotalChunks: 2,
+				}, []byte("67890"))
+
+			case "tampered_etag":
+				writeRawHYB1(protocol.RawFileFrameHeader{
+					ID: req.ID, Path: "a.pdf", MIMEType: "application/pdf",
+					Size: 10, ETag: validETag, ChunkIndex: 0, TotalChunks: 2,
+				}, []byte("12345"))
+				writeRawHYB1(protocol.RawFileFrameHeader{
+					ID: req.ID, Path: "a.pdf", MIMEType: "application/pdf",
+					Size: 10, ETag: `"sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"`,
+					ChunkIndex: 1, TotalChunks: 2,
+				}, []byte("67890"))
+
+			case "tampered_total_chunks":
+				writeRawHYB1(protocol.RawFileFrameHeader{
+					ID: req.ID, Path: "a.pdf", MIMEType: "application/pdf",
+					Size: 10, ETag: validETag, ChunkIndex: 0, TotalChunks: 2,
+				}, []byte("12345"))
+				writeRawHYB1(protocol.RawFileFrameHeader{
+					ID: req.ID, Path: "a.pdf", MIMEType: "application/pdf",
+					Size: 10, ETag: validETag, ChunkIndex: 1, TotalChunks: 3,
+				}, []byte("67890"))
+
+			case "size_underflow":
+				writeRawHYB1(protocol.RawFileFrameHeader{
+					ID: req.ID, Path: "a.pdf", MIMEType: "application/pdf",
+					Size: 12, ETag: validETag, ChunkIndex: 0, TotalChunks: 2,
+				}, []byte("12345"))
+				writeRawHYB1(protocol.RawFileFrameHeader{
+					ID: req.ID, Path: "a.pdf", MIMEType: "application/pdf",
+					Size: 12, ETag: validETag, ChunkIndex: 1, TotalChunks: 2,
+				}, []byte("67890"))
+
+			case "size_overflow":
+				writeRawHYB1(protocol.RawFileFrameHeader{
+					ID: req.ID, Path: "a.pdf", MIMEType: "application/pdf",
+					Size: 8, ETag: validETag, ChunkIndex: 0, TotalChunks: 2,
+				}, []byte("12345"))
+				writeRawHYB1(protocol.RawFileFrameHeader{
+					ID: req.ID, Path: "a.pdf", MIMEType: "application/pdf",
+					Size: 8, ETag: validETag, ChunkIndex: 1, TotalChunks: 2,
+				}, []byte("67890"))
+
+			case "mid_stream_text_frame":
+				writeRawHYB1(protocol.RawFileFrameHeader{
+					ID: req.ID, Path: "a.pdf", MIMEType: "application/pdf",
+					Size: 10, ETag: validETag, ChunkIndex: 0, TotalChunks: 2,
+				}, []byte("12345"))
+				errResp, _ := json.Marshal(protocol.WireFrame{
+					Type:      protocol.FrameTypeRPCResponse,
+					ID:        req.ID,
+					Action:    req.Action,
+					MachineID: machineID,
+					Error:     &protocol.RPCError{Code: protocol.ErrInternal, Message: "boom"},
+				})
+				_ = agentConn.Write(ctx, websocket.MessageText, errResp)
+
+			case "stalled_after_chunk0":
+				writeRawHYB1(protocol.RawFileFrameHeader{
+					ID: req.ID, Path: "a.pdf", MIMEType: "application/pdf",
+					Size: 10, ETag: validETag, ChunkIndex: 0, TotalChunks: 2,
+				}, []byte("12345"))
+			}
+		}
+	}()
+
+	doRaw := func() (*http.Response, []byte, error) {
+		u := env.srv.URL + "/api/machines/" + machineID + "/files/raw?project_path=/repo&path=a.pdf"
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.Header.Set("Sec-Fetch-Dest", "empty")
+		req.Header.Set("X-Hydra-Fetch", "1")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return nil, nil, err
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, b, nil
+	}
+
+	// 1. Old Agent single-frame response (even >128 KiB) works cleanly and Hub sets Chunked=true.
+	modeCh <- "old_agent_single_frame"
+	rOK, bOK, err := doRaw()
+	if err != nil {
+		t.Fatalf("old_agent_single_frame: %v", err)
+	}
+	if !(<-sawChunkedFlag) {
+		t.Fatalf("expected Hub callRawFile to request Chunked=true")
+	}
+	if rOK.StatusCode != http.StatusOK || !bytes.Equal(bOK, legacyBigPDF) {
+		t.Fatalf("old_agent_single_frame mismatch: status=%d len=%d", rOK.StatusCode, len(bOK))
+	}
+
+	// 2. All malformed/tampered/out-of-order chunk streams fail-closed with 502.
+	badModes := []string{
+		"out_of_order_first",
+		"out_of_order_second",
+		"tampered_mime",
+		"tampered_etag",
+		"tampered_total_chunks",
+		"size_underflow",
+		"size_overflow",
+		"mid_stream_text_frame",
+	}
+	for _, m := range badModes {
+		t.Run(m, func(t *testing.T) {
+			modeCh <- m
+			resp, body, err := doRaw()
+			if err != nil {
+				t.Fatalf("%s request failed: %v", m, err)
+			}
+			<-sawChunkedFlag
+			if resp.StatusCode != http.StatusBadGateway {
+				t.Fatalf("%s: status=%d, want 502 (body=%s)", m, resp.StatusCode, string(body))
+			}
+		})
+	}
+
+	// 3. Stalled transfer after chunk 0 times out cleanly with 504 (honoring rawFileTimeoutOverride).
+	modeCh <- "stalled_after_chunk0"
+	r504, _, err := doRaw()
+	if err != nil {
+		t.Fatalf("stalled_after_chunk0: %v", err)
+	}
+	<-sawChunkedFlag
+	if r504.StatusCode != http.StatusGatewayTimeout {
+		t.Fatalf("stalled_after_chunk0: status=%d, want 504", r504.StatusCode)
+	}
+
+	// 4. Channel overflow on rawFileWaiter immediately fails closed with errRawFileInvalid.
+	w := newRawFileWaiter()
+	for i := 0; i < rawFilePendingBufSize; i++ {
+		w.deliver(rawFileReply{body: []byte("x")})
+	}
+	select {
+	case <-w.overflow:
+		t.Fatalf("overflow should not trigger at exact buffer capacity %d", rawFilePendingBufSize)
+	default:
+	}
+	w.deliver(rawFileReply{body: []byte("overflow")})
+	select {
+	case <-w.overflow:
+	default:
+		t.Fatalf("expected overflow signal when exceeding buffer capacity %d", rawFilePendingBufSize)
+	}
+
+	// Verify zero leaked pendingRaw slots after all edge cases.
+	time.Sleep(30 * time.Millisecond)
+	env.rt.mu.RLock()
+	mc := env.rt.machines[machineID]
+	env.rt.mu.RUnlock()
+	mc.pendMu.Lock()
+	leaked := len(mc.pendingRaw)
+	mc.pendMu.Unlock()
+	if leaked != 0 {
+		t.Fatalf("expected 0 leaked mc.pendingRaw slots, got %d", leaked)
+	}
 }

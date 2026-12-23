@@ -18,6 +18,15 @@ const (
 	// MaxRawFilePayloadBytes caps raw binary media payloads at 10 MiB.
 	MaxRawFilePayloadBytes = 10 << 20 // 10 MiB
 
+	// RawFileChunkSize is the per-frame payload chunk size (128 KiB) used when
+	// streaming large binary media over chunked HYB1 frames so concurrent RPCs
+	// and WebSocket heartbeats are never head-of-line blocked.
+	RawFileChunkSize = 128 << 10 // 128 KiB
+
+	// MaxRawFileChunks caps the maximum number of chunks allowed in a single
+	// chunked HYB1 transfer.
+	MaxRawFileChunks = 1024
+
 	// MaxIfNoneMatchBytes caps incoming If-None-Match headers.
 	MaxIfNoneMatchBytes = 1024
 )
@@ -28,6 +37,7 @@ type FileReadRawRequest struct {
 	ProjectPath string `json:"project_path"`
 	Path        string `json:"path"`
 	IfNoneMatch string `json:"if_none_match,omitempty"`
+	Chunked     bool   `json:"chunked,omitempty"`
 }
 
 // FileReadRawNotModified is returned from Agent to Hub as a small text RPC response
@@ -42,11 +52,13 @@ type FileReadRawNotModified struct {
 
 // RawFileFrameHeader is the UTF-8 JSON header embedded inside an HYB1 binary frame.
 type RawFileFrameHeader struct {
-	ID       string `json:"id"`
-	Path     string `json:"path"`
-	MIMEType string `json:"mime_type"`
-	Size     int64  `json:"size"`
-	ETag     string `json:"etag"`
+	ID          string `json:"id"`
+	Path        string `json:"path"`
+	MIMEType    string `json:"mime_type"`
+	Size        int64  `json:"size"`
+	ETag        string `json:"etag"`
+	ChunkIndex  int    `json:"chunk_index,omitempty"`
+	TotalChunks int    `json:"total_chunks,omitempty"`
 }
 
 // IsAllowedRawBinaryMIME returns true iff mimeType is one of the 8 exact canonical
@@ -68,6 +80,42 @@ func IsAllowedRawBinaryMIME(mimeType string) bool {
 	}
 }
 
+func validateRawFileFrameBounds(hdr RawFileFrameHeader, bodyLen int) error {
+	if bodyLen > MaxRawFilePayloadBytes {
+		return fmt.Errorf("raw file payload exceeds %d byte limit", MaxRawFilePayloadBytes)
+	}
+	if hdr.TotalChunks < 0 {
+		return fmt.Errorf("raw file total_chunks %d must be non-negative", hdr.TotalChunks)
+	}
+	if hdr.TotalChunks == 0 {
+		// Single-frame mode (backward compatible with legacy Hub and Agent).
+		if hdr.ChunkIndex != 0 {
+			return fmt.Errorf("raw file single frame must have chunk_index 0, got %d", hdr.ChunkIndex)
+		}
+		if hdr.Size < 0 || int64(bodyLen) != hdr.Size {
+			return fmt.Errorf("raw file body length %d does not match header size %d", bodyLen, hdr.Size)
+		}
+		return nil
+	}
+	// Chunked mode.
+	if hdr.TotalChunks > MaxRawFileChunks {
+		return fmt.Errorf("raw file total_chunks %d exceeds max %d", hdr.TotalChunks, MaxRawFileChunks)
+	}
+	if hdr.ChunkIndex < 0 || hdr.ChunkIndex >= hdr.TotalChunks {
+		return fmt.Errorf("raw file chunk_index %d out of range [0, %d)", hdr.ChunkIndex, hdr.TotalChunks)
+	}
+	if hdr.Size <= 0 || hdr.Size > MaxRawFilePayloadBytes {
+		return fmt.Errorf("raw file total size %d out of bounds (0, %d]", hdr.Size, MaxRawFilePayloadBytes)
+	}
+	if bodyLen <= 0 || int64(bodyLen) > hdr.Size {
+		return fmt.Errorf("raw file chunk length %d out of bounds (0, %d]", bodyLen, hdr.Size)
+	}
+	if hdr.TotalChunks == 1 && int64(bodyLen) != hdr.Size {
+		return fmt.Errorf("raw file single-chunk body length %d does not match declared size %d", bodyLen, hdr.Size)
+	}
+	return nil
+}
+
 // EncodeRawFileFrame encodes an HYB1 binary tunnel frame:
 //
 //	[4B "HYB1"] [4B headerLen uint32 BE] [headerLen bytes UTF-8 JSON] [raw file bytes]
@@ -78,11 +126,8 @@ func EncodeRawFileFrame(hdr RawFileFrameHeader, body []byte) ([]byte, error) {
 	if !IsAllowedRawBinaryMIME(hdr.MIMEType) {
 		return nil, fmt.Errorf("disallowed raw binary mime type %q", hdr.MIMEType)
 	}
-	if len(body) > MaxRawFilePayloadBytes {
-		return nil, fmt.Errorf("raw file payload exceeds %d byte limit", MaxRawFilePayloadBytes)
-	}
-	if hdr.Size != int64(len(body)) {
-		return nil, fmt.Errorf("raw file header size %d does not match body length %d", hdr.Size, len(body))
+	if err := validateRawFileFrameBounds(hdr, len(body)); err != nil {
+		return nil, err
 	}
 	hdrBytes, err := json.Marshal(hdr)
 	if err != nil {
@@ -126,11 +171,8 @@ func DecodeRawFileFrame(raw []byte) (RawFileFrameHeader, []byte, error) {
 		return RawFileFrameHeader{}, nil, fmt.Errorf("raw file frame missing request id")
 	}
 	body := raw[headerEnd:]
-	if len(body) > MaxRawFilePayloadBytes {
-		return RawFileFrameHeader{}, nil, fmt.Errorf("raw file body exceeds %d byte limit", MaxRawFilePayloadBytes)
-	}
-	if hdr.Size < 0 || int64(len(body)) != hdr.Size {
-		return RawFileFrameHeader{}, nil, fmt.Errorf("raw file body length %d does not match header size %d", len(body), hdr.Size)
+	if err := validateRawFileFrameBounds(hdr, len(body)); err != nil {
+		return RawFileFrameHeader{}, nil, err
 	}
 	return hdr, body, nil
 }

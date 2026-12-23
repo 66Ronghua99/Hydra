@@ -38,6 +38,9 @@ const (
 	handshakeTimeout       = 20 * time.Second
 	writeTimeout           = 45 * time.Second
 	rpcTimeout             = 25 * time.Second
+	fileTreeRPCTimeout     = 45 * time.Second
+	fileReadRPCTimeout     = 60 * time.Second
+	rawFileRPCTimeout      = 90 * time.Second
 	refreshAccountTimeout  = 60 * time.Second
 	aiDraftCoworkerTimeout = 120 * time.Second
 	selfUpdateRPCTimeout   = 6 * time.Minute
@@ -583,7 +586,7 @@ func (tc *TunnelClient) writeBinaryTo(ctx context.Context, ac *activeConn, data 
 	wctx, cancel := context.WithTimeout(baseCtx, tc.effectiveWriteTimeout())
 	defer cancel()
 	if err := ac.conn.Write(wctx, websocket.MessageBinary, data); err != nil {
-		if (ac.ctx == nil || ac.ctx.Err() == nil) && (ctx == nil || ctx.Err() == nil) {
+		if ac.ctx == nil || ac.ctx.Err() == nil {
 			ac.setCloseReason(fmt.Sprintf("write error: %v", err))
 		}
 		return err
@@ -796,15 +799,31 @@ func (tc *TunnelClient) connectAndServe(ctx context.Context) (bool, error) {
 	}
 }
 
-func (tc *TunnelClient) handleRPC(connCtx context.Context, ac *activeConn, req protocol.WireFrame) {
-	timeout := tc.effectiveRPCTimeout()
-	if req.Action == protocol.ActionSelfUpdate {
-		timeout = selfUpdateRPCTimeout
-	} else if req.Action == protocol.ActionRefreshCLIAccount && tc.rpcTimeoutOverride <= 0 {
-		timeout = refreshAccountTimeout
-	} else if req.Action == protocol.ActionAIDraftCoworker && tc.rpcTimeoutOverride <= 0 {
-		timeout = aiDraftCoworkerTimeout
+func (tc *TunnelClient) rpcTimeoutForAction(action string) time.Duration {
+	if action == protocol.ActionSelfUpdate {
+		return selfUpdateRPCTimeout
 	}
+	if tc.rpcTimeoutOverride > 0 {
+		return tc.rpcTimeoutOverride
+	}
+	switch action {
+	case protocol.ActionFileReadRaw:
+		return rawFileRPCTimeout
+	case protocol.ActionFileRead:
+		return fileReadRPCTimeout
+	case protocol.ActionFileTree:
+		return fileTreeRPCTimeout
+	case protocol.ActionRefreshCLIAccount:
+		return refreshAccountTimeout
+	case protocol.ActionAIDraftCoworker:
+		return aiDraftCoworkerTimeout
+	default:
+		return rpcTimeout
+	}
+}
+
+func (tc *TunnelClient) handleRPC(connCtx context.Context, ac *activeConn, req protocol.WireFrame) {
+	timeout := tc.rpcTimeoutForAction(req.Action)
 	rpcCtx, rpcCancel := context.WithTimeout(connCtx, timeout)
 	defer rpcCancel()
 

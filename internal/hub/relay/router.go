@@ -40,6 +40,9 @@ const (
 	wsMaxMissedPings          = 3
 	agentWriteTimeout         = 45 * time.Second
 	rpcTimeout                = 20 * time.Second
+	fileTreeRPCTimeout        = 45 * time.Second
+	fileReadRPCTimeout        = 60 * time.Second
+	rawFileRPCTimeout         = 90 * time.Second
 	refreshAccountRPCTimeout  = 65 * time.Second
 	aiDraftCoworkerRPCTimeout = 125 * time.Second
 	selfUpdateRPCTimeout      = 6*time.Minute + 15*time.Second
@@ -85,7 +88,7 @@ type machineConn struct {
 	writeMu      sync.Mutex
 	pendMu       sync.Mutex
 	pending      map[string]chan protocol.WireFrame
-	pendingRaw   map[string]chan rawFileReply
+	pendingRaw   map[string]*rawFileWaiter
 	closed       chan struct{}
 	closeOnce    sync.Once
 
@@ -255,6 +258,7 @@ type Router struct {
 	wsPingTimeoutOverride     time.Duration
 	wsMaxMissedPingsOverride  int
 	agentWriteTimeoutOverride time.Duration
+	rawFileTimeoutOverride    time.Duration
 }
 
 func (rt *Router) effectiveWSPingInterval() time.Duration {
@@ -283,6 +287,13 @@ func (rt *Router) effectiveAgentWriteTimeout() time.Duration {
 		return rt.agentWriteTimeoutOverride
 	}
 	return agentWriteTimeout
+}
+
+func (rt *Router) effectiveRawFileTimeout() time.Duration {
+	if rt.rawFileTimeoutOverride > 0 {
+		return rt.rawFileTimeoutOverride
+	}
+	return rawFileRPCTimeout
 }
 
 func NewRouter(st *store.Store, authSvc *auth.Service, disp *notify.Dispatcher, publicBaseURL string) *Router {
@@ -802,7 +813,7 @@ func (rt *Router) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 		connCtx:      connCtx,
 		writeTimeout: rt.effectiveAgentWriteTimeout(),
 		pending:      make(map[string]chan protocol.WireFrame),
-		pendingRaw:   make(map[string]chan rawFileReply),
+		pendingRaw:   make(map[string]*rawFileWaiter),
 		closed:       make(chan struct{}),
 	}
 
@@ -1015,9 +1026,9 @@ func (rt *Router) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 		case protocol.FrameTypeRPCResponse:
 			mc.pendMu.Lock()
 			ch, ok := mc.pending[frame.ID]
-			var rawCh chan rawFileReply
+			var rawWaiter *rawFileWaiter
 			if !ok && mc.pendingRaw != nil {
-				rawCh = mc.pendingRaw[frame.ID]
+				rawWaiter = mc.pendingRaw[frame.ID]
 			}
 			mc.pendMu.Unlock()
 			if ok {
@@ -1025,12 +1036,9 @@ func (rt *Router) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 				case ch <- frame:
 				default:
 				}
-			} else if rawCh != nil {
+			} else if rawWaiter != nil {
 				fCopy := frame
-				select {
-				case rawCh <- rawFileReply{textFrame: &fCopy}:
-				default:
-				}
+				rawWaiter.deliver(rawFileReply{textFrame: &fCopy})
 			}
 		case protocol.FrameTypeEvent:
 			rt.handleAgentEvent(frame)
@@ -1798,6 +1806,10 @@ func rpcTimeoutForAction(action string) time.Duration {
 		return aiDraftCoworkerRPCTimeout
 	case protocol.ActionRefreshCLIAccount:
 		return refreshAccountRPCTimeout
+	case protocol.ActionFileRead:
+		return fileReadRPCTimeout
+	case protocol.ActionFileTree:
+		return fileTreeRPCTimeout
 	default:
 		return rpcTimeout
 	}
