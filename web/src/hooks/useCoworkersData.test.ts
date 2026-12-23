@@ -11,20 +11,28 @@ import {
   type WorkroomMessage,
   type WorkroomSummary,
 } from "@hydra/protocol";
-import { clearAllRuntimeMemoryCaches, runtimeMemoryCache } from "../cache/memoryCache.js";
+import {
+  clearAllRuntimeMemoryCaches,
+  clearMachineRuntimeMemoryCaches,
+  runtimeMemoryCache,
+} from "../cache/memoryCache.js";
 import { buildMemberSessionSummary } from "../components/coworkers/coworkersState.js";
 import {
   computeMergedHasMore,
-  dispatchCoworkersEventFrame,
-  fetchCoworkersSnapshot,
-  fetchOlderWorkroomMessages,
-  fetchWorkroomDetail,
   mergeOlderWorkroomMessages,
   mergeWorkroomMessages,
   pickDefaultWorkroomId,
   resolveWorkroomEffectLoad,
+  saveWorkroomSnapshotToCache,
+  upsertDraftJobInList,
+} from "./coworkersDataHelpers.js";
+import { dispatchCoworkersEventFrame } from "./coworkersEventDispatch.js";
+import {
+  fetchCoworkersSnapshot,
+  fetchOlderWorkroomMessages,
+  fetchWorkroomDetail,
   type CoworkersLoadRefs,
-} from "./useCoworkersData.js";
+} from "./coworkersDataFetchers.js";
 
 function makeRoom(overrides: Partial<WorkroomSummary> = {}): WorkroomSummary {
   return {
@@ -875,5 +883,140 @@ describe("PR-2 after_msg_id delta sync (all 4 branches + dual epoch check), M13 
 
     const sIdle = buildMemberSessionSummary({ machineId: "m1", workroom: room2, member: idleMember });
     expect(sIdle?.last_completed_at).toBe(1700000333);
+  });
+
+  it("saveWorkroomSnapshotToCache guards room/detail match and stale cache epochs ([C2-1])", () => {
+    const room = makeRoom({ id: "wr-1", feed_epoch_msg_id: 12, feed_epoch_count: 2 });
+    const msg = makeMessage({ id: 15, room_id: "wr-1" });
+
+    // Rejects mismatched or missing room/detail
+    expect(
+      saveWorkroomSnapshotToCache({
+        machineId: "m1",
+        roomId: "wr-2",
+        workroom: room,
+        messages: [msg],
+      })
+    ).toBe(false);
+    expect(runtimeMemoryCache.getWorkroom("m1", "wr-2")).toBeUndefined();
+
+    // Persists snapshot when epoch is current
+    const epoch = runtimeMemoryCache.captureEpoch("m1");
+    expect(
+      saveWorkroomSnapshotToCache({
+        machineId: "m1",
+        roomId: "wr-1",
+        workroom: room,
+        messages: [msg],
+        hasMore: true,
+        historyExpanded: true,
+        cacheEpoch: epoch,
+      })
+    ).toBe(true);
+    const cached = runtimeMemoryCache.getWorkroom("m1", "wr-1");
+    expect(cached?.messages.map((m) => m.id)).toEqual([15]);
+    expect(cached?.appliedEpochMsgId).toBe(12);
+    expect(cached?.appliedEpochCount).toBe(2);
+    expect(cached?.hasMore).toBe(true);
+    expect(cached?.historyExpanded).toBe(true);
+
+    // Rejects write-back after machine cache clear (revoke) or global cache clear (logout/401)
+    clearMachineRuntimeMemoryCaches("m1");
+    expect(
+      saveWorkroomSnapshotToCache({
+        machineId: "m1",
+        roomId: "wr-1",
+        workroom: room,
+        messages: [msg],
+        cacheEpoch: epoch,
+      })
+    ).toBe(false);
+    expect(runtimeMemoryCache.getWorkroom("m1", "wr-1")).toBeUndefined();
+  });
+
+  it("upsertDraftJobInList sorts active/failed jobs newest-first and removes completed/cancelled/removed", () => {
+    const j1: CoworkerDraftJob = {
+      job_id: "j1",
+      machine_id: "m1",
+      status: "running",
+      prompt: "First",
+      cli: "agy",
+      started_at: 100,
+      updated_at: 100,
+    };
+    const j2: CoworkerDraftJob = {
+      job_id: "j2",
+      machine_id: "m1",
+      status: "failed",
+      prompt: "Second",
+      cli: "agy",
+      started_at: 200,
+      updated_at: 200,
+    };
+    let list = upsertDraftJobInList([], j1);
+    list = upsertDraftJobInList(list, j2);
+    expect(list.map((j) => j.job_id)).toEqual(["j2", "j1"]);
+
+    list = upsertDraftJobInList(list, { ...j1, status: "cancelled" });
+    expect(list.map((j) => j.job_id)).toEqual(["j2"]);
+
+    list = upsertDraftJobInList(list, j2, true);
+    expect(list).toEqual([]);
+  });
+
+  it("Branch 4 follow-up detects epoch advance between RPCs and resets historyExpanded/hasMore", async () => {
+    const h = makeLoadHarness([makeMessage({ id: 10 })], false, 0, 0);
+    h.opts.setHistoryExpanded(true);
+    const getWorkroom = vi
+      .fn()
+      .mockResolvedValueOnce({
+        type: "rpc_response" as const,
+        payload: {
+          machine_id: "m1",
+          workroom: makeRoom({ feed_epoch_msg_id: 0, feed_epoch_count: 0 }),
+          messages: [makeMessage({ id: 11 })],
+          has_more: true,
+        },
+      })
+      .mockResolvedValueOnce({
+        type: "rpc_response" as const,
+        payload: {
+          machine_id: "m1",
+          workroom: makeRoom({ feed_epoch_msg_id: 150, feed_epoch_count: 1 }),
+          messages: [makeMessage({ id: 151 })],
+          has_more: false,
+        },
+      });
+
+    await fetchWorkroomDetail({ client: { getWorkroom }, ...h.opts });
+
+    expect(getWorkroom).toHaveBeenCalledTimes(2);
+    expect(h.getState().messages.map((m) => m.id)).toEqual([151]);
+    expect(h.getState().hasMore).toBe(false);
+    expect(h.getState().historyExpanded).toBe(false);
+    expect(h.getState().epochMsgId).toBe(150);
+    expect(h.getState().epochCount).toBe(1);
+  });
+
+  it("non-incremental fetchWorkroomDetail drops old-epoch messages and resets historyExpanded when epoch advances", async () => {
+    const h = makeLoadHarness([makeMessage({ id: 10 }), makeMessage({ id: 25 })], true, 5, 1);
+    h.opts.setHistoryExpanded(true);
+    const getWorkroom = vi.fn(async () => ({
+      type: "rpc_response" as const,
+      payload: {
+        machine_id: "m1",
+        workroom: makeRoom({ feed_epoch_msg_id: 20, feed_epoch_count: 2 }),
+        messages: [makeMessage({ id: 22 })],
+        has_more: false,
+      },
+    }));
+
+    await fetchWorkroomDetail({ client: { getWorkroom }, ...h.opts, incremental: false });
+
+    expect(getWorkroom).toHaveBeenCalledTimes(1);
+    expect(getWorkroom).toHaveBeenCalledWith("m1", { room_id: "wr-1", limit: 80 });
+    expect(h.getState().messages.map((m) => m.id)).toEqual([22, 25]);
+    expect(h.getState().hasMore).toBe(false);
+    expect(h.getState().historyExpanded).toBe(false);
   });
 });

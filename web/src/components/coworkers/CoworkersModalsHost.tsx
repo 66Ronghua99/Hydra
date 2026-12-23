@@ -31,7 +31,7 @@ import type {
 } from "./useCoworkersActions.js";
 import { FileViewerModal } from "../FileViewerModal.js";
 import { GitDiffModal } from "../GitDiffModal.js";
-import { upsertDraftJobInList } from "../../hooks/useCoworkersData.js";
+import { upsertDraftJobInList } from "../../hooks/coworkersDataHelpers.js";
 
 export interface CoworkerTransferModalState {
   mode: CoworkerTransferModalMode;
