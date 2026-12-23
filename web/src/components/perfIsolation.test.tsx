@@ -46,12 +46,12 @@ import {
   openWorkbenchTab,
   reconcileKeepAliveTabIds,
 } from "../workbench/workbenchState.js";
+import { executeSessionTeardown } from "../App.js";
 import {
   MAX_MOBILE_KEEP_ALIVE_SESSIONS,
-  executeSessionTeardown,
   pruneMobileKeepAliveSessions,
   reconcileMobileKeepAliveSessions,
-} from "../App.js";
+} from "../hooks/useAppNavigation.js";
 import {
   clearAllRuntimeMemoryCaches,
   clearMachineRuntimeMemoryCaches,
