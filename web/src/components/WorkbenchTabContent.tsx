@@ -112,6 +112,9 @@ export interface WorkbenchTabContentProps {
     count: number,
     rooms?: ReadonlyArray<WorkroomSummary>
   ) => void;
+  sharedWorkrooms?: WorkroomSummary[];
+  sharedWorkroomsSyncGeneration?: number;
+  fetchWorkroomsShared?: (machineId: string) => Promise<WorkroomSummary[] | null>;
   onBrowseWorkspace: (
     paneId: PaneId,
     opts: {
@@ -177,6 +180,9 @@ function WorkbenchTabContentInner({
   onOpenSettings,
   onTasksNeedsYouCountChange,
   onCoworkersNeedsBossCountChange,
+  sharedWorkrooms,
+  sharedWorkroomsSyncGeneration,
+  fetchWorkroomsShared,
   onBrowseWorkspace,
   onActiveWorkspaceChange,
   onOpenFileInWorkbench,
@@ -459,6 +465,9 @@ function WorkbenchTabContentInner({
             onRequestUnlock={onRequestUnlock}
             onNeedsBossCountChange={onCoworkersNeedsBossCountChange}
             syncGeneration={syncGeneration}
+            sharedWorkrooms={sharedWorkrooms}
+            sharedWorkroomsSyncGeneration={sharedWorkroomsSyncGeneration}
+            fetchWorkroomsShared={fetchWorkroomsShared}
             onBrowseWorkspace={handleCoworkersBrowseWorkspace}
             onActiveWorkspaceChange={onActiveWorkspaceChange}
             activeWorkspaceMountId={activeWorkspaceMountId}

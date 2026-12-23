@@ -3436,4 +3436,55 @@ describe("PR-F2 protocol-ts NDJSON cursor & persistent IDB cache", () => {
       });
     }
   });
+
+  it("tracks active WebSocket readyState accurately via isWSConnected()", () => {
+    const instances: FakeWS[] = [];
+    class FakeWS {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSING = 2;
+      static CLOSED = 3;
+      readyState = FakeWS.CONNECTING;
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(public url: string) {
+        instances.push(this);
+      }
+      close() {
+        this.readyState = FakeWS.CLOSED;
+      }
+    }
+    const origWS = (globalThis as Record<string, unknown>).WebSocket;
+    Object.defineProperty(globalThis, "WebSocket", {
+      value: FakeWS,
+      configurable: true,
+      writable: true,
+    });
+    try {
+      const client = new HydraClient("https://hub.example");
+      expect(client.isWSConnected()).toBe(false);
+
+      const disconnect = client.connectWS(() => {});
+      expect(instances).toHaveLength(1);
+      expect(client.isWSConnected()).toBe(false); // CONNECTING
+
+      instances[0]!.readyState = FakeWS.OPEN;
+      instances[0]!.onopen?.();
+      expect(client.isWSConnected()).toBe(true);
+
+      instances[0]!.readyState = FakeWS.CLOSED;
+      expect(client.isWSConnected()).toBe(false);
+
+      disconnect();
+      expect(client.isWSConnected()).toBe(false);
+    } finally {
+      Object.defineProperty(globalThis, "WebSocket", {
+        value: origWS,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
 });

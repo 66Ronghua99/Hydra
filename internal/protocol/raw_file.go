@@ -1,0 +1,136 @@
+package protocol
+
+import (
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"strings"
+)
+
+const (
+	// RawFileFrameMagic prefixes Agent -> Hub binary WebSocket frames carrying
+	// read-only binary media bytes without Base64 expansion.
+	RawFileFrameMagic = "HYB1"
+
+	// MaxRawFileHeaderBytes caps the JSON metadata header inside an HYB1 frame.
+	MaxRawFileHeaderBytes = 16 << 10 // 16 KiB
+
+	// MaxRawFilePayloadBytes caps raw binary media payloads at 10 MiB.
+	MaxRawFilePayloadBytes = 10 << 20 // 10 MiB
+
+	// MaxIfNoneMatchBytes caps incoming If-None-Match headers.
+	MaxIfNoneMatchBytes = 1024
+)
+
+// FileReadRawRequest is sent from Hub to Agent as a standard RPC request frame
+// for GET /api/machines/{id}/files/raw. It is strictly read-only.
+type FileReadRawRequest struct {
+	ProjectPath string `json:"project_path"`
+	Path        string `json:"path"`
+	IfNoneMatch string `json:"if_none_match,omitempty"`
+}
+
+// FileReadRawNotModified is returned from Agent to Hub as a small text RPC response
+// when all security checks succeed and If-None-Match matches the content SHA-256 ETag.
+type FileReadRawNotModified struct {
+	Path        string `json:"path"`
+	MIMEType    string `json:"mime_type"`
+	Size        int64  `json:"size"`
+	ETag        string `json:"etag"`
+	NotModified bool   `json:"not_modified"`
+}
+
+// RawFileFrameHeader is the UTF-8 JSON header embedded inside an HYB1 binary frame.
+type RawFileFrameHeader struct {
+	ID       string `json:"id"`
+	Path     string `json:"path"`
+	MIMEType string `json:"mime_type"`
+	Size     int64  `json:"size"`
+	ETag     string `json:"etag"`
+}
+
+// IsAllowedRawBinaryMIME returns true iff mimeType is one of the 8 exact canonical
+// safe binary media MIME types permitted over GET /api/machines/{id}/files/raw.
+// image/svg+xml, text/*, HTML, and unknown binary types are strictly excluded.
+func IsAllowedRawBinaryMIME(mimeType string) bool {
+	switch mimeType {
+	case "image/png",
+		"image/jpeg",
+		"image/gif",
+		"image/webp",
+		"image/bmp",
+		"image/x-icon",
+		"image/avif",
+		"application/pdf":
+		return true
+	default:
+		return false
+	}
+}
+
+// EncodeRawFileFrame encodes an HYB1 binary tunnel frame:
+//
+//	[4B "HYB1"] [4B headerLen uint32 BE] [headerLen bytes UTF-8 JSON] [raw file bytes]
+func EncodeRawFileFrame(hdr RawFileFrameHeader, body []byte) ([]byte, error) {
+	if strings.TrimSpace(hdr.ID) == "" {
+		return nil, fmt.Errorf("raw file frame id is required")
+	}
+	if !IsAllowedRawBinaryMIME(hdr.MIMEType) {
+		return nil, fmt.Errorf("disallowed raw binary mime type %q", hdr.MIMEType)
+	}
+	if len(body) > MaxRawFilePayloadBytes {
+		return nil, fmt.Errorf("raw file payload exceeds %d byte limit", MaxRawFilePayloadBytes)
+	}
+	if hdr.Size != int64(len(body)) {
+		return nil, fmt.Errorf("raw file header size %d does not match body length %d", hdr.Size, len(body))
+	}
+	hdrBytes, err := json.Marshal(hdr)
+	if err != nil {
+		return nil, fmt.Errorf("marshal raw file frame header: %w", err)
+	}
+	if len(hdrBytes) == 0 || len(hdrBytes) > MaxRawFileHeaderBytes {
+		return nil, fmt.Errorf("raw file frame header length %d out of range", len(hdrBytes))
+	}
+
+	out := make([]byte, 8+len(hdrBytes)+len(body))
+	copy(out[:4], RawFileFrameMagic)
+	binary.BigEndian.PutUint32(out[4:8], uint32(len(hdrBytes)))
+	copy(out[8:8+len(hdrBytes)], hdrBytes)
+	copy(out[8+len(hdrBytes):], body)
+	return out, nil
+}
+
+// DecodeRawFileFrame validates an HYB1 binary tunnel frame and returns the parsed header
+// alongside a zero-copy sub-slice referencing the raw file bytes inside raw.
+func DecodeRawFileFrame(raw []byte) (RawFileFrameHeader, []byte, error) {
+	if len(raw) < 8 {
+		return RawFileFrameHeader{}, nil, fmt.Errorf("raw file frame too short")
+	}
+	if string(raw[:4]) != RawFileFrameMagic {
+		return RawFileFrameHeader{}, nil, fmt.Errorf("invalid raw file frame magic")
+	}
+	headerLen := binary.BigEndian.Uint32(raw[4:8])
+	if headerLen == 0 || headerLen > MaxRawFileHeaderBytes {
+		return RawFileFrameHeader{}, nil, fmt.Errorf("raw file frame header length %d out of bounds", headerLen)
+	}
+	headerEnd := uint64(8) + uint64(headerLen)
+	if headerEnd > uint64(len(raw)) {
+		return RawFileFrameHeader{}, nil, fmt.Errorf("raw file frame truncated header")
+	}
+
+	var hdr RawFileFrameHeader
+	if err := json.Unmarshal(raw[8:headerEnd], &hdr); err != nil {
+		return RawFileFrameHeader{}, nil, fmt.Errorf("decode raw file frame header: %w", err)
+	}
+	if strings.TrimSpace(hdr.ID) == "" {
+		return RawFileFrameHeader{}, nil, fmt.Errorf("raw file frame missing request id")
+	}
+	body := raw[headerEnd:]
+	if len(body) > MaxRawFilePayloadBytes {
+		return RawFileFrameHeader{}, nil, fmt.Errorf("raw file body exceeds %d byte limit", MaxRawFilePayloadBytes)
+	}
+	if hdr.Size < 0 || int64(len(body)) != hdr.Size {
+		return RawFileFrameHeader{}, nil, fmt.Errorf("raw file body length %d does not match header size %d", len(body), hdr.Size)
+	}
+	return hdr, body, nil
+}

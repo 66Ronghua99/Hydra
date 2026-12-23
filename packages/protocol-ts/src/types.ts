@@ -9,6 +9,9 @@ export type ErrorCode =
   | "ERR_UNAUTHORIZED"
   | "ERR_BAD_REQUEST"
   | "ERR_NOT_FOUND"
+  | "ERR_NOT_SUPPORTED"
+  | "ERR_UNSUPPORTED_MEDIA"
+  | "ERR_PAYLOAD_TOO_LARGE"
   | "ERR_INTERNAL"
   | "ERR_UPDATE_IN_PROGRESS"
   | "ERR_UPDATE_NOT_SUPPORTED";
@@ -480,11 +483,35 @@ export interface DirListResponse {
 export interface FileContentResponse {
   path: string;
   content: string;
-  encoding?: "utf-8" | "base64";
+  encoding?: "utf-8" | "base64" | "raw";
   mime_type?: string;
   truncated: boolean;
   size: number;
 }
+
+export type RawMediaFileResult =
+  | {
+      status: "ok";
+      blob: Blob;
+      mimeType: string;
+      size: number;
+      path: string;
+      etag?: string;
+    }
+  | {
+      status: "not_modified";
+      etag?: string;
+    }
+  | {
+      status: "fallback";
+      httpStatus: 501 | 415;
+      error: RPCError;
+    }
+  | {
+      status: "error";
+      httpStatus: number;
+      error: RPCError;
+    };
 
 export interface GitDiffResponse {
   status_short: string;

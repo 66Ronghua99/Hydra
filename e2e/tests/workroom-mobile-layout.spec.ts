@@ -452,7 +452,7 @@ test.describe("Mobile 390×844 Coworkers & Embedded Member Live View Layout", ()
     await expect(globalHeader).toBeHidden();
     await expect(bottomNav).toBeHidden();
 
-    const standaloneComposer = page.locator("textarea").last();
+    const standaloneComposer = page.locator("textarea:visible").last();
     const standaloneCompBox = await mustBoundingBox(standaloneComposer, "Standalone composer");
     expect(standaloneCompBox.y + standaloneCompBox.height).toBeLessThanOrEqual(
       MOBILE_VIEWPORT.height,

@@ -27,6 +27,7 @@ import {
   type ListCLIAccountsResponse,
   type MachineInfo,
   type NetworkAccelConfigView,
+  type RawMediaFileResult,
   type RefreshCLIAccountRequest,
   type RefreshCLIAccountResponse,
   type SessionSummary,
@@ -85,6 +86,9 @@ const KNOWN_ERROR_CODES = new Set<ErrorCode>([
   "ERR_UNAUTHORIZED",
   "ERR_BAD_REQUEST",
   "ERR_NOT_FOUND",
+  "ERR_NOT_SUPPORTED",
+  "ERR_UNSUPPORTED_MEDIA",
+  "ERR_PAYLOAD_TOO_LARGE",
   "ERR_INTERNAL",
   "ERR_UPDATE_IN_PROGRESS",
   "ERR_UPDATE_NOT_SUPPORTED",
@@ -105,6 +109,12 @@ function mapStatusToErrorCode(status: number): ErrorCode {
       return "ERR_NOT_FOUND";
     case 409:
       return "ERR_UPDATE_IN_PROGRESS";
+    case 413:
+      return "ERR_PAYLOAD_TOO_LARGE";
+    case 415:
+      return "ERR_UNSUPPORTED_MEDIA";
+    case 501:
+      return "ERR_NOT_SUPPORTED";
     case 503:
       return "ERR_MACHINE_OFFLINE";
     default:
@@ -267,10 +277,19 @@ export class HydraClient {
   private onUnauthorized?: () => void;
   private refreshInFlight: Promise<"ok" | "unauthorized" | "error"> | null = null;
   private eventListeners = new Set<(frame: WireFrame) => void>();
+  private activeWS: WebSocket | null = null;
 
   constructor(baseURL = "", onUnauthorized?: () => void) {
     this.baseURL = baseURL.replace(/\/+$/, "");
     this.onUnauthorized = onUnauthorized;
+  }
+
+  /** Returns true when the active client WebSocket is currently in the OPEN state. */
+  isWSConnected(): boolean {
+    const ws = this.activeWS;
+    if (!ws) return false;
+    const openState = typeof WebSocket !== "undefined" ? WebSocket.OPEN : 1;
+    return ws.readyState === openState;
   }
 
   subscribeEvent(listener: (frame: WireFrame) => void): () => void {
@@ -316,7 +335,8 @@ export class HydraClient {
   }
 
   private async fetchWithAuth(input: string, init: RequestInit = {}): Promise<Response> {
-    let resp = await fetch(input, { ...init, credentials: "include" });
+    const credentials = init.credentials ?? "include";
+    let resp = await fetch(input, { ...init, credentials });
     if (resp.status !== 401 || init.signal?.aborted) {
       return resp;
     }
@@ -328,7 +348,7 @@ export class HydraClient {
       this.onUnauthorized?.();
       return resp;
     }
-    resp = await fetch(input, { ...init, credentials: "include" });
+    resp = await fetch(input, { ...init, credentials });
     if (resp.status === 401 && !init.signal?.aborted) {
       this.onUnauthorized?.();
     }
@@ -659,6 +679,109 @@ export class HydraClient {
     }
   }
 
+  async readRawMediaFile(
+    machineId: string,
+    projectPath: string,
+    filePath: string,
+    opts?: { ifNoneMatch?: string; signal?: AbortSignal }
+  ): Promise<RawMediaFileResult> {
+    const params = new URLSearchParams({
+      project_path: projectPath,
+      path: filePath,
+    });
+    const headers: Record<string, string> = {
+      "X-Hydra-Fetch": "1",
+    };
+    const inm = opts?.ifNoneMatch?.trim();
+    if (inm) {
+      headers["If-None-Match"] = inm;
+    }
+
+    const resp = await this.fetchWithAuth(
+      `${this.baseURL}/api/machines/${encodeURIComponent(machineId)}/files/raw?${params.toString()}`,
+      {
+        method: "GET",
+        credentials: "same-origin",
+        cache: "no-store",
+        headers,
+        signal: opts?.signal,
+      }
+    );
+
+    if (resp.status === 304) {
+      return {
+        status: "not_modified",
+        etag: resp.headers.get("ETag") ?? inm ?? undefined,
+      };
+    }
+
+    if (resp.status === 200) {
+      const blob = await resp.blob();
+      const rawCT = resp.headers.get("Content-Type") || blob.type || "";
+      const mimeType = rawCT.split(";")[0]?.trim().toLowerCase() ?? "";
+      const sizeHeader = Number(resp.headers.get("X-Hydra-File-Size"));
+      const size =
+        Number.isFinite(sizeHeader) && sizeHeader >= 0 ? sizeHeader : blob.size;
+      const escapedPath = resp.headers.get("X-Hydra-File-Path");
+      let resolvedPath = filePath;
+      if (escapedPath) {
+        try {
+          resolvedPath = decodeURIComponent(escapedPath);
+        } catch {
+          resolvedPath = filePath;
+        }
+      }
+      const etag = resp.headers.get("ETag") ?? undefined;
+      return {
+        status: "ok",
+        blob,
+        mimeType,
+        size,
+        path: resolvedPath,
+        etag,
+      };
+    }
+
+    const text = await resp.text();
+    let parsed: { code?: unknown; error?: unknown } | null = null;
+    try {
+      const val = text ? JSON.parse(text) : null;
+      if (val !== null && typeof val === "object") {
+        parsed = val as { code?: unknown; error?: unknown };
+      }
+    } catch {
+      parsed = null;
+    }
+    const code: ErrorCode =
+      parsed && isErrorCode(parsed.code)
+        ? parsed.code
+        : mapStatusToErrorCode(resp.status);
+    const message =
+      parsed && typeof parsed.error === "string" && parsed.error.trim()
+        ? parsed.error.trim()
+        : text.trim() || `HTTP ${resp.status} ${resp.statusText}`.trim();
+
+    // Strict fail-closed fallback allowlist ([R3-5]):
+    // ONLY 501 (ERR_NOT_SUPPORTED) and 415 (ERR_UNSUPPORTED_MEDIA) may fall back to file_read.
+    // 401/403/404/413/503/5xx MUST NEVER silently fall back.
+    if (
+      (resp.status === 501 && code === "ERR_NOT_SUPPORTED") ||
+      (resp.status === 415 && code === "ERR_UNSUPPORTED_MEDIA")
+    ) {
+      return {
+        status: "fallback",
+        httpStatus: resp.status,
+        error: { code, message },
+      };
+    }
+
+    return {
+      status: "error",
+      httpStatus: resp.status,
+      error: { code, message },
+    };
+  }
+
   async rpc<T = unknown>(
     machineId: string,
     action: string,
@@ -826,6 +949,7 @@ export class HydraClient {
 
       const socket = new WebSocket(url);
       ws = socket;
+      this.activeWS = socket;
 
       socket.onopen = () => {
         if (closed) {
@@ -860,6 +984,9 @@ export class HydraClient {
         if (ws === socket) {
           ws = null;
         }
+        if (this.activeWS === socket) {
+          this.activeWS = null;
+        }
         if (closed) return;
         void (async () => {
           const status = await this.refreshAuth();
@@ -882,12 +1009,16 @@ export class HydraClient {
       closed = true;
       clearReconnectTimer();
       if (ws) {
+        const closing = ws;
         ws.onopen = null;
         ws.onmessage = null;
         ws.onclose = null;
         ws.onerror = null;
         ws.close();
         ws = null;
+        if (this.activeWS === closing) {
+          this.activeWS = null;
+        }
       }
     };
   }

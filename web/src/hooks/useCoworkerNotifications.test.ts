@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
+import type { WorkroomSummary } from "@hydra/protocol";
 import {
   createCoworkerHydrationTracker,
+  createWorkroomsSingleflight,
   hydrateOnlineMachinesNeedsBoss,
   selectMachinesToHydrateCoworkerAttention,
 } from "./useCoworkerNotifications.js";
@@ -143,5 +145,36 @@ describe("useCoworkerNotifications multi-machine hydration", () => {
       0
     );
     expect(toFetch).toEqual(["m-1", "m-2"]);
+  });
+
+  it("singleflights concurrent fetchWorkroomsShared calls per machine while allowing parallel machines", async () => {
+    const sf = createWorkroomsSingleflight();
+    let resolveM1!: (rooms: WorkroomSummary[] | null) => void;
+    const loaderM1 = vi.fn(
+      () =>
+        new Promise<WorkroomSummary[] | null>((resolve) => {
+          resolveM1 = resolve;
+        })
+    );
+    const loaderM2 = vi.fn(async () => [] as WorkroomSummary[]);
+
+    const p1a = sf.run("m-1", loaderM1);
+    const p1b = sf.run("m-1", loaderM1);
+    const p2 = sf.run("m-2", loaderM2);
+
+    // Concurrent calls for m-1 share a single RPC; m-2 runs independently.
+    expect(p1a).toBe(p1b);
+    expect(loaderM1).toHaveBeenCalledTimes(1);
+    expect(loaderM2).toHaveBeenCalledTimes(1);
+
+    const rooms = [{ id: "wr-1" } as WorkroomSummary];
+    resolveM1(rooms);
+    await expect(p1a).resolves.toEqual(rooms);
+    await expect(p1b).resolves.toEqual(rooms);
+    await expect(p2).resolves.toEqual([]);
+
+    // After settlement, a subsequent refresh invokes loaderM1 again.
+    await sf.run("m-1", async () => rooms);
+    expect(loaderM1).toHaveBeenCalledTimes(1);
   });
 });

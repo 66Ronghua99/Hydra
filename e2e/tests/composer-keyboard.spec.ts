@@ -9,7 +9,7 @@ import {
 import type { Locator, Page } from "@playwright/test";
 
 function assistantReply(page: Page, ...tokens: string[]): Locator {
-  let loc = page.locator("p").filter({ hasText: "FAKE_ACP_REPLY:" });
+  let loc = page.locator("p:visible").filter({ hasText: "FAKE_ACP_REPLY:" });
   for (const token of tokens) {
     loc = loc.filter({ hasText: token });
   }
