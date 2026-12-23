@@ -924,16 +924,49 @@ func (tc *TunnelClient) handleFileReadRawRPC(rpcCtx, connCtx context.Context, ac
 		return
 	}
 
-	frameBytes, err := protocol.EncodeRawFileFrame(protocol.RawFileFrameHeader{
-		ID:       req.ID,
-		Path:     res.Path,
-		MIMEType: res.MIMEType,
-		Size:     res.Size,
-		ETag:     res.ETag,
-	}, res.Data)
-	if err != nil {
-		sendError(&protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()})
+	if !p.Chunked || len(res.Data) <= protocol.RawFileChunkSize {
+		frameBytes, err := protocol.EncodeRawFileFrame(protocol.RawFileFrameHeader{
+			ID:       req.ID,
+			Path:     res.Path,
+			MIMEType: res.MIMEType,
+			Size:     res.Size,
+			ETag:     res.ETag,
+		}, res.Data)
+		if err != nil {
+			sendError(&protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()})
+			return
+		}
+		_ = tc.writeBinaryTo(rpcCtx, ac, frameBytes)
 		return
 	}
-	_ = tc.writeBinaryTo(rpcCtx, ac, frameBytes)
+
+	totalChunks := (len(res.Data) + protocol.RawFileChunkSize - 1) / protocol.RawFileChunkSize
+	for i := 0; i < totalChunks; i++ {
+		if rpcCtx.Err() != nil || connCtx.Err() != nil {
+			return
+		}
+		start := i * protocol.RawFileChunkSize
+		end := start + protocol.RawFileChunkSize
+		if end > len(res.Data) {
+			end = len(res.Data)
+		}
+		frameBytes, err := protocol.EncodeRawFileFrame(protocol.RawFileFrameHeader{
+			ID:          req.ID,
+			Path:        res.Path,
+			MIMEType:    res.MIMEType,
+			Size:        res.Size,
+			ETag:        res.ETag,
+			ChunkIndex:  i,
+			TotalChunks: totalChunks,
+		}, res.Data[start:end])
+		if err != nil {
+			if i == 0 {
+				sendError(&protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()})
+			}
+			return
+		}
+		if err := tc.writeBinaryTo(rpcCtx, ac, frameBytes); err != nil {
+			return
+		}
+	}
 }

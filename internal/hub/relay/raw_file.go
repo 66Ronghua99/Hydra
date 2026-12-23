@@ -4,17 +4,24 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/66Ronghua99/Hydra/internal/hub/security"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 	"github.com/google/uuid"
 )
 
-const rawFileCSP = "default-src 'none'; sandbox; frame-ancestors 'none'"
+const (
+	rawFileCSP            = "default-src 'none'; sandbox; frame-ancestors 'none'"
+	rawFilePendingBufSize = 128
+)
+
+var errRawFileInvalid = errors.New("invalid binary media response from agent")
 
 type rawFileReply struct {
 	header    protocol.RawFileFrameHeader
@@ -22,20 +29,38 @@ type rawFileReply struct {
 	textFrame *protocol.WireFrame
 }
 
+type rawFileWaiter struct {
+	ch       chan rawFileReply
+	overflow chan struct{}
+	overOnce sync.Once
+}
+
+func newRawFileWaiter() *rawFileWaiter {
+	return &rawFileWaiter{
+		ch:       make(chan rawFileReply, rawFilePendingBufSize),
+		overflow: make(chan struct{}),
+	}
+}
+
+func (w *rawFileWaiter) deliver(reply rawFileReply) {
+	select {
+	case w.ch <- reply:
+	default:
+		w.overOnce.Do(func() { close(w.overflow) })
+	}
+}
+
 func (mc *machineConn) deliverRawBinary(hdr protocol.RawFileFrameHeader, body []byte) {
 	mc.pendMu.Lock()
-	var ch chan rawFileReply
+	var waiter *rawFileWaiter
 	if mc.pendingRaw != nil {
-		ch = mc.pendingRaw[hdr.ID]
+		waiter = mc.pendingRaw[hdr.ID]
 	}
 	mc.pendMu.Unlock()
-	if ch == nil {
+	if waiter == nil {
 		return
 	}
-	select {
-	case ch <- rawFileReply{header: hdr, body: body}:
-	default:
-	}
+	waiter.deliver(rawFileReply{header: hdr, body: body})
 }
 
 func (mc *machineConn) callRawFile(ctx context.Context, req protocol.FileReadRawRequest) (rawFileReply, error) {
@@ -48,18 +73,19 @@ func (mc *machineConn) callRawFile(ctx context.Context, req protocol.FileReadRaw
 	default:
 	}
 
+	req.Chunked = true
 	payload, err := marshalNoEscape(req)
 	if err != nil {
 		return rawFileReply{}, err
 	}
 
 	reqID := uuid.NewString()
-	ch := make(chan rawFileReply, 1)
+	waiter := newRawFileWaiter()
 	mc.pendMu.Lock()
 	if mc.pendingRaw == nil {
-		mc.pendingRaw = make(map[string]chan rawFileReply)
+		mc.pendingRaw = make(map[string]*rawFileWaiter)
 	}
-	mc.pendingRaw[reqID] = ch
+	mc.pendingRaw[reqID] = waiter
 	mc.pendMu.Unlock()
 	defer func() {
 		mc.pendMu.Lock()
@@ -82,14 +108,89 @@ func (mc *machineConn) callRawFile(ctx context.Context, req protocol.FileReadRaw
 		}
 	}
 
-	select {
-	case reply := <-ch:
-		return reply, nil
-	case <-mc.closed:
-		return rawFileReply{}, errMachineDisconnected
-	case <-ctx.Done():
-		return rawFileReply{}, ctx.Err()
+	nextReply := func() (rawFileReply, error) {
+		select {
+		case <-waiter.overflow:
+			return rawFileReply{}, fmt.Errorf("%w: chunk queue overflow", errRawFileInvalid)
+		default:
+		}
+		select {
+		case <-waiter.overflow:
+			return rawFileReply{}, fmt.Errorf("%w: chunk queue overflow", errRawFileInvalid)
+		case reply := <-waiter.ch:
+			return reply, nil
+		case <-mc.closed:
+			return rawFileReply{}, errMachineDisconnected
+		case <-ctx.Done():
+			return rawFileReply{}, ctx.Err()
+		}
 	}
+
+	first, err := nextReply()
+	if err != nil {
+		return rawFileReply{}, err
+	}
+	if first.textFrame != nil {
+		return first, nil
+	}
+	if first.header.TotalChunks == 0 {
+		// Legacy single-frame HYB1 response (old Agent or <= 128 KiB payload).
+		return first, nil
+	}
+
+	// Chunked HYB1 reassembly (strict fail-closed -> 502 on any violation).
+	hdr := first.header
+	if hdr.ChunkIndex != 0 ||
+		hdr.TotalChunks < 1 || hdr.TotalChunks > protocol.MaxRawFileChunks ||
+		hdr.Size <= 0 || hdr.Size > protocol.MaxRawFilePayloadBytes ||
+		!protocol.IsAllowedRawBinaryMIME(hdr.MIMEType) ||
+		hasRawControlChars(hdr.ETag) || hasRawControlChars(hdr.Path) ||
+		len(first.body) == 0 || int64(len(first.body)) > hdr.Size {
+		return rawFileReply{}, fmt.Errorf("%w: invalid initial chunk metadata", errRawFileInvalid)
+	}
+
+	initCap := int(hdr.Size)
+	if hdr.TotalChunks > 1 && len(first.body) < protocol.RawFileChunkSize/2 && initCap > len(first.body)*2 {
+		initCap = len(first.body) * 2
+	}
+	assembled := make([]byte, 0, initCap)
+	assembled = append(assembled, first.body...)
+
+	for expectedIdx := 1; expectedIdx < hdr.TotalChunks; expectedIdx++ {
+		chunk, err := nextReply()
+		if err != nil {
+			return rawFileReply{}, err
+		}
+		if chunk.textFrame != nil {
+			return rawFileReply{}, fmt.Errorf("%w: unexpected text frame mid-stream", errRawFileInvalid)
+		}
+		chdr := chunk.header
+		if chdr.ChunkIndex != expectedIdx ||
+			chdr.TotalChunks != hdr.TotalChunks ||
+			chdr.Size != hdr.Size ||
+			chdr.MIMEType != hdr.MIMEType ||
+			chdr.ETag != hdr.ETag ||
+			chdr.Path != hdr.Path ||
+			len(chunk.body) == 0 ||
+			int64(len(assembled))+int64(len(chunk.body)) > hdr.Size {
+			return rawFileReply{}, fmt.Errorf("%w: chunk %d integrity mismatch", errRawFileInvalid, expectedIdx)
+		}
+		assembled = append(assembled, chunk.body...)
+	}
+
+	select {
+	case <-waiter.overflow:
+		return rawFileReply{}, fmt.Errorf("%w: chunk queue overflow", errRawFileInvalid)
+	default:
+	}
+	if int64(len(assembled)) != hdr.Size {
+		return rawFileReply{}, fmt.Errorf("%w: assembled size %d does not match declared size %d", errRawFileInvalid, len(assembled), hdr.Size)
+	}
+
+	return rawFileReply{
+		header: hdr,
+		body:   assembled,
+	}, nil
 }
 
 func (rt *Router) handleRawFile(w http.ResponseWriter, r *http.Request) {
@@ -131,7 +232,7 @@ func (rt *Router) handleRawFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), rpcTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), rt.effectiveRawFileTimeout())
 	defer cancel()
 
 	reply, err := mc.callRawFile(ctx, protocol.FileReadRawRequest{
@@ -142,6 +243,10 @@ func (rt *Router) handleRawFile(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if errors.Is(err, errMachineDisconnected) {
 			writeRawFileError(w, http.StatusServiceUnavailable, protocol.ErrMachineOffline, "machine disconnected")
+			return
+		}
+		if errors.Is(err, errRawFileInvalid) {
+			writeRawFileError(w, http.StatusBadGateway, protocol.ErrInternal, "invalid binary media response from agent")
 			return
 		}
 		writeRawFileError(w, http.StatusGatewayTimeout, protocol.ErrInternal, "machine request timed out")

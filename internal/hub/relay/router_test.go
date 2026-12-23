@@ -2586,6 +2586,23 @@ func TestRPCTimeoutForAction(t *testing.T) {
 	if got := rpcTimeoutForAction(protocol.ActionSelfUpdate); got != selfUpdateRPCTimeout || got < 6*time.Minute {
 		t.Fatalf("expected ActionSelfUpdate timeout >= 6m, got %v", got)
 	}
+	if fileTreeRPCTimeout != 45*time.Second || rpcTimeoutForAction(protocol.ActionFileTree) != fileTreeRPCTimeout {
+		t.Fatalf("expected ActionFileTree timeout 45s, got %v", rpcTimeoutForAction(protocol.ActionFileTree))
+	}
+	if fileReadRPCTimeout != 60*time.Second || rpcTimeoutForAction(protocol.ActionFileRead) != fileReadRPCTimeout {
+		t.Fatalf("expected ActionFileRead timeout 60s, got %v", rpcTimeoutForAction(protocol.ActionFileRead))
+	}
+	if rawFileRPCTimeout != 90*time.Second {
+		t.Fatalf("expected rawFileRPCTimeout 90s, got %v", rawFileRPCTimeout)
+	}
+	rt := &Router{}
+	if got := rt.effectiveRawFileTimeout(); got != 90*time.Second {
+		t.Fatalf("expected default effectiveRawFileTimeout 90s, got %v", got)
+	}
+	rt.rawFileTimeoutOverride = 250 * time.Millisecond
+	if got := rt.effectiveRawFileTimeout(); got != 250*time.Millisecond {
+		t.Fatalf("expected overridden effectiveRawFileTimeout 250ms, got %v", got)
+	}
 	if got := rpcTimeoutForAction(protocol.ActionListCoworkers); got != rpcTimeout {
 		t.Fatalf("expected default rpcTimeout %v, got %v", rpcTimeout, got)
 	}
