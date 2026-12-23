@@ -342,7 +342,7 @@ func TestWorkroomStallHardPrecedenceAndDynamicUpdateMidFlight(t *testing.T) {
 	rt := newMockRuntimeBridge()
 
 	var clockMu sync.Mutex
-	virtualNow := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	virtualNow := time.Now().UTC().Add(time.Minute)
 	getNow := func() time.Time {
 		clockMu.Lock()
 		defer clockMu.Unlock()
