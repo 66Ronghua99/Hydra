@@ -140,11 +140,42 @@ test.describe("Workroom Graceful Refresh, Refresh All, Force Reset & Memory Evol
     await expect(rightRail.getByTestId("right-rail-force-reset-gr-dev")).toBeVisible();
     await expect(rightRail.getByTestId("right-rail-force-reset-gr-lead")).toHaveCount(0);
 
-    // 4. Click top-bar Refresh All -> @gr-dev runs Phase 1 wrap-up (writes MEMORY.md + submits real handoff_summary)
-    //    and rotates cleanly to idle while @gr-lead is skipped without starting a session.
+    // 4. Click top-bar Refresh All -> verify confirmation guard:
+    //    (a) Cancel must send 0 refresh_workroom_all RPCs and NOT rotate session;
+    //    (b) Confirm triggers Phase 1 wrap-up + rotation cleanly.
     const refreshAllBtn = page.getByTestId("workroom-refresh-all-btn");
     await expect(refreshAllBtn).toBeVisible();
+
+    let refreshAllRpcCount = 0;
+    const onRpcRequest = (req: import("@playwright/test").Request) => {
+      if (req.method() === "POST" && req.url().includes("/rpc")) {
+        const body = req.postData() ?? "";
+        if (body.includes('"refresh_workroom_all"')) {
+          refreshAllRpcCount += 1;
+        }
+      }
+    };
+    page.on("request", onRpcRequest);
+
     await refreshAllBtn.click();
+    const confirmDialog = page.getByTestId("confirm-action-dialog");
+    await expect(confirmDialog).toBeVisible();
+    await expect(confirmDialog).toHaveAttribute("data-tone", "warning");
+    await expect(confirmDialog).not.toContainText("workroom.confirm.");
+    await page.getByTestId("confirm-action-cancel-btn").click();
+    await expect(confirmDialog).toBeHidden();
+    // Wait briefly and verify zero refresh_workroom_all RPC fired and no marker appeared.
+    await page.waitForTimeout(300);
+    expect(refreshAllRpcCount).toBe(0);
+    await expect(page.locator('[data-testid^="context-refresh-marker-"]')).toHaveCount(0);
+
+    // Re-open Refresh All and confirm -> triggers real Phase 1 wrap-up and rotation.
+    await refreshAllBtn.click();
+    await expect(confirmDialog).toBeVisible();
+    await page.getByTestId("confirm-action-confirm-btn").click();
+    await expect(confirmDialog).toBeHidden();
+    page.off("request", onRpcRequest);
+    await expect.poll(() => refreshAllRpcCount, { timeout: 5_000 }).toBe(1);
 
     // Context Refresh marker appears in Feed with the REAL structured handoff summary (not hardcoded manual text).
     const refreshMarker = page.locator('[data-testid^="context-refresh-marker-"]').first();
@@ -207,10 +238,17 @@ test.describe("Workroom Graceful Refresh, Refresh All, Force Reset & Memory Evol
       timeout: 15_000,
     });
 
-    // Click Force Reset in Right Rail -> immediately cancels/closes wedged session and resets to idle!
+    // Click Force Reset in Right Rail -> verify danger confirmation dialog & warning copy -> confirm to kill/reset!
     const forceResetBtn = rightRail.getByTestId("right-rail-force-reset-gr-dev");
     await expect(forceResetBtn).toBeVisible();
     await forceResetBtn.click();
+    const forceDialog = page.getByTestId("confirm-action-dialog");
+    await expect(forceDialog).toBeVisible();
+    await expect(forceDialog).toHaveAttribute("data-tone", "danger");
+    await expect(forceDialog).toContainText(/WITHOUT a graceful handoff/i);
+    await expect(forceDialog).not.toContainText("workroom.confirm.");
+    await page.getByTestId("confirm-action-confirm-btn").click();
+    await expect(forceDialog).toBeHidden();
 
     await expect(rightRail.getByTestId("rail-member-gr-dev")).toContainText("idle", {
       timeout: 20_000,
@@ -222,5 +260,20 @@ test.describe("Workroom Graceful Refresh, Refresh All, Force Reset & Memory Evol
     await expect(page.locator('[data-testid^="context-refresh-marker-"]')).toHaveCount(2, {
       timeout: 15_000,
     });
+
+    // 7. Verify zh-CN localized confirmation copy (zero raw i18n keys) & Escape cancellation.
+    const localeBtn = page.getByTestId("desktop-header-locale-toggle");
+    if (await localeBtn.isVisible()) {
+      await localeBtn.click();
+      await page.getByTestId("workroom-refresh-all-btn").click();
+      const zhDialog = page.getByTestId("confirm-action-dialog");
+      await expect(zhDialog).toBeVisible();
+      await expect(zhDialog).toContainText("确认刷新");
+      await expect(zhDialog).not.toContainText("workroom.confirm.");
+      await page.keyboard.press("Escape");
+      await expect(zhDialog).toBeHidden();
+      // Restore English locale for clean session state.
+      await localeBtn.click();
+    }
   });
 });

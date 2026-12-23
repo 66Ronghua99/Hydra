@@ -286,6 +286,7 @@ test.describe("Workroom End-to-End Audit & Regression Suite", () => {
     // Click Abort on professor in Right Rail: must force-reset wedged session and drain queued message!
     const profCard = rightRail.getByTestId("rail-member-professor");
     await profCard.getByRole("button", { name: "Abort" }).click();
+    await page.getByTestId("confirm-action-confirm-btn").click();
 
     const abortRecoveredReply = page
       .locator('article[data-testid^="workroom-message-"]')

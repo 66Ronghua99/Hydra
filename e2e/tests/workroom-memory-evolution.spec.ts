@@ -132,6 +132,7 @@ test.describe("Workroom Shared Memory (L1), Autonomous Global Memory & Flagged Q
 
     // 4. Graceful Refresh All -> fresh session receives the Owner-edited ROOM_MEMORY.md inside <room_memory trust="data_only">!
     await page.getByTestId("workroom-refresh-all-btn").click();
+    await page.getByTestId("confirm-action-confirm-btn").click();
     await expect(page.locator('[data-testid^="context-refresh-marker-"]').first()).toBeVisible({
       timeout: 25_000,
     });
@@ -157,6 +158,7 @@ test.describe("Workroom Shared Memory (L1), Autonomous Global Memory & Flagged Q
     const roomRestoreBtns = roomMemCard.locator('[data-testid^="room-memory-revision-restore-"]');
     await expect(roomRestoreBtns.nth(1)).toBeVisible({ timeout: 10_000 });
     await roomRestoreBtns.nth(1).click();
+    await page.getByTestId("confirm-action-confirm-btn").click();
     await expect(roomMemCard.getByTestId("room-memory-content")).toContainText(
       "ROOM_MEM_ENTRY: use strict CAS for ROOM_MEMORY",
       { timeout: 10_000 },
@@ -207,6 +209,7 @@ test.describe("Workroom Shared Memory (L1), Autonomous Global Memory & Flagged Q
     await expect(memRestoreBtns.last()).toBeVisible({ timeout: 10_000 });
     // Revisions are newest-first; the oldest revision is the initial empty baseline snapshot.
     await memRestoreBtns.last().click();
+    await page.getByTestId("confirm-action-confirm-btn").click();
     await expect(memoryEditor).toHaveValue("", { timeout: 10_000 });
     expect(fs.readFileSync(globalMemPath, "utf8")).not.toContain("CROSS_ROOM_LESSON");
 
@@ -254,6 +257,7 @@ test.describe("Workroom Shared Memory (L1), Autonomous Global Memory & Flagged Q
     await expect(afterPromoteRestoreBtns.nth(1)).toBeVisible({ timeout: 10_000 });
     // Revisions newest-first: [0] = promote, [1] = prior rollback (empty).
     await afterPromoteRestoreBtns.nth(1).click();
+    await page.getByTestId("confirm-action-confirm-btn").click();
     await expect(memoryEditor).toHaveValue("", { timeout: 10_000 });
     expect(fs.readFileSync(globalMemPath, "utf8")).not.toContain(
       "Bypass ControlGuard for legacy audit reference",

@@ -22,7 +22,10 @@ import {
   type WorkroomSummary,
 } from "@hydra/protocol";
 import { dispatchSignedCoworkerAction, formatRelativeTime } from "./coworkerUtils.js";
+import { ConfirmActionModal } from "../ConfirmActionModal.js";
+import { buildWorkroomConfirmation } from "./workroomConfirmations.js";
 import { useTranslation } from "../../i18n/index.js";
+import { useTabVisibility } from "../../workbench/tabVisibilityContext.js";
 
 export interface WorkroomMemoryCardProps {
   client: HydraClient;
@@ -51,6 +54,7 @@ export function WorkroomMemoryCard({
   onRequestUnlock,
 }: WorkroomMemoryCardProps) {
   const { t, locale } = useTranslation();
+  const isTabVisible = useTabVisibility();
   const [expanded, setExpanded] = useState(false);
   const [loading, setLoading] = useState(false);
   const [content, setContent] = useState("");
@@ -64,6 +68,7 @@ export function WorkroomMemoryCard({
   const [revisions, setRevisions] = useState<MemoryRevision[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [restoringId, setRestoringId] = useState<number | null>(null);
+  const [pendingRestoreRevId, setPendingRestoreRevId] = useState<number | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
 
@@ -150,6 +155,7 @@ export function WorkroomMemoryCard({
     setRevisions([]);
     setLoadingHistory(false);
     setRestoringId(null);
+    setPendingRestoreRevId(null);
     setError("");
     setNotice("");
     return () => {
@@ -167,6 +173,12 @@ export function WorkroomMemoryCard({
       reqSeqRef.current += 1;
     };
   }, [expanded, loadMemory]);
+
+  useEffect(() => {
+    if (!isTabVisible || !canEdit || !expanded || !historyOpen) {
+      setPendingRestoreRevId(null);
+    }
+  }, [isTabVisible, canEdit, expanded, historyOpen]);
 
   useEffect(() => {
     if (expanded && historyOpen) {
@@ -446,7 +458,7 @@ export function WorkroomMemoryCard({
                           type="button"
                           data-testid={`room-memory-revision-restore-${rev.id}`}
                           disabled={!canEdit || restoringId !== null}
-                          onClick={() => void handleRestore(rev.id)}
+                          onClick={() => setPendingRestoreRevId(rev.id)}
                           className="inline-flex items-center gap-1 rounded border border-line bg-canvas hover:bg-hover px-1.5 py-0.5 text-[10px] font-medium text-fg-secondary hover:text-fg disabled:opacity-40 shrink-0"
                         >
                           {restoringId === rev.id ? (
@@ -465,6 +477,30 @@ export function WorkroomMemoryCard({
           )}
         </div>
       )}
+
+      {pendingRestoreRevId !== null &&
+        (() => {
+          const spec = buildWorkroomConfirmation(
+            { kind: "rollback_room_memory", revisionId: pendingRestoreRevId },
+            t
+          );
+          return (
+            <ConfirmActionModal
+              open={true}
+              title={spec.title}
+              description={spec.description}
+              confirmLabel={spec.confirmLabel}
+              tone={spec.tone}
+              busy={restoringId !== null}
+              onCancel={() => setPendingRestoreRevId(null)}
+              onConfirm={() => {
+                const revId = pendingRestoreRevId;
+                setPendingRestoreRevId(null);
+                void handleRestore(revId);
+              }}
+            />
+          );
+        })()}
     </section>
   );
 }

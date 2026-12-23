@@ -203,6 +203,7 @@ test.describe("Workroom Context Telemetry & Auto-Rotate Setting", () => {
     // 6. Trigger Graceful Refresh All -> session rotates, badge clears while unstarted,
     //    and resets cleanly to 1 turn when re-woken in the fresh session.
     await page.getByTestId("workroom-refresh-all-btn").click();
+    await page.getByTestId("confirm-action-confirm-btn").click();
     await expect(page.locator('[data-testid^="context-refresh-marker-"]').first()).toBeVisible({
       timeout: 25_000,
     });
