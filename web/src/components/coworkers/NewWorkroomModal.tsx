@@ -36,6 +36,11 @@ import {
   shortenPathLabel,
   slugifyCoworkerId,
 } from "./coworkerUtils.js";
+import {
+  DEFAULT_STALL_HARD_MIN,
+  DEFAULT_STALL_WARN_MIN,
+  parseAndValidateStallMinutes,
+} from "./stallConfig.js";
 import { useTranslation } from "../../i18n/index.js";
 
 export interface WorkspaceMountDraft {
@@ -174,6 +179,8 @@ export function buildCreateWorkroomPayload(opts: {
   leadCoworkerId: string;
   workspaces: ReadonlyArray<WorkspaceMountDraft>;
   autoRotateOnIdle?: boolean;
+  turnStallWarnSec?: number;
+  turnStallHardSec?: number;
 }): CreateWorkroomRequest {
   const normalizedWorkspaces = normalizeWorkspaceMounts(opts.workspaces);
   const memberSpecs: WorkroomMemberSpec[] = opts.members.map((m) => {
@@ -196,6 +203,12 @@ export function buildCreateWorkroomPayload(opts: {
     title: opts.title.trim(),
     goal: opts.goal.trim() || undefined,
     lead_coworker_id: effectiveLead || undefined,
+    ...(opts.turnStallWarnSec !== undefined
+      ? { turn_stall_warn_sec: opts.turnStallWarnSec }
+      : {}),
+    ...(opts.turnStallHardSec !== undefined
+      ? { turn_stall_hard_sec: opts.turnStallHardSec }
+      : {}),
     ...(opts.autoRotateOnIdle ? { auto_rotate_on_idle: true } : {}),
     workspaces: normalizedWorkspaces.length > 0 ? normalizedWorkspaces : undefined,
     members: memberSpecs,
@@ -285,6 +298,8 @@ export function NewWorkroomModal({
     )
   );
   const [workspaces, setWorkspaces] = useState<WorkspaceMountDraft[]>(initialWorkspaces);
+  const [stallWarnMin, setStallWarnMin] = useState(String(DEFAULT_STALL_WARN_MIN));
+  const [stallHardMin, setStallHardMin] = useState(String(DEFAULT_STALL_HARD_MIN));
   const [autoRotateOnIdle, setAutoRotateOnIdle] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [probingPath, setProbingPath] = useState(false);
@@ -399,6 +414,11 @@ export function NewWorkroomModal({
       setError(t("newWorkroom.errSelectMember"));
       return;
     }
+    const stallValidation = parseAndValidateStallMinutes(stallWarnMin, stallHardMin);
+    if (!stallValidation.ok) {
+      setError(t(stallValidation.errorKey));
+      return;
+    }
     setSubmitting(true);
     setError("");
     const payload = buildCreateWorkroomPayload({
@@ -408,6 +428,8 @@ export function NewWorkroomModal({
       leadCoworkerId: effectiveLeadId,
       workspaces,
       autoRotateOnIdle,
+      turnStallWarnSec: stallValidation.warnSec,
+      turnStallHardSec: stallValidation.hardSec,
     });
     const res = await dispatchSignedCoworkerAction<CreateWorkroomResponse>({
       client,
@@ -766,6 +788,45 @@ export function NewWorkroomModal({
                 ))}
               </div>
             )}
+          </section>
+
+          {/* Silent Stall Warning & Hard Reset Limit */}
+          <section className="rounded-xl border border-line bg-canvas p-3 space-y-2">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <label className="space-y-1">
+                <span className="text-[11px] font-medium text-fg-secondary">
+                  {t("workroom.settings.fieldStallWarnMin")}
+                </span>
+                <input
+                  type="number"
+                  min={0}
+                  max={59}
+                  step={1}
+                  data-testid="new-workroom-stall-warn-min"
+                  value={stallWarnMin}
+                  onChange={(e) => setStallWarnMin(e.target.value)}
+                  className="w-full rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg focus:outline-none focus:border-line-strong"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-[11px] font-medium text-fg-secondary">
+                  {t("workroom.settings.fieldStallHardMin")}
+                </span>
+                <input
+                  type="number"
+                  min={1}
+                  max={60}
+                  step={1}
+                  data-testid="new-workroom-stall-hard-min"
+                  value={stallHardMin}
+                  onChange={(e) => setStallHardMin(e.target.value)}
+                  className="w-full rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg focus:outline-none focus:border-line-strong"
+                />
+              </label>
+            </div>
+            <p className="text-[11px] text-fg-muted leading-snug">
+              {t("workroom.settings.stallHint")}
+            </p>
           </section>
 
           {/* Optional Auto-Rotate on Idle */}

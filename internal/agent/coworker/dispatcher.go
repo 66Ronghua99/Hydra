@@ -36,7 +36,7 @@ type RuntimeBridge interface {
 }
 
 const (
-	defaultTurnStallTimeout   = 10 * time.Minute
+	defaultTurnStallTimeout   = time.Duration(DefaultTurnStallHardSec) * time.Second
 	defaultAbortSettleTimeout = 2 * time.Second
 )
 
@@ -55,9 +55,11 @@ type ManagerConfig struct {
 	MachineID             string
 	GlobalDir             string
 	SockPath              string
-	HydraBin              string
-	TurnStallTimeout       time.Duration
-	TurnStallPollInterval  time.Duration
+	HydraBin                string
+	DefaultTurnStallHardSec int
+	TurnStallTimeout        time.Duration
+	TurnStallWarnTimeout    time.Duration
+	TurnStallPollInterval   time.Duration
 	AbortSettleTimeout     time.Duration
 	WrapupTimeout           time.Duration
 	AutoRotateIdleDelay     time.Duration
@@ -149,9 +151,11 @@ type Manager struct {
 	globalDir             string
 	sockPath              string
 	hydraBin              string
-	internalRoots         []string
-	turnStallTimeout       time.Duration
-	turnStallPollInterval  time.Duration
+	internalRoots           []string
+	defaultTurnStallHardSec int
+	turnStallTimeout        time.Duration
+	turnStallWarnTimeout    time.Duration
+	turnStallPollInterval   time.Duration
 	abortSettleTimeout     time.Duration
 	wrapupTimeout          time.Duration
 	autoRotateIdleDelay    time.Duration
@@ -208,10 +212,29 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	if sockPath == "" {
 		sockPath = filepath.Join(globalDir, "coworker.sock")
 	}
+	defaultHardSec := cfg.DefaultTurnStallHardSec
+	if defaultHardSec <= 0 {
+		if cfg.TurnStallTimeout >= time.Minute {
+			secs := int(cfg.TurnStallTimeout / time.Second)
+			if secs > MaxTurnStallHardSec {
+				secs = MaxTurnStallHardSec
+			}
+			defaultHardSec = secs
+		} else {
+			defaultHardSec = DefaultTurnStallHardSec
+		}
+	}
+	if defaultHardSec < MinTurnStallHardSec {
+		defaultHardSec = MinTurnStallHardSec
+	} else if defaultHardSec > MaxTurnStallHardSec {
+		defaultHardSec = MaxTurnStallHardSec
+	}
+
 	stallTimeout := cfg.TurnStallTimeout
 	if stallTimeout <= 0 {
-		stallTimeout = defaultTurnStallTimeout
+		stallTimeout = time.Duration(defaultHardSec) * time.Second
 	}
+	stallWarnTimeout := cfg.TurnStallWarnTimeout
 	stallPoll := cfg.TurnStallPollInterval
 	if stallPoll <= 0 {
 		stallPoll = stallTimeout / 4
@@ -230,13 +253,15 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	readOnly := cfg.Guard != nil && cfg.Guard.Mode() == config.ModeReadOnly
 	cleanGlobal := filepath.Clean(globalDir)
 	mgr := &Manager{
-		machineID:             strings.TrimSpace(cfg.MachineID),
-		globalDir:             cleanGlobal,
-		sockPath:              filepath.Clean(sockPath),
-		hydraBin:              resolveHydraBinary(cfg.HydraBin),
-		internalRoots:         computeInternalRoots(cleanGlobal),
-		turnStallTimeout:       stallTimeout,
-		turnStallPollInterval:  stallPoll,
+		machineID:               strings.TrimSpace(cfg.MachineID),
+		globalDir:               cleanGlobal,
+		sockPath:                filepath.Clean(sockPath),
+		hydraBin:                resolveHydraBinary(cfg.HydraBin),
+		internalRoots:           computeInternalRoots(cleanGlobal),
+		defaultTurnStallHardSec: defaultHardSec,
+		turnStallTimeout:        stallTimeout,
+		turnStallWarnTimeout:    stallWarnTimeout,
+		turnStallPollInterval:   stallPoll,
 		abortSettleTimeout:     abortSettle,
 		wrapupTimeout:          cfg.WrapupTimeout,
 		autoRotateIdleDelay:    cfg.AutoRotateIdleDelay,
@@ -376,7 +401,7 @@ func (m *Manager) Start(ctx context.Context) error {
 					st.inFlight = true
 					st.turnDispatched = true
 					st.turnGen++
-					st.turnStartedAt = time.Now()
+					st.turnStartedAt = m.nowTime()
 					rehydratedGen = st.turnGen
 				}
 				startTurnSeq := st.turnFinishedSeq
@@ -1107,7 +1132,7 @@ func (m *Manager) scheduleDeliveryWithOptions(roomID, coworkerID string, coworke
 	st.inFlight = true
 	st.turnDispatched = false
 	st.turnGen++
-	st.turnStartedAt = time.Now()
+	st.turnStartedAt = m.nowTime()
 	st.sentInCurrentTurn = 0
 	st.explicitIdle = false
 	st.nudgeAttempted = false

@@ -179,6 +179,8 @@ export interface WorkroomSummary {
   workspaces: WorkroomWorkspaceMount[];
   max_autonomous_turns: number;
   soft_escalate_turns: number;
+  turn_stall_warn_sec?: number;
+  turn_stall_hard_sec?: number;
   autonomous_turns_since_owner: number;
   needs_owner_attention: boolean;
   auto_rotate_on_idle?: boolean;
@@ -394,6 +396,8 @@ export interface CreateWorkroomRequest {
   members: WorkroomMemberSpec[];
   max_autonomous_turns?: number;
   soft_escalate_turns?: number;
+  turn_stall_warn_sec?: number;
+  turn_stall_hard_sec?: number;
   auto_rotate_on_idle?: boolean;
 }
 
@@ -410,6 +414,8 @@ export interface UpdateWorkroomRequest {
   workspaces?: WorkroomWorkspaceMount[];
   max_autonomous_turns?: number;
   soft_escalate_turns?: number;
+  turn_stall_warn_sec?: number;
+  turn_stall_hard_sec?: number;
   auto_rotate_on_idle?: boolean;
 }
 

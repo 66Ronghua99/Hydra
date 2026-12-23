@@ -58,6 +58,11 @@ const (
 
 	DefaultMaxAutonomousTurns = 40
 	DefaultSoftEscalateTurns  = 10
+	DefaultTurnStallWarnSec   = 600  // 10 minutes
+	DefaultTurnStallHardSec   = 3600 // 60 minutes
+	MinTurnStallWarnSec       = 60   // 1 minute (0 disables soft warning)
+	MinTurnStallHardSec       = 60   // 1 minute
+	MaxTurnStallHardSec       = 3600 // 60 minutes hard cap
 	DefaultMessagePageLimit   = 50
 	MaxMessagePageLimit       = 200
 	MaxSoulPreviewRunes       = 240
@@ -100,6 +105,44 @@ func ValidateRoomID(id string) error {
 		return fmt.Errorf("%w: invalid room id %q", ErrInvalidInput, id)
 	}
 	return nil
+}
+
+// ValidateTurnStallConfig enforces strict bounds for a workroom's silent stall
+// soft-warning and hard-timeout configuration:
+//   - hardSec must be in [60, 3600] (1 to 60 minutes)
+//   - warnSec must be 0 (disabled) or in [60, hardSec-1]
+func ValidateTurnStallConfig(warnSec, hardSec int) error {
+	if hardSec < MinTurnStallHardSec || hardSec > MaxTurnStallHardSec {
+		return fmt.Errorf("%w: turn_stall_hard_sec must be between %d and %d seconds (got %d)", ErrInvalidInput, MinTurnStallHardSec, MaxTurnStallHardSec, hardSec)
+	}
+	if warnSec != 0 && (warnSec < MinTurnStallWarnSec || warnSec >= hardSec) {
+		return fmt.Errorf("%w: turn_stall_warn_sec must be 0 or between %d and %d seconds (got %d)", ErrInvalidInput, MinTurnStallWarnSec, hardSec-1, warnSec)
+	}
+	return nil
+}
+
+// ResolveTurnStallConfig resolves optional warn/hard pointers with defaults and
+// validates the resulting pair via ValidateTurnStallConfig.
+func ResolveTurnStallConfig(warnPtr, hardPtr *int, defaultHardSec int) (int, int, error) {
+	if defaultHardSec < MinTurnStallHardSec || defaultHardSec > MaxTurnStallHardSec {
+		defaultHardSec = DefaultTurnStallHardSec
+	}
+	hardSec := defaultHardSec
+	if hardPtr != nil {
+		hardSec = *hardPtr
+	}
+	var warnSec int
+	if warnPtr != nil {
+		warnSec = *warnPtr
+	} else if DefaultTurnStallWarnSec < hardSec {
+		warnSec = DefaultTurnStallWarnSec
+	} else {
+		warnSec = 0
+	}
+	if err := ValidateTurnStallConfig(warnSec, hardSec); err != nil {
+		return 0, 0, err
+	}
+	return warnSec, hardSec, nil
 }
 
 // NormalizeCLIPermission validates and normalizes a CLI permission mode.

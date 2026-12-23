@@ -13,7 +13,6 @@ import (
 	"strings"
 	"sync"
 	"syscall"
-	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/accounts"
 	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
@@ -472,18 +471,13 @@ func runServe(args []string) {
 	defer cwStore.Close()
 	cwRoster := coworker.NewRoster(*dir, cwStore, g.FSPolicy())
 	cwSockPath := filepath.Join(*dir, "coworker.sock")
-	var cwStallTimeout time.Duration
-	if raw := strings.TrimSpace(os.Getenv("HYDRA_COWORKER_TURN_STALL_TIMEOUT_SEC")); raw != "" {
-		if secs, parseErr := strconv.Atoi(raw); parseErr == nil && secs > 0 {
-			cwStallTimeout = time.Duration(secs) * time.Second
-		}
-	}
+	cwDefaultHardSec := parseCoworkerTurnStallHardSecEnv(os.Getenv("HYDRA_COWORKER_TURN_STALL_TIMEOUT_SEC"))
 	cwMgr, err := coworker.NewManager(coworker.ManagerConfig{
-		MachineID:        cfg.MachineID,
-		GlobalDir:        *dir,
-		SockPath:         cwSockPath,
-		TurnStallTimeout: cwStallTimeout,
-		Store:            cwStore,
+		MachineID:               cfg.MachineID,
+		GlobalDir:               *dir,
+		SockPath:                cwSockPath,
+		DefaultTurnStallHardSec: cwDefaultHardSec,
+		Store:                   cwStore,
 		Roster:           cwRoster,
 		Runtime:          rtMgr,
 		Files:            fileSvc,
@@ -619,4 +613,28 @@ func getenvFallback(primary, legacy string) string {
 		return v
 	}
 	return strings.TrimSpace(os.Getenv(legacy))
+}
+
+// parseCoworkerTurnStallHardSecEnv parses HYDRA_COWORKER_TURN_STALL_TIMEOUT_SEC
+// strictly in integer seconds and clamps to [60, 3600] BEFORE any time.Duration
+// multiplication so huge integers can never overflow int64 nanoseconds.
+func parseCoworkerTurnStallHardSecEnv(raw string) int {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return coworker.DefaultTurnStallHardSec
+	}
+	secs, err := strconv.Atoi(trimmed)
+	if err != nil || secs <= 0 {
+		log.Printf("WARNING: ignoring invalid HYDRA_COWORKER_TURN_STALL_TIMEOUT_SEC=%q; using default %ds", trimmed, coworker.DefaultTurnStallHardSec)
+		return coworker.DefaultTurnStallHardSec
+	}
+	if secs < coworker.MinTurnStallHardSec {
+		log.Printf("WARNING: HYDRA_COWORKER_TURN_STALL_TIMEOUT_SEC=%d is below minimum %ds; clamping to %ds", secs, coworker.MinTurnStallHardSec, coworker.MinTurnStallHardSec)
+		return coworker.MinTurnStallHardSec
+	}
+	if secs > coworker.MaxTurnStallHardSec {
+		log.Printf("WARNING: HYDRA_COWORKER_TURN_STALL_TIMEOUT_SEC=%d exceeds maximum %ds; capping at %ds", secs, coworker.MaxTurnStallHardSec, coworker.MaxTurnStallHardSec)
+		return coworker.MaxTurnStallHardSec
+	}
+	return secs
 }

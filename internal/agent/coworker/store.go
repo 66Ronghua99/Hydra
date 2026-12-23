@@ -36,6 +36,8 @@ type CreateWorkroomInput struct {
 	Members            []protocol.WorkroomMember
 	MaxAutonomousTurns int
 	SoftEscalateTurns  int
+	TurnStallWarnSec   *int
+	TurnStallHardSec   *int
 	AutoRotateOnIdle   bool
 }
 
@@ -49,6 +51,8 @@ type WorkroomPatch struct {
 	Workspaces                *[]protocol.WorkroomWorkspaceMount
 	MaxAutonomousTurns        *int
 	SoftEscalateTurns         *int
+	TurnStallWarnSec          *int
+	TurnStallHardSec          *int
 	AutonomousTurnsSinceOwner *int
 	NeedsOwnerAttention       *bool
 	AutoRotateOnIdle          *bool
@@ -198,6 +202,8 @@ CREATE TABLE IF NOT EXISTS workrooms (
 	workspaces_json TEXT NOT NULL DEFAULT '[]',
 	max_autonomous_turns INTEGER NOT NULL DEFAULT 40,
 	soft_escalate_turns INTEGER NOT NULL DEFAULT 10,
+	turn_stall_warn_sec INTEGER NOT NULL DEFAULT 600,
+	turn_stall_hard_sec INTEGER NOT NULL DEFAULT 3600,
 	autonomous_turns_since_owner INTEGER NOT NULL DEFAULT 0,
 	soft_escalated_at_turn INTEGER NOT NULL DEFAULT 0,
 	watchdog_nudged INTEGER NOT NULL DEFAULT 0,
@@ -343,6 +349,12 @@ CREATE INDEX IF NOT EXISTS idx_coworker_memory_revisions_target
 		return err
 	}
 	if err := s.ensureColumnExists("workrooms", "feed_epoch_count", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := s.ensureColumnExists("workrooms", "turn_stall_warn_sec", "INTEGER NOT NULL DEFAULT 600"); err != nil {
+		return err
+	}
+	if err := s.ensureColumnExists("workrooms", "turn_stall_hard_sec", "INTEGER NOT NULL DEFAULT 3600"); err != nil {
 		return err
 	}
 	addedMsgCount, err := s.ensureColumnExistsReport("workrooms", "message_count", "INTEGER NOT NULL DEFAULT 0")

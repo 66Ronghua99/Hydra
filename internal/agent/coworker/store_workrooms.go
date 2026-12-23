@@ -49,6 +49,10 @@ func (s *Store) CreateWorkroom(in CreateWorkroomInput) (protocol.WorkroomSummary
 	if softTurns > maxTurns {
 		softTurns = maxTurns
 	}
+	stallWarnSec, stallHardSec, err := ResolveTurnStallConfig(in.TurnStallWarnSec, in.TurnStallHardSec, DefaultTurnStallHardSec)
+	if err != nil {
+		return protocol.WorkroomSummary{}, err
+	}
 
 	leadID := strings.TrimSpace(in.LeadCoworkerID)
 	if leadID != "" {
@@ -85,12 +89,13 @@ func (s *Store) CreateWorkroom(in CreateWorkroomInput) (protocol.WorkroomSummary
 		`INSERT INTO workrooms (
 			id, title, goal, status, pause_reason, lead_coworker_id,
 			workspaces_json, max_autonomous_turns, soft_escalate_turns,
+			turn_stall_warn_sec, turn_stall_hard_sec,
 			autonomous_turns_since_owner, needs_owner_attention, auto_rotate_on_idle,
 			completion_summary, room_token, created_at, updated_at, archived_at
-		) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, 0, 0, ?, '', ?, ?, ?, 0)`,
+		) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, 0, 0, ?, '', ?, ?, ?, 0)`,
 		roomID, title, strings.TrimSpace(in.Goal), WorkroomStatusActive,
 		leadID, string(wsJSON),
-		maxTurns, softTurns, autoRotateVal, roomToken, now, now,
+		maxTurns, softTurns, stallWarnSec, stallHardSec, autoRotateVal, roomToken, now, now,
 	)
 	if err != nil {
 		if isUniqueConstraintError(err) {
@@ -119,6 +124,7 @@ func (s *Store) GetWorkroom(roomID string) (protocol.WorkroomSummary, error) {
 	row := s.db.QueryRow(
 		`SELECT id, title, goal, status, pause_reason, lead_coworker_id,
 		        workspaces_json, max_autonomous_turns, soft_escalate_turns,
+		        turn_stall_warn_sec, turn_stall_hard_sec,
 		        autonomous_turns_since_owner, needs_owner_attention, auto_rotate_on_idle,
 		        completion_summary, feed_epoch_msg_id, feed_epoch_count,
 		        message_count, earlier_message_count, last_msg_id,
@@ -138,6 +144,25 @@ func (s *Store) GetWorkroom(roomID string) (protocol.WorkroomSummary, error) {
 		return protocol.WorkroomSummary{}, err
 	}
 	return rooms[0], nil
+}
+
+// GetWorkroomStallConfig performs a lightweight single-row read of a workroom's
+// silent soft-warning and hard-timeout thresholds without hydrating members or sessions.
+func (s *Store) GetWorkroomStallConfig(roomID string) (warnSec, hardSec int, err error) {
+	if err := ValidateRoomID(roomID); err != nil {
+		return 0, 0, err
+	}
+	err = s.db.QueryRow(
+		`SELECT turn_stall_warn_sec, turn_stall_hard_sec FROM workrooms WHERE id = ?`,
+		roomID,
+	).Scan(&warnSec, &hardSec)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, 0, fmt.Errorf("%w: workroom %q", ErrNotFound, roomID)
+	}
+	if err != nil {
+		return 0, 0, fmt.Errorf("get workroom stall config: %w", err)
+	}
+	return warnSec, hardSec, nil
 }
 
 // GetWorkroomToken returns the local UDS authentication token for roomID.
@@ -195,6 +220,7 @@ func (s *Store) ListWorkrooms(statusFilter string, includeArchived bool) ([]prot
 
 	query := `SELECT id, title, goal, status, pause_reason, lead_coworker_id,
 		        workspaces_json, max_autonomous_turns, soft_escalate_turns,
+		        turn_stall_warn_sec, turn_stall_hard_sec,
 		        autonomous_turns_since_owner, needs_owner_attention, auto_rotate_on_idle,
 		        completion_summary, feed_epoch_msg_id, feed_epoch_count,
 		        message_count, earlier_message_count, last_msg_id,
@@ -343,7 +369,65 @@ func (s *Store) UpdateWorkroom(roomID string, patch WorkroomPatch) (protocol.Wor
 		args = append(args, *patch.ArchivedAt)
 	}
 
-	if len(setClauses) == 0 {
+	updatingStall := patch.TurnStallWarnSec != nil || patch.TurnStallHardSec != nil
+	if len(setClauses) == 0 && !updatingStall {
+		return s.GetWorkroom(roomID)
+	}
+
+	if updatingStall {
+		tx, err := s.db.Begin()
+		if err != nil {
+			return protocol.WorkroomSummary{}, err
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		var curWarn, curHard int
+		err = tx.QueryRow(
+			`SELECT turn_stall_warn_sec, turn_stall_hard_sec FROM workrooms WHERE id = ?`,
+			roomID,
+		).Scan(&curWarn, &curHard)
+		if errors.Is(err, sql.ErrNoRows) {
+			return protocol.WorkroomSummary{}, fmt.Errorf("%w: workroom %q", ErrNotFound, roomID)
+		}
+		if err != nil {
+			return protocol.WorkroomSummary{}, fmt.Errorf("read current stall config: %w", err)
+		}
+		effWarn := curWarn
+		effHard := curHard
+		if patch.TurnStallWarnSec != nil {
+			effWarn = *patch.TurnStallWarnSec
+		}
+		if patch.TurnStallHardSec != nil {
+			effHard = *patch.TurnStallHardSec
+		}
+		if err := ValidateTurnStallConfig(effWarn, effHard); err != nil {
+			return protocol.WorkroomSummary{}, err
+		}
+		if patch.TurnStallWarnSec != nil {
+			setClauses = append(setClauses, "turn_stall_warn_sec = ?")
+			args = append(args, effWarn)
+		}
+		if patch.TurnStallHardSec != nil {
+			setClauses = append(setClauses, "turn_stall_hard_sec = ?")
+			args = append(args, effHard)
+		}
+		setClauses = append(setClauses, "updated_at = ?")
+		args = append(args, time.Now().Unix(), roomID)
+
+		res, err := tx.Exec(
+			`UPDATE workrooms SET `+strings.Join(setClauses, ", ")+` WHERE id = ?`,
+			args...,
+		)
+		if err != nil {
+			return protocol.WorkroomSummary{}, fmt.Errorf("update workroom: %w", err)
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			return protocol.WorkroomSummary{}, fmt.Errorf("%w: workroom %q", ErrNotFound, roomID)
+		}
+		if err := tx.Commit(); err != nil {
+			return protocol.WorkroomSummary{}, fmt.Errorf("commit update workroom: %w", err)
+		}
 		return s.GetWorkroom(roomID)
 	}
 
@@ -877,6 +961,7 @@ func scanWorkroomSummaryWithMeta(sc rowScanner) (protocol.WorkroomSummary, int64
 	if err := sc.Scan(
 		&w.ID, &w.Title, &w.Goal, &w.Status, &w.PauseReason, &w.LeadCoworkerID,
 		&wsJSON, &w.MaxAutonomousTurns, &w.SoftEscalateTurns,
+		&w.TurnStallWarnSec, &w.TurnStallHardSec,
 		&w.AutonomousTurnsSinceOwner, &needsOwner, &autoRotate,
 		&w.CompletionSummary, &w.FeedEpochMsgID, &w.FeedEpochCount,
 		&w.MessageCount, &w.EarlierMessageCount, &lastMsgID,
