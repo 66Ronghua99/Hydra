@@ -79,6 +79,53 @@ export function defaultFleetSelection(resp: SystemUpdatesResponse | null | undef
   return { selectHub, selectedMachineIds };
 }
 
+function isFreshTargetStillEligible(
+  prevNode: UpdateNodeStatus | undefined,
+  freshNode: UpdateNodeStatus | undefined
+): boolean {
+  if (!freshNode || !freshNode.online || !isNodeSelectable(freshNode)) {
+    return false;
+  }
+  if (prevNode?.update_available && !freshNode.update_available) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Re-validates the user's currently selected update targets against a freshly
+ * fetched channel response without ever expanding the user's original selection.
+ */
+export function pruneFleetSelectionForFreshUpdates(
+  prevSelection: FleetSelection,
+  prevData: SystemUpdatesResponse | null | undefined,
+  freshData: SystemUpdatesResponse | null | undefined
+): FleetSelection {
+  if (!freshData || !freshData.available || !freshData.manifest) {
+    return { selectHub: false, selectedMachineIds: [] };
+  }
+  const selectHub =
+    prevSelection.selectHub && isFreshTargetStillEligible(prevData?.hub, freshData.hub);
+  const prevMachinesById = new Map<string, UpdateNodeStatus>();
+  for (const m of prevData?.machines ?? []) {
+    if (m.machine_id) prevMachinesById.set(m.machine_id, m);
+  }
+  const freshMachinesById = new Map<string, UpdateNodeStatus>();
+  for (const m of freshData.machines ?? []) {
+    if (m.machine_id) freshMachinesById.set(m.machine_id, m);
+  }
+  const seen = new Set<string>();
+  const selectedMachineIds: string[] = [];
+  for (const id of prevSelection.selectedMachineIds) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    if (isFreshTargetStillEligible(prevMachinesById.get(id), freshMachinesById.get(id))) {
+      selectedMachineIds.push(id);
+    }
+  }
+  return { selectHub, selectedMachineIds };
+}
+
 export function groupReleaseCommits(commits: ReleaseCommit[] | undefined): GroupedCommits {
   const grouped: GroupedCommits = { feat: [], fix: [], other: [] };
   if (!commits || commits.length === 0) return grouped;
