@@ -1528,7 +1528,7 @@ func (m *Manager) retireIdleProcsWithChangedBinary(ctx context.Context, client *
 		}
 		policy := m.policyFor(p.AgentType)
 		resolvedBin, err := broker.ResolveBinaryInEnv(p.AgentType, policy.BinaryPath, curEnv)
-		if err != nil || !filepath.IsAbs(resolvedBin) || filepath.Clean(resolvedBin) == filepath.Clean(p.Binary) {
+		if err != nil || !filepath.IsAbs(resolvedBin) || canonicalExecPath(resolvedBin) == canonicalExecPath(p.Binary) {
 			kept = append(kept, p)
 			continue
 		}
@@ -1543,6 +1543,14 @@ func (m *Manager) retireIdleProcsWithChangedBinary(ctx context.Context, client *
 		log.Printf("runtime: retired idle zero-session %s proc %s after binary change (%q -> %q)", p.AgentType, p.ProcID, p.Binary, resolvedBin)
 	}
 	return kept
+}
+
+func canonicalExecPath(p string) string {
+	clean := filepath.Clean(p)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != "" {
+		return filepath.Clean(resolved)
+	}
+	return clean
 }
 
 // ReplayBuffered replays buffered stdout frames, pending server requests, and tombstones

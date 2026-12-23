@@ -49,6 +49,7 @@ type Server struct {
 	procs             map[string]*managedProc
 	tombstones        []ExitedTombstone
 	spawnEnvOverrides []string
+	spawnEnvSynced    bool
 	zeroProcsSince    time.Time
 	disconnectedAt    time.Time
 	stopped           bool
@@ -742,9 +743,9 @@ func (s *Server) handleConn(raw net.Conn) {
 		return
 	}
 
+	shouldSyncSpawnEnv := hasCapabilityToken(hello.Capabilities, CapabilitySyncSpawnEnv) || len(hello.SpawnEnv) > 0
 	var validatedSpawnEnv []string
-	hasSpawnEnv := len(hello.SpawnEnv) > 0
-	if hasSpawnEnv {
+	if shouldSyncSpawnEnv && len(hello.SpawnEnv) > 0 {
 		validatedSpawnEnv, err = validateSyncableSpawnEnv(hello.SpawnEnv)
 		if err != nil {
 			_ = sc.writeResp(firstMsg.ReqID, nil, fmt.Errorf("invalid hello spawn_env: %w", err))
@@ -765,7 +766,7 @@ func (s *Server) handleConn(raw net.Conn) {
 	s.activeConn = sc
 	s.connGen++
 	s.disconnectedAt = time.Time{}
-	if hasSpawnEnv {
+	if shouldSyncSpawnEnv {
 		s.applySpawnEnvLocked(validatedSpawnEnv)
 	}
 	tombstones = s.tombstones
@@ -1034,16 +1035,22 @@ func (s *Server) applySpawnEnvLocked(validated []string) {
 		}
 	}
 	s.spawnEnvOverrides = next
+	s.spawnEnvSynced = true
 }
 
 func (s *Server) effectiveBaseEnv() []string {
 	s.mu.Lock()
+	synced := s.spawnEnvSynced
 	overrides := append([]string(nil), s.spawnEnvOverrides...)
 	s.mu.Unlock()
-	if len(overrides) == 0 {
-		return os.Environ()
+	base := os.Environ()
+	if synced {
+		base = stripSyncableProxyEnv(base)
 	}
-	return mergeEnv(os.Environ(), overrides)
+	if len(overrides) == 0 {
+		return base
+	}
+	return mergeEnv(base, overrides)
 }
 
 func (s *Server) handleEnsureProc(req EnsureProcRequest) (*ProcSnapshot, error) {

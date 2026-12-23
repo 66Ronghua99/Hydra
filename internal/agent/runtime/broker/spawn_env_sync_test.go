@@ -28,7 +28,7 @@ func writeFakeExecutableScript(t *testing.T, dir, name, versionTag, modelID stri
 while IFS= read -r line; do
   case "$line" in
     *'"method":"initialize"'*)
-      printf '{"jsonrpc":"2.0","id":1,"result":{"version":"%s","pid":%%d,"path":"%%s","http_proxy":"%%s","bin":"%s"}}\n' "$$" "$PATH" "$HTTP_PROXY"
+      printf '{"jsonrpc":"2.0","id":1,"result":{"version":"%s","pid":%%d,"path":"%%s","http_proxy":"%%s","https_proxy":"%%s","bin":"%s"}}\n' "$$" "$PATH" "$HTTP_PROXY" "$HTTPS_PROXY"
       ;;
     *'"method":"model/list"'*)
       printf '{"jsonrpc":"2.0","id":2,"result":{"data":[{"id":"%s","model":"%s","displayName":"%s","isDefault":true}]}}\n'
@@ -645,5 +645,147 @@ func TestLegacyBrokerWithoutSyncSpawnEnvCapabilityCompat(t *testing.T) {
 	err = client.UpdateSpawnEnv(context.Background(), []string{"PATH=/new/bin"})
 	if !errors.Is(err, ErrUnsupportedCapability) {
 		t.Fatalf("UpdateSpawnEnv on legacy broker = %v, want ErrUnsupportedCapability", err)
+	}
+}
+
+func TestBrokerDynamicSpawnEnvClearsStartupProxyAndPreservesPath(t *testing.T) {
+	root := makeShortTempDir(t)
+	cfgDir := filepath.Join(root, "cfg")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatalf("mkdir cfg: %v", err)
+	}
+	dirNew := filepath.Join(root, "bin-new")
+	newCodex := writeFakeExecutableScript(t, dirNew, "codex", "codex-v2", "gpt-5.4-new")
+
+	cfg := &config.Config{
+		EnabledCLIs: []string{"codex"},
+		CLIPolicies: map[string]config.CLIPolicy{"codex": {}},
+	}
+	if err := config.Save(filepath.Join(cfgDir, "config.yaml"), cfg); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+
+	// Preset broker startup os.Environ() with residual proxy vars (as if broker
+	// was launched by an older agent-server that had proxies configured).
+	const startupHTTPSProxy = "http://127.0.0.1:19999"
+	const startupHTTPProxy = "http://127.0.0.1:18888"
+	t.Setenv("HTTPS_PROXY", startupHTTPSProxy)
+	t.Setenv("HTTP_PROXY", startupHTTPProxy)
+
+	sysPath := "/usr/bin:/bin"
+	if cur := os.Getenv("PATH"); cur != "" {
+		sysPath = cur
+	}
+	wantPath := dirNew + string(os.PathListSeparator) + sysPath
+
+	_, sockPath, _, stopSrv := startTestServer(t, Options{ConfigDir: cfgDir})
+	defer func() { _ = stopSrv() }()
+
+	queryChildEnv := func(c *Client, outCh <-chan []byte) (pathVal, httpProxy, httpsProxy, binVal string) {
+		t.Helper()
+		snap, err := c.EnsureProc(context.Background(), EnsureProcRequest{AgentType: "codex"})
+		if err != nil {
+			t.Fatalf("EnsureProc codex: %v", err)
+		}
+		if err := c.SendStdin(snap.ProcID, []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`)); err != nil {
+			t.Fatalf("SendStdin initialize: %v", err)
+		}
+		select {
+		case line := <-outCh:
+			var env struct {
+				Result struct {
+					Path       string `json:"path"`
+					HTTPProxy  string `json:"http_proxy"`
+					HTTPSProxy string `json:"https_proxy"`
+					Bin        string `json:"bin"`
+				} `json:"result"`
+			}
+			if err := json.Unmarshal(line, &env); err != nil {
+				t.Fatalf("unmarshal initialize %q: %v", string(line), err)
+			}
+			return env.Result.Path, env.Result.HTTPProxy, env.Result.HTTPSProxy, env.Result.Bin
+		case <-time.After(10 * time.Second):
+			t.Fatalf("timed out waiting for codex initialize")
+			return "", "", "", ""
+		}
+	}
+
+	// (a) Modern controller connects with only PATH (all proxies cleared) ->
+	// startup HTTPS_PROXY / HTTP_PROXY in broker's os.Environ() must be stripped,
+	// while PATH is updated to wantPath and broker's own os.Getenv remains untouched.
+	out1 := make(chan []byte, 8)
+	c1, _, err := Dial(context.Background(), sockPath, ClientHandlers{
+		SpawnEnv: []string{"PATH=" + wantPath},
+		OnStdout: func(_ string, _ uint64, line []byte, _ bool) {
+			out1 <- append([]byte(nil), line...)
+		},
+	})
+	if err != nil {
+		t.Fatalf("Dial c1: %v", err)
+	}
+	gotPath, gotHTTP, gotHTTPS, gotBin := queryChildEnv(c1, out1)
+	if gotBin != newCodex || gotPath != wantPath {
+		t.Fatalf("case (a): bin=%q path=%q, want bin=%q path=%q", gotBin, gotPath, newCodex, wantPath)
+	}
+	if gotHTTPS != "" || gotHTTP != "" {
+		t.Fatalf("case (a): expected startup proxies cleared in child env, got HTTP_PROXY=%q HTTPS_PROXY=%q", gotHTTP, gotHTTPS)
+	}
+	if os.Getenv("HTTPS_PROXY") != startupHTTPSProxy || os.Getenv("HTTP_PROXY") != startupHTTPProxy {
+		t.Fatalf("broker process global proxy env was mutated")
+	}
+	if err := c1.KillProc(context.Background(), "codex:"); err != nil {
+		t.Fatalf("KillProc c1: %v", err)
+	}
+
+	// (b) Sync a proxy, then call UpdateSpawnEnv(ctx, nil) -> synced proxy is
+	// cleared while previously synced valid PATH is preserved.
+	if err := c1.UpdateSpawnEnv(context.Background(), []string{
+		"PATH=" + wantPath,
+		"HTTPS_PROXY=http://127.0.0.1:17777",
+	}); err != nil {
+		t.Fatalf("UpdateSpawnEnv set proxy: %v", err)
+	}
+	if err := c1.UpdateSpawnEnv(context.Background(), nil); err != nil {
+		t.Fatalf("UpdateSpawnEnv(nil): %v", err)
+	}
+	gotPath, gotHTTP, gotHTTPS, gotBin = queryChildEnv(c1, out1)
+	if gotBin != newCodex || gotPath != wantPath {
+		t.Fatalf("case (b): bin=%q path=%q, want bin=%q path=%q", gotBin, gotPath, newCodex, wantPath)
+	}
+	if gotHTTPS != "" || gotHTTP != "" {
+		t.Fatalf("case (b): expected UpdateSpawnEnv(nil) to clear proxies, got HTTP_PROXY=%q HTTPS_PROXY=%q", gotHTTP, gotHTTPS)
+	}
+	if err := c1.KillProc(context.Background(), "codex:"); err != nil {
+		t.Fatalf("KillProc c1 (b): %v", err)
+	}
+
+	// (c) Set proxy again, then reconnect modern controller with empty hello.SpawnEnv ([]string{}) ->
+	// clears previously synced proxies while preserving valid PATH.
+	if err := c1.UpdateSpawnEnv(context.Background(), []string{
+		"PATH=" + wantPath,
+		"HTTPS_PROXY=http://127.0.0.1:16666",
+	}); err != nil {
+		t.Fatalf("UpdateSpawnEnv set proxy before c2: %v", err)
+	}
+	_ = c1.Close()
+
+	out2 := make(chan []byte, 8)
+	c2, _, err := Dial(context.Background(), sockPath, ClientHandlers{
+		SpawnEnv: []string{},
+		OnStdout: func(_ string, _ uint64, line []byte, _ bool) {
+			out2 <- append([]byte(nil), line...)
+		},
+	})
+	if err != nil {
+		t.Fatalf("Dial c2 empty SpawnEnv: %v", err)
+	}
+	defer func() { _ = c2.Close() }()
+
+	gotPath, gotHTTP, gotHTTPS, gotBin = queryChildEnv(c2, out2)
+	if gotBin != newCodex || gotPath != wantPath {
+		t.Fatalf("case (c): bin=%q path=%q, want bin=%q path=%q", gotBin, gotPath, newCodex, wantPath)
+	}
+	if gotHTTPS != "" || gotHTTP != "" {
+		t.Fatalf("case (c): expected empty hello.SpawnEnv to clear synced & startup proxies, got HTTP_PROXY=%q HTTPS_PROXY=%q", gotHTTP, gotHTTPS)
 	}
 }

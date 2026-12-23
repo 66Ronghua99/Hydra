@@ -133,6 +133,25 @@ func validateSyncableSpawnEnv(entries []string) ([]string, error) {
 	return out, nil
 }
 
+// stripSyncableProxyEnv returns a copy of entries with all allowlisted proxy
+// variables removed while strictly preserving PATH and all non-proxy variables.
+func stripSyncableProxyEnv(entries []string) []string {
+	out := make([]string, 0, len(entries))
+	for _, kv := range entries {
+		idx := strings.IndexByte(kv, '=')
+		if idx > 0 {
+			key := kv[:idx]
+			if key != "PATH" {
+				if _, ok := syncableSpawnEnvKeys[key]; ok {
+					continue
+				}
+			}
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
 type resolvedSpawnSpec struct {
 	ProcID       string
 	AgentType    string
