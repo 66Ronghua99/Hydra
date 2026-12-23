@@ -338,6 +338,26 @@ func (m *Manager) refreshSingleMember(
 	member protocol.WorkroomMember,
 	mode, note, handoffSummary string,
 ) (string, protocol.WorkroomMember, error) {
+	status, updated, startWrapup, err := m.prepareRefreshSingleMember(ctx, room, member, mode, note, handoffSummary)
+	if err != nil {
+		return "", updated, err
+	}
+	if startWrapup != nil {
+		startWrapup()
+	}
+	return status, updated, nil
+}
+
+// prepareRefreshSingleMember updates in-memory and DB refresh state for a single member
+// and returns an optional startWrapup closure that launches the async Phase 1 wrap-up turn.
+// Separating preparation from launch allows RefreshWorkroomAll to snapshot and broadcast
+// workroom.updated before any wrap-up goroutine can finish and emit workroom.member_status(idle).
+func (m *Manager) prepareRefreshSingleMember(
+	ctx context.Context,
+	room protocol.WorkroomSummary,
+	member protocol.WorkroomMember,
+	mode, note, handoffSummary string,
+) (string, protocol.WorkroomMember, func(), error) {
 	note = strings.TrimSpace(note)
 	handoffSummary = strings.TrimSpace(handoffSummary)
 	mk := memberKey{roomID: room.ID, coworkerID: member.CoworkerID}
@@ -351,7 +371,7 @@ func (m *Manager) refreshSingleMember(
 			st.pendingRefreshNote = ""
 		}
 		m.mu.Unlock()
-		return RefreshStatusSkipped, member, nil
+		return RefreshStatusSkipped, member, nil, nil
 	}
 
 	if mode == RefreshModeForce {
@@ -363,7 +383,7 @@ func (m *Manager) refreshSingleMember(
 			summary = "Owner forced context reset."
 		}
 		updated := m.forceResetMember(ctx, room.ID, member, summary)
-		return RefreshStatusReset, updated, nil
+		return RefreshStatusReset, updated, nil, nil
 	}
 
 	// Graceful mode on an error member degrades immediately to a clean reset so we
@@ -377,7 +397,7 @@ func (m *Manager) refreshSingleMember(
 			summary = "Context reset from error state."
 		}
 		updated := m.forceResetMember(ctx, room.ID, member, summary)
-		return RefreshStatusReset, updated, nil
+		return RefreshStatusReset, updated, nil, nil
 	}
 
 	// Graceful mode on an active/idle member with a live session.
@@ -386,20 +406,20 @@ func (m *Manager) refreshSingleMember(
 	m.stopAutoRotateTimerLocked(st)
 	if st.refreshPhase == refreshPhaseWrappingUp {
 		m.mu.Unlock()
-		return RefreshStatusWrappingUp, member, nil
+		return RefreshStatusWrappingUp, member, nil, nil
 	}
 	if st.refreshPhase == refreshPhaseQueuedForWrapup {
 		if note != "" {
 			st.pendingRefreshNote = note
 		}
 		m.mu.Unlock()
-		return RefreshStatusQueued, member, nil
+		return RefreshStatusQueued, member, nil, nil
 	}
 	if st.inFlight || member.Status == MemberStatusRunning || member.Status == MemberStatusWaitingInput {
 		st.refreshPhase = refreshPhaseQueuedForWrapup
 		st.pendingRefreshNote = note
 		m.mu.Unlock()
-		return RefreshStatusQueued, member, nil
+		return RefreshStatusQueued, member, nil, nil
 	}
 
 	// Member is idle with an existing session: atomically claim Phase 1 wrap-up turn.
@@ -428,13 +448,17 @@ func (m *Manager) refreshSingleMember(
 		m.emitMemberStatus(room.ID, updated)
 	}
 
-	m.wg.Add(1)
-	go func() {
-		defer m.wg.Done()
-		m.runGracefulWrapupTurn(room.ID, member.CoworkerID, wrapGen, note)
-	}()
+	roomID := room.ID
+	coworkerID := member.CoworkerID
+	startWrapup := func() {
+		m.wg.Add(1)
+		go func() {
+			defer m.wg.Done()
+			m.runGracefulWrapupTurn(roomID, coworkerID, wrapGen, note)
+		}()
+	}
 
-	return RefreshStatusWrappingUp, member, nil
+	return RefreshStatusWrappingUp, member, startWrapup, nil
 }
 
 func (m *Manager) forceResetMember(ctx context.Context, roomID string, member protocol.WorkroomMember, summary string) protocol.WorkroomMember {

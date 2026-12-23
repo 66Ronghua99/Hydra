@@ -1111,10 +1111,17 @@ func (m *Manager) RefreshWorkroomAll(ctx context.Context, req protocol.RefreshWo
 		Mode:             mode,
 		EpochMarkerMsgID: epochMarkerID,
 	}
+	var startWrapups []func()
 	for _, member := range room.Members {
-		status, _, rerr := m.refreshSingleMember(ctx, room, member, mode, trimmedNote, "")
+		status, _, startWrapup, rerr := m.prepareRefreshSingleMember(ctx, room, member, mode, trimmedNote, "")
 		if rerr != nil {
+			for _, fn := range startWrapups {
+				fn()
+			}
 			return nil, rerr
+		}
+		if startWrapup != nil {
+			startWrapups = append(startWrapups, startWrapup)
 		}
 		switch status {
 		case RefreshStatusWrappingUp:
@@ -1129,10 +1136,16 @@ func (m *Manager) RefreshWorkroomAll(ctx context.Context, req protocol.RefreshWo
 	}
 	latest, err := m.store.GetWorkroom(room.ID)
 	if err != nil {
+		for _, fn := range startWrapups {
+			fn()
+		}
 		return nil, err
 	}
 	resp.Workroom = latest
 	m.emitWorkroomUpdated(latest)
+	for _, fn := range startWrapups {
+		fn()
+	}
 	return resp, nil
 }
 
