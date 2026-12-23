@@ -409,6 +409,9 @@ export const ZH_CN_SETTINGS = {
   "updates.errCheckRelease": "检查正式版更新失败",
   "updates.errCheckDev": "检查开发版更新失败",
   "updates.errStartFleet": "启动集群更新失败",
+  "updates.errDevManifestUnavailable": "最新开发版构建清单暂不可用，请刷新后重试。",
+  "updates.errDevNoEligibleTargets":
+    "刷新最新开发版清单后，所选节点已无可更新目标（可能已是最新或已离线）。",
   "updates.headerSummary": "Hub {{version}}{{channel}} · {{online}}/{{total}} 台主机在线",
   "updates.refreshReleaseTitle": "刷新正式版更新",
   "updates.currentHub": "当前 Hub：",

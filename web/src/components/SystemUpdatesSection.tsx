@@ -20,6 +20,7 @@ import {
   isNodeSelectable,
   isRolloutInProgress,
   mergeRolloutSnapshot,
+  pruneFleetSelectionForFreshUpdates,
   reconcileRolloutMachines,
   shortCommit,
   type FleetSelection,
@@ -117,7 +118,15 @@ export function SystemUpdatesSection({
   const rolloutRef = useRef<FleetUpdateSnapshot | null>(rollout);
   rolloutRef.current = rollout;
   const submittingRef = useRef(false);
+  const unmountedRef = useRef(false);
   const onHubReconnectedRef = useRef<() => void>(() => {});
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+    };
+  }, []);
 
   const reconcileRollout = useCallback(
     (rolloutId: string, transform: (prev: FleetUpdateSnapshot) => FleetUpdateSnapshot) => {
@@ -310,28 +319,92 @@ export function SystemUpdatesSection({
       return;
     }
 
+    const targetChannel = activeTab;
+    const prevData = activeData;
+    const prevSelection = selection;
+    const prevContinueOnAgentError = continueOnAgentError;
+
     submittingRef.current = true;
     setSubmitting(true);
     setSubmitErr("");
     resetReconnect();
     try {
+      let targetData = prevData;
+      let targetSelectHub = prevSelection.selectHub;
+      let targetSelectedMachineIds = prevSelection.selectedMachineIds;
+
+      if (targetChannel === "dev") {
+        // `dev-latest` is a rolling mutable channel; always fetch the latest
+        // manifest right before Ed25519 signing so agents never verify against
+        // a superseded SHA-256 digest.
+        const seq = ++reqSeqRef.current.dev;
+        const fresh = await client.getSystemUpdates("dev", true);
+        if (unmountedRef.current) return;
+        const isLatestReq = seq === reqSeqRef.current.dev;
+        if (isLatestReq) {
+          setChannels((prev) => ({
+            ...prev,
+            dev: { data: fresh, loading: false, error: "" },
+          }));
+        }
+        if (fresh.active_rollout) {
+          applyRolloutSnapshot(fresh.active_rollout, "poll");
+        }
+        if (!fresh.available || !fresh.manifest) {
+          if (isLatestReq) {
+            setSelectionByTab((prev) => ({
+              ...prev,
+              dev: { selectHub: false, selectedMachineIds: [] },
+            }));
+          }
+          setSubmitErr(t("updates.errDevManifestUnavailable"));
+          return;
+        }
+
+        const freshSelection = pruneFleetSelectionForFreshUpdates(prevSelection, prevData, fresh);
+        if (isLatestReq) {
+          setSelectionByTab((prev) => ({
+            ...prev,
+            dev: freshSelection,
+          }));
+        }
+        if (!freshSelection.selectHub && freshSelection.selectedMachineIds.length === 0) {
+          setSubmitErr(t("updates.errDevNoEligibleTargets"));
+          return;
+        }
+        if (!vault.isUnlocked()) {
+          onRequestUnlock();
+          return;
+        }
+
+        targetData = fresh;
+        targetSelectHub = freshSelection.selectHub;
+        targetSelectedMachineIds = freshSelection.selectedMachineIds;
+      }
+
       const req = await buildSignedFleetUpdateRequest({
         vault,
-        channel: activeTab,
-        manifest: activeData.manifest,
-        hub: activeData.hub,
-        machines: activeData.machines,
-        selectHub: selection.selectHub,
-        selectedMachineIds: selection.selectedMachineIds,
-        continueOnAgentError,
+        channel: targetChannel,
+        manifest: targetData.manifest!,
+        hub: targetData.hub,
+        machines: targetData.machines,
+        selectHub: targetSelectHub,
+        selectedMachineIds: targetSelectedMachineIds,
+        continueOnAgentError: prevContinueOnAgentError,
       });
+      if (unmountedRef.current) return;
       const snap = await client.startFleetUpdate(req);
+      if (unmountedRef.current) return;
       applyRolloutSnapshot(snap, "start");
     } catch (e) {
-      setSubmitErr(e instanceof Error ? e.message : t("updates.errStartFleet"));
+      if (!unmountedRef.current) {
+        setSubmitErr(e instanceof Error ? e.message : t("updates.errStartFleet"));
+      }
     } finally {
       submittingRef.current = false;
-      setSubmitting(false);
+      if (!unmountedRef.current) {
+        setSubmitting(false);
+      }
     }
   };
 

@@ -430,6 +430,10 @@ export const EN_SETTINGS = {
   "updates.errCheckRelease": "Failed to check release updates",
   "updates.errCheckDev": "Failed to check dev updates",
   "updates.errStartFleet": "Failed to start fleet update",
+  "updates.errDevManifestUnavailable":
+    "Latest dev build manifest is currently unavailable. Please refresh and try again.",
+  "updates.errDevNoEligibleTargets":
+    "No selected targets remain eligible for the latest dev build (nodes may already be up to date or offline).",
   "updates.headerSummary": "Hub {{version}}{{channel}} · {{online}}/{{total}} machines online",
   "updates.refreshReleaseTitle": "Refresh Release updates",
   "updates.currentHub": "Current Hub:",
