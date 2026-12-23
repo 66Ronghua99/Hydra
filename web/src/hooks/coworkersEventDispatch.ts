@@ -1,0 +1,136 @@
+import {
+  EventCoworkerDraftJobUpdated,
+  EventCoworkerRosterUpdated,
+  EventWorkroomMemberStatus,
+  EventWorkroomMessage,
+  EventWorkroomUpdated,
+  type CoworkerDraftJob,
+  type CoworkerDraftJobEvent,
+  type CoworkerRosterUpdatedEvent,
+  type CoworkerSummary,
+  type WireFrame,
+  type WorkroomMemberStatusEvent,
+  type WorkroomMessage,
+  type WorkroomMessageEvent,
+  type WorkroomSummary,
+  type WorkroomUpdatedEvent,
+} from "@hydra/protocol";
+import {
+  appendUniqueWorkroomMessage,
+  applyMemberStatusToWorkroom,
+  applyWorkroomMessageToList,
+  markRoomMessageSeen,
+  mergeWorkroomInList,
+  mergeWorkroomSummary,
+} from "../components/coworkers/coworkersState.js";
+import { runtimeMemoryCache } from "../cache/memoryCache.js";
+import { upsertDraftJobInList } from "./coworkersDataHelpers.js";
+
+export interface CoworkersEventHandlers {
+  getSelectedWorkroomId: () => string | null;
+  seenMessageIdsByRoom: Map<string, Set<number>>;
+  markWorkroomsInitialized: (machineId: string) => void;
+  setCoworkers: (coworkers: CoworkerSummary[]) => void;
+  setDraftJobs?: (updater: (prev: CoworkerDraftJob[]) => CoworkerDraftJob[]) => void;
+  onDraftJobCompleted?: (coworker: CoworkerSummary) => void;
+  setWorkrooms: (updater: (prev: WorkroomSummary[]) => WorkroomSummary[]) => void;
+  setSelectedWorkroomDetail: (
+    updater:
+      | WorkroomSummary
+      | null
+      | ((prev: WorkroomSummary | null) => WorkroomSummary | null)
+  ) => void;
+  setMessages: (updater: (prev: WorkroomMessage[]) => WorkroomMessage[]) => void;
+  onWorkroomEpochAdvanced?: (
+    roomId: string,
+    nextEpochMsgId: number,
+    nextEpochCount?: number
+  ) => void;
+}
+
+export function dispatchCoworkersEventFrame(
+  frame: WireFrame,
+  activeMachineId: string,
+  handlers: CoworkersEventHandlers
+): boolean {
+  if (frame.type !== "event") return false;
+  const frameMachineId =
+    (frame.payload as { machine_id?: string } | undefined)?.machine_id || frame.machine_id;
+  if (frameMachineId && frameMachineId !== activeMachineId) return false;
+
+  if (frame.action === EventCoworkerRosterUpdated) {
+    const payload = frame.payload as CoworkerRosterUpdatedEvent | undefined;
+    if (payload?.coworkers) {
+      handlers.setCoworkers(payload.coworkers);
+      return true;
+    }
+    return false;
+  }
+
+  if (frame.action === EventCoworkerDraftJobUpdated) {
+    const payload = frame.payload as CoworkerDraftJobEvent | undefined;
+    if (!payload?.job?.job_id) return false;
+    handlers.setDraftJobs?.((prev) =>
+      upsertDraftJobInList(prev, payload.job, Boolean(payload.removed))
+    );
+    if (payload.job.status === "completed" && payload.job.coworker) {
+      handlers.onDraftJobCompleted?.(payload.job.coworker);
+    }
+    return true;
+  }
+
+  if (frame.action === EventWorkroomUpdated) {
+    const payload = frame.payload as WorkroomUpdatedEvent | undefined;
+    if (!payload?.workroom) return false;
+    const updatedRoom = payload.workroom;
+    handlers.markWorkroomsInitialized(activeMachineId);
+    runtimeMemoryCache.applyWorkroomUpdatedEvent(activeMachineId, updatedRoom);
+    handlers.setWorkrooms((prev) => mergeWorkroomInList(prev, updatedRoom));
+    if (handlers.getSelectedWorkroomId() === updatedRoom.id) {
+      handlers.setSelectedWorkroomDetail((prev) =>
+        prev && prev.id === updatedRoom.id ? mergeWorkroomSummary(prev, updatedRoom) : updatedRoom
+      );
+      const nextEpochMsgId = updatedRoom.feed_epoch_msg_id ?? 0;
+      const nextEpochCount = updatedRoom.feed_epoch_count ?? 0;
+      if (nextEpochMsgId > 0 || nextEpochCount > 0) {
+        handlers.onWorkroomEpochAdvanced?.(updatedRoom.id, nextEpochMsgId, nextEpochCount);
+      }
+    }
+    return true;
+  }
+
+  if (frame.action === EventWorkroomMessage) {
+    const payload = frame.payload as WorkroomMessageEvent | undefined;
+    if (!payload?.message || !payload.room_id) return false;
+    const isNewMessage = markRoomMessageSeen(
+      handlers.seenMessageIdsByRoom,
+      payload.room_id,
+      payload.message.id
+    );
+    runtimeMemoryCache.applyWorkroomMessageEvent(
+      activeMachineId,
+      payload.room_id,
+      payload.message
+    );
+    if (handlers.getSelectedWorkroomId() === payload.room_id) {
+      handlers.setMessages((prev) => appendUniqueWorkroomMessage(prev, payload.message));
+    }
+    handlers.setWorkrooms((prev) =>
+      applyWorkroomMessageToList(prev, payload.room_id, payload.message, isNewMessage)
+    );
+    return true;
+  }
+
+  if (frame.action === EventWorkroomMemberStatus) {
+    const payload = frame.payload as WorkroomMemberStatusEvent | undefined;
+    if (!payload?.room_id || !payload.member?.coworker_id) return false;
+    runtimeMemoryCache.applyWorkroomMemberStatusEvent(activeMachineId, payload);
+    handlers.setWorkrooms((prev) => prev.map((r) => applyMemberStatusToWorkroom(r, payload)));
+    handlers.setSelectedWorkroomDetail((prev) =>
+      prev ? applyMemberStatusToWorkroom(prev, payload) : prev
+    );
+    return true;
+  }
+
+  return false;
+}

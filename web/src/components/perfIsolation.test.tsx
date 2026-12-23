@@ -32,7 +32,8 @@ import {
   computeWorkroomUnreadCountsByMember,
 } from "./coworkers/WorkroomRightRail.js";
 import { appendUniqueWorkroomMessage } from "./coworkers/coworkersState.js";
-import { mergeWorkroomMessages, useCoworkersData } from "../hooks/useCoworkersData.js";
+import { mergeWorkroomMessages } from "../hooks/coworkersDataHelpers.js";
+import { useCoworkersData } from "../hooks/useCoworkersData.js";
 import { CoworkersView } from "../views/CoworkersView.js";
 import { SessionChatView } from "../views/SessionChatView.js";
 import { TabVisibilityContext } from "../workbench/tabVisibilityContext.js";

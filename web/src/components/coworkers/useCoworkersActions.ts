@@ -31,7 +31,7 @@ import {
   resolveEffectiveWorkspacePath,
 } from "./coworkersState.js";
 import { dispatchSignedCoworkerAction } from "./coworkerUtils.js";
-import { upsertDraftJobInList } from "../../hooks/useCoworkersData.js";
+import { upsertDraftJobInList } from "../../hooks/coworkersDataHelpers.js";
 import type { TranslateFn } from "../../i18n/index.js";
 
 export interface InlineFileModalState {
