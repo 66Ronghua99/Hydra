@@ -56,6 +56,11 @@ const (
 	// frames that forward raw JSON-RPC stdout lines without nested JSON re-encoding.
 	CapabilityBinaryStdoutFrame = "binary_stdout_frame"
 
+	// CapabilitySyncSpawnEnv advertises that the broker accepts allowlisted spawn
+	// environment updates (PATH and controlled proxy variables) on hello and via
+	// broker.update_spawn_env for future child spawns without restarting live procs.
+	CapabilitySyncSpawnEnv = "sync_spawn_env"
+
 	// DefaultAgyLinuxSSHConnectionEnv forces Linux `agy` processes to select pure
 	// file-based OAuth storage via composite_token_storage rather than failing
 	// against a locked headless gnome-keyring.
@@ -64,7 +69,7 @@ const (
 
 // CurrentCapabilities returns the capability tokens advertised by this broker binary.
 func CurrentCapabilities() []string {
-	return []string{CapabilityAgySSHConnectionEnv, CapabilityBinaryStdoutFrame}
+	return []string{CapabilityAgySSHConnectionEnv, CapabilityBinaryStdoutFrame, CapabilitySyncSpawnEnv}
 }
 
 // DefaultSocketPath returns the canonical Unix domain socket path for the runtime broker.
@@ -292,6 +297,10 @@ type ClientHandlers struct {
 	// ManualAck disables automatic batched acknowledgement in Client.readLoop so the
 	// caller can call Client.RecordAck (or Client.Ack) only after dispatching a frame.
 	ManualAck bool
+	// SpawnEnv optionally overrides the allowlisted spawn environment entries sent
+	// to the broker during Dial() handshake. When nil, Dial() automatically collects
+	// syncable entries (PATH and proxy vars) from os.Environ(). Never sent by QueryStatus.
+	SpawnEnv []string
 	// OnStdout receives a child stdout JSON-RPC line. The line slice is only guaranteed
 	// valid for the duration of the callback; callers retaining it asynchronously must copy it.
 	OnStdout       func(procID string, seq uint64, line []byte, replayed bool)
@@ -302,18 +311,19 @@ type ClientHandlers struct {
 
 // Wire protocol message types.
 const (
-	msgTypeHello          = "hello"
-	msgTypeResp           = "resp"
-	msgTypeProcEnsure     = "proc.ensure"
-	msgTypeProcSetInit    = "proc.set_init_result"
-	msgTypeProcStdin      = "proc.stdin"
-	msgTypeProcReplay     = "proc.replay"
-	msgTypeProcAck        = "proc.ack"
-	msgTypeProcUpsertSess = "proc.upsert_session"
-	msgTypeProcDeleteSess = "proc.delete_session"
-	msgTypeProcKill       = "proc.kill"
-	msgTypeBrokerStatus   = "broker.status"
-	msgTypeBrokerKillAll  = "broker.kill_all"
+	msgTypeHello                = "hello"
+	msgTypeResp                 = "resp"
+	msgTypeProcEnsure           = "proc.ensure"
+	msgTypeProcSetInit          = "proc.set_init_result"
+	msgTypeProcStdin            = "proc.stdin"
+	msgTypeProcReplay           = "proc.replay"
+	msgTypeProcAck              = "proc.ack"
+	msgTypeProcUpsertSess       = "proc.upsert_session"
+	msgTypeProcDeleteSess       = "proc.delete_session"
+	msgTypeProcKill             = "proc.kill"
+	msgTypeBrokerStatus         = "broker.status"
+	msgTypeBrokerKillAll        = "broker.kill_all"
+	msgTypeBrokerUpdateSpawnEnv = "broker.update_spawn_env"
 
 	msgTypeEventStdout     = "proc.stdout"
 	msgTypeEventStderr     = "proc.stderr"
@@ -339,6 +349,11 @@ type helloPayload struct {
 	ClientPID       int      `json:"client_pid"`
 	ReadOnly        bool     `json:"read_only,omitempty"`
 	Capabilities    []string `json:"capabilities,omitempty"`
+	SpawnEnv        []string `json:"spawn_env,omitempty"`
+}
+
+type updateSpawnEnvPayload struct {
+	SpawnEnv []string `json:"spawn_env"`
 }
 
 func hasCapabilityToken(caps []string, want string) bool {

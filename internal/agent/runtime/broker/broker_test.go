@@ -506,7 +506,7 @@ func TestAllowlistValidation(t *testing.T) {
 	fakeBin := writeFakeCLIWrapper(t, root, "fake-cli.sh")
 
 	// Missing config.yaml must fail closed.
-	if _, err := resolveSpawnSpec(cfgDir, geminiDir, EnsureProcRequest{AgentType: "agy"}); err == nil {
+	if _, err := resolveSpawnSpec(cfgDir, geminiDir, nil, EnsureProcRequest{AgentType: "agy"}); err == nil {
 		t.Fatalf("expected missing config.yaml to fail closed")
 	}
 
@@ -517,7 +517,7 @@ func TestAllowlistValidation(t *testing.T) {
 	})
 
 	// Valid agy default.
-	spec, err := resolveSpawnSpec(cfgDir, geminiDir, EnsureProcRequest{
+	spec, err := resolveSpawnSpec(cfgDir, geminiDir, nil, EnsureProcRequest{
 		AgentType:    "agy",
 		EnvOverrides: []string{"HYDRA_SOCK=/tmp/hydra-run.sock", "ACTRL_SOCK=/tmp/run.sock", "HTTP_PROXY=http://127.0.0.1:8080", "no_proxy=localhost"},
 	})
@@ -529,7 +529,7 @@ func TestAllowlistValidation(t *testing.T) {
 	}
 
 	// Valid codex default.
-	codexSpec, err := resolveSpawnSpec(cfgDir, geminiDir, EnsureProcRequest{AgentType: "codex"})
+	codexSpec, err := resolveSpawnSpec(cfgDir, geminiDir, nil, EnsureProcRequest{AgentType: "codex"})
 	if err != nil {
 		t.Fatalf("valid codex failed: %v", err)
 	}
@@ -538,7 +538,7 @@ func TestAllowlistValidation(t *testing.T) {
 	}
 
 	// Valid agy isolated app_data_dir inside geminiDir.
-	isoSpec, err := resolveSpawnSpec(cfgDir, geminiDir, EnsureProcRequest{
+	isoSpec, err := resolveSpawnSpec(cfgDir, geminiDir, nil, EnsureProcRequest{
 		AgentType:  "agy",
 		AppDataDir: orcaDir,
 	})
@@ -574,7 +574,7 @@ func TestAllowlistValidation(t *testing.T) {
 	}
 	for _, tc := range badCases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got, err := resolveSpawnSpec(cfgDir, geminiDir, tc.req); err == nil {
+			if got, err := resolveSpawnSpec(cfgDir, geminiDir, nil, tc.req); err == nil {
 				t.Fatalf("case %s unexpectedly succeeded: %+v", tc.name, got)
 			}
 		})

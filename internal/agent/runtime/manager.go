@@ -1109,6 +1109,8 @@ func (m *Manager) attachExistingHuman(ctx context.Context) error {
 	m.brokerAttachingClient = client
 	m.brokerMu.Unlock()
 
+	attachProcs := m.retireIdleProcsWithChangedBinary(ctx, client, welcome)
+
 	m.mu.Lock()
 	drivers := make(map[string]Driver, len(m.drivers))
 	for name, d := range m.drivers {
@@ -1137,7 +1139,7 @@ func (m *Manager) attachExistingHuman(ctx context.Context) error {
 		if !ok {
 			continue
 		}
-		reattached := bad.AttachFromBroker(client, welcome.Procs, welcome.ExitedTombstones)
+		reattached := bad.AttachFromBroker(client, attachProcs, welcome.ExitedTombstones)
 		policy := m.policyFor(agentType)
 		for _, rs := range reattached {
 			sid := strings.TrimSpace(rs.SessionID)
@@ -1251,7 +1253,7 @@ func (m *Manager) attachExistingHuman(ctx context.Context) error {
 		_ = client.Close()
 		return fmt.Errorf("runtime broker disconnected during attach")
 	}
-	for _, p := range welcome.Procs {
+	for _, p := range attachProcs {
 		if m.brokerConns[p.ProcID] != nil {
 			m.brokerHoldingProcs[p.ProcID] = struct{}{}
 		}
@@ -1345,6 +1347,8 @@ func (m *Manager) attachExistingBot(ctx context.Context) error {
 	m.botBroker.attachingClient = client
 	m.brokerMu.Unlock()
 
+	attachProcs := m.retireIdleProcsWithChangedBinary(ctx, client, welcome)
+
 	m.mu.Lock()
 	drivers := make(map[string]Driver, len(m.drivers))
 	for name, d := range m.drivers {
@@ -1373,7 +1377,7 @@ func (m *Manager) attachExistingBot(ctx context.Context) error {
 		if !ok {
 			continue
 		}
-		reattached := bba.AttachFromBotBroker(client, welcome.Procs, welcome.ExitedTombstones)
+		reattached := bba.AttachFromBotBroker(client, attachProcs, welcome.ExitedTombstones)
 		policy := m.policyFor(agentType)
 		for _, rs := range reattached {
 			sid := strings.TrimSpace(rs.SessionID)
@@ -1487,7 +1491,7 @@ func (m *Manager) attachExistingBot(ctx context.Context) error {
 		_ = client.Close()
 		return fmt.Errorf("bot runtime broker disconnected during attach")
 	}
-	for _, p := range welcome.Procs {
+	for _, p := range attachProcs {
 		if m.botBroker.conns[p.ProcID] != nil {
 			m.botBroker.holdingProcs[p.ProcID] = struct{}{}
 		}
@@ -1501,6 +1505,44 @@ func (m *Manager) attachExistingBot(ctx context.Context) error {
 	m.botBroker.client = client
 	m.brokerMu.Unlock()
 	return nil
+}
+
+// retireIdleProcsWithChangedBinary retires any completely idle, zero-session
+// broker process whose running executable differs from the binary currently
+// resolved under the restarted agent-server's PATH/config, while leaving every
+// process that holds live sessions (and every process whose binary matches)
+// completely untouched.
+func (m *Manager) retireIdleProcsWithChangedBinary(ctx context.Context, client *broker.Client, welcome *broker.WelcomePayload) []broker.ProcSnapshot {
+	if welcome == nil || len(welcome.Procs) == 0 {
+		return nil
+	}
+	if client == nil || !welcome.HasCapability(broker.CapabilitySyncSpawnEnv) {
+		return welcome.Procs
+	}
+	curEnv := os.Environ()
+	kept := make([]broker.ProcSnapshot, 0, len(welcome.Procs))
+	for _, p := range welcome.Procs {
+		if len(p.Sessions) > 0 || !filepath.IsAbs(p.Binary) {
+			kept = append(kept, p)
+			continue
+		}
+		policy := m.policyFor(p.AgentType)
+		resolvedBin, err := broker.ResolveBinaryInEnv(p.AgentType, policy.BinaryPath, curEnv)
+		if err != nil || !filepath.IsAbs(resolvedBin) || filepath.Clean(resolvedBin) == filepath.Clean(p.Binary) {
+			kept = append(kept, p)
+			continue
+		}
+		killCtx, cancel := context.WithTimeout(ctx, staleBrokerKillTimeout)
+		killErr := client.KillProc(killCtx, p.ProcID)
+		cancel()
+		if killErr != nil {
+			log.Printf("runtime: failed to retire idle %s proc %s (old=%q new=%q): %v", p.AgentType, p.ProcID, p.Binary, resolvedBin, killErr)
+			kept = append(kept, p)
+			continue
+		}
+		log.Printf("runtime: retired idle zero-session %s proc %s after binary change (%q -> %q)", p.AgentType, p.ProcID, p.Binary, resolvedBin)
+	}
+	return kept
 }
 
 // ReplayBuffered replays buffered stdout frames, pending server requests, and tombstones

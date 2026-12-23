@@ -59,6 +59,10 @@ type Client struct {
 	disconnectOnce sync.Once
 }
 
+// ErrUnsupportedCapability indicates the connected broker does not advertise a
+// required protocol capability (for example, an older broker binary still alive).
+var ErrUnsupportedCapability = errors.New("broker does not support capability")
+
 // IsUnavailableErr reports whether err indicates that no runtime broker is currently listening.
 func IsUnavailableErr(err error) bool {
 	if err == nil {
@@ -149,10 +153,17 @@ func Dial(ctx context.Context, sockPath string, handlers ClientHandlers) (*Clien
 		_ = conn.SetDeadline(time.Now().Add(helloReadTimeout))
 	}
 
+	spawnEnv := handlers.SpawnEnv
+	if spawnEnv == nil {
+		spawnEnv = collectSyncableSpawnEnv(os.Environ())
+	} else {
+		spawnEnv = append([]string(nil), spawnEnv...)
+	}
 	helloRaw, err := json.Marshal(helloPayload{
 		ProtocolVersion: ProtocolVersion,
 		ClientPID:       os.Getpid(),
 		Capabilities:    CurrentCapabilities(),
+		SpawnEnv:        spawnEnv,
 	})
 	if err != nil {
 		_ = conn.Close()
@@ -586,6 +597,21 @@ func (c *Client) Status(ctx context.Context) (*BrokerStatus, error) {
 		return nil, err
 	}
 	return &status, nil
+}
+
+// UpdateSpawnEnv pushes updated allowlisted spawn environment variables (PATH
+// and controlled proxy variables) to a running broker for future child spawns
+// without disturbing any live managed processes.
+func (c *Client) UpdateSpawnEnv(ctx context.Context, env []string) error {
+	if c == nil {
+		return fmt.Errorf("broker client is nil")
+	}
+	if !c.HasCapability(CapabilitySyncSpawnEnv) {
+		return fmt.Errorf("%w: %s", ErrUnsupportedCapability, CapabilitySyncSpawnEnv)
+	}
+	return c.call(ctx, msgTypeBrokerUpdateSpawnEnv, updateSpawnEnvPayload{
+		SpawnEnv: append([]string(nil), env...),
+	}, nil)
 }
 
 // KillAll terminates all managed CLI process groups and optionally stops the broker itself.

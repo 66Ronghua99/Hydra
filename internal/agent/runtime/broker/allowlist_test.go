@@ -29,7 +29,7 @@ func TestAllowlistEnforcesEnabledCLIsFailClosed(t *testing.T) {
 		cfg.EnabledCLIs = nil
 	})
 	for _, cli := range []string{"agy", "codex", "omp", "kimi-code"} {
-		if _, err := resolveSpawnSpec(cfgDir, geminiDir, EnsureProcRequest{AgentType: cli}); err == nil {
+		if _, err := resolveSpawnSpec(cfgDir, geminiDir, nil, EnsureProcRequest{AgentType: cli}); err == nil {
 			t.Fatalf("expected empty enabled_clis to fail closed for %q", cli)
 		}
 	}
@@ -38,11 +38,11 @@ func TestAllowlistEnforcesEnabledCLIsFailClosed(t *testing.T) {
 	writeTestBrokerConfig(t, cfgDir, fakeBin, func(cfg *config.Config) {
 		cfg.EnabledCLIs = []string{"agy"}
 	})
-	if _, err := resolveSpawnSpec(cfgDir, geminiDir, EnsureProcRequest{AgentType: "agy"}); err != nil {
+	if _, err := resolveSpawnSpec(cfgDir, geminiDir, nil, EnsureProcRequest{AgentType: "agy"}); err != nil {
 		t.Fatalf("expected enabled agy to succeed: %v", err)
 	}
 	for _, cli := range []string{"codex", "omp", "kimi-code"} {
-		if _, err := resolveSpawnSpec(cfgDir, geminiDir, EnsureProcRequest{AgentType: cli}); err == nil {
+		if _, err := resolveSpawnSpec(cfgDir, geminiDir, nil, EnsureProcRequest{AgentType: cli}); err == nil {
 			t.Fatalf("expected disabled CLI %q to be rejected", cli)
 		}
 	}
@@ -199,7 +199,7 @@ func TestAllowlistSSHConnectionOnlyForAgy(t *testing.T) {
 
 	// Valid SSH_CONNECTION is allowed for agy.
 	validEnv := []string{"SSH_CONNECTION=127.0.0.1 1 127.0.0.1 22"}
-	spec, err := resolveSpawnSpec(cfgDir, geminiDir, EnsureProcRequest{
+	spec, err := resolveSpawnSpec(cfgDir, geminiDir, nil, EnsureProcRequest{
 		AgentType:    "agy",
 		EnvOverrides: validEnv,
 	})
@@ -212,7 +212,7 @@ func TestAllowlistSSHConnectionOnlyForAgy(t *testing.T) {
 
 	// SSH_CONNECTION must be rejected for all non-agy agent types.
 	for _, cli := range []string{"codex", "omp", "kimi-code"} {
-		if _, err := resolveSpawnSpec(cfgDir, geminiDir, EnsureProcRequest{
+		if _, err := resolveSpawnSpec(cfgDir, geminiDir, nil, EnsureProcRequest{
 			AgentType:    cli,
 			EnvOverrides: validEnv,
 		}); err == nil {
@@ -229,7 +229,7 @@ func TestAllowlistSSHConnectionOnlyForAgy(t *testing.T) {
 		"SSH_CONNECTION=" + strings.Repeat("a", 129),
 	}
 	for _, bad := range badValues {
-		if _, err := resolveSpawnSpec(cfgDir, geminiDir, EnsureProcRequest{
+		if _, err := resolveSpawnSpec(cfgDir, geminiDir, nil, EnsureProcRequest{
 			AgentType:    "agy",
 			EnvOverrides: []string{bad},
 		}); err == nil {
@@ -239,7 +239,7 @@ func TestAllowlistSSHConnectionOnlyForAgy(t *testing.T) {
 
 	// Exactly 128 bytes without control chars is permitted for agy.
 	maxValid := "SSH_CONNECTION=" + strings.Repeat("a", 128)
-	if _, err := resolveSpawnSpec(cfgDir, geminiDir, EnsureProcRequest{
+	if _, err := resolveSpawnSpec(cfgDir, geminiDir, nil, EnsureProcRequest{
 		AgentType:    "agy",
 		EnvOverrides: []string{maxValid},
 	}); err != nil {

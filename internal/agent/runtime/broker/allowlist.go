@@ -37,6 +37,102 @@ var allowedEnvOverrideKeys = map[string]struct{}{
 	"no_proxy":    {},
 }
 
+const (
+	maxSyncableSpawnEnvEntries    = 32
+	maxSyncableSpawnEnvEntryBytes = 32 * 1024
+)
+
+// syncableSpawnEnvKeys is the single source of truth for environment variables
+// that a controller may dynamically sync into a running runtime-broker for
+// future child process spawns (strictly PATH and controlled proxy variables).
+var syncableSpawnEnvKeys = map[string]struct{}{
+	"PATH":        {},
+	"HTTP_PROXY":  {},
+	"HTTPS_PROXY": {},
+	"ALL_PROXY":   {},
+	"NO_PROXY":    {},
+	"http_proxy":  {},
+	"https_proxy": {},
+	"all_proxy":   {},
+	"no_proxy":    {},
+}
+
+// collectSyncableSpawnEnv extracts allowlisted spawn environment entries from
+// environ on the client side, skipping malformed entries or blank PATH values.
+func collectSyncableSpawnEnv(environ []string) []string {
+	if len(environ) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(syncableSpawnEnvKeys))
+	indexByKey := make(map[string]int, len(syncableSpawnEnvKeys))
+	for _, kv := range environ {
+		if len(kv) > maxSyncableSpawnEnvEntryBytes || strings.ContainsAny(kv, "\x00\r\n") {
+			continue
+		}
+		idx := strings.IndexByte(kv, '=')
+		if idx <= 0 {
+			continue
+		}
+		key := kv[:idx]
+		if _, ok := syncableSpawnEnvKeys[key]; !ok {
+			continue
+		}
+		val := kv[idx+1:]
+		if key == "PATH" && strings.TrimSpace(val) == "" {
+			continue
+		}
+		if pos, exists := indexByKey[key]; exists {
+			out[pos] = kv
+		} else if len(out) < maxSyncableSpawnEnvEntries {
+			indexByKey[key] = len(out)
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
+// validateSyncableSpawnEnv strictly validates broker spawn environment updates
+// fail-closed: unknown keys, control characters, malformed entries, or oversized
+// payloads are rejected. Blank PATH entries are skipped so callers can never
+// clobber a broker's valid PATH with an empty value.
+func validateSyncableSpawnEnv(entries []string) ([]string, error) {
+	if len(entries) > maxSyncableSpawnEnvEntries {
+		return nil, fmt.Errorf("too many spawn_env entries (%d > max %d)", len(entries), maxSyncableSpawnEnvEntries)
+	}
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(entries))
+	indexByKey := make(map[string]int, len(entries))
+	for _, kv := range entries {
+		if len(kv) > maxSyncableSpawnEnvEntryBytes {
+			return nil, fmt.Errorf("spawn_env entry exceeds maximum length (%d bytes)", maxSyncableSpawnEnvEntryBytes)
+		}
+		if strings.ContainsAny(kv, "\x00\r\n") {
+			return nil, fmt.Errorf("spawn_env entry contains invalid control characters")
+		}
+		idx := strings.IndexByte(kv, '=')
+		if idx <= 0 {
+			return nil, fmt.Errorf("invalid spawn_env format %q: expected KEY=VALUE", kv)
+		}
+		key := kv[:idx]
+		if _, ok := syncableSpawnEnvKeys[key]; !ok {
+			return nil, fmt.Errorf("disallowed spawn_env key %q", key)
+		}
+		val := kv[idx+1:]
+		if key == "PATH" && strings.TrimSpace(val) == "" {
+			continue
+		}
+		if pos, exists := indexByKey[key]; exists {
+			out[pos] = kv
+		} else {
+			indexByKey[key] = len(out)
+			out = append(out, kv)
+		}
+	}
+	return out, nil
+}
+
 type resolvedSpawnSpec struct {
 	ProcID       string
 	AgentType    string
@@ -47,9 +143,10 @@ type resolvedSpawnSpec struct {
 }
 
 // resolveSpawnSpec loads <configDir>/config.yaml and strictly validates the requested
-// CLI agent type, binary path, broker-constructed arguments, isolated app-data-dir,
-// and environment overrides.
-func resolveSpawnSpec(configDir, geminiDir string, req EnsureProcRequest) (resolvedSpawnSpec, error) {
+// CLI agent type, binary path (resolved against baseEnv PATH without mutating global
+// process state), broker-constructed arguments, isolated app-data-dir, and environment
+// overrides.
+func resolveSpawnSpec(configDir, geminiDir string, baseEnv []string, req EnsureProcRequest) (resolvedSpawnSpec, error) {
 	agentType := strings.TrimSpace(req.AgentType)
 	spec, ok := allowedAgentSpecs[agentType]
 	if !ok {
@@ -74,11 +171,15 @@ func resolveSpawnSpec(configDir, geminiDir string, req EnsureProcRequest) (resol
 		return resolvedSpawnSpec{}, fmt.Errorf("native runtime is disabled for %q in config.yaml", agentType)
 	}
 
+	if baseEnv == nil {
+		baseEnv = os.Environ()
+	}
 	binary := strings.TrimSpace(policy.BinaryPath)
 	if binary == "" {
 		binary = spec.defaultBinary
 	}
-	if err := validateBinary(binary); err != nil {
+	resolvedBinary, err := lookPathInEnv(binary, envValue(baseEnv, "PATH"))
+	if err != nil {
 		return resolvedSpawnSpec{}, fmt.Errorf("invalid binary for %q: %w", agentType, err)
 	}
 
@@ -101,10 +202,27 @@ func resolveSpawnSpec(configDir, geminiDir string, req EnsureProcRequest) (resol
 		ProcID:       canonicalID,
 		AgentType:    agentType,
 		AppDataDir:   cleanAppDataDir,
-		Binary:       binary,
+		Binary:       resolvedBinary,
 		Args:         args,
 		EnvOverrides: envOverrides,
 	}, nil
+}
+
+// ResolveBinaryInEnv resolves the executable path for agentType using an optional
+// configured binary path and the PATH entry from baseEnv without mutating os.Environ.
+func ResolveBinaryInEnv(agentType, configuredBinary string, baseEnv []string) (string, error) {
+	spec, ok := allowedAgentSpecs[strings.TrimSpace(agentType)]
+	if !ok {
+		return "", fmt.Errorf("disallowed agent_type %q", agentType)
+	}
+	if baseEnv == nil {
+		baseEnv = os.Environ()
+	}
+	bin := strings.TrimSpace(configuredBinary)
+	if bin == "" {
+		bin = spec.defaultBinary
+	}
+	return lookPathInEnv(bin, envValue(baseEnv, "PATH"))
 }
 
 func isCLIEnabled(enabled []string, agentType string) bool {
@@ -119,24 +237,49 @@ func isCLIEnabled(enabled []string, agentType string) bool {
 	return false
 }
 
-func validateBinary(bin string) error {
-	if bin == "" || strings.ContainsAny(bin, "\x00\r\n") {
-		return fmt.Errorf("binary path must be non-empty and free of control characters")
+// lookPathInEnv resolves bin using pathEnv without calling os.Setenv or exec.LookPath.
+// Empty PATH segments and relative directories are skipped (matching Go 1.19+ exec.ErrDot
+// posture against current-directory hijacking).
+func lookPathInEnv(bin, pathEnv string) (string, error) {
+	if bin == "" || bin == "." || bin == ".." || strings.ContainsAny(bin, "\x00\r\n") {
+		return "", fmt.Errorf("binary path must be non-empty and free of control characters")
 	}
 	if filepath.IsAbs(bin) || strings.ContainsRune(bin, filepath.Separator) {
 		info, err := os.Stat(bin)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if info.IsDir() || info.Mode()&0o111 == 0 {
-			return fmt.Errorf("%q is not an executable file", bin)
+			return "", fmt.Errorf("%q is not an executable file", bin)
 		}
-		return nil
+		return bin, nil
 	}
-	if _, err := exec.LookPath(bin); err != nil {
-		return err
+	for _, dir := range filepath.SplitList(pathEnv) {
+		if dir == "" || !filepath.IsAbs(dir) {
+			continue
+		}
+		candidate := filepath.Join(dir, bin)
+		info, err := os.Stat(candidate)
+		if err != nil {
+			continue
+		}
+		if info.IsDir() || info.Mode()&0o111 == 0 {
+			continue
+		}
+		return candidate, nil
 	}
-	return nil
+	return "", fmt.Errorf("%q not found in PATH: %w", bin, exec.ErrNotFound)
+}
+
+func envValue(entries []string, key string) string {
+	prefix := key + "="
+	val := ""
+	for _, kv := range entries {
+		if strings.HasPrefix(kv, prefix) {
+			val = kv[len(prefix):]
+		}
+	}
+	return val
 }
 
 func resolveAndValidateArgs(agentType string, baseArgs []string, rawAppDataDir, geminiDirOverride string) (string, []string, error) {

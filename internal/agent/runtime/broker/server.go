@@ -42,15 +42,16 @@ type Server struct {
 
 	ensureMu sync.Mutex
 
-	mu             sync.Mutex
-	ln             net.Listener
-	activeConn     *serverConn
-	connGen        uint64
-	procs          map[string]*managedProc
-	tombstones     []ExitedTombstone
-	zeroProcsSince time.Time
-	disconnectedAt time.Time
-	stopped        bool
+	mu                sync.Mutex
+	ln                net.Listener
+	activeConn        *serverConn
+	connGen           uint64
+	procs             map[string]*managedProc
+	tombstones        []ExitedTombstone
+	spawnEnvOverrides []string
+	zeroProcsSince    time.Time
+	disconnectedAt    time.Time
+	stopped           bool
 
 	stopCh   chan struct{}
 	stopOnce sync.Once
@@ -717,7 +718,8 @@ func (s *Server) handleConn(raw net.Conn) {
 	sc.useFastStdout = hasCapabilityToken(hello.Capabilities, CapabilityBinaryStdoutFrame)
 
 	// Read-only status probes return a point-in-time BrokerStatus snapshot without
-	// displacing the active controller connection or draining exited tombstones.
+	// displacing the active controller connection, draining exited tombstones, or
+	// mutating spawnEnvOverrides.
 	if hello.ReadOnly {
 		s.mu.Lock()
 		if s.stopped {
@@ -740,6 +742,16 @@ func (s *Server) handleConn(raw net.Conn) {
 		return
 	}
 
+	var validatedSpawnEnv []string
+	hasSpawnEnv := len(hello.SpawnEnv) > 0
+	if hasSpawnEnv {
+		validatedSpawnEnv, err = validateSyncableSpawnEnv(hello.SpawnEnv)
+		if err != nil {
+			_ = sc.writeResp(firstMsg.ReqID, nil, fmt.Errorf("invalid hello spawn_env: %w", err))
+			return
+		}
+	}
+
 	// Atomically promote this connection to the single active controller.
 	var oldConn *serverConn
 	var tombstones []ExitedTombstone
@@ -753,6 +765,9 @@ func (s *Server) handleConn(raw net.Conn) {
 	s.activeConn = sc
 	s.connGen++
 	s.disconnectedAt = time.Time{}
+	if hasSpawnEnv {
+		s.applySpawnEnvLocked(validatedSpawnEnv)
+	}
 	tombstones = s.tombstones
 	s.tombstones = nil
 	ver := version.Current()
@@ -930,6 +945,26 @@ func (s *Server) dispatchMessage(sc *serverConn, msg wireMessage) bool {
 		s.mu.Unlock()
 		return checkResp(sc.writeResp(msg.ReqID, status, nil))
 
+	case msgTypeBrokerUpdateSpawnEnv:
+		var req updateSpawnEnvPayload
+		if len(msg.Payload) > 0 {
+			if err := json.Unmarshal(msg.Payload, &req); err != nil {
+				return checkResp(sc.writeResp(msg.ReqID, nil, fmt.Errorf("decode broker.update_spawn_env: %w", err)))
+			}
+		}
+		validated, err := validateSyncableSpawnEnv(req.SpawnEnv)
+		if err != nil {
+			return checkResp(sc.writeResp(msg.ReqID, nil, fmt.Errorf("invalid spawn_env: %w", err)))
+		}
+		s.mu.Lock()
+		if s.stopped {
+			s.mu.Unlock()
+			return checkResp(sc.writeResp(msg.ReqID, nil, fmt.Errorf("broker shutting down")))
+		}
+		s.applySpawnEnvLocked(validated)
+		s.mu.Unlock()
+		return checkResp(sc.writeResp(msg.ReqID, map[string]bool{"ok": true}, nil))
+
 	case msgTypeBrokerKillAll:
 		var req killAllPayload
 		if len(msg.Payload) > 0 {
@@ -984,11 +1019,39 @@ func (s *Server) snapshotProcsLocked() []ProcSnapshot {
 	return out
 }
 
+func (s *Server) applySpawnEnvLocked(validated []string) {
+	next := make([]string, 0, len(validated)+1)
+	hasPath := false
+	for _, kv := range validated {
+		if strings.HasPrefix(kv, "PATH=") && strings.TrimSpace(kv[len("PATH="):]) != "" {
+			hasPath = true
+		}
+		next = append(next, kv)
+	}
+	if !hasPath {
+		if prevPath := envValue(s.spawnEnvOverrides, "PATH"); strings.TrimSpace(prevPath) != "" {
+			next = append(next, "PATH="+prevPath)
+		}
+	}
+	s.spawnEnvOverrides = next
+}
+
+func (s *Server) effectiveBaseEnv() []string {
+	s.mu.Lock()
+	overrides := append([]string(nil), s.spawnEnvOverrides...)
+	s.mu.Unlock()
+	if len(overrides) == 0 {
+		return os.Environ()
+	}
+	return mergeEnv(os.Environ(), overrides)
+}
+
 func (s *Server) handleEnsureProc(req EnsureProcRequest) (*ProcSnapshot, error) {
 	s.ensureMu.Lock()
 	defer s.ensureMu.Unlock()
 
-	resolved, err := resolveSpawnSpec(s.opts.ConfigDir, s.opts.GeminiDir, req)
+	baseEnv := s.effectiveBaseEnv()
+	resolved, err := resolveSpawnSpec(s.opts.ConfigDir, s.opts.GeminiDir, baseEnv, req)
 	if err != nil {
 		return nil, err
 	}
@@ -999,7 +1062,7 @@ func (s *Server) handleEnsureProc(req EnsureProcRequest) (*ProcSnapshot, error) 
 			"ACTRL_SOCK=" + runSock,
 		})
 	}
-	if defaultEnv := defaultAgentEnvOverrides(resolved.AgentType, os.Environ(), resolved.EnvOverrides); len(defaultEnv) > 0 {
+	if defaultEnv := defaultAgentEnvOverrides(resolved.AgentType, baseEnv, resolved.EnvOverrides); len(defaultEnv) > 0 {
 		resolved.EnvOverrides = mergeEnv(defaultEnv, resolved.EnvOverrides)
 	}
 
@@ -1020,7 +1083,7 @@ func (s *Server) handleEnsureProc(req EnsureProcRequest) (*ProcSnapshot, error) 
 	}
 	s.mu.Unlock()
 
-	proc, err := startManagedProc(resolved)
+	proc, err := startManagedProc(resolved, baseEnv)
 	if err != nil {
 		return nil, err
 	}
@@ -1152,11 +1215,12 @@ type managedProc struct {
 	intentionalKill bool
 }
 
-func startManagedProc(spec resolvedSpawnSpec) (*managedProc, error) {
+func startManagedProc(spec resolvedSpawnSpec, baseEnv []string) (*managedProc, error) {
 	cmd := exec.Command(spec.Binary, spec.Args...)
-	if len(spec.EnvOverrides) > 0 {
-		cmd.Env = mergeEnv(os.Environ(), spec.EnvOverrides)
+	if len(baseEnv) == 0 {
+		baseEnv = os.Environ()
 	}
+	cmd.Env = mergeEnv(baseEnv, spec.EnvOverrides)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 
 	stdin, err := cmd.StdinPipe()
