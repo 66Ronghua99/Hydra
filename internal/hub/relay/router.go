@@ -6,12 +6,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 	"github.com/66Ronghua99/Hydra/internal/crypto"
@@ -30,15 +34,16 @@ const (
 	maxRPCBodyBytes       = 12 << 20
 	maxEnrollBodyBytes    = 8192
 	maxMachineMetaLen     = 128
-	wsHandshakeTimeout    = 10 * time.Second
-	wsPingInterval        = 25 * time.Second
-	wsPingTimeout         = 20 * time.Second
-	agentWriteTimeout         = 20 * time.Second
+	wsHandshakeTimeout        = 20 * time.Second
+	wsPingInterval            = 25 * time.Second
+	wsPingTimeout             = 20 * time.Second
+	wsMaxMissedPings          = 3
+	agentWriteTimeout         = 45 * time.Second
 	rpcTimeout                = 20 * time.Second
 	refreshAccountRPCTimeout  = 65 * time.Second
 	aiDraftCoworkerRPCTimeout = 125 * time.Second
 	selfUpdateRPCTimeout      = 6*time.Minute + 15*time.Second
-	streamSessionTimeout      = 8 * time.Second
+	streamSessionTimeout      = 12 * time.Second
 	notifyTimeout         = 15 * time.Second
 	clientSendBuffer           = 64
 	clientWriteTimeout         = 5 * time.Second
@@ -83,6 +88,28 @@ type machineConn struct {
 	pendingRaw   map[string]chan rawFileReply
 	closed       chan struct{}
 	closeOnce    sync.Once
+
+	lastRecvNano       atomic.Int64
+	disconnectReasonMu sync.Mutex
+	disconnectReason   string
+}
+
+func (mc *machineConn) setDisconnectReason(reason string) {
+	if reason == "" {
+		return
+	}
+	mc.disconnectReasonMu.Lock()
+	if mc.disconnectReason == "" {
+		mc.disconnectReason = reason
+	}
+	mc.disconnectReasonMu.Unlock()
+}
+
+func (mc *machineConn) getDisconnectReason() string {
+	mc.disconnectReasonMu.Lock()
+	reason := mc.disconnectReason
+	mc.disconnectReasonMu.Unlock()
+	return reason
 }
 
 func (mc *machineConn) markClosed() {
@@ -120,7 +147,13 @@ func (mc *machineConn) sendFrame(frame protocol.WireFrame) error {
 	}
 	wctx, cancel := context.WithTimeout(baseCtx, wt)
 	defer cancel()
-	return mc.conn.Write(wctx, websocket.MessageText, b)
+	if err := mc.conn.Write(wctx, websocket.MessageText, b); err != nil {
+		if !mc.isClosed() && (mc.connCtx == nil || mc.connCtx.Err() == nil) {
+			mc.setDisconnectReason("write error: " + sanitizeLogText(err.Error(), 160))
+		}
+		return err
+	}
+	return nil
 }
 
 func (mc *machineConn) callRPC(ctx context.Context, action string, payload json.RawMessage) (protocol.WireFrame, error) {
@@ -220,6 +253,7 @@ type Router struct {
 	// Optional test timing overrides (zero means package defaults).
 	wsPingIntervalOverride    time.Duration
 	wsPingTimeoutOverride     time.Duration
+	wsMaxMissedPingsOverride  int
 	agentWriteTimeoutOverride time.Duration
 }
 
@@ -235,6 +269,13 @@ func (rt *Router) effectiveWSPingTimeout() time.Duration {
 		return rt.wsPingTimeoutOverride
 	}
 	return wsPingTimeout
+}
+
+func (rt *Router) effectiveWSMaxMissedPings() int {
+	if rt.wsMaxMissedPingsOverride > 0 {
+		return rt.wsMaxMissedPingsOverride
+	}
+	return wsMaxMissedPings
 }
 
 func (rt *Router) effectiveAgentWriteTimeout() time.Duration {
@@ -526,6 +567,7 @@ func (rt *Router) handleRevokeMachine(w http.ResponseWriter, r *http.Request) {
 	}
 	rt.mu.Unlock()
 	if prev != nil {
+		prev.setDisconnectReason("revoked")
 		prev.markClosed()
 		go func(c *websocket.Conn) {
 			_ = c.Close(websocket.StatusPolicyViolation, "machine revoked")
@@ -787,6 +829,7 @@ func (rt *Router) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 		rt.mu.Unlock()
 		mc.writeMu.Unlock()
 		if prev != nil {
+			prev.setDisconnectReason("revoked")
 			prev.markClosed()
 			go func(c *websocket.Conn) {
 				_ = c.Close(websocket.StatusPolicyViolation, "machine revoked")
@@ -813,11 +856,13 @@ func (rt *Router) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 	}
 	mc.writeMu.Unlock()
 	if prev != nil {
+		prev.setDisconnectReason("replaced")
 		prev.markClosed()
 		go func(c *websocket.Conn) {
 			_ = c.Close(websocket.StatusNormalClosure, "replaced by new connection")
 		}(prev.conn)
 	}
+	log.Printf("hub relay: agent connected machine_id=%s name=%q", mc.id, sanitizeLogText(mc.name, maxMachineMetaLen))
 	rt.broadcastMachineStatus(rec.ID, true)
 	rt.mu.RLock()
 	onConn := rt.onMachineConnected
@@ -836,9 +881,14 @@ func (rt *Router) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
+	var pingWG sync.WaitGroup
+	pingStop := make(chan struct{})
 	defer func() {
+		close(pingStop)
 		mc.markClosed()
 		connCancel()
+		_ = conn.CloseNow()
+		pingWG.Wait()
 		removed := false
 		rt.mu.Lock()
 		if cur, ok := rt.machines[rec.ID]; ok && cur == mc {
@@ -846,28 +896,79 @@ func (rt *Router) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 			removed = true
 		}
 		rt.mu.Unlock()
+		reason := mc.getDisconnectReason()
+		if reason == "" {
+			reason = "closed"
+		}
+		log.Printf("hub relay: agent disconnected machine_id=%s name=%q reason=%s", mc.id, sanitizeLogText(mc.name, maxMachineMetaLen), reason)
 		if removed {
 			_ = rt.store.TouchMachine(rec.ID, time.Now().Unix())
 			rt.broadcastMachineStatus(rec.ID, false)
 		}
 	}()
 
-	// 2. Heartbeat goroutine (25s ping, 20s timeout)
-	pingStop := make(chan struct{})
-	defer close(pingStop)
+	// 2. Activity-aware multi-miss tolerant heartbeat goroutine
+	pingWG.Add(1)
 	go func() {
-		ticker := time.NewTicker(rt.effectiveWSPingInterval())
+		defer pingWG.Done()
+		interval := rt.effectiveWSPingInterval()
+		timeout := rt.effectiveWSPingTimeout()
+		maxMissed := rt.effectiveWSMaxMissedPings()
+		missedPings := 0
+		var lastSeenRecv int64
+
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ticker.C:
-				pctx, cancel := context.WithTimeout(connCtx, rt.effectiveWSPingTimeout())
+				if mc.isClosed() {
+					return
+				}
+				recvBefore := mc.lastRecvNano.Load()
+				if recvBefore > 0 {
+					if recvBefore > lastSeenRecv {
+						missedPings = 0
+						lastSeenRecv = recvBefore
+					}
+					if time.Since(time.Unix(0, recvBefore)) < interval {
+						missedPings = 0
+						continue
+					}
+				}
+
+				pctx, cancel := context.WithTimeout(connCtx, timeout)
 				err := conn.Ping(pctx)
 				cancel()
-				if err != nil {
+				if err == nil {
+					missedPings = 0
+					lastSeenRecv = mc.lastRecvNano.Load()
+					continue
+				}
+				if mc.isClosed() || connCtx.Err() != nil {
+					return
+				}
+				if isRecoverableAgentPingTimeout(err) {
+					if after := mc.lastRecvNano.Load(); after > recvBefore {
+						missedPings = 0
+						lastSeenRecv = after
+						continue
+					}
+					missedPings++
+					if missedPings < maxMissed {
+						log.Printf("hub relay: agent ping timeout (%d/%d) machine_id=%s name=%q; keeping connection alive",
+							missedPings, maxMissed, mc.id, sanitizeLogText(mc.name, maxMachineMetaLen))
+						continue
+					}
+					mc.setDisconnectReason(fmt.Sprintf("ping timeout after %d missed pings", missedPings))
 					_ = conn.CloseNow()
 					return
 				}
+				mc.setDisconnectReason("ping error: " + sanitizeLogText(err.Error(), 160))
+				_ = conn.CloseNow()
+				return
+			case <-mc.closed:
+				return
 			case <-pingStop:
 				return
 			case <-connCtx.Done():
@@ -880,8 +981,10 @@ func (rt *Router) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 	for {
 		msgType, raw, err := conn.Read(connCtx)
 		if err != nil {
+			mc.setDisconnectReason(formatReadDisconnectReason(err))
 			return
 		}
+		mc.lastRecvNano.Store(time.Now().UnixNano())
 		if msgType == websocket.MessageBinary {
 			hdr, body, decErr := protocol.DecodeRawFileFrame(raw)
 			if decErr != nil {
@@ -1739,4 +1842,70 @@ func truncateString(s string, maxLen int) string {
 		cut = i
 	}
 	return s[:cut]
+}
+
+// isRecoverableAgentPingTimeout reports whether a coder/websocket Ping error
+// timed out without closing the underlying connection (waiting for peer pong or
+// waiting to acquire the write lock while a large frame is flushing).
+func isRecoverableAgentPingTimeout(err error) bool {
+	if !errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "failed to wait for pong") ||
+		strings.Contains(msg, "failed to acquire lock")
+}
+
+func formatReadDisconnectReason(err error) string {
+	if err == nil {
+		return "closed"
+	}
+	if code := websocket.CloseStatus(err); code != -1 {
+		return fmt.Sprintf("peer closed (%s)", code.String())
+	}
+	switch {
+	case errors.Is(err, io.EOF):
+		return "read error: EOF"
+	case errors.Is(err, context.Canceled):
+		return "context canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "read timeout"
+	case errors.Is(err, net.ErrClosed):
+		return "connection closed"
+	default:
+		return "read error: " + sanitizeLogText(err.Error(), 160)
+	}
+}
+
+func sanitizeLogText(raw string, maxBytes int) string {
+	if maxBytes <= 0 || raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	prevSpace := true
+	for _, r := range raw {
+		switch {
+		case r == '\r' || r == '\n' || r == '\t' || r == ' ':
+			if !prevSpace {
+				if b.Len()+1 > maxBytes {
+					return strings.TrimRight(b.String(), " ")
+				}
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+		case r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f):
+			continue
+		default:
+			rLen := utf8.RuneLen(r)
+			if rLen < 0 {
+				continue
+			}
+			if b.Len()+rLen > maxBytes {
+				return strings.TrimRight(b.String(), " ")
+			}
+			b.WriteRune(r)
+			prevSpace = false
+		}
+	}
+	return strings.TrimRight(b.String(), " ")
 }
