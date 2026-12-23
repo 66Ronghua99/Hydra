@@ -45,6 +45,9 @@ import {
   type RoomFeedVirtualizerBridge,
 } from "./useRoomFeedScrollNavigation.js";
 import { RoomFeedBanners, type WorkroomBannerActionKind } from "./RoomFeedBanners.js";
+import { ConfirmActionModal } from "../ConfirmActionModal.js";
+import { buildWorkroomConfirmation } from "./workroomConfirmations.js";
+import { useTabVisibility } from "../../workbench/tabVisibilityContext.js";
 import { RoomFeedMessageCard } from "./RoomFeedMessageCard.js";
 import { RoomFeedComposer } from "./RoomFeedComposer.js";
 import { useTranslation, type TranslateFn } from "../../i18n/index.js";
@@ -638,8 +641,10 @@ function RoomFeedPanelInner({
 }: RoomFeedPanelProps) {
   const { t, locale } = useTranslation();
   const [expandedRefreshes, setExpandedRefreshes] = useState<Record<number, boolean>>({});
+  const isTabVisible = useTabVisibility();
   const [bannerBusy, setBannerBusy] = useState<WorkroomBannerActionKind | null>(null);
   const [bannerError, setBannerError] = useState("");
+  const [confirmArchiveOpen, setConfirmArchiveOpen] = useState(false);
   const [refNotice, setRefNotice] = useState("");
 
   const activeRoomIdRef = useRef<string>(workroom.id);
@@ -693,10 +698,11 @@ function RoomFeedPanelInner({
   useEffect(() => {
     setBannerBusy(null);
     setBannerError("");
+    setConfirmArchiveOpen(false);
     setExpandedRefreshes({});
     setRefNotice("");
     pendingJumpRefIdRef.current = null;
-  }, [workroom.id]);
+  }, [workroom.id, machineId]);
 
   const messagesById = useMemo(() => {
     const map = new Map<number, WorkroomMessage>();
@@ -789,6 +795,12 @@ function RoomFeedPanelInner({
   const showActionBanner = shouldShowWorkroomActionBanner(workroom);
   const isArchived = workroom.status === "archived";
 
+  useEffect(() => {
+    if (!isTabVisible || isArchived || writesDisabled) {
+      setConfirmArchiveOpen(false);
+    }
+  }, [isTabVisible, isArchived, writesDisabled]);
+
   const registerMessageNode = useCallback(
     (msgId: number, node: HTMLElement | null) => {
       if (node) {
@@ -852,10 +864,18 @@ function RoomFeedPanelInner({
 
   const onBannerActionStable = useCallback(
     (kind: WorkroomBannerActionKind) => {
+      if (kind === "archive") {
+        setConfirmArchiveOpen(true);
+        return;
+      }
       void handleBannerAction(kind);
     },
     [handleBannerAction]
   );
+
+  const archiveConfirmSpec = confirmArchiveOpen
+    ? buildWorkroomConfirmation({ kind: "archive", workroomTitle: workroom.title }, t)
+    : null;
 
   return (
     <div className="flex flex-col h-full min-h-0 bg-canvas rounded-2xl border border-line overflow-hidden">
@@ -870,6 +890,22 @@ function RoomFeedPanelInner({
         onBannerAction={onBannerActionStable}
         onDismissBannerError={handleDismissBannerError}
       />
+
+      {archiveConfirmSpec && (
+        <ConfirmActionModal
+          open={true}
+          title={archiveConfirmSpec.title}
+          description={archiveConfirmSpec.description}
+          confirmLabel={archiveConfirmSpec.confirmLabel}
+          tone={archiveConfirmSpec.tone}
+          busy={bannerBusy !== null}
+          onCancel={() => setConfirmArchiveOpen(false)}
+          onConfirm={() => {
+            setConfirmArchiveOpen(false);
+            void handleBannerAction("archive");
+          }}
+        />
+      )}
 
       {/* Message Timeline + Floating Jump Controls */}
       <div className="relative flex-1 min-h-0 flex flex-col">

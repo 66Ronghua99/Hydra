@@ -253,6 +253,7 @@ test.describe("Issue #74: Workroom Acknowledge Attention & Unarchive Restore", (
     expect(fs.existsSync(ctxFile)).toBe(true);
 
     await page.getByTitle("Archive workroom").click();
+    await page.getByTestId("confirm-action-confirm-btn").click();
     const archivedBanner = page.getByTestId("workroom-archived-banner");
     await expect(archivedBanner).toBeVisible();
     await expect(page.getByTestId("workroom-unarchive-btn")).toBeVisible();
@@ -292,6 +293,7 @@ test.describe("Issue #74: Workroom Acknowledge Attention & Unarchive Restore", (
 
     // 6. Re-archive from paused banner and verify header-unarchive-btn works identically.
     await page.getByTestId("workroom-archive-btn").click();
+    await page.getByTestId("confirm-action-confirm-btn").click();
     await expect(archivedBanner).toBeVisible();
     await expect(page.getByTestId("header-unarchive-btn")).toBeVisible();
     await page.getByTestId("header-unarchive-btn").click();
@@ -347,6 +349,7 @@ test.describe("Issue #74: Workroom Acknowledge Attention & Unarchive Restore", (
 
     // Archive the room first.
     await page.getByTitle("Archive workroom").click();
+    await page.getByTestId("confirm-action-confirm-btn").click();
     await expect(page.getByTestId("workroom-archived-banner")).toBeVisible();
 
     const tokenFile = path.join(

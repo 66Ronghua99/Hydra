@@ -42,6 +42,9 @@ import {
 } from "./coworkersState.js";
 import { WorkroomMemoryCard } from "./WorkroomMemoryCard.js";
 import { Tooltip } from "../Tooltip.js";
+import { ConfirmActionModal } from "../ConfirmActionModal.js";
+import { buildWorkroomConfirmation } from "./workroomConfirmations.js";
+import { useTabVisibility } from "../../workbench/tabVisibilityContext.js";
 import {
   contextHealthBadgeClass,
   coworkerCompositeKey,
@@ -141,6 +144,14 @@ export interface WorkroomRightRailProps {
   onRequestUnlock: () => void;
 }
 
+type RightRailPendingConfirm =
+  | { kind: "refresh_all" }
+  | { kind: "pause" }
+  | { kind: "refresh_member"; memberId: string; memberName: string }
+  | { kind: "force_reset"; memberId: string; memberName: string }
+  | { kind: "abort_member"; memberId: string; memberName: string }
+  | { kind: "remove_member"; memberId: string; memberName: string };
+
 function WorkroomRightRailInner({
   client,
   vault,
@@ -157,17 +168,20 @@ function WorkroomRightRailInner({
   onRequestUnlock,
 }: WorkroomRightRailProps) {
   const { t, locale } = useTranslation();
+  const isTabVisible = useTabVisibility();
   const [inviteOpen, setInviteOpen] = useState(false);
   const [inviteId, setInviteId] = useState("");
   const [inviteAccess, setInviteAccess] = useState<"rw" | "ro">("rw");
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [error, setError] = useState("");
+  const [pendingConfirm, setPendingConfirm] = useState<RightRailPendingConfirm | null>(null);
 
   useEffect(() => {
     setInviteOpen(false);
     setInviteId("");
     setError("");
-  }, [workroom.id]);
+    setPendingConfirm(null);
+  }, [workroom.id, machineId]);
 
   const invitable = useMemo(
     () => getInvitableCoworkers(availableCoworkers, workroom.members),
@@ -180,6 +194,38 @@ function WorkroomRightRailInner({
   );
 
   const isArchived = workroom.status === "archived";
+
+  useEffect(() => {
+    if (!isTabVisible || isArchived || writesDisabled) {
+      setPendingConfirm(null);
+    }
+  }, [isTabVisible, isArchived, writesDisabled]);
+
+  useEffect(() => {
+    if (!pendingConfirm) return;
+    if (pendingConfirm.kind === "refresh_all") {
+      if (workroom.members.length === 0) setPendingConfirm(null);
+      return;
+    }
+    if (pendingConfirm.kind === "pause") {
+      if (workroom.status === "paused") setPendingConfirm(null);
+      return;
+    }
+    const targetMember = workroom.members.find((m) => m.coworker_id === pendingConfirm.memberId);
+    if (!targetMember) {
+      setPendingConfirm(null);
+      return;
+    }
+    if (
+      pendingConfirm.kind === "abort_member" &&
+      targetMember.status !== "running" &&
+      targetMember.status !== "waiting_input"
+    ) {
+      setPendingConfirm(null);
+    } else if (pendingConfirm.kind === "remove_member" && workroom.members.length <= 1) {
+      setPendingConfirm(null);
+    }
+  }, [pendingConfirm, workroom.members, workroom.status]);
 
   const runAction = async (
     key: string,
@@ -272,12 +318,7 @@ function WorkroomRightRailInner({
                   type="button"
                   data-testid="right-rail-refresh-all-btn"
                   disabled={busyKey !== null || writesDisabled}
-                  onClick={() =>
-                    void runAction("refresh-all", ActionRefreshWorkroomAll, {
-                      room_id: workroom.id,
-                      mode: "graceful",
-                    })
-                  }
+                  onClick={() => setPendingConfirm({ kind: "refresh_all" })}
                   title={t("rightRail.refreshAllTitle")}
                   aria-label={t("rightRail.refreshAllTitle")}
                   className="h-7 w-7 justify-center px-0 inline-flex items-center rounded-md border border-line bg-canvas hover:bg-hover text-[11px] font-medium text-fg-secondary hover:text-fg disabled:opacity-50 transition shrink-0"
@@ -490,17 +531,14 @@ function WorkroomRightRailInner({
                   <div className="flex flex-wrap items-center gap-1 pt-1 border-t border-line-subtle">
                     <button
                       type="button"
-                      disabled={busyKey !== null}
+                      data-testid={`right-rail-refresh-context-${member.coworker_id}`}
+                      disabled={busyKey !== null || writesDisabled}
                       onClick={() =>
-                        void runAction(
-                          `refresh-${member.coworker_id}`,
-                          ActionRefreshWorkroomMember,
-                          {
-                            room_id: workroom.id,
-                            coworker_id: member.coworker_id,
-                            mode: "graceful",
-                          }
-                        )
+                        setPendingConfirm({
+                          kind: "refresh_member",
+                          memberId: member.coworker_id,
+                          memberName: member.display_name || member.coworker_id,
+                        })
                       }
                       title={t("rightRail.refreshContextTitle")}
                       className="inline-flex items-center gap-1 rounded-md border border-line-subtle bg-surface hover:bg-hover px-1.5 py-0.5 text-[10px] text-fg-secondary hover:text-fg disabled:opacity-50"
@@ -513,17 +551,13 @@ function WorkroomRightRailInner({
                       <button
                         type="button"
                         data-testid={`right-rail-force-reset-${member.coworker_id}`}
-                        disabled={busyKey !== null}
+                        disabled={busyKey !== null || writesDisabled}
                         onClick={() =>
-                          void runAction(
-                            `force-reset-${member.coworker_id}`,
-                            ActionRefreshWorkroomMember,
-                            {
-                              room_id: workroom.id,
-                              coworker_id: member.coworker_id,
-                              mode: "force",
-                            }
-                          )
+                          setPendingConfirm({
+                            kind: "force_reset",
+                            memberId: member.coworker_id,
+                            memberName: member.display_name || member.coworker_id,
+                          })
                         }
                         title={t("rightRail.forceResetTitle")}
                         className="inline-flex items-center gap-1 rounded-md border border-warning-line bg-warning-subtle hover:opacity-90 px-1.5 py-0.5 text-[10px] font-medium text-warning disabled:opacity-50"
@@ -536,13 +570,14 @@ function WorkroomRightRailInner({
                     {isActiveRun && (
                       <button
                         type="button"
-                        disabled={busyKey !== null}
+                        data-testid={`right-rail-abort-${member.coworker_id}`}
+                        disabled={busyKey !== null || writesDisabled}
                         onClick={() =>
-                          void runAction(
-                            `abort-${member.coworker_id}`,
-                            ActionAbortWorkroomMember,
-                            { room_id: workroom.id, coworker_id: member.coworker_id }
-                          )
+                          setPendingConfirm({
+                            kind: "abort_member",
+                            memberId: member.coworker_id,
+                            memberName: member.display_name || member.coworker_id,
+                          })
                         }
                         title={t("rightRail.abortTitle")}
                         className="inline-flex items-center gap-1 rounded-md border border-danger-line bg-danger-subtle px-1.5 py-0.5 text-[10px] font-medium text-danger disabled:opacity-50"
@@ -555,7 +590,7 @@ function WorkroomRightRailInner({
                     {!isLead && workroom.members.length > 1 && (
                       <button
                         type="button"
-                        disabled={busyKey !== null}
+                        disabled={busyKey !== null || writesDisabled}
                         onClick={() =>
                           void runAction(
                             `lead-${member.coworker_id}`,
@@ -574,13 +609,14 @@ function WorkroomRightRailInner({
                     {workroom.members.length > 1 && (
                       <button
                         type="button"
-                        disabled={busyKey !== null}
+                        data-testid={`right-rail-remove-${member.coworker_id}`}
+                        disabled={busyKey !== null || writesDisabled}
                         onClick={() =>
-                          void runAction(
-                            `remove-${member.coworker_id}`,
-                            ActionRemoveWorkroomMember,
-                            { room_id: workroom.id, coworker_id: member.coworker_id }
-                          )
+                          setPendingConfirm({
+                            kind: "remove_member",
+                            memberId: member.coworker_id,
+                            memberName: member.display_name || member.coworker_id,
+                          })
                         }
                         title={t("rightRail.removeMemberTitle", { name: member.display_name })}
                         aria-label={t("rightRail.removeMemberTitle", { name: member.display_name })}
@@ -791,7 +827,7 @@ function WorkroomRightRailInner({
           {workroom.status === "paused" ? (
             <button
               type="button"
-              disabled={busyKey !== null}
+              disabled={busyKey !== null || writesDisabled}
               onClick={() =>
                 void runAction("resume-room", ActionResumeWorkroom, {
                   room_id: workroom.id,
@@ -805,12 +841,9 @@ function WorkroomRightRailInner({
           ) : (
             <button
               type="button"
-              disabled={busyKey !== null}
-              onClick={() =>
-                void runAction("pause-room", ActionPauseWorkroom, {
-                  room_id: workroom.id,
-                })
-              }
+              data-testid="right-rail-pause-btn"
+              disabled={busyKey !== null || writesDisabled}
+              onClick={() => setPendingConfirm({ kind: "pause" })}
               className="inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 py-1 text-[11px] font-medium text-fg-secondary hover:text-fg disabled:opacity-50"
             >
               <Pause className="h-3 w-3" />
@@ -819,6 +852,102 @@ function WorkroomRightRailInner({
           )}
         </section>
       )}
+
+      {pendingConfirm &&
+        (() => {
+          const spec =
+            pendingConfirm.kind === "refresh_all"
+              ? buildWorkroomConfirmation(
+                  { kind: "refresh_all", workroomTitle: workroom.title },
+                  t
+                )
+              : pendingConfirm.kind === "pause"
+                ? buildWorkroomConfirmation(
+                    { kind: "pause", workroomTitle: workroom.title },
+                    t
+                  )
+                : pendingConfirm.kind === "remove_member"
+                  ? buildWorkroomConfirmation(
+                      {
+                        kind: "remove_member",
+                        memberId: pendingConfirm.memberId,
+                        memberName: pendingConfirm.memberName,
+                        workroomTitle: workroom.title,
+                      },
+                      t
+                    )
+                  : buildWorkroomConfirmation(pendingConfirm, t);
+          return (
+            <ConfirmActionModal
+              open={true}
+              title={spec.title}
+              description={spec.description}
+              confirmLabel={spec.confirmLabel}
+              tone={spec.tone}
+              busy={busyKey !== null}
+              onCancel={() => setPendingConfirm(null)}
+              onConfirm={() => {
+                const action = pendingConfirm;
+                setPendingConfirm(null);
+                switch (action.kind) {
+                  case "refresh_all":
+                    void runAction("refresh-all", ActionRefreshWorkroomAll, {
+                      room_id: workroom.id,
+                      mode: "graceful",
+                    });
+                    break;
+                  case "pause":
+                    void runAction("pause-room", ActionPauseWorkroom, {
+                      room_id: workroom.id,
+                    });
+                    break;
+                  case "refresh_member":
+                    void runAction(
+                      `refresh-${action.memberId}`,
+                      ActionRefreshWorkroomMember,
+                      {
+                        room_id: workroom.id,
+                        coworker_id: action.memberId,
+                        mode: "graceful",
+                      }
+                    );
+                    break;
+                  case "force_reset":
+                    void runAction(
+                      `force-reset-${action.memberId}`,
+                      ActionRefreshWorkroomMember,
+                      {
+                        room_id: workroom.id,
+                        coworker_id: action.memberId,
+                        mode: "force",
+                      }
+                    );
+                    break;
+                  case "abort_member":
+                    void runAction(
+                      `abort-${action.memberId}`,
+                      ActionAbortWorkroomMember,
+                      {
+                        room_id: workroom.id,
+                        coworker_id: action.memberId,
+                      }
+                    );
+                    break;
+                  case "remove_member":
+                    void runAction(
+                      `remove-${action.memberId}`,
+                      ActionRemoveWorkroomMember,
+                      {
+                        room_id: workroom.id,
+                        coworker_id: action.memberId,
+                      }
+                    );
+                    break;
+                }
+              }}
+            />
+          );
+        })()}
     </aside>
   );
 }

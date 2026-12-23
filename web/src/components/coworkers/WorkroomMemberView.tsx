@@ -27,6 +27,8 @@ import {
   getWorkroomPrimaryWorkspace,
 } from "./coworkersState.js";
 import { Tooltip } from "../Tooltip.js";
+import { ConfirmActionModal } from "../ConfirmActionModal.js";
+import { buildWorkroomConfirmation } from "./workroomConfirmations.js";
 import {
   contextHealthBadgeClass,
   dispatchSignedCoworkerAction,
@@ -36,6 +38,7 @@ import {
   workroomMemberStatusDotClass,
 } from "./coworkerUtils.js";
 import { useTranslation } from "../../i18n/index.js";
+import { useTabVisibility } from "../../workbench/tabVisibilityContext.js";
 
 const EMPTY_PINNED_SESSIONS: SessionSummary[] = [];
 const NOOP_SESSION_CB = (_s: SessionSummary) => {};
@@ -94,20 +97,49 @@ export function WorkroomMemberView({
   initialHistorySessionId = "live",
 }: WorkroomMemberViewProps) {
   const { t, locale } = useTranslation();
+  const isTabVisible = useTabVisibility();
   const [selectedHistorySessionId, setSelectedHistorySessionId] =
     useState<string>(initialHistorySessionId);
   const [memberWakeDraft, setMemberWakeDraft] = useState("");
   const [memberWakeSending, setMemberWakeSending] = useState(false);
   const memberWakeSendingRef = useRef(false);
   const wakeIme = useImeCompositionGuard();
+  const [pendingConfirm, setPendingConfirm] = useState<
+    | { kind: "abort_member"; memberId: string; memberName: string }
+    | { kind: "refresh_member"; memberId: string; memberName: string }
+    | null
+  >(null);
 
   const inspectedMemberCoworkerId = inspectedMember?.coworker_id ?? null;
 
-  // Reset history selector and wake draft when switching inspected member or room
+  // Reset history selector, wake draft, and pending confirm when switching inspected member, room, or machine
   useEffect(() => {
     setSelectedHistorySessionId("live");
     setMemberWakeDraft("");
-  }, [workroom.id, inspectedMemberCoworkerId]);
+    setPendingConfirm(null);
+  }, [workroom.id, activeMachineId, inspectedMemberCoworkerId]);
+
+  useEffect(() => {
+    if (!isTabVisible || workroom.status === "archived" || writesDisabled) {
+      setPendingConfirm(null);
+    }
+  }, [isTabVisible, workroom.status, writesDisabled]);
+
+  useEffect(() => {
+    if (!pendingConfirm) return;
+    const targetMember = workroom.members.find((m) => m.coworker_id === pendingConfirm.memberId);
+    if (!targetMember) {
+      setPendingConfirm(null);
+      return;
+    }
+    if (
+      pendingConfirm.kind === "abort_member" &&
+      targetMember.status !== "running" &&
+      targetMember.status !== "waiting_input"
+    ) {
+      setPendingConfirm(null);
+    }
+  }, [pendingConfirm, workroom.members]);
 
   const historicalMemberSessions = useMemo(
     () => getHistoricalMemberSessions(inspectedMember),
@@ -323,14 +355,11 @@ export function WorkroomMemberView({
                 data-testid="member-view-abort-btn"
                 disabled={roomActionBusy !== null || writesDisabled}
                 onClick={() =>
-                  void onRunLifecycleAction(
-                    `abort:${inspectedMember.coworker_id}`,
-                    ActionAbortWorkroomMember,
-                    {
-                      room_id: workroom.id,
-                      coworker_id: inspectedMember.coworker_id,
-                    }
-                  )
+                  setPendingConfirm({
+                    kind: "abort_member",
+                    memberId: inspectedMember.coworker_id,
+                    memberName: inspectedMember.display_name || inspectedMember.coworker_id,
+                  })
                 }
                 className="h-8 shrink-0 inline-flex items-center gap-1 rounded-lg border border-danger-line bg-danger-subtle hover:opacity-90 disabled:opacity-40 px-2 text-[11px] font-medium text-danger transition"
               >
@@ -345,15 +374,11 @@ export function WorkroomMemberView({
                 data-testid="member-view-refresh-btn"
                 disabled={roomActionBusy !== null || writesDisabled}
                 onClick={() =>
-                  void onRunLifecycleAction(
-                    `refresh:${inspectedMember.coworker_id}`,
-                    ActionRefreshWorkroomMember,
-                    {
-                      room_id: workroom.id,
-                      coworker_id: inspectedMember.coworker_id,
-                      mode: "graceful",
-                    }
-                  )
+                  setPendingConfirm({
+                    kind: "refresh_member",
+                    memberId: inspectedMember.coworker_id,
+                    memberName: inspectedMember.display_name || inspectedMember.coworker_id,
+                  })
                 }
                 aria-label={t("rightRail.refreshContext")}
                 title={t("rightRail.refreshContextTitle")}
@@ -503,6 +528,46 @@ export function WorkroomMemberView({
           </div>
         </div>
       )}
+
+      {pendingConfirm &&
+        (() => {
+          const spec = buildWorkroomConfirmation(pendingConfirm, t);
+          return (
+            <ConfirmActionModal
+              open={true}
+              title={spec.title}
+              description={spec.description}
+              confirmLabel={spec.confirmLabel}
+              tone={spec.tone}
+              busy={roomActionBusy !== null}
+              onCancel={() => setPendingConfirm(null)}
+              onConfirm={() => {
+                const action = pendingConfirm;
+                setPendingConfirm(null);
+                if (action.kind === "abort_member") {
+                  void onRunLifecycleAction(
+                    `abort:${action.memberId}`,
+                    ActionAbortWorkroomMember,
+                    {
+                      room_id: workroom.id,
+                      coworker_id: action.memberId,
+                    }
+                  );
+                } else {
+                  void onRunLifecycleAction(
+                    `refresh:${action.memberId}`,
+                    ActionRefreshWorkroomMember,
+                    {
+                      room_id: workroom.id,
+                      coworker_id: action.memberId,
+                      mode: "graceful",
+                    }
+                  );
+                }
+              }}
+            />
+          );
+        })()}
     </div>
   );
 }

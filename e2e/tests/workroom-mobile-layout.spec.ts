@@ -404,6 +404,7 @@ test.describe("Mobile 390×844 Coworkers & Embedded Member Live View Layout", ()
     await expect(page.getByTestId("session-stop-button")).toHaveCount(0);
 
     await memberAbortBtn.click();
+    await page.getByTestId("confirm-action-confirm-btn").click();
     await expect(memberAbortBtn).toBeHidden({ timeout: 20_000 });
     await expect(page.getByTestId("session-stop-button")).toHaveCount(0);
 

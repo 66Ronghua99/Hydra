@@ -24,7 +24,10 @@ import {
   type VaultKeyManager,
 } from "@hydra/protocol";
 import { dispatchSignedCoworkerAction, formatRelativeTime } from "./coworkerUtils.js";
+import { ConfirmActionModal } from "../ConfirmActionModal.js";
+import { buildWorkroomConfirmation } from "./workroomConfirmations.js";
 import { useTranslation } from "../../i18n/index.js";
+import { useTabVisibility } from "../../workbench/tabVisibilityContext.js";
 
 export interface CoworkerMemoryPanelsProps {
   client: HydraClient;
@@ -53,6 +56,7 @@ export function CoworkerMemoryPanels({
   onRequestUnlock,
 }: CoworkerMemoryPanelsProps) {
   const { t, locale } = useTranslation();
+  const isTabVisible = useTabVisibility();
   const [candidates, setCandidates] = useState<MemoryCandidate[]>([]);
   const [candidatesLoaded, setCandidatesLoaded] = useState(false);
   const [loadingCandidates, setLoadingCandidates] = useState(false);
@@ -62,6 +66,7 @@ export function CoworkerMemoryPanels({
   const [revisions, setRevisions] = useState<MemoryRevision[]>([]);
   const [loadingRevisions, setLoadingRevisions] = useState(false);
   const [restoringId, setRestoringId] = useState<number | null>(null);
+  const [pendingRestoreRev, setPendingRestoreRev] = useState<MemoryRevision | null>(null);
   const [error, setError] = useState("");
 
   const candSeqRef = useRef(0);
@@ -145,6 +150,7 @@ export function CoworkerMemoryPanels({
     setRevisionsOpen(false);
     setRevisions([]);
     setRestoringId(null);
+    setPendingRestoreRev(null);
     setError("");
     return () => {
       candSeqRef.current += 1;
@@ -152,6 +158,12 @@ export function CoworkerMemoryPanels({
       actionSeqRef.current += 1;
     };
   }, [machineId, scopeRoot, coworkerId]);
+
+  useEffect(() => {
+    if (!isTabVisible || writesDisabled || !revisionsOpen) {
+      setPendingRestoreRev(null);
+    }
+  }, [isTabVisible, writesDisabled, revisionsOpen]);
 
   useEffect(() => {
     setError("");
@@ -413,7 +425,7 @@ export function CoworkerMemoryPanels({
                         type="button"
                         data-testid={`memory-revision-restore-${rev.id}`}
                         disabled={writesDisabled || restoringId !== null}
-                        onClick={() => void handleRestore(rev)}
+                        onClick={() => setPendingRestoreRev(rev)}
                         className="inline-flex items-center gap-1 rounded-md border border-line bg-canvas hover:bg-hover px-2 py-0.5 text-[10.5px] font-medium text-fg-secondary hover:text-fg disabled:opacity-40 shrink-0"
                       >
                         {restoringId === rev.id ? (
@@ -431,6 +443,34 @@ export function CoworkerMemoryPanels({
           </div>
         )}
       </section>
+
+      {pendingRestoreRev &&
+        (() => {
+          const spec = buildWorkroomConfirmation(
+            {
+              kind: "rollback_coworker_memory",
+              revisionId: pendingRestoreRev.id,
+              coworkerId,
+            },
+            t
+          );
+          return (
+            <ConfirmActionModal
+              open={true}
+              title={spec.title}
+              description={spec.description}
+              confirmLabel={spec.confirmLabel}
+              tone={spec.tone}
+              busy={restoringId !== null}
+              onCancel={() => setPendingRestoreRev(null)}
+              onConfirm={() => {
+                const rev = pendingRestoreRev;
+                setPendingRestoreRev(null);
+                void handleRestore(rev);
+              }}
+            />
+          );
+        })()}
     </div>
   );
 }

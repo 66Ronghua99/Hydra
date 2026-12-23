@@ -26,10 +26,13 @@ import {
   type WorkroomSummary,
 } from "@hydra/protocol";
 import { Tooltip } from "../Tooltip.js";
+import { ConfirmActionModal } from "../ConfirmActionModal.js";
 import { getRightRailToggleIndicator } from "./coworkersRailLayout.js";
 import { dispatchSignedCoworkerAction } from "./coworkerUtils.js";
 import type { WorkroomCenterPerspective } from "./coworkersState.js";
+import { buildWorkroomConfirmation } from "./workroomConfirmations.js";
 import { useTranslation } from "../../i18n/index.js";
+import { useTabVisibility } from "../../workbench/tabVisibilityContext.js";
 
 export interface WorkroomStageHeaderProps {
   client: HydraClient;
@@ -79,6 +82,10 @@ export function WorkroomStageHeader({
   initialSettingsOpen = false,
 }: WorkroomStageHeaderProps) {
   const { t } = useTranslation();
+  const isTabVisible = useTabVisibility();
+  const [pendingConfirm, setPendingConfirm] = useState<"refresh_all" | "pause" | "archive" | null>(
+    null
+  );
   const [settingsOpen, setSettingsOpen] = useState(initialSettingsOpen);
   const [settingsTitle, setSettingsTitle] = useState(workroom.title);
   const [settingsGoal, setSettingsGoal] = useState(workroom.goal ?? "");
@@ -96,13 +103,28 @@ export function WorkroomStageHeader({
   useEffect(() => {
     setSettingsOpen(false);
     setSettingsAutoRotate(Boolean(workroom.auto_rotate_on_idle));
-  }, [workroom.id]);
+    setPendingConfirm(null);
+  }, [workroom.id, machineId]);
 
   useEffect(() => {
     if (hideBarOnMobile || hideBarCompletely) {
       setSettingsOpen(false);
     }
   }, [hideBarOnMobile, hideBarCompletely]);
+
+  useEffect(() => {
+    if (!isTabVisible || workroom.status === "archived" || writesDisabled || hideBarCompletely) {
+      setPendingConfirm(null);
+    }
+  }, [isTabVisible, workroom.status, writesDisabled, hideBarCompletely]);
+
+  useEffect(() => {
+    if (pendingConfirm === "pause" && workroom.status !== "active") {
+      setPendingConfirm(null);
+    } else if (pendingConfirm === "refresh_all" && workroom.members.length === 0) {
+      setPendingConfirm(null);
+    }
+  }, [pendingConfirm, workroom.status, workroom.members.length]);
 
   const rightToggleIndicator = getRightRailToggleIndicator(workroom.members);
   const rightRailSummaryText =
@@ -234,12 +256,7 @@ export function WorkroomStageHeader({
               type="button"
               data-testid="workroom-refresh-all-btn"
               disabled={roomActionBusy !== null || writesDisabled}
-              onClick={() =>
-                void onRunLifecycleAction("refresh-all", ActionRefreshWorkroomAll, {
-                  room_id: workroom.id,
-                  mode: "graceful",
-                })
-              }
+              onClick={() => setPendingConfirm("refresh_all")}
               title={t("workroom.action.refreshAllTitle")}
               aria-label={t("workroom.action.refreshAllTitle")}
               className="h-7 w-7 2xl:w-auto justify-center px-0 2xl:px-2 inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover disabled:opacity-40 text-[11px] font-medium text-fg-secondary transition"
@@ -255,12 +272,9 @@ export function WorkroomStageHeader({
           {workroom.status === "active" && (
             <button
               type="button"
+              data-testid="workroom-pause-btn"
               disabled={roomActionBusy !== null || writesDisabled}
-              onClick={() =>
-                void onRunLifecycleAction("pause", ActionPauseWorkroom, {
-                  room_id: workroom.id,
-                })
-              }
+              onClick={() => setPendingConfirm("pause")}
               title={t("workroom.action.pauseTitle")}
               aria-label={t("workroom.action.pauseTitle")}
               className="h-7 w-7 2xl:w-auto justify-center px-0 2xl:px-2 inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover disabled:opacity-40 text-[11px] font-medium text-fg-secondary transition"
@@ -289,12 +303,9 @@ export function WorkroomStageHeader({
           {workroom.status !== "archived" ? (
             <button
               type="button"
+              data-testid="workroom-header-archive-btn"
               disabled={roomActionBusy !== null || writesDisabled}
-              onClick={() =>
-                void onRunLifecycleAction("archive", ActionArchiveWorkroom, {
-                  room_id: workroom.id,
-                })
-              }
+              onClick={() => setPendingConfirm("archive")}
               title={t("workroom.action.archiveTitle")}
               aria-label={t("workroom.action.archiveTitle")}
               className="h-7 w-7 2xl:w-auto justify-center px-0 2xl:px-2 inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover disabled:opacity-40 text-[11px] font-medium text-fg-muted transition"
@@ -496,6 +507,43 @@ export function WorkroomStageHeader({
           </div>
         </form>
       )}
+
+      {pendingConfirm &&
+        (() => {
+          const spec = buildWorkroomConfirmation(
+            { kind: pendingConfirm, workroomTitle: workroom.title },
+            t
+          );
+          return (
+            <ConfirmActionModal
+              open={true}
+              title={spec.title}
+              description={spec.description}
+              confirmLabel={spec.confirmLabel}
+              tone={spec.tone}
+              busy={roomActionBusy !== null}
+              onCancel={() => setPendingConfirm(null)}
+              onConfirm={() => {
+                const actionKind = pendingConfirm;
+                setPendingConfirm(null);
+                if (actionKind === "refresh_all") {
+                  void onRunLifecycleAction("refresh-all", ActionRefreshWorkroomAll, {
+                    room_id: workroom.id,
+                    mode: "graceful",
+                  });
+                } else if (actionKind === "pause") {
+                  void onRunLifecycleAction("pause", ActionPauseWorkroom, {
+                    room_id: workroom.id,
+                  });
+                } else {
+                  void onRunLifecycleAction("archive", ActionArchiveWorkroom, {
+                    room_id: workroom.id,
+                  });
+                }
+              }}
+            />
+          );
+        })()}
     </>
   );
 }
