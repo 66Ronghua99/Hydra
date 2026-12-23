@@ -110,6 +110,9 @@ func validateRawFileFrameBounds(hdr RawFileFrameHeader, bodyLen int) error {
 	if bodyLen <= 0 || int64(bodyLen) > hdr.Size {
 		return fmt.Errorf("raw file chunk length %d out of bounds (0, %d]", bodyLen, hdr.Size)
 	}
+	if hdr.TotalChunks == 1 && int64(bodyLen) != hdr.Size {
+		return fmt.Errorf("raw file single-chunk body length %d does not match declared size %d", bodyLen, hdr.Size)
+	}
 	return nil
 }
 

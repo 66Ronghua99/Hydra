@@ -271,6 +271,11 @@ func TestChunkedRawFileFrameEncodeDecodeAndBounds(t *testing.T) {
 			hdr:  RawFileFrameHeader{ID: "r1", Path: "a.pdf", MIMEType: "application/pdf", Size: 2, ChunkIndex: 0, TotalChunks: 2},
 			body: []byte("abc"),
 		},
+		{
+			name: "single chunk declared size mismatch",
+			hdr:  RawFileFrameHeader{ID: "r1", Path: "a.pdf", MIMEType: "application/pdf", Size: MaxRawFilePayloadBytes, ChunkIndex: 0, TotalChunks: 1},
+			body: []byte("x"),
+		},
 	}
 
 	for _, tc := range invalidCases {

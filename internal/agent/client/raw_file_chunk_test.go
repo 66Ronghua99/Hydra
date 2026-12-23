@@ -3,9 +3,13 @@ package client
 import (
 	"bytes"
 	"context"
+	cryptorand "crypto/rand"
 	"encoding/json"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -251,6 +255,227 @@ func TestHandleFileReadRawChunkedLegacyCompatAndInterleaving(t *testing.T) {
 		t.Fatalf("concurrent Ping during chunked transfer failed: %v", err)
 	}
 
+	cancel()
+	select {
+	case <-runDone:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("TunnelClient.Run did not exit cleanly")
+	}
+}
+
+func startSlowAgentUploadProxy(t *testing.T, upstreamAddr string, stepBytes int, stepDelay time.Duration) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen slow upload proxy: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		for {
+			c, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go func(clientConn net.Conn) {
+				defer clientConn.Close()
+				up, dialErr := net.Dial("tcp", upstreamAddr)
+				if dialErr != nil {
+					return
+				}
+				defer up.Close()
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					buf := make([]byte, stepBytes)
+					for {
+						n, rErr := clientConn.Read(buf)
+						if n > 0 {
+							if _, wErr := up.Write(buf[:n]); wErr != nil {
+								return
+							}
+							if n >= stepBytes/2 {
+								time.Sleep(stepDelay)
+							}
+						}
+						if rErr != nil {
+							return
+						}
+					}
+				}()
+				go func() {
+					defer wg.Done()
+					_, _ = io.Copy(clientConn, up)
+				}()
+				wg.Wait()
+			}(c)
+		}
+	}()
+	return "http://" + ln.Addr().String()
+}
+
+func TestHandleFileReadRawMidStreamRPCTimeoutKeepsTunnelAlive(t *testing.T) {
+	const machineID = "m_chunk_timeout_keepalive"
+	cfg, mPub, mPriv := newTestTunnelConfig(t, "", machineID)
+	srv, acceptedCh := newMockAgentWSServer(t, machineID, mPub, &websocket.AcceptOptions{
+		CompressionMode: websocket.CompressionNoContextTakeover,
+	})
+	// Route TunnelClient through a slow upload proxy so rpcCtx expires mid-transfer
+	// (including while an in-flight chunk is flushing) without ever tearing down the WS.
+	proxyURL := startSlowAgentUploadProxy(t, srv.Listener.Addr().String(), 16<<10, 10*time.Millisecond)
+	cfg.HubURL = proxyURL
+
+	projRoot := cfg.AllowedRoots[0]
+	// 1 MiB random incompressible PDF -> 8 chunks of 128 KiB (~640ms total over proxy).
+	const pdfSize = 1 << 20
+	pdfBytes := make([]byte, pdfSize)
+	copy(pdfBytes, "%PDF-1.7\n%midstream timeout keepalive test\n")
+	if _, err := cryptorand.Read(pdfBytes[64:]); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(projRoot, "slow.pdf"), pdfBytes, 0o644); err != nil {
+		t.Fatalf("write slow.pdf: %v", err)
+	}
+
+	g, err := guard.New(cfg, filepath.Join(t.TempDir(), "audit.jsonl"))
+	if err != nil {
+		t.Fatalf("guard.New: %v", err)
+	}
+	filesSvc := files.NewService(g, config.DefaultSecretDenyGlobs())
+	tc := NewTunnelClient(cfg, mPriv, g, nil, nil, filesSvc, &mockSessionProvider{})
+	tc.rpcTimeoutOverride = 70 * time.Millisecond
+	tc.initialBackoffOverride = 20 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runDone := make(chan error, 1)
+	go func() { runDone <- tc.Run(ctx) }()
+
+	var mac *mockAgentConn
+	select {
+	case mac = <-acceptedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for TunnelClient handshake")
+	}
+	defer close(mac.done)
+
+	initialActive := waitForActiveConn(t, tc, 2*time.Second)
+
+	// Start chunked file_read_raw that will expire mid-stream after 70ms.
+	payload, _ := json.Marshal(protocol.FileReadRawRequest{
+		ProjectPath: projRoot,
+		Path:        "slow.pdf",
+		Chunked:     true,
+	})
+	rawReqBytes, _ := json.Marshal(protocol.WireFrame{
+		Type:    protocol.FrameTypeRPCRequest,
+		ID:      "req-slow-timeout",
+		Action:  protocol.ActionFileReadRaw,
+		Payload: payload,
+	})
+	if err := mac.conn.Write(ctx, websocket.MessageText, rawReqBytes); err != nil {
+		t.Fatalf("write file_read_raw: %v", err)
+	}
+
+	// Read frames in background so Pong control frames are handled and we can count chunks.
+	type readEvent struct {
+		chunks int
+		treeOK bool
+		err    error
+	}
+	treeDone := make(chan readEvent, 1)
+	chunksSeen := 0
+	var chunksMu sync.Mutex
+	readDone := make(chan error, 1)
+	readCtx, readCancel := context.WithCancel(ctx)
+	defer readCancel()
+	go func() {
+		for {
+			mt, data, rErr := mac.conn.Read(readCtx)
+			if rErr != nil {
+				readDone <- rErr
+				return
+			}
+			if mt == websocket.MessageBinary {
+				hdr, _, decErr := protocol.DecodeRawFileFrame(data)
+				if decErr == nil && hdr.ID == "req-slow-timeout" {
+					chunksMu.Lock()
+					chunksSeen++
+					chunksMu.Unlock()
+				}
+				continue
+			}
+			var wf protocol.WireFrame
+			if json.Unmarshal(data, &wf) == nil && wf.ID == "req-post-timeout-tree" {
+				treeDone <- readEvent{treeOK: wf.Error == nil}
+			}
+		}
+	}()
+
+	// Wait past the 70ms rpcTimeoutOverride + allow any single in-flight 128 KiB chunk to flush.
+	time.Sleep(220 * time.Millisecond)
+
+	// The exact same WebSocket connection must remain alive (no reconnect).
+	tc.mu.Lock()
+	afterActive := tc.active
+	tc.mu.Unlock()
+	if afterActive != initialActive {
+		t.Fatalf("expected active tunnel connection to survive mid-stream file_read_raw rpcCtx timeout without reconnecting")
+	}
+	select {
+	case <-acceptedCh:
+		t.Fatalf("unexpected reconnect occurred after per-RPC file_read_raw timeout")
+	default:
+	}
+
+	// Verify chunk streaming aborted early instead of sending all 8 chunks.
+	chunksMu.Lock()
+	gotChunks := chunksSeen
+	chunksMu.Unlock()
+	if gotChunks >= 8 {
+		t.Fatalf("expected chunked transfer to abort before all 8 chunks on 70ms rpcCtx timeout, got %d chunks", gotChunks)
+	}
+
+	// Verify immediate Ping and file_tree RPC succeed on the exact same tunnel connection.
+	pctx, pcancel := context.WithTimeout(ctx, 2*time.Second)
+	pingErr := mac.conn.Ping(pctx)
+	pcancel()
+	if pingErr != nil {
+		t.Fatalf("Ping after mid-stream file_read_raw timeout failed: %v", pingErr)
+	}
+
+	// Give subsequent file_tree normal room to complete.
+	treePayload, _ := json.Marshal(map[string]any{"project_path": projRoot})
+	treeReqBytes, _ := json.Marshal(protocol.WireFrame{
+		Type:    protocol.FrameTypeRPCRequest,
+		ID:      "req-post-timeout-tree",
+		Action:  protocol.ActionFileTree,
+		Payload: treePayload,
+	})
+	if err := mac.conn.Write(ctx, websocket.MessageText, treeReqBytes); err != nil {
+		t.Fatalf("write post-timeout file_tree: %v", err)
+	}
+	select {
+	case ev := <-treeDone:
+		if !ev.treeOK {
+			t.Fatalf("post-timeout file_tree returned RPC error")
+		}
+	case rErr := <-readDone:
+		t.Fatalf("tunnel closed unexpectedly while awaiting post-timeout file_tree: %v", rErr)
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for post-timeout file_tree response")
+	}
+
+	// Confirm still the exact same activeConn with zero reconnects.
+	tc.mu.Lock()
+	finalActive := tc.active
+	tc.mu.Unlock()
+	if finalActive != initialActive {
+		t.Fatalf("tunnel reconnected unexpectedly during post-timeout checks")
+	}
+
+	readCancel()
 	cancel()
 	select {
 	case <-runDone:

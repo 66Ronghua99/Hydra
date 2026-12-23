@@ -579,17 +579,14 @@ func (tc *TunnelClient) writeBinaryTo(ctx context.Context, ac *activeConn, data 
 		return ac.ctx.Err()
 	}
 
-	baseCtx := ctx
-	if baseCtx == nil {
-		baseCtx = ac.ctx
-	}
+	baseCtx := ac.ctx
 	if baseCtx == nil {
 		baseCtx = context.Background()
 	}
 	wctx, cancel := context.WithTimeout(baseCtx, tc.effectiveWriteTimeout())
 	defer cancel()
 	if err := ac.conn.Write(wctx, websocket.MessageBinary, data); err != nil {
-		if (ac.ctx == nil || ac.ctx.Err() == nil) && (ctx == nil || ctx.Err() == nil) {
+		if ac.ctx == nil || ac.ctx.Err() == nil {
 			ac.setCloseReason(fmt.Sprintf("write error: %v", err))
 		}
 		return err
