@@ -672,7 +672,7 @@ test.describe("Mobile 390×844 Coworkers & Embedded Member Live View Layout", ()
     const updatedMemory = "- Mobile 390x844 memory edit verified.";
     await memoryEditor.fill(updatedMemory);
     await footer.getByRole("button", { name: "Save Changes" }).click();
-    await expect(drawer.getByText(/saved/i)).toBeVisible({ timeout: 10_000 });
+    await expect(drawer.getByText(/Saved coworker blueprint/i)).toBeVisible({ timeout: 10_000 });
 
     // Scroll to Pending Evolutions staging queue section and verify non-collapsed geometry.
     const candidatesSection = drawer.getByTestId("memory-candidates-section");
