@@ -4,6 +4,7 @@ export const FEED_BOTTOM_STICKY_PX = 100;
 export const FEED_BOTTOM_SMOOTH_LOCK_MS = 600;
 export const OWNER_JUMP_HIGHLIGHT_MS = 1500;
 export const OWNER_JUMP_PROGRAMMATIC_LOCK_MS = 450;
+export const OWNER_JUMP_SETTLE_MS = OWNER_JUMP_PROGRAMMATIC_LOCK_MS;
 
 export function doMessagesMatchWorkroom(
   messages: ReadonlyArray<Pick<WorkroomMessage, "room_id">>,

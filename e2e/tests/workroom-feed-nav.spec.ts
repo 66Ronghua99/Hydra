@@ -27,6 +27,7 @@ function postCoworkerMessageViaCLI(
     coworkerId: string;
     to: string;
     kind?: "message" | "handoff" | "escalation";
+    refMsgId?: number | string;
     body: string;
   },
 ): void {
@@ -52,6 +53,7 @@ function postCoworkerMessageViaCLI(
     opts.to,
     "--kind",
     opts.kind ?? "message",
+    ...(opts.refMsgId !== undefined ? ["--ref", String(opts.refMsgId)] : []),
     "--body-file",
     "-",
   ];
@@ -142,6 +144,46 @@ async function expectCardVisibleInTimeline(timeline: Locator, card: Locator): Pr
       return overlap >= Math.min(mBox.height * 0.5, 40) && mBox.y >= cBox.y - 4;
     })
     .toBe(true);
+}
+
+async function expectCardTopAlignedInTimeline(timeline: Locator, card: Locator): Promise<void> {
+  await expect
+    .poll(async () => {
+      const cBox = await timeline.boundingBox();
+      const mBox = await card.boundingBox();
+      if (!cBox || !mBox) return null;
+      const topDelta = mBox.y - cBox.y;
+      return {
+        topDelta,
+        cardHeight: mBox.height,
+        viewportHeight: cBox.height,
+      };
+    })
+    .toEqual(
+      expect.objectContaining({
+        // Card top must land near the top of the timeline viewport (16px padding),
+        // never scrolled far above into the middle of a tall message.
+        topDelta: expect.any(Number),
+      }),
+    );
+
+  await expect
+    .poll(async () => {
+      const cBox = await timeline.boundingBox();
+      const mBox = await card.boundingBox();
+      if (!cBox || !mBox) return Number.NaN;
+      return mBox.y - cBox.y;
+    })
+    .toBeGreaterThanOrEqual(-4);
+
+  await expect
+    .poll(async () => {
+      const cBox = await timeline.boundingBox();
+      const mBox = await card.boundingBox();
+      if (!cBox || !mBox) return Number.POSITIVE_INFINITY;
+      return mBox.y - cBox.y;
+    })
+    .toBeLessThanOrEqual(48);
 }
 
 test.describe("Issue #76: Workroom Feed Auto-Scroll, @owner Highlighting & Quick Prev/Next Jump", () => {
@@ -248,7 +290,9 @@ test.describe("Issue #76: Workroom Feed Auto-Scroll, @owner Highlighting & Quick
       coworkerId: "helper-bee",
       to: "@owner",
       kind: "message",
-      body: makeTallBody("OWNER_TARGET_2_MEMBER: QA findings ready for boss", 6),
+      // Intentionally taller than the timeline viewport (>1000px) so jumping via
+      // @owner prev/next or #ref verifies top-start alignment (never landing in the middle).
+      body: makeTallBody("OWNER_TARGET_2_MEMBER: QA findings ready for boss", 52),
     });
 
     // Owner follow-up keeps autonomous turn counter well below soft-escalate threshold
@@ -463,10 +507,16 @@ test.describe("Issue #76: Workroom Feed Auto-Scroll, @owner Highlighting & Quick
     expect(id3).toBeTruthy();
     await expect(ownerCard3.getByTestId(`lead-to-owner-badge-${id3}`)).toContainText("Lead → You");
 
-    // Second click on ↑ -> #2 (2 / 3), non-Lead @owner card has no Lead -> You badge.
+    // Second click on ↑ -> #2 (2 / 3), tall (>viewport) non-Lead @owner card must align its TOP near viewport top!
     await prevBtn.click();
     await expect(jumpCounter).toHaveText("2 / 3");
     await expectCardVisibleInTimeline(timeline, ownerCard2);
+    await expectCardTopAlignedInTimeline(timeline, ownerCard2);
+    const tallTimelineBox = await timeline.boundingBox();
+    const tallCardBox = await ownerCard2.boundingBox();
+    expect(tallTimelineBox).not.toBeNull();
+    expect(tallCardBox).not.toBeNull();
+    expect(tallCardBox!.height).toBeGreaterThan(tallTimelineBox!.height);
     await expect(ownerCard2).toHaveAttribute("data-addressed-to-owner", "true");
     await expect(ownerCard2.locator('[data-recipient="owner"]')).toBeVisible();
     const id2 = await ownerCard2.getAttribute("data-workroom-msg-id");
@@ -504,9 +554,35 @@ test.describe("Issue #76: Workroom Feed Auto-Scroll, @owner Highlighting & Quick
     await expect(jumpCounter).toHaveText("1 / 3");
     await expectCardVisibleInTimeline(timeline, ownerCard1);
 
-    // Click ↓ -> advance to #2 (2 / 3)
+    // Click ↓ -> advance to #2 (2 / 3) from above: tall card TOP must still land near viewport top.
     await nextBtn.click();
     await expect(jumpCounter).toHaveText("2 / 3");
     await expectCardVisibleInTimeline(timeline, ownerCard2);
+    await expectCardTopAlignedInTimeline(timeline, ownerCard2);
+
+    // 6. Quoted #ref jump from the bottom to tall message #2 must also land at the card's TOP, not middle.
+    await page.getByTestId("feed-jump-bottom-btn").click();
+    await expect
+      .poll(async () => (await getTimelineScrollMetrics(timeline)).distanceFromBottom)
+      .toBeLessThanOrEqual(2);
+
+    postCoworkerMessageViaCLI(qaEnv, {
+      roomId,
+      coworkerId: "lead-fox",
+      to: "@helper-bee",
+      kind: "message",
+      refMsgId: id2!,
+      body: "TAIL_REF_TO_TALL_OWNER_CARD [cw-idle]",
+    });
+    const refCard = page
+      .locator('article[data-testid^="workroom-message-"]')
+      .filter({ hasText: "TAIL_REF_TO_TALL_OWNER_CARD" })
+      .first();
+    await expect(refCard).toBeVisible({ timeout: 15_000 });
+    const refCardId = await refCard.getAttribute("data-workroom-msg-id");
+    expect(refCardId).toBeTruthy();
+    await refCard.getByTestId(`quoted-ref-${refCardId}`).click();
+    await expectCardVisibleInTimeline(timeline, ownerCard2);
+    await expectCardTopAlignedInTimeline(timeline, ownerCard2);
   });
 });

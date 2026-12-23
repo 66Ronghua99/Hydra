@@ -6,6 +6,7 @@ import {
   FEED_BOTTOM_STICKY_PX,
   OWNER_JUMP_HIGHLIGHT_MS,
   OWNER_JUMP_PROGRAMMATIC_LOCK_MS,
+  OWNER_JUMP_SETTLE_MS,
   computeOwnerViewportState,
   computePrependScrollTop,
   computeScrollTopForTarget,
@@ -95,6 +96,11 @@ export function useRoomFeedScrollNavigation({
   const needsInitialScrollRef = useRef<boolean>(true);
   const pendingOwnSendScrollRef = useRef<boolean>(false);
   const programmaticJumpUntilRef = useRef<number>(0);
+  const pendingJumpSettleRef = useRef<{
+    roomId: string;
+    targetId: number;
+    until: number;
+  } | null>(null);
   const programmaticBottomScrollUntilRef = useRef<number>(0);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const prevEpochRef = useRef<{ roomId: string; epochMsgId: number }>({
@@ -133,12 +139,21 @@ export function useRoomFeedScrollNavigation({
     }
   }, []);
 
+  const clearPendingJumpSettle = useCallback(() => {
+    pendingJumpSettleRef.current = null;
+    if (jumpRefineRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(jumpRefineRafRef.current);
+      jumpRefineRafRef.current = null;
+    }
+  }, []);
+
   useEffect(() => {
     unmountedRef.current = false;
     return () => {
       unmountedRef.current = true;
       programmaticJumpUntilRef.current = 0;
       programmaticBottomScrollUntilRef.current = 0;
+      clearPendingJumpSettle();
       if (
         visibilityRestoreRafRef.current !== null &&
         typeof cancelAnimationFrame === "function"
@@ -146,17 +161,13 @@ export function useRoomFeedScrollNavigation({
         cancelAnimationFrame(visibilityRestoreRafRef.current);
         visibilityRestoreRafRef.current = null;
       }
-      if (jumpRefineRafRef.current !== null && typeof cancelAnimationFrame === "function") {
-        cancelAnimationFrame(jumpRefineRafRef.current);
-        jumpRefineRafRef.current = null;
-      }
       if (prependRefineRafRef.current !== null && typeof cancelAnimationFrame === "function") {
         cancelAnimationFrame(prependRefineRafRef.current);
         prependRefineRafRef.current = null;
       }
       clearHighlightTimer();
     };
-  }, [clearHighlightTimer]);
+  }, [clearHighlightTimer, clearPendingJumpSettle]);
 
   const ownerMessageIds = useMemo(
     () => getOwnerAddressedMessageIds(messages),
@@ -253,8 +264,72 @@ export function useRoomFeedScrollNavigation({
     [ownerMessageIds]
   );
 
+  const alignJumpTargetToStart = useCallback(
+    (targetId: number, targetRoomId: string): boolean => {
+      if (
+        unmountedRef.current ||
+        !effectiveVisibleRef.current ||
+        activeRoomIdRef.current !== targetRoomId
+      ) {
+        return false;
+      }
+      const targetIdx = messageIndexByIdRef.current.get(targetId);
+      if (targetIdx === undefined) return false;
+
+      const container = timelineRef.current;
+      const targetEl = msgNodeRefs.current.get(targetId);
+      const targetInContainer =
+        Boolean(container && targetEl) &&
+        (typeof container!.contains !== "function" || container!.contains(targetEl!));
+
+      if (container && targetEl && targetInContainer) {
+        const containerRect = container.getBoundingClientRect();
+        const targetRect = targetEl.getBoundingClientRect();
+        const containerHeight = containerRect.height ?? containerRect.bottom - containerRect.top;
+        if (containerHeight > 0) {
+          const rawTargetTop = computeScrollTopForTarget(
+            container.scrollTop,
+            containerRect.top,
+            targetRect.top
+          );
+          const maxScrollTop = Math.max(0, container.scrollHeight - container.clientHeight);
+          const clampedTargetTop =
+            container.scrollHeight > 0 && container.clientHeight > 0
+              ? Math.min(rawTargetTop, maxScrollTop)
+              : rawTargetTop;
+          if (Math.abs(container.scrollTop - clampedTargetTop) > 1) {
+            scrollContainerTo(container, clampedTargetTop, "instant");
+          }
+          const nextMetrics = {
+            scrollHeight: container.scrollHeight,
+            scrollTop: container.scrollTop,
+            clientHeight: container.clientHeight,
+          };
+          isNearBottomRef.current = isNearFeedBottom(nextMetrics, FEED_BOTTOM_STICKY_PX);
+          setShowJumpBottom(shouldShowFeedJumpBottom(nextMetrics, FEED_BOTTOM_STICKY_PX));
+          lastKnownMetricsRef.current = {
+            roomId: targetRoomId,
+            scrollHeight: container.scrollHeight,
+            scrollTop: container.scrollTop,
+          };
+          return true;
+        }
+      }
+
+      const bridge = virtualizerBridgeRef.current;
+      if (bridge) {
+        bridge.scrollToIndex(targetIdx, { align: "start" });
+        syncViewportIndicators(false);
+        return true;
+      }
+      return false;
+    },
+    [syncViewportIndicators]
+  );
+
   const scrollToBottom = useCallback(
     (behavior: ScrollBehavior = "instant", userTriggered = false) => {
+      clearPendingJumpSettle();
       const el = timelineRef.current;
       if (!el || !effectiveVisibleRef.current) return;
       if (userTriggered) {
@@ -279,16 +354,29 @@ export function useRoomFeedScrollNavigation({
         scrollTop: el.scrollTop,
       };
     },
-    []
+    [clearPendingJumpSettle]
   );
 
   // Re-pin to exact bottom when TanStack Virtual measures newly mounted tail
   // cards (initial open, perspective switch, or live message growth) while the
-  // user is already pinned at bottom. Never yanks when scrolled up, prepending
-  // older history, or during a programmatic @owner/ref jump.
+  // user is already pinned at bottom; or refine top-start alignment during the
+  // short post-jump settle window until the user scrolls manually.
   const notifyVirtualSizeChange = useCallback(() => {
     if (!effectiveVisibleRef.current) return;
     if (prependAnchorRef.current) return;
+    const settle = pendingJumpSettleRef.current;
+    if (settle) {
+      if (
+        settle.roomId !== activeRoomIdRef.current ||
+        Date.now() > settle.until ||
+        !messageIndexByIdRef.current.has(settle.targetId)
+      ) {
+        pendingJumpSettleRef.current = null;
+      } else {
+        alignJumpTargetToStart(settle.targetId, settle.roomId);
+        return;
+      }
+    }
     if (Date.now() < programmaticJumpUntilRef.current) return;
     if (!isNearBottomRef.current) return;
     const el = timelineRef.current;
@@ -302,7 +390,7 @@ export function useRoomFeedScrollNavigation({
         scrollTop: el.scrollTop,
       };
     }
-  }, []);
+  }, [alignJumpTargetToStart]);
 
   const markPendingOwnSendScroll = useCallback(() => {
     pendingOwnSendScrollRef.current = true;
@@ -320,6 +408,7 @@ export function useRoomFeedScrollNavigation({
       if (e && "deltaX" in e && Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
         return;
       }
+      clearPendingJumpSettle();
       programmaticJumpUntilRef.current = 0;
       programmaticBottomScrollUntilRef.current = 0;
       const el = timelineRef.current;
@@ -329,11 +418,13 @@ export function useRoomFeedScrollNavigation({
         setShowJumpBottom(shouldShowFeedJumpBottom(el, FEED_BOTTOM_STICKY_PX));
       }
     },
-    []
+    [clearPendingJumpSettle]
   );
 
   const handleLoadMoreClick = useCallback(() => {
     if (!onLoadMore || loadingMore) return;
+    clearPendingJumpSettle();
+    programmaticJumpUntilRef.current = 0;
     const el = timelineRef.current;
     if (el) {
       const virtualAnchor = virtualizerBridgeRef.current?.getFirstVisibleAnchor() ?? null;
@@ -347,15 +438,17 @@ export function useRoomFeedScrollNavigation({
       };
     }
     onLoadMore();
-  }, [onLoadMore, loadingMore]);
+  }, [clearPendingJumpSettle, onLoadMore, loadingMore]);
 
   const jumpToMessageById = useCallback(
     (targetId: number): boolean => {
       const targetIdx = messageIndexByIdRef.current.get(targetId);
       if (targetIdx === undefined) return false;
       const targetRoomId = activeRoomIdRef.current;
+      const now = Date.now();
+      clearPendingJumpSettle();
       programmaticBottomScrollUntilRef.current = 0;
-      programmaticJumpUntilRef.current = Date.now() + OWNER_JUMP_PROGRAMMATIC_LOCK_MS;
+      programmaticJumpUntilRef.current = now + OWNER_JUMP_PROGRAMMATIC_LOCK_MS;
 
       clearHighlightTimer();
       setHighlightedOwnerMsgId(targetId);
@@ -368,17 +461,29 @@ export function useRoomFeedScrollNavigation({
       const bridge = virtualizerBridgeRef.current;
       const container = timelineRef.current;
       if (bridge) {
-        bridge.scrollToIndex(targetIdx, { align: "center" });
-        if (jumpRefineRafRef.current !== null && typeof cancelAnimationFrame === "function") {
-          cancelAnimationFrame(jumpRefineRafRef.current);
-        }
+        pendingJumpSettleRef.current = {
+          roomId: targetRoomId,
+          targetId,
+          until: now + OWNER_JUMP_SETTLE_MS,
+        };
+        bridge.scrollToIndex(targetIdx, { align: "start" });
         if (typeof requestAnimationFrame === "function") {
           jumpRefineRafRef.current = requestAnimationFrame(() => {
             jumpRefineRafRef.current = null;
-            if (unmountedRef.current || activeRoomIdRef.current !== targetRoomId) return;
-            virtualizerBridgeRef.current?.scrollToIndex(targetIdx, { align: "center" });
-            syncViewportIndicators(false);
+            const settle = pendingJumpSettleRef.current;
+            if (
+              unmountedRef.current ||
+              activeRoomIdRef.current !== targetRoomId ||
+              !settle ||
+              settle.roomId !== targetRoomId ||
+              settle.targetId !== targetId
+            ) {
+              return;
+            }
+            alignJumpTargetToStart(targetId, targetRoomId);
           });
+        } else {
+          alignJumpTargetToStart(targetId, targetRoomId);
         }
         return true;
       }
@@ -414,7 +519,7 @@ export function useRoomFeedScrollNavigation({
       }
       return true;
     },
-    [clearHighlightTimer, syncViewportIndicators]
+    [alignJumpTargetToStart, clearHighlightTimer, clearPendingJumpSettle]
   );
 
   const jumpToOwnerMessage = useCallback(
@@ -468,6 +573,8 @@ export function useRoomFeedScrollNavigation({
 
   const resetForHistoryCollapse = useCallback(() => {
     clearHighlightTimer();
+    clearPendingJumpSettle();
+    programmaticJumpUntilRef.current = 0;
     setHighlightedOwnerMsgId(null);
     setActiveOwnerMsgId(null);
     setShowJumpBottom(false);
@@ -484,7 +591,7 @@ export function useRoomFeedScrollNavigation({
     } else {
       scrollToBottom("instant");
     }
-  }, [clearHighlightTimer, scrollToBottom]);
+  }, [clearHighlightTimer, clearPendingJumpSettle, scrollToBottom]);
 
   useEffect(() => {
     if (!loadingMore && prependAnchorRef.current?.roomId === roomId) {
@@ -517,6 +624,7 @@ export function useRoomFeedScrollNavigation({
 
     if (roomChanged || epochAdvanced) {
       clearHighlightTimer();
+      clearPendingJumpSettle();
       setHighlightedOwnerMsgId(null);
       setActiveOwnerMsgId(null);
       setShowJumpBottom(false);
@@ -639,13 +747,15 @@ export function useRoomFeedScrollNavigation({
       firstId,
       lastId,
     };
-  }, [effectiveVisible, roomId, feedEpochMsgId, messages, clearHighlightTimer, scrollToBottom, syncViewportIndicators]);
+  }, [effectiveVisible, roomId, feedEpochMsgId, messages, clearHighlightTimer, clearPendingJumpSettle, scrollToBottom, syncViewportIndicators]);
 
   // Restore sticky bottom immediately when a keep-alive Workroom tab transitions hidden -> visible.
   useEffect(() => {
     const wasVisible = wasVisibleRef.current;
     wasVisibleRef.current = effectiveVisible;
     if (!effectiveVisible) {
+      clearPendingJumpSettle();
+      programmaticJumpUntilRef.current = 0;
       if (
         visibilityRestoreRafRef.current !== null &&
         typeof cancelAnimationFrame === "function"
@@ -671,7 +781,7 @@ export function useRoomFeedScrollNavigation({
         restore();
       }
     }
-  }, [effectiveVisible, scrollToBottom, syncViewportIndicators]);
+  }, [effectiveVisible, clearPendingJumpSettle, scrollToBottom, syncViewportIndicators]);
 
   return {
     timelineRef,
