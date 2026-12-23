@@ -1592,8 +1592,14 @@ func dialAndAuthAgentWithOpts(
 }
 
 func TestAgentWSCompressionLargePayloadHeartbeatAndBackwardCompat(t *testing.T) {
-	if wsPingInterval != 25*time.Second || wsPingTimeout != 20*time.Second || agentWriteTimeout != 20*time.Second {
-		t.Fatalf("unexpected hub relay timeout constants: wsPingInterval=%v wsPingTimeout=%v agentWriteTimeout=%v", wsPingInterval, wsPingTimeout, agentWriteTimeout)
+	if wsHandshakeTimeout != 20*time.Second ||
+		wsPingInterval != 25*time.Second ||
+		wsPingTimeout != 20*time.Second ||
+		wsMaxMissedPings != 3 ||
+		agentWriteTimeout != 45*time.Second ||
+		streamSessionTimeout != 12*time.Second {
+		t.Fatalf("unexpected hub relay timeout constants: handshake=%v pingInterval=%v pingTimeout=%v maxMissed=%d agentWrite=%v streamSession=%v",
+			wsHandshakeTimeout, wsPingInterval, wsPingTimeout, wsMaxMissedPings, agentWriteTimeout, streamSessionTimeout)
 	}
 
 	// Build a ~280KB JSON payload resembling a large list_sessions_summary response.

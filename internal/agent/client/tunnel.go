@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
@@ -31,20 +33,21 @@ import (
 )
 
 const (
-	maxConcurrentRPCs    = 32
-	dialTimeout          = 15 * time.Second
-	handshakeTimeout     = 10 * time.Second
-	writeTimeout         = 20 * time.Second
-	rpcTimeout            = 25 * time.Second
+	maxConcurrentRPCs      = 32
+	dialTimeout            = 25 * time.Second
+	handshakeTimeout       = 20 * time.Second
+	writeTimeout           = 45 * time.Second
+	rpcTimeout             = 25 * time.Second
 	refreshAccountTimeout  = 60 * time.Second
 	aiDraftCoworkerTimeout = 120 * time.Second
-	selfUpdateRPCTimeout  = 6 * time.Minute
-	pingInterval         = 25 * time.Second
-	pingTimeout          = 20 * time.Second
-	rpcDrainTimeout      = 100 * time.Millisecond
-	agentReadLimit       = 16 << 20
-	initialBackoff       = time.Second
-	maxBackoff           = 30 * time.Second
+	selfUpdateRPCTimeout   = 6 * time.Minute
+	pingInterval           = 25 * time.Second
+	pingTimeout            = 20 * time.Second
+	maxMissedPings         = 3
+	rpcDrainTimeout        = 100 * time.Millisecond
+	agentReadLimit         = 16 << 20
+	initialBackoff         = time.Second
+	maxBackoff             = 10 * time.Second
 )
 
 // TmuxController abstracts tmux pane inspection and bounded key injection (implemented by *tmux.Bridge).
@@ -90,9 +93,31 @@ type errorDismisser interface {
 }
 
 type activeConn struct {
-	conn    *websocket.Conn
-	ctx     context.Context
-	writeMu sync.Mutex
+	conn         *websocket.Conn
+	ctx          context.Context
+	writeMu      sync.Mutex
+	lastRecvNano atomic.Int64
+
+	closeReasonMu sync.Mutex
+	closeReason   string
+}
+
+func (ac *activeConn) setCloseReason(reason string) {
+	if reason == "" {
+		return
+	}
+	ac.closeReasonMu.Lock()
+	if ac.closeReason == "" {
+		ac.closeReason = reason
+	}
+	ac.closeReasonMu.Unlock()
+}
+
+func (ac *activeConn) getCloseReason() string {
+	ac.closeReasonMu.Lock()
+	reason := ac.closeReason
+	ac.closeReasonMu.Unlock()
+	return reason
 }
 
 // connRPCTracker tracks in-flight RPC goroutines for a single connection and
@@ -176,6 +201,7 @@ type TunnelClient struct {
 	writeTimeoutOverride    time.Duration
 	pingIntervalOverride    time.Duration
 	pingTimeoutOverride     time.Duration
+	maxMissedPingsOverride  int
 	rpcDrainTimeoutOverride time.Duration
 	initialBackoffOverride  time.Duration
 }
@@ -236,6 +262,13 @@ func (tc *TunnelClient) effectivePingTimeout() time.Duration {
 		return tc.pingTimeoutOverride
 	}
 	return pingTimeout
+}
+
+func (tc *TunnelClient) effectiveMaxMissedPings() int {
+	if tc.maxMissedPingsOverride > 0 {
+		return tc.maxMissedPingsOverride
+	}
+	return maxMissedPings
 }
 
 func (tc *TunnelClient) effectiveRPCDrainTimeout() time.Duration {
@@ -403,9 +436,10 @@ func (tc *TunnelClient) wsURL() string {
 	}
 }
 
-// Run maintains the outbound tunnel with exponential backoff until ctx is cancelled.
+// Run maintains the outbound tunnel with bounded jittered exponential backoff until ctx is cancelled.
 func (tc *TunnelClient) Run(ctx context.Context) error {
 	initBackoff := tc.effectiveInitialBackoff()
+	applyJitter := tc.initialBackoffOverride <= 0
 	backoff := initBackoff
 	for {
 		connected, err := tc.connectAndServe(ctx)
@@ -415,8 +449,9 @@ func (tc *TunnelClient) Run(ctx context.Context) error {
 		if connected {
 			backoff = initBackoff
 		}
-		log.Printf("agent-server disconnected (%v); reconnecting in %s", err, backoff)
-		timer := time.NewTimer(backoff)
+		sleep := jitteredBackoff(backoff, applyJitter)
+		log.Printf("agent-server disconnected (%v); reconnecting in %s", err, formatReconnectDelay(sleep))
+		timer := time.NewTimer(sleep)
 		select {
 		case <-timer.C:
 		case <-ctx.Done():
@@ -428,6 +463,39 @@ func (tc *TunnelClient) Run(ctx context.Context) error {
 			backoff = maxBackoff
 		}
 	}
+}
+
+// jitteredBackoff applies ±20% uniform random jitter when applyJitter is true
+// to avoid thundering-herd reconnect storms across fleets while keeping
+// override-based unit tests deterministic.
+func jitteredBackoff(base time.Duration, applyJitter bool) time.Duration {
+	if !applyJitter || base <= 0 {
+		return base
+	}
+	jittered := time.Duration(float64(base) * (0.8 + rand.Float64()*0.4))
+	if jittered <= 0 {
+		return time.Nanosecond
+	}
+	return jittered
+}
+
+func formatReconnectDelay(d time.Duration) time.Duration {
+	if d >= 100*time.Millisecond {
+		return d.Round(10 * time.Millisecond)
+	}
+	return d
+}
+
+// isRecoverablePingTimeout reports whether a coder/websocket Ping error timed
+// out without closing the underlying connection (waiting for peer pong or
+// waiting to acquire the write lock during a large concurrent frame).
+func isRecoverablePingTimeout(err error) bool {
+	if !errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "failed to wait for pong") ||
+		strings.Contains(msg, "failed to acquire lock")
 }
 
 // EmitEvent pushes a real-time event frame to the Hub over the active tunnel.
@@ -483,7 +551,13 @@ func (tc *TunnelClient) writeFrameTo(ctx context.Context, ac *activeConn, f prot
 	}
 	wctx, cancel := context.WithTimeout(baseCtx, tc.effectiveWriteTimeout())
 	defer cancel()
-	return ac.conn.Write(wctx, websocket.MessageText, b)
+	if err := ac.conn.Write(wctx, websocket.MessageText, b); err != nil {
+		if (ac.ctx == nil || ac.ctx.Err() == nil) && (ctx == nil || ctx.Err() == nil) {
+			ac.setCloseReason(fmt.Sprintf("write error: %v", err))
+		}
+		return err
+	}
+	return nil
 }
 
 func (tc *TunnelClient) writeBinaryTo(ctx context.Context, ac *activeConn, data []byte) error {
@@ -508,7 +582,13 @@ func (tc *TunnelClient) writeBinaryTo(ctx context.Context, ac *activeConn, data 
 	}
 	wctx, cancel := context.WithTimeout(baseCtx, tc.effectiveWriteTimeout())
 	defer cancel()
-	return ac.conn.Write(wctx, websocket.MessageBinary, data)
+	if err := ac.conn.Write(wctx, websocket.MessageBinary, data); err != nil {
+		if (ac.ctx == nil || ac.ctx.Err() == nil) && (ctx == nil || ctx.Err() == nil) {
+			ac.setCloseReason(fmt.Sprintf("write error: %v", err))
+		}
+		return err
+	}
+	return nil
 }
 
 func (tc *TunnelClient) connectAndServe(ctx context.Context) (bool, error) {
@@ -611,26 +691,65 @@ func (tc *TunnelClient) connectAndServe(ctx context.Context) (bool, error) {
 	tc.active = ac
 	tc.mu.Unlock()
 
-	// Periodic WebSocket heartbeat so half-open TCP drops recover promptly.
+	// Activity-aware multi-miss tolerant WebSocket heartbeat so transient weak-network
+	// jitter does not cause spurious reconnects while genuine half-open TCP drops recover.
 	heartbeatWG.Add(1)
 	go func() {
 		defer heartbeatWG.Done()
-		ticker := time.NewTicker(tc.effectivePingInterval())
+		interval := tc.effectivePingInterval()
+		timeout := tc.effectivePingTimeout()
+		maxMissed := tc.effectiveMaxMissedPings()
+		missedPings := 0
+		var lastSeenRecv int64
+
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-connCtx.Done():
 				return
 			case <-ticker.C:
-				pctx, pcancel := context.WithTimeout(connCtx, tc.effectivePingTimeout())
+				recvBefore := ac.lastRecvNano.Load()
+				if recvBefore > 0 {
+					if recvBefore > lastSeenRecv {
+						missedPings = 0
+						lastSeenRecv = recvBefore
+					}
+					if time.Since(time.Unix(0, recvBefore)) < interval {
+						missedPings = 0
+						continue
+					}
+				}
+
+				pctx, pcancel := context.WithTimeout(connCtx, timeout)
 				err := conn.Ping(pctx)
 				pcancel()
-				if err != nil {
-					if connCtx.Err() == nil {
-						_ = conn.CloseNow()
-					}
+				if err == nil {
+					missedPings = 0
+					lastSeenRecv = ac.lastRecvNano.Load()
+					continue
+				}
+				if connCtx.Err() != nil {
 					return
 				}
+				if isRecoverablePingTimeout(err) {
+					if after := ac.lastRecvNano.Load(); after > recvBefore {
+						missedPings = 0
+						lastSeenRecv = after
+						continue
+					}
+					missedPings++
+					if missedPings < maxMissed {
+						log.Printf("agent-server heartbeat pong timeout (%d/%d); keeping tunnel alive", missedPings, maxMissed)
+						continue
+					}
+					ac.setCloseReason(fmt.Sprintf("heartbeat timeout after %d missed pings", missedPings))
+					_ = conn.CloseNow()
+					return
+				}
+				ac.setCloseReason(fmt.Sprintf("heartbeat error: %v", err))
+				_ = conn.CloseNow()
+				return
 			}
 		}
 	}()
@@ -639,8 +758,12 @@ func (tc *TunnelClient) connectAndServe(ctx context.Context) (bool, error) {
 	for {
 		_, msg, err := conn.Read(connCtx)
 		if err != nil {
+			if reason := ac.getCloseReason(); reason != "" {
+				return true, errors.New(reason)
+			}
 			return true, err
 		}
+		ac.lastRecvNano.Store(time.Now().UnixNano())
 		var frame protocol.WireFrame
 		if err := json.Unmarshal(msg, &frame); err != nil {
 			continue

@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -16,7 +17,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/66Ronghua99/Hydra/internal/tailscale"
 	"github.com/66Ronghua99/Hydra/internal/updater"
@@ -31,7 +34,9 @@ const (
 	ModeTailscaleUDS Mode = "tailscale_uds"
 	ModeProxy        Mode = "proxy"
 
-	defaultDialTimeout = 15 * time.Second
+	defaultDialTimeout    = 25 * time.Second
+	maxStderrSnippetBytes = 256
+	stderrFlushWait       = 50 * time.Millisecond
 )
 
 // TransportConfig configures how agent-server connects to the Hub.
@@ -156,8 +161,8 @@ func NewHTTPClient(hubURL string, cfg TransportConfig, opts Options) (*http.Clie
 
 	tr := &http.Transport{
 		Proxy:                 nil,
-		TLSHandshakeTimeout:   15 * time.Second,
-		ResponseHeaderTimeout: 15 * time.Second,
+		TLSHandshakeTimeout:   25 * time.Second,
+		ResponseHeaderTimeout: 25 * time.Second,
 		IdleConnTimeout:       30 * time.Second,
 		TLSClientConfig:       tlsCfg,
 	}
@@ -256,30 +261,52 @@ func newTailscaleUDSDialContext(
 			_ = parentInW.Close()
 			return nil, fmt.Errorf("create tailscale nc stdout pipe: %w", err)
 		}
+		parentErrR, childErrW, err := os.Pipe()
+		if err != nil {
+			_ = childInR.Close()
+			_ = parentInW.Close()
+			_ = parentOutR.Close()
+			_ = childOutW.Close()
+			return nil, fmt.Errorf("create tailscale nc stderr pipe: %w", err)
+		}
 
 		// Do NOT tie cmd lifetime to dialCtx (websocket.Dial cancels dialCtx immediately after upgrade).
 		// Process lifetime is owned strictly by cmdNetConn.Close().
+		stderr := &cappedStderr{max: 4096}
 		cmd := exec.Command(bin, "--socket="+cleanSock, "nc", normHost, port)
 		configureCmdProcGroup(cmd)
 		cmd.Stdin = childInR
 		cmd.Stdout = childOutW
-		cmd.Stderr = &cappedStderr{max: 4096}
+		cmd.Stderr = childErrW
 
 		if err := cmd.Start(); err != nil {
 			_ = childInR.Close()
 			_ = parentInW.Close()
 			_ = parentOutR.Close()
 			_ = childOutW.Close()
+			_ = parentErrR.Close()
+			_ = childErrW.Close()
 			return nil, fmt.Errorf("start tailscale nc: %w", err)
 		}
 		// Parent closes child-side pipe ends immediately so EOF propagates cleanly on child exit.
 		_ = childInR.Close()
 		_ = childOutW.Close()
+		_ = childErrW.Close()
+
+		stderrDone := make(chan struct{})
+		go func() {
+			defer close(stderrDone)
+			defer parentErrR.Close()
+			_, _ = io.Copy(stderr, parentErrR)
+		}()
 
 		nc := &cmdNetConn{
 			cmd:        cmd,
 			r:          parentOutR,
 			w:          parentInW,
+			errR:       parentErrR,
+			stderr:     stderr,
+			stderrDone: stderrDone,
 			localAddr:  staticAddr("tailscale-uds:" + cleanSock),
 			remoteAddr: staticAddr("tailscale:" + pinnedAddr),
 		}
@@ -364,14 +391,66 @@ type cmdNetConn struct {
 	cmd        *exec.Cmd
 	r          *os.File
 	w          *os.File
+	errR       *os.File
+	stderr     *cappedStderr
+	stderrDone chan struct{}
 	localAddr  net.Addr
 	remoteAddr net.Addr
 	closeOnce  sync.Once
 	closeErr   error
 }
 
-func (c *cmdNetConn) Read(p []byte) (int, error)  { return c.r.Read(p) }
-func (c *cmdNetConn) Write(p []byte) (int, error) { return c.w.Write(p) }
+func (c *cmdNetConn) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	if err != nil {
+		return n, c.wrapPipeError(err)
+	}
+	return n, nil
+}
+
+func (c *cmdNetConn) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	if err != nil {
+		return n, c.wrapPipeError(err)
+	}
+	return n, nil
+}
+
+func (c *cmdNetConn) wrapPipeError(err error) error {
+	if err == nil || c.stderr == nil || !isPipeOrEOFError(err) {
+		return err
+	}
+	snippet := c.waitStderrSnippet()
+	if snippet == "" {
+		return err
+	}
+	return fmt.Errorf("tailscale nc (%s): %w", snippet, err)
+}
+
+func (c *cmdNetConn) waitStderrSnippet() string {
+	if c.stderr == nil {
+		return ""
+	}
+	if s := c.stderr.Snippet(); s != "" {
+		return s
+	}
+	if c.stderrDone != nil {
+		timer := time.NewTimer(stderrFlushWait)
+		select {
+		case <-c.stderrDone:
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
+	return c.stderr.Snippet()
+}
+
+func isPipeOrEOFError(err error) bool {
+	return errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrClosedPipe) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNRESET)
+}
 
 func (c *cmdNetConn) Close() error {
 	c.closeOnce.Do(func() {
@@ -380,6 +459,18 @@ func (c *cmdNetConn) Close() error {
 		killCmdProcGroup(c.cmd)
 		if c.cmd != nil {
 			_ = c.cmd.Wait()
+		}
+		if c.stderrDone != nil {
+			timer := time.NewTimer(200 * time.Millisecond)
+			select {
+			case <-c.stderrDone:
+				timer.Stop()
+			case <-timer.C:
+				if c.errR != nil {
+					_ = c.errR.Close()
+				}
+				<-c.stderrDone
+			}
 		}
 		if wErr != nil && !errors.Is(wErr, os.ErrClosed) {
 			c.closeErr = wErr
@@ -428,6 +519,51 @@ func (c *cappedStderr) Write(p []byte) (int, error) {
 	}
 	c.mu.Unlock()
 	return len(p), nil
+}
+
+// Snippet returns a sanitized single-line summary of captured stderr with
+// control characters removed and length bounded to at most 256 UTF-8 bytes.
+func (c *cappedStderr) Snippet() string {
+	if c == nil {
+		return ""
+	}
+	c.mu.Lock()
+	raw := c.buf.String()
+	c.mu.Unlock()
+	return sanitizeStderrSnippet(raw, maxStderrSnippetBytes)
+}
+
+func sanitizeStderrSnippet(raw string, maxBytes int) string {
+	if maxBytes <= 0 || raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	prevSpace := true
+	for _, r := range raw {
+		switch {
+		case r == '\r' || r == '\n' || r == '\t' || r == ' ':
+			if !prevSpace {
+				if b.Len()+1 > maxBytes {
+					return strings.TrimRight(b.String(), " ")
+				}
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+		case r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f):
+			continue
+		default:
+			rLen := utf8.RuneLen(r)
+			if rLen < 0 {
+				continue
+			}
+			if b.Len()+rLen > maxBytes {
+				return strings.TrimRight(b.String(), " ")
+			}
+			b.WriteRune(r)
+			prevSpace = false
+		}
+	}
+	return strings.TrimRight(b.String(), " ")
 }
 
 func parsePinnedHubTarget(rawHubURL string) (string, string, error) {

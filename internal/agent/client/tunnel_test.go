@@ -1719,8 +1719,15 @@ func makeLargeSessionSummaries(machineID string, count int) []protocol.SessionSu
 }
 
 func TestHandleRPCDropsExpiredResponseWithoutKillingConn(t *testing.T) {
-	if pingInterval != 25*time.Second || pingTimeout != 20*time.Second || writeTimeout != 20*time.Second {
-		t.Fatalf("unexpected agent tunnel timeout constants: pingInterval=%v pingTimeout=%v writeTimeout=%v", pingInterval, pingTimeout, writeTimeout)
+	if dialTimeout != 25*time.Second ||
+		handshakeTimeout != 20*time.Second ||
+		writeTimeout != 45*time.Second ||
+		pingInterval != 25*time.Second ||
+		pingTimeout != 20*time.Second ||
+		maxMissedPings != 3 ||
+		maxBackoff != 10*time.Second {
+		t.Fatalf("unexpected agent tunnel timeout constants: dial=%v handshake=%v write=%v pingInterval=%v pingTimeout=%v maxMissed=%d maxBackoff=%v",
+			dialTimeout, handshakeTimeout, writeTimeout, pingInterval, pingTimeout, maxMissedPings, maxBackoff)
 	}
 
 	const machineID = "m_expire_test"
