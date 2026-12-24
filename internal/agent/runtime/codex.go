@@ -184,7 +184,7 @@ func (d *CodexDriver) resolveBinary(policy config.CLIPolicy) string {
 }
 
 func (d *CodexDriver) Available(policy config.CLIPolicy) bool {
-	return binaryAvailable(d.resolveBinary(policy))
+	return binaryAvailableForAgent("codex", d.resolveBinary(policy))
 }
 
 func (d *CodexDriver) SetCallbacks(cb DriverCallbacks) {
@@ -633,7 +633,7 @@ func (d *CodexDriver) acquireConnFor(ctx context.Context, policy config.CLIPolic
 		}
 	} else {
 		var err error
-		conn, err = startJSONRPCProcess(d.baseCtx, bin, d.opts.Args, "", d.spawnEnv(), handlers)
+		conn, err = startJSONRPCProcessForAgent(d.baseCtx, "codex", bin, d.opts.Args, "", d.spawnEnv(), handlers)
 		if err != nil {
 			return nil, nil, err
 		}

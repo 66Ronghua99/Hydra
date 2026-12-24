@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
+	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
 )
 
 const runningStaleWindow = 5 * time.Minute
@@ -149,7 +150,13 @@ func (a *Adapter) RunFollowUp(ctx context.Context, rec adapters.SessionRecord, p
 	args := []string{"-S", rec.SessionID}
 	args = append(args, a.permArgs(opts)...)
 	args = append(args, "--output-format", "stream-json", "-p="+prompt)
-	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd, err := procutil.PrepareCommandContext(ctx, bin, args, procutil.LaunchOptions{
+		AgentType:        a.Name(),
+		AllowCmdFallback: false,
+	})
+	if err != nil {
+		return nil, err
+	}
 	cmd.Dir = rec.ProjectPath
 	return cmd, nil
 }
@@ -167,7 +174,13 @@ func (a *Adapter) RunNewSession(ctx context.Context, projectPath, prompt string,
 	}
 	args := a.permArgs(opts)
 	args = append(args, "--output-format", "stream-json", "-p="+prompt)
-	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd, err := procutil.PrepareCommandContext(ctx, bin, args, procutil.LaunchOptions{
+		AgentType:        a.Name(),
+		AllowCmdFallback: false,
+	})
+	if err != nil {
+		return nil, err
+	}
 	cmd.Dir = projectPath
 	return cmd, nil
 }

@@ -264,7 +264,10 @@ func (d *AgyDriver) runSubprocess(ctx context.Context, env []string, args ...str
 	opCtx, cancel := context.WithTimeout(ctx, DefaultProbeTimeout)
 	defer cancel()
 
-	cmd := newGroupCommand(d.binary, args...)
+	cmd, err := newGroupCommand(d.binary, args...)
+	if err != nil {
+		return "", fmt.Errorf("prepare agy usage command: %w", err)
+	}
 	cmd.Env = env
 	var out bytes.Buffer
 	cmd.Stdout = &out
@@ -405,7 +408,11 @@ func (d *AgyDriver) StartLogin(ctx context.Context, opts LoginStartOptions) (*Ru
 	}
 
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
-	cmd := newGroupCommand(d.binary, "login", "--no-browser")
+	cmd, err := newGroupCommand(d.binary, "login", "--no-browser")
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("prepare agy login command: %w", err)
+	}
 	cmd.Env = env
 
 	stdinPipe, err := cmd.StdinPipe()

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -621,13 +622,45 @@ func resolvePathWithSymlinks(raw string) (string, bool) {
 }
 
 func isSameOrUnder(path, root string) bool {
-	if path == root {
+	return isSameOrUnderForOS(path, root, runtime.GOOS)
+}
+
+func isSameOrUnderForOS(path, root, goos string) bool {
+	if goos == "windows" {
+		p := strings.ToLower(strings.TrimRight(strings.ReplaceAll(path, "/", `\`), `\`))
+		r := strings.ToLower(strings.TrimRight(strings.ReplaceAll(root, "/", `\`), `\`))
+		// Restore drive root trailing backslash (e.g. "c:" -> "c:\")
+		if len(p) == 2 && p[1] == ':' {
+			p += `\`
+		}
+		if len(r) == 2 && r[1] == ':' {
+			r += `\`
+		}
+		if len(p) >= 2 && p[1] == ':' && len(r) >= 2 && r[1] == ':' && p[0] != r[0] {
+			return false
+		}
+		if p == r {
+			return true
+		}
+		if strings.HasSuffix(r, `\`) {
+			return strings.HasPrefix(p, r)
+		}
+		return strings.HasPrefix(p, r+`\`)
+	}
+	c := filepath.Clean(path)
+	r := filepath.Clean(root)
+	if goos == "darwin" {
+		c = strings.ToLower(c)
+		r = strings.ToLower(r)
+	}
+	if c == r {
 		return true
 	}
-	if root == string(filepath.Separator) {
-		return strings.HasPrefix(path, root)
+	sep := string(filepath.Separator)
+	if r == sep || filepath.Dir(r) == r {
+		return strings.HasPrefix(c, r)
 	}
-	return strings.HasPrefix(path, root+string(filepath.Separator))
+	return strings.HasPrefix(c, r+sep)
 }
 
 // AppendImageMarker appends a lightweight placeholder marker ("[Image]" or "[N images]")

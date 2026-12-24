@@ -304,7 +304,10 @@ func (d *CodexDriver) ProbeAndRefresh(ctx context.Context, payload CredentialPay
 	probeCtx, cancel := context.WithTimeout(ctx, DefaultProbeTimeout)
 	defer cancel()
 
-	cmd := newGroupCommand(d.binary, "login", "status")
+	cmd, err := newGroupCommand(d.binary, "login", "status")
+	if err != nil {
+		return nil, fmt.Errorf("prepare codex status command: %w", err)
+	}
 	cmd.Env = d.buildSubprocessEnv("CODEX_HOME=" + tmpDir)
 	var outBuf bytes.Buffer
 	cmd.Stdout = &outBuf
@@ -397,7 +400,12 @@ func (d *CodexDriver) StartLogin(ctx context.Context, opts LoginStartOptions) (*
 	}
 
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
-	cmd := newGroupCommand(d.binary, "login", "--device-auth")
+	cmd, err := newGroupCommand(d.binary, "login", "--device-auth")
+	if err != nil {
+		cancel()
+		_ = os.RemoveAll(tmpDir)
+		return nil, fmt.Errorf("prepare codex login command: %w", err)
+	}
 	cmd.Env = d.buildSubprocessEnv("CODEX_HOME=" + tmpDir)
 
 	pr, pw := io.Pipe()

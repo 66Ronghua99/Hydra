@@ -27,16 +27,18 @@ var allowedAgentSpecs = map[string]agentSpec{
 }
 
 var allowedEnvOverrideKeys = map[string]struct{}{
-	"HYDRA_SOCK":  {},
-	"ACTRL_SOCK":  {},
-	"HTTP_PROXY":  {},
-	"HTTPS_PROXY": {},
-	"ALL_PROXY":   {},
-	"NO_PROXY":    {},
-	"http_proxy":  {},
-	"https_proxy": {},
-	"all_proxy":   {},
-	"no_proxy":    {},
+	"HYDRA_SOCK":               {},
+	"ACTRL_SOCK":               {},
+	"PI_NO_PTY":                {},
+	"KIMI_CODE_NO_AUTO_UPDATE": {},
+	"HTTP_PROXY":               {},
+	"HTTPS_PROXY":              {},
+	"ALL_PROXY":                {},
+	"NO_PROXY":                 {},
+	"http_proxy":               {},
+	"https_proxy":              {},
+	"all_proxy":                {},
+	"no_proxy":                 {},
 }
 
 const (
@@ -59,12 +61,23 @@ var syncableSpawnEnvKeys = map[string]struct{}{
 	"no_proxy":    {},
 }
 
+func isSyncableEnvKey(key string, caseInsensitive bool) (string, bool) {
+	if !caseInsensitive {
+		_, ok := syncableSpawnEnvKeys[key]
+		return key, ok
+	}
+	upper := strings.ToUpper(key)
+	_, ok := syncableSpawnEnvKeys[upper]
+	return upper, ok
+}
+
 // collectSyncableSpawnEnv extracts allowlisted spawn environment entries from
 // environ on the client side, skipping malformed entries or blank PATH values.
 func collectSyncableSpawnEnv(environ []string) []string {
 	if len(environ) == 0 {
 		return nil
 	}
+	caseInsensitive := runtime.GOOS == "windows"
 	out := make([]string, 0, len(syncableSpawnEnvKeys))
 	indexByKey := make(map[string]int, len(syncableSpawnEnvKeys))
 	for _, kv := range environ {
@@ -76,17 +89,18 @@ func collectSyncableSpawnEnv(environ []string) []string {
 			continue
 		}
 		key := kv[:idx]
-		if _, ok := syncableSpawnEnvKeys[key]; !ok {
+		normKey, ok := isSyncableEnvKey(key, caseInsensitive)
+		if !ok {
 			continue
 		}
 		val := kv[idx+1:]
-		if key == "PATH" && strings.TrimSpace(val) == "" {
+		if normKey == "PATH" && strings.TrimSpace(val) == "" {
 			continue
 		}
-		if pos, exists := indexByKey[key]; exists {
+		if pos, exists := indexByKey[normKey]; exists {
 			out[pos] = kv
 		} else if len(out) < maxSyncableSpawnEnvEntries {
-			indexByKey[key] = len(out)
+			indexByKey[normKey] = len(out)
 			out = append(out, kv)
 		}
 	}
@@ -104,6 +118,7 @@ func validateSyncableSpawnEnv(entries []string) ([]string, error) {
 	if len(entries) == 0 {
 		return nil, nil
 	}
+	caseInsensitive := runtime.GOOS == "windows"
 	out := make([]string, 0, len(entries))
 	indexByKey := make(map[string]int, len(entries))
 	for _, kv := range entries {
@@ -118,17 +133,18 @@ func validateSyncableSpawnEnv(entries []string) ([]string, error) {
 			return nil, fmt.Errorf("invalid spawn_env format %q: expected KEY=VALUE", kv)
 		}
 		key := kv[:idx]
-		if _, ok := syncableSpawnEnvKeys[key]; !ok {
+		normKey, ok := isSyncableEnvKey(key, caseInsensitive)
+		if !ok {
 			return nil, fmt.Errorf("disallowed spawn_env key %q", key)
 		}
 		val := kv[idx+1:]
-		if key == "PATH" && strings.TrimSpace(val) == "" {
+		if normKey == "PATH" && strings.TrimSpace(val) == "" {
 			continue
 		}
-		if pos, exists := indexByKey[key]; exists {
+		if pos, exists := indexByKey[normKey]; exists {
 			out[pos] = kv
 		} else {
-			indexByKey[key] = len(out)
+			indexByKey[normKey] = len(out)
 			out = append(out, kv)
 		}
 	}
@@ -138,15 +154,14 @@ func validateSyncableSpawnEnv(entries []string) ([]string, error) {
 // stripSyncableProxyEnv returns a copy of entries with all allowlisted proxy
 // variables removed while strictly preserving PATH and all non-proxy variables.
 func stripSyncableProxyEnv(entries []string) []string {
+	caseInsensitive := runtime.GOOS == "windows"
 	out := make([]string, 0, len(entries))
 	for _, kv := range entries {
 		idx := strings.IndexByte(kv, '=')
 		if idx > 0 {
 			key := kv[:idx]
-			if key != "PATH" {
-				if _, ok := syncableSpawnEnvKeys[key]; ok {
-					continue
-				}
+			if normKey, ok := isSyncableEnvKey(key, caseInsensitive); ok && normKey != "PATH" {
+				continue
 			}
 		}
 		out = append(out, kv)
@@ -472,35 +487,10 @@ func defaultAgentEnvOverrides(agentType string, baseEnv, overrides []string) []s
 }
 
 func hasNonEmptyEnvKey(entries []string, key string) bool {
-	prefix := key + "="
-	found := false
-	for _, kv := range entries {
-		if strings.HasPrefix(kv, prefix) {
-			found = strings.TrimSpace(kv[len(prefix):]) != ""
-		}
-	}
-	return found
+	val, ok := procutil.LookupEnv(entries, key)
+	return ok && strings.TrimSpace(val) != ""
 }
 
 func mergeEnv(base, overrides []string) []string {
-	result := make([]string, 0, len(base)+len(overrides))
-	indexByKey := make(map[string]int, len(base)+len(overrides))
-	apply := func(entries []string) {
-		for _, kv := range entries {
-			idx := strings.IndexByte(kv, '=')
-			if idx <= 0 {
-				continue
-			}
-			key := kv[:idx]
-			if pos, exists := indexByKey[key]; exists {
-				result[pos] = kv
-			} else {
-				indexByKey[key] = len(result)
-				result = append(result, kv)
-			}
-		}
-	}
-	apply(base)
-	apply(overrides)
-	return result
+	return procutil.MergeEnv(base, overrides)
 }
