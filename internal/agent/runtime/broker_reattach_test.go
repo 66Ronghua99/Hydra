@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -876,6 +877,9 @@ type brokerTestEnv struct {
 
 func startBrokerTestEnv(t *testing.T) *brokerTestEnv {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("runtime-broker UDS tests are Unix-only")
+	}
 	// Isolate broker tests from inherited Hydra Bot runtime environment variables
 	// (e.g. when `go test` runs inside an autonomous Bot session).
 	for _, k := range []string{
@@ -1617,6 +1621,9 @@ func TestCodexMidTurnRestartAndApprovalSurvives(t *testing.T) {
 }
 
 func TestBrokerAttachExistingDoesNotSpawnWhenAbsent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("runtime-broker UDS tests are Unix-only")
+	}
 	baseDir, err := os.MkdirTemp("/tmp", "actrl-nobrk-*")
 	if err != nil {
 		t.Fatalf("MkdirTemp: %v", err)

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -50,6 +51,9 @@ done
 //  3. The next ListCatalog("codex") spawns the new binary from the updated PATH
 //     and returns the new version's model list.
 func TestAttachExistingRetiresIdleChangedBinaryProcAndPreservesActiveSession(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("runtime-broker UDS tests are Unix-only")
+	}
 	root, err := os.MkdirTemp("/tmp", "hb-env-")
 	if err != nil {
 		t.Fatalf("mkdtemp: %v", err)

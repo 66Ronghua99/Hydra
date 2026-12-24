@@ -7,12 +7,16 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
 
 func makeShortTempDir(t *testing.T) string {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix UDS / POSIX sh stub test")
+	}
 	dir, err := os.MkdirTemp("/tmp", "hts-*")
 	if err != nil {
 		t.Fatalf("MkdirTemp: %v", err)
@@ -262,6 +266,9 @@ exit 1
 }
 
 func TestEnsurePrivateDirAndBuildRootlessDaemonArgs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("rootless Unix tailscaled daemon test is Unix-only")
+	}
 	base, err := os.MkdirTemp("/tmp", "hts-priv-*")
 	if err != nil {
 		t.Fatalf("MkdirTemp: %v", err)
@@ -355,6 +362,9 @@ func TestSanitizedSubprocessEnvAndTailscaleClientStripsSecrets(t *testing.T) {
 	}
 	if !strings.Contains(joined, "\nHYDRA_SAFE_TEST_VAR=keep-me\n") {
 		t.Fatalf("SanitizedSubprocessEnv unexpectedly stripped non-secret env var")
+	}
+	if runtime.GOOS == "windows" {
+		return
 	}
 
 	base, err := os.MkdirTemp("/tmp", "hts-env-*")

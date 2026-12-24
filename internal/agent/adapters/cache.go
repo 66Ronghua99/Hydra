@@ -23,12 +23,25 @@ func NewFileStatKey(filePath string, info os.FileInfo) (FileStatKey, bool) {
 	if info == nil || !info.Mode().IsRegular() {
 		return FileStatKey{}, false
 	}
+	clean := filepath.Clean(filePath)
 	return FileStatKey{
-		Path:            filepath.Clean(filePath),
+		Path:            clean,
 		Size:            info.Size(),
 		ModTimeUnixNano: info.ModTime().UnixNano(),
-		Inode:           fileInfoInode(info),
+		Inode:           FilePathInode(clean, info),
 	}, true
+}
+
+func windowsFileID(volSerial, indexHigh, indexLow uint32) uint64 {
+	fileIdx := (uint64(indexHigh) << 32) | uint64(indexLow)
+	if fileIdx == 0 && volSerial == 0 {
+		return 0
+	}
+	id := fileIdx ^ (uint64(volSerial) * 0x9e3779b97f4a7c15)
+	if id == 0 {
+		return 1
+	}
+	return id
 }
 
 // ValidateSessionFilePath performs a defensive Lstat/root check for direct
@@ -97,6 +110,34 @@ func SnapshotFileStat(info os.FileInfo) FileStatSnapshot {
 		Size:            info.Size(),
 		ModTimeUnixNano: info.ModTime().UnixNano(),
 		Inode:           fileInfoInode(info),
+	}
+}
+
+// SnapshotFileStatAt creates a FileStatSnapshot using filePath to resolve the
+// platform file identity (Unix inode or Windows NTFS file index).
+func SnapshotFileStatAt(filePath string, info os.FileInfo) FileStatSnapshot {
+	if info == nil || !info.Mode().IsRegular() {
+		return FileStatSnapshot{}
+	}
+	return FileStatSnapshot{
+		Exists:          true,
+		Size:            info.Size(),
+		ModTimeUnixNano: info.ModTime().UnixNano(),
+		Inode:           FilePathInode(filePath, info),
+	}
+}
+
+// SnapshotOpenFileStat creates a FileStatSnapshot using an already-open *os.File
+// handle to resolve the platform file identity without reopening the path.
+func SnapshotOpenFileStat(f *os.File, info os.FileInfo) FileStatSnapshot {
+	if info == nil || !info.Mode().IsRegular() {
+		return FileStatSnapshot{}
+	}
+	return FileStatSnapshot{
+		Exists:          true,
+		Size:            info.Size(),
+		ModTimeUnixNano: info.ModTime().UnixNano(),
+		Inode:           FileHandleInode(f, info),
 	}
 }
 

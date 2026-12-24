@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -220,6 +221,9 @@ func TestHelperBrokerServer(t *testing.T) {
 
 func makeShortTempDir(t *testing.T) string {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("runtime-broker UDS tests are Unix-only")
+	}
 	dir, err := os.MkdirTemp("/tmp", "actrl-b-*")
 	if err != nil {
 		t.Fatalf("MkdirTemp: %v", err)
@@ -331,16 +335,16 @@ func startTestServer(t *testing.T, opts Options) (*Server, string, <-chan struct
 }
 
 func TestHelpersAndPaths(t *testing.T) {
-	if got, want := DefaultSocketPath("/tmp/actrl-cfg"), "/tmp/actrl-cfg/run/runtime-broker-v1.sock"; got != want {
+	if got, want := DefaultSocketPath("/tmp/actrl-cfg"), filepath.Join("/tmp/actrl-cfg", "run", "runtime-broker-v1.sock"); got != want {
 		t.Fatalf("DefaultSocketPath = %q, want %q", got, want)
 	}
-	if got, want := DefaultLockPath("/tmp/actrl-cfg"), "/tmp/actrl-cfg/run/runtime-broker-v1.lock"; got != want {
+	if got, want := DefaultLockPath("/tmp/actrl-cfg"), filepath.Join("/tmp/actrl-cfg", "run", "runtime-broker-v1.lock"); got != want {
 		t.Fatalf("DefaultLockPath = %q, want %q", got, want)
 	}
 	if got, want := ProcID("agy", ""), "agy:"; got != want {
 		t.Fatalf("ProcID default agy = %q, want %q", got, want)
 	}
-	if got, want := ProcID("agy", "/abs/path/"), "agy:/abs/path"; got != want {
+	if got, want := ProcID("agy", "/abs/path/"), "agy:"+filepath.Clean("/abs/path/"); got != want {
 		t.Fatalf("ProcID isolated agy = %q, want %q", got, want)
 	}
 	if got, want := ProcID("codex", ""), "codex:"; got != want {

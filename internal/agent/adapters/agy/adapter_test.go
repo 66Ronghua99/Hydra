@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -145,18 +147,20 @@ func TestAgyDiscoverFiltersAllowedRootsAndSkipsUnreadable(t *testing.T) {
 		return tp
 	}
 
-	mkTranscript("conv-allowed", `{"type":"USER_INPUT","cwd":"`+allowedProj+`","content":"hello allowed"}`+"\n")
-	mkTranscript("conv-outside", `{"type":"USER_INPUT","project_path":"`+outsideProj+`","content":"hello outside"}`+"\n")
+	mkTranscript("conv-allowed", `{"type":"USER_INPUT","cwd":`+strconv.Quote(allowedProj)+`,"content":"hello allowed"}`+"\n")
+	mkTranscript("conv-outside", `{"type":"USER_INPUT","project_path":`+strconv.Quote(outsideProj)+`,"content":"hello outside"}`+"\n")
 	mkTranscript("conv-empty-cwd", `{"type":"USER_INPUT","content":"missing project path"}`+"\n")
-	unreadableTP := mkTranscript("conv-unreadable", `{"type":"USER_INPUT","cwd":"`+allowedProj+`","content":"unreadable"}`+"\n")
-	if err := os.Chmod(unreadableTP, 0o000); err != nil {
-		t.Fatalf("chmod unreadable: %v", err)
+	if runtime.GOOS != "windows" {
+		unreadableTP := mkTranscript("conv-unreadable", `{"type":"USER_INPUT","cwd":`+strconv.Quote(allowedProj)+`,"content":"unreadable"}`+"\n")
+		if err := os.Chmod(unreadableTP, 0o000); err != nil {
+			t.Fatalf("chmod unreadable: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(unreadableTP, 0o644) })
 	}
-	t.Cleanup(func() { _ = os.Chmod(unreadableTP, 0o644) })
 
 	// Symlink escape 1: transcript.jsonl points outside brainRoot.
 	outsideTranscript := filepath.Join(base, "outside", "escaped-transcript.jsonl")
-	if err := os.WriteFile(outsideTranscript, []byte(`{"type":"USER_INPUT","cwd":"`+allowedProj+`","content":"escaped file"}`+"\n"), 0o644); err != nil {
+	if err := os.WriteFile(outsideTranscript, []byte(`{"type":"USER_INPUT","cwd":`+strconv.Quote(allowedProj)+`,"content":"escaped file"}`+"\n"), 0o644); err != nil {
 		t.Fatalf("write outsideTranscript: %v", err)
 	}
 	symFileDir := filepath.Join(brainRoot, "conv-symlink-file", ".system_generated", "logs")
@@ -172,7 +176,7 @@ func TestAgyDiscoverFiltersAllowedRootsAndSkipsUnreadable(t *testing.T) {
 	if err := os.MkdirAll(outsideLogsDir, 0o755); err != nil {
 		t.Fatalf("mkdir outsideLogsDir: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(outsideLogsDir, "transcript.jsonl"), []byte(`{"type":"USER_INPUT","cwd":"`+allowedProj+`","content":"escaped logs"}`+"\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(outsideLogsDir, "transcript.jsonl"), []byte(`{"type":"USER_INPUT","cwd":`+strconv.Quote(allowedProj)+`,"content":"escaped logs"}`+"\n"), 0o644); err != nil {
 		t.Fatalf("write outsideLogsDir transcript: %v", err)
 	}
 	symLogsParent := filepath.Join(brainRoot, "conv-symlink-logs", ".system_generated")
@@ -188,7 +192,7 @@ func TestAgyDiscoverFiltersAllowedRootsAndSkipsUnreadable(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(outsideSysGen, "logs"), 0o755); err != nil {
 		t.Fatalf("mkdir outsideSysGen: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(outsideSysGen, "logs", "transcript.jsonl"), []byte(`{"type":"USER_INPUT","cwd":"`+allowedProj+`","content":"escaped sysgen"}`+"\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(outsideSysGen, "logs", "transcript.jsonl"), []byte(`{"type":"USER_INPUT","cwd":`+strconv.Quote(allowedProj)+`,"content":"escaped sysgen"}`+"\n"), 0o644); err != nil {
 		t.Fatalf("write outsideSysGen transcript: %v", err)
 	}
 	symSysGenParent := filepath.Join(brainRoot, "conv-symlink-sysgen")
@@ -231,6 +235,19 @@ func TestAgyDiscoverFiltersAllowedRootsAndSkipsUnreadable(t *testing.T) {
 }
 
 func TestAgyRunFollowUpAndNewSessionSecurityGuards(t *testing.T) {
+	defaultBin := "agy"
+	customBin := "/opt/bin/agy"
+	if runtime.GOOS == "windows" {
+		stubDir := t.TempDir()
+		defaultBin = filepath.Join(stubDir, "agy.exe")
+		customBin = filepath.Join(stubDir, "agy-custom.exe")
+		for _, p := range []string{defaultBin, customBin} {
+			if err := os.WriteFile(p, []byte("stub"), 0o755); err != nil {
+				t.Fatalf("write stub %s: %v", p, err)
+			}
+		}
+		t.Setenv("PATH", stubDir)
+	}
 	a := New(t.TempDir(), "agy")
 	ctx := context.Background()
 
@@ -276,7 +293,7 @@ func TestAgyRunFollowUpAndNewSessionSecurityGuards(t *testing.T) {
 	if slices.Contains(cmdDenied.Args, "--dangerously-skip-permissions") {
 		t.Fatalf("AllowFullAccess=false must never pass standalone skip-permissions flag: %v", cmdDenied.Args)
 	}
-	wantDenied := []string{"agy", "--resume", "conv-123", "-p=--dangerously-skip-permissions"}
+	wantDenied := []string{defaultBin, "--resume", "conv-123", "-p=--dangerously-skip-permissions"}
 	if !slices.Equal(cmdDenied.Args, wantDenied) {
 		t.Fatalf("unexpected RunFollowUp args: got %v want %v", cmdDenied.Args, wantDenied)
 	}
@@ -289,13 +306,13 @@ func TestAgyRunFollowUpAndNewSessionSecurityGuards(t *testing.T) {
 		PermissionMode: "full-access",
 		Policy: config.CLIPolicy{
 			AllowFullAccess: true,
-			BinaryPath:      "/opt/bin/agy",
+			BinaryPath:      customBin,
 		},
 	})
 	if err != nil {
 		t.Fatalf("RunFollowUp allowed full-access: %v", err)
 	}
-	wantAllowed := []string{"/opt/bin/agy", "--dangerously-skip-permissions", "--resume", "conv-123", "-p=go ahead"}
+	wantAllowed := []string{customBin, "--dangerously-skip-permissions", "--resume", "conv-123", "-p=go ahead"}
 	if !slices.Equal(cmdAllowed.Args, wantAllowed) {
 		t.Fatalf("unexpected RunFollowUp args when full-access allowed: got %v want %v", cmdAllowed.Args, wantAllowed)
 	}
@@ -318,7 +335,7 @@ func TestAgyRunFollowUpAndNewSessionSecurityGuards(t *testing.T) {
 	if slices.Contains(cmdNew.Args, "--dangerously-skip-permissions") {
 		t.Fatalf("AllowFullAccess=false must never pass standalone skip-permissions flag in RunNewSession: %v", cmdNew.Args)
 	}
-	wantNew := []string{"agy", "-p=--dangerously-skip-permissions"}
+	wantNew := []string{defaultBin, "-p=--dangerously-skip-permissions"}
 	if !slices.Equal(cmdNew.Args, wantNew) {
 		t.Fatalf("unexpected RunNewSession args: got %v want %v", cmdNew.Args, wantNew)
 	}
@@ -383,8 +400,8 @@ CREATE TABLE conversation_summaries (
 	last_modified_time TEXT NOT NULL DEFAULT ''
 );
 INSERT INTO conversation_summaries VALUES
-	('conv-human', 'Refactor Dashboard UI', '["file://`+filepath.ToSlash(projPath)+`"]', 'CASCADE_RUN_STATUS_IDLE', '', 0, '2026-12-11 02:05:00+00:00'),
-	('conv-subagent', 'Subagent Audit', '["file://`+filepath.ToSlash(projPath)+`"]', 'CASCADE_RUN_STATUS_RUNNING', 'conv-human', 1, '2026-12-11 02:06:00+00:00');
+	('conv-human', 'Refactor Dashboard UI', '[`+strconv.Quote(buildSQLiteFileURI(projPath, ""))+`]', 'CASCADE_RUN_STATUS_IDLE', '', 0, '2026-12-11 02:05:00+00:00'),
+	('conv-subagent', 'Subagent Audit', '[`+strconv.Quote(buildSQLiteFileURI(projPath, ""))+`]', 'CASCADE_RUN_STATUS_RUNNING', 'conv-human', 1, '2026-12-11 02:06:00+00:00');
 `)
 	_ = db.Close()
 	if err != nil {
@@ -654,7 +671,7 @@ func TestAgyDiscoverFallsBackToFullTranscriptWhenCompactMissing(t *testing.T) {
 		}
 	}
 	fullPath := filepath.Join(logDir, "transcript_full.jsonl")
-	if err := os.WriteFile(fullPath, []byte(`{"step_index":0,"type":"USER_INPUT","cwd":"`+proj+`","content":"only full transcript"}`+"\n"), 0o644); err != nil {
+	if err := os.WriteFile(fullPath, []byte(`{"step_index":0,"type":"USER_INPUT","cwd":`+strconv.Quote(proj)+`,"content":"only full transcript"}`+"\n"), 0o644); err != nil {
 		t.Fatalf("write full: %v", err)
 	}
 
@@ -772,7 +789,7 @@ func TestAgyDiscoverOrcaSessionsReadOnlyDedupAndWatchPruning(t *testing.T) {
 		depth                           int
 		mod                             string
 	}{
-		{id: "conv-shared", title: "Primary Shared", uris: `["file://` + proj + `"]`, status: "IDLE", mod: "2026-12-14T10:00:00Z"},
+		{id: "conv-shared", title: "Primary Shared", uris: `[` + strconv.Quote(buildSQLiteFileURI(proj, "")) + `]`, status: "IDLE", mod: "2026-12-14T10:00:00Z"},
 	})
 
 	// Orca hash-1 has a duplicate conv-shared (must lose to primary) + conv-orca-1 (with scratch URI first, allowed project second!)
@@ -802,8 +819,8 @@ func TestAgyDiscoverOrcaSessionsReadOnlyDedupAndWatchPruning(t *testing.T) {
 		depth                           int
 		mod                             string
 	}{
-		{id: "conv-shared", title: "Orca Dup", uris: `["file://` + proj + `"]`, status: "IDLE", mod: "2026-12-14T12:00:00Z"},
-		{id: "conv-orca-1", title: "Benchmark Planning", uris: `["file://` + scratchDir + `","file://` + proj + `"]`, status: "IDLE", mod: "2026-12-14T11:00:00Z"},
+		{id: "conv-shared", title: "Orca Dup", uris: `[` + strconv.Quote(buildSQLiteFileURI(proj, "")) + `]`, status: "IDLE", mod: "2026-12-14T12:00:00Z"},
+		{id: "conv-orca-1", title: "Benchmark Planning", uris: `[` + strconv.Quote(buildSQLiteFileURI(scratchDir, "")) + `,` + strconv.Quote(buildSQLiteFileURI(proj, "")) + `]`, status: "IDLE", mod: "2026-12-14T11:00:00Z"},
 	})
 
 	// Orca hash-2 has conv-orca-2
@@ -819,7 +836,7 @@ func TestAgyDiscoverOrcaSessionsReadOnlyDedupAndWatchPruning(t *testing.T) {
 		depth                           int
 		mod                             string
 	}{
-		{id: "conv-orca-2", title: "Second Orca", uris: `["file://` + proj + `"]`, status: "IDLE", mod: "2026-12-14T11:30:00Z"},
+		{id: "conv-orca-2", title: "Second Orca", uris: `[` + strconv.Quote(buildSQLiteFileURI(proj, "")) + `]`, status: "IDLE", mod: "2026-12-14T11:30:00Z"},
 	})
 
 	// Symlink escape inside orca root must be ignored.
@@ -829,7 +846,7 @@ func TestAgyDiscoverOrcaSessionsReadOnlyDedupAndWatchPruning(t *testing.T) {
 	}
 	if err := os.WriteFile(
 		filepath.Join(outside, "brain", "conv-evil", ".system_generated", "logs", "transcript.jsonl"),
-		[]byte(`{"step_index":0,"type":"USER_INPUT","cwd":"`+proj+`","content":"escape"}`+"\n"),
+		[]byte(`{"step_index":0,"type":"USER_INPUT","cwd":`+strconv.Quote(proj)+`,"content":"escape"}`+"\n"),
 		0o644,
 	); err != nil {
 		t.Fatalf("write evil: %v", err)
@@ -875,7 +892,7 @@ func TestAgyDiscoverOrcaSessionsReadOnlyDedupAndWatchPruning(t *testing.T) {
 		depth                           int
 		mod                             string
 	}{
-		{id: "conv-evil", title: "Evil DB Title", uris: `["file://` + proj + `"]`, status: "IDLE", mod: "2026-12-14T12:00:00Z"},
+		{id: "conv-evil", title: "Evil DB Title", uris: `[` + strconv.Quote(buildSQLiteFileURI(proj, "")) + `]`, status: "IDLE", mod: "2026-12-14T12:00:00Z"},
 	})
 	if err := os.Symlink(outsideDB, filepath.Join(orcaSymlinkInside, "conversation_summaries.db")); err != nil {
 		t.Fatalf("symlink db: %v", err)
@@ -956,7 +973,7 @@ func TestAgyParseCacheHitOverlaysHydrationInvalidationSecurityAndEviction(t *tes
 		`{"step_index":0,"type":"USER_INPUT","content":"hello A","created_at":"2026-12-14T10:00:00Z"}`,
 		`{"step_index":1,"type":"PLANNER_RESPONSE","content":"start <truncated 20 bytes>","truncated_fields":["content"],"created_at":"2026-12-14T10:00:05Z"}`,
 	}, "\n") + "\n"
-	compact2 := `{"step_index":0,"type":"USER_INPUT","content":"second","project_path":"` + proj1 + `","created_at":"2026-12-14T10:00:00Z"}` + "\n"
+	compact2 := `{"step_index":0,"type":"USER_INPUT","content":"second","project_path":` + strconv.Quote(proj1) + `,"created_at":"2026-12-14T10:00:00Z"}` + "\n"
 	if err := os.WriteFile(tp1, []byte(compact1), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -976,8 +993,8 @@ func TestAgyParseCacheHitOverlaysHydrationInvalidationSecurityAndEviction(t *tes
 		depth                           int
 		mod                             string
 	}{
-		{id: "conv-1", title: "Initial DB Title", uris: `["file://` + proj1 + `"]`, status: "RUNNING", mod: "2026-12-14T10:00:00Z"},
-		{id: "conv-2", title: "Second Title", uris: `["file://` + proj1 + `"]`, status: "IDLE", mod: "2026-12-14T10:00:00Z"},
+		{id: "conv-1", title: "Initial DB Title", uris: `[` + strconv.Quote(buildSQLiteFileURI(proj1, "")) + `]`, status: "RUNNING", mod: "2026-12-14T10:00:00Z"},
+		{id: "conv-2", title: "Second Title", uris: `[` + strconv.Quote(buildSQLiteFileURI(proj1, "")) + `]`, status: "IDLE", mod: "2026-12-14T10:00:00Z"},
 	})
 
 	currentNow := baseTime.Add(1 * time.Minute)
@@ -1048,7 +1065,7 @@ func TestAgyParseCacheHitOverlaysHydrationInvalidationSecurityAndEviction(t *tes
 	}
 	_, err = db.Exec(
 		`UPDATE conversation_summaries SET title = ?, workspace_uris = ?, status = ?, last_modified_time = ? WHERE conversation_id = ?`,
-		"Updated DB Title", `["file://`+proj2+`"]`, "ERROR", "2026-12-14T10:02:00Z", "conv-1",
+		"Updated DB Title", `[`+strconv.Quote(buildSQLiteFileURI(proj2, ""))+`]`, "ERROR", "2026-12-14T10:02:00Z", "conv-1",
 	)
 	_ = db.Close()
 	if err != nil {
@@ -1223,7 +1240,7 @@ func TestAgyParseCacheConcurrency(t *testing.T) {
 		t.Fatal(err)
 	}
 	tp := filepath.Join(logsDir, "transcript.jsonl")
-	fixture := `{"step_index":0,"type":"USER_INPUT","content":"hello","project_path":"` + proj + `","created_at":"2026-12-14T10:00:00Z"}` + "\n"
+	fixture := `{"step_index":0,"type":"USER_INPUT","content":"hello","project_path":` + strconv.Quote(proj) + `,"created_at":"2026-12-14T10:00:00Z"}` + "\n"
 	if err := os.WriteFile(tp, []byte(fixture), 0o644); err != nil {
 		t.Fatal(err)
 	}

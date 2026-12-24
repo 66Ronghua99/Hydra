@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -659,21 +660,31 @@ func TestListDirsSecurityAndMetadata(t *testing.T) {
 		t.Fatalf("expected ERR_NOT_FOUND for missing dir, got %v", rpcErr)
 	}
 
-	// 5. File viewer (ListTree, ReadFile, GitDiff) rejects "/" and relative project paths.
-	rootSvc := newTestService(t, "/")
-	if _, rpcErr := rootSvc.ListTree("/", "", false); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
-		t.Fatalf("expected ListTree('/') blocked with ERR_PATH_FORBIDDEN, got %v", rpcErr)
+	// 5. File viewer (ListTree, ReadFile, GitDiff) rejects filesystem root and relative project paths.
+	fsRoot := "/"
+	if runtime.GOOS == "windows" {
+		vol := filepath.VolumeName(root)
+		if vol == "" {
+			vol = "C:"
+		}
+		fsRoot = vol + `\`
+	}
+	rootSvc := newTestService(t, fsRoot)
+	if _, rpcErr := rootSvc.ListTree(fsRoot, "", false); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ListTree(%q) blocked with ERR_PATH_FORBIDDEN, got %v", fsRoot, rpcErr)
 	}
 	if _, rpcErr := rootSvc.ListTree("relative/proj", "", false); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
 		t.Fatalf("expected ListTree(relative) rejected with ERR_BAD_REQUEST, got %v", rpcErr)
 	}
-	// ListDirs('/') is allowed and omits sensitive system dirs (/etc, /dev, /proc, /sys).
-	if fsRootResp, rpcErr := rootSvc.ListDirs("/", false); rpcErr != nil {
-		t.Fatalf("expected ListDirs('/') allowed under '/', got %v", rpcErr)
-	} else {
-		for _, e := range fsRootResp.Entries {
-			if e.Name == "etc" || e.Name == "dev" || e.Name == "proc" || e.Name == "sys" {
-				t.Fatalf("ListDirs('/') leaked sensitive system dir %q", e.Name)
+	// ListDirs('/') is allowed on Unix and omits sensitive system dirs (/etc, /dev, /proc, /sys).
+	if runtime.GOOS != "windows" {
+		if fsRootResp, rpcErr := rootSvc.ListDirs("/", false); rpcErr != nil {
+			t.Fatalf("expected ListDirs('/') allowed under '/', got %v", rpcErr)
+		} else {
+			for _, e := range fsRootResp.Entries {
+				if e.Name == "etc" || e.Name == "dev" || e.Name == "proc" || e.Name == "sys" {
+					t.Fatalf("ListDirs('/') leaked sensitive system dir %q", e.Name)
+				}
 			}
 		}
 	}
@@ -699,6 +710,9 @@ func TestListDirsSecurityAndMetadata(t *testing.T) {
 		t.Fatalf("mkdir fakehome/.ssh: %v", err)
 	}
 	t.Setenv("HOME", fakeHome)
+	if runtime.GOOS == "windows" {
+		t.Setenv("USERPROFILE", fakeHome)
+	}
 	tildeResp, rpcErr := svc.ListDirs("~/work", false)
 	if rpcErr != nil || !strings.HasSuffix(tildeResp.CurrentPath, filepath.Join("fakehome", "work")) {
 		t.Fatalf("expected ListDirs('~/work') to resolve fakehome/work, got %+v err=%v", tildeResp, rpcErr)
@@ -1086,8 +1100,16 @@ func TestListDirsUnrestrictedRootWarningAndAdditiveGlobs(t *testing.T) {
 		t.Fatalf("expected UnrestrictedRootWarning=false for scoped root, got true")
 	}
 
-	// Root "/" in allowed_roots: UnrestrictedRootWarning must be true.
-	unrestrictedSvc := newTestService(t, string(filepath.Separator))
+	// Filesystem root in allowed_roots: UnrestrictedRootWarning must be true.
+	fsRoot := string(filepath.Separator)
+	if runtime.GOOS == "windows" {
+		vol := filepath.VolumeName(root)
+		if vol == "" {
+			vol = "C:"
+		}
+		fsRoot = vol + `\`
+	}
+	unrestrictedSvc := newTestService(t, fsRoot)
 	uResp, rpcErr := unrestrictedSvc.ListDirs(root, false)
 	if rpcErr != nil {
 		t.Fatalf("ListDirs(unrestricted): %v", rpcErr)

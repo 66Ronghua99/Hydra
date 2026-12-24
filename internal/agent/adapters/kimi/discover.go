@@ -129,7 +129,7 @@ func checkNoSymlinkDirs(walkBase, wireDir string, verified map[string]bool) (uin
 		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 			return 0, false
 		}
-		return adapters.FileInfoInode(info), true
+		return adapters.FilePathInode(walkBase, info), true
 	}
 	pos := len(walkBase)
 	if pos >= len(wireDir) || wireDir[pos] != os.PathSeparator {
@@ -157,7 +157,7 @@ func checkNoSymlinkDirs(walkBase, wireDir string, verified map[string]bool) (uin
 			return 0, false
 		}
 		if isLeaf {
-			leafInode = adapters.FileInfoInode(info)
+			leafInode = adapters.FilePathInode(cur, info)
 		} else {
 			verified[cur] = true
 		}

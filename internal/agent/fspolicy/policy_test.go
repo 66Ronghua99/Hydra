@@ -52,13 +52,21 @@ func TestHostHardDenyVsRepoHydraBots(t *testing.T) {
 		t.Fatalf("symlink hydra: %v", err)
 	}
 
-	// Even with unrestricted "/" root, host hard-deny paths must be blocked.
+	// Even with unrestricted filesystem root, host hard-deny paths must be blocked.
+	fsRoot := string(filepath.Separator)
+	if runtime.GOOS == "windows" {
+		vol := filepath.VolumeName(home)
+		if vol == "" {
+			vol = "C:"
+		}
+		fsRoot = vol + `\`
+	}
 	p := New(Options{
-		AllowedRoots: []string{string(filepath.Separator)},
+		AllowedRoots: []string{fsRoot},
 		HomeDir:      home,
 	})
 	if !p.HasUnrestrictedRoot() {
-		t.Fatalf("expected HasUnrestrictedRoot() == true for '/'")
+		t.Fatalf("expected HasUnrestrictedRoot() == true for %q", fsRoot)
 	}
 
 	for _, denied := range hostSensitive {

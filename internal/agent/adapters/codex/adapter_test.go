@@ -4,7 +4,9 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -160,21 +162,23 @@ func TestCodexDiscoverFiltersAllowedRootsAndSkipsUnreadable(t *testing.T) {
 		}
 	}
 
-	write(allowedFile, `{"type":"session_meta","payload":{"session_id":"s-allowed","cwd":"`+allowedProj+`"}}`+"\n"+
+	write(allowedFile, `{"type":"session_meta","payload":{"session_id":"s-allowed","cwd":`+strconv.Quote(allowedProj)+`}}`+"\n"+
 		`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}`+"\n")
-	write(outsideFile, `{"type":"session_meta","payload":{"session_id":"s-outside","cwd":"`+outsideProj+`"}}`+"\n"+
+	write(outsideFile, `{"type":"session_meta","payload":{"session_id":"s-outside","cwd":`+strconv.Quote(outsideProj)+`}}`+"\n"+
 		`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"secret"}]}}`+"\n")
 	write(emptyCWDFile, `{"type":"session_meta","payload":{"session_id":"s-empty-cwd","cwd":""}}`+"\n"+
 		`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"no cwd"}]}}`+"\n")
 	write(corruptFile, `{not valid json at all`+"\n")
-	write(unreadableFile, `{"type":"session_meta","payload":{"session_id":"s-unreadable","cwd":"`+allowedProj+`"}}`+"\n")
-	if err := os.Chmod(unreadableFile, 0o000); err != nil {
-		t.Fatalf("chmod unreadable: %v", err)
+	if runtime.GOOS != "windows" {
+		write(unreadableFile, `{"type":"session_meta","payload":{"session_id":"s-unreadable","cwd":`+strconv.Quote(allowedProj)+`}}`+"\n")
+		if err := os.Chmod(unreadableFile, 0o000); err != nil {
+			t.Fatalf("chmod unreadable: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(unreadableFile, 0o644) })
 	}
-	t.Cleanup(func() { _ = os.Chmod(unreadableFile, 0o644) })
 
 	// Symlink inside sessionsRoot pointing outside sessionsRoot must be blocked even if cwd is allowed.
-	write(outsideSessionTarget, `{"type":"session_meta","payload":{"session_id":"s-symlink-escape","cwd":"`+allowedProj+`"}}`+"\n"+
+	write(outsideSessionTarget, `{"type":"session_meta","payload":{"session_id":"s-symlink-escape","cwd":`+strconv.Quote(allowedProj)+`}}`+"\n"+
 		`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"escaped"}]}}`+"\n")
 	if err := os.Symlink(outsideSessionTarget, filepath.Join(sessionsRoot, "escape.jsonl")); err != nil {
 		t.Fatalf("symlink escape: %v", err)
@@ -207,6 +211,19 @@ func TestCodexDiscoverFiltersAllowedRootsAndSkipsUnreadable(t *testing.T) {
 }
 
 func TestCodexRunFollowUpAndNewSessionSecurityGuards(t *testing.T) {
+	defaultBin := "codex"
+	customBin := "/usr/local/bin/codex-custom"
+	if runtime.GOOS == "windows" {
+		stubDir := t.TempDir()
+		defaultBin = filepath.Join(stubDir, "codex.exe")
+		customBin = filepath.Join(stubDir, "codex-custom.exe")
+		for _, p := range []string{defaultBin, customBin} {
+			if err := os.WriteFile(p, []byte("stub"), 0o755); err != nil {
+				t.Fatalf("write stub %s: %v", p, err)
+			}
+		}
+		t.Setenv("PATH", stubDir)
+	}
 	a := New(t.TempDir(), "codex")
 	ctx := context.Background()
 
@@ -253,7 +270,7 @@ func TestCodexRunFollowUpAndNewSessionSecurityGuards(t *testing.T) {
 	if slices.Contains(cmdDenied.Args, "--dangerously-bypass-approvals-and-sandbox") {
 		t.Fatalf("AllowFullAccess=false must never pass bypass flag: %v", cmdDenied.Args)
 	}
-	wantDenied := []string{"codex", "exec", "--sandbox", "workspace-write", "resume", "--", "codex-s1", "-flag-looking-prompt"}
+	wantDenied := []string{defaultBin, "exec", "--sandbox", "workspace-write", "resume", "--", "codex-s1", "-flag-looking-prompt"}
 	if !slices.Equal(cmdDenied.Args, wantDenied) {
 		t.Fatalf("unexpected args when AllowFullAccess=false: got %v want %v", cmdDenied.Args, wantDenied)
 	}
@@ -266,13 +283,13 @@ func TestCodexRunFollowUpAndNewSessionSecurityGuards(t *testing.T) {
 		PermissionMode: "full-access",
 		Policy: config.CLIPolicy{
 			AllowFullAccess: true,
-			BinaryPath:      "/usr/local/bin/codex-custom",
+			BinaryPath:      customBin,
 		},
 	})
 	if err != nil {
 		t.Fatalf("RunFollowUp allowed full-access: %v", err)
 	}
-	wantAllowed := []string{"/usr/local/bin/codex-custom", "exec", "--dangerously-bypass-approvals-and-sandbox", "resume", "--", "codex-s1", "ship it"}
+	wantAllowed := []string{customBin, "exec", "--dangerously-bypass-approvals-and-sandbox", "resume", "--", "codex-s1", "ship it"}
 	if !slices.Equal(cmdAllowed.Args, wantAllowed) {
 		t.Fatalf("unexpected args when AllowFullAccess=true: got %v want %v", cmdAllowed.Args, wantAllowed)
 	}
@@ -288,7 +305,7 @@ func TestCodexRunFollowUpAndNewSessionSecurityGuards(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunNewSession: %v", err)
 	}
-	wantNew := []string{"codex", "exec", "--sandbox", "workspace-write", "--", "--dangerously-bypass-approvals-and-sandbox"}
+	wantNew := []string{defaultBin, "exec", "--sandbox", "workspace-write", "--", "--dangerously-bypass-approvals-and-sandbox"}
 	if !slices.Equal(cmdNew.Args, wantNew) {
 		t.Fatalf("unexpected RunNewSession args: got %v want %v", cmdNew.Args, wantNew)
 	}
@@ -438,12 +455,12 @@ func TestCodexParseCacheHitInvalidationEvictionAndRunningTransition(t *testing.T
 	p1 := filepath.Join(sessionsRoot, "rollout-1.jsonl")
 	p2 := filepath.Join(sessionsRoot, "rollout-2.jsonl")
 	line1 := strings.Join([]string{
-		`{"type":"session_meta","timestamp":"2026-12-02T10:00:00Z","payload":{"session_id":"c1","cwd":"` + projDir + `"}}`,
+		`{"type":"session_meta","timestamp":"2026-12-02T10:00:00Z","payload":{"session_id":"c1","cwd":` + strconv.Quote(projDir) + `}}`,
 		`{"type":"event_msg","timestamp":"2026-12-02T10:00:01Z","payload":{"type":"task_started"}}`,
 		`{"type":"response_item","timestamp":"2026-12-02T10:00:02Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello A"}]}}`,
 	}, "\n") + "\n"
 	line2 := strings.Join([]string{
-		`{"type":"session_meta","timestamp":"2026-12-02T10:00:00Z","payload":{"session_id":"c2","cwd":"` + projDir + `"}}`,
+		`{"type":"session_meta","timestamp":"2026-12-02T10:00:00Z","payload":{"session_id":"c2","cwd":` + strconv.Quote(projDir) + `}}`,
 		`{"type":"response_item","timestamp":"2026-12-02T10:00:02Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"second"}]}}`,
 	}, "\n") + "\n"
 	if err := os.WriteFile(p1, []byte(line1), 0o644); err != nil {
@@ -633,7 +650,7 @@ func TestCodexParseCacheConcurrency(t *testing.T) {
 	}
 	sf := filepath.Join(sessionsRoot, "rollout-race.jsonl")
 	base := strings.Join([]string{
-		`{"type":"session_meta","timestamp":"2026-12-02T10:00:00Z","payload":{"session_id":"race-1","cwd":"` + projDir + `"}}`,
+		`{"type":"session_meta","timestamp":"2026-12-02T10:00:00Z","payload":{"session_id":"race-1","cwd":` + strconv.Quote(projDir) + `}}`,
 		`{"type":"response_item","timestamp":"2026-12-02T10:00:02Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}`,
 	}, "\n") + "\n"
 	if err := os.WriteFile(sf, []byte(base), 0o644); err != nil {
@@ -847,35 +864,35 @@ func TestCodexSubagentForkedSessionMetaDoesNotCollideWithParent(t *testing.T) {
 
 	// Root human vscode session.
 	write("rollout-2026-03-29T10-26-05-root-1.jsonl",
-		`{"type":"session_meta","timestamp":"2026-03-29T10:26:05Z","payload":{"id":"root-1","cwd":"`+projDir+`","source":"vscode"}}`,
+		`{"type":"session_meta","timestamp":"2026-03-29T10:26:05Z","payload":{"id":"root-1","cwd":`+strconv.Quote(projDir)+`,"source":"vscode"}}`,
 		`{"type":"response_item","timestamp":"2026-03-29T10:26:06Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Root prompt"}]}}`,
 		`{"type":"response_item","timestamp":"2026-03-29T10:26:07Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Root answer"}]}}`,
 	)
 	// Depth-1 forked subagent carrying its own session_meta on line 1 and parent vscode session_meta on line 2.
 	write("rollout-2026-03-29T23-50-30-child-1.jsonl",
-		`{"type":"session_meta","timestamp":"2026-03-29T23:50:30Z","payload":{"id":"child-1","cwd":"`+projDir+`","source":{"subagent":{"thread_spawn":{"parent_thread_id":"root-1","depth":1}}}}}`,
-		`{"type":"session_meta","timestamp":"2026-03-29T10:26:05Z","payload":{"id":"root-1","cwd":"`+projDir+`","source":"vscode"}}`,
+		`{"type":"session_meta","timestamp":"2026-03-29T23:50:30Z","payload":{"id":"child-1","cwd":`+strconv.Quote(projDir)+`,"source":{"subagent":{"thread_spawn":{"parent_thread_id":"root-1","depth":1}}}}}`,
+		`{"type":"session_meta","timestamp":"2026-03-29T10:26:05Z","payload":{"id":"root-1","cwd":`+strconv.Quote(projDir)+`,"source":"vscode"}}`,
 		`{"type":"response_item","timestamp":"2026-03-29T23:50:31Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Child answer"}]}}`,
 	)
 	// Depth-2 forked subagent carrying child + parent + root session_meta chain.
 	write("rollout-2026-03-29T23-51-03-grandchild-1.jsonl",
-		`{"type":"session_meta","timestamp":"2026-03-29T23:51:03Z","payload":{"id":"grandchild-1","cwd":"`+projDir+`","source":{"subagent":{"thread_spawn":{"parent_thread_id":"child-1","depth":2}}}}}`,
-		`{"type":"session_meta","timestamp":"2026-03-29T23:50:30Z","payload":{"id":"child-1","cwd":"`+projDir+`","source":{"subagent":{"thread_spawn":{"parent_thread_id":"root-1","depth":1}}}}}`,
-		`{"type":"session_meta","timestamp":"2026-03-29T10:26:05Z","payload":{"id":"root-1","cwd":"`+projDir+`","source":"vscode"}}`,
+		`{"type":"session_meta","timestamp":"2026-03-29T23:51:03Z","payload":{"id":"grandchild-1","cwd":`+strconv.Quote(projDir)+`,"source":{"subagent":{"thread_spawn":{"parent_thread_id":"child-1","depth":2}}}}}`,
+		`{"type":"session_meta","timestamp":"2026-03-29T23:50:30Z","payload":{"id":"child-1","cwd":`+strconv.Quote(projDir)+`,"source":{"subagent":{"thread_spawn":{"parent_thread_id":"root-1","depth":1}}}}}`,
+		`{"type":"session_meta","timestamp":"2026-03-29T10:26:05Z","payload":{"id":"root-1","cwd":`+strconv.Quote(projDir)+`,"source":"vscode"}}`,
 		`{"type":"response_item","timestamp":"2026-03-29T23:51:04Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Grandchild answer"}]}}`,
 	)
 	// Newer Codex exec parent + review subagent where child payload.session_id == parent_thread_id.
 	write("rollout-2026-12-11T11-34-40-parent-exec-1.jsonl",
-		`{"type":"session_meta","timestamp":"2026-12-11T11:34:40Z","payload":{"id":"parent-exec-1","session_id":"parent-exec-1","cwd":"`+projDir+`","source":"exec"}}`,
+		`{"type":"session_meta","timestamp":"2026-12-11T11:34:40Z","payload":{"id":"parent-exec-1","session_id":"parent-exec-1","cwd":`+strconv.Quote(projDir)+`,"source":"exec"}}`,
 		`{"type":"response_item","timestamp":"2026-12-11T11:34:41Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Exec answer"}]}}`,
 	)
 	write("rollout-2026-12-11T11-34-41-review-1.jsonl",
-		`{"type":"session_meta","timestamp":"2026-12-11T11:34:41Z","payload":{"id":"review-1","session_id":"parent-exec-1","parent_thread_id":"parent-exec-1","cwd":"`+projDir+`","source":{"subagent":"review"}}}`,
+		`{"type":"session_meta","timestamp":"2026-12-11T11:34:41Z","payload":{"id":"review-1","session_id":"parent-exec-1","parent_thread_id":"parent-exec-1","cwd":`+strconv.Quote(projDir)+`,"source":{"subagent":"review"}}}`,
 		`{"type":"response_item","timestamp":"2026-12-11T11:34:42Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Review findings"}]}}`,
 	)
 	// Subagent identified solely via parent_thread_id even if source is a plain string.
 	write("rollout-2026-12-11T11-35-00-parent-ref-1.jsonl",
-		`{"type":"session_meta","timestamp":"2026-12-11T11:35:00Z","payload":{"id":"parent-ref-1","parent_thread_id":"root-1","cwd":"`+projDir+`","source":"cli"}}`,
+		`{"type":"session_meta","timestamp":"2026-12-11T11:35:00Z","payload":{"id":"parent-ref-1","parent_thread_id":"root-1","cwd":`+strconv.Quote(projDir)+`,"source":"cli"}}`,
 		`{"type":"response_item","timestamp":"2026-12-11T11:35:01Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Child via parent_thread_id"}]}}`,
 	)
 

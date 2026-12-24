@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -65,9 +66,11 @@ func TestLinuxFileAgyBackendUnifiedAndLegacy(t *testing.T) {
 	if err != nil || got == nil || got.Format != StorageFormatLegacy {
 		t.Fatalf("expected legacy payload, got %+v err=%v", got, err)
 	}
-	info, err := os.Stat(b.legacyPath())
-	if err != nil || info.Mode().Perm() != 0o600 {
-		t.Fatalf("expected legacy file 0600, got mode=%v err=%v", info.Mode().Perm(), err)
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(b.legacyPath())
+		if err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("expected legacy file 0600, got mode=%v err=%v", info.Mode().Perm(), err)
+		}
 	}
 
 	// Switch to unified -> creates unified + 0-byte sentinel and removes legacy.
@@ -78,7 +81,7 @@ func TestLinuxFileAgyBackendUnifiedAndLegacy(t *testing.T) {
 		t.Fatalf("expected legacy file removed when activating unified")
 	}
 	sInfo, err := os.Stat(b.unifiedSessionPath())
-	if err != nil || sInfo.Size() != 0 || sInfo.Mode().Perm() != 0o600 {
+	if err != nil || sInfo.Size() != 0 || (runtime.GOOS != "windows" && sInfo.Mode().Perm() != 0o600) {
 		t.Fatalf("expected 0-byte 0600 unified sentinel, got size=%d mode=%v err=%v", sInfo.Size(), sInfo.Mode().Perm(), err)
 	}
 	got, err = b.ReadActive(ctx)
@@ -146,6 +149,9 @@ func TestMacOSKeychainAgyBackendUnifiedAndLegacy(t *testing.T) {
 }
 
 func TestSecurityKeychainStoreStdinOnlyZeroArgvExposure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("macOS security keychain test uses POSIX /bin/sh mock")
+	}
 	dir := t.TempDir()
 	argvLog := filepath.Join(dir, "argv.log")
 	stdinLog := filepath.Join(dir, "stdin.log")
@@ -240,6 +246,9 @@ func TestParseAgyMetadataAndDefensiveUsageJSON(t *testing.T) {
 }
 
 func TestAgyDriverLinuxProbeAndHeadlessLogin(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Linux agy driver test uses POSIX /bin/sh mock")
+	}
 	home := t.TempDir()
 	binDir := t.TempDir()
 	mockBin := filepath.Join(binDir, "agy")

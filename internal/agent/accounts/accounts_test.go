@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -72,14 +73,16 @@ func TestVaultPermissionsAutoImportBackfillAndSwitch(t *testing.T) {
 		t.Fatalf("unexpected auto-imported account: %+v", accA)
 	}
 
-	// Verify 0700 dir and 0600 file permissions in vault.
-	vInfo, err := os.Stat(vaultDir)
-	if err != nil || vInfo.Mode().Perm() != 0o700 {
-		t.Fatalf("expected vault dir 0700, got %v err=%v", vInfo.Mode().Perm(), err)
-	}
-	cInfo, err := os.Stat(filepath.Join(vaultDir, CLICodex, accA.AccountID, "credential.dat"))
-	if err != nil || cInfo.Mode().Perm() != 0o600 {
-		t.Fatalf("expected credential.dat 0600, got %v err=%v", cInfo.Mode().Perm(), err)
+	// Verify 0700 dir and 0600 file permissions in vault (POSIX mode bits on Unix; Windows uses Protected DACL).
+	if runtime.GOOS != "windows" {
+		vInfo, err := os.Stat(vaultDir)
+		if err != nil || vInfo.Mode().Perm() != 0o700 {
+			t.Fatalf("expected vault dir 0700, got %v err=%v", vInfo.Mode().Perm(), err)
+		}
+		cInfo, err := os.Stat(filepath.Join(vaultDir, CLICodex, accA.AccountID, "credential.dat"))
+		if err != nil || cInfo.Mode().Perm() != 0o600 {
+			t.Fatalf("expected credential.dat 0600, got %v err=%v", cInfo.Mode().Perm(), err)
+		}
 	}
 
 	// Add account B directly into vault.
@@ -159,6 +162,9 @@ func TestVaultPermissionsAutoImportBackfillAndSwitch(t *testing.T) {
 }
 
 func TestMacOSKeychainActiveTurnDeferralAndSerializedRestore(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX /bin/sh mock agy CLI script")
+	}
 	vaultDir := filepath.Join(t.TempDir(), "accounts")
 	home := t.TempDir()
 	binDir := t.TempDir()

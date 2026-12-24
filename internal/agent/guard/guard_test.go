@@ -560,6 +560,9 @@ func TestGuardRootFilesystemBlocksSensitiveDirectories(t *testing.T) {
 
 	base := t.TempDir()
 	t.Setenv("HOME", base)
+	if runtime.GOOS == "windows" {
+		t.Setenv("USERPROFILE", base)
+	}
 	projDir := filepath.Join(base, "work", "repo")
 	repoHydraBots := filepath.Join(projDir, ".hydra", "bots")
 	sshDir := filepath.Join(base, ".ssh")
@@ -575,11 +578,19 @@ func TestGuardRootFilesystemBlocksSensitiveDirectories(t *testing.T) {
 		t.Fatalf("symlink to .ssh: %v", err)
 	}
 
+	roots := config.DefaultAllowedRoots()
+	if runtime.GOOS == "windows" {
+		vol := filepath.VolumeName(base)
+		if vol == "" {
+			vol = "C:"
+		}
+		roots = []string{vol + `\`}
+	}
 	g, err := New(&config.Config{
 		MachineID:    "m_root",
 		OwnerPubKey:  crypto.EncodePublicKey(ownerPub),
 		Mode:         config.ModeControl,
-		AllowedRoots: config.DefaultAllowedRoots(),
+		AllowedRoots: roots,
 		EnabledCLIs:  []string{"codex"},
 	}, "")
 	if err != nil {
@@ -603,7 +614,14 @@ func TestGuardRootFilesystemBlocksSensitiveDirectories(t *testing.T) {
 		t.Fatalf("expected ValidateCLIAndPath to allow %s, got %v", projDir, rpcErr)
 	}
 
-	for _, blocked := range []string{sshDir, hydraDir, actrlDir, linkToSSH, "/etc"} {
+	sysBlocked := "/etc"
+	if runtime.GOOS == "windows" {
+		sysBlocked = os.Getenv("SystemRoot")
+		if sysBlocked == "" {
+			sysBlocked = `C:\Windows`
+		}
+	}
+	for _, blocked := range []string{sshDir, hydraDir, actrlDir, linkToSSH, sysBlocked} {
 		if g.IsPathAllowed(blocked) {
 			t.Fatalf("expected host sensitive path %q to be blocked under '/'", blocked)
 		}

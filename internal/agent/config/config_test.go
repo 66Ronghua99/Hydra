@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -409,9 +410,17 @@ func TestDefaultAllowedRootsAndSensitivePaths(t *testing.T) {
 		t.Fatalf("expected HasUnrestrictedRoot() == false for empty AllowedRoots")
 	}
 
-	// 2. Legacy explicit "/" config still boots with HasUnrestrictedRoot() == true.
+	// 2. Legacy explicit filesystem root config still boots with HasUnrestrictedRoot() == true.
+	fsRoot := "/"
+	if runtime.GOOS == "windows" {
+		vol := filepath.VolumeName(t.TempDir())
+		if vol == "" {
+			vol = "C:"
+		}
+		fsRoot = vol + `\`
+	}
 	legacyRootPath := filepath.Join(t.TempDir(), "legacy-root.yaml")
-	if err := os.WriteFile(legacyRootPath, []byte("hub_url: https://hub.example.com\nmachine_id: m_legacy_root\nallowed_roots:\n  - /\n"), 0o600); err != nil {
+	if err := os.WriteFile(legacyRootPath, []byte("hub_url: https://hub.example.com\nmachine_id: m_legacy_root\nallowed_roots:\n  - "+strconv.Quote(fsRoot)+"\n"), 0o600); err != nil {
 		t.Fatalf("write legacy root yaml: %v", err)
 	}
 	legacyLoaded, err := Load(legacyRootPath)
@@ -419,7 +428,7 @@ func TestDefaultAllowedRootsAndSensitivePaths(t *testing.T) {
 		t.Fatalf("Load legacy root yaml: %v", err)
 	}
 	if !legacyLoaded.HasUnrestrictedRoot() {
-		t.Fatalf("expected HasUnrestrictedRoot() == true for explicit '/' config, got roots=%v", legacyLoaded.AllowedRoots)
+		t.Fatalf("expected HasUnrestrictedRoot() == true for explicit %q config, got roots=%v", fsRoot, legacyLoaded.AllowedRoots)
 	}
 
 	// 3. Explicit AllowedRoots must be preserved.
@@ -597,6 +606,9 @@ func TestSelfUpdateConfigDefaultsAndCustomOverrides(t *testing.T) {
 func TestDefaultConfigDirFallback(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	if runtime.GOOS == "windows" {
+		t.Setenv("USERPROFILE", home)
+	}
 
 	wantHydra := filepath.Join(home, ".hydra")
 	if got := DefaultConfigDir(); got != wantHydra {

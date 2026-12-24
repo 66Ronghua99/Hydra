@@ -19,3 +19,9 @@ func FileInfoInode(info os.FileInfo) uint64 {
 }
 
 func fileInfoInode(info os.FileInfo) uint64 { return FileInfoInode(info) }
+
+// FilePathInode extracts the Unix inode directly from info without extra syscalls.
+func FilePathInode(_ string, info os.FileInfo) uint64 { return FileInfoInode(info) }
+
+// FileHandleInode extracts the Unix inode directly from info without extra syscalls.
+func FileHandleInode(_ *os.File, info os.FileInfo) uint64 { return FileInfoInode(info) }

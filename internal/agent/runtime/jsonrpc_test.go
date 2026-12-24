@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -199,17 +200,36 @@ func TestMergeEnvDeduplicatesAndPreservesCase(t *testing.T) {
 	if values["PATH"] != "/usr/bin" || values["HOME"] != "/Users/test" {
 		t.Fatalf("base env lost: %v", values)
 	}
-	if values["HTTP_PROXY"] != "http://127.0.0.1:9999" {
-		t.Fatalf("HTTP_PROXY = %q, want latest override http://127.0.0.1:9999", values["HTTP_PROXY"])
-	}
-	if values["http_proxy"] != "http://127.0.0.1:7890" {
-		t.Fatalf("http_proxy = %q, want http://127.0.0.1:7890", values["http_proxy"])
-	}
-	if values["HTTPS_PROXY"] != "http://127.0.0.1:7890" || values["ALL_PROXY"] != "http://127.0.0.1:7890" {
-		t.Fatalf("unexpected HTTPS_PROXY/ALL_PROXY: %v", values)
-	}
-	if values["NO_PROXY"] != "127.0.0.1,localhost,::1,hub.example.com" || values["no_proxy"] != "127.0.0.1,localhost,::1,hub.example.com" {
-		t.Fatalf("unexpected NO_PROXY/no_proxy: %v", values)
+	if runtime.GOOS == "windows" {
+		// Windows environment keys are case-insensitive: later HTTP_PROXY supersedes earlier http_proxy.
+		if got, ok := values["HTTP_PROXY"]; !ok || got != "http://127.0.0.1:9999" {
+			t.Fatalf("HTTP_PROXY = %q (ok=%v), want latest override http://127.0.0.1:9999", got, ok)
+		}
+		if _, dup := values["http_proxy"]; dup {
+			t.Fatalf("expected case-insensitive dedup of http_proxy on windows: %v", values)
+		}
+		if values["HTTPS_PROXY"] != "http://127.0.0.1:7890" && values["https_proxy"] != "http://127.0.0.1:7890" {
+			t.Fatalf("unexpected HTTPS_PROXY on windows: %v", values)
+		}
+		if values["ALL_PROXY"] != "http://127.0.0.1:7890" && values["all_proxy"] != "http://127.0.0.1:7890" {
+			t.Fatalf("unexpected ALL_PROXY on windows: %v", values)
+		}
+		if values["NO_PROXY"] != "127.0.0.1,localhost,::1,hub.example.com" && values["no_proxy"] != "127.0.0.1,localhost,::1,hub.example.com" {
+			t.Fatalf("unexpected NO_PROXY on windows: %v", values)
+		}
+	} else {
+		if values["HTTP_PROXY"] != "http://127.0.0.1:9999" {
+			t.Fatalf("HTTP_PROXY = %q, want latest override http://127.0.0.1:9999", values["HTTP_PROXY"])
+		}
+		if values["http_proxy"] != "http://127.0.0.1:7890" {
+			t.Fatalf("http_proxy = %q, want http://127.0.0.1:7890", values["http_proxy"])
+		}
+		if values["HTTPS_PROXY"] != "http://127.0.0.1:7890" || values["ALL_PROXY"] != "http://127.0.0.1:7890" {
+			t.Fatalf("unexpected HTTPS_PROXY/ALL_PROXY: %v", values)
+		}
+		if values["NO_PROXY"] != "127.0.0.1,localhost,::1,hub.example.com" || values["no_proxy"] != "127.0.0.1,localhost,::1,hub.example.com" {
+			t.Fatalf("unexpected NO_PROXY/no_proxy: %v", values)
+		}
 	}
 	if values["ACTRL_SOCK"] != "/tmp/control.sock" {
 		t.Fatalf("ACTRL_SOCK = %q, want /tmp/control.sock", values["ACTRL_SOCK"])

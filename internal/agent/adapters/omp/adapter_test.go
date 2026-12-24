@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -169,10 +171,10 @@ func TestOMPDiscoverFiltersAllowedRootsAndSymlinkEscape(t *testing.T) {
 		t.Fatalf("MkdirAll: %v", err)
 	}
 	writeFile(t, filepath.Join(allowedSub, "ok.jsonl"),
-		`{"type":"session","id":"ok-1","cwd":"`+allowedProj+`"}`+"\n"+
+		`{"type":"session","id":"ok-1","cwd":`+strconv.Quote(allowedProj)+`}`+"\n"+
 			`{"type":"message","message":{"role":"user","content":"in root"}}`+"\n")
 	writeFile(t, filepath.Join(allowedSub, "blocked.jsonl"),
-		`{"type":"session","id":"blocked-1","cwd":"`+disallowedProj+`"}`+"\n"+
+		`{"type":"session","id":"blocked-1","cwd":`+strconv.Quote(disallowedProj)+`}`+"\n"+
 			`{"type":"message","message":{"role":"user","content":"outside root"}}`+"\n")
 	writeFile(t, filepath.Join(allowedSub, "empty-cwd.jsonl"),
 		`{"type":"session","id":"empty-1","cwd":""}`+"\n"+
@@ -180,7 +182,7 @@ func TestOMPDiscoverFiltersAllowedRootsAndSymlinkEscape(t *testing.T) {
 
 	outsideSession := filepath.Join(outsideDir, "escape.jsonl")
 	writeFile(t, outsideSession,
-		`{"type":"session","id":"escape-1","cwd":"`+allowedProj+`"}`+"\n"+
+		`{"type":"session","id":"escape-1","cwd":`+strconv.Quote(allowedProj)+`}`+"\n"+
 			`{"type":"message","message":{"role":"user","content":"via symlink"}}`+"\n")
 	if err := os.Symlink(outsideSession, filepath.Join(allowedSub, "escape.jsonl")); err != nil {
 		t.Fatalf("Symlink: %v", err)
@@ -249,6 +251,19 @@ func TestOMPRunFollowUpAndNewSessionSecurity(t *testing.T) {
 	}
 
 	// AllowFullAccess=false must NEVER emit --approval-mode=yolo.
+	defaultBin := "omp"
+	customBin := "/usr/local/bin/omp-custom"
+	if runtime.GOOS == "windows" {
+		stubDir := t.TempDir()
+		defaultBin = filepath.Join(stubDir, "omp.exe")
+		customBin = filepath.Join(stubDir, "omp-custom.exe")
+		for _, p := range []string{defaultBin, customBin} {
+			if err := os.WriteFile(p, []byte("stub"), 0o755); err != nil {
+				t.Fatalf("write stub %s: %v", p, err)
+			}
+		}
+		t.Setenv("PATH", stubDir)
+	}
 	cmd, err := a.RunFollowUp(context.Background(), adapters.SessionRecord{
 		SessionID:   "omp-123",
 		ProjectPath: "/tmp/proj",
@@ -257,14 +272,14 @@ func TestOMPRunFollowUpAndNewSessionSecurity(t *testing.T) {
 		Policy: config.CLIPolicy{
 			DefaultPermission: "full-access",
 			AllowFullAccess:   false,
-			BinaryPath:        "/usr/local/bin/omp-custom",
+			BinaryPath:        customBin,
 		},
 	})
 	if err != nil {
 		t.Fatalf("RunFollowUp: %v", err)
 	}
 	wantArgs := []string{
-		"/usr/local/bin/omp-custom",
+		customBin,
 		"-p",
 		"--mode=json",
 		"--approval-mode=write",
@@ -312,7 +327,7 @@ func TestOMPRunFollowUpAndNewSessionSecurity(t *testing.T) {
 		t.Fatalf("RunNewSession: %v", err)
 	}
 	wantNewArgs := []string{
-		"omp",
+		defaultBin,
 		"-p",
 		"--mode=json",
 		"--approval-mode=write",
@@ -418,11 +433,11 @@ func TestOMPParseCacheHitInvalidationEvictionAndRunningTransition(t *testing.T) 
 	p1 := filepath.Join(sessionsRoot, "s1.jsonl")
 	p2 := filepath.Join(sessionsRoot, "s2.jsonl")
 	line1 := strings.Join([]string{
-		`{"type":"session","id":"omp-1","cwd":"` + projDir + `"}`,
+		`{"type":"session","id":"omp-1","cwd":` + strconv.Quote(projDir) + `}`,
 		`{"type":"message","timestamp":"2026-12-02T10:00:01Z","message":{"role":"user","content":"hello A"}}`,
 	}, "\n") + "\n"
 	line2 := strings.Join([]string{
-		`{"type":"session","id":"omp-2","cwd":"` + projDir + `"}`,
+		`{"type":"session","id":"omp-2","cwd":` + strconv.Quote(projDir) + `}`,
 		`{"type":"message","timestamp":"2026-12-02T10:00:01Z","message":{"role":"user","content":"second"}}`,
 		`{"type":"message","timestamp":"2026-12-02T10:00:02Z","message":{"role":"assistant","stopReason":"stop","content":"done"}}`,
 	}, "\n") + "\n"
@@ -575,7 +590,7 @@ func TestOMPParseCacheConcurrency(t *testing.T) {
 	}
 	p1 := filepath.Join(sessionsRoot, "s1.jsonl")
 	writeFile(t, p1, strings.Join([]string{
-		`{"type":"session","id":"omp-race","cwd":"` + projDir + `"}`,
+		`{"type":"session","id":"omp-race","cwd":` + strconv.Quote(projDir) + `}`,
 		`{"type":"message","timestamp":"2026-12-02T10:00:01Z","message":{"role":"user","content":"hi"}}`,
 	}, "\n")+"\n")
 

@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -45,8 +46,8 @@ func (a *Adapter) loadSummaryMetadata(ctx context.Context, rootDir, dbPath strin
 	if err != nil {
 		return nil
 	}
+	dbStat := adapters.SnapshotOpenFileStat(f, dbInfo)
 	_ = f.Close()
-	dbStat := adapters.SnapshotFileStat(dbInfo)
 	var walStat, journalStat adapters.FileStatSnapshot
 
 	// Also verify sibling SQLite WAL/SHM files (if present) are non-symlink regular files inside rootDir.
@@ -60,13 +61,13 @@ func (a *Adapter) loadSummaryMetadata(ctx context.Context, rootDir, dbPath strin
 			if serr != nil {
 				return nil
 			}
-			_ = sf.Close()
 			switch suffix {
 			case "-wal":
-				walStat = adapters.SnapshotFileStat(sInfo)
+				walStat = adapters.SnapshotOpenFileStat(sf, sInfo)
 			case "-journal":
-				journalStat = adapters.SnapshotFileStat(sInfo)
+				journalStat = adapters.SnapshotOpenFileStat(sf, sInfo)
 			}
+			_ = sf.Close()
 		}
 	}
 
@@ -196,7 +197,7 @@ func parseFileURIPathForOS(raw, goos string) (string, bool) {
 		}
 		return p, true
 	}
-	return filepath.Clean(p), true
+	return path.Clean(p), true
 }
 
 func workspacePaths(urisRaw string) []string {

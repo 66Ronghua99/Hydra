@@ -107,7 +107,7 @@ func TestHelperCodexAppServer(t *testing.T) {
 			_ = json.Unmarshal(env.Params, &p)
 			cwd := "/tmp"
 			if len(p.CWDs) > 0 && p.CWDs[0] != "" {
-				cwd = p.CWDs[0]
+				cwd = filepath.ToSlash(p.CWDs[0])
 			}
 			skills := []map[string]any{
 				{
