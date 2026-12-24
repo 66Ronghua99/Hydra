@@ -13,9 +13,11 @@ use crate::companion_state::{
     CompanionPreferences,
 };
 use crate::config::{read_config_summary, AgentConfigSummary};
+use crate::enroll_parse::ALLOWED_HUB_TRANSPORTS;
 use crate::security::{
     has_control_chars, hydra_home_dir, is_sandboxed_service_env, normalize_hub_origin,
-    sanitized_command, validate_allowed_root, validate_cli_arg,
+    sanitized_command, validate_allowed_root, validate_cli_arg, validate_pinned_hub_origin,
+    validate_proxy_url, zeroize_string,
 };
 use crate::service_install::query_hub_service_status;
 use crate::tailscale::{query_tailscale_status, TailscaleStatus};
@@ -48,6 +50,8 @@ pub struct ServiceStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnvironmentSnapshot {
     pub platform: String,
+    #[serde(default)]
+    pub hostname: String,
     pub tailscale: TailscaleStatus,
     pub hub_db: HubDbStatus,
     pub config: AgentConfigSummary,
@@ -70,6 +74,12 @@ pub struct WorkerEnrollRequest {
     pub pairing_token: String,
     pub machine_name: String,
     pub allowed_roots: Vec<String>,
+    #[serde(default)]
+    pub hub_transport: Option<String>,
+    #[serde(default)]
+    pub hub_proxy: Option<String>,
+    #[serde(default)]
+    pub tailscale_socket: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -648,6 +658,48 @@ fn current_uid_string() -> String {
         .unwrap_or_else(|| "501".to_string())
 }
 
+pub fn detect_local_hostname() -> String {
+    let sanitize = |raw: &str| -> Option<String> {
+        let trimmed = raw.trim().trim_end_matches(".local");
+        if trimmed.is_empty() || trimmed.starts_with('-') || has_control_chars(trimmed) {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    };
+
+    for key in ["COMPUTERNAME", "HOSTNAME"] {
+        if let Ok(val) = env::var(key) {
+            if let Some(clean) = sanitize(&val) {
+                return clean;
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        if let Ok(raw) = fs::read_to_string("/etc/hostname") {
+            if let Some(clean) = sanitize(&raw) {
+                return clean;
+            }
+        }
+        let bin = if Path::new("/bin/hostname").is_file() {
+            Path::new("/bin/hostname")
+        } else {
+            Path::new("hostname")
+        };
+        if let Ok(out) = sanitized_command(bin).arg("-s").output() {
+            if out.status.success() {
+                if let Some(clean) = sanitize(&String::from_utf8_lossy(&out.stdout)) {
+                    return clean;
+                }
+            }
+        }
+    }
+
+    String::new()
+}
+
 pub fn collect_environment_snapshot() -> Result<EnvironmentSnapshot, String> {
     let hydra_dir = hydra_home_dir()?;
     let config_path = hydra_dir.join("config.yaml");
@@ -704,6 +756,7 @@ pub fn collect_environment_snapshot() -> Result<EnvironmentSnapshot, String> {
 
     Ok(EnvironmentSnapshot {
         platform: env::consts::OS.to_string(),
+        hostname: detect_local_hostname(),
         tailscale,
         hub_db,
         config,
@@ -768,11 +821,23 @@ pub fn run_skills_subcommand(sub: &str) -> Result<CommandOutputSummary, String> 
     })
 }
 
+struct ZeroizeSecretGuard(String);
+
+impl Drop for ZeroizeSecretGuard {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.0);
+    }
+}
+
 /// Enrolls this desktop machine as a Hydra Worker by piping the pairing token STRICTLY via
-/// `agent-server enroll --token-file -` stdin (ZERO token in argv or child env).
-/// Enforces explicit human Owner PubKey Fingerprint match before invoking `agent-server`.
-pub fn enroll_worker(req: WorkerEnrollRequest) -> Result<CommandOutputSummary, String> {
-    let hub_origin = normalize_hub_origin(&req.hub_url)?;
+/// `agent-server enroll --token-file -` stdin (ZERO token in argv or child env, zeroized on drop).
+/// Enforces `[W-ENROLL-1]`: rejects non-loopback `http://`, embedded credentials, unrestricted
+/// workspace roots (`/` / `C:\` / UNC), and requires explicit human Owner PubKey Fingerprint match.
+pub fn enroll_worker(mut req: WorkerEnrollRequest) -> Result<CommandOutputSummary, String> {
+    let raw_token = std::mem::take(&mut req.pairing_token);
+    let token_guard = ZeroizeSecretGuard(raw_token);
+
+    let (hub_origin, _) = validate_pinned_hub_origin(&req.hub_url)?;
     let owner_fp = validate_cli_arg("owner_pubkey", &req.owner_pubkey)?;
     let confirmed_fp = validate_cli_arg("confirmed_owner_pubkey", &req.confirmed_owner_pubkey)?;
     if !owner_fp.eq_ignore_ascii_case(&confirmed_fp) {
@@ -782,9 +847,14 @@ pub fn enroll_worker(req: WorkerEnrollRequest) -> Result<CommandOutputSummary, S
         );
     }
 
-    let token = validate_cli_arg("pairing_token", &req.pairing_token)?;
+    let token_clean = ZeroizeSecretGuard(validate_cli_arg("pairing_token", &token_guard.0)?);
     let machine_name = if req.machine_name.trim().is_empty() {
-        "hydra-desktop".to_string()
+        let host = detect_local_hostname();
+        if host.is_empty() {
+            "hydra-desktop".to_string()
+        } else {
+            host
+        }
     } else {
         validate_cli_arg("machine_name", &req.machine_name)?
     };
@@ -797,26 +867,83 @@ pub fn enroll_worker(req: WorkerEnrollRequest) -> Result<CommandOutputSummary, S
         validated_roots.push(validate_allowed_root(root)?);
     }
 
+    let hub_transport = match req
+        .hub_transport
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let norm = validate_cli_arg("hub_transport", raw)?.to_ascii_lowercase();
+            if !ALLOWED_HUB_TRANSPORTS.contains(&norm.as_str()) {
+                return Err(format!(
+                    "Unsupported hub_transport '{norm}' (expected direct, proxy, or tailscale_uds)"
+                ));
+            }
+            if cfg!(windows) && norm == "tailscale_uds" {
+                return Err(
+                    "tailscale_uds transport is only supported on rootless Linux".to_string(),
+                );
+            }
+            Some(norm)
+        }
+        None => None,
+    };
+
+    let hub_proxy = match req
+        .hub_proxy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(validate_proxy_url(raw)?),
+        None => None,
+    };
+
+    let tailscale_socket = match req
+        .tailscale_socket
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(validate_cli_arg("tailscale_socket", raw)?),
+        None => None,
+    };
+
     let hydra_dir = hydra_home_dir()?;
     let agent_bin = find_hydra_binary("agent-server")
         .ok_or_else(|| "agent-server binary not found in PATH or ~/.local/bin".to_string())?;
 
+    let mut args = vec![
+        "enroll".to_string(),
+        "--hub".to_string(),
+        hub_origin,
+        "--owner-pubkey".to_string(),
+        owner_fp,
+        "--name".to_string(),
+        machine_name,
+        "--allowed-roots".to_string(),
+        validated_roots.join(","),
+        "--config-dir".to_string(),
+        hydra_dir.to_string_lossy().into_owned(),
+        "--token-file".to_string(),
+        "-".to_string(),
+    ];
+    if let Some(transport) = &hub_transport {
+        args.push("--hub-transport".to_string());
+        args.push(transport.clone());
+    }
+    if let Some(proxy) = &hub_proxy {
+        args.push("--hub-proxy".to_string());
+        args.push(proxy.clone());
+    }
+    if let Some(sock) = &tailscale_socket {
+        args.push("--tailscale-socket".to_string());
+        args.push(sock.clone());
+    }
+
     let mut child = sanitized_command_with_augmented_path(&agent_bin)
-        .args([
-            "enroll",
-            "--hub",
-            &hub_origin,
-            "--owner-pubkey",
-            &owner_fp,
-            "--name",
-            &machine_name,
-            "--allowed-roots",
-            &validated_roots.join(","),
-            "--config-dir",
-            &hydra_dir.to_string_lossy(),
-            "--token-file",
-            "-",
-        ])
+        .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -824,9 +951,11 @@ pub fn enroll_worker(req: WorkerEnrollRequest) -> Result<CommandOutputSummary, S
         .map_err(|e| format!("Failed to start agent-server enroll: {e}"))?;
 
     if let Some(mut stdin) = child.stdin.take() {
-        writeln!(stdin, "{token}")
+        writeln!(stdin, "{}", token_clean.0)
             .map_err(|e| format!("Failed to pipe pairing token to agent-server: {e}"))?;
     }
+    drop(token_clean);
+    drop(token_guard);
 
     let output = child
         .wait_with_output()
@@ -870,13 +999,16 @@ mod tests {
             pairing_token: "tok_secret".to_string(),
             machine_name: "macbook".to_string(),
             allowed_roots: vec![env::temp_dir().to_string_lossy().into_owned()],
+            hub_transport: None,
+            hub_proxy: None,
+            tailscale_socket: None,
         })
         .unwrap_err();
         assert!(err.contains("does not match"));
     }
 
     #[test]
-    fn test_enroll_worker_rejects_root_directory() {
+    fn test_enroll_worker_rejects_root_directory_and_non_loopback_http() {
         let err = enroll_worker(WorkerEnrollRequest {
             hub_url: "https://hydra-mac.tail1234.ts.net".to_string(),
             owner_pubkey: "ed25519:aaa111".to_string(),
@@ -884,9 +1016,40 @@ mod tests {
             pairing_token: "tok_secret".to_string(),
             machine_name: "macbook".to_string(),
             allowed_roots: vec!["/".to_string()],
+            hub_transport: None,
+            hub_proxy: None,
+            tailscale_socket: None,
         })
         .unwrap_err();
         assert!(err.contains("unrestricted filesystem root"));
+
+        let http_err = enroll_worker(WorkerEnrollRequest {
+            hub_url: "http://100.64.0.1:8080".to_string(),
+            owner_pubkey: "ed25519:aaa111".to_string(),
+            confirmed_owner_pubkey: "ed25519:aaa111".to_string(),
+            pairing_token: "tok_secret".to_string(),
+            machine_name: "macbook".to_string(),
+            allowed_roots: vec![env::temp_dir().to_string_lossy().into_owned()],
+            hub_transport: None,
+            hub_proxy: None,
+            tailscale_socket: None,
+        })
+        .unwrap_err();
+        assert!(http_err.contains("Non-HTTPS remote Hub URLs"));
+
+        let win_root_err = enroll_worker(WorkerEnrollRequest {
+            hub_url: "https://hydra-mac.tail1234.ts.net".to_string(),
+            owner_pubkey: "ed25519:aaa111".to_string(),
+            confirmed_owner_pubkey: "ed25519:aaa111".to_string(),
+            pairing_token: "tok_secret".to_string(),
+            machine_name: "winpc".to_string(),
+            allowed_roots: vec!["C:\\".to_string()],
+            hub_transport: None,
+            hub_proxy: None,
+            tailscale_socket: None,
+        })
+        .unwrap_err();
+        assert!(win_root_err.contains("unrestricted drive root"));
     }
 
     #[test]

@@ -47,8 +47,26 @@ where
     I: IntoIterator<Item = (String, String)>,
 {
     vars.into_iter()
-        .filter(|(k, _)| !SECRET_ENV_KEYS.contains(&k.as_str()))
+        .filter(|(k, _)| {
+            !SECRET_ENV_KEYS
+                .iter()
+                .any(|secret| secret.eq_ignore_ascii_case(k))
+        })
         .collect()
+}
+
+/// Best-effort volatile zeroization of an owned secret string in RAM.
+pub fn zeroize_string(secret: &mut String) {
+    // SAFETY: writing zero bytes into a String's UTF-8 buffer produces valid all-NUL UTF-8,
+    // which is immediately cleared before returning.
+    unsafe {
+        let bytes = secret.as_bytes_mut();
+        for b in bytes.iter_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    secret.clear();
 }
 
 /// Creates a Command with sanitized environment variables (no Hydra secrets inherited).
@@ -552,10 +570,122 @@ pub fn validate_loopback_http_target(raw: &str) -> Result<String, String> {
     Ok(format!("http://{host}:{port}"))
 }
 
-/// Validates an `allowed_roots` directory entry, always rejecting `/` (and drive roots)
+const WINDOWS_RESERVED_DEVICE_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM1", "COM2", "COM3", "COM4", "COM5",
+    "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7",
+    "LPT8", "LPT9",
+];
+
+fn is_windows_drive_prefix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn is_windows_reserved_device_segment(seg: &str) -> bool {
+    let trimmed = seg.trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let stem = trimmed.split('.').next().unwrap_or(trimmed);
+    WINDOWS_RESERVED_DEVICE_NAMES
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(stem))
+}
+
+/// Pure pre-syscall syntax validator for `allowed_roots` across Unix and Windows (`[W-FS-1]`, `[W-ENROLL-1]`).
+/// Rejects UNC/device/extended paths, drive roots (`C:\`, `C:`), drive-relative paths (`C:foo`),
+/// NTFS ADS (`:`), reserved Windows device names, trailing dots/spaces, and Unix root `/`.
+pub fn validate_allowed_root_syntax(raw: &str) -> Result<String, String> {
+    if raw.ends_with(' ') || raw.ends_with('.') {
+        return Err(format!(
+            "Refusing path ending with dot or space in allowed_root '{raw}'"
+        ));
+    }
+    let trimmed = validate_cli_arg("allowed_root", raw)?;
+
+    // 1. Reject UNC, extended-length, and device namespace prefixes before any filesystem syscall.
+    if trimmed.starts_with("\\\\")
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("\\??\\")
+    {
+        return Err(format!(
+            "Refusing UNC or device namespace path '{trimmed}' in allowed_roots"
+        ));
+    }
+
+    // 2. Handle Windows drive paths (`C:\...`, `C:/...`, `C:`, `C:rel`).
+    let is_win_drive = is_windows_drive_prefix(&trimmed);
+    if is_win_drive {
+        let rest = &trimmed[2..];
+        if rest.is_empty() {
+            return Err(format!(
+                "Refusing unrestricted drive root '{trimmed}' in allowed_roots; select a specific workspace directory"
+            ));
+        }
+        if !rest.starts_with('\\') && !rest.starts_with('/') {
+            return Err(format!(
+                "Refusing drive-relative path '{trimmed}' in allowed_roots"
+            ));
+        }
+        // Reject NTFS Alternate Data Streams (`:` anywhere after drive letter prefix).
+        if rest.contains(':') {
+            return Err(format!(
+                "Refusing NTFS Alternate Data Stream path '{trimmed}' in allowed_roots"
+            ));
+        }
+        let after_slashes = rest.trim_matches(['\\', '/']);
+        if after_slashes.is_empty() {
+            return Err(format!(
+                "Refusing unrestricted drive root '{trimmed}' in allowed_roots; select a specific workspace directory"
+            ));
+        }
+    } else {
+        // Non-drive path: reject root-relative Windows `\foo`, bare `/`, and any `:` ADS on Windows.
+        if trimmed.starts_with('\\') {
+            return Err(format!(
+                "Refusing root-relative path '{trimmed}' in allowed_roots"
+            ));
+        }
+        if !trimmed.starts_with('/') {
+            return Err(format!("Allowed root '{trimmed}' must be an absolute path"));
+        }
+        if trimmed.trim_matches('/').is_empty() {
+            return Err(format!(
+                "Refusing unrestricted filesystem root '{trimmed}' in allowed_roots; select a specific workspace directory"
+            ));
+        }
+    }
+
+    // 3. Per-segment checks: reject `..`, Windows reserved device names, and trailing dot/space.
+    let seg_slice = if is_win_drive { &trimmed[2..] } else { &trimmed[..] };
+    for seg in seg_slice.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(format!(
+                "Refusing parent traversal segment '..' in allowed_root '{trimmed}'"
+            ));
+        }
+        if seg.ends_with('.') || seg.ends_with(' ') {
+            return Err(format!(
+                "Refusing path segment ending with dot or space in allowed_root '{trimmed}'"
+            ));
+        }
+        if is_windows_reserved_device_segment(seg) {
+            return Err(format!(
+                "Refusing reserved Windows device name '{seg}' in allowed_root '{trimmed}'"
+            ));
+        }
+    }
+
+    Ok(trimmed)
+}
+
+/// Validates an `allowed_roots` directory entry, always rejecting `/` (and drive/UNC roots)
 /// as well as non-existent paths and control characters.
 pub fn validate_allowed_root(raw: &str) -> Result<String, String> {
-    let trimmed = validate_cli_arg("allowed_root", raw)?;
+    let trimmed = validate_allowed_root_syntax(raw)?;
     let path = PathBuf::from(&trimmed);
     if !path.is_absolute() {
         return Err(format!("Allowed root '{trimmed}' must be an absolute path"));
@@ -571,7 +701,14 @@ pub fn validate_allowed_root(raw: &str) -> Result<String, String> {
             canonical.display()
         ));
     }
-    Ok(canonical.to_string_lossy().into_owned())
+    let out = canonical.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    if let Some(stripped) = out.strip_prefix("\\\\?\\") {
+        if !stripped.to_ascii_uppercase().starts_with("UNC\\") {
+            return Ok(stripped.to_string());
+        }
+    }
+    Ok(out)
 }
 
 pub fn is_unrestricted_root(path: &Path) -> bool {
@@ -723,9 +860,51 @@ mod tests {
     fn test_validate_allowed_root_rejects_filesystem_root() {
         assert!(validate_allowed_root("/").is_err());
         assert!(validate_allowed_root("relative/path").is_err());
+        for bad in [
+            "/",
+            "///",
+            "C:\\",
+            "C:/",
+            "C:",
+            "C:foo",
+            "\\\\server\\share",
+            "//server/share",
+            "\\\\?\\C:\\Users\\alice",
+            "\\\\.\\pipe\\hydra",
+            "\\??\\C:\\Users\\alice",
+            "C:\\Users\\alice\\file:stream",
+            "C:\\Users\\CON\\proj",
+            "C:\\Users\\alice\\nul.txt",
+            "/tmp/trailing-dot.",
+            "/tmp/trailing-space ",
+            "/tmp/../etc",
+        ] {
+            assert!(
+                validate_allowed_root_syntax(bad).is_err(),
+                "expected dangerous allowed_root rejected: {bad}"
+            );
+        }
+        assert!(validate_allowed_root_syntax("C:\\Users\\alice\\projects").is_ok());
         let tmp = env::temp_dir();
         let res = validate_allowed_root(&tmp.to_string_lossy());
         assert!(res.is_ok());
+    }
+
+    #[test]
+    fn test_sanitize_env_case_insensitive_and_zeroize() {
+        let input = vec![
+            ("PATH".to_string(), "/usr/bin".to_string()),
+            ("hydra_password".to_string(), "pw".to_string()),
+            ("Hydra_Enroll_Token".to_string(), "tok".to_string()),
+            ("ACTRLS_RUN_TOKEN".to_string(), "rtok".to_string()),
+        ];
+        let out = sanitize_env_pairs(input);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, "PATH");
+
+        let mut secret = "actrl_pair_super_secret".to_string();
+        zeroize_string(&mut secret);
+        assert!(secret.is_empty());
     }
 
     #[test]

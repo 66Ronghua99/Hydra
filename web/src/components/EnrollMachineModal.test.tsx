@@ -25,6 +25,8 @@ describe("EnrollMachineModal", () => {
     expect(html).toContain(
       "hydra-agent enroll --hub https://hub.example.com --token tok_abc123"
     );
+    expect(html).toContain('data-testid="enroll-desktop-paste-hint"');
+    expect(html).toContain("Hydra Desktop");
     expect(html).toContain("Copy Command");
     expect(html).toContain("Close");
   });

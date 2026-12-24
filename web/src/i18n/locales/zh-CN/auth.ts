@@ -26,6 +26,7 @@ export const ZH_CN_AUTH: Record<keyof typeof EN_AUTH, string> = {
   "enroll.ariaLabel": "接入新主机",
   "enroll.title": "接入新主机（10 分钟一次性令牌）",
   "enroll.ownerFingerprint": "Owner 公钥指纹：{{fingerprint}}",
+  "enroll.desktopPasteHint": "提示：复制后可直接整段粘贴到 Hydra 桌面端，自动解析并一键完成配对。",
   "enroll.copyCommand": "复制命令",
   "enroll.modeAria": "接入方式",
   "enroll.mode.standard": "标准设备",

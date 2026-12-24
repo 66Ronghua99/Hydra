@@ -6,6 +6,12 @@ import {
   redactProxyUrlForDisplay,
 } from "../utils/companionHelpers";
 import {
+  formatFingerprintSegments,
+  isForbiddenWorkspaceRoot,
+  parseEnrollCommand,
+  redactPairingToken,
+} from "../utils/enrollParser";
+import {
   configureTailscaleServe,
   enrollDesktopWorker,
   installAgentService,
@@ -14,17 +20,165 @@ import {
   openHydraWorkbench,
   pickWorkspaceDirectory,
   setPinnedHubUrl,
+  type CommandOutputSummary,
   type CompanionUpdateChannel,
   type EnvironmentSnapshot,
+  type ServiceInstallResult,
+  type WorkerEnrollRequest,
 } from "../utils/tauriApi";
 
 export type WizardBranch = "choose" | "launcher" | "worker" | "hub";
+
+export interface OneClickEnrollParams {
+  hubUrl: string;
+  ownerPubkey: string;
+  fingerprintConfirmed: boolean;
+  pairingToken: string;
+  machineName: string;
+  allowedRoots: string[];
+  hubTransport?: string;
+  hubProxy?: string;
+  tailscaleSocket?: string;
+  autoStartService: boolean;
+  platform: string;
+  t: DesktopMessages;
+  clearSecretState: () => void;
+  enrollFn?: (req: WorkerEnrollRequest) => Promise<CommandOutputSummary>;
+  installServiceFn?: () => Promise<ServiceInstallResult>;
+}
+
+export interface OneClickEnrollOutcome {
+  ok: boolean;
+  enrolled: boolean;
+  serviceStarted: boolean;
+  message: string;
+  bannerKind: "ok" | "error";
+}
+
+/**
+ * Pure, testable end-to-end orchestration for One-Click Worker Enrollment (`[W-ENROLL-1]`):
+ * validates required fields, anti-MITM confirmation, and cross-platform workspace roots,
+ * wipes secret token state before awaiting IPC, pipes token via `enrollDesktopWorker`,
+ * and optionally registers/starts the local background Agent service in one step.
+ */
+export async function runOneClickWorkerEnroll(
+  params: OneClickEnrollParams
+): Promise<OneClickEnrollOutcome> {
+  const { t } = params;
+  const hubUrl = params.hubUrl.trim();
+  const ownerPubkey = params.ownerPubkey.trim();
+  const pairingToken = params.pairingToken.trim();
+  const machineName = params.machineName.trim();
+
+  if (!hubUrl) {
+    return {
+      ok: false,
+      enrolled: false,
+      serviceStarted: false,
+      message: t.setup.missingHubError,
+      bannerKind: "error",
+    };
+  }
+  if (!ownerPubkey) {
+    return {
+      ok: false,
+      enrolled: false,
+      serviceStarted: false,
+      message: t.setup.missingFpError,
+      bannerKind: "error",
+    };
+  }
+  if (!params.fingerprintConfirmed) {
+    return {
+      ok: false,
+      enrolled: false,
+      serviceStarted: false,
+      message: t.setup.confirmRequiredError,
+      bannerKind: "error",
+    };
+  }
+  if (!pairingToken) {
+    return {
+      ok: false,
+      enrolled: false,
+      serviceStarted: false,
+      message: t.setup.missingTokenError,
+      bannerKind: "error",
+    };
+  }
+  if (params.allowedRoots.length === 0) {
+    return {
+      ok: false,
+      enrolled: false,
+      serviceStarted: false,
+      message: t.setup.missingRootsError,
+      bannerKind: "error",
+    };
+  }
+  if (params.allowedRoots.some((r) => isForbiddenWorkspaceRoot(r))) {
+    return {
+      ok: false,
+      enrolled: false,
+      serviceStarted: false,
+      message: t.config.rootSlashWarning,
+      bannerKind: "error",
+    };
+  }
+
+  // Clear secret token from UI state immediately before dispatching IPC.
+  params.clearSecretState();
+
+  const enrollFn = params.enrollFn ?? enrollDesktopWorker;
+  const installServiceFn = params.installServiceFn ?? installAgentService;
+
+  const enrollRes = await enrollFn({
+    hub_url: hubUrl,
+    owner_pubkey: ownerPubkey,
+    confirmed_owner_pubkey: ownerPubkey,
+    pairing_token: pairingToken,
+    machine_name: machineName,
+    allowed_roots: params.allowedRoots,
+    ...(params.hubTransport?.trim() ? { hub_transport: params.hubTransport.trim() } : {}),
+    ...(params.hubProxy?.trim() ? { hub_proxy: params.hubProxy.trim() } : {}),
+    ...(params.tailscaleSocket?.trim() ? { tailscale_socket: params.tailscaleSocket.trim() } : {}),
+  });
+
+  if (params.autoStartService && (params.platform === "macos" || params.platform === "linux")) {
+    try {
+      const svcRes = await installServiceFn();
+      return {
+        ok: true,
+        enrolled: true,
+        serviceStarted: svcRes.started || svcRes.installed,
+        message: `${enrollRes.message} ${svcRes.detail}`.trim(),
+        bannerKind: "ok",
+      };
+    } catch (svcErr) {
+      return {
+        ok: true,
+        enrolled: true,
+        serviceStarted: false,
+        message: `${t.setup.serviceStartPartialError} ${String(svcErr)}`,
+        bannerKind: "error",
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    enrolled: true,
+    serviceStarted: false,
+    message: enrollRes.message,
+    bannerKind: "ok",
+  };
+}
 
 export interface WelcomeWizardProps {
   snapshot: EnvironmentSnapshot;
   t: DesktopMessages;
   canReturnToDashboard: boolean;
   initialBranch?: WizardBranch;
+  initialWorkerPaste?: string;
   onReturnToDashboard: () => void;
   onRefresh: () => Promise<void>;
   onBanner: (kind: "ok" | "error", text: string) => void;
@@ -35,6 +189,7 @@ export function WelcomeWizard({
   t,
   canReturnToDashboard,
   initialBranch = "choose",
+  initialWorkerPaste = "",
   onReturnToDashboard,
   onRefresh,
   onBanner,
@@ -56,13 +211,36 @@ export function WelcomeWizard({
   const [proxyUrl, setProxyUrl] = useState("");
   const [installingBins, setInstallingBins] = useState(false);
 
-  // Worker setup state
-  const [workerHubUrl, setWorkerHubUrl] = useState(snapshot.config.hub_url || "");
-  const [ownerFp, setOwnerFp] = useState(snapshot.config.owner_pubkey || "");
-  const [confirmOwnerFp, setConfirmOwnerFp] = useState("");
-  const [pairingToken, setPairingToken] = useState("");
-  const [machineName, setMachineName] = useState(snapshot.config.machine_name || "");
-  const [allowedRoots, setAllowedRoots] = useState<string[]>(snapshot.config.allowed_roots || []);
+  // Worker setup state (initialized from optional initialWorkerPaste for deterministic preview/tests)
+  const initialParsed = initialWorkerPaste ? parseEnrollCommand(initialWorkerPaste) : null;
+  const [pasteInput, setPasteInput] = useState(
+    initialParsed ? initialParsed.sanitizedText : initialWorkerPaste
+  );
+  const [pasteErrors, setPasteErrors] = useState<string[]>(initialParsed?.errors ?? []);
+  const [pasteWarnings, setPasteWarnings] = useState<string[]>(initialParsed?.warnings ?? []);
+  const [workerHubUrl, setWorkerHubUrl] = useState(
+    initialParsed?.hubUrl || snapshot.config.hub_url || ""
+  );
+  const [ownerFp, setOwnerFp] = useState(
+    initialParsed?.ownerPubkey || snapshot.config.owner_pubkey || ""
+  );
+  const [fingerprintConfirmed, setFingerprintConfirmed] = useState(false);
+  const [pairingToken, setPairingToken] = useState(initialParsed?.pairingToken || "");
+  const [manualTokenInput, setManualTokenInput] = useState("");
+  const [machineName, setMachineName] = useState(
+    initialParsed?.machineName || snapshot.config.machine_name || snapshot.hostname || ""
+  );
+  const [allowedRoots, setAllowedRoots] = useState<string[]>(
+    initialParsed && initialParsed.allowedRoots.length > 0
+      ? initialParsed.allowedRoots
+      : snapshot.config.allowed_roots || []
+  );
+  const [hubTransport, setHubTransport] = useState(initialParsed?.hubTransport || "");
+  const [hubProxy, setHubProxy] = useState(initialParsed?.hubProxy || "");
+  const [tailscaleSocket, setTailscaleSocket] = useState(initialParsed?.tailscaleSocket || "");
+  const [autoStartService, setAutoStartService] = useState(
+    snapshot.platform === "macos" || snapshot.platform === "linux"
+  );
   const [enrolling, setEnrolling] = useState(false);
   const [installingSvc, setInstallingSvc] = useState(false);
 
@@ -135,11 +313,81 @@ export function WelcomeWizard({
     }
   };
 
+  const applyPastedCommand = (raw: string) => {
+    if (!raw.trim()) {
+      setPasteInput("");
+      setPasteErrors([]);
+      setPasteWarnings([]);
+      return;
+    }
+    const parsed = parseEnrollCommand(raw);
+    // Immediately mask raw pairing token in the textarea to prevent shoulder-surfing.
+    setPasteInput(parsed.pairingToken ? parsed.sanitizedText : raw);
+    setPasteErrors(parsed.errors);
+    setPasteWarnings(parsed.warnings);
+
+    if (parsed.hubUrl && parsed.hubUrl !== workerHubUrl) {
+      setWorkerHubUrl(parsed.hubUrl);
+      setFingerprintConfirmed(false);
+    }
+    if (parsed.ownerPubkey && parsed.ownerPubkey !== ownerFp) {
+      setOwnerFp(parsed.ownerPubkey);
+      setFingerprintConfirmed(false);
+    }
+    if (parsed.pairingToken) {
+      setPairingToken(parsed.pairingToken);
+      setManualTokenInput("");
+    }
+    if (parsed.machineName) {
+      setMachineName(parsed.machineName);
+    } else if (!machineName && snapshot.hostname) {
+      setMachineName(snapshot.hostname);
+    }
+    if (parsed.allowedRoots.length > 0) {
+      const merged = [...allowedRoots];
+      for (const r of parsed.allowedRoots) {
+        if (!isForbiddenWorkspaceRoot(r) && !merged.includes(r)) {
+          merged.push(r);
+        }
+      }
+      setAllowedRoots(merged);
+    }
+    if (parsed.hubTransport) {
+      setHubTransport(parsed.hubTransport);
+    }
+    if (parsed.hubProxy) {
+      setHubProxy(parsed.hubProxy);
+    }
+    if (parsed.tailscaleSocket) {
+      setTailscaleSocket(parsed.tailscaleSocket);
+    }
+  };
+
+  const handlePasteFromClipboard = async () => {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text) {
+        applyPastedCommand(text);
+      }
+    } catch {
+      onBanner("error", t.setup.clipboardReadError);
+    }
+  };
+
+  const handleClearPaste = () => {
+    setPasteInput("");
+    setPasteErrors([]);
+    setPasteWarnings([]);
+    setPairingToken("");
+    setManualTokenInput("");
+    setFingerprintConfirmed(false);
+  };
+
   const handleAddFolder = async () => {
     try {
       const picked = await pickWorkspaceDirectory();
       if (!picked) return;
-      if (picked.trim() === "/") {
+      if (isForbiddenWorkspaceRoot(picked)) {
         onBanner("error", t.config.rootSlashWarning);
         return;
       }
@@ -153,28 +401,34 @@ export function WelcomeWizard({
 
   const handleEnrollWorker = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (ownerFp.trim().toLowerCase() !== confirmOwnerFp.trim().toLowerCase()) {
-      onBanner("error", t.setup.fpMismatchError);
-      return;
-    }
-    if (allowedRoots.length === 0) {
-      onBanner("error", t.setup.missingRootsError);
-      return;
-    }
-    const tok = pairingToken;
-    setPairingToken("");
     setEnrolling(true);
     try {
-      const res = await enrollDesktopWorker({
-        hub_url: workerHubUrl,
-        owner_pubkey: ownerFp,
-        confirmed_owner_pubkey: confirmOwnerFp,
-        pairing_token: tok,
-        machine_name: machineName,
-        allowed_roots: allowedRoots,
+      const outcome = await runOneClickWorkerEnroll({
+        hubUrl: workerHubUrl,
+        ownerPubkey: ownerFp,
+        fingerprintConfirmed,
+        pairingToken,
+        machineName,
+        allowedRoots,
+        hubTransport,
+        hubProxy,
+        tailscaleSocket,
+        autoStartService,
+        platform: snapshot.platform,
+        t,
+        clearSecretState: () => {
+          setPairingToken("");
+          setManualTokenInput("");
+          setPasteInput((prev) => (pairingToken ? prev.split(pairingToken).join("••••••••") : prev));
+        },
       });
-      onBanner("ok", res.message);
-      await onRefresh();
+      onBanner(outcome.bannerKind, outcome.message);
+      if (outcome.enrolled) {
+        await onRefresh();
+        if (outcome.serviceStarted) {
+          onReturnToDashboard();
+        }
+      }
     } catch (err) {
       onBanner("error", String(err));
     } finally {
@@ -433,6 +687,12 @@ export function WelcomeWizard({
 
   if (branch === "worker") {
     const missingAgentBins = !agentBin.installed || !hydraBin.installed;
+    const hasParsedPreview = Boolean(workerHubUrl.trim() || ownerFp.trim() || pairingToken.trim());
+    const fpSegments = formatFingerprintSegments(ownerFp);
+    const showWorkerNonTsWarning = isNonTailscaleRemoteUrl(workerHubUrl);
+    const tokenPreview = redactPairingToken(pairingToken);
+    const isUnixHost = snapshot.platform === "macos" || snapshot.platform === "linux";
+
     return (
       <section className="card" data-testid="wizard-worker-flow">
         <div className="update-row">
@@ -492,86 +752,172 @@ export function WelcomeWizard({
 
         <div className="step-block">
           <h3>{t.wizard.workerStep2Title}</h3>
-          {snapshot.tailscale.peers.length > 0 && (
-            <div style={{ marginBottom: 8 }}>
-              <div className="label">{t.setup.peersTitle}</div>
-              <ul className="peer-list" style={{ marginTop: 6 }}>
-                {snapshot.tailscale.peers.map((peer) => (
-                  <li key={peer.id || peer.dns_name} className="peer-item">
-                    <div>
-                      <strong>{peer.host_name}</strong> <code>{peer.dns_name}</code>{" "}
-                      <span className={`pill ${peer.online ? "pill-ok" : "pill-neutral"}`}>
-                        {peer.online ? t.status.online : t.status.offline}
-                      </span>
-                    </div>
-                    {peer.dns_name && (
-                      <button
-                        type="button"
-                        className="btn btn-secondary"
-                        onClick={() => setWorkerHubUrl(`https://${peer.dns_name}`)}
-                      >
-                        {t.setup.usePeerAsHub}
-                      </button>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
 
           <form className="form-grid" onSubmit={handleEnrollWorker}>
-            <label>
-              {t.setup.hubUrlLabel}
-              <input
-                type="url"
-                required
-                placeholder="https://hydra-mac.tail1234.ts.net"
-                value={workerHubUrl}
-                onChange={(e) => setWorkerHubUrl(e.target.value)}
+            {/* Primary One-Click Single Paste Box */}
+            <div className="paste-panel" data-testid="worker-paste-panel">
+              <div className="update-row" style={{ marginBottom: 6 }}>
+                <label htmlFor="worker-paste-textarea" className="paste-title">
+                  {t.setup.pasteEnrollLabel}
+                </label>
+                <div className="row-actions">
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => void handlePasteFromClipboard()}
+                    data-testid="worker-paste-clipboard-btn"
+                  >
+                    {t.setup.pasteFromClipboard}
+                  </button>
+                  {pasteInput && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={handleClearPaste}
+                      data-testid="worker-clear-paste-btn"
+                    >
+                      {t.setup.clearPaste}
+                    </button>
+                  )}
+                </div>
+              </div>
+              <p className="muted" style={{ marginTop: 0 }}>
+                {t.setup.pasteEnrollHint}
+              </p>
+              <textarea
+                id="worker-paste-textarea"
+                className="paste-textarea"
+                rows={3}
+                spellCheck={false}
+                placeholder={t.setup.pasteEnrollPlaceholder}
+                value={pasteInput}
+                onChange={(e) => applyPastedCommand(e.target.value)}
+                data-testid="worker-paste-input"
               />
-            </label>
-            <label>
-              {t.setup.ownerFpLabel}
-              <input
-                type="text"
-                required
-                placeholder="ed25519:..."
-                value={ownerFp}
-                onChange={(e) => setOwnerFp(e.target.value)}
-              />
-            </label>
-            <label>
-              {t.setup.confirmFpLabel}
-              <input
-                type="text"
-                required
-                placeholder="ed25519:..."
-                value={confirmOwnerFp}
-                onChange={(e) => setConfirmOwnerFp(e.target.value)}
-              />
-            </label>
-            <label>
-              {t.setup.tokenLabel}
-              <input
-                type="password"
-                required
-                autoComplete="off"
-                value={pairingToken}
-                onChange={(e) => setPairingToken(e.target.value)}
-              />
-            </label>
+            </div>
+
+            {pasteErrors.length > 0 && (
+              <div className="alert alert-danger" role="alert" data-testid="worker-paste-errors">
+                <div>
+                  {pasteErrors.map((err, idx) => (
+                    <div key={`${err}-${idx}`}>{err}</div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {pasteWarnings.length > 0 && (
+              <div className="alert alert-warn" data-testid="worker-paste-warnings">
+                <div>
+                  {pasteWarnings.map((warn, idx) => (
+                    <div key={`${warn}-${idx}`}>{warn}</div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* High-Contrast Parsed Verification Card */}
+            {hasParsedPreview && (
+              <div className="verify-card" data-testid="worker-enroll-preview-card">
+                <div className="verify-card-header">
+                  <strong>{t.setup.previewCardTitle}</strong>
+                </div>
+
+                <div className="verify-row">
+                  <span className="label">{t.setup.previewHubLabel}</span>
+                  <code className="verify-value" data-testid="worker-preview-hub">
+                    {workerHubUrl || "—"}
+                  </code>
+                </div>
+
+                {showWorkerNonTsWarning && (
+                  <div
+                    className="alert alert-warn"
+                    style={{ marginBottom: 0 }}
+                    data-testid="worker-non-tailscale-warning"
+                  >
+                    {t.status.nonTailscaleWarning}
+                  </div>
+                )}
+
+                <div className="verify-row">
+                  <span className="label">{t.setup.previewFingerprintLabel}</span>
+                  <div className="fp-segments" data-testid="worker-preview-fingerprint">
+                    {fpSegments.length > 0 ? (
+                      fpSegments.map((seg, i) => (
+                        <code
+                          key={`${seg}-${i}`}
+                          className={i === 0 && seg.endsWith(":") ? "fp-prefix" : "fp-chunk"}
+                        >
+                          {seg}
+                        </code>
+                      ))
+                    ) : (
+                      <span className="muted">—</span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="verify-row">
+                  <span className="label">{t.setup.previewTokenLabel}</span>
+                  {pairingToken ? (
+                    <span className="pill pill-ok" data-testid="worker-preview-token-status">
+                      {t.setup.previewTokenDetected} · {tokenPreview}
+                    </span>
+                  ) : (
+                    <span className="pill pill-warn" data-testid="worker-preview-token-status">
+                      {t.setup.previewTokenMissing}
+                    </span>
+                  )}
+                </div>
+
+                {!pairingToken && (
+                  <label>
+                    {t.setup.tokenLabel}
+                    <input
+                      type="password"
+                      autoComplete="off"
+                      placeholder={t.setup.previewTokenInlinePlaceholder}
+                      value={manualTokenInput}
+                      onChange={(e) => {
+                        setManualTokenInput(e.target.value);
+                        setPairingToken(e.target.value);
+                      }}
+                      data-testid="worker-inline-token-input"
+                    />
+                  </label>
+                )}
+
+                <label className="confirm-box" data-testid="worker-confirm-fp-label">
+                  <input
+                    type="checkbox"
+                    checked={fingerprintConfirmed}
+                    onChange={(e) => setFingerprintConfirmed(e.target.checked)}
+                    data-testid="worker-confirm-fp-checkbox"
+                  />
+                  <span>{t.setup.confirmMatchCheckbox}</span>
+                </label>
+              </div>
+            )}
+
+            {/* Machine Name (auto-prefilled with local hostname) */}
             <label>
               {t.setup.machineNameLabel}
               <input
                 type="text"
-                placeholder="my-macbook"
+                placeholder={snapshot.hostname || "my-workstation"}
                 value={machineName}
                 onChange={(e) => setMachineName(e.target.value)}
+                data-testid="worker-machine-name-input"
               />
             </label>
 
+            {/* Allowed Workspace Roots Picker */}
             <div>
               <div className="label">{t.config.rootsTitle}</div>
+              <p className="muted" style={{ marginTop: 2 }}>
+                {t.config.rootsDesc}
+              </p>
               <ul className="root-list" style={{ marginTop: 6, marginBottom: 6 }}>
                 {allowedRoots.length === 0 ? (
                   <li className="muted">{t.config.noRoots}</li>
@@ -590,31 +936,154 @@ export function WelcomeWizard({
                   ))
                 )}
               </ul>
-              <button type="button" className="btn btn-secondary" onClick={handleAddFolder}>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={handleAddFolder}
+                data-testid="worker-add-folder-btn"
+              >
                 {t.config.addFolder}
               </button>
             </div>
 
-            <div className="row-actions">
-              <button type="submit" className="btn btn-primary" disabled={enrolling}>
-                {t.setup.enrollButton}
-              </button>
-            </div>
-          </form>
-        </div>
+            {isUnixHost && (
+              <label className="checkbox-row" style={{ flexDirection: "row" }}>
+                <input
+                  type="checkbox"
+                  checked={autoStartService}
+                  onChange={(e) => setAutoStartService(e.target.checked)}
+                  data-testid="worker-autostart-service-checkbox"
+                />
+                <span>{t.setup.autoStartServiceCheckbox}</span>
+              </label>
+            )}
 
-        <div className="step-block">
-          <h3>{t.wizard.workerStep3Title}</h3>
-          <p className="muted">{t.wizard.workerStep3Desc}</p>
-          <button
-            type="button"
-            className="btn btn-secondary"
-            disabled={installingSvc}
-            onClick={() => void handleInstallAgentService()}
-            data-testid="install-agent-service-btn"
-          >
-            {t.wizard.installAgentServiceBtn}
-          </button>
+            <div className="row-actions" style={{ marginTop: 4 }}>
+              <button
+                type="submit"
+                className="btn btn-primary btn-hero"
+                disabled={enrolling}
+                data-testid="worker-one-click-enroll-btn"
+              >
+                {enrolling ? t.setup.enrollingBtn : t.setup.oneClickEnrollBtn}
+              </button>
+              {isUnixHost && snapshot.config.config_exists && !snapshot.service.installed && (
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={installingSvc}
+                  onClick={() => void handleInstallAgentService()}
+                  data-testid="install-agent-service-btn"
+                >
+                  {t.wizard.installAgentServiceBtn}
+                </button>
+              )}
+            </div>
+
+            {/* Collapsible Advanced / Manual Individual Fields (two-way synced) */}
+            <details className="advanced-details" data-testid="worker-manual-advanced">
+              <summary>{t.setup.manualAdvancedSummary}</summary>
+              <div className="form-grid" style={{ marginTop: 10 }}>
+                {snapshot.tailscale.peers.length > 0 && (
+                  <div style={{ marginBottom: 4 }}>
+                    <div className="label">{t.setup.peersTitle}</div>
+                    <ul className="peer-list" style={{ marginTop: 6 }}>
+                      {snapshot.tailscale.peers.map((peer) => (
+                        <li key={peer.id || peer.dns_name} className="peer-item">
+                          <div>
+                            <strong>{peer.host_name}</strong> <code>{peer.dns_name}</code>{" "}
+                            <span className={`pill ${peer.online ? "pill-ok" : "pill-neutral"}`}>
+                              {peer.online ? t.status.online : t.status.offline}
+                            </span>
+                          </div>
+                          {peer.dns_name && (
+                            <button
+                              type="button"
+                              className="btn btn-secondary"
+                              onClick={() => {
+                                setWorkerHubUrl(`https://${peer.dns_name}`);
+                                setFingerprintConfirmed(false);
+                              }}
+                            >
+                              {t.setup.usePeerAsHub}
+                            </button>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                <label>
+                  {t.setup.hubUrlLabel}
+                  <input
+                    type="url"
+                    placeholder="https://hydra-mac.tail1234.ts.net"
+                    value={workerHubUrl}
+                    onChange={(e) => {
+                      setWorkerHubUrl(e.target.value);
+                      setFingerprintConfirmed(false);
+                    }}
+                    data-testid="worker-manual-hub-input"
+                  />
+                </label>
+                <label>
+                  {t.setup.ownerFpLabel}
+                  <input
+                    type="text"
+                    placeholder="ed25519:..."
+                    value={ownerFp}
+                    onChange={(e) => {
+                      setOwnerFp(e.target.value);
+                      setFingerprintConfirmed(false);
+                    }}
+                    data-testid="worker-manual-fp-input"
+                  />
+                </label>
+                <label>
+                  {t.setup.tokenLabel}
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    placeholder={pairingToken ? `${tokenPreview} (${t.setup.previewTokenDetected})` : ""}
+                    value={manualTokenInput}
+                    onChange={(e) => {
+                      setManualTokenInput(e.target.value);
+                      setPairingToken(e.target.value);
+                    }}
+                    data-testid="worker-manual-token-input"
+                  />
+                </label>
+                <label>
+                  {t.setup.hubTransportLabel}
+                  <select
+                    value={hubTransport}
+                    onChange={(e) => setHubTransport(e.target.value)}
+                    data-testid="worker-manual-transport-select"
+                  >
+                    <option value="">direct (default)</option>
+                    <option value="direct">direct</option>
+                    <option value="proxy">proxy</option>
+                    {snapshot.platform === "linux" && (
+                      <option value="tailscale_uds">tailscale_uds</option>
+                    )}
+                  </select>
+                </label>
+                {hubTransport === "proxy" && (
+                  <label>
+                    {t.setup.hubProxyLabel}
+                    <input
+                      type="text"
+                      placeholder="http://127.0.0.1:7890"
+                      value={hubProxy}
+                      onChange={(e) => setHubProxy(e.target.value)}
+                      data-testid="worker-manual-proxy-input"
+                    />
+                  </label>
+                )}
+              </div>
+            </details>
+          </form>
         </div>
       </section>
     );

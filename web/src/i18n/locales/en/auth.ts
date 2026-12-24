@@ -24,6 +24,7 @@ export const EN_AUTH = {
   "enroll.ariaLabel": "Enroll New Machine",
   "enroll.title": "Enroll New Machine (10-min one-time token)",
   "enroll.ownerFingerprint": "Owner key fingerprint: {{fingerprint}}",
+  "enroll.desktopPasteHint": "Tip: Paste the entire copied command directly into the Hydra Desktop app to auto-configure and pair in one click.",
   "enroll.copyCommand": "Copy Command",
   "enroll.modeAria": "Enrollment mode",
   "enroll.mode.standard": "Standard Device",
