@@ -2,6 +2,7 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { App } from "./App";
+import { HubInitModal, validateHubInitForm } from "./components/HubInitModal";
 import { runOneClickWorkerEnroll } from "./components/WelcomeWizard";
 import { en } from "./i18n/en";
 import {
@@ -634,5 +635,273 @@ describe("Hydra Desktop Companion v2 — State-Aware UI & Security Invariants", 
         makeSnapshot({ effective_hub_url: "https://a.tail1234.ts.net" })
       )
     ).toBe("https://a.tail1234.ts.net");
+  });
+
+  it("enforces Hub Plan-A initialization form bounds, offline SVG QR, 8 recovery codes, and one-time saved confirmation ([H-INIT-1..6])", () => {
+    // Credential boundary checks matching Go + Rust contract (8..=1024 bytes, non-blank, no NUL).
+    expect(validateHubInitForm("short", "short", "validvaultpass", "validvaultpass", en)).toContain(
+      "between 8 and 1024 bytes"
+    );
+    expect(
+      validateHubInitForm("        ", "        ", "validvaultpass", "validvaultpass", en)
+    ).toContain("must not be blank");
+    expect(
+      validateHubInitForm("valid\0pass", "valid\0pass", "validvaultpass", "validvaultpass", en)
+    ).toContain("NUL");
+    expect(
+      validateHubInitForm("a".repeat(1025), "a".repeat(1025), "validvaultpass", "validvaultpass", en)
+    ).toContain("between 8 and 1024 bytes");
+    expect(
+      validateHubInitForm("validpass1", "validpass2", "validvaultpass", "validvaultpass", en)
+    ).toContain("do not match");
+    expect(
+      validateHubInitForm("validpass1", "validpass1", "validvault1", "validvault2", en)
+    ).toContain("do not match");
+    expect(
+      validateHubInitForm("validpass1", "validpass1", "validvaultpass", "validvaultpass", en)
+    ).toBeNull();
+
+    // Form view renders password + vault inputs with autoComplete="new-password".
+    const formHtml = renderToStaticMarkup(
+      <HubInitModal open t={en} onClose={() => {}} onInitialized={() => {}} />
+    );
+    expect(formHtml).toContain('data-testid="hub-init-modal"');
+    expect(formHtml).toContain('data-testid="hub-init-form"');
+    expect(formHtml).toContain('data-testid="hub-init-password-input"');
+    expect(formHtml).toContain('data-testid="hub-init-vault-input"');
+
+    // One-time result view renders offline SVG QR, TOTP secret, fingerprint, 8 recovery codes,
+    // and keeps Done button disabled until saved checkbox is checked.
+    const resultHtml = renderToStaticMarkup(
+      <HubInitModal
+        open
+        t={en}
+        onClose={() => {}}
+        onInitialized={() => {}}
+        initialResult={{
+          totp_secret: "JBSWY3DPEHPK3PXP",
+          otpauth_uri: "otpauth://totp/Hydra:owner?secret=JBSWY3DPEHPK3PXP&issuer=Hydra",
+          owner_fingerprint: "ed25519:deadbeef01234567",
+          recovery_codes: [
+            "CODE-1111",
+            "CODE-2222",
+            "CODE-3333",
+            "CODE-4444",
+            "CODE-5555",
+            "CODE-6666",
+            "CODE-7777",
+            "CODE-8888",
+          ],
+        }}
+      />
+    );
+    expect(resultHtml).toContain('data-testid="hub-init-secrets-panel"');
+    expect(resultHtml).toContain('data-testid="hub-init-totp-qr"');
+    expect(resultHtml).toContain("<svg");
+    expect(resultHtml).toContain("JBSWY3DPEHPK3PXP");
+    expect(resultHtml).toContain("ed25519:deadbeef01234567");
+    expect(resultHtml).toContain("CODE-1111");
+    expect(resultHtml).toContain("CODE-8888");
+    expect(resultHtml).toContain('data-testid="hub-init-saved-checkbox"');
+    expect(resultHtml).toMatch(/disabled=""[^>]*data-testid="hub-init-done-btn"/);
+  });
+
+  it("renders Windows managed mode Worker & Hub wizards (hides binary downloads/OS services, shows Plan A & serve auth URL) and starts embedded agent on enroll", async () => {
+    const winSnap = makeSnapshot({
+      platform: "windows",
+      hostname: "DESKTOP-WIN11",
+      managed_mode: true,
+      tailscale: {
+        ...makeSnapshot().tailscale,
+        serve_auth_url: "https://login.tailscale.com/f/serve?node=n12345",
+      },
+      hub_db: {
+        path: "C:\\Users\\alice\\.hydra\\hub.db",
+        initialized: false,
+        is_laptop: false,
+        laptop_detail: "",
+      },
+      hydra_binaries: [
+        { id: "agent-server", installed: true, path: "C:\\Program Files\\Hydra\\hydra-agent-server.exe" },
+        { id: "hub", installed: true, path: "C:\\Program Files\\Hydra\\hydra-hub.exe" },
+      ],
+    });
+
+    // Worker wizard on Windows hides binary downloads, `hydra` CLI, and OS service checkboxes.
+    const winWorkerHtml = renderToStaticMarkup(
+      <App
+        initialSnapshot={winSnap}
+        initialLocale="en"
+        initialWizardOpen
+        initialWizardBranch="worker"
+      />
+    );
+    expect(winWorkerHtml).toContain("Bundled &amp; In-App Managed");
+    expect(winWorkerHtml).not.toContain('data-testid="install-agent-bins-btn"');
+    expect(winWorkerHtml).not.toContain('data-testid="worker-autostart-service-checkbox"');
+    expect(winWorkerHtml).not.toContain("<code>hydra</code>");
+
+    // Hub wizard on Windows hides binary download & terminal command, shows Plan A button,
+    // Windows Tailscale download URL, and Tailscale Serve one-time approval banner.
+    const winHubHtml = renderToStaticMarkup(
+      <App
+        initialSnapshot={winSnap}
+        initialLocale="zh-CN"
+        initialWizardOpen
+        initialWizardBranch="hub"
+      />
+    );
+    expect(winHubHtml).toContain("https://tailscale.com/download/windows");
+    expect(winHubHtml).toContain('data-testid="tailscale-serve-auth-banner"');
+    expect(winHubHtml).toContain("https://login.tailscale.com/f/serve?node=n12345");
+    expect(winHubHtml).toContain('data-testid="open-hub-init-modal-btn"');
+    expect(winHubHtml).toContain('data-testid="start-embedded-hub-btn"');
+    expect(winHubHtml).not.toContain('data-testid="install-hub-bins-btn"');
+    expect(winHubHtml).not.toContain('data-testid="hub-init-terminal-cmd"');
+
+    // When Hub is initialized & running on Windows without local worker config, show optional Worker CTA.
+    const winHubRunningHtml = renderToStaticMarkup(
+      <App
+        initialSnapshot={{
+          ...winSnap,
+          hub_db: { ...winSnap.hub_db, initialized: true },
+          hub_managed: {
+            role: "hub",
+            state: "running",
+            pid: 4321,
+            restart_count: 0,
+            last_error: "",
+            log_path: "C:\\Users\\alice\\.hydra\\logs\\hub.log",
+            binary_path: "C:\\Program Files\\Hydra\\hydra-hub.exe",
+          },
+        }}
+        initialLocale="en"
+        initialWizardOpen
+        initialWizardBranch="hub"
+      />
+    );
+    expect(winHubRunningHtml).toContain('data-testid="hub-also-add-worker-card"');
+    expect(winHubRunningHtml).toContain('data-testid="hub-also-add-worker-btn"');
+
+    // One-click enroll on Windows calls startEmbeddedAgentFn instead of OS service installer.
+    const startEmbeddedAgentFn = vi.fn(async () => ({
+      role: "agent",
+      state: "running",
+      pid: 9999,
+      restart_count: 0,
+      last_error: "",
+      log_path: "C:\\Users\\alice\\.hydra\\logs\\agent-server.log",
+      binary_path: "C:\\Program Files\\Hydra\\hydra-agent-server.exe",
+    }));
+    const installServiceFn = vi.fn();
+    const outcome = await runOneClickWorkerEnroll({
+      hubUrl: "https://win.tail1234.ts.net",
+      ownerPubkey: "ed25519:11223344aabbccdd",
+      fingerprintConfirmed: true,
+      pairingToken: "actrl_pair_win_token_1234567890",
+      machineName: "DESKTOP-WIN11",
+      allowedRoots: ["C:\\Users\\alice\\projects"],
+      autoStartService: true,
+      managedMode: true,
+      platform: "windows",
+      t: en,
+      clearSecretState: () => {},
+      enrollFn: async () => ({ ok: true, message: "Enrolled Windows worker" }),
+      installServiceFn,
+      startEmbeddedAgentFn,
+    });
+    expect(outcome.ok).toBe(true);
+    expect(outcome.serviceStarted).toBe(true);
+    expect(startEmbeddedAgentFn).toHaveBeenCalledTimes(1);
+    expect(installServiceFn).not.toHaveBeenCalled();
+  });
+
+  it("renders Windows managed Dashboard (crashed circuit-breaker banner, CLI PowerShell guides with kimi Git Bash note, diagnostics button, and NSIS SmartScreen notice)", () => {
+    const winDashSnap = makeSnapshot({
+      platform: "windows",
+      hostname: "DESKTOP-WIN11",
+      managed_mode: true,
+      effective_mode: "hub",
+      effective_hub_url: "https://win.tail1234.ts.net",
+      pinned_workbench_url: "https://win.tail1234.ts.net",
+      hub_db: {
+        path: "C:\\Users\\alice\\.hydra\\hub.db",
+        initialized: true,
+        is_laptop: false,
+        laptop_detail: "",
+      },
+      config: {
+        config_exists: true,
+        config_path: "C:\\Users\\alice\\.hydra\\config.yaml",
+        hub_url: "https://win.tail1234.ts.net",
+        machine_id: "m-win",
+        machine_name: "DESKTOP-WIN11",
+        owner_pubkey: "ed25519:abcd1234",
+        mode: "control",
+        allowed_roots: ["C:\\Users\\alice\\projects"],
+        enabled_clis: ["codex"],
+        hub_transport_mode: "direct",
+        has_unrestricted_root: false,
+      },
+      hub_managed: {
+        role: "hub",
+        state: "crashed",
+        pid: null,
+        restart_count: 5,
+        last_error: "listen tcp 127.0.0.1:8080: bind: address already in use",
+        log_path: "C:\\Users\\alice\\.hydra\\logs\\hub.log",
+        binary_path: "C:\\Program Files\\Hydra\\hydra-hub.exe",
+      },
+      agent_managed: {
+        role: "agent",
+        state: "running",
+        pid: 8888,
+        restart_count: 0,
+        last_error: "",
+        log_path: "C:\\Users\\alice\\.hydra\\logs\\agent-server.log",
+        binary_path: "C:\\Program Files\\Hydra\\hydra-agent-server.exe",
+      },
+      hydra_binaries: [
+        { id: "agent-server", installed: true, path: "C:\\Program Files\\Hydra\\hydra-agent-server.exe" },
+        { id: "hub", installed: true, path: "C:\\Program Files\\Hydra\\hydra-hub.exe" },
+      ],
+    });
+
+    const winUpdateCheck: UpdateCheckResult = {
+      current_version: "0.1.0",
+      latest_version: "0.2.0",
+      release_tag: "v0.2.0",
+      channel: "release",
+      update_available: true,
+      asset_name: "hydra-windows-amd64-setup.exe",
+      expected_sha256: "f".repeat(64),
+      release_url: "https://github.com/66Ronghua99/Hydra/releases/tag/v0.2.0",
+      strategy: "windows_nsis_installer",
+      app_bundle_path: null,
+      app_bundle_writable: false,
+    };
+
+    const html = renderToStaticMarkup(
+      <App
+        initialSnapshot={winDashSnap}
+        initialLocale="zh-CN"
+        initialSettingsOpen
+        initialUpdateCheck={winUpdateCheck}
+      />
+    );
+    expect(html).toContain('data-testid="hub-managed-crashed-alert"');
+    expect(html).toContain("address already in use");
+    expect(html).toContain('data-testid="hub-start-btn"');
+    expect(html).toContain('data-testid="hub-restart-btn"');
+    expect(html).toContain('data-testid="hub-stop-btn"');
+    expect(html).toContain('data-testid="agent-start-btn"');
+    expect(html).toContain('data-testid="windows-cli-install-guides"');
+    expect(html).toContain("Git Bash");
+    expect(html).toContain("npm install -g @openai/codex");
+    expect(html).toContain('data-testid="copy-diagnostics-btn"');
+    expect(html).toContain('data-testid="windows-smartscreen-note"');
+    expect(html).toContain("下载校验并启动安装程序");
+    expect(html).not.toContain('data-testid="worker-install-bins-btn"');
+    expect(html).not.toContain("<code>hydra</code>");
   });
 });

@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_yaml::{Mapping, Value};
 
-use crate::security::{validate_allowed_root, validate_cli_arg};
+use crate::security::{is_reparse_or_symlink, validate_allowed_root, validate_cli_arg};
 
 pub const ALLOWED_CLI_IDS: &[&str] = &["agy", "codex", "omp", "kimi-code"];
 
@@ -32,12 +32,13 @@ pub struct AgentConfigPatch {
     pub enabled_clis: Option<Vec<String>>,
 }
 
-/// Ensures the parent directory exists as a non-symlink directory with <= 0700 permissions.
+/// Ensures the parent directory exists as a non-symlink/non-reparse directory with private permissions
+/// (`0700` on Unix, Protected DACL on Windows).
 pub fn ensure_private_config_dir(dir: &Path) -> Result<(), String> {
     if let Ok(meta) = fs::symlink_metadata(dir) {
-        if meta.file_type().is_symlink() {
+        if is_reparse_or_symlink(&meta) {
             return Err(format!(
-                "Refusing symlink config directory '{}'",
+                "Refusing symlink or reparse config directory '{}'",
                 dir.display()
             ));
         }
@@ -56,6 +57,10 @@ pub fn ensure_private_config_dir(dir: &Path) -> Result<(), String> {
                     .map_err(|e| format!("Failed to tighten config dir permissions to 0700: {e}"))?;
             }
         }
+        #[cfg(windows)]
+        {
+            crate::win_api::apply_protected_dacl(dir, true)?;
+        }
         return Ok(());
     }
 
@@ -65,6 +70,10 @@ pub fn ensure_private_config_dir(dir: &Path) -> Result<(), String> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("Chmod config dir '{}' to 0700: {e}", dir.display()))?;
+    }
+    #[cfg(windows)]
+    {
+        crate::win_api::apply_protected_dacl(dir, true)?;
     }
     Ok(())
 }
@@ -84,9 +93,9 @@ pub fn read_config_summary(config_path: &Path) -> Result<AgentConfigSummary, Str
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(summary),
         Err(e) => return Err(format!("Inspect config '{}': {e}", config_path.display())),
     };
-    if meta.file_type().is_symlink() {
+    if is_reparse_or_symlink(&meta) {
         return Err(format!(
-            "Refusing to read symlink config file '{}'",
+            "Refusing to read symlink or reparse config file '{}'",
             config_path.display()
         ));
     }
@@ -147,9 +156,9 @@ pub fn update_config_fields(
 
     let mut root_map = match fs::symlink_metadata(config_path) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
+            if is_reparse_or_symlink(&meta) {
                 return Err(format!(
-                    "Refusing to modify symlink config file '{}'",
+                    "Refusing to modify symlink or reparse config file '{}'",
                     config_path.display()
                 ));
             }
@@ -257,18 +266,23 @@ fn atomic_write_private_file(target: &Path, content: &[u8]) -> Result<(), String
     }
     drop(file);
 
-    // Final symlink check on target immediately before atomic rename.
+    // Final symlink/reparse check on target immediately before atomic rename.
     if let Ok(meta) = fs::symlink_metadata(target) {
-        if meta.file_type().is_symlink() {
+        if is_reparse_or_symlink(&meta) {
             let _ = fs::remove_file(&tmp_path);
             return Err(format!(
-                "Refusing to overwrite symlink '{}'",
+                "Refusing to overwrite symlink or reparse point '{}'",
                 target.display()
             ));
         }
     }
 
-    fs::rename(&tmp_path, target).map_err(|e| {
+    #[cfg(windows)]
+    {
+        let _ = crate::win_api::apply_protected_dacl(&tmp_path, false);
+    }
+
+    rename_with_windows_retry(&tmp_path, target).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
         format!("Atomically replace '{}': {e}", target.display())
     })?;
@@ -278,7 +292,35 @@ fn atomic_write_private_file(target: &Path, content: &[u8]) -> Result<(), String
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(target, fs::Permissions::from_mode(0o600));
     }
+    #[cfg(windows)]
+    {
+        crate::win_api::apply_protected_dacl(target, false)?;
+    }
     Ok(())
+}
+
+pub(crate) fn rename_with_windows_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let mut last_err = None;
+        for attempt in 0..3 {
+            match fs::rename(src, dst) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 2 => {
+                    last_err = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "rename retry exhausted")
+        }))
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(src, dst)
+    }
 }
 
 fn get_str(map: &Mapping, key: &str) -> String {

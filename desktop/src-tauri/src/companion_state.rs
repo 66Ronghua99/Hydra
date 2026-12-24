@@ -5,10 +5,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{ensure_private_config_dir, read_config_summary, AgentConfigSummary};
+use crate::config::{
+    ensure_private_config_dir, read_config_summary, rename_with_windows_retry, AgentConfigSummary,
+};
 use crate::security::{
-    hydra_home_dir, normalize_hub_origin, validate_mirror_url, validate_pinned_hub_origin,
-    validate_proxy_url,
+    hydra_home_dir, is_reparse_or_symlink, normalize_hub_origin, validate_mirror_url,
+    validate_pinned_hub_origin, validate_proxy_url,
+};
+use crate::service_install::{
+    validate_allowed_tailscale_users, validate_hub_service_public_url, validate_loopback_bind_addr,
 };
 use crate::system::{HubDbStatus, ServiceStatus};
 use crate::tailscale::TailscaleStatus;
@@ -43,6 +48,16 @@ pub struct CompanionPreferences {
     pub update_mirror_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_proxy_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedded_hub_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedded_hub_public_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedded_hub_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedded_hub_allowed_users: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedded_agent_enabled: Option<bool>,
 }
 
 impl Default for CompanionPreferences {
@@ -54,6 +69,11 @@ impl Default for CompanionPreferences {
             update_channel: default_update_channel(),
             update_mirror_url: None,
             update_proxy_url: None,
+            embedded_hub_enabled: None,
+            embedded_hub_public_url: None,
+            embedded_hub_addr: None,
+            embedded_hub_allowed_users: None,
+            embedded_agent_enabled: None,
         }
     }
 }
@@ -69,6 +89,11 @@ pub struct CompanionPreferencesPatch {
     pub update_channel: Option<String>,
     pub update_mirror_url: Option<String>,
     pub update_proxy_url: Option<String>,
+    pub embedded_hub_enabled: Option<bool>,
+    pub embedded_hub_public_url: Option<String>,
+    pub embedded_hub_addr: Option<String>,
+    pub embedded_hub_allowed_users: Option<String>,
+    pub embedded_agent_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,6 +172,26 @@ pub fn normalize_and_validate_preferences(
         }
     }
 
+    if let Some(raw_hub_url) = prefs.embedded_hub_public_url.take() {
+        let trimmed = raw_hub_url.trim();
+        if !trimmed.is_empty() {
+            let valid = validate_hub_service_public_url(trimmed)?;
+            prefs.embedded_hub_public_url = Some(valid);
+        }
+    }
+
+    if let Some(raw_addr) = prefs.embedded_hub_addr.take() {
+        let trimmed = raw_addr.trim();
+        if !trimmed.is_empty() {
+            let valid = validate_loopback_bind_addr(trimmed)?;
+            prefs.embedded_hub_addr = Some(valid);
+        }
+    }
+
+    if let Some(raw_users) = prefs.embedded_hub_allowed_users.take() {
+        prefs.embedded_hub_allowed_users = validate_allowed_tailscale_users(Some(&raw_users))?;
+    }
+
     Ok(prefs)
 }
 
@@ -160,9 +205,9 @@ pub fn read_companion_preferences(path: &Path) -> Result<CompanionPreferences, S
         }
         Err(e) => return Err(format!("Inspect companion preferences '{}': {e}", path.display())),
     };
-    if meta.file_type().is_symlink() {
+    if is_reparse_or_symlink(&meta) {
         return Err(format!(
-            "Refusing to read symlink preferences file '{}'",
+            "Refusing to read symlink or reparse preferences file '{}'",
             path.display()
         ));
     }
@@ -213,9 +258,9 @@ pub fn write_companion_preferences(
     ensure_private_config_dir(parent)?;
 
     if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
+        if is_reparse_or_symlink(&meta) {
             return Err(format!(
-                "Refusing to overwrite symlink preferences file '{}'",
+                "Refusing to overwrite symlink or reparse preferences file '{}'",
                 path.display()
             ));
         }
@@ -270,16 +315,21 @@ fn atomic_write_private_json(target: &Path, content: &[u8]) -> Result<(), String
     drop(file);
 
     if let Ok(meta) = fs::symlink_metadata(target) {
-        if meta.file_type().is_symlink() {
+        if is_reparse_or_symlink(&meta) {
             let _ = fs::remove_file(&tmp_path);
             return Err(format!(
-                "Refusing to overwrite symlink '{}'",
+                "Refusing to overwrite symlink or reparse point '{}'",
                 target.display()
             ));
         }
     }
 
-    fs::rename(&tmp_path, target).map_err(|e| {
+    #[cfg(windows)]
+    {
+        let _ = crate::win_api::apply_protected_dacl(&tmp_path, false);
+    }
+
+    rename_with_windows_retry(&tmp_path, target).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
         format!("Atomically replace '{}': {e}", target.display())
     })?;
@@ -288,6 +338,10 @@ fn atomic_write_private_json(target: &Path, content: &[u8]) -> Result<(), String
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(target, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(windows)]
+    {
+        crate::win_api::apply_protected_dacl(target, false)?;
     }
     Ok(())
 }
@@ -333,6 +387,33 @@ pub fn update_companion_preferences_at(
         } else {
             Some(proxy)
         };
+    }
+    if let Some(en) = patch.embedded_hub_enabled {
+        current.embedded_hub_enabled = Some(en);
+    }
+    if let Some(url) = patch.embedded_hub_public_url {
+        current.embedded_hub_public_url = if url.trim().is_empty() {
+            None
+        } else {
+            Some(url)
+        };
+    }
+    if let Some(addr) = patch.embedded_hub_addr {
+        current.embedded_hub_addr = if addr.trim().is_empty() {
+            None
+        } else {
+            Some(addr)
+        };
+    }
+    if let Some(users) = patch.embedded_hub_allowed_users {
+        current.embedded_hub_allowed_users = if users.trim().is_empty() {
+            None
+        } else {
+            Some(users)
+        };
+    }
+    if let Some(en) = patch.embedded_agent_enabled {
+        current.embedded_agent_enabled = Some(en);
     }
 
     write_companion_preferences(&path, current)
@@ -428,7 +509,17 @@ pub fn derive_effective_mode_and_url(
         .and_then(|u| validate_pinned_hub_origin(u).ok())
         .map(|(o, _)| o);
 
-    let effective_mode = if hub_db.initialized || hub_service.installed || hub_service.running {
+    let embedded_hub_origin = prefs
+        .embedded_hub_public_url
+        .as_deref()
+        .and_then(|u| validate_pinned_hub_origin(u).ok())
+        .map(|(o, _)| o);
+
+    let effective_mode = if hub_db.initialized
+        || hub_service.installed
+        || hub_service.running
+        || prefs.embedded_hub_enabled == Some(true)
+    {
         "hub"
     } else if worker_origin.is_some() {
         "worker"
@@ -440,6 +531,7 @@ pub fn derive_effective_mode_and_url(
 
     let effective_hub_url = match effective_mode {
         "hub" => tailscale_serve_origin
+            .or(embedded_hub_origin)
             .or(worker_origin)
             .or(pinned_pref_origin)
             .unwrap_or_default(),

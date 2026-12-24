@@ -83,6 +83,7 @@ export function UpdateCard({
   const applyButtonLabel = (strategy: string): string => {
     if (strategy === "macos_self_replace") return t.update.applySelfReplace;
     if (strategy === "macos_dmg_download") return t.update.applyDmgDownload;
+    if (strategy === "windows_nsis_installer") return t.update.applyWindowsNsis;
     return t.update.applyDebDownload;
   };
 
@@ -145,6 +146,15 @@ export function UpdateCard({
               {applying ? t.update.applying : applyButtonLabel(checkResult.strategy)}
             </button>
           </div>
+          {checkResult.strategy === "windows_nsis_installer" && (
+            <p
+              className="muted"
+              style={{ marginTop: 8, marginBottom: 0 }}
+              data-testid="windows-smartscreen-note"
+            >
+              {t.update.windowsSmartScreenNote}
+            </p>
+          )}
         </div>
       )}
 
@@ -167,6 +177,11 @@ export function UpdateCard({
                 </button>
               </div>
             </div>
+          )}
+          {applyResult.strategy === "windows_nsis_installer" && (
+            <p className="muted" style={{ marginTop: 8, marginBottom: 0 }}>
+              {t.update.windowsSmartScreenNote}
+            </p>
           )}
         </div>
       )}

@@ -18,14 +18,19 @@ import {
   installHubService,
   installHydraBinaries,
   openHydraWorkbench,
+  openTailscaleGuideUrl,
   pickWorkspaceDirectory,
   setPinnedHubUrl,
+  startEmbeddedAgent,
+  startEmbeddedHub,
   type CommandOutputSummary,
   type CompanionUpdateChannel,
   type EnvironmentSnapshot,
+  type ManagedProcessStatus,
   type ServiceInstallResult,
   type WorkerEnrollRequest,
 } from "../utils/tauriApi";
+import { HubInitModal } from "./HubInitModal";
 
 export type WizardBranch = "choose" | "launcher" | "worker" | "hub";
 
@@ -41,11 +46,13 @@ export interface OneClickEnrollParams {
   tailscaleSocket?: string;
   pasteErrors?: string[];
   autoStartService: boolean;
+  managedMode?: boolean;
   platform: string;
   t: DesktopMessages;
   clearSecretState: () => void;
   enrollFn?: (req: WorkerEnrollRequest) => Promise<CommandOutputSummary>;
   installServiceFn?: () => Promise<ServiceInstallResult>;
+  startEmbeddedAgentFn?: () => Promise<ManagedProcessStatus>;
 }
 
 export interface OneClickEnrollOutcome {
@@ -173,6 +180,7 @@ export async function runOneClickWorkerEnroll(
 
   const enrollFn = params.enrollFn ?? enrollDesktopWorker;
   const installServiceFn = params.installServiceFn ?? installAgentService;
+  const startEmbeddedAgentFn = params.startEmbeddedAgentFn ?? startEmbeddedAgent;
 
   const enrollRes = await enrollFn({
     hub_url: hubUrl,
@@ -187,6 +195,28 @@ export async function runOneClickWorkerEnroll(
       ? { tailscale_socket: sock }
       : {}),
   });
+
+  const useManagedAgent = Boolean(params.managedMode || params.platform === "windows");
+  if (params.autoStartService && useManagedAgent) {
+    try {
+      const status = await startEmbeddedAgentFn();
+      return {
+        ok: true,
+        enrolled: true,
+        serviceStarted: status.state === "running" || status.state === "starting",
+        message: `${enrollRes.message} (${status.state})`.trim(),
+        bannerKind: "ok",
+      };
+    } catch (svcErr) {
+      return {
+        ok: true,
+        enrolled: true,
+        serviceStarted: false,
+        message: `${t.setup.serviceStartPartialError} ${String(svcErr)}`,
+        bannerKind: "error",
+      };
+    }
+  }
 
   if (params.autoStartService && (params.platform === "macos" || params.platform === "linux")) {
     try {
@@ -287,14 +317,18 @@ export function WelcomeWizard({
   const [hubTransport, setHubTransport] = useState(initialOk?.hubTransport || "");
   const [hubProxy, setHubProxy] = useState(initialOk?.hubProxy || "");
   const [tailscaleSocket, setTailscaleSocket] = useState(initialOk?.tailscaleSocket || "");
+  const isManaged = Boolean(snapshot.managed_mode || snapshot.platform === "windows");
   const [autoStartService, setAutoStartService] = useState(
-    snapshot.platform === "macos" || snapshot.platform === "linux"
+    isManaged || snapshot.platform === "macos" || snapshot.platform === "linux"
   );
   const [enrolling, setEnrolling] = useState(false);
   const [installingSvc, setInstallingSvc] = useState(false);
 
   // Hub setup state
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [hubInitModalOpen, setHubInitModalOpen] = useState(false);
+  const [serveAuthUrl, setServeAuthUrl] = useState(snapshot.tailscale.serve_auth_url || "");
+  const [hubStartedPromptWorker, setHubStartedPromptWorker] = useState(false);
   const [servePort, setServePort] = useState("443");
   const [serveTarget, setServeTarget] = useState("http://127.0.0.1:8080");
   const [hubPublicUrl, setHubPublicUrl] = useState(() => {
@@ -483,7 +517,8 @@ export function WelcomeWizard({
         hubProxy,
         tailscaleSocket,
         pasteErrors,
-        autoStartService,
+        autoStartService: isManaged || autoStartService,
+        managedMode: isManaged,
         platform: snapshot.platform,
         t,
         clearSecretState: () => {
@@ -521,6 +556,14 @@ export function WelcomeWizard({
     }
   };
 
+  const handleOpenGuideUrl = async (url: string) => {
+    try {
+      await openTailscaleGuideUrl(url);
+    } catch (err) {
+      onBanner("error", String(err));
+    }
+  };
+
   const handleConfigureServeAndHubService = async (e: React.FormEvent) => {
     e.preventDefault();
     const portNum = Number.parseInt(servePort, 10);
@@ -530,7 +573,28 @@ export function WelcomeWizard({
     }
     setInstallingSvc(true);
     try {
-      await configureTailscaleServe(portNum, serveTarget);
+      const tsRes = await configureTailscaleServe(portNum, serveTarget);
+      if (tsRes.serve_auth_url) {
+        setServeAuthUrl(tsRes.serve_auth_url);
+        onBanner("error", t.wizard.serveAuthRequired);
+        return;
+      }
+      setServeAuthUrl("");
+      if (isManaged) {
+        await startEmbeddedHub({
+          publicUrl: hubPublicUrl,
+          addr: hubAddr,
+          allowedUsers: hubAllowedUsers.trim() || undefined,
+        });
+        await onRefresh();
+        onBanner("ok", `${t.dashboard.hubActionDone} start`);
+        if (!snapshot.config.config_exists) {
+          setHubStartedPromptWorker(true);
+          return;
+        }
+        onReturnToDashboard();
+        return;
+      }
       const res = await installHubService({
         publicUrl: hubPublicUrl,
         addr: hubAddr,
@@ -757,12 +821,12 @@ export function WelcomeWizard({
   }
 
   if (branch === "worker") {
-    const missingAgentBins = !agentBin.installed || !hydraBin.installed;
+    const missingAgentBins = !isManaged && (!agentBin.installed || !hydraBin.installed);
     const hasParsedPreview = Boolean(workerHubUrl.trim() || ownerFp.trim() || pairingToken.trim());
     const fpSegments = formatFingerprintSegments(ownerFp);
     const showWorkerNonTsWarning = isNonTailscaleRemoteUrl(workerHubUrl);
     const tokenPreview = redactPairingToken(pairingToken);
-    const isUnixHost = snapshot.platform === "macos" || snapshot.platform === "linux";
+    const isUnixHost = !isManaged && (snapshot.platform === "macos" || snapshot.platform === "linux");
     const canSubmitWorkerEnroll =
       !enrolling &&
       pasteErrors.length === 0 &&
@@ -803,15 +867,21 @@ export function WelcomeWizard({
             <li>
               <code>agent-server</code>
               <span className={`pill ${agentBin.installed ? "pill-ok" : "pill-warn"}`}>
-                {agentBin.installed ? t.status.installed : t.status.missing}
+                {agentBin.installed
+                  ? isManaged
+                    ? t.wizard.embeddedReadyBadge
+                    : t.status.installed
+                  : t.status.missing}
               </span>
             </li>
-            <li>
-              <code>hydra</code>
-              <span className={`pill ${hydraBin.installed ? "pill-ok" : "pill-warn"}`}>
-                {hydraBin.installed ? t.status.installed : t.status.missing}
-              </span>
-            </li>
+            {!isManaged && (
+              <li>
+                <code>hydra</code>
+                <span className={`pill ${hydraBin.installed ? "pill-ok" : "pill-warn"}`}>
+                  {hydraBin.installed ? t.status.installed : t.status.missing}
+                </span>
+              </li>
+            )}
           </ul>
           {missingAgentBins && (
             <div style={{ marginTop: 10 }}>
@@ -1174,8 +1244,18 @@ export function WelcomeWizard({
     );
   }
 
-  // Hub setup branch (strictly zero Hub credential inputs in WebView!)
-  const missingHubBins = !hubBin.installed || !hydraBin.installed;
+  // Hub setup branch (macOS/Linux: terminal-only `hydra setup --role hub`; Windows managed: Plan A modal `[H-INIT-1..6]`)
+  const missingHubBins = !isManaged && (!hubBin.installed || !hydraBin.installed);
+  const tsDownloadUrl = isManaged
+    ? t.wizard.tailscaleWindowsDownloadUrl
+    : t.wizard.tailscaleDownloadUrl;
+  const effectiveServeAuthUrl = serveAuthUrl || snapshot.tailscale.serve_auth_url || "";
+  const showAlsoWorkerCta =
+    isManaged &&
+    snapshot.hub_db.initialized &&
+    !snapshot.config.config_exists &&
+    (hubStartedPromptWorker || snapshot.hub_managed?.state === "running");
+
   return (
     <section className="card" data-testid="hub-setup-card">
       <div className="update-row">
@@ -1199,26 +1279,71 @@ export function WelcomeWizard({
         <p className="muted">{t.wizard.hubStep1Desc}</p>
         <div className="cmd-box">
           <div className="cmd-row" style={{ marginBottom: 6 }}>
-            <code>{t.wizard.tailscaleDownloadUrl}</code>
-            <button
-              type="button"
-              className="btn btn-secondary"
-              onClick={() => void copyText("ts-dl", t.wizard.tailscaleDownloadUrl)}
-            >
-              {copiedKey === "ts-dl" ? t.copied : t.copy}
-            </button>
+            <code>{tsDownloadUrl}</code>
+            <div className="row-actions">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => void handleOpenGuideUrl(tsDownloadUrl)}
+              >
+                {t.wizard.openLink}
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => void copyText("ts-dl", tsDownloadUrl)}
+              >
+                {copiedKey === "ts-dl" ? t.copied : t.copy}
+              </button>
+            </div>
           </div>
           <div className="cmd-row">
             <code>{t.wizard.tailscaleDnsUrl}</code>
-            <button
-              type="button"
-              className="btn btn-secondary"
-              onClick={() => void copyText("ts-dns", t.wizard.tailscaleDnsUrl)}
-            >
-              {copiedKey === "ts-dns" ? t.copied : t.copy}
-            </button>
+            <div className="row-actions">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => void handleOpenGuideUrl(t.wizard.tailscaleDnsUrl)}
+              >
+                {t.wizard.openLink}
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => void copyText("ts-dns", t.wizard.tailscaleDnsUrl)}
+              >
+                {copiedKey === "ts-dns" ? t.copied : t.copy}
+              </button>
+            </div>
           </div>
         </div>
+        {effectiveServeAuthUrl && (
+          <div className="alert alert-warn" data-testid="tailscale-serve-auth-banner">
+            <div>
+              <div>{t.wizard.serveAuthRequired}</div>
+              <div className="cmd-row" style={{ marginTop: 6 }}>
+                <code>{effectiveServeAuthUrl}</code>
+                <div className="row-actions">
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => void handleOpenGuideUrl(effectiveServeAuthUrl)}
+                    data-testid="open-serve-auth-url-btn"
+                  >
+                    {t.wizard.openLink}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => void copyText("ts-serve-auth", effectiveServeAuthUrl)}
+                  >
+                    {copiedKey === "ts-serve-auth" ? t.copied : t.copy}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
         <ul className="check-list">
           <li>
             <span>{t.status.tailscale}</span>
@@ -1245,44 +1370,59 @@ export function WelcomeWizard({
         </ul>
       </div>
 
-      <div className="step-block">
-        <h3>{t.wizard.hubStep2Title}</h3>
-        <ul className="check-list">
-          <li>
-            <code>hub</code>
-            <span className={`pill ${hubBin.installed ? "pill-ok" : "pill-warn"}`}>
-              {hubBin.installed ? t.status.installed : t.status.missing}
-            </span>
-          </li>
-          <li>
-            <code>hydra</code>
-            <span className={`pill ${hydraBin.installed ? "pill-ok" : "pill-warn"}`}>
-              {hydraBin.installed ? t.status.installed : t.status.missing}
-            </span>
-          </li>
-        </ul>
-        {missingHubBins && (
-          <div style={{ marginTop: 10 }}>
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={installingBins}
-              onClick={() => void handleInstallBinaries(["hub", "agent"])}
-              data-testid="install-hub-bins-btn"
-            >
-              {installingBins ? t.wizard.installingBinaries : t.wizard.installHubBinaries}
-            </button>
-            {renderNetworkOptions()}
-          </div>
-        )}
-      </div>
+      {!isManaged && (
+        <div className="step-block">
+          <h3>{t.wizard.hubStep2Title}</h3>
+          <ul className="check-list">
+            <li>
+              <code>hub</code>
+              <span className={`pill ${hubBin.installed ? "pill-ok" : "pill-warn"}`}>
+                {hubBin.installed ? t.status.installed : t.status.missing}
+              </span>
+            </li>
+            <li>
+              <code>hydra</code>
+              <span className={`pill ${hydraBin.installed ? "pill-ok" : "pill-warn"}`}>
+                {hydraBin.installed ? t.status.installed : t.status.missing}
+              </span>
+            </li>
+          </ul>
+          {missingHubBins && (
+            <div style={{ marginTop: 10 }}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={installingBins}
+                onClick={() => void handleInstallBinaries(["hub", "agent"])}
+                data-testid="install-hub-bins-btn"
+              >
+                {installingBins ? t.wizard.installingBinaries : t.wizard.installHubBinaries}
+              </button>
+              {renderNetworkOptions()}
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="step-block">
-        <h3>{t.wizard.hubStep3Title}</h3>
-        <p className="muted">{t.wizard.hubStep3Desc}</p>
+        <h3>{isManaged ? t.wizard.hubStep3TitleManaged : t.wizard.hubStep3Title}</h3>
+        <p className="muted">
+          {isManaged ? t.wizard.hubStep3DescManaged : t.wizard.hubStep3Desc}
+        </p>
         {snapshot.hub_db.initialized ? (
           <div className="alert alert-ok">
             {t.setup.hubDbReady} <code>{snapshot.hub_db.path}</code>
+          </div>
+        ) : isManaged ? (
+          <div className="row-actions">
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => setHubInitModalOpen(true)}
+              data-testid="open-hub-init-modal-btn"
+            >
+              {t.wizard.hubInitOpenBtn}
+            </button>
           </div>
         ) : (
           <div className="cmd-box">
@@ -1302,7 +1442,7 @@ export function WelcomeWizard({
       </div>
 
       <div className="step-block">
-        <h3>{t.wizard.hubStep4Title}</h3>
+        <h3>{isManaged ? t.wizard.hubStep4TitleManaged : t.wizard.hubStep4Title}</h3>
         <form className="form-grid" onSubmit={handleConfigureServeAndHubService}>
           <label>
             {t.wizard.hubPublicUrlLabel}
@@ -1349,13 +1489,51 @@ export function WelcomeWizard({
               type="submit"
               className="btn btn-primary"
               disabled={installingSvc}
-              data-testid="install-hub-service-btn"
+              data-testid={isManaged ? "start-embedded-hub-btn" : "install-hub-service-btn"}
             >
-              {t.wizard.installHubServiceBtn}
+              {isManaged ? t.wizard.startEmbeddedHubBtn : t.wizard.installHubServiceBtn}
             </button>
           </div>
         </form>
       </div>
+
+      {showAlsoWorkerCta && (
+        <div className="verify-card" style={{ marginTop: 12 }} data-testid="hub-also-add-worker-card">
+          <strong>{t.wizard.embeddedHubAlsoWorkerTitle}</strong>
+          <p className="muted" style={{ margin: 0 }}>
+            {t.wizard.embeddedHubAlsoWorkerDesc}
+          </p>
+          <div className="row-actions">
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => setBranch("worker")}
+              data-testid="hub-also-add-worker-btn"
+            >
+              {t.wizard.embeddedHubAlsoWorkerBtn}
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={onReturnToDashboard}
+            >
+              {t.backToDashboard}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {hubInitModalOpen && (
+        <HubInitModal
+          open={hubInitModalOpen}
+          t={t}
+          onClose={() => setHubInitModalOpen(false)}
+          onInitialized={async () => {
+            setHubInitModalOpen(false);
+            await onRefresh();
+          }}
+        />
+      )}
     </section>
   );
 }
