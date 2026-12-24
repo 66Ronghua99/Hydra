@@ -12,6 +12,7 @@ import type {
 } from "@hydra/protocol";
 import { groupProjectsForMachine, splitProjectsByActivity } from "../views/sorting.js";
 import { DirectoryPicker } from "./DirectoryPicker.js";
+import { isAbsolutePath } from "../utils/pathUtils.js";
 import { NewSessionAccountBar } from "./accounts/NewSessionAccountBar.js";
 import {
   getAvailableEffortsForModel,
@@ -265,7 +266,7 @@ export function NewSessionModal({
   const nativeSupported = catalog ? catalog.native_supported : true;
   const supportsImages =
     nativeSupported && (catalog?.prompt_capabilities ? catalog.prompt_capabilities.image : true);
-  const supportsFiles = nativeSupported && projectPath.trim().startsWith("/");
+  const supportsFiles = nativeSupported && isAbsolutePath(projectPath);
 
   useEffect(() => {
     if (!supportsImages && attachedImagesRef.current.length > 0) {
@@ -391,7 +392,7 @@ export function NewSessionModal({
     const trimmedPrompt = prompt.trim();
     const attachments = toProtocolAttachments(attachedImages, attachedFiles);
     if (!machineId || !trimmedPath || (!trimmedPrompt && attachments.length === 0)) return;
-    if (!trimmedPath.startsWith("/")) {
+    if (!isAbsolutePath(trimmedPath)) {
       setErr(t("newSession.errAbsolutePath"));
       return;
     }

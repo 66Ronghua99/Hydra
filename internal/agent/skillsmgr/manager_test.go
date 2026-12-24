@@ -510,4 +510,30 @@ func TestWindowsReparseBufferEncodeDecodeAndPathMatching(t *testing.T) {
 	if !strings.EqualFold(pathKeyForOS(`C:\Foo`, "windows"), `c:\foo`) {
 		t.Fatalf("unexpected Windows pathKeyForOS")
 	}
+
+	// 5. Windows reparse chain resolves 8.3 short names + NTFS junctions and breaks on cycles.
+	eval83 := func(p string) string {
+		return strings.ReplaceAll(p, `RUNNER~1`, `runneradmin`)
+	}
+	junctions := map[string]string{
+		`c:\users\runneradmin\test\.gemini\skills`: `C:\Users\RUNNER~1\test\dotfiles\skills`,
+		`c:\users\runneradmin\test\loop-a`:         `C:\Users\runneradmin\test\loop-b`,
+		`c:\users\runneradmin\test\loop-b`:         `C:\Users\runneradmin\test\loop-a`,
+	}
+	expandMock := func(p string) (string, bool) {
+		if tgt, ok := junctions[pathKeyForOS(p, "windows")]; ok {
+			return tgt, true
+		}
+		return "", false
+	}
+	gotResolved := resolveWindowsReparseChain(`C:\Users\RUNNER~1\test\.gemini\skills`, maxLinkResolveHops, eval83, expandMock)
+	wantResolved := `C:\Users\runneradmin\test\dotfiles\skills`
+	if !samePathForOS(gotResolved, wantResolved, "windows") {
+		t.Fatalf("resolveWindowsReparseChain = %q, want %q", gotResolved, wantResolved)
+	}
+	// Cycle A -> B -> A must terminate cleanly without hanging.
+	gotCycle := resolveWindowsReparseChain(`C:\Users\runneradmin\test\loop-a`, maxLinkResolveHops, eval83, expandMock)
+	if !samePathForOS(gotCycle, `C:\Users\runneradmin\test\loop-a`, "windows") {
+		t.Fatalf("expected cycle to break cleanly at loop-a, got %q", gotCycle)
+	}
 }

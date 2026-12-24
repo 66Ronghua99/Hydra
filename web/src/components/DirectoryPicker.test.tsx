@@ -2,7 +2,12 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DirListResponse, HydraClient } from "@hydra/protocol";
-import { DirectoryPicker, UnrestrictedRootWarningBanner } from "./DirectoryPicker.js";
+import {
+  buildBreadcrumbs,
+  DirectoryPicker,
+  isPathWithinAnyRoot,
+  UnrestrictedRootWarningBanner,
+} from "./DirectoryPicker.js";
 
 const stateHook = vi.hoisted(() => ({
   slots: [] as unknown[],
@@ -182,5 +187,56 @@ describe("DirectoryPicker unrestricted_root_warning banner", () => {
     stateHook.cursor = 0;
     const loadedHtml = renderToStaticMarkup(DirectoryPicker(props));
     expect(loadedHtml).not.toContain('data-testid="unrestricted-root-warning"');
+  });
+
+  it("renders Windows drive breadcrumbs without leading '/' and enables crumbs inside allowed_roots", async () => {
+    expect(buildBreadcrumbs("C:\\Users\\alice\\codes\\proj")).toEqual([
+      { label: "C:\\", path: "C:\\" },
+      { label: "Users", path: "C:\\Users" },
+      { label: "alice", path: "C:\\Users\\alice" },
+      { label: "codes", path: "C:\\Users\\alice\\codes" },
+      { label: "proj", path: "C:\\Users\\alice\\codes\\proj" },
+    ]);
+    expect(
+      isPathWithinAnyRoot("c:\\users\\alice\\codes\\proj", ["C:\\Users\\alice\\codes"])
+    ).toBe(true);
+    expect(isPathWithinAnyRoot("C:\\Users\\alice", ["C:\\Users\\alice\\codes"])).toBe(false);
+
+    const payload: DirListResponse = {
+      current_path: "C:\\Users\\alice\\codes\\proj",
+      parent_path: "C:\\Users\\alice\\codes",
+      home_path: "C:\\Users\\alice",
+      allowed_roots: ["C:\\Users\\alice\\codes"],
+      entries: [{ name: "web", path: "C:\\Users\\alice\\codes\\proj\\web", is_git_repo: true }],
+      unrestricted_root_warning: false,
+    };
+    const client = {
+      rpc: vi.fn(async () => ({ type: "rpc_response", payload })),
+    } as unknown as HydraClient;
+
+    const props = {
+      client,
+      machineId: "m-win",
+      selectedPath: "C:\\Users\\alice\\codes\\proj",
+      recentPaths: ["C:\\Users\\alice\\codes\\other"],
+      onSelectPath: vi.fn(),
+    };
+
+    stateHook.cursor = 0;
+    DirectoryPicker(props);
+    for (const eff of stateHook.effects.splice(0)) {
+      eff();
+    }
+    await vi.waitFor(() => {
+      expect(client.rpc).toHaveBeenCalledTimes(1);
+    });
+
+    stateHook.cursor = 0;
+    const loadedHtml = renderToStaticMarkup(DirectoryPicker(props));
+    expect(loadedHtml).toContain("C:\\");
+    expect(loadedHtml).not.toContain("/C:\\");
+    expect(loadedHtml).toContain("codes");
+    expect(loadedHtml).toContain("proj");
+    expect(loadedHtml).toContain("other");
   });
 });

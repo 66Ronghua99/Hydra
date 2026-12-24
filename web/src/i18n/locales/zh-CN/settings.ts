@@ -39,7 +39,8 @@ export const ZH_CN_SETTINGS = {
   "newSession.errMaxImages": "最多可附加 {{max}} 张图片。",
   "newSession.errTotalImageBytes": "图片附件总大小超过 6 MB 限制。",
   "newSession.errAttachImage": "附加图片失败",
-  "newSession.errAbsolutePath": "项目路径必须是以 '/' 开头的绝对路径，或点击“浏览...”选择目录。",
+  "newSession.errAbsolutePath":
+    "项目路径必须是绝对路径（如 /path/to/repo 或 C:\\path\\to\\repo），或点击“浏览...”选择目录。",
   "newSession.errCreateSession": "创建会话失败",
 
   // DirectoryPicker
@@ -281,6 +282,7 @@ export const ZH_CN_SETTINGS = {
   "skills.checking": "正在检测...",
   "skills.unavailable": "不可用",
   "skills.cliNotFound": "PATH 中未找到 `hydra` 可执行文件",
+  "skills.cliManagedByDesktop": "由 Hydra 桌面端托管（Skills 同步直接走 Agent Server，无需独立 CLI）",
   "skills.offlinePromptPrefix": "请先将 ",
   "skills.offlinePromptSuffix": " 上线后再检查或安装 Hydra 平台 Skills。",
   "skills.inspecting": "正在检查内置 Skills 与本地代理目录...",

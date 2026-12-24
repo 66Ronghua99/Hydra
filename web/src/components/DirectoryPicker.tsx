@@ -17,6 +17,12 @@ import {
 import type { HydraClient, DirEntry, DirListResponse } from "@hydra/protocol";
 import { shortenPath } from "../views/sorting.js";
 import { useTranslation } from "../i18n/index.js";
+import {
+  buildPathBreadcrumbs,
+  isPathWithinAnyRoot as isCrossPlatformPathWithinAnyRoot,
+  pathBaseName,
+  type PathBreadcrumb,
+} from "../utils/pathUtils.js";
 
 interface Props {
   client: HydraClient;
@@ -27,48 +33,18 @@ interface Props {
   onClose?: () => void;
 }
 
-interface BreadcrumbPart {
-  label: string;
-  path: string;
-}
+type BreadcrumbPart = PathBreadcrumb;
 
 export function buildBreadcrumbs(fullPath: string): BreadcrumbPart[] {
-  const cleaned = fullPath.trim();
-  if (!cleaned) return [];
-  if (cleaned === "/") {
-    return [{ label: "/", path: "/" }];
-  }
-  const parts = cleaned.split("/").filter(Boolean);
-  const crumbs: BreadcrumbPart[] = [{ label: "/", path: "/" }];
-  let acc = "";
-  for (const part of parts) {
-    acc += `/${part}`;
-    crumbs.push({ label: part, path: acc });
-  }
-  return crumbs;
+  return buildPathBreadcrumbs(fullPath);
 }
 
 export function isPathWithinAnyRoot(path: string, roots: string[]): boolean {
-  if (!path || roots.length === 0) return false;
-  for (const rawRoot of roots) {
-    const root = rawRoot === "/" ? "/" : rawRoot.replace(/\/+$/, "");
-    if (!root) continue;
-    if (root === "/") {
-      if (path.startsWith("/")) return true;
-      continue;
-    }
-    if (path === root || path.startsWith(root + "/")) {
-      return true;
-    }
-  }
-  return false;
+  return isCrossPlatformPathWithinAnyRoot(path, roots);
 }
 
 function baseName(p: string): string {
-  const cleaned = p.replace(/\/+$/, "");
-  if (!cleaned) return "/";
-  const idx = cleaned.lastIndexOf("/");
-  return idx >= 0 ? cleaned.slice(idx + 1) : cleaned;
+  return pathBaseName(p, "/");
 }
 
 export function UnrestrictedRootWarningBanner({ onDismiss }: { onDismiss: () => void }) {
@@ -258,7 +234,7 @@ export function DirectoryPicker({
         )}
         {allowedRoots.map((root) => {
           if (root === homePath) return null;
-          const label = root === "/" ? "/" : baseName(root);
+          const label = baseName(root);
           return (
             <button
               key={root}

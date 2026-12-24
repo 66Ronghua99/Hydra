@@ -12,6 +12,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import type { BotGroupSummary, BotSummary } from "@hydra/protocol";
+import { pathBaseName } from "../../utils/pathUtils.js";
 import {
   botTrustBadgeClass,
   formatBotIndicatorStatus,
@@ -38,7 +39,9 @@ export function ColdStartCard({
 }: ColdStartCardProps) {
   const { t, locale } = useTranslation();
   const starterPacks = getStarterPacks(locale);
-  const scopeDisplay = targetScope ? targetScope.split("/").pop() || targetScope : t("common.global");
+  const scopeDisplay = targetScope
+    ? pathBaseName(targetScope, targetScope) || targetScope
+    : t("common.global");
   return (
     <div className="rounded-2xl border border-line bg-surface p-4 space-y-3">
       <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2.5 sm:gap-3">
@@ -161,7 +164,7 @@ export function BotCardView({
 }: BotCardViewProps) {
   const { t, locale } = useTranslation();
   const scopeLabel = b.scope_root
-    ? b.project_name || b.scope_root.split("/").pop() || b.scope_root
+    ? b.project_name || pathBaseName(b.scope_root, b.scope_root) || b.scope_root
     : t("common.global");
   const headerTooltip = [b.id, b.description].filter(Boolean).join(" — ");
   const status = botStatusIndicator(b, locale);

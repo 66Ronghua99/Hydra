@@ -23,6 +23,7 @@ import { GitDiffContent } from "./GitDiffContent.js";
 import type { SettingsSection } from "./SettingsModal.js";
 import { useTranslation } from "../i18n/index.js";
 import { InboxView } from "../views/InboxView.js";
+import { pathBaseName } from "../utils/pathUtils.js";
 import { ProjectDetailView } from "../views/ProjectDetailView.js";
 import { SessionChatView, type ExternalFileAttachmentRequest } from "../views/SessionChatView.js";
 
@@ -257,7 +258,7 @@ function WorkbenchTabContentInner({
         machine_id: opts.machineId,
         agent_type: opts.agentType,
         project_id: opts.projectPath || "bot-task",
-        project_name: opts.projectPath.split("/").filter(Boolean).pop() || "Bot Task",
+        project_name: pathBaseName(opts.projectPath, "Bot Task") || "Bot Task",
         project_path: opts.projectPath,
         is_git_repo: true,
         session_id: opts.sessionId,
@@ -304,9 +305,7 @@ function WorkbenchTabContentInner({
           machineId,
           projectPath: effectivePath,
           projectName:
-            mount.label ||
-            effectivePath.split("/").filter(Boolean).pop() ||
-            "Workspace",
+            mount.label || pathBaseName(effectivePath, "Workspace") || "Workspace",
         },
         "side"
       );

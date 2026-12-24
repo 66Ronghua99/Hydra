@@ -1,5 +1,6 @@
 import type { SessionSummary } from "@hydra/protocol";
 import { formatRelativeTimeCompact, type Locale } from "../i18n/index.js";
+import { shortenHomePath } from "../utils/pathUtils.js";
 
 export const ACTIVE_WINDOW_DAYS = 30;
 export const ACTIVE_WINDOW_SEC = ACTIVE_WINDOW_DAYS * 24 * 60 * 60;
@@ -265,10 +266,5 @@ export function formatRelativeTime(
 }
 
 export function shortenPath(fullPath: string): string {
-  if (!fullPath) return "";
-  const homeMatch = fullPath.match(/^\/(?:Users|home)\/[^/]+(\/.*)?$/);
-  if (homeMatch) {
-    return `~${homeMatch[1] || ""}`;
-  }
-  return fullPath;
+  return shortenHomePath(fullPath);
 }

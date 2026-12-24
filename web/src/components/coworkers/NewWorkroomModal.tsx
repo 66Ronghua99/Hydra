@@ -28,6 +28,11 @@ import {
 } from "@hydra/protocol";
 import { DirectoryPicker } from "../DirectoryPicker.js";
 import {
+  normalizeDirPath,
+  pathBaseName,
+  pathParentDir,
+} from "../../utils/pathUtils.js";
+import {
   coworkerCompositeKey,
   dispatchSignedCoworkerAction,
   getCoworkerColorToken,
@@ -61,17 +66,11 @@ export interface SelectedMemberDraft {
 }
 
 function baseName(p: string): string {
-  const cleaned = p.replace(/\/+$/, "");
-  if (!cleaned) return "root";
-  const idx = cleaned.lastIndexOf("/");
-  return idx >= 0 ? cleaned.slice(idx + 1) || "root" : cleaned;
+  return pathBaseName(p, "root") || "root";
 }
 
 export function normalizeWorkspacePath(rawPath: string): string {
-  const trimmed = rawPath.trim();
-  if (!trimmed) return "";
-  const stripped = trimmed.replace(/\/+$/, "");
-  return stripped || "/";
+  return normalizeDirPath(rawPath);
 }
 
 export function allocateUniqueWorkspaceId(
@@ -121,10 +120,7 @@ export function appendWorkspaceMountDraft(
 }
 
 function parentDir(p: string): string {
-  const cleaned = p.replace(/\/+$/, "");
-  const idx = cleaned.lastIndexOf("/");
-  if (idx <= 0) return "/";
-  return cleaned.slice(0, idx);
+  return pathParentDir(p) || "/";
 }
 
 export function reconcileLeadSelection(
@@ -220,7 +216,7 @@ async function probePathIsGitRepo(
   machineId: string,
   targetPath: string
 ): Promise<boolean> {
-  const cleaned = targetPath.trim().replace(/\/+$/, "");
+  const cleaned = normalizeDirPath(targetPath);
   if (!cleaned) return false;
   try {
     const parent = parentDir(cleaned);
@@ -230,7 +226,7 @@ async function probePathIsGitRepo(
     });
     if (!resp.error && resp.payload?.entries) {
       const match = resp.payload.entries.find(
-        (e) => e.path.replace(/\/+$/, "") === cleaned
+        (e) => normalizeDirPath(e.path).toLowerCase() === cleaned.toLowerCase()
       );
       if (match) return Boolean(match.is_git_repo);
     }

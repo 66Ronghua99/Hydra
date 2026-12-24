@@ -78,6 +78,7 @@ export interface CompanionPreferences {
   embedded_hub_addr?: string;
   embedded_hub_allowed_users?: string;
   embedded_agent_enabled?: boolean;
+  last_applied_companion_sha256?: string;
 }
 
 export interface CompanionPreferencesPatch {
@@ -92,6 +93,7 @@ export interface CompanionPreferencesPatch {
   embedded_hub_addr?: string;
   embedded_hub_allowed_users?: string;
   embedded_agent_enabled?: boolean;
+  last_applied_companion_sha256?: string;
 }
 
 export interface SetPinnedHubUrlResult {

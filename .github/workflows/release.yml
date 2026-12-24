@@ -27,8 +27,10 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Checkout repository
+      - name: Checkout repository (full history)
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -79,8 +81,10 @@ jobs:
           - os: ubuntu-24.04
             platform: linux-amd64
     steps:
-      - name: Checkout repository
+      - name: Checkout repository (full history)
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Linux Tauri system dependencies
         if: runner.os == 'Linux'
@@ -124,17 +128,47 @@ jobs:
       - name: Build desktop frontend
         run: pnpm --dir desktop build
 
+      - name: Resolve release version for Companion build
+        id: ver
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          SEMVER_RE='^v[0-9]+\.[0-9]+\.[0-9]+$'
+          if [[ "${REF_TYPE}" == "tag" ]]; then
+            VERSION="${REF_NAME}"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            VERSION="${INPUT_TAG}"
+          else
+            NEXT="$(./scripts/next-semver.sh)"
+            VERSION="${NEXT#ALREADY_TAGGED=}"
+          fi
+          if [[ ! "${VERSION}" =~ ${SEMVER_RE} ]]; then
+            echo "Error: resolved release version '${VERSION}' is not valid SemVer" >&2
+            exit 1
+          fi
+          echo "version=${VERSION#v}" >> "${GITHUB_OUTPUT}"
+
       - name: Rust clippy (-D warnings)
         env:
           HYDRA_NO_SERVICE_CTL: "1"
+          HYDRA_COMPANION_VERSION: ${{ steps.ver.outputs.version }}
+          HYDRA_COMPANION_COMMIT: ${{ github.sha }}
         run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
 
       - name: Rust unit tests
         env:
           HYDRA_NO_SERVICE_CTL: "1"
+          HYDRA_COMPANION_VERSION: ${{ steps.ver.outputs.version }}
+          HYDRA_COMPANION_COMMIT: ${{ github.sha }}
         run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
 
       - name: Package desktop companion (${{ matrix.platform }})
+        env:
+          HYDRA_COMPANION_VERSION: ${{ steps.ver.outputs.version }}
+          HYDRA_COMPANION_COMMIT: ${{ github.sha }}
         run: ./scripts/package-desktop.sh --out dist/desktop
 
       - name: Upload desktop companion artifact
@@ -209,11 +243,13 @@ jobs:
             ./internal/agent/runtime \
             ./internal/agent/adapters/... \
             ./internal/agent/accounts/... \
+            ./internal/agent/skillsmgr/... \
             ./internal/tailscale/... \
             ./internal/agent/hubdial/... \
             ./cmd/hub/...
 
       - name: Build bundled Windows sidecars (hydra-hub & hydra-agent-server)
+        id: winver
         env:
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
@@ -233,6 +269,7 @@ jobs:
             echo "Error: resolved release version '${VERSION}' is not valid SemVer" >&2
             exit 1
           fi
+          echo "version=${VERSION#v}" >> "${GITHUB_OUTPUT}"
 
           COMMIT="$(git rev-parse HEAD)"
           BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -261,14 +298,21 @@ jobs:
       - name: Rust clippy (-D warnings)
         env:
           HYDRA_NO_SERVICE_CTL: "1"
+          HYDRA_COMPANION_VERSION: ${{ steps.winver.outputs.version }}
+          HYDRA_COMPANION_COMMIT: ${{ github.sha }}
         run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
 
       - name: Rust unit tests
         env:
           HYDRA_NO_SERVICE_CTL: "1"
+          HYDRA_COMPANION_VERSION: ${{ steps.winver.outputs.version }}
+          HYDRA_COMPANION_COMMIT: ${{ github.sha }}
         run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
 
       - name: Package self-contained Windows NSIS installer
+        env:
+          HYDRA_COMPANION_VERSION: ${{ steps.winver.outputs.version }}
+          HYDRA_COMPANION_COMMIT: ${{ github.sha }}
         run: ./scripts/package-desktop.sh --out dist/desktop
 
       - name: Upload Windows desktop artifact

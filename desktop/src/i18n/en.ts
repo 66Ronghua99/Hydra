@@ -205,7 +205,7 @@ export const en = {
     applyDebDownload: "Download Verified .deb",
     applyWindowsNsis: "Download & Run Verified Installer",
     windowsSmartScreenNote:
-      "Unsigned open-source build: if Windows SmartScreen prompts on first run, verify the SHA-256 above and click More info -> Run anyway.",
+      "Hydra will stop embedded Hub/Agent and exit automatically to launch the verified NSIS installer (keep 'Run Hydra Companion' checked on finish to resume). Unsigned open-source build: if Windows SmartScreen prompts, verify the SHA-256 above and click More info -> Run anyway.",
     applying: "Downloading & verifying SHA-256...",
     debCommandLabel: "Run this command in your terminal to upgrade (no hidden sudo):",
     savedToLabel: "Verified file saved to:",

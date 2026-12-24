@@ -345,6 +345,7 @@ jobs:
             ./internal/agent/runtime \
             ./internal/agent/adapters/... \
             ./internal/agent/accounts/... \
+            ./internal/agent/skillsmgr/... \
             ./internal/tailscale/... \
             ./internal/agent/hubdial/... \
             ./cmd/hub/...
