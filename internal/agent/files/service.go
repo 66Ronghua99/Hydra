@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,6 +21,7 @@ import (
 
 	"github.com/66Ronghua99/Hydra/internal/agent/fspolicy"
 	"github.com/66Ronghua99/Hydra/internal/agent/guard"
+	"github.com/66Ronghua99/Hydra/internal/fssec"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
@@ -82,7 +82,13 @@ func (s *Service) resolveWorkroomRoot(target string) (string, bool) {
 		return "", false
 	}
 	trimmed := strings.TrimSpace(target)
-	if trimmed == "" || !filepath.IsAbs(trimmed) {
+	if trimmed == "" {
+		return "", false
+	}
+	if err := fssec.ValidateHostPathSyntax(trimmed); err != nil {
+		return "", false
+	}
+	if !filepath.IsAbs(trimmed) {
 		return "", false
 	}
 	cleanTarget := filepath.Clean(trimmed)
@@ -135,6 +141,9 @@ func (s *Service) resolveSafePath(projectPath, target string) (string, string, *
 	if strings.TrimSpace(projectPath) == "" {
 		return "", "", &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "project path is required"}
 	}
+	if err := fssec.ValidateHostPathSyntax(strings.TrimSpace(projectPath)); err != nil {
+		return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "unsafe project path"}
+	}
 	if !filepath.IsAbs(strings.TrimSpace(projectPath)) {
 		return "", "", &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "project path must be absolute"}
 	}
@@ -182,6 +191,17 @@ func (s *Service) resolveSafePath(projectPath, target string) (string, string, *
 	if target == "" || target == "." {
 		return projReal, projReal, nil
 	}
+	if runtime.GOOS == "windows" {
+		if filepath.IsAbs(target) || target[0] == '\\' || target[0] == '/' || strings.ContainsRune(target, ':') {
+			if err := fssec.ValidateWindowsPathSyntax(target); err != nil {
+				return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "unsafe target path"}
+			}
+		} else if err := fssec.ValidateWindowsRelPathSyntax(target); err != nil {
+			return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "unsafe target path"}
+		}
+	} else if err := fssec.ValidateHostPathSyntax(target); err != nil {
+		return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "unsafe target path"}
+	}
 
 	var candidate string
 	if filepath.IsAbs(target) {
@@ -221,14 +241,27 @@ func (s *Service) resolveSafePath(projectPath, target string) (string, string, *
 }
 
 func isWithinDir(path, dir string) bool {
-	if path == dir {
+	return isWithinDirWithCase(path, dir, runtime.GOOS == "darwin" || runtime.GOOS == "windows")
+}
+
+func isWithinDirWithCase(path, dir string, caseInsensitive bool) bool {
+	c := filepath.Clean(path)
+	d := filepath.Clean(dir)
+	if vc, vd := filepath.VolumeName(c), filepath.VolumeName(d); (vc != "" || vd != "") && !strings.EqualFold(vc, vd) {
+		return false
+	}
+	if caseInsensitive {
+		c = strings.ToLower(c)
+		d = strings.ToLower(d)
+	}
+	if c == d {
 		return true
 	}
 	sep := string(filepath.Separator)
-	if dir == sep {
-		return strings.HasPrefix(path, sep)
+	if d == sep || filepath.Dir(d) == d {
+		return strings.HasPrefix(c, d)
 	}
-	return strings.HasPrefix(path, dir+sep)
+	return strings.HasPrefix(c, d+sep)
 }
 
 func (s *Service) matchingAllowedRoot(resolved string) (string, bool) {
@@ -430,7 +463,7 @@ func openDirRootStepByStep(projReal, relDir string) (*os.Root, *protocol.RPCErro
 			}
 			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: lerr.Error()}
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
+		if fssec.IsReparseOrSymlink(info) {
 			_ = cur.Close()
 			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "symlink directory traversal blocked"}
 		}
@@ -473,7 +506,7 @@ func openFileStepByStep(projReal, relPath string) (*os.File, *protocol.RPCError)
 	}
 	defer dirRoot.Close()
 
-	if linfo, lerr := dirRoot.Lstat(base); lerr == nil && linfo.Mode()&os.ModeSymlink != 0 {
+	if linfo, lerr := dirRoot.Lstat(base); lerr == nil && fssec.IsReparseOrSymlink(linfo) {
 		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "symlink file open blocked"}
 	}
 
@@ -542,7 +575,7 @@ func (s *Service) ListTree(projectPath, relDir string, includeIgnored bool) ([]p
 	out := make([]protocol.FileTreeEntry, 0, len(entries))
 	for _, e := range entries {
 		name := e.Name()
-		isSymlink := e.Type()&os.ModeSymlink != 0
+		isSymlink := e.Type()&(os.ModeSymlink|os.ModeIrregular) != 0
 		if !isSymlink && !includeIgnored && e.IsDir() && isDefaultIgnoredDir(name) {
 			continue
 		}
@@ -575,7 +608,7 @@ func (s *Service) ListTree(projectPath, relDir string, includeIgnored bool) ([]p
 			if lerr != nil {
 				continue
 			}
-			if info.Mode()&os.ModeSymlink == 0 {
+			if !fssec.IsReparseOrSymlink(info) {
 				isDir := info.IsDir()
 				if !includeIgnored && isDir && isDefaultIgnoredDir(name) {
 					continue
@@ -710,6 +743,9 @@ func (s *Service) ListDirs(reqPath string, showHidden bool) (*protocol.DirListRe
 		if rpcErr != nil {
 			return nil, rpcErr
 		}
+		if err := fssec.ValidateHostPathSyntax(expanded); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "unsafe directory path"}
+		}
 		if !filepath.IsAbs(expanded) {
 			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "directory path must be absolute"}
 		}
@@ -735,7 +771,7 @@ func (s *Service) ListDirs(reqPath string, showHidden bool) (*protocol.DirListRe
 	out := make([]protocol.DirEntry, 0, len(rawEntries))
 	for _, e := range rawEntries {
 		// Fast-skip regular files, sockets, FIFOs without extra syscalls.
-		isSymlink := e.Type()&os.ModeSymlink != 0
+		isSymlink := e.Type()&(os.ModeSymlink|os.ModeIrregular) != 0
 		if !e.IsDir() && !isSymlink {
 			continue
 		}
@@ -828,7 +864,11 @@ func (s *Service) resolveBrowsableDir(target string) (string, *protocol.RPCError
 	if s.policy == nil {
 		return "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "guard not configured"}
 	}
-	absTarget, err := filepath.Abs(target)
+	trimmed := strings.TrimSpace(target)
+	if err := fssec.ValidateHostPathSyntax(trimmed); err != nil {
+		return "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "unsafe directory path"}
+	}
+	absTarget, err := filepath.Abs(trimmed)
 	if err != nil {
 		return "", &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid directory path"}
 	}
@@ -1189,7 +1229,7 @@ func (s *Service) SearchFiles(projectPath, query string, limit int) (*protocol.F
 		}
 
 		name := d.Name()
-		isSymlink := d.Type()&os.ModeSymlink != 0
+		isSymlink := d.Type()&(os.ModeSymlink|os.ModeIrregular) != 0
 		if d.IsDir() {
 			if isDefaultIgnoredDir(name) || s.isSecretName(name) || fspolicy.IsSensitiveDirName(name) {
 				return filepath.SkipDir
@@ -1380,7 +1420,7 @@ func (s *Service) ResolveContextFile(projectPath, relPath string, startLine, end
 
 	relSlash := filepath.ToSlash(rel)
 	mimeType := detectTextMIME(relSlash)
-	baseURI := (&url.URL{Scheme: "file", Path: filepath.ToSlash(fileReal)}).String()
+	baseURI := buildFileURI(fileReal)
 
 	buildURI := func(sLine, eLine int) string {
 		if sLine <= 0 {

@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -72,6 +73,10 @@ func Normalize(cfg TransportConfig) TransportConfig {
 
 // Validate validates a Hub TransportConfig fail-closed without leaking proxy credentials.
 func Validate(cfg TransportConfig) error {
+	return validateForOS(cfg, runtime.GOOS)
+}
+
+func validateForOS(cfg TransportConfig, goos string) error {
 	if hasControlChars(string(cfg.Mode)) {
 		return fmt.Errorf("hub_transport.mode contains control characters")
 	}
@@ -106,6 +111,9 @@ func Validate(cfg TransportConfig) error {
 		return nil
 
 	case ModeTailscaleUDS:
+		if goos == "windows" {
+			return fmt.Errorf("hub_transport.mode %q is not supported on Windows; use %q with the Windows Tailscale service", ModeTailscaleUDS, ModeDirect)
+		}
 		if norm.TailscaleSocket == "" {
 			return fmt.Errorf("hub_transport.tailscale_socket is required when mode is %q", ModeTailscaleUDS)
 		}

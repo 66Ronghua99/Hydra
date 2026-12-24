@@ -260,17 +260,16 @@ func (pg *ProcessGroup) Alive() bool {
 		pg.mu.Unlock()
 		return false
 	}
-	handle := pg.procHandle
+	if pg.procHandle != 0 {
+		// GetExitCodeProcess is non-blocking; call while holding pg.mu to avoid
+		// any race against concurrent Close() closing pg.procHandle.
+		var code uint32
+		err := windows.GetExitCodeProcess(pg.procHandle, &code)
+		pg.mu.Unlock()
+		return err == nil && code == winStillActive
+	}
 	pid := pg.pid
 	pg.mu.Unlock()
-
-	if handle != 0 {
-		var code uint32
-		if err := windows.GetExitCodeProcess(handle, &code); err == nil {
-			return code == winStillActive
-		}
-		return false
-	}
 	return IsProcessGroupAlive(pid)
 }
 

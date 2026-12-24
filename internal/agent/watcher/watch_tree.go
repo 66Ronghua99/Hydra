@@ -5,11 +5,13 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
+	"github.com/66Ronghua99/Hydra/internal/fssec"
 	"github.com/fsnotify/fsnotify"
 )
 
@@ -367,12 +369,15 @@ func addWatchTreeWithFilter(fw *fsnotify.Watcher, startDir string, roots []strin
 	}
 	cleanStart := filepath.Clean(startDir)
 	info, err := os.Lstat(cleanStart)
-	if err != nil || !info.IsDir() {
+	if err != nil || !info.IsDir() || fssec.IsReparseOrSymlink(info) {
 		return
 	}
 	_ = filepath.WalkDir(cleanStart, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil || d == nil {
 			return nil
+		}
+		if d.Type()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+			return filepath.SkipDir
 		}
 		if !d.IsDir() {
 			return nil
@@ -401,8 +406,16 @@ func addWatchTreeWithFilter(fw *fsnotify.Watcher, startDir string, roots []strin
 func pruneWatchedDir(fw *fsnotify.Watcher, path string, watched map[string]struct{}) {
 	clean := filepath.Clean(path)
 	prefix := clean + string(filepath.Separator)
+	caseInsensitive := runtime.GOOS == "windows"
+	cleanLower := strings.ToLower(clean)
+	prefixLower := strings.ToLower(prefix)
 	for p := range watched {
-		if p == clean || strings.HasPrefix(p, prefix) {
+		match := p == clean || strings.HasPrefix(p, prefix)
+		if !match && caseInsensitive {
+			pl := strings.ToLower(p)
+			match = pl == cleanLower || strings.HasPrefix(pl, prefixLower)
+		}
+		if match {
 			_ = fw.Remove(p)
 			delete(watched, p)
 		}
@@ -414,8 +427,8 @@ func pruneMissingWatched(fw *fsnotify.Watcher, watched map[string]struct{}) {
 		return
 	}
 	for p := range watched {
-		info, err := os.Stat(p)
-		if err != nil || !info.IsDir() {
+		info, err := os.Lstat(p)
+		if err != nil || !info.IsDir() || fssec.IsReparseOrSymlink(info) {
 			_ = fw.Remove(p)
 			delete(watched, p)
 		}

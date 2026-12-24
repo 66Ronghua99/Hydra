@@ -416,11 +416,15 @@ func runServe(args []string) {
 		ScanSessionNow:            mgr.ScanSessionNow,
 		CheckAdapterStillRunning:  mgr.IsAdapterBackgroundRunning,
 	})
-	rtMgr.SetBrokerConfig(broker.SpawnOptions{
-		ConfigDir:  *dir,
-		SocketPath: broker.DefaultSocketPath(*dir),
-		LockPath:   broker.DefaultLockPath(*dir),
-	})
+	if goruntime.GOOS == "windows" {
+		log.Printf("Windows mode: running native CLI runtimes in-process (runtime-broker disabled)")
+	} else {
+		rtMgr.SetBrokerConfig(broker.SpawnOptions{
+			ConfigDir:  *dir,
+			SocketPath: broker.DefaultSocketPath(*dir),
+			LockPath:   broker.DefaultLockPath(*dir),
+		})
+	}
 	mgr.SetRuntime(rtMgr)
 	tc.SetSessionProvider(mgr)
 
@@ -568,15 +572,20 @@ func runServe(args []string) {
 	//     no longer exist after broker attach & replay.
 	thMgr.ReconcilePendingRuntimeAsks(ctx)
 	// 6. Open UDS servers ONLY AFTER rehydration so retrying CLI calls never
-	//    hit unhydrated run tokens.
-	if err := udsSrv.Start(ctx); err != nil {
-		log.Printf("warning: taskhub control UDS server failed to start (%s): %v", sockPath, err)
-	}
-	if err := runUdsSrv.Start(ctx); err != nil {
-		log.Printf("warning: taskhub run UDS server failed to start (%s): %v", runSockPath, err)
-	}
-	if err := cwUdsSrv.Start(ctx); err != nil {
-		log.Printf("warning: coworker UDS server failed to start (%s): %v", cwSockPath, err)
+	//    hit unhydrated run tokens. On Windows v1, local UDS servers are disabled
+	//    (never falling back to unauthenticated loopback TCP).
+	if goruntime.GOOS == "windows" {
+		log.Printf("Windows mode: local UDS servers (taskhub/coworker) disabled in v1")
+	} else {
+		if err := udsSrv.Start(ctx); err != nil {
+			log.Printf("warning: taskhub control UDS server failed to start (%s): %v", sockPath, err)
+		}
+		if err := runUdsSrv.Start(ctx); err != nil {
+			log.Printf("warning: taskhub run UDS server failed to start (%s): %v", runSockPath, err)
+		}
+		if err := cwUdsSrv.Start(ctx); err != nil {
+			log.Printf("warning: coworker UDS server failed to start (%s): %v", cwSockPath, err)
+		}
 	}
 
 	// 7. Start watcher & Hub tunnel client.

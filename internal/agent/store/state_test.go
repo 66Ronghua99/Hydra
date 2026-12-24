@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 )
@@ -690,5 +691,43 @@ VALUES ('agy', 'legacy-sess', 7, 5, 1, 1, 1700000000);
 	cleared, err := st.Get("codex", "brand-new")
 	if err != nil || cleared == nil || cleared.CustomTitle != "" {
 		t.Fatalf("expected cleared custom_title, got %+v err=%v", cleared, err)
+	}
+}
+
+func TestOpenRejectsSymlinkSidecarsAndRestrictsWAL(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink sidecar test uses Unix os.Symlink")
+	}
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		t.Run("rejects_symlink_"+suffix, func(t *testing.T) {
+			dir := t.TempDir()
+			dbPath := filepath.Join(dir, "state.db")
+			decoy := filepath.Join(dir, "decoy.txt")
+			if err := os.WriteFile(decoy, []byte("x"), 0o600); err != nil {
+				t.Fatalf("WriteFile decoy: %v", err)
+			}
+			if err := os.Symlink(decoy, dbPath+suffix); err != nil {
+				t.Fatalf("Symlink %s: %v", suffix, err)
+			}
+			if st, err := Open(dbPath); err == nil {
+				_ = st.Close()
+				t.Fatalf("expected Open to reject symlink sidecar %s", suffix)
+			}
+		})
+	}
+
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "state.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if info, err := os.Stat(dbPath + suffix); err == nil {
+			if perm := info.Mode().Perm(); perm != 0o600 {
+				t.Fatalf("expected %s mode 0600, got %04o", suffix, perm)
+			}
+		}
 	}
 }

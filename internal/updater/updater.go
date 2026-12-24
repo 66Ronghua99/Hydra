@@ -327,6 +327,9 @@ func (u *Updater) Eligible() (bool, string) {
 	if u.binaryPath == "" {
 		return false, "could not resolve executable binary path"
 	}
+	if runtime.GOOS == "windows" && !u.opts.SkipServiceCheck {
+		return false, "self-update on Windows is managed by Hydra Desktop"
+	}
 	if isGoRunTempBinary(u.binaryPath) {
 		return false, fmt.Sprintf("running from temporary go-build binary (%s); install a persistent service with %s", u.binaryPath, u.installScriptHint())
 	}

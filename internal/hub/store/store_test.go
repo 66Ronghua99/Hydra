@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -724,5 +725,44 @@ func TestHubStoreEnforcesSynchronousFullAndForeignKeys(t *testing.T) {
 	}
 	if fk != 1 {
 		t.Fatalf("expected hub.db foreign_keys=ON (1), got %d", fk)
+	}
+}
+
+func TestOpenRejectsSymlinkSidecarsAndRestrictsWAL(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink sidecar test uses Unix os.Symlink")
+	}
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		t.Run("rejects_symlink_"+suffix, func(t *testing.T) {
+			dir := t.TempDir()
+			dbPath := filepath.Join(dir, "hub.db")
+			decoy := filepath.Join(dir, "decoy.txt")
+			if err := os.WriteFile(decoy, []byte("x"), 0o600); err != nil {
+				t.Fatalf("WriteFile decoy: %v", err)
+			}
+			if err := os.Symlink(decoy, dbPath+suffix); err != nil {
+				t.Fatalf("Symlink %s: %v", suffix, err)
+			}
+			if s, err := Open(dbPath); err == nil {
+				_ = s.Close()
+				t.Fatalf("expected Open to reject symlink sidecar %s", suffix)
+			}
+		})
+	}
+
+	// Newly opened DB restricts created WAL/SHM sidecars to 0600 on Unix.
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "hub.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if info, err := os.Stat(dbPath + suffix); err == nil {
+			if perm := info.Mode().Perm(); perm != 0o600 {
+				t.Fatalf("expected %s mode 0600, got %04o", suffix, perm)
+			}
+		}
 	}
 }
