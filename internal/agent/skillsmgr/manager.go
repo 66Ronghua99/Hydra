@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
+	"github.com/66Ronghua99/Hydra/internal/fssec"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 	bundledskills "github.com/66Ronghua99/Hydra/skills"
 )
@@ -155,13 +157,20 @@ func (m *Manager) findCLIBinary(name string) string {
 	if p, err := m.lookPath(name); err == nil && strings.TrimSpace(p) != "" {
 		return p
 	}
-	// Check common user-local fallback locations if PATH in launchd/systemd is narrow.
+	binName := name
+	if runtime.GOOS == "windows" && !strings.HasSuffix(strings.ToLower(binName), ".exe") {
+		binName += ".exe"
+		if p, err := m.lookPath(binName); err == nil && strings.TrimSpace(p) != "" {
+			return p
+		}
+	}
+	// Check common user-local fallback locations if PATH in launchd/systemd/GUI is narrow.
 	candidates := []string{}
 	if m.homeDir != "" {
-		candidates = append(candidates, filepath.Join(m.homeDir, ".local", "bin", name))
+		candidates = append(candidates, filepath.Join(m.homeDir, ".local", "bin", binName))
 	}
 	if exe, err := os.Executable(); err == nil && exe != "" {
-		candidates = append(candidates, filepath.Join(filepath.Dir(exe), name))
+		candidates = append(candidates, filepath.Join(filepath.Dir(exe), binName))
 	}
 	for _, c := range candidates {
 		if procutil.IsRunnableBinary(c) {
@@ -246,72 +255,40 @@ func (m *Manager) saveManifest(mf manifest) error {
 		return err
 	}
 	raw = append(raw, '\n')
-	return writeFileAtomic(filepath.Join(m.managedDir, manifestFileName), raw, 0o600)
-}
-
-func writeFileAtomic(dst string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(dst)
-	tmp, err := os.CreateTemp(dir, ".hydra-tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, dst); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return fssec.WriteFileAtomic(filepath.Join(m.managedDir, manifestFileName), raw, 0o600)
 }
 
 func (m *Manager) managedCanonicalDir() string {
 	return canonicalPath(m.managedDir)
 }
 
-// pointsInsideManaged returns true if symlink at linkPath resolves to a path equal to or inside managedDir.
+// inspectSymlinkTarget reports whether linkPath is a symlink or Windows NTFS
+// directory junction and returns its canonicalized target path.
 func (m *Manager) inspectSymlinkTarget(linkPath string) (isSymlink bool, resolvedTarget string, err error) {
 	info, err := os.Lstat(linkPath)
 	if err != nil {
 		return false, "", err
 	}
-	if info.Mode()&os.ModeSymlink == 0 {
+	if !fssec.IsReparseOrSymlink(info) {
 		return false, "", nil
 	}
-	rawTarget, err := os.Readlink(linkPath)
+	rawTarget, err := readDirLinkTarget(linkPath)
 	if err != nil {
 		return true, "", err
-	}
-	if !filepath.IsAbs(rawTarget) {
-		rawTarget = filepath.Join(filepath.Dir(linkPath), rawTarget)
 	}
 	return true, canonicalPath(rawTarget), nil
 }
 
 func isPathWithin(base, target string) bool {
-	if base == "" || target == "" {
-		return false
-	}
-	rel, err := filepath.Rel(base, target)
-	if err != nil {
-		return false
-	}
-	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+	return isPathWithinForOS(base, target, runtime.GOOS)
+}
+
+func samePath(a, b string) bool {
+	return samePathForOS(a, b, runtime.GOOS)
+}
+
+func pathKey(p string) string {
+	return pathKeyForOS(p, runtime.GOOS)
 }
 
 func isSafeSkillName(name string) bool {
@@ -337,10 +314,10 @@ func (m *Manager) removeManagedSkillDir(skillName, managedCanon string) {
 	}
 	skillDir := filepath.Join(m.managedDir, skillName)
 	canonDir := canonicalPath(skillDir)
-	if canonDir == managedCanon || !isPathWithin(managedCanon, canonDir) {
+	if samePath(canonDir, managedCanon) || !isPathWithin(managedCanon, canonDir) {
 		return
 	}
-	if info, err := os.Lstat(skillDir); err == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+	if info, err := os.Lstat(skillDir); err == nil && info.IsDir() && !fssec.IsReparseOrSymlink(info) {
 		_ = os.RemoveAll(skillDir)
 	}
 }
@@ -400,12 +377,13 @@ func (m *Manager) statusLocked() (*protocol.MachineSkillsStatusResponse, error) 
 		isSym := false
 		exists := false
 		if linfo, err := os.Lstat(dir); err == nil {
-			isSym = linfo.Mode()&os.ModeSymlink != 0
+			isSym = fssec.IsReparseOrSymlink(linfo)
 			if sinfo, serr := os.Stat(dir); serr == nil && sinfo.IsDir() {
 				exists = true
 			}
 		}
 		resDir := canonicalPath(dir)
+		resKey := pathKey(resDir)
 		metas = append(metas, targetMeta{
 			def:          td,
 			dir:          dir,
@@ -413,7 +391,7 @@ func (m *Manager) statusLocked() (*protocol.MachineSkillsStatusResponse, error) 
 			isSymlinkDir: isSym,
 			resolvedDir:  resDir,
 		})
-		byResolved[resDir] = append(byResolved[resDir], td.Agent)
+		byResolved[resKey] = append(byResolved[resKey], td.Agent)
 	}
 
 	targets := make([]protocol.AgentSkillsTargetStatus, 0, len(metas))
@@ -422,7 +400,7 @@ func (m *Manager) statusLocked() (*protocol.MachineSkillsStatusResponse, error) 
 
 	for _, tm := range metas {
 		var shared []string
-		for _, other := range byResolved[tm.resolvedDir] {
+		for _, other := range byResolved[pathKey(tm.resolvedDir)] {
 			if other != tm.def.Agent {
 				shared = append(shared, other)
 			}
@@ -455,7 +433,7 @@ func (m *Manager) statusLocked() (*protocol.MachineSkillsStatusResponse, error) 
 				linkSt.Status = "conflict"
 				linkSt.ExistingTarget = "existing non-symlink file or directory"
 				conflictCount++
-			case resolvedTarget == expectedTarget:
+			case samePath(resolvedTarget, expectedTarget):
 				if skillStatusByName[sk.Name] == "installed" {
 					linkSt.Status = "installed"
 					installedCount++
@@ -590,9 +568,9 @@ func (m *Manager) Sync(agents []string) (*protocol.MachineSkillsStatusResponse, 
 		return nil, err
 	}
 
-	// Guard against symlinked managed directory.
+	// Guard against symlinked or junctioned managed directory.
 	if info, err := os.Lstat(m.managedDir); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
+		if fssec.IsReparseOrSymlink(info) {
 			return nil, fmt.Errorf("refusing to write into symlinked managed skills directory %q", m.managedDir)
 		}
 		if !info.IsDir() {
@@ -614,13 +592,13 @@ func (m *Manager) Sync(agents []string) (*protocol.MachineSkillsStatusResponse, 
 	for _, sk := range bundled {
 		currentSkillSet[sk.Name] = true
 		skillDir := filepath.Join(m.managedDir, sk.Name)
-		if info, err := os.Lstat(skillDir); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		if info, err := os.Lstat(skillDir); err == nil && fssec.IsReparseOrSymlink(info) {
 			return nil, fmt.Errorf("refusing to write into symlinked skill directory %q", skillDir)
 		}
 		if err := os.MkdirAll(skillDir, 0o755); err != nil {
 			return nil, fmt.Errorf("create skill dir %s: %w", sk.Name, err)
 		}
-		if err := writeFileAtomic(filepath.Join(skillDir, "SKILL.md"), sk.Content, 0o644); err != nil {
+		if err := fssec.WriteFileAtomic(filepath.Join(skillDir, "SKILL.md"), sk.Content, 0o644); err != nil {
 			return nil, fmt.Errorf("write skill %s: %w", sk.Name, err)
 		}
 		newSkillsMap[sk.Name] = manifestSkillRecord{SHA256: sk.SHA256}
@@ -632,7 +610,7 @@ func (m *Manager) Sync(agents []string) (*protocol.MachineSkillsStatusResponse, 
 			continue
 		}
 		m.removeIfManagedSymlink(rec.LinkPath, managedCanon)
-		if rec.ResolvedLinkPath != "" && rec.ResolvedLinkPath != rec.LinkPath {
+		if rec.ResolvedLinkPath != "" && !samePath(rec.ResolvedLinkPath, rec.LinkPath) {
 			m.removeIfManagedSymlink(rec.ResolvedLinkPath, managedCanon)
 		}
 	}
@@ -643,16 +621,16 @@ func (m *Manager) Sync(agents []string) (*protocol.MachineSkillsStatusResponse, 
 		m.removeManagedSkillDir(oldSkill, managedCanon)
 	}
 
-	// 3. Create or repair symlinks for each selected target, deduplicating shared resolved dirs.
+	// 3. Create or repair symlinks/junctions for each selected target, deduplicating shared resolved dirs.
 	activeLinks := make([]manifestLinkRecord, 0, len(selected)*len(bundled))
 	activeResolvedPaths := make(map[string]bool)
-	seenTargetLink := make(map[string]bool) // resolvedDir + "/" + skill
+	seenTargetLink := make(map[string]bool) // pathKey(resolvedDir + "/" + skill)
 
 	for _, td := range selected {
 		dir := m.targetDir(td)
-		if linfo, lerr := os.Lstat(dir); lerr == nil && linfo.Mode()&os.ModeSymlink != 0 {
-			// Directory itself is a symlink (e.g. ~/.gemini/skills -> ~/dotfiles/skills).
-			// Verify the symlink target resolves to an existing directory (not dangling).
+		if linfo, lerr := os.Lstat(dir); lerr == nil && fssec.IsReparseOrSymlink(linfo) {
+			// Directory itself is a symlink/junction (e.g. ~/.gemini/skills -> ~/dotfiles/skills).
+			// Verify the target resolves to an existing directory (not dangling).
 			sinfo, serr := os.Stat(dir)
 			if serr != nil {
 				return nil, fmt.Errorf("agent %s skills directory %q is a broken symlink: %w", td.Agent, dir, serr)
@@ -677,7 +655,7 @@ func (m *Manager) Sync(agents []string) (*protocol.MachineSkillsStatusResponse, 
 			targetPath := filepath.Join(m.managedDir, sk.Name)
 			expectedTargetCanon := canonicalPath(targetPath)
 
-			dedupKey := resolvedLinkPath
+			dedupKey := pathKey(resolvedLinkPath)
 			linked := false
 
 			if seenTargetLink[dedupKey] {
@@ -686,21 +664,21 @@ func (m *Manager) Sync(agents []string) (*protocol.MachineSkillsStatusResponse, 
 				isSym, existingTarget, lerr := m.inspectSymlinkTarget(linkPath)
 				switch {
 				case errors.Is(lerr, os.ErrNotExist):
-					if err := os.Symlink(targetPath, linkPath); err != nil {
-						return nil, fmt.Errorf("symlink %s -> %s: %w", linkPath, targetPath, err)
+					if err := createDirLink(targetPath, linkPath); err != nil {
+						return nil, fmt.Errorf("link %s -> %s: %w", linkPath, targetPath, err)
 					}
 					linked = true
-				case lerr == nil && isSym && existingTarget == expectedTargetCanon:
+				case lerr == nil && isSym && samePath(existingTarget, expectedTargetCanon):
 					linked = true
 				case lerr == nil && isSym && isPathWithin(managedCanon, existingTarget):
-					// Stale symlink pointing inside our managed dir: atomically replace.
-					_ = os.Remove(linkPath)
-					if err := os.Symlink(targetPath, linkPath); err != nil {
+					// Stale link pointing inside our managed dir: replace safely.
+					_ = removeDirLink(linkPath)
+					if err := createDirLink(targetPath, linkPath); err != nil {
 						return nil, fmt.Errorf("relink %s -> %s: %w", linkPath, targetPath, err)
 					}
 					linked = true
 				default:
-					// Conflict with user-owned file, directory, or foreign symlink: never overwrite!
+					// Conflict with user-owned file, directory, or foreign link: never overwrite!
 					linked = false
 				}
 				if linked {
@@ -709,7 +687,7 @@ func (m *Manager) Sync(agents []string) (*protocol.MachineSkillsStatusResponse, 
 			}
 
 			if linked {
-				activeResolvedPaths[resolvedLinkPath] = true
+				activeResolvedPaths[dedupKey] = true
 				activeLinks = append(activeLinks, manifestLinkRecord{
 					Agent:            td.Agent,
 					Skill:            sk.Name,
@@ -733,7 +711,7 @@ func (m *Manager) Sync(agents []string) (*protocol.MachineSkillsStatusResponse, 
 		}
 		if selectedSet[prev.Agent] {
 			// If an agent's skills directory symlink moved since last sync, clean the old managed symlink.
-			if prev.ResolvedLinkPath != "" && !activeResolvedPaths[prev.ResolvedLinkPath] {
+			if prev.ResolvedLinkPath != "" && !activeResolvedPaths[pathKey(prev.ResolvedLinkPath)] {
 				m.removeIfManagedSymlink(prev.ResolvedLinkPath, managedCanon)
 			}
 			continue
@@ -797,7 +775,7 @@ func (m *Manager) Uninstall(agents []string) (*protocol.MachineSkillsStatusRespo
 	for _, rec := range prevMF.Links {
 		if selectedSet[rec.Agent] {
 			m.removeIfManagedSymlink(rec.LinkPath, managedCanon)
-			if rec.ResolvedLinkPath != "" && rec.ResolvedLinkPath != rec.LinkPath {
+			if rec.ResolvedLinkPath != "" && !samePath(rec.ResolvedLinkPath, rec.LinkPath) {
 				m.removeIfManagedSymlink(rec.ResolvedLinkPath, managedCanon)
 			}
 			continue
@@ -849,6 +827,6 @@ func (m *Manager) removeIfManagedSymlink(linkPath, managedCanon string) {
 		return
 	}
 	if isPathWithin(managedCanon, target) {
-		_ = os.Remove(linkPath)
+		_ = removeDirLink(linkPath)
 	}
 }

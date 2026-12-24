@@ -1738,6 +1738,7 @@ func (s *Service) filterGitStatusLines(raw string) string {
 	lines := strings.Split(strings.TrimSuffix(raw, "\n"), "\n")
 	kept := make([]string, 0, len(lines))
 	for _, line := range lines {
+		line = strings.TrimSuffix(line, "\r")
 		if line == "" {
 			continue
 		}
@@ -1757,6 +1758,7 @@ func (s *Service) filterGitStatusLines(raw string) string {
 }
 
 func (s *Service) isSecretStatusLine(line string) bool {
+	line = strings.TrimSuffix(line, "\r")
 	if len(line) < 4 {
 		return false
 	}

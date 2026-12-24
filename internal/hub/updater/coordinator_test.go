@@ -370,11 +370,12 @@ func TestSystemVersionEndpoint(t *testing.T) {
 func TestManifestCachingDevFreshCommitsAndEligibilityMatrix(t *testing.T) {
 	env := newTestEnv(t)
 
-	// Register 5 machines covering the entire eligibility matrix.
+	// Register 6 machines covering the entire eligibility matrix.
 	env.registerMachine(t, "m-online", "Online Box", "linux")
 	env.registerMachine(t, "m-offline", "Offline Box", "linux")
 	env.registerMachine(t, "m-readonly", "Readonly Box", "darwin")
-	env.registerMachine(t, "m-unsup", "Unsupported Box", "windows")
+	env.registerMachine(t, "m-unsup", "Unsupported Box", "freebsd")
+	env.registerMachine(t, "m-windows", "Windows Box", "windows")
 	env.registerMachine(t, "m-uptodate", "UpToDate Box", "darwin")
 
 	env.router.meta = map[string]relay.MachineRuntimeMeta{
@@ -388,6 +389,10 @@ func TestManifestCachingDevFreshCommitsAndEligibilityMatrix(t *testing.T) {
 		},
 		"m-unsup": {
 			MachineID: "m-unsup", Name: "Unsupported Box", Online: true,
+			Mode: "control", Version: "v0.1.0", Channel: "release", Commit: "1111111", OS: "freebsd", Arch: "amd64",
+		},
+		"m-windows": {
+			MachineID: "m-windows", Name: "Windows Box", Online: true,
 			Mode: "control", Version: "v0.1.0", Channel: "release", Commit: "1111111", OS: "windows", Arch: "amd64",
 		},
 		"m-uptodate": {
@@ -537,6 +542,9 @@ func TestManifestCachingDevFreshCommitsAndEligibilityMatrix(t *testing.T) {
 	}
 	if byID["m-unsup"].Eligible || !strings.Contains(byID["m-unsup"].IneligibleReason, "unsupported platform") {
 		t.Fatalf("m-unsup expected ineligible unsupported platform, got %+v", byID["m-unsup"])
+	}
+	if byID["m-windows"].Eligible || byID["m-windows"].IneligibleReason != "self-update on Windows is managed by Hydra Desktop" {
+		t.Fatalf("m-windows expected Hydra Desktop managed reason, got %+v", byID["m-windows"])
 	}
 	if !byID["m-uptodate"].Eligible || byID["m-uptodate"].UpdateAvailable {
 		t.Fatalf("m-uptodate expected eligible & !update_available, got %+v", byID["m-uptodate"])

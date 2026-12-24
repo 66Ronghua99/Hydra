@@ -343,8 +343,12 @@ func buildWindowsSearchDirs(agentType string, environ []string) []string {
 	if localAppData != "" {
 		addDir(joinWinPath(localAppData, "pnpm"))
 		addDir(joinWinPath(localAppData, "Yarn", "bin"))
+		addDir(joinWinPath(localAppData, "Microsoft", "WinGet", "Links"))
 	}
 	if userProfile != "" {
+		addDir(joinWinPath(userProfile, ".local", "bin"))
+		addDir(joinWinPath(userProfile, ".bun", "bin"))
+		addDir(joinWinPath(userProfile, ".volta", "bin"))
 		addDir(joinWinPath(userProfile, ".cargo", "bin"))
 		addDir(joinWinPath(userProfile, "scoop", "shims"))
 	}

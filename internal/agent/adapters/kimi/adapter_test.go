@@ -953,3 +953,31 @@ func TestKimiDiscoverRejectsIntermediateDirSymlinkEscapes(t *testing.T) {
 		t.Fatalf("expected swapped cached session sess-c to be rejected and pruned, got %+v", recsAfterSwap)
 	}
 }
+
+func TestDefaultKimiBinaryForOSWindowsPrefersExeAndIgnoresPOSIXShim(t *testing.T) {
+	base := t.TempDir()
+	binDir := filepath.Join(base, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	posixShim := filepath.Join(binDir, "kimi")
+	if err := os.WriteFile(posixShim, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unix picks ~/.kimi-code/bin/kimi; Windows ignores extensionless POSIX shim and falls back to "kimi".
+	if got := defaultKimiBinaryForOS(base, "linux"); got != posixShim {
+		t.Fatalf("linux defaultKimiBinaryForOS = %q, want %q", got, posixShim)
+	}
+	if got := defaultKimiBinaryForOS(base, "windows"); got != "kimi" {
+		t.Fatalf("windows defaultKimiBinaryForOS without kimi.exe = %q, want \"kimi\"", got)
+	}
+
+	winExe := filepath.Join(binDir, "kimi.exe")
+	if err := os.WriteFile(winExe, []byte("exe"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := defaultKimiBinaryForOS(base, "windows"); got != winExe {
+		t.Fatalf("windows defaultKimiBinaryForOS with kimi.exe = %q, want %q", got, winExe)
+	}
+}
