@@ -67,19 +67,110 @@ jobs:
       - name: Go test (with race detector)
         run: go test -race ./...
 
-  build-desktop:
-    name: Build Desktop Companion (${{ matrix.platform }})
-    runs-on: ${{ matrix.os }}
+  build-desktop-darwin:
+    name: Build Desktop Companion (darwin-arm64)
+    runs-on: macos-latest
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-latest
-            platform: darwin-arm64
-          - os: ubuntu-24.04
-            platform: linux-amd64
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: desktop/pnpm-lock.yaml
+
+      - name: Install desktop dependencies
+        run: pnpm --dir desktop install --frozen-lockfile
+
+      - name: Test desktop frontend
+        run: pnpm --dir desktop test
+
+      - name: Build desktop frontend
+        run: pnpm --dir desktop build
+
+      - name: Resolve release version for Companion build
+        id: ver
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          SEMVER_RE='^v[0-9]+\.[0-9]+\.[0-9]+$'
+          if [[ "${REF_TYPE}" == "tag" ]]; then
+            VERSION="${REF_NAME}"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            VERSION="${INPUT_TAG}"
+          else
+            NEXT="$(./scripts/next-semver.sh)"
+            VERSION="${NEXT#ALREADY_TAGGED=}"
+          fi
+          if [[ ! "${VERSION}" =~ ${SEMVER_RE} ]]; then
+            echo "Error: resolved release version '${VERSION}' is not valid SemVer" >&2
+            exit 1
+          fi
+          echo "version=${VERSION#v}" >> "${GITHUB_OUTPUT}"
+
+      - name: Rust clippy (-D warnings)
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+          HYDRA_COMPANION_VERSION: ${{ steps.ver.outputs.version }}
+          HYDRA_COMPANION_COMMIT: ${{ github.sha }}
+        run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Rust unit tests
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+          HYDRA_COMPANION_VERSION: ${{ steps.ver.outputs.version }}
+          HYDRA_COMPANION_COMMIT: ${{ github.sha }}
+        run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
+
+      - name: Package desktop companion (darwin-arm64)
+        env:
+          HYDRA_COMPANION_VERSION: ${{ steps.ver.outputs.version }}
+          HYDRA_COMPANION_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          export SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          export BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          ./scripts/package-desktop.sh --out dist/desktop
+          node -e 'console.log(JSON.stringify({ platform: "darwin-arm64", version: process.env.HYDRA_COMPANION_VERSION, commit: process.env.SHORT_SHA, built_at: process.env.BUILT_AT }, null, 2))' \
+            > dist/desktop/build-meta-darwin-arm64.json
+
+      - name: Upload macOS desktop companion artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-companion-darwin-arm64
+          path: dist/desktop/
+          if-no-files-found: error
+          retention-days: 1
+
+  build-desktop-linux:
+    name: Build Desktop Companion (linux-amd64)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository (full history)
         uses: actions/checkout@v4
@@ -87,7 +178,6 @@ jobs:
           fetch-depth: 0
 
       - name: Install Linux Tauri system dependencies
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -165,16 +255,22 @@ jobs:
           HYDRA_COMPANION_COMMIT: ${{ github.sha }}
         run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
 
-      - name: Package desktop companion (${{ matrix.platform }})
+      - name: Package desktop companion (linux-amd64)
         env:
           HYDRA_COMPANION_VERSION: ${{ steps.ver.outputs.version }}
           HYDRA_COMPANION_COMMIT: ${{ github.sha }}
-        run: ./scripts/package-desktop.sh --out dist/desktop
+        run: |
+          set -euo pipefail
+          export SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          export BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          ./scripts/package-desktop.sh --out dist/desktop
+          node -e 'console.log(JSON.stringify({ platform: "linux-amd64", version: process.env.HYDRA_COMPANION_VERSION, commit: process.env.SHORT_SHA, built_at: process.env.BUILT_AT }, null, 2))' \
+            > dist/desktop/build-meta-linux-amd64.json
 
-      - name: Upload desktop companion artifact
+      - name: Upload Linux desktop companion artifact
         uses: actions/upload-artifact@v4
         with:
-          name: desktop-companion-${{ matrix.platform }}
+          name: desktop-companion-linux-amd64
           path: dist/desktop/
           if-no-files-found: error
           retention-days: 1
@@ -313,7 +409,13 @@ jobs:
         env:
           HYDRA_COMPANION_VERSION: ${{ steps.winver.outputs.version }}
           HYDRA_COMPANION_COMMIT: ${{ github.sha }}
-        run: ./scripts/package-desktop.sh --out dist/desktop
+        run: |
+          set -euo pipefail
+          export SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          export BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          ./scripts/package-desktop.sh --out dist/desktop
+          node -e 'console.log(JSON.stringify({ platform: "windows-amd64", version: process.env.HYDRA_COMPANION_VERSION, commit: process.env.SHORT_SHA, built_at: process.env.BUILT_AT }, null, 2))' \
+            > dist/desktop/build-meta-windows-amd64.json
 
       - name: Upload Windows desktop artifact
         uses: actions/upload-artifact@v4
@@ -325,7 +427,7 @@ jobs:
 
   publish-release:
     name: Build & Publish Immutable GitHub Release
-    needs: [test, build-desktop, build-desktop-windows]
+    needs: [test, build-desktop-darwin, build-desktop-linux, build-desktop-windows]
     if: github.repository == '66Ronghua99/Hydra'
     runs-on: ubuntu-latest
     permissions:
@@ -441,15 +543,28 @@ jobs:
             --repo "${REPO_SLUG}" \
             --out dist/release
 
-      - name: Download desktop companion artifacts
+      - name: Download macOS desktop artifact
         if: steps.tag.outputs.skip != 'true'
         uses: actions/download-artifact@v4
         with:
-          pattern: desktop-companion-*
-          merge-multiple: true
+          name: desktop-companion-darwin-arm64
           path: dist/desktop-all
 
-      - name: Assemble and verify desktop companion checksums
+      - name: Download Linux desktop artifact
+        if: steps.tag.outputs.skip != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: desktop-companion-linux-amd64
+          path: dist/desktop-all
+
+      - name: Download Windows desktop artifact
+        if: steps.tag.outputs.skip != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: desktop-companion-windows-amd64
+          path: dist/desktop-all
+
+      - name: Assemble and verify desktop companion checksums & desktop-builds.json
         if: steps.tag.outputs.skip != 'true'
         run: |
           set -euo pipefail
@@ -458,15 +573,75 @@ jobs:
             hydra-companion-darwin-arm64.dmg \
             hydra-companion-darwin-arm64.app.tar.gz \
             hydra-companion-linux-amd64.deb \
-            hydra-windows-amd64-setup.exe; do
+            hydra-windows-amd64-setup.exe \
+            build-meta-darwin-arm64.json \
+            build-meta-linux-amd64.json \
+            build-meta-windows-amd64.json; do
             if [[ ! -s "${req}" ]]; then
-              echo "Error: missing required desktop package '${req}'" >&2
+              echo "Error: missing required desktop package or metadata '${req}'" >&2
               exit 1
             fi
           done
           LC_ALL=C sort -k2 checksums-*.sha256 > hydra-companion-checksums.txt
           sha256sum -c hydra-companion-checksums.txt
-          rm -f checksums-*.sha256
+
+          python3 - <<'PYEOF'
+          import json
+          import re
+
+          line_re = re.compile(r"^([0-9a-f]{64})  (\S+)$")
+          checksums = {}
+          with open("hydra-companion-checksums.txt", "r", encoding="utf-8") as fh:
+              for raw in fh:
+                  s = raw.strip()
+                  if not s:
+                      continue
+                  m = line_re.match(s)
+                  if not m:
+                      raise SystemExit(f"Malformed checksum line: {s!r}")
+                  checksums[m.group(2)] = m.group(1)
+
+          specs = {
+              "darwin-arm64": (
+                  "hydra-companion-darwin-arm64.app.tar.gz",
+                  [
+                      "hydra-companion-darwin-arm64.dmg",
+                      "hydra-companion-darwin-arm64.app.tar.gz",
+                  ],
+                  "build-meta-darwin-arm64.json",
+              ),
+              "linux-amd64": (
+                  "hydra-companion-linux-amd64.deb",
+                  ["hydra-companion-linux-amd64.deb"],
+                  "build-meta-linux-amd64.json",
+              ),
+              "windows-amd64": (
+                  "hydra-windows-amd64-setup.exe",
+                  ["hydra-windows-amd64-setup.exe"],
+                  "build-meta-windows-amd64.json",
+              ),
+          }
+
+          platforms = {}
+          for plat_key, (primary, assets, meta_file) in specs.items():
+              with open(meta_file, "r", encoding="utf-8") as fh:
+                  meta = json.load(fh)
+              platforms[plat_key] = {
+                  "version": str(meta["version"]).strip(),
+                  "commit": str(meta["commit"]).strip().lower(),
+                  "sha256": checksums[primary],
+                  "asset": primary,
+                  "assets": {a: checksums[a] for a in assets},
+                  "built_at": str(meta["built_at"]).strip(),
+              }
+
+          with open("desktop-builds.json", "w", encoding="utf-8", newline="\n") as out:
+              json.dump({"schema_version": 1, "platforms": platforms}, out, indent=2)
+              out.write("\n")
+          PYEOF
+
+          cat desktop-builds.json
+          rm -f checksums-*.sha256 build-meta-*.json
 
       - name: Create and push git tag
         if: steps.tag.outputs.skip != 'true' && steps.tag.outputs.create_tag == 'true'
@@ -500,6 +675,7 @@ jobs:
             dist/desktop-all/hydra-companion-linux-amd64.deb \
             dist/desktop-all/hydra-windows-amd64-setup.exe \
             dist/desktop-all/hydra-companion-checksums.txt \
+            dist/desktop-all/desktop-builds.json \
             --title "Hydra ${TAG}" \
             --notes-file "${NOTES_FILE}" \
             --verify-tag

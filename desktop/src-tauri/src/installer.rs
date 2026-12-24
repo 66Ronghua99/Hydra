@@ -33,6 +33,7 @@ pub fn embedded_companion_commit() -> &'static str {
 
 pub const DEFAULT_GITHUB_REPO: &str = "66Ronghua99/Hydra";
 pub const MAX_METADATA_BYTES: u64 = 1024 * 1024; // 1 MiB
+pub const MAX_DESKTOP_BUILDS_BYTES: u64 = 64 * 1024; // 64 KiB
 pub const MAX_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB
 pub const MAX_UNCOMPRESSED_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
 pub const MAX_REDIRECT_HOPS: usize = 5;
@@ -1187,6 +1188,115 @@ struct ResolvedUpdateSession {
     check: UpdateCheckResult,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct DesktopBuildsManifest {
+    schema_version: u32,
+    #[serde(default)]
+    platforms: BTreeMap<String, DesktopBuildEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct DesktopBuildEntry {
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    commit: String,
+    #[serde(default)]
+    sha256: String,
+    #[serde(default)]
+    asset: String,
+    #[serde(default)]
+    assets: BTreeMap<String, String>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    built_at: String,
+}
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_safe_version_label(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'_'))
+}
+
+/// Fetches optional `desktop-builds.json` via the existing secure HTTP client (`<= 64 KiB`) and
+/// cryptographically cross-verifies the entry for `platform_key` against the already-fetched
+/// `hydra-companion-checksums.txt` map and `expected_sha` for `asset_name`.
+///
+/// Any missing file (404), parse failure, schema mismatch, invalid field, or SHA-256 mismatch
+/// returns `None` (fail-closed: `desktop-builds.json` can NEVER bypass or downgrade
+/// `hydra-companion-checksums.txt`).
+fn fetch_verified_desktop_build_entry(
+    client: &Client,
+    download_base: &str,
+    mirror_url: Option<&Url>,
+    proxy_url: Option<&str>,
+    platform_key: &str,
+    asset_name: &str,
+    checksums: &BTreeMap<String, String>,
+) -> Option<DesktopBuildEntry> {
+    let expected_sha = checksums.get(asset_name)?.as_str();
+    let manifest_url = apply_mirror_url(
+        &format!("{download_base}/desktop-builds.json"),
+        mirror_url,
+    );
+    let raw = fetch_bounded_text(client, &manifest_url, MAX_DESKTOP_BUILDS_BYTES, proxy_url).ok()?;
+    let manifest: DesktopBuildsManifest = serde_json::from_str(&raw).ok()?;
+    if manifest.schema_version != 1 {
+        return None;
+    }
+    let entry = manifest.platforms.get(platform_key)?.clone();
+
+    // Validate entry fields strictly before trusting any metadata.
+    let entry_sha = entry.sha256.trim().to_ascii_lowercase();
+    let entry_asset = entry.asset.trim();
+    if !is_valid_sha256_hex(&entry_sha)
+        || entry_asset.is_empty()
+        || has_control_chars(entry_asset)
+        || entry_asset.contains('/')
+        || entry_asset.contains('\\')
+    {
+        return None;
+    }
+    // Primary asset hash in desktop-builds.json MUST match hydra-companion-checksums.txt.
+    if checksums.get(entry_asset).map(String::as_str) != Some(entry_sha.as_str()) {
+        return None;
+    }
+    // Active asset hash MUST also match (directly when asset_name == entry.asset, or via the
+    // platform's verified `assets` map e.g. macOS `.dmg` fallback alongside `.app.tar.gz`).
+    if asset_name == entry_asset {
+        if entry_sha != expected_sha {
+            return None;
+        }
+    } else {
+        let mapped_sha = entry.assets.get(asset_name)?.trim().to_ascii_lowercase();
+        if !is_valid_sha256_hex(&mapped_sha) || mapped_sha != expected_sha {
+            return None;
+        }
+    }
+    let clean_commit = entry.commit.trim().to_ascii_lowercase();
+    if !clean_commit.is_empty() && !is_hex_commit(&clean_commit) {
+        return None;
+    }
+    let clean_version = entry.version.trim().to_string();
+    if !clean_version.is_empty() && !is_safe_version_label(&clean_version) {
+        return None;
+    }
+
+    Some(DesktopBuildEntry {
+        version: clean_version,
+        commit: clean_commit,
+        sha256: entry_sha,
+        asset: entry_asset.to_string(),
+        assets: entry.assets,
+        built_at: entry.built_at,
+    })
+}
+
 fn prepare_companion_update_session(
     opts: &InstallNetworkOptions,
     rt: &InstallerRuntimeConfig,
@@ -1221,7 +1331,7 @@ fn prepare_companion_update_session(
         )?;
 
     let (strategy, asset_name) = companion_strategy_and_asset(rt)?;
-    let fetch_expected_sha = |base: &str| -> Result<String, String> {
+    let fetch_checksums_and_expected = |base: &str| -> Result<(BTreeMap<String, String>, String), String> {
         let checksums_url = apply_mirror_url(
             &format!("{base}/hydra-companion-checksums.txt"),
             mirror_url.as_ref(),
@@ -1233,13 +1343,14 @@ fn prepare_companion_update_session(
             opts.proxy_url.as_deref(),
         )?;
         let checksums = parse_checksums_file(&checksums_raw);
-        checksums.get(asset_name).cloned().ok_or_else(|| {
+        let expected = checksums.get(asset_name).cloned().ok_or_else(|| {
             format!("hydra-companion-checksums.txt is missing SHA-256 entry for '{asset_name}'")
-        })
+        })?;
+        Ok((checksums, expected))
     };
 
-    let expected_sha = match fetch_expected_sha(&download_base) {
-        Ok(sha) => sha,
+    let (checksums, expected_sha) = match fetch_checksums_and_expected(&download_base) {
+        Ok(pair) => pair,
         // BUG-UPD-2: On `channel="auto"`, if `releases/latest` is an older pre-Windows release
         // missing this platform's asset or checksums file, smoothly fall back to `dev-latest`.
         Err(_) if channel == "auto" && resolved_channel == "release" => {
@@ -1251,21 +1362,44 @@ fn prepare_companion_update_session(
             release_url = rt.dev_base_override.clone().unwrap_or_else(|| {
                 format!("https://github.com/{DEFAULT_GITHUB_REPO}/releases/tag/dev-latest")
             });
-            fetch_expected_sha(&download_base)?
+            fetch_checksums_and_expected(&download_base)?
         }
         Err(e) => return Err(e),
     };
 
-    let latest_version = release_tag.trim_start_matches('v').to_string();
-    // BUG-UPD-1: Deduplicate `dev` channel checks via persisted `last_applied_sha256` (handles
-    // incremental `dev-latest` pushes where this platform's asset wasn't rebuilt and local builds
-    // without an embedded commit) and embedded `current_commit` vs remote `dev-latest` metadata
-    // (handles fresh installs directly from GitHub Releases where `last_applied_sha256` is unset).
+    let platform_key = format!("{}-{}", rt.target_os, rt.target_arch);
+    let verified_build = fetch_verified_desktop_build_entry(
+        &client,
+        &download_base,
+        mirror_url.as_ref(),
+        opts.proxy_url.as_deref(),
+        &platform_key,
+        asset_name,
+        &checksums,
+    );
+
+    let latest_version = verified_build
+        .as_ref()
+        .filter(|b| !b.version.is_empty())
+        .map(|b| b.version.trim_start_matches('v').to_string())
+        .unwrap_or_else(|| release_tag.trim_start_matches('v').to_string());
+
+    // BUG-UPD-1 + per-platform OTA:
+    // - `last_applied_sha256 == expected_sha` immediately marks up-to-date.
+    // - On `dev`, prefer the cryptographically verified per-platform `desktop-builds.json` commit
+    //   so Mac/Linux never see false update prompts when only Windows was rebuilt; fall back to
+    //   global `dev-latest` release metadata only when `desktop-builds.json` is absent/rejected.
     let update_available = if resolved_channel == "dev" {
         if rt.last_applied_sha256.as_deref() == Some(expected_sha.as_str()) {
             false
         } else if !rt.current_commit.is_empty() {
-            if let Some(ref rc) = fetch_dev_latest_commit(&client, opts.proxy_url.as_deref(), rt) {
+            let per_platform_commit = verified_build
+                .as_ref()
+                .filter(|b| !b.commit.is_empty())
+                .map(|b| b.commit.clone());
+            let remote_commit = per_platform_commit
+                .or_else(|| fetch_dev_latest_commit(&client, opts.proxy_url.as_deref(), rt));
+            if let Some(ref rc) = remote_commit {
                 !commits_match(&rt.current_commit, rc)
             } else {
                 true
@@ -2649,6 +2783,187 @@ mod tests {
         )
         .unwrap();
         assert!(!same_sha.update_available);
+
+        let _ = fs::remove_dir_all(&stage);
+    }
+
+    #[test]
+    fn test_per_platform_desktop_builds_json_ota_verification_and_fallback() {
+        let mac_app_sha = sha256_bytes(b"mac-app-tar-gz-v1");
+        let mac_dmg_sha = sha256_bytes(b"mac-dmg-v1");
+        let linux_sha = sha256_bytes(b"linux-deb-v1");
+        let win_sha = sha256_bytes(b"win-nsis-v2");
+
+        let checksums_txt = format!(
+            "{mac_app_sha}  hydra-companion-darwin-arm64.app.tar.gz\n\
+             {mac_dmg_sha}  hydra-companion-darwin-arm64.dmg\n\
+             {linux_sha}  hydra-companion-linux-amd64.deb\n\
+             {win_sha}  hydra-windows-amd64-setup.exe\n"
+        );
+
+        // Global dev-latest title is at NEW commit `bbbbbbb` (Windows-only update), while
+        // darwin-arm64 & linux-amd64 remained at `aaaaaaa`.
+        let global_dev_meta = r#"{"tag_name":"dev-latest","name":"Hydra Dev Build (dev-20261224-bbbbbbb)","target_commitish":"bbbbbbb1234567890","html_url":"https://github.com/66Ronghua99/Hydra/releases/tag/dev-latest"}"#;
+
+        let valid_builds_json = format!(
+            r#"{{
+  "schema_version": 1,
+  "platforms": {{
+    "darwin-arm64": {{
+      "version": "dev-20261223-aaaaaaa",
+      "commit": "aaaaaaa",
+      "sha256": "{mac_app_sha}",
+      "asset": "hydra-companion-darwin-arm64.app.tar.gz",
+      "assets": {{
+        "hydra-companion-darwin-arm64.app.tar.gz": "{mac_app_sha}",
+        "hydra-companion-darwin-arm64.dmg": "{mac_dmg_sha}"
+      }},
+      "built_at": "2026-12-23T10:00:00Z"
+    }},
+    "linux-amd64": {{
+      "version": "dev-20261223-aaaaaaa",
+      "commit": "aaaaaaa",
+      "sha256": "{linux_sha}",
+      "asset": "hydra-companion-linux-amd64.deb",
+      "assets": {{
+        "hydra-companion-linux-amd64.deb": "{linux_sha}"
+      }},
+      "built_at": "2026-12-23T10:00:00Z"
+    }},
+    "windows-amd64": {{
+      "version": "dev-20261224-bbbbbbb",
+      "commit": "bbbbbbb",
+      "sha256": "{win_sha}",
+      "asset": "hydra-windows-amd64-setup.exe",
+      "assets": {{
+        "hydra-windows-amd64-setup.exe": "{win_sha}"
+      }},
+      "built_at": "2026-12-24T11:00:00Z"
+    }}
+  }}
+}}"#
+        );
+
+        // Tampered/drifted desktop-builds.json where darwin-arm64 claims a mismatched sha256.
+        let tampered_builds_json = format!(
+            r#"{{
+  "schema_version": 1,
+  "platforms": {{
+    "darwin-arm64": {{
+      "version": "dev-20261223-aaaaaaa",
+      "commit": "aaaaaaa",
+      "sha256": "{}",
+      "asset": "hydra-companion-darwin-arm64.app.tar.gz",
+      "built_at": "2026-12-23T10:00:00Z"
+    }}
+  }}
+}}"#,
+            "f".repeat(64)
+        );
+
+        let mut routes = BTreeMap::new();
+        for prefix in ["/valid", "/tampered", "/missing"] {
+            routes.insert(
+                format!("{prefix}/hydra-companion-checksums.txt"),
+                (200, vec![], checksums_txt.as_bytes().to_vec()),
+            );
+        }
+        routes.insert(
+            "/valid/desktop-builds.json".to_string(),
+            (200, vec![], valid_builds_json.into_bytes()),
+        );
+        routes.insert(
+            "/tampered/desktop-builds.json".to_string(),
+            (200, vec![], tampered_builds_json.into_bytes()),
+        );
+        // `/missing/desktop-builds.json` intentionally absent -> 404
+        routes.insert(
+            "/dev-meta.json".to_string(),
+            (200, vec![], global_dev_meta.as_bytes().to_vec()),
+        );
+        let (base_url, _srv) = spawn_mock_http_server(routes);
+        let stage = create_private_staging_dir("hydra-per-plat-ota").unwrap();
+
+        // 1. Global dev-latest moved to `bbbbbbb`, but darwin-arm64 (both self-replace & dmg)
+        //    remained at `aaaaaaa` -> zero false update prompts and accurate per-platform version!
+        let rt_mac_dmg = InstallerRuntimeConfig {
+            dev_base_override: Some(format!("{base_url}/valid")),
+            dev_release_api_override: Some(format!("{base_url}/dev-meta.json")),
+            allow_test_http_local: true,
+            target_os: "darwin".to_string(),
+            target_arch: "arm64".to_string(),
+            current_version: "dev-20261223-aaaaaaa".to_string(),
+            current_commit: "aaaaaaa".to_string(),
+            install_dir: stage.join("bin"),
+            downloads_dir: stage.join("Downloads"),
+            ..Default::default()
+        };
+        let mac_dmg = check_companion_update_with_runtime(
+            InstallNetworkOptions {
+                channel: Some("dev".to_string()),
+                ..Default::default()
+            },
+            &rt_mac_dmg,
+        )
+        .unwrap();
+        assert!(!mac_dmg.update_available);
+        assert_eq!(mac_dmg.latest_version, "dev-20261223-aaaaaaa");
+        assert_eq!(mac_dmg.expected_sha256, mac_dmg_sha);
+
+        // 2. Windows moved to `bbbbbbb` while user is on `aaaaaaa` -> update_available == true!
+        let rt_win = InstallerRuntimeConfig {
+            target_os: "windows".to_string(),
+            target_arch: "amd64".to_string(),
+            ..rt_mac_dmg.clone()
+        };
+        let win_upd = check_companion_update_with_runtime(
+            InstallNetworkOptions {
+                channel: Some("dev".to_string()),
+                ..Default::default()
+            },
+            &rt_win,
+        )
+        .unwrap();
+        assert!(win_upd.update_available);
+        assert_eq!(win_upd.latest_version, "dev-20261224-bbbbbbb");
+        assert_eq!(win_upd.expected_sha256, win_sha);
+
+        // 3. Tampered/drifted sha256 in desktop-builds.json -> entry MUST be rejected/ignored
+        //    (falls back to hydra-companion-checksums.txt + global release metadata, never trusts
+        //    unverified JSON).
+        let rt_tampered = InstallerRuntimeConfig {
+            dev_base_override: Some(format!("{base_url}/tampered")),
+            current_app_bundle: Some((stage.join("Hydra Companion.app"), true)),
+            ..rt_mac_dmg.clone()
+        };
+        let tampered = check_companion_update_with_runtime(
+            InstallNetworkOptions {
+                channel: Some("dev".to_string()),
+                ..Default::default()
+            },
+            &rt_tampered,
+        )
+        .unwrap();
+        assert_eq!(tampered.expected_sha256, mac_app_sha);
+        assert_eq!(tampered.latest_version, "dev-latest");
+        assert!(tampered.update_available);
+
+        // 4. Missing (404) desktop-builds.json -> backward-compatible fallback to existing logic.
+        let rt_missing = InstallerRuntimeConfig {
+            dev_base_override: Some(format!("{base_url}/missing")),
+            ..rt_mac_dmg
+        };
+        let missing = check_companion_update_with_runtime(
+            InstallNetworkOptions {
+                channel: Some("dev".to_string()),
+                ..Default::default()
+            },
+            &rt_missing,
+        )
+        .unwrap();
+        assert_eq!(missing.expected_sha256, mac_dmg_sha);
+        assert_eq!(missing.latest_version, "dev-latest");
+        assert!(missing.update_available);
 
         let _ = fs::remove_dir_all(&stage);
     }
