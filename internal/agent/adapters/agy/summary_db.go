@@ -177,7 +177,10 @@ func parseFileURIPath(raw string) (string, bool) {
 
 func parseFileURIPathForOS(raw, goos string) (string, bool) {
 	u, err := url.Parse(raw)
-	if err != nil || u.Path == "" {
+	if err != nil || !strings.EqualFold(u.Scheme, "file") || u.Path == "" {
+		return "", false
+	}
+	if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
 		return "", false
 	}
 	p := u.Path
@@ -185,7 +188,11 @@ func parseFileURIPathForOS(raw, goos string) (string, bool) {
 	if len(p) >= 3 && p[0] == '/' && ((p[1] >= 'A' && p[1] <= 'Z') || (p[1] >= 'a' && p[1] <= 'z')) && p[2] == ':' {
 		p = p[1:]
 		if goos == "windows" {
-			return strings.TrimRight(strings.ReplaceAll(p, "/", `\`), `\`), true
+			winPath := strings.TrimRight(strings.ReplaceAll(p, "/", `\`), `\`)
+			if len(winPath) == 2 && winPath[1] == ':' {
+				winPath += `\`
+			}
+			return winPath, true
 		}
 		return p, true
 	}

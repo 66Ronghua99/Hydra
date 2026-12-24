@@ -30,4 +30,19 @@ func TestBuildSQLiteFileURIAndParseFileURIPathWindows(t *testing.T) {
 	if !ok || gotUnix != "/Users/alice/codes/Hydra" {
 		t.Fatalf("parseFileURIPathForOS(darwin) = (%q, %v), want /Users/alice/codes/Hydra", gotUnix, ok)
 	}
+
+	// Drive root preserves trailing backslash (C:\ not C:).
+	gotRoot, ok := parseFileURIPathForOS("file:///C:/", "windows")
+	if !ok || gotRoot != `C:\` {
+		t.Fatalf("parseFileURIPathForOS(drive root) = (%q, %v), want C:\\", gotRoot, ok)
+	}
+
+	// Localhost authority allowed; remote authority rejected fail-closed.
+	gotLocalhost, ok := parseFileURIPathForOS("file://localhost/C:/Users/alice", "windows")
+	if !ok || gotLocalhost != `C:\Users\alice` {
+		t.Fatalf("parseFileURIPathForOS(localhost) = (%q, %v), want C:\\Users\\alice", gotLocalhost, ok)
+	}
+	if bad, ok := parseFileURIPathForOS("file://attacker.evil/share/proj", "windows"); ok {
+		t.Fatalf("expected remote file URI host rejected, got %q", bad)
+	}
 }

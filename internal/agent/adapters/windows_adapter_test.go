@@ -16,6 +16,10 @@ func TestIsSameOrUnderForOSWindows(t *testing.T) {
 		{"different drive rejected", `D:\Users\Alice\Proj`, `C:\`, false},
 		{"sibling prefix rejected", `C:\Users\Alice2\Proj`, `C:\Users\Alice`, false},
 		{"forward slash path under backslash root", `C:/Users/Alice/Proj`, `C:\Users\Alice`, true},
+		{"dotdot escape rejected", `C:\Users\Alice\..\Bob`, `C:\Users\Alice`, false},
+		{"dotdot escape to root rejected", `C:\Users\Alice\..\..\..`, `C:\Users\Alice`, false},
+		{"dotdot staying under root allowed", `C:\Users\Alice\Proj\..\Sub`, `C:\Users\Alice`, true},
+		{"redundant slashes and dot segments normalized", `C:\Users\\Alice\.\Proj\`, `c:/users/alice/`, true},
 	}
 
 	for _, tc := range tests {

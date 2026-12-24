@@ -26,11 +26,15 @@ func (f fakeFileInfo) Sys() any           { return nil }
 type fakeDirEntry struct {
 	name string
 	dir  bool
+	mode fs.FileMode
 }
 
 func (d fakeDirEntry) Name() string { return d.name }
 func (d fakeDirEntry) IsDir() bool  { return d.dir }
 func (d fakeDirEntry) Type() fs.FileMode {
+	if d.mode != 0 {
+		return d.mode
+	}
 	if d.dir {
 		return fs.ModeDir
 	}
@@ -104,13 +108,26 @@ func TestResolveWindowsCLIBinaryPriorityAndMSIXFallback(t *testing.T) {
 
 	// 3. Codex Desktop MSIX fallback works ONLY when standalone CLI is absent.
 	msixBin := `C:\Users\alice\AppData\Local\Microsoft\WindowsApps\OpenAI.Codex_1.2.3_x64__abc\app\resources\codex-cli\bin\codex.exe`
+	symlinkMsixBin := `C:\Users\alice\AppData\Local\Microsoft\WindowsApps\OpenAI.Codex_0.9.0_symlink\app\resources\codex-cli\bin\codex.exe`
 	existing = map[string]bool{
-		strings.ToLower(msixBin): true,
+		strings.ToLower(msixBin):        true,
+		strings.ToLower(symlinkMsixBin): true,
+	}
+	deps.lstat = func(p string) (os.FileInfo, error) {
+		if strings.EqualFold(p, msixBin) {
+			return fakeFileInfo{name: "codex.exe", size: 1024, mode: 0o644}, nil
+		}
+		if strings.EqualFold(p, symlinkMsixBin) {
+			return fakeFileInfo{name: "codex.exe", size: 1024, mode: os.ModeSymlink}, nil
+		}
+		return nil, os.ErrNotExist
 	}
 	deps.readDir = func(p string) ([]fs.DirEntry, error) {
 		if strings.EqualFold(p, `C:\Users\alice\AppData\Local\Microsoft\WindowsApps`) {
 			return []fs.DirEntry{
 				fakeDirEntry{name: "OtherApp_1.0", dir: true},
+				fakeDirEntry{name: "OpenAI.Codex_0.0.1_dirlink", dir: true, mode: fs.ModeSymlink},
+				fakeDirEntry{name: "OpenAI.Codex_0.9.0_symlink", dir: true},
 				fakeDirEntry{name: "OpenAI.Codex_1.2.3_x64__abc", dir: true},
 			}, nil
 		}
@@ -118,7 +135,7 @@ func TestResolveWindowsCLIBinaryPriorityAndMSIXFallback(t *testing.T) {
 	}
 	got, err = resolveWindowsCLIBinary("codex", "", environ, deps)
 	if err != nil || got != msixBin {
-		t.Fatalf("got (%q, %v), want MSIX codex.exe %q", got, err, msixBin)
+		t.Fatalf("got (%q, %v), want MSIX codex.exe %q (skipping symlink dir and symlink exe)", got, err, msixBin)
 	}
 
 	// 4. Rejects .ps1 and extensionless POSIX shim explicitly.
@@ -149,7 +166,7 @@ func TestParseWindowsCmdShimContentAndInjectionRejection(t *testing.T) {
 		t.Fatalf("native exe shim parse = (%q, %q, %v)", kind, rel, ok)
 	}
 
-	// Malicious cmd.exe metacharacters in shim target MUST be rejected.
+	// Malicious cmd.exe metacharacters, conditional/chained lines, or trailing args MUST be rejected.
 	malicious := []string{
 		`"%_prog%" "%dp0%\node_modules\a&calc\cli.js" %*`,
 		`"%_prog%" "%dp0%\node_modules\a|evil\cli.js" %*`,
@@ -158,11 +175,20 @@ func TestParseWindowsCmdShimContentAndInjectionRejection(t *testing.T) {
 		`"%_prog%" "%dp0%\node_modules\a>out\cli.js" %*`,
 		`"%_prog%" "%dp0%\node_modules\a<in\cli.js" %*`,
 		`"%_prog%" "%dp0%\node_modules\cli.js:$DATA" %*`,
+		`if exist "%dp0%\flag" node "%dp0%\node_modules\pkg\cli.js" %*`,
+		`"%_prog%" "%dp0%\node_modules\pkg\cli.js" %* && calc.exe`,
+		`"%_prog%" "%dp0%\node_modules\pkg\cli.js" %* --injected-flag`,
 	}
 	for _, m := range malicious {
 		if _, _, ok := ParseWindowsCmdShimContent(m); ok {
 			t.Fatalf("malicious shim unexpectedly parsed: %q", m)
 		}
+	}
+
+	// Valid @call / endLocal & wrapper prefix lines remain supported.
+	endLocalShim := "endLocal & \"%_prog%\"  \"%dp0%\\node_modules\\pkg\\cli.cjs\" %*\r\n"
+	if kind, rel, ok = ParseWindowsCmdShimContent(endLocalShim); !ok || kind != "node_js" || rel != `node_modules\pkg\cli.cjs` {
+		t.Fatalf("endLocal shim parse = (%q, %q, %v)", kind, rel, ok)
 	}
 }
 
@@ -251,32 +277,42 @@ func TestPrepareWindowsLaunchUnwrapCacheAndBatBadBut(t *testing.T) {
 		t.Fatalf("expected ErrCmdFallbackDisallowed for unwrappable shim with dynamic args, got %v", err)
 	}
 
-	// 3. Unwrappable .cmd with AllowCmdFallback=true rejects BatBadBut metacharacters.
-	for _, badArg := range []string{"foo&calc", "a|b", "a>b", "a<b", "a^b", "%PATH%", "!VAR!", `a"b`, "(x)", "a\nb", "a\x00b"} {
+	// 3. Unwrappable .cmd with AllowCmdFallback=true rejects BatBadBut metacharacters,
+	// trailing backslash, leading @, and all ASCII control characters.
+	for _, badArg := range []string{
+		"foo&calc", "a|b", "a>b", "a<b", "a^b", "%PATH%", "!VAR!", `a"b`, "(x)",
+		"a\nb", "a\x00b", "a\tb", "a\vb", "a\fb", "a\x01b", "a\x7fb",
+		`trailing\`, "@response.txt",
+	} {
 		if _, err := prepareWindowsLaunch(badShimPath, []string{badArg}, LaunchOptions{AllowCmdFallback: true}, environ, deps); !errors.Is(err, ErrUnsafeBatBadButArg) {
 			t.Fatalf("expected ErrUnsafeBatBadButArg for arg %q, got %v", badArg, err)
 		}
 	}
 
-	// 4. Unwrappable .cmd with AllowCmdFallback=true and safe static args uses System32\cmd.exe.
-	fbLaunch, err := prepareWindowsLaunch(badShimPath, []string{"acp"}, LaunchOptions{AllowCmdFallback: true}, environ, deps)
+	// 4. Unwrappable .cmd with AllowCmdFallback=true and spaces in path/args uses
+	// Microsoft `cmd /d /s /c` outer double-quote CmdLine wrapping.
+	spacedShimPath := `C:\Users\Alice Smith\AppData\Roaming\npm\my tool.cmd`
+	files[strings.ToLower(spacedShimPath)] = fakeFileInfo{name: "my tool.cmd", size: int64(len(badShimBody)), mode: 0o644, modTime: modTime}
+	fbLaunch, err := prepareWindowsLaunch(spacedShimPath, []string{"acp", "arg 1"}, LaunchOptions{AllowCmdFallback: true}, environ, deps)
 	if err != nil {
 		t.Fatalf("expected safe static fallback to succeed, got %v", err)
 	}
-	if !fbLaunch.UsedCmdFallback || fbLaunch.Binary != `C:\Windows\System32\cmd.exe` {
-		t.Fatalf("unexpected fallback launch: %+v", fbLaunch)
+	wantCmdLine := `"C:\Windows\System32\cmd.exe" /d /s /c ""C:\Users\Alice Smith\AppData\Roaming\npm\my tool.cmd" "acp" "arg 1""`
+	if !fbLaunch.UsedCmdFallback || fbLaunch.Binary != `C:\Windows\System32\cmd.exe` || fbLaunch.CmdLine != wantCmdLine {
+		t.Fatalf("unexpected fallback launch: %+v, want CmdLine=%q", fbLaunch, wantCmdLine)
 	}
 
-	// 5. Target JS being a symlink/reparse point refuses unwrap.
+	// 5. Cache hit re-verifies lstat(cached.targetPath): if target JS is swapped to a symlink
+	// WITHOUT modifying shimPath's mtime+size, cached unwrap MUST fail closed and evict cache.
 	files[strings.ToLower(scriptPath)] = fakeFileInfo{name: "codex.js", size: 128, mode: os.ModeSymlink, modTime: modTime}
-	files[strings.ToLower(shimPath)] = fakeFileInfo{name: "codex.cmd", size: int64(len(shimBody)), mode: 0o644, modTime: modTime.Add(time.Second)}
-	deps.readFileCap = func(p string, _ int64) ([]byte, error) {
-		if strings.EqualFold(p, shimPath) {
-			return []byte(shimBody), nil
-		}
-		return nil, os.ErrNotExist
-	}
 	if _, err := prepareWindowsLaunch(shimPath, []string{"--prompt", "hi"}, LaunchOptions{AllowCmdFallback: false}, environ, deps); !errors.Is(err, ErrCmdFallbackDisallowed) {
-		t.Fatalf("expected symlink target to block shim unwrap, got %v", err)
+		t.Fatalf("expected cached symlink target swap to fail closed, got %v", err)
+	}
+
+	// 6. resolveWindowsNodeExe MUST refuse symlink node.exe even when isRunnable returns true.
+	files[strings.ToLower(scriptPath)] = fakeFileInfo{name: "codex.js", size: 128, mode: 0o644, modTime: modTime}
+	files[strings.ToLower(nodePath)] = fakeFileInfo{name: "node.exe", size: 1024, mode: os.ModeSymlink, modTime: modTime}
+	if gotNode := resolveWindowsNodeExe(dirOfWinPath(shimPath), environ, deps); gotNode != "" {
+		t.Fatalf("expected symlink node.exe rejected even when isRunnable=true, got %q", gotNode)
 	}
 }

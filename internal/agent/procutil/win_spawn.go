@@ -40,6 +40,7 @@ type LaunchOptions struct {
 type ResolvedLaunch struct {
 	Binary          string
 	Args            []string
+	CmdLine         string
 	UnwrappedShim   bool
 	UsedCmdFallback bool
 }
@@ -61,10 +62,39 @@ var (
 // ValidateBatBadButArg enforces a strict fail-closed guard against cmd.exe
 // metacharacter injection (CVE-2024-24576 / BatBadBut).
 func ValidateBatBadButArg(arg string) error {
-	if strings.ContainsAny(arg, "&|<>^%!\"()\r\n\x00") {
+	if strings.HasPrefix(arg, "@") {
+		return fmt.Errorf("%w: leading @ forbidden", ErrUnsafeBatBadButArg)
+	}
+	if strings.HasSuffix(arg, `\`) {
+		return fmt.Errorf("%w: trailing backslash forbidden", ErrUnsafeBatBadButArg)
+	}
+	for i := 0; i < len(arg); i++ {
+		b := arg[i]
+		if b < 0x20 || b == 0x7f {
+			return fmt.Errorf("%w: ASCII control character forbidden", ErrUnsafeBatBadButArg)
+		}
+	}
+	if strings.ContainsAny(arg, "&|<>^%!\"()") {
 		return fmt.Errorf("%w: forbidden cmd.exe metacharacter", ErrUnsafeBatBadButArg)
 	}
 	return nil
+}
+
+// BuildWindowsCmdFallbackCmdLine constructs a Microsoft `cmd /d /s /c` command line
+// wrapped in outer double quotes so `/s` strips only the outer pair and preserves
+// internal quoting for paths and arguments containing spaces.
+// Callers MUST validate resolved and args via ValidateBatBadButArg beforehand.
+func BuildWindowsCmdFallbackCmdLine(cmdExe, resolved string, args []string) string {
+	var inner strings.Builder
+	inner.WriteByte('"')
+	inner.WriteString(resolved)
+	inner.WriteByte('"')
+	for _, a := range args {
+		inner.WriteString(` "`)
+		inner.WriteString(a)
+		inner.WriteByte('"')
+	}
+	return fmt.Sprintf(`"%s" /d /s /c "%s"`, cmdExe, inner.String())
 }
 
 // PrepareCommandContext resolves bin safely for the host OS (unwrapping npm/pnpm
@@ -75,7 +105,13 @@ func PrepareCommandContext(ctx context.Context, bin string, args []string, opts 
 	if err != nil {
 		return nil, err
 	}
-	cmd := exec.CommandContext(ctx, launch.Binary, launch.Args...)
+	var cmd *exec.Cmd
+	if launch.UsedCmdFallback && launch.CmdLine != "" {
+		cmd = exec.CommandContext(ctx, launch.Binary)
+		applyWindowsCmdLine(cmd, launch.CmdLine)
+	} else {
+		cmd = exec.CommandContext(ctx, launch.Binary, launch.Args...)
+	}
 	ConfigureNoWindow(cmd)
 	return cmd, nil
 }
@@ -87,7 +123,13 @@ func PrepareCommand(bin string, args []string, opts LaunchOptions) (*exec.Cmd, e
 	if err != nil {
 		return nil, err
 	}
-	cmd := exec.Command(launch.Binary, launch.Args...)
+	var cmd *exec.Cmd
+	if launch.UsedCmdFallback && launch.CmdLine != "" {
+		cmd = exec.Command(launch.Binary)
+		applyWindowsCmdLine(cmd, launch.CmdLine)
+	} else {
+		cmd = exec.Command(launch.Binary, launch.Args...)
+	}
 	ConfigureNoWindow(cmd)
 	return cmd, nil
 }
@@ -382,6 +424,9 @@ func findCodexDesktopMSIXBinary(environ []string, deps winFSDeps) string {
 		{"codex.exe"},
 	}
 	for _, e := range entries {
+		if e.Type()&fs.ModeSymlink != 0 {
+			continue
+		}
 		name := e.Name()
 		if !strings.HasPrefix(strings.ToLower(name), "openai.codex_") {
 			continue
@@ -393,6 +438,13 @@ func findCodexDesktopMSIXBinary(environ []string, deps winFSDeps) string {
 		for _, sub := range subPaths {
 			cand := joinWinPath(pkgDir, sub...)
 			if err := ValidateWindowsBinaryPath(cand); err != nil {
+				continue
+			}
+			if deps.lstat == nil {
+				continue
+			}
+			info, lerr := deps.lstat(cand)
+			if lerr != nil || fssec.IsReparseOrSymlink(info) || !info.Mode().IsRegular() {
 				continue
 			}
 			if deps.isRunnable(cand) {
@@ -432,10 +484,10 @@ func resolveWindowsNodeExe(shimDir string, environ []string, deps winFSDeps) str
 		if ValidateWindowsBinaryPath(c) != nil || !IsWindowsNativeExe(c) {
 			continue
 		}
-		if info, err := deps.lstat(c); err == nil && !fssec.IsReparseOrSymlink(info) && info.Mode().IsRegular() {
-			return c
+		if deps.lstat == nil {
+			continue
 		}
-		if deps.isRunnable(c) {
+		if info, err := deps.lstat(c); err == nil && !fssec.IsReparseOrSymlink(info) && info.Mode().IsRegular() {
 			return c
 		}
 	}
@@ -447,7 +499,7 @@ var (
 	//   "%_prog%"  "%dp0%\node_modules\@openai\codex\bin\codex.js" %*
 	//   "%dp0%\node.exe"  "%dp0%\node_modules\pkg\cli.mjs" %*
 	//   node  "%~dp0\..\pkg\bin\cli.cjs" %*
-	reCmdShimNodeTarget = regexp.MustCompile(`(?i)(?:"%_prog%"|"(?:%dp0%|%~dp0)\\node\.exe"|node(?:\.exe)?)\s+"?(?:%dp0%|%~dp0)[\\/]([^"\r\n]+?\.(?:m|c)?js)"?\s+%\*`)
+	reCmdShimNodeTarget = regexp.MustCompile(`(?i)^\s*(?:@?call\s+)?(?:endLocal\s+&\s+)?(?:"%_prog%"|"(?:%dp0%|%~dp0)\\node\.exe"|node(?:\.exe)?)\s+"?(?:%dp0%|%~dp0)[\\/]([^"\r\n]+?\.(?:m|c)?js)"?\s+%\*\s*$`)
 
 	// Matches native .exe wrapper shim lines like:
 	//   "%dp0%\node_modules\@scope\pkg\bin\tool.exe" %*
@@ -509,6 +561,16 @@ func unwrapWindowsCmdShim(shimPath string, environ []string, deps winFSDeps) (ki
 	if cached, hit := shimCache[cacheKey]; hit && cached.modTimeUnixNano == modNS && cached.size == size {
 		shimCacheMu.Unlock()
 		if cached.targetKind == "none" {
+			return "", "", false
+		}
+		if deps.lstat == nil {
+			return "", "", false
+		}
+		tInfo, lerr := deps.lstat(cached.targetPath)
+		if lerr != nil || fssec.IsReparseOrSymlink(tInfo) || !tInfo.Mode().IsRegular() {
+			shimCacheMu.Lock()
+			delete(shimCache, cacheKey)
+			shimCacheMu.Unlock()
 			return "", "", false
 		}
 		return cached.targetKind, cached.targetPath, true
@@ -613,6 +675,7 @@ func prepareWindowsLaunch(bin string, args []string, opts LaunchOptions, environ
 		return ResolvedLaunch{
 			Binary:          cmdExe,
 			Args:            cmdArgs,
+			CmdLine:         BuildWindowsCmdFallbackCmdLine(cmdExe, resolved, args),
 			UsedCmdFallback: true,
 		}, nil
 	}
