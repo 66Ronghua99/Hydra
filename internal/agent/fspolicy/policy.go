@@ -64,14 +64,6 @@ var defaultDeniedDirNameList = []string{
 	".gemini",
 	".omp",
 	".kimi-code",
-	"AppData/Roaming/Microsoft/Credentials",
-	"AppData/Roaming/Microsoft/Protect",
-	"AppData/Roaming/Microsoft/Vault",
-	"AppData/Local/Microsoft/Credentials",
-	"AppData/Local/Microsoft/Vault",
-	"AppData/Roaming/gnupg",
-	"AppData/Roaming/GitHub CLI",
-	"AppData/Roaming/gcloud",
 }
 
 var defaultDeniedDirNames = map[string]bool{
@@ -1202,12 +1194,68 @@ func resolvePathWithHopCap(cleanAbs string, maxHops int) (string, bool) {
 	return hops[len(hops)-1], false
 }
 
+// sanitizeSymlinkTarget validates an os.Readlink target before it is joined or
+// passed to EvalSymlinks. Strips local Win32 extended drive prefix (\\?\X:\...)
+// while strictly rejecting UNC (\\, //, \/, /\, \\?\UNC\), device (\\.\, \??\),
+// NUL/control characters, and Windows ADS/reserved paths.
+func sanitizeSymlinkTarget(raw, goos string) (string, bool) {
+	if raw == "" || strings.ContainsAny(raw, "\x00\r\n") {
+		return "", false
+	}
+	trimmed := raw
+	// Allow local Win32 extended-length drive prefix \\?\C:\... by normalizing to C:\...,
+	// but NEVER strip \\?\UNC\... or \\?\Volume{...}.
+	if strings.HasPrefix(trimmed, `\\?\`) && len(trimmed) >= 7 {
+		c := trimmed[4]
+		if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) && trimmed[5] == ':' && (trimmed[6] == '\\' || trimmed[6] == '/') {
+			trimmed = trimmed[4:]
+		} else {
+			return "", false
+		}
+	}
+	if hasUnsafeUNCOrDevicePrefix(trimmed) {
+		return "", false
+	}
+	if goos == "windows" {
+		if len(trimmed) >= 2 && ((trimmed[0] >= 'A' && trimmed[0] <= 'Z') || (trimmed[0] >= 'a' && trimmed[0] <= 'z')) && trimmed[1] == ':' {
+			if err := fssec.ValidateWindowsPathSyntax(trimmed); err != nil {
+				return "", false
+			}
+		} else if trimmed[0] == '\\' || trimmed[0] == '/' || strings.ContainsRune(trimmed, ':') {
+			return "", false
+		}
+	}
+	return trimmed, true
+}
+
+func hasUnsafeUNCOrDevicePrefix(s string) bool {
+	if len(s) < 2 {
+		return false
+	}
+	// Reject UNC (\\, //, \/, /\) and NT object namespace (\??\) / device (\\.\, \\?\)
+	if (s[0] == '\\' || s[0] == '/') && (s[1] == '\\' || s[1] == '/') {
+		return true
+	}
+	if strings.HasPrefix(s, `\??\`) || strings.HasPrefix(s, `/??/`) {
+		return true
+	}
+	return false
+}
+
 func walkSymlinkChain(cleanAbs string, maxHops int) ([]string, bool) {
 	var visited []string
 	curTarget := cleanAbs
 	for depth := 0; ; depth++ {
 		if depth > maxHops {
 			return nil, true
+		}
+		if hasUnsafeUNCOrDevicePrefix(curTarget) {
+			return nil, true
+		}
+		if runtime.GOOS == "windows" {
+			if err := fssec.ValidateWindowsPathSyntax(curTarget); err != nil {
+				return nil, true
+			}
 		}
 		if eval, err := filepath.EvalSymlinks(curTarget); err == nil {
 			rc := filepath.Clean(eval)
@@ -1226,7 +1274,11 @@ func walkSymlinkChain(cleanAbs string, maxHops int) ([]string, bool) {
 				if readErr != nil || strings.TrimSpace(linkTarget) == "" {
 					return nil, true
 				}
-				next := linkTarget
+				safeTarget, ok := sanitizeSymlinkTarget(linkTarget, runtime.GOOS)
+				if !ok {
+					return nil, true
+				}
+				next := safeTarget
 				if !filepath.IsAbs(next) {
 					next = filepath.Join(filepath.Dir(cur), next)
 				}
@@ -1236,6 +1288,14 @@ func walkSymlinkChain(cleanAbs string, maxHops int) ([]string, bool) {
 					parts = append(parts, tail[i])
 				}
 				curTarget = filepath.Clean(filepath.Join(parts...))
+				if hasUnsafeUNCOrDevicePrefix(curTarget) {
+					return nil, true
+				}
+				if runtime.GOOS == "windows" {
+					if err := fssec.ValidateWindowsPathSyntax(curTarget); err != nil {
+						return nil, true
+					}
+				}
 				visited = append(visited, curTarget)
 				followedSymlink = true
 				break

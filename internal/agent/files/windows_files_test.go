@@ -2,6 +2,9 @@ package files
 
 import (
 	"testing"
+
+	"github.com/66Ronghua99/Hydra/internal/agent/fspolicy"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
 func TestBuildFileURIWindowsAndUnix(t *testing.T) {
@@ -45,5 +48,21 @@ func TestIsWithinDirCaseSensitivity(t *testing.T) {
 	}
 	if isWithinDirWithCase("/Users/Alice/Code2", "/Users/Alice/Code", true) {
 		t.Fatalf("expected sibling prefix directory not to match")
+	}
+}
+
+func TestResolveBrowsableDirRejectsUnsafeHostPathSyntax(t *testing.T) {
+	base := t.TempDir()
+	pol := fspolicy.New(fspolicy.Options{AllowedRoots: []string{base}})
+	svc := &Service{policy: pol}
+
+	for _, bad := range []string{
+		base + "\x00evil",
+		base + "\ninjected",
+		"   ",
+	} {
+		if _, rpcErr := svc.resolveBrowsableDir(bad); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+			t.Fatalf("resolveBrowsableDir(%q) = %+v, want ErrPathForbidden", bad, rpcErr)
+		}
 	}
 }

@@ -1,7 +1,9 @@
 package fspolicy
 
 import (
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -117,5 +119,156 @@ func TestSafeGitWindowsEnvAndArgs(t *testing.T) {
 	unixArgs := strings.Join(safeGitArgsForOS("linux", "status"), " ")
 	if !strings.Contains(unixArgs, "-c core.hooksPath=/dev/null") {
 		t.Fatalf("expected Unix safe git args to use core.hooksPath=/dev/null, got %q", unixArgs)
+	}
+}
+
+func TestDefaultDeniedDirNamesSingleSegmentContract(t *testing.T) {
+	for _, name := range DefaultDeniedDirNames() {
+		if strings.ContainsAny(name, `/\`) {
+			t.Fatalf("DefaultDeniedDirNames() must stay single-segment, found %q", name)
+		}
+		if !IsSensitiveDirName(name) {
+			t.Fatalf("DefaultDeniedDirNames() entry %q must match IsSensitiveDirName", name)
+		}
+	}
+}
+
+func TestSymlinkAndGitMetadataUNCDeviceGuards(t *testing.T) {
+	// 1. sanitizeSymlinkTarget: strips local \\?\X:\... only, rejects UNC/device/ADS/reserved.
+	if got, ok := sanitizeSymlinkTarget(`\\?\C:\Users\alice\proj`, "windows"); !ok || got != `C:\Users\alice\proj` {
+		t.Fatalf("sanitizeSymlinkTarget local extended path = (%q, %v), want (C:\\Users\\alice\\proj, true)", got, ok)
+	}
+	if got, ok := sanitizeSymlinkTarget(`../sub/file.txt`, "windows"); !ok || got != `../sub/file.txt` {
+		t.Fatalf("sanitizeSymlinkTarget relative path = (%q, %v), want (../sub/file.txt, true)", got, ok)
+	}
+	for _, bad := range []string{
+		"",
+		`\\attacker\share\file`,
+		`//attacker/share/file`,
+		`\/attacker\share\file`,
+		`/\attacker/share/file`,
+		`\\?\UNC\attacker\share\file`,
+		`\\?\Volume{1234}\file`,
+		`\\.\pipe\evil`,
+		`\??\C:\Windows\System32`,
+		`/??/C:/Windows/System32`,
+		`C:\repo\file:ads`,
+		`\\?\C:\repo\file:ads`,
+		`C:\repo\CON`,
+		`\drive-less-root`,
+		"bad\x00path",
+	} {
+		if got, ok := sanitizeSymlinkTarget(bad, "windows"); ok {
+			t.Fatalf("sanitizeSymlinkTarget(%q, windows) unexpectedly allowed -> %q", bad, got)
+		}
+	}
+	for _, badUnix := range []string{
+		`\\attacker\share`,
+		`//attacker/share`,
+		`\/attacker\share`,
+		`/\attacker/share`,
+		`\??\evil`,
+		"bad\x00path",
+	} {
+		if got, ok := sanitizeSymlinkTarget(badUnix, "linux"); ok {
+			t.Fatalf("sanitizeSymlinkTarget(%q, linux) unexpectedly allowed -> %q", badUnix, got)
+		}
+	}
+
+	// 2. walkSymlinkChain rejects symlink pointing to UNC-like //attacker/share without following.
+	if runtime.GOOS != "windows" {
+		dir := t.TempDir()
+		link := filepath.Join(dir, "unc-link")
+		if err := os.Symlink("//attacker/share/secret", link); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+		if _, overflow := walkSymlinkChain(link, maxSymlinkHops); !overflow {
+			t.Fatalf("expected walkSymlinkChain to fail closed on //attacker/share symlink")
+		}
+	}
+
+	// 3. validateUntrustedGitPathTargetForOS rejects UNC/device/ADS/reserved while allowing "../..".
+	if err := validateUntrustedGitPathTargetForOS("../..", "windows"); err != nil {
+		t.Fatalf("expected relative commondir ../.. allowed on windows, got %v", err)
+	}
+	if err := validateUntrustedGitPathTargetForOS(`C:\Users\alice\repo\.git`, "windows"); err != nil {
+		t.Fatalf("expected normal windows gitdir allowed, got %v", err)
+	}
+	for _, bad := range []string{
+		"",
+		`\\attacker\share\repo`,
+		`//attacker/share/repo`,
+		`\/attacker\share\repo`,
+		`/\attacker/share/repo`,
+		`\\?\UNC\attacker\share\repo`,
+		`\\.\pipe\git`,
+		`\??\C:\repo`,
+		`C:\repo:ads`,
+		`..\repo:ads`,
+		`C:relative`,
+		`\root-without-drive`,
+		`..\CON\gitdir`,
+		`..\dir.\gitdir`,
+		"foo\x00bar",
+	} {
+		if err := validateUntrustedGitPathTargetForOS(bad, "windows"); err == nil {
+			t.Fatalf("validateUntrustedGitPathTargetForOS(%q, windows) unexpectedly succeeded", bad)
+		}
+	}
+
+	// 4. End-to-end validateGitDir rejects malicious UNC gitdir: and commondir targets before EvalSymlinks.
+	base := t.TempDir()
+	pol := New(Options{AllowedRoots: []string{base}})
+
+	for _, payload := range []string{
+		`\\attacker\share\evil.git`,
+		`//attacker/share/evil.git`,
+		`\/attacker\share\evil.git`,
+	} {
+		repo := filepath.Join(base, "repo-"+strings.NewReplacer(`\`, "_", `/`, "_").Replace(payload))
+		if err := os.MkdirAll(repo, 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, ".git"), []byte("gitdir: "+payload+"\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile .git: %v", err)
+		}
+		if _, err := validateGitDir(repo, "", pol); err == nil {
+			t.Fatalf("validateGitDir unexpectedly accepted malicious gitdir %q", payload)
+		}
+	}
+
+	// Malicious commondir inside a normal .git directory must also be rejected.
+	repoBadCommon := filepath.Join(base, "repo-bad-commondir")
+	if err := os.MkdirAll(filepath.Join(repoBadCommon, ".git"), 0o755); err != nil {
+		t.Fatalf("MkdirAll .git: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repoBadCommon, ".git", "commondir"), []byte(`\\attacker\share\common`+"\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile commondir: %v", err)
+	}
+	if _, err := validateGitDir(repoBadCommon, "", pol); err == nil {
+		t.Fatalf("validateGitDir unexpectedly accepted malicious UNC commondir")
+	}
+}
+
+func TestResolveWindowsGitBinaryQuotedPATH(t *testing.T) {
+	getenv := func(string) string { return "" }
+	environ := []string{
+		`Path=\\attacker\share;relative\bin;"C:\Custom Git\cmd";C:\Fallback\bin`,
+	}
+	var probed []string
+	got, err := resolveWindowsGitBinary(getenv, environ, func(p string) bool {
+		probed = append(probed, p)
+		return strings.EqualFold(p, `C:\Custom Git\cmd\git.exe`)
+	})
+	if err != nil {
+		t.Fatalf("resolveWindowsGitBinary: %v", err)
+	}
+	if got != `C:\Custom Git\cmd\git.exe` {
+		t.Fatalf("got %q, want C:\\Custom Git\\cmd\\git.exe", got)
+	}
+	for _, p := range probed {
+		if strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, "relative") {
+			t.Fatalf("unsafe PATH candidate was probed: %q", p)
+		}
 	}
 }

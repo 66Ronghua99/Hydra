@@ -119,6 +119,9 @@ func Open(dbPath string) (*Store, error) {
 				return nil, fmt.Errorf("restrict existing db file: %w", aclErr)
 			}
 		}
+		if err := restrictSQLiteSidecars(dbPath); err != nil {
+			return nil, err
+		}
 	}
 
 	cleanupOnErr := func() {
@@ -158,7 +161,34 @@ func Open(dbPath string) (*Store, error) {
 		cleanupOnErr()
 		return nil, err
 	}
+	if dbPath != ":memory:" {
+		if err := restrictSQLiteSidecars(dbPath); err != nil {
+			_ = db.Close()
+			cleanupOnErr()
+			return nil, err
+		}
+	}
 	return s, nil
+}
+
+func restrictSQLiteSidecars(dbPath string) error {
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		sib := dbPath + suffix
+		if info, lerr := os.Lstat(sib); lerr == nil {
+			if fssec.IsReparseOrSymlink(info) {
+				return fmt.Errorf("refusing to open symlink or reparse point db sidecar %q", sib)
+			}
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("db sidecar %q is not a regular file", sib)
+			}
+			if aclErr := fssec.RestrictFile(sib); aclErr != nil {
+				return fmt.Errorf("restrict db sidecar %q: %w", sib, aclErr)
+			}
+		} else if !errors.Is(lerr, os.ErrNotExist) {
+			return fmt.Errorf("stat db sidecar %q: %w", sib, lerr)
+		}
+	}
+	return nil
 }
 
 func (s *Store) Close() error {

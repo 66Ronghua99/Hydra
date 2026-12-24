@@ -864,7 +864,11 @@ func (s *Service) resolveBrowsableDir(target string) (string, *protocol.RPCError
 	if s.policy == nil {
 		return "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "guard not configured"}
 	}
-	absTarget, err := filepath.Abs(target)
+	trimmed := strings.TrimSpace(target)
+	if err := fssec.ValidateHostPathSyntax(trimmed); err != nil {
+		return "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "unsafe directory path"}
+	}
+	absTarget, err := filepath.Abs(trimmed)
 	if err != nil {
 		return "", &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid directory path"}
 	}

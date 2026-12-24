@@ -45,6 +45,20 @@ func TestFindWindowsTailscaleBinaryPrecedenceAndGuards(t *testing.T) {
 		}
 	}
 
+	// 2b. Double-quoted Windows PATH segment resolves cleanly.
+	quotedEnv := map[string]string{
+		"PATH": `"C:\Custom Bin With Spaces";\\attacker\share`,
+	}
+	gotQuoted, err := findWindowsTailscaleBinary("", func(k string) string { return quotedEnv[k] }, func(p string) bool {
+		return strings.EqualFold(p, `C:\Custom Bin With Spaces\tailscale.exe`)
+	})
+	if err != nil {
+		t.Fatalf("findWindowsTailscaleBinary quoted PATH: %v", err)
+	}
+	if gotQuoted != `C:\Custom Bin With Spaces\tailscale.exe` {
+		t.Fatalf("got %q, want quoted PATH tailscale.exe", gotQuoted)
+	}
+
 	// 3. Explicit binary rejects .cmd, .bat, relative paths, UNC, and ADS BEFORE isExec.
 	for _, bad := range []string{
 		`C:\Program Files\Tailscale\tailscale.cmd`,

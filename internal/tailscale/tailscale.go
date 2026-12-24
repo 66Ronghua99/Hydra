@@ -256,7 +256,7 @@ func findWindowsTailscaleBinary(explicit string, getenv func(string) string, isE
 		pathVal = getenv("Path")
 	}
 	for _, dir := range strings.Split(pathVal, ";") {
-		dir = strings.TrimSpace(dir)
+		dir = strings.TrimSpace(strings.Trim(strings.TrimSpace(dir), `"`))
 		if dir == "" {
 			continue
 		}
