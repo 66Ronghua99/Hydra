@@ -1100,22 +1100,27 @@ func TestListDirsUnrestrictedRootWarningAndAdditiveGlobs(t *testing.T) {
 		t.Fatalf("expected UnrestrictedRootWarning=false for scoped root, got true")
 	}
 
-	// Filesystem root in allowed_roots: UnrestrictedRootWarning must be true.
-	fsRoot := string(filepath.Separator)
+	// Filesystem root in allowed_roots:
+	// - Unix: UnrestrictedRootWarning must be true.
+	// - Windows ([W-FS-1]): drive roots (C:\) are rejected fail-closed with ERR_PATH_FORBIDDEN.
 	if runtime.GOOS == "windows" {
 		vol := filepath.VolumeName(root)
 		if vol == "" {
 			vol = "C:"
 		}
-		fsRoot = vol + `\`
-	}
-	unrestrictedSvc := newTestService(t, fsRoot)
-	uResp, rpcErr := unrestrictedSvc.ListDirs(root, false)
-	if rpcErr != nil {
-		t.Fatalf("ListDirs(unrestricted): %v", rpcErr)
-	}
-	if !uResp.UnrestrictedRootWarning {
-		t.Fatalf("expected UnrestrictedRootWarning=true when filesystem root is allowed")
+		driveSvc := newTestService(t, vol+`\`)
+		if _, rpcErr := driveSvc.ListDirs(root, false); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+			t.Fatalf("expected ListDirs under rejected Windows drive root to fail with ERR_PATH_FORBIDDEN, got %v", rpcErr)
+		}
+	} else {
+		unrestrictedSvc := newTestService(t, string(filepath.Separator))
+		uResp, rpcErr := unrestrictedSvc.ListDirs(root, false)
+		if rpcErr != nil {
+			t.Fatalf("ListDirs(unrestricted): %v", rpcErr)
+		}
+		if !uResp.UnrestrictedRootWarning {
+			t.Fatalf("expected UnrestrictedRootWarning=true when filesystem root is allowed")
+		}
 	}
 
 	// Additive secretGlobs must not replace built-in rules, and nil guard fails closed.

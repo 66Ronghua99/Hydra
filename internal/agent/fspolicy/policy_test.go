@@ -52,21 +52,33 @@ func TestHostHardDenyVsRepoHydraBots(t *testing.T) {
 		t.Fatalf("symlink hydra: %v", err)
 	}
 
-	// Even with unrestricted filesystem root, host hard-deny paths must be blocked.
-	fsRoot := string(filepath.Separator)
+	// Even with broadest allowed root, host hard-deny paths must be blocked.
+	var p *Policy
 	if runtime.GOOS == "windows" {
 		vol := filepath.VolumeName(home)
 		if vol == "" {
 			vol = "C:"
 		}
-		fsRoot = vol + `\`
-	}
-	p := New(Options{
-		AllowedRoots: []string{fsRoot},
-		HomeDir:      home,
-	})
-	if !p.HasUnrestrictedRoot() {
-		t.Fatalf("expected HasUnrestrictedRoot() == true for %q", fsRoot)
+		// [W-FS-1]: Windows drive roots are rejected fail-closed from allowedRoots.
+		pDrive := New(Options{
+			AllowedRoots: []string{vol + `\`},
+			HomeDir:      home,
+		})
+		if pDrive.HasUnrestrictedRoot() || len(pDrive.AllowedRoots()) != 0 {
+			t.Fatalf("expected Windows drive root rejected from allowedRoots, got roots=%v", pDrive.AllowedRoots())
+		}
+		p = New(Options{
+			AllowedRoots: []string{home},
+			HomeDir:      home,
+		})
+	} else {
+		p = New(Options{
+			AllowedRoots: []string{string(filepath.Separator)},
+			HomeDir:      home,
+		})
+		if !p.HasUnrestrictedRoot() {
+			t.Fatalf("expected HasUnrestrictedRoot() == true for '/'")
+		}
 	}
 
 	for _, denied := range hostSensitive {
@@ -77,7 +89,15 @@ func TestHostHardDenyVsRepoHydraBots(t *testing.T) {
 			t.Fatalf("expected IsHostHardDenied(%q) == true", denied)
 		}
 	}
-	for _, sysPath := range []string{"/etc", "/private/etc", "/proc", "/sys", "/dev", "/var/db", "/private/var/db", "/root", "/private/var/root"} {
+	sysPaths := []string{"/etc", "/private/etc", "/proc", "/sys", "/dev", "/var/db", "/private/var/db", "/root", "/private/var/root"}
+	if runtime.GOOS == "windows" {
+		sysRoot := os.Getenv("SystemRoot")
+		if sysRoot == "" {
+			sysRoot = `C:\Windows`
+		}
+		sysPaths = []string{sysRoot, `C:\ProgramData\Microsoft\Crypto`, `C:\ProgramData\ssh`}
+	}
+	for _, sysPath := range sysPaths {
 		if !p.IsHostHardDenied(sysPath) {
 			t.Fatalf("expected IsHostHardDenied(%q) == true", sysPath)
 		}

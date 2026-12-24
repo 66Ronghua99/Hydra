@@ -341,8 +341,12 @@ func TestCodexRunFollowUpAndNewSessionSecurityGuards(t *testing.T) {
 		if slices.Contains(cmdTier.Args, "--dangerously-bypass-approvals-and-sandbox") {
 			t.Fatalf("%s must never pass bypass flag: %v", tc.perm, cmdTier.Args)
 		}
-		want := []string{"codex", "exec", "--sandbox", tc.wantSandbox, "--", "check"}
-		if !slices.Equal(cmdTier.Args, want) {
+		want := []string{defaultBin, "exec", "--sandbox", tc.wantSandbox, "--", "check"}
+		if runtime.GOOS == "windows" {
+			if len(cmdTier.Args) != len(want) || !strings.EqualFold(filepath.Base(cmdTier.Args[0]), "codex.exe") || !slices.Equal(cmdTier.Args[1:], want[1:]) {
+				t.Fatalf("perm=%s got %v want base=codex.exe args=%v", tc.perm, cmdTier.Args, want[1:])
+			}
+		} else if !slices.Equal(cmdTier.Args, want) {
 			t.Fatalf("perm=%s got %v want %v", tc.perm, cmdTier.Args, want)
 		}
 	}
