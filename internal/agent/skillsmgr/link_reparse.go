@@ -164,11 +164,51 @@ func isASCIIAlpha(b byte) bool {
 	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
 }
 
+// cleanWindowsAbsPath strictly validates a Windows drive-rooted absolute path
+// (^[A-Za-z]:[\\/], no control chars, no NTFS ADS ':' after drive prefix) and
+// returns its lowercased canonical backslash form with '.', '..', and redundant
+// separators folded (clamped at drive root).
+func cleanWindowsAbsPath(raw string) (string, bool) {
+	if len(raw) < 3 || !isASCIIAlpha(raw[0]) || raw[1] != ':' || (raw[2] != '\\' && raw[2] != '/') {
+		return "", false
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] == 0x7f {
+			return "", false
+		}
+	}
+	rest := raw[2:]
+	if strings.ContainsRune(rest, ':') {
+		return "", false
+	}
+	drive := strings.ToLower(raw[:2])
+	var stack []string
+	for _, seg := range strings.FieldsFunc(rest, func(r rune) bool { return r == '\\' || r == '/' }) {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
+			}
+			continue
+		}
+		stack = append(stack, strings.ToLower(seg))
+	}
+	if len(stack) == 0 {
+		return drive + `\`, true
+	}
+	return drive + `\` + strings.Join(stack, `\`), true
+}
+
 func pathKeyForOS(p, goos string) string {
 	if p == "" {
 		return ""
 	}
 	if goos == "windows" {
+		if clean, ok := cleanWindowsAbsPath(p); ok {
+			return clean
+		}
 		return strings.ToLower(strings.ReplaceAll(p, "/", `\`))
 	}
 	return p
@@ -179,7 +219,12 @@ func samePathForOS(a, b, goos string) bool {
 		return false
 	}
 	if goos == "windows" {
-		return strings.EqualFold(strings.ReplaceAll(a, "/", `\`), strings.ReplaceAll(b, "/", `\`))
+		ca, oka := cleanWindowsAbsPath(a)
+		cb, okb := cleanWindowsAbsPath(b)
+		if !oka || !okb {
+			return false
+		}
+		return ca == cb
 	}
 	return a == b
 }
@@ -189,18 +234,19 @@ func isPathWithinForOS(base, target, goos string) bool {
 		return false
 	}
 	if goos == "windows" {
-		b := strings.TrimRight(strings.ReplaceAll(base, "/", `\`), `\`)
-		t := strings.TrimRight(strings.ReplaceAll(target, "/", `\`), `\`)
-		if len(b) < 2 || b[1] != ':' || len(t) < 2 || t[1] != ':' {
+		lb, okb := cleanWindowsAbsPath(base)
+		lt, okt := cleanWindowsAbsPath(target)
+		if !okb || !okt {
 			return false
 		}
-		if !strings.EqualFold(b[:2], t[:2]) {
+		if lb[:2] != lt[:2] {
 			return false
 		}
-		lb := strings.ToLower(b)
-		lt := strings.ToLower(t)
 		if lt == lb {
 			return true
+		}
+		if strings.HasSuffix(lb, `\`) {
+			return strings.HasPrefix(lt, lb)
 		}
 		return strings.HasPrefix(lt, lb+`\`)
 	}

@@ -476,15 +476,30 @@ func TestWindowsReparseBufferEncodeDecodeAndPathMatching(t *testing.T) {
 		t.Fatalf("expected unknown reparse tag rejected")
 	}
 
-	// 4. Case-insensitive Windows path comparison, key dedup, and containment.
-	if !samePathForOS(`C:\Users\Alice\.hydra\skills\a`, `c:/users/alice/.hydra/skills/A`, "windows") {
-		t.Fatalf("expected case-insensitive Windows samePathForOS match")
+	// 4. Case-insensitive Windows path comparison, key dedup, dot/dotdot folding, and containment.
+	if !samePathForOS(`C:\Users\Alice\\.hydra\.\skills\a`, `c:/users/alice/.hydra/sub/../skills/A/`, "windows") {
+		t.Fatalf("expected case-insensitive normalized Windows samePathForOS match")
 	}
-	if pathKeyForOS(`C:\Users\Alice\Skills`, "windows") != pathKeyForOS(`c:/users/alice/skills`, "windows") {
-		t.Fatalf("expected identical Windows pathKeyForOS")
+	if samePathForOS(`C:Users\Alice`, `C:Users\Alice`, "windows") {
+		t.Fatalf("expected drive-relative path rejected by samePathForOS")
 	}
-	if !isPathWithinForOS(`C:\Users\Alice\.hydra\skills`, `c:\users\alice\.hydra\skills\hydra-dispatch`, "windows") {
-		t.Fatalf("expected Windows isPathWithinForOS match")
+	if pathKeyForOS(`C:\Users\Alice\.\Skills\\`, "windows") != pathKeyForOS(`c:/users/alice/sub/../skills`, "windows") {
+		t.Fatalf("expected identical normalized Windows pathKeyForOS")
+	}
+	if !isPathWithinForOS(`C:\Users\Alice\.hydra\skills`, `c:\users\alice\.hydra\skills\sub\..\hydra-dispatch`, "windows") {
+		t.Fatalf("expected Windows isPathWithinForOS match after folding inner dotdot")
+	}
+	if isPathWithinForOS(`C:\Users\Alice\.hydra\skills`, `C:\Users\Alice\.hydra\skills\..\outside`, "windows") {
+		t.Fatalf("expected Windows dotdot escape outside base rejected")
+	}
+	if isPathWithinForOS(`C:\Users\Alice\.hydra\skills`, `C:\Users\Alice\.hydra\skills\..\..\..\..\outside`, "windows") {
+		t.Fatalf("expected deep Windows dotdot escape rejected")
+	}
+	if isPathWithinForOS(`C:\Users\Alice\.hydra\skills`, `C:Users\Alice\.hydra\skills\a`, "windows") {
+		t.Fatalf("expected drive-relative target rejected by isPathWithinForOS")
+	}
+	if isPathWithinForOS(`C:Users\Alice\.hydra\skills`, `C:\Users\Alice\.hydra\skills\a`, "windows") {
+		t.Fatalf("expected drive-relative base rejected by isPathWithinForOS")
 	}
 	if isPathWithinForOS(`C:\Users\Alice\.hydra\skills`, `D:\Users\Alice\.hydra\skills\hydra-dispatch`, "windows") {
 		t.Fatalf("expected different drive rejected")
