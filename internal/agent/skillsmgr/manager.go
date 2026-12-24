@@ -189,7 +189,10 @@ func (m *Manager) findHydraCLI() string {
 	return m.findCLIBinary("actrl")
 }
 
-// canonicalPath resolves symlinks for the longest existing prefix of p and appends the remainder.
+const maxLinkResolveHops = 16
+
+// canonicalPath resolves symlinks (and on Windows, NTFS Directory Junctions)
+// for the longest existing prefix of p and appends the remainder.
 func canonicalPath(p string) string {
 	if p == "" {
 		return ""
@@ -198,8 +201,8 @@ func canonicalPath(p string) string {
 	if err != nil {
 		abs = filepath.Clean(p)
 	}
-	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-		return filepath.Clean(resolved)
+	if resolved, ok := resolveExistingPath(abs); ok {
+		return resolved
 	}
 	cur := abs
 	var tail []string
@@ -210,12 +213,106 @@ func canonicalPath(p string) string {
 		}
 		tail = append([]string{filepath.Base(cur)}, tail...)
 		cur = parent
-		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+		if resolved, ok := resolveExistingPath(cur); ok {
 			parts := append([]string{resolved}, tail...)
 			return filepath.Clean(filepath.Join(parts...))
 		}
 	}
 	return filepath.Clean(abs)
+}
+
+func resolveExistingPath(abs string) (string, bool) {
+	cur := filepath.Clean(abs)
+	if _, err := os.Lstat(cur); err != nil {
+		return "", false
+	}
+	if runtime.GOOS != "windows" {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			return filepath.Clean(resolved), true
+		}
+		return cur, true
+	}
+	return resolveWindowsReparseChain(
+		cur,
+		maxLinkResolveHops,
+		func(p string) string {
+			if eval, err := filepath.EvalSymlinks(p); err == nil {
+				return filepath.Clean(eval)
+			}
+			return p
+		},
+		expandFirstWindowsReparseComponent,
+	), true
+}
+
+// resolveWindowsReparseChain iteratively applies EvalSymlinks (to expand 8.3
+// short names and symlinks) and follows NTFS Directory Junctions / reparse
+// links (which Go 1.23+ EvalSymlinks treats as ModeIrregular and does not
+// follow) up to maxHops, breaking safely on cycles or rejected targets.
+func resolveWindowsReparseChain(
+	start string,
+	maxHops int,
+	evalFn func(string) string,
+	expandFn func(string) (string, bool),
+) string {
+	cur := start
+	seen := make(map[string]struct{}, 4)
+	for hop := 0; hop < maxHops; hop++ {
+		if evalFn != nil {
+			cur = evalFn(cur)
+		}
+		key := pathKeyForOS(cur, "windows")
+		if _, dup := seen[key]; dup {
+			return cur
+		}
+		seen[key] = struct{}{}
+		if expandFn == nil {
+			return cur
+		}
+		next, expanded := expandFn(cur)
+		if !expanded || next == "" {
+			return cur
+		}
+		cur = next
+	}
+	if evalFn != nil {
+		cur = evalFn(cur)
+	}
+	return cur
+}
+
+func expandFirstWindowsReparseComponent(cleanAbs string) (string, bool) {
+	vol := filepath.VolumeName(cleanAbs)
+	if vol == "" {
+		return "", false
+	}
+	rest := strings.TrimLeft(strings.TrimPrefix(cleanAbs, vol), `\/`)
+	if rest == "" {
+		return "", false
+	}
+	segs := strings.Split(rest, string(filepath.Separator))
+	prefix := vol + string(filepath.Separator)
+	for i, seg := range segs {
+		if seg == "" {
+			continue
+		}
+		prefix = filepath.Join(prefix, seg)
+		info, err := os.Lstat(prefix)
+		if err != nil {
+			return "", false
+		}
+		if fssec.IsReparseOrSymlink(info) {
+			target, err := readDirLinkTarget(prefix)
+			if err != nil {
+				return "", false
+			}
+			parts := make([]string, 0, 1+len(segs)-i-1)
+			parts = append(parts, target)
+			parts = append(parts, segs[i+1:]...)
+			return filepath.Clean(filepath.Join(parts...)), true
+		}
+	}
+	return "", false
 }
 
 func fileSHA256(path string) (string, bool) {
