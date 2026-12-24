@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/66Ronghua99/Hydra/internal/hub/relay"
+	"github.com/66Ronghua99/Hydra/internal/hub/store"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 	selfupdater "github.com/66Ronghua99/Hydra/internal/updater"
 )
@@ -339,5 +341,62 @@ func TestLookupArtifactSupportsCanonicalHydraAndLegacyActrlsKeys(t *testing.T) {
 	}
 	if got, ok := lookupArtifact(artifacts, "agent", "linux", "arm64"); !ok || got.Filename != legacyPrefixed.Filename {
 		t.Fatalf("legacy actrls-* fallback key lookup failed: got=%+v ok=%v", got, ok)
+	}
+}
+
+func TestBuildMachineNodeStatusesWindowsManagedByDesktop(t *testing.T) {
+	env := newTestEnv(t)
+	if err := env.st.RegisterMachine(store.MachineRecord{
+		ID:         "m-win",
+		Name:       "win-box",
+		OS:         "windows",
+		PubKey:     "pub-win",
+		LastSeenAt: 1700000000,
+	}); err != nil {
+		t.Fatalf("RegisterMachine: %v", err)
+	}
+	env.router.meta["m-win"] = relay.MachineRuntimeMeta{
+		OS:      "windows",
+		Arch:    "amd64",
+		Mode:    "control",
+		Version: "v0.1.0",
+		Channel: "release",
+		Commit:  "1111111",
+	}
+
+	svc := NewManifestService(ManifestOptions{
+		Store:          env.st,
+		Router:         env.router,
+		HubUpdater:     env.hubApplier,
+		CurrentVersion: env.versionInfo,
+		Now:            env.now,
+	})
+	manifest := &protocol.UpdateManifest{
+		Version: "v0.2.0",
+		Channel: "release",
+		Commit:  "2222222",
+		Artifacts: map[string]protocol.ReleaseArtifact{
+			"agent-linux-amd64": {
+				Filename: "hydra-agent-linux-amd64.tar.gz",
+				URL:      "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-agent-linux-amd64.tar.gz",
+				SHA256:   testSHA256,
+			},
+		},
+	}
+
+	machines, err := svc.buildMachineNodeStatuses("release", manifest)
+	if err != nil {
+		t.Fatalf("buildMachineNodeStatuses: %v", err)
+	}
+	if len(machines) != 1 {
+		t.Fatalf("expected 1 machine status, got %+v", machines)
+	}
+	st := machines[0]
+	if st.Eligible {
+		t.Fatalf("expected Windows agent Eligible=false, got %+v", st)
+	}
+	wantReason := "self-update on Windows is managed by Hydra Desktop"
+	if st.IneligibleReason != wantReason {
+		t.Fatalf("IneligibleReason = %q, want %q", st.IneligibleReason, wantReason)
 	}
 }

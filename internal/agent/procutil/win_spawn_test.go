@@ -60,6 +60,10 @@ func TestBuildWindowsSearchDirsPriorityAndFiltering(t *testing.T) {
 		`C:\Users\alice\AppData\Roaming\npm`,
 		`C:\Users\alice\AppData\Local\pnpm`,
 		`C:\Users\alice\AppData\Local\Yarn\bin`,
+		`C:\Users\alice\AppData\Local\Microsoft\WinGet\Links`,
+		`C:\Users\alice\.local\bin`,
+		`C:\Users\alice\.bun\bin`,
+		`C:\Users\alice\.volta\bin`,
 		`C:\Users\alice\.cargo\bin`,
 		`C:\Users\alice\scoop\shims`,
 	}

@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -55,14 +56,21 @@ func New(baseDir, binary string) *Adapter {
 	}
 	baseDir = filepath.Clean(baseDir)
 	if strings.TrimSpace(binary) == "" {
-		candidate := filepath.Join(baseDir, "bin", "kimi")
-		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
-			binary = candidate
-		} else {
-			binary = "kimi"
-		}
+		binary = defaultKimiBinaryForOS(baseDir, runtime.GOOS)
 	}
 	return &Adapter{baseDir: baseDir, binary: binary}
+}
+
+func defaultKimiBinaryForOS(baseDir, goos string) string {
+	binName := "kimi"
+	if goos == "windows" {
+		binName = "kimi.exe"
+	}
+	candidate := filepath.Join(baseDir, "bin", binName)
+	if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+		return candidate
+	}
+	return "kimi"
 }
 
 func (a *Adapter) Name() string         { return "kimi-code" }

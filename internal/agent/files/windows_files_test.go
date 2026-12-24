@@ -66,3 +66,19 @@ func TestResolveBrowsableDirRejectsUnsafeHostPathSyntax(t *testing.T) {
 		}
 	}
 }
+
+func TestFilterGitStatusLinesStripsCRLFSecrets(t *testing.T) {
+	base := t.TempDir()
+	pol := fspolicy.New(fspolicy.Options{AllowedRoots: []string{base}})
+	svc := &Service{policy: pol}
+
+	raw := "?? .env\r\n M .env.local\r\nR  ok.txt -> server.pem\r\n M main.go\r\n?? src/app.ts\r\n"
+	got := svc.filterGitStatusLines(raw)
+	want := " M main.go\n?? src/app.ts\n"
+	if got != want {
+		t.Fatalf("filterGitStatusLines(CRLF) =\n%q\nwant:\n%q", got, want)
+	}
+	if !svc.isSecretStatusLine("?? .env\r") {
+		t.Fatalf("expected isSecretStatusLine to catch CRLF-terminated .env")
+	}
+}

@@ -58,3 +58,15 @@ func hasEnvEntry(env []string, want string) bool {
 	}
 	return false
 }
+
+func TestProjectPathCacheKeysWindowsCaseInsensitive(t *testing.T) {
+	if got1, got2 := normalizeProjectCommandKeyForOS(`C:\Users\Alice\Proj`, "windows"), normalizeProjectCommandKeyForOS(`c:/users/alice/proj`, "windows"); got1 != got2 || got1 != `c:\users\alice\proj` {
+		t.Fatalf("ACP Windows project command keys mismatch: %q vs %q", got1, got2)
+	}
+	if got1, got2 := normalizeCodexSkillCacheKeyForOS(`D:\Work\Hydra`, "windows"), normalizeCodexSkillCacheKeyForOS(`d:/work/hydra`, "windows"); got1 != got2 || got1 != `d:\work\hydra` {
+		t.Fatalf("Codex Windows skill cache keys mismatch: %q vs %q", got1, got2)
+	}
+	if normalizeProjectCommandKeyForOS("/Users/Alice/Proj", "linux") == normalizeProjectCommandKeyForOS("/users/alice/proj", "linux") {
+		t.Fatalf("Linux project command keys must remain case-sensitive")
+	}
+}

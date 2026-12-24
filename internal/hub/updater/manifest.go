@@ -524,6 +524,9 @@ func (s *ManifestService) buildMachineNodeStatuses(channel string, manifest *pro
 		case !online:
 			st.Eligible = false
 			st.IneligibleReason = "machine is offline"
+		case strings.EqualFold(st.OS, "windows"):
+			st.Eligible = false
+			st.IneligibleReason = "self-update on Windows is managed by Hydra Desktop"
 		case st.Mode == "readonly":
 			st.Eligible = false
 			st.IneligibleReason = "machine is in read-only mode"

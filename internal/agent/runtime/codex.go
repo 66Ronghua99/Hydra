@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"time"
@@ -1071,15 +1072,27 @@ func combineCodexCommands(skills []protocol.SlashCommand) []protocol.SlashComman
 }
 
 func normalizeCodexSkillCacheKey(projectPath string) string {
+	return normalizeCodexSkillCacheKeyForOS(projectPath, goruntime.GOOS)
+}
+
+func normalizeCodexSkillCacheKeyForOS(projectPath, goos string) string {
 	p := strings.TrimSpace(projectPath)
 	if p == "" {
 		return ""
 	}
-	return filepath.Clean(p)
+	cleaned := filepath.Clean(p)
+	if goos == "windows" {
+		return strings.ToLower(strings.ReplaceAll(cleaned, "/", `\`))
+	}
+	return cleaned
 }
 
 func (d *CodexDriver) getProjectSkills(ctx context.Context, conn *jsonrpcConn, projectPath string) (map[string]codexSkillEntry, []protocol.SlashCommand, error) {
 	key := normalizeCodexSkillCacheKey(projectPath)
+	wireCWD := strings.TrimSpace(projectPath)
+	if wireCWD != "" {
+		wireCWD = filepath.Clean(wireCWD)
+	}
 
 	d.mu.Lock()
 	if cached, ok := d.skillCache[key]; ok && time.Since(cached.fetchedAt) < codexSkillCacheTTL {
@@ -1097,8 +1110,8 @@ func (d *CodexDriver) getProjectSkills(ctx context.Context, conn *jsonrpcConn, p
 	defer cancel()
 
 	params := map[string]any{}
-	if key != "" {
-		params["cwds"] = []string{key}
+	if wireCWD != "" {
+		params["cwds"] = []string{wireCWD}
 	}
 
 	var res struct {

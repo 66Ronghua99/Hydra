@@ -3390,11 +3390,19 @@ func parseACPAvailableCommands(agentType string, raw []acpAvailableCommand) []pr
 }
 
 func normalizeProjectCommandKey(projectPath string) string {
+	return normalizeProjectCommandKeyForOS(projectPath, goruntime.GOOS)
+}
+
+func normalizeProjectCommandKeyForOS(projectPath, goos string) string {
 	trimmed := strings.TrimSpace(projectPath)
 	if trimmed == "" {
 		return ""
 	}
-	return filepath.Clean(trimmed)
+	cleaned := filepath.Clean(trimmed)
+	if goos == "windows" {
+		return strings.ToLower(strings.ReplaceAll(cleaned, "/", `\`))
+	}
+	return cleaned
 }
 
 func (d *ACPDriver) setProjectCommandsLocked(projectPath string, cmds []protocol.SlashCommand) {

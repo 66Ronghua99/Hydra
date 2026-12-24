@@ -2,15 +2,19 @@ package skillsmgr
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/fssec"
 	bundledskills "github.com/66Ronghua99/Hydra/skills"
 )
 
@@ -66,13 +70,13 @@ func TestSyncUpdateSharedSymlinkDirAndUninstall(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(home, ".gemini"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(dotfilesSkills, filepath.Join(home, ".gemini", "skills")); err != nil {
+	if err := createDirLink(dotfilesSkills, filepath.Join(home, ".gemini", "skills")); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(filepath.Join(home, ".omp", "agent"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(dotfilesSkills, filepath.Join(home, ".omp", "agent", "skills")); err != nil {
+	if err := createDirLink(dotfilesSkills, filepath.Join(home, ".omp", "agent", "skills")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -342,5 +346,153 @@ func TestFindHydraCLIFallbackToLegacyActrl(t *testing.T) {
 	}
 	if !stLegacy.ActrlCLIAvailable || stLegacy.ActrlCLIPath != "/usr/local/bin/actrl" {
 		t.Fatalf("expected legacy actrl CLI fallback, got available=%v path=%q", stLegacy.ActrlCLIAvailable, stLegacy.ActrlCLIPath)
+	}
+}
+
+func TestDirLinkCreateInspectRemovePreservesSource(t *testing.T) {
+	base := t.TempDir()
+	src := filepath.Join(base, "managed", "hydra-dispatch")
+	if err := os.MkdirAll(src, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srcFile := filepath.Join(src, "SKILL.md")
+	if err := os.WriteFile(srcFile, []byte("precious skill"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	linkDir := filepath.Join(base, "target")
+	if err := os.MkdirAll(linkDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(linkDir, "hydra-dispatch")
+	if err := createDirLink(src, linkPath); err != nil {
+		t.Fatalf("createDirLink: %v", err)
+	}
+
+	info, err := os.Lstat(linkPath)
+	if err != nil {
+		t.Fatalf("Lstat link: %v", err)
+	}
+	if !fssec.IsReparseOrSymlink(info) {
+		t.Fatalf("expected IsReparseOrSymlink=true for created dir link")
+	}
+
+	gotTarget, err := readDirLinkTarget(linkPath)
+	if err != nil {
+		t.Fatalf("readDirLinkTarget: %v", err)
+	}
+	if !samePath(canonicalPath(gotTarget), canonicalPath(src)) {
+		t.Fatalf("readDirLinkTarget = %q, want %q", gotTarget, src)
+	}
+
+	gotBytes, err := os.ReadFile(filepath.Join(linkPath, "SKILL.md"))
+	if err != nil || string(gotBytes) != "precious skill" {
+		t.Fatalf("read through dir link failed: %q err=%v", string(gotBytes), err)
+	}
+
+	if err := removeDirLink(linkPath); err != nil {
+		t.Fatalf("removeDirLink: %v", err)
+	}
+	if _, err := os.Lstat(linkPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected link removed, got err=%v", err)
+	}
+	// Source directory and its file MUST remain completely untouched!
+	afterBytes, err := os.ReadFile(srcFile)
+	if err != nil || string(afterBytes) != "precious skill" {
+		t.Fatalf("source skill damaged after removeDirLink! content=%q err=%v", string(afterBytes), err)
+	}
+	// Refuses to remove a real non-link directory.
+	if err := removeDirLink(src); err == nil {
+		t.Fatalf("expected removeDirLink to refuse real directory")
+	}
+}
+
+func TestWindowsReparseBufferEncodeDecodeAndPathMatching(t *testing.T) {
+	// 1. Mount point (NTFS Junction) encode -> decode roundtrip.
+	target := `C:\Users\Alice\.hydra\skills\hydra-dispatch`
+	buf, err := encodeMountPointReparseBuffer(target)
+	if err != nil {
+		t.Fatalf("encodeMountPointReparseBuffer: %v", err)
+	}
+	got, isRel, err := decodeReparseTarget(buf)
+	if err != nil || isRel || got != target {
+		t.Fatalf("decodeReparseTarget = (%q, rel=%v, err=%v), want (%q, false, nil)", got, isRel, err, target)
+	}
+
+	// 2. Rejects UNC, ADS, drive root, and control chars on encode.
+	for _, bad := range []string{
+		`\\attacker\share\skill`,
+		`//attacker/share/skill`,
+		`C:\`,
+		`C:\Users\Alice\skill:ads`,
+		"C:\\Users\\Alice\x00bad",
+	} {
+		if _, err := encodeMountPointReparseBuffer(bad); err == nil {
+			t.Fatalf("encodeMountPointReparseBuffer(%q) unexpectedly succeeded", bad)
+		}
+	}
+
+	// 3. Symlink reparse buffer (IO_REPARSE_TAG_SYMLINK) absolute & relative decode + UNC rejection.
+	buildSymlinkBuf := func(sub string, flags uint32) []byte {
+		u16 := utf16.Encode([]rune(sub))
+		subBytes := len(u16) * 2
+		dataLen := 12 + subBytes + 2
+		b := make([]byte, 8+dataLen)
+		binary.LittleEndian.PutUint32(b[0:4], winReparseTagSymlink)
+		binary.LittleEndian.PutUint16(b[4:6], uint16(dataLen))
+		binary.LittleEndian.PutUint16(b[8:10], 0)
+		binary.LittleEndian.PutUint16(b[10:12], uint16(subBytes))
+		binary.LittleEndian.PutUint16(b[12:14], 0)
+		binary.LittleEndian.PutUint16(b[14:16], uint16(subBytes))
+		binary.LittleEndian.PutUint32(b[16:20], flags)
+		for i, r := range u16 {
+			binary.LittleEndian.PutUint16(b[20+i*2:22+i*2], r)
+		}
+		return b
+	}
+	symAbs, symRelFlag, err := decodeReparseTarget(buildSymlinkBuf(`\??\C:\Users\Alice\.hydra\skills\a`, 0))
+	if err != nil || symRelFlag || symAbs != `C:\Users\Alice\.hydra\skills\a` {
+		t.Fatalf("decode abs symlink = (%q, %v, %v)", symAbs, symRelFlag, err)
+	}
+	symRel, symRelFlag, err := decodeReparseTarget(buildSymlinkBuf(`..\skills\a`, winSymlinkFlagRelative))
+	if err != nil || !symRelFlag || symRel != `..\skills\a` {
+		t.Fatalf("decode rel symlink = (%q, %v, %v)", symRel, symRelFlag, err)
+	}
+	for _, badSub := range []string{
+		`\??\UNC\attacker\share\skill`,
+		`\\?\UNC\attacker\share\skill`,
+		`\??\Volume{1234}\skill`,
+		`\\attacker\share\skill`,
+	} {
+		if got, _, err := decodeReparseTarget(buildSymlinkBuf(badSub, 0)); err == nil {
+			t.Fatalf("expected decodeReparseTarget to reject %q, got %q", badSub, got)
+		}
+	}
+
+	// Reject unknown reparse tag (e.g. OneDrive placeholder).
+	unknownBuf := append([]byte(nil), buf...)
+	binary.LittleEndian.PutUint32(unknownBuf[0:4], 0x9000001A)
+	if _, _, err := decodeReparseTarget(unknownBuf); err == nil {
+		t.Fatalf("expected unknown reparse tag rejected")
+	}
+
+	// 4. Case-insensitive Windows path comparison, key dedup, and containment.
+	if !samePathForOS(`C:\Users\Alice\.hydra\skills\a`, `c:/users/alice/.hydra/skills/A`, "windows") {
+		t.Fatalf("expected case-insensitive Windows samePathForOS match")
+	}
+	if pathKeyForOS(`C:\Users\Alice\Skills`, "windows") != pathKeyForOS(`c:/users/alice/skills`, "windows") {
+		t.Fatalf("expected identical Windows pathKeyForOS")
+	}
+	if !isPathWithinForOS(`C:\Users\Alice\.hydra\skills`, `c:\users\alice\.hydra\skills\hydra-dispatch`, "windows") {
+		t.Fatalf("expected Windows isPathWithinForOS match")
+	}
+	if isPathWithinForOS(`C:\Users\Alice\.hydra\skills`, `D:\Users\Alice\.hydra\skills\hydra-dispatch`, "windows") {
+		t.Fatalf("expected different drive rejected")
+	}
+	if isPathWithinForOS(`C:\Users\Alice\.hydra\skills`, `C:\Users\Alice\.hydra\skills2\a`, "windows") {
+		t.Fatalf("expected sibling prefix rejected")
+	}
+	if !strings.EqualFold(pathKeyForOS(`C:\Foo`, "windows"), `c:\foo`) {
+		t.Fatalf("unexpected Windows pathKeyForOS")
 	}
 }
