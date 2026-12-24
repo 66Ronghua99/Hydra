@@ -39,7 +39,7 @@ export const EN_SETTINGS = {
   "newSession.errTotalImageBytes": "Total attached images exceed the 6 MB limit.",
   "newSession.errAttachImage": "Failed to attach image",
   "newSession.errAbsolutePath":
-    "Project path must be an absolute path starting with '/', or pick a folder with Browse.",
+    "Project path must be an absolute path (e.g. /path/to/repo or C:\\path\\to\\repo), or pick a folder with Browse.",
   "newSession.errCreateSession": "Failed to create session",
 
   // DirectoryPicker
@@ -292,6 +292,8 @@ export const EN_SETTINGS = {
   "skills.checking": "Checking...",
   "skills.unavailable": "Unavailable",
   "skills.cliNotFound": "`hydra` binary not found in PATH",
+  "skills.cliManagedByDesktop":
+    "Managed by Hydra Desktop (skills sync directly via Agent Server; standalone CLI not required)",
   "skills.offlinePromptPrefix": "Bring ",
   "skills.offlinePromptSuffix": " online to inspect or install Hydra Platform Skills.",
   "skills.inspecting": "Inspecting bundled skills and local agent directories...",

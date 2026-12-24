@@ -58,6 +58,8 @@ pub struct CompanionPreferences {
     pub embedded_hub_allowed_users: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedded_agent_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_applied_companion_sha256: Option<String>,
 }
 
 impl Default for CompanionPreferences {
@@ -74,6 +76,7 @@ impl Default for CompanionPreferences {
             embedded_hub_addr: None,
             embedded_hub_allowed_users: None,
             embedded_agent_enabled: None,
+            last_applied_companion_sha256: None,
         }
     }
 }
@@ -94,6 +97,7 @@ pub struct CompanionPreferencesPatch {
     pub embedded_hub_addr: Option<String>,
     pub embedded_hub_allowed_users: Option<String>,
     pub embedded_agent_enabled: Option<bool>,
+    pub last_applied_companion_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,6 +194,18 @@ pub fn normalize_and_validate_preferences(
 
     if let Some(raw_users) = prefs.embedded_hub_allowed_users.take() {
         prefs.embedded_hub_allowed_users = validate_allowed_tailscale_users(Some(&raw_users))?;
+    }
+
+    if let Some(raw_sha) = prefs.last_applied_companion_sha256.take() {
+        let sha = raw_sha.trim().to_ascii_lowercase();
+        if !sha.is_empty() {
+            if sha.len() != 64 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                return Err(format!(
+                    "Invalid last_applied_companion_sha256 '{sha}': expected 64 lowercase hex characters"
+                ));
+            }
+            prefs.last_applied_companion_sha256 = Some(sha);
+        }
     }
 
     Ok(prefs)
@@ -407,6 +423,13 @@ pub fn update_companion_preferences_at(
     }
     if let Some(en) = patch.embedded_agent_enabled {
         current.embedded_agent_enabled = Some(en);
+    }
+    if let Some(sha) = patch.last_applied_companion_sha256 {
+        current.last_applied_companion_sha256 = if sha.trim().is_empty() {
+            None
+        } else {
+            Some(sha)
+        };
     }
 
     write_companion_preferences(&path, current)

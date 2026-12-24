@@ -14,10 +14,22 @@ use sha2::{Digest, Sha256};
 use tar::{Archive, EntryType};
 use url::Url;
 
+use crate::companion_state::{
+    companion_prefs_path, read_companion_preferences, update_companion_preferences_at,
+    CompanionPreferencesPatch,
+};
 use crate::security::{
-    has_control_chars, is_blocked_ssrf_ip, is_reparse_or_symlink, redact_proxy_url,
+    has_control_chars, hydra_home_dir, is_blocked_ssrf_ip, is_reparse_or_symlink, redact_proxy_url,
     sanitized_command, shell_single_quote, validate_mirror_url, validate_proxy_url,
 };
+
+pub fn embedded_companion_version() -> &'static str {
+    env!("HYDRA_COMPANION_VERSION")
+}
+
+pub fn embedded_companion_commit() -> &'static str {
+    env!("HYDRA_COMPANION_COMMIT")
+}
 
 pub const DEFAULT_GITHUB_REPO: &str = "66Ronghua99/Hydra";
 pub const MAX_METADATA_BYTES: u64 = 1024 * 1024; // 1 MiB
@@ -82,14 +94,19 @@ pub struct ApplyUpdateResult {
     pub message: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct InstallerRuntimeConfig {
     pub release_base_override: Option<String>,
     pub latest_api_override: Option<String>,
+    pub dev_base_override: Option<String>,
+    pub dev_release_api_override: Option<String>,
     pub allow_test_http_local: bool,
     pub target_os: String,
     pub target_arch: String,
     pub current_version: String,
+    pub current_commit: String,
+    pub last_applied_sha256: Option<String>,
+    pub prefs_hydra_dir: Option<PathBuf>,
     pub install_dir: PathBuf,
     pub downloads_dir: PathBuf,
     pub current_app_bundle: Option<(PathBuf, bool)>,
@@ -135,13 +152,23 @@ impl InstallerRuntimeConfig {
         } else {
             home.join(".local/bin")
         };
+        let prefs_hydra_dir = hydra_home_dir().ok();
+        let last_applied_sha256 = prefs_hydra_dir
+            .as_ref()
+            .and_then(|dir| read_companion_preferences(&companion_prefs_path(dir)).ok())
+            .and_then(|prefs| prefs.last_applied_companion_sha256);
         Ok(Self {
             release_base_override: None,
             latest_api_override: None,
+            dev_base_override: None,
+            dev_release_api_override: None,
             allow_test_http_local: false,
             target_os,
             target_arch,
-            current_version: env!("CARGO_PKG_VERSION").to_string(),
+            current_version: embedded_companion_version().to_string(),
+            current_commit: embedded_companion_commit().to_string(),
+            last_applied_sha256,
+            prefs_hydra_dir,
             install_dir,
             downloads_dir: home.join("Downloads"),
             current_app_bundle,
@@ -572,6 +599,61 @@ struct GitHubReleaseMeta {
     tag_name: String,
     #[serde(default)]
     html_url: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    target_commitish: String,
+}
+
+fn is_hex_commit(s: &str) -> bool {
+    (7..=40).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Extracts the git commit hex prefix from a `dev-latest` GitHub Release metadata object
+/// (e.g. title `Hydra Dev Build (dev-20261224-1108da0)` or a commit-SHA `target_commitish`).
+pub fn extract_dev_commit_from_release_meta(name: &str, target_commitish: &str) -> Option<String> {
+    if let Some(pos) = name.find("dev-") {
+        let rest = &name[pos..];
+        let token: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect();
+        let parts: Vec<&str> = token.split('-').collect();
+        if parts.len() >= 3 {
+            let cand = parts[2].to_ascii_lowercase();
+            if is_hex_commit(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+    let commitish = target_commitish.trim().to_ascii_lowercase();
+    if is_hex_commit(&commitish) {
+        return Some(commitish);
+    }
+    None
+}
+
+pub fn commits_match(a: &str, b: &str) -> bool {
+    let ca = a.trim().to_ascii_lowercase();
+    let cb = b.trim().to_ascii_lowercase();
+    is_hex_commit(&ca) && is_hex_commit(&cb) && (ca.starts_with(&cb) || cb.starts_with(&ca))
+}
+
+fn fetch_dev_latest_commit(
+    client: &Client,
+    proxy_url: Option<&str>,
+    rt: &InstallerRuntimeConfig,
+) -> Option<String> {
+    let api_url = if let Some(ref override_api) = rt.dev_release_api_override {
+        override_api.clone()
+    } else if rt.release_base_override.is_some() {
+        return None;
+    } else {
+        format!("https://api.github.com/repos/{DEFAULT_GITHUB_REPO}/releases/tags/dev-latest")
+    };
+    let body = fetch_bounded_text(client, &api_url, MAX_METADATA_BYTES, proxy_url).ok()?;
+    let meta: GitHubReleaseMeta = serde_json::from_str(&body).ok()?;
+    extract_dev_commit_from_release_meta(&meta.name, &meta.target_commitish)
 }
 
 fn resolve_release_endpoint(
@@ -582,6 +664,12 @@ fn resolve_release_endpoint(
     rt: &InstallerRuntimeConfig,
 ) -> Result<(String, String, String, String), String> {
     // Returns (resolved_channel, tag_name, download_base_url, release_html_url)
+    if channel == "dev" {
+        if let Some(dev_override) = &rt.dev_base_override {
+            let base = dev_override.trim_end_matches('/').to_string();
+            return Ok(("dev".to_string(), "dev-latest".to_string(), base.clone(), base));
+        }
+    }
     if let Some(override_base) = &rt.release_base_override {
         let base = override_base.trim_end_matches('/').to_string();
         let tag = if channel == "dev" {
@@ -1123,33 +1211,68 @@ fn prepare_companion_update_session(
         rt.allow_test_http_local,
     )?;
 
-    let (resolved_channel, release_tag, download_base, release_url) = resolve_release_endpoint(
-        &client,
-        &channel,
-        mirror_url.as_ref(),
-        opts.proxy_url.as_deref(),
-        rt,
-    )?;
+    let (mut resolved_channel, mut release_tag, mut download_base, mut release_url) =
+        resolve_release_endpoint(
+            &client,
+            &channel,
+            mirror_url.as_ref(),
+            opts.proxy_url.as_deref(),
+            rt,
+        )?;
 
     let (strategy, asset_name) = companion_strategy_and_asset(rt)?;
-    let checksums_url = apply_mirror_url(
-        &format!("{download_base}/hydra-companion-checksums.txt"),
-        mirror_url.as_ref(),
-    );
-    let checksums_raw = fetch_bounded_text(
-        &client,
-        &checksums_url,
-        MAX_METADATA_BYTES,
-        opts.proxy_url.as_deref(),
-    )?;
-    let checksums = parse_checksums_file(&checksums_raw);
-    let expected_sha = checksums.get(asset_name).cloned().ok_or_else(|| {
-        format!("hydra-companion-checksums.txt is missing SHA-256 entry for '{asset_name}'")
-    })?;
+    let fetch_expected_sha = |base: &str| -> Result<String, String> {
+        let checksums_url = apply_mirror_url(
+            &format!("{base}/hydra-companion-checksums.txt"),
+            mirror_url.as_ref(),
+        );
+        let checksums_raw = fetch_bounded_text(
+            &client,
+            &checksums_url,
+            MAX_METADATA_BYTES,
+            opts.proxy_url.as_deref(),
+        )?;
+        let checksums = parse_checksums_file(&checksums_raw);
+        checksums.get(asset_name).cloned().ok_or_else(|| {
+            format!("hydra-companion-checksums.txt is missing SHA-256 entry for '{asset_name}'")
+        })
+    };
+
+    let expected_sha = match fetch_expected_sha(&download_base) {
+        Ok(sha) => sha,
+        // BUG-UPD-2: On `channel="auto"`, if `releases/latest` is an older pre-Windows release
+        // missing this platform's asset or checksums file, smoothly fall back to `dev-latest`.
+        Err(_) if channel == "auto" && resolved_channel == "release" => {
+            resolved_channel = "dev".to_string();
+            release_tag = "dev-latest".to_string();
+            download_base = rt.dev_base_override.clone().unwrap_or_else(|| {
+                format!("https://github.com/{DEFAULT_GITHUB_REPO}/releases/download/dev-latest")
+            });
+            release_url = rt.dev_base_override.clone().unwrap_or_else(|| {
+                format!("https://github.com/{DEFAULT_GITHUB_REPO}/releases/tag/dev-latest")
+            });
+            fetch_expected_sha(&download_base)?
+        }
+        Err(e) => return Err(e),
+    };
 
     let latest_version = release_tag.trim_start_matches('v').to_string();
+    // BUG-UPD-1: Deduplicate `dev` channel checks via persisted `last_applied_sha256` (handles
+    // incremental `dev-latest` pushes where this platform's asset wasn't rebuilt and local builds
+    // without an embedded commit) and embedded `current_commit` vs remote `dev-latest` metadata
+    // (handles fresh installs directly from GitHub Releases where `last_applied_sha256` is unset).
     let update_available = if resolved_channel == "dev" {
-        true
+        if rt.last_applied_sha256.as_deref() == Some(expected_sha.as_str()) {
+            false
+        } else if !rt.current_commit.is_empty() {
+            if let Some(ref rc) = fetch_dev_latest_commit(&client, opts.proxy_url.as_deref(), rt) {
+                !commits_match(&rt.current_commit, rc)
+            } else {
+                true
+            }
+        } else {
+            true
+        }
     } else {
         is_newer_version(&rt.current_version, &latest_version)
     };
@@ -1743,6 +1866,17 @@ pub(crate) fn apply_companion_update_with_runtime(
     })();
 
     let _ = fs::remove_dir_all(&staging_dir);
+    if let Ok(ref applied) = outcome {
+        if let Some(ref hydra_dir) = rt.prefs_hydra_dir {
+            let _ = update_companion_preferences_at(
+                hydra_dir,
+                CompanionPreferencesPatch {
+                    last_applied_companion_sha256: Some(applied.sha256.clone()),
+                    ..Default::default()
+                },
+            );
+        }
+    }
     outcome
 }
 
@@ -1914,14 +2048,13 @@ mod tests {
         let install_dir = stage.join("bin");
         let rt = InstallerRuntimeConfig {
             release_base_override: Some(base_url),
-            latest_api_override: None,
             allow_test_http_local: true,
             target_os: "darwin".to_string(),
             target_arch: "arm64".to_string(),
             current_version: "0.1.0".to_string(),
             install_dir: install_dir.clone(),
             downloads_dir: stage.join("Downloads"),
-            current_app_bundle: None,
+            ..Default::default()
         };
 
         let res = install_hydra_binaries_with_runtime(
@@ -2010,15 +2143,13 @@ mod tests {
 
         // Production-mode installer rejects private/metadata SSRF mirror URLs before dialing.
         let prod_rt = InstallerRuntimeConfig {
-            release_base_override: None,
-            latest_api_override: None,
             allow_test_http_local: false,
             target_os: "darwin".to_string(),
             target_arch: "arm64".to_string(),
             current_version: "0.1.0".to_string(),
             install_dir: env::temp_dir().join("hydra-never-used-bin"),
             downloads_dir: env::temp_dir().join("hydra-never-used-dl"),
-            current_app_bundle: None,
+            ..Default::default()
         };
         for bad_mirror in [
             "https://127.0.0.1:8443",
@@ -2125,7 +2256,6 @@ mod tests {
 
         let rt_mac_writable = InstallerRuntimeConfig {
             release_base_override: Some(base_url.clone()),
-            latest_api_override: None,
             allow_test_http_local: true,
             target_os: "darwin".to_string(),
             target_arch: "arm64".to_string(),
@@ -2133,6 +2263,7 @@ mod tests {
             install_dir: stage.join("bin"),
             downloads_dir: stage.join("Downloads"),
             current_app_bundle: Some((existing_app.clone(), true)),
+            ..Default::default()
         };
 
         let check = check_companion_update_with_runtime(
@@ -2337,14 +2468,13 @@ mod tests {
 
         let rt = InstallerRuntimeConfig {
             release_base_override: Some(base_url),
-            latest_api_override: None,
             allow_test_http_local: true,
             target_os: "windows".to_string(),
             target_arch: "amd64".to_string(),
             current_version: "0.1.0".to_string(),
             install_dir: stage.join("bin"),
             downloads_dir: downloads.clone(),
-            current_app_bundle: None,
+            ..Default::default()
         };
 
         let check = check_companion_update_with_runtime(InstallNetworkOptions::default(), &rt).unwrap();
@@ -2375,6 +2505,104 @@ mod tests {
         assert!(apply_companion_update_with_runtime(InstallNetworkOptions::default(), &bad_rt)
             .unwrap_err()
             .contains("SHA-256 checksum mismatch"));
+
+        let _ = fs::remove_dir_all(&stage);
+    }
+
+    #[test]
+    fn test_windows_auto_channel_fallback_and_dev_dedup_prevent_infinite_loop() {
+        let win_payload = b"MZ-dev-latest-windows-installer";
+        let win_sha = sha256_bytes(win_payload);
+        let legacy_release_checksums =
+            format!("{}  hydra-companion-darwin-arm64.dmg\n", "a".repeat(64));
+        let dev_checksums = format!("{win_sha}  hydra-windows-amd64-setup.exe\n");
+        let dev_release_meta = r#"{"tag_name":"dev-latest","name":"Hydra Dev Build (dev-20261224-1108da0)","target_commitish":"dev","html_url":"https://github.com/66Ronghua99/Hydra/releases/tag/dev-latest"}"#;
+
+        let mut routes = BTreeMap::new();
+        routes.insert(
+            "/release/hydra-companion-checksums.txt".to_string(),
+            (200, vec![], legacy_release_checksums.into_bytes()),
+        );
+        routes.insert(
+            "/dev/hydra-companion-checksums.txt".to_string(),
+            (200, vec![], dev_checksums.into_bytes()),
+        );
+        routes.insert(
+            "/dev/meta.json".to_string(),
+            (200, vec![], dev_release_meta.as_bytes().to_vec()),
+        );
+        let (base_url, _srv) = spawn_mock_http_server(routes);
+        let stage = create_private_staging_dir("hydra-auto-fb").unwrap();
+
+        let rt_auto = InstallerRuntimeConfig {
+            release_base_override: Some(format!("{base_url}/release")),
+            dev_base_override: Some(format!("{base_url}/dev")),
+            dev_release_api_override: Some(format!("{base_url}/dev/meta.json")),
+            allow_test_http_local: true,
+            target_os: "windows".to_string(),
+            target_arch: "amd64".to_string(),
+            current_version: "0.1.0".to_string(),
+            current_commit: "0000000".to_string(),
+            install_dir: stage.join("bin"),
+            downloads_dir: stage.join("Downloads"),
+            ..Default::default()
+        };
+
+        // 1. BUG-UPD-2: `channel="auto"` smoothly falls back to `dev-latest` when `releases/latest`
+        //    predates Windows support and lacks `hydra-windows-amd64-setup.exe`.
+        let fb = check_companion_update_with_runtime(
+            InstallNetworkOptions {
+                channel: Some("auto".to_string()),
+                ..Default::default()
+            },
+            &rt_auto,
+        )
+        .unwrap();
+        assert_eq!(fb.channel, "dev");
+        assert_eq!(fb.release_tag, "dev-latest");
+        assert_eq!(fb.expected_sha256, win_sha);
+        assert!(fb.update_available);
+
+        // 2. Explicit `channel="release"` MUST still fail closed (no silent downgrade).
+        assert!(check_companion_update_with_runtime(
+            InstallNetworkOptions {
+                channel: Some("release".to_string()),
+                ..Default::default()
+            },
+            &rt_auto,
+        )
+        .is_err());
+
+        // 3. BUG-UPD-1: Matching embedded commit reports `update_available == false` (no infinite loop!).
+        let rt_same_commit = InstallerRuntimeConfig {
+            current_commit: "1108da0abcdef1234567890".to_string(),
+            ..rt_auto.clone()
+        };
+        let same = check_companion_update_with_runtime(
+            InstallNetworkOptions {
+                channel: Some("dev".to_string()),
+                ..Default::default()
+            },
+            &rt_same_commit,
+        )
+        .unwrap();
+        assert!(!same.update_available);
+
+        // 4. When running without embedded commit (local dev build), `last_applied_sha256` deduplicates cleanly.
+        let rt_same_sha = InstallerRuntimeConfig {
+            current_commit: String::new(),
+            last_applied_sha256: Some(win_sha.clone()),
+            ..rt_auto
+        };
+        let same_sha = check_companion_update_with_runtime(
+            InstallNetworkOptions {
+                channel: Some("dev".to_string()),
+                ..Default::default()
+            },
+            &rt_same_sha,
+        )
+        .unwrap();
+        assert!(!same_sha.update_available);
 
         let _ = fs::remove_dir_all(&stage);
     }

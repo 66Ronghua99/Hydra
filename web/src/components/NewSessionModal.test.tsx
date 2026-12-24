@@ -319,4 +319,119 @@ describe("NewSessionModal — normalized agy per-model supported_efforts", () =>
     expect(effortSelect.props.disabled).toBe(true);
     expect(getSelectOptionValues(effortSelect)).toEqual([""]);
   });
+
+  it("accepts Windows absolute project path C:\\Users\\alice\\codes\\proj and enables file attachments", async () => {
+    const prevWindow = (globalThis as Record<string, unknown>).window;
+    (globalThis as Record<string, unknown>).window = {
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+    try {
+      const winMachine: MachineInfo = {
+        machine_id: "m-win",
+        name: "WinPC",
+        os: "windows",
+        arch: "amd64",
+        mode: "control",
+        online: true,
+        last_seen_at: 1700000000,
+      };
+      const rpc = vi.fn(async (_machineId: string, method: string, payload: unknown) => {
+        if (method === "get_cli_catalog") {
+          return {
+            type: "rpc_response",
+            payload: {
+              agent_type: "codex",
+              native_supported: true,
+              default_permission: "default",
+              allow_full_access: false,
+              default_model: "gpt-5",
+              models: [{ id: "gpt-5", name: "GPT-5" }],
+            } satisfies CLICatalog,
+          };
+        }
+        if (method === "create_session") {
+          return {
+            type: "rpc_response",
+            payload: {
+              machine_id: "m-win",
+              agent_type: "codex",
+              session_id: "s-win-1",
+              project_id: "p-win",
+              project_name: "proj",
+              project_path: "C:\\Users\\alice\\codes\\proj",
+              status: "running",
+              control_mode: "native",
+              last_content_seq: 0,
+              last_read_seq: 0,
+              has_unread: false,
+              watched: false,
+            },
+          };
+        }
+        return { type: "rpc_response", payload };
+      });
+      const client = { rpc } as unknown as HydraClient;
+      const vault = {
+        isUnlocked: () => true,
+        signWriteEnvelope: vi.fn(async (_m: string, _a: string, p: unknown) => ({ signed: p })),
+      } as unknown as VaultKeyManager;
+      const onCreated = vi.fn();
+
+      const props = {
+        client,
+        vault,
+        machines: [winMachine],
+        sessions: [],
+        defaultMachineId: "m-win",
+        defaultAgent: "codex",
+        defaultProjectPath: "C:\\Users\\alice\\codes\\proj",
+        onClose: vi.fn(),
+        onCreated,
+        onRequestUnlock: vi.fn(),
+      };
+
+      let tree = await renderComponentWithHooks(NewSessionModal, props);
+      await Promise.resolve();
+      await Promise.resolve();
+      tree = await renderComponentWithHooks(NewSessionModal, props);
+
+      // File attach button must NOT be disabled when projectPath is a Windows drive path.
+      const fileBtn = findAllElements(
+        tree,
+        (el) =>
+          el.type === "button" &&
+          typeof el.props.title === "string" &&
+          el.props.title.includes("Attach project file")
+      )[0];
+      expect(fileBtn).toBeDefined();
+      expect(fileBtn?.props.disabled).toBe(false);
+
+      // Enter a prompt and submit the form with Windows path.
+      const textarea = findAllElements(tree, (el) => el.type === "textarea")[0];
+      expect(textarea).toBeDefined();
+      (textarea!.props.onChange as (e: { target: { value: string; selectionStart: number } }) => void)({
+        target: { value: "run unit tests", selectionStart: 14 },
+      });
+      tree = await renderComponentWithHooks(NewSessionModal, props);
+
+      const form = findAllElements(tree, (el) => el.type === "form")[0];
+      expect(form).toBeDefined();
+      await (form!.props.onSubmit as (e: { preventDefault: () => void }) => Promise<void>)({
+        preventDefault: () => {},
+      });
+
+      expect(vault.signWriteEnvelope).toHaveBeenCalledWith(
+        "m-win",
+        "create_session",
+        expect.objectContaining({
+          project_path: "C:\\Users\\alice\\codes\\proj",
+          text: "run unit tests",
+        })
+      );
+      expect(onCreated).toHaveBeenCalledTimes(1);
+    } finally {
+      (globalThis as Record<string, unknown>).window = prevWindow;
+    }
+  });
 });

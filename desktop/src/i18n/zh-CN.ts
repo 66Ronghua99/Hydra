@@ -203,7 +203,7 @@ export const zhCN: DesktopMessages = {
     applyDebDownload: "下载已校验 .deb",
     applyWindowsNsis: "下载校验并启动安装程序",
     windowsSmartScreenNote:
-      "开源未签名版本提示：首次运行如遇 Windows SmartScreen 拦截，核对上方 SHA-256 一致后点击「更多信息」->「仍要运行」。",
+      "升级时 Hydra 会自动停止内置 Hub/Agent 并退出以释放文件锁，随后弹出校验通过的 NSIS 安装向导（装完保持勾选启动即可自动恢复服务）。开源未签名版本如遇 SmartScreen 提示，核对上方 SHA-256 一致后点「更多信息」->「仍要运行」。",
     applying: "正在下载并校验 SHA-256...",
     debCommandLabel: "请在终端运行以下命令完成升级（无隐藏提权）：",
     savedToLabel: "已校验安装包保存至：",

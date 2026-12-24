@@ -568,6 +568,14 @@ export function MachineSkillsSection({
                   {status.actrl_cli_path}
                 </span>
               </div>
+            ) : machine.os?.toLowerCase() === "windows" ? (
+              <div
+                data-testid="windows-managed-cli-note"
+                className="flex items-center gap-1.5 text-xs text-fg-muted mt-0.5"
+              >
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
+                <span>{t("skills.cliManagedByDesktop")}</span>
+              </div>
             ) : (
               <div className="flex items-center gap-1.5 text-xs text-warning mt-0.5">
                 <AlertTriangle className="h-3.5 w-3.5 shrink-0" />

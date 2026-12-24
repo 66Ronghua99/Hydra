@@ -1,4 +1,5 @@
 import type { SessionSummary, WorkroomWorkspaceMount } from "@hydra/protocol";
+import { pathBaseName } from "../utils/pathUtils.js";
 import type {
   ActiveProjectContext,
   CoworkersContextSnapshot,
@@ -120,8 +121,7 @@ export function fileTab(opts: {
   highlightStart?: number;
   highlightEnd?: number;
 }): WorkbenchTab {
-  const parts = opts.filePath.split("/").filter(Boolean);
-  const base = parts[parts.length - 1] || opts.filePath;
+  const base = pathBaseName(opts.filePath, opts.filePath) || opts.filePath;
   return {
     id: `file:${opts.machineId}:${opts.projectPath}:${opts.filePath}`,
     kind: "file",
@@ -632,9 +632,7 @@ export function projectContextFromWorkroomMount(
     worktreeEnabled && worktreePath && worktreePath !== sourcePath
   );
   const projectName =
-    mount.label?.trim() ||
-    effectivePath.split("/").filter(Boolean).pop() ||
-    "Workspace";
+    mount.label?.trim() || pathBaseName(effectivePath, "Workspace") || "Workspace";
   return {
     machineId,
     projectPath: effectivePath,

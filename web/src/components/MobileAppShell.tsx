@@ -17,6 +17,7 @@ import type {
   WorkroomSummary,
 } from "@hydra/protocol";
 import { useTranslation } from "../i18n/index.js";
+import { pathBaseName } from "../utils/pathUtils.js";
 import { GlobalMachineSelector } from "./GlobalMachineSelector.js";
 import type { SettingsSection } from "./SettingsModal.js";
 import { TabVisibilityContext } from "../workbench/tabVisibilityContext.js";
@@ -313,8 +314,7 @@ export function MobileAppShell({
                       machine_id: opts.machineId,
                       agent_type: opts.agentType,
                       project_id: opts.projectPath || "bot-task",
-                      project_name:
-                        opts.projectPath.split("/").filter(Boolean).pop() || "Bot Task",
+                      project_name: pathBaseName(opts.projectPath, "Bot Task") || "Bot Task",
                       project_path: opts.projectPath,
                       is_git_repo: true,
                       session_id: opts.sessionId,

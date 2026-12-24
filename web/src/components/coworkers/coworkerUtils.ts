@@ -22,6 +22,7 @@ import {
   type MessageKey,
 } from "../../i18n/index.js";
 import { permissionModeBadgeClass } from "../../utils/permissionModes.js";
+import { pathBaseName, shortenPathTail } from "../../utils/pathUtils.js";
 
 const MEMBER_STATUS_KEYS: Record<string, MessageKey> = {
   idle: "workrooms.memberStatus.idle",
@@ -238,18 +239,13 @@ export function formatCoworkerScopeLabel(
   scopeRoot: string,
   locale: Locale = "en"
 ): string {
-  const cleaned = scopeRoot.trim().replace(/\/+$/, "");
-  if (!cleaned) return translate(locale, "common.global");
-  const idx = cleaned.lastIndexOf("/");
-  return idx >= 0 ? cleaned.slice(idx + 1) || cleaned : cleaned;
+  const trimmed = scopeRoot.trim();
+  if (!trimmed) return translate(locale, "common.global");
+  return pathBaseName(trimmed, trimmed) || trimmed;
 }
 
 export function shortenPathLabel(fullPath: string): string {
-  const cleaned = fullPath.trim().replace(/\/+$/, "");
-  if (!cleaned) return "/";
-  const parts = cleaned.split("/").filter(Boolean);
-  if (parts.length <= 2) return cleaned;
-  return `…/${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
+  return shortenPathTail(fullPath);
 }
 
 export function slugifyCoworkerId(input: string): string {

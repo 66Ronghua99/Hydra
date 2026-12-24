@@ -232,15 +232,23 @@ jobs:
       - name: Rust clippy (-D warnings)
         env:
           HYDRA_NO_SERVICE_CTL: "1"
+          HYDRA_COMPANION_COMMIT: ${{ github.sha }}
         run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
 
       - name: Rust unit tests
         env:
           HYDRA_NO_SERVICE_CTL: "1"
+          HYDRA_COMPANION_COMMIT: ${{ github.sha }}
         run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
 
       - name: Package desktop companion (${{ matrix.platform }})
-        run: ./scripts/package-desktop.sh --out dist/desktop
+        env:
+          HYDRA_COMPANION_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          export HYDRA_COMPANION_VERSION="dev-$(date -u +%Y%m%d)-${SHORT_SHA}"
+          ./scripts/package-desktop.sh --out dist/desktop
 
       - name: Upload desktop companion artifact
         uses: actions/upload-artifact@v4
@@ -317,6 +325,7 @@ jobs:
             ./internal/agent/runtime \
             ./internal/agent/adapters/... \
             ./internal/agent/accounts/... \
+            ./internal/agent/skillsmgr/... \
             ./internal/tailscale/... \
             ./internal/agent/hubdial/... \
             ./cmd/hub/...
@@ -353,15 +362,23 @@ jobs:
       - name: Rust clippy (-D warnings)
         env:
           HYDRA_NO_SERVICE_CTL: "1"
+          HYDRA_COMPANION_COMMIT: ${{ github.sha }}
         run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
 
       - name: Rust unit tests
         env:
           HYDRA_NO_SERVICE_CTL: "1"
+          HYDRA_COMPANION_COMMIT: ${{ github.sha }}
         run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
 
       - name: Package self-contained Windows NSIS installer
-        run: ./scripts/package-desktop.sh --out dist/desktop
+        env:
+          HYDRA_COMPANION_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          export HYDRA_COMPANION_VERSION="dev-$(date -u +%Y%m%d)-${SHORT_SHA}"
+          ./scripts/package-desktop.sh --out dist/desktop
 
       - name: Upload Windows desktop artifact
         uses: actions/upload-artifact@v4

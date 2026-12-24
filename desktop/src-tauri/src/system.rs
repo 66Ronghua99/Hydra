@@ -1014,7 +1014,7 @@ pub fn collect_environment_snapshot_with_manager(
         effective_mode,
         effective_hub_url,
         companion_prefs,
-        companion_version: env!("CARGO_PKG_VERSION").to_string(),
+        companion_version: crate::installer::embedded_companion_version().to_string(),
     })
 }
 
@@ -1132,8 +1132,14 @@ pub fn run_skills_subcommand(sub: &str) -> Result<CommandOutputSummary, String> 
     if !matches!(sub, "status" | "sync") {
         return Err(format!("Unsupported skills action '{sub}'"));
     }
-    let agent_bin = find_hydra_binary("agent-server")
-        .ok_or_else(|| "agent-server binary not found in PATH or ~/.local/bin".to_string())?;
+    let agent_bin = find_hydra_binary("agent-server").ok_or_else(|| {
+        if cfg!(windows) {
+            "Bundled hydra-agent-server.exe sidecar not found next to Hydra Companion executable"
+                .to_string()
+        } else {
+            "agent-server binary not found in PATH or ~/.local/bin".to_string()
+        }
+    })?;
     let hydra_dir = hydra_home_dir()?;
     let out = sanitized_command_with_augmented_path(&agent_bin)
         .args(["skills", sub, "--dir", &hydra_dir.to_string_lossy()])
@@ -1209,8 +1215,14 @@ pub fn enroll_worker(mut req: WorkerEnrollRequest) -> Result<CommandOutputSummar
     )?;
 
     let hydra_dir = hydra_home_dir()?;
-    let agent_bin = find_hydra_binary("agent-server")
-        .ok_or_else(|| "agent-server binary not found in PATH or ~/.local/bin".to_string())?;
+    let agent_bin = find_hydra_binary("agent-server").ok_or_else(|| {
+        if cfg!(windows) {
+            "Bundled hydra-agent-server.exe sidecar not found next to Hydra Companion executable"
+                .to_string()
+        } else {
+            "agent-server binary not found in PATH or ~/.local/bin".to_string()
+        }
+    })?;
 
     let mut args = vec![
         "enroll".to_string(),

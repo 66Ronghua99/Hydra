@@ -1546,4 +1546,39 @@ describe("SettingsModal — Appearance section", () => {
       });
     }
   });
+
+  it("renders neutral Desktop-managed CLI notice instead of missing-CLI warning on Windows machines", () => {
+    const winMachine: MachineInfo = {
+      ...mockMachine,
+      machine_id: "m-win",
+      name: "Win11-Box",
+      os: "windows",
+      arch: "amd64",
+    };
+    const html = renderToStaticMarkup(
+      <SettingsModal
+        client={makeClient()}
+        vault={makeVault()}
+        machines={[winMachine]}
+        activeMachine={winMachine}
+        sessions={[]}
+        initialSection="machine_skills"
+        initialSkillsStatus={{
+          managed_dir: "C:\\Users\\alice\\.hydra\\skills",
+          bundle_hash: "abcdef1234567890",
+          actrl_cli_available: false,
+          actrl_cli_path: "",
+          skills: [],
+          targets: [],
+          needs_update: false,
+        }}
+        onToggleMode={() => {}}
+        onRequestUnlock={() => {}}
+        onClose={() => {}}
+      />
+    );
+    expect(html).toContain('data-testid="windows-managed-cli-note"');
+    expect(html).toContain("Managed by Hydra Desktop");
+    expect(html).not.toContain("`hydra` binary not found in PATH");
+  });
 });

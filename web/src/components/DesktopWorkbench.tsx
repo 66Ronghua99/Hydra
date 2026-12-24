@@ -14,6 +14,7 @@ import { WorkbenchPaneTabBar } from "./WorkbenchPaneTabBar.js";
 import { WorkbenchTabContent, renderWorkbenchTabIcon } from "./WorkbenchTabContent.js";
 import type { SettingsSection } from "./SettingsModal.js";
 import { useTranslation } from "../i18n/index.js";
+import { pathBaseName } from "../utils/pathUtils.js";
 import type { ExternalFileAttachmentRequest } from "../views/SessionChatView.js";
 import {
   countUnreadByMachine,
@@ -522,9 +523,7 @@ export function DesktopWorkbench({
           machineId,
           projectPath: effectivePath,
           projectName:
-            mount.label ||
-            effectivePath.split("/").filter(Boolean).pop() ||
-            "Workspace",
+            mount.label || pathBaseName(effectivePath, "Workspace") || "Workspace",
         });
       }
       setWb((prev) => ({
