@@ -5,6 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 DESKTOP_DIR="${ROOT_DIR}/desktop"
 BUNDLE_DIR="${DESKTOP_DIR}/src-tauri/target/release/bundle"
+BINARIES_DIR="${DESKTOP_DIR}/src-tauri/binaries"
 
 OUT_DIR="${ROOT_DIR}/dist/desktop"
 SKIP_BUILD=0
@@ -14,11 +15,13 @@ usage() {
 Usage: $(basename "$0") [--out <dir>] [--skip-build]
 
 Build and package Hydra Companion desktop installers with normalized release names:
-  - macOS (arm64/amd64): hydra-companion-darwin-<arch>.dmg
-                         hydra-companion-darwin-<arch>.app.tar.gz
-                         checksums-darwin-<arch>.sha256
-  - Linux (amd64/arm64): hydra-companion-linux-<arch>.deb
-                         checksums-linux-<arch>.sha256
+  - macOS (arm64/amd64):   hydra-companion-darwin-<arch>.dmg
+                           hydra-companion-darwin-<arch>.app.tar.gz
+                           checksums-darwin-<arch>.sha256
+  - Linux (amd64/arm64):   hydra-companion-linux-<arch>.deb
+                           checksums-linux-<arch>.sha256
+  - Windows (amd64):       hydra-windows-amd64-setup.exe
+                           checksums-windows-amd64.sha256
 
 Options:
   --out <dir>    Output directory for normalized packages (default: ${OUT_DIR})
@@ -59,10 +62,11 @@ OS_RAW="$(uname -s)"
 ARCH_RAW="$(uname -m)"
 
 case "${OS_RAW}" in
-  Darwin) OS_ID="darwin" ;;
-  Linux)  OS_ID="linux" ;;
+  Darwin)                 OS_ID="darwin" ;;
+  Linux)                  OS_ID="linux" ;;
+  MINGW*|MSYS*|CYGWIN*)   OS_ID="windows" ;;
   *)
-    echo "Error: unsupported OS '${OS_RAW}' (supported: Darwin, Linux)" >&2
+    echo "Error: unsupported OS '${OS_RAW}' (supported: Darwin, Linux, MINGW/MSYS Windows)" >&2
     exit 1
     ;;
 esac
@@ -76,6 +80,11 @@ case "${ARCH_RAW}" in
     ;;
 esac
 
+if [[ "${OS_ID}" == "windows" && "${ARCH_ID}" != "amd64" ]]; then
+  echo "Error: unsupported Windows architecture '${ARCH_ID}' (supported: amd64)" >&2
+  exit 1
+fi
+
 PLATFORM="${OS_ID}-${ARCH_ID}"
 
 mkdir -p "${OUT_DIR}"
@@ -87,8 +96,10 @@ sha256_file() {
     sha256sum "${file}" | awk '{print $1}'
   elif command -v shasum >/dev/null 2>&1; then
     shasum -a 256 "${file}" | awk '{print $1}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; h=hashlib.sha256(); f=open(sys.argv[1],"rb"); [h.update(c) for c in iter(lambda: f.read(1<<20), b"")]; print(h.hexdigest())' "${file}"
   else
-    echo "Error: neither sha256sum nor shasum found" >&2
+    echo "Error: neither sha256sum, shasum, nor python3 found" >&2
     exit 1
   fi
 }
@@ -163,6 +174,46 @@ case "${OS_ID}" in
 
     cp -f "${DEB_SRC}" "${DEB_OUT}"
     record_artifact "${DEB_OUT}"
+    ;;
+
+  windows)
+    # Enforce v1 2-binary bundled sidecar invariant: strictly hydra-hub + hydra-agent-server (NO hydra.exe).
+    HUB_SIDECAR="${BINARIES_DIR}/hydra-hub-x86_64-pc-windows-msvc.exe"
+    AGENT_SIDECAR="${BINARIES_DIR}/hydra-agent-server-x86_64-pc-windows-msvc.exe"
+    if [[ ! -s "${HUB_SIDECAR}" || ! -s "${AGENT_SIDECAR}" ]]; then
+      echo "Error: missing required Windows sidecar binaries under ${BINARIES_DIR}" >&2
+      echo "Expected: ${HUB_SIDECAR} and ${AGENT_SIDECAR}" >&2
+      exit 1
+    fi
+    if [[ -e "${BINARIES_DIR}/hydra-x86_64-pc-windows-msvc.exe" || -e "${BINARIES_DIR}/hydra.exe" ]]; then
+      echo "Error: unexpected hydra.exe sidecar found in ${BINARIES_DIR} (v1 bundles only hub + agent-server)" >&2
+      exit 1
+    fi
+
+    if [[ "${SKIP_BUILD}" == "0" ]]; then
+      echo "Building Hydra self-contained Windows installer (${PLATFORM}, bundles: nsis)..."
+      CI="${CI:-true}" pnpm --dir "${DESKTOP_DIR}" tauri build \
+        --config src-tauri/tauri.windows.conf.json \
+        --bundles nsis
+    fi
+
+    shopt -s nullglob
+    NSIS_MATCHES=("${BUNDLE_DIR}"/nsis/*-setup.exe)
+    if [[ "${#NSIS_MATCHES[@]}" -eq 0 ]]; then
+      NSIS_MATCHES=("${BUNDLE_DIR}"/nsis/*.exe)
+    fi
+    shopt -u nullglob
+
+    if [[ "${#NSIS_MATCHES[@]}" -ne 1 || ! -s "${NSIS_MATCHES[0]}" ]]; then
+      echo "Error: expected exactly 1 non-empty NSIS .exe installer under ${BUNDLE_DIR}/nsis (found ${#NSIS_MATCHES[@]})" >&2
+      exit 1
+    fi
+
+    NSIS_SRC="${NSIS_MATCHES[0]}"
+    NSIS_OUT="${OUT_DIR}/hydra-windows-${ARCH_ID}-setup.exe"
+
+    cp -f "${NSIS_SRC}" "${NSIS_OUT}"
+    record_artifact "${NSIS_OUT}"
     ;;
 esac
 
