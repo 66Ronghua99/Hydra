@@ -39,6 +39,7 @@ export interface OneClickEnrollParams {
   hubTransport?: string;
   hubProxy?: string;
   tailscaleSocket?: string;
+  pasteErrors?: string[];
   autoStartService: boolean;
   platform: string;
   t: DesktopMessages;
@@ -65,6 +66,15 @@ export async function runOneClickWorkerEnroll(
   params: OneClickEnrollParams
 ): Promise<OneClickEnrollOutcome> {
   const { t } = params;
+  if (params.pasteErrors && params.pasteErrors.length > 0) {
+    return {
+      ok: false,
+      enrolled: false,
+      serviceStarted: false,
+      message: params.pasteErrors[0],
+      bannerKind: "error",
+    };
+  }
   const hubUrl = params.hubUrl.trim();
   const ownerPubkey = params.ownerPubkey.trim();
   const pairingToken = params.pairingToken.trim();
@@ -115,12 +125,45 @@ export async function runOneClickWorkerEnroll(
       bannerKind: "error",
     };
   }
-  if (params.allowedRoots.some((r) => isForbiddenWorkspaceRoot(r))) {
+  if (params.allowedRoots.some((r) => isForbiddenWorkspaceRoot(r, params.platform))) {
     return {
       ok: false,
       enrolled: false,
       serviceStarted: false,
       message: t.config.rootSlashWarning,
+      bannerKind: "error",
+    };
+  }
+
+  const transport = params.hubTransport?.trim().toLowerCase() || "";
+  const proxy = params.hubProxy?.trim() || "";
+  const sock = params.tailscaleSocket?.trim() || "";
+
+  if (transport === "tailscale_uds" && params.platform !== "linux") {
+    return {
+      ok: false,
+      enrolled: false,
+      serviceStarted: false,
+      message: "tailscale_uds transport is only supported on rootless Linux.",
+      bannerKind: "error",
+    };
+  }
+  if (proxy && transport !== "proxy") {
+    return {
+      ok: false,
+      enrolled: false,
+      serviceStarted: false,
+      message: "hub_proxy is only permitted when hub_transport is set to 'proxy'.",
+      bannerKind: "error",
+    };
+  }
+  if (sock && (params.platform !== "linux" || transport !== "tailscale_uds")) {
+    return {
+      ok: false,
+      enrolled: false,
+      serviceStarted: false,
+      message:
+        "tailscale_socket is only permitted on Linux when hub_transport is set to 'tailscale_uds'.",
       bannerKind: "error",
     };
   }
@@ -138,9 +181,11 @@ export async function runOneClickWorkerEnroll(
     pairing_token: pairingToken,
     machine_name: machineName,
     allowed_roots: params.allowedRoots,
-    ...(params.hubTransport?.trim() ? { hub_transport: params.hubTransport.trim() } : {}),
-    ...(params.hubProxy?.trim() ? { hub_proxy: params.hubProxy.trim() } : {}),
-    ...(params.tailscaleSocket?.trim() ? { tailscale_socket: params.tailscaleSocket.trim() } : {}),
+    ...(transport ? { hub_transport: transport } : {}),
+    ...(transport === "proxy" && proxy ? { hub_proxy: proxy } : {}),
+    ...(params.platform === "linux" && transport === "tailscale_uds" && sock
+      ? { tailscale_socket: sock }
+      : {}),
   });
 
   if (params.autoStartService && (params.platform === "macos" || params.platform === "linux")) {
@@ -212,32 +257,35 @@ export function WelcomeWizard({
   const [installingBins, setInstallingBins] = useState(false);
 
   // Worker setup state (initialized from optional initialWorkerPaste for deterministic preview/tests)
-  const initialParsed = initialWorkerPaste ? parseEnrollCommand(initialWorkerPaste) : null;
+  const initialParsed = initialWorkerPaste
+    ? parseEnrollCommand(initialWorkerPaste, snapshot.platform)
+    : null;
+  const initialOk = initialParsed && initialParsed.errors.length === 0 ? initialParsed : null;
   const [pasteInput, setPasteInput] = useState(
     initialParsed ? initialParsed.sanitizedText : initialWorkerPaste
   );
   const [pasteErrors, setPasteErrors] = useState<string[]>(initialParsed?.errors ?? []);
   const [pasteWarnings, setPasteWarnings] = useState<string[]>(initialParsed?.warnings ?? []);
   const [workerHubUrl, setWorkerHubUrl] = useState(
-    initialParsed?.hubUrl || snapshot.config.hub_url || ""
+    initialOk?.hubUrl || snapshot.config.hub_url || ""
   );
   const [ownerFp, setOwnerFp] = useState(
-    initialParsed?.ownerPubkey || snapshot.config.owner_pubkey || ""
+    initialOk?.ownerPubkey || snapshot.config.owner_pubkey || ""
   );
   const [fingerprintConfirmed, setFingerprintConfirmed] = useState(false);
-  const [pairingToken, setPairingToken] = useState(initialParsed?.pairingToken || "");
+  const [pairingToken, setPairingToken] = useState(initialOk?.pairingToken || "");
   const [manualTokenInput, setManualTokenInput] = useState("");
   const [machineName, setMachineName] = useState(
-    initialParsed?.machineName || snapshot.config.machine_name || snapshot.hostname || ""
+    initialOk?.machineName || snapshot.config.machine_name || snapshot.hostname || ""
   );
   const [allowedRoots, setAllowedRoots] = useState<string[]>(
-    initialParsed && initialParsed.allowedRoots.length > 0
-      ? initialParsed.allowedRoots
+    initialOk && initialOk.allowedRoots.length > 0
+      ? initialOk.allowedRoots
       : snapshot.config.allowed_roots || []
   );
-  const [hubTransport, setHubTransport] = useState(initialParsed?.hubTransport || "");
-  const [hubProxy, setHubProxy] = useState(initialParsed?.hubProxy || "");
-  const [tailscaleSocket, setTailscaleSocket] = useState(initialParsed?.tailscaleSocket || "");
+  const [hubTransport, setHubTransport] = useState(initialOk?.hubTransport || "");
+  const [hubProxy, setHubProxy] = useState(initialOk?.hubProxy || "");
+  const [tailscaleSocket, setTailscaleSocket] = useState(initialOk?.tailscaleSocket || "");
   const [autoStartService, setAutoStartService] = useState(
     snapshot.platform === "macos" || snapshot.platform === "linux"
   );
@@ -320,11 +368,19 @@ export function WelcomeWizard({
       setPasteWarnings([]);
       return;
     }
-    const parsed = parseEnrollCommand(raw);
-    // Immediately mask raw pairing token in the textarea to prevent shoulder-surfing.
-    setPasteInput(parsed.pairingToken ? parsed.sanitizedText : raw);
+    const parsed = parseEnrollCommand(raw, snapshot.platform);
+    // Always display sanitizedText (redacted on EVERY path, including errors & duplicate tokens).
+    setPasteInput(parsed.sanitizedText);
     setPasteErrors(parsed.errors);
     setPasteWarnings(parsed.warnings);
+
+    // Atomic reject on errors: clear token & confirmation without partially mutating form state ([MF-2]).
+    if (parsed.errors.length > 0) {
+      setPairingToken("");
+      setManualTokenInput("");
+      setFingerprintConfirmed(false);
+      return;
+    }
 
     if (parsed.hubUrl && parsed.hubUrl !== workerHubUrl) {
       setWorkerHubUrl(parsed.hubUrl);
@@ -346,21 +402,19 @@ export function WelcomeWizard({
     if (parsed.allowedRoots.length > 0) {
       const merged = [...allowedRoots];
       for (const r of parsed.allowedRoots) {
-        if (!isForbiddenWorkspaceRoot(r) && !merged.includes(r)) {
+        if (!isForbiddenWorkspaceRoot(r, snapshot.platform) && !merged.includes(r)) {
           merged.push(r);
         }
       }
       setAllowedRoots(merged);
     }
-    if (parsed.hubTransport) {
-      setHubTransport(parsed.hubTransport);
-    }
-    if (parsed.hubProxy) {
-      setHubProxy(parsed.hubProxy);
-    }
-    if (parsed.tailscaleSocket) {
-      setTailscaleSocket(parsed.tailscaleSocket);
-    }
+    setHubTransport(parsed.hubTransport);
+    setHubProxy(parsed.hubTransport === "proxy" ? parsed.hubProxy : "");
+    setTailscaleSocket(
+      snapshot.platform === "linux" && parsed.hubTransport === "tailscale_uds"
+        ? parsed.tailscaleSocket
+        : ""
+    );
   };
 
   const handlePasteFromClipboard = async () => {
@@ -387,7 +441,7 @@ export function WelcomeWizard({
     try {
       const picked = await pickWorkspaceDirectory();
       if (!picked) return;
-      if (isForbiddenWorkspaceRoot(picked)) {
+      if (isForbiddenWorkspaceRoot(picked, snapshot.platform)) {
         onBanner("error", t.config.rootSlashWarning);
         return;
       }
@@ -413,6 +467,7 @@ export function WelcomeWizard({
         hubTransport,
         hubProxy,
         tailscaleSocket,
+        pasteErrors,
         autoStartService,
         platform: snapshot.platform,
         t,
@@ -962,7 +1017,7 @@ export function WelcomeWizard({
               <button
                 type="submit"
                 className="btn btn-primary btn-hero"
-                disabled={enrolling}
+                disabled={enrolling || pasteErrors.length > 0}
                 data-testid="worker-one-click-enroll-btn"
               >
                 {enrolling ? t.setup.enrollingBtn : t.setup.oneClickEnrollBtn}
@@ -1058,7 +1113,12 @@ export function WelcomeWizard({
                   {t.setup.hubTransportLabel}
                   <select
                     value={hubTransport}
-                    onChange={(e) => setHubTransport(e.target.value)}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setHubTransport(next);
+                      if (next !== "proxy") setHubProxy("");
+                      if (next !== "tailscale_uds") setTailscaleSocket("");
+                    }}
                     data-testid="worker-manual-transport-select"
                   >
                     <option value="">direct (default)</option>

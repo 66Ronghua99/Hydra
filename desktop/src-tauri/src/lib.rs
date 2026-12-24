@@ -26,6 +26,7 @@ use crate::installer::{
 };
 use crate::security::{
     hydra_home_dir, open_hydra_logs_dir, open_validated_url_in_browser, validate_workbench_url,
+    ZeroizeSecretGuard,
 };
 use crate::service_install::{
     install_agent_service as run_install_agent_service,
@@ -238,7 +239,8 @@ fn sync_skills() -> Result<CommandOutputSummary, String> {
 
 #[tauri::command]
 fn parse_enroll_command(raw: String) -> Result<ParsedEnrollCommand, String> {
-    parse_enroll_command_preview(&raw)
+    let raw_guard = ZeroizeSecretGuard(raw);
+    parse_enroll_command_preview(raw_guard.as_str())
 }
 
 #[tauri::command]

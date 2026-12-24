@@ -69,6 +69,22 @@ pub fn zeroize_string(secret: &mut String) {
     secret.clear();
 }
 
+/// RAII guard that automatically zeroizes a sensitive string on Drop (including all early Err returns).
+#[derive(Debug, Default)]
+pub struct ZeroizeSecretGuard(pub String);
+
+impl ZeroizeSecretGuard {
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl Drop for ZeroizeSecretGuard {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.0);
+    }
+}
+
 /// Creates a Command with sanitized environment variables (no Hydra secrets inherited).
 pub fn sanitized_command(program: &Path) -> Command {
     let mut cmd = Command::new(program);
@@ -586,7 +602,14 @@ fn is_windows_reserved_device_segment(seg: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    let stem = trimmed.split('.').next().unwrap_or(trimmed);
+    let stem = trimmed
+        .split('.')
+        .next()
+        .unwrap_or(trimmed)
+        .trim_end_matches(['.', ' ']);
+    if stem.is_empty() {
+        return false;
+    }
     WINDOWS_RESERVED_DEVICE_NAMES
         .iter()
         .any(|reserved| reserved.eq_ignore_ascii_case(stem))
@@ -594,8 +617,16 @@ fn is_windows_reserved_device_segment(seg: &str) -> bool {
 
 /// Pure pre-syscall syntax validator for `allowed_roots` across Unix and Windows (`[W-FS-1]`, `[W-ENROLL-1]`).
 /// Rejects UNC/device/extended paths, drive roots (`C:\`, `C:`), drive-relative paths (`C:foo`),
-/// NTFS ADS (`:`), reserved Windows device names, trailing dots/spaces, and Unix root `/`.
+/// Windows driveless `/foo`, `.` / `..` segments (`/./`, `C:\.\`), NTFS ADS (`:`),
+/// reserved Windows device names (including `CON .txt`), trailing dots/spaces, and Unix root `/`.
 pub fn validate_allowed_root_syntax(raw: &str) -> Result<String, String> {
+    validate_allowed_root_syntax_for_platform(raw, cfg!(windows))
+}
+
+pub fn validate_allowed_root_syntax_for_platform(
+    raw: &str,
+    is_windows_host: bool,
+) -> Result<String, String> {
     if raw.ends_with(' ') || raw.ends_with('.') {
         return Err(format!(
             "Refusing path ending with dot or space in allowed_root '{raw}'"
@@ -607,6 +638,7 @@ pub fn validate_allowed_root_syntax(raw: &str) -> Result<String, String> {
     if trimmed.starts_with("\\\\")
         || trimmed.starts_with("//")
         || trimmed.starts_with("\\??\\")
+        || trimmed.starts_with("/??/")
     {
         return Err(format!(
             "Refusing UNC or device namespace path '{trimmed}' in allowed_roots"
@@ -640,10 +672,21 @@ pub fn validate_allowed_root_syntax(raw: &str) -> Result<String, String> {
             ));
         }
     } else {
-        // Non-drive path: reject root-relative Windows `\foo`, bare `/`, and any `:` ADS on Windows.
+        // Non-drive path: reject root-relative Windows `\foo`, bare `/`, any `:` ADS,
+        // and driveless `/foo` on Windows hosts.
+        if trimmed.contains(':') {
+            return Err(format!(
+                "Refusing path containing ':' (ADS/colon) '{trimmed}' in allowed_roots"
+            ));
+        }
         if trimmed.starts_with('\\') {
             return Err(format!(
                 "Refusing root-relative path '{trimmed}' in allowed_roots"
+            ));
+        }
+        if is_windows_host {
+            return Err(format!(
+                "Refusing driveless path '{trimmed}' on Windows; specify a drive-qualified directory (e.g. C:\\Users\\...)"
             ));
         }
         if !trimmed.starts_with('/') {
@@ -656,15 +699,17 @@ pub fn validate_allowed_root_syntax(raw: &str) -> Result<String, String> {
         }
     }
 
-    // 3. Per-segment checks: reject `..`, Windows reserved device names, and trailing dot/space.
+    // 3. Per-segment checks: reject `.`, `..`, Windows reserved device names, and trailing dot/space.
+    // Count effective segments so `/./` and `C:\.\` can never bypass root checks.
     let seg_slice = if is_win_drive { &trimmed[2..] } else { &trimmed[..] };
+    let mut effective_segments = 0usize;
     for seg in seg_slice.split(['/', '\\']) {
-        if seg.is_empty() || seg == "." {
+        if seg.is_empty() {
             continue;
         }
-        if seg == ".." {
+        if seg == "." || seg == ".." {
             return Err(format!(
-                "Refusing parent traversal segment '..' in allowed_root '{trimmed}'"
+                "Refusing relative traversal segment '{seg}' in allowed_root '{trimmed}'"
             ));
         }
         if seg.ends_with('.') || seg.ends_with(' ') {
@@ -677,9 +722,85 @@ pub fn validate_allowed_root_syntax(raw: &str) -> Result<String, String> {
                 "Refusing reserved Windows device name '{seg}' in allowed_root '{trimmed}'"
             ));
         }
+        effective_segments += 1;
+    }
+
+    if effective_segments == 0 {
+        return Err(format!(
+            "Refusing unrestricted filesystem root '{trimmed}' in allowed_roots; select a specific workspace directory"
+        ));
     }
 
     Ok(trimmed)
+}
+
+/// Normalizes a Windows `fs::canonicalize` output, failing closed on `\\?\UNC\...` targets
+/// (e.g. symlink/junction redirecting to a network share) and re-validating syntax.
+pub fn normalize_canonical_windows_root(canonical_str: &str) -> Result<String, String> {
+    let normalized = if let Some(stripped) = canonical_str.strip_prefix("\\\\?\\") {
+        if stripped.len() >= 4 && stripped[..4].eq_ignore_ascii_case("UNC\\") {
+            return Err(format!(
+                "Refusing canonicalized UNC path '{canonical_str}' in allowed_roots"
+            ));
+        }
+        stripped.to_string()
+    } else {
+        canonical_str.to_string()
+    };
+    validate_allowed_root_syntax_for_platform(&normalized, true)
+}
+
+/// Validates a Linux rootless `tailscale_socket` path: must be a clean Unix absolute path
+/// without `..`, `.`, control characters, backslashes, UNC prefixes, or colons, and must not
+/// be a symlink if it already exists on disk (`[MF-3]`).
+pub fn validate_tailscale_socket_path(raw: &str, check_existing_symlink: bool) -> Result<String, String> {
+    let trimmed = validate_cli_arg("tailscale_socket", raw)?;
+    if trimmed.starts_with("\\\\")
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("/??/")
+        || trimmed.contains('\\')
+        || trimmed.contains(':')
+    {
+        return Err(format!(
+            "Invalid tailscale_socket path '{trimmed}': must be a clean Unix absolute path"
+        ));
+    }
+    if !trimmed.starts_with('/') || trimmed.trim_matches('/').is_empty() {
+        return Err(format!(
+            "Invalid tailscale_socket path '{trimmed}': must be an absolute Unix socket path"
+        ));
+    }
+    for seg in trimmed.split('/') {
+        if seg == "." || seg == ".." {
+            return Err(format!(
+                "Refusing traversal segment '{seg}' in tailscale_socket '{trimmed}'"
+            ));
+        }
+    }
+    if check_existing_symlink {
+        let p = Path::new(&trimmed);
+        if let Ok(meta) = fs::symlink_metadata(p) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Refusing symlink tailscale_socket path '{trimmed}'"
+                ));
+            }
+        }
+    }
+    Ok(trimmed)
+}
+
+/// Validates an enrollment proxy URL: must be valid `http`/`https`/`socks5`/`socks5h` proxy
+/// WITHOUT embedded `user:pass@` credentials (never expose proxy credentials in enroll argv/logs).
+pub fn validate_enroll_proxy_url(raw: &str) -> Result<String, String> {
+    let valid = validate_proxy_url(raw)?;
+    let parsed = Url::parse(&valid).map_err(|_| "Invalid hub_proxy URL syntax".to_string())?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(
+            "hub_proxy must not contain embedded credentials in enrollment commands".to_string(),
+        );
+    }
+    Ok(valid)
 }
 
 /// Validates an `allowed_roots` directory entry, always rejecting `/` (and drive/UNC roots)
@@ -703,12 +824,13 @@ pub fn validate_allowed_root(raw: &str) -> Result<String, String> {
     }
     let out = canonical.to_string_lossy().into_owned();
     #[cfg(windows)]
-    if let Some(stripped) = out.strip_prefix("\\\\?\\") {
-        if !stripped.to_ascii_uppercase().starts_with("UNC\\") {
-            return Ok(stripped.to_string());
-        }
+    {
+        return normalize_canonical_windows_root(&out);
     }
-    Ok(out)
+    #[cfg(not(windows))]
+    {
+        validate_allowed_root_syntax(&out)
+    }
 }
 
 pub fn is_unrestricted_root(path: &Path) -> bool {
@@ -863,8 +985,11 @@ mod tests {
         for bad in [
             "/",
             "///",
+            "/./",
+            "/./.",
             "C:\\",
             "C:/",
+            "C:\\.\\",
             "C:",
             "C:foo",
             "\\\\server\\share",
@@ -872,8 +997,11 @@ mod tests {
             "\\\\?\\C:\\Users\\alice",
             "\\\\.\\pipe\\hydra",
             "\\??\\C:\\Users\\alice",
+            "/??/C:/Windows",
             "C:\\Users\\alice\\file:stream",
+            "/foo:stream",
             "C:\\Users\\CON\\proj",
+            "C:\\Users\\alice\\CON .txt",
             "C:\\Users\\alice\\nul.txt",
             "/tmp/trailing-dot.",
             "/tmp/trailing-space ",
@@ -884,6 +1012,32 @@ mod tests {
                 "expected dangerous allowed_root rejected: {bad}"
             );
         }
+        // Windows host must reject driveless `/foo` and canonicalized `\\?\UNC\...` targets.
+        assert!(validate_allowed_root_syntax_for_platform("/Windows", true).is_err());
+        assert!(validate_allowed_root_syntax_for_platform("/foo", true).is_err());
+        assert!(normalize_canonical_windows_root("\\\\?\\UNC\\attacker\\share\\dir").is_err());
+        assert_eq!(
+            normalize_canonical_windows_root("\\\\?\\C:\\Users\\alice\\projects").unwrap(),
+            "C:\\Users\\alice\\projects"
+        );
+        // tailscale_socket validation rejects relative, traversal, UNC, and Windows paths.
+        assert!(validate_tailscale_socket_path("/home/alice/.hydra/ts/tailscaled.sock", false).is_ok());
+        for bad_sock in [
+            "relative.sock",
+            "/tmp/../evil.sock",
+            "\\\\host\\pipe",
+            "C:\\ts.sock",
+            "/foo:bar",
+        ] {
+            assert!(
+                validate_tailscale_socket_path(bad_sock, false).is_err(),
+                "expected bad tailscale_socket rejected: {bad_sock}"
+            );
+        }
+        // Enroll proxy URL must reject embedded userinfo credentials.
+        assert!(validate_enroll_proxy_url("http://127.0.0.1:7890").is_ok());
+        assert!(validate_enroll_proxy_url("http://user:pass@127.0.0.1:7890").is_err());
+
         assert!(validate_allowed_root_syntax("C:\\Users\\alice\\projects").is_ok());
         let tmp = env::temp_dir();
         let res = validate_allowed_root(&tmp.to_string_lossy());

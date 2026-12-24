@@ -196,6 +196,23 @@ describe("Hydra Desktop Companion v2 — State-Aware UI & Security Invariants", 
     expect(htmlPasted).toContain("actrl_pair_••••••••");
     // Raw secret token must NEVER appear in rendered paste textarea or preview HTML!
     expect(htmlPasted).not.toContain(secretToken);
+
+    // Invalid paste (non-loopback HTTP + secret token) must redact token in textarea, show error,
+    // NOT pollute preview card, and disable the submit button ([MF-2]).
+    const badPasteToken = "actrl_pair_must_never_leak_555";
+    const htmlBadPaste = renderToStaticMarkup(
+      <App
+        initialSnapshot={snap}
+        initialLocale="en"
+        initialWizardOpen
+        initialWizardBranch="worker"
+        initialWorkerPaste={`agent-server enroll --hub http://100.64.0.1:8080 --token ${badPasteToken} --owner-pubkey ed25519:bad`}
+      />
+    );
+    expect(htmlBadPaste).toContain('data-testid="worker-paste-errors"');
+    expect(htmlBadPaste).not.toContain(badPasteToken);
+    expect(htmlBadPaste).not.toContain('data-testid="worker-enroll-preview-card"');
+    expect(htmlBadPaste).toMatch(/disabled=""[^>]*data-testid="worker-one-click-enroll-btn"/);
   });
 
   it("enforces one-click worker enrollment security gates, wipes secret before IPC, and auto-starts service", async () => {
@@ -221,8 +238,8 @@ describe("Hydra Desktop Companion v2 — State-Aware UI & Security Invariants", 
     expect(unconfirmed.ok).toBe(false);
     expect(unconfirmed.message).toContain("Confirm that the Target Hub URL");
 
-    // 2. Must block forbidden Windows drive root (`C:\`) and UNC root (`\\host\share`).
-    for (const badRoot of ["/", "C:\\", "\\\\server\\share"]) {
+    // 2. Must block forbidden roots (`/`, `/./`, `C:\`, `C:\.\`, UNC, Windows driveless `/foo`) & pasteErrors ([MF-1]/[MF-2]).
+    for (const badRoot of ["/", "/./", "C:\\", "C:\\.\\", "\\\\server\\share", "/Windows"]) {
       const blocked = await runOneClickWorkerEnroll({
         hubUrl: parsed.hubUrl,
         ownerPubkey: parsed.ownerPubkey,
@@ -238,6 +255,55 @@ describe("Hydra Desktop Companion v2 — State-Aware UI & Security Invariants", 
       expect(blocked.ok).toBe(false);
       expect(blocked.enrolled).toBe(false);
     }
+
+    const blockedOnPasteErr = await runOneClickWorkerEnroll({
+      hubUrl: parsed.hubUrl,
+      ownerPubkey: parsed.ownerPubkey,
+      fingerprintConfirmed: true,
+      pairingToken: parsed.pairingToken,
+      machineName: "Cory-MacBook",
+      allowedRoots: ["/Users/alice/projects"],
+      pasteErrors: ["Unsupported flag '--evil'"],
+      autoStartService: true,
+      platform: "macos",
+      t: en,
+      clearSecretState: () => {},
+    });
+    expect(blockedOnPasteErr.ok).toBe(false);
+    expect(blockedOnPasteErr.message).toContain("--evil");
+
+    // Mode-unbound hub_proxy or non-Linux tailscale_socket must be rejected fail-closed ([MF-3]).
+    const blockedUnboundProxy = await runOneClickWorkerEnroll({
+      hubUrl: parsed.hubUrl,
+      ownerPubkey: parsed.ownerPubkey,
+      fingerprintConfirmed: true,
+      pairingToken: parsed.pairingToken,
+      machineName: "Cory-MacBook",
+      allowedRoots: ["/Users/alice/projects"],
+      hubTransport: "direct",
+      hubProxy: "http://127.0.0.1:7890",
+      autoStartService: true,
+      platform: "macos",
+      t: en,
+      clearSecretState: () => {},
+    });
+    expect(blockedUnboundProxy.ok).toBe(false);
+
+    const blockedMacUds = await runOneClickWorkerEnroll({
+      hubUrl: parsed.hubUrl,
+      ownerPubkey: parsed.ownerPubkey,
+      fingerprintConfirmed: true,
+      pairingToken: parsed.pairingToken,
+      machineName: "Cory-MacBook",
+      allowedRoots: ["/Users/alice/projects"],
+      hubTransport: "tailscale_uds",
+      tailscaleSocket: "/tmp/ts.sock",
+      autoStartService: true,
+      platform: "macos",
+      t: en,
+      clearSecretState: () => {},
+    });
+    expect(blockedMacUds.ok).toBe(false);
 
     // 3. Happy path: clears secret state BEFORE awaiting enrollFn, passes matched fingerprint, and starts service.
     const events: string[] = [];

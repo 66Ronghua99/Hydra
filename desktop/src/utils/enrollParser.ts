@@ -65,7 +65,11 @@ const WINDOWS_RESERVED_DEVICE_NAMES = new Set([
 function hasForbiddenControlChars(s: string): boolean {
   for (let i = 0; i < s.length; i += 1) {
     const code = s.charCodeAt(i);
-    if (code === 0 || code === 0x7f || (code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d)) {
+    if (
+      code === 0 ||
+      code === 0x7f ||
+      (code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d)
+    ) {
       return true;
     }
   }
@@ -98,6 +102,43 @@ export function redactPairingToken(token: string): string {
 }
 
 /**
+ * Defense-in-depth redaction applied on EVERY path (including parse/tokenize errors and duplicate
+ * `--token` pastes) so plaintext pairing tokens and proxy credentials NEVER linger in `<textarea>` DOM.
+ */
+export function redactSecretsInText(raw: string, explicitTokens: string[] = []): string {
+  let out = raw;
+  for (const tok of explicitTokens) {
+    const clean = tok.trim();
+    if (clean) {
+      out = out.split(clean).join(redactPairingToken(clean));
+    }
+  }
+  // Mask any actrl_pair_* / hydra_pair_* literals even if tokenization aborted early.
+  out = out.replace(
+    /\b(actrl_pair_|hydra_pair_)([^\s'"`;&|<>]+)/g,
+    (_m, prefix: string, body: string) =>
+      body === "••••••••" ? `${prefix}${body}` : `${prefix}••••••••`
+  );
+  // Mask any `--token <val>` or `--token=<val>` occurrences (single, double, or unquoted).
+  out = out.replace(
+    /((?:^|\s)--token)(?:=|\s+)('([^']*)'|"([^"]*)"|([^\s'"`;&|<>]+))/g,
+    (match, prefix: string, fullVal: string, sq?: string, dq?: string, uq?: string) => {
+      if (uq && uq.startsWith("--")) return match;
+      const sep = match.slice(prefix.length).startsWith("=") ? "=" : " ";
+      if (sq !== undefined) return `${prefix}${sep}'${redactPairingToken(sq)}'`;
+      if (dq !== undefined) return `${prefix}${sep}"${redactPairingToken(dq)}"`;
+      return `${prefix}${sep}${redactPairingToken(uq ?? fullVal)}`;
+    }
+  );
+  // Mask any embedded userinfo credentials inside http(s)/socks5(h) URLs.
+  out = out.replace(
+    /\b((?:https?|socks5h?):\/\/)([^\s'"`;&|<>@]+)@/gi,
+    (_m, scheme: string) => `${scheme}***:***@`
+  );
+  return out;
+}
+
+/**
  * Formats an Owner Public Key Fingerprint into visually scannable monospace segments
  * (e.g. `ed25519:` + 4-char chunks) so human MITM verification is fast and accurate.
  */
@@ -116,12 +157,13 @@ export function formatFingerprintSegments(fp: string): string[] {
 }
 
 /**
- * Cross-platform workspace root guard mirroring Rust `validate_allowed_root_syntax` (`[W-FS-1]`).
- * Returns true if the path MUST be blocked (Unix `/`, Windows drive root `C:\` / `C:`,
- * drive-relative `C:foo`, UNC `\\host\share` / `//host/share`, extended/device namespaces,
- * NTFS ADS `:`, Windows reserved device names, `..`, trailing dot/space).
+ * Cross-platform workspace root guard mirroring Rust `validate_allowed_root_syntax_for_platform` (`[W-FS-1]`).
+ * Blocks Unix `/`, `/./`, Windows drive roots `C:\` / `C:` / `C:\.\`, drive-relative `C:foo`,
+ * driveless `/foo` on Windows, UNC `\\host\share` / `//host/share`, extended/device namespaces
+ * (`\\?\`, `\\.\`, `\??\`, `/??/`), NTFS ADS (`:`), Windows reserved device names (incl. `CON .txt`),
+ * `.` / `..`, and trailing dot/space.
  */
-export function isForbiddenWorkspaceRoot(raw: string): boolean {
+export function isForbiddenWorkspaceRoot(raw: string, platform?: string): boolean {
   if (hasAnyControlChar(raw)) return true;
   if (raw.endsWith(" ") || raw.endsWith(".")) return true;
   const trimmed = raw.trim();
@@ -131,7 +173,8 @@ export function isForbiddenWorkspaceRoot(raw: string): boolean {
   if (
     trimmed.startsWith("\\\\") ||
     trimmed.startsWith("//") ||
-    trimmed.startsWith("\\??\\")
+    trimmed.startsWith("\\??\\") ||
+    trimmed.startsWith("/??/")
   ) {
     return true;
   }
@@ -145,22 +188,50 @@ export function isForbiddenWorkspaceRoot(raw: string): boolean {
     const stripped = rest.replace(/[\\/]+/g, "");
     if (!stripped) return true; // drive root C:\ or C:/
   } else {
+    if (trimmed.includes(":")) return true; // non-drive ADS / colon
     if (trimmed.startsWith("\\")) return true; // root-relative \foo
+    if (platform === "windows") return true; // Windows requires explicit drive letter X:\...
     if (!trimmed.startsWith("/")) return true; // relative path
     if (trimmed.replace(/\/+/g, "") === "") return true; // Unix root /
   }
 
   const segSlice = isWinDrive ? trimmed.slice(2) : trimmed;
+  let effectiveSegments = 0;
   for (const seg of segSlice.split(/[\\/]/)) {
-    if (!seg || seg === ".") continue;
-    if (seg === "..") return true;
+    if (!seg) continue;
+    if (seg === "." || seg === "..") return true;
     if (seg.endsWith(".") || seg.endsWith(" ")) return true;
     const stripped = seg.replace(/[. ]+$/, "");
-    const stem = stripped.split(".")[0] ?? stripped;
-    if (WINDOWS_RESERVED_DEVICE_NAMES.has(stem.toUpperCase())) return true;
+    const stem = (stripped.split(".")[0] ?? stripped).replace(/[. ]+$/, "");
+    if (stem && WINDOWS_RESERVED_DEVICE_NAMES.has(stem.toUpperCase())) return true;
+    effectiveSegments += 1;
   }
 
-  return false;
+  return effectiveSegments === 0;
+}
+
+/**
+ * Validates a Linux rootless `tailscale_socket` path cleanly (`[MF-3]`).
+ */
+export function isValidTailscaleSocketPath(raw: string): boolean {
+  if (hasAnyControlChar(raw)) return false;
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    trimmed.startsWith("-") ||
+    !trimmed.startsWith("/") ||
+    trimmed.startsWith("//") ||
+    trimmed.startsWith("/??/") ||
+    trimmed.includes("\\") ||
+    trimmed.includes(":") ||
+    trimmed.replace(/\/+/g, "") === ""
+  ) {
+    return false;
+  }
+  for (const seg of trimmed.split("/")) {
+    if (seg === "." || seg === "..") return false;
+  }
+  return true;
 }
 
 /**
@@ -189,10 +260,15 @@ function unwrapLineContinuations(raw: string): string {
   return out;
 }
 
+function isKnownReadonlyHeaderLine(line: string): boolean {
+  const trimmed = line.trim();
+  const lower = trimmed.toLowerCase();
+  return lower.startsWith("owner key fingerprint:") || trimmed.startsWith("Owner 公钥指纹");
+}
+
 function stripShellPromptPrefix(line: string): string {
   const trimmed = line.trim();
   if (trimmed.startsWith("$ ")) return trimmed.slice(2).trim();
-  if (trimmed.startsWith("# ")) return trimmed.slice(2).trim();
   if (trimmed.startsWith("> ")) return trimmed.slice(2).trim();
   if (trimmed.startsWith("PS ")) {
     const idx = trimmed.indexOf("> ");
@@ -201,30 +277,38 @@ function stripShellPromptPrefix(line: string): string {
   return trimmed;
 }
 
-function selectCommandLine(unwrapped: string): string {
+/**
+ * Selects the enrollment command from unwrapped lines while NEVER silently discarding trailing
+ * non-flag lines (`[MF-4]`).
+ */
+function selectCommandLine(unwrapped: string): { line: string; error?: string } {
   const lines = unwrapped
     .split("\n")
     .map((l) => l.trim())
     .filter((l) => l.length > 0);
-  if (lines.length <= 1) {
-    return stripShellPromptPrefix(lines[0] ?? "");
+  if (lines.length === 0) return { line: "" };
+
+  let startIdx = 0;
+  while (startIdx < lines.length && isKnownReadonlyHeaderLine(lines[startIdx])) {
+    startIdx += 1;
   }
-  const startIdx = lines.findIndex(
-    (l) => l.includes("--hub") || l.includes("agent-server") || l.includes("hydra-agent")
-  );
-  if (startIdx !== -1) {
-    const collected = [stripShellPromptPrefix(lines[startIdx])];
-    for (let i = startIdx + 1; i < lines.length; i += 1) {
-      const next = stripShellPromptPrefix(lines[i]);
-      if (next.startsWith("--")) {
-        collected.push(next);
-      } else {
-        break;
-      }
+  if (startIdx >= lines.length) {
+    return { line: "", error: "No enrollment command found after header line." };
+  }
+
+  const collected = [stripShellPromptPrefix(lines[startIdx])];
+  for (let i = startIdx + 1; i < lines.length; i += 1) {
+    const next = stripShellPromptPrefix(lines[i]);
+    if (next.startsWith("--")) {
+      collected.push(next);
+    } else {
+      return {
+        line: "",
+        error: "Refusing pasted text with unexpected trailing line after enrollment command.",
+      };
     }
-    return collected.join(" ");
   }
-  return lines.map(stripShellPromptPrefix).join(" ");
+  return { line: collected.join(" ") };
 }
 
 interface ParsedToken {
@@ -235,7 +319,7 @@ interface ParsedToken {
 /**
  * Pure zero-shell state-machine tokenizer.
  * Preserves unquoted Windows paths (`C:\Users\alice\code`) while handling single/double quotes
- * and rejecting unquoted shell chaining operators (`;`, `|`, `&`, `$(`, `` ` ``).
+ * and rejecting unquoted shell operators (`;`, `|`, `&`, `<`, `>`, `` ` ``, `$(`).
  */
 function tokenizeCommand(input: string): { tokens: ParsedToken[]; error?: string } {
   const tokens: ParsedToken[] = [];
@@ -258,7 +342,11 @@ function tokenizeCommand(input: string): { tokens: ParsedToken[]; error?: string
       if (ch === '"') {
         quote = null;
         i += 1;
-      } else if (ch === "\\" && i + 1 < input.length && (input[i + 1] === '"' || input[i + 1] === "\\")) {
+      } else if (
+        ch === "\\" &&
+        i + 1 < input.length &&
+        (input[i + 1] === '"' || input[i + 1] === "\\")
+      ) {
         cur += input[i + 1];
         i += 2;
       } else {
@@ -291,6 +379,8 @@ function tokenizeCommand(input: string): { tokens: ParsedToken[]; error?: string
         ch === ";" ||
         ch === "|" ||
         ch === "&" ||
+        ch === "<" ||
+        ch === ">" ||
         ch === "`" ||
         (ch === "$" && i + 1 < input.length && input[i + 1] === "(")
       ) {
@@ -327,7 +417,11 @@ function normalizeAndValidateHubUrl(
   const trimmed = raw.trim();
   if (!trimmed) return { origin: "", isNonTailscaleWarning: false, error: "Hub URL is empty." };
   if (hasAnyControlChar(trimmed)) {
-    return { origin: "", isNonTailscaleWarning: false, error: "Hub URL contains control characters." };
+    return {
+      origin: "",
+      isNonTailscaleWarning: false,
+      error: "Hub URL contains control characters.",
+    };
   }
   let parsed: URL;
   try {
@@ -370,7 +464,7 @@ function normalizeAndValidateHubUrl(
   return { origin, isNonTailscaleWarning };
 }
 
-function validateProxyUrlSyntax(raw: string): string | null {
+function validateEnrollProxyUrlSyntax(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed || hasAnyControlChar(trimmed)) return "Invalid proxy URL.";
   try {
@@ -379,6 +473,9 @@ function validateProxyUrlSyntax(raw: string): string | null {
       return `Unsupported proxy scheme '${parsed.protocol}'.`;
     }
     if (!parsed.hostname) return "Proxy URL must include a host.";
+    if (parsed.username || parsed.password) {
+      return "hub_proxy must not contain embedded credentials in enrollment commands.";
+    }
     if (parsed.search || parsed.hash) return "Proxy URL must not contain query or fragment.";
     return null;
   } catch {
@@ -386,7 +483,7 @@ function validateProxyUrlSyntax(raw: string): string | null {
   }
 }
 
-function emptyResult(raw: string, errors: string[] = []): ParsedEnrollInput {
+function emptyResult(raw: string, errors: string[] = [], explicitTokens: string[] = []): ParsedEnrollInput {
   return {
     recognized: false,
     hubUrl: "",
@@ -394,7 +491,7 @@ function emptyResult(raw: string, errors: string[] = []): ParsedEnrollInput {
     ownerPubkey: "",
     pairingToken: "",
     tokenPreview: "",
-    sanitizedText: raw,
+    sanitizedText: redactSecretsInText(raw, explicitTokens),
     machineName: "",
     allowedRoots: [],
     hubTransport: "",
@@ -408,9 +505,9 @@ function emptyResult(raw: string, errors: string[] = []): ParsedEnrollInput {
 
 /**
  * Parses a pasted Hydra Hub enrollment command (pure data parser, zero shell execution).
- * Immediately computes `sanitizedText` with any raw `--token` redacted to prevent shoulder-surfing.
+ * Always redacts all pairing tokens and proxy credentials in `sanitizedText`, including on errors.
  */
-export function parseEnrollCommand(raw: string): ParsedEnrollInput {
+export function parseEnrollCommand(raw: string, platform?: string): ParsedEnrollInput {
   if (raw.length > MAX_ENROLL_PASTE_CHARS) {
     return emptyResult("", [
       `Pasted command exceeds ${MAX_ENROLL_PASTE_CHARS} character safety limit.`,
@@ -425,7 +522,10 @@ export function parseEnrollCommand(raw: string): ParsedEnrollInput {
   }
 
   const unwrapped = unwrapLineContinuations(trimmed);
-  const candidateLine = selectCommandLine(unwrapped);
+  const { line: candidateLine, error: lineErr } = selectCommandLine(unwrapped);
+  if (lineErr) {
+    return emptyResult(trimmed, [lineErr]);
+  }
   const { tokens, error: tokErr } = tokenizeCommand(candidateLine);
   if (tokErr) {
     return emptyResult(trimmed, [tokErr]);
@@ -453,12 +553,12 @@ export function parseEnrollCommand(raw: string): ParsedEnrollInput {
 
   let hubRaw = "";
   let ownerFpRaw = "";
-  let tokenRaw = "";
+  const seenTokens: string[] = [];
   let machineName = "";
   const allowedRoots: string[] = [];
-  let hubTransport = "";
-  let hubProxy = "";
-  let tailscaleSocket = "";
+  let hubTransportRaw = "";
+  let hubProxyRaw = "";
+  let tailscaleSocketRaw = "";
   const errors: string[] = [];
   const warnings: string[] = [];
   let flagCount = 0;
@@ -469,9 +569,14 @@ export function parseEnrollCommand(raw: string): ParsedEnrollInput {
       return inline;
     }
     if (idx + 1 < tokens.length) {
-      const val = tokens[idx + 1].value;
+      const next = tokens[idx + 1];
+      if (!next.wasQuoted && next.value.startsWith("--")) {
+        errors.push(`Flag ${flag} is missing its value.`);
+        idx += 1;
+        return null;
+      }
       idx += 2;
-      return val;
+      return next.value;
     }
     errors.push(`Flag ${flag} is missing its value.`);
     idx += 1;
@@ -518,7 +623,10 @@ export function parseEnrollCommand(raw: string): ParsedEnrollInput {
       case "--token": {
         const val = takeValue(inlineVal, "--token");
         if (val !== null) {
-          tokenRaw = val;
+          if (seenTokens.length > 0) {
+            errors.push("Duplicate --token flag in enrollment command.");
+          }
+          seenTokens.push(val);
           flagCount += 1;
         }
         break;
@@ -540,12 +648,14 @@ export function parseEnrollCommand(raw: string): ParsedEnrollInput {
         const val = takeValue(inlineVal, "--allowed-roots");
         if (val !== null) {
           for (const part of val.split(",")) {
-            const clean = part.trim();
-            if (!clean) continue;
-            if (isForbiddenWorkspaceRoot(clean)) {
-              errors.push(`Blocked unsafe workspace root '${clean}'.`);
-            } else if (!allowedRoots.includes(clean)) {
-              allowedRoots.push(clean);
+            if (!part.trim()) continue;
+            if (isForbiddenWorkspaceRoot(part, platform)) {
+              errors.push(`Blocked unsafe workspace root '${part}'.`);
+            } else {
+              const clean = part.trim();
+              if (!allowedRoots.includes(clean)) {
+                allowedRoots.push(clean);
+              }
             }
           }
           flagCount += 1;
@@ -555,12 +665,7 @@ export function parseEnrollCommand(raw: string): ParsedEnrollInput {
       case "--hub-transport": {
         const val = takeValue(inlineVal, "--hub-transport");
         if (val !== null) {
-          const norm = val.trim().toLowerCase();
-          if (!ALLOWED_HUB_TRANSPORTS.has(norm)) {
-            errors.push(`Unsupported --hub-transport '${val}'.`);
-          } else {
-            hubTransport = norm;
-          }
+          hubTransportRaw = val;
           flagCount += 1;
         }
         break;
@@ -568,12 +673,7 @@ export function parseEnrollCommand(raw: string): ParsedEnrollInput {
       case "--hub-proxy": {
         const val = takeValue(inlineVal, "--hub-proxy");
         if (val !== null) {
-          const proxyErr = validateProxyUrlSyntax(val);
-          if (proxyErr) {
-            errors.push(proxyErr);
-          } else {
-            hubProxy = val.trim();
-          }
+          hubProxyRaw = val;
           flagCount += 1;
         }
         break;
@@ -581,12 +681,7 @@ export function parseEnrollCommand(raw: string): ParsedEnrollInput {
       case "--tailscale-socket": {
         const val = takeValue(inlineVal, "--tailscale-socket");
         if (val !== null) {
-          const clean = val.trim();
-          if (!clean || clean.startsWith("-") || hasAnyControlChar(clean)) {
-            errors.push("Invalid --tailscale-socket value.");
-          } else {
-            tailscaleSocket = clean;
-          }
+          tailscaleSocketRaw = val;
           flagCount += 1;
         }
         break;
@@ -622,9 +717,53 @@ export function parseEnrollCommand(raw: string): ParsedEnrollInput {
   }
 
   if (!sawPrefix && flagCount === 0) {
-    return emptyResult(trimmed, [
-      "Unrecognized enrollment command. Copy the full command from Hydra Hub's Enroll New Machine dialog.",
-    ]);
+    return emptyResult(
+      trimmed,
+      [
+        "Unrecognized enrollment command. Copy the full command from Hydra Hub's Enroll New Machine dialog.",
+      ],
+      seenTokens
+    );
+  }
+
+  // Enforce transport mode-to-field binding and OS platform constraints ([MF-3]).
+  let hubTransport = "";
+  if (hubTransportRaw.trim()) {
+    const norm = hubTransportRaw.trim().toLowerCase();
+    if (!ALLOWED_HUB_TRANSPORTS.has(norm)) {
+      errors.push(`Unsupported --hub-transport '${hubTransportRaw}'.`);
+    } else if (norm === "tailscale_uds" && platform && platform !== "linux") {
+      errors.push("tailscale_uds transport is only supported on rootless Linux.");
+    } else {
+      hubTransport = norm;
+    }
+  }
+
+  let hubProxy = "";
+  if (hubProxyRaw.trim()) {
+    if (hubTransport !== "proxy") {
+      errors.push("--hub-proxy is only permitted when --hub-transport is set to 'proxy'.");
+    } else {
+      const proxyErr = validateEnrollProxyUrlSyntax(hubProxyRaw);
+      if (proxyErr) {
+        errors.push(proxyErr);
+      } else {
+        hubProxy = hubProxyRaw.trim();
+      }
+    }
+  }
+
+  let tailscaleSocket = "";
+  if (tailscaleSocketRaw.trim()) {
+    if ((platform && platform !== "linux") || hubTransport !== "tailscale_uds") {
+      errors.push(
+        "--tailscale-socket is only permitted on Linux when --hub-transport is set to 'tailscale_uds'."
+      );
+    } else if (!isValidTailscaleSocketPath(tailscaleSocketRaw)) {
+      errors.push("Invalid --tailscale-socket path (must be a clean Unix absolute path).");
+    } else {
+      tailscaleSocket = tailscaleSocketRaw.trim();
+    }
   }
 
   const missingFields: EnrollMissingField[] = [];
@@ -656,18 +795,39 @@ export function parseEnrollCommand(raw: string): ParsedEnrollInput {
 
   let pairingToken = "";
   let tokenPreview = "";
-  let sanitizedText = trimmed;
-  if (!tokenRaw.trim()) {
+  if (seenTokens.length === 0 || !seenTokens[0].trim()) {
     missingFields.push("pairing_token");
-  } else {
-    const cleanTok = tokenRaw.trim();
+  } else if (seenTokens.length === 1) {
+    const cleanTok = seenTokens[0].trim();
     if (cleanTok.startsWith("-") || hasAnyControlChar(cleanTok)) {
       errors.push("Invalid --token value.");
     } else {
       pairingToken = cleanTok;
       tokenPreview = redactPairingToken(cleanTok);
-      sanitizedText = trimmed.split(cleanTok).join(tokenPreview);
     }
+  }
+
+  const sanitizedText = redactSecretsInText(trimmed, seenTokens);
+
+  // Atomic fail-closed on errors: never emit partially populated fields or tokens ([MF-2]).
+  if (errors.length > 0) {
+    return {
+      recognized: false,
+      hubUrl: "",
+      isNonTailscaleWarning: false,
+      ownerPubkey: "",
+      pairingToken: "",
+      tokenPreview: "",
+      sanitizedText,
+      machineName: "",
+      allowedRoots: [],
+      hubTransport: "",
+      hubProxy: "",
+      tailscaleSocket: "",
+      missingFields: [],
+      errors,
+      warnings,
+    };
   }
 
   return {

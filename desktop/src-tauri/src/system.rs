@@ -13,11 +13,11 @@ use crate::companion_state::{
     CompanionPreferences,
 };
 use crate::config::{read_config_summary, AgentConfigSummary};
-use crate::enroll_parse::ALLOWED_HUB_TRANSPORTS;
+use crate::enroll_parse::{validate_transport_binding_for_platform, ValidatedTransportBinding};
 use crate::security::{
     has_control_chars, hydra_home_dir, is_sandboxed_service_env, normalize_hub_origin,
-    sanitized_command, validate_allowed_root, validate_cli_arg, validate_pinned_hub_origin,
-    validate_proxy_url, zeroize_string,
+    redact_proxy_url, sanitized_command, validate_allowed_root, validate_cli_arg,
+    validate_pinned_hub_origin, ZeroizeSecretGuard,
 };
 use crate::service_install::query_hub_service_status;
 use crate::tailscale::{query_tailscale_status, TailscaleStatus};
@@ -821,21 +821,15 @@ pub fn run_skills_subcommand(sub: &str) -> Result<CommandOutputSummary, String> 
     })
 }
 
-struct ZeroizeSecretGuard(String);
-
-impl Drop for ZeroizeSecretGuard {
-    fn drop(&mut self) {
-        zeroize_string(&mut self.0);
-    }
-}
-
 /// Enrolls this desktop machine as a Hydra Worker by piping the pairing token STRICTLY via
 /// `agent-server enroll --token-file -` stdin (ZERO token in argv or child env, zeroized on drop).
-/// Enforces `[W-ENROLL-1]`: rejects non-loopback `http://`, embedded credentials, unrestricted
-/// workspace roots (`/` / `C:\` / UNC), and requires explicit human Owner PubKey Fingerprint match.
+/// Enforces `[W-ENROLL-1]` & `[MF-3]`: rejects non-loopback `http://`, embedded credentials,
+/// unrestricted workspace roots (`/` / `C:\` / UNC), mode-unbound transport/proxy/socket fields,
+/// and requires explicit human Owner PubKey Fingerprint match.
 pub fn enroll_worker(mut req: WorkerEnrollRequest) -> Result<CommandOutputSummary, String> {
     let raw_token = std::mem::take(&mut req.pairing_token);
     let token_guard = ZeroizeSecretGuard(raw_token);
+    let proxy_guard = req.hub_proxy.take().map(ZeroizeSecretGuard);
 
     let (hub_origin, _) = validate_pinned_hub_origin(&req.hub_url)?;
     let owner_fp = validate_cli_arg("owner_pubkey", &req.owner_pubkey)?;
@@ -847,7 +841,7 @@ pub fn enroll_worker(mut req: WorkerEnrollRequest) -> Result<CommandOutputSummar
         );
     }
 
-    let token_clean = ZeroizeSecretGuard(validate_cli_arg("pairing_token", &token_guard.0)?);
+    let token_clean = ZeroizeSecretGuard(validate_cli_arg("pairing_token", token_guard.as_str())?);
     let machine_name = if req.machine_name.trim().is_empty() {
         let host = detect_local_hostname();
         if host.is_empty() {
@@ -867,48 +861,17 @@ pub fn enroll_worker(mut req: WorkerEnrollRequest) -> Result<CommandOutputSummar
         validated_roots.push(validate_allowed_root(root)?);
     }
 
-    let hub_transport = match req
-        .hub_transport
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(raw) => {
-            let norm = validate_cli_arg("hub_transport", raw)?.to_ascii_lowercase();
-            if !ALLOWED_HUB_TRANSPORTS.contains(&norm.as_str()) {
-                return Err(format!(
-                    "Unsupported hub_transport '{norm}' (expected direct, proxy, or tailscale_uds)"
-                ));
-            }
-            if cfg!(windows) && norm == "tailscale_uds" {
-                return Err(
-                    "tailscale_uds transport is only supported on rootless Linux".to_string(),
-                );
-            }
-            Some(norm)
-        }
-        None => None,
-    };
-
-    let hub_proxy = match req
-        .hub_proxy
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(raw) => Some(validate_proxy_url(raw)?),
-        None => None,
-    };
-
-    let tailscale_socket = match req
-        .tailscale_socket
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(raw) => Some(validate_cli_arg("tailscale_socket", raw)?),
-        None => None,
-    };
+    let ValidatedTransportBinding {
+        hub_transport,
+        hub_proxy,
+        tailscale_socket,
+    } = validate_transport_binding_for_platform(
+        req.hub_transport.as_deref(),
+        proxy_guard.as_ref().map(ZeroizeSecretGuard::as_str),
+        req.tailscale_socket.as_deref(),
+        env::consts::OS,
+        true,
+    )?;
 
     let hydra_dir = hydra_home_dir()?;
     let agent_bin = find_hydra_binary("agent-server")
@@ -951,17 +914,23 @@ pub fn enroll_worker(mut req: WorkerEnrollRequest) -> Result<CommandOutputSummar
         .map_err(|e| format!("Failed to start agent-server enroll: {e}"))?;
 
     if let Some(mut stdin) = child.stdin.take() {
-        writeln!(stdin, "{}", token_clean.0)
+        writeln!(stdin, "{}", token_clean.as_str())
             .map_err(|e| format!("Failed to pipe pairing token to agent-server: {e}"))?;
     }
     drop(token_clean);
     drop(token_guard);
+    drop(proxy_guard);
 
     let output = child
         .wait_with_output()
         .map_err(|e| format!("Wait for agent-server enroll: {e}"))?;
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let stderr_raw = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let stderr = if let Some(proxy) = &hub_proxy {
+        stderr_raw.replace(proxy, &redact_proxy_url(proxy))
+    } else {
+        stderr_raw
+    };
     if !output.status.success() {
         return Err(if !stderr.is_empty() {
             stderr
@@ -1050,6 +1019,51 @@ mod tests {
         })
         .unwrap_err();
         assert!(win_root_err.contains("unrestricted drive root"));
+
+        // Mode-unbound hub_proxy and proxy credentials must be rejected before spawning ([MF-3]).
+        let proxy_unbound_err = enroll_worker(WorkerEnrollRequest {
+            hub_url: "https://hydra-mac.tail1234.ts.net".to_string(),
+            owner_pubkey: "ed25519:aaa111".to_string(),
+            confirmed_owner_pubkey: "ed25519:aaa111".to_string(),
+            pairing_token: "tok_secret".to_string(),
+            machine_name: "macbook".to_string(),
+            allowed_roots: vec![env::temp_dir().to_string_lossy().into_owned()],
+            hub_transport: Some("direct".to_string()),
+            hub_proxy: Some("http://127.0.0.1:7890".to_string()),
+            tailscale_socket: None,
+        })
+        .unwrap_err();
+        assert!(proxy_unbound_err.contains("only permitted when hub_transport"));
+
+        let proxy_creds_err = enroll_worker(WorkerEnrollRequest {
+            hub_url: "https://hydra-mac.tail1234.ts.net".to_string(),
+            owner_pubkey: "ed25519:aaa111".to_string(),
+            confirmed_owner_pubkey: "ed25519:aaa111".to_string(),
+            pairing_token: "tok_secret".to_string(),
+            machine_name: "macbook".to_string(),
+            allowed_roots: vec![env::temp_dir().to_string_lossy().into_owned()],
+            hub_transport: Some("proxy".to_string()),
+            hub_proxy: Some("http://u:secret@127.0.0.1:7890".to_string()),
+            tailscale_socket: None,
+        })
+        .unwrap_err();
+        assert!(proxy_creds_err.contains("embedded credentials"));
+        assert!(!proxy_creds_err.contains("secret"));
+
+        // Standalone tailscale_socket without tailscale_uds must be rejected ([MF-3]).
+        let sock_unbound_err = enroll_worker(WorkerEnrollRequest {
+            hub_url: "https://hydra-mac.tail1234.ts.net".to_string(),
+            owner_pubkey: "ed25519:aaa111".to_string(),
+            confirmed_owner_pubkey: "ed25519:aaa111".to_string(),
+            pairing_token: "tok_secret".to_string(),
+            machine_name: "macbook".to_string(),
+            allowed_roots: vec![env::temp_dir().to_string_lossy().into_owned()],
+            hub_transport: Some("direct".to_string()),
+            hub_proxy: None,
+            tailscale_socket: Some("/tmp/ts.sock".to_string()),
+        })
+        .unwrap_err();
+        assert!(sock_unbound_err.contains("tailscale_socket is only permitted"));
     }
 
     #[test]

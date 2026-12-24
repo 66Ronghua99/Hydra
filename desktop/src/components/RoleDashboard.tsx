@@ -241,7 +241,7 @@ export function RoleDashboard({
     try {
       const picked = await pickWorkspaceDirectory();
       if (!picked) return;
-      if (isForbiddenWorkspaceRoot(picked)) {
+      if (isForbiddenWorkspaceRoot(picked, snapshot.platform)) {
         onBanner("error", t.config.rootSlashWarning);
         return;
       }
