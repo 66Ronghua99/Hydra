@@ -6,6 +6,48 @@ export interface PathBreadcrumb {
 const WIN_DRIVE_PREFIX_RE = /^([A-Za-z]):([\\/])(.*)$/;
 const WIN_DRIVE_ROOT_RE = /^[A-Za-z]:[\\/]*$/;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const WIN_RESERVED_DEVICE_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
+
+function isUncOrNamespacePrefix(trimmed: string): boolean {
+  return (
+    trimmed.startsWith("\\\\") ||
+    trimmed.startsWith("//") ||
+    trimmed.startsWith("\\/") ||
+    trimmed.startsWith("/\\") ||
+    trimmed.startsWith("\\??\\") ||
+    trimmed.startsWith("/??/")
+  );
+}
+
+/**
+ * Rejects Windows NTFS Alternate Data Streams (`:` after drive prefix), reserved DOS device names
+ * (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`, including with extensions or trailing spaces),
+ * and path components ending with a dot or space (excluding `.` and `..`).
+ */
+function hasInvalidWindowsSegment(rawRest: string): boolean {
+  if (rawRest.includes(":")) return true;
+  const segments = rawRest.split(/[/\\]+/).filter(Boolean);
+  for (const seg of segments) {
+    if (seg === "." || seg === "..") continue;
+    if (seg.endsWith(".") || seg.endsWith(" ")) return true;
+    const stem = seg.split(".")[0]?.trim() ?? "";
+    if (WIN_RESERVED_DEVICE_RE.test(stem)) return true;
+  }
+  return false;
+}
+
+function collapsePathSegments(rawSegments: string[]): string[] {
+  const stack: string[] = [];
+  for (const seg of rawSegments) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (stack.length > 0) stack.pop();
+      continue;
+    }
+    stack.push(seg);
+  }
+  return stack;
+}
 
 /**
  * Returns true if `p` starts with a Windows drive prefix (`C:\...` or `C:/...`).
@@ -23,31 +65,24 @@ export function isWindowsDriveRoot(p: string): boolean {
 
 /**
  * Returns true if `rawPath` is a valid Unix (`/foo`) or Windows local drive (`C:\foo`, `C:/foo`)
- * absolute path. Rejects empty strings, control chars, relative paths, and UNC/namespace paths
- * (`\\host\share`, `//host/share`, `\/...`, `/\...`, `\??\...`).
+ * absolute path. Rejects empty strings, control chars, relative paths, UNC/namespace paths
+ * (`\\host\share`, `//host/share`, `\/...`, `/\...`, `\??\...`), NTFS ADS (`:`), Windows reserved
+ * device names (`CON`, `NUL`, `COM1`, ...), and trailing dot/space Windows segments.
  */
 export function isAbsolutePath(rawPath: string): boolean {
   if (!rawPath || CONTROL_CHAR_RE.test(rawPath)) return false;
   const trimmed = rawPath.trim();
-  if (!trimmed) return false;
-  if (
-    trimmed.startsWith("\\\\") ||
-    trimmed.startsWith("//") ||
-    trimmed.startsWith("\\/") ||
-    trimmed.startsWith("/\\") ||
-    trimmed.startsWith("\\??\\") ||
-    trimmed.startsWith("/??/")
-  ) {
-    return false;
-  }
-  if (WIN_DRIVE_PREFIX_RE.test(trimmed)) {
-    return true;
+  if (!trimmed || isUncOrNamespacePrefix(trimmed)) return false;
+  const winMatch = trimmed.match(WIN_DRIVE_PREFIX_RE);
+  if (winMatch) {
+    return !hasInvalidWindowsSegment(winMatch[3]!);
   }
   return trimmed.startsWith("/");
 }
 
 /**
- * Normalizes trailing slashes/backslashes while preserving Unix `/` and Windows drive roots `C:\`.
+ * Normalizes path separators, trailing slashes/backslashes, and folds `.`/`..` segments (clamped
+ * at root `/` or `C:\`).
  */
 export function normalizeDirPath(rawPath: string): string {
   const trimmed = rawPath.trim();
@@ -55,23 +90,24 @@ export function normalizeDirPath(rawPath: string): string {
   const winMatch = trimmed.match(WIN_DRIVE_PREFIX_RE);
   if (winMatch) {
     const drive = winMatch[1]!;
-    const rest = winMatch[3]!.replace(/\//g, "\\").replace(/\\+$/, "");
-    if (!rest) return `${drive}:\\`;
-    const segments = rest.split("\\").filter(Boolean);
-    return segments.length === 0 ? `${drive}:\\` : `${drive}:\\${segments.join("\\")}`;
+    const collapsed = collapsePathSegments(winMatch[3]!.split(/[/\\]+/));
+    return collapsed.length === 0 ? `${drive}:\\` : `${drive}:\\${collapsed.join("\\")}`;
   }
-  const stripped = trimmed.replace(/\/+$/, "");
-  return stripped || (trimmed.startsWith("/") ? "/" : "");
+  if (trimmed.startsWith("/")) {
+    const collapsed = collapsePathSegments(trimmed.split("/"));
+    return collapsed.length === 0 ? "/" : `/${collapsed.join("/")}`;
+  }
+  return trimmed.replace(/\/+$/, "");
 }
 
 /**
- * Splits a Unix or Windows path into non-empty path segments (excluding the root slash or drive prefix).
+ * Splits a Unix or Windows path into non-empty normalized path segments (excluding root/drive).
  */
 export function splitPathSegments(rawPath: string): string[] {
-  const trimmed = rawPath.trim();
-  if (!trimmed) return [];
-  const winMatch = trimmed.match(WIN_DRIVE_PREFIX_RE);
-  const body = winMatch ? winMatch[3]! : trimmed;
+  const norm = normalizeDirPath(rawPath);
+  if (!norm) return [];
+  const winMatch = norm.match(WIN_DRIVE_PREFIX_RE);
+  const body = winMatch ? winMatch[3]! : norm;
   return body.split(/[/\\]+/).filter(Boolean);
 }
 
@@ -80,18 +116,17 @@ export function splitPathSegments(rawPath: string): string[] {
  * Preserves `/` and `C:\` for root paths.
  */
 export function pathBaseName(rawPath: string, fallback = ""): string {
-  const trimmed = rawPath.trim();
-  if (!trimmed) return fallback;
-  const winMatch = trimmed.match(WIN_DRIVE_PREFIX_RE);
+  const norm = normalizeDirPath(rawPath);
+  if (!norm) return fallback;
+  const winMatch = norm.match(WIN_DRIVE_PREFIX_RE);
   if (winMatch) {
     const drive = winMatch[1]!;
-    const segments = winMatch[3]!.split(/[/\\]+/).filter(Boolean);
+    const segments = winMatch[3]!.split("\\").filter(Boolean);
     if (segments.length === 0) return `${drive}:\\`;
     return segments[segments.length - 1]!;
   }
-  const cleaned = trimmed.replace(/[/\\]+$/, "");
-  if (!cleaned) return trimmed.startsWith("/") ? "/" : fallback;
-  const segments = cleaned.split(/[/\\]+/).filter(Boolean);
+  if (norm === "/") return "/";
+  const segments = norm.split(/[/\\]+/).filter(Boolean);
   return segments[segments.length - 1] || fallback;
 }
 
@@ -120,12 +155,12 @@ export function pathParentDir(rawPath: string): string {
  * Windows paths start at `{ label: "C:\\", path: "C:\\" }` and NEVER prepend `"/"`.
  */
 export function buildPathBreadcrumbs(fullPath: string): PathBreadcrumb[] {
-  const cleaned = fullPath.trim();
-  if (!cleaned) return [];
-  const winMatch = cleaned.match(WIN_DRIVE_PREFIX_RE);
+  const norm = normalizeDirPath(fullPath);
+  if (!norm) return [];
+  const winMatch = norm.match(WIN_DRIVE_PREFIX_RE);
   if (winMatch) {
     const driveRoot = `${winMatch[1]!}:\\`;
-    const parts = winMatch[3]!.split(/[/\\]+/).filter(Boolean);
+    const parts = winMatch[3]!.split("\\").filter(Boolean);
     const crumbs: PathBreadcrumb[] = [{ label: driveRoot, path: driveRoot }];
     let acc = driveRoot;
     for (const part of parts) {
@@ -134,10 +169,10 @@ export function buildPathBreadcrumbs(fullPath: string): PathBreadcrumb[] {
     }
     return crumbs;
   }
-  if (cleaned === "/") {
+  if (norm === "/") {
     return [{ label: "/", path: "/" }];
   }
-  const parts = cleaned.split("/").filter(Boolean);
+  const parts = norm.split("/").filter(Boolean);
   const crumbs: PathBreadcrumb[] = [{ label: "/", path: "/" }];
   let acc = "";
   for (const part of parts) {
@@ -149,9 +184,13 @@ export function buildPathBreadcrumbs(fullPath: string): PathBreadcrumb[] {
 
 /**
  * Checks whether `candidatePath` equals or is a descendant of `rawRoot`.
- * Handles Windows `\`/`/` separator equivalence and case-insensitive drive/folder matching.
+ * Fail-closed against control chars, UNC/namespace prefixes, NTFS ADS, reserved Windows device
+ * names, and `..` traversal escapes. Handles Windows `\`/`/` equivalence and case-insensitivity.
  */
 export function isPathWithinRoot(candidatePath: string, rawRoot: string): boolean {
+  if (!isAbsolutePath(candidatePath) || !isAbsolutePath(rawRoot)) {
+    return false;
+  }
   const p = normalizeDirPath(candidatePath);
   const root = normalizeDirPath(rawRoot);
   if (!p || !root) return false;

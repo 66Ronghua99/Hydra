@@ -1866,15 +1866,21 @@ pub(crate) fn apply_companion_update_with_runtime(
     })();
 
     let _ = fs::remove_dir_all(&staging_dir);
+    // Persist `last_applied_companion_sha256` ONLY when an in-place replacement actually
+    // succeeded (`macos_self_replace && restarted`). Download-only strategies (`macos_dmg_download`,
+    // `linux_deb_download`, `windows_nsis_installer`) must NOT pre-record the hash before launch/install;
+    // for Windows NSIS, `lib.rs:apply_companion_update` persists it strictly after `spawn()` succeeds.
     if let Ok(ref applied) = outcome {
-        if let Some(ref hydra_dir) = rt.prefs_hydra_dir {
-            let _ = update_companion_preferences_at(
-                hydra_dir,
-                CompanionPreferencesPatch {
-                    last_applied_companion_sha256: Some(applied.sha256.clone()),
-                    ..Default::default()
-                },
-            );
+        if applied.strategy == "macos_self_replace" && applied.restarted {
+            if let Some(ref hydra_dir) = rt.prefs_hydra_dir {
+                let _ = update_companion_preferences_at(
+                    hydra_dir,
+                    CompanionPreferencesPatch {
+                        last_applied_companion_sha256: Some(applied.sha256.clone()),
+                        ..Default::default()
+                    },
+                );
+            }
         }
     }
     outcome
@@ -2528,6 +2534,10 @@ mod tests {
             (200, vec![], dev_checksums.into_bytes()),
         );
         routes.insert(
+            "/dev/hydra-windows-amd64-setup.exe".to_string(),
+            (200, vec![], win_payload.to_vec()),
+        );
+        routes.insert(
             "/dev/meta.json".to_string(),
             (200, vec![], dev_release_meta.as_bytes().to_vec()),
         );
@@ -2588,7 +2598,43 @@ mod tests {
         .unwrap();
         assert!(!same.update_available);
 
-        // 4. When running without embedded commit (local dev build), `last_applied_sha256` deduplicates cleanly.
+        // 4. MF-1 regression: Download-only `windows_nsis_installer` apply MUST NOT pre-persist
+        //    `last_applied_companion_sha256` before NSIS is actually launched (prevents update
+        //    lockout if spawn fails).
+        let hydra_dir = stage.join("hydra-home");
+        fs::create_dir_all(&hydra_dir).unwrap();
+        let rt_download_only = InstallerRuntimeConfig {
+            prefs_hydra_dir: Some(hydra_dir.clone()),
+            ..rt_auto.clone()
+        };
+        let applied = apply_companion_update_with_runtime(
+            InstallNetworkOptions {
+                channel: Some("auto".to_string()),
+                ..Default::default()
+            },
+            &rt_download_only,
+        )
+        .unwrap();
+        assert_eq!(applied.strategy, "windows_nsis_installer");
+        assert!(!applied.restarted);
+        let prefs_after_download =
+            read_companion_preferences(&companion_prefs_path(&hydra_dir)).unwrap();
+        assert_eq!(prefs_after_download.last_applied_companion_sha256, None);
+        let recheck_after_download = check_companion_update_with_runtime(
+            InstallNetworkOptions {
+                channel: Some("auto".to_string()),
+                ..Default::default()
+            },
+            &InstallerRuntimeConfig {
+                last_applied_sha256: prefs_after_download.last_applied_companion_sha256,
+                ..rt_download_only
+            },
+        )
+        .unwrap();
+        assert!(recheck_after_download.update_available);
+
+        // 5. When running without embedded commit (local dev build) and `last_applied_sha256` WAS
+        //    recorded after actual install/launch, deduplication reports up-to-date cleanly.
         let rt_same_sha = InstallerRuntimeConfig {
             current_commit: String::new(),
             last_applied_sha256: Some(win_sha.clone()),

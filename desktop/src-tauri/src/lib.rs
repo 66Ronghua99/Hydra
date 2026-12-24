@@ -201,6 +201,18 @@ async fn apply_companion_update(
         sanitized_command(target_path)
             .spawn()
             .map_err(|e| format!("Failed to launch verified installer '{}': {e}", res.target_path))?;
+        // Record applied SHA-256 strictly AFTER the verified installer process has spawned
+        // successfully (and before shutting down sidecars), preventing permanent update lockout
+        // if pre-flight checks or process launch fail.
+        if let Ok(hydra_dir) = hydra_home_dir() {
+            let _ = crate::companion_state::update_companion_preferences_at(
+                &hydra_dir,
+                CompanionPreferencesPatch {
+                    last_applied_companion_sha256: Some(res.sha256.clone()),
+                    ..Default::default()
+                },
+            );
+        }
         pm.shutdown_all();
         res.restarted = true;
         res.message = format!(

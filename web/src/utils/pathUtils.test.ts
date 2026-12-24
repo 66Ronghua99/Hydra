@@ -27,6 +27,15 @@ describe("cross-platform pathUtils (Unix & Windows)", () => {
     expect(isAbsolutePath("\\/server\\share")).toBe(false);
     expect(isAbsolutePath("\\??\\C:\\Windows")).toBe(false);
     expect(isAbsolutePath("C:\\Users\\alice\n")).toBe(false);
+    // MF-2: Reject NTFS ADS, reserved DOS device names, and trailing dot/space Windows segments
+    expect(isAbsolutePath("C:\\Users\\alice\\file.txt:stream")).toBe(false);
+    expect(isAbsolutePath("C:\\foo::$DATA")).toBe(false);
+    expect(isAbsolutePath("C:\\Users\\alice\\CON")).toBe(false);
+    expect(isAbsolutePath("C:\\Users\\alice\\NUL.txt")).toBe(false);
+    expect(isAbsolutePath("C:\\Users\\alice\\COM1")).toBe(false);
+    expect(isAbsolutePath("C:\\Users\\alice\\CON .txt")).toBe(false);
+    expect(isAbsolutePath("C:\\Users\\alice\\bad.")).toBe(false);
+    expect(isAbsolutePath("C:\\Users\\alice\\bad \\sub")).toBe(false);
   });
 
   it("builds Windows breadcrumbs starting at drive root without prepending '/'", () => {
@@ -70,6 +79,29 @@ describe("cross-platform pathUtils (Unix & Windows)", () => {
     ).toBe(true);
     expect(isPathWithinAnyRoot("/Users/alice/codes", ["/"])).toBe(true);
     expect(isPathWithinAnyRoot("/Users/alice/codes-2", ["/Users/alice/codes"])).toBe(false);
+
+    // MF-2: Fold `..` traversal escapes and reject ADS / UNC / control chars upfront
+    expect(
+      isPathWithinRoot("C:\\Users\\alice\\codes\\..\\secret", "C:\\Users\\alice\\codes")
+    ).toBe(false);
+    expect(
+      isPathWithinRoot("/Users/alice/codes/../secret", "/Users/alice/codes")
+    ).toBe(false);
+    expect(
+      isPathWithinRoot("C:\\Users\\alice\\codes\\sub\\..\\proj", "C:\\Users\\alice\\codes")
+    ).toBe(true);
+    expect(
+      isPathWithinRoot("/Users/alice/codes/./sub/../proj", "/Users/alice/codes")
+    ).toBe(true);
+    expect(
+      isPathWithinRoot("C:\\Users\\alice\\codes\\file.txt:stream", "C:\\Users\\alice\\codes")
+    ).toBe(false);
+    expect(
+      isPathWithinRoot("\\\\server\\share\\proj", "\\\\server\\share")
+    ).toBe(false);
+    expect(
+      isPathWithinRoot("/Users/alice/codes\n", "/Users/alice/codes")
+    ).toBe(false);
   });
 
   it("extracts basenames, parent dirs, normalized paths, and shortened home/tail paths", () => {
@@ -86,8 +118,18 @@ describe("cross-platform pathUtils (Unix & Windows)", () => {
     expect(pathParentDir("/Users")).toBe("/");
 
     expect(normalizeDirPath("C:/Users/alice/proj/")).toBe("C:\\Users\\alice\\proj");
+    expect(normalizeDirPath("C:\\Users\\alice\\codes\\..\\secret")).toBe("C:\\Users\\alice\\secret");
+    expect(normalizeDirPath("C:\\..\\..\\foo")).toBe("C:\\foo");
     expect(normalizeDirPath("C:\\")).toBe("C:\\");
     expect(normalizeDirPath("/Users/alice/")).toBe("/Users/alice");
+    expect(normalizeDirPath("/Users/alice/codes/../secret")).toBe("/Users/alice/secret");
+    expect(normalizeDirPath("/../../../etc")).toBe("/etc");
+    expect(buildPathBreadcrumbs("C:\\Users\\alice\\codes\\..\\proj")).toEqual([
+      { label: "C:\\", path: "C:\\" },
+      { label: "Users", path: "C:\\Users" },
+      { label: "alice", path: "C:\\Users\\alice" },
+      { label: "proj", path: "C:\\Users\\alice\\proj" },
+    ]);
 
     expect(shortenHomePath("C:\\Users\\alice\\codes\\proj")).toBe("~\\codes\\proj");
     expect(shortenHomePath("C:\\Users\\alice")).toBe("~");
