@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -18,7 +16,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/66Ronghua99/Hydra/internal/crypto"
 	"github.com/66Ronghua99/Hydra/internal/fssec"
 	"github.com/66Ronghua99/Hydra/internal/hub/auth"
 	"github.com/66Ronghua99/Hydra/internal/hub/compress"
@@ -50,90 +47,6 @@ func main() {
 		fmt.Println(version.Current().String())
 	default:
 		log.Fatalf("unknown subcommand %q (expected init, serve, or version)", os.Args[1])
-	}
-}
-
-func runInit(args []string) {
-	fs := flag.NewFlagSet("init", flag.ExitOnError)
-	dbPath := fs.String("db", "hub.db", "SQLite database path")
-	password := fs.String("password", "", "Owner login password (>= 8 chars; falls back to HYDRA_PASSWORD / ACTRLS_PASSWORD)")
-	vaultPass := fs.String("vault-passphrase", "", "Owner vault passphrase for signing key derivation (>= 8 chars; falls back to HYDRA_VAULT_PASSPHRASE / ACTRLS_VAULT_PASSPHRASE)")
-	if err := fs.Parse(args); err != nil {
-		log.Fatalf("parse flags: %v", err)
-	}
-
-	pwVal := *password
-	if pwVal == "" {
-		pwVal = getenvRawFallback(os.Getenv, "HYDRA_PASSWORD", "ACTRLS_PASSWORD")
-	}
-	vaultVal := *vaultPass
-	if vaultVal == "" {
-		vaultVal = getenvRawFallback(os.Getenv, "HYDRA_VAULT_PASSPHRASE", "ACTRLS_VAULT_PASSPHRASE")
-	}
-	if len(pwVal) < 8 || len(vaultVal) < 8 {
-		log.Fatalf("--password (or HYDRA_PASSWORD) and --vault-passphrase (or HYDRA_VAULT_PASSPHRASE) must both be at least 8 characters")
-	}
-
-	st, err := store.Open(*dbPath)
-	if err != nil {
-		log.Fatalf("open db: %v", err)
-	}
-	defer st.Close()
-
-	pwHash, err := crypto.HashPassword(pwVal)
-	if err != nil {
-		log.Fatalf("hash password: %v", err)
-	}
-	totpSecret, err := crypto.GenerateTOTPSecret()
-	if err != nil {
-		log.Fatalf("totp secret: %v", err)
-	}
-	vaultSalt := make([]byte, 16)
-	if _, err := rand.Read(vaultSalt); err != nil {
-		log.Fatalf("generate vault salt: %v", err)
-	}
-	ownerPub, ownerPriv, err := crypto.DeriveOwnerKeyFromPassphrase(vaultVal, vaultSalt)
-	if err != nil {
-		log.Fatalf("derive owner key: %v", err)
-	}
-	clear(ownerPriv)
-
-	jwtSecret := make([]byte, 32)
-	if _, err := rand.Read(jwtSecret); err != nil {
-		log.Fatalf("generate jwt secret: %v", err)
-	}
-
-	recoveryPlain, err := crypto.GenerateRecoveryCodes(8)
-	if err != nil {
-		log.Fatalf("recovery codes: %v", err)
-	}
-	recoveryHashes := make([]string, 0, len(recoveryPlain))
-	for _, rc := range recoveryPlain {
-		h, err := crypto.HashPassword(rc)
-		if err != nil {
-			log.Fatalf("hash recovery code: %v", err)
-		}
-		recoveryHashes = append(recoveryHashes, h)
-	}
-
-	if err := st.InitOwner(store.OwnerAuth{
-		PasswordHash:   pwHash,
-		TOTPSecret:     totpSecret,
-		VaultSalt:      vaultSalt,
-		OwnerPubKey:    crypto.EncodePublicKey(ownerPub),
-		RecoveryHashes: recoveryHashes,
-		JWTSecret:      jwtSecret,
-	}); err != nil {
-		log.Fatalf("init owner: %v", err)
-	}
-
-	fmt.Println("Hydra Hub initialized successfully.")
-	fmt.Printf("TOTP Secret (add to authenticator app): %s\n", totpSecret)
-	fmt.Printf("Owner Public Key Fingerprint: %s\n", crypto.PublicKeyFingerprint(ownerPub))
-	fmt.Printf("Vault Salt (base64): %s\n", base64.StdEncoding.EncodeToString(vaultSalt))
-	fmt.Println("Recovery Codes (save offline, shown once):")
-	for _, rc := range recoveryPlain {
-		fmt.Printf("  - %s\n", rc)
 	}
 }
 

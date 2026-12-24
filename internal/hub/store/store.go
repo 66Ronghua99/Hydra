@@ -7,15 +7,21 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/crypto"
+	"github.com/66Ronghua99/Hydra/internal/fssec"
 	_ "modernc.org/sqlite"
 )
 
 // ErrNotFound indicates the target record does not exist (or is no longer active).
 var ErrNotFound = errors.New("not found")
+
+// ErrOwnerAlreadyInitialized is returned when InitOwner is called on a Hub
+// database that already contains an owner_auth record.
+var ErrOwnerAlreadyInitialized = errors.New("hub owner is already initialized")
 
 type OwnerAuth struct {
 	PasswordHash   string
@@ -69,9 +75,29 @@ func Open(dbPath string) (*Store, error) {
 
 	created := false
 	if isFileDBPath(dbPath) {
+		if runtime.GOOS == "windows" {
+			if err := fssec.ValidateWindowsPathSyntax(dbPath); err != nil {
+				if relErr := fssec.ValidateWindowsRelPathSyntax(dbPath); relErr != nil {
+					return nil, fmt.Errorf("unsafe db path: %w", err)
+				}
+			}
+		} else if err := fssec.ValidateHostPathSyntax(dbPath); err != nil {
+			return nil, fmt.Errorf("unsafe db path: %w", err)
+		}
+		if info, lerr := os.Lstat(dbPath); lerr == nil {
+			if fssec.IsReparseOrSymlink(info) {
+				return nil, fmt.Errorf("refusing to open symlink or reparse point db %q", dbPath)
+			}
+			if !info.Mode().IsRegular() {
+				return nil, fmt.Errorf("db path %q is not a regular file", dbPath)
+			}
+		} else if !errors.Is(lerr, os.ErrNotExist) {
+			return nil, fmt.Errorf("stat db file: %w", lerr)
+		}
+
 		dir := filepath.Dir(dbPath)
 		if dir != "" && dir != "." {
-			if err := os.MkdirAll(dir, 0o700); err != nil {
+			if err := fssec.EnsurePrivateDir(dir); err != nil {
 				return nil, fmt.Errorf("create db directory: %w", err)
 			}
 		}
@@ -82,12 +108,16 @@ func Open(dbPath string) (*Store, error) {
 				_ = os.Remove(dbPath)
 				return nil, fmt.Errorf("close new db file: %w", closeErr)
 			}
-			if chmodErr := os.Chmod(dbPath, 0o600); chmodErr != nil {
+			if aclErr := fssec.RestrictFile(dbPath); aclErr != nil {
 				_ = os.Remove(dbPath)
-				return nil, fmt.Errorf("chmod new db file: %w", chmodErr)
+				return nil, fmt.Errorf("restrict new db file: %w", aclErr)
 			}
 		} else if !errors.Is(err, os.ErrExist) {
 			return nil, fmt.Errorf("create db file: %w", err)
+		} else {
+			if aclErr := fssec.RestrictFile(dbPath); aclErr != nil {
+				return nil, fmt.Errorf("restrict existing db file: %w", aclErr)
+			}
 		}
 	}
 
@@ -225,11 +255,22 @@ func (s *Store) InitOwner(o OwnerAuth) error {
 	if err != nil {
 		return err
 	}
+	var existing int
+	if err := s.db.QueryRow(`SELECT COUNT(1) FROM owner_auth WHERE id = 1`).Scan(&existing); err != nil {
+		return err
+	}
+	if existing > 0 {
+		return ErrOwnerAlreadyInitialized
+	}
+
 	_, err = s.db.Exec(
 		`INSERT INTO owner_auth (id, password_hash, totp_secret, vault_salt, owner_pubkey, recovery_hashes_json, jwt_secret)
 		 VALUES (1, ?, ?, ?, ?, ?, ?)`,
 		o.PasswordHash, o.TOTPSecret, o.VaultSalt, o.OwnerPubKey, string(recJSON), o.JWTSecret,
 	)
+	if err != nil && strings.Contains(strings.ToLower(err.Error()), "unique") {
+		return ErrOwnerAlreadyInitialized
+	}
 	return err
 }
 

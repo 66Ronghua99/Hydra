@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/66Ronghua99/Hydra/internal/fssec"
 )
 
 const maxSymlinkHops = 16
@@ -45,6 +47,7 @@ var defaultSecretDenyGlobs = []string{
 	".zsh_history",
 	".bash_history",
 	".sh_history",
+	"ntuser.dat*",
 }
 
 var defaultDeniedDirNameList = []string{
@@ -61,6 +64,14 @@ var defaultDeniedDirNameList = []string{
 	".gemini",
 	".omp",
 	".kimi-code",
+	"AppData/Roaming/Microsoft/Credentials",
+	"AppData/Roaming/Microsoft/Protect",
+	"AppData/Roaming/Microsoft/Vault",
+	"AppData/Local/Microsoft/Credentials",
+	"AppData/Local/Microsoft/Vault",
+	"AppData/Roaming/gnupg",
+	"AppData/Roaming/GitHub CLI",
+	"AppData/Roaming/gcloud",
 }
 
 var defaultDeniedDirNames = map[string]bool{
@@ -96,6 +107,14 @@ var defaultHomeDeniedRelPaths = []string{
 	".gemini",
 	".omp",
 	".kimi-code",
+	"AppData/Roaming/Microsoft/Credentials",
+	"AppData/Roaming/Microsoft/Protect",
+	"AppData/Roaming/Microsoft/Vault",
+	"AppData/Local/Microsoft/Credentials",
+	"AppData/Local/Microsoft/Vault",
+	"AppData/Roaming/gnupg",
+	"AppData/Roaming/GitHub CLI",
+	"AppData/Roaming/gcloud",
 }
 
 var defaultSystemDeniedPrefixes = []string{
@@ -114,6 +133,16 @@ var defaultDeniedSubpathList = []string{
 	".config/gh",
 	".config/gcloud",
 	"library/keychains",
+	"appdata/roaming/microsoft/credentials",
+	"appdata/roaming/microsoft/protect",
+	"appdata/roaming/microsoft/vault",
+	"appdata/local/microsoft/credentials",
+	"appdata/local/microsoft/vault",
+	"appdata/roaming/gnupg",
+	"appdata/roaming/github cli",
+	"appdata/roaming/gcloud",
+	"programdata/microsoft/crypto",
+	"programdata/ssh",
 }
 
 // DefaultSecretDenyGlobs returns a defensive copy of the expanded built-in
@@ -319,7 +348,7 @@ func (m *compiledSecretMatcher) matchRelPath(relPath string) bool {
 		}
 		return m.matchSegmentNormalized(seg)
 	}
-	norm := filepath.ToSlash(trimmed)
+	norm := strings.ReplaceAll(trimmed, "\\", "/")
 	norm = strings.TrimPrefix(norm, "./")
 	norm = strings.Trim(norm, "/")
 	if norm == "" || norm == "." {
@@ -399,6 +428,13 @@ func New(opts Options) *Policy {
 	roots := make([]string, 0, len(opts.AllowedRoots))
 	seenRoots := make(map[string]struct{}, len(opts.AllowedRoots))
 	for _, r := range opts.AllowedRoots {
+		if runtime.GOOS == "windows" {
+			if err := fssec.ValidateWindowsPathSyntax(strings.TrimSpace(r)); err != nil {
+				continue
+			}
+		} else if err := fssec.ValidateHostPathSyntax(strings.TrimSpace(r)); err != nil {
+			continue
+		}
 		resolved, err := resolveRootPath(r)
 		if err != nil {
 			continue
@@ -502,7 +538,32 @@ func buildHardDenyPaths(homeDir string, caseInsensitive bool) (all []string, sys
 	for _, sysPrefix := range defaultSystemDeniedPrefixes {
 		addWithCanonical(sysPrefix, true, false)
 	}
+	if runtime.GOOS == "windows" {
+		for _, winPrefix := range windowsSystemHardDenyPaths(os.Getenv) {
+			addWithCanonical(winPrefix, true, false)
+		}
+	}
 	return all, system, wtExempt
+}
+
+func windowsSystemHardDenyPaths(getenv func(string) string) []string {
+	sysRoot := strings.TrimSpace(getenv("SystemRoot"))
+	if sysRoot == "" {
+		sysRoot = `C:\Windows`
+	}
+	progData := strings.TrimSpace(getenv("ProgramData"))
+	if progData == "" {
+		progData = `C:\ProgramData`
+	}
+	joinWin := func(base, sub string) string {
+		base = strings.TrimRight(base, `\/`)
+		return base + `\` + sub
+	}
+	return []string{
+		sysRoot,
+		joinWin(progData, `Microsoft\Crypto`),
+		joinWin(progData, `ssh`),
+	}
 }
 
 // WithExtraSecretGlobs returns a copy of p with extra secret globs merged additively
@@ -576,6 +637,9 @@ func (p *Policy) IsHostHardDenied(target string) bool {
 	if trimmed == "" {
 		return false
 	}
+	if err := fssec.ValidateHostPathSyntax(trimmed); err != nil {
+		return true
+	}
 	abs, err := filepath.Abs(trimmed)
 	if err != nil {
 		return true
@@ -631,7 +695,13 @@ func (p *Policy) IsPathAllowed(target string) bool {
 		return false
 	}
 	trimmed := strings.TrimSpace(target)
-	if trimmed == "" || !filepath.IsAbs(trimmed) {
+	if trimmed == "" {
+		return false
+	}
+	if err := fssec.ValidateHostPathSyntax(trimmed); err != nil {
+		return false
+	}
+	if !filepath.IsAbs(trimmed) {
 		return false
 	}
 	abs := filepath.Clean(trimmed)
@@ -733,6 +803,9 @@ func (p *Policy) isSecretFile(absPath, root, managedRoot string) bool {
 	if trimmed == "" {
 		return true
 	}
+	if err := fssec.ValidateHostPathSyntax(trimmed); err != nil {
+		return true
+	}
 	abs, err := filepath.Abs(trimmed)
 	if err != nil {
 		return true
@@ -815,6 +888,14 @@ func (p *Policy) isSecretFile(absPath, root, managedRoot string) bool {
 			return true
 		}
 	}
+	// On Windows, EvalSymlinks also expands NTFS 8.3 short filenames (e.g. ID_RSA~1)
+	// to their canonical long names; re-check every segment of the resolved long path.
+	if canonical, err := filepath.EvalSymlinks(abs); err == nil {
+		cleanCanon := filepath.Clean(canonical)
+		if cleanCanon != abs && checkCandidate(cleanCanon) {
+			return true
+		}
+	}
 	return false
 }
 
@@ -833,9 +914,19 @@ func (p *Policy) IsWorktreePathAllowed(target string) bool {
 func IsWorktreePathAllowed(target, worktreeDir string) bool {
 	trimmed := strings.TrimSpace(target)
 	wt := strings.TrimSpace(worktreeDir)
-	if trimmed == "" || wt == "" || !filepath.IsAbs(trimmed) || !filepath.IsAbs(wt) {
+	if trimmed == "" || wt == "" {
 		return false
 	}
+	if err := fssec.ValidateHostPathSyntax(trimmed); err != nil {
+		return false
+	}
+	if err := fssec.ValidateHostPathSyntax(wt); err != nil {
+		return false
+	}
+	if !filepath.IsAbs(trimmed) || !filepath.IsAbs(wt) {
+		return false
+	}
+	caseInsensitive := runtime.GOOS == "darwin" || runtime.GOOS == "windows"
 	cleanPath := filepath.Clean(trimmed)
 	cleanWT := filepath.Clean(wt)
 
@@ -847,11 +938,11 @@ func IsWorktreePathAllowed(target, worktreeDir string) bool {
 	if overflowPath || resolvedPath == "" {
 		return false
 	}
-	if !isSameOrUnder(resolvedPath, resolvedWT, false) {
+	if !isSameOrUnder(resolvedPath, resolvedWT, caseInsensitive) {
 		return false
 	}
-	rel, err := filepath.Rel(resolvedWT, resolvedPath)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	rel, ok := relUnderRoot(resolvedWT, resolvedPath, caseInsensitive)
+	if !ok || rel == "." {
 		return false
 	}
 
@@ -859,18 +950,18 @@ func IsWorktreePathAllowed(target, worktreeDir string) bool {
 	// must resolve to resolvedWT without traversing extra symlinks or sensitive dirs
 	// (handles OS-level aliases like /var -> /private/var while rejecting ~/.ssh/link -> worktree).
 	relSuffix := string(filepath.Separator) + rel
-	if !strings.HasSuffix(cleanPath, relSuffix) {
+	if !hasPathSuffix(cleanPath, relSuffix, caseInsensitive) {
 		return false
 	}
-	basePrefix := strings.TrimSuffix(cleanPath, relSuffix)
+	basePrefix := cleanPath[:len(cleanPath)-len(relSuffix)]
 	if basePrefix == "" {
 		return false
 	}
 	resolvedPrefix, overflowPrefix := resolvePathWithHopCap(basePrefix, maxSymlinkHops)
-	if overflowPrefix || resolvedPrefix != resolvedWT {
+	if overflowPrefix || pathKey(resolvedPrefix, caseInsensitive) != pathKey(resolvedWT, caseInsensitive) {
 		return false
 	}
-	if info, statErr := os.Lstat(basePrefix); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
+	if info, statErr := os.Lstat(basePrefix); statErr == nil && fssec.IsReparseOrSymlink(info) {
 		return false
 	}
 	if !prefixSensitiveSegmentsMatch(basePrefix, resolvedWT) {
@@ -905,7 +996,7 @@ func IsWorktreePathAllowed(target, worktreeDir string) bool {
 			cur = filepath.Join(cur, seg)
 			info, statErr := os.Lstat(cur)
 			if statErr == nil {
-				if info.Mode()&os.ModeSymlink != 0 {
+				if fssec.IsReparseOrSymlink(info) {
 					return false
 				}
 				continue
@@ -1038,7 +1129,7 @@ func (p *Policy) IsManagedRootIngressAllowed(rawPath, managedRoot string) bool {
 	if overflowPrefix || pathKey(resolvedPrefix, p.caseInsensitive) != pathKey(resolvedMR, p.caseInsensitive) {
 		return false
 	}
-	if info, statErr := os.Lstat(basePrefix); statErr != nil || info.Mode()&os.ModeSymlink != 0 {
+	if info, statErr := os.Lstat(basePrefix); statErr != nil || fssec.IsReparseOrSymlink(info) {
 		return false
 	}
 	if !prefixSensitiveSegmentsMatch(basePrefix, resolvedMR) {
@@ -1130,7 +1221,7 @@ func walkSymlinkChain(cleanAbs string, maxHops int) ([]string, bool) {
 		var tail []string
 		followedSymlink := false
 		for {
-			if info, err := os.Lstat(cur); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			if info, err := os.Lstat(cur); err == nil && fssec.IsReparseOrSymlink(info) {
 				linkTarget, readErr := os.Readlink(cur)
 				if readErr != nil || strings.TrimSpace(linkTarget) == "" {
 					return nil, true
@@ -1183,6 +1274,9 @@ func pathKey(p string, caseInsensitive bool) string {
 func isSameOrUnder(candidate, root string, caseInsensitive bool) bool {
 	c := filepath.Clean(candidate)
 	r := filepath.Clean(root)
+	if vc, vr := filepath.VolumeName(c), filepath.VolumeName(r); (vc != "" || vr != "") && !strings.EqualFold(vc, vr) {
+		return false
+	}
 	if caseInsensitive {
 		c = strings.ToLower(c)
 		r = strings.ToLower(r)

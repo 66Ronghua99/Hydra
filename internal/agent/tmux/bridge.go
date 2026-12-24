@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -114,6 +115,9 @@ func (b *Bridge) InvalidateCache() {
 }
 
 func (b *Bridge) resolveTmuxPath() (string, bool) {
+	if runtime.GOOS == "windows" {
+		return "", false
+	}
 	now := b.now()
 	b.lookPathMu.Lock()
 	if b.lookPathChecked {

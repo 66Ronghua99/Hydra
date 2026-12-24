@@ -21,6 +21,7 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/agent/fspolicy"
 	"github.com/66Ronghua99/Hydra/internal/agent/hubdial"
 	"github.com/66Ronghua99/Hydra/internal/crypto"
+	"github.com/66Ronghua99/Hydra/internal/fssec"
 	"github.com/66Ronghua99/Hydra/internal/updater"
 	"gopkg.in/yaml.v3"
 )
@@ -293,6 +294,9 @@ func BuildRuntimeProxyEnv(netCfg updater.NetworkConfig, hubURL string) []string 
 }
 
 func DefaultAllowedRoots() []string {
+	if runtime.GOOS == "windows" {
+		return defaultEnrollAllowedRoots()
+	}
 	return []string{string(filepath.Separator)}
 }
 
@@ -344,6 +348,16 @@ var defaultDeniedSubpaths = []string{
 	"/.config/gh",
 	"/.config/gcloud",
 	"/library/keychains",
+	"/appdata/roaming/microsoft/credentials",
+	"/appdata/roaming/microsoft/protect",
+	"/appdata/roaming/microsoft/vault",
+	"/appdata/local/microsoft/credentials",
+	"/appdata/local/microsoft/vault",
+	"/appdata/roaming/gnupg",
+	"/appdata/roaming/github cli",
+	"/appdata/roaming/gcloud",
+	"/programdata/microsoft/crypto",
+	"/programdata/ssh",
 }
 
 // DefaultDeniedDirNames returns a defensive copy of built-in sensitive
@@ -637,55 +651,11 @@ func validateHubURL(rawURL string) (string, error) {
 }
 
 func ensureSecureDir(dir string) error {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	cleanDir := filepath.Clean(dir)
-	if cleanDir != "/" && cleanDir != "." && cleanDir != filepath.Clean(os.TempDir()) {
-		if err := os.Chmod(cleanDir, 0o700); err != nil {
-			return err
-		}
-	}
-	return nil
+	return fssec.EnsurePrivateDir(dir)
 }
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(path)
-	if err := ensureSecureDir(dir); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return fssec.WriteFileAtomic(path, data, perm)
 }
 
 // LoadMachineKey loads an existing Ed25519 machine keypair from keyPath.

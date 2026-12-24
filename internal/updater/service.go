@@ -136,6 +136,9 @@ func (u *Updater) resolveInstalledService() (label, serviceName string, ok bool,
 		}
 		return label, serviceName, false, fmt.Sprintf("Linux systemd %s unit %s not found; install the service first with %s", scope, unitFile, u.installScriptHint())
 
+	case "windows":
+		return label, serviceName, false, "self-update on Windows is managed by Hydra Desktop"
+
 	default:
 		return label, serviceName, false, fmt.Sprintf("self-update is only supported on macOS (launchd) and Linux (systemd), got %s", runtime.GOOS)
 	}

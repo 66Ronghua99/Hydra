@@ -8,7 +8,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+
+	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
+	"github.com/66Ronghua99/Hydra/internal/fssec"
 )
 
 const maxGitDirFileBytes = 64 << 10 // 64 KiB
@@ -30,24 +34,43 @@ var strippedGitEnvKeys = map[string]bool{
 	"GIT_CEILING_DIRECTORIES":          true,
 	"GIT_TERMINAL_PROMPT":              true,
 	"GIT_ASKPASS":                      true,
+	"GCM_INTERACTIVE":                  true,
 }
 
-var safeGitConfigFlags = []string{
-	"-c", "core.fsmonitor=false",
-	"-c", "diff.external=",
-	"-c", "core.hooksPath=/dev/null",
-	"-c", "filter.lfs.clean=",
-	"-c", "filter.lfs.smudge=",
-	"-c", "protocol.ext.allow=never",
+func safeGitConfigFlagsForOS(goos string) []string {
+	hooksPath := "/dev/null"
+	if goos == "windows" {
+		hooksPath = "NUL"
+	}
+	return []string{
+		"-c", "core.fsmonitor=false",
+		"-c", "diff.external=",
+		"-c", "core.hooksPath=" + hooksPath,
+		"-c", "filter.lfs.clean=",
+		"-c", "filter.lfs.smudge=",
+		"-c", "protocol.ext.allow=never",
+	}
+}
+
+func safeGitAskpassForOS(goos string) string {
+	if goos == "windows" {
+		return ""
+	}
+	return "/bin/false"
 }
 
 // SafeGitEnv returns a sanitized copy of baseEnv with dangerous GIT_* override
-// variables stripped and GIT_TERMINAL_PROMPT=0 + GIT_ASKPASS=/bin/false enforced.
+// variables stripped and GIT_TERMINAL_PROMPT=0, GCM_INTERACTIVE=never, and
+// OS-appropriate GIT_ASKPASS enforced.
 func SafeGitEnv(baseEnv []string) []string {
+	return safeGitEnvForOS(baseEnv, runtime.GOOS)
+}
+
+func safeGitEnvForOS(baseEnv []string, goos string) []string {
 	if baseEnv == nil {
 		baseEnv = os.Environ()
 	}
-	out := make([]string, 0, len(baseEnv)+2)
+	out := make([]string, 0, len(baseEnv)+3)
 	for _, kv := range baseEnv {
 		key, _, ok := strings.Cut(kv, "=")
 		if !ok {
@@ -60,7 +83,8 @@ func SafeGitEnv(baseEnv []string) []string {
 	}
 	out = append(out,
 		"GIT_TERMINAL_PROMPT=0",
-		"GIT_ASKPASS=/bin/false",
+		"GCM_INTERACTIVE=never",
+		"GIT_ASKPASS="+safeGitAskpassForOS(goos),
 	)
 	return out
 }
@@ -69,8 +93,13 @@ func SafeGitEnv(baseEnv []string) []string {
 // untrusted repositories cannot invoke fsmonitor, external diff, hooks, LFS
 // filters, or ext:: protocol commands.
 func SafeGitArgs(args ...string) []string {
-	out := make([]string, 0, len(safeGitConfigFlags)+len(args))
-	out = append(out, safeGitConfigFlags...)
+	return safeGitArgsForOS(runtime.GOOS, args...)
+}
+
+func safeGitArgsForOS(goos string, args ...string) []string {
+	flags := safeGitConfigFlagsForOS(goos)
+	out := make([]string, 0, len(flags)+len(args))
+	out = append(out, flags...)
 	out = append(out, args...)
 	return out
 }
@@ -100,6 +129,9 @@ func validateGitDir(repoRoot string, allowedWorktreeRoot string, p *Policy) (str
 	rawRepo := strings.TrimSpace(repoRoot)
 	if rawRepo == "" {
 		return "", fmt.Errorf("repoRoot is required")
+	}
+	if err := fssec.ValidateHostPathSyntax(rawRepo); err != nil {
+		return "", fmt.Errorf("unsafe repoRoot: %w", err)
 	}
 	absRepo, err := filepath.Abs(rawRepo)
 	if err != nil {
@@ -200,7 +232,7 @@ func validateGitDir(repoRoot string, allowedWorktreeRoot string, p *Policy) (str
 		return "", fmt.Errorf("stat .git: %w", err)
 	}
 	gitFilePath := dotGit
-	if info.Mode()&os.ModeSymlink != 0 {
+	if fssec.IsReparseOrSymlink(info) {
 		resolvedLink, err := filepath.EvalSymlinks(dotGit)
 		if err != nil {
 			return "", fmt.Errorf("resolve .git symlink: %w", err)
@@ -379,12 +411,53 @@ func (p *Policy) SafeGitCommandWithinManagedRoot(ctx context.Context, repoRoot s
 	return safeGitCommand(ctx, repoRoot, allowedRoot, p, extraEnv, args...)
 }
 
+func resolveTrustedGitBinary() (string, error) {
+	if runtime.GOOS == "windows" {
+		var candidates []string
+		for _, envKey := range []string{"ProgramFiles", "ProgramFiles(x86)"} {
+			if base := strings.TrimSpace(os.Getenv(envKey)); base != "" {
+				candidates = append(candidates,
+					filepath.Join(base, "Git", "cmd", "git.exe"),
+					filepath.Join(base, "Git", "bin", "git.exe"),
+				)
+			}
+		}
+		if pathEnv, ok := procutil.LookupEnv(os.Environ(), "PATH"); ok {
+			for _, dir := range filepath.SplitList(pathEnv) {
+				if dir == "" || dir[0] == '\\' || dir[0] == '/' {
+					continue
+				}
+				if fssec.ValidateWindowsPathSyntax(dir) != nil {
+					continue
+				}
+				candidates = append(candidates, filepath.Join(dir, "git.exe"))
+			}
+		}
+		for _, c := range candidates {
+			if procutil.IsWindowsNativeExe(c) && procutil.IsRunnableBinary(c) {
+				return c, nil
+			}
+		}
+		return "", fmt.Errorf("trusted git.exe not found in Program Files or absolute PATH")
+	}
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		return "", err
+	}
+	return gitBin, nil
+}
+
 func safeGitCommand(ctx context.Context, repoRoot string, allowedWorktreeRoot string, p *Policy, extraEnv []string, args ...string) (*exec.Cmd, error) {
 	realRepo, err := validateGitDir(repoRoot, allowedWorktreeRoot, p)
 	if err != nil {
 		return nil, err
 	}
-	cmd := exec.CommandContext(ctx, "git", SafeGitArgs(args...)...)
+	gitBin, err := resolveTrustedGitBinary()
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(ctx, gitBin, SafeGitArgs(args...)...)
+	procutil.ConfigureNoWindow(cmd)
 	cmd.Dir = realRepo
 	env := SafeGitEnv(os.Environ())
 	if parent := filepath.Dir(realRepo); parent != realRepo {
