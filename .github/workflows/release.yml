@@ -125,9 +125,13 @@ jobs:
         run: pnpm --dir desktop build
 
       - name: Rust clippy (-D warnings)
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
         run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
 
       - name: Rust unit tests
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
         run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
 
       - name: Package desktop companion (${{ matrix.platform }})
@@ -141,9 +145,143 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  build-desktop-windows:
+    name: Build Desktop Self-Contained (windows-amd64)
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Install workspace dependencies & build embedded Web UI
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm --dir web build
+
+      - name: Native Windows Go security & runtime tests
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+        run: |
+          set -euo pipefail
+          go test \
+            ./internal/fssec/... \
+            ./internal/hub/store/... \
+            ./internal/agent/store/... \
+            ./internal/agent/config/... \
+            ./internal/agent/guard/... \
+            ./internal/agent/procutil/... \
+            ./internal/agent/fspolicy/... \
+            ./internal/agent/files/... \
+            ./internal/agent/runtime \
+            ./internal/agent/adapters/... \
+            ./internal/agent/accounts/... \
+            ./internal/tailscale/... \
+            ./internal/agent/hubdial/... \
+            ./cmd/hub/...
+
+      - name: Build bundled Windows sidecars (hydra-hub & hydra-agent-server)
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          SEMVER_RE='^v[0-9]+\.[0-9]+\.[0-9]+$'
+          if [[ "${REF_TYPE}" == "tag" ]]; then
+            VERSION="${REF_NAME}"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            VERSION="${INPUT_TAG}"
+          else
+            NEXT="$(./scripts/next-semver.sh)"
+            VERSION="${NEXT#ALREADY_TAGGED=}"
+          fi
+          if [[ ! "${VERSION}" =~ ${SEMVER_RE} ]]; then
+            echo "Error: resolved release version '${VERSION}' is not valid SemVer" >&2
+            exit 1
+          fi
+
+          COMMIT="$(git rev-parse HEAD)"
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          VERSION_PKG="github.com/66Ronghua99/Hydra/internal/version"
+          LDFLAGS="-s -w -X ${VERSION_PKG}.Version=${VERSION} -X ${VERSION_PKG}.Channel=release -X ${VERSION_PKG}.Commit=${COMMIT} -X ${VERSION_PKG}.BuildTime=${BUILD_TIME}"
+
+          mkdir -p desktop/src-tauri/binaries
+          rm -f desktop/src-tauri/binaries/*.exe
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
+            go build -trimpath -ldflags "${LDFLAGS}" \
+            -o desktop/src-tauri/binaries/hydra-hub-x86_64-pc-windows-msvc.exe \
+            ./cmd/hub
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
+            go build -trimpath -ldflags "${LDFLAGS}" \
+            -o desktop/src-tauri/binaries/hydra-agent-server-x86_64-pc-windows-msvc.exe \
+            ./cmd/agent-server
+          ls -lh desktop/src-tauri/binaries/
+
+      - name: Install, test & build desktop frontend
+        run: |
+          set -euo pipefail
+          pnpm --dir desktop install --frozen-lockfile
+          pnpm --dir desktop test
+          pnpm --dir desktop build
+
+      - name: Rust clippy (-D warnings)
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+        run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Rust unit tests
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+        run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
+
+      - name: Package self-contained Windows NSIS installer
+        run: ./scripts/package-desktop.sh --out dist/desktop
+
+      - name: Upload Windows desktop artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-companion-windows-amd64
+          path: dist/desktop/
+          if-no-files-found: error
+          retention-days: 1
+
   publish-release:
     name: Build & Publish Immutable GitHub Release
-    needs: [test, build-desktop]
+    needs: [test, build-desktop, build-desktop-windows]
     if: github.repository == '66Ronghua99/Hydra'
     runs-on: ubuntu-latest
     permissions:
@@ -275,7 +413,8 @@ jobs:
           for req in \
             hydra-companion-darwin-arm64.dmg \
             hydra-companion-darwin-arm64.app.tar.gz \
-            hydra-companion-linux-amd64.deb; do
+            hydra-companion-linux-amd64.deb \
+            hydra-windows-amd64-setup.exe; do
             if [[ ! -s "${req}" ]]; then
               echo "Error: missing required desktop package '${req}'" >&2
               exit 1
@@ -315,6 +454,7 @@ jobs:
             dist/desktop-all/hydra-companion-darwin-arm64.dmg \
             dist/desktop-all/hydra-companion-darwin-arm64.app.tar.gz \
             dist/desktop-all/hydra-companion-linux-amd64.deb \
+            dist/desktop-all/hydra-windows-amd64-setup.exe \
             dist/desktop-all/hydra-companion-checksums.txt \
             --title "Hydra ${TAG}" \
             --notes-file "${NOTES_FILE}" \

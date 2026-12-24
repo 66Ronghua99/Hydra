@@ -10,8 +10,10 @@ use url::Url;
 use crate::config::ensure_private_config_dir;
 use crate::security::{
     has_control_chars, hydra_home_dir, is_loopback_host, is_sandboxed_service_env,
-    normalize_hub_origin, sanitized_command, validate_cli_arg,
+    normalize_hub_origin, validate_cli_arg,
 };
+#[cfg(unix)]
+use crate::security::sanitized_command;
 use crate::system::{augmented_search_dirs, find_hydra_binary, ServiceStatus};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

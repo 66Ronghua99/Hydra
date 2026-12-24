@@ -514,7 +514,7 @@ pub fn find_tailscale_binary() -> Option<PathBuf> {
                 }
             }
         }
-        return None;
+        None
     }
 
     #[cfg(not(windows))]
@@ -608,17 +608,14 @@ fn is_executable(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
     }
 }
 
@@ -1328,7 +1325,10 @@ mod tests {
             tailscale_socket: None,
         })
         .unwrap_err();
-        assert!(err.contains("unrestricted filesystem root"));
+        assert!(
+            err.contains("unrestricted filesystem root") || err.contains("driveless path"),
+            "unexpected root rejection error: {err}"
+        );
 
         let http_err = enroll_worker(WorkerEnrollRequest {
             hub_url: "http://100.64.0.1:8080".to_string(),
@@ -1404,6 +1404,7 @@ mod tests {
         assert!(sock_unbound_err.contains("tailscale_socket is only permitted"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_parse_launchd_plist_extracts_path_and_program_parent() {
         let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -1431,6 +1432,7 @@ mod tests {
         assert!(dirs.contains(&PathBuf::from("/Users/alice/codes/Hydra/bin")));
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_parse_systemd_unit_extracts_path_and_execstart_parent() {
         let unit = r#"[Unit]
@@ -1449,6 +1451,7 @@ Restart=always
         assert!(dirs.contains(&PathBuf::from("/home/alice/src/Hydra/bin")));
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_augmented_search_dirs_discovers_nonstandard_bins_and_rejects_symlinks() {
         use std::time::{SystemTime, UNIX_EPOCH};

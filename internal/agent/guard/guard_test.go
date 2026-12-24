@@ -578,13 +578,38 @@ func TestGuardRootFilesystemBlocksSensitiveDirectories(t *testing.T) {
 		t.Fatalf("symlink to .ssh: %v", err)
 	}
 
-	roots := config.DefaultAllowedRoots()
+	sysBlocked := "/etc"
 	if runtime.GOOS == "windows" {
+		sysBlocked = os.Getenv("SystemRoot")
+		if sysBlocked == "" {
+			sysBlocked = `C:\Windows`
+		}
 		vol := filepath.VolumeName(base)
 		if vol == "" {
 			vol = "C:"
 		}
-		roots = []string{vol + `\`}
+		// [W-FS-1]: Windows drive roots (e.g. C:\) are rejected fail-closed and never become unrestricted roots.
+		gDrive, err := New(&config.Config{
+			MachineID:    "m_root_drive",
+			OwnerPubKey:  crypto.EncodePublicKey(ownerPub),
+			Mode:         config.ModeControl,
+			AllowedRoots: []string{vol + `\`},
+			EnabledCLIs:  []string{"codex"},
+		}, "")
+		if err != nil {
+			t.Fatalf("New drive-root guard: %v", err)
+		}
+		if gDrive.FSPolicy().HasUnrestrictedRoot() {
+			t.Fatalf("expected FSPolicy().HasUnrestrictedRoot() == false on Windows drive root")
+		}
+		if gDrive.IsPathAllowed(sysBlocked) || gDrive.IsPathAllowed(sshDir) {
+			t.Fatalf("expected sensitive paths blocked under rejected Windows drive root")
+		}
+	}
+
+	roots := config.DefaultAllowedRoots()
+	if runtime.GOOS == "windows" {
+		roots = []string{base}
 	}
 	g, err := New(&config.Config{
 		MachineID:    "m_root",
@@ -600,27 +625,20 @@ func TestGuardRootFilesystemBlocksSensitiveDirectories(t *testing.T) {
 	if g.FSPolicy() == nil {
 		t.Fatalf("expected Guard.FSPolicy() to be non-nil")
 	}
-	if !g.FSPolicy().HasUnrestrictedRoot() {
+	if runtime.GOOS != "windows" && !g.FSPolicy().HasUnrestrictedRoot() {
 		t.Fatalf("expected FSPolicy().HasUnrestrictedRoot() == true under '/'")
 	}
 
 	if !g.IsPathAllowed(projDir) {
-		t.Fatalf("expected normal directory %s allowed under '/'", projDir)
+		t.Fatalf("expected normal directory %s allowed", projDir)
 	}
 	if !g.IsPathAllowed(repoHydraBots) {
-		t.Fatalf("expected repo .hydra/bots directory %s allowed under '/'", repoHydraBots)
+		t.Fatalf("expected repo .hydra/bots directory %s allowed", repoHydraBots)
 	}
 	if rpcErr := g.ValidateCLIAndPath("codex", projDir); rpcErr != nil {
 		t.Fatalf("expected ValidateCLIAndPath to allow %s, got %v", projDir, rpcErr)
 	}
 
-	sysBlocked := "/etc"
-	if runtime.GOOS == "windows" {
-		sysBlocked = os.Getenv("SystemRoot")
-		if sysBlocked == "" {
-			sysBlocked = `C:\Windows`
-		}
-	}
 	for _, blocked := range []string{sshDir, hydraDir, actrlDir, linkToSSH, sysBlocked} {
 		if g.IsPathAllowed(blocked) {
 			t.Fatalf("expected host sensitive path %q to be blocked under '/'", blocked)

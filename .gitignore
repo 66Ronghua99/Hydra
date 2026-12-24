@@ -39,6 +39,8 @@ desktop/dist/
 desktop/node_modules/
 desktop/src-tauri/target/
 desktop/src-tauri/gen/
+desktop/src-tauri/binaries/*
+!desktop/src-tauri/binaries/.gitkeep
 
 # OS & editor junk
 .DS_Store

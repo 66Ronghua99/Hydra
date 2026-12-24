@@ -21,7 +21,8 @@ jobs:
     permissions:
       contents: read
     outputs:
-      desktop: ${{ steps.detect.outputs.desktop }}
+      desktop_unix: ${{ steps.detect.outputs.desktop_unix }}
+      desktop_windows: ${{ steps.detect.outputs.desktop_windows }}
     steps:
       - name: Checkout repository (full history)
         uses: actions/checkout@v4
@@ -39,40 +40,60 @@ jobs:
           CURRENT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          desktop="true"
+          desktop_unix="true"
+          desktop_windows="true"
+
+          UNIX_PATHS=(desktop/ scripts/package-desktop.sh)
+          WIN_PATHS=(
+            cmd/
+            internal/
+            web/
+            packages/protocol-ts/
+            go.mod
+            go.sum
+            desktop/
+            scripts/package-desktop.sh
+            scripts/package-desktop.ps1
+            .github/workflows/ci.yml
+          )
 
           if [[ "${EVENT_NAME}" == "push" && "${REF_NAME}" == "main" ]]; then
-            desktop="true"
+            desktop_unix="true"
+            desktop_windows="true"
           elif [[ "${EVENT_NAME}" == "pull_request" ]]; then
             if [[ -z "${BASE_SHA}" || -z "${HEAD_SHA}" ]] \
               || ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null \
               || ! git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
-              desktop="true"
-            elif changed="$(git diff --name-only "${BASE_SHA}...${HEAD_SHA}" -- desktop/ scripts/package-desktop.sh 2>/dev/null)"; then
-              if [[ -n "${changed}" ]]; then
-                desktop="true"
-              else
-                desktop="false"
-              fi
+              desktop_unix="true"
+              desktop_windows="true"
             else
-              desktop="true"
+              if changed_unix="$(git diff --name-only "${BASE_SHA}...${HEAD_SHA}" -- "${UNIX_PATHS[@]}" 2>/dev/null)"; then
+                [[ -n "${changed_unix}" ]] && desktop_unix="true" || desktop_unix="false"
+              else
+                desktop_unix="true"
+              fi
+              if changed_win="$(git diff --name-only "${BASE_SHA}...${HEAD_SHA}" -- "${WIN_PATHS[@]}" 2>/dev/null)"; then
+                [[ -n "${changed_win}" ]] && desktop_windows="true" || desktop_windows="false"
+              else
+                desktop_windows="true"
+              fi
             fi
           elif [[ "${EVENT_NAME}" == "push" ]]; then
             if [[ -z "${BEFORE_SHA}" || "${BEFORE_SHA}" == "0000000000000000000000000000000000000000" ]] \
               || ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
-              desktop="true"
+              desktop_unix="true"
+              desktop_windows="true"
             else
-              changed="$(git diff --name-only "${BEFORE_SHA}" "${CURRENT_SHA}" -- desktop/ scripts/package-desktop.sh)"
-              if [[ -n "${changed}" ]]; then
-                desktop="true"
-              else
-                desktop="false"
-              fi
+              changed_unix="$(git diff --name-only "${BEFORE_SHA}" "${CURRENT_SHA}" -- "${UNIX_PATHS[@]}")"
+              [[ -n "${changed_unix}" ]] && desktop_unix="true" || desktop_unix="false"
+              changed_win="$(git diff --name-only "${BEFORE_SHA}" "${CURRENT_SHA}" -- "${WIN_PATHS[@]}")"
+              [[ -n "${changed_win}" ]] && desktop_windows="true" || desktop_windows="false"
             fi
           fi
 
-          echo "desktop=${desktop}" >> "${GITHUB_OUTPUT}"
-          echo "Desktop Companion checks required: ${desktop}"
+          echo "desktop_unix=${desktop_unix}" >> "${GITHUB_OUTPUT}"
+          echo "desktop_windows=${desktop_windows}" >> "${GITHUB_OUTPUT}"
+          echo "Desktop Companion checks required: unix=${desktop_unix}, windows=${desktop_windows}"
 
   test:
     name: Go & TypeScript Verification
@@ -186,7 +207,7 @@ jobs:
   desktop:
     name: Desktop Companion (${{ matrix.os }})
     needs: [changes]
-    if: needs.changes.outputs.desktop == 'true'
+    if: needs.changes.outputs.desktop_unix == 'true'
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -245,9 +266,13 @@ jobs:
         run: pnpm --dir desktop build
 
       - name: Rust clippy (-D warnings)
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
         run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
 
       - name: Rust unit tests
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
         run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
 
       - name: Package desktop companion (${{ matrix.platform }})
@@ -255,3 +280,117 @@ jobs:
           ./scripts/package-desktop.sh --out dist/desktop
           ls -lh dist/desktop
           cat dist/desktop/checksums-${{ matrix.platform }}.sha256
+
+  desktop-windows:
+    name: Desktop Self-Contained (windows-amd64)
+    needs: [changes]
+    if: needs.changes.outputs.desktop_windows == 'true'
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Install workspace dependencies & build embedded Web UI
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm --dir web build
+
+      - name: Native Windows Go security & runtime tests
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+        run: |
+          set -euo pipefail
+          go test \
+            ./internal/fssec/... \
+            ./internal/hub/store/... \
+            ./internal/agent/store/... \
+            ./internal/agent/config/... \
+            ./internal/agent/guard/... \
+            ./internal/agent/procutil/... \
+            ./internal/agent/fspolicy/... \
+            ./internal/agent/files/... \
+            ./internal/agent/runtime \
+            ./internal/agent/adapters/... \
+            ./internal/agent/accounts/... \
+            ./internal/tailscale/... \
+            ./internal/agent/hubdial/... \
+            ./cmd/hub/...
+
+      - name: Build bundled Windows sidecars (hydra-hub & hydra-agent-server)
+        run: |
+          set -euo pipefail
+          COMMIT="$(git rev-parse HEAD)"
+          SHORT_SHA="${COMMIT:0:7}"
+          VERSION="ci-$(date -u +%Y%m%d)-${SHORT_SHA}"
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          VERSION_PKG="github.com/66Ronghua99/Hydra/internal/version"
+          LDFLAGS="-s -w -X ${VERSION_PKG}.Version=${VERSION} -X ${VERSION_PKG}.Channel=dev -X ${VERSION_PKG}.Commit=${COMMIT} -X ${VERSION_PKG}.BuildTime=${BUILD_TIME}"
+
+          mkdir -p desktop/src-tauri/binaries
+          rm -f desktop/src-tauri/binaries/*.exe
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
+            go build -trimpath -ldflags "${LDFLAGS}" \
+            -o desktop/src-tauri/binaries/hydra-hub-x86_64-pc-windows-msvc.exe \
+            ./cmd/hub
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
+            go build -trimpath -ldflags "${LDFLAGS}" \
+            -o desktop/src-tauri/binaries/hydra-agent-server-x86_64-pc-windows-msvc.exe \
+            ./cmd/agent-server
+          ls -lh desktop/src-tauri/binaries/
+
+      - name: Install, test & build desktop frontend
+        run: |
+          set -euo pipefail
+          pnpm --dir desktop install --frozen-lockfile
+          pnpm --dir desktop test
+          pnpm --dir desktop build
+
+      - name: Rust clippy (-D warnings)
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+        run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Rust unit tests
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+        run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
+
+      - name: Package self-contained Windows NSIS installer
+        run: |
+          set -euo pipefail
+          ./scripts/package-desktop.sh --out dist/desktop
+          ls -lh dist/desktop
+          cat dist/desktop/checksums-windows-amd64.sha256

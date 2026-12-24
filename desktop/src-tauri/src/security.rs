@@ -287,7 +287,7 @@ pub fn is_temp_sandbox_path(path: &Path) -> bool {
 fn resolve_real_login_home() -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        return crate::win_api::resolve_windows_profile_dir();
+        crate::win_api::resolve_windows_profile_dir()
     }
     #[cfg(not(windows))]
     {
@@ -960,7 +960,7 @@ pub fn validate_allowed_root(raw: &str) -> Result<String, String> {
     let out = canonical.to_string_lossy().into_owned();
     #[cfg(windows)]
     {
-        return normalize_canonical_windows_root(&out);
+        normalize_canonical_windows_root(&out)
     }
     #[cfg(not(windows))]
     {
@@ -1025,7 +1025,7 @@ pub fn open_validated_url_in_browser(validated_url: &str) -> Result<(), String> 
     }
     #[cfg(target_os = "windows")]
     {
-        return crate::win_api::open_url_shell_execute(validated_url);
+        crate::win_api::open_url_shell_execute(validated_url)
     }
     #[cfg(target_os = "macos")]
     let opener = Path::new("/usr/bin/open");
@@ -1076,7 +1076,7 @@ pub fn open_hydra_logs_dir(hydra_dir: &Path) -> Result<String, String> {
 
     #[cfg(target_os = "windows")]
     {
-        return crate::win_api::open_dir_explorer(&logs_dir);
+        crate::win_api::open_dir_explorer(&logs_dir)
     }
     #[cfg(target_os = "macos")]
     let opener = Path::new("/usr/bin/open");

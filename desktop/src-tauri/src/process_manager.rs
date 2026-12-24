@@ -1026,7 +1026,8 @@ mod tests {
         let log_path = dir.join("logs").join("hub.log");
         fs::create_dir_all(log_path.parent().unwrap()).unwrap();
         fs::write(&log_path, vec![b'x'; 256]).unwrap();
-        let _f = open_rotated_log_file(&log_path, 128).unwrap();
+        let f = open_rotated_log_file(&log_path, 128).unwrap();
+        drop(f);
         assert!(log_path.with_extension("1.log").is_file());
         assert_eq!(fs::metadata(&log_path).unwrap().len(), 0);
 

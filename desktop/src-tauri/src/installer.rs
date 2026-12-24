@@ -867,7 +867,12 @@ fn smoke_test_binary(bin_path: &Path, name: &str) -> Result<String, String> {
     Ok(stdout)
 }
 
-fn atomic_install_file(src: &Path, dest_dir: &Path, name: &str, mode: u32) -> Result<PathBuf, String> {
+fn atomic_install_file(
+    src: &Path,
+    dest_dir: &Path,
+    name: &str,
+    #[allow(unused_variables)] mode: u32,
+) -> Result<PathBuf, String> {
     if let Ok(meta) = fs::symlink_metadata(dest_dir) {
         if is_reparse_or_symlink(&meta) || !meta.is_dir() {
             return Err(format!(
@@ -1188,6 +1193,7 @@ pub(crate) fn check_companion_update_with_runtime(
 
 /// Verifies after symlink creation that a symlink (even if chained or dangling) resolves strictly
 /// within `canon_bundle_root` and never escapes outside the `.app` bundle.
+#[cfg(unix)]
 fn verify_symlink_stays_inside_bundle(
     canon_bundle_root: &Path,
     link_path: &Path,
@@ -1430,6 +1436,7 @@ pub(crate) fn extract_verified_macos_app_bundle_with_limit(
                 {
                     found_macos_exec = true;
                 }
+                #[allow(unused_variables)]
                 let mode = entry.header().mode().unwrap_or(0o644) & 0o777;
                 let mut out_file = OpenOptions::new()
                     .write(true)
@@ -1521,12 +1528,13 @@ pub(crate) fn extract_verified_macos_app_bundle_with_limit(
     if bundle_meta.file_type().is_symlink() || !bundle_meta.is_dir() {
         return Err("Extracted 'Hydra Companion.app' is not a regular directory".to_string());
     }
+    #[cfg(unix)]
     let canon_bundle_root = fs::canonicalize(&bundle_dir)
         .map_err(|e| format!("Canonicalize extracted app bundle: {e}"))?;
 
     // Phase 2: create symlinks ONLY under verified real (non-symlink) parent directories
     // at non-existent destinations, then physically verify every symlink stays inside bundle.
-    for (rel_path, dest_path, link_target) in &pending_symlinks {
+    for (rel_path, dest_path, _link_target) in &pending_symlinks {
         if let Some(rel_parent) = rel_path.parent() {
             assert_no_symlink_components_under(extract_dir, rel_parent)?;
         }
@@ -1545,13 +1553,14 @@ pub(crate) fn extract_verified_macos_app_bundle_with_limit(
         }
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(link_target, dest_path)
+            std::os::unix::fs::symlink(_link_target, dest_path)
                 .map_err(|e| format!("Create symlink '{}': {e}", dest_path.display()))?;
         }
     }
 
     // Also verify NO Phase-1 regular/dir file collided under any symlink path, and verify every
     // symlink target (including chained symlinks) stays physically inside `canon_bundle_root`.
+    #[cfg(unix)]
     for (_, dest_path, _) in &pending_symlinks {
         verify_symlink_stays_inside_bundle(&canon_bundle_root, dest_path)?;
     }
@@ -1867,6 +1876,7 @@ mod tests {
         (format!("http://{addr}"), handle)
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_install_hydra_binaries_happy_path_and_sha256_mismatch_and_tar_traversal() {
         let fake_agent = b"#!/bin/sh\necho 'hydra agent-server v0.2.0'\nexit 0\n";
@@ -2191,77 +2201,80 @@ mod tests {
         fs::create_dir_all(&ex).unwrap();
         assert!(extract_verified_macos_app_bundle(&evil_path, &ex).is_err());
 
-        // 5. Must Fix 1: Reject chained relative symlink escapes (both shallow & deep chains that
-        //    would pass naive lexical depth checks) AND verify zero files written outside extract_dir.
-        for chained_entries in [
-            vec![
-                ("Hydra Companion.app", EntryType::Directory, b"".as_slice(), None),
-                ("Hydra Companion.app/Contents", EntryType::Directory, b"".as_slice(), None),
-                ("Hydra Companion.app/Contents/MacOS", EntryType::Directory, b"".as_slice(), None),
-                (
-                    "Hydra Companion.app/Contents/MacOS/hydra-companion",
-                    EntryType::Regular,
-                    b"bin".as_slice(),
-                    None,
-                ),
-                ("Hydra Companion.app/A", EntryType::Directory, b"".as_slice(), None),
-                ("Hydra Companion.app/A/B", EntryType::Symlink, b"".as_slice(), Some("../..")),
-                ("Hydra Companion.app/A/B/escape", EntryType::Symlink, b"".as_slice(), Some("../..")),
-                ("Hydra Companion.app/A/B/escape/pwned", EntryType::Regular, b"pwned".as_slice(), None),
-            ],
-            vec![
-                ("Hydra Companion.app", EntryType::Directory, b"".as_slice(), None),
-                ("Hydra Companion.app/Contents", EntryType::Directory, b"".as_slice(), None),
-                ("Hydra Companion.app/Contents/MacOS", EntryType::Directory, b"".as_slice(), None),
-                (
-                    "Hydra Companion.app/Contents/MacOS/hydra-companion",
-                    EntryType::Regular,
-                    b"bin".as_slice(),
-                    None,
-                ),
-                ("Hydra Companion.app/A", EntryType::Directory, b"".as_slice(), None),
-                ("Hydra Companion.app/A/B", EntryType::Directory, b"".as_slice(), None),
-                ("Hydra Companion.app/A/B/C", EntryType::Symlink, b"".as_slice(), Some("../..")),
-                ("Hydra Companion.app/A/B/C/escape", EntryType::Symlink, b"".as_slice(), Some("../..")),
-                ("Hydra Companion.app/A/B/C/escape/pwned", EntryType::Regular, b"pwned".as_slice(), None),
-            ],
-        ] {
-            let chained_tar = build_tar_gz(&chained_entries);
-            let chained_outer = stage.join(format!("chained-outer-{}", sha256_bytes(&chained_tar)));
-            let chained_ex = chained_outer.join("extract");
-            fs::create_dir_all(&chained_ex).unwrap();
-            let chained_path = stage.join(format!("chained-{}.tar.gz", sha256_bytes(&chained_tar)));
-            fs::write(&chained_path, &chained_tar).unwrap();
-            assert!(
-                extract_verified_macos_app_bundle(&chained_path, &chained_ex).is_err(),
-                "chained relative symlink escape must be rejected"
-            );
-            assert!(
-                !chained_outer.join("pwned").exists() && !stage.join("pwned").exists(),
-                "zero files may be written outside extract_dir"
-            );
-        }
+        // 5. Must Fix 1 (Unix POSIX symlink verification): Reject chained relative symlink escapes
+        //    AND verify legitimate internal relative symlink inside macOS bundle succeeds.
+        #[cfg(unix)]
+        {
+            for chained_entries in [
+                vec![
+                    ("Hydra Companion.app", EntryType::Directory, b"".as_slice(), None),
+                    ("Hydra Companion.app/Contents", EntryType::Directory, b"".as_slice(), None),
+                    ("Hydra Companion.app/Contents/MacOS", EntryType::Directory, b"".as_slice(), None),
+                    (
+                        "Hydra Companion.app/Contents/MacOS/hydra-companion",
+                        EntryType::Regular,
+                        b"bin".as_slice(),
+                        None,
+                    ),
+                    ("Hydra Companion.app/A", EntryType::Directory, b"".as_slice(), None),
+                    ("Hydra Companion.app/A/B", EntryType::Symlink, b"".as_slice(), Some("../..")),
+                    ("Hydra Companion.app/A/B/escape", EntryType::Symlink, b"".as_slice(), Some("../..")),
+                    ("Hydra Companion.app/A/B/escape/pwned", EntryType::Regular, b"pwned".as_slice(), None),
+                ],
+                vec![
+                    ("Hydra Companion.app", EntryType::Directory, b"".as_slice(), None),
+                    ("Hydra Companion.app/Contents", EntryType::Directory, b"".as_slice(), None),
+                    ("Hydra Companion.app/Contents/MacOS", EntryType::Directory, b"".as_slice(), None),
+                    (
+                        "Hydra Companion.app/Contents/MacOS/hydra-companion",
+                        EntryType::Regular,
+                        b"bin".as_slice(),
+                        None,
+                    ),
+                    ("Hydra Companion.app/A", EntryType::Directory, b"".as_slice(), None),
+                    ("Hydra Companion.app/A/B", EntryType::Directory, b"".as_slice(), None),
+                    ("Hydra Companion.app/A/B/C", EntryType::Symlink, b"".as_slice(), Some("../..")),
+                    ("Hydra Companion.app/A/B/C/escape", EntryType::Symlink, b"".as_slice(), Some("../..")),
+                    ("Hydra Companion.app/A/B/C/escape/pwned", EntryType::Regular, b"pwned".as_slice(), None),
+                ],
+            ] {
+                let chained_tar = build_tar_gz(&chained_entries);
+                let chained_outer = stage.join(format!("chained-outer-{}", sha256_bytes(&chained_tar)));
+                let chained_ex = chained_outer.join("extract");
+                fs::create_dir_all(&chained_ex).unwrap();
+                let chained_path = stage.join(format!("chained-{}.tar.gz", sha256_bytes(&chained_tar)));
+                fs::write(&chained_path, &chained_tar).unwrap();
+                assert!(
+                    extract_verified_macos_app_bundle(&chained_path, &chained_ex).is_err(),
+                    "chained relative symlink escape must be rejected"
+                );
+                assert!(
+                    !chained_outer.join("pwned").exists() && !stage.join("pwned").exists(),
+                    "zero files may be written outside extract_dir"
+                );
+            }
 
-        // Legitimate internal relative symlink inside macOS bundle must still succeed.
-        let valid_sym_tar = build_tar_gz(&[
-            ("Hydra Companion.app", EntryType::Directory, b"", None),
-            ("Hydra Companion.app/Contents", EntryType::Directory, b"", None),
-            ("Hydra Companion.app/Contents/MacOS", EntryType::Directory, b"", None),
-            (
-                "Hydra Companion.app/Contents/MacOS/hydra-companion",
-                EntryType::Regular,
-                b"bin",
-                None,
-            ),
-            ("Hydra Companion.app/Contents/Resources", EntryType::Directory, b"", None),
-            ("Hydra Companion.app/Contents/Resources/v1", EntryType::Regular, b"ok", None),
-            ("Hydra Companion.app/Contents/Resources/current", EntryType::Symlink, b"", Some("v1")),
-        ]);
-        let valid_sym_path = stage.join("valid-sym.tar.gz");
-        fs::write(&valid_sym_path, &valid_sym_tar).unwrap();
-        let valid_sym_ex = stage.join("valid-sym-ex");
-        fs::create_dir_all(&valid_sym_ex).unwrap();
-        assert!(extract_verified_macos_app_bundle(&valid_sym_path, &valid_sym_ex).is_ok());
+            // Legitimate internal relative symlink inside macOS bundle must still succeed.
+            let valid_sym_tar = build_tar_gz(&[
+                ("Hydra Companion.app", EntryType::Directory, b"", None),
+                ("Hydra Companion.app/Contents", EntryType::Directory, b"", None),
+                ("Hydra Companion.app/Contents/MacOS", EntryType::Directory, b"", None),
+                (
+                    "Hydra Companion.app/Contents/MacOS/hydra-companion",
+                    EntryType::Regular,
+                    b"bin",
+                    None,
+                ),
+                ("Hydra Companion.app/Contents/Resources", EntryType::Directory, b"", None),
+                ("Hydra Companion.app/Contents/Resources/v1", EntryType::Regular, b"ok", None),
+                ("Hydra Companion.app/Contents/Resources/current", EntryType::Symlink, b"", Some("v1")),
+            ]);
+            let valid_sym_path = stage.join("valid-sym.tar.gz");
+            fs::write(&valid_sym_path, &valid_sym_tar).unwrap();
+            let valid_sym_ex = stage.join("valid-sym-ex");
+            fs::create_dir_all(&valid_sym_ex).unwrap();
+            assert!(extract_verified_macos_app_bundle(&valid_sym_path, &valid_sym_ex).is_ok());
+        }
 
         // 6. Must Fix 2: Enforce cumulative uncompressed byte limit (gzip bomb mitigation) on both extractors.
         let big_payload = vec![b'A'; 4096];

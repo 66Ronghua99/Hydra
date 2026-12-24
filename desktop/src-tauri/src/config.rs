@@ -418,10 +418,10 @@ custom_unknown_section:
         let dir = temp_test_dir("hydra-cfg-sec");
         let real = dir.join("real.yaml");
         fs::write(&real, "mode: readonly\n").unwrap();
-        let sym = dir.join("config.yaml");
 
         #[cfg(unix)]
         {
+            let sym = dir.join("config.yaml");
             std::os::unix::fs::symlink(&real, &sym).unwrap();
             assert!(read_config_summary(&sym).is_err());
             assert!(update_config_fields(

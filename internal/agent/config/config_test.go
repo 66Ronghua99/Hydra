@@ -468,7 +468,7 @@ func TestDefaultAllowedRootsAndSensitivePaths(t *testing.T) {
 		t.Fatalf("symlink to .ssh: %v", err)
 	}
 
-	for _, p := range []string{
+	sensitivePaths := []string{
 		sshDir,
 		filepath.Join(sshDir, "keys"),
 		filepath.Join(base, ".SSH"),
@@ -479,15 +479,27 @@ func TestDefaultAllowedRootsAndSensitivePaths(t *testing.T) {
 		filepath.Join(base, ".actrl"),
 		linkToSSH,
 		filepath.Join(linkToSSH, "nonexistent"),
-		"/etc",
-		"/etc/hosts",
-		"/private/etc/hosts",
-		"/proc/1",
-		"/sys/kernel",
-		"/dev/null",
-		"/var/db",
-		"/private/var/db/dslocal",
-	} {
+	}
+	if runtime.GOOS == "windows" {
+		sensitivePaths = append(sensitivePaths,
+			filepath.Join(base, "AppData", "Roaming", "Microsoft", "Credentials"),
+			filepath.Join(base, "AppData", "Local", "Microsoft", "Vault"),
+			filepath.Join(base, "ProgramData", "Microsoft", "Crypto"),
+			filepath.Join(base, "ProgramData", "ssh"),
+		)
+	} else {
+		sensitivePaths = append(sensitivePaths,
+			"/etc",
+			"/etc/hosts",
+			"/private/etc/hosts",
+			"/proc/1",
+			"/sys/kernel",
+			"/dev/null",
+			"/var/db",
+			"/private/var/db/dslocal",
+		)
+	}
+	for _, p := range sensitivePaths {
 		if !IsSensitivePath(p) {
 			t.Fatalf("expected IsSensitivePath(%q) == true", p)
 		}
