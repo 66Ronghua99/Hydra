@@ -175,7 +175,7 @@ func (a *Adapter) hydrateFullContentsFrom(
 	}
 	defer f.Close()
 	a.fullHydrateScans.Add(1)
-	fullStat := adapters.SnapshotFileStat(fi)
+	fullStat := adapters.SnapshotOpenFileStat(f, fi)
 
 	byLine := make(map[int]fullHydrationTarget, len(targets))
 	byStep := make(map[int][]fullHydrationTarget, len(targets))

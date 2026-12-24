@@ -173,7 +173,7 @@ func (a *Adapter) discoverBrainRoot(
 		if logsErr != nil || !logsInfo.IsDir() || fssec.IsReparseOrSymlink(logsInfo) {
 			continue
 		}
-		logsDirInode := adapters.FileInfoInode(logsInfo)
+		logsDirInode := adapters.FilePathInode(logsDir, logsInfo)
 
 		tp := filepath.Join(logsDir, "transcript.jsonl")
 		fullTP := filepath.Join(logsDir, "transcript_full.jsonl")
@@ -211,7 +211,7 @@ func (a *Adapter) discoverBrainRoot(
 				if !isFullTranscript && (entry.fullStat.Exists || entry.unresolvedHydrationCount > 0) {
 					if fiFull, ferr := os.Lstat(fullTP); ferr == nil &&
 						!fssec.IsReparseOrSymlink(fiFull) && fiFull.Mode().IsRegular() {
-						fullStat = adapters.SnapshotFileStat(fiFull)
+						fullStat = adapters.SnapshotFileStatAt(fullTP, fiFull)
 					}
 					fullStatChecked = true
 				}
@@ -225,7 +225,7 @@ func (a *Adapter) discoverBrainRoot(
 			if !isFullTranscript && !fullStatChecked {
 				if fiFull, ferr := os.Lstat(fullTP); ferr == nil &&
 					!fssec.IsReparseOrSymlink(fiFull) && fiFull.Mode().IsRegular() {
-					fullStat = adapters.SnapshotFileStat(fiFull)
+					fullStat = adapters.SnapshotFileStatAt(fullTP, fiFull)
 				}
 			}
 			br, berr := ensureBrainRoot()
@@ -355,6 +355,7 @@ func (a *Adapter) statRegularUnderBrain(filePath string) adapters.FileStatSnapsh
 	if err != nil {
 		return adapters.FileStatSnapshot{}
 	}
+	snap := adapters.SnapshotOpenFileStat(f, fi)
 	_ = f.Close()
-	return adapters.SnapshotFileStat(fi)
+	return snap
 }

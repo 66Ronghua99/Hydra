@@ -58,13 +58,24 @@ func TestFileStatKeyAndSnapshot(t *testing.T) {
 	if !ok {
 		t.Fatal("expected regular file to produce valid FileStatKey")
 	}
-	if k.Path != filepath.Clean(f) || k.Size != 5 || k.ModTimeUnixNano != fi.ModTime().UnixNano() {
-		t.Fatalf("unexpected key: %+v", k)
+	if k.Path != filepath.Clean(f) || k.Size != 5 || k.ModTimeUnixNano != fi.ModTime().UnixNano() || k.Inode == 0 {
+		t.Fatalf("unexpected key (expected non-zero Inode): %+v", k)
 	}
 
-	snap := SnapshotFileStat(fi)
-	if !snap.Exists || snap.Size != 5 || snap.ModTimeUnixNano != fi.ModTime().UnixNano() {
-		t.Fatalf("unexpected snapshot: %+v", snap)
+	snap := SnapshotFileStatAt(f, fi)
+	if !snap.Exists || snap.Size != 5 || snap.ModTimeUnixNano != fi.ModTime().UnixNano() || snap.Inode == 0 || snap.Inode != k.Inode {
+		t.Fatalf("unexpected snapshot: %+v (want inode %d)", snap, k.Inode)
+	}
+
+	// Verify windowsFileID produces distinct non-zero volume-scoped IDs.
+	if got := windowsFileID(0, 0, 0); got != 0 {
+		t.Fatalf("expected windowsFileID(0,0,0)=0, got %d", got)
+	}
+	id1 := windowsFileID(0x12345678, 0x00010000, 0x00000042)
+	id2 := windowsFileID(0x12345678, 0x00010000, 0x00000043)
+	id3 := windowsFileID(0x87654321, 0x00010000, 0x00000042)
+	if id1 == 0 || id2 == 0 || id3 == 0 || id1 == id2 || id1 == id3 {
+		t.Fatalf("expected distinct non-zero windowsFileID values: %d %d %d", id1, id2, id3)
 	}
 
 	dirInfo, err := os.Stat(dir)

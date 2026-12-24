@@ -50,16 +50,20 @@ func TestOpenPermissionsAndPureRelaySchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Stat dir: %v", err)
 	}
-	if perm := dirInfo.Mode().Perm(); perm != 0o700 {
-		t.Fatalf("expected db parent dir mode 0700, got %04o", perm)
+	if runtime.GOOS != "windows" {
+		if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+			t.Fatalf("expected db parent dir mode 0700, got %04o", perm)
+		}
 	}
 
 	fileInfo, err := os.Stat(dbPath)
 	if err != nil {
 		t.Fatalf("Stat db file: %v", err)
 	}
-	if perm := fileInfo.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("expected db file mode 0600, got %04o", perm)
+	if runtime.GOOS != "windows" {
+		if perm := fileInfo.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("expected db file mode 0600, got %04o", perm)
+		}
 	}
 
 	// Pure Relay Hub invariant: ONLY the 7 minimal tables may exist.

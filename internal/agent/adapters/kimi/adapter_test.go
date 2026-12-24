@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -286,6 +287,19 @@ func TestKimiRunFollowUpAndNewSessionSecurity(t *testing.T) {
 
 	// AllowFullAccess=false must NEVER emit standalone --yolo, and dash-prefixed prompts must be
 	// bound unambiguously with -p=<prompt>.
+	defaultBin := "kimi"
+	customBin := "/opt/bin/kimi-custom"
+	if runtime.GOOS == "windows" {
+		stubDir := t.TempDir()
+		defaultBin = filepath.Join(stubDir, "kimi.exe")
+		customBin = filepath.Join(stubDir, "kimi-custom.exe")
+		for _, p := range []string{defaultBin, customBin} {
+			if err := os.WriteFile(p, []byte("stub"), 0o755); err != nil {
+				t.Fatalf("write stub %s: %v", p, err)
+			}
+		}
+		t.Setenv("PATH", stubDir)
+	}
 	cmd, err := a.RunFollowUp(context.Background(), adapters.SessionRecord{
 		SessionID:   "kimi-123",
 		ProjectPath: "/tmp/proj",
@@ -294,7 +308,7 @@ func TestKimiRunFollowUpAndNewSessionSecurity(t *testing.T) {
 		Policy: config.CLIPolicy{
 			DefaultPermission: "full-access",
 			AllowFullAccess:   false,
-			BinaryPath:        "/opt/bin/kimi-custom",
+			BinaryPath:        customBin,
 		},
 	})
 	if err != nil {
@@ -304,7 +318,7 @@ func TestKimiRunFollowUpAndNewSessionSecurity(t *testing.T) {
 		t.Fatalf("AllowFullAccess=false must never pass standalone --yolo flag: %#v", cmd.Args)
 	}
 	wantArgs := []string{
-		"/opt/bin/kimi-custom",
+		customBin,
 		"-S",
 		"kimi-123",
 		"--output-format",
@@ -352,7 +366,7 @@ func TestKimiRunFollowUpAndNewSessionSecurity(t *testing.T) {
 		t.Fatalf("AllowFullAccess=false must never pass standalone --yolo flag in RunNewSession: %#v", newCmd.Args)
 	}
 	wantNewArgs := []string{
-		"kimi",
+		defaultBin,
 		"--output-format",
 		"stream-json",
 		"-p=--yolo",

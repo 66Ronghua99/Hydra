@@ -90,7 +90,7 @@ func seedAgyBenchFixture(b *testing.B, numSessions int, activeLines int) (*Adapt
 				b.Fatal(err)
 			}
 		}
-		if _, err := stmt.Exec(convID, fmt.Sprintf("Session %d", i), fmt.Sprintf(`["file://%s"]`, projPath)); err != nil {
+		if _, err := stmt.Exec(convID, fmt.Sprintf("Session %d", i), fmt.Sprintf(`[%q]`, buildSQLiteFileURI(projPath, ""))); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -200,7 +200,7 @@ func TestAgyIncrementalTailTruncationInodeWALAndAllowedRoots(t *testing.T) {
 			last_modified_time TEXT
 		);
 		INSERT INTO conversation_summaries VALUES ('conv-tail', 'Title v1', ?, 'IDLE', '', 0, '2026-12-20T10:00:05Z');`,
-		fmt.Sprintf(`["file://%s"]`, projPath)); err != nil {
+		fmt.Sprintf(`[%q]`, buildSQLiteFileURI(projPath, ""))); err != nil {
 		t.Fatal(err)
 	}
 

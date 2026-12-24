@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -284,6 +285,9 @@ func (m *mockLegacyBroker) serveConn(c net.Conn) {
 
 func makeShortBrokerTestSock(t *testing.T, name string) string {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("runtime-broker UDS tests are Unix-only")
+	}
 	dir, err := os.MkdirTemp("/tmp", "hb-")
 	if err != nil {
 		t.Fatalf("mkdtemp: %v", err)

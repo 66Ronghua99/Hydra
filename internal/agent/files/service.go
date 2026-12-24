@@ -138,14 +138,22 @@ func (s *Service) resolveSafePath(projectPath, target string) (string, string, *
 	if s.guard == nil || s.policy == nil {
 		return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "guard not configured"}
 	}
-	if strings.TrimSpace(projectPath) == "" {
+	trimmedProject := strings.TrimSpace(projectPath)
+	if trimmedProject == "" {
 		return "", "", &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "project path is required"}
 	}
-	if err := fssec.ValidateHostPathSyntax(strings.TrimSpace(projectPath)); err != nil {
-		return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "unsafe project path"}
-	}
-	if !filepath.IsAbs(strings.TrimSpace(projectPath)) {
+	if !filepath.IsAbs(trimmedProject) {
+		if runtime.GOOS == "windows" {
+			if err := fssec.ValidateWindowsRelPathSyntax(trimmedProject); err != nil {
+				return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "unsafe project path"}
+			}
+		} else if err := fssec.ValidateHostPathSyntax(trimmedProject); err != nil {
+			return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "unsafe project path"}
+		}
 		return "", "", &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "project path must be absolute"}
+	}
+	if err := fssec.ValidateHostPathSyntax(trimmedProject); err != nil {
+		return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "unsafe project path"}
 	}
 	if !s.isPathAllowed(projectPath) {
 		return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "project outside allowed roots"}
@@ -743,11 +751,18 @@ func (s *Service) ListDirs(reqPath string, showHidden bool) (*protocol.DirListRe
 		if rpcErr != nil {
 			return nil, rpcErr
 		}
+		if !filepath.IsAbs(expanded) {
+			if runtime.GOOS == "windows" {
+				if err := fssec.ValidateWindowsRelPathSyntax(expanded); err != nil {
+					return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "unsafe directory path"}
+				}
+			} else if err := fssec.ValidateHostPathSyntax(expanded); err != nil {
+				return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "unsafe directory path"}
+			}
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "directory path must be absolute"}
+		}
 		if err := fssec.ValidateHostPathSyntax(expanded); err != nil {
 			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "unsafe directory path"}
-		}
-		if !filepath.IsAbs(expanded) {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "directory path must be absolute"}
 		}
 		candidate = filepath.Clean(expanded)
 	}

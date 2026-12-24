@@ -18,6 +18,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -29,6 +30,9 @@ import (
 
 func makeShortTempDir(t *testing.T) string {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("tailscale_uds transport is Unix-only")
+	}
 	dir, err := os.MkdirTemp("/tmp", "hhd-*")
 	if err != nil {
 		t.Fatalf("MkdirTemp: %v", err)

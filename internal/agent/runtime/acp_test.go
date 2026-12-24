@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -3774,6 +3775,9 @@ func TestAgyModelsCLINormalizationAndLegacyParse(t *testing.T) {
 	}, "\n") + "\n"
 
 	// Exercise real subprocess probeAgyModelsCLI via a temporary fake `agy` script.
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX /bin/sh fake CLI script")
+	}
 	fakeBin := filepath.Join(t.TempDir(), "fake-agy")
 	script := "#!/bin/sh\nif [ \"$1\" = \"models\" ]; then\ncat <<'EOF'\n" + rawOutput + "EOF\nexit 0\nfi\nexit 1\n"
 	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
@@ -3859,6 +3863,9 @@ func TestAgyModelsCLINormalizationAndLegacyParse(t *testing.T) {
 }
 
 func TestAgyListCatalogTTLExpiryPrefersActiveSessionAndMergesEfforts(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX /bin/sh fake CLI script")
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)

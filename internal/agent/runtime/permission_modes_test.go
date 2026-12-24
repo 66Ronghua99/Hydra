@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -150,6 +151,9 @@ func TestNativeAgentModeForPermission(t *testing.T) {
 }
 
 func TestACPDriverFourTierPermissionsPlanToggleAndOpenDowngrade(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX /bin/sh fake CLI script")
+	}
 	// Spawn a lightweight fake ACP script that advertises default/plan/auto modes,
 	// returns initial mode from ACP_INITIAL_MODE, and updates mode on session/set_mode.
 	script := filepath.Join(t.TempDir(), "fake-acp-modes.sh")
@@ -414,6 +418,9 @@ func assertACPPermissionPausesForHuman(t *testing.T, ctx context.Context, drv *A
 }
 
 func TestACPDriverDowngradeClearsStickyAutoApprove(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX /bin/sh fake CLI script")
+	}
 	script := writeFakeACPModesScript(t, true)
 	strPtr := func(s string) *string { return &s }
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -497,6 +504,9 @@ func TestACPDriverDowngradeClearsStickyAutoApprove(t *testing.T) {
 }
 
 func TestACPDriverOpenSessionFailClosedAndAllowFullAccessGuard(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX /bin/sh fake CLI script")
+	}
 	strPtr := func(s string) *string { return &s }
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -604,6 +614,9 @@ func TestACPDriverOpenSessionFailClosedAndAllowFullAccessGuard(t *testing.T) {
 }
 
 func TestCodexDriverDowngradeClearsStickyAutoApprove(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX /bin/sh fake CLI script")
+	}
 	tmpDir := t.TempDir()
 	rpcLog := filepath.Join(tmpDir, "codex-rpc.jsonl")
 	script := filepath.Join(tmpDir, "fake-codex-perm.sh")

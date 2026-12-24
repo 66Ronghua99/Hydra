@@ -26,16 +26,20 @@ func TestOpenPermissionsAndMemory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat db dir: %v", err)
 	}
-	if perm := dirInfo.Mode().Perm(); perm != 0o700 {
-		t.Fatalf("expected dir perm 0700, got %o", perm)
+	if runtime.GOOS != "windows" {
+		if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+			t.Fatalf("expected dir perm 0700, got %o", perm)
+		}
 	}
 
 	fileInfo, err := os.Stat(dbPath)
 	if err != nil {
 		t.Fatalf("stat db file: %v", err)
 	}
-	if perm := fileInfo.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("expected file perm 0600, got %o", perm)
+	if runtime.GOOS != "windows" {
+		if perm := fileInfo.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("expected file perm 0600, got %o", perm)
+		}
 	}
 
 	// :memory: DB opens cleanly without creating files.

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -99,6 +100,9 @@ func TestCodexKeyringWarning(t *testing.T) {
 }
 
 func TestCodexDriverProbeAndStartLogin(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX /bin/sh mock codex CLI script")
+	}
 	codexHome := t.TempDir()
 	binDir := t.TempDir()
 	mockBin := filepath.Join(binDir, "codex")

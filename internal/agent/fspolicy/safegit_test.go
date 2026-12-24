@@ -67,7 +67,11 @@ func TestSafeGitEnvStripsDangerousVarsAndEnforcesPromptGuards(t *testing.T) {
 	if envMap["GIT_TERMINAL_PROMPT"] != "0" {
 		t.Fatalf("expected GIT_TERMINAL_PROMPT=0, got %q", envMap["GIT_TERMINAL_PROMPT"])
 	}
-	if envMap["GIT_ASKPASS"] != "/bin/false" {
+	if runtime.GOOS == "windows" {
+		if envMap["GIT_ASKPASS"] != "" || envMap["GCM_INTERACTIVE"] != "never" {
+			t.Fatalf("expected GIT_ASKPASS='' and GCM_INTERACTIVE=never on windows, got askpass=%q gcm=%q", envMap["GIT_ASKPASS"], envMap["GCM_INTERACTIVE"])
+		}
+	} else if envMap["GIT_ASKPASS"] != "/bin/false" {
 		t.Fatalf("expected GIT_ASKPASS=/bin/false, got %q", envMap["GIT_ASKPASS"])
 	}
 	if envMap["PATH"] != "/usr/bin:/bin" || envMap["CUSTOM_KEEP"] != "ok" {
@@ -78,10 +82,14 @@ func TestSafeGitEnvStripsDangerousVarsAndEnforcesPromptGuards(t *testing.T) {
 func TestSafeGitArgsPrependsHardenedFlags(t *testing.T) {
 	args := SafeGitArgs("status", "--porcelain")
 	joined := strings.Join(args, " ")
+	wantHooks := "-c core.hooksPath=/dev/null"
+	if runtime.GOOS == "windows" {
+		wantHooks = "-c core.hooksPath=NUL"
+	}
 	for _, want := range []string{
 		"-c core.fsmonitor=false",
 		"-c diff.external=",
-		"-c core.hooksPath=/dev/null",
+		wantHooks,
 		"-c filter.lfs.clean=",
 		"-c filter.lfs.smudge=",
 		"-c protocol.ext.allow=never",
@@ -243,7 +251,11 @@ func TestSafeGitCommandExecutionAndExtraEnv(t *testing.T) {
 	if _, exists := envMap["GIT_CONFIG_GLOBAL"]; exists {
 		t.Fatalf("expected GIT_CONFIG_GLOBAL stripped in SafeGitCommand")
 	}
-	if envMap["GIT_TERMINAL_PROMPT"] != "0" || envMap["GIT_ASKPASS"] != "/bin/false" {
+	wantAskPass := "/bin/false"
+	if runtime.GOOS == "windows" {
+		wantAskPass = ""
+	}
+	if envMap["GIT_TERMINAL_PROMPT"] != "0" || envMap["GIT_ASKPASS"] != wantAskPass {
 		t.Fatalf("expected prompt guards set, got prompt=%q askpass=%q", envMap["GIT_TERMINAL_PROMPT"], envMap["GIT_ASKPASS"])
 	}
 	if envMap["GIT_INDEX_FILE"] != filepath.Join(repo, ".git", "index") {
@@ -261,6 +273,9 @@ func TestValidateGitDirRealGitWorktreeAndPolicy(t *testing.T) {
 
 	fakeHome := t.TempDir()
 	t.Setenv("HOME", fakeHome)
+	if runtime.GOOS == "windows" {
+		t.Setenv("USERPROFILE", fakeHome)
+	}
 
 	workspace := filepath.Join(fakeHome, "workspace")
 	mainRepo := filepath.Join(workspace, "main-repo")
@@ -500,6 +515,9 @@ func TestSafeGitCommandCeilingPreventsParentGitTraversal(t *testing.T) {
 func TestValidateGitDirCaseInsensitiveWorktreePrefixRejectsSensitiveTargets(t *testing.T) {
 	fakeHome := t.TempDir()
 	t.Setenv("HOME", fakeHome)
+	if runtime.GOOS == "windows" {
+		t.Setenv("USERPROFILE", fakeHome)
+	}
 
 	wtUpper := filepath.Join(fakeHome, ".hydra", "Worktrees")
 	wtLower := filepath.Join(fakeHome, ".hydra", "worktrees")
@@ -587,6 +605,9 @@ func TestValidateGitDirCaseInsensitiveWorktreePrefixRejectsSensitiveTargets(t *t
 func TestValidateGitDirNeverExemptsRootOrSystemOrNonWorktreeHardDeny(t *testing.T) {
 	fakeHome := t.TempDir()
 	t.Setenv("HOME", fakeHome)
+	if runtime.GOOS == "windows" {
+		t.Setenv("USERPROFILE", fakeHome)
+	}
 
 	sshDir := filepath.Join(fakeHome, ".ssh")
 	if err := os.MkdirAll(sshDir, 0o700); err != nil {
@@ -646,6 +667,9 @@ func TestValidateGitDirNeverExemptsRootOrSystemOrNonWorktreeHardDeny(t *testing.
 func TestValidateGitDirAndSafeGitCommandRejectHardDeniedRepoRootWithoutDotGit(t *testing.T) {
 	fakeHome := t.TempDir()
 	t.Setenv("HOME", fakeHome)
+	if runtime.GOOS == "windows" {
+		t.Setenv("USERPROFILE", fakeHome)
+	}
 
 	sshDir := filepath.Join(fakeHome, ".ssh")
 	if err := os.MkdirAll(sshDir, 0o700); err != nil {

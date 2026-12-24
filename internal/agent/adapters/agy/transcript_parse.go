@@ -78,8 +78,9 @@ func (a *Adapter) parseSessionFile(filePath string, includeMessages bool) (*adap
 		fullStat = a.statRegularUnderBrain(fullPath)
 	}
 	var logsDirInode uint64
-	if li, lerr := os.Lstat(filepath.Dir(cleanPath)); lerr == nil && li.IsDir() && !fssec.IsReparseOrSymlink(li) {
-		logsDirInode = adapters.FileInfoInode(li)
+	logsDir := filepath.Dir(cleanPath)
+	if li, lerr := os.Lstat(logsDir); lerr == nil && li.IsDir() && !fssec.IsReparseOrSymlink(li) {
+		logsDirInode = adapters.FilePathInode(logsDir, li)
 	}
 	return a.parseOpenFile(f, nil, "", filePath, cleanPath, info, key, hasKey, fullStat, logsDirInode, fromOrca, isFullTranscript, includeMessages)
 }
