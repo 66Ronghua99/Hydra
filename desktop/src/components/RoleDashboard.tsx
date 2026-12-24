@@ -476,8 +476,10 @@ export function RoleDashboard({
           )}
           {hubCrashed && (
             <div className="alert alert-danger" data-testid="hub-managed-crashed-alert">
-              <strong>{t.dashboard.processCrashedBadge}:</strong>{" "}
-              {snapshot.hub_managed?.last_error || "Embedded Hub exited unexpectedly."}
+              <span>
+                <strong>{t.dashboard.processCrashedBadge}:</strong>{" "}
+                {snapshot.hub_managed?.last_error || "Embedded Hub exited unexpectedly."}
+              </span>
             </div>
           )}
           <div className="grid-cards">
@@ -687,8 +689,10 @@ export function RoleDashboard({
           </div>
           {agentCrashed && (
             <div className="alert alert-danger" data-testid="agent-managed-crashed-alert">
-              <strong>{t.dashboard.processCrashedBadge}:</strong>{" "}
-              {snapshot.agent_managed?.last_error || "Embedded Agent exited unexpectedly."}
+              <span>
+                <strong>{t.dashboard.processCrashedBadge}:</strong>{" "}
+                {snapshot.agent_managed?.last_error || "Embedded Agent exited unexpectedly."}
+              </span>
             </div>
           )}
           <p className="muted">

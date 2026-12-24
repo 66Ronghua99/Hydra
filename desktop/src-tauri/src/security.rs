@@ -1066,7 +1066,7 @@ pub fn open_hydra_logs_dir(hydra_dir: &Path) -> Result<String, String> {
         }
         #[cfg(windows)]
         {
-            let _ = crate::win_api::apply_protected_dacl(&logs_dir, true);
+            crate::win_api::apply_protected_dacl(&logs_dir, true)?;
         }
     }
     let meta = assert_not_reparse_or_symlink(&logs_dir)?;

@@ -921,16 +921,16 @@ fn atomic_install_file(src: &Path, dest_dir: &Path, name: &str, mode: u32) -> Re
     }
 
     if let Ok(meta) = fs::symlink_metadata(&final_path) {
-        if meta.file_type().is_symlink() {
+        if is_reparse_or_symlink(&meta) {
             let _ = fs::remove_file(&tmp_path);
             return Err(format!(
-                "Refusing to overwrite symlink destination '{}'",
+                "Refusing to overwrite symlink or reparse destination '{}'",
                 final_path.display()
             ));
         }
     }
 
-    fs::rename(&tmp_path, &final_path).map_err(|e| {
+    crate::config::rename_with_windows_retry(&tmp_path, &final_path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
         format!("Atomically install '{}': {e}", final_path.display())
     })?;

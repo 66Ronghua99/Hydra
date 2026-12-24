@@ -19,8 +19,10 @@ use serde::{Deserialize, Serialize};
 use crate::config::ensure_private_config_dir;
 use crate::process_manager::{resolve_bundled_sidecar, ManagedRole};
 use crate::security::{
-    hydra_home_dir, is_reparse_or_symlink, sanitized_command, validate_cli_arg, ZeroizeSecretGuard,
+    hydra_home_dir, is_reparse_or_symlink, sanitized_command, ZeroizeSecretGuard,
 };
+
+use crate::win_api::{validate_windows_local_abs_path, validate_windows_path_segment};
 
 pub const MIN_SECRET_BYTES: usize = 8;
 pub const MAX_SECRET_BYTES: usize = 1024;
@@ -31,13 +33,23 @@ pub const HUB_INIT_TIMEOUT_SECS: u64 = 30;
 
 static HUB_INIT_LOCK: Mutex<()> = Mutex::new(());
 
+/// RAII byte-buffer zeroizer ensuring sensitive stdout/stderr pipes are wiped even on timeout/error.
+struct ZeroizeBytesGuard(Vec<u8>);
+
+impl Drop for ZeroizeBytesGuard {
+    fn drop(&mut self) {
+        self.0.fill(0);
+    }
+}
+
+/// Public IPC request for Plan A Hub initialization (`[H-INIT-2]`):
+/// intentionally omits any `db_path` field so WebView callers can NEVER steer `ensure_private_config_dir`
+/// or Protected DACL writes onto arbitrary host directories.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HubInitRequest {
     pub password: String,
     pub vault_passphrase: String,
-    #[serde(default)]
-    pub db_path: Option<String>,
 }
 
 /// Returned ONCE to the main window modal; NEVER cached or persisted in Rust.
@@ -75,32 +87,49 @@ pub fn validate_hub_init_credentials(
     Ok(())
 }
 
-/// Validates `db_path` for fresh Hub initialization (`[H-INIT-2]`):
-/// refuses symlinks, NTFS Reparse Points, UNC/device paths, `..`, and any already-initialized DB.
+/// Validates `db_path` for fresh Hub initialization (`[H-INIT-2]`, `[W-FS-1]`, `[W-FS-3]`):
+/// refuses symlinks, NTFS Reparse Points (including SQLite `-wal`/`-shm`/`-journal` sidecars),
+/// UNC/device paths, ADS `:`, reserved Windows device names, trailing dots/spaces, `..`, and
+/// any already-initialized DB.
 pub fn validate_fresh_hub_db_path(
     hydra_dir: &Path,
     custom: Option<&str>,
 ) -> Result<PathBuf, String> {
     ensure_private_config_dir(hydra_dir)?;
 
-    let db_path = match custom.map(str::trim).filter(|s| !s.is_empty()) {
+    let db_path = match custom.filter(|s| !s.trim().is_empty()) {
         Some(raw) => {
-            let clean = validate_cli_arg("db_path", raw)?;
+            if raw.bytes().any(|b| b < 0x20 || b == 0x7f) || raw.starts_with('-') {
+                return Err("Invalid characters in db_path".to_string());
+            }
+            let clean = raw;
             if clean.starts_with("\\\\")
                 || clean.starts_with("//")
+                || clean.starts_with("\\/")
+                || clean.starts_with("/\\")
                 || clean.starts_with("\\??\\")
                 || clean.starts_with("/??/")
             {
                 return Err("Refusing UNC or device namespace db_path".to_string());
             }
-            let p = PathBuf::from(&clean);
-            if !p.is_absolute() {
-                return Err("db_path must be an absolute path".to_string());
+            let bytes = clean.as_bytes();
+            let looks_like_win_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+            if cfg!(windows) || looks_like_win_drive {
+                let norm = validate_windows_local_abs_path(clean)?;
+                PathBuf::from(norm)
+            } else {
+                let p = PathBuf::from(clean);
+                if !p.is_absolute() {
+                    return Err("db_path must be an absolute path".to_string());
+                }
+                if p.components().any(|c| matches!(c, Component::ParentDir)) {
+                    return Err("db_path must not contain '..' path traversal".to_string());
+                }
+                for seg in clean.split(['/', '\\']).filter(|s| !s.is_empty()) {
+                    validate_windows_path_segment(seg)?;
+                }
+                p
             }
-            if p.components().any(|c| matches!(c, Component::ParentDir)) {
-                return Err("db_path must not contain '..' path traversal".to_string());
-            }
-            p
         }
         None => hydra_dir.join("hub.db"),
     };
@@ -121,6 +150,20 @@ pub fn validate_fresh_hub_db_path(
                 "Hub database is already initialized; refusing to overwrite existing owner credentials"
                     .to_string(),
             );
+        }
+    }
+
+    // Reject pre-planted SQLite WAL/SHM/journal symlinks or NTFS reparse points (`[W-FS-3]`).
+    let base_os = db_path.to_string_lossy();
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = PathBuf::from(format!("{base_os}{suffix}"));
+        if let Ok(meta) = fs::symlink_metadata(&sidecar) {
+            if is_reparse_or_symlink(&meta) {
+                return Err(format!(
+                    "Refusing symlink or reparse SQLite sidecar '{}'",
+                    sidecar.display()
+                ));
+            }
         }
     }
 
@@ -159,7 +202,8 @@ pub fn run_hub_init_with_binary(
     drop(vault_passphrase);
 
     #[cfg(windows)]
-    let job = crate::win_api::WinJobObject::new_kill_on_close().ok();
+    let job = crate::win_api::WinJobObject::new_kill_on_close()
+        .map_err(|e| format!("Failed to create Win32 Job Object for Hub initializer: {e}"))?;
 
     let mut child = sanitized_command(hub_bin)
         .args([
@@ -175,8 +219,12 @@ pub fn run_hub_init_with_binary(
         .map_err(|e| format!("Failed to start Hub initializer: {e}"))?;
 
     #[cfg(windows)]
-    if let Some(ref j) = job {
-        let _ = j.assign_child(&child);
+    if let Err(e) = job.assign_child(&child) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!(
+            "Failed to bind Hub initializer to Win32 Job Object: {e}"
+        ));
     }
 
     if let Some(mut stdin) = child.stdin.take() {
@@ -197,30 +245,29 @@ pub fn run_hub_init_with_binary(
         return Err("Hub initializer stdin pipe unavailable".to_string());
     }
 
-    // Drain stdout and stderr concurrently with strict size bounds so child cannot deadlock on pipe buffer.
+    // Drain stdout and stderr concurrently with strict size bounds & RAII zeroize guards.
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    let out_handle = std::thread::spawn(move || -> Result<Vec<u8>, String> {
-        let mut buf = Vec::new();
+    let out_handle = std::thread::spawn(move || -> Result<ZeroizeBytesGuard, String> {
+        let mut buf = ZeroizeBytesGuard(Vec::new());
         if let Some(pipe) = stdout_pipe {
             pipe.take((MAX_STDOUT_JSON_BYTES + 1) as u64)
-                .read_to_end(&mut buf)
+                .read_to_end(&mut buf.0)
                 .map_err(|e| format!("Read Hub initializer stdout: {e}"))?;
-            if buf.len() > MAX_STDOUT_JSON_BYTES {
-                buf.fill(0);
+            if buf.0.len() > MAX_STDOUT_JSON_BYTES {
                 return Err("Hub initializer stdout exceeded 64 KiB safety limit".to_string());
             }
         }
         Ok(buf)
     });
 
-    let err_handle = std::thread::spawn(move || -> Vec<u8> {
-        let mut buf = Vec::new();
+    let err_handle = std::thread::spawn(move || -> ZeroizeBytesGuard {
+        let mut buf = ZeroizeBytesGuard(Vec::new());
         if let Some(pipe) = stderr_pipe {
             let _ = pipe
                 .take(MAX_STDERR_BYTES as u64)
-                .read_to_end(&mut buf);
+                .read_to_end(&mut buf.0);
         }
         buf
     });
@@ -233,6 +280,9 @@ pub fn run_hub_init_with_binary(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    // Join reader threads so ZeroizeBytesGuard wipes any partial stdout/stderr buffers.
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
                     return Err("Hub initialization timed out after 30 seconds".to_string());
                 }
                 std::thread::sleep(Duration::from_millis(50));
@@ -240,20 +290,24 @@ pub fn run_hub_init_with_binary(
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
                 return Err(format!("Wait for Hub initializer failed: {e}"));
             }
         }
     };
 
-    let mut stdout_bytes = out_handle
+    let stdout_bytes = out_handle
         .join()
         .map_err(|_| "Hub initializer stdout reader panicked".to_string())??;
-    let mut stderr_bytes = err_handle.join().unwrap_or_default();
+    let stderr_bytes = err_handle
+        .join()
+        .unwrap_or_else(|_| ZeroizeBytesGuard(Vec::new()));
 
-    let stdout_guard = ZeroizeSecretGuard(String::from_utf8_lossy(&stdout_bytes).into_owned());
-    let stderr_guard = ZeroizeSecretGuard(String::from_utf8_lossy(&stderr_bytes).into_owned());
-    stdout_bytes.fill(0);
-    stderr_bytes.fill(0);
+    let stdout_guard = ZeroizeSecretGuard(String::from_utf8_lossy(&stdout_bytes.0).into_owned());
+    let stderr_guard = ZeroizeSecretGuard(String::from_utf8_lossy(&stderr_bytes.0).into_owned());
+    drop(stdout_bytes);
+    drop(stderr_bytes);
 
     if !status.success() {
         // Never echo passwords or raw stdout on error; return concise UTF-8-safe sanitized stderr summary.
@@ -287,13 +341,14 @@ pub fn run_hub_init_with_binary(
 
     #[cfg(windows)]
     {
-        let _ = crate::win_api::apply_protected_dacl(db_path, false);
+        crate::win_api::apply_protected_dacl(db_path, false)?;
     }
 
     Ok(parsed)
 }
 
-/// Production entry point guarded by single-instance mutex (`[H-INIT-2]`) and locked bundled sidecar (`[H-INIT-1]`).
+/// Production entry point guarded by single-instance mutex (`[H-INIT-2]`), fixed `~/.hydra/hub.db`,
+/// and locked bundled sidecar (`[H-INIT-1]`).
 pub fn initialize_embedded_hub_once(mut req: HubInitRequest) -> Result<HubInitResponse, String> {
     let pw = ZeroizeSecretGuard(std::mem::take(&mut req.password));
     let vault = ZeroizeSecretGuard(std::mem::take(&mut req.vault_passphrase));
@@ -304,7 +359,8 @@ pub fn initialize_embedded_hub_once(mut req: HubInitRequest) -> Result<HubInitRe
 
     validate_hub_init_credentials(pw.as_str(), vault.as_str())?;
     let hydra_dir = hydra_home_dir()?;
-    let db_path = validate_fresh_hub_db_path(&hydra_dir, req.db_path.as_deref())?;
+    // Strictly lock production IPC to `<hydra_dir>/hub.db` (NEVER accept arbitrary WebView db_path).
+    let db_path = validate_fresh_hub_db_path(&hydra_dir, None)?;
     let hub_bin = resolve_bundled_sidecar(ManagedRole::Hub)?;
 
     run_hub_init_with_binary(&hub_bin, &db_path, pw, vault)
@@ -356,11 +412,27 @@ mod tests {
             .unwrap_err()
             .contains("already initialized"));
 
-        // Traversal and UNC rejected.
-        assert!(validate_fresh_hub_db_path(&hydra_dir, Some("/tmp/a/../hub.db")).is_err());
-        assert!(validate_fresh_hub_db_path(&hydra_dir, Some("\\\\server\\share\\hub.db")).is_err());
+        // Traversal, UNC, NTFS ADS, reserved device names, and trailing dots/spaces rejected ([W-FS-1]).
+        for bad in [
+            "/tmp/a/../hub.db",
+            "\\\\server\\share\\hub.db",
+            "\\/server\\share\\hub.db",
+            "C:\\Users\\alice\\hub.db:evil",
+            "C:\\Users\\alice\\CON.db",
+            "C:\\Users\\alice\\hub.db.",
+            "C:\\Users\\alice\\hub.db ",
+        ] {
+            assert!(
+                validate_fresh_hub_db_path(&hydra_dir, Some(bad)).is_err(),
+                "expected rejection for '{bad}'"
+            );
+        }
 
-        // Symlink rejected.
+        // Public IPC HubInitRequest MUST reject unknown `db_path` field ([H-INIT-2]).
+        let injected = r#"{"password":"owner-pass-1234","vault_passphrase":"vault-pass-5678","db_path":"C:\\Windows\\System32\\hub.db"}"#;
+        assert!(serde_json::from_str::<HubInitRequest>(injected).is_err());
+
+        // Symlink on hub.db AND pre-planted SQLite `-wal` sidecar symlink rejected ([W-FS-3]).
         #[cfg(unix)]
         {
             let real = dir.join("real.db");
@@ -370,6 +442,16 @@ mod tests {
             assert!(
                 validate_fresh_hub_db_path(&hydra_dir, Some(&sym.to_string_lossy())).is_err()
             );
+
+            let wal_dir = dir.join("wal-test");
+            let fresh_db = wal_dir.join("hub.db");
+            fs::create_dir_all(&wal_dir).unwrap();
+            let wal_sym = wal_dir.join("hub.db-wal");
+            std::os::unix::fs::symlink(&real, &wal_sym).unwrap();
+            assert!(validate_fresh_hub_db_path(&wal_dir, None)
+                .unwrap_err()
+                .contains("SQLite sidecar"));
+            assert!(!fresh_db.exists());
         }
 
         let _ = fs::remove_dir_all(&dir);

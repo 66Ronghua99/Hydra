@@ -254,6 +254,7 @@ export interface WelcomeWizardProps {
   canReturnToDashboard: boolean;
   initialBranch?: WizardBranch;
   initialWorkerPaste?: string;
+  onSelectBranch?: (branch: WizardBranch) => void;
   onReturnToDashboard: () => void;
   onRefresh: () => Promise<void>;
   onBanner: (kind: "ok" | "error", text: string) => void;
@@ -265,11 +266,18 @@ export function WelcomeWizard({
   canReturnToDashboard,
   initialBranch = "choose",
   initialWorkerPaste = "",
+  onSelectBranch,
   onReturnToDashboard,
   onRefresh,
   onBanner,
 }: WelcomeWizardProps) {
   const [branch, setBranch] = useState<WizardBranch>(initialBranch);
+  const selectBranch = (next: WizardBranch) => {
+    setBranch(next);
+    // Lock wizardOverride in App.tsx so mid-wizard refreshes (e.g. Hub Plan A init changing
+    // effectiveMode from "unconfigured" -> "hub") never kick the user out before finishing setup.
+    onSelectBranch?.(next);
+  };
 
   // Launcher form state
   const [launcherUrl, setLauncherUrl] = useState(
@@ -685,7 +693,7 @@ export function WelcomeWizard({
               <button
                 type="button"
                 className="btn btn-primary"
-                onClick={() => setBranch("launcher")}
+                onClick={() => selectBranch("launcher")}
                 data-testid="choose-launcher-btn"
               >
                 {t.wizard.launcherCardAction}
@@ -700,7 +708,7 @@ export function WelcomeWizard({
               <button
                 type="button"
                 className="btn btn-secondary"
-                onClick={() => setBranch("worker")}
+                onClick={() => selectBranch("worker")}
                 data-testid="choose-worker-btn"
               >
                 {t.wizard.workerCardAction}
@@ -715,7 +723,7 @@ export function WelcomeWizard({
               <button
                 type="button"
                 className="btn btn-secondary"
-                onClick={() => setBranch("hub")}
+                onClick={() => selectBranch("hub")}
                 data-testid="choose-hub-btn"
               >
                 {t.wizard.hubCardAction}
@@ -736,7 +744,7 @@ export function WelcomeWizard({
           <button
             type="button"
             className="btn btn-secondary"
-            onClick={() => setBranch("choose")}
+            onClick={() => selectBranch("choose")}
           >
             {t.back}
           </button>
@@ -843,7 +851,7 @@ export function WelcomeWizard({
           <button
             type="button"
             className="btn btn-secondary"
-            onClick={() => setBranch("choose")}
+            onClick={() => selectBranch("choose")}
           >
             {t.back}
           </button>
@@ -1263,7 +1271,7 @@ export function WelcomeWizard({
         <button
           type="button"
           className="btn btn-secondary"
-          onClick={() => setBranch("choose")}
+          onClick={() => selectBranch("choose")}
         >
           {t.back}
         </button>
@@ -1507,7 +1515,7 @@ export function WelcomeWizard({
             <button
               type="button"
               className="btn btn-primary"
-              onClick={() => setBranch("worker")}
+              onClick={() => selectBranch("worker")}
               data-testid="hub-also-add-worker-btn"
             >
               {t.wizard.embeddedHubAlsoWorkerBtn}
@@ -1529,6 +1537,7 @@ export function WelcomeWizard({
           t={t}
           onClose={() => setHubInitModalOpen(false)}
           onInitialized={async () => {
+            onSelectBranch?.("hub");
             setHubInitModalOpen(false);
             await onRefresh();
           }}

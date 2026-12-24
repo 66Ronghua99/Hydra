@@ -1,4 +1,4 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -297,18 +297,16 @@ fn atomic_write_private_json(target: &Path, content: &[u8]) -> Result<(), String
         stamp
     ));
 
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-
-    let mut file = opts
-        .open(&tmp_path)
+    let mut file = crate::win_api::open_private_create_new_file(&tmp_path)
         .map_err(|e| format!("Create temp preferences '{}': {e}", tmp_path.display()))?;
+    // Tighten Protected DACL on Windows BEFORE writing any preference bytes (`[W-ACL-1]`).
+    if let Err(e) = crate::win_api::apply_protected_dacl_to_file(&file) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
     if let Err(e) = file.write_all(content).and_then(|()| file.sync_all()) {
+        drop(file);
         let _ = fs::remove_file(&tmp_path);
         return Err(format!("Write temp preferences '{}': {e}", tmp_path.display()));
     }
@@ -322,11 +320,6 @@ fn atomic_write_private_json(target: &Path, content: &[u8]) -> Result<(), String
                 target.display()
             ));
         }
-    }
-
-    #[cfg(windows)]
-    {
-        let _ = crate::win_api::apply_protected_dacl(&tmp_path, false);
     }
 
     rename_with_windows_retry(&tmp_path, target).map_err(|e| {

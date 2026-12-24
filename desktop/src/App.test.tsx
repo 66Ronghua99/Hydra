@@ -890,6 +890,10 @@ describe("Hydra Desktop Companion v2 — State-Aware UI & Security Invariants", 
       />
     );
     expect(html).toContain('data-testid="hub-managed-crashed-alert"');
+    // P2-1: crashed alert must wrap label + message in a single <span> so 390px flex layout never breaks `Crashed:`.
+    expect(html).toContain(
+      'data-testid="hub-managed-crashed-alert"><span><strong>异常熔断:</strong> listen tcp 127.0.0.1:8080: bind: address already in use</span></div>'
+    );
     expect(html).toContain("address already in use");
     expect(html).toContain('data-testid="hub-start-btn"');
     expect(html).toContain('data-testid="hub-restart-btn"');
@@ -903,5 +907,38 @@ describe("Hydra Desktop Companion v2 — State-Aware UI & Security Invariants", 
     expect(html).toContain("下载校验并启动安装程序");
     expect(html).not.toContain('data-testid="worker-install-bins-btn"');
     expect(html).not.toContain("<code>hydra</code>");
+  });
+
+  it("keeps Hub wizard mounted after Plan A init changes effectiveMode from unconfigured to hub ([P1-1])", () => {
+    // Regression check for P1-1: when wizardOverride is locked to "hub" (via WelcomeWizard onSelectBranch),
+    // refreshing snapshot to hub_db.initialized=true / effective_mode="hub" MUST keep WelcomeWizard
+    // mounted on the Hub flow (showing Hub DB ready + Start Embedded Hub) instead of kicking to Dashboard.
+    const postInitSnap = makeSnapshot({
+      platform: "windows",
+      hostname: "DESKTOP-WIN11",
+      managed_mode: true,
+      effective_mode: "hub",
+      hub_db: {
+        path: "C:\\Users\\alice\\.hydra\\hub.db",
+        initialized: true,
+        is_laptop: false,
+        laptop_detail: "",
+      },
+      hydra_binaries: [
+        { id: "agent-server", installed: true, path: "C:\\Program Files\\Hydra\\hydra-agent-server.exe" },
+        { id: "hub", installed: true, path: "C:\\Program Files\\Hydra\\hydra-hub.exe" },
+      ],
+    });
+    const html = renderToStaticMarkup(
+      <App
+        initialSnapshot={postInitSnap}
+        initialLocale="zh-CN"
+        initialWizardOpen
+        initialWizardBranch="hub"
+      />
+    );
+    expect(html).toContain('data-testid="hub-setup-card"');
+    expect(html).toContain('data-testid="start-embedded-hub-btn"');
+    expect(html).not.toContain('data-testid="dashboard-mode-hub"');
   });
 });

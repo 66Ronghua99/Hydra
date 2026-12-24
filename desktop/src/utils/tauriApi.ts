@@ -164,7 +164,6 @@ export interface ManagedProcessStatus {
 export interface HubInitRequest {
   password: string;
   vault_passphrase: string;
-  db_path?: string;
 }
 
 export interface HubInitResponse {

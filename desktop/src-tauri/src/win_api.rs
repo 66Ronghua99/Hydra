@@ -1,21 +1,31 @@
-//! Windows-native Win32 security and OS integration primitives (`[W-FS-3]`, `[W-ACL-1]`,
+//! Windows-native Win32 security and OS integration primitives (`[W-FS-1..3]`, `[W-ACL-1]`,
 //! `[W-PROC-1]`, `[W-SIDECAR-1]`, `[W-SBX-1]`).
 //!
 //! Uses direct FFI bindings to Windows KnownDLLs (`kernel32`, `advapi32`, `shell32`, `ole32`)
-//! to avoid crate feature skew while keeping the implementation minimal and auditable.
+//! with Handle-based `SetSecurityInfo` (matching Go `internal/fssec/acl_windows.go`) so ACL
+//! updates are immune to symlink/Junction TOCTOU races.
 
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
+
+const RESERVED_WINDOWS_DEVICES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
 
 /// Builds a Protected DACL SDDL string granting Full Access (`FA`) strictly to the current
 /// user SID and `SYSTEM` (`SY`), with `D:P` disabling inherited permissions (`[W-ACL-1]`).
+/// Enforces strict numeric SID syntax: `S-1-<digits>(-<digits>)+`.
 pub fn build_protected_dacl_sddl(user_sid: &str, is_dir: bool) -> Result<String, String> {
     let sid = user_sid.trim();
-    if sid.is_empty()
-        || !sid.starts_with("S-1-")
-        || !sid
-            .bytes()
-            .all(|b| b.is_ascii_digit() || b == b'-' || b == b'S')
-    {
+    let parts: Vec<&str> = sid.split('-').collect();
+    let valid = parts.len() >= 4
+        && parts[0] == "S"
+        && parts[1] == "1"
+        && parts[2..]
+            .iter()
+            .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()));
+    if !valid {
         return Err(format!("Invalid Windows SID format '{sid}'"));
     }
     if is_dir {
@@ -23,6 +33,81 @@ pub fn build_protected_dacl_sddl(user_sid: &str, is_dir: bool) -> Result<String,
     } else {
         Ok(format!("D:P(A;;FA;;;{sid})(A;;FA;;;SY)"))
     }
+}
+
+/// Validates a Windows path segment against `[W-FS-1]` hazards: control chars, ADS `:`,
+/// trailing dots/spaces, and Windows reserved device names (`CON`, `NUL`, `COM1..9`, etc.).
+pub fn validate_windows_path_segment(seg: &str) -> Result<(), String> {
+    if seg.is_empty() {
+        return Ok(());
+    }
+    if seg == ".." || seg == "." {
+        return Err(format!("Refusing traversal segment '{seg}'"));
+    }
+    if seg.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("Path segment contains control characters".to_string());
+    }
+    if seg.contains(':') {
+        return Err(format!("Refusing NTFS ADS colon in segment '{seg}'"));
+    }
+    if seg.ends_with('.') || seg.ends_with(' ') {
+        return Err(format!(
+            "Refusing Windows trailing dot/space segment '{seg}'"
+        ));
+    }
+    let stem = seg.split('.').next().unwrap_or(seg).trim_end();
+    if RESERVED_WINDOWS_DEVICES
+        .iter()
+        .any(|d| d.eq_ignore_ascii_case(stem))
+    {
+        return Err(format!("Refusing Windows reserved device name '{seg}'"));
+    }
+    Ok(())
+}
+
+/// Pure zero-syscall validator for Windows local absolute paths from environment variables
+/// (`SystemRoot`, `ProgramFiles`, `PATH`, `LOCALAPPDATA`, etc., `[W-FS-1]`, `[W-PROC-1]`, `[W-TS-1]`):
+/// - Strips balanced outer double quotes (`"C:\Program Files\..."`)
+/// - Rejects UNC/namespace prefixes (`\\`, `//`, `\/`, `/\`, `\??\`) and control characters
+/// - Requires explicit `^[A-Za-z]:[\\/]` local drive root
+/// - Rejects `..`, ADS `:`, trailing dots/spaces, and Windows reserved device names
+pub fn validate_windows_local_abs_path(raw: &str) -> Result<String, String> {
+    let mut s = raw;
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        s = &s[1..s.len() - 1];
+    }
+    if s.trim().is_empty() {
+        return Err("Empty Windows path".to_string());
+    }
+    if s.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("Windows path contains control characters".to_string());
+    }
+    if s.starts_with("\\\\")
+        || s.starts_with("//")
+        || s.starts_with("\\/")
+        || s.starts_with("/\\")
+        || s.starts_with("\\??\\")
+    {
+        return Err(format!("Refusing UNC or NT namespace path '{s}'"));
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || (bytes[2] != b'\\' && bytes[2] != b'/')
+    {
+        return Err(format!(
+            "Expected local Windows drive path (e.g. C:\\...), got '{s}'"
+        ));
+    }
+    let rest = &s[3..];
+    for seg in rest.split(['\\', '/']) {
+        if seg.is_empty() {
+            continue;
+        }
+        validate_windows_path_segment(seg)?;
+    }
+    Ok(s.replace('/', "\\"))
 }
 
 /// Hardens the DLL search path on Windows (`[W-SIDECAR-1]`): locks dynamic DLL resolution to
@@ -37,22 +122,131 @@ pub fn harden_dll_search_path() {
     }
 }
 
+/// Creates a new private file (`create_new(true)`) with `0600` on Unix and
+/// `GENERIC_WRITE | READ_CONTROL | WRITE_DAC` on Windows so a Protected DACL can be applied
+/// directly to the open handle at 0 bytes BEFORE any secret data is written (`[W-ACL-1]`).
+pub fn open_private_create_new_file(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const READ_CONTROL: u32 = 0x0002_0000;
+        const WRITE_DAC: u32 = 0x0004_0000;
+        opts.access_mode(GENERIC_WRITE | READ_CONTROL | WRITE_DAC);
+    }
+    opts.open(path)
+}
+
+/// Opens or creates an append-only private log file with `0600` on Unix and
+/// `FILE_APPEND_DATA | SYNCHRONIZE | FILE_WRITE_ATTRIBUTES | READ_CONTROL | WRITE_DAC` on Windows
+/// so `apply_protected_dacl_to_file` can tighten the handle directly without path TOCTOU.
+pub fn open_private_append_file(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_APPEND_DATA: u32 = 0x0000_0004;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const READ_CONTROL: u32 = 0x0002_0000;
+        const WRITE_DAC: u32 = 0x0004_0000;
+        opts.access_mode(
+            FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE | READ_CONTROL | WRITE_DAC,
+        );
+    }
+    opts.open(path)
+}
+
+/// Applies a Protected DACL (`D:P`, current user SID + `SYSTEM` only) directly to an already-open
+/// `File` handle via `GetFileInformationByHandle` + `SetSecurityInfo` (zero path TOCTOU, `[W-ACL-1]`).
+/// No-op on non-Windows platforms.
+pub fn apply_protected_dacl_to_file(file: &File) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        let handle = file.as_raw_handle();
+        verify_handle_attributes(handle, false, "<open-file>")?;
+        let sid = current_user_sid_string()?;
+        let sddl = build_protected_dacl_sddl(&sid, false)?;
+        apply_sddl_to_handle(handle, &sddl)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = file;
+        Ok(())
+    }
+}
+
 /// Applies a Protected DACL (`D:P`, current user SID + `SYSTEM` only) to `path` on Windows
-/// after verifying `path` is NOT a symlink or NTFS Reparse Point (`[W-ACL-1]`, `[W-FS-3]`).
-/// No-op on non-Windows platforms (Unix uses `0700`/`0600`).
+/// using Handle-based `SetSecurityInfo` after verifying no ancestor or leaf is a symlink or NTFS
+/// Reparse Point (`[W-ACL-1]`, `[W-FS-3]`). Skips host `%TEMP%` root directories to avoid mutating
+/// shared system temp roots. No-op on non-Windows platforms (Unix uses `0700`/`0600`).
 pub fn apply_protected_dacl(path: &Path, is_dir: bool) -> Result<(), String> {
     #[cfg(windows)]
     {
-        use crate::security::assert_not_reparse_or_symlink;
-        assert_not_reparse_or_symlink(path)?;
-        let sid = current_user_sid_string()?;
-        let sddl = build_protected_dacl_sddl(&sid, is_dir)?;
-        set_named_dacl_from_sddl(path, &sddl)
+        if is_dir && is_windows_temp_root(path) {
+            return Ok(());
+        }
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|e| format!("Resolve current dir: {e}"))?
+                .join(path)
+        };
+        let validated = validate_windows_local_abs_path(&abs.to_string_lossy())?;
+        let clean = PathBuf::from(&validated);
+        reject_existing_ancestor_reparse_points(&clean)?;
+        let handle = open_handle_no_reparse(&clean, is_dir)?;
+        let res = (|| {
+            let sid = current_user_sid_string()?;
+            let sddl = build_protected_dacl_sddl(&sid, is_dir)?;
+            apply_sddl_to_handle(handle, &sddl)
+        })();
+        unsafe {
+            ffi::CloseHandle(handle);
+        }
+        res
     }
     #[cfg(not(windows))]
     {
         let _ = (path, is_dir);
         Ok(())
+    }
+}
+
+/// Sends a graceful `CTRL_BREAK_EVENT` to a Windows sidecar process group (spawned with
+/// `CREATE_NEW_PROCESS_GROUP`) so Go's `signal.NotifyContext` can flush SQLite WAL checkpoints
+/// before forced termination. Serialized with a process-wide mutex (`[W-SIDECAR-1]`).
+#[cfg(windows)]
+pub fn graceful_ctrl_break_windows(pid: u32) -> bool {
+    use std::sync::Mutex;
+    static CONSOLE_LOCK: Mutex<()> = Mutex::new(());
+    const CTRL_BREAK_EVENT: u32 = 1;
+
+    let _guard = CONSOLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        if ffi::AttachConsole(pid) == 0 {
+            return false;
+        }
+        let _ = ffi::SetConsoleCtrlHandler(None, 1);
+        let sent = ffi::GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid) != 0;
+        let _ = ffi::FreeConsole();
+        let _ = ffi::SetConsoleCtrlHandler(None, 0);
+        sent
     }
 }
 
@@ -75,12 +269,16 @@ pub fn resolve_windows_profile_dir() -> Option<PathBuf> {
             std::ptr::null_mut(),
             &mut raw_ptr,
         );
-        if hr != 0 || raw_ptr.is_null() {
+        if raw_ptr.is_null() {
             return None;
         }
-        let s = wide_ptr_to_string(raw_ptr);
+        let s = if hr == 0 {
+            wide_ptr_to_string(raw_ptr)
+        } else {
+            String::new()
+        };
         ffi::CoTaskMemFree(raw_ptr as *const std::ffi::c_void);
-        if s.is_empty() {
+        if hr != 0 || s.is_empty() {
             None
         } else {
             Some(PathBuf::from(s))
@@ -137,6 +335,7 @@ pub fn open_url_shell_execute(validated_url: &str) -> Result<(), String> {
 }
 
 /// Opens a verified non-reparse directory in Windows Explorer directly (zero `cmd.exe`, `[W-PROC-1]`).
+/// Validates `SystemRoot`/`WINDIR` with zero-syscall local path check BEFORE any filesystem probe (`[W-FS-1]`).
 #[cfg(windows)]
 pub fn open_dir_explorer(logs_dir: &Path) -> Result<String, String> {
     use crate::security::{assert_not_reparse_or_symlink, sanitized_command};
@@ -145,10 +344,10 @@ pub fn open_dir_explorer(logs_dir: &Path) -> Result<String, String> {
         return Err("Logs path is not a regular directory".to_string());
     }
 
-    let sys_root = std::env::var_os("SystemRoot")
-        .or_else(|| std::env::var_os("WINDIR"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let sys_root = match std::env::var("SystemRoot").or_else(|_| std::env::var("WINDIR")) {
+        Ok(raw) if !raw.trim().is_empty() => PathBuf::from(validate_windows_local_abs_path(&raw)?),
+        _ => PathBuf::from(r"C:\Windows"),
+    };
     let explorer = sys_root.join("explorer.exe");
     let exp_meta = assert_not_reparse_or_symlink(&explorer)?;
     if !exp_meta.is_file() {
@@ -241,6 +440,124 @@ impl Drop for WinJobObject {
 }
 
 #[cfg(windows)]
+fn is_windows_temp_root(path: &Path) -> bool {
+    let norm = |s: &str| {
+        s.trim()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    };
+    let target = norm(&path.to_string_lossy());
+    if target.is_empty() {
+        return false;
+    }
+    let candidates = [
+        std::env::temp_dir().to_string_lossy().into_owned(),
+        std::env::var("TEMP").unwrap_or_default(),
+        std::env::var("TMP").unwrap_or_default(),
+    ];
+    candidates.iter().any(|c| {
+        let nc = norm(c);
+        !nc.is_empty() && target == nc
+    })
+}
+
+#[cfg(windows)]
+fn reject_existing_ancestor_reparse_points(clean: &Path) -> Result<(), String> {
+    use crate::security::is_reparse_or_symlink;
+    let s = clean.to_string_lossy();
+    let bytes = s.as_bytes();
+    if bytes.len() < 3 || bytes[1] != b':' {
+        return Err(format!("Non-local Windows path '{}'", clean.display()));
+    }
+    let mut cur = PathBuf::from(&s[..3]);
+    for seg in s[3..].split('\\').filter(|part| !part.is_empty()) {
+        cur.push(seg);
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            if is_reparse_or_symlink(&meta) {
+                return Err(format!(
+                    "Refusing symlink or reparse point in path '{}'",
+                    cur.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn open_handle_no_reparse(path: &Path, expect_dir: bool) -> Result<*mut std::ffi::c_void, String> {
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let invalid_handle = (-1isize) as *mut std::ffi::c_void;
+
+    let wide = to_wide_nul(&path.to_string_lossy());
+    let handle = unsafe {
+        ffi::CreateFileW(
+            wide.as_ptr(),
+            WRITE_DAC | READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle == invalid_handle {
+        return Err(format!(
+            "CreateFileW('{}') for ACL failed: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    if let Err(e) = verify_handle_attributes(handle, expect_dir, &path.to_string_lossy()) {
+        unsafe {
+            ffi::CloseHandle(handle);
+        }
+        return Err(e);
+    }
+    Ok(handle)
+}
+
+#[cfg(windows)]
+fn verify_handle_attributes(
+    handle: *mut std::ffi::c_void,
+    expect_dir: bool,
+    label: &str,
+) -> Result<(), String> {
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+    let mut info = ffi::BY_HANDLE_FILE_INFORMATION::default();
+    let ok = unsafe { ffi::GetFileInformationByHandle(handle, &mut info) };
+    if ok == 0 {
+        return Err(format!(
+            "GetFileInformationByHandle('{label}') failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    if (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(format!(
+            "Refusing to apply ACL to reparse point or symlink '{label}'"
+        ));
+    }
+    let actual_dir = (info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if expect_dir && !actual_dir {
+        return Err(format!("Path '{label}' is not a directory"));
+    }
+    if !expect_dir && actual_dir {
+        return Err(format!("Refusing to restrict directory '{label}' as regular file"));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 fn to_wide_nul(s: &str) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     std::ffi::OsStr::new(s)
@@ -327,14 +644,13 @@ fn current_user_sid_string() -> Result<String, String> {
 }
 
 #[cfg(windows)]
-fn set_named_dacl_from_sddl(path: &Path, sddl: &str) -> Result<(), String> {
+fn apply_sddl_to_handle(handle: *mut std::ffi::c_void, sddl: &str) -> Result<(), String> {
     const SDDL_REVISION_1: u32 = 1;
     const SE_FILE_OBJECT: u32 = 1;
     const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
     const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
 
     let sddl_wide = to_wide_nul(sddl);
-    let mut path_wide = to_wide_nul(&path.to_string_lossy());
 
     unsafe {
         let mut sd: *mut std::ffi::c_void = std::ptr::null_mut();
@@ -366,8 +682,8 @@ fn set_named_dacl_from_sddl(path: &Path, sddl: &str) -> Result<(), String> {
             return Err("Failed to extract DACL from SDDL security descriptor".to_string());
         }
 
-        let status = ffi::SetNamedSecurityInfoW(
-            path_wide.as_mut_ptr(),
+        let status = ffi::SetSecurityInfo(
+            handle,
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
             std::ptr::null_mut(),
@@ -377,10 +693,7 @@ fn set_named_dacl_from_sddl(path: &Path, sddl: &str) -> Result<(), String> {
         );
         ffi::LocalFree(sd);
         if status != 0 {
-            return Err(format!(
-                "SetNamedSecurityInfoW('{}') failed with Win32 error {status}",
-                path.display()
-            ));
+            return Err(format!("SetSecurityInfo failed with Win32 error {status}"));
         }
     }
     Ok(())
@@ -397,6 +710,28 @@ mod ffi {
         pub data2: u16,
         pub data3: u16,
         pub data4: [u8; 8],
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct FILETIME {
+        pub dw_low_date_time: u32,
+        pub dw_high_date_time: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct BY_HANDLE_FILE_INFORMATION {
+        pub dw_file_attributes: u32,
+        pub ft_creation_time: FILETIME,
+        pub ft_last_access_time: FILETIME,
+        pub ft_last_write_time: FILETIME,
+        pub dw_volume_serial_number: u32,
+        pub n_file_size_high: u32,
+        pub n_file_size_low: u32,
+        pub n_number_of_links: u32,
+        pub n_file_index_high: u32,
+        pub n_file_index_low: u32,
     }
 
     #[repr(C)]
@@ -449,6 +784,19 @@ mod ffi {
     #[link(name = "kernel32")]
     extern "system" {
         pub fn SetDefaultDllDirectories(directory_flags: u32) -> i32;
+        pub fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut c_void,
+        ) -> *mut c_void;
+        pub fn GetFileInformationByHandle(
+            h_file: *mut c_void,
+            lp_file_information: *mut BY_HANDLE_FILE_INFORMATION,
+        ) -> i32;
         pub fn CreateJobObjectW(
             lp_job_attributes: *const c_void,
             lp_name: *const u16,
@@ -464,6 +812,13 @@ mod ffi {
         pub fn GetSystemPowerStatus(lp_system_power_status: *mut SYSTEM_POWER_STATUS) -> i32;
         pub fn GetCurrentProcess() -> *mut c_void;
         pub fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+        pub fn AttachConsole(dw_process_id: u32) -> i32;
+        pub fn FreeConsole() -> i32;
+        pub fn SetConsoleCtrlHandler(
+            handler_routine: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+        pub fn GenerateConsoleCtrlEvent(dw_ctrl_event: u32, dw_process_group_id: u32) -> i32;
     }
 
     #[link(name = "advapi32")]
@@ -493,8 +848,8 @@ mod ffi {
             p_dacl: *mut *mut c_void,
             lpb_dacl_defaulted: *mut i32,
         ) -> i32;
-        pub fn SetNamedSecurityInfoW(
-            p_object_name: *mut u16,
+        pub fn SetSecurityInfo(
+            handle: *mut c_void,
             object_type: u32,
             security_info: u32,
             psid_owner: *mut c_void,
@@ -533,21 +888,64 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_build_protected_dacl_sddl_validates_sid_and_inheritance() {
+    fn test_build_protected_dacl_sddl_validates_strict_numeric_sid() {
         let dir_sddl = build_protected_dacl_sddl("S-1-5-21-123456-7890-1001", true).unwrap();
         assert_eq!(
             dir_sddl,
             "D:P(A;OICI;FA;;;S-1-5-21-123456-7890-1001)(A;OICI;FA;;;SY)"
         );
 
-        let file_sddl = build_protected_dacl_sddl("S-1-5-21-123456-7890-1001", false).unwrap();
-        assert_eq!(
-            file_sddl,
-            "D:P(A;;FA;;;S-1-5-21-123456-7890-1001)(A;;FA;;;SY)"
-        );
+        let file_sddl = build_protected_dacl_sddl("S-1-5-18", false).unwrap();
+        assert_eq!(file_sddl, "D:P(A;;FA;;;S-1-5-18)(A;;FA;;;SY)");
 
-        assert!(build_protected_dacl_sddl("", true).is_err());
-        assert!(build_protected_dacl_sddl("WD", true).is_err());
-        assert!(build_protected_dacl_sddl("S-1-5-21-1)(A;;FA;;;WD", true).is_err());
+        for bad in [
+            "",
+            "WD",
+            "S-1-SSS---",
+            "S-1-5",
+            "S-1-5-",
+            "S-1--5-18",
+            "S-2-5-18",
+            "S-1-5-21-1)(A;;FA;;;WD",
+        ] {
+            assert!(
+                build_protected_dacl_sddl(bad, true).is_err(),
+                "expected invalid SID rejection for '{bad}'"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_windows_local_abs_path_rejects_unc_ads_reserved_and_accepts_quoted() {
+        assert_eq!(
+            validate_windows_local_abs_path(r#""C:\Program Files\Tailscale""#).unwrap(),
+            r"C:\Program Files\Tailscale"
+        );
+        assert_eq!(
+            validate_windows_local_abs_path("D:/Users/alice/.hydra").unwrap(),
+            r"D:\Users\alice\.hydra"
+        );
+        for bad in [
+            "",
+            r"\\attacker\share\bin",
+            "//attacker/share/bin",
+            r"\/attacker\share",
+            r"/\attacker/share",
+            r"\??\C:\Windows",
+            r"C:",
+            r"\Windows",
+            r"C:\Users\alice\file.txt:stream",
+            r"C:\Users\alice\CON.txt",
+            r"C:\Users\alice\NUL",
+            r"C:\Users\alice\bad.",
+            r"C:\Users\alice\bad ",
+            r"C:\Users\..\Windows",
+            "C:\\Windows\nEvil",
+        ] {
+            assert!(
+                validate_windows_local_abs_path(bad).is_err(),
+                "expected rejection for '{bad}'"
+            );
+        }
     }
 }

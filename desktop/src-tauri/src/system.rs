@@ -123,32 +123,34 @@ pub fn augmented_search_dirs() -> Vec<PathBuf> {
 
     #[cfg(windows)]
     {
+        use crate::win_api::validate_windows_local_abs_path;
         let mut seen: HashSet<PathBuf> = dirs.iter().cloned().collect();
         let mut push_win = |p: PathBuf| {
-            let s = p.to_string_lossy();
-            if !p.is_absolute() || s.starts_with("\\\\") || s.starts_with("//") || has_control_chars(&s) {
+            let Ok(norm) = validate_windows_local_abs_path(&p.to_string_lossy()) else {
                 return;
-            }
-            if seen.insert(p.clone()) {
-                dirs.push(p);
+            };
+            let clean = PathBuf::from(norm);
+            if seen.insert(clean.clone()) {
+                dirs.push(clean);
             }
         };
-        if let Some(local_app) = env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        if let Some(raw) = env::var("LOCALAPPDATA").ok().and_then(|v| validate_windows_local_abs_path(&v).ok()) {
+            let local_app = PathBuf::from(raw);
             push_win(local_app.join("agy").join("bin"));
             push_win(local_app.join("omp"));
             push_win(local_app.join("pnpm"));
             push_win(local_app.join("Programs"));
         }
-        if let Some(app_data) = env::var_os("APPDATA").map(PathBuf::from) {
-            push_win(app_data.join("npm"));
+        if let Some(raw) = env::var("APPDATA").ok().and_then(|v| validate_windows_local_abs_path(&v).ok()) {
+            push_win(PathBuf::from(raw).join("npm"));
         }
         if let Some(ref home_dir) = home {
             push_win(home_dir.join(".kimi-code").join("bin"));
             push_win(home_dir.join(".cargo").join("bin"));
             push_win(home_dir.join(".bun").join("bin"));
         }
-        if let Some(nvm_sym) = env::var_os("NVM_SYMLINK").map(PathBuf::from) {
-            push_win(nvm_sym);
+        if let Some(raw) = env::var("NVM_SYMLINK").ok().and_then(|v| validate_windows_local_abs_path(&v).ok()) {
+            push_win(PathBuf::from(raw));
         }
     }
 
@@ -447,11 +449,10 @@ pub fn find_in_dirs_for_platform(dirs: &[PathBuf], bin: &str, is_windows: bool) 
                 format!("{bin}.{ext}")
             };
             for dir in dirs {
-                let ds = dir.to_string_lossy();
-                if ds.starts_with("\\\\") || ds.starts_with("//") {
+                let Some(safe_dir) = sanitize_windows_probe_dir(dir) else {
                     continue;
-                }
-                let candidate = dir.join(&name);
+                };
+                let candidate = safe_dir.join(&name);
                 if is_windows_probe_candidate(&candidate) {
                     return Some(candidate);
                 }
@@ -486,10 +487,13 @@ pub fn sanitized_command_with_augmented_path(program: &Path) -> Command {
 pub fn find_tailscale_binary() -> Option<PathBuf> {
     #[cfg(windows)]
     {
+        use crate::win_api::validate_windows_local_abs_path;
         let mut trusted = Vec::new();
         for env_key in ["ProgramFiles", "ProgramFiles(x86)"] {
-            if let Some(pf) = env::var_os(env_key).map(PathBuf::from) {
-                trusted.push(pf.join("Tailscale").join("tailscale.exe"));
+            if let Ok(raw) = env::var(env_key) {
+                if let Ok(clean) = validate_windows_local_abs_path(&raw) {
+                    trusted.push(PathBuf::from(clean).join("Tailscale").join("tailscale.exe"));
+                }
             }
         }
         trusted.push(PathBuf::from(r"C:\Program Files\Tailscale\tailscale.exe"));
@@ -501,11 +505,10 @@ pub fn find_tailscale_binary() -> Option<PathBuf> {
         }
         if let Some(path_os) = env::var_os("PATH") {
             for dir in env::split_paths(&path_os) {
-                let ds = dir.to_string_lossy();
-                if !dir.is_absolute() || ds.starts_with("\\\\") || ds.starts_with("//") {
+                let Ok(clean) = validate_windows_local_abs_path(&dir.to_string_lossy()) else {
                     continue;
-                }
-                let candidate = dir.join("tailscale.exe");
+                };
+                let candidate = PathBuf::from(clean).join("tailscale.exe");
                 if is_non_reparse_exe_file(&candidate) {
                     return Some(candidate);
                 }
@@ -528,6 +531,39 @@ pub fn find_tailscale_binary() -> Option<PathBuf> {
         }
         candidates.into_iter().find(|p| is_executable(p))
     }
+}
+
+/// Zero-syscall pre-validation for Windows probe directories (`[W-FS-1]`, `[W-PROC-1]`):
+/// strips outer double quotes and rejects UNC/namespace prefixes, control chars, ADS `:`, and
+/// reserved Windows device names before any filesystem metadata probe.
+fn sanitize_windows_probe_dir(dir: &Path) -> Option<PathBuf> {
+    let raw = dir.to_string_lossy();
+    let mut trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        trimmed = trimmed[1..trimmed.len() - 1].trim();
+    }
+    if trimmed.is_empty()
+        || has_control_chars(trimmed)
+        || trimmed.starts_with("\\\\")
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("\\/")
+        || trimmed.starts_with("/\\")
+        || trimmed.starts_with("\\??\\")
+    {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let looks_win = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if cfg!(windows) || looks_win {
+        let norm = crate::win_api::validate_windows_local_abs_path(trimmed).ok()?;
+        return Some(PathBuf::from(norm));
+    }
+    for seg in trimmed.split(['/', '\\']).filter(|s| !s.is_empty()) {
+        if crate::win_api::validate_windows_path_segment(seg).is_err() {
+            return None;
+        }
+    }
+    Some(PathBuf::from(trimmed))
 }
 
 fn is_windows_probe_candidate(path: &Path) -> bool {
@@ -1101,8 +1137,9 @@ pub fn run_skills_subcommand(sub: &str) -> Result<CommandOutputSummary, String> 
     }
     let agent_bin = find_hydra_binary("agent-server")
         .ok_or_else(|| "agent-server binary not found in PATH or ~/.local/bin".to_string())?;
+    let hydra_dir = hydra_home_dir()?;
     let out = sanitized_command_with_augmented_path(&agent_bin)
-        .args(["skills", sub])
+        .args(["skills", sub, "--dir", &hydra_dir.to_string_lossy()])
         .output()
         .map_err(|e| format!("Failed to invoke agent-server skills {sub}: {e}"))?;
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -1528,10 +1565,23 @@ Restart=always
             find_in_dirs_for_platform(&dirs, "kimi", true),
             Some(bin_dir.join("kimi.exe"))
         );
-        // .cmd discovered when no .exe present.
+        // .cmd discovered when no .exe present; UNC / namespace / reserved dirs skipped pre-syscall ([MF-4]).
+        let mixed_dirs = vec![
+            PathBuf::from(r"\\attacker\share\bin"),
+            PathBuf::from(r"\/attacker\share\bin"),
+            PathBuf::from(r"\??\C:\Windows"),
+            PathBuf::from(r"C:\Users\alice\CON"),
+            bin_dir.clone(),
+        ];
         assert_eq!(
-            find_in_dirs_for_platform(&dirs, "codex", true),
+            find_in_dirs_for_platform(&mixed_dirs, "codex", true),
             Some(bin_dir.join("codex.cmd"))
+        );
+        // Quoted path segment strips balanced quotes cleanly.
+        let quoted_dir = PathBuf::from(format!("\"{}\"", bin_dir.display()));
+        assert_eq!(
+            find_in_dirs_for_platform(&[quoted_dir], "kimi", true),
+            Some(bin_dir.join("kimi.exe"))
         );
 
         let snap = EnvironmentSnapshot {

@@ -208,6 +208,7 @@ export function App({
             canReturnToDashboard={effectiveMode !== "unconfigured"}
             initialBranch={wizardOverride ?? initialWizardBranch}
             initialWorkerPaste={initialWorkerPaste}
+            onSelectBranch={(next) => setWizardOverride(next)}
             onReturnToDashboard={() => setWizardOverride(null)}
             onRefresh={refresh}
             onBanner={pushBanner}

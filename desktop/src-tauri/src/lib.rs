@@ -185,19 +185,34 @@ async fn apply_companion_update(
     .await
     .map_err(|e| format!("Companion update task failed: {e}"))??;
 
-    // On Windows (`[W-UPD-1]`): gracefully stop embedded sidecars so NSIS can overwrite binaries
-    // cleanly, then launch verified installer directly (no cmd.exe, no Zone.Identifier tampering).
+    // On Windows (`[W-UPD-1]`): validate installer path is non-reparse regular file BEFORE stopping
+    // sidecars; stop Hub/Agent temporarily (recoverable if spawn fails), then spawn verified
+    // installer directly and exit app so NSIS can cleanly replace Hydra Companion.exe.
     if res.strategy == "windows_nsis_installer" && !is_sandboxed_service_env() {
-        pm.shutdown_all();
         let target_path = Path::new(&res.target_path);
-        if target_path.is_file() && sanitized_command(target_path).spawn().is_ok() {
-            res.restarted = true;
-            res.message = format!(
-                "Verified installer launched from {}. Follow the installer wizard to complete the upgrade.",
-                res.target_path
-            );
-            let _ = app.emit("hydra://refresh", ());
+        let meta = crate::security::assert_not_reparse_or_symlink(target_path)?;
+        if !meta.is_file() {
+            return Err(format!(
+                "Verified installer path '{}' is not a regular file",
+                target_path.display()
+            ));
         }
+        pm.stop_all_temporarily();
+        sanitized_command(target_path)
+            .spawn()
+            .map_err(|e| format!("Failed to launch verified installer '{}': {e}", res.target_path))?;
+        pm.shutdown_all();
+        res.restarted = true;
+        res.message = format!(
+            "Verified installer launched from {}. Hydra Companion will exit so the installer can complete the upgrade.",
+            res.target_path
+        );
+        let _ = app.emit("hydra://refresh", ());
+        let exit_handle = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            exit_handle.exit(0);
+        });
     }
 
     Ok(res)
@@ -676,11 +691,15 @@ pub fn run() {
     win_api::harden_dll_search_path();
     let process_manager = Arc::new(ProcessManager::new());
 
-    tauri::Builder::default()
-        .manage(Arc::clone(&process_manager))
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+    let mut builder = tauri::Builder::default().manage(Arc::clone(&process_manager));
+    // Only enforce OS single-instance lock outside sandboxed QA/test runs (`[W-SBX-1]`).
+    if !is_sandboxed_service_env() {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main_window(app, None);
-        }))
+        }));
+    }
+
+    let app = builder
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
             process_manager.auto_start_configured();
@@ -722,8 +741,16 @@ pub fn run() {
             open_logs_folder,
             sync_tray_menu,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Hydra Companion");
+        .build(tauri::generate_context!())
+        .expect("error while building Hydra Companion");
+
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            if let Some(pm) = app_handle.try_state::<Arc<ProcessManager>>() {
+                pm.shutdown_all();
+            }
+        }
+    });
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@
 //! backoff + circuit breaker (5 failures within 60s), and graceful WAL-safe shutdown.
 
 use std::collections::VecDeque;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::{Arc, Mutex};
@@ -288,20 +288,9 @@ pub fn open_rotated_log_file(log_path: &Path, max_bytes: u64) -> Result<File, St
         }
     }
 
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let file = opts
-        .open(log_path)
+    let file = crate::win_api::open_private_append_file(log_path)
         .map_err(|e| format!("Open log file '{}': {e}", log_path.display()))?;
-    #[cfg(windows)]
-    {
-        let _ = crate::win_api::apply_protected_dacl(log_path, false);
-    }
+    crate::win_api::apply_protected_dacl_to_file(&file)?;
     Ok(file)
 }
 
@@ -672,7 +661,7 @@ impl ProcessManager {
             slot.generation
         };
 
-        match spawn_sidecar_child(&spec, &guard) {
+        match spawn_sidecar_child(&spec, &mut guard) {
             Ok(child) => {
                 let pid = child.id();
                 let slot = guard.slot_mut(role);
@@ -765,7 +754,7 @@ impl ProcessManager {
                         slot.spec.clone()
                     };
                     if let Some(spec) = spec {
-                        match spawn_sidecar_child(&spec, &guard) {
+                        match spawn_sidecar_child(&spec, &mut guard) {
                             Ok(child) => {
                                 let pid = child.id();
                                 let slot = guard.slot_mut(role);
@@ -799,6 +788,24 @@ impl ProcessManager {
         slot.snapshot()
     }
 
+    /// Stops Hub and Agent sidecars cleanly WITHOUT setting `shutting_down = true` or dropping
+    /// the Win32 Job Object — used before launching the Windows NSIS installer so failure/cancel
+    /// leaves the process manager recoverable (`[W-UPD-1]`).
+    pub fn stop_all_temporarily(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.hub.generation = guard.hub.generation.wrapping_add(1);
+        guard.hub.desired_running = false;
+        terminate_slot_child(&mut guard.hub);
+        guard.hub.state = "stopped".to_string();
+        guard.hub.pid = None;
+
+        guard.agent.generation = guard.agent.generation.wrapping_add(1);
+        guard.agent.desired_running = false;
+        terminate_slot_child(&mut guard.agent);
+        guard.agent.state = "stopped".to_string();
+        guard.agent.pid = None;
+    }
+
     /// Gracefully stops all embedded sidecar processes and closes the Win32 Job Object.
     pub fn shutdown_all(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -823,7 +830,22 @@ impl ProcessManager {
     }
 }
 
-fn spawn_sidecar_child(spec: &SpawnSpec, inner: &ProcessManagerInner) -> Result<Child, String> {
+impl Drop for ProcessManager {
+    fn drop(&mut self) {
+        self.shutdown_all();
+    }
+}
+
+fn spawn_sidecar_child(spec: &SpawnSpec, inner: &mut ProcessManagerInner) -> Result<Child, String> {
+    #[cfg(windows)]
+    {
+        if inner.job.is_none() {
+            inner.job = Some(crate::win_api::WinJobObject::new_kill_on_close().map_err(|e| {
+                format!("Refusing to start sidecar without Win32 Job Object protection: {e}")
+            })?);
+        }
+    }
+
     let log_file = open_rotated_log_file(&spec.log_path, MAX_LOG_BYTES)?;
     let err_file = log_file
         .try_clone()
@@ -836,6 +858,14 @@ fn spawn_sidecar_child(spec: &SpawnSpec, inner: &ProcessManagerInner) -> Result<
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(err_file));
 
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    }
+
     #[allow(unused_mut)]
     let mut child = cmd
         .spawn()
@@ -843,12 +873,15 @@ fn spawn_sidecar_child(spec: &SpawnSpec, inner: &ProcessManagerInner) -> Result<
 
     #[cfg(windows)]
     {
-        if let Some(job) = &inner.job {
-            if let Err(e) = job.assign_child(&child) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("Failed to bind sidecar to Job Object: {e}"));
-            }
+        let job = inner.job.as_ref().ok_or_else(|| {
+            let _ = child.kill();
+            let _ = child.wait();
+            "Win32 Job Object unavailable after spawn".to_string()
+        })?;
+        if let Err(e) = job.assign_child(&child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("Failed to bind sidecar to Job Object: {e}"));
         }
     }
     #[cfg(not(windows))]
@@ -863,7 +896,7 @@ fn terminate_slot_child(slot: &mut ManagedSlot) {
     let Some(mut child) = slot.child.take() else {
         return;
     };
-    // Send SIGTERM on Unix for clean SQLite WAL checkpoint; on Windows kill + bounded wait.
+    // Graceful termination first so Go's `signal.NotifyContext` can flush SQLite WAL checkpoints.
     #[cfg(unix)]
     {
         let pid = child.id().to_string();
@@ -876,6 +909,18 @@ fn terminate_slot_child(slot: &mut ManagedSlot) {
                 return;
             }
             thread::sleep(Duration::from_millis(50));
+        }
+    }
+    #[cfg(windows)]
+    {
+        if crate::win_api::graceful_ctrl_break_windows(child.id()) {
+            let deadline = Instant::now() + Duration::from_millis(2500);
+            while Instant::now() < deadline {
+                if let Ok(Some(_)) = child.try_wait() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
         }
     }
     let _ = child.kill();
