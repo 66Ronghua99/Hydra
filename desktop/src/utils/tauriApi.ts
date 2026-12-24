@@ -148,6 +148,7 @@ export interface InstallNetworkOptions {
 
 export interface EnvironmentSnapshot {
   platform: string;
+  hostname?: string;
   tailscale: TailscaleStatus;
   hub_db: HubDbStatus;
   config: AgentConfigSummary;
@@ -175,6 +176,26 @@ export interface WorkerEnrollRequest {
   pairing_token: string;
   machine_name: string;
   allowed_roots: string[];
+  hub_transport?: string;
+  hub_proxy?: string;
+  tailscale_socket?: string;
+}
+
+export interface ParsedEnrollCommand {
+  recognized: boolean;
+  hub_url: string;
+  is_non_tailscale_warning: boolean;
+  owner_pubkey: string;
+  has_pairing_token: boolean;
+  token_preview: string;
+  sanitized_command: string;
+  machine_name: string | null;
+  allowed_roots: string[];
+  hub_transport: string | null;
+  hub_proxy: string | null;
+  tailscale_socket: string | null;
+  missing_fields: string[];
+  warnings: string[];
 }
 
 export interface CommandOutputSummary {
@@ -282,6 +303,10 @@ export function getSkillsStatus(): Promise<CommandOutputSummary> {
 
 export function syncSkills(): Promise<CommandOutputSummary> {
   return invoke<CommandOutputSummary>("sync_skills");
+}
+
+export function parseEnrollCommandBackend(raw: string): Promise<ParsedEnrollCommand> {
+  return invoke<ParsedEnrollCommand>("parse_enroll_command", { raw });
 }
 
 export function enrollDesktopWorker(request: WorkerEnrollRequest): Promise<CommandOutputSummary> {

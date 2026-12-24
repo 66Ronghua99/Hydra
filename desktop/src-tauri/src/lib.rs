@@ -1,5 +1,6 @@
 pub mod companion_state;
 pub mod config;
+pub mod enroll_parse;
 pub mod installer;
 pub mod security;
 pub mod service_install;
@@ -16,6 +17,7 @@ use crate::companion_state::{
     SetPinnedHubUrlResult,
 };
 use crate::config::{update_config_fields, AgentConfigPatch, AgentConfigSummary};
+use crate::enroll_parse::{parse_enroll_command_preview, ParsedEnrollCommand};
 use crate::installer::{
     apply_companion_update as run_apply_companion_update,
     check_companion_update as run_check_companion_update,
@@ -24,6 +26,7 @@ use crate::installer::{
 };
 use crate::security::{
     hydra_home_dir, open_hydra_logs_dir, open_validated_url_in_browser, validate_workbench_url,
+    ZeroizeSecretGuard,
 };
 use crate::service_install::{
     install_agent_service as run_install_agent_service,
@@ -232,6 +235,12 @@ fn get_skills_status() -> Result<CommandOutputSummary, String> {
 #[tauri::command]
 fn sync_skills() -> Result<CommandOutputSummary, String> {
     run_skills_subcommand("sync")
+}
+
+#[tauri::command]
+fn parse_enroll_command(raw: String) -> Result<ParsedEnrollCommand, String> {
+    let raw_guard = ZeroizeSecretGuard(raw);
+    parse_enroll_command_preview(raw_guard.as_str())
 }
 
 #[tauri::command]
@@ -482,6 +491,7 @@ pub fn run() {
             manage_user_service,
             get_skills_status,
             sync_skills,
+            parse_enroll_command,
             enroll_desktop_worker,
             open_logs_folder,
             sync_tray_menu,
@@ -501,6 +511,7 @@ mod tests {
     fn sample_snapshot(mode: &str, url: &str) -> EnvironmentSnapshot {
         EnvironmentSnapshot {
             platform: "macos".to_string(),
+            hostname: "Cory-MacBook".to_string(),
             tailscale: TailscaleStatus::default(),
             hub_db: HubDbStatus {
                 path: "/tmp/hub.db".to_string(),

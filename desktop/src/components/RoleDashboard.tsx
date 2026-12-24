@@ -6,6 +6,7 @@ import {
   isNonTailscaleRemoteUrl,
   redactProxyUrlForDisplay,
 } from "../utils/companionHelpers";
+import { isForbiddenWorkspaceRoot } from "../utils/enrollParser";
 import {
   getSkillsStatus,
   installAgentService,
@@ -240,7 +241,7 @@ export function RoleDashboard({
     try {
       const picked = await pickWorkspaceDirectory();
       if (!picked) return;
-      if (picked.trim() === "/") {
+      if (isForbiddenWorkspaceRoot(picked, snapshot.platform)) {
         onBanner("error", t.config.rootSlashWarning);
         return;
       }

@@ -20,6 +20,7 @@ export interface CompanionAppProps {
   initialLocale?: Locale;
   initialWizardOpen?: boolean;
   initialWizardBranch?: WizardBranch;
+  initialWorkerPaste?: string;
   initialQrOpen?: boolean;
   initialSettingsOpen?: boolean;
   initialUpdateCheck?: UpdateCheckResult | null;
@@ -31,6 +32,7 @@ export function App({
   initialLocale,
   initialWizardOpen = false,
   initialWizardBranch = "choose",
+  initialWorkerPaste = "",
   initialQrOpen = false,
   initialSettingsOpen = false,
   initialUpdateCheck = null,
@@ -205,6 +207,7 @@ export function App({
             t={t}
             canReturnToDashboard={effectiveMode !== "unconfigured"}
             initialBranch={wizardOverride ?? initialWizardBranch}
+            initialWorkerPaste={initialWorkerPaste}
             onReturnToDashboard={() => setWizardOverride(null)}
             onRefresh={refresh}
             onBanner={pushBanner}

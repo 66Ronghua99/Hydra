@@ -1,22 +1,27 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { App } from "./App";
+import { runOneClickWorkerEnroll } from "./components/WelcomeWizard";
+import { en } from "./i18n/en";
 import {
   isNonTailscaleRemoteUrl,
   redactProxyUrlForDisplay,
   resolveEffectiveHubUrl,
   resolveEffectiveMode,
 } from "./utils/companionHelpers";
+import { parseEnrollCommand } from "./utils/enrollParser";
 import type {
   ApplyUpdateResult,
   EnvironmentSnapshot,
   UpdateCheckResult,
+  WorkerEnrollRequest,
 } from "./utils/tauriApi";
 
 function makeSnapshot(overrides: Partial<EnvironmentSnapshot> = {}): EnvironmentSnapshot {
   return {
     platform: "macos",
+    hostname: "Cory-MacBook",
     tailscale: {
       installed: true,
       binary_path: "/usr/local/bin/tailscale",
@@ -146,9 +151,9 @@ describe("Hydra Desktop Companion v2 — State-Aware UI & Security Invariants", 
     expect(html).toContain("not a Tailscale MagicDNS (*.ts.net)");
   });
 
-  it("renders Worker wizard with 1-click SHA-256 install, read-only peers, and mandatory fingerprint confirmation", () => {
+  it("renders Worker wizard with single-box one-click paste UX, hostname prefill, verification card, token redaction, and collapsible manual fields", () => {
     const snap = makeSnapshot({ effective_mode: "unconfigured" });
-    const html = renderToStaticMarkup(
+    const htmlEmpty = renderToStaticMarkup(
       <App
         initialSnapshot={snap}
         initialLocale="en"
@@ -156,11 +161,238 @@ describe("Hydra Desktop Companion v2 — State-Aware UI & Security Invariants", 
         initialWizardBranch="worker"
       />
     );
-    expect(html).toContain('data-testid="wizard-worker-flow"');
-    expect(html).toContain('data-testid="install-agent-bins-btn"');
-    expect(html).toContain("linux-dev.tail1234.ts.net");
-    expect(html).toContain("Re-enter Owner Public Key Fingerprint to Confirm");
-    expect(html).toContain('data-testid="install-agent-service-btn"');
+    expect(htmlEmpty).toContain('data-testid="wizard-worker-flow"');
+    expect(htmlEmpty).toContain('data-testid="install-agent-bins-btn"');
+    expect(htmlEmpty).toContain('data-testid="worker-paste-input"');
+    expect(htmlEmpty).toContain('data-testid="worker-paste-clipboard-btn"');
+    expect(htmlEmpty).toContain('data-testid="worker-one-click-enroll-btn"');
+    expect(htmlEmpty).toContain('data-testid="worker-manual-advanced"');
+    expect(htmlEmpty).toContain("Cory-MacBook");
+    expect(htmlEmpty).toContain("linux-dev.tail1234.ts.net");
+    // Manual double-typing fingerprint field is gone from the default UI.
+    expect(htmlEmpty).not.toContain("Re-enter Owner Public Key Fingerprint to Confirm");
+
+    // Simulate pasting a full Hub enroll command (non-Tailscale HTTPS to verify phishing alert too).
+    const secretToken = "actrl_pair_super_secret_token_987654321";
+    const pastedCmd = `agent-server enroll --hub https://hub.example.com --token ${secretToken} --owner-pubkey ed25519:deadbeef01234567`;
+    const htmlPasted = renderToStaticMarkup(
+      <App
+        initialSnapshot={snap}
+        initialLocale="zh-CN"
+        initialWizardOpen
+        initialWizardBranch="worker"
+        initialWorkerPaste={pastedCmd}
+      />
+    );
+    expect(htmlPasted).toContain('data-testid="worker-enroll-preview-card"');
+    expect(htmlPasted).toContain('data-testid="worker-preview-hub"');
+    expect(htmlPasted).toContain("https://hub.example.com");
+    expect(htmlPasted).toContain('data-testid="worker-non-tailscale-warning"');
+    expect(htmlPasted).toContain('data-testid="worker-preview-fingerprint"');
+    expect(htmlPasted).toContain("dead");
+    expect(htmlPasted).toContain("beef");
+    expect(htmlPasted).toContain('data-testid="worker-confirm-fp-checkbox"');
+    expect(htmlPasted).toContain("我已核对上方 Hub 地址与 Owner 公钥指纹与 Hub 页面一致");
+    expect(htmlPasted).toContain("actrl_pair_••••••••");
+    // Raw secret token must NEVER appear in rendered paste textarea or preview HTML!
+    expect(htmlPasted).not.toContain(secretToken);
+    // Primary submit button MUST remain disabled until anti-MITM confirmation checkbox is checked ([P1-2]).
+    expect(htmlPasted).toMatch(/disabled=""[^>]*data-testid="worker-one-click-enroll-btn"/);
+
+    // Rootless Linux paste without `--token` renders inline token input cleanly ([P1-1]).
+    const linuxSnap = makeSnapshot({ platform: "linux", effective_mode: "unconfigured" });
+    const htmlRootless = renderToStaticMarkup(
+      <App
+        initialSnapshot={linuxSnap}
+        initialLocale="en"
+        initialWizardOpen
+        initialWizardBranch="worker"
+        initialWorkerPaste="agent-server enroll --hub 'https://mac.tail1234.ts.net' --owner-pubkey 'ed25519:abcd1234' --hub-transport tailscale_uds --tailscale-socket '/home/alice/.hydra/ts/tailscaled.sock' --token-file -"
+      />
+    );
+    expect(htmlRootless).toContain('data-testid="worker-inline-token-input"');
+    expect(htmlRootless).toContain("Missing — paste token below");
+    expect(htmlRootless).toMatch(/disabled=""[^>]*data-testid="worker-one-click-enroll-btn"/);
+
+    // Invalid paste (non-loopback HTTP + secret token) must redact token in textarea, show error,
+    // NOT pollute preview card, and disable the submit button ([MF-2]).
+    const badPasteToken = "actrl_pair_must_never_leak_555";
+    const htmlBadPaste = renderToStaticMarkup(
+      <App
+        initialSnapshot={snap}
+        initialLocale="en"
+        initialWizardOpen
+        initialWizardBranch="worker"
+        initialWorkerPaste={`agent-server enroll --hub http://100.64.0.1:8080 --token ${badPasteToken} --owner-pubkey ed25519:bad`}
+      />
+    );
+    expect(htmlBadPaste).toContain('data-testid="worker-paste-errors"');
+    expect(htmlBadPaste).not.toContain(badPasteToken);
+    expect(htmlBadPaste).not.toContain('data-testid="worker-enroll-preview-card"');
+    expect(htmlBadPaste).toMatch(/disabled=""[^>]*data-testid="worker-one-click-enroll-btn"/);
+  });
+
+  it("enforces one-click worker enrollment security gates, wipes secret before IPC, and auto-starts service", async () => {
+    const rawToken = "actrl_pair_abcdef0123456789abcdef";
+    const parsed = parseEnrollCommand(
+      `agent-server enroll --hub https://hydra-mac.tail1234.ts.net --token ${rawToken} --owner-pubkey ed25519:11223344aabbccdd`
+    );
+    expect(parsed.errors).toEqual([]);
+
+    // 1. Must block when anti-MITM fingerprint confirmation checkbox is NOT checked.
+    const unconfirmed = await runOneClickWorkerEnroll({
+      hubUrl: parsed.hubUrl,
+      ownerPubkey: parsed.ownerPubkey,
+      fingerprintConfirmed: false,
+      pairingToken: parsed.pairingToken,
+      machineName: "Cory-WinPC",
+      allowedRoots: ["C:\\Users\\alice\\projects"],
+      autoStartService: true,
+      platform: "macos",
+      t: en,
+      clearSecretState: () => {},
+    });
+    expect(unconfirmed.ok).toBe(false);
+    expect(unconfirmed.message).toContain("Confirm that the Target Hub URL");
+
+    // 2. Must block forbidden roots (`/`, `/./`, `C:\`, `C:\.\`, UNC, Windows driveless `/foo`) & pasteErrors ([MF-1]/[MF-2]).
+    for (const badRoot of ["/", "/./", "C:\\", "C:\\.\\", "\\\\server\\share", "/Windows"]) {
+      const blocked = await runOneClickWorkerEnroll({
+        hubUrl: parsed.hubUrl,
+        ownerPubkey: parsed.ownerPubkey,
+        fingerprintConfirmed: true,
+        pairingToken: parsed.pairingToken,
+        machineName: "Cory-WinPC",
+        allowedRoots: [badRoot],
+        autoStartService: true,
+        platform: "windows",
+        t: en,
+        clearSecretState: () => {},
+      });
+      expect(blocked.ok).toBe(false);
+      expect(blocked.enrolled).toBe(false);
+    }
+
+    const blockedOnPasteErr = await runOneClickWorkerEnroll({
+      hubUrl: parsed.hubUrl,
+      ownerPubkey: parsed.ownerPubkey,
+      fingerprintConfirmed: true,
+      pairingToken: parsed.pairingToken,
+      machineName: "Cory-MacBook",
+      allowedRoots: ["/Users/alice/projects"],
+      pasteErrors: ["Unsupported flag '--evil'"],
+      autoStartService: true,
+      platform: "macos",
+      t: en,
+      clearSecretState: () => {},
+    });
+    expect(blockedOnPasteErr.ok).toBe(false);
+    expect(blockedOnPasteErr.message).toContain("--evil");
+
+    // Mode-unbound hub_proxy or non-Linux tailscale_socket must be rejected fail-closed ([MF-3]).
+    const blockedUnboundProxy = await runOneClickWorkerEnroll({
+      hubUrl: parsed.hubUrl,
+      ownerPubkey: parsed.ownerPubkey,
+      fingerprintConfirmed: true,
+      pairingToken: parsed.pairingToken,
+      machineName: "Cory-MacBook",
+      allowedRoots: ["/Users/alice/projects"],
+      hubTransport: "direct",
+      hubProxy: "http://127.0.0.1:7890",
+      autoStartService: true,
+      platform: "macos",
+      t: en,
+      clearSecretState: () => {},
+    });
+    expect(blockedUnboundProxy.ok).toBe(false);
+
+    const blockedMacUds = await runOneClickWorkerEnroll({
+      hubUrl: parsed.hubUrl,
+      ownerPubkey: parsed.ownerPubkey,
+      fingerprintConfirmed: true,
+      pairingToken: parsed.pairingToken,
+      machineName: "Cory-MacBook",
+      allowedRoots: ["/Users/alice/projects"],
+      hubTransport: "tailscale_uds",
+      tailscaleSocket: "/tmp/ts.sock",
+      autoStartService: true,
+      platform: "macos",
+      t: en,
+      clearSecretState: () => {},
+    });
+    expect(blockedMacUds.ok).toBe(false);
+
+    // 3. Happy path: clears secret state BEFORE awaiting enrollFn, passes matched fingerprint, and starts service.
+    const events: string[] = [];
+    let capturedReq: WorkerEnrollRequest | null = null;
+    const enrollFn = vi.fn(async (req: WorkerEnrollRequest) => {
+      events.push("enroll");
+      capturedReq = req;
+      return { ok: true, message: "Enrolled as machine_id=m-42" };
+    });
+    const installServiceFn = vi.fn(async () => {
+      events.push("install_service");
+      return {
+        service_name: "com.hydra.agent",
+        manager: "launchd (user)",
+        unit_path: "/tmp/com.hydra.agent.plist",
+        installed: true,
+        started: true,
+        skipped_live_control: false,
+        detail: "Installed and started com.hydra.agent",
+      };
+    });
+
+    const outcome = await runOneClickWorkerEnroll({
+      hubUrl: parsed.hubUrl,
+      ownerPubkey: parsed.ownerPubkey,
+      fingerprintConfirmed: true,
+      pairingToken: parsed.pairingToken,
+      machineName: "Cory-MacBook",
+      allowedRoots: ["/Users/alice/projects"],
+      autoStartService: true,
+      platform: "macos",
+      t: en,
+      clearSecretState: () => events.push("clear_secret"),
+      enrollFn,
+      installServiceFn,
+    });
+
+    expect(outcome.ok).toBe(true);
+    expect(outcome.enrolled).toBe(true);
+    expect(outcome.serviceStarted).toBe(true);
+    expect(events).toEqual(["clear_secret", "enroll", "install_service"]);
+    expect(capturedReq).toEqual({
+      hub_url: "https://hydra-mac.tail1234.ts.net",
+      owner_pubkey: "ed25519:11223344aabbccdd",
+      confirmed_owner_pubkey: "ed25519:11223344aabbccdd",
+      pairing_token: rawToken,
+      machine_name: "Cory-MacBook",
+      allowed_roots: ["/Users/alice/projects"],
+    });
+
+    // 4. Partial failure: enrollment succeeds even if service registration fails.
+    const partial = await runOneClickWorkerEnroll({
+      hubUrl: parsed.hubUrl,
+      ownerPubkey: parsed.ownerPubkey,
+      fingerprintConfirmed: true,
+      pairingToken: parsed.pairingToken,
+      machineName: "Cory-MacBook",
+      allowedRoots: ["/Users/alice/projects"],
+      autoStartService: true,
+      platform: "linux",
+      t: en,
+      clearSecretState: () => {},
+      enrollFn,
+      installServiceFn: async () => {
+        throw new Error("systemd unavailable");
+      },
+    });
+    expect(partial.ok).toBe(true);
+    expect(partial.enrolled).toBe(true);
+    expect(partial.serviceStarted).toBe(false);
+    expect(partial.bannerKind).toBe("error");
+    expect(partial.message).toContain("systemd unavailable");
   });
 
   it("renders Hub wizard with terminal `hydra setup --role hub`, laptop warning, and ZERO Hub credential inputs", () => {

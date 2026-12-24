@@ -151,6 +151,9 @@ export function EnrollMachineModal({
               <pre className="rounded-lg border border-line-subtle bg-code p-3 text-xs font-mono text-code-fg overflow-x-auto whitespace-pre-wrap break-all">
                 {enroll.command}
               </pre>
+              <p className="text-[11px] text-fg-muted" data-testid="enroll-desktop-paste-hint">
+                {t("enroll.desktopPasteHint")}
+              </p>
             </>
           ) : (
             <div data-testid="enroll-rootless-panel" className="space-y-3.5 min-w-0">
