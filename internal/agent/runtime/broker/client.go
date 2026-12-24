@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
 )
 
 const (
@@ -480,7 +481,7 @@ func spawnDetachedBroker(exe, cfgDir, sockPath, lockPath, logPath string, botMod
 	cmd.Stdin = nil
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	procutil.ConfigureDetached(cmd)
 
 	startErr := cmd.Start()
 	_ = logFile.Close()

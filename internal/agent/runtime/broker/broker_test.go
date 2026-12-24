@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
 )
 
 // TestHelperFakeCLI acts as a deterministic fake ACP / Codex JSON-RPC stdio CLI
@@ -762,8 +763,8 @@ func TestClientReconnectReplayAndControllerHandoff(t *testing.T) {
 
 	// Wait for burst to emit while disconnected, and verify child CLI is still alive!
 	time.Sleep(500 * time.Millisecond)
-	if err := syscall.Kill(snap.PID, 0); err != nil {
-		t.Fatalf("child CLI PID %d died when client1 disconnected: %v", snap.PID, err)
+	if !procutil.IsPIDAlive(snap.PID) {
+		t.Fatalf("child CLI PID %d died when client1 disconnected", snap.PID)
 	}
 
 	// Reconnect as client2 and verify full state preservation + replay!
@@ -893,7 +894,7 @@ func TestExitedTombstoneDelivery(t *testing.T) {
 	// Wait for child to crash while disconnected and broker to record the tombstone.
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		if syscall.Kill(snap.PID, 0) != nil {
+		if !procutil.IsPIDAlive(snap.PID) {
 			break
 		}
 		time.Sleep(25 * time.Millisecond)
@@ -1001,7 +1002,7 @@ func TestIdleAutoExitAndOrphanEviction(t *testing.T) {
 		// Wait past OrphanEvictTTL for idle codex proc to be evicted.
 		deadline := time.Now().Add(10 * time.Second)
 		for time.Now().Before(deadline) {
-			if syscall.Kill(codexSnap.PID, 0) != nil {
+			if !procutil.IsPIDAlive(codexSnap.PID) {
 				break
 			}
 			time.Sleep(30 * time.Millisecond)
@@ -1055,7 +1056,7 @@ func TestKillProcAndKillAll(t *testing.T) {
 	if len(st.Procs) != 1 || st.Procs[0].ProcID != "agy:" {
 		t.Fatalf("expected only agy remaining, got %+v", st.Procs)
 	}
-	if err := syscall.Kill(codexSnap.PID, 0); err == nil {
+	if procutil.IsPIDAlive(codexSnap.PID) {
 		t.Fatalf("expected codex PID %d terminated", codexSnap.PID)
 	}
 
@@ -1070,7 +1071,7 @@ func TestKillProcAndKillAll(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatalf("expected broker to stop after KillAll(stopBroker=true)")
 	}
-	if err := syscall.Kill(agySnap.PID, 0); err == nil {
+	if procutil.IsPIDAlive(agySnap.PID) {
 		t.Fatalf("expected agy PID %d terminated after KillAll", agySnap.PID)
 	}
 }

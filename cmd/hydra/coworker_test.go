@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/coworker"
@@ -407,22 +406,26 @@ func TestCoworkerCLI_ContextFilePrecedenceValidationAndHistoryShow(t *testing.T)
 	}
 
 	// 1. Fail-closed validation on invalid --ctx files (missing, dir, FIFO, corrupt JSON, empty {}, missing version, wrong version, >16KiB).
-	fifoPath := filepath.Join(tmp, "blocking.fifo")
-	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
-		t.Fatalf("Mkfifo: %v", err)
-	}
 	badCtxCases := []struct {
 		name string
 		path string
 	}{
 		{"missing", filepath.Join(tmp, "does-not-exist.ctx")},
 		{"directory", tmp},
-		{"fifo-non-regular", fifoPath},
 		{"corrupt-json", writeCtx("corrupt.ctx", "{not-json")},
 		{"empty-object-v0", writeCtx("empty.ctx", "{}\n")},
 		{"missing-version", writeCtx("nover.ctx", `{"sock":"/tmp/a.sock","room":"rm-1","coworker":"lead","token":"abc"}`)},
 		{"wrong-version", writeCtx("v2.ctx", `{"version":2,"sock":"/tmp/a.sock","room":"rm-1","coworker":"lead","token":"abc"}`)},
 		{"oversized", writeCtx("big.ctx", `{"version":1,"token":"`+strings.Repeat("a", 17*1024)+`"}`)},
+	}
+	fifoPath := filepath.Join(tmp, "blocking.fifo")
+	if supported, err := createTestFIFO(fifoPath); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	} else if supported {
+		badCtxCases = append(badCtxCases, struct {
+			name string
+			path string
+		}{"fifo-non-regular", fifoPath})
 	}
 	for _, tc := range badCtxCases {
 		if _, err := run(coworkerGlobalOverrides{}, "", "--ctx", tc.path, "history"); err == nil {

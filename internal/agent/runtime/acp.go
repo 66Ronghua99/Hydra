@@ -21,6 +21,7 @@ import (
 
 	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime/broker"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 	"github.com/google/uuid"
@@ -266,8 +267,7 @@ func binaryAvailable(bin string) bool {
 		return false
 	}
 	if filepath.IsAbs(bin) || strings.ContainsRune(bin, filepath.Separator) {
-		info, err := os.Stat(bin)
-		return err == nil && !info.IsDir() && info.Mode()&0o111 != 0
+		return procutil.IsRunnableBinary(bin)
 	}
 	_, err := exec.LookPath(bin)
 	return err == nil

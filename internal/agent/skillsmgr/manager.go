@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 	bundledskills "github.com/66Ronghua99/Hydra/skills"
 )
@@ -163,7 +164,7 @@ func (m *Manager) findCLIBinary(name string) string {
 		candidates = append(candidates, filepath.Join(filepath.Dir(exe), name))
 	}
 	for _, c := range candidates {
-		if info, err := os.Stat(c); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+		if procutil.IsRunnableBinary(c) {
 			return c
 		}
 	}

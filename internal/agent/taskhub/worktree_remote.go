@@ -9,8 +9,9 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
+
+	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
 )
 
 const (
@@ -123,16 +124,12 @@ func runGitRemote(ctx context.Context, resolvedRepo string, args ...string) (str
 	defer cancel()
 	cmd := exec.CommandContext(rctx, "git", append([]string{"-C", resolvedRepo}, args...)...)
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	procutil.ConfigureProcessGroup(cmd)
 	cmd.Cancel = func() error {
 		if cmd.Process == nil || cmd.Process.Pid <= 0 {
 			return os.ErrProcessDone
 		}
-		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		if errors.Is(err, syscall.ESRCH) {
-			return os.ErrProcessDone
-		}
-		return err
+		return procutil.KillProcessTree(cmd.Process.Pid)
 	}
 	cmd.WaitDelay = remoteGitWaitDelay
 	var stdout, stderr bytes.Buffer
@@ -140,7 +137,7 @@ func runGitRemote(ctx context.Context, resolvedRepo string, args ...string) (str
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		if errors.Is(err, exec.ErrWaitDelay) && cmd.Process != nil {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			_ = procutil.KillProcessTree(cmd.Process.Pid)
 		}
 		if ctx.Err() != nil {
 			return "", fmt.Errorf("%w: %w", ctx.Err(), err)

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
+	"github.com/66Ronghua99/Hydra/internal/fssec"
 	_ "modernc.org/sqlite"
 )
 
@@ -51,7 +52,7 @@ func (a *Adapter) loadSummaryMetadata(ctx context.Context, rootDir, dbPath strin
 	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
 		sib := dbPath + suffix
 		if info, lerr := os.Lstat(sib); lerr == nil {
-			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			if fssec.IsReparseOrSymlink(info) || !info.Mode().IsRegular() {
 				return nil
 			}
 			sf, sInfo, serr := openRegularUnderRoot(rootDir, sib)

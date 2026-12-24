@@ -7,9 +7,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
+
+	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
 )
 
 func lifecycleWaitSocket(t *testing.T, sockPath string) {
@@ -37,10 +38,7 @@ func lifecycleWaitCond(t *testing.T, timeout time.Duration, cond func() bool, de
 }
 
 func lifecyclePIDAlive(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	return syscall.Kill(pid, 0) == nil
+	return procutil.IsPIDAlive(pid)
 }
 
 func writeCustomFakeCLIScript(t *testing.T, body string) string {
@@ -398,20 +396,13 @@ func TestUpsertSessionCapsMetadataBytes(t *testing.T) {
 }
 
 func TestSafeKillPGIDRejectsUnsafePIDs(t *testing.T) {
-	if safeKillPGID(0, 0) {
-		t.Fatalf("expected safeKillPGID(0) rejected")
-	}
-	if safeKillPGID(1, 0) {
-		t.Fatalf("expected safeKillPGID(1) rejected")
-	}
-	if safeKillPGID(-5, 0) {
-		t.Fatalf("expected safeKillPGID(-5) rejected")
-	}
-	if safeKillPGID(os.Getpid(), 0) {
-		t.Fatalf("expected safeKillPGID(self) rejected")
-	}
-	if safeKillPGID(os.Getppid(), 0) {
-		t.Fatalf("expected safeKillPGID(ppid) rejected")
+	for _, pid := range []int{0, 1, -5, os.Getpid(), os.Getppid()} {
+		if procutil.IsSafeTargetPID(pid) {
+			t.Fatalf("expected IsSafeTargetPID(%d) rejected", pid)
+		}
+		if err := procutil.SendGroupSignal(pid, procutil.SignalTerminate); err != os.ErrProcessDone {
+			t.Fatalf("expected SendGroupSignal(%d) rejected with ErrProcessDone, got %v", pid, err)
+		}
 	}
 }
 

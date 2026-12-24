@@ -9,7 +9,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -688,7 +687,7 @@ func scheduleLinuxRestart(ctx context.Context, plan RestartPlan, logDir string, 
 	cmd.Stdin = nil
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	detachRestartHelperCmd(cmd)
 	if err := cmd.Start(); err != nil {
 		_ = logFile.Close()
 		_ = os.Remove(helperScriptPath)

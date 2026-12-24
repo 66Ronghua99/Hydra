@@ -10,6 +10,7 @@ import (
 	"unicode"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
 )
 
 type agentSpec struct {
@@ -264,40 +265,41 @@ func lookPathInEnv(bin, pathEnv string) (string, error) {
 		return "", fmt.Errorf("binary path must be non-empty and free of control characters")
 	}
 	if filepath.IsAbs(bin) || strings.ContainsRune(bin, filepath.Separator) {
-		info, err := os.Stat(bin)
-		if err != nil {
+		if _, err := os.Stat(bin); err != nil {
 			return "", err
 		}
-		if info.IsDir() || info.Mode()&0o111 == 0 {
+		if !procutil.IsRunnableBinary(bin) {
 			return "", fmt.Errorf("%q is not an executable file", bin)
 		}
 		return bin, nil
+	}
+	exts := []string{""}
+	if runtime.GOOS == "windows" {
+		if procutil.IsWindowsRunnableExt(bin) {
+			exts = []string{""}
+		} else {
+			exts = []string{".exe", ".cmd", ".bat", ".com"}
+		}
 	}
 	for _, dir := range filepath.SplitList(pathEnv) {
 		if dir == "" || !filepath.IsAbs(dir) {
 			continue
 		}
-		candidate := filepath.Join(dir, bin)
-		info, err := os.Stat(candidate)
-		if err != nil {
+		if runtime.GOOS == "windows" && (strings.HasPrefix(dir, `\\`) || strings.HasPrefix(dir, `//`)) {
 			continue
 		}
-		if info.IsDir() || info.Mode()&0o111 == 0 {
-			continue
+		for _, ext := range exts {
+			candidate := filepath.Join(dir, bin+ext)
+			if procutil.IsRunnableBinary(candidate) {
+				return candidate, nil
+			}
 		}
-		return candidate, nil
 	}
 	return "", fmt.Errorf("%q not found in PATH: %w", bin, exec.ErrNotFound)
 }
 
 func envValue(entries []string, key string) string {
-	prefix := key + "="
-	val := ""
-	for _, kv := range entries {
-		if strings.HasPrefix(kv, prefix) {
-			val = kv[len(prefix):]
-		}
-	}
+	val, _ := procutil.LookupEnv(entries, key)
 	return val
 }
 

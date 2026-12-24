@@ -118,6 +118,19 @@ jobs:
       - name: Go test (with race detector)
         run: go test -race ./...
 
+      - name: Go Windows cross-compile & vet gate
+        env:
+          GOOS: windows
+          GOARCH: amd64
+          CGO_ENABLED: "0"
+        run: |
+          set -euo pipefail
+          go build ./...
+          go vet ./...
+          for pkg in $(go list ./...); do
+            go test -c -o /dev/null "$pkg"
+          done
+
   e2e:
     name: Full-Stack Deterministic E2E (Playwright)
     runs-on: ubuntu-latest

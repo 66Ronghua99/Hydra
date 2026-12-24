@@ -26,6 +26,7 @@ import (
 
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/agent/guard"
+	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime/broker"
 	"github.com/66Ronghua99/Hydra/internal/agent/taskhub"
@@ -527,7 +528,7 @@ func readPIDFile(t *testing.T, path string) int {
 }
 
 func processAlive(pid int) bool {
-	return pid > 0 && syscall.Kill(pid, 0) == nil
+	return procutil.IsPIDAlive(pid)
 }
 
 // postRunCompleteWithRetry mirrors cmd/actrl's transient Unix socket dial-retry

@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
 )
@@ -158,7 +157,7 @@ func (a *Adapter) hydrateFullContentsFrom(
 		err error
 	)
 	if root != nil && relFull != "" {
-		f, err = root.OpenFile(relFull, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+		f, err = root.OpenFile(relFull, openReadOnlyFlags, 0)
 		if err == nil {
 			fi, err = f.Stat()
 			if err != nil || !fi.Mode().IsRegular() {

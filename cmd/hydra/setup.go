@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
 	"github.com/66Ronghua99/Hydra/internal/qr"
 	"github.com/66Ronghua99/Hydra/internal/tailscale"
 )
@@ -987,8 +988,7 @@ func findSiblingOrPathBinary(explicit, name string) (string, error) {
 			return "", err
 		}
 		if strings.ContainsRune(trimmed, filepath.Separator) {
-			info, err := os.Stat(trimmed)
-			if err != nil || info.IsDir() || info.Mode().Perm()&0o111 == 0 {
+			if !procutil.IsRunnableBinary(trimmed) {
 				return "", fmt.Errorf("%s binary %q not found or not executable", name, trimmed)
 			}
 			return trimmed, nil
@@ -1000,8 +1000,12 @@ func findSiblingOrPathBinary(explicit, name string) (string, error) {
 		return resolved, nil
 	}
 	if exe, err := os.Executable(); err == nil {
-		sibling := filepath.Join(filepath.Dir(exe), name)
-		if info, statErr := os.Stat(sibling); statErr == nil && !info.IsDir() && info.Mode().Perm()&0o111 != 0 {
+		siblingName := name
+		if runtime.GOOS == "windows" && !strings.HasSuffix(strings.ToLower(siblingName), ".exe") {
+			siblingName += ".exe"
+		}
+		sibling := filepath.Join(filepath.Dir(exe), siblingName)
+		if procutil.IsRunnableBinary(sibling) {
 			return sibling, nil
 		}
 	}

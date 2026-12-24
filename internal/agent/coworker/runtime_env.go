@@ -11,6 +11,7 @@ import (
 
 	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
 	"github.com/66Ronghua99/Hydra/internal/agent/guard"
+	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
@@ -573,11 +574,7 @@ func shellQuoteArg(s string) string {
 }
 
 func isExecutableFile(p string) bool {
-	if strings.TrimSpace(p) == "" || strings.ContainsAny(p, "\n\r\x00") {
-		return false
-	}
-	info, err := os.Stat(p)
-	return err == nil && info.Mode().IsRegular() && info.Mode()&0o111 != 0
+	return procutil.IsRunnableBinary(p)
 }
 
 // resolveHydraBinary locates a runnable absolute path to the `hydra` CLI binary

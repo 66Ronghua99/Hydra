@@ -14,11 +14,11 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/agent/fspolicy"
+	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
@@ -91,6 +91,7 @@ type CacheInvalidator interface {
 
 type activeRun struct {
 	cmd       *exec.Cmd
+	pg        *procutil.ProcessGroup
 	pid       int
 	startedAt time.Time
 	done      chan struct{}
@@ -140,41 +141,37 @@ func (rm *RunManager) Start(key string, cmd *exec.Cmd, onExit func(error)) *prot
 		rm.mu.Unlock()
 		return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session already has a running task; abort first"}
 	}
-	if cmd.SysProcAttr == nil {
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	} else {
-		attr := *cmd.SysProcAttr
-		attr.Setpgid = true
-		cmd.SysProcAttr = &attr
-	}
 	sigtermGrace := rm.sigtermGrace
 	if sigtermGrace <= 0 {
 		sigtermGrace = defaultSIGTERMGrace
 	}
 	var ctxCanceled atomic.Bool
+	var pgPtr atomic.Pointer[procutil.ProcessGroup]
 	if cmd.Cancel != nil {
 		cmd.Cancel = func() error {
 			ctxCanceled.Store(true)
+			if pg := pgPtr.Load(); pg != nil {
+				return pg.Terminate()
+			}
 			if cmd.Process == nil || cmd.Process.Pid <= 0 {
 				return os.ErrProcessDone
 			}
-			err := syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
-			if errors.Is(err, syscall.ESRCH) {
-				return os.ErrProcessDone
-			}
-			return err
+			return procutil.SendGroupSignal(cmd.Process.Pid, procutil.SignalTerminate)
 		}
 		if cmd.WaitDelay == 0 {
 			cmd.WaitDelay = sigtermGrace
 		}
 	}
-	if err := cmd.Start(); err != nil {
+	pg, err := procutil.StartProcessGroup(cmd)
+	if err != nil {
 		rm.mu.Unlock()
 		return &protocol.RPCError{Code: protocol.ErrInternal, Message: "failed to start cli: " + err.Error()}
 	}
+	pgPtr.Store(pg)
 	run := &activeRun{
 		cmd:       cmd,
-		pid:       cmd.Process.Pid,
+		pg:        pg,
+		pid:       pg.PID(),
 		startedAt: time.Now(),
 		done:      make(chan struct{}),
 		abortDone: make(chan struct{}),
@@ -184,10 +181,11 @@ func (rm *RunManager) Start(key string, cmd *exec.Cmd, onExit func(error)) *prot
 
 	go func() {
 		err := cmd.Wait()
-		if ctxCanceled.Load() && pgidAlive(run.pid) {
-			_ = syscall.Kill(-run.pid, syscall.SIGTERM)
-			waitForPGIDExitOrKill(run.pid, sigtermGrace)
+		if ctxCanceled.Load() && run.pg.Alive() {
+			_ = run.pg.Terminate()
+			waitForPGExitOrKill(run.pg, sigtermGrace)
 		}
+		_ = run.pg.Close()
 		rm.mu.Lock()
 		if cur, ok := rm.runs[key]; ok && cur == run {
 			delete(rm.runs, key)
@@ -246,19 +244,19 @@ func (rm *RunManager) abortRun(run *activeRun) {
 	run.abortOnce.Do(func() {
 		select {
 		case <-run.done:
-			if !pgidAlive(run.pid) {
+			if !run.pg.Alive() {
 				close(run.abortDone)
 				return
 			}
 			go func() {
 				defer close(run.abortDone)
-				_ = syscall.Kill(-run.pid, syscall.SIGTERM)
-				waitForPGIDExitOrKill(run.pid, sigtermGrace)
+				_ = run.pg.Terminate()
+				waitForPGExitOrKill(run.pg, sigtermGrace)
 			}()
 			return
 		default:
 		}
-		_ = syscall.Kill(-run.pid, syscall.SIGINT)
+		_ = run.pg.Interrupt()
 
 		go func() {
 			defer close(run.abortDone)
@@ -267,16 +265,16 @@ func (rm *RunManager) abortRun(run *activeRun) {
 			select {
 			case <-run.done:
 				sigintTimer.Stop()
-				if pgidAlive(run.pid) {
-					_ = syscall.Kill(-run.pid, syscall.SIGTERM)
-					waitForPGIDExitOrKill(run.pid, sigtermGrace)
+				if run.pg.Alive() {
+					_ = run.pg.Terminate()
+					waitForPGExitOrKill(run.pg, sigtermGrace)
 				}
 				return
 			case <-sigintTimer.C:
 			}
 
-			if pgidAlive(run.pid) {
-				_ = syscall.Kill(-run.pid, syscall.SIGTERM)
+			if run.pg.Alive() {
+				_ = run.pg.Terminate()
 			}
 			sigtermDeadline := time.Now().Add(sigtermGrace)
 
@@ -284,24 +282,20 @@ func (rm *RunManager) abortRun(run *activeRun) {
 			select {
 			case <-run.done:
 				sigtermTimer.Stop()
-				waitForPGIDExitOrKill(run.pid, time.Until(sigtermDeadline))
+				waitForPGExitOrKill(run.pg, time.Until(sigtermDeadline))
 				return
 			case <-sigtermTimer.C:
 			}
 
-			if pgidAlive(run.pid) {
-				_ = syscall.Kill(-run.pid, syscall.SIGKILL)
+			if run.pg.Alive() {
+				_ = run.pg.Kill()
 			}
 		}()
 	})
 }
 
-func pgidAlive(pid int) bool {
-	return pid > 0 && syscall.Kill(-pid, 0) == nil
-}
-
-func waitForPGIDExitOrKill(pid int, grace time.Duration) {
-	if !pgidAlive(pid) {
+func waitForPGExitOrKill(pg *procutil.ProcessGroup, grace time.Duration) {
+	if pg == nil || !pg.Alive() {
 		return
 	}
 	if grace > 0 {
@@ -309,14 +303,14 @@ func waitForPGIDExitOrKill(pid int, grace time.Duration) {
 		ticker := time.NewTicker(20 * time.Millisecond)
 		defer ticker.Stop()
 		for time.Now().Before(deadline) {
-			if !pgidAlive(pid) {
+			if !pg.Alive() {
 				return
 			}
 			<-ticker.C
 		}
 	}
-	if pgidAlive(pid) {
-		_ = syscall.Kill(-pid, syscall.SIGKILL)
+	if pg.Alive() {
+		_ = pg.Kill()
 	}
 }
 

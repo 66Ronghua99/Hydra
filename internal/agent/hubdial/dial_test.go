@@ -20,10 +20,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
 )
 
 func makeShortTempDir(t *testing.T) string {
@@ -223,12 +224,12 @@ func TestTailscaleUDSDialPinnedTargetTLSAndZeroZombies(t *testing.T) {
 		}
 		deadline := time.Now().Add(2 * time.Second)
 		for time.Now().Before(deadline) {
-			if err := syscall.Kill(pid, 0); err != nil {
+			if !procutil.IsPIDAlive(pid) {
 				break
 			}
 			time.Sleep(25 * time.Millisecond)
 		}
-		if err := syscall.Kill(pid, 0); err == nil {
+		if procutil.IsPIDAlive(pid) {
 			t.Fatalf("tailscale nc child pid %d is still alive after CloseIdleConnections", pid)
 		}
 	}
