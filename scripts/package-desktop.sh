@@ -177,16 +177,49 @@ case "${OS_ID}" in
     ;;
 
   windows)
-    # Enforce v1 2-binary bundled sidecar invariant: strictly hydra-hub + hydra-agent-server (NO hydra.exe).
-    HUB_SIDECAR="${BINARIES_DIR}/hydra-hub-x86_64-pc-windows-msvc.exe"
-    AGENT_SIDECAR="${BINARIES_DIR}/hydra-agent-server-x86_64-pc-windows-msvc.exe"
-    if [[ ! -s "${HUB_SIDECAR}" || ! -s "${AGENT_SIDECAR}" ]]; then
-      echo "Error: missing required Windows sidecar binaries under ${BINARIES_DIR}" >&2
-      echo "Expected: ${HUB_SIDECAR} and ${AGENT_SIDECAR}" >&2
+    # Enforce strict v1 2-file allowlist & non-symlink/non-reparse check under desktop/src-tauri/binaries/ ([W-SIDECAR-1]).
+    if [[ ! -d "${BINARIES_DIR}" || -L "${BINARIES_DIR}" ]]; then
+      echo "Error: invalid or symlinked sidecar directory '${BINARIES_DIR}'" >&2
       exit 1
     fi
-    if [[ -e "${BINARIES_DIR}/hydra-x86_64-pc-windows-msvc.exe" || -e "${BINARIES_DIR}/hydra.exe" ]]; then
-      echo "Error: unexpected hydra.exe sidecar found in ${BINARIES_DIR} (v1 bundles only hub + agent-server)" >&2
+
+    EXPECTED_HUB="hydra-hub-x86_64-pc-windows-msvc.exe"
+    EXPECTED_AGENT="hydra-agent-server-x86_64-pc-windows-msvc.exe"
+    FOUND_HUB=0
+    FOUND_AGENT=0
+
+    shopt -s nullglob dotglob
+    for entry in "${BINARIES_DIR}"/*; do
+      base="$(basename "${entry}")"
+      if [[ "${base}" == ".gitkeep" ]]; then
+        continue
+      fi
+      if [[ -L "${entry}" ]]; then
+        echo "Error: refusing symlink/reparse sidecar '${entry}'" >&2
+        exit 1
+      fi
+      if [[ ! -f "${entry}" || ! -s "${entry}" ]]; then
+        echo "Error: sidecar '${entry}' must be a non-empty regular file" >&2
+        exit 1
+      fi
+      case "${base}" in
+        "${EXPECTED_HUB}")
+          FOUND_HUB=1
+          ;;
+        "${EXPECTED_AGENT}")
+          FOUND_AGENT=1
+          ;;
+        *)
+          echo "Error: unexpected file '${base}' in ${BINARIES_DIR} (strictly allowlisted: ${EXPECTED_HUB}, ${EXPECTED_AGENT})" >&2
+          exit 1
+          ;;
+      esac
+    done
+    shopt -u nullglob dotglob
+
+    if [[ "${FOUND_HUB}" -ne 1 || "${FOUND_AGENT}" -ne 1 ]]; then
+      echo "Error: missing required Windows sidecar binaries under ${BINARIES_DIR}" >&2
+      echo "Expected strictly: ${EXPECTED_HUB} and ${EXPECTED_AGENT}" >&2
       exit 1
     fi
 

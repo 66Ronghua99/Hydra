@@ -17,23 +17,38 @@ if ($OutDir -match "[\r\n]") {
   throw "OutDir must not contain newline characters"
 }
 
-$HubSidecar = Join-Path $BinariesDir "hydra-hub-x86_64-pc-windows-msvc.exe"
-$AgentSidecar = Join-Path $BinariesDir "hydra-agent-server-x86_64-pc-windows-msvc.exe"
-if (-not (Test-Path -Path $HubSidecar -PathType Leaf) -or (Get-Item $HubSidecar).Length -le 0) {
-  throw "Missing required sidecar binary: $HubSidecar"
+# Enforce strict v1 2-file allowlist & non-reparse/non-symlink validation under desktop/src-tauri/binaries/ ([W-SIDECAR-1]).
+if (-not (Test-Path -Path $BinariesDir -PathType Container)) {
+  throw "Missing sidecar directory: $BinariesDir"
 }
-if (-not (Test-Path -Path $AgentSidecar -PathType Leaf) -or (Get-Item $AgentSidecar).Length -le 0) {
-  throw "Missing required sidecar binary: $AgentSidecar"
+$BinDirItem = Get-Item -LiteralPath $BinariesDir -Force
+if (($BinDirItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+  throw "Refusing symlink/reparse sidecar directory: $BinariesDir"
 }
 
-$ForbiddenHydra = @(
-  (Join-Path $BinariesDir "hydra-x86_64-pc-windows-msvc.exe"),
-  (Join-Path $BinariesDir "hydra.exe")
+$ExpectedSidecars = @(
+  "hydra-agent-server-x86_64-pc-windows-msvc.exe",
+  "hydra-hub-x86_64-pc-windows-msvc.exe"
 )
-foreach ($f in $ForbiddenHydra) {
-  if (Test-Path -Path $f) {
-    throw "Unexpected hydra.exe sidecar found in ${BinariesDir} (v1 bundles only hub + agent-server)"
+$FoundNames = New-Object System.Collections.Generic.List[string]
+foreach ($item in Get-ChildItem -LiteralPath $BinariesDir -Force) {
+  if ($item.Name -eq ".gitkeep") {
+    continue
   }
+  if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+    throw "Refusing symlink/reparse sidecar: $($item.FullName)"
+  }
+  if ($item.PSIsContainer -or $item.Length -le 0) {
+    throw "Sidecar must be a non-empty regular file: $($item.FullName)"
+  }
+  if ($ExpectedSidecars -notcontains $item.Name) {
+    throw "Unexpected file '$($item.Name)' in $BinariesDir (strictly allowlisted: $($ExpectedSidecars -join ', '))"
+  }
+  $FoundNames.Add($item.Name)
+}
+$SortedFound = @($FoundNames | Sort-Object)
+if ($SortedFound.Count -ne 2 -or $SortedFound[0] -ne $ExpectedSidecars[0] -or $SortedFound[1] -ne $ExpectedSidecars[1]) {
+  throw "Expected strictly $($ExpectedSidecars -join ' and ') under $BinariesDir (found: $($SortedFound -join ', '))"
 }
 
 if (-not $SkipBuild) {

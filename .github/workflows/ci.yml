@@ -329,6 +329,10 @@ jobs:
           set -euo pipefail
           go test \
             ./internal/fssec/... \
+            ./internal/hub/store/... \
+            ./internal/agent/store/... \
+            ./internal/agent/config/... \
+            ./internal/agent/guard/... \
             ./internal/agent/procutil/... \
             ./internal/agent/fspolicy/... \
             ./internal/agent/files/... \

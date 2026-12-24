@@ -301,6 +301,10 @@ jobs:
           set -euo pipefail
           go test \
             ./internal/fssec/... \
+            ./internal/hub/store/... \
+            ./internal/agent/store/... \
+            ./internal/agent/config/... \
+            ./internal/agent/guard/... \
             ./internal/agent/procutil/... \
             ./internal/agent/fspolicy/... \
             ./internal/agent/files/... \
@@ -582,7 +586,7 @@ jobs:
           BUILT_WINDOWS: ${{ needs.build-desktop-windows.result == 'success' }}
         run: |
           set -euo pipefail
-          UPLOAD_FILES=(dist/desktop-all/hydra-companion-checksums.txt)
+          UPLOAD_FILES=()
           if [[ "${BUILT_UNIX}" == "true" ]]; then
             UPLOAD_FILES+=(
               dist/desktop-all/hydra-companion-darwin-arm64.dmg
@@ -595,6 +599,8 @@ jobs:
               dist/desktop-all/hydra-windows-amd64-setup.exe
             )
           fi
+          # Always upload installers BEFORE hydra-companion-checksums.txt to eliminate online SHA-256 race/desync ([W-UPD-1]).
+          UPLOAD_FILES+=(dist/desktop-all/hydra-companion-checksums.txt)
           gh release upload dev-latest \
             --repo "${REPO_SLUG}" \
             "${UPLOAD_FILES[@]}" \
