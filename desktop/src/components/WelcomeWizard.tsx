@@ -274,6 +274,7 @@ export function WelcomeWizard({
   );
   const [fingerprintConfirmed, setFingerprintConfirmed] = useState(false);
   const [pairingToken, setPairingToken] = useState(initialOk?.pairingToken || "");
+  const [tokenFromPaste, setTokenFromPaste] = useState(Boolean(initialOk?.pairingToken));
   const [manualTokenInput, setManualTokenInput] = useState("");
   const [machineName, setMachineName] = useState(
     initialOk?.machineName || snapshot.config.machine_name || snapshot.hostname || ""
@@ -374,24 +375,30 @@ export function WelcomeWizard({
     setPasteErrors(parsed.errors);
     setPasteWarnings(parsed.warnings);
 
-    // Atomic reject on errors: clear token & confirmation without partially mutating form state ([MF-2]).
+    // Atomic reject on errors: clear token & confirmation without partially mutating form state ([MF-2]/[P1-3]).
     if (parsed.errors.length > 0) {
       setPairingToken("");
+      setTokenFromPaste(false);
       setManualTokenInput("");
       setFingerprintConfirmed(false);
       return;
     }
 
-    if (parsed.hubUrl && parsed.hubUrl !== workerHubUrl) {
+    if (parsed.hubUrl !== workerHubUrl) {
       setWorkerHubUrl(parsed.hubUrl);
       setFingerprintConfirmed(false);
     }
-    if (parsed.ownerPubkey && parsed.ownerPubkey !== ownerFp) {
+    if (parsed.ownerPubkey !== ownerFp) {
       setOwnerFp(parsed.ownerPubkey);
       setFingerprintConfirmed(false);
     }
     if (parsed.pairingToken) {
       setPairingToken(parsed.pairingToken);
+      setTokenFromPaste(true);
+      setManualTokenInput("");
+    } else {
+      setPairingToken("");
+      setTokenFromPaste(false);
       setManualTokenInput("");
     }
     if (parsed.machineName) {
@@ -432,8 +439,16 @@ export function WelcomeWizard({
     setPasteInput("");
     setPasteErrors([]);
     setPasteWarnings([]);
+    setWorkerHubUrl(snapshot.config.hub_url || "");
+    setOwnerFp(snapshot.config.owner_pubkey || "");
     setPairingToken("");
+    setTokenFromPaste(false);
     setManualTokenInput("");
+    setMachineName(snapshot.config.machine_name || snapshot.hostname || "");
+    setAllowedRoots(snapshot.config.allowed_roots || []);
+    setHubTransport("");
+    setHubProxy("");
+    setTailscaleSocket("");
     setFingerprintConfirmed(false);
   };
 
@@ -473,6 +488,7 @@ export function WelcomeWizard({
         t,
         clearSecretState: () => {
           setPairingToken("");
+          setTokenFromPaste(false);
           setManualTokenInput("");
           setPasteInput((prev) => (pairingToken ? prev.split(pairingToken).join("••••••••") : prev));
         },
@@ -747,6 +763,14 @@ export function WelcomeWizard({
     const showWorkerNonTsWarning = isNonTailscaleRemoteUrl(workerHubUrl);
     const tokenPreview = redactPairingToken(pairingToken);
     const isUnixHost = snapshot.platform === "macos" || snapshot.platform === "linux";
+    const canSubmitWorkerEnroll =
+      !enrolling &&
+      pasteErrors.length === 0 &&
+      Boolean(workerHubUrl.trim()) &&
+      Boolean(ownerFp.trim()) &&
+      Boolean(pairingToken.trim()) &&
+      fingerprintConfirmed &&
+      allowedRoots.length > 0;
 
     return (
       <section className="card" data-testid="wizard-worker-flow">
@@ -926,7 +950,7 @@ export function WelcomeWizard({
                   )}
                 </div>
 
-                {!pairingToken && (
+                {!tokenFromPaste && (
                   <label>
                     {t.setup.tokenLabel}
                     <input
@@ -1017,7 +1041,7 @@ export function WelcomeWizard({
               <button
                 type="submit"
                 className="btn btn-primary btn-hero"
-                disabled={enrolling || pasteErrors.length > 0}
+                disabled={!canSubmitWorkerEnroll}
                 data-testid="worker-one-click-enroll-btn"
               >
                 {enrolling ? t.setup.enrollingBtn : t.setup.oneClickEnrollBtn}
@@ -1105,6 +1129,7 @@ export function WelcomeWizard({
                     onChange={(e) => {
                       setManualTokenInput(e.target.value);
                       setPairingToken(e.target.value);
+                      setTokenFromPaste(false);
                     }}
                     data-testid="worker-manual-token-input"
                   />

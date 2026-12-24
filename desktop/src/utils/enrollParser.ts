@@ -318,8 +318,9 @@ interface ParsedToken {
 
 /**
  * Pure zero-shell state-machine tokenizer.
- * Preserves unquoted Windows paths (`C:\Users\alice\code`) while handling single/double quotes
- * and rejecting unquoted shell operators (`;`, `|`, `&`, `<`, `>`, `` ` ``, `$(`).
+ * Preserves Windows backslashes inside double quotes (e.g. `"C:\Users\alice\code\"`, `"C:\"`,
+ * `"\\server\share"`) and unquoted Windows paths while rejecting unclosed quotes and unquoted
+ * shell operators (`;`, `|`, `&`, `<`, `>`, `` ` ``, `$(`).
  */
 function tokenizeCommand(input: string): { tokens: ParsedToken[]; error?: string } {
   const tokens: ParsedToken[] = [];
@@ -341,18 +342,10 @@ function tokenizeCommand(input: string): { tokens: ParsedToken[]; error?: string
     } else if (quote === '"') {
       if (ch === '"') {
         quote = null;
-        i += 1;
-      } else if (
-        ch === "\\" &&
-        i + 1 < input.length &&
-        (input[i + 1] === '"' || input[i + 1] === "\\")
-      ) {
-        cur += input[i + 1];
-        i += 2;
       } else {
         cur += ch;
-        i += 1;
       }
+      i += 1;
     } else {
       if (/\s/.test(ch)) {
         if (inToken) {

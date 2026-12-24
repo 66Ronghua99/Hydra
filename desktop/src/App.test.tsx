@@ -196,6 +196,23 @@ describe("Hydra Desktop Companion v2 — State-Aware UI & Security Invariants", 
     expect(htmlPasted).toContain("actrl_pair_••••••••");
     // Raw secret token must NEVER appear in rendered paste textarea or preview HTML!
     expect(htmlPasted).not.toContain(secretToken);
+    // Primary submit button MUST remain disabled until anti-MITM confirmation checkbox is checked ([P1-2]).
+    expect(htmlPasted).toMatch(/disabled=""[^>]*data-testid="worker-one-click-enroll-btn"/);
+
+    // Rootless Linux paste without `--token` renders inline token input cleanly ([P1-1]).
+    const linuxSnap = makeSnapshot({ platform: "linux", effective_mode: "unconfigured" });
+    const htmlRootless = renderToStaticMarkup(
+      <App
+        initialSnapshot={linuxSnap}
+        initialLocale="en"
+        initialWizardOpen
+        initialWizardBranch="worker"
+        initialWorkerPaste="agent-server enroll --hub 'https://mac.tail1234.ts.net' --owner-pubkey 'ed25519:abcd1234' --hub-transport tailscale_uds --tailscale-socket '/home/alice/.hydra/ts/tailscaled.sock' --token-file -"
+      />
+    );
+    expect(htmlRootless).toContain('data-testid="worker-inline-token-input"');
+    expect(htmlRootless).toContain("Missing — paste token below");
+    expect(htmlRootless).toMatch(/disabled=""[^>]*data-testid="worker-one-click-enroll-btn"/);
 
     // Invalid paste (non-loopback HTTP + secret token) must redact token in textarea, show error,
     // NOT pollute preview card, and disable the submit button ([MF-2]).

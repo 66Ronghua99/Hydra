@@ -297,7 +297,8 @@ impl Drop for Token {
 }
 
 /// Pure zero-shell state-machine tokenizer.
-/// - Handles single quotes (verbatim, POSIX `'\''` concatenation) and double quotes (`\"`).
+/// - Handles single quotes (verbatim, POSIX `'\''` concatenation) and double quotes (verbatim so
+///   Windows paths like `"C:\Users\alice\code\"`, `"C:\"`, and UNC `"\\server\share"` are never mangled).
 /// - Preserves Windows backslashes in unquoted paths like `C:\Users\alice\code`.
 /// - Rejects unclosed quotes and unquoted shell operators (`;`, `|`, `&`, `<`, `>`, `` ` ``, `$(`).
 fn tokenize_command(input: &str) -> Result<Vec<Token>, String> {
@@ -324,14 +325,10 @@ fn tokenize_command(input: &str) -> Result<Vec<Token>, String> {
             Some('"') => {
                 if ch == '"' {
                     quote = None;
-                    i += 1;
-                } else if ch == '\\' && i + 1 < chars.len() && matches!(chars[i + 1], '"' | '\\') {
-                    cur.0.push(chars[i + 1]);
-                    i += 2;
                 } else {
                     cur.0.push(ch);
-                    i += 1;
                 }
+                i += 1;
             }
             None => {
                 if ch.is_whitespace() {
@@ -850,9 +847,10 @@ mod tests {
         )
         .is_err());
 
-        // Shell chaining and redirection operators outside quotes must be rejected ([MF-4]).
+        // Shell chaining and redirection operators outside quotes must be rejected ([MF-4]/[P1-4]).
         for malicious in [
             "agent-server enroll --hub https://hub.tail1234.ts.net --token actrl_pair_123; rm -rf /",
+            "agent-server enroll --hub https://hub.tail1234.ts.net --token actrl_pair_shell_inj_secret_888 --owner-pubkey ed25519:abcd1234 && rm -rf /",
             "agent-server enroll --hub https://hub.tail1234.ts.net --token $(whoami)",
             "agent-server enroll --hub https://hub.tail1234.ts.net --token actrl_pair_123 > /tmp/pwn",
             "agent-server enroll --hub https://hub.tail1234.ts.net --token actrl_pair_123 < /etc/passwd",
@@ -897,6 +895,34 @@ mod tests {
         assert!(!redacted.contains("actrl_pair_2"));
         assert!(!redacted.contains("bob"));
         assert!(!redacted.contains("pw99"));
+
+        // Double-quoted Windows trailing backslash & UNC paths must NOT trigger unclosed quote ([P2-1]).
+        let valid_win_trailing = parse_enroll_command_internal(
+            r#"agent-server enroll --hub https://hub.tail1234.ts.net --token actrl_pair_123 --owner-pubkey ed25519:abc --allowed-roots "C:\Users\alice\code\""#,
+        )
+        .unwrap();
+        assert_eq!(
+            valid_win_trailing.preview.allowed_roots,
+            vec![r#"C:\Users\alice\code\"#]
+        );
+
+        let drive_root_err = parse_enroll_command_internal(
+            r#"agent-server enroll --hub https://hub.tail1234.ts.net --token actrl_pair_123 --owner-pubkey ed25519:abc --allowed-roots "C:\""#,
+        )
+        .unwrap_err();
+        assert!(
+            drive_root_err.contains("unrestricted drive root"),
+            "expected drive root error (not unclosed quote), got: {drive_root_err}"
+        );
+
+        let unc_err = parse_enroll_command_internal(
+            r#"agent-server enroll --hub https://hub.tail1234.ts.net --token actrl_pair_123 --owner-pubkey ed25519:abc --allowed-roots "\\attacker\share""#,
+        )
+        .unwrap_err();
+        assert!(
+            unc_err.contains("UNC or device namespace path") && unc_err.contains(r#"\\attacker\share"#),
+            "expected UNC error preserving raw path, got: {unc_err}"
+        );
 
         // Drive root / Unix root / dot-root / UNC / ADS / reserved device in --allowed-roots must be rejected.
         for bad_root in [
