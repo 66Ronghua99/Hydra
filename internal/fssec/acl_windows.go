@@ -47,13 +47,24 @@ func applyProtectedSDDLToHandle(handle windows.Handle, sddl string) error {
 	return nil
 }
 
+// Compile-time assertions that cross-platform Win32 access mask constants match
+// golang.org/x/sys/windows exactly.
+var (
+	_ [windows.FILE_READ_ATTRIBUTES - winFileReadAttributes]struct{}
+	_ [winFileReadAttributes - windows.FILE_READ_ATTRIBUTES]struct{}
+	_ [windows.READ_CONTROL - winReadControl]struct{}
+	_ [winReadControl - windows.READ_CONTROL]struct{}
+	_ [windows.WRITE_DAC - winWriteDAC]struct{}
+	_ [winWriteDAC - windows.WRITE_DAC]struct{}
+)
+
 func openHandleNoReparse(clean string, expectDir bool) (windows.Handle, windows.ByHandleFileInformation, error) {
 	var zero windows.ByHandleFileInformation
 	ptr, err := windows.UTF16PtrFromString(clean)
 	if err != nil {
 		return 0, zero, err
 	}
-	const access = windows.WRITE_DAC | windows.READ_CONTROL
+	const access = winACLHandleAccess
 	const share = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
 	const flags = windows.FILE_FLAG_OPEN_REPARSE_POINT | windows.FILE_FLAG_BACKUP_SEMANTICS
 	h, err := windows.CreateFile(ptr, access, share, nil, windows.OPEN_EXISTING, flags, 0)

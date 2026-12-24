@@ -8,6 +8,17 @@ import (
 
 var reWindowsSID = regexp.MustCompile(`^S-1-[0-9]+(-[0-9]+)+$`)
 
+// Win32 access rights required by openHandleNoReparse:
+//   - FILE_READ_ATTRIBUTES (0x0080): mandatory for GetFileInformationByHandle
+//   - READ_CONTROL (0x00020000): read security descriptor metadata
+//   - WRITE_DAC (0x00040000): apply Protected DACL via SetSecurityInfo
+const (
+	winFileReadAttributes uint32 = 0x00000080
+	winReadControl        uint32 = 0x00020000
+	winWriteDAC           uint32 = 0x00040000
+	winACLHandleAccess    uint32 = winFileReadAttributes | winReadControl | winWriteDAC
+)
+
 // ValidateWindowsSID checks that sid is a syntactically valid Windows SID string
 // (e.g. "S-1-5-21-...").
 func ValidateWindowsSID(sid string) error {
