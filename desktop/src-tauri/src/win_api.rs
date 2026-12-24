@@ -122,9 +122,40 @@ pub fn harden_dll_search_path() {
     }
 }
 
+/// Windows access mask constants for Handle-based `GetFileInformationByHandle` + `SetSecurityInfo`.
+#[allow(dead_code)]
+const WIN_FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+#[allow(dead_code)]
+const WIN_FILE_APPEND_DATA: u32 = 0x0000_0004;
+#[allow(dead_code)]
+const WIN_FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
+#[allow(dead_code)]
+const WIN_READ_CONTROL: u32 = 0x0002_0000;
+#[allow(dead_code)]
+const WIN_WRITE_DAC: u32 = 0x0004_0000;
+#[allow(dead_code)]
+const WIN_SYNCHRONIZE: u32 = 0x0010_0000;
+#[allow(dead_code)]
+const WIN_GENERIC_WRITE: u32 = 0x4000_0000;
+
+#[allow(dead_code)]
+pub(crate) const WIN_CREATE_NEW_PRIVATE_ACCESS: u32 =
+    WIN_GENERIC_WRITE | WIN_FILE_READ_ATTRIBUTES | WIN_READ_CONTROL | WIN_WRITE_DAC;
+#[allow(dead_code)]
+pub(crate) const WIN_APPEND_PRIVATE_ACCESS: u32 = WIN_FILE_APPEND_DATA
+    | WIN_FILE_READ_ATTRIBUTES
+    | WIN_FILE_WRITE_ATTRIBUTES
+    | WIN_SYNCHRONIZE
+    | WIN_READ_CONTROL
+    | WIN_WRITE_DAC;
+#[allow(dead_code)]
+pub(crate) const WIN_ACL_HANDLE_ACCESS: u32 =
+    WIN_FILE_READ_ATTRIBUTES | WIN_READ_CONTROL | WIN_WRITE_DAC;
+
 /// Creates a new private file (`create_new(true)`) with `0600` on Unix and
-/// `GENERIC_WRITE | READ_CONTROL | WRITE_DAC` on Windows so a Protected DACL can be applied
-/// directly to the open handle at 0 bytes BEFORE any secret data is written (`[W-ACL-1]`).
+/// `GENERIC_WRITE | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC` on Windows so
+/// `GetFileInformationByHandle` + `SetSecurityInfo` can tighten the open handle at 0 bytes
+/// BEFORE any secret data is written (`[W-ACL-1]`).
 pub fn open_private_create_new_file(path: &Path) -> std::io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -136,17 +167,14 @@ pub fn open_private_create_new_file(path: &Path) -> std::io::Result<File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        const GENERIC_WRITE: u32 = 0x4000_0000;
-        const READ_CONTROL: u32 = 0x0002_0000;
-        const WRITE_DAC: u32 = 0x0004_0000;
-        opts.access_mode(GENERIC_WRITE | READ_CONTROL | WRITE_DAC);
+        opts.access_mode(WIN_CREATE_NEW_PRIVATE_ACCESS);
     }
     opts.open(path)
 }
 
 /// Opens or creates an append-only private log file with `0600` on Unix and
-/// `FILE_APPEND_DATA | SYNCHRONIZE | FILE_WRITE_ATTRIBUTES | READ_CONTROL | WRITE_DAC` on Windows
-/// so `apply_protected_dacl_to_file` can tighten the handle directly without path TOCTOU.
+/// `FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE | READ_CONTROL | WRITE_DAC`
+/// on Windows so `GetFileInformationByHandle` + `SetSecurityInfo` can tighten the handle directly.
 pub fn open_private_append_file(path: &Path) -> std::io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
@@ -158,14 +186,7 @@ pub fn open_private_append_file(path: &Path) -> std::io::Result<File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        const FILE_APPEND_DATA: u32 = 0x0000_0004;
-        const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
-        const SYNCHRONIZE: u32 = 0x0010_0000;
-        const READ_CONTROL: u32 = 0x0002_0000;
-        const WRITE_DAC: u32 = 0x0004_0000;
-        opts.access_mode(
-            FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE | READ_CONTROL | WRITE_DAC,
-        );
+        opts.access_mode(WIN_APPEND_PRIVATE_ACCESS);
     }
     opts.open(path)
 }
@@ -487,8 +508,6 @@ fn reject_existing_ancestor_reparse_points(clean: &Path) -> Result<(), String> {
 
 #[cfg(windows)]
 fn open_handle_no_reparse(path: &Path, expect_dir: bool) -> Result<*mut std::ffi::c_void, String> {
-    const READ_CONTROL: u32 = 0x0002_0000;
-    const WRITE_DAC: u32 = 0x0004_0000;
     const FILE_SHARE_READ: u32 = 0x0000_0001;
     const FILE_SHARE_WRITE: u32 = 0x0000_0002;
     const FILE_SHARE_DELETE: u32 = 0x0000_0004;
@@ -501,7 +520,7 @@ fn open_handle_no_reparse(path: &Path, expect_dir: bool) -> Result<*mut std::ffi
     let handle = unsafe {
         ffi::CreateFileW(
             wide.as_ptr(),
-            WRITE_DAC | READ_CONTROL,
+            WIN_ACL_HANDLE_ACCESS,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             std::ptr::null(),
             OPEN_EXISTING,
@@ -946,6 +965,19 @@ mod tests {
                 validate_windows_local_abs_path(bad).is_err(),
                 "expected rejection for '{bad}'"
             );
+        }
+    }
+
+    #[test]
+    fn test_windows_acl_access_masks_include_file_read_attributes() {
+        // GetFileInformationByHandle requires FILE_READ_ATTRIBUTES (0x80) in addition to WRITE_DAC/READ_CONTROL.
+        let required = WIN_FILE_READ_ATTRIBUTES | WIN_READ_CONTROL | WIN_WRITE_DAC;
+        for mask in [
+            WIN_CREATE_NEW_PRIVATE_ACCESS,
+            WIN_APPEND_PRIVATE_ACCESS,
+            WIN_ACL_HANDLE_ACCESS,
+        ] {
+            assert_eq!(mask & required, required);
         }
     }
 }
