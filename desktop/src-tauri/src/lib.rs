@@ -1,15 +1,21 @@
 pub mod companion_state;
 pub mod config;
 pub mod enroll_parse;
+pub mod hub_init;
 pub mod installer;
+pub mod process_manager;
 pub mod security;
 pub mod service_install;
 pub mod system;
 pub mod tailscale;
+pub mod win_api;
+
+use std::path::Path;
+use std::sync::Arc;
 
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, WindowEvent};
 
 use crate::companion_state::{
     load_default_companion_preferences, save_default_companion_preferences,
@@ -18,34 +24,48 @@ use crate::companion_state::{
 };
 use crate::config::{update_config_fields, AgentConfigPatch, AgentConfigSummary};
 use crate::enroll_parse::{parse_enroll_command_preview, ParsedEnrollCommand};
+use crate::hub_init::{initialize_embedded_hub_once, HubInitRequest, HubInitResponse};
 use crate::installer::{
     apply_companion_update as run_apply_companion_update,
     check_companion_update as run_check_companion_update,
     install_hydra_binaries as run_install_hydra_binaries, ApplyUpdateResult,
     InstallBinariesResult, InstallNetworkOptions, UpdateCheckResult,
 };
+use crate::process_manager::{
+    EmbeddedHubStartRequest, ManagedProcessStatus, ManagedRole, ProcessManager,
+};
 use crate::security::{
-    hydra_home_dir, open_hydra_logs_dir, open_validated_url_in_browser, validate_workbench_url,
-    ZeroizeSecretGuard,
+    hydra_home_dir, is_sandboxed_service_env, open_hydra_logs_dir, open_validated_url_in_browser,
+    sanitized_command, validate_tailscale_guide_url, validate_workbench_url, ZeroizeSecretGuard,
 };
 use crate::service_install::{
     install_agent_service as run_install_agent_service,
     install_hub_service as run_install_hub_service, HubServiceInstallRequest, ServiceInstallResult,
 };
 use crate::system::{
-    collect_environment_snapshot, control_user_service, enroll_worker, run_skills_subcommand,
-    CommandOutputSummary, EnvironmentSnapshot, ServiceStatus, WorkerEnrollRequest,
+    build_redacted_diagnostics_summary, collect_environment_snapshot_with_manager,
+    control_user_service, enroll_worker, run_skills_subcommand, CommandOutputSummary,
+    EnvironmentSnapshot, ServiceStatus, WorkerEnrollRequest,
 };
 use crate::tailscale::{configure_tailscale_serve_https, TailscaleStatus};
 
 #[tauri::command]
-fn get_environment_snapshot() -> Result<EnvironmentSnapshot, String> {
-    collect_environment_snapshot()
+fn get_environment_snapshot(pm: State<'_, Arc<ProcessManager>>) -> Result<EnvironmentSnapshot, String> {
+    collect_environment_snapshot_with_manager(Some(pm.inner()))
 }
 
 #[tauri::command]
-fn open_hydra_workbench(url: String) -> Result<String, String> {
-    let snapshot = collect_environment_snapshot()?;
+fn get_redacted_diagnostics(pm: State<'_, Arc<ProcessManager>>) -> Result<String, String> {
+    let snap = collect_environment_snapshot_with_manager(Some(pm.inner()))?;
+    Ok(build_redacted_diagnostics_summary(&snap))
+}
+
+#[tauri::command]
+fn open_hydra_workbench(
+    pm: State<'_, Arc<ProcessManager>>,
+    url: String,
+) -> Result<String, String> {
+    let snapshot = collect_environment_snapshot_with_manager(Some(pm.inner()))?;
     let mut allowed_origins: Vec<&str> = Vec::new();
     if !snapshot.effective_hub_url.is_empty() {
         allowed_origins.push(snapshot.effective_hub_url.as_str());
@@ -56,6 +76,11 @@ fn open_hydra_workbench(url: String) -> Result<String, String> {
     if let Some(pref_url) = snapshot.companion_prefs.pinned_hub_url.as_deref() {
         if !pref_url.is_empty() {
             allowed_origins.push(pref_url);
+        }
+    }
+    if let Some(emb_url) = snapshot.companion_prefs.embedded_hub_public_url.as_deref() {
+        if !emb_url.is_empty() {
+            allowed_origins.push(emb_url);
         }
     }
 
@@ -73,6 +98,13 @@ fn open_hydra_workbench(url: String) -> Result<String, String> {
         "No pinned Hub URL configured yet; complete Hub, Worker, or Launcher setup before opening the Workbench"
             .to_string()
     }))
+}
+
+#[tauri::command]
+fn open_tailscale_guide_url(url: String) -> Result<String, String> {
+    let validated = validate_tailscale_guide_url(&url)?;
+    open_validated_url_in_browser(&validated)?;
+    Ok(validated)
 }
 
 #[tauri::command]
@@ -137,11 +169,13 @@ async fn check_companion_update(
 
 #[tauri::command]
 async fn apply_companion_update(
+    app: AppHandle,
+    pm: State<'_, Arc<ProcessManager>>,
     channel: Option<String>,
     mirror_url: Option<String>,
     proxy_url: Option<String>,
 ) -> Result<ApplyUpdateResult, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    let mut res = tauri::async_runtime::spawn_blocking(move || {
         run_apply_companion_update(InstallNetworkOptions {
             channel,
             mirror_url,
@@ -149,7 +183,103 @@ async fn apply_companion_update(
         })
     })
     .await
-    .map_err(|e| format!("Companion update task failed: {e}"))?
+    .map_err(|e| format!("Companion update task failed: {e}"))??;
+
+    // On Windows (`[W-UPD-1]`): validate installer path is non-reparse regular file BEFORE stopping
+    // sidecars; stop Hub/Agent temporarily (recoverable if spawn fails), then spawn verified
+    // installer directly and exit app so NSIS can cleanly replace Hydra Companion.exe.
+    if res.strategy == "windows_nsis_installer" && !is_sandboxed_service_env() {
+        let target_path = Path::new(&res.target_path);
+        let meta = crate::security::assert_not_reparse_or_symlink(target_path)?;
+        if !meta.is_file() {
+            return Err(format!(
+                "Verified installer path '{}' is not a regular file",
+                target_path.display()
+            ));
+        }
+        pm.stop_all_temporarily();
+        sanitized_command(target_path)
+            .spawn()
+            .map_err(|e| format!("Failed to launch verified installer '{}': {e}", res.target_path))?;
+        pm.shutdown_all();
+        res.restarted = true;
+        res.message = format!(
+            "Verified installer launched from {}. Hydra Companion will exit so the installer can complete the upgrade.",
+            res.target_path
+        );
+        let _ = app.emit("hydra://refresh", ());
+        let exit_handle = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            exit_handle.exit(0);
+        });
+    }
+
+    Ok(res)
+}
+
+/// Zero-terminal Hub initialization (Plan A, `[H-INIT-1..6]`):
+/// - Strictly restricted to `window.label() == "main"`
+/// - Never writes credentials or stdout/stderr to disk/logs
+/// - Never caches returned TOTP/recovery codes in Rust
+#[tauri::command]
+async fn initialize_embedded_hub(
+    window: WebviewWindow,
+    app: AppHandle,
+    request: HubInitRequest,
+) -> Result<HubInitResponse, String> {
+    if window.label() != "main" {
+        return Err("Hub initialization is only allowed from the main window".to_string());
+    }
+    let resp = tauri::async_runtime::spawn_blocking(move || initialize_embedded_hub_once(request))
+        .await
+        .map_err(|e| format!("Hub initialization task failed: {e}"))??;
+    let _ = refresh_tray_menu_for_app(&app);
+    Ok(resp)
+}
+
+#[tauri::command]
+fn start_embedded_hub(
+    app: AppHandle,
+    pm: State<'_, Arc<ProcessManager>>,
+    public_url: String,
+    addr: Option<String>,
+    allowed_users: Option<String>,
+) -> Result<ManagedProcessStatus, String> {
+    let res = pm.start_embedded_hub(&EmbeddedHubStartRequest {
+        public_url,
+        addr,
+        allowed_users,
+    })?;
+    let _ = refresh_tray_menu_for_app(&app);
+    Ok(res)
+}
+
+#[tauri::command]
+fn start_embedded_agent(
+    app: AppHandle,
+    pm: State<'_, Arc<ProcessManager>>,
+) -> Result<ManagedProcessStatus, String> {
+    let res = pm.start_embedded_agent()?;
+    let _ = refresh_tray_menu_for_app(&app);
+    Ok(res)
+}
+
+#[tauri::command]
+fn manage_managed_process(
+    app: AppHandle,
+    pm: State<'_, Arc<ProcessManager>>,
+    role: String,
+    action: String,
+) -> Result<ManagedProcessStatus, String> {
+    let parsed_role = match role.trim().to_ascii_lowercase().as_str() {
+        "hub" => ManagedRole::Hub,
+        "agent" => ManagedRole::Agent,
+        other => return Err(format!("Unsupported managed role '{other}' (expected hub or agent)")),
+    };
+    let res = pm.control_role(parsed_role, &action)?;
+    let _ = refresh_tray_menu_for_app(&app);
+    Ok(res)
 }
 
 #[tauri::command]
@@ -221,8 +351,17 @@ fn configure_tailscale_serve(
 }
 
 #[tauri::command]
-fn manage_user_service(app: AppHandle, action: String) -> Result<ServiceStatus, String> {
-    let status = control_user_service(&action)?;
+fn manage_user_service(
+    app: AppHandle,
+    pm: State<'_, Arc<ProcessManager>>,
+    action: String,
+) -> Result<ServiceStatus, String> {
+    let status = if cfg!(windows) {
+        let _ = pm.control_role(ManagedRole::Agent, &action)?;
+        pm.service_status(ManagedRole::Agent)
+    } else {
+        control_user_service(&action)?
+    };
     let _ = refresh_tray_menu_for_app(&app);
     Ok(status)
 }
@@ -284,30 +423,36 @@ fn tray_status_summary(snap: Option<&EnvironmentSnapshot>) -> (String, String) {
     } else {
         s.pinned_workbench_url.as_str()
     };
-    let role_line = match s.effective_mode.as_str() {
-        "hub" => {
-            if s.hub_service.running {
-                "Role: Central Hub · Running".to_string()
-            } else {
-                "Role: Central Hub".to_string()
+    let role_line = if s.managed_mode && s.effective_mode == "hub" && s.config.config_exists {
+        let hub_st = if s.hub_service.running { "Running" } else { "Stopped" };
+        let ag_st = if s.service.running { "Running" } else { "Stopped" };
+        format!("Hub: {hub_st} · Agent: {ag_st}")
+    } else {
+        match s.effective_mode.as_str() {
+            "hub" => {
+                if s.hub_service.running {
+                    "Role: Central Hub · Running".to_string()
+                } else {
+                    "Role: Central Hub · Stopped".to_string()
+                }
             }
+            "worker" => {
+                let name = if s.config.machine_name.is_empty() {
+                    "Worker"
+                } else {
+                    s.config.machine_name.as_str()
+                };
+                let state = if s.service.running { "Running" } else { "Stopped" };
+                format!("Role: Worker ({name}) · {state}")
+            }
+            "launcher" => "Role: Launcher Only".to_string(),
+            _ => "Not configured yet".to_string(),
         }
-        "worker" => {
-            let name = if s.config.machine_name.is_empty() {
-                "Worker"
-            } else {
-                s.config.machine_name.as_str()
-            };
-            let state = if s.service.running { "Running" } else { "Stopped" };
-            format!("Role: Worker ({name}) · {state}")
-        }
-        "launcher" => "Role: Launcher Only".to_string(),
-        _ => "Not configured yet".to_string(),
     };
     let tooltip = if hub_url.is_empty() {
-        format!("Hydra Companion — {role_line}")
+        format!("Hydra — {role_line}")
     } else {
-        format!("Hydra Companion — {role_line} ({hub_url})")
+        format!("Hydra — {role_line} ({hub_url})")
     };
     (role_line, tooltip)
 }
@@ -322,6 +467,10 @@ fn build_dynamic_tray_menu(
     let is_worker_or_hub = snap
         .map(|s| matches!(s.effective_mode.as_str(), "worker" | "hub"))
         .unwrap_or(false);
+    let managed_mode = snap.map(|s| s.managed_mode).unwrap_or(false);
+    let has_hub_init = snap.map(|s| s.hub_db.initialized).unwrap_or(false);
+    let hub_running = snap.map(|s| s.hub_service.running).unwrap_or(false);
+    let agent_running = snap.map(|s| s.service.running).unwrap_or(false);
     let has_worker_config = snap.map(|s| s.config.config_exists).unwrap_or(false);
     let has_agent_service = snap.map(|s| s.service.installed).unwrap_or(false);
     let (status_line, _) = tray_status_summary(snap);
@@ -344,11 +493,11 @@ fn build_dynamic_tray_menu(
     let show_companion = MenuItem::with_id(
         app,
         "show_companion",
-        "Show Hydra Companion",
+        "Show Hydra",
         true,
         None::<&str>,
     )?;
-    let quit = MenuItem::with_id(app, "quit", "Quit Hydra Companion", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit Hydra", true, None::<&str>)?;
 
     let menu = Menu::new(app)?;
     menu.append(&status_item)?;
@@ -357,7 +506,51 @@ fn build_dynamic_tray_menu(
     if has_hub_url {
         menu.append(&show_qr)?;
     }
-    if is_worker_or_hub && (has_worker_config || has_agent_service) {
+
+    if managed_mode && (has_hub_init || has_worker_config) {
+        menu.append(&PredefinedMenuItem::separator(app)?)?;
+        if has_hub_init {
+            let hub_toggle = MenuItem::with_id(
+                app,
+                if hub_running { "stop_hub" } else { "start_hub" },
+                if hub_running { "Stop Embedded Hub" } else { "Start Embedded Hub" },
+                true,
+                None::<&str>,
+            )?;
+            let hub_restart = MenuItem::with_id(
+                app,
+                "restart_hub",
+                "Restart Embedded Hub",
+                true,
+                None::<&str>,
+            )?;
+            menu.append(&hub_toggle)?;
+            menu.append(&hub_restart)?;
+        }
+        if has_worker_config {
+            let mode_label = snap
+                .filter(|s| s.config.mode == "control")
+                .map(|_| "Switch to Read-Only Mode")
+                .unwrap_or("Switch to Control Mode");
+            menu.append(&MenuItem::with_id(app, "toggle_mode", mode_label, true, None::<&str>)?)?;
+            let ag_toggle = MenuItem::with_id(
+                app,
+                if agent_running { "stop_agent" } else { "start_agent" },
+                if agent_running { "Stop Embedded Agent" } else { "Start Embedded Agent" },
+                true,
+                None::<&str>,
+            )?;
+            let ag_restart = MenuItem::with_id(
+                app,
+                "restart_service",
+                "Restart Embedded Agent",
+                true,
+                None::<&str>,
+            )?;
+            menu.append(&ag_toggle)?;
+            menu.append(&ag_restart)?;
+        }
+    } else if is_worker_or_hub && (has_worker_config || has_agent_service) {
         menu.append(&PredefinedMenuItem::separator(app)?)?;
         if has_worker_config {
             let mode_label = snap
@@ -385,7 +578,8 @@ fn build_dynamic_tray_menu(
 }
 
 fn refresh_tray_menu_for_app(app: &AppHandle) -> Result<(), String> {
-    let snap = collect_environment_snapshot().ok();
+    let pm = app.try_state::<Arc<ProcessManager>>().map(|s| s.inner().clone());
+    let snap = collect_environment_snapshot_with_manager(pm.as_deref()).ok();
     let Some(tray) = app.tray_by_id("hydra-tray") else {
         return Ok(());
     };
@@ -399,46 +593,79 @@ fn refresh_tray_menu_for_app(app: &AppHandle) -> Result<(), String> {
 }
 
 fn build_tray(app: &tauri::App) -> tauri::Result<()> {
-    let initial_snap = collect_environment_snapshot().ok();
+    let pm = app
+        .try_state::<Arc<ProcessManager>>()
+        .map(|s| s.inner().clone());
+    let initial_snap = collect_environment_snapshot_with_manager(pm.as_deref()).ok();
     let menu = build_dynamic_tray_menu(app.handle(), initial_snap.as_ref())?;
     let (_, tooltip) = tray_status_summary(initial_snap.as_ref());
 
     let mut tray_builder = TrayIconBuilder::with_id("hydra-tray")
         .menu(&menu)
         .tooltip(tooltip)
-        .on_menu_event(|app, event| match event.id().as_ref() {
-            "open_workbench" => {
-                if let Ok(snap) = collect_environment_snapshot() {
-                    let target = if !snap.effective_hub_url.is_empty() {
-                        snap.effective_hub_url.as_str()
-                    } else {
-                        snap.pinned_workbench_url.as_str()
-                    };
-                    if !target.is_empty() {
-                        if let Ok(validated) = validate_workbench_url(target, Some(target)) {
-                            let _ = open_validated_url_in_browser(&validated);
-                            return;
+        .on_menu_event(|app, event| {
+            let pm = app
+                .try_state::<Arc<ProcessManager>>()
+                .map(|s| s.inner().clone());
+            match event.id().as_ref() {
+                "open_workbench" => {
+                    if let Ok(snap) = collect_environment_snapshot_with_manager(pm.as_deref()) {
+                        let target = if !snap.effective_hub_url.is_empty() {
+                            snap.effective_hub_url.as_str()
+                        } else {
+                            snap.pinned_workbench_url.as_str()
+                        };
+                        if !target.is_empty() {
+                            if let Ok(validated) = validate_workbench_url(target, Some(target)) {
+                                let _ = open_validated_url_in_browser(&validated);
+                                return;
+                            }
                         }
                     }
+                    show_main_window(app, Some("wizard"));
                 }
-                show_main_window(app, Some("wizard"));
+                "toggle_mode" => {
+                    let _ = toggle_machine_mode_inner();
+                    let _ = refresh_tray_menu_for_app(app);
+                    let _ = app.emit("hydra://refresh", ());
+                }
+                "show_qr" => show_main_window(app, Some("mobile")),
+                "show_companion" | "open_settings" => show_main_window(app, Some("dashboard")),
+                "start_hub" | "stop_hub" | "restart_hub" => {
+                    if let Some(ref mgr) = pm {
+                        let act = event.id().as_ref().trim_end_matches("_hub");
+                        let _ = mgr.control_role(ManagedRole::Hub, act);
+                    }
+                    let _ = refresh_tray_menu_for_app(app);
+                    let _ = app.emit("hydra://refresh", ());
+                }
+                "start_agent" | "stop_agent" => {
+                    if let Some(ref mgr) = pm {
+                        let act = event.id().as_ref().trim_end_matches("_agent");
+                        let _ = mgr.control_role(ManagedRole::Agent, act);
+                    }
+                    let _ = refresh_tray_menu_for_app(app);
+                    let _ = app.emit("hydra://refresh", ());
+                }
+                "restart_service" => {
+                    if cfg!(windows) {
+                        if let Some(ref mgr) = pm {
+                            let _ = mgr.control_role(ManagedRole::Agent, "restart");
+                        }
+                    } else {
+                        let _ = control_user_service("restart");
+                    }
+                    let _ = refresh_tray_menu_for_app(app);
+                    let _ = app.emit("hydra://refresh", ());
+                }
+                "quit" => {
+                    if let Some(ref mgr) = pm {
+                        mgr.shutdown_all();
+                    }
+                    app.exit(0);
+                }
+                _ => {}
             }
-            "toggle_mode" => {
-                let _ = toggle_machine_mode_inner();
-                let _ = refresh_tray_menu_for_app(app);
-                let _ = app.emit("hydra://refresh", ());
-            }
-            "show_qr" => show_main_window(app, Some("mobile")),
-            "show_companion" | "open_settings" => show_main_window(app, Some("dashboard")),
-            "restart_service" => {
-                let _ = control_user_service("restart");
-                let _ = refresh_tray_menu_for_app(app);
-                let _ = app.emit("hydra://refresh", ());
-            }
-            "quit" => {
-                app.exit(0);
-            }
-            _ => {}
         })
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click {
@@ -461,28 +688,46 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    win_api::harden_dll_search_path();
+    let process_manager = Arc::new(ProcessManager::new());
+
+    let mut builder = tauri::Builder::default().manage(Arc::clone(&process_manager));
+    // Only enforce OS single-instance lock outside sandboxed QA/test runs (`[W-SBX-1]`).
+    if !is_sandboxed_service_env() {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main_window(app, None);
+        }));
+    }
+
+    let app = builder
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
+        .setup(move |app| {
+            process_manager.auto_start_configured();
             build_tray(app)?;
             Ok(())
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                // Keep tray companion alive when closing settings window.
+                // Keep tray companion alive when closing main window.
                 let _ = window.hide();
                 api.prevent_close();
             }
         })
         .invoke_handler(tauri::generate_handler![
             get_environment_snapshot,
+            get_redacted_diagnostics,
             open_hydra_workbench,
+            open_tailscale_guide_url,
             get_companion_preferences,
             save_companion_preferences,
             set_pinned_hub_url,
             install_hydra_binaries,
             check_companion_update,
             apply_companion_update,
+            initialize_embedded_hub,
+            start_embedded_hub,
+            start_embedded_agent,
+            manage_managed_process,
             install_hub_service,
             install_agent_service,
             update_agent_config,
@@ -496,8 +741,16 @@ pub fn run() {
             open_logs_folder,
             sync_tray_menu,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Hydra Companion");
+        .build(tauri::generate_context!())
+        .expect("error while building Hydra Companion");
+
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            if let Some(pm) = app_handle.try_state::<Arc<ProcessManager>>() {
+                pm.shutdown_all();
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -505,6 +758,7 @@ mod tests {
     use super::*;
     use crate::companion_state::CompanionPreferences;
     use crate::config::AgentConfigSummary;
+    use crate::process_manager::ManagedProcessStatus;
     use crate::system::{HubDbStatus, ServiceStatus};
     use crate::tailscale::TailscaleStatus;
 
@@ -512,6 +766,7 @@ mod tests {
         EnvironmentSnapshot {
             platform: "macos".to_string(),
             hostname: "Cory-MacBook".to_string(),
+            managed_mode: false,
             tailscale: TailscaleStatus::default(),
             hub_db: HubDbStatus {
                 path: "/tmp/hub.db".to_string(),
@@ -538,6 +793,8 @@ mod tests {
                 running: mode == "hub",
                 detail: String::new(),
             },
+            hub_managed: ManagedProcessStatus::default(),
+            agent_managed: ManagedProcessStatus::default(),
             hydra_binaries: vec![],
             coding_clis: vec![],
             pinned_workbench_url: url.to_string(),
@@ -573,5 +830,14 @@ mod tests {
         )));
         assert!(hub_line.contains("Central Hub"));
         assert!(hub_line.contains("Running"));
+
+        // Managed Windows combined Hub + Agent tray line.
+        let mut combined = sample_snapshot("hub", "https://win.tail1234.ts.net");
+        combined.managed_mode = true;
+        combined.config.config_exists = true;
+        combined.service.running = true;
+        let (comb_line, _) = tray_status_summary(Some(&combined));
+        assert!(comb_line.contains("Hub: Running"));
+        assert!(comb_line.contains("Agent: Running"));
     }
 }

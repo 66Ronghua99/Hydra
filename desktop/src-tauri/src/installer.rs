@@ -15,8 +15,8 @@ use tar::{Archive, EntryType};
 use url::Url;
 
 use crate::security::{
-    has_control_chars, is_blocked_ssrf_ip, redact_proxy_url, sanitized_command, shell_single_quote,
-    validate_mirror_url, validate_proxy_url,
+    has_control_chars, is_blocked_ssrf_ip, is_reparse_or_symlink, redact_proxy_url,
+    sanitized_command, shell_single_quote, validate_mirror_url, validate_proxy_url,
 };
 
 pub const DEFAULT_GITHUB_REPO: &str = "66Ronghua99/Hydra";
@@ -97,15 +97,20 @@ pub(crate) struct InstallerRuntimeConfig {
 
 impl InstallerRuntimeConfig {
     fn from_host() -> Result<Self, String> {
-        let home = env::var_os("HOME")
-            .map(PathBuf::from)
-            .ok_or_else(|| "Missing HOME environment variable".to_string())?;
+        let home = if cfg!(windows) {
+            env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"))
+        } else {
+            env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"))
+        }
+        .map(PathBuf::from)
+        .ok_or_else(|| "Missing user home directory environment variable".to_string())?;
         let target_os = match env::consts::OS {
             "macos" => "darwin".to_string(),
             "linux" => "linux".to_string(),
+            "windows" => "windows".to_string(),
             other => {
                 return Err(format!(
-                    "Hydra Companion installer only supports macOS and Linux (got '{other}')"
+                    "Hydra Companion installer supports macOS, Linux, and Windows (got '{other}')"
                 ))
             }
         };
@@ -125,6 +130,11 @@ impl InstallerRuntimeConfig {
         } else {
             None
         };
+        let install_dir = if target_os == "windows" {
+            home.join(".hydra").join("bin")
+        } else {
+            home.join(".local/bin")
+        };
         Ok(Self {
             release_base_override: None,
             latest_api_override: None,
@@ -132,7 +142,7 @@ impl InstallerRuntimeConfig {
             target_os,
             target_arch,
             current_version: env!("CARGO_PKG_VERSION").to_string(),
-            install_dir: home.join(".local/bin"),
+            install_dir,
             downloads_dir: home.join("Downloads"),
             current_app_bundle,
         })
@@ -859,7 +869,7 @@ fn smoke_test_binary(bin_path: &Path, name: &str) -> Result<String, String> {
 
 fn atomic_install_file(src: &Path, dest_dir: &Path, name: &str, mode: u32) -> Result<PathBuf, String> {
     if let Ok(meta) = fs::symlink_metadata(dest_dir) {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+        if is_reparse_or_symlink(&meta) || !meta.is_dir() {
             return Err(format!(
                 "Refusing invalid or symlink install directory '{}'",
                 dest_dir.display()
@@ -872,7 +882,7 @@ fn atomic_install_file(src: &Path, dest_dir: &Path, name: &str, mode: u32) -> Re
 
     let final_path = dest_dir.join(name);
     if let Ok(meta) = fs::symlink_metadata(&final_path) {
-        if meta.file_type().is_symlink() {
+        if is_reparse_or_symlink(&meta) {
             return Err(format!(
                 "Refusing to overwrite symlink destination '{}'",
                 final_path.display()
@@ -911,16 +921,16 @@ fn atomic_install_file(src: &Path, dest_dir: &Path, name: &str, mode: u32) -> Re
     }
 
     if let Ok(meta) = fs::symlink_metadata(&final_path) {
-        if meta.file_type().is_symlink() {
+        if is_reparse_or_symlink(&meta) {
             let _ = fs::remove_file(&tmp_path);
             return Err(format!(
-                "Refusing to overwrite symlink destination '{}'",
+                "Refusing to overwrite symlink or reparse destination '{}'",
                 final_path.display()
             ));
         }
     }
 
-    fs::rename(&tmp_path, &final_path).map_err(|e| {
+    crate::config::rename_with_windows_retry(&tmp_path, &final_path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
         format!("Atomically install '{}': {e}", final_path.display())
     })?;
@@ -1070,6 +1080,7 @@ fn companion_strategy_and_asset(rt: &InstallerRuntimeConfig) -> Result<(&'static
             }
         }
         ("linux", "amd64") => Ok(("linux_deb_download", "hydra-companion-linux-amd64.deb")),
+        ("windows", "amd64") => Ok(("windows_nsis_installer", "hydra-windows-amd64-setup.exe")),
         (os, arch) => Err(format!(
             "Companion packaged updates are not available for {os}-{arch}"
         )),
@@ -1698,6 +1709,26 @@ pub(crate) fn apply_companion_update_with_runtime(
                     ),
                 })
             }
+            "windows_nsis_installer" => {
+                // [W-UPD-1]: SHA-256 verified against hydra-companion-checksums.txt; NEVER touch
+                // Zone.Identifier ADS or attempt SmartScreen bypass; caller gracefully shuts down
+                // embedded sidecars before launching directly (no cmd.exe).
+                let installed =
+                    atomic_install_file(&asset_path, &rt.downloads_dir, &check.asset_name, 0o755)?;
+                let target_str = installed.to_string_lossy().into_owned();
+                Ok(ApplyUpdateResult {
+                    strategy: check.strategy,
+                    release_tag: check.release_tag,
+                    asset_name: check.asset_name,
+                    sha256: actual_sha,
+                    target_path: target_str.clone(),
+                    restarted: false,
+                    install_command: None,
+                    message: format!(
+                        "Verified Windows installer saved to {target_str}. Launch it to complete the upgrade."
+                    ),
+                })
+            }
             other => Err(format!("Unsupported update strategy '{other}'")),
         }
     })();
@@ -2268,6 +2299,69 @@ mod tests {
             extract_verified_macos_app_bundle_with_limit(&app_bomb_path, &app_bomb_ex, 1024)
                 .unwrap_err();
         assert!(app_bomb_err.contains("uncompressed size exceeded"));
+
+        let _ = fs::remove_dir_all(&stage);
+    }
+
+    #[test]
+    fn test_windows_nsis_update_check_apply_and_sha256_mismatch_fail_closed() {
+        let fake_setup = b"MZ-fake-hydra-windows-nsis-installer-payload";
+        let sha = sha256_bytes(fake_setup);
+        let checksums = format!("{sha}  hydra-windows-amd64-setup.exe\n");
+
+        let mut routes = BTreeMap::new();
+        routes.insert(
+            "/hydra-companion-checksums.txt".to_string(),
+            (200, vec![], checksums.into_bytes()),
+        );
+        routes.insert(
+            "/hydra-windows-amd64-setup.exe".to_string(),
+            (200, vec![], fake_setup.to_vec()),
+        );
+        let (base_url, _srv) = spawn_mock_http_server(routes);
+        let stage = create_private_staging_dir("hydra-win-upd").unwrap();
+        let downloads = stage.join("Downloads");
+
+        let rt = InstallerRuntimeConfig {
+            release_base_override: Some(base_url),
+            latest_api_override: None,
+            allow_test_http_local: true,
+            target_os: "windows".to_string(),
+            target_arch: "amd64".to_string(),
+            current_version: "0.1.0".to_string(),
+            install_dir: stage.join("bin"),
+            downloads_dir: downloads.clone(),
+            current_app_bundle: None,
+        };
+
+        let check = check_companion_update_with_runtime(InstallNetworkOptions::default(), &rt).unwrap();
+        assert_eq!(check.strategy, "windows_nsis_installer");
+        assert_eq!(check.asset_name, "hydra-windows-amd64-setup.exe");
+        assert!(check.update_available);
+
+        let applied = apply_companion_update_with_runtime(InstallNetworkOptions::default(), &rt).unwrap();
+        assert_eq!(applied.strategy, "windows_nsis_installer");
+        assert_eq!(applied.sha256, sha);
+        assert!(downloads.join("hydra-windows-amd64-setup.exe").is_file());
+
+        // Corrupted SHA-256 must fail closed and NOT overwrite target.
+        let mut bad_routes = BTreeMap::new();
+        bad_routes.insert(
+            "/hydra-companion-checksums.txt".to_string(),
+            (200, vec![], format!("{}  hydra-windows-amd64-setup.exe\n", "0".repeat(64)).into_bytes()),
+        );
+        bad_routes.insert(
+            "/hydra-windows-amd64-setup.exe".to_string(),
+            (200, vec![], b"tampered".to_vec()),
+        );
+        let (bad_url, _srv2) = spawn_mock_http_server(bad_routes);
+        let bad_rt = InstallerRuntimeConfig {
+            release_base_override: Some(bad_url),
+            ..rt
+        };
+        assert!(apply_companion_update_with_runtime(InstallNetworkOptions::default(), &bad_rt)
+            .unwrap_err()
+            .contains("SHA-256 checksum mismatch"));
 
         let _ = fs::remove_dir_all(&stage);
     }

@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::security::{sanitized_command, validate_loopback_http_target};
+use crate::security::{
+    sanitized_command, validate_loopback_http_target, validate_tailscale_guide_url,
+};
 use crate::system::find_tailscale_binary;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -32,7 +34,23 @@ pub struct TailscaleStatus {
     pub peers: Vec<TailscalePeer>,
     pub funnel_enabled: bool,
     pub serve_targets: BTreeMap<String, String>,
+    #[serde(default)]
+    pub serve_auth_url: Option<String>,
     pub error: Option<String>,
+}
+
+/// Extracts a validated Tailscale Serve web authorization URL (`https://login.tailscale.com/f/serve?...`)
+/// from `tailscale serve` CLI output when Serve has not yet been enabled on the tailnet.
+pub fn extract_tailscale_serve_auth_url(output: &str) -> Option<String> {
+    for tok in output.split_whitespace() {
+        let cleaned = tok.trim_matches(|c: char| matches!(c, '\'' | '"' | '(' | ')' | '.' | ',' | ';'));
+        if cleaned.starts_with("https://login.tailscale.com/f/serve") {
+            if let Ok(valid) = validate_tailscale_guide_url(cleaned) {
+                return Some(valid);
+            }
+        }
+    }
+    None
 }
 
 pub fn query_tailscale_status() -> TailscaleStatus {
@@ -124,11 +142,20 @@ pub fn configure_tailscale_serve_https(
         .map_err(|e| format!("Failed to invoke tailscale serve: {e}"))?;
 
     if !out.status.success() {
-        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if msg.is_empty() {
-            format!("tailscale serve exited with {}", out.status)
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let combined = format!("{stderr}\n{stdout}");
+        if let Some(auth_url) = extract_tailscale_serve_auth_url(&combined) {
+            let mut status = query_tailscale_status();
+            status.serve_auth_url = Some(auth_url);
+            return Ok(status);
+        }
+        return Err(if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
         } else {
-            msg
+            format!("tailscale serve exited with {}", out.status)
         });
     }
 
@@ -342,5 +369,14 @@ mod tests {
             targets.get("hydra-mac.tail1234.ts.net:443/").map(String::as_str),
             Some("http://127.0.0.1:8080")
         );
+
+        let auth = extract_tailscale_serve_auth_url(
+            "Serve is not enabled on your tailnet.\nTo enable, visit:\n  https://login.tailscale.com/f/serve?node=n12345abc\n",
+        );
+        assert_eq!(
+            auth.as_deref(),
+            Some("https://login.tailscale.com/f/serve?node=n12345abc")
+        );
+        assert!(extract_tailscale_serve_auth_url("visit https://evil.com/f/serve?node=1").is_none());
     }
 }

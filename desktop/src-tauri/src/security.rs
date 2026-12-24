@@ -85,11 +85,46 @@ impl Drop for ZeroizeSecretGuard {
     }
 }
 
-/// Creates a Command with sanitized environment variables (no Hydra secrets inherited).
+/// Returns `true` if `meta` is a symlink OR (on Windows) an NTFS Reparse Point
+/// (`FILE_ATTRIBUTE_REPARSE_POINT = 0x0400`, covering Directory Junctions & mount points, `[W-FS-3]`).
+pub fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+/// Inspects `path` without following symlinks and fails closed if it is a symlink or NTFS Reparse Point.
+pub fn assert_not_reparse_or_symlink(path: &Path) -> Result<fs::Metadata, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("Inspect path '{}': {e}", path.display()))?;
+    if is_reparse_or_symlink(&meta) {
+        return Err(format!(
+            "Refusing symlink or reparse point '{}'",
+            path.display()
+        ));
+    }
+    Ok(meta)
+}
+
+/// Creates a Command with sanitized environment variables (no Hydra secrets inherited)
+/// and `CREATE_NO_WINDOW` on Windows (`[W-PROC-1]`).
 pub fn sanitized_command(program: &Path) -> Command {
     let mut cmd = Command::new(program);
     cmd.env_clear();
     cmd.envs(sanitized_subprocess_env());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     cmd
 }
 
@@ -185,20 +220,83 @@ pub fn validate_pinned_hub_origin(raw: &str) -> Result<(String, bool), String> {
     Ok((origin, warn))
 }
 
-/// Checks whether a path is inside a temporary sandbox root (`/tmp`, `/private/tmp`, `/var/folders`, `/private/var/folders`).
+/// Checks whether a Windows path string falls inside a temporary sandbox directory (`[W-SBX-1]`).
+pub fn is_windows_temp_sandbox_path(path_str: &str, extra_temp_dirs: &[&str]) -> bool {
+    let norm = path_str
+        .trim()
+        .strip_prefix("\\\\?\\")
+        .unwrap_or(path_str.trim())
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    if norm.is_empty() {
+        return true;
+    }
+    if norm.contains("\\appdata\\local\\temp")
+        || norm.ends_with("\\windows\\temp")
+        || norm.contains("\\windows\\temp\\")
+    {
+        return true;
+    }
+    for temp in extra_temp_dirs {
+        let t_norm = temp
+            .trim()
+            .strip_prefix("\\\\?\\")
+            .unwrap_or(temp.trim())
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
+        if t_norm.is_empty() {
+            continue;
+        }
+        if norm == t_norm || norm.starts_with(&format!("{t_norm}\\")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks whether a path is inside a temporary sandbox root (`/tmp`, `/private/tmp`, `/var/folders`, `/private/var/folders`, or Windows Temp).
 pub fn is_temp_sandbox_path(path: &Path) -> bool {
     let s = path.to_string_lossy();
     let trimmed = s.trim_end_matches('/');
-    matches!(
+    let unix_tmp = matches!(
         trimmed,
         "/tmp" | "/private/tmp" | "/var/folders" | "/private/var/folders"
     ) || trimmed.starts_with("/tmp/")
         || trimmed.starts_with("/private/tmp/")
         || trimmed.starts_with("/var/folders/")
-        || trimmed.starts_with("/private/var/folders/")
+        || trimmed.starts_with("/private/var/folders/");
+    #[cfg(windows)]
+    {
+        if unix_tmp {
+            return true;
+        }
+        let sys_tmp = env::temp_dir().to_string_lossy().into_owned();
+        let env_temp = env::var("TEMP").unwrap_or_default();
+        let env_tmp = env::var("TMP").unwrap_or_default();
+        let extras = [sys_tmp.as_str(), env_temp.as_str(), env_tmp.as_str()];
+        is_windows_temp_sandbox_path(&s, &extras)
+    }
+    #[cfg(not(windows))]
+    {
+        unix_tmp
+    }
 }
 
 fn resolve_real_login_home() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        return crate::win_api::resolve_windows_profile_dir();
+    }
+    #[cfg(not(windows))]
+    {
+        resolve_real_login_home_unix()
+    }
+}
+
+#[cfg(not(windows))]
+fn resolve_real_login_home_unix() -> Option<PathBuf> {
     let user_out = sanitized_command(Path::new("/usr/bin/id"))
         .arg("-un")
         .output()
@@ -274,6 +372,15 @@ pub fn is_sandboxed_home_inner(
     home: Option<&Path>,
     real_home: Option<&Path>,
 ) -> bool {
+    is_sandboxed_home_inner_for_platform(no_service_ctl, home, real_home, cfg!(windows))
+}
+
+pub fn is_sandboxed_home_inner_for_platform(
+    no_service_ctl: bool,
+    home: Option<&Path>,
+    real_home: Option<&Path>,
+    is_windows: bool,
+) -> bool {
     if no_service_ctl {
         return true;
     }
@@ -283,10 +390,16 @@ pub fn is_sandboxed_home_inner(
     if is_temp_sandbox_path(cur_home) {
         return true;
     }
+    if is_windows && is_windows_temp_sandbox_path(&cur_home.to_string_lossy(), &[]) {
+        return true;
+    }
     let Ok(cur_phys) = fs::canonicalize(cur_home) else {
         return true;
     };
     if is_temp_sandbox_path(&cur_phys) {
+        return true;
+    }
+    if is_windows && is_windows_temp_sandbox_path(&cur_phys.to_string_lossy(), &[]) {
         return true;
     }
     let Some(login_home) = real_home else {
@@ -296,7 +409,23 @@ pub fn is_sandboxed_home_inner(
     let Ok(real_phys) = fs::canonicalize(login_home) else {
         return true;
     };
-    cur_phys != real_phys
+    if is_windows {
+        let a_raw = cur_phys.to_string_lossy();
+        let b_raw = real_phys.to_string_lossy();
+        let a = a_raw
+            .strip_prefix("\\\\?\\")
+            .unwrap_or(&a_raw)
+            .trim_end_matches(['\\', '/'])
+            .to_ascii_lowercase();
+        let b = b_raw
+            .strip_prefix("\\\\?\\")
+            .unwrap_or(&b_raw)
+            .trim_end_matches(['\\', '/'])
+            .to_ascii_lowercase();
+        a != b
+    } else {
+        cur_phys != real_phys
+    }
 }
 
 /// Returns `true` whenever live host service management (`launchctl`, `systemctl --user`,
@@ -308,7 +437,13 @@ pub fn is_sandboxed_service_env() -> bool {
     let no_ctl = env::var("HYDRA_NO_SERVICE_CTL")
         .map(|v| v.trim() == "1")
         .unwrap_or(false);
-    let home = env::var_os("HOME").map(PathBuf::from);
+    let home = if cfg!(windows) {
+        env::var_os("USERPROFILE")
+            .or_else(|| env::var_os("HOME"))
+            .map(PathBuf::from)
+    } else {
+        env::var_os("HOME").map(PathBuf::from)
+    };
     let real_home = resolve_real_login_home();
     is_sandboxed_home_inner(no_ctl, home.as_deref(), real_home.as_deref())
 }
@@ -837,11 +972,50 @@ pub fn is_unrestricted_root(path: &Path) -> bool {
     path.parent().is_none()
 }
 
+/// Strictly validates an allowlisted Tailscale onboarding/Serve authorization URL
+/// before opening in the default browser (`https://tailscale.com/download*`,
+/// `https://login.tailscale.com/admin/dns`, `https://login.tailscale.com/f/serve*`).
+pub fn validate_tailscale_guide_url(raw: &str) -> Result<String, String> {
+    if has_control_chars(raw) {
+        return Err("Tailscale guide URL must not contain control characters".to_string());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return Err("Invalid Tailscale guide URL".to_string());
+    }
+    let parsed = Url::parse(trimmed).map_err(|e| format!("Invalid Tailscale guide URL: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err("Tailscale guide URL must use https://".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.port().is_some() {
+        return Err("Tailscale guide URL must not contain credentials or custom ports".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let path = parsed.path();
+    let allowed = (host == "tailscale.com"
+        && (path == "/download" || path == "/download/windows"))
+        || (host == "login.tailscale.com"
+            && (path == "/admin/dns" || path.starts_with("/f/serve")));
+    if !allowed {
+        return Err(format!(
+            "Refusing non-allowlisted Tailscale guide URL '{trimmed}'"
+        ));
+    }
+    Ok(parsed.to_string())
+}
+
 pub fn hydra_home_dir() -> Result<PathBuf, String> {
-    let home = env::var_os("HOME")
-        .or_else(|| env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .ok_or_else(|| "Unable to determine user home directory".to_string())?;
+    let home = if cfg!(windows) {
+        env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"))
+    } else {
+        env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"))
+    }
+    .map(PathBuf::from)
+    .ok_or_else(|| "Unable to determine user home directory".to_string())?;
     Ok(home.join(".hydra"))
 }
 
@@ -849,12 +1023,16 @@ pub fn open_validated_url_in_browser(validated_url: &str) -> Result<(), String> 
     if has_control_chars(validated_url) || validated_url.starts_with('-') {
         return Err("Refusing to open malformed URL".to_string());
     }
+    #[cfg(target_os = "windows")]
+    {
+        return crate::win_api::open_url_shell_execute(validated_url);
+    }
     #[cfg(target_os = "macos")]
     let opener = Path::new("/usr/bin/open");
     #[cfg(target_os = "linux")]
     let opener = Path::new("xdg-open");
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    return Err("Opening external browser is only supported on macOS and Linux".to_string());
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    return Err("Opening external browser is not supported on this platform".to_string());
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
@@ -872,9 +1050,9 @@ pub fn open_validated_url_in_browser(validated_url: &str) -> Result<(), String> 
 pub fn open_hydra_logs_dir(hydra_dir: &Path) -> Result<String, String> {
     let logs_dir = hydra_dir.join("logs");
     if let Ok(meta) = fs::symlink_metadata(&logs_dir) {
-        if meta.file_type().is_symlink() {
+        if is_reparse_or_symlink(&meta) {
             return Err(format!(
-                "Refusing to open symlink logs directory '{}'",
+                "Refusing to open symlink or reparse logs directory '{}'",
                 logs_dir.display()
             ));
         }
@@ -886,19 +1064,26 @@ pub fn open_hydra_logs_dir(hydra_dir: &Path) -> Result<String, String> {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&logs_dir, fs::Permissions::from_mode(0o700));
         }
+        #[cfg(windows)]
+        {
+            crate::win_api::apply_protected_dacl(&logs_dir, true)?;
+        }
     }
-    let meta = fs::symlink_metadata(&logs_dir)
-        .map_err(|e| format!("Failed to inspect logs directory: {e}"))?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    let meta = assert_not_reparse_or_symlink(&logs_dir)?;
+    if !meta.is_dir() {
         return Err("Logs path is not a regular directory".to_string());
     }
 
+    #[cfg(target_os = "windows")]
+    {
+        return crate::win_api::open_dir_explorer(&logs_dir);
+    }
     #[cfg(target_os = "macos")]
     let opener = Path::new("/usr/bin/open");
     #[cfg(target_os = "linux")]
     let opener = Path::new("xdg-open");
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    return Err("Opening logs directory is only supported on macOS and Linux".to_string());
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    return Err("Opening logs directory is not supported on this platform".to_string());
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
@@ -1084,6 +1269,26 @@ mod tests {
         assert!(is_sandboxed_home_inner(false, Some(Path::new("/tmp/test-home")), None));
         // Missing login home fails closed.
         assert!(is_sandboxed_home_inner(false, Some(Path::new("/Users/alice")), None));
+        // Windows Temp directories are unconditionally treated as sandboxed ([W-SBX-1]).
+        assert!(is_windows_temp_sandbox_path(
+            r"C:\Users\alice\AppData\Local\Temp\hydra-qa",
+            &[]
+        ));
+        assert!(is_windows_temp_sandbox_path(r"C:\Windows\Temp\test", &[]));
+        assert!(is_windows_temp_sandbox_path(
+            r"D:\custom-tmp\sub",
+            &[r"D:\custom-tmp"]
+        ));
+        assert!(!is_windows_temp_sandbox_path(
+            r"C:\Users\alice",
+            &[r"C:\Users\alice\AppData\Local\Temp"]
+        ));
+        // Allowlisted Tailscale guide URLs only.
+        assert!(validate_tailscale_guide_url("https://tailscale.com/download/windows").is_ok());
+        assert!(validate_tailscale_guide_url("https://login.tailscale.com/admin/dns").is_ok());
+        assert!(validate_tailscale_guide_url("https://login.tailscale.com/f/serve?node=abc").is_ok());
+        assert!(validate_tailscale_guide_url("https://evil.com/f/serve?node=abc").is_err());
+        assert!(validate_tailscale_guide_url("http://login.tailscale.com/admin/dns").is_err());
         // Inside #[cfg(test)], is_sandboxed_service_env is unconditionally true.
         assert!(is_sandboxed_service_env());
     }

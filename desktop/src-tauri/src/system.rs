@@ -14,10 +14,13 @@ use crate::companion_state::{
 };
 use crate::config::{read_config_summary, AgentConfigSummary};
 use crate::enroll_parse::{validate_transport_binding_for_platform, ValidatedTransportBinding};
+use crate::process_manager::{
+    resolve_bundled_sidecar, ManagedProcessStatus, ManagedRole, ProcessManager,
+};
 use crate::security::{
-    has_control_chars, hydra_home_dir, is_sandboxed_service_env, normalize_hub_origin,
-    redact_proxy_url, sanitized_command, validate_allowed_root, validate_cli_arg,
-    validate_pinned_hub_origin, ZeroizeSecretGuard,
+    has_control_chars, hydra_home_dir, is_reparse_or_symlink, is_sandboxed_service_env,
+    normalize_hub_origin, redact_proxy_url, sanitized_command, validate_allowed_root,
+    validate_cli_arg, validate_pinned_hub_origin, ZeroizeSecretGuard,
 };
 use crate::service_install::query_hub_service_status;
 use crate::tailscale::{query_tailscale_status, TailscaleStatus};
@@ -52,11 +55,17 @@ pub struct EnvironmentSnapshot {
     pub platform: String,
     #[serde(default)]
     pub hostname: String,
+    #[serde(default)]
+    pub managed_mode: bool,
     pub tailscale: TailscaleStatus,
     pub hub_db: HubDbStatus,
     pub config: AgentConfigSummary,
     pub service: ServiceStatus,
     pub hub_service: ServiceStatus,
+    #[serde(default)]
+    pub hub_managed: ManagedProcessStatus,
+    #[serde(default)]
+    pub agent_managed: ManagedProcessStatus,
     pub hydra_binaries: Vec<BinaryCheck>,
     pub coding_clis: Vec<BinaryCheck>,
     pub pinned_workbench_url: String,
@@ -100,11 +109,52 @@ pub struct CommandOutputSummary {
 ///    pnpm, npm-global, bun, cargo, newest `~/.nvm/versions/node/*/bin`)
 pub fn augmented_search_dirs() -> Vec<PathBuf> {
     let base_path = env::var_os("PATH");
-    let home = env::var_os("HOME").map(PathBuf::from);
+    let home = if cfg!(windows) {
+        env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"))
+    } else {
+        env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"))
+    }
+    .map(PathBuf::from);
     let exe_dir = env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
-    collect_augmented_search_dirs(base_path.as_deref(), home.as_deref(), exe_dir.as_deref())
+    #[allow(unused_mut)]
+    let mut dirs = collect_augmented_search_dirs(base_path.as_deref(), home.as_deref(), exe_dir.as_deref());
+
+    #[cfg(windows)]
+    {
+        use crate::win_api::validate_windows_local_abs_path;
+        let mut seen: HashSet<PathBuf> = dirs.iter().cloned().collect();
+        let mut push_win = |p: PathBuf| {
+            let Ok(norm) = validate_windows_local_abs_path(&p.to_string_lossy()) else {
+                return;
+            };
+            let clean = PathBuf::from(norm);
+            if seen.insert(clean.clone()) {
+                dirs.push(clean);
+            }
+        };
+        if let Some(raw) = env::var("LOCALAPPDATA").ok().and_then(|v| validate_windows_local_abs_path(&v).ok()) {
+            let local_app = PathBuf::from(raw);
+            push_win(local_app.join("agy").join("bin"));
+            push_win(local_app.join("omp"));
+            push_win(local_app.join("pnpm"));
+            push_win(local_app.join("Programs"));
+        }
+        if let Some(raw) = env::var("APPDATA").ok().and_then(|v| validate_windows_local_abs_path(&v).ok()) {
+            push_win(PathBuf::from(raw).join("npm"));
+        }
+        if let Some(ref home_dir) = home {
+            push_win(home_dir.join(".kimi-code").join("bin"));
+            push_win(home_dir.join(".cargo").join("bin"));
+            push_win(home_dir.join(".bun").join("bin"));
+        }
+        if let Some(raw) = env::var("NVM_SYMLINK").ok().and_then(|v| validate_windows_local_abs_path(&v).ok()) {
+            push_win(PathBuf::from(raw));
+        }
+    }
+
+    dirs
 }
 
 pub fn collect_augmented_search_dirs(
@@ -120,7 +170,7 @@ pub fn collect_augmented_search_dirs(
             return;
         }
         let s = candidate.to_string_lossy();
-        if s.is_empty() || has_control_chars(&s) {
+        if s.is_empty() || has_control_chars(&s) || s.starts_with("\\\\") || s.starts_with("//") {
             return;
         }
         if seen.insert(candidate.clone()) {
@@ -381,7 +431,33 @@ fn parse_semver_dir_name(name: &str) -> Option<(u64, u64, u64)> {
 }
 
 pub fn find_in_dirs(dirs: &[PathBuf], bin: &str) -> Option<PathBuf> {
+    find_in_dirs_for_platform(dirs, bin, cfg!(windows))
+}
+
+/// Probes `dirs` for `bin`. On Windows, probes `.exe` first, then `.cmd`, then `.bat` (`[W-PROC-1]`),
+/// skipping any UNC directory or reparse/symlink executable.
+pub fn find_in_dirs_for_platform(dirs: &[PathBuf], bin: &str, is_windows: bool) -> Option<PathBuf> {
     if bin.is_empty() || bin.contains('/') || bin.contains('\\') || has_control_chars(bin) {
+        return None;
+    }
+    if is_windows {
+        let exts = ["exe", "cmd", "bat"];
+        for ext in exts {
+            let name = if bin.to_ascii_lowercase().ends_with(&format!(".{ext}")) {
+                bin.to_string()
+            } else {
+                format!("{bin}.{ext}")
+            };
+            for dir in dirs {
+                let Some(safe_dir) = sanitize_windows_probe_dir(dir) else {
+                    continue;
+                };
+                let candidate = safe_dir.join(&name);
+                if is_windows_probe_candidate(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
         return None;
     }
     for dir in dirs {
@@ -405,23 +481,127 @@ pub fn sanitized_command_with_augmented_path(program: &Path) -> Command {
     cmd
 }
 
+/// Locates the `tailscale` binary. On Windows (`[W-TS-1]`), prefers trusted Program Files
+/// installations (`%ProgramFiles%\Tailscale\tailscale.exe`, `%ProgramFiles(x86)%\Tailscale\tailscale.exe`),
+/// then checks absolute non-UNC `PATH` segments strictly for `tailscale.exe` (rejecting `.cmd`/`.bat`).
 pub fn find_tailscale_binary() -> Option<PathBuf> {
-    let dirs = augmented_search_dirs();
-    if let Some(p) = find_in_dirs(&dirs, "tailscale") {
-        return Some(p);
+    #[cfg(windows)]
+    {
+        use crate::win_api::validate_windows_local_abs_path;
+        let mut trusted = Vec::new();
+        for env_key in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Ok(raw) = env::var(env_key) {
+                if let Ok(clean) = validate_windows_local_abs_path(&raw) {
+                    trusted.push(PathBuf::from(clean).join("Tailscale").join("tailscale.exe"));
+                }
+            }
+        }
+        trusted.push(PathBuf::from(r"C:\Program Files\Tailscale\tailscale.exe"));
+        trusted.push(PathBuf::from(r"C:\Program Files (x86)\Tailscale\tailscale.exe"));
+        for candidate in trusted {
+            if is_non_reparse_exe_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+        if let Some(path_os) = env::var_os("PATH") {
+            for dir in env::split_paths(&path_os) {
+                let Ok(clean) = validate_windows_local_abs_path(&dir.to_string_lossy()) else {
+                    continue;
+                };
+                let candidate = PathBuf::from(clean).join("tailscale.exe");
+                if is_non_reparse_exe_file(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+        return None;
     }
-    let mut candidates = vec![PathBuf::from(
-        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-    )];
-    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
-        candidates.push(home.join(".hydra/ts/bin/tailscale"));
+
+    #[cfg(not(windows))]
+    {
+        let dirs = augmented_search_dirs();
+        if let Some(p) = find_in_dirs(&dirs, "tailscale") {
+            return Some(p);
+        }
+        let mut candidates = vec![PathBuf::from(
+            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        )];
+        if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+            candidates.push(home.join(".hydra/ts/bin/tailscale"));
+        }
+        candidates.into_iter().find(|p| is_executable(p))
     }
-    candidates.into_iter().find(|p| is_executable(p))
 }
 
+/// Zero-syscall pre-validation for Windows probe directories (`[W-FS-1]`, `[W-PROC-1]`):
+/// strips outer double quotes and rejects UNC/namespace prefixes, control chars, ADS `:`, and
+/// reserved Windows device names before any filesystem metadata probe.
+fn sanitize_windows_probe_dir(dir: &Path) -> Option<PathBuf> {
+    let raw = dir.to_string_lossy();
+    let mut trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        trimmed = trimmed[1..trimmed.len() - 1].trim();
+    }
+    if trimmed.is_empty()
+        || has_control_chars(trimmed)
+        || trimmed.starts_with("\\\\")
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("\\/")
+        || trimmed.starts_with("/\\")
+        || trimmed.starts_with("\\??\\")
+    {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let looks_win = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if cfg!(windows) || looks_win {
+        let norm = crate::win_api::validate_windows_local_abs_path(trimmed).ok()?;
+        return Some(PathBuf::from(norm));
+    }
+    for seg in trimmed.split(['/', '\\']).filter(|s| !s.is_empty()) {
+        if crate::win_api::validate_windows_path_segment(seg).is_err() {
+            return None;
+        }
+    }
+    Some(PathBuf::from(trimmed))
+}
+
+fn is_windows_probe_candidate(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    !is_reparse_or_symlink(&meta) && meta.is_file()
+}
+
+#[cfg(windows)]
+fn is_non_reparse_exe_file(path: &Path) -> bool {
+    if !is_windows_probe_candidate(path) {
+        return false;
+    }
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("exe"))
+        .unwrap_or(false)
+}
+
+/// Locates Hydra binaries. On Windows (`[W-SIDECAR-1]`), strictly resolves ONLY bundled sidecars
+/// (`hydra-hub.exe` / `hydra-agent-server.exe`) alongside `current_exe()` — NEVER falls back to `PATH`.
 pub fn find_hydra_binary(name: &str) -> Option<PathBuf> {
-    let dirs = augmented_search_dirs();
-    find_in_dirs(&dirs, name)
+    #[cfg(windows)]
+    {
+        match name {
+            "hub" | "hydra-hub" => resolve_bundled_sidecar(ManagedRole::Hub).ok(),
+            "agent-server" | "hydra-agent-server" => {
+                resolve_bundled_sidecar(ManagedRole::Agent).ok()
+            }
+            _ => None,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let dirs = augmented_search_dirs();
+        find_in_dirs(&dirs, name)
+    }
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -470,7 +650,11 @@ pub fn detect_laptop() -> (bool, String) {
         }
         (false, String::new())
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        crate::win_api::detect_windows_laptop()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         (false, String::new())
     }
@@ -701,6 +885,12 @@ pub fn detect_local_hostname() -> String {
 }
 
 pub fn collect_environment_snapshot() -> Result<EnvironmentSnapshot, String> {
+    collect_environment_snapshot_with_manager(None)
+}
+
+pub fn collect_environment_snapshot_with_manager(
+    pm: Option<&ProcessManager>,
+) -> Result<EnvironmentSnapshot, String> {
     let hydra_dir = hydra_home_dir()?;
     let config_path = hydra_dir.join("config.yaml");
     let config = read_config_summary(&config_path)?;
@@ -708,24 +898,80 @@ pub fn collect_environment_snapshot() -> Result<EnvironmentSnapshot, String> {
         read_companion_preferences(&companion_prefs_path(&hydra_dir)).unwrap_or_default();
     let tailscale = query_tailscale_status();
     let hub_db = inspect_hub_db(&hydra_dir);
-    let service = query_user_service_status();
-    let hub_service = query_hub_service_status();
+
+    let managed_mode = cfg!(windows);
+    let hub_managed = pm
+        .map(|m| m.status(ManagedRole::Hub))
+        .unwrap_or_else(|| ManagedProcessStatus {
+            role: "hub".to_string(),
+            state: "stopped".to_string(),
+            ..Default::default()
+        });
+    let agent_managed = pm
+        .map(|m| m.status(ManagedRole::Agent))
+        .unwrap_or_else(|| ManagedProcessStatus {
+            role: "agent".to_string(),
+            state: "stopped".to_string(),
+            ..Default::default()
+        });
+
+    let (service, hub_service) = if managed_mode {
+        match pm {
+            Some(m) => (
+                m.service_status(ManagedRole::Agent),
+                m.service_status(ManagedRole::Hub),
+            ),
+            None => (
+                ServiceStatus {
+                    manager: "embedded (in-app)".to_string(),
+                    installed: true,
+                    running: false,
+                    detail: "Embedded agent stopped".to_string(),
+                },
+                ServiceStatus {
+                    manager: "embedded (in-app)".to_string(),
+                    installed: true,
+                    running: false,
+                    detail: "Embedded hub stopped".to_string(),
+                },
+            ),
+        }
+    } else {
+        (query_user_service_status(), query_hub_service_status())
+    };
 
     let search_dirs = augmented_search_dirs();
 
-    let hydra_binaries = ["hydra", "agent-server", "hub"]
-        .into_iter()
-        .map(|name| {
-            let found = find_in_dirs(&search_dirs, name);
-            BinaryCheck {
-                id: name.to_string(),
-                installed: found.is_some(),
-                path: found
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-            }
-        })
-        .collect();
+    let hydra_binaries = if managed_mode {
+        // Windows v1 bundles ONLY hydra-hub.exe and hydra-agent-server.exe (no hydra.exe).
+        [("agent-server", ManagedRole::Agent), ("hub", ManagedRole::Hub)]
+            .into_iter()
+            .map(|(id, role)| {
+                let found = resolve_bundled_sidecar(role).ok();
+                BinaryCheck {
+                    id: id.to_string(),
+                    installed: found.is_some(),
+                    path: found
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                }
+            })
+            .collect()
+    } else {
+        ["hydra", "agent-server", "hub"]
+            .into_iter()
+            .map(|name| {
+                let found = find_in_dirs(&search_dirs, name);
+                BinaryCheck {
+                    id: name.to_string(),
+                    installed: found.is_some(),
+                    path: found
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                }
+            })
+            .collect()
+    };
 
     let coding_clis = [
         ("agy", "agy"),
@@ -757,11 +1003,14 @@ pub fn collect_environment_snapshot() -> Result<EnvironmentSnapshot, String> {
     Ok(EnvironmentSnapshot {
         platform: env::consts::OS.to_string(),
         hostname: detect_local_hostname(),
+        managed_mode,
         tailscale,
         hub_db,
         config,
         service,
         hub_service,
+        hub_managed,
+        agent_managed,
         hydra_binaries,
         coding_clis,
         pinned_workbench_url,
@@ -770,6 +1019,94 @@ pub fn collect_environment_snapshot() -> Result<EnvironmentSnapshot, String> {
         companion_prefs,
         companion_version: env!("CARGO_PKG_VERSION").to_string(),
     })
+}
+
+/// Builds a strictly redacted, support-safe plain-text diagnostic summary (ZERO tokens,
+/// passwords, vault passphrases, TOTP secrets, recovery codes, or proxy credentials).
+pub fn build_redacted_diagnostics_summary(snap: &EnvironmentSnapshot) -> String {
+    let clis: Vec<String> = snap
+        .coding_clis
+        .iter()
+        .map(|c| format!("{}={}", c.id, if c.installed { "installed" } else { "missing" }))
+        .collect();
+    let bins: Vec<String> = snap
+        .hydra_binaries
+        .iter()
+        .map(|b| format!("{}={}", b.id, if b.installed { "ok" } else { "missing" }))
+        .collect();
+    let proxy_redacted = snap
+        .companion_prefs
+        .update_proxy_url
+        .as_deref()
+        .map(redact_proxy_url)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "none".to_string());
+    let hub_err = crate::enroll_parse::redact_secrets_in_text(&snap.hub_managed.last_error, &[]);
+    let agent_err =
+        crate::enroll_parse::redact_secrets_in_text(&snap.agent_managed.last_error, &[]);
+
+    format!(
+        "Hydra Desktop Diagnostics (Redacted)\n\
+         - version: {}\n\
+         - platform: {} ({}) managed_mode={}\n\
+         - effective_mode: {}\n\
+         - tailscale: installed={} running={} logged_in={} magic_dns={} https_certs={} funnel={} serve_routes={}\n\
+         - hub_db: initialized={} is_laptop={}\n\
+         - hub_service: manager={} installed={} running={} state={}{}\n\
+         - agent_config: exists={} mode={} transport={} allowed_roots_count={}\n\
+         - agent_service: manager={} installed={} running={} state={}{}\n\
+         - hydra_binaries: {}\n\
+         - coding_clis: {}\n\
+         - update_channel: {} proxy={}\n",
+        snap.companion_version,
+        snap.platform,
+        env::consts::ARCH,
+        snap.managed_mode,
+        snap.effective_mode,
+        snap.tailscale.installed,
+        snap.tailscale.running,
+        snap.tailscale.logged_in,
+        snap.tailscale.magic_dns_enabled,
+        snap.tailscale.https_enabled,
+        snap.tailscale.funnel_enabled,
+        snap.tailscale.serve_targets.len(),
+        snap.hub_db.initialized,
+        snap.hub_db.is_laptop,
+        snap.hub_service.manager,
+        snap.hub_service.installed,
+        snap.hub_service.running,
+        if snap.hub_managed.state.is_empty() {
+            "n/a"
+        } else {
+            &snap.hub_managed.state
+        },
+        if hub_err.is_empty() {
+            String::new()
+        } else {
+            format!(" last_error={hub_err}")
+        },
+        snap.config.config_exists,
+        snap.config.mode,
+        snap.config.hub_transport_mode,
+        snap.config.allowed_roots.len(),
+        snap.service.manager,
+        snap.service.installed,
+        snap.service.running,
+        if snap.agent_managed.state.is_empty() {
+            "n/a"
+        } else {
+            &snap.agent_managed.state
+        },
+        if agent_err.is_empty() {
+            String::new()
+        } else {
+            format!(" last_error={agent_err}")
+        },
+        bins.join(", "),
+        clis.join(", "),
+        snap.companion_prefs.update_channel,
+        proxy_redacted,
+    )
 }
 
 pub fn derive_pinned_workbench_url(
@@ -800,8 +1137,9 @@ pub fn run_skills_subcommand(sub: &str) -> Result<CommandOutputSummary, String> 
     }
     let agent_bin = find_hydra_binary("agent-server")
         .ok_or_else(|| "agent-server binary not found in PATH or ~/.local/bin".to_string())?;
+    let hydra_dir = hydra_home_dir()?;
     let out = sanitized_command_with_augmented_path(&agent_bin)
-        .args(["skills", sub])
+        .args(["skills", sub, "--dir", &hydra_dir.to_string_lossy()])
         .output()
         .map_err(|e| format!("Failed to invoke agent-server skills {sub}: {e}"))?;
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -1202,6 +1540,105 @@ Restart=always
             !dirs.contains(&poisoned_bin),
             "symlinked service file must be ignored"
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_windows_exe_cmd_bat_precedence_and_redacted_diagnostics() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = env::temp_dir().join(format!("hydra-win-probe-{}-{stamp}", std::process::id()));
+        let bin_dir = tmp.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(bin_dir.join("codex.cmd"), b"@echo off\n").unwrap();
+        fs::write(bin_dir.join("kimi.exe"), b"MZ").unwrap();
+        fs::write(bin_dir.join("kimi.cmd"), b"@echo off\n").unwrap();
+
+        let dirs = vec![bin_dir.clone()];
+        // .exe MUST take priority over .cmd on Windows ([W-PROC-1]).
+        assert_eq!(
+            find_in_dirs_for_platform(&dirs, "kimi", true),
+            Some(bin_dir.join("kimi.exe"))
+        );
+        // .cmd discovered when no .exe present; UNC / namespace / reserved dirs skipped pre-syscall ([MF-4]).
+        let mixed_dirs = vec![
+            PathBuf::from(r"\\attacker\share\bin"),
+            PathBuf::from(r"\/attacker\share\bin"),
+            PathBuf::from(r"\??\C:\Windows"),
+            PathBuf::from(r"C:\Users\alice\CON"),
+            bin_dir.clone(),
+        ];
+        assert_eq!(
+            find_in_dirs_for_platform(&mixed_dirs, "codex", true),
+            Some(bin_dir.join("codex.cmd"))
+        );
+        // Quoted path segment strips balanced quotes cleanly.
+        let quoted_dir = PathBuf::from(format!("\"{}\"", bin_dir.display()));
+        assert_eq!(
+            find_in_dirs_for_platform(&[quoted_dir], "kimi", true),
+            Some(bin_dir.join("kimi.exe"))
+        );
+
+        let snap = EnvironmentSnapshot {
+            platform: "windows".to_string(),
+            hostname: "WinBox".to_string(),
+            managed_mode: true,
+            tailscale: TailscaleStatus::default(),
+            hub_db: HubDbStatus {
+                path: r"C:\Users\alice\.hydra\hub.db".to_string(),
+                initialized: true,
+                is_laptop: false,
+                laptop_detail: String::new(),
+            },
+            config: AgentConfigSummary {
+                config_exists: true,
+                mode: "control".to_string(),
+                hub_transport_mode: "direct".to_string(),
+                allowed_roots: vec![r"C:\Users\alice\secret-project".to_string()],
+                ..Default::default()
+            },
+            service: ServiceStatus {
+                manager: "embedded (in-app)".to_string(),
+                installed: true,
+                running: true,
+                detail: String::new(),
+            },
+            hub_service: ServiceStatus {
+                manager: "embedded (in-app)".to_string(),
+                installed: true,
+                running: true,
+                detail: String::new(),
+            },
+            hub_managed: ManagedProcessStatus {
+                role: "hub".to_string(),
+                state: "running".to_string(),
+                last_error: "failed with actrl_pair_should_be_redacted".to_string(),
+                ..Default::default()
+            },
+            agent_managed: ManagedProcessStatus::default(),
+            hydra_binaries: vec![],
+            coding_clis: vec![],
+            pinned_workbench_url: "https://win.tail1234.ts.net".to_string(),
+            effective_mode: "hub".to_string(),
+            effective_hub_url: "https://win.tail1234.ts.net".to_string(),
+            companion_prefs: CompanionPreferences {
+                update_proxy_url: Some("http://alice:supersecret@127.0.0.1:7890".to_string()),
+                ..Default::default()
+            },
+            companion_version: "0.1.0".to_string(),
+        };
+
+        let diag = build_redacted_diagnostics_summary(&snap);
+        assert!(diag.contains("managed_mode=true"));
+        assert!(diag.contains("allowed_roots_count=1"));
+        assert!(!diag.contains("supersecret"));
+        assert!(!diag.contains("should_be_redacted"));
+        assert!(!diag.contains("secret-project"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

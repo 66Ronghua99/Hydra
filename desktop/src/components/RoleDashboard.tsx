@@ -8,10 +8,12 @@ import {
 } from "../utils/companionHelpers";
 import { isForbiddenWorkspaceRoot } from "../utils/enrollParser";
 import {
+  getRedactedDiagnostics,
   getSkillsStatus,
   installAgentService,
   installHubService,
   installHydraBinaries,
+  manageManagedProcess,
   manageUserService,
   openLogsFolder,
   pickWorkspaceDirectory,
@@ -29,6 +31,13 @@ import {
 import { UpdateCard } from "./UpdateCard";
 
 const ALL_CLIS = ["agy", "codex", "omp", "kimi-code"] as const;
+
+const WINDOWS_CLI_INSTALL_GUIDES: Array<{ id: (typeof ALL_CLIS)[number]; command: string }> = [
+  { id: "codex", command: "npm install -g @openai/codex" },
+  { id: "agy", command: "irm https://antigravity.google/install.ps1 | iex" },
+  { id: "kimi-code", command: "irm https://code.kimi.com/install.ps1 | iex" },
+  { id: "omp", command: "npm install -g @oh-my-pi/pi-coding-agent" },
+];
 
 export interface RoleDashboardProps {
   snapshot: EnvironmentSnapshot;
@@ -76,6 +85,7 @@ export function RoleDashboard({
   );
   const [skillsOutput, setSkillsOutput] = useState("");
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   useEffect(() => {
     setAllowedRoots(snapshot.config.allowed_roots);
@@ -88,10 +98,19 @@ export function RoleDashboard({
     setLauncherUrlInput(snapshot.companion_prefs?.pinned_hub_url ?? effectiveHubUrl);
   }, [snapshot, effectiveHubUrl]);
 
+  const isManaged = Boolean(snapshot.managed_mode || snapshot.platform === "windows");
   const agentBin = getBinaryCheck(snapshot, "agent-server");
   const hydraBin = getBinaryCheck(snapshot, "hydra");
   const hubBin = getBinaryCheck(snapshot, "hub");
   const hasWorkerOnHost = mode === "worker" || (mode === "hub" && snapshot.config.config_exists);
+  const hubManagedState = snapshot.hub_managed?.state || "stopped";
+  const agentManagedState = snapshot.agent_managed?.state || "stopped";
+  const hubRunning = isManaged
+    ? hubManagedState === "running"
+    : Boolean(snapshot.hub_service?.running);
+  const hubCrashed = isManaged && hubManagedState === "crashed";
+  const agentRunning = isManaged ? agentManagedState === "running" : snapshot.service.running;
+  const agentCrashed = isManaged && agentManagedState === "crashed";
   const showNonTsWarning = isNonTailscaleRemoteUrl(effectiveHubUrl);
   const workerConflict =
     snapshot.config.config_exists &&
@@ -112,9 +131,49 @@ export function RoleDashboard({
   const handleServiceAction = async (action: "start" | "stop" | "restart") => {
     setBusyAction(action);
     try {
-      await manageUserService(action);
+      if (isManaged) {
+        await manageManagedProcess("agent", action);
+      } else {
+        await manageUserService(action);
+      }
       await onRefresh();
       onBanner("ok", `${t.dashboard.serviceActionDone} ${action}`);
+    } catch (err) {
+      onBanner("error", String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleManagedHubAction = async (action: "start" | "stop" | "restart") => {
+    setBusyAction(`hub_${action}`);
+    try {
+      await manageManagedProcess("hub", action);
+      await onRefresh();
+      onBanner("ok", `${t.dashboard.hubActionDone} ${action}`);
+    } catch (err) {
+      onBanner("error", String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleCopyText = async (key: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      setTimeout(() => setCopiedKey(null), 1800);
+    } catch {
+      // Clipboard may be unavailable in headless tests
+    }
+  };
+
+  const handleCopyDiagnostics = async () => {
+    setBusyAction("copy_diag");
+    try {
+      const summary = await getRedactedDiagnostics();
+      await navigator.clipboard.writeText(summary);
+      onBanner("ok", t.dashboard.diagnosticsCopiedNotice);
     } catch (err) {
       onBanner("error", String(err));
     } finally {
@@ -297,12 +356,18 @@ export function RoleDashboard({
 
   const statusPill = (() => {
     if (mode === "hub") {
-      return snapshot.hub_service?.running
+      if (hubCrashed) {
+        return { cls: "pill-danger", text: t.dashboard.processCrashedBadge };
+      }
+      return hubRunning
         ? { cls: "pill-ok", text: t.status.running }
         : { cls: "pill-neutral", text: t.status.ready };
     }
     if (mode === "worker") {
-      return snapshot.service.running
+      if (agentCrashed) {
+        return { cls: "pill-danger", text: t.dashboard.processCrashedBadge };
+      }
+      return agentRunning
         ? { cls: "pill-ok", text: t.status.running }
         : { cls: "pill-warn", text: t.status.stopped };
     }
@@ -409,6 +474,14 @@ export function RoleDashboard({
           {snapshot.hub_db.is_laptop && (
             <div className="alert alert-warn">{t.setup.laptopWarning}</div>
           )}
+          {hubCrashed && (
+            <div className="alert alert-danger" data-testid="hub-managed-crashed-alert">
+              <span>
+                <strong>{t.dashboard.processCrashedBadge}:</strong>{" "}
+                {snapshot.hub_managed?.last_error || "Embedded Hub exited unexpectedly."}
+              </span>
+            </div>
+          )}
           <div className="grid-cards">
             <div className="stat-card">
               <span className="label">{t.status.hubDb}</span>
@@ -420,10 +493,18 @@ export function RoleDashboard({
             <div className="stat-card">
               <span className="label">{t.status.hubService}</span>
               <strong>
-                {snapshot.hub_service?.running ? t.status.running : t.status.stopped}
+                {hubCrashed
+                  ? t.dashboard.processCrashedBadge
+                  : hubRunning
+                    ? t.status.running
+                    : t.status.stopped}
               </strong>
               <span className="muted">
-                {snapshot.hub_service?.detail || t.status.missing}
+                {isManaged
+                  ? snapshot.hub_managed?.pid
+                    ? `${t.wizard.embeddedReadyBadge} (PID ${snapshot.hub_managed.pid})`
+                    : t.wizard.embeddedReadyBadge
+                  : snapshot.hub_service?.detail || t.status.missing}
               </span>
             </div>
           </div>
@@ -432,11 +513,15 @@ export function RoleDashboard({
             <div>
               <h3>{t.dashboard.hubBinariesCardTitle}</h3>
               <ul className="check-list">
-                {[hubBin, hydraBin].map((b) => (
+                {(isManaged ? [hubBin] : [hubBin, hydraBin]).map((b) => (
                   <li key={b.id}>
                     <code>{b.id}</code>
                     <span className={`pill ${b.installed ? "pill-ok" : "pill-warn"}`}>
-                      {b.installed ? t.status.installed : t.status.missing}
+                      {b.installed
+                        ? isManaged
+                          ? t.wizard.embeddedReadyBadge
+                          : t.status.installed
+                        : t.status.missing}
                     </span>
                   </li>
                 ))}
@@ -472,25 +557,69 @@ export function RoleDashboard({
           </div>
 
           <div className="row-actions" style={{ marginTop: 12 }}>
-            {(!hubBin.installed || !hydraBin.installed) && (
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={busyAction !== null}
-                onClick={() => void handleInstallBins(["hub", "agent"])}
-              >
-                {t.dashboard.reinstallBinaries}
-              </button>
-            )}
-            {!snapshot.hub_service?.installed && (
-              <button
-                type="button"
-                className="btn btn-secondary"
-                disabled={busyAction !== null}
-                onClick={() => void handleRegisterHubService()}
-              >
-                {t.dashboard.installService}
-              </button>
+            {isManaged ? (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={busyAction !== null}
+                  onClick={() => void handleManagedHubAction("start")}
+                  data-testid="hub-start-btn"
+                >
+                  {t.dashboard.startService}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={busyAction !== null}
+                  onClick={() => void handleManagedHubAction("restart")}
+                  data-testid="hub-restart-btn"
+                >
+                  {t.dashboard.restartService}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={busyAction !== null}
+                  onClick={() => void handleManagedHubAction("stop")}
+                  data-testid="hub-stop-btn"
+                >
+                  {t.dashboard.stopService}
+                </button>
+                {!snapshot.config.config_exists && (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => onOpenWizard("worker")}
+                    data-testid="dashboard-hub-add-worker-btn"
+                  >
+                    {t.wizard.embeddedHubAlsoWorkerBtn}
+                  </button>
+                )}
+              </>
+            ) : (
+              <>
+                {(!hubBin.installed || !hydraBin.installed) && (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleInstallBins(["hub", "agent"])}
+                  >
+                    {t.dashboard.reinstallBinaries}
+                  </button>
+                )}
+                {!snapshot.hub_service?.installed && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleRegisterHubService()}
+                  >
+                    {t.dashboard.installService}
+                  </button>
+                )}
+              </>
             )}
             <button
               type="button"
@@ -516,13 +645,14 @@ export function RoleDashboard({
               >
                 {t.dashboard.toggleMode}
               </button>
-              {snapshot.service.installed ? (
+              {isManaged || snapshot.service.installed ? (
                 <>
                   <button
                     type="button"
                     className="btn btn-secondary"
                     disabled={busyAction !== null}
                     onClick={() => void handleServiceAction("start")}
+                    data-testid="agent-start-btn"
                   >
                     {t.dashboard.startService}
                   </button>
@@ -531,6 +661,7 @@ export function RoleDashboard({
                     className="btn btn-secondary"
                     disabled={busyAction !== null}
                     onClick={() => void handleServiceAction("restart")}
+                    data-testid="agent-restart-btn"
                   >
                     {t.dashboard.restartService}
                   </button>
@@ -539,6 +670,7 @@ export function RoleDashboard({
                     className="btn btn-secondary"
                     disabled={busyAction !== null}
                     onClick={() => void handleServiceAction("stop")}
+                    data-testid="agent-stop-btn"
                   >
                     {t.dashboard.stopService}
                   </button>
@@ -555,22 +687,40 @@ export function RoleDashboard({
               )}
             </div>
           </div>
-          <p className="muted">{snapshot.service.detail}</p>
+          {agentCrashed && (
+            <div className="alert alert-danger" data-testid="agent-managed-crashed-alert">
+              <span>
+                <strong>{t.dashboard.processCrashedBadge}:</strong>{" "}
+                {snapshot.agent_managed?.last_error || "Embedded Agent exited unexpectedly."}
+              </span>
+            </div>
+          )}
+          <p className="muted">
+            {isManaged
+              ? snapshot.agent_managed?.pid
+                ? `${t.wizard.embeddedReadyBadge} (PID ${snapshot.agent_managed.pid})`
+                : t.wizard.embeddedReadyBadge
+              : snapshot.service.detail}
+          </p>
 
           <div className="health-grid" style={{ marginTop: 10 }}>
             <div>
               <h3>{t.dashboard.binariesCardTitle}</h3>
               <ul className="check-list">
-                {[agentBin, hydraBin].map((b) => (
+                {(isManaged ? [agentBin] : [agentBin, hydraBin]).map((b) => (
                   <li key={b.id}>
                     <code>{b.id}</code>
                     <span className={`pill ${b.installed ? "pill-ok" : "pill-warn"}`}>
-                      {b.installed ? t.status.installed : t.status.missing}
+                      {b.installed
+                        ? isManaged
+                          ? t.wizard.embeddedReadyBadge
+                          : t.status.installed
+                        : t.status.missing}
                     </span>
                   </li>
                 ))}
               </ul>
-              {(!agentBin.installed || !hydraBin.installed) && (
+              {!isManaged && (!agentBin.installed || !hydraBin.installed) && (
                 <button
                   type="button"
                   className="btn btn-primary"
@@ -606,6 +756,39 @@ export function RoleDashboard({
             <div className="alert alert-info" style={{ marginTop: 10, marginBottom: 0 }}>
               {t.dashboard.codingClisAllMissingHint}
             </div>
+          )}
+
+          {isManaged && (
+            <details
+              className="advanced-details"
+              style={{ marginTop: 10 }}
+              data-testid="windows-cli-install-guides"
+            >
+              <summary>{t.dashboard.windowsCliInstallTitle}</summary>
+              <div className="cli-guide-list">
+                {WINDOWS_CLI_INSTALL_GUIDES.map((guide) => (
+                  <div key={guide.id} className="cmd-box" style={{ margin: 0 }}>
+                    <div className="cmd-row">
+                      <span>
+                        <strong>{guide.id}:</strong> <code>{guide.command}</code>
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        onClick={() => void handleCopyText(`cli-${guide.id}`, guide.command)}
+                      >
+                        {copiedKey === `cli-${guide.id}` ? t.copied : t.copy}
+                      </button>
+                    </div>
+                    {guide.id === "kimi-code" && (
+                      <p className="muted" style={{ marginTop: 4, marginBottom: 0 }}>
+                        {t.dashboard.kimiGitBashHint}
+                      </p>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </details>
           )}
         </section>
       )}
@@ -807,6 +990,15 @@ export function RoleDashboard({
               </button>
               <button type="button" className="btn btn-secondary" onClick={handleOpenLogs}>
                 {t.openLogs}
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={busyAction !== null}
+                onClick={() => void handleCopyDiagnostics()}
+                data-testid="copy-diagnostics-btn"
+              >
+                {t.dashboard.copyDiagnosticsBtn}
               </button>
             </div>
           </div>

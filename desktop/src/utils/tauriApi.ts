@@ -25,6 +25,7 @@ export interface TailscaleStatus {
   peers: TailscalePeer[];
   funnel_enabled: boolean;
   serve_targets: Record<string, string>;
+  serve_auth_url?: string | null;
   error: string | null;
 }
 
@@ -72,6 +73,11 @@ export interface CompanionPreferences {
   update_channel: CompanionUpdateChannel | string;
   update_mirror_url?: string;
   update_proxy_url?: string;
+  embedded_hub_enabled?: boolean;
+  embedded_hub_public_url?: string;
+  embedded_hub_addr?: string;
+  embedded_hub_allowed_users?: string;
+  embedded_agent_enabled?: boolean;
 }
 
 export interface CompanionPreferencesPatch {
@@ -81,6 +87,11 @@ export interface CompanionPreferencesPatch {
   update_channel?: CompanionUpdateChannel;
   update_mirror_url?: string;
   update_proxy_url?: string;
+  embedded_hub_enabled?: boolean;
+  embedded_hub_public_url?: string;
+  embedded_hub_addr?: string;
+  embedded_hub_allowed_users?: string;
+  embedded_agent_enabled?: boolean;
 }
 
 export interface SetPinnedHubUrlResult {
@@ -114,13 +125,23 @@ export interface UpdateCheckResult {
   asset_name: string;
   expected_sha256: string;
   release_url: string;
-  strategy: "macos_self_replace" | "macos_dmg_download" | "linux_deb_download" | string;
+  strategy:
+    | "macos_self_replace"
+    | "macos_dmg_download"
+    | "linux_deb_download"
+    | "windows_nsis_installer"
+    | string;
   app_bundle_path: string | null;
   app_bundle_writable: boolean;
 }
 
 export interface ApplyUpdateResult {
-  strategy: "macos_self_replace" | "macos_dmg_download" | "linux_deb_download" | string;
+  strategy:
+    | "macos_self_replace"
+    | "macos_dmg_download"
+    | "linux_deb_download"
+    | "windows_nsis_installer"
+    | string;
   release_tag: string;
   asset_name: string;
   sha256: string;
@@ -128,6 +149,28 @@ export interface ApplyUpdateResult {
   restarted: boolean;
   install_command: string | null;
   message: string;
+}
+
+export interface ManagedProcessStatus {
+  role: "hub" | "agent" | string;
+  state: "stopped" | "starting" | "running" | "crashed" | string;
+  pid: number | null;
+  restart_count: number;
+  last_error: string;
+  log_path: string;
+  binary_path: string;
+}
+
+export interface HubInitRequest {
+  password: string;
+  vault_passphrase: string;
+}
+
+export interface HubInitResponse {
+  totp_secret: string;
+  otpauth_uri: string;
+  owner_fingerprint: string;
+  recovery_codes: string[];
 }
 
 export interface ServiceInstallResult {
@@ -149,11 +192,14 @@ export interface InstallNetworkOptions {
 export interface EnvironmentSnapshot {
   platform: string;
   hostname?: string;
+  managed_mode?: boolean;
   tailscale: TailscaleStatus;
   hub_db: HubDbStatus;
   config: AgentConfigSummary;
   service: ServiceStatus;
   hub_service?: ServiceStatus;
+  hub_managed?: ManagedProcessStatus;
+  agent_managed?: ManagedProcessStatus;
   hydra_binaries: BinaryCheck[];
   coding_clis: BinaryCheck[];
   pinned_workbench_url: string;
@@ -207,8 +253,43 @@ export function getEnvironmentSnapshot(): Promise<EnvironmentSnapshot> {
   return invoke<EnvironmentSnapshot>("get_environment_snapshot");
 }
 
+export function getRedactedDiagnostics(): Promise<string> {
+  return invoke<string>("get_redacted_diagnostics");
+}
+
 export function openHydraWorkbench(url: string): Promise<string> {
   return invoke<string>("open_hydra_workbench", { url });
+}
+
+export function openTailscaleGuideUrl(url: string): Promise<string> {
+  return invoke<string>("open_tailscale_guide_url", { url });
+}
+
+export function initializeEmbeddedHub(request: HubInitRequest): Promise<HubInitResponse> {
+  return invoke<HubInitResponse>("initialize_embedded_hub", { request });
+}
+
+export function startEmbeddedHub(params: {
+  publicUrl: string;
+  addr?: string;
+  allowedUsers?: string;
+}): Promise<ManagedProcessStatus> {
+  return invoke<ManagedProcessStatus>("start_embedded_hub", {
+    publicUrl: params.publicUrl,
+    addr: params.addr,
+    allowedUsers: params.allowedUsers,
+  });
+}
+
+export function startEmbeddedAgent(): Promise<ManagedProcessStatus> {
+  return invoke<ManagedProcessStatus>("start_embedded_agent");
+}
+
+export function manageManagedProcess(
+  role: "hub" | "agent",
+  action: "start" | "stop" | "restart"
+): Promise<ManagedProcessStatus> {
+  return invoke<ManagedProcessStatus>("manage_managed_process", { role, action });
 }
 
 export function getCompanionPreferences(): Promise<CompanionPreferences> {
