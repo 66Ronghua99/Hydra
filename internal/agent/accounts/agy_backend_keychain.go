@@ -56,7 +56,10 @@ func (s *SecurityKeychainStore) Read(ctx context.Context, service, account strin
 	opCtx, cancel := context.WithTimeout(ctx, DefaultKeychainTimeout)
 	defer cancel()
 
-	cmd := newGroupCommand(s.binaryPath(), "find-generic-password", "-s", service, "-a", account, "-w")
+	cmd, err := newGroupCommand(s.binaryPath(), "find-generic-password", "-s", service, "-a", account, "-w")
+	if err != nil {
+		return nil, false, fmt.Errorf("prepare security read: %w", err)
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -117,7 +120,10 @@ func (s *SecurityKeychainStore) Write(ctx context.Context, service, account stri
 	hexPayload := hex.EncodeToString(data)
 	stdinCmd := fmt.Sprintf("add-generic-password -U -s %s -a %s -X %s\n", service, account, hexPayload)
 
-	cmd := newGroupCommand(s.binaryPath(), "-i")
+	cmd, err := newGroupCommand(s.binaryPath(), "-i")
+	if err != nil {
+		return fmt.Errorf("prepare security write: %w", err)
+	}
 	cmd.Stdin = strings.NewReader(stdinCmd)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -152,7 +158,10 @@ func (s *SecurityKeychainStore) Delete(ctx context.Context, service, account str
 	opCtx, cancel := context.WithTimeout(ctx, DefaultKeychainTimeout)
 	defer cancel()
 
-	cmd := newGroupCommand(s.binaryPath(), "delete-generic-password", "-s", service, "-a", account)
+	cmd, err := newGroupCommand(s.binaryPath(), "delete-generic-password", "-s", service, "-a", account)
+	if err != nil {
+		return fmt.Errorf("prepare security delete: %w", err)
+	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 

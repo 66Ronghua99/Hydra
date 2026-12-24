@@ -281,41 +281,28 @@ func statusFromExpiry(exp int64, now time.Time) string {
 	return StatusValid
 }
 
-// mergeEnv overlays extra KEY=VALUE pairs onto base env, replacing matching keys.
+// mergeEnv overlays extra KEY=VALUE pairs onto base env, replacing matching keys
+// (case-insensitively on Windows via procutil.MergeEnv).
 func mergeEnv(base []string, extra ...string) []string {
 	if len(base) == 0 {
 		base = os.Environ()
 	}
-	out := make([]string, 0, len(base)+len(extra))
-	index := make(map[string]int, len(base)+len(extra))
-	add := func(kv string) {
-		eq := strings.IndexByte(kv, '=')
-		if eq <= 0 {
-			return
-		}
-		k := kv[:eq]
-		if idx, ok := index[k]; ok {
-			out[idx] = kv
-			return
-		}
-		index[k] = len(out)
-		out = append(out, kv)
-	}
-	for _, kv := range base {
-		add(kv)
-	}
-	for _, kv := range extra {
-		add(kv)
-	}
-	return out
+	return procutil.MergeEnv(base, extra)
 }
 
 // newGroupCommand creates an exec.Cmd isolated in its own process group so
-// cancellation or timeout kills all child processes cleanly.
-func newGroupCommand(name string, args ...string) *exec.Cmd {
-	cmd := exec.Command(name, args...)
+// cancellation or timeout kills all child processes cleanly. On Windows,
+// npm/pnpm .cmd shims are statically unwrapped into direct node.exe or native
+// .exe invocations with CREATE_NO_WINDOW, failing closed on unsafe binaries/args.
+func newGroupCommand(name string, args ...string) (*exec.Cmd, error) {
+	cmd, err := procutil.PrepareCommand(name, args, procutil.LaunchOptions{
+		AllowCmdFallback: true,
+	})
+	if err != nil {
+		return nil, err
+	}
 	procutil.ConfigureProcessGroup(cmd)
-	return cmd
+	return cmd, nil
 }
 
 // killProcessGroup forcefully terminates the process group of cmd if running.

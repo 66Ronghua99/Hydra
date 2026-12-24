@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	goruntime "runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -121,16 +122,36 @@ func startJSONRPCProcess(
 	env []string,
 	handlers rpcHandlers,
 ) (*jsonrpcConn, error) {
+	return startJSONRPCProcessForAgent(parentCtx, "", bin, args, dir, env, handlers)
+}
+
+func startJSONRPCProcessForAgent(
+	parentCtx context.Context,
+	agentType string,
+	bin string,
+	args []string,
+	dir string,
+	env []string,
+	handlers rpcHandlers,
+) (*jsonrpcConn, error) {
 	if strings.TrimSpace(bin) == "" {
 		return nil, fmt.Errorf("binary path is required")
 	}
 	ctx, cancel := context.WithCancel(parentCtx)
-	cmd := exec.Command(bin, args...)
+	cmd, err := procutil.PrepareCommand(bin, args, procutil.LaunchOptions{
+		AgentType:        agentType,
+		AllowCmdFallback: true,
+	})
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("prepare %s: %w", bin, err)
+	}
 	if strings.TrimSpace(dir) != "" {
 		cmd.Dir = dir
 	}
-	if len(env) > 0 {
-		cmd.Env = mergeEnv(os.Environ(), env)
+	guardrails := agentGuardrailOverrides(agentType)
+	if len(env) > 0 || len(guardrails) > 0 || (goruntime.GOOS == "windows" && strings.EqualFold(strings.TrimSpace(agentType), "agy")) {
+		cmd.Env = applyAgentGuardrailEnv(agentType, os.Environ(), env, goruntime.GOOS)
 	}
 
 	stdin, err := cmd.StdinPipe()

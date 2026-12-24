@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -621,13 +622,91 @@ func resolvePathWithSymlinks(raw string) (string, bool) {
 }
 
 func isSameOrUnder(path, root string) bool {
-	if path == root {
+	return isSameOrUnderForOS(path, root, runtime.GOOS)
+}
+
+func cleanWindowsPathForCompare(raw string) string {
+	s := strings.ReplaceAll(raw, "/", `\`)
+	hasDrive := len(s) >= 2 && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) && s[1] == ':'
+	prefix := ""
+	rest := s
+	rooted := false
+	if hasDrive {
+		prefix = strings.ToLower(s[:2])
+		rest = s[2:]
+		if strings.HasPrefix(rest, `\`) {
+			rooted = true
+		}
+	} else if strings.HasPrefix(s, `\`) {
+		rooted = true
+	}
+
+	var stack []string
+	for _, seg := range strings.Split(rest, `\`) {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(stack) > 0 && stack[len(stack)-1] != ".." {
+				stack = stack[:len(stack)-1]
+			} else if !rooted {
+				stack = append(stack, "..")
+			}
+			continue
+		}
+		stack = append(stack, strings.ToLower(seg))
+	}
+
+	if hasDrive {
+		if rooted {
+			if len(stack) == 0 {
+				return prefix + `\`
+			}
+			return prefix + `\` + strings.Join(stack, `\`)
+		}
+		if len(stack) == 0 {
+			return prefix
+		}
+		return prefix + strings.Join(stack, `\`)
+	}
+	if rooted {
+		return `\` + strings.Join(stack, `\`)
+	}
+	return strings.Join(stack, `\`)
+}
+
+func isSameOrUnderForOS(path, root, goos string) bool {
+	if goos == "windows" {
+		p := cleanWindowsPathForCompare(path)
+		r := cleanWindowsPathForCompare(root)
+		if p == "" || r == "" {
+			return false
+		}
+		if len(p) >= 2 && p[1] == ':' && len(r) >= 2 && r[1] == ':' && p[0] != r[0] {
+			return false
+		}
+		if p == r {
+			return true
+		}
+		if strings.HasSuffix(r, `\`) {
+			return strings.HasPrefix(p, r)
+		}
+		return strings.HasPrefix(p, r+`\`)
+	}
+	c := filepath.Clean(path)
+	r := filepath.Clean(root)
+	if goos == "darwin" {
+		c = strings.ToLower(c)
+		r = strings.ToLower(r)
+	}
+	if c == r {
 		return true
 	}
-	if root == string(filepath.Separator) {
-		return strings.HasPrefix(path, root)
+	sep := string(filepath.Separator)
+	if r == sep || filepath.Dir(r) == r {
+		return strings.HasPrefix(c, r)
 	}
-	return strings.HasPrefix(path, root+string(filepath.Separator))
+	return strings.HasPrefix(c, r+sep)
 }
 
 // AppendImageMarker appends a lightweight placeholder marker ("[Image]" or "[N images]")

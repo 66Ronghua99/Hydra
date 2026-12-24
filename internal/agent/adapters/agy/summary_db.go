@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -86,11 +87,7 @@ func (a *Adapter) loadSummaryMetadata(ctx context.Context, rootDir, dbPath strin
 	}
 	var lastErr error
 	for _, rawQuery := range queries {
-		uri := (&url.URL{
-			Scheme:   "file",
-			Path:     filepath.ToSlash(dbPath),
-			RawQuery: rawQuery,
-		}).String()
+		uri := buildSQLiteFileURI(dbPath, rawQuery)
 		metas, err := querySummaryMetadata(ctx, uri)
 		if err == nil {
 			a.summaryQueryCount.Add(1)
@@ -162,6 +159,46 @@ func querySummaryMetadata(ctx context.Context, uri string) (map[string]summaryMe
 	return out, nil
 }
 
+func buildSQLiteFileURI(dbPath, rawQuery string) string {
+	slash := strings.ReplaceAll(filepath.ToSlash(dbPath), "\\", "/")
+	if !strings.HasPrefix(slash, "/") {
+		slash = "/" + slash
+	}
+	return (&url.URL{
+		Scheme:   "file",
+		Path:     slash,
+		RawQuery: rawQuery,
+	}).String()
+}
+
+func parseFileURIPath(raw string) (string, bool) {
+	return parseFileURIPathForOS(raw, runtime.GOOS)
+}
+
+func parseFileURIPathForOS(raw, goos string) (string, bool) {
+	u, err := url.Parse(raw)
+	if err != nil || !strings.EqualFold(u.Scheme, "file") || u.Path == "" {
+		return "", false
+	}
+	if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+		return "", false
+	}
+	p := u.Path
+	// Windows file URIs look like file:///C:/Users/alice/proj where u.Path is "/C:/Users/alice/proj".
+	if len(p) >= 3 && p[0] == '/' && ((p[1] >= 'A' && p[1] <= 'Z') || (p[1] >= 'a' && p[1] <= 'z')) && p[2] == ':' {
+		p = p[1:]
+		if goos == "windows" {
+			winPath := strings.TrimRight(strings.ReplaceAll(p, "/", `\`), `\`)
+			if len(winPath) == 2 && winPath[1] == ':' {
+				winPath += `\`
+			}
+			return winPath, true
+		}
+		return p, true
+	}
+	return filepath.Clean(p), true
+}
+
 func workspacePaths(urisRaw string) []string {
 	var uris []string
 	if json.Unmarshal([]byte(urisRaw), &uris) != nil {
@@ -174,8 +211,8 @@ func workspacePaths(urisRaw string) []string {
 			continue
 		}
 		if strings.HasPrefix(raw, "file://") {
-			if u, err := url.Parse(raw); err == nil && u.Path != "" {
-				out = append(out, filepath.Clean(u.Path))
+			if parsed, ok := parseFileURIPath(raw); ok && parsed != "" {
+				out = append(out, parsed)
 			}
 			continue
 		}

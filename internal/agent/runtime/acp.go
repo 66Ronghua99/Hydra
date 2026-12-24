@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	goruntime "runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -215,6 +216,9 @@ func (d *ACPDriver) AgentType() string { return d.opts.AgentType }
 
 func (d *ACPDriver) spawnEnv() []string {
 	var extra []string
+	if guardrails := agentGuardrailOverrides(d.opts.AgentType); len(guardrails) > 0 {
+		extra = append(extra, guardrails...)
+	}
 	if len(d.opts.ExtraEnv) > 0 {
 		extra = append(extra, d.opts.ExtraEnv...)
 	}
@@ -262,9 +266,17 @@ func (d *ACPDriver) resolveBinary(policy config.CLIPolicy) string {
 }
 
 func binaryAvailable(bin string) bool {
+	return binaryAvailableForAgent("", bin)
+}
+
+func binaryAvailableForAgent(agentType, bin string) bool {
 	bin = strings.TrimSpace(bin)
 	if bin == "" {
 		return false
+	}
+	if goruntime.GOOS == "windows" {
+		_, err := procutil.ResolveCLIBinary(agentType, bin)
+		return err == nil
 	}
 	if filepath.IsAbs(bin) || strings.ContainsRune(bin, filepath.Separator) {
 		return procutil.IsRunnableBinary(bin)
@@ -274,7 +286,7 @@ func binaryAvailable(bin string) bool {
 }
 
 func (d *ACPDriver) Available(policy config.CLIPolicy) bool {
-	return binaryAvailable(d.resolveBinary(policy))
+	return binaryAvailableForAgent(d.opts.AgentType, d.resolveBinary(policy))
 }
 
 func (d *ACPDriver) SetCallbacks(cb DriverCallbacks) {
@@ -696,7 +708,7 @@ func (d *ACPDriver) acquireConnForDir(ctx context.Context, policy config.CLIPoli
 			return nil, nil, err
 		}
 
-		conn, err = startJSONRPCProcess(d.baseCtx, bin, args, "", d.spawnEnv(), handlers)
+		conn, err = startJSONRPCProcessForAgent(d.baseCtx, d.opts.AgentType, bin, args, "", d.spawnEnv(), handlers)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1691,9 +1703,15 @@ func (d *ACPDriver) probeAgyModelsCLIWithMeta(ctx context.Context, policy config
 	pCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	bin := d.resolveBinary(policy)
-	cmd := exec.CommandContext(pCtx, bin, "models")
-	if env := d.spawnEnv(); len(env) > 0 {
-		cmd.Env = mergeEnv(os.Environ(), env)
+	cmd, err := procutil.PrepareCommandContext(pCtx, bin, []string{"models"}, procutil.LaunchOptions{
+		AgentType:        d.opts.AgentType,
+		AllowCmdFallback: true,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	if env := d.spawnEnv(); len(env) > 0 || (goruntime.GOOS == "windows" && strings.EqualFold(d.opts.AgentType, "agy")) {
+		cmd.Env = applyAgentGuardrailEnv(d.opts.AgentType, os.Environ(), env, goruntime.GOOS)
 	}
 	out, err := cmd.Output()
 	if err != nil {

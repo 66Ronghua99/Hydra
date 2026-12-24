@@ -333,3 +333,15 @@ func TestHardenDLLSearchPath(t *testing.T) {
 		t.Fatalf("HardenDLLSearchPath() failed: %v", err)
 	}
 }
+
+func TestWindowsACLHandleAccessIncludesFileReadAttributes(t *testing.T) {
+	if winACLHandleAccess&winFileReadAttributes == 0 {
+		t.Fatalf("winACLHandleAccess (%#x) MUST include FILE_READ_ATTRIBUTES (%#x) for GetFileInformationByHandle", winACLHandleAccess, winFileReadAttributes)
+	}
+	if winACLHandleAccess&winWriteDAC == 0 {
+		t.Fatalf("winACLHandleAccess (%#x) MUST include WRITE_DAC (%#x) for SetSecurityInfo", winACLHandleAccess, winWriteDAC)
+	}
+	if winACLHandleAccess&winReadControl == 0 {
+		t.Fatalf("winACLHandleAccess (%#x) MUST include READ_CONTROL (%#x)", winACLHandleAccess, winReadControl)
+	}
+}
