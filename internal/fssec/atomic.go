@@ -14,9 +14,9 @@ const (
 )
 
 // WriteFileAtomic atomically writes data to path via a temp file in the same
-// directory, syncs, applies restrictive permissions/Protected DACL (when
-// perm&0o077 == 0), and renames into place with bounded retry on Windows
-// sharing violations.
+// directory, tightens permissions/Protected DACL BEFORE writing secret bytes
+// (preserving exact Unix perm bits such as 0o700/0o400/0o600), syncs, and
+// renames into place with bounded retry on Windows sharing violations.
 func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 	return writeFileAtomicWithRename(path, data, perm, os.Rename, isTransientRenameErr, time.Sleep)
 }
@@ -49,11 +49,7 @@ func writeFileAtomicWithRename(
 	}
 
 	// Refuse to overwrite an existing symlink or NTFS Reparse Point.
-	if info, err := os.Lstat(path); err == nil {
-		if IsReparseOrSymlink(info) {
-			return fmt.Errorf("refusing to overwrite reparse point or symlink %q", path)
-		}
-	} else if !os.IsNotExist(err) {
+	if err := ensureNotReparseOrSymlinkIfExists(path); err != nil {
 		return err
 	}
 
@@ -70,11 +66,20 @@ func writeFileAtomicWithRename(
 		}
 	}()
 
-	if runtime.GOOS != "windows" {
+	// Tighten permissions/Protected DACL BEFORE writing any bytes to eliminate
+	// any disclosure window on Windows and preserve exact Unix mode bits (e.g. 0o700, 0o400).
+	if runtime.GOOS == "windows" {
+		if perm&0o077 == 0 {
+			if err := restrictOpenTempFileBeforeWrite(tmp); err != nil {
+				return err
+			}
+		}
+	} else {
 		if err := tmp.Chmod(perm); err != nil {
 			return err
 		}
 	}
+
 	if _, err := tmp.Write(data); err != nil {
 		return err
 	}
@@ -84,15 +89,13 @@ func writeFileAtomicWithRename(
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if perm&0o077 == 0 {
-		if err := RestrictFile(tmpName); err != nil {
-			return err
-		}
-	}
 
 	var renameErr error
 	backoff := atomicRenameBaseBackoff
 	for attempt := 0; attempt < atomicRenameMaxAttempts; attempt++ {
+		if err := ensureNotReparseOrSymlinkIfExists(path); err != nil {
+			return err
+		}
 		renameErr = renameFn(tmpName, path)
 		if renameErr == nil {
 			cleanup = false
@@ -107,4 +110,15 @@ func writeFileAtomicWithRename(
 		backoff *= 2
 	}
 	return renameErr
+}
+
+func ensureNotReparseOrSymlinkIfExists(path string) error {
+	if info, err := os.Lstat(path); err == nil {
+		if IsReparseOrSymlink(info) {
+			return fmt.Errorf("refusing to overwrite reparse point or symlink %q", path)
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	return nil
 }

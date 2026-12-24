@@ -12,6 +12,7 @@ import (
 
 func TestIsRunnableBinaryForOS(t *testing.T) {
 	dir := t.TempDir()
+	t.Chdir(dir)
 
 	mkFile := func(name string, mode os.FileMode) string {
 		p := filepath.Join(dir, name)
@@ -21,11 +22,11 @@ func TestIsRunnableBinaryForOS(t *testing.T) {
 		return p
 	}
 
-	exeFile := mkFile("tool.exe", 0o644)
-	cmdFile := mkFile("tool.CMD", 0o644)
-	batFile := mkFile("tool.bat", 0o644)
-	comFile := mkFile("tool.com", 0o644)
-	ps1File := mkFile("tool.ps1", 0o644)
+	_ = mkFile("tool.exe", 0o644)
+	_ = mkFile("tool.CMD", 0o644)
+	_ = mkFile("tool.bat", 0o644)
+	_ = mkFile("tool.com", 0o644)
+	_ = mkFile("tool.ps1", 0o644)
 	shimNoExt := mkFile("codex", 0o755)
 	nonExecUnix := mkFile("readme.txt", 0o644)
 	subDir := filepath.Join(dir, "dir.exe")
@@ -33,24 +34,41 @@ func TestIsRunnableBinaryForOS(t *testing.T) {
 		t.Fatalf("mkdir: %v", err)
 	}
 
-	// Windows rules: regular file + allowlisted PATHEXT extension, NO 0o111 required,
-	// extensionless POSIX shim and .ps1 explicitly rejected.
+	// Windows rules: zero-syscall pre-stat rejection of UNC/device/ADS/reserved/non-PATHEXT,
+	// plus regular file check without POSIX 0o111 execute bit.
 	winCases := []struct {
 		name string
 		path string
 		want bool
 	}{
-		{"exe", exeFile, true},
-		{"CMD upper", cmdFile, true},
-		{"bat", batFile, true},
-		{"com", comFile, true},
-		{"ps1 rejected", ps1File, false},
-		{"extensionless POSIX shim rejected", shimNoExt, false},
-		{"txt rejected", nonExecUnix, false},
-		{"directory named .exe rejected", subDir, false},
-		{"missing", filepath.Join(dir, "missing.exe"), false},
+		{"exe", "tool.exe", true},
+		{"CMD upper", "tool.CMD", true},
+		{"bat", "tool.bat", true},
+		{"com", "tool.com", true},
+		{"ps1 rejected", "tool.ps1", false},
+		{"extensionless POSIX shim rejected", "codex", false},
+		{"txt rejected", "readme.txt", false},
+		{"directory named .exe rejected", "dir.exe", false},
+		{"missing", "missing.exe", false},
 		{"empty", "", false},
-		{"nul byte", exeFile + "\x00", false},
+		{"nul byte", "tool.exe\x00", false},
+
+		// Zero-syscall UNC / device / ADS / reserved / drive-relative rejections
+		{"UNC backslash", `\\attacker\share\codex.exe`, false},
+		{"UNC forward slash", `//attacker/share/codex.exe`, false},
+		{"UNC mixed 1", `\/attacker\share\codex.exe`, false},
+		{"UNC mixed 2", `/\attacker/share/codex.exe`, false},
+		{"extended prefix", `\\?\C:\tools\codex.exe`, false},
+		{"device prefix", `\\.\pipe\codex.exe`, false},
+		{"NT namespace", `\??\C:\tools\codex.exe`, false},
+		{"root-relative", `\tools\codex.exe`, false},
+		{"drive-relative", `C:codex.exe`, false},
+		{"ADS absolute", `C:\tools\codex.exe:$DATA`, false},
+		{"ADS relative", `tool.exe:stream`, false},
+		{"reserved device", `C:\tools\CON.exe`, false},
+		{"reserved relative", `NUL.cmd`, false},
+		{"trailing space", `tool.exe `, false},
+		{"trailing dot", `tool.exe.`, false},
 	}
 	for _, tc := range winCases {
 		t.Run("windows/"+tc.name, func(t *testing.T) {
@@ -58,6 +76,25 @@ func TestIsRunnableBinaryForOS(t *testing.T) {
 				t.Fatalf("isRunnableBinaryForOS(%q, windows) = %v, want %v", tc.path, got, tc.want)
 			}
 		})
+	}
+
+	// Verify ValidateWindowsBinaryPath accepts clean absolute Windows binary paths
+	// syntactically (without needing them to exist on macOS) and rejects unsafe ones.
+	if err := ValidateWindowsBinaryPath(`C:\Program Files\Tailscale\tailscale.exe`); err != nil {
+		t.Fatalf("expected valid absolute Windows exe path, got: %v", err)
+	}
+	for _, unsafe := range []string{
+		`\\attacker\share\codex.exe`,
+		`//attacker/share/codex.exe`,
+		`\/attacker\share\codex.exe`,
+		`/\attacker/share/codex.exe`,
+		`C:\tools\codex.exe:$DATA`,
+		`C:\tools\codex`,
+		`C:codex.exe`,
+	} {
+		if err := ValidateWindowsBinaryPath(unsafe); err == nil {
+			t.Fatalf("ValidateWindowsBinaryPath(%q) = nil, want error", unsafe)
+		}
 	}
 
 	// Unix rules: regular file + 0o111 bit.
@@ -148,6 +185,13 @@ func TestStartProcessGroupLifecycle(t *testing.T) {
 	if pg.Alive() {
 		t.Fatalf("expected process group not alive after Kill + Wait")
 	}
+	// Closing twice must be idempotent.
+	if err := pg.Close(); err != nil {
+		t.Fatalf("first pg.Close(): %v", err)
+	}
+	if err := pg.Close(); err != nil {
+		t.Fatalf("second pg.Close(): %v", err)
+	}
 }
 
 func TestIsSafeTargetPIDRejectsUnsafePIDs(t *testing.T) {
@@ -158,5 +202,18 @@ func TestIsSafeTargetPIDRejectsUnsafePIDs(t *testing.T) {
 		if err := SendGroupSignal(pid, SignalTerminate); err != os.ErrProcessDone {
 			t.Fatalf("SendGroupSignal(%d) = %v, want os.ErrProcessDone", pid, err)
 		}
+	}
+
+	// Explicit Windows guard: PID <= 4 (Idle=0, System=4), self, and parent must be rejected.
+	for _, pid := range []int{-1, 0, 1, 2, 3, 4, 100, 200} {
+		if isSafeTargetPIDForOS(pid, 100, 200, "windows") {
+			t.Fatalf("expected windows isSafeTargetPIDForOS(%d) == false", pid)
+		}
+	}
+	if !isSafeTargetPIDForOS(8, 100, 200, "windows") {
+		t.Fatalf("expected windows isSafeTargetPIDForOS(8) == true")
+	}
+	if !isSafeTargetPIDForOS(4, 100, 200, "linux") {
+		t.Fatalf("expected linux isSafeTargetPIDForOS(4) == true")
 	}
 }

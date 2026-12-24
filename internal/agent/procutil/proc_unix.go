@@ -164,5 +164,5 @@ func KillProcessTree(pid int) error {
 
 // IsSafeTargetPID reports whether pid is a valid non-system, non-self, non-parent target.
 func IsSafeTargetPID(pid int) bool {
-	return pid > 1 && pid != os.Getpid() && pid != os.Getppid()
+	return currentSafeTargetPID(pid, "unix")
 }

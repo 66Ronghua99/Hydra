@@ -28,7 +28,7 @@ func currentUserSID() (string, error) {
 	return tu.User.Sid.String(), nil
 }
 
-func applyProtectedSDDL(path, sddl string) error {
+func applyProtectedSDDLToHandle(handle windows.Handle, sddl string) error {
 	sd, err := windows.SecurityDescriptorFromString(sddl)
 	if err != nil {
 		return fmt.Errorf("parse SDDL: %w", err)
@@ -38,13 +38,48 @@ func applyProtectedSDDL(path, sddl string) error {
 		return fmt.Errorf("extract DACL: %w", err)
 	}
 	if dacl == nil {
-		return fmt.Errorf("refusing to apply nil DACL to %q", path)
+		return fmt.Errorf("refusing to apply nil DACL")
 	}
 	const secInfo = windows.DACL_SECURITY_INFORMATION | windows.PROTECTED_DACL_SECURITY_INFORMATION
-	if err := windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, secInfo, nil, nil, dacl, nil); err != nil {
-		return fmt.Errorf("SetNamedSecurityInfo(%q): %w", path, err)
+	if err := windows.SetSecurityInfo(handle, windows.SE_FILE_OBJECT, secInfo, nil, nil, dacl, nil); err != nil {
+		return fmt.Errorf("SetSecurityInfo: %w", err)
 	}
 	return nil
+}
+
+func openHandleNoReparse(clean string, expectDir bool) (windows.Handle, windows.ByHandleFileInformation, error) {
+	var zero windows.ByHandleFileInformation
+	ptr, err := windows.UTF16PtrFromString(clean)
+	if err != nil {
+		return 0, zero, err
+	}
+	const access = windows.WRITE_DAC | windows.READ_CONTROL
+	const share = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
+	const flags = windows.FILE_FLAG_OPEN_REPARSE_POINT | windows.FILE_FLAG_BACKUP_SEMANTICS
+	h, err := windows.CreateFile(ptr, access, share, nil, windows.OPEN_EXISTING, flags, 0)
+	if err != nil {
+		return 0, zero, fmt.Errorf("open handle for ACL (%q): %w", clean, err)
+	}
+
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		_ = windows.CloseHandle(h)
+		return 0, zero, fmt.Errorf("GetFileInformationByHandle(%q): %w", clean, err)
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		_ = windows.CloseHandle(h)
+		return 0, zero, fmt.Errorf("refusing to restrict reparse point or symlink %q", clean)
+	}
+	isDir := info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0
+	if expectDir && !isDir {
+		_ = windows.CloseHandle(h)
+		return 0, zero, fmt.Errorf("path %q is not a directory", clean)
+	}
+	if !expectDir && isDir {
+		_ = windows.CloseHandle(h)
+		return 0, zero, fmt.Errorf("refusing to restrict directory %q as regular file", clean)
+	}
+	return h, info, nil
 }
 
 func validateForACL(path string) (string, error) {
@@ -66,12 +101,69 @@ func validateForACL(path string) (string, error) {
 	return clean, nil
 }
 
+// rejectExistingAncestorReparsePoints walks every existing path component from
+// the volume root down to target and fails closed if any existing ancestor is a
+// symlink/NTFS Reparse Point (or a non-directory intermediate component).
+func rejectExistingAncestorReparsePoints(clean string, includeLeaf bool) error {
+	vol := filepath.VolumeName(clean)
+	rest := strings.TrimPrefix(clean, vol)
+	rest = strings.TrimLeft(rest, `\/`)
+	if rest == "" {
+		return nil
+	}
+	segs := strings.Split(rest, string(filepath.Separator))
+	limit := len(segs)
+	if !includeLeaf {
+		limit--
+	}
+	cur := vol + string(filepath.Separator)
+	for i := 0; i < limit; i++ {
+		if segs[i] == "" {
+			continue
+		}
+		cur = filepath.Join(cur, segs[i])
+		info, err := os.Lstat(cur)
+		if err != nil {
+			if os.IsNotExist(err) {
+				// Remaining deeper directories do not exist yet.
+				return nil
+			}
+			return err
+		}
+		if IsReparseOrSymlink(info) {
+			return fmt.Errorf("refusing to traverse or modify reparse point %q", cur)
+		}
+		isStrictAncestor := i < len(segs)-1
+		if isStrictAncestor && !info.IsDir() {
+			return fmt.Errorf("ancestor path %q is not a directory", cur)
+		}
+	}
+	return nil
+}
+
+func isHostTempDir(clean string) bool {
+	tmp := strings.TrimSpace(os.TempDir())
+	if tmp == "" {
+		return false
+	}
+	if absTmp, err := filepath.Abs(tmp); err == nil {
+		tmp = filepath.Clean(absTmp)
+	} else {
+		tmp = filepath.Clean(tmp)
+	}
+	return strings.EqualFold(clean, tmp)
+}
+
 // EnsurePrivateDir creates dir (if missing) and applies an NTFS Protected DACL
 // granting Full Access with OICI inheritance exclusively to the current user SID
-// and Local System. Refuses to operate on symlinks or NTFS Reparse Points.
+// and Local System via handle-based SetSecurityInfo. Refuses to traverse or
+// modify symlinks/NTFS Reparse Points and skips mutating the shared host TempDir.
 func EnsurePrivateDir(dir string) error {
 	clean, err := validateForACL(dir)
 	if err != nil {
+		return err
+	}
+	if err := rejectExistingAncestorReparsePoints(clean, true); err != nil {
 		return err
 	}
 	if info, statErr := os.Lstat(clean); statErr == nil {
@@ -87,26 +179,28 @@ func EnsurePrivateDir(dir string) error {
 	if err := os.MkdirAll(clean, 0o700); err != nil {
 		return err
 	}
+	if isHostTempDir(clean) {
+		return nil
+	}
 	return RestrictDir(clean)
 }
 
 // RestrictDir applies an NTFS Protected DACL (OICI, current user + SYSTEM only)
-// to an existing non-reparse directory.
+// to an existing non-reparse directory via handle-based SetSecurityInfo.
 func RestrictDir(dir string) error {
 	clean, err := validateForACL(dir)
 	if err != nil {
 		return err
 	}
-	info, err := os.Lstat(clean)
+	if err := rejectExistingAncestorReparsePoints(clean, false); err != nil {
+		return err
+	}
+	h, _, err := openHandleNoReparse(clean, true)
 	if err != nil {
 		return err
 	}
-	if IsReparseOrSymlink(info) {
-		return fmt.Errorf("refusing to restrict reparse point or symlink directory %q", clean)
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("path %q is not a directory", clean)
-	}
+	defer windows.CloseHandle(h)
+
 	sid, err := currentUserSID()
 	if err != nil {
 		return err
@@ -115,26 +209,25 @@ func RestrictDir(dir string) error {
 	if err != nil {
 		return err
 	}
-	return applyProtectedSDDL(clean, sddl)
+	return applyProtectedSDDLToHandle(h, sddl)
 }
 
 // RestrictFile applies an NTFS Protected DACL (current user + SYSTEM only)
-// to an existing regular, non-reparse file.
+// to an existing regular, non-reparse file via handle-based SetSecurityInfo.
 func RestrictFile(path string) error {
 	clean, err := validateForACL(path)
 	if err != nil {
 		return err
 	}
-	info, err := os.Lstat(clean)
+	if err := rejectExistingAncestorReparsePoints(clean, false); err != nil {
+		return err
+	}
+	h, _, err := openHandleNoReparse(clean, false)
 	if err != nil {
 		return err
 	}
-	if IsReparseOrSymlink(info) {
-		return fmt.Errorf("refusing to restrict reparse point or symlink file %q", clean)
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("refusing to restrict non-regular file %q", clean)
-	}
+	defer windows.CloseHandle(h)
+
 	sid, err := currentUserSID()
 	if err != nil {
 		return err
@@ -143,5 +236,40 @@ func RestrictFile(path string) error {
 	if err != nil {
 		return err
 	}
-	return applyProtectedSDDL(clean, sddl)
+	return applyProtectedSDDLToHandle(h, sddl)
+}
+
+// restrictOpenTempFileBeforeWrite applies a Protected DACL to an open 0-byte
+// temporary file BEFORE secret data is written, verifying via file index that
+// the WRITE_DAC handle refers to the exact same file object as f (zero TOCTOU).
+func restrictOpenTempFileBeforeWrite(f *os.File) error {
+	clean, err := validateForACL(f.Name())
+	if err != nil {
+		return err
+	}
+	var openInfo windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(windows.Handle(f.Fd()), &openInfo); err != nil {
+		return fmt.Errorf("stat open temp handle: %w", err)
+	}
+	h, aclInfo, err := openHandleNoReparse(clean, false)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(h)
+
+	if openInfo.VolumeSerialNumber != aclInfo.VolumeSerialNumber ||
+		openInfo.FileIndexHigh != aclInfo.FileIndexHigh ||
+		openInfo.FileIndexLow != aclInfo.FileIndexLow {
+		return fmt.Errorf("temp file %q changed between create and ACL apply", clean)
+	}
+
+	sid, err := currentUserSID()
+	if err != nil {
+		return err
+	}
+	sddl, err := BuildPrivateFileSDDL(sid)
+	if err != nil {
+		return err
+	}
+	return applyProtectedSDDLToHandle(h, sddl)
 }

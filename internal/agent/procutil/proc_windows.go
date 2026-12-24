@@ -27,8 +27,8 @@ const (
 )
 
 const (
-	winStillActive   = 259
-	taskkillTimeout  = 5 * time.Second
+	winStillActive  = 259
+	taskkillTimeout = 5 * time.Second
 )
 
 // ConfigureNoWindow prevents Windows from flashing a console window when
@@ -70,13 +70,20 @@ func ConfigureDetached(cmd *exec.Cmd) {
 }
 
 // ProcessGroup owns a Win32 Job Object (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
-// bound to a child process so the entire descendant process tree is terminated
-// reliably on explicit teardown or parent crash.
+// plus a pinned PROCESS_QUERY_LIMITED_INFORMATION handle bound to the child
+// process until Close(). Holding the process handle prevents Windows PID reuse
+// while the group is active, and closing/terminating the Job Object atomically
+// reaps the entire descendant tree so subsequent Kill() calls are strictly
+// idempotent and never degrade to bare-PID taskkill.exe.
 type ProcessGroup struct {
-	mu   sync.Mutex
-	pid  int
-	proc *os.Process
-	job  windows.Handle
+	mu         sync.Mutex
+	pid        int
+	proc       *os.Process
+	procHandle windows.Handle
+	job        windows.Handle
+	jobBound   bool
+	terminated bool
+	closed     bool
 }
 
 // StartProcessGroup starts cmd suspended with CREATE_NO_WINDOW, assigns it to a
@@ -119,11 +126,18 @@ func startJobProcess(cmd *exec.Cmd) (*ProcessGroup, error) {
 	}
 
 	pid := cmd.Process.Pid
+	// Pin a query handle while the child is still suspended so Windows cannot
+	// recycle pid before Close().
+	procHandle, _ := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+
+	jobBound := false
 	if job != 0 {
 		if assignErr := assignPIDToJob(job, uint32(pid)); assignErr != nil {
-			// Fall back cleanly: close unused job handle so Kill() uses taskkill.exe.
+			// Fall back cleanly: close unused job handle so Kill() uses taskkill.exe once.
 			_ = windows.CloseHandle(job)
 			job = 0
+		} else {
+			jobBound = true
 		}
 	}
 
@@ -134,6 +148,9 @@ func startJobProcess(cmd *exec.Cmd) (*ProcessGroup, error) {
 				_ = windows.TerminateJobObject(job, 1)
 				_ = windows.CloseHandle(job)
 			}
+			if procHandle != 0 {
+				_ = windows.CloseHandle(procHandle)
+			}
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
 			return nil, fmt.Errorf("resume suspended child process %d: %w", pid, resumeErr)
@@ -141,9 +158,11 @@ func startJobProcess(cmd *exec.Cmd) (*ProcessGroup, error) {
 	}
 
 	return &ProcessGroup{
-		pid:  pid,
-		proc: cmd.Process,
-		job:  job,
+		pid:        pid,
+		proc:       cmd.Process,
+		procHandle: procHandle,
+		job:        job,
+		jobBound:   jobBound,
 	}, nil
 }
 
@@ -229,17 +248,36 @@ func (pg *ProcessGroup) PID() int {
 	return pg.pid
 }
 
-// Alive reports whether the root child process is still running.
+// Alive reports whether the child process is still running. Once Close() or a
+// successful Terminate/Kill has run, Alive returns false without querying a
+// potentially recycled PID.
 func (pg *ProcessGroup) Alive() bool {
 	if pg == nil {
 		return false
 	}
-	return IsProcessGroupAlive(pg.pid)
+	pg.mu.Lock()
+	if pg.closed || pg.terminated {
+		pg.mu.Unlock()
+		return false
+	}
+	handle := pg.procHandle
+	pid := pg.pid
+	pg.mu.Unlock()
+
+	if handle != 0 {
+		var code uint32
+		if err := windows.GetExitCodeProcess(handle, &code); err == nil {
+			return code == winStillActive
+		}
+		return false
+	}
+	return IsProcessGroupAlive(pid)
 }
 
 // Signal applies a Windows termination escalation step. Interrupt is a graceful
 // no-op for console-less stdio children (callers close stdin first); Terminate
-// and Kill terminate the Job Object or fall back to System32\taskkill.exe /T /F.
+// and Kill terminate the Job Object (or one-shot taskkill fallback if job
+// binding failed at startup).
 func (pg *ProcessGroup) Signal(sig SignalKind) error {
 	if pg == nil {
 		return os.ErrProcessDone
@@ -253,19 +291,27 @@ func (pg *ProcessGroup) Signal(sig SignalKind) error {
 // Interrupt is a graceful no-op on console-less Windows children.
 func (pg *ProcessGroup) Interrupt() error { return nil }
 
-// Terminate terminates the child process tree via Job Object or taskkill fallback.
+// Terminate terminates the child process tree via Job Object or one-shot taskkill fallback.
 func (pg *ProcessGroup) Terminate() error { return pg.Kill() }
 
-// Kill forcefully terminates the entire child process tree.
+// Kill forcefully terminates the entire child process tree. Once Close() has
+// run or TerminateJobObject has succeeded, Kill is strictly idempotent and
+// never degrades to a bare-PID taskkill.exe invocation (preventing PID-reuse kills).
 func (pg *ProcessGroup) Kill() error {
 	if pg == nil {
 		return os.ErrProcessDone
 	}
 	pg.mu.Lock()
+	if pg.closed || pg.terminated {
+		pg.mu.Unlock()
+		return nil
+	}
 	job := pg.job
-	pg.job = 0
+	jobBound := pg.jobBound
 	pid := pg.pid
 	proc := pg.proc
+	pg.job = 0
+	pg.terminated = true
 	pg.mu.Unlock()
 
 	if job != 0 {
@@ -274,7 +320,21 @@ func (pg *ProcessGroup) Kill() error {
 		if termErr == nil {
 			return nil
 		}
+		// Only fall back once if TerminateJobObject itself failed.
+		err := KillProcessTree(pid)
+		if proc != nil {
+			_ = proc.Kill()
+		}
+		return err
 	}
+
+	// If the process was bound to a Job Object that was already terminated/closed,
+	// never degrade to bare-PID taskkill.exe.
+	if jobBound {
+		return nil
+	}
+
+	// Job Object creation/binding failed at startup: run one-shot taskkill fallback.
 	err := KillProcessTree(pid)
 	if proc != nil {
 		_ = proc.Kill()
@@ -282,21 +342,34 @@ func (pg *ProcessGroup) Kill() error {
 	return err
 }
 
-// Close releases the underlying Win32 Job Object handle. Call only after the
-// child process has exited (or when tearing down), because
-// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE terminates remaining members on close.
+// Close releases the underlying Win32 Job Object and pinned process handle.
+// Call only after the child process has exited (or when tearing down), because
+// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE atomically terminates all remaining job
+// members when the handle closes.
 func (pg *ProcessGroup) Close() error {
 	if pg == nil {
 		return nil
 	}
 	pg.mu.Lock()
+	pg.closed = true
 	job := pg.job
+	procHandle := pg.procHandle
 	pg.job = 0
+	pg.procHandle = 0
 	pg.mu.Unlock()
+
+	var firstErr error
 	if job != 0 {
-		return windows.CloseHandle(job)
+		if err := windows.CloseHandle(job); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
-	return nil
+	if procHandle != 0 {
+		if err := windows.CloseHandle(procHandle); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 // IsProcessGroupAlive reports whether pid is still running on Windows.
@@ -378,7 +451,7 @@ func KillProcessTree(pid int) error {
 	}
 	h, err := windows.OpenProcess(windows.PROCESS_TERMINATE, false, uint32(pid))
 	if err != nil {
-		if !IsProcessGroupAlive(pid) {
+		if !IsPIDAlive(pid) {
 			return os.ErrProcessDone
 		}
 		if tkErr != nil {
@@ -388,7 +461,7 @@ func KillProcessTree(pid int) error {
 	}
 	defer windows.CloseHandle(h)
 	if err := windows.TerminateProcess(h, 1); err != nil {
-		if !IsProcessGroupAlive(pid) {
+		if !IsPIDAlive(pid) {
 			return os.ErrProcessDone
 		}
 		return err
@@ -396,7 +469,8 @@ func KillProcessTree(pid int) error {
 	return nil
 }
 
-// IsSafeTargetPID reports whether pid is a valid non-system, non-self, non-parent target.
+// IsSafeTargetPID reports whether pid is a valid non-system (>4), non-self,
+// non-parent target on Windows.
 func IsSafeTargetPID(pid int) bool {
-	return pid > 1 && pid != os.Getpid() && pid != os.Getppid()
+	return currentSafeTargetPID(pid, "windows")
 }

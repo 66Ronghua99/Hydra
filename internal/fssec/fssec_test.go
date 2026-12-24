@@ -218,6 +218,24 @@ func TestIsReparseOrSymlinkAndACL(t *testing.T) {
 		t.Fatalf("file perm = %o, want 0600", fInfo.Mode().Perm())
 	}
 
+	// Verify exact private Unix permission bits (0o700 executable script, 0o400 read-only secret)
+	// are preserved and never overwritten to 0o600.
+	if runtime.GOOS != "windows" {
+		for _, wantPerm := range []os.FileMode{0o700, 0o400, 0o600, 0o644} {
+			p := filepath.Join(privDir, "mode-"+wantPerm.String())
+			if err := WriteFileAtomic(p, []byte("payload"), wantPerm); err != nil {
+				t.Fatalf("WriteFileAtomic(%o): %v", wantPerm, err)
+			}
+			st, err := os.Lstat(p)
+			if err != nil {
+				t.Fatalf("Lstat(%o): %v", wantPerm, err)
+			}
+			if st.Mode().Perm() != wantPerm {
+				t.Fatalf("WriteFileAtomic(%o) produced mode %o, want %o", wantPerm, st.Mode().Perm(), wantPerm)
+			}
+		}
+	}
+
 	if runtime.GOOS != "windows" {
 		linkDir := filepath.Join(dir, "link-dir")
 		if err := os.Symlink(privDir, linkDir); err != nil {

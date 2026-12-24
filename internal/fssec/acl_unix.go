@@ -69,3 +69,7 @@ func RestrictFile(path string) error {
 	}
 	return os.Chmod(clean, 0o600)
 }
+
+func restrictOpenTempFileBeforeWrite(_ *os.File) error {
+	return nil
+}
