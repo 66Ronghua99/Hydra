@@ -186,6 +186,12 @@ jobs:
           node-version: "22"
           cache: pnpm
 
+      - name: Install workspace dependencies & build embedded Web UI
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm --dir web build
+
       - name: Native Windows Go security & runtime tests
         env:
           HYDRA_NO_SERVICE_CTL: "1"
@@ -200,18 +206,12 @@ jobs:
             ./internal/agent/procutil/... \
             ./internal/agent/fspolicy/... \
             ./internal/agent/files/... \
-            ./internal/agent/runtime/... \
+            ./internal/agent/runtime \
             ./internal/agent/adapters/... \
             ./internal/agent/accounts/... \
             ./internal/tailscale/... \
             ./internal/agent/hubdial/... \
             ./cmd/hub/...
-
-      - name: Install workspace dependencies & build embedded Web UI
-        run: |
-          set -euo pipefail
-          pnpm install --frozen-lockfile
-          pnpm --dir web build
 
       - name: Build bundled Windows sidecars (hydra-hub & hydra-agent-server)
         env:

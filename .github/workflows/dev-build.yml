@@ -294,6 +294,12 @@ jobs:
           node-version: "22"
           cache: pnpm
 
+      - name: Install workspace dependencies & build embedded Web UI
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm --dir web build
+
       - name: Native Windows Go security & runtime tests
         env:
           HYDRA_NO_SERVICE_CTL: "1"
@@ -308,18 +314,12 @@ jobs:
             ./internal/agent/procutil/... \
             ./internal/agent/fspolicy/... \
             ./internal/agent/files/... \
-            ./internal/agent/runtime/... \
+            ./internal/agent/runtime \
             ./internal/agent/adapters/... \
             ./internal/agent/accounts/... \
             ./internal/tailscale/... \
             ./internal/agent/hubdial/... \
             ./cmd/hub/...
-
-      - name: Install workspace dependencies & build embedded Web UI
-        run: |
-          set -euo pipefail
-          pnpm install --frozen-lockfile
-          pnpm --dir web build
 
       - name: Build bundled Windows sidecars (hydra-hub & hydra-agent-server)
         run: |
@@ -599,9 +599,15 @@ jobs:
               dist/desktop-all/hydra-windows-amd64-setup.exe
             )
           fi
-          # Always upload installers BEFORE hydra-companion-checksums.txt to eliminate online SHA-256 race/desync ([W-UPD-1]).
-          UPLOAD_FILES+=(dist/desktop-all/hydra-companion-checksums.txt)
+          # Strictly upload binary installers first, then publish hydra-companion-checksums.txt in a
+          # second sequential gh release upload call (avoids gh's internal multi-file concurrency race).
+          if [[ "${#UPLOAD_FILES[@]}" -gt 0 ]]; then
+            gh release upload dev-latest \
+              --repo "${REPO_SLUG}" \
+              "${UPLOAD_FILES[@]}" \
+              --clobber
+          fi
           gh release upload dev-latest \
             --repo "${REPO_SLUG}" \
-            "${UPLOAD_FILES[@]}" \
+            dist/desktop-all/hydra-companion-checksums.txt \
             --clobber
