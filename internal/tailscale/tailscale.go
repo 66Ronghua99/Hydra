@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -786,8 +787,11 @@ func (l *limitedBuffer) String() string { return l.buf.String() }
 
 func isExecutableFile(p string) bool {
 	info, err := os.Stat(p)
-	if err != nil || info.IsDir() {
+	if err != nil || !info.Mode().IsRegular() {
 		return false
+	}
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(filepath.Ext(p), ".exe")
 	}
 	return info.Mode().Perm()&0o111 != 0
 }

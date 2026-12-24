@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
+	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
@@ -276,7 +277,7 @@ func (m *Manager) lookupCLIBinary(name string) (string, bool) {
 		if strings.ContainsAny(candidate, "\n\r\x00") {
 			continue
 		}
-		if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() && info.Mode()&0o111 != 0 {
+		if procutil.IsRunnableBinary(candidate) {
 			return shellQuoteArg(candidate), true
 		}
 	}

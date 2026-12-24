@@ -16,10 +16,10 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
 	"github.com/66Ronghua99/Hydra/internal/version"
 )
 
@@ -1198,6 +1198,7 @@ type managedProc struct {
 	binary     string
 
 	cmd       *exec.Cmd
+	pg        *procutil.ProcessGroup
 	pid       int
 	startedAt int64
 	stdin     io.WriteCloser
@@ -1228,7 +1229,6 @@ func startManagedProc(spec resolvedSpawnSpec, baseEnv []string) (*managedProc, e
 		baseEnv = os.Environ()
 	}
 	cmd.Env = mergeEnv(baseEnv, spec.EnvOverrides)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -1246,7 +1246,8 @@ func startManagedProc(spec resolvedSpawnSpec, baseEnv []string) (*managedProc, e
 		return nil, fmt.Errorf("stderr pipe: %w", err)
 	}
 
-	if err := cmd.Start(); err != nil {
+	pg, err := procutil.StartDetachedProcessGroup(cmd)
+	if err != nil {
 		_ = stdin.Close()
 		_ = stdout.Close()
 		_ = stderr.Close()
@@ -1260,7 +1261,8 @@ func startManagedProc(spec resolvedSpawnSpec, baseEnv []string) (*managedProc, e
 		appDataDir:  spec.AppDataDir,
 		binary:      spec.Binary,
 		cmd:         cmd,
-		pid:         cmd.Process.Pid,
+		pg:          pg,
+		pid:         pg.PID(),
 		startedAt:   now.Unix(),
 		stdin:       stdin,
 		stdout:      stdout,
@@ -1484,6 +1486,7 @@ func (p *managedProc) stdoutLoop(s *Server) {
 
 	<-p.stderrDone
 	waitErr := p.cmd.Wait()
+	_ = p.pg.Close()
 
 	p.stopStdin()
 	close(p.done)
@@ -1612,14 +1615,6 @@ func (p *managedProc) snapshot() ProcSnapshot {
 	}
 }
 
-func safeKillPGID(pid int, sig syscall.Signal) bool {
-	if pid <= 1 || pid == os.Getpid() || pid == os.Getppid() {
-		return false
-	}
-	_ = syscall.Kill(-pid, sig)
-	return true
-}
-
 func (p *managedProc) terminate(ctx context.Context) {
 	p.killOnce.Do(func() {
 		p.stopStdin()
@@ -1644,20 +1639,20 @@ func (p *managedProc) terminate(ctx context.Context) {
 		if waitGrace(800 * time.Millisecond) {
 			return
 		}
-		if !p.isDone() {
-			safeKillPGID(p.pid, syscall.SIGINT)
+		if !p.isDone() && p.pg != nil {
+			_ = p.pg.Interrupt()
 		}
 		if waitGrace(1500 * time.Millisecond) {
 			return
 		}
-		if !p.isDone() {
-			safeKillPGID(p.pid, syscall.SIGTERM)
+		if !p.isDone() && p.pg != nil {
+			_ = p.pg.Terminate()
 		}
 		if waitGrace(1500 * time.Millisecond) {
 			return
 		}
-		if !p.isDone() {
-			safeKillPGID(p.pid, syscall.SIGKILL)
+		if !p.isDone() && p.pg != nil {
+			_ = p.pg.Kill()
 		}
 		if p.isDone() {
 			return

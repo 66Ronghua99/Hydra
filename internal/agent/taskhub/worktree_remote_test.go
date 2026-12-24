@@ -10,10 +10,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
@@ -565,7 +565,7 @@ exec %s "$@"
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Cleanup(func() {
 		for _, pid := range readSurvivingChildPIDs(t, pidFile) {
-			_ = syscall.Kill(pid, syscall.SIGKILL)
+			_ = procutil.KillPID(pid)
 		}
 	})
 	return pidFile
@@ -603,8 +603,7 @@ func assertChildProcessesGone(t *testing.T, pidFile string) {
 	for _, pid := range pids {
 		deadline := time.Now().Add(2 * time.Second)
 		for {
-			err := syscall.Kill(pid, 0)
-			if errors.Is(err, syscall.ESRCH) {
+			if !procutil.IsPIDAlive(pid) {
 				break
 			}
 			// A killed orphan may briefly remain as a zombie until PID 1 reaps it.

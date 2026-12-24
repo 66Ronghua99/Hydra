@@ -358,3 +358,29 @@ func TestWelcomeCapabilitiesAndStaleBrokerDetection(t *testing.T) {
 		t.Fatalf("expected dev-local build with empty commit not to mark capable broker stale")
 	}
 }
+
+func TestLookPathInEnvForOSWindowsRejectsUNCAndADS(t *testing.T) {
+	unsafeBins := []string{
+		`\\attacker\share\codex.exe`,
+		`//attacker/share/codex.exe`,
+		`\/attacker\share\codex.exe`,
+		`/\attacker/share/codex.exe`,
+		`\\?\C:\tools\codex.exe`,
+		`\\.\pipe\codex.exe`,
+		`C:codex.exe`,
+		`C:\tools\codex.exe:$DATA`,
+		`C:\tools\CON.exe`,
+		`C:\tools\codex`,
+	}
+	for _, bin := range unsafeBins {
+		if _, err := lookPathInEnvForOS(bin, "", "windows"); err == nil {
+			t.Fatalf("lookPathInEnvForOS(%q, windows) = nil, want fail-closed error", bin)
+		}
+	}
+
+	// PATH containing only UNC/device/relative entries must never resolve.
+	badPath := `\\attacker\share;\/attacker\share;/\attacker/share;relative\bin`
+	if _, err := lookPathInEnvForOS("codex", badPath, "windows"); err == nil {
+		t.Fatalf("expected unsafe Windows PATH entries to be rejected")
+	}
+}

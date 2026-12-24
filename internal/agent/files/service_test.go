@@ -8,9 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
-	"syscall"
 	"testing"
 	"unicode/utf8"
 
@@ -224,11 +222,10 @@ func TestFileServiceSecurityAndRead(t *testing.T) {
 	}
 
 	// 14. FIFO (non-regular file) rejected without hanging
-	if runtime.GOOS != "windows" {
-		fifoPath := filepath.Join(proj, "pipe.fifo")
-		if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
-			t.Fatalf("mkfifo: %v", err)
-		}
+	fifoPath := filepath.Join(proj, "pipe.fifo")
+	if supported, err := createTestFIFO(fifoPath); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	} else if supported {
 		if _, rpcErr := svc.ReadFile(proj, "pipe.fifo"); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
 			t.Fatalf("expected FIFO read rejected with ERR_BAD_REQUEST, got %v", rpcErr)
 		}

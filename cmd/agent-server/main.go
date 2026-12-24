@@ -34,12 +34,16 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/agent/taskhub"
 	"github.com/66Ronghua99/Hydra/internal/agent/tmux"
 	"github.com/66Ronghua99/Hydra/internal/agent/watcher"
+	"github.com/66Ronghua99/Hydra/internal/fssec"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 	"github.com/66Ronghua99/Hydra/internal/updater"
 	"github.com/66Ronghua99/Hydra/internal/version"
 )
 
 func main() {
+	if err := fssec.HardenDLLSearchPath(); err != nil {
+		log.Printf("warning: harden DLL search path: %v", err)
+	}
 	if len(os.Args) < 2 {
 		log.Fatalf("usage: agent-server <enroll|serve|mode|bot-trust|skills|runtime-broker|runtime|version> [flags]")
 	}

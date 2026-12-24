@@ -14,9 +14,9 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime/broker"
 )
 
@@ -73,6 +73,7 @@ type pendingCall struct {
 // or over a detached runtime broker Unix domain socket client.
 type jsonrpcConn struct {
 	cmd    *exec.Cmd
+	pg     *procutil.ProcessGroup
 	pid    int
 	stdin  io.WriteCloser
 	stdout io.ReadCloser
@@ -131,7 +132,6 @@ func startJSONRPCProcess(
 	if len(env) > 0 {
 		cmd.Env = mergeEnv(os.Environ(), env)
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -152,7 +152,8 @@ func startJSONRPCProcess(
 		return nil, fmt.Errorf("stderr pipe: %w", err)
 	}
 
-	if err := cmd.Start(); err != nil {
+	pg, err := procutil.StartProcessGroup(cmd)
+	if err != nil {
 		_ = stdin.Close()
 		_ = stdout.Close()
 		_ = stderr.Close()
@@ -162,7 +163,8 @@ func startJSONRPCProcess(
 
 	c := &jsonrpcConn{
 		cmd:              cmd,
-		pid:              cmd.Process.Pid,
+		pg:               pg,
+		pid:              pg.PID(),
 		stdin:            stdin,
 		stdout:           stdout,
 		stderr:           stderr,
@@ -233,26 +235,7 @@ func newBrokerJSONRPCConn(
 // environment variable keys (while keeping distinct-case keys like HTTP_PROXY
 // and http_proxy intact).
 func mergeEnv(base, overrides []string) []string {
-	result := make([]string, 0, len(base)+len(overrides))
-	indexByKey := make(map[string]int, len(base)+len(overrides))
-	apply := func(entries []string) {
-		for _, kv := range entries {
-			idx := strings.IndexByte(kv, '=')
-			if idx <= 0 {
-				continue
-			}
-			key := kv[:idx]
-			if pos, exists := indexByKey[key]; exists {
-				result[pos] = kv
-			} else {
-				indexByKey[key] = len(result)
-				result = append(result, kv)
-			}
-		}
-	}
-	apply(base)
-	apply(overrides)
-	return result
+	return procutil.MergeEnv(base, overrides)
 }
 
 func (c *jsonrpcConn) Done() <-chan struct{} {
@@ -642,6 +625,7 @@ func (c *jsonrpcConn) readStdoutLoop() {
 	}
 
 	waitErr := c.cmd.Wait()
+	_ = c.pg.Close()
 	finalErr := waitErr
 	if finalErr == nil {
 		finalErr = readErr
@@ -1112,20 +1096,20 @@ func (c *jsonrpcConn) Close(ctx context.Context) error {
 		if waitGrace(800 * time.Millisecond) {
 			return
 		}
-		if c.pid > 0 {
-			_ = syscall.Kill(-c.pid, syscall.SIGINT)
+		if c.pg != nil {
+			_ = c.pg.Interrupt()
 		}
 		if waitGrace(1500 * time.Millisecond) {
 			return
 		}
-		if c.pid > 0 {
-			_ = syscall.Kill(-c.pid, syscall.SIGTERM)
+		if c.pg != nil {
+			_ = c.pg.Terminate()
 		}
 		if waitGrace(1500 * time.Millisecond) {
 			return
 		}
-		if c.pid > 0 {
-			_ = syscall.Kill(-c.pid, syscall.SIGKILL)
+		if c.pg != nil {
+			_ = c.pg.Kill()
 		}
 		killTimer := time.NewTimer(2 * time.Second)
 		defer killTimer.Stop()

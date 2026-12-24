@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/crypto"
+	"github.com/66Ronghua99/Hydra/internal/fssec"
 	"github.com/66Ronghua99/Hydra/internal/hub/auth"
 	"github.com/66Ronghua99/Hydra/internal/hub/compress"
 	"github.com/66Ronghua99/Hydra/internal/hub/notify"
@@ -34,6 +35,9 @@ import (
 const alertNotifyTimeout = 15 * time.Second
 
 func main() {
+	if err := fssec.HardenDLLSearchPath(); err != nil {
+		log.Printf("warning: harden DLL search path: %v", err)
+	}
 	if len(os.Args) < 2 {
 		log.Fatalf("usage: hub <init|serve|version> [flags]")
 	}

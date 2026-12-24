@@ -10,10 +10,10 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
+	"github.com/66Ronghua99/Hydra/internal/fssec"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
@@ -78,7 +78,7 @@ func (a *Adapter) parseSessionFile(filePath string, includeMessages bool) (*adap
 		fullStat = a.statRegularUnderBrain(fullPath)
 	}
 	var logsDirInode uint64
-	if li, lerr := os.Lstat(filepath.Dir(cleanPath)); lerr == nil && li.IsDir() && li.Mode()&os.ModeSymlink == 0 {
+	if li, lerr := os.Lstat(filepath.Dir(cleanPath)); lerr == nil && li.IsDir() && !fssec.IsReparseOrSymlink(li) {
 		logsDirInode = adapters.FileInfoInode(li)
 	}
 	return a.parseOpenFile(f, nil, "", filePath, cleanPath, info, key, hasKey, fullStat, logsDirInode, fromOrca, isFullTranscript, includeMessages)
@@ -104,7 +104,7 @@ func (a *Adapter) parseSessionFileFromRoot(
 		}
 	}
 
-	f, err := root.OpenFile(relTarget, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	f, err := root.OpenFile(relTarget, openReadOnlyFlags, 0)
 	if err != nil {
 		a.cache.Delete(cleanPath)
 		return nil, err

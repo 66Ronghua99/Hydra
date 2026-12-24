@@ -10,6 +10,8 @@ import (
 	"unicode"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
+	"github.com/66Ronghua99/Hydra/internal/fssec"
 )
 
 type agentSpec struct {
@@ -260,15 +262,57 @@ func isCLIEnabled(enabled []string, agentType string) bool {
 // Empty PATH segments and relative directories are skipped (matching Go 1.19+ exec.ErrDot
 // posture against current-directory hijacking).
 func lookPathInEnv(bin, pathEnv string) (string, error) {
+	return lookPathInEnvForOS(bin, pathEnv, runtime.GOOS)
+}
+
+func lookPathInEnvForOS(bin, pathEnv, goos string) (string, error) {
 	if bin == "" || bin == "." || bin == ".." || strings.ContainsAny(bin, "\x00\r\n") {
 		return "", fmt.Errorf("binary path must be non-empty and free of control characters")
 	}
+	if goos == "windows" {
+		// Zero-syscall pre-check: reject leading separator (UNC \\, //, \/, /\, \\?\, \\.\, \??\, root-relative)
+		// or any explicit path containing ':' before any os.Stat syscall.
+		if bin[0] == '\\' || bin[0] == '/' || strings.ContainsAny(bin, `\/:`) {
+			if err := procutil.ValidateWindowsBinaryPath(bin); err != nil {
+				return "", fmt.Errorf("unsafe windows binary path %q: %w", bin, err)
+			}
+			if _, err := os.Stat(bin); err != nil {
+				return "", err
+			}
+			if !procutil.IsRunnableBinary(bin) {
+				return "", fmt.Errorf("%q is not an executable file", bin)
+			}
+			return bin, nil
+		}
+		exts := []string{".exe", ".cmd", ".bat", ".com"}
+		if procutil.IsWindowsRunnableExt(bin) {
+			exts = []string{""}
+		}
+		for _, dir := range filepath.SplitList(pathEnv) {
+			if dir == "" || dir[0] == '\\' || dir[0] == '/' {
+				continue
+			}
+			if err := fssec.ValidateWindowsPathSyntax(dir); err != nil {
+				continue
+			}
+			for _, ext := range exts {
+				candidate := filepath.Join(dir, bin+ext)
+				if err := procutil.ValidateWindowsBinaryPath(candidate); err != nil {
+					continue
+				}
+				if procutil.IsRunnableBinary(candidate) {
+					return candidate, nil
+				}
+			}
+		}
+		return "", fmt.Errorf("%q not found in PATH: %w", bin, exec.ErrNotFound)
+	}
+
 	if filepath.IsAbs(bin) || strings.ContainsRune(bin, filepath.Separator) {
-		info, err := os.Stat(bin)
-		if err != nil {
+		if _, err := os.Stat(bin); err != nil {
 			return "", err
 		}
-		if info.IsDir() || info.Mode()&0o111 == 0 {
+		if !procutil.IsRunnableBinary(bin) {
 			return "", fmt.Errorf("%q is not an executable file", bin)
 		}
 		return bin, nil
@@ -278,26 +322,15 @@ func lookPathInEnv(bin, pathEnv string) (string, error) {
 			continue
 		}
 		candidate := filepath.Join(dir, bin)
-		info, err := os.Stat(candidate)
-		if err != nil {
-			continue
+		if procutil.IsRunnableBinary(candidate) {
+			return candidate, nil
 		}
-		if info.IsDir() || info.Mode()&0o111 == 0 {
-			continue
-		}
-		return candidate, nil
 	}
 	return "", fmt.Errorf("%q not found in PATH: %w", bin, exec.ErrNotFound)
 }
 
 func envValue(entries []string, key string) string {
-	prefix := key + "="
-	val := ""
-	for _, kv := range entries {
-		if strings.HasPrefix(kv, prefix) {
-			val = kv[len(prefix):]
-		}
-	}
+	val, _ := procutil.LookupEnv(entries, key)
 	return val
 }
 

@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/66Ronghua99/Hydra/internal/fssec"
 	"github.com/66Ronghua99/Hydra/internal/version"
 )
 
@@ -321,6 +322,9 @@ func parseKVLimits(items []string) (map[string]int, error) {
 }
 
 func main() {
+	if err := fssec.HardenDLLSearchPath(); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: harden DLL search path: %v\n", err)
+	}
 	globalFS := flag.NewFlagSet("hydra", flag.ContinueOnError)
 	sock := globalFS.String("sock", defaultSockPath(), "Unix socket path")
 	tokenFile := globalFS.String("token-file", getenvFallback("HYDRA_RUN_TOKEN_FILE", "ACTRL_RUN_TOKEN_FILE"), "Path to Bot run token file")

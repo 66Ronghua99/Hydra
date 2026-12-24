@@ -8,10 +8,10 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
+	"github.com/66Ronghua99/Hydra/internal/fssec"
 )
 
 func (a *Adapter) Discover(ctx context.Context, allowedRoots []string) ([]adapters.SessionRecord, error) {
@@ -63,7 +63,7 @@ func (a *Adapter) Discover(ctx context.Context, allowedRoots []string) ([]adapte
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if !sub.IsDir() || sub.Type()&os.ModeSymlink != 0 || strings.HasPrefix(sub.Name(), ".") {
+		if !sub.IsDir() || sub.Type()&(os.ModeSymlink|os.ModeIrregular) != 0 || strings.HasPrefix(sub.Name(), ".") {
 			continue
 		}
 		subDir := filepath.Join(a.orcaSessionsRoot, sub.Name())
@@ -120,7 +120,7 @@ func (a *Adapter) discoverBrainRoot(
 		}
 		return nil, false, nil
 	}
-	if !brainInfo.IsDir() || brainInfo.Mode()&os.ModeSymlink != 0 {
+	if !brainInfo.IsDir() || fssec.IsReparseOrSymlink(brainInfo) {
 		return nil, true, nil
 	}
 	var (
@@ -159,18 +159,18 @@ func (a *Adapter) discoverBrainRoot(
 		if err := ctx.Err(); err != nil {
 			return nil, false, err
 		}
-		if !e.IsDir() || e.Type()&os.ModeSymlink != 0 || strings.HasPrefix(e.Name(), ".") {
+		if !e.IsDir() || e.Type()&(os.ModeSymlink|os.ModeIrregular) != 0 || strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
 		convName := e.Name()
 		sysGenDir := filepath.Join(brainDir, convName, ".system_generated")
 		sysGenInfo, sysGenErr := os.Lstat(sysGenDir)
-		if sysGenErr != nil || !sysGenInfo.IsDir() || sysGenInfo.Mode()&os.ModeSymlink != 0 {
+		if sysGenErr != nil || !sysGenInfo.IsDir() || fssec.IsReparseOrSymlink(sysGenInfo) {
 			continue
 		}
 		logsDir := filepath.Join(sysGenDir, "logs")
 		logsInfo, logsErr := os.Lstat(logsDir)
-		if logsErr != nil || !logsInfo.IsDir() || logsInfo.Mode()&os.ModeSymlink != 0 {
+		if logsErr != nil || !logsInfo.IsDir() || fssec.IsReparseOrSymlink(logsInfo) {
 			continue
 		}
 		logsDirInode := adapters.FileInfoInode(logsInfo)
@@ -191,7 +191,7 @@ func (a *Adapter) discoverBrainRoot(
 				continue
 			}
 		}
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		if fssec.IsReparseOrSymlink(info) || !info.Mode().IsRegular() {
 			a.cache.Delete(filepath.Clean(tp))
 			continue
 		}
@@ -210,7 +210,7 @@ func (a *Adapter) discoverBrainRoot(
 				// or this session has unresolved truncated entries waiting for hydration.
 				if !isFullTranscript && (entry.fullStat.Exists || entry.unresolvedHydrationCount > 0) {
 					if fiFull, ferr := os.Lstat(fullTP); ferr == nil &&
-						fiFull.Mode()&os.ModeSymlink == 0 && fiFull.Mode().IsRegular() {
+						!fssec.IsReparseOrSymlink(fiFull) && fiFull.Mode().IsRegular() {
 						fullStat = adapters.SnapshotFileStat(fiFull)
 					}
 					fullStatChecked = true
@@ -224,7 +224,7 @@ func (a *Adapter) discoverBrainRoot(
 		if rec == nil {
 			if !isFullTranscript && !fullStatChecked {
 				if fiFull, ferr := os.Lstat(fullTP); ferr == nil &&
-					fiFull.Mode()&os.ModeSymlink == 0 && fiFull.Mode().IsRegular() {
+					!fssec.IsReparseOrSymlink(fiFull) && fiFull.Mode().IsRegular() {
 					fullStat = adapters.SnapshotFileStat(fiFull)
 				}
 			}
@@ -321,7 +321,7 @@ func openRegularUnderRoot(rootDir, filePath string) (*os.File, os.FileInfo, erro
 	}
 	defer root.Close()
 
-	f, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	f, err := root.OpenFile(rel, openReadOnlyFlags, 0)
 	if err != nil {
 		return nil, nil, err
 	}
