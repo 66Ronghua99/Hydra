@@ -1,10 +1,18 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import {
+  CompanionOnboardingModal,
+  persistCompanionGuideSeenIfChecked,
+} from "./components/CompanionOnboardingModal";
 import { NetworkModeSwitchModal } from "./components/NetworkModeSwitchModal";
 import { QrModal } from "./components/QrModal";
 import { RoleDashboard } from "./components/RoleDashboard";
 import { WelcomeWizard, type WizardBranch } from "./components/WelcomeWizard";
 import { detectDefaultLocale, getMessages, type Locale } from "./i18n";
-import { resolveEffectiveHubUrl, resolveEffectiveMode } from "./utils/companionHelpers";
+import {
+  resolveEffectiveHubUrl,
+  resolveEffectiveMode,
+  shouldAutoOpenCompanionGuide,
+} from "./utils/companionHelpers";
 import {
   getEnvironmentSnapshot,
   listenCompanionEvent,
@@ -31,6 +39,8 @@ export interface CompanionAppProps {
   initialSettingsOpen?: boolean;
   initialUpdateCheck?: UpdateCheckResult | null;
   initialApplyResult?: ApplyUpdateResult | null;
+  initialGuideOpen?: boolean;
+  initialGuideStep?: number;
 }
 
 export function App({
@@ -46,6 +56,8 @@ export function App({
   initialSettingsOpen = false,
   initialUpdateCheck = null,
   initialApplyResult = null,
+  initialGuideOpen = false,
+  initialGuideStep = 0,
 }: CompanionAppProps) {
   const [locale, setLocale] = useState<Locale>(() => {
     if (initialLocale) return initialLocale;
@@ -63,6 +75,10 @@ export function App({
   const [networkSwitchTarget, setNetworkSwitchTarget] = useState<HubNetworkMode | null>(
     initialNetworkSwitchTarget
   );
+  const [guideOpen, setGuideOpen] = useState(initialGuideOpen);
+  // Only check auto-open once on real live runtime (`initialSnapshot === null`) so static unit
+  // tests and subsequent refreshes are never unexpectedly interrupted (`[G-TRIG-1]`).
+  const autoGuideCheckedRef = useRef<boolean>(initialSnapshot !== null || initialGuideOpen);
 
   const t = getMessages(locale);
 
@@ -75,6 +91,12 @@ export function App({
     try {
       const snap = await getEnvironmentSnapshot();
       setSnapshot(snap);
+      if (!autoGuideCheckedRef.current) {
+        autoGuideCheckedRef.current = true;
+        if (shouldAutoOpenCompanionGuide(snap)) {
+          setGuideOpen(true);
+        }
+      }
       const prefLoc = snap.companion_prefs?.locale;
       if (!initialLocale && (prefLoc === "en" || prefLoc === "zh-CN")) {
         setLocale(prefLoc);
@@ -100,11 +122,14 @@ export function App({
     void listenCompanionEvent<string>("hydra://navigate", (target) => {
       if (!active) return;
       if (target === "mobile") {
+        setGuideOpen(false);
         setQrOpen(true);
       } else if (target === "wizard" || target === "setup") {
+        setGuideOpen(false);
         setQrOpen(false);
         setWizardOverride("choose");
       } else if (target === "dashboard" || target === "overview") {
+        setGuideOpen(false);
         setQrOpen(false);
         setWizardOverride(null);
       }
@@ -156,6 +181,60 @@ export function App({
     }
   };
 
+  const handleMarkGuideSeenLocal = useCallback(
+    (version: string) => {
+      setSnapshot((prev) =>
+        prev
+          ? {
+              ...prev,
+              companion_prefs: {
+                locale: prev.companion_prefs?.locale ?? locale,
+                update_channel: prev.companion_prefs?.update_channel ?? "auto",
+                ...prev.companion_prefs,
+                onboarding_guide_seen_version: version,
+              },
+            }
+          : prev
+      );
+    },
+    [locale]
+  );
+
+  const handleCloseGuide = useCallback(
+    async (dontShowAgain: boolean) => {
+      setGuideOpen(false);
+      await persistCompanionGuideSeenIfChecked({
+        dontShowAgain,
+        onLocalSeen: handleMarkGuideSeenLocal,
+      });
+    },
+    [handleMarkGuideSeenLocal]
+  );
+
+  const handleGuideStartLocal = useCallback(
+    async (dontShowAgain: boolean) => {
+      setGuideOpen(false);
+      setWizardOverride("local");
+      await persistCompanionGuideSeenIfChecked({
+        dontShowAgain,
+        onLocalSeen: handleMarkGuideSeenLocal,
+      });
+    },
+    [handleMarkGuideSeenLocal]
+  );
+
+  const handleGuideViewAllModes = useCallback(
+    async (dontShowAgain: boolean) => {
+      setGuideOpen(false);
+      setWizardOverride("choose");
+      await persistCompanionGuideSeenIfChecked({
+        dontShowAgain,
+        onLocalSeen: handleMarkGuideSeenLocal,
+      });
+    },
+    [handleMarkGuideSeenLocal]
+  );
+
   const showWizard = snapshot !== null && (effectiveMode === "unconfigured" || wizardOverride !== null);
 
   return (
@@ -166,6 +245,14 @@ export function App({
           <p className="subtitle">{t.appSubtitle}</p>
         </div>
         <div className="topbar-actions">
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={() => setGuideOpen(true)}
+            data-testid="companion-guide-btn"
+          >
+            {t.guideBtn}
+          </button>
           <button
             type="button"
             className="btn btn-secondary"
@@ -267,6 +354,17 @@ export function App({
           onBanner={pushBanner}
         />
       )}
+
+      <CompanionOnboardingModal
+        open={guideOpen}
+        platform={snapshot?.platform ?? "macos"}
+        effectiveMode={effectiveMode}
+        t={t}
+        initialStep={initialGuideStep}
+        onClose={(dontShowAgain) => void handleCloseGuide(dontShowAgain)}
+        onStartLocalSetup={(dontShowAgain) => void handleGuideStartLocal(dontShowAgain)}
+        onViewAllModes={(dontShowAgain) => void handleGuideViewAllModes(dontShowAgain)}
+      />
     </div>
   );
 }
