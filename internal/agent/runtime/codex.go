@@ -1334,6 +1334,9 @@ func codexPolicyArgs(permMode string, allowFull bool, autoApproveTools bool) (ap
 }
 
 func codexPolicyArgsForMode(permMode string, allowFull bool, toolApprovalMode string) (approvalPolicy string, sandboxMode string, sandboxPolicy map[string]any) {
+	if toolApprovalMode == ToolApprovalDeny {
+		return "on-request", "read-only", map[string]any{"type": "readOnly"}
+	}
 	switch permMode {
 	case protocol.PermissionModeReadOnly:
 		return "on-request", "read-only", map[string]any{"type": "readOnly"}
@@ -1390,7 +1393,9 @@ func (d *CodexDriver) OpenSession(ctx context.Context, req OpenSessionRequest) (
 	}
 	autoApproveTools := req.Patch.AutoApproveTools
 	toolApprovalMode := req.Patch.EffectiveToolApprovalMode()
-	if permMode == protocol.PermissionModeReadOnly {
+	if toolApprovalMode == ToolApprovalDeny {
+		autoApproveTools = false
+	} else if permMode == protocol.PermissionModeReadOnly {
 		autoApproveTools = false
 		toolApprovalMode = ToolApprovalNone
 	}
@@ -1651,18 +1656,29 @@ func (d *CodexDriver) UpdateConfig(ctx context.Context, sessionID string, patch 
 	switch {
 	case nextPerm == protocol.PermissionModeReadOnly:
 		nextAutoApprove = false
-		nextToolMode = ToolApprovalNone
+		if m := patch.EffectiveToolApprovalMode(); m == ToolApprovalDeny {
+			nextToolMode = ToolApprovalDeny
+		} else if nextToolMode != ToolApprovalDeny {
+			nextToolMode = ToolApprovalNone
+		}
 	case patch.PermissionMode != nil && nextPerm == protocol.PermissionModeDefault && !patch.AutoApproveTools && patch.EffectiveToolApprovalMode() == ToolApprovalNone:
 		nextAutoApprove = false
-		nextToolMode = ToolApprovalNone
-	default:
-		if patch.AutoApproveTools {
-			nextAutoApprove = true
+		if nextToolMode != ToolApprovalDeny {
+			nextToolMode = ToolApprovalNone
 		}
-		if m := patch.EffectiveToolApprovalMode(); m != ToolApprovalNone {
-			nextToolMode = m
-		} else if nextAutoApprove {
-			nextToolMode = ToolApprovalAll
+	default:
+		if m := patch.EffectiveToolApprovalMode(); m == ToolApprovalDeny {
+			nextAutoApprove = false
+			nextToolMode = ToolApprovalDeny
+		} else {
+			if patch.AutoApproveTools {
+				nextAutoApprove = true
+			}
+			if m != ToolApprovalNone {
+				nextToolMode = m
+			} else if nextAutoApprove {
+				nextToolMode = ToolApprovalAll
+			}
 		}
 	}
 	nextModel := meta.config.CurrentModel
@@ -1757,10 +1773,14 @@ func (d *CodexDriver) SendPrompt(ctx context.Context, sessionID string, input Pr
 			permMode = normalizePermissionMode(*patch.PermissionMode, policy)
 			if permMode == protocol.PermissionModeReadOnly ||
 				(permMode == protocol.PermissionModeDefault && !patch.AutoApproveTools && patch.EffectiveToolApprovalMode() == ToolApprovalNone) {
-				toolApprovalMode = ToolApprovalNone
+				if toolApprovalMode != ToolApprovalDeny {
+					toolApprovalMode = ToolApprovalNone
+				}
 			}
 		}
-		if m := patch.EffectiveToolApprovalMode(); m != ToolApprovalNone && permMode != protocol.PermissionModeReadOnly {
+		if m := patch.EffectiveToolApprovalMode(); m == ToolApprovalDeny {
+			toolApprovalMode = ToolApprovalDeny
+		} else if m != ToolApprovalNone && permMode != protocol.PermissionModeReadOnly {
 			toolApprovalMode = m
 		}
 		if patch.Model != nil && strings.TrimSpace(*patch.Model) != "" {
@@ -3483,6 +3503,13 @@ func (d *CodexDriver) emitPermissionDecision(threadID, toolTitle, toolKind, verd
 	}
 }
 
+func (d *CodexDriver) isAutoDenyThread(threadID string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	meta := d.threads[threadID]
+	return meta != nil && meta.toolApprovalMode == ToolApprovalDeny
+}
+
 func (d *CodexDriver) handleCommandApproval(ctx context.Context, params json.RawMessage) (any, error) {
 	var p struct {
 		ThreadID string          `json:"threadId"`
@@ -3494,6 +3521,10 @@ func (d *CodexDriver) handleCommandApproval(ctx context.Context, params json.Raw
 		return nil, err
 	}
 	cmdSummary := formatCodexCommand(p.Command)
+	if d.isAutoDenyThread(p.ThreadID) {
+		d.emitPermissionDecision(p.ThreadID, firstNonEmpty(cmdSummary, "Approve command execution"), "command", "auto_denied", "decline", "headless_non_interactive")
+		return map[string]any{"decision": "decline"}, nil
+	}
 	item := protocol.PendingInteraction{
 		Kind:    "approval",
 		Title:   "Approve command execution",
@@ -3534,6 +3565,10 @@ func (d *CodexDriver) handleFileChangeApproval(ctx context.Context, params json.
 		return nil, err
 	}
 	summary := strings.TrimSpace(firstNonEmpty(p.GrantRoot, p.Reason, "Apply proposed workspace file edits"))
+	if d.isAutoDenyThread(p.ThreadID) {
+		d.emitPermissionDecision(p.ThreadID, summary, "file_change", "auto_denied", "decline", "headless_non_interactive")
+		return map[string]any{"decision": "decline"}, nil
+	}
 	seenPaths := make(map[string]struct{})
 	var changedPaths []string
 	addPath := func(path string) {
@@ -3602,6 +3637,10 @@ func (d *CodexDriver) handlePermissionsApproval(ctx context.Context, params json
 	summary := strings.TrimSpace(p.Reason)
 	if summary == "" {
 		summary = strings.TrimSpace(string(p.Permissions))
+	}
+	if d.isAutoDenyThread(p.ThreadID) {
+		d.emitPermissionDecision(p.ThreadID, firstNonEmpty(summary, "Approve additional permissions"), "permissions", "auto_denied", "decline", "headless_non_interactive")
+		return map[string]any{"permissions": map[string]any{}, "scope": "turn"}, nil
 	}
 	item := protocol.PendingInteraction{
 		Kind:    "approval",
@@ -3678,6 +3717,10 @@ func (d *CodexDriver) handleRequestUserInput(ctx context.Context, params json.Ra
 	title := "Agent question"
 	if len(questions) > 0 && questions[0].Header != "" {
 		title = questions[0].Header
+	}
+	if d.isAutoDenyThread(p.ThreadID) {
+		d.emitPermissionDecision(p.ThreadID, title, "question", "cancelled", "", "headless_interactive_question")
+		return map[string]any{"answers": map[string]any{}}, nil
 	}
 	item := protocol.PendingInteraction{
 		Kind:      "question",

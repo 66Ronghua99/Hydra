@@ -1938,7 +1938,9 @@ func (d *ACPDriver) OpenSession(ctx context.Context, req OpenSessionRequest) (*A
 
 	autoApproveTools := req.Patch.AutoApproveTools
 	toolApprovalMode := req.Patch.EffectiveToolApprovalMode()
-	if permMode == "read-only" {
+	if toolApprovalMode == ToolApprovalDeny {
+		autoApproveTools = false
+	} else if permMode == protocol.PermissionModeReadOnly {
 		autoApproveTools = false
 		toolApprovalMode = ToolApprovalNone
 	}
@@ -2298,16 +2300,27 @@ func (d *ACPDriver) UpdateConfig(ctx context.Context, sessionID string, patch Co
 	switch {
 	case meta.permissionMode == protocol.PermissionModeReadOnly:
 		meta.autoApproveTools = false
-		meta.toolApprovalMode = ToolApprovalNone
+		if mode := patch.EffectiveToolApprovalMode(); mode == ToolApprovalDeny {
+			meta.toolApprovalMode = ToolApprovalDeny
+		} else if meta.toolApprovalMode != ToolApprovalDeny {
+			meta.toolApprovalMode = ToolApprovalNone
+		}
 	case patch.PermissionMode != nil && meta.permissionMode == protocol.PermissionModeDefault && !patch.AutoApproveTools && patch.EffectiveToolApprovalMode() == ToolApprovalNone:
 		meta.autoApproveTools = false
-		meta.toolApprovalMode = ToolApprovalNone
-	default:
-		if patch.AutoApproveTools {
-			meta.autoApproveTools = true
+		if meta.toolApprovalMode != ToolApprovalDeny {
+			meta.toolApprovalMode = ToolApprovalNone
 		}
-		if mode := patch.EffectiveToolApprovalMode(); mode != ToolApprovalNone {
-			meta.toolApprovalMode = mode
+	default:
+		if mode := patch.EffectiveToolApprovalMode(); mode == ToolApprovalDeny {
+			meta.autoApproveTools = false
+			meta.toolApprovalMode = ToolApprovalDeny
+		} else {
+			if patch.AutoApproveTools {
+				meta.autoApproveTools = true
+			}
+			if mode != ToolApprovalNone {
+				meta.toolApprovalMode = mode
+			}
 		}
 	}
 	meta.config.AllowFullAccess = policy.AllowFullAccess
@@ -3910,8 +3923,27 @@ func (d *ACPDriver) handlePermissionRequest(ctx context.Context, params json.Raw
 	isWorkspaceWrite := meta != nil && meta.permissionMode == protocol.PermissionModeWorkspaceWrite
 	isFullAccess := meta != nil && meta.permissionMode == protocol.PermissionModeFullAccess && meta.allowFull
 	isPlanMode := meta != nil && strings.EqualFold(strings.TrimSpace(meta.config.CurrentAgentMode), "plan")
-	autoApproveAll := !isQuestion && !isReadOnly && !isPlanMode && meta != nil && (meta.autoApproveTools || meta.toolApprovalMode == ToolApprovalAll || isWorkspaceWrite || isFullAccess)
+	autoDenyAll := meta != nil && meta.toolApprovalMode == ToolApprovalDeny
+	autoApproveAll := !autoDenyAll && !isQuestion && !isReadOnly && !isPlanMode && meta != nil && (meta.autoApproveTools || meta.toolApprovalMode == ToolApprovalAll || isWorkspaceWrite || isFullAccess)
 	d.mu.Unlock()
+
+	if autoDenyAll {
+		if isQuestion {
+			emitDecision(cb, "cancelled", "", "headless_interactive_question")
+			return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
+		}
+		if optID := pickAutoDenyOption(d.opts.AgentType, req.Options); optID != "" {
+			emitDecision(cb, "auto_denied", optID, "headless_non_interactive")
+			return map[string]any{
+				"outcome": map[string]any{
+					"outcome":  "selected",
+					"optionId": optID,
+				},
+			}, nil
+		}
+		emitDecision(cb, "cancelled", "", "headless_no_reject_option")
+		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
+	}
 
 	if autoApproveAll {
 		if optID := pickAutoApproveOption(d.opts.AgentType, req.Options); optID != "" {
@@ -4108,6 +4140,30 @@ func pickAutoApproveOption(agentType string, opts []struct {
 		}
 	}
 	return ""
+}
+
+func pickAutoDenyOption(agentType string, opts []struct {
+	OptionID string `json:"optionId"`
+	Name     string `json:"name"`
+	Kind     string `json:"kind"`
+}) string {
+	// Prefer single-use rejection (reject_once / decline / deny) over persistent reject_always
+	// or generic cancel so headless denial never mutates CLI-side persistent allow/deny rules.
+	fallback := ""
+	for _, o := range opts {
+		if clidesc.ClassifyOptionScope(agentType, o.OptionID, o.Kind) != clidesc.OptionScopeReject {
+			continue
+		}
+		normKind := strings.ToLower(strings.TrimSpace(o.Kind))
+		normID := strings.ToLower(strings.TrimSpace(o.OptionID))
+		if normKind == "reject_once" || normID == "reject_once" || normID == "decline" || normID == "deny" || normID == "reject" {
+			return o.OptionID
+		}
+		if fallback == "" {
+			fallback = o.OptionID
+		}
+	}
+	return fallback
 }
 
 func summarizeACPQuestionPrompt(rawInput json.RawMessage, fallbackTitle string) string {
@@ -4444,8 +4500,22 @@ func (d *ACPDriver) handleElicitationRequest(ctx context.Context, params json.Ra
 	// Never auto-answer elicitation/create under any permission or tool-approval mode.
 	d.mu.Lock()
 	cur := d.sessions[sessionID]
+	cb := d.cb
 	if cur == nil || (cur.cancelledTurnID != "" && cur.cancelledTurnID == cur.turnID) || (!cur.activeTurn && cur.turnID != "") {
 		d.mu.Unlock()
+		return map[string]any{"action": "cancel"}, nil
+	}
+	if cur.toolApprovalMode == ToolApprovalDeny {
+		d.mu.Unlock()
+		if cb.OnPermissionDecision != nil {
+			title, _ := deriveElicitationTitleAndSummary(req.Message, parsed.questions)
+			cb.OnPermissionDecision(SessionKey{AgentType: d.opts.AgentType, SessionID: sessionID}, PermissionDecision{
+				ToolTitle: title,
+				ToolKind:  "elicitation",
+				Verdict:   "cancelled",
+				Reason:    "headless_interactive_question",
+			})
+		}
 		return map[string]any{"action": "cancel"}, nil
 	}
 	pendingReq := &acpPendingReq{
@@ -4459,7 +4529,6 @@ func (d *ACPDriver) handleElicitationRequest(ctx context.Context, params json.Ra
 		close(prev.ch)
 	}
 	d.pending[interactionID] = pendingReq
-	cb := d.cb
 	d.mu.Unlock()
 
 	answered := false

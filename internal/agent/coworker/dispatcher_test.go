@@ -55,9 +55,12 @@ type mockRuntimeBridge struct {
 	draftOutputText           string
 	turnListeners             []func(key runtime.SessionKey, err error)
 	contextTelemetryListeners []func(key runtime.SessionKey, ev runtime.ContextTelemetry)
-	interactionListeners      []func(key runtime.SessionKey, item protocol.PendingInteraction)
-	resolvedListeners         []func(key runtime.SessionKey, interactionID string)
-	completedMarkdown         map[runtime.SessionKey]string
+	interactionListeners        []func(key runtime.SessionKey, item protocol.PendingInteraction)
+	resolvedListeners           []func(key runtime.SessionKey, interactionID string)
+	permissionDecisionListeners []func(key runtime.SessionKey, dec runtime.PermissionDecision)
+	interactionResponses        []runtime.InteractionResponse
+	onRespondInteraction        func(key runtime.SessionKey, resp runtime.InteractionResponse) *protocol.RPCError
+	completedMarkdown           map[runtime.SessionKey]string
 	onGetSessionLiveState     func(key runtime.SessionKey)
 	onCreateSession           func(key runtime.SessionKey)
 	onSendPrompt              func(key runtime.SessionKey)
@@ -267,6 +270,48 @@ func (m *mockRuntimeBridge) PendingInteractions(agentType, sessionID string) []p
 	out := make([]protocol.PendingInteraction, len(items))
 	copy(out, items)
 	return out
+}
+
+func (m *mockRuntimeBridge) RespondInteraction(ctx context.Context, agentType, sessionID string, resp runtime.InteractionResponse) *protocol.RPCError {
+	key := runtime.SessionKey{AgentType: agentType, SessionID: sessionID}
+	m.mu.Lock()
+	m.interactionResponses = append(m.interactionResponses, resp)
+	hook := m.onRespondInteraction
+	// Remove matching pending interaction if present.
+	if items := m.pendingInteractions[key]; len(items) > 0 {
+		filtered := items[:0]
+		for _, it := range items {
+			if it.InteractionID != resp.InteractionID {
+				filtered = append(filtered, it)
+			}
+		}
+		if len(filtered) == 0 {
+			delete(m.pendingInteractions, key)
+		} else {
+			m.pendingInteractions[key] = filtered
+		}
+	}
+	m.mu.Unlock()
+	if hook != nil {
+		return hook(key, resp)
+	}
+	return nil
+}
+
+func (m *mockRuntimeBridge) AddPermissionDecisionListener(fn func(key runtime.SessionKey, dec runtime.PermissionDecision)) {
+	m.mu.Lock()
+	m.permissionDecisionListeners = append(m.permissionDecisionListeners, fn)
+	m.mu.Unlock()
+}
+
+func (m *mockRuntimeBridge) EmitPermissionDecision(key runtime.SessionKey, dec runtime.PermissionDecision) {
+	m.mu.Lock()
+	listeners := make([]func(runtime.SessionKey, runtime.PermissionDecision), len(m.permissionDecisionListeners))
+	copy(listeners, m.permissionDecisionListeners)
+	m.mu.Unlock()
+	for _, fn := range listeners {
+		fn(key, dec)
+	}
 }
 
 func (m *mockRuntimeBridge) GetSessionLiveState(ctx context.Context, agentType, sessionID, projectPath string, openIfInactive bool) (*protocol.SessionLiveState, *protocol.RPCError) {

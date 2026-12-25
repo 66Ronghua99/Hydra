@@ -26,6 +26,7 @@ type RuntimeBridge interface {
 	IsSessionBusy(agentType, sessionID string) bool
 	OverlaySummary(agentType, sessionID string) (runtime.SessionOverlay, bool)
 	PendingInteractions(agentType, sessionID string) []protocol.PendingInteraction
+	RespondInteraction(ctx context.Context, agentType, sessionID string, resp runtime.InteractionResponse) *protocol.RPCError
 	GetSessionLiveState(ctx context.Context, agentType, sessionID, projectPath string, openIfInactive bool) (*protocol.SessionLiveState, *protocol.RPCError)
 	LastCompletedMarkdown(agentType, sessionID string) string
 	CachedImageSupport(agentType string) (supported bool, known bool)
@@ -188,7 +189,7 @@ type Manager struct {
 	earlyTurnFinished        map[runtime.SessionKey]error
 	earlyInteractions        map[runtime.SessionKey][]protocol.PendingInteraction
 	earlyContextTelemetry    map[runtime.SessionKey]*earlyTelemetryAcc
-	draftSessions            map[runtime.SessionKey]chan draftTurnResult
+	draftSessions            map[runtime.SessionKey]*draftSessionState
 	knownDraftSessions       map[runtime.SessionKey]struct{}
 	draftJobs                map[string]*draftJobRecord
 	ephemeralImages             map[int64]*ephemeralImageEntry
@@ -285,7 +286,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		earlyTurnFinished:      make(map[runtime.SessionKey]error),
 		earlyInteractions:      make(map[runtime.SessionKey][]protocol.PendingInteraction),
 		earlyContextTelemetry:  make(map[runtime.SessionKey]*earlyTelemetryAcc),
-		draftSessions:          make(map[runtime.SessionKey]chan draftTurnResult),
+		draftSessions:          make(map[runtime.SessionKey]*draftSessionState),
 		knownDraftSessions:     make(map[runtime.SessionKey]struct{}),
 		draftJobs:              make(map[string]*draftJobRecord),
 		ephemeralImages:        make(map[int64]*ephemeralImageEntry),
@@ -322,6 +323,11 @@ func (m *Manager) Start(ctx context.Context) error {
 		m.rt.AddContextTelemetryListener(m.onRuntimeContextTelemetry)
 		m.rt.AddInteractionRequestedListener(m.onRuntimeInteractionRequested)
 		m.rt.AddInteractionResolvedListener(m.onRuntimeInteractionResolved)
+		if pl, ok := m.rt.(interface {
+			AddPermissionDecisionListener(fn func(key runtime.SessionKey, dec runtime.PermissionDecision))
+		}); ok {
+			pl.AddPermissionDecisionListener(m.onRuntimePermissionDecision)
+		}
 	}
 	if m.guard != nil {
 		m.readOnly = m.guard.Mode() == config.ModeReadOnly

@@ -13,11 +13,11 @@ import (
 
 func (m *Manager) onRuntimeTurnFinished(key runtime.SessionKey, turnErr error) {
 	m.mu.Lock()
-	if ch, isDraft := m.draftSessions[key]; isDraft {
+	if ds, isDraft := m.draftSessions[key]; isDraft {
 		delete(m.draftSessions, key)
 		m.mu.Unlock()
 		select {
-		case ch <- draftTurnResult{err: turnErr}:
+		case ds.doneCh <- draftTurnResult{err: turnErr}:
 		default:
 		}
 		return
@@ -925,6 +925,20 @@ func (m *Manager) notifyMemberFailure(room protocol.WorkroomSummary, member prot
 
 func (m *Manager) onRuntimeInteractionRequested(key runtime.SessionKey, item protocol.PendingInteraction) {
 	m.mu.Lock()
+	if ds, isDraft := m.draftSessions[key]; isDraft && ds != nil {
+		shuttingDown := m.shuttingDown
+		if !shuttingDown {
+			m.wg.Add(1)
+		}
+		m.mu.Unlock()
+		if !shuttingDown {
+			go func() {
+				defer m.wg.Done()
+				m.handleDraftInteraction(key, item)
+			}()
+		}
+		return
+	}
 	_, known := m.sessionIndex[key]
 	if !known {
 		if m.pendingCreates > 0 && len(m.earlyInteractions) < 128 {

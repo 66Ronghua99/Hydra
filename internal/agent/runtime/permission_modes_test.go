@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -817,4 +818,251 @@ func splitNonEmptyLines(s string) []string {
 		out = append(out, s[start:])
 	}
 	return out
+}
+
+func TestToolApprovalDenyPrecedenceAndJSONIsolation(t *testing.T) {
+	// Wire JSON must never deserialize ToolApprovalMode (deny or all) or AutoApproveTools.
+	var patch ConfigPatch
+	if err := json.Unmarshal([]byte(`{"permission_mode":"read-only","tool_approval_mode":"deny","ToolApprovalMode":"deny","auto_approve_tools":true}`), &patch); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if patch.ToolApprovalMode != "" || patch.AutoApproveTools || patch.EffectiveToolApprovalMode() != ToolApprovalNone {
+		t.Fatalf("wire JSON must not populate internal approval fields: %+v", patch)
+	}
+
+	// ToolApprovalDeny takes strict precedence over AutoApproveTools in both EffectiveToolApprovalMode and mergePatches.
+	denyPatch := ConfigPatch{AutoApproveTools: true, ToolApprovalMode: ToolApprovalDeny}
+	if got := denyPatch.EffectiveToolApprovalMode(); got != ToolApprovalDeny {
+		t.Fatalf("EffectiveToolApprovalMode = %q, want %q", got, ToolApprovalDeny)
+	}
+	merged := mergePatches(
+		ConfigPatch{AutoApproveTools: true, ToolApprovalMode: ToolApprovalAll},
+		ConfigPatch{ToolApprovalMode: ToolApprovalDeny},
+	)
+	if merged.ToolApprovalMode != ToolApprovalDeny || merged.AutoApproveTools {
+		t.Fatalf("mergePatches must enforce ToolApprovalDeny and clear AutoApproveTools: %+v", merged)
+	}
+
+	// codexPolicyArgsForMode must fail-closed to on-request + read-only when ToolApprovalDeny is active.
+	for _, perm := range []string{
+		protocol.PermissionModeReadOnly,
+		protocol.PermissionModeDefault,
+		protocol.PermissionModeWorkspaceWrite,
+		protocol.PermissionModeFullAccess,
+	} {
+		appr, sb, pol := codexPolicyArgsForMode(perm, true, ToolApprovalDeny)
+		if appr != "on-request" || sb != "read-only" || pol["type"] != "readOnly" {
+			t.Fatalf("codexPolicyArgsForMode(%q, true, deny) = (%q, %q, %v), want (on-request, read-only, readOnly)", perm, appr, sb, pol)
+		}
+	}
+}
+
+func TestACPDriverToolApprovalDenyHeadless(t *testing.T) {
+	drv := NewACPDriver(ACPDriverOptions{AgentType: "agy"})
+	var (
+		mu             sync.Mutex
+		requestedItems []protocol.PendingInteraction
+		decisions      []PermissionDecision
+	)
+	drv.SetCallbacks(DriverCallbacks{
+		OnInteractionRequested: func(_ SessionKey, item protocol.PendingInteraction) {
+			mu.Lock()
+			requestedItems = append(requestedItems, item)
+			mu.Unlock()
+		},
+		OnPermissionDecision: func(_ SessionKey, dec PermissionDecision) {
+			mu.Lock()
+			decisions = append(decisions, dec)
+			mu.Unlock()
+		},
+	})
+
+	drv.mu.Lock()
+	drv.sessions["s-draft"] = &acpSessionMeta{
+		sessionID:        "s-draft",
+		permissionMode:   protocol.PermissionModeReadOnly,
+		allowFull:        true,
+		autoApproveTools: false,
+		toolApprovalMode: ToolApprovalDeny,
+		activeTurn:       true,
+	}
+	drv.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	// 1. Tool approval with reject_once -> immediately auto-denied with reject_once (not reject_always, not allow_once).
+	res, err := drv.handlePermissionRequest(withServerRequestID(ctx, json.RawMessage(`"req-1"`)), json.RawMessage(`{
+		"sessionId": "s-draft",
+		"toolCall": {"toolCallId": "tc-1", "title": "List directory", "kind": "execute"},
+		"options": [
+			{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+			{"optionId": "reject_always", "name": "Always reject", "kind": "reject_always"},
+			{"optionId": "reject_once", "name": "Reject once", "kind": "reject_once"}
+		]
+	}`))
+	if err != nil {
+		t.Fatalf("handlePermissionRequest(reject_once): %v", err)
+	}
+	outcome, _ := res.(map[string]any)["outcome"].(map[string]any)
+	if outcome["outcome"] != "selected" || outcome["optionId"] != "reject_once" {
+		t.Fatalf("expected outcome=selected optionId=reject_once, got %+v", res)
+	}
+
+	// 2. Tool approval with NO reject option -> immediately cancelled with headless_no_reject_option.
+	res, err = drv.handlePermissionRequest(withServerRequestID(ctx, json.RawMessage(`"req-2"`)), json.RawMessage(`{
+		"sessionId": "s-draft",
+		"toolCall": {"toolCallId": "tc-2", "title": "Run shell", "kind": "execute"},
+		"options": [
+			{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+			{"optionId": "allow_always", "name": "Allow always", "kind": "allow_always"}
+		]
+	}`))
+	if err != nil {
+		t.Fatalf("handlePermissionRequest(no_reject): %v", err)
+	}
+	outcome, _ = res.(map[string]any)["outcome"].(map[string]any)
+	if outcome["outcome"] != "cancelled" {
+		t.Fatalf("expected outcome=cancelled when no reject option, got %+v", res)
+	}
+
+	// 3. Interactive question via session/request_permission -> immediately cancelled with headless_interactive_question.
+	res, err = drv.handlePermissionRequest(withServerRequestID(ctx, json.RawMessage(`"req-3"`)), json.RawMessage(`{
+		"sessionId": "s-draft",
+		"toolCall": {"toolCallId": "tc-3", "title": "ask_question", "kind": "ask_question", "rawInput": {"question": "Which stack?"}},
+		"options": [
+			{"optionId": "opt_a", "name": "Go", "kind": "allow_once"},
+			{"optionId": "reject_once", "name": "Cancel", "kind": "reject_once"}
+		]
+	}`))
+	if err != nil {
+		t.Fatalf("handlePermissionRequest(question): %v", err)
+	}
+	outcome, _ = res.(map[string]any)["outcome"].(map[string]any)
+	if outcome["outcome"] != "cancelled" {
+		t.Fatalf("expected outcome=cancelled for headless question, got %+v", res)
+	}
+
+	// 4. ACP elicitation/create -> immediately returns action=cancel without blocking.
+	elicitRes, err := drv.handleElicitationRequest(withServerRequestID(ctx, json.RawMessage(`"req-4"`)), json.RawMessage(`{
+		"sessionId": "s-draft",
+		"message": "Provide project details"
+	}`))
+	if err != nil {
+		t.Fatalf("handleElicitationRequest: %v", err)
+	}
+	if elicitRes.(map[string]any)["action"] != "cancel" {
+		t.Fatalf("expected elicitation action=cancel, got %+v", elicitRes)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(requestedItems) != 0 {
+		t.Fatalf("headless ToolApprovalDeny must NEVER emit OnInteractionRequested to Owner, got %+v", requestedItems)
+	}
+	if len(decisions) != 4 {
+		t.Fatalf("expected 4 permission decisions, got %d: %+v", len(decisions), decisions)
+	}
+	if decisions[0].Verdict != "auto_denied" || decisions[0].OptionID != "reject_once" || decisions[0].Reason != "headless_non_interactive" {
+		t.Fatalf("unexpected decision[0]: %+v", decisions[0])
+	}
+	if decisions[1].Verdict != "cancelled" || decisions[1].Reason != "headless_no_reject_option" {
+		t.Fatalf("unexpected decision[1]: %+v", decisions[1])
+	}
+	if decisions[2].Verdict != "cancelled" || decisions[2].Reason != "headless_interactive_question" {
+		t.Fatalf("unexpected decision[2]: %+v", decisions[2])
+	}
+	if decisions[3].Verdict != "cancelled" || decisions[3].Reason != "headless_interactive_question" {
+		t.Fatalf("unexpected decision[3]: %+v", decisions[3])
+	}
+}
+
+func TestCodexDriverToolApprovalDenyHeadless(t *testing.T) {
+	drv := NewCodexDriver(CodexDriverOptions{})
+	var (
+		mu             sync.Mutex
+		requestedItems []protocol.PendingInteraction
+		decisions      []PermissionDecision
+	)
+	drv.SetCallbacks(DriverCallbacks{
+		OnInteractionRequested: func(_ SessionKey, item protocol.PendingInteraction) {
+			mu.Lock()
+			requestedItems = append(requestedItems, item)
+			mu.Unlock()
+		},
+		OnPermissionDecision: func(_ SessionKey, dec PermissionDecision) {
+			mu.Lock()
+			decisions = append(decisions, dec)
+			mu.Unlock()
+		},
+	})
+
+	drv.mu.Lock()
+	drv.threads["thr-draft"] = &codexThreadMeta{
+		threadID:         "thr-draft",
+		permissionMode:   protocol.PermissionModeReadOnly,
+		allowFull:        true,
+		autoApproveTools: false,
+		toolApprovalMode: ToolApprovalDeny,
+		turnActive:       true,
+	}
+	drv.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	// 1. Command approval -> immediate decline.
+	cmdRes, err := drv.handleCommandApproval(ctx, json.RawMessage(`{"threadId":"thr-draft","command":["ls","-la"],"cwd":"/tmp"}`))
+	if err != nil {
+		t.Fatalf("handleCommandApproval: %v", err)
+	}
+	if cmdRes.(map[string]any)["decision"] != "decline" {
+		t.Fatalf("expected decision=decline, got %+v", cmdRes)
+	}
+
+	// 2. File change approval -> immediate decline.
+	fileRes, err := drv.handleFileChangeApproval(ctx, json.RawMessage(`{"threadId":"thr-draft","files":["/tmp/a.txt"]}`))
+	if err != nil {
+		t.Fatalf("handleFileChangeApproval: %v", err)
+	}
+	if fileRes.(map[string]any)["decision"] != "decline" {
+		t.Fatalf("expected decision=decline, got %+v", fileRes)
+	}
+
+	// 3. Additional permissions approval -> immediate empty permissions.
+	permRes, err := drv.handlePermissionsApproval(ctx, json.RawMessage(`{"threadId":"thr-draft","reason":"network","permissions":{"network":true}}`))
+	if err != nil {
+		t.Fatalf("handlePermissionsApproval: %v", err)
+	}
+	granted, _ := permRes.(map[string]any)["permissions"].(map[string]any)
+	if len(granted) != 0 {
+		t.Fatalf("expected empty granted permissions, got %+v", permRes)
+	}
+
+	// 4. Interactive user input -> immediate empty answers without blocking.
+	qRes, err := drv.handleRequestUserInput(ctx, json.RawMessage(`{"threadId":"thr-draft","questions":[{"id":"q1","header":"Stack","question":"Go or Rust?"}]}`))
+	if err != nil {
+		t.Fatalf("handleRequestUserInput: %v", err)
+	}
+	answers, _ := qRes.(map[string]any)["answers"].(map[string]any)
+	if len(answers) != 0 {
+		t.Fatalf("expected empty answers for headless question, got %+v", qRes)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(requestedItems) != 0 {
+		t.Fatalf("headless ToolApprovalDeny must NEVER emit OnInteractionRequested to Owner, got %+v", requestedItems)
+	}
+	if len(decisions) != 4 {
+		t.Fatalf("expected 4 permission decisions, got %d: %+v", len(decisions), decisions)
+	}
+	for i := 0; i < 3; i++ {
+		if decisions[i].Verdict != "auto_denied" || decisions[i].OptionID != "decline" || decisions[i].Reason != "headless_non_interactive" {
+			t.Fatalf("unexpected decision[%d]: %+v", i, decisions[i])
+		}
+	}
+	if decisions[3].Verdict != "cancelled" || decisions[3].Reason != "headless_interactive_question" {
+		t.Fatalf("unexpected decision[3]: %+v", decisions[3])
+	}
 }
