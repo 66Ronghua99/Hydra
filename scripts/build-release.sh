@@ -101,7 +101,11 @@ fi
 
 COMMIT="$(git -C "${ROOT_DIR}" rev-parse HEAD)"
 SHORT_COMMIT="${COMMIT:0:7}"
-BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+BUILD_TIME="${HYDRA_BUILD_TIME:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
+if [[ ! "${BUILD_TIME}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; then
+  echo "Error: invalid HYDRA_BUILD_TIME '${BUILD_TIME}' (expected RFC3339 UTC YYYY-MM-DDTHH:MM:SSZ)" >&2
+  exit 1
+fi
 
 if [[ "${CHANNEL}" == "dev" ]]; then
   TAG="${TAG:-dev-latest}"

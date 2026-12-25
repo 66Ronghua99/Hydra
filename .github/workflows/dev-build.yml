@@ -53,6 +53,9 @@ jobs:
       desktop_darwin: ${{ steps.detect.outputs.desktop_darwin }}
       desktop_linux: ${{ steps.detect.outputs.desktop_linux }}
       desktop_windows: ${{ steps.detect.outputs.desktop_windows }}
+      build_version: ${{ steps.detect.outputs.build_version }}
+      build_time: ${{ steps.detect.outputs.build_time }}
+      short_sha: ${{ steps.detect.outputs.short_sha }}
     steps:
       - name: Checkout repository (full history)
         uses: actions/checkout@v4
@@ -85,10 +88,17 @@ jobs:
             .github/workflows/dev-build.yml
           )
 
-          # Unix desktop (macOS / Linux): shared desktop/ + Unix packager + workflow;
-          # explicitly exclude pure Windows files so Windows fixes never rebuild macOS/Linux.
+          # Unix self-contained desktop (macOS / Linux): embeds hydra-hub + hydra-agent-server + hydra + Web UI;
+          # explicitly exclude pure Windows files so Windows-only fixes never rebuild macOS/Linux.
           UNIX_DESKTOP_PATHS=(
+            cmd/
+            internal/
+            web/
+            packages/protocol-ts/
+            go.mod
+            go.sum
             desktop/
+            desktop/src-tauri/tauri.unix.conf.json
             scripts/package-desktop.sh
             .github/workflows/dev-build.yml
             ":(exclude)desktop/src-tauri/src/win_api.rs"
@@ -210,11 +220,18 @@ jobs:
           desktop_linux="$(resolve_toggle "${INPUT_DESKTOP_LINUX}" "${auto_desktop_linux}")"
           desktop_windows="$(resolve_toggle "${INPUT_DESKTOP_WINDOWS}" "${auto_desktop_windows}")"
 
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          BUILD_VERSION="dev-$(date -u +%Y%m%d)-${SHORT_SHA}"
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
           echo "core_unix=${core_unix}" >> "${GITHUB_OUTPUT}"
           echo "desktop_darwin=${desktop_darwin}" >> "${GITHUB_OUTPUT}"
           echo "desktop_linux=${desktop_linux}" >> "${GITHUB_OUTPUT}"
           echo "desktop_windows=${desktop_windows}" >> "${GITHUB_OUTPUT}"
-          echo "Dev build plan: core_unix=${core_unix}, darwin=${desktop_darwin}, linux=${desktop_linux}, windows=${desktop_windows}"
+          echo "build_version=${BUILD_VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "build_time=${BUILD_TIME}" >> "${GITHUB_OUTPUT}"
+          echo "short_sha=${SHORT_SHA}" >> "${GITHUB_OUTPUT}"
+          echo "Dev build plan: core_unix=${core_unix}, darwin=${desktop_darwin}, linux=${desktop_linux}, windows=${desktop_windows}, version=${BUILD_VERSION}, built=${BUILD_TIME}"
 
   test:
     name: Go & TypeScript Verification
@@ -277,6 +294,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -297,7 +320,38 @@ jobs:
         with:
           node-version: "22"
           cache: pnpm
-          cache-dependency-path: desktop/pnpm-lock.yaml
+
+      - name: Install workspace dependencies & build embedded Web UI
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm --dir web build
+
+      - name: Build bundled macOS sidecars (hydra-hub, hydra-agent-server, hydra)
+        env:
+          VERSION: ${{ needs.changes.outputs.build_version }}
+          BUILD_TIME: ${{ needs.changes.outputs.build_time }}
+        run: |
+          set -euo pipefail
+          COMMIT="$(git rev-parse HEAD)"
+          VERSION_PKG="github.com/66Ronghua99/Hydra/internal/version"
+          LDFLAGS="-s -w -X ${VERSION_PKG}.Version=${VERSION} -X ${VERSION_PKG}.Channel=dev -X ${VERSION_PKG}.Commit=${COMMIT} -X ${VERSION_PKG}.BuildTime=${BUILD_TIME}"
+
+          rm -rf dist/sidecars
+          mkdir -p dist/sidecars
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 \
+            go build -trimpath -ldflags "${LDFLAGS}" \
+            -o dist/sidecars/hydra-hub-aarch64-apple-darwin ./cmd/hub
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 \
+            go build -trimpath -ldflags "${LDFLAGS}" \
+            -o dist/sidecars/hydra-agent-server-aarch64-apple-darwin ./cmd/agent-server
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 \
+            go build -trimpath -ldflags "${LDFLAGS}" \
+            -o dist/sidecars/hydra-aarch64-apple-darwin ./cmd/hydra
+          chmod 0755 dist/sidecars/*
+          dist/sidecars/hydra-hub-aarch64-apple-darwin version
+          dist/sidecars/hydra-agent-server-aarch64-apple-darwin version
+          dist/sidecars/hydra-aarch64-apple-darwin version
 
       - name: Install desktop dependencies
         run: pnpm --dir desktop install --frozen-lockfile
@@ -320,16 +374,16 @@ jobs:
           HYDRA_COMPANION_COMMIT: ${{ github.sha }}
         run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
 
-      - name: Package desktop companion (darwin-arm64)
+      - name: Package self-contained desktop companion (darwin-arm64)
         env:
           HYDRA_COMPANION_COMMIT: ${{ github.sha }}
+          SHORT_SHA: ${{ needs.changes.outputs.short_sha }}
+          VERSION: ${{ needs.changes.outputs.build_version }}
+          BUILT_AT: ${{ needs.changes.outputs.build_time }}
         run: |
           set -euo pipefail
-          export SHORT_SHA="$(git rev-parse --short=7 HEAD)"
-          export VERSION="dev-$(date -u +%Y%m%d)-${SHORT_SHA}"
-          export BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           export HYDRA_COMPANION_VERSION="${VERSION}"
-          ./scripts/package-desktop.sh --out dist/desktop
+          ./scripts/package-desktop.sh --binaries-from dist/sidecars --out dist/desktop
           node -e 'console.log(JSON.stringify({ platform: "darwin-arm64", version: process.env.VERSION, commit: process.env.SHORT_SHA, built_at: process.env.BUILT_AT }, null, 2))' \
             > dist/desktop/build-meta-darwin-arm64.json
 
@@ -365,6 +419,12 @@ jobs:
             libssl-dev \
             patchelf
 
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -385,7 +445,38 @@ jobs:
         with:
           node-version: "22"
           cache: pnpm
-          cache-dependency-path: desktop/pnpm-lock.yaml
+
+      - name: Install workspace dependencies & build embedded Web UI
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm --dir web build
+
+      - name: Build bundled Linux sidecars (hydra-hub, hydra-agent-server, hydra)
+        env:
+          VERSION: ${{ needs.changes.outputs.build_version }}
+          BUILD_TIME: ${{ needs.changes.outputs.build_time }}
+        run: |
+          set -euo pipefail
+          COMMIT="$(git rev-parse HEAD)"
+          VERSION_PKG="github.com/66Ronghua99/Hydra/internal/version"
+          LDFLAGS="-s -w -X ${VERSION_PKG}.Version=${VERSION} -X ${VERSION_PKG}.Channel=dev -X ${VERSION_PKG}.Commit=${COMMIT} -X ${VERSION_PKG}.BuildTime=${BUILD_TIME}"
+
+          rm -rf dist/sidecars
+          mkdir -p dist/sidecars
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+            go build -trimpath -ldflags "${LDFLAGS}" \
+            -o dist/sidecars/hydra-hub-x86_64-unknown-linux-gnu ./cmd/hub
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+            go build -trimpath -ldflags "${LDFLAGS}" \
+            -o dist/sidecars/hydra-agent-server-x86_64-unknown-linux-gnu ./cmd/agent-server
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+            go build -trimpath -ldflags "${LDFLAGS}" \
+            -o dist/sidecars/hydra-x86_64-unknown-linux-gnu ./cmd/hydra
+          chmod 0755 dist/sidecars/*
+          dist/sidecars/hydra-hub-x86_64-unknown-linux-gnu version
+          dist/sidecars/hydra-agent-server-x86_64-unknown-linux-gnu version
+          dist/sidecars/hydra-x86_64-unknown-linux-gnu version
 
       - name: Install desktop dependencies
         run: pnpm --dir desktop install --frozen-lockfile
@@ -408,16 +499,16 @@ jobs:
           HYDRA_COMPANION_COMMIT: ${{ github.sha }}
         run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
 
-      - name: Package desktop companion (linux-amd64)
+      - name: Package self-contained desktop companion (linux-amd64)
         env:
           HYDRA_COMPANION_COMMIT: ${{ github.sha }}
+          SHORT_SHA: ${{ needs.changes.outputs.short_sha }}
+          VERSION: ${{ needs.changes.outputs.build_version }}
+          BUILT_AT: ${{ needs.changes.outputs.build_time }}
         run: |
           set -euo pipefail
-          export SHORT_SHA="$(git rev-parse --short=7 HEAD)"
-          export VERSION="dev-$(date -u +%Y%m%d)-${SHORT_SHA}"
-          export BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           export HYDRA_COMPANION_VERSION="${VERSION}"
-          ./scripts/package-desktop.sh --out dist/desktop
+          ./scripts/package-desktop.sh --binaries-from dist/sidecars --out dist/desktop
           node -e 'console.log(JSON.stringify({ platform: "linux-amd64", version: process.env.VERSION, commit: process.env.SHORT_SHA, built_at: process.env.BUILT_AT }, null, 2))' \
             > dist/desktop/build-meta-linux-amd64.json
 
@@ -502,12 +593,12 @@ jobs:
             ./cmd/hub/...
 
       - name: Build bundled Windows sidecars (hydra-hub & hydra-agent-server)
+        env:
+          VERSION: ${{ needs.changes.outputs.build_version }}
+          BUILD_TIME: ${{ needs.changes.outputs.build_time }}
         run: |
           set -euo pipefail
           COMMIT="$(git rev-parse HEAD)"
-          SHORT_SHA="${COMMIT:0:7}"
-          VERSION="dev-$(date -u +%Y%m%d)-${SHORT_SHA}"
-          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           VERSION_PKG="github.com/66Ronghua99/Hydra/internal/version"
           LDFLAGS="-s -w -X ${VERSION_PKG}.Version=${VERSION} -X ${VERSION_PKG}.Channel=dev -X ${VERSION_PKG}.Commit=${COMMIT} -X ${VERSION_PKG}.BuildTime=${BUILD_TIME}"
 
@@ -545,11 +636,11 @@ jobs:
       - name: Package self-contained Windows NSIS installer
         env:
           HYDRA_COMPANION_COMMIT: ${{ github.sha }}
+          SHORT_SHA: ${{ needs.changes.outputs.short_sha }}
+          VERSION: ${{ needs.changes.outputs.build_version }}
+          BUILT_AT: ${{ needs.changes.outputs.build_time }}
         run: |
           set -euo pipefail
-          export SHORT_SHA="$(git rev-parse --short=7 HEAD)"
-          export VERSION="dev-$(date -u +%Y%m%d)-${SHORT_SHA}"
-          export BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           export HYDRA_COMPANION_VERSION="${VERSION}"
           ./scripts/package-desktop.sh --out dist/desktop
           node -e 'console.log(JSON.stringify({ platform: "windows-amd64", version: process.env.VERSION, commit: process.env.SHORT_SHA, built_at: process.env.BUILT_AT }, null, 2))' \
@@ -603,10 +694,10 @@ jobs:
         id: build
         env:
           REPO_SLUG: ${{ github.repository }}
+          VERSION: ${{ needs.changes.outputs.build_version }}
+          HYDRA_BUILD_TIME: ${{ needs.changes.outputs.build_time }}
         run: |
           set -euo pipefail
-          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
-          VERSION="dev-$(date -u +%Y%m%d)-${SHORT_SHA}"
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
           ./scripts/build-release.sh \
             --channel dev \
