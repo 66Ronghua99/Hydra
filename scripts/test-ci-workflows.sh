@@ -42,19 +42,11 @@ ci_push_branches = ci_on.dig("push", "branches") || []
 raise "ci.yml must only push-trigger on [main], got #{ci_push_branches.inspect}" unless ci_push_branches == ["main"]
 
 raise "dev-build.yml must NOT trigger on push" if dev_on.key?("push")
-crons = (dev_on["schedule"] || []).map { |e| e["cron"] }
-raise "dev-build.yml missing daily 0 19 * * * cron, got #{crons.inspect}" unless crons == ["0 19 * * *"]
+raise "dev-build.yml must NOT trigger on schedule (driven by workflow_dispatch / Hydra local bot)" if dev_on.key?("schedule")
+raise "dev-build.yml must trigger on workflow_dispatch" unless dev_on.key?("workflow_dispatch")
 run_ver = dev_on.dig("workflow_dispatch", "inputs", "run_verification")
 raise "dev-build.yml missing boolean run_verification input default false" unless run_ver && run_ver["type"] == "boolean" && run_ver["default"] == false
 raise "dev-build.yml missing workflow-level concurrency cancel-in-progress=false" unless dev.dig("concurrency", "cancel-in-progress") == false
-
-dev["jobs"].each do |job_name, job|
-  (job["steps"] || []).each do |step|
-    next unless step["uses"].to_s.start_with?("actions/checkout@")
-    ref_expr = step.dig("with", "ref").to_s
-    raise "dev-build.yml job #{job_name} checkout missing schedule ref: dev guard" unless ref_expr.include?("schedule") && ref_expr.include?("'dev'")
-  end
-end
 
 %w[publish-dev publish-dev-desktop].each do |pub_job|
   cond = dev.dig("jobs", pub_job, "if").to_s
@@ -77,16 +69,11 @@ dev_on = dev.get("on") or dev.get(True) or {}
 assert "pull_request" in ci_on, "ci.yml missing pull_request trigger"
 assert ci_on.get("push", {}).get("branches") == ["main"], f"unexpected ci push branches: {ci_on.get('push')}"
 assert "push" not in dev_on, "dev-build.yml must NOT trigger on push"
-assert [e.get("cron") for e in (dev_on.get("schedule") or [])] == ["0 19 * * *"]
+assert "schedule" not in dev_on, "dev-build.yml must NOT trigger on schedule"
+assert "workflow_dispatch" in dev_on, "dev-build.yml must trigger on workflow_dispatch"
 run_ver = dev_on.get("workflow_dispatch", {}).get("inputs", {}).get("run_verification", {})
 assert run_ver.get("type") == "boolean" and run_ver.get("default") is False
 assert dev.get("concurrency", {}).get("cancel-in-progress") is False
-
-for job_name, job in dev.get("jobs", {}).items():
-    for step in job.get("steps") or []:
-        if str(step.get("uses", "")).startswith("actions/checkout@"):
-            ref_expr = str((step.get("with") or {}).get("ref", ""))
-            assert "schedule" in ref_expr and "'dev'" in ref_expr, f"missing schedule ref guard in {job_name}"
 
 for pub_job in ("publish-dev", "publish-dev-desktop"):
     cond = str(dev.get("jobs", {}).get(pub_job, {}).get("if", ""))
