@@ -10,7 +10,7 @@ export const ZH_CN_ONBOARDING: Record<keyof typeof EN_ONBOARDING, string> = {
   "guide.prev": "上一步",
   "guide.next": "下一步",
   "guide.finish": "完成",
-  "guide.keyboardHint": "Esc 退出 · ← → 切换",
+  "guide.keyboardHint": "← → · Esc",
   "guide.machineOfflineHint": "请先接入至少一台在线机器，即可新建会话。",
 
   // Step 1: Welcome

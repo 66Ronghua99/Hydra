@@ -7,6 +7,9 @@ import {
   type TourRect,
 } from "./tourPosition.js";
 
+const useIsomorphicLayoutEffect =
+  typeof window !== "undefined" ? useLayoutEffect : useEffect;
+
 export interface SpotlightTourBullet {
   label: string;
   detail: string;
@@ -169,10 +172,10 @@ export function SpotlightTour({
     if (!el) return;
     const r = el.getBoundingClientRect();
     if (r.width <= 0 || r.height <= 0) return;
+    const width = Math.ceil(r.width);
+    const height = Math.ceil(r.height);
     setBubbleSize((prev) =>
-      Math.abs(prev.width - r.width) < 1 && Math.abs(prev.height - r.height) < 1
-        ? prev
-        : { width: Math.round(r.width), height: Math.round(r.height) }
+      prev.width === width && prev.height === height ? prev : { width, height }
     );
   }, []);
 
@@ -191,8 +194,10 @@ export function SpotlightTour({
     measureBubble();
   }, [safeIndex, measureBubble]);
 
-  // Step transition lifecycle: beforeEnter -> double-rAF + up to 300ms target probe -> scrollIntoView -> observers.
-  useEffect(() => {
+  // Step transition lifecycle: run beforeEnter and measure synchronously before paint whenever
+  // the target already exists in DOM (eliminating 2-frame stale coordinates), falling back to
+  // rAF + 300ms probing only for async beforeEnter hooks or lazy-mounted targets.
+  useIsomorphicLayoutEffect(() => {
     const step = stepsRef.current[safeIndex];
     if (!step) return;
     onStepChangeRef.current?.(safeIndex, step);
@@ -212,8 +217,10 @@ export function SpotlightTour({
 
     const bindTargetElement = (el: HTMLElement | null) => {
       targetElRef.current = el;
+      setViewport(readViewport());
       if (!el) {
         setTargetRect(null);
+        measureBubble();
         return;
       }
       const rect = el.getBoundingClientRect();
@@ -231,6 +238,7 @@ export function SpotlightTour({
         }
       }
       setTargetRect(toTourRect(el));
+      measureBubble();
       if (typeof ResizeObserver !== "undefined") {
         targetObserver?.disconnect();
         targetObserver = new ResizeObserver(() => {
@@ -246,16 +254,15 @@ export function SpotlightTour({
       if (cancelled) return;
       if (!step.target) {
         bindTargetElement(null);
-        measureBubble();
         return;
       }
       const immediate = resolveTourTargetElement(step.target);
       if (immediate) {
         bindTargetElement(immediate);
-        measureBubble();
         return;
       }
       setTargetRect(null);
+      measureBubble();
       const startedAt = Date.now();
       probeTimer = setInterval(() => {
         if (cancelled) {
@@ -266,32 +273,61 @@ export function SpotlightTour({
         if (found) {
           cleanupProbe();
           bindTargetElement(found);
-          measureBubble();
           return;
         }
         if (Date.now() - startedAt >= TARGET_PROBE_TIMEOUT_MS) {
           cleanupProbe();
           bindTargetElement(null);
-          measureBubble();
         }
       }, TARGET_PROBE_INTERVAL_MS);
     };
 
-    void Promise.resolve(step.beforeEnter?.())
-      .catch(() => {})
-      .then(() => {
-        if (cancelled) return;
-        if (typeof requestAnimationFrame === "function") {
-          raf1 = requestAnimationFrame(() => {
-            if (cancelled) return;
-            raf2 = requestAnimationFrame(() => {
-              startProbing();
+    let beforeResult: void | Promise<void>;
+    try {
+      beforeResult = step.beforeEnter?.();
+    } catch {
+      beforeResult = undefined;
+    }
+
+    const isThenable =
+      beforeResult !== null &&
+      beforeResult !== undefined &&
+      typeof (beforeResult as PromiseLike<void>).then === "function";
+
+    if (isThenable) {
+      void Promise.resolve(beforeResult)
+        .catch(() => {})
+        .then(() => {
+          if (cancelled) return;
+          if (typeof requestAnimationFrame === "function") {
+            raf1 = requestAnimationFrame(() => {
+              if (!cancelled) startProbing();
             });
+          } else {
+            startProbing();
+          }
+        });
+    } else {
+      // Synchronous beforeEnter (or none): measure bubble & target immediately before paint!
+      startProbing();
+      // Re-measure once after next frame in case beforeEnter expanded a sidebar or switched a tab.
+      if (typeof requestAnimationFrame === "function") {
+        raf1 = requestAnimationFrame(() => {
+          if (cancelled) return;
+          raf2 = requestAnimationFrame(() => {
+            if (!cancelled) {
+              if (step.target && !targetElRef.current) {
+                const late = resolveTourTargetElement(step.target);
+                if (late) bindTargetElement(late);
+              } else if (targetElRef.current) {
+                setTargetRect(toTourRect(targetElRef.current));
+              }
+              measureBubble();
+            }
           });
-        } else {
-          startProbing();
-        }
-      });
+        });
+      }
+    }
 
     return () => {
       cancelled = true;
@@ -303,9 +339,17 @@ export function SpotlightTour({
   }, [safeIndex, measureBubble]);
 
   // Keep bubble & spotlight live on window resize, capture-phase scroll, and bubble content resize.
-  useLayoutEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     measureBubble();
-  }, [safeIndex, measureBubble]);
+  }, [
+    safeIndex,
+    currentStep?.title,
+    currentStep?.body,
+    currentStep?.bullets?.length,
+    currentStep?.footnote,
+    currentStep?.quickCta?.label,
+    measureBubble,
+  ]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -438,12 +482,12 @@ export function SpotlightTour({
         />
       </svg>
 
-      {/* Spotlight highlight ring */}
+      {/* Spotlight highlight ring (strictly frame-synced with SVG mask cutout — zero lagging transition) */}
       {spot && (
         <div
           aria-hidden="true"
           data-testid="tour-spotlight-ring"
-          className="fixed pointer-events-none border-2 border-accent transition-all duration-200"
+          className="fixed pointer-events-none border-2 border-accent"
           style={{
             left: spot.left,
             top: spot.top,
@@ -456,7 +500,7 @@ export function SpotlightTour({
         />
       )}
 
-      {/* Floating Coachmark Bubble */}
+      {/* Floating Coachmark Bubble (zero left/top lag so height changes never overflow viewport bottom) */}
       <div
         ref={bubbleRef}
         role="dialog"
@@ -472,7 +516,7 @@ export function SpotlightTour({
           width: layout.width,
           maxHeight: Math.max(180, viewport.height - 24),
         }}
-        className="fixed rounded-2xl border border-line bg-surface text-fg shadow-2xl flex flex-col select-text transition-[left,top] duration-200"
+        className="fixed rounded-2xl border border-line bg-surface text-fg shadow-2xl flex flex-col select-text"
       >
         {/* Directional pointer arrow */}
         {layout.arrowSide && arrowStyle && (
@@ -599,7 +643,10 @@ export function SpotlightTour({
               {labels.skip}
             </button>
             {labels.keyboardHint && (
-              <span className="hidden sm:inline text-[10.5px] text-fg-faint truncate">
+              <span
+                data-testid="tour-keyboard-hint"
+                className="hidden sm:inline text-[10.5px] text-fg-faint whitespace-nowrap shrink-0"
+              >
                 {labels.keyboardHint}
               </span>
             )}

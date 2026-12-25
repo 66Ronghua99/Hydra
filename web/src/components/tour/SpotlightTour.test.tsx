@@ -7,6 +7,7 @@ import {
   type SpotlightTourLabels,
   type SpotlightTourStep,
 } from "./SpotlightTour.js";
+import { computeBubbleLayout } from "./tourPosition.js";
 
 const LABELS: SpotlightTourLabels = {
   stepProgress: (current, total) => `Step ${current} / ${total}`,
@@ -16,7 +17,7 @@ const LABELS: SpotlightTourLabels = {
   finish: "Finish",
   closeAria: "Close tour",
   dotsAria: "Tour steps",
-  keyboardHint: "Esc to exit · ← → to step",
+  keyboardHint: "← → · Esc",
 };
 
 const STEPS: SpotlightTourStep[] = [
@@ -97,5 +98,54 @@ describe("SpotlightTour", () => {
     expect(html).toContain('data-testid="tour-prev-btn"');
     expect(html).toContain('data-testid="tour-finish-btn"');
     expect(html).not.toContain('data-testid="tour-next-btn"');
+  });
+
+  it("renders bubble without lagging position transitions and keeps compact non-truncating keyboard hint", () => {
+    const html = renderToStaticMarkup(
+      <SpotlightTour
+        steps={STEPS}
+        initialStep={0}
+        labels={LABELS}
+        onComplete={() => {}}
+        onSkip={() => {}}
+      />
+    );
+
+    // No lagging left/top transition on the bubble (prevents viewport overflow when step height grows)
+    expect(html).not.toContain("transition-[left,top]");
+    expect(html).not.toContain("transition-all duration-200");
+    // Compact keyboard hint never uses truncate
+    expect(html).toContain('data-testid="tour-keyboard-hint"');
+    expect(html).toContain("← → · Esc");
+    expect(html).toContain("whitespace-nowrap");
+    expect(html).not.toContain("truncate");
+  });
+
+  it("keeps mobile 390x844 bubble strictly inside viewport above bottom nav when height grows across steps", () => {
+    const bottomNavTarget = { top: 788, left: 195, width: 97, height: 56 };
+    const viewport = { width: 390, height: 844 };
+
+    // Step 4 (shorter bubble, no Quick CTA)
+    const step4 = computeBubbleLayout({
+      targetRect: bottomNavTarget,
+      bubbleSize: { width: 366, height: 220 },
+      viewport,
+      preferredPlacement: "top",
+    });
+    expect(step4.y).toBeGreaterThanOrEqual(12);
+    expect(step4.y + 220).toBeLessThanOrEqual(step4.spotlightRect!.top);
+
+    // Step 5 (taller bubble with Quick CTA)
+    const step5 = computeBubbleLayout({
+      targetRect: bottomNavTarget,
+      bubbleSize: { width: 366, height: 340 },
+      viewport,
+      preferredPlacement: "top",
+    });
+    expect(step5.mode).toBe("mobile-edge");
+    expect(step5.placement).toBe("top");
+    expect(step5.y).toBeGreaterThanOrEqual(12);
+    expect(step5.y + 340).toBeLessThanOrEqual(viewport.height - 12);
+    expect(step5.y + 340).toBeLessThanOrEqual(step5.spotlightRect!.top);
   });
 });

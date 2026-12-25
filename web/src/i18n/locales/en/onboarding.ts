@@ -8,7 +8,7 @@ export const EN_ONBOARDING = {
   "guide.prev": "Back",
   "guide.next": "Next",
   "guide.finish": "Finish",
-  "guide.keyboardHint": "Esc to exit · ← → to step",
+  "guide.keyboardHint": "← → · Esc",
   "guide.machineOfflineHint": "Connect an online machine first to start a new session.",
 
   // Step 1: Welcome

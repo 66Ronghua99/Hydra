@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  attachTourHashChangeListener,
   capturePendingTourHandoffFromLocation,
   clearPendingTourHandoff,
   DASHBOARD_GUIDE_CURRENT_VERSION,
@@ -157,5 +158,59 @@ describe("onboardingGuideStorage (v2 + Companion -> Hub handoff)", () => {
 
     clearPendingTourHandoff(sessionStore);
     expect(hasPendingTourHandoff(sessionStore)).toBe(false);
+  });
+
+  it("handles same-page hashchange to /#tour=1, scrubs hash, persists marker, and cleans up listener", () => {
+    const listeners = new Map<string, Set<EventListenerOrEventListenerObject>>();
+    const location = { pathname: "/", search: "", hash: "" };
+    const replaceState = vi.fn((_data: unknown, _unused: string, url?: string | URL | null) => {
+      const next = String(url ?? "");
+      const hashIdx = next.indexOf("#");
+      location.hash = hashIdx >= 0 ? next.slice(hashIdx) : "";
+    });
+    const fakeWin = {
+      location,
+      history: { replaceState },
+      addEventListener(type: string, listener: EventListenerOrEventListenerObject) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type)!.add(listener);
+      },
+      removeEventListener(type: string, listener: EventListenerOrEventListenerObject) {
+        listeners.get(type)?.delete(listener);
+      },
+    } as unknown as Pick<
+      Window,
+      "addEventListener" | "removeEventListener" | "location" | "history"
+    >;
+
+    const emitHashChange = (nextHash: string) => {
+      location.hash = nextHash;
+      for (const fn of listeners.get("hashchange") ?? []) {
+        if (typeof fn === "function") fn(new Event("hashchange"));
+      }
+    };
+
+    const sessionStore = createMemoryStorage();
+    const onTourRequested = vi.fn();
+    const detach = attachTourHashChangeListener(onTourRequested, fakeWin, sessionStore);
+
+    // Unrelated hash must not trigger tour handoff
+    emitHashChange("#tasks");
+    expect(onTourRequested).not.toHaveBeenCalled();
+    expect(replaceState).not.toHaveBeenCalled();
+    expect(hasPendingTourHandoff(sessionStore)).toBe(false);
+
+    // Same-page navigation to /#tour=1 scrubs hash, writes session marker, and notifies caller
+    emitHashChange("#tour=1");
+    expect(onTourRequested).toHaveBeenCalledTimes(1);
+    expect(replaceState).toHaveBeenCalledWith(null, "", "/");
+    expect(location.hash).toBe("");
+    expect(hasPendingTourHandoff(sessionStore)).toBe(true);
+
+    // Detaching removes the listener cleanly
+    detach();
+    emitHashChange("#tour=1");
+    expect(onTourRequested).toHaveBeenCalledTimes(1);
+    expect(listeners.get("hashchange")?.size ?? 0).toBe(0);
   });
 });

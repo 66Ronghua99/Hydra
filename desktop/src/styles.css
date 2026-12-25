@@ -733,11 +733,6 @@ select {
     0 0 0 4px color-mix(in srgb, var(--primary) 24%, transparent),
     0 8px 24px rgba(15, 23, 42, 0.28);
   pointer-events: none;
-  transition:
-    left 0.16s ease,
-    top 0.16s ease,
-    width 0.16s ease,
-    height 0.16s ease;
 }
 
 .tour-bubble {

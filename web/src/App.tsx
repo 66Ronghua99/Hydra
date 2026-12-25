@@ -19,6 +19,7 @@ import { TaskApprovalToast, type TaskApprovalToastItem } from "./components/Task
 import { EnrollMachineModal, type EnrollModalState } from "./components/EnrollMachineModal.js";
 import { DashboardSpotlightTour } from "./components/tour/DashboardSpotlightTour.js";
 import {
+  attachTourHashChangeListener,
   capturePendingTourHandoffFromLocation,
   clearPendingTourHandoff,
   loadDashboardGuideSeenVersion,
@@ -526,6 +527,14 @@ export function App() {
     }
     setGuideOpen(true);
   }, [backFromSession, setCoworkersMobileImmersive, closeProject]);
+
+  // Listen for same-page hashchange navigations to `/#tour=1` (e.g. Companion handoff into an already-open tab).
+  useEffect(() => {
+    return attachTourHashChangeListener(() => {
+      setGuideDismissedInSession(false);
+      setPendingTourHandoff(true);
+    });
+  }, []);
 
   // First-time Dashboard interactive tour auto-open gate + Companion `/#tour=1` handoff.
   useEffect(() => {

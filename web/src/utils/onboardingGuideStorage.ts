@@ -159,6 +159,38 @@ export function capturePendingTourHandoffFromLocation(
   return hasPendingTourHandoff(store);
 }
 
+/**
+ * Listens for same-page `hashchange` navigations to `/#tour=1` (e.g. Companion opening
+ * an already-loaded Hub tab or Playwright `page.goto("${hubUrl}/#tour=1")`), scrubs the
+ * hash immediately via `replaceState`, persists the transient session marker, and notifies
+ * the caller so the interactive tour launches once auth & modal gates allow.
+ */
+export function attachTourHashChangeListener(
+  onTourRequested: () => void,
+  win?: Pick<Window, "addEventListener" | "removeEventListener" | "location" | "history"> | null,
+  sessionStore?: Pick<Storage, "getItem" | "setItem"> | null
+): () => void {
+  const targetWin = win === undefined ? (typeof window !== "undefined" ? window : null) : win;
+  if (!targetWin) return () => {};
+
+  const handleHashChange = () => {
+    if (!hasTourHashParam(targetWin.location.hash)) return;
+    const captured = capturePendingTourHandoffFromLocation(
+      targetWin.location,
+      targetWin.history,
+      sessionStore
+    );
+    if (captured) {
+      onTourRequested();
+    }
+  };
+
+  targetWin.addEventListener("hashchange", handleHashChange);
+  return () => {
+    targetWin.removeEventListener("hashchange", handleHashChange);
+  };
+}
+
 export interface DashboardGuideAutoOpenState {
   checkedAuth: boolean;
   authenticated: boolean;
