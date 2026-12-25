@@ -72,6 +72,7 @@ func newFullStackRawFileEnv(t *testing.T) (*testHubEnv, string, string, string) 
 	rt := NewRouter(st, authSvc, disp, srv.URL)
 	rt.RegisterRoutes(mux)
 	secHandler, err := security.Wrap(security.Config{
+		Addr:          srv.Listener.Addr().String(),
 		PublicURL:     srv.URL,
 		SecureCookies: false,
 	}, compress.Wrap(mux))

@@ -8,9 +8,11 @@ import (
 	"reflect"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/crypto"
 )
@@ -768,5 +770,214 @@ func TestOpenRejectsSymlinkSidecarsAndRestrictsWAL(t *testing.T) {
 				t.Fatalf("expected %s mode 0600, got %04o", suffix, perm)
 			}
 		}
+	}
+}
+
+func TestPrunePairingTokens(t *testing.T) {
+	s := openTestStore(t)
+
+	usedHash := crypto.HashToken("actrl_pair_used")
+	expiredHash := crypto.HashToken("actrl_pair_expired")
+	boundaryHash := crypto.HashToken("actrl_pair_boundary")
+	activeHash := crypto.HashToken("actrl_pair_active")
+
+	if err := s.CreatePairingToken(usedHash, 2000); err != nil {
+		t.Fatalf("CreatePairingToken used: %v", err)
+	}
+	if ok, err := s.ConsumePairingToken(usedHash, 1500); err != nil || !ok {
+		t.Fatalf("ConsumePairingToken used: got (%v, %v)", ok, err)
+	}
+	if err := s.CreatePairingToken(expiredHash, 1499); err != nil {
+		t.Fatalf("CreatePairingToken expired: %v", err)
+	}
+	if err := s.CreatePairingToken(boundaryHash, 1500); err != nil {
+		t.Fatalf("CreatePairingToken boundary: %v", err)
+	}
+	if err := s.CreatePairingToken(activeHash, 1600); err != nil {
+		t.Fatalf("CreatePairingToken active: %v", err)
+	}
+
+	deleted, err := s.PrunePairingTokens(1500)
+	if err != nil {
+		t.Fatalf("PrunePairingTokens: %v", err)
+	}
+	if deleted != 2 {
+		t.Fatalf("PrunePairingTokens deleted = %d, want 2", deleted)
+	}
+
+	// Boundary and active tokens must remain intact and consumable once.
+	if ok, err := s.ConsumePairingToken(boundaryHash, 1500); err != nil || !ok {
+		t.Fatalf("boundary token should remain consumable after prune, got (%v, %v)", ok, err)
+	}
+	if ok, err := s.ConsumePairingToken(activeHash, 1500); err != nil || !ok {
+		t.Fatalf("active token should remain consumable after prune, got (%v, %v)", ok, err)
+	}
+}
+
+func TestOpenExistingFailClosed(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Nonexistent path fails closed and NEVER creates hub.db.
+	missingPath := filepath.Join(dir, "missing.db")
+	if s, err := OpenExisting(missingPath); err == nil {
+		_ = s.Close()
+		t.Fatalf("expected OpenExisting on missing file to fail")
+	}
+	if _, err := os.Lstat(missingPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("OpenExisting must not create missing db file, stat err=%v", err)
+	}
+
+	// 2. Empty 0-byte file fails closed.
+	emptyPath := filepath.Join(dir, "empty.db")
+	if err := os.WriteFile(emptyPath, nil, 0o600); err != nil {
+		t.Fatalf("WriteFile empty: %v", err)
+	}
+	if s, err := OpenExisting(emptyPath); err == nil {
+		_ = s.Close()
+		t.Fatalf("expected OpenExisting on empty file to fail")
+	}
+
+	// 3. Directory fails closed.
+	subDir := filepath.Join(dir, "adir")
+	if err := os.MkdirAll(subDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if s, err := OpenExisting(subDir); err == nil {
+		_ = s.Close()
+		t.Fatalf("expected OpenExisting on directory to fail")
+	}
+
+	// 4. Non-file SQLite specs (:memory:, file:) fail closed.
+	for _, spec := range []string{"", "   ", ":memory:", "file:test.db?mode=memory"} {
+		if s, err := OpenExisting(spec); err == nil {
+			_ = s.Close()
+			t.Fatalf("expected OpenExisting(%q) to fail", spec)
+		}
+	}
+
+	// 5. Symlink DB and symlink sidecars fail closed on Unix.
+	if runtime.GOOS != "windows" {
+		realPath := filepath.Join(dir, "real.db")
+		s, err := Open(realPath)
+		if err != nil {
+			t.Fatalf("Open real: %v", err)
+		}
+		_ = s.Close()
+
+		linkPath := filepath.Join(dir, "link.db")
+		if err := os.Symlink(realPath, linkPath); err != nil {
+			t.Fatalf("Symlink db: %v", err)
+		}
+		if s, err := OpenExisting(linkPath); err == nil {
+			_ = s.Close()
+			t.Fatalf("expected OpenExisting on symlink db to fail")
+		}
+
+		decoy := filepath.Join(dir, "decoy.txt")
+		if err := os.WriteFile(decoy, []byte("x"), 0o600); err != nil {
+			t.Fatalf("WriteFile decoy: %v", err)
+		}
+		if err := os.Symlink(decoy, realPath+"-wal"); err != nil {
+			t.Fatalf("Symlink -wal: %v", err)
+		}
+		if s, err := OpenExisting(realPath); err == nil {
+			_ = s.Close()
+			t.Fatalf("expected OpenExisting with symlink -wal to fail")
+		}
+	}
+}
+
+func TestWALConcurrentPairingTokenWriteAndImmediateConsume(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "hub.db")
+
+	// Simulate a live Hub process holding an open WAL store.
+	hubStore, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open hubStore: %v", err)
+	}
+	defer hubStore.Close()
+
+	var busyTimeout int
+	if err := hubStore.db.QueryRow(`PRAGMA busy_timeout`).Scan(&busyTimeout); err != nil {
+		t.Fatalf("PRAGMA busy_timeout: %v", err)
+	}
+	if busyTimeout != 5000 {
+		t.Fatalf("busy_timeout = %d, want 5000", busyTimeout)
+	}
+	var journalMode string
+	if err := hubStore.db.QueryRow(`PRAGMA journal_mode`).Scan(&journalMode); err != nil {
+		t.Fatalf("PRAGMA journal_mode: %v", err)
+	}
+	if !strings.EqualFold(journalMode, "wal") {
+		t.Fatalf("journal_mode = %q, want wal", journalMode)
+	}
+
+	if err := hubStore.InitOwner(validOwnerAuth(nil)); err != nil {
+		t.Fatalf("InitOwner: %v", err)
+	}
+
+	// Hold a brief write transaction on the live Hub connection so the second
+	// store must genuinely wait via busy_timeout (set BEFORE journal_mode=WAL)
+	// rather than failing immediately with SQLITE_BUSY.
+	tx, err := hubStore.db.Begin()
+	if err != nil {
+		t.Fatalf("Begin tx on hubStore: %v", err)
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO audit_logs (actor, event, detail, ip, created_at) VALUES (?, ?, ?, ?, ?)`,
+		"hub", "concurrent_write_probe", "hold_lock", "127.0.0.1", time.Now().Unix(),
+	); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx insert: %v", err)
+	}
+
+	releaseDone := make(chan error, 1)
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		releaseDone <- tx.Commit()
+	}()
+
+	// Concurrently open a second Store handle (simulating `hub pair-local`),
+	// prune + write a pairing token + audit log, and close cleanly.
+	now := time.Now().Unix()
+	tokenHash := crypto.HashToken("actrl_pair_live_wal_concurrent")
+
+	cliStore, err := OpenExisting(dbPath)
+	if err != nil {
+		_ = <-releaseDone
+		t.Fatalf("OpenExisting while hubStore holds write tx: %v", err)
+	}
+	if _, err := cliStore.PrunePairingTokens(now); err != nil {
+		_ = cliStore.Close()
+		_ = <-releaseDone
+		t.Fatalf("PrunePairingTokens: %v", err)
+	}
+	if err := cliStore.CreatePairingToken(tokenHash, now+120); err != nil {
+		_ = cliStore.Close()
+		_ = <-releaseDone
+		t.Fatalf("CreatePairingToken: %v", err)
+	}
+	if err := cliStore.AppendAudit("local-cli", "local_pairing_token_issued", "ttl=120s", "127.0.0.1"); err != nil {
+		_ = cliStore.Close()
+		_ = <-releaseDone
+		t.Fatalf("AppendAudit: %v", err)
+	}
+	if err := cliStore.Close(); err != nil {
+		_ = <-releaseDone
+		t.Fatalf("cliStore.Close: %v", err)
+	}
+	if commitErr := <-releaseDone; commitErr != nil {
+		t.Fatalf("hubStore tx.Commit: %v", commitErr)
+	}
+
+	// Live Hub store must immediately see and consume the pairing token once,
+	// and reject a replay attempt.
+	ok, err := hubStore.ConsumePairingToken(tokenHash, now)
+	if err != nil || !ok {
+		t.Fatalf("hubStore.ConsumePairingToken first attempt: got (%v, %v), want (true, nil)", ok, err)
+	}
+	okReplay, err := hubStore.ConsumePairingToken(tokenHash, now)
+	if err != nil || okReplay {
+		t.Fatalf("hubStore.ConsumePairingToken replay: got (%v, %v), want (false, nil)", okReplay, err)
 	}
 }

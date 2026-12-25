@@ -85,8 +85,9 @@ func (b *auditBudget) allow() bool {
 }
 
 type compiledConfig struct {
-	tailscaleServe bool
-	allowFunnel    bool
+	tailscaleServe    bool
+	allowFunnel       bool
+	localLoopbackHTTP bool
 
 	publicScheme     string
 	publicHostNorm   string
@@ -163,21 +164,44 @@ func compileConfig(cfg Config) (*compiledConfig, error) {
 		return nil, fmt.Errorf("invalid --public-url host %q", pubU.Host)
 	}
 
-	var listenPort string
-	if strings.TrimSpace(cfg.Addr) != "" {
-		lHost, lPort, splitErr := net.SplitHostPort(strings.TrimSpace(cfg.Addr))
-		if splitErr != nil || strings.TrimSpace(lPort) == "" {
+	pubIsLoopback := isLoopbackHostString(pubHostname)
+	isLocalHTTPOrInsecure := !cfg.TailscaleServe && (!cfg.SecureCookies || scheme == "http")
+
+	var listenHost, listenPort string
+	rawAddr := strings.TrimSpace(cfg.Addr)
+	if rawAddr != "" {
+		if hasControlChars(rawAddr) {
+			return nil, fmt.Errorf("invalid --addr: contains control characters")
+		}
+		lHost, lPort, splitErr := net.SplitHostPort(rawAddr)
+		if splitErr != nil {
 			if cfg.TailscaleServe {
 				return nil, fmt.Errorf("--tailscale-serve requires a valid loopback --addr (got %q)", cfg.Addr)
 			}
+			if isLocalHTTPOrInsecure {
+				return nil, fmt.Errorf("local loopback HTTP mode requires a valid loopback --addr (got %q)", cfg.Addr)
+			}
 		} else {
-			listenPort = strings.TrimSpace(lPort)
-			if cfg.TailscaleServe && !isLoopbackHostString(lHost) {
-				return nil, fmt.Errorf("--tailscale-serve requires --addr to bind loopback only (127.0.0.1, ::1, or localhost), got %q", cfg.Addr)
+			lPort = strings.TrimSpace(lPort)
+			if validPort, portOK := parseValidPort(lPort); !portOK {
+				if cfg.TailscaleServe {
+					return nil, fmt.Errorf("--tailscale-serve requires a valid loopback --addr port 1..65535 (got %q)", cfg.Addr)
+				}
+				if isLocalHTTPOrInsecure {
+					return nil, fmt.Errorf("local loopback HTTP mode requires a valid loopback --addr port 1..65535 (got %q)", cfg.Addr)
+				}
+			} else {
+				listenHost = strings.TrimSpace(lHost)
+				listenPort = validPort
+				if cfg.TailscaleServe && !isLoopbackHostString(listenHost) {
+					return nil, fmt.Errorf("--tailscale-serve requires --addr to bind loopback only (127.0.0.1, ::1, or localhost), got %q", cfg.Addr)
+				}
 			}
 		}
 	} else if cfg.TailscaleServe {
 		return nil, fmt.Errorf("--tailscale-serve requires --addr to bind loopback only")
+	} else if isLocalHTTPOrInsecure {
+		return nil, fmt.Errorf("local loopback HTTP mode requires --addr to bind loopback only (127.0.0.1:<port>, [::1]:<port>, or localhost:<port>)")
 	}
 
 	if cfg.TailscaleServe {
@@ -186,6 +210,28 @@ func compileConfig(cfg Config) (*compiledConfig, error) {
 		}
 		if !cfg.SecureCookies {
 			return nil, fmt.Errorf("--tailscale-serve requires --secure-cookies=true")
+		}
+	}
+
+	// Security Invariant [LM-HUB-1]: When not running behind --tailscale-serve,
+	// insecure cookies (--secure-cookies=false) or plaintext http:// --public-url
+	// are strictly confined to local loopback with matching listen/public ports,
+	// --allow-funnel=false, and no Tailscale user allowlist.
+	if isLocalHTTPOrInsecure {
+		if listenPort == "" || !isLoopbackHostString(listenHost) {
+			return nil, fmt.Errorf("local loopback HTTP mode requires --addr to bind loopback only (127.0.0.1:<port>, [::1]:<port>, or localhost:<port>), got %q", cfg.Addr)
+		}
+		if scheme != "http" {
+			return nil, fmt.Errorf("--secure-cookies=false requires an http:// loopback --public-url (got %q)", cfg.PublicURL)
+		}
+		if !pubIsLoopback {
+			return nil, fmt.Errorf("local loopback HTTP mode requires loopback --public-url host (127.0.0.1, ::1, or localhost), got %q", cfg.PublicURL)
+		}
+		if pubPort != listenPort {
+			return nil, fmt.Errorf("local loopback HTTP mode requires --public-url port (%s) to match --addr port (%s)", pubPort, listenPort)
+		}
+		if cfg.AllowFunnel {
+			return nil, fmt.Errorf("--allow-funnel cannot be enabled in local loopback HTTP mode")
 		}
 	}
 
@@ -210,18 +256,19 @@ func compileConfig(cfg Config) (*compiledConfig, error) {
 	}
 
 	return &compiledConfig{
-		tailscaleServe:   cfg.TailscaleServe,
-		allowFunnel:      cfg.AllowFunnel,
-		publicScheme:     scheme,
-		publicHostNorm:   pubHostNorm,
-		publicOrigin:     scheme + "://" + pubHostNorm,
-		publicIsLoopback: isLoopbackHostString(pubHostname),
-		publicPort:       pubPort,
-		listenPort:       listenPort,
-		allowedUsers:     allowedUsers,
-		audit:            cfg.Audit,
-		auditLimiter:     newAuditBudget(cfg.BlockedAuditLimit, cfg.BlockedAuditWindow, cfg.Now),
-		clientIP:         ipFn,
+		tailscaleServe:    cfg.TailscaleServe,
+		allowFunnel:       cfg.AllowFunnel,
+		localLoopbackHTTP: !cfg.TailscaleServe && pubIsLoopback && scheme == "http",
+		publicScheme:      scheme,
+		publicHostNorm:    pubHostNorm,
+		publicOrigin:      scheme + "://" + pubHostNorm,
+		publicIsLoopback:  pubIsLoopback,
+		publicPort:        pubPort,
+		listenPort:        listenPort,
+		allowedUsers:      allowedUsers,
+		audit:             cfg.Audit,
+		auditLimiter:      newAuditBudget(cfg.BlockedAuditLimit, cfg.BlockedAuditWindow, cfg.Now),
+		clientIP:          ipFn,
 	}, nil
 }
 
@@ -247,6 +294,13 @@ func Wrap(cfg Config, next http.Handler) (http.Handler, error) {
 		if !isHealthz && !cc.allowFunnel && hasAnyNonEmptyHeader(r.Header, "Tailscale-Funnel-Request") {
 			cc.recordBlockedAudit("funnel_blocked", "path="+sanitizeAuditField(r.URL.Path, maxAuditFieldBytes), r)
 			writeJSONError(w, http.StatusForbidden, "tailscale funnel requests are disabled")
+			return
+		}
+
+		// 1b. Local loopback HTTP mode peer-IP enforcement [LM-HUB-2]:
+		//     reject any non-loopback peer IP on all non-/healthz paths.
+		if cc.localLoopbackHTTP && !isHealthz && !IsLoopbackRemoteAddr(r.RemoteAddr) {
+			writeJSONError(w, http.StatusForbidden, "local loopback mode requires loopback peer")
 			return
 		}
 
@@ -667,6 +721,18 @@ func rawRemoteAddrHost(remoteAddr string) string {
 		return strings.Trim(trimmed, "[]")
 	}
 	return strings.Trim(strings.TrimSpace(host), "[]")
+}
+
+func parseValidPort(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	n, err := strconv.Atoi(trimmed)
+	if err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != trimmed {
+		return "", false
+	}
+	return trimmed, true
 }
 
 func defaultPortForScheme(scheme string) string {
