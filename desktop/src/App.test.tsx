@@ -1286,6 +1286,7 @@ describe("Hydra Desktop Companion v2 — State-Aware UI & Security Invariants", 
     );
     expect(htmlReady).toContain("https://hydra-mac.tail1234.ts.net");
     expect(htmlReady).toContain('data-testid="network-switch-serve-auth-banner"');
+    expect(htmlReady).not.toContain('data-testid="network-switch-error"');
     expect(htmlReady).toContain("https://login.tailscale.com/f/serve?node=n999");
     expect(htmlReady).toContain("Vault Passphrase");
 

@@ -341,7 +341,8 @@ export function NetworkModeSwitchModal({
 
       if (outcome.serveAuthUrl) {
         setServeAuthUrl(outcome.serveAuthUrl);
-        setError(outcome.error);
+        // Banner already displays `t.wizard.serveAuthRequired` + URL + Open button; avoid duplicate error alert.
+        setError(null);
         return;
       }
       if (!outcome.ok || !outcome.result) {

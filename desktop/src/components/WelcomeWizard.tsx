@@ -468,10 +468,14 @@ export function WelcomeWizard({
 
   // Auto-stage bundled binaries on macOS/Linux when entering the Local Standalone wizard (`[L-WIZ-2]`).
   useEffect(() => {
-    if (branch !== "local" || isManaged || (hubBin.installed && agentBin.installed)) {
-      return;
-    }
-    if (!snapshot.bundled_binaries_available) {
+    if (
+      branch !== "local" ||
+      isManaged ||
+      localStagedOk ||
+      (hubBin.installed && agentBin.installed) ||
+      !snapshot.bundled_binaries_available
+    ) {
+      setLocalStagingBins(false);
       return;
     }
     let active = true;
@@ -482,21 +486,26 @@ export function WelcomeWizard({
         if (!active) return;
         if (res.bundled_available) {
           setLocalStagedOk(true);
+          setLocalStagingBins(false);
           await onRefresh();
+        } else {
+          setLocalStagingBins(false);
         }
       })
       .catch((err) => {
-        if (active) setLocalStageError(String(err));
-      })
-      .finally(() => {
-        if (active) setLocalStagingBins(false);
+        if (active) {
+          setLocalStageError(String(err));
+          setLocalStagingBins(false);
+        }
       });
     return () => {
       active = false;
+      setLocalStagingBins(false);
     };
   }, [
     branch,
     isManaged,
+    localStagedOk,
     hubBin.installed,
     agentBin.installed,
     snapshot.bundled_binaries_available,
