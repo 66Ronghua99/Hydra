@@ -318,6 +318,7 @@ export function MobileAppShell({
                   vault={vault}
                   machines={machines}
                   selectedMachineId={activeMachineId}
+                  syncGeneration={syncGeneration}
                   onRequestUnlock={onRequestUnlock}
                   onNeedsYouCountChange={onActiveTasksNeedsYouCountChange}
                   onOpenMachineSettings={() => onOpenSettings("machine_skills")}

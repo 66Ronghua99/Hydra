@@ -36,6 +36,13 @@ import {
   ActionListMemoryCandidates,
   ActionListMemoryRevisions,
   ActionListTaskGroups,
+  ActionListTaskHubDrafts,
+  ActionGetTaskHubDraft,
+  ActionStartTaskHubDraft,
+  ActionCancelTaskHubDraft,
+  ActionRetryTaskHubDraft,
+  ActionApplyTaskHubDraft,
+  ActionDismissTaskHubDraft,
   ActionListWorkrooms,
   ActionPauseWorkroom,
   ActionPostWorkroomMessage,
@@ -68,6 +75,36 @@ import {
   EventSessionQueueUpdated,
   EventTaskAskOpened,
   EventTaskGroupUpdated,
+  EventTaskHubDraftJobUpdated,
+  TaskHubDraftModeBot,
+  TaskHubDraftModeTask,
+  TaskHubDraftModeWorkflow,
+  TaskHubDraftPhaseApplied,
+  TaskHubDraftPhaseApplying,
+  TaskHubDraftPhaseCancelled,
+  TaskHubDraftPhaseFailed,
+  TaskHubDraftPhaseGenerating,
+  TaskHubDraftPhaseInitializing,
+  TaskHubDraftPhaseQueued,
+  TaskHubDraftPhaseReady,
+  TaskHubDraftPhaseValidating,
+  TaskHubDraftStatusCancelled,
+  TaskHubDraftStatusCompleted,
+  TaskHubDraftStatusFailed,
+  TaskHubDraftStatusQueued,
+  TaskHubDraftStatusRunning,
+  type ApplyTaskHubDraftRequest,
+  type ApplyTaskHubDraftResponse,
+  type CancelTaskHubDraftRequest,
+  type DismissTaskHubDraftRequest,
+  type GetTaskHubDraftRequest,
+  type ListTaskHubDraftsRequest,
+  type RetryTaskHubDraftRequest,
+  type StartTaskHubDraftRequest,
+  type TaskHubDraftJob,
+  type TaskHubDraftJobEvent,
+  type TaskHubDraftPreview,
+  type TaskHubDraftValidation,
   EventWorkroomMemberStatus,
   EventWorkroomMessage,
   EventWorkroomUpdated,
@@ -3486,5 +3523,209 @@ describe("PR-F2 protocol-ts NDJSON cursor & persistent IDB cache", () => {
         writable: true,
       });
     }
+  });
+
+  it("exports TaskHub AI-Native async draft protocol constants, signing, and DTOs", async () => {
+    expect(ActionListTaskHubDrafts).toBe("list_taskhub_drafts");
+    expect(ActionGetTaskHubDraft).toBe("get_taskhub_draft");
+    expect(ActionStartTaskHubDraft).toBe("start_taskhub_draft");
+    expect(ActionCancelTaskHubDraft).toBe("cancel_taskhub_draft");
+    expect(ActionRetryTaskHubDraft).toBe("retry_taskhub_draft");
+    expect(ActionApplyTaskHubDraft).toBe("apply_taskhub_draft");
+    expect(ActionDismissTaskHubDraft).toBe("dismiss_taskhub_draft");
+    expect(EventTaskHubDraftJobUpdated).toBe("taskhub.draft_job_updated");
+
+    expect([TaskHubDraftModeTask, TaskHubDraftModeBot, TaskHubDraftModeWorkflow]).toEqual([
+      "task",
+      "bot",
+      "workflow",
+    ]);
+    expect([
+      TaskHubDraftStatusQueued,
+      TaskHubDraftStatusRunning,
+      TaskHubDraftStatusCompleted,
+      TaskHubDraftStatusFailed,
+      TaskHubDraftStatusCancelled,
+    ]).toEqual(["queued", "running", "completed", "failed", "cancelled"]);
+    expect([
+      TaskHubDraftPhaseQueued,
+      TaskHubDraftPhaseInitializing,
+      TaskHubDraftPhaseGenerating,
+      TaskHubDraftPhaseValidating,
+      TaskHubDraftPhaseReady,
+      TaskHubDraftPhaseApplying,
+      TaskHubDraftPhaseApplied,
+      TaskHubDraftPhaseFailed,
+      TaskHubDraftPhaseCancelled,
+    ]).toEqual([
+      "queued",
+      "initializing",
+      "generating",
+      "validating",
+      "ready",
+      "applying",
+      "applied",
+      "failed",
+      "cancelled",
+    ]);
+
+    const startReq: StartTaskHubDraftRequest = {
+      mode: TaskHubDraftModeWorkflow,
+      scope_root: "",
+      prompt: "Create dev -> review pipeline",
+      cli: "agy",
+      model: "gemini-4-neon",
+      effort: "high",
+      timeout_sec: 300,
+    };
+    const cancelReq: CancelTaskHubDraftRequest = { job_id: "thdraft-0123456789ab" };
+    const retryReq: RetryTaskHubDraftRequest = {
+      job_id: "thdraft-0123456789ab",
+      prompt: "Refine pipeline",
+      model: "",
+      effort: "",
+      timeout_sec: 240,
+    };
+    const applyReq: ApplyTaskHubDraftRequest = {
+      job_id: "thdraft-0123456789ab",
+      trust_bots: false,
+      dispatch_kickoff: true,
+    };
+    const dismissReq: DismissTaskHubDraftRequest = { job_id: "thdraft-0123456789ab" };
+    const listReq: ListTaskHubDraftsRequest = { filter_scope: false, include_preview: false };
+    const getReq: GetTaskHubDraftRequest = { job_id: "thdraft-0123456789ab" };
+    expect(listReq.include_preview).toBe(false);
+    expect(getReq.job_id).toBe("thdraft-0123456789ab");
+
+    // Verify canonical write bytes match Go parity vector for retry_taskhub_draft.
+    const retryCanonical = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-draft-retry-1",
+        machine_id: "m-01",
+        action: ActionRetryTaskHubDraft,
+        issued_at: 1796220800,
+        nonce: "nonce-draft-retry-1",
+        payload: {
+          job_id: "thdraft-0123456789ab",
+          prompt: "Refine workflow",
+          cli: "codex",
+          model: "",
+          effort: "",
+          timeout_sec: 240,
+        },
+      })
+    );
+    expect(retryCanonical).toBe(
+      `{"action":"retry_taskhub_draft","issued_at":1796220800,"machine_id":"m-01","nonce":"nonce-draft-retry-1","payload":{"cli":"codex","effort":"","job_id":"thdraft-0123456789ab","model":"","prompt":"Refine workflow","timeout_sec":240},"req_id":"req-draft-retry-1"}`
+    );
+
+    const vm = new VaultKeyManager();
+    await vm.unlockWithPassphrase(
+      GO_VECTOR_PASSPHRASE,
+      GO_VECTOR_SALT_B64,
+      false,
+      GO_VECTOR_PUBKEY_B64
+    );
+    const pubKey = await crypto.subtle.importKey(
+      "raw",
+      base64ToUint8Array(GO_VECTOR_PUBKEY_B64),
+      { name: "Ed25519" },
+      false,
+      ["verify"]
+    );
+    for (const [action, payload] of [
+      [ActionStartTaskHubDraft, startReq],
+      [ActionCancelTaskHubDraft, cancelReq],
+      [ActionRetryTaskHubDraft, retryReq],
+      [ActionApplyTaskHubDraft, applyReq],
+      [ActionDismissTaskHubDraft, dismissReq],
+    ] as const) {
+      const env = await vm.signWriteEnvelope("m-01", action, payload);
+      const { owner_sig, ...unsigned } = env;
+      const valid = await crypto.subtle.verify(
+        { name: "Ed25519" },
+        pubKey,
+        base64ToUint8Array(owner_sig),
+        new Uint8Array(canonicalWriteBytes(unsigned))
+      );
+      expect(valid).toBe(true);
+    }
+
+    const preview: TaskHubDraftPreview = {
+      summary: "Dev to Review workflow",
+      task_types: [
+        {
+          name: "dev.feature",
+          description: "Build feature",
+          fields: { branch: { type: "string", required: true } },
+        },
+      ],
+      bots: [
+        {
+          id: "dev-bot",
+          name: "Dev Bot",
+          accepts: ["dev.feature"],
+          emits: ["finish"],
+          runtime: { cli: "agy", model: "gemini-4-neon", effort: "high", timeout_sec: 1800 },
+          workspace: { mode: "worktree" },
+          permissions: {
+            cli_permission: "workspace-write",
+            emit_tasks: true,
+            notify_owner: true,
+            approval_on_start: false,
+            approval_on_complete: false,
+          },
+          soul_md: "# Dev Bot",
+        },
+      ],
+      task: {
+        type: "dev.feature",
+        title: "Build dashboard",
+        fields: { branch: "feat/dashboard" },
+      },
+    };
+    const validation: TaskHubDraftValidation = {
+      valid: true,
+      warnings: [],
+      preview_groups: [],
+    };
+    const job: TaskHubDraftJob = {
+      job_id: "thdraft-0123456789ab",
+      machine_id: "m-01",
+      mode: TaskHubDraftModeWorkflow,
+      scope_root: "",
+      project_name: "Global",
+      status: TaskHubDraftStatusCompleted,
+      phase: TaskHubDraftPhaseReady,
+      prompt: startReq.prompt,
+      cli: "agy",
+      timeout_sec: 300,
+      attempt: 1,
+      created_at: 1796220800,
+      updated_at: 1796220810,
+      summary: preview.summary,
+      validation_valid: true,
+      bot_count: 1,
+      task_type_count: 1,
+      task_count: 1,
+      preview,
+      validation,
+    };
+    const ev: TaskHubDraftJobEvent = {
+      machine_id: "m-01",
+      job: { ...job, preview: undefined, validation: undefined },
+    };
+    const applyResp: ApplyTaskHubDraftResponse = {
+      ok: true,
+      job: { ...job, phase: TaskHubDraftPhaseApplied, applied_at: 1796220820 },
+      result: {
+        scope_root: "",
+        written_task_types: ["dev.feature"],
+        created_bot_ids: ["dev-bot"],
+        created_task_ids: ["tsk-123"],
+      },
+    };
+    expect(ev.job.preview).toBeUndefined();
+    expect(applyResp.result.created_bot_ids).toEqual(["dev-bot"]);
   });
 });

@@ -2606,6 +2606,28 @@ func TestRPCTimeoutForAction(t *testing.T) {
 	if got := rpcTimeoutForAction(protocol.ActionListCoworkers); got != rpcTimeout {
 		t.Fatalf("expected default rpcTimeout %v, got %v", rpcTimeout, got)
 	}
+
+	// All 7 TaskHub async draft actions MUST be allowlisted and MUST use default short rpcTimeout.
+	taskHubDraftActions := []string{
+		protocol.ActionListTaskHubDrafts,
+		protocol.ActionGetTaskHubDraft,
+		protocol.ActionStartTaskHubDraft,
+		protocol.ActionCancelTaskHubDraft,
+		protocol.ActionRetryTaskHubDraft,
+		protocol.ActionApplyTaskHubDraft,
+		protocol.ActionDismissTaskHubDraft,
+	}
+	for _, action := range taskHubDraftActions {
+		if !isKnownAction(action) {
+			t.Fatalf("expected Hub relay isKnownAction(%q) == true", action)
+		}
+		if got := rpcTimeoutForAction(action); got != rpcTimeout {
+			t.Fatalf("expected async TaskHub draft action %q to use default short rpcTimeout %v, got %v", action, rpcTimeout, got)
+		}
+	}
+	if isKnownAction(protocol.EventTaskHubDraftJobUpdated) {
+		t.Fatalf("event %q must not be in isKnownAction", protocol.EventTaskHubDraftJobUpdated)
+	}
 }
 
 func TestWorkroomNeedsAttentionOfflinePushAndSilentWhenOnline(t *testing.T) {

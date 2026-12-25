@@ -6,6 +6,7 @@ import (
 
 	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/guard"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
@@ -54,15 +55,6 @@ func cliPermRank(perm string) (int, bool) {
 		return 3, true
 	default:
 		return -1, false
-	}
-}
-
-func isValidEffort(effort string) bool {
-	switch strings.ToLower(strings.TrimSpace(effort)) {
-	case "", "low", "medium", "high", "xhigh":
-		return true
-	default:
-		return false
 	}
 }
 
@@ -181,13 +173,16 @@ func ResolveEffectivePolicy(
 
 	if override != nil {
 		if m := strings.TrimSpace(override.Model); m != "" {
+			if strings.ContainsAny(m, "\x00\r\n") || len(m) > 256 {
+				return EffectivePolicy{}, fmt.Errorf("invalid runtime override model identifier")
+			}
 			eff.Model = m
 		}
 		if e := strings.TrimSpace(override.Effort); e != "" {
-			if !isValidEffort(e) {
-				return EffectivePolicy{}, fmt.Errorf("invalid runtime override effort %q", e)
+			if rpcErr := guard.ValidateEffort(e); rpcErr != nil {
+				return EffectivePolicy{}, fmt.Errorf("invalid runtime override effort %q: %s", e, rpcErr.Message)
 			}
-			eff.Effort = strings.ToLower(e)
+			eff.Effort = e
 		}
 	}
 

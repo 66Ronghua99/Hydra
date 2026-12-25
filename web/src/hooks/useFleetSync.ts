@@ -3,6 +3,7 @@ import {
   EventCoworkerDraftJobUpdated,
   EventCoworkerRosterUpdated,
   EventSessionQueueUpdated,
+  EventTaskHubDraftJobUpdated,
   EventWorkroomMemberStatus,
   EventWorkroomMessage,
   EventWorkroomUpdated,
@@ -699,6 +700,7 @@ export function startFleetSyncSession(deps: FleetSyncSessionDeps): () => void {
         frame.action === "session.interaction_requested" ||
         frame.action === "session.interaction_resolved" ||
         frame.action === "system.fleet_update" ||
+        frame.action === EventTaskHubDraftJobUpdated ||
         isCoworkerOrWorkroomEvent(frame.action)
       ) {
         // Delivered directly to active view/modal/coworker subscribers via client.subscribeEvent;

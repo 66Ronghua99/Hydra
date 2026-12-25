@@ -1,12 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ActionListTaskGroups,
+  ActionListTaskHubDrafts,
   EventTaskGroupUpdated,
+  EventTaskHubDraftJobUpdated,
   type HydraClient,
   type ListBotsResponse,
   type ListTaskGroupsResponse,
+  type ListTaskHubDraftsResponse,
   type ListTasksResponse,
   type ListWorktreesResponse,
+  type TaskHubDraftJob,
   type TaskMetricsResponse,
   type WireFrame,
 } from "@hydra/protocol";
@@ -234,7 +238,28 @@ function makeResponses(machineId: string, suffix = "1") {
       },
     ],
   };
-  return { bots, tasks, groups, metrics, worktrees };
+  const drafts: ListTaskHubDraftsResponse = {
+    machine_id: machineId,
+    jobs: [
+      {
+        job_id: `thdraft-${suffix}`,
+        machine_id: machineId,
+        mode: "workflow",
+        scope_root: "/repo/a",
+        project_name: "repo-a",
+        status: "running",
+        phase: "generating",
+        prompt: `Build workflow ${suffix}`,
+        cli: "agy",
+        timeout_sec: 300,
+        attempt: 1,
+        created_at: 1700000000,
+        started_at: 1700000001,
+        updated_at: 1700000005,
+      },
+    ],
+  };
+  return { bots, tasks, groups, metrics, worktrees, drafts };
 }
 
 async function flushMicrotasks() {
@@ -250,7 +275,7 @@ describe("useTasksData", () => {
     vi.restoreAllMocks();
   });
 
-  it("loads all 5 RPCs in parallel, populates state, and updates needs-you count", async () => {
+  it("loads all 6 RPCs in parallel, populates state including draftJobs, and updates needs-you count", async () => {
     const data = makeResponses("m-1", "1");
     const rpc = vi.fn(async (_machineId: string, action: string) => {
       switch (action) {
@@ -264,6 +289,8 @@ describe("useTasksData", () => {
           return { payload: data.metrics };
         case "list_worktrees":
           return { payload: data.worktrees };
+        case ActionListTaskHubDrafts:
+          return { payload: data.drafts };
         default:
           throw new Error(`unexpected action ${action}`);
       }
@@ -287,18 +314,20 @@ describe("useTasksData", () => {
     await flushMicrotasks();
     const res = renderHook(() => useTasksData(opts));
 
-    expect(rpc).toHaveBeenCalledTimes(5);
+    expect(rpc).toHaveBeenCalledTimes(6);
     expect(rpc).toHaveBeenCalledWith("m-1", "list_bots", {});
     expect(rpc).toHaveBeenCalledWith("m-1", "list_tasks", { scope: "all", limit: 300 });
     expect(rpc).toHaveBeenCalledWith("m-1", ActionListTaskGroups, { scope: "all" });
     expect(rpc).toHaveBeenCalledWith("m-1", "get_task_metrics", { project_root: "/repo/a" });
     expect(rpc).toHaveBeenCalledWith("m-1", "list_worktrees", { project_root: "/repo/a" });
+    expect(rpc).toHaveBeenCalledWith("m-1", ActionListTaskHubDrafts, {});
 
     expect(res.loading).toBe(false);
     expect(res.err).toBe("");
     expect(res.botsData).toEqual(data.bots);
     expect(res.tasksData).toEqual(data.tasks);
     expect(res.taskGroups).toEqual(data.groups.groups);
+    expect(res.draftJobs).toEqual(data.drafts.jobs);
     expect(res.metrics).toEqual(data.metrics);
     expect(res.worktrees).toEqual(data.worktrees.worktrees);
     // 1 open ask + 1 pending_approval task group = 2
@@ -398,6 +427,7 @@ describe("useTasksData", () => {
     expect(afterSwitch.botsData).toBeNull();
     expect(afterSwitch.tasksData).toBeNull();
     expect(afterSwitch.taskGroups).toEqual([]);
+    expect(afterSwitch.draftJobs).toEqual([]);
     expect(afterSwitch.worktrees).toEqual([]);
     expect(afterSwitch.metrics).toBeNull();
     expect(afterSwitch.loading).toBe(false);
@@ -419,6 +449,7 @@ describe("useTasksData", () => {
       if (action === "list_tasks") return { payload: data.tasks };
       if (action === ActionListTaskGroups) return { payload: data.groups };
       if (action === "get_task_metrics") return { payload: data.metrics };
+      if (action === ActionListTaskHubDrafts) return { payload: data.drafts };
       return { payload: data.worktrees };
     });
 
@@ -442,17 +473,55 @@ describe("useTasksData", () => {
 
     renderHook(() => useTasksData(opts));
     await flushMicrotasks();
-    expect(rpc).toHaveBeenCalledTimes(5); // initial load
+    expect(rpc).toHaveBeenCalledTimes(6); // initial load
 
     // Event from another machine must be ignored
     listener!({ type: "event", machine_id: "m-other", action: "task.updated" });
     // Non-task event on same machine must be ignored
     listener!({ type: "event", machine_id: "m-1", action: "session.updated" });
+    // taskhub.draft_job_updated must mutate draftJobs in place WITHOUT triggering full list_bots/list_tasks reload
+    const updatedJob: TaskHubDraftJob = {
+      ...data.drafts.jobs[0]!,
+      phase: "validating",
+      updated_at: 1700000010,
+    };
+    listener!({
+      type: "event",
+      machine_id: "m-1",
+      action: EventTaskHubDraftJobUpdated,
+      payload: { machine_id: "m-1", job: updatedJob },
+    });
     vi.advanceTimersByTime(300);
     await flushMicrotasks();
-    expect(rpc).toHaveBeenCalledTimes(5);
+    expect(rpc).toHaveBeenCalledTimes(6);
+    const afterDraftTick = renderHook(() => useTasksData(opts));
+    expect(afterDraftTick.draftJobs[0]?.phase).toBe("validating");
 
-    // Burst of 3 task events within 250ms should coalesce into 1 refresh (5 RPCs)
+    // Draft event from another machine must be ignored
+    listener!({
+      type: "event",
+      machine_id: "m-other",
+      action: EventTaskHubDraftJobUpdated,
+      payload: {
+        machine_id: "m-other",
+        job: { ...updatedJob, job_id: "thdraft-other", machine_id: "m-other" },
+      },
+    });
+    expect(renderHook(() => useTasksData(opts)).draftJobs.map((j) => j.job_id)).toEqual([
+      "thdraft-1",
+    ]);
+
+    // Removed draft event removes job in place without RPC refresh
+    listener!({
+      type: "event",
+      machine_id: "m-1",
+      action: EventTaskHubDraftJobUpdated,
+      payload: { machine_id: "m-1", job: updatedJob, removed: true },
+    });
+    expect(renderHook(() => useTasksData(opts)).draftJobs).toEqual([]);
+    expect(rpc).toHaveBeenCalledTimes(6);
+
+    // Burst of 3 task events within 250ms should coalesce into 1 refresh (6 RPCs)
     listener!({ type: "event", machine_id: "m-1", action: "task.updated" });
     vi.advanceTimersByTime(100);
     listener!({ type: "event", machine_id: "m-1", action: EventTaskGroupUpdated });
@@ -460,11 +529,11 @@ describe("useTasksData", () => {
     listener!({ type: "event", machine_id: "m-1", action: "bot.registry" });
     vi.advanceTimersByTime(249);
     await flushMicrotasks();
-    expect(rpc).toHaveBeenCalledTimes(5);
+    expect(rpc).toHaveBeenCalledTimes(6);
 
     vi.advanceTimersByTime(1);
     await flushMicrotasks();
-    expect(rpc).toHaveBeenCalledTimes(10);
+    expect(rpc).toHaveBeenCalledTimes(12);
 
     // Queue another debounced refresh, then unmount before 250ms elapses
     listener!({ type: "event", machine_id: "m-1", action: "task.updated" });
@@ -472,7 +541,7 @@ describe("useTasksData", () => {
     expect(unsub).toHaveBeenCalledTimes(1);
     vi.advanceTimersByTime(300);
     await flushMicrotasks();
-    expect(rpc).toHaveBeenCalledTimes(10);
+    expect(rpc).toHaveBeenCalledTimes(12);
   });
 
   it("captures RPC error payloads and thrown exceptions cleanly", async () => {
@@ -497,5 +566,74 @@ describe("useTasksData", () => {
     const res = renderHook(() => useTasksData(opts));
     expect(res.err).toBe(tEn("tasks.loadFailed"));
     expect(res.loading).toBe(false);
+  });
+
+  it("[P1 race] monotonic merge prevents stale HTTP list_taskhub_drafts response from overwriting newer WS completed state", async () => {
+    const data = makeResponses("m-1", "1");
+    const draftsDef = deferred<{ payload: ListTaskHubDraftsResponse }>();
+    let listener: ((frame: WireFrame) => void) | null = null;
+
+    const rpc = vi.fn((_machineId: string, action: string) => {
+      if (action === "list_bots") return Promise.resolve({ payload: data.bots });
+      if (action === "list_tasks") return Promise.resolve({ payload: data.tasks });
+      if (action === ActionListTaskGroups) return Promise.resolve({ payload: data.groups });
+      if (action === "get_task_metrics") return Promise.resolve({ payload: data.metrics });
+      if (action === "list_worktrees") return Promise.resolve({ payload: data.worktrees });
+      if (action === ActionListTaskHubDrafts) return draftsDef.promise;
+      return Promise.resolve({});
+    });
+
+    const client = {
+      rpc,
+      subscribeEvent: vi.fn((cb: (frame: WireFrame) => void) => {
+        listener = cb;
+        return () => {};
+      }),
+    } as unknown as HydraClient;
+
+    const opts: UseTasksDataOptions = {
+      client,
+      machineId: "m-1",
+      machineOnline: true,
+      selectedScope: "",
+      t: tEn,
+    };
+
+    renderHook(() => useTasksData(opts));
+
+    // WS pushes completed state while initial list_taskhub_drafts HTTP RPC is still in flight
+    const wsCompletedJob: TaskHubDraftJob = {
+      ...data.drafts.jobs[0]!,
+      status: "completed",
+      phase: "ready",
+      updated_at: 1700000050,
+    };
+    listener!({
+      type: "event",
+      machine_id: "m-1",
+      action: EventTaskHubDraftJobUpdated,
+      payload: { machine_id: "m-1", job: wsCompletedJob },
+    });
+    expect(renderHook(() => useTasksData(opts)).draftJobs[0]?.status).toBe("completed");
+
+    // Now the in-flight HTTP list_taskhub_drafts returns a stale `queued` snapshot for the same job
+    draftsDef.resolve({
+      payload: {
+        machine_id: "m-1",
+        jobs: [
+          {
+            ...data.drafts.jobs[0]!,
+            status: "queued",
+            phase: "queued",
+            updated_at: 1700000001,
+          },
+        ],
+      },
+    });
+    await flushMicrotasks();
+
+    const finalState = renderHook(() => useTasksData(opts));
+    expect(finalState.draftJobs[0]?.status).toBe("completed");
+    expect(finalState.draftJobs[0]?.phase).toBe("ready");
   });
 });

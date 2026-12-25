@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import { Plus, X } from "lucide-react";
+import { Plus, Wand2, X } from "lucide-react";
 import type {
   HydraClient,
   ProjectScopeSummary,
@@ -72,6 +72,7 @@ interface Props {
   onClose: () => void;
   onCreated: () => void;
   onRequestUnlock: () => void;
+  onSwitchToAI?: (scopeRoot: string) => void;
 }
 
 export function NewTaskModal({
@@ -87,6 +88,7 @@ export function NewTaskModal({
   onClose,
   onCreated,
   onRequestUnlock,
+  onSwitchToAI,
 }: Props) {
   const { t, locale } = useTranslation();
   const [scopeRoot, setScopeRoot] = useState(defaultScopeRoot);
@@ -234,6 +236,21 @@ export function NewTaskModal({
         </div>
 
         <form onSubmit={(e) => void handleSubmit(e)} className="p-4 space-y-3 max-h-[80vh] overflow-y-auto">
+          {onSwitchToAI && (
+            <div className="rounded-xl border border-accent-line bg-accent-subtle px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[11.5px] text-accent-text">{t("tasks.newModal.aiHint")}</span>
+              <button
+                type="button"
+                data-testid="new-task-switch-ai-btn"
+                onClick={() => onSwitchToAI(scopeRoot)}
+                className="h-7 inline-flex items-center gap-1 rounded-md border border-accent-line bg-surface hover:bg-hover px-2.5 text-[11px] font-medium text-accent-text shrink-0"
+              >
+                <Wand2 className="h-3 w-3" />
+                <span>{t("tasks.newModal.describeWithAI")}</span>
+              </button>
+            </div>
+          )}
+
           {err && (
             <div className="rounded-lg border border-danger-line bg-danger-subtle px-3 py-2 text-xs text-danger">
               {err}

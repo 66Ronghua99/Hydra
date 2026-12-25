@@ -87,6 +87,8 @@ const (
 	ActionListTaskGroups         = "list_task_groups"
 	ActionGetTaskGroupDetail     = "get_task_group_detail"
 	ActionGetBotSchema           = "get_bot_schema"
+	ActionListTaskHubDrafts      = "list_taskhub_drafts"
+	ActionGetTaskHubDraft        = "get_taskhub_draft"
 
 	// Task Hub signed write actions
 	ActionCreateTask             = "create_task"
@@ -107,14 +109,20 @@ const (
 	ActionUpdateTaskGroup        = "update_task_group"
 	ActionCancelTaskGroup        = "cancel_task_group"
 	ActionArchiveTaskGroup       = "archive_task_group"
+	ActionStartTaskHubDraft      = "start_taskhub_draft"
+	ActionCancelTaskHubDraft     = "cancel_taskhub_draft"
+	ActionRetryTaskHubDraft      = "retry_taskhub_draft"
+	ActionApplyTaskHubDraft      = "apply_taskhub_draft"
+	ActionDismissTaskHubDraft    = "dismiss_taskhub_draft"
 
 	// Task Hub ephemeral live events
-	EventTaskUpdated        = "task.updated"
-	EventTaskEventAppended  = "task.event"
-	EventTaskAskOpened      = "task.ask"
-	EventTaskChainCompleted = "task.chain_completed"
-	EventBotRegistryUpdated = "bot.registry"
-	EventTaskGroupUpdated   = "task_group.updated"
+	EventTaskUpdated            = "task.updated"
+	EventTaskEventAppended      = "task.event"
+	EventTaskAskOpened          = "task.ask"
+	EventTaskChainCompleted     = "task.chain_completed"
+	EventBotRegistryUpdated     = "bot.registry"
+	EventTaskGroupUpdated       = "task_group.updated"
+	EventTaskHubDraftJobUpdated = "taskhub.draft_job_updated"
 
 	// Self-update & fleet rollout actions and events
 	ActionSelfUpdate         = "self_update"
@@ -698,6 +706,11 @@ func IsControlWriteAction(action string) bool {
 		ActionUpdateTaskGroup,
 		ActionCancelTaskGroup,
 		ActionArchiveTaskGroup,
+		ActionStartTaskHubDraft,
+		ActionCancelTaskHubDraft,
+		ActionRetryTaskHubDraft,
+		ActionApplyTaskHubDraft,
+		ActionDismissTaskHubDraft,
 		ActionSelfUpdate,
 		ActionSetMachineNetworkConfig,
 		ActionStartCLILogin,

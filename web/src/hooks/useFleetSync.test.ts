@@ -3,6 +3,7 @@ import {
   EventCoworkerDraftJobUpdated,
   EventCoworkerRosterUpdated,
   EventTaskAskOpened,
+  EventTaskHubDraftJobUpdated,
   EventWorkroomMemberStatus,
   EventWorkroomMessage,
   EventWorkroomUpdated,
@@ -462,6 +463,13 @@ describe("startFleetSyncSession teardown lifecycle", () => {
         payload: { machine_id: "m-1" },
       });
     }
+    // Task Hub AI draft job progress events are also non-session frames and must never schedule session list refreshes
+    wsOnEvent!({
+      type: "event",
+      action: EventTaskHubDraftJobUpdated,
+      machine_id: "m-1",
+      payload: { machine_id: "m-1", job: { job_id: "thdraft-1", status: "running" } },
+    });
     expect(scheduleRefresh).not.toHaveBeenCalled();
 
     // Non-ignored unknown event still triggers scheduleRefresh

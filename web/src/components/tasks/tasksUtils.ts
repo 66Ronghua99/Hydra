@@ -1,13 +1,19 @@
 import {
   EventTaskAskOpened,
   EventTaskGroupUpdated,
+  EventTaskHubDraftJobUpdated,
   type BotSummary,
+  type DraftBotSpec,
+  type DraftTaskItemSpec,
   type HydraClient,
   type InitBotPackRequest,
   type ProjectScopeSummary,
   type TaskAskItem,
   type TaskAskOpenedEvent,
   type TaskGroupSummary,
+  type TaskHubDraftJob,
+  type TaskHubDraftJobEvent,
+  type TaskHubDraftMode,
   type TaskSummary,
   type VaultKeyManager,
   type WireFrame,
@@ -447,7 +453,11 @@ export interface TaskApprovalToastItem {
 export type GlobalTaskEventClass = "needs_you_refresh" | "ignore" | null;
 
 export function classifyGlobalTaskEvent(action?: string): GlobalTaskEventClass {
-  if (action === "task.event" || action === "bot.registry") {
+  if (
+    action === "task.event" ||
+    action === "bot.registry" ||
+    action === EventTaskHubDraftJobUpdated
+  ) {
     return "ignore";
   }
   if (
@@ -648,4 +658,314 @@ export function botTrustBadgeClass(trustStatus: string, enabled?: boolean): stri
     default:
       return "border-line bg-elevated text-fg-muted";
   }
+}
+
+// ---- AI-Native Async Task Hub Draft Helpers ----
+
+export const TASKHUB_DRAFT_PROMPT_MAX_BYTES = 16 * 1024;
+export const TASKHUB_DRAFT_TIMEOUT_PRESETS = [60, 120, 180, 300, 600] as const;
+
+export function defaultDraftTimeoutSec(mode: TaskHubDraftMode): number {
+  return mode === "workflow" ? 300 : 180;
+}
+
+export function utf8ByteLength(text: string): number {
+  if (typeof TextEncoder !== "undefined") {
+    return new TextEncoder().encode(text).length;
+  }
+  return unescape(encodeURIComponent(text)).length;
+}
+
+export function sortTaskHubDraftJobs(jobs: ReadonlyArray<TaskHubDraftJob>): TaskHubDraftJob[] {
+  return [...jobs].sort((a, b) => {
+    if (b.created_at !== a.created_at) return b.created_at - a.created_at;
+    return b.job_id.localeCompare(a.job_id);
+  });
+}
+
+const RUNNING_PHASE_RANK: Record<string, number> = {
+  queued: 0,
+  initializing: 1,
+  generating: 2,
+  validating: 3,
+  ready: 4,
+};
+
+function isDraftJobApplied(job: TaskHubDraftJob): boolean {
+  return Boolean(job.applied_at && job.applied_at > 0) || job.phase === "applied";
+}
+
+function isDraftJobTerminal(status: TaskHubDraftJob["status"]): boolean {
+  return status === "completed" || status === "failed" || status === "cancelled";
+}
+
+function draftJobLifecycleRank(job: TaskHubDraftJob): number {
+  if (isDraftJobApplied(job)) return 3;
+  if (isDraftJobTerminal(job.status)) return 2;
+  if (job.status === "running") return 1;
+  return 0;
+}
+
+function runningPhaseRank(phase: string): number {
+  return Object.hasOwn(RUNNING_PHASE_RANK, phase) ? RUNNING_PHASE_RANK[phase]! : 0;
+}
+
+/**
+ * Monotonically merges two snapshots of the same TaskHubDraftJob so late-arriving
+ * HTTP responses (`start_taskhub_draft` / `retry_taskhub_draft` / `list_taskhub_drafts`)
+ * carrying stale `queued` or earlier-phase snapshots can never regress live WS state.
+ */
+export function mergeTaskHubDraftJob(
+  existing: TaskHubDraftJob | undefined,
+  incoming: TaskHubDraftJob
+): TaskHubDraftJob {
+  if (!existing || existing.job_id !== incoming.job_id) {
+    return incoming;
+  }
+
+  const existingAttempt = existing.attempt || 1;
+  const incomingAttempt = incoming.attempt || 1;
+
+  // Higher attempt (Retry) legitimately starts a brand-new cycle (clearing stale preview/validation/error).
+  if (incomingAttempt > existingAttempt) {
+    return incoming;
+  }
+  if (incomingAttempt < existingAttempt) {
+    return existing;
+  }
+
+  const existingRank = draftJobLifecycleRank(existing);
+  const incomingRank = draftJobLifecycleRank(incoming);
+
+  // Never regress across major lifecycle tiers: applied > terminal > running > queued.
+  if (incomingRank < existingRank) {
+    // Preserve full payload if an applied job lacked preview/validation and incoming completed snapshot carries it.
+    if (
+      existingRank === 3 &&
+      incoming.status === "completed" &&
+      (incoming.preview || incoming.validation) &&
+      (!existing.preview || !existing.validation)
+    ) {
+      return {
+        ...existing,
+        preview: existing.preview ?? incoming.preview,
+        validation: existing.validation ?? incoming.validation,
+      };
+    }
+    return existing;
+  }
+
+  if (incomingRank > existingRank) {
+    if (existing.status === "completed" && incoming.status === "completed") {
+      return {
+        ...incoming,
+        preview: incoming.preview ?? existing.preview,
+        validation: incoming.validation ?? existing.validation,
+        apply_result: incoming.apply_result ?? existing.apply_result,
+      };
+    }
+    return incoming;
+  }
+
+  // Same attempt and same major lifecycle tier.
+  const existingUpdated = existing.updated_at || 0;
+  const incomingUpdated = incoming.updated_at || 0;
+
+  if (incomingRank === 1) {
+    // Both running: enforce monotonic phase progression (queued < initializing < generating < validating < ready).
+    const existingPhase = runningPhaseRank(existing.phase);
+    const incomingPhase = runningPhaseRank(incoming.phase);
+    if (incomingPhase < existingPhase) {
+      return existing;
+    }
+    if (incomingPhase > existingPhase) {
+      return incoming;
+    }
+    return incomingUpdated >= existingUpdated ? incoming : existing;
+  }
+
+  if (incomingRank === 0) {
+    // Both queued.
+    return incomingUpdated >= existingUpdated ? incoming : existing;
+  }
+
+  // Both terminal (rank 2) or both applied (rank 3).
+  if (existing.status === "completed" && incoming.status === "completed") {
+    const incomingHasDetail = Boolean(incoming.preview || incoming.validation);
+    const existingHasDetail = Boolean(existing.preview || existing.validation);
+
+    if (incomingUpdated < existingUpdated && !incomingHasDetail) {
+      return existing;
+    }
+    if (incomingUpdated < existingUpdated && incomingHasDetail) {
+      return {
+        ...existing,
+        preview: existing.preview ?? incoming.preview,
+        validation: existing.validation ?? incoming.validation,
+        apply_result: existing.apply_result ?? incoming.apply_result,
+      };
+    }
+    if (!incomingHasDetail && existingHasDetail && incomingUpdated === existingUpdated) {
+      return {
+        ...existing,
+        ...incoming,
+        preview: existing.preview,
+        validation: existing.validation,
+        validation_valid: existing.validation_valid ?? incoming.validation_valid,
+        error_count: existing.error_count ?? incoming.error_count,
+        warning_count: existing.warning_count ?? incoming.warning_count,
+        apply_result: incoming.apply_result ?? existing.apply_result,
+      };
+    }
+    return {
+      ...incoming,
+      preview: incoming.preview ?? existing.preview,
+      validation: incoming.validation ?? existing.validation,
+      apply_result: incoming.apply_result ?? existing.apply_result,
+    };
+  }
+
+  return incomingUpdated >= existingUpdated ? incoming : existing;
+}
+
+export function upsertTaskHubDraftJob(
+  prev: ReadonlyArray<TaskHubDraftJob>,
+  incoming: TaskHubDraftJob
+): TaskHubDraftJob[] {
+  const existing = prev.find((j) => j.job_id === incoming.job_id);
+  const merged = mergeTaskHubDraftJob(existing, incoming);
+  const rest = prev.filter((j) => j.job_id !== incoming.job_id);
+  return sortTaskHubDraftJobs([merged, ...rest]);
+}
+
+export function removeTaskHubDraftJob(
+  prev: ReadonlyArray<TaskHubDraftJob>,
+  jobId: string
+): TaskHubDraftJob[] {
+  if (!prev.some((j) => j.job_id === jobId)) return [...prev];
+  return prev.filter((j) => j.job_id !== jobId);
+}
+
+export function applyTaskHubDraftJobEvent(
+  prev: ReadonlyArray<TaskHubDraftJob>,
+  ev: Partial<TaskHubDraftJobEvent> | undefined | null
+): TaskHubDraftJob[] {
+  if (!ev || !ev.job || typeof ev.job.job_id !== "string" || !ev.job.job_id) {
+    return [...prev];
+  }
+  if (ev.removed) {
+    return removeTaskHubDraftJob(prev, ev.job.job_id);
+  }
+  return upsertTaskHubDraftJob(prev, ev.job);
+}
+
+const DRAFT_MODE_KEYS: Record<TaskHubDraftMode, MessageKey> = {
+  task: "tasks.aiDraft.mode.task",
+  bot: "tasks.aiDraft.mode.bot",
+  workflow: "tasks.aiDraft.mode.workflow",
+};
+
+const DRAFT_PHASE_KEYS: Record<string, MessageKey> = {
+  queued: "tasks.aiDraft.phase.queued",
+  initializing: "tasks.aiDraft.phase.initializing",
+  generating: "tasks.aiDraft.phase.generating",
+  validating: "tasks.aiDraft.phase.validating",
+  ready: "tasks.aiDraft.phase.ready",
+  applying: "tasks.aiDraft.phase.applying",
+  applied: "tasks.aiDraft.phase.applied",
+  failed: "tasks.aiDraft.phase.failed",
+  cancelled: "tasks.aiDraft.phase.cancelled",
+};
+
+export function formatDraftMode(mode: TaskHubDraftMode, locale: Locale = DEFAULT_LOCALE): string {
+  if (Object.hasOwn(DRAFT_MODE_KEYS, mode)) {
+    return translate(locale, DRAFT_MODE_KEYS[mode]);
+  }
+  return mode;
+}
+
+export function formatDraftPhase(phase: string, locale: Locale = DEFAULT_LOCALE): string {
+  if (Object.hasOwn(DRAFT_PHASE_KEYS, phase)) {
+    return translate(locale, DRAFT_PHASE_KEYS[phase]!);
+  }
+  return phase;
+}
+
+function normalizeEpochSec(ts: number): number {
+  return ts > 1_000_000_000_000 ? Math.floor(ts / 1000) : ts;
+}
+
+export function computeDraftElapsedSec(job: TaskHubDraftJob, nowMs: number = Date.now()): number {
+  const nowSec = Math.floor(nowMs / 1000);
+  const startRaw = job.started_at && job.started_at > 0 ? job.started_at : job.created_at;
+  if (!startRaw || startRaw <= 0) return 0;
+  const startSec = normalizeEpochSec(startRaw);
+  const endRaw =
+    job.status === "queued" || job.status === "running"
+      ? nowSec
+      : job.completed_at && job.completed_at > 0
+      ? normalizeEpochSec(job.completed_at)
+      : job.updated_at && job.updated_at > 0
+      ? normalizeEpochSec(job.updated_at)
+      : nowSec;
+  return Math.max(0, endRaw - startSec);
+}
+
+export type BotSecurityHighlightKind =
+  | "gates"
+  | "workspace_direct"
+  | "permission_workspace_write"
+  | "permission_full_access"
+  | "agent_mode";
+
+export interface BotSecurityHighlight {
+  kind: BotSecurityHighlightKind;
+  severity: "warning" | "danger";
+  gateCount?: number;
+  agentMode?: string;
+}
+
+export function getDraftBotSecurityHighlights(bot: DraftBotSpec): BotSecurityHighlight[] {
+  const out: BotSecurityHighlight[] = [];
+  if (bot.permissions.cli_permission === "full-access") {
+    out.push({ kind: "permission_full_access", severity: "danger" });
+  } else if (bot.permissions.cli_permission === "workspace-write") {
+    out.push({ kind: "permission_workspace_write", severity: "warning" });
+  }
+  if (bot.workspace.mode === "direct") {
+    out.push({ kind: "workspace_direct", severity: "danger" });
+  }
+  const agentMode = bot.runtime.agent_mode?.trim();
+  if (agentMode) {
+    out.push({ kind: "agent_mode", severity: "warning", agentMode });
+  }
+  if (bot.gates && bot.gates.length > 0) {
+    out.push({ kind: "gates", severity: "warning", gateCount: bot.gates.length });
+  }
+  return out;
+}
+
+export type TaskSecurityHighlightKind =
+  | "workspace_direct"
+  | "permission_workspace_write"
+  | "permission_full_access";
+
+export interface TaskSecurityHighlight {
+  kind: TaskSecurityHighlightKind;
+  severity: "warning" | "danger";
+}
+
+export function getDraftTaskSecurityHighlights(task: DraftTaskItemSpec): TaskSecurityHighlight[] {
+  const grant = task.permission_grant;
+  if (!grant) return [];
+  const out: TaskSecurityHighlight[] = [];
+  if (grant.cli_permission === "full-access") {
+    out.push({ kind: "permission_full_access", severity: "danger" });
+  } else if (grant.cli_permission === "workspace-write") {
+    out.push({ kind: "permission_workspace_write", severity: "warning" });
+  }
+  if (grant.workspace_mode === "direct") {
+    out.push({ kind: "workspace_direct", severity: "danger" });
+  }
+  return out;
 }

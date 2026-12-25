@@ -138,6 +138,38 @@ func (tc *TunnelClient) dispatchTaskHubRead(ctx context.Context, action string, 
 		}
 		return th.GetBotSchema(), nil, true
 
+	case protocol.ActionListTaskHubDrafts:
+		th := tc.taskHub()
+		if th == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
+		}
+		var req protocol.ListTaskHubDraftsRequest
+		if len(bytes.TrimSpace(rawPayload)) > 0 {
+			if err := json.Unmarshal(rawPayload, &req); err != nil {
+				return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid list_taskhub_drafts payload"}, true
+			}
+		}
+		resp, err := th.ListTaskHubDrafts(ctx, req)
+		if err != nil {
+			return nil, toRPCError(err), true
+		}
+		return resp, nil, true
+
+	case protocol.ActionGetTaskHubDraft:
+		th := tc.taskHub()
+		if th == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
+		}
+		var req protocol.GetTaskHubDraftRequest
+		if err := json.Unmarshal(rawPayload, &req); err != nil || strings.TrimSpace(req.JobID) == "" {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "job_id is required"}, true
+		}
+		resp, err := th.GetTaskHubDraft(ctx, strings.TrimSpace(req.JobID))
+		if err != nil {
+			return nil, toRPCError(err), true
+		}
+		return resp, nil, true
+
 	default:
 		return nil, nil, false
 	}
@@ -378,6 +410,119 @@ func (tc *TunnelClient) dispatchTaskHubWrite(ctx context.Context, env protocol.S
 			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "task_group_id is required"}, true
 		}
 		resp, err := th.ArchiveTaskGroup(ctx, req)
+		if err != nil {
+			return nil, toRPCError(err), true
+		}
+		return resp, nil, true
+
+	case protocol.ActionStartTaskHubDraft:
+		th := tc.taskHub()
+		if th == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
+		}
+		var req protocol.StartTaskHubDraftRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid start_taskhub_draft payload"}, true
+		}
+		if tc.guard != nil {
+			if rpcErr := tc.guard.ValidateEffort(req.Effort); rpcErr != nil {
+				return nil, rpcErr, true
+			}
+			cli := strings.TrimSpace(req.CLI)
+			scopeRoot := strings.TrimSpace(req.ScopeRoot)
+			if cli != "" {
+				if rpcErr := tc.guard.ValidateCLIAndPath(cli, ""); rpcErr != nil {
+					return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: rpcErr.Message}, true
+				}
+				if rpcErr := tc.guard.ValidateModel(cli, strings.TrimSpace(req.Model)); rpcErr != nil {
+					return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: rpcErr.Message}, true
+				}
+			}
+			if scopeRoot != "" {
+				if rpcErr := tc.guard.ValidateCLIAndPath("", scopeRoot); rpcErr != nil {
+					return nil, rpcErr, true
+				}
+			}
+		}
+		resp, err := th.StartTaskHubDraft(ctx, req)
+		if err != nil {
+			return nil, toRPCError(err), true
+		}
+		return resp, nil, true
+
+	case protocol.ActionCancelTaskHubDraft:
+		th := tc.taskHub()
+		if th == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
+		}
+		var req protocol.CancelTaskHubDraftRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil || strings.TrimSpace(req.JobID) == "" {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "job_id is required"}, true
+		}
+		resp, err := th.CancelTaskHubDraft(ctx, strings.TrimSpace(req.JobID))
+		if err != nil {
+			return nil, toRPCError(err), true
+		}
+		return resp, nil, true
+
+	case protocol.ActionRetryTaskHubDraft:
+		th := tc.taskHub()
+		if th == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
+		}
+		var req protocol.RetryTaskHubDraftRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil || strings.TrimSpace(req.JobID) == "" {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "job_id is required"}, true
+		}
+		if tc.guard != nil {
+			if req.Effort != nil {
+				if rpcErr := tc.guard.ValidateEffort(*req.Effort); rpcErr != nil {
+					return nil, rpcErr, true
+				}
+			}
+			cli := strings.TrimSpace(req.CLI)
+			if cli != "" {
+				if rpcErr := tc.guard.ValidateCLIAndPath(cli, ""); rpcErr != nil {
+					return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: rpcErr.Message}, true
+				}
+				if req.Model != nil {
+					if rpcErr := tc.guard.ValidateModel(cli, strings.TrimSpace(*req.Model)); rpcErr != nil {
+						return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: rpcErr.Message}, true
+					}
+				}
+			}
+		}
+		resp, err := th.RetryTaskHubDraft(ctx, req)
+		if err != nil {
+			return nil, toRPCError(err), true
+		}
+		return resp, nil, true
+
+	case protocol.ActionApplyTaskHubDraft:
+		th := tc.taskHub()
+		if th == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
+		}
+		var req protocol.ApplyTaskHubDraftRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil || strings.TrimSpace(req.JobID) == "" {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "job_id is required"}, true
+		}
+		resp, err := th.ApplyTaskHubDraft(ctx, req, "owner")
+		if err != nil {
+			return nil, toRPCError(err), true
+		}
+		return resp, nil, true
+
+	case protocol.ActionDismissTaskHubDraft:
+		th := tc.taskHub()
+		if th == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
+		}
+		var req protocol.DismissTaskHubDraftRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil || strings.TrimSpace(req.JobID) == "" {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "job_id is required"}, true
+		}
+		resp, err := th.DismissTaskHubDraft(ctx, strings.TrimSpace(req.JobID))
 		if err != nil {
 			return nil, toRPCError(err), true
 		}

@@ -507,7 +507,10 @@ func runServe(args []string) {
 	if err != nil {
 		log.Fatalf("init coworker manager: %v", err)
 	}
-	g.SetAfterModeChange(cwMgr.OnModeChange)
+	g.SetAfterModeChange(func(mode string) {
+		cwMgr.OnModeChange(mode)
+		thMgr.OnModeChange(mode)
+	})
 	fileSvc.SetWorkroomRootResolver(cwMgr.ResolveAllowedWorkroomRoot)
 	mgr.SetBotSessionLookup(func(agentType, sessionID string) bool {
 		return thMgr.IsBotSession(agentType, sessionID) || cwMgr.IsCoworkerSession(agentType, sessionID)
@@ -519,7 +522,9 @@ func runServe(args []string) {
 		return cwMgr.LookupCoworkerSession(agentType, sessionID)
 	})
 	mgr.AddManagedWorktreeDirs(cwMgr.ManagedWorkspaceDirs()...)
-	mgr.SetInternalPathLookup(cwMgr.IsInternalPath)
+	mgr.SetInternalPathLookup(func(p string) bool {
+		return thMgr.IsInternalPath(p) || cwMgr.IsInternalPath(p)
+	})
 	tc.SetCoworker(cwMgr)
 	cwUdsSrv := coworker.NewUDSServer(cwSockPath, cwMgr)
 
