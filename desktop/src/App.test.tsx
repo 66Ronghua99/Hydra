@@ -1088,6 +1088,18 @@ describe("Hydra Desktop Companion v2 — State-Aware UI & Security Invariants", 
     expect(badPort.ok).toBe(false);
     expect(badPort.error).toContain("1024");
 
+    // Trailing non-numeric port characters must be rejected strictly (`[NIT-1]`).
+    const badAlphaPort = await runLocalStandaloneSetup({
+      allowedRoots: ["/Users/alice/codes"],
+      portRaw: "8080abc",
+      machineName: "macbook",
+      confirmReplaceExistingWorker: false,
+      platform: "macos",
+      t: en,
+    });
+    expect(badAlphaPort.ok).toBe(false);
+    expect(badAlphaPort.error).toContain("1024");
+
     let capturedReq: SetupLocalStandaloneRequest | null = null;
     const okOutcome = await runLocalStandaloneSetup({
       allowedRoots: ["/Users/alice/codes"],
@@ -1304,11 +1316,11 @@ describe("Hydra Desktop Companion v2 — State-Aware UI & Security Invariants", 
     expect(htmlToLocal).toContain('data-testid="hub-start-btn"');
     expect(htmlToLocal).toContain('data-testid="switch-to-local-btn"');
 
-    // 5. runNetworkModeSwitch enforces confirm_disconnect_remote_workers and handles serve_auth_required.
+    // 5. runNetworkModeSwitch enforces confirm_disconnect_remote_workers, strictly omits https_port
+    //    when switching to Local (`[MF-1]`), rejects non-numeric port strings (`[NIT-1]`), and handles serve_auth_required.
     const unconfirmed = await runNetworkModeSwitch({
       targetMode: "local",
       localPortRaw: "8080",
-      httpsPortRaw: "443",
       confirmDisconnectRemoteWorkers: false,
       allowedRootsForLocalAgent: [],
       platform: "macos",
@@ -1316,6 +1328,29 @@ describe("Hydra Desktop Companion v2 — State-Aware UI & Security Invariants", 
       t: en,
     });
     expect(unconfirmed.ok).toBe(false);
+
+    const badLocalPortSwitch = await runNetworkModeSwitch({
+      targetMode: "local",
+      localPortRaw: "8080abc",
+      confirmDisconnectRemoteWorkers: true,
+      allowedRootsForLocalAgent: [],
+      platform: "macos",
+      tailscale: baseTs,
+      t: en,
+    });
+    expect(badLocalPortSwitch.ok).toBe(false);
+
+    const badHttpsPortSwitch = await runNetworkModeSwitch({
+      targetMode: "tailscale",
+      localPortRaw: "8080",
+      httpsPortRaw: "8443xyz",
+      confirmDisconnectRemoteWorkers: false,
+      allowedRootsForLocalAgent: [],
+      platform: "macos",
+      tailscale: baseTs,
+      t: en,
+    });
+    expect(badHttpsPortSwitch.ok).toBe(false);
 
     let capturedSwitchReq: SwitchHubNetworkModeRequest | null = null;
     const confirmedLocal = await runNetworkModeSwitch({
@@ -1350,11 +1385,11 @@ describe("Hydra Desktop Companion v2 — State-Aware UI & Security Invariants", 
     expect(capturedSwitchReq).toEqual({
       target_mode: "local",
       local_port: 8088,
-      https_port: 443,
       confirm_disconnect_remote_workers: true,
       allowed_roots_for_local_agent: ["/Users/alice/projects"],
       machine_name: "Cory-MacBook",
     });
+    expect(capturedSwitchReq).not.toHaveProperty("https_port");
 
     const authRequired = await runNetworkModeSwitch({
       targetMode: "tailscale",

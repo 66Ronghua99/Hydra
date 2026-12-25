@@ -84,10 +84,32 @@ export function evaluateTailscaleSwitchReadiness(
   };
 }
 
+function parseStrictPort(raw: string, min: number, max: number): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const n = Number.parseInt(trimmed, 10);
+  return Number.isInteger(n) && n >= min && n <= max ? n : null;
+}
+
+function extractHttpsPortFromUrl(raw: string | undefined | null): number {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return 443;
+  try {
+    const u = new URL(trimmed);
+    if (u.port) {
+      const p = parseStrictPort(u.port, 1, MAX_LOCAL_HUB_PORT);
+      if (p !== null) return p;
+    }
+  } catch {
+    // Fallback to default 443
+  }
+  return 443;
+}
+
 export interface RunNetworkModeSwitchParams {
   targetMode: HubNetworkMode;
   localPortRaw: string;
-  httpsPortRaw: string;
+  httpsPortRaw?: string;
   allowedTailscaleUsers?: string;
   confirmDisconnectRemoteWorkers: boolean;
   allowedRootsForLocalAgent: string[];
@@ -112,8 +134,8 @@ export async function runNetworkModeSwitch(
   params: RunNetworkModeSwitchParams
 ): Promise<RunNetworkModeSwitchOutcome> {
   const { t } = params;
-  const localPort = Number.parseInt(params.localPortRaw.trim(), 10);
-  if (!Number.isInteger(localPort) || localPort < MIN_LOCAL_HUB_PORT || localPort > MAX_LOCAL_HUB_PORT) {
+  const localPort = parseStrictPort(params.localPortRaw, MIN_LOCAL_HUB_PORT, MAX_LOCAL_HUB_PORT);
+  if (localPort === null) {
     return {
       ok: false,
       serveAuthUrl: null,
@@ -122,19 +144,19 @@ export async function runNetworkModeSwitch(
     };
   }
 
-  const httpsPort = Number.parseInt(params.httpsPortRaw.trim() || "443", 10);
-  if (!Number.isInteger(httpsPort) || httpsPort < 1 || httpsPort > MAX_LOCAL_HUB_PORT) {
-    return {
-      ok: false,
-      serveAuthUrl: null,
-      result: null,
-      error: t.setup.invalidPortError,
-    };
-  }
-
   const switchFn = params.switchFn ?? switchHubNetworkMode;
 
   if (params.targetMode === "tailscale") {
+    const httpsPort = parseStrictPort(params.httpsPortRaw?.trim() || "443", 1, MAX_LOCAL_HUB_PORT);
+    if (httpsPort === null) {
+      return {
+        ok: false,
+        serveAuthUrl: null,
+        result: null,
+        error: t.setup.invalidPortError,
+      };
+    }
+
     const readiness = evaluateTailscaleSwitchReadiness(params.tailscale, t, httpsPort);
     if (!readiness.ready) {
       return {
@@ -165,7 +187,8 @@ export async function runNetworkModeSwitch(
     return { ok: true, serveAuthUrl: null, result: res, error: null };
   }
 
-  // targetMode === "local"
+  // targetMode === "local": intentionally OMIT `https_port` (`[MF-1]`, `[LM-SWITCH-4]`) so
+  // Rust authoritatively resolves any custom non-443 Tailscale Serve port from `companion.json`.
   if (!params.confirmDisconnectRemoteWorkers) {
     return {
       ok: false,
@@ -186,7 +209,6 @@ export async function runNetworkModeSwitch(
   const res = await switchFn({
     target_mode: "local",
     local_port: localPort,
-    https_port: httpsPort,
     confirm_disconnect_remote_workers: true,
     ...(params.allowedRootsForLocalAgent.length > 0
       ? { allowed_roots_for_local_agent: params.allowedRootsForLocalAgent }
@@ -222,8 +244,11 @@ export function NetworkModeSwitchModal({
   const defaultLocalPort =
     extractLoopbackAddrPort(snapshot.companion_prefs?.embedded_hub_addr) ??
     DEFAULT_LOCAL_HUB_PORT;
+  const defaultHttpsPort = extractHttpsPortFromUrl(
+    snapshot.companion_prefs?.embedded_hub_public_url
+  );
   const [localPortRaw, setLocalPortRaw] = useState(String(defaultLocalPort));
-  const [httpsPortRaw, setHttpsPortRaw] = useState("443");
+  const [httpsPortRaw, setHttpsPortRaw] = useState(String(defaultHttpsPort));
   const [allowedUsers, setAllowedUsers] = useState(
     snapshot.companion_prefs?.embedded_hub_allowed_users ?? ""
   );
@@ -240,8 +265,15 @@ export function NetworkModeSwitchModal({
     setError(null);
     setConfirmDisconnect(false);
     setLocalPortRaw(String(defaultLocalPort));
+    setHttpsPortRaw(String(defaultHttpsPort));
     setServeAuthUrl(initialServeAuthUrl || snapshot.tailscale.serve_auth_url || "");
-  }, [open, defaultLocalPort, initialServeAuthUrl, snapshot.tailscale.serve_auth_url]);
+  }, [
+    open,
+    defaultLocalPort,
+    defaultHttpsPort,
+    initialServeAuthUrl,
+    snapshot.tailscale.serve_auth_url,
+  ]);
 
   useEffect(() => {
     if (!open || typeof window === "undefined") return;
@@ -258,13 +290,11 @@ export function NetworkModeSwitchModal({
   const tsDownloadUrl = isManaged
     ? t.wizard.tailscaleWindowsDownloadUrl
     : t.wizard.tailscaleDownloadUrl;
-  const parsedHttpsPort = Number.parseInt(httpsPortRaw.trim() || "443", 10);
+  const parsedHttpsPort = parseStrictPort(httpsPortRaw.trim() || "443", 1, MAX_LOCAL_HUB_PORT);
   const readiness = evaluateTailscaleSwitchReadiness(
     snapshot.tailscale,
     t,
-    Number.isInteger(parsedHttpsPort) && parsedHttpsPort >= 1 && parsedHttpsPort <= 65535
-      ? parsedHttpsPort
-      : 443
+    parsedHttpsPort ?? 443
   );
 
   const handleOpenGuide = async (url: string) => {

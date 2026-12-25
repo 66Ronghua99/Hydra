@@ -73,7 +73,11 @@ export async function runLocalStandaloneSetup(
   if (params.allowedRoots.some((r) => isForbiddenWorkspaceRoot(r, params.platform))) {
     return { ok: false, result: null, error: t.config.rootSlashWarning };
   }
-  const port = Number.parseInt(params.portRaw.trim() || String(DEFAULT_LOCAL_HUB_PORT), 10);
+  const trimmedPort = params.portRaw.trim() || String(DEFAULT_LOCAL_HUB_PORT);
+  if (!/^\d+$/.test(trimmedPort)) {
+    return { ok: false, result: null, error: t.wizard.localPortInvalidError };
+  }
+  const port = Number.parseInt(trimmedPort, 10);
   if (!Number.isInteger(port) || port < MIN_LOCAL_HUB_PORT || port > MAX_LOCAL_HUB_PORT) {
     return { ok: false, result: null, error: t.wizard.localPortInvalidError };
   }
