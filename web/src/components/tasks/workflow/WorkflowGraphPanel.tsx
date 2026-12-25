@@ -8,6 +8,7 @@ import {
   Maximize2,
   Minus,
   Plus,
+  Wand2,
 } from "lucide-react";
 import {
   ActionApproveTaskGroup,
@@ -498,6 +499,7 @@ export interface WorkflowGraphPanelProps {
   }) => void;
   onSignedAction: (action: string, payload: unknown) => void | Promise<void>;
   onCreateTask?: () => void;
+  onAICreate?: () => void;
   onClearFilters?: () => void;
 }
 
@@ -551,6 +553,7 @@ export function WorkflowGraphPanel({
   onOpenBotSession,
   onSignedAction,
   onCreateTask,
+  onAICreate,
   onClearFilters,
 }: WorkflowGraphPanelProps) {
   const { t, locale } = useTranslation();
@@ -1183,7 +1186,7 @@ export function WorkflowGraphPanel({
             </p>
           </div>
 
-          <div className="pt-1 flex items-center justify-center gap-2">
+          <div className="pt-1 flex flex-wrap items-center justify-center gap-2">
             {hasActiveFilter && onClearFilters && (
               <button
                 type="button"
@@ -1198,6 +1201,17 @@ export function WorkflowGraphPanel({
               >
                 <FilterX aria-hidden="true" className="h-3.5 w-3.5" />
                 <span>{t("workflow.empty.clearFilters")}</span>
+              </button>
+            )}
+            {!hasActiveFilter && onAICreate && (
+              <button
+                type="button"
+                data-testid="workflow-empty-ai-create"
+                onClick={onAICreate}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover px-3 py-1.5 text-xs font-semibold text-accent-fg cursor-pointer transition"
+              >
+                <Wand2 aria-hidden="true" className="h-3.5 w-3.5" />
+                <span>{t("workflow.empty.aiCreate")}</span>
               </button>
             )}
             {!hasActiveFilter && onCreateTask && (

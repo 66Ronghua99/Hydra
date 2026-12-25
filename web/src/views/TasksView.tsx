@@ -11,12 +11,18 @@ import {
   RefreshCw,
   Sparkles,
   Trash2,
+  Wand2,
   Workflow,
 } from "lucide-react";
 import {
+  ActionCancelTaskHubDraft,
+  ActionDismissTaskHubDraft,
+  type CancelTaskHubDraftResponse,
+  type DismissTaskHubDraftResponse,
   type HydraClient,
   type MachineInfo,
   type SessionSummary,
+  type TaskHubDraftMode,
   type VaultKeyManager,
   type WorktreeInfo,
 } from "@hydra/protocol";
@@ -25,11 +31,16 @@ import { NewTaskModal } from "../components/NewTaskModal.js";
 import { TaskDetailDrawer } from "../components/TaskDetailDrawer.js";
 import { Tooltip } from "../components/Tooltip.js";
 import {
+  AIDraftTaskHubModal,
+  type AIDraftModalInitialIntent,
+} from "../components/tasks/AIDraftTaskHubModal.js";
+import {
   BotGroupCard,
   ColdStartCard,
   GlobalBotsSection,
 } from "../components/tasks/BotRegistryPanels.js";
 import { NeedsYouBanner } from "../components/tasks/NeedsYouBanner.js";
+import { TaskHubDraftJobsStrip } from "../components/tasks/TaskHubDraftJobsStrip.js";
 import { TaskGroupsAndStandaloneSection } from "../components/tasks/TaskGroupSection.js";
 import { TaskList } from "../components/tasks/TaskList.js";
 import { TasksScopeRail } from "../components/tasks/TasksScopeRail.js";
@@ -171,6 +182,7 @@ interface Props {
   onNeedsYouCountChange?: (count: number) => void;
   onOpenMachineSettings?: () => void;
   skillsNeedsUpdate?: boolean;
+  syncGeneration?: number;
   defaultScope?: string;
   defaultProjectSubTab?: ProjectSubTab;
 }
@@ -191,6 +203,7 @@ export function TasksView({
   onNeedsYouCountChange,
   onOpenMachineSettings,
   skillsNeedsUpdate = false,
+  syncGeneration = 0,
   defaultScope = "",
   defaultProjectSubTab = "tasks",
 }: Props) {
@@ -226,6 +239,8 @@ export function TasksView({
     taskType?: string;
     taskGroupId?: string;
   } | null>(null);
+  const [aiDraftIntent, setAiDraftIntent] = useState<AIDraftModalInitialIntent | null>(null);
+  const [busyDraftJobId, setBusyDraftJobId] = useState<string | null>(null);
   const [memoryTarget, setMemoryTarget] = useState<{
     scopeRoot: string;
     botId: string;
@@ -252,6 +267,8 @@ export function TasksView({
     setGroupFilter("all");
     setDetailTaskId(null);
     setNewTaskDefaults(null);
+    setAiDraftIntent(null);
+    setBusyDraftJobId(null);
     setMemoryTarget(null);
     setConfirmArchive(false);
     setConfirmCancelGroupId(null);
@@ -262,21 +279,100 @@ export function TasksView({
     botsData,
     tasksData,
     taskGroups,
+    draftJobs,
     worktrees,
     metrics,
     loading,
     err,
     setErr,
     refreshAll,
+    upsertDraftJob,
+    removeDraftJob,
   } = useTasksData({
     client,
     machineId,
     machineOnline: Boolean(activeMachine?.online),
     selectedScope,
+    syncGeneration,
     onNeedsYouCountChange,
     onMachineSwitch: handleMachineSwitch,
     t,
   });
+
+  const isReadOnly = activeMachine?.mode === "readonly";
+
+  const handleOpenAICreate = useCallback(
+    (mode: TaskHubDraftMode, scopeRoot: string) => {
+      setAiDraftIntent({ kind: "compose", mode, scopeRoot });
+    },
+    []
+  );
+
+  const handleCancelDraftJob = useCallback(
+    async (jobId: string) => {
+      if (!machineId) return;
+      if (!vault.isUnlocked()) {
+        onRequestUnlock();
+        return;
+      }
+      setBusyDraftJobId(jobId);
+      setErr("");
+      try {
+        const env = await vault.signWriteEnvelope(machineId, ActionCancelTaskHubDraft, {
+          job_id: jobId,
+        });
+        const resp = await client.rpc<CancelTaskHubDraftResponse>(
+          machineId,
+          ActionCancelTaskHubDraft,
+          env
+        );
+        if (resp.error) {
+          setErr(resp.error.message);
+          return;
+        }
+        if (resp.payload?.job) {
+          upsertDraftJob(resp.payload.job);
+        }
+      } catch (e) {
+        setErr(e instanceof Error ? e.message : t("tasks.aiDraft.preview.cancelFailed"));
+      } finally {
+        setBusyDraftJobId(null);
+      }
+    },
+    [client, machineId, onRequestUnlock, setErr, t, upsertDraftJob, vault]
+  );
+
+  const handleDismissDraftJob = useCallback(
+    async (jobId: string) => {
+      if (!machineId) return;
+      if (!vault.isUnlocked()) {
+        onRequestUnlock();
+        return;
+      }
+      setBusyDraftJobId(jobId);
+      setErr("");
+      try {
+        const env = await vault.signWriteEnvelope(machineId, ActionDismissTaskHubDraft, {
+          job_id: jobId,
+        });
+        const resp = await client.rpc<DismissTaskHubDraftResponse>(
+          machineId,
+          ActionDismissTaskHubDraft,
+          env
+        );
+        if (resp.error) {
+          setErr(resp.error.message);
+          return;
+        }
+        removeDraftJob(jobId);
+      } catch (e) {
+        setErr(e instanceof Error ? e.message : t("tasks.aiDraft.preview.dismissFailed"));
+      } finally {
+        setBusyDraftJobId(null);
+      }
+    },
+    [client, machineId, onRequestUnlock, removeDraftJob, setErr, t, vault]
+  );
 
   const activeWorktrees = useMemo(() => filterActiveWorktrees(worktrees), [worktrees]);
 
@@ -497,11 +593,28 @@ export function TasksView({
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
             </button>
           </Tooltip>
+          <Tooltip content={t("tasks.aiCreateTooltip")} side="bottom">
+            <button
+              type="button"
+              data-testid="tasks-ai-create-btn"
+              onClick={() =>
+                handleOpenAICreate(
+                  !isGlobalView && projectSubTab === "groups" ? "workflow" : "task",
+                  selectedScope
+                )
+              }
+              className="h-7 inline-flex items-center gap-1 rounded-md bg-accent hover:bg-accent-hover px-2.5 sm:px-3 text-xs font-medium text-accent-fg"
+            >
+              <Wand2 className="h-3.5 w-3.5" />
+              <span className="sm:hidden">{t("tasks.aiCreateShort")}</span>
+              <span className="hidden sm:inline">{t("tasks.aiCreate")}</span>
+            </button>
+          </Tooltip>
           <Tooltip content={t("tasks.newTaskTooltip")} side="bottom">
             <button
               type="button"
               onClick={() => setNewTaskDefaults({ scopeRoot: selectedScope })}
-              className="h-7 inline-flex items-center gap-1 rounded-md bg-accent hover:bg-accent-hover px-2.5 sm:px-3 text-xs font-medium text-accent-fg"
+              className="h-7 inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2.5 sm:px-3 text-xs font-medium text-fg-secondary"
             >
               <Plus className="h-3.5 w-3.5" />
               <span className="sm:hidden">{t("tasks.newTaskShort")}</span>
@@ -598,6 +711,18 @@ export function TasksView({
             onSignedAction={sendSigned}
           />
 
+          <TaskHubDraftJobsStrip
+            jobs={draftJobs}
+            selectedScope={selectedScope}
+            isReadOnly={isReadOnly}
+            busyJobId={busyDraftJobId}
+            onOpenProgress={(job) => setAiDraftIntent({ kind: "progress", job })}
+            onOpenPreview={(job) => setAiDraftIntent({ kind: "preview", job })}
+            onEditAndRetry={(job) => setAiDraftIntent({ kind: "retry", job })}
+            onCancelJob={handleCancelDraftJob}
+            onDismissJob={handleDismissDraftJob}
+          />
+
           {isGlobalView ? (
             /* ---- GLOBAL VIEW: Task-first cross-project overview + collapsible Bots below | Workflow DAG ---- */
             <div
@@ -660,6 +785,12 @@ export function TasksView({
                       onOpenBotSession={onOpenBotSession}
                       onSignedAction={sendSigned}
                       onCreateTask={() => setNewTaskDefaults({ scopeRoot: selectedScope })}
+                      onAICreate={() =>
+                        handleOpenAICreate(
+                          allBots.length === 0 ? "workflow" : "task",
+                          selectedScope
+                        )
+                      }
                       onClearFilters={clearFilters}
                     />
                   </React.Suspense>
@@ -731,10 +862,12 @@ export function TasksView({
                     onToggleExpanded={setGlobalBotsExpandedOverride}
                     copiedPrompt={copiedPrompt}
                     busyAction={busyAction}
+                    isReadOnly={isReadOnly}
                     onCopyInitPrompt={copyInitPrompt}
                     onOpenMemory={setMemoryTarget}
                     onSignedAction={sendSigned}
                     onSignedBatchAction={sendSignedBatch}
+                    onOpenAICreate={handleOpenAICreate}
                     bulkTrustOpen={bulkTrustTarget === "__global"}
                     onBulkTrustOpenChange={(open) =>
                       setBulkTrustTarget(open ? "__global" : null)
@@ -852,6 +985,12 @@ export function TasksView({
                         onOpenBotSession={onOpenBotSession}
                         onSignedAction={sendSigned}
                         onCreateTask={() => setNewTaskDefaults({ scopeRoot: selectedScope })}
+                        onAICreate={() =>
+                          handleOpenAICreate(
+                            scopedBots.length === 0 ? "workflow" : "task",
+                            selectedScope
+                          )
+                        }
                         onClearFilters={clearFilters}
                       />
                     </React.Suspense>
@@ -889,11 +1028,29 @@ export function TasksView({
                     targetScope={selectedScope}
                     copiedPrompt={copiedPrompt}
                     busyAction={busyAction}
+                    isReadOnly={isReadOnly}
                     onCopyInitPrompt={copyInitPrompt}
                     onSignedAction={sendSigned}
+                    onOpenAICreate={handleOpenAICreate}
                   />
                 ) : (
                   <div className="space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold uppercase tracking-wider text-fg-muted">
+                        {t("tasks.subtab.botPipelines", { count: scopedGroups.length })}
+                      </span>
+                      <button
+                        type="button"
+                        data-testid="bots-ai-create-btn"
+                        disabled={busyAction || isReadOnly}
+                        title={isReadOnly ? t("tasks.bots.aiReadOnlyTooltip") : undefined}
+                        onClick={() => handleOpenAICreate("workflow", selectedScope)}
+                        className="h-7 inline-flex items-center gap-1.5 rounded-md border border-accent-line bg-accent-subtle hover:opacity-90 px-2.5 text-xs font-medium text-accent-text disabled:opacity-50"
+                      >
+                        <Wand2 className="h-3.5 w-3.5" />
+                        <span>{t("tasks.bots.aiBotWorkflowBtn")}</span>
+                      </button>
+                    </div>
                     {scopedGroups.map((g) => (
                       <BotGroupCard
                         key={`${g.scope_root}|${g.id}`}
@@ -1000,6 +1157,27 @@ export function TasksView({
           defaultTaskGroupId={newTaskDefaults.taskGroupId}
           onClose={() => setNewTaskDefaults(null)}
           onCreated={() => void refreshAll()}
+          onRequestUnlock={onRequestUnlock}
+          onSwitchToAI={(scope) => {
+            setNewTaskDefaults(null);
+            handleOpenAICreate("task", scope);
+          }}
+        />
+      )}
+
+      {aiDraftIntent && (
+        <AIDraftTaskHubModal
+          client={client}
+          vault={vault}
+          machineId={machineId}
+          isReadOnly={isReadOnly}
+          scopes={scopes}
+          draftJobs={draftJobs}
+          initialIntent={aiDraftIntent}
+          onClose={() => setAiDraftIntent(null)}
+          onJobUpdated={upsertDraftJob}
+          onJobRemoved={removeDraftJob}
+          onApplied={() => void refreshAll()}
           onRequestUnlock={onRequestUnlock}
         />
       )}

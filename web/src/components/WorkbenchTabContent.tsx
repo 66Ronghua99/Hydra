@@ -437,6 +437,7 @@ function WorkbenchTabContentInner({
             vault={vault}
             machines={machines}
             selectedMachineId={activeMachineId}
+            syncGeneration={syncGeneration}
             onRequestUnlock={onRequestUnlock}
             onNeedsYouCountChange={onTasksNeedsYouCountChange}
             onOpenMachineSettings={onOpenSettings ? handleOpenMachineSkillsSettings : undefined}
