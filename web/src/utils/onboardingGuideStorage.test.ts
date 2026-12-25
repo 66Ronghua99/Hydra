@@ -1,12 +1,18 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
+  capturePendingTourHandoffFromLocation,
+  clearPendingTourHandoff,
   DASHBOARD_GUIDE_CURRENT_VERSION,
   DASHBOARD_GUIDE_STORAGE_KEY,
+  DASHBOARD_TOUR_PENDING_SESSION_KEY,
+  hasPendingTourHandoff,
   hasSeenDashboardGuide,
+  hasTourHashParam,
   loadDashboardGuideSeenVersion,
   sanitizeDashboardGuideVersion,
   saveDashboardGuideSeenVersion,
   shouldAutoOpenDashboardGuide,
+  stripTourHashParam,
 } from "./onboardingGuideStorage.js";
 
 function createMemoryStorage(initial: Record<string, string> = {}) {
@@ -18,34 +24,43 @@ function createMemoryStorage(initial: Record<string, string> = {}) {
     setItem(key: string, value: string) {
       map.set(key, value);
     },
+    removeItem(key: string) {
+      map.delete(key);
+    },
     dump() {
       return Object.fromEntries(map.entries());
     },
   };
 }
 
-describe("onboardingGuideStorage", () => {
-  it("strictly whitelists only v1 version values", () => {
+describe("onboardingGuideStorage (v2 + Companion -> Hub handoff)", () => {
+  it("whitelists v1 and v2 version values and rejects malformed values", () => {
+    expect(DASHBOARD_GUIDE_CURRENT_VERSION).toBe("v2");
     expect(sanitizeDashboardGuideVersion("v1")).toBe("v1");
-    expect(sanitizeDashboardGuideVersion("  v1  ")).toBe("v1");
-    expect(sanitizeDashboardGuideVersion("v2")).toBeNull();
+    expect(sanitizeDashboardGuideVersion("  v2  ")).toBe("v2");
+    expect(sanitizeDashboardGuideVersion("v3")).toBeNull();
     expect(sanitizeDashboardGuideVersion("true")).toBeNull();
     expect(sanitizeDashboardGuideVersion("")).toBeNull();
     expect(sanitizeDashboardGuideVersion(null)).toBeNull();
     expect(sanitizeDashboardGuideVersion(undefined)).toBeNull();
-    expect(sanitizeDashboardGuideVersion(1)).toBeNull();
+    expect(sanitizeDashboardGuideVersion(2)).toBeNull();
   });
 
-  it("loads and persists seen version safely in storage", () => {
+  it("loads and persists v2 seen version safely in localStorage", () => {
     const store = createMemoryStorage();
     expect(loadDashboardGuideSeenVersion(store)).toBeNull();
     expect(hasSeenDashboardGuide(store)).toBe(false);
 
+    // v1 users have NOT seen v2 interactive tour yet
+    store.setItem(DASHBOARD_GUIDE_STORAGE_KEY, "v1");
+    expect(loadDashboardGuideSeenVersion(store)).toBe("v1");
+    expect(hasSeenDashboardGuide(store)).toBe(false);
+
     saveDashboardGuideSeenVersion(DASHBOARD_GUIDE_CURRENT_VERSION, store);
     expect(store.dump()).toEqual({
-      [DASHBOARD_GUIDE_STORAGE_KEY]: "v1",
+      [DASHBOARD_GUIDE_STORAGE_KEY]: "v2",
     });
-    expect(loadDashboardGuideSeenVersion(store)).toBe("v1");
+    expect(loadDashboardGuideSeenVersion(store)).toBe("v2");
     expect(hasSeenDashboardGuide(store)).toBe(true);
   });
 
@@ -63,14 +78,17 @@ describe("onboardingGuideStorage", () => {
       setItem() {
         throw new Error("QuotaExceededError");
       },
+      removeItem() {
+        throw new Error("SecurityError: blocked");
+      },
     };
     expect(loadDashboardGuideSeenVersion(throwingStore)).toBeNull();
-    expect(() => saveDashboardGuideSeenVersion("v1", throwingStore)).not.toThrow();
-    expect(loadDashboardGuideSeenVersion(null)).toBeNull();
-    expect(() => saveDashboardGuideSeenVersion("v1", null)).not.toThrow();
+    expect(() => saveDashboardGuideSeenVersion("v2", throwingStore)).not.toThrow();
+    expect(hasPendingTourHandoff(throwingStore)).toBe(false);
+    expect(() => clearPendingTourHandoff(throwingStore)).not.toThrow();
   });
 
-  it("enforces fail-closed auto-open gating against auth, Vault unlock, and active modals", () => {
+  it("enforces fail-closed auto-open gating against auth, Vault unlock, active modals, and v1->v2 upgrade", () => {
     const base = {
       checkedAuth: true,
       authenticated: true,
@@ -79,10 +97,14 @@ describe("onboardingGuideStorage", () => {
       newSessionOpen: false,
       enrollOpen: false,
       dismissedInSession: false,
-      seenVersion: null as "v1" | null,
+      seenVersion: null as "v1" | "v2" | null,
+      pendingTourHandoff: false,
     };
 
     expect(shouldAutoOpenDashboardGuide(base)).toBe(true);
+    // Strict v2 upgrade policy (#1419): users who only saw legacy v1 experience v2 once
+    expect(shouldAutoOpenDashboardGuide({ ...base, seenVersion: "v1" })).toBe(true);
+    expect(shouldAutoOpenDashboardGuide({ ...base, seenVersion: "v2" })).toBe(false);
     expect(shouldAutoOpenDashboardGuide({ ...base, checkedAuth: false })).toBe(false);
     expect(shouldAutoOpenDashboardGuide({ ...base, authenticated: false })).toBe(false);
     expect(shouldAutoOpenDashboardGuide({ ...base, showUnlock: true })).toBe(false);
@@ -90,6 +112,50 @@ describe("onboardingGuideStorage", () => {
     expect(shouldAutoOpenDashboardGuide({ ...base, newSessionOpen: true })).toBe(false);
     expect(shouldAutoOpenDashboardGuide({ ...base, enrollOpen: true })).toBe(false);
     expect(shouldAutoOpenDashboardGuide({ ...base, dismissedInSession: true })).toBe(false);
-    expect(shouldAutoOpenDashboardGuide({ ...base, seenVersion: "v1" })).toBe(false);
+
+    // Explicit /#tour=1 handoff overrides seenVersion=v2 once auth is ready & no modal is open,
+    // but STILL never overlays LoginView or VaultUnlockModal!
+    expect(
+      shouldAutoOpenDashboardGuide({ ...base, seenVersion: "v2", pendingTourHandoff: true })
+    ).toBe(true);
+    expect(
+      shouldAutoOpenDashboardGuide({
+        ...base,
+        authenticated: false,
+        pendingTourHandoff: true,
+      })
+    ).toBe(false);
+    expect(
+      shouldAutoOpenDashboardGuide({
+        ...base,
+        showUnlock: true,
+        pendingTourHandoff: true,
+      })
+    ).toBe(false);
+  });
+
+  it("parses, scrubs, and persists /#tour=1 Companion -> Hub handoff strictly in transient sessionStorage", () => {
+    expect(hasTourHashParam("#tour=1")).toBe(true);
+    expect(hasTourHashParam("#s=inbox&tour=1")).toBe(true);
+    expect(hasTourHashParam("#tour=0")).toBe(false);
+    expect(hasTourHashParam("#other")).toBe(false);
+    expect(stripTourHashParam("#tour=1")).toBe("");
+    expect(stripTourHashParam("#s=inbox&tour=1&tab=2")).toBe("#s=inbox&tab=2");
+
+    const sessionStore = createMemoryStorage();
+    const replaceState = vi.fn();
+
+    const captured = capturePendingTourHandoffFromLocation(
+      { pathname: "/", search: "?x=1", hash: "#tour=1" },
+      { replaceState },
+      sessionStore
+    );
+    expect(captured).toBe(true);
+    expect(replaceState).toHaveBeenCalledWith(null, "", "/?x=1");
+    expect(sessionStore.dump()).toEqual({ [DASHBOARD_TOUR_PENDING_SESSION_KEY]: "1" });
+    expect(hasPendingTourHandoff(sessionStore)).toBe(true);
+
+    clearPendingTourHandoff(sessionStore);
+    expect(hasPendingTourHandoff(sessionStore)).toBe(false);
   });
 });

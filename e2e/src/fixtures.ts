@@ -148,7 +148,7 @@ export async function loginAndUnlock(
   // dialog. Dedicated onboarding tests pass `{ showOnboardingGuide: true }`.
   if (!opts?.showOnboardingGuide) {
     await page.evaluate(() => {
-      window.localStorage.setItem("hydra.dashboard.guide.seenVersion", "v1");
+      window.localStorage.setItem("hydra.dashboard.guide.seenVersion", "v2");
     });
   }
 

@@ -114,6 +114,7 @@ export function DesktopWorkbenchHeader({
           <Tooltip content={t("nav.newSessionTitle")} side="bottom">
             <button
               type="button"
+              data-tour="hub-new-session-btn"
               onClick={() => onOpenNewSession({ machineId: activeMachine.machine_id })}
               className="h-7 inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-elevated px-2.5 text-xs font-medium text-fg transition"
             >
@@ -127,6 +128,7 @@ export function DesktopWorkbenchHeader({
             <button
               type="button"
               data-testid="header-guide-btn"
+              data-tour="hub-guide-btn"
               onClick={onOpenGuide}
               aria-label={t("guide.headerButtonAria")}
               className="h-7 w-7 inline-flex items-center justify-center rounded-lg border border-line text-fg-muted hover:bg-hover hover:text-fg transition"

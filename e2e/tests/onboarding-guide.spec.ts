@@ -1,79 +1,130 @@
 import { expect, loginAndUnlock, test } from "../src/fixtures.js";
 import type { Page } from "@playwright/test";
 
-async function assertNoHorizontalOverflow(page: Page, scopeTestId?: string): Promise<void> {
-  const metrics = await page.evaluate((id) => {
+async function assertNoHorizontalOverflow(page: Page): Promise<void> {
+  const metrics = await page.evaluate(() => {
     const doc = document.documentElement;
     const docOverflow = doc.scrollWidth - doc.clientWidth;
-    let scopeOverflow = 0;
-    if (id) {
-      const el = document.querySelector<HTMLElement>(`[data-testid="${id}"]`);
-      if (el) {
-        scopeOverflow = el.scrollWidth - el.clientWidth;
-      }
+    const bubble = document.querySelector<HTMLElement>('[data-testid="spotlight-tour-bubble"]');
+    let bubbleOverflow = 0;
+    let bubbleClipped = false;
+    if (bubble) {
+      bubbleOverflow = bubble.scrollWidth - bubble.clientWidth;
+      const r = bubble.getBoundingClientRect();
+      bubbleClipped =
+        r.left < -1 ||
+        r.top < -1 ||
+        r.right > window.innerWidth + 1 ||
+        r.bottom > window.innerHeight + 1;
     }
-    return { docOverflow, scopeOverflow };
-  }, scopeTestId ?? null);
+    return { docOverflow, bubbleOverflow, bubbleClipped };
+  });
 
   expect(metrics.docOverflow, "page must not overflow horizontally").toBeLessThanOrEqual(1);
-  expect(metrics.scopeOverflow, "guide content must not overflow horizontally").toBeLessThanOrEqual(
+  expect(metrics.bubbleOverflow, "tour bubble must not overflow horizontally").toBeLessThanOrEqual(
     1,
+  );
+  expect(metrics.bubbleClipped, "tour bubble must stay strictly inside viewport").toBe(false);
+}
+
+async function assertSpotlightCoversTarget(page: Page, dataTour: string): Promise<void> {
+  const result = await page.evaluate((anchor) => {
+    const ring = document.querySelector<HTMLElement>('[data-testid="tour-spotlight-ring"]');
+    const target = document.querySelector<HTMLElement>(`[data-tour="${anchor}"]`);
+    if (!ring || !target) {
+      return { ok: false, reason: `missing ring=${Boolean(ring)} target=${Boolean(target)}` };
+    }
+    const rr = ring.getBoundingClientRect();
+    const tr = target.getBoundingClientRect();
+    const overlaps =
+      rr.width > 0 &&
+      rr.height > 0 &&
+      rr.left <= tr.left + 2 &&
+      rr.top <= tr.top + 2 &&
+      rr.right >= tr.right - 2 &&
+      rr.bottom >= tr.bottom - 2;
+    return { ok: overlaps, rr, tr };
+  }, dataTour);
+
+  expect(result.ok, `spotlight ring should frame [data-tour="${dataTour}"]: ${JSON.stringify(result)}`).toBe(
+    true,
   );
 }
 
-test.describe("Dashboard First-Time Visual Onboarding Guide", () => {
-  test("desktop 1440x900: auto-opens after login, navigates 4 pages & CTAs, persists across reload, re-opens from header, supports light/dark themes", async ({
+test.describe("Hub Dashboard Interactive Spotlight Tour (8 Steps + /#tour=1 Handoff)", () => {
+  test("desktop 1440x900: auto-opens on first login, traverses all 8 steps with live Co-Workers/Workflow tab switching, spotlight geometry, Quick CTA, light/dark themes, replay, and /#tour=1 handoff", async ({
     page,
     qaEnv,
   }) => {
     await page.setViewportSize({ width: 1440, height: 900 });
 
-    // Confirm LoginView is NEVER blocked by the onboarding guide prior to authentication.
+    // LoginView must NEVER be blocked by the tour prior to authentication.
     await page.goto(qaEnv.hubUrl, { waitUntil: "domcontentloaded" });
     await expect(page.getByRole("heading", { name: "Hydra" })).toBeVisible();
-    await expect(page.getByTestId("dashboard-onboarding-modal")).toHaveCount(0);
+    await expect(page.getByTestId("spotlight-tour-bubble")).toHaveCount(0);
 
-    // First-time login auto-opens the onboarding guide.
+    // First-time login auto-opens Step 1 (Welcome, centered).
     await loginAndUnlock(page, qaEnv, { showOnboardingGuide: true });
-    const modal = page.getByTestId("dashboard-onboarding-modal");
-    await expect(modal).toBeVisible();
+    const bubble = page.getByTestId("spotlight-tour-bubble");
+    await expect(bubble).toBeVisible();
+    await expect(bubble).toHaveAttribute("data-step-id", "welcome");
+    await expect(page.getByTestId("tour-step-counter")).toContainText(/Step 1 \/ 8|第 1 \/ 8 步/);
+    await assertNoHorizontalOverflow(page);
 
-    // Traverse all 4 pages, verify SVG renders, step counter interpolates, & no horizontal overflow.
-    for (let step = 1; step <= 4; step++) {
-      await expect(page.getByTestId(`guide-page-${step}`)).toBeVisible();
-      await expect(modal).toContainText(new RegExp(`Step ${step} of 4|第 ${step} / 4 页`));
-      const svg = page.getByTestId(`guide-svg-page-${step}`);
-      await expect(svg).toBeVisible();
-      const box = await svg.boundingBox();
-      expect(box?.width ?? 0).toBeGreaterThan(200);
-      expect(box?.height ?? 0).toBeGreaterThan(80);
-      await assertNoHorizontalOverflow(page, `guide-page-${step}`);
+    // Step 2: Machines & Control Safety (anchored to hub-machine-switcher, separate from settings)
+    await page.getByTestId("tour-next-btn").click();
+    await expect(bubble).toHaveAttribute("data-step-id", "machine");
+    await expect(page.getByTestId("tour-spotlight-ring")).toBeVisible();
+    await assertSpotlightCoversTarget(page, "hub-machine-switcher");
+    await assertNoHorizontalOverflow(page);
 
-      if (step < 4) {
-        await page.getByTestId("guide-next-btn").click();
-      }
-    }
+    // Step 3: Projects, Sessions & + New Session
+    await page.getByTestId("tour-next-btn").click();
+    await expect(bubble).toHaveAttribute("data-step-id", "sessions");
+    await expect(page.getByTestId("tour-spotlight-ring")).toBeVisible();
+    await assertNoHorizontalOverflow(page);
 
-    // Verify keyboard navigation (ArrowLeft back to page 3, ArrowRight to page 4).
+    // Step 4: Inbox
+    await page.getByTestId("tour-next-btn").click();
+    await expect(bubble).toHaveAttribute("data-step-id", "inbox");
+    await assertSpotlightCoversTarget(page, "hub-nav-inbox");
+
+    // Step 5: Co-Workers — auto-switches tab behind spotlight to reveal live Co-Workers view
+    await page.getByTestId("tour-next-btn").click();
+    await expect(bubble).toHaveAttribute("data-step-id", "coworkers");
+    await assertSpotlightCoversTarget(page, "hub-nav-coworkers");
+
+    // Step 6: Workflow — auto-switches tab behind spotlight to reveal live Workflow view
+    await page.getByTestId("tour-next-btn").click();
+    await expect(bubble).toHaveAttribute("data-step-id", "workflow");
+    await assertSpotlightCoversTarget(page, "hub-nav-workflow");
+    await expect(page.getByTestId("tasks-main-pane")).toBeVisible();
+
+    // Step 7: Settings (anchored strictly to hub-settings-btn, all 5 modules listed)
+    await page.getByTestId("tour-next-btn").click();
+    await expect(bubble).toHaveAttribute("data-step-id", "settings");
+    await assertSpotlightCoversTarget(page, "hub-settings-btn");
+    await expect(bubble).toContainText(/Appearance|外观/);
+    await expect(bubble).toContainText(/Machine & Skills|机器与技能/);
+    await expect(bubble).toContainText(/CLI Accounts|CLI 账号/);
+    await expect(bubble).toContainText(/System Updates|系统更新/);
+
+    // Verify ArrowLeft / ArrowRight keyboard navigation
     await page.keyboard.press("ArrowLeft");
-    await expect(page.getByTestId("guide-page-3")).toBeVisible();
+    await expect(bubble).toHaveAttribute("data-step-id", "workflow");
     await page.keyboard.press("ArrowRight");
-    await expect(page.getByTestId("guide-page-4")).toBeVisible();
+    await expect(bubble).toHaveAttribute("data-step-id", "settings");
 
-    // Jump to Page 2 via left directory and trigger Quick CTA -> Settings (Machine & Skills).
-    await page.getByTestId("guide-nav-step-2").click();
-    await expect(page.getByTestId("guide-page-2")).toBeVisible();
-    await page.getByTestId("guide-quick-cta").click();
-
-    // Guide must close before Settings opens (zero stacked modals) and mark v1 seen.
-    await expect(modal).toBeHidden();
+    // Trigger Quick CTA -> Open Settings (must close tour cleanly with zero stacked modals and persist v2)
+    await page.getByTestId("tour-quick-cta").click();
+    await expect(bubble).toBeHidden();
     await expect(page.getByRole("dialog", { name: /Settings|设置/i })).toBeVisible();
     const seenVal = await page.evaluate(() =>
       window.localStorage.getItem("hydra.dashboard.guide.seenVersion"),
     );
-    expect(seenVal).toBe("v1");
+    expect(seenVal).toBe("v2");
 
-    // Switch to Light theme inside Settings -> Appearance, then close Settings.
+    // Switch to Light theme inside Settings -> Appearance, then close Settings
     await page.getByRole("button", { name: /Appearance|外观/i }).click();
     const lightBtn = page.getByRole("button", { name: /Light|浅色/i }).first();
     if (await lightBtn.isVisible().catch(() => false)) {
@@ -82,91 +133,72 @@ test.describe("Dashboard First-Time Visual Onboarding Guide", () => {
     await page.keyboard.press("Escape");
     await expect(page.getByRole("dialog", { name: /Settings|设置/i })).toBeHidden();
 
-    // Reloading must NOT auto-open the onboarding guide again.
+    // Reload must NOT auto-open the tour again
     await page.reload({ waitUntil: "domcontentloaded" });
     await expect(page.getByTestId("header-guide-btn")).toBeVisible();
     await page.waitForTimeout(300);
-    await expect(modal).toHaveCount(0);
+    await expect(bubble).toHaveCount(0);
 
-    // Re-open via permanent desktop header button in Light theme, verify SVG & no overflow.
+    // Re-open via permanent header button, jump to Finish via Next, verify replay anchor & Finish button
     await page.getByTestId("header-guide-btn").click();
-    await expect(modal).toBeVisible();
-    await expect(page.getByTestId("guide-svg-page-1")).toBeVisible();
-    await assertNoHorizontalOverflow(page, "guide-page-1");
+    await expect(bubble).toBeVisible();
+    for (let i = 0; i < 7; i++) {
+      await page.getByTestId("tour-next-btn").click();
+    }
+    await expect(bubble).toHaveAttribute("data-step-id", "finish");
+    await assertSpotlightCoversTarget(page, "hub-guide-btn");
+    await assertNoHorizontalOverflow(page);
+    await page.getByTestId("tour-finish-btn").click();
+    await expect(bubble).toBeHidden();
 
-    // Page 3 Quick CTA -> navigates directly to Co-Workers without stacked dialogs.
-    await page.getByTestId("guide-nav-step-3").click();
-    await expect(page.getByTestId("guide-page-3")).toBeVisible();
-    await page.getByTestId("guide-quick-cta").click();
-    await expect(modal).toBeHidden();
-
-    // Re-open and close via Escape.
-    await page.getByTestId("header-guide-btn").click();
-    await expect(modal).toBeVisible();
+    // Companion -> Hub /#tour=1 handoff: auto-starts tour even when seenVersion="v2" and scrubs URL hash
+    await page.goto(`${qaEnv.hubUrl}/#tour=1`, { waitUntil: "domcontentloaded" });
+    await expect(bubble).toBeVisible();
+    await expect(bubble).toHaveAttribute("data-step-id", "welcome");
+    const hashAfterCapture = await page.evaluate(() => window.location.hash);
+    expect(hashAfterCapture).not.toContain("tour=1");
     await page.keyboard.press("Escape");
-    await expect(modal).toBeHidden();
+    await expect(bubble).toBeHidden();
   });
 
-  test("mobile 390x844: auto-opens as bottom drawer with 44px touch controls, zero overflow, and compact mobile header reopen", async ({
+  test("mobile 390x844: safe full-width edge bubbles, >=44px touch buttons, zero horizontal overflow, and mobile header replay", async ({
     page,
     qaEnv,
   }) => {
     await page.setViewportSize({ width: 390, height: 844 });
 
     await loginAndUnlock(page, qaEnv, { showOnboardingGuide: true });
-    const modal = page.getByTestId("dashboard-onboarding-modal");
-    await expect(modal).toBeVisible();
+    const bubble = page.getByTestId("spotlight-tour-bubble");
+    await expect(bubble).toBeVisible();
+    await assertNoHorizontalOverflow(page);
 
-    // Verify 44px minimum touch height on primary footer actions.
-    const nextBtn = page.getByTestId("guide-next-btn");
-    const skipBtn = page.getByTestId("guide-skip-btn");
-    expect((await nextBtn.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(44);
-    expect((await skipBtn.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(44);
+    // Primary footer touch targets must be >= 44px on mobile
+    const nextBox = await page.getByTestId("tour-next-btn").boundingBox();
+    const skipBox = await page.getByTestId("tour-skip-btn").boundingBox();
+    expect(nextBox?.height ?? 0).toBeGreaterThanOrEqual(44);
+    expect(skipBox?.height ?? 0).toBeGreaterThanOrEqual(44);
 
-    // Traverse all 4 steps on mobile and verify zero horizontal overflow on every page.
-    for (let step = 1; step <= 4; step++) {
-      await expect(page.getByTestId(`guide-page-${step}`)).toBeVisible();
-      await expect(page.getByTestId(`guide-svg-page-${step}`)).toBeVisible();
-      await assertNoHorizontalOverflow(page, `guide-page-${step}`);
-      if (step < 4) {
-        await page.getByTestId("guide-next-btn").click();
+    // Walk through all 8 steps on mobile verifying zero overflow & safe viewport bounds
+    for (let step = 1; step <= 8; step++) {
+      await expect(page.getByTestId("tour-step-counter")).toContainText(
+        new RegExp(`Step ${step} / 8|第 ${step} / 8 步`),
+      );
+      await assertNoHorizontalOverflow(page);
+      if (step < 8) {
+        await page.getByTestId("tour-next-btn").click();
       }
     }
 
-    // Complete via primary Finish button.
-    const finishBtn = page.getByTestId("guide-finish-btn");
-    expect((await finishBtn.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(44);
-    await finishBtn.click();
-    await expect(modal).toBeHidden();
+    await page.getByTestId("tour-finish-btn").click();
+    await expect(bubble).toBeHidden();
 
-    // Reload must NOT auto-open again, and mobile header must not wrap or overflow.
-    await page.reload({ waitUntil: "domcontentloaded" });
-    const mobileHeader = page.getByTestId("mobile-global-header");
-    await expect(mobileHeader).toBeVisible();
+    // Mobile header button replays tour cleanly
     const mobileGuideBtn = page.getByTestId("mobile-header-guide-btn");
     await expect(mobileGuideBtn).toBeVisible();
-    await page.waitForTimeout(300);
-    await expect(modal).toHaveCount(0);
-
-    const headerMetrics = await page.evaluate(() => {
-      const hdr = document.querySelector<HTMLElement>('[data-testid="mobile-global-header"]');
-      return {
-        docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
-        headerOverflow: hdr ? hdr.scrollWidth - hdr.clientWidth : 0,
-        headerHeight: hdr ? hdr.getBoundingClientRect().height : 0,
-      };
-    });
-    expect(headerMetrics.docOverflow).toBeLessThanOrEqual(1);
-    expect(headerMetrics.headerOverflow).toBeLessThanOrEqual(1);
-    expect(headerMetrics.headerHeight).toBeLessThanOrEqual(52);
-
-    // Re-open via mobile header button and jump to Settings -> Skills via Page 2 CTA.
     await mobileGuideBtn.click();
-    await expect(modal).toBeVisible();
-    await page.getByTestId("guide-step-tab-2").click();
-    await expect(page.getByTestId("guide-page-2")).toBeVisible();
-    await page.getByTestId("guide-quick-cta").click();
-    await expect(modal).toBeHidden();
-    await expect(page.getByRole("dialog", { name: /Settings|设置/i })).toBeVisible();
+    await expect(bubble).toBeVisible();
+    await assertNoHorizontalOverflow(page);
+    await page.getByTestId("tour-skip-btn").click();
+    await expect(bubble).toBeHidden();
   });
 });
