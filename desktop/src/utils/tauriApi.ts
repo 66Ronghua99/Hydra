@@ -81,6 +81,7 @@ export interface CompanionPreferences {
   embedded_hub_allowed_users?: string;
   embedded_agent_enabled?: boolean;
   last_applied_companion_sha256?: string;
+  onboarding_guide_seen_version?: string | null;
 }
 
 export interface CompanionPreferencesPatch {
@@ -97,6 +98,7 @@ export interface CompanionPreferencesPatch {
   embedded_hub_allowed_users?: string;
   embedded_agent_enabled?: boolean;
   last_applied_companion_sha256?: string;
+  onboarding_guide_seen_version?: string;
 }
 
 export interface StagedBinaryItem {

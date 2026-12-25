@@ -27,6 +27,26 @@ pub const ALLOWED_LOCALES: &[&str] = &["en", "zh-CN"];
 pub const ALLOWED_UPDATE_CHANNELS: &[&str] = &["auto", "release", "dev"];
 pub const DEFAULT_LOCAL_HUB_PORT: u16 = 8080;
 pub const MIN_LOCAL_HUB_PORT: u16 = 1024;
+pub const MAX_ONBOARDING_GUIDE_VERSION_LEN: usize = 16;
+
+/// Validates `onboarding_guide_seen_version` (`[G-TRIG-1]`): strictly `^[a-z0-9._-]{1,16}$`.
+/// Rejects whitespace, uppercase letters, control characters, special symbols, and >16 bytes.
+pub fn validate_onboarding_guide_seen_version(raw: &str) -> Result<String, String> {
+    if raw.is_empty() || raw.len() > MAX_ONBOARDING_GUIDE_VERSION_LEN {
+        return Err(format!(
+            "Invalid onboarding_guide_seen_version: length must be 1..={MAX_ONBOARDING_GUIDE_VERSION_LEN}"
+        ));
+    }
+    if !raw
+        .bytes()
+        .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
+    {
+        return Err(
+            "Invalid onboarding_guide_seen_version: must match ^[a-z0-9._-]{1,16}$".to_string(),
+        );
+    }
+    Ok(raw.to_string())
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -219,6 +239,8 @@ pub struct CompanionPreferences {
     pub embedded_agent_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_applied_companion_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onboarding_guide_seen_version: Option<String>,
 }
 
 impl Default for CompanionPreferences {
@@ -237,6 +259,7 @@ impl Default for CompanionPreferences {
             embedded_hub_allowed_users: None,
             embedded_agent_enabled: None,
             last_applied_companion_sha256: None,
+            onboarding_guide_seen_version: None,
         }
     }
 }
@@ -259,6 +282,7 @@ pub struct CompanionPreferencesPatch {
     pub embedded_hub_allowed_users: Option<String>,
     pub embedded_agent_enabled: Option<bool>,
     pub last_applied_companion_sha256: Option<String>,
+    pub onboarding_guide_seen_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -406,6 +430,13 @@ pub fn normalize_and_validate_preferences(
                 ));
             }
             prefs.last_applied_companion_sha256 = Some(sha);
+        }
+    }
+
+    if let Some(raw_ver) = prefs.onboarding_guide_seen_version.take() {
+        if !raw_ver.is_empty() {
+            let valid = validate_onboarding_guide_seen_version(&raw_ver)?;
+            prefs.onboarding_guide_seen_version = Some(valid);
         }
     }
 
@@ -638,6 +669,9 @@ pub fn update_companion_preferences_at(
         } else {
             Some(sha)
         };
+    }
+    if let Some(ver) = patch.onboarding_guide_seen_version {
+        current.onboarding_guide_seen_version = if ver.is_empty() { None } else { Some(ver) };
     }
 
     write_companion_preferences(&path, current)
@@ -1180,5 +1214,99 @@ mod tests {
         ] {
             assert!(normalize_and_validate_preferences(bad).is_err());
         }
+    }
+
+    #[test]
+    fn test_onboarding_guide_seen_version_compat_validation_and_patch() {
+        let hydra_dir = temp_hydra_dir("hydra-guide-prefs");
+        let prefs_path = companion_prefs_path(&hydra_dir);
+
+        // 1. Legacy companion.json without `onboarding_guide_seen_version` deserializes cleanly.
+        fs::write(
+            &prefs_path,
+            r#"{"role_mode":"local","hub_network_mode":"local","locale":"zh-CN","update_channel":"auto"}"#,
+        )
+        .unwrap();
+        let legacy = read_companion_preferences(&prefs_path).unwrap();
+        assert_eq!(legacy.onboarding_guide_seen_version, None);
+
+        // 2. Patch with valid "v1" persists and round-trips cleanly.
+        let saved = update_companion_preferences_at(
+            &hydra_dir,
+            CompanionPreferencesPatch {
+                onboarding_guide_seen_version: Some("v1".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(saved.onboarding_guide_seen_version.as_deref(), Some("v1"));
+        let reread = read_companion_preferences(&prefs_path).unwrap();
+        assert_eq!(reread.onboarding_guide_seen_version.as_deref(), Some("v1"));
+
+        // Additional valid pattern characters (`[a-z0-9._-]`, up to 16 bytes).
+        let saved_ext = update_companion_preferences_at(
+            &hydra_dir,
+            CompanionPreferencesPatch {
+                onboarding_guide_seen_version: Some("v1.2_beta-012345".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            saved_ext.onboarding_guide_seen_version.as_deref(),
+            Some("v1.2_beta-012345")
+        );
+
+        // 3. Empty string "" clears `onboarding_guide_seen_version` to None (omitted on disk).
+        let cleared = update_companion_preferences_at(
+            &hydra_dir,
+            CompanionPreferencesPatch {
+                onboarding_guide_seen_version: Some(String::new()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cleared.onboarding_guide_seen_version, None);
+        let raw_on_disk = fs::read_to_string(&prefs_path).unwrap();
+        assert!(!raw_on_disk.contains("onboarding_guide_seen_version"));
+
+        // 4. Reject invalid formats: whitespace, uppercase, control chars, special chars, >16 bytes.
+        for bad in [
+            " ",
+            " v1",
+            "v1 ",
+            "v1 bad",
+            "V1",
+            "v1!",
+            "v1/2",
+            "../v1",
+            "v1\n",
+            "v1\0",
+            "aaaaaaaaaaaaaaaaa", // 17 bytes
+        ] {
+            let res = update_companion_preferences_at(
+                &hydra_dir,
+                CompanionPreferencesPatch {
+                    onboarding_guide_seen_version: Some(bad.to_string()),
+                    ..Default::default()
+                },
+            );
+            assert!(
+                res.is_err(),
+                "expected invalid onboarding_guide_seen_version '{bad:?}' to be rejected"
+            );
+        }
+
+        // 5. `deny_unknown_fields` remains enforced on both CompanionPreferences and Patch.
+        assert!(serde_json::from_str::<CompanionPreferences>(
+            r#"{"onboarding_guide_seen_version":"v1","unexpected_field":true}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<CompanionPreferencesPatch>(
+            r#"{"onboarding_guide_seen_version":"v1","unexpected_field":true}"#
+        )
+        .is_err());
+
+        let _ = fs::remove_dir_all(&hydra_dir);
     }
 }

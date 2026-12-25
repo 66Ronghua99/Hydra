@@ -336,6 +336,9 @@ export function WelcomeWizard({
   onBanner,
 }: WelcomeWizardProps) {
   const [branch, setBranch] = useState<WizardBranch>(initialBranch);
+  useEffect(() => {
+    setBranch(initialBranch);
+  }, [initialBranch]);
   const selectBranch = (next: WizardBranch) => {
     setBranch(next);
     // Lock wizardOverride in App.tsx so mid-wizard refreshes (e.g. Hub Plan A init changing
