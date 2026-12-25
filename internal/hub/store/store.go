@@ -69,8 +69,23 @@ func isFileDBPath(dbPath string) bool {
 }
 
 func Open(dbPath string) (*Store, error) {
+	return openStore(dbPath, true)
+}
+
+// OpenExisting opens an already-existing, non-empty Hub SQLite database without
+// creating missing files or mutating schema. Used by short-lived local CLI
+// commands (e.g. `hub pair-local`) that must fail closed on uninitialized paths
+// and never silently create an empty hub.db.
+func OpenExisting(dbPath string) (*Store, error) {
+	return openStore(dbPath, false)
+}
+
+func openStore(dbPath string, allowCreate bool) (*Store, error) {
 	if strings.TrimSpace(dbPath) == "" {
 		return nil, fmt.Errorf("db path must not be empty")
+	}
+	if !allowCreate && !isFileDBPath(dbPath) {
+		return nil, fmt.Errorf("existing db path must be a regular filesystem path")
 	}
 
 	created := false
@@ -91,30 +106,48 @@ func Open(dbPath string) (*Store, error) {
 			if !info.Mode().IsRegular() {
 				return nil, fmt.Errorf("db path %q is not a regular file", dbPath)
 			}
+			if !allowCreate && info.Size() <= 0 {
+				return nil, fmt.Errorf("db file %q is empty", dbPath)
+			}
+		} else if !allowCreate {
+			return nil, fmt.Errorf("stat existing db file: %w", lerr)
 		} else if !errors.Is(lerr, os.ErrNotExist) {
 			return nil, fmt.Errorf("stat db file: %w", lerr)
 		}
 
-		dir := filepath.Dir(dbPath)
-		if dir != "" && dir != "." {
-			if err := fssec.EnsurePrivateDir(dir); err != nil {
-				return nil, fmt.Errorf("create db directory: %w", err)
+		if allowCreate {
+			dir := filepath.Dir(dbPath)
+			if dir != "" && dir != "." {
+				if err := fssec.EnsurePrivateDir(dir); err != nil {
+					return nil, fmt.Errorf("create db directory: %w", err)
+				}
 			}
-		}
-		f, err := os.OpenFile(dbPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
-		if err == nil {
-			created = true
-			if closeErr := f.Close(); closeErr != nil {
-				_ = os.Remove(dbPath)
-				return nil, fmt.Errorf("close new db file: %w", closeErr)
+			f, err := os.OpenFile(dbPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+			if err == nil {
+				created = true
+				if closeErr := f.Close(); closeErr != nil {
+					_ = os.Remove(dbPath)
+					return nil, fmt.Errorf("close new db file: %w", closeErr)
+				}
+				if aclErr := fssec.RestrictFile(dbPath); aclErr != nil {
+					_ = os.Remove(dbPath)
+					return nil, fmt.Errorf("restrict new db file: %w", aclErr)
+				}
+			} else if !errors.Is(err, os.ErrExist) {
+				return nil, fmt.Errorf("create db file: %w", err)
+			} else {
+				if aclErr := fssec.RestrictFile(dbPath); aclErr != nil {
+					return nil, fmt.Errorf("restrict existing db file: %w", aclErr)
+				}
 			}
-			if aclErr := fssec.RestrictFile(dbPath); aclErr != nil {
-				_ = os.Remove(dbPath)
-				return nil, fmt.Errorf("restrict new db file: %w", aclErr)
-			}
-		} else if !errors.Is(err, os.ErrExist) {
-			return nil, fmt.Errorf("create db file: %w", err)
 		} else {
+			f, err := os.OpenFile(dbPath, os.O_RDWR, 0o600)
+			if err != nil {
+				return nil, fmt.Errorf("open existing db file: %w", err)
+			}
+			if closeErr := f.Close(); closeErr != nil {
+				return nil, fmt.Errorf("close existing db probe: %w", closeErr)
+			}
 			if aclErr := fssec.RestrictFile(dbPath); aclErr != nil {
 				return nil, fmt.Errorf("restrict existing db file: %w", aclErr)
 			}
@@ -140,13 +173,21 @@ func Open(dbPath string) (*Store, error) {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
+	// Security Invariant [LM-PAIR-2]: busy_timeout MUST be set BEFORE journal_mode=WAL
+	// so short-lived concurrent processes (e.g. `hub pair-local`) wait cleanly instead
+	// of failing immediately with SQLITE_BUSY against a live Hub connection.
+	if _, err := db.Exec(`PRAGMA busy_timeout=5000;`); err != nil {
+		_ = db.Close()
+		cleanupOnErr()
+		return nil, err
+	}
+
 	// Security Invariant [S3-1]: hub.db stores owner auth, TOTP, recovery hashes,
 	// machine enrollment keys, and device revocations; synchronous MUST stay FULL.
 	if _, err := db.Exec(`
 		PRAGMA journal_mode=WAL;
 		PRAGMA synchronous=FULL;
 		PRAGMA foreign_keys=ON;
-		PRAGMA busy_timeout=5000;
 		PRAGMA cache_size=-8000;
 		PRAGMA temp_store=MEMORY;
 		PRAGMA journal_size_limit=33554432;
@@ -156,10 +197,12 @@ func Open(dbPath string) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{db: db}
-	if err := s.migrate(); err != nil {
-		_ = db.Close()
-		cleanupOnErr()
-		return nil, err
+	if allowCreate {
+		if err := s.migrate(); err != nil {
+			_ = db.Close()
+			cleanupOnErr()
+			return nil, err
+		}
 	}
 	if dbPath != ":memory:" {
 		if err := restrictSQLiteSidecars(dbPath); err != nil {
@@ -195,6 +238,9 @@ func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil
 	}
+	// Best-effort planner optimization: transient SQLITE_BUSY under concurrent
+	// WAL writers (e.g. `hub pair-local`) must never mask caller success or skip
+	// closing the underlying DB handle.
 	_, _ = s.db.Exec(`PRAGMA optimize;`)
 	return s.db.Close()
 }
@@ -534,6 +580,19 @@ func (s *Store) ConsumePairingToken(tokenHash string, now int64) (bool, error) {
 		return false, err
 	}
 	return n == 1, nil
+}
+
+// PrunePairingTokens removes pairing tokens that are already used or expired
+// (expires_at < now), preserving active tokens including the expires_at == now boundary.
+func (s *Store) PrunePairingTokens(now int64) (int64, error) {
+	res, err := s.db.Exec(
+		`DELETE FROM pairing_tokens WHERE used = 1 OR expires_at < ?`,
+		now,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 func (s *Store) RegisterMachine(m MachineRecord) error {

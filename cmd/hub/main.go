@@ -36,17 +36,19 @@ func main() {
 		log.Printf("warning: harden DLL search path: %v", err)
 	}
 	if len(os.Args) < 2 {
-		log.Fatalf("usage: hub <init|serve|version> [flags]")
+		log.Fatalf("usage: hub <init|pair-local|serve|version> [flags]")
 	}
 	switch os.Args[1] {
 	case "init":
 		runInit(os.Args[2:])
+	case "pair-local":
+		runPairLocal(os.Args[2:])
 	case "serve":
 		runServe(os.Args[2:])
 	case "version", "--version", "-version":
 		fmt.Println(version.Current().String())
 	default:
-		log.Fatalf("unknown subcommand %q (expected init, serve, or version)", os.Args[1])
+		log.Fatalf("unknown subcommand %q (expected init, pair-local, serve, or version)", os.Args[1])
 	}
 }
 

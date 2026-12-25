@@ -70,6 +70,157 @@ func TestValidateConfigFailClosed(t *testing.T) {
 			},
 		},
 		{
+			name: "valid local loopback ipv6",
+			cfg: Config{
+				Addr:          "[::1]:8080",
+				PublicURL:     "http://[::1]:8080",
+				SecureCookies: false,
+			},
+		},
+		{
+			name: "valid local loopback localhost",
+			cfg: Config{
+				Addr:          "localhost:8080",
+				PublicURL:     "http://localhost:8080",
+				SecureCookies: false,
+			},
+		},
+		{
+			name: "valid local loopback default port 80",
+			cfg: Config{
+				Addr:          "127.0.0.1:80",
+				PublicURL:     "http://127.0.0.1",
+				SecureCookies: false,
+			},
+		},
+		{
+			name: "valid direct https non-tailscale wildcard addr",
+			cfg: Config{
+				Addr:          ":443",
+				PublicURL:     "https://hub.example.com",
+				SecureCookies: true,
+			},
+		},
+		{
+			name: "reject local loopback empty addr",
+			cfg: Config{
+				Addr:          "",
+				PublicURL:     "http://127.0.0.1:8080",
+				SecureCookies: false,
+			},
+			wantErr: "loopback",
+		},
+		{
+			name: "reject local loopback wildcard addr",
+			cfg: Config{
+				Addr:          ":8080",
+				PublicURL:     "http://127.0.0.1:8080",
+				SecureCookies: false,
+			},
+			wantErr: "loopback",
+		},
+		{
+			name: "reject local loopback 0.0.0.0 addr",
+			cfg: Config{
+				Addr:          "0.0.0.0:8080",
+				PublicURL:     "http://127.0.0.1:8080",
+				SecureCookies: false,
+			},
+			wantErr: "loopback",
+		},
+		{
+			name: "reject local loopback ipv6 wildcard addr",
+			cfg: Config{
+				Addr:          "[::]:8080",
+				PublicURL:     "http://[::1]:8080",
+				SecureCookies: false,
+			},
+			wantErr: "loopback",
+		},
+		{
+			name: "reject local loopback lan ip addr",
+			cfg: Config{
+				Addr:          "192.168.1.50:8080",
+				PublicURL:     "http://127.0.0.1:8080",
+				SecureCookies: false,
+			},
+			wantErr: "loopback",
+		},
+		{
+			name: "reject local loopback port zero",
+			cfg: Config{
+				Addr:          "127.0.0.1:0",
+				PublicURL:     "http://127.0.0.1:8080",
+				SecureCookies: false,
+			},
+			wantErr: "port 1..65535",
+		},
+		{
+			name: "reject local loopback port out of range",
+			cfg: Config{
+				Addr:          "127.0.0.1:70000",
+				PublicURL:     "http://127.0.0.1:8080",
+				SecureCookies: false,
+			},
+			wantErr: "port 1..65535",
+		},
+		{
+			name: "reject local loopback non-loopback http public-url",
+			cfg: Config{
+				Addr:          "127.0.0.1:8080",
+				PublicURL:     "http://example.com:8080",
+				SecureCookies: true,
+			},
+			wantErr: "loopback --public-url",
+		},
+		{
+			name: "reject insecure cookies on https public-url",
+			cfg: Config{
+				Addr:          "127.0.0.1:8080",
+				PublicURL:     "https://127.0.0.1:8080",
+				SecureCookies: false,
+			},
+			wantErr: "http:// loopback",
+		},
+		{
+			name: "reject local loopback mismatched ports",
+			cfg: Config{
+				Addr:          "127.0.0.1:8080",
+				PublicURL:     "http://127.0.0.1:9090",
+				SecureCookies: false,
+			},
+			wantErr: "match --addr port",
+		},
+		{
+			name: "reject local loopback default port 80 mismatch with 8080",
+			cfg: Config{
+				Addr:          "127.0.0.1:8080",
+				PublicURL:     "http://127.0.0.1",
+				SecureCookies: false,
+			},
+			wantErr: "match --addr port",
+		},
+		{
+			name: "reject local loopback allow-funnel",
+			cfg: Config{
+				Addr:          "127.0.0.1:8080",
+				PublicURL:     "http://127.0.0.1:8080",
+				SecureCookies: false,
+				AllowFunnel:   true,
+			},
+			wantErr: "--allow-funnel",
+		},
+		{
+			name: "reject local loopback allowed-tailscale-users",
+			cfg: Config{
+				Addr:                  "127.0.0.1:8080",
+				PublicURL:             "http://127.0.0.1:8080",
+				SecureCookies:         false,
+				AllowedTailscaleUsers: []string{"alice@example.com"},
+			},
+			wantErr: "--tailscale-serve",
+		},
+		{
 			name: "reject tailscale-serve wildcard addr",
 			cfg: Config{
 				Addr:           ":8080",
@@ -291,7 +442,8 @@ func TestHostAllowlistTailscaleServeAndLocalLoopback(t *testing.T) {
 		})
 	}
 
-	// Local dev mode: loopback aliases on the same port are allowed, arbitrary Host is rejected.
+	// Local dev mode: loopback aliases on the same port from loopback peer are allowed,
+	// arbitrary Host or non-loopback peer is rejected.
 	hDev, err := Wrap(Config{
 		Addr:          "127.0.0.1:8080",
 		PublicURL:     "http://127.0.0.1:8080",
@@ -303,6 +455,7 @@ func TestHostAllowlistTailscaleServeAndLocalLoopback(t *testing.T) {
 	for _, host := range []string{"127.0.0.1:8080", "localhost:8080", "[::1]:8080"} {
 		req := httptest.NewRequest(http.MethodGet, "http://"+host+"/", nil)
 		req.Host = host
+		req.RemoteAddr = "127.0.0.1:50000"
 		rec := httptest.NewRecorder()
 		hDev.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
@@ -311,10 +464,77 @@ func TestHostAllowlistTailscaleServeAndLocalLoopback(t *testing.T) {
 	}
 	evilReq := httptest.NewRequest(http.MethodGet, "http://evil.com/", nil)
 	evilReq.Host = "evil.com"
+	evilReq.RemoteAddr = "127.0.0.1:50000"
 	evilRec := httptest.NewRecorder()
 	hDev.ServeHTTP(evilRec, evilReq)
 	if evilRec.Code != http.StatusForbidden {
 		t.Fatalf("dev evil host expected 403, got %d", evilRec.Code)
+	}
+}
+
+func TestLocalLoopbackHTTPModeRuntimeDefenseInDepth(t *testing.T) {
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	h, err := Wrap(Config{
+		Addr:          "127.0.0.1:8080",
+		PublicURL:     "http://127.0.0.1:8080",
+		SecureCookies: false,
+	}, okHandler)
+	if err != nil {
+		t.Fatalf("Wrap local loopback: %v", err)
+	}
+
+	cases := []struct {
+		name         string
+		method       string
+		path         string
+		host         string
+		remoteAddr   string
+		origin       string
+		secFetchSite string
+		cookie       string
+		funnelHeader string
+		wantCode     int
+	}{
+		{name: "loopback ipv4 peer allowed", method: http.MethodGet, path: "/", host: "127.0.0.1:8080", remoteAddr: "127.0.0.1:51001", wantCode: http.StatusOK},
+		{name: "loopback ipv6 peer allowed", method: http.MethodGet, path: "/", host: "127.0.0.1:8080", remoteAddr: "[::1]:51002", wantCode: http.StatusOK},
+		{name: "non-loopback peer blocked on root", method: http.MethodGet, path: "/", host: "127.0.0.1:8080", remoteAddr: "198.51.100.5:51003", wantCode: http.StatusForbidden},
+		{name: "non-loopback peer blocked on api", method: http.MethodGet, path: "/api/machines", host: "127.0.0.1:8080", remoteAddr: "192.0.2.1:51004", wantCode: http.StatusForbidden},
+		{name: "non-loopback peer allowed on healthz", method: http.MethodGet, path: "/healthz", host: "127.0.0.1:8080", remoteAddr: "198.51.100.5:51005", wantCode: http.StatusOK},
+		{name: "funnel header blocked even from loopback", method: http.MethodGet, path: "/", host: "127.0.0.1:8080", remoteAddr: "127.0.0.1:51006", funnelHeader: "?1", wantCode: http.StatusForbidden},
+		{name: "cross-port loopback host blocked", method: http.MethodGet, path: "/", host: "127.0.0.1:9090", remoteAddr: "127.0.0.1:51007", wantCode: http.StatusForbidden},
+		{name: "non-loopback host blocked", method: http.MethodGet, path: "/", host: "evil.example.com:8080", remoteAddr: "127.0.0.1:51008", wantCode: http.StatusForbidden},
+		{name: "same-origin POST allowed", method: http.MethodPost, path: "/api/auth/logout", host: "127.0.0.1:8080", remoteAddr: "127.0.0.1:51009", origin: "http://127.0.0.1:8080", secFetchSite: "same-origin", cookie: "actrl_access=abc", wantCode: http.StatusOK},
+		{name: "cross-site localhost to 127.0.0.1 blocked via Sec-Fetch-Site", method: http.MethodPost, path: "/api/auth/logout", host: "127.0.0.1:8080", remoteAddr: "127.0.0.1:51010", origin: "http://localhost:8080", secFetchSite: "cross-site", cookie: "actrl_access=abc", wantCode: http.StatusForbidden},
+		{name: "cross-port origin blocked on POST", method: http.MethodPost, path: "/api/auth/logout", host: "127.0.0.1:8080", remoteAddr: "127.0.0.1:51011", origin: "http://127.0.0.1:9090", cookie: "actrl_access=abc", wantCode: http.StatusForbidden},
+		{name: "scheme-mismatch origin blocked on POST", method: http.MethodPost, path: "/api/auth/logout", host: "127.0.0.1:8080", remoteAddr: "127.0.0.1:51012", origin: "https://127.0.0.1:8080", cookie: "actrl_access=abc", wantCode: http.StatusForbidden},
+		{name: "cookie-bearing POST without Origin or Sec-Fetch-Site blocked", method: http.MethodPost, path: "/api/machines/pairing-token", host: "127.0.0.1:8080", remoteAddr: "127.0.0.1:51013", cookie: "actrl_access=abc", wantCode: http.StatusForbidden},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, "http://"+tc.host+tc.path, nil)
+			req.Host = tc.host
+			req.RemoteAddr = tc.remoteAddr
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			if tc.secFetchSite != "" {
+				req.Header.Set("Sec-Fetch-Site", tc.secFetchSite)
+			}
+			if tc.cookie != "" {
+				req.Header.Set("Cookie", tc.cookie)
+			}
+			if tc.funnelHeader != "" {
+				req.Header.Set("Tailscale-Funnel-Request", tc.funnelHeader)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.wantCode {
+				t.Fatalf("got %d, want %d (body=%s)", rec.Code, tc.wantCode, rec.Body.String())
+			}
+		})
 	}
 }
 
