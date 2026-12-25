@@ -525,6 +525,9 @@ jobs:
       (needs.test.result == 'success' || needs.test.result == 'skipped') &&
       needs.changes.outputs.core_unix == 'true'
     runs-on: ubuntu-latest
+    concurrency:
+      group: dev-build-publish
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
@@ -623,6 +626,9 @@ jobs:
         needs.build-desktop-windows.result == 'success'
       )
     runs-on: ubuntu-latest
+    concurrency:
+      group: dev-build-publish
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:

@@ -486,26 +486,6 @@ jobs:
             ./internal/agent/hubdial/... \
             ./cmd/hub/...
 
-      - name: Install, test & build desktop frontend
-        if: needs.changes.outputs.desktop_windows_rust == 'true' || needs.changes.outputs.desktop_package == 'true'
-        run: |
-          set -euo pipefail
-          pnpm --dir desktop install --frozen-lockfile
-          pnpm --dir desktop test
-          pnpm --dir desktop build
-
-      - name: Rust clippy (-D warnings)
-        if: needs.changes.outputs.desktop_windows_rust == 'true' || needs.changes.outputs.desktop_package == 'true'
-        env:
-          HYDRA_NO_SERVICE_CTL: "1"
-        run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
-
-      - name: Rust unit tests
-        if: needs.changes.outputs.desktop_windows_rust == 'true' || needs.changes.outputs.desktop_package == 'true'
-        env:
-          HYDRA_NO_SERVICE_CTL: "1"
-        run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
-
       - name: Install workspace dependencies & build embedded Web UI (packaging mode)
         if: needs.changes.outputs.desktop_package == 'true'
         run: |
@@ -535,6 +515,41 @@ jobs:
             -o desktop/src-tauri/binaries/hydra-agent-server-x86_64-pc-windows-msvc.exe \
             ./cmd/agent-server
           ls -lh desktop/src-tauri/binaries/
+
+      - name: Stage placeholder Windows sidecars for tauri_build check (non-packaging mode)
+        if: needs.changes.outputs.desktop_package != 'true' && needs.changes.outputs.desktop_windows_rust == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p desktop/src-tauri/binaries
+          : > desktop/src-tauri/binaries/hydra-hub-x86_64-pc-windows-msvc.exe
+          : > desktop/src-tauri/binaries/hydra-agent-server-x86_64-pc-windows-msvc.exe
+
+      - name: Install, test & build desktop frontend
+        if: needs.changes.outputs.desktop_windows_rust == 'true' || needs.changes.outputs.desktop_package == 'true'
+        run: |
+          set -euo pipefail
+          pnpm --dir desktop install --frozen-lockfile
+          pnpm --dir desktop test
+          pnpm --dir desktop build
+
+      - name: Rust clippy (-D warnings)
+        if: needs.changes.outputs.desktop_windows_rust == 'true' || needs.changes.outputs.desktop_package == 'true'
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+        run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Rust unit tests
+        if: needs.changes.outputs.desktop_windows_rust == 'true' || needs.changes.outputs.desktop_package == 'true'
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+        run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
+
+      - name: Clean up placeholder Windows sidecars (non-packaging mode)
+        if: always() && needs.changes.outputs.desktop_package != 'true' && needs.changes.outputs.desktop_windows_rust == 'true'
+        run: |
+          rm -f \
+            desktop/src-tauri/binaries/hydra-hub-x86_64-pc-windows-msvc.exe \
+            desktop/src-tauri/binaries/hydra-agent-server-x86_64-pc-windows-msvc.exe
 
       - name: Package self-contained Windows NSIS installer
         if: needs.changes.outputs.desktop_package == 'true'
