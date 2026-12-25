@@ -134,7 +134,18 @@ test.describe("Workroom Scheduled Triggers E2E", () => {
 
     // 8. Verify 390x844 mobile viewport: header clock opens right drawer + modal has zero horizontal overflow.
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.getByTestId("workroom-schedules-header-btn").click();
+    const mobileCoworkersTab = page.getByRole("button", { name: /AI 同事|Co-Workers|Coworkers/i }).first();
+    await expect(mobileCoworkersTab).toBeVisible({ timeout: 10_000 });
+    await mobileCoworkersTab.click();
+    const headerClockBtn = page.getByTestId("workroom-schedules-header-btn");
+    if (!(await headerClockBtn.isVisible().catch(() => false))) {
+      const mobileRoomEntry = page.getByText("Schedules E2E Room").first();
+      if (await mobileRoomEntry.isVisible().catch(() => false)) {
+        await mobileRoomEntry.click();
+      }
+    }
+    await expect(headerClockBtn).toBeVisible({ timeout: 10_000 });
+    await headerClockBtn.click();
     const mobileCard = page.getByTestId("workroom-schedules-card");
     await expect(mobileCard).toBeVisible();
     await mobileCard.getByTestId("schedules-new-btn").click();
