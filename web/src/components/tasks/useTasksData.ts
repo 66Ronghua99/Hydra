@@ -19,6 +19,7 @@ import type { TranslateFn } from "../../i18n/index.js";
 import {
   applyTaskHubDraftJobEvent,
   computeNeedsYouCount,
+  mergeTaskHubDraftJob,
   removeTaskHubDraftJob,
   shouldRefreshTasksOnEvent,
   sortTaskHubDraftJobs,
@@ -139,25 +140,11 @@ export function useTasksData({
       if (wResp.payload) setWorktrees(wResp.payload.worktrees ?? []);
       if (dResp.payload && Array.isArray(dResp.payload.jobs)) {
         setDraftJobs((prev) => {
-          // Preserve already-fetched preview/validation for unchanged completed jobs across refreshes
+          // Monotonically merge server list against local WS state without resurrecting dismissed jobs.
           const byId = new Map(prev.map((j) => [j.job_id, j]));
-          const next = dResp.payload!.jobs.map((incoming) => {
-            const existing = byId.get(incoming.job_id);
-            if (
-              existing &&
-              incoming.status === "completed" &&
-              existing.status === "completed" &&
-              existing.attempt === incoming.attempt
-            ) {
-              return {
-                ...incoming,
-                preview: incoming.preview ?? existing.preview,
-                validation: incoming.validation ?? existing.validation,
-                apply_result: incoming.apply_result ?? existing.apply_result,
-              };
-            }
-            return incoming;
-          });
+          const next = dResp.payload!.jobs.map((incoming) =>
+            mergeTaskHubDraftJob(byId.get(incoming.job_id), incoming)
+          );
           return sortTaskHubDraftJobs(next);
         });
       }

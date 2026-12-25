@@ -567,4 +567,73 @@ describe("useTasksData", () => {
     expect(res.err).toBe(tEn("tasks.loadFailed"));
     expect(res.loading).toBe(false);
   });
+
+  it("[P1 race] monotonic merge prevents stale HTTP list_taskhub_drafts response from overwriting newer WS completed state", async () => {
+    const data = makeResponses("m-1", "1");
+    const draftsDef = deferred<{ payload: ListTaskHubDraftsResponse }>();
+    let listener: ((frame: WireFrame) => void) | null = null;
+
+    const rpc = vi.fn((_machineId: string, action: string) => {
+      if (action === "list_bots") return Promise.resolve({ payload: data.bots });
+      if (action === "list_tasks") return Promise.resolve({ payload: data.tasks });
+      if (action === ActionListTaskGroups) return Promise.resolve({ payload: data.groups });
+      if (action === "get_task_metrics") return Promise.resolve({ payload: data.metrics });
+      if (action === "list_worktrees") return Promise.resolve({ payload: data.worktrees });
+      if (action === ActionListTaskHubDrafts) return draftsDef.promise;
+      return Promise.resolve({});
+    });
+
+    const client = {
+      rpc,
+      subscribeEvent: vi.fn((cb: (frame: WireFrame) => void) => {
+        listener = cb;
+        return () => {};
+      }),
+    } as unknown as HydraClient;
+
+    const opts: UseTasksDataOptions = {
+      client,
+      machineId: "m-1",
+      machineOnline: true,
+      selectedScope: "",
+      t: tEn,
+    };
+
+    renderHook(() => useTasksData(opts));
+
+    // WS pushes completed state while initial list_taskhub_drafts HTTP RPC is still in flight
+    const wsCompletedJob: TaskHubDraftJob = {
+      ...data.drafts.jobs[0]!,
+      status: "completed",
+      phase: "ready",
+      updated_at: 1700000050,
+    };
+    listener!({
+      type: "event",
+      machine_id: "m-1",
+      action: EventTaskHubDraftJobUpdated,
+      payload: { machine_id: "m-1", job: wsCompletedJob },
+    });
+    expect(renderHook(() => useTasksData(opts)).draftJobs[0]?.status).toBe("completed");
+
+    // Now the in-flight HTTP list_taskhub_drafts returns a stale `queued` snapshot for the same job
+    draftsDef.resolve({
+      payload: {
+        machine_id: "m-1",
+        jobs: [
+          {
+            ...data.drafts.jobs[0]!,
+            status: "queued",
+            phase: "queued",
+            updated_at: 1700000001,
+          },
+        ],
+      },
+    });
+    await flushMicrotasks();
+
+    const finalState = renderHook(() => useTasksData(opts));
+    expect(finalState.draftJobs[0]?.status).toBe("completed");
+    expect(finalState.draftJobs[0]?.phase).toBe("ready");
+  });
 });

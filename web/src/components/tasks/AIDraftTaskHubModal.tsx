@@ -30,6 +30,7 @@ import {
 } from "../coworkers/useCoworkerCliCatalog.js";
 import {
   defaultDraftTimeoutSec,
+  mergeTaskHubDraftJob,
   TASKHUB_DRAFT_PROMPT_MAX_BYTES,
   utf8ByteLength,
 } from "./tasksUtils.js";
@@ -170,26 +171,15 @@ export function AIDraftTaskHubModal({
     shouldAutoInitRuntimeRef.current = false;
   }, [catalogState.catalog, catalogState.loading, catalogState.fetchedForCli, cli]);
 
-  // Merge latest live WS job update with any full preview/validation already fetched locally.
+  const draftJobsRef = useRef(draftJobs);
+  draftJobsRef.current = draftJobs;
+
+  // Monotonically merge latest live WS job update with any full preview/validation already fetched locally.
   const currentJob = useMemo<TaskHubDraftJob | null>(() => {
     if (!activeJobId) return localJob;
     const fromStrip = draftJobs.find((j) => j.job_id === activeJobId);
     if (!fromStrip) return localJob;
-    if (
-      localJob &&
-      localJob.job_id === fromStrip.job_id &&
-      localJob.status === "completed" &&
-      fromStrip.status === "completed" &&
-      localJob.attempt === fromStrip.attempt
-    ) {
-      return {
-        ...fromStrip,
-        preview: fromStrip.preview ?? localJob.preview,
-        validation: fromStrip.validation ?? localJob.validation,
-        apply_result: fromStrip.apply_result ?? localJob.apply_result,
-      };
-    }
-    return fromStrip;
+    return mergeTaskHubDraftJob(localJob ?? undefined, fromStrip);
   }, [activeJobId, draftJobs, localJob]);
 
   const detailFetchSeqRef = useRef(0);
@@ -210,7 +200,7 @@ export function AIDraftTaskHubModal({
           setLoadError(resp.error?.message || t("tasks.aiDraft.preview.loadError"));
           return;
         }
-        setLocalJob(resp.payload.job);
+        setLocalJob((prev) => mergeTaskHubDraftJob(prev ?? undefined, resp.payload!.job));
         onJobUpdated(resp.payload.job);
       } catch (e) {
         if (seq !== detailFetchSeqRef.current) return;
@@ -305,6 +295,32 @@ export function AIDraftTaskHubModal({
     setComposeError("");
     setProgressError("");
     try {
+      const applyStartedJob = (httpJob: TaskHubDraftJob) => {
+        // WS taskhub.draft_job_updated (running/completed/failed) may already have arrived
+        // before the HTTP start/retry response returned its initial `queued` snapshot.
+        const existingFromStrip = draftJobsRef.current.find((j) => j.job_id === httpJob.job_id);
+        const effectiveJob = mergeTaskHubDraftJob(existingFromStrip, httpJob);
+        loadedPreviewKeyRef.current = "";
+        setActiveJobId(effectiveJob.job_id);
+        setLocalJob(effectiveJob);
+        setRetryJobId(null);
+        onJobUpdated(effectiveJob);
+
+        if (effectiveJob.status === "completed") {
+          setTrustBots(false);
+          setDispatchKickoff(true);
+          setApplyError("");
+          setView("preview");
+          const fetchKey = `${effectiveJob.job_id}:${effectiveJob.attempt}`;
+          if (!effectiveJob.preview || !effectiveJob.validation) {
+            loadedPreviewKeyRef.current = fetchKey;
+            void fetchFullDraft(effectiveJob.job_id);
+          }
+          return;
+        }
+        setView("progress");
+      };
+
       if (retryJobId) {
         const payload: RetryTaskHubDraftRequest = {
           job_id: retryJobId,
@@ -324,13 +340,7 @@ export function AIDraftTaskHubModal({
           setComposeError(resp.error?.message || t("tasks.aiDraft.preview.startFailed"));
           return;
         }
-        const job = resp.payload.job;
-        loadedPreviewKeyRef.current = "";
-        setActiveJobId(job.job_id);
-        setLocalJob(job);
-        setRetryJobId(null);
-        onJobUpdated(job);
-        setView("progress");
+        applyStartedJob(resp.payload.job);
       } else {
         const payload: StartTaskHubDraftRequest = {
           mode,
@@ -351,12 +361,7 @@ export function AIDraftTaskHubModal({
           setComposeError(resp.error?.message || t("tasks.aiDraft.preview.startFailed"));
           return;
         }
-        const job = resp.payload.job;
-        loadedPreviewKeyRef.current = "";
-        setActiveJobId(job.job_id);
-        setLocalJob(job);
-        onJobUpdated(job);
-        setView("progress");
+        applyStartedJob(resp.payload.job);
       }
     } catch (e) {
       setComposeError(e instanceof Error ? e.message : t("tasks.aiDraft.preview.startFailed"));
@@ -387,7 +392,7 @@ export function AIDraftTaskHubModal({
         return;
       }
       if (resp.payload?.job) {
-        setLocalJob(resp.payload.job);
+        setLocalJob((prev) => mergeTaskHubDraftJob(prev ?? undefined, resp.payload!.job));
         onJobUpdated(resp.payload.job);
       }
     } catch (e) {

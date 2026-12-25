@@ -683,25 +683,157 @@ export function sortTaskHubDraftJobs(jobs: ReadonlyArray<TaskHubDraftJob>): Task
   });
 }
 
-export function upsertTaskHubDraftJob(
-  prev: ReadonlyArray<TaskHubDraftJob>,
+const RUNNING_PHASE_RANK: Record<string, number> = {
+  queued: 0,
+  initializing: 1,
+  generating: 2,
+  validating: 3,
+  ready: 4,
+};
+
+function isDraftJobApplied(job: TaskHubDraftJob): boolean {
+  return Boolean(job.applied_at && job.applied_at > 0) || job.phase === "applied";
+}
+
+function isDraftJobTerminal(status: TaskHubDraftJob["status"]): boolean {
+  return status === "completed" || status === "failed" || status === "cancelled";
+}
+
+function draftJobLifecycleRank(job: TaskHubDraftJob): number {
+  if (isDraftJobApplied(job)) return 3;
+  if (isDraftJobTerminal(job.status)) return 2;
+  if (job.status === "running") return 1;
+  return 0;
+}
+
+function runningPhaseRank(phase: string): number {
+  return Object.hasOwn(RUNNING_PHASE_RANK, phase) ? RUNNING_PHASE_RANK[phase]! : 0;
+}
+
+/**
+ * Monotonically merges two snapshots of the same TaskHubDraftJob so late-arriving
+ * HTTP responses (`start_taskhub_draft` / `retry_taskhub_draft` / `list_taskhub_drafts`)
+ * carrying stale `queued` or earlier-phase snapshots can never regress live WS state.
+ */
+export function mergeTaskHubDraftJob(
+  existing: TaskHubDraftJob | undefined,
   incoming: TaskHubDraftJob
-): TaskHubDraftJob[] {
-  const existing = prev.find((j) => j.job_id === incoming.job_id);
-  let merged: TaskHubDraftJob = incoming;
-  if (
-    existing &&
-    incoming.status === "completed" &&
-    existing.status === "completed" &&
-    existing.attempt === incoming.attempt
-  ) {
-    merged = {
+): TaskHubDraftJob {
+  if (!existing || existing.job_id !== incoming.job_id) {
+    return incoming;
+  }
+
+  const existingAttempt = existing.attempt || 1;
+  const incomingAttempt = incoming.attempt || 1;
+
+  // Higher attempt (Retry) legitimately starts a brand-new cycle (clearing stale preview/validation/error).
+  if (incomingAttempt > existingAttempt) {
+    return incoming;
+  }
+  if (incomingAttempt < existingAttempt) {
+    return existing;
+  }
+
+  const existingRank = draftJobLifecycleRank(existing);
+  const incomingRank = draftJobLifecycleRank(incoming);
+
+  // Never regress across major lifecycle tiers: applied > terminal > running > queued.
+  if (incomingRank < existingRank) {
+    // Preserve full payload if an applied job lacked preview/validation and incoming completed snapshot carries it.
+    if (
+      existingRank === 3 &&
+      incoming.status === "completed" &&
+      (incoming.preview || incoming.validation) &&
+      (!existing.preview || !existing.validation)
+    ) {
+      return {
+        ...existing,
+        preview: existing.preview ?? incoming.preview,
+        validation: existing.validation ?? incoming.validation,
+      };
+    }
+    return existing;
+  }
+
+  if (incomingRank > existingRank) {
+    if (existing.status === "completed" && incoming.status === "completed") {
+      return {
+        ...incoming,
+        preview: incoming.preview ?? existing.preview,
+        validation: incoming.validation ?? existing.validation,
+        apply_result: incoming.apply_result ?? existing.apply_result,
+      };
+    }
+    return incoming;
+  }
+
+  // Same attempt and same major lifecycle tier.
+  const existingUpdated = existing.updated_at || 0;
+  const incomingUpdated = incoming.updated_at || 0;
+
+  if (incomingRank === 1) {
+    // Both running: enforce monotonic phase progression (queued < initializing < generating < validating < ready).
+    const existingPhase = runningPhaseRank(existing.phase);
+    const incomingPhase = runningPhaseRank(incoming.phase);
+    if (incomingPhase < existingPhase) {
+      return existing;
+    }
+    if (incomingPhase > existingPhase) {
+      return incoming;
+    }
+    return incomingUpdated >= existingUpdated ? incoming : existing;
+  }
+
+  if (incomingRank === 0) {
+    // Both queued.
+    return incomingUpdated >= existingUpdated ? incoming : existing;
+  }
+
+  // Both terminal (rank 2) or both applied (rank 3).
+  if (existing.status === "completed" && incoming.status === "completed") {
+    const incomingHasDetail = Boolean(incoming.preview || incoming.validation);
+    const existingHasDetail = Boolean(existing.preview || existing.validation);
+
+    if (incomingUpdated < existingUpdated && !incomingHasDetail) {
+      return existing;
+    }
+    if (incomingUpdated < existingUpdated && incomingHasDetail) {
+      return {
+        ...existing,
+        preview: existing.preview ?? incoming.preview,
+        validation: existing.validation ?? incoming.validation,
+        apply_result: existing.apply_result ?? incoming.apply_result,
+      };
+    }
+    if (!incomingHasDetail && existingHasDetail && incomingUpdated === existingUpdated) {
+      return {
+        ...existing,
+        ...incoming,
+        preview: existing.preview,
+        validation: existing.validation,
+        validation_valid: existing.validation_valid ?? incoming.validation_valid,
+        error_count: existing.error_count ?? incoming.error_count,
+        warning_count: existing.warning_count ?? incoming.warning_count,
+        apply_result: incoming.apply_result ?? existing.apply_result,
+      };
+    }
+    return {
       ...incoming,
       preview: incoming.preview ?? existing.preview,
       validation: incoming.validation ?? existing.validation,
       apply_result: incoming.apply_result ?? existing.apply_result,
     };
   }
+
+  return incomingUpdated >= existingUpdated ? incoming : existing;
+}
+
+export function upsertTaskHubDraftJob(
+  prev: ReadonlyArray<TaskHubDraftJob>,
+  incoming: TaskHubDraftJob
+): TaskHubDraftJob[] {
+  const existing = prev.find((j) => j.job_id === incoming.job_id);
+  const merged = mergeTaskHubDraftJob(existing, incoming);
   const rest = prev.filter((j) => j.job_id !== incoming.job_id);
   return sortTaskHubDraftJobs([merged, ...rest]);
 }

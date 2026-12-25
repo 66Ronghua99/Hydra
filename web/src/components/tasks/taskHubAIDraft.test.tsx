@@ -29,6 +29,7 @@ import {
   defaultDraftTimeoutSec,
   getDraftBotSecurityHighlights,
   getDraftTaskSecurityHighlights,
+  mergeTaskHubDraftJob,
   shouldRefreshTasksOnEvent,
   upsertTaskHubDraftJob,
 } from "./tasksUtils.js";
@@ -458,6 +459,104 @@ describe("Issue #176 pure helpers & event classification", () => {
       removed: true,
     });
     expect(removed).toEqual([]);
+  });
+
+  it("[P1 race] mergeTaskHubDraftJob enforces monotonic attempt, lifecycle, applied, and running phase ordering", () => {
+    const base = makeDraftJob({
+      job_id: "thdraft-race",
+      attempt: 1,
+      status: "completed",
+      phase: "ready",
+      updated_at: 1700000050,
+    });
+    const staleQueued = makeDraftJob({
+      job_id: "thdraft-race",
+      attempt: 1,
+      status: "queued",
+      phase: "queued",
+      updated_at: 1700000040,
+      preview: undefined,
+      validation: undefined,
+    });
+    const staleRunning = makeDraftJob({
+      job_id: "thdraft-race",
+      attempt: 1,
+      status: "running",
+      phase: "generating",
+      updated_at: 1700000045,
+      preview: undefined,
+      validation: undefined,
+    });
+
+    // Terminal completed MUST NEVER regress to queued or running
+    expect(mergeTaskHubDraftJob(base, staleQueued).status).toBe("completed");
+    expect(mergeTaskHubDraftJob(base, staleQueued).phase).toBe("ready");
+    expect(mergeTaskHubDraftJob(base, staleRunning).status).toBe("completed");
+
+    // Terminal failed / cancelled MUST NEVER regress to queued or running
+    const failedJob = makeDraftJob({
+      job_id: "thdraft-race",
+      attempt: 1,
+      status: "failed",
+      phase: "failed",
+      error: "CLI exited 1",
+      updated_at: 1700000050,
+      preview: undefined,
+      validation: undefined,
+    });
+    expect(mergeTaskHubDraftJob(failedJob, staleQueued).status).toBe("failed");
+    expect(mergeTaskHubDraftJob(failedJob, staleQueued).error).toBe("CLI exited 1");
+
+    const cancelledJob = makeDraftJob({
+      job_id: "thdraft-race",
+      attempt: 1,
+      status: "cancelled",
+      phase: "cancelled",
+      updated_at: 1700000050,
+      preview: undefined,
+      validation: undefined,
+    });
+    expect(mergeTaskHubDraftJob(cancelledJob, staleRunning).status).toBe("cancelled");
+
+    // Applied MUST NEVER regress back to unapplied completed
+    const appliedJob = makeDraftJob({
+      job_id: "thdraft-race",
+      attempt: 1,
+      status: "completed",
+      phase: "applied",
+      applied_at: 1700000099,
+      updated_at: 1700000099,
+    });
+    const mergedApplied = mergeTaskHubDraftJob(appliedJob, base);
+    expect(mergedApplied.applied_at).toBe(1700000099);
+    expect(mergedApplied.phase).toBe("applied");
+
+    // Running phases must never regress (validating -> initializing/generating/queued)
+    const validatingJob = makeDraftJob({
+      job_id: "thdraft-race",
+      attempt: 1,
+      status: "running",
+      phase: "validating",
+      updated_at: 1700000048,
+      preview: undefined,
+      validation: undefined,
+    });
+    expect(mergeTaskHubDraftJob(validatingJob, staleQueued).status).toBe("running");
+    expect(mergeTaskHubDraftJob(validatingJob, staleRunning).phase).toBe("validating");
+
+    // Higher attempt (Retry) cleanly resets back to queued; older attempt is ignored
+    const attempt2Queued = makeDraftJob({
+      job_id: "thdraft-race",
+      attempt: 2,
+      status: "queued",
+      phase: "queued",
+      updated_at: 1700000100,
+      preview: undefined,
+      validation: undefined,
+    });
+    expect(mergeTaskHubDraftJob(failedJob, attempt2Queued).attempt).toBe(2);
+    expect(mergeTaskHubDraftJob(failedJob, attempt2Queued).status).toBe("queued");
+    expect(mergeTaskHubDraftJob(attempt2Queued, failedJob).attempt).toBe(2);
   });
 
   it("computes elapsed seconds from Unix second timestamps cleanly", () => {
@@ -986,6 +1085,203 @@ describe("AIDraftTaskHubModal Compose, Progress, and Preview & Apply views", () 
       job: TaskHubDraftJob;
     }>;
     expect(updatedPreviewEl.props.applyError).toContain("bot conflict");
+  });
+
+  it("[P1 race] AIDraftTaskHubModal handles WS completed/failed arriving BEFORE late HTTP start_taskhub_draft / retry_taskhub_draft queued response", async () => {
+    let resolveStartRpc!: (val: unknown) => void;
+    const startRpcDeferred = new Promise((res) => {
+      resolveStartRpc = res;
+    });
+
+    const staleQueuedFromHttp = makeDraftJob({
+      job_id: "thdraft-fast-ok",
+      status: "queued",
+      phase: "queued",
+      attempt: 1,
+      updated_at: 1700000001,
+      preview: undefined,
+      validation: undefined,
+    });
+    const wsCompletedLight = makeDraftJob({
+      job_id: "thdraft-fast-ok",
+      status: "completed",
+      phase: "ready",
+      attempt: 1,
+      updated_at: 1700000002,
+      preview: undefined,
+      validation: undefined,
+    });
+    const fullCompleted = makeDraftJob({
+      job_id: "thdraft-fast-ok",
+      status: "completed",
+      phase: "ready",
+      attempt: 1,
+      updated_at: 1700000002,
+    });
+
+    const rpc = vi.fn(async (_mid: string, action: string) => {
+      if (action === "get_cli_catalog") return { payload: SAMPLE_CATALOG };
+      if (action === ActionStartTaskHubDraft) return startRpcDeferred;
+      if (action === ActionGetTaskHubDraft) {
+        return { payload: { machine_id: "m-1", job: fullCompleted } };
+      }
+      return { payload: {} };
+    });
+
+    const client = { rpc } as unknown as HydraClient;
+    const vault = {
+      isUnlocked: vi.fn(() => true),
+      signWriteEnvelope: vi.fn(async (_m: string, _a: string, payload: unknown) => ({ payload })),
+    } as unknown as VaultKeyManager;
+
+    let liveJobs: TaskHubDraftJob[] = [];
+    const onJobUpdated = vi.fn((job: TaskHubDraftJob) => {
+      liveJobs = upsertTaskHubDraftJob(liveJobs, job);
+    });
+
+    const renderModal = () =>
+      renderWithHarness(() =>
+        AIDraftTaskHubModal({
+          client,
+          vault,
+          machineId: "m-1",
+          isReadOnly: false,
+          scopes: SAMPLE_SCOPES,
+          draftJobs: liveJobs,
+          initialIntent: { kind: "compose", mode: "task", scopeRoot: "/repo/hydra" },
+          onClose: vi.fn(),
+          onJobUpdated,
+          onJobRemoved: vi.fn(),
+          onApplied: vi.fn(),
+          onRequestUnlock: vi.fn(),
+        })
+      );
+
+    // 1. User fills prompt and clicks submit -> HTTP start_taskhub_draft is in flight
+    let tree = renderModal();
+    await flushMicrotasks();
+    tree = renderModal();
+    const composeEl = tree.props.children.props.children[1] as React.ReactElement<{
+      onPromptChange: (v: string) => void;
+    }>;
+    composeEl.props.onPromptChange("Fast task");
+    tree = renderModal();
+    const composeEl2 = tree.props.children.props.children[1] as React.ReactElement<{
+      onSubmit: () => void;
+    }>;
+    composeEl2.props.onSubmit();
+    await flushMicrotasks();
+
+    // 2. WS events complete the job BEFORE HTTP start_taskhub_draft resolves!
+    liveJobs = upsertTaskHubDraftJob(liveJobs, wsCompletedLight);
+    tree = renderModal();
+
+    // 3. Now late HTTP start_taskhub_draft resolves with stale status="queued"
+    resolveStartRpc({ payload: { ok: true, job: staleQueuedFromHttp } });
+    await flushMicrotasks();
+    tree = renderModal();
+
+    // Modal & strip MUST NOT regress to queued; modal auto-fetches preview and enters Preview view!
+    expect(liveJobs[0]?.status).toBe("completed");
+    expect(rpc).toHaveBeenCalledWith("m-1", ActionGetTaskHubDraft, { job_id: "thdraft-fast-ok" });
+    const previewEl = tree.props.children.props.children[3] as React.ReactElement<{
+      job: TaskHubDraftJob;
+    }>;
+    expect(previewEl).toBeTruthy();
+    expect(previewEl.props.job.status).toBe("completed");
+    expect(previewEl.props.job.preview?.summary).toBe(fullCompleted.preview?.summary);
+
+    // --- Now verify fast-fail race on retry_taskhub_draft (attempt=2 failed before HTTP attempt=2 queued) ---
+    resetHarness();
+    let resolveRetryRpc!: (val: unknown) => void;
+    const retryRpcDeferred = new Promise((res) => {
+      resolveRetryRpc = res;
+    });
+
+    const attempt1Failed = makeDraftJob({
+      job_id: "thdraft-retry-race",
+      attempt: 1,
+      status: "failed",
+      phase: "failed",
+      error: "old attempt 1 error",
+      updated_at: 1700000010,
+      preview: undefined,
+      validation: undefined,
+    });
+    const wsAttempt2Failed = makeDraftJob({
+      job_id: "thdraft-retry-race",
+      attempt: 2,
+      status: "failed",
+      phase: "failed",
+      error: "attempt 2 fast fail",
+      updated_at: 1700000020,
+      preview: undefined,
+      validation: undefined,
+    });
+    const httpAttempt2Queued = makeDraftJob({
+      job_id: "thdraft-retry-race",
+      attempt: 2,
+      status: "queued",
+      phase: "queued",
+      updated_at: 1700000015,
+      preview: undefined,
+      validation: undefined,
+    });
+
+    const retryRpc = vi.fn(async (_mid: string, action: string) => {
+      if (action === "get_cli_catalog") return { payload: SAMPLE_CATALOG };
+      if (action === ActionRetryTaskHubDraft) return retryRpcDeferred;
+      return { payload: {} };
+    });
+
+    let retryJobs: TaskHubDraftJob[] = [attempt1Failed];
+    const onRetryJobUpdated = vi.fn((job: TaskHubDraftJob) => {
+      retryJobs = upsertTaskHubDraftJob(retryJobs, job);
+    });
+
+    const renderRetryModal = () =>
+      renderWithHarness(() =>
+        AIDraftTaskHubModal({
+          client: { rpc: retryRpc } as unknown as HydraClient,
+          vault,
+          machineId: "m-1",
+          isReadOnly: false,
+          scopes: SAMPLE_SCOPES,
+          draftJobs: retryJobs,
+          initialIntent: { kind: "retry", job: attempt1Failed },
+          onClose: vi.fn(),
+          onJobUpdated: onRetryJobUpdated,
+          onJobRemoved: vi.fn(),
+          onApplied: vi.fn(),
+          onRequestUnlock: vi.fn(),
+        })
+      );
+
+    let retryTree = renderRetryModal();
+    await flushMicrotasks();
+    retryTree = renderRetryModal();
+    const retryCompose = retryTree.props.children.props.children[1] as React.ReactElement<{
+      onSubmit: () => void;
+    }>;
+    retryCompose.props.onSubmit();
+    await flushMicrotasks();
+
+    // WS pushes attempt=2 failed BEFORE HTTP retry response returns attempt=2 queued
+    retryJobs = upsertTaskHubDraftJob(retryJobs, wsAttempt2Failed);
+    retryTree = renderRetryModal();
+
+    resolveRetryRpc({ payload: { ok: true, job: httpAttempt2Queued } });
+    await flushMicrotasks();
+    retryTree = renderRetryModal();
+
+    expect(retryJobs[0]?.attempt).toBe(2);
+    expect(retryJobs[0]?.status).toBe("failed");
+    expect(retryJobs[0]?.error).toBe("attempt 2 fast fail");
+    const progressEl = retryTree.props.children.props.children[2] as React.ReactElement<{
+      job: TaskHubDraftJob;
+    }>;
+    expect(progressEl.props.job.status).toBe("failed");
+    expect(progressEl.props.job.error).toBe("attempt 2 fast fail");
   });
 
   it("AIDraftTaskHubModal interactive flow: starts signed draft -> transitions to progress -> auto-fetches preview on completion -> applies with trust_bots=false by default and true when toggled", async () => {
