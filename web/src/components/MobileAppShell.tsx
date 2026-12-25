@@ -1,5 +1,6 @@
 import React from "react";
 import {
+  BookOpen,
   FolderKanban,
   Inbox as InboxIcon,
   KeyRound,
@@ -73,6 +74,7 @@ export interface MobileAppShellProps {
   onToggleMode: (machineId: string, nextMode: "control" | "readonly") => void;
   onOpenAddMachine: () => void;
   onOpenSettings: (section?: SettingsSection) => void;
+  onOpenGuide?: () => void;
   onToggleUnlock: () => void;
   onRequestUnlock: () => void;
   onLogout: () => void;
@@ -136,6 +138,7 @@ export function MobileAppShell({
   onToggleMode,
   onOpenAddMachine,
   onOpenSettings,
+  onOpenGuide,
   onToggleUnlock,
   onRequestUnlock,
   onLogout,
@@ -194,6 +197,18 @@ export function MobileAppShell({
             />
           </div>
           <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+            {onOpenGuide && (
+              <button
+                type="button"
+                data-testid="mobile-header-guide-btn"
+                onClick={onOpenGuide}
+                aria-label={t("guide.headerButtonAria")}
+                title={t("guide.headerButton")}
+                className="h-7 w-7 sm:h-8 sm:w-8 inline-flex items-center justify-center rounded-lg border border-line text-fg-muted hover:bg-hover hover:text-fg transition shrink-0"
+              >
+                <BookOpen className="h-3.5 w-3.5" />
+              </button>
+            )}
             <button
               type="button"
               data-testid="mobile-header-locale-toggle"

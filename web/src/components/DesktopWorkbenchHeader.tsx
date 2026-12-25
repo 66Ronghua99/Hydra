@@ -1,5 +1,6 @@
 import React from "react";
 import {
+  BookOpen,
   KeyRound,
   Languages,
   Lock,
@@ -29,6 +30,7 @@ export interface DesktopWorkbenchHeaderProps {
   skillsNeedsUpdate: boolean;
   releaseUpdateAvailable: boolean;
   onOpenNewSession: (opts?: { machineId?: string; projectPath?: string; agent?: string }) => void;
+  onOpenGuide?: () => void;
   unlocked: boolean;
   onToggleUnlock: () => void;
   onLogout: () => void;
@@ -50,6 +52,7 @@ export function DesktopWorkbenchHeader({
   skillsNeedsUpdate,
   releaseUpdateAvailable,
   onOpenNewSession,
+  onOpenGuide,
   unlocked,
   onToggleUnlock,
   onLogout,
@@ -116,6 +119,19 @@ export function DesktopWorkbenchHeader({
             >
               <Plus className="h-3.5 w-3.5" />
               <span>{t("nav.newSession")}</span>
+            </button>
+          </Tooltip>
+        )}
+        {onOpenGuide && (
+          <Tooltip content={t("guide.headerButton")} side="bottom">
+            <button
+              type="button"
+              data-testid="header-guide-btn"
+              onClick={onOpenGuide}
+              aria-label={t("guide.headerButtonAria")}
+              className="h-7 w-7 inline-flex items-center justify-center rounded-lg border border-line text-fg-muted hover:bg-hover hover:text-fg transition"
+            >
+              <BookOpen className="h-3.5 w-3.5" />
             </button>
           </Tooltip>
         )}
