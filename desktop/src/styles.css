@@ -168,9 +168,41 @@ body {
 
 .role-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
   margin-top: 12px;
+}
+
+.role-card-featured {
+  border-color: var(--primary);
+  background: var(--surface-subtle);
+}
+
+.role-card-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+
+.role-card-title-row h3 {
+  margin: 0;
+}
+
+.pill-primary {
+  background: var(--primary);
+  color: var(--primary-text);
+}
+
+.risk-list {
+  margin: 4px 0 8px;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
 }
 
 @media (max-width: 680px) {

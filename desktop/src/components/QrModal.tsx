@@ -7,9 +7,10 @@ export interface QrModalProps {
   hubUrl: string;
   t: DesktopMessages;
   onClose: () => void;
+  onSwitchToRemote?: () => void;
 }
 
-export function QrModal({ open, hubUrl, t, onClose }: QrModalProps) {
+export function QrModal({ open, hubUrl, t, onClose, onSwitchToRemote }: QrModalProps) {
   useEffect(() => {
     if (!open || typeof window === "undefined") return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -44,7 +45,19 @@ export function QrModal({ open, hubUrl, t, onClose }: QrModalProps) {
             {t.close}
           </button>
         </div>
-        <HubQrCard hubUrl={hubUrl} t={t} hideTitle />
+        <HubQrCard
+          hubUrl={hubUrl}
+          t={t}
+          hideTitle
+          onSwitchToRemote={
+            onSwitchToRemote
+              ? () => {
+                  onClose();
+                  onSwitchToRemote();
+                }
+              : undefined
+          }
+        />
       </div>
     </div>
   );

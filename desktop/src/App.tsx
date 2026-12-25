@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from "react";
+import { NetworkModeSwitchModal } from "./components/NetworkModeSwitchModal";
 import { QrModal } from "./components/QrModal";
 import { RoleDashboard } from "./components/RoleDashboard";
 import { WelcomeWizard, type WizardBranch } from "./components/WelcomeWizard";
@@ -12,6 +13,8 @@ import {
   syncTrayMenu,
   type ApplyUpdateResult,
   type EnvironmentSnapshot,
+  type HubNetworkMode,
+  type SetupLocalStandaloneResult,
   type UpdateCheckResult,
 } from "./utils/tauriApi";
 
@@ -21,7 +24,10 @@ export interface CompanionAppProps {
   initialWizardOpen?: boolean;
   initialWizardBranch?: WizardBranch;
   initialWorkerPaste?: string;
+  initialLocalResult?: SetupLocalStandaloneResult | null;
   initialQrOpen?: boolean;
+  initialNetworkSwitchTarget?: HubNetworkMode | null;
+  initialServeAuthUrl?: string;
   initialSettingsOpen?: boolean;
   initialUpdateCheck?: UpdateCheckResult | null;
   initialApplyResult?: ApplyUpdateResult | null;
@@ -33,7 +39,10 @@ export function App({
   initialWizardOpen = false,
   initialWizardBranch = "choose",
   initialWorkerPaste = "",
+  initialLocalResult = null,
   initialQrOpen = false,
+  initialNetworkSwitchTarget = null,
+  initialServeAuthUrl = "",
   initialSettingsOpen = false,
   initialUpdateCheck = null,
   initialApplyResult = null,
@@ -51,6 +60,9 @@ export function App({
     initialWizardOpen ? initialWizardBranch : null
   );
   const [qrOpen, setQrOpen] = useState(initialQrOpen);
+  const [networkSwitchTarget, setNetworkSwitchTarget] = useState<HubNetworkMode | null>(
+    initialNetworkSwitchTarget
+  );
 
   const t = getMessages(locale);
 
@@ -208,6 +220,7 @@ export function App({
             canReturnToDashboard={effectiveMode !== "unconfigured"}
             initialBranch={wizardOverride ?? initialWizardBranch}
             initialWorkerPaste={initialWorkerPaste}
+            initialLocalResult={initialLocalResult}
             onSelectBranch={(next) => setWizardOverride(next)}
             onReturnToDashboard={() => setWizardOverride(null)}
             onRefresh={refresh}
@@ -221,6 +234,7 @@ export function App({
             t={t}
             onOpenWorkbench={() => void handleOpenWorkbench()}
             onOpenQr={() => setQrOpen(true)}
+            onOpenNetworkSwitch={(target) => setNetworkSwitchTarget(target)}
             onOpenWizard={(branch = "choose") => setWizardOverride(branch)}
             onRefresh={refresh}
             onBanner={pushBanner}
@@ -236,7 +250,23 @@ export function App({
         hubUrl={effectiveHubUrl}
         t={t}
         onClose={() => setQrOpen(false)}
+        onSwitchToRemote={
+          effectiveMode === "local" ? () => setNetworkSwitchTarget("tailscale") : undefined
+        }
       />
+
+      {snapshot && networkSwitchTarget && (
+        <NetworkModeSwitchModal
+          open
+          targetMode={networkSwitchTarget}
+          snapshot={snapshot}
+          t={t}
+          initialServeAuthUrl={initialServeAuthUrl}
+          onClose={() => setNetworkSwitchTarget(null)}
+          onRefresh={refresh}
+          onBanner={pushBanner}
+        />
+      )}
     </div>
   );
 }

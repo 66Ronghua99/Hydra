@@ -63,11 +63,13 @@ export interface ServiceStatus {
   detail: string;
 }
 
-export type EffectiveCompanionMode = "unconfigured" | "launcher" | "worker" | "hub";
+export type EffectiveCompanionMode = "unconfigured" | "local" | "hub" | "worker" | "launcher";
+export type HubNetworkMode = "local" | "tailscale";
 export type CompanionUpdateChannel = "auto" | "release" | "dev";
 
 export interface CompanionPreferences {
-  role_mode?: "launcher" | "worker" | "hub";
+  role_mode?: "local" | "hub" | "worker" | "launcher";
+  hub_network_mode?: HubNetworkMode | string;
   pinned_hub_url?: string;
   locale: "en" | "zh-CN" | string;
   update_channel: CompanionUpdateChannel | string;
@@ -83,6 +85,7 @@ export interface CompanionPreferences {
 
 export interface CompanionPreferencesPatch {
   role_mode?: string;
+  hub_network_mode?: string;
   pinned_hub_url?: string;
   locale?: "en" | "zh-CN";
   update_channel?: CompanionUpdateChannel;
@@ -94,6 +97,114 @@ export interface CompanionPreferencesPatch {
   embedded_hub_allowed_users?: string;
   embedded_agent_enabled?: boolean;
   last_applied_companion_sha256?: string;
+}
+
+export interface StagedBinaryItem {
+  name: string;
+  action:
+    | "installed"
+    | "upgraded"
+    | "force_replaced"
+    | "skipped_same_sha"
+    | "skipped_same_commit"
+    | "kept_existing"
+    | "bundled_direct"
+    | "staged"
+    | "pending_stage"
+    | "unavailable"
+    | string;
+  dest_path: string;
+  bundled_version: string;
+  installed_version: string;
+  sha256: string;
+  reason: string;
+}
+
+export interface StageBundledBinariesRequest {
+  force_sync?: boolean;
+}
+
+export interface StageBundledBinariesResult {
+  platform: string;
+  bundled_available: boolean;
+  target_dir: string;
+  items: StagedBinaryItem[];
+  hub_restarted: boolean;
+  agent_restarted: boolean;
+  skipped_live_control: boolean;
+}
+
+export interface InspectLocalHubStatusRequest {
+  port?: number;
+}
+
+export interface LocalHubStatus {
+  port: number;
+  addr: string;
+  origin: string;
+  port_status: "available" | "hydra_hub" | "occupied_other" | string;
+  hydra_healthy: boolean;
+  suggested_port: number | null;
+  hub_db_initialized: boolean;
+  existing_config_exists: boolean;
+  existing_config_hub_url: string;
+  existing_config_machine_name: string;
+  detail: string;
+}
+
+export interface ManageHubServiceRequest {
+  action: "start" | "stop" | "restart";
+}
+
+export interface SetupLocalStandaloneRequest {
+  allowed_roots: string[];
+  port?: number;
+  machine_name?: string;
+  confirm_replace_existing_worker?: boolean;
+}
+
+export interface SetupLocalStandaloneResult {
+  status: "ready" | "port_conflict" | "worker_conflict" | string;
+  hub_url: string;
+  addr: string;
+  port: number;
+  suggested_port: number | null;
+  existing_worker_hub_url: string | null;
+  existing_worker_machine_name: string | null;
+  agent_action:
+    | "enrolled"
+    | "updated_existing"
+    | "replaced_existing"
+    | "skipped_conflict"
+    | "skipped_sandbox"
+    | string;
+  skipped_live_control: boolean;
+  message: string;
+}
+
+export interface SwitchHubNetworkModeRequest {
+  target_mode: HubNetworkMode;
+  local_port?: number;
+  https_port?: number;
+  allowed_tailscale_users?: string;
+  confirm_disconnect_remote_workers?: boolean;
+  allowed_roots_for_local_agent?: string[];
+  machine_name?: string;
+}
+
+export interface SwitchHubNetworkModeResult {
+  status: "switched" | "serve_auth_required" | string;
+  target_mode: HubNetworkMode | string;
+  effective_mode: "local" | "hub" | string;
+  effective_hub_url: string;
+  addr: string;
+  serve_auth_url: string | null;
+  tailscale_serve_disabled: boolean;
+  agent_updated: boolean;
+  agent_enrolled: boolean;
+  agent_skipped_reason: string | null;
+  skipped_live_control: boolean;
+  message: string;
 }
 
 export interface SetPinnedHubUrlResult {
@@ -207,6 +318,9 @@ export interface EnvironmentSnapshot {
   pinned_workbench_url: string;
   effective_mode?: EffectiveCompanionMode | string;
   effective_hub_url?: string;
+  hub_network_mode?: HubNetworkMode | string | null;
+  bundled_binaries_available?: boolean;
+  bundled_binaries_status?: StagedBinaryItem[];
   companion_prefs?: CompanionPreferences;
   companion_version?: string;
 }
@@ -275,11 +389,13 @@ export function startEmbeddedHub(params: {
   publicUrl: string;
   addr?: string;
   allowedUsers?: string;
+  networkMode?: HubNetworkMode;
 }): Promise<ManagedProcessStatus> {
   return invoke<ManagedProcessStatus>("start_embedded_hub", {
     publicUrl: params.publicUrl,
     addr: params.addr,
     allowedUsers: params.allowedUsers,
+    networkMode: params.networkMode,
   });
 }
 
@@ -345,13 +461,45 @@ export function installHubService(params: {
   addr?: string;
   allowedUsers?: string;
   dbPath?: string;
+  networkMode?: HubNetworkMode;
 }): Promise<ServiceInstallResult> {
   return invoke<ServiceInstallResult>("install_hub_service", {
     publicUrl: params.publicUrl,
     addr: params.addr,
     allowedUsers: params.allowedUsers,
     dbPath: params.dbPath,
+    networkMode: params.networkMode,
   });
+}
+
+export function inspectLocalHubStatus(
+  request?: InspectLocalHubStatusRequest
+): Promise<LocalHubStatus> {
+  return invoke<LocalHubStatus>("inspect_local_hub_status", { request });
+}
+
+export function stageBundledBinaries(
+  request?: StageBundledBinariesRequest
+): Promise<StageBundledBinariesResult> {
+  return invoke<StageBundledBinariesResult>("stage_bundled_binaries", { request });
+}
+
+export function manageHubService(
+  action: "start" | "stop" | "restart"
+): Promise<ServiceStatus> {
+  return invoke<ServiceStatus>("manage_hub_service", { request: { action } });
+}
+
+export function setupLocalStandalone(
+  request: SetupLocalStandaloneRequest
+): Promise<SetupLocalStandaloneResult> {
+  return invoke<SetupLocalStandaloneResult>("setup_local_standalone", { request });
+}
+
+export function switchHubNetworkMode(
+  request: SwitchHubNetworkModeRequest
+): Promise<SwitchHubNetworkModeResult> {
+  return invoke<SwitchHubNetworkModeResult>("switch_hub_network_mode", { request });
 }
 
 export function installAgentService(): Promise<ServiceInstallResult> {

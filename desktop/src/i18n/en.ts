@@ -14,6 +14,7 @@ export const en = {
   loading: "Loading local Hydra status...",
   roles: {
     unconfigured: "Not Configured",
+    local: "Local Standalone",
     launcher: "Launcher",
     worker: "Worker",
     hub: "Central Hub",
@@ -56,6 +57,43 @@ export const en = {
   wizard: {
     title: "Welcome to Hydra Companion",
     subtitle: "Choose how you want to use this computer. You can switch anytime.",
+    recommendedBadge: "Recommended",
+    localCardTitle: "Local Standalone",
+    localCardDesc:
+      "No Tailscale needed. Start Hydra locally in one click and use the AI coding Workbench in your browser immediately — upgrade to Tailscale remote/multi-machine mode anytime.",
+    localCardAction: "Set Up Local Mode",
+    localTitle: "One-Click Local Standalone Setup",
+    localSecurityBanner:
+      "Runs strictly on loopback (127.0.0.1) with zero external network exposure. Full Owner Password, TOTP 2FA, and Ed25519 write-signature security stay enabled — zero terminal commands required.",
+    localStep1Title: "1. Runtime Components",
+    localStep1Ready: "Runtime binaries ready",
+    localStep1BundledReady: "Bundled & Ready",
+    localStep1Staging: "Preparing bundled Hydra binaries...",
+    localStep1NeedDownload:
+      "Bundled binaries were not detected in this build. Download SHA-256 verified Hydra binaries below:",
+    localStep2Title: "2. Owner Security Credentials",
+    localStep2SkippedReady: "Owner credentials already initialized — skipped automatically.",
+    localStep2InitBtn: "Set Owner Password & 2FA",
+    localStep3Title: "3. Select Workspace Directories & Launch",
+    localAdvancedToggle: "Advanced Options (Local Port & Machine Name)",
+    localPortLabel: "Local Loopback Port (1024–65535)",
+    localPortHint: "Bound strictly to 127.0.0.1 — never exposed to 0.0.0.0 or LAN.",
+    localPortInvalidError: "Local port must be an unprivileged port between 1024 and 65535.",
+    localLaunchBtn: "Launch Local Hydra",
+    localLaunchingStageHub: "Starting Local Hub & checking health...",
+    localLaunchingStagePair: "Auto-pairing local Agent securely in RAM...",
+    localLaunchingStageAgent: "Starting local Agent service...",
+    localLaunchSuccessBanner:
+      "Local Hydra is ready! On first browser login, sign in with your Owner Password + Authenticator TOTP code, then enter your Vault Passphrase to unlock signing keys.",
+    localPortConflictTitle: "Port Already Occupied",
+    localPortConflictRetryHint:
+      "Advanced Options has been expanded with a free suggested port — click Launch Local Hydra to retry.",
+    localWorkerConflictTitle: "Existing Worker Points to Another Hub",
+    localWorkerConflictDesc:
+      "This machine is currently registered as a Worker for a different Hydra Hub. Confirm below to replace the local config.yaml and pair with your Local Hub instead:",
+    localWorkerConflictExistingHub: "Existing Worker Hub",
+    localWorkerConflictConfirmBtn: "Replace Worker Config & Pair Locally",
+    localWorkerConflictCancelBtn: "Cancel",
     launcherCardTitle: "Connect to Existing Hub",
     launcherCardDesc:
       "Launcher-only mode. Save your Hub URL to open the Workbench in one click and scan the Mobile QR — no local Worker required.",
@@ -66,7 +104,7 @@ export const en = {
     workerCardAction: "Set Up Worker",
     hubCardTitle: "Set Up as Personal Central Hub",
     hubCardDesc:
-      "Host Hydra Hub on a dedicated single-owner Mac or Linux machine via Tailscale HTTPS.",
+      "Requires Tailscale installed & logged in. Host Hydra Hub on a dedicated always-on Mac or Linux machine via Tailscale HTTPS.",
     hubCardAction: "Set Up Hub",
     launcherTitle: "Connect to Existing Hub (Launcher Mode)",
     launcherDesc:
@@ -127,6 +165,25 @@ export const en = {
     heroConnectedTo: "Connected to",
     heroLauncherReady: "Ready to launch Workbench",
     heroHubHostedAt: "Serving Hub at",
+    heroLocalHostedAt: "Running locally on this computer (loopback only)",
+    enableRemoteAccessBtn: "Enable Remote & Mobile Access",
+    localCardTitle: "Local Standalone Services",
+    localHubStatusLabel: "Local Hub",
+    localAgentStatusLabel: "Local Agent",
+    addLocalWorkspaceBtn: "Add Local Workspace & Enable Local Agent",
+    networkModeCardTitle: "Network Mode",
+    networkModeLocalDesc:
+      "Currently running strictly on local loopback (127.0.0.1). Switch to Tailscale HTTPS anytime to access from your phone or connect remote Workers.",
+    networkModeTailscaleDesc:
+      "Currently exposed privately over Tailscale HTTPS for mobile and remote Workers. You can switch back to Local Standalone mode anytime.",
+    switchToTailscaleBtn: "Switch to Tailscale Remote/Multi-Machine Mode",
+    switchToLocalBtn: "Switch Back to Local Standalone Mode",
+    bundledBinariesSection: "Bundled Runtime Binaries",
+    bundledBinariesDesc:
+      "Hydra automatically protects newer Web OTA versions from silent downgrades. Use manual sync only if you want to restore the binaries shipped with this Companion build.",
+    forceSyncBundledBtn: "Sync to Companion Bundled Version",
+    syncingBundledBtn: "Syncing bundled binaries...",
+    bundledSyncDone: "Bundled binaries synced:",
     serviceCardTitle: "Local Agent Service",
     hubCardTitle: "Central Hub & Tailscale Serve",
     tailscaleCardTitle: "Tailscale Network",
@@ -154,7 +211,7 @@ export const en = {
     repairWorkerBtn: "Re-pair Worker",
     switchRoleBtn: "Switch Role / Setup Wizard",
     serviceActionDone: "Agent service action completed:",
-    hubActionDone: "Embedded Hub action completed:",
+    hubActionDone: "Hub service action completed:",
     installedBinariesDone: "Installed binaries:",
     copyDiagnosticsBtn: "Copy Redacted Diagnostics",
     diagnosticsCopiedNotice: "Redacted diagnostics summary copied to clipboard.",
@@ -162,6 +219,49 @@ export const en = {
     kimiGitBashHint:
       "Note: kimi-code on Windows requires Git Bash (Git for Windows) installed first.",
     processCrashedBadge: "Crashed",
+  },
+  networkSwitch: {
+    toTailscaleTitle: "Upgrade to Tailscale Remote / Multi-Machine Mode",
+    toTailscaleDesc:
+      "Expose this Hub privately over Tailscale HTTPS so you can use Hydra on your phone and connect remote Workers.",
+    toLocalTitle: "Switch Back to Local Standalone Mode",
+    toLocalDesc:
+      "Disable Hydra's Tailscale Serve HTTPS route and return Hub to local loopback (127.0.0.1).",
+    prereqsTitle: "Tailscale Pre-flight Check",
+    recheckBtn: "Re-check Tailscale",
+    errNotInstalled: "Tailscale is not installed. Install Tailscale first, then click Re-check.",
+    errNotLoggedIn: "Tailscale is not running or signed in. Open Tailscale and log in first.",
+    errMagicDnsOff: "Tailscale MagicDNS is disabled. Enable MagicDNS in the Tailscale Admin Console.",
+    errHttpsOff:
+      "Tailscale HTTPS Certificates are disabled. Enable HTTPS in the Tailscale Admin Console.",
+    errFunnelEnabled:
+      "SECURITY BLOCK: Tailscale Funnel is currently enabled (public internet exposure). Run `tailscale funnel off` before switching.",
+    targetUrlLabel: "Target Tailscale HTTPS Origin",
+    httpsPortLabel: "Tailscale HTTPS Port",
+    allowedUsersLabel: "Allowed Tailscale Users (optional CSV)",
+    originNoticeToTailscale:
+      "After switching, sign in again at the HTTPS URL and enter your existing Vault Passphrase once to restore the exact same signing key. Zero data, workspaces, or machines are lost.",
+    originNoticeToLocal:
+      "After switching back, sign in again at http://127.0.0.1 and enter your existing Vault Passphrase once to restore your signing key.",
+    toLocalRiskDisconnect:
+      "Remote devices will disconnect: all other remote Workers and mobile clients connected to this Hub will go offline until you switch back to Tailscale mode.",
+    toLocalRiskZeroLoss:
+      "Zero data loss: your Hub database, session history, and registered machine records are preserved intact.",
+    toLocalRiskOrigin:
+      "Browser re-login required: switching origins requires signing in again and entering your original Vault Passphrase to unlock the same Ed25519 signing key.",
+    pureHubWorkspaceTitle: "Optional: Enable Local Agent on This Machine",
+    pureHubWorkspaceDesc:
+      "This computer does not have a local Worker config.yaml yet. Pick at least one workspace folder below to auto-pair this computer locally, or leave empty to add one later.",
+    toLocalConfirmCheckbox:
+      "I understand remote Workers and mobile clients will go offline when switching to Local Standalone mode.",
+    confirmToTailscaleBtn: "Enable Tailscale Remote Mode",
+    confirmToLocalBtn: "Confirm Switch to Local Mode",
+    switchingBtn: "Switching network mode...",
+    switchedToTailscaleBanner:
+      "Switched to Tailscale HTTPS mode! Open the new HTTPS Workbench URL, sign in, and enter your original Vault Passphrase once to restore your signing key.",
+    switchedToLocalBanner:
+      "Switched back to Local Standalone mode! Open the local Workbench URL and enter your original Vault Passphrase to unlock signing keys.",
+    openNewWorkbenchBtn: "Open New Workbench",
   },
   hubInit: {
     modalTitle: "Initialize Local Hydra Hub",
@@ -284,6 +384,10 @@ export const en = {
     title: "Mobile & PWA Access",
     desc: "Scan this locally generated QR code on your phone over Tailscale to open the Hydra Workbench and add it to your Home Screen. The QR code encodes ONLY the Hub origin (zero tokens or secrets).",
     noOrigin: "Configure or connect to a Hub first to generate the mobile QR code.",
+    loopbackTitle: "Mobile Access Requires Tailscale Remote Mode",
+    loopbackDesc:
+      "Hydra is currently running in Local Standalone mode (127.0.0.1), which is reachable only on this computer. Switch to Tailscale HTTPS Remote Mode to generate a scannable Mobile QR code.",
+    switchToRemoteBtn: "Switch to Tailscale Remote Mode",
     iosStep: "iOS Safari: Open URL -> Share -> Add to Home Screen",
     androidStep: "Android Chrome: Open URL -> Menu -> Install App / Add to Home Screen",
   },

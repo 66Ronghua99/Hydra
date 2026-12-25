@@ -16,6 +16,7 @@ export const zhCN: DesktopMessages = {
   loading: "正在读取本机 Hydra 状态...",
   roles: {
     unconfigured: "未配置",
+    local: "本地单机",
     launcher: "纯启动器",
     worker: "受控节点 Worker",
     hub: "中央 Hub",
@@ -58,6 +59,42 @@ export const zhCN: DesktopMessages = {
   wizard: {
     title: "欢迎使用 Hydra 桌面伴侣",
     subtitle: "请选择本机的使用方式，后续随时可在设置中切换。",
+    recommendedBadge: "推荐",
+    localCardTitle: "本地单机模式",
+    localCardDesc:
+      "无需 Tailscale，本机一键启动 Hydra，立刻在浏览器使用 AI 编程工作台；随时可一键升级为 Tailscale 远程/多机模式。",
+    localCardAction: "一键配置本地模式",
+    localTitle: "一键本地单机配置",
+    localSecurityBanner:
+      "纯本机回环（127.0.0.1）运行，不对外暴露网络；完整保留 Owner 密码、两步验证与 Ed25519 写签名保护，无需打开终端。",
+    localStep1Title: "1. 运行组件就绪",
+    localStep1Ready: "运行组件已就绪",
+    localStep1BundledReady: "内置就绪",
+    localStep1Staging: "正在准备安装包内置 Hydra 组件...",
+    localStep1NeedDownload: "当前构建未包含内置侧车二进制，可点击下方按钮联网下载并校验 SHA-256：",
+    localStep2Title: "2. 初始化 Owner 安全凭据",
+    localStep2SkippedReady: "Owner 凭据已初始化，已自动跳过。",
+    localStep2InitBtn: "设置 Owner 密码与两步验证",
+    localStep3Title: "3. 选择工作区目录并一键启动",
+    localAdvancedToggle: "高级选项（本地端口与本机名称）",
+    localPortLabel: "本地回环端口（1024–65535）",
+    localPortHint: "强制仅监听 127.0.0.1，绝不开放 0.0.0.0 或局域网。",
+    localPortInvalidError: "本地端口必须为 1024 到 65535 之间的非特权端口。",
+    localLaunchBtn: "一键启动本地 Hydra",
+    localLaunchingStageHub: "正在启动本地 Hub 并检测健康状态...",
+    localLaunchingStagePair: "正在内存闭环自动配对本机 Agent...",
+    localLaunchingStageAgent: "正在启动本机 Agent 服务...",
+    localLaunchSuccessBanner:
+      "本地 Hydra 已就绪！首次在浏览器打开需使用刚才设置的 Owner 密码 + 验证器验证码登录，并输入 Vault Passphrase 解锁签名密钥。",
+    localPortConflictTitle: "端口被其他程序占用",
+    localPortConflictRetryHint:
+      "已自动展开高级选项并预填可用建议端口，点击「一键启动本地 Hydra」即可重试。",
+    localWorkerConflictTitle: "检测到本机已接入其他 Hub",
+    localWorkerConflictDesc:
+      "本机 config.yaml 当前注册到另一台 Hydra Hub。确认下方操作将替换为本机配置并配对到当前本地 Hub：",
+    localWorkerConflictExistingHub: "原有 Worker Hub 地址",
+    localWorkerConflictConfirmBtn: "替换本机 Worker 配置并注册到本地 Hub",
+    localWorkerConflictCancelBtn: "取消",
     launcherCardTitle: "仅连接已有 Hub",
     launcherCardDesc:
       "轻量启动器模式：保存 Hub 地址即可一键打开工作台和手机扫码，无需注册本机 Worker。",
@@ -68,7 +105,7 @@ export const zhCN: DesktopMessages = {
     workerCardAction: "配置 Worker 节点",
     hubCardTitle: "将本机设为个人中心 Hub",
     hubCardDesc:
-      "在个人独占的 Mac / Linux 设备上通过 Tailscale HTTPS 托管中央 Hub。",
+      "需已安装并登录 Tailscale，适合固定常开主机；通过 Tailscale HTTPS 托管中央 Hub。",
     hubCardAction: "配置中央 Hub",
     launcherTitle: "仅连接已有 Hub（纯工作台启动器）",
     launcherDesc:
@@ -127,6 +164,25 @@ export const zhCN: DesktopMessages = {
     heroConnectedTo: "已连接至",
     heroLauncherReady: "已就绪，点击打开工作台",
     heroHubHostedAt: "本机托管 Hub",
+    heroLocalHostedAt: "纯本机回环运行（不对外暴露网络）",
+    enableRemoteAccessBtn: "开启远程与手机访问",
+    localCardTitle: "本地单机服务状态",
+    localHubStatusLabel: "本地 Hub",
+    localAgentStatusLabel: "本地 Agent",
+    addLocalWorkspaceBtn: "添加本机工作区并启用本机 Agent",
+    networkModeCardTitle: "网络模式",
+    networkModeLocalDesc:
+      "当前仅在本机回环（127.0.0.1）运行。随时可一键升级为 Tailscale HTTPS，开启手机扫码与远程多机接入。",
+    networkModeTailscaleDesc:
+      "当前通过 Tailscale HTTPS 私密暴露给手机端与远程 Worker。随时可切回纯本地单机模式。",
+    switchToTailscaleBtn: "切换到 Tailscale 远程/多机模式",
+    switchToLocalBtn: "切回本地单机模式",
+    bundledBinariesSection: "内置运行组件同步",
+    bundledBinariesDesc:
+      "Hydra 自动保护通过 Web OTA 升级的更新版本不被静默降级；仅在需要恢复安装包内置版本时点击下方手动同步。",
+    forceSyncBundledBtn: "同步为安装包内置版本",
+    syncingBundledBtn: "正在同步内置组件...",
+    bundledSyncDone: "内置组件同步完成：",
     serviceCardTitle: "本机 Agent 服务",
     hubCardTitle: "中央 Hub 与 Tailscale Serve",
     tailscaleCardTitle: "Tailscale 网络",
@@ -152,15 +208,56 @@ export const zhCN: DesktopMessages = {
     switchRoleSection: "角色与重新配对",
     addWorkerBtn: "将本机接入为 Worker",
     repairWorkerBtn: "重新配对 Worker",
-    switchRoleBtn: "切换角色 / 打开 3 选 1 向导",
+    switchRoleBtn: "切换角色 / 打开配置向导",
     serviceActionDone: "Agent 服务操作已完成：",
-    hubActionDone: "内置 Hub 操作已完成：",
+    hubActionDone: "Hub 服务操作已完成：",
     installedBinariesDone: "已完成安装：",
     copyDiagnosticsBtn: "复制脱敏环境诊断摘要",
     diagnosticsCopiedNotice: "已复制脱敏诊断摘要到剪贴板（零密文）。",
     windowsCliInstallTitle: "Windows 官方 CLI 安装命令（PowerShell）",
     kimiGitBashHint: "提示：Windows 上使用 kimi-code 需预先安装 Git Bash（Git for Windows）。",
     processCrashedBadge: "异常熔断",
+  },
+  networkSwitch: {
+    toTailscaleTitle: "升级为 Tailscale 远程/多机模式",
+    toTailscaleDesc:
+      "通过 Tailscale HTTPS 私密暴露本机 Hub，立即启用手机扫码 PWA 与远程多机 Worker 接入。",
+    toLocalTitle: "切回本地单机模式",
+    toLocalDesc:
+      "精准关闭 Hydra 对应的 Tailscale Serve HTTPS 映射，并将 Hub 切回本机回环地址（127.0.0.1）。",
+    prereqsTitle: "Tailscale 实时前置检查",
+    recheckBtn: "重新检测",
+    errNotInstalled: "尚未安装 Tailscale，请先安装后再点击「重新检测」。",
+    errNotLoggedIn: "Tailscale 未运行或未登录，请先打开 Tailscale 完成登录。",
+    errMagicDnsOff: "尚未开启 MagicDNS，请在 Tailscale 控制台开启 MagicDNS。",
+    errHttpsOff: "尚未开启 HTTPS 证书，请在 Tailscale 控制台开启 HTTPS Certificates。",
+    errFunnelEnabled:
+      "安全拦截：当前节点开启了 Tailscale Funnel（公网暴露风险），请先执行 `tailscale funnel off` 后再切换。",
+    targetUrlLabel: "目标 Tailscale HTTPS 地址",
+    httpsPortLabel: "Tailscale HTTPS 端口",
+    allowedUsersLabel: "允许的 Tailscale 用户（可选，逗号分隔）",
+    originNoticeToTailscale:
+      "切换后需在 HTTPS 域名重新登录并输入一次原 Vault Passphrase 即可自动还原同一把签名密钥；所有数据、工作区与本机机器零丢失。",
+    originNoticeToLocal:
+      "切回后需在 http://127.0.0.1 重新登录并输入一次原 Vault Passphrase 即可还原同一把签名密钥。",
+    toLocalRiskDisconnect:
+      "远程设备将离线：已接入此 Hub 的其他远程 Worker 与手机端将立即离线，直到重新切回 Tailscale 模式。",
+    toLocalRiskZeroLoss:
+      "数据零丢失：仅切换为本机回环地址，不删除数据库、会话记录或已注册机器信息。",
+    toLocalRiskOrigin:
+      "Origin 重新登录：切回后需在浏览器重新登录并输入原 Vault Passphrase 还原同一把 Ed25519 签名密钥。",
+    pureHubWorkspaceTitle: "可选：顺便为本机添加工作区并启用本机 Agent",
+    pureHubWorkspaceDesc:
+      "检测到本机尚未注册 Worker（无 config.yaml）。可选择至少一个工作区目录在切回后自动配对本机 Agent，或留空稍后在仪表盘添加。",
+    toLocalConfirmCheckbox: "我已了解切回本地单机模式会导致远程 Worker 与手机端立即离线",
+    confirmToTailscaleBtn: "开启 Tailscale 远程模式",
+    confirmToLocalBtn: "确认切回本地单机模式",
+    switchingBtn: "正在切换网络模式...",
+    switchedToTailscaleBanner:
+      "已切换至 Tailscale HTTPS 模式！请在新的 HTTPS 工作台重新登录并输入一次原 Vault Passphrase 自动还原同一把签名密钥，数据与机器零丢失。",
+    switchedToLocalBanner:
+      "已切回本地单机模式！请打开本地工作台重新登录并输入原 Vault Passphrase 还原签名密钥。",
+    openNewWorkbenchBtn: "打开新工作台",
   },
   hubInit: {
     modalTitle: "初始化本机 Hydra Hub",
@@ -279,6 +376,10 @@ export const zhCN: DesktopMessages = {
     title: "手机端扫码与 PWA 访问",
     desc: "手机连入同一 Tailnet 后扫描下方纯本地离线二维码，直接打开 Hydra 工作台并添加到主屏幕。二维码严格仅编码 Hub Origin，不含任何 Token 或密文。",
     noOrigin: "请先完成 Hub 连接或配对后再生成手机扫码二维码。",
+    loopbackTitle: "手机访问需先开启 Tailscale 远程模式",
+    loopbackDesc:
+      "当前为本地单机模式（127.0.0.1），手机无法直接访问本机回环地址。切换到 Tailscale HTTPS 远程模式后即可生成手机扫码二维码。",
+    switchToRemoteBtn: "切换到 Tailscale 远程模式",
     iosStep: "iOS Safari：打开链接 -> 点击底部分享按钮 -> 添加到主屏幕",
     androidStep: "Android Chrome：打开链接 -> 右上角菜单 -> 安装应用 / 添加到主屏幕",
   },

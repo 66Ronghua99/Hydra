@@ -1,17 +1,28 @@
 import React, { useMemo, useState } from "react";
 import type { DesktopMessages } from "../i18n/en";
+import { isLoopbackOrigin } from "../utils/companionHelpers";
 import { encodeQRMatrix, normalizeHubOriginForQR, qrMatrixToSvgPath } from "../utils/qrcode";
 
 export interface HubQrCardProps {
   hubUrl: string;
   t: DesktopMessages;
   hideTitle?: boolean;
+  onSwitchToRemote?: () => void;
 }
 
-export function HubQrCard({ hubUrl, t, hideTitle = false }: HubQrCardProps) {
+export function HubQrCard({
+  hubUrl,
+  t,
+  hideTitle = false,
+  onSwitchToRemote,
+}: HubQrCardProps) {
   const [copied, setCopied] = useState(false);
 
-  const normalizedOrigin = useMemo(() => normalizeHubOriginForQR(hubUrl), [hubUrl]);
+  const isLoopback = useMemo(() => isLoopbackOrigin(hubUrl), [hubUrl]);
+  const normalizedOrigin = useMemo(
+    () => (isLoopback ? null : normalizeHubOriginForQR(hubUrl)),
+    [hubUrl, isLoopback]
+  );
   const qrSvg = useMemo(() => {
     if (!normalizedOrigin) return null;
     try {
@@ -31,6 +42,29 @@ export function HubQrCard({ hubUrl, t, hideTitle = false }: HubQrCardProps) {
       // Clipboard may be unavailable in headless tests
     }
   };
+
+  // Defense-in-depth (`[L-SW-2]`): NEVER render a scannable QR code for local loopback origins.
+  if (isLoopback) {
+    return (
+      <section className="card" data-testid="mobile-qr-loopback-guide">
+        {!hideTitle && <h2>{t.mobile.title}</h2>}
+        <h3 style={{ marginTop: 0 }}>{t.mobile.loopbackTitle}</h3>
+        <p className="muted">{t.mobile.loopbackDesc}</p>
+        {onSwitchToRemote && (
+          <div className="row-actions" style={{ marginTop: 10 }}>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={onSwitchToRemote}
+              data-testid="mobile-qr-switch-remote-btn"
+            >
+              {t.mobile.switchToRemoteBtn}
+            </button>
+          </div>
+        )}
+      </section>
+    );
+  }
 
   if (!normalizedOrigin || !qrSvg) {
     return (

@@ -3,9 +3,14 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { HubInitModal, validateHubInitForm } from "./components/HubInitModal";
-import { runOneClickWorkerEnroll } from "./components/WelcomeWizard";
+import {
+  evaluateTailscaleSwitchReadiness,
+  runNetworkModeSwitch,
+} from "./components/NetworkModeSwitchModal";
+import { runLocalStandaloneSetup, runOneClickWorkerEnroll } from "./components/WelcomeWizard";
 import { en } from "./i18n/en";
 import {
+  isLoopbackOrigin,
   isNonTailscaleRemoteUrl,
   redactProxyUrlForDisplay,
   resolveEffectiveHubUrl,
@@ -15,6 +20,8 @@ import { parseEnrollCommand } from "./utils/enrollParser";
 import type {
   ApplyUpdateResult,
   EnvironmentSnapshot,
+  SetupLocalStandaloneRequest,
+  SwitchHubNetworkModeRequest,
   UpdateCheckResult,
   WorkerEnrollRequest,
 } from "./utils/tauriApi";
@@ -111,17 +118,28 @@ function makeSnapshot(overrides: Partial<EnvironmentSnapshot> = {}): Environment
 }
 
 describe("Hydra Desktop Companion v2 — State-Aware UI & Security Invariants", () => {
-  it("renders 3-way Welcome Wizard when unconfigured (EN & zh-CN)", () => {
+  it("renders 4-way Welcome Wizard with Local Standalone (Recommended) first (EN & zh-CN)", () => {
     const unconfigured = makeSnapshot({ effective_mode: "unconfigured" });
     const htmlEn = renderToStaticMarkup(<App initialSnapshot={unconfigured} initialLocale="en" />);
     expect(htmlEn).toContain('data-testid="welcome-wizard-choose"');
+    expect(htmlEn).toContain('data-testid="wizard-card-local"');
+    expect(htmlEn).toContain('data-testid="wizard-local-recommended-badge"');
+    expect(htmlEn).toContain("Local Standalone");
+    expect(htmlEn).toContain("Recommended");
     expect(htmlEn).toContain("Connect to Existing Hub");
     expect(htmlEn).toContain("Add This Machine as a Worker");
     expect(htmlEn).toContain("Set Up as Personal Central Hub");
+    // Local Standalone card appears BEFORE Worker, Hub, and Launcher cards, and is the primary CTA.
+    expect(htmlEn.indexOf('data-testid="wizard-card-local"')).toBeLessThan(
+      htmlEn.indexOf('data-testid="wizard-card-worker"')
+    );
+    expect(htmlEn).toContain('class="btn btn-primary" data-testid="choose-local-btn"');
 
     const htmlZh = renderToStaticMarkup(
       <App initialSnapshot={unconfigured} initialLocale="zh-CN" />
     );
+    expect(htmlZh).toContain("本地单机模式");
+    expect(htmlZh).toContain("推荐");
     expect(htmlZh).toContain("仅连接已有 Hub");
     expect(htmlZh).toContain("将本机作为受控机器接入");
     expect(htmlZh).toContain("将本机设为个人中心 Hub");
@@ -940,5 +958,509 @@ describe("Hydra Desktop Companion v2 — State-Aware UI & Security Invariants", 
     expect(html).toContain('data-testid="hub-setup-card"');
     expect(html).toContain('data-testid="start-embedded-hub-btn"');
     expect(html).not.toContain('data-testid="dashboard-mode-hub"');
+  });
+
+  it("renders Local Standalone wizard: skips initialized hub.db, handles port_conflict with suggested port, handles worker_conflict confirmation, and enforces root/port guards ([L-WIZ-1..5])", async () => {
+    // 1. Fresh uninitialized macOS with bundled binaries -> shows Ready pill & Plan A HubInit button.
+    const bundledSnap = makeSnapshot({
+      platform: "macos",
+      effective_mode: "unconfigured",
+      bundled_binaries_available: true,
+      hub_db: {
+        path: "/Users/alice/.hydra/hub.db",
+        initialized: false,
+        is_laptop: true,
+        laptop_detail: "Battery",
+      },
+      hydra_binaries: [
+        { id: "hydra", installed: true, path: "/Users/alice/.hydra/bin/hydra" },
+        { id: "agent-server", installed: true, path: "/Users/alice/.hydra/bin/agent-server" },
+        { id: "hub", installed: true, path: "/Users/alice/.hydra/bin/hub" },
+      ],
+    });
+    const htmlFresh = renderToStaticMarkup(
+      <App
+        initialSnapshot={bundledSnap}
+        initialLocale="zh-CN"
+        initialWizardOpen
+        initialWizardBranch="local"
+      />
+    );
+    expect(htmlFresh).toContain('data-testid="wizard-local-flow"');
+    expect(htmlFresh).toContain('data-testid="local-bins-ready-pill"');
+    expect(htmlFresh).toContain('data-testid="local-open-hub-init-btn"');
+    expect(htmlFresh).not.toContain('data-testid="local-hub-db-skipped"');
+    expect(htmlFresh).toMatch(/disabled=""[^>]*data-testid="local-launch-btn"/);
+
+    // 2. Existing hub.db -> automatically skips Step 2 (green collapsed alert) + pre-fills valid allowed_roots.
+    const resumeSnap = makeSnapshot({
+      ...bundledSnap,
+      hub_db: { ...bundledSnap.hub_db, initialized: true },
+      config: {
+        ...bundledSnap.config,
+        config_exists: true,
+        allowed_roots: ["/Users/alice/codes"],
+      },
+    });
+    const htmlResume = renderToStaticMarkup(
+      <App
+        initialSnapshot={resumeSnap}
+        initialLocale="en"
+        initialWizardOpen
+        initialWizardBranch="local"
+      />
+    );
+    expect(htmlResume).toContain('data-testid="local-hub-db-skipped"');
+    expect(htmlResume).not.toContain('data-testid="local-open-hub-init-btn"');
+    expect(htmlResume).toContain("/Users/alice/codes");
+
+    // 3. Port conflict state -> shows alert, auto-expands Advanced Options, pre-fills suggested_port.
+    const htmlPortConflict = renderToStaticMarkup(
+      <App
+        initialSnapshot={resumeSnap}
+        initialLocale="zh-CN"
+        initialWizardOpen
+        initialWizardBranch="local"
+        initialLocalResult={{
+          status: "port_conflict",
+          hub_url: "http://127.0.0.1:8080",
+          addr: "127.0.0.1:8080",
+          port: 8080,
+          suggested_port: 8081,
+          existing_worker_hub_url: null,
+          existing_worker_machine_name: null,
+          agent_action: "skipped_conflict",
+          skipped_live_control: false,
+          message: "Port 127.0.0.1:8080 is already occupied by another process. Try port 8081.",
+        }}
+      />
+    );
+    expect(htmlPortConflict).toContain('data-testid="local-port-conflict-alert"');
+    expect(htmlPortConflict).toContain("8081");
+    expect(htmlPortConflict).toContain('open=""');
+
+    // 4. Worker conflict state -> shows explicit confirmation panel with existing remote Hub URL.
+    const htmlWorkerConflict = renderToStaticMarkup(
+      <App
+        initialSnapshot={resumeSnap}
+        initialLocale="en"
+        initialWizardOpen
+        initialWizardBranch="local"
+        initialLocalResult={{
+          status: "worker_conflict",
+          hub_url: "http://127.0.0.1:8080",
+          addr: "127.0.0.1:8080",
+          port: 8080,
+          suggested_port: null,
+          existing_worker_hub_url: "https://other-hub.tail9999.ts.net",
+          existing_worker_machine_name: "remote-box",
+          agent_action: "skipped_conflict",
+          skipped_live_control: false,
+          message: "Different Hub conflict",
+        }}
+      />
+    );
+    expect(htmlWorkerConflict).toContain('data-testid="local-worker-conflict-panel"');
+    expect(htmlWorkerConflict).toContain("https://other-hub.tail9999.ts.net");
+    expect(htmlWorkerConflict).toContain('data-testid="local-worker-conflict-confirm-btn"');
+
+    // 5. Pure orchestration validation: rejects forbidden roots & invalid ports, dispatches confirm flag.
+    for (const badRoot of ["/", "C:\\", "\\\\server\\share"]) {
+      const bad = await runLocalStandaloneSetup({
+        allowedRoots: [badRoot],
+        portRaw: "8080",
+        machineName: "macbook",
+        confirmReplaceExistingWorker: false,
+        platform: badRoot.startsWith("C:") ? "windows" : "macos",
+        t: en,
+      });
+      expect(bad.ok).toBe(false);
+      expect(bad.error).toContain("forbidden");
+    }
+    const badPort = await runLocalStandaloneSetup({
+      allowedRoots: ["/Users/alice/codes"],
+      portRaw: "80",
+      machineName: "macbook",
+      confirmReplaceExistingWorker: false,
+      platform: "macos",
+      t: en,
+    });
+    expect(badPort.ok).toBe(false);
+    expect(badPort.error).toContain("1024");
+
+    // Trailing non-numeric port characters must be rejected strictly (`[NIT-1]`).
+    const badAlphaPort = await runLocalStandaloneSetup({
+      allowedRoots: ["/Users/alice/codes"],
+      portRaw: "8080abc",
+      machineName: "macbook",
+      confirmReplaceExistingWorker: false,
+      platform: "macos",
+      t: en,
+    });
+    expect(badAlphaPort.ok).toBe(false);
+    expect(badAlphaPort.error).toContain("1024");
+
+    let capturedReq: SetupLocalStandaloneRequest | null = null;
+    const okOutcome = await runLocalStandaloneSetup({
+      allowedRoots: ["/Users/alice/codes"],
+      portRaw: "8085",
+      machineName: "Cory-MacBook",
+      confirmReplaceExistingWorker: true,
+      platform: "macos",
+      t: en,
+      setupFn: async (req) => {
+        capturedReq = req;
+        return {
+          status: "ready",
+          hub_url: "http://127.0.0.1:8085",
+          addr: "127.0.0.1:8085",
+          port: 8085,
+          suggested_port: null,
+          existing_worker_hub_url: null,
+          existing_worker_machine_name: null,
+          agent_action: "replaced_existing",
+          skipped_live_control: false,
+          message: "Ready",
+        };
+      },
+    });
+    expect(okOutcome.ok).toBe(true);
+    expect(capturedReq).toEqual({
+      allowed_roots: ["/Users/alice/codes"],
+      port: 8085,
+      machine_name: "Cory-MacBook",
+      confirm_replace_existing_worker: true,
+    });
+
+    // 6. macOS Hub wizard also exposes Plan A HubInitModal button when hub binary / bundle is present.
+    const macHubBundledHtml = renderToStaticMarkup(
+      <App
+        initialSnapshot={bundledSnap}
+        initialLocale="en"
+        initialWizardOpen
+        initialWizardBranch="hub"
+      />
+    );
+    expect(macHubBundledHtml).toContain('data-testid="open-hub-init-modal-btn"');
+    expect(macHubBundledHtml).not.toContain('type="password"');
+  });
+
+  it("renders Local Dashboard hiding laptop & non-Tailscale warnings, showing macOS/Linux Hub controls, bundled binary sync, and zero-waste loopback QrModal ([L-SW-1,2,5])", () => {
+    const localSnap = makeSnapshot({
+      platform: "macos",
+      effective_mode: "local",
+      effective_hub_url: "http://127.0.0.1:8080",
+      hub_network_mode: "local",
+      bundled_binaries_available: true,
+      bundled_binaries_status: [
+        {
+          name: "hub",
+          action: "staged",
+          dest_path: "/Users/alice/.hydra/bin/hub",
+          bundled_version: "",
+          installed_version: "",
+          sha256: "",
+          reason: "",
+        },
+      ],
+      hub_db: {
+        path: "/Users/alice/.hydra/hub.db",
+        initialized: true,
+        is_laptop: true,
+        laptop_detail: "macOS InternalBattery",
+      },
+      hub_service: {
+        manager: "launchd (user)",
+        installed: true,
+        running: true,
+        detail: "com.hydra.hub running",
+      },
+      service: {
+        manager: "launchd (user)",
+        installed: true,
+        running: true,
+        detail: "com.hydra.agent running",
+      },
+      config: {
+        config_exists: true,
+        config_path: "/Users/alice/.hydra/config.yaml",
+        hub_url: "http://127.0.0.1:8080",
+        machine_id: "m-local",
+        machine_name: "Cory-MacBook",
+        owner_pubkey: "ed25519:abcd1234",
+        mode: "control",
+        allowed_roots: ["/Users/alice/codes"],
+        enabled_clis: ["agy"],
+        hub_transport_mode: "direct",
+        has_unrestricted_root: false,
+      },
+      companion_prefs: {
+        role_mode: "local",
+        hub_network_mode: "local",
+        embedded_hub_addr: "127.0.0.1:8080",
+        locale: "zh-CN",
+        update_channel: "auto",
+      },
+    });
+
+    const htmlLocal = renderToStaticMarkup(
+      <App initialSnapshot={localSnap} initialLocale="zh-CN" initialSettingsOpen initialQrOpen />
+    );
+    expect(htmlLocal).toContain('data-testid="dashboard-mode-local"');
+    expect(htmlLocal).toContain("本地单机");
+    expect(htmlLocal).toContain("http://127.0.0.1:8080");
+    // Must HIDE laptop warning and non-Tailscale warning in Local Standalone mode!
+    expect(htmlLocal).not.toContain("检测到电池/笔记本设备");
+    expect(htmlLocal).not.toContain("非 Tailscale MagicDNS");
+    // Hero replaces Mobile QR button with "Enable Remote & Mobile Access".
+    expect(htmlLocal).toContain('data-testid="enable-remote-access-btn"');
+    expect(htmlLocal).not.toContain('data-testid="open-qr-btn"');
+    // macOS/Linux Hub service start/restart/stop controls + bundled binary manual force-sync button.
+    expect(htmlLocal).toContain('data-testid="hub-start-btn"');
+    expect(htmlLocal).toContain('data-testid="hub-restart-btn"');
+    expect(htmlLocal).toContain('data-testid="hub-stop-btn"');
+    expect(htmlLocal).toContain('data-testid="switch-to-tailscale-btn"');
+    expect(htmlLocal).toContain('data-testid="bundled-binaries-drawer-section"');
+    expect(htmlLocal).toContain('data-testid="force-sync-bundled-btn"');
+    // QrModal triggered on loopback URL MUST NEVER render an <svg> QR code (`[L-SW-2]`)!
+    expect(htmlLocal).toContain('data-testid="mobile-qr-loopback-guide"');
+    expect(htmlLocal).toContain('data-testid="mobile-qr-switch-remote-btn"');
+    expect(htmlLocal).not.toContain("<svg");
+  });
+
+  it("validates Local <-> Tailscale NetworkModeSwitchModal prereqs, Funnel block, serve_auth_url, Origin notice, and pure-Hub workspace picker ([L-SW-3..4])", async () => {
+    const baseLocalSnap = makeSnapshot({
+      effective_mode: "local",
+      effective_hub_url: "http://127.0.0.1:8080",
+      hub_network_mode: "local",
+      hub_db: { path: "/Users/alice/.hydra/hub.db", initialized: true, is_laptop: false, laptop_detail: "" },
+    });
+
+    // 1. Local -> Tailscale blocked when Funnel is enabled (red security block, disabled submit).
+    const funnelSnap = makeSnapshot({
+      ...baseLocalSnap,
+      tailscale: { ...baseLocalSnap.tailscale, funnel_enabled: true },
+    });
+    const htmlFunnel = renderToStaticMarkup(
+      <App
+        initialSnapshot={funnelSnap}
+        initialLocale="en"
+        initialNetworkSwitchTarget="tailscale"
+      />
+    );
+    expect(htmlFunnel).toContain('data-testid="network-switch-modal-tailscale"');
+    expect(htmlFunnel).toContain('data-testid="network-switch-funnel-block"');
+    expect(htmlFunnel).toContain("tailscale funnel off");
+    expect(htmlFunnel).toContain('data-testid="network-switch-origin-notice"');
+    expect(htmlFunnel).toMatch(/disabled=""[^>]*data-testid="network-switch-submit-btn"/);
+
+    // 2. Local -> Tailscale prereq checks (uninstalled, logged out, MagicDNS off, HTTPS off, ready).
+    const baseTs = baseLocalSnap.tailscale;
+    expect(
+      evaluateTailscaleSwitchReadiness({ ...baseTs, installed: false }, en).blockingReason
+    ).toContain("not installed");
+    expect(
+      evaluateTailscaleSwitchReadiness({ ...baseTs, logged_in: false }, en).blockingReason
+    ).toContain("not running or signed in");
+    expect(
+      evaluateTailscaleSwitchReadiness({ ...baseTs, magic_dns_enabled: false }, en).blockingReason
+    ).toContain("MagicDNS");
+    expect(
+      evaluateTailscaleSwitchReadiness({ ...baseTs, https_enabled: false }, en).blockingReason
+    ).toContain("HTTPS");
+    expect(evaluateTailscaleSwitchReadiness(baseTs, en)).toEqual({
+      ready: true,
+      funnelBlocked: false,
+      blockingReason: null,
+      targetOrigin: "https://hydra-mac.tail1234.ts.net",
+    });
+
+    // 3. Local -> Tailscale ready renders prefilled https://<self_dns>, Origin notice, and serve_auth_url banner when needed.
+    const htmlReady = renderToStaticMarkup(
+      <App
+        initialSnapshot={baseLocalSnap}
+        initialLocale="zh-CN"
+        initialNetworkSwitchTarget="tailscale"
+        initialServeAuthUrl="https://login.tailscale.com/f/serve?node=n999"
+      />
+    );
+    expect(htmlReady).toContain("https://hydra-mac.tail1234.ts.net");
+    expect(htmlReady).toContain('data-testid="network-switch-serve-auth-banner"');
+    expect(htmlReady).not.toContain('data-testid="network-switch-error"');
+    expect(htmlReady).toContain("https://login.tailscale.com/f/serve?node=n999");
+    expect(htmlReady).toContain("Vault Passphrase");
+
+    // 4. Hub -> Local modal renders 3 risk bullets, pure-Hub optional workspace picker, and disables submit until confirmed.
+    const pureHubSnap = makeSnapshot({
+      effective_mode: "hub",
+      effective_hub_url: "https://hydra-mac.tail1234.ts.net",
+      hub_network_mode: "tailscale",
+      hub_db: { path: "/Users/alice/.hydra/hub.db", initialized: true, is_laptop: false, laptop_detail: "" },
+      hub_service: { manager: "launchd (user)", installed: true, running: true, detail: "running" },
+      config: { ...makeSnapshot().config, config_exists: false },
+    });
+    const htmlToLocal = renderToStaticMarkup(
+      <App
+        initialSnapshot={pureHubSnap}
+        initialLocale="zh-CN"
+        initialNetworkSwitchTarget="local"
+      />
+    );
+    expect(htmlToLocal).toContain('data-testid="network-switch-modal-local"');
+    expect(htmlToLocal).toContain('data-testid="switch-local-risk-list"');
+    expect(htmlToLocal).toContain("远程设备将离线");
+    expect(htmlToLocal).toContain("数据零丢失");
+    expect(htmlToLocal).toContain('data-testid="switch-local-pure-hub-workspace"');
+    expect(htmlToLocal).toContain('data-testid="switch-local-confirm-checkbox"');
+    expect(htmlToLocal).toMatch(/disabled=""[^>]*data-testid="network-switch-submit-btn"/);
+    // Hub Dashboard on macOS also renders Hub start/restart/stop + Switch Back to Local Mode button.
+    expect(htmlToLocal).toContain('data-testid="hub-start-btn"');
+    expect(htmlToLocal).toContain('data-testid="switch-to-local-btn"');
+
+    // 5. runNetworkModeSwitch enforces confirm_disconnect_remote_workers, strictly omits https_port
+    //    when switching to Local (`[MF-1]`), rejects non-numeric port strings (`[NIT-1]`), and handles serve_auth_required.
+    const unconfirmed = await runNetworkModeSwitch({
+      targetMode: "local",
+      localPortRaw: "8080",
+      confirmDisconnectRemoteWorkers: false,
+      allowedRootsForLocalAgent: [],
+      platform: "macos",
+      tailscale: baseTs,
+      t: en,
+    });
+    expect(unconfirmed.ok).toBe(false);
+
+    const badLocalPortSwitch = await runNetworkModeSwitch({
+      targetMode: "local",
+      localPortRaw: "8080abc",
+      confirmDisconnectRemoteWorkers: true,
+      allowedRootsForLocalAgent: [],
+      platform: "macos",
+      tailscale: baseTs,
+      t: en,
+    });
+    expect(badLocalPortSwitch.ok).toBe(false);
+
+    const badHttpsPortSwitch = await runNetworkModeSwitch({
+      targetMode: "tailscale",
+      localPortRaw: "8080",
+      httpsPortRaw: "8443xyz",
+      confirmDisconnectRemoteWorkers: false,
+      allowedRootsForLocalAgent: [],
+      platform: "macos",
+      tailscale: baseTs,
+      t: en,
+    });
+    expect(badHttpsPortSwitch.ok).toBe(false);
+
+    let capturedSwitchReq: SwitchHubNetworkModeRequest | null = null;
+    const confirmedLocal = await runNetworkModeSwitch({
+      targetMode: "local",
+      localPortRaw: "8088",
+      httpsPortRaw: "443",
+      confirmDisconnectRemoteWorkers: true,
+      allowedRootsForLocalAgent: ["/Users/alice/projects"],
+      machineName: "Cory-MacBook",
+      platform: "macos",
+      tailscale: baseTs,
+      t: en,
+      switchFn: async (req) => {
+        capturedSwitchReq = req;
+        return {
+          status: "switched",
+          target_mode: "local",
+          effective_mode: "local",
+          effective_hub_url: "http://127.0.0.1:8088",
+          addr: "127.0.0.1:8088",
+          serve_auth_url: null,
+          tailscale_serve_disabled: true,
+          agent_updated: false,
+          agent_enrolled: true,
+          agent_skipped_reason: null,
+          skipped_live_control: false,
+          message: "Switched",
+        };
+      },
+    });
+    expect(confirmedLocal.ok).toBe(true);
+    expect(capturedSwitchReq).toEqual({
+      target_mode: "local",
+      local_port: 8088,
+      confirm_disconnect_remote_workers: true,
+      allowed_roots_for_local_agent: ["/Users/alice/projects"],
+      machine_name: "Cory-MacBook",
+    });
+    expect(capturedSwitchReq).not.toHaveProperty("https_port");
+
+    const authRequired = await runNetworkModeSwitch({
+      targetMode: "tailscale",
+      localPortRaw: "8080",
+      httpsPortRaw: "443",
+      confirmDisconnectRemoteWorkers: false,
+      allowedRootsForLocalAgent: [],
+      platform: "macos",
+      tailscale: baseTs,
+      t: en,
+      switchFn: async () => ({
+        status: "serve_auth_required",
+        target_mode: "tailscale",
+        effective_mode: "local",
+        effective_hub_url: "http://127.0.0.1:8080",
+        addr: "127.0.0.1:8080",
+        serve_auth_url: "https://login.tailscale.com/f/serve?node=abc",
+        tailscale_serve_disabled: false,
+        agent_updated: false,
+        agent_enrolled: false,
+        agent_skipped_reason: null,
+        skipped_live_control: false,
+        message: "Authorize Serve",
+      }),
+    });
+    expect(authRequired.ok).toBe(false);
+    expect(authRequired.serveAuthUrl).toBe("https://login.tailscale.com/f/serve?node=abc");
+  });
+
+  it("aligns resolveEffectiveMode, resolveEffectiveHubUrl, and isLoopbackOrigin with Rust 5-state anti-hijack logic ([L-MODE-2..3])", () => {
+    expect(isLoopbackOrigin("http://127.0.0.1:8080")).toBe(true);
+    expect(isLoopbackOrigin("http://localhost:8080/chat")).toBe(true);
+    expect(isLoopbackOrigin("http://[::1]:8080")).toBe(true);
+    expect(isLoopbackOrigin("https://hydra-mac.tail1234.ts.net")).toBe(false);
+
+    // Local mode URL MUST NOT be hijacked by residual tailscale_serve_origin / pinned_workbench_url!
+    const localWithResidualTs = makeSnapshot({
+      effective_mode: undefined,
+      effective_hub_url: "",
+      pinned_workbench_url: "https://hydra-mac.tail1234.ts.net",
+      hub_db: { path: "/Users/alice/.hydra/hub.db", initialized: true, is_laptop: false, laptop_detail: "" },
+      tailscale: {
+        ...makeSnapshot().tailscale,
+        serve_targets: { "hydra-mac.tail1234.ts.net:443/": "http://127.0.0.1:8080" },
+      },
+      companion_prefs: {
+        role_mode: "local",
+        hub_network_mode: "local",
+        embedded_hub_addr: "127.0.0.1:8089",
+        locale: "en",
+        update_channel: "auto",
+      },
+    });
+    expect(resolveEffectiveMode(localWithResidualTs)).toBe("local");
+    expect(resolveEffectiveHubUrl(localWithResidualTs)).toBe("http://127.0.0.1:8089");
+
+    // Legacy companion.json without hub_network_mode + Tailscale Serve -> "hub".
+    const legacyHub = makeSnapshot({
+      effective_mode: undefined,
+      effective_hub_url: "",
+      hub_db: { path: "/Users/alice/.hydra/hub.db", initialized: true, is_laptop: false, laptop_detail: "" },
+      tailscale: {
+        ...makeSnapshot().tailscale,
+        serve_targets: { "hydra-mac.tail1234.ts.net:443/": "http://127.0.0.1:8080" },
+      },
+      companion_prefs: {
+        locale: "en",
+        update_channel: "auto",
+      },
+    });
+    expect(resolveEffectiveMode(legacyHub)).toBe("hub");
   });
 });
