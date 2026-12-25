@@ -7,17 +7,29 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::companion_state::{
+    validate_local_hub_bind_addr, validate_local_hub_origin, validate_tailscale_hub_origin,
+    HubNetworkMode,
+};
 use crate::config::ensure_private_config_dir;
 use crate::security::{
-    has_control_chars, hydra_home_dir, is_loopback_host, is_sandboxed_service_env,
-    normalize_hub_origin, validate_cli_arg,
+    has_control_chars, hydra_home_dir, is_loopback_host, is_reparse_or_symlink,
+    is_sandboxed_service_env, validate_cli_arg,
 };
 #[cfg(unix)]
 use crate::security::sanitized_command;
 use crate::system::{augmented_search_dirs, find_hydra_binary, ServiceStatus};
 
+fn default_tailscale_network_mode() -> HubNetworkMode {
+    HubNetworkMode::Tailscale
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HubServiceInstallRequest {
+    #[serde(default = "default_tailscale_network_mode")]
+    pub network_mode: HubNetworkMode,
+    #[serde(default)]
     pub public_url: String,
     #[serde(default)]
     pub addr: Option<String>,
@@ -109,16 +121,9 @@ pub fn validate_loopback_bind_addr(raw: &str) -> Result<String, String> {
     Ok(format!("{host}:{port}"))
 }
 
-/// Validates `--public-url` for Tailscale Serve mode (strictly HTTPS, normalized origin).
+/// Validates `--public-url` for Tailscale Serve mode (strictly non-loopback HTTPS, normalized origin).
 pub fn validate_hub_service_public_url(raw: &str) -> Result<String, String> {
-    let origin = normalize_hub_origin(raw)?;
-    let parsed = Url::parse(&origin).map_err(|e| format!("Invalid public_url: {e}"))?;
-    if parsed.scheme() != "https" {
-        return Err(format!(
-            "Hub service --public-url must use https:// in --tailscale-serve mode (got '{origin}')"
-        ));
-    }
-    Ok(origin)
+    validate_tailscale_hub_origin(raw)
 }
 
 /// Validates optional comma-separated `--allowed-tailscale-users` CSV.
@@ -159,13 +164,48 @@ pub fn render_hub_launchd_plist(
     home_dir: &Path,
     log_dir: &Path,
 ) -> String {
+    render_hub_launchd_plist_for_mode(
+        hub_bin,
+        db_path,
+        HubNetworkMode::Tailscale,
+        addr,
+        public_url,
+        allowed_users,
+        home_dir,
+        log_dir,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_hub_launchd_plist_for_mode(
+    hub_bin: &Path,
+    db_path: &Path,
+    mode: HubNetworkMode,
+    addr: &str,
+    public_url: &str,
+    allowed_users: Option<&str>,
+    home_dir: &Path,
+    log_dir: &Path,
+) -> String {
     let work_dir = db_path.parent().unwrap_or(home_dir);
-    let mut extra_args = String::new();
-    if let Some(users) = allowed_users {
-        extra_args.push_str(&format!(
-            "    <string>--allowed-tailscale-users</string>\n    <string>{}</string>\n",
-            xml_escape(users)
-        ));
+    let mut mode_args = String::new();
+    match mode {
+        HubNetworkMode::Local => {
+            mode_args.push_str(
+                "    <string>--secure-cookies=false</string>\n    <string>--allow-funnel=false</string>\n",
+            );
+        }
+        HubNetworkMode::Tailscale => {
+            mode_args.push_str(
+                "    <string>--secure-cookies=true</string>\n    <string>--tailscale-serve</string>\n    <string>--allow-funnel=false</string>\n",
+            );
+            if let Some(users) = allowed_users {
+                mode_args.push_str(&format!(
+                    "    <string>--allowed-tailscale-users</string>\n    <string>{}</string>\n",
+                    xml_escape(users)
+                ));
+            }
+        }
     }
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -184,11 +224,9 @@ pub fn render_hub_launchd_plist(
     <string>{addr}</string>
     <string>--public-url</string>
     <string>{public_url}</string>
-    <string>--secure-cookies=true</string>
-    <string>--tailscale-serve</string>
-    <string>--hub-service-label</string>
+{mode_args}    <string>--hub-service-label</string>
     <string>com.hydra.hub</string>
-{extra_args}  </array>
+  </array>
   <key>WorkingDirectory</key>
   <string>{work_dir}</string>
   <key>RunAtLoad</key>
@@ -215,7 +253,7 @@ pub fn render_hub_launchd_plist(
         db_path = xml_escape(&db_path.to_string_lossy()),
         addr = xml_escape(addr),
         public_url = xml_escape(public_url),
-        extra_args = extra_args,
+        mode_args = mode_args,
         work_dir = xml_escape(&work_dir.to_string_lossy()),
         log_file = xml_escape(&log_dir.join("hub.log").to_string_lossy()),
         home_dir = xml_escape(&home_dir.to_string_lossy()),
@@ -230,23 +268,60 @@ pub fn render_hub_systemd_unit(
     allowed_users: Option<&str>,
     home_dir: &Path,
 ) -> String {
+    render_hub_systemd_unit_for_mode(
+        hub_bin,
+        db_path,
+        HubNetworkMode::Tailscale,
+        addr,
+        public_url,
+        allowed_users,
+        home_dir,
+    )
+}
+
+pub fn render_hub_systemd_unit_for_mode(
+    hub_bin: &Path,
+    db_path: &Path,
+    mode: HubNetworkMode,
+    addr: &str,
+    public_url: &str,
+    allowed_users: Option<&str>,
+    home_dir: &Path,
+) -> String {
     let work_dir = db_path.parent().unwrap_or(home_dir);
-    let mut exec_start = format!(
-        "\"{}\" serve --db \"{}\" --addr \"{}\" --public-url \"{}\" --secure-cookies=true --tailscale-serve --hub-service-name \"hydra-hub\"",
-        systemd_escape(&hub_bin.to_string_lossy()),
-        systemd_escape(&db_path.to_string_lossy()),
-        systemd_escape(addr),
-        systemd_escape(public_url),
-    );
-    if let Some(users) = allowed_users {
-        exec_start.push_str(&format!(
-            " --allowed-tailscale-users \"{}\"",
-            systemd_escape(users)
-        ));
+    let (description, mut exec_start) = match mode {
+        HubNetworkMode::Local => (
+            "Hydra Pure Relay Hub (Local Loopback)",
+            format!(
+                "\"{}\" serve --db \"{}\" --addr \"{}\" --public-url \"{}\" --secure-cookies=false --allow-funnel=false --hub-service-name \"hydra-hub\"",
+                systemd_escape(&hub_bin.to_string_lossy()),
+                systemd_escape(&db_path.to_string_lossy()),
+                systemd_escape(addr),
+                systemd_escape(public_url),
+            ),
+        ),
+        HubNetworkMode::Tailscale => (
+            "Hydra Pure Relay Hub (Tailscale Serve)",
+            format!(
+                "\"{}\" serve --db \"{}\" --addr \"{}\" --public-url \"{}\" --secure-cookies=true --tailscale-serve --allow-funnel=false --hub-service-name \"hydra-hub\"",
+                systemd_escape(&hub_bin.to_string_lossy()),
+                systemd_escape(&db_path.to_string_lossy()),
+                systemd_escape(addr),
+                systemd_escape(public_url),
+            ),
+        ),
+    };
+    if mode == HubNetworkMode::Tailscale {
+        if let Some(users) = allowed_users {
+            exec_start.push_str(&format!(
+                " --allowed-tailscale-users \"{}\"",
+                systemd_escape(users)
+            ));
+        }
     }
     format!(
         r#"[Unit]
-Description=Hydra Pure Relay Hub (Tailscale Serve)
+Description={description}
 After=network-online.target
 Wants=network-online.target
 
@@ -262,6 +337,7 @@ RestartSec=3
 [Install]
 WantedBy=default.target
 "#,
+        description = description,
         work_dir = systemd_path_escape(&work_dir.to_string_lossy()),
         home_dir = systemd_env_escape(&home_dir.to_string_lossy()),
         exec_start = exec_start,
@@ -608,9 +684,12 @@ fn activate_linux_systemd(unit_name: &str, unit_path: &Path) -> Result<(bool, bo
     }
 }
 
-/// Installs the user-level Hub service (`com.hydra.hub.plist` / `hydra-hub.service`) in
-/// `--tailscale-serve` mode (loopback `--addr`, HTTPS `--public-url`, `--secure-cookies=true`,
-/// NEVER `--allow-funnel`). Zero repo dependency, zero `sudo`, zero `sh -c`, P0 sandbox guarded.
+/// Installs the user-level Hub service (`com.hydra.hub.plist` / `hydra-hub.service`) in either
+/// `HubNetworkMode::Local` (loopback `127.0.0.1:<1024..=65535>`, `http://127.0.0.1:<port>`,
+/// `--secure-cookies=false`, `--allow-funnel=false`, NO `--tailscale-serve`, NO `--allowed-tailscale-users`)
+/// or `HubNetworkMode::Tailscale` (loopback `--addr`, non-loopback HTTPS `--public-url`,
+/// `--secure-cookies=true`, `--tailscale-serve`, `--allow-funnel=false`).
+/// Zero repo dependency, zero `sudo`, zero `sh -c`, P0 sandbox guarded.
 pub fn install_hub_service_at(
     home_dir: &Path,
     hydra_dir: &Path,
@@ -618,9 +697,35 @@ pub fn install_hub_service_at(
     req: &HubServiceInstallRequest,
     target_os: &str,
 ) -> Result<ServiceInstallResult, String> {
-    let public_url = validate_hub_service_public_url(&req.public_url)?;
-    let addr = validate_loopback_bind_addr(req.addr.as_deref().unwrap_or("127.0.0.1:8080"))?;
-    let allowed_users = validate_allowed_tailscale_users(req.allowed_users.as_deref())?;
+    let (addr, public_url, allowed_users) = match req.network_mode {
+        HubNetworkMode::Local => {
+            let raw_addr = req.addr.as_deref().unwrap_or("127.0.0.1:8080");
+            let (clean_addr, port) = validate_local_hub_bind_addr(raw_addr)?;
+            let canonical_url = format!("http://127.0.0.1:{port}");
+            if !req.public_url.trim().is_empty() {
+                let (validated_url, url_port) = validate_local_hub_origin(&req.public_url)?;
+                if url_port != port || validated_url != canonical_url {
+                    return Err(format!(
+                        "Local Hub --public-url '{validated_url}' must match --addr '{clean_addr}'"
+                    ));
+                }
+            }
+            if validate_allowed_tailscale_users(req.allowed_users.as_deref())?.is_some() {
+                return Err(
+                    "allowed_users (--allowed-tailscale-users) is forbidden in local standalone mode"
+                        .to_string(),
+                );
+            }
+            (clean_addr, canonical_url, None)
+        }
+        HubNetworkMode::Tailscale => {
+            let public_url = validate_hub_service_public_url(&req.public_url)?;
+            let addr =
+                validate_loopback_bind_addr(req.addr.as_deref().unwrap_or("127.0.0.1:8080"))?;
+            let allowed_users = validate_allowed_tailscale_users(req.allowed_users.as_deref())?;
+            (addr, public_url, allowed_users)
+        }
+    };
 
     let db_path = match req.db_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(custom) => validate_db_path(custom)?,
@@ -634,9 +739,10 @@ pub fn install_hub_service_at(
     match target_os {
         "macos" => {
             let plist_path = home_dir.join("Library/LaunchAgents/com.hydra.hub.plist");
-            let xml = render_hub_launchd_plist(
+            let xml = render_hub_launchd_plist_for_mode(
                 hub_bin,
                 &db_path,
+                req.network_mode,
                 &addr,
                 &public_url,
                 allowed_users.as_deref(),
@@ -657,9 +763,10 @@ pub fn install_hub_service_at(
         }
         "linux" => {
             let unit_path = home_dir.join(".config/systemd/user/hydra-hub.service");
-            let unit = render_hub_systemd_unit(
+            let unit = render_hub_systemd_unit_for_mode(
                 hub_bin,
                 &db_path,
+                req.network_mode,
                 &addr,
                 &public_url,
                 allowed_users.as_deref(),
@@ -840,6 +947,126 @@ pub fn query_hub_service_status() -> ServiceStatus {
     }
 }
 
+/// Starts, stops, or restarts the user-level Hub service (`com.hydra.hub` / `hydra-hub.service`).
+/// Strictly guarded by `is_sandboxed_service_env()` (`[L-SW-5]`, P0 live-host safety red line).
+pub fn control_hub_service(action: &str) -> Result<ServiceStatus, String> {
+    if !matches!(action, "start" | "stop" | "restart") {
+        return Err(format!("Unsupported Hub service action '{action}'"));
+    }
+    if is_sandboxed_service_env() {
+        return Err(
+            "Live Hub service control is disabled in sandbox/test mode (HYDRA_NO_SERVICE_CTL=1 or sandboxed HOME)"
+                .to_string(),
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let uid = current_uid_string();
+        let plist = env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| "Missing HOME".to_string())?
+            .join("Library/LaunchAgents/com.hydra.hub.plist");
+        let meta = fs::symlink_metadata(&plist)
+            .map_err(|_| "LaunchAgent com.hydra.hub is not installed".to_string())?;
+        if is_reparse_or_symlink(&meta) || !meta.is_file() {
+            return Err("Refusing symlink or invalid com.hydra.hub plist".to_string());
+        }
+        let domain = format!("gui/{uid}");
+        let label = format!("gui/{uid}/com.hydra.hub");
+        let plist_str = plist.to_string_lossy().into_owned();
+        let out = match action {
+            "start" => {
+                let _ = sanitized_command(Path::new("/bin/launchctl"))
+                    .args(["bootstrap", &domain, &plist_str])
+                    .output();
+                sanitized_command(Path::new("/bin/launchctl"))
+                    .args(["kickstart", &label])
+                    .output()
+            }
+            "restart" => {
+                let _ = sanitized_command(Path::new("/bin/launchctl"))
+                    .args(["bootstrap", &domain, &plist_str])
+                    .output();
+                sanitized_command(Path::new("/bin/launchctl"))
+                    .args(["kickstart", "-k", &label])
+                    .output()
+            }
+            "stop" => sanitized_command(Path::new("/bin/launchctl"))
+                .args(["bootout", &label])
+                .output(),
+            _ => unreachable!(),
+        }
+        .map_err(|e| format!("Failed to invoke launchctl for com.hydra.hub: {e}"))?;
+
+        if !out.status.success() {
+            let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if msg.is_empty() {
+                format!("launchctl {action} com.hydra.hub failed with {}", out.status)
+            } else {
+                msg
+            });
+        }
+        Ok(query_hub_service_status())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let unit = env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| "Missing HOME".to_string())?
+            .join(".config/systemd/user/hydra-hub.service");
+        let meta = fs::symlink_metadata(&unit)
+            .map_err(|_| "systemd user unit hydra-hub.service is not installed".to_string())?;
+        if is_reparse_or_symlink(&meta) || !meta.is_file() {
+            return Err("Refusing symlink or invalid hydra-hub.service unit".to_string());
+        }
+        let out = sanitized_command(Path::new("systemctl"))
+            .args(["--user", action, "hydra-hub.service"])
+            .output()
+            .map_err(|e| format!("Failed to invoke systemctl --user for hydra-hub: {e}"))?;
+        if !out.status.success() {
+            let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if msg.is_empty() {
+                format!(
+                    "systemctl --user {action} hydra-hub.service failed with {}",
+                    out.status
+                )
+            } else {
+                msg
+            });
+        }
+        Ok(query_hub_service_status())
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        Err("Hub user service management is only supported on macOS and Linux".to_string())
+    }
+}
+
+/// Read-only inspection of installed macOS/Linux Hub service unit to determine whether
+/// it passes `--tailscale-serve` (used only for legacy `companion.json` inference, `[L-MODE-2]`).
+pub fn hub_service_unit_has_tailscale_serve(home_dir: &Path) -> bool {
+    const MAX_UNIT_BYTES: u64 = 128 * 1024;
+    let candidates = [
+        home_dir.join("Library/LaunchAgents/com.hydra.hub.plist"),
+        home_dir.join(".config/systemd/user/hydra-hub.service"),
+    ];
+    for path in candidates {
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if !is_reparse_or_symlink(&meta) && meta.is_file() && meta.len() <= MAX_UNIT_BYTES {
+                if let Ok(raw) = fs::read_to_string(&path) {
+                    if raw.contains("--tailscale-serve") {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -870,6 +1097,7 @@ mod tests {
             &hydra_dir,
             &hub_bin,
             &HubServiceInstallRequest {
+                network_mode: HubNetworkMode::Tailscale,
                 public_url: "https://mac-mini.tail1234.ts.net".to_string(),
                 addr: Some("127.0.0.1:8080".to_string()),
                 allowed_users: Some("alice@example.com, bob@example.com".to_string()),
@@ -885,9 +1113,11 @@ mod tests {
         let plist = fs::read_to_string(&hub_res.unit_path).unwrap();
         assert!(plist.contains("<string>--tailscale-serve</string>"));
         assert!(plist.contains("<string>--secure-cookies=true</string>"));
+        assert!(plist.contains("<string>--allow-funnel=false</string>"));
+        assert!(!plist.contains("--allow-funnel=true"));
         assert!(plist.contains("<string>--allowed-tailscale-users</string>"));
         assert!(plist.contains("<string>alice@example.com,bob@example.com</string>"));
-        assert!(!plist.contains("--allow-funnel"));
+        assert!(hub_service_unit_has_tailscale_serve(&home));
 
         let agent_res = install_agent_service_at(&home, &hydra_dir, &agent_bin, "macos").unwrap();
         assert!(agent_res.installed);
@@ -946,12 +1176,13 @@ mod tests {
         fs::write(&hub_bin, "#!/bin/sh\n").unwrap();
         fs::write(&agent_bin, "#!/bin/sh\n").unwrap();
 
-        // Reject non-loopback addr and non-HTTPS public URL.
+        // Reject non-loopback addr and non-HTTPS public URL in Tailscale mode.
         assert!(install_hub_service_at(
             &home,
             &hydra_dir,
             &hub_bin,
             &HubServiceInstallRequest {
+                network_mode: HubNetworkMode::Tailscale,
                 public_url: "https://mac.tail1234.ts.net".to_string(),
                 addr: Some("0.0.0.0:8080".to_string()),
                 allowed_users: None,
@@ -966,6 +1197,7 @@ mod tests {
             &hydra_dir,
             &hub_bin,
             &HubServiceInstallRequest {
+                network_mode: HubNetworkMode::Tailscale,
                 public_url: "http://127.0.0.1:8080".to_string(),
                 addr: Some("127.0.0.1:8080".to_string()),
                 allowed_users: None,
@@ -980,6 +1212,7 @@ mod tests {
             &hydra_dir,
             &hub_bin,
             &HubServiceInstallRequest {
+                network_mode: HubNetworkMode::Tailscale,
                 public_url: "https://linux-hub.tail1234.ts.net".to_string(),
                 addr: Some("127.0.0.1:8080".to_string()),
                 allowed_users: None,
@@ -993,7 +1226,8 @@ mod tests {
         assert!(unit.contains("100%%"));
         assert!(unit.contains("--tailscale-serve"));
         assert!(unit.contains("--secure-cookies=true"));
-        assert!(!unit.contains("--allow-funnel"));
+        assert!(unit.contains("--allow-funnel=false"));
+        assert!(!unit.contains("--allow-funnel=true"));
 
         let agent_res = install_agent_service_at(&home, &hydra_dir, &agent_bin, "linux").unwrap();
         assert!(agent_res.skipped_live_control);
@@ -1045,6 +1279,111 @@ mod tests {
         assert!(!systemd_escape("foo\nExecStartPost=/bin/evil").contains('\n'));
         assert!(!systemd_env_escape("bar\r\nUser=root").contains('\n'));
         assert!(!systemd_path_escape("/tmp/a\nb").contains('\n'));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_install_hub_service_local_mode_macos_linux_and_sandbox_control_guard() {
+        let dir = temp_dir("hydra-svc-local");
+        let home = dir.join("home");
+        let hydra_dir = home.join(".hydra");
+        fs::create_dir_all(&home).unwrap();
+        let hub_bin = dir.join("hub");
+        fs::write(&hub_bin, "#!/bin/sh\n").unwrap();
+
+        // macOS Local mode plist: loopback addr/url, --secure-cookies=false, --allow-funnel=false, NO --tailscale-serve.
+        let mac_res = install_hub_service_at(
+            &home,
+            &hydra_dir,
+            &hub_bin,
+            &HubServiceInstallRequest {
+                network_mode: HubNetworkMode::Local,
+                public_url: String::new(),
+                addr: Some("127.0.0.1:8085".to_string()),
+                allowed_users: None,
+                db_path: None,
+            },
+            "macos",
+        )
+        .unwrap();
+        assert!(mac_res.installed);
+        assert!(mac_res.skipped_live_control);
+        let plist = fs::read_to_string(&mac_res.unit_path).unwrap();
+        assert!(plist.contains("<string>127.0.0.1:8085</string>"));
+        assert!(plist.contains("<string>http://127.0.0.1:8085</string>"));
+        assert!(plist.contains("<string>--secure-cookies=false</string>"));
+        assert!(plist.contains("<string>--allow-funnel=false</string>"));
+        assert!(!plist.contains("--tailscale-serve"));
+        assert!(!plist.contains("--allowed-tailscale-users"));
+        assert!(!hub_service_unit_has_tailscale_serve(&home));
+
+        // Linux Local mode unit.
+        let lin_res = install_hub_service_at(
+            &home,
+            &hydra_dir,
+            &hub_bin,
+            &HubServiceInstallRequest {
+                network_mode: HubNetworkMode::Local,
+                public_url: "http://127.0.0.1:8085".to_string(),
+                addr: Some("127.0.0.1:8085".to_string()),
+                allowed_users: None,
+                db_path: None,
+            },
+            "linux",
+        )
+        .unwrap();
+        let unit = fs::read_to_string(&lin_res.unit_path).unwrap();
+        assert!(unit.contains("--addr \"127.0.0.1:8085\""));
+        assert!(unit.contains("--public-url \"http://127.0.0.1:8085\""));
+        assert!(unit.contains("--secure-cookies=false"));
+        assert!(unit.contains("--allow-funnel=false"));
+        assert!(!unit.contains("--tailscale-serve"));
+
+        // Local mode rejects: privileged port (<1024), non-127.0.0.1 addr, https public_url, port mismatch, allowed_users.
+        for bad_req in [
+            HubServiceInstallRequest {
+                network_mode: HubNetworkMode::Local,
+                public_url: String::new(),
+                addr: Some("127.0.0.1:80".to_string()),
+                allowed_users: None,
+                db_path: None,
+            },
+            HubServiceInstallRequest {
+                network_mode: HubNetworkMode::Local,
+                public_url: String::new(),
+                addr: Some("0.0.0.0:8080".to_string()),
+                allowed_users: None,
+                db_path: None,
+            },
+            HubServiceInstallRequest {
+                network_mode: HubNetworkMode::Local,
+                public_url: "https://mac.tail1234.ts.net".to_string(),
+                addr: Some("127.0.0.1:8080".to_string()),
+                allowed_users: None,
+                db_path: None,
+            },
+            HubServiceInstallRequest {
+                network_mode: HubNetworkMode::Local,
+                public_url: "http://127.0.0.1:8081".to_string(),
+                addr: Some("127.0.0.1:8080".to_string()),
+                allowed_users: None,
+                db_path: None,
+            },
+            HubServiceInstallRequest {
+                network_mode: HubNetworkMode::Local,
+                public_url: String::new(),
+                addr: Some("127.0.0.1:8080".to_string()),
+                allowed_users: Some("alice@example.com".to_string()),
+                db_path: None,
+            },
+        ] {
+            assert!(install_hub_service_at(&home, &hydra_dir, &hub_bin, &bad_req, "linux").is_err());
+        }
+
+        // Hub service live control MUST fail closed in sandbox/test mode.
+        let ctrl_err = control_hub_service("restart").unwrap_err();
+        assert!(ctrl_err.contains("disabled in sandbox/test mode"));
 
         let _ = fs::remove_dir_all(&dir);
     }

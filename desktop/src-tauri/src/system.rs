@@ -8,8 +8,9 @@ use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 
+use crate::bundled_binaries::{inspect_bundled_binaries_readonly, StagedBinaryItem};
 use crate::companion_state::{
-    companion_prefs_path, derive_effective_mode_and_url, read_companion_preferences,
+    companion_prefs_path, derive_effective_mode_and_url_with_signals, read_companion_preferences,
     CompanionPreferences,
 };
 use crate::config::{read_config_summary, AgentConfigSummary};
@@ -22,7 +23,7 @@ use crate::security::{
     normalize_hub_origin, redact_proxy_url, sanitized_command, validate_allowed_root,
     validate_cli_arg, validate_pinned_hub_origin, ZeroizeSecretGuard,
 };
-use crate::service_install::query_hub_service_status;
+use crate::service_install::{hub_service_unit_has_tailscale_serve, query_hub_service_status};
 use crate::tailscale::{query_tailscale_status, TailscaleStatus};
 
 const MAX_SERVICE_FILE_BYTES: u64 = 128 * 1024;
@@ -71,6 +72,12 @@ pub struct EnvironmentSnapshot {
     pub pinned_workbench_url: String,
     pub effective_mode: String,
     pub effective_hub_url: String,
+    #[serde(default)]
+    pub hub_network_mode: Option<String>,
+    #[serde(default)]
+    pub bundled_binaries_available: bool,
+    #[serde(default)]
+    pub bundled_binaries_status: Vec<StagedBinaryItem>,
     pub companion_prefs: CompanionPreferences,
     pub companion_version: String,
 }
@@ -214,6 +221,11 @@ pub fn collect_augmented_search_dirs(
         }
     }
 
+    if let Some(home_dir) = home {
+        // Prioritize ~/.hydra/bin strictly ahead of ~/.local/bin (`[LM-BUNDLE-3]`, `[L-PKG-2]`).
+        push_dir(home_dir.join(".hydra/bin"));
+    }
+
     for sys_dir in ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"] {
         push_dir(PathBuf::from(sys_dir));
     }
@@ -221,7 +233,6 @@ pub fn collect_augmented_search_dirs(
     if let Some(home_dir) = home {
         for rel in [
             ".local/bin",
-            ".hydra/bin",
             "bin",
             ".npm-global/bin",
             "Library/pnpm",
@@ -599,6 +610,15 @@ pub fn find_hydra_binary(name: &str) -> Option<PathBuf> {
     }
     #[cfg(not(windows))]
     {
+        // Prefer verified ~/.hydra/bin/<name> strictly ahead of PATH / ~/.local/bin (`[LM-BUNDLE-3]`).
+        if let Ok(hydra_dir) = hydra_home_dir() {
+            let candidate = hydra_dir.join("bin").join(name);
+            if let Ok(meta) = fs::symlink_metadata(&candidate) {
+                if !is_reparse_or_symlink(&meta) && is_executable(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
         let dirs = augmented_search_dirs();
         find_in_dirs(&dirs, name)
     }
@@ -989,8 +1009,25 @@ pub fn collect_environment_snapshot_with_manager(
     })
     .collect();
 
-    let (effective_mode, effective_hub_url) =
-        derive_effective_mode_and_url(&hub_db, &hub_service, &config, &tailscale, &companion_prefs);
+    let hub_unit_has_ts = env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|h| hub_service_unit_has_tailscale_serve(&h))
+        .unwrap_or(false);
+    let (effective_mode, effective_hub_url) = derive_effective_mode_and_url_with_signals(
+        &hub_db,
+        &hub_service,
+        &config,
+        &tailscale,
+        &companion_prefs,
+        hub_unit_has_ts,
+    );
+    let hub_network_mode = match effective_mode.as_str() {
+        "local" => Some("local".to_string()),
+        "hub" => Some("tailscale".to_string()),
+        _ => companion_prefs.hub_network_mode.clone(),
+    };
+    let (bundled_binaries_available, bundled_binaries_status) =
+        inspect_bundled_binaries_readonly(&hydra_dir);
     let pinned_workbench_url = if !effective_hub_url.is_empty() {
         effective_hub_url.clone()
     } else {
@@ -1013,6 +1050,9 @@ pub fn collect_environment_snapshot_with_manager(
         pinned_workbench_url,
         effective_mode,
         effective_hub_url,
+        hub_network_mode,
+        bundled_binaries_available,
+        bundled_binaries_status,
         companion_prefs,
         companion_version: crate::installer::embedded_companion_version().to_string(),
     })
@@ -1046,7 +1086,7 @@ pub fn build_redacted_diagnostics_summary(snap: &EnvironmentSnapshot) -> String 
         "Hydra Desktop Diagnostics (Redacted)\n\
          - version: {}\n\
          - platform: {} ({}) managed_mode={}\n\
-         - effective_mode: {}\n\
+         - effective_mode: {} hub_network_mode={}\n\
          - tailscale: installed={} running={} logged_in={} magic_dns={} https_certs={} funnel={} serve_routes={}\n\
          - hub_db: initialized={} is_laptop={}\n\
          - hub_service: manager={} installed={} running={} state={}{}\n\
@@ -1060,6 +1100,7 @@ pub fn build_redacted_diagnostics_summary(snap: &EnvironmentSnapshot) -> String 
         env::consts::ARCH,
         snap.managed_mode,
         snap.effective_mode,
+        snap.hub_network_mode.as_deref().unwrap_or("none"),
         snap.tailscale.installed,
         snap.tailscale.running,
         snap.tailscale.logged_in,
@@ -1641,6 +1682,9 @@ Restart=always
             pinned_workbench_url: "https://win.tail1234.ts.net".to_string(),
             effective_mode: "hub".to_string(),
             effective_hub_url: "https://win.tail1234.ts.net".to_string(),
+            hub_network_mode: Some("tailscale".to_string()),
+            bundled_binaries_available: true,
+            bundled_binaries_status: vec![],
             companion_prefs: CompanionPreferences {
                 update_proxy_url: Some("http://alice:supersecret@127.0.0.1:7890".to_string()),
                 ..Default::default()
@@ -1650,11 +1694,35 @@ Restart=always
 
         let diag = build_redacted_diagnostics_summary(&snap);
         assert!(diag.contains("managed_mode=true"));
+        assert!(diag.contains("hub_network_mode=tailscale"));
         assert!(diag.contains("allowed_roots_count=1"));
         assert!(!diag.contains("supersecret"));
         assert!(!diag.contains("should_be_redacted"));
         assert!(!diag.contains("secret-project"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_augmented_search_dirs_prioritizes_hydra_bin_over_local_bin() {
+        let fake_home = PathBuf::from("/Users/test-hydra-priority");
+        let dirs = collect_augmented_search_dirs(
+            Some(OsStr::new("/usr/bin:/bin")),
+            Some(&fake_home),
+            None,
+        );
+        let hydra_idx = dirs
+            .iter()
+            .position(|d| d == &fake_home.join(".hydra/bin"))
+            .expect("expected ~/.hydra/bin in augmented_search_dirs");
+        let local_idx = dirs
+            .iter()
+            .position(|d| d == &fake_home.join(".local/bin"))
+            .expect("expected ~/.local/bin in augmented_search_dirs");
+        assert!(
+            hydra_idx < local_idx,
+            "~/.hydra/bin (idx {hydra_idx}) must precede ~/.local/bin (idx {local_idx})"
+        );
     }
 }

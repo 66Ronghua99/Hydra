@@ -1,8 +1,10 @@
+pub mod bundled_binaries;
 pub mod companion_state;
 pub mod config;
 pub mod enroll_parse;
 pub mod hub_init;
 pub mod installer;
+pub mod local_mode;
 pub mod process_manager;
 pub mod security;
 pub mod service_install;
@@ -17,9 +19,10 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, WindowEvent};
 
+use crate::bundled_binaries::{stage_bundled_binaries_default, StageBundledBinariesResult};
 use crate::companion_state::{
     load_default_companion_preferences, save_default_companion_preferences,
-    set_default_pinned_hub_url, CompanionPreferences, CompanionPreferencesPatch,
+    set_default_pinned_hub_url, CompanionPreferences, CompanionPreferencesPatch, HubNetworkMode,
     SetPinnedHubUrlResult,
 };
 use crate::config::{update_config_fields, AgentConfigPatch, AgentConfigSummary};
@@ -31,6 +34,12 @@ use crate::installer::{
     install_hydra_binaries as run_install_hydra_binaries, ApplyUpdateResult,
     InstallBinariesResult, InstallNetworkOptions, UpdateCheckResult,
 };
+use crate::local_mode::{
+    inspect_local_hub_status_default, setup_local_standalone_once, switch_hub_network_mode_once,
+    InspectLocalHubStatusRequest, LocalHubStatus, ManageHubServiceRequest,
+    SetupLocalStandaloneRequest, SetupLocalStandaloneResult, StageBundledBinariesRequest,
+    SwitchHubNetworkModeRequest, SwitchHubNetworkModeResult,
+};
 use crate::process_manager::{
     EmbeddedHubStartRequest, ManagedProcessStatus, ManagedRole, ProcessManager,
 };
@@ -39,7 +48,7 @@ use crate::security::{
     sanitized_command, validate_tailscale_guide_url, validate_workbench_url, ZeroizeSecretGuard,
 };
 use crate::service_install::{
-    install_agent_service as run_install_agent_service,
+    control_hub_service, install_agent_service as run_install_agent_service,
     install_hub_service as run_install_hub_service, HubServiceInstallRequest, ServiceInstallResult,
 };
 use crate::system::{
@@ -67,20 +76,27 @@ fn open_hydra_workbench(
 ) -> Result<String, String> {
     let snapshot = collect_environment_snapshot_with_manager(Some(pm.inner()))?;
     let mut allowed_origins: Vec<&str> = Vec::new();
-    if !snapshot.effective_hub_url.is_empty() {
-        allowed_origins.push(snapshot.effective_hub_url.as_str());
-    }
-    if !snapshot.pinned_workbench_url.is_empty() {
-        allowed_origins.push(snapshot.pinned_workbench_url.as_str());
-    }
-    if let Some(pref_url) = snapshot.companion_prefs.pinned_hub_url.as_deref() {
-        if !pref_url.is_empty() {
-            allowed_origins.push(pref_url);
+    if snapshot.effective_mode == "local" {
+        // In local standalone mode, ONLY the canonical loopback http://127.0.0.1:<port> origin is permitted (`[LM-HUB-4]`).
+        if !snapshot.effective_hub_url.is_empty() {
+            allowed_origins.push(snapshot.effective_hub_url.as_str());
         }
-    }
-    if let Some(emb_url) = snapshot.companion_prefs.embedded_hub_public_url.as_deref() {
-        if !emb_url.is_empty() {
-            allowed_origins.push(emb_url);
+    } else {
+        if !snapshot.effective_hub_url.is_empty() {
+            allowed_origins.push(snapshot.effective_hub_url.as_str());
+        }
+        if !snapshot.pinned_workbench_url.is_empty() {
+            allowed_origins.push(snapshot.pinned_workbench_url.as_str());
+        }
+        if let Some(pref_url) = snapshot.companion_prefs.pinned_hub_url.as_deref() {
+            if !pref_url.is_empty() {
+                allowed_origins.push(pref_url);
+            }
+        }
+        if let Some(emb_url) = snapshot.companion_prefs.embedded_hub_public_url.as_deref() {
+            if !emb_url.is_empty() {
+                allowed_origins.push(emb_url);
+            }
         }
     }
 
@@ -257,8 +273,10 @@ fn start_embedded_hub(
     public_url: String,
     addr: Option<String>,
     allowed_users: Option<String>,
+    network_mode: Option<HubNetworkMode>,
 ) -> Result<ManagedProcessStatus, String> {
     let res = pm.start_embedded_hub(&EmbeddedHubStartRequest {
+        network_mode,
         public_url,
         addr,
         allowed_users,
@@ -301,13 +319,102 @@ fn install_hub_service(
     addr: Option<String>,
     allowed_users: Option<String>,
     db_path: Option<String>,
+    network_mode: Option<HubNetworkMode>,
 ) -> Result<ServiceInstallResult, String> {
     let res = run_install_hub_service(HubServiceInstallRequest {
+        network_mode: network_mode.unwrap_or(HubNetworkMode::Tailscale),
         public_url,
         addr,
         allowed_users,
         db_path,
     })?;
+    let _ = refresh_tray_menu_for_app(&app);
+    Ok(res)
+}
+
+#[tauri::command]
+async fn inspect_local_hub_status(
+    window: WebviewWindow,
+    request: Option<InspectLocalHubStatusRequest>,
+) -> Result<LocalHubStatus, String> {
+    if window.label() != "main" {
+        return Err("Local Hub status inspection is only allowed from the main window".to_string());
+    }
+    let req = request.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || inspect_local_hub_status_default(req))
+        .await
+        .map_err(|e| format!("Local Hub status task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn stage_bundled_binaries(
+    window: WebviewWindow,
+    app: AppHandle,
+    request: Option<StageBundledBinariesRequest>,
+) -> Result<StageBundledBinariesResult, String> {
+    if window.label() != "main" {
+        return Err("Bundled binary staging is only allowed from the main window".to_string());
+    }
+    let force_sync = request.unwrap_or_default().force_sync;
+    let res = tauri::async_runtime::spawn_blocking(move || stage_bundled_binaries_default(force_sync))
+        .await
+        .map_err(|e| format!("Bundled binary staging task failed: {e}"))??;
+    let _ = refresh_tray_menu_for_app(&app);
+    Ok(res)
+}
+
+#[tauri::command]
+fn manage_hub_service(
+    window: WebviewWindow,
+    app: AppHandle,
+    pm: State<'_, Arc<ProcessManager>>,
+    request: ManageHubServiceRequest,
+) -> Result<ServiceStatus, String> {
+    if window.label() != "main" {
+        return Err("Hub service control is only allowed from the main window".to_string());
+    }
+    let status = if cfg!(windows) {
+        let _ = pm.control_role(ManagedRole::Hub, &request.action)?;
+        pm.service_status(ManagedRole::Hub)
+    } else {
+        control_hub_service(&request.action)?
+    };
+    let _ = refresh_tray_menu_for_app(&app);
+    Ok(status)
+}
+
+#[tauri::command]
+async fn setup_local_standalone(
+    window: WebviewWindow,
+    app: AppHandle,
+    pm: State<'_, Arc<ProcessManager>>,
+    request: SetupLocalStandaloneRequest,
+) -> Result<SetupLocalStandaloneResult, String> {
+    if window.label() != "main" {
+        return Err("Local standalone setup is only allowed from the main window".to_string());
+    }
+    let mgr = Arc::clone(pm.inner());
+    let res = tauri::async_runtime::spawn_blocking(move || setup_local_standalone_once(&mgr, request))
+        .await
+        .map_err(|e| format!("Local standalone setup task failed: {e}"))??;
+    let _ = refresh_tray_menu_for_app(&app);
+    Ok(res)
+}
+
+#[tauri::command]
+async fn switch_hub_network_mode(
+    window: WebviewWindow,
+    app: AppHandle,
+    pm: State<'_, Arc<ProcessManager>>,
+    request: SwitchHubNetworkModeRequest,
+) -> Result<SwitchHubNetworkModeResult, String> {
+    if window.label() != "main" {
+        return Err("Hub network mode switching is only allowed from the main window".to_string());
+    }
+    let mgr = Arc::clone(pm.inner());
+    let res = tauri::async_runtime::spawn_blocking(move || switch_hub_network_mode_once(&mgr, request))
+        .await
+        .map_err(|e| format!("Hub network mode switch task failed: {e}"))??;
     let _ = refresh_tray_menu_for_app(&app);
     Ok(res)
 }
@@ -435,12 +542,24 @@ fn tray_status_summary(snap: Option<&EnvironmentSnapshot>) -> (String, String) {
     } else {
         s.pinned_workbench_url.as_str()
     };
-    let role_line = if s.managed_mode && s.effective_mode == "hub" && s.config.config_exists {
+    let role_line = if s.managed_mode
+        && matches!(s.effective_mode.as_str(), "hub" | "local")
+        && s.config.config_exists
+    {
         let hub_st = if s.hub_service.running { "Running" } else { "Stopped" };
         let ag_st = if s.service.running { "Running" } else { "Stopped" };
-        format!("Hub: {hub_st} · Agent: {ag_st}")
+        if s.effective_mode == "local" {
+            format!("Local Standalone · Hub: {hub_st} · Agent: {ag_st}")
+        } else {
+            format!("Hub: {hub_st} · Agent: {ag_st}")
+        }
     } else {
         match s.effective_mode.as_str() {
+            "local" => {
+                let hub_st = if s.hub_service.running { "Running" } else { "Stopped" };
+                let ag_st = if s.service.running { "Running" } else { "Stopped" };
+                format!("Role: Local Standalone · Hub: {hub_st} · Agent: {ag_st}")
+            }
             "hub" => {
                 if s.hub_service.running {
                     "Role: Central Hub · Running".to_string()
@@ -477,7 +596,7 @@ fn build_dynamic_tray_menu(
         .map(|s| !s.effective_hub_url.is_empty() || !s.pinned_workbench_url.is_empty())
         .unwrap_or(false);
     let is_worker_or_hub = snap
-        .map(|s| matches!(s.effective_mode.as_str(), "worker" | "hub"))
+        .map(|s| matches!(s.effective_mode.as_str(), "worker" | "hub" | "local"))
         .unwrap_or(false);
     let managed_mode = snap.map(|s| s.managed_mode).unwrap_or(false);
     let has_hub_init = snap.map(|s| s.hub_db.initialized).unwrap_or(false);
@@ -715,6 +834,21 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
             process_manager.auto_start_configured();
+            #[cfg(not(windows))]
+            {
+                let refresh_handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    if let Ok(res) = stage_bundled_binaries_default(false) {
+                        if res
+                            .items
+                            .iter()
+                            .any(|i| matches!(i.action.as_str(), "installed" | "upgraded"))
+                        {
+                            let _ = refresh_handle.emit("hydra://refresh", ());
+                        }
+                    }
+                });
+            }
             build_tray(app)?;
             Ok(())
         })
@@ -742,6 +876,11 @@ pub fn run() {
             manage_managed_process,
             install_hub_service,
             install_agent_service,
+            inspect_local_hub_status,
+            stage_bundled_binaries,
+            manage_hub_service,
+            setup_local_standalone,
+            switch_hub_network_mode,
             update_agent_config,
             toggle_machine_mode,
             configure_tailscale_serve,
@@ -812,6 +951,13 @@ mod tests {
             pinned_workbench_url: url.to_string(),
             effective_mode: mode.to_string(),
             effective_hub_url: url.to_string(),
+            hub_network_mode: match mode {
+                "local" => Some("local".to_string()),
+                "hub" => Some("tailscale".to_string()),
+                _ => None,
+            },
+            bundled_binaries_available: false,
+            bundled_binaries_status: vec![],
             companion_prefs: CompanionPreferences::default(),
             companion_version: "0.1.0".to_string(),
         }
@@ -842,6 +988,14 @@ mod tests {
         )));
         assert!(hub_line.contains("Central Hub"));
         assert!(hub_line.contains("Running"));
+
+        let mut local_snap = sample_snapshot("local", "http://127.0.0.1:8080");
+        local_snap.hub_service.running = true;
+        local_snap.service.running = true;
+        let (local_line, local_tip) = tray_status_summary(Some(&local_snap));
+        assert!(local_line.contains("Local Standalone"));
+        assert!(local_line.contains("Hub: Running"));
+        assert!(local_tip.contains("http://127.0.0.1:8080"));
 
         // Managed Windows combined Hub + Agent tray line.
         let mut combined = sample_snapshot("hub", "https://win.tail1234.ts.net");

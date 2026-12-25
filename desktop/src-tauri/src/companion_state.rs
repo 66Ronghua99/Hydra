@@ -5,23 +5,180 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use url::Url;
+
 use crate::config::{
     ensure_private_config_dir, read_config_summary, rename_with_windows_retry, AgentConfigSummary,
 };
 use crate::security::{
-    hydra_home_dir, is_reparse_or_symlink, normalize_hub_origin, validate_mirror_url,
-    validate_pinned_hub_origin, validate_proxy_url,
+    hydra_home_dir, is_loopback_host, is_reparse_or_symlink, normalize_hub_origin,
+    validate_cli_arg, validate_mirror_url, validate_pinned_hub_origin, validate_proxy_url,
 };
 use crate::service_install::{
-    validate_allowed_tailscale_users, validate_hub_service_public_url, validate_loopback_bind_addr,
+    validate_allowed_tailscale_users, validate_loopback_bind_addr,
 };
 use crate::system::{HubDbStatus, ServiceStatus};
 use crate::tailscale::TailscaleStatus;
 
 pub const MAX_COMPANION_JSON_BYTES: u64 = 64 * 1024;
-pub const ALLOWED_ROLE_MODES: &[&str] = &["launcher", "worker", "hub"];
+pub const ALLOWED_ROLE_MODES: &[&str] = &["local", "hub", "worker", "launcher"];
+pub const ALLOWED_HUB_NETWORK_MODES: &[&str] = &["local", "tailscale"];
 pub const ALLOWED_LOCALES: &[&str] = &["en", "zh-CN"];
 pub const ALLOWED_UPDATE_CHANNELS: &[&str] = &["auto", "release", "dev"];
+pub const DEFAULT_LOCAL_HUB_PORT: u16 = 8080;
+pub const MIN_LOCAL_HUB_PORT: u16 = 1024;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum HubNetworkMode {
+    Local,
+    Tailscale,
+}
+
+impl HubNetworkMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            HubNetworkMode::Local => "local",
+            HubNetworkMode::Tailscale => "tailscale",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "local" => Ok(HubNetworkMode::Local),
+            "tailscale" => Ok(HubNetworkMode::Tailscale),
+            other => Err(format!(
+                "Invalid hub_network_mode '{other}' (expected local or tailscale)"
+            )),
+        }
+    }
+}
+
+/// Validates an unprivileged local Hub TCP port (`1024..=65535`).
+pub fn validate_local_hub_port(port: u16) -> Result<u16, String> {
+    if port < MIN_LOCAL_HUB_PORT {
+        return Err(format!(
+            "Local Hub port {port} must be an unprivileged port in {MIN_LOCAL_HUB_PORT}..=65535"
+        ));
+    }
+    Ok(port)
+}
+
+/// Validates a canonical local standalone bind address: strictly `127.0.0.1:<port>` with
+/// `port` in `1024..=65535` (rejects `0.0.0.0`, LAN IPs, non-canonical hosts, credentials, path/query/fragment).
+pub fn validate_local_hub_bind_addr(raw: &str) -> Result<(String, u16), String> {
+    let trimmed = validate_cli_arg("addr", raw)?;
+    if trimmed.contains('/') || trimmed.contains('?') || trimmed.contains('#') || trimmed.contains('@')
+    {
+        return Err(format!(
+            "Invalid local Hub bind address '{trimmed}': must be 127.0.0.1:<port> without credentials, path, query, or fragment"
+        ));
+    }
+    let parsed = Url::parse(&format!("http://{trimmed}"))
+        .map_err(|e| format!("Invalid local Hub bind address '{trimmed}': {e}"))?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || (parsed.path() != "" && parsed.path() != "/")
+    {
+        return Err(format!(
+            "Invalid local Hub bind address '{trimmed}': must be 127.0.0.1:<port>"
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| format!("Local Hub bind address '{trimmed}' missing host"))?;
+    if host != "127.0.0.1" {
+        return Err(format!(
+            "Refusing local Hub bind address '{trimmed}': local standalone mode must bind strictly to 127.0.0.1:<port>"
+        ));
+    }
+    let port = parsed
+        .port()
+        .ok_or_else(|| format!("Local Hub bind address '{trimmed}' must specify an explicit port"))?;
+    validate_local_hub_port(port)?;
+    Ok((format!("127.0.0.1:{port}"), port))
+}
+
+/// Validates a canonical local standalone Hub origin: strictly `http://127.0.0.1:<port>`
+/// (`1024..=65535`, no credentials, path, query, or fragment).
+pub fn validate_local_hub_origin(raw: &str) -> Result<(String, u16), String> {
+    let trimmed = validate_cli_arg("local_hub_url", raw)?;
+    let parsed = Url::parse(&trimmed)
+        .map_err(|e| format!("Invalid local Hub URL '{trimmed}': {e}"))?;
+    if parsed.scheme() != "http" {
+        return Err(format!(
+            "Local Hub URL must use http://127.0.0.1:<port> (got '{}://')",
+            parsed.scheme()
+        ));
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || (parsed.path() != "" && parsed.path() != "/")
+    {
+        return Err(format!(
+            "Local Hub URL '{trimmed}' must be a plain origin http://127.0.0.1:<port> without credentials, path, query, or fragment"
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "Local Hub URL missing host".to_string())?;
+    if host != "127.0.0.1" {
+        return Err(format!(
+            "Refusing local Hub URL '{trimmed}': local mode requires canonical http://127.0.0.1:<port>"
+        ));
+    }
+    let port = parsed
+        .port()
+        .ok_or_else(|| format!("Local Hub URL '{trimmed}' must specify an explicit port"))?;
+    validate_local_hub_port(port)?;
+    Ok((format!("http://127.0.0.1:{port}"), port))
+}
+
+/// Validates a Tailscale/remote Hub public URL: strictly non-loopback `https://<host>[:port]`.
+pub fn validate_tailscale_hub_origin(raw: &str) -> Result<String, String> {
+    let origin = normalize_hub_origin(raw)?;
+    let parsed = Url::parse(&origin).map_err(|e| format!("Invalid public_url: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err(format!(
+            "Tailscale Hub URL must use https:// (got '{origin}')"
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "Tailscale Hub URL missing host".to_string())?;
+    if is_loopback_host(host) {
+        return Err(format!(
+            "Refusing loopback host '{host}' for Tailscale HTTPS Hub URL"
+        ));
+    }
+    Ok(origin)
+}
+
+/// Extracts a loopback HTTP port from `http://127.0.0.1:<port>`, `http://localhost:<port>`,
+/// or `http://[::1]:<port>` (used when inferring legacy local mode from existing `config.yaml`).
+pub fn extract_loopback_http_port(raw: &str) -> Option<u16> {
+    let origin = normalize_hub_origin(raw).ok()?;
+    let parsed = Url::parse(&origin).ok()?;
+    if parsed.scheme() != "http" {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if !is_loopback_host(host) {
+        return None;
+    }
+    parsed.port().filter(|&p| p > 0)
+}
+
+/// Extracts port from a loopback bind address like `127.0.0.1:8080` or `localhost:8080`.
+pub fn extract_loopback_addr_port(raw: &str) -> Option<u16> {
+    let clean = validate_loopback_bind_addr(raw).ok()?;
+    let parsed = Url::parse(&format!("http://{clean}")).ok()?;
+    parsed.port().filter(|&p| p > 0)
+}
 
 fn default_locale() -> String {
     "en".to_string()
@@ -38,6 +195,8 @@ fn default_update_channel() -> String {
 pub struct CompanionPreferences {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_network_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_hub_url: Option<String>,
     #[serde(default = "default_locale")]
@@ -66,6 +225,7 @@ impl Default for CompanionPreferences {
     fn default() -> Self {
         Self {
             role_mode: None,
+            hub_network_mode: None,
             pinned_hub_url: None,
             locale: default_locale(),
             update_channel: default_update_channel(),
@@ -87,6 +247,7 @@ impl Default for CompanionPreferences {
 #[serde(deny_unknown_fields)]
 pub struct CompanionPreferencesPatch {
     pub role_mode: Option<String>,
+    pub hub_network_mode: Option<String>,
     pub pinned_hub_url: Option<String>,
     pub locale: Option<String>,
     pub update_channel: Option<String>,
@@ -122,10 +283,22 @@ pub fn normalize_and_validate_preferences(
         if !role.is_empty() {
             if !ALLOWED_ROLE_MODES.contains(&role.as_str()) {
                 return Err(format!(
-                    "Invalid role_mode '{role}' (expected launcher, worker, or hub)"
+                    "Invalid role_mode '{role}' (expected local, hub, worker, or launcher)"
                 ));
             }
             prefs.role_mode = Some(role);
+        }
+    }
+
+    if let Some(raw_net) = prefs.hub_network_mode.take() {
+        let net = raw_net.trim().to_ascii_lowercase();
+        if !net.is_empty() {
+            if !ALLOWED_HUB_NETWORK_MODES.contains(&net.as_str()) {
+                return Err(format!(
+                    "Invalid hub_network_mode '{net}' (expected local or tailscale)"
+                ));
+            }
+            prefs.hub_network_mode = Some(net);
         }
     }
 
@@ -176,24 +349,52 @@ pub fn normalize_and_validate_preferences(
         }
     }
 
-    if let Some(raw_hub_url) = prefs.embedded_hub_public_url.take() {
-        let trimmed = raw_hub_url.trim();
-        if !trimmed.is_empty() {
-            let valid = validate_hub_service_public_url(trimmed)?;
-            prefs.embedded_hub_public_url = Some(valid);
-        }
-    }
+    let is_local_net = prefs.hub_network_mode.as_deref() == Some("local")
+        || (prefs.hub_network_mode.is_none() && prefs.role_mode.as_deref() == Some("local"));
 
+    let mut local_addr_port: Option<u16> = None;
     if let Some(raw_addr) = prefs.embedded_hub_addr.take() {
         let trimmed = raw_addr.trim();
         if !trimmed.is_empty() {
-            let valid = validate_loopback_bind_addr(trimmed)?;
-            prefs.embedded_hub_addr = Some(valid);
+            if is_local_net {
+                let (valid, port) = validate_local_hub_bind_addr(trimmed)?;
+                prefs.embedded_hub_addr = Some(valid);
+                local_addr_port = Some(port);
+            } else {
+                let valid = validate_loopback_bind_addr(trimmed)?;
+                prefs.embedded_hub_addr = Some(valid);
+            }
+        }
+    }
+
+    if let Some(raw_hub_url) = prefs.embedded_hub_public_url.take() {
+        let trimmed = raw_hub_url.trim();
+        if !trimmed.is_empty() {
+            if is_local_net {
+                let (valid, url_port) = validate_local_hub_origin(trimmed)?;
+                if let Some(addr_port) = local_addr_port {
+                    if url_port != addr_port {
+                        return Err(format!(
+                            "Local Hub URL port ({url_port}) must match embedded_hub_addr port ({addr_port})"
+                        ));
+                    }
+                }
+                prefs.embedded_hub_public_url = Some(valid);
+            } else {
+                let valid = validate_tailscale_hub_origin(trimmed)?;
+                prefs.embedded_hub_public_url = Some(valid);
+            }
         }
     }
 
     if let Some(raw_users) = prefs.embedded_hub_allowed_users.take() {
-        prefs.embedded_hub_allowed_users = validate_allowed_tailscale_users(Some(&raw_users))?;
+        let validated = validate_allowed_tailscale_users(Some(&raw_users))?;
+        if is_local_net && validated.is_some() {
+            return Err(
+                "embedded_hub_allowed_users is not permitted in local standalone mode".to_string(),
+            );
+        }
+        prefs.embedded_hub_allowed_users = validated;
     }
 
     if let Some(raw_sha) = prefs.last_applied_companion_sha256.take() {
@@ -370,6 +571,13 @@ pub fn update_companion_preferences_at(
             Some(role)
         };
     }
+    if let Some(net_mode) = patch.hub_network_mode {
+        current.hub_network_mode = if net_mode.trim().is_empty() {
+            None
+        } else {
+            Some(net_mode)
+        };
+    }
     if let Some(url) = patch.pinned_hub_url {
         current.pinned_hub_url = if url.trim().is_empty() {
             None
@@ -488,9 +696,10 @@ pub fn set_default_pinned_hub_url(raw_url: &str) -> Result<SetPinnedHubUrlResult
     set_pinned_hub_url_at(&hydra_dir, raw_url)
 }
 
-/// Derives `(effective_mode, effective_hub_url)` for state-aware UI rendering:
-/// - `"hub"`: `hub.db` initialized OR Hub user service installed/running
-/// - `"worker"`: `config.yaml` exists with a configured `hub_url`
+/// Derives `(effective_mode, effective_hub_url)` for state-aware UI rendering (`[L-MODE-2..3]`):
+/// - `"local"`: local Hub host configured in loopback standalone mode (`http://127.0.0.1:<port>`)
+/// - `"hub"`: local Hub host configured in Tailscale remote/multi-machine mode (`https://...`)
+/// - `"worker"`: `config.yaml` exists with a configured `hub_url` (and no local Hub)
 /// - `"launcher"`: `~/.hydra/companion.json` has a validated `pinned_hub_url`
 /// - `"unconfigured"`: none of the above
 pub fn derive_effective_mode_and_url(
@@ -500,10 +709,43 @@ pub fn derive_effective_mode_and_url(
     tailscale: &TailscaleStatus,
     prefs: &CompanionPreferences,
 ) -> (String, String) {
+    derive_effective_mode_and_url_with_signals(
+        hub_db,
+        hub_service,
+        config,
+        tailscale,
+        prefs,
+        false,
+    )
+}
+
+/// Deterministic 5-state mode derivation (`[L-MODE-2..3]`, `[LM-HUB-4]`):
+/// `hub_unit_has_tailscale_serve` indicates whether the installed macOS/Linux Hub unit explicitly
+/// passes `--tailscale-serve` (used only for legacy `companion.json` lacking `hub_network_mode`).
+pub fn derive_effective_mode_and_url_with_signals(
+    hub_db: &HubDbStatus,
+    hub_service: &ServiceStatus,
+    config: &AgentConfigSummary,
+    tailscale: &TailscaleStatus,
+    prefs: &CompanionPreferences,
+    hub_unit_has_tailscale_serve: bool,
+) -> (String, String) {
     let worker_origin = if config.config_exists && !config.hub_url.trim().is_empty() {
         validate_pinned_hub_origin(&config.hub_url)
             .ok()
             .map(|(o, _)| o)
+    } else {
+        None
+    };
+
+    let worker_https_origin = if config.config_exists && !config.hub_url.trim().is_empty() {
+        validate_tailscale_hub_origin(&config.hub_url).ok()
+    } else {
+        None
+    };
+
+    let worker_loopback_port = if config.config_exists && !config.hub_url.trim().is_empty() {
+        extract_loopback_http_port(&config.hub_url)
     } else {
         None
     };
@@ -513,8 +755,7 @@ pub fn derive_effective_mode_and_url(
             .self_node
             .as_ref()
             .filter(|n| !n.dns_name.is_empty())
-            .and_then(|n| validate_pinned_hub_origin(&format!("https://{}", n.dns_name)).ok())
-            .map(|(o, _)| o)
+            .and_then(|n| validate_tailscale_hub_origin(&format!("https://{}", n.dns_name)).ok())
     } else {
         None
     };
@@ -525,18 +766,36 @@ pub fn derive_effective_mode_and_url(
         .and_then(|u| validate_pinned_hub_origin(u).ok())
         .map(|(o, _)| o);
 
-    let embedded_hub_origin = prefs
+    let embedded_hub_https_origin = prefs
         .embedded_hub_public_url
         .as_deref()
-        .and_then(|u| validate_pinned_hub_origin(u).ok())
-        .map(|(o, _)| o);
+        .and_then(|u| validate_tailscale_hub_origin(u).ok());
 
-    let effective_mode = if hub_db.initialized
+    let has_local_hub = hub_db.initialized
         || hub_service.installed
         || hub_service.running
-        || prefs.embedded_hub_enabled == Some(true)
-    {
-        "hub"
+        || prefs.embedded_hub_enabled == Some(true);
+
+    let effective_mode = if has_local_hub {
+        match prefs.hub_network_mode.as_deref() {
+            Some("local") => "local",
+            Some("tailscale") => "hub",
+            _ => {
+                if prefs.role_mode.as_deref() == Some("local") {
+                    "local"
+                } else if tailscale_serve_origin.is_some()
+                    || embedded_hub_https_origin.is_some()
+                    || hub_unit_has_tailscale_serve
+                    || worker_https_origin.is_some()
+                {
+                    "hub"
+                } else if worker_loopback_port.is_some() {
+                    "local"
+                } else {
+                    "hub"
+                }
+            }
+        }
     } else if worker_origin.is_some() {
         "worker"
     } else if pinned_pref_origin.is_some() {
@@ -546,9 +805,19 @@ pub fn derive_effective_mode_and_url(
     };
 
     let effective_hub_url = match effective_mode {
+        "local" => {
+            // Strictly canonical loopback http://127.0.0.1:<port>; NEVER hijacked by tailscale_serve_origin.
+            let port = prefs
+                .embedded_hub_addr
+                .as_deref()
+                .and_then(extract_loopback_addr_port)
+                .or(worker_loopback_port)
+                .unwrap_or(DEFAULT_LOCAL_HUB_PORT);
+            format!("http://127.0.0.1:{port}")
+        }
         "hub" => tailscale_serve_origin
-            .or(embedded_hub_origin)
-            .or(worker_origin)
+            .or(embedded_hub_https_origin)
+            .or(worker_https_origin)
             .or(pinned_pref_origin)
             .unwrap_or_default(),
         "worker" => worker_origin
@@ -732,5 +1001,184 @@ mod tests {
         );
         assert_eq!(mode, "hub");
         assert_eq!(url, "https://worker-hub.tail1234.ts.net");
+    }
+
+    #[test]
+    fn test_derive_effective_mode_local_legacy_compat_and_anti_hijack() {
+        let init_hub_db = HubDbStatus {
+            path: "/tmp/hub.db".to_string(),
+            initialized: true,
+            is_laptop: true,
+            laptop_detail: "Battery".to_string(),
+        };
+        let stopped_svc = ServiceStatus {
+            manager: "launchd".to_string(),
+            installed: false,
+            running: false,
+            detail: String::new(),
+        };
+        let mut ts_with_serve = TailscaleStatus {
+            installed: true,
+            running: true,
+            logged_in: true,
+            magic_dns_enabled: true,
+            https_enabled: true,
+            self_node: Some(crate::tailscale::TailscalePeer {
+                dns_name: "mac-mini.tail1234.ts.net".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        ts_with_serve.serve_targets.insert(
+            "mac-mini.tail1234.ts.net:443/".to_string(),
+            "http://127.0.0.1:8080".to_string(),
+        );
+
+        // 5. Explicit local mode: NEVER hijacked by residual tailscale_serve_origin ([L-MODE-3]).
+        let local_prefs = CompanionPreferences {
+            role_mode: Some("local".to_string()),
+            hub_network_mode: Some("local".to_string()),
+            embedded_hub_addr: Some("127.0.0.1:8088".to_string()),
+            ..Default::default()
+        };
+        let (mode, url) = derive_effective_mode_and_url_with_signals(
+            &init_hub_db,
+            &stopped_svc,
+            &AgentConfigSummary::default(),
+            &ts_with_serve,
+            &local_prefs,
+            true,
+        );
+        assert_eq!(mode, "local");
+        assert_eq!(url, "http://127.0.0.1:8088");
+
+        // Explicit tailscale mode -> "hub" using Tailscale origin.
+        let ts_prefs = CompanionPreferences {
+            role_mode: Some("hub".to_string()),
+            hub_network_mode: Some("tailscale".to_string()),
+            embedded_hub_addr: Some("127.0.0.1:8080".to_string()),
+            embedded_hub_public_url: Some("https://mac-mini.tail1234.ts.net".to_string()),
+            ..Default::default()
+        };
+        let (mode, url) = derive_effective_mode_and_url_with_signals(
+            &init_hub_db,
+            &stopped_svc,
+            &AgentConfigSummary::default(),
+            &ts_with_serve,
+            &ts_prefs,
+            true,
+        );
+        assert_eq!(mode, "hub");
+        assert_eq!(url, "https://mac-mini.tail1234.ts.net");
+
+        // Legacy companion.json missing hub_network_mode deserializes cleanly.
+        let legacy_json = r#"{"role_mode":"hub","locale":"zh-CN","update_channel":"auto","embedded_hub_public_url":"https://legacy.tail1234.ts.net"}"#;
+        let legacy_parsed: CompanionPreferences = serde_json::from_str(legacy_json).unwrap();
+        let legacy_clean = normalize_and_validate_preferences(legacy_parsed).unwrap();
+        assert_eq!(legacy_clean.hub_network_mode, None);
+        let (mode, url) = derive_effective_mode_and_url_with_signals(
+            &init_hub_db,
+            &stopped_svc,
+            &AgentConfigSummary::default(),
+            &TailscaleStatus::default(),
+            &legacy_clean,
+            false,
+        );
+        assert_eq!(mode, "hub");
+        assert_eq!(url, "https://legacy.tail1234.ts.net");
+
+        // Legacy user without hub_network_mode whose config.yaml points to localhost -> inferred "local".
+        let loopback_cfg = AgentConfigSummary {
+            config_exists: true,
+            hub_url: "http://localhost:8090".to_string(),
+            ..Default::default()
+        };
+        let (mode, url) = derive_effective_mode_and_url_with_signals(
+            &init_hub_db,
+            &stopped_svc,
+            &loopback_cfg,
+            &TailscaleStatus::default(),
+            &CompanionPreferences::default(),
+            false,
+        );
+        assert_eq!(mode, "local");
+        assert_eq!(url, "http://127.0.0.1:8090");
+
+        // Legacy user who only ran `hub init` with no config or Tailscale Serve -> fallback "hub" (zero drift).
+        let (mode, url) = derive_effective_mode_and_url_with_signals(
+            &init_hub_db,
+            &stopped_svc,
+            &AgentConfigSummary::default(),
+            &TailscaleStatus::default(),
+            &CompanionPreferences::default(),
+            false,
+        );
+        assert_eq!(mode, "hub");
+        assert!(url.is_empty());
+    }
+
+    #[test]
+    fn test_companion_prefs_anti_split_brain_mode_and_url_validation() {
+        // Local mode accepts 127.0.0.1:<1024..=65535> and matching http://127.0.0.1:<port>.
+        let ok_local = CompanionPreferences {
+            role_mode: Some("local".to_string()),
+            hub_network_mode: Some("local".to_string()),
+            embedded_hub_addr: Some("127.0.0.1:8081".to_string()),
+            embedded_hub_public_url: Some("http://127.0.0.1:8081".to_string()),
+            ..Default::default()
+        };
+        assert!(normalize_and_validate_preferences(ok_local).is_ok());
+
+        // Local mode rejects https:// URL, remote domain, privileged port < 1024, port mismatch, and allowed users.
+        for bad in [
+            CompanionPreferences {
+                hub_network_mode: Some("local".to_string()),
+                embedded_hub_public_url: Some("https://mac.tail1234.ts.net".to_string()),
+                ..Default::default()
+            },
+            CompanionPreferences {
+                hub_network_mode: Some("local".to_string()),
+                embedded_hub_addr: Some("127.0.0.1:80".to_string()),
+                ..Default::default()
+            },
+            CompanionPreferences {
+                hub_network_mode: Some("local".to_string()),
+                embedded_hub_addr: Some("localhost:8080".to_string()),
+                ..Default::default()
+            },
+            CompanionPreferences {
+                hub_network_mode: Some("local".to_string()),
+                embedded_hub_addr: Some("127.0.0.1:8080".to_string()),
+                embedded_hub_public_url: Some("http://127.0.0.1:8081".to_string()),
+                ..Default::default()
+            },
+            CompanionPreferences {
+                hub_network_mode: Some("local".to_string()),
+                embedded_hub_allowed_users: Some("alice@example.com".to_string()),
+                ..Default::default()
+            },
+        ] {
+            assert!(normalize_and_validate_preferences(bad).is_err());
+        }
+
+        // Tailscale mode rejects http:// and loopback https://.
+        for bad in [
+            CompanionPreferences {
+                hub_network_mode: Some("tailscale".to_string()),
+                embedded_hub_public_url: Some("http://127.0.0.1:8080".to_string()),
+                ..Default::default()
+            },
+            CompanionPreferences {
+                hub_network_mode: Some("tailscale".to_string()),
+                embedded_hub_public_url: Some("https://127.0.0.1:8443".to_string()),
+                ..Default::default()
+            },
+            CompanionPreferences {
+                hub_network_mode: Some("invalid".to_string()),
+                ..Default::default()
+            },
+        ] {
+            assert!(normalize_and_validate_preferences(bad).is_err());
+        }
     }
 }

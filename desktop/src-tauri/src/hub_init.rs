@@ -19,7 +19,8 @@ use serde::{Deserialize, Serialize};
 use crate::config::ensure_private_config_dir;
 use crate::process_manager::{resolve_bundled_sidecar, ManagedRole};
 use crate::security::{
-    hydra_home_dir, is_reparse_or_symlink, sanitized_command, ZeroizeSecretGuard,
+    assert_not_reparse_or_symlink, hydra_home_dir, is_reparse_or_symlink, sanitized_command,
+    ZeroizeSecretGuard,
 };
 
 use crate::win_api::{validate_windows_local_abs_path, validate_windows_path_segment};
@@ -347,8 +348,92 @@ pub fn run_hub_init_with_binary(
     Ok(parsed)
 }
 
+/// Resolves a verified local Hydra binary (`hub` or `agent-server`) for security-sensitive
+/// local operations (`hub init`, `hub pair-local`, `agent-server enroll`):
+/// - Windows: strictly bundled sidecar alongside `current_exe()` (`[W-SIDECAR-1]`).
+/// - macOS/Linux: prefers bundled sidecar alongside `current_exe()`, falling back ONLY to a
+///   verified non-symlink executable under `<hydra_dir>/bin/{hub,agent-server}`.
+///
+/// NEVER falls back to arbitrary `PATH` entries (`[LM-BUNDLE-2]`).
+pub fn resolve_verified_hydra_binary_in(
+    hydra_dir: &Path,
+    role: ManagedRole,
+    bundled_dir_override: Option<&Path>,
+    is_windows: bool,
+) -> Result<PathBuf, String> {
+    let bundled_res = match bundled_dir_override {
+        Some(dir) => crate::process_manager::resolve_bundled_sidecar_in_dir(dir, role, is_windows),
+        None => resolve_bundled_sidecar(role),
+    };
+    if let Ok(path) = bundled_res {
+        return Ok(path);
+    }
+
+    if is_windows {
+        return Err(format!(
+            "Bundled sidecar '{}' not found alongside Hydra Companion executable",
+            role.sidecar_filename(true)
+        ));
+    }
+
+    let hydra_meta = assert_not_reparse_or_symlink(hydra_dir)?;
+    if !hydra_meta.is_dir() {
+        return Err(format!(
+            "Hydra directory '{}' is not a regular directory",
+            hydra_dir.display()
+        ));
+    }
+    let bin_dir = hydra_dir.join("bin");
+    let bin_dir_meta = assert_not_reparse_or_symlink(&bin_dir).map_err(|_| {
+        format!(
+            "Neither bundled {} nor verified '{}' was found",
+            role.sidecar_filename(false),
+            bin_dir.display()
+        )
+    })?;
+    if !bin_dir_meta.is_dir() {
+        return Err(format!(
+            "Hydra bin directory '{}' is not a regular directory",
+            bin_dir.display()
+        ));
+    }
+    let bin_name = match role {
+        ManagedRole::Hub => "hub",
+        ManagedRole::Agent => "agent-server",
+    };
+    let candidate = bin_dir.join(bin_name);
+    let meta = assert_not_reparse_or_symlink(&candidate).map_err(|_| {
+        format!(
+            "Hydra binary '{bin_name}' not found or invalid in bundled app or '{}'",
+            bin_dir.display()
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(format!(
+            "Hydra binary '{}' is not a regular file",
+            candidate.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return Err(format!(
+                "Hydra binary '{}' is not executable",
+                candidate.display()
+            ));
+        }
+    }
+    Ok(candidate)
+}
+
+pub fn resolve_verified_hydra_binary(hydra_dir: &Path, role: ManagedRole) -> Result<PathBuf, String> {
+    resolve_verified_hydra_binary_in(hydra_dir, role, None, cfg!(windows))
+}
+
 /// Production entry point guarded by single-instance mutex (`[H-INIT-2]`), fixed `~/.hydra/hub.db`,
-/// and locked bundled sidecar (`[H-INIT-1]`).
+/// and verified Hub binary (bundled sidecar first, then verified non-symlink `~/.hydra/bin/hub` on Unix;
+/// Windows strictly bundled sidecar only; NEVER arbitrary `PATH`).
 pub fn initialize_embedded_hub_once(mut req: HubInitRequest) -> Result<HubInitResponse, String> {
     let pw = ZeroizeSecretGuard(std::mem::take(&mut req.password));
     let vault = ZeroizeSecretGuard(std::mem::take(&mut req.vault_passphrase));
@@ -361,7 +446,7 @@ pub fn initialize_embedded_hub_once(mut req: HubInitRequest) -> Result<HubInitRe
     let hydra_dir = hydra_home_dir()?;
     // Strictly lock production IPC to `<hydra_dir>/hub.db` (NEVER accept arbitrary WebView db_path).
     let db_path = validate_fresh_hub_db_path(&hydra_dir, None)?;
-    let hub_bin = resolve_bundled_sidecar(ManagedRole::Hub)?;
+    let hub_bin = resolve_verified_hydra_binary(&hydra_dir, ManagedRole::Hub)?;
 
     run_hub_init_with_binary(&hub_bin, &db_path, pw, vault)
 }
@@ -505,6 +590,72 @@ esac
 
         // Second attempt on now-initialized DB fails closed!
         assert!(validate_fresh_hub_db_path(&hydra_dir, None).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_resolve_verified_hydra_binary_prefers_bundled_then_private_bin_rejects_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("hydra-bin-resolve");
+        let bundled_dir = dir.join("bundled");
+        let hydra_dir = dir.join(".hydra");
+        let hydra_bin_dir = hydra_dir.join("bin");
+        fs::create_dir_all(&bundled_dir).unwrap();
+        fs::create_dir_all(&hydra_bin_dir).unwrap();
+
+        let staged_hub = hydra_bin_dir.join("hub");
+        fs::write(&staged_hub, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&staged_hub, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Without bundled sidecar, Unix falls back to verified ~/.hydra/bin/hub.
+        let resolved = resolve_verified_hydra_binary_in(
+            &hydra_dir,
+            ManagedRole::Hub,
+            Some(&bundled_dir),
+            false,
+        )
+        .unwrap();
+        assert_eq!(resolved, staged_hub);
+
+        // Windows NEVER falls back to ~/.hydra/bin/hub.
+        assert!(resolve_verified_hydra_binary_in(
+            &hydra_dir,
+            ManagedRole::Hub,
+            Some(&bundled_dir),
+            true,
+        )
+        .is_err());
+
+        // When bundled sidecar exists and is executable, it takes priority over ~/.hydra/bin/hub.
+        let bundled_hub = bundled_dir.join("hydra-hub");
+        fs::write(&bundled_hub, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&bundled_hub, fs::Permissions::from_mode(0o755)).unwrap();
+        let resolved_bundled = resolve_verified_hydra_binary_in(
+            &hydra_dir,
+            ManagedRole::Hub,
+            Some(&bundled_dir),
+            false,
+        )
+        .unwrap();
+        assert_eq!(resolved_bundled, bundled_hub);
+
+        // Symlinked ~/.hydra/bin/hub MUST be rejected.
+        let _ = fs::remove_file(&bundled_hub);
+        let _ = fs::remove_file(&staged_hub);
+        let real = dir.join("evil-hub");
+        fs::write(&real, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&real, &staged_hub).unwrap();
+        assert!(resolve_verified_hydra_binary_in(
+            &hydra_dir,
+            ManagedRole::Hub,
+            Some(&bundled_dir),
+            false,
+        )
+        .is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
