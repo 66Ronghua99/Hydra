@@ -206,6 +206,13 @@ func (s *Store) migrate() error {
 			FOREIGN KEY(run_id) REFERENCES task_runs(id) ON DELETE CASCADE
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_task_run_locks_scope_key ON task_run_locks(scope_root, lock_key);`,
+
+		`CREATE TABLE IF NOT EXISTS taskhub_draft_sessions (
+			agent_type TEXT NOT NULL,
+			session_id TEXT NOT NULL,
+			created_at INTEGER NOT NULL,
+			PRIMARY KEY(agent_type, session_id)
+		);`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.Exec(stmt); err != nil {
@@ -1089,6 +1096,35 @@ func (s *Store) HasRunWithSession(ctx context.Context, agentType, sessionID stri
 	var count int
 	err := s.db.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM task_runs
+		WHERE agent_type = ? AND session_id = ?`,
+		agentType, sessionID,
+	).Scan(&count)
+	return count > 0, err
+}
+
+func (s *Store) RecordDraftSession(ctx context.Context, agentType, sessionID string) error {
+	agentType = strings.TrimSpace(agentType)
+	sessionID = strings.TrimSpace(sessionID)
+	if agentType == "" || sessionID == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT OR REPLACE INTO taskhub_draft_sessions (agent_type, session_id, created_at)
+		VALUES (?, ?, ?)`,
+		agentType, sessionID, time.Now().Unix(),
+	)
+	return err
+}
+
+func (s *Store) HasDraftSession(ctx context.Context, agentType, sessionID string) (bool, error) {
+	agentType = strings.TrimSpace(agentType)
+	sessionID = strings.TrimSpace(sessionID)
+	if agentType == "" || sessionID == "" {
+		return false, nil
+	}
+	var count int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM taskhub_draft_sessions
 		WHERE agent_type = ? AND session_id = ?`,
 		agentType, sessionID,
 	).Scan(&count)

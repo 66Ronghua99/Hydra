@@ -60,6 +60,16 @@ type PendingInteractionLister interface {
 
 var _ PendingInteractionLister = (*runtime.Manager)(nil)
 
+// DraftOutputReader is an optional interface implemented by RuntimeExecutor
+// backends (such as *runtime.Manager) to read completed assistant output from
+// ephemeral headless AI draft sessions without widening RuntimeExecutor.
+type DraftOutputReader interface {
+	LastCompletedMarkdown(agentType, sessionID string) string
+	GetSessionLiveState(ctx context.Context, agentType, sessionID, projectPath string, includeCommands bool) (*protocol.SessionLiveState, *protocol.RPCError)
+}
+
+var _ DraftOutputReader = (*runtime.Manager)(nil)
+
 // RunTokenContext binds an in-memory short-lived HYDRA_RUN_TOKEN to a live Bot execution.
 // Mutable fields (State, CompleteSeq, SessionID, MaxHops, ReminderSent, ReminderInFlight, ReminderRetryPending, LastActivityKey, GateCancel)
 // are strictly guarded by Manager.mu.
@@ -175,6 +185,15 @@ type Manager struct {
 	resumingTasks        map[string]bool   // serializes concurrent ResumeTask calls on the same taskID
 	untrustedAlert       map[string]string // scope|botID -> alerted hash
 	knownProjects        map[string]bool
+	internalRoots        []string
+	draftJobs            map[string]*taskHubDraftJobRecord
+	draftQueue           []string
+	draftActiveCount     int
+	draftSessions        map[runtime.SessionKey]*draftSessionState
+	knownDraftSessions   map[runtime.SessionKey]struct{}
+	pendingDraftCreates  int
+	earlyDraftTurnFinish map[runtime.SessionKey]error
+	earlyDraftInteract   map[runtime.SessionKey][]protocol.PendingInteraction
 	regCacheMu           sync.Mutex
 	regCache             map[string]*cachedScopeRegistry
 	started              bool
@@ -186,6 +205,8 @@ type Manager struct {
 
 	// testCompleteRunHook is an optional test-only synchronization point inside CompleteRun.
 	testCompleteRunHook func(stage, runID string, completeSeq uint64)
+	// testDraftTimeoutFunc optionally overrides timeout_sec duration in unit tests.
+	testDraftTimeoutFunc func(timeoutSec int) time.Duration
 }
 
 func NewManager(
@@ -255,6 +276,12 @@ func NewManager(
 		resumingTasks:        make(map[string]bool),
 		untrustedAlert:       make(map[string]string),
 		knownProjects:        make(map[string]bool),
+		internalRoots:        buildTaskHubInternalRoots(opts.GlobalDir),
+		draftJobs:            make(map[string]*taskHubDraftJobRecord),
+		draftSessions:        make(map[runtime.SessionKey]*draftSessionState),
+		knownDraftSessions:   make(map[runtime.SessionKey]struct{}),
+		earlyDraftTurnFinish: make(map[runtime.SessionKey]error),
+		earlyDraftInteract:   make(map[runtime.SessionKey][]protocol.PendingInteraction),
 		regCache:             make(map[string]*cachedScopeRegistry),
 		baseCtx:              baseCtx,
 		baseCancel:           baseCancel,
@@ -387,8 +414,9 @@ func (m *Manager) RegisterProject(projectPath string) {
 	m.mu.Unlock()
 }
 
-// IsBotSession reports whether (agentType, sessionID) belongs to an autonomous Task Hub Bot run.
-// Used by watcher.Manager to keep Bot sessions isolated from the human Inbox and turn notifications.
+// IsBotSession reports whether (agentType, sessionID) belongs to an autonomous Task Hub Bot run
+// or an internal headless Task Hub AI draft session.
+// Used by watcher.Manager to keep Bot and draft sessions isolated from the human Inbox and turn notifications.
 func (m *Manager) IsBotSession(agentType, sessionID string) bool {
 	if m == nil {
 		return false
@@ -398,16 +426,22 @@ func (m *Manager) IsBotSession(agentType, sessionID string) bool {
 	if agentType == "" || sessionID == "" {
 		return false
 	}
+	key := runtime.SessionKey{AgentType: agentType, SessionID: sessionID}
 	m.mu.Lock()
-	_, active := m.runsBySession[runtime.SessionKey{AgentType: agentType, SessionID: sessionID}]
+	_, activeRun := m.runsBySession[key]
+	_, activeDraft := m.draftSessions[key]
+	_, knownDraft := m.knownDraftSessions[key]
 	m.mu.Unlock()
-	if active {
+	if activeRun || activeDraft || knownDraft {
 		return true
 	}
 	if m.store == nil {
 		return false
 	}
-	ok, err := m.store.HasRunWithSession(context.Background(), agentType, sessionID)
+	if ok, err := m.store.HasRunWithSession(context.Background(), agentType, sessionID); err == nil && ok {
+		return true
+	}
+	ok, err := m.store.HasDraftSession(context.Background(), agentType, sessionID)
 	return err == nil && ok
 }
 
@@ -612,6 +646,7 @@ func (m *Manager) AbortAllActiveRuns(ctx context.Context, reason string) {
 }
 
 func (m *Manager) Shutdown() {
+	m.cancelAllActiveDrafts("agent-server shutting down")
 	m.mu.Lock()
 	m.shuttingDown = true
 	ids := make([]string, 0, len(m.runsByID))
@@ -637,10 +672,12 @@ func (m *Manager) Shutdown() {
 }
 
 // DetachShutdown performs a graceful restart shutdown: it stops background loops,
-// cancels in-memory timeout watchdogs and in-flight gate contexts, and finishes
-// already-draining sessions WITHOUT revoking active runs, deleting active .tok
-// files, releasing DB resource locks, or closing live Bot runtime sessions.
+// cancels in-memory timeout watchdogs and in-flight gate contexts, cleans up
+// ephemeral AI draft sessions, and finishes already-draining sessions WITHOUT
+// revoking active runs, deleting active .tok files, releasing DB resource locks,
+// or closing live Bot runtime sessions.
 func (m *Manager) DetachShutdown() {
+	m.cancelAllActiveDrafts("agent-server restarting")
 	m.mu.Lock()
 	m.shuttingDown = true
 	cancels := make([]context.CancelFunc, 0, len(m.runsByID)*2)

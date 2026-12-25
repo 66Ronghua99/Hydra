@@ -417,3 +417,140 @@ func TestActionListSessionsIncludesTasksNeedsYouWhenTaskHubWired(t *testing.T) {
 		t.Fatalf("expected tasks_needs_you omitted when taskhub is nil (sp!=nil), got %+v", resNoTHWithSP)
 	}
 }
+
+func TestTunnelDispatchTaskHubDraftRPCs(t *testing.T) {
+	ctx := context.Background()
+	ownerPub, ownerPriv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, machinePriv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	globalDir := t.TempDir()
+	cfg := &config.Config{
+		MachineID:    "m-th-draft-rpc",
+		MachineName:  "draft-rpc-box",
+		OwnerPubKey:  base64.StdEncoding.EncodeToString(ownerPub),
+		Mode:         config.ModeControl,
+		AllowedRoots: []string{globalDir},
+		EnabledCLIs:  []string{"agy"},
+		CLIPolicies: map[string]config.CLIPolicy{
+			"agy": {AllowedModels: []string{"gemini-4-neon"}},
+		},
+	}
+	g, err := guard.New(cfg, filepath.Join(globalDir, "audit.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := taskhub.OpenStore(filepath.Join(globalDir, "tasks.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	th := taskhub.NewManager(cfg, g, st, nil, taskhub.ManagerOptions{GlobalDir: globalDir})
+	defer th.Shutdown()
+	tc := NewTunnelClient(cfg, machinePriv, g, nil, nil, files.NewService(g, nil), nil)
+	tc.SetTaskHub(th)
+
+	// 1. All 5 write actions MUST reject unsigned calls via ControlGuard.
+	for _, act := range []string{
+		protocol.ActionStartTaskHubDraft,
+		protocol.ActionCancelTaskHubDraft,
+		protocol.ActionRetryTaskHubDraft,
+		protocol.ActionApplyTaskHubDraft,
+		protocol.ActionDismissTaskHubDraft,
+	} {
+		if _, rpcErr := tc.dispatch(ctx, act, json.RawMessage(`{"mode":"task","prompt":"hello","job_id":"thdraft-1"}`)); rpcErr == nil {
+			t.Fatalf("expected unsigned %s to be rejected by ControlGuard", act)
+		}
+	}
+
+	// 2. Read actions work unsigned.
+	listAny, rpcErr := tc.dispatch(ctx, protocol.ActionListTaskHubDrafts, json.RawMessage(`{}`))
+	if rpcErr != nil {
+		t.Fatalf("list_taskhub_drafts failed: %v", rpcErr)
+	}
+	if len(listAny.(*protocol.ListTaskHubDraftsResponse).Jobs) != 0 {
+		t.Fatalf("expected 0 initial draft jobs")
+	}
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionGetTaskHubDraft, json.RawMessage(`{"job_id":"thdraft-missing"}`)); rpcErr == nil || rpcErr.Code != protocol.ErrNotFound {
+		t.Fatalf("expected ErrNotFound for missing draft, got %v", rpcErr)
+	}
+
+	// 3. Guard validation on signed start_taskhub_draft: invalid effort, disallowed CLI, disallowed model, outside scope_root.
+	badEffort := signTestEnvelopeWithNonce(t, ownerPriv, cfg.MachineID, protocol.ActionStartTaskHubDraft, "n-effort", protocol.StartTaskHubDraftRequest{
+		Mode:   protocol.TaskHubDraftModeTask,
+		Prompt: "Draft task",
+		CLI:    "agy",
+		Effort: "bad effort!",
+	})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionStartTaskHubDraft, badEffort); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected ErrBadRequest for invalid effort, got %v", rpcErr)
+	}
+
+	badCLI := signTestEnvelopeWithNonce(t, ownerPriv, cfg.MachineID, protocol.ActionStartTaskHubDraft, "n-cli", protocol.StartTaskHubDraftRequest{
+		Mode:   protocol.TaskHubDraftModeTask,
+		Prompt: "Draft task",
+		CLI:    "codex",
+	})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionStartTaskHubDraft, badCLI); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected ErrBadRequest for disallowed cli, got %v", rpcErr)
+	}
+
+	badModel := signTestEnvelopeWithNonce(t, ownerPriv, cfg.MachineID, protocol.ActionStartTaskHubDraft, "n-model", protocol.StartTaskHubDraftRequest{
+		Mode:   protocol.TaskHubDraftModeTask,
+		Prompt: "Draft task",
+		CLI:    "agy",
+		Model:  "disallowed-model",
+	})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionStartTaskHubDraft, badModel); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected ErrBadRequest for disallowed model, got %v", rpcErr)
+	}
+
+	badScope := signTestEnvelopeWithNonce(t, ownerPriv, cfg.MachineID, protocol.ActionStartTaskHubDraft, "n-scope", protocol.StartTaskHubDraftRequest{
+		Mode:      protocol.TaskHubDraftModeTask,
+		ScopeRoot: t.TempDir(),
+		Prompt:    "Draft task",
+		CLI:       "agy",
+	})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionStartTaskHubDraft, badScope); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ErrPathForbidden for outside scope_root, got %v", rpcErr)
+	}
+
+	// 4. Signed dismiss on missing draft succeeds idempotently; cancel/apply/retry return ErrNotFound.
+	dismissEnv := signTestEnvelopeWithNonce(t, ownerPriv, cfg.MachineID, protocol.ActionDismissTaskHubDraft, "n-dismiss", protocol.DismissTaskHubDraftRequest{
+		JobID: "thdraft-missing",
+	})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionDismissTaskHubDraft, dismissEnv); rpcErr != nil {
+		t.Fatalf("expected idempotent dismiss to succeed, got %v", rpcErr)
+	}
+	cancelEnv := signTestEnvelopeWithNonce(t, ownerPriv, cfg.MachineID, protocol.ActionCancelTaskHubDraft, "n-cancel", protocol.CancelTaskHubDraftRequest{
+		JobID: "thdraft-missing",
+	})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionCancelTaskHubDraft, cancelEnv); rpcErr == nil || rpcErr.Code != protocol.ErrNotFound {
+		t.Fatalf("expected ErrNotFound for cancel missing draft, got %v", rpcErr)
+	}
+	applyEnv := signTestEnvelopeWithNonce(t, ownerPriv, cfg.MachineID, protocol.ActionApplyTaskHubDraft, "n-apply", protocol.ApplyTaskHubDraftRequest{
+		JobID: "thdraft-missing",
+	})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionApplyTaskHubDraft, applyEnv); rpcErr == nil || rpcErr.Code != protocol.ErrNotFound {
+		t.Fatalf("expected ErrNotFound for apply missing draft, got %v", rpcErr)
+	}
+
+	// 5. Read-only mode blocks all 5 signed write actions with ERR_MACHINE_READONLY.
+	if err := g.SetMode(config.ModeReadOnly); err != nil {
+		t.Fatal(err)
+	}
+	roEnv := signTestEnvelopeWithNonce(t, ownerPriv, cfg.MachineID, protocol.ActionStartTaskHubDraft, "n-ro", protocol.StartTaskHubDraftRequest{
+		Mode:   protocol.TaskHubDraftModeTask,
+		Prompt: "Blocked in readonly",
+		CLI:    "agy",
+	})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionStartTaskHubDraft, roEnv); rpcErr == nil || rpcErr.Code != protocol.ErrMachineReadOnly {
+		t.Fatalf("expected ErrMachineReadOnly in readonly mode, got %v", rpcErr)
+	}
+}

@@ -1947,3 +1947,126 @@ func TestWorkroomStallConfigCanonicalWriteParity(t *testing.T) {
 		t.Fatalf("omitted *int stall fields must not serialize: %s", string(legacyPayload))
 	}
 }
+
+func TestTaskHubDraftProtocolActionsAndCanonicalization(t *testing.T) {
+	writeActions := []struct {
+		name string
+		val  string
+		want string
+	}{
+		{"ActionStartTaskHubDraft", ActionStartTaskHubDraft, "start_taskhub_draft"},
+		{"ActionCancelTaskHubDraft", ActionCancelTaskHubDraft, "cancel_taskhub_draft"},
+		{"ActionRetryTaskHubDraft", ActionRetryTaskHubDraft, "retry_taskhub_draft"},
+		{"ActionApplyTaskHubDraft", ActionApplyTaskHubDraft, "apply_taskhub_draft"},
+		{"ActionDismissTaskHubDraft", ActionDismissTaskHubDraft, "dismiss_taskhub_draft"},
+	}
+	for _, tc := range writeActions {
+		if tc.val != tc.want {
+			t.Fatalf("%s = %q, want %q", tc.name, tc.val, tc.want)
+		}
+		if !IsControlWriteAction(tc.val) {
+			t.Fatalf("expected IsControlWriteAction(%q) == true", tc.val)
+		}
+	}
+
+	readActions := []struct {
+		name string
+		val  string
+		want string
+	}{
+		{"ActionListTaskHubDrafts", ActionListTaskHubDrafts, "list_taskhub_drafts"},
+		{"ActionGetTaskHubDraft", ActionGetTaskHubDraft, "get_taskhub_draft"},
+	}
+	for _, tc := range readActions {
+		if tc.val != tc.want {
+			t.Fatalf("%s = %q, want %q", tc.name, tc.val, tc.want)
+		}
+		if IsControlWriteAction(tc.val) {
+			t.Fatalf("expected IsControlWriteAction(%q) == false", tc.val)
+		}
+	}
+
+	if EventTaskHubDraftJobUpdated != "taskhub.draft_job_updated" {
+		t.Fatalf("EventTaskHubDraftJobUpdated = %q", EventTaskHubDraftJobUpdated)
+	}
+	if IsControlWriteAction(EventTaskHubDraftJobUpdated) {
+		t.Fatalf("event %q must not be a control write action", EventTaskHubDraftJobUpdated)
+	}
+
+	// Verify RetryTaskHubDraftRequest pointer fields preserve explicit empty string clearing.
+	empty := ""
+	retryRaw, err := json.Marshal(RetryTaskHubDraftRequest{
+		JobID:      "thdraft-0123456789ab",
+		Prompt:     "Refine workflow",
+		CLI:        "codex",
+		Model:      &empty,
+		Effort:     &empty,
+		TimeoutSec: 240,
+	})
+	if err != nil {
+		t.Fatalf("marshal RetryTaskHubDraftRequest: %v", err)
+	}
+	canonRetry, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-draft-retry-1",
+		MachineID: "m-01",
+		Action:    ActionRetryTaskHubDraft,
+		IssuedAt:  1796220800,
+		Nonce:     "nonce-draft-retry-1",
+		Payload:   retryRaw,
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(retry_taskhub_draft): %v", err)
+	}
+	wantRetry := `{"action":"retry_taskhub_draft","issued_at":1796220800,"machine_id":"m-01","nonce":"nonce-draft-retry-1","payload":{"cli":"codex","effort":"","job_id":"thdraft-0123456789ab","model":"","prompt":"Refine workflow","timeout_sec":240},"req_id":"req-draft-retry-1"}`
+	if string(canonRetry) != wantRetry {
+		t.Fatalf("retry_taskhub_draft canonical mismatch:\ngot:  %s\nwant: %s", string(canonRetry), wantRetry)
+	}
+
+	// Verify ApplyTaskHubDraftRequest defaults TrustBots to false.
+	var applyReq ApplyTaskHubDraftRequest
+	if err := json.Unmarshal([]byte(`{"job_id":"thdraft-0123456789ab"}`), &applyReq); err != nil {
+		t.Fatalf("unmarshal ApplyTaskHubDraftRequest: %v", err)
+	}
+	if applyReq.TrustBots {
+		t.Fatalf("expected TrustBots default false")
+	}
+	if applyReq.DispatchKickoff != nil {
+		t.Fatalf("expected DispatchKickoff default nil")
+	}
+
+	// Verify TaskHubDraftJobEvent JSON round-trip.
+	valid := true
+	ev := TaskHubDraftJobEvent{
+		MachineID: "m-01",
+		Job: TaskHubDraftJob{
+			JobID:           "thdraft-abcdef012345",
+			MachineID:       "m-01",
+			Mode:            TaskHubDraftModeWorkflow,
+			ScopeRoot:       "",
+			ProjectName:     "Global",
+			Status:          TaskHubDraftStatusCompleted,
+			Phase:           TaskHubDraftPhaseReady,
+			Prompt:          "Build review pipeline",
+			CLI:             "agy",
+			TimeoutSec:      300,
+			Attempt:         1,
+			CreatedAt:       1796220800,
+			UpdatedAt:       1796220810,
+			Summary:         "2-bot pipeline",
+			ValidationValid: &valid,
+			BotCount:        2,
+			TaskTypeCount:   2,
+		},
+	}
+	evBytes, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatalf("marshal TaskHubDraftJobEvent: %v", err)
+	}
+	var evDecoded TaskHubDraftJobEvent
+	if err := json.Unmarshal(evBytes, &evDecoded); err != nil {
+		t.Fatalf("unmarshal TaskHubDraftJobEvent: %v", err)
+	}
+	if evDecoded.Job.JobID != ev.Job.JobID || evDecoded.Job.ValidationValid == nil || !*evDecoded.Job.ValidationValid || evDecoded.Job.BotCount != 2 {
+		t.Fatalf("unexpected decoded TaskHubDraftJobEvent: %+v", evDecoded)
+	}
+}

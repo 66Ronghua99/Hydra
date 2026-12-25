@@ -1028,6 +1028,277 @@ export interface BotSchemaResponse {
   starter_packs: BotSchemaEntry[];
 }
 
+// ---- Task Hub AI-Native Async Drafts ----
+
+export const ActionListTaskHubDrafts = "list_taskhub_drafts" as const;
+export const ActionGetTaskHubDraft = "get_taskhub_draft" as const;
+export const ActionStartTaskHubDraft = "start_taskhub_draft" as const;
+export const ActionCancelTaskHubDraft = "cancel_taskhub_draft" as const;
+export const ActionRetryTaskHubDraft = "retry_taskhub_draft" as const;
+export const ActionApplyTaskHubDraft = "apply_taskhub_draft" as const;
+export const ActionDismissTaskHubDraft = "dismiss_taskhub_draft" as const;
+
+export const EventTaskHubDraftJobUpdated = "taskhub.draft_job_updated" as const;
+
+export const TaskHubDraftModeTask = "task" as const;
+export const TaskHubDraftModeBot = "bot" as const;
+export const TaskHubDraftModeWorkflow = "workflow" as const;
+
+export type TaskHubDraftMode =
+  | typeof TaskHubDraftModeTask
+  | typeof TaskHubDraftModeBot
+  | typeof TaskHubDraftModeWorkflow;
+
+export const TaskHubDraftStatusQueued = "queued" as const;
+export const TaskHubDraftStatusRunning = "running" as const;
+export const TaskHubDraftStatusCompleted = "completed" as const;
+export const TaskHubDraftStatusFailed = "failed" as const;
+export const TaskHubDraftStatusCancelled = "cancelled" as const;
+
+export type TaskHubDraftStatus =
+  | typeof TaskHubDraftStatusQueued
+  | typeof TaskHubDraftStatusRunning
+  | typeof TaskHubDraftStatusCompleted
+  | typeof TaskHubDraftStatusFailed
+  | typeof TaskHubDraftStatusCancelled;
+
+export const TaskHubDraftPhaseQueued = "queued" as const;
+export const TaskHubDraftPhaseInitializing = "initializing" as const;
+export const TaskHubDraftPhaseGenerating = "generating" as const;
+export const TaskHubDraftPhaseValidating = "validating" as const;
+export const TaskHubDraftPhaseReady = "ready" as const;
+export const TaskHubDraftPhaseApplying = "applying" as const;
+export const TaskHubDraftPhaseApplied = "applied" as const;
+export const TaskHubDraftPhaseFailed = "failed" as const;
+export const TaskHubDraftPhaseCancelled = "cancelled" as const;
+
+export type TaskHubDraftPhase =
+  | typeof TaskHubDraftPhaseQueued
+  | typeof TaskHubDraftPhaseInitializing
+  | typeof TaskHubDraftPhaseGenerating
+  | typeof TaskHubDraftPhaseValidating
+  | typeof TaskHubDraftPhaseReady
+  | typeof TaskHubDraftPhaseApplying
+  | typeof TaskHubDraftPhaseApplied
+  | typeof TaskHubDraftPhaseFailed
+  | typeof TaskHubDraftPhaseCancelled;
+
+export interface StartTaskHubDraftRequest {
+  mode: TaskHubDraftMode;
+  scope_root?: string;
+  prompt: string;
+  cli?: string;
+  model?: string;
+  effort?: string;
+  timeout_sec?: number;
+}
+
+export interface StartTaskHubDraftResponse {
+  ok: boolean;
+  job: TaskHubDraftJob;
+}
+
+export interface ListTaskHubDraftsRequest {
+  scope_root?: string;
+  filter_scope?: boolean;
+  include_preview?: boolean;
+}
+
+export interface ListTaskHubDraftsResponse {
+  machine_id: string;
+  jobs: TaskHubDraftJob[];
+}
+
+export interface GetTaskHubDraftRequest {
+  job_id: string;
+}
+
+export interface GetTaskHubDraftResponse {
+  machine_id: string;
+  job: TaskHubDraftJob;
+}
+
+export interface CancelTaskHubDraftRequest {
+  job_id: string;
+}
+
+export interface CancelTaskHubDraftResponse {
+  ok: boolean;
+  job: TaskHubDraftJob;
+}
+
+export interface RetryTaskHubDraftRequest {
+  job_id: string;
+  prompt?: string;
+  cli?: string;
+  model?: string | null;
+  effort?: string | null;
+  timeout_sec?: number;
+}
+
+export interface RetryTaskHubDraftResponse {
+  ok: boolean;
+  job: TaskHubDraftJob;
+}
+
+export interface ApplyTaskHubDraftRequest {
+  job_id: string;
+  trust_bots?: boolean;
+  dispatch_kickoff?: boolean;
+}
+
+export interface ApplyTaskHubDraftResponse {
+  ok: boolean;
+  job: TaskHubDraftJob;
+  result: TaskHubDraftApplyResult;
+}
+
+export interface DismissTaskHubDraftRequest {
+  job_id: string;
+}
+
+export interface DismissTaskHubDraftResponse {
+  ok: boolean;
+}
+
+export interface DraftTaskTypeSpec {
+  name: string;
+  description?: string;
+  fields?: Record<string, TaskFieldSchema>;
+  reused_existing?: boolean;
+}
+
+export interface DraftCommandGateSpec {
+  name: string;
+  cmd: string;
+  timeout_sec?: number;
+}
+
+export interface DraftCronTriggerSpec {
+  id: string;
+  schedule: string;
+  timezone?: string;
+  task_type: string;
+  title: string;
+  fields?: Record<string, unknown>;
+  body_md?: string;
+  skip_if_running?: boolean;
+}
+
+export interface DraftBotBudgetSpec {
+  max_concurrency?: number;
+  max_retries?: number;
+  retry_strategy?: string;
+  max_hops?: number;
+  max_queued?: number;
+  rate_limit_per_hour?: number;
+  locks?: ResourceLockSummary[];
+}
+
+export interface DraftBotSpec {
+  id: string;
+  name: string;
+  description?: string;
+  enabled?: boolean;
+  accepts: string[];
+  emits?: string[];
+  runtime: BotRuntimeSummary;
+  workspace: BotWorkspaceSummary;
+  permissions: BotPermissionsSummary;
+  gates?: DraftCommandGateSpec[];
+  triggers?: DraftCronTriggerSpec[];
+  budget?: DraftBotBudgetSpec;
+  soul_md: string;
+  memory_md?: string;
+}
+
+export interface DraftTaskItemSpec {
+  ref_id?: string;
+  type: string;
+  title: string;
+  target_bot_id?: string;
+  fields?: Record<string, unknown>;
+  body_md?: string;
+  depends_on?: string[];
+  depends_mode?: string;
+  permission_grant?: TaskPermissionGrant;
+  runtime_override?: TaskRuntimeOverride;
+}
+
+export interface DraftTaskGroupSpec {
+  title: string;
+  description?: string;
+  context?: Record<string, unknown>;
+  bot_limits?: Record<string, number>;
+  tasks: DraftTaskItemSpec[];
+}
+
+export interface TaskHubDraftPreview {
+  summary: string;
+  task_types?: DraftTaskTypeSpec[];
+  bots?: DraftBotSpec[];
+  task?: DraftTaskItemSpec;
+  task_group?: DraftTaskGroupSpec;
+}
+
+export interface TaskHubDraftValidation {
+  valid: boolean;
+  errors?: string[];
+  warnings?: string[];
+  bot_errors?: Record<string, string>;
+  bot_conflicts?: string[];
+  task_type_conflicts?: string[];
+  preview_groups?: BotGroupSummary[];
+}
+
+export interface TaskHubDraftApplyResult {
+  scope_root: string;
+  written_task_types?: string[];
+  created_bot_ids?: string[];
+  trusted_bot_ids?: string[];
+  created_task_group_id?: string;
+  created_task_ids?: string[];
+}
+
+export interface TaskHubDraftJob {
+  job_id: string;
+  machine_id: string;
+  mode: TaskHubDraftMode;
+  scope_root: string;
+  project_name?: string;
+  status: TaskHubDraftStatus;
+  phase: TaskHubDraftPhase;
+  progress_message?: string;
+  prompt: string;
+  cli: string;
+  model?: string;
+  effort?: string;
+  timeout_sec: number;
+  attempt: number;
+  created_at: number;
+  started_at?: number;
+  updated_at: number;
+  completed_at?: number;
+  applied_at?: number;
+  error?: string;
+  summary?: string;
+  validation_valid?: boolean;
+  error_count?: number;
+  warning_count?: number;
+  bot_count?: number;
+  task_type_count?: number;
+  task_count?: number;
+  preview?: TaskHubDraftPreview;
+  validation?: TaskHubDraftValidation;
+  apply_result?: TaskHubDraftApplyResult;
+}
+
+export interface TaskHubDraftJobEvent {
+  machine_id: string;
+  job: TaskHubDraftJob;
+  removed?: boolean;
+}
+
 export interface BundledSkillStatus {
   name: string;
   description?: string;

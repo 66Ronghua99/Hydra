@@ -250,8 +250,16 @@ func (m *Manager) onRuntimeInteractionRequested(key runtime.SessionKey, item pro
 		m.mu.Unlock()
 		return
 	}
+	if _, isDraft := m.draftSessions[key]; isDraft {
+		m.mu.Unlock()
+		m.dispatchDraftInteraction(key, item)
+		return
+	}
 	rc := m.runsBySession[key]
 	if rc == nil || rc.State != runStateActive {
+		if m.pendingDraftCreates > 0 && len(m.earlyDraftInteract) < 128 && len(m.earlyDraftInteract[key]) < 64 {
+			m.earlyDraftInteract[key] = append(m.earlyDraftInteract[key], item)
+		}
 		m.mu.Unlock()
 		return
 	}
@@ -510,6 +518,11 @@ func (m *Manager) onRuntimePermissionDecision(key runtime.SessionKey, dec runtim
 		m.mu.Unlock()
 		return
 	}
+	if _, isDraft := m.draftSessions[key]; isDraft {
+		m.mu.Unlock()
+		m.handleDraftPermissionDecision(key, dec)
+		return
+	}
 	rc := m.runsBySession[key]
 	if rc == nil || rc.State != runStateActive {
 		m.mu.Unlock()
@@ -550,6 +563,15 @@ func (m *Manager) onRuntimePermissionDecision(key runtime.SessionKey, dec runtim
 
 func (m *Manager) onRuntimeTurnFinished(key runtime.SessionKey, turnErr error) {
 	m.mu.Lock()
+	if ds, isDraft := m.draftSessions[key]; isDraft {
+		delete(m.draftSessions, key)
+		m.mu.Unlock()
+		select {
+		case ds.doneCh <- draftTurnResult{err: turnErr}:
+		default:
+		}
+		return
+	}
 	if m.shuttingDown {
 		m.mu.Unlock()
 		return
@@ -562,6 +584,9 @@ func (m *Manager) onRuntimeTurnFinished(key runtime.SessionKey, turnErr error) {
 	}
 	rc := m.runsBySession[key]
 	if rc == nil || rc.State != runStateActive {
+		if m.pendingDraftCreates > 0 && len(m.earlyDraftTurnFinish) < 128 {
+			m.earlyDraftTurnFinish[key] = turnErr
+		}
 		m.mu.Unlock()
 		return
 	}
