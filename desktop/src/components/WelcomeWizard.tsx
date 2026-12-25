@@ -1,8 +1,12 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import type { DesktopMessages } from "../i18n/en";
 import {
+  DEFAULT_LOCAL_HUB_PORT,
+  extractLoopbackAddrPort,
   getBinaryCheck,
   isNonTailscaleRemoteUrl,
+  MAX_LOCAL_HUB_PORT,
+  MIN_LOCAL_HUB_PORT,
   redactProxyUrlForDisplay,
 } from "../utils/companionHelpers";
 import {
@@ -21,6 +25,8 @@ import {
   openTailscaleGuideUrl,
   pickWorkspaceDirectory,
   setPinnedHubUrl,
+  setupLocalStandalone,
+  stageBundledBinaries,
   startEmbeddedAgent,
   startEmbeddedHub,
   type CommandOutputSummary,
@@ -28,11 +34,63 @@ import {
   type EnvironmentSnapshot,
   type ManagedProcessStatus,
   type ServiceInstallResult,
+  type SetupLocalStandaloneRequest,
+  type SetupLocalStandaloneResult,
   type WorkerEnrollRequest,
 } from "../utils/tauriApi";
 import { HubInitModal } from "./HubInitModal";
 
-export type WizardBranch = "choose" | "launcher" | "worker" | "hub";
+export type WizardBranch = "choose" | "local" | "launcher" | "worker" | "hub";
+
+export interface RunLocalStandaloneParams {
+  allowedRoots: string[];
+  portRaw: string;
+  machineName: string;
+  confirmReplaceExistingWorker: boolean;
+  platform: string;
+  t: DesktopMessages;
+  setupFn?: (req: SetupLocalStandaloneRequest) => Promise<SetupLocalStandaloneResult>;
+}
+
+export interface RunLocalStandaloneOutcome {
+  ok: boolean;
+  result: SetupLocalStandaloneResult | null;
+  error: string | null;
+}
+
+/**
+ * Pure testable orchestration for Local Standalone one-click launch (`[L-WIZ-2..5]`):
+ * validates workspace roots (blocking `/`, drive roots, UNC), port (`1024..=65535`),
+ * and dispatches `setupLocalStandalone`, surfacing `ready`, `port_conflict`, or `worker_conflict`.
+ */
+export async function runLocalStandaloneSetup(
+  params: RunLocalStandaloneParams
+): Promise<RunLocalStandaloneOutcome> {
+  const { t } = params;
+  if (params.allowedRoots.length === 0) {
+    return { ok: false, result: null, error: t.setup.missingRootsError };
+  }
+  if (params.allowedRoots.some((r) => isForbiddenWorkspaceRoot(r, params.platform))) {
+    return { ok: false, result: null, error: t.config.rootSlashWarning };
+  }
+  const port = Number.parseInt(params.portRaw.trim() || String(DEFAULT_LOCAL_HUB_PORT), 10);
+  if (!Number.isInteger(port) || port < MIN_LOCAL_HUB_PORT || port > MAX_LOCAL_HUB_PORT) {
+    return { ok: false, result: null, error: t.wizard.localPortInvalidError };
+  }
+
+  const setupFn = params.setupFn ?? setupLocalStandalone;
+  const res = await setupFn({
+    allowed_roots: params.allowedRoots,
+    port,
+    ...(params.machineName.trim() ? { machine_name: params.machineName.trim() } : {}),
+    confirm_replace_existing_worker: params.confirmReplaceExistingWorker,
+  });
+
+  if (res.status === "ready") {
+    return { ok: true, result: res, error: null };
+  }
+  return { ok: false, result: res, error: res.message || null };
+}
 
 export interface OneClickEnrollParams {
   hubUrl: string;
@@ -254,6 +312,7 @@ export interface WelcomeWizardProps {
   canReturnToDashboard: boolean;
   initialBranch?: WizardBranch;
   initialWorkerPaste?: string;
+  initialLocalResult?: SetupLocalStandaloneResult | null;
   onSelectBranch?: (branch: WizardBranch) => void;
   onReturnToDashboard: () => void;
   onRefresh: () => Promise<void>;
@@ -266,6 +325,7 @@ export function WelcomeWizard({
   canReturnToDashboard,
   initialBranch = "choose",
   initialWorkerPaste = "",
+  initialLocalResult = null,
   onSelectBranch,
   onReturnToDashboard,
   onRefresh,
@@ -278,6 +338,53 @@ export function WelcomeWizard({
     // effectiveMode from "unconfigured" -> "hub") never kick the user out before finishing setup.
     onSelectBranch?.(next);
   };
+
+  // Local Standalone setup state (`[L-WIZ-2..5]`)
+  const defaultLocalPort =
+    extractLoopbackAddrPort(snapshot.companion_prefs?.embedded_hub_addr) ??
+    DEFAULT_LOCAL_HUB_PORT;
+  const [localRoots, setLocalRoots] = useState<string[]>(() =>
+    (snapshot.config.allowed_roots || []).filter(
+      (r) => !isForbiddenWorkspaceRoot(r, snapshot.platform)
+    )
+  );
+  const [localPortRaw, setLocalPortRaw] = useState(
+    initialLocalResult?.status === "port_conflict" && initialLocalResult.suggested_port
+      ? String(initialLocalResult.suggested_port)
+      : String(defaultLocalPort)
+  );
+  const [localMachineName, setLocalMachineName] = useState(
+    snapshot.config.machine_name || snapshot.hostname || ""
+  );
+  const [localAdvancedOpen, setLocalAdvancedOpen] = useState(
+    initialLocalResult?.status === "port_conflict"
+  );
+  const [localStagingBins, setLocalStagingBins] = useState(false);
+  const [localStageError, setLocalStageError] = useState<string | null>(null);
+  const [localStagedOk, setLocalStagedOk] = useState(false);
+  const [localLaunching, setLocalLaunching] = useState(false);
+  const [localPortConflict, setLocalPortConflict] = useState<{
+    message: string;
+    suggestedPort: number | null;
+  } | null>(
+    initialLocalResult?.status === "port_conflict"
+      ? {
+          message: initialLocalResult.message,
+          suggestedPort: initialLocalResult.suggested_port,
+        }
+      : null
+  );
+  const [localWorkerConflict, setLocalWorkerConflict] = useState<{
+    existingHubUrl: string;
+    existingMachineName: string;
+  } | null>(
+    initialLocalResult?.status === "worker_conflict"
+      ? {
+          existingHubUrl: initialLocalResult.existing_worker_hub_url || "",
+          existingMachineName: initialLocalResult.existing_worker_machine_name || "",
+        }
+      : null
+  );
 
   // Launcher form state
   const [launcherUrl, setLauncherUrl] = useState(
@@ -350,6 +457,119 @@ export function WelcomeWizard({
   const agentBin = getBinaryCheck(snapshot, "agent-server");
   const hydraBin = getBinaryCheck(snapshot, "hydra");
   const hubBin = getBinaryCheck(snapshot, "hub");
+  const localBinsReady = Boolean(
+    !localStageError &&
+      (localStagedOk || (hubBin.installed && agentBin.installed) || snapshot.bundled_binaries_available)
+  );
+
+  // Auto-stage bundled binaries on macOS/Linux when entering the Local Standalone wizard (`[L-WIZ-2]`).
+  useEffect(() => {
+    if (branch !== "local" || isManaged || (hubBin.installed && agentBin.installed)) {
+      return;
+    }
+    if (!snapshot.bundled_binaries_available) {
+      return;
+    }
+    let active = true;
+    setLocalStagingBins(true);
+    setLocalStageError(null);
+    void stageBundledBinaries({ force_sync: false })
+      .then(async (res) => {
+        if (!active) return;
+        if (res.bundled_available) {
+          setLocalStagedOk(true);
+          await onRefresh();
+        }
+      })
+      .catch((err) => {
+        if (active) setLocalStageError(String(err));
+      })
+      .finally(() => {
+        if (active) setLocalStagingBins(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [
+    branch,
+    isManaged,
+    hubBin.installed,
+    agentBin.installed,
+    snapshot.bundled_binaries_available,
+    onRefresh,
+  ]);
+
+  const handleAddLocalFolder = async () => {
+    try {
+      const picked = await pickWorkspaceDirectory();
+      if (!picked) return;
+      if (isForbiddenWorkspaceRoot(picked, snapshot.platform)) {
+        onBanner("error", t.config.rootSlashWarning);
+        return;
+      }
+      if (!localRoots.includes(picked)) {
+        setLocalRoots([...localRoots, picked]);
+      }
+    } catch (err) {
+      onBanner("error", String(err));
+    }
+  };
+
+  const handleLaunchLocalStandalone = async (confirmReplaceExistingWorker: boolean) => {
+    setLocalLaunching(true);
+    setLocalPortConflict(null);
+    if (!confirmReplaceExistingWorker) {
+      setLocalWorkerConflict(null);
+    }
+    try {
+      const outcome = await runLocalStandaloneSetup({
+        allowedRoots: localRoots,
+        portRaw: localPortRaw,
+        machineName: localMachineName,
+        confirmReplaceExistingWorker,
+        platform: snapshot.platform,
+        t,
+      });
+
+      if (outcome.result?.status === "port_conflict") {
+        setLocalPortConflict({
+          message: outcome.result.message,
+          suggestedPort: outcome.result.suggested_port,
+        });
+        if (outcome.result.suggested_port) {
+          setLocalPortRaw(String(outcome.result.suggested_port));
+        }
+        setLocalAdvancedOpen(true);
+        return;
+      }
+
+      if (outcome.result?.status === "worker_conflict") {
+        setLocalWorkerConflict({
+          existingHubUrl: outcome.result.existing_worker_hub_url || "",
+          existingMachineName: outcome.result.existing_worker_machine_name || "",
+        });
+        return;
+      }
+
+      if (!outcome.ok) {
+        onBanner("error", outcome.error || "Local standalone launch failed");
+        return;
+      }
+
+      setLocalWorkerConflict(null);
+      setLocalPortConflict(null);
+      await onRefresh();
+      onBanner(
+        "ok",
+        `${t.wizard.localLaunchSuccessBanner} (${outcome.result?.hub_url || `http://127.0.0.1:${localPortRaw}`})`
+      );
+      onReturnToDashboard();
+    } catch (err) {
+      onBanner("error", String(err));
+    } finally {
+      setLocalLaunching(false);
+    }
+  };
 
   const copyText = async (key: string, text: string) => {
     try {
@@ -685,18 +905,23 @@ export function WelcomeWizard({
           </div>
 
           <div className="role-grid">
-            <div className="role-card" data-testid="wizard-card-launcher">
+            <div className="role-card role-card-featured" data-testid="wizard-card-local">
               <div>
-                <h3>{t.wizard.launcherCardTitle}</h3>
-                <p className="muted">{t.wizard.launcherCardDesc}</p>
+                <div className="role-card-title-row">
+                  <h3>{t.wizard.localCardTitle}</h3>
+                  <span className="pill pill-primary" data-testid="wizard-local-recommended-badge">
+                    {t.wizard.recommendedBadge}
+                  </span>
+                </div>
+                <p className="muted">{t.wizard.localCardDesc}</p>
               </div>
               <button
                 type="button"
                 className="btn btn-primary"
-                onClick={() => selectBranch("launcher")}
-                data-testid="choose-launcher-btn"
+                onClick={() => selectBranch("local")}
+                data-testid="choose-local-btn"
               >
-                {t.wizard.launcherCardAction}
+                {t.wizard.localCardAction}
               </button>
             </div>
 
@@ -729,8 +954,267 @@ export function WelcomeWizard({
                 {t.wizard.hubCardAction}
               </button>
             </div>
+
+            <div className="role-card" data-testid="wizard-card-launcher">
+              <div>
+                <h3>{t.wizard.launcherCardTitle}</h3>
+                <p className="muted">{t.wizard.launcherCardDesc}</p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => selectBranch("launcher")}
+                data-testid="choose-launcher-btn"
+              >
+                {t.wizard.launcherCardAction}
+              </button>
+            </div>
           </div>
         </div>
+      </section>
+    );
+  }
+
+  if (branch === "local") {
+    const canLaunchLocal =
+      !localLaunching &&
+      !localStagingBins &&
+      localBinsReady &&
+      snapshot.hub_db.initialized &&
+      localRoots.length > 0;
+    const missingLocalBinsFallback = !isManaged && !localBinsReady && !localStagingBins;
+
+    return (
+      <section className="card" data-testid="wizard-local-flow">
+        <div className="update-row">
+          <h2>{t.wizard.localTitle}</h2>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={localLaunching}
+            onClick={() => selectBranch("choose")}
+          >
+            {t.back}
+          </button>
+        </div>
+
+        <div className="alert alert-info" data-testid="local-security-banner">
+          {t.wizard.localSecurityBanner}
+        </div>
+
+        {/* Step 1: Runtime Components */}
+        <div className="step-block" data-testid="local-step-1">
+          <div className="update-row">
+            <h3 style={{ margin: 0 }}>{t.wizard.localStep1Title}</h3>
+            {localStagingBins ? (
+              <span className="pill pill-neutral">{t.wizard.localStep1Staging}</span>
+            ) : localBinsReady ? (
+              <span className="pill pill-ok" data-testid="local-bins-ready-pill">
+                {isManaged ? t.wizard.localStep1BundledReady : t.wizard.localStep1Ready}
+              </span>
+            ) : (
+              <span className="pill pill-warn">{t.status.missing}</span>
+            )}
+          </div>
+          {localStageError && (
+            <div className="alert alert-danger" style={{ marginTop: 8 }}>
+              {localStageError}
+            </div>
+          )}
+          {missingLocalBinsFallback && (
+            <div style={{ marginTop: 8 }}>
+              <p className="muted">{t.wizard.localStep1NeedDownload}</p>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={installingBins}
+                onClick={() => void handleInstallBinaries(["hub", "agent"])}
+                data-testid="local-fallback-install-bins-btn"
+              >
+                {installingBins ? t.wizard.installingBinaries : t.wizard.installHubBinaries}
+              </button>
+              {renderNetworkOptions()}
+            </div>
+          )}
+        </div>
+
+        {/* Step 2: Owner Credentials (3-platform unified Plan A HubInitModal) */}
+        <div className="step-block" data-testid="local-step-2">
+          <div className="update-row">
+            <h3 style={{ margin: 0 }}>{t.wizard.localStep2Title}</h3>
+            <span className={`pill ${snapshot.hub_db.initialized ? "pill-ok" : "pill-warn"}`}>
+              {snapshot.hub_db.initialized ? t.status.initialized : t.status.uninitialized}
+            </span>
+          </div>
+          {snapshot.hub_db.initialized ? (
+            <div className="alert alert-ok" style={{ marginTop: 8 }} data-testid="local-hub-db-skipped">
+              <span>
+                {t.wizard.localStep2SkippedReady} (<code>{snapshot.hub_db.path}</code>)
+              </span>
+            </div>
+          ) : (
+            <div style={{ marginTop: 8 }}>
+              <p className="muted">{t.wizard.hubStep3DescManaged}</p>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={!localBinsReady}
+                onClick={() => setHubInitModalOpen(true)}
+                data-testid="local-open-hub-init-btn"
+              >
+                {t.wizard.localStep2InitBtn}
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Step 3: Workspace Directories & One-Click Launch */}
+        <div className="step-block" data-testid="local-step-3">
+          <h3>{t.wizard.localStep3Title}</h3>
+          <p className="muted">{t.config.rootsDesc}</p>
+
+          <ul className="root-list" style={{ marginTop: 6, marginBottom: 8 }}>
+            {localRoots.length === 0 ? (
+              <li className="muted">{t.config.noRoots}</li>
+            ) : (
+              localRoots.map((r) => (
+                <li key={r} className="root-item">
+                  <code>{r}</code>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={localLaunching}
+                    onClick={() => setLocalRoots(localRoots.filter((x) => x !== r))}
+                  >
+                    {t.config.remove}
+                  </button>
+                </li>
+              ))
+            )}
+          </ul>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={localLaunching}
+            onClick={() => void handleAddLocalFolder()}
+            data-testid="local-add-folder-btn"
+          >
+            {t.config.addFolder}
+          </button>
+
+          <details
+            className="advanced-details"
+            style={{ marginTop: 10 }}
+            open={localAdvancedOpen}
+            onToggle={(e) => setLocalAdvancedOpen((e.currentTarget as HTMLDetailsElement).open)}
+            data-testid="local-advanced-options"
+          >
+            <summary>{t.wizard.localAdvancedToggle}</summary>
+            <div className="form-grid" style={{ marginTop: 8 }}>
+              <label>
+                {t.wizard.localPortLabel}
+                <input
+                  type="text"
+                  value={localPortRaw}
+                  onChange={(e) => setLocalPortRaw(e.target.value)}
+                  data-testid="local-port-input"
+                />
+                <span className="muted">{t.wizard.localPortHint}</span>
+              </label>
+              <label>
+                {t.setup.machineNameLabel}
+                <input
+                  type="text"
+                  placeholder={snapshot.hostname || "hydra-local"}
+                  value={localMachineName}
+                  onChange={(e) => setLocalMachineName(e.target.value)}
+                  data-testid="local-machine-name-input"
+                />
+              </label>
+            </div>
+          </details>
+
+          {localPortConflict && (
+            <div
+              className="alert alert-danger"
+              role="alert"
+              style={{ marginTop: 10 }}
+              data-testid="local-port-conflict-alert"
+            >
+              <div>
+                <strong>{t.wizard.localPortConflictTitle}:</strong> {localPortConflict.message}
+                {localPortConflict.suggestedPort && (
+                  <div style={{ marginTop: 4 }}>{t.wizard.localPortConflictRetryHint}</div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {localWorkerConflict && (
+            <div
+              className="verify-card"
+              style={{ marginTop: 10 }}
+              data-testid="local-worker-conflict-panel"
+            >
+              <strong>{t.wizard.localWorkerConflictTitle}</strong>
+              <p className="muted" style={{ margin: 0 }}>
+                {t.wizard.localWorkerConflictDesc}
+              </p>
+              <div>
+                <span className="label">{t.wizard.localWorkerConflictExistingHub}</span>
+                <div>
+                  <code data-testid="local-worker-conflict-url">
+                    {localWorkerConflict.existingHubUrl}
+                  </code>
+                </div>
+              </div>
+              <div className="row-actions">
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={localLaunching}
+                  onClick={() => void handleLaunchLocalStandalone(true)}
+                  data-testid="local-worker-conflict-confirm-btn"
+                >
+                  {t.wizard.localWorkerConflictConfirmBtn}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={localLaunching}
+                  onClick={() => setLocalWorkerConflict(null)}
+                >
+                  {t.wizard.localWorkerConflictCancelBtn}
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="row-actions" style={{ marginTop: 12 }}>
+            <button
+              type="button"
+              className="btn btn-primary btn-hero"
+              disabled={!canLaunchLocal}
+              onClick={() => void handleLaunchLocalStandalone(false)}
+              data-testid="local-launch-btn"
+            >
+              {localLaunching ? t.wizard.localLaunchingStageHub : t.wizard.localLaunchBtn}
+            </button>
+          </div>
+        </div>
+
+        {hubInitModalOpen && (
+          <HubInitModal
+            open={hubInitModalOpen}
+            t={t}
+            onClose={() => setHubInitModalOpen(false)}
+            onInitialized={async () => {
+              onSelectBranch?.("local");
+              setHubInitModalOpen(false);
+              await onRefresh();
+            }}
+          />
+        )}
       </section>
     );
   }
@@ -1413,15 +1897,21 @@ export function WelcomeWizard({
       )}
 
       <div className="step-block">
-        <h3>{isManaged ? t.wizard.hubStep3TitleManaged : t.wizard.hubStep3Title}</h3>
+        <h3>
+          {isManaged || hubBin.installed || snapshot.bundled_binaries_available
+            ? t.wizard.hubStep3TitleManaged
+            : t.wizard.hubStep3Title}
+        </h3>
         <p className="muted">
-          {isManaged ? t.wizard.hubStep3DescManaged : t.wizard.hubStep3Desc}
+          {isManaged || hubBin.installed || snapshot.bundled_binaries_available
+            ? t.wizard.hubStep3DescManaged
+            : t.wizard.hubStep3Desc}
         </p>
         {snapshot.hub_db.initialized ? (
           <div className="alert alert-ok">
             {t.setup.hubDbReady} <code>{snapshot.hub_db.path}</code>
           </div>
-        ) : isManaged ? (
+        ) : isManaged || hubBin.installed || snapshot.bundled_binaries_available ? (
           <div className="row-actions">
             <button
               type="button"

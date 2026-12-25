@@ -13,12 +13,14 @@ import {
   installAgentService,
   installHubService,
   installHydraBinaries,
+  manageHubService,
   manageManagedProcess,
   manageUserService,
   openLogsFolder,
   pickWorkspaceDirectory,
   saveCompanionPreferences,
   setPinnedHubUrl,
+  stageBundledBinaries,
   syncSkills,
   toggleMachineMode,
   updateAgentConfig,
@@ -26,6 +28,7 @@ import {
   type CompanionUpdateChannel,
   type EffectiveCompanionMode,
   type EnvironmentSnapshot,
+  type HubNetworkMode,
   type UpdateCheckResult,
 } from "../utils/tauriApi";
 import { UpdateCard } from "./UpdateCard";
@@ -46,7 +49,8 @@ export interface RoleDashboardProps {
   t: DesktopMessages;
   onOpenWorkbench: () => void;
   onOpenQr: () => void;
-  onOpenWizard: (branch?: "choose" | "worker" | "hub") => void;
+  onOpenNetworkSwitch: (targetMode: HubNetworkMode) => void;
+  onOpenWizard: (branch?: "choose" | "local" | "worker" | "hub") => void;
   onRefresh: () => Promise<void>;
   onBanner: (kind: "ok" | "error", text: string) => void;
   initialSettingsOpen?: boolean;
@@ -61,6 +65,7 @@ export function RoleDashboard({
   t,
   onOpenWorkbench,
   onOpenQr,
+  onOpenNetworkSwitch,
   onOpenWizard,
   onRefresh,
   onBanner,
@@ -102,7 +107,8 @@ export function RoleDashboard({
   const agentBin = getBinaryCheck(snapshot, "agent-server");
   const hydraBin = getBinaryCheck(snapshot, "hydra");
   const hubBin = getBinaryCheck(snapshot, "hub");
-  const hasWorkerOnHost = mode === "worker" || (mode === "hub" && snapshot.config.config_exists);
+  const hasWorkerOnHost =
+    mode === "worker" || ((mode === "hub" || mode === "local") && snapshot.config.config_exists);
   const hubManagedState = snapshot.hub_managed?.state || "stopped";
   const agentManagedState = snapshot.agent_managed?.state || "stopped";
   const hubRunning = isManaged
@@ -111,8 +117,10 @@ export function RoleDashboard({
   const hubCrashed = isManaged && hubManagedState === "crashed";
   const agentRunning = isManaged ? agentManagedState === "running" : snapshot.service.running;
   const agentCrashed = isManaged && agentManagedState === "crashed";
-  const showNonTsWarning = isNonTailscaleRemoteUrl(effectiveHubUrl);
+  // Local mode hides nonTailscaleWarning (`[L-SW-1]`).
+  const showNonTsWarning = mode !== "local" && isNonTailscaleRemoteUrl(effectiveHubUrl);
   const workerConflict =
+    mode !== "local" &&
     snapshot.config.config_exists &&
     Boolean(snapshot.companion_prefs?.pinned_hub_url) &&
     Boolean(snapshot.config.hub_url) &&
@@ -145,12 +153,30 @@ export function RoleDashboard({
     }
   };
 
-  const handleManagedHubAction = async (action: "start" | "stop" | "restart") => {
+  const handleHubServiceAction = async (action: "start" | "stop" | "restart") => {
     setBusyAction(`hub_${action}`);
     try {
-      await manageManagedProcess("hub", action);
+      if (isManaged) {
+        await manageManagedProcess("hub", action);
+      } else {
+        await manageHubService(action);
+      }
       await onRefresh();
       onBanner("ok", `${t.dashboard.hubActionDone} ${action}`);
+    } catch (err) {
+      onBanner("error", String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleForceSyncBundled = async () => {
+    setBusyAction("force_sync_bundled");
+    try {
+      const res = await stageBundledBinaries({ force_sync: true });
+      await onRefresh();
+      const summary = res.items.map((it) => `${it.name}:${it.action}`).join(", ");
+      onBanner("ok", `${t.dashboard.bundledSyncDone} ${summary}`);
     } catch (err) {
       onBanner("error", String(err));
     } finally {
@@ -352,9 +378,20 @@ export function RoleDashboard({
   const roleBadgeLabel =
     mode === "worker" && snapshot.config.machine_name
       ? `${t.roles.worker} · ${snapshot.config.machine_name}`
-      : t.roles[mode];
+      : mode === "local" && snapshot.config.machine_name
+        ? `${t.roles.local} · ${snapshot.config.machine_name}`
+        : t.roles[mode];
 
   const statusPill = (() => {
+    if (mode === "local") {
+      if (hubCrashed || agentCrashed) {
+        return { cls: "pill-danger", text: t.dashboard.processCrashedBadge };
+      }
+      const allHealthy = hubRunning && (!snapshot.config.config_exists || agentRunning);
+      return allHealthy
+        ? { cls: "pill-ok", text: t.status.running }
+        : { cls: "pill-warn", text: t.status.stopped };
+    }
     if (mode === "hub") {
       if (hubCrashed) {
         return { cls: "pill-danger", text: t.dashboard.processCrashedBadge };
@@ -375,11 +412,13 @@ export function RoleDashboard({
   })();
 
   const heroSubtitle =
-    mode === "hub"
-      ? t.dashboard.heroHubHostedAt
-      : mode === "worker"
-        ? t.dashboard.heroConnectedTo
-        : t.dashboard.heroLauncherReady;
+    mode === "local"
+      ? t.dashboard.heroLocalHostedAt
+      : mode === "hub"
+        ? t.dashboard.heroHubHostedAt
+        : mode === "worker"
+          ? t.dashboard.heroConnectedTo
+          : t.dashboard.heroLauncherReady;
 
   return (
     <div data-testid={`dashboard-mode-${mode}`}>
@@ -429,17 +468,141 @@ export function RoleDashboard({
           >
             {t.openWorkbench}
           </button>
-          <button
-            type="button"
-            className="btn btn-secondary btn-hero"
-            disabled={!effectiveHubUrl}
-            onClick={onOpenQr}
-            data-testid="open-qr-btn"
-          >
-            {t.mobileQrBtn}
-          </button>
+          {mode === "local" ? (
+            <button
+              type="button"
+              className="btn btn-secondary btn-hero"
+              onClick={() => onOpenNetworkSwitch("tailscale")}
+              data-testid="enable-remote-access-btn"
+            >
+              {t.dashboard.enableRemoteAccessBtn}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-secondary btn-hero"
+              disabled={!effectiveHubUrl}
+              onClick={onOpenQr}
+              data-testid="open-qr-btn"
+            >
+              {t.mobileQrBtn}
+            </button>
+          )}
         </div>
       </section>
+
+      {mode === "local" && (
+        <section className="card" data-testid="local-role-card">
+          <h2>{t.dashboard.localCardTitle}</h2>
+          {hubCrashed && (
+            <div className="alert alert-danger" data-testid="hub-managed-crashed-alert">
+              <span>
+                <strong>{t.dashboard.processCrashedBadge}:</strong>{" "}
+                {snapshot.hub_managed?.last_error || "Embedded Hub exited unexpectedly."}
+              </span>
+            </div>
+          )}
+          <div className="grid-cards">
+            <div className="stat-card">
+              <span className="label">{t.dashboard.localHubStatusLabel}</span>
+              <strong>
+                {hubCrashed
+                  ? t.dashboard.processCrashedBadge
+                  : hubRunning
+                    ? t.status.running
+                    : t.status.stopped}
+              </strong>
+              <span className="muted">
+                {isManaged
+                  ? snapshot.hub_managed?.pid
+                    ? `${t.wizard.embeddedReadyBadge} (PID ${snapshot.hub_managed.pid})`
+                    : t.wizard.embeddedReadyBadge
+                  : snapshot.hub_service?.detail || t.status.missing}
+              </span>
+            </div>
+            <div className="stat-card">
+              <span className="label">{t.dashboard.localAgentStatusLabel}</span>
+              <strong>
+                {!snapshot.config.config_exists
+                  ? t.status.uninitialized
+                  : agentCrashed
+                    ? t.dashboard.processCrashedBadge
+                    : agentRunning
+                      ? t.status.running
+                      : t.status.stopped}
+              </strong>
+              <span className="muted">
+                {!snapshot.config.config_exists
+                  ? t.config.noRoots
+                  : isManaged
+                    ? snapshot.agent_managed?.pid
+                      ? `${t.wizard.embeddedReadyBadge} (PID ${snapshot.agent_managed.pid})`
+                      : t.wizard.embeddedReadyBadge
+                    : snapshot.service.detail}
+              </span>
+            </div>
+          </div>
+
+          <div className="row-actions" style={{ marginTop: 10 }}>
+            {(isManaged || snapshot.hub_service?.installed) && (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={busyAction !== null}
+                  onClick={() => void handleHubServiceAction("start")}
+                  data-testid="hub-start-btn"
+                >
+                  {t.dashboard.startService}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={busyAction !== null}
+                  onClick={() => void handleHubServiceAction("restart")}
+                  data-testid="hub-restart-btn"
+                >
+                  {t.dashboard.restartService}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={busyAction !== null}
+                  onClick={() => void handleHubServiceAction("stop")}
+                  data-testid="hub-stop-btn"
+                >
+                  {t.dashboard.stopService}
+                </button>
+              </>
+            )}
+            {!snapshot.config.config_exists && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => onOpenWizard("local")}
+                data-testid="local-add-workspace-btn"
+              >
+                {t.dashboard.addLocalWorkspaceBtn}
+              </button>
+            )}
+          </div>
+
+          <div className="step-block" data-testid="network-mode-card">
+            <h3>{t.dashboard.networkModeCardTitle}</h3>
+            <p className="muted">{t.dashboard.networkModeLocalDesc}</p>
+            <div className="row-actions" style={{ marginTop: 6 }}>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => onOpenNetworkSwitch("tailscale")}
+                data-testid="switch-to-tailscale-btn"
+              >
+                {t.dashboard.switchToTailscaleBtn}
+              </button>
+            </div>
+          </div>
+        </section>
+      )}
 
       {/* Role-Specific Health & Controls */}
       {mode === "launcher" && (
@@ -557,13 +720,13 @@ export function RoleDashboard({
           </div>
 
           <div className="row-actions" style={{ marginTop: 12 }}>
-            {isManaged ? (
+            {(isManaged || snapshot.hub_service?.installed) && (
               <>
                 <button
                   type="button"
                   className="btn btn-secondary"
                   disabled={busyAction !== null}
-                  onClick={() => void handleManagedHubAction("start")}
+                  onClick={() => void handleHubServiceAction("start")}
                   data-testid="hub-start-btn"
                 >
                   {t.dashboard.startService}
@@ -572,7 +735,7 @@ export function RoleDashboard({
                   type="button"
                   className="btn btn-secondary"
                   disabled={busyAction !== null}
-                  onClick={() => void handleManagedHubAction("restart")}
+                  onClick={() => void handleHubServiceAction("restart")}
                   data-testid="hub-restart-btn"
                 >
                   {t.dashboard.restartService}
@@ -581,22 +744,24 @@ export function RoleDashboard({
                   type="button"
                   className="btn btn-secondary"
                   disabled={busyAction !== null}
-                  onClick={() => void handleManagedHubAction("stop")}
+                  onClick={() => void handleHubServiceAction("stop")}
                   data-testid="hub-stop-btn"
                 >
                   {t.dashboard.stopService}
                 </button>
-                {!snapshot.config.config_exists && (
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    onClick={() => onOpenWizard("worker")}
-                    data-testid="dashboard-hub-add-worker-btn"
-                  >
-                    {t.wizard.embeddedHubAlsoWorkerBtn}
-                  </button>
-                )}
               </>
+            )}
+            {isManaged ? (
+              !snapshot.config.config_exists && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => onOpenWizard("worker")}
+                  data-testid="dashboard-hub-add-worker-btn"
+                >
+                  {t.wizard.embeddedHubAlsoWorkerBtn}
+                </button>
+              )
             ) : (
               <>
                 {(!hubBin.installed || !hydraBin.installed) && (
@@ -628,6 +793,21 @@ export function RoleDashboard({
             >
               {t.setup.configureServe}
             </button>
+          </div>
+
+          <div className="step-block" data-testid="network-mode-card">
+            <h3>{t.dashboard.networkModeCardTitle}</h3>
+            <p className="muted">{t.dashboard.networkModeTailscaleDesc}</p>
+            <div className="row-actions" style={{ marginTop: 6 }}>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => onOpenNetworkSwitch("local")}
+                data-testid="switch-to-local-btn"
+              >
+                {t.dashboard.switchToLocalBtn}
+              </button>
+            </div>
           </div>
         </section>
       )}
@@ -967,6 +1147,43 @@ export function RoleDashboard({
               </div>
             </form>
           </div>
+
+          {/* 3b. Bundled Runtime Binaries Sync (macOS/Linux) */}
+          {!isManaged && (
+            <div className="drawer-section" data-testid="bundled-binaries-drawer-section">
+              <h3>{t.dashboard.bundledBinariesSection}</h3>
+              <p className="muted">{t.dashboard.bundledBinariesDesc}</p>
+              {snapshot.bundled_binaries_status && snapshot.bundled_binaries_status.length > 0 && (
+                <ul className="check-list" style={{ marginBottom: 8 }}>
+                  {snapshot.bundled_binaries_status.map((item) => (
+                    <li key={item.name}>
+                      <code>{item.name}</code>
+                      <span
+                        className={`pill ${
+                          item.action === "unavailable" ? "pill-neutral" : "pill-ok"
+                        }`}
+                      >
+                        {item.action}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <div className="row-actions">
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={busyAction !== null}
+                  onClick={() => void handleForceSyncBundled()}
+                  data-testid="force-sync-bundled-btn"
+                >
+                  {busyAction === "force_sync_bundled"
+                    ? t.dashboard.syncingBundledBtn
+                    : t.dashboard.forceSyncBundledBtn}
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* 4. Role switching, re-pairing & logs */}
           <div className="drawer-section">
