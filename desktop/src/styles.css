@@ -802,6 +802,10 @@ select {
   gap: 12px;
 }
 
+.guide-modal-body > * {
+  flex-shrink: 0;
+}
+
 .guide-step-heading {
   margin: 0;
   font-size: 15px;
@@ -815,12 +819,12 @@ select {
 }
 
 .guide-svg-frame {
+  flex-shrink: 0;
   width: 100%;
   background: var(--surface-subtle);
   border: 1px solid var(--border);
   border-radius: 10px;
   padding: 8px;
-  overflow: hidden;
 }
 
 .guide-svg {

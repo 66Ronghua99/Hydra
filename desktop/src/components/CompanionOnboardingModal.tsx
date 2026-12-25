@@ -49,7 +49,7 @@ function normalizePlatformKey(platform: string): "macos" | "linux" | "windows" {
 function ArchitectureSvg({ t }: { t: DesktopMessages }) {
   return (
     <svg
-      viewBox="0 0 600 194"
+      viewBox="0 0 660 198"
       width="100%"
       role="img"
       aria-label={t.guide.svgArchAria}
@@ -58,18 +58,19 @@ function ArchitectureSvg({ t }: { t: DesktopMessages }) {
     >
       {/* Left node: Browser / Mobile PWA */}
       <rect
-        x="12"
+        x="10"
         y="22"
-        width="162"
-        height="112"
+        width="160"
+        height="114"
         rx="10"
         fill="var(--surface)"
         stroke="var(--border)"
         strokeWidth="1.5"
+        data-arch-card="left"
       />
       {/* Mini browser & phone glyph */}
       <rect
-        x="26"
+        x="22"
         y="34"
         width="34"
         height="22"
@@ -78,9 +79,9 @@ function ArchitectureSvg({ t }: { t: DesktopMessages }) {
         stroke="var(--primary)"
         strokeWidth="1.4"
       />
-      <line x1="26" y1="41" x2="60" y2="41" stroke="var(--border)" strokeWidth="1" />
+      <line x1="22" y1="41" x2="56" y2="41" stroke="var(--border)" strokeWidth="1" />
       <rect
-        x="66"
+        x="62"
         y="36"
         width="14"
         height="20"
@@ -89,40 +90,33 @@ function ArchitectureSvg({ t }: { t: DesktopMessages }) {
         stroke="var(--primary)"
         strokeWidth="1.4"
       />
-      <circle cx="73" cy="52" r="1.3" fill="var(--primary)" />
-      <text x="26" y="79" fill="var(--text)" fontSize="12" fontWeight="700">
+      <circle cx="69" cy="52" r="1.3" fill="var(--primary)" />
+      <text x="22" y="79" fill="var(--text)" fontSize="11.5" fontWeight="700">
         {t.guide.svgClientTitle}
       </text>
-      <text x="26" y="99" fill="var(--muted)" fontSize="10">
+      <text x="22" y="98" fill="var(--muted)" fontSize="9.5">
         {t.guide.svgClientSub}
       </text>
-      <rect x="26" y="109" width="72" height="16" rx="8" fill="var(--neutral-bg)" />
-      <text x="62" y="120.5" textAnchor="middle" fill="var(--neutral-text)" fontSize="9.5" fontWeight="600">
+      <rect x="22" y="109" width="74" height="16" rx="8" fill="var(--neutral-bg)" />
+      <text x="59" y="120.5" textAnchor="middle" fill="var(--neutral-text)" fontSize="9.5" fontWeight="600">
         Ed25519 Key
-      </text>
-
-      {/* Connector 1 */}
-      <line x1="176" y1="78" x2="210" y2="78" stroke="var(--primary)" strokeWidth="2" />
-      <polygon points="212,78 205,74 205,82" fill="var(--primary)" />
-      <polygon points="174,78 181,74 181,82" fill="var(--primary)" />
-      <text x="193" y="69" textAnchor="middle" fill="var(--muted)" fontSize="9.5" fontWeight="600">
-        {t.guide.svgRelayLink}
       </text>
 
       {/* Center node: Hydra Hub */}
       <rect
-        x="214"
+        x="246"
         y="12"
-        width="172"
-        height="130"
+        width="168"
+        height="132"
         rx="12"
         fill="var(--surface)"
         stroke="var(--primary)"
         strokeWidth="2"
+        data-arch-card="center"
       />
-      <rect x="228" y="24" width="66" height="18" rx="9" fill="var(--primary)" />
+      <rect x="258" y="24" width="68" height="18" rx="9" fill="var(--primary)" />
       <text
-        x="261"
+        x="292"
         y="36"
         textAnchor="middle"
         fill="var(--primary-text)"
@@ -131,39 +125,32 @@ function ArchitectureSvg({ t }: { t: DesktopMessages }) {
       >
         {t.guide.svgHubBadge}
       </text>
-      <text x="228" y="64" fill="var(--text)" fontSize="13.5" fontWeight="700">
+      <text x="258" y="64" fill="var(--text)" fontSize="13" fontWeight="700">
         {t.guide.svgHubTitle}
       </text>
-      <text x="228" y="84" fill="var(--muted)" fontSize="10">
+      <text x="258" y="84" fill="var(--muted)" fontSize="9.5">
         {t.guide.svgHubLine1}
       </text>
-      <rect x="228" y="96" width="144" height="32" rx="7" fill="var(--ok-bg)" />
-      <text x="300" y="116" textAnchor="middle" fill="var(--ok-text)" fontSize="10" fontWeight="600">
+      <rect x="258" y="96" width="144" height="32" rx="7" fill="var(--ok-bg)" />
+      <text x="330" y="115.5" textAnchor="middle" fill="var(--ok-text)" fontSize="9.5" fontWeight="600">
         {t.guide.svgHubLine2}
-      </text>
-
-      {/* Connector 2 */}
-      <line x1="388" y1="78" x2="422" y2="78" stroke="var(--primary)" strokeWidth="2" />
-      <polygon points="424,78 417,74 417,82" fill="var(--primary)" />
-      <polygon points="386,78 393,74 393,82" fill="var(--primary)" />
-      <text x="405" y="69" textAnchor="middle" fill="var(--muted)" fontSize="9.5" fontWeight="600">
-        {t.guide.svgAgentLink}
       </text>
 
       {/* Right node: Agent Server */}
       <rect
-        x="426"
+        x="490"
         y="22"
-        width="162"
-        height="112"
+        width="160"
+        height="114"
         rx="10"
         fill="var(--surface)"
         stroke="var(--border)"
         strokeWidth="1.5"
+        data-arch-card="right"
       />
       {/* Mini terminal glyph */}
       <rect
-        x="440"
+        x="502"
         y="34"
         width="36"
         height="22"
@@ -172,33 +159,50 @@ function ArchitectureSvg({ t }: { t: DesktopMessages }) {
         stroke="var(--ok-text)"
         strokeWidth="1.4"
       />
-      <text x="447" y="49" fill="var(--ok-text)" fontSize="11" fontWeight="700">
+      <text x="509" y="49" fill="var(--ok-text)" fontSize="11" fontWeight="700">
         &gt;_
       </text>
-      <text x="440" y="79" fill="var(--text)" fontSize="12.5" fontWeight="700">
+      <text x="502" y="79" fill="var(--text)" fontSize="12" fontWeight="700">
         {t.guide.svgAgentTitle}
       </text>
-      <text x="440" y="98" fill="var(--muted)" fontSize="10.5">
+      <text x="502" y="98" fill="var(--muted)" fontSize="9.5">
         {t.guide.svgAgentLine1}
       </text>
-      <text x="440" y="116" fill="var(--ok-text)" fontSize="10.5" fontWeight="600">
+      <text x="502" y="116" fill="var(--ok-text)" fontSize="9.5" fontWeight="600">
         {t.guide.svgAgentLine2}
       </text>
 
       {/* Bottom mode strip */}
       <rect
-        x="12"
-        y="156"
-        width="576"
-        height="26"
+        x="10"
+        y="158"
+        width="640"
+        height="28"
         rx="8"
         fill="var(--surface)"
         stroke="var(--border)"
         strokeWidth="1"
       />
-      <text x="300" y="173" textAnchor="middle" fill="var(--muted)" fontSize="10.5" fontWeight="600">
+      <text x="330" y="175.5" textAnchor="middle" fill="var(--muted)" fontSize="10.5" fontWeight="600">
         {t.guide.svgArchFootnote}
       </text>
+
+      {/* Connector 1 & 2 rendered last so arrows and labels always sit cleanly above cards */}
+      <g data-testid="guide-arch-connectors">
+        <line x1="178" y1="80" x2="238" y2="80" stroke="var(--primary)" strokeWidth="2" />
+        <polygon points="242,80 235,76 235,84" fill="var(--primary)" />
+        <polygon points="174,80 181,76 181,84" fill="var(--primary)" />
+        <text x="208" y="67" textAnchor="middle" fill="var(--muted)" fontSize="9" fontWeight="600">
+          {t.guide.svgRelayLink}
+        </text>
+
+        <line x1="422" y1="80" x2="482" y2="80" stroke="var(--primary)" strokeWidth="2" />
+        <polygon points="486,80 479,76 479,84" fill="var(--primary)" />
+        <polygon points="418,80 425,76 425,84" fill="var(--primary)" />
+        <text x="452" y="67" textAnchor="middle" fill="var(--muted)" fontSize="9" fontWeight="600">
+          {t.guide.svgAgentLink}
+        </text>
+      </g>
     </svg>
   );
 }
