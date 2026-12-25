@@ -27,6 +27,7 @@ import { pathBaseName } from "../../utils/pathUtils.js";
 import {
   formatContextChips,
   getDraftBotSecurityHighlights,
+  getDraftTaskSecurityHighlights,
 } from "./tasksUtils.js";
 
 function DraftBotPreviewCard({ bot }: { bot: DraftBotSpec }) {
@@ -108,6 +109,10 @@ function DraftBotPreviewCard({ bot }: { bot: DraftBotSpec }) {
                 text = t("tasks.aiDraft.preview.secWorkspaceWriteBadge");
               } else if (item.kind === "workspace_direct") {
                 text = t("tasks.aiDraft.preview.secDirectWsBadge");
+              } else if (item.kind === "agent_mode") {
+                text = t("tasks.aiDraft.preview.secAgentModeBadge", {
+                  mode: item.agentMode ?? "",
+                });
               } else if (item.kind === "gates") {
                 text = t("tasks.aiDraft.preview.secGatesBadge", {
                   count: item.gateCount ?? 0,
@@ -137,6 +142,14 @@ function DraftBotPreviewCard({ bot }: { bot: DraftBotSpec }) {
           {t("tasks.bots.cliShort")}
           <span className="font-mono text-fg">{bot.permissions.cli_permission || "default"}</span>
         </span>
+        {bot.runtime.agent_mode?.trim() && (
+          <span
+            data-testid={`draft-bot-agent-mode-${bot.id}`}
+            className="rounded border border-warning-line bg-warning-subtle px-1.5 py-0.5 font-mono text-warning font-medium"
+          >
+            {t("tasks.aiDraft.preview.agentModeChip", { mode: bot.runtime.agent_mode.trim() })}
+          </span>
+        )}
         {bot.accepts.length > 0 && (
           <span className="rounded bg-accent-subtle border border-accent-line px-1.5 py-0.5 font-mono text-accent-text">
             {t("tasks.bots.inChip", { types: bot.accepts.join(", ") })}
@@ -260,8 +273,22 @@ function DraftBotPreviewCard({ bot }: { bot: DraftBotSpec }) {
 function DraftTaskItemCard({ task, index }: { task: DraftTaskItemSpec; index?: number }) {
   const { t } = useTranslation();
   const fieldChips = formatContextChips(task.fields);
+  const securityHighlights = getDraftTaskSecurityHighlights(task);
+  const hasHighRisk = securityHighlights.some((h) => h.severity === "danger");
+  const grant = task.permission_grant;
+  const runtimeOverrideText = [
+    task.runtime_override?.model?.trim(),
+    task.runtime_override?.effort?.trim(),
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const itemKey = task.ref_id || (index !== undefined ? String(index) : "single");
+
   return (
-    <div className="rounded-lg border border-line-subtle bg-surface p-2.5 space-y-1.5">
+    <div
+      data-testid={`draft-preview-task-${itemKey}`}
+      className="rounded-lg border border-line-subtle bg-surface p-2.5 space-y-1.5"
+    >
       <div className="flex flex-wrap items-center gap-1.5 text-xs">
         {index !== undefined && (
           <span className="font-mono text-[10.5px] text-fg-muted">#{index + 1}</span>
@@ -277,6 +304,50 @@ function DraftTaskItemCard({ task, index }: { task: DraftTaskItemSpec; index?: n
         <span className="font-semibold text-fg break-words">{task.title}</span>
       </div>
 
+      {/* Task permission_grant security highlight banner */}
+      {securityHighlights.length > 0 && (
+        <div
+          data-testid={`draft-task-security-warning-${itemKey}`}
+          className={`rounded-lg border px-2 py-1.5 space-y-1 ${
+            hasHighRisk
+              ? "border-danger-line bg-danger-subtle"
+              : "border-warning-line bg-warning-subtle"
+          }`}
+        >
+          <div
+            className={`flex items-center gap-1 text-[10.5px] font-semibold ${
+              hasHighRisk ? "text-danger" : "text-warning"
+            }`}
+          >
+            <ShieldAlert className="h-3 w-3 shrink-0" />
+            <span>{t("tasks.aiDraft.preview.taskSecurityBanner")}</span>
+          </div>
+          <div className="flex flex-wrap gap-1">
+            {securityHighlights.map((item) => {
+              const badgeClass =
+                item.severity === "danger"
+                  ? "border-danger-line bg-surface text-danger font-semibold"
+                  : "border-warning-line bg-surface text-warning font-medium";
+              const text =
+                item.kind === "permission_full_access"
+                  ? t("tasks.aiDraft.preview.secFullAccessBadge")
+                  : item.kind === "permission_workspace_write"
+                  ? t("tasks.aiDraft.preview.secWorkspaceWriteBadge")
+                  : t("tasks.aiDraft.preview.secDirectWsBadge");
+              return (
+                <span
+                  key={item.kind}
+                  data-security-kind={item.kind}
+                  className={`rounded border px-1.5 py-0.5 text-[10px] ${badgeClass}`}
+                >
+                  {text}
+                </span>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       <div className="flex flex-wrap items-center gap-1.5 text-[10.5px]">
         {task.target_bot_id && (
           <span className="rounded bg-info-subtle border border-info-line px-1.5 py-0.5 font-mono text-info">
@@ -287,6 +358,58 @@ function DraftTaskItemCard({ task, index }: { task: DraftTaskItemSpec; index?: n
           <span className="rounded bg-elevated border border-line-subtle px-1.5 py-0.5 font-mono text-fg-secondary">
             {t("tasks.aiDraft.preview.dependsOnChip", { deps: task.depends_on.join(", ") })}
             {task.depends_mode === "chain" ? " · chain" : ""}
+          </span>
+        )}
+        {grant?.workspace_mode && (
+          <span
+            data-testid={`draft-task-grant-ws-${itemKey}`}
+            className={`rounded border px-1.5 py-0.5 font-mono ${
+              grant.workspace_mode === "direct"
+                ? "border-danger-line bg-danger-subtle text-danger font-semibold"
+                : "border-line-subtle bg-elevated text-fg-secondary"
+            }`}
+          >
+            {t("tasks.aiDraft.preview.taskGrantWorkspace", { mode: grant.workspace_mode })}
+          </span>
+        )}
+        {grant?.cli_permission && (
+          <span
+            data-testid={`draft-task-grant-cli-${itemKey}`}
+            className={`rounded border px-1.5 py-0.5 font-mono ${
+              grant.cli_permission === "full-access"
+                ? "border-danger-line bg-danger-subtle text-danger font-semibold"
+                : grant.cli_permission === "workspace-write"
+                ? "border-warning-line bg-warning-subtle text-warning font-medium"
+                : "border-line-subtle bg-elevated text-fg-secondary"
+            }`}
+          >
+            {t("tasks.aiDraft.preview.taskGrantCliPerm", { perm: grant.cli_permission })}
+          </span>
+        )}
+        {grant?.approval_on_start && (
+          <span className="rounded border border-info-line bg-info-subtle px-1.5 py-0.5 text-info">
+            {t("tasks.aiDraft.preview.taskGrantApprovalStart")}
+          </span>
+        )}
+        {grant?.approval_on_complete && (
+          <span
+            data-testid={`draft-task-grant-approval-${itemKey}`}
+            className="rounded border border-info-line bg-info-subtle px-1.5 py-0.5 text-info"
+          >
+            {t("tasks.aiDraft.preview.taskGrantApprovalComplete")}
+          </span>
+        )}
+        {typeof grant?.emit_tasks === "boolean" && (
+          <span className="rounded border border-line-subtle bg-elevated px-1.5 py-0.5 font-mono text-fg-secondary">
+            {t("tasks.aiDraft.preview.taskGrantEmitTasks", { val: String(grant.emit_tasks) })}
+          </span>
+        )}
+        {runtimeOverrideText && (
+          <span
+            data-testid={`draft-task-runtime-override-${itemKey}`}
+            className="rounded border border-accent-line bg-accent-subtle px-1.5 py-0.5 font-mono text-accent-text"
+          >
+            {t("tasks.aiDraft.preview.taskRuntimeOverride", { runtime: runtimeOverrideText })}
           </span>
         )}
         {fieldChips.map((chip) => (

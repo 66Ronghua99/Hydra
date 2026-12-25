@@ -124,9 +124,9 @@ export function TaskHubDraftJobsStrip({
               data-testid="draft-jobs-other-scopes-hint"
               className="rounded-md border border-line-subtle bg-elevated px-1.5 py-0.5 text-[10.5px] font-normal text-fg-muted"
             >
-              {t("tasks.aiDraft.strip.otherScopesHint", {
-                count: otherScopeActiveCount || otherScopeJobs.length,
-              })}
+              {otherScopeActiveCount > 0
+                ? t("tasks.aiDraft.strip.otherScopesHint", { count: otherScopeActiveCount })
+                : t("tasks.aiDraft.strip.otherScopesHistoryHint", { count: otherScopeJobs.length })}
             </span>
           )}
         </div>

@@ -300,6 +300,7 @@ export function TasksView({
   });
 
   const isReadOnly = activeMachine?.mode === "readonly";
+  const isOffline = !activeMachine?.online;
 
   const handleOpenAICreate = useCallback(
     (mode: TaskHubDraftMode, scopeRoot: string) => {
@@ -863,6 +864,7 @@ export function TasksView({
                     copiedPrompt={copiedPrompt}
                     busyAction={busyAction}
                     isReadOnly={isReadOnly}
+                    isOffline={isOffline}
                     onCopyInitPrompt={copyInitPrompt}
                     onOpenMemory={setMemoryTarget}
                     onSignedAction={sendSigned}
@@ -1029,6 +1031,7 @@ export function TasksView({
                     copiedPrompt={copiedPrompt}
                     busyAction={busyAction}
                     isReadOnly={isReadOnly}
+                    isOffline={isOffline}
                     onCopyInitPrompt={copyInitPrompt}
                     onSignedAction={sendSigned}
                     onOpenAICreate={handleOpenAICreate}
@@ -1042,8 +1045,14 @@ export function TasksView({
                       <button
                         type="button"
                         data-testid="bots-ai-create-btn"
-                        disabled={busyAction || isReadOnly}
-                        title={isReadOnly ? t("tasks.bots.aiReadOnlyTooltip") : undefined}
+                        disabled={busyAction || isReadOnly || isOffline}
+                        title={
+                          isOffline
+                            ? t("tasks.bots.aiOfflineTooltip")
+                            : isReadOnly
+                            ? t("tasks.bots.aiReadOnlyTooltip")
+                            : undefined
+                        }
                         onClick={() => handleOpenAICreate("workflow", selectedScope)}
                         className="h-7 inline-flex items-center gap-1.5 rounded-md border border-accent-line bg-accent-subtle hover:opacity-90 px-2.5 text-xs font-medium text-accent-text disabled:opacity-50"
                       >

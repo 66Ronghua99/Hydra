@@ -4,6 +4,7 @@ import {
   EventTaskHubDraftJobUpdated,
   type BotSummary,
   type DraftBotSpec,
+  type DraftTaskItemSpec,
   type HydraClient,
   type InitBotPackRequest,
   type ProjectScopeSummary,
@@ -782,12 +783,14 @@ export type BotSecurityHighlightKind =
   | "gates"
   | "workspace_direct"
   | "permission_workspace_write"
-  | "permission_full_access";
+  | "permission_full_access"
+  | "agent_mode";
 
 export interface BotSecurityHighlight {
   kind: BotSecurityHighlightKind;
   severity: "warning" | "danger";
   gateCount?: number;
+  agentMode?: string;
 }
 
 export function getDraftBotSecurityHighlights(bot: DraftBotSpec): BotSecurityHighlight[] {
@@ -800,8 +803,37 @@ export function getDraftBotSecurityHighlights(bot: DraftBotSpec): BotSecurityHig
   if (bot.workspace.mode === "direct") {
     out.push({ kind: "workspace_direct", severity: "danger" });
   }
+  const agentMode = bot.runtime.agent_mode?.trim();
+  if (agentMode) {
+    out.push({ kind: "agent_mode", severity: "warning", agentMode });
+  }
   if (bot.gates && bot.gates.length > 0) {
     out.push({ kind: "gates", severity: "warning", gateCount: bot.gates.length });
+  }
+  return out;
+}
+
+export type TaskSecurityHighlightKind =
+  | "workspace_direct"
+  | "permission_workspace_write"
+  | "permission_full_access";
+
+export interface TaskSecurityHighlight {
+  kind: TaskSecurityHighlightKind;
+  severity: "warning" | "danger";
+}
+
+export function getDraftTaskSecurityHighlights(task: DraftTaskItemSpec): TaskSecurityHighlight[] {
+  const grant = task.permission_grant;
+  if (!grant) return [];
+  const out: TaskSecurityHighlight[] = [];
+  if (grant.cli_permission === "full-access") {
+    out.push({ kind: "permission_full_access", severity: "danger" });
+  } else if (grant.cli_permission === "workspace-write") {
+    out.push({ kind: "permission_workspace_write", severity: "warning" });
+  }
+  if (grant.workspace_mode === "direct") {
+    out.push({ kind: "workspace_direct", severity: "danger" });
   }
   return out;
 }

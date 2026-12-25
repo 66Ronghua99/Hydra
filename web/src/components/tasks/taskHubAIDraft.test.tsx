@@ -28,6 +28,7 @@ import {
   computeDraftElapsedSec,
   defaultDraftTimeoutSec,
   getDraftBotSecurityHighlights,
+  getDraftTaskSecurityHighlights,
   shouldRefreshTasksOnEvent,
   upsertTaskHubDraftJob,
 } from "./tasksUtils.js";
@@ -483,6 +484,7 @@ describe("Issue #176 pure helpers & event classification", () => {
     expect(getDraftBotSecurityHighlights(safeBot)).toEqual([]);
 
     const riskyBot = makeBotSpec({
+      runtime: { cli: "agy", model: "gemini-4-neon", effort: "high", agent_mode: "yolo" },
       workspace: { mode: "direct" },
       permissions: {
         cli_permission: "full-access",
@@ -497,11 +499,32 @@ describe("Issue #176 pure helpers & event classification", () => {
     expect(highlights.map((h) => h.kind)).toEqual([
       "permission_full_access",
       "workspace_direct",
+      "agent_mode",
       "gates",
     ]);
     expect(highlights[0]?.severity).toBe("danger");
     expect(highlights[1]?.severity).toBe("danger");
-    expect(highlights[2]?.gateCount).toBe(1);
+    expect(highlights[2]?.agentMode).toBe("yolo");
+    expect(highlights[3]?.gateCount).toBe(1);
+
+    expect(
+      getDraftTaskSecurityHighlights({
+        type: "dev.code",
+        title: "Safe task",
+        permission_grant: { workspace_mode: "readonly", cli_permission: "read-only" },
+      })
+    ).toEqual([]);
+
+    expect(
+      getDraftTaskSecurityHighlights({
+        type: "dev.code",
+        title: "Risky task",
+        permission_grant: { workspace_mode: "direct", cli_permission: "full-access" },
+      })
+    ).toEqual([
+      { kind: "permission_full_access", severity: "danger" },
+      { kind: "workspace_direct", severity: "danger" },
+    ]);
   });
 });
 
@@ -609,6 +632,29 @@ describe("TaskHubDraftJobsStrip rendering & scope partitioning", () => {
     expect(html).not.toContain('data-testid="draft-job-card-j-else"');
     expect(html).toContain('data-testid="draft-jobs-other-scopes-hint"');
     expect(html).toContain("+1 active in other scopes");
+
+    // Nit 3: when other-scope jobs are purely historical (applied/failed/cancelled), do NOT say "active"
+    const historyOnlyHtml = renderToStaticMarkup(
+      <TaskHubDraftJobsStrip
+        jobs={[
+          makeDraftJob({ job_id: "j-here", scope_root: "/repo/hydra", status: "running" }),
+          makeDraftJob({
+            job_id: "j-hist",
+            scope_root: "/repo/other",
+            status: "completed",
+            applied_at: 1700000100,
+          }),
+        ]}
+        selectedScope="/repo/hydra"
+        onOpenProgress={() => {}}
+        onOpenPreview={() => {}}
+        onEditAndRetry={() => {}}
+        onCancelJob={() => {}}
+        onDismissJob={() => {}}
+      />
+    );
+    expect(historyOnlyHtml).toContain("+1 in other scopes");
+    expect(historyOnlyHtml).not.toContain("+1 active in other scopes");
   });
 
   it("renders zh-CN translations cleanly without hardcoded English statuses", () => {
@@ -791,6 +837,155 @@ describe("AIDraftTaskHubModal Compose, Progress, and Preview & Apply views", () 
     expect(html).toContain("TaskGroup has a dependency cycle");
     expect(html).toContain("worktree requires a git repository");
     expect(html).toContain('data-testid="draft-apply-btn" disabled=""');
+  });
+
+  it("[MF-1] renders task permission_grant, runtime_override, high-risk task security banner, and bot agent_mode security warning", () => {
+    const jobWithOverrides = makeDraftJob({
+      preview: {
+        summary: "Overrides security test",
+        bots: [
+          makeBotSpec({
+            id: "auto-bot",
+            name: "Auto Bot",
+            runtime: { cli: "agy", model: "gemini-4-neon", effort: "high", agent_mode: "autopilot" },
+            workspace: { mode: "readonly" },
+            permissions: {
+              cli_permission: "read-only",
+              emit_tasks: false,
+              notify_owner: true,
+              approval_on_start: false,
+              approval_on_complete: false,
+            },
+            gates: [],
+          }),
+        ],
+        task_group: {
+          title: "Override Group",
+          tasks: [
+            {
+              ref_id: "t-risky",
+              type: "dev.code",
+              title: "Deploy directly",
+              permission_grant: {
+                workspace_mode: "direct",
+                cli_permission: "full-access",
+                approval_on_complete: true,
+              },
+              runtime_override: {
+                model: "gemini-4-neon",
+                effort: "xhigh",
+              },
+            },
+          ],
+        },
+      },
+    });
+
+    const html = renderToStaticMarkup(
+      <AIDraftPreviewStep
+        job={jobWithOverrides}
+        loadingDetail={false}
+        loadError=""
+        applyError=""
+        applying={false}
+        isReadOnly={false}
+        trustBots={false}
+        dispatchKickoff={true}
+        onTrustBotsChange={() => {}}
+        onDispatchKickoffChange={() => {}}
+        onApply={() => {}}
+        onRefineAndRetry={() => {}}
+        onDismiss={() => {}}
+        onClose={() => {}}
+      />
+    );
+
+    // Bot agent_mode chip & security warning
+    expect(html).toContain('data-testid="draft-bot-agent-mode-auto-bot"');
+    expect(html).toContain("agent_mode: autopilot");
+    expect(html).toContain('data-testid="draft-bot-security-warning-auto-bot"');
+    expect(html).toContain('data-security-kind="agent_mode"');
+    expect(html).toContain("Agent mode: autopilot (may alter CLI approval behavior)");
+
+    // Task permission_grant & runtime_override & security warning banner
+    expect(html).toContain('data-testid="draft-task-security-warning-t-risky"');
+    expect(html).toContain("Task Permission Override — Review Carefully");
+    expect(html).toContain("HIGH PRIVILEGE: full-access");
+    expect(html).toContain("Direct workspace write (no worktree isolation)");
+    expect(html).toContain('data-testid="draft-task-grant-ws-t-risky"');
+    expect(html).toContain("grant ws: direct");
+    expect(html).toContain('data-testid="draft-task-grant-cli-t-risky"');
+    expect(html).toContain("grant cli: full-access");
+    expect(html).toContain('data-testid="draft-task-grant-approval-t-risky"');
+    expect(html).toContain("approval on complete");
+    expect(html).toContain('data-testid="draft-task-runtime-override-t-risky"');
+    expect(html).toContain("override: gemini-4-neon · xhigh");
+  });
+
+  it("[Nit 2] re-fetches full draft via get_taskhub_draft when apply_taskhub_draft fails due to disk drift", async () => {
+    const staleValidJob = makeDraftJob({ job_id: "thdraft-drift", validation_valid: true });
+    const driftedInvalidJob = makeDraftJob({
+      job_id: "thdraft-drift",
+      validation_valid: false,
+      validation: {
+        valid: false,
+        bot_conflicts: ["dev-bot"],
+        errors: ["Bot dev-bot already exists on disk"],
+      },
+    });
+
+    const rpc = vi.fn(async (_mid: string, action: string) => {
+      if (action === ActionApplyTaskHubDraft) {
+        return {
+          error: { code: "ERR_BAD_REQUEST", message: "draft validation failed: bot conflict" },
+        };
+      }
+      if (action === ActionGetTaskHubDraft) {
+        return { payload: { machine_id: "m-1", job: driftedInvalidJob } };
+      }
+      return { payload: {} };
+    });
+
+    const client = { rpc } as unknown as HydraClient;
+    const vault = {
+      isUnlocked: vi.fn(() => true),
+      signWriteEnvelope: vi.fn(async (_m: string, _a: string, payload: unknown) => ({ payload })),
+    } as unknown as VaultKeyManager;
+
+    const onJobUpdated = vi.fn();
+    const renderDriftModal = () =>
+      renderWithHarness(() =>
+        AIDraftTaskHubModal({
+          client,
+          vault,
+          machineId: "m-1",
+          isReadOnly: false,
+          scopes: SAMPLE_SCOPES,
+          draftJobs: [staleValidJob],
+          initialIntent: { kind: "preview", job: staleValidJob },
+          onClose: vi.fn(),
+          onJobUpdated,
+          onJobRemoved: vi.fn(),
+          onApplied: vi.fn(),
+          onRequestUnlock: vi.fn(),
+        })
+      );
+
+    let tree = renderDriftModal();
+    const previewEl = tree.props.children.props.children[3] as React.ReactElement<{
+      onApply: () => void;
+    }>;
+    previewEl.props.onApply();
+    await flushMicrotasks();
+    tree = renderDriftModal();
+
+    expect(rpc).toHaveBeenCalledWith("m-1", ActionGetTaskHubDraft, { job_id: "thdraft-drift" });
+    expect(onJobUpdated).toHaveBeenCalledWith(driftedInvalidJob);
+    const updatedPreviewEl = tree.props.children.props.children[3] as React.ReactElement<{
+      applyError: string;
+      job: TaskHubDraftJob;
+    }>;
+    expect(updatedPreviewEl.props.applyError).toContain("bot conflict");
   });
 
   it("AIDraftTaskHubModal interactive flow: starts signed draft -> transitions to progress -> auto-fetches preview on completion -> applies with trust_bots=false by default and true when toggled", async () => {
@@ -1123,6 +1318,65 @@ describe("Issue #176 UI Entry-Point Integration (zero regression)", () => {
       />
     );
     expect(botsReadOnlyHtml).toContain('data-testid="bots-ai-create-btn" disabled=""');
+
+    // Nit 3: offline state also disables coldstart-ai-* and bots-ai-create-btn with offline tooltip
+    const coldOfflineHtml = renderToStaticMarkup(
+      <ColdStartCard
+        targetScope="/repo/hydra"
+        copiedPrompt={false}
+        busyAction={false}
+        isOffline={true}
+        onCopyInitPrompt={() => {}}
+        onSignedAction={() => {}}
+        onOpenAICreate={() => {}}
+      />
+    );
+    expect(coldOfflineHtml).toContain('data-testid="coldstart-ai-workflow-btn" disabled=""');
+    expect(coldOfflineHtml).toContain('data-testid="coldstart-ai-bot-btn" disabled=""');
+    expect(coldOfflineHtml).toContain("Machine is offline");
+
+    const botsOfflineHtml = renderToStaticMarkup(
+      <GlobalBotsSection
+        bots={[
+          {
+            id: "b-1",
+            scope_root: "",
+            name: "Bot 1",
+            enabled: true,
+            trust_status: "trusted",
+            config_hash: "h1",
+            accepts: ["general.task"],
+            emits: [],
+            group_id: "g-1",
+            runtime: { cli: "agy" },
+            workspace: { mode: "none" },
+            permissions: {
+              cli_permission: "read-only",
+              emit_tasks: false,
+              notify_owner: true,
+              approval_on_start: false,
+              approval_on_complete: false,
+            },
+            max_concurrency: 1,
+            max_retries: 0,
+            max_hops: 3,
+            active_runs: 0,
+          },
+        ]}
+        hasAnyTasksOrGroups={true}
+        expandedOverride={true}
+        onToggleExpanded={() => {}}
+        copiedPrompt={false}
+        busyAction={false}
+        isOffline={true}
+        onCopyInitPrompt={() => {}}
+        onOpenMemory={() => {}}
+        onSignedAction={() => {}}
+        onOpenAICreate={() => {}}
+      />
+    );
+    expect(botsOfflineHtml).toContain('data-testid="bots-ai-create-btn" disabled=""');
+    expect(botsOfflineHtml).toContain("Machine is offline");
   });
 
   it("WorkflowGraphPanel empty state renders Create with AI alongside workflow-empty-new-task", () => {

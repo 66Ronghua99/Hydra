@@ -28,6 +28,7 @@ export interface ColdStartCardProps {
   copiedPrompt: boolean;
   busyAction: boolean;
   isReadOnly?: boolean;
+  isOffline?: boolean;
   onCopyInitPrompt: () => void;
   onSignedAction: (action: string, payload: unknown) => void | Promise<void>;
   onOpenAICreate?: (mode: "workflow" | "bot", scopeRoot: string) => void;
@@ -38,12 +39,19 @@ export function ColdStartCard({
   copiedPrompt,
   busyAction,
   isReadOnly = false,
+  isOffline = false,
   onCopyInitPrompt,
   onSignedAction,
   onOpenAICreate,
 }: ColdStartCardProps) {
   const { t, locale } = useTranslation();
   const starterPacks = getStarterPacks(locale);
+  const aiDisabled = busyAction || isReadOnly || isOffline;
+  const aiDisabledTooltip = isOffline
+    ? t("tasks.bots.aiOfflineTooltip")
+    : isReadOnly
+    ? t("tasks.bots.aiReadOnlyTooltip")
+    : undefined;
   const scopeDisplay = targetScope
     ? pathBaseName(targetScope, targetScope) || targetScope
     : t("common.global");
@@ -67,8 +75,8 @@ export function ColdStartCard({
             <button
               type="button"
               data-testid="coldstart-ai-workflow-btn"
-              disabled={busyAction || isReadOnly}
-              title={isReadOnly ? t("tasks.bots.aiReadOnlyTooltip") : undefined}
+              disabled={aiDisabled}
+              title={aiDisabledTooltip}
               onClick={() => onOpenAICreate("workflow", targetScope)}
               className="h-8 inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover px-3 text-xs font-semibold text-accent-fg disabled:opacity-50"
             >
@@ -78,8 +86,8 @@ export function ColdStartCard({
             <button
               type="button"
               data-testid="coldstart-ai-bot-btn"
-              disabled={busyAction || isReadOnly}
-              title={isReadOnly ? t("tasks.bots.aiReadOnlyTooltip") : undefined}
+              disabled={aiDisabled}
+              title={aiDisabledTooltip}
               onClick={() => onOpenAICreate("bot", targetScope)}
               className="h-8 inline-flex items-center gap-1.5 rounded-lg border border-accent-line bg-surface hover:bg-hover px-3 text-xs font-medium text-accent-text disabled:opacity-50"
             >
@@ -624,6 +632,7 @@ export interface GlobalBotsSectionProps {
   copiedPrompt: boolean;
   busyAction: boolean;
   isReadOnly?: boolean;
+  isOffline?: boolean;
   onCopyInitPrompt: () => void;
   onOpenMemory: (target: { scopeRoot: string; botId: string }) => void;
   onSignedAction: (action: string, payload: unknown) => void | Promise<void>;
@@ -641,6 +650,7 @@ export function GlobalBotsSection({
   copiedPrompt,
   busyAction,
   isReadOnly = false,
+  isOffline = false,
   onCopyInitPrompt,
   onOpenMemory,
   onSignedAction,
@@ -725,8 +735,14 @@ export function GlobalBotsSection({
             <button
               type="button"
               data-testid="bots-ai-create-btn"
-              disabled={busyAction || isReadOnly}
-              title={isReadOnly ? t("tasks.bots.aiReadOnlyTooltip") : undefined}
+              disabled={busyAction || isReadOnly || isOffline}
+              title={
+                isOffline
+                  ? t("tasks.bots.aiOfflineTooltip")
+                  : isReadOnly
+                  ? t("tasks.bots.aiReadOnlyTooltip")
+                  : undefined
+              }
               onClick={() => onOpenAICreate("workflow", "")}
               className="h-6 inline-flex items-center gap-1 rounded border border-accent-line bg-accent-subtle hover:opacity-90 px-2 text-[10.5px] font-medium text-accent-text disabled:opacity-50"
             >
@@ -769,6 +785,7 @@ export function GlobalBotsSection({
               copiedPrompt={copiedPrompt}
               busyAction={busyAction}
               isReadOnly={isReadOnly}
+              isOffline={isOffline}
               onCopyInitPrompt={onCopyInitPrompt}
               onSignedAction={onSignedAction}
               onOpenAICreate={onOpenAICreate}

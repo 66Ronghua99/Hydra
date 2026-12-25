@@ -438,6 +438,8 @@ export function AIDraftTaskHubModal({
       );
       if (resp.error || !resp.payload?.job) {
         setApplyError(resp.error?.message || t("tasks.aiDraft.preview.applyFailed"));
+        // Re-fetch full draft so stale green validation banner immediately updates with any disk-drift conflicts.
+        void fetchFullDraft(currentJob.job_id);
         return;
       }
       setLocalJob(resp.payload.job);
