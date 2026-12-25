@@ -11,6 +11,13 @@ import {
   evaluateTailscaleSwitchReadiness,
   runNetworkModeSwitch,
 } from "./components/NetworkModeSwitchModal";
+import {
+  computeWorkerConfigDiff,
+  reconcileDraftOnSnapshotRefresh,
+  runAgentRestartWithDirtyGuard,
+  runSaveWorkerConfig,
+  type WorkerConfigDraft,
+} from "./components/RoleDashboard";
 import { runLocalStandaloneSetup, runOneClickWorkerEnroll } from "./components/WelcomeWizard";
 import { en } from "./i18n/en";
 import {
@@ -1647,5 +1654,242 @@ describe("Hydra Desktop Companion v2 — State-Aware UI & Security Invariants", 
     expect(skipped).toBe(false);
     expect(skippedLocal).not.toHaveBeenCalled();
     expect(skippedSave).not.toHaveBeenCalled();
+  });
+
+  it("tracks dirty state, renders in-card allowed_roots Save/Discard bar, guards Refresh/Restart against silent loss, and guides post-save Agent restart (Issue #181)", async () => {
+    const workerSnap = makeSnapshot({
+      platform: "macos",
+      effective_mode: "worker",
+      effective_hub_url: "https://mac-mini.tail1234.ts.net",
+      pinned_workbench_url: "https://mac-mini.tail1234.ts.net",
+      config: {
+        config_exists: true,
+        config_path: "/Users/alice/.hydra/config.yaml",
+        hub_url: "https://mac-mini.tail1234.ts.net",
+        machine_id: "m-1",
+        machine_name: "Cory-MacBook",
+        owner_pubkey: "ed25519:abcd1234",
+        mode: "control",
+        allowed_roots: ["/Users/alice/projects"],
+        enabled_clis: ["agy"],
+        hub_transport_mode: "direct",
+        has_unrestricted_root: false,
+      },
+      service: {
+        manager: "launchd (user)",
+        installed: true,
+        running: true,
+        detail: "com.hydra.agent running",
+      },
+    });
+
+    // 1. Clean state hides dirty badges/bars and restart-required notice.
+    const cleanHtml = renderToStaticMarkup(
+      <App initialSnapshot={workerSnap} initialLocale="en" initialSettingsOpen />
+    );
+    expect(cleanHtml).not.toContain('data-testid="worker-config-dirty-banner"');
+    expect(cleanHtml).not.toContain('data-testid="allowed-roots-dirty-badge"');
+    expect(cleanHtml).not.toContain('data-testid="allowed-roots-dirty-bar"');
+    expect(cleanHtml).not.toContain('data-testid="agent-restart-required-banner"');
+    expect(cleanHtml).not.toContain('data-testid="unsaved-restart-confirm-modal"');
+
+    // 2. Adding a folder triggers dirty badges, per-root unsaved tag, in-card Save/Discard bar, and top worker banner.
+    const dirtyHtmlEn = renderToStaticMarkup(
+      <App
+        initialSnapshot={workerSnap}
+        initialLocale="en"
+        initialSettingsOpen
+        initialDraftAllowedRoots={["/Users/alice/projects", "/Users/alice/new-repo"]}
+      />
+    );
+    expect(dirtyHtmlEn).toContain('data-testid="worker-config-dirty-banner"');
+    expect(dirtyHtmlEn).toContain('data-testid="worker-dirty-banner-save-btn"');
+    expect(dirtyHtmlEn).toContain('data-testid="worker-dirty-banner-discard-btn"');
+    expect(dirtyHtmlEn).toContain('data-testid="settings-drawer-dirty-pill"');
+    expect(dirtyHtmlEn).toContain('data-testid="allowed-roots-dirty-badge"');
+    expect(dirtyHtmlEn).toContain('data-testid="allowed-root-unsaved-tag"');
+    expect(dirtyHtmlEn).toContain('data-testid="allowed-roots-dirty-bar"');
+    expect(dirtyHtmlEn).toContain('data-testid="allowed-roots-save-btn"');
+    expect(dirtyHtmlEn).toContain('data-testid="allowed-roots-discard-btn"');
+    expect(dirtyHtmlEn).toContain('data-testid="discard-worker-config-btn"');
+
+    // 3. Removing a folder also triggers dirty state cleanly in zh-CN.
+    const removedHtmlZh = renderToStaticMarkup(
+      <App
+        initialSnapshot={workerSnap}
+        initialLocale="zh-CN"
+        initialSettingsOpen
+        initialDraftAllowedRoots={[]}
+      />
+    );
+    expect(removedHtmlZh).toContain('data-testid="allowed-roots-dirty-bar"');
+    expect(removedHtmlZh).toContain("有未保存更改");
+    expect(removedHtmlZh).toContain("保存更改");
+    expect(removedHtmlZh).toContain("放弃改动");
+
+    // 4. Unsaved restart confirmation modal renders all 3 explicit choices (Save & Restart, Discard & Restart, Cancel).
+    const restartGuardHtml = renderToStaticMarkup(
+      <App
+        initialSnapshot={workerSnap}
+        initialLocale="zh-CN"
+        initialDraftAllowedRoots={["/Users/alice/projects", "/Users/alice/new-repo"]}
+        initialUnsavedRestartConfirmOpen
+      />
+    );
+    expect(restartGuardHtml).toContain('data-testid="unsaved-restart-confirm-modal"');
+    expect(restartGuardHtml).toContain('data-testid="unsaved-restart-save-btn"');
+    expect(restartGuardHtml).toContain("保存并重启 Agent");
+    expect(restartGuardHtml).toContain('data-testid="unsaved-restart-discard-btn"');
+    expect(restartGuardHtml).toContain("放弃改动并重启");
+    expect(restartGuardHtml).toContain('data-testid="unsaved-restart-cancel-btn"');
+
+    // 5. Post-save restart-required banner renders explicit guidance + one-click Restart Agent Now button.
+    const restartRequiredHtml = renderToStaticMarkup(
+      <App
+        initialSnapshot={workerSnap}
+        initialLocale="zh-CN"
+        initialSettingsOpen
+        initialRestartRequired
+      />
+    );
+    expect(restartRequiredHtml).toContain('data-testid="agent-restart-required-banner"');
+    expect(restartRequiredHtml).toContain('data-testid="restart-agent-now-btn"');
+    expect(restartRequiredHtml).toContain('data-testid="roots-restart-required-bar"');
+    expect(restartRequiredHtml).toContain('data-testid="roots-restart-agent-now-btn"');
+    expect(restartRequiredHtml).toContain("立即重启 Agent 服务");
+
+    // 6. Pure diff & refresh reconciliation logic: preserves dirty fields on snapshot refresh while syncing clean fields.
+    const baseline: WorkerConfigDraft = {
+      allowedRoots: ["/Users/alice/projects"],
+      enabledClis: ["agy"],
+      machineMode: "control",
+    };
+    const draftAdded: WorkerConfigDraft = {
+      allowedRoots: ["/Users/alice/projects", "/Users/alice/new-repo"],
+      enabledClis: ["agy"],
+      machineMode: "control",
+    };
+    const diffAdded = computeWorkerConfigDiff(draftAdded, baseline);
+    expect(diffAdded.rootsDirty).toBe(true);
+    expect(diffAdded.clisDirty).toBe(false);
+    expect(diffAdded.hasUnsavedChanges).toBe(true);
+    expect(diffAdded.needsAgentRestart).toBe(true);
+    expect(diffAdded.addedRoots).toEqual(["/Users/alice/new-repo"]);
+    expect(diffAdded.removedRoots).toEqual([]);
+
+    // Refresh arrives with stale allowed_roots + externally updated machineMode -> keeps dirty allowedRoots, syncs clean machineMode!
+    const refreshed = reconcileDraftOnSnapshotRefresh({
+      draft: draftAdded,
+      baseline,
+      incoming: {
+        allowedRoots: ["/Users/alice/projects"],
+        enabledClis: ["agy", "codex"],
+        machineMode: "readonly",
+      },
+    });
+    expect(refreshed.preservedDirtyFields).toBe(true);
+    expect(refreshed.nextDraft.allowedRoots).toEqual([
+      "/Users/alice/projects",
+      "/Users/alice/new-repo",
+    ]);
+    expect(refreshed.nextDraft.enabledClis).toEqual(["agy", "codex"]);
+    expect(refreshed.nextDraft.machineMode).toBe("readonly");
+
+    // 7. Pure save helper: blocks forbidden root (`/` / `C:\`), and flags `needsRestart` when allowed_roots or enabled_clis change.
+    const blockedSave = await runSaveWorkerConfig({
+      draft: { ...baseline, allowedRoots: ["/"] },
+      baseline,
+      platform: "macos",
+      t: en,
+    });
+    expect(blockedSave.ok).toBe(false);
+    expect(blockedSave.error).toContain("forbidden");
+
+    const okSave = await runSaveWorkerConfig({
+      draft: draftAdded,
+      baseline,
+      platform: "macos",
+      t: en,
+      updateFn: async (patch) => ({
+        ...workerSnap.config,
+        allowed_roots: patch.allowed_roots ?? [],
+        enabled_clis: patch.enabled_clis ?? [],
+        mode: patch.mode ?? "control",
+      }),
+    });
+    expect(okSave.ok).toBe(true);
+    expect(okSave.needsRestart).toBe(true);
+    expect(okSave.notice).toContain("Restart agent-server");
+
+    // 8. Pure guarded restart helper:
+    //    - macOS/Linux Save & Restart saves FIRST, then restarts user service.
+    const order: string[] = [];
+    const macSaveRestart = await runAgentRestartWithDirtyGuard({
+      decision: "save_and_restart",
+      draft: draftAdded,
+      baseline,
+      isManaged: false,
+      platform: "macos",
+      t: en,
+      updateFn: async (patch) => {
+        order.push("save");
+        return {
+          ...workerSnap.config,
+          allowed_roots: patch.allowed_roots ?? [],
+          enabled_clis: patch.enabled_clis ?? [],
+          mode: patch.mode ?? "control",
+        };
+      },
+      restartUserServiceFn: async (action) => {
+        order.push(`user_svc:${action}`);
+        return { manager: "launchd", installed: true, running: true, detail: "restarted" };
+      },
+    });
+    expect(macSaveRestart.ok).toBe(true);
+    expect(macSaveRestart.restarted).toBe(true);
+    expect(macSaveRestart.needsRestartAfter).toBe(false);
+    expect(order).toEqual(["save", "user_svc:restart"]);
+
+    //    - Windows managed Discard & Restart skips save, calls manageManagedProcess("agent", "restart").
+    const winUpdateSpy = vi.fn();
+    const winRestartSpy = vi.fn(async () => ({
+      role: "agent",
+      state: "running",
+      pid: 7777,
+      restart_count: 1,
+      last_error: "",
+      log_path: "C:\\Users\\alice\\.hydra\\logs\\agent-server.log",
+      binary_path: "C:\\Program Files\\Hydra\\hydra-agent-server.exe",
+    }));
+    const winDiscardRestart = await runAgentRestartWithDirtyGuard({
+      decision: "discard_and_restart",
+      draft: draftAdded,
+      baseline,
+      isManaged: true,
+      platform: "windows",
+      t: en,
+      updateFn: winUpdateSpy,
+      restartManagedFn: winRestartSpy,
+    });
+    expect(winDiscardRestart.ok).toBe(true);
+    expect(winDiscardRestart.discarded).toBe(true);
+    expect(winDiscardRestart.restarted).toBe(true);
+    expect(winUpdateSpy).not.toHaveBeenCalled();
+    expect(winRestartSpy).toHaveBeenCalledWith("agent", "restart");
+
+    //    - Save & Restart fails closed if forbidden root is present (never restarts!).
+    const blockedRestartSpy = vi.fn();
+    const blockedSaveRestart = await runAgentRestartWithDirtyGuard({
+      decision: "save_and_restart",
+      draft: { ...baseline, allowedRoots: ["C:\\"] },
+      baseline,
+      isManaged: true,
+      platform: "windows",
+      t: en,
+      restartManagedFn: blockedRestartSpy,
+    });
+    expect(blockedSaveRestart.ok).toBe(false);
+    expect(blockedSaveRestart.restarted).toBe(false);
+    expect(blockedRestartSpy).not.toHaveBeenCalled();
   });
 });

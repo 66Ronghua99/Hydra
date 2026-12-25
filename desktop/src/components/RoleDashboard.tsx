@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { DesktopMessages } from "../i18n/en";
 import {
   allCodingClisMissing,
@@ -24,16 +24,287 @@ import {
   syncSkills,
   toggleMachineMode,
   updateAgentConfig,
+  type AgentConfigPatch,
+  type AgentConfigSummary,
   type ApplyUpdateResult,
   type CompanionUpdateChannel,
   type EffectiveCompanionMode,
   type EnvironmentSnapshot,
   type HubNetworkMode,
+  type ManagedProcessStatus,
+  type ServiceStatus,
   type UpdateCheckResult,
 } from "../utils/tauriApi";
 import { UpdateCard } from "./UpdateCard";
 
 const ALL_CLIS = ["agy", "codex", "omp", "kimi-code"] as const;
+
+export interface WorkerConfigDraft {
+  allowedRoots: string[];
+  enabledClis: string[];
+  machineMode: "control" | "readonly";
+}
+
+export interface WorkerConfigDiff {
+  rootsDirty: boolean;
+  clisDirty: boolean;
+  modeDirty: boolean;
+  hasUnsavedChanges: boolean;
+  needsAgentRestart: boolean;
+  addedRoots: string[];
+  removedRoots: string[];
+}
+
+export function normalizeWorkerConfigDraft(cfg: {
+  allowed_roots: string[];
+  enabled_clis: string[];
+  mode: string;
+}): WorkerConfigDraft {
+  return {
+    allowedRoots: [...cfg.allowed_roots],
+    enabledClis: [...cfg.enabled_clis],
+    machineMode: cfg.mode === "control" ? "control" : "readonly",
+  };
+}
+
+function canonicalUniqueStrings(items: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of items) {
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+/**
+ * Computes exact dirty state between the user's in-progress edits and the last synced
+ * `config.yaml` snapshot (`Issue #181`). Uses set-level comparison for `allowed_roots`
+ * and `enabled_clis` so removing and re-adding the same entry returns cleanly to non-dirty.
+ */
+export function computeWorkerConfigDiff(
+  draft: WorkerConfigDraft,
+  baseline: WorkerConfigDraft
+): WorkerConfigDiff {
+  const draftRoots = canonicalUniqueStrings(draft.allowedRoots);
+  const baseRoots = canonicalUniqueStrings(baseline.allowedRoots);
+  const draftRootSet = new Set(draftRoots);
+  const baseRootSet = new Set(baseRoots);
+
+  const addedRoots = draftRoots.filter((r) => !baseRootSet.has(r));
+  const removedRoots = baseRoots.filter((r) => !draftRootSet.has(r));
+  const rootsDirty = addedRoots.length > 0 || removedRoots.length > 0;
+
+  const draftClis = canonicalUniqueStrings(draft.enabledClis);
+  const baseClis = canonicalUniqueStrings(baseline.enabledClis);
+  const draftCliSet = new Set(draftClis);
+  const baseCliSet = new Set(baseClis);
+  const clisDirty =
+    draftClis.some((c) => !baseCliSet.has(c)) || baseClis.some((c) => !draftCliSet.has(c));
+
+  const modeDirty = draft.machineMode !== baseline.machineMode;
+  const hasUnsavedChanges = rootsDirty || clisDirty || modeDirty;
+  const needsAgentRestart = rootsDirty || clisDirty;
+
+  return {
+    rootsDirty,
+    clisDirty,
+    modeDirty,
+    hasUnsavedChanges,
+    needsAgentRestart,
+    addedRoots,
+    removedRoots,
+  };
+}
+
+/**
+ * Reconciles local editor draft when a refreshed `EnvironmentSnapshot` arrives (`Issue #181`):
+ * any field that is currently dirty is preserved untouched instead of being silently overwritten,
+ * while clean fields sync to the latest server/disk truth.
+ */
+export function reconcileDraftOnSnapshotRefresh(params: {
+  draft: WorkerConfigDraft;
+  baseline: WorkerConfigDraft;
+  incoming: WorkerConfigDraft;
+}): {
+  nextDraft: WorkerConfigDraft;
+  nextBaseline: WorkerConfigDraft;
+  preservedDirtyFields: boolean;
+} {
+  const diff = computeWorkerConfigDiff(params.draft, params.baseline);
+  const nextDraft: WorkerConfigDraft = {
+    allowedRoots: diff.rootsDirty ? [...params.draft.allowedRoots] : [...params.incoming.allowedRoots],
+    enabledClis: diff.clisDirty ? [...params.draft.enabledClis] : [...params.incoming.enabledClis],
+    machineMode: diff.modeDirty ? params.draft.machineMode : params.incoming.machineMode,
+  };
+  return {
+    nextDraft,
+    nextBaseline: {
+      allowedRoots: [...params.incoming.allowedRoots],
+      enabledClis: [...params.incoming.enabledClis],
+      machineMode: params.incoming.machineMode,
+    },
+    preservedDirtyFields: diff.hasUnsavedChanges,
+  };
+}
+
+export interface SaveWorkerConfigParams {
+  draft: WorkerConfigDraft;
+  baseline: WorkerConfigDraft;
+  platform: string;
+  t: DesktopMessages;
+  updateFn?: (patch: AgentConfigPatch) => Promise<AgentConfigSummary>;
+}
+
+export interface SaveWorkerConfigOutcome {
+  ok: boolean;
+  updated: AgentConfigSummary | null;
+  needsRestart: boolean;
+  notice: string;
+  error: string | null;
+}
+
+/**
+ * Pure, testable Worker config save helper (`Issue #181`): enforces forbidden workspace root
+ * guardrails before IPC, persists via `updateAgentConfig`, and signals when `agent-server`
+ * requires a restart (`allowed_roots` or `enabled_clis` modified).
+ */
+export async function runSaveWorkerConfig(
+  params: SaveWorkerConfigParams
+): Promise<SaveWorkerConfigOutcome> {
+  const { draft, baseline, platform, t } = params;
+  if (draft.allowedRoots.some((r) => isForbiddenWorkspaceRoot(r, platform))) {
+    return {
+      ok: false,
+      updated: null,
+      needsRestart: false,
+      notice: "",
+      error: t.config.rootSlashWarning,
+    };
+  }
+  const diff = computeWorkerConfigDiff(draft, baseline);
+  const updateFn = params.updateFn ?? updateAgentConfig;
+  const updated = await updateFn({
+    mode: draft.machineMode,
+    allowed_roots: draft.allowedRoots,
+    enabled_clis: draft.enabledClis,
+  });
+  return {
+    ok: true,
+    updated,
+    needsRestart: diff.needsAgentRestart,
+    notice: diff.needsAgentRestart ? t.config.savedRestartRequiredNotice : t.config.savedNotice,
+    error: null,
+  };
+}
+
+export interface AgentRestartWithDirtyGuardParams {
+  decision: "save_and_restart" | "discard_and_restart" | "restart_clean";
+  draft: WorkerConfigDraft;
+  baseline: WorkerConfigDraft;
+  isManaged: boolean;
+  platform: string;
+  t: DesktopMessages;
+  updateFn?: (patch: AgentConfigPatch) => Promise<AgentConfigSummary>;
+  restartManagedFn?: (
+    role: "hub" | "agent",
+    action: "start" | "stop" | "restart"
+  ) => Promise<ManagedProcessStatus>;
+  restartUserServiceFn?: (action: "start" | "stop" | "restart") => Promise<ServiceStatus>;
+}
+
+export interface AgentRestartWithDirtyGuardOutcome {
+  ok: boolean;
+  saved: AgentConfigSummary | null;
+  discarded: boolean;
+  restarted: boolean;
+  needsRestartAfter: boolean;
+  notice: string;
+  error: string | null;
+}
+
+/**
+ * Orchestrates Agent restart with explicit dirty-state handling (`Issue #181`):
+ * - `save_and_restart`: validates & saves config first; only restarts if save succeeds.
+ * - `discard_and_restart`: explicitly discards unsaved draft and restarts Agent.
+ * - `restart_clean`: restarts Agent when no unsaved changes exist (e.g. post-save one-click restart).
+ */
+export async function runAgentRestartWithDirtyGuard(
+  params: AgentRestartWithDirtyGuardParams
+): Promise<AgentRestartWithDirtyGuardOutcome> {
+  const { decision, draft, baseline, isManaged, platform, t } = params;
+  const restartManagedFn = params.restartManagedFn ?? manageManagedProcess;
+  const restartUserServiceFn = params.restartUserServiceFn ?? manageUserService;
+
+  let saved: AgentConfigSummary | null = null;
+  if (decision === "save_and_restart") {
+    let saveRes: SaveWorkerConfigOutcome;
+    try {
+      saveRes = await runSaveWorkerConfig({
+        draft,
+        baseline,
+        platform,
+        t,
+        updateFn: params.updateFn,
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        saved: null,
+        discarded: false,
+        restarted: false,
+        needsRestartAfter: false,
+        notice: "",
+        error: String(err),
+      };
+    }
+    if (!saveRes.ok || !saveRes.updated) {
+      return {
+        ok: false,
+        saved: null,
+        discarded: false,
+        restarted: false,
+        needsRestartAfter: false,
+        notice: "",
+        error: saveRes.error || "Failed to save worker config",
+      };
+    }
+    saved = saveRes.updated;
+  }
+
+  try {
+    if (isManaged) {
+      await restartManagedFn("agent", "restart");
+    } else {
+      await restartUserServiceFn("restart");
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      saved,
+      discarded: false,
+      restarted: false,
+      needsRestartAfter: saved !== null,
+      notice: "",
+      error: String(err),
+    };
+  }
+
+  return {
+    ok: true,
+    saved,
+    discarded: decision === "discard_and_restart",
+    restarted: true,
+    needsRestartAfter: false,
+    notice:
+      decision === "save_and_restart"
+        ? t.config.savedAndRestartedNotice
+        : `${t.dashboard.serviceActionDone} restart`,
+    error: null,
+  };
+}
 
 const WINDOWS_CLI_INSTALL_GUIDES: Array<{ id: (typeof ALL_CLIS)[number]; command: string }> = [
   { id: "codex", command: "npm install -g @openai/codex" },
@@ -53,9 +324,14 @@ export interface RoleDashboardProps {
   onOpenWizard: (branch?: "choose" | "local" | "worker" | "hub") => void;
   onRefresh: () => Promise<void>;
   onBanner: (kind: "ok" | "error", text: string) => void;
+  onDirtyStateChange?: (dirty: boolean) => void;
   initialSettingsOpen?: boolean;
   initialUpdateCheck?: UpdateCheckResult | null;
   initialApplyResult?: ApplyUpdateResult | null;
+  initialDraftAllowedRoots?: string[];
+  initialDraftEnabledClis?: string[];
+  initialRestartRequired?: boolean;
+  initialUnsavedRestartConfirmOpen?: boolean;
 }
 
 export function RoleDashboard({
@@ -69,9 +345,14 @@ export function RoleDashboard({
   onOpenWizard,
   onRefresh,
   onBanner,
+  onDirtyStateChange,
   initialSettingsOpen = false,
   initialUpdateCheck = null,
   initialApplyResult = null,
+  initialDraftAllowedRoots,
+  initialDraftEnabledClis,
+  initialRestartRequired = false,
+  initialUnsavedRestartConfirmOpen = false,
 }: RoleDashboardProps) {
   const [settingsOpen, setSettingsOpen] = useState(initialSettingsOpen);
   const [channel, setChannel] = useState<CompanionUpdateChannel>(
@@ -83,25 +364,88 @@ export function RoleDashboard({
     snapshot.companion_prefs?.pinned_hub_url ?? effectiveHubUrl
   );
 
-  const [allowedRoots, setAllowedRoots] = useState<string[]>(snapshot.config.allowed_roots);
-  const [enabledClis, setEnabledClis] = useState<string[]>(snapshot.config.enabled_clis);
+  const initialBaseline = normalizeWorkerConfigDraft(snapshot.config);
+  const [baselineConfig, setBaselineConfig] = useState<WorkerConfigDraft>(initialBaseline);
+  const baselineRef = useRef<WorkerConfigDraft>(initialBaseline);
+
+  const [allowedRoots, setAllowedRoots] = useState<string[]>(
+    initialDraftAllowedRoots ?? initialBaseline.allowedRoots
+  );
+  const [enabledClis, setEnabledClis] = useState<string[]>(
+    initialDraftEnabledClis ?? initialBaseline.enabledClis
+  );
   const [machineMode, setMachineMode] = useState<"control" | "readonly">(
-    snapshot.config.mode === "control" ? "control" : "readonly"
+    initialBaseline.machineMode
+  );
+  const draftRef = useRef<WorkerConfigDraft>({
+    allowedRoots,
+    enabledClis,
+    machineMode,
+  });
+  draftRef.current = { allowedRoots, enabledClis, machineMode };
+
+  const [restartRequired, setRestartRequired] = useState<boolean>(initialRestartRequired);
+  const [unsavedRestartConfirmOpen, setUnsavedRestartConfirmOpen] = useState<boolean>(
+    initialUnsavedRestartConfirmOpen
   );
   const [skillsOutput, setSkillsOutput] = useState("");
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
+  const workerConfigDiff = useMemo(
+    () => computeWorkerConfigDiff({ allowedRoots, enabledClis, machineMode }, baselineConfig),
+    [allowedRoots, enabledClis, machineMode, baselineConfig]
+  );
+  const addedRootSet = useMemo(
+    () => new Set(workerConfigDiff.addedRoots),
+    [workerConfigDiff.addedRoots]
+  );
+
   useEffect(() => {
-    setAllowedRoots(snapshot.config.allowed_roots);
-    setEnabledClis(snapshot.config.enabled_clis);
-    setMachineMode(snapshot.config.mode === "control" ? "control" : "readonly");
+    onDirtyStateChange?.(workerConfigDiff.hasUnsavedChanges);
+  }, [workerConfigDiff.hasUnsavedChanges, onDirtyStateChange]);
+
+  useEffect(() => {
+    return () => {
+      onDirtyStateChange?.(false);
+    };
+  }, [onDirtyStateChange]);
+
+  const firstSnapshotEffectRef = useRef(true);
+  useEffect(() => {
+    if (firstSnapshotEffectRef.current) {
+      firstSnapshotEffectRef.current = false;
+      return;
+    }
+    const incoming = normalizeWorkerConfigDraft(snapshot.config);
+    const reconciled = reconcileDraftOnSnapshotRefresh({
+      draft: draftRef.current,
+      baseline: baselineRef.current,
+      incoming,
+    });
+    baselineRef.current = reconciled.nextBaseline;
+    setBaselineConfig(reconciled.nextBaseline);
+    setAllowedRoots(reconciled.nextDraft.allowedRoots);
+    setEnabledClis(reconciled.nextDraft.enabledClis);
+    setMachineMode(reconciled.nextDraft.machineMode);
     setChannel(
       (snapshot.companion_prefs?.update_channel as CompanionUpdateChannel) || "auto"
     );
     setMirrorUrl(snapshot.companion_prefs?.update_mirror_url ?? "");
     setLauncherUrlInput(snapshot.companion_prefs?.pinned_hub_url ?? effectiveHubUrl);
   }, [snapshot, effectiveHubUrl]);
+
+  useEffect(() => {
+    if (!unsavedRestartConfirmOpen || typeof window === "undefined") return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape" && busyAction === null) {
+        ev.preventDefault();
+        setUnsavedRestartConfirmOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [unsavedRestartConfirmOpen, busyAction]);
 
   const isManaged = Boolean(snapshot.managed_mode || snapshot.platform === "windows");
   const agentBin = getBinaryCheck(snapshot, "agent-server");
@@ -136,7 +480,25 @@ export function RoleDashboard({
     }
   };
 
+  const applySyncedWorkerConfig = (cfg: {
+    allowed_roots: string[];
+    enabled_clis: string[];
+    mode: string;
+  }) => {
+    const synced = normalizeWorkerConfigDraft(cfg);
+    baselineRef.current = synced;
+    draftRef.current = synced;
+    setBaselineConfig(synced);
+    setAllowedRoots(synced.allowedRoots);
+    setEnabledClis(synced.enabledClis);
+    setMachineMode(synced.machineMode);
+  };
+
   const handleServiceAction = async (action: "start" | "stop" | "restart") => {
+    if (action === "restart" && workerConfigDiff.hasUnsavedChanges) {
+      setUnsavedRestartConfirmOpen(true);
+      return;
+    }
     setBusyAction(action);
     try {
       if (isManaged) {
@@ -144,8 +506,48 @@ export function RoleDashboard({
       } else {
         await manageUserService(action);
       }
+      if (action === "restart") {
+        setRestartRequired(false);
+      }
       await onRefresh();
       onBanner("ok", `${t.dashboard.serviceActionDone} ${action}`);
+    } catch (err) {
+      onBanner("error", String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleUnsavedRestartDecision = async (
+    decision: "save_and_restart" | "discard_and_restart"
+  ) => {
+    setBusyAction(decision);
+    try {
+      const outcome = await runAgentRestartWithDirtyGuard({
+        decision,
+        draft: draftRef.current,
+        baseline: baselineRef.current,
+        isManaged,
+        platform: snapshot.platform,
+        t,
+      });
+      if (outcome.saved) {
+        applySyncedWorkerConfig(outcome.saved);
+      } else if (outcome.discarded) {
+        applySyncedWorkerConfig(snapshot.config);
+      }
+      if (!outcome.ok) {
+        if (outcome.needsRestartAfter) {
+          setRestartRequired(true);
+          setUnsavedRestartConfirmOpen(false);
+        }
+        onBanner("error", outcome.error || "Failed to restart agent service");
+        return;
+      }
+      setUnsavedRestartConfirmOpen(false);
+      setRestartRequired(false);
+      await onRefresh();
+      onBanner("ok", outcome.notice);
     } catch (err) {
       onBanner("error", String(err));
     } finally {
@@ -211,7 +613,10 @@ export function RoleDashboard({
     setBusyAction("toggle_mode");
     try {
       const updated = await toggleMachineMode();
-      setMachineMode(updated.mode === "control" ? "control" : "readonly");
+      const nextMode: "control" | "readonly" = updated.mode === "control" ? "control" : "readonly";
+      baselineRef.current = { ...baselineRef.current, machineMode: nextMode };
+      setBaselineConfig((prev) => ({ ...prev, machineMode: nextMode }));
+      setMachineMode(nextMode);
       await onRefresh();
     } catch (err) {
       onBanner("error", String(err));
@@ -244,6 +649,7 @@ export function RoleDashboard({
     setBusyAction("install_agent_svc");
     try {
       const res = await installAgentService();
+      setRestartRequired(false);
       await onRefresh();
       onBanner("ok", res.detail);
     } catch (err) {
@@ -338,19 +744,30 @@ export function RoleDashboard({
     }
   };
 
+  const handleDiscardWorkerConfig = () => {
+    applySyncedWorkerConfig(snapshot.config);
+    onBanner("ok", t.config.discardedNotice);
+  };
+
   const handleSaveWorkerConfig = async () => {
     setBusyAction("save_worker_cfg");
     try {
-      const updated = await updateAgentConfig({
-        mode: machineMode,
-        allowed_roots: allowedRoots,
-        enabled_clis: enabledClis,
+      const res = await runSaveWorkerConfig({
+        draft: draftRef.current,
+        baseline: baselineRef.current,
+        platform: snapshot.platform,
+        t,
       });
-      setAllowedRoots(updated.allowed_roots);
-      setEnabledClis(updated.enabled_clis);
-      setMachineMode(updated.mode === "control" ? "control" : "readonly");
+      if (!res.ok || !res.updated) {
+        onBanner("error", res.error || "Failed to save worker config");
+        return;
+      }
+      applySyncedWorkerConfig(res.updated);
+      if (res.needsRestart) {
+        setRestartRequired(true);
+      }
       await onRefresh();
-      onBanner("ok", t.config.savedNotice);
+      onBanner("ok", res.notice);
     } catch (err) {
       onBanner("error", String(err));
     } finally {
@@ -875,6 +1292,73 @@ export function RoleDashboard({
               </span>
             </div>
           )}
+          {workerConfigDiff.hasUnsavedChanges && (
+            <div
+              className="config-action-bar config-action-bar-dirty"
+              role="status"
+              data-testid="worker-config-dirty-banner"
+            >
+              <span className="config-action-bar-text">
+                <strong>{t.config.unsavedBadge}:</strong> {t.config.unsavedWorkerBanner}
+              </span>
+              <div className="row-actions">
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={busyAction !== null}
+                  onClick={() => void handleSaveWorkerConfig()}
+                  data-testid="worker-dirty-banner-save-btn"
+                >
+                  {busyAction === "save_worker_cfg"
+                    ? t.config.savingConfigBtn
+                    : t.config.saveChangesBtn}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={busyAction !== null}
+                  onClick={handleDiscardWorkerConfig}
+                  data-testid="worker-dirty-banner-discard-btn"
+                >
+                  {t.config.discardChangesBtn}
+                </button>
+              </div>
+            </div>
+          )}
+          {restartRequired && (
+            <div
+              className="config-action-bar config-action-bar-restart"
+              role="status"
+              data-testid="agent-restart-required-banner"
+            >
+              <span className="config-action-bar-text">{t.config.restartRequiredBanner}</span>
+              <div className="row-actions">
+                {isManaged || snapshot.service.installed ? (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleServiceAction("restart")}
+                    data-testid="restart-agent-now-btn"
+                  >
+                    {busyAction === "restart"
+                      ? t.config.restartingAgentBtn
+                      : t.config.restartAgentNowBtn}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleRegisterAgentService()}
+                    data-testid="restart-agent-now-btn"
+                  >
+                    {t.dashboard.installService}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
           <p className="muted">
             {isManaged
               ? snapshot.agent_managed?.pid
@@ -994,7 +1478,14 @@ export function RoleDashboard({
         onClick={() => setSettingsOpen((v) => !v)}
         data-testid="settings-drawer-toggle"
       >
-        <span>{t.dashboard.settingsDrawerToggle}</span>
+        <span className="drawer-toggle-label">
+          <span>{t.dashboard.settingsDrawerToggle}</span>
+          {hasWorkerOnHost && workerConfigDiff.hasUnsavedChanges && (
+            <span className="pill pill-warn" data-testid="settings-drawer-dirty-pill">
+              {t.config.unsavedBadge}
+            </span>
+          )}
+        </span>
         <span>{settingsOpen ? "▴" : "▾"}</span>
       </button>
 
@@ -1028,8 +1519,15 @@ export function RoleDashboard({
 
           {/* 2. Worker workspace roots, CLIs & skills */}
           {hasWorkerOnHost && (
-            <div className="drawer-section">
-              <h3>{t.config.rootsTitle}</h3>
+            <div className="drawer-section" data-testid="allowed-roots-section">
+              <div className="section-header-row">
+                <h3>{t.config.rootsTitle}</h3>
+                {workerConfigDiff.rootsDirty && (
+                  <span className="pill pill-warn" data-testid="allowed-roots-dirty-badge">
+                    {t.config.unsavedBadge}
+                  </span>
+                )}
+              </div>
               <p className="muted">{t.config.rootsDesc}</p>
               {snapshot.config.has_unrestricted_root && (
                 <div className="alert alert-danger">{t.config.rootSlashWarning}</div>
@@ -1040,11 +1538,19 @@ export function RoleDashboard({
                 ) : (
                   allowedRoots.map((r) => (
                     <li key={r} className="root-item">
-                      <code>{r}</code>
+                      <span className="root-item-label">
+                        <code>{r}</code>
+                        {addedRootSet.has(r.trim()) && (
+                          <span className="pill pill-warn" data-testid="allowed-root-unsaved-tag">
+                            {t.config.unsavedRootTag}
+                          </span>
+                        )}
+                      </span>
                       <button
                         type="button"
                         className="btn btn-secondary"
                         onClick={() => setAllowedRoots(allowedRoots.filter((x) => x !== r))}
+                        data-testid={`remove-root-btn-${r}`}
                       >
                         {t.config.remove}
                       </button>
@@ -1052,11 +1558,92 @@ export function RoleDashboard({
                   ))
                 )}
               </ul>
-              <button type="button" className="btn btn-secondary" onClick={handleAddFolder}>
-                {t.config.addFolder}
-              </button>
+              <div className="row-actions">
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={handleAddFolder}
+                  data-testid="add-root-folder-btn"
+                >
+                  {t.config.addFolder}
+                </button>
+              </div>
 
-              <h3>{t.config.clisTitle}</h3>
+              {workerConfigDiff.rootsDirty && (
+                <div
+                  className="config-action-bar config-action-bar-dirty"
+                  role="status"
+                  data-testid="allowed-roots-dirty-bar"
+                >
+                  <span className="config-action-bar-text">{t.config.unsavedRootsHint}</span>
+                  <div className="row-actions">
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={busyAction !== null}
+                      onClick={() => void handleSaveWorkerConfig()}
+                      data-testid="allowed-roots-save-btn"
+                    >
+                      {busyAction === "save_worker_cfg"
+                        ? t.config.savingConfigBtn
+                        : t.config.saveChangesBtn}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      disabled={busyAction !== null}
+                      onClick={handleDiscardWorkerConfig}
+                      data-testid="allowed-roots-discard-btn"
+                    >
+                      {t.config.discardChangesBtn}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {restartRequired && (
+                <div
+                  className="config-action-bar config-action-bar-restart"
+                  role="status"
+                  data-testid="roots-restart-required-bar"
+                >
+                  <span className="config-action-bar-text">{t.config.restartRequiredBanner}</span>
+                  <div className="row-actions">
+                    {isManaged || snapshot.service.installed ? (
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        disabled={busyAction !== null}
+                        onClick={() => void handleServiceAction("restart")}
+                        data-testid="roots-restart-agent-now-btn"
+                      >
+                        {busyAction === "restart"
+                          ? t.config.restartingAgentBtn
+                          : t.config.restartAgentNowBtn}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        disabled={busyAction !== null}
+                        onClick={() => void handleRegisterAgentService()}
+                        data-testid="roots-restart-agent-now-btn"
+                      >
+                        {t.dashboard.installService}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              <div className="section-header-row" style={{ marginTop: 12 }}>
+                <h3>{t.config.clisTitle}</h3>
+                {workerConfigDiff.clisDirty && (
+                  <span className="pill pill-warn" data-testid="enabled-clis-dirty-badge">
+                    {t.config.unsavedBadge}
+                  </span>
+                )}
+              </div>
               <div className="cli-checks">
                 {ALL_CLIS.map((cli) => (
                   <label key={cli} className="checkbox-row">
@@ -1080,9 +1667,23 @@ export function RoleDashboard({
                   className="btn btn-primary"
                   disabled={busyAction !== null}
                   onClick={() => void handleSaveWorkerConfig()}
+                  data-testid="save-worker-config-btn"
                 >
-                  {t.config.saveConfig}
+                  {busyAction === "save_worker_cfg"
+                    ? t.config.savingConfigBtn
+                    : t.config.saveConfig}
                 </button>
+                {workerConfigDiff.hasUnsavedChanges && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={busyAction !== null}
+                    onClick={handleDiscardWorkerConfig}
+                    data-testid="discard-worker-config-btn"
+                  >
+                    {t.config.discardChangesBtn}
+                  </button>
+                )}
                 <button
                   type="button"
                   className="btn btn-secondary"
@@ -1220,6 +1821,68 @@ export function RoleDashboard({
             </div>
           </div>
         </section>
+      )}
+
+      {unsavedRestartConfirmOpen && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="unsaved-restart-title"
+          data-testid="unsaved-restart-confirm-modal"
+          onClick={() => {
+            if (busyAction === null) setUnsavedRestartConfirmOpen(false);
+          }}
+        >
+          <div className="modal-sheet" onClick={(ev) => ev.stopPropagation()}>
+            <div className="modal-header">
+              <strong id="unsaved-restart-title">{t.config.restartGuardTitle}</strong>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={busyAction !== null}
+                onClick={() => setUnsavedRestartConfirmOpen(false)}
+                aria-label={t.close}
+              >
+                {t.close}
+              </button>
+            </div>
+            <p className="muted">{t.config.restartGuardDesc}</p>
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={busyAction !== null}
+                onClick={() => setUnsavedRestartConfirmOpen(false)}
+                data-testid="unsaved-restart-cancel-btn"
+              >
+                {t.config.restartGuardCancelBtn}
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={busyAction !== null}
+                onClick={() => void handleUnsavedRestartDecision("discard_and_restart")}
+                data-testid="unsaved-restart-discard-btn"
+              >
+                {busyAction === "discard_and_restart"
+                  ? t.config.restartingAgentBtn
+                  : t.config.restartGuardDiscardBtn}
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={busyAction !== null}
+                onClick={() => void handleUnsavedRestartDecision("save_and_restart")}
+                data-testid="unsaved-restart-save-btn"
+              >
+                {busyAction === "save_and_restart"
+                  ? t.config.savingConfigBtn
+                  : t.config.restartGuardSaveBtn}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

@@ -380,6 +380,32 @@ export const en = {
     skillsSync: "Sync Skills",
     saveConfig: "Save Worker Config",
     savedNotice: "Configuration saved atomically (0600).",
+    unsavedBadge: "Unsaved changes",
+    unsavedRootTag: "Unsaved",
+    unsavedRootsHint:
+      "You have unsaved workspace directory changes. Save now to write config.yaml.",
+    unsavedWorkerBanner:
+      "You have unsaved Worker configuration changes (not yet written to config.yaml).",
+    unsavedRefreshedNotice:
+      "Refreshed status; your unsaved Worker configuration changes were preserved.",
+    saveChangesBtn: "Save Changes",
+    savingConfigBtn: "Saving...",
+    discardChangesBtn: "Discard",
+    discardedNotice: "Unsaved configuration changes discarded.",
+    savedRestartRequiredNotice:
+      "Configuration saved atomically to config.yaml (0600). Restart agent-server for allowed_roots / enabled_clis changes to take effect.",
+    restartRequiredBanner:
+      "Saved changes to config.yaml require restarting agent-server to take effect.",
+    restartAgentNowBtn: "Restart Agent Service Now",
+    restartingAgentBtn: "Restarting Agent...",
+    savedAndRestartedNotice:
+      "Configuration saved and agent-server restarted — changes are now live.",
+    restartGuardTitle: "Unsaved Worker Configuration Changes",
+    restartGuardDesc:
+      "You have unsaved changes to your Worker configuration (such as allowed workspace directories or enabled CLIs). Restarting agent-server without saving will not apply them.",
+    restartGuardSaveBtn: "Save & Restart Agent",
+    restartGuardDiscardBtn: "Discard & Restart",
+    restartGuardCancelBtn: "Cancel",
   },
   mobile: {
     title: "Mobile & PWA Access",
