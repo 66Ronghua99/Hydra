@@ -921,7 +921,11 @@ export function WelcomeWizard({
           </div>
 
           <div className="role-grid">
-            <div className="role-card role-card-featured" data-testid="wizard-card-local">
+            <div
+              className="role-card role-card-featured"
+              data-testid="wizard-card-local"
+              data-tour="wizard-card-local"
+            >
               <div>
                 <div className="role-card-title-row">
                   <h3>{t.wizard.localCardTitle}</h3>
@@ -941,7 +945,11 @@ export function WelcomeWizard({
               </button>
             </div>
 
-            <div className="role-card" data-testid="wizard-card-worker">
+            <div
+              className="role-card"
+              data-testid="wizard-card-worker"
+              data-tour="wizard-card-worker"
+            >
               <div>
                 <h3>{t.wizard.workerCardTitle}</h3>
                 <p className="muted">{t.wizard.workerCardDesc}</p>

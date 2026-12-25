@@ -10,12 +10,18 @@ import { LoginView } from "./components/LoginView.js";
 import { VaultUnlockModal } from "./components/VaultUnlockModal.js";
 import { NewSessionModal } from "./components/NewSessionModal.js";
 import type { SettingsSection } from "./components/SettingsModal.js";
-import { DesktopWorkbench } from "./components/DesktopWorkbench.js";
+import {
+  DesktopWorkbench,
+  type DesktopWorkbenchTourHandle,
+} from "./components/DesktopWorkbench.js";
 import { MobileAppShell } from "./components/MobileAppShell.js";
 import { TaskApprovalToast, type TaskApprovalToastItem } from "./components/TaskApprovalToast.js";
 import { EnrollMachineModal, type EnrollModalState } from "./components/EnrollMachineModal.js";
-import { DashboardOnboardingModal } from "./components/DashboardOnboardingModal.js";
+import { DashboardSpotlightTour } from "./components/tour/DashboardSpotlightTour.js";
 import {
+  attachTourHashChangeListener,
+  capturePendingTourHandoffFromLocation,
+  clearPendingTourHandoff,
   loadDashboardGuideSeenVersion,
   saveDashboardGuideSeenVersion,
   shouldAutoOpenDashboardGuide,
@@ -132,9 +138,16 @@ export function App() {
   const [externalOpenCoworkersSeq, setExternalOpenCoworkersSeq] = useState(0);
   const [guideOpen, setGuideOpen] = useState(false);
   const [guideDismissedInSession, setGuideDismissedInSession] = useState(false);
+  const [pendingTourHandoff, setPendingTourHandoff] = useState<boolean>(() =>
+    capturePendingTourHandoffFromLocation()
+  );
 
   const isDesktopRef = useRef(isDesktop);
   isDesktopRef.current = isDesktop;
+  const desktopTourHandleRef = useRef<DesktopWorkbenchTourHandle | null>(null);
+  const mobileTourSnapshotRef = useRef<{
+    section: "inbox" | "workspace" | "tasks" | "coworkers";
+  } | null>(null);
 
   const navigationRef = useRef<UseAppNavigationResult | null>(null);
   const taskNotificationsRef = useRef<UseTaskNotificationsResult | null>(null);
@@ -497,7 +510,33 @@ export function App() {
     [machinesRef, removeMachine, pruneForRevokedMachine, refreshAll]
   );
 
-  // First-time Dashboard onboarding guide auto-open gate ([G-TRIG-2]).
+  const beginTourSession = useCallback(() => {
+    if (isDesktopRef.current) {
+      desktopTourHandleRef.current?.beginTour();
+    } else {
+      const currNav = navigationRef.current?.nav;
+      if (!mobileTourSnapshotRef.current) {
+        mobileTourSnapshotRef.current = {
+          section: currNav?.section ?? "inbox",
+        };
+      }
+      // Exit full-screen chat or immersive workroom so mobile header & bottom nav anchors are visible.
+      backFromSession();
+      setCoworkersMobileImmersive(false);
+      closeProject();
+    }
+    setGuideOpen(true);
+  }, [backFromSession, setCoworkersMobileImmersive, closeProject]);
+
+  // Listen for same-page hashchange navigations to `/#tour=1` (e.g. Companion handoff into an already-open tab).
+  useEffect(() => {
+    return attachTourHashChangeListener(() => {
+      setGuideDismissedInSession(false);
+      setPendingTourHandoff(true);
+    });
+  }, []);
+
+  // First-time Dashboard interactive tour auto-open gate + Companion `/#tour=1` handoff.
   useEffect(() => {
     if (guideOpen) return;
     const shouldOpen = shouldAutoOpenDashboardGuide({
@@ -509,9 +548,14 @@ export function App() {
       enrollOpen: Boolean(enrollModal),
       dismissedInSession: guideDismissedInSession,
       seenVersion: loadDashboardGuideSeenVersion(),
+      pendingTourHandoff,
     });
     if (shouldOpen) {
-      setGuideOpen(true);
+      if (pendingTourHandoff) {
+        clearPendingTourHandoff();
+        setPendingTourHandoff(false);
+      }
+      beginTourSession();
     }
   }, [
     guideOpen,
@@ -522,39 +566,96 @@ export function App() {
     newSessionDefaults,
     enrollModal,
     guideDismissedInSession,
+    pendingTourHandoff,
+    beginTourSession,
   ]);
 
-  const dismissGuide = useCallback(() => {
-    saveDashboardGuideSeenVersion();
-    setGuideDismissedInSession(true);
-    setGuideOpen(false);
-  }, []);
+  const restoreTourView = useCallback(
+    (opts?: { keepCurrentTab?: boolean; keepSnapshot?: boolean }) => {
+      if (isDesktopRef.current) {
+        desktopTourHandleRef.current?.restoreAfterTour(opts);
+        return;
+      }
+      const snap = mobileTourSnapshotRef.current;
+      if (!opts?.keepSnapshot) {
+        mobileTourSnapshotRef.current = null;
+      }
+      if (!opts?.keepCurrentTab && snap) {
+        setSection(snap.section);
+      }
+    },
+    [setSection]
+  );
+
+  const finishOrSkipGuide = useCallback(
+    (opts?: { keepCurrentTab?: boolean }) => {
+      saveDashboardGuideSeenVersion();
+      setGuideDismissedInSession(true);
+      setGuideOpen(false);
+      restoreTourView(opts);
+    },
+    [restoreTourView]
+  );
 
   const openGuideManually = useCallback(() => {
-    setGuideOpen(true);
+    beginTourSession();
+  }, [beginTourSession]);
+
+  const handleTourShowView = useCallback(
+    (view: "workspace" | "inbox" | "coworkers" | "tasks") => {
+      if (isDesktopRef.current) {
+        if (view === "inbox" || view === "coworkers" || view === "tasks") {
+          desktopTourHandleRef.current?.showTab(view);
+        } else {
+          desktopTourHandleRef.current?.ensureSidebarExpanded();
+        }
+      } else {
+        backFromSession();
+        setCoworkersMobileImmersive(false);
+        if (view === "workspace") {
+          closeProject();
+        }
+        setSection(view);
+      }
+    },
+    [backFromSession, setCoworkersMobileImmersive, closeProject, setSection]
+  );
+
+  const handleTourEnsureSidebar = useCallback(() => {
+    desktopTourHandleRef.current?.ensureSidebarExpanded();
   }, []);
 
-  const handleGuideOpenNewSession = useCallback(() => {
-    dismissGuide();
-    if (activeMachine?.online) {
-      setNewSessionDefaults({ machineId: activeMachine.machine_id });
-    }
-  }, [dismissGuide, activeMachine]);
-
-  const handleGuideOpenSettingsSkills = useCallback(() => {
-    dismissGuide();
-    setSettingsModalSection("machine_skills");
-  }, [dismissGuide]);
-
-  const handleGuideOpenCoworkers = useCallback(() => {
-    dismissGuide();
+  const handleGuideStayInCoworkers = useCallback(() => {
+    finishOrSkipGuide({ keepCurrentTab: true });
     if (isDesktopRef.current) {
       setExternalOpenCoworkersSeq((n) => n + 1);
     } else {
       backFromSession();
       setSection("coworkers");
     }
-  }, [dismissGuide, backFromSession, setSection]);
+  }, [finishOrSkipGuide, backFromSession, setSection]);
+
+  const handleGuideStayInWorkflow = useCallback(() => {
+    finishOrSkipGuide({ keepCurrentTab: true });
+    if (isDesktopRef.current) {
+      setExternalOpenTasksSeq((n) => n + 1);
+    } else {
+      backFromSession();
+      setSection("tasks");
+    }
+  }, [finishOrSkipGuide, backFromSession, setSection]);
+
+  const handleGuideOpenSettingsSkills = useCallback(() => {
+    finishOrSkipGuide();
+    setSettingsModalSection("machine_skills");
+  }, [finishOrSkipGuide]);
+
+  const handleGuideOpenNewSession = useCallback(() => {
+    finishOrSkipGuide();
+    if (activeMachine?.online) {
+      setNewSessionDefaults({ machineId: activeMachine.machine_id });
+    }
+  }, [finishOrSkipGuide, activeMachine]);
 
   const handleViewToastTasks = useCallback(
     (toast: TaskApprovalToastItem) => {
@@ -758,6 +859,7 @@ export function App() {
           workroomsByMachine={workroomsByMachine}
           workroomsSyncGenByMachine={workroomsSyncGenByMachine}
           fetchWorkroomsShared={fetchWorkroomsShared}
+          tourHandleRef={desktopTourHandleRef}
         />
       ) : (
         /* Mobile (< 1024px): Global Header + Standalone Full-Screen Pages */
@@ -900,12 +1002,18 @@ export function App() {
       )}
 
       {guideOpen && (
-        <DashboardOnboardingModal
+        <DashboardSpotlightTour
+          isDesktop={isDesktop}
           canCreateSession={Boolean(activeMachine?.online)}
-          onClose={dismissGuide}
-          onOpenNewSession={handleGuideOpenNewSession}
+          onEnsureSidebarExpanded={handleTourEnsureSidebar}
+          onShowView={handleTourShowView}
+          onRestoreView={() => restoreTourView({ keepSnapshot: true })}
+          onComplete={() => finishOrSkipGuide()}
+          onSkip={() => finishOrSkipGuide()}
+          onStayInCoworkers={handleGuideStayInCoworkers}
+          onStayInWorkflow={handleGuideStayInWorkflow}
           onOpenSettingsSkills={handleGuideOpenSettingsSkills}
-          onOpenCoworkers={handleGuideOpenCoworkers}
+          onOpenNewSession={handleGuideOpenNewSession}
         />
       )}
     </>

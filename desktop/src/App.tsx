@@ -1,12 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import {
-  CompanionOnboardingModal,
-  persistCompanionGuideSeenIfChecked,
-} from "./components/CompanionOnboardingModal";
 import { NetworkModeSwitchModal } from "./components/NetworkModeSwitchModal";
 import { QrModal } from "./components/QrModal";
 import { RoleDashboard } from "./components/RoleDashboard";
 import { WelcomeWizard, type WizardBranch } from "./components/WelcomeWizard";
+import {
+  CompanionSpotlightTour,
+  persistCompanionGuideSeen,
+} from "./components/tour/CompanionSpotlightTour";
 import { detectDefaultLocale, getMessages, type Locale } from "./i18n";
 import {
   resolveEffectiveHubUrl,
@@ -41,6 +41,7 @@ export interface CompanionAppProps {
   initialApplyResult?: ApplyUpdateResult | null;
   initialGuideOpen?: boolean;
   initialGuideStep?: number;
+  initialPostSetupTourPrompt?: boolean;
   initialDraftAllowedRoots?: string[];
   initialDraftEnabledClis?: string[];
   initialRestartRequired?: boolean;
@@ -62,6 +63,7 @@ export function App({
   initialApplyResult = null,
   initialGuideOpen = false,
   initialGuideStep = 0,
+  initialPostSetupTourPrompt = false,
   initialDraftAllowedRoots,
   initialDraftEnabledClis,
   initialRestartRequired = false,
@@ -84,6 +86,14 @@ export function App({
     initialNetworkSwitchTarget
   );
   const [guideOpen, setGuideOpen] = useState(initialGuideOpen);
+  const [settingsOpen, setSettingsOpen] = useState(initialSettingsOpen);
+  const [postSetupTourPrompt, setPostSetupTourPrompt] = useState(initialPostSetupTourPrompt);
+  const dashboardTourSeenRef = useRef<boolean>(false);
+  // Track initial mode to offer a non-blocking "Tour Dashboard" banner once when first
+  // transitioning out of WelcomeWizard into RoleDashboard.
+  const startedUnconfiguredRef = useRef<boolean>(
+    initialSnapshot !== null ? resolveEffectiveMode(initialSnapshot) === "unconfigured" : false
+  );
   // Only check auto-open once on real live runtime (`initialSnapshot === null`) so static unit
   // tests and subsequent refreshes are never unexpectedly interrupted (`[G-TRIG-1]`).
   const autoGuideCheckedRef = useRef<boolean>(initialSnapshot !== null || initialGuideOpen);
@@ -103,12 +113,23 @@ export function App({
     setLoading(true);
     try {
       const snap = await getEnvironmentSnapshot();
+      const nextMode = resolveEffectiveMode(snap);
       setSnapshot(snap);
       if (!autoGuideCheckedRef.current) {
         autoGuideCheckedRef.current = true;
+        if (nextMode === "unconfigured") {
+          startedUnconfiguredRef.current = true;
+        }
         if (shouldAutoOpenCompanionGuide(snap)) {
           setGuideOpen(true);
         }
+      } else if (
+        startedUnconfiguredRef.current &&
+        nextMode !== "unconfigured" &&
+        !dashboardTourSeenRef.current
+      ) {
+        startedUnconfiguredRef.current = false;
+        setPostSetupTourPrompt(true);
       }
       const prefLoc = snap.companion_prefs?.locale;
       if (!initialLocale && (prefLoc === "en" || prefLoc === "zh-CN")) {
@@ -195,14 +216,14 @@ export function App({
     }
   };
 
-  const handleOpenWorkbench = async () => {
+  const handleOpenWorkbench = async (startTour = false) => {
     if (!effectiveHubUrl) {
       pushBanner("error", t.status.noPinnedHub);
       setWizardOverride("choose");
       return;
     }
     try {
-      await openHydraWorkbench(effectiveHubUrl);
+      await openHydraWorkbench(effectiveHubUrl, startTour ? { startTour: true } : undefined);
     } catch (err) {
       pushBanner("error", String(err));
     }
@@ -227,42 +248,36 @@ export function App({
     [locale]
   );
 
-  const handleCloseGuide = useCallback(
-    async (dontShowAgain: boolean) => {
-      setGuideOpen(false);
-      await persistCompanionGuideSeenIfChecked({
-        dontShowAgain,
-        onLocalSeen: handleMarkGuideSeenLocal,
-      });
-    },
-    [handleMarkGuideSeenLocal]
-  );
-
-  const handleGuideStartLocal = useCallback(
-    async (dontShowAgain: boolean) => {
-      setGuideOpen(false);
-      setWizardOverride("local");
-      await persistCompanionGuideSeenIfChecked({
-        dontShowAgain,
-        onLocalSeen: handleMarkGuideSeenLocal,
-      });
-    },
-    [handleMarkGuideSeenLocal]
-  );
-
-  const handleGuideViewAllModes = useCallback(
-    async (dontShowAgain: boolean) => {
-      setGuideOpen(false);
-      setWizardOverride("choose");
-      await persistCompanionGuideSeenIfChecked({
-        dontShowAgain,
-        onLocalSeen: handleMarkGuideSeenLocal,
-      });
-    },
-    [handleMarkGuideSeenLocal]
-  );
-
   const showWizard = snapshot !== null && (effectiveMode === "unconfigured" || wizardOverride !== null);
+
+  const handleCloseGuide = useCallback(async () => {
+    setGuideOpen(false);
+    if (!showWizard && effectiveMode !== "unconfigured") {
+      dashboardTourSeenRef.current = true;
+      setPostSetupTourPrompt(false);
+    }
+    await persistCompanionGuideSeen({
+      onLocalSeen: handleMarkGuideSeenLocal,
+    });
+  }, [showWizard, effectiveMode, handleMarkGuideSeenLocal]);
+
+  const handleGuideStartLocal = useCallback(async () => {
+    setGuideOpen(false);
+    setWizardOverride("local");
+    await persistCompanionGuideSeen({
+      onLocalSeen: handleMarkGuideSeenLocal,
+    });
+  }, [handleMarkGuideSeenLocal]);
+
+  const handleGuideOpenHubAndStartTour = useCallback(async () => {
+    setGuideOpen(false);
+    dashboardTourSeenRef.current = true;
+    setPostSetupTourPrompt(false);
+    await persistCompanionGuideSeen({
+      onLocalSeen: handleMarkGuideSeenLocal,
+    });
+    await handleOpenWorkbench(true);
+  }, [handleMarkGuideSeenLocal, effectiveHubUrl, t.status.noPinnedHub, pushBanner]);
 
   return (
     <div className="shell">
@@ -275,8 +290,12 @@ export function App({
           <button
             type="button"
             className="btn btn-secondary"
-            onClick={() => setGuideOpen(true)}
+            onClick={() => {
+              setPostSetupTourPrompt(false);
+              setGuideOpen(true);
+            }}
             data-testid="companion-guide-btn"
+            data-tour="companion-guide-btn"
           >
             {t.guideBtn}
           </button>
@@ -302,6 +321,37 @@ export function App({
       {snapshot?.tailscale.funnel_enabled && (
         <div className="alert alert-danger" role="alert" data-testid="funnel-security-alert">
           {t.status.funnelWarning}
+        </div>
+      )}
+
+      {!showWizard && effectiveMode !== "unconfigured" && postSetupTourPrompt && (
+        <div
+          className="alert tour-post-setup-banner"
+          role="status"
+          data-testid="post-setup-tour-banner"
+        >
+          <span>{t.guide.postSetupBannerText}</span>
+          <div className="row-actions">
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => {
+                setPostSetupTourPrompt(false);
+                setGuideOpen(true);
+              }}
+              data-testid="post-setup-tour-dashboard-btn"
+            >
+              {t.guide.postSetupTourBtn}
+            </button>
+            <button
+              type="button"
+              className="btn-dismiss"
+              onClick={() => setPostSetupTourPrompt(false)}
+              aria-label="dismiss"
+            >
+              ×
+            </button>
+          </div>
         </div>
       )}
 
@@ -346,13 +396,15 @@ export function App({
             mode={effectiveMode}
             effectiveHubUrl={effectiveHubUrl}
             t={t}
-            onOpenWorkbench={() => void handleOpenWorkbench()}
+            onOpenWorkbench={() => void handleOpenWorkbench(false)}
             onOpenQr={() => setQrOpen(true)}
             onOpenNetworkSwitch={(target) => setNetworkSwitchTarget(target)}
             onOpenWizard={(branch = "choose") => setWizardOverride(branch)}
             onRefresh={handleRefreshVoid}
             onBanner={pushBanner}
             onDirtyStateChange={handleWorkerDirtyStateChange}
+            settingsOpen={settingsOpen}
+            onSettingsOpenChange={setSettingsOpen}
             initialSettingsOpen={initialSettingsOpen}
             initialUpdateCheck={initialUpdateCheck}
             initialApplyResult={initialApplyResult}
@@ -387,15 +439,18 @@ export function App({
         />
       )}
 
-      <CompanionOnboardingModal
+      <CompanionSpotlightTour
         open={guideOpen}
-        platform={snapshot?.platform ?? "macos"}
         effectiveMode={effectiveMode}
+        showWizard={showWizard}
+        hasHubUrl={Boolean(effectiveHubUrl)}
+        settingsDrawerOpen={settingsOpen}
+        onSettingsDrawerOpenChange={setSettingsOpen}
         t={t}
         initialStep={initialGuideStep}
-        onClose={(dontShowAgain) => void handleCloseGuide(dontShowAgain)}
-        onStartLocalSetup={(dontShowAgain) => void handleGuideStartLocal(dontShowAgain)}
-        onViewAllModes={(dontShowAgain) => void handleGuideViewAllModes(dontShowAgain)}
+        onClose={handleCloseGuide}
+        onStartLocalSetup={handleGuideStartLocal}
+        onOpenHubAndStartTour={handleGuideOpenHubAndStartTour}
       />
     </div>
   );

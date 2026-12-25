@@ -183,6 +183,7 @@ export function GlobalMachineSelector({
     <Tooltip content={settingsTitle} side="bottom">
       <button
         type="button"
+        data-tour="hub-settings-btn"
         onClick={onOpenSettings}
         aria-label={t("nav.settings")}
         className={`relative shrink-0 inline-flex items-center justify-center gap-1 rounded-lg border border-line bg-surface text-fg-muted hover:bg-elevated hover:text-fg text-[11px] font-medium transition ${
@@ -211,6 +212,7 @@ export function GlobalMachineSelector({
         <Tooltip content={t("nav.enrollNewMachine")} side="bottom">
           <button
             type="button"
+            data-tour="hub-machine-switcher"
             onClick={onOpenAddMachine}
             className={`inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface hover:bg-elevated text-xs font-medium text-fg-secondary hover:text-fg transition shrink-0 ${
               compact ? "h-7 sm:h-8 px-2 sm:px-2.5" : "h-7 px-2.5"
@@ -244,6 +246,7 @@ export function GlobalMachineSelector({
             className={`w-full max-w-full overflow-hidden inline-flex items-center gap-1 sm:gap-1.5 rounded-lg border border-line bg-surface hover:bg-elevated text-xs text-fg transition min-w-0 ${
               compact ? "h-7 sm:h-8 px-1.5 sm:px-2" : "h-7 px-2.5"
             }`}
+            data-tour="hub-machine-switcher"
           >
           <span
             className={`h-2 w-2 rounded-full shrink-0 ${

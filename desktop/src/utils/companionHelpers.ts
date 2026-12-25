@@ -7,7 +7,7 @@ import type {
 export const DEFAULT_LOCAL_HUB_PORT = 8080;
 export const MIN_LOCAL_HUB_PORT = 1024;
 export const MAX_LOCAL_HUB_PORT = 65535;
-export const COMPANION_ONBOARDING_GUIDE_VERSION = "v1";
+export const COMPANION_ONBOARDING_GUIDE_VERSION = "v2";
 
 export function isLoopbackHostname(host: string): boolean {
   const clean = host.trim().replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
@@ -192,17 +192,17 @@ export function isNonTailscaleRemoteUrl(raw: string): boolean {
 }
 
 /**
- * Pure trigger check for the Companion first-launch illustrated guide (`[G-TRIG-1]`):
+ * Pure trigger check for the Companion Spotlight Tour (`#1419`):
  * returns `true` ONLY when the machine is `"unconfigured"` AND the user has not yet
- * recorded `onboarding_guide_seen_version`. Already-configured users (`local`, `hub`,
- * `worker`, `launcher`) are never auto-interrupted after upgrading.
+ * recorded `onboarding_guide_seen_version === "v2"`. Already-configured users (`local`,
+ * `hub`, `worker`, `launcher`) are never auto-interrupted after upgrading.
  */
 export function shouldAutoOpenCompanionGuide(snap: EnvironmentSnapshot): boolean {
   if (resolveEffectiveMode(snap) !== "unconfigured") {
     return false;
   }
   const seen = (snap.companion_prefs?.onboarding_guide_seen_version ?? "").trim();
-  return seen.length === 0;
+  return seen !== COMPANION_ONBOARDING_GUIDE_VERSION;
 }
 
 /**

@@ -290,6 +290,7 @@ function DesktopSidebarInner({
         <Tooltip content={t("nav.inbox")} side="right">
           <button
             type="button"
+            data-tour="hub-nav-inbox"
             onClick={onOpenInbox}
             aria-label={t("nav.inbox")}
             className={`relative h-8 w-8 inline-flex items-center justify-center rounded-lg transition ${
@@ -309,6 +310,7 @@ function DesktopSidebarInner({
         <Tooltip content={t("nav.workflow")} side="right">
           <button
             type="button"
+            data-tour="hub-nav-workflow"
             onClick={onOpenTasks}
             aria-label={t("nav.workflow")}
             className={`relative h-8 w-8 inline-flex items-center justify-center rounded-lg transition ${
@@ -329,6 +331,7 @@ function DesktopSidebarInner({
           <Tooltip content={t("nav.coworkers")} side="right">
             <button
               type="button"
+              data-tour="hub-nav-coworkers"
               onClick={onOpenCoworkers}
               aria-label={t("nav.coworkers")}
               className={`relative h-8 w-8 inline-flex items-center justify-center rounded-lg transition ${
@@ -361,6 +364,7 @@ function DesktopSidebarInner({
         <div className="space-y-0.5">
           <button
             type="button"
+            data-tour="hub-nav-inbox"
             onClick={onOpenInbox}
             className={`relative w-full flex items-center justify-between rounded-lg px-2.5 py-2 text-xs font-medium transition ${
               inboxActive
@@ -383,6 +387,7 @@ function DesktopSidebarInner({
           </button>
           <button
             type="button"
+            data-tour="hub-nav-workflow"
             onClick={onOpenTasks}
             className={`relative w-full flex items-center justify-between rounded-lg px-2.5 py-2 text-xs font-medium transition ${
               tasksActive
@@ -406,6 +411,7 @@ function DesktopSidebarInner({
           {onOpenCoworkers && (
             <button
               type="button"
+              data-tour="hub-nav-coworkers"
               onClick={onOpenCoworkers}
               className={`relative w-full flex items-center justify-between rounded-lg px-2.5 py-2 text-xs font-medium transition ${
                 coworkersActive
@@ -477,7 +483,7 @@ function DesktopSidebarInner({
         )}
 
         {/* Workspace Projects Tree (indexed by the global header's active machine) */}
-        <div className="space-y-1.5">
+        <div data-tour="hub-workspace-projects" className="space-y-1.5">
           <div className="px-2.5 flex items-center justify-between text-[10.5px] font-medium uppercase tracking-wider text-fg-muted">
             <span>{t("nav.workspace")}</span>
             {projectGroups.length > 0 && (

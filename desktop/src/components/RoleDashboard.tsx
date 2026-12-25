@@ -325,6 +325,8 @@ export interface RoleDashboardProps {
   onRefresh: () => Promise<void>;
   onBanner: (kind: "ok" | "error", text: string) => void;
   onDirtyStateChange?: (dirty: boolean) => void;
+  settingsOpen?: boolean;
+  onSettingsOpenChange?: (open: boolean) => void;
   initialSettingsOpen?: boolean;
   initialUpdateCheck?: UpdateCheckResult | null;
   initialApplyResult?: ApplyUpdateResult | null;
@@ -346,6 +348,8 @@ export function RoleDashboard({
   onRefresh,
   onBanner,
   onDirtyStateChange,
+  settingsOpen: controlledSettingsOpen,
+  onSettingsOpenChange,
   initialSettingsOpen = false,
   initialUpdateCheck = null,
   initialApplyResult = null,
@@ -354,7 +358,16 @@ export function RoleDashboard({
   initialRestartRequired = false,
   initialUnsavedRestartConfirmOpen = false,
 }: RoleDashboardProps) {
-  const [settingsOpen, setSettingsOpen] = useState(initialSettingsOpen);
+  const [internalSettingsOpen, setInternalSettingsOpen] = useState(initialSettingsOpen);
+  const settingsOpen =
+    controlledSettingsOpen !== undefined ? controlledSettingsOpen : internalSettingsOpen;
+  const setSettingsOpen = (next: boolean | ((prev: boolean) => boolean)) => {
+    const resolved = typeof next === "function" ? next(settingsOpen) : next;
+    if (controlledSettingsOpen === undefined) {
+      setInternalSettingsOpen(resolved);
+    }
+    onSettingsOpenChange?.(resolved);
+  };
   const [channel, setChannel] = useState<CompanionUpdateChannel>(
     (snapshot.companion_prefs?.update_channel as CompanionUpdateChannel) || "auto"
   );
@@ -840,7 +853,7 @@ export function RoleDashboard({
   return (
     <div data-testid={`dashboard-mode-${mode}`}>
       {/* Hero Card */}
-      <section className="hero-card" data-testid="dashboard-hero-card">
+      <section className="hero-card" data-testid="dashboard-hero-card" data-tour="dashboard-hero-card">
         <div className="hero-header">
           <div>
             <div className="hero-badges">
@@ -882,6 +895,7 @@ export function RoleDashboard({
             disabled={!effectiveHubUrl}
             onClick={onOpenWorkbench}
             data-testid="open-workbench-btn"
+            data-tour="companion-open-workbench"
           >
             {t.openWorkbench}
           </button>
@@ -909,7 +923,7 @@ export function RoleDashboard({
       </section>
 
       {mode === "local" && (
-        <section className="card" data-testid="local-role-card">
+        <section className="card" data-testid="local-role-card" data-tour="companion-services">
           <h2>{t.dashboard.localCardTitle}</h2>
           {hubCrashed && (
             <div className="alert alert-danger" data-testid="hub-managed-crashed-alert">
@@ -1004,7 +1018,7 @@ export function RoleDashboard({
             )}
           </div>
 
-          <div className="step-block" data-testid="network-mode-card">
+          <div className="step-block" data-testid="network-mode-card" data-tour="companion-network-mode">
             <h3>{t.dashboard.networkModeCardTitle}</h3>
             <p className="muted">{t.dashboard.networkModeLocalDesc}</p>
             <div className="row-actions" style={{ marginTop: 6 }}>
@@ -1023,7 +1037,7 @@ export function RoleDashboard({
 
       {/* Role-Specific Health & Controls */}
       {mode === "launcher" && (
-        <section className="card" data-testid="launcher-status-card">
+        <section className="card" data-testid="launcher-status-card" data-tour="companion-services">
           <h2>{t.dashboard.tailscaleCardTitle}</h2>
           <ul className="check-list">
             <li>
@@ -1049,7 +1063,7 @@ export function RoleDashboard({
       )}
 
       {mode === "hub" && (
-        <section className="card" data-testid="hub-role-card">
+        <section className="card" data-testid="hub-role-card" data-tour="companion-services">
           <h2>{t.dashboard.hubCardTitle}</h2>
           {snapshot.hub_db.is_laptop && (
             <div className="alert alert-warn">{t.setup.laptopWarning}</div>
@@ -1212,7 +1226,7 @@ export function RoleDashboard({
             </button>
           </div>
 
-          <div className="step-block" data-testid="network-mode-card">
+          <div className="step-block" data-testid="network-mode-card" data-tour="companion-network-mode">
             <h3>{t.dashboard.networkModeCardTitle}</h3>
             <p className="muted">{t.dashboard.networkModeTailscaleDesc}</p>
             <div className="row-actions" style={{ marginTop: 6 }}>
@@ -1230,7 +1244,11 @@ export function RoleDashboard({
       )}
 
       {hasWorkerOnHost && (
-        <section className="card" data-testid="worker-role-card">
+        <section
+          className="card"
+          data-testid="worker-role-card"
+          data-tour={mode === "worker" ? "companion-services" : undefined}
+        >
           <div className="update-row">
             <h2>{t.dashboard.serviceCardTitle}</h2>
             <div className="row-actions">
@@ -1519,7 +1537,7 @@ export function RoleDashboard({
 
           {/* 2. Worker workspace roots, CLIs & skills */}
           {hasWorkerOnHost && (
-            <div className="drawer-section" data-testid="allowed-roots-section">
+            <div className="drawer-section" data-testid="allowed-roots-section" data-tour="companion-allowed-roots">
               <div className="section-header-row">
                 <h3>{t.config.rootsTitle}</h3>
                 {workerConfigDiff.rootsDirty && (
@@ -1636,75 +1654,80 @@ export function RoleDashboard({
                 </div>
               )}
 
-              <div className="section-header-row" style={{ marginTop: 12 }}>
-                <h3>{t.config.clisTitle}</h3>
-                {workerConfigDiff.clisDirty && (
-                  <span className="pill pill-warn" data-testid="enabled-clis-dirty-badge">
-                    {t.config.unsavedBadge}
-                  </span>
-                )}
-              </div>
-              <div className="cli-checks">
-                {ALL_CLIS.map((cli) => (
-                  <label key={cli} className="checkbox-row">
-                    <input
-                      type="checkbox"
-                      checked={enabledClis.includes(cli)}
-                      onChange={() =>
-                        setEnabledClis((prev) =>
-                          prev.includes(cli) ? prev.filter((x) => x !== cli) : [...prev, cli]
-                        )
-                      }
-                    />
-                    <code>{cli}</code>
-                  </label>
-                ))}
-              </div>
+              <div data-testid="companion-clis-section" data-tour="companion-clis-section">
+                <div className="section-header-row" style={{ marginTop: 12 }}>
+                  <h3>{t.config.clisTitle}</h3>
+                  {workerConfigDiff.clisDirty && (
+                    <span className="pill pill-warn" data-testid="enabled-clis-dirty-badge">
+                      {t.config.unsavedBadge}
+                    </span>
+                  )}
+                </div>
+                <div className="cli-checks">
+                  {ALL_CLIS.map((cli) => (
+                    <label key={cli} className="checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={enabledClis.includes(cli)}
+                        onChange={() =>
+                          setEnabledClis((prev) =>
+                            prev.includes(cli) ? prev.filter((x) => x !== cli) : [...prev, cli]
+                          )
+                        }
+                      />
+                      <code>{cli}</code>
+                    </label>
+                  ))}
+                </div>
 
-              <div className="row-actions" style={{ marginTop: 8 }}>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={busyAction !== null}
-                  onClick={() => void handleSaveWorkerConfig()}
-                  data-testid="save-worker-config-btn"
-                >
-                  {busyAction === "save_worker_cfg"
-                    ? t.config.savingConfigBtn
-                    : t.config.saveConfig}
-                </button>
-                {workerConfigDiff.hasUnsavedChanges && (
+                <div className="row-actions" style={{ marginTop: 8 }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleSaveWorkerConfig()}
+                    data-testid="save-worker-config-btn"
+                  >
+                    {busyAction === "save_worker_cfg"
+                      ? t.config.savingConfigBtn
+                      : t.config.saveConfig}
+                  </button>
+                  {workerConfigDiff.hasUnsavedChanges && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      disabled={busyAction !== null}
+                      onClick={handleDiscardWorkerConfig}
+                      data-testid="discard-worker-config-btn"
+                    >
+                      {t.config.discardChangesBtn}
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="btn btn-secondary"
-                    disabled={busyAction !== null}
-                    onClick={handleDiscardWorkerConfig}
-                    data-testid="discard-worker-config-btn"
+                    onClick={() => void handleSkills(false)}
                   >
-                    {t.config.discardChangesBtn}
+                    {t.config.skillsCheck}
                   </button>
-                )}
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  onClick={() => void handleSkills(false)}
-                >
-                  {t.config.skillsCheck}
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  onClick={() => void handleSkills(true)}
-                >
-                  {t.config.skillsSync}
-                </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => void handleSkills(true)}
+                  >
+                    {t.config.skillsSync}
+                  </button>
+                </div>
+                {skillsOutput && <pre className="output-pre">{skillsOutput}</pre>}
               </div>
-              {skillsOutput && <pre className="output-pre">{skillsOutput}</pre>}
             </div>
           )}
 
           {/* 3. Update channel / mirror / proxy */}
-          <div className="drawer-section">
+          <div
+            className="drawer-section"
+            data-tour={!hasWorkerOnHost ? "companion-clis-section" : undefined}
+          >
             <h3>{t.dashboard.updatePrefsSection}</h3>
             <form className="form-grid" onSubmit={handleSaveNetworkPrefs}>
               <label>

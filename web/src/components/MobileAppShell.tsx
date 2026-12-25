@@ -201,6 +201,7 @@ export function MobileAppShell({
               <button
                 type="button"
                 data-testid="mobile-header-guide-btn"
+                data-tour="hub-mobile-guide-btn"
                 onClick={onOpenGuide}
                 aria-label={t("guide.headerButtonAria")}
                 title={t("guide.headerButton")}
@@ -499,6 +500,7 @@ export function MobileAppShell({
             <button
               type="button"
               data-testid="mobile-nav-inbox"
+              data-tour="hub-mobile-nav-inbox"
               onClick={() => onSelectSection("inbox")}
               className={`h-11 flex flex-col items-center justify-center gap-0.5 rounded-lg text-[11px] font-medium transition ${
                 nav.section === "inbox" ? "text-fg" : "text-fg-muted"
@@ -517,6 +519,7 @@ export function MobileAppShell({
             <button
               type="button"
               data-testid="mobile-nav-workspace"
+              data-tour="hub-mobile-nav-workspace"
               onClick={() => onSelectSection("workspace")}
               className={`h-11 flex flex-col items-center justify-center gap-0.5 rounded-lg text-[11px] font-medium transition ${
                 nav.section === "workspace" ? "text-fg" : "text-fg-muted"
@@ -528,6 +531,7 @@ export function MobileAppShell({
             <button
               type="button"
               data-testid="mobile-nav-tasks"
+              data-tour="hub-mobile-nav-tasks"
               onClick={() => onSelectSection("tasks")}
               className={`h-11 flex flex-col items-center justify-center gap-0.5 rounded-lg text-[11px] font-medium transition ${
                 nav.section === "tasks" ? "text-fg" : "text-fg-muted"
@@ -546,6 +550,7 @@ export function MobileAppShell({
             <button
               type="button"
               data-testid="mobile-nav-coworkers"
+              data-tour="hub-mobile-nav-coworkers"
               onClick={() => onSelectSection("coworkers")}
               className={`h-11 flex flex-col items-center justify-center gap-0.5 rounded-lg text-[11px] font-medium transition ${
                 nav.section === "coworkers" ? "text-fg" : "text-fg-muted"

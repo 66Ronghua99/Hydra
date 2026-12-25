@@ -658,6 +658,8 @@ pub fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+pub const WORKBENCH_TOUR_HASH_SUFFIX: &str = "/#tour=1";
+
 /// Validates a URL before opening it in the system default browser (AC-5.2, SEC-PR5-1).
 /// Only allows:
 /// 1. Exact origin match against a pinned `https://<hub-fqdn>[:port]` Hub URL, OR
@@ -689,6 +691,22 @@ pub fn validate_workbench_url(requested: &str, pinned_hub_url: Option<&str>) -> 
         ));
     }
     Ok(req_origin)
+}
+
+/// Validates a requested Workbench URL against `pinned_hub_url` with zero relaxation of
+/// `validate_workbench_url`, and when `start_tour` is `true`, appends only the hardcoded
+/// constant `WORKBENCH_TOUR_HASH_SUFFIX` (`/#tour=1`) to the validated origin.
+pub fn build_validated_workbench_url(
+    requested: &str,
+    pinned_hub_url: Option<&str>,
+    start_tour: bool,
+) -> Result<String, String> {
+    let validated_origin = validate_workbench_url(requested, pinned_hub_url)?;
+    if start_tour {
+        Ok(format!("{validated_origin}{WORKBENCH_TOUR_HASH_SUFFIX}"))
+    } else {
+        Ok(validated_origin)
+    }
 }
 
 /// Validates a local HTTP loopback upstream URL for `tailscale serve`.
@@ -1161,6 +1179,62 @@ mod tests {
         );
         // Missing pinned URL must fail closed.
         assert!(validate_workbench_url("https://hydra-mac.tail1234.ts.net", None).is_err());
+    }
+
+    #[test]
+    fn test_build_validated_workbench_url_start_tour_suffix() {
+        let pinned = Some("https://hydra-mac.tail1234.ts.net");
+        // Without start_tour, returns pure validated origin (strips arbitrary path/query/hash).
+        assert_eq!(
+            build_validated_workbench_url(
+                "https://hydra-mac.tail1234.ts.net/evil?redirect=https://attacker.tld#foo",
+                pinned,
+                false
+            )
+            .unwrap(),
+            "https://hydra-mac.tail1234.ts.net"
+        );
+        // With start_tour=true, strips arbitrary user-supplied path/query/hash and appends ONLY constant "/#tour=1".
+        assert_eq!(
+            build_validated_workbench_url(
+                "https://hydra-mac.tail1234.ts.net/custom/path?next=evil#other",
+                pinned,
+                true
+            )
+            .unwrap(),
+            "https://hydra-mac.tail1234.ts.net/#tour=1"
+        );
+        // Local loopback mode appends constant "/#tour=1" strictly to pinned loopback origin.
+        assert_eq!(
+            build_validated_workbench_url(
+                "http://127.0.0.1:8080",
+                Some("http://127.0.0.1:8080"),
+                true
+            )
+            .unwrap(),
+            "http://127.0.0.1:8080/#tour=1"
+        );
+        // Unpinned origin, wrong port, non-loopback HTTP, or dangerous schemes MUST still be rejected even with start_tour=true.
+        assert!(build_validated_workbench_url("https://evil.example.com", pinned, true).is_err());
+        assert!(
+            build_validated_workbench_url(
+                "http://127.0.0.1:9090",
+                Some("http://127.0.0.1:8080"),
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            build_validated_workbench_url(
+                "http://100.64.0.1:8080",
+                Some("http://100.64.0.1:8080"),
+                true
+            )
+            .is_err()
+        );
+        assert!(build_validated_workbench_url("javascript:alert(1)", pinned, true).is_err());
+        assert!(build_validated_workbench_url("file:///etc/passwd", pinned, true).is_err());
+        assert!(build_validated_workbench_url("https://hydra-mac.tail1234.ts.net", None, true).is_err());
     }
 
     #[test]
