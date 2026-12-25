@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License" /></a>
-  <img src="https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Linux%20%C2%B7%20Mobile%20PWA-0f172a" alt="Platforms" />
+  <img src="https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux%20%C2%B7%20Mobile%20PWA-0f172a" alt="Platforms" />
   <a href="https://github.com/66Ronghua99/Hydra/releases"><img src="https://img.shields.io/github/v/release/66Ronghua99/Hydra?include_prereleases&label=release" alt="Release" /></a>
 </p>
 
@@ -17,8 +17,8 @@
 <h2 align="center">Control your coding agents from anywhere.</h2>
 
 <p align="center">
-  Bring your own Codex, Antigravity, OMP, or Kimi Code on your Mac, home server, or shared Linux box.<br />
-  Review diffs, approve tool calls, and steer autonomous bot teams from your phone or desktop—without putting your code in the cloud.
+  Bring your own Codex, Antigravity, OMP, or Kimi Code on your Mac, Windows PC, Linux workstation, or shared server.<br />
+  Start locally on one computer in seconds, or steer agents and autonomous bot teams across machines from your phone—without putting your code in the cloud.
 </p>
 
 <h3 align="center">
@@ -44,14 +44,14 @@ Describe the workflow you want and let your AI team work in parallel across isol
 </p>
 
 ### Private by Default, Zero Cloud Storage
-Your Hub runs on your own machine inside your private Tailscale network—never exposed to the public internet. It relays streams strictly in memory, stores zero source code or transcripts on disk, and every write action is independently verified locally before it runs. [Security →](docs/security.md)
+Start locally on your own computer with zero cloud setup, and expand to your private Tailscale network whenever you want mobile or multi-machine access—never exposed to the public internet. Your Hub relays streams strictly in memory, stores zero source code or transcripts on disk, and every write action is independently verified locally before it runs. [Security →](docs/security.md)
 
 ### Runs on Shared Servers Too
 Connect multi-user Linux and GPU servers even when you don't have `sudo`. Hydra runs entirely in user space with no local proxy ports opened and least-privilege network isolation out of the box. [Shared Linux →](docs/shared-linux.md)
 
 **Also in the box:**
 - **Mobile PWA & Push Alerts** — Add your workspace to your iOS or Android home screen and get notified via Bark, ntfy, or webhooks when an agent needs you.
-- **Hydra Companion Menu-Bar App** — Native macOS and Linux tray app to launch your workspace, pair machines, manage allowed folders, and show your mobile QR code.
+- **All-in-One Hydra Companion App** — Native macOS, Windows, and Linux desktop app. Start locally on one computer with no terminal or Tailscale required, and switch to Tailscale remote & multi-machine mode in one click whenever you're ready.
 - **Built-In OTA Updates** — Upgrade your Hub, connected machines, and Companion app directly with automatic SHA-256 verification and rollback.
 - **Read-Only File & Git Diff Viewer** — Inspect project trees, rendered files, and branch diffs safely from your phone.
 - **Offline QR Pairing** — Scan a locally generated QR code to open your private Hub on mobile in seconds.
@@ -69,24 +69,30 @@ Connect multi-user Linux and GPU servers even when you don't have `sudo`. Hydra 
 
 ## Install
 
-### Desktop App (macOS & Linux)
-Download **Hydra Companion**: [macOS Apple Silicon (.dmg)](https://github.com/66Ronghua99/Hydra/releases/download/dev-latest/hydra-companion-darwin-arm64.dmg) · [Linux (.deb)](https://github.com/66Ronghua99/Hydra/releases/download/dev-latest/hydra-companion-linux-amd64.deb) · [All releases](https://github.com/66Ronghua99/Hydra/releases)
+### Desktop App (Recommended — macOS, Windows & Linux)
+Download **Hydra Companion** (everything included):
+- [macOS Apple Silicon (.dmg)](https://github.com/66Ronghua99/Hydra/releases/download/dev-latest/hydra-companion-darwin-arm64.dmg)
+- [Windows x64 (.exe)](https://github.com/66Ronghua99/Hydra/releases/download/dev-latest/hydra-windows-amd64-setup.exe)
+- [Linux x64 (.deb)](https://github.com/66Ronghua99/Hydra/releases/download/dev-latest/hydra-companion-linux-amd64.deb)
+- [All releases](https://github.com/66Ronghua99/Hydra/releases)
 
-### CLI (macOS & Linux)
+Open **Hydra Companion**, choose **Local Standalone**, set your credentials and workspace folder, and launch Hydra in your browser—no terminal or Tailscale required. When you want phone access or additional machines, switch to **Tailscale Remote** in one click from the Companion dashboard. [Getting Started →](docs/getting-started.md)
+
+### CLI / Headless Servers (macOS & Linux)
 ```bash
 curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/dev/scripts/install.sh | bash
 ```
 
-The interactive installer walks you through setting up a personal Hub, a desktop Worker, or a shared Linux server without `sudo`. See the [Getting Started Guide](docs/getting-started.md) for Tailscale setup, proxy/mirrors, and uninstall.
+Ideal for headless hosts and shared Linux servers without `sudo`. See the [Getting Started Guide](docs/getting-started.md) for Tailscale setup, proxy/mirrors, and uninstall.
 
 ### Mobile (iOS & Android)
-Open your private Hub URL—or scan the QR code from Hydra Companion—on your phone, then tap **Add to Home Screen** to use Hydra as a full-screen PWA. [Mobile setup →](docs/getting-started.md#mobile-pwa)
+Enable **Tailscale Remote** in Hydra Companion, scan the QR code on your phone, and tap **Add to Home Screen** to use Hydra as a full-screen PWA. [Mobile setup →](docs/getting-started.md#mobile-pwa)
 
 ---
 
 ## Documentation
 
-- [Getting Started](docs/getting-started.md) — Tailscale setup, Desktop Companion, mobile PWA, updates, and uninstall
+- [Getting Started](docs/getting-started.md) — One-click local desktop install, Tailscale remote upgrade, mobile PWA, updates, and uninstall
 - [Bots & Workrooms](docs/bots-guide.md) — Parallel worktree Bot teams, verification gates, and approvals
 - [Shared Linux Servers](docs/shared-linux.md) — No-`sudo` setup, private networking, and least-privilege ACLs
 - [Security Model](docs/security.md) — Pure relay architecture, local signature verification, and threat model
