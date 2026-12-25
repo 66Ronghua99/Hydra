@@ -194,6 +194,7 @@ type Manager struct {
 	pendingDraftCreates  int
 	earlyDraftTurnFinish map[runtime.SessionKey]error
 	earlyDraftInteract   map[runtime.SessionKey][]protocol.PendingInteraction
+	earlyDraftPermDec    map[runtime.SessionKey][]runtime.PermissionDecision
 	regCacheMu           sync.Mutex
 	regCache             map[string]*cachedScopeRegistry
 	started              bool
@@ -207,6 +208,8 @@ type Manager struct {
 	testCompleteRunHook func(stage, runID string, completeSeq uint64)
 	// testDraftTimeoutFunc optionally overrides timeout_sec duration in unit tests.
 	testDraftTimeoutFunc func(timeoutSec int) time.Duration
+	// testDraftApplyHook is an optional test-only failure injection point inside ApplyTaskHubDraft.
+	testDraftApplyHook func(stage, id string) error
 }
 
 func NewManager(
@@ -282,6 +285,7 @@ func NewManager(
 		knownDraftSessions:   make(map[runtime.SessionKey]struct{}),
 		earlyDraftTurnFinish: make(map[runtime.SessionKey]error),
 		earlyDraftInteract:   make(map[runtime.SessionKey][]protocol.PendingInteraction),
+		earlyDraftPermDec:    make(map[runtime.SessionKey][]runtime.PermissionDecision),
 		regCache:             make(map[string]*cachedScopeRegistry),
 		baseCtx:              baseCtx,
 		baseCancel:           baseCancel,

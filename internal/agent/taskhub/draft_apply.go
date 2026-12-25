@@ -48,6 +48,14 @@ func (m *Manager) ApplyTaskHubDraft(ctx context.Context, req protocol.ApplyTaskH
 
 	// 1. Per-job atomic phase guard prevents concurrent double-click apply.
 	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		return nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "task hub is shutting down"}
+	}
+	if m.isReadOnly() {
+		m.mu.Unlock()
+		return nil, &protocol.RPCError{Code: protocol.ErrMachineReadOnly, Message: "machine is in read-only mode"}
+	}
 	rec, ok := m.draftJobs[jobID]
 	if !ok {
 		m.mu.Unlock()
@@ -98,6 +106,7 @@ func (m *Manager) ApplyTaskHubDraft(ctx context.Context, req protocol.ApplyTaskH
 	}
 
 	// 2. Re-verify scope allowlist and symlink safety, serialize per-scope apply writes,
+	//    re-verify writable mode after lock acquisition (eliminating readonly TOCTOU),
 	//    then run live validation against current disk state.
 	canonScope, _, err := m.validateDraftScope(scopeRoot)
 	if err != nil {
@@ -105,6 +114,13 @@ func (m *Manager) ApplyTaskHubDraft(ctx context.Context, req protocol.ApplyTaskH
 	}
 	unlockScope := m.lockTaskGroup("draft-apply:" + canonScope)
 	defer unlockScope()
+
+	if err := m.checkWritable(); err != nil {
+		return revertApplying(nil, err)
+	}
+	if m.isShuttingDown() {
+		return revertApplying(nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "task hub is shutting down"})
+	}
 
 	m.invalidateRegCache(canonScope)
 	val, err := m.validateDraftPreview(canonScope, mode, preview)
@@ -301,34 +317,9 @@ func (m *Manager) ApplyTaskHubDraft(ctx context.Context, req protocol.ApplyTaskH
 		result.CreatedBotIDs = createdBotIDs
 	}
 
-	// 4. Bot Trust Red Line: default false; if explicitly true, trust ONLY newly created valid bots.
-	if req.TrustBots && len(createdBotIDs) > 0 {
-		reg, rErr := m.loadRegistryForScope(canonScope)
-		if rErr == nil {
-			rep := ValidateRegistry(reg, m.cfg)
-			for _, bid := range createdBotIDs {
-				b, exists := reg.Bots[bid]
-				if !exists || rep.BotErrs[bid] != "" || b.ConfigHash == "" {
-					continue
-				}
-				if uErr := m.store.UpsertBotTrust(ctx, BotTrustRecord{
-					ScopeRoot:   b.ScopeRoot,
-					BotID:       b.ID,
-					TrustedHash: b.ConfigHash,
-					Enabled:     b.DefaultEnabled(),
-					TrustedBy:   actor,
-					TrustedAt:   m.nowFunc().Unix(),
-				}); uErr == nil {
-					result.TrustedBotIDs = append(result.TrustedBotIDs, bid)
-					m.mu.Lock()
-					delete(m.untrustedAlert, b.ScopeRoot+"|"+b.ID)
-					m.mu.Unlock()
-				}
-			}
-		}
-	}
-
-	// 5. Dispatch single Task or topological TaskGroup when applicable.
+	// 4. Create kickoff Task or staged Draft TaskGroup BEFORE writing Bot Trust so
+	//    newly created bots cannot race ahead of an incomplete Apply, and any failure
+	//    cleanly rolls back tasks, task groups, trust rows, and disk files atomically.
 	dispatchKickoff := true
 	if req.DispatchKickoff != nil {
 		dispatchKickoff = *req.DispatchKickoff
@@ -337,7 +328,34 @@ func (m *Manager) ApplyTaskHubDraft(ctx context.Context, req protocol.ApplyTaskH
 		dispatchKickoff = true
 	}
 
+	var (
+		createdTaskGroupID string
+		createdTaskIDs     []string
+		writtenTrustKeys   []BotTrustRecord
+		needsGroupActivate bool
+	)
+
+	rollbackAll := func() {
+		cleanupCtx := context.WithoutCancel(ctx)
+		for _, rec := range writtenTrustKeys {
+			_ = m.store.DeleteBotTrust(cleanupCtx, rec.ScopeRoot, rec.BotID)
+		}
+		for i := len(createdTaskIDs) - 1; i >= 0; i-- {
+			_ = m.store.DeleteTask(cleanupCtx, createdTaskIDs[i])
+		}
+		if createdTaskGroupID != "" {
+			_ = m.store.DeleteTaskGroup(cleanupCtx, createdTaskGroupID)
+		}
+		rollbackFiles()
+	}
+
 	if dispatchKickoff && preview.Task != nil {
+		if m.testDraftApplyHook != nil {
+			if hErr := m.testDraftApplyHook("create_task", preview.Task.Title); hErr != nil {
+				rollbackAll()
+				return revertApplying(val, &protocol.RPCError{Code: protocol.ErrInternal, Message: hErr.Error()})
+			}
+		}
 		created, cErr := m.CreateTask(ctx, protocol.CreateTaskRequest{
 			Type:            preview.Task.Type,
 			Title:           preview.Task.Title,
@@ -351,39 +369,41 @@ func (m *Manager) ApplyTaskHubDraft(ctx context.Context, req protocol.ApplyTaskH
 			RuntimeOverride: preview.Task.RuntimeOverride,
 		}, actor)
 		if cErr != nil {
-			if needsConfigWrite && len(result.TrustedBotIDs) == 0 {
-				rollbackFiles()
-			}
+			rollbackAll()
 			return revertApplying(val, cErr)
 		}
-		result.CreatedTaskIDs = append(result.CreatedTaskIDs, created.ID)
+		createdTaskIDs = append(createdTaskIDs, created.ID)
 	} else if dispatchKickoff && preview.TaskGroup != nil {
 		tgSpec := preview.TaskGroup
 		order, dagErr := topologicalOrderDraftTasks(tgSpec.Tasks)
 		if dagErr != nil {
-			if needsConfigWrite && len(result.TrustedBotIDs) == 0 {
-				rollbackFiles()
-			}
+			rollbackAll()
 			return revertApplying(val, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: dagErr.Error()})
 		}
+		// Stage as Draft until all subtasks (and optional Bot Trust) succeed cleanly.
 		tg, tgErr := m.CreateTaskGroup(ctx, protocol.CreateTaskGroupRequest{
 			ProjectRoot: canonScope,
 			Title:       tgSpec.Title,
 			Description: tgSpec.Description,
 			Context:     tgSpec.Context,
 			BotLimits:   tgSpec.BotLimits,
-			Draft:       false,
+			Draft:       true,
 		}, actor)
 		if tgErr != nil {
-			if needsConfigWrite && len(result.TrustedBotIDs) == 0 {
-				rollbackFiles()
-			}
+			rollbackAll()
 			return revertApplying(val, tgErr)
 		}
-		result.CreatedTaskGroupID = tg.ID
+		createdTaskGroupID = tg.ID
+		needsGroupActivate = true
 		refToTaskID := make(map[string]string, len(tgSpec.Tasks))
 		for _, idx := range order {
 			item := tgSpec.Tasks[idx]
+			if m.testDraftApplyHook != nil {
+				if hErr := m.testDraftApplyHook("create_group_task", item.RefID); hErr != nil {
+					rollbackAll()
+					return revertApplying(val, &protocol.RPCError{Code: protocol.ErrInternal, Message: hErr.Error()})
+				}
+			}
 			resolvedDeps := make([]string, 0, len(item.DependsOn))
 			for _, dep := range item.DependsOn {
 				if realID, ok := refToTaskID[dep]; ok {
@@ -406,16 +426,95 @@ func (m *Manager) ApplyTaskHubDraft(ctx context.Context, req protocol.ApplyTaskH
 				RuntimeOverride: item.RuntimeOverride,
 			}, actor)
 			if cErr != nil {
+				rollbackAll()
 				return revertApplying(val, cErr)
 			}
 			if item.RefID != "" {
 				refToTaskID[item.RefID] = created.ID
 			}
-			result.CreatedTaskIDs = append(result.CreatedTaskIDs, created.ID)
+			createdTaskIDs = append(createdTaskIDs, created.ID)
 		}
 	}
 
-	// 6. Commit applied state and emit events.
+	// 5. Bot Trust Red Line: default false; if explicitly true, reload from disk to recompute
+	//    authoritative ConfigHash and trust ONLY newly created valid bots. NEVER swallow errors.
+	if req.TrustBots && len(createdBotIDs) > 0 {
+		if m.testDraftApplyHook != nil {
+			if hErr := m.testDraftApplyHook("load_registry_for_trust", canonScope); hErr != nil {
+				rollbackAll()
+				return revertApplying(val, &protocol.RPCError{Code: protocol.ErrInternal, Message: fmt.Sprintf("reload registry for bot trust: %v", hErr)})
+			}
+		}
+		reg, rErr := m.loadRegistryForScope(canonScope)
+		if rErr != nil {
+			rollbackAll()
+			return revertApplying(val, &protocol.RPCError{Code: protocol.ErrInternal, Message: fmt.Sprintf("reload registry for bot trust: %v", rErr)})
+		}
+		rep := ValidateRegistry(reg, m.cfg)
+		for _, bid := range createdBotIDs {
+			b, exists := reg.Bots[bid]
+			if !exists {
+				rollbackAll()
+				return revertApplying(val, &protocol.RPCError{Code: protocol.ErrInternal, Message: fmt.Sprintf("newly created bot %q missing after reload", bid)})
+			}
+			if bErr := rep.BotErrs[bid]; bErr != "" {
+				rollbackAll()
+				return revertApplying(val, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: fmt.Sprintf("newly created bot %q failed post-write validation: %s", bid, bErr)})
+			}
+			if b.ConfigHash == "" {
+				rollbackAll()
+				return revertApplying(val, &protocol.RPCError{Code: protocol.ErrInternal, Message: fmt.Sprintf("newly created bot %q produced empty config_hash", bid)})
+			}
+			if m.testDraftApplyHook != nil {
+				if hErr := m.testDraftApplyHook("upsert_bot_trust", bid); hErr != nil {
+					rollbackAll()
+					return revertApplying(val, &protocol.RPCError{Code: protocol.ErrInternal, Message: fmt.Sprintf("persist bot trust for %q: %v", bid, hErr)})
+				}
+			}
+			trustRec := BotTrustRecord{
+				ScopeRoot:   b.ScopeRoot,
+				BotID:       b.ID,
+				TrustedHash: b.ConfigHash,
+				Enabled:     b.DefaultEnabled(),
+				TrustedBy:   actor,
+				TrustedAt:   m.nowFunc().Unix(),
+			}
+			if uErr := m.store.UpsertBotTrust(ctx, trustRec); uErr != nil {
+				rollbackAll()
+				return revertApplying(val, &protocol.RPCError{Code: protocol.ErrInternal, Message: fmt.Sprintf("persist bot trust for %q: %v", bid, uErr)})
+			}
+			writtenTrustKeys = append(writtenTrustKeys, trustRec)
+			result.TrustedBotIDs = append(result.TrustedBotIDs, bid)
+			m.mu.Lock()
+			delete(m.untrustedAlert, b.ScopeRoot+"|"+b.ID)
+			m.mu.Unlock()
+		}
+	}
+
+	// 6. Activate staged TaskGroup once all subtasks & optional Bot Trust have succeeded.
+	if needsGroupActivate && createdTaskGroupID != "" {
+		updatedTG, promoted, actErr := m.store.ActivateTaskGroupAndPromote(
+			ctx,
+			createdTaskGroupID,
+			[]string{TaskGroupStatusDraft},
+			nil,
+			nil,
+			false,
+		)
+		if actErr != nil {
+			rollbackAll()
+			return revertApplying(val, mapStoreErr(actErr))
+		}
+		for _, pt := range promoted {
+			m.emitTaskUpdated(pt)
+		}
+		m.emitTaskGroupUpdated(m.buildTaskGroupSummary(ctx, *updatedTG))
+	}
+
+	result.CreatedTaskGroupID = createdTaskGroupID
+	result.CreatedTaskIDs = createdTaskIDs
+
+	// 7. Commit applied state and emit events.
 	appliedAt := m.nowFunc().Unix()
 	var fullJob protocol.TaskHubDraftJob
 	var eventJob protocol.TaskHubDraftJob

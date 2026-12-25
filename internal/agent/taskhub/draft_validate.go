@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/guard"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
@@ -233,6 +235,31 @@ func draftBotToSpec(db protocol.DraftBotSpec, scopeRoot string) BotSpec {
 	}
 }
 
+func validateDraftSharedPath(raw string) error {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return fmt.Errorf("shared_paths entry must not be empty")
+	}
+	if strings.ContainsAny(p, "\x00\r\n") {
+		return fmt.Errorf("shared_paths entry %q contains invalid control characters", raw)
+	}
+	// Normalize backslashes so Windows-style absolute/traversal paths are rejected on all OSes.
+	norm := strings.ReplaceAll(p, "\\", "/")
+	if strings.HasPrefix(norm, "/") || filepath.IsAbs(p) || (len(norm) >= 2 && norm[1] == ':') {
+		return fmt.Errorf("shared_paths entry %q must be a relative path inside the repository", raw)
+	}
+	for _, seg := range strings.Split(norm, "/") {
+		if seg == ".." {
+			return fmt.Errorf("shared_paths entry %q must not contain path traversal (..)", raw)
+		}
+	}
+	clean := filepath.Clean(norm)
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || filepath.IsAbs(clean) {
+		return fmt.Errorf("shared_paths entry %q must be a clean relative path inside the repository", raw)
+	}
+	return nil
+}
+
 // validateDraftPreview merges preview into an in-memory deep copy of the live ScopeRegistry
 // and performs complete schema, conflict, policy, graph, and DAG validation with zero disk side effects.
 func (m *Manager) validateDraftPreview(scopeRoot, mode string, preview *protocol.TaskHubDraftPreview) (*protocol.TaskHubDraftValidation, error) {
@@ -419,6 +446,50 @@ func (m *Manager) validateDraftPreview(scopeRoot, mode string, preview *protocol
 		}
 		if len(db.Triggers) > maxDraftBotTriggers {
 			addBotErr(botID, fmt.Sprintf("too many cron triggers (%d > max %d)", len(db.Triggers), maxDraftBotTriggers))
+		}
+		if db.Runtime.TimeoutSec < 0 {
+			addBotErr(botID, fmt.Sprintf("runtime.timeout_sec must be >= 0 (got %d)", db.Runtime.TimeoutSec))
+		}
+		if db.Workspace.RetainHours < 0 {
+			addBotErr(botID, fmt.Sprintf("workspace.retain_hours must be >= 0 (got %d)", db.Workspace.RetainHours))
+		}
+		for si, sp := range db.Workspace.SharedPaths {
+			if err := validateDraftSharedPath(sp); err != nil {
+				addBotErr(botID, fmt.Sprintf("workspace.shared_paths[%d]: %v", si, err))
+			}
+		}
+		if db.Budget.MaxConcurrency < 0 {
+			addBotErr(botID, fmt.Sprintf("budget.max_concurrency must be >= 0 (got %d)", db.Budget.MaxConcurrency))
+		}
+		if db.Budget.MaxRetries < 0 {
+			addBotErr(botID, fmt.Sprintf("budget.max_retries must be >= 0 (got %d)", db.Budget.MaxRetries))
+		}
+		if db.Budget.MaxHops < 0 {
+			addBotErr(botID, fmt.Sprintf("budget.max_hops must be >= 0 (got %d)", db.Budget.MaxHops))
+		}
+		if db.Budget.MaxQueued < 0 {
+			addBotErr(botID, fmt.Sprintf("budget.max_queued must be >= 0 (got %d)", db.Budget.MaxQueued))
+		}
+		if db.Budget.RateLimitPerHr < 0 {
+			addBotErr(botID, fmt.Sprintf("budget.rate_limit_per_hour must be >= 0 (got %d)", db.Budget.RateLimitPerHr))
+		}
+		seenTriggerIDs := make(map[string]bool, len(db.Triggers))
+		for ti, tr := range db.Triggers {
+			tid := strings.TrimSpace(tr.ID)
+			if tid != "" {
+				if seenTriggerIDs[tid] {
+					addBotErr(botID, fmt.Sprintf("triggers[%d]: duplicate trigger id %q", ti, tid))
+				}
+				seenTriggerIDs[tid] = true
+			}
+			if tz := strings.TrimSpace(tr.Timezone); tz != "" {
+				if _, tzErr := time.LoadLocation(tz); tzErr != nil {
+					addBotErr(botID, fmt.Sprintf("triggers[%d]: invalid timezone %q: %v", ti, tz, tzErr))
+				}
+			}
+			if len(tr.BodyMD) > maxDraftTaskBodyBytes {
+				addBotErr(botID, fmt.Sprintf("triggers[%d]: body_md exceeds %d byte limit", ti, maxDraftTaskBodyBytes))
+			}
 		}
 		if rpcErr := guard.ValidateEffort(strings.TrimSpace(db.Runtime.Effort)); rpcErr != nil {
 			addBotErr(botID, rpcErr.Message)
@@ -609,8 +680,28 @@ func (m *Manager) validateDraftTaskItem(
 	if err := validateJSONSafeValue(item.Fields); err != nil {
 		addErr(fmt.Sprintf("fields: %v", err))
 	}
+	if item.PermissionGrant != nil {
+		if ws := strings.TrimSpace(item.PermissionGrant.WorkspaceMode); ws != "" {
+			if _, ok := workspaceRank(ws); !ok {
+				addErr(fmt.Sprintf("permission_grant.workspace_mode %q is invalid", ws))
+			} else if (ws == WorkspaceWorktree || ws == WorkspaceInheritWorktree || ws == WorkspaceBranchWorktree) &&
+				mergedReg.ScopeRoot != "" && !mergedReg.IsGitRepo {
+				addErr(fmt.Sprintf("permission_grant.workspace_mode=%s requires a Git repository project", ws))
+			}
+		}
+		if cp := strings.TrimSpace(item.PermissionGrant.CLIPermission); cp != "" {
+			if _, ok := cliPermRank(cp); !ok {
+				addErr(fmt.Sprintf("permission_grant.cli_permission %q is invalid", cp))
+			}
+		}
+	}
 	if item.RuntimeOverride != nil {
-		if rpcErr := guard.ValidateEffort(strings.TrimSpace(item.RuntimeOverride.Effort)); rpcErr != nil {
+		if mStr := strings.TrimSpace(item.RuntimeOverride.Model); mStr != "" {
+			if strings.ContainsAny(mStr, "\x00\r\n") || len(mStr) > 256 {
+				addErr("runtime_override.model is invalid (control characters or > 256 bytes)")
+			}
+		}
+		if rpcErr := guard.ValidateEffort(item.RuntimeOverride.Effort); rpcErr != nil {
 			addErr(fmt.Sprintf("runtime_override.effort: %s", rpcErr.Message))
 		}
 	}
@@ -638,6 +729,9 @@ func (m *Manager) validateDraftTaskItem(
 			return
 		}
 	} else if matchedBot == nil {
+		if item.PermissionGrant != nil && strings.TrimSpace(item.PermissionGrant.CLIPermission) == CLIPermFullAccess {
+			addErr("permission_grant.cli_permission=full-access is not permitted when no target bot policy is resolved")
+		}
 		val.Warnings = append(val.Warnings, fmt.Sprintf("%s: no bot in scope accepts task type %q yet", label, item.Type))
 		return
 	}

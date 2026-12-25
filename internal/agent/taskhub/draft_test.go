@@ -1151,3 +1151,408 @@ func TestTaskHubDraftApplyZeroSideEffectsTrustRedLineRollbackAndTaskGroupDAG(t *
 		}
 	})
 }
+
+func TestTaskHubDraftAegisReviewRegressions(t *testing.T) {
+	t.Run("MF1_unmatched_bot_still_validates_grant_and_override_and_policy_accepts_custom_effort", func(t *testing.T) {
+		env := newDraftTestEnv(t)
+
+		// No bots exist in Global scope -> matchedBot == nil for general.task.
+		valBad, err := env.mgr.validateDraftPreview("", protocol.TaskHubDraftModeTask, &protocol.TaskHubDraftPreview{
+			Summary: "Unmatched task with bad grants",
+			Task: &protocol.DraftTaskItemSpec{
+				Type:  "general.task",
+				Title: "Sneaky task",
+				PermissionGrant: &protocol.TaskPermissionGrant{
+					WorkspaceMode: "bogus-mode",
+					CLIPermission: CLIPermFullAccess,
+				},
+				RuntimeOverride: &protocol.TaskRuntimeOverride{
+					Model:  "bad\nmodel",
+					Effort: "bad effort!",
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("validateDraftPreview: %v", err)
+		}
+		if valBad.Valid {
+			t.Fatalf("expected validation failure when matchedBot == nil with invalid grant/override")
+		}
+		joined := strings.Join(valBad.Errors, " | ")
+		for _, want := range []string{
+			"permission_grant.workspace_mode",
+			"full-access is not permitted when no target bot policy is resolved",
+			"runtime_override.model is invalid",
+			"runtime_override.effort",
+		} {
+			if !strings.Contains(joined, want) {
+				t.Fatalf("expected error containing %q, got: %s", want, joined)
+			}
+		}
+
+		// ResolveEffectivePolicy accepts CLI-specific effort tokens (none, minimal, max, ultra, auto)
+		// and rejects unsafe effort tokens.
+		bot := BotSpec{
+			ID:          "eff-bot",
+			Runtime:     BotRuntimeSpec{CLI: "agy"},
+			Workspace:   BotWorkspaceSpec{Mode: WorkspaceReadOnly},
+			Permissions: BotPermissionsSpec{CLIPermission: CLIPermDefault},
+		}
+		for _, customEffort := range []string{"none", "minimal", "max", "ultra", "auto"} {
+			eff, pErr := ResolveEffectivePolicy(env.cfg, bot, nil, &protocol.TaskRuntimeOverride{Effort: customEffort})
+			if pErr != nil || eff.Effort != customEffort {
+				t.Fatalf("expected ResolveEffectivePolicy to accept effort %q, got eff=%+v err=%v", customEffort, eff, pErr)
+			}
+		}
+		if _, pErr := ResolveEffectivePolicy(env.cfg, bot, nil, &protocol.TaskRuntimeOverride{Effort: "bad;rm"}); pErr == nil {
+			t.Fatalf("expected ResolveEffectivePolicy to reject invalid effort")
+		}
+	})
+
+	t.Run("MF2_rollback_on_kickoff_failure_group_subtask_failure_and_trust_failure", func(t *testing.T) {
+		origTT := []byte("version: 1\ntypes:\n  orig.keep:\n    description: \"keep\"\n")
+
+		// Case A: trust_bots=true + single kickoff task failure -> zero files, zero trust, zero tasks.
+		t.Run("trust_bots_true_with_kickoff_task_failure", func(t *testing.T) {
+			env := newDraftTestEnv(t)
+			if _, err := writeFileNoSymlink(env.globalDir, "task-types.yaml", origTT, true); err != nil {
+				t.Fatal(err)
+			}
+			env.rt.onCreate = func(_ context.Context, key runtime.SessionKey, _ string, _ runtime.PromptInput, _ runtime.ConfigPatch, m *draftMockRuntime) *protocol.RPCError {
+				m.setOutput(key, sampleWorkflowDraftJSON)
+				go m.emitTurnFinished(key, nil)
+				return nil
+			}
+			resp, err := env.mgr.StartTaskHubDraft(context.Background(), protocol.StartTaskHubDraftRequest{
+				Mode:   protocol.TaskHubDraftModeWorkflow,
+				Prompt: "Workflow kickoff fail",
+				CLI:    "agy",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			waitForDraftStatus(t, env.mgr, resp.Job.JobID, protocol.TaskHubDraftStatusCompleted)
+
+			env.mgr.testDraftApplyHook = func(stage, _ string) error {
+				if stage == "create_task" {
+					return fmt.Errorf("injected kickoff task failure")
+				}
+				return nil
+			}
+			if _, err := env.mgr.ApplyTaskHubDraft(context.Background(), protocol.ApplyTaskHubDraftRequest{
+				JobID:     resp.Job.JobID,
+				TrustBots: true,
+			}, "owner"); err == nil {
+				t.Fatalf("expected ApplyTaskHubDraft to fail on kickoff failure")
+			}
+
+			// Verify complete rollback: no bot dirs, task-types.yaml restored, zero trust rows, zero tasks, phase ready.
+			for _, bid := range []string{"impl-bot", "rev-bot"} {
+				if _, sErr := os.Stat(filepath.Join(env.globalDir, "bots", bid)); !os.IsNotExist(sErr) {
+					t.Fatalf("expected bots/%s rolled back", bid)
+				}
+				if _, tErr := env.store.GetBotTrust(context.Background(), "", bid); tErr == nil {
+					t.Fatalf("expected zero bot_trust row for %s", bid)
+				}
+			}
+			gotTT, _ := os.ReadFile(filepath.Join(env.globalDir, "task-types.yaml"))
+			if string(gotTT) != string(origTT) {
+				t.Fatalf("expected task-types.yaml restored byte-for-byte")
+			}
+			tasks, _ := env.store.ListTasks(context.Background(), TaskFilter{Scope: "all"})
+			if len(tasks) != 0 {
+				t.Fatalf("expected 0 tasks after rollback, got %d", len(tasks))
+			}
+			after, _ := env.mgr.GetTaskHubDraft(context.Background(), resp.Job.JobID)
+			if after.Job.Phase != protocol.TaskHubDraftPhaseReady || after.Job.AppliedAt != 0 {
+				t.Fatalf("expected reverted ready phase, got %+v", after.Job)
+			}
+		})
+
+		// Case B: TaskGroup fails on 2nd subtask -> 1st subtask + draft group + files all rolled back.
+		t.Run("task_group_second_subtask_failure_rolls_back_all", func(t *testing.T) {
+			env := newDraftTestEnv(t)
+			if _, err := writeFileNoSymlink(env.globalDir, "task-types.yaml", origTT, true); err != nil {
+				t.Fatal(err)
+			}
+			groupWF := `{
+				"summary": "Workflow with 2-task group",
+				"task_types": [{"name": "wf.step", "description": "Step"}],
+				"bots": [{
+					"id": "step-bot", "name": "Step Bot", "accepts": ["wf.step"], "emits": ["finish"],
+					"runtime": {"cli": "agy"}, "workspace": {"mode": "readonly"},
+					"permissions": {"cli_permission": "default"}, "soul_md": "# Step Bot"
+				}],
+				"task_group": {
+					"title": "Two Steps",
+					"tasks": [
+						{"ref_id": "s1", "type": "wf.step", "title": "Step 1"},
+						{"ref_id": "s2", "type": "wf.step", "title": "Step 2", "depends_on": ["s1"]}
+					]
+				}
+			}`
+			env.rt.onCreate = func(_ context.Context, key runtime.SessionKey, _ string, _ runtime.PromptInput, _ runtime.ConfigPatch, m *draftMockRuntime) *protocol.RPCError {
+				m.setOutput(key, groupWF)
+				go m.emitTurnFinished(key, nil)
+				return nil
+			}
+			resp, err := env.mgr.StartTaskHubDraft(context.Background(), protocol.StartTaskHubDraftRequest{
+				Mode:   protocol.TaskHubDraftModeWorkflow,
+				Prompt: "Group rollback",
+				CLI:    "agy",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			waitForDraftStatus(t, env.mgr, resp.Job.JobID, protocol.TaskHubDraftStatusCompleted)
+
+			env.mgr.testDraftApplyHook = func(stage, id string) error {
+				if stage == "create_group_task" && id == "s2" {
+					return fmt.Errorf("injected 2nd subtask failure")
+				}
+				return nil
+			}
+			if _, err := env.mgr.ApplyTaskHubDraft(context.Background(), protocol.ApplyTaskHubDraftRequest{
+				JobID:     resp.Job.JobID,
+				TrustBots: true,
+			}, "owner"); err == nil {
+				t.Fatalf("expected ApplyTaskHubDraft to fail on 2nd subtask")
+			}
+
+			tasks, _ := env.store.ListTasks(context.Background(), TaskFilter{Scope: "all", IncludeArchived: true})
+			if len(tasks) != 0 {
+				t.Fatalf("expected 0 residual tasks after TaskGroup rollback, got %d", len(tasks))
+			}
+			groups, _ := env.store.ListTaskGroups(context.Background(), TaskGroupFilter{Scope: "all", IncludeArchived: true})
+			if len(groups) != 0 {
+				t.Fatalf("expected 0 residual task groups after rollback, got %d", len(groups))
+			}
+			if _, sErr := os.Stat(filepath.Join(env.globalDir, "bots", "step-bot")); !os.IsNotExist(sErr) {
+				t.Fatalf("expected bots/step-bot rolled back")
+			}
+			gotTT, _ := os.ReadFile(filepath.Join(env.globalDir, "task-types.yaml"))
+			if string(gotTT) != string(origTT) {
+				t.Fatalf("expected task-types.yaml restored byte-for-byte")
+			}
+		})
+
+		// Case C: UpsertBotTrust fails on 2nd bot -> error NOT swallowed, 1st bot trust + kickoff task + files rolled back!
+		t.Run("trust_write_failure_not_swallowed_and_rolls_back_all", func(t *testing.T) {
+			env := newDraftTestEnv(t)
+			if _, err := writeFileNoSymlink(env.globalDir, "task-types.yaml", origTT, true); err != nil {
+				t.Fatal(err)
+			}
+			env.rt.onCreate = func(_ context.Context, key runtime.SessionKey, _ string, _ runtime.PromptInput, _ runtime.ConfigPatch, m *draftMockRuntime) *protocol.RPCError {
+				m.setOutput(key, sampleWorkflowDraftJSON)
+				go m.emitTurnFinished(key, nil)
+				return nil
+			}
+			resp, err := env.mgr.StartTaskHubDraft(context.Background(), protocol.StartTaskHubDraftRequest{
+				Mode:   protocol.TaskHubDraftModeWorkflow,
+				Prompt: "Trust write fail",
+				CLI:    "agy",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			waitForDraftStatus(t, env.mgr, resp.Job.JobID, protocol.TaskHubDraftStatusCompleted)
+
+			env.mgr.testDraftApplyHook = func(stage, id string) error {
+				if stage == "upsert_bot_trust" && id == "rev-bot" {
+					return fmt.Errorf("injected sqlite trust write error")
+				}
+				return nil
+			}
+			if _, err := env.mgr.ApplyTaskHubDraft(context.Background(), protocol.ApplyTaskHubDraftRequest{
+				JobID:     resp.Job.JobID,
+				TrustBots: true,
+			}, "owner"); err == nil || !strings.Contains(err.Error(), "injected sqlite trust write error") {
+				t.Fatalf("expected explicit trust write error (not swallowed), got %v", err)
+			}
+
+			// First bot's trust row MUST be rolled back!
+			for _, bid := range []string{"impl-bot", "rev-bot"} {
+				if _, tErr := env.store.GetBotTrust(context.Background(), "", bid); tErr == nil {
+					t.Fatalf("expected bot_trust for %s to be rolled back", bid)
+				}
+				if _, sErr := os.Stat(filepath.Join(env.globalDir, "bots", bid)); !os.IsNotExist(sErr) {
+					t.Fatalf("expected bots/%s to be rolled back", bid)
+				}
+			}
+			tasks, _ := env.store.ListTasks(context.Background(), TaskFilter{Scope: "all"})
+			if len(tasks) != 0 {
+				t.Fatalf("expected kickoff task rolled back on trust failure, got %d", len(tasks))
+			}
+			gotTT, _ := os.ReadFile(filepath.Join(env.globalDir, "task-types.yaml"))
+			if string(gotTT) != string(origTT) {
+				t.Fatalf("expected task-types.yaml restored byte-for-byte")
+			}
+		})
+	})
+
+	t.Run("MF3_readonly_after_scope_lock_and_shutdown_guards", func(t *testing.T) {
+		env := newDraftTestEnv(t)
+		env.rt.onCreate = func(_ context.Context, key runtime.SessionKey, _ string, _ runtime.PromptInput, _ runtime.ConfigPatch, m *draftMockRuntime) *protocol.RPCError {
+			m.setOutput(key, sampleWorkflowDraftJSON)
+			go m.emitTurnFinished(key, nil)
+			return nil
+		}
+		resp, err := env.mgr.StartTaskHubDraft(context.Background(), protocol.StartTaskHubDraftRequest{
+			Mode:   protocol.TaskHubDraftModeWorkflow,
+			Prompt: "Readonly race test",
+			CLI:    "agy",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitForDraftStatus(t, env.mgr, resp.Job.JobID, protocol.TaskHubDraftStatusCompleted)
+
+		// Hold the per-scope apply lock, start ApplyTaskHubDraft, switch to ModeReadOnly while blocked,
+		// then release the scope lock -> Apply MUST fail with ErrMachineReadOnly and write zero files!
+		unlock := env.mgr.lockTaskGroup("draft-apply:")
+		errCh := make(chan error, 1)
+		go func() {
+			_, aErr := env.mgr.ApplyTaskHubDraft(context.Background(), protocol.ApplyTaskHubDraftRequest{
+				JobID: resp.Job.JobID,
+			}, "owner")
+			errCh <- aErr
+		}()
+		// Wait until Apply has set Phase=applying and is queued on the scope lock.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			cur, _ := env.mgr.GetTaskHubDraft(context.Background(), resp.Job.JobID)
+			if cur != nil && cur.Job.Phase == protocol.TaskHubDraftPhaseApplying {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if err := env.guard.SetMode(config.ModeReadOnly); err != nil {
+			t.Fatal(err)
+		}
+		unlock()
+
+		applyErr := <-errCh
+		if applyErr == nil || applyErr.(*protocol.RPCError).Code != protocol.ErrMachineReadOnly {
+			t.Fatalf("expected ErrMachineReadOnly after readonly toggle during scope lock wait, got %v", applyErr)
+		}
+		if _, sErr := os.Stat(filepath.Join(env.globalDir, "bots", "impl-bot")); !os.IsNotExist(sErr) {
+			t.Fatalf("expected zero disk writes when flipped to readonly before write")
+		}
+		after, _ := env.mgr.GetTaskHubDraft(context.Background(), resp.Job.JobID)
+		if after.Job.Phase != protocol.TaskHubDraftPhaseReady {
+			t.Fatalf("expected phase reverted to ready, got %s", after.Job.Phase)
+		}
+	})
+
+	t.Run("MF4_embedded_markdown_json_code_fence_and_bot_spec_field_validation", func(t *testing.T) {
+		// 1. Embedded ```json { ... } ``` inside soul_md wrapped in outer ```json ... ``` fence must parse cleanly.
+		nestedOutput := "```json\n" + `{
+  "summary": "Bot with embedded code fence",
+  "bots": [
+    {
+      "id": "fence-bot",
+      "name": "Fence Bot",
+      "accepts": ["general.task"],
+      "emits": ["finish"],
+      "runtime": { "cli": "agy" },
+      "workspace": { "mode": "readonly" },
+      "permissions": { "cli_permission": "default" },
+      "soul_md": "# Fence Bot\n\nExample payload:\n` + "```json\\n{\\\"ok\\\": true}\\n```" + `\n\nAlways respond clearly."
+    }
+  ]
+}` + "\n```"
+		parsed, err := parseTaskHubDraftOutput(nestedOutput, protocol.TaskHubDraftModeBot, "agy", "", "")
+		if err != nil {
+			t.Fatalf("parseTaskHubDraftOutput failed on embedded json fence: %v", err)
+		}
+		if len(parsed.Bots) != 1 || parsed.Bots[0].ID != "fence-bot" || !strings.Contains(parsed.Bots[0].SoulMD, `{"ok": true}`) {
+			t.Fatalf("unexpected parsed bot: %+v", parsed.Bots)
+		}
+
+		// 2. DraftBotSpec shared_paths, negative numeric fields, duplicate trigger ID, invalid timezone, oversized trigger body.
+		env := newDraftTestEnv(t)
+		val, vErr := env.mgr.validateDraftPreview("", protocol.TaskHubDraftModeBot, &protocol.TaskHubDraftPreview{
+			Summary: "Bad bot fields",
+			Bots: []protocol.DraftBotSpec{
+				{
+					ID:          "bad-fields-bot",
+					Name:        "Bad Fields",
+					Accepts:     []string{"general.task"},
+					Runtime:     protocol.BotRuntimeSummary{CLI: "agy", TimeoutSec: -10},
+					Workspace:   protocol.BotWorkspaceSummary{Mode: WorkspaceReadOnly, RetainHours: -1, SharedPaths: []string{"/etc/passwd", "../secret", "C:\\Windows"}},
+					Permissions: protocol.BotPermissionsSummary{CLIPermission: CLIPermDefault},
+					Budget: protocol.DraftBotBudgetSpec{
+						MaxConcurrency: -1,
+						MaxRetries:     -2,
+						MaxHops:        -3,
+						MaxQueued:      -4,
+						RateLimitPerHr: -5,
+					},
+					Triggers: []protocol.DraftCronTriggerSpec{
+						{ID: "dup", Schedule: "0 9 * * *", Timezone: "Mars/Olympus", TaskType: "general.task", Title: "T1", BodyMD: strings.Repeat("x", maxDraftTaskBodyBytes+1)},
+						{ID: "dup", Schedule: "0 10 * * *", TaskType: "general.task", Title: "T2"},
+					},
+					SoulMD: "# Bad Fields",
+				},
+			},
+		})
+		if vErr != nil {
+			t.Fatalf("validateDraftPreview: %v", vErr)
+		}
+		if val.Valid {
+			t.Fatalf("expected validation failure for bad bot spec fields")
+		}
+		botErr := val.BotErrors["bad-fields-bot"]
+		for _, want := range []string{
+			"runtime.timeout_sec",
+			"workspace.retain_hours",
+			"workspace.shared_paths[0]",
+			"workspace.shared_paths[1]",
+			"workspace.shared_paths[2]",
+			"budget.max_concurrency",
+			"budget.max_retries",
+			"budget.max_hops",
+			"budget.max_queued",
+			"budget.rate_limit_per_hour",
+			"duplicate trigger id",
+			"invalid timezone",
+			"body_md exceeds",
+		} {
+			if !strings.Contains(botErr, want) {
+				t.Fatalf("expected bot error containing %q, got: %s", want, botErr)
+			}
+		}
+	})
+
+	t.Run("Nit1_early_permission_decisions_during_create_trigger_circuit_breaker", func(t *testing.T) {
+		env := newDraftTestEnv(t)
+		env.rt.onCreate = func(_ context.Context, key runtime.SessionKey, _ string, _ runtime.PromptInput, _ runtime.ConfigPatch, m *draftMockRuntime) *protocol.RPCError {
+			// Emit 6 auto_denied permission decisions BEFORE CreateSession returns!
+			for i := 1; i <= 6; i++ {
+				m.emitPermissionDecision(key, runtime.PermissionDecision{
+					ToolTitle: fmt.Sprintf("early-shell-%d", i),
+					Verdict:   "auto_denied",
+					OptionID:  "reject_once",
+					Reason:    "headless_non_interactive",
+				})
+			}
+			return nil
+		}
+		resp, err := env.mgr.StartTaskHubDraft(context.Background(), protocol.StartTaskHubDraftRequest{
+			Mode:   protocol.TaskHubDraftModeTask,
+			Prompt: "Early permission decision burst",
+			CLI:    "agy",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		failed := waitForDraftStatus(t, env.mgr, resp.Job.JobID, protocol.TaskHubDraftStatusFailed)
+		if !strings.Contains(failed.Error, "auto-denied") {
+			t.Fatalf("expected early permission decision circuit breaker failure, got %q", failed.Error)
+		}
+		auditBytes, _ := os.ReadFile(env.auditPath)
+		if !strings.Contains(string(auditBytes), "auto_deny_limit") {
+			t.Fatalf("expected auto_deny_limit in audit log, got:\n%s", string(auditBytes))
+		}
+	})
+}

@@ -525,6 +525,9 @@ func (m *Manager) onRuntimePermissionDecision(key runtime.SessionKey, dec runtim
 	}
 	rc := m.runsBySession[key]
 	if rc == nil || rc.State != runStateActive {
+		if m.pendingDraftCreates > 0 && len(m.earlyDraftPermDec) < 128 && len(m.earlyDraftPermDec[key]) < 64 {
+			m.earlyDraftPermDec[key] = append(m.earlyDraftPermDec[key], dec)
+		}
 		m.mu.Unlock()
 		return
 	}

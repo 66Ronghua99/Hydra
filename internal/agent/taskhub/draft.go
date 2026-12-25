@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -307,6 +306,10 @@ func (m *Manager) StartTaskHubDraft(_ context.Context, req protocol.StartTaskHub
 		m.mu.Unlock()
 		return nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "task hub is shutting down"}
 	}
+	if m.isReadOnly() {
+		m.mu.Unlock()
+		return nil, &protocol.RPCError{Code: protocol.ErrMachineReadOnly, Message: "machine is in read-only mode"}
+	}
 	if m.draftActiveCount+len(m.draftQueue) >= maxConcurrentDraftJobs+maxQueuedDraftJobs {
 		m.mu.Unlock()
 		return nil, &protocol.RPCError{
@@ -482,6 +485,10 @@ func (m *Manager) RetryTaskHubDraft(_ context.Context, req protocol.RetryTaskHub
 		m.mu.Unlock()
 		return nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "task hub is shutting down"}
 	}
+	if m.isReadOnly() {
+		m.mu.Unlock()
+		return nil, &protocol.RPCError{Code: protocol.ErrMachineReadOnly, Message: "machine is in read-only mode"}
+	}
 	rec, ok := m.draftJobs[jobID]
 	if !ok {
 		m.mu.Unlock()
@@ -534,6 +541,14 @@ func (m *Manager) RetryTaskHubDraft(_ context.Context, req protocol.RetryTaskHub
 	}
 
 	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		return nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "task hub is shutting down"}
+	}
+	if m.isReadOnly() {
+		m.mu.Unlock()
+		return nil, &protocol.RPCError{Code: protocol.ErrMachineReadOnly, Message: "machine is in read-only mode"}
+	}
 	rec, ok = m.draftJobs[jobID]
 	if !ok {
 		m.mu.Unlock()
@@ -945,6 +960,7 @@ func (m *Manager) endPendingDraftCreateLocked() {
 	if m.pendingDraftCreates == 0 {
 		clear(m.earlyDraftTurnFinish)
 		clear(m.earlyDraftInteract)
+		clear(m.earlyDraftPermDec)
 	}
 }
 
@@ -993,6 +1009,7 @@ func (m *Manager) executeHeadlessDraftSession(ctx context.Context, jobID string,
 	key := runtime.SessionKey{AgentType: req.CLI, SessionID: sessionID}
 	doneCh := make(chan draftTurnResult, 1)
 	var earlyItems []protocol.PendingInteraction
+	var earlyPermDecs []runtime.PermissionDecision
 
 	m.mu.Lock()
 	m.knownDraftSessions[key] = struct{}{}
@@ -1002,6 +1019,7 @@ func (m *Manager) executeHeadlessDraftSession(ctx context.Context, jobID string,
 	if earlyErr, ok := m.earlyDraftTurnFinish[key]; ok {
 		delete(m.earlyDraftTurnFinish, key)
 		delete(m.earlyDraftInteract, key)
+		delete(m.earlyDraftPermDec, key)
 		doneCh <- draftTurnResult{err: earlyErr}
 	} else {
 		m.draftSessions[key] = &draftSessionState{
@@ -1012,6 +1030,10 @@ func (m *Manager) executeHeadlessDraftSession(ctx context.Context, jobID string,
 			earlyItems = append([]protocol.PendingInteraction(nil), items...)
 			delete(m.earlyDraftInteract, key)
 		}
+		if decs, ok := m.earlyDraftPermDec[key]; ok {
+			earlyPermDecs = append([]runtime.PermissionDecision(nil), decs...)
+			delete(m.earlyDraftPermDec, key)
+		}
 	}
 	creatingDraft = false
 	m.endPendingDraftCreateLocked()
@@ -1021,6 +1043,9 @@ func (m *Manager) executeHeadlessDraftSession(ctx context.Context, jobID string,
 		_ = m.store.RecordDraftSession(context.Background(), req.CLI, sessionID)
 	}
 
+	for _, dec := range earlyPermDecs {
+		m.handleDraftPermissionDecision(key, dec)
+	}
 	for _, item := range earlyItems {
 		m.dispatchDraftInteraction(key, item)
 	}
@@ -1034,6 +1059,7 @@ func (m *Manager) executeHeadlessDraftSession(ctx context.Context, jobID string,
 		m.mu.Lock()
 		delete(m.draftSessions, key)
 		delete(m.earlyDraftInteract, key)
+		delete(m.earlyDraftPermDec, key)
 		m.mu.Unlock()
 		m.rt.CloseSession(context.Background(), req.CLI, sessionID)
 	}()
@@ -1461,25 +1487,59 @@ Owner request:
 	), nil
 }
 
-var draftJSONFenceRe = regexp.MustCompile("(?s)```(?:json)?\\s*(\\{.*?\\})\\s*```")
+func stripOuterMarkdownFence(s string) (string, bool) {
+	trimmed := strings.TrimSpace(s)
+	if !strings.HasPrefix(trimmed, "```") {
+		return "", false
+	}
+	nl := strings.IndexByte(trimmed, '\n')
+	if nl < 0 {
+		return "", false
+	}
+	rest := trimmed[nl+1:]
+	endIdx := strings.LastIndex(rest, "```")
+	if endIdx < 0 {
+		return "", false
+	}
+	// Only treat as outer fence if nothing non-whitespace follows the closing fence.
+	if strings.TrimSpace(rest[endIdx+3:]) != "" {
+		return "", false
+	}
+	return strings.TrimSpace(rest[:endIdx]), true
+}
 
 func parseTaskHubDraftOutput(raw, mode, defaultCLI, defaultModel, defaultEffort string) (*protocol.TaskHubDraftPreview, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return nil, fmt.Errorf("AI draft returned empty output")
 	}
-	jsonPayload := trimmed
-	if m := draftJSONFenceRe.FindStringSubmatch(trimmed); len(m) == 2 {
-		jsonPayload = m[1]
-	} else if start := strings.Index(trimmed, "{"); start >= 0 {
+
+	var preview protocol.TaskHubDraftPreview
+	var lastErr error
+	candidates := []string{trimmed}
+	if inner, ok := stripOuterMarkdownFence(trimmed); ok && inner != "" {
+		candidates = append(candidates, inner)
+	}
+	if start := strings.Index(trimmed, "{"); start >= 0 {
 		if end := strings.LastIndex(trimmed, "}"); end > start {
-			jsonPayload = trimmed[start : end+1]
+			span := strings.TrimSpace(trimmed[start : end+1])
+			if span != "" && span != trimmed {
+				candidates = append(candidates, span)
+			}
 		}
 	}
 
-	var preview protocol.TaskHubDraftPreview
-	if err := json.Unmarshal([]byte(jsonPayload), &preview); err != nil {
-		return nil, fmt.Errorf("parse AI draft JSON: %w", err)
+	parsed := false
+	for _, cand := range candidates {
+		if err := json.Unmarshal([]byte(cand), &preview); err == nil {
+			parsed = true
+			break
+		} else {
+			lastErr = err
+		}
+	}
+	if !parsed {
+		return nil, fmt.Errorf("parse AI draft JSON: %w", lastErr)
 	}
 	preview.Summary = strings.TrimSpace(preview.Summary)
 	if preview.Summary == "" {

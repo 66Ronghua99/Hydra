@@ -65,6 +65,27 @@ func (s *Store) GetBotTrust(ctx context.Context, scopeRoot, botID string) (*BotT
 	return &rec, nil
 }
 
+// DeleteBotTrust removes a bot_trust row (used for atomic rollback when a multi-step
+// draft Apply fails after partially writing trust records).
+func (s *Store) DeleteBotTrust(ctx context.Context, scopeRoot, botID string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM bot_trust WHERE scope_root = ? AND bot_id = ?`, scopeRoot, botID)
+	return err
+}
+
+// DeleteTask removes a task row (cascading events/asks/runs). Used strictly for rolling back
+// freshly created unstarted draft Apply tasks when a later step fails.
+func (s *Store) DeleteTask(ctx context.Context, taskID string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM tasks WHERE id = ?`, taskID)
+	return err
+}
+
+// DeleteTaskGroup removes a task_groups row. Used strictly for rolling back a freshly created
+// draft TaskGroup when subtask creation, trust, or activation fails.
+func (s *Store) DeleteTaskGroup(ctx context.Context, groupID string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM task_groups WHERE id = ?`, groupID)
+	return err
+}
+
 func (s *Store) ListReadyProjectRoots(ctx context.Context) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT DISTINCT project_root
