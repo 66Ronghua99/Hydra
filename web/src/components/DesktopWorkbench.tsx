@@ -79,6 +79,7 @@ interface Props {
   skillsNeedsUpdate?: boolean;
   releaseUpdateAvailable?: boolean;
   onOpenNewSession: (opts?: { machineId?: string; projectPath?: string; agent?: string }) => void;
+  onOpenGuide?: () => void;
   onToggleUnlock: () => void;
   onRequestUnlock: () => void;
   onLogout: () => void;
@@ -93,6 +94,7 @@ interface Props {
   onTasksNeedsYouCountChange: (machineId: string, count: number) => void;
   onTasksVisibleChange?: (visible: boolean) => void;
   externalOpenTasksSeq?: number;
+  externalOpenCoworkersSeq?: number;
   coworkersNeedsBossCount?: number;
   coworkersNeedsBossByMachine?: Record<string, number>;
   onCoworkersNeedsBossCountChange?: (
@@ -126,6 +128,7 @@ export function DesktopWorkbench({
   skillsNeedsUpdate = false,
   releaseUpdateAvailable = false,
   onOpenNewSession,
+  onOpenGuide,
   onToggleUnlock,
   onRequestUnlock,
   onLogout,
@@ -140,6 +143,7 @@ export function DesktopWorkbench({
   onTasksNeedsYouCountChange,
   onTasksVisibleChange,
   externalOpenTasksSeq = 0,
+  externalOpenCoworkersSeq = 0,
   coworkersNeedsBossCount = 0,
   coworkersNeedsBossByMachine,
   onCoworkersNeedsBossCountChange,
@@ -179,6 +183,7 @@ export function DesktopWorkbench({
   >(null);
   const extFileSeqRef = useRef(0);
   const prevExternalOpenTasksSeqRef = useRef(externalOpenTasksSeq);
+  const prevExternalOpenCoworkersSeqRef = useRef(externalOpenCoworkersSeq);
 
   // Bounded per-pane LRU keep-alive cache (max 6 tabs/pane) so switching between
   // open tabs (Coworkers, Sessions, Files/PDFs, Diffs) preserves DOM & state without remounts.
@@ -311,6 +316,17 @@ export function DesktopWorkbench({
       setWb((prev) => openWorkbenchTab(prev, tasksTab(), "active"));
     }
   }, [externalOpenTasksSeq]);
+
+  // Open or focus Co-Workers tab when requested externally (e.g. from the onboarding guide CTA).
+  useEffect(() => {
+    if (
+      externalOpenCoworkersSeq > 0 &&
+      externalOpenCoworkersSeq !== prevExternalOpenCoworkersSeqRef.current
+    ) {
+      prevExternalOpenCoworkersSeqRef.current = externalOpenCoworkersSeq;
+      setWb((prev) => openWorkbenchTab(prev, coworkersTab(), "active"));
+    }
+  }, [externalOpenCoworkersSeq]);
 
   // Seamlessly swap any open session tab in place when an ACP session rebinds after rewind.
   useEffect(() => {
@@ -725,6 +741,7 @@ export function DesktopWorkbench({
         skillsNeedsUpdate={skillsNeedsUpdate}
         releaseUpdateAvailable={releaseUpdateAvailable}
         onOpenNewSession={onOpenNewSession}
+        onOpenGuide={onOpenGuide}
         unlocked={unlocked}
         onToggleUnlock={onToggleUnlock}
         onLogout={onLogout}

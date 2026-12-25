@@ -55,6 +55,7 @@ import { EN_CHAT } from "./locales/en/chat.js";
 import { EN_COWORKERS } from "./locales/en/coworkers.js";
 import { EN_TASKS } from "./locales/en/tasks.js";
 import { EN_SETTINGS } from "./locales/en/settings.js";
+import { EN_ONBOARDING } from "./locales/en/onboarding.js";
 import { TasksView } from "../views/TasksView.js";
 import { NeedsYouBanner } from "../components/tasks/NeedsYouBanner.js";
 import { TaskRow } from "../components/tasks/TaskList.js";
@@ -109,6 +110,7 @@ describe("i18n catalog integrity (key-parity, placeholder-parity, non-empty)", (
       EN_COWORKERS,
       EN_TASKS,
       EN_SETTINGS,
+      EN_ONBOARDING,
     ];
     const seen = new Set<string>();
     const duplicates: string[] = [];

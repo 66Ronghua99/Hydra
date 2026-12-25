@@ -132,8 +132,25 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
 
 export { expect };
 
-export async function loginAndUnlock(page: Page, qaEnv: QAEnvHandle): Promise<void> {
+export interface LoginAndUnlockOptions {
+  showOnboardingGuide?: boolean;
+}
+
+export async function loginAndUnlock(
+  page: Page,
+  qaEnv: QAEnvHandle,
+  opts?: LoginAndUnlockOptions,
+): Promise<void> {
   await page.goto(qaEnv.hubUrl, { waitUntil: "domcontentloaded" });
+
+  // By default, mark the first-time Dashboard onboarding guide as already seen
+  // before Sign In so existing E2E specs do not get intercepted by the welcome
+  // dialog. Dedicated onboarding tests pass `{ showOnboardingGuide: true }`.
+  if (!opts?.showOnboardingGuide) {
+    await page.evaluate(() => {
+      window.localStorage.setItem("hydra.dashboard.guide.seenVersion", "v1");
+    });
+  }
 
   await expect(page.getByRole("heading", { name: "Hydra" })).toBeVisible();
   await page.getByLabel("Owner Password").fill(qaEnv.password);
@@ -145,6 +162,12 @@ export async function loginAndUnlock(page: Page, qaEnv: QAEnvHandle): Promise<vo
     name: /^(Unlock Key|Unlocked|Unlock Signing Key|Signing Key Unlocked)$/i,
   });
   await expect(unlockBtn).toBeVisible();
+
+  // When testing first-time onboarding guide auto-open, return before clicking
+  // the header unlock button behind the modal overlay.
+  if (opts?.showOnboardingGuide) {
+    return;
+  }
 
   // Unlock signing key if not already unlocked via persisted IndexedDB key.
   const btnText = ((await unlockBtn.textContent()) ?? "").trim();

@@ -14,6 +14,12 @@ import { DesktopWorkbench } from "./components/DesktopWorkbench.js";
 import { MobileAppShell } from "./components/MobileAppShell.js";
 import { TaskApprovalToast, type TaskApprovalToastItem } from "./components/TaskApprovalToast.js";
 import { EnrollMachineModal, type EnrollModalState } from "./components/EnrollMachineModal.js";
+import { DashboardOnboardingModal } from "./components/DashboardOnboardingModal.js";
+import {
+  loadDashboardGuideSeenVersion,
+  saveDashboardGuideSeenVersion,
+  shouldAutoOpenDashboardGuide,
+} from "./utils/onboardingGuideStorage.js";
 import { useAppNavigation, type UseAppNavigationResult } from "./hooks/useAppNavigation.js";
 import { useFleetSync } from "./hooks/useFleetSync.js";
 import {
@@ -123,6 +129,9 @@ export function App() {
   );
   const [bannerErr, setBannerErr] = useState("");
   const [externalOpenTasksSeq, setExternalOpenTasksSeq] = useState(0);
+  const [externalOpenCoworkersSeq, setExternalOpenCoworkersSeq] = useState(0);
+  const [guideOpen, setGuideOpen] = useState(false);
+  const [guideDismissedInSession, setGuideDismissedInSession] = useState(false);
 
   const isDesktopRef = useRef(isDesktop);
   isDesktopRef.current = isDesktop;
@@ -246,6 +255,7 @@ export function App() {
     setEnrollModal(null);
     setNewSessionDefaults(null);
     setCreatedSessionForDesktop(null);
+    setGuideOpen(false);
     resetNavigationState();
     setBannerErr("");
     setAuthMeta(null);
@@ -487,6 +497,65 @@ export function App() {
     [machinesRef, removeMachine, pruneForRevokedMachine, refreshAll]
   );
 
+  // First-time Dashboard onboarding guide auto-open gate ([G-TRIG-2]).
+  useEffect(() => {
+    if (guideOpen) return;
+    const shouldOpen = shouldAutoOpenDashboardGuide({
+      checkedAuth,
+      authenticated: Boolean(authMeta),
+      showUnlock,
+      settingsOpen: Boolean(settingsModalSection),
+      newSessionOpen: Boolean(newSessionDefaults),
+      enrollOpen: Boolean(enrollModal),
+      dismissedInSession: guideDismissedInSession,
+      seenVersion: loadDashboardGuideSeenVersion(),
+    });
+    if (shouldOpen) {
+      setGuideOpen(true);
+    }
+  }, [
+    guideOpen,
+    checkedAuth,
+    authMeta,
+    showUnlock,
+    settingsModalSection,
+    newSessionDefaults,
+    enrollModal,
+    guideDismissedInSession,
+  ]);
+
+  const dismissGuide = useCallback(() => {
+    saveDashboardGuideSeenVersion();
+    setGuideDismissedInSession(true);
+    setGuideOpen(false);
+  }, []);
+
+  const openGuideManually = useCallback(() => {
+    setGuideOpen(true);
+  }, []);
+
+  const handleGuideOpenNewSession = useCallback(() => {
+    dismissGuide();
+    if (activeMachine?.online) {
+      setNewSessionDefaults({ machineId: activeMachine.machine_id });
+    }
+  }, [dismissGuide, activeMachine]);
+
+  const handleGuideOpenSettingsSkills = useCallback(() => {
+    dismissGuide();
+    setSettingsModalSection("machine_skills");
+  }, [dismissGuide]);
+
+  const handleGuideOpenCoworkers = useCallback(() => {
+    dismissGuide();
+    if (isDesktopRef.current) {
+      setExternalOpenCoworkersSeq((n) => n + 1);
+    } else {
+      backFromSession();
+      setSection("coworkers");
+    }
+  }, [dismissGuide, backFromSession, setSection]);
+
   const handleViewToastTasks = useCallback(
     (toast: TaskApprovalToastItem) => {
       dismissApprovalToast(toast.id);
@@ -667,6 +736,7 @@ export function App() {
           skillsNeedsUpdate={activeMachineSkillsNeedsUpdate}
           releaseUpdateAvailable={releaseUpdateAvailable}
           onOpenNewSession={(opts) => setNewSessionDefaults(opts ?? {})}
+          onOpenGuide={openGuideManually}
           onToggleUnlock={toggleUnlock}
           onRequestUnlock={() => setShowUnlock(true)}
           onLogout={() => void handleLogout()}
@@ -681,6 +751,7 @@ export function App() {
           onTasksNeedsYouCountChange={handleTasksNeedsYouCountChange}
           onTasksVisibleChange={handleDesktopTasksVisibleChange}
           externalOpenTasksSeq={externalOpenTasksSeq}
+          externalOpenCoworkersSeq={externalOpenCoworkersSeq}
           coworkersNeedsBossCount={activeCoworkersNeedsBossCount}
           coworkersNeedsBossByMachine={coworkersNeedsBossByMachine}
           onCoworkersNeedsBossCountChange={handleCoworkersNeedsBossCountChange}
@@ -728,6 +799,7 @@ export function App() {
           onToggleMode={(id, mode) => void toggleMachineMode(id, mode)}
           onOpenAddMachine={() => void openAddMachine()}
           onOpenSettings={openSettings}
+          onOpenGuide={openGuideManually}
           onToggleUnlock={toggleUnlock}
           onRequestUnlock={() => setShowUnlock(true)}
           onLogout={() => void handleLogout()}
@@ -825,6 +897,16 @@ export function App() {
 
       {enrollModal && (
         <EnrollMachineModal enroll={enrollModal} onClose={() => setEnrollModal(null)} />
+      )}
+
+      {guideOpen && (
+        <DashboardOnboardingModal
+          canCreateSession={Boolean(activeMachine?.online)}
+          onClose={dismissGuide}
+          onOpenNewSession={handleGuideOpenNewSession}
+          onOpenSettingsSkills={handleGuideOpenSettingsSkills}
+          onOpenCoworkers={handleGuideOpenCoworkers}
+        />
       )}
     </>
   );
