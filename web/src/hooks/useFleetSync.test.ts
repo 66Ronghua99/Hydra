@@ -6,6 +6,7 @@ import {
   EventTaskHubDraftJobUpdated,
   EventWorkroomMemberStatus,
   EventWorkroomMessage,
+  EventWorkroomSchedulesUpdated,
   EventWorkroomUpdated,
   type MachineInfo,
   type SessionSummary,
@@ -424,6 +425,7 @@ describe("startFleetSyncSession teardown lifecycle", () => {
       EventWorkroomMessage,
       EventWorkroomMemberStatus,
       EventWorkroomUpdated,
+      EventWorkroomSchedulesUpdated,
       EventCoworkerRosterUpdated,
       EventCoworkerDraftJobUpdated,
     ];

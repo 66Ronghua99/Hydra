@@ -17,7 +17,8 @@ export type WorkroomConfirmAction =
   | { kind: "pause"; workroomTitle: string }
   | { kind: "archive"; workroomTitle: string }
   | { kind: "rollback_room_memory"; revisionId: number }
-  | { kind: "rollback_coworker_memory"; revisionId: number; coworkerId: string };
+  | { kind: "rollback_coworker_memory"; revisionId: number; coworkerId: string }
+  | { kind: "delete_schedule"; scheduleName: string };
 
 /**
  * Single source of truth for all 8 high-impact Workroom confirmation dialogs,
@@ -109,6 +110,17 @@ export function buildWorkroomConfirmation(
         }),
         confirmLabel: t("workroom.confirm.rollbackMemory.confirm"),
         tone: "warning",
+      };
+    case "delete_schedule":
+      return {
+        title: t("workroom.confirm.deleteSchedule.title", {
+          name: action.scheduleName,
+        }),
+        description: t("workroom.confirm.deleteSchedule.desc", {
+          name: action.scheduleName,
+        }),
+        confirmLabel: t("workroom.confirm.deleteSchedule.confirm"),
+        tone: "danger",
       };
   }
 }

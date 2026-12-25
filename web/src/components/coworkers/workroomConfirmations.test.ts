@@ -76,6 +76,12 @@ const ALL_CASES: Array<{
     expectedTone: "warning",
     expectedTokens: ["#12", "@swarm", "MEMORY.md"],
   },
+  {
+    label: "delete_schedule",
+    action: { kind: "delete_schedule", scheduleName: "Daily Standup" },
+    expectedTone: "danger",
+    expectedTokens: ["Daily Standup"],
+  },
 ];
 
 describe("workroomConfirmations", () => {

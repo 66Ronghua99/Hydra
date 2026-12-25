@@ -3,6 +3,7 @@ import {
   EventCoworkerRosterUpdated,
   EventWorkroomMemberStatus,
   EventWorkroomMessage,
+  EventWorkroomSchedulesUpdated,
   EventWorkroomUpdated,
   type CoworkerDraftJob,
   type CoworkerDraftJobEvent,
@@ -12,6 +13,8 @@ import {
   type WorkroomMemberStatusEvent,
   type WorkroomMessage,
   type WorkroomMessageEvent,
+  type WorkroomSchedule,
+  type WorkroomSchedulesUpdatedEvent,
   type WorkroomSummary,
   type WorkroomUpdatedEvent,
 } from "@hydra/protocol";
@@ -41,6 +44,9 @@ export interface CoworkersEventHandlers {
       | ((prev: WorkroomSummary | null) => WorkroomSummary | null)
   ) => void;
   setMessages: (updater: (prev: WorkroomMessage[]) => WorkroomMessage[]) => void;
+  setWorkroomSchedules?: (
+    updater: WorkroomSchedule[] | ((prev: WorkroomSchedule[]) => WorkroomSchedule[])
+  ) => void;
   onWorkroomEpochAdvanced?: (
     roomId: string,
     nextEpochMsgId: number,
@@ -129,6 +135,26 @@ export function dispatchCoworkersEventFrame(
     handlers.setSelectedWorkroomDetail((prev) =>
       prev ? applyMemberStatusToWorkroom(prev, payload) : prev
     );
+    return true;
+  }
+
+  if (frame.action === EventWorkroomSchedulesUpdated) {
+    const payload = frame.payload as WorkroomSchedulesUpdatedEvent | undefined;
+    if (!payload?.room_id || !Array.isArray(payload.schedules)) return false;
+    const activeCount = payload.schedules.filter((s) => s.enabled).length;
+    handlers.setWorkrooms((prev) =>
+      prev.map((r) =>
+        r.id === payload.room_id ? { ...r, active_schedule_count: activeCount } : r
+      )
+    );
+    handlers.setSelectedWorkroomDetail((prev) =>
+      prev && prev.id === payload.room_id
+        ? { ...prev, active_schedule_count: activeCount }
+        : prev
+    );
+    if (handlers.getSelectedWorkroomId() === payload.room_id) {
+      handlers.setWorkroomSchedules?.(payload.schedules);
+    }
     return true;
   }
 

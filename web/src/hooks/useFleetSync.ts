@@ -6,6 +6,7 @@ import {
   EventTaskHubDraftJobUpdated,
   EventWorkroomMemberStatus,
   EventWorkroomMessage,
+  EventWorkroomSchedulesUpdated,
   EventWorkroomUpdated,
   type HydraClient,
   type MachineInfo,
@@ -41,6 +42,7 @@ export function isCoworkerOrWorkroomEvent(action: string | undefined): boolean {
     action === EventWorkroomMessage ||
     action === EventWorkroomMemberStatus ||
     action === EventWorkroomUpdated ||
+    action === EventWorkroomSchedulesUpdated ||
     action === EventCoworkerRosterUpdated ||
     action === EventCoworkerDraftJobUpdated
   );

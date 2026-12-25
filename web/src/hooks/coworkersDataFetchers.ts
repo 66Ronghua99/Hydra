@@ -1,10 +1,13 @@
-import type {
-  CoworkerDraftJob,
-  CoworkerSummary,
-  CoworkerTemplate,
-  HydraClient,
-  WorkroomMessage,
-  WorkroomSummary,
+import {
+  ActionListWorkroomSchedules,
+  type CoworkerDraftJob,
+  type CoworkerSummary,
+  type CoworkerTemplate,
+  type HydraClient,
+  type ListWorkroomSchedulesResponse,
+  type WorkroomMessage,
+  type WorkroomSchedule,
+  type WorkroomSummary,
 } from "@hydra/protocol";
 import {
   mergeReferencedMessages,
@@ -621,6 +624,72 @@ export async function fetchOlderWorkroomMessages(opts: {
       refs.selectedWorkroomIdRef.current === roomId
     ) {
       setLoadingMoreMessages(false);
+    }
+  }
+}
+
+export async function fetchWorkroomSchedules(opts: {
+  client: Pick<HydraClient, "rpc">;
+  activeMachineId: string;
+  isOnline: boolean;
+  roomId: string | null;
+  refs: {
+    unmountedRef: { current: boolean };
+    loadSchedulesSeqRef: { current: number };
+    selectedWorkroomIdRef: { current: string | null };
+  };
+  setLoadingSchedules: (loading: boolean) => void;
+  setWorkroomSchedules: (schedules: WorkroomSchedule[]) => void;
+  onSchedulesLoaded?: (roomId: string, schedules: WorkroomSchedule[]) => void;
+}): Promise<void> {
+  const {
+    client,
+    activeMachineId,
+    isOnline,
+    roomId,
+    refs,
+    setLoadingSchedules,
+    setWorkroomSchedules,
+    onSchedulesLoaded,
+  } = opts;
+  const seq = ++refs.loadSchedulesSeqRef.current;
+  if (!activeMachineId || !isOnline || !roomId) {
+    setLoadingSchedules(false);
+    if (!roomId) {
+      setWorkroomSchedules([]);
+    }
+    return;
+  }
+  const cacheEpoch = runtimeMemoryCache.captureEpoch(activeMachineId);
+  setLoadingSchedules(true);
+  try {
+    const resp = await client.rpc<ListWorkroomSchedulesResponse>(
+      activeMachineId,
+      ActionListWorkroomSchedules,
+      { room_id: roomId }
+    );
+    if (
+      refs.unmountedRef.current ||
+      refs.loadSchedulesSeqRef.current !== seq ||
+      refs.selectedWorkroomIdRef.current !== roomId ||
+      !runtimeMemoryCache.isEpochCurrent(activeMachineId, cacheEpoch)
+    ) {
+      return;
+    }
+    if (!resp.error && resp.payload) {
+      const loaded = resp.payload.schedules ?? [];
+      setWorkroomSchedules(loaded);
+      onSchedulesLoaded?.(roomId, loaded);
+    }
+  } catch {
+    // Non-fatal: keep existing schedules list until next sync/refresh
+  } finally {
+    if (
+      !refs.unmountedRef.current &&
+      refs.loadSchedulesSeqRef.current === seq &&
+      refs.selectedWorkroomIdRef.current === roomId
+    ) {
+      setLoadingSchedules(false);
     }
   }
 }
