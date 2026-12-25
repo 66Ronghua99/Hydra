@@ -271,8 +271,36 @@ CREATE TABLE IF NOT EXISTS workroom_messages (
 	ref_msg_id INTEGER NOT NULL DEFAULT 0,
 	body_md TEXT NOT NULL,
 	attachments_json TEXT NOT NULL DEFAULT '[]',
+	meta_json TEXT NOT NULL DEFAULT '',
 	created_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS workroom_schedules (
+	id TEXT PRIMARY KEY,
+	room_id TEXT NOT NULL REFERENCES workrooms(id) ON DELETE CASCADE,
+	name TEXT NOT NULL,
+	cron_expr TEXT NOT NULL,
+	timezone TEXT NOT NULL DEFAULT 'UTC',
+	recipients_json TEXT NOT NULL DEFAULT '[]',
+	prompt_md TEXT NOT NULL,
+	enabled INTEGER NOT NULL DEFAULT 1,
+	skip_if_busy INTEGER NOT NULL DEFAULT 1,
+	created_by_type TEXT NOT NULL DEFAULT 'owner',
+	created_by_id TEXT NOT NULL DEFAULT 'owner',
+	last_fired_minute INTEGER NOT NULL DEFAULT 0,
+	last_fired_at INTEGER NOT NULL DEFAULT 0,
+	last_status TEXT NOT NULL DEFAULT '',
+	last_error TEXT NOT NULL DEFAULT '',
+	run_count INTEGER NOT NULL DEFAULT 0,
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_workroom_schedules_room
+	ON workroom_schedules(room_id, created_at ASC);
+
+CREATE INDEX IF NOT EXISTS idx_workroom_schedules_enabled
+	ON workroom_schedules(enabled, room_id);
 
 CREATE INDEX IF NOT EXISTS idx_workrooms_status_updated
 	ON workrooms(status, updated_at DESC, created_at DESC, id ASC);
@@ -412,6 +440,9 @@ END;
 		`); err != nil {
 			return fmt.Errorf("backfill workroom message counters: %w", err)
 		}
+	}
+	if err := s.ensureColumnExists("workroom_messages", "meta_json", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
 	}
 	if err := s.ensureColumnExists("workroom_members", "bootstrap_sent", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	_ "time/tzdata"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/accounts"
 	"github.com/66Ronghua99/Hydra/internal/agent/adapters"

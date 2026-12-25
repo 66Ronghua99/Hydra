@@ -68,6 +68,7 @@ func (u *UDSServer) Handler() http.Handler {
 	mux.HandleFunc("/v1/coworker/refresh", u.handleRefresh)
 	mux.HandleFunc("/v1/coworker/memory", u.handleMemory)
 	mux.HandleFunc("/v1/coworker/room-memory", u.handleRoomMemory)
+	mux.HandleFunc("/v1/coworker/schedules", u.handleSchedules)
 	mux.HandleFunc("/v1/coworker/idle", u.handleIdle)
 	mux.HandleFunc("/v1/coworker/complete", u.handleComplete)
 	return mux
@@ -449,6 +450,34 @@ func (u *UDSServer) handleRoomMemory(w http.ResponseWriter, r *http.Request) {
 		"limit_bytes":         res.LimitBytes,
 		"inline_budget_bytes": res.InlineBudgetBytes,
 	})
+}
+
+func (u *UDSServer) handleSchedules(w http.ResponseWriter, r *http.Request) {
+	auth, ok := u.authenticate(w, r)
+	if !ok {
+		return
+	}
+	var req CoworkerScheduleInput
+	if err := decodeCoworkerUDSJSON(r, &req); err != nil {
+		writeCoworkerUDSError(w, fmt.Errorf("%w: %v", ErrInvalidInput, err))
+		return
+	}
+
+	res, err := u.mgr.CoworkerScheduleOp(r.Context(), auth.roomID, auth.coworkerID, req)
+	if err != nil {
+		writeCoworkerUDSError(w, err)
+		return
+	}
+	payload := map[string]any{
+		"ok": true,
+	}
+	if res.Schedules != nil {
+		payload["schedules"] = res.Schedules
+	}
+	if res.Schedule != nil {
+		payload["schedule"] = res.Schedule
+	}
+	writeCoworkerUDSJSON(w, http.StatusOK, payload)
 }
 
 func (u *UDSServer) handleIdle(w http.ResponseWriter, r *http.Request) {

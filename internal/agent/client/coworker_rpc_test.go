@@ -162,6 +162,56 @@ func (s *stubCoworkerService) RollbackMemoryRevision(_ context.Context, _ protoc
 	return &protocol.RollbackMemoryRevisionResponse{OK: true, TargetType: "coworker", CoworkerID: "dev", ContentMD: "restored", SHA256: "abc"}, nil
 }
 
+func (s *stubCoworkerService) ListWorkroomSchedules(_ context.Context, req protocol.ListWorkroomSchedulesRequest) (*protocol.ListWorkroomSchedulesResponse, error) {
+	s.record("list_workroom_schedules")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.ListWorkroomSchedulesResponse{RoomID: req.RoomID, Schedules: []protocol.WorkroomSchedule{}}, nil
+}
+
+func (s *stubCoworkerService) CreateWorkroomSchedule(_ context.Context, req protocol.CreateWorkroomScheduleRequest) (*protocol.CreateWorkroomScheduleResponse, error) {
+	s.record("create_workroom_schedule")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.CreateWorkroomScheduleResponse{
+		OK:       true,
+		Schedule: protocol.WorkroomSchedule{ID: "sch-1234567890ab", RoomID: req.RoomID, Name: req.Name, CronExpr: req.CronExpr},
+	}, nil
+}
+
+func (s *stubCoworkerService) UpdateWorkroomSchedule(_ context.Context, req protocol.UpdateWorkroomScheduleRequest) (*protocol.UpdateWorkroomScheduleResponse, error) {
+	s.record("update_workroom_schedule")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.UpdateWorkroomScheduleResponse{
+		OK:       true,
+		Schedule: protocol.WorkroomSchedule{ID: req.ScheduleID, RoomID: req.RoomID},
+	}, nil
+}
+
+func (s *stubCoworkerService) DeleteWorkroomSchedule(_ context.Context, _ protocol.DeleteWorkroomScheduleRequest) (*protocol.DeleteWorkroomScheduleResponse, error) {
+	s.record("delete_workroom_schedule")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.DeleteWorkroomScheduleResponse{OK: true}, nil
+}
+
+func (s *stubCoworkerService) TriggerWorkroomSchedule(_ context.Context, req protocol.TriggerWorkroomScheduleRequest) (*protocol.TriggerWorkroomScheduleResponse, error) {
+	s.record("trigger_workroom_schedule")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.TriggerWorkroomScheduleResponse{
+		OK:       true,
+		Schedule: protocol.WorkroomSchedule{ID: req.ScheduleID, RoomID: req.RoomID, RunCount: 1, LastStatus: "fired"},
+		Message:  protocol.WorkroomMessage{ID: 99, RoomID: req.RoomID, SenderType: "schedule", SenderID: req.ScheduleID},
+	}, nil
+}
+
 func (s *stubCoworkerService) TrustCoworker(_ context.Context, req protocol.TrustCoworkerRequest) (*protocol.TrustCoworkerResponse, error) {
 	s.record("trust_coworker")
 	if s.errOverride != nil {
@@ -448,6 +498,7 @@ func TestCoworkerRPC_All4ReadAnd16SignedWrites(t *testing.T) {
 		{protocol.ActionGetWorkroomMemory, protocol.GetWorkroomMemoryRequest{RoomID: "rm-1"}},
 		{protocol.ActionListMemoryCandidates, protocol.ListMemoryCandidatesRequest{CoworkerID: "dev"}},
 		{protocol.ActionListMemoryRevisions, protocol.ListMemoryRevisionsRequest{TargetType: "coworker", CoworkerID: "dev"}},
+		{protocol.ActionListWorkroomSchedules, protocol.ListWorkroomSchedulesRequest{RoomID: "rm-1"}},
 	}
 	for _, rc := range readCases {
 		raw, _ := json.Marshal(rc.payload)
@@ -501,10 +552,16 @@ func TestCoworkerRPC_All4ReadAnd16SignedWrites(t *testing.T) {
 		{protocol.ActionPromoteMemoryCandidate, protocol.PromoteMemoryCandidateRequest{CandidateID: 1}},
 		{protocol.ActionDismissMemoryCandidate, protocol.DismissMemoryCandidateRequest{CandidateID: 2}},
 		{protocol.ActionRollbackMemoryRevision, protocol.RollbackMemoryRevisionRequest{RevisionID: 3}},
+		{protocol.ActionCreateWorkroomSchedule, protocol.CreateWorkroomScheduleRequest{
+			RoomID: "rm-1", Name: "Daily Standup", CronExpr: "0 9 * * 1-5", Timezone: "Asia/Shanghai", Recipients: []string{"all"}, PromptMD: "Sync up",
+		}},
+		{protocol.ActionUpdateWorkroomSchedule, protocol.UpdateWorkroomScheduleRequest{RoomID: "rm-1", ScheduleID: "sch-1234567890ab", Name: &name}},
+		{protocol.ActionDeleteWorkroomSchedule, protocol.DeleteWorkroomScheduleRequest{RoomID: "rm-1", ScheduleID: "sch-1234567890ab"}},
+		{protocol.ActionTriggerWorkroomSchedule, protocol.TriggerWorkroomScheduleRequest{RoomID: "rm-1", ScheduleID: "sch-1234567890ab"}},
 	}
 
-	if len(writeCases) != 23 {
-		t.Fatalf("expected 23 write actions, got %d", len(writeCases))
+	if len(writeCases) != 27 {
+		t.Fatalf("expected 27 write actions, got %d", len(writeCases))
 	}
 
 	for i, wc := range writeCases {

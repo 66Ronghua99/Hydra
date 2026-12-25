@@ -137,6 +137,7 @@ type WorkroomSummary struct {
 	CompletionSummary         string                   `json:"completion_summary,omitempty"`
 	Members                   []WorkroomMember         `json:"members"`
 	MessageCount              int                      `json:"message_count"`
+	ActiveScheduleCount       int                      `json:"active_schedule_count,omitempty"`
 	FeedEpochMsgID            int64                    `json:"feed_epoch_msg_id,omitempty"`
 	FeedEpochCount            int                      `json:"feed_epoch_count,omitempty"`
 	EarlierMessageCount       int                      `json:"earlier_message_count,omitempty"`
@@ -145,18 +146,28 @@ type WorkroomSummary struct {
 	ArchivedAt                int64                    `json:"archived_at,omitempty"`
 }
 
+// WorkroomMessageMeta carries optional structured origin metadata (e.g. scheduled trigger).
+type WorkroomMessageMeta struct {
+	ScheduleID    string `json:"schedule_id,omitempty"`
+	ScheduleName  string `json:"schedule_name,omitempty"`
+	CronExpr      string `json:"cron_expr,omitempty"`
+	Timezone      string `json:"timezone,omitempty"`
+	ManualTrigger bool   `json:"manual_trigger,omitempty"`
+}
+
 // WorkroomMessage represents a message posted in a Workroom timeline.
 type WorkroomMessage struct {
-	ID          int64              `json:"id"`
-	RoomID      string             `json:"room_id"`
-	SenderType  string             `json:"sender_type"` // "owner" | "coworker" | "system"
-	SenderID    string             `json:"sender_id"`
-	Recipients  []string           `json:"recipients"`
-	Kind        string             `json:"kind"` // "message" | "handoff" | "escalation" | "completion" | "context_refresh" | "system_notice" | "fallback_reply"
-	RefMsgID    int64              `json:"ref_msg_id,omitempty"`
-	BodyMD      string             `json:"body_md"`
-	Attachments []PromptAttachment `json:"attachments,omitempty"`
-	CreatedAt   int64              `json:"created_at"`
+	ID          int64                `json:"id"`
+	RoomID      string               `json:"room_id"`
+	SenderType  string               `json:"sender_type"` // "owner" | "coworker" | "system" | "schedule"
+	SenderID    string               `json:"sender_id"`
+	Recipients  []string             `json:"recipients"`
+	Kind        string               `json:"kind"` // "message" | "handoff" | "escalation" | "completion" | "context_refresh" | "system_notice" | "fallback_reply"
+	RefMsgID    int64                `json:"ref_msg_id,omitempty"`
+	BodyMD      string               `json:"body_md"`
+	Attachments []PromptAttachment   `json:"attachments,omitempty"`
+	Meta        *WorkroomMessageMeta `json:"meta,omitempty"`
+	CreatedAt   int64                `json:"created_at"`
 }
 
 // --- Read RPC Request/Response pairs ---
@@ -731,4 +742,107 @@ type WorkroomNeedsAttentionEvent struct {
 	Title       string `json:"title"`
 	Body        string `json:"body"`
 	Notify      bool   `json:"notify"`
+}
+
+// --- Workroom Scheduled Triggers ---
+
+// WorkroomSchedule represents a recurring cron-triggered prompt inside a Workroom.
+type WorkroomSchedule struct {
+	ID            string   `json:"id"`
+	RoomID        string   `json:"room_id"`
+	Name          string   `json:"name"`
+	CronExpr      string   `json:"cron_expr"`
+	Timezone      string   `json:"timezone"`
+	Recipients    []string `json:"recipients"`
+	PromptMD      string   `json:"prompt_md"`
+	Enabled       bool     `json:"enabled"`
+	SkipIfBusy    bool     `json:"skip_if_busy"`
+	CreatedByType string   `json:"created_by_type"` // "owner" | "coworker"
+	CreatedByID   string   `json:"created_by_id"`
+	LastFiredAt   int64    `json:"last_fired_at,omitempty"`
+	LastStatus    string   `json:"last_status,omitempty"` // ""|"fired"|"skipped_busy"|"skipped_inactive"|"skipped_readonly"|"error"
+	LastError     string   `json:"last_error,omitempty"`
+	RunCount      int      `json:"run_count"`
+	NextRunAt     int64    `json:"next_run_at,omitempty"`
+	CreatedAt     int64    `json:"created_at"`
+	UpdatedAt     int64    `json:"updated_at"`
+}
+
+// ListWorkroomSchedulesRequest lists all schedules configured for a Workroom.
+type ListWorkroomSchedulesRequest struct {
+	RoomID string `json:"room_id"`
+}
+
+// ListWorkroomSchedulesResponse returns all schedules for a Workroom.
+type ListWorkroomSchedulesResponse struct {
+	RoomID    string             `json:"room_id"`
+	Schedules []WorkroomSchedule `json:"schedules"`
+}
+
+// CreateWorkroomScheduleRequest creates a new recurring schedule inside a Workroom.
+type CreateWorkroomScheduleRequest struct {
+	RoomID     string   `json:"room_id"`
+	Name       string   `json:"name"`
+	CronExpr   string   `json:"cron_expr"`
+	Timezone   string   `json:"timezone,omitempty"`
+	Recipients []string `json:"recipients"`
+	PromptMD   string   `json:"prompt_md"`
+	Enabled    *bool    `json:"enabled,omitempty"`
+	SkipIfBusy *bool    `json:"skip_if_busy,omitempty"`
+}
+
+// CreateWorkroomScheduleResponse returns the newly created schedule.
+type CreateWorkroomScheduleResponse struct {
+	OK       bool             `json:"ok"`
+	Schedule WorkroomSchedule `json:"schedule"`
+}
+
+// UpdateWorkroomScheduleRequest updates mutable fields on an existing Workroom schedule.
+type UpdateWorkroomScheduleRequest struct {
+	RoomID     string    `json:"room_id"`
+	ScheduleID string    `json:"schedule_id"`
+	Name       *string   `json:"name,omitempty"`
+	CronExpr   *string   `json:"cron_expr,omitempty"`
+	Timezone   *string   `json:"timezone,omitempty"`
+	Recipients *[]string `json:"recipients,omitempty"`
+	PromptMD   *string   `json:"prompt_md,omitempty"`
+	Enabled    *bool     `json:"enabled,omitempty"`
+	SkipIfBusy *bool     `json:"skip_if_busy,omitempty"`
+}
+
+// UpdateWorkroomScheduleResponse returns the updated schedule.
+type UpdateWorkroomScheduleResponse struct {
+	OK       bool             `json:"ok"`
+	Schedule WorkroomSchedule `json:"schedule"`
+}
+
+// DeleteWorkroomScheduleRequest removes a schedule from a Workroom.
+type DeleteWorkroomScheduleRequest struct {
+	RoomID     string `json:"room_id"`
+	ScheduleID string `json:"schedule_id"`
+}
+
+// DeleteWorkroomScheduleResponse confirms schedule deletion.
+type DeleteWorkroomScheduleResponse struct {
+	OK bool `json:"ok"`
+}
+
+// TriggerWorkroomScheduleRequest triggers an immediate manual run ("Run Now") of a schedule.
+type TriggerWorkroomScheduleRequest struct {
+	RoomID     string `json:"room_id"`
+	ScheduleID string `json:"schedule_id"`
+}
+
+// TriggerWorkroomScheduleResponse returns the updated schedule and posted message.
+type TriggerWorkroomScheduleResponse struct {
+	OK       bool             `json:"ok"`
+	Schedule WorkroomSchedule `json:"schedule"`
+	Message  WorkroomMessage  `json:"message"`
+}
+
+// WorkroomSchedulesUpdatedEvent notifies clients when a Workroom's schedules change.
+type WorkroomSchedulesUpdatedEvent struct {
+	MachineID string             `json:"machine_id"`
+	RoomID    string             `json:"room_id"`
+	Schedules []WorkroomSchedule `json:"schedules"`
 }

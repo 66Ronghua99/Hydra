@@ -152,13 +152,14 @@ const (
 	EventCLILoginUpdated   = "cli_account.login_updated"
 
 	// Coworkers & Workrooms read actions
-	ActionListCoworkers        = "list_coworkers"
-	ActionGetCoworker          = "get_coworker"
-	ActionListWorkrooms        = "list_workrooms"
-	ActionGetWorkroom          = "get_workroom"
-	ActionGetWorkroomMemory    = "get_workroom_memory"
-	ActionListMemoryCandidates = "list_memory_candidates"
-	ActionListMemoryRevisions  = "list_memory_revisions"
+	ActionListCoworkers         = "list_coworkers"
+	ActionGetCoworker           = "get_coworker"
+	ActionListWorkrooms         = "list_workrooms"
+	ActionGetWorkroom           = "get_workroom"
+	ActionGetWorkroomMemory     = "get_workroom_memory"
+	ActionListMemoryCandidates  = "list_memory_candidates"
+	ActionListMemoryRevisions   = "list_memory_revisions"
+	ActionListWorkroomSchedules = "list_workroom_schedules"
 
 	// Coworkers & Workrooms signed write actions
 	ActionCreateCoworker          = "create_coworker"
@@ -186,14 +187,19 @@ const (
 	ActionPromoteMemoryCandidate  = "promote_memory_candidate"
 	ActionDismissMemoryCandidate  = "dismiss_memory_candidate"
 	ActionRollbackMemoryRevision  = "rollback_memory_revision"
+	ActionCreateWorkroomSchedule  = "create_workroom_schedule"
+	ActionUpdateWorkroomSchedule  = "update_workroom_schedule"
+	ActionDeleteWorkroomSchedule  = "delete_workroom_schedule"
+	ActionTriggerWorkroomSchedule = "trigger_workroom_schedule"
 
 	// Coworkers & Workrooms ephemeral live events
-	EventCoworkerRosterUpdated   = "coworker.roster_updated"
-	EventCoworkerDraftJobUpdated = "coworker.draft_job_updated"
-	EventWorkroomUpdated         = "workroom.updated"
-	EventWorkroomMessage        = "workroom.message"
-	EventWorkroomMemberStatus   = "workroom.member_status"
-	EventWorkroomNeedsAttention = "workroom.needs_attention"
+	EventCoworkerRosterUpdated    = "coworker.roster_updated"
+	EventCoworkerDraftJobUpdated  = "coworker.draft_job_updated"
+	EventWorkroomUpdated          = "workroom.updated"
+	EventWorkroomMessage          = "workroom.message"
+	EventWorkroomMemberStatus     = "workroom.member_status"
+	EventWorkroomNeedsAttention   = "workroom.needs_attention"
+	EventWorkroomSchedulesUpdated = "workroom.schedules_updated"
 )
 
 type RPCError struct {
@@ -744,7 +750,11 @@ func IsControlWriteAction(action string) bool {
 		ActionUpdateWorkroomMemory,
 		ActionPromoteMemoryCandidate,
 		ActionDismissMemoryCandidate,
-		ActionRollbackMemoryRevision:
+		ActionRollbackMemoryRevision,
+		ActionCreateWorkroomSchedule,
+		ActionUpdateWorkroomSchedule,
+		ActionDeleteWorkroomSchedule,
+		ActionTriggerWorkroomSchedule:
 		return true
 	default:
 		return false

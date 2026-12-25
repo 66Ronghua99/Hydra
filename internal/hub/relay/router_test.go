@@ -2550,9 +2550,14 @@ func TestIsKnownActionCoversCoworkerRPCs(t *testing.T) {
 		protocol.ActionPromoteMemoryCandidate,
 		protocol.ActionDismissMemoryCandidate,
 		protocol.ActionRollbackMemoryRevision,
+		protocol.ActionListWorkroomSchedules,
+		protocol.ActionCreateWorkroomSchedule,
+		protocol.ActionUpdateWorkroomSchedule,
+		protocol.ActionDeleteWorkroomSchedule,
+		protocol.ActionTriggerWorkroomSchedule,
 	}
-	if len(allowed) != 32 {
-		t.Fatalf("expected 32 coworker actions, got %d", len(allowed))
+	if len(allowed) != 37 {
+		t.Fatalf("expected 37 coworker actions, got %d", len(allowed))
 	}
 	for _, action := range allowed {
 		if !isKnownAction(action) {
@@ -2567,6 +2572,7 @@ func TestIsKnownActionCoversCoworkerRPCs(t *testing.T) {
 		protocol.EventWorkroomMessage,
 		protocol.EventWorkroomMemberStatus,
 		protocol.EventWorkroomNeedsAttention,
+		protocol.EventWorkroomSchedulesUpdated,
 		"unknown_coworker_action",
 	}
 	for _, action := range disallowed {
@@ -2627,6 +2633,26 @@ func TestRPCTimeoutForAction(t *testing.T) {
 	}
 	if isKnownAction(protocol.EventTaskHubDraftJobUpdated) {
 		t.Fatalf("event %q must not be in isKnownAction", protocol.EventTaskHubDraftJobUpdated)
+	}
+
+	// All 5 Workroom Schedule actions MUST be allowlisted and use default short rpcTimeout.
+	workroomScheduleActions := []string{
+		protocol.ActionListWorkroomSchedules,
+		protocol.ActionCreateWorkroomSchedule,
+		protocol.ActionUpdateWorkroomSchedule,
+		protocol.ActionDeleteWorkroomSchedule,
+		protocol.ActionTriggerWorkroomSchedule,
+	}
+	for _, action := range workroomScheduleActions {
+		if !isKnownAction(action) {
+			t.Fatalf("expected Hub relay isKnownAction(%q) == true", action)
+		}
+		if got := rpcTimeoutForAction(action); got != rpcTimeout {
+			t.Fatalf("expected Workroom schedule action %q to use default short rpcTimeout %v, got %v", action, rpcTimeout, got)
+		}
+	}
+	if isKnownAction(protocol.EventWorkroomSchedulesUpdated) {
+		t.Fatalf("event %q must not be in isKnownAction", protocol.EventWorkroomSchedulesUpdated)
 	}
 }
 

@@ -599,6 +599,112 @@ func jsonNumberString(n int64) string {
 	return string(b)
 }
 
+func TestCoworkerCLIScheduleLifecycle(t *testing.T) {
+	sockPath, roomID, roomToken, _, _, mgr := setupCoworkerUDSFixture(t)
+	leadTok := coworker.DeriveMemberToken(roomToken, "lead")
+
+	tmp := t.TempDir()
+	ctxPath := filepath.Join(tmp, "lead.ctx")
+	rawCtx, _ := json.Marshal(coworkerContextFile{
+		Version:  1,
+		Sock:     sockPath,
+		Room:     roomID,
+		Coworker: "lead",
+		Token:    leadTok,
+	})
+	if err := os.WriteFile(ctxPath, rawCtx, 0o600); err != nil {
+		t.Fatalf("write ctx file: %v", err)
+	}
+
+	run := func(stdin string, args ...string) (string, error) {
+		var out bytes.Buffer
+		err := runCoworkerCmd(args, coworkerGlobalOverrides{
+			stdout: &out,
+			stdin:  strings.NewReader(stdin),
+		})
+		return out.String(), err
+	}
+
+	// 1. Initially empty list.
+	out, err := run("", "--ctx", ctxPath, "schedule", "list")
+	if err != nil || !strings.Contains(out, "No schedules configured") {
+		t.Fatalf("initial schedule list failed: err=%v out=%q", err, out)
+	}
+
+	// 2. Reject @owner and <5m interval via CLI.
+	if _, err := run("ping", "--ctx", ctxPath, "schedule", "create",
+		"--name", "NoOwner", "--cron", "0 9 * * *", "--to", "@owner", "--body-file", "-"); err == nil {
+		t.Fatalf("expected error targeting @owner")
+	}
+	if _, err := run("ping", "--ctx", ctxPath, "schedule", "create",
+		"--name", "TooFast", "--cron", "* * * * *", "--to", "@all", "--body-file", "-"); err == nil {
+		t.Fatalf("expected error for 1-minute cron")
+	}
+
+	// 3. Create schedule with --body-file - and --json.
+	createJSON, err := run("Check CI & standup status.", "--ctx", ctxPath, "schedule", "create",
+		"--name", "Daily Standup",
+		"--cron", "0 9 * * 1-5",
+		"--tz", "Asia/Shanghai",
+		"--to", "@all",
+		"--skip-if-busy=true",
+		"--body-file", "-",
+		"--json")
+	if err != nil {
+		t.Fatalf("schedule create failed: %v", err)
+	}
+	var createResp struct {
+		OK       bool                      `json:"ok"`
+		Schedule protocol.WorkroomSchedule `json:"schedule"`
+	}
+	if err := json.Unmarshal([]byte(createJSON), &createResp); err != nil || !createResp.OK || createResp.Schedule.ID == "" {
+		t.Fatalf("unexpected create JSON: err=%v raw=%s", err, createJSON)
+	}
+	schID := createResp.Schedule.ID
+
+	// 4. List shows the schedule.
+	listOut, err := run("", "--ctx", ctxPath, "schedule", "list")
+	if err != nil || !strings.Contains(listOut, schID) || !strings.Contains(listOut, "Daily Standup") {
+		t.Fatalf("schedule list missing created schedule: err=%v out=%q", err, listOut)
+	}
+
+	// 5. Update name and skip-if-busy.
+	updOut, err := run("Updated prompt body", "--ctx", ctxPath, "schedule", "update", schID,
+		"--name", "Standup V2", "--skip-if-busy=false", "--body-file", "-")
+	if err != nil || !strings.Contains(updOut, "Updated schedule "+schID) {
+		t.Fatalf("schedule update failed: err=%v out=%q", err, updOut)
+	}
+
+	// 6. Pause -> Resume -> Delete (test interspersed --json flag order too).
+	pauseOut, err := run("", "--ctx", ctxPath, "schedule", "pause", schID)
+	if err != nil || !strings.Contains(pauseOut, "Paused schedule "+schID) {
+		t.Fatalf("schedule pause failed: err=%v out=%q", err, pauseOut)
+	}
+	resumeOut, err := run("", "--ctx", ctxPath, "schedule", "resume", "--json", schID)
+	if err != nil || !strings.Contains(resumeOut, `"enabled": true`) {
+		t.Fatalf("schedule resume failed: err=%v out=%q", err, resumeOut)
+	}
+	delOut, err := run("", "--ctx", ctxPath, "schedule", "delete", schID)
+	if err != nil || !strings.Contains(delOut, "Deleted schedule "+schID) {
+		t.Fatalf("schedule delete failed: err=%v out=%q", err, delOut)
+	}
+
+	// 7. Verify all 5 CLI mutations emitted visible system_notice messages into the room.
+	msgs, _, err := mgr.Store().ListMessages(roomID, 0, 0, 20)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	noticeCount := 0
+	for _, m := range msgs {
+		if m.SenderType == coworker.SenderTypeSystem && m.Kind == coworker.MessageKindSystemNotice && strings.Contains(m.BodyMD, "⏰ @lead") {
+			noticeCount++
+		}
+	}
+	if noticeCount != 5 {
+		t.Fatalf("expected 5 schedule system notices (create/update/pause/resume/delete), got %d", noticeCount)
+	}
+}
+
 func TestCoworkerCLI_RoomMemoryEditAndReplace(t *testing.T) {
 	sockPath, roomID, roomToken, leadTokenFile, _, _ := setupCoworkerUDSFixture(t)
 	_ = roomToken

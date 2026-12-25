@@ -44,6 +44,11 @@ import {
   ActionApplyTaskHubDraft,
   ActionDismissTaskHubDraft,
   ActionListWorkrooms,
+  ActionListWorkroomSchedules,
+  ActionCreateWorkroomSchedule,
+  ActionUpdateWorkroomSchedule,
+  ActionDeleteWorkroomSchedule,
+  ActionTriggerWorkroomSchedule,
   ActionPauseWorkroom,
   ActionPostWorkroomMessage,
   ActionPromoteMemoryCandidate,
@@ -76,6 +81,7 @@ import {
   EventTaskAskOpened,
   EventTaskGroupUpdated,
   EventTaskHubDraftJobUpdated,
+  EventWorkroomSchedulesUpdated,
   TaskHubDraftModeBot,
   TaskHubDraftModeTask,
   TaskHubDraftModeWorkflow,
@@ -177,6 +183,19 @@ import {
   type WorkroomMemberStatusEvent,
   type WorkroomMessage,
   type WorkroomMessageEvent,
+  type WorkroomMessageMeta,
+  type WorkroomSchedule,
+  type WorkroomSchedulesUpdatedEvent,
+  type ListWorkroomSchedulesRequest,
+  type ListWorkroomSchedulesResponse,
+  type CreateWorkroomScheduleRequest,
+  type CreateWorkroomScheduleResponse,
+  type UpdateWorkroomScheduleRequest,
+  type UpdateWorkroomScheduleResponse,
+  type DeleteWorkroomScheduleRequest,
+  type DeleteWorkroomScheduleResponse,
+  type TriggerWorkroomScheduleRequest,
+  type TriggerWorkroomScheduleResponse,
   type WorkroomSummary,
   type WorkroomUpdatedEvent,
 } from "./index.js";
@@ -3727,5 +3746,140 @@ describe("PR-F2 protocol-ts NDJSON cursor & persistent IDB cache", () => {
     };
     expect(ev.job.preview).toBeUndefined();
     expect(applyResp.result.created_bot_ids).toEqual(["dev-bot"]);
+  });
+
+  it("exports Workroom schedule constants, mirrors Go DTOs, and signs all 4 write actions with Ed25519", async () => {
+    expect(ActionListWorkroomSchedules).toBe("list_workroom_schedules");
+    expect(ActionCreateWorkroomSchedule).toBe("create_workroom_schedule");
+    expect(ActionUpdateWorkroomSchedule).toBe("update_workroom_schedule");
+    expect(ActionDeleteWorkroomSchedule).toBe("delete_workroom_schedule");
+    expect(ActionTriggerWorkroomSchedule).toBe("trigger_workroom_schedule");
+    expect(EventWorkroomSchedulesUpdated).toBe("workroom.schedules_updated");
+
+    const listReq: ListWorkroomSchedulesRequest = { room_id: "rm-0123456789ab" };
+    const createReq: CreateWorkroomScheduleRequest = {
+      room_id: "rm-0123456789ab",
+      name: "Daily Standup",
+      cron_expr: "0 9 * * 1-5",
+      timezone: "Asia/Shanghai",
+      recipients: ["all"],
+      prompt_md: "Post standup check",
+      enabled: true,
+      skip_if_busy: true,
+    };
+    const updateReq: UpdateWorkroomScheduleRequest = {
+      room_id: "rm-0123456789ab",
+      schedule_id: "sch-abcdef012345",
+      enabled: false,
+      skip_if_busy: false,
+    };
+    const deleteReq: DeleteWorkroomScheduleRequest = {
+      room_id: "rm-0123456789ab",
+      schedule_id: "sch-abcdef012345",
+    };
+    const triggerReq: TriggerWorkroomScheduleRequest = {
+      room_id: "rm-0123456789ab",
+      schedule_id: "sch-abcdef012345",
+    };
+
+    const canonicalCreate = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-sch-1",
+        machine_id: "m-01",
+        action: ActionCreateWorkroomSchedule,
+        issued_at: 1796220900,
+        nonce: "nonce-sch-1",
+        payload: createReq,
+      })
+    );
+    expect(canonicalCreate).toBe(
+      `{"action":"create_workroom_schedule","issued_at":1796220900,"machine_id":"m-01","nonce":"nonce-sch-1","payload":{"cron_expr":"0 9 * * 1-5","enabled":true,"name":"Daily Standup","prompt_md":"Post standup check","recipients":["all"],"room_id":"rm-0123456789ab","skip_if_busy":true,"timezone":"Asia/Shanghai"},"req_id":"req-sch-1"}`
+    );
+
+    const vm = new VaultKeyManager();
+    await vm.unlockWithPassphrase(
+      GO_VECTOR_PASSPHRASE,
+      GO_VECTOR_SALT_B64,
+      false,
+      GO_VECTOR_PUBKEY_B64
+    );
+    const pubKey = await crypto.subtle.importKey(
+      "raw",
+      base64ToUint8Array(GO_VECTOR_PUBKEY_B64),
+      { name: "Ed25519" },
+      false,
+      ["verify"]
+    );
+    for (const [action, payload] of [
+      [ActionCreateWorkroomSchedule, createReq],
+      [ActionUpdateWorkroomSchedule, updateReq],
+      [ActionDeleteWorkroomSchedule, deleteReq],
+      [ActionTriggerWorkroomSchedule, triggerReq],
+    ] as const) {
+      const env = await vm.signWriteEnvelope("m-01", action, payload);
+      const { owner_sig, ...unsigned } = env;
+      const valid = await crypto.subtle.verify(
+        { name: "Ed25519" },
+        pubKey,
+        base64ToUint8Array(owner_sig),
+        new Uint8Array(canonicalWriteBytes(unsigned))
+      );
+      expect(valid).toBe(true);
+    }
+
+    const schedule: WorkroomSchedule = {
+      id: "sch-abcdef012345",
+      room_id: listReq.room_id,
+      name: "Daily Standup",
+      cron_expr: "0 9 * * 1-5",
+      timezone: "Asia/Shanghai",
+      recipients: ["all"],
+      prompt_md: "Post standup check",
+      enabled: true,
+      skip_if_busy: true,
+      created_by_type: "owner",
+      created_by_id: "owner",
+      last_fired_at: 1796220900,
+      last_status: "fired",
+      run_count: 1,
+      next_run_at: 1796307300,
+      created_at: 1796220000,
+      updated_at: 1796220900,
+    };
+    const meta: WorkroomMessageMeta = {
+      schedule_id: schedule.id,
+      schedule_name: schedule.name,
+      cron_expr: schedule.cron_expr,
+      timezone: schedule.timezone,
+      manual_trigger: true,
+    };
+    const msg: WorkroomMessage = {
+      id: 42,
+      room_id: schedule.room_id,
+      sender_type: "schedule",
+      sender_id: schedule.id,
+      recipients: ["@all"],
+      kind: "message",
+      body_md: schedule.prompt_md,
+      meta,
+      created_at: 1796220900,
+    };
+    const listResp: ListWorkroomSchedulesResponse = {
+      room_id: schedule.room_id,
+      schedules: [schedule],
+    };
+    const createResp: CreateWorkroomScheduleResponse = { ok: true, schedule };
+    const updateResp: UpdateWorkroomScheduleResponse = { ok: true, schedule };
+    const deleteResp: DeleteWorkroomScheduleResponse = { ok: true };
+    const triggerResp: TriggerWorkroomScheduleResponse = { ok: true, schedule, message: msg };
+    const updatedEv: WorkroomSchedulesUpdatedEvent = {
+      machine_id: "m-01",
+      room_id: schedule.room_id,
+      schedules: [schedule],
+    };
+    expect(listResp.schedules).toHaveLength(1);
+    expect(createResp.ok && updateResp.ok && deleteResp.ok && triggerResp.ok).toBe(true);
+    expect(triggerResp.message.meta?.manual_trigger).toBe(true);
+    expect(updatedEv.schedules[0].id).toBe("sch-abcdef012345");
   });
 });

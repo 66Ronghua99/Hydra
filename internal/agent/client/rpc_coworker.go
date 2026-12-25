@@ -16,7 +16,7 @@ import (
 // CoworkerService abstracts Coworker blueprint & Workroom RPC operations
 // (implemented by *coworker.Manager).
 type CoworkerService interface {
-	// Read RPCs (7)
+	// Read RPCs (8)
 	ListCoworkers(ctx context.Context, req protocol.ListCoworkersRequest) (*protocol.ListCoworkersResponse, error)
 	GetCoworker(ctx context.Context, req protocol.GetCoworkerRequest) (*protocol.GetCoworkerResponse, error)
 	ListWorkrooms(ctx context.Context, req protocol.ListWorkroomsRequest) (*protocol.ListWorkroomsResponse, error)
@@ -24,8 +24,9 @@ type CoworkerService interface {
 	GetWorkroomMemory(ctx context.Context, req protocol.GetWorkroomMemoryRequest) (*protocol.GetWorkroomMemoryResponse, error)
 	ListMemoryCandidates(ctx context.Context, req protocol.ListMemoryCandidatesRequest) (*protocol.ListMemoryCandidatesResponse, error)
 	ListMemoryRevisions(ctx context.Context, req protocol.ListMemoryRevisionsRequest) (*protocol.ListMemoryRevisionsResponse, error)
+	ListWorkroomSchedules(ctx context.Context, req protocol.ListWorkroomSchedulesRequest) (*protocol.ListWorkroomSchedulesResponse, error)
 
-	// Signed Write RPCs (21)
+	// Signed Write RPCs (29)
 	CreateCoworker(ctx context.Context, req protocol.CreateCoworkerRequest) (*protocol.CreateCoworkerResponse, error)
 	UpdateCoworker(ctx context.Context, req protocol.UpdateCoworkerRequest) (*protocol.UpdateCoworkerResponse, error)
 	DeleteCoworker(ctx context.Context, req protocol.DeleteCoworkerRequest) (*protocol.DeleteCoworkerResponse, error)
@@ -51,6 +52,10 @@ type CoworkerService interface {
 	PromoteMemoryCandidate(ctx context.Context, req protocol.PromoteMemoryCandidateRequest) (*protocol.PromoteMemoryCandidateResponse, error)
 	DismissMemoryCandidate(ctx context.Context, req protocol.DismissMemoryCandidateRequest) (*protocol.DismissMemoryCandidateResponse, error)
 	RollbackMemoryRevision(ctx context.Context, req protocol.RollbackMemoryRevisionRequest) (*protocol.RollbackMemoryRevisionResponse, error)
+	CreateWorkroomSchedule(ctx context.Context, req protocol.CreateWorkroomScheduleRequest) (*protocol.CreateWorkroomScheduleResponse, error)
+	UpdateWorkroomSchedule(ctx context.Context, req protocol.UpdateWorkroomScheduleRequest) (*protocol.UpdateWorkroomScheduleResponse, error)
+	DeleteWorkroomSchedule(ctx context.Context, req protocol.DeleteWorkroomScheduleRequest) (*protocol.DeleteWorkroomScheduleResponse, error)
+	TriggerWorkroomSchedule(ctx context.Context, req protocol.TriggerWorkroomScheduleRequest) (*protocol.TriggerWorkroomScheduleResponse, error)
 }
 
 // Compile-time check that *coworker.Manager implements CoworkerService.
@@ -251,6 +256,25 @@ func (tc *TunnelClient) dispatchCoworkerRead(ctx context.Context, action string,
 			}
 		}
 		resp, err := cw.ListMemoryRevisions(ctx, req)
+		if err != nil {
+			return nil, mapCoworkerError(err), true
+		}
+		return resp, nil, true
+
+	case protocol.ActionListWorkroomSchedules:
+		cw := tc.coworkerService()
+		if cw == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "coworker manager not configured"}, true
+		}
+		var req protocol.ListWorkroomSchedulesRequest
+		if err := json.Unmarshal(rawPayload, &req); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid list_workroom_schedules payload"}, true
+		}
+		req.RoomID = strings.TrimSpace(req.RoomID)
+		if req.RoomID == "" {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "room_id is required"}, true
+		}
+		resp, err := cw.ListWorkroomSchedules(ctx, req)
 		if err != nil {
 			return nil, mapCoworkerError(err), true
 		}
@@ -1010,6 +1034,109 @@ func (tc *TunnelClient) dispatchCoworkerWrite(ctx context.Context, env protocol.
 			return nil, rpcErr, true
 		}
 		tc.guard.RecordAudit(env.Action, "ok", fmt.Sprintf("revision_id=%d target=%s", req.RevisionID, resp.TargetType))
+		return resp, nil, true
+
+	case protocol.ActionCreateWorkroomSchedule:
+		cw := tc.coworkerService()
+		if cw == nil {
+			tc.guard.RecordAudit(env.Action, "rejected", "coworker_not_configured")
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "coworker manager not configured"}, true
+		}
+		var req protocol.CreateWorkroomScheduleRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			tc.guard.RecordAudit(env.Action, "failed", "invalid_payload")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid create_workroom_schedule payload"}, true
+		}
+		req.RoomID = strings.TrimSpace(req.RoomID)
+		if req.RoomID == "" {
+			tc.guard.RecordAudit(env.Action, "failed", "missing_room_id")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "room_id is required"}, true
+		}
+		resp, err := cw.CreateWorkroomSchedule(ctx, req)
+		if err != nil {
+			rpcErr := mapCoworkerError(err)
+			tc.guard.RecordAudit(env.Action, "failed", fmt.Sprintf("room_id=%s err=%s", req.RoomID, rpcErr.Code))
+			return nil, rpcErr, true
+		}
+		tc.guard.RecordAudit(env.Action, "ok", fmt.Sprintf("room_id=%s schedule_id=%s", req.RoomID, resp.Schedule.ID))
+		return resp, nil, true
+
+	case protocol.ActionUpdateWorkroomSchedule:
+		cw := tc.coworkerService()
+		if cw == nil {
+			tc.guard.RecordAudit(env.Action, "rejected", "coworker_not_configured")
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "coworker manager not configured"}, true
+		}
+		var req protocol.UpdateWorkroomScheduleRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			tc.guard.RecordAudit(env.Action, "failed", "invalid_payload")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid update_workroom_schedule payload"}, true
+		}
+		req.RoomID = strings.TrimSpace(req.RoomID)
+		req.ScheduleID = strings.TrimSpace(req.ScheduleID)
+		if req.RoomID == "" || req.ScheduleID == "" {
+			tc.guard.RecordAudit(env.Action, "failed", "missing_required_fields")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "room_id and schedule_id are required"}, true
+		}
+		resp, err := cw.UpdateWorkroomSchedule(ctx, req)
+		if err != nil {
+			rpcErr := mapCoworkerError(err)
+			tc.guard.RecordAudit(env.Action, "failed", fmt.Sprintf("room_id=%s schedule_id=%s err=%s", req.RoomID, req.ScheduleID, rpcErr.Code))
+			return nil, rpcErr, true
+		}
+		tc.guard.RecordAudit(env.Action, "ok", fmt.Sprintf("room_id=%s schedule_id=%s", req.RoomID, resp.Schedule.ID))
+		return resp, nil, true
+
+	case protocol.ActionDeleteWorkroomSchedule:
+		cw := tc.coworkerService()
+		if cw == nil {
+			tc.guard.RecordAudit(env.Action, "rejected", "coworker_not_configured")
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "coworker manager not configured"}, true
+		}
+		var req protocol.DeleteWorkroomScheduleRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			tc.guard.RecordAudit(env.Action, "failed", "invalid_payload")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid delete_workroom_schedule payload"}, true
+		}
+		req.RoomID = strings.TrimSpace(req.RoomID)
+		req.ScheduleID = strings.TrimSpace(req.ScheduleID)
+		if req.RoomID == "" || req.ScheduleID == "" {
+			tc.guard.RecordAudit(env.Action, "failed", "missing_required_fields")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "room_id and schedule_id are required"}, true
+		}
+		resp, err := cw.DeleteWorkroomSchedule(ctx, req)
+		if err != nil {
+			rpcErr := mapCoworkerError(err)
+			tc.guard.RecordAudit(env.Action, "failed", fmt.Sprintf("room_id=%s schedule_id=%s err=%s", req.RoomID, req.ScheduleID, rpcErr.Code))
+			return nil, rpcErr, true
+		}
+		tc.guard.RecordAudit(env.Action, "ok", fmt.Sprintf("room_id=%s schedule_id=%s", req.RoomID, req.ScheduleID))
+		return resp, nil, true
+
+	case protocol.ActionTriggerWorkroomSchedule:
+		cw := tc.coworkerService()
+		if cw == nil {
+			tc.guard.RecordAudit(env.Action, "rejected", "coworker_not_configured")
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "coworker manager not configured"}, true
+		}
+		var req protocol.TriggerWorkroomScheduleRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			tc.guard.RecordAudit(env.Action, "failed", "invalid_payload")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid trigger_workroom_schedule payload"}, true
+		}
+		req.RoomID = strings.TrimSpace(req.RoomID)
+		req.ScheduleID = strings.TrimSpace(req.ScheduleID)
+		if req.RoomID == "" || req.ScheduleID == "" {
+			tc.guard.RecordAudit(env.Action, "failed", "missing_required_fields")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "room_id and schedule_id are required"}, true
+		}
+		resp, err := cw.TriggerWorkroomSchedule(ctx, req)
+		if err != nil {
+			rpcErr := mapCoworkerError(err)
+			tc.guard.RecordAudit(env.Action, "failed", fmt.Sprintf("room_id=%s schedule_id=%s err=%s", req.RoomID, req.ScheduleID, rpcErr.Code))
+			return nil, rpcErr, true
+		}
+		tc.guard.RecordAudit(env.Action, "ok", fmt.Sprintf("room_id=%s schedule_id=%s msg_id=%d", req.RoomID, req.ScheduleID, resp.Message.ID))
 		return resp, nil, true
 
 	default:

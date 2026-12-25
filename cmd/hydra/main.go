@@ -17,6 +17,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/66Ronghua99/Hydra/internal/fssec"
 	"github.com/66Ronghua99/Hydra/internal/version"
@@ -248,6 +249,7 @@ Commands:
   coworker [--ctx <path>] refresh --summary <md> [--continue <prompt>]
   coworker [--ctx <path>] memory [show | append [--body-file <path>] | edit --expected-hash <sha256> [--body-file <path>]]  (alias: replace)
   coworker [--ctx <path>] room-memory [show | append [--body-file <path>] | edit --expected-hash <sha256> [--body-file <path>]]  (alias: replace)
+  coworker [--ctx <path>] schedule <list|create|update|pause|resume|delete> [flags]
   coworker [--ctx <path>] idle [--note <reason>]
   coworker [--ctx <path>] complete --summary <md>
 
