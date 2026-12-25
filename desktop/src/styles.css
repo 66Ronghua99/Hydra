@@ -989,3 +989,71 @@ select {
     justify-content: flex-end;
   }
 }
+
+/* Worker Config Dirty State & Agent Restart Guidance (`Issue #181`) */
+.section-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.section-header-row h3 {
+  margin: 0;
+}
+
+.root-item-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+  word-break: break-all;
+}
+
+.config-action-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 8px;
+  margin-top: 10px;
+  font-size: 12px;
+  word-break: break-word;
+}
+
+.config-action-bar-dirty {
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  border: 1px solid var(--border);
+}
+
+.config-action-bar-restart {
+  background: var(--surface-subtle);
+  color: var(--text);
+  border: 1px solid var(--primary);
+}
+
+.config-action-bar-text {
+  flex: 1;
+  min-width: 180px;
+}
+
+.drawer-toggle-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.modal-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 14px;
+}

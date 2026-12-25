@@ -41,6 +41,10 @@ export interface CompanionAppProps {
   initialApplyResult?: ApplyUpdateResult | null;
   initialGuideOpen?: boolean;
   initialGuideStep?: number;
+  initialDraftAllowedRoots?: string[];
+  initialDraftEnabledClis?: string[];
+  initialRestartRequired?: boolean;
+  initialUnsavedRestartConfirmOpen?: boolean;
 }
 
 export function App({
@@ -58,6 +62,10 @@ export function App({
   initialApplyResult = null,
   initialGuideOpen = false,
   initialGuideStep = 0,
+  initialDraftAllowedRoots,
+  initialDraftEnabledClis,
+  initialRestartRequired = false,
+  initialUnsavedRestartConfirmOpen = false,
 }: CompanionAppProps) {
   const [locale, setLocale] = useState<Locale>(() => {
     if (initialLocale) return initialLocale;
@@ -79,6 +87,7 @@ export function App({
   // Only check auto-open once on real live runtime (`initialSnapshot === null`) so static unit
   // tests and subsequent refreshes are never unexpectedly interrupted (`[G-TRIG-1]`).
   const autoGuideCheckedRef = useRef<boolean>(initialSnapshot !== null || initialGuideOpen);
+  const hasUnsavedWorkerConfigRef = useRef<boolean>(false);
 
   const t = getMessages(locale);
 
@@ -86,7 +95,11 @@ export function App({
     setBanner({ kind, text });
   }, []);
 
-  const refresh = useCallback(async () => {
+  const handleWorkerDirtyStateChange = useCallback((dirty: boolean) => {
+    hasUnsavedWorkerConfigRef.current = dirty;
+  }, []);
+
+  const refresh = useCallback(async (): Promise<boolean> => {
     setLoading(true);
     try {
       const snap = await getEnvironmentSnapshot();
@@ -102,12 +115,26 @@ export function App({
         setLocale(prefLoc);
       }
       await syncTrayMenu().catch(() => {});
+      return true;
     } catch (err) {
       setBanner({ kind: "error", text: String(err) });
+      return false;
     } finally {
       setLoading(false);
     }
   }, [initialLocale]);
+
+  const handleRefreshVoid = useCallback(async () => {
+    await refresh();
+  }, [refresh]);
+
+  const handleManualRefresh = useCallback(async () => {
+    const hadUnsaved = hasUnsavedWorkerConfigRef.current;
+    const ok = await refresh();
+    if (ok && hadUnsaved) {
+      setBanner({ kind: "ok", text: t.config.unsavedRefreshedNotice });
+    }
+  }, [refresh, t.config.unsavedRefreshedNotice]);
 
   useEffect(() => {
     if (initialSnapshot !== null) return;
@@ -264,7 +291,7 @@ export function App({
           <button
             type="button"
             className="btn btn-secondary"
-            onClick={() => void refresh()}
+            onClick={() => void handleManualRefresh()}
             data-testid="refresh-btn"
           >
             {t.refresh}
@@ -310,7 +337,7 @@ export function App({
             initialLocalResult={initialLocalResult}
             onSelectBranch={(next) => setWizardOverride(next)}
             onReturnToDashboard={() => setWizardOverride(null)}
-            onRefresh={refresh}
+            onRefresh={handleRefreshVoid}
             onBanner={pushBanner}
           />
         ) : snapshot && effectiveMode !== "unconfigured" ? (
@@ -323,11 +350,16 @@ export function App({
             onOpenQr={() => setQrOpen(true)}
             onOpenNetworkSwitch={(target) => setNetworkSwitchTarget(target)}
             onOpenWizard={(branch = "choose") => setWizardOverride(branch)}
-            onRefresh={refresh}
+            onRefresh={handleRefreshVoid}
             onBanner={pushBanner}
+            onDirtyStateChange={handleWorkerDirtyStateChange}
             initialSettingsOpen={initialSettingsOpen}
             initialUpdateCheck={initialUpdateCheck}
             initialApplyResult={initialApplyResult}
+            initialDraftAllowedRoots={initialDraftAllowedRoots}
+            initialDraftEnabledClis={initialDraftEnabledClis}
+            initialRestartRequired={initialRestartRequired}
+            initialUnsavedRestartConfirmOpen={initialUnsavedRestartConfirmOpen}
           />
         ) : null}
       </main>
@@ -350,7 +382,7 @@ export function App({
           t={t}
           initialServeAuthUrl={initialServeAuthUrl}
           onClose={() => setNetworkSwitchTarget(null)}
-          onRefresh={refresh}
+          onRefresh={handleRefreshVoid}
           onBanner={pushBanner}
         />
       )}
