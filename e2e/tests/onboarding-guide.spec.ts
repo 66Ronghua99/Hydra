@@ -38,9 +38,10 @@ test.describe("Dashboard First-Time Visual Onboarding Guide", () => {
     const modal = page.getByTestId("dashboard-onboarding-modal");
     await expect(modal).toBeVisible();
 
-    // Traverse all 4 pages, verify SVG renders & no horizontal overflow.
+    // Traverse all 4 pages, verify SVG renders, step counter interpolates, & no horizontal overflow.
     for (let step = 1; step <= 4; step++) {
       await expect(page.getByTestId(`guide-page-${step}`)).toBeVisible();
+      await expect(modal).toContainText(new RegExp(`Step ${step} of 4|第 ${step} / 4 页`));
       const svg = page.getByTestId(`guide-svg-page-${step}`);
       await expect(svg).toBeVisible();
       const box = await svg.boundingBox();

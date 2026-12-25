@@ -5,7 +5,7 @@ export const EN_ONBOARDING = {
   "guide.subtitle": "4 quick visual guides to get the most out of your remote AI workbench.",
   "guide.closeAria": "Close guide",
   "guide.navAria": "Guide chapters",
-  "guide.stepProgress": "Step {current} of {total}",
+  "guide.stepProgress": "Step {{current}} of {{total}}",
   "guide.skip": "Skip",
   "guide.prev": "Back",
   "guide.next": "Next",

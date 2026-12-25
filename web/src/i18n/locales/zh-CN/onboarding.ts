@@ -7,7 +7,7 @@ export const ZH_CN_ONBOARDING: Record<keyof typeof EN_ONBOARDING, string> = {
   "guide.subtitle": "4 页图文速览，帮你快速上手远程 AI 编程工作台。",
   "guide.closeAria": "关闭使用指南",
   "guide.navAria": "指南章节目录",
-  "guide.stepProgress": "第 {current} / {total} 页",
+  "guide.stepProgress": "第 {{current}} / {{total}} 页",
   "guide.skip": "跳过",
   "guide.prev": "上一步",
   "guide.next": "下一步",

@@ -34,6 +34,12 @@ describe("DashboardOnboardingModal", () => {
         expect(html).toContain(`data-testid="guide-svg-page-${step + 1}"`);
         expect(html).toContain("var(--bg-surface)");
         expect(html).toContain('data-testid="guide-quick-cta"');
+        // Ensure stepProgress placeholders are interpolated (never raw {current}/{total}).
+        expect(html).not.toContain("{current}");
+        expect(html).not.toContain("{total}");
+        expect(html).toContain(
+          locale === "en" ? `Step ${step + 1} of 4` : `第 ${step + 1} / 4 页`
+        );
         // CSP & security: no <img> tags or external http(s) src/href URLs (SVG xmlns is fine).
         expect(html).not.toContain("<img");
         expect(html).not.toMatch(/(?:src|href|xlink:href)="https?:\/\//i);
