@@ -2,7 +2,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ActionAIDraftCoworker,
   ActionCancelCoworkerDraft,
+  ActionCreateWorkroomSchedule,
+  ActionDeleteWorkroomSchedule,
   ActionDismissCoworkerDraft,
+  ActionTriggerWorkroomSchedule,
+  ActionUpdateWorkroomSchedule,
   type CoworkerDetail,
   type CoworkerDraftJob,
   type CoworkerSummary,
@@ -10,6 +14,8 @@ import {
   type MachineInfo,
   type ParsedFileLink,
   type VaultKeyManager,
+  type WorkroomMessage,
+  type WorkroomSchedule,
   type WorkroomSummary,
   type WorkroomWorkspaceMount,
 } from "@hydra/protocol";
@@ -462,5 +468,107 @@ describe("useCoworkersActions", () => {
     });
     expect(actions.inlineFileModal).toBeNull();
     expect(actions.inlineDiffModal).toBeNull();
+  });
+
+  it("signs and dispatches create, update, delete, and trigger schedule RPCs with local state sync", async () => {
+    const sampleSchedule: WorkroomSchedule = {
+      id: "sch-new",
+      room_id: "wr-1",
+      name: "Daily Standup",
+      cron_expr: "0 9 * * 1-5",
+      timezone: "Asia/Shanghai",
+      recipients: ["all"],
+      prompt_md: "Post standup update",
+      enabled: true,
+      skip_if_busy: true,
+      created_by_type: "owner",
+      created_by_id: "owner",
+      run_count: 1,
+      created_at: 1700000000,
+      updated_at: 1700000000,
+    };
+    const manualMsg: WorkroomMessage = {
+      id: 99,
+      room_id: "wr-1",
+      sender_type: "schedule",
+      sender_id: "sch-new",
+      recipients: ["all"],
+      kind: "message",
+      body_md: "Post standup update",
+      meta: { schedule_id: "sch-new", schedule_name: "Daily Standup", manual_trigger: true },
+      created_at: 1700000100,
+    };
+
+    const rpc = vi.fn(async (_mid: string, action: string) => {
+      if (action === ActionCreateWorkroomSchedule || action === ActionUpdateWorkroomSchedule) {
+        return { payload: { ok: true, schedule: sampleSchedule } };
+      }
+      if (action === ActionTriggerWorkroomSchedule) {
+        return { payload: { ok: true, schedule: sampleSchedule, message: manualMsg } };
+      }
+      return { payload: { ok: true } };
+    });
+    const signWriteEnvelope = vi.fn(async (_mid: string, _action: string, payload: unknown) => ({
+      payload,
+      signature: "sig",
+      nonce: "n1",
+      ts: 1700000000,
+    }));
+    const applyScheduleUpsert = vi.fn();
+    const applyScheduleRemoved = vi.fn();
+    const handleMessagePosted = vi.fn();
+
+    const opts = createBaseOptions({
+      client: { rpc } as unknown as HydraClient,
+      vault: { isUnlocked: () => true, signWriteEnvelope } as unknown as VaultKeyManager,
+      applyScheduleUpsert,
+      applyScheduleRemoved,
+      handleMessagePosted,
+    });
+    const actions = renderHook(() => useCoworkersActions(opts));
+
+    const cRes = await actions.createWorkroomSchedule({
+      room_id: "wr-1",
+      name: "Daily Standup",
+      cron_expr: "0 9 * * 1-5",
+      timezone: "Asia/Shanghai",
+      recipients: ["all"],
+      prompt_md: "Post standup update",
+    });
+    expect(cRes.ok).toBe(true);
+    expect(signWriteEnvelope).toHaveBeenCalledWith(
+      "m1",
+      ActionCreateWorkroomSchedule,
+      expect.objectContaining({ room_id: "wr-1", name: "Daily Standup" })
+    );
+    expect(applyScheduleUpsert).toHaveBeenCalledWith(sampleSchedule);
+
+    const uRes = await actions.updateWorkroomSchedule({
+      room_id: "wr-1",
+      schedule_id: "sch-new",
+      enabled: false,
+    });
+    expect(uRes.ok).toBe(true);
+    expect(signWriteEnvelope).toHaveBeenCalledWith(
+      "m1",
+      ActionUpdateWorkroomSchedule,
+      expect.objectContaining({ schedule_id: "sch-new", enabled: false })
+    );
+
+    const tRes = await actions.triggerWorkroomSchedule("wr-1", "sch-new");
+    expect(tRes.ok).toBe(true);
+    expect(signWriteEnvelope).toHaveBeenCalledWith("m1", ActionTriggerWorkroomSchedule, {
+      room_id: "wr-1",
+      schedule_id: "sch-new",
+    });
+    expect(handleMessagePosted).toHaveBeenCalledWith({ ok: true, message: manualMsg });
+
+    const dRes = await actions.deleteWorkroomSchedule("wr-1", "sch-new");
+    expect(dRes.ok).toBe(true);
+    expect(signWriteEnvelope).toHaveBeenCalledWith("m1", ActionDeleteWorkroomSchedule, {
+      room_id: "wr-1",
+      schedule_id: "sch-new",
+    });
+    expect(applyScheduleRemoved).toHaveBeenCalledWith("wr-1", "sch-new");
   });
 });

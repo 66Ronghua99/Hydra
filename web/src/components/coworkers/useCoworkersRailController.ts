@@ -32,6 +32,7 @@ export interface UseCoworkersRailControllerResult {
   handleCollapseLeftRail: () => void;
   handleExpandLeftRail: () => void;
   handleToggleRightRail: () => void;
+  expandRightRail: () => void;
 }
 
 export function useCoworkersRailController({
@@ -178,6 +179,19 @@ export function useCoworkersRailController({
     });
   }, [railLayout.rightToggleUsesDrawer]);
 
+  const expandRightRail = useCallback(() => {
+    if (railLayout.rightToggleUsesDrawer) {
+      setMobileLeftOpen(false);
+      setMobileRightOpen(true);
+      return;
+    }
+    setRailPrefs((prev) => {
+      if (!prev.rightCollapsed) return prev;
+      saveCoworkersRailPref(RIGHT_RAIL_COLLAPSED_STORAGE_KEY, false);
+      return { ...prev, rightCollapsed: false };
+    });
+  }, [railLayout.rightToggleUsesDrawer]);
+
   return {
     rootContainerRef,
     containerWidth,
@@ -192,5 +206,6 @@ export function useCoworkersRailController({
     handleCollapseLeftRail,
     handleExpandLeftRail,
     handleToggleRightRail,
+    expandRightRail,
   };
 }

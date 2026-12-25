@@ -52,6 +52,15 @@ func (s *Store) AppendMessage(msg protocol.WorkroomMessage) (protocol.WorkroomMe
 		return protocol.WorkroomMessage{}, fmt.Errorf("marshal attachments: %w", err)
 	}
 
+	metaJSON := ""
+	if msg.Meta != nil {
+		b, merr := json.Marshal(msg.Meta)
+		if merr != nil {
+			return protocol.WorkroomMessage{}, fmt.Errorf("marshal message meta: %w", merr)
+		}
+		metaJSON = string(b)
+	}
+
 	now := msg.CreatedAt
 	if now == 0 {
 		now = time.Now().Unix()
@@ -65,9 +74,9 @@ func (s *Store) AppendMessage(msg protocol.WorkroomMessage) (protocol.WorkroomMe
 
 	res, err := tx.Exec(
 		`INSERT INTO workroom_messages (
-			room_id, sender_type, sender_id, recipients_json, kind, ref_msg_id, body_md, attachments_json, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		msg.RoomID, msg.SenderType, msg.SenderID, string(recipJSON), kind, msg.RefMsgID, msg.BodyMD, string(attJSON), now,
+			room_id, sender_type, sender_id, recipients_json, kind, ref_msg_id, body_md, attachments_json, meta_json, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		msg.RoomID, msg.SenderType, msg.SenderID, string(recipJSON), kind, msg.RefMsgID, msg.BodyMD, string(attJSON), metaJSON, now,
 	)
 	if err != nil {
 		if isForeignKeyError(err) {
@@ -123,7 +132,7 @@ func (s *Store) ListMessages(roomID string, beforeMsgID, afterMsgID int64, limit
 	switch {
 	case afterMsgID > 0:
 		rows, err = s.db.Query(
-			`SELECT id, room_id, sender_type, sender_id, recipients_json, kind, ref_msg_id, body_md, attachments_json, created_at
+			`SELECT id, room_id, sender_type, sender_id, recipients_json, kind, ref_msg_id, body_md, attachments_json, meta_json, created_at
 			 FROM workroom_messages
 			 WHERE room_id = ? AND id > ?
 			 ORDER BY id ASC
@@ -133,7 +142,7 @@ func (s *Store) ListMessages(roomID string, beforeMsgID, afterMsgID int64, limit
 	case beforeMsgID > 0:
 		reverse = true
 		rows, err = s.db.Query(
-			`SELECT id, room_id, sender_type, sender_id, recipients_json, kind, ref_msg_id, body_md, attachments_json, created_at
+			`SELECT id, room_id, sender_type, sender_id, recipients_json, kind, ref_msg_id, body_md, attachments_json, meta_json, created_at
 			 FROM workroom_messages
 			 WHERE room_id = ? AND id < ?
 			 ORDER BY id DESC
@@ -143,7 +152,7 @@ func (s *Store) ListMessages(roomID string, beforeMsgID, afterMsgID int64, limit
 	default:
 		reverse = true
 		rows, err = s.db.Query(
-			`SELECT id, room_id, sender_type, sender_id, recipients_json, kind, ref_msg_id, body_md, attachments_json, created_at
+			`SELECT id, room_id, sender_type, sender_id, recipients_json, kind, ref_msg_id, body_md, attachments_json, meta_json, created_at
 			 FROM workroom_messages
 			 WHERE room_id = ?
 			 ORDER BY id DESC
@@ -207,7 +216,7 @@ func (s *Store) ListMessagesInEpoch(roomID string, epochMsgID int64, limit int) 
 	fetchLimit := limit + 1
 
 	rows, err := s.db.Query(
-		`SELECT id, room_id, sender_type, sender_id, recipients_json, kind, ref_msg_id, body_md, attachments_json, created_at
+		`SELECT id, room_id, sender_type, sender_id, recipients_json, kind, ref_msg_id, body_md, attachments_json, meta_json, created_at
 		 FROM workroom_messages
 		 WHERE room_id = ? AND id > ?
 		 ORDER BY id DESC
@@ -276,7 +285,7 @@ func (s *Store) ListReferencedMessagePreviews(roomID string, rawIDs []int64) ([]
 	}
 
 	rows, err := s.db.Query(
-		`SELECT id, room_id, sender_type, sender_id, recipients_json, kind, ref_msg_id, body_md, attachments_json, created_at
+		`SELECT id, room_id, sender_type, sender_id, recipients_json, kind, ref_msg_id, body_md, attachments_json, meta_json, created_at
 		 FROM workroom_messages
 		 WHERE room_id = ? AND kind != ? AND id IN (`+placeholders+`)
 		 ORDER BY id ASC`,
@@ -341,7 +350,7 @@ func (s *Store) ListHistoryForCoworker(roomID string, beforeMsgID int64, senderI
 	fetchLimit := limit + 1
 	args = append(args, fetchLimit)
 
-	query := `SELECT id, room_id, sender_type, sender_id, recipients_json, kind, ref_msg_id, body_md, attachments_json, created_at
+	query := `SELECT id, room_id, sender_type, sender_id, recipients_json, kind, ref_msg_id, body_md, attachments_json, meta_json, created_at
 		 FROM workroom_messages
 		 WHERE ` + strings.Join(clauses, " AND ") + `
 		 ORDER BY id DESC
@@ -389,7 +398,7 @@ func (s *Store) GetMessageForRoom(roomID string, msgID int64) (protocol.Workroom
 		return protocol.WorkroomMessage{}, fmt.Errorf("%w: message #%d", ErrNotFound, msgID)
 	}
 	row := s.db.QueryRow(
-		`SELECT id, room_id, sender_type, sender_id, recipients_json, kind, ref_msg_id, body_md, attachments_json, created_at
+		`SELECT id, room_id, sender_type, sender_id, recipients_json, kind, ref_msg_id, body_md, attachments_json, meta_json, created_at
 		 FROM workroom_messages
 		 WHERE id = ? AND room_id = ? AND kind != ?`,
 		msgID, roomID, MessageKindContextRefresh,
@@ -457,7 +466,7 @@ func (s *Store) MessagesAfterID(roomID string, afterID int64, limit int) ([]prot
 
 func (s *Store) listMessagesAfterID(roomID string, afterID int64, limit int) ([]protocol.WorkroomMessage, error) {
 	rows, err := s.db.Query(
-		`SELECT id, room_id, sender_type, sender_id, recipients_json, kind, ref_msg_id, body_md, attachments_json, created_at
+		`SELECT id, room_id, sender_type, sender_id, recipients_json, kind, ref_msg_id, body_md, attachments_json, meta_json, created_at
 		 FROM workroom_messages
 		 WHERE room_id = ? AND id > ?
 		 ORDER BY id ASC
@@ -534,10 +543,11 @@ func scanWorkroomMessage(sc rowScanner) (protocol.WorkroomMessage, error) {
 		m         protocol.WorkroomMessage
 		recipJSON string
 		attJSON   string
+		metaJSON  string
 	)
 	if err := sc.Scan(
 		&m.ID, &m.RoomID, &m.SenderType, &m.SenderID,
-		&recipJSON, &m.Kind, &m.RefMsgID, &m.BodyMD, &attJSON, &m.CreatedAt,
+		&recipJSON, &m.Kind, &m.RefMsgID, &m.BodyMD, &attJSON, &metaJSON, &m.CreatedAt,
 	); err != nil {
 		return protocol.WorkroomMessage{}, err
 	}
@@ -553,6 +563,13 @@ func scanWorkroomMessage(sc rowScanner) (protocol.WorkroomMessage, error) {
 		if err := json.Unmarshal([]byte(attJSON), &m.Attachments); err != nil {
 			return protocol.WorkroomMessage{}, fmt.Errorf("unmarshal attachments_json: %w", err)
 		}
+	}
+	if trimmedMeta := strings.TrimSpace(metaJSON); trimmedMeta != "" && trimmedMeta != "null" {
+		var meta protocol.WorkroomMessageMeta
+		if err := json.Unmarshal([]byte(trimmedMeta), &meta); err != nil {
+			return protocol.WorkroomMessage{}, fmt.Errorf("unmarshal meta_json: %w", err)
+		}
+		m.Meta = &meta
 	}
 	return m, nil
 }

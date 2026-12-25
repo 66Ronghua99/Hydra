@@ -47,6 +47,20 @@ const (
 	SenderTypeOwner    = "owner"
 	SenderTypeCoworker = "coworker"
 	SenderTypeSystem   = "system"
+	SenderTypeSchedule = "schedule"
+
+	ScheduleStatusNone            = ""
+	ScheduleStatusFired           = "fired"
+	ScheduleStatusSkippedBusy     = "skipped_busy"
+	ScheduleStatusSkippedInactive = "skipped_inactive"
+	ScheduleStatusSkippedReadOnly = "skipped_readonly"
+	ScheduleStatusError           = "error"
+
+	MaxSchedulesPerWorkroom = 20
+	MaxScheduleNameRunes    = 100
+	MaxSchedulePromptBytes  = 8 * 1024
+	MaxScheduleCronBytes    = 128
+	MinScheduleGapMinutes   = 5
 
 	MessageKindMessage        = "message"
 	MessageKindHandoff        = "handoff"
@@ -103,6 +117,14 @@ func ValidateMountID(id string) error {
 func ValidateRoomID(id string) error {
 	if !roomIDPattern.MatchString(id) {
 		return fmt.Errorf("%w: invalid room id %q", ErrInvalidInput, id)
+	}
+	return nil
+}
+
+// ValidateScheduleID validates a workroom schedule ID slug.
+func ValidateScheduleID(id string) error {
+	if !roomIDPattern.MatchString(id) {
+		return fmt.Errorf("%w: invalid schedule id %q", ErrInvalidInput, id)
 	}
 	return nil
 }
@@ -202,7 +224,7 @@ func ValidateMemberStatus(status string) error {
 // ValidateSenderType validates a workroom message sender_type.
 func ValidateSenderType(senderType string) error {
 	switch senderType {
-	case SenderTypeOwner, SenderTypeCoworker, SenderTypeSystem:
+	case SenderTypeOwner, SenderTypeCoworker, SenderTypeSystem, SenderTypeSchedule:
 		return nil
 	default:
 		return fmt.Errorf("%w: invalid sender_type %q", ErrInvalidInput, senderType)

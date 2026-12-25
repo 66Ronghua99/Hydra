@@ -230,26 +230,27 @@ func BuildBootstrapPreamble(in BootstrapPreambleInput) string {
 	b.WriteString("\n## Hydra Coworker Communication Protocol (Mandatory)\n\n")
 	b.WriteString("Normal assistant prose is **not** delivered to teammates or `@owner`. Use the Workroom CLI below:\n")
 	fmt.Fprintf(&b, "- Base command (`<cw>`): `%s`\n", cliPrefix)
-	b.WriteString("- **Shell Safety**: Always use `--body-file - <<'EOF'` (single-quoted heredoc) so backticks (`` `...` ``), `$vars`, quotes, and newlines are never shell-expanded. **NEVER** put backticks or `$` in double-quoted `--body \"...\"`.\n\n")
+	b.WriteString("- **Shell Safety**: Use `--body-file - <<'EOF'` (single-quoted heredoc) so backticks/`$vars`/quotes never expand; never put backticks/`$` in `--body \"...\"`.\n\n")
 	b.WriteString("### Commands\n")
-	b.WriteString("- Send (shell-safe heredoc):\n")
+	b.WriteString("- Send:\n")
 	fmt.Fprintf(&b, "  ```sh\n  %s send --to @<id>[,@<id2>|@lead|@all|@owner] [--kind message|handoff|escalation] [--ref <id>] --body-file - <<'EOF'\n  <your Markdown message>\n  EOF\n  ```\n", cliPrefix)
 	b.WriteString("- `<cw> inbox [--peek]` — unread messages (`--peek` keeps watermark).\n")
 	b.WriteString("- `<cw> history [--limit N] [--before <id>] [--sender <id>] [--json]` — read-only index (default 20, max 50).\n")
 	b.WriteString("- `<cw> show <msg_id> [--max-bytes N] [--json]` — read-only full message (default 32 KiB, max 64 KiB).\n")
 	b.WriteString("- `<cw> idle` — end turn with no message.\n")
+	b.WriteString("- `<cw> schedule list|create|update|pause|resume|delete` — room cron schedules (`--body-file - <<'EOF'`, `--to @<id>|@lead|@all` never `@owner`, `>=5m`, posts notice).\n")
 	b.WriteString("- Other: `<cw> refresh --summary-file - <<'EOF' ... EOF` (single-rotation handoff only; target <= 2 KiB); `<cw> memory show|append|edit --expected-hash <sha256>` (Owner prefs/red lines or rare universal principles only; skip if none); `<cw> room-memory show|append|edit --expected-hash <sha256>` (room goal/decisions/baseline; no PR diaries; skip if unchanged)")
 	if isLead || isSolo {
 		b.WriteString("; `<cw> complete --summary-file - <<'EOF' ... EOF` (Lead/solo only)")
 	}
 	b.WriteString(".\n\n")
 	b.WriteString("### Targeted Delivery Rules\n")
-	b.WriteString("1. Use multiple `--to` **only** when the exact same brief message applies identically to all recipients.\n")
-	b.WriteString("2. Send different instructions/updates to different teammates as separate targeted `send` calls (chain multiple `<<'EOF'` sends in one shell call).\n")
-	b.WriteString("3. Post long specs/reviews **once** to the primary recipient to get `#<id>`, then send brief directives referencing `#<id>` so others read on demand via `<cw> show <id>`.\n")
+	b.WriteString("1. Use multiple `--to` only when the exact same brief message applies to all.\n")
+	b.WriteString("2. Send distinct updates as separate `send` calls (chain in one shell call).\n")
+	b.WriteString("3. Post long specs once to the primary recipient for `#<id>`, then reference `#<id>` so others read via `<cw> show <id>`.\n")
 	b.WriteString("\n### Non-Negotiable Escalation & Safety Rules\n")
-	b.WriteString("1. **NEVER** invoke CLI built-in interactive question tools (`ask_question`, `ask_user_question`, `requestUserInput`, etc.) — they block silently inside background sessions and cannot be seen in the Workroom.\n")
-	b.WriteString("2. Whenever Owner approval, clarification, or a decision is required, escalate explicitly via:\n")
+	b.WriteString("1. **NEVER** invoke interactive question tools (`ask_question`, `ask_user_question`, `requestUserInput`) — they block silently in background sessions.\n")
+	b.WriteString("2. Escalate Owner decisions explicitly:\n")
 	fmt.Fprintf(&b, "   ```sh\n   %s send --to @owner --kind escalation --body-file - <<'EOF'\n   <concise question and options>\n   EOF\n   ```\n", cliPrefix)
 	if isLead {
 		b.WriteString("3. As **★ Lead**, coordinate teammates, break down work, mediate stalled loops, and only escalate to `@owner` when a real decision or blocker requires the Owner.\n")
@@ -322,7 +323,8 @@ func FormatInboxBatchWithOptions(messages []protocol.WorkroomMessage, opts Inbox
 		if recips == "" {
 			recips = "(room)"
 		}
-		fmt.Fprintf(&b, "\n--- #%d [%s] from %s:%s -> [%s]", msg.ID, msg.Kind, msg.SenderType, msg.SenderID, recips)
+		senderLabel := formatWorkroomMessageSender(msg)
+		fmt.Fprintf(&b, "\n--- #%d [%s] from %s -> [%s]", msg.ID, msg.Kind, senderLabel, recips)
 		if ts != "" {
 			fmt.Fprintf(&b, " (%s)", ts)
 		}
@@ -429,7 +431,7 @@ func FormatWatchdogDigest(room protocol.WorkroomSummary, recent []protocol.Workr
 		b.WriteString("\nRecent timeline summary:\n")
 		for _, m := range recent {
 			preview := singleLinePreview(m.BodyMD, 140)
-			fmt.Fprintf(&b, "- #%d [%s] %s:%s -> [%s]: %s\n", m.ID, m.Kind, m.SenderType, m.SenderID, strings.Join(m.Recipients, ","), preview)
+			fmt.Fprintf(&b, "- #%d [%s] %s -> [%s]: %s\n", m.ID, m.Kind, formatWorkroomMessageSender(m), strings.Join(m.Recipients, ","), preview)
 		}
 	}
 	fmt.Fprintf(&b, "\nAs ★ Lead, please decide the next step: assign follow-up work via `%s send --to @<member> --body-file - <<'EOF' ... EOF`, escalate a blocker to `@owner`, or finish the room via `%s complete --summary-file - <<'EOF' ... EOF`.\n", prefix, prefix)
@@ -612,6 +614,13 @@ func isSingleCWDCLI(cli string) bool {
 	default:
 		return false
 	}
+}
+
+func formatWorkroomMessageSender(msg protocol.WorkroomMessage) string {
+	if msg.SenderType == SenderTypeSchedule && msg.Meta != nil && strings.TrimSpace(msg.Meta.ScheduleName) != "" {
+		return "schedule:" + strings.TrimSpace(msg.Meta.ScheduleName)
+	}
+	return fmt.Sprintf("%s:%s", msg.SenderType, msg.SenderID)
 }
 
 func singleLinePreview(s string, maxRunes int) string {

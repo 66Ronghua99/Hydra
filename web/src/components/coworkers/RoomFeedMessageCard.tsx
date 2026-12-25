@@ -3,9 +3,11 @@ import {
   ArrowRight,
   ChevronDown,
   ChevronRight,
+  Clock,
   CornerUpRight,
   FileCode2,
   Image as ImageIcon,
+  Play,
   RefreshCw,
   Star,
 } from "lucide-react";
@@ -167,17 +169,20 @@ function RoomFeedMessageCardInner({
   const kindBadge = kindBadgeLabel(msg.kind, locale);
   const deliveryStatus = getMessageDeliveryStatus(msg, workroom, locale);
   const isOwner = msg.sender_type === "owner";
+  const isSchedule = msg.sender_type === "schedule";
   const isToOwner = isMessageAddressedToOwner(msg);
 
   const cardToneClass = isOwner
     ? "border-accent-line bg-accent-subtle/30"
-    : isToOwner
-      ? msg.kind === "escalation"
-        ? "border-warning-line border-l-[3px] border-l-warning-solid bg-warning-subtle/35"
-        : msg.kind === "completion"
-          ? "border-success-line border-l-[3px] border-l-success-solid bg-success-subtle/35"
-          : "border-info-line border-l-[3px] border-l-info-solid bg-info-subtle/30"
-      : "border-line bg-surface";
+    : isSchedule
+      ? "border-info-line border-l-[3px] border-l-info-solid bg-info-subtle/30"
+      : isToOwner
+        ? msg.kind === "escalation"
+          ? "border-warning-line border-l-[3px] border-l-warning-solid bg-warning-subtle/35"
+          : msg.kind === "completion"
+            ? "border-success-line border-l-[3px] border-l-success-solid bg-success-subtle/35"
+            : "border-info-line border-l-[3px] border-l-info-solid bg-info-subtle/30"
+        : "border-line bg-surface";
 
   const jumpHighlightClass = isJumpHighlighted
     ? msg.kind === "escalation"
@@ -199,19 +204,46 @@ function RoomFeedMessageCardInner({
       ref={(node) => registerMessageNode(msg.id, node)}
       data-testid={`workroom-message-${msg.id}`}
       data-workroom-msg-id={msg.id}
+      data-sender-type={msg.sender_type}
       data-addressed-to-owner={isToOwner ? "true" : undefined}
       className={`hydra-card-contain rounded-xl border p-3.5 flex flex-col gap-2 transition-shadow ${cardToneClass} ${jumpHighlightClass}`}
     >
       {/* From -> To Header */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-          <span
-            className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] font-semibold ${senderToken.badge}`}
-          >
-            {sender.isLead && <Star className="h-2.5 w-2.5 fill-current" />}
-            <span>{sender.avatar || getCoworkerInitials(sender.label, msg.sender_id)}</span>
-            <span>{sender.label}</span>
-          </span>
+          {isSchedule ? (
+            <>
+              <span
+                data-testid={`schedule-msg-badge-${msg.id}`}
+                title={
+                  msg.meta?.cron_expr
+                    ? `${msg.meta.cron_expr}${msg.meta.timezone ? ` · ${msg.meta.timezone}` : ""}`
+                    : undefined
+                }
+                className="inline-flex items-center gap-1 rounded-md border border-info-line bg-info-subtle px-2 py-0.5 text-[11px] font-semibold text-info"
+              >
+                <Clock className="h-3 w-3 shrink-0" />
+                <span>{t("schedules.feedBadge", { name: sender.label })}</span>
+              </span>
+              {msg.meta?.manual_trigger && (
+                <span
+                  data-testid={`schedule-msg-manual-badge-${msg.id}`}
+                  className="inline-flex items-center gap-0.5 rounded-md border border-accent-line bg-accent-subtle px-1.5 py-0.5 text-[10px] font-medium text-accent-text"
+                >
+                  <Play className="h-2.5 w-2.5 fill-current shrink-0" />
+                  <span>{t("schedules.manualTriggerBadge")}</span>
+                </span>
+              )}
+            </>
+          ) : (
+            <span
+              className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] font-semibold ${senderToken.badge}`}
+            >
+              {sender.isLead && <Star className="h-2.5 w-2.5 fill-current" />}
+              <span>{sender.avatar || getCoworkerInitials(sender.label, msg.sender_id)}</span>
+              <span>{sender.label}</span>
+            </span>
+          )}
 
           <ArrowRight className="h-3 w-3 text-fg-faint shrink-0" />
 

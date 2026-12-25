@@ -20,6 +20,7 @@ import {
   type VaultKeyManager,
   type WorkroomMember,
   type WorkroomMessage,
+  type WorkroomSchedule,
   type WorkroomSummary,
   type WorkroomWorkspaceMount,
 } from "@hydra/protocol";
@@ -91,11 +92,15 @@ export async function refreshCoworkersView(opts: {
   selectedWorkroomId: string | null;
   loadAll: (opts?: { forceWorkrooms?: boolean }) => Promise<void>;
   loadWorkroomDetail: (roomId: string, opts?: LoadWorkroomDetailOptions) => Promise<void>;
+  loadWorkroomSchedules?: (roomId: string | null) => Promise<void>;
 }): Promise<void> {
-  const { subView, selectedWorkroomId, loadAll, loadWorkroomDetail } = opts;
+  const { subView, selectedWorkroomId, loadAll, loadWorkroomDetail, loadWorkroomSchedules } = opts;
   const tasks: Promise<void>[] = [loadAll({ forceWorkrooms: true })];
   if (subView === "workrooms" && selectedWorkroomId) {
     tasks.push(loadWorkroomDetail(selectedWorkroomId, { silent: true }));
+    if (loadWorkroomSchedules) {
+      tasks.push(loadWorkroomSchedules(selectedWorkroomId));
+    }
   }
   await Promise.all(tasks);
 }
@@ -141,6 +146,7 @@ export interface CoworkersViewProps {
   initialCoworkers?: CoworkerSummary[];
   initialSelectedWorkroomId?: string | null;
   initialMessages?: WorkroomMessage[];
+  initialSchedules?: WorkroomSchedule[];
   initialPerspective?: WorkroomCenterPerspective;
   initialInspectedMemberId?: string | null;
   initialContainerWidth?: number | null;
@@ -170,6 +176,7 @@ function CoworkersViewInner({
   initialCoworkers,
   initialSelectedWorkroomId,
   initialMessages,
+  initialSchedules,
   initialPerspective = "feed",
   initialInspectedMemberId = null,
   initialContainerWidth = null,
@@ -228,12 +235,17 @@ function CoworkersViewInner({
     hasMoreMessages,
     loadingRoom,
     loadingMoreMessages,
+    workroomSchedules,
+    loadingSchedules,
     groupedWorkrooms,
     needsBossCount,
     untrustedCoworkerCount,
     loadAll,
     loadTemplatesOnDemand,
     loadWorkroomDetail,
+    loadWorkroomSchedules,
+    applyScheduleUpsert,
+    applyScheduleRemoved,
     handleLoadMoreMessages,
     handleCollapseHistory,
     handleWorkroomUpdated,
@@ -256,6 +268,7 @@ function CoworkersViewInner({
     initialCoworkers,
     initialSelectedWorkroomId,
     initialMessages,
+    initialSchedules,
   });
 
   const runningDraftCount = useMemo(
@@ -288,6 +301,10 @@ function CoworkersViewInner({
     handleDismissDraftJob,
     handleRetryDraftJob,
     runRoomLifecycleAction,
+    createWorkroomSchedule,
+    updateWorkroomSchedule,
+    deleteWorkroomSchedule,
+    triggerWorkroomSchedule,
     handleBrowseWorkspaceMount,
     handleOpenWorkspaceMountDiff,
     handleOpenFeedFileLink,
@@ -302,6 +319,9 @@ function CoworkersViewInner({
     setRoomActionErr,
     setDraftJobs,
     handleWorkroomUpdated,
+    handleMessagePosted,
+    applyScheduleUpsert,
+    applyScheduleRemoved,
     onOpenTransferModal: setTransferModal,
     onBrowseWorkspace,
     onOpenWorkspaceDiff,
@@ -327,6 +347,16 @@ function CoworkersViewInner({
   const [showNewWorkroomModal, setShowNewWorkroomModal] = useState(false);
   const [newWorkroomInitialMemberIds, setNewWorkroomInitialMemberIds] = useState<string[]>([]);
   const [showRecruitModal, setShowRecruitModal] = useState(false);
+  const [scheduleModal, setScheduleModal] = useState<{
+    open: boolean;
+    schedule: WorkroomSchedule | null;
+  } | null>(null);
+  const [schedulesFocusSeq, setSchedulesFocusSeq] = useState(0);
+
+  // Close schedule modal cleanly whenever machine or selected workroom changes.
+  useEffect(() => {
+    setScheduleModal(null);
+  }, [activeMachineId, selectedWorkroomId]);
 
   // M13: Fetch starter templates lazily on first Recruit modal open (RAM-cached per machine).
   useEffect(() => {
@@ -348,6 +378,7 @@ function CoworkersViewInner({
     handleCollapseLeftRail,
     handleExpandLeftRail,
     handleToggleRightRail,
+    expandRightRail,
   } = useCoworkersRailController({
     hasMachines: machines.length > 0,
     initialContainerWidth,
@@ -503,6 +534,48 @@ function CoworkersViewInner({
     closeLeftDrawer();
   }, [closeLeftDrawer]);
 
+  const handleOpenSchedules = useCallback(() => {
+    expandRightRail();
+    setSchedulesFocusSeq((n) => n + 1);
+  }, [expandRightRail]);
+
+  const handleOpenNewSchedule = useCallback(() => {
+    setScheduleModal({ open: true, schedule: null });
+  }, []);
+
+  const handleEditSchedule = useCallback((schedule: WorkroomSchedule) => {
+    setScheduleModal({ open: true, schedule });
+  }, []);
+
+  const handleToggleSchedule = useCallback(
+    (schedule: WorkroomSchedule, nextEnabled: boolean) =>
+      updateWorkroomSchedule({
+        room_id: schedule.room_id,
+        schedule_id: schedule.id,
+        enabled: nextEnabled,
+      }),
+    [updateWorkroomSchedule]
+  );
+
+  const handleRunScheduleNow = useCallback(
+    (schedule: WorkroomSchedule) =>
+      triggerWorkroomSchedule(schedule.room_id, schedule.id),
+    [triggerWorkroomSchedule]
+  );
+
+  const handleDeleteSchedule = useCallback(
+    (schedule: WorkroomSchedule) =>
+      deleteWorkroomSchedule(schedule.room_id, schedule.id),
+    [deleteWorkroomSchedule]
+  );
+
+  const activeScheduleCount = useMemo(() => {
+    if (!selectedWorkroom) return 0;
+    const loadedActive = workroomSchedules.filter((s) => s.enabled).length;
+    if (workroomSchedules.length > 0) return loadedActive;
+    return selectedWorkroom.active_schedule_count ?? 0;
+  }, [selectedWorkroom, workroomSchedules]);
+
   // Empty state: no machines enrolled
   if (machines.length === 0) {
     return (
@@ -654,6 +727,7 @@ function CoworkersViewInner({
                 selectedWorkroomId,
                 loadAll,
                 loadWorkroomDetail,
+                loadWorkroomSchedules,
               })
             }
             disabled={loading || !isOnline}
@@ -926,6 +1000,8 @@ function CoworkersViewInner({
                     setPerspective("member");
                   }}
                   onOpenMobileRightRail={openRightDrawer}
+                  activeScheduleCount={activeScheduleCount}
+                  onOpenSchedules={handleOpenSchedules}
                   isRightRailVisible={isRightRailVisible}
                   onToggleRightRail={handleToggleRightRail}
                   onRunLifecycleAction={runRoomLifecycleAction}
@@ -1027,6 +1103,14 @@ function CoworkersViewInner({
                 activeWorkspaceMountId={activeWorkspaceMountId}
                 writesDisabled={writesDisabled}
                 onRequestUnlock={onRequestUnlock}
+                schedules={workroomSchedules}
+                loadingSchedules={loadingSchedules}
+                schedulesFocusSeq={schedulesFocusSeq}
+                onOpenNewSchedule={handleOpenNewSchedule}
+                onEditSchedule={handleEditSchedule}
+                onToggleSchedule={handleToggleSchedule}
+                onRunScheduleNow={handleRunScheduleNow}
+                onDeleteSchedule={handleDeleteSchedule}
               />
             </aside>
           )}
@@ -1070,6 +1154,14 @@ function CoworkersViewInner({
                     onOpenWorkspaceDiff={handleOpenWorkspaceMountDiff}
                     writesDisabled={writesDisabled}
                     onRequestUnlock={onRequestUnlock}
+                    schedules={workroomSchedules}
+                    loadingSchedules={loadingSchedules}
+                    schedulesFocusSeq={schedulesFocusSeq}
+                    onOpenNewSchedule={handleOpenNewSchedule}
+                    onEditSchedule={handleEditSchedule}
+                    onToggleSchedule={handleToggleSchedule}
+                    onRunScheduleNow={handleRunScheduleNow}
+                    onDeleteSchedule={handleDeleteSchedule}
                   />
                 </div>
               </aside>
@@ -1096,6 +1188,11 @@ function CoworkersViewInner({
         showRecruitModal={showRecruitModal}
         inlineFileModal={inlineFileModal}
         inlineDiffModal={inlineDiffModal}
+        selectedWorkroom={selectedWorkroom}
+        scheduleModal={scheduleModal}
+        onCloseScheduleModal={() => setScheduleModal(null)}
+        onCreateWorkroomSchedule={createWorkroomSchedule}
+        onUpdateWorkroomSchedule={updateWorkroomSchedule}
         setCoworkers={setCoworkers}
         setDraftJobs={setDraftJobs}
         setSelectedRosterKey={setSelectedRosterKey}

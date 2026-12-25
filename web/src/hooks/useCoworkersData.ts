@@ -7,6 +7,7 @@ import type {
   HydraClient,
   PostWorkroomMessageResponse,
   WorkroomMessage,
+  WorkroomSchedule,
   WorkroomSummary,
 } from "@hydra/protocol";
 import {
@@ -29,6 +30,7 @@ import {
   fetchCoworkersSnapshot,
   fetchOlderWorkroomMessages,
   fetchWorkroomDetail,
+  fetchWorkroomSchedules,
   type LoadWorkroomDetailOptions,
 } from "./coworkersDataFetchers.js";
 
@@ -52,6 +54,7 @@ export interface UseCoworkersDataOptions {
   initialCoworkers?: CoworkerSummary[];
   initialSelectedWorkroomId?: string | null;
   initialMessages?: WorkroomMessage[];
+  initialSchedules?: WorkroomSchedule[];
 }
 
 export function useCoworkersData({
@@ -68,6 +71,7 @@ export function useCoworkersData({
   initialCoworkers,
   initialSelectedWorkroomId,
   initialMessages,
+  initialSchedules,
 }: UseCoworkersDataOptions) {
   const seedWorkrooms = initialWorkrooms ?? sharedWorkrooms;
   const resolvedInitialRoomId = useMemo(() => {
@@ -123,6 +127,12 @@ export function useCoworkersData({
   );
   const [loadingRoom, setLoadingRoom] = useState(false);
   const [loadingMoreMessages, setLoadingMoreMessages] = useState(false);
+  const [workroomSchedules, setWorkroomSchedules] = useState<WorkroomSchedule[]>(
+    () => initialSchedules ?? []
+  );
+  const [loadingSchedules, setLoadingSchedules] = useState(false);
+  const workroomSchedulesRef = useRef(workroomSchedules);
+  workroomSchedulesRef.current = workroomSchedules;
 
   const onNeedsBossCountChangeRef = useRef(onNeedsBossCountChange);
   onNeedsBossCountChangeRef.current = onNeedsBossCountChange;
@@ -184,6 +194,9 @@ export function useCoworkersData({
   const loadAllSeqRef = useRef(0);
   const loadRoomSeqRef = useRef(0);
   const loadMoreSeqRef = useRef(0);
+  const loadSchedulesSeqRef = useRef(0);
+  const prevSchedulesSyncGenRef = useRef(syncGeneration);
+  const prevMachineIdForSchedulesRef = useRef(activeMachineId);
   const workroomsInitializedForMachineRef = useRef<string | null>(
     seedWorkrooms !== undefined ? activeMachineId : null
   );
@@ -367,6 +380,67 @@ export function useCoworkersData({
     [client, activeMachineId, isOnline, recordSeenMessages]
   );
 
+  const syncRoomActiveScheduleCount = useCallback((roomId: string, nextList: WorkroomSchedule[]) => {
+    const activeCount = nextList.filter((s) => s.enabled).length;
+    setWorkrooms((prev) =>
+      prev.map((r) => (r.id === roomId ? { ...r, active_schedule_count: activeCount } : r))
+    );
+    setSelectedWorkroomDetail((prev) =>
+      prev && prev.id === roomId ? { ...prev, active_schedule_count: activeCount } : prev
+    );
+  }, []);
+
+  const loadWorkroomSchedules = useCallback(
+    async (roomId: string | null) => {
+      await fetchWorkroomSchedules({
+        client,
+        activeMachineId,
+        isOnline,
+        roomId,
+        refs: {
+          unmountedRef,
+          loadSchedulesSeqRef,
+          selectedWorkroomIdRef,
+        },
+        setLoadingSchedules,
+        setWorkroomSchedules,
+        onSchedulesLoaded: syncRoomActiveScheduleCount,
+      });
+    },
+    [client, activeMachineId, isOnline, syncRoomActiveScheduleCount]
+  );
+
+  const applyScheduleUpsert = useCallback(
+    (schedule: WorkroomSchedule) => {
+      if (selectedWorkroomIdRef.current !== schedule.room_id) return;
+      const prev = workroomSchedulesRef.current;
+      const exists = prev.some((s) => s.id === schedule.id);
+      const next = exists
+        ? prev.map((s) => (s.id === schedule.id ? schedule : s))
+        : [...prev, schedule];
+      workroomSchedulesRef.current = next;
+      setWorkroomSchedules((cur) => {
+        const curExists = cur.some((s) => s.id === schedule.id);
+        return curExists
+          ? cur.map((s) => (s.id === schedule.id ? schedule : s))
+          : [...cur, schedule];
+      });
+      syncRoomActiveScheduleCount(schedule.room_id, next);
+    },
+    [syncRoomActiveScheduleCount]
+  );
+
+  const applyScheduleRemoved = useCallback(
+    (roomId: string, scheduleId: string) => {
+      if (selectedWorkroomIdRef.current !== roomId) return;
+      const next = workroomSchedulesRef.current.filter((s) => s.id !== scheduleId);
+      workroomSchedulesRef.current = next;
+      setWorkroomSchedules((cur) => cur.filter((s) => s.id !== scheduleId));
+      syncRoomActiveScheduleCount(roomId, next);
+    },
+    [syncRoomActiveScheduleCount]
+  );
+
   const selectedWorkroomEpochMsgId = selectedWorkroom?.feed_epoch_msg_id ?? 0;
 
   const handleLoadMoreMessages = useCallback(async () => {
@@ -484,6 +558,42 @@ export function useCoworkersData({
     initialSelectedWorkroomId,
   ]);
 
+  // Clear schedules strictly on machine switch to avoid cross-machine state leakage.
+  useEffect(() => {
+    if (prevMachineIdForSchedulesRef.current !== activeMachineId) {
+      prevMachineIdForSchedulesRef.current = activeMachineId;
+      loadSchedulesSeqRef.current += 1;
+      setWorkroomSchedules([]);
+      setLoadingSchedules(false);
+    }
+  }, [activeMachineId]);
+
+  // Load selected workroom schedules whenever room selection or sync generation changes.
+  useEffect(() => {
+    const isSyncResync = syncGeneration !== prevSchedulesSyncGenRef.current;
+    prevSchedulesSyncGenRef.current = syncGeneration;
+    if (!selectedWorkroomId) {
+      loadSchedulesSeqRef.current += 1;
+      setWorkroomSchedules([]);
+      setLoadingSchedules(false);
+      return;
+    }
+    if (
+      !isSyncResync &&
+      initialSchedules !== undefined &&
+      selectedWorkroomId === initialSelectedWorkroomId
+    ) {
+      return;
+    }
+    void loadWorkroomSchedules(selectedWorkroomId);
+  }, [
+    selectedWorkroomId,
+    syncGeneration,
+    loadWorkroomSchedules,
+    initialSchedules,
+    initialSelectedWorkroomId,
+  ]);
+
   // Real-time WebSocket subscriptions
   useEffect(() => {
     if (!activeMachineId) return;
@@ -502,6 +612,7 @@ export function useCoworkersData({
         setWorkrooms,
         setSelectedWorkroomDetail,
         setMessages,
+        setWorkroomSchedules,
         onWorkroomEpochAdvanced: applyEpochAdvanceIfNewer,
       });
     });
@@ -571,6 +682,7 @@ export function useCoworkersData({
       setWorkrooms((prev) => mergeWorkroomInList(prev, resp.workroom));
       setSelectedWorkroomDetail(resp.workroom);
       setSelectedWorkroomId(resp.workroom.id);
+      setWorkroomSchedules([]);
       if (resp.initial_message) {
         markRoomMessageSeen(
           seenMessageIdsByRoomRef.current,
@@ -615,7 +727,9 @@ export function useCoworkersData({
         });
         loadRoomSeqRef.current += 1;
         loadMoreSeqRef.current += 1;
+        loadSchedulesSeqRef.current += 1;
         setLoadingMoreMessages(false);
+        setWorkroomSchedules([]);
         setRoomActionErr("");
 
         const cached = activeMachineId
@@ -671,12 +785,17 @@ export function useCoworkersData({
     hasMoreMessages,
     loadingRoom,
     loadingMoreMessages,
+    workroomSchedules,
+    loadingSchedules,
     groupedWorkrooms,
     needsBossCount,
     untrustedCoworkerCount,
     loadAll,
     loadTemplatesOnDemand,
     loadWorkroomDetail,
+    loadWorkroomSchedules,
+    applyScheduleUpsert,
+    applyScheduleRemoved,
     handleLoadMoreMessages,
     handleCollapseHistory,
     handleWorkroomUpdated,

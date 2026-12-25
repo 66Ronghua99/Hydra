@@ -32,6 +32,7 @@ import {
   type WorkroomActionResponse,
   type WorkroomMember,
   type WorkroomMessage,
+  type WorkroomSchedule,
   type WorkroomSummary,
   type WorkroomWorkspaceMount,
 } from "@hydra/protocol";
@@ -41,6 +42,7 @@ import {
   resolveEffectiveWorkspacePath,
 } from "./coworkersState.js";
 import { WorkroomMemoryCard } from "./WorkroomMemoryCard.js";
+import { WorkroomSchedulesCard } from "./WorkroomSchedulesCard.js";
 import { Tooltip } from "../Tooltip.js";
 import { ConfirmActionModal } from "../ConfirmActionModal.js";
 import { buildWorkroomConfirmation } from "./workroomConfirmations.js";
@@ -142,6 +144,17 @@ export interface WorkroomRightRailProps {
   activeWorkspaceMountId?: string | null;
   writesDisabled?: boolean;
   onRequestUnlock: () => void;
+  schedules?: ReadonlyArray<WorkroomSchedule>;
+  loadingSchedules?: boolean;
+  schedulesFocusSeq?: number;
+  onOpenNewSchedule?: () => void;
+  onEditSchedule?: (schedule: WorkroomSchedule) => void;
+  onToggleSchedule?: (
+    schedule: WorkroomSchedule,
+    nextEnabled: boolean
+  ) => Promise<{ ok: boolean; error?: string }>;
+  onRunScheduleNow?: (schedule: WorkroomSchedule) => Promise<{ ok: boolean; error?: string }>;
+  onDeleteSchedule?: (schedule: WorkroomSchedule) => Promise<{ ok: boolean; error?: string }>;
 }
 
 type RightRailPendingConfirm =
@@ -166,6 +179,14 @@ function WorkroomRightRailInner({
   activeWorkspaceMountId = null,
   writesDisabled = false,
   onRequestUnlock,
+  schedules,
+  loadingSchedules = false,
+  schedulesFocusSeq = 0,
+  onOpenNewSchedule,
+  onEditSchedule,
+  onToggleSchedule,
+  onRunScheduleNow,
+  onDeleteSchedule,
 }: WorkroomRightRailProps) {
   const { t, locale } = useTranslation();
   const isTabVisible = useTabVisibility();
@@ -814,6 +835,26 @@ function WorkroomRightRailInner({
         writesDisabled={writesDisabled}
         onRequestUnlock={onRequestUnlock}
       />
+
+      {/* Scheduled Triggers */}
+      {onOpenNewSchedule &&
+        onEditSchedule &&
+        onToggleSchedule &&
+        onRunScheduleNow &&
+        onDeleteSchedule && (
+          <WorkroomSchedulesCard
+            workroom={workroom}
+            schedules={schedules ?? []}
+            loading={loadingSchedules}
+            writesDisabled={writesDisabled}
+            focusSeq={schedulesFocusSeq}
+            onCreateClick={onOpenNewSchedule}
+            onEditClick={onEditSchedule}
+            onToggleEnabled={onToggleSchedule}
+            onRunNow={onRunScheduleNow}
+            onDelete={onDeleteSchedule}
+          />
+        )}
 
       {/* Room Controls Footer */}
       {!isArchived && (

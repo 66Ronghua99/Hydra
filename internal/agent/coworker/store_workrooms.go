@@ -702,6 +702,37 @@ func (s *Store) hydrateWorkroomBatch(rooms []protocol.WorkroomSummary, maxMsgIDB
 		rooms[ref.roomIdx].Members[ref.memIdx].ContextHealth = ComputeContextHealth(tel, th)
 	}
 
+	// 3b. Batch active (enabled=1) schedule counts for these rooms.
+	schRows, err := s.db.Query(
+		`SELECT room_id, COUNT(*)
+		 FROM workroom_schedules
+		 WHERE enabled = 1 AND room_id IN (`+inClause+`)
+		 GROUP BY room_id`,
+		idArgs...,
+	)
+	if err != nil {
+		return fmt.Errorf("batch count active workroom schedules: %w", err)
+	}
+	for schRows.Next() {
+		var (
+			roomID string
+			cnt    int
+		)
+		if scanErr := schRows.Scan(&roomID, &cnt); scanErr != nil {
+			_ = schRows.Close()
+			return fmt.Errorf("scan active workroom schedule count: %w", scanErr)
+		}
+		if rIdx, ok := idxByID[roomID]; ok {
+			rooms[rIdx].ActiveScheduleCount = cnt
+		}
+	}
+	if err := schRows.Close(); err != nil {
+		return err
+	}
+	if err := schRows.Err(); err != nil {
+		return fmt.Errorf("iterate active workroom schedule counts: %w", err)
+	}
+
 	// 4. Populate member unread counts ONLY for rooms with messages newer than min(last_read_msg_id),
 	// using zero-allocation recipient array parsing (eliminating per-row json.Unmarshal).
 	var recipsBuf []string

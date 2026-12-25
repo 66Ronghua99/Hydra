@@ -2070,3 +2070,97 @@ func TestTaskHubDraftProtocolActionsAndCanonicalization(t *testing.T) {
 		t.Fatalf("unexpected decoded TaskHubDraftJobEvent: %+v", evDecoded)
 	}
 }
+
+func TestWorkroomScheduleProtocolActionsAndCanonicalization(t *testing.T) {
+	writeActions := []struct {
+		name string
+		val  string
+		want string
+	}{
+		{"ActionCreateWorkroomSchedule", ActionCreateWorkroomSchedule, "create_workroom_schedule"},
+		{"ActionUpdateWorkroomSchedule", ActionUpdateWorkroomSchedule, "update_workroom_schedule"},
+		{"ActionDeleteWorkroomSchedule", ActionDeleteWorkroomSchedule, "delete_workroom_schedule"},
+		{"ActionTriggerWorkroomSchedule", ActionTriggerWorkroomSchedule, "trigger_workroom_schedule"},
+	}
+	for _, tc := range writeActions {
+		if tc.val != tc.want {
+			t.Fatalf("%s = %q, want %q", tc.name, tc.val, tc.want)
+		}
+		if !IsControlWriteAction(tc.val) {
+			t.Fatalf("expected IsControlWriteAction(%q) == true", tc.val)
+		}
+	}
+
+	if ActionListWorkroomSchedules != "list_workroom_schedules" {
+		t.Fatalf("ActionListWorkroomSchedules = %q", ActionListWorkroomSchedules)
+	}
+	if IsControlWriteAction(ActionListWorkroomSchedules) {
+		t.Fatalf("expected IsControlWriteAction(%q) == false", ActionListWorkroomSchedules)
+	}
+	if EventWorkroomSchedulesUpdated != "workroom.schedules_updated" {
+		t.Fatalf("EventWorkroomSchedulesUpdated = %q", EventWorkroomSchedulesUpdated)
+	}
+	if IsControlWriteAction(EventWorkroomSchedulesUpdated) {
+		t.Fatalf("event %q must not be a control write action", EventWorkroomSchedulesUpdated)
+	}
+
+	enabled := true
+	skip := true
+	createRaw, err := json.Marshal(CreateWorkroomScheduleRequest{
+		RoomID:     "rm-0123456789ab",
+		Name:       "Daily Standup",
+		CronExpr:   "0 9 * * 1-5",
+		Timezone:   "Asia/Shanghai",
+		Recipients: []string{"all"},
+		PromptMD:   "Post standup check",
+		Enabled:    &enabled,
+		SkipIfBusy: &skip,
+	})
+	if err != nil {
+		t.Fatalf("marshal CreateWorkroomScheduleRequest: %v", err)
+	}
+	canon, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-sch-1",
+		MachineID: "m-01",
+		Action:    ActionCreateWorkroomSchedule,
+		IssuedAt:  1796220900,
+		Nonce:     "nonce-sch-1",
+		Payload:   createRaw,
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(create_workroom_schedule): %v", err)
+	}
+	want := `{"action":"create_workroom_schedule","issued_at":1796220900,"machine_id":"m-01","nonce":"nonce-sch-1","payload":{"cron_expr":"0 9 * * 1-5","enabled":true,"name":"Daily Standup","prompt_md":"Post standup check","recipients":["all"],"room_id":"rm-0123456789ab","skip_if_busy":true,"timezone":"Asia/Shanghai"},"req_id":"req-sch-1"}`
+	if string(canon) != want {
+		t.Fatalf("canonical mismatch:\ngot:  %s\nwant: %s", string(canon), want)
+	}
+
+	msg := WorkroomMessage{
+		ID:         42,
+		RoomID:     "rm-0123456789ab",
+		SenderType: "schedule",
+		SenderID:   "sch-abcdef012345",
+		Recipients: []string{"@all"},
+		Kind:       "message",
+		BodyMD:     "Check CI",
+		Meta: &WorkroomMessageMeta{
+			ScheduleID:    "sch-abcdef012345",
+			ScheduleName:  "Daily Standup",
+			CronExpr:      "0 9 * * 1-5",
+			Timezone:      "Asia/Shanghai",
+			ManualTrigger: true,
+		},
+		CreatedAt: 1796220900,
+	}
+	rawMsg, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatalf("marshal WorkroomMessage: %v", err)
+	}
+	var decoded WorkroomMessage
+	if err := json.Unmarshal(rawMsg, &decoded); err != nil {
+		t.Fatalf("unmarshal WorkroomMessage: %v", err)
+	}
+	if decoded.Meta == nil || decoded.Meta.ScheduleID != "sch-abcdef012345" || !decoded.Meta.ManualTrigger {
+		t.Fatalf("unexpected decoded WorkroomMessageMeta: %+v", decoded.Meta)
+	}
+}

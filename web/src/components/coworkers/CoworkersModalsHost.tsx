@@ -5,9 +5,13 @@ import type {
   CoworkerSummary,
   CoworkerTemplate,
   CreateWorkroomResponse,
+  CreateWorkroomScheduleRequest,
   HydraClient,
   MachineInfo,
+  UpdateWorkroomScheduleRequest,
   VaultKeyManager,
+  WorkroomSchedule,
+  WorkroomSummary,
 } from "@hydra/protocol";
 import { CoworkerProfileDrawer } from "./CoworkerProfileDrawer.js";
 import {
@@ -20,6 +24,7 @@ import {
 } from "./coworkerTransfer.js";
 import { NewWorkroomModal } from "./NewWorkroomModal.js";
 import { RecruitCoworkerModal } from "./RecruitCoworkerModal.js";
+import { WorkroomScheduleModal } from "./WorkroomScheduleModal.js";
 import type {
   CoworkersSubView,
   WorkroomCenterPerspective,
@@ -59,6 +64,15 @@ export interface CoworkersModalsHostProps {
   showRecruitModal: boolean;
   inlineFileModal: InlineFileModalState | null;
   inlineDiffModal: InlineDiffModalState | null;
+  selectedWorkroom?: WorkroomSummary | null;
+  scheduleModal?: { open: boolean; schedule: WorkroomSchedule | null } | null;
+  onCloseScheduleModal?: () => void;
+  onCreateWorkroomSchedule?: (
+    req: CreateWorkroomScheduleRequest
+  ) => Promise<{ ok: boolean; error?: string; locked?: boolean }>;
+  onUpdateWorkroomSchedule?: (
+    req: UpdateWorkroomScheduleRequest
+  ) => Promise<{ ok: boolean; error?: string; locked?: boolean }>;
   setCoworkers: React.Dispatch<React.SetStateAction<CoworkerSummary[]>>;
   setDraftJobs: React.Dispatch<React.SetStateAction<CoworkerDraftJob[]>>;
   setSelectedRosterKey: React.Dispatch<React.SetStateAction<string | null>>;
@@ -93,6 +107,11 @@ export function CoworkersModalsHost({
   showRecruitModal,
   inlineFileModal,
   inlineDiffModal,
+  selectedWorkroom = null,
+  scheduleModal = null,
+  onCloseScheduleModal,
+  onCreateWorkroomSchedule,
+  onUpdateWorkroomSchedule,
   setCoworkers,
   setDraftJobs,
   setSelectedRosterKey,
@@ -274,6 +293,23 @@ export function CoworkersModalsHost({
           onClose={() => setInlineDiffModal(null)}
         />
       )}
+
+      {/* Workroom Scheduled Trigger Create / Edit Modal */}
+      {scheduleModal?.open &&
+        selectedWorkroom &&
+        onCloseScheduleModal &&
+        onCreateWorkroomSchedule &&
+        onUpdateWorkroomSchedule && (
+          <WorkroomScheduleModal
+            open={scheduleModal.open}
+            workroom={selectedWorkroom}
+            schedule={scheduleModal.schedule}
+            writesDisabled={writesDisabled}
+            onClose={onCloseScheduleModal}
+            onSubmitCreate={onCreateWorkroomSchedule}
+            onSubmitUpdate={onUpdateWorkroomSchedule}
+          />
+        )}
     </>
   );
 }

@@ -61,9 +61,11 @@ type ManagerConfig struct {
 	TurnStallTimeout        time.Duration
 	TurnStallWarnTimeout    time.Duration
 	TurnStallPollInterval   time.Duration
-	AbortSettleTimeout     time.Duration
+	AbortSettleTimeout      time.Duration
 	WrapupTimeout           time.Duration
 	AutoRotateIdleDelay     time.Duration
+	ScheduleTickInterval    time.Duration
+	NowFn                   func() time.Time
 	ContextHealthThresholds ContextHealthThresholds
 	MaxMemoryWritesPerTurn  int
 	MaxMemoryWritesPerHour  int
@@ -88,6 +90,7 @@ type PostMessageInput struct {
 	RefMsgID    int64
 	BodyMD      string
 	Attachments []protocol.PromptAttachment
+	Meta        *protocol.WorkroomMessageMeta
 }
 
 // InboxPreview is a compact summary returned as a piggyback notice on coworker send.
@@ -160,6 +163,7 @@ type Manager struct {
 	abortSettleTimeout     time.Duration
 	wrapupTimeout          time.Duration
 	autoRotateIdleDelay    time.Duration
+	scheduleTickInterval   time.Duration
 	maxMemWritesPerTurn    int
 	maxMemWritesPerHour    int
 	ephemeralImageTTL      time.Duration
@@ -179,6 +183,7 @@ type Manager struct {
 	cancel                   context.CancelFunc
 	wg                       sync.WaitGroup
 	listenersAttached        bool
+	scheduleLoopStarted      bool
 	shuttingDown             bool
 	readOnly                 bool
 	members                  map[memberKey]*memberTurnState
@@ -250,6 +255,10 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	if abortSettle <= 0 {
 		abortSettle = defaultAbortSettleTimeout
 	}
+	scheduleTick := cfg.ScheduleTickInterval
+	if scheduleTick <= 0 {
+		scheduleTick = DefaultScheduleTickInterval
+	}
 	baseCtx, cancel := context.WithCancel(context.Background())
 	readOnly := cfg.Guard != nil && cfg.Guard.Mode() == config.ModeReadOnly
 	cleanGlobal := filepath.Clean(globalDir)
@@ -266,6 +275,8 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		abortSettleTimeout:     abortSettle,
 		wrapupTimeout:          cfg.WrapupTimeout,
 		autoRotateIdleDelay:    cfg.AutoRotateIdleDelay,
+		scheduleTickInterval:   scheduleTick,
+		nowFn:                  cfg.NowFn,
 		maxMemWritesPerTurn:    cfg.MaxMemoryWritesPerTurn,
 		maxMemWritesPerHour:    cfg.MaxMemoryWritesPerHour,
 		ephemeralImageTTL:      cfg.EphemeralImageTTL,
@@ -332,7 +343,19 @@ func (m *Manager) Start(ctx context.Context) error {
 	if m.guard != nil {
 		m.readOnly = m.guard.Mode() == config.ModeReadOnly
 	}
+	startScheduler := !m.scheduleLoopStarted && !m.shuttingDown
+	if startScheduler {
+		m.scheduleLoopStarted = true
+		m.wg.Add(1)
+	}
 	m.mu.Unlock()
+
+	if startScheduler {
+		go func() {
+			defer m.wg.Done()
+			m.scheduleLoop()
+		}()
+	}
 
 	m.hydrateKnownSessions()
 
@@ -636,6 +659,7 @@ func (m *Manager) PostMessage(ctx context.Context, in PostMessageInput) (protoco
 		RefMsgID:    in.RefMsgID,
 		BodyMD:      body,
 		Attachments: storedAttachments,
+		Meta:        in.Meta,
 	})
 	if err != nil {
 		return protocol.WorkroomMessage{}, protocol.WorkroomSummary{}, err

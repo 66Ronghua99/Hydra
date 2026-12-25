@@ -3,16 +3,29 @@ import { useCallback, useState } from "react";
 import {
   ActionAIDraftCoworker,
   ActionCancelCoworkerDraft,
+  ActionCreateWorkroomSchedule,
+  ActionDeleteWorkroomSchedule,
   ActionDismissCoworkerDraft,
+  ActionTriggerWorkroomSchedule,
+  ActionUpdateWorkroomSchedule,
   type AIDraftCoworkerResponse,
   type CoworkerDetail,
   type CoworkerDraftJob,
   type CoworkerSummary,
+  type CreateWorkroomScheduleRequest,
+  type CreateWorkroomScheduleResponse,
+  type DeleteWorkroomScheduleResponse,
   type HydraClient,
   type MachineInfo,
   type ParsedFileLink,
+  type PostWorkroomMessageResponse,
+  type TriggerWorkroomScheduleResponse,
+  type UpdateWorkroomScheduleRequest,
+  type UpdateWorkroomScheduleResponse,
   type VaultKeyManager,
   type WorkroomActionResponse,
+  type WorkroomMessage,
+  type WorkroomSchedule,
   type WorkroomSummary,
   type WorkroomWorkspaceMount,
 } from "@hydra/protocol";
@@ -56,6 +69,9 @@ export interface UseCoworkersActionsOptions {
   setRoomActionErr: React.Dispatch<React.SetStateAction<string>>;
   setDraftJobs: React.Dispatch<React.SetStateAction<CoworkerDraftJob[]>>;
   handleWorkroomUpdated: (room: WorkroomSummary) => void;
+  handleMessagePosted?: (resp: PostWorkroomMessageResponse) => void;
+  applyScheduleUpsert?: (schedule: WorkroomSchedule) => void;
+  applyScheduleRemoved?: (roomId: string, scheduleId: string) => void;
   onOpenTransferModal: (modal: CoworkerTransferModalState) => void;
   onBrowseWorkspace?: (opts: {
     machineId: string;
@@ -92,6 +108,26 @@ export interface UseCoworkersActionsResult {
   handleDismissDraftJob: (jobId: string) => Promise<void>;
   handleRetryDraftJob: (job: CoworkerDraftJob) => Promise<void>;
   runRoomLifecycleAction: (key: string, action: string, payload: unknown) => Promise<boolean>;
+  createWorkroomSchedule: (
+    req: CreateWorkroomScheduleRequest
+  ) => Promise<{ ok: boolean; schedule?: WorkroomSchedule; error?: string; locked?: boolean }>;
+  updateWorkroomSchedule: (
+    req: UpdateWorkroomScheduleRequest
+  ) => Promise<{ ok: boolean; schedule?: WorkroomSchedule; error?: string; locked?: boolean }>;
+  deleteWorkroomSchedule: (
+    roomId: string,
+    scheduleId: string
+  ) => Promise<{ ok: boolean; error?: string; locked?: boolean }>;
+  triggerWorkroomSchedule: (
+    roomId: string,
+    scheduleId: string
+  ) => Promise<{
+    ok: boolean;
+    schedule?: WorkroomSchedule;
+    message?: WorkroomMessage;
+    error?: string;
+    locked?: boolean;
+  }>;
   handleBrowseWorkspaceMount: (mount: WorkroomWorkspaceMount) => void;
   handleOpenWorkspaceMountDiff: (mount: WorkroomWorkspaceMount) => void;
   handleOpenFeedFileLink: (link: ParsedFileLink) => void;
@@ -108,6 +144,9 @@ export function useCoworkersActions({
   setRoomActionErr,
   setDraftJobs,
   handleWorkroomUpdated,
+  handleMessagePosted,
+  applyScheduleUpsert,
+  applyScheduleRemoved,
   onOpenTransferModal,
   onBrowseWorkspace,
   onOpenWorkspaceDiff,
@@ -293,6 +332,99 @@ export function useCoworkersActions({
     [activeMachineId, client, vault, onRequestUnlock, handleWorkroomUpdated, setRoomActionErr, t]
   );
 
+  const createWorkroomSchedule = useCallback(
+    async (req: CreateWorkroomScheduleRequest) => {
+      if (!activeMachineId) return { ok: false, error: t("schedules.errCreate") };
+      const res = await dispatchSignedCoworkerAction<CreateWorkroomScheduleResponse>({
+        client,
+        vault,
+        machineId: activeMachineId,
+        action: ActionCreateWorkroomSchedule,
+        payload: req,
+        onRequestUnlock,
+      });
+      if (res.locked) return { ok: false, locked: true };
+      if (!res.ok || !res.payload?.schedule) {
+        return { ok: false, error: res.error ?? t("schedules.errCreate") };
+      }
+      applyScheduleUpsert?.(res.payload.schedule);
+      return { ok: true, schedule: res.payload.schedule };
+    },
+    [activeMachineId, client, vault, onRequestUnlock, applyScheduleUpsert, t]
+  );
+
+  const updateWorkroomSchedule = useCallback(
+    async (req: UpdateWorkroomScheduleRequest) => {
+      if (!activeMachineId) return { ok: false, error: t("schedules.errUpdate") };
+      const res = await dispatchSignedCoworkerAction<UpdateWorkroomScheduleResponse>({
+        client,
+        vault,
+        machineId: activeMachineId,
+        action: ActionUpdateWorkroomSchedule,
+        payload: req,
+        onRequestUnlock,
+      });
+      if (res.locked) return { ok: false, locked: true };
+      if (!res.ok || !res.payload?.schedule) {
+        return { ok: false, error: res.error ?? t("schedules.errUpdate") };
+      }
+      applyScheduleUpsert?.(res.payload.schedule);
+      return { ok: true, schedule: res.payload.schedule };
+    },
+    [activeMachineId, client, vault, onRequestUnlock, applyScheduleUpsert, t]
+  );
+
+  const deleteWorkroomSchedule = useCallback(
+    async (roomId: string, scheduleId: string) => {
+      if (!activeMachineId) return { ok: false, error: t("schedules.errDelete") };
+      const res = await dispatchSignedCoworkerAction<DeleteWorkroomScheduleResponse>({
+        client,
+        vault,
+        machineId: activeMachineId,
+        action: ActionDeleteWorkroomSchedule,
+        payload: { room_id: roomId, schedule_id: scheduleId },
+        onRequestUnlock,
+      });
+      if (res.locked) return { ok: false, locked: true };
+      if (!res.ok) {
+        return { ok: false, error: res.error ?? t("schedules.errDelete") };
+      }
+      applyScheduleRemoved?.(roomId, scheduleId);
+      return { ok: true };
+    },
+    [activeMachineId, client, vault, onRequestUnlock, applyScheduleRemoved, t]
+  );
+
+  const triggerWorkroomSchedule = useCallback(
+    async (roomId: string, scheduleId: string) => {
+      if (!activeMachineId) return { ok: false, error: t("schedules.errTrigger") };
+      const res = await dispatchSignedCoworkerAction<TriggerWorkroomScheduleResponse>({
+        client,
+        vault,
+        machineId: activeMachineId,
+        action: ActionTriggerWorkroomSchedule,
+        payload: { room_id: roomId, schedule_id: scheduleId },
+        onRequestUnlock,
+      });
+      if (res.locked) return { ok: false, locked: true };
+      if (!res.ok) {
+        return { ok: false, error: res.error ?? t("schedules.errTrigger") };
+      }
+      if (res.payload?.schedule) {
+        applyScheduleUpsert?.(res.payload.schedule);
+      }
+      if (res.payload?.message) {
+        handleMessagePosted?.({ ok: true, message: res.payload.message });
+      }
+      return {
+        ok: true,
+        schedule: res.payload?.schedule,
+        message: res.payload?.message,
+      };
+    },
+    [activeMachineId, client, vault, onRequestUnlock, applyScheduleUpsert, handleMessagePosted, t]
+  );
+
   const handleBrowseWorkspaceMount = useCallback(
     (mount: WorkroomWorkspaceMount) => {
       if (!activeMachineId) return;
@@ -362,6 +494,10 @@ export function useCoworkersActions({
     handleDismissDraftJob,
     handleRetryDraftJob,
     runRoomLifecycleAction,
+    createWorkroomSchedule,
+    updateWorkroomSchedule,
+    deleteWorkroomSchedule,
+    triggerWorkroomSchedule,
     handleBrowseWorkspaceMount,
     handleOpenWorkspaceMountDiff,
     handleOpenFeedFileLink,

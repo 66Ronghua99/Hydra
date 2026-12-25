@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import {
   Archive,
+  Clock,
   Loader2,
   PanelRightClose,
   PanelRightOpen,
@@ -53,6 +54,8 @@ export interface WorkroomStageHeaderProps {
   onSelectFeed: () => void;
   onSelectMemberView: () => void;
   onOpenMobileRightRail: () => void;
+  activeScheduleCount?: number;
+  onOpenSchedules?: () => void;
   isRightRailVisible?: boolean;
   onToggleRightRail?: () => void;
   onRunLifecycleAction: (key: string, action: string, payload: unknown) => Promise<boolean>;
@@ -77,6 +80,8 @@ export function WorkroomStageHeader({
   onSelectFeed,
   onSelectMemberView,
   onOpenMobileRightRail,
+  activeScheduleCount = 0,
+  onOpenSchedules,
   isRightRailVisible = false,
   onToggleRightRail,
   onRunLifecycleAction,
@@ -380,6 +385,42 @@ export function WorkroomStageHeader({
           >
             <Settings2 className="h-3.5 w-3.5" />
           </button>
+          {onOpenSchedules && (
+            <Tooltip
+              content={
+                activeScheduleCount > 0
+                  ? t("schedules.headerBtnWithCountAria", { count: activeScheduleCount })
+                  : t("schedules.headerBtnTitle")
+              }
+              side="bottom"
+            >
+              <button
+                type="button"
+                data-testid="workroom-schedules-header-btn"
+                onClick={onOpenSchedules}
+                aria-label={
+                  activeScheduleCount > 0
+                    ? t("schedules.headerBtnWithCountAria", { count: activeScheduleCount })
+                    : t("schedules.headerBtnAria")
+                }
+                className={`h-7 inline-flex items-center justify-center rounded-lg border text-[11px] font-medium transition shrink-0 ${
+                  activeScheduleCount > 0
+                    ? "gap-1 px-1.5 border-info-line bg-info-subtle text-info hover:opacity-90"
+                    : "w-7 px-0 border-line bg-surface hover:bg-hover text-fg-muted hover:text-fg"
+                }`}
+              >
+                <Clock className="h-3.5 w-3.5 shrink-0" />
+                {activeScheduleCount > 0 && (
+                  <span
+                    data-testid="workroom-schedules-header-badge"
+                    className="tabular-nums text-[10.5px] leading-none font-semibold"
+                  >
+                    {activeScheduleCount}
+                  </span>
+                )}
+              </button>
+            </Tooltip>
+          )}
           <Tooltip content={rightRailTooltipText} side="bottom">
             <button
               type="button"

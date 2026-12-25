@@ -225,7 +225,7 @@ func runCoworkerCmd(args []string, overrides coworkerGlobalOverrides) error {
 	}
 	rem := fs.Args()
 	if len(rem) < 1 {
-		return fmt.Errorf("usage: hydra coworker [--ctx <path>] <send|inbox|history|show|refresh|memory|room-memory|idle|complete> [flags]")
+		return fmt.Errorf("usage: hydra coworker [--ctx <path>] <send|inbox|history|show|refresh|memory|room-memory|schedule|idle|complete> [flags]")
 	}
 
 	explicit := make(map[string]bool)
@@ -353,12 +353,14 @@ func runCoworkerCmd(args []string, overrides coworkerGlobalOverrides) error {
 		return cc.cmdMemory(subArgs)
 	case "room-memory":
 		return cc.cmdRoomMemory(subArgs)
+	case "schedule":
+		return cc.cmdSchedule(subArgs)
 	case "idle":
 		return cc.cmdIdle(subArgs)
 	case "complete":
 		return cc.cmdComplete(subArgs)
 	default:
-		return fmt.Errorf("unknown coworker subcommand %q (expected send, inbox, history, show, refresh, memory, room-memory, idle, or complete)", sub)
+		return fmt.Errorf("unknown coworker subcommand %q (expected send, inbox, history, show, refresh, memory, room-memory, schedule, idle, or complete)", sub)
 	}
 }
 
@@ -517,7 +519,10 @@ func (c *coworkerClient) cmdInbox(args []string) error {
 			Recipients []string `json:"recipients"`
 			Kind       string   `json:"kind"`
 			BodyMD     string   `json:"body_md"`
-			CreatedAt  int64    `json:"created_at"`
+			Meta       *struct {
+				ScheduleName string `json:"schedule_name"`
+			} `json:"meta"`
+			CreatedAt int64 `json:"created_at"`
 		} `json:"messages"`
 		LastReadMsgID int64 `json:"last_read_msg_id"`
 	}
@@ -528,8 +533,12 @@ func (c *coworkerClient) cmdInbox(args []string) error {
 	}
 	fmt.Fprintf(c.stdout, "Inbox (%d message(s), last_read_msg_id=%d):\n", len(resp.Messages), resp.LastReadMsgID)
 	for _, m := range resp.Messages {
-		fmt.Fprintf(c.stdout, "\n--- #%d [%s] from %s:%s -> [%s] ---\n%s\n",
-			m.ID, m.Kind, m.SenderType, m.SenderID, strings.Join(m.Recipients, ", "), strings.TrimSpace(m.BodyMD))
+		sender := fmt.Sprintf("%s:%s", m.SenderType, m.SenderID)
+		if m.SenderType == "schedule" && m.Meta != nil && strings.TrimSpace(m.Meta.ScheduleName) != "" {
+			sender = "schedule:" + strings.TrimSpace(m.Meta.ScheduleName)
+		}
+		fmt.Fprintf(c.stdout, "\n--- #%d [%s] from %s -> [%s] ---\n%s\n",
+			m.ID, m.Kind, sender, strings.Join(m.Recipients, ", "), strings.TrimSpace(m.BodyMD))
 	}
 	return nil
 }
@@ -1083,4 +1092,293 @@ func (c *coworkerClient) cmdComplete(args []string) error {
 	}
 	fmt.Fprintf(c.stdout, "Workroom %s marked completed.\n", c.roomID)
 	return nil
+}
+
+func parseInterspersedFlags(fs *flag.FlagSet, args []string) ([]string, error) {
+	var pos []string
+	cur := args
+	for len(cur) > 0 {
+		if cur[0] == "--" {
+			pos = append(pos, cur[1:]...)
+			break
+		}
+		if err := fs.Parse(cur); err != nil {
+			return nil, err
+		}
+		rem := fs.Args()
+		if len(rem) == 0 {
+			break
+		}
+		pos = append(pos, rem[0])
+		cur = rem[1:]
+	}
+	return pos, nil
+}
+
+func (c *coworkerClient) readOptionalBodyFlag(bodyFlag, bodyFile string, posFallback []string, allowPipedStdin bool) (string, bool, error) {
+	if bf := strings.TrimSpace(bodyFile); bf != "" {
+		var (
+			b   []byte
+			err error
+		)
+		if bf == "-" {
+			b, err = io.ReadAll(c.stdin)
+		} else {
+			b, err = os.ReadFile(bf)
+		}
+		if err != nil {
+			return "", false, fmt.Errorf("read --body-file: %w", err)
+		}
+		return string(b), true, nil
+	}
+	if strings.TrimSpace(bodyFlag) != "" {
+		return bodyFlag, true, nil
+	}
+	if len(posFallback) > 0 {
+		return strings.Join(posFallback, " "), true, nil
+	}
+	if allowPipedStdin && isStdinPiped(c.stdin) {
+		b, err := io.ReadAll(c.stdin)
+		if err != nil {
+			return "", false, fmt.Errorf("read stdin: %w", err)
+		}
+		if strings.TrimSpace(string(b)) != "" {
+			return string(b), true, nil
+		}
+	}
+	return "", false, nil
+}
+
+func (c *coworkerClient) cmdSchedule(args []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("usage: hydra coworker schedule <list|create|update|pause|resume|delete> [flags]")
+	}
+	sub := strings.ToLower(strings.TrimSpace(args[0]))
+	subArgs := args[1:]
+
+	switch sub {
+	case "list":
+		fs := flag.NewFlagSet("coworker schedule list", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		jsonFlag := fs.Bool("json", c.asJSON, "JSON output")
+		if err := fs.Parse(subArgs); err != nil {
+			return err
+		}
+		raw, err := c.doPost("/v1/coworker/schedules", map[string]any{"action": "list"})
+		if err != nil {
+			return err
+		}
+		if *jsonFlag {
+			c.writeRawJSON(raw)
+			return nil
+		}
+		var resp struct {
+			OK        bool `json:"ok"`
+			Schedules []struct {
+				ID         string   `json:"id"`
+				Name       string   `json:"name"`
+				CronExpr   string   `json:"cron_expr"`
+				Timezone   string   `json:"timezone"`
+				Recipients []string `json:"recipients"`
+				Enabled    bool     `json:"enabled"`
+				SkipIfBusy bool     `json:"skip_if_busy"`
+				LastStatus string   `json:"last_status"`
+				RunCount   int      `json:"run_count"`
+				NextRunAt  int64    `json:"next_run_at"`
+			} `json:"schedules"`
+		}
+		_ = json.Unmarshal(raw, &resp)
+		if len(resp.Schedules) == 0 {
+			fmt.Fprintln(c.stdout, "No schedules configured for this workroom.")
+			return nil
+		}
+		fmt.Fprintf(c.stdout, "Workroom schedules (%d):\n", len(resp.Schedules))
+		for _, s := range resp.Schedules {
+			state := "paused"
+			if s.Enabled {
+				state = "active"
+			}
+			recips := make([]string, 0, len(s.Recipients))
+			for _, r := range s.Recipients {
+				recips = append(recips, "@"+strings.TrimPrefix(r, "@"))
+			}
+			nextStr := "-"
+			if s.Enabled && s.NextRunAt > 0 {
+				nextStr = time.Unix(s.NextRunAt, 0).UTC().Format(time.RFC3339)
+			}
+			fmt.Fprintf(c.stdout, "- %s [%s] %q (%s · %s) -> %s | runs=%d next=%s\n",
+				s.ID, state, s.Name, s.CronExpr, s.Timezone, strings.Join(recips, ", "), s.RunCount, nextStr)
+		}
+		return nil
+
+	case "create":
+		fs := flag.NewFlagSet("coworker schedule create", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		name := fs.String("name", "", "Schedule name")
+		cronExpr := fs.String("cron", "", "Cron expression (5 fields or alias, min gap >= 5m)")
+		tz := fs.String("tz", "", "IANA timezone (optional, defaults to host local)")
+		var toItems kvList
+		fs.Var(&toItems, "to", "Recipient(s): @id[,@id|@lead|@all] (never @owner)")
+		skipIfBusy := fs.Bool("skip-if-busy", true, "Skip trigger when any target member is busy")
+		body := fs.String("body", "", "Prompt Markdown body")
+		bodyFile := fs.String("body-file", "", "Read prompt body from file ('-' for stdin)")
+		jsonFlag := fs.Bool("json", c.asJSON, "JSON output")
+		if err := fs.Parse(subArgs); err != nil {
+			return err
+		}
+		recipients := parseRecipientList(toItems)
+		if strings.TrimSpace(*name) == "" {
+			return fmt.Errorf("--name is required")
+		}
+		if strings.TrimSpace(*cronExpr) == "" {
+			return fmt.Errorf("--cron is required")
+		}
+		if len(recipients) == 0 {
+			return fmt.Errorf("--to is required (e.g. --to @all or --to @lead)")
+		}
+		promptBody, ok, err := c.readOptionalBodyFlag(*body, *bodyFile, fs.Args(), true)
+		if err != nil {
+			return err
+		}
+		promptBody = strings.TrimSpace(promptBody)
+		if !ok || promptBody == "" {
+			return fmt.Errorf("schedule prompt body is required (pass --body, --body-file -, or stdin)")
+		}
+		payload := map[string]any{
+			"action":       "create",
+			"name":         strings.TrimSpace(*name),
+			"cron_expr":    strings.TrimSpace(*cronExpr),
+			"recipients":   recipients,
+			"prompt_md":    promptBody,
+			"skip_if_busy": *skipIfBusy,
+		}
+		if strings.TrimSpace(*tz) != "" {
+			payload["timezone"] = strings.TrimSpace(*tz)
+		}
+		raw, err := c.doPost("/v1/coworker/schedules", payload)
+		if err != nil {
+			return err
+		}
+		if *jsonFlag {
+			c.writeRawJSON(raw)
+			return nil
+		}
+		var resp struct {
+			OK       bool `json:"ok"`
+			Schedule struct {
+				ID       string `json:"id"`
+				Name     string `json:"name"`
+				CronExpr string `json:"cron_expr"`
+				Timezone string `json:"timezone"`
+			} `json:"schedule"`
+		}
+		_ = json.Unmarshal(raw, &resp)
+		fmt.Fprintf(c.stdout, "Created schedule %s %q (%s · %s)\n",
+			resp.Schedule.ID, resp.Schedule.Name, resp.Schedule.CronExpr, resp.Schedule.Timezone)
+		return nil
+
+	case "update":
+		fs := flag.NewFlagSet("coworker schedule update", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		name := fs.String("name", "", "Schedule name")
+		cronExpr := fs.String("cron", "", "Cron expression")
+		tz := fs.String("tz", "", "IANA timezone")
+		var toItems kvList
+		fs.Var(&toItems, "to", "Recipient(s): @id[,@id|@lead|@all]")
+		skipIfBusy := fs.Bool("skip-if-busy", true, "Skip trigger when any target member is busy")
+		body := fs.String("body", "", "Prompt Markdown body")
+		bodyFile := fs.String("body-file", "", "Read prompt body from file ('-' for stdin)")
+		jsonFlag := fs.Bool("json", c.asJSON, "JSON output")
+		pos, err := parseInterspersedFlags(fs, subArgs)
+		if err != nil {
+			return err
+		}
+		if len(pos) != 1 || strings.TrimSpace(pos[0]) == "" {
+			return fmt.Errorf("usage: hydra coworker schedule update <schedule_id> [--name ...] [--cron ...] [--tz ...] [--to ...] [--skip-if-busy=true|false] [--body ... | --body-file -]")
+		}
+		visited := make(map[string]bool)
+		fs.Visit(func(f *flag.Flag) {
+			visited[f.Name] = true
+		})
+		payload := map[string]any{
+			"action":      "update",
+			"schedule_id": strings.TrimSpace(pos[0]),
+		}
+		if visited["name"] {
+			payload["name"] = strings.TrimSpace(*name)
+		}
+		if visited["cron"] {
+			payload["cron_expr"] = strings.TrimSpace(*cronExpr)
+		}
+		if visited["tz"] {
+			payload["timezone"] = strings.TrimSpace(*tz)
+		}
+		if visited["to"] {
+			payload["recipients"] = parseRecipientList(toItems)
+		}
+		if visited["skip-if-busy"] {
+			payload["skip_if_busy"] = *skipIfBusy
+		}
+		if visited["body"] || visited["body-file"] {
+			promptBody, _, err := c.readOptionalBodyFlag(*body, *bodyFile, nil, false)
+			if err != nil {
+				return err
+			}
+			payload["prompt_md"] = strings.TrimSpace(promptBody)
+		}
+		raw, err := c.doPost("/v1/coworker/schedules", payload)
+		if err != nil {
+			return err
+		}
+		if *jsonFlag {
+			c.writeRawJSON(raw)
+			return nil
+		}
+		var resp struct {
+			OK       bool `json:"ok"`
+			Schedule struct {
+				ID   string `json:"id"`
+				Name string `json:"name"`
+			} `json:"schedule"`
+		}
+		_ = json.Unmarshal(raw, &resp)
+		fmt.Fprintf(c.stdout, "Updated schedule %s %q\n", resp.Schedule.ID, resp.Schedule.Name)
+		return nil
+
+	case "pause", "resume", "delete":
+		fs := flag.NewFlagSet("coworker schedule "+sub, flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		jsonFlag := fs.Bool("json", c.asJSON, "JSON output")
+		pos, err := parseInterspersedFlags(fs, subArgs)
+		if err != nil {
+			return err
+		}
+		if len(pos) != 1 || strings.TrimSpace(pos[0]) == "" {
+			return fmt.Errorf("usage: hydra coworker schedule %s <schedule_id> [--json]", sub)
+		}
+		scheduleID := strings.TrimSpace(pos[0])
+		raw, err := c.doPost("/v1/coworker/schedules", map[string]any{
+			"action":      sub,
+			"schedule_id": scheduleID,
+		})
+		if err != nil {
+			return err
+		}
+		if *jsonFlag {
+			c.writeRawJSON(raw)
+			return nil
+		}
+		switch sub {
+		case "pause":
+			fmt.Fprintf(c.stdout, "Paused schedule %s.\n", scheduleID)
+		case "resume":
+			fmt.Fprintf(c.stdout, "Resumed schedule %s.\n", scheduleID)
+		case "delete":
+			fmt.Fprintf(c.stdout, "Deleted schedule %s.\n", scheduleID)
+		}
+		return nil
+
+	default:
+		return fmt.Errorf("unknown schedule action %q (expected list, create, update, pause, resume, or delete)", sub)
+	}
 }

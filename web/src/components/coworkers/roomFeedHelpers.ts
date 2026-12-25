@@ -215,7 +215,7 @@ export function getQuoteForwardRecipients(
 }
 
 export function resolveSenderLabel(
-  msg: Pick<WorkroomMessage, "sender_type" | "sender_id">,
+  msg: Pick<WorkroomMessage, "sender_type" | "sender_id" | "meta">,
   room: WorkroomSummary,
   locale: Locale = "en"
 ): { label: string; isLead: boolean; color?: string; avatar?: string } {
@@ -224,6 +224,13 @@ export function resolveSenderLabel(
   }
   if (msg.sender_type === "system") {
     return { label: translate(locale, "feed.senderSystem"), isLead: false, color: "neutral" };
+  }
+  if (msg.sender_type === "schedule") {
+    return {
+      label: msg.meta?.schedule_name?.trim() || translate(locale, "feed.senderSchedule"),
+      isLead: false,
+      color: "info",
+    };
   }
   const member = room.members.find((m) => m.coworker_id === msg.sender_id);
   return {

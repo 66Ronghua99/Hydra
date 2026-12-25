@@ -10,6 +10,7 @@ export const ActionGetWorkroom = "get_workroom" as const;
 export const ActionGetWorkroomMemory = "get_workroom_memory" as const;
 export const ActionListMemoryCandidates = "list_memory_candidates" as const;
 export const ActionListMemoryRevisions = "list_memory_revisions" as const;
+export const ActionListWorkroomSchedules = "list_workroom_schedules" as const;
 
 // Write RPC actions (Ed25519 signed via ControlGuard)
 export const ActionCreateCoworker = "create_coworker" as const;
@@ -37,6 +38,10 @@ export const ActionUpdateWorkroomMemory = "update_workroom_memory" as const;
 export const ActionPromoteMemoryCandidate = "promote_memory_candidate" as const;
 export const ActionDismissMemoryCandidate = "dismiss_memory_candidate" as const;
 export const ActionRollbackMemoryRevision = "rollback_memory_revision" as const;
+export const ActionCreateWorkroomSchedule = "create_workroom_schedule" as const;
+export const ActionUpdateWorkroomSchedule = "update_workroom_schedule" as const;
+export const ActionDeleteWorkroomSchedule = "delete_workroom_schedule" as const;
+export const ActionTriggerWorkroomSchedule = "trigger_workroom_schedule" as const;
 
 // WebSocket event constants
 export const EventCoworkerRosterUpdated = "coworker.roster_updated" as const;
@@ -44,6 +49,7 @@ export const EventCoworkerDraftJobUpdated = "coworker.draft_job_updated" as cons
 export const EventWorkroomUpdated = "workroom.updated" as const;
 export const EventWorkroomMessage = "workroom.message" as const;
 export const EventWorkroomMemberStatus = "workroom.member_status" as const;
+export const EventWorkroomSchedulesUpdated = "workroom.schedules_updated" as const;
 
 // ---- Core Coworker & Workroom DTOs ----
 
@@ -187,6 +193,7 @@ export interface WorkroomSummary {
   completion_summary?: string;
   members: WorkroomMember[];
   message_count: number;
+  active_schedule_count?: number;
   feed_epoch_msg_id?: number;
   feed_epoch_count?: number;
   earlier_message_count?: number;
@@ -204,16 +211,25 @@ export type WorkroomMessageKind =
   | "system_notice"
   | "fallback_reply";
 
+export interface WorkroomMessageMeta {
+  schedule_id?: string;
+  schedule_name?: string;
+  cron_expr?: string;
+  timezone?: string;
+  manual_trigger?: boolean;
+}
+
 export interface WorkroomMessage {
   id: number;
   room_id: string;
-  sender_type: "owner" | "coworker" | "system";
+  sender_type: "owner" | "coworker" | "system" | "schedule";
   sender_id: string;
   recipients: string[];
   kind: WorkroomMessageKind;
   ref_msg_id?: number;
   body_md: string;
   attachments?: PromptAttachment[];
+  meta?: WorkroomMessageMeta;
   created_at: number;
 }
 
@@ -674,4 +690,103 @@ export interface WorkroomMemberStatusEvent {
   machine_id: string;
   room_id: string;
   member: WorkroomMember;
+}
+
+// ---- Workroom Scheduled Triggers ----
+
+export type WorkroomScheduleLastStatus =
+  | ""
+  | "fired"
+  | "skipped_busy"
+  | "skipped_inactive"
+  | "skipped_readonly"
+  | "error";
+
+export interface WorkroomSchedule {
+  id: string;
+  room_id: string;
+  name: string;
+  cron_expr: string;
+  timezone: string;
+  recipients: string[];
+  prompt_md: string;
+  enabled: boolean;
+  skip_if_busy: boolean;
+  created_by_type: "owner" | "coworker";
+  created_by_id: string;
+  last_fired_at?: number;
+  last_status?: WorkroomScheduleLastStatus;
+  last_error?: string;
+  run_count: number;
+  next_run_at?: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ListWorkroomSchedulesRequest {
+  room_id: string;
+}
+
+export interface ListWorkroomSchedulesResponse {
+  room_id: string;
+  schedules: WorkroomSchedule[];
+}
+
+export interface CreateWorkroomScheduleRequest {
+  room_id: string;
+  name: string;
+  cron_expr: string;
+  timezone?: string;
+  recipients: string[];
+  prompt_md: string;
+  enabled?: boolean;
+  skip_if_busy?: boolean;
+}
+
+export interface CreateWorkroomScheduleResponse {
+  ok: boolean;
+  schedule: WorkroomSchedule;
+}
+
+export interface UpdateWorkroomScheduleRequest {
+  room_id: string;
+  schedule_id: string;
+  name?: string;
+  cron_expr?: string;
+  timezone?: string;
+  recipients?: string[];
+  prompt_md?: string;
+  enabled?: boolean;
+  skip_if_busy?: boolean;
+}
+
+export interface UpdateWorkroomScheduleResponse {
+  ok: boolean;
+  schedule: WorkroomSchedule;
+}
+
+export interface DeleteWorkroomScheduleRequest {
+  room_id: string;
+  schedule_id: string;
+}
+
+export interface DeleteWorkroomScheduleResponse {
+  ok: boolean;
+}
+
+export interface TriggerWorkroomScheduleRequest {
+  room_id: string;
+  schedule_id: string;
+}
+
+export interface TriggerWorkroomScheduleResponse {
+  ok: boolean;
+  schedule: WorkroomSchedule;
+  message: WorkroomMessage;
+}
+
+export interface WorkroomSchedulesUpdatedEvent {
+  machine_id: string;
+  room_id: string;
+  schedules: WorkroomSchedule[];
 }
