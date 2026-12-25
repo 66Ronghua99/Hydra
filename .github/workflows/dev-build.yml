@@ -1,9 +1,6 @@
 name: Dev Build
 
 on:
-  push:
-    branches:
-      - dev
   workflow_dispatch:
     inputs:
       core_unix:
@@ -38,9 +35,17 @@ on:
           - auto
           - "true"
           - "false"
+      run_verification:
+        description: "Run Go & TypeScript verification before publishing (already gated on PR CI)"
+        default: false
+        type: boolean
 
 permissions:
   contents: read
+
+concurrency:
+  group: dev-build
+  cancel-in-progress: false
 
 jobs:
   changes:
@@ -56,6 +61,7 @@ jobs:
       build_version: ${{ steps.detect.outputs.build_version }}
       build_time: ${{ steps.detect.outputs.build_time }}
       short_sha: ${{ steps.detect.outputs.short_sha }}
+      commit_sha: ${{ steps.detect.outputs.commit_sha }}
     steps:
       - name: Checkout repository (full history)
         uses: actions/checkout@v4
@@ -65,180 +71,43 @@ jobs:
       - name: Determine per-platform build plan
         id: detect
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_CORE_UNIX: ${{ inputs.core_unix }}
-          INPUT_DESKTOP_DARWIN: ${{ inputs.desktop_darwin }}
-          INPUT_DESKTOP_LINUX: ${{ inputs.desktop_linux }}
-          INPUT_DESKTOP_WINDOWS: ${{ inputs.desktop_windows }}
-          BEFORE_SHA: ${{ github.event.before }}
-          CURRENT_SHA: ${{ github.sha }}
+          INPUT_CORE_UNIX: ${{ inputs.core_unix || 'auto' }}
+          INPUT_DESKTOP_DARWIN: ${{ inputs.desktop_darwin || 'auto' }}
+          INPUT_DESKTOP_LINUX: ${{ inputs.desktop_linux || 'auto' }}
+          INPUT_DESKTOP_WINDOWS: ${{ inputs.desktop_windows || 'auto' }}
           REPO_SLUG: ${{ github.repository }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          META_DIR="$(mktemp -d)"
+          trap 'rm -rf "${META_DIR}"' EXIT
 
-          CORE_UNIX_PATHS=(
-            cmd/
-            internal/
-            web/
-            packages/
-            go.mod
-            go.sum
-            scripts/build-release.sh
-            .github/workflows/dev-build.yml
-          )
+          ASSETS_FILE="${META_DIR}/existing-assets.txt"
+          MANIFEST_FILE="${META_DIR}/manifest.json"
+          BUILDS_FILE="${META_DIR}/desktop-builds.json"
 
-          # Unix self-contained desktop (macOS / Linux): embeds hydra-hub + hydra-agent-server + hydra + Web UI;
-          # explicitly exclude pure Windows files so Windows-only fixes never rebuild macOS/Linux.
-          UNIX_DESKTOP_PATHS=(
-            cmd/
-            internal/
-            web/
-            packages/protocol-ts/
-            go.mod
-            go.sum
-            desktop/
-            desktop/src-tauri/tauri.unix.conf.json
-            scripts/package-desktop.sh
-            .github/workflows/dev-build.yml
-            ":(exclude)desktop/src-tauri/src/win_api.rs"
-            ":(exclude)desktop/src-tauri/tauri.windows.conf.json"
-            ":(exclude)desktop/src-tauri/binaries/**"
-            ":(exclude)desktop/src-tauri/icons/icon.ico"
-            ":(exclude)scripts/package-desktop.ps1"
-          )
+          gh release view dev-latest --repo "${REPO_SLUG}" --json assets --jq '.assets[].name' \
+            > "${ASSETS_FILE}" 2>/dev/null || : > "${ASSETS_FILE}"
 
-          # Windows self-contained installer embeds hydra-hub.exe + hydra-agent-server.exe + Web UI.
-          WIN_DESKTOP_PATHS=(
-            cmd/
-            internal/
-            web/
-            packages/protocol-ts/
-            go.mod
-            go.sum
-            desktop/
-            scripts/package-desktop.sh
-            scripts/package-desktop.ps1
-            .github/workflows/dev-build.yml
-          )
-
-          resolve_toggle() {
-            local raw="${1:-auto}"
-            local auto_val="${2:-true}"
-            case "${raw}" in
-              true)  echo "true" ;;
-              false) echo "false" ;;
-              *)     echo "${auto_val}" ;;
-            esac
-          }
-
-          auto_core_unix="true"
-          auto_desktop_darwin="true"
-          auto_desktop_linux="true"
-          auto_desktop_windows="true"
-
-          if [[ "${EVENT_NAME}" == "push" ]]; then
-            EXISTING_ASSETS="$(gh release view dev-latest --repo "${REPO_SLUG}" --json assets --jq '.assets[].name' 2>/dev/null || true)"
-            has_asset() {
-              printf '%s\n' "${EXISTING_ASSETS}" | grep -Fxq "$1"
-            }
-
-            core_present="true"
-            for req in checksums.txt manifest.json uninstall.sh; do
-              if ! has_asset "${req}"; then
-                core_present="false"
-                break
-              fi
-            done
-
-            darwin_present="true"
-            for req in \
-              hydra-companion-checksums.txt \
-              desktop-builds.json \
-              hydra-companion-darwin-arm64.dmg \
-              hydra-companion-darwin-arm64.app.tar.gz; do
-              if ! has_asset "${req}"; then
-                darwin_present="false"
-                break
-              fi
-            done
-
-            linux_present="true"
-            for req in \
-              hydra-companion-checksums.txt \
-              desktop-builds.json \
-              hydra-companion-linux-amd64.deb; do
-              if ! has_asset "${req}"; then
-                linux_present="false"
-                break
-              fi
-            done
-
-            win_present="true"
-            for req in \
-              hydra-companion-checksums.txt \
-              desktop-builds.json \
-              hydra-windows-amd64-setup.exe; do
-              if ! has_asset "${req}"; then
-                win_present="false"
-                break
-              fi
-            done
-
-            if [[ -n "${BEFORE_SHA}" && "${BEFORE_SHA}" != "0000000000000000000000000000000000000000" ]] \
-              && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
-              changed_core="$(git diff --name-only "${BEFORE_SHA}" "${CURRENT_SHA}" -- "${CORE_UNIX_PATHS[@]}")"
-              if [[ -n "${changed_core}" || "${core_present}" != "true" ]]; then
-                auto_core_unix="true"
-              else
-                auto_core_unix="false"
-              fi
-
-              changed_unix_desktop="$(git diff --name-only "${BEFORE_SHA}" "${CURRENT_SHA}" -- "${UNIX_DESKTOP_PATHS[@]}")"
-              if [[ -n "${changed_unix_desktop}" || "${darwin_present}" != "true" ]]; then
-                auto_desktop_darwin="true"
-              else
-                auto_desktop_darwin="false"
-              fi
-              if [[ -n "${changed_unix_desktop}" || "${linux_present}" != "true" ]]; then
-                auto_desktop_linux="true"
-              else
-                auto_desktop_linux="false"
-              fi
-
-              changed_win_desktop="$(git diff --name-only "${BEFORE_SHA}" "${CURRENT_SHA}" -- "${WIN_DESKTOP_PATHS[@]}")"
-              if [[ -n "${changed_win_desktop}" || "${win_present}" != "true" ]]; then
-                auto_desktop_windows="true"
-              else
-                auto_desktop_windows="false"
-              fi
-            fi
+          if grep -Fxq "manifest.json" "${ASSETS_FILE}"; then
+            gh release download dev-latest --repo "${REPO_SLUG}" \
+              --pattern manifest.json --output "${MANIFEST_FILE}" 2>/dev/null || rm -f "${MANIFEST_FILE}"
+          fi
+          if grep -Fxq "desktop-builds.json" "${ASSETS_FILE}"; then
+            gh release download dev-latest --repo "${REPO_SLUG}" \
+              --pattern desktop-builds.json --output "${BUILDS_FILE}" 2>/dev/null || rm -f "${BUILDS_FILE}"
           fi
 
-          core_unix="$(resolve_toggle "${INPUT_CORE_UNIX}" "${auto_core_unix}")"
-          desktop_darwin="$(resolve_toggle "${INPUT_DESKTOP_DARWIN}" "${auto_desktop_darwin}")"
-          desktop_linux="$(resolve_toggle "${INPUT_DESKTOP_LINUX}" "${auto_desktop_linux}")"
-          desktop_windows="$(resolve_toggle "${INPUT_DESKTOP_WINDOWS}" "${auto_desktop_windows}")"
-
-          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
-          BUILD_VERSION="dev-$(date -u +%Y%m%d)-${SHORT_SHA}"
-          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-
-          echo "core_unix=${core_unix}" >> "${GITHUB_OUTPUT}"
-          echo "desktop_darwin=${desktop_darwin}" >> "${GITHUB_OUTPUT}"
-          echo "desktop_linux=${desktop_linux}" >> "${GITHUB_OUTPUT}"
-          echo "desktop_windows=${desktop_windows}" >> "${GITHUB_OUTPUT}"
-          echo "build_version=${BUILD_VERSION}" >> "${GITHUB_OUTPUT}"
-          echo "build_time=${BUILD_TIME}" >> "${GITHUB_OUTPUT}"
-          echo "short_sha=${SHORT_SHA}" >> "${GITHUB_OUTPUT}"
-          echo "Dev build plan: core_unix=${core_unix}, darwin=${desktop_darwin}, linux=${desktop_linux}, windows=${desktop_windows}, version=${BUILD_VERSION}, built=${BUILD_TIME}"
+          EXISTING_ASSETS_FILE="${ASSETS_FILE}" \
+          MANIFEST_JSON_PATH="${MANIFEST_FILE}" \
+          DESKTOP_BUILDS_JSON_PATH="${BUILDS_FILE}" \
+            ./scripts/dev-build-detect-changes.sh
 
   test:
     name: Go & TypeScript Verification
+    needs: [changes]
+    if: inputs.run_verification == true
     runs-on: ubuntu-latest
-    concurrency:
-      group: dev-build-test
-      cancel-in-progress: true
     permissions:
       contents: read
     steps:
@@ -285,9 +154,6 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.desktop_darwin == 'true'
     runs-on: macos-latest
-    concurrency:
-      group: dev-build-desktop-darwin-arm64
-      cancel-in-progress: true
     permissions:
       contents: read
     steps:
@@ -365,18 +231,18 @@ jobs:
       - name: Rust clippy (-D warnings)
         env:
           HYDRA_NO_SERVICE_CTL: "1"
-          HYDRA_COMPANION_COMMIT: ${{ github.sha }}
+          HYDRA_COMPANION_COMMIT: ${{ needs.changes.outputs.commit_sha }}
         run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
 
       - name: Rust unit tests
         env:
           HYDRA_NO_SERVICE_CTL: "1"
-          HYDRA_COMPANION_COMMIT: ${{ github.sha }}
+          HYDRA_COMPANION_COMMIT: ${{ needs.changes.outputs.commit_sha }}
         run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
 
       - name: Package self-contained desktop companion (darwin-arm64)
         env:
-          HYDRA_COMPANION_COMMIT: ${{ github.sha }}
+          HYDRA_COMPANION_COMMIT: ${{ needs.changes.outputs.commit_sha }}
           SHORT_SHA: ${{ needs.changes.outputs.short_sha }}
           VERSION: ${{ needs.changes.outputs.build_version }}
           BUILT_AT: ${{ needs.changes.outputs.build_time }}
@@ -400,9 +266,6 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.desktop_linux == 'true'
     runs-on: ubuntu-24.04
-    concurrency:
-      group: dev-build-desktop-linux-amd64
-      cancel-in-progress: true
     permissions:
       contents: read
     steps:
@@ -490,18 +353,18 @@ jobs:
       - name: Rust clippy (-D warnings)
         env:
           HYDRA_NO_SERVICE_CTL: "1"
-          HYDRA_COMPANION_COMMIT: ${{ github.sha }}
+          HYDRA_COMPANION_COMMIT: ${{ needs.changes.outputs.commit_sha }}
         run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
 
       - name: Rust unit tests
         env:
           HYDRA_NO_SERVICE_CTL: "1"
-          HYDRA_COMPANION_COMMIT: ${{ github.sha }}
+          HYDRA_COMPANION_COMMIT: ${{ needs.changes.outputs.commit_sha }}
         run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
 
       - name: Package self-contained desktop companion (linux-amd64)
         env:
-          HYDRA_COMPANION_COMMIT: ${{ github.sha }}
+          HYDRA_COMPANION_COMMIT: ${{ needs.changes.outputs.commit_sha }}
           SHORT_SHA: ${{ needs.changes.outputs.short_sha }}
           VERSION: ${{ needs.changes.outputs.build_version }}
           BUILT_AT: ${{ needs.changes.outputs.build_time }}
@@ -525,9 +388,6 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.desktop_windows == 'true'
     runs-on: windows-latest
-    concurrency:
-      group: dev-build-desktop-windows-amd64
-      cancel-in-progress: true
     permissions:
       contents: read
     defaults:
@@ -624,18 +484,18 @@ jobs:
       - name: Rust clippy (-D warnings)
         env:
           HYDRA_NO_SERVICE_CTL: "1"
-          HYDRA_COMPANION_COMMIT: ${{ github.sha }}
+          HYDRA_COMPANION_COMMIT: ${{ needs.changes.outputs.commit_sha }}
         run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
 
       - name: Rust unit tests
         env:
           HYDRA_NO_SERVICE_CTL: "1"
-          HYDRA_COMPANION_COMMIT: ${{ github.sha }}
+          HYDRA_COMPANION_COMMIT: ${{ needs.changes.outputs.commit_sha }}
         run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
 
       - name: Package self-contained Windows NSIS installer
         env:
-          HYDRA_COMPANION_COMMIT: ${{ github.sha }}
+          HYDRA_COMPANION_COMMIT: ${{ needs.changes.outputs.commit_sha }}
           SHORT_SHA: ${{ needs.changes.outputs.short_sha }}
           VERSION: ${{ needs.changes.outputs.build_version }}
           BUILT_AT: ${{ needs.changes.outputs.build_time }}
@@ -657,7 +517,13 @@ jobs:
   publish-dev:
     name: Build & Publish dev-latest Pre-release (Core Unix)
     needs: [changes, test]
-    if: github.repository == '66Ronghua99/Hydra' && needs.changes.outputs.core_unix == 'true'
+    if: >-
+      always() &&
+      !cancelled() &&
+      github.repository == '66Ronghua99/Hydra' &&
+      needs.changes.result == 'success' &&
+      (needs.test.result == 'success' || needs.test.result == 'skipped') &&
+      needs.changes.outputs.core_unix == 'true'
     runs-on: ubuntu-latest
     concurrency:
       group: dev-build-publish
@@ -710,7 +576,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.build.outputs.version }}
-          TARGET_SHA: ${{ github.sha }}
+          TARGET_SHA: ${{ needs.changes.outputs.commit_sha }}
         run: |
           set -euo pipefail
           NOTES_FILE="$(mktemp)"
@@ -749,8 +615,10 @@ jobs:
     needs: [changes, test, publish-dev, build-desktop-darwin, build-desktop-linux, build-desktop-windows]
     if: >-
       always() &&
+      !cancelled() &&
       github.repository == '66Ronghua99/Hydra' &&
-      needs.test.result == 'success' &&
+      needs.changes.result == 'success' &&
+      (needs.test.result == 'success' || needs.test.result == 'skipped') &&
       (needs.publish-dev.result == 'success' || needs.publish-dev.result == 'skipped') &&
       (
         needs.build-desktop-darwin.result == 'success' ||

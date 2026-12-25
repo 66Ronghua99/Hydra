@@ -5,7 +5,6 @@ on:
   push:
     branches:
       - main
-      - dev
 
 permissions:
   contents: read
@@ -16,21 +15,28 @@ concurrency:
 
 jobs:
   changes:
-    name: Detect Desktop Companion Changes
+    name: Detect Changed Scopes
     runs-on: ubuntu-latest
     permissions:
       contents: read
     outputs:
+      run_go: ${{ steps.detect.outputs.run_go }}
+      run_web: ${{ steps.detect.outputs.run_web }}
+      run_e2e: ${{ steps.detect.outputs.run_e2e }}
+      run_packaging_check: ${{ steps.detect.outputs.run_packaging_check }}
       desktop_darwin: ${{ steps.detect.outputs.desktop_darwin }}
       desktop_linux: ${{ steps.detect.outputs.desktop_linux }}
+      desktop_windows_go: ${{ steps.detect.outputs.desktop_windows_go }}
+      desktop_windows_rust: ${{ steps.detect.outputs.desktop_windows_rust }}
       desktop_windows: ${{ steps.detect.outputs.desktop_windows }}
+      desktop_package: ${{ steps.detect.outputs.desktop_package }}
     steps:
       - name: Checkout repository (full history)
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Determine whether Desktop Companion checks are required
+      - name: Detect changed scopes
         id: detect
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -40,101 +46,15 @@ jobs:
           BEFORE_SHA: ${{ github.event.before }}
           CURRENT_SHA: ${{ github.sha }}
           PR_LABELS_JSON: ${{ toJson(github.event.pull_request.labels.*.name) }}
-        run: |
-          set -euo pipefail
-          desktop_darwin="true"
-          desktop_linux="true"
-          desktop_windows="true"
-
-          # Unix desktop (macOS/Linux): only shared desktop/packaging/workflow changes;
-          # explicitly exclude Windows-only files so Windows fixes never queue macOS/Linux.
-          UNIX_PATHS=(
-            desktop/
-            scripts/package-desktop.sh
-            scripts/test-package-desktop.sh
-            .github/workflows/ci.yml
-            ":(exclude)desktop/src-tauri/src/win_api.rs"
-            ":(exclude)desktop/src-tauri/tauri.windows.conf.json"
-            ":(exclude)desktop/src-tauri/binaries/**"
-            ":(exclude)desktop/src-tauri/icons/icon.ico"
-            ":(exclude)scripts/package-desktop.ps1"
-          )
-
-          # Windows native runner: Windows-sensitive packages, desktop/, *_windows.go, or PR label `ci:windows`.
-          # (Fast Linux-side GOOS=windows cross-compile + vet + `go test -c` runs in `test` on EVERY PR.)
-          WIN_PATHS=(
-            desktop/
-            scripts/package-desktop.sh
-            scripts/test-package-desktop.sh
-            scripts/package-desktop.ps1
-            internal/fssec/
-            internal/agent/procutil/
-            internal/agent/skillsmgr/
-            ":(glob)**/*_windows.go"
-            .github/workflows/ci.yml
-          )
-
-          has_win_label="$(python3 -c 'import json, os; labels = json.loads(os.environ.get("PR_LABELS_JSON") or "[]"); print("true" if isinstance(labels, list) and "ci:windows" in labels else "false")')"
-
-          if [[ "${EVENT_NAME}" == "push" && "${REF_NAME}" == "main" ]]; then
-            desktop_darwin="true"
-            desktop_linux="true"
-            desktop_windows="true"
-          elif [[ "${EVENT_NAME}" == "pull_request" ]]; then
-            if [[ -z "${BASE_SHA}" || -z "${HEAD_SHA}" ]] \
-              || ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null \
-              || ! git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
-              desktop_darwin="true"
-              desktop_linux="true"
-              desktop_windows="true"
-            else
-              if changed_unix="$(git diff --name-only "${BASE_SHA}...${HEAD_SHA}" -- "${UNIX_PATHS[@]}" 2>/dev/null)"; then
-                if [[ -n "${changed_unix}" ]]; then
-                  desktop_darwin="true"
-                  desktop_linux="true"
-                else
-                  desktop_darwin="false"
-                  desktop_linux="false"
-                fi
-              else
-                desktop_darwin="true"
-                desktop_linux="true"
-              fi
-              if [[ "${has_win_label}" == "true" ]]; then
-                desktop_windows="true"
-              elif changed_win="$(git diff --name-only "${BASE_SHA}...${HEAD_SHA}" -- "${WIN_PATHS[@]}" 2>/dev/null)"; then
-                [[ -n "${changed_win}" ]] && desktop_windows="true" || desktop_windows="false"
-              else
-                desktop_windows="true"
-              fi
-            fi
-          elif [[ "${EVENT_NAME}" == "push" ]]; then
-            if [[ -z "${BEFORE_SHA}" || "${BEFORE_SHA}" == "0000000000000000000000000000000000000000" ]] \
-              || ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
-              desktop_darwin="true"
-              desktop_linux="true"
-              desktop_windows="true"
-            else
-              changed_unix="$(git diff --name-only "${BEFORE_SHA}" "${CURRENT_SHA}" -- "${UNIX_PATHS[@]}")"
-              if [[ -n "${changed_unix}" ]]; then
-                desktop_darwin="true"
-                desktop_linux="true"
-              else
-                desktop_darwin="false"
-                desktop_linux="false"
-              fi
-              changed_win="$(git diff --name-only "${BEFORE_SHA}" "${CURRENT_SHA}" -- "${WIN_PATHS[@]}")"
-              [[ -n "${changed_win}" ]] && desktop_windows="true" || desktop_windows="false"
-            fi
-          fi
-
-          echo "desktop_darwin=${desktop_darwin}" >> "${GITHUB_OUTPUT}"
-          echo "desktop_linux=${desktop_linux}" >> "${GITHUB_OUTPUT}"
-          echo "desktop_windows=${desktop_windows}" >> "${GITHUB_OUTPUT}"
-          echo "Desktop Companion checks required: darwin=${desktop_darwin}, linux=${desktop_linux}, windows=${desktop_windows} (label ci:windows=${has_win_label})"
+        run: ./scripts/ci-detect-changes.sh
 
   test:
     name: Go & TypeScript Verification
+    needs: [changes]
+    if: >-
+      needs.changes.outputs.run_go == 'true' ||
+      needs.changes.outputs.run_web == 'true' ||
+      needs.changes.outputs.run_packaging_check == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -143,41 +63,51 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up Go
+        if: needs.changes.outputs.run_go == 'true'
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
 
       - name: Set up pnpm
+        if: needs.changes.outputs.run_web == 'true' || needs.changes.outputs.run_go == 'true'
         uses: pnpm/action-setup@v4
         with:
           version: 10
 
       - name: Set up Node.js
+        if: needs.changes.outputs.run_web == 'true' || needs.changes.outputs.run_go == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: "22"
           cache: pnpm
 
       - name: Install workspace dependencies
+        if: needs.changes.outputs.run_web == 'true' || needs.changes.outputs.run_go == 'true'
         run: pnpm install --frozen-lockfile
 
       - name: Test protocol-ts
+        if: needs.changes.outputs.run_web == 'true'
         run: pnpm --dir packages/protocol-ts test
 
       - name: Test web
+        if: needs.changes.outputs.run_web == 'true'
         run: pnpm --dir web test
 
       - name: Build web
+        if: needs.changes.outputs.run_web == 'true' || needs.changes.outputs.run_go == 'true'
         run: pnpm --dir web build
 
       - name: Go vet
+        if: needs.changes.outputs.run_go == 'true'
         run: go vet ./...
 
       - name: Go test (with race detector)
+        if: needs.changes.outputs.run_go == 'true'
         run: go test -race ./...
 
       - name: Go Windows cross-compile & vet gate
+        if: needs.changes.outputs.run_go == 'true'
         env:
           GOOS: windows
           GOARCH: amd64
@@ -190,10 +120,11 @@ jobs:
             go test -c -o /dev/null "$pkg"
           done
 
-      - name: Validate desktop packaging configs & sidecar allowlist
+      - name: Validate desktop packaging configs, sidecar allowlist & CI workflow scripts
+        if: needs.changes.outputs.run_packaging_check == 'true'
         run: |
           set -euo pipefail
-          bash -n scripts/package-desktop.sh scripts/test-package-desktop.sh scripts/build-release.sh
+          bash -n scripts/package-desktop.sh scripts/test-package-desktop.sh scripts/build-release.sh scripts/ci-detect-changes.sh scripts/dev-build-detect-changes.sh scripts/test-ci-workflows.sh
           python3 - <<'PYEOF'
           import json
 
@@ -220,9 +151,12 @@ jobs:
           print("Validated tauri.conf.json, tauri.unix.conf.json, tauri.windows.conf.json")
           PYEOF
           ./scripts/test-package-desktop.sh
+          ./scripts/test-ci-workflows.sh
 
   e2e:
     name: Full-Stack Deterministic E2E (Playwright)
+    needs: [changes]
+    if: needs.changes.outputs.run_e2e == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -284,12 +218,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -311,13 +239,41 @@ jobs:
           node-version: "22"
           cache: pnpm
 
-      - name: Install workspace dependencies & build embedded Web UI
+      - name: Install desktop dependencies
+        run: pnpm --dir desktop install --frozen-lockfile
+
+      - name: Test desktop frontend
+        run: pnpm --dir desktop test
+
+      - name: Build desktop frontend
+        run: pnpm --dir desktop build
+
+      - name: Rust clippy (-D warnings)
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+        run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Rust unit tests
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+        run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
+
+      - name: Set up Go (packaging mode)
+        if: needs.changes.outputs.desktop_package == 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install workspace dependencies & build embedded Web UI (packaging mode)
+        if: needs.changes.outputs.desktop_package == 'true'
         run: |
           set -euo pipefail
           pnpm install --frozen-lockfile
           pnpm --dir web build
 
       - name: Build bundled macOS sidecars (hydra-hub, hydra-agent-server, hydra)
+        if: needs.changes.outputs.desktop_package == 'true'
         run: |
           set -euo pipefail
           COMMIT="$(git rev-parse HEAD)"
@@ -343,26 +299,8 @@ jobs:
           dist/sidecars/hydra-agent-server-aarch64-apple-darwin version
           dist/sidecars/hydra-aarch64-apple-darwin version
 
-      - name: Install desktop dependencies
-        run: pnpm --dir desktop install --frozen-lockfile
-
-      - name: Test desktop frontend
-        run: pnpm --dir desktop test
-
-      - name: Build desktop frontend
-        run: pnpm --dir desktop build
-
-      - name: Rust clippy (-D warnings)
-        env:
-          HYDRA_NO_SERVICE_CTL: "1"
-        run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
-
-      - name: Rust unit tests
-        env:
-          HYDRA_NO_SERVICE_CTL: "1"
-        run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
-
       - name: Package self-contained desktop companion (darwin-arm64)
+        if: needs.changes.outputs.desktop_package == 'true'
         run: |
           set -euo pipefail
           ./scripts/package-desktop.sh --binaries-from dist/sidecars --out dist/desktop
@@ -390,12 +328,6 @@ jobs:
             libssl-dev \
             patchelf
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -417,13 +349,41 @@ jobs:
           node-version: "22"
           cache: pnpm
 
-      - name: Install workspace dependencies & build embedded Web UI
+      - name: Install desktop dependencies
+        run: pnpm --dir desktop install --frozen-lockfile
+
+      - name: Test desktop frontend
+        run: pnpm --dir desktop test
+
+      - name: Build desktop frontend
+        run: pnpm --dir desktop build
+
+      - name: Rust clippy (-D warnings)
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+        run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Rust unit tests
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+        run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
+
+      - name: Set up Go (packaging mode)
+        if: needs.changes.outputs.desktop_package == 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install workspace dependencies & build embedded Web UI (packaging mode)
+        if: needs.changes.outputs.desktop_package == 'true'
         run: |
           set -euo pipefail
           pnpm install --frozen-lockfile
           pnpm --dir web build
 
       - name: Build bundled Linux sidecars (hydra-hub, hydra-agent-server, hydra)
+        if: needs.changes.outputs.desktop_package == 'true'
         run: |
           set -euo pipefail
           COMMIT="$(git rev-parse HEAD)"
@@ -449,26 +409,8 @@ jobs:
           dist/sidecars/hydra-agent-server-x86_64-unknown-linux-gnu version
           dist/sidecars/hydra-x86_64-unknown-linux-gnu version
 
-      - name: Install desktop dependencies
-        run: pnpm --dir desktop install --frozen-lockfile
-
-      - name: Test desktop frontend
-        run: pnpm --dir desktop test
-
-      - name: Build desktop frontend
-        run: pnpm --dir desktop build
-
-      - name: Rust clippy (-D warnings)
-        env:
-          HYDRA_NO_SERVICE_CTL: "1"
-        run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
-
-      - name: Rust unit tests
-        env:
-          HYDRA_NO_SERVICE_CTL: "1"
-        run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
-
       - name: Package self-contained desktop companion (linux-amd64)
+        if: needs.changes.outputs.desktop_package == 'true'
         run: |
           set -euo pipefail
           ./scripts/package-desktop.sh --binaries-from dist/sidecars --out dist/desktop
@@ -490,39 +432,39 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up Go
+        if: needs.changes.outputs.desktop_windows_go == 'true' || needs.changes.outputs.desktop_package == 'true'
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
 
       - name: Set up Rust toolchain
+        if: needs.changes.outputs.desktop_windows_rust == 'true' || needs.changes.outputs.desktop_package == 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
 
       - name: Cache Cargo registry and target
+        if: needs.changes.outputs.desktop_windows_rust == 'true' || needs.changes.outputs.desktop_package == 'true'
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop/src-tauri
 
       - name: Set up pnpm
+        if: needs.changes.outputs.desktop_windows_rust == 'true' || needs.changes.outputs.desktop_package == 'true'
         uses: pnpm/action-setup@v4
         with:
           version: 10
 
       - name: Set up Node.js
+        if: needs.changes.outputs.desktop_windows_rust == 'true' || needs.changes.outputs.desktop_package == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: "22"
           cache: pnpm
 
-      - name: Install workspace dependencies & build embedded Web UI
-        run: |
-          set -euo pipefail
-          pnpm install --frozen-lockfile
-          pnpm --dir web build
-
       - name: Native Windows Go security & runtime tests
+        if: needs.changes.outputs.desktop_windows_go == 'true' || needs.changes.outputs.desktop_package == 'true'
         env:
           HYDRA_NO_SERVICE_CTL: "1"
         run: |
@@ -544,7 +486,15 @@ jobs:
             ./internal/agent/hubdial/... \
             ./cmd/hub/...
 
+      - name: Install workspace dependencies & build embedded Web UI (packaging mode)
+        if: needs.changes.outputs.desktop_package == 'true'
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm --dir web build
+
       - name: Build bundled Windows sidecars (hydra-hub & hydra-agent-server)
+        if: needs.changes.outputs.desktop_package == 'true'
         run: |
           set -euo pipefail
           COMMIT="$(git rev-parse HEAD)"
@@ -566,7 +516,16 @@ jobs:
             ./cmd/agent-server
           ls -lh desktop/src-tauri/binaries/
 
+      - name: Stage placeholder Windows sidecars for tauri_build check (non-packaging mode)
+        if: needs.changes.outputs.desktop_package != 'true' && needs.changes.outputs.desktop_windows_rust == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p desktop/src-tauri/binaries
+          : > desktop/src-tauri/binaries/hydra-hub-x86_64-pc-windows-msvc.exe
+          : > desktop/src-tauri/binaries/hydra-agent-server-x86_64-pc-windows-msvc.exe
+
       - name: Install, test & build desktop frontend
+        if: needs.changes.outputs.desktop_windows_rust == 'true' || needs.changes.outputs.desktop_package == 'true'
         run: |
           set -euo pipefail
           pnpm --dir desktop install --frozen-lockfile
@@ -574,16 +533,26 @@ jobs:
           pnpm --dir desktop build
 
       - name: Rust clippy (-D warnings)
+        if: needs.changes.outputs.desktop_windows_rust == 'true' || needs.changes.outputs.desktop_package == 'true'
         env:
           HYDRA_NO_SERVICE_CTL: "1"
         run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
 
       - name: Rust unit tests
+        if: needs.changes.outputs.desktop_windows_rust == 'true' || needs.changes.outputs.desktop_package == 'true'
         env:
           HYDRA_NO_SERVICE_CTL: "1"
         run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
 
+      - name: Clean up placeholder Windows sidecars (non-packaging mode)
+        if: always() && needs.changes.outputs.desktop_package != 'true' && needs.changes.outputs.desktop_windows_rust == 'true'
+        run: |
+          rm -f \
+            desktop/src-tauri/binaries/hydra-hub-x86_64-pc-windows-msvc.exe \
+            desktop/src-tauri/binaries/hydra-agent-server-x86_64-pc-windows-msvc.exe
+
       - name: Package self-contained Windows NSIS installer
+        if: needs.changes.outputs.desktop_package == 'true'
         run: |
           set -euo pipefail
           ./scripts/package-desktop.sh --out dist/desktop
