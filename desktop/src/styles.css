@@ -752,8 +752,7 @@ select {
   flex-direction: column;
   gap: 10px;
   max-height: calc(100vh - 24px);
-  overflow-y: auto;
-  overflow-x: visible;
+  overflow: visible;
   z-index: 951;
 }
 
@@ -792,6 +791,7 @@ select {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex-shrink: 0;
 }
 
 .tour-bubble-meta {
@@ -833,6 +833,9 @@ select {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .tour-bubble-title {
@@ -884,6 +887,7 @@ select {
   gap: 10px;
   padding-top: 8px;
   border-top: 1px solid var(--border);
+  flex-shrink: 0;
 }
 
 .tour-footer-actions {

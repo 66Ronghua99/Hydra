@@ -448,9 +448,9 @@ export function App({
         onSettingsDrawerOpenChange={setSettingsOpen}
         t={t}
         initialStep={initialGuideStep}
-        onClose={() => void handleCloseGuide()}
-        onStartLocalSetup={() => void handleGuideStartLocal()}
-        onOpenHubAndStartTour={() => void handleGuideOpenHubAndStartTour()}
+        onClose={handleCloseGuide}
+        onStartLocalSetup={handleGuideStartLocal}
+        onOpenHubAndStartTour={handleGuideOpenHubAndStartTour}
       />
     </div>
   );

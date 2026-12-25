@@ -148,6 +148,8 @@ export function SpotlightTour({
   onSkipRef.current = onSkip;
 
   const safeIndex = clampTourStepIndex(stepIndex, steps.length);
+  const stepIndexRef = useRef(safeIndex);
+  stepIndexRef.current = safeIndex;
   const currentStep = steps[safeIndex];
   const isFirst = safeIndex === 0;
   const isLast = safeIndex === steps.length - 1;
@@ -335,19 +337,15 @@ export function SpotlightTour({
       if (isEditableKeyboardTarget(e.target)) return;
       if (e.key === "ArrowRight") {
         e.preventDefault();
-        setStepIndex((prev) => {
-          const next = clampTourStepIndex(prev + 1, stepsRef.current.length);
-          setMaxVisited((m) => Math.max(m, next));
-          return next;
-        });
+        goToStep(stepIndexRef.current + 1);
       } else if (e.key === "ArrowLeft") {
         e.preventDefault();
-        setStepIndex((prev) => clampTourStepIndex(prev - 1, stepsRef.current.length));
+        goToStep(stepIndexRef.current - 1);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [goToStep]);
 
   if (!currentStep) return null;
 

@@ -118,4 +118,19 @@ describe("computeBubbleLayout", () => {
     expect(res.arrow!.offsetPx).toBeGreaterThanOrEqual(20);
     expect(res.arrow!.offsetPx).toBeLessThanOrEqual(220 - 20);
   });
+
+  it("clamps spotlight rectangle strictly within [0, viewport] when a tall card overflows screen edges", () => {
+    const res = computeBubbleLayout({
+      targetRect: { left: -10, top: -20, width: 650, height: 760 },
+      bubbleSize: { width: 360, height: 200 },
+      viewport: { width: 620, height: 720 },
+      preferredPlacement: "bottom",
+      padding: 8,
+    });
+    expect(res.spotlight).not.toBeNull();
+    expect(res.spotlight!.left).toBe(0);
+    expect(res.spotlight!.top).toBe(0);
+    expect(res.spotlight!.left + res.spotlight!.width).toBeLessThanOrEqual(620);
+    expect(res.spotlight!.top + res.spotlight!.height).toBeLessThanOrEqual(720);
+  });
 });

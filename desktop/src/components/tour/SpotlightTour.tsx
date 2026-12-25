@@ -157,29 +157,44 @@ export function SpotlightTour({
 
   const bubbleRef = useRef<HTMLDivElement | null>(null);
   const activeTargetElRef = useRef<HTMLElement | null>(null);
+  const stepsRef = useRef(steps);
+  stepsRef.current = steps;
+  const onStepChangeRef = useRef(onStepChange);
+  onStepChangeRef.current = onStepChange;
+  const onSkipRef = useRef(onSkip);
+  onSkipRef.current = onSkip;
   const maskId = `hydra-tour-mask-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
 
   // Sync step index when tour opens or initialStep changes.
   useEffect(() => {
     if (!open) return;
-    const clamped = steps.length > 0 ? Math.min(Math.max(0, initialStep), steps.length - 1) : 0;
+    const clamped =
+      stepsRef.current.length > 0
+        ? Math.min(Math.max(0, initialStep), stepsRef.current.length - 1)
+        : 0;
     setStepIndex(clamped);
     setMaxVisited(clamped);
-  }, [open, initialStep, steps.length]);
+  }, [open, initialStep]);
 
-  const currentStep = steps[stepIndex] ?? null;
-  const isFirst = stepIndex <= 0;
-  const isLast = stepIndex >= steps.length - 1;
+  const safeIndex =
+    steps.length > 0 ? Math.min(Math.max(0, stepIndex), steps.length - 1) : 0;
+  const stepIndexRef = useRef(safeIndex);
+  stepIndexRef.current = safeIndex;
+  const currentStep = steps[safeIndex] ?? null;
+  const isFirst = safeIndex <= 0;
+  const isLast = safeIndex >= steps.length - 1;
 
   useEffect(() => {
-    if (open && currentStep) {
-      onStepChange?.(stepIndex, currentStep.id);
+    const step = stepsRef.current[safeIndex];
+    if (open && step) {
+      onStepChangeRef.current?.(safeIndex, step.id);
     }
-  }, [open, stepIndex, currentStep, onStepChange]);
+  }, [open, safeIndex]);
 
   const measureCurrentTarget = useCallback(() => {
     setViewport(readViewport());
     const el = activeTargetElRef.current;
+    const step = stepsRef.current[stepIndexRef.current];
     if (el && el.isConnected) {
       const box = el.getBoundingClientRect();
       if (box.width > 0 && box.height > 0) {
@@ -192,8 +207,8 @@ export function SpotlightTour({
       } else {
         setTargetRect(null);
       }
-    } else if (currentStep) {
-      const found = findVisibleTourTarget(normalizeTargetSelectors(currentStep.target));
+    } else if (step) {
+      const found = findVisibleTourTarget(normalizeTargetSelectors(step.target));
       activeTargetElRef.current = found?.element ?? null;
       setTargetRect(found?.rect ?? null);
     }
@@ -203,11 +218,13 @@ export function SpotlightTour({
         setBubbleSize({ width: bRect.width, height: bRect.height });
       }
     }
-  }, [currentStep]);
+  }, []);
 
-  // Step transition lifecycle: beforeEnter -> double-rAF + up to 300ms target probe -> scrollIntoView -> observers.
+  // Step transition lifecycle: strictly keyed by [open, safeIndex] so parent re-renders
+  // (e.g. beforeEnter expanding a settings drawer) never abort DOM probing or re-run beforeEnter.
   useEffect(() => {
-    if (!open || !currentStep || typeof window === "undefined") {
+    const step = stepsRef.current[safeIndex];
+    if (!open || !step || typeof window === "undefined") {
       return;
     }
 
@@ -217,7 +234,7 @@ export function SpotlightTour({
     let rafA: number | null = null;
     let rafB: number | null = null;
 
-    const selectors = normalizeTargetSelectors(currentStep.target);
+    const selectors = normalizeTargetSelectors(step.target);
     activeTargetElRef.current = null;
     setTargetRect(null);
 
@@ -233,7 +250,7 @@ export function SpotlightTour({
 
     const runStepSetup = async () => {
       try {
-        await currentStep.beforeEnter?.();
+        await step.beforeEnter?.();
       } catch {
         // Never allow a beforeEnter hook error to freeze the tour.
       }
@@ -311,29 +328,38 @@ export function SpotlightTour({
       window.removeEventListener("resize", onViewportChange);
       window.removeEventListener("scroll", onViewportChange, true);
     };
-  }, [open, currentStep, measureCurrentTarget]);
+  }, [open, safeIndex, measureCurrentTarget]);
+
+  const goToStep = useCallback((nextIndex: number) => {
+    const total = stepsRef.current.length;
+    if (total <= 0) return;
+    const clamped = Math.min(Math.max(0, nextIndex), total - 1);
+    setStepIndex(clamped);
+    setMaxVisited((mv) => Math.max(mv, clamped));
+  }, []);
 
   const goNext = useCallback(() => {
-    setStepIndex((prev) => {
-      const next = Math.min(prev + 1, steps.length - 1);
-      setMaxVisited((mv) => Math.max(mv, next));
-      return next;
-    });
-  }, [steps.length]);
+    goToStep(stepIndexRef.current + 1);
+  }, [goToStep]);
 
   const goPrev = useCallback(() => {
-    setStepIndex((prev) => Math.max(prev - 1, 0));
-  }, []);
+    goToStep(stepIndexRef.current - 1);
+  }, [goToStep]);
 
   // Keyboard navigation: ArrowRight / ArrowLeft / Escape.
   useEffect(() => {
     if (!open || typeof window === "undefined") return;
     const onKeyDown = (ev: KeyboardEvent) => {
-      const action = resolveTourKeyboardAction(ev.key, ev.target, stepIndex, steps.length);
+      const action = resolveTourKeyboardAction(
+        ev.key,
+        ev.target,
+        stepIndexRef.current,
+        stepsRef.current.length
+      );
       if (!action) return;
       ev.preventDefault();
       if (action === "close") {
-        onSkip();
+        onSkipRef.current();
       } else if (action === "next") {
         goNext();
       } else if (action === "prev") {
@@ -342,7 +368,7 @@ export function SpotlightTour({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, stepIndex, steps.length, onSkip, goNext, goPrev]);
+  }, [open, goNext, goPrev]);
 
   const layout: BubbleLayoutResult = useMemo(
     () =>
@@ -464,12 +490,12 @@ export function SpotlightTour({
         <div className="tour-bubble-header">
           <div className="tour-bubble-meta">
             <span className="pill pill-role" data-testid="tour-step-counter">
-              {labels.stepCounterPrefix} {stepIndex + 1} / {steps.length}
+              {labels.stepCounterPrefix} {safeIndex + 1} / {steps.length}
             </span>
             <div className="tour-dots" role="group" aria-label={labels.stepDotsAria}>
               {steps.map((s, idx) => {
                 const visited = idx <= maxVisited;
-                const active = idx === stepIndex;
+                const active = idx === safeIndex;
                 return (
                   <button
                     key={s.id}

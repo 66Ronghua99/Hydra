@@ -176,15 +176,19 @@ export function computeBubbleLayout(input: BubbleLayoutInput): BubbleLayoutResul
   }
 
   const target = input.targetRect;
+  const spotLeft = clamp(target.left - padding, 0, vw);
+  const spotTop = clamp(target.top - padding, 0, vh);
+  const spotRight = clamp(target.left + target.width + padding, spotLeft, vw);
+  const spotBottom = clamp(target.top + target.height + padding, spotTop, vh);
   const spotlight: SpotlightRect = {
-    left: target.left - padding,
-    top: target.top - padding,
-    width: target.width + padding * 2,
-    height: target.height + padding * 2,
+    left: Math.round(spotLeft),
+    top: Math.round(spotTop),
+    width: Math.max(0, Math.round(spotRight - spotLeft)),
+    height: Math.max(0, Math.round(spotBottom - spotTop)),
     radius,
   };
-  const targetCenterX = target.left + target.width / 2;
-  const targetCenterY = target.top + target.height / 2;
+  const targetCenterX = spotlight.left + spotlight.width / 2;
+  const targetCenterY = spotlight.top + spotlight.height / 2;
 
   // Mobile / ultra-narrow safe-docking mode.
   if (vw < mobileBreakpoint) {
