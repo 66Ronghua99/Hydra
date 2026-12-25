@@ -976,6 +976,7 @@ pub fn inspect_bundled_binaries_readonly(hydra_dir: &Path) -> (bool, Vec<StagedB
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn temp_dir(prefix: &str) -> PathBuf {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
