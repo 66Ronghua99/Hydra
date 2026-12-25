@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::companion_state::{
     companion_prefs_path, read_companion_preferences, update_companion_preferences_at,
-    CompanionPreferencesPatch,
+    validate_local_hub_bind_addr, validate_local_hub_origin, CompanionPreferencesPatch,
+    HubNetworkMode,
 };
 use crate::config::ensure_private_config_dir;
 use crate::security::{
@@ -78,7 +79,11 @@ pub struct ManagedProcessStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EmbeddedHubStartRequest {
+    #[serde(default)]
+    pub network_mode: Option<HubNetworkMode>,
+    #[serde(default)]
     pub public_url: String,
     #[serde(default)]
     pub addr: Option<String>,
@@ -86,9 +91,10 @@ pub struct EmbeddedHubStartRequest {
     pub allowed_users: Option<String>,
 }
 
-/// Strictly resolves a bundled sidecar binary (`hydra-hub.exe` or `hydra-agent-server.exe`)
+/// Strictly resolves a bundled sidecar binary (`hydra-hub` / `hydra-agent-server`)
 /// from `base_dir` (which MUST be `current_exe().parent()`), NEVER falling back to `PATH`
-/// or user downloads, and rejecting symlinks / NTFS Reparse Points (`[W-SIDECAR-1]`).
+/// or user downloads, rejecting symlinks / NTFS Reparse Points (`[W-SIDECAR-1]`, `[LM-BUNDLE-2]`),
+/// and verifying Unix executable bits (`mode & 0o111 != 0`).
 pub fn resolve_bundled_sidecar_in_dir(
     base_dir: &Path,
     role: ManagedRole,
@@ -114,6 +120,16 @@ pub fn resolve_bundled_sidecar_in_dir(
             bin_path.display()
         ));
     }
+    #[cfg(unix)]
+    if !is_windows {
+        use std::os::unix::fs::PermissionsExt;
+        if bin_meta.permissions().mode() & 0o111 == 0 {
+            return Err(format!(
+                "Bundled sidecar '{}' is not executable",
+                bin_path.display()
+            ));
+        }
+    }
     Ok(bin_path)
 }
 
@@ -126,18 +142,34 @@ pub fn resolve_bundled_sidecar(role: ManagedRole) -> Result<PathBuf, String> {
     resolve_bundled_sidecar_in_dir(parent, role, cfg!(windows))
 }
 
-/// Builds locked-down CLI args for the embedded Hub (`[W-TS-1]`):
-/// ALWAYS loopback `--addr`, HTTPS `--public-url`, `--tailscale-serve`, `--secure-cookies=true`,
-/// and `--allow-funnel=false`.
+/// Builds locked-down CLI args for the embedded Hub in Tailscale Serve mode (`[W-TS-1]`).
 pub fn build_embedded_hub_args(
     db_path: &Path,
     addr: &str,
     public_url: &str,
     allowed_users: Option<&str>,
 ) -> Result<Vec<String>, String> {
-    let clean_addr = validate_loopback_bind_addr(addr)?;
-    let clean_url = validate_hub_service_public_url(public_url)?;
-    let clean_users = validate_allowed_tailscale_users(allowed_users)?;
+    build_embedded_hub_args_for_mode(
+        db_path,
+        HubNetworkMode::Tailscale,
+        addr,
+        public_url,
+        allowed_users,
+    )
+}
+
+/// Builds locked-down CLI args for the embedded Hub in either `Local` or `Tailscale` mode (`[LM-HUB-1]`):
+/// - `Local`: `--addr 127.0.0.1:<1024..=65535>`, `--public-url http://127.0.0.1:<port>`,
+///   `--secure-cookies=false`, `--allow-funnel=false`, NO `--tailscale-serve`, NO `--allowed-tailscale-users`.
+/// - `Tailscale`: loopback `--addr`, non-loopback HTTPS `--public-url`, `--secure-cookies=true`,
+///   `--tailscale-serve`, `--allow-funnel=false`, optional `--allowed-tailscale-users`.
+pub fn build_embedded_hub_args_for_mode(
+    db_path: &Path,
+    mode: HubNetworkMode,
+    addr: &str,
+    public_url: &str,
+    allowed_users: Option<&str>,
+) -> Result<Vec<String>, String> {
     if db_path.as_os_str().is_empty() {
         return Err("Embedded Hub db_path must not be empty".to_string());
     }
@@ -149,23 +181,60 @@ pub fn build_embedded_hub_args(
             ));
         }
     }
-    let mut args = vec![
-        "serve".to_string(),
-        "--db".to_string(),
-        db_path.to_string_lossy().into_owned(),
-        "--addr".to_string(),
-        clean_addr,
-        "--public-url".to_string(),
-        clean_url,
-        "--secure-cookies=true".to_string(),
-        "--tailscale-serve".to_string(),
-        "--allow-funnel=false".to_string(),
-    ];
-    if let Some(users) = clean_users {
-        args.push("--allowed-tailscale-users".to_string());
-        args.push(users);
+
+    match mode {
+        HubNetworkMode::Local => {
+            let (clean_addr, port) = validate_local_hub_bind_addr(addr)?;
+            let canonical_url = format!("http://127.0.0.1:{port}");
+            if !public_url.trim().is_empty() {
+                let (validated_url, url_port) = validate_local_hub_origin(public_url)?;
+                if url_port != port || validated_url != canonical_url {
+                    return Err(format!(
+                        "Embedded Local Hub --public-url '{validated_url}' must match --addr '{clean_addr}'"
+                    ));
+                }
+            }
+            if validate_allowed_tailscale_users(allowed_users)?.is_some() {
+                return Err(
+                    "allowed_users (--allowed-tailscale-users) is forbidden in local standalone mode"
+                        .to_string(),
+                );
+            }
+            Ok(vec![
+                "serve".to_string(),
+                "--db".to_string(),
+                db_path.to_string_lossy().into_owned(),
+                "--addr".to_string(),
+                clean_addr,
+                "--public-url".to_string(),
+                canonical_url,
+                "--secure-cookies=false".to_string(),
+                "--allow-funnel=false".to_string(),
+            ])
+        }
+        HubNetworkMode::Tailscale => {
+            let clean_addr = validate_loopback_bind_addr(addr)?;
+            let clean_url = validate_hub_service_public_url(public_url)?;
+            let clean_users = validate_allowed_tailscale_users(allowed_users)?;
+            let mut args = vec![
+                "serve".to_string(),
+                "--db".to_string(),
+                db_path.to_string_lossy().into_owned(),
+                "--addr".to_string(),
+                clean_addr,
+                "--public-url".to_string(),
+                clean_url,
+                "--secure-cookies=true".to_string(),
+                "--tailscale-serve".to_string(),
+                "--allow-funnel=false".to_string(),
+            ];
+            if let Some(users) = clean_users {
+                args.push("--allowed-tailscale-users".to_string());
+                args.push(users);
+            }
+            Ok(args)
+        }
     }
-    Ok(args)
 }
 
 /// Builds locked-down CLI args for the embedded Agent Server.
@@ -474,8 +543,9 @@ impl ProcessManager {
         guard.slot(role).to_service_status()
     }
 
-    /// Starts the embedded Hub sidecar in strict `--tailscale-serve --allow-funnel=false` mode,
-    /// verifies `funnel_enabled == false`, and persists `embedded_hub_*` preferences in `companion.json`.
+    /// Starts the embedded Hub sidecar in either `Local` (loopback HTTP, no Tailscale requirement)
+    /// or `Tailscale` (`--tailscale-serve --allow-funnel=false`, verifying `funnel_enabled == false`)
+    /// mode, and persists normalized preferences in `companion.json` (`[LM-HUB-1]`, `[LM-HUB-4]`).
     pub fn start_embedded_hub(
         &self,
         req: &EmbeddedHubStartRequest,
@@ -486,12 +556,16 @@ impl ProcessManager {
                     .to_string(),
             );
         }
-        let ts = query_tailscale_status();
-        if ts.funnel_enabled {
-            return Err(
-                "SECURITY ERROR: Tailscale Funnel is enabled on this node; run `tailscale funnel off` before starting Hub"
-                    .to_string(),
-            );
+
+        let mode = req.network_mode.unwrap_or(HubNetworkMode::Tailscale);
+        if mode == HubNetworkMode::Tailscale {
+            let ts = query_tailscale_status();
+            if ts.funnel_enabled {
+                return Err(
+                    "SECURITY ERROR: Tailscale Funnel is enabled on this node; run `tailscale funnel off` before starting Hub"
+                        .to_string(),
+                );
+            }
         }
 
         let hydra_dir = hydra_home_dir()?;
@@ -501,26 +575,55 @@ impl ProcessManager {
             return Err("Hub database is not initialized yet; initialize Hub credentials first".to_string());
         }
 
-        let addr = validate_loopback_bind_addr(req.addr.as_deref().unwrap_or("127.0.0.1:8080"))?;
-        let public_url = validate_hub_service_public_url(&req.public_url)?;
-        let allowed_users = validate_allowed_tailscale_users(req.allowed_users.as_deref())?;
-
+        let raw_addr = req.addr.as_deref().unwrap_or("127.0.0.1:8080");
         let binary = resolve_bundled_sidecar(ManagedRole::Hub)?;
         let db_path = hydra_dir.join("hub.db");
-        let args = build_embedded_hub_args(&db_path, &addr, &public_url, allowed_users.as_deref())?;
+        let args = build_embedded_hub_args_for_mode(
+            &db_path,
+            mode,
+            raw_addr,
+            &req.public_url,
+            req.allowed_users.as_deref(),
+        )?;
         let log_path = hydra_dir.join("logs").join(ManagedRole::Hub.log_filename());
 
-        let _ = update_companion_preferences_at(
-            &hydra_dir,
-            CompanionPreferencesPatch {
-                role_mode: Some("hub".to_string()),
-                embedded_hub_enabled: Some(true),
-                embedded_hub_public_url: Some(public_url),
-                embedded_hub_addr: Some(addr),
-                embedded_hub_allowed_users: Some(allowed_users.unwrap_or_default()),
-                ..Default::default()
-            },
-        )?;
+        match mode {
+            HubNetworkMode::Local => {
+                let (clean_addr, _) = validate_local_hub_bind_addr(raw_addr)?;
+                let _ = update_companion_preferences_at(
+                    &hydra_dir,
+                    CompanionPreferencesPatch {
+                        role_mode: Some("local".to_string()),
+                        hub_network_mode: Some("local".to_string()),
+                        pinned_hub_url: Some(String::new()),
+                        embedded_hub_enabled: Some(true),
+                        embedded_hub_public_url: Some(String::new()),
+                        embedded_hub_addr: Some(clean_addr),
+                        embedded_hub_allowed_users: Some(String::new()),
+                        ..Default::default()
+                    },
+                )?;
+            }
+            HubNetworkMode::Tailscale => {
+                let clean_addr = validate_loopback_bind_addr(raw_addr)?;
+                let public_url = validate_hub_service_public_url(&req.public_url)?;
+                let allowed_users =
+                    validate_allowed_tailscale_users(req.allowed_users.as_deref())?;
+                let _ = update_companion_preferences_at(
+                    &hydra_dir,
+                    CompanionPreferencesPatch {
+                        role_mode: Some("hub".to_string()),
+                        hub_network_mode: Some("tailscale".to_string()),
+                        pinned_hub_url: Some(String::new()),
+                        embedded_hub_enabled: Some(true),
+                        embedded_hub_public_url: Some(public_url),
+                        embedded_hub_addr: Some(clean_addr),
+                        embedded_hub_allowed_users: Some(allowed_users.unwrap_or_default()),
+                        ..Default::default()
+                    },
+                )?;
+            }
+        }
 
         self.start_role_with_spec(
             ManagedRole::Hub,
@@ -593,17 +696,30 @@ impl ProcessManager {
                     ManagedRole::Hub => {
                         let hydra_dir = hydra_home_dir()?;
                         let prefs = read_companion_preferences(&companion_prefs_path(&hydra_dir))?;
-                        let public_url = prefs
-                            .embedded_hub_public_url
-                            .or(prefs.pinned_hub_url)
-                            .ok_or_else(|| {
-                                "Embedded Hub public URL not configured yet".to_string()
-                            })?;
-                        self.start_embedded_hub(&EmbeddedHubStartRequest {
-                            public_url,
-                            addr: prefs.embedded_hub_addr,
-                            allowed_users: prefs.embedded_hub_allowed_users,
-                        })
+                        let is_local = prefs.hub_network_mode.as_deref() == Some("local")
+                            || (prefs.hub_network_mode.is_none()
+                                && prefs.role_mode.as_deref() == Some("local"));
+                        if is_local {
+                            self.start_embedded_hub(&EmbeddedHubStartRequest {
+                                network_mode: Some(HubNetworkMode::Local),
+                                public_url: String::new(),
+                                addr: prefs.embedded_hub_addr,
+                                allowed_users: None,
+                            })
+                        } else {
+                            let public_url = prefs
+                                .embedded_hub_public_url
+                                .or(prefs.pinned_hub_url)
+                                .ok_or_else(|| {
+                                    "Embedded Hub public URL not configured yet".to_string()
+                                })?;
+                            self.start_embedded_hub(&EmbeddedHubStartRequest {
+                                network_mode: Some(HubNetworkMode::Tailscale),
+                                public_url,
+                                addr: prefs.embedded_hub_addr,
+                                allowed_users: prefs.embedded_hub_allowed_users,
+                            })
+                        }
                     }
                 }
             }
@@ -623,8 +739,19 @@ impl ProcessManager {
             return;
         };
         if prefs.embedded_hub_enabled == Some(true) {
-            if let Some(public_url) = prefs.embedded_hub_public_url.clone() {
+            let is_local = prefs.hub_network_mode.as_deref() == Some("local")
+                || (prefs.hub_network_mode.is_none()
+                    && prefs.role_mode.as_deref() == Some("local"));
+            if is_local {
                 let _ = self.start_embedded_hub(&EmbeddedHubStartRequest {
+                    network_mode: Some(HubNetworkMode::Local),
+                    public_url: String::new(),
+                    addr: prefs.embedded_hub_addr.clone(),
+                    allowed_users: None,
+                });
+            } else if let Some(public_url) = prefs.embedded_hub_public_url.clone() {
+                let _ = self.start_embedded_hub(&EmbeddedHubStartRequest {
+                    network_mode: Some(HubNetworkMode::Tailscale),
                     public_url,
                     addr: prefs.embedded_hub_addr.clone(),
                     allowed_users: prefs.embedded_hub_allowed_users.clone(),
@@ -985,9 +1112,33 @@ mod tests {
         assert!(args.contains(&"--allow-funnel=false".to_string()));
         assert!(args.contains(&"--allowed-tailscale-users".to_string()));
 
-        // Non-loopback bind addr or non-HTTPS public_url MUST be rejected.
+        // Non-loopback bind addr or non-HTTPS public_url MUST be rejected in Tailscale mode.
         assert!(build_embedded_hub_args(&db, "0.0.0.0:8080", "https://win.tail.ts.net", None).is_err());
         assert!(build_embedded_hub_args(&db, "127.0.0.1:8080", "http://win.tail.ts.net", None).is_err());
+        assert!(build_embedded_hub_args(&db, "127.0.0.1:8080", "https://127.0.0.1:8443", None).is_err());
+
+        // Local mode builds loopback-only args with --secure-cookies=false and --allow-funnel=false (NO --tailscale-serve).
+        let local_args = build_embedded_hub_args_for_mode(
+            &db,
+            HubNetworkMode::Local,
+            "127.0.0.1:8085",
+            "",
+            None,
+        )
+        .unwrap();
+        assert!(local_args.contains(&"127.0.0.1:8085".to_string()));
+        assert!(local_args.contains(&"http://127.0.0.1:8085".to_string()));
+        assert!(local_args.contains(&"--secure-cookies=false".to_string()));
+        assert!(local_args.contains(&"--allow-funnel=false".to_string()));
+        assert!(!local_args.contains(&"--tailscale-serve".to_string()));
+        assert!(!local_args.contains(&"--allowed-tailscale-users".to_string()));
+
+        // Local mode rejects privileged port, non-127.0.0.1, https url, port mismatch, and allowed_users.
+        assert!(build_embedded_hub_args_for_mode(&db, HubNetworkMode::Local, "127.0.0.1:80", "", None).is_err());
+        assert!(build_embedded_hub_args_for_mode(&db, HubNetworkMode::Local, "0.0.0.0:8080", "", None).is_err());
+        assert!(build_embedded_hub_args_for_mode(&db, HubNetworkMode::Local, "127.0.0.1:8080", "https://x.ts.net", None).is_err());
+        assert!(build_embedded_hub_args_for_mode(&db, HubNetworkMode::Local, "127.0.0.1:8080", "http://127.0.0.1:8081", None).is_err());
+        assert!(build_embedded_hub_args_for_mode(&db, HubNetworkMode::Local, "127.0.0.1:8080", "", Some("alice@example.com")).is_err());
 
         let agent_args = build_embedded_agent_args(&dir).unwrap();
         assert_eq!(agent_args[0], "serve");
@@ -1012,14 +1163,27 @@ mod tests {
             agent_exe
         );
 
-        // Symlinked sidecar MUST be rejected ([W-SIDECAR-1]).
+        // Symlinked AND non-executable Unix sidecars MUST be rejected ([W-SIDECAR-1], [LM-BUNDLE-2]).
         #[cfg(unix)]
         {
+            use std::os::unix::fs::PermissionsExt;
             let real = dir.join("real-hub");
             fs::write(&real, b"#!/bin/sh\n").unwrap();
+            fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
             let sym = dir.join("hydra-hub");
             std::os::unix::fs::symlink(&real, &sym).unwrap();
             assert!(resolve_bundled_sidecar_in_dir(&dir, ManagedRole::Hub, false).is_err());
+            let _ = fs::remove_file(&sym);
+
+            // Non-executable regular file on Unix rejected.
+            fs::write(&sym, b"#!/bin/sh\n").unwrap();
+            fs::set_permissions(&sym, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(resolve_bundled_sidecar_in_dir(&dir, ManagedRole::Hub, false).is_err());
+            fs::set_permissions(&sym, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(
+                resolve_bundled_sidecar_in_dir(&dir, ManagedRole::Hub, false).unwrap(),
+                sym
+            );
         }
 
         // Log rotation triggers cleanly at size cap.

@@ -1,13 +1,24 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use url::Url;
 
 use crate::security::{
-    sanitized_command, validate_loopback_http_target, validate_tailscale_guide_url,
+    is_loopback_host, is_sandboxed_service_env, sanitized_command, validate_loopback_http_target,
+    validate_tailscale_guide_url,
 };
 use crate::system::find_tailscale_binary;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DisableTailscaleServeResult {
+    pub disabled: bool,
+    pub already_absent: bool,
+    pub https_port: u16,
+    pub removed_target: Option<String>,
+    pub detail: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TailscalePeer {
@@ -124,10 +135,18 @@ pub fn query_tailscale_status() -> TailscaleStatus {
 }
 
 /// Configures `tailscale serve --bg --https=<port> <loopback_target>` strictly without Funnel.
+/// Guarded by `is_sandboxed_service_env()` (`[LM-TS-2]`) so sandbox/test runs can NEVER mutate
+/// live host Tailscale Serve configuration.
 pub fn configure_tailscale_serve_https(
     https_port: u16,
     local_target: &str,
 ) -> Result<TailscaleStatus, String> {
+    if is_sandboxed_service_env() {
+        return Err(
+            "Live Tailscale Serve configuration is disabled in sandbox/test mode (HYDRA_NO_SERVICE_CTL=1 or sandboxed HOME)"
+                .to_string(),
+        );
+    }
     if https_port == 0 {
         return Err("HTTPS port must be between 1 and 65535".to_string());
     }
@@ -167,6 +186,212 @@ pub fn configure_tailscale_serve_https(
         );
     }
     Ok(updated)
+}
+
+/// Checks whether a Tailscale Serve `Proxy` target string points strictly to the expected
+/// Hydra loopback HTTP upstream (`127.0.0.1`, `localhost`, or `[::1]` on `expected_local_port`).
+pub fn is_expected_hydra_loopback_target(proxy_target: &str, expected_local_port: u16) -> bool {
+    if expected_local_port == 0 {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(proxy_target.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "http"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || (parsed.path() != "" && parsed.path() != "/")
+    {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    is_loopback_host(host) && parsed.port() == Some(expected_local_port)
+}
+
+/// Finds the root (`/`) Tailscale Serve mapping for `<self_dns_name>:<https_port>/`.
+pub fn find_serve_target_for_port(
+    targets: &BTreeMap<String, String>,
+    self_dns_name: &str,
+    https_port: u16,
+) -> Option<(String, String)> {
+    let norm_dns = self_dns_name.trim().trim_end_matches('.').to_ascii_lowercase();
+    let expected_key = format!("{norm_dns}:{https_port}/");
+    let expected_port_only = format!(":{https_port}/");
+
+    for (k, v) in targets {
+        let k_lower = k.trim().to_ascii_lowercase();
+        let norm_key = if let Some((host_port, mount)) = k_lower.split_once('/') {
+            let norm_hp = if let Some((h, p)) = host_port.rsplit_once(':') {
+                format!("{}:{p}", h.trim_end_matches('.'))
+            } else {
+                host_port.to_string()
+            };
+            format!("{norm_hp}/{mount}")
+        } else {
+            k_lower
+        };
+        if (!norm_dns.is_empty() && norm_key == expected_key) || norm_key == expected_port_only {
+            return Some((k.clone(), v.clone()));
+        }
+    }
+    None
+}
+
+/// Precisely disables ONLY the Hydra `--https=<https_port>` Tailscale Serve root mapping (`[LM-TS-1]`, `[LM-TS-2]`):
+/// 1. Enforces `is_sandboxed_service_env()` fail-closed guard on entry.
+/// 2. Inspects `tailscale serve status --json` and verifies `<self_dns_name>:<https_port>/` points
+///    strictly to Hydra's expected loopback target (idempotent no-op if absent; refuses to touch
+///    mappings pointing to other services).
+/// 3. Executes ONLY `tailscale serve --https=<https_port> off` (static argv, zero shell, NEVER resets other routes).
+/// 4. Post-verifies `<self_dns_name>:<https_port>/` is gone; fails closed with manual recovery hint if still present.
+pub fn disable_tailscale_serve_https(
+    https_port: u16,
+    expected_local_port: u16,
+) -> Result<DisableTailscaleServeResult, String> {
+    if is_sandboxed_service_env() {
+        return Err(
+            "Live Tailscale Serve deactivation is disabled in sandbox/test mode (HYDRA_NO_SERVICE_CTL=1 or sandboxed HOME)"
+                .to_string(),
+        );
+    }
+    let bin = find_tailscale_binary();
+    disable_tailscale_serve_https_with_bin(bin.as_deref(), https_port, expected_local_port)
+}
+
+pub(crate) fn disable_tailscale_serve_https_with_bin(
+    tailscale_bin: Option<&Path>,
+    https_port: u16,
+    expected_local_port: u16,
+) -> Result<DisableTailscaleServeResult, String> {
+    if https_port == 0 {
+        return Err("HTTPS port must be between 1 and 65535".to_string());
+    }
+    if expected_local_port == 0 {
+        return Err("Expected local Hub port must be between 1 and 65535".to_string());
+    }
+    let Some(bin) = tailscale_bin else {
+        return Ok(DisableTailscaleServeResult {
+            disabled: false,
+            already_absent: true,
+            https_port,
+            removed_target: None,
+            detail: "Tailscale CLI not installed; no Tailscale Serve route to disable".to_string(),
+        });
+    };
+
+    // Step 2a: Read-only status probe to determine self DNS name & running state.
+    let status_out = sanitized_command(bin)
+        .args(["status", "--json"])
+        .output()
+        .map_err(|e| format!("Failed to execute tailscale status: {e}"))?;
+    if !status_out.status.success() {
+        return Ok(DisableTailscaleServeResult {
+            disabled: false,
+            already_absent: true,
+            https_port,
+            removed_target: None,
+            detail: "Tailscale daemon is not running; no active Tailscale Serve route to disable"
+                .to_string(),
+        });
+    }
+    let ts_status = parse_status_json(&status_out.stdout)?;
+    if !ts_status.running || !ts_status.logged_in {
+        return Ok(DisableTailscaleServeResult {
+            disabled: false,
+            already_absent: true,
+            https_port,
+            removed_target: None,
+            detail: "Tailscale is not logged in/running; no active Tailscale Serve route to disable"
+                .to_string(),
+        });
+    }
+    let self_dns = ts_status
+        .self_node
+        .as_ref()
+        .map(|n| n.dns_name.as_str())
+        .unwrap_or("");
+
+    // Step 2b: Read-only `tailscale serve status --json` inspection & ownership match.
+    let serve_out = sanitized_command(bin)
+        .args(["serve", "status", "--json"])
+        .output()
+        .map_err(|e| format!("Failed to inspect tailscale serve status: {e}"))?;
+    if !serve_out.status.success() {
+        let stderr = String::from_utf8_lossy(&serve_out.stderr).trim().to_string();
+        return Err(format!(
+            "Failed to inspect Tailscale Serve status before disabling --https={https_port}: {stderr}. Run manually: tailscale serve --https={https_port} off"
+        ));
+    }
+    let (_, targets) = parse_serve_status_json(&serve_out.stdout)?;
+    let Some((route_key, proxy_target)) =
+        find_serve_target_for_port(&targets, self_dns, https_port)
+    else {
+        return Ok(DisableTailscaleServeResult {
+            disabled: false,
+            already_absent: true,
+            https_port,
+            removed_target: None,
+            detail: format!("No Tailscale Serve mapping active on --https={https_port}"),
+        });
+    };
+
+    if !is_expected_hydra_loopback_target(&proxy_target, expected_local_port) {
+        return Err(format!(
+            "Refusing to disable Tailscale Serve route '{route_key}': upstream '{proxy_target}' does not match expected Hydra loopback port {expected_local_port}"
+        ));
+    }
+
+    // Step 3: Precise single-port deactivation ONLY (`--https=<port> off`).
+    let https_flag = format!("--https={https_port}");
+    let off_out = sanitized_command(bin)
+        .args(["serve", &https_flag, "off"])
+        .output()
+        .map_err(|e| {
+            format!(
+                "Failed to invoke `tailscale serve --https={https_port} off`: {e}. Run manually: tailscale serve --https={https_port} off"
+            )
+        })?;
+    if !off_out.status.success() {
+        let stderr = String::from_utf8_lossy(&off_out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&off_out.stdout).trim().to_string();
+        let msg = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(format!(
+            "Failed to disable Tailscale Serve mapping on --https={https_port} ({msg}). Run manually: tailscale serve --https={https_port} off"
+        ));
+    }
+
+    // Step 4: Post-verification that the mapping is actually gone (Fail-Closed).
+    let verify_out = sanitized_command(bin)
+        .args(["serve", "status", "--json"])
+        .output()
+        .map_err(|e| {
+            format!(
+                "Failed to verify Tailscale Serve deactivation: {e}. Run manually: tailscale serve --https={https_port} off"
+            )
+        })?;
+    if !verify_out.status.success() {
+        return Err(format!(
+            "Could not verify Tailscale Serve mapping removal on --https={https_port}. Run manually: tailscale serve --https={https_port} off"
+        ));
+    }
+    let (_, after_targets) = parse_serve_status_json(&verify_out.stdout)?;
+    if find_serve_target_for_port(&after_targets, self_dns, https_port).is_some() {
+        return Err(format!(
+            "Tailscale Serve mapping '{route_key}' is still active after deactivation; aborting mode switch. Run manually: tailscale serve --https={https_port} off"
+        ));
+    }
+
+    Ok(DisableTailscaleServeResult {
+        disabled: true,
+        already_absent: false,
+        https_port,
+        removed_target: Some(proxy_target),
+        detail: format!("Disabled Tailscale Serve mapping on --https={https_port}"),
+    })
 }
 
 pub fn parse_status_json(raw: &[u8]) -> Result<TailscaleStatus, String> {
@@ -378,5 +603,118 @@ mod tests {
             Some("https://login.tailscale.com/f/serve?node=n12345abc")
         );
         assert!(extract_tailscale_serve_auth_url("visit https://evil.com/f/serve?node=1").is_none());
+    }
+
+    #[test]
+    fn test_tailscale_serve_mutators_fail_closed_in_sandbox_test_mode() {
+        let cfg_err = configure_tailscale_serve_https(443, "http://127.0.0.1:8080").unwrap_err();
+        assert!(cfg_err.contains("disabled in sandbox/test mode"));
+
+        let dis_err = disable_tailscale_serve_https(443, 8080).unwrap_err();
+        assert!(dis_err.contains("disabled in sandbox/test mode"));
+    }
+
+    #[test]
+    fn test_is_expected_hydra_loopback_target_and_route_matching() {
+        assert!(is_expected_hydra_loopback_target("http://127.0.0.1:8080", 8080));
+        assert!(is_expected_hydra_loopback_target("http://localhost:8080/", 8080));
+        assert!(is_expected_hydra_loopback_target("http://[::1]:8080", 8080));
+
+        assert!(!is_expected_hydra_loopback_target("http://127.0.0.1:9000", 8080));
+        assert!(!is_expected_hydra_loopback_target("http://192.168.1.5:8080", 8080));
+        assert!(!is_expected_hydra_loopback_target("https://127.0.0.1:8080", 8080));
+        assert!(!is_expected_hydra_loopback_target("http://127.0.0.1:8080/api", 8080));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_disable_tailscale_serve_precise_protocol_refuses_foreign_and_verifies_removal() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("hydra-ts-dis-{}-{stamp}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let state_file = dir.join("serve-state.json");
+        let args_log = dir.join("args.log");
+        let mock_ts = dir.join("mock-tailscale");
+
+        let script = format!(
+            r#"#!/bin/sh
+echo "$@" >> "{args_log}"
+if [ "$1" = "status" ] && [ "$2" = "--json" ]; then
+  printf '{{"BackendState":"Running","Self":{{"ID":"s1","HostName":"mac","DNSName":"mac.tail1234.ts.net.","TailscaleIPs":["100.64.0.1"],"OS":"macOS","Online":true}}}}\n'
+  exit 0
+fi
+if [ "$1" = "serve" ] && [ "$2" = "status" ] && [ "$3" = "--json" ]; then
+  cat "{state_file}"
+  exit 0
+fi
+if [ "$1" = "serve" ] && [ "$2" = "--https=443" ] && [ "$3" = "off" ]; then
+  if [ -f "{dir}/fail-off" ]; then
+    echo "permission denied" >&2
+    exit 1
+  fi
+  if [ ! -f "{dir}/keep-route" ]; then
+    printf '{{}}\n' > "{state_file}"
+  fi
+  exit 0
+fi
+echo "unexpected args: $@" >&2
+exit 2
+"#,
+            args_log = args_log.display(),
+            state_file = state_file.display(),
+            dir = dir.display()
+        );
+        fs::write(&mock_ts, script).unwrap();
+        fs::set_permissions(&mock_ts, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // 1. No mapping -> idempotent no-op.
+        fs::write(&state_file, "{}\n").unwrap();
+        let res = disable_tailscale_serve_https_with_bin(Some(&mock_ts), 443, 8080).unwrap();
+        assert!(!res.disabled);
+        assert!(res.already_absent);
+
+        // 2. Foreign upstream mapping (non-Hydra port 3000) -> REFUSED!
+        fs::write(
+            &state_file,
+            r#"{"Web":{"mac.tail1234.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3000"}}}}}"#,
+        )
+        .unwrap();
+        let err = disable_tailscale_serve_https_with_bin(Some(&mock_ts), 443, 8080).unwrap_err();
+        assert!(err.contains("Refusing to disable"));
+
+        // 3. Matching Hydra upstream -> runs ONLY `serve --https=443 off` and post-verifies removal.
+        fs::write(
+            &state_file,
+            r#"{"Web":{"mac.tail1234.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8080"}}}}}"#,
+        )
+        .unwrap();
+        let res = disable_tailscale_serve_https_with_bin(Some(&mock_ts), 443, 8080).unwrap();
+        assert!(res.disabled);
+        assert!(!res.already_absent);
+        assert_eq!(res.removed_target.as_deref(), Some("http://127.0.0.1:8080"));
+        let logged = fs::read_to_string(&args_log).unwrap();
+        assert!(logged.contains("serve --https=443 off"));
+        assert!(!logged.contains("reset"));
+
+        // 4. Post-verification catches lingering route -> Fail-Closed with manual command hint.
+        fs::write(&state_file, r#"{"Web":{"mac.tail1234.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8080"}}}}}"#).unwrap();
+        fs::write(dir.join("keep-route"), "1").unwrap();
+        let still_err = disable_tailscale_serve_https_with_bin(Some(&mock_ts), 443, 8080).unwrap_err();
+        assert!(still_err.contains("tailscale serve --https=443 off"));
+        let _ = fs::remove_file(dir.join("keep-route"));
+
+        // 5. Failed off command -> Fail-Closed with manual command hint.
+        fs::write(dir.join("fail-off"), "1").unwrap();
+        let fail_err = disable_tailscale_serve_https_with_bin(Some(&mock_ts), 443, 8080).unwrap_err();
+        assert!(fail_err.contains("tailscale serve --https=443 off"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
