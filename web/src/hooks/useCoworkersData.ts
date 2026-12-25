@@ -131,6 +131,8 @@ export function useCoworkersData({
     () => initialSchedules ?? []
   );
   const [loadingSchedules, setLoadingSchedules] = useState(false);
+  const workroomSchedulesRef = useRef(workroomSchedules);
+  workroomSchedulesRef.current = workroomSchedules;
 
   const onNeedsBossCountChangeRef = useRef(onNeedsBossCountChange);
   onNeedsBossCountChangeRef.current = onNeedsBossCountChange;
@@ -411,14 +413,19 @@ export function useCoworkersData({
   const applyScheduleUpsert = useCallback(
     (schedule: WorkroomSchedule) => {
       if (selectedWorkroomIdRef.current !== schedule.room_id) return;
-      setWorkroomSchedules((prev) => {
-        const exists = prev.some((s) => s.id === schedule.id);
-        const next = exists
-          ? prev.map((s) => (s.id === schedule.id ? schedule : s))
-          : [...prev, schedule];
-        syncRoomActiveScheduleCount(schedule.room_id, next);
-        return next;
+      const prev = workroomSchedulesRef.current;
+      const exists = prev.some((s) => s.id === schedule.id);
+      const next = exists
+        ? prev.map((s) => (s.id === schedule.id ? schedule : s))
+        : [...prev, schedule];
+      workroomSchedulesRef.current = next;
+      setWorkroomSchedules((cur) => {
+        const curExists = cur.some((s) => s.id === schedule.id);
+        return curExists
+          ? cur.map((s) => (s.id === schedule.id ? schedule : s))
+          : [...cur, schedule];
       });
+      syncRoomActiveScheduleCount(schedule.room_id, next);
     },
     [syncRoomActiveScheduleCount]
   );
@@ -426,11 +433,10 @@ export function useCoworkersData({
   const applyScheduleRemoved = useCallback(
     (roomId: string, scheduleId: string) => {
       if (selectedWorkroomIdRef.current !== roomId) return;
-      setWorkroomSchedules((prev) => {
-        const next = prev.filter((s) => s.id !== scheduleId);
-        syncRoomActiveScheduleCount(roomId, next);
-        return next;
-      });
+      const next = workroomSchedulesRef.current.filter((s) => s.id !== scheduleId);
+      workroomSchedulesRef.current = next;
+      setWorkroomSchedules((cur) => cur.filter((s) => s.id !== scheduleId));
+      syncRoomActiveScheduleCount(roomId, next);
     },
     [syncRoomActiveScheduleCount]
   );

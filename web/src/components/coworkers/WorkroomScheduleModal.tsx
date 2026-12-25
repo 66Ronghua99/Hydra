@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useMemo, useState } from "react";
+import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   AlertTriangle,
@@ -127,27 +127,45 @@ export function WorkroomScheduleModal({
   const [submitting, setSubmitting] = useState(false);
   const [submitErr, setSubmitErr] = useState("");
 
-  // Re-initialize form when modal opens or switches between create / edit targets.
+  const initKey = open ? `${workroom.id}:${schedule?.id ?? "__new__"}` : null;
+  const lastInitKeyRef = useRef<string | null>(initKey);
+  const scheduleRef = useRef(schedule);
+  scheduleRef.current = schedule;
+  const workroomRef = useRef(workroom);
+  workroomRef.current = workroom;
+
+  // Re-initialize form ONLY when modal opens, closes, or switches to a different room/schedule.
+  // Live WS updates that refresh `workroom` / `schedule` object references while the user is
+  // typing keep the same `initKey` and MUST NOT wipe in-progress edits.
   useEffect(() => {
-    if (!open) return;
-    const initCron = schedule?.cron_expr ?? "0 9 * * 1-5";
+    if (!initKey) {
+      lastInitKeyRef.current = null;
+      return;
+    }
+    if (lastInitKeyRef.current === initKey) {
+      return;
+    }
+    lastInitKeyRef.current = initKey;
+    const curSchedule = scheduleRef.current;
+    const curWorkroom = workroomRef.current;
+    const initCron = curSchedule?.cron_expr ?? "0 9 * * 1-5";
     const initTz =
-      schedule?.timezone && schedule.timezone !== "Local"
-        ? schedule.timezone
+      curSchedule?.timezone && curSchedule.timezone !== "Local"
+        ? curSchedule.timezone
         : getBrowserTimezone();
     const opts = buildTimezoneOptions(initTz);
-    setName(schedule?.name ?? "");
+    setName(curSchedule?.name ?? "");
     setCronExpr(initCron);
     setSelectedPreset(matchPresetId(initCron));
     setTimezoneSelect(opts.includes(initTz) ? initTz : CUSTOM_TZ_VALUE);
     setCustomTimezone(opts.includes(initTz) ? "" : initTz);
-    setRecipients(normalizeInitialRecipients(schedule, workroom));
-    setPromptMd(schedule?.prompt_md ?? "");
-    setSkipIfBusy(schedule ? schedule.skip_if_busy : true);
-    setEnabled(schedule ? schedule.enabled : true);
+    setRecipients(normalizeInitialRecipients(curSchedule, curWorkroom));
+    setPromptMd(curSchedule?.prompt_md ?? "");
+    setSkipIfBusy(curSchedule ? curSchedule.skip_if_busy : true);
+    setEnabled(curSchedule ? curSchedule.enabled : true);
     setSubmitting(false);
     setSubmitErr("");
-  }, [open, schedule, workroom]);
+  }, [initKey]);
 
   // Escape closes modal when not submitting.
   useEffect(() => {

@@ -1,6 +1,6 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   EventWorkroomSchedulesUpdated,
   type HydraClient,
@@ -14,11 +14,187 @@ import { WorkroomSchedulesCard } from "./WorkroomSchedulesCard.js";
 import {
   WorkroomScheduleModal,
   toggleScheduleRecipientSelection,
+  type WorkroomScheduleModalProps,
 } from "./WorkroomScheduleModal.js";
 import { RoomFeedMessageCard } from "./RoomFeedMessageCard.js";
 import { WorkroomStageHeader } from "./WorkroomStageHeader.js";
 import { dispatchCoworkersEventFrame } from "../../hooks/coworkersEventDispatch.js";
 import { translate } from "../../i18n/index.js";
+
+const hookState = vi.hoisted(() => ({
+  enabled: false,
+  slots: [] as unknown[],
+  cursor: 0,
+  dirty: false,
+  effects: [] as Array<{
+    deps?: unknown[];
+    fn?: () => void | (() => void);
+    cleanup?: () => void;
+  }>,
+  effectCursor: 0,
+}));
+
+function depsChanged(prev?: unknown[], next?: unknown[]): boolean {
+  if (!prev || !next) return true;
+  if (prev.length !== next.length) return true;
+  for (let i = 0; i < prev.length; i++) {
+    if (!Object.is(prev[i], next[i])) return true;
+  }
+  return false;
+}
+
+vi.mock("react", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("react")>();
+
+  const useState = ((init: unknown) => {
+    if (!hookState.enabled) return actual.useState(init as never);
+    const idx = hookState.cursor++;
+    if (idx >= hookState.slots.length) {
+      hookState.slots.push(
+        typeof init === "function" ? (init as () => unknown)() : init
+      );
+    }
+    const setState = (next: unknown) => {
+      const prev = hookState.slots[idx];
+      const computed =
+        typeof next === "function"
+          ? (next as (prev: unknown) => unknown)(prev)
+          : next;
+      if (!Object.is(prev, computed)) {
+        hookState.slots[idx] = computed;
+        hookState.dirty = true;
+      }
+    };
+    return [hookState.slots[idx], setState];
+  }) as unknown as typeof actual.useState;
+
+  const useRef = ((init: unknown) => {
+    if (!hookState.enabled) return actual.useRef(init as never);
+    const idx = hookState.cursor++;
+    if (idx >= hookState.slots.length) {
+      hookState.slots.push({ current: init });
+    }
+    return hookState.slots[idx];
+  }) as unknown as typeof actual.useRef;
+
+  const useMemo = ((fn: () => unknown, deps?: unknown[]) => {
+    if (!hookState.enabled) return actual.useMemo(fn, deps ?? []);
+    const idx = hookState.cursor++;
+    const prev = hookState.slots[idx] as
+      | { value: unknown; deps?: unknown[] }
+      | undefined;
+    if (!prev || depsChanged(prev.deps, deps)) {
+      const value = fn();
+      hookState.slots[idx] = { value, deps };
+      return value;
+    }
+    return prev.value;
+  }) as unknown as typeof actual.useMemo;
+
+  const useEffect = ((fn: () => void | (() => void), deps?: unknown[]) => {
+    if (!hookState.enabled) return actual.useEffect(fn, deps);
+    const idx = hookState.effectCursor++;
+    const prev = hookState.effects[idx];
+    if (!prev || depsChanged(prev.deps, deps)) {
+      hookState.effects[idx] = { deps, fn, cleanup: prev?.cleanup };
+    }
+  }) as unknown as typeof actual.useEffect;
+
+  const useId = (() => {
+    if (!hookState.enabled) return actual.useId();
+    return "schedule-modal-test-id";
+  }) as typeof actual.useId;
+
+  const useContext = ((ctx: React.Context<unknown>) => {
+    if (!hookState.enabled) return actual.useContext(ctx);
+    return (ctx as unknown as { _currentValue?: unknown })._currentValue;
+  }) as typeof actual.useContext;
+
+  return {
+    ...actual,
+    default: {
+      ...actual,
+      useState,
+      useRef,
+      useMemo,
+      useEffect,
+      useId,
+      useContext,
+    },
+    useState,
+    useRef,
+    useMemo,
+    useEffect,
+    useId,
+    useContext,
+  };
+});
+
+function setHookHarness(enabled: boolean) {
+  hookState.enabled = enabled;
+}
+
+function resetHookHarness() {
+  for (const eff of hookState.effects) {
+    try {
+      eff.cleanup?.();
+    } catch {
+      // ignore
+    }
+  }
+  hookState.slots.length = 0;
+  hookState.effects.length = 0;
+  hookState.cursor = 0;
+  hookState.effectCursor = 0;
+  hookState.dirty = false;
+  setHookHarness(false);
+}
+
+function renderStatefulModal(props: WorkroomScheduleModalProps): React.ReactElement | null {
+  setHookHarness(true);
+  let el: React.ReactElement | null = null;
+  for (let pass = 0; pass < 8; pass += 1) {
+    hookState.cursor = 0;
+    hookState.effectCursor = 0;
+    hookState.dirty = false;
+    el = WorkroomScheduleModal(props) as React.ReactElement | null;
+    for (const eff of hookState.effects) {
+      if (eff.fn) {
+        const fn = eff.fn;
+        eff.fn = undefined;
+        eff.cleanup?.();
+        const nextCleanup = fn();
+        eff.cleanup = typeof nextCleanup === "function" ? nextCleanup : undefined;
+      }
+    }
+    if (!hookState.dirty) break;
+  }
+  return el;
+}
+
+function findElementByTestId(
+  node: React.ReactNode,
+  testId: string
+): React.ReactElement<Record<string, unknown>> | null {
+  if (!node || typeof node !== "object") return null;
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const found = findElementByTestId(child, testId);
+      if (found) return found;
+    }
+    return null;
+  }
+  if (!React.isValidElement(node)) return null;
+  const props = node.props as Record<string, unknown>;
+  if (props["data-testid"] === testId) {
+    return node as React.ReactElement<Record<string, unknown>>;
+  }
+  return findElementByTestId(props.children as React.ReactNode, testId);
+}
+
+afterEach(() => {
+  resetHookHarness();
+});
 
 function makeWorkroom(overrides: Partial<WorkroomSummary> = {}): WorkroomSummary {
   return {
@@ -437,5 +613,105 @@ describe("Workroom Schedules UI & Event Flows", () => {
     expect(dispatchCoworkersEventFrame(otherRoomFrame, "m-1", handlers)).toBe(true);
     expect(schedules).toHaveLength(2);
     expect(rooms.find((r) => r.id === "rm-2")?.active_schedule_count).toBe(0);
+  });
+
+  it("preserves in-progress WorkroomScheduleModal edits across live workroom/schedule object ref churn and re-initializes on close + reopen", () => {
+    const baseRoom = makeWorkroom({ id: "rm-1", message_count: 10 });
+    const baseSchedule = makeSchedule({
+      id: "sch-edit-1",
+      name: "Original Standup",
+      cron_expr: "0 9 * * 1-5",
+      prompt_md: "Original prompt",
+      enabled: true,
+    });
+    const onClose = vi.fn();
+    const onSubmitCreate = vi.fn(async () => ({ ok: true }));
+    const onSubmitUpdate = vi.fn(async () => ({ ok: true }));
+
+    // 1. Open modal in edit mode
+    let tree = renderStatefulModal({
+      open: true,
+      workroom: baseRoom,
+      schedule: baseSchedule,
+      onClose,
+      onSubmitCreate,
+      onSubmitUpdate,
+    });
+
+    const nameEl = findElementByTestId(tree, "schedule-name-input")!;
+    const cronEl = findElementByTestId(tree, "schedule-cron-input")!;
+    const promptEl = findElementByTestId(tree, "schedule-prompt-input")!;
+    const enabledEl = findElementByTestId(tree, "schedule-enabled-checkbox")!;
+    expect(nameEl.props.value).toBe("Original Standup");
+    expect(cronEl.props.value).toBe("0 9 * * 1-5");
+    expect(promptEl.props.value).toBe("Original prompt");
+    expect(enabledEl.props.checked).toBe(true);
+
+    // 2. Simulate user editing name, cronExpr, promptMd, and enabled
+    (nameEl.props.onChange as (e: { target: { value: string } }) => void)({
+      target: { value: "Edited Standup Draft" },
+    });
+    (cronEl.props.onChange as (e: { target: { value: string } }) => void)({
+      target: { value: "*/15 * * * *" },
+    });
+    (promptEl.props.onChange as (e: { target: { value: string } }) => void)({
+      target: { value: "User is actively typing a brand-new prompt..." },
+    });
+    (enabledEl.props.onChange as (e: { target: { checked: boolean } }) => void)({
+      target: { checked: false },
+    });
+
+    // 3. Rerender with brand-new `{ ...workroom }` and `{ ...schedule }` object references
+    //    (simulating live WS `workroom.message` / `workroom.updated` / `workroom.schedules_updated` frames)
+    tree = renderStatefulModal({
+      open: true,
+      workroom: { ...baseRoom, message_count: 11, updated_at: baseRoom.updated_at + 5 },
+      schedule: { ...baseSchedule, run_count: baseSchedule.run_count + 1 },
+      onClose,
+      onSubmitCreate,
+      onSubmitUpdate,
+    });
+
+    expect(findElementByTestId(tree, "schedule-name-input")!.props.value).toBe(
+      "Edited Standup Draft"
+    );
+    expect(findElementByTestId(tree, "schedule-cron-input")!.props.value).toBe("*/15 * * * *");
+    expect(findElementByTestId(tree, "schedule-prompt-input")!.props.value).toBe(
+      "User is actively typing a brand-new prompt..."
+    );
+    expect(findElementByTestId(tree, "schedule-enabled-checkbox")!.props.checked).toBe(false);
+
+    // 4. Close modal -> resets initKey to null
+    tree = renderStatefulModal({
+      open: false,
+      workroom: baseRoom,
+      schedule: baseSchedule,
+      onClose,
+      onSubmitCreate,
+      onSubmitUpdate,
+    });
+    expect(tree).toBeNull();
+
+    // 5. Reopen modal -> re-initializes cleanly from latest schedule props
+    const refreshedSchedule = {
+      ...baseSchedule,
+      name: "Server Updated Standup",
+      prompt_md: "Server prompt",
+      enabled: true,
+    };
+    tree = renderStatefulModal({
+      open: true,
+      workroom: baseRoom,
+      schedule: refreshedSchedule,
+      onClose,
+      onSubmitCreate,
+      onSubmitUpdate,
+    });
+    expect(findElementByTestId(tree, "schedule-name-input")!.props.value).toBe(
+      "Server Updated Standup"
+    );
+    expect(findElementByTestId(tree, "schedule-cron-input")!.props.value).toBe("0 9 * * 1-5");
+    expect(findElementByTestId(tree, "schedule-prompt-input")!.props.value).toBe("Server prompt");
+    expect(findElementByTestId(tree, "schedule-enabled-checkbox")!.props.checked).toBe(true);
   });
 });
