@@ -336,13 +336,179 @@ pub fn update_config_fields(
     read_config_summary(config_path)
 }
 
+/// Pre-flight classification of local `config.yaml` before executing a Local <-> Tailscale
+/// mode switch (`[LM-SWITCH-1]`, `[LM-SWITCH-4]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalAgentSwitchPrecheck {
+    /// No local `config.yaml` exists on this machine (pure Hub host).
+    NoConfig,
+    /// Existing `config.yaml` belongs to this local Hub and passed transport compatibility checks.
+    EligibleLocalAgent,
+    /// Existing `config.yaml` belongs to an unrelated remote Hub (or different loopback tunnel port);
+    /// mode switch MUST NOT overwrite it.
+    UnrelatedRemoteHub(String),
+}
+
+fn check_local_config_ownership(
+    root_map: &Mapping,
+    opts: &LocalHubUrlUpdateOptions<'_>,
+) -> Result<bool, String> {
+    let machine_id = get_str(root_map, "machine_id");
+    if machine_id.is_empty() {
+        return Err(
+            "Refusing to update config.yaml: existing config has empty machine_id".to_string(),
+        );
+    }
+    let existing_pubkey = get_str(root_map, "owner_pubkey");
+    let actual_fp = owner_pubkey_to_fingerprint(&existing_pubkey).ok_or_else(|| {
+        "Refusing to update config.yaml: existing config has missing or invalid owner_pubkey"
+            .to_string()
+    })?;
+
+    // 1. Cryptographic owner fingerprint check when local hub.db fingerprint is known.
+    if let Some(expected_fp) = opts
+        .expected_owner_fingerprint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(actual_fp.eq_ignore_ascii_case(expected_fp));
+    }
+
+    // 2. Strict URL ownership check when cryptographic fingerprint was not supplied:
+    //    NEVER wildcard arbitrary loopback ports (e.g., SSH-tunneled remote Hub on 127.0.0.1:9999).
+    let existing_url = get_str(root_map, "hub_url");
+    if existing_url.is_empty() {
+        return Err(
+            "Refusing to update config.yaml: existing config has empty hub_url".to_string(),
+        );
+    }
+    let existing_origin = normalize_hub_origin(&existing_url)
+        .map_err(|e| format!("Existing config.yaml has invalid hub_url: {e}"))?;
+
+    let existing_loopback_port = extract_loopback_http_port(&existing_origin);
+    let matches_expected_local_port = existing_loopback_port
+        .zip(opts.expected_local_port)
+        .map(|(p, exp)| p == exp)
+        .unwrap_or(false);
+
+    let matches_self_ts = opts
+        .expected_tailscale_dns_name
+        .map(|dns| dns.trim().trim_end_matches('.').to_ascii_lowercase())
+        .filter(|dns| !dns.is_empty())
+        .and_then(|dns| {
+            Url::parse(&existing_origin).ok().map(|u| {
+                u.scheme() == "https"
+                    && u.host_str()
+                        .unwrap_or("")
+                        .trim_end_matches('.')
+                        .eq_ignore_ascii_case(&dns)
+            })
+        })
+        .unwrap_or(false);
+
+    let matches_prev = opts.previous_local_hub_urls.iter().any(|prev| {
+        if let Ok(prev_origin) = normalize_hub_origin(prev) {
+            if prev_origin == existing_origin {
+                return true;
+            }
+            if let (Some(p1), Some(p2)) = (
+                existing_loopback_port,
+                extract_loopback_http_port(&prev_origin),
+            ) {
+                return p1 == p2;
+            }
+        }
+        false
+    });
+
+    Ok(matches_expected_local_port || matches_self_ts || matches_prev)
+}
+
+fn check_local_mode_transport_compatibility(
+    root_map: &Mapping,
+    target_mode: HubNetworkMode,
+) -> Result<(), String> {
+    if target_mode == HubNetworkMode::Local {
+        if let Some(Value::Mapping(ht)) = root_map.get(Value::String("hub_transport".to_string())) {
+            let mode = get_str(ht, "mode");
+            if !mode.is_empty() && !mode.eq_ignore_ascii_case("direct") {
+                return Err(format!(
+                    "Refusing to switch local agent to loopback mode while hub_transport.mode is '{mode}' (expected direct)"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Read-only pre-flight check invoked BEFORE mutating Tailscale Serve or restarting Hub during
+/// mode switches (`[LM-SWITCH-1]`, `[LM-SWITCH-4]`):
+/// - Returns `Ok(NoConfig)` if `config.yaml` does not exist.
+/// - Returns `Ok(UnrelatedRemoteHub(origin))` if `config.yaml` belongs to another Hub (caller
+///   MUST skip overwriting `config.yaml` without aborting the Hub switch mid-flight).
+/// - Returns `Err(...)` BEFORE any side effects if `config.yaml` is symlinked/malformed or
+///   belongs to this Hub with an incompatible `hub_transport.mode` (`proxy`/`tailscale_uds`)
+///   when switching to `Local`.
+pub fn precheck_local_agent_for_switch(
+    config_path: &Path,
+    opts: &LocalHubUrlUpdateOptions<'_>,
+) -> Result<LocalAgentSwitchPrecheck, String> {
+    if !opts.hub_db_initialized {
+        return Err(
+            "Refusing to switch agent hub_url: local Hub database is not initialized".to_string(),
+        );
+    }
+    let meta = match fs::symlink_metadata(config_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LocalAgentSwitchPrecheck::NoConfig);
+        }
+        Err(e) => return Err(format!("Inspect config '{}': {e}", config_path.display())),
+    };
+    if is_reparse_or_symlink(&meta) {
+        return Err(format!(
+            "Refusing to modify symlink or reparse config file '{}'",
+            config_path.display()
+        ));
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "Config path '{}' is not a regular file",
+            config_path.display()
+        ));
+    }
+
+    let raw = fs::read_to_string(config_path)
+        .map_err(|e| format!("Read config '{}': {e}", config_path.display()))?;
+    let parsed: Value = serde_yaml::from_str(&raw)
+        .map_err(|e| format!("Parse YAML config '{}': {e}", config_path.display()))?;
+    let root_map = match parsed {
+        Value::Mapping(m) => m,
+        _ => {
+            return Err(
+                "Invalid config.yaml: top-level value must be a YAML mapping".to_string(),
+            );
+        }
+    };
+
+    let owned = check_local_config_ownership(&root_map, opts)?;
+    if !owned {
+        let existing_url = get_str(&root_map, "hub_url");
+        let existing_origin = normalize_hub_origin(&existing_url).unwrap_or(existing_url);
+        return Ok(LocalAgentSwitchPrecheck::UnrelatedRemoteHub(existing_origin));
+    }
+
+    check_local_mode_transport_compatibility(&root_map, opts.target_mode)?;
+    Ok(LocalAgentSwitchPrecheck::EligibleLocalAgent)
+}
+
 /// Controlled internal-only `hub_url` update for Local <-> Tailscale mode switches and same-Hub
 /// local setup resume (`[LM-SWITCH-1..3]`).
 ///
 /// Enforces:
 /// 1. Local `hub.db` MUST be initialized (`opts.hub_db_initialized == true`).
-/// 2. Ownership verification: refuses to hijack a `config.yaml` belonging to an unrelated remote Hub
-///    (verifies `owner_pubkey` fingerprint when supplied, and checks existing `hub_url` ownership).
+/// 2. Ownership verification: requires non-empty `machine_id` and valid `owner_pubkey`; refuses
+///    to hijack a `config.yaml` belonging to an unrelated remote Hub or different loopback port.
 /// 3. Strict target URL + `hub_transport` validation (local mode requires `http://127.0.0.1:<port>`
 ///    with `1024..=65535` and rejects non-`direct` `hub_transport.mode` such as `proxy`/`tailscale_uds`;
 ///    tailscale mode requires `https://<self_dns_name>[:port]`).
@@ -434,76 +600,15 @@ pub fn update_local_agent_hub_url(
         }
     };
 
-    // 1. Cryptographic owner fingerprint check when local hub.db fingerprint is known.
-    let mut ownership_verified_by_pubkey = false;
-    if let Some(expected_fp) = opts
-        .expected_owner_fingerprint
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let existing_pubkey = get_str(&root_map, "owner_pubkey");
-        let actual_fp = owner_pubkey_to_fingerprint(&existing_pubkey).ok_or_else(|| {
-            "Refusing to update config.yaml: existing config has missing or invalid owner_pubkey"
-                .to_string()
-        })?;
-        if !actual_fp.eq_ignore_ascii_case(expected_fp) {
-            return Err(format!(
-                "Refusing to overwrite config.yaml: existing worker belongs to a different Hub (owner fingerprint mismatch: config={actual_fp}, local_hub={expected_fp})"
-            ));
-        }
-        ownership_verified_by_pubkey = true;
-    }
-
-    // 2. Existing hub_url ownership verification when cryptographic check was not supplied.
-    if !ownership_verified_by_pubkey {
+    let owned = check_local_config_ownership(&root_map, opts)?;
+    if !owned {
         let existing_url = get_str(&root_map, "hub_url");
-        if existing_url.is_empty() {
-            return Err(
-                "Refusing to update config.yaml: existing config has empty hub_url".to_string(),
-            );
-        }
-        let existing_origin = normalize_hub_origin(&existing_url)
-            .map_err(|e| format!("Existing config.yaml has invalid hub_url: {e}"))?;
-
-        let is_loopback = extract_loopback_http_port(&existing_origin).is_some();
-        let matches_self_ts = opts
-            .expected_tailscale_dns_name
-            .map(|dns| dns.trim().trim_end_matches('.').to_ascii_lowercase())
-            .filter(|dns| !dns.is_empty())
-            .and_then(|dns| {
-                Url::parse(&existing_origin).ok().map(|u| {
-                    u.scheme() == "https"
-                        && u.host_str()
-                            .unwrap_or("")
-                            .trim_end_matches('.')
-                            .eq_ignore_ascii_case(&dns)
-                })
-            })
-            .unwrap_or(false);
-        let matches_prev = opts.previous_local_hub_urls.iter().any(|prev| {
-            normalize_hub_origin(prev)
-                .map(|p| p == existing_origin)
-                .unwrap_or(false)
-        });
-
-        if !is_loopback && !matches_self_ts && !matches_prev {
-            return Err(format!(
-                "Refusing to overwrite config.yaml: existing worker points to an unrelated remote Hub ('{existing_origin}')"
-            ));
-        }
+        return Err(format!(
+            "Refusing to overwrite config.yaml: existing worker belongs to an unrelated Hub ('{existing_url}')"
+        ));
     }
 
-    // 3. Enforce hub_transport consistency for Local loopback mode ([LM-SWITCH-2]).
-    if opts.target_mode == HubNetworkMode::Local {
-        if let Some(Value::Mapping(ht)) = root_map.get(Value::String("hub_transport".to_string())) {
-            let mode = get_str(ht, "mode");
-            if !mode.is_empty() && !mode.eq_ignore_ascii_case("direct") {
-                return Err(format!(
-                    "Refusing to switch local agent to loopback mode while hub_transport.mode is '{mode}' (expected direct)"
-                ));
-            }
-        }
-    }
+    check_local_mode_transport_compatibility(&root_map, opts.target_mode)?;
 
     root_map.insert(
         Value::String("hub_url".to_string()),
@@ -872,21 +977,64 @@ custom_secret_policy:
             );
         }
 
-        // 5. Switch Local -> Tailscale rejects mismatched DNS host, accepts matching self DNS.
+        // 5. Switch Local -> Tailscale rejects mismatched DNS host, accepts matching self DNS when local port matches.
         assert!(update_local_agent_hub_url(
             &cfg_path,
             &LocalHubUrlUpdateOptions {
                 target_mode: HubNetworkMode::Tailscale,
                 target_url: "https://spoofed.tail1234.ts.net",
                 hub_db_initialized: true,
-                expected_local_port: None,
+                expected_local_port: Some(8085),
                 expected_tailscale_dns_name: Some("my-hub.tail1234.ts.net"),
                 expected_owner_fingerprint: None,
-                previous_local_hub_urls: &[],
+                previous_local_hub_urls: &["http://127.0.0.1:8085"],
                 allowed_roots: None,
             }
         )
         .is_err());
+
+        // 5b. Reject different-port loopback tunnel (e.g. SSH-forwarded remote Hub on 127.0.0.1:9999) ([MF-1]).
+        let tunnel_yaml = format!(
+            "hub_url: http://127.0.0.1:9999\nmachine_id: m-tunnel\nowner_pubkey: {b64_pubkey}\nmode: control\n"
+        );
+        let tunnel_cfg = cfg_dir.join("tunnel.yaml");
+        fs::write(&tunnel_cfg, &tunnel_yaml).unwrap();
+        let tunnel_opts = LocalHubUrlUpdateOptions {
+            target_mode: HubNetworkMode::Tailscale,
+            target_url: "https://my-hub.tail1234.ts.net",
+            hub_db_initialized: true,
+            expected_local_port: Some(8080),
+            expected_tailscale_dns_name: Some("my-hub.tail1234.ts.net"),
+            expected_owner_fingerprint: None,
+            previous_local_hub_urls: &["http://127.0.0.1:8080"],
+            allowed_roots: None,
+        };
+        assert_eq!(
+            precheck_local_agent_for_switch(&tunnel_cfg, &tunnel_opts).unwrap(),
+            LocalAgentSwitchPrecheck::UnrelatedRemoteHub("http://127.0.0.1:9999".to_string())
+        );
+        assert!(update_local_agent_hub_url(&tunnel_cfg, &tunnel_opts).is_err());
+
+        // 5c. Reject empty machine_id or empty owner_pubkey ([MF-1]).
+        for broken in [
+            format!("hub_url: http://127.0.0.1:8080\nowner_pubkey: {b64_pubkey}\n"),
+            "hub_url: http://127.0.0.1:8080\nmachine_id: m1\n".to_string(),
+        ] {
+            let broken_cfg = cfg_dir.join("broken.yaml");
+            fs::write(&broken_cfg, broken).unwrap();
+            let opts = LocalHubUrlUpdateOptions {
+                target_mode: HubNetworkMode::Tailscale,
+                target_url: "https://my-hub.tail1234.ts.net",
+                hub_db_initialized: true,
+                expected_local_port: Some(8080),
+                expected_tailscale_dns_name: Some("my-hub.tail1234.ts.net"),
+                expected_owner_fingerprint: None,
+                previous_local_hub_urls: &["http://127.0.0.1:8080"],
+                allowed_roots: None,
+            };
+            assert!(precheck_local_agent_for_switch(&broken_cfg, &opts).is_err());
+            assert!(update_local_agent_hub_url(&broken_cfg, &opts).is_err());
+        }
 
         let switched_ts = update_local_agent_hub_url(
             &cfg_path,
@@ -894,10 +1042,10 @@ custom_secret_policy:
                 target_mode: HubNetworkMode::Tailscale,
                 target_url: "https://my-hub.tail1234.ts.net",
                 hub_db_initialized: true,
-                expected_local_port: None,
+                expected_local_port: Some(8085),
                 expected_tailscale_dns_name: Some("my-hub.tail1234.ts.net"),
                 expected_owner_fingerprint: None,
-                previous_local_hub_urls: &[],
+                previous_local_hub_urls: &["http://127.0.0.1:8085"],
                 allowed_roots: None,
             },
         )

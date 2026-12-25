@@ -14,6 +14,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -29,6 +31,11 @@ use crate::system::{control_user_service, query_user_service_status};
 
 pub const VERSION_PROBE_TIMEOUT_SECS: u64 = 5;
 pub const MAX_VERSION_STDOUT_BYTES: usize = 4 * 1024;
+
+/// Serializes concurrent startup auto-staging, manual `stage_bundled_binaries` IPC,
+/// and `setup_local_standalone` calls to prevent `O_CREAT|O_EXCL` / `rename` races (`[MF-3]`).
+static STAGE_BINARIES_LOCK: Mutex<()> = Mutex::new(());
+static STAGE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BundledBinaryKind {
@@ -594,7 +601,11 @@ fn atomic_stage_unix_binary(src: &Path, dest_dir: &Path, name: &str) -> Result<P
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp_path = dest_dir.join(format!(".{name}.tmp.{}.{stamp}", std::process::id()));
+    let seq = STAGE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dest_dir.join(format!(
+        ".{name}.tmp.{}.{stamp}.{seq}",
+        std::process::id()
+    ));
 
     let mut reader = File::open(src)
         .map_err(|e| format!("Open bundled binary '{}': {e}", src.display()))?;
@@ -658,6 +669,9 @@ pub fn stage_bundled_binaries_in(
     force_sync: bool,
     is_windows: bool,
 ) -> Result<StageBundledBinariesResult, String> {
+    let _guard = STAGE_BINARIES_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let platform = if is_windows {
         "windows".to_string()
     } else {
@@ -917,9 +931,12 @@ pub fn inspect_bundled_binaries_readonly(hydra_dir: &Path) -> (bool, Vec<StagedB
                 } else {
                     bin_dir.join(name)
                 };
+                let dest_regular = fs::symlink_metadata(&dest)
+                    .map(|m| !is_reparse_or_symlink(&m) && m.is_file())
+                    .unwrap_or(false);
                 let action = if cfg!(windows) {
                     "bundled_direct"
-                } else if dest.is_file() {
+                } else if dest_regular {
                     "staged"
                 } else {
                     "pending_stage"
@@ -1181,6 +1198,22 @@ mod tests {
 
         // 6. Windows v1 rejects HydraCli sidecar resolution.
         assert!(resolve_bundled_binary_in_dir(&bundled, BundledBinaryKind::HydraCli, true).is_err());
+
+        // 7. Concurrent staging threads serialize cleanly with monotonic temp names ([MF-3]).
+        let _ = fs::remove_file(bin_dir.join("hydra"));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let b = bundled.clone();
+            let h = hydra_dir.clone();
+            handles.push(std::thread::spawn(move || {
+                stage_bundled_binaries_in(&b, &h, true, false)
+            }));
+        }
+        for h in handles {
+            let r = h.join().unwrap().unwrap();
+            assert!(r.bundled_available);
+            assert_eq!(r.items.len(), 3);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

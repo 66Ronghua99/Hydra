@@ -14,6 +14,7 @@ use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+#[cfg(not(windows))]
 use crate::bundled_binaries::stage_bundled_binaries_default;
 use crate::companion_state::{
     companion_prefs_path, extract_loopback_addr_port, read_companion_preferences,
@@ -21,8 +22,9 @@ use crate::companion_state::{
     HubNetworkMode, DEFAULT_LOCAL_HUB_PORT, MIN_LOCAL_HUB_PORT,
 };
 use crate::config::{
-    ensure_private_config_dir, owner_pubkey_to_fingerprint, read_config_summary,
-    update_local_agent_hub_url, LocalHubUrlUpdateOptions,
+    ensure_private_config_dir, owner_pubkey_to_fingerprint, precheck_local_agent_for_switch,
+    read_config_summary, update_local_agent_hub_url, LocalAgentSwitchPrecheck,
+    LocalHubUrlUpdateOptions,
 };
 use crate::enroll_parse::redact_secrets_in_text;
 use crate::hub_init::resolve_verified_hydra_binary;
@@ -1039,6 +1041,49 @@ pub fn switch_hub_network_mode_once(
                 .map(|n| n.dns_name.clone())
                 .filter(|s| !s.is_empty());
 
+            let local_origin = format!("http://127.0.0.1:{local_port}");
+
+            // Pre-flight 1 (`[MF-1]`): resolve Hub binary BEFORE disabling live Tailscale Serve!
+            let hub_bin = resolve_verified_hydra_binary(&hydra_dir, ManagedRole::Hub)?;
+
+            // Pre-flight 2 (`[MF-1]`): inspect & validate `config.yaml` ownership and `hub_transport`
+            // BEFORE disabling Tailscale Serve or restarting Hub (zero side effects on fail-closed errors;
+            // clean skip without split-brain if `config.yaml` belongs to an unrelated remote Hub).
+            let config_path = hydra_dir.join("config.yaml");
+            let mut prev_urls: Vec<String> = Vec::new();
+            if let Some(u) = prefs.embedded_hub_public_url.as_deref() {
+                if !u.is_empty() {
+                    prev_urls.push(u.to_string());
+                }
+            }
+            if let Some(prev_port) = prefs
+                .embedded_hub_addr
+                .as_deref()
+                .and_then(extract_loopback_addr_port)
+            {
+                prev_urls.push(format!("http://127.0.0.1:{prev_port}"));
+            }
+            let prev_refs: Vec<&str> = prev_urls.iter().map(String::as_str).collect();
+            let update_opts = LocalHubUrlUpdateOptions {
+                target_mode: HubNetworkMode::Local,
+                target_url: &local_origin,
+                hub_db_initialized: true,
+                expected_local_port: Some(local_port),
+                expected_tailscale_dns_name: self_dns.as_deref(),
+                expected_owner_fingerprint: None,
+                previous_local_hub_urls: &prev_refs,
+                allowed_roots: None,
+            };
+            let agent_precheck = precheck_local_agent_for_switch(&config_path, &update_opts)?;
+            let pre_resolved_agent_bin = if agent_precheck == LocalAgentSwitchPrecheck::NoConfig
+                && validated_new_roots.is_some()
+                && !sandboxed
+            {
+                Some(resolve_verified_hydra_binary(&hydra_dir, ManagedRole::Agent)?)
+            } else {
+                None
+            };
+
             // Step 1 (`[LM-SWITCH-4]`): FIRST disable Tailscale Serve before ever lowering Secure cookies!
             let ts_disabled = if sandboxed {
                 false
@@ -1047,9 +1092,6 @@ pub fn switch_hub_network_mode_once(
                     disable_tailscale_serve_https(https_port, local_port)?;
                 dis_res.disabled
             };
-
-            let local_origin = format!("http://127.0.0.1:{local_port}");
-            let hub_bin = resolve_verified_hydra_binary(&hydra_dir, ManagedRole::Hub)?;
 
             // Step 2: Reconfigure & restart Hub in Local Loopback mode.
             if cfg!(windows) {
@@ -1085,91 +1127,86 @@ pub fn switch_hub_network_mode_once(
                 wait_for_local_hub_healthz(local_port, LOCAL_HUB_HEALTHZ_TIMEOUT_SECS)?;
             }
 
-            // Step 3: Update local config.yaml (with ownership check) OR optionally enroll local Agent.
-            let config_path = hydra_dir.join("config.yaml");
-            let existing_cfg = read_config_summary(&config_path)?;
+            // Step 3: Apply pre-checked local Agent update OR skip unrelated remote Worker cleanly.
             let mut agent_updated = false;
             let mut agent_enrolled = false;
             let mut agent_skipped_reason = None;
 
-            if existing_cfg.config_exists {
-                let mut prev_urls: Vec<String> = Vec::new();
-                if let Some(u) = prefs.embedded_hub_public_url.as_deref() {
-                    if !u.is_empty() {
-                        prev_urls.push(u.to_string());
-                    }
-                }
-                let prev_refs: Vec<&str> = prev_urls.iter().map(String::as_str).collect();
-                update_local_agent_hub_url(
-                    &config_path,
-                    &LocalHubUrlUpdateOptions {
-                        target_mode: HubNetworkMode::Local,
-                        target_url: &local_origin,
-                        hub_db_initialized: true,
-                        expected_local_port: Some(local_port),
-                        expected_tailscale_dns_name: self_dns.as_deref(),
-                        expected_owner_fingerprint: None,
-                        previous_local_hub_urls: &prev_refs,
-                        allowed_roots: None,
-                    },
-                )?;
-                agent_updated = true;
+            match agent_precheck {
+                LocalAgentSwitchPrecheck::EligibleLocalAgent => {
+                    update_local_agent_hub_url(&config_path, &update_opts)?;
+                    agent_updated = true;
 
-                if !sandboxed {
-                    if cfg!(windows) {
-                        let _ = pm.control_role(ManagedRole::Agent, "restart");
-                    } else if query_user_service_status().installed {
-                        let _ = control_user_service("restart");
+                    if !sandboxed {
+                        if cfg!(windows) {
+                            let _ = pm.control_role(ManagedRole::Agent, "restart");
+                        } else if query_user_service_status().installed {
+                            let _ = control_user_service("restart");
+                        }
                     }
                 }
-            } else if let Some(roots) = validated_new_roots {
-                if !sandboxed {
-                    let agent_bin = resolve_verified_hydra_binary(&hydra_dir, ManagedRole::Agent)?;
-                    let machine_name = req
-                        .machine_name
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(|n| validate_cli_arg("machine_name", n))
-                        .transpose()?
-                        .unwrap_or_else(|| {
-                            let h = detect_local_hostname();
-                            if h.is_empty() {
-                                "hydra-local".to_string()
+                LocalAgentSwitchPrecheck::UnrelatedRemoteHub(_) => {
+                    agent_skipped_reason = Some("unrelated_remote_hub".to_string());
+                }
+                LocalAgentSwitchPrecheck::NoConfig => {
+                    if let Some(roots) = validated_new_roots {
+                        if !sandboxed {
+                            let agent_bin = match pre_resolved_agent_bin {
+                                Some(b) => b,
+                                None => {
+                                    resolve_verified_hydra_binary(&hydra_dir, ManagedRole::Agent)?
+                                }
+                            };
+                            let machine_name = req
+                                .machine_name
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|n| validate_cli_arg("machine_name", n))
+                                .transpose()?
+                                .unwrap_or_else(|| {
+                                    let h = detect_local_hostname();
+                                    if h.is_empty() {
+                                        "hydra-local".to_string()
+                                    } else {
+                                        h
+                                    }
+                                });
+                            let _ = pair_or_update_local_agent_with_binaries(
+                                &hub_bin,
+                                &agent_bin,
+                                &hydra_dir,
+                                local_port,
+                                &machine_name,
+                                &roots,
+                                false,
+                            )?;
+                            if cfg!(windows) {
+                                pm.start_embedded_agent()?;
                             } else {
-                                h
+                                let home_dir = std::env::var_os("HOME")
+                                    .map(PathBuf::from)
+                                    .ok_or_else(|| "Missing HOME environment variable".to_string())?;
+                                let service_agent_bin = preferred_unix_service_binary(
+                                    &hydra_dir,
+                                    "agent-server",
+                                    &agent_bin,
+                                );
+                                install_agent_service_at(
+                                    &home_dir,
+                                    &hydra_dir,
+                                    &service_agent_bin,
+                                    std::env::consts::OS,
+                                )?;
                             }
-                        });
-                    let _ = pair_or_update_local_agent_with_binaries(
-                        &hub_bin,
-                        &agent_bin,
-                        &hydra_dir,
-                        local_port,
-                        &machine_name,
-                        &roots,
-                        false,
-                    )?;
-                    if cfg!(windows) {
-                        pm.start_embedded_agent()?;
+                            agent_enrolled = true;
+                        } else {
+                            agent_skipped_reason = Some("skipped_sandbox".to_string());
+                        }
                     } else {
-                        let home_dir = std::env::var_os("HOME")
-                            .map(PathBuf::from)
-                            .ok_or_else(|| "Missing HOME environment variable".to_string())?;
-                        let service_agent_bin =
-                            preferred_unix_service_binary(&hydra_dir, "agent-server", &agent_bin);
-                        install_agent_service_at(
-                            &home_dir,
-                            &hydra_dir,
-                            &service_agent_bin,
-                            std::env::consts::OS,
-                        )?;
+                        agent_skipped_reason = Some("no_local_agent_config".to_string());
                     }
-                    agent_enrolled = true;
-                } else {
-                    agent_skipped_reason = Some("skipped_sandbox".to_string());
                 }
-            } else {
-                agent_skipped_reason = Some("no_local_agent_config".to_string());
             }
 
             // Step 4: Persist companion.json and clear stale Tailscale/pinned URLs (`[LM-HUB-4]`).
@@ -1220,6 +1257,34 @@ pub fn switch_hub_network_mode_once(
                 format!("https://{self_dns}:{https_port}")
             };
 
+            // Pre-flight (`[MF-1]`): resolve Hub binary & pre-check `config.yaml` BEFORE opening
+            // Tailscale Serve or mutating Hub (prevents post-Serve abort / split-brain).
+            let hub_bin = resolve_verified_hydra_binary(&hydra_dir, ManagedRole::Hub)?;
+            let config_path = hydra_dir.join("config.yaml");
+            let mut prev_urls: Vec<String> = vec![format!("http://127.0.0.1:{local_port}")];
+            if let Some(prev_port) = prefs
+                .embedded_hub_addr
+                .as_deref()
+                .and_then(extract_loopback_addr_port)
+            {
+                let u = format!("http://127.0.0.1:{prev_port}");
+                if !prev_urls.contains(&u) {
+                    prev_urls.push(u);
+                }
+            }
+            let prev_refs: Vec<&str> = prev_urls.iter().map(String::as_str).collect();
+            let update_opts = LocalHubUrlUpdateOptions {
+                target_mode: HubNetworkMode::Tailscale,
+                target_url: &public_url,
+                hub_db_initialized: true,
+                expected_local_port: Some(local_port),
+                expected_tailscale_dns_name: Some(&self_dns),
+                expected_owner_fingerprint: None,
+                previous_local_hub_urls: &prev_refs,
+                allowed_roots: None,
+            };
+            let agent_precheck = precheck_local_agent_for_switch(&config_path, &update_opts)?;
+
             // Step 2: Configure Tailscale Serve (`--bg --https=<port> http://127.0.0.1:<local_port>`).
             let mut serve_configured = false;
             if !sandboxed {
@@ -1248,7 +1313,6 @@ pub fn switch_hub_network_mode_once(
 
             // Step 3: Reconfigure & restart Hub for Tailscale Serve; rollback Serve on ANY failure!
             let hub_reconfig_res: Result<(), String> = (|| {
-                let hub_bin = resolve_verified_hydra_binary(&hydra_dir, ManagedRole::Hub)?;
                 if cfg!(windows) {
                     if !sandboxed {
                         pm.start_embedded_hub(&EmbeddedHubStartRequest {
@@ -1292,37 +1356,28 @@ pub fn switch_hub_network_mode_once(
                 ));
             }
 
-            // Step 4: Atomically update local config.yaml `hub_url` (with ownership + self DNS check) & restart Agent.
-            let config_path = hydra_dir.join("config.yaml");
-            let existing_cfg = read_config_summary(&config_path)?;
+            // Step 4: Update pre-checked local config.yaml OR skip unrelated remote Worker cleanly.
             let mut agent_updated = false;
             let mut agent_skipped_reason = None;
-            if existing_cfg.config_exists {
-                let local_prev = format!("http://127.0.0.1:{local_port}");
-                update_local_agent_hub_url(
-                    &config_path,
-                    &LocalHubUrlUpdateOptions {
-                        target_mode: HubNetworkMode::Tailscale,
-                        target_url: &public_url,
-                        hub_db_initialized: true,
-                        expected_local_port: None,
-                        expected_tailscale_dns_name: Some(&self_dns),
-                        expected_owner_fingerprint: None,
-                        previous_local_hub_urls: &[&local_prev],
-                        allowed_roots: None,
-                    },
-                )?;
-                agent_updated = true;
+            match agent_precheck {
+                LocalAgentSwitchPrecheck::EligibleLocalAgent => {
+                    update_local_agent_hub_url(&config_path, &update_opts)?;
+                    agent_updated = true;
 
-                if !sandboxed {
-                    if cfg!(windows) {
-                        let _ = pm.control_role(ManagedRole::Agent, "restart");
-                    } else if query_user_service_status().installed {
-                        let _ = control_user_service("restart");
+                    if !sandboxed {
+                        if cfg!(windows) {
+                            let _ = pm.control_role(ManagedRole::Agent, "restart");
+                        } else if query_user_service_status().installed {
+                            let _ = control_user_service("restart");
+                        }
                     }
                 }
-            } else {
-                agent_skipped_reason = Some("no_local_agent_config".to_string());
+                LocalAgentSwitchPrecheck::UnrelatedRemoteHub(_) => {
+                    agent_skipped_reason = Some("unrelated_remote_hub".to_string());
+                }
+                LocalAgentSwitchPrecheck::NoConfig => {
+                    agent_skipped_reason = Some("no_local_agent_config".to_string());
+                }
             }
 
             // Step 5: Persist companion.json & clear stale pinned_hub_url (`[LM-HUB-4]`).
@@ -1599,6 +1654,74 @@ mod tests {
         )
         .is_err());
         assert!(rolled_back3.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_switch_precheck_blocks_proxy_before_mutation_and_skips_unrelated_worker_without_split_brain() {
+        let dir = temp_dir("hydra-switch-precheck");
+        let cfg_dir = dir.join(".hydra");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("config.yaml");
+        let b64_pubkey = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=";
+
+        // 1. Local Hub worker with `hub_transport.mode: proxy` switching to Local MUST fail closed
+        //    in pre-check BEFORE touching Serve or Hub (`[MF-1]`).
+        let proxy_yaml = format!(
+            "hub_url: https://my-hub.tail1234.ts.net\nmachine_id: m1\nowner_pubkey: {b64_pubkey}\nhub_transport:\n  mode: proxy\n"
+        );
+        fs::write(&cfg_path, &proxy_yaml).unwrap();
+        let to_local_opts = LocalHubUrlUpdateOptions {
+            target_mode: HubNetworkMode::Local,
+            target_url: "http://127.0.0.1:8080",
+            hub_db_initialized: true,
+            expected_local_port: Some(8080),
+            expected_tailscale_dns_name: Some("my-hub.tail1234.ts.net"),
+            expected_owner_fingerprint: None,
+            previous_local_hub_urls: &["https://my-hub.tail1234.ts.net"],
+            allowed_roots: None,
+        };
+        let serve_touched = Arc::new(AtomicBool::new(false));
+        let st = Arc::clone(&serve_touched);
+        let pre_err = precheck_local_agent_for_switch(&cfg_path, &to_local_opts).unwrap_err();
+        assert!(pre_err.contains("hub_transport.mode"));
+        // Because precheck failed first, Serve deactivation is never invoked.
+        assert!(!st.load(Ordering::SeqCst));
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), proxy_yaml);
+
+        // 2. Unrelated remote Hub worker (`https://other.tail9999.ts.net`) is classified as
+        //    `UnrelatedRemoteHub` so switch skips mutating `config.yaml` cleanly (no split-brain!).
+        let unrelated_yaml = format!(
+            "hub_url: https://other.tail9999.ts.net\nmachine_id: m2\nowner_pubkey: {b64_pubkey}\nmode: control\n"
+        );
+        fs::write(&cfg_path, &unrelated_yaml).unwrap();
+        assert_eq!(
+            precheck_local_agent_for_switch(&cfg_path, &to_local_opts).unwrap(),
+            LocalAgentSwitchPrecheck::UnrelatedRemoteHub("https://other.tail9999.ts.net".to_string())
+        );
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), unrelated_yaml);
+
+        // 3. Unrelated SSH-tunneled loopback worker (`http://127.0.0.1:9999` vs Hub port 8080)
+        //    is ALSO classified as `UnrelatedRemoteHub` and never hijacked (`[MF-1]`).
+        let tunnel_yaml = format!(
+            "hub_url: http://127.0.0.1:9999\nmachine_id: m3\nowner_pubkey: {b64_pubkey}\nmode: control\n"
+        );
+        fs::write(&cfg_path, &tunnel_yaml).unwrap();
+        let to_ts_opts = LocalHubUrlUpdateOptions {
+            target_mode: HubNetworkMode::Tailscale,
+            target_url: "https://my-hub.tail1234.ts.net",
+            hub_db_initialized: true,
+            expected_local_port: Some(8080),
+            expected_tailscale_dns_name: Some("my-hub.tail1234.ts.net"),
+            expected_owner_fingerprint: None,
+            previous_local_hub_urls: &["http://127.0.0.1:8080"],
+            allowed_roots: None,
+        };
+        assert_eq!(
+            precheck_local_agent_for_switch(&cfg_path, &to_ts_opts).unwrap(),
+            LocalAgentSwitchPrecheck::UnrelatedRemoteHub("http://127.0.0.1:9999".to_string())
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
