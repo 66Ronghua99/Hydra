@@ -411,6 +411,8 @@ test.describe("Issue #10: Auto-Detect navigator.language=zh-CN on First Visit", 
     // Confirm localStorage does NOT have hydra.locale pre-seeded.
     expect(await page.evaluate(() => window.localStorage.getItem("hydra.locale"))).toBeNull();
     expect(await page.evaluate(() => document.documentElement.lang)).toBe("zh-CN");
+    // Suppress the first-run onboarding guide so this locale-detection test inspects the shell directly.
+    await page.evaluate(() => window.localStorage.setItem("hydra.dashboard.guide.seenVersion", "v1"));
 
     await expect(page.getByText("个人编码 Agent 远程控制面板")).toBeVisible();
     await page.getByLabel("Owner 密码").fill(qaEnv.password);
