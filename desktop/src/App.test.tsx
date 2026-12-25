@@ -3,9 +3,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import {
-  CompanionOnboardingModal,
-  persistCompanionGuideSeenIfChecked,
-} from "./components/CompanionOnboardingModal";
+  CompanionSpotlightTour,
+  persistCompanionGuideSeen,
+} from "./components/tour/CompanionSpotlightTour";
 import { HubInitModal, validateHubInitForm } from "./components/HubInitModal";
 import {
   evaluateTailscaleSwitchReadiness,
@@ -1477,14 +1477,27 @@ describe("Hydra Desktop Companion v2 — State-Aware UI & Security Invariants", 
     expect(resolveEffectiveMode(legacyHub)).toBe("hub");
   });
 
-  it("evaluates shouldAutoOpenCompanionGuide across all 3 trigger states without interrupting configured users ([G-TRIG-1])", () => {
+  it("evaluates shouldAutoOpenCompanionGuide across v2 trigger states without interrupting configured users (#1419)", () => {
+    expect(COMPANION_ONBOARDING_GUIDE_VERSION).toBe("v2");
+
     const unconfiguredUnseen = makeSnapshot({
       effective_mode: "unconfigured",
       companion_prefs: { locale: "en", update_channel: "auto" },
     });
     expect(shouldAutoOpenCompanionGuide(unconfiguredUnseen)).toBe(true);
 
-    const unconfiguredSeen = makeSnapshot({
+    // Unconfigured user who only saw old v1 guide still gets upgraded v2 tour once.
+    const unconfiguredV1 = makeSnapshot({
+      effective_mode: "unconfigured",
+      companion_prefs: {
+        locale: "en",
+        update_channel: "auto",
+        onboarding_guide_seen_version: "v1",
+      },
+    });
+    expect(shouldAutoOpenCompanionGuide(unconfiguredV1)).toBe(true);
+
+    const unconfiguredSeenV2 = makeSnapshot({
       effective_mode: "unconfigured",
       companion_prefs: {
         locale: "en",
@@ -1492,30 +1505,44 @@ describe("Hydra Desktop Companion v2 — State-Aware UI & Security Invariants", 
         onboarding_guide_seen_version: COMPANION_ONBOARDING_GUIDE_VERSION,
       },
     });
-    expect(shouldAutoOpenCompanionGuide(unconfiguredSeen)).toBe(false);
+    expect(shouldAutoOpenCompanionGuide(unconfiguredSeenV2)).toBe(false);
 
+    // Configured users are NEVER auto-ambushed, even if onboarding_guide_seen_version is empty or v1.
     for (const mode of ["local", "hub", "worker", "launcher"] as const) {
       const configuredUnseen = makeSnapshot({
         effective_mode: mode,
         companion_prefs: { locale: "zh-CN", update_channel: "auto" },
       });
       expect(shouldAutoOpenCompanionGuide(configuredUnseen)).toBe(false);
+
+      const configuredV1 = makeSnapshot({
+        effective_mode: mode,
+        companion_prefs: {
+          locale: "zh-CN",
+          update_channel: "auto",
+          onboarding_guide_seen_version: "v1",
+        },
+      });
+      expect(shouldAutoOpenCompanionGuide(configuredV1)).toBe(false);
     }
   });
 
-  it("renders permanent topbar Guide button, 4-step pure JSX SVG guide with platform highlight, state-aware CTAs, and seen persistence ([G-COMP-1..3])", async () => {
-    // 1. Topbar Guide button sits to the left of Language Toggle; static render does not auto-open modal.
+  it("renders permanent topbar Guide button, dual-script Spotlight Tour, data-tour anchors, post-setup prompt, and v2 persistence (#1418)", async () => {
+    // 1. Topbar Guide button sits to the left of Language Toggle; static render does not auto-open tour.
     const unconfigured = makeSnapshot({ effective_mode: "unconfigured", platform: "macos" });
     const htmlClosedEn = renderToStaticMarkup(<App initialSnapshot={unconfigured} initialLocale="en" />);
     expect(htmlClosedEn).toContain('data-testid="companion-guide-btn"');
+    expect(htmlClosedEn).toContain('data-tour="companion-guide-btn"');
+    expect(htmlClosedEn).toContain('data-tour="wizard-card-local"');
+    expect(htmlClosedEn).toContain('data-tour="wizard-card-worker"');
     expect(htmlClosedEn).toContain(">Guide<");
     expect(htmlClosedEn.indexOf('data-testid="companion-guide-btn"')).toBeLessThan(
       htmlClosedEn.indexOf('data-testid="lang-toggle-btn"')
     );
-    expect(htmlClosedEn).not.toContain('data-testid="companion-onboarding-modal"');
+    expect(htmlClosedEn).not.toContain('data-testid="spotlight-tour-overlay"');
 
-    // 2. Step 0 (Architecture) in zh-CN renders pure SVG with CSS variables (zero hardcoded hex / external URLs).
-    const htmlStep0 = renderToStaticMarkup(
+    // 2. Unconfigured mode renders 4-step WelcomeWizard Spotlight Tour with Start Local Setup CTA.
+    const htmlWizStep0 = renderToStaticMarkup(
       <App
         initialSnapshot={unconfigured}
         initialLocale="zh-CN"
@@ -1523,55 +1550,14 @@ describe("Hydra Desktop Companion v2 — State-Aware UI & Security Invariants", 
         initialGuideStep={0}
       />
     );
-    expect(htmlStep0).toContain('data-testid="companion-onboarding-modal"');
-    expect(htmlStep0).toContain(">使用指南<");
-    expect(htmlStep0).toContain('data-testid="guide-svg-step-0"');
-    expect(htmlStep0).toContain("var(--primary)");
-    expect(htmlStep0).toContain("Hydra Hub");
-    expect(htmlStep0).toContain("Agent Server");
-    expect(htmlStep0).toContain('data-testid="guide-dont-show-checkbox"');
-    expect(htmlStep0).toContain('checked=""');
-    expect(htmlStep0).toContain('data-testid="guide-next-btn"');
-    expect(htmlStep0).toContain('data-testid="guide-skip-btn"');
-    expect(htmlStep0).not.toContain("<image");
+    expect(htmlWizStep0).toContain('data-testid="spotlight-tour-overlay"');
+    expect(htmlWizStep0).toContain('data-testid="tour-scrim-svg"');
+    expect(htmlWizStep0).toContain('data-step-id="wizard-welcome"');
+    expect(htmlWizStep0).toContain("步骤 1 / 4");
+    expect(htmlWizStep0).toContain('data-testid="tour-next-btn"');
+    expect(htmlWizStep0).toContain('data-testid="tour-skip-btn"');
 
-    // 3. Step 1 (Install & Services) highlights current platform accurately for macOS, Linux, and Windows.
-    for (const plat of ["macos", "linux", "windows"] as const) {
-      const htmlStep1 = renderToStaticMarkup(
-        <App
-          initialSnapshot={makeSnapshot({ platform: plat, effective_mode: "unconfigured" })}
-          initialLocale="en"
-          initialGuideOpen
-          initialGuideStep={1}
-        />
-      );
-      expect(htmlStep1).toContain('data-testid="guide-svg-step-1"');
-      expect(htmlStep1).toContain(
-        `data-testid="guide-platform-card-${plat}" data-current-platform="true"`
-      );
-      for (const other of (["macos", "linux", "windows"] as const).filter((p) => p !== plat)) {
-        expect(htmlStep1).toContain(
-          `data-testid="guide-platform-card-${other}" data-current-platform="false"`
-        );
-      }
-    }
-
-    // 4. Step 2 (Why These Security Guards) renders 3-layer shield SVG and Why explanations.
-    const htmlStep2 = renderToStaticMarkup(
-      <App
-        initialSnapshot={unconfigured}
-        initialLocale="zh-CN"
-        initialGuideOpen
-        initialGuideStep={2}
-      />
-    );
-    expect(htmlStep2).toContain('data-testid="guide-svg-step-2"');
-    expect(htmlStep2).toContain("目录白名单");
-    expect(htmlStep2).toContain("Vault Passphrase");
-
-    // 5. Step 3 (Local -> Tailscale) renders state-aware CTAs:
-    //    - Unconfigured -> Primary "立即配置本地单机模式" + Secondary "查看全部模式"
-    const htmlStep3Unconfigured = renderToStaticMarkup(
+    const htmlWizStep3 = renderToStaticMarkup(
       <App
         initialSnapshot={unconfigured}
         initialLocale="zh-CN"
@@ -1579,81 +1565,88 @@ describe("Hydra Desktop Companion v2 — State-Aware UI & Security Invariants", 
         initialGuideStep={3}
       />
     );
-    expect(htmlStep3Unconfigured).toContain('data-testid="guide-svg-step-3"');
-    expect(htmlStep3Unconfigured).toContain('data-testid="guide-setup-local-btn"');
-    expect(htmlStep3Unconfigured).toContain("立即配置本地单机模式");
-    expect(htmlStep3Unconfigured).toContain('data-testid="guide-view-all-modes-btn"');
-    expect(htmlStep3Unconfigured).not.toContain('data-testid="guide-done-btn"');
+    expect(htmlWizStep3).toContain('data-step-id="wizard-guide-btn"');
+    expect(htmlWizStep3).toContain('data-testid="tour-start-local-setup-btn"');
+    expect(htmlWizStep3).toContain('data-testid="tour-finish-btn"');
 
-    //    - Configured (`local`) -> Primary "返回控制台" (never misleads user into re-running setup)
+    // 3. Configured mode renders data-tour anchors across Hero, Services, Network Mode, and open Settings drawer.
     const configuredLocal = makeSnapshot({
       effective_mode: "local",
       effective_hub_url: "http://127.0.0.1:8080",
+      config: {
+        config_exists: true,
+        config_path: "/Users/alice/.hydra/config.yaml",
+        hub_url: "http://127.0.0.1:8080",
+        machine_id: "m-local",
+        machine_name: "Local-Mac",
+        owner_pubkey: "ed25519:abcd1234",
+        mode: "control",
+        allowed_roots: ["/Users/alice/projects"],
+        enabled_clis: ["agy"],
+        hub_transport_mode: "direct",
+        has_unrestricted_root: false,
+      },
     });
-    const htmlStep3Configured = renderToStaticMarkup(
+    const htmlConfiguredAnchors = renderToStaticMarkup(
+      <App
+        initialSnapshot={configuredLocal}
+        initialLocale="en"
+        initialSettingsOpen
+        initialPostSetupTourPrompt
+      />
+    );
+    expect(htmlConfiguredAnchors).toContain('data-tour="dashboard-hero-card"');
+    expect(htmlConfiguredAnchors).toContain('data-tour="companion-open-workbench"');
+    expect(htmlConfiguredAnchors).toContain('data-tour="companion-services"');
+    expect(htmlConfiguredAnchors).toContain('data-tour="companion-network-mode"');
+    expect(htmlConfiguredAnchors).toContain('data-tour="companion-allowed-roots"');
+    expect(htmlConfiguredAnchors).toContain('data-tour="companion-clis-section"');
+    expect(htmlConfiguredAnchors).toContain('data-testid="post-setup-tour-banner"');
+    expect(htmlConfiguredAnchors).toContain('data-testid="post-setup-tour-dashboard-btn"');
+
+    // 4. Configured Dashboard Spotlight Tour step 5 (final step 6/6) shows Open Hub & Start Hub Tour CTA.
+    const htmlDashStep5 = renderToStaticMarkup(
       <App
         initialSnapshot={configuredLocal}
         initialLocale="zh-CN"
         initialGuideOpen
-        initialGuideStep={3}
+        initialGuideStep={5}
       />
     );
-    expect(htmlStep3Configured).toContain('data-testid="guide-done-btn"');
-    expect(htmlStep3Configured).toContain("返回控制台");
-    expect(htmlStep3Configured).not.toContain('data-testid="guide-setup-local-btn"');
-    expect(htmlStep3Configured).not.toContain('data-testid="guide-view-all-modes-btn"');
+    expect(htmlDashStep5).toContain('data-step-id="companion-open-hub"');
+    expect(htmlDashStep5).toContain("步骤 6 / 6");
+    expect(htmlDashStep5).toContain('data-testid="tour-open-hub-and-tour-btn"');
+    expect(htmlDashStep5).toContain('data-testid="tour-finish-btn"');
 
-    // Closed modal renders empty markup.
+    // Closed SpotlightTour renders empty markup.
     const htmlNotOpen = renderToStaticMarkup(
-      <CompanionOnboardingModal
+      <CompanionSpotlightTour
         open={false}
-        platform="macos"
         effectiveMode="unconfigured"
+        showWizard
+        hasHubUrl={false}
+        settingsDrawerOpen={false}
+        onSettingsDrawerOpenChange={() => {}}
         t={en}
         onClose={() => {}}
         onStartLocalSetup={() => {}}
-        onViewAllModes={() => {}}
+        onOpenHubAndStartTour={() => {}}
       />
     );
     expect(htmlNotOpen).toBe("");
 
-    // 6. Seen-version persistence helper: honors checkbox, updates local state first, tolerates backend error.
+    // 5. Seen-version persistence writes "v2" locally first and persists via savePrefsFn.
     const events: string[] = [];
     const saveOk = vi.fn(async (patch) => {
       events.push(`save:${patch.onboarding_guide_seen_version}`);
-      return { locale: "en", update_channel: "auto", onboarding_guide_seen_version: "v1" };
+      return { locale: "en", update_channel: "auto", onboarding_guide_seen_version: "v2" };
     });
-    const persisted = await persistCompanionGuideSeenIfChecked({
-      dontShowAgain: true,
+    const persisted = await persistCompanionGuideSeen({
       onLocalSeen: (v) => events.push(`local:${v}`),
       savePrefsFn: saveOk,
     });
     expect(persisted).toBe(true);
-    expect(events).toEqual(["local:v1", "save:v1"]);
-
-    // When backend fails (e.g. browser preview), still marks local session seen and returns false non-fatally.
-    const localSeenOnErr: string[] = [];
-    const failedSave = await persistCompanionGuideSeenIfChecked({
-      dontShowAgain: true,
-      onLocalSeen: (v) => localSeenOnErr.push(v),
-      savePrefsFn: async () => {
-        throw new Error("Tauri IPC unavailable");
-      },
-    });
-    expect(failedSave).toBe(false);
-    expect(localSeenOnErr).toEqual(["v1"]);
-
-    // When unchecked, neither local state nor backend is written.
-    const skippedSave = vi.fn();
-    const skippedLocal = vi.fn();
-    const skipped = await persistCompanionGuideSeenIfChecked({
-      dontShowAgain: false,
-      onLocalSeen: skippedLocal,
-      savePrefsFn: skippedSave,
-    });
-    expect(skipped).toBe(false);
-    expect(skippedLocal).not.toHaveBeenCalled();
-    expect(skippedSave).not.toHaveBeenCalled();
+    expect(events).toEqual(["local:v2", "save:v2"]);
   });
 
   it("tracks dirty state, renders in-card allowed_roots Save/Discard bar, guards Refresh/Restart against silent loss, and guides post-save Agent restart (Issue #181)", async () => {

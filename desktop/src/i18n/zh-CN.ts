@@ -406,113 +406,49 @@ export const zhCN: DesktopMessages = {
     androidStep: "Android Chrome：打开链接 -> 右上角菜单 -> 安装应用 / 添加到主屏幕",
   },
   guide: {
-    modalTitle: "Hydra 桌面伴侣使用指南",
     stepCounterPrefix: "步骤",
     skipBtn: "跳过",
     prevBtn: "上一步",
     nextBtn: "下一步",
-    doneBtn: "返回控制台",
-    setupLocalCta: "立即配置本地单机模式",
-    viewAllModesCta: "查看全部模式",
-    dontShowAgain: "不再自动弹出",
-    currentPlatformBadge: "当前系统",
-    step1Tab: "1. 架构速览",
-    step2Tab: "2. 安装与服务",
-    step3Tab: "3. 安全原理",
-    step4Tab: "4. 单机与远程",
-    step1Title: "一图看懂 Hydra：Hub + Agent 如何配合",
-    step1Lead:
-      "Hydra 采用轻量的 Hub + Agent 两层分离架构：源代码和文件始终留在各自开发机本地，浏览器或手机端只通过 Hub 实时联动。",
-    step1WhyTitle: "为什么要拆成 Hub + Agent 两层？",
-    step1WhyDesc:
-      "Hydra Hub 是纯粹的实时中继与认证入口，磁盘上零源码、零项目名、零对话落盘；Agent Server 在本机直接运行编程 CLI。今天先用单机模式起步，未来想加手机访问或第二台机器时，完全无需迁移数据。",
-    step1LocalTitle: "本地单机模式（推荐起步）",
-    step1LocalDesc:
-      "Hub 与 Agent 全部仅运行在本机 127.0.0.1，无需安装 Tailscale，一键启动即可在浏览器开用，后续随时无损升级远程模式。",
-    step1RemoteTitle: "Tailscale 远程与多机模式",
-    step1RemoteDesc:
-      "通过私有 Tailscale HTTPS 加密连通手机 PWA 扫码与多台电脑 / Linux 服务器，在一个工作台统一管控。",
-    svgArchAria: "Hydra 架构示意图：浏览器与手机 PWA 通过纯中继 Hydra Hub 连接本机 Agent Server",
-    svgClientTitle: "浏览器 / 手机 PWA",
-    svgClientSub: "工作台界面与本地签名密钥",
-    svgRelayLink: "HTTPS / WSS",
-    svgHubTitle: "Hydra Hub",
-    svgHubBadge: "纯中继",
-    svgHubLine1: "Owner 认证 + 实时推送",
-    svgHubLine2: "零源码/对话落盘",
-    svgAgentLink: "验签 RPC",
-    svgAgentTitle: "Agent Server",
-    svgAgentLine1: "本机工作区执行 CLI",
-    svgAgentLine2: "代码与文件永留本机",
-    svgArchFootnote: "本地单机：127.0.0.1 开箱即用  •  Tailscale 模式：随时无损升级远程与多机",
-    step2Title: "安装与后台服务启动方式",
-    step2Lead:
-      "Hydra 桌面伴侣已自包含核心程序，全程无需打开终端敲命令，并按操作系统自动采用最稳妥的后台托管方式：",
-    svgInstallAria: "三步安装与后台托管流程图：单安装包自包含到后台托管运行再到浏览器打开工作台",
-    svgInstallStep1Title: "1. 单包自包含",
-    svgInstallStep1Sub: "零命令行 · 内置核心",
-    svgInstallStep2Title: "2. 后台托管运行",
-    svgInstallStep3Title: "3. 打开工作台",
-    svgInstallStep3Sub: "浏览器直接使用",
-    svgInstallMacPill: "macOS · launchd",
-    svgInstallLinuxPill: "Linux · systemd --user",
-    svgInstallWinPill: "Windows · 托盘托管",
-    svgInstallCompareBar: "本地单机：http://127.0.0.1:8080   |   Tailscale 远程：https://<host>.ts.net",
-    platformMacTitle: "macOS（launchd）",
-    platformMacDesc:
-      "内置二进制自动释放至 ~/.hydra/bin/，由用户级 launchd（com.hydra.hub / com.hydra.agent）常驻托管；关掉伴侣窗口不掉线，仪表盘随时启停或重启。",
-    platformLinuxTitle: "Linux（systemd --user）",
-    platformLinuxDesc:
-      "内置二进制自动释放至 ~/.hydra/bin/，由用户级 systemd --user（hydra-hub.service / hydra-agent.service）后台托管，全程无需 sudo。",
-    platformWinTitle: "Windows（系统托盘托管）",
-    platformWinDesc:
-      "单安装包自包含，免系统服务、免 UAC 提权弹窗。由伴侣系统托盘直接托管 Hub 与 Agent——关闭窗口自动缩进托盘保持运行，退出托盘时安全回收子进程。",
-    step2CompareTitle: "单机模式与 Tailscale 模式启动对比",
-    step2CompareLocal: "本地单机模式：严格监听 http://127.0.0.1:<端口>，不依赖 Tailscale，不暴露外网。",
-    step2CompareTailscale:
-      "Tailscale 模式：通过 Tailscale Serve 映射 https://<主机>.ts.net（强制关闭公网 Funnel）。",
-    step3Title: "为什么要做这些安全设置？",
-    step3Lead:
-      "Hydra 能直接调度本机编程工具。三道彼此独立的安全护盾确保：只有你本人能下发写操作，且 AI 永远只能触碰你明确授权的目录。",
-    svgSecAria: "三层安全护盾标注图：目录白名单、Owner 密码与 TOTP、Vault Passphrase 端到端写验签",
-    svgSec1Title: "1. 目录白名单",
-    svgSec1Line1: "禁止 / 与 C:\\ 根目录",
-    svgSec1Line2: "拦截软链逃逸与 .env",
-    svgSec2Title: "2. 密码 + TOTP",
-    svgSec2Line1: "验证 Owner 登录身份",
-    svgSec2Line2: "离线两步验证与恢复码",
-    svgSec3Title: "3. Vault 写验签",
-    svgSec3Line1: "浏览器本地派生密钥",
-    svgSec3Line2: "每条写指令本机验签",
-    svgSecFootnote: "签名私钥仅存在浏览器内存 / 不可导出 Web Crypto 中，永不上传给 Hub",
-    step3WhyRootsTitle: "为什么要选允许访问的工作区目录（且禁止 `/`、`C:\\`）？",
-    step3WhyRootsDesc:
-      "本机 Agent 严格按白名单限制所有文件读取与编程会话范围：系统根目录、指向白名单外的软链接逃逸，以及 .env / 私钥文件都会被本机直接拦截。",
-    step3WhyVaultTitle: "为什么既有密码 + TOTP，又要 Vault Passphrase？",
-    step3WhyVaultDesc:
-      "密码 + TOTP 负责验证登录身份；Vault Passphrase 则在浏览器本地派生 Ed25519 签名密钥——每条发送指令、建会话或改配置都由本机 Agent 独立验签，密钥不上传 Hub、云端零落盘。",
-    step4Title: "什么时候从本地单机升级到 Tailscale 远程/多机？",
-    step4Lead:
-      "本地单机已具备完整的工作台体验。只有当你想用手机随时跟进或跨多台电脑协作时，再一键升级即可。",
-    svgUpAria: "本地单机模式到 Tailscale 远程多机模式一键无损升级演进图",
-    svgUpLocalBadge: "零门槛起步",
-    svgUpLocalTitle: "本地单机模式",
-    svgUpLocalUrl: "http://127.0.0.1:8080",
-    svgUpLocalBullet1: "• 零外部依赖 · 开箱即用",
-    svgUpLocalBullet2: "• 仅当前电脑访问",
-    svgUpArrowBadge: "一键无损切换",
-    svgUpArrowSub: "数据零丢失",
-    svgUpRemoteBadge: "随时平滑升级",
-    svgUpRemoteTitle: "Tailscale 远程 / 多机",
-    svgUpRemoteUrl: "https://<host>.ts.net",
-    svgUpRemoteBullet1: "• 手机 PWA 扫码看进度与审批",
-    svgUpRemoteBullet2: "• 跨电脑与 Linux 统一操控",
-    svgUpFootnote: "数据库、工作区与签名密钥完整保留——切换域名后重新登录并输入一次原 Vault 口令即可",
-    step4StayLocalTitle: "保持本地单机就足够，如果……",
-    step4StayLocalDesc:
-      "你只在当前这台电脑上编码，想要零外部依赖、开箱即用的本地 AI 工作台。",
-    step4UpgradeTitle: "建议升级到 Tailscale 模式，如果……",
-    step4UpgradeDesc:
-      "你想用手机随时看进度与审批，或者想把台式机、笔记本和 Linux 服务器统一纳管。随时在控制台点击「开启远程与手机访问」即可一键平滑切换，数据零丢失。",
+    finishBtn: "完成",
+    closeAria: "关闭引导",
+    stepDotsAria: "引导进度",
+    postSetupBannerText: "配置已完成！想花 1 分钟快速走一遍桌面伴侣的核心功能吗？",
+    postSetupTourBtn: "体验面板导览",
+    // 剧本 A：已配置 Dashboard 模式（6 步）
+    dashStep1Title: "认识 Hydra 桌面伴侣",
+    dashStep1Body:
+      "一句话看懂架构：伴侣在本机守护本地 Agent 与 Hub 进程，浏览器或手机通过纯中继 Hub 安全操控本机编程 CLI，源码始终留在本地。",
+    dashStep1Note: "接下来 5 步带你快速熟悉控制台里的核心操作项。",
+    dashStep2Title: "访问模式：本地单机 vs Tailscale 远程",
+    dashStep2Body:
+      "本地模式仅监听本机 127.0.0.1，零外部依赖即开即用；需要手机访问或多机统一管控时，可在此一键无损切换为 Tailscale 私有 HTTPS（数据零丢失，随时可切回）。",
+    dashStep3Title: "Hub 与 Agent 服务状态控制",
+    dashStep3Body:
+      "实时查看 Hub 与 Agent 的运行状态，随时启动、停止或重启后台服务；在 Worker 节点上还可一键切换 Control（允许写入）与 Read-Only（紧急只读保护）。",
+    dashStep4Title: "Allowed Roots（目录安全白名单）",
+    dashStep4Body:
+      "本地 Agent 严格遵循最小权限原则：只能读写或运行你在这里明确添加的项目目录（严禁放开 / 或盘符根目录）。增删目录后点击保存并重启 Agent 即刻生效。",
+    dashStep5Title: "CLI 检测、Skills 与高级设置",
+    dashStep5Body:
+      "查看本机已安装的编程 CLI（agy / codex / omp / kimi-code）并勾选启用、一键同步 Hydra Skills、配置更新通道与代理镜像，或导出脱敏诊断信息。",
+    dashStep6Title: "打开 Hub 控制台",
+    dashStep6Body:
+      "一切就绪！点击下方按钮在浏览器打开 Hydra Hub 控制台并衔接下一步交互引导；后续随时可点右上角「使用指南」重温本机导览。",
+    openHubAndStartTourCta: "打开 Hub 并开启工作台引导",
+    // 剧本 B：未配置首次启动态（4 步）
+    wizStep1Title: "欢迎使用 Hydra 桌面伴侣",
+    wizStep1Body:
+      "一句话架构：浏览器 / 手机 ↔ 纯中继 Hub ↔ 本机编程 CLI。先为这台电脑选定角色，1 分钟即可开跑。",
+    wizStep2Title: "新手首选：本地单机模式（推荐）",
+    wizStep2Body:
+      "无需服务器、无需 Tailscale，一键在本机启动 Hub + Agent，选好项目目录就能立刻打开控制台；日后随时可一键升级为远程模式。",
+    wizStep3Title: "多设备与远程协作角色",
+    wizStep3Body:
+      "已有远程 Hub？选 Worker 粘贴配对命令接入本机；想用这台机器做多设备中枢选 Hub；仅需快捷入口选 Launcher。",
+    wizStep4Title: "随时点击「使用指南」重温",
+    wizStep4Body:
+      "完成本机配置后，点击顶栏「使用指南」即可随时体验完整的控制台交互导览。现在开始你的第一步吧！",
+    startLocalSetupCta: "立即开始本地配置",
   },
 };

@@ -375,7 +375,13 @@ export function getRedactedDiagnostics(): Promise<string> {
   return invoke<string>("get_redacted_diagnostics");
 }
 
-export function openHydraWorkbench(url: string): Promise<string> {
+export function openHydraWorkbench(
+  url: string,
+  options?: { startTour?: boolean }
+): Promise<string> {
+  if (options?.startTour) {
+    return invoke<string>("open_hydra_workbench", { url, startTour: true });
+  }
   return invoke<string>("open_hydra_workbench", { url });
 }
 

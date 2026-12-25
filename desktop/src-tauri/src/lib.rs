@@ -44,8 +44,9 @@ use crate::process_manager::{
     EmbeddedHubStartRequest, ManagedProcessStatus, ManagedRole, ProcessManager,
 };
 use crate::security::{
-    hydra_home_dir, is_sandboxed_service_env, open_hydra_logs_dir, open_validated_url_in_browser,
-    sanitized_command, validate_tailscale_guide_url, validate_workbench_url, ZeroizeSecretGuard,
+    build_validated_workbench_url, hydra_home_dir, is_sandboxed_service_env, open_hydra_logs_dir,
+    open_validated_url_in_browser, sanitized_command, validate_tailscale_guide_url,
+    validate_workbench_url, ZeroizeSecretGuard,
 };
 use crate::service_install::{
     control_hub_service, install_agent_service as run_install_agent_service,
@@ -73,6 +74,7 @@ fn get_redacted_diagnostics(pm: State<'_, Arc<ProcessManager>>) -> Result<String
 fn open_hydra_workbench(
     pm: State<'_, Arc<ProcessManager>>,
     url: String,
+    start_tour: Option<bool>,
 ) -> Result<String, String> {
     let snapshot = collect_environment_snapshot_with_manager(Some(pm.inner()))?;
     let mut allowed_origins: Vec<&str> = Vec::new();
@@ -100,9 +102,10 @@ fn open_hydra_workbench(
         }
     }
 
+    let append_tour = start_tour.unwrap_or(false);
     let mut last_err = None;
     for pinned in &allowed_origins {
-        match validate_workbench_url(&url, Some(pinned)) {
+        match build_validated_workbench_url(&url, Some(pinned), append_tour) {
             Ok(validated) => {
                 open_validated_url_in_browser(&validated)?;
                 return Ok(validated);

@@ -419,115 +419,50 @@ export const en = {
     androidStep: "Android Chrome: Open URL -> Menu -> Install App / Add to Home Screen",
   },
   guide: {
-    modalTitle: "Hydra Companion Quick Guide",
     stepCounterPrefix: "Step",
     skipBtn: "Skip",
-    prevBtn: "Previous",
+    prevBtn: "Back",
     nextBtn: "Next",
-    doneBtn: "Back to Dashboard",
-    setupLocalCta: "Set Up Local Mode Now",
-    viewAllModesCta: "View All Modes",
-    dontShowAgain: "Don't show automatically again",
-    currentPlatformBadge: "This Computer",
-    step1Tab: "1. How Hydra Works",
-    step2Tab: "2. Install & Services",
-    step3Tab: "3. Why These Guards",
-    step4Tab: "4. Local vs Tailscale",
-    step1Title: "How Hydra Works: Hub + Agent Together",
-    step1Lead:
-      "Hydra splits into two lightweight layers so your source code and files never leave your machine while your browser or phone stays connected in real time.",
-    step1WhyTitle: "Why split into Hub + Agent?",
-    step1WhyDesc:
-      "Hydra Hub is a pure relay for login and live streaming — it stores zero source code, project names, or transcripts on disk. Agent Server runs coding CLIs directly on your machine. Even if you start locally today, adding your phone or a second computer later requires zero data migration.",
-    step1LocalTitle: "Local Standalone (Best Starting Point)",
-    step1LocalDesc:
-      "Runs both Hub and Agent strictly on 127.0.0.1. Zero Tailscale setup — launch in one click and upgrade to remote access anytime.",
-    step1RemoteTitle: "Tailscale Remote & Multi-Machine",
-    step1RemoteDesc:
-      "Connect your phone PWA via QR code and control multiple laptops, desktops, or headless Linux servers over private Tailscale HTTPS.",
-    svgArchAria: "Hydra architecture diagram showing Browser or Mobile PWA connecting through Hydra Hub pure relay to local Agent Server",
-    svgClientTitle: "Browser / Mobile PWA",
-    svgClientSub: "Workbench UI & local keys",
-    svgRelayLink: "HTTPS / WSS",
-    svgHubTitle: "Hydra Hub",
-    svgHubBadge: "Pure Relay",
-    svgHubLine1: "Owner Auth + Live Fan-out",
-    svgHubLine2: "Zero code or chat on disk",
-    svgAgentLink: "Signed RPC",
-    svgAgentTitle: "Agent Server",
-    svgAgentLine1: "Runs CLIs in workspaces",
-    svgAgentLine2: "Code stays on local disk",
-    svgArchFootnote: "Start on 127.0.0.1 (Local)  •  Scale anytime to *.ts.net (Remote / Multi-Machine)",
-    step2Title: "Installation & Background Services",
-    step2Lead:
-      "Hydra Companion ships self-contained binaries with zero terminal commands needed. Background hosting adapts automatically to your operating system:",
-    svgInstallAria: "Three-step installation flow from single self-contained package to background managed service and browser workbench",
-    svgInstallStep1Title: "1. Self-Contained",
-    svgInstallStep1Sub: "Zero CLI setup required",
-    svgInstallStep2Title: "2. Background Managed",
-    svgInstallStep3Title: "3. Open Workbench",
-    svgInstallStep3Sub: "Launch directly in browser",
-    svgInstallMacPill: "macOS · launchd",
-    svgInstallLinuxPill: "Linux · systemd --user",
-    svgInstallWinPill: "Windows · Tray Managed",
-    svgInstallCompareBar: "Local: http://127.0.0.1:8080   |   Tailscale: https://<host>.ts.net",
-    platformMacTitle: "macOS (launchd)",
-    platformMacDesc:
-      "Bundled binaries stage automatically into ~/.hydra/bin/ and run under user-level launchd (com.hydra.hub & com.hydra.agent). Closing the Companion window keeps Hydra running; start, stop, or restart anytime from the dashboard.",
-    platformLinuxTitle: "Linux (systemd --user)",
-    platformLinuxDesc:
-      "Bundled binaries stage into ~/.hydra/bin/ and run under systemd --user (hydra-hub.service & hydra-agent.service) with zero sudo required.",
-    platformWinTitle: "Windows (Tray Managed)",
-    platformWinDesc:
-      "Single self-contained installer with no OS service or UAC prompt. Companion supervises Hub & Agent from the system tray — closing the window minimizes to tray, and quitting the tray stops child processes cleanly.",
-    step2CompareTitle: "Local vs Tailscale Launch Modes",
-    step2CompareLocal:
-      "Local Standalone: binds strictly to http://127.0.0.1:<port> with zero external network dependencies.",
-    step2CompareTailscale:
-      "Tailscale Mode: serves privately over https://<host>.ts.net via Tailscale Serve (Funnel always blocked).",
-    step3Title: "Why Does Hydra Ask for These Security Settings?",
-    step3Lead:
-      "Hydra can control real coding tools on your machine. Three independent safeguards make sure only you can run commands — and only inside folders you approve.",
-    svgSecAria: "Three-layer security shield diagram illustrating workspace allowlist, Owner Password plus TOTP, and Vault Passphrase Ed25519 write signatures",
-    svgSec1Title: "1. Workspace Allowlist",
-    svgSec1Line1: "Blocks / and C:\\ roots",
-    svgSec1Line2: "Blocks symlinks & .env",
-    svgSec2Title: "2. Password + TOTP",
-    svgSec2Line1: "Verifies Owner login",
-    svgSec2Line2: "Offline 2FA + recovery",
-    svgSec3Title: "3. Vault Ed25519",
-    svgSec3Line1: "Derived locally in browser",
-    svgSec3Line2: "Agent verifies every write",
-    svgSecFootnote: "Signing key stays in your browser RAM / non-extractable Web Crypto — never sent to Hub",
-    step3WhyRootsTitle: "Why pick specific workspace folders (and block `/` or `C:\\`)?",
-    step3WhyRootsDesc:
-      "Agent Server enforces a strict directory allowlist on every read and coding session. System roots, symlink escapes outside approved folders, and secret files like .env or SSH private keys are blocked locally on your computer.",
-    step3WhyVaultTitle: "Why BOTH Password + TOTP AND a Vault Passphrase?",
-    step3WhyVaultDesc:
-      "Password + TOTP proves who can sign in to the Hub. Your Vault Passphrase derives an Ed25519 signing key locally inside your browser — every write action (sending prompts, creating sessions, changing config) is signed end-to-end and verified independently by your local Agent. The key is never uploaded to Hub.",
-    step4Title: "When Should You Upgrade From Local to Tailscale?",
-    step4Lead:
-      "Local Standalone gives you the full Hydra Workbench right away. You only need Tailscale when you want remote phone access or multi-machine control.",
-    svgUpAria: "Evolution diagram comparing Local Standalone on 127.0.0.1 with one-click lossless upgrade to Tailscale Private Network",
-    svgUpLocalBadge: "Start Here",
-    svgUpLocalTitle: "Local Standalone",
-    svgUpLocalUrl: "http://127.0.0.1:8080",
-    svgUpLocalBullet1: "• Zero external dependencies",
-    svgUpLocalBullet2: "• Ready in seconds on this PC",
-    svgUpArrowBadge: "One-Click Switch",
-    svgUpArrowSub: "Zero data loss",
-    svgUpRemoteBadge: "Scale Anytime",
-    svgUpRemoteTitle: "Tailscale Remote / Multi",
-    svgUpRemoteUrl: "https://<host>.ts.net",
-    svgUpRemoteBullet1: "• Mobile PWA QR monitoring",
-    svgUpRemoteBullet2: "• Control multiple PCs & Linux",
-    svgUpFootnote: "Keep all Hub data & workspaces — enter your Vault Passphrase once on the new origin",
-    step4StayLocalTitle: "Stay in Local Standalone if...",
-    step4StayLocalDesc:
-      "You only work on this computer and want the fastest, zero-dependency local AI coding workbench.",
-    step4UpgradeTitle: "Upgrade to Tailscale Mode if...",
-    step4UpgradeDesc:
-      "You want to check progress and approve tasks from your phone, or control desktops, laptops, and Linux servers from one unified Workbench. Click \"Enable Remote & Mobile Access\" on the Dashboard anytime — zero data loss.",
+    finishBtn: "Done",
+    closeAria: "Close guide",
+    stepDotsAria: "Tour progress",
+    postSetupBannerText: "Setup complete! Want a quick 1-minute interactive tour of your Companion Dashboard?",
+    postSetupTourBtn: "Tour Dashboard",
+    // Script A: Configured Dashboard (6 steps)
+    dashStep1Title: "Meet Hydra Companion",
+    dashStep1Body:
+      "Companion supervises your local Agent and Hub right on this computer, while your browser or phone connects through Pure Relay Hub so source code never leaves your machine.",
+    dashStep1Note: "Let's take 5 quick steps through your live dashboard controls.",
+    dashStep2Title: "Access Mode: Local vs Tailscale",
+    dashStep2Body:
+      "Local mode listens strictly on 127.0.0.1 with zero external dependencies. Whenever you want mobile PWA access or multi-machine control, switch seamlessly to private Tailscale HTTPS here — zero data loss.",
+    dashStep3Title: "Hub & Agent Services",
+    dashStep3Body:
+      "Monitor live Hub and Agent status, and start, stop, or restart background services anytime. On Worker machines you can also toggle Control (writes allowed) vs Read-Only emergency lock here.",
+    dashStep4Title: "Allowed Roots (Folder Security)",
+    dashStep4Body:
+      "Your local Agent enforces least privilege: it can only read or run coding CLIs inside folders you explicitly allow here (system roots like / or C:\\ are blocked). Save and restart Agent after adding folders.",
+    dashStep5Title: "CLIs, Skills & Advanced Settings",
+    dashStep5Body:
+      "Review detected coding CLIs (agy, codex, omp, kimi-code), choose which ones are enabled, sync bundled Hydra Skills, configure update mirrors/proxies, or copy redacted diagnostics.",
+    dashStep6Title: "Open Hub Dashboard",
+    dashStep6Body:
+      "You're all set! Launch the browser Hub Dashboard below to start chatting, organizing Co-Workers, or running Workflows. You can replay this Companion guide anytime from the top-right Guide button.",
+    openHubAndStartTourCta: "Open Hub & Start Hub Tour",
+    // Script B: Unconfigured First-Launch Wizard (4 steps)
+    wizStep1Title: "Welcome to Hydra Companion",
+    wizStep1Body:
+      "Browser / Phone ↔ Pure Relay Hub ↔ Local Coding CLIs. Pick how this computer should participate and you'll be up and running in about a minute.",
+    wizStep2Title: "Best Starting Point: Local Standalone",
+    wizStep2Body:
+      "No server or Tailscale required. Launches both Hub and Agent locally on 127.0.0.1 — just pick your project folders and open the Dashboard. Upgrade to remote access anytime.",
+    wizStep3Title: "Multi-Device & Remote Roles",
+    wizStep3Body:
+      "Already have a remote Hub? Choose Worker and paste your pairing command. Want this computer to host a multi-device Hub? Pick Hub. Just need a quick browser shortcut? Pick Launcher.",
+    wizStep4Title: "Replay Anytime From Guide",
+    wizStep4Body:
+      "Once setup finishes, click Guide in the top bar anytime for a full interactive walkthrough of the Dashboard. Ready to get started?",
+    startLocalSetupCta: "Start Local Setup",
   },
 };
 
