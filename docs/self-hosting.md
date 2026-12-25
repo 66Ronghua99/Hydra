@@ -27,6 +27,8 @@ curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/dev/scripts/insta
 
 ## Local-Only Single-Machine Mode (`http://127.0.0.1:8080`)
 
+> **Recommended for everyday use:** The easiest way to run Hydra locally on macOS, Windows, or Linux is the all-in-one **Hydra Companion** desktop app—see [Getting Started](getting-started.md#1-quick-start-local-standalone-mode-recommended). Use the manual steps below only when running directly from a source checkout.
+
 Browsers treat `http://127.0.0.1` and `http://localhost` as a Secure Context for Ed25519 Web Crypto Vault signing, so you can run Hub and `agent-server` entirely on one machine without Tailscale or a VPS:
 
 ```bash
@@ -93,7 +95,7 @@ pnpm --dir desktop test
 pnpm --dir desktop build
 cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path desktop/src-tauri/Cargo.toml
-./scripts/package-desktop.sh --out dist/desktop
+./scripts/package-desktop.sh --build-sidecars --out dist/desktop
 ```
 
 See [AGENTS.md](../AGENTS.md) for architecture invariants, safe remote hot-update workflows (`scripts/update-agent.sh`), and contributing new CLI adapters.
