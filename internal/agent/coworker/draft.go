@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
@@ -22,10 +23,18 @@ type draftTurnResult struct {
 	err error
 }
 
+type draftSessionState struct {
+	doneCh              chan draftTurnResult
+	handledInteractions map[string]struct{}
+	autoDenyCount       int
+	aborted             bool
+}
+
 const (
 	draftJobTimeout        = 5 * time.Minute
 	maxConcurrentDraftJobs = 4
 	maxRetainedDraftJobs   = 20
+	maxDraftAutoDenies     = 5
 )
 
 type draftJobRecord struct {
@@ -62,10 +71,11 @@ func (m *Manager) AIDraftCoworker(ctx context.Context, req protocol.AIDraftCowor
 		return protocol.CoworkerDetail{}, fmt.Errorf("create draft scratch dir: %w", err)
 	}
 
-	perm := "read-only"
+	perm := protocol.PermissionModeReadOnly
 	patch := runtime.ConfigPatch{
-		PermissionMode: &perm,
-		UseBotBroker:   true,
+		PermissionMode:   &perm,
+		ToolApprovalMode: runtime.ToolApprovalDeny,
+		UseBotBroker:     true,
 	}
 	if model != "" {
 		patch.Model = &model
@@ -89,14 +99,23 @@ func (m *Manager) AIDraftCoworker(ctx context.Context, req protocol.AIDraftCowor
 
 	key := runtime.SessionKey{AgentType: cli, SessionID: sessionID}
 	doneCh := make(chan draftTurnResult, 1)
+	var earlyItems []protocol.PendingInteraction
 
 	m.mu.Lock()
 	m.knownDraftSessions[key] = struct{}{}
 	if earlyErr, ok := m.earlyTurnFinished[key]; ok {
 		delete(m.earlyTurnFinished, key)
+		delete(m.earlyInteractions, key)
 		doneCh <- draftTurnResult{err: earlyErr}
 	} else {
-		m.draftSessions[key] = doneCh
+		m.draftSessions[key] = &draftSessionState{
+			doneCh:              doneCh,
+			handledInteractions: make(map[string]struct{}),
+		}
+		if items, ok := m.earlyInteractions[key]; ok {
+			earlyItems = append([]protocol.PendingInteraction(nil), items...)
+			delete(m.earlyInteractions, key)
+		}
 	}
 	creatingDraft = false
 	m.endPendingCreateLocked()
@@ -106,9 +125,17 @@ func (m *Manager) AIDraftCoworker(ctx context.Context, req protocol.AIDraftCowor
 	}
 	m.recordKnownSession(cli, sessionID)
 
+	for _, item := range earlyItems {
+		m.dispatchDraftInteraction(key, item)
+	}
+	for _, item := range m.rt.PendingInteractions(cli, sessionID) {
+		m.dispatchDraftInteraction(key, item)
+	}
+
 	defer func() {
 		m.mu.Lock()
 		delete(m.draftSessions, key)
+		delete(m.earlyInteractions, key)
 		m.mu.Unlock()
 		m.rt.CloseSession(context.Background(), cli, sessionID)
 	}()
@@ -445,11 +472,184 @@ func (m *Manager) emitDraftJobUpdated(job protocol.CoworkerDraftJob, removed boo
 	})
 }
 
+// --- AI Draft Headless Interaction Guards ---
+
+func (m *Manager) dispatchDraftInteraction(key runtime.SessionKey, item protocol.PendingInteraction) {
+	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		return
+	}
+	m.wg.Add(1)
+	m.mu.Unlock()
+	go func() {
+		defer m.wg.Done()
+		m.handleDraftInteraction(key, item)
+	}()
+}
+
+func (m *Manager) recordDraftAudit(status, detail string) {
+	if m.guard != nil {
+		m.guard.RecordAudit("coworker_draft_interaction", status, detail)
+	}
+}
+
+func (m *Manager) abortDraftSession(key runtime.SessionKey, doneCh chan draftTurnResult, err error) {
+	select {
+	case doneCh <- draftTurnResult{err: err}:
+	default:
+	}
+	if m.rt != nil {
+		_ = m.rt.CancelTurn(context.Background(), key.AgentType, key.SessionID)
+	}
+}
+
+func (m *Manager) handleDraftInteraction(key runtime.SessionKey, item protocol.PendingInteraction) {
+	interactionID := strings.TrimSpace(item.InteractionID)
+	m.mu.Lock()
+	ds, ok := m.draftSessions[key]
+	if !ok || ds == nil || ds.aborted {
+		m.mu.Unlock()
+		return
+	}
+	if interactionID != "" {
+		if _, seen := ds.handledInteractions[interactionID]; seen {
+			m.mu.Unlock()
+			return
+		}
+		ds.handledInteractions[interactionID] = struct{}{}
+	}
+	rejectOpt := pickDraftRejectOption(key.AgentType, item)
+	if rejectOpt == "" {
+		ds.aborted = true
+		delete(m.draftSessions, key)
+		doneCh := ds.doneCh
+		m.mu.Unlock()
+		reason := "no_reject_option"
+		if strings.EqualFold(strings.TrimSpace(item.Kind), "question") {
+			reason = "interactive_question"
+		}
+		m.recordDraftAudit("aborted", fmt.Sprintf("agent=%s session=%s interaction=%s kind=%s title=%q reason=%s", key.AgentType, key.SessionID, interactionID, item.Kind, strings.TrimSpace(item.Title), reason))
+		m.abortDraftSession(key, doneCh, fmt.Errorf("headless draft aborted: runtime requested non-deniable %s (%q)", reason, strings.TrimSpace(item.Title)))
+		return
+	}
+	ds.autoDenyCount++
+	denyCount := ds.autoDenyCount
+	if denyCount > maxDraftAutoDenies {
+		ds.aborted = true
+		delete(m.draftSessions, key)
+		doneCh := ds.doneCh
+		m.mu.Unlock()
+		m.recordDraftAudit("aborted", fmt.Sprintf("agent=%s session=%s interaction=%s title=%q reason=auto_deny_limit count=%d", key.AgentType, key.SessionID, interactionID, strings.TrimSpace(item.Title), denyCount))
+		m.abortDraftSession(key, doneCh, fmt.Errorf("headless draft aborted: model repeatedly attempted restricted tool calls (%d auto-denied)", denyCount))
+		return
+	}
+	doneCh := ds.doneCh
+	m.mu.Unlock()
+
+	m.recordDraftAudit("auto_denied", fmt.Sprintf("agent=%s session=%s interaction=%s option=%s title=%q reason=headless_non_interactive count=%d", key.AgentType, key.SessionID, interactionID, rejectOpt, strings.TrimSpace(item.Title), denyCount))
+
+	respCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	rpcErr := m.rt.RespondInteraction(respCtx, key.AgentType, key.SessionID, runtime.InteractionResponse{
+		InteractionID: interactionID,
+		Decision:      rejectOpt,
+	})
+	if rpcErr != nil && rpcErr.Code != protocol.ErrNotFound {
+		m.mu.Lock()
+		shouldAbort := false
+		if cur, still := m.draftSessions[key]; still && cur == ds && !cur.aborted {
+			cur.aborted = true
+			delete(m.draftSessions, key)
+			shouldAbort = true
+		}
+		m.mu.Unlock()
+		if shouldAbort {
+			m.recordDraftAudit("aborted", fmt.Sprintf("agent=%s session=%s interaction=%s option=%s reason=respond_failed err=%q", key.AgentType, key.SessionID, interactionID, rejectOpt, rpcErr.Message))
+			m.abortDraftSession(key, doneCh, fmt.Errorf("headless draft aborted: failed to auto-deny tool approval (%s): %s", rpcErr.Code, rpcErr.Message))
+		}
+	}
+}
+
+func (m *Manager) onRuntimePermissionDecision(key runtime.SessionKey, dec runtime.PermissionDecision) {
+	m.mu.Lock()
+	ds, isDraft := m.draftSessions[key]
+	if !isDraft || ds == nil || ds.aborted {
+		m.mu.Unlock()
+		return
+	}
+	var abortErr error
+	var auditDetail string
+	switch {
+	case dec.Verdict == "auto_denied" && dec.Reason == "headless_non_interactive":
+		ds.autoDenyCount++
+		if ds.autoDenyCount > maxDraftAutoDenies {
+			ds.aborted = true
+			delete(m.draftSessions, key)
+			abortErr = fmt.Errorf("headless draft aborted: model repeatedly attempted restricted tool calls (%d auto-denied)", ds.autoDenyCount)
+			auditDetail = fmt.Sprintf("agent=%s session=%s tool=%q reason=auto_deny_limit count=%d", key.AgentType, key.SessionID, strings.TrimSpace(dec.ToolTitle), ds.autoDenyCount)
+		}
+	case dec.Verdict == "cancelled" && (dec.Reason == "headless_no_reject_option" || dec.Reason == "headless_interactive_question"):
+		ds.aborted = true
+		delete(m.draftSessions, key)
+		abortErr = fmt.Errorf("headless draft aborted: runtime requested non-deniable interaction (%s: %q)", dec.Reason, strings.TrimSpace(dec.ToolTitle))
+		auditDetail = fmt.Sprintf("agent=%s session=%s tool=%q reason=%s", key.AgentType, key.SessionID, strings.TrimSpace(dec.ToolTitle), dec.Reason)
+	}
+	doneCh := ds.doneCh
+	shuttingDown := m.shuttingDown
+	if abortErr != nil && !shuttingDown {
+		m.wg.Add(1)
+	}
+	m.mu.Unlock()
+
+	if abortErr == nil {
+		return
+	}
+	m.recordDraftAudit("aborted", auditDetail)
+	if shuttingDown {
+		select {
+		case doneCh <- draftTurnResult{err: abortErr}:
+		default:
+		}
+		return
+	}
+	go func() {
+		defer m.wg.Done()
+		m.abortDraftSession(key, doneCh, abortErr)
+	}()
+}
+
+func pickDraftRejectOption(agentType string, item protocol.PendingInteraction) string {
+	if strings.EqualFold(strings.TrimSpace(item.Kind), "question") {
+		return ""
+	}
+	fallback := ""
+	for _, opt := range item.Options {
+		scope := strings.ToLower(strings.TrimSpace(opt.Scope))
+		if scope == "" {
+			scope = clidesc.ClassifyOptionScope(agentType, opt.ID, "")
+		}
+		if scope != clidesc.OptionScopeReject {
+			continue
+		}
+		normID := strings.ToLower(strings.TrimSpace(opt.ID))
+		if normID == "reject_once" || normID == "decline" || normID == "deny" || normID == "reject" {
+			return opt.ID
+		}
+		if fallback == "" {
+			fallback = opt.ID
+		}
+	}
+	return fallback
+}
+
 // --- AI Draft Parsing Helpers ---
 
 func buildAIDraftPrompt(userPrompt string) string {
 	return fmt.Sprintf(`You are drafting a Hydra AI Coworker blueprint from the Owner's description.
-Return ONLY a single valid JSON object (no surrounding commentary) with these fields:
+IMPORTANT EXECUTION CONSTRAINTS (headless non-interactive mode):
+- This is a pure text JSON generation step. Do NOT call any tools, do NOT execute any shell commands, do NOT read or list local files or directories, and do NOT ask interactive questions.
+- Generate the blueprint solely from the Owner request below and return ONLY a single valid JSON object (no surrounding commentary, no markdown prose outside JSON) with these fields:
 {
   "id": "lowercase-slug",
   "name": "Display Name",

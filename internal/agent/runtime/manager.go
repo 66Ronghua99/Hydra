@@ -2354,6 +2354,10 @@ func mergePatches(base, override ConfigPatch) ConfigPatch {
 	if override.ToolApprovalMode != "" {
 		out.ToolApprovalMode = override.ToolApprovalMode
 	}
+	if strings.EqualFold(strings.TrimSpace(out.ToolApprovalMode), ToolApprovalDeny) {
+		out.ToolApprovalMode = ToolApprovalDeny
+		out.AutoApproveTools = false
+	}
 	if override.UseBotBroker {
 		out.UseBotBroker = true
 	}

@@ -63,6 +63,10 @@ func (k SessionKey) String() string {
 const (
 	ToolApprovalNone = ""
 	ToolApprovalAll  = "all"
+	// ToolApprovalDeny automatically denies/cancels any tool approval or interactive prompt
+	// for headless non-interactive ephemeral sessions (e.g. AI coworker draft generation)
+	// so they never deadlock waiting for a human UI response.
+	ToolApprovalDeny = "deny"
 )
 
 // ConfigPatch represents an incremental update to a session's runtime configuration.
@@ -78,7 +82,10 @@ type ConfigPatch struct {
 }
 
 func (p ConfigPatch) EffectiveToolApprovalMode() string {
-	if strings.ToLower(strings.TrimSpace(p.ToolApprovalMode)) == ToolApprovalAll {
+	switch strings.ToLower(strings.TrimSpace(p.ToolApprovalMode)) {
+	case ToolApprovalDeny:
+		return ToolApprovalDeny
+	case ToolApprovalAll:
 		return ToolApprovalAll
 	}
 	if p.AutoApproveTools {
