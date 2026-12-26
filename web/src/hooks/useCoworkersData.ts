@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   CoworkerDraftJob,
+  CoworkerScopeSummary,
   CoworkerSummary,
   CoworkerTemplate,
   CreateWorkroomResponse,
@@ -31,8 +32,11 @@ import {
   fetchOlderWorkroomMessages,
   fetchWorkroomDetail,
   fetchWorkroomSchedules,
+  mergeCoworkerSummaries,
+  mergeKnownScopeSummaries,
   type LoadWorkroomDetailOptions,
 } from "./coworkersDataFetchers.js";
+import { normalizeDirPath, pathBaseName } from "../utils/pathUtils.js";
 
 export type { LoadWorkroomDetailOptions } from "./coworkersDataFetchers.js";
 
@@ -52,6 +56,7 @@ export interface UseCoworkersDataOptions {
   fetchWorkroomsShared?: (machineId: string) => Promise<WorkroomSummary[] | null>;
   initialWorkrooms?: WorkroomSummary[];
   initialCoworkers?: CoworkerSummary[];
+  initialKnownScopes?: CoworkerScopeSummary[];
   initialSelectedWorkroomId?: string | null;
   initialMessages?: WorkroomMessage[];
   initialSchedules?: WorkroomSchedule[];
@@ -69,6 +74,7 @@ export function useCoworkersData({
   fetchWorkroomsShared,
   initialWorkrooms,
   initialCoworkers,
+  initialKnownScopes,
   initialSelectedWorkroomId,
   initialMessages,
   initialSchedules,
@@ -94,6 +100,9 @@ export function useCoworkersData({
 
   const [workrooms, setWorkrooms] = useState<WorkroomSummary[]>(seedWorkrooms ?? []);
   const [coworkers, setCoworkers] = useState<CoworkerSummary[]>(initialCoworkers ?? []);
+  const [knownScopes, setKnownScopes] = useState<CoworkerScopeSummary[]>(
+    initialKnownScopes ?? []
+  );
   const [templates, setTemplates] = useState<CoworkerTemplate[]>(() =>
     activeMachineId ? (runtimeMemoryCache.getCoworkerTemplates(activeMachineId) ?? []) : []
   );
@@ -285,11 +294,69 @@ export function useCoworkersData({
         setWorkrooms,
         setSelectedWorkroomId,
         setCoworkers,
+        setKnownScopes,
         setTemplates,
         setDraftJobs,
       });
     },
     [client, activeMachineId, isOnline, fetchWorkroomsShared]
+  );
+
+  // Scan an arbitrary allowed project directory on-demand for `.hydra/coworkers/` and merge results.
+  const scanProjectScope = useCallback(
+    async (
+      rawScopeRoot: string
+    ): Promise<{ ok: boolean; scopeRoot: string; foundCount: number; error?: string }> => {
+      const scopeRoot = normalizeDirPath(rawScopeRoot);
+      if (!activeMachineId || !isOnline || !scopeRoot) {
+        return { ok: false, scopeRoot, foundCount: 0, error: "Machine offline or empty path" };
+      }
+      const cacheEpoch = runtimeMemoryCache.captureEpoch(activeMachineId);
+      try {
+        const resp = await client.listCoworkers(activeMachineId, { scope_root: scopeRoot });
+        if (
+          unmountedRef.current ||
+          !runtimeMemoryCache.isEpochCurrent(activeMachineId, cacheEpoch)
+        ) {
+          return { ok: false, scopeRoot, foundCount: 0 };
+        }
+        if (resp.error || !resp.payload) {
+          return {
+            ok: false,
+            scopeRoot,
+            foundCount: 0,
+            error: resp.error?.message || "Failed to scan project directory",
+          };
+        }
+        const returnedCoworkers = resp.payload.coworkers ?? [];
+        const matchedInScope = returnedCoworkers.filter(
+          (c) => normalizeDirPath(c.scope_root) === scopeRoot
+        );
+        setCoworkers((prev) => mergeCoworkerSummaries(prev, returnedCoworkers));
+        const returnedScopes = resp.payload.known_scopes ?? [];
+        const fallbackScope: CoworkerScopeSummary = {
+          scope_root: scopeRoot,
+          name: pathBaseName(scopeRoot, scopeRoot) || scopeRoot,
+          is_git_repo: false,
+          coworker_count: matchedInScope.length,
+        };
+        const scopesToMerge = returnedScopes.some(
+          (s) => normalizeDirPath(s.scope_root) === scopeRoot
+        )
+          ? returnedScopes
+          : [...returnedScopes, fallbackScope];
+        setKnownScopes((prev) => mergeKnownScopeSummaries(prev, scopesToMerge));
+        return { ok: true, scopeRoot, foundCount: matchedInScope.length };
+      } catch (e: unknown) {
+        return {
+          ok: false,
+          scopeRoot,
+          foundCount: 0,
+          error: e instanceof Error ? e.message : "Failed to scan project directory",
+        };
+      }
+    },
+    [client, activeMachineId, isOnline]
   );
 
   // M13: Lazy-load recruit templates once per machine on modal open & keep in RAM cache.
@@ -558,13 +625,14 @@ export function useCoworkersData({
     initialSelectedWorkroomId,
   ]);
 
-  // Clear schedules strictly on machine switch to avoid cross-machine state leakage.
+  // Clear schedules & knownScopes strictly on machine switch to avoid cross-machine state leakage.
   useEffect(() => {
     if (prevMachineIdForSchedulesRef.current !== activeMachineId) {
       prevMachineIdForSchedulesRef.current = activeMachineId;
       loadSchedulesSeqRef.current += 1;
       setWorkroomSchedules([]);
       setLoadingSchedules(false);
+      setKnownScopes([]);
     }
   }, [activeMachineId]);
 
@@ -605,6 +673,7 @@ export function useCoworkersData({
           workroomsInitializedForMachineRef.current = machineId;
         },
         setCoworkers,
+        setKnownScopes,
         setDraftJobs,
         onDraftJobCompleted: (coworker) => {
           onDraftJobCompletedRef.current?.(coworker);
@@ -769,6 +838,9 @@ export function useCoworkersData({
     workrooms,
     coworkers,
     setCoworkers,
+    knownScopes,
+    setKnownScopes,
+    scanProjectScope,
     templates,
     draftJobs,
     setDraftJobs,

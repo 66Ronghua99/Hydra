@@ -219,6 +219,8 @@ function CoworkersViewInner({
     workrooms,
     coworkers,
     setCoworkers,
+    knownScopes,
+    scanProjectScope,
     templates,
     draftJobs,
     setDraftJobs,
@@ -346,7 +348,9 @@ function CoworkersViewInner({
   }, [selectedRosterKey]);
   const [showNewWorkroomModal, setShowNewWorkroomModal] = useState(false);
   const [newWorkroomInitialMemberIds, setNewWorkroomInitialMemberIds] = useState<string[]>([]);
+  const [newWorkroomInitialMemberKeys, setNewWorkroomInitialMemberKeys] = useState<string[]>([]);
   const [showRecruitModal, setShowRecruitModal] = useState(false);
+  const [recruitDefaultScopeRoot, setRecruitDefaultScopeRoot] = useState("");
   const [scheduleModal, setScheduleModal] = useState<{
     open: boolean;
     schedule: WorkroomSchedule | null;
@@ -530,6 +534,7 @@ function CoworkersViewInner({
 
   const openNewWorkroomModal = useCallback(() => {
     setNewWorkroomInitialMemberIds([]);
+    setNewWorkroomInitialMemberKeys([]);
     setShowNewWorkroomModal(true);
     closeLeftDrawer();
   }, [closeLeftDrawer]);
@@ -754,7 +759,10 @@ function CoworkersViewInner({
             <button
               type="button"
               data-testid="btn-recruit-coworker"
-              onClick={() => setShowRecruitModal(true)}
+              onClick={() => {
+                setRecruitDefaultScopeRoot("");
+                setShowRecruitModal(true);
+              }}
               disabled={writesDisabled}
               className="h-7 inline-flex items-center gap-1 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-2.5 text-xs font-medium text-accent-fg transition"
             >
@@ -858,7 +866,10 @@ function CoworkersViewInner({
         <div className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-4">
           <div className="max-w-6xl mx-auto">
             <TeamRosterPanel
+              client={client}
+              machineId={activeMachineId}
               coworkers={coworkers}
+              knownScopes={knownScopes}
               draftJobs={draftJobs}
               loading={loading}
               error={error || undefined}
@@ -869,7 +880,11 @@ function CoworkersViewInner({
                 setSelectedRosterInitialDoc(opts?.initialDoc ?? "soul");
                 setSelectedRosterKey(coworkerCompositeKey(c));
               }}
-              onRecruitClick={() => setShowRecruitModal(true)}
+              onRecruitClick={(defaultScopeRoot) => {
+                setRecruitDefaultScopeRoot(defaultScopeRoot ?? "");
+                setShowRecruitModal(true);
+              }}
+              onScanProjectScope={isOnline ? scanProjectScope : undefined}
               onOpenImport={
                 activeMachine
                   ? () =>
@@ -882,6 +897,7 @@ function CoworkersViewInner({
               onExportCoworkers={isOnline ? handleExportCoworkers : undefined}
               onStartWorkroomWith={(c) => {
                 setNewWorkroomInitialMemberIds([c.id]);
+                setNewWorkroomInitialMemberKeys([coworkerCompositeKey(c)]);
                 setShowNewWorkroomModal(true);
               }}
               onCancelDraftJob={(jobId) => void handleCancelDraftJob(jobId)}
@@ -1178,6 +1194,7 @@ function CoworkersViewInner({
         writesDisabled={writesDisabled}
         writableOtherMachines={writableOtherMachines}
         coworkers={coworkers}
+        knownScopes={knownScopes}
         templates={templates}
         selectedRosterCoworker={selectedRosterCoworker}
         selectedRosterInitialDoc={selectedRosterInitialDoc}
@@ -1185,7 +1202,9 @@ function CoworkersViewInner({
         transferModal={transferModal}
         showNewWorkroomModal={showNewWorkroomModal}
         newWorkroomInitialMemberIds={newWorkroomInitialMemberIds}
+        newWorkroomInitialMemberKeys={newWorkroomInitialMemberKeys}
         showRecruitModal={showRecruitModal}
+        recruitDefaultScopeRoot={recruitDefaultScopeRoot}
         inlineFileModal={inlineFileModal}
         inlineDiffModal={inlineDiffModal}
         selectedWorkroom={selectedWorkroom}

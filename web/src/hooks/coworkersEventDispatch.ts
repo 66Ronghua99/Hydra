@@ -8,6 +8,7 @@ import {
   type CoworkerDraftJob,
   type CoworkerDraftJobEvent,
   type CoworkerRosterUpdatedEvent,
+  type CoworkerScopeSummary,
   type CoworkerSummary,
   type WireFrame,
   type WorkroomMemberStatusEvent,
@@ -34,6 +35,7 @@ export interface CoworkersEventHandlers {
   seenMessageIdsByRoom: Map<string, Set<number>>;
   markWorkroomsInitialized: (machineId: string) => void;
   setCoworkers: (coworkers: CoworkerSummary[]) => void;
+  setKnownScopes?: (scopes: CoworkerScopeSummary[]) => void;
   setDraftJobs?: (updater: (prev: CoworkerDraftJob[]) => CoworkerDraftJob[]) => void;
   onDraftJobCompleted?: (coworker: CoworkerSummary) => void;
   setWorkrooms: (updater: (prev: WorkroomSummary[]) => WorkroomSummary[]) => void;
@@ -68,6 +70,9 @@ export function dispatchCoworkersEventFrame(
     const payload = frame.payload as CoworkerRosterUpdatedEvent | undefined;
     if (payload?.coworkers) {
       handlers.setCoworkers(payload.coworkers);
+      if (Array.isArray(payload.known_scopes)) {
+        handlers.setKnownScopes?.(payload.known_scopes);
+      }
       return true;
     }
     return false;

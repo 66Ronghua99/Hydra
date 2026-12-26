@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import {
   ActionCreateWorkroom,
+  type CoworkerScopeSummary,
   type CoworkerSummary,
   type CreateWorkroomRequest,
   type CreateWorkroomResponse,
@@ -243,13 +244,57 @@ async function probePathIsGitRepo(
   return false;
 }
 
+export interface BoundProjectScopeHint {
+  scopeRoot: string;
+  name: string;
+  isGitRepo?: boolean;
+}
+
+/**
+ * Computes deduplicated Project-Local `scope_root` paths referenced by selected
+ * members that are NOT yet mounted in the Workroom's `workspaces` list.
+ */
+export function computeMissingBoundScopes(
+  selectedMembers: ReadonlyArray<Pick<SelectedMemberDraft, "scope_root">>,
+  workspaces: ReadonlyArray<Pick<WorkspaceMountDraft, "path">>,
+  knownScopes?: ReadonlyArray<CoworkerScopeSummary>
+): BoundProjectScopeHint[] {
+  const mounted = new Set(
+    workspaces.map((w) => normalizeWorkspacePath(w.path).toLowerCase()).filter(Boolean)
+  );
+  const metaByRoot = new Map<string, CoworkerScopeSummary>();
+  for (const s of knownScopes ?? []) {
+    const norm = normalizeWorkspacePath(s.scope_root);
+    if (norm) metaByRoot.set(norm.toLowerCase(), s);
+  }
+  const seen = new Set<string>();
+  const missing: BoundProjectScopeHint[] = [];
+  for (const m of selectedMembers) {
+    const norm = normalizeWorkspacePath(m.scope_root);
+    if (!norm) continue;
+    const key = norm.toLowerCase();
+    if (mounted.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    const meta = metaByRoot.get(key);
+    missing.push({
+      scopeRoot: norm,
+      name: meta?.name || baseName(norm),
+      isGitRepo: meta?.is_git_repo,
+    });
+  }
+  return missing;
+}
+
 export interface NewWorkroomModalProps {
   client: HydraClient;
   vault: VaultKeyManager;
   machineId: string;
   coworkers: ReadonlyArray<CoworkerSummary>;
+  knownScopes?: ReadonlyArray<CoworkerScopeSummary>;
   recentPaths?: string[];
   initialMemberIds?: string[];
+  /** Optional composite keys (`scope_root::coworker_id`) for exact scope-aware pre-selection. */
+  initialMemberKeys?: string[];
   initialWorkspaces?: WorkspaceMountDraft[];
   onClose: () => void;
   onCreated: (resp: CreateWorkroomResponse) => void;
@@ -261,8 +306,10 @@ export function NewWorkroomModal({
   vault,
   machineId,
   coworkers,
+  knownScopes = [],
   recentPaths = [],
   initialMemberIds = [],
+  initialMemberKeys = [],
   initialWorkspaces = [],
   onClose,
   onCreated,
@@ -273,9 +320,25 @@ export function NewWorkroomModal({
   const [goal, setGoal] = useState("");
   const [selectedMembers, setSelectedMembers] = useState<SelectedMemberDraft[]>(() => {
     const initial: SelectedMemberDraft[] = [];
+    const seenIds = new Set<string>();
+    for (const compositeKey of initialMemberKeys) {
+      const found = coworkers.find(
+        (c) => coworkerCompositeKey(c) === compositeKey && c.trust_status === "trusted"
+      );
+      if (found && !seenIds.has(found.id)) {
+        seenIds.add(found.id);
+        initial.push({
+          coworker_id: found.id,
+          scope_root: found.scope_root,
+          workspace_access: "rw",
+        });
+      }
+    }
     for (const id of initialMemberIds) {
+      if (seenIds.has(id)) continue;
       const found = coworkers.find((c) => c.id === id && c.trust_status === "trusted");
       if (found) {
+        seenIds.add(found.id);
         initial.push({
           coworker_id: found.id,
           scope_root: found.scope_root,
@@ -287,9 +350,7 @@ export function NewWorkroomModal({
   });
   const [leadCoworkerId, setLeadCoworkerId] = useState<string>(() =>
     reconcileLeadSelection(
-      initialMemberIds.filter((id) =>
-        coworkers.some((c) => c.id === id && c.trust_status === "trusted")
-      ),
+      selectedMembers.map((m) => m.coworker_id),
       ""
     )
   );
@@ -328,20 +389,73 @@ export function NewWorkroomModal({
     [selectedCoworkerObjects, workspaces.length]
   );
 
+  const missingBoundScopes = useMemo(
+    () => computeMissingBoundScopes(selectedMembers, workspaces, knownScopes),
+    [selectedMembers, workspaces, knownScopes]
+  );
+
   const toggleMember = (coworker: CoworkerSummary) => {
     if (coworker.trust_status !== "trusted") return;
     setSelectedMembers((prev) => {
-      const exists = prev.some((m) => m.coworker_id === coworker.id);
-      return exists
-        ? prev.filter((m) => m.coworker_id !== coworker.id)
-        : [
-            ...prev,
-            {
-              coworker_id: coworker.id,
-              scope_root: coworker.scope_root,
-              workspace_access: "rw" as const,
-            },
-          ];
+      const sameExact = prev.some(
+        (m) =>
+          m.coworker_id === coworker.id &&
+          normalizeWorkspacePath(m.scope_root) === normalizeWorkspacePath(coworker.scope_root)
+      );
+      if (sameExact) {
+        return prev.filter(
+          (m) =>
+            !(
+              m.coworker_id === coworker.id &&
+              normalizeWorkspacePath(m.scope_root) === normalizeWorkspacePath(coworker.scope_root)
+            )
+        );
+      }
+      // Replace any other scope's entry sharing the same slug ID so a workroom never has duplicate IDs.
+      const withoutSameId = prev.filter((m) => m.coworker_id !== coworker.id);
+      return [
+        ...withoutSameId,
+        {
+          coworker_id: coworker.id,
+          scope_root: coworker.scope_root,
+          workspace_access: "rw" as const,
+        },
+      ];
+    });
+  };
+
+  const handleMountBoundScope = async (hint: BoundProjectScopeHint) => {
+    const cleaned = normalizeWorkspacePath(hint.scopeRoot);
+    if (!cleaned) return;
+    if (workspaces.some((w) => normalizeWorkspacePath(w.path) === cleaned)) return;
+    setProbingPath(true);
+    const isGitRepo =
+      hint.isGitRepo !== undefined
+        ? hint.isGitRepo
+        : await probePathIsGitRepo(client, machineId, cleaned);
+    setProbingPath(false);
+    setWorkspaces((prev) => appendWorkspaceMountDraft(prev, cleaned, isGitRepo));
+  };
+
+  const handleMountAllBoundScopes = async () => {
+    if (missingBoundScopes.length === 0) return;
+    setProbingPath(true);
+    const resolved = await Promise.all(
+      missingBoundScopes.map(async (hint) => {
+        const isGitRepo =
+          hint.isGitRepo !== undefined
+            ? hint.isGitRepo
+            : await probePathIsGitRepo(client, machineId, hint.scopeRoot);
+        return { path: hint.scopeRoot, isGitRepo };
+      })
+    );
+    setProbingPath(false);
+    setWorkspaces((prev) => {
+      let next = [...prev];
+      for (const item of resolved) {
+        next = appendWorkspaceMountDraft(next, item.path, item.isGitRepo);
+      }
+      return next;
     });
   };
 
@@ -536,10 +650,17 @@ export function NewWorkroomModal({
             ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 {coworkers.map((c) => {
-                  const selected = selectedMembers.find((m) => m.coworker_id === c.id);
+                  const selected = selectedMembers.find(
+                    (m) =>
+                      m.coworker_id === c.id &&
+                      normalizeWorkspacePath(m.scope_root) ===
+                        normalizeWorkspacePath(c.scope_root)
+                  );
                   const isLead =
-                    selectedMembers.length > 1 && effectiveLeadId === c.id;
+                    selectedMembers.length > 1 && effectiveLeadId === c.id && Boolean(selected);
                   const untrusted = c.trust_status !== "trusted";
+                  const isProjectLocal = Boolean(c.scope_root);
+                  const projectLabel = isProjectLocal ? baseName(c.scope_root) : "";
                   const token = getCoworkerColorToken(c.color, c.id);
 
                   return (
@@ -557,6 +678,13 @@ export function NewWorkroomModal({
                       <button
                         type="button"
                         disabled={untrusted}
+                        title={
+                          untrusted
+                            ? t("newWorkroom.untrustedMemberHint")
+                            : isProjectLocal
+                              ? c.scope_root
+                              : undefined
+                        }
                         onClick={() => toggleMember(c)}
                         className="flex items-center gap-2 min-w-0 flex-1 text-left disabled:cursor-not-allowed"
                       >
@@ -566,7 +694,7 @@ export function NewWorkroomModal({
                           {c.avatar?.trim() || getCoworkerInitials(c.name, c.id)}
                         </div>
                         <div className="min-w-0">
-                          <div className="flex items-center gap-1">
+                          <div className="flex items-center gap-1 min-w-0">
                             <span className="text-xs font-medium text-fg truncate">
                               {c.name}
                             </span>
@@ -577,13 +705,29 @@ export function NewWorkroomModal({
                           <div className="text-[10.5px] text-fg-muted truncate">
                             {c.runtime.cli} · {c.title}
                           </div>
+                          {isProjectLocal && (
+                            <div
+                              data-testid={`workroom-member-scope-${c.id}`}
+                              title={c.scope_root}
+                              className="mt-0.5 inline-flex items-center gap-1 rounded border border-info-line/60 bg-info-subtle/60 px-1.5 py-0.25 text-[9.5px] font-medium text-info max-w-full"
+                            >
+                              <FolderGit2 className="h-2.5 w-2.5 shrink-0" />
+                              <span className="truncate">
+                                {t("newWorkroom.memberProjectLocalBadge", {
+                                  name: projectLabel,
+                                })}
+                              </span>
+                            </div>
+                          )}
                         </div>
                       </button>
 
                       {untrusted ? (
                         <span className="inline-flex items-center gap-1 rounded border border-warning-line bg-warning-subtle px-1.5 py-0.5 text-[10px] text-warning shrink-0">
                           <ShieldAlert className="h-2.5 w-2.5" />
-                          {t("roster.needsTrust")}
+                          {c.trust_status === "modified"
+                            ? t("roster.needsReTrust")
+                            : t("roster.needsTrust")}
                         </span>
                       ) : (
                         selected && (
@@ -632,6 +776,54 @@ export function NewWorkroomModal({
               </div>
             )}
           </section>
+
+          {/* One-Click Mount Bound Project-Local Workspaces Banner */}
+          {missingBoundScopes.length > 0 && (
+            <section
+              data-testid="workroom-mount-bound-projects-banner"
+              className="rounded-xl border border-info-line bg-info-subtle/50 p-3 flex flex-col gap-2"
+            >
+              <div className="flex items-start gap-2">
+                <FolderGit2 className="h-4 w-4 text-info shrink-0 mt-0.5" />
+                <div className="min-w-0 flex-1">
+                  <div className="text-xs font-semibold text-fg">
+                    {t("newWorkroom.mountBoundTitle")}
+                  </div>
+                  <p className="text-[11px] text-fg-secondary mt-0.5 leading-relaxed">
+                    {t("newWorkroom.mountBoundDesc")}
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 pl-6">
+                {missingBoundScopes.map((hint, idx) => (
+                  <button
+                    key={hint.scopeRoot}
+                    type="button"
+                    disabled={probingPath}
+                    data-testid={`mount-bound-scope-btn-${idx}`}
+                    title={hint.scopeRoot}
+                    onClick={() => void handleMountBoundScope(hint)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-info-line bg-surface hover:bg-hover disabled:opacity-50 px-2.5 py-1 text-[11px] font-medium text-info transition"
+                  >
+                    <Plus className="h-3 w-3 shrink-0" />
+                    <span>{t("newWorkroom.mountBoundBtn", { name: hint.name })}</span>
+                  </button>
+                ))}
+                {missingBoundScopes.length > 1 && (
+                  <button
+                    type="button"
+                    disabled={probingPath}
+                    data-testid="mount-all-bound-scopes-btn"
+                    onClick={() => void handleMountAllBoundScopes()}
+                    className="inline-flex items-center gap-1 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-50 px-2.5 py-1 text-[11px] font-medium text-accent-fg transition"
+                  >
+                    <FolderPlus className="h-3 w-3 shrink-0" />
+                    <span>{t("newWorkroom.mountAllBoundBtn")}</span>
+                  </button>
+                )}
+              </div>
+            </section>
+          )}
 
           {/* Optional Workspaces Mount List (0 / 1 / N) */}
           <section className="flex flex-col gap-2">

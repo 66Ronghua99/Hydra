@@ -1,6 +1,7 @@
 import {
   ActionListWorkroomSchedules,
   type CoworkerDraftJob,
+  type CoworkerScopeSummary,
   type CoworkerSummary,
   type CoworkerTemplate,
   type HydraClient,
@@ -9,6 +10,8 @@ import {
   type WorkroomSchedule,
   type WorkroomSummary,
 } from "@hydra/protocol";
+import { coworkerCompositeKey } from "../components/coworkers/coworkerUtils.js";
+import { normalizeDirPath } from "../utils/pathUtils.js";
 import {
   mergeReferencedMessages,
   mergeWorkroomInList,
@@ -36,6 +39,43 @@ export interface CoworkersLoadRefs {
   workroomsInitializedForMachineRef: { current: string | null };
 }
 
+export function mergeCoworkerSummaries(
+  existing: ReadonlyArray<CoworkerSummary>,
+  incoming: ReadonlyArray<CoworkerSummary>
+): CoworkerSummary[] {
+  const byKey = new Map<string, CoworkerSummary>();
+  for (const c of existing) {
+    byKey.set(coworkerCompositeKey(c), c);
+  }
+  for (const c of incoming) {
+    byKey.set(coworkerCompositeKey(c), c);
+  }
+  return Array.from(byKey.values());
+}
+
+export function mergeKnownScopeSummaries(
+  existing: ReadonlyArray<CoworkerScopeSummary>,
+  incoming: ReadonlyArray<CoworkerScopeSummary>
+): CoworkerScopeSummary[] {
+  const byRoot = new Map<string, CoworkerScopeSummary>();
+  for (const s of existing) {
+    const norm = normalizeDirPath(s.scope_root);
+    if (norm) byRoot.set(norm, { ...s, scope_root: norm });
+  }
+  for (const s of incoming) {
+    const norm = normalizeDirPath(s.scope_root);
+    if (norm) byRoot.set(norm, { ...s, scope_root: norm });
+  }
+  return Array.from(byRoot.values()).sort((a, b) => {
+    if (b.coworker_count !== a.coworker_count) {
+      return b.coworker_count - a.coworker_count;
+    }
+    const byName = a.name.localeCompare(b.name);
+    if (byName !== 0) return byName;
+    return a.scope_root.localeCompare(b.scope_root);
+  });
+}
+
 export async function fetchCoworkersSnapshot(opts: {
   client: Pick<HydraClient, "listWorkrooms" | "listCoworkers">;
   activeMachineId: string;
@@ -52,6 +92,7 @@ export async function fetchCoworkersSnapshot(opts: {
   setWorkrooms: (rooms: WorkroomSummary[]) => void;
   setSelectedWorkroomId: (updater: (prev: string | null) => string | null) => void;
   setCoworkers: (coworkers: CoworkerSummary[]) => void;
+  setKnownScopes?: (scopes: CoworkerScopeSummary[]) => void;
   setTemplates: (templates: CoworkerTemplate[]) => void;
   setDraftJobs?: (jobs: CoworkerDraftJob[]) => void;
 }): Promise<void> {
@@ -68,6 +109,7 @@ export async function fetchCoworkersSnapshot(opts: {
     setWorkrooms,
     setSelectedWorkroomId,
     setCoworkers,
+    setKnownScopes,
     setTemplates,
     setDraftJobs,
   } = opts;
@@ -117,6 +159,7 @@ export async function fetchCoworkersSnapshot(opts: {
     }
     if (!rosterResp.error && rosterResp.payload) {
       setCoworkers(rosterResp.payload.coworkers ?? []);
+      setKnownScopes?.(rosterResp.payload.known_scopes ?? []);
       if (rosterResp.payload.templates && rosterResp.payload.templates.length > 0) {
         runtimeMemoryCache.setCoworkerTemplates(activeMachineId, rosterResp.payload.templates);
         setTemplates(rosterResp.payload.templates);

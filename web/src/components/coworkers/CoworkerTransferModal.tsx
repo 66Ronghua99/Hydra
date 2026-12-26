@@ -6,10 +6,12 @@ import {
   ClipboardPaste,
   Cpu,
   FileUp,
+  FolderGit2,
   Globe,
   Loader2,
   RotateCcw,
   ShieldAlert,
+  ShieldCheck,
   Upload,
   X,
 } from "lucide-react";
@@ -17,6 +19,7 @@ import {
   ActionCreateCoworker,
   ActionUpdateCoworker,
   type CoworkerDetail,
+  type CoworkerScopeSummary,
   type CoworkerSummary,
   type CreateCoworkerResponse,
   type HydraClient,
@@ -25,12 +28,17 @@ import {
   type VaultKeyManager,
 } from "@hydra/protocol";
 import {
+  CoworkerScopeSelector,
+  isScopeSelectionValid,
+  type CoworkerScopeMode,
+} from "./CoworkerScopeSelector.js";
+import {
   TRANSFER_RPC_CONCURRENCY,
   buildTransferCreatePayload,
   buildTransferUpdatePayload,
   computeCoworkerDiffTags,
   mapWithConcurrency,
-  matchGlobalCoworkerById,
+  matchCoworkerInScope,
   parsePortableBundleText,
   serializePortableBundle,
   validatePortableBundleFileSize,
@@ -38,6 +46,8 @@ import {
   type ParsedPortableCoworkerEntry,
   type PortableCoworkerBundle,
 } from "./coworkerTransfer.js";
+import { mergeCoworkerSummaries } from "../../hooks/coworkersDataFetchers.js";
+import { normalizeDirPath } from "../../utils/pathUtils.js";
 import { dispatchSignedCoworkerAction } from "./coworkerUtils.js";
 import { useTranslation } from "../../i18n/index.js";
 
@@ -72,6 +82,8 @@ export async function executeCoworkerTransfer(opts: {
   client: HydraClient;
   vault: VaultKeyManager;
   targetMachineId: string;
+  targetScopeRoot?: string;
+  autoTrust?: boolean;
   plan: ReadonlyArray<TransferExecutionItemPlan>;
   includeMemory: boolean;
   stripPinned: boolean;
@@ -82,6 +94,8 @@ export async function executeCoworkerTransfer(opts: {
     client,
     vault,
     targetMachineId,
+    targetScopeRoot = "",
+    autoTrust = false,
     plan,
     includeMemory,
     stripPinned,
@@ -136,6 +150,8 @@ export async function executeCoworkerTransfer(opts: {
       const payload = buildTransferCreatePayload(step.entry, {
         includeMemory,
         stripPinned,
+        scopeRoot: targetScopeRoot || undefined,
+        autoTrust: Boolean(targetScopeRoot && autoTrust),
       });
       const res = await dispatchSignedCoworkerAction<CreateCoworkerResponse>({
         client,
@@ -169,6 +185,7 @@ export async function executeCoworkerTransfer(opts: {
       const payload = buildTransferUpdatePayload(step.entry, {
         includeMemory,
         stripPinned,
+        scopeRoot: targetScopeRoot || undefined,
       });
       const res = await dispatchSignedCoworkerAction<UpdateCoworkerResponse>({
         client,
@@ -211,8 +228,12 @@ export interface CoworkerTransferModalProps {
   targetMachine: MachineInfo;
   /** Current coworker list on targetMachine (optional; fetched automatically in push_machine mode). */
   initialTargetCoworkers?: ReadonlyArray<CoworkerSummary>;
+  /** Known project scopes on targetMachine (only pass when targetMachine is activeMachine; push_machine always fetches from targetMachine). */
+  initialTargetKnownScopes?: ReadonlyArray<CoworkerScopeSummary>;
   /** Required in overwrite_single mode to enforce strict single-ID lock. */
   expectedCoworkerId?: string;
+  /** Optional locked scope root in overwrite_single mode. */
+  expectedScopeRoot?: string;
   /** Pre-populated portable bundle in push_machine mode. */
   initialBundle?: PortableCoworkerBundle;
   /** Source machine display name for push_machine header context. */
@@ -228,7 +249,9 @@ export function CoworkerTransferModal({
   vault,
   targetMachine,
   initialTargetCoworkers,
+  initialTargetKnownScopes,
   expectedCoworkerId,
+  expectedScopeRoot = "",
   initialBundle,
   sourceMachineName,
   onClose,
@@ -236,6 +259,13 @@ export function CoworkerTransferModal({
   onRequestUnlock,
 }: CoworkerTransferModalProps) {
   const { t } = useTranslation();
+  const lockedScopeRoot =
+    mode === "overwrite_single" ? normalizeDirPath(expectedScopeRoot) : "";
+  const [scopeMode, setScopeMode] = useState<CoworkerScopeMode>(() =>
+    lockedScopeRoot ? "project" : "global"
+  );
+  const [scopeRoot, setScopeRoot] = useState<string>(lockedScopeRoot);
+  const [autoTrust, setAutoTrust] = useState(false);
   const [rawText, setRawText] = useState<string>(() =>
     initialBundle ? serializePortableBundle(initialBundle) : ""
   );
@@ -251,6 +281,12 @@ export function CoworkerTransferModal({
 
   const [targetCoworkers, setTargetCoworkers] = useState<CoworkerSummary[]>(
     () => (initialTargetCoworkers ? [...initialTargetCoworkers] : [])
+  );
+  const [targetKnownScopes, setTargetKnownScopes] = useState<CoworkerScopeSummary[]>(
+    () =>
+      mode !== "push_machine" && initialTargetKnownScopes
+        ? [...initialTargetKnownScopes]
+        : []
   );
   const [loadingTargetRoster, setLoadingTargetRoster] = useState(
     mode === "push_machine" && !initialTargetCoworkers
@@ -272,16 +308,30 @@ export function CoworkerTransferModal({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const diffFetchSeqRef = useRef(0);
 
-  // Load target machine roster in push_machine mode (or whenever not supplied).
+  const effectiveTargetScopeRoot =
+    mode === "overwrite_single"
+      ? lockedScopeRoot
+      : scopeMode === "project"
+        ? normalizeDirPath(scopeRoot)
+        : "";
+  const scopeValid =
+    mode === "overwrite_single" || isScopeSelectionValid(scopeMode, scopeRoot);
+
+  // Load target machine roster & knownScopes in push_machine mode (or whenever not supplied).
+  // Strictly bound to targetMachine.machine_id — never leaks source machine paths.
   useEffect(() => {
     if (mode !== "push_machine" && initialTargetCoworkers) {
       setTargetCoworkers([...initialTargetCoworkers]);
+      if (initialTargetKnownScopes) {
+        setTargetKnownScopes([...initialTargetKnownScopes]);
+      }
       setLoadingTargetRoster(false);
       return;
     }
     let cancelled = false;
     setLoadingTargetRoster(true);
     setTargetRosterError("");
+    setTargetKnownScopes([]);
     void client
       .listCoworkers(targetMachine.machine_id)
       .then((resp) => {
@@ -291,9 +341,11 @@ export function CoworkerTransferModal({
             resp.error?.message || t("transfer.errLoadTargetRoster")
           );
           setTargetCoworkers([]);
+          setTargetKnownScopes([]);
           return;
         }
         setTargetCoworkers(resp.payload.coworkers ?? []);
+        setTargetKnownScopes(resp.payload.known_scopes ?? []);
       })
       .catch((err) => {
         if (cancelled) return;
@@ -307,7 +359,29 @@ export function CoworkerTransferModal({
     return () => {
       cancelled = true;
     };
-  }, [client, initialTargetCoworkers, mode, t, targetMachine.machine_id]);
+  }, [client, initialTargetCoworkers, initialTargetKnownScopes, mode, t, targetMachine.machine_id]);
+
+  // When targeting a browsed Project-Local directory on targetMachine, fetch its coworkers
+  // so conflict detection inside that project scope is accurate even for newly browsed dirs.
+  useEffect(() => {
+    if (!effectiveTargetScopeRoot || typeof client.listCoworkers !== "function") return;
+    let cancelled = false;
+    void client
+      .listCoworkers(targetMachine.machine_id, { scope_root: effectiveTargetScopeRoot })
+      .then((resp) => {
+        if (cancelled || resp.error || !resp.payload) return;
+        const incoming = resp.payload.coworkers ?? [];
+        if (incoming.length > 0) {
+          setTargetCoworkers((prev) => mergeCoworkerSummaries(prev, incoming));
+        }
+      })
+      .catch(() => {
+        // Non-fatal; directory may not have .hydra/coworkers yet
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, targetMachine.machine_id, effectiveTargetScopeRoot]);
 
   const parseResult = useMemo(() => parsePortableBundleText(rawText), [rawText]);
 
@@ -341,18 +415,18 @@ export function CoworkerTransferModal({
   const effectiveStrategy: CoworkerTransferConflictStrategy =
     mode === "overwrite_single" ? "overwrite" : conflictStrategy;
 
-  // Match ONLY target machine Global coworkers (`!scope_root`).
+  // Match ONLY coworkers inside the selected target scope (Global or specific Project-Local).
   const matchedExistingIdsKey = useMemo(() => {
     if (!parseResult.ok) return "";
     const ids: string[] = [];
     for (const entry of parseResult.entries) {
       if (!entry.valid || !entry.item) continue;
-      if (matchGlobalCoworkerById(targetCoworkers, entry.item.id)) {
+      if (matchCoworkerInScope(targetCoworkers, entry.item.id, effectiveTargetScopeRoot)) {
         ids.push(entry.item.id);
       }
     }
     return ids.sort().join(",");
-  }, [parseResult, targetCoworkers]);
+  }, [parseResult, targetCoworkers, effectiveTargetScopeRoot]);
 
   // Concurrently fetch existing details on target machine for overwrite diff tags.
   useEffect(() => {
@@ -373,6 +447,7 @@ export function CoworkerTransferModal({
         try {
           const resp = await client.getCoworker(targetMachine.machine_id, {
             id,
+            ...(effectiveTargetScopeRoot ? { scope_root: effectiveTargetScopeRoot } : {}),
           });
           return resp.payload?.coworker ? ([id, resp.payload.coworker] as const) : null;
         } catch {
@@ -393,7 +468,7 @@ export function CoworkerTransferModal({
           setLoadingDiffs(false);
         }
       });
-  }, [client, matchedExistingIdsKey, targetMachine.machine_id]);
+  }, [client, matchedExistingIdsKey, targetMachine.machine_id, effectiveTargetScopeRoot]);
 
   interface PreviewRow {
     entry: ParsedPortableCoworkerEntry;
@@ -414,7 +489,11 @@ export function CoworkerTransferModal({
           diffTags: [],
         };
       }
-      const existing = matchGlobalCoworkerById(targetCoworkers, entry.item.id);
+      const existing = matchCoworkerInScope(
+        targetCoworkers,
+        entry.item.id,
+        effectiveTargetScopeRoot
+      );
       const checked = !deselectedIndices.has(entry.index);
       const status: PreviewRow["status"] = existing
         ? effectiveStrategy === "skip"
@@ -440,6 +519,7 @@ export function CoworkerTransferModal({
   }, [
     deselectedIndices,
     effectiveStrategy,
+    effectiveTargetScopeRoot,
     existingDetailsById,
     includeMemory,
     parseResult,
@@ -476,6 +556,7 @@ export function CoworkerTransferModal({
     !loadingTargetRoster &&
     !targetRosterError &&
     !targetReadonly &&
+    scopeValid &&
     parseResult.ok &&
     !singleOverwriteLockError &&
     selectedWritableRows.length > 0 &&
@@ -562,6 +643,8 @@ export function CoworkerTransferModal({
         client,
         vault,
         targetMachineId: targetMachine.machine_id,
+        targetScopeRoot: effectiveTargetScopeRoot || undefined,
+        autoTrust: scopeMode === "project" && autoTrust,
         plan,
         includeMemory,
         stripPinned,
@@ -694,7 +777,11 @@ export function CoworkerTransferModal({
           className="shrink-0 px-4 py-2 border-b border-line-subtle bg-canvas flex flex-wrap items-center justify-between gap-2 text-[11px]"
         >
           <div className="flex items-center gap-1.5 min-w-0 text-fg-secondary">
-            <Globe className="h-3.5 w-3.5 text-accent-text shrink-0" />
+            {effectiveTargetScopeRoot ? (
+              <FolderGit2 className="h-3.5 w-3.5 text-info shrink-0" />
+            ) : (
+              <Globe className="h-3.5 w-3.5 text-accent-text shrink-0" />
+            )}
             {mode === "push_machine" && sourceMachineName ? (
               <span className="inline-flex items-center gap-1.5 flex-wrap">
                 <span className="font-medium text-fg">{sourceMachineName}</span>
@@ -702,7 +789,12 @@ export function CoworkerTransferModal({
                 <span className="font-semibold text-fg">
                   {targetMachine.name || targetMachine.machine_id}
                 </span>
-                <span className="text-fg-muted">· {t("transfer.targetGlobalScope")}</span>
+                <span className="text-fg-muted">
+                  ·{" "}
+                  {effectiveTargetScopeRoot
+                    ? t("transfer.targetProjectScope", { path: effectiveTargetScopeRoot })
+                    : t("transfer.targetGlobalScope")}
+                </span>
               </span>
             ) : (
               <span>
@@ -710,7 +802,12 @@ export function CoworkerTransferModal({
                 <strong className="text-fg">
                   {targetMachine.name || targetMachine.machine_id}
                 </strong>{" "}
-                · <span className="text-fg-muted">{t("transfer.targetGlobalScope")}</span>
+                ·{" "}
+                <span className="text-fg-muted">
+                  {effectiveTargetScopeRoot
+                    ? t("transfer.targetProjectScope", { path: effectiveTargetScopeRoot })
+                    : t("transfer.targetGlobalScope")}
+                </span>
               </span>
             )}
           </div>
@@ -724,6 +821,47 @@ export function CoworkerTransferModal({
 
         {/* Body */}
         <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-3.5">
+          {mode !== "overwrite_single" && (
+            <div className="space-y-2">
+              <CoworkerScopeSelector
+                client={client}
+                machineId={targetMachine.machine_id}
+                scopeMode={scopeMode}
+                scopeRoot={scopeRoot}
+                knownScopes={targetKnownScopes}
+                disabled={executing || targetReadonly}
+                testIdPrefix="transfer-scope"
+                onChange={(next) => {
+                  setScopeMode(next.scopeMode);
+                  setScopeRoot(next.scopeRoot);
+                  if (next.scopeMode !== "project") {
+                    setAutoTrust(false);
+                  }
+                }}
+              />
+              {scopeMode === "project" && (
+                <label className="flex items-start gap-2 rounded-xl border border-line bg-canvas px-3 py-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    data-testid="transfer-auto-trust-checkbox"
+                    checked={autoTrust}
+                    disabled={executing || targetReadonly}
+                    onChange={(e) => setAutoTrust(e.target.checked)}
+                    className="mt-0.5 rounded border-line accent-accent shrink-0"
+                  />
+                  <span className="min-w-0 flex-1 space-y-0.5">
+                    <span className="flex items-center gap-1 text-xs font-medium text-fg">
+                      <ShieldCheck className="h-3.5 w-3.5 text-success shrink-0" />
+                      <span>{t("transfer.autoTrustLabel")}</span>
+                    </span>
+                    <span className="block text-[11px] text-fg-muted leading-snug">
+                      {t("transfer.autoTrustHint")}
+                    </span>
+                  </span>
+                </label>
+              )}
+            </div>
+          )}
           {targetRosterError && (
             <div
               role="alert"
@@ -1170,13 +1308,15 @@ export function CoworkerTransferModal({
 
         {/* Footer */}
         <div className="shrink-0 px-4 py-3 border-t border-line-subtle bg-surface-subtle flex items-center justify-between gap-2">
-          <div className="text-[11px] text-fg-muted">
+          <div className="text-[11px] text-fg-muted truncate">
             {progress
               ? t("transfer.syncProgress", {
                   current: progress.current,
                   total: progress.total,
                 })
-              : t("transfer.footerGlobalHint")}
+              : effectiveTargetScopeRoot
+                ? t("transfer.footerProjectHint", { path: effectiveTargetScopeRoot })
+                : t("transfer.footerGlobalHint")}
           </div>
 
           <div className="flex items-center gap-2 shrink-0">

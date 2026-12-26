@@ -9,6 +9,8 @@ import {
   Download,
   Eye,
   FileEdit,
+  FolderGit2,
+  Globe,
   Loader2,
   RefreshCw,
   Save,
@@ -38,6 +40,8 @@ import {
 import { MarkdownContent } from "../MarkdownContent.js";
 import { CoworkerMemoryPanels } from "./CoworkerMemoryPanels.js";
 import { CoworkerRuntimeFields } from "./CoworkerRuntimeFields.js";
+import { buildScopeDiskPathPreview } from "./CoworkerScopeSelector.js";
+import { pathBaseName } from "../../utils/pathUtils.js";
 import {
   buildPortableCoworkerBundle,
   copyPortableBundleToClipboard,
@@ -720,6 +724,69 @@ export function CoworkerProfileDrawer({
               <span>{notice}</span>
             </div>
           )}
+
+          {/* Scope & Trust Overview Card */}
+          <section
+            data-testid="coworker-profile-scope-card"
+            className="shrink-0 rounded-xl border border-line bg-canvas p-3 flex flex-col gap-1.5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 min-w-0">
+                {summary.scope_root ? (
+                  <FolderGit2 className="h-3.5 w-3.5 text-info shrink-0" />
+                ) : (
+                  <Globe className="h-3.5 w-3.5 text-accent-text shrink-0" />
+                )}
+                <span className="text-xs font-semibold text-fg">
+                  {summary.scope_root
+                    ? t("profile.scopeProjectLocalTitle", {
+                        name:
+                          pathBaseName(summary.scope_root, summary.scope_root) ||
+                          summary.scope_root,
+                      })
+                    : t("profile.scopeGlobalTitle")}
+                </span>
+              </div>
+
+              {needsTrust ? (
+                <span
+                  data-testid="profile-scope-trust-badge"
+                  className="inline-flex items-center gap-1 rounded-md border border-warning-line bg-warning-subtle px-1.5 py-0.5 text-[10px] font-medium text-warning"
+                >
+                  <ShieldAlert className="h-2.5 w-2.5" />
+                  <span>
+                    {summary.trust_status === "modified"
+                      ? t("roster.needsReTrust")
+                      : t("roster.needsTrust")}
+                  </span>
+                </span>
+              ) : (
+                <span
+                  data-testid="profile-scope-trust-badge"
+                  className="inline-flex items-center gap-1 rounded-md border border-success-line bg-success-subtle px-1.5 py-0.5 text-[10px] font-medium text-success"
+                >
+                  <ShieldCheck className="h-2.5 w-2.5" />
+                  <span>{t("roster.trusted")}</span>
+                </span>
+              )}
+            </div>
+
+            <div
+              data-testid="profile-scope-full-path"
+              title={buildScopeDiskPathPreview(
+                summary.scope_root ? "project" : "global",
+                summary.scope_root,
+                summary.id
+              )}
+              className="font-mono text-[10.5px] text-fg-muted break-all"
+            >
+              {buildScopeDiskPathPreview(
+                summary.scope_root ? "project" : "global",
+                summary.scope_root,
+                summary.id
+              )}
+            </div>
+          </section>
 
           {/* Repo-local Trust / Re-Trust Review Panel */}
           {needsTrust && (
