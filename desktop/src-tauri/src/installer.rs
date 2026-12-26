@@ -104,7 +104,6 @@ pub(crate) struct InstallerRuntimeConfig {
     pub current_version: String,
     pub current_commit: String,
     pub last_applied_sha256: Option<String>,
-    pub prefs_hydra_dir: Option<PathBuf>,
     pub install_dir: PathBuf,
     pub downloads_dir: PathBuf,
     pub current_app_bundle: Option<(PathBuf, bool)>,
@@ -166,7 +165,6 @@ impl InstallerRuntimeConfig {
             current_version: embedded_companion_version().to_string(),
             current_commit: embedded_companion_commit().to_string(),
             last_applied_sha256,
-            prefs_hydra_dir,
             install_dir,
             downloads_dir: home.join("Downloads"),
             current_app_bundle,
@@ -2026,6 +2024,7 @@ pub const MACOS_RELAUNCH_SCRIPT: &str = concat!(
     "exec /usr/bin/open \"$app\"\n",
 );
 
+#[cfg(any(target_os = "macos", test))]
 fn validate_macos_relaunch_inputs_with_sandbox(
     app_path: &Path,
     old_pid: u32,
@@ -2825,16 +2824,12 @@ mod tests {
         //    lockout if spawn fails).
         let hydra_dir = stage.join("hydra-home");
         fs::create_dir_all(&hydra_dir).unwrap();
-        let rt_download_only = InstallerRuntimeConfig {
-            prefs_hydra_dir: Some(hydra_dir.clone()),
-            ..rt_auto.clone()
-        };
         let applied = apply_companion_update_with_runtime(
             InstallNetworkOptions {
                 channel: Some("auto".to_string()),
                 ..Default::default()
             },
-            &rt_download_only,
+            &rt_auto,
         )
         .unwrap();
         assert_eq!(applied.strategy, "windows_nsis_installer");
@@ -2849,7 +2844,7 @@ mod tests {
             },
             &InstallerRuntimeConfig {
                 last_applied_sha256: prefs_after_download.last_applied_companion_sha256,
-                ..rt_download_only
+                ..rt_auto.clone()
             },
         )
         .unwrap();

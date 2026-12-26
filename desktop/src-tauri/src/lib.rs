@@ -877,7 +877,7 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             {
                 // Run purely as a macOS menu bar tray accessory (hidden from Dock).
-                let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+                app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             }
             process_manager.auto_start_configured();
             #[cfg(not(windows))]
