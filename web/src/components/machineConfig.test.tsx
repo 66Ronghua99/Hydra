@@ -637,4 +637,160 @@ describe("MachineSkillsSection — General & Paths, CLI Engines, Skills, and leg
       })
     );
   });
+
+  it("discards late update_machine_config response from Machine A after switching to Machine B without leaving Saving stuck (MF-2)", async () => {
+    const machineA: MachineInfo = {
+      ...sampleMachine,
+      machine_id: "m-a",
+      name: "Machine A",
+    };
+    const machineB: MachineInfo = {
+      ...sampleMachine,
+      machine_id: "m-b",
+      name: "Machine B",
+    };
+    const configA: GetMachineConfigResponse = {
+      ...sampleConfig,
+      machine_id: "m-a",
+      machine_name: "Machine A",
+      allowed_roots: ["/Users/dev/a"],
+    };
+    const configB: GetMachineConfigResponse = {
+      ...sampleConfig,
+      machine_id: "m-b",
+      machine_name: "Machine B",
+      allowed_roots: ["/Users/dev/b"],
+    };
+
+    const deferredSaveA: { resolve: ((val: unknown) => void) | null } = { resolve: null };
+    const rpc = vi.fn(async (targetMachineId: string, action: string) => {
+      if (action === ActionGetMachineConfig) {
+        return {
+          type: "rpc_response",
+          payload: targetMachineId === "m-a" ? configA : configB,
+        };
+      }
+      if (action === ActionDiscoverCLIBinaries) {
+        return { type: "rpc_response", payload: { os: "darwin", clis: sampleDiscovery } };
+      }
+      if (action === ActionUpdateMachineConfig && targetMachineId === "m-a") {
+        return await new Promise((resolve) => {
+          deferredSaveA.resolve = resolve;
+        });
+      }
+      if (action === "get_machine_skills_status") {
+        return {
+          type: "rpc_response",
+          payload: {
+            managed_dir: "/Users/dev/.hydra/skills",
+            bundle_hash: "abcdef12",
+            needs_update: false,
+            actrl_cli_available: true,
+            actrl_cli_path: "/usr/local/bin/hydra",
+            skills: [],
+            targets: [],
+          },
+        };
+      }
+      return { type: "rpc_response", payload: {} };
+    });
+    const client = { rpc } as unknown as HydraClient;
+    const vault = makeStubVault(true);
+
+    const makeProps = (m: MachineInfo) => ({
+      client,
+      vault,
+      machine: m,
+      machines: [machineA, machineB],
+      onToggleMode: vi.fn(),
+      onRequestUnlock: vi.fn(),
+    });
+
+    // 1. Mount on Machine A and load Machine A's config
+    let tree = renderWithHarness(() => MachineSkillsSection(makeProps(machineA)));
+    await flushMicrotasks();
+    tree = renderWithHarness(() => MachineSkillsSection(makeProps(machineA)));
+
+    // Edit Machine A's name and click Save -> RPC stays pending
+    const generalA = findElements(
+      tree,
+      (el) => typeof el.props.onChangeDraft === "function" && "config" in el.props
+    )[0]!;
+    (
+      generalA.props.onChangeDraft as (
+        fn: (prev: ReturnType<typeof createMachineConfigDraft> | null) => ReturnType<typeof createMachineConfigDraft> | null
+      ) => void
+    )((prev) => (prev ? { ...prev, machineName: "Machine A Renamed" } : prev));
+
+    tree = renderWithHarness(() => MachineSkillsSection(makeProps(machineA)));
+    const saveBarA = findElements(
+      tree,
+      (el) => typeof el.props.onSave === "function" && "dirty" in el.props
+    )[0]!;
+    (saveBarA.props.onSave as () => void)();
+    await flushMicrotasks(2);
+
+    // Confirm Machine A is actively saving and RPC is in flight
+    tree = renderWithHarness(() => MachineSkillsSection(makeProps(machineA)));
+    const savingBarA = findElements(
+      tree,
+      (el) => typeof el.props.onSave === "function" && "saving" in el.props
+    )[0]!;
+    expect(savingBarA.props.saving).toBe(true);
+    expect(deferredSaveA.resolve).not.toBeNull();
+
+    // 2. Switch to Machine B BEFORE Machine A's Save resolves
+    renderWithHarness(() => MachineSkillsSection(makeProps(machineB)));
+    await flushMicrotasks();
+    tree = renderWithHarness(() => MachineSkillsSection(makeProps(machineB)));
+
+    const generalB = findElements(
+      tree,
+      (el) => typeof el.props.onChangeDraft === "function" && "config" in el.props
+    )[0]!;
+    expect((generalB.props.config as GetMachineConfigResponse).machine_id).toBe("m-b");
+    expect((generalB.props.draft as ReturnType<typeof createMachineConfigDraft>).machineName).toBe(
+      "Machine B"
+    );
+
+    const saveBarBBefore = findElements(
+      tree,
+      (el) => typeof el.props.onSave === "function" && "saving" in el.props
+    )[0]!;
+    expect(saveBarBBefore.props.saving).toBe(false);
+
+    // 3. Now resolve Machine A's late Save response
+    deferredSaveA.resolve?.({
+      type: "rpc_response",
+      payload: {
+        config: { ...configA, machine_name: "Machine A Renamed" },
+        hot_reloaded: true,
+        backup_created: true,
+        warnings: ["stale warning from A"],
+      },
+    });
+    await flushMicrotasks();
+
+    // Machine B's config, draft, saving state, and notices must remain 100% untouched
+    tree = renderWithHarness(() => MachineSkillsSection(makeProps(machineB)));
+    const generalBAfter = findElements(
+      tree,
+      (el) => typeof el.props.onChangeDraft === "function" && "config" in el.props
+    )[0]!;
+    expect((generalBAfter.props.config as GetMachineConfigResponse).machine_id).toBe("m-b");
+    expect((generalBAfter.props.config as GetMachineConfigResponse).machine_name).toBe(
+      "Machine B"
+    );
+    expect(
+      (generalBAfter.props.draft as ReturnType<typeof createMachineConfigDraft>).allowedRoots
+    ).toEqual(["/Users/dev/b"]);
+
+    const saveBarBAfter = findElements(
+      tree,
+      (el) => typeof el.props.onSave === "function" && "saving" in el.props
+    )[0]!;
+    expect(saveBarBAfter.props.saving).toBe(false);
+    expect(saveBarBAfter.props.saveNotice).toBe("");
+    expect(saveBarBAfter.props.saveWarnings).toEqual([]);
+  });
 });

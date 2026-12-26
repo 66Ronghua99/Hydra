@@ -224,6 +224,16 @@ export function MachineSkillsSection({
 
   const machineId = machine?.machine_id ?? null;
   const machineOnline = Boolean(machine?.online);
+  const activeMachineIdRef = useRef<string | null>(machineId);
+  activeMachineIdRef.current = machineId;
+
+  useEffect(() => {
+    return () => {
+      activeMachineIdRef.current = null;
+      configReqSeqRef.current += 1;
+      discReqSeqRef.current += 1;
+    };
+  }, []);
 
   const loadStatus = useCallback(async () => {
     if (!machineId || !machineOnline) return;
@@ -355,6 +365,7 @@ export function MachineSkillsSection({
   }, [client, machineId, machineOnline, t]);
 
   useEffect(() => {
+    setSavingConfig(false);
     setConfigSaveErr("");
     setConfigSaveNotice("");
     setConfigSaveWarnings([]);
@@ -376,6 +387,8 @@ export function MachineSkillsSection({
       initialLegacyUnsupportedRef.current ||
       initialBinaryDiscoveryRef.current
     ) {
+      configReqSeqRef.current += 1;
+      discReqSeqRef.current += 1;
       const presetCfg = initialMachineConfigRef.current;
       const presetDisc = initialBinaryDiscoveryRef.current;
       const presetLegacy = initialLegacyUnsupportedRef.current;
@@ -441,21 +454,29 @@ export function MachineSkillsSection({
       return;
     }
 
+    const targetMachineId = machine.machine_id;
+    const saveSeq = ++configReqSeqRef.current;
+    const isStillCurrent = () =>
+      activeMachineIdRef.current === targetMachineId &&
+      configReqSeqRef.current === saveSeq;
+
     setSavingConfig(true);
     setConfigSaveErr("");
     setConfigSaveNotice("");
     setConfigSaveWarnings([]);
     try {
       const env = await vault.signWriteEnvelope(
-        machine.machine_id,
+        targetMachineId,
         ActionUpdateMachineConfig,
         payload
       );
+      if (!isStillCurrent()) return;
       const resp = await client.rpc<UpdateMachineConfigResponse>(
-        machine.machine_id,
+        targetMachineId,
         ActionUpdateMachineConfig,
         env
       );
+      if (!isStillCurrent()) return;
       if (resp.error) {
         if (isLegacyUnsupportedError(resp.error.code, resp.error.message)) {
           setLegacyUnsupported(true);
@@ -478,9 +499,12 @@ export function MachineSkillsSection({
         void loadStatus();
       }
     } catch (e) {
+      if (!isStillCurrent()) return;
       setConfigSaveErr(e instanceof Error ? e.message : t("machineConfig.errSave"));
     } finally {
-      setSavingConfig(false);
+      if (isStillCurrent()) {
+        setSavingConfig(false);
+      }
     }
   };
 
