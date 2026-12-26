@@ -34,9 +34,10 @@ type MachineConfigManagerOptions struct {
 	Initial    *config.Config
 	Guard      *guard.Guard
 	HomeDir    string
-	GOOS       string
-	DiscoverFn func(opts config.DiscoverCLIBinariesOptions) (*protocol.DiscoverCLIBinariesResponse, error)
-	OnApply    func(ctx context.Context, next *config.Config) []string
+	GOOS         string
+	DiscoverFn   func(opts config.DiscoverCLIBinariesOptions) (*protocol.DiscoverCLIBinariesResponse, error)
+	OnApply      func(ctx context.Context, next *config.Config) []string
+	RestartCapFn func() *protocol.AgentRestartCapability
 }
 
 // MachineConfigManager serializes all config.yaml persistence (mode, network, and
@@ -44,14 +45,15 @@ type MachineConfigManagerOptions struct {
 // validation and anti-brick YAML AST preservation + .bak backup, and coordinates
 // atomic hot-reload across agent-server subsystems.
 type MachineConfigManager struct {
-	mu         sync.Mutex
-	cfgPath    string
-	current    *config.Config
-	guard      *guard.Guard
-	homeDir    string
-	goos       string
-	discoverFn func(opts config.DiscoverCLIBinariesOptions) (*protocol.DiscoverCLIBinariesResponse, error)
-	onApply    func(ctx context.Context, next *config.Config) []string
+	mu           sync.Mutex
+	cfgPath      string
+	current      *config.Config
+	guard        *guard.Guard
+	homeDir      string
+	goos         string
+	discoverFn   func(opts config.DiscoverCLIBinariesOptions) (*protocol.DiscoverCLIBinariesResponse, error)
+	onApply      func(ctx context.Context, next *config.Config) []string
+	restartCapFn func() *protocol.AgentRestartCapability
 }
 
 // NewMachineConfigManager constructs a thread-safe unified config manager.
@@ -76,13 +78,14 @@ func NewMachineConfigManager(opts MachineConfigManagerOptions) *MachineConfigMan
 		discoverFn = config.DiscoverCLIBinaries
 	}
 	return &MachineConfigManager{
-		cfgPath:    strings.TrimSpace(opts.ConfigPath),
-		current:    initial,
-		guard:      opts.Guard,
-		homeDir:    home,
-		goos:       goos,
-		discoverFn: discoverFn,
-		onApply:    opts.OnApply,
+		cfgPath:      strings.TrimSpace(opts.ConfigPath),
+		current:      initial,
+		guard:        opts.Guard,
+		homeDir:      home,
+		goos:         goos,
+		discoverFn:   discoverFn,
+		onApply:      opts.OnApply,
+		restartCapFn: opts.RestartCapFn,
 	}
 }
 
@@ -91,6 +94,39 @@ func (m *MachineConfigManager) SetOnApply(fn func(ctx context.Context, next *con
 	m.mu.Lock()
 	m.onApply = fn
 	m.mu.Unlock()
+}
+
+// SetRestartCapFn registers an optional callback that supplies read-only
+// agent-server restart capability metadata on GetMachineConfig responses.
+func (m *MachineConfigManager) SetRestartCapFn(fn func() *protocol.AgentRestartCapability) {
+	m.mu.Lock()
+	m.restartCapFn = fn
+	m.mu.Unlock()
+}
+
+// ConfigPath returns the managed config.yaml file path.
+func (m *MachineConfigManager) ConfigPath() string {
+	if m == nil {
+		return ""
+	}
+	m.mu.Lock()
+	p := m.cfgPath
+	m.mu.Unlock()
+	return p
+}
+
+// SnapshotConfig returns a deep-cloned copy of the current machine configuration.
+func (m *MachineConfigManager) SnapshotConfig() *config.Config {
+	if m == nil {
+		return &config.Config{}
+	}
+	m.mu.Lock()
+	clone := config.Clone(m.current)
+	m.mu.Unlock()
+	if clone == nil {
+		return &config.Config{}
+	}
+	return clone
 }
 
 // PersistMode atomically updates the `mode` key in config.yaml under the unified cfgMu.
@@ -129,7 +165,11 @@ func (m *MachineConfigManager) PersistNetwork(netCfg updater.NetworkConfig) erro
 func (m *MachineConfigManager) GetMachineConfig() protocol.GetMachineConfigResponse {
 	m.mu.Lock()
 	snap := m.buildViewLocked(m.current)
+	capFn := m.restartCapFn
 	m.mu.Unlock()
+	if capFn != nil {
+		snap.RestartCapability = capFn()
+	}
 	return snap
 }
 

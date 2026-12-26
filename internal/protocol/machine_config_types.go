@@ -22,6 +22,7 @@ type GetMachineConfigResponse struct {
 	EnabledCLIs             []string                        `json:"enabled_clis"`
 	SupportedCLIs           []string                        `json:"supported_clis"`
 	CLIPolicies             map[string]MachineCLIPolicyView `json:"cli_policies"`
+	RestartCapability       *AgentRestartCapability         `json:"restart_capability,omitempty"`
 }
 
 // MachineCLIPolicyPatch applies partial updates to a single CLI policy entry.

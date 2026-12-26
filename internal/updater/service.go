@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -94,6 +95,113 @@ func linuxUnitInstalled(unitFile string, systemMode bool) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	return exec.CommandContext(ctx, "systemctl", "--user", "cat", unitFile).Run() == nil
+}
+
+// IsServiceControlBlockedBySandbox reports whether OS service control
+// (launchctl / systemctl --user) must fail closed because the current process is
+// running inside a test/QA sandbox or explicitly opted out via HYDRA_NO_SERVICE_CTL=1.
+func IsServiceControlBlockedBySandbox() (bool, string) {
+	noCtl := strings.TrimSpace(os.Getenv("HYDRA_NO_SERVICE_CTL"))
+	homeEnv := strings.TrimSpace(os.Getenv("HOME"))
+	if runtime.GOOS == "windows" && homeEnv == "" {
+		homeEnv = strings.TrimSpace(os.Getenv("USERPROFILE"))
+	}
+	osUserHome := ""
+	if cur, err := user.Current(); err == nil && cur != nil {
+		osUserHome = strings.TrimSpace(cur.HomeDir)
+	}
+	tempDirs := []string{os.TempDir()}
+	if runtime.GOOS != "windows" {
+		tempDirs = append(tempDirs, "/tmp", "/var/tmp")
+	}
+	return isServiceControlBlockedBySandboxWith(noCtl, homeEnv, osUserHome, tempDirs, runtime.GOOS)
+}
+
+func isServiceControlBlockedBySandboxWith(noCtlEnv, homeEnv, osUserHome string, tempDirs []string, goos string) (bool, string) {
+	if strings.TrimSpace(noCtlEnv) == "1" {
+		return true, "service control disabled by HYDRA_NO_SERVICE_CTL=1"
+	}
+	homeTrim := strings.TrimSpace(homeEnv)
+	if homeTrim == "" {
+		return false, ""
+	}
+	homeCandidates := sandboxPathForms(homeTrim, goos)
+	for _, rawTemp := range tempDirs {
+		t := strings.TrimSpace(rawTemp)
+		if t == "" {
+			continue
+		}
+		tempCandidates := sandboxPathForms(t, goos)
+		for _, hc := range homeCandidates {
+			for _, tc := range tempCandidates {
+				if isPathWithinSandboxPrefix(hc, tc) {
+					return true, fmt.Sprintf("service control blocked: HOME %q is inside temporary sandbox directory", homeTrim)
+				}
+			}
+		}
+	}
+	userHomeTrim := strings.TrimSpace(osUserHome)
+	if userHomeTrim != "" {
+		canonHome := canonicalSandboxPath(homeTrim, goos)
+		canonUserHome := canonicalSandboxPath(userHomeTrim, goos)
+		if canonHome != canonUserHome {
+			return true, "service control blocked: HOME does not match OS user home directory"
+		}
+	}
+	return false, ""
+}
+
+func sandboxPathForms(p, goos string) []string {
+	clean := filepath.Clean(strings.TrimSpace(p))
+	if clean == "" {
+		return nil
+	}
+	norm := func(s string) string {
+		slash := filepath.ToSlash(filepath.Clean(s))
+		if goos == "windows" || goos == "darwin" {
+			slash = strings.ToLower(slash)
+		}
+		return strings.TrimRight(slash, "/")
+	}
+	out := []string{norm(clean)}
+	if eval, err := filepath.EvalSymlinks(clean); err == nil && strings.TrimSpace(eval) != "" {
+		ev := norm(eval)
+		if ev != out[0] {
+			out = append(out, ev)
+		}
+	}
+	return out
+}
+
+func canonicalSandboxPath(p, goos string) string {
+	clean := filepath.Clean(strings.TrimSpace(p))
+	if eval, err := filepath.EvalSymlinks(clean); err == nil && strings.TrimSpace(eval) != "" {
+		clean = filepath.Clean(eval)
+	}
+	slash := filepath.ToSlash(clean)
+	if goos == "windows" || goos == "darwin" {
+		slash = strings.ToLower(slash)
+	}
+	return strings.TrimRight(slash, "/")
+}
+
+func isPathWithinSandboxPrefix(target, prefix string) bool {
+	if target == "" || prefix == "" {
+		return false
+	}
+	if target == prefix {
+		return true
+	}
+	return strings.HasPrefix(target, prefix+"/")
+}
+
+// ResolveInstalledService verifies that the configured OS service is installed.
+// When using the default Hydra service identifiers on an upgraded host that still
+// runs the legacy ACtrls LaunchAgent/systemd unit, it falls back cleanly to that
+// installed legacy service so self-updates and managed restarts keep working
+// without interruption.
+func (u *Updater) ResolveInstalledService() (label, serviceName string, ok bool, reason string) {
+	return u.resolveInstalledService()
 }
 
 // resolveInstalledService verifies that the configured OS service is installed.
@@ -189,6 +297,8 @@ func renderDarwinRestartScript(plan RestartPlan, restartLabel, plistPath, restar
 	fmt.Fprintf(&b, "BACKUP_PATH=%s\n", shellQuote(plan.BackupPath))
 	fmt.Fprintf(&b, "COMPANION_PATH=%s\n", shellQuote(plan.CompanionPath))
 	fmt.Fprintf(&b, "COMPANION_BACKUP_PATH=%s\n", shellQuote(plan.CompanionBackupPath))
+	fmt.Fprintf(&b, "CONFIG_PATH=%s\n", shellQuote(plan.ConfigPath))
+	fmt.Fprintf(&b, "CONFIG_BACKUP_PATH=%s\n", shellQuote(plan.ConfigBackupPath))
 	fmt.Fprintf(&b, "HEALTH_URL=%s\n", shellQuote(plan.HealthURL))
 	fmt.Fprintf(&b, "UPDATE_LOG=%s\n", shellQuote(plan.LogPath))
 	fmt.Fprintf(&b, "DELAY_SEC=%s\n", shellQuote(strconv.Itoa(delaySeconds(plan.Delay))))
@@ -263,6 +373,18 @@ restore_backup() {
   [[ -n "${src}" && -n "${dst}" && -f "${src}" ]] || return 1
   local tmp="${dst}.rollback.$$"
   if cp -pf "${src}" "${tmp}" && chmod 0755 "${tmp}" && mv -f "${tmp}" "${dst}"; then
+    return 0
+  fi
+  rm -f "${tmp}"
+  return 1
+}
+
+restore_config_backup() {
+  local src="$1"
+  local dst="$2"
+  [[ -n "${src}" && -n "${dst}" && -f "${src}" ]] || return 1
+  local tmp="${dst}.rollback.$$"
+  if cp -pf "${src}" "${tmp}" && chmod 0600 "${tmp}" && mv -f "${tmp}" "${dst}"; then
     return 0
   fi
   rm -f "${tmp}"
@@ -380,6 +502,16 @@ if [[ -n "${BACKUP_PATH}" && -f "${BACKUP_PATH}" ]]; then
     fi
   fi
   log "CRITICAL: rollback binary also failed health check"
+elif [[ -n "${CONFIG_PATH}" && -n "${CONFIG_BACKUP_PATH}" && -f "${CONFIG_BACKUP_PATH}" ]]; then
+  log "ROLLBACK: atomically restoring config ${CONFIG_BACKUP_PATH} -> ${CONFIG_PATH} (0600)"
+  if restore_config_backup "${CONFIG_BACKUP_PATH}" "${CONFIG_PATH}"; then
+    restart_target
+    if RB_PID="$(verify_stable_running)"; then
+      log "ROLLBACK SUCCEEDED: ${TARGET} running with previous config (pid=${RB_PID})"
+      exit 0
+    fi
+  fi
+  log "CRITICAL: rollback config also failed health check"
 fi
 exit 1
 `)
@@ -428,6 +560,8 @@ func renderLinuxRestartScript(plan RestartPlan, helperScriptPath string, hooks s
 	fmt.Fprintf(&b, "BACKUP_PATH=%s\n", shellQuote(plan.BackupPath))
 	fmt.Fprintf(&b, "COMPANION_PATH=%s\n", shellQuote(plan.CompanionPath))
 	fmt.Fprintf(&b, "COMPANION_BACKUP_PATH=%s\n", shellQuote(plan.CompanionBackupPath))
+	fmt.Fprintf(&b, "CONFIG_PATH=%s\n", shellQuote(plan.ConfigPath))
+	fmt.Fprintf(&b, "CONFIG_BACKUP_PATH=%s\n", shellQuote(plan.ConfigBackupPath))
 	fmt.Fprintf(&b, "HEALTH_URL=%s\n", shellQuote(plan.HealthURL))
 	fmt.Fprintf(&b, "UPDATE_LOG=%s\n", shellQuote(plan.LogPath))
 	fmt.Fprintf(&b, "DELAY_SEC=%s\n", shellQuote(strconv.Itoa(delaySeconds(plan.Delay))))
@@ -491,6 +625,18 @@ restore_backup() {
   [[ -n "${src}" && -n "${dst}" && -f "${src}" ]] || return 1
   local tmp="${dst}.rollback.$$"
   if cp -pf "${src}" "${tmp}" && chmod 0755 "${tmp}" && mv -f "${tmp}" "${dst}"; then
+    return 0
+  fi
+  rm -f "${tmp}"
+  return 1
+}
+
+restore_config_backup() {
+  local src="$1"
+  local dst="$2"
+  [[ -n "${src}" && -n "${dst}" && -f "${src}" ]] || return 1
+  local tmp="${dst}.rollback.$$"
+  if cp -pf "${src}" "${tmp}" && chmod 0600 "${tmp}" && mv -f "${tmp}" "${dst}"; then
     return 0
   fi
   rm -f "${tmp}"
@@ -580,6 +726,16 @@ if [[ -n "${BACKUP_PATH}" && -f "${BACKUP_PATH}" ]]; then
     fi
   fi
   log "CRITICAL: rollback binary also failed health check"
+elif [[ -n "${CONFIG_PATH}" && -n "${CONFIG_BACKUP_PATH}" && -f "${CONFIG_BACKUP_PATH}" ]]; then
+  log "ROLLBACK: atomically restoring config ${CONFIG_BACKUP_PATH} -> ${CONFIG_PATH} (0600)"
+  if restore_config_backup "${CONFIG_BACKUP_PATH}" "${CONFIG_PATH}"; then
+    run_systemctl restart "${UNIT_FILE}" >> "${UPDATE_LOG}" 2>&1 || true
+    if RB_PID="$(verify_stable_active)"; then
+      log "ROLLBACK SUCCEEDED: ${UNIT_FILE} running with previous config (pid=${RB_PID})"
+      exit 0
+    fi
+  fi
+  log "CRITICAL: rollback config also failed health check"
 fi
 exit 1
 `)

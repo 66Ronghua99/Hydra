@@ -87,6 +87,13 @@ type SelfUpdater interface {
 	Apply(ctx context.Context, params updater.ApplyParams) (*updater.Result, error)
 }
 
+// ServiceRestarter is an optional extension of SelfUpdater for scheduling safe
+// detached OS-service restarts (implemented by *updater.Updater).
+type ServiceRestarter interface {
+	RestartCapability(activeSessions int) protocol.AgentRestartCapability
+	ScheduleServiceRestart(ctx context.Context, params updater.ServiceRestartParams) (*updater.ServiceRestartResult, error)
+}
+
 type stateChangeNotifier interface {
 	NotifySessionStateChanged(ctx context.Context, agentType, sessionID string) bool
 }
@@ -180,17 +187,19 @@ type TunnelClient struct {
 	tmux    TmuxController
 	files   *files.Service
 
-	spMu          sync.RWMutex
-	sessions      SessionProvider
-	tasks         *taskhub.Manager
-	skills        *skillsmgr.Manager
-	accounts      AccountsService
-	coworkers     CoworkerService
-	updater       SelfUpdater
-	netGet        NetworkConfigGetter
-	netSet        NetworkConfigSetter
-	machineCfgMgr *MachineConfigManager
-	machineName   string
+	spMu               sync.RWMutex
+	sessions           SessionProvider
+	tasks              *taskhub.Manager
+	skills             *skillsmgr.Manager
+	accounts           AccountsService
+	coworkers          CoworkerService
+	updater            SelfUpdater
+	netGet             NetworkConfigGetter
+	netSet             NetworkConfigSetter
+	machineCfgMgr      *MachineConfigManager
+	cliInstallMgr      *CLIInstallManager
+	activeSessionCount func() int
+	machineName        string
 
 	hubClientOnce sync.Once
 	hubClient     *http.Client
@@ -407,6 +416,41 @@ func (tc *TunnelClient) machineConfigManager() *MachineConfigManager {
 	mgr := tc.machineCfgMgr
 	tc.spMu.RUnlock()
 	return mgr
+}
+
+// SetCLIInstallManager binds the CLI status/installer manager safely at runtime.
+func (tc *TunnelClient) SetCLIInstallManager(mgr *CLIInstallManager) {
+	tc.spMu.Lock()
+	tc.cliInstallMgr = mgr
+	tc.spMu.Unlock()
+}
+
+func (tc *TunnelClient) cliInstallManager() *CLIInstallManager {
+	tc.spMu.RLock()
+	mgr := tc.cliInstallMgr
+	tc.spMu.RUnlock()
+	return mgr
+}
+
+// SetActiveSessionCounter binds a callback returning the current active runtime session count.
+func (tc *TunnelClient) SetActiveSessionCounter(fn func() int) {
+	tc.spMu.Lock()
+	tc.activeSessionCount = fn
+	tc.spMu.Unlock()
+}
+
+func (tc *TunnelClient) currentActiveSessionCount() int {
+	tc.spMu.RLock()
+	fn := tc.activeSessionCount
+	tc.spMu.RUnlock()
+	if fn == nil {
+		return 0
+	}
+	n := fn()
+	if n < 0 {
+		return 0
+	}
+	return n
 }
 
 // SetMachineName hot-updates the live machine display name cached on TunnelClient.

@@ -1,0 +1,665 @@
+package client
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	goruntime "runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/files"
+	"github.com/66Ronghua99/Hydra/internal/agent/guard"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/updater"
+)
+
+func writeFakeExecScript(t *testing.T, dir, name, body string) string {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+		t.Fatalf("write fake script %s: %v", name, err)
+	}
+	return p
+}
+
+func waitForCLIInstallStatus(t *testing.T, mgr *CLIInstallManager, jobID, wantStatus string, timeout time.Duration) protocol.CLIInstallJobSnapshot {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		mgr.mu.Lock()
+		var match *protocol.CLIInstallJobSnapshot
+		if mgr.lastJob != nil && (jobID == "" || mgr.lastJob.JobID == jobID) && mgr.lastJob.Status == wantStatus {
+			cp := cloneJobSnapshot(*mgr.lastJob)
+			match = &cp
+		} else if mgr.activeJob != nil && (jobID == "" || mgr.activeJob.snapshot.JobID == jobID) && mgr.activeJob.snapshot.Status == wantStatus {
+			cp := cloneJobSnapshot(mgr.activeJob.snapshot)
+			match = &cp
+		}
+		mgr.mu.Unlock()
+		if match != nil {
+			return *match
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	mgr.mu.Lock()
+	defer mgr.mu.Unlock()
+	t.Fatalf("timed out waiting for CLI install job=%q status=%q; active=%+v last=%+v", jobID, wantStatus, mgr.activeJob, mgr.lastJob)
+	return protocol.CLIInstallJobSnapshot{}
+}
+
+func setupPhase2TestHarness(t *testing.T, proxyCfg updater.NetworkConfig, upd *updater.Updater) (
+	tc *TunnelClient,
+	ownerPriv ed25519.PrivateKey,
+	cfgMgr *MachineConfigManager,
+	netMgr *MachineNetworkManager,
+	cliMgr *CLIInstallManager,
+	auditPath string,
+	events *[]protocol.CLIInstallJobSnapshot,
+	eventsMu *sync.Mutex,
+) {
+	t.Helper()
+	tmp := t.TempDir()
+	ownerPub, ownerPriv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, machPriv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rootDir := filepath.Join(tmp, "workspaces")
+	if err := os.MkdirAll(rootDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(tmp, "config.yaml")
+	auditPath = filepath.Join(tmp, "audit.jsonl")
+	cfg := &config.Config{
+		HubURL:        "https://hub.example.test",
+		MachineID:     "m-p2-test",
+		MachineName:   "Phase2-Host",
+		OwnerPubKey:   base64.StdEncoding.EncodeToString(ownerPub),
+		Mode:          config.ModeControl,
+		AllowedRoots:  []string{rootDir},
+		EnabledCLIs:   []string{"codex"},
+		Network:       proxyCfg,
+		CLIPolicies:   map[string]config.CLIPolicy{},
+	}
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	g, err := guard.New(cfg, auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgMgr = NewMachineConfigManager(MachineConfigManagerOptions{
+		ConfigPath: cfgPath,
+		Initial:    cfg,
+		Guard:      g,
+		HomeDir:    tmp,
+	})
+	g.SetOnModeChange(cfgMgr.PersistMode)
+	netMgr = NewMachineNetworkManager(cfg.HubURL, proxyCfg, "config", cfgMgr.PersistNetwork, nil)
+
+	var evList []protocol.CLIInstallJobSnapshot
+	var evMu sync.Mutex
+
+	tc = NewTunnelClient(cfg, machPriv, g, nil, nil, files.NewService(g, nil), nil)
+	tc.SetMachineConfigManager(cfgMgr)
+	tc.SetNetworkConfigHandlers(netMgr.View, netMgr.Update)
+	if upd != nil {
+		tc.SetUpdater(upd)
+		cfgMgr.SetRestartCapFn(func() *protocol.AgentRestartCapability {
+			c := upd.RestartCapability(tc.currentActiveSessionCount())
+			return &c
+		})
+	}
+	events = &evList
+	eventsMu = &evMu
+
+	cliMgr = NewCLIInstallManager(CLIInstallManagerOptions{
+		MachineID:       cfg.MachineID,
+		HubURL:          cfg.HubURL,
+		ConfigManager:   cfgMgr,
+		NetworkProvider: netMgr.Current,
+		Guard:           g,
+		HomeDir:         tmp,
+		VersionTimeout:  5 * time.Second,
+		InstallTimeout:  15 * time.Second,
+		EmitThrottle:    20 * time.Millisecond,
+		EmitEvent: func(_ context.Context, action string, payload any) error {
+			if action == protocol.EventMachineCLIInstallUpdated {
+				if snap, ok := payload.(protocol.CLIInstallJobSnapshot); ok {
+					evMu.Lock()
+					evList = append(evList, snap)
+					evMu.Unlock()
+				}
+			}
+			return nil
+		},
+	})
+	tc.SetCLIInstallManager(cliMgr)
+	t.Cleanup(func() { cliMgr.Shutdown() })
+	return
+}
+
+func TestPhase2WriteRPCsRejectUnsignedBadSigReplayAndReadOnly(t *testing.T) {
+	ctx := context.Background()
+	upd := updater.New(updater.Options{
+		Role:             updater.RoleAgent,
+		BinaryPath:       filepath.Join(t.TempDir(), "agent-server"),
+		SkipServiceCheck: true,
+		RestartFn:        func(context.Context, updater.RestartPlan) error { return nil },
+	})
+	tc, ownerPriv, _, _, _, _, _, _ := setupPhase2TestHarness(t, updater.NetworkConfig{Mode: updater.NetworkModeDirect}, upd)
+	_, wrongPriv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	writeCases := []struct {
+		action  string
+		payload any
+	}{
+		{protocol.ActionInstallMachineCLI, protocol.InstallMachineCLIPayload{CLI: "codex", Action: "install"}},
+		{protocol.ActionCancelMachineCLIInstall, protocol.CancelMachineCLIInstallPayload{}},
+		{protocol.ActionRestartMachineAgent, protocol.RestartMachineAgentPayload{Reason: "test"}},
+	}
+
+	// 1. Missing / unsigned envelope rejected.
+	for _, wc := range writeCases {
+		raw, _ := json.Marshal(wc.payload)
+		_, rpcErr := tc.dispatch(ctx, wc.action, raw)
+		if rpcErr == nil {
+			t.Fatalf("unsigned %s: expected rejection, got nil", wc.action)
+		}
+	}
+
+	// 2. Wrong signature rejected.
+	for _, wc := range writeCases {
+		env := signUpdateEnvelope(t, wrongPriv, "m-p2-test", wc.action, "bad-"+wc.action, wc.payload)
+		_, rpcErr := tc.dispatch(ctx, wc.action, env)
+		if rpcErr == nil || rpcErr.Code != protocol.ErrInvalidSignature {
+			t.Fatalf("wrong-sig %s: got %+v, want ERR_INVALID_SIGNATURE", wc.action, rpcErr)
+		}
+	}
+
+	// 3. Valid restart succeeds once, replay with same nonce is rejected.
+	restartEnv := signUpdateEnvelope(t, ownerPriv, "m-p2-test", protocol.ActionRestartMachineAgent, "replay-nonce-1", protocol.RestartMachineAgentPayload{Reason: "apply"})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionRestartMachineAgent, restartEnv); rpcErr != nil {
+		t.Fatalf("valid restart failed: %+v", rpcErr)
+	}
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionRestartMachineAgent, restartEnv); rpcErr == nil || rpcErr.Code != protocol.ErrReplayNonce {
+		t.Fatalf("replayed restart: got %+v, want ERR_REPLAY_NONCE", rpcErr)
+	}
+
+	// 4. Read-only mode blocks all 3 write RPCs.
+	roEnv := signUpdateEnvelope(t, ownerPriv, "m-p2-test", protocol.ActionSetMachineMode, "mode-ro", map[string]string{"mode": config.ModeReadOnly})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionSetMachineMode, roEnv); rpcErr != nil {
+		t.Fatalf("set readonly failed: %+v", rpcErr)
+	}
+	for _, wc := range writeCases {
+		env := signUpdateEnvelope(t, ownerPriv, "m-p2-test", wc.action, "ro-"+wc.action, wc.payload)
+		_, rpcErr := tc.dispatch(ctx, wc.action, env)
+		if rpcErr == nil || rpcErr.Code != protocol.ErrMachineReadOnly {
+			t.Fatalf("readonly %s: got %+v, want ERR_MACHINE_READONLY", wc.action, rpcErr)
+		}
+	}
+}
+
+func TestGetMachineCLIStatusProbesVersionsCacheProxyRedactionAndStrategies(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("POSIX shell fake binary test")
+	}
+	testBinDir := t.TempDir()
+	t.Setenv(config.EnvCLIInstallTestBinDir, testBinDir)
+
+	npmPath := writeFakeExecScript(t, testBinDir, "npm", `if [ "$1" = "--version" ]; then echo "10.9.1"; exit 0; fi`)
+	uvPath := writeFakeExecScript(t, testBinDir, "uv", `if [ "$1" = "--version" ]; then echo "uv 0.5.14"; exit 0; fi`)
+	gitPath := writeFakeExecScript(t, testBinDir, "git", `if [ "$1" = "--version" ]; then echo "git version 2.46.0"; exit 0; fi`)
+	codexPath := writeFakeExecScript(t, testBinDir, "codex", `if [ "$1" = "--version" ]; then printf '\033[32mcodex-cli 0.42.0\033[0m\n'; exit 0; fi`)
+
+	proxyCfg := updater.NetworkConfig{
+		Mode:            updater.NetworkModeProxy,
+		ProxyURL:        "http://alice:supersecret99@127.0.0.1:7890",
+		ApplyToRuntimes: false,
+	}
+	tc, _, _, _, cliMgr, _, _, _ := setupPhase2TestHarness(t, proxyCfg, nil)
+
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	cliMgr.nowFn = func() time.Time { return now }
+
+	// Isolate discovery so real host tools outside testBinDir don't affect assertions.
+	uvEnabled := true
+	cliMgr.discoverPrereqFn = func(tool string, opts config.DiscoverPrereqOptions) (string, bool) {
+		switch tool {
+		case "npm":
+			return npmPath, true
+		case "uv":
+			if uvEnabled {
+				return uvPath, true
+			}
+			return "", false
+		case "git":
+			return gitPath, true
+		default:
+			return "", false
+		}
+	}
+	probeCount := 0
+	cliMgr.discoverCLIsFn = func(opts config.DiscoverCLIBinariesOptions) (*protocol.DiscoverCLIBinariesResponse, error) {
+		probeCount++
+		opts.SkipDefaultScanDirs = true
+		return config.DiscoverCLIBinaries(opts)
+	}
+
+	raw, rpcErr := tc.dispatch(context.Background(), protocol.ActionGetMachineCLIStatus, nil)
+	if rpcErr != nil {
+		t.Fatalf("get_machine_cli_status failed: %+v", rpcErr)
+	}
+	resp := raw.(*protocol.GetMachineCLIStatusResponse)
+
+	if !resp.Prereqs["npm"].Available || resp.Prereqs["npm"].Version != "10.9.1" {
+		t.Fatalf("unexpected npm prereq: %+v", resp.Prereqs["npm"])
+	}
+	if !resp.Prereqs["uv"].Available || resp.Prereqs["uv"].Version != "uv 0.5.14" {
+		t.Fatalf("unexpected uv prereq: %+v", resp.Prereqs["uv"])
+	}
+	if !resp.Prereqs["git"].Available || resp.Prereqs["git"].Version != "git version 2.46.0" {
+		t.Fatalf("unexpected git prereq: %+v", resp.Prereqs["git"])
+	}
+	if resp.Proxy.Mode != "proxy" || !resp.Proxy.HasProxyCredentials || strings.Contains(resp.Proxy.ProxyURLRedacted, "supersecret99") {
+		t.Fatalf("proxy credentials leaked or misreported: %+v", resp.Proxy)
+	}
+
+	byCLI := make(map[string]protocol.MachineCLIItemStatus, len(resp.CLIs))
+	for _, c := range resp.CLIs {
+		byCLI[c.CLI] = c
+	}
+	if byCLI["codex"].Version != "codex-cli 0.42.0" || byCLI["codex"].ResolvedPath != codexPath || byCLI["codex"].InstallStrategy != "auto_package" || !byCLI["codex"].Enabled {
+		t.Fatalf("unexpected codex status: %+v", byCLI["codex"])
+	}
+	if byCLI["kimi-code"].InstallStrategy != "auto_package" || byCLI["kimi-code"].PackageManager != "uv" {
+		t.Fatalf("expected kimi-code auto_package via uv, got %+v", byCLI["kimi-code"])
+	}
+	if byCLI["agy"].InstallStrategy != "guided_copy" {
+		t.Fatalf("expected agy always guided_copy, got %+v", byCLI["agy"])
+	}
+	for _, c := range resp.CLIs {
+		if strings.Contains(c.GuidedCommand, "supersecret99") || strings.Contains(c.GuidedCommandWithProxy, "supersecret99") {
+			t.Fatalf("plaintext proxy password leaked in guided command for %s: %+v", c.CLI, c)
+		}
+		if c.GuidedCommandWithProxy == "" || !strings.Contains(c.GuidedCommandWithProxy, "HTTPS_PROXY=") {
+			t.Fatalf("expected guided_command_with_proxy in proxy mode for %s, got %+v", c.CLI, c)
+		}
+	}
+
+	// Within 15s cache hit: probeCount does NOT increment.
+	now = now.Add(5 * time.Second)
+	if _, rpcErr := cliMgr.GetStatus(context.Background(), protocol.GetMachineCLIStatusRequest{}); rpcErr != nil {
+		t.Fatalf("cached GetStatus failed: %+v", rpcErr)
+	}
+	if probeCount != 1 {
+		t.Fatalf("expected 15s cache hit (probeCount=1), got %d", probeCount)
+	}
+
+	// Refresh=true bypasses cache and reflects missing uv -> kimi-code falls back to guided_copy.
+	uvEnabled = false
+	resp2, rpcErr := cliMgr.GetStatus(context.Background(), protocol.GetMachineCLIStatusRequest{Refresh: true})
+	if rpcErr != nil {
+		t.Fatalf("refresh GetStatus failed: %+v", rpcErr)
+	}
+	if probeCount != 2 {
+		t.Fatalf("expected refresh=true to re-probe (probeCount=2), got %d", probeCount)
+	}
+	for _, c := range resp2.CLIs {
+		if c.CLI == "kimi-code" {
+			if c.InstallStrategy != "guided_copy" || c.InstallPrereqMissing != "uv" {
+				t.Fatalf("expected kimi-code guided_copy when uv missing, got %+v", c)
+			}
+		}
+	}
+
+	// Verify resolveBestCLIPath marks needs_binary_path_pin=true when CLI is only in an extra candidate dir (not PATH and not configured).
+	if p, pin := resolveBestCLIPath(protocol.CLIBinaryDiscoveryItem{
+		CLI:        "kimi-code",
+		Candidates: []protocol.CLIBinaryCandidate{{Path: "/Users/alice/.local/bin/kimi", Source: "local_bin"}},
+	}); p != "/Users/alice/.local/bin/kimi" || !pin {
+		t.Fatalf("expected needs_binary_path_pin=true for non-PATH candidate, got path=%q pin=%v", p, pin)
+	}
+
+	// Dedicated non-hanging timeout check: a hanging CLI --version exits cleanly at VersionTimeout.
+	slowBin := writeFakeExecScript(t, testBinDir, "omp", `sleep 10`)
+	cliMgr.versionTimeout = 300 * time.Millisecond
+	t0 := time.Now()
+	if ver := cliMgr.probeBinaryVersion(context.Background(), slowBin); ver != "" {
+		t.Fatalf("expected hanging binary probe to return empty version, got %q", ver)
+	}
+	if elapsed := time.Since(t0); elapsed > 2*time.Second {
+		t.Fatalf("hanging binary probe did not abort promptly: took %s", elapsed)
+	}
+}
+
+func TestInstallMachineCLIProxyEnvTruncationRedactionAndReprobe(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("POSIX shell fake binary test")
+	}
+	testBinDir := t.TempDir()
+	t.Setenv(config.EnvCLIInstallTestBinDir, testBinDir)
+
+	argsFile := filepath.Join(t.TempDir(), "npm-args.txt")
+	envFile := filepath.Join(t.TempDir(), "npm-env.txt")
+
+	// Fake npm verifies exact args, logs >70 KiB + ANSI + proxy password, and drops a fake codex binary.
+	npmPath := writeFakeExecScript(t, testBinDir, "npm", fmt.Sprintf(`
+printf '%%s\n' "$@" > %q
+printf 'HTTPS_PROXY=%%s\nHTTP_PROXY=%%s\nNO_PROXY=%%s\n' "$HTTPS_PROXY" "$HTTP_PROXY" "$NO_PROXY" > %q
+printf '\033[33mInstalling via http://alice:s3cr3tpass@127.0.0.1:7890\033[0m\n'
+i=0
+while [ $i -lt 1200 ]; do
+  printf 'progress-line-%%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n' "$i"
+  i=$((i + 1))
+done
+printf 'leak-tail s3cr3tpass done\n'
+cat > %q <<'EOS'
+#!/bin/sh
+if [ "$1" = "--version" ]; then echo "codex-cli 1.2.3"; exit 0; fi
+EOS
+chmod 0755 %q
+`, argsFile, envFile, filepath.Join(testBinDir, "codex"), filepath.Join(testBinDir, "codex")))
+
+	uvArgsFile := filepath.Join(t.TempDir(), "uv-args.txt")
+	uvPath := writeFakeExecScript(t, testBinDir, "uv", fmt.Sprintf(`
+printf '%%s\n' "$@" > %q
+echo "installed kimi-cli"
+`, uvArgsFile))
+
+	proxyCfg := updater.NetworkConfig{
+		Mode:            updater.NetworkModeProxy,
+		ProxyURL:        "http://alice:s3cr3tpass@127.0.0.1:7890",
+		NoProxy:         "corp.internal",
+		ApplyToRuntimes: false, // Deliberately false: CLI install MUST still apply proxy!
+	}
+	tc, ownerPriv, _, _, cliMgr, auditPath, events, eventsMu := setupPhase2TestHarness(t, proxyCfg, nil)
+	cliMgr.discoverPrereqFn = func(tool string, opts config.DiscoverPrereqOptions) (string, bool) {
+		switch tool {
+		case "npm":
+			return npmPath, true
+		case "uv":
+			return uvPath, true
+		default:
+			return "", false
+		}
+	}
+	cliMgr.discoverCLIsFn = func(opts config.DiscoverCLIBinariesOptions) (*protocol.DiscoverCLIBinariesResponse, error) {
+		opts.SkipDefaultScanDirs = true
+		return config.DiscoverCLIBinaries(opts)
+	}
+
+	// Reject agy, unknown CLI, bad action.
+	for _, tcCase := range []struct {
+		payload  protocol.InstallMachineCLIPayload
+		wantCode protocol.ErrorCode
+	}{
+		{protocol.InstallMachineCLIPayload{CLI: "agy", Action: "install"}, protocol.ErrNotSupported},
+		{protocol.InstallMachineCLIPayload{CLI: "bash", Action: "install"}, protocol.ErrBadRequest},
+		{protocol.InstallMachineCLIPayload{CLI: "codex", Action: "uninstall"}, protocol.ErrBadRequest},
+	} {
+		env := signUpdateEnvelope(t, ownerPriv, "m-p2-test", protocol.ActionInstallMachineCLI, "bad-"+tcCase.payload.CLI+tcCase.payload.Action, tcCase.payload)
+		if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionInstallMachineCLI, env); rpcErr == nil || rpcErr.Code != tcCase.wantCode {
+			t.Fatalf("payload %+v: got %+v, want %s", tcCase.payload, rpcErr, tcCase.wantCode)
+		}
+	}
+
+	// Start codex install (UseMachineProxy nil -> defaults to true since machine mode=="proxy").
+	env := signUpdateEnvelope(t, ownerPriv, "m-p2-test", protocol.ActionInstallMachineCLI, "inst-codex-1", protocol.InstallMachineCLIPayload{
+		CLI:    "codex",
+		Action: "install",
+	})
+	rawResp, rpcErr := tc.dispatch(context.Background(), protocol.ActionInstallMachineCLI, env)
+	if rpcErr != nil {
+		t.Fatalf("install_machine_cli codex failed: %+v", rpcErr)
+	}
+	startResp := rawResp.(*protocol.InstallMachineCLIResponse)
+	if startResp.Job.Status != "running" || !startResp.Job.UsedProxy || strings.Contains(startResp.Job.ProxyURLRedacted, "s3cr3tpass") {
+		t.Fatalf("unexpected initial job snapshot: %+v", startResp.Job)
+	}
+
+	finalJob := waitForCLIInstallStatus(t, cliMgr, startResp.Job.JobID, "succeeded", 10*time.Second)
+	if finalJob.ExitCode == nil || *finalJob.ExitCode != 0 {
+		t.Fatalf("expected exit_code=0, got %+v", finalJob)
+	}
+	if !finalJob.LogTruncated || len(finalJob.LogTail) > cliInstallLogMaxBytes {
+		t.Fatalf("expected truncated log <= 64KiB, got truncated=%v len=%d", finalJob.LogTruncated, len(finalJob.LogTail))
+	}
+	if strings.Contains(finalJob.LogTail, "s3cr3tpass") {
+		t.Fatalf("proxy password leaked into log_tail!")
+	}
+	if !strings.Contains(finalJob.LogTail, "leak-tail *** done") {
+		t.Fatalf("expected redacted tail line in log_tail, got tail end: %q", finalJob.LogTail[max(0, len(finalJob.LogTail)-80):])
+	}
+	if finalJob.ResolvedPath != filepath.Join(testBinDir, "codex") || finalJob.Version != "codex-cli 1.2.3" {
+		t.Fatalf("expected post-install reprobe to populate resolved_path & version, got %+v", finalJob)
+	}
+
+	gotArgs, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(gotArgs)) != "install\n-g\n@openai/codex@latest" {
+		t.Fatalf("unexpected npm args: %q", string(gotArgs))
+	}
+	gotEnv, err := os.ReadFile(envFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"HTTPS_PROXY=http://alice:s3cr3tpass@127.0.0.1:7890",
+		"HTTP_PROXY=http://alice:s3cr3tpass@127.0.0.1:7890",
+		"hub.example.test",
+		"127.0.0.1",
+		"corp.internal",
+	} {
+		if !strings.Contains(string(gotEnv), want) {
+			t.Fatalf("expected child proxy env to contain %q, got:\n%s", want, string(gotEnv))
+		}
+	}
+
+	// Audit log must NEVER contain plaintext proxy password.
+	auditBytes, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(auditBytes), "s3cr3tpass") {
+		t.Fatalf("proxy password leaked into audit.jsonl!")
+	}
+
+	eventsMu.Lock()
+	evCount := len(*events)
+	lastEv := (*events)[evCount-1]
+	eventsMu.Unlock()
+	if evCount < 2 || lastEv.Status != "succeeded" {
+		t.Fatalf("expected streaming + terminal machine.cli_install_updated events, got count=%d last=%+v", evCount, lastEv)
+	}
+
+	// Verify kimi-code invokes uv with exact hardcoded args.
+	useProxyFalse := false
+	uvEnv := signUpdateEnvelope(t, ownerPriv, "m-p2-test", protocol.ActionInstallMachineCLI, "inst-kimi-1", protocol.InstallMachineCLIPayload{
+		CLI:             "kimi-code",
+		Action:          "update",
+		UseMachineProxy: &useProxyFalse,
+	})
+	uvRaw, rpcErr := tc.dispatch(context.Background(), protocol.ActionInstallMachineCLI, uvEnv)
+	if rpcErr != nil {
+		t.Fatalf("install_machine_cli kimi-code failed: %+v", rpcErr)
+	}
+	uvJob := uvRaw.(*protocol.InstallMachineCLIResponse).Job
+	waitForCLIInstallStatus(t, cliMgr, uvJob.JobID, "succeeded", 10*time.Second)
+	gotUVArgs, err := os.ReadFile(uvArgsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(gotUVArgs)) != "tool\ninstall\n--upgrade\nkimi-cli" {
+		t.Fatalf("unexpected uv args: %q", string(gotUVArgs))
+	}
+}
+
+func TestInstallMachineCLIConcurrencyConflictCancelAndReadOnlyCancel(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("POSIX shell fake binary test")
+	}
+	testBinDir := t.TempDir()
+	t.Setenv(config.EnvCLIInstallTestBinDir, testBinDir)
+
+	npmPath := writeFakeExecScript(t, testBinDir, "npm", `echo "starting slow install"; sleep 30`)
+
+	tc, ownerPriv, _, _, cliMgr, _, _, _ := setupPhase2TestHarness(t, updater.NetworkConfig{Mode: updater.NetworkModeDirect}, nil)
+	cliMgr.discoverPrereqFn = func(tool string, opts config.DiscoverPrereqOptions) (string, bool) {
+		if tool == "npm" {
+			return npmPath, true
+		}
+		return "", false
+	}
+
+	// Start first slow install.
+	env1 := signUpdateEnvelope(t, ownerPriv, "m-p2-test", protocol.ActionInstallMachineCLI, "slow-1", protocol.InstallMachineCLIPayload{CLI: "codex", Action: "install"})
+	raw1, rpcErr := tc.dispatch(context.Background(), protocol.ActionInstallMachineCLI, env1)
+	if rpcErr != nil {
+		t.Fatalf("start slow install 1 failed: %+v", rpcErr)
+	}
+	job1 := raw1.(*protocol.InstallMachineCLIResponse).Job
+
+	// Second concurrent install must fail with ERR_CONFLICT.
+	env2 := signUpdateEnvelope(t, ownerPriv, "m-p2-test", protocol.ActionInstallMachineCLI, "slow-2", protocol.InstallMachineCLIPayload{CLI: "omp", Action: "install"})
+	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionInstallMachineCLI, env2); rpcErr == nil || rpcErr.Code != protocol.ErrConflict {
+		t.Fatalf("expected ERR_CONFLICT for concurrent install, got %+v", rpcErr)
+	}
+
+	// Explicit cancel_machine_cli_install cancels job1.
+	cancelEnv := signUpdateEnvelope(t, ownerPriv, "m-p2-test", protocol.ActionCancelMachineCLIInstall, "cancel-1", protocol.CancelMachineCLIInstallPayload{JobID: job1.JobID})
+	cancelRaw, rpcErr := tc.dispatch(context.Background(), protocol.ActionCancelMachineCLIInstall, cancelEnv)
+	if rpcErr != nil {
+		t.Fatalf("cancel_machine_cli_install failed: %+v", rpcErr)
+	}
+	if !cancelRaw.(*protocol.CancelMachineCLIInstallResponse).Cancelled {
+		t.Fatalf("expected cancelled=true")
+	}
+	waitForCLIInstallStatus(t, cliMgr, job1.JobID, "cancelled", 5*time.Second)
+
+	// Start another slow install, then flip machine mode to readonly -> must immediately cancel job.
+	env3 := signUpdateEnvelope(t, ownerPriv, "m-p2-test", protocol.ActionInstallMachineCLI, "slow-3", protocol.InstallMachineCLIPayload{CLI: "omp", Action: "install"})
+	raw3, rpcErr := tc.dispatch(context.Background(), protocol.ActionInstallMachineCLI, env3)
+	if rpcErr != nil {
+		t.Fatalf("start slow install 3 failed: %+v", rpcErr)
+	}
+	job3 := raw3.(*protocol.InstallMachineCLIResponse).Job
+	roEnv := signUpdateEnvelope(t, ownerPriv, "m-p2-test", protocol.ActionSetMachineMode, "ro-kill", map[string]string{"mode": config.ModeReadOnly})
+	if _, rpcErr := tc.dispatch(context.Background(), protocol.ActionSetMachineMode, roEnv); rpcErr != nil {
+		t.Fatalf("set readonly mode failed: %+v", rpcErr)
+	}
+	cancelledJob := waitForCLIInstallStatus(t, cliMgr, job3.JobID, "cancelled", 5*time.Second)
+	if !strings.Contains(cancelledJob.Error, "read-only") {
+		t.Fatalf("expected read-only cancel reason, got %+v", cancelledJob)
+	}
+}
+
+func TestRestartMachineAgentRPCAndConfigRestartCapability(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Sandbox blocked (HYDRA_NO_SERVICE_CTL=1) fails closed on capability and RPC.
+	t.Setenv("HYDRA_NO_SERVICE_CTL", "1")
+	sandboxUpd := updater.New(updater.Options{
+		Role:       updater.RoleAgent,
+		BinaryPath: filepath.Join(t.TempDir(), "agent-server"),
+	})
+	tcSandbox, privSandbox, _, _, _, _, _, _ := setupPhase2TestHarness(t, updater.NetworkConfig{Mode: updater.NetworkModeDirect}, sandboxUpd)
+	tcSandbox.SetActiveSessionCounter(func() int { return 4 })
+
+	cfgRaw, rpcErr := tcSandbox.dispatch(ctx, protocol.ActionGetMachineConfig, nil)
+	if rpcErr != nil {
+		t.Fatalf("get_machine_config failed: %+v", rpcErr)
+	}
+	cfgResp := cfgRaw.(protocol.GetMachineConfigResponse)
+	if cfgResp.RestartCapability == nil || cfgResp.RestartCapability.Capable || cfgResp.RestartCapability.ActiveSessionCount != 4 {
+		t.Fatalf("unexpected sandbox restart_capability: %+v", cfgResp.RestartCapability)
+	}
+
+	sbEnv := signUpdateEnvelope(t, privSandbox, "m-p2-test", protocol.ActionRestartMachineAgent, "sb-1", protocol.RestartMachineAgentPayload{})
+	if _, rpcErr := tcSandbox.dispatch(ctx, protocol.ActionRestartMachineAgent, sbEnv); rpcErr == nil || rpcErr.Code != protocol.ErrNotSupported {
+		t.Fatalf("expected ERR_NOT_SUPPORTED in sandbox, got %+v", rpcErr)
+	}
+
+	// 2. Capable updater: validates reason, passes ConfigPath/.bak, enforces 15s cooldown -> ERR_CONFLICT.
+	var gotPlan updater.RestartPlan
+	capableUpd := updater.New(updater.Options{
+		Role:             updater.RoleAgent,
+		BinaryPath:       filepath.Join(t.TempDir(), "agent-server"),
+		SkipServiceCheck: true,
+		RestartFn: func(_ context.Context, plan updater.RestartPlan) error {
+			gotPlan = plan
+			return nil
+		},
+	})
+	tc, priv, cfgMgr, _, _, _, _, _ := setupPhase2TestHarness(t, updater.NetworkConfig{Mode: updater.NetworkModeDirect}, capableUpd)
+	tc.SetActiveSessionCounter(func() int { return 2 })
+
+	// Bad reason (control chars / >128 chars) rejected with ERR_BAD_REQUEST.
+	badReasonEnv := signUpdateEnvelope(t, priv, "m-p2-test", protocol.ActionRestartMachineAgent, "bad-r1", protocol.RestartMachineAgentPayload{Reason: "line1\nline2"})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionRestartMachineAgent, badReasonEnv); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected ERR_BAD_REQUEST for control chars in reason, got %+v", rpcErr)
+	}
+	longReasonEnv := signUpdateEnvelope(t, priv, "m-p2-test", protocol.ActionRestartMachineAgent, "bad-r2", protocol.RestartMachineAgentPayload{Reason: strings.Repeat("a", 129)})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionRestartMachineAgent, longReasonEnv); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected ERR_BAD_REQUEST for >128 char reason, got %+v", rpcErr)
+	}
+
+	// Valid restart succeeds and attaches config.yaml + config.yaml.bak.
+	okEnv := signUpdateEnvelope(t, priv, "m-p2-test", protocol.ActionRestartMachineAgent, "ok-r1", protocol.RestartMachineAgentPayload{Reason: "owner restart"})
+	resRaw, rpcErr := tc.dispatch(ctx, protocol.ActionRestartMachineAgent, okEnv)
+	if rpcErr != nil {
+		t.Fatalf("restart_machine_agent failed: %+v", rpcErr)
+	}
+	res := resRaw.(*protocol.RestartMachineAgentResponse)
+	if res.Status != "restarting" || res.DelaySec != 3 {
+		t.Fatalf("unexpected restart response: %+v", res)
+	}
+	if gotPlan.ConfigPath != cfgMgr.ConfigPath() || gotPlan.ConfigBackupPath != cfgMgr.ConfigPath()+".bak" || !gotPlan.PreserveDetachedChildren {
+		t.Fatalf("unexpected RestartPlan: %+v", gotPlan)
+	}
+
+	// Immediate second restart hits 15s cooldown -> ERR_CONFLICT.
+	coolEnv := signUpdateEnvelope(t, priv, "m-p2-test", protocol.ActionRestartMachineAgent, "cool-r2", protocol.RestartMachineAgentPayload{})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionRestartMachineAgent, coolEnv); rpcErr == nil || rpcErr.Code != protocol.ErrConflict {
+		t.Fatalf("expected ERR_CONFLICT during 15s cooldown, got %+v", rpcErr)
+	}
+
+	// Self-update in progress maps updater.ErrInProgress -> ERR_UPDATE_IN_PROGRESS.
+	tc.SetUpdater(&stubRestarterErr{err: updater.ErrInProgress})
+	updBusyEnv := signUpdateEnvelope(t, priv, "m-p2-test", protocol.ActionRestartMachineAgent, "busy-r3", protocol.RestartMachineAgentPayload{})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionRestartMachineAgent, updBusyEnv); rpcErr == nil || rpcErr.Code != protocol.ErrUpdateInProgress {
+		t.Fatalf("expected ERR_UPDATE_IN_PROGRESS when self_update in flight, got %+v", rpcErr)
+	}
+}
+
+type stubRestarterErr struct {
+	err error
+}
+
+func (s *stubRestarterErr) Eligible() (bool, string) { return false, "" }
+func (s *stubRestarterErr) Apply(context.Context, updater.ApplyParams) (*updater.Result, error) {
+	return nil, s.err
+}
+func (s *stubRestarterErr) RestartCapability(active int) protocol.AgentRestartCapability {
+	return protocol.AgentRestartCapability{Capable: true, Strategy: "launchd", ActiveSessionCount: active}
+}
+func (s *stubRestarterErr) ScheduleServiceRestart(context.Context, updater.ServiceRestartParams) (*updater.ServiceRestartResult, error) {
+	return nil, s.err
+}

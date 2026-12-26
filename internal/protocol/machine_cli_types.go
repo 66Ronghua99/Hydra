@@ -1,0 +1,120 @@
+package protocol
+
+// GetMachineCLIStatusRequest asks agent-server to inspect CLI health, prereqs,
+// proxy summary, and active/recent async install job status.
+type GetMachineCLIStatusRequest struct {
+	Refresh bool `json:"refresh,omitempty"`
+}
+
+// MachinePrereqStatus describes availability and detected version of a prerequisite tool (npm, uv, git).
+type MachinePrereqStatus struct {
+	Available bool   `json:"available"`
+	Path      string `json:"path,omitempty"`
+	Version   string `json:"version,omitempty"`
+}
+
+// MachineProxySummary is a strictly credential-redacted view of the machine network proxy config.
+type MachineProxySummary struct {
+	Mode                string `json:"mode"` // "direct" | "proxy" | "mirror"
+	ProxyURLRedacted    string `json:"proxy_url_redacted,omitempty"`
+	HasProxyCredentials bool   `json:"has_proxy_credentials,omitempty"`
+	ApplyToRuntimes     bool   `json:"apply_to_runtimes,omitempty"`
+}
+
+// MachineCLIItemStatus reports installation, version, and install/guidance strategy for one supported CLI.
+type MachineCLIItemStatus struct {
+	CLI                    string `json:"cli"` // "codex" | "omp" | "kimi-code" | "agy"
+	Enabled                bool   `json:"enabled"`
+	Installed              bool   `json:"installed"`
+	ResolvedPath           string `json:"resolved_path,omitempty"`
+	ConfiguredBinaryPath   string `json:"configured_binary_path,omitempty"`
+	AutoResolvedPath       string `json:"auto_resolved_path,omitempty"`
+	NeedsBinaryPathPin     bool   `json:"needs_binary_path_pin,omitempty"`
+	Version                string `json:"version,omitempty"`
+	InstallStrategy        string `json:"install_strategy"`                 // "auto_package" | "guided_copy"
+	PackageManager         string `json:"package_manager,omitempty"`        // "npm" | "uv" | ""
+	InstallPrereqMissing   string `json:"install_prereq_missing,omitempty"` // "npm" | "uv"
+	InstallPrereqHint      string `json:"install_prereq_hint,omitempty"`
+	InstallPrereqDocsURL   string `json:"install_prereq_docs_url,omitempty"`
+	GuidedCommand          string `json:"guided_command,omitempty"`
+	GuidedCommandWithProxy string `json:"guided_command_with_proxy,omitempty"`
+	DocsURL                string `json:"docs_url,omitempty"`
+}
+
+// CLIInstallJobSnapshot is the live or terminal snapshot of an async controlled CLI install/update job.
+type CLIInstallJobSnapshot struct {
+	JobID              string `json:"job_id"`
+	MachineID          string `json:"machine_id"`
+	CLI                string `json:"cli"`
+	Action             string `json:"action"` // "install" | "update"
+	Status             string `json:"status"` // "running" | "succeeded" | "failed" | "cancelled"
+	UsedProxy          bool   `json:"used_proxy"`
+	ProxyURLRedacted   string `json:"proxy_url_redacted,omitempty"`
+	StartedAt          int64  `json:"started_at"`
+	UpdatedAt          int64  `json:"updated_at"`
+	FinishedAt         int64  `json:"finished_at,omitempty"`
+	ExitCode           *int   `json:"exit_code,omitempty"`
+	Error              string `json:"error,omitempty"`
+	LogTail            string `json:"log_tail,omitempty"`
+	LogTruncated       bool   `json:"log_truncated,omitempty"`
+	ResolvedPath       string `json:"resolved_path,omitempty"`
+	Version            string `json:"version,omitempty"`
+	NeedsBinaryPathPin bool   `json:"needs_binary_path_pin,omitempty"`
+}
+
+// GetMachineCLIStatusResponse returns full read-only CLI health and install state for a machine.
+type GetMachineCLIStatusResponse struct {
+	MachineID string                         `json:"machine_id"`
+	OS        string                         `json:"os"`
+	Arch      string                         `json:"arch"`
+	Prereqs   map[string]MachinePrereqStatus `json:"prereqs"`
+	Proxy     MachineProxySummary            `json:"proxy"`
+	CLIs      []MachineCLIItemStatus         `json:"clis"`
+	ActiveJob *CLIInstallJobSnapshot         `json:"active_job,omitempty"`
+	LastJob   *CLIInstallJobSnapshot         `json:"last_job,omitempty"`
+	CheckedAt int64                          `json:"checked_at"`
+}
+
+// InstallMachineCLIPayload is the signed-write payload for ActionInstallMachineCLI.
+type InstallMachineCLIPayload struct {
+	CLI             string `json:"cli"`                         // "codex" | "omp" | "kimi-code"
+	Action          string `json:"action"`                      // "install" | "update"
+	UseMachineProxy *bool  `json:"use_machine_proxy,omitempty"` // defaults to true when machine mode == "proxy"
+}
+
+// InstallMachineCLIResponse immediately returns the newly spawned async install job snapshot.
+type InstallMachineCLIResponse struct {
+	Job CLIInstallJobSnapshot `json:"job"`
+}
+
+// CancelMachineCLIInstallPayload is the signed-write payload for ActionCancelMachineCLIInstall.
+type CancelMachineCLIInstallPayload struct {
+	JobID string `json:"job_id,omitempty"`
+}
+
+// CancelMachineCLIInstallResponse reports whether an active install job was cancelled.
+type CancelMachineCLIInstallResponse struct {
+	Cancelled bool                   `json:"cancelled"`
+	Job       *CLIInstallJobSnapshot `json:"job,omitempty"`
+}
+
+// AgentRestartCapability describes whether safe detached OS-service restart is permitted.
+type AgentRestartCapability struct {
+	Capable              bool   `json:"capable"`
+	Strategy             string `json:"strategy"` // "launchd" | "systemd" | "unsupported"
+	UnavailableReason    string `json:"unavailable_reason,omitempty"`
+	ActiveSessionCount   int    `json:"active_session_count"`
+	CooldownRemainingSec int    `json:"cooldown_remaining_sec,omitempty"`
+}
+
+// RestartMachineAgentPayload is the signed-write payload for ActionRestartMachineAgent.
+type RestartMachineAgentPayload struct {
+	Reason string `json:"reason,omitempty"`
+}
+
+// RestartMachineAgentResponse confirms a detached OS-service restart has been scheduled.
+type RestartMachineAgentResponse struct {
+	Status   string `json:"status"`   // "restarting"
+	Strategy string `json:"strategy"` // "launchd" | "systemd"
+	DelaySec int    `json:"delay_sec"`
+}

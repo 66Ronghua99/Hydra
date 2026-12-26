@@ -29,9 +29,24 @@ import {
   ActionDiscoverCLIBinaries,
   ActionUpdateMachineConfig,
   ActionCreateProjectDir,
+  ActionGetMachineCLIStatus,
+  ActionInstallMachineCLI,
+  ActionCancelMachineCLIInstall,
+  ActionRestartMachineAgent,
   ErrConflict,
   EventMachineConfigUpdated,
+  EventMachineCLIInstallUpdated,
   type GetMachineConfigResponse,
+  type GetMachineCLIStatusRequest,
+  type GetMachineCLIStatusResponse,
+  type InstallMachineCLIPayload,
+  type InstallMachineCLIResponse,
+  type CancelMachineCLIInstallPayload,
+  type CancelMachineCLIInstallResponse,
+  type AgentRestartCapability,
+  type RestartMachineAgentPayload,
+  type RestartMachineAgentResponse,
+  type CLIInstallJobSnapshot,
   type UpdateMachineConfigPayload,
   type UpdateMachineConfigResponse,
   type DiscoverCLIBinariesRequest,
@@ -4271,5 +4286,149 @@ describe("PR-F2 protocol-ts NDJSON cursor & persistent IDB cache", () => {
     expect(discResp.clis[0].candidates[0].source).toBe("homebrew");
     expect(dirResp.is_git_repo).toBe(true);
     expect(cfgEv.machine_name).toBe("DevBox");
+  });
+
+  it("exports Phase 2 CLI install & restart constants, mirrors Go canonical JSON, and signs with Ed25519", async () => {
+    expect(ActionGetMachineCLIStatus).toBe("get_machine_cli_status");
+    expect(ActionInstallMachineCLI).toBe("install_machine_cli");
+    expect(ActionCancelMachineCLIInstall).toBe("cancel_machine_cli_install");
+    expect(ActionRestartMachineAgent).toBe("restart_machine_agent");
+    expect(EventMachineCLIInstallUpdated).toBe("machine.cli_install_updated");
+
+    const instPayload: InstallMachineCLIPayload = {
+      cli: "codex",
+      action: "install",
+      use_machine_proxy: true,
+    };
+    const cancelPayload: CancelMachineCLIInstallPayload = {
+      job_id: "cliinst-abc123",
+    };
+    const restartPayload: RestartMachineAgentPayload = {
+      reason: "owner requested restart",
+    };
+
+    expect(
+      new TextDecoder().decode(
+        canonicalWriteBytes({
+          req_id: "req-inst-1",
+          machine_id: "m-01",
+          action: ActionInstallMachineCLI,
+          issued_at: 1796221300,
+          nonce: "nonce-inst-1",
+          payload: instPayload,
+        })
+      )
+    ).toBe(
+      `{"action":"install_machine_cli","issued_at":1796221300,"machine_id":"m-01","nonce":"nonce-inst-1","payload":{"action":"install","cli":"codex","use_machine_proxy":true},"req_id":"req-inst-1"}`
+    );
+    expect(
+      new TextDecoder().decode(
+        canonicalWriteBytes({
+          req_id: "req-cancel-1",
+          machine_id: "m-01",
+          action: ActionCancelMachineCLIInstall,
+          issued_at: 1796221301,
+          nonce: "nonce-cancel-1",
+          payload: cancelPayload,
+        })
+      )
+    ).toBe(
+      `{"action":"cancel_machine_cli_install","issued_at":1796221301,"machine_id":"m-01","nonce":"nonce-cancel-1","payload":{"job_id":"cliinst-abc123"},"req_id":"req-cancel-1"}`
+    );
+    expect(
+      new TextDecoder().decode(
+        canonicalWriteBytes({
+          req_id: "req-rst-1",
+          machine_id: "m-01",
+          action: ActionRestartMachineAgent,
+          issued_at: 1796221302,
+          nonce: "nonce-rst-1",
+          payload: restartPayload,
+        })
+      )
+    ).toBe(
+      `{"action":"restart_machine_agent","issued_at":1796221302,"machine_id":"m-01","nonce":"nonce-rst-1","payload":{"reason":"owner requested restart"},"req_id":"req-rst-1"}`
+    );
+
+    const vm = new VaultKeyManager();
+    await vm.unlockWithPassphrase(
+      GO_VECTOR_PASSPHRASE,
+      GO_VECTOR_SALT_B64,
+      false,
+      GO_VECTOR_PUBKEY_B64
+    );
+    const pubKey = await crypto.subtle.importKey(
+      "raw",
+      base64ToUint8Array(GO_VECTOR_PUBKEY_B64),
+      { name: "Ed25519" },
+      false,
+      ["verify"]
+    );
+    for (const [action, payload] of [
+      [ActionInstallMachineCLI, instPayload],
+      [ActionCancelMachineCLIInstall, cancelPayload],
+      [ActionRestartMachineAgent, restartPayload],
+    ] as const) {
+      const env = await vm.signWriteEnvelope("m-01", action, payload);
+      const { owner_sig, ...unsigned } = env;
+      const valid = await crypto.subtle.verify(
+        { name: "Ed25519" },
+        pubKey,
+        base64ToUint8Array(owner_sig),
+        new Uint8Array(canonicalWriteBytes(unsigned))
+      );
+      expect(valid).toBe(true);
+    }
+
+    const statusReq: GetMachineCLIStatusRequest = { refresh: true };
+    const job: CLIInstallJobSnapshot = {
+      job_id: "cliinst-abc123",
+      machine_id: "m-01",
+      cli: "codex",
+      action: "install",
+      status: "running",
+      used_proxy: true,
+      proxy_url_redacted: "http://***:***@127.0.0.1:7890",
+      started_at: 1796221300,
+      updated_at: 1796221301,
+      log_tail: "added 1 package\n",
+    };
+    const statusResp: GetMachineCLIStatusResponse = {
+      machine_id: "m-01",
+      os: "darwin",
+      arch: "arm64",
+      prereqs: { npm: { available: true, path: "/opt/homebrew/bin/npm", version: "10.9.0" } },
+      proxy: { mode: "proxy", proxy_url_redacted: "http://127.0.0.1:7890", apply_to_runtimes: false },
+      clis: [
+        {
+          cli: "codex",
+          enabled: true,
+          installed: false,
+          install_strategy: "auto_package",
+          package_manager: "npm",
+          guided_command: "npm install -g @openai/codex@latest",
+        },
+      ],
+      active_job: job,
+      checked_at: 1796221301,
+    };
+    const instResp: InstallMachineCLIResponse = { job };
+    const cancelResp: CancelMachineCLIInstallResponse = { cancelled: true, job: { ...job, status: "cancelled" } };
+    const cap: AgentRestartCapability = {
+      capable: true,
+      strategy: "launchd",
+      active_session_count: 1,
+    };
+    const restartResp: RestartMachineAgentResponse = {
+      status: "restarting",
+      strategy: "launchd",
+      delay_sec: 3,
+    };
+    expect(statusReq.refresh).toBe(true);
+    expect(statusResp.clis[0].install_strategy).toBe("auto_package");
+    expect(instResp.job.job_id).toBe("cliinst-abc123");
+    expect(cancelResp.cancelled).toBe(true);
+    expect(cap.strategy).toBe("launchd");
+    expect(restartResp.delay_sec).toBe(3);
   });
 });

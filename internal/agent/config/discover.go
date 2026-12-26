@@ -19,6 +19,12 @@ const (
 	maxCandidatesPerCLI    = 32
 	maxVersionManagerDirs  = 16
 	maxAncestorGitWalkHops = 64
+
+	// EnvCLIInstallTestBinDir is a process-startup-only environment variable used
+	// exclusively by deterministic E2E tests to supply fake npm/uv/CLI executables
+	// without relaxing production /tmp or .git security filters. It is NEVER
+	// configurable via RPC or config.yaml.
+	EnvCLIInstallTestBinDir = "HYDRA_CLI_INSTALL_TEST_BIN_DIR"
 )
 
 // SupportedCLIs lists all coding agent CLIs supported by Hydra in display order.
@@ -162,13 +168,24 @@ func DiscoverCLIBinaries(opts DiscoverCLIBinariesOptions) (*protocol.DiscoverCLI
 
 	tempDirs := resolveTempDirPrefixes(opts.TempDirs, goos)
 	trustedStopRoots := buildTrustedPackageRoots(homeDir, goos, envLookup)
+	testBinPrefixes := resolveTestBinDirPrefixes(envLookup, goos, opts.FSPolicy)
+	if len(testBinPrefixes) > 0 {
+		trustedStopRoots = append(trustedStopRoots, testBinPrefixes...)
+	}
 
 	var scanDirs []DiscoverScanDir
+	if len(testBinPrefixes) > 0 {
+		scanDirs = append(scanDirs, DiscoverScanDir{
+			Dir:         testBinPrefixes[0],
+			Source:      "path",
+			FromPathEnv: true,
+		})
+	}
 	if !opts.SkipDefaultScanDirs {
-		scanDirs = collectTrustedScanDirs(goos, homeDir, pathEnv, envLookup)
+		scanDirs = append(scanDirs, collectTrustedScanDirs(goos, homeDir, pathEnv, envLookup)...)
 	}
 	scanDirs = append(scanDirs, opts.ExtraScanDirs...)
-	scanDirs = filterAndDedupeScanDirs(scanDirs, goos, tempDirs, opts.FSPolicy)
+	scanDirs = filterAndDedupeScanDirs(scanDirs, goos, tempDirs, testBinPrefixes, opts.FSPolicy)
 
 	items := make([]protocol.CLIBinaryDiscoveryItem, 0, len(targetCLIs))
 	for _, cli := range targetCLIs {
@@ -176,7 +193,7 @@ func DiscoverCLIBinaries(opts DiscoverCLIBinariesOptions) (*protocol.DiscoverCLI
 		if opts.ConfiguredPolicies != nil {
 			configuredPath = strings.TrimSpace(opts.ConfiguredPolicies[cli].BinaryPath)
 		}
-		item := discoverSingleCLI(cli, configuredPath, goos, scanDirs, tempDirs, trustedStopRoots, opts.FSPolicy, isRunnable)
+		item := discoverSingleCLI(cli, configuredPath, goos, scanDirs, tempDirs, testBinPrefixes, trustedStopRoots, opts.FSPolicy, isRunnable)
 		items = append(items, item)
 	}
 
@@ -186,10 +203,145 @@ func DiscoverCLIBinaries(opts DiscoverCLIBinariesOptions) (*protocol.DiscoverCLI
 	}, nil
 }
 
+// DiscoverPrereqOptions configures trusted prerequisite binary discovery (npm, uv, git).
+type DiscoverPrereqOptions struct {
+	GOOS                string
+	HomeDir             string
+	PathEnv             string
+	EnvLookup           func(string) string
+	TempDirs            []string
+	ExtraScanDirs       []DiscoverScanDir
+	SkipDefaultScanDirs bool
+	FSPolicy            *fspolicy.Policy
+	IsRunnable          func(path string) bool
+}
+
+func allowedBinaryNamesForPrereq(tool, goos string) []string {
+	if goos == "windows" {
+		switch tool {
+		case "npm":
+			return []string{"npm.cmd", "npm.exe"}
+		case "uv":
+			return []string{"uv.exe"}
+		case "git":
+			return []string{"git.exe"}
+		default:
+			return nil
+		}
+	}
+	switch tool {
+	case "npm":
+		return []string{"npm"}
+	case "uv":
+		return []string{"uv"}
+	case "git":
+		return []string{"git"}
+	default:
+		return nil
+	}
+}
+
+func matchesAllowedNameList(baseName string, allowed []string, goos string) bool {
+	for _, want := range allowed {
+		if goos == "windows" {
+			if strings.EqualFold(baseName, want) {
+				return true
+			}
+		} else if baseName == want {
+			return true
+		}
+	}
+	return false
+}
+
+// DiscoverPrereqBinary locates a vetted prerequisite executable ("npm", "uv", or "git")
+// strictly inside trusted system/package-manager directories using the same security
+// filters as DiscoverCLIBinaries (skipping /tmp, .git repo ancestors, sensitive paths,
+// and enforcing Windows binary path validation).
+func DiscoverPrereqBinary(tool string, opts DiscoverPrereqOptions) (string, bool) {
+	goos := strings.TrimSpace(opts.GOOS)
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	allowedNames := allowedBinaryNamesForPrereq(strings.TrimSpace(tool), goos)
+	if len(allowedNames) == 0 {
+		return "", false
+	}
+
+	homeDir := strings.TrimSpace(opts.HomeDir)
+	if homeDir == "" {
+		homeDir, _ = os.UserHomeDir()
+	}
+	if homeDir != "" {
+		homeDir = filepath.Clean(homeDir)
+	}
+	envLookup := opts.EnvLookup
+	if envLookup == nil {
+		envLookup = os.Getenv
+	}
+	pathEnv := opts.PathEnv
+	if pathEnv == "" && !opts.SkipDefaultScanDirs {
+		pathEnv = envLookup("PATH")
+	}
+	isRunnable := opts.IsRunnable
+	if isRunnable == nil {
+		isRunnable = func(p string) bool {
+			if goos == "windows" {
+				if err := procutil.ValidateWindowsBinaryPath(p); err != nil {
+					return false
+				}
+				info, err := os.Stat(p)
+				return err == nil && info.Mode().IsRegular()
+			}
+			return procutil.IsRunnableBinary(p)
+		}
+	}
+
+	tempDirs := resolveTempDirPrefixes(opts.TempDirs, goos)
+	trustedStopRoots := buildTrustedPackageRoots(homeDir, goos, envLookup)
+	testBinPrefixes := resolveTestBinDirPrefixes(envLookup, goos, opts.FSPolicy)
+	if len(testBinPrefixes) > 0 {
+		trustedStopRoots = append(trustedStopRoots, testBinPrefixes...)
+	}
+
+	var scanDirs []DiscoverScanDir
+	if len(testBinPrefixes) > 0 {
+		scanDirs = append(scanDirs, DiscoverScanDir{
+			Dir:         testBinPrefixes[0],
+			Source:      "path",
+			FromPathEnv: true,
+		})
+	}
+	if !opts.SkipDefaultScanDirs {
+		scanDirs = append(scanDirs, collectTrustedScanDirs(goos, homeDir, pathEnv, envLookup)...)
+		if goos == "windows" {
+			if progFiles := strings.TrimSpace(envLookup("ProgramFiles")); progFiles != "" {
+				scanDirs = append(scanDirs,
+					DiscoverScanDir{Dir: filepath.Join(progFiles, "nodejs"), Source: "program_files"},
+					DiscoverScanDir{Dir: filepath.Join(progFiles, "Git", "cmd"), Source: "program_files"},
+				)
+			}
+		}
+	}
+	scanDirs = append(scanDirs, opts.ExtraScanDirs...)
+	scanDirs = filterAndDedupeScanDirs(scanDirs, goos, tempDirs, testBinPrefixes, opts.FSPolicy)
+
+	for _, sd := range scanDirs {
+		for _, binName := range allowedNames {
+			candPath := filepath.Join(sd.Dir, binName)
+			if _, ok := validateVettedBinary(candPath, allowedNames, goos, tempDirs, testBinPrefixes, trustedStopRoots, opts.FSPolicy, isRunnable); ok {
+				return candPath, true
+			}
+		}
+	}
+	return "", false
+}
+
 func discoverSingleCLI(
 	cli, configuredPath, goos string,
 	scanDirs []DiscoverScanDir,
 	tempDirs []string,
+	testBinPrefixes []string,
 	trustedStopRoots []string,
 	policy *fspolicy.Policy,
 	isRunnable func(string) bool,
@@ -217,7 +369,7 @@ func discoverSingleCLI(
 				break
 			}
 			candPath := filepath.Join(sd.Dir, binName)
-			resolved, ok := validateCandidateBinary(candPath, cli, goos, tempDirs, trustedStopRoots, policy, isRunnable)
+			resolved, ok := validateVettedBinary(candPath, allowedNames, goos, tempDirs, testBinPrefixes, trustedStopRoots, policy, isRunnable)
 			if !ok {
 				continue
 			}
@@ -272,7 +424,7 @@ func discoverSingleCLI(
 
 	configuredValid := true
 	if configuredPath != "" {
-		configuredValid = validateConfiguredBinary(configuredPath, goos, tempDirs, policy, isRunnable)
+		configuredValid = validateConfiguredBinary(configuredPath, goos, tempDirs, testBinPrefixes, policy, isRunnable)
 	}
 
 	return protocol.CLIBinaryDiscoveryItem{
@@ -301,6 +453,19 @@ func validateCandidateBinary(
 	policy *fspolicy.Policy,
 	isRunnable func(string) bool,
 ) (string, bool) {
+	return validateVettedBinary(rawPath, allowedBinaryNamesForCLI(cli, goos), goos, tempDirs, nil, trustedStopRoots, policy, isRunnable)
+}
+
+func validateVettedBinary(
+	rawPath string,
+	allowedNames []string,
+	goos string,
+	tempDirs []string,
+	testBinPrefixes []string,
+	trustedStopRoots []string,
+	policy *fspolicy.Policy,
+	isRunnable func(string) bool,
+) (string, bool) {
 	if strings.TrimSpace(rawPath) == "" || strings.ContainsAny(rawPath, "\x00\r\n") {
 		return "", false
 	}
@@ -318,7 +483,7 @@ func validateCandidateBinary(
 	}
 
 	// Basename whitelist check strictly on the entry inside the trusted scan directory.
-	if !matchesAllowedBinaryName(pathBaseForOS(rawPath, goos), cli, goos) {
+	if !matchesAllowedNameList(pathBaseForOS(rawPath, goos), allowedNames, goos) {
 		return "", false
 	}
 
@@ -342,7 +507,8 @@ func validateCandidateBinary(
 	if !isRunnable(rawPath) || !isRunnable(resolved) {
 		return "", false
 	}
-	if isUnderAnyPrefix(rawPath, tempDirs, goos) || isUnderAnyPrefix(resolved, tempDirs, goos) {
+	inTestBinDir := len(testBinPrefixes) > 0 && isUnderAnyPrefix(rawPath, testBinPrefixes, goos) && isUnderAnyPrefix(resolved, testBinPrefixes, goos)
+	if !inTestBinDir && (isUnderAnyPrefix(rawPath, tempDirs, goos) || isUnderAnyPrefix(resolved, tempDirs, goos)) {
 		return "", false
 	}
 	if IsSensitivePath(rawPath) || IsSensitivePath(resolved) {
@@ -361,6 +527,7 @@ func validateCandidateBinary(
 func validateConfiguredBinary(
 	rawPath, goos string,
 	tempDirs []string,
+	testBinPrefixes []string,
 	policy *fspolicy.Policy,
 	isRunnable func(string) bool,
 ) bool {
@@ -390,7 +557,8 @@ func validateConfiguredBinary(
 	if !isRunnable(rawPath) || !isRunnable(resolved) {
 		return false
 	}
-	if isUnderAnyPrefix(rawPath, tempDirs, goos) || isUnderAnyPrefix(resolved, tempDirs, goos) {
+	inTestBinDir := len(testBinPrefixes) > 0 && isUnderAnyPrefix(rawPath, testBinPrefixes, goos) && isUnderAnyPrefix(resolved, testBinPrefixes, goos)
+	if !inTestBinDir && (isUnderAnyPrefix(rawPath, tempDirs, goos) || isUnderAnyPrefix(resolved, tempDirs, goos)) {
 		return false
 	}
 	if IsSensitivePath(rawPath) || IsSensitivePath(resolved) {
@@ -580,7 +748,43 @@ func classifyDirSource(dir, homeDir, goos string, envLookup func(string) string)
 	}
 }
 
-func filterAndDedupeScanDirs(dirs []DiscoverScanDir, goos string, tempDirs []string, policy *fspolicy.Policy) []DiscoverScanDir {
+func resolveTestBinDirPrefixes(envLookup func(string) string, goos string, policy *fspolicy.Policy) []string {
+	if envLookup == nil {
+		return nil
+	}
+	raw := strings.TrimSpace(envLookup(EnvCLIInstallTestBinDir))
+	if raw == "" || strings.ContainsAny(raw, "\x00\r\n") {
+		return nil
+	}
+	if goos == "windows" {
+		if err := fssec.ValidateWindowsPathSyntax(raw); err != nil {
+			return nil
+		}
+	} else {
+		if !filepath.IsAbs(raw) || fssec.ValidateHostPathSyntax(raw) != nil {
+			return nil
+		}
+	}
+	clean := filepath.Clean(raw)
+	if IsSensitivePath(clean) {
+		return nil
+	}
+	if policy != nil && policy.IsHostHardDenied(clean) {
+		return nil
+	}
+	out := []string{clean}
+	if eval, err := filepath.EvalSymlinks(clean); err == nil {
+		evalClean := filepath.Clean(eval)
+		if evalClean != "" && !IsSensitivePath(evalClean) && (policy == nil || !policy.IsHostHardDenied(evalClean)) {
+			if candidateDedupKey(evalClean, goos) != candidateDedupKey(clean, goos) {
+				out = append(out, evalClean)
+			}
+		}
+	}
+	return out
+}
+
+func filterAndDedupeScanDirs(dirs []DiscoverScanDir, goos string, tempDirs []string, testBinPrefixes []string, policy *fspolicy.Policy) []DiscoverScanDir {
 	seen := make(map[string]struct{}, len(dirs))
 	out := make([]DiscoverScanDir, 0, len(dirs))
 	for _, sd := range dirs {
@@ -598,7 +802,7 @@ func filterAndDedupeScanDirs(dirs []DiscoverScanDir, goos string, tempDirs []str
 			}
 		}
 		clean := filepath.Clean(raw)
-		if isUnderAnyPrefix(clean, tempDirs, goos) {
+		if isUnderAnyPrefix(clean, tempDirs, goos) && !(len(testBinPrefixes) > 0 && isUnderAnyPrefix(clean, testBinPrefixes, goos)) {
 			continue
 		}
 		if IsSensitivePath(clean) {

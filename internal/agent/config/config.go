@@ -232,10 +232,22 @@ func normalizeIfValidNetworkConfig(raw updater.NetworkConfig) updater.NetworkCon
 // for spawned CLI runtime child processes when proxy mode is active and enabled for
 // runtimes. Loopback addresses and the Hub hostname are always added to NO_PROXY.
 func BuildRuntimeProxyEnv(netCfg updater.NetworkConfig, hubURL string) []string {
-	if updater.NetworkMode(strings.TrimSpace(string(netCfg.Mode))) != updater.NetworkModeProxy {
+	if !netCfg.ApplyToRuntimes {
 		return nil
 	}
-	if !netCfg.ApplyToRuntimes {
+	return buildProxyEnv(netCfg, hubURL)
+}
+
+// BuildCLIInstallProxyEnv returns uppercase and lowercase proxy environment variables
+// for managed CLI package installation (npm / uv) whenever proxy mode is configured
+// with a valid ProxyURL, regardless of ApplyToRuntimes. Loopback addresses and the
+// Hub hostname are always added to NO_PROXY.
+func BuildCLIInstallProxyEnv(netCfg updater.NetworkConfig, hubURL string) []string {
+	return buildProxyEnv(netCfg, hubURL)
+}
+
+func buildProxyEnv(netCfg updater.NetworkConfig, hubURL string) []string {
+	if updater.NetworkMode(strings.TrimSpace(string(netCfg.Mode))) != updater.NetworkModeProxy {
 		return nil
 	}
 	if strings.TrimSpace(netCfg.ProxyURL) == "" {

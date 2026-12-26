@@ -455,8 +455,22 @@ func runServe(args []string) {
 	tc.SetTaskHub(thMgr)
 	tc.SetSkillsManager(skillsMgr)
 	tc.SetUpdater(upd)
+	tc.SetActiveSessionCounter(rtMgr.ActiveSessionCount)
 	tc.SetNetworkConfigHandlers(netMgr.View, netMgr.Update)
+	cfgMgr.SetRestartCapFn(func() *protocol.AgentRestartCapability {
+		capView := upd.RestartCapability(rtMgr.ActiveSessionCount())
+		return &capView
+	})
 	tc.SetMachineConfigManager(cfgMgr)
+	cliInstMgr := client.NewCLIInstallManager(client.CLIInstallManagerOptions{
+		MachineID:       cfg.MachineID,
+		HubURL:          cfg.HubURL,
+		ConfigManager:   cfgMgr,
+		NetworkProvider: netMgr.Current,
+		Guard:           g,
+		EmitEvent:       tc.EmitEvent,
+	})
+	tc.SetCLIInstallManager(cliInstMgr)
 	accMgr := accounts.NewManager(accounts.ManagerOptions{
 		MachineID:        cfg.MachineID,
 		VaultDir:         filepath.Join(*dir, "accounts"),
@@ -525,12 +539,14 @@ func runServe(args []string) {
 		thMgr.UpdateConfig(next)
 		accMgr.UpdateCLIPolicies(next.CLIPolicies)
 		skillsMgr.UpdateEnabledCLIs(next.EnabledCLIs)
+		cliInstMgr.InvalidateCache()
 		tc.SetMachineName(next.MachineName)
 		return warnings
 	})
 	g.SetAfterModeChange(func(mode string) {
 		cwMgr.OnModeChange(mode)
 		thMgr.OnModeChange(mode)
+		cliInstMgr.OnModeChange(mode)
 	})
 	fileSvc.SetWorkroomRootResolver(cwMgr.ResolveAllowedWorkroomRoot)
 	mgr.SetBotSessionLookup(func(agentType, sessionID string) bool {
@@ -627,6 +643,7 @@ func runServe(args []string) {
 	log.Printf("agent-server %s (%s) connecting to %s", cfg.MachineID, cfg.MachineName, cfg.HubURL)
 	runErr := tc.Run(ctx)
 	cancel()
+	cliInstMgr.Shutdown()
 	accMgr.Stop()
 	_ = cwUdsSrv.Close()
 	_ = runUdsSrv.Close()

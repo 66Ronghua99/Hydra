@@ -1556,6 +1556,7 @@ export interface GetMachineConfigResponse {
   enabled_clis: string[];
   supported_clis: string[];
   cli_policies: Record<string, MachineCLIPolicyView>;
+  restart_capability?: AgentRestartCapability;
 }
 
 export interface MachineCLIPolicyPatch {
@@ -1642,6 +1643,127 @@ export interface MachineConfigUpdatedEvent {
   allowed_roots: string[];
   enabled_clis: string[];
   unrestricted_root_warning: boolean;
+}
+
+// ---- Machine CLI Status, Controlled Async Package Install & Safe Detached Restart ----
+
+export const ActionGetMachineCLIStatus = "get_machine_cli_status" as const;
+export const ActionInstallMachineCLI = "install_machine_cli" as const;
+export const ActionCancelMachineCLIInstall = "cancel_machine_cli_install" as const;
+export const ActionRestartMachineAgent = "restart_machine_agent" as const;
+export const EventMachineCLIInstallUpdated = "machine.cli_install_updated" as const;
+
+export interface GetMachineCLIStatusRequest {
+  refresh?: boolean;
+}
+
+export interface MachinePrereqStatus {
+  available: boolean;
+  path?: string;
+  version?: string;
+}
+
+export interface MachineProxySummary {
+  mode: NetworkAccelMode | (string & {});
+  proxy_url_redacted?: string;
+  has_proxy_credentials?: boolean;
+  apply_to_runtimes?: boolean;
+}
+
+export type MachineCLIInstallStrategy = "auto_package" | "guided_copy";
+export type MachineCLIPackageManager = "npm" | "uv" | "";
+
+export interface MachineCLIItemStatus {
+  cli: string;
+  enabled: boolean;
+  installed: boolean;
+  resolved_path?: string;
+  configured_binary_path?: string;
+  auto_resolved_path?: string;
+  needs_binary_path_pin?: boolean;
+  version?: string;
+  install_strategy: MachineCLIInstallStrategy;
+  package_manager?: MachineCLIPackageManager;
+  install_prereq_missing?: string;
+  install_prereq_hint?: string;
+  install_prereq_docs_url?: string;
+  guided_command?: string;
+  guided_command_with_proxy?: string;
+  docs_url?: string;
+}
+
+export type CLIInstallJobAction = "install" | "update";
+export type CLIInstallJobStatus = "running" | "succeeded" | "failed" | "cancelled";
+
+export interface CLIInstallJobSnapshot {
+  job_id: string;
+  machine_id: string;
+  cli: string;
+  action: CLIInstallJobAction;
+  status: CLIInstallJobStatus;
+  used_proxy: boolean;
+  proxy_url_redacted?: string;
+  started_at: number;
+  updated_at: number;
+  finished_at?: number;
+  exit_code?: number;
+  error?: string;
+  log_tail?: string;
+  log_truncated?: boolean;
+  resolved_path?: string;
+  version?: string;
+  needs_binary_path_pin?: boolean;
+}
+
+export interface GetMachineCLIStatusResponse {
+  machine_id: string;
+  os: string;
+  arch: string;
+  prereqs: Record<string, MachinePrereqStatus>;
+  proxy: MachineProxySummary;
+  clis: MachineCLIItemStatus[];
+  active_job?: CLIInstallJobSnapshot;
+  last_job?: CLIInstallJobSnapshot;
+  checked_at: number;
+}
+
+export interface InstallMachineCLIPayload {
+  cli: string;
+  action: CLIInstallJobAction;
+  use_machine_proxy?: boolean;
+}
+
+export interface InstallMachineCLIResponse {
+  job: CLIInstallJobSnapshot;
+}
+
+export interface CancelMachineCLIInstallPayload {
+  job_id?: string;
+}
+
+export interface CancelMachineCLIInstallResponse {
+  cancelled: boolean;
+  job?: CLIInstallJobSnapshot;
+}
+
+export type AgentRestartStrategy = "launchd" | "systemd" | "unsupported";
+
+export interface AgentRestartCapability {
+  capable: boolean;
+  strategy: AgentRestartStrategy;
+  unavailable_reason?: string;
+  active_session_count: number;
+  cooldown_remaining_sec?: number;
+}
+
+export interface RestartMachineAgentPayload {
+  reason?: string;
+}
+
+export interface RestartMachineAgentResponse {
+  status: "restarting" | (string & {});
+  strategy: Exclude<AgentRestartStrategy, "unsupported"> | (string & {});
+  delay_sec: number;
 }
 
 export * from "./accounts.js";
