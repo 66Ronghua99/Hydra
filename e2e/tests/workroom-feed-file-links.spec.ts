@@ -34,7 +34,7 @@ const MINIMAL_PDF_CONTENT = [
 ].join("\n");
 
 async function openCoworkersView(page: Page): Promise<void> {
-  const navBtn = page.getByRole("button", { name: /^Coworkers|AI 同事/i }).first();
+  const navBtn = page.getByRole("button", { name: /Coworkers|Co-Workers|AI 同事/i }).first();
   await expect(navBtn).toBeVisible();
   await navBtn.click();
   await expect(page.getByTestId("coworkers-view")).toBeVisible();
@@ -112,10 +112,14 @@ test.describe("Workroom Feed Clickable File References E2E", () => {
 
     const demoName = path.basename(qaEnv.repoDir);
     const demoDirBtn = wrModal.getByRole("button", { name: new RegExp(demoName, "i") }).first();
-    if (await demoDirBtn.isVisible().catch(() => false)) {
-      await demoDirBtn.click();
-    }
-    await wrModal.getByRole("button", { name: /Use This Directory/i }).click();
+    await expect(demoDirBtn).toBeVisible({ timeout: 10_000 });
+    await demoDirBtn.click();
+    await expect(wrModal).toContainText(demoName);
+    await wrModal
+      .getByRole("button", {
+        name: /Use This Folder|Use This Directory|使用此目录|选择当前目录/i,
+      })
+      .click();
     await wrModal.getByRole("button", { name: "Create Workroom" }).click();
     await expect(wrModal).toBeHidden();
 
