@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import {
   ArrowRight,
   ChevronDown,
@@ -39,6 +39,7 @@ import type { Locale, TranslateFn } from "../../i18n/index.js";
 
 const NOOP_OPEN_FILE_LINK = (_link: ParsedFileLink, _preferredWorkspaceId?: string) => {};
 const MAX_VISIBLE_FILE_CHIPS = 6;
+const EMPTY_FILE_REFS: ReadonlyArray<ExtractedFileReference> = [];
 
 function fileRefChipVisual(kind: FileRefMediaKind): {
   icon: React.ReactNode;
@@ -80,21 +81,32 @@ function fileRefChipVisual(kind: FileRefMediaKind): {
 
 interface FeedReferencedFilesBarProps {
   msgId: number;
-  workroom: WorkroomSummary;
-  referencedFiles: ReadonlyArray<ExtractedFileReference>;
+  bodyMd: string;
+  primaryPath: string;
+  workspaces: WorkroomSummary["workspaces"];
   t: TranslateFn;
   onOpenFileLink: (link: ParsedFileLink, preferredWorkspaceId?: string) => void;
 }
 
 const FeedReferencedFilesBar = React.memo(function FeedReferencedFilesBar({
   msgId,
-  workroom,
-  referencedFiles,
+  bodyMd,
+  primaryPath,
+  workspaces,
   t,
   onOpenFileLink,
 }: FeedReferencedFilesBarProps) {
   const [showAllRefs, setShowAllRefs] = useState(false);
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState("");
+
+  const referencedFiles = useMemo(() => {
+    if (!bodyMd.trim()) return EMPTY_FILE_REFS;
+    return extractMessageFileReferences(bodyMd, primaryPath, {
+      allowRelative: Boolean(primaryPath.trim()),
+    });
+  }, [bodyMd, primaryPath]);
+
+  if (referencedFiles.length === 0) return null;
 
   const hasRelativeRef = referencedFiles.some((r) => !r.isAbsolute);
   const hiddenCount = Math.max(0, referencedFiles.length - MAX_VISIBLE_FILE_CHIPS);
@@ -102,7 +114,7 @@ const FeedReferencedFilesBar = React.memo(function FeedReferencedFilesBar({
     showAllRefs || hiddenCount === 0
       ? referencedFiles
       : referencedFiles.slice(0, MAX_VISIBLE_FILE_CHIPS);
-  const showWorkspaceSelect = workroom.workspaces.length > 1 && hasRelativeRef;
+  const showWorkspaceSelect = workspaces.length > 1 && hasRelativeRef;
 
   return (
     <div
@@ -127,7 +139,7 @@ const FeedReferencedFilesBar = React.memo(function FeedReferencedFilesBar({
               className="rounded-md border border-line bg-input px-1.5 py-0.5 text-[10.5px] text-fg focus:outline-none focus:border-accent-line max-w-[140px]"
             >
               <option value="">{t("feed.openInWorkspaceAuto")}</option>
-              {workroom.workspaces.map((ws) => (
+              {workspaces.map((ws) => (
                 <option key={ws.id} value={ws.id}>
                   {ws.label || ws.id}
                 </option>
@@ -538,23 +550,17 @@ function RoomFeedMessageCardInner({
         </div>
       )}
 
-      {/* Referenced Files Chip Bar (clickable previews for text/code/md/image/PDF) */}
-      {(() => {
-        if (!msg.body_md.trim()) return null;
-        const referencedFiles = extractMessageFileReferences(msg.body_md, primaryPath, {
-          allowRelative: Boolean(primaryPath.trim()),
-        });
-        if (referencedFiles.length === 0) return null;
-        return (
-          <FeedReferencedFilesBar
-            msgId={msg.id}
-            workroom={workroom}
-            referencedFiles={referencedFiles}
-            t={t}
-            onOpenFileLink={safeOpenFileLink}
-          />
-        );
-      })()}
+      {/* Referenced Files Chip Bar (memoized per body_md + primaryPath; skipped on empty / context_refresh) */}
+      {msg.body_md.trim().length > 0 && (
+        <FeedReferencedFilesBar
+          msgId={msg.id}
+          bodyMd={msg.body_md}
+          primaryPath={primaryPath}
+          workspaces={workroom.workspaces}
+          t={t}
+          onOpenFileLink={safeOpenFileLink}
+        />
+      )}
 
       {/* Lightweight Message Attachments (never depends on data_base64) */}
       {msg.attachments && msg.attachments.length > 0 && (
