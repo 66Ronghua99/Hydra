@@ -26,8 +26,12 @@ import { CoworkerProfileDrawer } from "./CoworkerProfileDrawer.js";
 import {
   CoworkerSetupChatPanel,
   isSetupChatBlockedByUntrusted,
+  mergeCoworkerSetupSession,
 } from "./CoworkerSetupChatPanel.js";
-import { CoworkerSkillsTab } from "./CoworkerSkillsTab.js";
+import {
+  CoworkerSkillsTab,
+  stripLeadingYamlFrontmatter,
+} from "./CoworkerSkillsTab.js";
 import { TeamRosterPanel } from "./TeamRosterPanel.js";
 
 const hookHarness = vi.hoisted(() => ({
@@ -1187,5 +1191,205 @@ describe("CoworkerProfileDrawer 4 tabs, close guard, and live Setup Chat sync", 
       (el) => el.props["aria-label"] === "SOUL.md editor"
     )[0]!;
     expect(soulTextarea.props.value).toBe("# Soul B");
+  });
+
+  it("ignores stale out-of-order HTTP running snapshots after newer WS idle or waiting_input revision arrives (P1)", async () => {
+    // 1. Pure mergeCoworkerSetupSession revision monotonicity checks
+    const wsIdleRev4 = makeSetupSession({
+      setup_id: "setup-race",
+      revision: 4,
+      status: "idle",
+      updated_at: 1700000200,
+    });
+    const wsApprovalRev4 = makeSetupSession({
+      setup_id: "setup-race",
+      revision: 4,
+      status: "waiting_input",
+      updated_at: 1700000200,
+      pending_interactions: [
+        {
+          interaction_id: "int-race",
+          machine_id: "m1",
+          agent_type: "agy",
+          session_id: "setup-race",
+          kind: "approval",
+          title: "Approve curl",
+          created_at: 1700000200,
+        },
+      ],
+    });
+    const lateRpcRunningRev2 = makeSetupSession({
+      setup_id: "setup-race",
+      revision: 2,
+      status: "running",
+      updated_at: 1700000190,
+      messages: [wsIdleRev4.messages[0]!],
+    });
+
+    expect(mergeCoworkerSetupSession(wsIdleRev4, lateRpcRunningRev2)).toBe(wsIdleRev4);
+    expect(mergeCoworkerSetupSession(wsApprovalRev4, lateRpcRunningRev2)).toBe(wsApprovalRev4);
+
+    // Higher revision cleanly advances state
+    const newerRev5 = makeSetupSession({
+      setup_id: "setup-race",
+      revision: 5,
+      status: "running",
+      updated_at: 1700000210,
+    });
+    expect(mergeCoworkerSetupSession(wsIdleRev4, newerRev5)).toBe(newerRev5);
+
+    // Fallback when revision is omitted: stale running snapshot never overwrites idle or waiting_input
+    const noRevApproval = makeSetupSession({
+      setup_id: "setup-no-rev",
+      status: "waiting_input",
+      updated_at: 1700000200,
+      pending_interactions: wsApprovalRev4.pending_interactions,
+    });
+    const noRevStaleRunning = makeSetupSession({
+      setup_id: "setup-no-rev",
+      status: "running",
+      updated_at: 1700000199,
+      messages: [noRevApproval.messages[0]!],
+    });
+    expect(mergeCoworkerSetupSession(noRevApproval, noRevStaleRunning)).toBe(noRevApproval);
+
+    // 2. End-to-end drawer integration: WS pushes revision=4 idle BEFORE send RPC returns revision=2 running
+    const cw = makeCoworker({ id: "race-dev" });
+    const detail: CoworkerDetail = { summary: cw, soul_md: "# Race", memory_md: "" };
+    const initialIdleRev1 = makeSetupSession({
+      setup_id: "setup-race",
+      coworker_id: "race-dev",
+      revision: 1,
+      status: "idle",
+      updated_at: 1700000100,
+    });
+
+    const { client, rpc, emitEvent } = makeClient();
+    const deferredSend: { resolve: ((v: unknown) => void) | null } = { resolve: null };
+    rpc.mockImplementation(async (_m: string, action: string) => {
+      if (action === ActionGetCoworkerSetupSession) {
+        return { type: "rpc_response", payload: { active: true, session: initialIdleRev1 } };
+      }
+      if (action === ActionSendCoworkerSetupPrompt) {
+        return await new Promise((resolve) => {
+          deferredSend.resolve = resolve;
+        });
+      }
+      return { type: "rpc_response", payload: {} };
+    });
+
+    const drawerProps = {
+      client,
+      vault: makeVault(),
+      machineId: "m1",
+      coworker: cw,
+      initialDetail: detail,
+      initialDoc: "setup" as const,
+      initialSetupSession: initialIdleRev1,
+      onClose: vi.fn(),
+      onUpdated: vi.fn(),
+      onDeleted: vi.fn(),
+      onRequestUnlock: vi.fn(),
+    };
+
+    let tree = renderWithHarness(() => CoworkerProfileDrawer(drawerProps));
+    const setupPanelEl = findElements(
+      tree,
+      (el) => typeof el.props.onSessionChange === "function" && "session" in el.props
+    )[0]!;
+    const onSessionChange = setupPanelEl.props.onSessionChange as (
+      next: CoworkerSetupSessionState | null
+    ) => void;
+
+    // WS delivers revision=4 idle first
+    emitEvent({
+      type: "event",
+      action: EventCoworkerSetupSessionUpdated,
+      payload: {
+        machine_id: "m1",
+        coworker_id: "race-dev",
+        scope_root: "",
+        session: { ...wsIdleRev4, coworker_id: "race-dev" },
+      },
+    });
+    // Late send RPC resolves afterwards with revision=2 running
+    onSessionChange({ ...lateRpcRunningRev2, coworker_id: "race-dev" });
+
+    tree = renderWithHarness(() => CoworkerProfileDrawer(drawerProps));
+    const updatedPanelEl = findElements(
+      tree,
+      (el) => typeof el.props.onSessionChange === "function" && "session" in el.props
+    )[0]!;
+    const currentSess = updatedPanelEl.props.session as CoworkerSetupSessionState;
+    expect(currentSess.status).toBe("idle");
+    expect(currentSess.revision).toBe(4);
+  });
+
+  it("strips leading YAML frontmatter only for SKILL.md preview and keeps helper files intact (P2)", () => {
+    const rawSkillMd = [
+      "---",
+      "name: Alice Playbook",
+      "description: Private playbook for Alice.",
+      "---",
+      "",
+      "# Alice Playbook",
+      "",
+      "Follow this checklist.",
+    ].join("\n");
+
+    expect(stripLeadingYamlFrontmatter(rawSkillMd)).toBe(
+      "# Alice Playbook\n\nFollow this checklist."
+    );
+    expect(stripLeadingYamlFrontmatter("# No Frontmatter\nBody")).toBe(
+      "# No Frontmatter\nBody"
+    );
+
+    const skill = makeSkillSummary({
+      dir_name: "alice-playbook",
+      name: "Alice Playbook",
+      files: ["SKILL.md", "references/notes.md"],
+    });
+    const { client } = makeClient();
+
+    // SKILL.md strips frontmatter -> no Setext H2 for `name: Alice Playbook`
+    const skillMdHtml = renderToStaticMarkup(
+      <CoworkerSkillsTab
+        client={client}
+        vault={makeVault()}
+        machineId="m1"
+        coworkerId="dev-lead"
+        scopeRoot=""
+        initialSkills={[skill]}
+        initialSelectedDetail={{
+          summary: skill,
+          rel_path: "SKILL.md",
+          content: rawSkillMd,
+        }}
+        onOpenSetupChat={vi.fn()}
+        onRequestUnlock={vi.fn()}
+      />
+    );
+    expect(skillMdHtml).not.toContain("description: Private playbook for Alice.");
+    expect(skillMdHtml).toContain("Follow this checklist.");
+
+    // Helper markdown file preserves its raw content without stripping
+    const helperHtml = renderToStaticMarkup(
+      <CoworkerSkillsTab
+        client={client}
+        vault={makeVault()}
+        machineId="m1"
+        coworkerId="dev-lead"
+        scopeRoot=""
+        initialSkills={[skill]}
+        initialSelectedDetail={{
+          summary: skill,
+          rel_path: "references/notes.md",
+          content: rawSkillMd,
+        }}
+        onOpenSetupChat={vi.fn()}
+        onRequestUnlock={vi.fn()}
+      />
+    );
+    expect(helperHtml).toContain("description: Private playbook for Alice.");
   });
 });

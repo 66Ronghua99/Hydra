@@ -113,16 +113,19 @@ test.describe("Coworker Private Skills & Ephemeral Setup Chat E2E", () => {
     await page.getByTestId("coworker-skills-open-setup-btn").click();
     await expect(page.getByTestId("coworker-setup-chat-panel")).toBeVisible();
 
-    // 3. Start ephemeral 1v1 Setup Chat and verify real fake-acp reply
+    // 3. Start ephemeral 1v1 Setup Chat and verify real fake-acp reply (accounts for first-turn Setup Bootstrap prefix)
     const seed = "SETUP_CHAT_E2E_SEED [delay:20]";
     const input = page.getByTestId("setup-chat-input");
     await input.fill(seed);
     await page.getByTestId("setup-chat-send-btn").click();
 
     await expect(page.getByTestId("setup-chat-messages")).toContainText(
-      `FAKE_ACP_REPLY: ${seed}`,
+      /FAKE_ACP_REPLY:[\s\S]*SETUP_CHAT_E2E_SEED/,
       { timeout: 20_000 }
     );
+    await expect(page.getByTestId("setup-chat-status-badge")).toContainText("Idle", {
+      timeout: 15_000,
+    });
     await expect(page.getByTestId("profile-setup-active-dot")).toBeVisible();
 
     // 4. Trigger permission approval card via [need-approval] and click Allow once
@@ -138,6 +141,10 @@ test.describe("Coworker Private Skills & Ephemeral Setup Chat E2E", () => {
       /APPROVAL_RESULT:.*allow_once/,
       { timeout: 20_000 }
     );
+    await expect(approvalCard).toBeHidden({ timeout: 15_000 });
+    await expect(page.getByTestId("setup-chat-status-badge")).toContainText("Idle", {
+      timeout: 15_000,
+    });
 
     // 5. End & Destroy ephemeral Setup Chat process
     await page.getByTestId("setup-chat-destroy-btn").click();

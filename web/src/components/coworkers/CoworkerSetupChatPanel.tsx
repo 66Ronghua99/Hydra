@@ -56,6 +56,82 @@ export function isSetupSessionActive(
   return Boolean(session && session.status !== "closed");
 }
 
+/**
+ * Monotonically merges an incoming Setup Chat session snapshot (from WS event,
+ * initial `get_coworker_setup_session` probe, or `start`/`send`/`respond`/`abort`
+ * HTTP RPC response) against the latest known client state.
+ *
+ * Prevents out-of-order HTTP responses carrying an older `running` snapshot
+ * from overwriting a newer WS `idle` or `waiting_input` (`InteractionCard`) state.
+ */
+export function mergeCoworkerSetupSession(
+  prev: CoworkerSetupSessionState | null,
+  next: CoworkerSetupSessionState | null
+): CoworkerSetupSessionState | null {
+  if (next === null) return null;
+  if (!prev) return next;
+  if (prev.setup_id !== next.setup_id) return next;
+
+  // Terminal closed state for this setup_id can never be resurrected by stale snapshots.
+  if (prev.status === "closed" && next.status !== "closed") {
+    return prev;
+  }
+  if (next.status === "closed") {
+    return next;
+  }
+
+  // Primary monotonic guard: backend-issued revision counter.
+  const prevHasRev =
+    typeof prev.revision === "number" && Number.isFinite(prev.revision);
+  const nextHasRev =
+    typeof next.revision === "number" && Number.isFinite(next.revision);
+  if (prevHasRev && nextHasRev) {
+    if (next.revision! < prev.revision!) {
+      return prev;
+    }
+    if (next.revision! > prev.revision!) {
+      return next;
+    }
+  }
+
+  // Fallback monotonicity guards when revision is missing or equal.
+  const prevMsgLen = prev.messages?.length ?? 0;
+  const nextMsgLen = next.messages?.length ?? 0;
+  if (nextMsgLen < prevMsgLen) {
+    return prev;
+  }
+
+  const prevHasPending =
+    (prev.pending_interactions?.length ?? 0) > 0 ||
+    prev.status === "waiting_input";
+  const nextHasPending =
+    (next.pending_interactions?.length ?? 0) > 0 ||
+    next.status === "waiting_input";
+  if (
+    prevHasPending &&
+    !nextHasPending &&
+    next.status === "running" &&
+    next.updated_at <= prev.updated_at
+  ) {
+    return prev;
+  }
+
+  if (
+    next.status === "running" &&
+    (prev.status === "idle" || prev.status === "error") &&
+    next.updated_at <= prev.updated_at &&
+    nextMsgLen <= prevMsgLen
+  ) {
+    return prev;
+  }
+
+  if (next.updated_at < prev.updated_at && nextMsgLen <= prevMsgLen) {
+    return prev;
+  }
+
+  return next;
+}
+
 export function isSetupChatBlockedByUntrusted(
   coworker: Pick<CoworkerSummary, "scope_root" | "trust_status">,
   session: CoworkerSetupSessionState | null | undefined

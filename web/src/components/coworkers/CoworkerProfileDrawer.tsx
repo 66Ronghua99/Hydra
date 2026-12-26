@@ -55,7 +55,10 @@ import { CoworkerSkillsTab } from "./CoworkerSkillsTab.js";
 import {
   CoworkerSetupChatPanel,
   isSetupSessionActive,
+  mergeCoworkerSetupSession,
 } from "./CoworkerSetupChatPanel.js";
+
+export { mergeCoworkerSetupSession };
 import { pathBaseName } from "../../utils/pathUtils.js";
 import {
   buildPortableCoworkerBundle,
@@ -312,6 +315,8 @@ export function CoworkerProfileDrawer({
   const onUpdatedRef = useRef(onUpdated);
   onUpdatedRef.current = onUpdated;
   const prevSetupStatusRef = useRef<string | null>(initialSetupSession?.status ?? null);
+  const setupSessionRef = useRef<CoworkerSetupSessionState | null>(initialSetupSession);
+  setupSessionRef.current = setupSession;
 
   useEffect(() => {
     unmountedRef.current = false;
@@ -371,7 +376,10 @@ export function CoworkerProfileDrawer({
     setShowCloseGuard(false);
     setDestroyingOnClose(false);
     if (!initialSetupSession) {
+      setupSessionRef.current = null;
       setSetupSession(null);
+    } else {
+      setupSessionRef.current = initialSetupSession;
     }
     prevSetupStatusRef.current = initialSetupSession?.status ?? null;
 
@@ -393,8 +401,18 @@ export function CoworkerProfileDrawer({
               resp.payload.active && resp.payload.session
                 ? resp.payload.session
                 : null;
-            setSetupSession(activeSess);
-            prevSetupStatusRef.current = activeSess?.status ?? null;
+            if (!activeSess) {
+              // Do not clobber a newer session already started via WS/RPC while probe was in flight
+              if (!setupSessionRef.current) {
+                setSetupSession(null);
+                prevSetupStatusRef.current = null;
+              }
+              return;
+            }
+            const merged = mergeCoworkerSetupSession(setupSessionRef.current, activeSess);
+            setupSessionRef.current = merged;
+            prevSetupStatusRef.current = merged?.status ?? null;
+            setSetupSession((prev) => mergeCoworkerSetupSession(prev, activeSess));
           }
         })
         .catch(() => {})
@@ -422,6 +440,7 @@ export function CoworkerProfileDrawer({
       }
 
       if (ev.closed || !ev.session || ev.session.status === "closed") {
+        setupSessionRef.current = null;
         setSetupSession(null);
         prevSetupStatusRef.current = null;
         setSkillsRefreshSignal((n) => n + 1);
@@ -429,10 +448,16 @@ export function CoworkerProfileDrawer({
         return;
       }
 
-      const prevStatus = prevSetupStatusRef.current;
-      const nextStatus = ev.session.status;
-      setSetupSession(ev.session);
+      const prevSess = setupSessionRef.current;
+      const merged = mergeCoworkerSetupSession(prevSess, ev.session);
+      if (merged === prevSess) {
+        return;
+      }
+      const prevStatus = prevSetupStatusRef.current ?? prevSess?.status ?? null;
+      const nextStatus = merged?.status ?? null;
+      setupSessionRef.current = merged;
       prevSetupStatusRef.current = nextStatus;
+      setSetupSession((cur) => mergeCoworkerSetupSession(cur, ev.session!));
 
       const wasRunning =
         prevStatus === "running" || prevStatus === "waiting_input";
@@ -759,14 +784,23 @@ export function CoworkerProfileDrawer({
 
   const handleSetupSessionChange = useCallback(
     (next: CoworkerSetupSessionState | null) => {
-      setSetupSession(next);
-      prevSetupStatusRef.current = next?.status ?? null;
+      if (next === null) {
+        setupSessionRef.current = null;
+        prevSetupStatusRef.current = null;
+        setSetupSession(null);
+        return;
+      }
+      const merged = mergeCoworkerSetupSession(setupSessionRef.current, next);
+      setupSessionRef.current = merged;
+      prevSetupStatusRef.current = merged?.status ?? null;
+      setSetupSession((prev) => mergeCoworkerSetupSession(prev, next));
     },
     []
   );
 
   const handleSetupDestroyed = useCallback(
     (updatedSummary?: CoworkerSummary) => {
+      setupSessionRef.current = null;
       setSetupSession(null);
       prevSetupStatusRef.current = null;
       setSkillsRefreshSignal((n) => n + 1);

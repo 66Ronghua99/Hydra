@@ -53,6 +53,22 @@ function isMarkdownRelPath(relPath: string): boolean {
   return lower.endsWith(".md") || lower.endsWith(".mdx");
 }
 
+const LEADING_YAML_FRONTMATTER_RE =
+  /^\uFEFF?---[ \t]*\r?\n(?:[\s\S]*?\r?\n)?---[ \t]*(?:\r?\n|$)/;
+
+/**
+ * Strips leading YAML frontmatter (`---\n...\n---`) from `SKILL.md` before
+ * passing it to `MarkdownContent` so the closing `---` is never misinterpreted
+ * as a Setext H2 heading underline.
+ */
+export function stripLeadingYamlFrontmatter(markdown: string): string {
+  if (!markdown) return markdown;
+  const match = LEADING_YAML_FRONTMATTER_RE.exec(markdown);
+  if (!match) return markdown;
+  const body = markdown.slice(match[0].length).replace(/^(?:\r?\n)+/, "");
+  return body;
+}
+
 function CoworkerSkillsTabInner({
   client,
   vault,
@@ -521,7 +537,11 @@ function CoworkerSkillsTabInner({
                   ) : skillDetail ? (
                     isMarkdownRelPath(skillDetail.rel_path) ? (
                       <MarkdownContent
-                        markdown={skillDetail.content}
+                        markdown={
+                          skillDetail.rel_path === "SKILL.md"
+                            ? stripLeadingYamlFrontmatter(skillDetail.content)
+                            : skillDetail.content
+                        }
                         projectPath={scopeRoot || ""}
                         enableInlineFileLinks={false}
                         onOpenFileLink={NOOP_FILE_LINK}
