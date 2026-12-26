@@ -67,7 +67,7 @@ export interface RoomFeedPanelProps {
   onCollapseHistory?: () => void;
   onMessagePosted?: (resp: PostWorkroomMessageResponse) => void;
   onWorkroomUpdated?: (room: WorkroomSummary) => void;
-  onOpenFileLink?: (link: ParsedFileLink) => void;
+  onOpenFileLink?: (link: ParsedFileLink, preferredWorkspaceId?: string) => void;
   onRequestUnlock: () => void;
 }
 

@@ -571,4 +571,80 @@ describe("useCoworkersActions", () => {
     });
     expect(applyScheduleRemoved).toHaveBeenCalledWith("wr-1", "sch-new");
   });
+
+  it("resolves multi-workspace, absolute, and 0-workspace feed file links with explicit error reporting", () => {
+    const onOpenFileLink = vi.fn();
+    const setRoomActionErr = vi.fn();
+    const multiRoom: WorkroomSummary = {
+      id: "wr-1",
+      title: "Multi",
+      status: "active",
+      workspaces: [
+        {
+          id: "app",
+          path: "/repo/app",
+          label: "App",
+          access: "rw",
+          is_primary: true,
+        },
+        {
+          id: "docs",
+          path: "/repo/docs",
+          label: "Docs",
+          access: "ro",
+          is_primary: false,
+        },
+      ],
+      max_autonomous_turns: 20,
+      soft_escalate_turns: 10,
+      autonomous_turns_since_owner: 0,
+      needs_owner_attention: false,
+      members: [],
+      message_count: 0,
+      created_at: 1700000000,
+      updated_at: 1700000000,
+    };
+
+    const opts = createBaseOptions({
+      selectedWorkroom: multiRoom,
+      onOpenFileLink,
+      setRoomActionErr,
+    });
+    const actions = renderHook(() => useCoworkersActions(opts));
+
+    // 1. Preferred workspace ID routes relative path to secondary mount
+    actions.handleOpenFeedFileLink({ path: "spec.pdf" }, "docs");
+    expect(onOpenFileLink).toHaveBeenLastCalledWith({
+      machineId: "m1",
+      projectPath: "/repo/docs",
+      projectName: "Docs",
+      link: { path: "spec.pdf" },
+    });
+
+    // 2. External absolute path splits into dirname + basename
+    actions.handleOpenFeedFileLink({ path: "/Users/dev/shared/diagram.png" });
+    expect(onOpenFileLink).toHaveBeenLastCalledWith({
+      machineId: "m1",
+      projectPath: "/Users/dev/shared",
+      projectName: "shared",
+      link: { path: "diagram.png" },
+    });
+
+    // 3. 0-workspace room with relative path reports explicit error via setRoomActionErr
+    resetHarness();
+    const noWsErr = vi.fn();
+    const noWsOpen = vi.fn();
+    const noWsActions = renderHook(() =>
+      useCoworkersActions(
+        createBaseOptions({
+          selectedWorkroom: { ...multiRoom, workspaces: [] },
+          onOpenFileLink: noWsOpen,
+          setRoomActionErr: noWsErr,
+        })
+      )
+    );
+    noWsActions.handleOpenFeedFileLink({ path: "README.md" });
+    expect(noWsOpen).not.toHaveBeenCalled();
+    expect(noWsErr).toHaveBeenCalledWith(expect.stringContaining("README.md"));
+  });
 });

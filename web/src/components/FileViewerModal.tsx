@@ -133,6 +133,14 @@ export function FileViewerModal({
         } else {
           setLoadedFile({ key: reqKey, data: result.data, blobUrl: result.blobUrl });
         }
+      } catch (err) {
+        if (!unmountedRef.current && reqId === fileReqSeqRef.current) {
+          setLoadedFile(null);
+          setLoadedErr({
+            key: reqKey,
+            message: err instanceof Error ? err.message : t("files.readFileFailed"),
+          });
+        }
       } finally {
         if (!unmountedRef.current && reqId === fileReqSeqRef.current) {
           setLoadingFile(false);
@@ -272,6 +280,7 @@ export function FileViewerModal({
 
   return (
     <div
+      data-testid="file-viewer-modal"
       className="fixed inset-0 z-50 flex flex-col bg-canvas"
       role="dialog"
       aria-modal="true"
@@ -381,6 +390,7 @@ export function FileViewerModal({
           {activeFileErr && (
             <div
               role="alert"
+              data-testid="file-viewer-error"
               className="rounded-lg border border-warning-line bg-warning-subtle p-3 text-xs text-warning"
             >
               {activeFileErr}

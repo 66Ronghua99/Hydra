@@ -148,4 +148,47 @@ describe("MarkdownContent", () => {
     expect(html).toContain("math (1 lines)");
     expect(html).toContain("raw fenced code block");
   });
+
+  it("renders clickable inline file chips with select-text for valid file paths while leaving CLI commands, symbols, and secrets as plain code", () => {
+    const md = [
+      "Open `src/App.tsx:42-60`, `docs/report.pdf`, `assets/logo.png`, and `README.md`.",
+      "Do NOT link `go test ./...`, `git status -sb`, `m.roster.Create`, `v1.2.3`, `.env`, or `certs/server.key`.",
+    ].join("\n\n");
+
+    const html = renderToStaticMarkup(
+      React.createElement(MarkdownContent, {
+        markdown: md,
+        projectPath: "/tmp/proj",
+        onOpenFileLink: () => {},
+      })
+    );
+
+    expect(html).toContain('data-testid="inline-file-link"');
+    expect(html).toContain('data-file-kind="code"');
+    expect(html).toContain('data-file-kind="pdf"');
+    expect(html).toContain('data-file-kind="image"');
+    expect(html).toContain('data-file-kind="markdown"');
+    expect(html).toContain("select-text");
+    expect(html).toContain('title="src/App.tsx:L42-L60"');
+
+    // Negative items stay plain <code> (never turned into inline-file-link buttons)
+    expect(html).not.toContain('title="go test ./..."');
+    expect(html).not.toContain('title=".env"');
+    expect(html).not.toContain('title="certs/server.key"');
+    expect(html).not.toContain('title="m.roster.Create"');
+    expect(html).not.toContain('title="v1.2.3"');
+
+    // When allowRelativeFileLinks is false (0-workspace room), relative paths stay plain code
+    // while absolute paths still render as clickable inline file chips.
+    const noWsHtml = renderToStaticMarkup(
+      React.createElement(MarkdownContent, {
+        markdown: "Relative `README.md` vs absolute `/Users/dev/demo/report.pdf`.",
+        projectPath: "",
+        allowRelativeFileLinks: false,
+        onOpenFileLink: () => {},
+      })
+    );
+    expect(noWsHtml).toContain('title="/Users/dev/demo/report.pdf"');
+    expect(noWsHtml).not.toContain('title="README.md"');
+  });
 });
