@@ -110,15 +110,9 @@ func buildKnownScopeSummaries(roots []string, countByScope map[string]int) []pro
 	return out
 }
 
-// listCoworkersAggregated discovers Global coworkers plus all valid known project scopes
-// (unioned with any valid extraScopes) in a fault-tolerant manner: a failing project
-// scope (e.g. broken symlink or EACCES) is skipped instead of aborting the whole call.
-func (m *Manager) listCoworkersAggregated(extraScopes []string) ([]protocol.CoworkerSummary, []protocol.CoworkerScopeSummary, error) {
-	globalItems, err := m.roster.ListScope("")
-	if err != nil {
-		return nil, nil, err
-	}
-
+// mergeKnownScopeRoots unions auto-discovered known scope roots with any valid,
+// non-internal extraScopes directories, deduplicating by canonical path.
+func (m *Manager) mergeKnownScopeRoots(extraScopes []string) []string {
 	knownRoots := m.collectKnownScopeRoots()
 	seen := make(map[string]struct{}, len(knownRoots)+len(extraScopes))
 	allRoots := make([]string, 0, len(knownRoots)+len(extraScopes))
@@ -144,6 +138,52 @@ func (m *Manager) listCoworkersAggregated(extraScopes []string) ([]protocol.Cowo
 		seen[norm] = struct{}{}
 		allRoots = append(allRoots, norm)
 	}
+	return allRoots
+}
+
+// buildKnownScopesWithExplicit assembles KnownScopes summaries across all auto-discovered
+// roots unioned with an already-normalized explicit scope, reusing the explicit scope's
+// coworker count from coworkers without re-listing normExplicit.
+func (m *Manager) buildKnownScopesWithExplicit(normExplicit string, coworkers []protocol.CoworkerSummary) []protocol.CoworkerScopeSummary {
+	var extra []string
+	if normExplicit != "" {
+		extra = []string{normExplicit}
+	}
+	allRoots := m.mergeKnownScopeRoots(extra)
+	countByScope := make(map[string]int, len(allRoots))
+	explicitCount := 0
+	for _, cw := range coworkers {
+		if cw.ScopeRoot == normExplicit && normExplicit != "" {
+			explicitCount++
+		}
+	}
+	validRoots := make([]string, 0, len(allRoots))
+	for _, r := range allRoots {
+		if normExplicit != "" && r == normExplicit {
+			validRoots = append(validRoots, r)
+			countByScope[r] = explicitCount
+			continue
+		}
+		items, scopeErr := m.roster.ListScope(r)
+		if scopeErr != nil {
+			continue
+		}
+		validRoots = append(validRoots, r)
+		countByScope[r] = len(items)
+	}
+	return buildKnownScopeSummaries(validRoots, countByScope)
+}
+
+// listCoworkersAggregated discovers Global coworkers plus all valid known project scopes
+// (unioned with any valid extraScopes) in a fault-tolerant manner: a failing project
+// scope (e.g. broken symlink or EACCES) is skipped instead of aborting the whole call.
+func (m *Manager) listCoworkersAggregated(extraScopes []string) ([]protocol.CoworkerSummary, []protocol.CoworkerScopeSummary, error) {
+	globalItems, err := m.roster.ListScope("")
+	if err != nil {
+		return nil, nil, err
+	}
+
+	allRoots := m.mergeKnownScopeRoots(extraScopes)
 
 	results := make([]protocol.CoworkerSummary, 0, len(globalItems))
 	results = append(results, globalItems...)
