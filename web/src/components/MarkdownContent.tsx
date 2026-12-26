@@ -2,7 +2,14 @@ import React, { useCallback, useMemo, useRef, useState } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
-import { parseProjectFileLink, type ParsedFileLink } from "@hydra/protocol";
+import { FileCode2, FileText, Image as ImageIcon } from "lucide-react";
+import {
+  classifyFileRefKind,
+  parseInlineCodeFileLink,
+  parseProjectFileLink,
+  type FileRefMediaKind,
+  type ParsedFileLink,
+} from "@hydra/protocol";
 import { MermaidBlock, isMermaidLanguage } from "./MermaidBlock.js";
 import { MathExpression } from "./MathExpression.js";
 import { getMathDisplayMode, preprocessMarkdownMath } from "./markdownMath.js";
@@ -42,7 +49,34 @@ interface Props {
   markdown: string;
   projectPath: string;
   isStreaming?: boolean;
+  enableInlineFileLinks?: boolean;
+  allowRelativeFileLinks?: boolean;
   onOpenFileLink: (link: ParsedFileLink) => void;
+}
+
+function renderInlineFileKindIcon(kind: FileRefMediaKind): React.ReactNode {
+  switch (kind) {
+    case "pdf":
+      return <FileText className="h-3 w-3 shrink-0 text-danger" />;
+    case "image":
+      return <ImageIcon className="h-3 w-3 shrink-0 text-info" />;
+    case "markdown":
+      return <FileCode2 className="h-3 w-3 shrink-0 text-success" />;
+    case "code":
+      return <FileCode2 className="h-3 w-3 shrink-0 text-fg-muted" />;
+    default:
+      return <FileText className="h-3 w-3 shrink-0 text-fg-muted" />;
+  }
+}
+
+function formatFileLinkTitle(link: ParsedFileLink): string {
+  if (link.startLine !== undefined) {
+    if (link.endLine !== undefined && link.endLine > link.startLine) {
+      return `${link.path}:L${link.startLine}-L${link.endLine}`;
+    }
+    return `${link.path}:L${link.startLine}`;
+  }
+  return link.path;
 }
 
 const CodeBlock = React.memo(function CodeBlock({
@@ -153,6 +187,8 @@ const STATIC_MARKDOWN_COMPONENTS: Components = {
 interface MemoizedReactMarkdownProps {
   markdown: string;
   projectPath: string;
+  enableInlineFileLinks: boolean;
+  allowRelativeFileLinks: boolean;
   urlTransform: (url: string, key: string) => string;
   components: Components;
 }
@@ -160,6 +196,8 @@ interface MemoizedReactMarkdownProps {
 const MemoizedReactMarkdown = React.memo(function MemoizedReactMarkdown({
   markdown,
   projectPath: _projectPath,
+  enableInlineFileLinks: _enableInlineFileLinks,
+  allowRelativeFileLinks: _allowRelativeFileLinks,
   urlTransform,
   components,
 }: MemoizedReactMarkdownProps) {
@@ -178,6 +216,8 @@ interface MarkdownBlockProps {
   markdown: string;
   projectPath: string;
   isStreaming: boolean;
+  enableInlineFileLinks: boolean;
+  allowRelativeFileLinks: boolean;
   onOpenFileLinkRef: React.RefObject<(link: ParsedFileLink) => void>;
 }
 
@@ -185,10 +225,16 @@ const MarkdownBlock = React.memo(function MarkdownBlock({
   markdown,
   projectPath,
   isStreaming,
+  enableInlineFileLinks,
+  allowRelativeFileLinks,
   onOpenFileLinkRef,
 }: MarkdownBlockProps) {
   const projectPathRef = useRef(projectPath);
   projectPathRef.current = projectPath;
+  const enableInlineFileLinksRef = useRef(enableInlineFileLinks);
+  enableInlineFileLinksRef.current = enableInlineFileLinks;
+  const allowRelativeFileLinksRef = useRef(allowRelativeFileLinks);
+  allowRelativeFileLinksRef.current = allowRelativeFileLinks;
 
   const normalizedMarkdown = useMemo(() => preprocessMarkdownMath(markdown), [markdown]);
 
@@ -226,6 +272,27 @@ const MarkdownBlock = React.memo(function MarkdownBlock({
         }
         const isBlock = Boolean(className) || raw.includes("\n");
         if (!isBlock) {
+          if (enableInlineFileLinksRef.current) {
+            const parsedInline = parseInlineCodeFileLink(raw, projectPathRef.current, {
+              allowRelative: allowRelativeFileLinksRef.current,
+            });
+            if (parsedInline) {
+              const kind = classifyFileRefKind(parsedInline.path);
+              return (
+                <button
+                  type="button"
+                  data-testid="inline-file-link"
+                  data-file-kind={kind}
+                  title={formatFileLinkTitle(parsedInline)}
+                  onClick={() => onOpenFileLinkRef.current(parsedInline)}
+                  className="inline-flex items-center gap-1 align-baseline rounded bg-code-inline border border-line-subtle hover:border-accent-line hover:bg-accent-subtle/60 px-1.5 py-0.25 font-mono text-[12px] text-code-fg hover:text-accent-text cursor-pointer select-text transition"
+                >
+                  {renderInlineFileKindIcon(kind)}
+                  <span>{children}</span>
+                </button>
+              );
+            }
+          }
           return (
             <code className="rounded bg-code-inline border border-line-subtle px-1.5 py-0.5 font-mono text-[12px] text-code-fg">
               {children}
@@ -273,6 +340,8 @@ const MarkdownBlock = React.memo(function MarkdownBlock({
       <MemoizedReactMarkdown
         markdown={normalizedMarkdown}
         projectPath={projectPath}
+        enableInlineFileLinks={enableInlineFileLinks}
+        allowRelativeFileLinks={allowRelativeFileLinks}
         urlTransform={urlTransform}
         components={components}
       />
@@ -280,9 +349,20 @@ const MarkdownBlock = React.memo(function MarkdownBlock({
   );
 });
 
-function MarkdownContentInner({ markdown, projectPath, isStreaming = false, onOpenFileLink }: Props) {
+function MarkdownContentInner({
+  markdown,
+  projectPath,
+  isStreaming = false,
+  enableInlineFileLinks = true,
+  allowRelativeFileLinks,
+  onOpenFileLink,
+}: Props) {
   const onOpenFileLinkRef = useRef(onOpenFileLink);
   onOpenFileLinkRef.current = onOpenFileLink;
+  const effectiveAllowRelative =
+    allowRelativeFileLinks !== undefined
+      ? allowRelativeFileLinks
+      : Boolean(projectPath.trim());
 
   const { blocks } = useMemo(() => splitMarkdownBlocks(markdown), [markdown]);
 
@@ -294,6 +374,8 @@ function MarkdownContentInner({ markdown, projectPath, isStreaming = false, onOp
           markdown={block}
           projectPath={projectPath}
           isStreaming={isStreaming && idx === blocks.length - 1}
+          enableInlineFileLinks={enableInlineFileLinks}
+          allowRelativeFileLinks={effectiveAllowRelative}
           onOpenFileLinkRef={onOpenFileLinkRef}
         />
       ))}

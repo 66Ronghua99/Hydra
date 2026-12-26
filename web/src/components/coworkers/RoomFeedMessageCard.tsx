@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useState } from "react";
 import {
   ArrowRight,
   ChevronDown,
@@ -6,12 +6,21 @@ import {
   Clock,
   CornerUpRight,
   FileCode2,
+  FileText,
+  FolderOpen,
   Image as ImageIcon,
   Play,
   RefreshCw,
   Star,
 } from "lucide-react";
-import type { ParsedFileLink, WorkroomMessage, WorkroomSummary } from "@hydra/protocol";
+import {
+  extractMessageFileReferences,
+  type ExtractedFileReference,
+  type FileRefMediaKind,
+  type ParsedFileLink,
+  type WorkroomMessage,
+  type WorkroomSummary,
+} from "@hydra/protocol";
 import { MarkdownContent } from "../MarkdownContent.js";
 import { formatAttachmentBytes } from "../../utils/imageAttachment.js";
 import {
@@ -28,7 +37,160 @@ import {
 } from "./roomFeedHelpers.js";
 import type { Locale, TranslateFn } from "../../i18n/index.js";
 
-const NOOP_OPEN_FILE_LINK = (_link: ParsedFileLink) => {};
+const NOOP_OPEN_FILE_LINK = (_link: ParsedFileLink, _preferredWorkspaceId?: string) => {};
+const MAX_VISIBLE_FILE_CHIPS = 6;
+
+function fileRefChipVisual(kind: FileRefMediaKind): {
+  icon: React.ReactNode;
+  chipClass: string;
+} {
+  switch (kind) {
+    case "pdf":
+      return {
+        icon: <FileText className="h-3.5 w-3.5 shrink-0 text-danger" />,
+        chipClass:
+          "border-danger-line/60 bg-danger-subtle/35 hover:border-danger-line hover:bg-danger-subtle/60 text-fg",
+      };
+    case "image":
+      return {
+        icon: <ImageIcon className="h-3.5 w-3.5 shrink-0 text-info" />,
+        chipClass:
+          "border-info-line/60 bg-info-subtle/35 hover:border-info-line hover:bg-info-subtle/60 text-fg",
+      };
+    case "markdown":
+      return {
+        icon: <FileCode2 className="h-3.5 w-3.5 shrink-0 text-success" />,
+        chipClass:
+          "border-success-line/60 bg-success-subtle/35 hover:border-success-line hover:bg-success-subtle/60 text-fg",
+      };
+    case "code":
+      return {
+        icon: <FileCode2 className="h-3.5 w-3.5 shrink-0 text-fg-muted" />,
+        chipClass:
+          "border-line bg-surface-subtle hover:border-accent-line hover:bg-hover text-fg",
+      };
+    default:
+      return {
+        icon: <FileText className="h-3.5 w-3.5 shrink-0 text-fg-muted" />,
+        chipClass:
+          "border-line bg-surface-subtle hover:border-accent-line hover:bg-hover text-fg",
+      };
+  }
+}
+
+interface FeedReferencedFilesBarProps {
+  msgId: number;
+  workroom: WorkroomSummary;
+  referencedFiles: ReadonlyArray<ExtractedFileReference>;
+  t: TranslateFn;
+  onOpenFileLink: (link: ParsedFileLink, preferredWorkspaceId?: string) => void;
+}
+
+const FeedReferencedFilesBar = React.memo(function FeedReferencedFilesBar({
+  msgId,
+  workroom,
+  referencedFiles,
+  t,
+  onOpenFileLink,
+}: FeedReferencedFilesBarProps) {
+  const [showAllRefs, setShowAllRefs] = useState(false);
+  const [selectedWorkspaceId, setSelectedWorkspaceId] = useState("");
+
+  const hasRelativeRef = referencedFiles.some((r) => !r.isAbsolute);
+  const hiddenCount = Math.max(0, referencedFiles.length - MAX_VISIBLE_FILE_CHIPS);
+  const visibleRefs =
+    showAllRefs || hiddenCount === 0
+      ? referencedFiles
+      : referencedFiles.slice(0, MAX_VISIBLE_FILE_CHIPS);
+  const showWorkspaceSelect = workroom.workspaces.length > 1 && hasRelativeRef;
+
+  return (
+    <div
+      data-testid={`feed-referenced-files-${msgId}`}
+      className="pt-1.5 border-t border-line-subtle/70 flex flex-col gap-1.5"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-1.5">
+        <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-fg-muted">
+          <FolderOpen className="h-3 w-3 shrink-0" />
+          <span>{t("feed.referencedFilesTitle")}</span>
+          <span className="tabular-nums opacity-80">({referencedFiles.length})</span>
+        </span>
+
+        {showWorkspaceSelect && (
+          <label className="inline-flex items-center gap-1 text-[10.5px] text-fg-muted">
+            <span>{t("feed.openInWorkspaceLabel")}</span>
+            <select
+              aria-label={t("feed.openInWorkspaceAria")}
+              data-testid={`feed-file-workspace-select-${msgId}`}
+              value={selectedWorkspaceId}
+              onChange={(e) => setSelectedWorkspaceId(e.target.value)}
+              className="rounded-md border border-line bg-input px-1.5 py-0.5 text-[10.5px] text-fg focus:outline-none focus:border-accent-line max-w-[140px]"
+            >
+              <option value="">{t("feed.openInWorkspaceAuto")}</option>
+              {workroom.workspaces.map((ws) => (
+                <option key={ws.id} value={ws.id}>
+                  {ws.label || ws.id}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+      </div>
+
+      <div className="flex flex-wrap items-center gap-1.5">
+        {visibleRefs.map((ref) => {
+          const visual = fileRefChipVisual(ref.mediaKind);
+          const lineTag =
+            ref.link.startLine !== undefined
+              ? ref.link.endLine !== undefined && ref.link.endLine > ref.link.startLine
+                ? `:L${ref.link.startLine}-L${ref.link.endLine}`
+                : `:L${ref.link.startLine}`
+              : "";
+          return (
+            <button
+              key={ref.link.path}
+              type="button"
+              data-testid="feed-file-chip"
+              data-file-kind={ref.mediaKind}
+              data-file-path={ref.link.path}
+              title={`${ref.link.path}${lineTag}`}
+              onClick={() => onOpenFileLink(ref.link, selectedWorkspaceId || undefined)}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] max-w-full min-w-0 cursor-pointer transition ${visual.chipClass}`}
+            >
+              {visual.icon}
+              <span className="font-mono font-medium truncate max-w-[180px] sm:max-w-[220px]">
+                {ref.displayName}
+              </span>
+              {lineTag && (
+                <span className="font-mono text-[10px] text-accent-text shrink-0 tabular-nums">
+                  {lineTag}
+                </span>
+              )}
+              {ref.dirHint && (
+                <span className="font-mono text-[10px] text-fg-muted truncate max-w-[120px] hidden sm:inline">
+                  {ref.dirHint}
+                </span>
+              )}
+            </button>
+          );
+        })}
+
+        {hiddenCount > 0 && (
+          <button
+            type="button"
+            data-testid={`feed-referenced-files-toggle-${msgId}`}
+            onClick={() => setShowAllRefs((prev) => !prev)}
+            className="inline-flex items-center rounded-lg border border-line-subtle bg-canvas hover:bg-hover px-2 py-1 text-[10.5px] font-medium text-fg-muted hover:text-fg transition"
+          >
+            {showAllRefs
+              ? t("feed.referencedFilesLess")
+              : t("feed.referencedFilesMore", { count: hiddenCount })}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+});
 
 export interface RoomFeedMessageCardProps {
   msg: WorkroomMessage;
@@ -44,7 +206,7 @@ export interface RoomFeedMessageCardProps {
   onToggleRefreshMarker: (msgId: number) => void;
   onQuoteForward: (msg: WorkroomMessage) => void;
   onJumpToRef?: (refMsgId: number) => void;
-  onOpenFileLink?: (link: ParsedFileLink) => void;
+  onOpenFileLink?: (link: ParsedFileLink, preferredWorkspaceId?: string) => void;
   registerMessageNode: (msgId: number, node: HTMLElement | null) => void;
 }
 
@@ -370,10 +532,29 @@ function RoomFeedMessageCardInner({
           <MarkdownContent
             markdown={msg.body_md}
             projectPath={primaryPath}
+            allowRelativeFileLinks={Boolean(primaryPath.trim())}
             onOpenFileLink={safeOpenFileLink}
           />
         </div>
       )}
+
+      {/* Referenced Files Chip Bar (clickable previews for text/code/md/image/PDF) */}
+      {(() => {
+        if (!msg.body_md.trim()) return null;
+        const referencedFiles = extractMessageFileReferences(msg.body_md, primaryPath, {
+          allowRelative: Boolean(primaryPath.trim()),
+        });
+        if (referencedFiles.length === 0) return null;
+        return (
+          <FeedReferencedFilesBar
+            msgId={msg.id}
+            workroom={workroom}
+            referencedFiles={referencedFiles}
+            t={t}
+            onOpenFileLink={safeOpenFileLink}
+          />
+        );
+      })()}
 
       {/* Lightweight Message Attachments (never depends on data_base64) */}
       {msg.attachments && msg.attachments.length > 0 && (

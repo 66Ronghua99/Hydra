@@ -40,9 +40,9 @@ import {
 import type { CoworkerTransferModalState } from "./CoworkersModalsHost.js";
 import type { RosterExportAction } from "./TeamRosterPanel.js";
 import {
-  getWorkroomPrimaryWorkspace,
   resolveEffectiveWorkspacePath,
 } from "./coworkersState.js";
+import { resolveWorkroomFileTarget } from "./coworkerFileLinks.js";
 import { dispatchSignedCoworkerAction } from "./coworkerUtils.js";
 import { upsertDraftJobInList } from "../../hooks/coworkersDataHelpers.js";
 import type { TranslateFn } from "../../i18n/index.js";
@@ -130,7 +130,7 @@ export interface UseCoworkersActionsResult {
   }>;
   handleBrowseWorkspaceMount: (mount: WorkroomWorkspaceMount) => void;
   handleOpenWorkspaceMountDiff: (mount: WorkroomWorkspaceMount) => void;
-  handleOpenFeedFileLink: (link: ParsedFileLink) => void;
+  handleOpenFeedFileLink: (link: ParsedFileLink, preferredWorkspaceId?: string) => void;
 }
 
 export function useCoworkersActions({
@@ -459,28 +459,45 @@ export function useCoworkersActions({
   );
 
   const handleOpenFeedFileLink = useCallback(
-    (link: ParsedFileLink) => {
+    (link: ParsedFileLink, preferredWorkspaceId?: string) => {
       if (!activeMachineId || !selectedWorkroom) return;
-      const primary = getWorkroomPrimaryWorkspace(selectedWorkroom);
-      const projectPath = resolveEffectiveWorkspacePath(primary);
-      if (!projectPath) return;
+      const resolved = resolveWorkroomFileTarget(
+        link,
+        selectedWorkroom,
+        preferredWorkspaceId
+      );
+      if (!resolved.ok) {
+        if (resolved.reason === "no_workspace") {
+          setRoomActionErr(t("feed.fileLinkErrNoWorkspace", { path: link.path }));
+        } else if (resolved.reason === "filesystem_root") {
+          setRoomActionErr(t("feed.fileLinkErrFilesystemRoot", { path: link.path }));
+        } else {
+          setRoomActionErr(t("feed.fileLinkErrInvalidPath", { path: link.path }));
+        }
+        return;
+      }
+      setRoomActionErr("");
+      const resolvedLink: ParsedFileLink = {
+        ...link,
+        path: resolved.filePath,
+      };
       if (onOpenFileLink) {
         onOpenFileLink({
           machineId: activeMachineId,
-          projectPath,
-          projectName: primary?.label || selectedWorkroom.title,
-          link,
+          projectPath: resolved.projectPath,
+          projectName: resolved.projectName || selectedWorkroom.title,
+          link: resolvedLink,
         });
       } else {
         setInlineFileModal({
-          projectPath,
-          filePath: link.path,
+          projectPath: resolved.projectPath,
+          filePath: resolved.filePath,
           highlightStart: link.startLine,
           highlightEnd: link.endLine,
         });
       }
     },
-    [activeMachineId, selectedWorkroom, onOpenFileLink]
+    [activeMachineId, selectedWorkroom, onOpenFileLink, setRoomActionErr, t]
   );
 
   return {
