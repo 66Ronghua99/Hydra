@@ -251,3 +251,22 @@ export function isCLIInstallJobEventPayload(
     p.status.length > 0
   );
 }
+
+/**
+ * Strictly validates external documentation URLs received from remote agents.
+ * Allows only `https://` URLs with a valid hostname and rejects `javascript:`,
+ * `data:`, `http:`, control characters, and malformed URLs.
+ */
+export function sanitizeSafeHttpsUrl(raw?: string): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  if (!/^https:\/\//i.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" || !parsed.hostname) return null;
+    return trimmed;
+  } catch {
+    return null;
+  }
+}

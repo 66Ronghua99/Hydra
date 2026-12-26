@@ -22,7 +22,10 @@ import type {
   MachineCLIItemStatus,
   MachineProxySummary,
 } from "@hydra/protocol";
-import { formatCLIVersionBadge } from "./machineCliHelpers.js";
+import {
+  formatCLIVersionBadge,
+  sanitizeSafeHttpsUrl,
+} from "./machineCliHelpers.js";
 import { useTranslation } from "../i18n/index.js";
 
 export interface MachineCLIEnvSummaryBarProps {
@@ -214,6 +217,8 @@ export function MachineCLIInstallCardSection({
   const canAutoPackage = cliItem?.install_strategy === "auto_package";
   const isGuided = cliItem?.install_strategy === "guided_copy";
   const hasGuidedProxy = Boolean(cliItem?.guided_command_with_proxy);
+  const safePrereqDocsUrl = sanitizeSafeHttpsUrl(cliItem?.install_prereq_docs_url);
+  const safeDocsUrl = sanitizeSafeHttpsUrl(cliItem?.docs_url);
   const activeGuidedCmd =
     hasGuidedProxy && guidedProxyMode === "proxy"
       ? cliItem?.guided_command_with_proxy ?? ""
@@ -359,11 +364,12 @@ export function MachineCLIInstallCardSection({
                     tool: cliItem.install_prereq_missing,
                   })}
               </span>
-              {cliItem.install_prereq_docs_url && (
+              {safePrereqDocsUrl && (
                 <a
-                  href={cliItem.install_prereq_docs_url}
+                  href={safePrereqDocsUrl}
                   target="_blank"
                   rel="noopener noreferrer"
+                  data-testid={`cli-prereq-docs-link-${cli}`}
                   className="inline-flex items-center gap-0.5 font-medium underline shrink-0"
                 >
                   <span>{t("machineConfig.cliPrereqDocsLink")}</span>
@@ -446,9 +452,9 @@ export function MachineCLIInstallCardSection({
               </button>
             )}
 
-            {cliItem.docs_url && (
+            {safeDocsUrl && (
               <a
-                href={cliItem.docs_url}
+                href={safeDocsUrl}
                 target="_blank"
                 rel="noopener noreferrer"
                 data-testid={`cli-docs-link-${cli}`}

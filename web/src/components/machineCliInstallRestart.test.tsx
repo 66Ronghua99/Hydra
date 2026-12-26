@@ -26,6 +26,7 @@ import {
   buildQuickEnableCLIPayload,
   formatCLIVersionBadge,
   mergeCLIInstallJobSnapshot,
+  sanitizeSafeHttpsUrl,
   shouldOfferPostInstallEnable,
 } from "./machineCliHelpers.js";
 
@@ -449,6 +450,59 @@ describe("machineCliHelpers", () => {
         },
       },
     });
+  });
+
+  it("strictly allowlists https:// URLs and rejects javascript:, data:, and http: docs links (Nit 1)", () => {
+    expect(sanitizeSafeHttpsUrl("https://docs.astral.sh/uv/")).toBe("https://docs.astral.sh/uv/");
+    expect(sanitizeSafeHttpsUrl("javascript:alert(1)")).toBeNull();
+    expect(sanitizeSafeHttpsUrl("data:text/html,<script>alert(1)</script>")).toBeNull();
+    expect(sanitizeSafeHttpsUrl("http://example.com/docs")).toBeNull();
+    expect(sanitizeSafeHttpsUrl("//evil.example/path")).toBeNull();
+    expect(sanitizeSafeHttpsUrl("https://")).toBeNull();
+
+    const client = {
+      rpc: vi.fn().mockResolvedValue({ type: "rpc_response", payload: {} }),
+    } as unknown as HydraClient;
+    const unsafeStatus: GetMachineCLIStatusResponse = {
+      ...baseCliStatus,
+      clis: baseCliStatus.clis.map((item) => {
+        if (item.cli === "agy") {
+          return { ...item, docs_url: "javascript:alert(1)" };
+        }
+        if (item.cli === "kimi-code") {
+          return {
+            ...item,
+            install_prereq_docs_url: "data:text/html,evil",
+            docs_url: "http://insecure.example.com/kimi",
+          };
+        }
+        return item;
+      }),
+    };
+
+    const html = renderToStaticMarkup(
+      <I18nProvider initialLocale="en">
+        <MachineSkillsSection
+          client={client}
+          vault={makeStubVault()}
+          machine={machineA}
+          machines={[machineA]}
+          onToggleMode={vi.fn()}
+          onRequestUnlock={vi.fn()}
+          initialSubTab="clis"
+          initialMachineConfig={baseConfig}
+          initialBinaryDiscovery={baseDiscovery}
+          initialCliStatus={unsafeStatus}
+        />
+      </I18nProvider>
+    );
+
+    expect(html).not.toContain('data-testid="cli-docs-link-agy"');
+    expect(html).not.toContain('data-testid="cli-docs-link-kimi-code"');
+    expect(html).not.toContain('data-testid="cli-prereq-docs-link-kimi-code"');
+    expect(html).not.toContain("javascript:alert(1)");
+    expect(html).not.toContain("data:text/html,evil");
+    expect(html).not.toContain("http://insecure.example.com/kimi");
   });
 });
 
