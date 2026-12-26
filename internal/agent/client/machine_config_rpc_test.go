@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/agent/coworker"
@@ -422,5 +423,153 @@ func TestCreateProjectDirRPC_SecurityConflictAndGitInit(t *testing.T) {
 	}
 	if _, err := sendCreate(protocol.CreateProjectDirPayload{ParentPath: allowedDir, Name: "ro-app"}); err == nil || err.Code != protocol.ErrMachineReadOnly {
 		t.Fatalf("readonly create_project_dir: expected ERR_MACHINE_READONLY, got %+v", err)
+	}
+}
+
+func TestMachineConfigAndSetModeConcurrentNoDeadlockAndReadOnlyTOCTOU(t *testing.T) {
+	tmp := t.TempDir()
+	rootA := filepath.Join(tmp, "rootA")
+	rootB := filepath.Join(tmp, "rootB")
+	_ = os.MkdirAll(rootA, 0o755)
+	_ = os.MkdirAll(rootB, 0o755)
+
+	ownerPub, _, err := crypto.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatalf("GenerateEd25519Keypair: %v", err)
+	}
+	cfgPath := filepath.Join(tmp, "config.yaml")
+	cfg := &config.Config{
+		HubURL:       "https://hub.example.ts.net",
+		MachineID:    "m-stress",
+		MachineName:  "StressBox",
+		OwnerPubKey:  crypto.EncodePublicKey(ownerPub),
+		Mode:         config.ModeControl,
+		AllowedRoots: []string{rootA},
+		EnabledCLIs:  []string{"codex"},
+	}
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatalf("config.Save: %v", err)
+	}
+
+	g, err := guard.New(cfg, filepath.Join(tmp, "audit.jsonl"))
+	if err != nil {
+		t.Fatalf("guard.New: %v", err)
+	}
+	cfgMgr := NewMachineConfigManager(MachineConfigManagerOptions{
+		ConfigPath: cfgPath,
+		Initial:    cfg,
+		Guard:      g,
+		HomeDir:    tmp,
+	})
+	// Exact main.go wiring that previously formed an AB-BA cycle:
+	// SetMode -> cfgMgr.PersistMode (acquires cfgMgr.mu) vs UpdateMachineConfig -> g.ApplyConfig (acquires g.mu).
+	g.SetOnModeChange(cfgMgr.PersistMode)
+	cfgMgr.SetOnApply(func(_ context.Context, next *config.Config) []string {
+		g.ApplyConfig(next)
+		return nil
+	})
+
+	// 1. Direct ReadOnly TOCTOU guard inside UpdateMachineConfig (without VerifyWrite).
+	if err := g.SetMode(config.ModeReadOnly); err != nil {
+		t.Fatalf("SetMode(readonly): %v", err)
+	}
+	beforeDisk, _ := os.ReadFile(cfgPath)
+	roName := "ShouldNeverWrite"
+	if _, rpcErr := cfgMgr.UpdateMachineConfig(context.Background(), protocol.UpdateMachineConfigPayload{
+		MachineName: &roName,
+	}); rpcErr == nil || rpcErr.Code != protocol.ErrMachineReadOnly {
+		t.Fatalf("direct UpdateMachineConfig in readonly mode: expected ERR_MACHINE_READONLY, got %+v", rpcErr)
+	}
+	afterDisk, _ := os.ReadFile(cfgPath)
+	if string(afterDisk) != string(beforeDisk) {
+		t.Fatalf("UpdateMachineConfig mutated config.yaml while in readonly mode")
+	}
+	if err := g.SetMode(config.ModeControl); err != nil {
+		t.Fatalf("SetMode(control): %v", err)
+	}
+
+	// 2. High-concurrency stress test with strict deadlock timeout:
+	//    concurrent SetMode toggles + UpdateMachineConfig + GetMachineConfig + Guard reads.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var wg sync.WaitGroup
+
+		// Goroutine 1: rapid SetMode flips.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				if ctx.Err() != nil {
+					return
+				}
+				mode := config.ModeReadOnly
+				if i%2 == 1 {
+					mode = config.ModeControl
+				}
+				if err := g.SetMode(mode); err != nil {
+					t.Errorf("SetMode(%s): %v", mode, err)
+					return
+				}
+			}
+		}()
+
+		// Goroutine 2 & 3: concurrent UpdateMachineConfig calls.
+		for worker := 0; worker < 2; worker++ {
+			wg.Add(1)
+			go func(w int) {
+				defer wg.Done()
+				for i := 0; i < 25; i++ {
+					if ctx.Err() != nil {
+						return
+					}
+					name := "StressBox-A"
+					roots := []string{rootA}
+					if (i+w)%2 == 1 {
+						name = "StressBox-B"
+						roots = []string{rootB}
+					}
+					_, rpcErr := cfgMgr.UpdateMachineConfig(ctx, protocol.UpdateMachineConfigPayload{
+						MachineName:  &name,
+						AllowedRoots: &roots,
+					})
+					if rpcErr != nil && rpcErr.Code != protocol.ErrMachineReadOnly {
+						t.Errorf("unexpected UpdateMachineConfig error: %+v", rpcErr)
+						return
+					}
+				}
+			}(worker)
+		}
+
+		// Goroutine 4: concurrent GetMachineConfig & Guard readers.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 80; i++ {
+				if ctx.Err() != nil {
+					return
+				}
+				_ = cfgMgr.GetMachineConfig()
+				_ = g.Mode()
+				_ = g.IsPathAllowed(rootA)
+				_ = g.IsPathAllowed(rootB)
+			}
+		}()
+
+		wg.Wait()
+	}()
+
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatalf("DEADLOCK DETECTED: concurrent SetMode + UpdateMachineConfig did not finish within 10s")
+	}
+
+	// Ensure config.yaml remains valid and loadable after heavy concurrent mutations.
+	if _, err := config.Load(cfgPath); err != nil {
+		t.Fatalf("config.Load after concurrent stress failed: %v", err)
 	}
 }

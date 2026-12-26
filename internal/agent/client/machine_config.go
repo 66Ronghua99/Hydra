@@ -236,6 +236,15 @@ func (m *MachineConfigManager) UpdateMachineConfig(ctx context.Context, req prot
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	// Re-check read-only state under m.mu to eliminate any TOCTOU window between
+	// ControlGuard.VerifyWrite and acquiring the unified config mutex.
+	if m.guard != nil && m.guard.Mode() == config.ModeReadOnly {
+		return nil, &protocol.RPCError{
+			Code:    protocol.ErrMachineReadOnly,
+			Message: "machine is in read-only kill-switch mode",
+		}
+	}
+
 	candidate := config.Clone(m.current)
 	if candidate.CLIPolicies == nil {
 		candidate.CLIPolicies = defaultCLIPolicies()
@@ -365,7 +374,7 @@ func (m *MachineConfigManager) validateAllowedRootsLocked(rawRoots []string, con
 	existingBroad := make(map[string]struct{})
 	for _, r := range m.current.AllowedRoots {
 		canon := canonicalizeRootForComparison(r)
-		if isBroadRootPath(canon, m.homeDir) {
+		if isBroadRootPath(canon, m.homeDir, m.goos) {
 			existingBroad[broadRootKey(canon, m.goos)] = struct{}{}
 		}
 	}
@@ -457,7 +466,7 @@ func (m *MachineConfigManager) validateAllowedRootsLocked(rawRoots []string, con
 		}
 
 		// Broad root gate: adding a NEW filesystem root or $HOME requires confirm_broad_root=true.
-		if isBroadRootPath(resolved, m.homeDir) {
+		if isBroadRootPath(resolved, m.homeDir, m.goos) {
 			bk := broadRootKey(resolved, m.goos)
 			if _, alreadyHad := existingBroad[bk]; !alreadyHad && !confirmBroadRoot {
 				return nil, &protocol.RPCError{
@@ -704,7 +713,7 @@ func canonicalizeRootForComparison(raw string) string {
 	return clean
 }
 
-func isBroadRootPath(cleanPath, homeDir string) bool {
+func isBroadRootPath(cleanPath, homeDir, goos string) bool {
 	if fspolicy.IsFilesystemRoot(cleanPath) {
 		return true
 	}
@@ -713,7 +722,7 @@ func isBroadRootPath(cleanPath, homeDir string) bool {
 	}
 	homeCanon := canonicalizeRootForComparison(homeDir)
 	targetCanon := canonicalizeRootForComparison(cleanPath)
-	if goruntime.GOOS == "windows" || goruntime.GOOS == "darwin" {
+	if goos == "windows" || goos == "darwin" {
 		return strings.EqualFold(targetCanon, homeCanon)
 	}
 	return targetCanon == homeCanon

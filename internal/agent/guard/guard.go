@@ -141,16 +141,24 @@ func (g *Guard) SetMode(mode string) error {
 	defer g.modeOpMu.Unlock()
 
 	g.mu.Lock()
-	if g.onModeChange != nil {
-		if err := g.onModeChange(mode); err != nil {
-			g.mu.Unlock()
+	onChange := g.onModeChange
+	g.mu.Unlock()
+
+	// Invoke persistence callback WITHOUT holding g.mu (g.modeOpMu already
+	// serializes all SetMode calls). This maintains a strict acyclic lock order
+	// (modeOpMu -> cfgMgr.mu -> g.mu) and avoids blocking VerifyWrite during I/O.
+	if onChange != nil {
+		if err := onChange(mode); err != nil {
 			g.RecordAudit("set_machine_mode", "failed", "mode="+mode)
 			return fmt.Errorf("persist mode %q: %w", mode, err)
 		}
 	}
+
+	g.mu.Lock()
 	g.mode = mode
 	afterFn := g.afterModeChange
 	g.mu.Unlock()
+
 	g.RecordAudit("set_machine_mode", "ok", "mode="+mode)
 	if afterFn != nil {
 		afterFn(mode)
