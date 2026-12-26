@@ -241,7 +241,27 @@ describe("SettingsModal — Machine & Skills section", () => {
     expect(html).toContain("System Updates");
     expect(html).toContain("MacBook Pro");
     expect(html).toContain("Control Enabled");
-    expect(html).toContain("Install / Update Skills");
+    expect(html).toContain("General &amp; Paths");
+    expect(html).toContain("CLI Engines");
+    expect(html).toContain("Skills");
+
+    const skillsTabHtml = renderToStaticMarkup(
+      <SettingsModal
+        client={makeClient()}
+        vault={makeVault()}
+        machines={[mockMachine]}
+        activeMachine={mockMachine}
+        sessions={[]}
+        initialSection="machine_skills"
+        initialMachineSubTab="skills"
+        skillsNeedsUpdate
+        releaseUpdateAvailable
+        onToggleMode={() => {}}
+        onRequestUnlock={() => {}}
+        onClose={() => {}}
+      />
+    );
+    expect(skillsTabHtml).toContain("Install / Update Skills");
   });
 
   it("renders Accounts section when initialSection is accounts", () => {
@@ -304,7 +324,23 @@ describe("SettingsModal — Machine & Skills section", () => {
         onClose={() => {}}
       />
     );
-    expect(offlineHtml).toContain("Bring <strong>MacBook Pro</strong> online");
+    expect(offlineHtml).toContain("Machine is offline");
+
+    const offlineSkillsHtml = renderToStaticMarkup(
+      <SettingsModal
+        client={makeClient()}
+        vault={makeVault()}
+        machines={[{ ...mockMachine, online: false }]}
+        activeMachine={{ ...mockMachine, online: false }}
+        sessions={[]}
+        initialSection="machine_skills"
+        initialMachineSubTab="skills"
+        onToggleMode={() => {}}
+        onRequestUnlock={() => {}}
+        onClose={() => {}}
+      />
+    );
+    expect(offlineSkillsHtml).toContain("Bring <strong>MacBook Pro</strong> online");
 
     const emptyHtml = renderToStaticMarkup(
       <SettingsModal

@@ -9,6 +9,7 @@ export type ErrorCode =
   | "ERR_UNAUTHORIZED"
   | "ERR_BAD_REQUEST"
   | "ERR_NOT_FOUND"
+  | "ERR_CONFLICT"
   | "ERR_NOT_SUPPORTED"
   | "ERR_UNSUPPORTED_MEDIA"
   | "ERR_PAYLOAD_TOO_LARGE"
@@ -1523,6 +1524,124 @@ export interface SetHubNetworkConfigPayload {
   proxy_url?: string;
   preserve_proxy_credentials?: boolean;
   mirror_url?: string;
+}
+
+// ---- Machine Configuration, Controlled CLI Discovery & Project Dir Creation ----
+
+export const ErrConflict = "ERR_CONFLICT" as const;
+
+export const ActionGetMachineConfig = "get_machine_config" as const;
+export const ActionDiscoverCLIBinaries = "discover_cli_binaries" as const;
+export const ActionUpdateMachineConfig = "update_machine_config" as const;
+export const ActionCreateProjectDir = "create_project_dir" as const;
+export const EventMachineConfigUpdated = "machine.config_updated" as const;
+
+export interface MachineCLIPolicyView {
+  binary_path: string;
+  default_permission: string;
+  allow_full_access: boolean;
+  allowed_models?: string[];
+  disable_native_runtime: boolean;
+}
+
+export interface GetMachineConfigResponse {
+  machine_id: string;
+  machine_name: string;
+  mode: "control" | "readonly" | string;
+  os: string;
+  home_dir?: string;
+  config_path?: string;
+  allowed_roots: string[];
+  unrestricted_root_warning: boolean;
+  enabled_clis: string[];
+  supported_clis: string[];
+  cli_policies: Record<string, MachineCLIPolicyView>;
+}
+
+export interface MachineCLIPolicyPatch {
+  binary_path?: string;
+  default_permission?: string;
+  allow_full_access?: boolean;
+  allowed_models?: string[];
+  disable_native_runtime?: boolean;
+}
+
+export interface UpdateMachineConfigPayload {
+  machine_name?: string;
+  allowed_roots?: string[];
+  confirm_broad_root?: boolean;
+  enabled_clis?: string[];
+  cli_policies?: Record<string, MachineCLIPolicyPatch>;
+}
+
+export interface UpdateMachineConfigResponse {
+  config: GetMachineConfigResponse;
+  hot_reloaded: boolean;
+  backup_created: boolean;
+  warnings?: string[];
+}
+
+export interface DiscoverCLIBinariesRequest {
+  cli?: string;
+}
+
+export type CLIBinaryCandidateSource =
+  | "path"
+  | "homebrew"
+  | "usr_local"
+  | "local_bin"
+  | "npm_global"
+  | "nvm"
+  | "fnm"
+  | "volta"
+  | "asdf"
+  | "mise"
+  | "cargo"
+  | "windows_appdata"
+  | "program_files"
+  | "configured"
+  | (string & {});
+
+export interface CLIBinaryCandidate {
+  path: string;
+  source: CLIBinaryCandidateSource;
+  is_auto_default?: boolean;
+}
+
+export interface CLIBinaryDiscoveryItem {
+  cli: string;
+  default_binary_name: string;
+  configured_binary_path: string;
+  configured_valid: boolean;
+  auto_resolved_path?: string;
+  candidates: CLIBinaryCandidate[];
+}
+
+export interface DiscoverCLIBinariesResponse {
+  os: string;
+  clis: CLIBinaryDiscoveryItem[];
+}
+
+export interface CreateProjectDirPayload {
+  parent_path: string;
+  name: string;
+  init_git?: boolean;
+}
+
+export interface CreateProjectDirResponse {
+  path: string;
+  name: string;
+  parent_path: string;
+  is_git_repo: boolean;
+  git_init_error?: string;
+}
+
+export interface MachineConfigUpdatedEvent {
+  machine_id: string;
+  machine_name: string;
+  allowed_roots: string[];
+  enabled_clis: string[];
+  unrestricted_root_warning: boolean;
 }
 
 export * from "./accounts.js";

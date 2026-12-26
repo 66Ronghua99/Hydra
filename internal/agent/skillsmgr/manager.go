@@ -103,13 +103,26 @@ func NewManager(cfg *config.Config, opts Options) *Manager {
 		nowFn = time.Now
 	}
 	return &Manager{
-		cfg:        cfg,
+		cfg:        config.Clone(cfg),
 		homeDir:    home,
 		managedDir: managedDir,
 		listSkills: listFn,
 		lookPath:   lookFn,
 		nowFunc:    nowFn,
 	}
+}
+
+// UpdateEnabledCLIs hot-reloads the enabled CLI list under m.mu.
+func (m *Manager) UpdateEnabledCLIs(clis []string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	if m.cfg == nil {
+		m.cfg = &config.Config{}
+	}
+	m.cfg.EnabledCLIs = append([]string(nil), clis...)
+	m.mu.Unlock()
 }
 
 func normalizeAgentID(raw string) (string, bool) {

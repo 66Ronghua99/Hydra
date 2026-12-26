@@ -145,6 +145,28 @@ func NewManager(opts ManagerOptions) *Manager {
 	}
 }
 
+type binaryConfigurableDriver interface {
+	SetBinary(bin string)
+}
+
+// UpdateCLIPolicies hot-reloads configured binary paths for CLI account drivers.
+func (m *Manager) UpdateCLIPolicies(policies map[string]config.CLIPolicy) {
+	if m == nil {
+		return
+	}
+	for cli, drv := range m.drivers {
+		bc, ok := drv.(binaryConfigurableDriver)
+		if !ok {
+			continue
+		}
+		bin := ""
+		if policies != nil {
+			bin = policies[cli].BinaryPath
+		}
+		bc.SetBinary(bin)
+	}
+}
+
 // Start launches the background keep-alive scheduler loop until ctx is cancelled or Stop is called.
 func (m *Manager) Start(ctx context.Context) {
 	if !m.cfg.Enabled || m.keepAliveTick <= 0 {

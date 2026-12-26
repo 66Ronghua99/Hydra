@@ -38,6 +38,8 @@ type Guard struct {
 	enabledCLIs     map[string]bool
 	cliPolicies     map[string]config.CLIPolicy
 	fsPolicy        *fspolicy.Policy
+	homeDir         string
+	worktreeDir     string
 	nonces          map[string]int64
 	maxNonces       int
 	auditPath       string
@@ -99,6 +101,8 @@ func New(cfg *config.Config, auditPath string) (*Guard, error) {
 		enabledCLIs: clis,
 		cliPolicies: policies,
 		fsPolicy:    policy,
+		homeDir:     homeDir,
+		worktreeDir: worktreeDir,
 		nonces:      make(map[string]int64),
 		maxNonces:   MaxNonceEntries,
 		auditPath:   auditPath,
@@ -137,16 +141,24 @@ func (g *Guard) SetMode(mode string) error {
 	defer g.modeOpMu.Unlock()
 
 	g.mu.Lock()
-	if g.onModeChange != nil {
-		if err := g.onModeChange(mode); err != nil {
-			g.mu.Unlock()
+	onChange := g.onModeChange
+	g.mu.Unlock()
+
+	// Invoke persistence callback WITHOUT holding g.mu (g.modeOpMu already
+	// serializes all SetMode calls). This maintains a strict acyclic lock order
+	// (modeOpMu -> cfgMgr.mu -> g.mu) and avoids blocking VerifyWrite during I/O.
+	if onChange != nil {
+		if err := onChange(mode); err != nil {
 			g.RecordAudit("set_machine_mode", "failed", "mode="+mode)
 			return fmt.Errorf("persist mode %q: %w", mode, err)
 		}
 	}
+
+	g.mu.Lock()
 	g.mode = mode
 	afterFn := g.afterModeChange
 	g.mu.Unlock()
+
 	g.RecordAudit("set_machine_mode", "ok", "mode="+mode)
 	if afterFn != nil {
 		afterFn(mode)
@@ -154,26 +166,73 @@ func (g *Guard) SetMode(mode string) error {
 	return nil
 }
 
+// ApplyConfig atomically hot-reloads enabled_clis, cli_policies, and fsPolicy
+// (allowed_roots + secret_deny_globs) without disturbing active sessions or nonce state.
+func (g *Guard) ApplyConfig(next *config.Config) {
+	if g == nil || next == nil {
+		return
+	}
+	clis := make(map[string]bool, len(next.EnabledCLIs))
+	for _, c := range next.EnabledCLIs {
+		c = strings.TrimSpace(c)
+		if c != "" {
+			clis[c] = true
+		}
+	}
+	policies := make(map[string]config.CLIPolicy, len(next.CLIPolicies))
+	for k, v := range next.CLIPolicies {
+		k = strings.TrimSpace(k)
+		if k != "" {
+			cp := v
+			if v.AllowedModels != nil {
+				cp.AllowedModels = append([]string(nil), v.AllowedModels...)
+			}
+			policies[k] = cp
+		}
+	}
+	policy := fspolicy.New(fspolicy.Options{
+		AllowedRoots:    next.AllowedRoots,
+		SecretDenyGlobs: next.SecretDenyGlobs,
+		HomeDir:         g.homeDir,
+		WorktreeDir:     g.worktreeDir,
+	})
+
+	g.mu.Lock()
+	g.enabledCLIs = clis
+	g.cliPolicies = policies
+	g.fsPolicy = policy
+	g.mu.Unlock()
+}
+
 // FSPolicy returns the unified filesystem policy constructed for this Guard.
 func (g *Guard) FSPolicy() *fspolicy.Policy {
 	if g == nil {
 		return nil
 	}
-	return g.fsPolicy
+	g.mu.Lock()
+	p := g.fsPolicy
+	g.mu.Unlock()
+	return p
 }
 
 // AllowedRoots returns a defensive copy of the resolved workspace allowlist roots.
 func (g *Guard) AllowedRoots() []string {
-	if g == nil || g.fsPolicy == nil {
+	p := g.FSPolicy()
+	if p == nil {
 		return nil
 	}
-	return g.fsPolicy.AllowedRoots()
+	return p.AllowedRoots()
 }
 
 // AllowFullAccess reports whether the configured CLI policy explicitly permits
 // full-access permission mode for agentType.
 func (g *Guard) AllowFullAccess(agentType string) bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
 	p, ok := g.cliPolicies[agentType]
+	g.mu.Unlock()
 	return ok && p.AllowFullAccess
 }
 
@@ -187,11 +246,17 @@ func (g *Guard) ValidateModel(agentType, model string) *protocol.RPCError {
 	if strings.ContainsAny(model, "\x00\r\n") || len(model) > 256 {
 		return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid model identifier"}
 	}
+	g.mu.Lock()
 	p, ok := g.cliPolicies[agentType]
-	if !ok || len(p.AllowedModels) == 0 {
+	var allowedModels []string
+	if ok && len(p.AllowedModels) > 0 {
+		allowedModels = append([]string(nil), p.AllowedModels...)
+	}
+	g.mu.Unlock()
+	if !ok || len(allowedModels) == 0 {
 		return nil
 	}
-	for _, allowed := range p.AllowedModels {
+	for _, allowed := range allowedModels {
 		if strings.TrimSpace(allowed) == model {
 			return nil
 		}
@@ -304,23 +369,28 @@ func (g *Guard) VerifyWrite(env protocol.SignedWriteEnvelope, now time.Time) *pr
 }
 
 func (g *Guard) ValidateCLIAndPath(agentType, projectPath string) *protocol.RPCError {
-	if agentType != "" && !g.enabledCLIs[agentType] {
+	g.mu.Lock()
+	enabled := agentType == "" || g.enabledCLIs[agentType]
+	p := g.fsPolicy
+	g.mu.Unlock()
+	if !enabled {
 		return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "cli not in allowlist: " + agentType}
 	}
 	if projectPath == "" {
 		return nil
 	}
-	if !g.IsPathAllowed(projectPath) {
+	if p == nil || !p.IsPathAllowed(projectPath) {
 		return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "project path outside allowed_roots"}
 	}
 	return nil
 }
 
 func (g *Guard) IsPathAllowed(target string) bool {
-	if g == nil || g.fsPolicy == nil {
+	p := g.FSPolicy()
+	if p == nil {
 		return false
 	}
-	return g.fsPolicy.IsPathAllowed(target)
+	return p.IsPathAllowed(target)
 }
 
 func (g *Guard) RecordAudit(action, status, detail string) {

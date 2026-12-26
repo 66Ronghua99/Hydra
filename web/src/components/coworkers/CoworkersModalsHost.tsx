@@ -261,6 +261,7 @@ export function CoworkersModalsHost({
           knownScopes={knownScopes}
           initialMemberIds={newWorkroomInitialMemberIds}
           initialMemberKeys={newWorkroomInitialMemberKeys}
+          machineReadOnly={writesDisabled}
           onClose={() => setShowNewWorkroomModal(false)}
           onCreated={(resp) => {
             setShowNewWorkroomModal(false);
@@ -283,6 +284,7 @@ export function CoworkersModalsHost({
           templates={templates}
           knownScopes={knownScopes}
           defaultScopeRoot={recruitDefaultScopeRoot}
+          machineReadOnly={writesDisabled}
           onClose={() => setShowRecruitModal(false)}
           onDraftStarted={(job) => {
             setDraftJobs((prev) => upsertDraftJobInList(prev, job, false));

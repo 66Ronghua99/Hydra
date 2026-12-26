@@ -33,10 +33,32 @@ type CodexDriverOptions struct {
 // CodexDriver manages Codex OAuth credentials ($CODEX_HOME/auth.json), JWT metadata,
 // config.toml keyring detection, isolated device-auth login, and isolated status keep-alive.
 type CodexDriver struct {
+	binaryMu  sync.RWMutex
 	binary    string
 	codexHome string
 	proxyEnv  func() []string
 	now       func() time.Time
+}
+
+// SetBinary hot-updates the executable path used for codex login/status invocations.
+func (d *CodexDriver) SetBinary(bin string) {
+	trimmed := strings.TrimSpace(bin)
+	if trimmed == "" {
+		trimmed = "codex"
+	}
+	d.binaryMu.Lock()
+	d.binary = trimmed
+	d.binaryMu.Unlock()
+}
+
+func (d *CodexDriver) currentBinary() string {
+	d.binaryMu.RLock()
+	b := d.binary
+	d.binaryMu.RUnlock()
+	if b == "" {
+		return "codex"
+	}
+	return b
 }
 
 // NewCodexDriver constructs a CodexDriver with safe defaults.
@@ -304,7 +326,7 @@ func (d *CodexDriver) ProbeAndRefresh(ctx context.Context, payload CredentialPay
 	probeCtx, cancel := context.WithTimeout(ctx, DefaultProbeTimeout)
 	defer cancel()
 
-	cmd, err := newGroupCommand(d.binary, "login", "status")
+	cmd, err := newGroupCommand(d.currentBinary(), "login", "status")
 	if err != nil {
 		return nil, fmt.Errorf("prepare codex status command: %w", err)
 	}
@@ -400,7 +422,7 @@ func (d *CodexDriver) StartLogin(ctx context.Context, opts LoginStartOptions) (*
 	}
 
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
-	cmd, err := newGroupCommand(d.binary, "login", "--device-auth")
+	cmd, err := newGroupCommand(d.currentBinary(), "login", "--device-auth")
 	if err != nil {
 		cancel()
 		_ = os.RemoveAll(tmpDir)

@@ -30,10 +30,32 @@ type AgyDriverOptions struct {
 // AgyDriver manages Antigravity OAuth credentials across headless Linux (file + SSH_CONNECTION)
 // and macOS (Keychain), including defensive `agy usage --json` parsing and `--no-browser` login.
 type AgyDriver struct {
+	binaryMu sync.RWMutex
 	binary   string
 	backend  AgyCredentialBackend
 	proxyEnv func() []string
 	now      func() time.Time
+}
+
+// SetBinary hot-updates the executable path used for agy login/usage invocations.
+func (d *AgyDriver) SetBinary(bin string) {
+	trimmed := strings.TrimSpace(bin)
+	if trimmed == "" {
+		trimmed = "agy"
+	}
+	d.binaryMu.Lock()
+	d.binary = trimmed
+	d.binaryMu.Unlock()
+}
+
+func (d *AgyDriver) currentBinary() string {
+	d.binaryMu.RLock()
+	b := d.binary
+	d.binaryMu.RUnlock()
+	if b == "" {
+		return "agy"
+	}
+	return b
 }
 
 // NewAgyDriver constructs an AgyDriver using the OS-appropriate default backend unless overridden.
@@ -264,7 +286,7 @@ func (d *AgyDriver) runSubprocess(ctx context.Context, env []string, args ...str
 	opCtx, cancel := context.WithTimeout(ctx, DefaultProbeTimeout)
 	defer cancel()
 
-	cmd, err := newGroupCommand(d.binary, args...)
+	cmd, err := newGroupCommand(d.currentBinary(), args...)
 	if err != nil {
 		return "", fmt.Errorf("prepare agy usage command: %w", err)
 	}
@@ -408,7 +430,7 @@ func (d *AgyDriver) StartLogin(ctx context.Context, opts LoginStartOptions) (*Ru
 	}
 
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
-	cmd, err := newGroupCommand(d.binary, "login", "--no-browser")
+	cmd, err := newGroupCommand(d.currentBinary(), "login", "--no-browser")
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("prepare agy login command: %w", err)

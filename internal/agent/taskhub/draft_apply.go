@@ -450,7 +450,7 @@ func (m *Manager) ApplyTaskHubDraft(ctx context.Context, req protocol.ApplyTaskH
 			rollbackAll()
 			return revertApplying(val, &protocol.RPCError{Code: protocol.ErrInternal, Message: fmt.Sprintf("reload registry for bot trust: %v", rErr)})
 		}
-		rep := ValidateRegistry(reg, m.cfg)
+		rep := ValidateRegistry(reg, m.currentConfig())
 		for _, bid := range createdBotIDs {
 			b, exists := reg.Bots[bid]
 			if !exists {

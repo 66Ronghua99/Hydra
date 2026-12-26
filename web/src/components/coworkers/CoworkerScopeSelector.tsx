@@ -6,7 +6,11 @@ import {
   FolderSearch,
   Globe,
 } from "lucide-react";
-import type { CoworkerScopeSummary, HydraClient } from "@hydra/protocol";
+import type {
+  CoworkerScopeSummary,
+  HydraClient,
+  VaultKeyManager,
+} from "@hydra/protocol";
 import { DirectoryPicker } from "../DirectoryPicker.js";
 import { normalizeDirPath, pathBaseName } from "../../utils/pathUtils.js";
 import { shortenPathLabel } from "./coworkerUtils.js";
@@ -29,6 +33,9 @@ export interface CoworkerScopeSelectorProps {
   coworkerIdPreview?: string;
   disabled?: boolean;
   testIdPrefix?: string;
+  vault?: VaultKeyManager;
+  onRequestUnlock?: () => void;
+  machineReadOnly?: boolean;
   onChange: (next: CoworkerScopeSelection) => void;
 }
 
@@ -66,6 +73,9 @@ export function CoworkerScopeSelector({
   coworkerIdPreview,
   disabled = false,
   testIdPrefix = "coworker-scope",
+  vault,
+  onRequestUnlock,
+  machineReadOnly = false,
   onChange,
 }: CoworkerScopeSelectorProps) {
   const { t } = useTranslation();
@@ -226,6 +236,10 @@ export function CoworkerScopeSelector({
                 machineId={machineId}
                 selectedPath={normalizedRoot}
                 recentPaths={recentPaths}
+                vault={vault}
+                onRequestUnlock={onRequestUnlock}
+                machineReadOnly={machineReadOnly || disabled}
+                allowCreateProject={Boolean(vault)}
                 onSelectPath={(picked) => {
                   const norm = normalizeDirPath(picked);
                   setPickerOpen(false);

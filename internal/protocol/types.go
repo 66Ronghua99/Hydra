@@ -25,6 +25,7 @@ const (
 	ErrUnauthorized     ErrorCode = "ERR_UNAUTHORIZED"
 	ErrBadRequest         ErrorCode = "ERR_BAD_REQUEST"
 	ErrNotFound           ErrorCode = "ERR_NOT_FOUND"
+	ErrConflict           ErrorCode = "ERR_CONFLICT"
 	ErrNotSupported       ErrorCode = "ERR_NOT_SUPPORTED"
 	ErrUnsupportedMedia   ErrorCode = "ERR_UNSUPPORTED_MEDIA"
 	ErrPayloadTooLarge    ErrorCode = "ERR_PAYLOAD_TOO_LARGE"
@@ -133,6 +134,13 @@ const (
 	ActionGetMachineNetworkConfig = "get_machine_network_config"
 	ActionSetMachineNetworkConfig = "set_machine_network_config"
 	ActionSetHubNetworkConfig     = "set_hub_network_config"
+
+	// Machine configuration, controlled CLI discovery, and project dir creation
+	ActionGetMachineConfig    = "get_machine_config"
+	ActionDiscoverCLIBinaries = "discover_cli_binaries"
+	ActionUpdateMachineConfig = "update_machine_config"
+	ActionCreateProjectDir    = "create_project_dir"
+	EventMachineConfigUpdated = "machine.config_updated"
 
 	// CLI Account Manager read actions
 	ActionListCLIAccounts   = "list_cli_accounts"
@@ -729,6 +737,8 @@ func IsControlWriteAction(action string) bool {
 		ActionDismissTaskHubDraft,
 		ActionSelfUpdate,
 		ActionSetMachineNetworkConfig,
+		ActionUpdateMachineConfig,
+		ActionCreateProjectDir,
 		ActionStartCLILogin,
 		ActionSubmitCLILoginCode,
 		ActionCancelCLILogin,

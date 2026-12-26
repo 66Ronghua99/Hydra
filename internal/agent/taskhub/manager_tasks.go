@@ -117,7 +117,7 @@ func (m *Manager) CreateTask(ctx context.Context, req protocol.CreateTaskRequest
 				return nil, &protocol.RPCError{Code: protocol.ErrUnauthorized, Message: fmt.Sprintf("bot %q is not trusted/enabled; activate trust first", bot.ID)}
 			}
 		}
-		eff, err := ResolveEffectivePolicy(m.cfg, *bot, req.PermissionGrant, req.RuntimeOverride)
+		eff, err := ResolveEffectivePolicy(m.currentConfig(), *bot, req.PermissionGrant, req.RuntimeOverride)
 		if err != nil {
 			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
 		}
@@ -342,7 +342,7 @@ func (m *Manager) ResumeTask(ctx context.Context, taskID, note string) (*Task, e
 	if trustStatus != TrustStatusTrusted || !enabled {
 		return nil, &protocol.RPCError{Code: protocol.ErrUnauthorized, Message: fmt.Sprintf("bot %q is not trusted/enabled; activate trust before resuming", bot.ID)}
 	}
-	eff, err := ResolveEffectivePolicy(m.cfg, *bot, task.PermissionGrant, task.RuntimeOverride)
+	eff, err := ResolveEffectivePolicy(m.currentConfig(), *bot, task.PermissionGrant, task.RuntimeOverride)
 	if err != nil {
 		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
 	}

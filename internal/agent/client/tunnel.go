@@ -180,15 +180,17 @@ type TunnelClient struct {
 	tmux    TmuxController
 	files   *files.Service
 
-	spMu     sync.RWMutex
-	sessions SessionProvider
-	tasks    *taskhub.Manager
-	skills    *skillsmgr.Manager
-	accounts  AccountsService
-	coworkers CoworkerService
-	updater   SelfUpdater
-	netGet   NetworkConfigGetter
-	netSet   NetworkConfigSetter
+	spMu          sync.RWMutex
+	sessions      SessionProvider
+	tasks         *taskhub.Manager
+	skills        *skillsmgr.Manager
+	accounts      AccountsService
+	coworkers     CoworkerService
+	updater       SelfUpdater
+	netGet        NetworkConfigGetter
+	netSet        NetworkConfigSetter
+	machineCfgMgr *MachineConfigManager
+	machineName   string
 
 	hubClientOnce sync.Once
 	hubClient     *http.Client
@@ -218,15 +220,20 @@ func NewTunnelClient(
 	fs *files.Service,
 	sp SessionProvider,
 ) *TunnelClient {
+	machineName := ""
+	if cfg != nil {
+		machineName = cfg.MachineName
+	}
 	return &TunnelClient{
-		cfg:      cfg,
-		privKey:  privKey,
-		guard:    g,
-		state:    st,
-		tmux:     tb,
-		files:    fs,
-		sessions: sp,
-		rpcSem:   make(chan struct{}, maxConcurrentRPCs),
+		cfg:         cfg,
+		privKey:     privKey,
+		guard:       g,
+		state:       st,
+		tmux:        tb,
+		files:       fs,
+		sessions:    sp,
+		machineName: machineName,
+		rpcSem:      make(chan struct{}, maxConcurrentRPCs),
 	}
 }
 
@@ -386,6 +393,41 @@ func (tc *TunnelClient) networkConfigSetter() NetworkConfigSetter {
 	set := tc.netSet
 	tc.spMu.RUnlock()
 	return set
+}
+
+// SetMachineConfigManager binds the unified MachineConfigManager safely at runtime.
+func (tc *TunnelClient) SetMachineConfigManager(mgr *MachineConfigManager) {
+	tc.spMu.Lock()
+	tc.machineCfgMgr = mgr
+	tc.spMu.Unlock()
+}
+
+func (tc *TunnelClient) machineConfigManager() *MachineConfigManager {
+	tc.spMu.RLock()
+	mgr := tc.machineCfgMgr
+	tc.spMu.RUnlock()
+	return mgr
+}
+
+// SetMachineName hot-updates the live machine display name cached on TunnelClient.
+func (tc *TunnelClient) SetMachineName(name string) {
+	tc.spMu.Lock()
+	tc.machineName = strings.TrimSpace(name)
+	tc.spMu.Unlock()
+}
+
+// MachineName returns the current machine display name safely.
+func (tc *TunnelClient) MachineName() string {
+	tc.spMu.RLock()
+	n := tc.machineName
+	tc.spMu.RUnlock()
+	if n != "" {
+		return n
+	}
+	if tc.cfg != nil {
+		return tc.cfg.MachineName
+	}
+	return ""
 }
 
 // hubHTTPClient returns a dedicated HTTP client for dialing the outbound Hub WSS
@@ -887,7 +929,7 @@ func (tc *TunnelClient) dispatch(ctx context.Context, action string, rawPayload 
 	if res, rpcErr, handled := tc.dispatchTaskHubRead(ctx, action, rawPayload); handled {
 		return res, rpcErr
 	}
-	if res, rpcErr, handled := tc.dispatchMachineRead(action); handled {
+	if res, rpcErr, handled := tc.dispatchMachineRead(action, rawPayload); handled {
 		return res, rpcErr
 	}
 	if res, rpcErr, handled := tc.dispatchAccountsRead(ctx, action, rawPayload); handled {

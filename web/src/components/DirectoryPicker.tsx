@@ -8,13 +8,21 @@ import {
   EyeOff,
   Folder,
   FolderGit2,
+  FolderPlus,
   HardDrive,
   Home,
   Loader2,
   Search,
   X,
 } from "lucide-react";
-import type { HydraClient, DirEntry, DirListResponse } from "@hydra/protocol";
+import {
+  ActionCreateProjectDir,
+  type CreateProjectDirResponse,
+  type DirEntry,
+  type DirListResponse,
+  type HydraClient,
+  type VaultKeyManager,
+} from "@hydra/protocol";
 import { shortenPath } from "../views/sorting.js";
 import { useTranslation } from "../i18n/index.js";
 import {
@@ -31,6 +39,45 @@ interface Props {
   recentPaths: string[];
   onSelectPath: (path: string) => void;
   onClose?: () => void;
+  vault?: VaultKeyManager;
+  onRequestUnlock?: () => void;
+  machineReadOnly?: boolean;
+  allowCreateProject?: boolean;
+  onGitInitWarning?: (warning: string) => void;
+}
+
+const WINDOWS_FS_ROOT_RE = /^[a-zA-Z]:[\\/]?$/;
+const NEW_PROJECT_CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const RESERVED_DIR_NAMES = new Set([".", "..", ".git", ".ssh", ".hydra", ".actrl"]);
+const WINDOWS_RESERVED_DEVICE_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+
+export function isFilesystemRootPath(rawPath: string): boolean {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return false;
+  if (trimmed === "/" || trimmed === "\\") return true;
+  return WINDOWS_FS_ROOT_RE.test(trimmed);
+}
+
+export function validateNewProjectName(rawName: string): "empty" | "invalid" | null {
+  const trimmed = rawName.trim();
+  if (!trimmed) return "empty";
+  if (trimmed.length > 128) return "invalid";
+  if (
+    trimmed.includes("/") ||
+    trimmed.includes("\\") ||
+    trimmed.includes(":") ||
+    trimmed.includes("..") ||
+    NEW_PROJECT_CONTROL_CHAR_RE.test(trimmed)
+  ) {
+    return "invalid";
+  }
+  if (RESERVED_DIR_NAMES.has(trimmed.toLowerCase())) {
+    return "invalid";
+  }
+  if (WINDOWS_RESERVED_DEVICE_RE.test(trimmed)) {
+    return "invalid";
+  }
+  return null;
 }
 
 type BreadcrumbPart = PathBreadcrumb;
@@ -91,6 +138,11 @@ export function DirectoryPicker({
   recentPaths,
   onSelectPath,
   onClose,
+  vault,
+  onRequestUnlock,
+  machineReadOnly = false,
+  allowCreateProject,
+  onGitInitWarning,
 }: Props) {
   const { t } = useTranslation();
   const [currentPath, setCurrentPath] = useState("");
@@ -105,8 +157,18 @@ export function DirectoryPicker({
   const [filter, setFilter] = useState("");
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState("");
+  const [newProjOpen, setNewProjOpen] = useState(false);
+  const [newProjName, setNewProjName] = useState("");
+  const [newProjGit, setNewProjGit] = useState(false);
+  const [creatingProj, setCreatingProj] = useState(false);
+  const [newProjErr, setNewProjErr] = useState("");
+  const [gitInitWarning, setGitInitWarning] = useState("");
 
   const reqSeqRef = useRef(0);
+  const showCreateProjectAction = Boolean(vault) && allowCreateProject !== false;
+  const isAtFsRoot = isFilesystemRootPath(currentPath);
+  const createProjectDisabled =
+    !currentPath || loading || machineReadOnly || isAtFsRoot || Boolean(err);
 
   const loadDir = useCallback(
     async (targetPath: string, hidden: boolean, fallbackToDefault = false) => {
@@ -183,6 +245,12 @@ export function DirectoryPicker({
     setWarningDismissed(false);
     setFilter("");
     setErr("");
+    setNewProjOpen(false);
+    setNewProjName("");
+    setNewProjGit(false);
+    setCreatingProj(false);
+    setNewProjErr("");
+    setGitInitWarning("");
     void loadDir(selectedPath.trim(), showHidden, true);
     return () => {
       reqSeqRef.current += 1;
@@ -209,6 +277,78 @@ export function DirectoryPicker({
   const handlePick = (path: string) => {
     onSelectPath(path);
     onClose?.();
+  };
+
+  const handleCreateProject = async () => {
+    if (!vault || !machineId || !currentPath || creatingProj || createProjectDisabled) {
+      return;
+    }
+    const validationErr = validateNewProjectName(newProjName);
+    if (validationErr === "empty") {
+      setNewProjErr(t("dirPicker.newProjectErrEmpty"));
+      return;
+    }
+    if (validationErr === "invalid") {
+      setNewProjErr(t("dirPicker.newProjectErrInvalid"));
+      return;
+    }
+    if (!vault.isUnlocked()) {
+      setNewProjErr("");
+      onRequestUnlock?.();
+      return;
+    }
+
+    const trimmedName = newProjName.trim();
+    setCreatingProj(true);
+    setNewProjErr("");
+    setGitInitWarning("");
+    try {
+      const env = await vault.signWriteEnvelope(machineId, ActionCreateProjectDir, {
+        parent_path: currentPath,
+        name: trimmedName,
+        init_git: newProjGit,
+      });
+      const resp = await client.rpc<CreateProjectDirResponse>(
+        machineId,
+        ActionCreateProjectDir,
+        env
+      );
+      if (resp.error) {
+        if (resp.error.code === "ERR_CONFLICT") {
+          setNewProjErr(t("dirPicker.newProjectErrConflict"));
+        } else if (
+          resp.error.code === "ERR_NOT_SUPPORTED" ||
+          (resp.error.code === "ERR_BAD_REQUEST" &&
+            /unknown action|not supported/i.test(resp.error.message))
+        ) {
+          setNewProjErr(t("dirPicker.newProjectErrUnsupported"));
+        } else {
+          setNewProjErr(resp.error.message || t("dirPicker.newProjectErrFailed"));
+        }
+        return;
+      }
+      const created = resp.payload;
+      if (!created?.path) {
+        setNewProjErr(t("dirPicker.newProjectErrFailed"));
+        return;
+      }
+      if (created.git_init_error) {
+        const warnMsg = t("dirPicker.newProjectGitInitWarning", {
+          error: created.git_init_error,
+        });
+        setGitInitWarning(warnMsg);
+        onGitInitWarning?.(warnMsg);
+      }
+      setNewProjOpen(false);
+      setNewProjName("");
+      setNewProjGit(false);
+      onSelectPath(created.path);
+      onClose?.();
+    } catch (e) {
+      setNewProjErr(e instanceof Error ? e.message : t("dirPicker.newProjectErrFailed"));
+    } finally {
+      setCreatingProj(false);
+    }
   };
 
   return (
@@ -338,7 +478,145 @@ export function DirectoryPicker({
           {showHidden ? <Eye className="h-3 w-3" /> : <EyeOff className="h-3 w-3" />}
           <span>{t("dirPicker.hidden")}</span>
         </button>
+        {showCreateProjectAction && (
+          <button
+            type="button"
+            data-testid="dir-picker-new-project-btn"
+            disabled={createProjectDisabled}
+            aria-expanded={newProjOpen}
+            title={
+              machineReadOnly
+                ? t("dirPicker.newProjectDisabledRO")
+                : isAtFsRoot
+                  ? t("dirPicker.newProjectDisabledRoot")
+                  : t("dirPicker.newProjectBtn")
+            }
+            onClick={() => {
+              setNewProjErr("");
+              setNewProjOpen((o) => !o);
+            }}
+            className={`h-7 px-2 shrink-0 inline-flex items-center gap-1 rounded-md border text-[11px] font-medium disabled:opacity-40 transition ${
+              newProjOpen
+                ? "border-accent-line bg-accent-subtle text-accent-text"
+                : "border-line-subtle bg-surface text-fg-secondary hover:bg-hover hover:text-fg"
+            }`}
+          >
+            <FolderPlus className="h-3 w-3 shrink-0" />
+            <span>{t("dirPicker.newProjectBtn")}</span>
+          </button>
+        )}
       </div>
+
+      {/* Inline + New Project Form */}
+      {showCreateProjectAction && newProjOpen && (
+        <div
+          data-testid="dir-picker-new-project-form"
+          className="px-2.5 py-2.5 border-b border-line-subtle bg-surface-subtle space-y-2"
+        >
+          <div className="text-[11px] text-fg-muted flex items-center gap-1 min-w-0">
+            <span className="shrink-0">{t("dirPicker.newProjectCreateInside")}:</span>
+            <span className="font-mono text-fg-secondary truncate" title={currentPath}>
+              {shortenPath(currentPath)}
+            </span>
+          </div>
+
+          <input
+            type="text"
+            data-testid="dir-picker-new-project-name"
+            aria-label={t("dirPicker.newProjectNameAria")}
+            value={newProjName}
+            disabled={creatingProj}
+            onChange={(e) => {
+              setNewProjName(e.target.value);
+              if (newProjErr) setNewProjErr("");
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                void handleCreateProject();
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                if (!creatingProj) {
+                  setNewProjOpen(false);
+                  setNewProjErr("");
+                }
+              }
+            }}
+            placeholder={t("dirPicker.newProjectNamePlaceholder")}
+            className="w-full rounded-md bg-input border border-line px-2.5 py-1.5 text-xs font-mono text-fg placeholder:text-fg-faint focus:border-accent-line focus:outline-none disabled:opacity-50"
+          />
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="inline-flex items-center gap-1.5 text-[11px] text-fg-secondary cursor-pointer select-none">
+              <input
+                type="checkbox"
+                data-testid="dir-picker-new-project-git"
+                checked={newProjGit}
+                disabled={creatingProj}
+                onChange={(e) => setNewProjGit(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-line-strong bg-input accent-accent"
+              />
+              <span>{t("dirPicker.newProjectInitGit")}</span>
+            </label>
+
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={creatingProj}
+                onClick={() => {
+                  setNewProjOpen(false);
+                  setNewProjErr("");
+                }}
+                className="h-7 rounded-md border border-line bg-surface hover:bg-hover px-2.5 text-[11px] text-fg-secondary disabled:opacity-40 transition"
+              >
+                {t("common.cancel")}
+              </button>
+              <button
+                type="button"
+                data-testid="dir-picker-new-project-submit"
+                disabled={creatingProj || createProjectDisabled}
+                onClick={() => void handleCreateProject()}
+                className="h-7 inline-flex items-center gap-1 rounded-md bg-accent hover:bg-accent-hover disabled:opacity-40 px-2.5 text-[11px] font-medium text-accent-fg transition"
+              >
+                {creatingProj && <Loader2 className="h-3 w-3 animate-spin shrink-0" />}
+                <span>
+                  {creatingProj
+                    ? t("dirPicker.newProjectCreating")
+                    : t("dirPicker.newProjectSubmit")}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          {newProjErr && (
+            <div
+              role="alert"
+              data-testid="dir-picker-new-project-error"
+              className="rounded-md border border-danger-line bg-danger-subtle px-2.5 py-1.5 text-[11px] text-danger break-words"
+            >
+              {newProjErr}
+            </div>
+          )}
+        </div>
+      )}
+
+      {gitInitWarning && (
+        <div
+          role="status"
+          data-testid="dir-picker-git-init-warning"
+          className="px-2.5 py-1.5 border-b border-warning-line bg-warning-subtle text-[11px] text-warning flex items-center justify-between gap-2"
+        >
+          <span className="break-words">{gitInitWarning}</span>
+          <button
+            type="button"
+            onClick={() => setGitInitWarning("")}
+            aria-label={t("common.dismiss")}
+            className="h-5 w-5 inline-flex items-center justify-center rounded hover:bg-hover shrink-0"
+          >
+            <X className="h-3 w-3" />
+          </button>
+        </div>
+      )}
 
       {/* Folder List */}
       <div className="max-h-52 overflow-y-auto divide-y divide-line-subtle">

@@ -24,7 +24,7 @@ func (m *Manager) EvaluateCronTriggers(ctx context.Context, now time.Time) int {
 		if err != nil {
 			continue
 		}
-		rep := ValidateRegistry(reg, m.cfg)
+		rep := ValidateRegistry(reg, m.currentConfig())
 		for _, bot := range reg.Bots {
 			if len(bot.Triggers) == 0 || rep.BotErrs[bot.ID] != "" {
 				continue
@@ -166,7 +166,7 @@ func (m *Manager) ListTasks(ctx context.Context, req protocol.ListTasksRequest) 
 		items = append(items, s)
 	}
 	return &protocol.ListTasksResponse{
-		MachineID: m.cfg.MachineID,
+		MachineID: m.currentConfig().MachineID,
 		Tasks:     items,
 		OpenAsks:  askItems,
 	}, nil
@@ -232,7 +232,7 @@ func (m *Manager) GetTaskDetail(ctx context.Context, taskID string) (*protocol.T
 	ts.OpenAskCount = openCount
 	ts.WaitingReason = wrr.resolve(ctx, *task)
 	return &protocol.TaskDetailResponse{
-		MachineID:       m.cfg.MachineID,
+		MachineID:       m.currentConfig().MachineID,
 		Task:            ts,
 		Fields:          task.Fields,
 		BodyMD:          task.BodyMD,
@@ -255,7 +255,7 @@ func (m *Manager) ListWorktrees(ctx context.Context, projectRoot string) (*proto
 		return nil, err
 	}
 	return &protocol.ListWorktreesResponse{
-		MachineID: m.cfg.MachineID,
+		MachineID: m.currentConfig().MachineID,
 		Worktrees: recs,
 	}, nil
 }
@@ -291,7 +291,7 @@ func (m *Manager) GetTaskMetrics(ctx context.Context, req protocol.GetTaskMetric
 			proj = canon
 		}
 	}
-	return m.store.GetMetrics(ctx, m.cfg.MachineID, proj, req.WindowHours)
+	return m.store.GetMetrics(ctx, m.currentConfig().MachineID, proj, req.WindowHours)
 }
 
 func (m *Manager) ArchiveTasks(ctx context.Context, req protocol.ArchiveTasksRequest) (*protocol.ArchiveTasksResponse, error) {
@@ -360,8 +360,8 @@ func (m *Manager) emitAskOpened(t Task, a TaskAsk, notify bool) {
 		projName = filepath.Base(t.ProjectRoot)
 	}
 	m.emitEvent(protocol.EventTaskAskOpened, protocol.TaskAskOpenedEvent{
-		MachineID:   m.cfg.MachineID,
-		MachineName: m.cfg.MachineName,
+		MachineID:   m.currentConfig().MachineID,
+		MachineName: m.currentConfig().MachineName,
 		ProjectName: projName,
 		TaskTitle:   t.Title,
 		Ask:         toProtocolAsk(a),

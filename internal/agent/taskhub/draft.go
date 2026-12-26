@@ -102,15 +102,15 @@ func (m *Manager) pickDraftCLI(requested string) string {
 	if cli != "" {
 		return cli
 	}
-	if m.cfg != nil && len(m.cfg.EnabledCLIs) > 0 {
+	if m.currentConfig() != nil && len(m.currentConfig().EnabledCLIs) > 0 {
 		for _, pref := range []string{"agy", "codex"} {
-			for _, c := range m.cfg.EnabledCLIs {
+			for _, c := range m.currentConfig().EnabledCLIs {
 				if strings.TrimSpace(c) == pref {
 					return pref
 				}
 			}
 		}
-		for _, c := range m.cfg.EnabledCLIs {
+		for _, c := range m.currentConfig().EnabledCLIs {
 			if t := strings.TrimSpace(c); t != "" {
 				return t
 			}
@@ -137,9 +137,9 @@ func (m *Manager) validateDraftRuntime(cli, model, effort string) *protocol.RPCE
 		}
 		return nil
 	}
-	if m.cfg != nil && len(m.cfg.EnabledCLIs) > 0 {
+	if m.currentConfig() != nil && len(m.currentConfig().EnabledCLIs) > 0 {
 		allowed := false
-		for _, c := range m.cfg.EnabledCLIs {
+		for _, c := range m.currentConfig().EnabledCLIs {
 			if strings.TrimSpace(c) == cli {
 				allowed = true
 				break
@@ -208,7 +208,7 @@ func (m *Manager) StartTaskHubDraft(_ context.Context, req protocol.StartTaskHub
 	now := m.nowFunc().Unix()
 	job := protocol.TaskHubDraftJob{
 		JobID:       jobID,
-		MachineID:   m.cfg.MachineID,
+		MachineID:   m.currentConfig().MachineID,
 		Mode:        mode,
 		ScopeRoot:   canonScope,
 		ProjectName: projectName,
@@ -286,7 +286,7 @@ func (m *Manager) ListTaskHubDrafts(_ context.Context, req protocol.ListTaskHubD
 		return jobs[i].JobID > jobs[j].JobID
 	})
 	return &protocol.ListTaskHubDraftsResponse{
-		MachineID: m.cfg.MachineID,
+		MachineID: m.currentConfig().MachineID,
 		Jobs:      jobs,
 	}, nil
 }
@@ -306,7 +306,7 @@ func (m *Manager) GetTaskHubDraft(_ context.Context, jobID string) (*protocol.Ge
 	full := cloneTaskHubDraftJob(rec.job, true)
 	m.mu.Unlock()
 	return &protocol.GetTaskHubDraftResponse{
-		MachineID: m.cfg.MachineID,
+		MachineID: m.currentConfig().MachineID,
 		Job:       full,
 	}, nil
 }
@@ -826,7 +826,7 @@ func populateDraftSummaryMetadata(job *protocol.TaskHubDraftJob, preview *protoc
 func (m *Manager) emitDraftJobEvent(job protocol.TaskHubDraftJob, removed bool) {
 	light := cloneTaskHubDraftJob(job, false)
 	m.emitEvent(protocol.EventTaskHubDraftJobUpdated, protocol.TaskHubDraftJobEvent{
-		MachineID: m.cfg.MachineID,
+		MachineID: m.currentConfig().MachineID,
 		Job:       light,
 		Removed:   removed,
 	})

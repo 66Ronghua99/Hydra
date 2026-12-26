@@ -3,6 +3,7 @@ import {
   EventCoworkerDraftJobUpdated,
   EventCoworkerRosterUpdated,
   EventCoworkerSetupSessionUpdated,
+  EventMachineConfigUpdated,
   EventTaskAskOpened,
   EventTaskHubDraftJobUpdated,
   EventWorkroomMemberStatus,
@@ -24,6 +25,7 @@ import {
   isCoworkerOrWorkroomEvent,
   isFullSessionSummary,
   mergeMachineCapabilities,
+  reduceMachineConfigUpdated,
   reduceMachineStatus,
   reduceSessionRebound,
   reduceSessionUpdated,
@@ -208,6 +210,70 @@ describe("reduceMachineStatus", () => {
     expect(modeRes.handled).toBe(true);
     expect(modeRes.cameOnline).toBe(false);
     expect(modeRes.next[0]?.mode).toBe("readonly");
+
+    const renameRes = reduceMachineStatus(prev, "m-1", {
+      online: true,
+      mode: "control",
+      name: "  Studio Mac M4  ",
+    });
+    expect(renameRes.handled).toBe(true);
+    expect(renameRes.cameOnline).toBe(false);
+    expect(renameRes.next[0]?.name).toBe("Studio Mac M4");
+  });
+
+  it("updates machine name in place on machine.config_updated without refreshing sessions", () => {
+    const prev = [makeMachine({ machine_id: "m-1", name: "mac-mini" })];
+    const res = reduceMachineConfigUpdated(prev, "m-1", {
+      machine_id: "m-1",
+      machine_name: "Mac Studio",
+      allowed_roots: ["/srv/work"],
+      enabled_clis: ["codex", "agy"],
+      unrestricted_root_warning: false,
+    });
+    expect(res.handled).toBe(true);
+    expect(res.next[0]?.name).toBe("Mac Studio");
+
+    // Identical name preserves exact array reference (zero unnecessary re-renders)
+    const noop = reduceMachineConfigUpdated(res.next, "m-1", {
+      machine_id: "m-1",
+      machine_name: "Mac Studio",
+    });
+    expect(noop.handled).toBe(true);
+    expect(noop.next).toBe(res.next);
+
+    // WS session handler routes machine.config_updated without triggering scheduleRefresh
+    let wsOnEvent: ((frame: WireFrame) => void) | null = null;
+    const scheduleRefresh = vi.fn();
+    const applyMachineConfigUpdatedEvent = vi.fn();
+    const stop = startFleetSyncSession({
+      client: {
+        loadCachedSnapshot: vi.fn().mockResolvedValue(null),
+        connectWS: vi.fn((onEvent: (frame: WireFrame) => void) => {
+          wsOnEvent = onEvent;
+          return vi.fn();
+        }),
+      },
+      getSessions: () => ({}),
+      applyCachedSnapshot: vi.fn(),
+      refreshAll: vi.fn().mockResolvedValue(undefined),
+      scheduleRefresh,
+      incrementSyncGeneration: vi.fn(),
+      applySessionUpdatedEvent: vi.fn().mockReturnValue(false),
+      applyMachineStatusEvent: vi.fn().mockReturnValue(false),
+      applyMachineConfigUpdatedEvent,
+      applySessionQueueUpdatedEvent: vi.fn(),
+      handleSessionRebound: vi.fn(),
+      onStopCleanup: vi.fn(),
+    });
+    wsOnEvent!({
+      type: "event",
+      action: EventMachineConfigUpdated,
+      machine_id: "m-1",
+      payload: { machine_id: "m-1", machine_name: "Mac Studio" },
+    });
+    expect(applyMachineConfigUpdatedEvent).toHaveBeenCalledTimes(1);
+    expect(scheduleRefresh).not.toHaveBeenCalled();
+    stop();
   });
 
   it("rejects invalid payloads or missing machine IDs without mutating state", () => {

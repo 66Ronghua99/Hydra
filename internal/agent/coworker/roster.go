@@ -77,6 +77,16 @@ func NewRoster(globalDir string, store *Store, policy *fspolicy.Policy) *Roster 
 	}
 }
 
+// UpdatePolicy hot-swaps the filesystem policy enforced for repo-local scope roots.
+func (r *Roster) UpdatePolicy(p *fspolicy.Policy) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.policy = p
+	r.mu.Unlock()
+}
+
 // GlobalDir returns the base global Hydra directory (e.g. ~/.hydra).
 func (r *Roster) GlobalDir() string {
 	return r.globalDir

@@ -31,7 +31,7 @@ func (m *Manager) bindLocalTmuxPanes(
 		if usedPane[p.PaneID] ||
 			p.CurrentCommand != adapter.BinaryName() ||
 			strings.TrimSpace(p.CurrentPath) == "" ||
-			!adapters.IsProjectPathAllowed(p.CurrentPath, m.cfg.AllowedRoots) {
+			!adapters.IsProjectPathAllowed(p.CurrentPath, m.currentConfig().AllowedRoots) {
 			continue
 		}
 		if p.BoundSessionID != "" {
@@ -62,7 +62,7 @@ func (m *Manager) bindLocalTmuxPanes(
 			p.BoundSessionID != "" ||
 			p.CurrentCommand != adapter.BinaryName() ||
 			strings.TrimSpace(p.CurrentPath) == "" ||
-			!adapters.IsProjectPathAllowed(p.CurrentPath, m.cfg.AllowedRoots) {
+			!adapters.IsProjectPathAllowed(p.CurrentPath, m.currentConfig().AllowedRoots) {
 			continue
 		}
 		bestIdx := -1
@@ -127,7 +127,7 @@ func (m *Manager) verifyLiveTmuxPane(ctx context.Context, adapter adapters.Agent
 		if p.CurrentCommand != adapter.BinaryName() {
 			return false, false
 		}
-		if strings.TrimSpace(p.CurrentPath) == "" || !adapters.IsProjectPathAllowed(p.CurrentPath, m.cfg.AllowedRoots) {
+		if strings.TrimSpace(p.CurrentPath) == "" || !adapters.IsProjectPathAllowed(p.CurrentPath, m.currentConfig().AllowedRoots) {
 			return false, true
 		}
 		if !samePath(p.CurrentPath, cs.rec.ProjectPath) {

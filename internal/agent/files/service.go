@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/fspolicy"
@@ -67,8 +68,45 @@ func isDefaultIgnoredDir(name string) bool {
 
 type Service struct {
 	guard                *guard.Guard
-	policy               *fspolicy.Policy
+	policy               *fspolicy.Policy // optional static policy fallback when guard is nil (e.g. unit tests)
+	secretGlobs          []string
+	policyMu             sync.RWMutex
+	basePolicy           *fspolicy.Policy
+	derivedPolicy        *fspolicy.Policy
 	workroomRootResolver func(resolvedPath string) (string, bool)
+}
+
+func (s *Service) activePolicy() *fspolicy.Policy {
+	if s == nil {
+		return nil
+	}
+	if s.guard == nil {
+		return s.policy
+	}
+	cur := s.guard.FSPolicy()
+	if cur == nil {
+		return s.policy
+	}
+	s.policyMu.RLock()
+	if cur == s.basePolicy && s.derivedPolicy != nil {
+		p := s.derivedPolicy
+		s.policyMu.RUnlock()
+		return p
+	}
+	s.policyMu.RUnlock()
+
+	s.policyMu.Lock()
+	defer s.policyMu.Unlock()
+	if cur == s.basePolicy && s.derivedPolicy != nil {
+		return s.derivedPolicy
+	}
+	derived := cur
+	if len(s.secretGlobs) > 0 {
+		derived = cur.WithExtraSecretGlobs(s.secretGlobs)
+	}
+	s.basePolicy = cur
+	s.derivedPolicy = derived
+	return derived
 }
 
 // SetWorkroomRootResolver registers an optional resolver that allows read-only
@@ -78,7 +116,8 @@ func (s *Service) SetWorkroomRootResolver(fn func(resolvedPath string) (string, 
 }
 
 func (s *Service) resolveWorkroomRoot(target string) (string, bool) {
-	if s.workroomRootResolver == nil || s.policy == nil {
+	policy := s.activePolicy()
+	if s.workroomRootResolver == nil || policy == nil {
 		return "", false
 	}
 	trimmed := strings.TrimSpace(target)
@@ -100,17 +139,18 @@ func (s *Service) resolveWorkroomRoot(target string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	if !s.policy.IsManagedRootIngressAllowed(cleanTarget, workroomRoot) {
+	if !policy.IsManagedRootIngressAllowed(cleanTarget, workroomRoot) {
 		return "", false
 	}
 	return workroomRoot, true
 }
 
 func (s *Service) isPathAllowed(target string) bool {
-	if s.policy == nil {
+	policy := s.activePolicy()
+	if policy == nil {
 		return false
 	}
-	if s.policy.IsPathAllowed(target) {
+	if policy.IsPathAllowed(target) {
 		return true
 	}
 	_, ok := s.resolveWorkroomRoot(target)
@@ -118,24 +158,28 @@ func (s *Service) isPathAllowed(target string) bool {
 }
 
 func NewService(g *guard.Guard, secretGlobs []string) *Service {
-	var policy *fspolicy.Policy
+	globs := append([]string(nil), secretGlobs...)
+	var base, derived *fspolicy.Policy
 	if g != nil {
 		if p := g.FSPolicy(); p != nil {
-			if len(secretGlobs) > 0 {
-				policy = p.WithExtraSecretGlobs(secretGlobs)
+			base = p
+			if len(globs) > 0 {
+				derived = p.WithExtraSecretGlobs(globs)
 			} else {
-				policy = p
+				derived = p
 			}
 		}
 	}
 	return &Service{
-		guard:  g,
-		policy: policy,
+		guard:         g,
+		secretGlobs:   globs,
+		basePolicy:    base,
+		derivedPolicy: derived,
 	}
 }
 
 func (s *Service) resolveSafePath(projectPath, target string) (string, string, *protocol.RPCError) {
-	if s.guard == nil || s.policy == nil {
+	if s.guard == nil || s.activePolicy() == nil {
 		return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "guard not configured"}
 	}
 	trimmedProject := strings.TrimSpace(projectPath)
@@ -177,10 +221,10 @@ func (s *Service) resolveSafePath(projectPath, target string) (string, string, *
 	}
 	workroomRoot, isWorkroomProj := s.resolveWorkroomRoot(projReal)
 	if isWorkroomProj {
-		if !s.policy.IsManagedRootIngressAllowed(absProj, workroomRoot) {
+		if !s.activePolicy().IsManagedRootIngressAllowed(absProj, workroomRoot) {
 			return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "accessing sensitive paths is blocked"}
 		}
-		if s.policy.IsHostHardDeniedWithinManagedRoot(projReal, workroomRoot) {
+		if s.activePolicy().IsHostHardDeniedWithinManagedRoot(projReal, workroomRoot) {
 			return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "accessing sensitive paths is blocked"}
 		}
 		matchedRoot = workroomRoot
@@ -221,10 +265,10 @@ func (s *Service) resolveSafePath(projectPath, target string) (string, string, *
 		}
 	}
 	if isWorkroomProj {
-		if s.policy.IsHostHardDeniedWithinManagedRoot(candidate, workroomRoot) {
+		if s.activePolicy().IsHostHardDeniedWithinManagedRoot(candidate, workroomRoot) {
 			return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "accessing sensitive paths is blocked"}
 		}
-	} else if s.policy.IsHostHardDenied(candidate) {
+	} else if s.activePolicy().IsHostHardDenied(candidate) {
 		return "", "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "accessing sensitive paths is blocked"}
 	}
 
@@ -273,11 +317,11 @@ func isWithinDirWithCase(path, dir string, caseInsensitive bool) bool {
 }
 
 func (s *Service) matchingAllowedRoot(resolved string) (string, bool) {
-	if s.policy == nil {
+	if s.activePolicy() == nil {
 		return "", false
 	}
 	best := ""
-	for _, root := range s.policy.AllowedRoots() {
+	for _, root := range s.activePolicy().AllowedRoots() {
 		if isWithinDir(resolved, root) && len(root) > len(best) {
 			best = root
 		}
@@ -327,7 +371,7 @@ func (s *Service) hasSecretProjectPath(absProj, projReal, matchedRoot string) bo
 }
 
 func (s *Service) isSecretName(name string) bool {
-	if s.policy == nil {
+	if s.activePolicy() == nil {
 		return true
 	}
 	if name == "" || name == "." || name == ".." {
@@ -337,14 +381,14 @@ func (s *Service) isSecretName(name string) bool {
 	if base == "" || base == "." || base == ".." || base == string(filepath.Separator) {
 		return false
 	}
-	if s.policy.IsSecretPath(base) || s.policy.IsSecretPath(strings.ToLower(base)) {
+	if s.activePolicy().IsSecretPath(base) || s.activePolicy().IsSecretPath(strings.ToLower(base)) {
 		return true
 	}
 	return fspolicy.IsSensitiveDirName(base)
 }
 
 func (s *Service) hasSecretSegment(relPath string) bool {
-	if s.policy == nil {
+	if s.activePolicy() == nil {
 		return true
 	}
 	if relPath == "" || relPath == "." {
@@ -352,7 +396,7 @@ func (s *Service) hasSecretSegment(relPath string) bool {
 	}
 	normalized := filepath.ToSlash(relPath)
 	lowerNorm := strings.ToLower(normalized)
-	if s.policy.IsSecretPath(normalized) || s.policy.IsSecretPath(lowerNorm) {
+	if s.activePolicy().IsSecretPath(normalized) || s.activePolicy().IsSecretPath(lowerNorm) {
 		return true
 	}
 	for _, sub := range fspolicy.DefaultDeniedSubpaths() {
@@ -377,14 +421,14 @@ func (s *Service) hasSecretSegment(relPath string) bool {
 // isSecretTarget checks BOTH the requested path segments/basename and the
 // symlink-resolved path segments/basename within the project against fspolicy.
 func (s *Service) isSecretTarget(projectPath, projReal, reqPath, realTarget string) bool {
-	if s.policy == nil {
+	if s.activePolicy() == nil {
 		return true
 	}
 	if workroomRoot, ok := s.resolveWorkroomRoot(projReal); ok {
-		if s.policy.IsSecretFileWithinManagedRoot(realTarget, projReal, workroomRoot) {
+		if s.activePolicy().IsSecretFileWithinManagedRoot(realTarget, projReal, workroomRoot) {
 			return true
 		}
-	} else if s.policy.IsSecretFile(realTarget, projReal) {
+	} else if s.activePolicy().IsSecretFile(realTarget, projReal) {
 		return true
 	}
 	relReal, err := filepath.Rel(projReal, realTarget)
@@ -570,7 +614,7 @@ func (s *Service) ListTree(projectPath, relDir string, includeIgnored bool) ([]p
 	// Precompute managed workroom root, hard-deny relevance, and slash-normalized relative
 	// prefix once per directory listing (dirRoot was already verified step-by-step under projReal).
 	workroomRoot, isWorkroomProj := s.resolveWorkroomRoot(projReal)
-	checkChildHardDeny := s.policy.HasRelevantChildHardDeny(dirReal, workroomRoot)
+	checkChildHardDeny := s.activePolicy().HasRelevantChildHardDeny(dirReal, workroomRoot)
 	relPrefix := ""
 	if relDirClean != "." && relDirClean != "" {
 		relPrefix = filepath.ToSlash(relDirClean) + "/"
@@ -593,7 +637,7 @@ func (s *Service) ListTree(projectPath, relDir string, includeIgnored bool) ([]p
 		}
 		// Always block secret names and multi-segment secret paths (e.g. .git/config)
 		// even when includeIgnored=true.
-		if s.policy.IsSecretPath(entryRel) {
+		if s.activePolicy().IsSecretPath(entryRel) {
 			continue
 		}
 
@@ -605,10 +649,10 @@ func (s *Service) ListTree(projectPath, relDir string, includeIgnored bool) ([]p
 			if checkChildHardDeny {
 				full := dirPrefix + name
 				if isWorkroomProj {
-					if s.policy.IsHostHardDeniedCanonicalWithinManagedRoot(full, workroomRoot) {
+					if s.activePolicy().IsHostHardDeniedCanonicalWithinManagedRoot(full, workroomRoot) {
 						continue
 					}
-				} else if s.policy.IsHostHardDeniedCanonical(full) {
+				} else if s.activePolicy().IsHostHardDeniedCanonical(full) {
 					continue
 				}
 			}
@@ -720,10 +764,10 @@ func compareFoldFast(a, b string) int {
 // It is strictly read-only, enforces ControlGuard allowlists and sensitive-path
 // denylists across symlinks, and never returns file contents.
 func (s *Service) ListDirs(reqPath string, showHidden bool) (*protocol.DirListResponse, *protocol.RPCError) {
-	if s.guard == nil || s.policy == nil {
+	if s.guard == nil || s.activePolicy() == nil {
 		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "guard not configured"}
 	}
-	allowedRoots := s.policy.AllowedRoots()
+	allowedRoots := s.activePolicy().AllowedRoots()
 	if len(allowedRoots) == 0 {
 		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "no allowed roots configured"}
 	}
@@ -800,7 +844,7 @@ func (s *Service) ListDirs(reqPath string, showHidden bool) (*protocol.DirListRe
 		full := filepath.Join(dirReal, name)
 		var entryReal string
 		if isSymlink {
-			if s.policy.IsHostHardDenied(full) {
+			if s.activePolicy().IsHostHardDenied(full) {
 				continue
 			}
 			resolved, err := filepath.EvalSymlinks(full)
@@ -815,7 +859,7 @@ func (s *Service) ListDirs(reqPath string, showHidden bool) (*protocol.DirListRe
 		} else {
 			entryReal = full
 		}
-		if !s.policy.IsPathAllowed(entryReal) {
+		if !s.activePolicy().IsPathAllowed(entryReal) {
 			continue
 		}
 		matchedRoot, ok := s.matchingAllowedRoot(entryReal)
@@ -859,7 +903,7 @@ func (s *Service) ListDirs(reqPath string, showHidden bool) (*protocol.DirListRe
 		AllowedRoots:            allowedRoots,
 		Entries:                 out,
 		Truncated:               truncated,
-		UnrestrictedRootWarning: s.policy.HasUnrestrictedRoot(),
+		UnrestrictedRootWarning: s.activePolicy().HasUnrestrictedRoot(),
 	}, nil
 }
 
@@ -876,7 +920,7 @@ func (s *Service) resolveAllowedHomeDir() string {
 }
 
 func (s *Service) resolveBrowsableDir(target string) (string, *protocol.RPCError) {
-	if s.policy == nil {
+	if s.activePolicy() == nil {
 		return "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "guard not configured"}
 	}
 	trimmed := strings.TrimSpace(target)
@@ -888,7 +932,7 @@ func (s *Service) resolveBrowsableDir(target string) (string, *protocol.RPCError
 		return "", &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid directory path"}
 	}
 	absTarget = filepath.Clean(absTarget)
-	if s.policy.IsHostHardDenied(absTarget) {
+	if s.activePolicy().IsHostHardDenied(absTarget) {
 		return "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "accessing sensitive directory is blocked"}
 	}
 	dirReal, err := filepath.EvalSymlinks(absTarget)
@@ -902,7 +946,7 @@ func (s *Service) resolveBrowsableDir(target string) (string, *protocol.RPCError
 		return "", &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid directory path"}
 	}
 	dirReal = filepath.Clean(dirReal)
-	if !s.policy.IsPathAllowed(dirReal) {
+	if !s.activePolicy().IsPathAllowed(dirReal) {
 		return "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "directory outside allowed roots or blocked"}
 	}
 	matchedRoot, ok := s.matchingAllowedRoot(dirReal)
@@ -1702,7 +1746,7 @@ func (s *Service) GitDiff(ctx context.Context, projectPath string) (*protocol.Gi
 }
 
 func (s *Service) gitExcludePathspecs() []string {
-	secretGlobs := s.policy.SecretDenyGlobs()
+	secretGlobs := s.activePolicy().SecretDenyGlobs()
 	deniedDirs := fspolicy.DefaultDeniedDirNames()
 	deniedSubpaths := fspolicy.DefaultDeniedSubpaths()
 	specs := make([]string, 0, (len(secretGlobs)+len(deniedDirs)+len(deniedSubpaths))*4)
@@ -1813,9 +1857,9 @@ func (s *Service) runGitBounded(ctx context.Context, dir string, maxBytes int, a
 		err error
 	)
 	if workroomRoot, ok := s.resolveWorkroomRoot(dir); ok {
-		cmd, err = s.policy.SafeGitCommandWithinManagedRoot(ctx, dir, workroomRoot, nil, args...)
+		cmd, err = s.activePolicy().SafeGitCommandWithinManagedRoot(ctx, dir, workroomRoot, nil, args...)
 	} else {
-		cmd, err = s.policy.SafeGitCommand(ctx, dir, nil, args...)
+		cmd, err = s.activePolicy().SafeGitCommand(ctx, dir, nil, args...)
 	}
 	if err != nil {
 		return nil, false, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: fmt.Sprintf("git repository rejected: %v", err)}

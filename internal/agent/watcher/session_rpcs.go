@@ -47,10 +47,10 @@ func (m *Manager) ListSessions(ctx context.Context) ([]protocol.SessionSummary, 
 				if seen[k] || strings.TrimSpace(st.SeededProjectPath) == "" {
 					continue
 				}
-				if _, ok := m.adapters[st.AgentType]; !ok {
+				if _, ok := m.enabledAdapters()[st.AgentType]; !ok {
 					continue
 				}
-				if !adapters.IsProjectPathAllowed(st.SeededProjectPath, m.cfg.AllowedRoots) {
+				if !adapters.IsProjectPathAllowed(st.SeededProjectPath, m.currentConfig().AllowedRoots) {
 					continue
 				}
 				snaps = append(snaps, m.syntheticCachedSession(st))
@@ -145,7 +145,7 @@ func (m *Manager) ReadMessages(ctx context.Context, agentType, sessionID string,
 		return nil, fmt.Errorf("%s", rpcErr.Message)
 	}
 	if strings.TrimSpace(cs.rec.FilePath) != "" {
-		adapter := m.adapters[agentType]
+		adapter := m.enabledAdapters()[agentType]
 		if !adapters.IsUnderAnyRoot(cs.rec.FilePath, adapter.WatchRoots()) {
 			return nil, fmt.Errorf("session transcript path outside watch roots")
 		}
@@ -193,12 +193,12 @@ func (m *Manager) ReadMessages(ctx context.Context, agentType, sessionID string,
 }
 
 func (m *Manager) GetCLICatalog(ctx context.Context, agentType, projectPath string) (*protocol.CLICatalog, *protocol.RPCError) {
-	if _, ok := m.adapters[agentType]; !ok {
+	if _, ok := m.enabledAdapters()[agentType]; !ok {
 		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "adapter not enabled"}
 	}
 	rt := m.runtimeMgr()
 	if rt == nil {
-		policy := m.cfg.CLIPolicies[agentType]
+		policy := m.currentConfig().CLIPolicies[agentType]
 		return &protocol.CLICatalog{
 			AgentType:         agentType,
 			NativeSupported:   false,
@@ -235,7 +235,7 @@ func (m *Manager) GetSessionLiveState(ctx context.Context, agentType, sessionID 
 	key := m.runs.Key(agentType, sessionID)
 	diskErrDismissed := st != nil && !m.hasNativeError(key) && isErrorDismissed(cs.rec.LastErrorAt, cs.rec.UpdatedAt, st.DismissedErrorAt)
 	if rt == nil {
-		policy := m.cfg.CLIPolicies[agentType]
+		policy := m.currentConfig().CLIPolicies[agentType]
 		status := cs.rec.Status
 		lastErr := cs.rec.LastError
 		lastErrAt := cs.rec.LastErrorAt
@@ -329,7 +329,7 @@ func (m *Manager) SetSessionConfig(ctx context.Context, agentType, sessionID, pr
 }
 
 func (m *Manager) RespondInteraction(ctx context.Context, agentType, sessionID string, resp runtime.InteractionResponse) *protocol.RPCError {
-	if _, ok := m.adapters[agentType]; !ok {
+	if _, ok := m.enabledAdapters()[agentType]; !ok {
 		return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "adapter not enabled"}
 	}
 	rt := m.runtimeMgr()
@@ -341,7 +341,7 @@ func (m *Manager) RespondInteraction(ctx context.Context, agentType, sessionID s
 
 func (m *Manager) TakeoverNative(ctx context.Context, agentType, sessionID, projectPath string) (*protocol.SessionSummary, *protocol.RPCError) {
 	m.invalidateTmuxCache()
-	if _, ok := m.adapters[agentType]; !ok {
+	if _, ok := m.enabledAdapters()[agentType]; !ok {
 		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "adapter not enabled"}
 	}
 	rt := m.runtimeMgr()
@@ -362,7 +362,7 @@ func (m *Manager) TakeoverNative(ctx context.Context, agentType, sessionID, proj
 	if effectivePath == "" {
 		effectivePath = projectPath
 	}
-	if strings.TrimSpace(effectivePath) == "" || !adapters.IsProjectPathAllowed(effectivePath, m.cfg.AllowedRoots) {
+	if strings.TrimSpace(effectivePath) == "" || !adapters.IsProjectPathAllowed(effectivePath, m.currentConfig().AllowedRoots) {
 		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "session project path outside allowed_roots"}
 	}
 
@@ -515,7 +515,7 @@ func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, text str
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
-	adapter := m.adapters[agentType]
+	adapter := m.enabledAdapters()[agentType]
 	busyErr := m.checkSessionIdle(agentType, sessionID, cs)
 	queueEligible := m.isPromptQueueEligible(agentType, cs, st)
 	if busyErr != nil {
@@ -602,7 +602,7 @@ func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, text str
 	}
 	cmd, err := adapter.RunFollowUp(runCtx, cs.rec, text, adapters.PromptOptions{
 		PermissionMode: permMode,
-		Policy:         m.cfg.CLIPolicies[agentType],
+		Policy:         m.currentConfig().CLIPolicies[agentType],
 	})
 	if err != nil {
 		return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
@@ -650,7 +650,7 @@ func (m *Manager) markSessionRunning(ctx context.Context, key string) {
 
 func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath, text string, attachments []protocol.PromptAttachment, patch runtime.ConfigPatch) (*protocol.SessionSummary, *protocol.RPCError) {
 	m.invalidateTmuxCache()
-	adapter, ok := m.adapters[agentType]
+	adapter, ok := m.enabledAdapters()[agentType]
 	if !ok {
 		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "adapter not enabled"}
 	}
@@ -661,7 +661,7 @@ func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath, tex
 	if !filepath.IsAbs(projectPath) {
 		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "project_path must be absolute"}
 	}
-	if !adapters.IsProjectPathAllowed(projectPath, m.cfg.AllowedRoots) {
+	if !adapters.IsProjectPathAllowed(projectPath, m.currentConfig().AllowedRoots) {
 		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "project path outside allowed_roots"}
 	}
 	canonicalPath, evalErr := filepath.EvalSymlinks(filepath.Clean(projectPath))
@@ -675,7 +675,7 @@ func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath, tex
 		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: evalErr.Error()}
 	}
 	canonicalPath = filepath.Clean(canonicalPath)
-	if !adapters.IsProjectPathAllowed(canonicalPath, m.cfg.AllowedRoots) {
+	if !adapters.IsProjectPathAllowed(canonicalPath, m.currentConfig().AllowedRoots) {
 		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "project path outside allowed_roots"}
 	}
 	info, statErr := os.Stat(canonicalPath)
@@ -775,7 +775,7 @@ func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath, tex
 	}
 	cmd, err := adapter.RunNewSession(runCtx, canonicalPath, text, adapters.PromptOptions{
 		PermissionMode: permMode,
-		Policy:         m.cfg.CLIPolicies[agentType],
+		Policy:         m.currentConfig().CLIPolicies[agentType],
 	})
 	if err != nil {
 		return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
@@ -814,7 +814,7 @@ func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath, tex
 		return nil, rpcErr
 	}
 	return &protocol.SessionSummary{
-		MachineID:    m.cfg.MachineID,
+		MachineID:    m.currentConfig().MachineID,
 		AgentType:    agentType,
 		ProjectID:    projectID(canonicalPath),
 		ProjectName:  projectName(canonicalPath),
@@ -849,7 +849,7 @@ func (m *Manager) AbortSession(ctx context.Context, agentType, sessionID string)
 	cs, ok := m.sessions[key]
 	m.mu.RUnlock()
 	if ok && cs.mode == "local_tmux" && cs.paneID != "" && m.tmux != nil {
-		adapter := m.adapters[agentType]
+		adapter := m.enabledAdapters()[agentType]
 		matched, _ := m.verifyLiveTmuxPane(ctx, adapter, cs)
 		if matched {
 			if err := m.tmux.SendQuickKey(ctx, cs.paneID, "C-c"); err != nil {

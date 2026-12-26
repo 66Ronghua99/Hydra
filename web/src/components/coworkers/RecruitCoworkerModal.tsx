@@ -184,6 +184,7 @@ export interface RecruitCoworkerModalProps {
   knownScopes?: ReadonlyArray<CoworkerScopeSummary>;
   defaultScopeRoot?: string;
   initialTab?: RecruitTab;
+  machineReadOnly?: boolean;
   onClose: () => void;
   onCreated: (detail: CoworkerDetail) => void;
   onDraftStarted?: (job: CoworkerDraftJob) => void;
@@ -198,6 +199,7 @@ export function RecruitCoworkerModal({
   knownScopes = [],
   defaultScopeRoot = "",
   initialTab = "ai_draft",
+  machineReadOnly = false,
   onClose,
   onCreated,
   onDraftStarted,
@@ -538,6 +540,9 @@ export function RecruitCoworkerModal({
             scopeMode={scopeMode}
             scopeRoot={scopeRoot}
             knownScopes={knownScopes}
+            vault={vault}
+            onRequestUnlock={onRequestUnlock}
+            machineReadOnly={machineReadOnly}
             coworkerIdPreview={
               tab === "custom"
                 ? slugifyCoworkerId(form.id) || slugifyCoworkerId(form.name) || "<id>"

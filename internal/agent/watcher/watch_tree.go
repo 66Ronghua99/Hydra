@@ -196,7 +196,7 @@ func (m *Manager) runWatchLoop(ctx context.Context, debounceInterval time.Durati
 func (m *Manager) collectWatchRoots() []string {
 	seen := make(map[string]struct{})
 	var roots []string
-	for _, a := range m.adapters {
+	for _, a := range m.enabledAdapters() {
 		for _, r := range a.WatchRoots() {
 			r = strings.TrimSpace(r)
 			if r == "" {
@@ -217,7 +217,7 @@ func (m *Manager) collectWatchRoots() []string {
 func (m *Manager) collectExtraWatchFiles() []string {
 	seen := make(map[string]struct{})
 	var files []string
-	for _, a := range m.adapters {
+	for _, a := range m.enabledAdapters() {
 		provider, ok := a.(adapters.ExtraWatchFilesProvider)
 		if !ok {
 			continue
@@ -314,7 +314,7 @@ func resyncExtraWatchFiles(fw *fsnotify.Watcher, extraFiles []string, watchedDir
 
 func (m *Manager) shouldWatchDir(cleanDir string) bool {
 	matchedAny := false
-	for _, a := range m.adapters {
+	for _, a := range m.enabledAdapters() {
 		for _, rawRoot := range a.WatchRoots() {
 			root := filepath.Clean(strings.TrimSpace(rawRoot))
 			if root == "" {

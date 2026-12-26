@@ -636,6 +636,11 @@ export function NewSessionModal({
                   machineId={machineId}
                   selectedPath={projectPath}
                   recentPaths={recentPaths}
+                  vault={vault}
+                  onRequestUnlock={onRequestUnlock}
+                  machineReadOnly={selectedMachine?.mode === "readonly"}
+                  allowCreateProject={true}
+                  onGitInitWarning={(warn) => setErr(warn)}
                   onSelectPath={(p) => setProjectPath(p)}
                   onClose={() => setPickerOpen(false)}
                 />

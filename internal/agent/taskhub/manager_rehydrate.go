@@ -254,7 +254,7 @@ func (m *Manager) rehydrateSurvivingRuns(ctx context.Context) (map[string]bool, 
 			continue
 		}
 		botSpec := *b
-		eff, polErr := ResolveEffectivePolicy(m.cfg, botSpec, task.PermissionGrant, task.RuntimeOverride)
+		eff, polErr := ResolveEffectivePolicy(m.currentConfig(), botSpec, task.PermissionGrant, task.RuntimeOverride)
 		if polErr != nil || eff.CLI != run.AgentType {
 			closeOrphan()
 			continue

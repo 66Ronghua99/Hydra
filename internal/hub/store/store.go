@@ -671,6 +671,30 @@ func (s *Store) TouchMachine(id string, ts int64) error {
 	return nil
 }
 
+// UpdateMachineName updates the display name of an enrolled, non-revoked machine
+// in the existing machines registry table (Pure Relay: no config/session data stored).
+func (s *Store) UpdateMachineName(id, name string) error {
+	if strings.TrimSpace(id) == "" {
+		return fmt.Errorf("machine id must not be empty")
+	}
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return fmt.Errorf("machine name must not be empty")
+	}
+	res, err := s.db.Exec(`UPDATE machines SET name = ? WHERE id = ? AND revoked = 0`, trimmed, id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("machine not found or revoked: %w", ErrNotFound)
+	}
+	return nil
+}
+
 func (s *Store) RevokeMachine(id string) error {
 	if strings.TrimSpace(id) == "" {
 		return fmt.Errorf("machine id must not be empty")

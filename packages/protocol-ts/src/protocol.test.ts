@@ -25,6 +25,21 @@ import {
   ActionGetCLILoginStatus,
   ActionGetCoworker,
   ActionGetMachineNetworkConfig,
+  ActionGetMachineConfig,
+  ActionDiscoverCLIBinaries,
+  ActionUpdateMachineConfig,
+  ActionCreateProjectDir,
+  ErrConflict,
+  EventMachineConfigUpdated,
+  type GetMachineConfigResponse,
+  type UpdateMachineConfigPayload,
+  type UpdateMachineConfigResponse,
+  type DiscoverCLIBinariesRequest,
+  type DiscoverCLIBinariesResponse,
+  type CreateProjectDirPayload,
+  type CreateProjectDirResponse,
+  type MachineConfigUpdatedEvent,
+  type ErrorCode,
   ActionGetTaskGroupDetail,
   ActionGetWorkroom,
   ActionGetWorkroomMemory,
@@ -4109,5 +4124,152 @@ describe("PR-F2 protocol-ts NDJSON cursor & persistent IDB cache", () => {
     };
     expect(detail.summary.dir_name).toBe("go-lint");
     expect(ev.session?.setup_id).toBe("setup-abcdef012345");
+  });
+
+  it("exports machine config & project dir constants, mirrors Go canonical JSON, and signs with Ed25519", async () => {
+    const conflictCode: ErrorCode = ErrConflict;
+    expect(conflictCode).toBe("ERR_CONFLICT");
+    expect(ActionGetMachineConfig).toBe("get_machine_config");
+    expect(ActionDiscoverCLIBinaries).toBe("discover_cli_binaries");
+    expect(ActionUpdateMachineConfig).toBe("update_machine_config");
+    expect(ActionCreateProjectDir).toBe("create_project_dir");
+    expect(EventMachineConfigUpdated).toBe("machine.config_updated");
+
+    const updPayload: UpdateMachineConfigPayload = {
+      machine_name: "DevBox",
+      allowed_roots: ["/Users/dev/codes"],
+      confirm_broad_root: true,
+      enabled_clis: ["codex", "agy"],
+      cli_policies: {
+        codex: {
+          binary_path: "",
+          default_permission: "default",
+          allow_full_access: false,
+          allowed_models: [],
+        },
+      },
+    };
+    const canonicalUpd = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-mcfg-1",
+        machine_id: "m-01",
+        action: ActionUpdateMachineConfig,
+        issued_at: 1796221200,
+        nonce: "nonce-mcfg-1",
+        payload: updPayload,
+      })
+    );
+    expect(canonicalUpd).toBe(
+      `{"action":"update_machine_config","issued_at":1796221200,"machine_id":"m-01","nonce":"nonce-mcfg-1","payload":{"allowed_roots":["/Users/dev/codes"],"cli_policies":{"codex":{"allow_full_access":false,"allowed_models":[],"binary_path":"","default_permission":"default"}},"confirm_broad_root":true,"enabled_clis":["codex","agy"],"machine_name":"DevBox"},"req_id":"req-mcfg-1"}`
+    );
+
+    const dirPayload: CreateProjectDirPayload = {
+      parent_path: "/Users/dev/codes",
+      name: "new-app",
+      init_git: true,
+    };
+    const canonicalDir = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-pdir-1",
+        machine_id: "m-01",
+        action: ActionCreateProjectDir,
+        issued_at: 1796221201,
+        nonce: "nonce-pdir-1",
+        payload: dirPayload,
+      })
+    );
+    expect(canonicalDir).toBe(
+      `{"action":"create_project_dir","issued_at":1796221201,"machine_id":"m-01","nonce":"nonce-pdir-1","payload":{"init_git":true,"name":"new-app","parent_path":"/Users/dev/codes"},"req_id":"req-pdir-1"}`
+    );
+
+    const vm = new VaultKeyManager();
+    await vm.unlockWithPassphrase(
+      GO_VECTOR_PASSPHRASE,
+      GO_VECTOR_SALT_B64,
+      false,
+      GO_VECTOR_PUBKEY_B64
+    );
+    const pubKey = await crypto.subtle.importKey(
+      "raw",
+      base64ToUint8Array(GO_VECTOR_PUBKEY_B64),
+      { name: "Ed25519" },
+      false,
+      ["verify"]
+    );
+    for (const [action, payload] of [
+      [ActionUpdateMachineConfig, updPayload],
+      [ActionCreateProjectDir, dirPayload],
+    ] as const) {
+      const env = await vm.signWriteEnvelope("m-01", action, payload);
+      const { owner_sig, ...unsigned } = env;
+      const valid = await crypto.subtle.verify(
+        { name: "Ed25519" },
+        pubKey,
+        base64ToUint8Array(owner_sig),
+        new Uint8Array(canonicalWriteBytes(unsigned))
+      );
+      expect(valid).toBe(true);
+    }
+
+    const cfgView: GetMachineConfigResponse = {
+      machine_id: "m-01",
+      machine_name: "DevBox",
+      mode: "control",
+      os: "darwin",
+      home_dir: "/Users/dev",
+      config_path: "/Users/dev/.hydra/config.yaml",
+      allowed_roots: ["/Users/dev/codes"],
+      unrestricted_root_warning: false,
+      enabled_clis: ["codex", "agy"],
+      supported_clis: ["codex", "omp", "kimi-code", "agy"],
+      cli_policies: {
+        codex: {
+          binary_path: "",
+          default_permission: "default",
+          allow_full_access: false,
+          allowed_models: [],
+          disable_native_runtime: false,
+        },
+      },
+    };
+    const updResp: UpdateMachineConfigResponse = {
+      config: cfgView,
+      hot_reloaded: true,
+      backup_created: true,
+    };
+    const discReq: DiscoverCLIBinariesRequest = { cli: "codex" };
+    const discResp: DiscoverCLIBinariesResponse = {
+      os: "darwin",
+      clis: [
+        {
+          cli: "codex",
+          default_binary_name: "codex",
+          configured_binary_path: "",
+          configured_valid: true,
+          auto_resolved_path: "/opt/homebrew/bin/codex",
+          candidates: [
+            { path: "/opt/homebrew/bin/codex", source: "homebrew", is_auto_default: true },
+          ],
+        },
+      ],
+    };
+    const dirResp: CreateProjectDirResponse = {
+      path: "/Users/dev/codes/new-app",
+      name: "new-app",
+      parent_path: "/Users/dev/codes",
+      is_git_repo: true,
+    };
+    const cfgEv: MachineConfigUpdatedEvent = {
+      machine_id: "m-01",
+      machine_name: "DevBox",
+      allowed_roots: ["/Users/dev/codes"],
+      enabled_clis: ["codex", "agy"],
+      unrestricted_root_warning: false,
+    };
+    expect(updResp.hot_reloaded).toBe(true);
+    expect(discReq.cli).toBe("codex");
+    expect(discResp.clis[0].candidates[0].source).toBe("homebrew");
+    expect(dirResp.is_git_repo).toBe(true);
+    expect(cfgEv.machine_name).toBe("DevBox");
   });
 });

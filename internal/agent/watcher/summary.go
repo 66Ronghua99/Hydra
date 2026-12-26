@@ -21,7 +21,7 @@ func (m *Manager) handleTurnCompleted(ctx context.Context, cs cachedSession, st 
 	rec := cs.rec
 	key := m.runs.Key(rec.AgentType, rec.SessionID)
 	snap := m.samplePresence(ctx, cs.paneID, false)
-	decision := presence.EvaluateTurnCompletion(st.LastOrigin, st.Watched, snap, int64(m.cfg.IdleThresholdSec))
+	decision := presence.EvaluateTurnCompletion(st.LastOrigin, st.Watched, snap, int64(m.currentConfig().IdleThresholdSec))
 	if decision == presence.DecisionNotifyNow {
 		m.cancelGraceTimer(key)
 		m.emitTurnCompleted(ctx, rec, true)
@@ -33,7 +33,7 @@ func (m *Manager) handleTurnCompleted(ctx context.Context, cs cachedSession, st 
 		if targetSeq <= 0 {
 			return
 		}
-		grace := time.Duration(m.cfg.GraceWindowSec) * time.Second
+		grace := time.Duration(m.currentConfig().GraceWindowSec) * time.Second
 		if grace <= 0 {
 			grace = 25 * time.Second
 		}
@@ -355,7 +355,7 @@ func (m *Manager) buildSummary(cs cachedSession, st *store.SessionState) protoco
 		title = adapters.TruncatePreview(stripRebindContextEnvelope(title), 60)
 	}
 	return protocol.SessionSummary{
-		MachineID:               m.cfg.MachineID,
+		MachineID:               m.currentConfig().MachineID,
 		AgentType:               cs.rec.AgentType,
 		ProjectID:               projectID(cs.rec.ProjectPath),
 		ProjectName:             projectName(cs.rec.ProjectPath),
@@ -520,8 +520,8 @@ func (m *Manager) emitTurnCompleted(ctx context.Context, rec adapters.SessionRec
 		return
 	}
 	_ = m.emit(ctx, "session.turn_completed", protocol.TurnCompletedEvent{
-		MachineID:   m.cfg.MachineID,
-		MachineName: m.cfg.MachineName,
+		MachineID:   m.currentConfig().MachineID,
+		MachineName: m.currentConfig().MachineName,
 		AgentType:   rec.AgentType,
 		ProjectName: projectName(rec.ProjectPath),
 		SessionID:   rec.SessionID,

@@ -71,13 +71,13 @@ func (m *Manager) buildTaskHubDraftPrompt(req protocol.StartTaskHubDraftRequest)
 		AllowedModels   []string `json:"allowed_models,omitempty"`
 	}
 	var cliHints []cliPolicyHint
-	if m.cfg != nil {
-		for _, c := range m.cfg.EnabledCLIs {
+	if m.currentConfig() != nil {
+		for _, c := range m.currentConfig().EnabledCLIs {
 			c = strings.TrimSpace(c)
 			if c == "" {
 				continue
 			}
-			pol := m.cfg.CLIPolicies[c]
+			pol := m.currentConfig().CLIPolicies[c]
 			cliHints = append(cliHints, cliPolicyHint{
 				CLI:             c,
 				AllowFullAccess: pol.AllowFullAccess,

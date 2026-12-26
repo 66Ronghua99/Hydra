@@ -59,11 +59,14 @@ var builtInExcludeFiles = []string{
 // to provide workspace snapshots, diff previews, and reversible restores for both
 // Git repositories and non-Git directories without touching any project .git folder.
 type Manager struct {
-	rootDir   string
-	cfg       config.EffectiveCheckpointConfig
-	guard     *guard.Guard
-	policy    *fspolicy.Policy
-	gitBinary string
+	rootDir         string
+	cfg             config.EffectiveCheckpointConfig
+	guard           *guard.Guard
+	secretDenyGlobs []string
+	policyMu        sync.RWMutex
+	basePolicy      *fspolicy.Policy
+	derivedPolicy   *fspolicy.Policy
+	gitBinary       string
 
 	mu            sync.Mutex
 	projectLocks  map[string]*sync.Mutex
@@ -71,25 +74,59 @@ type Manager struct {
 }
 
 func NewManager(checkpointsRoot string, cfg config.EffectiveCheckpointConfig, g *guard.Guard, secretDenyGlobs []string) *Manager {
-	var policy *fspolicy.Policy
+	var base, derived *fspolicy.Policy
+	globs := append([]string(nil), secretDenyGlobs...)
 	if g != nil {
 		if p := g.FSPolicy(); p != nil {
-			if len(secretDenyGlobs) > 0 {
-				policy = p.WithExtraSecretGlobs(secretDenyGlobs)
+			base = p
+			if len(globs) > 0 {
+				derived = p.WithExtraSecretGlobs(globs)
 			} else {
-				policy = p
+				derived = p
 			}
 		}
 	}
 	return &Manager{
-		rootDir:       filepath.Clean(checkpointsRoot),
-		cfg:           cfg,
-		guard:         g,
-		policy:        policy,
-		gitBinary:     "git",
-		projectLocks:  make(map[string]*sync.Mutex),
-		deletedCounts: make(map[string]int),
+		rootDir:         filepath.Clean(checkpointsRoot),
+		cfg:             cfg,
+		guard:           g,
+		secretDenyGlobs: globs,
+		basePolicy:      base,
+		derivedPolicy:   derived,
+		gitBinary:       "git",
+		projectLocks:    make(map[string]*sync.Mutex),
+		deletedCounts:   make(map[string]int),
 	}
+}
+
+func (m *Manager) activePolicy() *fspolicy.Policy {
+	if m == nil || m.guard == nil {
+		return nil
+	}
+	cur := m.guard.FSPolicy()
+	if cur == nil {
+		return nil
+	}
+	m.policyMu.RLock()
+	if cur == m.basePolicy && m.derivedPolicy != nil {
+		p := m.derivedPolicy
+		m.policyMu.RUnlock()
+		return p
+	}
+	m.policyMu.RUnlock()
+
+	m.policyMu.Lock()
+	defer m.policyMu.Unlock()
+	if cur == m.basePolicy && m.derivedPolicy != nil {
+		return m.derivedPolicy
+	}
+	derived := cur
+	if len(m.secretDenyGlobs) > 0 {
+		derived = cur.WithExtraSecretGlobs(m.secretDenyGlobs)
+	}
+	m.basePolicy = cur
+	m.derivedPolicy = derived
+	return derived
 }
 
 func (m *Manager) Enabled() bool {
@@ -109,7 +146,8 @@ func (m *Manager) lockProject(canonicalPath string) func() {
 }
 
 func (m *Manager) resolveAllowedProject(projectPath string) (string, error) {
-	if m.guard == nil || m.policy == nil {
+	policy := m.activePolicy()
+	if m.guard == nil || policy == nil {
 		return "", fmt.Errorf("guard not configured")
 	}
 	raw := strings.TrimSpace(projectPath)
@@ -129,7 +167,7 @@ func (m *Manager) resolveAllowedProject(projectPath string) (string, error) {
 	if err != nil || !info.IsDir() {
 		return "", fmt.Errorf("project path must be an existing directory")
 	}
-	if !m.policy.IsPathAllowed(canonical) {
+	if !policy.IsPathAllowed(canonical) {
 		return "", fmt.Errorf("project path is outside allowed_roots")
 	}
 	if isForbiddenSnapshotRoot(canonical) {
@@ -166,7 +204,8 @@ func (m *Manager) gitAvailable() bool {
 }
 
 func (m *Manager) runGit(ctx context.Context, repoRoot, shadowDir, workTree, indexFile string, stdin []byte, args ...string) ([]byte, error) {
-	if m.policy == nil {
+	policy := m.activePolicy()
+	if policy == nil {
 		return nil, fmt.Errorf("guard not configured")
 	}
 	var extraEnv []string
@@ -179,7 +218,7 @@ func (m *Manager) runGit(ctx context.Context, repoRoot, shadowDir, workTree, ind
 	if indexFile != "" {
 		extraEnv = append(extraEnv, "GIT_INDEX_FILE="+indexFile)
 	}
-	cmd, err := m.policy.SafeGitCommand(ctx, repoRoot, extraEnv, args...)
+	cmd, err := policy.SafeGitCommand(ctx, repoRoot, extraEnv, args...)
 	if err != nil {
 		return nil, fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
 	}
@@ -277,8 +316,10 @@ func (m *Manager) writeExcludeFile(shadowDir string, nestedRepoRelDirs []string)
 	for _, d := range fspolicy.DefaultDeniedDirNames() {
 		b.WriteString(toCaseInsensitiveExcludeGlob(d) + "/\n")
 	}
-	for _, pat := range m.policy.SecretDenyGlobs() {
-		b.WriteString(toCaseInsensitiveExcludeGlob(pat) + "\n")
+	if policy := m.activePolicy(); policy != nil {
+		for _, pat := range policy.SecretDenyGlobs() {
+			b.WriteString(toCaseInsensitiveExcludeGlob(pat) + "\n")
+		}
 	}
 	for _, rel := range nestedRepoRelDirs {
 		clean := strings.Trim(filepath.ToSlash(rel), "/")
@@ -321,12 +362,13 @@ func (m *Manager) isBuiltInIgnoredFile(name string) bool {
 }
 
 func (m *Manager) isSecretPath(relPath string) bool {
-	if m.policy == nil {
+	policy := m.activePolicy()
+	if policy == nil {
 		return true
 	}
 	slash := filepath.ToSlash(strings.TrimPrefix(relPath, "/"))
 	lowerSlash := strings.ToLower(slash)
-	if m.policy.IsSecretPath(slash) || m.policy.IsSecretPath(lowerSlash) {
+	if policy.IsSecretPath(slash) || policy.IsSecretPath(lowerSlash) {
 		return true
 	}
 	for _, sub := range fspolicy.DefaultDeniedSubpaths() {
@@ -397,7 +439,8 @@ func (m *Manager) preflightWalk(ctx context.Context, canonicalProject string) (f
 			return nil
 		}
 		relSlash := filepath.ToSlash(rel)
-		if m.isSecretPath(relSlash) || m.policy.IsSecretFile(p, canonicalProject) {
+		policy := m.activePolicy()
+		if m.isSecretPath(relSlash) || policy == nil || policy.IsSecretFile(p, canonicalProject) {
 			return nil
 		}
 		fileCount++

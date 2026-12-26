@@ -135,7 +135,7 @@ func stripRebindContextEnvelope(md string) string {
 }
 
 func (m *Manager) lookupSessionForAction(agentType, sessionID string) (cachedSession, *store.SessionState, *protocol.RPCError) {
-	if _, ok := m.adapters[agentType]; !ok {
+	if _, ok := m.enabledAdapters()[agentType]; !ok {
 		return cachedSession{}, nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "adapter not enabled"}
 	}
 	var st *store.SessionState
@@ -269,7 +269,7 @@ func (m *Manager) readFullDisplayMessages(agentType, sessionID string, cs cached
 
 	var diskMsgs []protocol.ContentMessage
 	if strings.TrimSpace(cs.rec.FilePath) != "" {
-		adapter, ok := m.adapters[agentType]
+		adapter, ok := m.enabledAdapters()[agentType]
 		if ok && adapters.IsUnderAnyRoot(cs.rec.FilePath, adapter.WatchRoots()) {
 			if fresh, err := adapter.ParseSessionFile(cs.rec.FilePath); err == nil && fresh != nil {
 				diskMsgs = fresh.Messages
@@ -388,7 +388,7 @@ func (m *Manager) capturePreTurnCheckpoint(ctx context.Context, agentType, sessi
 		cpMgr.DeleteRefs(ctx, projectPath, []string{cpID})
 		return ""
 	}
-	maxKeep := m.cfg.EffectiveCheckpoints().MaxPerSession
+	maxKeep := m.currentConfig().EffectiveCheckpoints().MaxPerSession
 	if pruned, err := m.state.PruneOldCheckpoints(agentType, sessionID, maxKeep); err == nil && len(pruned) > 0 {
 		cpMgr.DeleteRefs(ctx, projectPath, pruned)
 	}
@@ -867,7 +867,7 @@ func (m *Manager) executeACPRebindSend(
 
 	if m.emit != nil {
 		m.emit(ctx, "session.rebound", protocol.SessionReboundEvent{
-			MachineID:    m.cfg.MachineID,
+			MachineID:    m.currentConfig().MachineID,
 			AgentType:    agentType,
 			OldSessionID: oldSessionID,
 			NewSessionID: newSessionID,
