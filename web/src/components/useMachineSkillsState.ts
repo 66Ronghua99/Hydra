@@ -67,6 +67,8 @@ export function useMachineSkillsState({
   const [notice, setNotice] = useState("");
 
   const reqSeqRef = useRef(0);
+  const actionSeqRef = useRef(0);
+  const actionInFlightRef = useRef(false);
   const onStatusUpdatedRef = useRef(onStatusUpdated);
   onStatusUpdatedRef.current = onStatusUpdated;
   const initialStatusRef = useRef(initialStatus);
@@ -80,6 +82,8 @@ export function useMachineSkillsState({
     return () => {
       activeMachineIdRef.current = null;
       reqSeqRef.current += 1;
+      actionSeqRef.current += 1;
+      actionInFlightRef.current = false;
     };
   }, []);
 
@@ -121,6 +125,8 @@ export function useMachineSkillsState({
   useEffect(() => {
     setLoading(false);
     setBusy(null);
+    actionSeqRef.current += 1;
+    actionInFlightRef.current = false;
     if (!machineId) {
       reqSeqRef.current += 1;
       setStatus(null);
@@ -176,16 +182,28 @@ export function useMachineSkillsState({
 
   const runSignedAction = useCallback(
     async (kind: "sync" | "uninstall") => {
-      if (!machine || !machine.online || selectedAgents.length === 0) return;
+      if (
+        !machine ||
+        !machine.online ||
+        selectedAgents.length === 0 ||
+        busy !== null ||
+        actionInFlightRef.current
+      ) {
+        return;
+      }
       if (!vault.isUnlocked()) {
         onRequestUnlock();
         return;
       }
       const targetMachineId = machine.machine_id;
       const agentsSnapshot = [...selectedAgents];
-      const seq = ++reqSeqRef.current;
+      const actionSeq = ++actionSeqRef.current;
+      actionInFlightRef.current = true;
+      reqSeqRef.current += 1;
+      setLoading(false);
       const isStillCurrent = () =>
-        activeMachineIdRef.current === targetMachineId && reqSeqRef.current === seq;
+        activeMachineIdRef.current === targetMachineId &&
+        actionSeqRef.current === actionSeq;
 
       setBusy(kind);
       setErr("");
@@ -208,6 +226,8 @@ export function useMachineSkillsState({
           return;
         }
         if (resp.payload) {
+          reqSeqRef.current += 1;
+          setLoading(false);
           setStatus(resp.payload);
           onStatusUpdatedRef.current?.(targetMachineId, resp.payload);
           setNotice(
@@ -224,11 +244,12 @@ export function useMachineSkillsState({
         setErr(e instanceof Error ? e.message : t("skills.errUpdate"));
       } finally {
         if (isStillCurrent()) {
+          actionInFlightRef.current = false;
           setBusy(null);
         }
       }
     },
-    [client, vault, machine, selectedAgents, onRequestUnlock, t]
+    [client, vault, machine, selectedAgents, busy, onRequestUnlock, t]
   );
 
   return {

@@ -26,6 +26,7 @@ import { useTranslation } from "../i18n/index.js";
 export type CommitMachineConfigResult =
   | { status: "ok"; payload: UpdateMachineConfigResponse }
   | { status: "empty" }
+  | { status: "busy" }
   | { status: "stale" }
   | { status: "locked" }
   | { status: "error"; code?: string; message: string }
@@ -108,6 +109,8 @@ export function useMachineConfigState({
   const [pendingBroadRoots, setPendingBroadRoots] = useState<string[] | null>(null);
 
   const configReqSeqRef = useRef(0);
+  const configWriteSeqRef = useRef(0);
+  const configWriteInFlightRef = useRef(false);
   const discReqSeqRef = useRef(0);
   const onAfterConfigSavedRef = useRef(onAfterConfigSaved);
   onAfterConfigSavedRef.current = onAfterConfigSaved;
@@ -125,6 +128,8 @@ export function useMachineConfigState({
     return () => {
       activeMachineIdRef.current = null;
       configReqSeqRef.current += 1;
+      configWriteSeqRef.current += 1;
+      configWriteInFlightRef.current = false;
       discReqSeqRef.current += 1;
     };
   }, []);
@@ -199,6 +204,8 @@ export function useMachineConfigState({
     setLoadingConfig(false);
     setRescanningBinaries(false);
     setSavingConfig(false);
+    configWriteSeqRef.current += 1;
+    configWriteInFlightRef.current = false;
     setConfigSaveErr("");
     setConfigSaveNotice("");
     setConfigSaveWarnings([]);
@@ -277,16 +284,22 @@ export function useMachineConfigState({
       if (!machine || !machine.online) {
         return { status: "stale" };
       }
+      if (configWriteInFlightRef.current) {
+        return { status: "busy" };
+      }
       if (!vault.isUnlocked()) {
         onRequestUnlock();
         return { status: "locked" };
       }
 
       const targetMachineId = machine.machine_id;
-      const saveSeq = ++configReqSeqRef.current;
+      const writeSeq = ++configWriteSeqRef.current;
+      configWriteInFlightRef.current = true;
+      configReqSeqRef.current += 1;
+      setLoadingConfig(false);
       const isStillCurrent = () =>
         activeMachineIdRef.current === targetMachineId &&
-        configReqSeqRef.current === saveSeq;
+        configWriteSeqRef.current === writeSeq;
 
       setConfigSaveErr("");
       setConfigSaveNotice("");
@@ -313,6 +326,8 @@ export function useMachineConfigState({
           };
         }
         if (resp.payload?.config) {
+          configReqSeqRef.current += 1;
+          setLoadingConfig(false);
           setMachineConfig(resp.payload.config);
           setConfigDraft(createMachineConfigDraft(resp.payload.config));
           if (options?.clearPendingBroadRoots) {
@@ -330,6 +345,10 @@ export function useMachineConfigState({
       } catch (e) {
         if (!isStillCurrent()) return { status: "stale" };
         return { status: "exception", error: e };
+      } finally {
+        if (isStillCurrent()) {
+          configWriteInFlightRef.current = false;
+        }
       }
     },
     [client, vault, machine, onRequestUnlock, loadBinaryDiscovery]
