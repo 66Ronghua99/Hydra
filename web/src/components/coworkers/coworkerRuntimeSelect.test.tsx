@@ -31,6 +31,7 @@ import {
   createBlankRecruitForm,
 } from "./RecruitCoworkerModal.js";
 import { CoworkerProfileDrawer } from "./CoworkerProfileDrawer.js";
+import { CoworkerProfileEditorForm } from "./CoworkerProfileEditorForm.js";
 import { TeamRosterPanel } from "./TeamRosterPanel.js";
 import { DEFAULT_STARTER_TEMPLATES } from "./coworkerUtils.js";
 import { CoworkersView } from "../../views/CoworkersView.js";
@@ -198,6 +199,10 @@ function renderHarness<T>(fn: () => T): T {
   return out;
 }
 
+const STATELESS_DRAWER_SUBPANELS = new Set<unknown>([
+  CoworkerProfileEditorForm,
+]);
+
 function findElements(
   node: React.ReactNode,
   predicate: (el: React.ReactElement<Record<string, unknown>>) => boolean
@@ -212,6 +217,10 @@ function findElements(
     const el = n as React.ReactElement<Record<string, unknown>>;
     if (el.props) {
       if (predicate(el)) out.push(el);
+      if (typeof el.type === "function" && STATELESS_DRAWER_SUBPANELS.has(el.type)) {
+        walk((el.type as (props: Record<string, unknown>) => React.ReactNode)(el.props));
+        return;
+      }
       walk(el.props.children);
     }
   };

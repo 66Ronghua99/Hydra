@@ -24,6 +24,7 @@ import {
 } from "./CoworkerTransferModal.js";
 import { TeamRosterPanel } from "./TeamRosterPanel.js";
 import { CoworkerProfileDrawer } from "./CoworkerProfileDrawer.js";
+import { CoworkerProfileTransferMenu } from "./CoworkerProfileTransferMenu.js";
 
 const hookState = vi.hoisted(() => ({
   slots: [] as unknown[],
@@ -179,6 +180,10 @@ async function renderComponentWithHooks<P>(
   return tree;
 }
 
+const STATELESS_DRAWER_SUBPANELS = new Set<unknown>([
+  CoworkerProfileTransferMenu,
+]);
+
 function findElement(
   node: unknown,
   predicate: (el: React.ReactElement<Record<string, unknown>>) => boolean
@@ -193,6 +198,12 @@ function findElement(
   }
   const el = node as React.ReactElement<Record<string, unknown>>;
   if (el.props && predicate(el)) return el;
+  if (typeof el.type === "function" && STATELESS_DRAWER_SUBPANELS.has(el.type)) {
+    return findElement(
+      (el.type as (props: Record<string, unknown>) => React.ReactNode)(el.props),
+      predicate
+    );
+  }
   if (el.props?.children) {
     return findElement(el.props.children, predicate);
   }
