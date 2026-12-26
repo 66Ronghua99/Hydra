@@ -19,11 +19,23 @@ import {
 } from "lucide-react";
 import type {
   CLIBinaryDiscoveryItem,
+  CLIInstallJobSnapshot,
+  GetMachineCLIStatusResponse,
   GetMachineConfigResponse,
   HydraClient,
   MachineInfo,
 } from "@hydra/protocol";
 import { DirectoryPicker } from "./DirectoryPicker.js";
+import {
+  MachineCLIEnvSummaryBar,
+  MachineCLIInstallCardSection,
+} from "./MachineCLIInstallControls.js";
+import {
+  findCLIStatusItem,
+  formatCLIVersionBadge,
+  getJobForCLI,
+  shouldOfferPostInstallEnable,
+} from "./machineCliHelpers.js";
 import {
   MACHINE_CLI_LABELS,
   classifyRootBadge,
@@ -375,6 +387,11 @@ interface MachineCLIEnginesPanelProps {
   config: GetMachineConfigResponse | null;
   draft: MachineConfigDraft | null;
   discovery: ReadonlyArray<CLIBinaryDiscoveryItem>;
+  cliStatus?: GetMachineCLIStatusResponse | null;
+  cliActionError?: string;
+  startingInstall?: boolean;
+  cancellingJob?: boolean;
+  quickEnablingCli?: string | null;
   loadingConfig: boolean;
   rescanning: boolean;
   legacyUnsupported: boolean;
@@ -383,6 +400,11 @@ interface MachineCLIEnginesPanelProps {
   saving: boolean;
   onRescan: () => void;
   onChangeDraft: React.Dispatch<React.SetStateAction<MachineConfigDraft | null>>;
+  onStartInstall?: (cli: string, action: "install" | "update", useProxy?: boolean) => void;
+  onCancelInstall?: (jobId?: string) => void;
+  onQuickEnableCLI?: (cli: string, job: CLIInstallJobSnapshot) => void;
+  onOpenGeneralTab?: () => void;
+  onOpenAccountsTab?: () => void;
 }
 
 export function MachineCLIEnginesPanel({
@@ -390,6 +412,11 @@ export function MachineCLIEnginesPanel({
   config,
   draft,
   discovery,
+  cliStatus = null,
+  cliActionError = "",
+  startingInstall = false,
+  cancellingJob = false,
+  quickEnablingCli = null,
   loadingConfig,
   rescanning,
   legacyUnsupported,
@@ -398,6 +425,11 @@ export function MachineCLIEnginesPanel({
   saving,
   onRescan,
   onChangeDraft,
+  onStartInstall,
+  onCancelInstall,
+  onQuickEnableCLI,
+  onOpenGeneralTab,
+  onOpenAccountsTab,
 }: MachineCLIEnginesPanelProps) {
   const { t } = useTranslation();
   const [expandedAdvanced, setExpandedAdvanced] = useState<Record<string, boolean>>({});
@@ -497,10 +529,29 @@ export function MachineCLIEnginesPanel({
           <span>
             {rescanning
               ? t("machineConfig.rescanningBtn")
-              : t("machineConfig.rescanBtn")}
+              : cliStatus
+                ? t("machineConfig.redetectAllBtn")
+                : t("machineConfig.rescanBtn")}
           </span>
         </button>
       </div>
+
+      {cliStatus && (
+        <MachineCLIEnvSummaryBar
+          cliStatus={cliStatus}
+          onOpenGeneralTab={onOpenGeneralTab}
+        />
+      )}
+
+      {cliActionError && (
+        <div
+          role="alert"
+          data-testid="cli-install-action-error"
+          className="rounded-lg border border-danger-line bg-danger-subtle px-3 py-2 text-xs text-danger font-mono break-words"
+        >
+          {cliActionError}
+        </div>
+      )}
 
       {loadError && (
         <div
@@ -540,6 +591,17 @@ export function MachineCLIEnginesPanel({
               disable_native_runtime: false,
             };
             const disc = findDiscoveryItemForCLI(discovery, cli);
+            const cliStatusItem = findCLIStatusItem(cliStatus, cli);
+            const cliJob = getJobForCLI(cliStatus, cli);
+            const otherJobRunning = Boolean(
+              cliStatus?.active_job &&
+                cliStatus.active_job.status === "running" &&
+                cliStatus.active_job.cli !== cli
+            );
+            const versionBadge = formatCLIVersionBadge(
+              cliStatusItem?.version ||
+                (cliJob?.status === "succeeded" ? cliJob.version : undefined)
+            );
             const candidates = disc?.candidates ?? [];
             const origConfiguredPath =
               config.cli_policies?.[cli]?.binary_path ||
@@ -549,7 +611,8 @@ export function MachineCLIEnginesPanel({
               Boolean(origConfiguredPath) &&
               !candidates.some((c) => c.path === origConfiguredPath);
             const isDetected = Boolean(
-              disc?.auto_resolved_path ||
+              cliStatusItem?.installed ||
+                disc?.auto_resolved_path ||
                 candidates.length > 0 ||
                 (origConfiguredPath && disc?.configured_valid)
             );
@@ -580,9 +643,9 @@ export function MachineCLIEnginesPanel({
                     : "border-line-subtle bg-canvas opacity-80"
                 }`}
               >
-                {/* Header: CLI Name + Status Badge + Enable Toggle */}
+                {/* Header: CLI Name + Status Badge + Version Capsule + Enable Toggle */}
                 <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
+                  <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                     <span className="text-xs font-semibold text-fg truncate">
                       {label}
                     </span>
@@ -592,6 +655,15 @@ export function MachineCLIEnginesPanel({
                     >
                       {statusBadge.label}
                     </span>
+                    {versionBadge && (
+                      <span
+                        data-testid={`cli-engine-version-${cli}`}
+                        title={cliStatusItem?.version || cliJob?.version}
+                        className="rounded-md border border-line-subtle bg-canvas px-1.5 py-0.5 text-[10px] font-mono text-fg-secondary shrink-0"
+                      >
+                        {versionBadge}
+                      </span>
+                    )}
                   </div>
 
                   <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-fg-secondary cursor-pointer shrink-0">
@@ -781,6 +853,33 @@ export function MachineCLIEnginesPanel({
                     </div>
                   )}
                 </div>
+
+                {/* Phase 2: One-Click Install / Guided Copy / Streaming Logs / Post-Install Guide */}
+                {(cliStatusItem || cliJob) && onStartInstall && onCancelInstall && onQuickEnableCLI && (
+                  <MachineCLIInstallCardSection
+                    cli={cli}
+                    cliItem={cliStatusItem}
+                    proxy={cliStatus?.proxy}
+                    job={cliJob}
+                    otherJobRunning={otherJobRunning}
+                    isReadOnly={isReadOnly}
+                    savingConfig={saving}
+                    startingInstall={startingInstall}
+                    cancellingJob={cancellingJob}
+                    quickEnabling={quickEnablingCli === cli}
+                    showEnableCta={shouldOfferPostInstallEnable(
+                      cli,
+                      config,
+                      cliStatusItem,
+                      cliJob
+                    )}
+                    onStartInstall={onStartInstall}
+                    onCancelInstall={onCancelInstall}
+                    onRedetect={onRescan}
+                    onQuickEnable={onQuickEnableCLI}
+                    onOpenAccountsTab={onOpenAccountsTab}
+                  />
+                )}
               </div>
             );
           })}

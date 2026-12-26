@@ -16,17 +16,30 @@ import {
   Trash2,
 } from "lucide-react";
 import {
+  ActionCancelMachineCLIInstall,
   ActionDiscoverCLIBinaries,
+  ActionGetMachineCLIStatus,
   ActionGetMachineConfig,
+  ActionInstallMachineCLI,
+  ActionRestartMachineAgent,
   ActionUpdateMachineConfig,
+  EventMachineCLIInstallUpdated,
   type AgentSkillsTargetStatus,
+  type CancelMachineCLIInstallPayload,
+  type CancelMachineCLIInstallResponse,
   type CLIBinaryDiscoveryItem,
+  type CLIInstallJobSnapshot,
   type DiscoverCLIBinariesResponse,
+  type GetMachineCLIStatusResponse,
   type GetMachineConfigResponse,
   type HydraClient,
+  type InstallMachineCLIPayload,
+  type InstallMachineCLIResponse,
   type MachineInfo,
   type MachineSkillsStatusResponse,
   type NetworkAccelConfigView,
+  type RestartMachineAgentPayload,
+  type RestartMachineAgentResponse,
   type UpdateMachineConfigResponse,
   type VaultKeyManager,
 } from "@hydra/protocol";
@@ -36,6 +49,18 @@ import {
   MachineConfigSaveBar,
   MachineGeneralConfigCard,
 } from "./MachineConfigPanels.js";
+import {
+  RestartAgentButton,
+  RestartAgentConfirmDialog,
+  RestartAgentStatusBanner,
+  type AgentRestartUIState,
+} from "./AgentRestartControls.js";
+import {
+  applyCLIInstallJobEventToStatus,
+  buildQuickEnableCLIPayload,
+  findCLIStatusItem,
+  isCLIInstallJobEventPayload,
+} from "./machineCliHelpers.js";
 import {
   buildUpdateMachineConfigPayload,
   createMachineConfigDraft,
@@ -72,14 +97,17 @@ export interface MachineSkillsSectionProps {
   onRequestUnlock: () => void;
   onStatusUpdated?: (machineId: string, status: MachineSkillsStatusResponse) => void;
   onMachineRevoked?: (machineId: string) => void;
+  onOpenAccountsTab?: () => void;
   initialSubTab?: MachineSkillsSubTab;
   initialStatus?: MachineSkillsStatusResponse | null;
   initialNetworkConfig?: NetworkAccelConfigView | null;
   initialMachineConfig?: GetMachineConfigResponse | null;
   initialBinaryDiscovery?: CLIBinaryDiscoveryItem[] | null;
+  initialCliStatus?: GetMachineCLIStatusResponse | null;
   initialLegacyUnsupported?: boolean;
   initialConfirmRevokeId?: string | null;
   initialRevokeError?: string;
+  restartTimeoutMs?: number;
 }
 
 export async function executeMachineRevoke(
@@ -143,14 +171,17 @@ export function MachineSkillsSection({
   onRequestUnlock,
   onStatusUpdated,
   onMachineRevoked,
+  onOpenAccountsTab,
   initialSubTab = "general",
   initialStatus = null,
   initialNetworkConfig = null,
   initialMachineConfig = null,
   initialBinaryDiscovery = null,
+  initialCliStatus = null,
   initialLegacyUnsupported = false,
   initialConfirmRevokeId = null,
   initialRevokeError = "",
+  restartTimeoutMs = 45_000,
 }: MachineSkillsSectionProps) {
   const { t, locale } = useTranslation();
   const [subTab, setSubTab] = useState<MachineSkillsSubTab>(initialSubTab);
@@ -189,14 +220,34 @@ export function MachineSkillsSection({
   const [configSaveWarnings, setConfigSaveWarnings] = useState<string[]>([]);
   const [pendingBroadRoots, setPendingBroadRoots] = useState<string[] | null>(null);
 
+  // Phase 2: Coding CLI status, proxy-aware async installation & detached agent restart state
+  const [cliStatus, setCliStatus] = useState<GetMachineCLIStatusResponse | null>(
+    initialCliStatus
+  );
+  const [loadingCliStatus, setLoadingCliStatus] = useState(false);
+  const [cliStatusLegacyUnsupported, setCliStatusLegacyUnsupported] = useState(false);
+  const [startingCliInstall, setStartingCliInstall] = useState(false);
+  const [cancellingCliInstall, setCancellingCliInstall] = useState(false);
+  const [cliInstallActionErr, setCliInstallActionErr] = useState("");
+  const [quickEnablingCli, setQuickEnablingCli] = useState<string | null>(null);
+  const [confirmRestartOpen, setConfirmRestartOpen] = useState(false);
+  const [restartingRequest, setRestartingRequest] = useState(false);
+  const [restartState, setRestartState] = useState<AgentRestartUIState | null>(null);
+
   const reqSeqRef = useRef(0);
   const configReqSeqRef = useRef(0);
   const discReqSeqRef = useRef(0);
+  const cliStatusReqSeqRef = useRef(0);
+  const cliActionSeqRef = useRef(0);
+  const restartSeqRef = useRef(0);
+  const restartTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const refreshedSucceededJobIdRef = useRef<string | null>(null);
   const onStatusUpdatedRef = useRef(onStatusUpdated);
   onStatusUpdatedRef.current = onStatusUpdated;
   const initialStatusRef = useRef(initialStatus);
   const initialMachineConfigRef = useRef(initialMachineConfig);
   const initialBinaryDiscoveryRef = useRef(initialBinaryDiscovery);
+  const initialCliStatusRef = useRef(initialCliStatus);
   const initialLegacyUnsupportedRef = useRef(initialLegacyUnsupported);
 
   const registeredMachines = useMemo(() => {
@@ -227,13 +278,24 @@ export function MachineSkillsSection({
   const activeMachineIdRef = useRef<string | null>(machineId);
   activeMachineIdRef.current = machineId;
 
+  const clearRestartTimer = useCallback(() => {
+    if (restartTimeoutRef.current !== null) {
+      clearTimeout(restartTimeoutRef.current);
+      restartTimeoutRef.current = null;
+    }
+  }, []);
+
   useEffect(() => {
     return () => {
       activeMachineIdRef.current = null;
       configReqSeqRef.current += 1;
       discReqSeqRef.current += 1;
+      cliStatusReqSeqRef.current += 1;
+      cliActionSeqRef.current += 1;
+      restartSeqRef.current += 1;
+      clearRestartTimer();
     };
-  }, []);
+  }, [clearRestartTimer]);
 
   const loadStatus = useCallback(async () => {
     if (!machineId || !machineOnline) return;
@@ -364,19 +426,77 @@ export function MachineSkillsSection({
     }
   }, [client, machineId, machineOnline, t]);
 
+  const loadCliStatus = useCallback(
+    async (refresh = false) => {
+      if (!machineId || !machineOnline || typeof client.rpc !== "function") return;
+      const seq = ++cliStatusReqSeqRef.current;
+      setLoadingCliStatus(true);
+      try {
+        const resp = await client.rpc<GetMachineCLIStatusResponse>(
+          machineId,
+          ActionGetMachineCLIStatus,
+          refresh ? { refresh: true } : {}
+        );
+        if (seq !== cliStatusReqSeqRef.current || activeMachineIdRef.current !== machineId) {
+          return;
+        }
+        if (resp.error) {
+          if (isLegacyUnsupportedError(resp.error.code, resp.error.message)) {
+            setCliStatusLegacyUnsupported(true);
+            setCliStatus(null);
+          }
+          return;
+        }
+        if (resp.payload) {
+          setCliStatusLegacyUnsupported(false);
+          setCliStatus((prev) => {
+            const incoming = resp.payload!;
+            // Preserve newer terminal job state if an out-of-order status poll arrives
+            if (prev && prev.machine_id === incoming.machine_id) {
+              let next = incoming;
+              if (prev.last_job) {
+                next = applyCLIInstallJobEventToStatus(next, prev.last_job, machineId) ?? next;
+              }
+              if (prev.active_job && !next.active_job && !next.last_job) {
+                next = applyCLIInstallJobEventToStatus(next, prev.active_job, machineId) ?? next;
+              }
+              return next;
+            }
+            return incoming;
+          });
+        }
+      } catch {
+        // Non-fatal: Phase 1 CLI cards remain usable even if CLI status probing fails
+      } finally {
+        if (seq === cliStatusReqSeqRef.current) {
+          setLoadingCliStatus(false);
+        }
+      }
+    },
+    [client, machineId, machineOnline]
+  );
+
   useEffect(() => {
     setSavingConfig(false);
     setConfigSaveErr("");
     setConfigSaveNotice("");
     setConfigSaveWarnings([]);
     setPendingBroadRoots(null);
+    setStartingCliInstall(false);
+    setCancellingCliInstall(false);
+    setCliInstallActionErr("");
+    setQuickEnablingCli(null);
 
     if (!machineId) {
       configReqSeqRef.current += 1;
       discReqSeqRef.current += 1;
+      cliStatusReqSeqRef.current += 1;
+      cliActionSeqRef.current += 1;
       setMachineConfig(null);
       setConfigDraft(null);
       setBinaryDiscovery([]);
+      setCliStatus(null);
+      setCliStatusLegacyUnsupported(false);
       setLegacyUnsupported(false);
       setConfigLoadErr("");
       return;
@@ -385,15 +505,19 @@ export function MachineSkillsSection({
     if (
       initialMachineConfigRef.current ||
       initialLegacyUnsupportedRef.current ||
-      initialBinaryDiscoveryRef.current
+      initialBinaryDiscoveryRef.current ||
+      initialCliStatusRef.current
     ) {
       configReqSeqRef.current += 1;
       discReqSeqRef.current += 1;
+      cliStatusReqSeqRef.current += 1;
       const presetCfg = initialMachineConfigRef.current;
       const presetDisc = initialBinaryDiscoveryRef.current;
+      const presetCliStatus = initialCliStatusRef.current;
       const presetLegacy = initialLegacyUnsupportedRef.current;
       initialMachineConfigRef.current = null;
       initialBinaryDiscoveryRef.current = null;
+      initialCliStatusRef.current = null;
       initialLegacyUnsupportedRef.current = false;
       setLegacyUnsupported(Boolean(presetLegacy));
       if (presetCfg) {
@@ -403,22 +527,105 @@ export function MachineSkillsSection({
       if (presetDisc) {
         setBinaryDiscovery(presetDisc);
       }
+      if (presetCliStatus) {
+        setCliStatus(presetCliStatus);
+      }
       return;
     }
 
     configReqSeqRef.current += 1;
     discReqSeqRef.current += 1;
+    cliStatusReqSeqRef.current += 1;
+    cliActionSeqRef.current += 1;
+    refreshedSucceededJobIdRef.current = null;
     setMachineConfig(null);
     setConfigDraft(null);
     setBinaryDiscovery([]);
+    setCliStatus(null);
+    setCliStatusLegacyUnsupported(false);
     setLegacyUnsupported(false);
     setConfigLoadErr("");
 
     if (machineOnline) {
       void loadMachineConfig();
       void loadBinaryDiscovery();
+      void loadCliStatus(false);
     }
-  }, [machineId, machineOnline, loadMachineConfig, loadBinaryDiscovery]);
+  }, [machineId, machineOnline, loadMachineConfig, loadBinaryDiscovery, loadCliStatus]);
+
+  // Reset restart UI state strictly when switching machines (NEVER when machineOnline toggles during restart)
+  useEffect(() => {
+    clearRestartTimer();
+    restartSeqRef.current += 1;
+    setConfirmRestartOpen(false);
+    setRestartingRequest(false);
+    setRestartState(null);
+  }, [machineId, clearRestartTimer]);
+
+  // Observe machine.online transitions for an active restart flow
+  useEffect(() => {
+    if (!machineId || !restartState || restartState.targetMachineId !== machineId) {
+      return;
+    }
+    if (restartState.phase === "scheduled" && !machineOnline) {
+      setRestartState((prev) =>
+        prev && prev.targetMachineId === machineId && prev.phase === "scheduled"
+          ? { ...prev, phase: "reconnecting", sawOffline: true }
+          : prev
+      );
+      return;
+    }
+    if (restartState.phase === "reconnecting" && machineOnline) {
+      clearRestartTimer();
+      setRestartState((prev) =>
+        prev && prev.targetMachineId === machineId && prev.phase === "reconnecting"
+          ? { ...prev, phase: "reconnected" }
+          : prev
+      );
+      void loadMachineConfig();
+      void loadBinaryDiscovery();
+      void loadCliStatus(true);
+      void loadStatus();
+    }
+  }, [
+    machineId,
+    machineOnline,
+    restartState,
+    clearRestartTimer,
+    loadMachineConfig,
+    loadBinaryDiscovery,
+    loadCliStatus,
+    loadStatus,
+  ]);
+
+  // Subscribe to live `machine.cli_install_updated` events for the active machine
+  useEffect(() => {
+    if (!machineId || typeof client.subscribeEvent !== "function") return;
+    return client.subscribeEvent((frame) => {
+      if (frame.type !== "event" || frame.action !== EventMachineCLIInstallUpdated) {
+        return;
+      }
+      if (!isCLIInstallJobEventPayload(frame.payload)) return;
+      const evMachineId = frame.payload.machine_id || frame.machine_id || "";
+      if (evMachineId && evMachineId !== machineId) return;
+      if (activeMachineIdRef.current !== machineId) return;
+
+      const snapshot: CLIInstallJobSnapshot = {
+        ...frame.payload,
+        machine_id: evMachineId || machineId,
+      };
+      setCliStatus((prev) => applyCLIInstallJobEventToStatus(prev, snapshot, machineId));
+
+      if (
+        snapshot.status === "succeeded" &&
+        refreshedSucceededJobIdRef.current !== snapshot.job_id
+      ) {
+        refreshedSucceededJobIdRef.current = snapshot.job_id;
+        void loadBinaryDiscovery();
+        void loadCliStatus(false);
+      }
+    });
+  }, [client, machineId, loadBinaryDiscovery, loadCliStatus]);
 
   const configDirty = useMemo(
     () => isMachineConfigDirty(machineConfig, configDraft),
@@ -496,6 +703,9 @@ export function MachineSkillsSection({
         );
         setConfigSaveWarnings(resp.payload.warnings ?? []);
         void loadBinaryDiscovery();
+        if (!cliStatusLegacyUnsupported) {
+          void loadCliStatus(false);
+        }
         void loadStatus();
       }
     } catch (e) {
@@ -525,6 +735,260 @@ export function MachineSkillsSection({
       return;
     }
     void executeSaveConfig(false);
+  };
+
+  const handleStartCLIInstall = async (
+    cli: string,
+    action: "install" | "update",
+    useMachineProxy?: boolean
+  ) => {
+    if (!machine || !machine.online || machine.mode === "readonly" || startingCliInstall) {
+      return;
+    }
+    if (!vault.isUnlocked()) {
+      onRequestUnlock();
+      return;
+    }
+    const targetMachineId = machine.machine_id;
+    const actionSeq = ++cliActionSeqRef.current;
+    const isStillCurrent = () =>
+      activeMachineIdRef.current === targetMachineId &&
+      cliActionSeqRef.current === actionSeq;
+
+    setStartingCliInstall(true);
+    setCliInstallActionErr("");
+    try {
+      const payload: InstallMachineCLIPayload = {
+        cli,
+        action,
+        ...(typeof useMachineProxy === "boolean"
+          ? { use_machine_proxy: useMachineProxy }
+          : {}),
+      };
+      const env = await vault.signWriteEnvelope(
+        targetMachineId,
+        ActionInstallMachineCLI,
+        payload
+      );
+      if (!isStillCurrent()) return;
+      const resp = await client.rpc<InstallMachineCLIResponse>(
+        targetMachineId,
+        ActionInstallMachineCLI,
+        env
+      );
+      if (!isStillCurrent()) return;
+      if (resp.error) {
+        setCliInstallActionErr(resp.error.message || t("machineConfig.cliInstallErrStart"));
+        return;
+      }
+      if (resp.payload?.job) {
+        setCliStatus((prev) =>
+          applyCLIInstallJobEventToStatus(prev, resp.payload!.job, targetMachineId)
+        );
+      }
+    } catch (e) {
+      if (!isStillCurrent()) return;
+      setCliInstallActionErr(
+        e instanceof Error ? e.message : t("machineConfig.cliInstallErrStart")
+      );
+    } finally {
+      if (isStillCurrent()) {
+        setStartingCliInstall(false);
+      }
+    }
+  };
+
+  const handleCancelCLIInstall = async (jobId?: string) => {
+    if (!machine || !machine.online || machine.mode === "readonly" || cancellingCliInstall) {
+      return;
+    }
+    if (!vault.isUnlocked()) {
+      onRequestUnlock();
+      return;
+    }
+    const targetMachineId = machine.machine_id;
+    const actionSeq = ++cliActionSeqRef.current;
+    const isStillCurrent = () =>
+      activeMachineIdRef.current === targetMachineId &&
+      cliActionSeqRef.current === actionSeq;
+
+    setCancellingCliInstall(true);
+    setCliInstallActionErr("");
+    try {
+      const payload: CancelMachineCLIInstallPayload = jobId ? { job_id: jobId } : {};
+      const env = await vault.signWriteEnvelope(
+        targetMachineId,
+        ActionCancelMachineCLIInstall,
+        payload
+      );
+      if (!isStillCurrent()) return;
+      const resp = await client.rpc<CancelMachineCLIInstallResponse>(
+        targetMachineId,
+        ActionCancelMachineCLIInstall,
+        env
+      );
+      if (!isStillCurrent()) return;
+      if (resp.error) {
+        setCliInstallActionErr(resp.error.message || t("machineConfig.cliInstallErrCancel"));
+        return;
+      }
+      if (resp.payload?.job) {
+        setCliStatus((prev) =>
+          applyCLIInstallJobEventToStatus(prev, resp.payload!.job, targetMachineId)
+        );
+      }
+    } catch (e) {
+      if (!isStillCurrent()) return;
+      setCliInstallActionErr(
+        e instanceof Error ? e.message : t("machineConfig.cliInstallErrCancel")
+      );
+    } finally {
+      if (isStillCurrent()) {
+        setCancellingCliInstall(false);
+      }
+    }
+  };
+
+  const handleQuickEnableCLI = async (cli: string, job: CLIInstallJobSnapshot) => {
+    if (
+      !machine ||
+      !machine.online ||
+      machine.mode === "readonly" ||
+      !machineConfig ||
+      quickEnablingCli ||
+      savingConfig
+    ) {
+      return;
+    }
+    const payload = buildQuickEnableCLIPayload(
+      machineConfig,
+      cli,
+      job,
+      findCLIStatusItem(cliStatus, cli)
+    );
+    if (!payload) return;
+    if (!vault.isUnlocked()) {
+      onRequestUnlock();
+      return;
+    }
+
+    const targetMachineId = machine.machine_id;
+    const saveSeq = ++configReqSeqRef.current;
+    const isStillCurrent = () =>
+      activeMachineIdRef.current === targetMachineId &&
+      configReqSeqRef.current === saveSeq;
+
+    setQuickEnablingCli(cli);
+    setCliInstallActionErr("");
+    setConfigSaveErr("");
+    setConfigSaveNotice("");
+    setConfigSaveWarnings([]);
+    try {
+      const env = await vault.signWriteEnvelope(
+        targetMachineId,
+        ActionUpdateMachineConfig,
+        payload
+      );
+      if (!isStillCurrent()) return;
+      const resp = await client.rpc<UpdateMachineConfigResponse>(
+        targetMachineId,
+        ActionUpdateMachineConfig,
+        env
+      );
+      if (!isStillCurrent()) return;
+      if (resp.error) {
+        setCliInstallActionErr(resp.error.message || t("machineConfig.errSave"));
+        return;
+      }
+      if (resp.payload?.config) {
+        setMachineConfig(resp.payload.config);
+        setConfigDraft(createMachineConfigDraft(resp.payload.config));
+        setConfigSaveNotice(t("machineConfig.cliQuickEnabledNotice", { cli }));
+        setConfigSaveWarnings(resp.payload.warnings ?? []);
+        void loadBinaryDiscovery();
+        void loadCliStatus(false);
+        void loadStatus();
+      }
+    } catch (e) {
+      if (!isStillCurrent()) return;
+      setCliInstallActionErr(e instanceof Error ? e.message : t("machineConfig.errSave"));
+    } finally {
+      if (isStillCurrent()) {
+        setQuickEnablingCli(null);
+      }
+    }
+  };
+
+  const handleConfirmRestartAgent = async () => {
+    if (!machine || !machine.online || machine.mode === "readonly" || restartingRequest) {
+      return;
+    }
+    if (!vault.isUnlocked()) {
+      onRequestUnlock();
+      return;
+    }
+    const targetMachineId = machine.machine_id;
+    const seq = ++restartSeqRef.current;
+    const isStillCurrent = () =>
+      activeMachineIdRef.current === targetMachineId &&
+      restartSeqRef.current === seq;
+
+    setRestartingRequest(true);
+    try {
+      const payload: RestartMachineAgentPayload = { reason: "hub_settings_restart" };
+      const env = await vault.signWriteEnvelope(
+        targetMachineId,
+        ActionRestartMachineAgent,
+        payload
+      );
+      if (!isStillCurrent()) return;
+      const resp = await client.rpc<RestartMachineAgentResponse>(
+        targetMachineId,
+        ActionRestartMachineAgent,
+        env
+      );
+      if (!isStillCurrent()) return;
+      setConfirmRestartOpen(false);
+      if (resp.error) {
+        setRestartState({
+          phase: "error",
+          targetMachineId,
+          errorMessage: resp.error.message || t("machineConfig.restartErrGeneric"),
+        });
+        return;
+      }
+      const delaySec = resp.payload?.delay_sec ?? 3;
+      setRestartState({
+        phase: "scheduled",
+        targetMachineId,
+        delaySec,
+        strategy: resp.payload?.strategy,
+        sawOffline: false,
+      });
+      clearRestartTimer();
+      restartTimeoutRef.current = setTimeout(() => {
+        if (!isStillCurrent()) return;
+        setRestartState((prev) =>
+          prev &&
+          prev.targetMachineId === targetMachineId &&
+          (prev.phase === "scheduled" || prev.phase === "reconnecting")
+            ? { ...prev, phase: "timeout" }
+            : prev
+        );
+      }, restartTimeoutMs);
+    } catch (e) {
+      if (!isStillCurrent()) return;
+      setConfirmRestartOpen(false);
+      setRestartState({
+        phase: "error",
+        targetMachineId,
+        errorMessage: e instanceof Error ? e.message : t("machineConfig.restartErrGeneric"),
+      });
+    } finally {
+      if (isStillCurrent()) {
+        setRestartingRequest(false);
+      }
+    }
   };
 
   const toggleAgent = (agent: string) => {
@@ -806,12 +1270,15 @@ export function MachineSkillsSection({
         {machine.online && (
           <button
             type="button"
-            disabled={loading || loadingConfig || busy !== null}
+            disabled={loading || loadingConfig || savingConfig || loadingCliStatus || busy !== null}
             onClick={() => {
               void loadStatus();
               if (!legacyUnsupported) {
                 void loadMachineConfig();
                 void loadBinaryDiscovery();
+              }
+              if (!cliStatusLegacyUnsupported) {
+                void loadCliStatus(true);
               }
             }}
             title={t("skills.refreshTitle")}
@@ -819,7 +1286,7 @@ export function MachineSkillsSection({
             className="h-7 px-2 inline-flex items-center gap-1.5 rounded-lg border border-line text-[11px] text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-40 transition shrink-0"
           >
             <RefreshCw
-              className={`h-3 w-3 ${loading || loadingConfig ? "animate-spin" : ""}`}
+              className={`h-3 w-3 ${loading || loadingConfig || loadingCliStatus ? "animate-spin" : ""}`}
             />
             <span className="hidden sm:inline">{t("common.refresh")}</span>
           </button>
@@ -891,34 +1358,49 @@ export function MachineSkillsSection({
           <>
             {/* Machine Control & CLI Health */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              <div className="rounded-xl border border-line-subtle bg-surface-subtle p-3 flex items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="text-[10.5px] font-medium uppercase tracking-wider text-fg-muted">
-                    {t("skills.controlMode")}
+              <div className="rounded-xl border border-line-subtle bg-surface-subtle p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-[10.5px] font-medium uppercase tracking-wider text-fg-muted">
+                      {t("skills.controlMode")}
+                    </div>
+                    <div className="text-xs font-medium text-fg mt-0.5">
+                      {isRO ? t("skills.modeReadOnlyDesc") : t("skills.modeControlDesc")}
+                    </div>
                   </div>
-                  <div className="text-xs font-medium text-fg mt-0.5">
-                    {isRO ? t("skills.modeReadOnlyDesc") : t("skills.modeControlDesc")}
-                  </div>
+                  {machine.online && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onToggleMode(machine.machine_id, isRO ? "control" : "readonly")
+                      }
+                      className={`h-7 shrink-0 inline-flex items-center gap-1.5 rounded-lg border px-2.5 text-[11px] font-medium transition ${
+                        isRO
+                          ? "border-warning-line bg-warning-subtle text-warning hover:opacity-90"
+                          : "border-line bg-surface text-fg-secondary hover:bg-elevated hover:text-fg"
+                      }`}
+                    >
+                      {isRO ? (
+                        <ShieldOff className="h-3.5 w-3.5" />
+                      ) : (
+                        <Shield className="h-3.5 w-3.5" />
+                      )}
+                      <span>{isRO ? t("skills.enableControl") : t("skills.setReadOnly")}</span>
+                    </button>
+                  )}
                 </div>
-                {machine.online && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onToggleMode(machine.machine_id, isRO ? "control" : "readonly")
-                    }
-                    className={`h-7 shrink-0 inline-flex items-center gap-1.5 rounded-lg border px-2.5 text-[11px] font-medium transition ${
-                      isRO
-                        ? "border-warning-line bg-warning-subtle text-warning hover:opacity-90"
-                        : "border-line bg-surface text-fg-secondary hover:bg-elevated hover:text-fg"
-                    }`}
-                  >
-                    {isRO ? (
-                      <ShieldOff className="h-3.5 w-3.5" />
-                    ) : (
-                      <Shield className="h-3.5 w-3.5" />
-                    )}
-                    <span>{isRO ? t("skills.enableControl") : t("skills.setReadOnly")}</span>
-                  </button>
+
+                {machineConfig?.restart_capability && (
+                  <div className="pt-1.5 border-t border-line-subtle">
+                    <RestartAgentButton
+                      capability={machineConfig.restart_capability}
+                      machineOnline={machine.online}
+                      isReadOnly={isRO}
+                      restartingRequest={restartingRequest}
+                      restartState={restartState}
+                      onRequestRestart={() => setConfirmRestartOpen(true)}
+                    />
+                  </div>
                 )}
               </div>
 
@@ -959,6 +1441,21 @@ export function MachineSkillsSection({
               </div>
             </div>
 
+            {/* Restart Agent Progress / Result Banner */}
+            <RestartAgentStatusBanner
+              restartState={restartState}
+              onDismiss={() => {
+                clearRestartTimer();
+                setRestartState(null);
+              }}
+              onManualRefresh={() => {
+                void loadMachineConfig();
+                void loadBinaryDiscovery();
+                if (!cliStatusLegacyUnsupported) void loadCliStatus(true);
+                void loadStatus();
+              }}
+            />
+
             {/* Machine Hot Configuration Card */}
             <MachineGeneralConfigCard
               client={client}
@@ -995,6 +1492,11 @@ export function MachineSkillsSection({
               machine={machine}
               onRequestUnlock={onRequestUnlock}
               initialConfig={initialNetworkConfig}
+              onConfigSaved={() => {
+                if (!cliStatusLegacyUnsupported) {
+                  void loadCliStatus(true);
+                }
+              }}
             />
 
             {/* Registered Fleet Machines (Remove / Revoke) */}
@@ -1009,14 +1511,31 @@ export function MachineSkillsSection({
               config={machineConfig}
               draft={configDraft}
               discovery={binaryDiscovery}
+              cliStatus={cliStatusLegacyUnsupported ? null : cliStatus}
+              cliActionError={cliInstallActionErr}
+              startingInstall={startingCliInstall}
+              cancellingJob={cancellingCliInstall}
+              quickEnablingCli={quickEnablingCli}
               loadingConfig={loadingConfig}
-              rescanning={rescanningBinaries}
+              rescanning={rescanningBinaries || loadingCliStatus}
               legacyUnsupported={legacyUnsupported}
               loadError={configLoadErr}
               isReadOnly={isRO}
               saving={savingConfig}
-              onRescan={() => void loadBinaryDiscovery()}
+              onRescan={() => {
+                void loadBinaryDiscovery();
+                if (!cliStatusLegacyUnsupported) {
+                  void loadCliStatus(true);
+                }
+              }}
               onChangeDraft={setConfigDraft}
+              onStartInstall={(cli, action, useProxy) =>
+                void handleStartCLIInstall(cli, action, useProxy)
+              }
+              onCancelInstall={(jobId) => void handleCancelCLIInstall(jobId)}
+              onQuickEnableCLI={(cli, job) => void handleQuickEnableCLI(cli, job)}
+              onOpenGeneralTab={() => setSubTab("general")}
+              onOpenAccountsTab={onOpenAccountsTab}
             />
 
             {machine.online && !legacyUnsupported && machineConfig && configDraft && (
@@ -1250,6 +1769,16 @@ export function MachineSkillsSection({
           </div>
         </div>
       )}
+
+      {/* High-risk Detached Agent Restart Confirmation Dialog */}
+      <RestartAgentConfirmDialog
+        open={confirmRestartOpen}
+        machineName={machine.name}
+        capability={machineConfig?.restart_capability}
+        submitting={restartingRequest}
+        onCancel={() => setConfirmRestartOpen(false)}
+        onConfirm={() => void handleConfirmRestartAgent()}
+      />
 
       {/* High-risk Broad Root Confirmation Dialog (confirm_broad_root: true) */}
       {pendingBroadRoots && pendingBroadRoots.length > 0 && (
