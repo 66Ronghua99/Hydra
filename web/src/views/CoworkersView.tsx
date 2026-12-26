@@ -339,7 +339,7 @@ function CoworkersViewInner({
 
   const [selectedRosterKey, setSelectedRosterKey] = useState<string | null>(null);
   const [selectedRosterInitialDoc, setSelectedRosterInitialDoc] = useState<
-    "soul" | "memory"
+    "soul" | "memory" | "skills" | "setup"
   >("soul");
   useEffect(() => {
     if (!selectedRosterKey) {

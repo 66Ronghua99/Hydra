@@ -12,6 +12,7 @@ import {
   FolderSearch,
   Globe,
   Loader2,
+  MessageSquareCode,
   MessageSquarePlus,
   Plus,
   RotateCcw,
@@ -22,6 +23,7 @@ import {
   Sparkles,
   Upload,
   Users,
+  Wrench,
   X,
 } from "lucide-react";
 import type {
@@ -134,7 +136,7 @@ export interface TeamRosterPanelProps {
   writableOtherMachines?: ReadonlyArray<MachineInfo>;
   onSelectCoworker: (
     coworker: CoworkerSummary,
-    opts?: { initialDoc?: "soul" | "memory" }
+    opts?: { initialDoc?: "soul" | "memory" | "skills" | "setup" }
   ) => void;
   onRecruitClick: (defaultScopeRoot?: string) => void;
   onScanProjectScope?: (
@@ -934,6 +936,7 @@ export function TeamRosterPanel({
             const isRepoLocal = Boolean(coworker.scope_root);
             const needsTrust = coworker.trust_status !== "trusted";
             const pendingMemoryCount = coworker.pending_memory_candidates ?? 0;
+            const privateSkillCount = coworker.private_skill_count ?? 0;
             const skills = coworker.skills ?? [];
 
             return (
@@ -989,16 +992,34 @@ export function TeamRosterPanel({
                     </div>
                   </button>
 
-                  {!selectMode && onStartWorkroomWith && !needsTrust && (
-                    <button
-                      type="button"
-                      title={t("roster.startWorkroomWith", { name: coworker.name })}
-                      aria-label={t("roster.startWorkroomWith", { name: coworker.name })}
-                      onClick={() => onStartWorkroomWith(coworker)}
-                      className="h-7 w-7 inline-flex items-center justify-center rounded-lg border border-line-subtle bg-surface text-fg-muted hover:text-fg hover:bg-elevated transition shrink-0"
-                    >
-                      <MessageSquarePlus className="h-3.5 w-3.5" />
-                    </button>
+                  {!selectMode && (
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        data-testid={`coworker-setup-chat-btn-${coworker.id}`}
+                        title={t("roster.openSetupChatTitle", { name: coworker.name })}
+                        aria-label={t("roster.openSetupChatAria", { name: coworker.name })}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onSelectCoworker(coworker, { initialDoc: "setup" });
+                        }}
+                        className="h-7 w-7 inline-flex items-center justify-center rounded-lg border border-line-subtle bg-surface text-fg-muted hover:text-accent-text hover:border-accent-line hover:bg-accent-subtle/40 transition shrink-0"
+                      >
+                        <MessageSquareCode className="h-3.5 w-3.5" />
+                      </button>
+
+                      {onStartWorkroomWith && !needsTrust && (
+                        <button
+                          type="button"
+                          title={t("roster.startWorkroomWith", { name: coworker.name })}
+                          aria-label={t("roster.startWorkroomWith", { name: coworker.name })}
+                          onClick={() => onStartWorkroomWith(coworker)}
+                          className="h-7 w-7 inline-flex items-center justify-center rounded-lg border border-line-subtle bg-surface text-fg-muted hover:text-fg hover:bg-elevated transition shrink-0"
+                        >
+                          <MessageSquarePlus className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
 
@@ -1057,6 +1078,35 @@ export function TeamRosterPanel({
                         <span>{t("roster.trusted")}</span>
                       </span>
                     )
+                  )}
+
+                  {privateSkillCount > 0 && (
+                    <button
+                      type="button"
+                      data-testid={`coworker-private-skills-badge-${coworker.id}`}
+                      aria-label={t("roster.privateSkillCountBadgeAria", {
+                        count: privateSkillCount,
+                        name: coworker.name,
+                      })}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (selectMode) {
+                          toggleCheckedKey(key);
+                        } else {
+                          onSelectCoworker(coworker, { initialDoc: "skills" });
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-info-line bg-info-subtle hover:opacity-90 px-1.5 py-0.5 text-[10px] font-medium text-info transition cursor-pointer"
+                    >
+                      <Wrench className="h-2.5 w-2.5" />
+                      <span>
+                        {privateSkillCount === 1
+                          ? t("roster.privateSkillCountBadge", { count: privateSkillCount })
+                          : t("roster.privateSkillCountBadgePlural", {
+                              count: privateSkillCount,
+                            })}
+                      </span>
+                    </button>
                   )}
 
                   {pendingMemoryCount > 0 && (

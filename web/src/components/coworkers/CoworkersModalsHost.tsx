@@ -14,7 +14,10 @@ import type {
   WorkroomSchedule,
   WorkroomSummary,
 } from "@hydra/protocol";
-import { CoworkerProfileDrawer } from "./CoworkerProfileDrawer.js";
+import {
+  CoworkerProfileDrawer,
+  type CoworkerProfileDocTab,
+} from "./CoworkerProfileDrawer.js";
 import {
   CoworkerTransferModal,
   type CoworkerTransferModalMode,
@@ -58,7 +61,7 @@ export interface CoworkersModalsHostProps {
   knownScopes?: CoworkerScopeSummary[];
   templates: CoworkerTemplate[];
   selectedRosterCoworker: CoworkerSummary | null;
-  selectedRosterInitialDoc?: "soul" | "memory";
+  selectedRosterInitialDoc?: CoworkerProfileDocTab;
   profileReloadTrigger: number;
   transferModal: CoworkerTransferModalState | null;
   showNewWorkroomModal: boolean;
@@ -152,6 +155,15 @@ export function CoworkersModalsHost({
               prev.map((c) =>
                 coworkerCompositeKey(c) === coworkerCompositeKey(detail.summary)
                   ? detail.summary
+                  : c
+              )
+            );
+          }}
+          onSummaryUpdated={(summary: CoworkerSummary) => {
+            setCoworkers((prev) =>
+              prev.map((c) =>
+                coworkerCompositeKey(c) === coworkerCompositeKey(summary)
+                  ? summary
                   : c
               )
             );

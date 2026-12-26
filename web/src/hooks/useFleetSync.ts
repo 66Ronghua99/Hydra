@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   EventCoworkerDraftJobUpdated,
   EventCoworkerRosterUpdated,
+  EventCoworkerSetupSessionUpdated,
   EventSessionQueueUpdated,
   EventTaskHubDraftJobUpdated,
   EventWorkroomMemberStatus,
@@ -44,7 +45,8 @@ export function isCoworkerOrWorkroomEvent(action: string | undefined): boolean {
     action === EventWorkroomUpdated ||
     action === EventWorkroomSchedulesUpdated ||
     action === EventCoworkerRosterUpdated ||
-    action === EventCoworkerDraftJobUpdated
+    action === EventCoworkerDraftJobUpdated ||
+    action === EventCoworkerSetupSessionUpdated
   );
 }
 
