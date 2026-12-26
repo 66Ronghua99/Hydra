@@ -924,6 +924,7 @@ type CoworkerSetupMessage struct {
 // CoworkerSetupSessionState is the live in-memory snapshot of an ephemeral 1v1 Coworker Setup Session.
 type CoworkerSetupSessionState struct {
 	SetupID             string                 `json:"setup_id"`
+	Revision            int64                  `json:"revision,omitempty"`
 	MachineID           string                 `json:"machine_id"`
 	CoworkerID          string                 `json:"coworker_id"`
 	ScopeRoot           string                 `json:"scope_root"`

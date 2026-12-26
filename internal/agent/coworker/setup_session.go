@@ -35,6 +35,7 @@ type setupKey struct {
 
 type setupSessionRecord struct {
 	setupID              string
+	revision             int64
 	key                  setupKey
 	sessionKey           runtime.SessionKey
 	workDir              string
@@ -105,6 +106,7 @@ func (r *setupSessionRecord) snapshotLocked(machineID string) protocol.CoworkerS
 	}
 	return protocol.CoworkerSetupSessionState{
 		SetupID:             r.setupID,
+		Revision:            r.revision,
 		MachineID:           machineID,
 		CoworkerID:          r.key.coworkerID,
 		ScopeRoot:           r.key.scopeRoot,
@@ -146,10 +148,13 @@ func buildSetupBootstrapPrompt(detail protocol.CoworkerDetail, workDir, ownerPro
 }
 
 func (m *Manager) buildSetupRuntimePatch(cli, model, effort string) runtime.ConfigPatch {
-	wsPerm := PermissionWorkspaceWrite
+	// Security invariant: use PermissionDefault (never PermissionWorkspaceWrite or
+	// PermissionFullAccess) so ACP requires Owner approval on commands/network tools
+	// while Codex stays sandboxed to workspace-write with approvalPolicy="on-request".
+	defaultPerm := PermissionDefault
 	patch := runtime.ConfigPatch{
 		UseBotBroker:     true,
-		PermissionMode:   &wsPerm,
+		PermissionMode:   &defaultPerm,
 		AutoApproveTools: false,
 		ToolApprovalMode: runtime.ToolApprovalNone,
 	}
@@ -286,6 +291,7 @@ func (m *Manager) StartCoworkerSetupSession(ctx context.Context, req protocol.St
 
 	rec := &setupSessionRecord{
 		setupID:        setupID,
+		revision:       1,
 		key:            sk,
 		workDir:        workDir,
 		agentType:      cli,
@@ -460,6 +466,7 @@ func (m *Manager) SendCoworkerSetupPrompt(ctx context.Context, req protocol.Send
 	rec.updatedAt = nowUnix
 	rec.lastActivityAt = now
 	rec.appendMessageLocked("owner", prompt, nowUnix)
+	rec.revision++
 	key := rec.sessionKey
 	workDir := rec.workDir
 	cli := rec.agentType
@@ -479,6 +486,7 @@ func (m *Manager) SendCoworkerSetupPrompt(ctx context.Context, req protocol.Send
 			cur.status = SetupStatusError
 			cur.lastError = rpcErr.Message
 			cur.updatedAt = m.nowTime().Unix()
+			cur.revision++
 			snap := cur.snapshotLocked(m.machineID)
 			m.mu.Unlock()
 			m.emitSetupSessionUpdated(sk, false, &snap)
@@ -589,6 +597,7 @@ func (m *Manager) RespondCoworkerSetupInteraction(ctx context.Context, req proto
 		now := m.nowTime()
 		cur.updatedAt = now.Unix()
 		cur.lastActivityAt = now
+		cur.revision++
 		snap = cur.snapshotLocked(m.machineID)
 	}
 	m.mu.Unlock()
@@ -652,6 +661,7 @@ func (m *Manager) AbortCoworkerSetupTurn(ctx context.Context, req protocol.Abort
 		now := m.nowTime()
 		cur.updatedAt = now.Unix()
 		cur.lastActivityAt = now
+		cur.revision++
 		snap = cur.snapshotLocked(m.machineID)
 	}
 	m.mu.Unlock()
@@ -695,6 +705,8 @@ func (m *Manager) destroySetupSession(sk setupKey, emitEvents bool) {
 	rec, ok := m.setupSessions[sk]
 	if ok {
 		rec.stopThrottleTimerLocked()
+		rec.status = SetupStatusClosed
+		rec.revision++
 		delete(m.setupSessions, sk)
 		if rec.sessionKey.SessionID != "" {
 			delete(m.setupBySessionKey, rec.sessionKey)
@@ -721,6 +733,8 @@ func (m *Manager) closeAllSetupSessions() {
 	toClose := make([]*setupSessionRecord, 0, len(m.setupSessions))
 	for _, rec := range m.setupSessions {
 		rec.stopThrottleTimerLocked()
+		rec.status = SetupStatusClosed
+		rec.revision++
 		toClose = append(toClose, rec)
 	}
 	clear(m.setupSessions)
@@ -807,6 +821,7 @@ func (m *Manager) handleSetupTurnFinished(key runtime.SessionKey, turnErr error)
 				cur.appendMessageLocked("assistant", assistantMD, nowUnix)
 			}
 		}
+		cur.revision++
 		snap = cur.snapshotLocked(m.machineID)
 	}
 	m.mu.Unlock()
@@ -847,6 +862,7 @@ func (m *Manager) handleSetupInteractionRequested(key runtime.SessionKey, item p
 	now := m.nowTime()
 	rec.updatedAt = now.Unix()
 	rec.lastActivityAt = now
+	rec.revision++
 	snap := rec.snapshotLocked(m.machineID)
 	m.mu.Unlock()
 
@@ -882,6 +898,7 @@ func (m *Manager) handleSetupInteractionResolved(key runtime.SessionKey, interac
 	now := m.nowTime()
 	rec.updatedAt = now.Unix()
 	rec.lastActivityAt = now
+	rec.revision++
 	snap := rec.snapshotLocked(m.machineID)
 	m.mu.Unlock()
 
@@ -932,6 +949,7 @@ func (m *Manager) OnRuntimeLiveUpdate(ev protocol.SessionLiveUpdateEvent) {
 	now := m.nowTime()
 	rec.updatedAt = now.Unix()
 	rec.lastActivityAt = now
+	rec.revision++
 
 	elapsed := now.Sub(rec.lastLiveEmit)
 	if rec.lastLiveEmit.IsZero() || elapsed >= setupLiveUpdateThrottle {

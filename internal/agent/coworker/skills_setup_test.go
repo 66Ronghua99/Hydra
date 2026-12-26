@@ -488,8 +488,8 @@ func TestSetupSessionSecurityGateAndLockedRuntimePatch(t *testing.T) {
 	if call.ProjectPath != expectedDir {
 		t.Fatalf("expected runtime cwd=%q, got %q", expectedDir, call.ProjectPath)
 	}
-	if call.Patch.PermissionMode == nil || *call.Patch.PermissionMode != PermissionWorkspaceWrite {
-		t.Fatalf("expected PermissionWorkspaceWrite, got %+v", call.Patch.PermissionMode)
+	if call.Patch.PermissionMode == nil || *call.Patch.PermissionMode != PermissionDefault {
+		t.Fatalf("expected PermissionDefault (never workspace-write/full-access), got %+v", call.Patch.PermissionMode)
 	}
 	if call.Patch.AutoApproveTools {
 		t.Fatalf("expected AutoApproveTools=false in setup session")
@@ -502,6 +502,17 @@ func TestSetupSessionSecurityGateAndLockedRuntimePatch(t *testing.T) {
 	}
 	if !call.Patch.UseBotBroker {
 		t.Fatalf("expected UseBotBroker=true")
+	}
+
+	// Direct check on buildSetupRuntimePatch for both ACP and Codex CLIs.
+	for _, cli := range []string{"agy", "codex"} {
+		patch := mgr.buildSetupRuntimePatch(cli, "", "medium")
+		if patch.PermissionMode == nil || *patch.PermissionMode != PermissionDefault {
+			t.Fatalf("buildSetupRuntimePatch(%s): expected PermissionDefault, got %+v", cli, patch.PermissionMode)
+		}
+		if patch.AutoApproveTools || patch.ToolApprovalMode != runtime.ToolApprovalNone || patch.AgentMode != nil {
+			t.Fatalf("buildSetupRuntimePatch(%s): unexpected approval/mode elevation: %+v", cli, patch)
+		}
 	}
 }
 
@@ -551,6 +562,10 @@ func TestSetupSessionFullLifecycleInteractionsThrottleAndWatcherIsolation(t *tes
 	if err != nil {
 		t.Fatalf("StartCoworkerSetupSession: %v", err)
 	}
+	revStart := startResp.Session.Revision
+	if revStart < 1 {
+		t.Fatalf("expected initial setup session Revision >= 1, got %d", revStart)
+	}
 	rt.mu.Lock()
 	sessID := rt.calls[0].SessionID
 	rt.mu.Unlock()
@@ -593,6 +608,10 @@ func TestSetupSessionFullLifecycleInteractionsThrottleAndWatcherIsolation(t *tes
 	if err != nil || gotAfterStream.Session.StreamingMarkdown != "chunk-4" || gotAfterStream.Session.Activity == nil {
 		t.Fatalf("expected latest throttled live update, got %+v", gotAfterStream.Session)
 	}
+	revStream := gotAfterStream.Session.Revision
+	if revStream <= revStart {
+		t.Fatalf("expected Revision to advance on live updates: stream=%d <= start=%d", revStream, revStart)
+	}
 
 	// InteractionRequested -> waiting_input -> RespondCoworkerSetupInteraction -> running.
 	item := protocol.PendingInteraction{
@@ -607,6 +626,10 @@ func TestSetupSessionFullLifecycleInteractionsThrottleAndWatcherIsolation(t *tes
 	if gotWait.Session.Status != SetupStatusWaitingInput || len(gotWait.Session.PendingInteractions) != 1 {
 		t.Fatalf("expected waiting_input with 1 pending interaction, got %+v", gotWait.Session)
 	}
+	revWait := gotWait.Session.Revision
+	if revWait <= revStream {
+		t.Fatalf("expected Revision to advance on InteractionRequested: wait=%d <= stream=%d", revWait, revStream)
+	}
 	respInt, err := mgr.RespondCoworkerSetupInteraction(ctx, protocol.RespondCoworkerSetupInteractionRequest{
 		ID:            "ops",
 		ScopeRoot:     projectDir,
@@ -615,6 +638,10 @@ func TestSetupSessionFullLifecycleInteractionsThrottleAndWatcherIsolation(t *tes
 	})
 	if err != nil || respInt.Session.Status != SetupStatusRunning || len(respInt.Session.PendingInteractions) != 0 {
 		t.Fatalf("RespondCoworkerSetupInteraction failed: err=%v resp=%+v", err, respInt)
+	}
+	revRespond := respInt.Session.Revision
+	if revRespond <= revWait {
+		t.Fatalf("expected Revision to advance on RespondCoworkerSetupInteraction: respond=%d <= wait=%d", revRespond, revWait)
 	}
 
 	// Simulate coworker writing a private skill into its config dir before turn completes.
@@ -632,6 +659,10 @@ func TestSetupSessionFullLifecycleInteractionsThrottleAndWatcherIsolation(t *tes
 	if gotIdle.Session.Status != SetupStatusIdle || len(gotIdle.Session.Messages) != 2 || gotIdle.Session.Messages[1].Role != "assistant" {
 		t.Fatalf("expected idle with 2 messages after TurnFinished, got %+v", gotIdle.Session)
 	}
+	revIdle := gotIdle.Session.Revision
+	if revIdle <= revRespond {
+		t.Fatalf("expected Revision to advance on TurnFinished: idle=%d <= respond=%d", revIdle, revRespond)
+	}
 
 	// Project-Local coworker is now `modified` because it edited its own files — ongoing setup session MUST still allow follow-up turns!
 	reloaded, _ := mgr.Roster().Get(projectDir, "ops")
@@ -647,11 +678,18 @@ func TestSetupSessionFullLifecycleInteractionsThrottleAndWatcherIsolation(t *tes
 	if err != nil || !sendResp.OK || sendResp.Session.Status != SetupStatusRunning || len(sendResp.Session.Messages) != 3 {
 		t.Fatalf("follow-up SendCoworkerSetupPrompt failed: err=%v resp=%+v", err, sendResp)
 	}
+	revSend := sendResp.Session.Revision
+	if revSend <= revIdle {
+		t.Fatalf("expected Revision to advance on SendCoworkerSetupPrompt: send=%d <= idle=%d", revSend, revIdle)
+	}
 
 	// AbortCoworkerSetupTurn resets session back to idle.
 	abortResp, err := mgr.AbortCoworkerSetupTurn(ctx, protocol.AbortCoworkerSetupTurnRequest{ID: "ops", ScopeRoot: projectDir})
 	if err != nil || !abortResp.OK || abortResp.Session.Status != SetupStatusIdle {
 		t.Fatalf("AbortCoworkerSetupTurn failed: err=%v resp=%+v", err, abortResp)
+	}
+	if abortResp.Session.Revision <= revSend {
+		t.Fatalf("expected Revision to advance on AbortCoworkerSetupTurn: abort=%d <= send=%d", abortResp.Session.Revision, revSend)
 	}
 
 	// CloseCoworkerSetupSession closes runtime session and emits closed=true + roster refresh.

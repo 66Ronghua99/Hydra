@@ -891,6 +891,7 @@ export type CoworkerSetupSessionStatus =
 
 export interface CoworkerSetupSessionState {
   setup_id: string;
+  revision?: number;
   machine_id: string;
   coworker_id: string;
   scope_root: string;
