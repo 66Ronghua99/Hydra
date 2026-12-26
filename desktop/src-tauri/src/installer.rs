@@ -14,10 +14,7 @@ use sha2::{Digest, Sha256};
 use tar::{Archive, EntryType};
 use url::Url;
 
-use crate::companion_state::{
-    companion_prefs_path, read_companion_preferences, update_companion_preferences_at,
-    CompanionPreferencesPatch,
-};
+use crate::companion_state::{companion_prefs_path, read_companion_preferences};
 use crate::security::{
     has_control_chars, hydra_home_dir, is_blocked_ssrf_ip, is_reparse_or_symlink, redact_proxy_url,
     sanitized_command, shell_single_quote, validate_mirror_url, validate_proxy_url,
@@ -107,7 +104,6 @@ pub(crate) struct InstallerRuntimeConfig {
     pub current_version: String,
     pub current_commit: String,
     pub last_applied_sha256: Option<String>,
-    pub prefs_hydra_dir: Option<PathBuf>,
     pub install_dir: PathBuf,
     pub downloads_dir: PathBuf,
     pub current_app_bundle: Option<(PathBuf, bool)>,
@@ -169,7 +165,6 @@ impl InstallerRuntimeConfig {
             current_version: embedded_companion_version().to_string(),
             current_commit: embedded_companion_commit().to_string(),
             last_applied_sha256,
-            prefs_hydra_dir,
             install_dir,
             downloads_dir: home.join("Downloads"),
             current_app_bundle,
@@ -1922,22 +1917,20 @@ pub(crate) fn apply_companion_update_with_runtime(
                 let _ = fs::remove_dir_all(&backup_app);
                 let _ = fs::remove_dir_all(&sibling_stage);
 
-                let restarted = relaunch_macos_app_if_allowed(current_app);
-
+                // Do NOT launch a second app instance here while the current process is still
+                // running; `lib.rs:apply_companion_update` spawns a detached wait-for-exit
+                // relaunch helper, records `last_applied_companion_sha256`, shuts down managed
+                // processes, and exits this instance cleanly (symmetric with Windows NSIS).
                 Ok(ApplyUpdateResult {
                     strategy: check.strategy,
                     release_tag: check.release_tag,
                     asset_name: check.asset_name,
                     sha256: actual_sha,
                     target_path: current_app.to_string_lossy().into_owned(),
-                    restarted,
+                    restarted: false,
                     install_command: None,
-                    message: if restarted {
-                        "Updated Hydra Companion and launched the new version.".to_string()
-                    } else {
-                        "Updated Hydra Companion bundle on disk (restart skipped in sandbox/test mode)."
-                            .to_string()
-                    },
+                    message: "Updated Hydra Companion bundle on disk. Ready to restart into the new version."
+                        .to_string(),
                 })
             }
             "macos_dmg_download" => {
@@ -2000,40 +1993,134 @@ pub(crate) fn apply_companion_update_with_runtime(
     })();
 
     let _ = fs::remove_dir_all(&staging_dir);
-    // Persist `last_applied_companion_sha256` ONLY when an in-place replacement actually
-    // succeeded (`macos_self_replace && restarted`). Download-only strategies (`macos_dmg_download`,
-    // `linux_deb_download`, `windows_nsis_installer`) must NOT pre-record the hash before launch/install;
-    // for Windows NSIS, `lib.rs:apply_companion_update` persists it strictly after `spawn()` succeeds.
-    if let Ok(ref applied) = outcome {
-        if applied.strategy == "macos_self_replace" && applied.restarted {
-            if let Some(ref hydra_dir) = rt.prefs_hydra_dir {
-                let _ = update_companion_preferences_at(
-                    hydra_dir,
-                    CompanionPreferencesPatch {
-                        last_applied_companion_sha256: Some(applied.sha256.clone()),
-                        ..Default::default()
-                    },
-                );
-            }
-        }
-    }
+    // Do NOT pre-record `last_applied_companion_sha256` here: download-only strategies
+    // (`macos_dmg_download`, `linux_deb_download`) require manual installation, and
+    // self-restart strategies (`macos_self_replace`, `windows_nsis_installer`) persist the
+    // hash in `lib.rs:apply_companion_update` strictly AFTER the relaunch/installer helper
+    // has spawned successfully, preventing permanent update lockout on spawn failure.
     outcome
 }
 
-#[cfg(target_os = "macos")]
-fn relaunch_macos_app_if_allowed(current_app: &Path) -> bool {
-    if crate::security::is_sandboxed_service_env() {
-        return false;
+/// Static POSIX shell script for macOS single-instance self-update relaunch.
+/// Zero string interpolation: `old_pid` and `app_path` are passed strictly as positional
+/// arguments (`$1` and `$2`). Waits up to 15s for the old PID to exit cleanly (with a
+/// SIGTERM fallback if still alive), then opens the updated `.app` bundle WITHOUT `-n`.
+pub const MACOS_RELAUNCH_SCRIPT: &str = concat!(
+    "pid=\"$1\"\n",
+    "app=\"$2\"\n",
+    "i=0\n",
+    "while [ \"$i\" -lt 150 ] && /bin/kill -0 \"$pid\" 2>/dev/null; do\n",
+    "  /bin/sleep 0.1\n",
+    "  i=$((i + 1))\n",
+    "done\n",
+    "if /bin/kill -0 \"$pid\" 2>/dev/null; then\n",
+    "  /bin/kill -TERM \"$pid\" 2>/dev/null || true\n",
+    "  j=0\n",
+    "  while [ \"$j\" -lt 30 ] && /bin/kill -0 \"$pid\" 2>/dev/null; do\n",
+    "    /bin/sleep 0.1\n",
+    "    j=$((j + 1))\n",
+    "  done\n",
+    "fi\n",
+    "exec /usr/bin/open \"$app\"\n",
+);
+
+#[cfg(any(target_os = "macos", test))]
+fn validate_macos_relaunch_inputs_with_sandbox(
+    app_path: &Path,
+    old_pid: u32,
+    sandboxed: bool,
+) -> Result<(), String> {
+    if old_pid == 0 {
+        return Err("Refusing macOS relaunch: old_pid must be greater than 0".to_string());
     }
-    sanitized_command(Path::new("/usr/bin/open"))
-        .args(["-n", &current_app.to_string_lossy()])
-        .spawn()
-        .is_ok()
+    if sandboxed {
+        return Err(
+            "Refusing macOS relaunch in sandboxed/test environment (HYDRA_NO_SERVICE_CTL / sandbox HOME)"
+                .to_string(),
+        );
+    }
+    if !app_path.is_absolute() {
+        return Err(format!(
+            "Refusing macOS relaunch: app path '{}' must be absolute",
+            app_path.display()
+        ));
+    }
+    let path_str = app_path
+        .to_str()
+        .ok_or_else(|| "Refusing macOS relaunch: app path is not valid UTF-8".to_string())?;
+    if has_control_chars(path_str) {
+        return Err(
+            "Refusing macOS relaunch: app path must not contain control characters".to_string(),
+        );
+    }
+    let file_name = app_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if !file_name.ends_with(".app") || file_name == ".app" {
+        return Err(format!(
+            "Refusing macOS relaunch: app path '{}' must be a .app bundle",
+            app_path.display()
+        ));
+    }
+    let meta = crate::security::assert_not_reparse_or_symlink(app_path)?;
+    if !meta.is_dir() {
+        return Err(format!(
+            "Refusing macOS relaunch: app path '{}' is not a directory",
+            app_path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Spawns a detached POSIX session helper that waits for `old_pid` to exit and then
+/// launches the replaced macOS `.app` bundle via `/usr/bin/open "$app"` (without `-n`),
+/// preventing duplicate instances during self-update.
+#[cfg(target_os = "macos")]
+pub fn spawn_macos_relaunch_after_exit(app_path: &Path, old_pid: u32) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+
+    extern "C" {
+        fn setsid() -> i32;
+    }
+
+    validate_macos_relaunch_inputs_with_sandbox(
+        app_path,
+        old_pid,
+        crate::security::is_sandboxed_service_env(),
+    )?;
+
+    let mut cmd = sanitized_command(Path::new("/bin/sh"));
+    cmd.arg("-c")
+        .arg(MACOS_RELAUNCH_SCRIPT)
+        .arg("hydra-relaunch")
+        .arg(old_pid.to_string())
+        .arg(app_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    // SAFETY: `setsid(2)` is async-signal-safe per POSIX.1-2008 and detaches the
+    // relaunch helper into a new session so terminating the old app process cannot
+    // signal or kill the helper before `/usr/bin/open` runs.
+    unsafe {
+        cmd.pre_exec(|| {
+            if setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Failed to spawn macOS relaunch helper: {e}"))
 }
 
 #[cfg(not(target_os = "macos"))]
-fn relaunch_macos_app_if_allowed(_current_app: &Path) -> bool {
-    false
+pub fn spawn_macos_relaunch_after_exit(_app_path: &Path, _old_pid: u32) -> Result<(), String> {
+    Err("macOS relaunch helper is only supported on macOS".to_string())
 }
 
 pub fn install_hydra_binaries(
@@ -2737,16 +2824,12 @@ mod tests {
         //    lockout if spawn fails).
         let hydra_dir = stage.join("hydra-home");
         fs::create_dir_all(&hydra_dir).unwrap();
-        let rt_download_only = InstallerRuntimeConfig {
-            prefs_hydra_dir: Some(hydra_dir.clone()),
-            ..rt_auto.clone()
-        };
         let applied = apply_companion_update_with_runtime(
             InstallNetworkOptions {
                 channel: Some("auto".to_string()),
                 ..Default::default()
             },
-            &rt_download_only,
+            &rt_auto,
         )
         .unwrap();
         assert_eq!(applied.strategy, "windows_nsis_installer");
@@ -2761,7 +2844,7 @@ mod tests {
             },
             &InstallerRuntimeConfig {
                 last_applied_sha256: prefs_after_download.last_applied_companion_sha256,
-                ..rt_download_only
+                ..rt_auto.clone()
             },
         )
         .unwrap();
@@ -2964,6 +3047,117 @@ mod tests {
         assert_eq!(missing.expected_sha256, mac_dmg_sha);
         assert_eq!(missing.latest_version, "dev-latest");
         assert!(missing.update_available);
+
+        let _ = fs::remove_dir_all(&stage);
+    }
+
+    #[test]
+    fn test_macos_relaunch_script_syntax_and_invariants() {
+        // Must use positional args strictly ($1, $2), never pass `-n` to `open`,
+        // and include clean exit wait + SIGTERM fallback before launching single instance.
+        assert!(MACOS_RELAUNCH_SCRIPT.contains("pid=\"$1\""));
+        assert!(MACOS_RELAUNCH_SCRIPT.contains("app=\"$2\""));
+        assert!(MACOS_RELAUNCH_SCRIPT.contains("exec /usr/bin/open \"$app\""));
+        assert!(!MACOS_RELAUNCH_SCRIPT.contains("open -n"));
+        assert!(!MACOS_RELAUNCH_SCRIPT.contains(" -n "));
+        assert!(MACOS_RELAUNCH_SCRIPT.contains("/bin/kill -0 \"$pid\""));
+        assert!(MACOS_RELAUNCH_SCRIPT.contains("/bin/kill -TERM \"$pid\""));
+
+        #[cfg(unix)]
+        {
+            use std::process::Stdio;
+            let mut child = std::process::Command::new("/bin/sh")
+                .arg("-n")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn /bin/sh -n");
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(MACOS_RELAUNCH_SCRIPT.as_bytes())
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "MACOS_RELAUNCH_SCRIPT failed /bin/sh -n: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+
+            // Verify POSIX positional argument binding with `hydra-relaunch` as $0.
+            let check = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg("printf '%s|%s' \"$1\" \"$2\"")
+                .arg("hydra-relaunch")
+                .arg("4242")
+                .arg("/Applications/Hydra Companion.app")
+                .output()
+                .expect("spawn /bin/sh positional check");
+            assert!(check.status.success());
+            assert_eq!(
+                String::from_utf8_lossy(&check.stdout),
+                "4242|/Applications/Hydra Companion.app"
+            );
+        }
+    }
+
+    #[test]
+    fn test_macos_relaunch_input_guards_and_sandbox_rejection() {
+        let stage = create_private_staging_dir("hydra-macos-relaunch-guard").unwrap();
+        let real_app = stage.join("Hydra Companion.app");
+        fs::create_dir_all(real_app.join("Contents/MacOS")).unwrap();
+
+        // 1. Valid non-symlink .app directory passes when NOT sandboxed.
+        assert!(validate_macos_relaunch_inputs_with_sandbox(&real_app, 12345, false).is_ok());
+
+        // 2. Sandboxed environment strictly refuses relaunch (P0 live-host safety).
+        let sbx_err = validate_macos_relaunch_inputs_with_sandbox(&real_app, 12345, true)
+            .expect_err("expected sandbox rejection");
+        assert!(sbx_err.contains("sandbox"));
+
+        // 3. `old_pid == 0` rejected.
+        let pid_err = validate_macos_relaunch_inputs_with_sandbox(&real_app, 0, false)
+            .expect_err("expected pid=0 rejection");
+        assert!(pid_err.contains("old_pid"));
+
+        // 4. Relative path rejected.
+        assert!(validate_macos_relaunch_inputs_with_sandbox(
+            Path::new("Hydra Companion.app"),
+            12345,
+            false
+        )
+        .is_err());
+
+        // 5. Non-.app directory rejected.
+        let not_app = stage.join("Hydra Companion");
+        fs::create_dir_all(&not_app).unwrap();
+        assert!(validate_macos_relaunch_inputs_with_sandbox(&not_app, 12345, false).is_err());
+
+        // 6. Regular file ending in .app (not a directory) rejected.
+        let file_app = stage.join("Fake.app");
+        fs::write(&file_app, b"not-a-dir").unwrap();
+        assert!(validate_macos_relaunch_inputs_with_sandbox(&file_app, 12345, false).is_err());
+
+        // 7. Symlinked .app bundle rejected.
+        #[cfg(unix)]
+        {
+            let sym_app = stage.join("Symlink.app");
+            std::os::unix::fs::symlink(&real_app, &sym_app).unwrap();
+            let sym_err = validate_macos_relaunch_inputs_with_sandbox(&sym_app, 12345, false)
+                .expect_err("expected symlink .app rejection");
+            assert!(sym_err.contains("symlink") || sym_err.contains("Refusing"));
+        }
+
+        // 8. Live `spawn_macos_relaunch_after_exit` MUST fail closed in test/sandbox env
+        //    (tests run under HYDRA_NO_SERVICE_CTL=1 or temporary HOME).
+        #[cfg(target_os = "macos")]
+        {
+            if crate::security::is_sandboxed_service_env() {
+                assert!(spawn_macos_relaunch_after_exit(&real_app, std::process::id()).is_err());
+            }
+        }
 
         let _ = fs::remove_dir_all(&stage);
     }

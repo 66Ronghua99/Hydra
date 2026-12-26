@@ -163,6 +163,11 @@ export function UpdateCard({
           <p className="muted">
             {t.update.savedToLabel} <code>{applyResult.target_path}</code>
           </p>
+          {applyResult.restarted && applyResult.message && (
+            <p className="muted" style={{ marginTop: 6, marginBottom: 0 }} data-testid="update-restarting-note">
+              {applyResult.message}
+            </p>
+          )}
           {applyResult.install_command && (
             <div>
               <p className="muted">{t.update.debCommandLabel}</p>

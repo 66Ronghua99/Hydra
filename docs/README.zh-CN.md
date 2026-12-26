@@ -76,6 +76,14 @@
 - [Linux x64 (.deb)](https://github.com/66Ronghua99/Hydra/releases/download/dev-latest/hydra-companion-linux-amd64.deb)
 - [全部版本](https://github.com/66Ronghua99/Hydra/releases)
 
+> [!NOTE]
+> **首次启动说明（开源未签名构建）**
+> - **macOS**（提示「已损坏，无法打开」或「Apple 无法验证」）：
+>   - **方式一（推荐，终端一行命令）**：将 **Hydra Companion.app** 拖入「应用程序」后执行 `xattr -cr "/Applications/Hydra Companion.app"`（或在打开 DMG 前先执行 `xattr -cr ~/Downloads/hydra-companion-darwin-arm64.dmg`）。
+>   - **方式二（系统设置，兼容 macOS Sequoia）**：打开 **系统设置 → 隐私与安全性 → 仍要打开**。
+> - **Windows**（SmartScreen 提示「Windows 已保护你的电脑」）：点击 **「更多信息」→「仍要运行」**（可先对照 GitHub Release 页面附带的 `hydra-companion-checksums.txt` 校验 SHA-256）。
+> - [完整安装与排查指南 →](getting-started.md#troubleshooting-app-wont-open-after-installing)
+
 打开 **Hydra Companion**，选择 **本地单机模式**，设置凭据与工作区目录即可在浏览器启动工作台——无需命令行，也无需提前安装 Tailscale。后续需要手机访问或接入其他电脑时，可在桌面伴侣内一键切换为 **Tailscale 远程/多机模式**。[快速上手 →](getting-started.md)
 
 ### 命令行安装 / 无界面服务器（macOS & Linux）
