@@ -524,7 +524,7 @@ func TestCoworkerRPC_All4ReadAnd16SignedWrites(t *testing.T) {
 		action  string
 		payload any
 	}{
-		{protocol.ActionCreateCoworker, protocol.CreateCoworkerRequest{ID: "dev", Name: "Dev", Runtime: protocol.CoworkerRuntimeSpec{CLI: "codex"}}},
+		{protocol.ActionCreateCoworker, protocol.CreateCoworkerRequest{ID: "dev", Name: "Dev", Runtime: protocol.CoworkerRuntimeSpec{CLI: "codex"}, AutoTrust: true}},
 		{protocol.ActionUpdateCoworker, protocol.UpdateCoworkerRequest{ID: "dev", Name: &name}},
 		{protocol.ActionDeleteCoworker, protocol.DeleteCoworkerRequest{ID: "dev"}},
 		{protocol.ActionTrustCoworker, protocol.TrustCoworkerRequest{ID: "dev", ScopeRoot: allowedDir, ConfigHash: "abc", Trusted: true}},

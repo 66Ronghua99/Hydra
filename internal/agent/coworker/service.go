@@ -72,19 +72,20 @@ func (m *Manager) emitRosterUpdated(scopeRoot string) {
 	if m.onEvent == nil || m.roster == nil {
 		return
 	}
-	var scopes []string
-	if strings.TrimSpace(scopeRoot) != "" {
-		scopes = []string{scopeRoot}
+	var extra []string
+	if sr := strings.TrimSpace(scopeRoot); sr != "" {
+		extra = []string{sr}
 	}
-	list, err := m.roster.List(scopes)
+	list, knownScopes, err := m.listCoworkersAggregated(extra)
 	if err != nil {
 		return
 	}
 	m.attachPendingMemoryCounts(list)
 	m.onEvent(protocol.EventCoworkerRosterUpdated, protocol.CoworkerRosterUpdatedEvent{
-		MachineID: m.machineID,
-		ScopeRoot: strings.TrimSpace(scopeRoot),
-		Coworkers: list,
+		MachineID:   m.machineID,
+		ScopeRoot:   strings.TrimSpace(scopeRoot),
+		Coworkers:   list,
+		KnownScopes: knownScopes,
 	})
 }
 
@@ -99,22 +100,73 @@ func newWorkroomID() (string, error) {
 // --- Read RPC Service Methods ---
 
 func (m *Manager) ListCoworkers(_ context.Context, req protocol.ListCoworkersRequest) (*protocol.ListCoworkersResponse, error) {
-	var scopes []string
+	var (
+		coworkers   []protocol.CoworkerSummary
+		knownScopes []protocol.CoworkerScopeSummary
+		err         error
+	)
 	if sr := strings.TrimSpace(req.ScopeRoot); sr != "" {
-		scopes = []string{sr}
-	}
-	coworkers, err := m.roster.List(scopes)
-	if err != nil {
-		return nil, err
+		normExplicit, normErr := NormalizeScopeRoot(sr, m.fsPolicy())
+		if normErr != nil {
+			return nil, normErr
+		}
+		coworkers, err = m.roster.List([]string{normExplicit})
+		if err != nil {
+			return nil, err
+		}
+		// Build KnownScopes from all auto-discovered roots union the explicit scope.
+		knownRoots := m.collectKnownScopeRoots()
+		seen := make(map[string]struct{}, len(knownRoots)+1)
+		allRoots := make([]string, 0, len(knownRoots)+1)
+		for _, r := range knownRoots {
+			seen[r] = struct{}{}
+			allRoots = append(allRoots, r)
+		}
+		if normExplicit != "" {
+			if _, ok := seen[normExplicit]; !ok {
+				if info, statErr := os.Stat(normExplicit); statErr == nil && info.IsDir() && !m.IsInternalPath(normExplicit) {
+					seen[normExplicit] = struct{}{}
+					allRoots = append(allRoots, normExplicit)
+				}
+			}
+		}
+		countByScope := make(map[string]int, len(allRoots))
+		explicitCount := 0
+		for _, cw := range coworkers {
+			if cw.ScopeRoot == normExplicit && normExplicit != "" {
+				explicitCount++
+			}
+		}
+		validRoots := make([]string, 0, len(allRoots))
+		for _, r := range allRoots {
+			if r == normExplicit {
+				validRoots = append(validRoots, r)
+				countByScope[r] = explicitCount
+				continue
+			}
+			items, scopeErr := m.roster.ListScope(r)
+			if scopeErr != nil {
+				continue
+			}
+			validRoots = append(validRoots, r)
+			countByScope[r] = len(items)
+		}
+		knownScopes = buildKnownScopeSummaries(validRoots, countByScope)
+	} else {
+		coworkers, knownScopes, err = m.listCoworkersAggregated(nil)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if coworkers == nil {
 		coworkers = []protocol.CoworkerSummary{}
 	}
 	m.attachPendingMemoryCounts(coworkers)
 	resp := &protocol.ListCoworkersResponse{
-		MachineID: m.machineID,
-		Coworkers: coworkers,
-		DraftJobs: m.ListDraftJobs(),
+		MachineID:   m.machineID,
+		Coworkers:   coworkers,
+		KnownScopes: knownScopes,
+		DraftJobs:   m.ListDraftJobs(),
 	}
 	if req.IncludeTemplates {
 		resp.Templates = StarterTemplates()
@@ -225,6 +277,14 @@ func (m *Manager) CreateCoworker(_ context.Context, req protocol.CreateCoworkerR
 	if err != nil {
 		return nil, err
 	}
+	m.rememberScopeRoot(detail.Summary.ScopeRoot)
+	if req.AutoTrust && detail.Summary.ScopeRoot != "" {
+		trustedSummary, trustErr := m.roster.Trust(detail.Summary.ScopeRoot, detail.Summary.ID, detail.Summary.ConfigHash, true)
+		if trustErr != nil {
+			return nil, trustErr
+		}
+		detail.Summary = trustedSummary
+	}
 	m.attachPendingMemoryCount(&detail.Summary)
 	m.emitRosterUpdated(detail.Summary.ScopeRoot)
 	return &protocol.CreateCoworkerResponse{
@@ -258,6 +318,7 @@ func (m *Manager) UpdateCoworker(_ context.Context, req protocol.UpdateCoworkerR
 	if err != nil {
 		return nil, err
 	}
+	m.rememberScopeRoot(detail.Summary.ScopeRoot)
 	if req.MemoryMD != nil && detail.MemoryMD != oldMem {
 		m.recordMemoryRevisionWithBaseline(MemoryTargetCoworker, detail.Summary.ScopeRoot, detail.Summary.ID, "", "owner", "owner_edit", oldMem, detail.MemoryMD)
 	}
@@ -286,6 +347,7 @@ func (m *Manager) TrustCoworker(_ context.Context, req protocol.TrustCoworkerReq
 	if err != nil {
 		return nil, err
 	}
+	m.rememberScopeRoot(summary.ScopeRoot)
 	m.attachPendingMemoryCount(&summary)
 	m.emitRosterUpdated(summary.ScopeRoot)
 	return &protocol.TrustCoworkerResponse{
@@ -554,6 +616,9 @@ func (m *Manager) CreateWorkroom(ctx context.Context, req protocol.CreateWorkroo
 			_, _, _ = m.writeMemberAuthFiles(room.ID, mem.CoworkerID, tok)
 		}
 	}
+	for _, ws := range room.Workspaces {
+		m.rememberScopeRoot(ws.Path)
+	}
 
 	m.emitWorkroomUpdated(room)
 	return &protocol.CreateWorkroomResponse{
@@ -599,6 +664,11 @@ func (m *Manager) UpdateWorkroom(ctx context.Context, req protocol.UpdateWorkroo
 	}
 	if req.AutoRotateOnIdle != nil && !*req.AutoRotateOnIdle {
 		m.cancelAutoRotateForRoom(room.ID)
+	}
+	if req.Workspaces != nil {
+		for _, ws := range updated.Workspaces {
+			m.rememberScopeRoot(ws.Path)
+		}
 	}
 
 	m.emitWorkroomUpdated(updated)

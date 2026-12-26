@@ -127,6 +127,7 @@ import {
   type CancelCLILoginRequest,
   type CoworkerDetail,
   type CoworkerRosterUpdatedEvent,
+  type CoworkerScopeSummary,
   type CoworkerSummary,
   type CreateCoworkerRequest,
   type CreateTaskGroupRequest,
@@ -3881,5 +3882,85 @@ describe("PR-F2 protocol-ts NDJSON cursor & persistent IDB cache", () => {
     expect(createResp.ok && updateResp.ok && deleteResp.ok && triggerResp.ok).toBe(true);
     expect(triggerResp.message.meta?.manual_trigger).toBe(true);
     expect(updatedEv.schedules[0].id).toBe("sch-abcdef012345");
+  });
+
+  it("mirrors CoworkerScopeSummary, known_scopes, and signs create_coworker with auto_trust identically to Go", async () => {
+    const createReq: CreateCoworkerRequest = {
+      id: "repo-dev",
+      scope_root: "/repos/alpha",
+      name: "Repo Dev",
+      title: "",
+      runtime: { cli: "codex" },
+      permissions: { cli_permission: "workspace-write" },
+      soul_md: "# Repo Dev",
+      auto_trust: true,
+    };
+    // Match exact Go payload shape (omitting empty title)
+    const wirePayload = {
+      id: createReq.id,
+      scope_root: createReq.scope_root,
+      name: createReq.name,
+      runtime: createReq.runtime,
+      permissions: createReq.permissions,
+      soul_md: createReq.soul_md,
+      auto_trust: createReq.auto_trust,
+    };
+    const canonical = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-cw-scope-1",
+        machine_id: "m-01",
+        action: ActionCreateCoworker,
+        issued_at: 1796221000,
+        nonce: "nonce-cw-scope-1",
+        payload: wirePayload,
+      })
+    );
+    expect(canonical).toBe(
+      `{"action":"create_coworker","issued_at":1796221000,"machine_id":"m-01","nonce":"nonce-cw-scope-1","payload":{"auto_trust":true,"id":"repo-dev","name":"Repo Dev","permissions":{"cli_permission":"workspace-write"},"runtime":{"cli":"codex"},"scope_root":"/repos/alpha","soul_md":"# Repo Dev"},"req_id":"req-cw-scope-1"}`
+    );
+
+    const vm = new VaultKeyManager();
+    await vm.unlockWithPassphrase(
+      GO_VECTOR_PASSPHRASE,
+      GO_VECTOR_SALT_B64,
+      false,
+      GO_VECTOR_PUBKEY_B64
+    );
+    const pubKey = await crypto.subtle.importKey(
+      "raw",
+      base64ToUint8Array(GO_VECTOR_PUBKEY_B64),
+      { name: "Ed25519" },
+      false,
+      ["verify"]
+    );
+    const env = await vm.signWriteEnvelope("m-01", ActionCreateCoworker, wirePayload);
+    const { owner_sig, ...unsigned } = env;
+    const valid = await crypto.subtle.verify(
+      { name: "Ed25519" },
+      pubKey,
+      base64ToUint8Array(owner_sig),
+      new Uint8Array(canonicalWriteBytes(unsigned))
+    );
+    expect(valid).toBe(true);
+
+    const scope: CoworkerScopeSummary = {
+      scope_root: "/repos/alpha",
+      name: "alpha",
+      is_git_repo: true,
+      coworker_count: 2,
+    };
+    const listResp: ListCoworkersResponse = {
+      machine_id: "m-01",
+      coworkers: [],
+      known_scopes: [scope],
+    };
+    const rosterEv: CoworkerRosterUpdatedEvent = {
+      machine_id: "m-01",
+      scope_root: "/repos/alpha",
+      coworkers: [],
+      known_scopes: [scope],
+    };
+    expect(listResp.known_scopes?.[0].is_git_repo).toBe(true);
+    expect(rosterEv.known_scopes?.[0].coworker_count).toBe(2);
   });
 });

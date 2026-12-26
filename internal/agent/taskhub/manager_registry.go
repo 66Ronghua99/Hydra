@@ -42,6 +42,24 @@ func (m *Manager) collectScopes(ctx context.Context) []string {
 	return scopes
 }
 
+// KnownProjectRoots returns a deduplicated, sorted list of allowed non-empty
+// project root paths known to TaskHub (excluding global "").
+func (m *Manager) KnownProjectRoots(ctx context.Context) []string {
+	if m == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	scopes := m.collectScopes(ctx)
+	if len(scopes) <= 1 {
+		return nil
+	}
+	out := make([]string, len(scopes)-1)
+	copy(out, scopes[1:])
+	return out
+}
+
 type cachedScopeRegistry struct {
 	fingerprint string
 	reg         *ScopeRegistry
