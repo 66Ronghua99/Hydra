@@ -236,10 +236,10 @@ export function coworkerCompositeKey(
 }
 
 export function formatCoworkerScopeLabel(
-  scopeRoot: string,
+  scopeRoot: string | undefined,
   locale: Locale = "en"
 ): string {
-  const trimmed = scopeRoot.trim();
+  const trimmed = (scopeRoot ?? "").trim();
   if (!trimmed) return translate(locale, "common.global");
   return pathBaseName(trimmed, trimmed) || trimmed;
 }

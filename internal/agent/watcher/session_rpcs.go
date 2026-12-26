@@ -82,6 +82,60 @@ func (m *Manager) ListSessions(ctx context.Context) ([]protocol.SessionSummary, 
 	return out, nil
 }
 
+// KnownProjectPaths returns a deduplicated, sorted list of project paths observed
+// across non-bot, non-internal cached and seeded sessions without triggering a scan.
+func (m *Manager) KnownProjectPaths() []string {
+	type sessionRef struct {
+		agentType   string
+		sessionID   string
+		projectPath string
+	}
+	m.mu.RLock()
+	refs := make([]sessionRef, 0, len(m.sessions))
+	for _, cs := range m.sessions {
+		if p := strings.TrimSpace(cs.rec.ProjectPath); p != "" {
+			refs = append(refs, sessionRef{
+				agentType:   cs.rec.AgentType,
+				sessionID:   cs.rec.SessionID,
+				projectPath: p,
+			})
+		}
+	}
+	m.mu.RUnlock()
+
+	if m.state != nil {
+		if seeded, err := m.state.ListSeededSessions(); err == nil {
+			for _, st := range seeded {
+				if st.Hidden {
+					continue
+				}
+				if p := strings.TrimSpace(st.SeededProjectPath); p != "" {
+					refs = append(refs, sessionRef{
+						agentType:   st.AgentType,
+						sessionID:   st.SessionID,
+						projectPath: p,
+					})
+				}
+			}
+		}
+	}
+
+	seen := make(map[string]struct{}, len(refs))
+	out := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		if m.isBotOrInternalSession(ref.agentType, ref.sessionID, ref.projectPath) {
+			continue
+		}
+		if _, dup := seen[ref.projectPath]; dup {
+			continue
+		}
+		seen[ref.projectPath] = struct{}{}
+		out = append(out, ref.projectPath)
+	}
+	sort.Strings(out)
+	return out
+}
+
 func (m *Manager) ReadMessages(ctx context.Context, agentType, sessionID string, beforeSeq int64, limit int) ([]protocol.ContentMessage, error) {
 	cs, st, rpcErr := m.lookupSessionForAction(agentType, sessionID)
 	if rpcErr != nil {

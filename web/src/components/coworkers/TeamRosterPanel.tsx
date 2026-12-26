@@ -8,8 +8,9 @@ import {
   Copy,
   Cpu,
   Download,
-  Globe,
   FolderGit2,
+  FolderSearch,
+  Globe,
   Loader2,
   MessageSquarePlus,
   Plus,
@@ -25,9 +26,13 @@ import {
 } from "lucide-react";
 import type {
   CoworkerDraftJob,
+  CoworkerScopeSummary,
   CoworkerSummary,
+  HydraClient,
   MachineInfo,
 } from "@hydra/protocol";
+import { DirectoryPicker } from "../DirectoryPicker.js";
+import { normalizeDirPath, pathBaseName } from "../../utils/pathUtils.js";
 import {
   coworkerCompositeKey,
   coworkerPermissionBadgeClass,
@@ -45,18 +50,26 @@ export type RosterScopeFilter = "all" | "global" | "repo";
 export function filterRosterCoworkers(
   coworkers: ReadonlyArray<CoworkerSummary>,
   scopeFilter: RosterScopeFilter,
-  query: string
+  query: string,
+  projectScopeRoot?: string
 ): CoworkerSummary[] {
   const q = query.trim().toLowerCase();
+  const normProject = normalizeDirPath(projectScopeRoot ?? "");
   return coworkers.filter((c) => {
     if (scopeFilter === "global" && c.scope_root) return false;
-    if (scopeFilter === "repo" && !c.scope_root) return false;
+    if (scopeFilter === "repo") {
+      if (!c.scope_root) return false;
+      if (normProject && normalizeDirPath(c.scope_root) !== normProject) {
+        return false;
+      }
+    }
     if (!q) return true;
     const haystack = [
       c.name,
       c.id,
       c.title,
       c.description ?? "",
+      c.scope_root ?? "",
       c.runtime.cli,
       c.runtime.model ?? "",
       ...(c.skills ?? []),
@@ -67,13 +80,52 @@ export function filterRosterCoworkers(
   });
 }
 
+export function buildPopulatedProjectScopes(
+  coworkers: ReadonlyArray<CoworkerSummary>,
+  knownScopes?: ReadonlyArray<CoworkerScopeSummary>
+): CoworkerScopeSummary[] {
+  const counts = new Map<string, number>();
+  for (const c of coworkers) {
+    const norm = normalizeDirPath(c.scope_root);
+    if (!norm) continue;
+    counts.set(norm, (counts.get(norm) ?? 0) + 1);
+  }
+  const metaByRoot = new Map<string, CoworkerScopeSummary>();
+  for (const s of knownScopes ?? []) {
+    const norm = normalizeDirPath(s.scope_root);
+    if (norm) metaByRoot.set(norm, { ...s, scope_root: norm });
+  }
+  const out: CoworkerScopeSummary[] = [];
+  for (const [root, count] of counts.entries()) {
+    if (count <= 0) continue;
+    const meta = metaByRoot.get(root);
+    out.push({
+      scope_root: root,
+      name: meta?.name || pathBaseName(root, root) || root,
+      is_git_repo: meta?.is_git_repo ?? false,
+      coworker_count: count,
+    });
+  }
+  return out.sort((a, b) => {
+    if (b.coworker_count !== a.coworker_count) {
+      return b.coworker_count - a.coworker_count;
+    }
+    const byName = a.name.localeCompare(b.name);
+    if (byName !== 0) return byName;
+    return a.scope_root.localeCompare(b.scope_root);
+  });
+}
+
 export type RosterExportAction =
   | { kind: "copy" }
   | { kind: "download" }
   | { kind: "push"; targetMachine: MachineInfo };
 
 export interface TeamRosterPanelProps {
+  client?: HydraClient;
+  machineId?: string;
   coworkers: ReadonlyArray<CoworkerSummary>;
+  knownScopes?: ReadonlyArray<CoworkerScopeSummary>;
   draftJobs?: ReadonlyArray<CoworkerDraftJob>;
   loading?: boolean;
   error?: string;
@@ -84,7 +136,10 @@ export interface TeamRosterPanelProps {
     coworker: CoworkerSummary,
     opts?: { initialDoc?: "soul" | "memory" }
   ) => void;
-  onRecruitClick: () => void;
+  onRecruitClick: (defaultScopeRoot?: string) => void;
+  onScanProjectScope?: (
+    scopeRoot: string
+  ) => Promise<{ ok: boolean; scopeRoot: string; foundCount: number; error?: string }>;
   onOpenImport?: () => void;
   onExportCoworkers?: (
     selected: ReadonlyArray<CoworkerSummary>,
@@ -98,7 +153,10 @@ export interface TeamRosterPanelProps {
 }
 
 export function TeamRosterPanel({
+  client,
+  machineId,
   coworkers,
+  knownScopes = [],
   draftJobs = [],
   loading = false,
   error,
@@ -107,6 +165,7 @@ export function TeamRosterPanel({
   writableOtherMachines = [],
   onSelectCoworker,
   onRecruitClick,
+  onScanProjectScope,
   onOpenImport,
   onExportCoworkers,
   onStartWorkroomWith,
@@ -116,6 +175,11 @@ export function TeamRosterPanel({
 }: TeamRosterPanelProps) {
   const { t, locale } = useTranslation();
   const [scopeFilter, setScopeFilter] = useState<RosterScopeFilter>("all");
+  const [selectedProjectScope, setSelectedProjectScope] = useState<string>("");
+  const [scanPickerOpen, setScanPickerOpen] = useState(false);
+  const [scanningProject, setScanningProject] = useState(false);
+  const [scanNotice, setScanNotice] = useState("");
+  const [scanError, setScanError] = useState("");
   const [search, setSearch] = useState("");
   const [selectMode, setSelectMode] = useState(false);
   const [checkedKeys, setCheckedKeys] = useState<Set<string>>(() => new Set());
@@ -175,10 +239,74 @@ export function TeamRosterPanel({
     [visibleDraftJobs]
   );
 
-  const visibleCoworkers = useMemo(
-    () => filterRosterCoworkers(coworkers, scopeFilter, search),
-    [coworkers, scopeFilter, search]
+  const populatedProjectScopes = useMemo(
+    () => buildPopulatedProjectScopes(coworkers, knownScopes),
+    [coworkers, knownScopes]
   );
+
+  useEffect(() => {
+    if (
+      selectedProjectScope &&
+      !populatedProjectScopes.some((s) => s.scope_root === selectedProjectScope)
+    ) {
+      setSelectedProjectScope("");
+    }
+  }, [populatedProjectScopes, selectedProjectScope]);
+
+  const effectiveDefaultRecruitScope = useMemo(() => {
+    if (scopeFilter !== "repo") return "";
+    if (selectedProjectScope) return selectedProjectScope;
+    if (populatedProjectScopes.length === 1) {
+      return populatedProjectScopes[0]!.scope_root;
+    }
+    if (knownScopes.length === 1) {
+      return normalizeDirPath(knownScopes[0]!.scope_root);
+    }
+    return "";
+  }, [scopeFilter, selectedProjectScope, populatedProjectScopes, knownScopes]);
+
+  const visibleCoworkers = useMemo(
+    () =>
+      filterRosterCoworkers(
+        coworkers,
+        scopeFilter,
+        search,
+        scopeFilter === "repo" ? selectedProjectScope : ""
+      ),
+    [coworkers, scopeFilter, search, selectedProjectScope]
+  );
+
+  const handleScanDirectory = async (pickedPath: string) => {
+    if (!onScanProjectScope || scanningProject) return;
+    const norm = normalizeDirPath(pickedPath);
+    if (!norm) return;
+    setScanPickerOpen(false);
+    setScanningProject(true);
+    setScanError("");
+    setScanNotice("");
+    try {
+      const res = await onScanProjectScope(norm);
+      const label = pathBaseName(norm, norm) || norm;
+      if (!res.ok) {
+        setScanError(res.error ?? t("roster.scanProjectErr"));
+        return;
+      }
+      if (res.foundCount > 0) {
+        setScopeFilter("repo");
+        setSelectedProjectScope(res.scopeRoot);
+        setScanNotice(
+          t("roster.scanProjectFoundNotice", {
+            name: label,
+            count: res.foundCount,
+          })
+        );
+      } else {
+        setScanNotice(t("roster.scanProjectEmptyNotice", { name: label }));
+      }
+    } finally {
+      setScanningProject(false);
+    }
+  };
 
   const selectedForExport = useMemo(
     () =>
@@ -332,7 +460,7 @@ export function TeamRosterPanel({
           <button
             type="button"
             disabled={writesDisabled}
-            onClick={onRecruitClick}
+            onClick={() => onRecruitClick(effectiveDefaultRecruitScope || undefined)}
             className="inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-3 py-1.5 text-xs font-medium text-accent-fg transition shrink-0"
           >
             <Plus className="h-3.5 w-3.5" />
@@ -503,7 +631,13 @@ export function TeamRosterPanel({
               <button
                 key={tab.id}
                 type="button"
-                onClick={() => setScopeFilter(tab.id)}
+                data-testid={`roster-scope-tab-${tab.id}`}
+                onClick={() => {
+                  setScopeFilter(tab.id);
+                  if (tab.id !== "repo") {
+                    setSelectedProjectScope("");
+                  }
+                }}
                 className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
                   active
                     ? "bg-surface text-fg shadow-xs border border-line-subtle"
@@ -516,18 +650,132 @@ export function TeamRosterPanel({
           })}
         </div>
 
-        <div className="relative flex-1 min-w-[160px] max-w-xs">
-          <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-fg-faint" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder={t("roster.filterPlaceholder")}
-            aria-label={t("roster.filterAria")}
-            className="w-full rounded-lg border border-line bg-input pl-8 pr-2.5 py-1.5 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line"
-          />
+        <div className="flex flex-wrap items-center gap-2 flex-1 justify-end min-w-0">
+          <div className="relative flex-1 min-w-[150px] max-w-xs">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-fg-faint" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder={t("roster.filterPlaceholder")}
+              aria-label={t("roster.filterAria")}
+              className="w-full rounded-lg border border-line bg-input pl-8 pr-2.5 py-1.5 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line"
+            />
+          </div>
+
+          {client && machineId && onScanProjectScope && (
+            <button
+              type="button"
+              data-testid="roster-scan-project-btn"
+              disabled={scanningProject}
+              onClick={() => setScanPickerOpen((o) => !o)}
+              title={t("roster.scanProjectTitle")}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface hover:bg-hover disabled:opacity-40 px-2.5 py-1.5 text-[11px] font-medium text-fg-secondary hover:text-fg transition shrink-0"
+            >
+              {scanningProject ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+              ) : (
+                <FolderSearch className="h-3.5 w-3.5 shrink-0" />
+              )}
+              <span>{t("roster.scanProjectBtn")}</span>
+            </button>
+          )}
         </div>
       </div>
+
+      {/* Per-Project Sub-Filter Bar (only populated projects with coworker_count > 0) */}
+      {scopeFilter === "repo" && populatedProjectScopes.length > 0 && (
+        <div
+          data-testid="roster-project-filter-bar"
+          className="flex flex-wrap items-center gap-1.5"
+        >
+          <button
+            type="button"
+            data-testid="roster-project-chip-all"
+            onClick={() => setSelectedProjectScope("")}
+            className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition ${
+              !selectedProjectScope
+                ? "border-accent-line bg-accent-subtle text-accent-text"
+                : "border-line-subtle bg-surface-subtle text-fg-muted hover:text-fg"
+            }`}
+          >
+            <span>{t("roster.allProjects")}</span>
+          </button>
+          {populatedProjectScopes.map((proj) => {
+            const active = selectedProjectScope === proj.scope_root;
+            return (
+              <button
+                key={proj.scope_root}
+                type="button"
+                title={proj.scope_root}
+                data-testid={`roster-project-chip-${proj.name}`}
+                onClick={() => setSelectedProjectScope(proj.scope_root)}
+                className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition max-w-[220px] ${
+                  active
+                    ? "border-accent-line bg-accent-subtle text-accent-text"
+                    : "border-line-subtle bg-surface-subtle text-fg-secondary hover:text-fg"
+                }`}
+              >
+                <FolderGit2 className="h-3 w-3 shrink-0" />
+                <span className="truncate">{proj.name}</span>
+                <span className="text-[10px] opacity-80 tabular-nums">
+                  ({proj.coworker_count})
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Inline DirectoryPicker for Scan Project */}
+      {scanPickerOpen && client && machineId && onScanProjectScope && (
+        <div data-testid="roster-scan-project-picker">
+          <DirectoryPicker
+            client={client}
+            machineId={machineId}
+            selectedPath={selectedProjectScope}
+            recentPaths={knownScopes.map((s) => s.scope_root)}
+            onSelectPath={(p) => void handleScanDirectory(p)}
+            onClose={() => setScanPickerOpen(false)}
+          />
+        </div>
+      )}
+
+      {scanNotice && (
+        <div
+          role="status"
+          data-testid="roster-scan-notice"
+          className="rounded-lg border border-info-line bg-info-subtle px-3 py-2 text-xs text-info flex items-center justify-between gap-2"
+        >
+          <span className="truncate">{scanNotice}</span>
+          <button
+            type="button"
+            onClick={() => setScanNotice("")}
+            className="text-info hover:opacity-80 shrink-0"
+            aria-label={t("common.dismiss")}
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {scanError && (
+        <div
+          role="alert"
+          data-testid="roster-scan-error"
+          className="rounded-lg border border-danger-line bg-danger-subtle px-3 py-2 text-xs text-danger flex items-center justify-between gap-2"
+        >
+          <span className="truncate">{scanError}</span>
+          <button
+            type="button"
+            onClick={() => setScanError("")}
+            className="text-danger hover:opacity-80 shrink-0"
+            aria-label={t("common.dismiss")}
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       {error && (
         <div
@@ -579,6 +827,23 @@ export function TeamRosterPanel({
                       {job.cli}
                       {job.model ? `/${job.model}` : ""}
                       {job.effort ? ` · ${job.effort}` : ""}
+                    </span>
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span
+                    data-testid={`draft-job-scope-${job.job_id}`}
+                    title={job.scope_root || "~/.hydra/coworkers"}
+                    className="inline-flex items-center gap-1 rounded-md border border-line-subtle bg-surface-subtle px-1.5 py-0.5 text-[10px] text-fg-secondary max-w-full"
+                  >
+                    {job.scope_root ? (
+                      <FolderGit2 className="h-2.5 w-2.5 text-fg-muted shrink-0" />
+                    ) : (
+                      <Globe className="h-2.5 w-2.5 text-fg-muted shrink-0" />
+                    )}
+                    <span className="truncate">
+                      {formatCoworkerScopeLabel(job.scope_root ?? "", locale)}
                     </span>
                   </span>
                 </div>
@@ -650,7 +915,7 @@ export function TeamRosterPanel({
           {coworkers.length === 0 && (
             <button
               type="button"
-              onClick={onRecruitClick}
+              onClick={() => onRecruitClick(effectiveDefaultRecruitScope || undefined)}
               className="mt-1 inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover px-3 py-1.5 text-xs font-medium text-accent-fg transition"
             >
               <Plus className="h-3.5 w-3.5" />

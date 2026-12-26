@@ -2,6 +2,7 @@ import React from "react";
 import type {
   CoworkerDetail,
   CoworkerDraftJob,
+  CoworkerScopeSummary,
   CoworkerSummary,
   CoworkerTemplate,
   CreateWorkroomResponse,
@@ -54,6 +55,7 @@ export interface CoworkersModalsHostProps {
   writesDisabled: boolean;
   writableOtherMachines: MachineInfo[];
   coworkers: CoworkerSummary[];
+  knownScopes?: CoworkerScopeSummary[];
   templates: CoworkerTemplate[];
   selectedRosterCoworker: CoworkerSummary | null;
   selectedRosterInitialDoc?: "soul" | "memory";
@@ -61,7 +63,9 @@ export interface CoworkersModalsHostProps {
   transferModal: CoworkerTransferModalState | null;
   showNewWorkroomModal: boolean;
   newWorkroomInitialMemberIds: string[];
+  newWorkroomInitialMemberKeys?: string[];
   showRecruitModal: boolean;
+  recruitDefaultScopeRoot?: string;
   inlineFileModal: InlineFileModalState | null;
   inlineDiffModal: InlineDiffModalState | null;
   selectedWorkroom?: WorkroomSummary | null;
@@ -97,6 +101,7 @@ export function CoworkersModalsHost({
   writesDisabled,
   writableOtherMachines,
   coworkers,
+  knownScopes = [],
   templates,
   selectedRosterCoworker,
   selectedRosterInitialDoc = "soul",
@@ -104,7 +109,9 @@ export function CoworkersModalsHost({
   transferModal,
   showNewWorkroomModal,
   newWorkroomInitialMemberIds,
+  newWorkroomInitialMemberKeys = [],
   showRecruitModal,
+  recruitDefaultScopeRoot = "",
   inlineFileModal,
   inlineDiffModal,
   selectedWorkroom = null,
@@ -209,6 +216,12 @@ export function CoworkersModalsHost({
               ? coworkers
               : undefined
           }
+          initialTargetKnownScopes={
+            transferModal.mode !== "push_machine" &&
+            transferModal.targetMachine.machine_id === activeMachineId
+              ? knownScopes
+              : undefined
+          }
           expectedCoworkerId={transferModal.expectedCoworkerId}
           initialBundle={transferModal.initialBundle}
           sourceMachineName={transferModal.sourceMachineName}
@@ -232,7 +245,9 @@ export function CoworkersModalsHost({
           vault={vault}
           machineId={activeMachineId}
           coworkers={coworkers}
+          knownScopes={knownScopes}
           initialMemberIds={newWorkroomInitialMemberIds}
+          initialMemberKeys={newWorkroomInitialMemberKeys}
           onClose={() => setShowNewWorkroomModal(false)}
           onCreated={(resp) => {
             setShowNewWorkroomModal(false);
@@ -253,6 +268,8 @@ export function CoworkersModalsHost({
           vault={vault}
           machineId={activeMachineId}
           templates={templates}
+          knownScopes={knownScopes}
+          defaultScopeRoot={recruitDefaultScopeRoot}
           onClose={() => setShowRecruitModal(false)}
           onDraftStarted={(job) => {
             setDraftJobs((prev) => upsertDraftJobInList(prev, job, false));

@@ -172,18 +172,27 @@ type WorkroomMessage struct {
 
 // --- Read RPC Request/Response pairs ---
 
+// CoworkerScopeSummary summarizes a discovered Project-Local scope root on a machine.
+type CoworkerScopeSummary struct {
+	ScopeRoot     string `json:"scope_root"`
+	Name          string `json:"name"`
+	IsGitRepo     bool   `json:"is_git_repo"`
+	CoworkerCount int    `json:"coworker_count"`
+}
+
 // ListCoworkersRequest lists global and optional repo-local Coworkers plus starter templates.
 type ListCoworkersRequest struct {
 	ScopeRoot        string `json:"scope_root,omitempty"`
 	IncludeTemplates bool   `json:"include_templates,omitempty"`
 }
 
-// ListCoworkersResponse returns discovered Coworkers, starter templates, and active/failed draft jobs for a machine.
+// ListCoworkersResponse returns discovered Coworkers, known project scopes, starter templates, and active/failed draft jobs for a machine.
 type ListCoworkersResponse struct {
-	MachineID string             `json:"machine_id"`
-	Coworkers []CoworkerSummary  `json:"coworkers"`
-	Templates []CoworkerTemplate `json:"templates,omitempty"`
-	DraftJobs []CoworkerDraftJob `json:"draft_jobs,omitempty"`
+	MachineID   string                 `json:"machine_id"`
+	Coworkers   []CoworkerSummary      `json:"coworkers"`
+	KnownScopes []CoworkerScopeSummary `json:"known_scopes,omitempty"`
+	Templates   []CoworkerTemplate     `json:"templates,omitempty"`
+	DraftJobs   []CoworkerDraftJob     `json:"draft_jobs,omitempty"`
 }
 
 // GetCoworkerRequest fetches a single Coworker blueprint including SOUL.md and MEMORY.md.
@@ -244,6 +253,7 @@ type CreateCoworkerRequest struct {
 	SoulMD      string                  `json:"soul_md"`
 	MemoryMD    string                  `json:"memory_md,omitempty"`
 	TemplateID  string                  `json:"template_id,omitempty"`
+	AutoTrust   bool                    `json:"auto_trust,omitempty"`
 }
 
 // CreateCoworkerResponse returns the newly created Coworker detail.
@@ -700,9 +710,10 @@ type RollbackMemoryRevisionResponse struct {
 
 // CoworkerRosterUpdatedEvent notifies clients when a machine's Coworker roster changes.
 type CoworkerRosterUpdatedEvent struct {
-	MachineID string            `json:"machine_id"`
-	ScopeRoot string            `json:"scope_root,omitempty"`
-	Coworkers []CoworkerSummary `json:"coworkers"`
+	MachineID   string                 `json:"machine_id"`
+	ScopeRoot   string                 `json:"scope_root,omitempty"`
+	Coworkers   []CoworkerSummary      `json:"coworkers"`
+	KnownScopes []CoworkerScopeSummary `json:"known_scopes,omitempty"`
 }
 
 // CoworkerDraftJobEvent notifies clients when a background AI Coworker draft job changes state.

@@ -2,9 +2,11 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Cpu,
+  Info,
   LayoutGrid,
   Loader2,
   PenSquare,
+  ShieldCheck,
   Sparkles,
   UserPlus,
   Wand2,
@@ -16,12 +18,19 @@ import {
   type AIDraftCoworkerResponse,
   type CoworkerDetail,
   type CoworkerDraftJob,
+  type CoworkerScopeSummary,
   type CoworkerTemplate,
   type CreateCoworkerRequest,
   type CreateCoworkerResponse,
   type HydraClient,
   type VaultKeyManager,
 } from "@hydra/protocol";
+import {
+  CoworkerScopeSelector,
+  isScopeSelectionValid,
+  type CoworkerScopeMode,
+} from "./CoworkerScopeSelector.js";
+import { normalizeDirPath } from "../../utils/pathUtils.js";
 import {
   DEFAULT_STARTER_TEMPLATES,
   coworkerPermissionBadgeClass,
@@ -45,6 +54,7 @@ export type RecruitTab = "ai_draft" | "templates" | "custom";
 export interface RecruitFormState {
   id: string;
   scopeRoot: string;
+  autoTrust?: boolean;
   name: string;
   title: string;
   avatar: string;
@@ -63,6 +73,7 @@ export function createBlankRecruitForm(defaultScopeRoot = ""): RecruitFormState 
   return {
     id: "",
     scopeRoot: defaultScopeRoot,
+    autoTrust: false,
     name: "",
     title: "",
     avatar: "",
@@ -85,6 +96,7 @@ export function templateToFormState(
   return {
     id: tpl.id || slugifyCoworkerId(tpl.name),
     scopeRoot: defaultScopeRoot,
+    autoTrust: false,
     name: tpl.name,
     title: tpl.title,
     avatar: tpl.avatar ?? "",
@@ -140,9 +152,10 @@ export function buildCreateCoworkerPayload(
   form: RecruitFormState
 ): CreateCoworkerRequest {
   const effectiveId = slugifyCoworkerId(form.id) || slugifyCoworkerId(form.name);
+  const scopeRoot = normalizeDirPath(form.scopeRoot);
   return {
     id: effectiveId,
-    scope_root: form.scopeRoot.trim() || undefined,
+    scope_root: scopeRoot || undefined,
     name: form.name.trim(),
     title: form.title.trim(),
     avatar: form.avatar.trim() || undefined,
@@ -159,6 +172,7 @@ export function buildCreateCoworkerPayload(
     skills: parseSkillsInput(form.skillsText),
     soul_md: form.soulMd,
     memory_md: form.memoryMd.trim() ? form.memoryMd : undefined,
+    ...(scopeRoot && form.autoTrust ? { auto_trust: true } : {}),
   };
 }
 
@@ -167,6 +181,7 @@ export interface RecruitCoworkerModalProps {
   vault: VaultKeyManager;
   machineId: string;
   templates?: ReadonlyArray<CoworkerTemplate>;
+  knownScopes?: ReadonlyArray<CoworkerScopeSummary>;
   defaultScopeRoot?: string;
   initialTab?: RecruitTab;
   onClose: () => void;
@@ -180,6 +195,7 @@ export function RecruitCoworkerModal({
   vault,
   machineId,
   templates,
+  knownScopes = [],
   defaultScopeRoot = "",
   initialTab = "ai_draft",
   onClose,
@@ -188,6 +204,11 @@ export function RecruitCoworkerModal({
   onRequestUnlock,
 }: RecruitCoworkerModalProps) {
   const { t } = useTranslation();
+  const initialScopeRoot = normalizeDirPath(defaultScopeRoot);
+  const [scopeMode, setScopeMode] = useState<CoworkerScopeMode>(() =>
+    initialScopeRoot ? "project" : "global"
+  );
+  const [scopeRoot, setScopeRoot] = useState<string>(initialScopeRoot);
   const [tab, setTab] = useState<RecruitTab>(initialTab);
   const [prompt, setPrompt] = useState("");
   const [draftCli, setDraftCli] = useState("agy");
@@ -196,11 +217,25 @@ export function RecruitCoworkerModal({
   const [drafting, setDrafting] = useState(false);
   const [selectedCategory, setSelectedCategory] = useState("All");
   const [form, setForm] = useState<RecruitFormState>(() =>
-    createBlankRecruitForm(defaultScopeRoot)
+    createBlankRecruitForm(initialScopeRoot)
   );
   const [idTouched, setIdTouched] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
+
+  const effectiveScopeRoot = scopeMode === "project" ? normalizeDirPath(scopeRoot) : "";
+  const scopeValid = isScopeSelectionValid(scopeMode, scopeRoot);
+
+  const handleScopeChange = (next: { scopeMode: CoworkerScopeMode; scopeRoot: string }) => {
+    const norm = next.scopeMode === "project" ? normalizeDirPath(next.scopeRoot) : "";
+    setScopeMode(next.scopeMode);
+    setScopeRoot(norm);
+    setForm((prev) => ({
+      ...prev,
+      scopeRoot: norm,
+      autoTrust: next.scopeMode === "project" ? Boolean(prev.autoTrust) : false,
+    }));
+  };
 
   const draftShouldAutoInitRef = useRef(true);
   const customShouldAutoInitRef = useRef(true);
@@ -340,6 +375,10 @@ export function RecruitCoworkerModal({
   );
 
   const handleGenerateDraft = async () => {
+    if (!scopeValid) {
+      setError(t("scope.missingProjectPathHint"));
+      return;
+    }
     if (!prompt.trim()) {
       setError(t("recruit.errDescribeFirst"));
       return;
@@ -356,7 +395,7 @@ export function RecruitCoworkerModal({
         cli: draftCli || undefined,
         model: draftModel.trim() || undefined,
         effort: draftEffort.trim() || undefined,
-        scope_root: defaultScopeRoot || undefined,
+        scope_root: effectiveScopeRoot || undefined,
       },
       onRequestUnlock,
     });
@@ -373,14 +412,22 @@ export function RecruitCoworkerModal({
   const handleSelectTemplate = (tpl: CoworkerTemplate) => {
     customShouldAutoInitRef.current = false;
     customFromTemplateRef.current = true;
-    setForm(templateToFormState(tpl, defaultScopeRoot));
+    // Preserve user's selected scope & project path when choosing a starter template.
+    setForm(templateToFormState(tpl, effectiveScopeRoot));
     setIdTouched(false);
     setError("");
     setTab("custom");
   };
 
   const handleCreate = async () => {
-    const payload = buildCreateCoworkerPayload(form);
+    if (!scopeValid) {
+      setError(t("scope.missingProjectPathHint"));
+      return;
+    }
+    const payload = buildCreateCoworkerPayload({
+      ...form,
+      scopeRoot: effectiveScopeRoot,
+    });
     if (!payload.id || !payload.name) {
       setError(t("recruit.errIdNameRequired"));
       return;
@@ -484,9 +531,35 @@ export function RecruitCoworkerModal({
             </div>
           )}
 
+          {/* Shared Global vs Project-Local Scope Selector across all 3 tabs */}
+          <CoworkerScopeSelector
+            client={client}
+            machineId={machineId}
+            scopeMode={scopeMode}
+            scopeRoot={scopeRoot}
+            knownScopes={knownScopes}
+            coworkerIdPreview={
+              tab === "custom"
+                ? slugifyCoworkerId(form.id) || slugifyCoworkerId(form.name) || "<id>"
+                : "<id>"
+            }
+            disabled={drafting || submitting}
+            testIdPrefix="recruit-scope"
+            onChange={handleScopeChange}
+          />
+
           {/* Tab 1: AI Draft */}
           {tab === "ai_draft" && (
             <div className="space-y-4">
+              {scopeMode === "project" && (
+                <div
+                  data-testid="recruit-ai-untrusted-notice"
+                  className="rounded-xl border border-info-line bg-info-subtle px-3 py-2 text-[11px] text-info flex items-start gap-2"
+                >
+                  <Info className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                  <span>{t("recruit.aiProjectUntrustedNotice")}</span>
+                </div>
+              )}
               {/* Block 1: Role Description */}
               <div className="rounded-xl border border-line bg-canvas p-3.5 flex flex-col gap-3">
                 <div className="flex items-start gap-2">
@@ -802,6 +875,41 @@ export function RecruitCoworkerModal({
                   />
                 </label>
               </div>
+
+              {/* Project-Local Explicit Auto-Trust Opt-In (default unchecked = false) */}
+              {scopeMode === "project" && (
+                <div
+                  data-testid="recruit-auto-trust-box"
+                  className="rounded-xl border border-line bg-canvas p-3.5"
+                >
+                  <label className="flex items-start gap-2.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      data-testid="recruit-auto-trust-checkbox"
+                      checked={Boolean(form.autoTrust)}
+                      disabled={submitting}
+                      onChange={(e) =>
+                        setForm((prev) => ({
+                          ...prev,
+                          autoTrust: e.target.checked,
+                        }))
+                      }
+                      className="mt-0.5 rounded border-line accent-accent shrink-0"
+                    />
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex items-center gap-1.5 text-xs font-medium text-fg">
+                        <ShieldCheck className="h-3.5 w-3.5 text-success shrink-0" />
+                        <span>{t("recruit.autoTrustLabel")}</span>
+                      </div>
+                      <p className="text-[11px] text-fg-muted leading-relaxed">
+                        {form.autoTrust
+                          ? t("recruit.autoTrustCheckedHint")
+                          : t("recruit.autoTrustUncheckedHint")}
+                      </p>
+                    </div>
+                  </label>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -812,8 +920,10 @@ export function RecruitCoworkerModal({
           className="shrink-0 px-4 py-3 border-t border-line-subtle bg-surface-subtle flex flex-wrap items-center justify-between gap-2"
         >
           <span className="text-[11px] text-fg-muted min-w-0 truncate">
-            {form.scopeRoot
-              ? t("recruit.scopeRepo", { path: form.scopeRoot })
+            {scopeMode === "project"
+              ? effectiveScopeRoot
+                ? t("recruit.scopeRepo", { path: effectiveScopeRoot })
+                : t("scope.missingProjectPathHint")
               : t("recruit.scopeGlobal")}
           </span>
 
@@ -828,7 +938,8 @@ export function RecruitCoworkerModal({
             {tab === "ai_draft" && (
               <button
                 type="button"
-                disabled={drafting}
+                data-testid="recruit-ai-submit-btn"
+                disabled={drafting || !scopeValid}
                 onClick={() => void handleGenerateDraft()}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover px-3.5 py-1.5 text-xs font-medium text-accent-fg disabled:opacity-50 transition"
               >
@@ -845,7 +956,8 @@ export function RecruitCoworkerModal({
             {showEditableForm && (
               <button
                 type="button"
-                disabled={submitting}
+                data-testid="recruit-custom-submit-btn"
+                disabled={submitting || !scopeValid}
                 onClick={() => void handleCreate()}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover px-3.5 py-1.5 text-xs font-medium text-accent-fg disabled:opacity-50 transition"
               >

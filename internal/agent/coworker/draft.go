@@ -305,6 +305,7 @@ func (m *Manager) runAIDraftJob(ctx context.Context, jobID string, req protocol.
 		m.emitDraftJobUpdated(failedJob, false)
 		return
 	}
+	m.rememberScopeRoot(created.Summary.ScopeRoot)
 
 	m.mu.Lock()
 	rec, exists := m.draftJobs[jobID]

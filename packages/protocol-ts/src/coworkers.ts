@@ -235,6 +235,13 @@ export interface WorkroomMessage {
 
 // ---- RPC Request & Response Payloads ----
 
+export interface CoworkerScopeSummary {
+  scope_root: string;
+  name: string;
+  is_git_repo: boolean;
+  coworker_count: number;
+}
+
 export interface ListCoworkersRequest {
   scope_root?: string;
   include_templates?: boolean;
@@ -243,6 +250,7 @@ export interface ListCoworkersRequest {
 export interface ListCoworkersResponse {
   machine_id: string;
   coworkers: CoworkerSummary[];
+  known_scopes?: CoworkerScopeSummary[];
   templates?: CoworkerTemplate[];
   draft_jobs?: CoworkerDraftJob[];
 }
@@ -269,6 +277,8 @@ export interface CreateCoworkerRequest {
   skills?: string[];
   soul_md: string;
   memory_md?: string;
+  template_id?: string;
+  auto_trust?: boolean;
 }
 
 export interface CreateCoworkerResponse {
@@ -666,7 +676,9 @@ export interface RollbackMemoryRevisionResponse {
 
 export interface CoworkerRosterUpdatedEvent {
   machine_id: string;
+  scope_root?: string;
   coworkers: CoworkerSummary[];
+  known_scopes?: CoworkerScopeSummary[];
 }
 
 export interface CoworkerDraftJobEvent {

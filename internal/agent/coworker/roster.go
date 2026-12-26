@@ -180,6 +180,26 @@ func (r *Roster) List(scopeRoots []string) ([]protocol.CoworkerSummary, error) {
 	return results, nil
 }
 
+// ListScope discovers all Coworker blueprints strictly within a single normalized
+// scope ("" for global or canonical project root path).
+func (r *Roster) ListScope(scopeRoot string) ([]protocol.CoworkerSummary, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	normScope, err := NormalizeScopeRoot(scopeRoot, r.policy)
+	if err != nil {
+		return nil, err
+	}
+	items, err := r.listScopeLocked(normScope)
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].ID < items[j].ID
+	})
+	return items, nil
+}
+
 func (r *Roster) listScopeLocked(normScope string) ([]protocol.CoworkerSummary, error) {
 	var rootDir, baseDir string
 	if normScope == "" {

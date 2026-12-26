@@ -192,6 +192,11 @@ CREATE TABLE IF NOT EXISTS coworker_trusts (
 	PRIMARY KEY (scope_root, coworker_id)
 );
 
+CREATE TABLE IF NOT EXISTS coworker_known_scopes (
+	scope_root TEXT PRIMARY KEY,
+	updated_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS workrooms (
 	id TEXT PRIMARY KEY,
 	title TEXT NOT NULL,

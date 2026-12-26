@@ -5,6 +5,7 @@ import type {
   MachineInfo,
   UpdateCoworkerRequest,
 } from "@hydra/protocol";
+import { normalizeDirPath } from "../../utils/pathUtils.js";
 
 export const COWORKER_BUNDLE_FORMAT = "hydra-coworker-bundle" as const;
 export const COWORKER_BUNDLE_SCHEMA_VERSION = 1 as const;
@@ -815,6 +816,25 @@ export function matchGlobalCoworkerById(
   return targetCoworkers.find((c) => !c.scope_root && c.id === id);
 }
 
+/**
+ * Matches an existing coworker strictly within the chosen target scope:
+ * - Empty `scopeRoot` matches Global coworkers (`!c.scope_root`) only.
+ * - Non-empty `scopeRoot` matches Project-Local coworkers with the same normalized `scope_root`.
+ */
+export function matchCoworkerInScope(
+  targetCoworkers: ReadonlyArray<CoworkerSummary>,
+  id: string,
+  scopeRoot?: string
+): CoworkerSummary | undefined {
+  const normTarget = normalizeDirPath(scopeRoot ?? "");
+  if (!normTarget) {
+    return matchGlobalCoworkerById(targetCoworkers, id);
+  }
+  return targetCoworkers.find(
+    (c) => normalizeDirPath(c.scope_root) === normTarget && c.id === id
+  );
+}
+
 export function resolveEffectiveMemoryForWrite(
   entry: ParsedPortableCoworkerEntry,
   opts: { includeMemory: boolean; stripPinned: boolean }
@@ -893,21 +913,28 @@ export function computeCoworkerDiffTags(
 }
 
 /**
- * Always writes to Global scope (`scope_root: undefined`). Never trusts any
- * `scope_root` that may have been present in imported JSON.
+ * Builds a CreateCoworkerRequest targeting the explicitly chosen scope
+ * (defaults to Global `scope_root: undefined`). Never trusts any `scope_root`
+ * that may have been present inside imported JSON.
  */
 export function buildTransferCreatePayload(
   entry: ParsedPortableCoworkerEntry,
-  opts: { includeMemory: boolean; stripPinned: boolean }
+  opts: {
+    includeMemory: boolean;
+    stripPinned: boolean;
+    scopeRoot?: string;
+    autoTrust?: boolean;
+  }
 ): CreateCoworkerRequest {
   if (!entry.item) {
     throw new Error("Cannot build create payload from invalid entry");
   }
   const item = entry.item;
   const effectiveMem = resolveEffectiveMemoryForWrite(entry, opts);
+  const normScope = normalizeDirPath(opts.scopeRoot ?? "");
   return {
     id: item.id,
-    scope_root: undefined,
+    scope_root: normScope || undefined,
     name: item.name,
     title: item.title,
     avatar: item.avatar,
@@ -925,26 +952,28 @@ export function buildTransferCreatePayload(
     skills: item.skills ? [...item.skills] : [],
     soul_md: item.soul_md,
     memory_md: effectiveMem ?? "",
+    ...(normScope && opts.autoTrust ? { auto_trust: true } : {}),
   };
 }
 
 /**
- * Always targets Global scope (`scope_root: undefined`). When `includeMemory` is
- * false OR the imported JSON omitted `memory_md`, `memory_md` is strictly `undefined`
- * so the target machine's existing `MEMORY.md` is preserved untouched.
+ * Targets the explicitly chosen scope (defaults to Global `scope_root: undefined`).
+ * When `includeMemory` is false OR the imported JSON omitted `memory_md`,
+ * `memory_md` is strictly `undefined` so existing `MEMORY.md` is preserved untouched.
  */
 export function buildTransferUpdatePayload(
   entry: ParsedPortableCoworkerEntry,
-  opts: { includeMemory: boolean; stripPinned: boolean }
+  opts: { includeMemory: boolean; stripPinned: boolean; scopeRoot?: string }
 ): UpdateCoworkerRequest {
   if (!entry.item) {
     throw new Error("Cannot build update payload from invalid entry");
   }
   const item = entry.item;
   const effectiveMem = resolveEffectiveMemoryForWrite(entry, opts);
+  const normScope = normalizeDirPath(opts.scopeRoot ?? "");
   const payload: UpdateCoworkerRequest = {
     id: item.id,
-    scope_root: undefined,
+    scope_root: normScope || undefined,
     name: item.name,
     title: item.title,
     avatar: item.avatar ?? "",

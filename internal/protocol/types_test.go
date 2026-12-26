@@ -2164,3 +2164,80 @@ func TestWorkroomScheduleProtocolActionsAndCanonicalization(t *testing.T) {
 		t.Fatalf("unexpected decoded WorkroomMessageMeta: %+v", decoded.Meta)
 	}
 }
+
+func TestCoworkerProjectScopeProtocolAndAutoTrustCanonicalization(t *testing.T) {
+	// Default AutoTrust MUST be false and omitted on the wire when false.
+	var defaultReq CreateCoworkerRequest
+	if err := json.Unmarshal([]byte(`{"id":"dev","name":"Dev","runtime":{"cli":"codex"},"permissions":{"cli_permission":"default"},"soul_md":"# Dev"}`), &defaultReq); err != nil {
+		t.Fatalf("unmarshal default CreateCoworkerRequest: %v", err)
+	}
+	if defaultReq.AutoTrust {
+		t.Fatalf("expected CreateCoworkerRequest.AutoTrust default false")
+	}
+
+	rawCreate, err := json.Marshal(CreateCoworkerRequest{
+		ID:          "repo-dev",
+		ScopeRoot:   "/repos/alpha",
+		Name:        "Repo Dev",
+		Runtime:     CoworkerRuntimeSpec{CLI: "codex"},
+		Permissions: CoworkerPermissionsSpec{CLIPermission: PermissionModeWorkspaceWrite},
+		SoulMD:      "# Repo Dev",
+		AutoTrust:   true,
+	})
+	if err != nil {
+		t.Fatalf("marshal CreateCoworkerRequest: %v", err)
+	}
+	canon, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-cw-scope-1",
+		MachineID: "m-01",
+		Action:    ActionCreateCoworker,
+		IssuedAt:  1796221000,
+		Nonce:     "nonce-cw-scope-1",
+		Payload:   rawCreate,
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(create_coworker auto_trust): %v", err)
+	}
+	want := `{"action":"create_coworker","issued_at":1796221000,"machine_id":"m-01","nonce":"nonce-cw-scope-1","payload":{"auto_trust":true,"id":"repo-dev","name":"Repo Dev","permissions":{"cli_permission":"workspace-write"},"runtime":{"cli":"codex"},"scope_root":"/repos/alpha","soul_md":"# Repo Dev"},"req_id":"req-cw-scope-1"}`
+	if string(canon) != want {
+		t.Fatalf("canonical mismatch:\ngot:  %s\nwant: %s", string(canon), want)
+	}
+
+	// Verify KnownScopes round-trip on ListCoworkersResponse and CoworkerRosterUpdatedEvent.
+	listResp := ListCoworkersResponse{
+		MachineID: "m-01",
+		Coworkers: []CoworkerSummary{},
+		KnownScopes: []CoworkerScopeSummary{
+			{ScopeRoot: "/repos/alpha", Name: "alpha", IsGitRepo: true, CoworkerCount: 2},
+		},
+	}
+	b, err := json.Marshal(listResp)
+	if err != nil {
+		t.Fatalf("marshal ListCoworkersResponse: %v", err)
+	}
+	var decodedList ListCoworkersResponse
+	if err := json.Unmarshal(b, &decodedList); err != nil {
+		t.Fatalf("unmarshal ListCoworkersResponse: %v", err)
+	}
+	if len(decodedList.KnownScopes) != 1 || decodedList.KnownScopes[0].ScopeRoot != "/repos/alpha" || !decodedList.KnownScopes[0].IsGitRepo || decodedList.KnownScopes[0].CoworkerCount != 2 {
+		t.Fatalf("unexpected decoded KnownScopes: %+v", decodedList.KnownScopes)
+	}
+
+	ev := CoworkerRosterUpdatedEvent{
+		MachineID:   "m-01",
+		ScopeRoot:   "/repos/alpha",
+		Coworkers:   []CoworkerSummary{},
+		KnownScopes: listResp.KnownScopes,
+	}
+	evBytes, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatalf("marshal CoworkerRosterUpdatedEvent: %v", err)
+	}
+	var decodedEv CoworkerRosterUpdatedEvent
+	if err := json.Unmarshal(evBytes, &decodedEv); err != nil {
+		t.Fatalf("unmarshal CoworkerRosterUpdatedEvent: %v", err)
+	}
+	if len(decodedEv.KnownScopes) != 1 || decodedEv.KnownScopes[0].Name != "alpha" {
+		t.Fatalf("unexpected decoded CoworkerRosterUpdatedEvent.KnownScopes: %+v", decodedEv.KnownScopes)
+	}
+}

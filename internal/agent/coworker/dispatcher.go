@@ -76,7 +76,8 @@ type ManagerConfig struct {
 	Runtime                RuntimeBridge
 	Files                  promptinput.ContextFileResolver
 	Guard                  *guard.Guard
-	OnEvent               func(eventType string, payload any)
+	KnownProjectRoots      func() []string
+	OnEvent                func(eventType string, payload any)
 	OnNotifyOwner         func(roomID, title, body string)
 }
 
@@ -174,6 +175,7 @@ type Manager struct {
 	rt                     RuntimeBridge
 	files                  promptinput.ContextFileResolver
 	guard                  *guard.Guard
+	knownProjectRoots      func() []string
 	onEvent                func(eventType string, payload any)
 	onNotifyOwner          func(roomID, title, body string)
 
@@ -286,6 +288,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		rt:                     cfg.Runtime,
 		files:                  cfg.Files,
 		guard:                  cfg.Guard,
+		knownProjectRoots:      cfg.KnownProjectRoots,
 		onEvent:                cfg.OnEvent,
 		onNotifyOwner:          cfg.OnNotifyOwner,
 		ctx:                    baseCtx,

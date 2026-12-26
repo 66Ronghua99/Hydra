@@ -491,6 +491,12 @@ func runServe(args []string) {
 		Runtime:          rtMgr,
 		Files:            fileSvc,
 		Guard:            g,
+		KnownProjectRoots: func() []string {
+			var roots []string
+			roots = append(roots, mgr.KnownProjectPaths()...)
+			roots = append(roots, thMgr.KnownProjectRoots(context.Background())...)
+			return roots
+		},
 		OnEvent: func(action string, payload any) {
 			_ = tc.EmitEvent(context.Background(), action, payload)
 		},
