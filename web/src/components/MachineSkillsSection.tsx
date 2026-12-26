@@ -2,25 +2,48 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   AlertTriangle,
   CheckCircle2,
+  Cpu,
   Download,
   FolderSymlink,
   RefreshCw,
   Server,
   Shield,
+  ShieldAlert,
   ShieldOff,
+  Sliders,
   Sparkles,
   Terminal,
   Trash2,
 } from "lucide-react";
-import type {
-  HydraClient,
-  AgentSkillsTargetStatus,
-  MachineInfo,
-  MachineSkillsStatusResponse,
-  NetworkAccelConfigView,
-  VaultKeyManager,
+import {
+  ActionDiscoverCLIBinaries,
+  ActionGetMachineConfig,
+  ActionUpdateMachineConfig,
+  type AgentSkillsTargetStatus,
+  type CLIBinaryDiscoveryItem,
+  type DiscoverCLIBinariesResponse,
+  type GetMachineConfigResponse,
+  type HydraClient,
+  type MachineInfo,
+  type MachineSkillsStatusResponse,
+  type NetworkAccelConfigView,
+  type UpdateMachineConfigResponse,
+  type VaultKeyManager,
 } from "@hydra/protocol";
 import { NetworkAccelCard } from "./NetworkAccelCard.js";
+import {
+  MachineCLIEnginesPanel,
+  MachineConfigSaveBar,
+  MachineGeneralConfigCard,
+} from "./MachineConfigPanels.js";
+import {
+  buildUpdateMachineConfigPayload,
+  createMachineConfigDraft,
+  hasNewlyAddedBroadRoot,
+  isLegacyUnsupportedError,
+  isMachineConfigDirty,
+  type MachineConfigDraft,
+} from "./machineConfigHelpers.js";
 import {
   DEFAULT_LOCALE,
   translate,
@@ -38,6 +61,8 @@ const SKILL_STATUS_KEYS: Record<string, MessageKey> = {
   not_installed: "skills.status.not_installed",
 };
 
+export type MachineSkillsSubTab = "general" | "clis" | "skills";
+
 export interface MachineSkillsSectionProps {
   client: HydraClient;
   vault: VaultKeyManager;
@@ -47,8 +72,12 @@ export interface MachineSkillsSectionProps {
   onRequestUnlock: () => void;
   onStatusUpdated?: (machineId: string, status: MachineSkillsStatusResponse) => void;
   onMachineRevoked?: (machineId: string) => void;
+  initialSubTab?: MachineSkillsSubTab;
   initialStatus?: MachineSkillsStatusResponse | null;
   initialNetworkConfig?: NetworkAccelConfigView | null;
+  initialMachineConfig?: GetMachineConfigResponse | null;
+  initialBinaryDiscovery?: CLIBinaryDiscoveryItem[] | null;
+  initialLegacyUnsupported?: boolean;
   initialConfirmRevokeId?: string | null;
   initialRevokeError?: string;
 }
@@ -114,12 +143,17 @@ export function MachineSkillsSection({
   onRequestUnlock,
   onStatusUpdated,
   onMachineRevoked,
+  initialSubTab = "general",
   initialStatus = null,
   initialNetworkConfig = null,
+  initialMachineConfig = null,
+  initialBinaryDiscovery = null,
+  initialLegacyUnsupported = false,
   initialConfirmRevokeId = null,
   initialRevokeError = "",
 }: MachineSkillsSectionProps) {
   const { t, locale } = useTranslation();
+  const [subTab, setSubTab] = useState<MachineSkillsSubTab>(initialSubTab);
   const [status, setStatus] = useState<MachineSkillsStatusResponse | null>(initialStatus);
   const [selectedAgents, setSelectedAgents] = useState<string[]>(() =>
     initialStatus ? defaultSelectedAgents(initialStatus.targets) : []
@@ -134,10 +168,36 @@ export function MachineSkillsSection({
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const [revokeErr, setRevokeErr] = useState(initialRevokeError);
   const [revokeNotice, setRevokeNotice] = useState("");
+
+  // Hot-reload Machine Configuration & Controlled CLI Binary Discovery state
+  const [machineConfig, setMachineConfig] = useState<GetMachineConfigResponse | null>(
+    initialMachineConfig
+  );
+  const [configDraft, setConfigDraft] = useState<MachineConfigDraft | null>(() =>
+    initialMachineConfig ? createMachineConfigDraft(initialMachineConfig) : null
+  );
+  const [binaryDiscovery, setBinaryDiscovery] = useState<CLIBinaryDiscoveryItem[]>(
+    () => initialBinaryDiscovery ?? []
+  );
+  const [loadingConfig, setLoadingConfig] = useState(false);
+  const [rescanningBinaries, setRescanningBinaries] = useState(false);
+  const [legacyUnsupported, setLegacyUnsupported] = useState(initialLegacyUnsupported);
+  const [configLoadErr, setConfigLoadErr] = useState("");
+  const [savingConfig, setSavingConfig] = useState(false);
+  const [configSaveErr, setConfigSaveErr] = useState("");
+  const [configSaveNotice, setConfigSaveNotice] = useState("");
+  const [configSaveWarnings, setConfigSaveWarnings] = useState<string[]>([]);
+  const [pendingBroadRoots, setPendingBroadRoots] = useState<string[] | null>(null);
+
   const reqSeqRef = useRef(0);
+  const configReqSeqRef = useRef(0);
+  const discReqSeqRef = useRef(0);
   const onStatusUpdatedRef = useRef(onStatusUpdated);
   onStatusUpdatedRef.current = onStatusUpdated;
   const initialStatusRef = useRef(initialStatus);
+  const initialMachineConfigRef = useRef(initialMachineConfig);
+  const initialBinaryDiscoveryRef = useRef(initialBinaryDiscovery);
+  const initialLegacyUnsupportedRef = useRef(initialLegacyUnsupported);
 
   const registeredMachines = useMemo(() => {
     if (machines && machines.length > 0) return machines;
@@ -227,6 +287,221 @@ export function MachineSkillsSection({
     setErr("");
     void loadStatus();
   }, [machineId, loadStatus]);
+
+  const loadBinaryDiscovery = useCallback(async () => {
+    if (!machineId || !machineOnline || typeof client.rpc !== "function") return;
+    const seq = ++discReqSeqRef.current;
+    setRescanningBinaries(true);
+    try {
+      const resp = await client.rpc<DiscoverCLIBinariesResponse>(
+        machineId,
+        ActionDiscoverCLIBinaries,
+        {}
+      );
+      if (seq !== discReqSeqRef.current) return;
+      if (resp.error) {
+        if (isLegacyUnsupportedError(resp.error.code, resp.error.message)) {
+          setLegacyUnsupported(true);
+        }
+        return;
+      }
+      if (resp.payload?.clis) {
+        setBinaryDiscovery(resp.payload.clis);
+      }
+    } catch {
+      // non-fatal; config card shows any primary load error
+    } finally {
+      if (seq === discReqSeqRef.current) {
+        setRescanningBinaries(false);
+      }
+    }
+  }, [client, machineId, machineOnline]);
+
+  const loadMachineConfig = useCallback(async () => {
+    if (!machineId || !machineOnline || typeof client.rpc !== "function") return;
+    const seq = ++configReqSeqRef.current;
+    setLoadingConfig(true);
+    setConfigLoadErr("");
+    try {
+      const resp = await client.rpc<GetMachineConfigResponse>(
+        machineId,
+        ActionGetMachineConfig,
+        {}
+      );
+      if (seq !== configReqSeqRef.current) return;
+      if (resp.error) {
+        if (isLegacyUnsupportedError(resp.error.code, resp.error.message)) {
+          setLegacyUnsupported(true);
+          setMachineConfig(null);
+          setConfigDraft(null);
+          return;
+        }
+        setConfigLoadErr(resp.error.message || t("machineConfig.errLoad"));
+        return;
+      }
+      if (resp.payload) {
+        setLegacyUnsupported(false);
+        setMachineConfig(resp.payload);
+        setConfigDraft(createMachineConfigDraft(resp.payload));
+      }
+    } catch (e) {
+      if (seq !== configReqSeqRef.current) return;
+      setConfigLoadErr(e instanceof Error ? e.message : t("machineConfig.errLoad"));
+    } finally {
+      if (seq === configReqSeqRef.current) {
+        setLoadingConfig(false);
+      }
+    }
+  }, [client, machineId, machineOnline, t]);
+
+  useEffect(() => {
+    setConfigSaveErr("");
+    setConfigSaveNotice("");
+    setConfigSaveWarnings([]);
+    setPendingBroadRoots(null);
+
+    if (!machineId) {
+      configReqSeqRef.current += 1;
+      discReqSeqRef.current += 1;
+      setMachineConfig(null);
+      setConfigDraft(null);
+      setBinaryDiscovery([]);
+      setLegacyUnsupported(false);
+      setConfigLoadErr("");
+      return;
+    }
+
+    if (
+      initialMachineConfigRef.current ||
+      initialLegacyUnsupportedRef.current ||
+      initialBinaryDiscoveryRef.current
+    ) {
+      const presetCfg = initialMachineConfigRef.current;
+      const presetDisc = initialBinaryDiscoveryRef.current;
+      const presetLegacy = initialLegacyUnsupportedRef.current;
+      initialMachineConfigRef.current = null;
+      initialBinaryDiscoveryRef.current = null;
+      initialLegacyUnsupportedRef.current = false;
+      setLegacyUnsupported(Boolean(presetLegacy));
+      if (presetCfg) {
+        setMachineConfig(presetCfg);
+        setConfigDraft(createMachineConfigDraft(presetCfg));
+      }
+      if (presetDisc) {
+        setBinaryDiscovery(presetDisc);
+      }
+      return;
+    }
+
+    configReqSeqRef.current += 1;
+    discReqSeqRef.current += 1;
+    setMachineConfig(null);
+    setConfigDraft(null);
+    setBinaryDiscovery([]);
+    setLegacyUnsupported(false);
+    setConfigLoadErr("");
+
+    if (machineOnline) {
+      void loadMachineConfig();
+      void loadBinaryDiscovery();
+    }
+  }, [machineId, machineOnline, loadMachineConfig, loadBinaryDiscovery]);
+
+  const configDirty = useMemo(
+    () => isMachineConfigDirty(machineConfig, configDraft),
+    [machineConfig, configDraft]
+  );
+
+  const handleResetConfig = () => {
+    if (!machineConfig) return;
+    setConfigDraft(createMachineConfigDraft(machineConfig));
+    setConfigSaveErr("");
+    setConfigSaveNotice("");
+    setConfigSaveWarnings([]);
+    setPendingBroadRoots(null);
+  };
+
+  const executeSaveConfig = async (confirmBroadRoot: boolean) => {
+    if (!machine || !machine.online || !machineConfig || !configDraft || savingConfig) {
+      return;
+    }
+    if (!configDraft.machineName.trim()) {
+      setConfigSaveErr(t("machineConfig.errNameRequired"));
+      return;
+    }
+    const payload = buildUpdateMachineConfigPayload(
+      machineConfig,
+      configDraft,
+      confirmBroadRoot
+    );
+    if (!payload) return;
+
+    if (!vault.isUnlocked()) {
+      onRequestUnlock();
+      return;
+    }
+
+    setSavingConfig(true);
+    setConfigSaveErr("");
+    setConfigSaveNotice("");
+    setConfigSaveWarnings([]);
+    try {
+      const env = await vault.signWriteEnvelope(
+        machine.machine_id,
+        ActionUpdateMachineConfig,
+        payload
+      );
+      const resp = await client.rpc<UpdateMachineConfigResponse>(
+        machine.machine_id,
+        ActionUpdateMachineConfig,
+        env
+      );
+      if (resp.error) {
+        if (isLegacyUnsupportedError(resp.error.code, resp.error.message)) {
+          setLegacyUnsupported(true);
+        } else {
+          setConfigSaveErr(resp.error.message || t("machineConfig.errSave"));
+        }
+        return;
+      }
+      if (resp.payload?.config) {
+        setMachineConfig(resp.payload.config);
+        setConfigDraft(createMachineConfigDraft(resp.payload.config));
+        setPendingBroadRoots(null);
+        setConfigSaveNotice(
+          resp.payload.backup_created
+            ? t("machineConfig.savedNoticeWithBackup")
+            : t("machineConfig.savedNotice")
+        );
+        setConfigSaveWarnings(resp.payload.warnings ?? []);
+        void loadBinaryDiscovery();
+        void loadStatus();
+      }
+    } catch (e) {
+      setConfigSaveErr(e instanceof Error ? e.message : t("machineConfig.errSave"));
+    } finally {
+      setSavingConfig(false);
+    }
+  };
+
+  const handleRequestSaveConfig = () => {
+    if (!machine || !machineConfig || !configDraft || savingConfig) return;
+    setConfigSaveErr("");
+    if (!configDraft.machineName.trim()) {
+      setConfigSaveErr(t("machineConfig.errNameRequired"));
+      return;
+    }
+    const newlyAddedBroad = hasNewlyAddedBroadRoot(
+      machineConfig.allowed_roots ?? [],
+      configDraft.allowedRoots,
+      machineConfig.home_dir
+    );
+    if (newlyAddedBroad.length > 0) {
+      setPendingBroadRoots(newlyAddedBroad);
+      return;
+    }
+    void executeSaveConfig(false);
+  };
 
   const toggleAgent = (agent: string) => {
     setSelectedAgents((prev) =>
@@ -507,308 +782,505 @@ export function MachineSkillsSection({
         {machine.online && (
           <button
             type="button"
-            disabled={loading || busy !== null}
-            onClick={() => void loadStatus()}
+            disabled={loading || loadingConfig || busy !== null}
+            onClick={() => {
+              void loadStatus();
+              if (!legacyUnsupported) {
+                void loadMachineConfig();
+                void loadBinaryDiscovery();
+              }
+            }}
             title={t("skills.refreshTitle")}
             aria-label={t("skills.refreshTitle")}
             className="h-7 px-2 inline-flex items-center gap-1.5 rounded-lg border border-line text-[11px] text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-40 transition shrink-0"
           >
-            <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
+            <RefreshCw
+              className={`h-3 w-3 ${loading || loadingConfig ? "animate-spin" : ""}`}
+            />
             <span className="hidden sm:inline">{t("common.refresh")}</span>
           </button>
         )}
       </div>
 
+      {/* Segmented Sub-Tabs: General & Paths | CLI Engines | Skills */}
+      <div
+        role="tablist"
+        aria-label={t("machineConfig.subtabsAria")}
+        data-testid="machine-skills-subtabs"
+        className="shrink-0 flex flex-wrap items-center gap-1 border-b border-line-subtle bg-surface px-5 py-2"
+      >
+        {(
+          [
+            {
+              id: "general" as const,
+              label: t("machineConfig.tabGeneral"),
+              icon: Sliders,
+              dot: false,
+            },
+            {
+              id: "clis" as const,
+              label: t("machineConfig.tabCLIs"),
+              icon: Cpu,
+              dot: false,
+            },
+            {
+              id: "skills" as const,
+              label: t("machineConfig.tabSkills"),
+              icon: Sparkles,
+              dot: Boolean(status?.needs_update),
+            },
+          ] as const
+        ).map((tab) => {
+          const Icon = tab.icon;
+          const active = subTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              data-testid={`machine-subtab-${tab.id}`}
+              onClick={() => setSubTab(tab.id)}
+              className={`h-7 inline-flex items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition ${
+                active
+                  ? "border-line bg-elevated text-fg"
+                  : "border-transparent text-fg-muted hover:bg-hover hover:text-fg"
+              }`}
+            >
+              <Icon className="h-3.5 w-3.5 shrink-0" />
+              <span>{tab.label}</span>
+              {tab.dot && (
+                <span
+                  data-testid="machine-subtab-skills-dot"
+                  aria-hidden="true"
+                  className="h-2 w-2 rounded-full bg-warning-solid shrink-0"
+                />
+              )}
+            </button>
+          );
+        })}
+      </div>
+
       {/* Scrollable Body */}
       <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-4">
-        {/* Machine Control & CLI Health */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-          <div className="rounded-xl border border-line-subtle bg-surface-subtle p-3 flex items-center justify-between gap-2">
-            <div className="min-w-0">
-              <div className="text-[10.5px] font-medium uppercase tracking-wider text-fg-muted">
-                {t("skills.controlMode")}
-              </div>
-              <div className="text-xs font-medium text-fg mt-0.5">
-                {isRO ? t("skills.modeReadOnlyDesc") : t("skills.modeControlDesc")}
-              </div>
-            </div>
-            {machine.online && (
-              <button
-                type="button"
-                onClick={() =>
-                  onToggleMode(machine.machine_id, isRO ? "control" : "readonly")
-                }
-                className={`h-7 shrink-0 inline-flex items-center gap-1.5 rounded-lg border px-2.5 text-[11px] font-medium transition ${
-                  isRO
-                    ? "border-warning-line bg-warning-subtle text-warning hover:opacity-90"
-                    : "border-line bg-surface text-fg-secondary hover:bg-elevated hover:text-fg"
-                }`}
-              >
-                {isRO ? <ShieldOff className="h-3.5 w-3.5" /> : <Shield className="h-3.5 w-3.5" />}
-                <span>{isRO ? t("skills.enableControl") : t("skills.setReadOnly")}</span>
-              </button>
-            )}
-          </div>
-
-          <div className="rounded-xl border border-line-subtle bg-surface-subtle p-3 min-w-0">
-            <div className="flex items-center gap-1.5 text-[10.5px] font-medium uppercase tracking-wider text-fg-muted">
-              <Terminal className="h-3 w-3" />
-              <span>{t("skills.localCli")}</span>
-            </div>
-            {!machine.online ? (
-              <div className="text-xs text-fg-muted mt-0.5">{t("skills.machineOffline")}</div>
-            ) : !status ? (
-              <div className="text-xs text-fg-muted mt-0.5">
-                {loading ? t("skills.checking") : t("skills.unavailable")}
-              </div>
-            ) : status.actrl_cli_available ? (
-              <div className="flex items-center gap-1.5 text-xs text-success mt-0.5 truncate">
-                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                <span className="font-mono truncate" title={status.actrl_cli_path}>
-                  {status.actrl_cli_path}
-                </span>
-              </div>
-            ) : machine.os?.toLowerCase() === "windows" ? (
-              <div
-                data-testid="windows-managed-cli-note"
-                className="flex items-center gap-1.5 text-xs text-fg-muted mt-0.5"
-              >
-                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
-                <span>{t("skills.cliManagedByDesktop")}</span>
-              </div>
-            ) : (
-              <div className="flex items-center gap-1.5 text-xs text-warning mt-0.5">
-                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                <span>{t("skills.cliNotFound")}</span>
-              </div>
-            )}
-          </div>
-        </div>
-
-        {/* Per-Machine Network & Proxy Acceleration */}
-        <NetworkAccelCard
-          key={machine.machine_id}
-          target="machine"
-          client={client}
-          vault={vault}
-          machine={machine}
-          onRequestUnlock={onRequestUnlock}
-          initialConfig={initialNetworkConfig}
-        />
-
-        {/* Registered Fleet Machines (Remove / Revoke) */}
-        {renderRegisteredMachinesCard()}
-
-        {err && (
-          <div
-            role="alert"
-            className="rounded-xl border border-danger-line bg-danger-subtle px-3.5 py-2.5 text-xs text-danger font-mono break-words"
-          >
-            {err}
-          </div>
-        )}
-
-        {notice && (
-          <div className="rounded-xl border border-success-line bg-success-subtle px-3.5 py-2.5 text-xs text-success flex items-center gap-2">
-            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-            <span>{notice}</span>
-          </div>
-        )}
-
-        {!machine.online ? (
-          <div className="rounded-xl border border-dashed border-line p-6 text-center text-xs text-fg-muted">
-            {t("skills.offlinePromptPrefix")}
-            <strong>{machine.name}</strong>
-            {t("skills.offlinePromptSuffix")}
-          </div>
-        ) : !status ? (
-          <div className="rounded-xl border border-line-subtle bg-surface-subtle p-6 text-center text-xs text-fg-muted">
-            {loading ? t("skills.inspecting") : t("skills.noStatus")}
-          </div>
-        ) : (
+        {subTab === "general" && (
           <>
-            {/* Bundled Platform Skills */}
-            <div className="space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-fg">
-                  <Sparkles className="h-3.5 w-3.5 text-accent-text" />
-                  <span>{t("skills.bundledHeading")}</span>
+            {/* Machine Control & CLI Health */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div className="rounded-xl border border-line-subtle bg-surface-subtle p-3 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-[10.5px] font-medium uppercase tracking-wider text-fg-muted">
+                    {t("skills.controlMode")}
+                  </div>
+                  <div className="text-xs font-medium text-fg mt-0.5">
+                    {isRO ? t("skills.modeReadOnlyDesc") : t("skills.modeControlDesc")}
+                  </div>
                 </div>
-                <span className="text-[10.5px] font-mono text-fg-muted truncate">
-                  {status.managed_dir} · #{status.bundle_hash.slice(0, 8)}
-                </span>
+                {machine.online && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onToggleMode(machine.machine_id, isRO ? "control" : "readonly")
+                    }
+                    className={`h-7 shrink-0 inline-flex items-center gap-1.5 rounded-lg border px-2.5 text-[11px] font-medium transition ${
+                      isRO
+                        ? "border-warning-line bg-warning-subtle text-warning hover:opacity-90"
+                        : "border-line bg-surface text-fg-secondary hover:bg-elevated hover:text-fg"
+                    }`}
+                  >
+                    {isRO ? (
+                      <ShieldOff className="h-3.5 w-3.5" />
+                    ) : (
+                      <Shield className="h-3.5 w-3.5" />
+                    )}
+                    <span>{isRO ? t("skills.enableControl") : t("skills.setReadOnly")}</span>
+                  </button>
+                )}
               </div>
 
-              <div className="rounded-xl border border-line-subtle bg-surface-subtle divide-y divide-line-subtle">
-                {status.skills.map((sk) => (
-                  <div
-                    key={sk.name}
-                    className="px-3.5 py-2.5 flex items-start justify-between gap-3"
-                  >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono text-xs font-semibold text-fg">
-                          {sk.name}
-                        </span>
-                        <span className="font-mono text-[10px] text-fg-faint">
-                          {sk.sha256.slice(0, 7)}
-                        </span>
-                      </div>
-                      {sk.description && (
-                        <p className="text-[11px] text-fg-muted mt-0.5 leading-relaxed">
-                          {sk.description}
-                        </p>
-                      )}
-                    </div>
-                    <span
-                      className={`shrink-0 rounded-md border px-2 py-0.5 text-[10.5px] font-medium ${statusPillClass(
-                        sk.managed_status
-                      )}`}
-                    >
-                      {statusLabel(sk.managed_status, locale)}
+              <div className="rounded-xl border border-line-subtle bg-surface-subtle p-3 min-w-0">
+                <div className="flex items-center gap-1.5 text-[10.5px] font-medium uppercase tracking-wider text-fg-muted">
+                  <Terminal className="h-3 w-3" />
+                  <span>{t("skills.localCli")}</span>
+                </div>
+                {!machine.online ? (
+                  <div className="text-xs text-fg-muted mt-0.5">
+                    {t("skills.machineOffline")}
+                  </div>
+                ) : !status ? (
+                  <div className="text-xs text-fg-muted mt-0.5">
+                    {loading ? t("skills.checking") : t("skills.unavailable")}
+                  </div>
+                ) : status.actrl_cli_available ? (
+                  <div className="flex items-center gap-1.5 text-xs text-success mt-0.5 truncate">
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                    <span className="font-mono truncate" title={status.actrl_cli_path}>
+                      {status.actrl_cli_path}
                     </span>
                   </div>
-                ))}
+                ) : machine.os?.toLowerCase() === "windows" ? (
+                  <div
+                    data-testid="windows-managed-cli-note"
+                    className="flex items-center gap-1.5 text-xs text-fg-muted mt-0.5"
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
+                    <span>{t("skills.cliManagedByDesktop")}</span>
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-1.5 text-xs text-warning mt-0.5">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                    <span>{t("skills.cliNotFound")}</span>
+                  </div>
+                )}
               </div>
             </div>
 
-            {/* Target Agent Directories */}
-            <div className="space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <div className="text-xs font-semibold text-fg">
-                  {t("skills.targetDirsHeading")}
-                </div>
-                <span className="text-[11px] text-fg-muted">
-                  {t("skills.linksIntoPrefix")}
-                  <code className="font-mono text-fg-secondary">~/.hydra/skills/</code>
-                </span>
+            {/* Machine Hot Configuration Card */}
+            <MachineGeneralConfigCard
+              client={client}
+              machine={machine}
+              config={machineConfig}
+              draft={configDraft}
+              loading={loadingConfig}
+              legacyUnsupported={legacyUnsupported}
+              loadError={configLoadErr}
+              isReadOnly={isRO}
+              saving={savingConfig}
+              onChangeDraft={setConfigDraft}
+            />
+
+            {machine.online && !legacyUnsupported && machineConfig && configDraft && (
+              <MachineConfigSaveBar
+                dirty={configDirty}
+                saving={savingConfig}
+                isReadOnly={isRO}
+                saveError={configSaveErr}
+                saveNotice={configSaveNotice}
+                saveWarnings={configSaveWarnings}
+                onReset={handleResetConfig}
+                onSave={handleRequestSaveConfig}
+              />
+            )}
+
+            {/* Per-Machine Network & Proxy Acceleration */}
+            <NetworkAccelCard
+              key={machine.machine_id}
+              target="machine"
+              client={client}
+              vault={vault}
+              machine={machine}
+              onRequestUnlock={onRequestUnlock}
+              initialConfig={initialNetworkConfig}
+            />
+
+            {/* Registered Fleet Machines (Remove / Revoke) */}
+            {renderRegisteredMachinesCard()}
+          </>
+        )}
+
+        {subTab === "clis" && (
+          <>
+            <MachineCLIEnginesPanel
+              machine={machine}
+              config={machineConfig}
+              draft={configDraft}
+              discovery={binaryDiscovery}
+              loadingConfig={loadingConfig}
+              rescanning={rescanningBinaries}
+              legacyUnsupported={legacyUnsupported}
+              loadError={configLoadErr}
+              isReadOnly={isRO}
+              saving={savingConfig}
+              onRescan={() => void loadBinaryDiscovery()}
+              onChangeDraft={setConfigDraft}
+            />
+
+            {machine.online && !legacyUnsupported && machineConfig && configDraft && (
+              <MachineConfigSaveBar
+                dirty={configDirty}
+                saving={savingConfig}
+                isReadOnly={isRO}
+                saveError={configSaveErr}
+                saveNotice={configSaveNotice}
+                saveWarnings={configSaveWarnings}
+                onReset={handleResetConfig}
+                onSave={handleRequestSaveConfig}
+              />
+            )}
+          </>
+        )}
+
+        {subTab === "skills" && (
+          <>
+            {err && (
+              <div
+                role="alert"
+                className="rounded-xl border border-danger-line bg-danger-subtle px-3.5 py-2.5 text-xs text-danger font-mono break-words"
+              >
+                {err}
               </div>
+            )}
 
-              <div className="space-y-2">
-                {status.targets.map((tg) => {
-                  const checked = selectedAgents.includes(tg.agent);
-                  const conflicts = tg.skills.filter((s) => s.status === "conflict");
-                  return (
-                    <label
-                      key={tg.agent}
-                      className={`block rounded-xl border p-3 transition cursor-pointer ${
-                        checked
-                          ? "border-accent-line bg-accent-subtle"
-                          : "border-line-subtle bg-surface-subtle hover:border-line"
-                      }`}
-                    >
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="flex items-start gap-2.5 min-w-0">
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => toggleAgent(tg.agent)}
-                            className="mt-0.5 h-3.5 w-3.5 rounded border-line-strong bg-input accent-accent shrink-0"
-                          />
-                          <div className="min-w-0">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="text-xs font-semibold text-fg">
-                                {tg.label}
-                              </span>
-                              {tg.enabled && (
-                                <span className="rounded bg-elevated px-1.5 py-0.5 text-[10px] text-fg-secondary">
-                                  {t("skills.enabledBadge")}
-                                </span>
-                              )}
-                              {tg.shared_with && tg.shared_with.length > 0 && (
-                                <span className="inline-flex items-center gap-1 rounded bg-info-subtle border border-info-line px-1.5 py-0.5 text-[10px] text-info">
-                                  <FolderSymlink className="h-2.5 w-2.5" />
-                                  <span>
-                                    {t("skills.sharesDirWith", {
-                                      agents: tg.shared_with.join(", "),
-                                    })}
-                                  </span>
-                                </span>
-                              )}
-                            </div>
-                            <div className="text-[11px] font-mono text-fg-muted mt-1 break-all">
-                              {tg.skills_dir}
-                              {!tg.dir_exists && (
-                                <span className="text-fg-faint ml-1.5">
-                                  {t("skills.willBeCreated")}
-                                </span>
-                              )}
-                            </div>
-                            {tg.is_symlink_dir && tg.resolved_dir !== tg.skills_dir && (
-                              <div className="text-[10.5px] font-mono text-info mt-0.5 break-all">
-                                → {tg.resolved_dir}
-                              </div>
-                            )}
+            {notice && (
+              <div className="rounded-xl border border-success-line bg-success-subtle px-3.5 py-2.5 text-xs text-success flex items-center gap-2">
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                <span>{notice}</span>
+              </div>
+            )}
+
+            {!machine.online ? (
+              <div className="rounded-xl border border-dashed border-line p-6 text-center text-xs text-fg-muted">
+                {t("skills.offlinePromptPrefix")}
+                <strong>{machine.name}</strong>
+                {t("skills.offlinePromptSuffix")}
+              </div>
+            ) : !status ? (
+              <div className="rounded-xl border border-line-subtle bg-surface-subtle p-6 text-center text-xs text-fg-muted">
+                {loading ? t("skills.inspecting") : t("skills.noStatus")}
+              </div>
+            ) : (
+              <>
+                {/* Bundled Platform Skills */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-fg">
+                      <Sparkles className="h-3.5 w-3.5 text-accent-text" />
+                      <span>{t("skills.bundledHeading")}</span>
+                    </div>
+                    <span className="text-[10.5px] font-mono text-fg-muted truncate">
+                      {status.managed_dir} · #{status.bundle_hash.slice(0, 8)}
+                    </span>
+                  </div>
+
+                  <div className="rounded-xl border border-line-subtle bg-surface-subtle divide-y divide-line-subtle">
+                    {status.skills.map((sk) => (
+                      <div
+                        key={sk.name}
+                        className="px-3.5 py-2.5 flex items-start justify-between gap-3"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono text-xs font-semibold text-fg">
+                              {sk.name}
+                            </span>
+                            <span className="font-mono text-[10px] text-fg-faint">
+                              {sk.sha256.slice(0, 7)}
+                            </span>
                           </div>
+                          {sk.description && (
+                            <p className="text-[11px] text-fg-muted mt-0.5 leading-relaxed">
+                              {sk.description}
+                            </p>
+                          )}
                         </div>
-
                         <span
                           className={`shrink-0 rounded-md border px-2 py-0.5 text-[10.5px] font-medium ${statusPillClass(
-                            tg.status
+                            sk.managed_status
                           )}`}
                         >
-                          {statusLabel(tg.status, locale)}
+                          {statusLabel(sk.managed_status, locale)}
                         </span>
                       </div>
+                    ))}
+                  </div>
+                </div>
 
-                      {conflicts.length > 0 && (
-                        <div className="mt-2 rounded-lg border border-danger-line bg-danger-subtle px-2.5 py-1.5 text-[11px] text-danger space-y-0.5">
-                          {conflicts.map((c) => (
-                            <div key={c.skill} className="font-mono break-all">
-                              {t("skills.skippedConflict", {
-                                skill: c.skill,
-                                target: c.existing_target || t("skills.existingNonManaged"),
-                              })}
+                {/* Target Agent Directories */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-xs font-semibold text-fg">
+                      {t("skills.targetDirsHeading")}
+                    </div>
+                    <span className="text-[11px] text-fg-muted">
+                      {t("skills.linksIntoPrefix")}
+                      <code className="font-mono text-fg-secondary">~/.hydra/skills/</code>
+                    </span>
+                  </div>
+
+                  <div className="space-y-2">
+                    {status.targets.map((tg) => {
+                      const checked = selectedAgents.includes(tg.agent);
+                      const conflicts = tg.skills.filter((s) => s.status === "conflict");
+                      return (
+                        <label
+                          key={tg.agent}
+                          className={`block rounded-xl border p-3 transition cursor-pointer ${
+                            checked
+                              ? "border-accent-line bg-accent-subtle"
+                              : "border-line-subtle bg-surface-subtle hover:border-line"
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="flex items-start gap-2.5 min-w-0">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => toggleAgent(tg.agent)}
+                                className="mt-0.5 h-3.5 w-3.5 rounded border-line-strong bg-input accent-accent shrink-0"
+                              />
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="text-xs font-semibold text-fg">
+                                    {tg.label}
+                                  </span>
+                                  {tg.enabled && (
+                                    <span className="rounded bg-elevated px-1.5 py-0.5 text-[10px] text-fg-secondary">
+                                      {t("skills.enabledBadge")}
+                                    </span>
+                                  )}
+                                  {tg.shared_with && tg.shared_with.length > 0 && (
+                                    <span className="inline-flex items-center gap-1 rounded bg-info-subtle border border-info-line px-1.5 py-0.5 text-[10px] text-info">
+                                      <FolderSymlink className="h-2.5 w-2.5" />
+                                      <span>
+                                        {t("skills.sharesDirWith", {
+                                          agents: tg.shared_with.join(", "),
+                                        })}
+                                      </span>
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-[11px] font-mono text-fg-muted mt-1 break-all">
+                                  {tg.skills_dir}
+                                  {!tg.dir_exists && (
+                                    <span className="text-fg-faint ml-1.5">
+                                      {t("skills.willBeCreated")}
+                                    </span>
+                                  )}
+                                </div>
+                                {tg.is_symlink_dir && tg.resolved_dir !== tg.skills_dir && (
+                                  <div className="text-[10.5px] font-mono text-info mt-0.5 break-all">
+                                    → {tg.resolved_dir}
+                                  </div>
+                                )}
+                              </div>
                             </div>
-                          ))}
-                        </div>
-                      )}
-                    </label>
-                  );
-                })}
-              </div>
-            </div>
+
+                            <span
+                              className={`shrink-0 rounded-md border px-2 py-0.5 text-[10.5px] font-medium ${statusPillClass(
+                                tg.status
+                              )}`}
+                            >
+                              {statusLabel(tg.status, locale)}
+                            </span>
+                          </div>
+
+                          {conflicts.length > 0 && (
+                            <div className="mt-2 rounded-lg border border-danger-line bg-danger-subtle px-2.5 py-1.5 text-[11px] text-danger space-y-0.5">
+                              {conflicts.map((c) => (
+                                <div key={c.skill} className="font-mono break-all">
+                                  {t("skills.skippedConflict", {
+                                    skill: c.skill,
+                                    target: c.existing_target || t("skills.existingNonManaged"),
+                                  })}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              </>
+            )}
           </>
         )}
       </div>
 
-      {/* Section Footer */}
-      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-t border-line-subtle bg-surface-subtle px-5 py-3">
-        <div className="text-[11px] text-fg-muted">
-          {isRO ? t("skills.footerRO") : t("skills.footerControl")}
-        </div>
+      {/* Section Footer (Skills sync/uninstall actions on Skills tab) */}
+      {subTab === "skills" && (
+        <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-t border-line-subtle bg-surface-subtle px-5 py-3">
+          <div className="text-[11px] text-fg-muted">
+            {isRO ? t("skills.footerRO") : t("skills.footerControl")}
+          </div>
 
-        <div className="flex items-center gap-2">
-          {machine.online && hasInstalledInSelection && (
-            <button
-              type="button"
-              disabled={busy !== null || isRO || selectedAgents.length === 0}
-              onClick={() => void runSignedAction("uninstall")}
-              className="h-8 inline-flex items-center gap-1.5 rounded-lg border border-danger-line bg-danger-subtle hover:opacity-90 disabled:opacity-40 px-3 text-xs font-medium text-danger transition"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              <span>{busy === "uninstall" ? t("skills.removing") : t("skills.uninstall")}</span>
-            </button>
-          )}
-          {machine.online && (
-            <button
-              type="button"
-              disabled={busy !== null || isRO || selectedAgents.length === 0 || !initializedSelection}
-              onClick={() => void runSignedAction("sync")}
-              className="h-8 inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-3.5 text-xs font-semibold text-accent-fg transition"
-            >
-              <Download className="h-3.5 w-3.5" />
-              <span>
-                {busy === "sync"
-                  ? t("skills.syncing")
-                  : anyUpdateInSelection
-                  ? t("skills.installOrUpdate")
-                  : t("skills.resync")}
-              </span>
-            </button>
-          )}
+          <div className="flex items-center gap-2">
+            {machine.online && hasInstalledInSelection && (
+              <button
+                type="button"
+                disabled={busy !== null || isRO || selectedAgents.length === 0}
+                onClick={() => void runSignedAction("uninstall")}
+                className="h-8 inline-flex items-center gap-1.5 rounded-lg border border-danger-line bg-danger-subtle hover:opacity-90 disabled:opacity-40 px-3 text-xs font-medium text-danger transition"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>{busy === "uninstall" ? t("skills.removing") : t("skills.uninstall")}</span>
+              </button>
+            )}
+            {machine.online && (
+              <button
+                type="button"
+                disabled={busy !== null || isRO || selectedAgents.length === 0 || !initializedSelection}
+                onClick={() => void runSignedAction("sync")}
+                className="h-8 inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-3.5 text-xs font-semibold text-accent-fg transition"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>
+                  {busy === "sync"
+                    ? t("skills.syncing")
+                    : anyUpdateInSelection
+                    ? t("skills.installOrUpdate")
+                    : t("skills.resync")}
+                </span>
+              </button>
+            )}
+          </div>
         </div>
-      </div>
+      )}
+
+      {/* High-risk Broad Root Confirmation Dialog (confirm_broad_root: true) */}
+      {pendingBroadRoots && pendingBroadRoots.length > 0 && (
+        <div
+          data-testid="machine-broad-root-confirm-backdrop"
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-overlay/60 p-4"
+          onClick={() => {
+            if (!savingConfig) setPendingBroadRoots(null);
+          }}
+        >
+          <div
+            role="alertdialog"
+            aria-modal="true"
+            data-testid="machine-broad-root-confirm-dialog"
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-2xl border border-danger-line bg-surface shadow-2xl p-5 space-y-4"
+          >
+            <div className="flex items-start gap-3">
+              <div className="h-8 w-8 rounded-lg border border-danger-line bg-danger-subtle text-danger shrink-0 flex items-center justify-center">
+                <ShieldAlert className="h-4 w-4" />
+              </div>
+              <div className="min-w-0 space-y-1">
+                <h3 className="text-sm font-semibold text-fg">
+                  {t("machineConfig.broadRootConfirmTitle")}
+                </h3>
+                <p className="text-xs text-fg-secondary leading-relaxed break-words">
+                  {t("machineConfig.broadRootConfirmDesc", {
+                    roots: pendingBroadRoots.join(", "),
+                  })}
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                data-testid="machine-broad-root-cancel-btn"
+                disabled={savingConfig}
+                onClick={() => setPendingBroadRoots(null)}
+                className="h-8 rounded-lg border border-line bg-canvas hover:bg-hover px-3 text-xs font-medium text-fg-secondary disabled:opacity-40 transition"
+              >
+                {t("common.cancel")}
+              </button>
+              <button
+                type="button"
+                data-testid="machine-broad-root-confirm-btn"
+                disabled={savingConfig}
+                onClick={() => void executeSaveConfig(true)}
+                className="h-8 rounded-lg bg-danger-solid hover:opacity-90 disabled:opacity-40 px-3.5 text-xs font-semibold text-white transition"
+              >
+                {t("machineConfig.broadRootConfirmBtn")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

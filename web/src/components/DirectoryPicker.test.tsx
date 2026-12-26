@@ -1,12 +1,19 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { DirListResponse, HydraClient } from "@hydra/protocol";
+import {
+  ActionCreateProjectDir,
+  type DirListResponse,
+  type HydraClient,
+  type VaultKeyManager,
+} from "@hydra/protocol";
 import {
   buildBreadcrumbs,
   DirectoryPicker,
+  isFilesystemRootPath,
   isPathWithinAnyRoot,
   UnrestrictedRootWarningBanner,
+  validateNewProjectName,
 } from "./DirectoryPicker.js";
 
 const stateHook = vi.hoisted(() => ({
@@ -238,5 +245,216 @@ describe("DirectoryPicker unrestricted_root_warning banner", () => {
     expect(loadedHtml).toContain("codes");
     expect(loadedHtml).toContain("proj");
     expect(loadedHtml).toContain("other");
+  });
+});
+
+function findByTestId(
+  node: React.ReactNode,
+  testId: string
+): React.ReactElement<Record<string, unknown>> | undefined {
+  let found: React.ReactElement<Record<string, unknown>> | undefined;
+  const walk = (n: React.ReactNode) => {
+    if (n === null || n === undefined || typeof n === "boolean" || found) return;
+    if (Array.isArray(n)) {
+      for (const child of n) walk(child);
+      return;
+    }
+    if (React.isValidElement<Record<string, unknown>>(n)) {
+      if (n.props["data-testid"] === testId) {
+        found = n;
+        return;
+      }
+      walk(n.props.children as React.ReactNode);
+    }
+  };
+  walk(node);
+  return found;
+}
+
+describe("DirectoryPicker inline + New Project", () => {
+  afterEach(() => {
+    stateHook.slots = [];
+    stateHook.cursor = 0;
+    stateHook.effects = [];
+  });
+
+  it("validates project folder names and filesystem root detection", () => {
+    expect(isFilesystemRootPath("/")).toBe(true);
+    expect(isFilesystemRootPath("C:\\")).toBe(true);
+    expect(isFilesystemRootPath("D:/")).toBe(true);
+    expect(isFilesystemRootPath("/Users/dev/codes")).toBe(false);
+
+    expect(validateNewProjectName("")).toBe("empty");
+    expect(validateNewProjectName("   ")).toBe("empty");
+    expect(validateNewProjectName("my-app")).toBeNull();
+    expect(validateNewProjectName("a/b")).toBe("invalid");
+    expect(validateNewProjectName("a\\b")).toBe("invalid");
+    expect(validateNewProjectName("..")).toBe("invalid");
+    expect(validateNewProjectName(".git")).toBe("invalid");
+    expect(validateNewProjectName(".hydra")).toBe("invalid");
+    expect(validateNewProjectName("CON")).toBe("invalid");
+  });
+
+  it("disables + New Project at filesystem root or readonly mode and hides it when allowCreateProject=false", async () => {
+    const rootPayload: DirListResponse = {
+      current_path: "/",
+      parent_path: "",
+      home_path: "/Users/dev",
+      allowed_roots: ["/"],
+      entries: [],
+      unrestricted_root_warning: true,
+    };
+    const client = {
+      rpc: vi.fn(async () => ({ type: "rpc_response", payload: rootPayload })),
+    } as unknown as HydraClient;
+    const vault = { isUnlocked: () => true } as unknown as VaultKeyManager;
+
+    const props = {
+      client,
+      machineId: "m-1",
+      selectedPath: "/",
+      recentPaths: [],
+      vault,
+      onSelectPath: vi.fn(),
+    };
+
+    stateHook.cursor = 0;
+    DirectoryPicker(props);
+    for (const eff of stateHook.effects.splice(0)) eff();
+    await vi.waitFor(() => expect(client.rpc).toHaveBeenCalledTimes(1));
+
+    stateHook.cursor = 0;
+    const atRootHtml = renderToStaticMarkup(DirectoryPicker(props));
+    expect(atRootHtml).toMatch(/data-testid="dir-picker-new-project-btn"[^>]*disabled=""/);
+
+    stateHook.cursor = 0;
+    const roHtml = renderToStaticMarkup(
+      DirectoryPicker({ ...props, machineReadOnly: true })
+    );
+    expect(roHtml).toMatch(/data-testid="dir-picker-new-project-btn"[^>]*disabled=""/);
+
+    stateHook.cursor = 0;
+    const hiddenHtml = renderToStaticMarkup(
+      DirectoryPicker({ ...props, allowCreateProject: false })
+    );
+    expect(hiddenHtml).not.toContain('data-testid="dir-picker-new-project-btn"');
+  });
+
+  it("creates a project directory with signed create_project_dir, selects it, surfaces git_init_error, and handles ERR_CONFLICT inline", async () => {
+    const dirPayload: DirListResponse = {
+      current_path: "/Users/dev/codes",
+      parent_path: "/Users/dev",
+      home_path: "/Users/dev",
+      allowed_roots: ["/Users/dev/codes"],
+      entries: [],
+      unrestricted_root_warning: false,
+    };
+    let rpcMode: "conflict" | "ok_with_git_warn" = "conflict";
+    const rpc = vi.fn(async (_m: string, action: string) => {
+      if (action === "list_dirs") {
+        return { type: "rpc_response", payload: dirPayload };
+      }
+      if (action === ActionCreateProjectDir) {
+        if (rpcMode === "conflict") {
+          return {
+            type: "rpc_response",
+            error: { code: "ERR_CONFLICT", message: "already exists" },
+          };
+        }
+        return {
+          type: "rpc_response",
+          payload: {
+            path: "/Users/dev/codes/fresh-app",
+            name: "fresh-app",
+            parent_path: "/Users/dev/codes",
+            is_git_repo: false,
+            git_init_error: "git executable not found",
+          },
+        };
+      }
+      return { type: "rpc_response", payload: {} };
+    });
+    const client = { rpc } as unknown as HydraClient;
+    const vault = {
+      isUnlocked: () => true,
+      signWriteEnvelope: vi.fn(async (_m: string, _a: string, payload: unknown) => ({
+        payload,
+        signature: "sig",
+      })),
+    } as unknown as VaultKeyManager;
+    const onSelectPath = vi.fn();
+    const onClose = vi.fn();
+    const onGitInitWarning = vi.fn();
+
+    const props = {
+      client,
+      machineId: "m-1",
+      selectedPath: "/Users/dev/codes",
+      recentPaths: [],
+      vault,
+      onSelectPath,
+      onClose,
+      onGitInitWarning,
+    };
+
+    stateHook.cursor = 0;
+    DirectoryPicker(props);
+    for (const eff of stateHook.effects.splice(0)) eff();
+    await vi.waitFor(() => expect(rpc).toHaveBeenCalledTimes(1));
+
+    // Open inline form
+    stateHook.cursor = 0;
+    let tree = DirectoryPicker(props);
+    const newBtn = findByTestId(tree, "dir-picker-new-project-btn")!;
+    (newBtn.props.onClick as () => void)();
+
+    stateHook.cursor = 0;
+    tree = DirectoryPicker(props);
+    const nameInput = findByTestId(tree, "dir-picker-new-project-name")!;
+    (nameInput.props.onChange as (e: { target: { value: string } }) => void)({
+      target: { value: "fresh-app" },
+    });
+    const gitCheck = findByTestId(tree, "dir-picker-new-project-git")!;
+    (gitCheck.props.onChange as (e: { target: { checked: boolean } }) => void)({
+      target: { checked: true },
+    });
+
+    // 1. Submit -> ERR_CONFLICT displays inline error without losing user input
+    stateHook.cursor = 0;
+    tree = DirectoryPicker(props);
+    const submitBtn = findByTestId(tree, "dir-picker-new-project-submit")!;
+    (submitBtn.props.onClick as () => void)();
+    await vi.waitFor(() =>
+      expect(rpc).toHaveBeenCalledWith(
+        "m-1",
+        ActionCreateProjectDir,
+        expect.objectContaining({
+          payload: {
+            parent_path: "/Users/dev/codes",
+            name: "fresh-app",
+            init_git: true,
+          },
+        })
+      )
+    );
+
+    stateHook.cursor = 0;
+    tree = DirectoryPicker(props);
+    const errHtml = renderToStaticMarkup(tree);
+    expect(errHtml).toContain('data-testid="dir-picker-new-project-error"');
+    expect(errHtml).toContain("already exists");
+    expect(findByTestId(tree, "dir-picker-new-project-name")!.props.value).toBe("fresh-app");
+
+    // 2. Retry -> succeeds with non-blocking git_init_error warning and auto-selects path
+    rpcMode = "ok_with_git_warn";
+    const submitBtn2 = findByTestId(tree, "dir-picker-new-project-submit")!;
+    (submitBtn2.props.onClick as () => void)();
+    await vi.waitFor(() =>
+      expect(onSelectPath).toHaveBeenCalledWith("/Users/dev/codes/fresh-app")
+    );
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onGitInitWarning).toHaveBeenCalledWith(
+      expect.stringContaining("git executable not found")
+    );
   });
 });

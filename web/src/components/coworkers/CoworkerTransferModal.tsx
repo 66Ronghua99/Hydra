@@ -829,6 +829,9 @@ export function CoworkerTransferModal({
                 scopeMode={scopeMode}
                 scopeRoot={scopeRoot}
                 knownScopes={targetKnownScopes}
+                vault={vault}
+                onRequestUnlock={onRequestUnlock}
+                machineReadOnly={targetReadonly}
                 disabled={executing || targetReadonly}
                 testIdPrefix="transfer-scope"
                 onChange={(next) => {

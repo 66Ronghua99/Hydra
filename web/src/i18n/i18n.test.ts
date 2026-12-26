@@ -994,6 +994,26 @@ describe("i18n component switchers & zh-CN rendering boundary", () => {
     expect(rolloutHtml).toContain("进行中");
     expect(rolloutHtml).toContain("主机代理");
 
+    const generalHtml = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        { initialLocale: "zh-CN" },
+        React.createElement(MachineSkillsSection, {
+          client: fakeClient,
+          vault: fakeVault,
+          machine,
+          onToggleMode: () => {},
+          onRequestUnlock: () => {},
+          initialSubTab: "general",
+        })
+      )
+    );
+    expect(generalHtml).toContain("控制模式已启用");
+    expect(generalHtml).toContain("基础与目录");
+    expect(generalHtml).toContain("CLI 引擎");
+    expect(generalHtml).toContain("平台技能");
+    expect(generalHtml).toContain("Studio-Mac-M4");
+
     const skillsHtml = renderToStaticMarkup(
       React.createElement(
         I18nProvider,
@@ -1004,6 +1024,7 @@ describe("i18n component switchers & zh-CN rendering boundary", () => {
           machine,
           onToggleMode: () => {},
           onRequestUnlock: () => {},
+          initialSubTab: "skills",
           initialStatus: {
             managed_dir: "/Users/cory/.hydra/skills",
             bundle_hash: "1234567890",
@@ -1035,7 +1056,6 @@ describe("i18n component switchers & zh-CN rendering boundary", () => {
         })
       )
     );
-    expect(skillsHtml).toContain("控制模式已启用");
     expect(skillsHtml).toContain("已是最新");
     expect(skillsHtml).toContain("有可用更新");
     expect(skillsHtml).toContain("安装 / 更新 Skills");

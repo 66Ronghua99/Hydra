@@ -296,6 +296,7 @@ export interface NewWorkroomModalProps {
   /** Optional composite keys (`scope_root::coworker_id`) for exact scope-aware pre-selection. */
   initialMemberKeys?: string[];
   initialWorkspaces?: WorkspaceMountDraft[];
+  machineReadOnly?: boolean;
   onClose: () => void;
   onCreated: (resp: CreateWorkroomResponse) => void;
   onRequestUnlock: () => void;
@@ -311,6 +312,7 @@ export function NewWorkroomModal({
   initialMemberIds = [],
   initialMemberKeys = [],
   initialWorkspaces = [],
+  machineReadOnly = false,
   onClose,
   onCreated,
   onRequestUnlock,
@@ -857,6 +859,11 @@ export function NewWorkroomModal({
                 machineId={machineId}
                 selectedPath={workspaces[workspaces.length - 1]?.path ?? ""}
                 recentPaths={recentPaths}
+                vault={vault}
+                onRequestUnlock={onRequestUnlock}
+                machineReadOnly={machineReadOnly}
+                allowCreateProject={true}
+                onGitInitWarning={(warn) => setError(warn)}
                 onSelectPath={(p) => void handleAddWorkspacePath(p)}
                 onClose={() => setPickerOpen(false)}
               />

@@ -12,7 +12,10 @@ import type {
   VaultKeyManager,
 } from "@hydra/protocol";
 import { AppearanceSection } from "./AppearanceSection.js";
-import { MachineSkillsSection } from "./MachineSkillsSection.js";
+import {
+  MachineSkillsSection,
+  type MachineSkillsSubTab,
+} from "./MachineSkillsSection.js";
 import { MobileTailscaleSection } from "./MobileTailscaleSection.js";
 import { SystemUpdatesSection, type UpdateTab } from "./SystemUpdatesSection.js";
 import { AccountsSettingsSection } from "./accounts/AccountsSettingsSection.js";
@@ -32,6 +35,7 @@ export interface SettingsModalProps {
   activeMachine: MachineInfo | null;
   sessions: SessionSummary[];
   initialSection?: SettingsSection;
+  initialMachineSubTab?: MachineSkillsSubTab;
   skillsNeedsUpdate?: boolean;
   releaseUpdateAvailable?: boolean;
   onToggleMode: (machineId: string, nextMode: "control" | "readonly") => void;
@@ -60,6 +64,7 @@ export function SettingsModal({
   activeMachine,
   sessions,
   initialSection = "machine_skills",
+  initialMachineSubTab,
   skillsNeedsUpdate = false,
   releaseUpdateAvailable = false,
   onToggleMode,
@@ -266,6 +271,7 @@ export function SettingsModal({
                 onRequestUnlock={onRequestUnlock}
                 onStatusUpdated={onSkillsStatusUpdated}
                 onMachineRevoked={onMachineRevoked}
+                initialSubTab={initialMachineSubTab}
                 initialStatus={initialSkillsStatus}
                 initialNetworkConfig={initialMachineNetworkConfig}
               />

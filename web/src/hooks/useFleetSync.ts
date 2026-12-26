@@ -3,6 +3,7 @@ import {
   EventCoworkerDraftJobUpdated,
   EventCoworkerRosterUpdated,
   EventCoworkerSetupSessionUpdated,
+  EventMachineConfigUpdated,
   EventSessionQueueUpdated,
   EventTaskHubDraftJobUpdated,
   EventWorkroomMemberStatus,
@@ -10,6 +11,7 @@ import {
   EventWorkroomSchedulesUpdated,
   EventWorkroomUpdated,
   type HydraClient,
+  type MachineConfigUpdatedEvent,
   type MachineInfo,
   type SessionQueueUpdatedEvent,
   type SessionReboundEvent,
@@ -420,6 +422,17 @@ export function reduceSessionUpdated(
   return { next: prev, handled: false };
 }
 
+const MACHINE_NAME_CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+
+function parseValidMachineName(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 64 || MACHINE_NAME_CONTROL_CHAR_RE.test(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
 export function reduceMachineStatus(
   prev: MachineInfo[],
   frameMachineId: string | undefined,
@@ -428,7 +441,12 @@ export function reduceMachineStatus(
   if (!payload || typeof payload !== "object") {
     return { next: prev, handled: false, cameOnline: false };
   }
-  const p = payload as { machine_id?: unknown; online?: unknown; mode?: unknown };
+  const p = payload as {
+    machine_id?: unknown;
+    online?: unknown;
+    mode?: unknown;
+    name?: unknown;
+  };
   const targetId =
     typeof p.machine_id === "string" && p.machine_id ? p.machine_id : frameMachineId;
   if (!targetId) {
@@ -436,19 +454,53 @@ export function reduceMachineStatus(
   }
   const hasOnline = typeof p.online === "boolean";
   const hasMode = p.mode === "control" || p.mode === "readonly";
-  if (!hasOnline && !hasMode) {
+  const validName = parseValidMachineName(p.name);
+  const hasName = validName !== null;
+  if (!hasOnline && !hasMode && !hasName) {
     return { next: prev, handled: false, cameOnline: false };
   }
+  const existing = prev.find((m) => m.machine_id === targetId);
   const next = prev.map((m) =>
     m.machine_id === targetId
       ? {
           ...m,
           ...(hasOnline ? { online: p.online as boolean } : {}),
           ...(hasMode ? { mode: p.mode as "control" | "readonly" } : {}),
+          ...(hasName ? { name: validName } : {}),
         }
       : m
   );
-  return { next, handled: true, cameOnline: hasOnline && p.online === true };
+  const cameOnline = hasOnline && p.online === true && existing?.online !== true;
+  return { next, handled: true, cameOnline };
+}
+
+export function reduceMachineConfigUpdated(
+  prev: MachineInfo[],
+  frameMachineId: string | undefined,
+  payload: unknown
+): { next: MachineInfo[]; handled: boolean } {
+  if (!payload || typeof payload !== "object") {
+    return { next: prev, handled: false };
+  }
+  const p = payload as Partial<MachineConfigUpdatedEvent>;
+  const targetId =
+    typeof p.machine_id === "string" && p.machine_id ? p.machine_id : frameMachineId;
+  if (!targetId) {
+    return { next: prev, handled: false };
+  }
+  const validName = parseValidMachineName(p.machine_name);
+  if (validName === null) {
+    return { next: prev, handled: true };
+  }
+  let changed = false;
+  const next = prev.map((m) => {
+    if (m.machine_id !== targetId || m.name === validName) {
+      return m;
+    }
+    changed = true;
+    return { ...m, name: validName };
+  });
+  return { next: changed ? next : prev, handled: true };
 }
 
 export function reduceSessionRebound(
@@ -625,6 +677,10 @@ export interface FleetSyncSessionDeps {
   incrementSyncGeneration: () => void;
   applySessionUpdatedEvent: (frameMachineId: string | undefined, payload: unknown) => boolean;
   applyMachineStatusEvent: (frameMachineId: string | undefined, payload: unknown) => boolean;
+  applyMachineConfigUpdatedEvent?: (
+    frameMachineId: string | undefined,
+    payload: unknown
+  ) => void;
   applySessionQueueUpdatedEvent: (frameMachineId: string | undefined, payload: unknown) => void;
   handleSessionRebound: (oldSessionKey: string, nextSummary: SessionSummary) => void;
   onTaskNeedsYouEvent?: (machineId: string, frame: WireFrame) => void;
@@ -696,6 +752,9 @@ export function startFleetSyncSession(deps: FleetSyncSessionDeps): () => void {
         if (!cameOnline) {
           return;
         }
+      } else if (frame.action === EventMachineConfigUpdated) {
+        deps.applyMachineConfigUpdatedEvent?.(frame.machine_id, frame.payload);
+        return;
       } else if (frame.action === EventSessionQueueUpdated) {
         deps.applySessionQueueUpdatedEvent(frame.machine_id, frame.payload);
         return;
@@ -1033,6 +1092,13 @@ export function useFleetSync(options: UseFleetSyncOptions): UseFleetSyncResult {
     []
   );
 
+  const applyMachineConfigUpdatedEvent = useCallback(
+    (frameMachineId: string | undefined, payload: unknown) => {
+      setMachines((prev) => reduceMachineConfigUpdated(prev, frameMachineId, payload).next);
+    },
+    []
+  );
+
   const applySessionQueueUpdatedEvent = useCallback(
     (frameMachineId: string | undefined, payload: unknown) => {
       if (!payload || typeof payload !== "object") return;
@@ -1122,6 +1188,7 @@ export function useFleetSync(options: UseFleetSyncOptions): UseFleetSyncResult {
       incrementSyncGeneration: () => setSyncGeneration((n) => n + 1),
       applySessionUpdatedEvent,
       applyMachineStatusEvent,
+      applyMachineConfigUpdatedEvent,
       applySessionQueueUpdatedEvent,
       handleSessionRebound,
       onTaskNeedsYouEvent: (machineId, frame) => {
