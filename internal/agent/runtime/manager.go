@@ -3682,6 +3682,30 @@ func (m *Manager) IsSessionBusy(agentType, sessionID string) bool {
 	return ms.status == "running" || ms.status == "waiting_input" || len(ms.pending) > 0
 }
 
+// SessionProjectPath returns the recorded projectPath (working directory) for a
+// managed session, or "" if the session is unknown. CreateSession registers
+// ms.projectPath before starting the first turn, allowing callers to identify
+// internal sessions even during the CreateSession startup window.
+func (m *Manager) SessionProjectPath(agentType, sessionID string) string {
+	if m == nil {
+		return ""
+	}
+	key := SessionKey{
+		AgentType: strings.TrimSpace(agentType),
+		SessionID: strings.TrimSpace(sessionID),
+	}
+	if key.AgentType == "" || key.SessionID == "" {
+		return ""
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ms, ok := m.sessions[key]
+	if !ok || ms == nil {
+		return ""
+	}
+	return ms.projectPath
+}
+
 // TurnFinishedSeq returns a monotonic counter incremented under m.mu each time a
 // session transitions out of busy in handleTurnFinished before listeners run.
 func (m *Manager) TurnFinishedSeq(agentType, sessionID string) uint64 {

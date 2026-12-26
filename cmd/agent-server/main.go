@@ -394,20 +394,23 @@ func runServe(args []string) {
 			mgr.NotifySessionStateChanged(evCtx, agentType, sessionID)
 		},
 		OnInteractionRequested: func(evCtx context.Context, ev protocol.InteractionRequestedEvent) {
-			if cw := cwMgrPtr.Load(); cw != nil && cw.IsSetupSession(ev.AgentType, ev.SessionID) {
+			if _, suppress := classifyCoworkerInternalSession(cwMgrPtr.Load(), rtMgr, ev.AgentType, ev.SessionID); suppress {
 				return
 			}
 			_ = tc.EmitEvent(evCtx, "session.interaction_requested", ev)
 		},
 		OnInteractionResolved: func(evCtx context.Context, ev protocol.InteractionResolvedEvent) {
-			if cw := cwMgrPtr.Load(); cw != nil && cw.IsSetupSession(ev.AgentType, ev.SessionID) {
+			if _, suppress := classifyCoworkerInternalSession(cwMgrPtr.Load(), rtMgr, ev.AgentType, ev.SessionID); suppress {
 				return
 			}
 			_ = tc.EmitEvent(evCtx, "session.interaction_resolved", ev)
 		},
 		OnLiveUpdate: func(evCtx context.Context, ev protocol.SessionLiveUpdateEvent) {
-			if cw := cwMgrPtr.Load(); cw != nil && cw.IsSetupSession(ev.AgentType, ev.SessionID) {
-				cw.OnRuntimeLiveUpdate(ev)
+			cw := cwMgrPtr.Load()
+			if isSetup, suppress := classifyCoworkerInternalSession(cw, rtMgr, ev.AgentType, ev.SessionID); suppress {
+				if isSetup {
+					cw.OnRuntimeLiveUpdate(ev)
+				}
 				return
 			}
 			_ = tc.EmitEvent(evCtx, "session.live_update", ev)
@@ -658,6 +661,22 @@ func getenvFallback(primary, legacy string) string {
 // parseCoworkerTurnStallHardSecEnv parses HYDRA_COWORKER_TURN_STALL_TIMEOUT_SEC
 // strictly in integer seconds and clamps to [60, 3600] BEFORE any time.Duration
 // multiplication so huge integers can never overflow int64 nanoseconds.
+// classifyCoworkerInternalSession determines whether a runtime callback event
+// belongs to an active Setup Session or any Coworker internal working directory
+// (including the early CreateSession window before setupBySessionKey is populated).
+func classifyCoworkerInternalSession(cw *coworker.Manager, rtMgr *runtime.Manager, agentType, sessionID string) (isSetup bool, suppressMain bool) {
+	if cw == nil {
+		return false, false
+	}
+	if cw.IsSetupSession(agentType, sessionID) {
+		return true, true
+	}
+	if rtMgr != nil && cw.IsInternalPath(rtMgr.SessionProjectPath(agentType, sessionID)) {
+		return false, true
+	}
+	return false, false
+}
+
 func parseCoworkerTurnStallHardSecEnv(raw string) int {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {

@@ -323,13 +323,20 @@ func scanSingleSkillDir(coworkerDir, skillDir, dirName string) (protocol.Coworke
 			if totalBytes > MaxSkillDirTotalBytes {
 				return fmt.Errorf("%w: skill %q exceeds maximum total size of %d bytes", ErrInvalidInput, dirName, MaxSkillDirTotalBytes)
 			}
-			maxRead := int64(MaxSkillDirTotalBytes)
-			if rel == skillMDFileName {
+			remaining := int64(MaxSkillDirTotalBytes) - (totalBytes - info.Size())
+			maxRead := remaining
+			if rel == skillMDFileName && maxRead > MaxSkillMDBytes {
 				maxRead = MaxSkillMDBytes
 			}
 			data, rerr := readRegularFileBounded(fullPath, maxRead)
 			if rerr != nil {
 				return fmt.Errorf("read %q in skill %q: %w", rel, dirName, rerr)
+			}
+			if actual := int64(len(data)); actual != info.Size() {
+				totalBytes += actual - info.Size()
+				if totalBytes > MaxSkillDirTotalBytes {
+					return fmt.Errorf("%w: skill %q exceeds maximum total size of %d bytes", ErrInvalidInput, dirName, MaxSkillDirTotalBytes)
+				}
 			}
 			if mt := info.ModTime().Unix(); mt > maxModTime {
 				maxModTime = mt

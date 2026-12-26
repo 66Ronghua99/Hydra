@@ -784,3 +784,116 @@ func TestSetupSessionConcurrencyLimitsIdleReaperReadOnlyAndShutdown(t *testing.T
 		t.Fatalf("expected 0 active setup sessions after Shutdown, got %d", afterShut)
 	}
 }
+
+func TestDeleteCoworkerDestroysActiveSetupSessionFirst(t *testing.T) {
+	rt := newMockRuntimeBridge()
+	var (
+		evMu          sync.Mutex
+		closedEvents  []protocol.CoworkerSetupSessionUpdatedEvent
+		cancelCalls   []runtime.SessionKey
+		dirExistsAtCancel bool
+	)
+	onEvent := func(event string, payload any) {
+		if event != protocol.EventCoworkerSetupSessionUpdated {
+			return
+		}
+		if ev, ok := payload.(protocol.CoworkerSetupSessionUpdatedEvent); ok && ev.Closed {
+			evMu.Lock()
+			closedEvents = append(closedEvents, ev)
+			evMu.Unlock()
+		}
+	}
+
+	mgr, _, _, _ := newSkillsSetupTestManager(t, rt, nil, onEvent)
+	ctx := context.Background()
+
+	// Fill all 4 global concurrent setup slots (cw-1..cw-4) plus create cw-5.
+	for i := 1; i <= 5; i++ {
+		id := fmt.Sprintf("cw-%d", i)
+		if _, err := mgr.CreateCoworker(ctx, protocol.CreateCoworkerRequest{
+			ID:      id,
+			Name:    id,
+			Runtime: protocol.CoworkerRuntimeSpec{CLI: "codex"},
+			SoulMD:  "# " + id,
+		}); err != nil {
+			t.Fatalf("CreateCoworker(%s): %v", id, err)
+		}
+	}
+	for i := 1; i <= 4; i++ {
+		id := fmt.Sprintf("cw-%d", i)
+		if _, err := mgr.StartCoworkerSetupSession(ctx, protocol.StartCoworkerSetupSessionRequest{
+			ID:     id,
+			Prompt: "Configure " + id,
+		}); err != nil {
+			t.Fatalf("StartCoworkerSetupSession(%s): %v", id, err)
+		}
+	}
+
+	_, cw1Dir, err := mgr.Roster().CoworkerDir("", "cw-1")
+	if err != nil {
+		t.Fatalf("CoworkerDir(cw-1): %v", err)
+	}
+	rt.mu.Lock()
+	cw1SessKey := runtime.SessionKey{AgentType: rt.calls[0].AgentType, SessionID: rt.calls[0].SessionID}
+	rt.onCancelTurn = func(key runtime.SessionKey) {
+		cancelCalls = append(cancelCalls, key)
+		if key == cw1SessKey {
+			if _, statErr := os.Stat(cw1Dir); statErr == nil {
+				dirExistsAtCancel = true
+			}
+		}
+	}
+	rt.mu.Unlock()
+
+	// DeleteCoworker on cw-1 while its Setup Session is active MUST:
+	// 1) CancelTurn & CloseSession BEFORE removing cw1Dir (critical on Windows),
+	// 2) Broadcast closed=true,
+	// 3) Delete cw1Dir cleanly,
+	// 4) Immediately free the concurrent setup slot so cw-5 can start!
+	if _, err := mgr.DeleteCoworker(ctx, protocol.DeleteCoworkerRequest{ID: "cw-1"}); err != nil {
+		t.Fatalf("DeleteCoworker(cw-1): %v", err)
+	}
+	if _, statErr := os.Stat(cw1Dir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected cw-1 dir to be deleted, stat err=%v", statErr)
+	}
+	if !dirExistsAtCancel {
+		t.Fatalf("expected CancelTurn to run BEFORE coworker directory removal")
+	}
+
+	rt.mu.Lock()
+	foundClosed := false
+	for _, k := range rt.closed {
+		if k == cw1SessKey {
+			foundClosed = true
+			break
+		}
+	}
+	rt.mu.Unlock()
+	if !foundClosed || len(cancelCalls) == 0 {
+		t.Fatalf("expected cw-1 setup session to be cancelled and closed, foundClosed=%v cancelCalls=%+v", foundClosed, cancelCalls)
+	}
+	if mgr.IsSetupSession(cw1SessKey.AgentType, cw1SessKey.SessionID) {
+		t.Fatalf("expected IsSetupSession=false after DeleteCoworker")
+	}
+
+	evMu.Lock()
+	sawCW1Closed := false
+	for _, ev := range closedEvents {
+		if ev.CoworkerID == "cw-1" && ev.Closed {
+			sawCW1Closed = true
+			break
+		}
+	}
+	evMu.Unlock()
+	if !sawCW1Closed {
+		t.Fatalf("expected coworker.setup_session_updated with closed=true for cw-1")
+	}
+
+	// Verify concurrent setup slot was freed: cw-5 can now start immediately!
+	if _, err := mgr.StartCoworkerSetupSession(ctx, protocol.StartCoworkerSetupSessionRequest{
+		ID:     "cw-5",
+		Prompt: "Slot freed!",
+	}); err != nil {
+		t.Fatalf("expected cw-5 to claim freed setup slot after DeleteCoworker(cw-1), got %v", err)
+	}
+}
