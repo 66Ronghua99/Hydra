@@ -996,4 +996,196 @@ describe("CoworkerProfileDrawer 4 tabs, close guard, and live Setup Chat sync", 
     );
     expect(onClose).toHaveBeenCalledTimes(2);
   });
+
+  it("clears previous coworker skills immediately on coworker switch even when new coworker list_coworker_skills errors (MF-3)", async () => {
+    const skillA = makeSkillSummary({
+      dir_name: "skill-a",
+      name: "Skill From A",
+    });
+    const { client, rpc } = makeClient();
+    const lateFileA: { resolve: ((val: unknown) => void) | null } = { resolve: null };
+
+    rpc.mockImplementation(
+      async (_m: string, action: string, payload: Record<string, unknown>) => {
+        if (action === ActionListCoworkerSkills && payload.id === "coworker-a") {
+          return {
+            type: "rpc_response",
+            payload: {
+              id: "coworker-a",
+              scope_root: "",
+              skills_dir: "/home/.hydra/coworkers/coworker-a/skills",
+              skills: [skillA],
+            },
+          };
+        }
+        if (action === ActionGetCoworkerSkill && payload.id === "coworker-a") {
+          return await new Promise((resolve) => {
+            lateFileA.resolve = resolve;
+          });
+        }
+        if (action === ActionListCoworkerSkills && payload.id === "coworker-b") {
+          return {
+            type: "rpc_response",
+            error: {
+              code: "ERR_VALIDATION",
+              message: "symlink detected in skills directory",
+            },
+          };
+        }
+        return { type: "rpc_response", payload: {} };
+      }
+    );
+
+    const tabFn = unwrapMemo(CoworkerSkillsTab);
+    const baseProps = {
+      client,
+      vault: makeVault(),
+      machineId: "m1",
+      scopeRoot: "",
+      onOpenSetupChat: vi.fn(),
+      onRequestUnlock: vi.fn(),
+    };
+
+    // 1. Render Coworker A -> loads skill-a and starts fetching its SKILL.md
+    let tree = renderWithHarness(() => tabFn({ ...baseProps, coworkerId: "coworker-a" }));
+    await flushMicrotasks();
+    tree = renderWithHarness(() => tabFn({ ...baseProps, coworkerId: "coworker-a" }));
+    expect(
+      findElements(tree, (el) => el.props["data-testid"] === "coworker-skill-item-skill-a")
+    ).toHaveLength(1);
+
+    // 2. Switch to Coworker B whose list_coworker_skills returns a validation error
+    tree = renderWithHarness(() => tabFn({ ...baseProps, coworkerId: "coworker-b" }));
+    await flushMicrotasks();
+
+    // Even if Coworker A's in-flight file read resolves AFTER switching to B, it must be discarded
+    lateFileA.resolve?.({
+      type: "rpc_response",
+      payload: {
+        skill: {
+          summary: skillA,
+          rel_path: "SKILL.md",
+          content: "# Stale content from Coworker A",
+        },
+      },
+    });
+    await flushMicrotasks();
+
+    tree = renderWithHarness(() => tabFn({ ...baseProps, coworkerId: "coworker-b" }));
+    expect(
+      findElements(tree, (el) => el.props["data-testid"] === "coworker-skill-item-skill-a")
+    ).toHaveLength(0);
+    expect(
+      findElements(tree, (el) => el.props["data-testid"] === "coworker-skills-error")
+    ).toHaveLength(1);
+    expect(
+      findElements(tree, (el) => el.props["data-testid"] === "coworker-skill-preview")
+    ).toHaveLength(0);
+  });
+
+  it("discards stale refreshCoworkerDetailSilently responses from Coworker A after switching to Coworker B (MF-3)", async () => {
+    const coworkerA = makeCoworker({
+      id: "coworker-a",
+      name: "Coworker A",
+      scope_root: "",
+    });
+    const detailA: CoworkerDetail = {
+      summary: coworkerA,
+      soul_md: "# Soul A",
+      memory_md: "# Memory A",
+    };
+    const coworkerB = makeCoworker({
+      id: "coworker-b",
+      name: "Coworker B",
+      scope_root: "",
+    });
+    const detailB: CoworkerDetail = {
+      summary: coworkerB,
+      soul_md: "# Soul B",
+      memory_md: "# Memory B",
+    };
+
+    const lateRefreshA: { resolve: ((val: unknown) => void) | null } = { resolve: null };
+    const { client, rpc, getCoworker, emitEvent } = makeClient();
+    rpc.mockResolvedValue({
+      type: "rpc_response",
+      payload: { active: false },
+    });
+    getCoworker.mockImplementation(
+      async (_m: string, req: { id: string; scope_root?: string }) => {
+        if (req.id === "coworker-a") {
+          return await new Promise((resolve) => {
+            lateRefreshA.resolve = resolve;
+          });
+        }
+        return {
+          type: "rpc_response",
+          payload: { coworker: detailB },
+        };
+      }
+    );
+
+    const onUpdated = vi.fn();
+    const makeDrawerProps = (cw: CoworkerSummary, det: CoworkerDetail) => ({
+      client,
+      vault: makeVault(),
+      machineId: "m1",
+      coworker: cw,
+      initialDetail: det,
+      initialDoc: "soul" as const,
+      initialSetupSession: makeSetupSession({
+        coworker_id: cw.id,
+        status: "running",
+      }),
+      onClose: vi.fn(),
+      onUpdated,
+      onDeleted: vi.fn(),
+      onRequestUnlock: vi.fn(),
+    });
+
+    // 1. Mount Coworker A with active running Setup Chat, then settle turn to trigger refreshCoworkerDetailSilently
+    renderWithHarness(() => CoworkerProfileDrawer(makeDrawerProps(coworkerA, detailA)));
+    emitEvent({
+      type: "event",
+      action: EventCoworkerSetupSessionUpdated,
+      payload: {
+        machine_id: "m1",
+        coworker_id: "coworker-a",
+        scope_root: "",
+        session: makeSetupSession({ coworker_id: "coworker-a", status: "idle" }),
+      },
+    });
+    expect(getCoworker).toHaveBeenCalledWith("m1", {
+      id: "coworker-a",
+      scope_root: undefined,
+    });
+
+    // 2. Switch drawer to Coworker B BEFORE Coworker A's silent refresh resolves
+    renderWithHarness(() => CoworkerProfileDrawer(makeDrawerProps(coworkerB, detailB)));
+    await flushMicrotasks();
+
+    // 3. Now resolve Coworker A's late getCoworker response
+    lateRefreshA.resolve?.({
+      type: "rpc_response",
+      payload: {
+        coworker: {
+          summary: { ...coworkerA, name: "Stale Updated A" },
+          soul_md: "# STALE SOUL FROM A",
+          memory_md: "# STALE MEMORY FROM A",
+        },
+      },
+    });
+    await flushMicrotasks();
+
+    // Stale Coworker A detail must NEVER overwrite Coworker B or invoke onUpdated
+    expect(onUpdated).not.toHaveBeenCalled();
+    const treeB = renderWithHarness(() =>
+      CoworkerProfileDrawer(makeDrawerProps(coworkerB, detailB))
+    );
+    const soulTextarea = findElements(
+      treeB,
+      (el) => el.props["aria-label"] === "SOUL.md editor"
+    )[0]!;
+    expect(soulTextarea.props.value).toBe("# Soul B");
+  });
 });

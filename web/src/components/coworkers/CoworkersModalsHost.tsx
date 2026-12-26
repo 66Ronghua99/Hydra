@@ -142,6 +142,7 @@ export function CoworkersModalsHost({
       {/* Team Roster Profile Drawer */}
       {selectedRosterCoworker && activeMachineId && (
         <CoworkerProfileDrawer
+          key={`${activeMachineId}::${coworkerCompositeKey(selectedRosterCoworker)}`}
           client={client}
           vault={vault}
           machineId={activeMachineId}

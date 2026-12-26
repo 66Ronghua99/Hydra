@@ -300,6 +300,11 @@ export function CoworkerProfileDrawer({
 
   const coworkerId = coworker.id;
   const coworkerScopeRoot = coworker.scope_root;
+  const targetKey = `${machineId}::${coworkerScopeRoot}::${coworkerId}`;
+  const activeTargetKeyRef = useRef(targetKey);
+  activeTargetKeyRef.current = targetKey;
+  const detailSeqRef = useRef(0);
+  const unmountedRef = useRef(false);
   const onPendingMemoryCountChangedRef = useRef(onPendingMemoryCountChanged);
   onPendingMemoryCountChangedRef.current = onPendingMemoryCountChanged;
   const onSummaryUpdatedRef = useRef(onSummaryUpdated);
@@ -309,16 +314,33 @@ export function CoworkerProfileDrawer({
   const prevSetupStatusRef = useRef<string | null>(initialSetupSession?.status ?? null);
 
   useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      detailSeqRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
     setActiveDoc(initialDoc);
   }, [coworkerId, coworkerScopeRoot, initialDoc]);
 
   const refreshCoworkerDetailSilently = useCallback(async () => {
     if (!machineId || typeof client.getCoworker !== "function") return;
+    const expectedTargetKey = targetKey;
+    const reqSeq = ++detailSeqRef.current;
     try {
       const resp = await client.getCoworker(machineId, {
         id: coworkerId,
         scope_root: coworkerScopeRoot || undefined,
       });
+      if (
+        unmountedRef.current ||
+        activeTargetKeyRef.current !== expectedTargetKey ||
+        detailSeqRef.current !== reqSeq
+      ) {
+        return;
+      }
       if (!resp.error && resp.payload?.coworker) {
         const detail = resp.payload.coworker;
         setSummary(detail.summary);
@@ -341,7 +363,7 @@ export function CoworkerProfileDrawer({
     } catch {
       // ignore silent refresh failure
     }
-  }, [client, machineId, coworkerId, coworkerScopeRoot, t]);
+  }, [client, machineId, coworkerId, coworkerScopeRoot, targetKey, t]);
 
   // Probe active ephemeral Setup Chat session & subscribe to live updates (machine+coworker+scope isolated)
   useEffect(() => {
@@ -423,6 +445,7 @@ export function CoworkerProfileDrawer({
 
     return () => {
       alive = false;
+      detailSeqRef.current += 1;
       unsub();
     };
   }, [

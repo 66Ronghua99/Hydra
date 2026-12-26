@@ -92,6 +92,8 @@ function CoworkerSkillsTabInner({
 
   const listSeqRef = useRef(0);
   const fileSeqRef = useRef(0);
+  const targetKey = `${machineId}::${scopeRoot}::${coworkerId}`;
+  const prevTargetKeyRef = useRef(targetKey);
   const onSkillCountChangedRef = useRef(onSkillCountChanged);
   onSkillCountChangedRef.current = onSkillCountChanged;
 
@@ -190,13 +192,35 @@ function CoworkerSkillsTabInner({
   );
 
   useEffect(() => {
+    const switchedTarget = prevTargetKeyRef.current !== targetKey;
+    prevTargetKeyRef.current = targetKey;
+
     setPendingDeleteSkill(null);
+    setDeletingSlug(null);
     setNotice("");
+
+    if (switchedTarget && !initialSkills) {
+      listSeqRef.current += 1;
+      fileSeqRef.current += 1;
+      setSkills([]);
+      setSkillsDir("");
+      setSelectedSkillSlug("");
+      setSelectedRelPath("SKILL.md");
+      setSkillDetail(null);
+      setLoadingFile(false);
+      setError("");
+    }
+
     if (initialSkills && refreshSignal === 0) {
       return;
     }
     void loadSkillsList();
-  }, [machineId, coworkerId, scopeRoot, refreshSignal, loadSkillsList, initialSkills]);
+
+    return () => {
+      listSeqRef.current += 1;
+      fileSeqRef.current += 1;
+    };
+  }, [targetKey, refreshSignal, loadSkillsList, initialSkills]);
 
   const handleConfirmDelete = async () => {
     const target = pendingDeleteSkill;
