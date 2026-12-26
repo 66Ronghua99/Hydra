@@ -187,7 +187,7 @@ func (m *Manager) SubmitTaskGroup(ctx context.Context, groupID string) (*protoco
 			allReadOnly = false
 			continue
 		}
-		eff, pErr := ResolveEffectivePolicy(m.cfg, *bot, t.PermissionGrant, t.RuntimeOverride)
+		eff, pErr := ResolveEffectivePolicy(m.currentConfig(), *bot, t.PermissionGrant, t.RuntimeOverride)
 		if pErr != nil {
 			allReadOnly = false
 			continue
@@ -237,8 +237,8 @@ func (m *Manager) SubmitTaskGroup(ctx context.Context, groupID string) (*protoco
 	}
 	summary := m.buildTaskGroupSummary(ctx, *updatedTG)
 	eventSummary := summary
-	eventSummary.MachineID = m.cfg.MachineID
-	eventSummary.MachineName = m.cfg.MachineName
+	eventSummary.MachineID = m.currentConfig().MachineID
+	eventSummary.MachineName = m.currentConfig().MachineName
 	eventSummary.Notify = true
 	m.emitTaskGroupUpdated(eventSummary)
 	return &summary, nil
@@ -554,7 +554,7 @@ func (m *Manager) ListTaskGroups(ctx context.Context, req protocol.ListTaskGroup
 		items = append(items, m.buildTaskGroupSummary(ctx, tg))
 	}
 	return &protocol.ListTaskGroupsResponse{
-		MachineID: m.cfg.MachineID,
+		MachineID: m.currentConfig().MachineID,
 		Groups:    items,
 	}, nil
 }
@@ -589,7 +589,7 @@ func (m *Manager) GetTaskGroupDetail(ctx context.Context, groupID string) (*prot
 		taskItems = append(taskItems, s)
 	}
 	return &protocol.TaskGroupDetailResponse{
-		MachineID: m.cfg.MachineID,
+		MachineID: m.currentConfig().MachineID,
 		Group:     toProtocolTaskGroupSummary(*tg, tasks),
 		Tasks:     taskItems,
 	}, nil

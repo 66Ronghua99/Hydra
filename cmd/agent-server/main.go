@@ -311,19 +311,12 @@ func runServe(args []string) {
 	if err != nil {
 		log.Fatalf("init guard: %v", err)
 	}
-	var cfgMu sync.Mutex
-	persistedCfg := *cfg
-	g.SetOnModeChange(func(mode string) error {
-		cfgMu.Lock()
-		defer cfgMu.Unlock()
-		next := persistedCfg
-		next.Mode = mode
-		if err := config.Save(cfgPath, &next); err != nil {
-			return err
-		}
-		persistedCfg = next
-		return nil
+	cfgMgr := client.NewMachineConfigManager(client.MachineConfigManagerOptions{
+		ConfigPath: cfgPath,
+		Initial:    cfg,
+		Guard:      g,
 	})
+	g.SetOnModeChange(cfgMgr.PersistMode)
 	upd := updater.New(updater.Options{
 		Role:          updater.RoleAgent,
 		Repo:          cfg.UpdateRepo,
@@ -336,17 +329,7 @@ func runServe(args []string) {
 		cfg.HubURL,
 		effectiveNetCfg,
 		netSource,
-		func(nextNet updater.NetworkConfig) error {
-			cfgMu.Lock()
-			defer cfgMu.Unlock()
-			next := persistedCfg
-			next.Network = nextNet
-			if err := config.Save(cfgPath, &next); err != nil {
-				return err
-			}
-			persistedCfg = next
-			return nil
-		},
+		cfgMgr.PersistNetwork,
 		upd.SetNetworkConfig,
 	)
 	st, err := store.Open(filepath.Join(*dir, "state.db"))
@@ -466,12 +449,14 @@ func runServe(args []string) {
 	mgr.AddBackgroundIdleListener(thMgr.OnAdapterBackgroundIdle)
 	mgr.SetBotSessionLookup(thMgr.IsBotSession)
 	mgr.SetBotSessionResolver(thMgr.WorktreeDir(), thMgr.LookupBotSession)
-	tc.SetTaskHub(thMgr)
-	tc.SetSkillsManager(skillsmgr.NewManager(cfg, skillsmgr.Options{
+	skillsMgr := skillsmgr.NewManager(cfg, skillsmgr.Options{
 		ManagedDir: filepath.Join(*dir, "skills"),
-	}))
+	})
+	tc.SetTaskHub(thMgr)
+	tc.SetSkillsManager(skillsMgr)
 	tc.SetUpdater(upd)
 	tc.SetNetworkConfigHandlers(netMgr.View, netMgr.Update)
+	tc.SetMachineConfigManager(cfgMgr)
 	accMgr := accounts.NewManager(accounts.ManagerOptions{
 		MachineID:        cfg.MachineID,
 		VaultDir:         filepath.Join(*dir, "accounts"),
@@ -520,7 +505,7 @@ func runServe(args []string) {
 		OnNotifyOwner: func(roomID, title, body string) {
 			_ = tc.EmitEvent(context.Background(), protocol.EventWorkroomNeedsAttention, protocol.WorkroomNeedsAttentionEvent{
 				MachineID:   cfg.MachineID,
-				MachineName: cfg.MachineName,
+				MachineName: tc.MachineName(),
 				RoomID:      roomID,
 				Title:       title,
 				Body:        body,
@@ -532,6 +517,17 @@ func runServe(args []string) {
 		log.Fatalf("init coworker manager: %v", err)
 	}
 	cwMgrPtr.Store(cwMgr)
+	cfgMgr.SetOnApply(func(applyCtx context.Context, next *config.Config) []string {
+		g.ApplyConfig(next)
+		cwRoster.UpdatePolicy(g.FSPolicy())
+		mgr.UpdateConfig(next)
+		warnings := rtMgr.UpdateConfig(applyCtx, next)
+		thMgr.UpdateConfig(next)
+		accMgr.UpdateCLIPolicies(next.CLIPolicies)
+		skillsMgr.UpdateEnabledCLIs(next.EnabledCLIs)
+		tc.SetMachineName(next.MachineName)
+		return warnings
+	})
 	g.SetAfterModeChange(func(mode string) {
 		cwMgr.OnModeChange(mode)
 		thMgr.OnModeChange(mode)

@@ -13,7 +13,7 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/updater"
 )
 
-func (tc *TunnelClient) dispatchMachineRead(action string) (any, *protocol.RPCError, bool) {
+func (tc *TunnelClient) dispatchMachineRead(action string, rawPayload json.RawMessage) (any, *protocol.RPCError, bool) {
 	switch action {
 	case protocol.ActionGetMachineSkillsStatus:
 		sm := tc.skillsManager()
@@ -32,6 +32,30 @@ func (tc *TunnelClient) dispatchMachineRead(action string) (any, *protocol.RPCEr
 			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "network config not configured"}, true
 		}
 		return get(), nil, true
+
+	case protocol.ActionGetMachineConfig:
+		mgr := tc.machineConfigManager()
+		if mgr == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrNotSupported, Message: "machine config manager not configured"}, true
+		}
+		return mgr.GetMachineConfig(), nil, true
+
+	case protocol.ActionDiscoverCLIBinaries:
+		mgr := tc.machineConfigManager()
+		if mgr == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrNotSupported, Message: "machine config manager not configured"}, true
+		}
+		var req protocol.DiscoverCLIBinariesRequest
+		if len(rawPayload) > 0 && string(bytes.TrimSpace(rawPayload)) != "null" {
+			if err := json.Unmarshal(rawPayload, &req); err != nil {
+				return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid discover_cli_binaries payload"}, true
+			}
+		}
+		resp, rpcErr := mgr.DiscoverCLIBinaries(req)
+		if rpcErr != nil {
+			return nil, rpcErr, true
+		}
+		return resp, nil, true
 
 	default:
 		return nil, nil, false
@@ -185,6 +209,66 @@ func (tc *TunnelClient) dispatchMachineWrite(ctx context.Context, env protocol.S
 			formatNetworkAuditDetail(view.Mode, maskedProxy, view.MirrorURL, view.ApplyToRuntimes, ""),
 		)
 		return view, nil, true
+
+	case protocol.ActionUpdateMachineConfig:
+		mgr := tc.machineConfigManager()
+		if mgr == nil {
+			tc.guard.RecordAudit(protocol.ActionUpdateMachineConfig, "rejected", "machine_config_not_configured")
+			return nil, &protocol.RPCError{Code: protocol.ErrNotSupported, Message: "machine config manager not configured"}, true
+		}
+		var req protocol.UpdateMachineConfigPayload
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			tc.guard.RecordAudit(protocol.ActionUpdateMachineConfig, "failed", "invalid_payload")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid update_machine_config payload"}, true
+		}
+		resp, rpcErr := mgr.UpdateMachineConfig(ctx, req)
+		if rpcErr != nil {
+			tc.guard.RecordAudit(protocol.ActionUpdateMachineConfig, "failed", fmt.Sprintf("code=%s", rpcErr.Code))
+			return nil, rpcErr, true
+		}
+		tc.SetMachineName(resp.Config.MachineName)
+		tc.guard.RecordAudit(
+			protocol.ActionUpdateMachineConfig,
+			"ok",
+			fmt.Sprintf("machine_name_changed=%t roots_count=%d enabled_clis=%s broad_root_confirmed=%t",
+				req.MachineName != nil,
+				len(resp.Config.AllowedRoots),
+				strings.Join(resp.Config.EnabledCLIs, ","),
+				req.ConfirmBroadRoot,
+			),
+		)
+		_ = tc.EmitEvent(ctx, "machine.status", map[string]any{
+			"machine_id": tc.cfg.MachineID,
+			"online":     true,
+			"mode":       tc.guard.Mode(),
+			"name":       resp.Config.MachineName,
+		})
+		_ = tc.EmitEvent(ctx, protocol.EventMachineConfigUpdated, protocol.MachineConfigUpdatedEvent{
+			MachineID:               resp.Config.MachineID,
+			MachineName:             resp.Config.MachineName,
+			AllowedRoots:            resp.Config.AllowedRoots,
+			EnabledCLIs:             resp.Config.EnabledCLIs,
+			UnrestrictedRootWarning: resp.Config.UnrestrictedRootWarning,
+		})
+		return resp, nil, true
+
+	case protocol.ActionCreateProjectDir:
+		var req protocol.CreateProjectDirPayload
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			tc.guard.RecordAudit(protocol.ActionCreateProjectDir, "failed", "invalid_payload")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid create_project_dir payload"}, true
+		}
+		resp, rpcErr := CreateProjectDir(ctx, tc.guard, req)
+		if rpcErr != nil {
+			tc.guard.RecordAudit(protocol.ActionCreateProjectDir, "failed", fmt.Sprintf("code=%s init_git=%t", rpcErr.Code, req.InitGit))
+			return nil, rpcErr, true
+		}
+		tc.guard.RecordAudit(
+			protocol.ActionCreateProjectDir,
+			"ok",
+			fmt.Sprintf("created=%s init_git=%t is_git_repo=%t", resp.Name, req.InitGit, resp.IsGitRepo),
+		)
+		return resp, nil, true
 
 	default:
 		return nil, nil, false

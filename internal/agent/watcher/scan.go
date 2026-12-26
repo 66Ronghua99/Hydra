@@ -42,7 +42,7 @@ func (m *Manager) ScanSessionNow(ctx context.Context, agentType, sessionID strin
 	if m.isStopping() {
 		return
 	}
-	adapter, ok := m.adapters[agentType]
+	adapter, ok := m.enabledAdapters()[agentType]
 	if !ok || adapter == nil {
 		return
 	}
@@ -95,7 +95,7 @@ func (m *Manager) ScanSessionNow(ctx context.Context, agentType, sessionID strin
 
 	// Fallback for newly created sessions not yet cached or adapters with out-of-band
 	// background run state (e.g. agy conversation_summaries.db): bounded single-adapter discover.
-	discoverRoots := append([]string(nil), m.cfg.AllowedRoots...)
+	discoverRoots := append([]string(nil), m.currentConfig().AllowedRoots...)
 	m.lifeMu.Lock()
 	wtDirs := m.managedWorktreeDirsLocked()
 	m.lifeMu.Unlock()
@@ -227,7 +227,7 @@ func (m *Manager) scanDirtyLocked(ctx context.Context, dirtyPaths []string) {
 	// Precompute extra watch file filters per adapter so DB/WAL writes map directly
 	// to scoped adapter Discover.
 	adapterExtraFilters := make(map[string]map[string]map[string]struct{})
-	for name, a := range m.adapters {
+	for name, a := range m.enabledAdapters() {
 		if provider, ok := a.(adapters.ExtraWatchFilesProvider); ok {
 			if ef := provider.ExtraWatchFiles(); len(ef) > 0 {
 				adapterExtraFilters[name] = buildExtraParentFilters(ef)
@@ -248,7 +248,7 @@ func (m *Manager) scanDirtyLocked(ctx context.Context, dirtyPaths []string) {
 		matchedExtra := false
 		for name, filter := range adapterExtraFilters {
 			if matchesExtraWatchEvent(cleanPath, filter) {
-				discoverAdapters[name] = m.adapters[name]
+				discoverAdapters[name] = m.enabledAdapters()[name]
 				matchedExtra = true
 			}
 		}
@@ -258,7 +258,7 @@ func (m *Manager) scanDirtyLocked(ctx context.Context, dirtyPaths []string) {
 
 		// 2. Direct hit on a known cached transcript file (or sibling transcript_full.jsonl).
 		if cs, ok := byFile[cleanPath]; ok {
-			if _, exists := m.adapters[cs.rec.AgentType]; exists {
+			if _, exists := m.enabledAdapters()[cs.rec.AgentType]; exists {
 				targeted[cleanPath] = cs
 				continue
 			}
@@ -266,7 +266,7 @@ func (m *Manager) scanDirtyLocked(ctx context.Context, dirtyPaths []string) {
 		if filepath.Base(cleanPath) == "transcript_full.jsonl" {
 			sibling := filepath.Join(filepath.Dir(cleanPath), "transcript.jsonl")
 			if cs, ok := byFile[sibling]; ok {
-				if _, exists := m.adapters[cs.rec.AgentType]; exists {
+				if _, exists := m.enabledAdapters()[cs.rec.AgentType]; exists {
 					targeted[sibling] = cs
 					continue
 				}
@@ -274,7 +274,7 @@ func (m *Manager) scanDirtyLocked(ctx context.Context, dirtyPaths []string) {
 		}
 
 		// 3. Unknown/new file or index file under an adapter's WatchRoots -> scoped Discover for that adapter.
-		for name, a := range m.adapters {
+		for name, a := range m.enabledAdapters() {
 			roots := a.WatchRoots()
 			cleanRoots := make([]string, 0, len(roots))
 			for _, r := range roots {
@@ -304,7 +304,7 @@ func (m *Manager) scanDirtyLocked(ctx context.Context, dirtyPaths []string) {
 		if _, fullAdapter := discoverAdapters[agentType]; fullAdapter {
 			continue
 		}
-		a := m.adapters[agentType]
+		a := m.enabledAdapters()[agentType]
 		if a == nil {
 			continue
 		}
@@ -387,7 +387,7 @@ func (m *Manager) scanDirtyLocked(ctx context.Context, dirtyPaths []string) {
 	}
 	seen := make(map[string]struct{})
 	succeededAdapters := make(map[string]bool, len(discoverAdapters))
-	discoverRoots := append([]string(nil), m.cfg.AllowedRoots...)
+	discoverRoots := append([]string(nil), m.currentConfig().AllowedRoots...)
 	m.lifeMu.Lock()
 	wtDirs := m.managedWorktreeDirsLocked()
 	m.lifeMu.Unlock()
@@ -586,16 +586,16 @@ func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
 	}
 
 	seen := make(map[string]struct{})
-	succeededAdapters := make(map[string]bool, len(m.adapters))
+	succeededAdapters := make(map[string]bool, len(m.enabledAdapters()))
 	activeRuntimePaths := m.collectActiveRuntimePaths()
 
-	discoverRoots := append([]string(nil), m.cfg.AllowedRoots...)
+	discoverRoots := append([]string(nil), m.currentConfig().AllowedRoots...)
 	m.lifeMu.Lock()
 	wtDirs := m.managedWorktreeDirsLocked()
 	m.lifeMu.Unlock()
 	discoverCtx := adapters.WithManagedWorktreeDirs(ctx, wtDirs)
 
-	for _, a := range m.adapters {
+	for _, a := range m.enabledAdapters() {
 		if ctx.Err() != nil {
 			return
 		}

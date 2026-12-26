@@ -125,12 +125,15 @@ type pendingUserMessage struct {
 // Manager discovers CLI agent sessions, watches transcript roots, correlates local tmux panes,
 // tracks server-aware unread/presence state, and coordinates native interactive & fallback runs.
 type Manager struct {
-	cfg         *config.Config
-	state       *store.StateStore
-	tmux        TmuxBridge
-	runs        *adapters.RunManager
-	adapters    map[string]adapters.AgentAdapter
-	rt          *runtime.Manager
+	cfg            *config.Config
+	cfgAtomic      atomic.Pointer[config.Config]
+	state          *store.StateStore
+	tmux           TmuxBridge
+	runs           *adapters.RunManager
+	allAdapters    map[string]adapters.AgentAdapter
+	adapters       map[string]adapters.AgentAdapter
+	adaptersAtomic atomic.Pointer[map[string]adapters.AgentAdapter]
+	rt             *runtime.Manager
 	files       ContextFileResolver
 	policy      PromptPolicyChecker
 	checkpoints *checkpoint.Manager
@@ -208,12 +211,14 @@ func NewManager(
 			enabled[c] = true
 		}
 	}
+	allMap := make(map[string]adapters.AgentAdapter, len(list))
 	amap := make(map[string]adapters.AgentAdapter)
 	agentBins := make([]string, 0, len(list))
 	for _, a := range list {
 		if a == nil {
 			continue
 		}
+		allMap[a.Name()] = a
 		if enabled[a.Name()] {
 			amap[a.Name()] = a
 			if bin := strings.TrimSpace(a.BinaryName()); bin != "" {
@@ -230,6 +235,7 @@ func NewManager(
 		state:                  st,
 		tmux:                   tb,
 		runs:                   adapters.NewRunManager(),
+		allAdapters:            allMap,
 		adapters:               amap,
 		emit:                   emit,
 		debounceInterval:       fsDebounceInterval,
@@ -250,6 +256,80 @@ func NewManager(
 		baseCancel:            baseCancel,
 		graces:                make(map[string]*activeGrace),
 		promptQueues:          make(map[string]*sessionPromptQueue),
+	}
+}
+
+func (m *Manager) currentConfig() *config.Config {
+	if m == nil {
+		return nil
+	}
+	if p := m.cfgAtomic.Load(); p != nil {
+		return p
+	}
+	return m.cfg
+}
+
+func (m *Manager) enabledAdapters() map[string]adapters.AgentAdapter {
+	if m == nil {
+		return nil
+	}
+	if p := m.adaptersAtomic.Load(); p != nil {
+		return *p
+	}
+	return m.adapters
+}
+
+// UpdateConfig hot-reloads allowed_roots, enabled_clis, cli_policies, and machine_name
+// atomically, purges cached non-bot sessions that are no longer permitted, and triggers
+// an asynchronous rescan so newly added roots/CLIs appear without restarting agent-server.
+func (m *Manager) UpdateConfig(next *config.Config) {
+	if m == nil || next == nil {
+		return
+	}
+	cloned := config.Clone(next)
+	enabled := make(map[string]bool, len(cloned.EnabledCLIs))
+	for _, c := range cloned.EnabledCLIs {
+		c = strings.TrimSpace(c)
+		if c != "" {
+			enabled[c] = true
+		}
+	}
+	nextAdapters := make(map[string]adapters.AgentAdapter, len(enabled))
+	agentBins := make([]string, 0, len(enabled))
+	for name, a := range m.allAdapters {
+		if a == nil || !enabled[name] {
+			continue
+		}
+		nextAdapters[name] = a
+		if bin := strings.TrimSpace(a.BinaryName()); bin != "" {
+			agentBins = append(agentBins, bin)
+		}
+	}
+	if cfgTB, ok := m.tmux.(AgentBinaryConfigurableTmuxBridge); ok && len(agentBins) > 0 {
+		cfgTB.SetAgentBinaries(agentBins)
+	}
+	m.adaptersAtomic.Store(&nextAdapters)
+	m.cfgAtomic.Store(cloned)
+
+	// Purge cached sessions whose adapter was disabled or whose project root is
+	// no longer permitted under the updated allowed_roots (preserving bot/coworker sessions).
+	m.mu.Lock()
+	for k, cs := range m.sessions {
+		if _, ok := nextAdapters[cs.rec.AgentType]; !ok {
+			delete(m.sessions, k)
+			continue
+		}
+		if cs.isBot {
+			continue
+		}
+		if strings.TrimSpace(cs.rec.ProjectPath) != "" && !adapters.IsProjectPathAllowed(cs.rec.ProjectPath, cloned.AllowedRoots) {
+			delete(m.sessions, k)
+		}
+	}
+	m.mu.Unlock()
+
+	if m.baseCtx != nil {
+		go m.TriggerScan(m.baseCtx)
 	}
 }
 
@@ -598,7 +678,7 @@ func (m *Manager) invalidateAdapterCaches() {
 	if m == nil {
 		return
 	}
-	for _, a := range m.adapters {
+	for _, a := range m.enabledAdapters() {
 		if inv, ok := a.(adapters.CacheInvalidator); ok {
 			inv.InvalidateCaches()
 		}

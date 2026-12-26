@@ -51,7 +51,7 @@ func (m *Manager) scheduleOnce(ctx context.Context) {
 	globalReg, _ := m.loadRegistryForScope("")
 	var globalRep ValidationReport
 	if globalReg != nil {
-		globalRep = ValidateRegistry(globalReg, m.cfg)
+		globalRep = ValidateRegistry(globalReg, m.currentConfig())
 	}
 
 	for _, sc := range scopes {
@@ -59,7 +59,7 @@ func (m *Manager) scheduleOnce(ctx context.Context) {
 		if err != nil {
 			continue
 		}
-		rep := ValidateRegistry(reg, m.cfg)
+		rep := ValidateRegistry(reg, m.currentConfig())
 		localAccepts := make(map[string]bool)
 		for _, b := range reg.Bots {
 			for _, a := range b.Accepts {
@@ -375,7 +375,7 @@ func mintRunToken() string {
 }
 
 func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot BotSpec, reg *ScopeRegistry) {
-	eff, err := ResolveEffectivePolicy(m.cfg, bot, task.PermissionGrant, task.RuntimeOverride)
+	eff, err := ResolveEffectivePolicy(m.currentConfig(), bot, task.PermissionGrant, task.RuntimeOverride)
 	if err != nil {
 		m.failRunAndMaybeRetry(ctx, task, run, bot, fmt.Sprintf("policy error: %v", err))
 		return

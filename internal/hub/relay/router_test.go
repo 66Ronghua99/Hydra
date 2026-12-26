@@ -3318,3 +3318,104 @@ func TestStreamSessionsWithGzipMiddlewareRealTimeFlush(t *testing.T) {
 	}
 	t.Logf("real Router handleStreamSessions gzip first line arrived in %v (slow machine delayed 400ms)", firstElapsed)
 }
+
+func TestIsKnownActionCoversMachineConfigAndProjectDirRPCs(t *testing.T) {
+	allowed := []string{
+		protocol.ActionGetMachineConfig,
+		protocol.ActionDiscoverCLIBinaries,
+		protocol.ActionUpdateMachineConfig,
+		protocol.ActionCreateProjectDir,
+	}
+	for _, act := range allowed {
+		if !isKnownAction(act) {
+			t.Fatalf("expected Hub relay isKnownAction(%q) == true", act)
+		}
+		if got := rpcTimeoutForAction(act); got != rpcTimeout {
+			t.Fatalf("expected default rpcTimeout (%v) for %s, got %v", rpcTimeout, act, got)
+		}
+	}
+	if isKnownAction(protocol.EventMachineConfigUpdated) {
+		t.Fatalf("event %q must not be accepted by isKnownAction", protocol.EventMachineConfigUpdated)
+	}
+}
+
+func TestMachineStatusUpdatesMachineNameInMemoryAndStore(t *testing.T) {
+	env := newTestHubEnv(t)
+	cookies := env.loginOwner(t)
+	machineID, _, mPriv := env.enrollMachine(t, cookies, "OriginalBox")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	agentConn, err := dialAndAuthAgent(t, ctx, env.srv.URL, machineID, mPriv)
+	if err != nil {
+		t.Fatalf("dialAndAuthAgent: %v", err)
+	}
+	defer agentConn.CloseNow()
+
+	sendStatus := func(payload map[string]any) {
+		t.Helper()
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frameBytes, err := json.Marshal(protocol.WireFrame{
+			Type:      protocol.FrameTypeEvent,
+			Action:    "machine.status",
+			MachineID: machineID,
+			Payload:   raw,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := agentConn.Write(ctx, websocket.MessageText, frameBytes); err != nil {
+			t.Fatalf("write machine.status: %v", err)
+		}
+	}
+
+	// 1. Valid name updates both live mc.name and store.GetMachine.
+	sendStatus(map[string]any{
+		"machine_id": machineID,
+		"online":     true,
+		"mode":       "control",
+		"name":       "Renamed Studio Mac",
+	})
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		rec, err := env.st.GetMachine(machineID)
+		if err == nil && rec != nil && rec.Name == "Renamed Studio Mac" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	rec, err := env.st.GetMachine(machineID)
+	if err != nil || rec == nil || rec.Name != "Renamed Studio Mac" {
+		t.Fatalf("expected store machine name updated to 'Renamed Studio Mac', got rec=%+v err=%v", rec, err)
+	}
+	env.rt.mu.RLock()
+	mcName := ""
+	if mc, ok := env.rt.machines[machineID]; ok {
+		mcName = mc.name
+	}
+	env.rt.mu.RUnlock()
+	if mcName != "Renamed Studio Mac" {
+		t.Fatalf("expected in-memory mc.name='Renamed Studio Mac', got %q", mcName)
+	}
+
+	// 2. Invalid names (control chars or >64 runes) are ignored.
+	sendStatus(map[string]any{
+		"machine_id": machineID,
+		"online":     true,
+		"name":       "bad\nname",
+	})
+	sendStatus(map[string]any{
+		"machine_id": machineID,
+		"online":     true,
+		"name":       strings.Repeat("x", 65),
+	})
+	time.Sleep(100 * time.Millisecond)
+	rec2, _ := env.st.GetMachine(machineID)
+	if rec2 == nil || rec2.Name != "Renamed Studio Mac" {
+		t.Fatalf("invalid machine.status name must not overwrite valid name, got %+v", rec2)
+	}
+}

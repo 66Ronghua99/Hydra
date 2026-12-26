@@ -113,13 +113,13 @@ func (m *Manager) validateQueuedPromptPolicy(agentType, projectPath string, patc
 		return nil
 	}
 	var policy config.CLIPolicy
-	if m.cfg != nil {
-		if m.cfg.Mode == config.ModeReadOnly {
+	if m.currentConfig() != nil {
+		if m.currentConfig().Mode == config.ModeReadOnly {
 			return &protocol.RPCError{Code: protocol.ErrMachineReadOnly, Message: "machine is in read-only kill-switch mode"}
 		}
 		if agentType != "" {
 			enabled := false
-			for _, c := range m.cfg.EnabledCLIs {
+			for _, c := range m.currentConfig().EnabledCLIs {
 				if strings.TrimSpace(c) == agentType {
 					enabled = true
 					break
@@ -129,7 +129,7 @@ func (m *Manager) validateQueuedPromptPolicy(agentType, projectPath string, patc
 				return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "cli not in allowlist: " + agentType}
 			}
 		}
-		policy = m.cfg.CLIPolicies[agentType]
+		policy = m.currentConfig().CLIPolicies[agentType]
 	}
 	if effectivePM == protocol.PermissionModeFullAccess && !policy.AllowFullAccess {
 		return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "full-access permission mode is disabled by local machine policy"}
@@ -343,7 +343,7 @@ func (m *Manager) emitQueueUpdated(ctx context.Context, agentType, sessionID str
 	}
 	views, paused, reason := m.queuedPromptViews(agentType, sessionID)
 	_ = m.emit(ctx, protocol.EventSessionQueueUpdated, protocol.SessionQueueUpdatedEvent{
-		MachineID:     m.cfg.MachineID,
+		MachineID:     m.currentConfig().MachineID,
 		AgentType:     agentType,
 		SessionID:     sessionID,
 		QueuedPrompts: views,
@@ -1239,7 +1239,7 @@ func (m *Manager) runQueuedPromptDispatch(ctx context.Context, item *queuedPromp
 	q.turnErrWhileDraining = nil
 	m.queueMu.Unlock()
 
-	if checker := m.policyChecker(); (checker != nil && checker.Mode() == config.ModeReadOnly) || (checker == nil && m.cfg != nil && m.cfg.Mode == config.ModeReadOnly) {
+	if checker := m.policyChecker(); (checker != nil && checker.Mode() == config.ModeReadOnly) || (checker == nil && m.currentConfig() != nil && m.currentConfig().Mode == config.ModeReadOnly) {
 		restoreAsPaused("machine is in read-only kill-switch mode", protocol.ErrMachineReadOnly)
 		return
 	}

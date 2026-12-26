@@ -167,7 +167,7 @@ func (m *Manager) StageEmit(ctx context.Context, rc *RunTokenContext, req protoc
 			groupID = parentTask.GroupID
 		}
 	} else if childBot != nil {
-		if _, err := ResolveEffectivePolicy(m.cfg, *childBot, req.PermissionGrant, req.RuntimeOverride); err != nil {
+		if _, err := ResolveEffectivePolicy(m.currentConfig(), *childBot, req.PermissionGrant, req.RuntimeOverride); err != nil {
 			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
 		}
 		if childBot.Budget.MaxQueued > 0 {

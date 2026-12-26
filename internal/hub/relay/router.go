@@ -1174,15 +1174,27 @@ func (rt *Router) handleAgentEventBytes(machineID, action string, payload json.R
 	if action == "machine.status" {
 		var st struct {
 			Mode string `json:"mode"`
+			Name string `json:"name"`
 		}
 		if json.Unmarshal(payload, &st) == nil {
 			mode := strings.TrimSpace(st.Mode)
-			if mode == "control" || mode == "readonly" {
+			validMode := mode == "control" || mode == "readonly"
+			validName := isValidMachineDisplayName(st.Name)
+			name := strings.TrimSpace(st.Name)
+			if validMode || validName {
 				rt.mu.Lock()
 				if mc, ok := rt.machines[machineID]; ok {
-					mc.mode = mode
+					if validMode {
+						mc.mode = mode
+					}
+					if validName {
+						mc.name = name
+					}
 				}
 				rt.mu.Unlock()
+				if validName && rt.store != nil {
+					_ = rt.store.UpdateMachineName(machineID, name)
+				}
 			}
 		}
 	}
@@ -1758,6 +1770,10 @@ func isKnownAction(action string) bool {
 		protocol.ActionSelfUpdate,
 		protocol.ActionGetMachineNetworkConfig,
 		protocol.ActionSetMachineNetworkConfig,
+		protocol.ActionGetMachineConfig,
+		protocol.ActionDiscoverCLIBinaries,
+		protocol.ActionUpdateMachineConfig,
+		protocol.ActionCreateProjectDir,
 		protocol.ActionListCLIAccounts,
 		protocol.ActionGetCLILoginStatus,
 		protocol.ActionStartCLILogin,
@@ -1861,6 +1877,23 @@ func marshalNoEscape(v any) ([]byte, error) {
 		b = b[:len(b)-1]
 	}
 	return b, nil
+}
+
+func isValidMachineDisplayName(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	n := utf8.RuneCountInString(trimmed)
+	if n < 1 || n > 64 {
+		return false
+	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return false
+		}
+	}
+	return true
 }
 
 func truncateString(s string, maxLen int) string {

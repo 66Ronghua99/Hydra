@@ -218,7 +218,7 @@ func (m *Manager) ValidateScope(projectRoot string) (*ScopeRegistry, ValidationR
 	if err != nil {
 		return nil, ValidationReport{}, err
 	}
-	rep := ValidateRegistry(reg, m.cfg)
+	rep := ValidateRegistry(reg, m.currentConfig())
 	return reg, rep, nil
 }
 
@@ -246,7 +246,7 @@ func (m *Manager) InitPack(ctx context.Context, req protocol.InitBotPackRequest,
 		}
 		targetDir = filepath.Join(canon, projRel)
 	}
-	createdBotIDs, err := InitStarterPack(targetDir, req.Pack, m.cfg.EnabledCLIs)
+	createdBotIDs, err := InitStarterPack(targetDir, req.Pack, m.currentConfig().EnabledCLIs)
 	if err != nil {
 		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
 	}
@@ -256,7 +256,7 @@ func (m *Manager) InitPack(ctx context.Context, req protocol.InitBotPackRequest,
 	if req.AutoTrust && len(createdBotIDs) > 0 {
 		reg, err := m.loadRegistryForScope(canon)
 		if err == nil {
-			rep := ValidateRegistry(reg, m.cfg)
+			rep := ValidateRegistry(reg, m.currentConfig())
 			for _, bid := range createdBotIDs {
 				b, ok := reg.Bots[bid]
 				if !ok || rep.BotErrs[bid] != "" {
@@ -300,7 +300,7 @@ func (m *Manager) TrustBot(ctx context.Context, req protocol.TrustBotRequest, ac
 	if !ok {
 		return nil, &protocol.RPCError{Code: protocol.ErrNotFound, Message: fmt.Sprintf("bot %q not found in scope %q", req.BotID, canon)}
 	}
-	rep := ValidateRegistry(reg, m.cfg)
+	rep := ValidateRegistry(reg, m.currentConfig())
 	if bErr := rep.BotErrs[bot.ID]; bErr != "" {
 		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: fmt.Sprintf("bot %q failed validation: %s", bot.ID, bErr)}
 	}
@@ -485,7 +485,7 @@ func (m *Manager) ListBots(ctx context.Context, extraProjectRoot string) (*proto
 	}
 
 	resp := &protocol.ListBotsResponse{
-		MachineID: m.cfg.MachineID,
+		MachineID: m.currentConfig().MachineID,
 		Scopes:    make([]protocol.ProjectScopeSummary, 0, len(scopes)),
 		Bots:      make([]protocol.BotSummary, 0),
 		Groups:    make([]protocol.BotGroupSummary, 0),
@@ -499,7 +499,7 @@ func (m *Manager) ListBots(ctx context.Context, extraProjectRoot string) (*proto
 			resp.ValidationIssues = append(resp.ValidationIssues, fmt.Sprintf("scope %q: %v", sc, err))
 			continue
 		}
-		rep := ValidateRegistry(reg, m.cfg)
+		rep := ValidateRegistry(reg, m.currentConfig())
 		resp.ValidationIssues = append(resp.ValidationIssues, rep.Errors...)
 
 		botIDs := make([]string, 0, len(reg.Bots))

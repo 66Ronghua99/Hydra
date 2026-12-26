@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
@@ -161,8 +162,9 @@ func (d *drainingSession) signal() {
 }
 
 type Manager struct {
-	cfg     *config.Config
-	guard   *guard.Guard
+	cfg       *config.Config
+	cfgAtomic atomic.Pointer[config.Config]
+	guard     *guard.Guard
 	store   *Store
 	rt      RuntimeExecutor
 	wt      *WorktreeManager
@@ -210,6 +212,26 @@ type Manager struct {
 	testDraftTimeoutFunc func(timeoutSec int) time.Duration
 	// testDraftApplyHook is an optional test-only failure injection point inside ApplyTaskHubDraft.
 	testDraftApplyHook func(stage, id string) error
+}
+
+func (m *Manager) currentConfig() *config.Config {
+	if m == nil {
+		return nil
+	}
+	if p := m.cfgAtomic.Load(); p != nil {
+		return p
+	}
+	return m.cfg
+}
+
+// UpdateConfig hot-reloads enabled_clis, cli_policies, allowed_roots, and machine_name
+// and invalidates cached scope registries so policy validation uses the new config immediately.
+func (m *Manager) UpdateConfig(next *config.Config) {
+	if m == nil || next == nil {
+		return
+	}
+	m.cfgAtomic.Store(config.Clone(next))
+	m.invalidateRegCache("")
 }
 
 func NewManager(

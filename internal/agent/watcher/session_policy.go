@@ -125,7 +125,7 @@ func (m *Manager) resolveAuthorizedBotSession(agentType, sessionID, sessionPath 
 	}
 	workDir = strings.TrimSpace(workDir)
 	projectRoot = strings.TrimSpace(projectRoot)
-	if projectRoot != "" && !adapters.IsProjectPathAllowed(projectRoot, m.cfg.AllowedRoots) {
+	if projectRoot != "" && !adapters.IsProjectPathAllowed(projectRoot, m.currentConfig().AllowedRoots) {
 		return "", false
 	}
 	effectiveDir := workDir
@@ -137,8 +137,8 @@ func (m *Manager) resolveAuthorizedBotSession(agentType, sessionID, sessionPath 
 	}
 	// Defense-in-depth: even when projectRoot is allowed, effectiveDir must live under
 	// allowed_roots, os.TempDir(), or a managed worktree directory (with symlink + separator checks).
-	validWorkRoots := make([]string, 0, len(m.cfg.AllowedRoots)+1)
-	validWorkRoots = append(validWorkRoots, m.cfg.AllowedRoots...)
+	validWorkRoots := make([]string, 0, len(m.currentConfig().AllowedRoots)+1)
+	validWorkRoots = append(validWorkRoots, m.currentConfig().AllowedRoots...)
 	if tmpDir := strings.TrimSpace(os.TempDir()); tmpDir != "" {
 		validWorkRoots = append(validWorkRoots, tmpDir)
 	}
@@ -153,14 +153,14 @@ func (m *Manager) resolveAuthorizedBotSession(agentType, sessionID, sessionPath 
 		return "", false
 	}
 	sp := strings.TrimSpace(sessionPath)
-	if sp != "" && !samePath(sp, effectiveDir) && !adapters.IsProjectPathAllowed(sp, m.cfg.AllowedRoots) {
+	if sp != "" && !samePath(sp, effectiveDir) && !adapters.IsProjectPathAllowed(sp, m.currentConfig().AllowedRoots) {
 		return "", false
 	}
 	return effectiveDir, true
 }
 
 func (m *Manager) isSessionPathAllowed(agentType, sessionID, sessionPath string) bool {
-	if strings.TrimSpace(sessionPath) != "" && adapters.IsProjectPathAllowed(sessionPath, m.cfg.AllowedRoots) {
+	if strings.TrimSpace(sessionPath) != "" && adapters.IsProjectPathAllowed(sessionPath, m.currentConfig().AllowedRoots) {
 		return true
 	}
 	_, ok := m.resolveAuthorizedBotSession(agentType, sessionID, sessionPath)

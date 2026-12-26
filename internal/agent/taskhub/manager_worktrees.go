@@ -395,7 +395,7 @@ func (m *Manager) releaseBranchWorktreeIfClean(ctx context.Context, taskID, runI
 		return
 	}
 	wsMode := bot.Workspace.Mode
-	if eff, eErr := ResolveEffectivePolicy(m.cfg, *bot, task.PermissionGrant, task.RuntimeOverride); eErr == nil {
+	if eff, eErr := ResolveEffectivePolicy(m.currentConfig(), *bot, task.PermissionGrant, task.RuntimeOverride); eErr == nil {
 		wsMode = eff.WorkspaceMode
 	}
 	if wsMode != WorkspaceBranchWorktree {

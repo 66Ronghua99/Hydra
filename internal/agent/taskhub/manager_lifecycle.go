@@ -242,7 +242,7 @@ func (m *Manager) finalizeTaskCompleted(ctx context.Context, taskID, runID, expe
 		nextSt := TaskStatusReady
 		notify := true
 		if _, bot, _, err := m.resolveBotForTask(ctx, child.ProjectRoot, child.Type, child.TargetBotID); err == nil && bot != nil {
-			if eff, err := ResolveEffectivePolicy(m.cfg, *bot, child.PermissionGrant, child.RuntimeOverride); err == nil {
+			if eff, err := ResolveEffectivePolicy(m.currentConfig(), *bot, child.PermissionGrant, child.RuntimeOverride); err == nil {
 				notify = eff.NotifyOwner
 				if eff.ApprovalOnStart {
 					nextSt = TaskStatusPendingApproval
@@ -331,8 +331,8 @@ func (m *Manager) checkRootChainCompletion(ctx context.Context, rootID string) {
 		projName = filepath.Base(root.ProjectRoot)
 	}
 	m.emitEvent(protocol.EventTaskChainCompleted, protocol.TaskChainCompletedEvent{
-		MachineID:   m.cfg.MachineID,
-		MachineName: m.cfg.MachineName,
+		MachineID:   m.currentConfig().MachineID,
+		MachineName: m.currentConfig().MachineName,
 		ProjectName: projName,
 		RootID:      rootID,
 		Title:       root.Title,

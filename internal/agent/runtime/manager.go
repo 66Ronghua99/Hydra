@@ -227,6 +227,7 @@ type botBrokerState struct {
 // pending human interactions, streaming coalescing, and policy enforcement.
 type Manager struct {
 	cfg       *config.Config
+	cfgAtomic atomic.Pointer[config.Config]
 	state     *store.StateStore
 	drivers   map[string]Driver
 	callbacks ManagerCallbacks
@@ -337,6 +338,60 @@ func (m *Manager) now() time.Time {
 		return m.nowFunc()
 	}
 	return time.Now()
+}
+
+func (m *Manager) currentConfig() *config.Config {
+	if m == nil {
+		return nil
+	}
+	if p := m.cfgAtomic.Load(); p != nil {
+		return p
+	}
+	return m.cfg
+}
+
+// UpdateConfig atomically hot-reloads CLI policies and machine display metadata
+// without interrupting any active session or turn. For CLIs whose binary_path or
+// disable_native_runtime changed, it recycles idle drivers only; if active turns
+// are running for that CLI, a non-blocking warning is returned.
+func (m *Manager) UpdateConfig(ctx context.Context, next *config.Config) []string {
+	if m == nil || next == nil {
+		return nil
+	}
+	prev := m.currentConfig()
+	cloned := config.Clone(next)
+	m.cfgAtomic.Store(cloned)
+
+	var warnings []string
+	seen := make(map[string]struct{})
+	checkCLI := func(cli string) {
+		if _, dup := seen[cli]; dup {
+			return
+		}
+		seen[cli] = struct{}{}
+		var prevPol, nextPol config.CLIPolicy
+		if prev != nil && prev.CLIPolicies != nil {
+			prevPol = prev.CLIPolicies[cli]
+		}
+		if cloned.CLIPolicies != nil {
+			nextPol = cloned.CLIPolicies[cli]
+		}
+		if strings.TrimSpace(prevPol.BinaryPath) == strings.TrimSpace(nextPol.BinaryPath) &&
+			prevPol.DisableNativeRuntime == nextPol.DisableNativeRuntime {
+			return
+		}
+		recycled, activeTurns := m.RecycleIdleDriver(ctx, cli)
+		if !recycled && activeTurns > 0 {
+			warnings = append(warnings, fmt.Sprintf(
+				"CLI %s has %d active session(s); updated binary/runtime policy will take effect once idle or on next new session",
+				cli, activeTurns,
+			))
+		}
+	}
+	for _, cli := range config.SupportedCLIs {
+		checkCLI(cli)
+	}
+	return warnings
 }
 
 // Start runs the background idle eviction loop until ctx is canceled or Shutdown is called.
@@ -2026,7 +2081,7 @@ func (m *Manager) HasNativeDriver(agentType string) bool {
 	if m == nil {
 		return false
 	}
-	policy := m.cfg.CLIPolicies[agentType]
+	policy := m.currentConfig().CLIPolicies[agentType]
 	if policy.DisableNativeRuntime {
 		return false
 	}
@@ -2071,7 +2126,7 @@ func (m *Manager) CachedImageSupport(agentType string) (bool, bool) {
 }
 
 func (m *Manager) policyFor(agentType string) config.CLIPolicy {
-	return m.cfg.CLIPolicies[agentType]
+	return m.currentConfig().CLIPolicies[agentType]
 }
 
 func normalizePermissionMode(raw string, policy config.CLIPolicy) string {
@@ -4852,7 +4907,7 @@ func (m *Manager) handleInteractionRequested(key SessionKey, item protocol.Pendi
 	if m.callbacks.OnInteractionRequested != nil {
 		m.callbacks.OnInteractionRequested(m.baseCtx, protocol.InteractionRequestedEvent{
 			PendingInteraction: item,
-			MachineName:        m.cfg.MachineName,
+			MachineName:        m.currentConfig().MachineName,
 			ProjectName:        projName,
 			SessionTitle:       sessTitle,
 			Notify:             true,

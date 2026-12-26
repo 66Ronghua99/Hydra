@@ -539,7 +539,7 @@ func (m *Manager) validateDraftPreview(scopeRoot, mode string, preview *protocol
 	}
 
 	// 4. Run ValidateRegistry & BuildBotGroups on mergedReg.
-	rep := ValidateRegistry(mergedReg, m.cfg)
+	rep := ValidateRegistry(mergedReg, m.currentConfig())
 	groups := BuildBotGroups(mergedReg)
 	touchedBots := make(map[string]bool, len(draftBotIDs))
 	for bid := range draftBotIDs {
@@ -736,7 +736,7 @@ func (m *Manager) validateDraftTaskItem(
 		return
 	}
 
-	if _, err := ResolveEffectivePolicy(m.cfg, *matchedBot, item.PermissionGrant, item.RuntimeOverride); err != nil {
+	if _, err := ResolveEffectivePolicy(m.currentConfig(), *matchedBot, item.PermissionGrant, item.RuntimeOverride); err != nil {
 		addErr(err.Error())
 	}
 }

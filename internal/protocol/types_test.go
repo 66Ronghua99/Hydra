@@ -2313,3 +2313,109 @@ func TestCoworkerPrivateSkillsAndSetupProtocolActions(t *testing.T) {
 		t.Fatalf("canonical mismatch:\ngot:  %s\nwant: %s", string(canon), want)
 	}
 }
+
+func TestMachineConfigAndProjectDirProtocolContracts(t *testing.T) {
+	if ErrConflict != "ERR_CONFLICT" {
+		t.Fatalf("ErrConflict = %q, want ERR_CONFLICT", ErrConflict)
+	}
+	for _, tc := range []struct {
+		name string
+		val  string
+		want string
+	}{
+		{"ActionGetMachineConfig", ActionGetMachineConfig, "get_machine_config"},
+		{"ActionDiscoverCLIBinaries", ActionDiscoverCLIBinaries, "discover_cli_binaries"},
+	} {
+		if tc.val != tc.want {
+			t.Fatalf("%s = %q, want %q", tc.name, tc.val, tc.want)
+		}
+		if IsControlWriteAction(tc.val) {
+			t.Fatalf("expected IsControlWriteAction(%q) == false", tc.val)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		val  string
+		want string
+	}{
+		{"ActionUpdateMachineConfig", ActionUpdateMachineConfig, "update_machine_config"},
+		{"ActionCreateProjectDir", ActionCreateProjectDir, "create_project_dir"},
+	} {
+		if tc.val != tc.want {
+			t.Fatalf("%s = %q, want %q", tc.name, tc.val, tc.want)
+		}
+		if !IsControlWriteAction(tc.val) {
+			t.Fatalf("expected IsControlWriteAction(%q) == true", tc.val)
+		}
+	}
+	if EventMachineConfigUpdated != "machine.config_updated" {
+		t.Fatalf("EventMachineConfigUpdated = %q", EventMachineConfigUpdated)
+	}
+	if IsControlWriteAction(EventMachineConfigUpdated) {
+		t.Fatalf("event %q must not be a control write action", EventMachineConfigUpdated)
+	}
+
+	name := "DevBox"
+	roots := []string{"/Users/dev/codes"}
+	clis := []string{"codex", "agy"}
+	emptyBin := ""
+	emptyModels := []string{}
+	allowFull := false
+	defPerm := "default"
+	rawUpd, err := json.Marshal(UpdateMachineConfigPayload{
+		MachineName:      &name,
+		AllowedRoots:     &roots,
+		ConfirmBroadRoot: true,
+		EnabledCLIs:      &clis,
+		CLIPolicies: map[string]MachineCLIPolicyPatch{
+			"codex": {
+				BinaryPath:        &emptyBin,
+				DefaultPermission: &defPerm,
+				AllowFullAccess:   &allowFull,
+				AllowedModels:     &emptyModels,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal UpdateMachineConfigPayload: %v", err)
+	}
+	canonUpd, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-mcfg-1",
+		MachineID: "m-01",
+		Action:    ActionUpdateMachineConfig,
+		IssuedAt:  1796221200,
+		Nonce:     "nonce-mcfg-1",
+		Payload:   rawUpd,
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(update_machine_config): %v", err)
+	}
+	wantUpd := `{"action":"update_machine_config","issued_at":1796221200,"machine_id":"m-01","nonce":"nonce-mcfg-1","payload":{"allowed_roots":["/Users/dev/codes"],"cli_policies":{"codex":{"allow_full_access":false,"allowed_models":[],"binary_path":"","default_permission":"default"}},"confirm_broad_root":true,"enabled_clis":["codex","agy"],"machine_name":"DevBox"},"req_id":"req-mcfg-1"}`
+	if string(canonUpd) != wantUpd {
+		t.Fatalf("canonical update_machine_config mismatch:\ngot:  %s\nwant: %s", string(canonUpd), wantUpd)
+	}
+
+	rawDir, err := json.Marshal(CreateProjectDirPayload{
+		ParentPath: "/Users/dev/codes",
+		Name:       "new-app",
+		InitGit:    true,
+	})
+	if err != nil {
+		t.Fatalf("marshal CreateProjectDirPayload: %v", err)
+	}
+	canonDir, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-pdir-1",
+		MachineID: "m-01",
+		Action:    ActionCreateProjectDir,
+		IssuedAt:  1796221201,
+		Nonce:     "nonce-pdir-1",
+		Payload:   rawDir,
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(create_project_dir): %v", err)
+	}
+	wantDir := `{"action":"create_project_dir","issued_at":1796221201,"machine_id":"m-01","nonce":"nonce-pdir-1","payload":{"init_git":true,"name":"new-app","parent_path":"/Users/dev/codes"},"req_id":"req-pdir-1"}`
+	if string(canonDir) != wantDir {
+		t.Fatalf("canonical create_project_dir mismatch:\ngot:  %s\nwant: %s", string(canonDir), wantDir)
+	}
+}
