@@ -34,6 +34,8 @@ const ANY_URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 const WINDOWS_DRIVE_RE = /^[a-zA-Z]:[\\/]/;
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
 const TRAVERSAL_SEGMENT_RE = /(^|[\\/])\.\.([\\/]|$)/;
+const ENCODED_TRAVERSAL_RE = /(^|[\\/]|%2f|%5c)(?:\.|%2e){2}(?:[\\/]|%2f|%5c|$)/i;
+const ENCODED_CONTROL_RE = /%(?:0[0-9a-f]|1[0-9a-f]|7f)/i;
 const INLINE_DISALLOWED_CHARS_RE = /[`|;&$><*?{}()[\]="'!]/;
 const NUMERIC_VERSION_RE = /^v?\d+(?:\.\d+)*$/i;
 
@@ -668,6 +670,23 @@ export function parseInlineCodeFileLink(
   if (TRAVERSAL_SEGMENT_RE.test(candidate)) return null;
   if (isLikelySensitiveFilePath(candidate)) return null;
 
+  // Defense-in-depth for non-file:// tokens containing '%': reject percent-encoded
+  // traversal segments, control characters, or sensitive filenames without breaking
+  // legitimate filenames that contain a literal '%' (e.g. `docs/100%_report.md`).
+  if (candidate.includes("%")) {
+    if (ENCODED_TRAVERSAL_RE.test(candidate) || ENCODED_CONTROL_RE.test(candidate)) {
+      return null;
+    }
+    const decodedForCheck = decodePercentSequencesForValidation(candidate);
+    if (
+      CONTROL_CHARS_RE.test(decodedForCheck) ||
+      TRAVERSAL_SEGMENT_RE.test(decodedForCheck) ||
+      isLikelySensitiveFilePath(decodedForCheck)
+    ) {
+      return null;
+    }
+  }
+
   const allowRelative = opts?.allowRelative ?? true;
   const isAbs = isAbsoluteFilePath(candidate);
   if (!isAbs && !allowRelative) return null;
@@ -691,6 +710,16 @@ export function parseInlineCodeFileLink(
     return { path: finalPath, startLine, endLine: endLine ?? startLine };
   }
   return { path: finalPath };
+}
+
+function decodePercentSequencesForValidation(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw.replace(/%([0-9a-fA-F]{2})/g, (_, hex: string) =>
+      String.fromCharCode(parseInt(hex, 16))
+    );
+  }
 }
 
 /**
@@ -933,7 +962,8 @@ function scanInlineCodeSpans(text: string): {
 }
 
 /**
- * Strictly O(n) Markdown link scanner anchored on `](` (immune to `[` repetition ReDoS).
+ * Strictly O(n) Markdown link scanner anchored on `](` (immune to `[` repetition,
+ * unclosed `)` line scans, and unclosed `<...` angle-destination storms).
  */
 function scanMarkdownLinks(
   text: string,
@@ -942,10 +972,17 @@ function scanMarkdownLinks(
   const spans: TextSpan[] = [];
   const links: { start: number; href: string }[] = [];
   let pos = 0;
+  let curLineEnd = -1;
+  let noCloseAngleLineEnd = -1;
 
   while (pos < text.length) {
     const mid = text.indexOf("](", pos);
     if (mid < 0) break;
+
+    if (mid >= curLineEnd) {
+      const nl = text.indexOf("\n", mid);
+      curLineEnd = nl < 0 ? text.length : nl;
+    }
 
     // Walk backward on the same line to find matching '['.
     let openBracket = -1;
@@ -968,40 +1005,50 @@ function scanMarkdownLinks(
 
     // Parse destination after `](` up to closing `)` on the same line.
     let p = mid + 2;
-    while (p < text.length && (text.charCodeAt(p) === 0x20 || text.charCodeAt(p) === 0x09)) {
+    while (p < curLineEnd && (text.charCodeAt(p) === 0x20 || text.charCodeAt(p) === 0x09)) {
       p++;
     }
-    if (p >= text.length || text.charCodeAt(p) === 0x0a) {
-      pos = mid + 2;
+    if (p >= curLineEnd) {
+      pos = curLineEnd + 1;
       continue;
     }
 
     let href = "";
     let closeParen = -1;
+    let noCloseParenToLineEnd = false;
+
     if (text.charCodeAt(p) === 0x3c /* '<' */) {
+      if (noCloseAngleLineEnd === curLineEnd) {
+        pos = mid + 2;
+        continue;
+      }
       const gt = text.indexOf(">", p + 1);
-      const nl = text.indexOf("\n", p + 1);
-      if (gt < 0 || (nl >= 0 && nl < gt)) {
+      if (gt < 0 || gt >= curLineEnd) {
+        noCloseAngleLineEnd = curLineEnd;
         pos = mid + 2;
         continue;
       }
       href = text.slice(p + 1, gt);
       let q = gt + 1;
-      while (q < text.length && text.charCodeAt(q) !== 0x29 && text.charCodeAt(q) !== 0x0a) {
+      while (q < curLineEnd && text.charCodeAt(q) !== 0x29) {
         q++;
       }
-      if (q < text.length && text.charCodeAt(q) === 0x29) {
+      if (q < curLineEnd && text.charCodeAt(q) === 0x29) {
         closeParen = q;
+      } else {
+        noCloseParenToLineEnd = true;
       }
     } else {
       const hrefStart = p;
       let depth = 0;
-      while (p < text.length) {
+      let sawAnyCloseParen = false;
+      while (p < curLineEnd) {
         const c = text.charCodeAt(p);
-        if (c === 0x0a || c === 0x20 || c === 0x09) break;
+        if (c === 0x20 || c === 0x09) break;
         if (c === 0x28 /* '(' */) {
           depth++;
         } else if (c === 0x29 /* ')' */) {
+          sawAnyCloseParen = true;
           if (depth === 0) {
             closeParen = p;
             break;
@@ -1011,20 +1058,28 @@ function scanMarkdownLinks(
         p++;
       }
       href = text.slice(hrefStart, p);
-      if (closeParen < 0 && p < text.length && text.charCodeAt(p) !== 0x0a) {
-        // Optional link title after whitespace before ')'.
-        let q = p;
-        while (q < text.length && text.charCodeAt(q) !== 0x29 && text.charCodeAt(q) !== 0x0a) {
-          q++;
-        }
-        if (q < text.length && text.charCodeAt(q) === 0x29) {
-          closeParen = q;
+      if (closeParen < 0) {
+        if (p >= curLineEnd) {
+          if (!sawAnyCloseParen) {
+            noCloseParenToLineEnd = true;
+          }
+        } else {
+          // Optional link title after whitespace before ')'.
+          let q = p;
+          while (q < curLineEnd && text.charCodeAt(q) !== 0x29) {
+            q++;
+          }
+          if (q < curLineEnd && text.charCodeAt(q) === 0x29) {
+            closeParen = q;
+          } else {
+            noCloseParenToLineEnd = true;
+          }
         }
       }
     }
 
     if (closeParen < 0) {
-      pos = mid + 2;
+      pos = noCloseParenToLineEnd ? curLineEnd + 1 : mid + 2;
       continue;
     }
 

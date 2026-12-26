@@ -245,11 +245,15 @@ describe("parseInlineCodeFileLink", () => {
       "src/App.tsx#L0",
       "src/App.tsx:60-42",
       "docs/spec.md#section-1",
-      // Sensitive files & traversal
+      // Sensitive files & traversal (raw and percent-encoded)
       ".env",
       ".env.local",
       "certs/server.key",
       "../../etc/passwd",
+      "docs/%2e%2e/secret.txt",
+      "docs/%2e%2e/%2e%2e/etc/passwd.txt",
+      "docs/bad%00file.txt",
+      "docs/%2eenv.local",
       "id_rsa",
       "data/state.db",
     ];
@@ -259,6 +263,11 @@ describe("parseInlineCodeFileLink", () => {
         `expected null for ${input}`
       ).toBeNull();
     }
+
+    // Legitimate filename with literal '%' still parses normally.
+    expect(parseInlineCodeFileLink("docs/100%_report.md", proj)).toEqual({
+      path: "docs/100%_report.md",
+    });
   });
 });
 
@@ -285,7 +294,8 @@ describe("extractMessageFileReferences", () => {
       "请查看 [设计稿](docs/design.md#L15) 和 `src/App.tsx:42-60`，",
       "截图在 /Users/cory/img/arch.png。还有 C:\\work\\hydra\\report.pdf！",
       "忽略外部链接 https://example.com/docs/ignored.md 和命令 `go test ./...`。",
-      "忽略敏感文件 `.env`、`certs/server.key` 和 [secret](.env.local)。",
+      "忽略敏感文件 `.env`、`certs/server.key`、`docs/%2eenv.local` 和 [secret](.env.local)。",
+      "忽略编码穿越 `docs/%2e%2e/secret.txt`、docs/%2e%2e/%2e%2e/etc/passwd.txt 和 `docs/bad%00file.txt`。",
     ].join("\n");
 
     const refs = extractMessageFileReferences(md, proj);
@@ -400,6 +410,8 @@ describe("extractMessageFileReferences", () => {
       "`a``b".repeat(20_000),
       "foo/bar/".repeat(15_000),
       "src/a.ts:".repeat(12_000),
+      "[](a ".repeat(12_800),
+      "[](<".repeat(16_000),
     ];
 
     const start = performance.now();
