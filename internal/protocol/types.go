@@ -152,54 +152,64 @@ const (
 	EventCLILoginUpdated   = "cli_account.login_updated"
 
 	// Coworkers & Workrooms read actions
-	ActionListCoworkers         = "list_coworkers"
-	ActionGetCoworker           = "get_coworker"
-	ActionListWorkrooms         = "list_workrooms"
-	ActionGetWorkroom           = "get_workroom"
-	ActionGetWorkroomMemory     = "get_workroom_memory"
-	ActionListMemoryCandidates  = "list_memory_candidates"
-	ActionListMemoryRevisions   = "list_memory_revisions"
-	ActionListWorkroomSchedules = "list_workroom_schedules"
+	ActionListCoworkers          = "list_coworkers"
+	ActionGetCoworker            = "get_coworker"
+	ActionListWorkrooms          = "list_workrooms"
+	ActionGetWorkroom            = "get_workroom"
+	ActionGetWorkroomMemory      = "get_workroom_memory"
+	ActionListMemoryCandidates   = "list_memory_candidates"
+	ActionListMemoryRevisions    = "list_memory_revisions"
+	ActionListWorkroomSchedules  = "list_workroom_schedules"
+	ActionListCoworkerSkills     = "list_coworker_skills"
+	ActionGetCoworkerSkill       = "get_coworker_skill"
+	ActionGetCoworkerSetupSession = "get_coworker_setup_session"
 
 	// Coworkers & Workrooms signed write actions
-	ActionCreateCoworker          = "create_coworker"
-	ActionUpdateCoworker          = "update_coworker"
-	ActionDeleteCoworker          = "delete_coworker"
-	ActionTrustCoworker           = "trust_coworker"
-	ActionAIDraftCoworker         = "ai_draft_coworker"
-	ActionCancelCoworkerDraft     = "cancel_coworker_draft"
-	ActionDismissCoworkerDraft    = "dismiss_coworker_draft"
-	ActionCreateWorkroom          = "create_workroom"
-	ActionUpdateWorkroom          = "update_workroom"
-	ActionPostWorkroomMessage     = "post_workroom_message"
-	ActionPauseWorkroom           = "pause_workroom"
-	ActionResumeWorkroom          = "resume_workroom"
-	ActionAcknowledgeWorkroom     = "acknowledge_workroom"
-	ActionArchiveWorkroom         = "archive_workroom"
-	ActionUnarchiveWorkroom       = "unarchive_workroom"
-	ActionInviteWorkroomMember    = "invite_workroom_member"
-	ActionRemoveWorkroomMember    = "remove_workroom_member"
-	ActionSetWorkroomLead         = "set_workroom_lead"
-	ActionRefreshWorkroomMember   = "refresh_workroom_member"
-	ActionRefreshWorkroomAll      = "refresh_workroom_all"
-	ActionAbortWorkroomMember     = "abort_workroom_member"
-	ActionUpdateWorkroomMemory    = "update_workroom_memory"
-	ActionPromoteMemoryCandidate  = "promote_memory_candidate"
-	ActionDismissMemoryCandidate  = "dismiss_memory_candidate"
-	ActionRollbackMemoryRevision  = "rollback_memory_revision"
-	ActionCreateWorkroomSchedule  = "create_workroom_schedule"
-	ActionUpdateWorkroomSchedule  = "update_workroom_schedule"
-	ActionDeleteWorkroomSchedule  = "delete_workroom_schedule"
-	ActionTriggerWorkroomSchedule = "trigger_workroom_schedule"
+	ActionCreateCoworker                 = "create_coworker"
+	ActionUpdateCoworker                 = "update_coworker"
+	ActionDeleteCoworker                 = "delete_coworker"
+	ActionTrustCoworker                  = "trust_coworker"
+	ActionAIDraftCoworker                = "ai_draft_coworker"
+	ActionCancelCoworkerDraft            = "cancel_coworker_draft"
+	ActionDismissCoworkerDraft           = "dismiss_coworker_draft"
+	ActionCreateWorkroom                 = "create_workroom"
+	ActionUpdateWorkroom                 = "update_workroom"
+	ActionPostWorkroomMessage            = "post_workroom_message"
+	ActionPauseWorkroom                  = "pause_workroom"
+	ActionResumeWorkroom                 = "resume_workroom"
+	ActionAcknowledgeWorkroom            = "acknowledge_workroom"
+	ActionArchiveWorkroom                = "archive_workroom"
+	ActionUnarchiveWorkroom              = "unarchive_workroom"
+	ActionInviteWorkroomMember           = "invite_workroom_member"
+	ActionRemoveWorkroomMember           = "remove_workroom_member"
+	ActionSetWorkroomLead                = "set_workroom_lead"
+	ActionRefreshWorkroomMember          = "refresh_workroom_member"
+	ActionRefreshWorkroomAll             = "refresh_workroom_all"
+	ActionAbortWorkroomMember            = "abort_workroom_member"
+	ActionUpdateWorkroomMemory           = "update_workroom_memory"
+	ActionPromoteMemoryCandidate         = "promote_memory_candidate"
+	ActionDismissMemoryCandidate         = "dismiss_memory_candidate"
+	ActionRollbackMemoryRevision         = "rollback_memory_revision"
+	ActionCreateWorkroomSchedule         = "create_workroom_schedule"
+	ActionUpdateWorkroomSchedule         = "update_workroom_schedule"
+	ActionDeleteWorkroomSchedule         = "delete_workroom_schedule"
+	ActionTriggerWorkroomSchedule        = "trigger_workroom_schedule"
+	ActionDeleteCoworkerSkill            = "delete_coworker_skill"
+	ActionStartCoworkerSetupSession      = "start_coworker_setup_session"
+	ActionSendCoworkerSetupPrompt        = "send_coworker_setup_prompt"
+	ActionRespondCoworkerSetupInteraction = "respond_coworker_setup_interaction"
+	ActionAbortCoworkerSetupTurn         = "abort_coworker_setup_turn"
+	ActionCloseCoworkerSetupSession      = "close_coworker_setup_session"
 
 	// Coworkers & Workrooms ephemeral live events
-	EventCoworkerRosterUpdated    = "coworker.roster_updated"
-	EventCoworkerDraftJobUpdated  = "coworker.draft_job_updated"
-	EventWorkroomUpdated          = "workroom.updated"
-	EventWorkroomMessage          = "workroom.message"
-	EventWorkroomMemberStatus     = "workroom.member_status"
-	EventWorkroomNeedsAttention   = "workroom.needs_attention"
-	EventWorkroomSchedulesUpdated = "workroom.schedules_updated"
+	EventCoworkerRosterUpdated       = "coworker.roster_updated"
+	EventCoworkerDraftJobUpdated     = "coworker.draft_job_updated"
+	EventCoworkerSetupSessionUpdated = "coworker.setup_session_updated"
+	EventWorkroomUpdated             = "workroom.updated"
+	EventWorkroomMessage             = "workroom.message"
+	EventWorkroomMemberStatus        = "workroom.member_status"
+	EventWorkroomNeedsAttention      = "workroom.needs_attention"
+	EventWorkroomSchedulesUpdated    = "workroom.schedules_updated"
 )
 
 type RPCError struct {
@@ -754,7 +764,13 @@ func IsControlWriteAction(action string) bool {
 		ActionCreateWorkroomSchedule,
 		ActionUpdateWorkroomSchedule,
 		ActionDeleteWorkroomSchedule,
-		ActionTriggerWorkroomSchedule:
+		ActionTriggerWorkroomSchedule,
+		ActionDeleteCoworkerSkill,
+		ActionStartCoworkerSetupSession,
+		ActionSendCoworkerSetupPrompt,
+		ActionRespondCoworkerSetupInteraction,
+		ActionAbortCoworkerSetupTurn,
+		ActionCloseCoworkerSetupSession:
 		return true
 	default:
 		return false

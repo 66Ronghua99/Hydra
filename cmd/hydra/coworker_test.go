@@ -745,3 +745,96 @@ func TestCoworkerCLI_RoomMemoryEditAndReplace(t *testing.T) {
 		t.Fatalf("room-memory replace alias failed: err=%v out=%q", err, repOut)
 	}
 }
+
+func TestCoworkerCLISkillListAndRead(t *testing.T) {
+	sockPath, roomID, _, leadTokenFile, devTokenFile, mgr := setupCoworkerUDSFixture(t)
+
+	// Seed a private skill strictly on `lead` (and a different private skill on `dev`).
+	_, leadDir, err := mgr.Roster().CoworkerDir("", "lead")
+	if err != nil {
+		t.Fatalf("CoworkerDir(lead): %v", err)
+	}
+	leadSkillDir := filepath.Join(leadDir, "skills", "release-check")
+	if err := os.MkdirAll(filepath.Join(leadSkillDir, "scripts"), 0o700); err != nil {
+		t.Fatalf("mkdir lead skill: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(leadSkillDir, "SKILL.md"), []byte("---\nname: release-check\ndescription: Verify release checklist before tagging\n---\n\n# Release Check\nRun smoke tests.\n"), 0o600); err != nil {
+		t.Fatalf("write lead SKILL.md: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(leadSkillDir, "scripts", "check.sh"), []byte("#!/bin/sh\necho ok\n"), 0o600); err != nil {
+		t.Fatalf("write helper script: %v", err)
+	}
+
+	_, devDir, err := mgr.Roster().CoworkerDir("", "dev")
+	if err != nil {
+		t.Fatalf("CoworkerDir(dev): %v", err)
+	}
+	devSkillDir := filepath.Join(devDir, "skills", "dev-secret-skill")
+	if err := os.MkdirAll(devSkillDir, 0o700); err != nil {
+		t.Fatalf("mkdir dev skill: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(devSkillDir, "SKILL.md"), []byte("# Dev Private Only\n"), 0o600); err != nil {
+		t.Fatalf("write dev SKILL.md: %v", err)
+	}
+
+	runAs := func(coworkerID, tokenFile string, args ...string) (string, error) {
+		var out bytes.Buffer
+		full := append([]string{"--sock", sockPath, "--room", roomID, "--coworker", coworkerID, "--token-file", tokenFile}, args...)
+		err := runCoworkerCmd(full, coworkerGlobalOverrides{
+			stdout: &out,
+			stdin:  strings.NewReader(""),
+		})
+		return out.String(), err
+	}
+
+	// 1. Lead lists its own private skills (text & JSON), never seeing dev's skills.
+	listText, err := runAs("lead", leadTokenFile, "skill", "list")
+	if err != nil {
+		t.Fatalf("lead skill list failed: %v", err)
+	}
+	if !strings.Contains(listText, "release-check") || !strings.Contains(listText, "Verify release checklist") || strings.Contains(listText, "dev-secret-skill") {
+		t.Fatalf("unexpected lead skill list output:\n%s", listText)
+	}
+
+	listJSON, err := runAs("lead", leadTokenFile, "skill", "list", "--json")
+	if err != nil {
+		t.Fatalf("lead skill list --json failed: %v", err)
+	}
+	var parsedList struct {
+		OK        bool                            `json:"ok"`
+		SkillsDir string                          `json:"skills_dir"`
+		Skills    []protocol.CoworkerSkillSummary `json:"skills"`
+	}
+	if err := json.Unmarshal([]byte(listJSON), &parsedList); err != nil || !parsedList.OK || len(parsedList.Skills) != 1 || parsedList.Skills[0].DirName != "release-check" {
+		t.Fatalf("unexpected lead skill list --json: err=%v resp=%+v", err, parsedList)
+	}
+
+	// 2. Lead reads SKILL.md and helper file (including interspersed --json flag order).
+	readMD, err := runAs("lead", leadTokenFile, "skill", "read", "release-check")
+	if err != nil || !strings.Contains(readMD, "Run smoke tests.") {
+		t.Fatalf("lead skill read SKILL.md failed: err=%v out=%q", err, readMD)
+	}
+	readHelperJSON, err := runAs("lead", leadTokenFile, "skill", "read", "--json", "release-check", "scripts/check.sh")
+	if err != nil {
+		t.Fatalf("lead skill read helper --json failed: %v", err)
+	}
+	var parsedSkill struct {
+		OK    bool                         `json:"ok"`
+		Skill protocol.CoworkerSkillDetail `json:"skill"`
+	}
+	if err := json.Unmarshal([]byte(readHelperJSON), &parsedSkill); err != nil || !parsedSkill.OK || parsedSkill.Skill.RelPath != "scripts/check.sh" || !strings.Contains(parsedSkill.Skill.Content, "echo ok") {
+		t.Fatalf("unexpected helper JSON: err=%v resp=%+v", err, parsedSkill)
+	}
+
+	// 3. Cross-coworker isolation: lead CANNOT read dev's private skill; dev sees only its own; traversal rejected.
+	if _, err := runAs("lead", leadTokenFile, "skill", "read", "dev-secret-skill"); err == nil {
+		t.Fatalf("expected error when lead attempts to read dev's private skill")
+	}
+	devList, err := runAs("dev", devTokenFile, "skill", "list")
+	if err != nil || !strings.Contains(devList, "dev-secret-skill") || strings.Contains(devList, "release-check") {
+		t.Fatalf("unexpected dev skill list output: err=%v out=%q", err, devList)
+	}
+	if _, err := runAs("lead", leadTokenFile, "skill", "read", "release-check", "../../SOUL.md"); err == nil {
+		t.Fatalf("expected traversal error when reading ../../SOUL.md")
+	}
+}

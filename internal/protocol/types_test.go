@@ -2241,3 +2241,75 @@ func TestCoworkerProjectScopeProtocolAndAutoTrustCanonicalization(t *testing.T) 
 		t.Fatalf("unexpected decoded CoworkerRosterUpdatedEvent.KnownScopes: %+v", decodedEv.KnownScopes)
 	}
 }
+
+func TestCoworkerPrivateSkillsAndSetupProtocolActions(t *testing.T) {
+	readActions := []struct {
+		name string
+		val  string
+		want string
+	}{
+		{"ActionListCoworkerSkills", ActionListCoworkerSkills, "list_coworker_skills"},
+		{"ActionGetCoworkerSkill", ActionGetCoworkerSkill, "get_coworker_skill"},
+		{"ActionGetCoworkerSetupSession", ActionGetCoworkerSetupSession, "get_coworker_setup_session"},
+	}
+	for _, tc := range readActions {
+		if tc.val != tc.want {
+			t.Fatalf("%s = %q, want %q", tc.name, tc.val, tc.want)
+		}
+		if IsControlWriteAction(tc.val) {
+			t.Fatalf("expected IsControlWriteAction(%q) == false", tc.val)
+		}
+	}
+
+	writeActions := []struct {
+		name string
+		val  string
+		want string
+	}{
+		{"ActionDeleteCoworkerSkill", ActionDeleteCoworkerSkill, "delete_coworker_skill"},
+		{"ActionStartCoworkerSetupSession", ActionStartCoworkerSetupSession, "start_coworker_setup_session"},
+		{"ActionSendCoworkerSetupPrompt", ActionSendCoworkerSetupPrompt, "send_coworker_setup_prompt"},
+		{"ActionRespondCoworkerSetupInteraction", ActionRespondCoworkerSetupInteraction, "respond_coworker_setup_interaction"},
+		{"ActionAbortCoworkerSetupTurn", ActionAbortCoworkerSetupTurn, "abort_coworker_setup_turn"},
+		{"ActionCloseCoworkerSetupSession", ActionCloseCoworkerSetupSession, "close_coworker_setup_session"},
+	}
+	for _, tc := range writeActions {
+		if tc.val != tc.want {
+			t.Fatalf("%s = %q, want %q", tc.name, tc.val, tc.want)
+		}
+		if !IsControlWriteAction(tc.val) {
+			t.Fatalf("expected IsControlWriteAction(%q) == true", tc.val)
+		}
+	}
+
+	if EventCoworkerSetupSessionUpdated != "coworker.setup_session_updated" {
+		t.Fatalf("EventCoworkerSetupSessionUpdated = %q", EventCoworkerSetupSessionUpdated)
+	}
+	if IsControlWriteAction(EventCoworkerSetupSessionUpdated) {
+		t.Fatalf("event %q must not be a control write action", EventCoworkerSetupSessionUpdated)
+	}
+
+	rawStart, err := json.Marshal(StartCoworkerSetupSessionRequest{
+		ID:        "swarm",
+		ScopeRoot: "/repos/alpha",
+		Prompt:    "Install my private lint skill",
+	})
+	if err != nil {
+		t.Fatalf("marshal StartCoworkerSetupSessionRequest: %v", err)
+	}
+	canon, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-setup-1",
+		MachineID: "m-01",
+		Action:    ActionStartCoworkerSetupSession,
+		IssuedAt:  1796221100,
+		Nonce:     "nonce-setup-1",
+		Payload:   rawStart,
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(start_coworker_setup_session): %v", err)
+	}
+	want := `{"action":"start_coworker_setup_session","issued_at":1796221100,"machine_id":"m-01","nonce":"nonce-setup-1","payload":{"id":"swarm","prompt":"Install my private lint skill","scope_root":"/repos/alpha"},"req_id":"req-setup-1"}`
+	if string(canon) != want {
+		t.Fatalf("canonical mismatch:\ngot:  %s\nwant: %s", string(canon), want)
+	}
+}

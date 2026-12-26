@@ -22,6 +22,11 @@ func (m *Manager) onRuntimeTurnFinished(key runtime.SessionKey, turnErr error) {
 		}
 		return
 	}
+	if _, isSetup := m.setupBySessionKey[key]; isSetup {
+		m.mu.Unlock()
+		m.handleSetupTurnFinished(key, turnErr)
+		return
+	}
 	mk, known := m.sessionIndex[key]
 	if !known {
 		// Buffer only while a CreateSession call is actively in flight so unrelated
@@ -939,6 +944,11 @@ func (m *Manager) onRuntimeInteractionRequested(key runtime.SessionKey, item pro
 		}
 		return
 	}
+	if _, isSetup := m.setupBySessionKey[key]; isSetup {
+		m.mu.Unlock()
+		m.handleSetupInteractionRequested(key, item)
+		return
+	}
 	_, known := m.sessionIndex[key]
 	if !known {
 		if m.pendingCreates > 0 && len(m.earlyInteractions) < 128 {
@@ -989,6 +999,11 @@ func (m *Manager) handleInteractionRequested(key runtime.SessionKey, item protoc
 
 func (m *Manager) onRuntimeInteractionResolved(key runtime.SessionKey, interactionID string) {
 	m.mu.Lock()
+	if _, isSetup := m.setupBySessionKey[key]; isSetup {
+		m.mu.Unlock()
+		m.handleSetupInteractionResolved(key, interactionID)
+		return
+	}
 	mk, ok := m.sessionIndex[key]
 	var inFlight bool
 	if ok {

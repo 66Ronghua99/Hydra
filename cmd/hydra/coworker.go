@@ -225,7 +225,7 @@ func runCoworkerCmd(args []string, overrides coworkerGlobalOverrides) error {
 	}
 	rem := fs.Args()
 	if len(rem) < 1 {
-		return fmt.Errorf("usage: hydra coworker [--ctx <path>] <send|inbox|history|show|refresh|memory|room-memory|schedule|idle|complete> [flags]")
+		return fmt.Errorf("usage: hydra coworker [--ctx <path>] <send|inbox|history|show|refresh|memory|room-memory|schedule|skill|idle|complete> [flags]")
 	}
 
 	explicit := make(map[string]bool)
@@ -355,12 +355,14 @@ func runCoworkerCmd(args []string, overrides coworkerGlobalOverrides) error {
 		return cc.cmdRoomMemory(subArgs)
 	case "schedule":
 		return cc.cmdSchedule(subArgs)
+	case "skill":
+		return cc.cmdSkill(subArgs)
 	case "idle":
 		return cc.cmdIdle(subArgs)
 	case "complete":
 		return cc.cmdComplete(subArgs)
 	default:
-		return fmt.Errorf("unknown coworker subcommand %q (expected send, inbox, history, show, refresh, memory, room-memory, schedule, idle, or complete)", sub)
+		return fmt.Errorf("unknown coworker subcommand %q (expected send, inbox, history, show, refresh, memory, room-memory, schedule, skill, idle, or complete)", sub)
 	}
 }
 
@@ -1380,5 +1382,105 @@ func (c *coworkerClient) cmdSchedule(args []string) error {
 
 	default:
 		return fmt.Errorf("unknown schedule action %q (expected list, create, update, pause, resume, or delete)", sub)
+	}
+}
+
+func (c *coworkerClient) cmdSkill(args []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("usage: hydra coworker skill <list|read> [flags]")
+	}
+	sub := strings.ToLower(strings.TrimSpace(args[0]))
+	subArgs := args[1:]
+
+	switch sub {
+	case "list":
+		fs := flag.NewFlagSet("coworker skill list", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		jsonFlag := fs.Bool("json", c.asJSON, "JSON output")
+		if err := fs.Parse(subArgs); err != nil {
+			return err
+		}
+		raw, err := c.doPost("/v1/coworker/skills", map[string]any{"action": "list"})
+		if err != nil {
+			return err
+		}
+		if *jsonFlag {
+			c.writeRawJSON(raw)
+			return nil
+		}
+		var resp struct {
+			OK        bool   `json:"ok"`
+			SkillsDir string `json:"skills_dir"`
+			Skills    []struct {
+				DirName     string   `json:"dir_name"`
+				Name        string   `json:"name"`
+				Description string   `json:"description"`
+				FileCount   int      `json:"file_count"`
+				TotalBytes  int64    `json:"total_bytes"`
+				Files       []string `json:"files"`
+			} `json:"skills"`
+		}
+		_ = json.Unmarshal(raw, &resp)
+		if len(resp.Skills) == 0 {
+			fmt.Fprintln(c.stdout, "No private skills installed for this coworker.")
+			return nil
+		}
+		fmt.Fprintf(c.stdout, "Private skills (%d):\n", len(resp.Skills))
+		for _, sk := range resp.Skills {
+			desc := strings.TrimSpace(sk.Description)
+			if desc != "" {
+				desc = " — " + desc
+			}
+			fmt.Fprintf(c.stdout, "- %s (%s): %d file(s), %s%s\n",
+				sk.DirName, sk.Name, sk.FileCount, formatCLIBytes(int(sk.TotalBytes)), desc)
+		}
+		return nil
+
+	case "read":
+		fs := flag.NewFlagSet("coworker skill read", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		jsonFlag := fs.Bool("json", c.asJSON, "JSON output")
+		pos, err := parseInterspersedFlags(fs, subArgs)
+		if err != nil {
+			return err
+		}
+		if len(pos) < 1 || len(pos) > 2 || strings.TrimSpace(pos[0]) == "" {
+			return fmt.Errorf("usage: hydra coworker skill read <skill-name> [relpath] [--json]")
+		}
+		payload := map[string]any{
+			"action": "read",
+			"name":   strings.TrimSpace(pos[0]),
+		}
+		if len(pos) == 2 && strings.TrimSpace(pos[1]) != "" {
+			payload["relpath"] = strings.TrimSpace(pos[1])
+		}
+		raw, err := c.doPost("/v1/coworker/skills", payload)
+		if err != nil {
+			return err
+		}
+		if *jsonFlag {
+			c.writeRawJSON(raw)
+			return nil
+		}
+		var resp struct {
+			OK    bool `json:"ok"`
+			Skill struct {
+				Summary struct {
+					DirName string `json:"dir_name"`
+					Name    string `json:"name"`
+				} `json:"summary"`
+				RelPath string `json:"rel_path"`
+				Content string `json:"content"`
+			} `json:"skill"`
+		}
+		_ = json.Unmarshal(raw, &resp)
+		fmt.Fprintf(c.stdout, "# Skill %s (%s) — %s\n\n%s", resp.Skill.Summary.Name, resp.Skill.Summary.DirName, resp.Skill.RelPath, resp.Skill.Content)
+		if !strings.HasSuffix(resp.Skill.Content, "\n") {
+			fmt.Fprintln(c.stdout)
+		}
+		return nil
+
+	default:
+		return fmt.Errorf("unknown skill action %q (expected list or read)", sub)
 	}
 }

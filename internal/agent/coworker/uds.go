@@ -69,6 +69,7 @@ func (u *UDSServer) Handler() http.Handler {
 	mux.HandleFunc("/v1/coworker/memory", u.handleMemory)
 	mux.HandleFunc("/v1/coworker/room-memory", u.handleRoomMemory)
 	mux.HandleFunc("/v1/coworker/schedules", u.handleSchedules)
+	mux.HandleFunc("/v1/coworker/skills", u.handleSkills)
 	mux.HandleFunc("/v1/coworker/idle", u.handleIdle)
 	mux.HandleFunc("/v1/coworker/complete", u.handleComplete)
 	return mux
@@ -476,6 +477,36 @@ func (u *UDSServer) handleSchedules(w http.ResponseWriter, r *http.Request) {
 	}
 	if res.Schedule != nil {
 		payload["schedule"] = res.Schedule
+	}
+	writeCoworkerUDSJSON(w, http.StatusOK, payload)
+}
+
+func (u *UDSServer) handleSkills(w http.ResponseWriter, r *http.Request) {
+	auth, ok := u.authenticate(w, r)
+	if !ok {
+		return
+	}
+	var req CoworkerSkillInput
+	if err := decodeCoworkerUDSJSON(r, &req); err != nil {
+		writeCoworkerUDSError(w, fmt.Errorf("%w: %v", ErrInvalidInput, err))
+		return
+	}
+	res, err := u.mgr.CoworkerSkillOp(auth.roomID, auth.coworkerID, req)
+	if err != nil {
+		writeCoworkerUDSError(w, err)
+		return
+	}
+	payload := map[string]any{
+		"ok": true,
+	}
+	if res.SkillsDir != "" {
+		payload["skills_dir"] = res.SkillsDir
+	}
+	if res.Skills != nil {
+		payload["skills"] = res.Skills
+	}
+	if res.Skill != nil {
+		payload["skill"] = res.Skill
 	}
 	writeCoworkerUDSJSON(w, http.StatusOK, payload)
 }

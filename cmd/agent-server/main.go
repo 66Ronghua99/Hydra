@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	_ "time/tzdata"
 
@@ -384,18 +385,31 @@ func runServe(args []string) {
 		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "omp", DefaultBinary: "omp", ExtraEnv: driverExtraEnv, EnvProvider: netMgr.RuntimeProxyEnv}),
 		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "kimi-code", DefaultBinary: "kimi", ExtraEnv: driverExtraEnv, EnvProvider: netMgr.RuntimeProxyEnv}),
 	}
-	var rtMgr *runtime.Manager
+	var (
+		rtMgr    *runtime.Manager
+		cwMgrPtr atomic.Pointer[coworker.Manager]
+	)
 	rtMgr = runtime.NewManager(cfg, st, rtDrivers, runtime.ManagerCallbacks{
 		OnSessionUpdated: func(evCtx context.Context, agentType, sessionID string) {
 			mgr.NotifySessionStateChanged(evCtx, agentType, sessionID)
 		},
 		OnInteractionRequested: func(evCtx context.Context, ev protocol.InteractionRequestedEvent) {
+			if cw := cwMgrPtr.Load(); cw != nil && cw.IsSetupSession(ev.AgentType, ev.SessionID) {
+				return
+			}
 			_ = tc.EmitEvent(evCtx, "session.interaction_requested", ev)
 		},
 		OnInteractionResolved: func(evCtx context.Context, ev protocol.InteractionResolvedEvent) {
+			if cw := cwMgrPtr.Load(); cw != nil && cw.IsSetupSession(ev.AgentType, ev.SessionID) {
+				return
+			}
 			_ = tc.EmitEvent(evCtx, "session.interaction_resolved", ev)
 		},
 		OnLiveUpdate: func(evCtx context.Context, ev protocol.SessionLiveUpdateEvent) {
+			if cw := cwMgrPtr.Load(); cw != nil && cw.IsSetupSession(ev.AgentType, ev.SessionID) {
+				cw.OnRuntimeLiveUpdate(ev)
+				return
+			}
 			_ = tc.EmitEvent(evCtx, "session.live_update", ev)
 		},
 		OnTurnFinished: func(evCtx context.Context, agentType, sessionID string, turnErr error) {
@@ -514,6 +528,7 @@ func runServe(args []string) {
 	if err != nil {
 		log.Fatalf("init coworker manager: %v", err)
 	}
+	cwMgrPtr.Store(cwMgr)
 	g.SetAfterModeChange(func(mode string) {
 		cwMgr.OnModeChange(mode)
 		thMgr.OnModeChange(mode)

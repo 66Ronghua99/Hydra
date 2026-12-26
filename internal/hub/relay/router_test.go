@@ -2555,9 +2555,18 @@ func TestIsKnownActionCoversCoworkerRPCs(t *testing.T) {
 		protocol.ActionUpdateWorkroomSchedule,
 		protocol.ActionDeleteWorkroomSchedule,
 		protocol.ActionTriggerWorkroomSchedule,
+		protocol.ActionListCoworkerSkills,
+		protocol.ActionGetCoworkerSkill,
+		protocol.ActionGetCoworkerSetupSession,
+		protocol.ActionDeleteCoworkerSkill,
+		protocol.ActionStartCoworkerSetupSession,
+		protocol.ActionSendCoworkerSetupPrompt,
+		protocol.ActionRespondCoworkerSetupInteraction,
+		protocol.ActionAbortCoworkerSetupTurn,
+		protocol.ActionCloseCoworkerSetupSession,
 	}
-	if len(allowed) != 37 {
-		t.Fatalf("expected 37 coworker actions, got %d", len(allowed))
+	if len(allowed) != 46 {
+		t.Fatalf("expected 46 coworker actions, got %d", len(allowed))
 	}
 	for _, action := range allowed {
 		if !isKnownAction(action) {
@@ -2568,6 +2577,7 @@ func TestIsKnownActionCoversCoworkerRPCs(t *testing.T) {
 	disallowed := []string{
 		protocol.EventCoworkerRosterUpdated,
 		protocol.EventCoworkerDraftJobUpdated,
+		protocol.EventCoworkerSetupSessionUpdated,
 		protocol.EventWorkroomUpdated,
 		protocol.EventWorkroomMessage,
 		protocol.EventWorkroomMemberStatus,
@@ -2653,6 +2663,30 @@ func TestRPCTimeoutForAction(t *testing.T) {
 	}
 	if isKnownAction(protocol.EventWorkroomSchedulesUpdated) {
 		t.Fatalf("event %q must not be in isKnownAction", protocol.EventWorkroomSchedulesUpdated)
+	}
+
+	// All 9 Coworker private skills & setup session actions MUST be allowlisted and use default short rpcTimeout.
+	coworkerSkillsSetupActions := []string{
+		protocol.ActionListCoworkerSkills,
+		protocol.ActionGetCoworkerSkill,
+		protocol.ActionGetCoworkerSetupSession,
+		protocol.ActionDeleteCoworkerSkill,
+		protocol.ActionStartCoworkerSetupSession,
+		protocol.ActionSendCoworkerSetupPrompt,
+		protocol.ActionRespondCoworkerSetupInteraction,
+		protocol.ActionAbortCoworkerSetupTurn,
+		protocol.ActionCloseCoworkerSetupSession,
+	}
+	for _, action := range coworkerSkillsSetupActions {
+		if !isKnownAction(action) {
+			t.Fatalf("expected Hub relay isKnownAction(%q) == true", action)
+		}
+		if got := rpcTimeoutForAction(action); got != rpcTimeout {
+			t.Fatalf("expected Coworker skill/setup action %q to use default short rpcTimeout %v, got %v", action, rpcTimeout, got)
+		}
+	}
+	if isKnownAction(protocol.EventCoworkerSetupSessionUpdated) {
+		t.Fatalf("event %q must not be in isKnownAction", protocol.EventCoworkerSetupSessionUpdated)
 	}
 }
 

@@ -16,9 +16,12 @@ import (
 // CoworkerService abstracts Coworker blueprint & Workroom RPC operations
 // (implemented by *coworker.Manager).
 type CoworkerService interface {
-	// Read RPCs (8)
+	// Read RPCs (11)
 	ListCoworkers(ctx context.Context, req protocol.ListCoworkersRequest) (*protocol.ListCoworkersResponse, error)
 	GetCoworker(ctx context.Context, req protocol.GetCoworkerRequest) (*protocol.GetCoworkerResponse, error)
+	ListCoworkerSkills(ctx context.Context, req protocol.ListCoworkerSkillsRequest) (*protocol.ListCoworkerSkillsResponse, error)
+	GetCoworkerSkill(ctx context.Context, req protocol.GetCoworkerSkillRequest) (*protocol.GetCoworkerSkillResponse, error)
+	GetCoworkerSetupSession(ctx context.Context, req protocol.GetCoworkerSetupSessionRequest) (*protocol.GetCoworkerSetupSessionResponse, error)
 	ListWorkrooms(ctx context.Context, req protocol.ListWorkroomsRequest) (*protocol.ListWorkroomsResponse, error)
 	GetWorkroom(ctx context.Context, req protocol.GetWorkroomRequest) (*protocol.GetWorkroomResponse, error)
 	GetWorkroomMemory(ctx context.Context, req protocol.GetWorkroomMemoryRequest) (*protocol.GetWorkroomMemoryResponse, error)
@@ -26,10 +29,16 @@ type CoworkerService interface {
 	ListMemoryRevisions(ctx context.Context, req protocol.ListMemoryRevisionsRequest) (*protocol.ListMemoryRevisionsResponse, error)
 	ListWorkroomSchedules(ctx context.Context, req protocol.ListWorkroomSchedulesRequest) (*protocol.ListWorkroomSchedulesResponse, error)
 
-	// Signed Write RPCs (29)
+	// Signed Write RPCs (35)
 	CreateCoworker(ctx context.Context, req protocol.CreateCoworkerRequest) (*protocol.CreateCoworkerResponse, error)
 	UpdateCoworker(ctx context.Context, req protocol.UpdateCoworkerRequest) (*protocol.UpdateCoworkerResponse, error)
 	DeleteCoworker(ctx context.Context, req protocol.DeleteCoworkerRequest) (*protocol.DeleteCoworkerResponse, error)
+	DeleteCoworkerSkill(ctx context.Context, req protocol.DeleteCoworkerSkillRequest) (*protocol.DeleteCoworkerSkillResponse, error)
+	StartCoworkerSetupSession(ctx context.Context, req protocol.StartCoworkerSetupSessionRequest) (*protocol.StartCoworkerSetupSessionResponse, error)
+	SendCoworkerSetupPrompt(ctx context.Context, req protocol.SendCoworkerSetupPromptRequest) (*protocol.SendCoworkerSetupPromptResponse, error)
+	RespondCoworkerSetupInteraction(ctx context.Context, req protocol.RespondCoworkerSetupInteractionRequest) (*protocol.RespondCoworkerSetupInteractionResponse, error)
+	AbortCoworkerSetupTurn(ctx context.Context, req protocol.AbortCoworkerSetupTurnRequest) (*protocol.AbortCoworkerSetupTurnResponse, error)
+	CloseCoworkerSetupSession(ctx context.Context, req protocol.CloseCoworkerSetupSessionRequest) (*protocol.CloseCoworkerSetupSessionResponse, error)
 	TrustCoworker(ctx context.Context, req protocol.TrustCoworkerRequest) (*protocol.TrustCoworkerResponse, error)
 	AIDraftCoworkerRPC(ctx context.Context, req protocol.AIDraftCoworkerRequest) (*protocol.AIDraftCoworkerResponse, error)
 	CancelCoworkerDraftRPC(ctx context.Context, req protocol.CancelCoworkerDraftRequest) (*protocol.CancelCoworkerDraftResponse, error)
@@ -275,6 +284,83 @@ func (tc *TunnelClient) dispatchCoworkerRead(ctx context.Context, action string,
 			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "room_id is required"}, true
 		}
 		resp, err := cw.ListWorkroomSchedules(ctx, req)
+		if err != nil {
+			return nil, mapCoworkerError(err), true
+		}
+		return resp, nil, true
+
+	case protocol.ActionListCoworkerSkills:
+		cw := tc.coworkerService()
+		if cw == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "coworker manager not configured"}, true
+		}
+		var req protocol.ListCoworkerSkillsRequest
+		if err := json.Unmarshal(rawPayload, &req); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid list_coworker_skills payload"}, true
+		}
+		req.ID = strings.TrimSpace(req.ID)
+		req.ScopeRoot = strings.TrimSpace(req.ScopeRoot)
+		if req.ID == "" {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "id is required"}, true
+		}
+		if req.ScopeRoot != "" {
+			if rpcErr := tc.validateCoworkerScopeAndCLI("", req.ScopeRoot); rpcErr != nil {
+				return nil, rpcErr, true
+			}
+		}
+		resp, err := cw.ListCoworkerSkills(ctx, req)
+		if err != nil {
+			return nil, mapCoworkerError(err), true
+		}
+		return resp, nil, true
+
+	case protocol.ActionGetCoworkerSkill:
+		cw := tc.coworkerService()
+		if cw == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "coworker manager not configured"}, true
+		}
+		var req protocol.GetCoworkerSkillRequest
+		if err := json.Unmarshal(rawPayload, &req); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid get_coworker_skill payload"}, true
+		}
+		req.ID = strings.TrimSpace(req.ID)
+		req.ScopeRoot = strings.TrimSpace(req.ScopeRoot)
+		req.SkillName = strings.TrimSpace(req.SkillName)
+		req.RelPath = strings.TrimSpace(req.RelPath)
+		if req.ID == "" || req.SkillName == "" {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "id and skill_name are required"}, true
+		}
+		if req.ScopeRoot != "" {
+			if rpcErr := tc.validateCoworkerScopeAndCLI("", req.ScopeRoot); rpcErr != nil {
+				return nil, rpcErr, true
+			}
+		}
+		resp, err := cw.GetCoworkerSkill(ctx, req)
+		if err != nil {
+			return nil, mapCoworkerError(err), true
+		}
+		return resp, nil, true
+
+	case protocol.ActionGetCoworkerSetupSession:
+		cw := tc.coworkerService()
+		if cw == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "coworker manager not configured"}, true
+		}
+		var req protocol.GetCoworkerSetupSessionRequest
+		if err := json.Unmarshal(rawPayload, &req); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid get_coworker_setup_session payload"}, true
+		}
+		req.ID = strings.TrimSpace(req.ID)
+		req.ScopeRoot = strings.TrimSpace(req.ScopeRoot)
+		if req.ID == "" {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "id is required"}, true
+		}
+		if req.ScopeRoot != "" {
+			if rpcErr := tc.validateCoworkerScopeAndCLI("", req.ScopeRoot); rpcErr != nil {
+				return nil, rpcErr, true
+			}
+		}
+		resp, err := cw.GetCoworkerSetupSession(ctx, req)
 		if err != nil {
 			return nil, mapCoworkerError(err), true
 		}
@@ -1137,6 +1223,202 @@ func (tc *TunnelClient) dispatchCoworkerWrite(ctx context.Context, env protocol.
 			return nil, rpcErr, true
 		}
 		tc.guard.RecordAudit(env.Action, "ok", fmt.Sprintf("room_id=%s schedule_id=%s msg_id=%d", req.RoomID, req.ScheduleID, resp.Message.ID))
+		return resp, nil, true
+
+	case protocol.ActionDeleteCoworkerSkill:
+		cw := tc.coworkerService()
+		if cw == nil {
+			tc.guard.RecordAudit(env.Action, "rejected", "coworker_not_configured")
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "coworker manager not configured"}, true
+		}
+		var req protocol.DeleteCoworkerSkillRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			tc.guard.RecordAudit(env.Action, "failed", "invalid_payload")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid delete_coworker_skill payload"}, true
+		}
+		req.ID = strings.TrimSpace(req.ID)
+		req.ScopeRoot = strings.TrimSpace(req.ScopeRoot)
+		req.SkillName = strings.TrimSpace(req.SkillName)
+		if req.ID == "" || req.SkillName == "" {
+			tc.guard.RecordAudit(env.Action, "failed", "missing_required_fields")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "id and skill_name are required"}, true
+		}
+		if req.ScopeRoot != "" {
+			if rpcErr := tc.validateCoworkerScopeAndCLI("", req.ScopeRoot); rpcErr != nil {
+				tc.guard.RecordAudit(env.Action, "rejected", fmt.Sprintf("id=%s skill=%s", req.ID, req.SkillName))
+				return nil, rpcErr, true
+			}
+		}
+		resp, err := cw.DeleteCoworkerSkill(ctx, req)
+		if err != nil {
+			rpcErr := mapCoworkerError(err)
+			tc.guard.RecordAudit(env.Action, "failed", fmt.Sprintf("id=%s skill=%s err=%s", req.ID, req.SkillName, rpcErr.Code))
+			return nil, rpcErr, true
+		}
+		tc.guard.RecordAudit(env.Action, "ok", fmt.Sprintf("id=%s skill=%s", req.ID, req.SkillName))
+		return resp, nil, true
+
+	case protocol.ActionStartCoworkerSetupSession:
+		cw := tc.coworkerService()
+		if cw == nil {
+			tc.guard.RecordAudit(env.Action, "rejected", "coworker_not_configured")
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "coworker manager not configured"}, true
+		}
+		var req protocol.StartCoworkerSetupSessionRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			tc.guard.RecordAudit(env.Action, "failed", "invalid_payload")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid start_coworker_setup_session payload"}, true
+		}
+		req.ID = strings.TrimSpace(req.ID)
+		req.ScopeRoot = strings.TrimSpace(req.ScopeRoot)
+		req.Prompt = strings.TrimSpace(req.Prompt)
+		if req.ID == "" || req.Prompt == "" {
+			tc.guard.RecordAudit(env.Action, "failed", "missing_required_fields")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "id and prompt are required"}, true
+		}
+		if req.ScopeRoot != "" {
+			if rpcErr := tc.validateCoworkerScopeAndCLI("", req.ScopeRoot); rpcErr != nil {
+				tc.guard.RecordAudit(env.Action, "rejected", "id="+req.ID)
+				return nil, rpcErr, true
+			}
+		}
+		resp, err := cw.StartCoworkerSetupSession(ctx, req)
+		if err != nil {
+			rpcErr := mapCoworkerError(err)
+			tc.guard.RecordAudit(env.Action, "failed", fmt.Sprintf("id=%s err=%s", req.ID, rpcErr.Code))
+			return nil, rpcErr, true
+		}
+		tc.guard.RecordAudit(env.Action, "ok", fmt.Sprintf("id=%s setup_id=%s", req.ID, resp.Session.SetupID))
+		return resp, nil, true
+
+	case protocol.ActionSendCoworkerSetupPrompt:
+		cw := tc.coworkerService()
+		if cw == nil {
+			tc.guard.RecordAudit(env.Action, "rejected", "coworker_not_configured")
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "coworker manager not configured"}, true
+		}
+		var req protocol.SendCoworkerSetupPromptRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			tc.guard.RecordAudit(env.Action, "failed", "invalid_payload")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid send_coworker_setup_prompt payload"}, true
+		}
+		req.ID = strings.TrimSpace(req.ID)
+		req.ScopeRoot = strings.TrimSpace(req.ScopeRoot)
+		req.Prompt = strings.TrimSpace(req.Prompt)
+		if req.ID == "" || req.Prompt == "" {
+			tc.guard.RecordAudit(env.Action, "failed", "missing_required_fields")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "id and prompt are required"}, true
+		}
+		if req.ScopeRoot != "" {
+			if rpcErr := tc.validateCoworkerScopeAndCLI("", req.ScopeRoot); rpcErr != nil {
+				tc.guard.RecordAudit(env.Action, "rejected", "id="+req.ID)
+				return nil, rpcErr, true
+			}
+		}
+		resp, err := cw.SendCoworkerSetupPrompt(ctx, req)
+		if err != nil {
+			rpcErr := mapCoworkerError(err)
+			tc.guard.RecordAudit(env.Action, "failed", fmt.Sprintf("id=%s err=%s", req.ID, rpcErr.Code))
+			return nil, rpcErr, true
+		}
+		tc.guard.RecordAudit(env.Action, "ok", fmt.Sprintf("id=%s setup_id=%s", req.ID, resp.Session.SetupID))
+		return resp, nil, true
+
+	case protocol.ActionRespondCoworkerSetupInteraction:
+		cw := tc.coworkerService()
+		if cw == nil {
+			tc.guard.RecordAudit(env.Action, "rejected", "coworker_not_configured")
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "coworker manager not configured"}, true
+		}
+		var req protocol.RespondCoworkerSetupInteractionRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			tc.guard.RecordAudit(env.Action, "failed", "invalid_payload")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid respond_coworker_setup_interaction payload"}, true
+		}
+		req.ID = strings.TrimSpace(req.ID)
+		req.ScopeRoot = strings.TrimSpace(req.ScopeRoot)
+		req.InteractionID = strings.TrimSpace(req.InteractionID)
+		if req.ID == "" || req.InteractionID == "" {
+			tc.guard.RecordAudit(env.Action, "failed", "missing_required_fields")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "id and interaction_id are required"}, true
+		}
+		if req.ScopeRoot != "" {
+			if rpcErr := tc.validateCoworkerScopeAndCLI("", req.ScopeRoot); rpcErr != nil {
+				tc.guard.RecordAudit(env.Action, "rejected", "id="+req.ID)
+				return nil, rpcErr, true
+			}
+		}
+		resp, err := cw.RespondCoworkerSetupInteraction(ctx, req)
+		if err != nil {
+			rpcErr := mapCoworkerError(err)
+			tc.guard.RecordAudit(env.Action, "failed", fmt.Sprintf("id=%s interaction=%s err=%s", req.ID, req.InteractionID, rpcErr.Code))
+			return nil, rpcErr, true
+		}
+		tc.guard.RecordAudit(env.Action, "ok", fmt.Sprintf("id=%s interaction=%s", req.ID, req.InteractionID))
+		return resp, nil, true
+
+	case protocol.ActionAbortCoworkerSetupTurn:
+		cw := tc.coworkerService()
+		if cw == nil {
+			tc.guard.RecordAudit(env.Action, "rejected", "coworker_not_configured")
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "coworker manager not configured"}, true
+		}
+		var req protocol.AbortCoworkerSetupTurnRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			tc.guard.RecordAudit(env.Action, "failed", "invalid_payload")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid abort_coworker_setup_turn payload"}, true
+		}
+		req.ID = strings.TrimSpace(req.ID)
+		req.ScopeRoot = strings.TrimSpace(req.ScopeRoot)
+		if req.ID == "" {
+			tc.guard.RecordAudit(env.Action, "failed", "missing_id")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "id is required"}, true
+		}
+		if req.ScopeRoot != "" {
+			if rpcErr := tc.validateCoworkerScopeAndCLI("", req.ScopeRoot); rpcErr != nil {
+				tc.guard.RecordAudit(env.Action, "rejected", "id="+req.ID)
+				return nil, rpcErr, true
+			}
+		}
+		resp, err := cw.AbortCoworkerSetupTurn(ctx, req)
+		if err != nil {
+			rpcErr := mapCoworkerError(err)
+			tc.guard.RecordAudit(env.Action, "failed", fmt.Sprintf("id=%s err=%s", req.ID, rpcErr.Code))
+			return nil, rpcErr, true
+		}
+		tc.guard.RecordAudit(env.Action, "ok", fmt.Sprintf("id=%s setup_id=%s", req.ID, resp.Session.SetupID))
+		return resp, nil, true
+
+	case protocol.ActionCloseCoworkerSetupSession:
+		cw := tc.coworkerService()
+		if cw == nil {
+			tc.guard.RecordAudit(env.Action, "rejected", "coworker_not_configured")
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "coworker manager not configured"}, true
+		}
+		var req protocol.CloseCoworkerSetupSessionRequest
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			tc.guard.RecordAudit(env.Action, "failed", "invalid_payload")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid close_coworker_setup_session payload"}, true
+		}
+		req.ID = strings.TrimSpace(req.ID)
+		req.ScopeRoot = strings.TrimSpace(req.ScopeRoot)
+		if req.ID == "" {
+			tc.guard.RecordAudit(env.Action, "failed", "missing_id")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "id is required"}, true
+		}
+		if req.ScopeRoot != "" {
+			if rpcErr := tc.validateCoworkerScopeAndCLI("", req.ScopeRoot); rpcErr != nil {
+				tc.guard.RecordAudit(env.Action, "rejected", "id="+req.ID)
+				return nil, rpcErr, true
+			}
+		}
+		resp, err := cw.CloseCoworkerSetupSession(ctx, req)
+		if err != nil {
+			rpcErr := mapCoworkerError(err)
+			tc.guard.RecordAudit(env.Action, "failed", fmt.Sprintf("id=%s err=%s", req.ID, rpcErr.Code))
+			return nil, rpcErr, true
+		}
+		tc.guard.RecordAudit(env.Action, "ok", fmt.Sprintf("id=%s scope=%s", req.ID, req.ScopeRoot))
 		return resp, nil, true
 
 	default:

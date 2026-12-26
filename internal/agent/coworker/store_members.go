@@ -428,12 +428,32 @@ func (s *Store) RecordDraftSession(agentType, sessionID string) error {
 	return nil
 }
 
+// RecordSetupSession records an ephemeral 1v1 setup session ID so IsCoworkerSession
+// continues filtering it from the main watcher even across daemon restarts.
+func (s *Store) RecordSetupSession(agentType, sessionID string) error {
+	agentType = strings.TrimSpace(agentType)
+	sessionID = strings.TrimSpace(sessionID)
+	if agentType == "" || sessionID == "" {
+		return nil
+	}
+	_, err := s.db.Exec(
+		`INSERT OR IGNORE INTO coworker_setup_sessions (agent_type, session_id, created_at) VALUES (?, ?, ?)`,
+		agentType, sessionID, time.Now().Unix(),
+	)
+	if err != nil {
+		return fmt.Errorf("record coworker setup session: %w", err)
+	}
+	return nil
+}
+
 // ListAllKnownSessions returns every (agentType, sessionID) pair recorded across
-// coworker_draft_sessions, workroom_members, and workroom_member_sessions so
-// Manager can serve IsCoworkerSession from an O(1) in-memory index without per-scan SQLite queries.
+// coworker_draft_sessions, coworker_setup_sessions, workroom_members, and workroom_member_sessions
+// so Manager can serve IsCoworkerSession from an O(1) in-memory index without per-scan SQLite queries.
 func (s *Store) ListAllKnownSessions() ([][2]string, error) {
 	rows, err := s.db.Query(`
 		SELECT agent_type, session_id FROM coworker_draft_sessions WHERE agent_type != '' AND session_id != ''
+		UNION
+		SELECT agent_type, session_id FROM coworker_setup_sessions WHERE agent_type != '' AND session_id != ''
 		UNION
 		SELECT session_agent_type, session_id FROM workroom_members WHERE session_agent_type != '' AND session_id != ''
 		UNION
@@ -498,10 +518,13 @@ func (s *Store) IsKnownSession(agentType, sessionID string) (bool, error) {
 	err := s.db.QueryRow(`
 		SELECT 1 FROM coworker_draft_sessions WHERE agent_type = ? AND session_id = ?
 		UNION ALL
+		SELECT 1 FROM coworker_setup_sessions WHERE agent_type = ? AND session_id = ?
+		UNION ALL
 		SELECT 1 FROM workroom_members WHERE session_agent_type = ? AND session_id = ?
 		UNION ALL
 		SELECT 1 FROM workroom_member_sessions WHERE session_agent_type = ? AND session_id = ?
 		LIMIT 1`,
+		agentType, sessionID,
 		agentType, sessionID,
 		agentType, sessionID,
 		agentType, sessionID,

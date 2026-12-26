@@ -63,9 +63,11 @@ type ManagerConfig struct {
 	TurnStallPollInterval   time.Duration
 	AbortSettleTimeout      time.Duration
 	WrapupTimeout           time.Duration
-	AutoRotateIdleDelay     time.Duration
-	ScheduleTickInterval    time.Duration
-	NowFn                   func() time.Time
+	AutoRotateIdleDelay      time.Duration
+	ScheduleTickInterval     time.Duration
+	SetupSessionIdleTTL      time.Duration
+	SetupSessionReapInterval time.Duration
+	NowFn                    func() time.Time
 	ContextHealthThresholds ContextHealthThresholds
 	MaxMemoryWritesPerTurn  int
 	MaxMemoryWritesPerHour  int
@@ -165,6 +167,8 @@ type Manager struct {
 	wrapupTimeout          time.Duration
 	autoRotateIdleDelay    time.Duration
 	scheduleTickInterval   time.Duration
+	setupIdleTTL           time.Duration
+	setupReapInterval      time.Duration
 	maxMemWritesPerTurn    int
 	maxMemWritesPerHour    int
 	ephemeralImageTTL      time.Duration
@@ -199,6 +203,8 @@ type Manager struct {
 	draftSessions            map[runtime.SessionKey]*draftSessionState
 	knownDraftSessions       map[runtime.SessionKey]struct{}
 	draftJobs                map[string]*draftJobRecord
+	setupSessions            map[setupKey]*setupSessionRecord
+	setupBySessionKey        map[runtime.SessionKey]setupKey
 	ephemeralImages             map[int64]*ephemeralImageEntry
 	ephemeralImageTotalBytes    int
 	ephemeralImageReservedBytes int
@@ -278,6 +284,8 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		wrapupTimeout:          cfg.WrapupTimeout,
 		autoRotateIdleDelay:    cfg.AutoRotateIdleDelay,
 		scheduleTickInterval:   scheduleTick,
+		setupIdleTTL:           cfg.SetupSessionIdleTTL,
+		setupReapInterval:      cfg.SetupSessionReapInterval,
 		nowFn:                  cfg.NowFn,
 		maxMemWritesPerTurn:    cfg.MaxMemoryWritesPerTurn,
 		maxMemWritesPerHour:    cfg.MaxMemoryWritesPerHour,
@@ -303,6 +311,8 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		draftSessions:          make(map[runtime.SessionKey]*draftSessionState),
 		knownDraftSessions:     make(map[runtime.SessionKey]struct{}),
 		draftJobs:              make(map[string]*draftJobRecord),
+		setupSessions:          make(map[setupKey]*setupSessionRecord),
+		setupBySessionKey:      make(map[runtime.SessionKey]setupKey),
 		ephemeralImages:        make(map[int64]*ephemeralImageEntry),
 	}
 	if cfg.ContextHealthThresholds != (ContextHealthThresholds{}) {
@@ -349,7 +359,7 @@ func (m *Manager) Start(ctx context.Context) error {
 	startScheduler := !m.scheduleLoopStarted && !m.shuttingDown
 	if startScheduler {
 		m.scheduleLoopStarted = true
-		m.wg.Add(1)
+		m.wg.Add(2)
 	}
 	m.mu.Unlock()
 
@@ -357,6 +367,10 @@ func (m *Manager) Start(ctx context.Context) error {
 		go func() {
 			defer m.wg.Done()
 			m.scheduleLoop()
+		}()
+		go func() {
+			defer m.wg.Done()
+			m.setupIdleReaperLoop()
 		}()
 	}
 
@@ -547,7 +561,8 @@ func (m *Manager) Start(ctx context.Context) error {
 	return nil
 }
 
-// Shutdown cancels internal background work and waits for in-flight dispatches to exit.
+// Shutdown cancels internal background work, destroys ephemeral setup sessions,
+// and waits for in-flight dispatches to exit.
 func (m *Manager) Shutdown() {
 	m.mu.Lock()
 	m.shuttingDown = true
@@ -558,6 +573,7 @@ func (m *Manager) Shutdown() {
 	}
 	cancel := m.cancel
 	m.mu.Unlock()
+	m.closeAllSetupSessions()
 	if cancel != nil {
 		cancel()
 	}
@@ -565,8 +581,13 @@ func (m *Manager) Shutdown() {
 	m.clearAllEphemeralImages()
 }
 
+// DetachShutdown stops local orchestration while immediately closing ephemeral setup sessions.
+func (m *Manager) DetachShutdown() {
+	m.Shutdown()
+}
+
 // OnModeChange reacts immediately to machine control-mode changes ("readonly" vs "control").
-// When entering "readonly", all autonomous wakeups freeze immediately.
+// When entering "readonly", all autonomous wakeups freeze immediately and active setup sessions are destroyed.
 func (m *Manager) OnModeChange(mode string) {
 	isRO := strings.EqualFold(strings.TrimSpace(mode), config.ModeReadOnly)
 	m.mu.Lock()
@@ -578,6 +599,10 @@ func (m *Manager) OnModeChange(mode string) {
 		}
 	}
 	m.mu.Unlock()
+
+	if isRO {
+		m.closeAllSetupSessions()
+	}
 
 	if prev && !isRO {
 		// Resuming from readonly -> drain pending deliveries for active rooms.
@@ -593,6 +618,13 @@ func (m *Manager) OnModeChange(mode string) {
 			}
 		}
 	}
+}
+
+func (m *Manager) isReadOnlyLocked() bool {
+	if m.readOnly {
+		return true
+	}
+	return m.guard != nil && m.guard.Mode() == config.ModeReadOnly
 }
 
 func (m *Manager) isReadOnly() bool {
@@ -1392,6 +1424,7 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 			}
 			pendingCands = append(pendingCands, cand)
 		}
+		_, privSkillsDir, privSkills, _ := m.roster.ListSkills(member.ScopeRoot, member.CoworkerID)
 		preamble := BuildBootstrapPreamble(BootstrapPreambleInput{
 			Room:              room,
 			Member:            member,
@@ -1399,6 +1432,8 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 			MemoryPath:        memPath,
 			RoomMemoryMD:      roomMem,
 			PendingCandidates: pendingCands,
+			PrivateSkills:     privSkills,
+			PrivateSkillsDir:  privSkillsDir,
 			ScratchDir:        scratchDir,
 			HandoffSummary:   handoffSummary,
 			CoworkerSockPath: m.sockPath,
