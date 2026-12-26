@@ -482,3 +482,82 @@ func TestCreateCoworkerAutoTrustSecurityInvariantsAndAIDraftUntrusted(t *testing
 		t.Fatalf("AI-drafted project-local coworker MUST remain untrusted, got %q", drafted.TrustStatus)
 	}
 }
+
+func TestMergeKnownScopeRootsAndBuildKnownScopesWithExplicit(t *testing.T) {
+	ctx := context.Background()
+	allowedBase := t.TempDir()
+	outsideBase := t.TempDir()
+
+	projKnown := filepath.Join(allowedBase, "known-proj")
+	projExtra := filepath.Join(allowedBase, "extra-proj")
+	regularFile := filepath.Join(allowedBase, "not-a-dir")
+	missingDir := filepath.Join(allowedBase, "missing-dir")
+
+	for _, d := range []string{projKnown, projExtra} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(regularFile, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr, _, _, _, _ := newScopedTestManager(t, []string{allowedBase}, func() []string {
+		return []string{projKnown}
+	})
+
+	if _, err := mgr.CreateCoworker(ctx, protocol.CreateCoworkerRequest{
+		ID:          "known-bot",
+		ScopeRoot:   projKnown,
+		Name:        "Known Bot",
+		Runtime:     protocol.CoworkerRuntimeSpec{CLI: "codex"},
+		Permissions: protocol.CoworkerPermissionsSpec{CLIPermission: PermissionDefault},
+		SoulMD:      "# Known",
+	}); err != nil {
+		t.Fatalf("create known-bot: %v", err)
+	}
+
+	normKnown, err := NormalizeScopeRoot(projKnown, mgr.fsPolicy())
+	if err != nil {
+		t.Fatalf("NormalizeScopeRoot(projKnown): %v", err)
+	}
+	normExtra, err := NormalizeScopeRoot(projExtra, mgr.fsPolicy())
+	if err != nil {
+		t.Fatalf("NormalizeScopeRoot(projExtra): %v", err)
+	}
+
+	// mergeKnownScopeRoots must deduplicate known + extra, skip empty, outside-allowed,
+	// internal, missing, and non-directory paths.
+	merged := mgr.mergeKnownScopeRoots([]string{
+		"",
+		"   ",
+		projKnown, // duplicate of auto-discovered root
+		outsideBase,
+		filepath.Join(mgr.globalDir, "coworkers", "_drafts"),
+		regularFile,
+		missingDir,
+		projExtra,
+		projExtra, // duplicate extra
+	})
+	if len(merged) != 2 || merged[0] != normKnown || merged[1] != normExtra {
+		t.Fatalf("mergeKnownScopeRoots returned %v, want [%s %s]", merged, normKnown, normExtra)
+	}
+
+	// buildKnownScopesWithExplicit uses the supplied coworkers slice count for normExtra
+	// without re-listing normExtra on disk (projExtra has 0 coworkers on disk, yet we pass 2).
+	summaries := mgr.buildKnownScopesWithExplicit(normExtra, []protocol.CoworkerSummary{
+		{ID: "global-1", ScopeRoot: ""},
+		{ID: "extra-1", ScopeRoot: normExtra},
+		{ID: "extra-2", ScopeRoot: normExtra},
+	})
+	if len(summaries) != 2 {
+		t.Fatalf("expected 2 known scope summaries, got %+v", summaries)
+	}
+	// Sorted by coworker_count DESC: extra-proj (2) before known-proj (1).
+	if summaries[0].ScopeRoot != normExtra || summaries[0].CoworkerCount != 2 {
+		t.Fatalf("summaries[0] = %+v, want scope=%s count=2", summaries[0], normExtra)
+	}
+	if summaries[1].ScopeRoot != normKnown || summaries[1].CoworkerCount != 1 {
+		t.Fatalf("summaries[1] = %+v, want scope=%s count=1", summaries[1], normKnown)
+	}
+}
