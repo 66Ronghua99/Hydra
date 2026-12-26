@@ -3,6 +3,7 @@ import {
   EventCoworkerDraftJobUpdated,
   EventCoworkerRosterUpdated,
   EventCoworkerSetupSessionUpdated,
+  EventMachineCLIInstallUpdated,
   EventMachineConfigUpdated,
   EventSessionQueueUpdated,
   EventTaskHubDraftJobUpdated,
@@ -763,6 +764,7 @@ export function startFleetSyncSession(deps: FleetSyncSessionDeps): () => void {
         frame.action === "session.interaction_requested" ||
         frame.action === "session.interaction_resolved" ||
         frame.action === "system.fleet_update" ||
+        frame.action === EventMachineCLIInstallUpdated ||
         frame.action === EventTaskHubDraftJobUpdated ||
         isCoworkerOrWorkroomEvent(frame.action)
       ) {

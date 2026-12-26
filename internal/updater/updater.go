@@ -25,6 +25,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 	"github.com/66Ronghua99/Hydra/internal/version"
 )
 
@@ -40,9 +41,10 @@ const (
 	DefaultRepo         = "66Ronghua99/Hydra"
 	DefaultHubLabel     = "com.hydra.hub"
 	DefaultAgentLabel   = "com.hydra.agent"
-	DefaultHubService   = "hydra-hub"
-	DefaultAgentService = "hydra-agent"
-	DefaultRestartDelay = 3 * time.Second
+	DefaultHubService      = "hydra-hub"
+	DefaultAgentService    = "hydra-agent"
+	DefaultRestartDelay    = 3 * time.Second
+	ServiceRestartCooldown = 15 * time.Second
 
 	MaxDownloadBytes    = 128 << 20 // 128 MiB
 	MaxEntryBytes       = 128 << 20 // 128 MiB
@@ -60,6 +62,8 @@ var (
 	ErrInProgress = errors.New("self-update already in progress")
 	// ErrNotSupported is returned when the host environment cannot perform managed self-updates.
 	ErrNotSupported = errors.New("self-update is not supported in this environment")
+	// ErrRestartCooldown is returned when a service restart was recently scheduled and is still cooling down.
+	ErrRestartCooldown = errors.New("service restart is in cooldown")
 )
 
 var (
@@ -84,6 +88,8 @@ type RestartPlan struct {
 	BackupPath               string
 	CompanionPath            string
 	CompanionBackupPath      string
+	ConfigPath               string
+	ConfigBackupPath         string
 	ServiceLabel             string
 	ServiceName              string
 	SystemdSystem            bool
@@ -91,6 +97,24 @@ type RestartPlan struct {
 	HealthURL                string
 	Delay                    time.Duration
 	LogPath                  string
+}
+
+// ServiceRestartParams configures a standalone managed service restart (without
+// replacing the binary). When ConfigPath and ConfigBackupPath are provided, the
+// detached helper atomically restores ConfigBackupPath with 0600 permissions if
+// the restarted process fails startup health verification.
+type ServiceRestartParams struct {
+	Delay            time.Duration
+	ConfigPath       string
+	ConfigBackupPath string
+	Reason           string
+}
+
+// ServiceRestartResult summarizes a scheduled detached service restart.
+type ServiceRestartResult struct {
+	Status   string
+	Strategy string
+	DelaySec int
 }
 
 // Options configures a shared Updater instance.
@@ -109,6 +133,7 @@ type Options struct {
 	AllowedURLPrefixes   []string
 	AllowedRedirectHosts []string
 	SkipServiceCheck     bool
+	SandboxCheckFn       func() (bool, string)
 	RestartFn            func(ctx context.Context, plan RestartPlan) error
 	NetworkConfig        NetworkConfig
 	ReadStallTimeout     time.Duration
@@ -156,8 +181,12 @@ type Updater struct {
 	netMu  sync.RWMutex
 	netCfg NetworkConfig
 
-	inFlight            atomic.Bool
-	restartPendingUntil atomic.Int64
+	inFlight                    atomic.Bool
+	restartPendingUntil         atomic.Int64
+	updateRestartPendingUntil   atomic.Int64
+	serviceRestartCooldownUntil atomic.Int64
+	restartMu                   sync.Mutex
+	nowFn                       func() time.Time
 }
 
 // New constructs an Updater with safe security defaults applied.
@@ -498,7 +527,9 @@ func (u *Updater) Apply(ctx context.Context, params ApplyParams) (*Result, error
 	}
 
 	if u.opts.RestartFn == nil {
-		u.restartPendingUntil.Store(time.Now().Add(u.restartDelay + 30*time.Second).UnixNano())
+		until := time.Now().Add(u.restartDelay + 30*time.Second).UnixNano()
+		u.restartPendingUntil.Store(until)
+		u.updateRestartPendingUntil.Store(until)
 	}
 
 	return &Result{
@@ -506,6 +537,248 @@ func (u *Updater) Apply(ctx context.Context, params ApplyParams) (*Result, error
 		PreviousVersion: version.Current().Version,
 		TargetVersion:   strings.TrimSpace(params.Version),
 		BackupPath:      backupPath,
+	}, nil
+}
+
+func (u *Updater) now() time.Time {
+	if u.nowFn != nil {
+		return u.nowFn()
+	}
+	return time.Now()
+}
+
+func (u *Updater) checkSandbox() (bool, string) {
+	if u.opts.SandboxCheckFn != nil {
+		return u.opts.SandboxCheckFn()
+	}
+	if u.opts.SkipServiceCheck {
+		return false, ""
+	}
+	return IsServiceControlBlockedBySandbox()
+}
+
+func (u *Updater) restartCooldownRemainingSec(now time.Time) int {
+	until := u.serviceRestartCooldownUntil.Load()
+	if until <= 0 {
+		return 0
+	}
+	rem := time.Unix(0, until).Sub(now)
+	if rem <= 0 {
+		return 0
+	}
+	return delaySeconds(rem)
+}
+
+func serviceStrategyForOS(goos string) string {
+	switch goos {
+	case "darwin":
+		return "launchd"
+	case "linux":
+		return "systemd"
+	default:
+		return "unsupported"
+	}
+}
+
+// RestartCapability reports whether this process can safely schedule a detached
+// OS-managed restart without disturbing live host services in sandboxes or
+// stranding unmanaged/Windows deployments.
+func (u *Updater) RestartCapability(activeSessions int) protocol.AgentRestartCapability {
+	if activeSessions < 0 {
+		activeSessions = 0
+	}
+	now := u.now()
+	cooldownRem := u.restartCooldownRemainingSec(now)
+
+	if blocked, reason := u.checkSandbox(); blocked {
+		return protocol.AgentRestartCapability{
+			Capable:              false,
+			Strategy:             "unsupported",
+			UnavailableReason:    reason,
+			ActiveSessionCount:   activeSessions,
+			CooldownRemainingSec: cooldownRem,
+		}
+	}
+	if u.opts.Role != RoleHub && u.opts.Role != RoleAgent {
+		return protocol.AgentRestartCapability{
+			Capable:              false,
+			Strategy:             "unsupported",
+			UnavailableReason:    fmt.Sprintf("unsupported updater role %q", u.opts.Role),
+			ActiveSessionCount:   activeSessions,
+			CooldownRemainingSec: cooldownRem,
+		}
+	}
+	if err := validateServiceIdentifiers(u.serviceLabel, u.serviceName); err != nil {
+		return protocol.AgentRestartCapability{
+			Capable:              false,
+			Strategy:             "unsupported",
+			UnavailableReason:    err.Error(),
+			ActiveSessionCount:   activeSessions,
+			CooldownRemainingSec: cooldownRem,
+		}
+	}
+	if u.opts.HealthURL != "" {
+		if err := validateHealthURL(u.opts.HealthURL); err != nil {
+			return protocol.AgentRestartCapability{
+				Capable:              false,
+				Strategy:             "unsupported",
+				UnavailableReason:    err.Error(),
+				ActiveSessionCount:   activeSessions,
+				CooldownRemainingSec: cooldownRem,
+			}
+		}
+	}
+
+	strategy := serviceStrategyForOS(targetOS())
+	if !u.opts.SkipServiceCheck {
+		if targetOS() == "windows" {
+			return protocol.AgentRestartCapability{
+				Capable:              false,
+				Strategy:             "unsupported",
+				UnavailableReason:    "service restart on Windows is managed by Hydra Desktop",
+				ActiveSessionCount:   activeSessions,
+				CooldownRemainingSec: cooldownRem,
+			}
+		}
+		if _, _, ok, reason := u.ResolveInstalledService(); !ok {
+			return protocol.AgentRestartCapability{
+				Capable:              false,
+				Strategy:             "unsupported",
+				UnavailableReason:    reason,
+				ActiveSessionCount:   activeSessions,
+				CooldownRemainingSec: cooldownRem,
+			}
+		}
+	} else if strategy == "unsupported" && u.opts.RestartFn != nil {
+		strategy = "launchd"
+	}
+
+	if strategy == "unsupported" {
+		return protocol.AgentRestartCapability{
+			Capable:              false,
+			Strategy:             "unsupported",
+			UnavailableReason:    fmt.Sprintf("service restart is only supported on macOS (launchd) and Linux (systemd), got %s", runtime.GOOS),
+			ActiveSessionCount:   activeSessions,
+			CooldownRemainingSec: cooldownRem,
+		}
+	}
+
+	return protocol.AgentRestartCapability{
+		Capable:              true,
+		Strategy:             strategy,
+		ActiveSessionCount:   activeSessions,
+		CooldownRemainingSec: cooldownRem,
+	}
+}
+
+// ScheduleServiceRestart schedules a detached OS-managed service restart after a
+// short delay so the RPC response can be returned first. It enforces the 5-layer
+// safety gate: sandbox block, installed OS service check, self-update mutual
+// exclusion, 15s cooldown lock, and PreserveDetachedChildren + 0600 config rollback.
+func (u *Updater) ScheduleServiceRestart(ctx context.Context, params ServiceRestartParams) (*ServiceRestartResult, error) {
+	if blocked, reason := u.checkSandbox(); blocked {
+		return nil, fmt.Errorf("%w: %s", ErrNotSupported, reason)
+	}
+	if u.opts.Role != RoleHub && u.opts.Role != RoleAgent {
+		return nil, fmt.Errorf("%w: unsupported updater role %q", ErrNotSupported, u.opts.Role)
+	}
+	if err := validateServiceIdentifiers(u.serviceLabel, u.serviceName); err != nil {
+		return nil, fmt.Errorf("%w: %s", ErrNotSupported, err.Error())
+	}
+	if u.opts.HealthURL != "" {
+		if err := validateHealthURL(u.opts.HealthURL); err != nil {
+			return nil, fmt.Errorf("%w: %s", ErrNotSupported, err.Error())
+		}
+	}
+
+	cfgPath := strings.TrimSpace(params.ConfigPath)
+	cfgBackupPath := strings.TrimSpace(params.ConfigBackupPath)
+	if strings.ContainsAny(cfgPath, "\r\n\x00") || strings.ContainsAny(cfgBackupPath, "\r\n\x00") {
+		return nil, fmt.Errorf("invalid config path: contains control characters")
+	}
+
+	strategy := serviceStrategyForOS(targetOS())
+	effLabel := u.serviceLabel
+	effService := u.serviceName
+	if !u.opts.SkipServiceCheck {
+		if targetOS() == "windows" {
+			return nil, fmt.Errorf("%w: service restart on Windows is managed by Hydra Desktop", ErrNotSupported)
+		}
+		var ok bool
+		var reason string
+		effLabel, effService, ok, reason = u.ResolveInstalledService()
+		if !ok {
+			return nil, fmt.Errorf("%w: %s", ErrNotSupported, reason)
+		}
+	} else if strategy == "unsupported" && u.opts.RestartFn != nil {
+		strategy = "launchd"
+	}
+	if strategy == "unsupported" {
+		return nil, fmt.Errorf("%w: service restart is only supported on macOS (launchd) and Linux (systemd), got %s", ErrNotSupported, runtime.GOOS)
+	}
+
+	delay := params.Delay
+	if delay <= 0 {
+		delay = u.restartDelay
+	}
+	if delay <= 0 {
+		delay = DefaultRestartDelay
+	}
+
+	u.restartMu.Lock()
+	now := u.now()
+	if u.inFlight.Load() {
+		u.restartMu.Unlock()
+		return nil, ErrInProgress
+	}
+	if updUntil := u.updateRestartPendingUntil.Load(); updUntil > 0 && now.UnixNano() < updUntil {
+		u.restartMu.Unlock()
+		return nil, ErrInProgress
+	}
+	if coolUntil := u.serviceRestartCooldownUntil.Load(); coolUntil > 0 && now.UnixNano() < coolUntil {
+		rem := delaySeconds(time.Unix(0, coolUntil).Sub(now))
+		u.restartMu.Unlock()
+		return nil, fmt.Errorf("%w: retry in %ds", ErrRestartCooldown, rem)
+	}
+	prevCool := u.serviceRestartCooldownUntil.Load()
+	prevPending := u.restartPendingUntil.Load()
+	nextCool := now.Add(ServiceRestartCooldown).UnixNano()
+	u.serviceRestartCooldownUntil.Store(nextCool)
+	if nextCool > prevPending {
+		u.restartPendingUntil.Store(nextCool)
+	}
+	u.restartMu.Unlock()
+
+	plan := RestartPlan{
+		Role:                     u.opts.Role,
+		BinaryPath:               u.binaryPath,
+		ConfigPath:               cfgPath,
+		ConfigBackupPath:         cfgBackupPath,
+		ServiceLabel:             effLabel,
+		ServiceName:              effService,
+		SystemdSystem:            u.opts.SystemdSystem,
+		PreserveDetachedChildren: u.opts.Role == RoleAgent,
+		HealthURL:                strings.TrimSpace(u.opts.HealthURL),
+		Delay:                    delay,
+		LogPath:                  u.logPath,
+	}
+
+	restartFn := u.opts.RestartFn
+	if restartFn == nil {
+		restartFn = scheduleDetachedRestart
+	}
+	if err := restartFn(ctx, plan); err != nil {
+		u.restartMu.Lock()
+		u.serviceRestartCooldownUntil.Store(prevCool)
+		u.restartPendingUntil.Store(prevPending)
+		u.restartMu.Unlock()
+		return nil, fmt.Errorf("schedule detached service restart: %w", err)
+	}
+
+	return &ServiceRestartResult{
+		Status:   "restarting",
+		Strategy: strategy,
+		DelaySec: delaySeconds(delay),
 	}, nil
 }
 

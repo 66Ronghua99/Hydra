@@ -4127,6 +4127,29 @@ func (m *Manager) HasActiveTurns(agentType string) bool {
 	return false
 }
 
+// ActiveSessionCount returns the total number of distinct managed runtime sessions
+// currently running, waiting for user input, running in the background, or opening.
+func (m *Manager) ActiveSessionCount() int {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	seen := make(map[SessionKey]struct{}, len(m.sessions)+len(m.opening))
+	for key, ms := range m.sessions {
+		if ms == nil {
+			continue
+		}
+		if ms.status == "running" || ms.status == "waiting_input" || len(ms.pending) > 0 || ms.backgroundRunning {
+			seen[key] = struct{}{}
+		}
+	}
+	for key := range m.opening {
+		seen[key] = struct{}{}
+	}
+	return len(seen)
+}
+
 // RecycleIdleDriver invalidates cached catalog entries for agentType and, if the
 // registered driver implements IdleRecyclableDriver and has no active turns,
 // gracefully recycles its idle CLI processes and clears idle managed session state.

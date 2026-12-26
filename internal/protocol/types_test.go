@@ -2419,3 +2419,99 @@ func TestMachineConfigAndProjectDirProtocolContracts(t *testing.T) {
 		t.Fatalf("canonical create_project_dir mismatch:\ngot:  %s\nwant: %s", string(canonDir), wantDir)
 	}
 }
+
+func TestMachineCLIInstallAndRestartProtocolContracts(t *testing.T) {
+	if ActionGetMachineCLIStatus != "get_machine_cli_status" {
+		t.Fatalf("ActionGetMachineCLIStatus = %q", ActionGetMachineCLIStatus)
+	}
+	if IsControlWriteAction(ActionGetMachineCLIStatus) {
+		t.Fatalf("expected IsControlWriteAction(%q) == false", ActionGetMachineCLIStatus)
+	}
+	for _, tc := range []struct {
+		name string
+		val  string
+		want string
+	}{
+		{"ActionInstallMachineCLI", ActionInstallMachineCLI, "install_machine_cli"},
+		{"ActionCancelMachineCLIInstall", ActionCancelMachineCLIInstall, "cancel_machine_cli_install"},
+		{"ActionRestartMachineAgent", ActionRestartMachineAgent, "restart_machine_agent"},
+	} {
+		if tc.val != tc.want {
+			t.Fatalf("%s = %q, want %q", tc.name, tc.val, tc.want)
+		}
+		if !IsControlWriteAction(tc.val) {
+			t.Fatalf("expected IsControlWriteAction(%q) == true", tc.val)
+		}
+	}
+	if EventMachineCLIInstallUpdated != "machine.cli_install_updated" {
+		t.Fatalf("EventMachineCLIInstallUpdated = %q", EventMachineCLIInstallUpdated)
+	}
+	if IsControlWriteAction(EventMachineCLIInstallUpdated) {
+		t.Fatalf("event %q must not be a control write action", EventMachineCLIInstallUpdated)
+	}
+
+	useProxy := true
+	rawInst, err := json.Marshal(InstallMachineCLIPayload{
+		CLI:             "codex",
+		Action:          "install",
+		UseMachineProxy: &useProxy,
+	})
+	if err != nil {
+		t.Fatalf("marshal InstallMachineCLIPayload: %v", err)
+	}
+	canonInst, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-inst-1",
+		MachineID: "m-01",
+		Action:    ActionInstallMachineCLI,
+		IssuedAt:  1796221300,
+		Nonce:     "nonce-inst-1",
+		Payload:   rawInst,
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(install_machine_cli): %v", err)
+	}
+	wantInst := `{"action":"install_machine_cli","issued_at":1796221300,"machine_id":"m-01","nonce":"nonce-inst-1","payload":{"action":"install","cli":"codex","use_machine_proxy":true},"req_id":"req-inst-1"}`
+	if string(canonInst) != wantInst {
+		t.Fatalf("canonical install_machine_cli mismatch:\ngot:  %s\nwant: %s", string(canonInst), wantInst)
+	}
+
+	rawCancel, err := json.Marshal(CancelMachineCLIInstallPayload{JobID: "cliinst-abc123"})
+	if err != nil {
+		t.Fatalf("marshal CancelMachineCLIInstallPayload: %v", err)
+	}
+	canonCancel, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-cancel-1",
+		MachineID: "m-01",
+		Action:    ActionCancelMachineCLIInstall,
+		IssuedAt:  1796221301,
+		Nonce:     "nonce-cancel-1",
+		Payload:   rawCancel,
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(cancel_machine_cli_install): %v", err)
+	}
+	wantCancel := `{"action":"cancel_machine_cli_install","issued_at":1796221301,"machine_id":"m-01","nonce":"nonce-cancel-1","payload":{"job_id":"cliinst-abc123"},"req_id":"req-cancel-1"}`
+	if string(canonCancel) != wantCancel {
+		t.Fatalf("canonical cancel_machine_cli_install mismatch:\ngot:  %s\nwant: %s", string(canonCancel), wantCancel)
+	}
+
+	rawRestart, err := json.Marshal(RestartMachineAgentPayload{Reason: "owner requested restart"})
+	if err != nil {
+		t.Fatalf("marshal RestartMachineAgentPayload: %v", err)
+	}
+	canonRestart, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-rst-1",
+		MachineID: "m-01",
+		Action:    ActionRestartMachineAgent,
+		IssuedAt:  1796221302,
+		Nonce:     "nonce-rst-1",
+		Payload:   rawRestart,
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(restart_machine_agent): %v", err)
+	}
+	wantRestart := `{"action":"restart_machine_agent","issued_at":1796221302,"machine_id":"m-01","nonce":"nonce-rst-1","payload":{"reason":"owner requested restart"},"req_id":"req-rst-1"}`
+	if string(canonRestart) != wantRestart {
+		t.Fatalf("canonical restart_machine_agent mismatch:\ngot:  %s\nwant: %s", string(canonRestart), wantRestart)
+	}
+}

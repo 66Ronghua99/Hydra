@@ -142,6 +142,13 @@ const (
 	ActionCreateProjectDir    = "create_project_dir"
 	EventMachineConfigUpdated = "machine.config_updated"
 
+	// Machine CLI status, controlled async package install, and safe detached restart
+	ActionGetMachineCLIStatus     = "get_machine_cli_status"
+	ActionInstallMachineCLI       = "install_machine_cli"
+	ActionCancelMachineCLIInstall = "cancel_machine_cli_install"
+	ActionRestartMachineAgent     = "restart_machine_agent"
+	EventMachineCLIInstallUpdated = "machine.cli_install_updated"
+
 	// CLI Account Manager read actions
 	ActionListCLIAccounts   = "list_cli_accounts"
 	ActionGetCLILoginStatus = "get_cli_login_status"
@@ -739,6 +746,9 @@ func IsControlWriteAction(action string) bool {
 		ActionSetMachineNetworkConfig,
 		ActionUpdateMachineConfig,
 		ActionCreateProjectDir,
+		ActionInstallMachineCLI,
+		ActionCancelMachineCLIInstall,
+		ActionRestartMachineAgent,
 		ActionStartCLILogin,
 		ActionSubmitCLILoginCode,
 		ActionCancelCLILogin,

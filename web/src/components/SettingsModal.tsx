@@ -271,6 +271,7 @@ export function SettingsModal({
                 onRequestUnlock={onRequestUnlock}
                 onStatusUpdated={onSkillsStatusUpdated}
                 onMachineRevoked={onMachineRevoked}
+                onOpenAccountsTab={() => setSection("accounts")}
                 initialSubTab={initialMachineSubTab}
                 initialStatus={initialSkillsStatus}
                 initialNetworkConfig={initialMachineNetworkConfig}

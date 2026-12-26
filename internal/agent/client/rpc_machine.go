@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
@@ -57,6 +58,23 @@ func (tc *TunnelClient) dispatchMachineRead(action string, rawPayload json.RawMe
 		}
 		return resp, nil, true
 
+	case protocol.ActionGetMachineCLIStatus:
+		ci := tc.cliInstallManager()
+		if ci == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrNotSupported, Message: "CLI status manager not configured"}, true
+		}
+		var req protocol.GetMachineCLIStatusRequest
+		if len(rawPayload) > 0 && string(bytes.TrimSpace(rawPayload)) != "null" {
+			if err := json.Unmarshal(rawPayload, &req); err != nil {
+				return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid get_machine_cli_status payload"}, true
+			}
+		}
+		resp, rpcErr := ci.GetStatus(context.Background(), req)
+		if rpcErr != nil {
+			return nil, rpcErr, true
+		}
+		return resp, nil, true
+
 	default:
 		return nil, nil, false
 	}
@@ -85,6 +103,9 @@ func (tc *TunnelClient) dispatchMachineWrite(ctx context.Context, env protocol.S
 			}
 			if sp := tc.sessionProvider(); sp != nil {
 				sp.PauseAllPromptQueues(ctx, "Machine switched to read-only mode")
+			}
+			if ci := tc.cliInstallManager(); ci != nil {
+				ci.OnModeChange(mode)
 			}
 		}
 		_ = tc.EmitEvent(ctx, "machine.status", map[string]any{
@@ -208,6 +229,9 @@ func (tc *TunnelClient) dispatchMachineWrite(ctx context.Context, env protocol.S
 			"ok",
 			formatNetworkAuditDetail(view.Mode, maskedProxy, view.MirrorURL, view.ApplyToRuntimes, ""),
 		)
+		if ci := tc.cliInstallManager(); ci != nil {
+			ci.InvalidateCache()
+		}
 		return view, nil, true
 
 	case protocol.ActionUpdateMachineConfig:
@@ -227,6 +251,9 @@ func (tc *TunnelClient) dispatchMachineWrite(ctx context.Context, env protocol.S
 			return nil, rpcErr, true
 		}
 		tc.SetMachineName(resp.Config.MachineName)
+		if ci := tc.cliInstallManager(); ci != nil {
+			ci.InvalidateCache()
+		}
 		tc.guard.RecordAudit(
 			protocol.ActionUpdateMachineConfig,
 			"ok",
@@ -270,7 +297,126 @@ func (tc *TunnelClient) dispatchMachineWrite(ctx context.Context, env protocol.S
 		)
 		return resp, nil, true
 
+	case protocol.ActionInstallMachineCLI:
+		ci := tc.cliInstallManager()
+		if ci == nil {
+			tc.guard.RecordAudit(protocol.ActionInstallMachineCLI, "rejected", "cli_installer_not_configured")
+			return nil, &protocol.RPCError{Code: protocol.ErrNotSupported, Message: "CLI install manager not configured"}, true
+		}
+		var req protocol.InstallMachineCLIPayload
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			tc.guard.RecordAudit(protocol.ActionInstallMachineCLI, "failed", "invalid_payload")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid install_machine_cli payload"}, true
+		}
+		resp, rpcErr := ci.StartInstall(req)
+		if rpcErr != nil {
+			tc.guard.RecordAudit(protocol.ActionInstallMachineCLI, "rejected", fmt.Sprintf("cli=%s action=%s code=%s", strings.TrimSpace(req.CLI), strings.TrimSpace(req.Action), rpcErr.Code))
+			return nil, rpcErr, true
+		}
+		return resp, nil, true
+
+	case protocol.ActionCancelMachineCLIInstall:
+		ci := tc.cliInstallManager()
+		if ci == nil {
+			tc.guard.RecordAudit(protocol.ActionCancelMachineCLIInstall, "rejected", "cli_installer_not_configured")
+			return nil, &protocol.RPCError{Code: protocol.ErrNotSupported, Message: "CLI install manager not configured"}, true
+		}
+		var req protocol.CancelMachineCLIInstallPayload
+		if len(env.Payload) > 0 && string(bytes.TrimSpace(env.Payload)) != "null" {
+			if err := json.Unmarshal(env.Payload, &req); err != nil {
+				tc.guard.RecordAudit(protocol.ActionCancelMachineCLIInstall, "failed", "invalid_payload")
+				return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid cancel_machine_cli_install payload"}, true
+			}
+		}
+		resp, rpcErr := ci.CancelInstall(req)
+		if rpcErr != nil {
+			tc.guard.RecordAudit(protocol.ActionCancelMachineCLIInstall, "failed", fmt.Sprintf("code=%s", rpcErr.Code))
+			return nil, rpcErr, true
+		}
+		return resp, nil, true
+
+	case protocol.ActionRestartMachineAgent:
+		upd := tc.selfUpdater()
+		restarter, ok := upd.(ServiceRestarter)
+		if !ok || restarter == nil {
+			tc.guard.RecordAudit(protocol.ActionRestartMachineAgent, "rejected", "restarter_not_configured")
+			return nil, &protocol.RPCError{Code: protocol.ErrNotSupported, Message: "managed service restart is not configured"}, true
+		}
+		var req protocol.RestartMachineAgentPayload
+		if len(env.Payload) > 0 && string(bytes.TrimSpace(env.Payload)) != "null" {
+			if err := json.Unmarshal(env.Payload, &req); err != nil {
+				tc.guard.RecordAudit(protocol.ActionRestartMachineAgent, "failed", "invalid_payload")
+				return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid restart_machine_agent payload"}, true
+			}
+		}
+		reason, reasonErr := validateRestartReason(req.Reason)
+		if reasonErr != nil {
+			tc.guard.RecordAudit(protocol.ActionRestartMachineAgent, "failed", "invalid_reason")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: reasonErr.Error()}, true
+		}
+		if tc.guard.Mode() == config.ModeReadOnly {
+			tc.guard.RecordAudit(protocol.ActionRestartMachineAgent, "rejected", "readonly_mode")
+			return nil, &protocol.RPCError{Code: protocol.ErrMachineReadOnly, Message: "machine is in read-only kill-switch mode"}, true
+		}
+		cfgPath := ""
+		cfgBackupPath := ""
+		if mgr := tc.machineConfigManager(); mgr != nil {
+			cfgPath = mgr.ConfigPath()
+			if cfgPath != "" {
+				cfgBackupPath = cfgPath + ".bak"
+			}
+		}
+		activeSessions := tc.currentActiveSessionCount()
+		res, err := restarter.ScheduleServiceRestart(ctx, updater.ServiceRestartParams{
+			Delay:            updater.DefaultRestartDelay,
+			ConfigPath:       cfgPath,
+			ConfigBackupPath: cfgBackupPath,
+			Reason:           reason,
+		})
+		if err != nil {
+			switch {
+			case errors.Is(err, updater.ErrInProgress):
+				tc.guard.RecordAudit(protocol.ActionRestartMachineAgent, "rejected", "update_in_progress")
+				return nil, &protocol.RPCError{Code: protocol.ErrUpdateInProgress, Message: err.Error()}, true
+			case errors.Is(err, updater.ErrRestartCooldown):
+				tc.guard.RecordAudit(protocol.ActionRestartMachineAgent, "rejected", "restart_cooldown")
+				return nil, &protocol.RPCError{Code: protocol.ErrConflict, Message: err.Error()}, true
+			case errors.Is(err, updater.ErrNotSupported):
+				tc.guard.RecordAudit(protocol.ActionRestartMachineAgent, "rejected", "not_supported")
+				return nil, &protocol.RPCError{Code: protocol.ErrNotSupported, Message: err.Error()}, true
+			default:
+				tc.guard.RecordAudit(protocol.ActionRestartMachineAgent, "failed", err.Error())
+				return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}, true
+			}
+		}
+		tc.guard.RecordAudit(
+			protocol.ActionRestartMachineAgent,
+			"ok",
+			fmt.Sprintf("strategy=%s delay_sec=%d active_sessions=%d reason=%q", res.Strategy, res.DelaySec, activeSessions, reason),
+		)
+		return &protocol.RestartMachineAgentResponse{
+			Status:   res.Status,
+			Strategy: res.Strategy,
+			DelaySec: res.DelaySec,
+		}, nil, true
+
 	default:
 		return nil, nil, false
 	}
+}
+
+func validateRestartReason(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if utf8.RuneCountInString(trimmed) > 128 {
+		return "", fmt.Errorf("reason must be at most 128 characters")
+	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("reason must not contain control characters")
+		}
+	}
+	return trimmed, nil
 }

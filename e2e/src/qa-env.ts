@@ -20,6 +20,7 @@ export interface QAEnvOptions {
   machineName?: string;
   agyBinary?: string;
   runId?: string;
+  extraAgentEnv?: Record<string, string>;
 }
 
 export interface QAEnvMetadata {
@@ -749,14 +750,19 @@ export async function startQAEnv(opts: QAEnvOptions = {}): Promise<QAEnvHandle> 
     );
 
     const agentEnv: NodeJS.ProcessEnv = buildSanitizedQAEnv({
+      ...(opts.extraAgentEnv ?? {}),
       ...(qaHomeDir ? { HOME: qaHomeDir } : {}),
-      PATH: `${binDir}:${process.env.PATH ?? ""}`,
+      PATH: opts.extraAgentEnv?.PATH
+        ? `${opts.extraAgentEnv.PATH}:${binDir}:${process.env.PATH ?? ""}`
+        : `${binDir}:${process.env.PATH ?? ""}`,
       TMUX_TMPDIR: tmuxDir,
       HYDRA_AGY_BRAIN_DIR: agyBrainDir,
       HYDRA_ORCA_AGY_SESSIONS_DIR: "off",
       HYDRA_CODEX_SESSIONS_DIR: path.join(qaDir, "empty-codex"),
       HYDRA_OMP_SESSIONS_DIR: path.join(qaDir, "empty-omp"),
       HYDRA_KIMI_DIR: path.join(qaDir, "empty-kimi"),
+      // Always enforce fail-closed sandbox guard regardless of extraAgentEnv
+      HYDRA_NO_SERVICE_CTL: "1",
     });
 
     agentProc = spawnLogged(

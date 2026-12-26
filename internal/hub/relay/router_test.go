@@ -3325,6 +3325,10 @@ func TestIsKnownActionCoversMachineConfigAndProjectDirRPCs(t *testing.T) {
 		protocol.ActionDiscoverCLIBinaries,
 		protocol.ActionUpdateMachineConfig,
 		protocol.ActionCreateProjectDir,
+		protocol.ActionGetMachineCLIStatus,
+		protocol.ActionInstallMachineCLI,
+		protocol.ActionCancelMachineCLIInstall,
+		protocol.ActionRestartMachineAgent,
 	}
 	for _, act := range allowed {
 		if !isKnownAction(act) {
@@ -3336,6 +3340,9 @@ func TestIsKnownActionCoversMachineConfigAndProjectDirRPCs(t *testing.T) {
 	}
 	if isKnownAction(protocol.EventMachineConfigUpdated) {
 		t.Fatalf("event %q must not be accepted by isKnownAction", protocol.EventMachineConfigUpdated)
+	}
+	if isKnownAction(protocol.EventMachineCLIInstallUpdated) {
+		t.Fatalf("event %q must not be accepted by isKnownAction", protocol.EventMachineCLIInstallUpdated)
 	}
 }
 

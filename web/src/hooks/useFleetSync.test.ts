@@ -3,6 +3,7 @@ import {
   EventCoworkerDraftJobUpdated,
   EventCoworkerRosterUpdated,
   EventCoworkerSetupSessionUpdated,
+  EventMachineCLIInstallUpdated,
   EventMachineConfigUpdated,
   EventTaskAskOpened,
   EventTaskHubDraftJobUpdated,
@@ -1090,5 +1091,49 @@ describe("PR-2 visibilitychange debounce & M1 cold-start parallelization", () =>
 
     expect(streamAborted).toBe(true);
     expect(abortCtrl.signal.aborted).toBe(true);
+  });
+
+  it("ignores machine.cli_install_updated events without scheduling a full session refresh", () => {
+    const wsHolder: { onEvent: ((frame: WireFrame) => void) | null } = { onEvent: null };
+    const scheduleRefresh = vi.fn();
+    const stop = startFleetSyncSession({
+      client: {
+        loadCachedSnapshot: vi.fn().mockResolvedValue(null),
+        connectWS: (onEvent) => {
+          wsHolder.onEvent = onEvent;
+          return () => {};
+        },
+      },
+      getSessions: () => ({}),
+      applyCachedSnapshot: vi.fn(),
+      refreshAll: vi.fn().mockResolvedValue(undefined),
+      scheduleRefresh,
+      incrementSyncGeneration: vi.fn(),
+      applySessionUpdatedEvent: vi.fn().mockReturnValue(false),
+      applyMachineStatusEvent: vi.fn().mockReturnValue(false),
+      applySessionQueueUpdatedEvent: vi.fn(),
+      handleSessionRebound: vi.fn(),
+      onStopCleanup: vi.fn(),
+    });
+
+    wsHolder.onEvent?.({
+      type: "event",
+      action: EventMachineCLIInstallUpdated,
+      machine_id: "m-1",
+      payload: {
+        job_id: "job-1",
+        machine_id: "m-1",
+        cli: "codex",
+        action: "install",
+        status: "running",
+        used_proxy: true,
+        started_at: 1700000000,
+        updated_at: 1700000005,
+        log_tail: "added 10 packages",
+      },
+    });
+
+    expect(scheduleRefresh).not.toHaveBeenCalled();
+    stop();
   });
 });
