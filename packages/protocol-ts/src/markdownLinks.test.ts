@@ -359,4 +359,59 @@ describe("extractMessageFileReferences", () => {
       },
     ]);
   });
+
+  it("enforces fast-path early exit, maxRefs cap (default 32), and 64 KiB scan bound", () => {
+    // Fast-path early exit on prose without '/', '\', '.', or ']('.
+    expect(extractMessageFileReferences("纯文本讨论没有任何路径或链接", proj)).toEqual([]);
+
+    // Default maxRefs=32 cap on a message mentioning 50 distinct files.
+    const manyFiles = Array.from({ length: 50 }, (_, i) => `src/file_${i}.ts`).join(" ");
+    const capped = extractMessageFileReferences(manyFiles, proj);
+    expect(capped).toHaveLength(32);
+    expect(capped[0].displayName).toBe("file_0.ts");
+    expect(capped[31].displayName).toBe("file_31.ts");
+
+    // Custom maxRefs override.
+    expect(extractMessageFileReferences(manyFiles, proj, { maxRefs: 5 })).toHaveLength(5);
+
+    // Bounded scan: path appended past 64 KiB log dump does not trigger full-log scan.
+    const hugeLog = "log line without paths\n".repeat(3500) + "\nsrc/after_cap.ts\n";
+    expect(hugeLog.length).toBeGreaterThan(64 * 1024);
+    expect(extractMessageFileReferences(hugeLog, proj)).toEqual([]);
+  });
+
+  it("stays strictly linear (anti-ReDoS) across 200 long messages and 100 KB adversarial inputs in < 50ms", () => {
+    const realisticMsg = [
+      "### PR Summary",
+      "Updated `packages/protocol-ts/src/markdownLinks.ts:120-160` and [spec](docs/design.md#L15).",
+      "Screenshot at /Users/cory/demo/screenshot.png，PDF report at C:\\work\\hydra\\report.pdf。",
+      "```ts",
+      'const fake = "/Users/cory/fake.pdf";',
+      "```",
+      "Verified `go test ./...` and https://example.com/docs/ignored.md (v1.2.3, m.roster.Create).",
+    ].join("\n");
+
+    const adversarialInputs = [
+      "/".repeat(100_000),
+      "/a".repeat(50_000),
+      "a".repeat(100_000),
+      "[".repeat(100_000),
+      "`".repeat(100_000),
+      "`a``b".repeat(20_000),
+      "foo/bar/".repeat(15_000),
+      "src/a.ts:".repeat(12_000),
+    ];
+
+    const start = performance.now();
+    for (let i = 0; i < 200; i++) {
+      const refs = extractMessageFileReferences(realisticMsg, proj);
+      expect(refs).toHaveLength(4);
+    }
+    for (const bad of adversarialInputs) {
+      const refs = extractMessageFileReferences(bad, proj);
+      expect(Array.isArray(refs)).toBe(true);
+    }
+    const elapsedMs = performance.now() - start;
+    expect(elapsedMs).toBeLessThan(50);
+  });
 });

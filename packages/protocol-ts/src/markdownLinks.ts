@@ -17,7 +17,14 @@ export interface ExtractedFileReference {
 export interface InlineFileLinkOptions {
   /** When false, only absolute paths are accepted (for Workrooms with no mounted workspaces). Defaults to true. */
   allowRelative?: boolean;
+  /** Maximum number of deduplicated references returned by extractMessageFileReferences. Defaults to 32. */
+  maxRefs?: number;
 }
+
+const DEFAULT_MAX_EXTRACTED_REFS = 32;
+const HARD_MAX_EXTRACTED_REFS = 128;
+const MAX_EXTRACT_SCAN_CHARS = 64 * 1024;
+const MAX_INLINE_TOKEN_CHARS = 512;
 
 const BLOCKED_SCHEMES_RE =
   /^(https?|mailto|tel|javascript|data|vbscript|blob|about|ftp|ftps|ws|wss|ssh):/i;
@@ -256,6 +263,50 @@ const CODE_EXTENSIONLESS_BASENAMES = new Set([
   "procfile",
 ]);
 
+/**
+ * Parses a trailing `:12` or `:12-34` anchor in strict O(1) time by scanning backward
+ * from the end of `s` (zero regex backtracking).
+ */
+function splitTrailingColonLineAnchor(s: string): {
+  base: string;
+  startLine?: number;
+  endLine?: number;
+} {
+  let i = s.length - 1;
+  if (i < 1 || !isAsciiDigit(s.charCodeAt(i))) {
+    return { base: s };
+  }
+  const endNumEnd = i + 1;
+  while (i >= 0 && isAsciiDigit(s.charCodeAt(i))) i--;
+  const endNumStart = i + 1;
+
+  if (i >= 0 && s.charCodeAt(i) === 0x3a /* ':' */) {
+    const line = parseInt(s.slice(endNumStart, endNumEnd), 10);
+    return { base: s.slice(0, i), startLine: line, endLine: line };
+  }
+
+  if (i >= 1 && s.charCodeAt(i) === 0x2d /* '-' */ && isAsciiDigit(s.charCodeAt(i - 1))) {
+    const startNumEnd = i;
+    i--;
+    while (i >= 0 && isAsciiDigit(s.charCodeAt(i))) i--;
+    if (i >= 0 && s.charCodeAt(i) === 0x3a /* ':' */) {
+      const startLine = parseInt(s.slice(i + 1, startNumEnd), 10);
+      const endLine = parseInt(s.slice(endNumStart, endNumEnd), 10);
+      return { base: s.slice(0, i), startLine, endLine };
+    }
+  }
+
+  return { base: s };
+}
+
+function isAsciiDigit(code: number): boolean {
+  return code >= 0x30 && code <= 0x39;
+}
+
+function isAsciiLetter(code: number): boolean {
+  return (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
+}
+
 function stripLineAnchorForInspect(rawPath: string): string {
   let s = rawPath.trim();
   const hashIdx = s.indexOf("#");
@@ -265,11 +316,7 @@ function stripLineAnchorForInspect(rawPath: string): string {
       s = s.slice(0, hashIdx);
     }
   }
-  const colonMatch = /:(\d+)(?:-(\d+))?$/.exec(s);
-  if (colonMatch) {
-    s = s.slice(0, colonMatch.index);
-  }
-  return s;
+  return splitTrailingColonLineAnchor(s).base;
 }
 
 function getBasename(rawPath: string): string {
@@ -407,13 +454,13 @@ export function parseProjectFileLink(
       return null;
     }
 
-    const colonMatch = /:(\d+)(?:-(\d+))?$/.exec(raw);
-    if (colonMatch) {
+    const colonParsed = splitTrailingColonLineAnchor(raw);
+    if (colonParsed.startLine !== undefined) {
       if (startLine === undefined) {
-        startLine = parseInt(colonMatch[1], 10);
-        endLine = colonMatch[2] ? parseInt(colonMatch[2], 10) : startLine;
+        startLine = colonParsed.startLine;
+        endLine = colonParsed.endLine;
       }
-      raw = raw.slice(0, colonMatch.index);
+      raw = colonParsed.base;
     }
 
     try {
@@ -432,13 +479,13 @@ export function parseProjectFileLink(
 
     raw = stripProjectPrefix(raw, projectPath);
   } else {
-    const colonMatch = /:(\d+)(?:-(\d+))?$/.exec(raw);
-    if (colonMatch) {
+    const colonParsed = splitTrailingColonLineAnchor(raw);
+    if (colonParsed.startLine !== undefined) {
       if (startLine === undefined) {
-        startLine = parseInt(colonMatch[1], 10);
-        endLine = colonMatch[2] ? parseInt(colonMatch[2], 10) : startLine;
+        startLine = colonParsed.startLine;
+        endLine = colonParsed.endLine;
       }
-      raw = raw.slice(0, colonMatch.index);
+      raw = colonParsed.base;
     }
 
     const isWinDrive = WINDOWS_DRIVE_RE.test(raw);
@@ -542,7 +589,7 @@ export function parseInlineCodeFileLink(
 ): ParsedFileLink | null {
   if (!text) return null;
   const raw = text.trim();
-  if (!raw || raw.length > 512) return null;
+  if (!raw || raw.length > MAX_INLINE_TOKEN_CHARS) return null;
   if (/\s/.test(raw)) return null;
   if (CONTROL_CHARS_RE.test(raw)) return null;
   if (INLINE_DISALLOWED_CHARS_RE.test(raw)) return null;
@@ -583,14 +630,14 @@ export function parseInlineCodeFileLink(
     } else if (!candidate.startsWith("/")) {
       return null;
     }
-    const colonMatch = /:(\d+)(?:-(\d+))?$/.exec(candidate);
-    if (colonMatch) {
+    const colonParsed = splitTrailingColonLineAnchor(candidate);
+    if (colonParsed.startLine !== undefined) {
       if (startLine === undefined) {
-        startLine = parseInt(colonMatch[1], 10);
-        endLine = colonMatch[2] ? parseInt(colonMatch[2], 10) : startLine;
-        if (startLine < 1 || endLine < startLine) return null;
+        startLine = colonParsed.startLine;
+        endLine = colonParsed.endLine;
+        if (startLine < 1 || (endLine ?? startLine) < startLine) return null;
       }
-      candidate = candidate.slice(0, colonMatch.index);
+      candidate = colonParsed.base;
     }
     try {
       candidate = decodeURIComponent(candidate);
@@ -602,14 +649,14 @@ export function parseInlineCodeFileLink(
     }
     if (CONTROL_CHARS_RE.test(candidate) || /\s/.test(candidate)) return null;
   } else {
-    const colonMatch = /:(\d+)(?:-(\d+))?$/.exec(candidate);
-    if (colonMatch) {
+    const colonParsed = splitTrailingColonLineAnchor(candidate);
+    if (colonParsed.startLine !== undefined) {
       if (startLine === undefined) {
-        startLine = parseInt(colonMatch[1], 10);
-        endLine = colonMatch[2] ? parseInt(colonMatch[2], 10) : startLine;
-        if (startLine < 1 || endLine < startLine) return null;
+        startLine = colonParsed.startLine;
+        endLine = colonParsed.endLine;
+        if (startLine < 1 || (endLine ?? startLine) < startLine) return null;
       }
-      candidate = candidate.slice(0, colonMatch.index);
+      candidate = colonParsed.base;
     }
     if (!WINDOWS_DRIVE_RE.test(candidate) && ANY_URI_SCHEME_RE.test(candidate)) {
       return null;
@@ -646,6 +693,9 @@ export function parseInlineCodeFileLink(
   return { path: finalPath };
 }
 
+/**
+ * Strips CommonMark fenced code blocks (``` and ~~~) in strict O(n) time without regex backtracking.
+ */
 function stripFencedCodeBlocks(markdown: string): string {
   const lines = markdown.split("\n");
   const out: string[] = new Array(lines.length);
@@ -654,24 +704,42 @@ function stripFencedCodeBlocks(markdown: string): string {
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
+    // Count up to 3 leading spaces.
+    let p = 0;
+    while (p < line.length && p < 3 && line.charCodeAt(p) === 0x20) p++;
+    const ch = p < line.length ? line[p] : "";
+    let fenceLen = 0;
+    if (ch === "`" || ch === "~") {
+      while (p + fenceLen < line.length && line[p + fenceLen] === ch) {
+        fenceLen++;
+      }
+    }
+
     if (!activeFenceChar) {
-      const openMatch = /^[ ]{0,3}(`{3,}|~{3,})/.exec(line);
-      if (openMatch) {
-        activeFenceChar = openMatch[1][0];
-        activeFenceLen = openMatch[1].length;
+      if (fenceLen >= 3) {
+        activeFenceChar = ch;
+        activeFenceLen = fenceLen;
         out[i] = "";
         continue;
       }
       out[i] = line;
     } else {
-      const closeMatch = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*\r?$/.exec(line);
-      if (
-        closeMatch &&
-        closeMatch[1][0] === activeFenceChar &&
-        closeMatch[1].length >= activeFenceLen
-      ) {
-        activeFenceChar = "";
-        activeFenceLen = 0;
+      if (ch === activeFenceChar && fenceLen >= activeFenceLen) {
+        // Closing fence must only be followed by spaces/tabs/CR.
+        let q = p + fenceLen;
+        let onlyWS = true;
+        while (q < line.length) {
+          const c = line.charCodeAt(q);
+          if (c !== 0x20 && c !== 0x09 && c !== 0x0d) {
+            onlyWS = false;
+            break;
+          }
+          q++;
+        }
+        if (onlyWS) {
+          activeFenceChar = "";
+          activeFenceLen = 0;
+        }
       }
       out[i] = "";
     }
@@ -684,9 +752,45 @@ interface TextSpan {
   end: number;
 }
 
-function overlapsAny(start: number, end: number, spans: TextSpan[]): boolean {
-  for (const s of spans) {
-    if (start < s.end && end > s.start) return true;
+/**
+ * Merges overlapping or adjacent intervals into a sorted disjoint list in O(k log k).
+ */
+function mergeSpans(spans: TextSpan[]): TextSpan[] {
+  if (spans.length <= 1) return spans;
+  spans.sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged: TextSpan[] = [spans[0]];
+  for (let i = 1; i < spans.length; i++) {
+    const prev = merged[merged.length - 1];
+    const cur = spans[i];
+    if (cur.start <= prev.end) {
+      if (cur.end > prev.end) prev.end = cur.end;
+    } else {
+      merged.push(cur);
+    }
+  }
+  return merged;
+}
+
+/**
+ * Binary-search overlap check against sorted disjoint spans in O(log k).
+ */
+function overlapsSortedSpans(
+  start: number,
+  end: number,
+  sortedSpans: TextSpan[]
+): boolean {
+  let lo = 0;
+  let hi = sortedSpans.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const s = sortedSpans[mid];
+    if (end <= s.start) {
+      hi = mid - 1;
+    } else if (start >= s.end) {
+      lo = mid + 1;
+    } else {
+      return true;
+    }
   }
   return false;
 }
@@ -733,21 +837,209 @@ function normalizeDedupKey(path: string): string {
   return norm;
 }
 
-function trimBarePathToken(rawToken: string): string {
-  let token = rawToken;
-  // Strip leading opening wrappers.
-  token = token.replace(/^[([{<"'`（【「『《]+/, "");
-  // Strip trailing English & Chinese punctuation.
-  token = token.replace(/[.,;:)\]}>!?'"`。，；：！？）】』》」]+$/, "");
+const BARE_HARD_DELIM_CHARS = new Set(
+  " \t\r\n`\"'<>()[]{}|;!?，。；：！？（）【】「」『』《》、"
+);
+const BARE_TRAILING_TRIM_CHARS = new Set(".,;:)]}>!?'\"`。，；：！？）】』》」");
+
+function trimTrailingBarePunct(token: string): string {
+  let end = token.length;
+  while (end > 0 && BARE_TRAILING_TRIM_CHARS.has(token[end - 1])) {
+    end--;
+  }
+  return end === token.length ? token : token.slice(0, end);
+}
+
+/**
+ * Strips a leading non-ASCII prose prefix directly attached to a path
+ * (e.g. `详见/Users/cory/report.pdf`, `详见C:\work\spec.md`, `请看docs/spec.md`).
+ * Runs in strict O(token.length).
+ */
+function stripAttachedNonAsciiPrefix(token: string): string {
+  if (!token || token.charCodeAt(0) <= 0x7f) return token;
+  let i = 0;
+  while (i < token.length && token.charCodeAt(i) > 0x7f) {
+    i++;
+  }
+  if (i === 0 || i >= token.length) return token;
+  const rest = token.slice(i);
+  if (
+    rest.startsWith("/") ||
+    rest.startsWith("./") ||
+    WINDOWS_DRIVE_RE.test(rest) ||
+    hasPathSeparator(rest)
+  ) {
+    return rest;
+  }
   return token;
 }
 
-const BARE_PATH_PRECEDING_FORBIDDEN_RE = /[a-zA-Z0-9_./\\:@-]/;
-// Matches candidate tokens with at least one path separator (/ or \), stopping at whitespace
-// or hard punctuation delimiters (including CJK punctuation).
-const BARE_PATH_CANDIDATE_RE =
-  /(?:[a-zA-Z]:[\\/]|\/|\.\.?\/|[a-zA-Z0-9_.-]+[\\/])[^\s`"'<>()[\]{}|;!?，。；：！？（）【】「」『』《》、]+/g;
-const URL_SPAN_RE = /\b(?:https?|ftp|ftps|ws|wss|mailto|ssh):\/\/[^\s<>)\]"'`]+|\bmailto:[^\s<>)\]"'`]+/gi;
+/**
+ * Strictly O(n) single-pass CommonMark inline backtick span scanner using
+ * pre-indexed next-same-length run pointers (immune to adversarial backtick storms).
+ */
+function scanInlineCodeSpans(text: string): {
+  spans: TextSpan[];
+  contents: { start: number; inner: string }[];
+} {
+  const runs: { pos: number; len: number }[] = [];
+  for (let i = 0; i < text.length; ) {
+    if (text.charCodeAt(i) !== 0x60 /* '`' */) {
+      i++;
+      continue;
+    }
+    const pos = i;
+    while (i < text.length && text.charCodeAt(i) === 0x60) i++;
+    runs.push({ pos, len: i - pos });
+  }
+  if (runs.length < 2) {
+    return { spans: [], contents: [] };
+  }
+
+  // Right-to-left map of next run index with identical backtick length: strictly O(runs).
+  const nextSameLen = new Int32Array(runs.length).fill(-1);
+  const lastByLen = new Map<number, number>();
+  for (let r = runs.length - 1; r >= 0; r--) {
+    const prev = lastByLen.get(runs[r].len);
+    if (prev !== undefined) nextSameLen[r] = prev;
+    lastByLen.set(runs[r].len, r);
+  }
+
+  const spans: TextSpan[] = [];
+  const contents: { start: number; inner: string }[] = [];
+  let r = 0;
+  while (r < runs.length) {
+    const closeIdx = nextSameLen[r];
+    if (closeIdx < 0) {
+      r++;
+      continue;
+    }
+    const openRun = runs[r];
+    const closeRun = runs[closeIdx];
+    const spanStart = openRun.pos;
+    const spanEnd = closeRun.pos + closeRun.len;
+    const contentStart = openRun.pos + openRun.len;
+    const contentEnd = closeRun.pos;
+    spans.push({ start: spanStart, end: spanEnd });
+    if (contentEnd - contentStart <= MAX_INLINE_TOKEN_CHARS + 16) {
+      contents.push({
+        start: spanStart,
+        inner: text.slice(contentStart, contentEnd),
+      });
+    }
+    r = closeIdx + 1;
+  }
+  return { spans, contents };
+}
+
+/**
+ * Strictly O(n) Markdown link scanner anchored on `](` (immune to `[` repetition ReDoS).
+ */
+function scanMarkdownLinks(
+  text: string,
+  codeSpans: TextSpan[]
+): { spans: TextSpan[]; links: { start: number; href: string }[] } {
+  const spans: TextSpan[] = [];
+  const links: { start: number; href: string }[] = [];
+  let pos = 0;
+
+  while (pos < text.length) {
+    const mid = text.indexOf("](", pos);
+    if (mid < 0) break;
+
+    // Walk backward on the same line to find matching '['.
+    let openBracket = -1;
+    for (let k = mid - 1; k >= 0; k--) {
+      const ch = text.charCodeAt(k);
+      if (ch === 0x0a /* '\n' */ || ch === 0x5d /* ']' */) break;
+      if (ch === 0x5b /* '[' */) {
+        openBracket = k;
+        break;
+      }
+    }
+    if (openBracket < 0) {
+      pos = mid + 2;
+      continue;
+    }
+    const linkStart =
+      openBracket > 0 && text.charCodeAt(openBracket - 1) === 0x21 /* '!' */
+        ? openBracket - 1
+        : openBracket;
+
+    // Parse destination after `](` up to closing `)` on the same line.
+    let p = mid + 2;
+    while (p < text.length && (text.charCodeAt(p) === 0x20 || text.charCodeAt(p) === 0x09)) {
+      p++;
+    }
+    if (p >= text.length || text.charCodeAt(p) === 0x0a) {
+      pos = mid + 2;
+      continue;
+    }
+
+    let href = "";
+    let closeParen = -1;
+    if (text.charCodeAt(p) === 0x3c /* '<' */) {
+      const gt = text.indexOf(">", p + 1);
+      const nl = text.indexOf("\n", p + 1);
+      if (gt < 0 || (nl >= 0 && nl < gt)) {
+        pos = mid + 2;
+        continue;
+      }
+      href = text.slice(p + 1, gt);
+      let q = gt + 1;
+      while (q < text.length && text.charCodeAt(q) !== 0x29 && text.charCodeAt(q) !== 0x0a) {
+        q++;
+      }
+      if (q < text.length && text.charCodeAt(q) === 0x29) {
+        closeParen = q;
+      }
+    } else {
+      const hrefStart = p;
+      let depth = 0;
+      while (p < text.length) {
+        const c = text.charCodeAt(p);
+        if (c === 0x0a || c === 0x20 || c === 0x09) break;
+        if (c === 0x28 /* '(' */) {
+          depth++;
+        } else if (c === 0x29 /* ')' */) {
+          if (depth === 0) {
+            closeParen = p;
+            break;
+          }
+          depth--;
+        }
+        p++;
+      }
+      href = text.slice(hrefStart, p);
+      if (closeParen < 0 && p < text.length && text.charCodeAt(p) !== 0x0a) {
+        // Optional link title after whitespace before ')'.
+        let q = p;
+        while (q < text.length && text.charCodeAt(q) !== 0x29 && text.charCodeAt(q) !== 0x0a) {
+          q++;
+        }
+        if (q < text.length && text.charCodeAt(q) === 0x29) {
+          closeParen = q;
+        }
+      }
+    }
+
+    if (closeParen < 0) {
+      pos = mid + 2;
+      continue;
+    }
+
+    const linkEnd = closeParen + 1;
+    pos = linkEnd;
+    if (overlapsSortedSpans(linkStart, linkEnd, codeSpans)) {
+      continue;
+    }
+    spans.push({ start: linkStart, end: linkEnd });
+    if (href) {
+      links.push({ start: linkStart, href });
+    }
+  }
+  return { spans, links };
+}
 
 /**
  * Extracts deduplicated, document-ordered file references from a Markdown message:
@@ -755,6 +1047,8 @@ const URL_SPAN_RE = /\b(?:https?|ftp|ftps|ws|wss|mailto|ssh):\/\/[^\s<>)\]"'`]+|
  * 2) Inline code spans `` `...` ``
  * 3) Bare paths containing path separators in prose (excluding fenced code blocks and URLs)
  * Sensitive files and invalid paths are excluded.
+ *
+ * Strictly O(n) worst-case time with fast-path early exit and bounded scan/output limits.
  */
 export function extractMessageFileReferences(
   markdown: string,
@@ -763,8 +1057,31 @@ export function extractMessageFileReferences(
 ): ExtractedFileReference[] {
   if (!markdown) return [];
 
+  // Fast-path early exit: messages without '/', '\', '.', or '](' cannot contain any file ref.
+  if (
+    !markdown.includes("/") &&
+    !markdown.includes("\\") &&
+    !markdown.includes(".") &&
+    !markdown.includes("](")
+  ) {
+    return [];
+  }
+
   const allowRelative = opts?.allowRelative ?? true;
-  const cleaned = stripFencedCodeBlocks(markdown);
+  const maxRefsRaw = opts?.maxRefs ?? DEFAULT_MAX_EXTRACTED_REFS;
+  const maxRefs = Math.max(
+    1,
+    Math.min(HARD_MAX_EXTRACTED_REFS, Math.floor(maxRefsRaw))
+  );
+
+  // Bound scan size so multi-hundred-KB pasted logs never stall the UI thread.
+  let bounded = markdown;
+  if (bounded.length > MAX_EXTRACT_SCAN_CHARS) {
+    const nlIdx = bounded.lastIndexOf("\n", MAX_EXTRACT_SCAN_CHARS);
+    bounded = bounded.slice(0, nlIdx > MAX_EXTRACT_SCAN_CHARS / 2 ? nlIdx : MAX_EXTRACT_SCAN_CHARS);
+  }
+
+  const cleaned = stripFencedCodeBlocks(bounded);
 
   interface RawCandidate {
     offset: number;
@@ -772,100 +1089,104 @@ export function extractMessageFileReferences(
   }
 
   const candidates: RawCandidate[] = [];
-  const maskedSpans: TextSpan[] = [];
 
-  // 1. Scan inline code spans (supporting single or multi-backtick fences).
-  let i = 0;
-  while (i < cleaned.length) {
-    if (cleaned[i] !== "`") {
-      i++;
-      continue;
-    }
-    let tickCount = 0;
-    const start = i;
-    while (i < cleaned.length && cleaned[i] === "`") {
-      tickCount++;
-      i++;
-    }
-    const contentStart = i;
-    let closeIdx = -1;
-    let scan = i;
-    while (scan < cleaned.length) {
-      if (cleaned[scan] !== "`") {
-        scan++;
-        continue;
-      }
-      const runStart = scan;
-      while (scan < cleaned.length && cleaned[scan] === "`") {
-        scan++;
-      }
-      if (scan - runStart === tickCount) {
-        closeIdx = runStart;
-        i = scan;
-        break;
-      }
-    }
-    if (closeIdx < 0) {
-      // Unclosed backtick sequence; treat as literal text.
-      continue;
-    }
-    maskedSpans.push({ start, end: i });
-    const inner = cleaned.slice(contentStart, closeIdx);
-    const parsed = parseInlineCodeFileLink(inner, projectPath, opts);
+  // 1. O(n) inline code span scan.
+  const { spans: codeSpansRaw, contents: codeContents } =
+    scanInlineCodeSpans(cleaned);
+  const codeSpans = mergeSpans(codeSpansRaw);
+  for (const item of codeContents) {
+    const parsed = parseInlineCodeFileLink(item.inner, projectPath, opts);
     if (parsed) {
-      candidates.push({ offset: start, link: parsed });
+      candidates.push({ offset: item.start, link: parsed });
     }
   }
 
-  // 2. Scan explicit Markdown links [label](href) outside inline code spans.
-  // Skip image syntax ![alt](src) only? No: image syntax in markdown also references files,
-  // but standard [label](href) (and ![alt](href)) both match `!?\[[^\]]*\]\(([^)]+)\)`.
-  const mdLinkRe = /!?\[[^\]\n]*\]\(\s*(?:<([^>\n]+)>|([^\s)\n]+))(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\s*\)/g;
-  let linkMatch: RegExpExecArray | null;
-  while ((linkMatch = mdLinkRe.exec(cleaned)) !== null) {
-    const start = linkMatch.index;
-    const end = start + linkMatch[0].length;
-    if (overlapsAny(start, end, maskedSpans)) continue;
-    maskedSpans.push({ start, end });
-
-    const href = (linkMatch[1] ?? linkMatch[2] ?? "").trim();
-    const parsed = parseProjectFileLink(href, projectPath);
+  // 2. O(n) explicit Markdown link scan.
+  const { spans: linkSpansRaw, links: mdLinks } = scanMarkdownLinks(
+    cleaned,
+    codeSpans
+  );
+  for (const item of mdLinks) {
+    const parsed = parseProjectFileLink(item.href, projectPath);
     if (!parsed) continue;
     if (isLikelySensitiveFilePath(parsed.path)) continue;
     if (!isAbsoluteFilePath(parsed.path) && !allowRelative) continue;
-    candidates.push({ offset: start, link: parsed });
+    candidates.push({ offset: item.start, link: parsed });
   }
 
-  // 3. Mask external URLs so bare path regex never matches URL path segments.
-  let urlMatch: RegExpExecArray | null;
-  URL_SPAN_RE.lastIndex = 0;
-  while ((urlMatch = URL_SPAN_RE.exec(cleaned)) !== null) {
-    const start = urlMatch.index;
-    const end = start + urlMatch[0].length;
-    if (!overlapsAny(start, end, maskedSpans)) {
-      maskedSpans.push({ start, end });
+  // Merge all masked spans (inline code + Markdown links) for O(n) two-pointer bare-path scan.
+  const maskedSpans = mergeSpans([...codeSpans, ...linkSpansRaw]);
+
+  // 3. O(n) single-pass delimiter scan for bare paths containing '/' or '\'.
+  let spanIdx = 0;
+  let idx = 0;
+  const n = cleaned.length;
+  while (idx < n) {
+    // Advance past any masked spans before idx.
+    while (spanIdx < maskedSpans.length && maskedSpans[spanIdx].end <= idx) {
+      spanIdx++;
     }
-  }
-
-  // 4. Scan bare paths containing path separators outside all masked spans.
-  BARE_PATH_CANDIDATE_RE.lastIndex = 0;
-  let bareMatch: RegExpExecArray | null;
-  while ((bareMatch = BARE_PATH_CANDIDATE_RE.exec(cleaned)) !== null) {
-    const start = bareMatch.index;
-    const end = start + bareMatch[0].length;
-    if (overlapsAny(start, end, maskedSpans)) continue;
-    if (start > 0 && BARE_PATH_PRECEDING_FORBIDDEN_RE.test(cleaned[start - 1])) {
+    if (spanIdx < maskedSpans.length && idx >= maskedSpans[spanIdx].start) {
+      idx = maskedSpans[spanIdx].end;
       continue;
     }
-    const token = trimBarePathToken(bareMatch[0]);
+
+    if (BARE_HARD_DELIM_CHARS.has(cleaned[idx])) {
+      idx++;
+      continue;
+    }
+
+    const tokenStart = idx;
+    const stopAt =
+      spanIdx < maskedSpans.length ? maskedSpans[spanIdx].start : n;
+    let sawSep = false;
+    while (idx < stopAt && !BARE_HARD_DELIM_CHARS.has(cleaned[idx])) {
+      const c = cleaned.charCodeAt(idx);
+      if (c === 0x2f /* '/' */ || c === 0x5c /* '\\' */) {
+        sawSep = true;
+      }
+      idx++;
+    }
+
+    if (!sawSep) continue;
+    // Fast skip for huge unbroken non-space tokens (e.g. 100KB repeated '/').
+    if (idx - tokenStart > MAX_INLINE_TOKEN_CHARS + 32) continue;
+
+    let token = trimTrailingBarePunct(cleaned.slice(tokenStart, idx));
     if (!token || !hasPathSeparator(token)) continue;
+
+    // Skip external URLs quickly before attempting attached CJK prefix stripping.
+    if (
+      BLOCKED_SCHEMES_RE.test(token) ||
+      (ANY_AUTHORITY_SCHEME_RE.test(token) && !FILE_SCHEME_RE.test(token))
+    ) {
+      continue;
+    }
+
+    token = stripAttachedNonAsciiPrefix(token);
+    if (!token || !hasPathSeparator(token)) continue;
+    if (token.length > MAX_INLINE_TOKEN_CHARS) continue;
+
+    // Reject tokens that begin with an ASCII word+colon that isn't a Windows drive or file://
+    // (already checked inside parseInlineCodeFileLink, plus verify colon-prefixed CJK like `路径:src/a.ts`).
+    const colonIdx = token.indexOf(":");
+    if (
+      colonIdx > 0 &&
+      !(colonIdx === 1 && isAsciiLetter(token.charCodeAt(0)) && (token[2] === "/" || token[2] === "\\")) &&
+      !FILE_SCHEME_RE.test(token) &&
+      !isAsciiDigit(token.charCodeAt(colonIdx + 1))
+    ) {
+      continue;
+    }
+
     const parsed = parseInlineCodeFileLink(token, projectPath, opts);
     if (!parsed) continue;
-    candidates.push({ offset: start, link: parsed });
+    candidates.push({ offset: tokenStart, link: parsed });
   }
 
-  // 5. Sort by document offset and deduplicate preserving first appearance
-  //    (upgrading a no-line reference when a later occurrence includes line numbers).
+  // 4. Sort by document offset and deduplicate preserving first appearance
+  //    (upgrading a no-line reference when a later occurrence includes line numbers),
+  //    capped at maxRefs.
   candidates.sort((a, b) => a.offset - b.offset);
 
   const out: ExtractedFileReference[] = [];
@@ -884,6 +1205,9 @@ export function extractMessageFileReferences(
           link: cand.link,
         };
       }
+      continue;
+    }
+    if (out.length >= maxRefs) {
       continue;
     }
 
