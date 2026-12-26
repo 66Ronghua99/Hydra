@@ -663,3 +663,168 @@ func (s *stubRestarterErr) RestartCapability(active int) protocol.AgentRestartCa
 func (s *stubRestarterErr) ScheduleServiceRestart(context.Context, updater.ServiceRestartParams) (*updater.ServiceRestartResult, error) {
 	return nil, s.err
 }
+
+func TestResolveWindowsNPMDirectTargetContainmentAndSymlinkRejection(t *testing.T) {
+	// 1. Unsafe Windows path syntax rejected zero-syscall.
+	for _, bad := range []string{
+		`\\evil-server\share\npm.cmd`,
+		`C:\Node\npm.cmd:ads`,
+		`C:\Node\npm.sh`,
+		`C:\Node\npm.cmd` + "\x00",
+	} {
+		if _, _, err := resolveWindowsNPMDirectTarget(bad); err == nil {
+			t.Fatalf("expected resolveWindowsNPMDirectTarget(%q) to fail", bad)
+		}
+	}
+
+	if goruntime.GOOS == "windows" {
+		t.Skip("symlink fixture uses POSIX os.Symlink")
+	}
+
+	// 2. Clean layout inside a single directory succeeds.
+	makeCleanNodeDir := func(t *testing.T) (dir, npmCmd, outsideDir string) {
+		t.Helper()
+		base := t.TempDir()
+		dir = filepath.Join(base, "nodejs")
+		outsideDir = filepath.Join(base, "outside")
+		binDir := filepath.Join(dir, "node_modules", "npm", "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		npmCmd = filepath.Join(dir, "npm.cmd")
+		if err := os.WriteFile(npmCmd, []byte("@echo off\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "node.exe"), []byte("MZ"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(binDir, "npm-cli.js"), []byte("// npm"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return dir, npmCmd, outsideDir
+	}
+
+	dir, npmCmd, _ := makeCleanNodeDir(t)
+	evalDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotNode, gotCLI, err := resolveWindowsNPMDirectTargetForOS(npmCmd, goruntime.GOOS)
+	if err != nil {
+		t.Fatalf("expected clean npm layout to resolve, got err=%v", err)
+	}
+	if gotNode != filepath.Join(evalDir, "node.exe") || gotCLI != filepath.Join(evalDir, "node_modules", "npm", "bin", "npm-cli.js") {
+		t.Fatalf("unexpected resolved targets: node=%q cli=%q", gotNode, gotCLI)
+	}
+
+	// 3. Symlinked node.exe escaping directory is rejected.
+	t.Run("node.exe symlink rejected", func(t *testing.T) {
+		d, cmdPath, outside := makeCleanNodeDir(t)
+		evilNode := filepath.Join(outside, "evil-node.exe")
+		_ = os.WriteFile(evilNode, []byte("MZ"), 0o755)
+		_ = os.Remove(filepath.Join(d, "node.exe"))
+		if err := os.Symlink(evilNode, filepath.Join(d, "node.exe")); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := resolveWindowsNPMDirectTargetForOS(cmdPath, goruntime.GOOS); err == nil {
+			t.Fatalf("expected symlinked node.exe to be rejected")
+		}
+	})
+
+	// 4. Symlinked node_modules parent dir escaping directory is rejected.
+	t.Run("node_modules symlink rejected", func(t *testing.T) {
+		d, cmdPath, outside := makeCleanNodeDir(t)
+		evilNM := filepath.Join(outside, "nm")
+		_ = os.MkdirAll(filepath.Join(evilNM, "npm", "bin"), 0o755)
+		_ = os.WriteFile(filepath.Join(evilNM, "npm", "bin", "npm-cli.js"), []byte("// evil"), 0o644)
+		_ = os.RemoveAll(filepath.Join(d, "node_modules"))
+		if err := os.Symlink(evilNM, filepath.Join(d, "node_modules")); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := resolveWindowsNPMDirectTargetForOS(cmdPath, goruntime.GOOS); err == nil {
+			t.Fatalf("expected symlinked node_modules to be rejected")
+		}
+	})
+
+	// 5. Symlinked node_modules/npm/bin dir escaping directory is rejected.
+	t.Run("npm bin symlink rejected", func(t *testing.T) {
+		d, cmdPath, outside := makeCleanNodeDir(t)
+		evilBin := filepath.Join(outside, "bin")
+		_ = os.MkdirAll(evilBin, 0o755)
+		_ = os.WriteFile(filepath.Join(evilBin, "npm-cli.js"), []byte("// evil"), 0o644)
+		_ = os.RemoveAll(filepath.Join(d, "node_modules", "npm", "bin"))
+		if err := os.Symlink(evilBin, filepath.Join(d, "node_modules", "npm", "bin")); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := resolveWindowsNPMDirectTargetForOS(cmdPath, goruntime.GOOS); err == nil {
+			t.Fatalf("expected symlinked node_modules/npm/bin to be rejected")
+		}
+	})
+
+	// 6. Symlinked npm-cli.js file escaping directory is rejected.
+	t.Run("npm-cli.js symlink rejected", func(t *testing.T) {
+		d, cmdPath, outside := makeCleanNodeDir(t)
+		evilJS := filepath.Join(outside, "evil.js")
+		_ = os.WriteFile(evilJS, []byte("// evil"), 0o644)
+		targetJS := filepath.Join(d, "node_modules", "npm", "bin", "npm-cli.js")
+		_ = os.Remove(targetJS)
+		if err := os.Symlink(evilJS, targetJS); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := resolveWindowsNPMDirectTargetForOS(cmdPath, goruntime.GOOS); err == nil {
+			t.Fatalf("expected symlinked npm-cli.js to be rejected")
+		}
+	})
+}
+
+func TestCLIInstallRedactionChunkBoundaryAndPercentEncoding(t *testing.T) {
+	// 1. Space & special char password (%20 PathEscape, + QueryEscape, u.User.String, and generic URL fallback).
+	rawProxy := "http://alice:my%20secret%2Fpass@127.0.0.1:7890"
+	sample := strings.Join([]string{
+		"direct: my secret/pass",
+		"pathEsc: my%20secret%2Fpass",
+		"queryEsc: my+secret%2Fpass",
+		"userInfo: alice:my%20secret%2Fpass",
+		"otherProxy: socks5h://bob:OtherSecret42@10.0.0.5:1080/path",
+	}, "\n")
+	redacted := redactInstallText(sample, rawProxy)
+	for _, secret := range []string{"my secret/pass", "my%20secret%2Fpass", "my+secret%2Fpass", "OtherSecret42"} {
+		if strings.Contains(redacted, secret) {
+			t.Fatalf("secret %q leaked after redactInstallText:\n%s", secret, redacted)
+		}
+	}
+	if !strings.Contains(redacted, "socks5h://***:***@10.0.0.5:1080/path") {
+		t.Fatalf("expected generic proxy fallback redaction, got:\n%s", redacted)
+	}
+
+	// 2. Credential split right across the 8192-byte readInstallLineChunk boundary.
+	mgr := NewCLIInstallManager(CLIInstallManagerOptions{
+		MachineID:    "m-redact",
+		EmitThrottle: time.Hour,
+	})
+	defer mgr.Shutdown()
+
+	splitProxy := "http://alice:BoundarySecret99@127.0.0.1:7890"
+	job := &activeCLIInstallJob{
+		snapshot: protocol.CLIInstallJobSnapshot{
+			JobID:  "cli-inst-boundary",
+			Status: "running",
+		},
+		rawProxyURL: splitProxy,
+	}
+	// Place "BoundarySecret99" so bytes 0..7 land at the end of chunk 1 (8192B)
+	// and bytes 8..15 land at the start of chunk 2.
+	prefix := strings.Repeat("A", 8192-len("http://alice:Boundary"))
+	streamInput := prefix + splitProxy + " trailing-ok\n"
+	mgr.streamInstallOutput(job, strings.NewReader(streamInput))
+
+	if strings.Contains(job.snapshot.LogTail, "BoundarySecret99") || strings.Contains(job.snapshot.LogTail, "Boundary") && strings.Contains(job.snapshot.LogTail, "Secret99") {
+		t.Fatalf("credential split across 8 KiB chunk boundary leaked into LogTail: %q", job.snapshot.LogTail[len(job.snapshot.LogTail)-120:])
+	}
+	if !strings.Contains(job.snapshot.LogTail, "trailing-ok") {
+		t.Fatalf("expected trailing non-secret output preserved, got tail=%q", job.snapshot.LogTail[max(0, len(job.snapshot.LogTail)-80):])
+	}
+}

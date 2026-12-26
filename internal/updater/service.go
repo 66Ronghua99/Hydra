@@ -112,7 +112,7 @@ func IsServiceControlBlockedBySandbox() (bool, string) {
 	}
 	tempDirs := []string{os.TempDir()}
 	if runtime.GOOS != "windows" {
-		tempDirs = append(tempDirs, "/tmp", "/var/tmp")
+		tempDirs = append(tempDirs, "/tmp", "/var/tmp", "/private/tmp", "/private/var/tmp")
 	}
 	return isServiceControlBlockedBySandboxWith(noCtl, homeEnv, osUserHome, tempDirs, runtime.GOOS)
 }
@@ -123,7 +123,7 @@ func isServiceControlBlockedBySandboxWith(noCtlEnv, homeEnv, osUserHome string, 
 	}
 	homeTrim := strings.TrimSpace(homeEnv)
 	if homeTrim == "" {
-		return false, ""
+		return true, "service control blocked: HOME environment variable is empty"
 	}
 	homeCandidates := sandboxPathForms(homeTrim, goos)
 	for _, rawTemp := range tempDirs {
@@ -141,12 +141,13 @@ func isServiceControlBlockedBySandboxWith(noCtlEnv, homeEnv, osUserHome string, 
 		}
 	}
 	userHomeTrim := strings.TrimSpace(osUserHome)
-	if userHomeTrim != "" {
-		canonHome := canonicalSandboxPath(homeTrim, goos)
-		canonUserHome := canonicalSandboxPath(userHomeTrim, goos)
-		if canonHome != canonUserHome {
-			return true, "service control blocked: HOME does not match OS user home directory"
-		}
+	if userHomeTrim == "" {
+		return true, "service control blocked: could not resolve OS user home directory"
+	}
+	canonHome := canonicalSandboxPath(homeTrim, goos)
+	canonUserHome := canonicalSandboxPath(userHomeTrim, goos)
+	if canonHome != canonUserHome {
+		return true, "service control blocked: HOME does not match OS user home directory"
 	}
 	return false, ""
 }
@@ -382,9 +383,9 @@ restore_backup() {
 restore_config_backup() {
   local src="$1"
   local dst="$2"
-  [[ -n "${src}" && -n "${dst}" && -f "${src}" ]] || return 1
+  [[ -n "${src}" && -n "${dst}" && -f "${src}" && ! -L "${src}" && ! -L "${dst}" ]] || return 1
   local tmp="${dst}.rollback.$$"
-  if cp -pf "${src}" "${tmp}" && chmod 0600 "${tmp}" && mv -f "${tmp}" "${dst}"; then
+  if (umask 077 && rm -f "${tmp}" && cp -p "${src}" "${tmp}" && chmod 0600 "${tmp}") && mv -f "${tmp}" "${dst}"; then
     return 0
   fi
   rm -f "${tmp}"
@@ -634,9 +635,9 @@ restore_backup() {
 restore_config_backup() {
   local src="$1"
   local dst="$2"
-  [[ -n "${src}" && -n "${dst}" && -f "${src}" ]] || return 1
+  [[ -n "${src}" && -n "${dst}" && -f "${src}" && ! -L "${src}" && ! -L "${dst}" ]] || return 1
   local tmp="${dst}.rollback.$$"
-  if cp -pf "${src}" "${tmp}" && chmod 0600 "${tmp}" && mv -f "${tmp}" "${dst}"; then
+  if (umask 077 && rm -f "${tmp}" && cp -p "${src}" "${tmp}" && chmod 0600 "${tmp}") && mv -f "${tmp}" "${dst}"; then
     return 0
   fi
   rm -f "${tmp}"

@@ -13,7 +13,7 @@ import (
 )
 
 func TestIsServiceControlBlockedBySandboxWith(t *testing.T) {
-	tempDirs := []string{"/tmp", "/var/tmp", "/private/var/folders/xx/T"}
+	tempDirs := []string{"/tmp", "/var/tmp", "/private/tmp", "/private/var/tmp", "/private/var/folders/xx/T"}
 
 	cases := []struct {
 		name        string
@@ -34,9 +34,36 @@ func TestIsServiceControlBlockedBySandboxWith(t *testing.T) {
 			wantSubstr:  "HYDRA_NO_SERVICE_CTL=1",
 		},
 		{
+			name:        "empty HOME fails closed",
+			noCtl:       "",
+			homeEnv:     "",
+			osUserHome:  "/Users/alice",
+			goos:        "darwin",
+			wantBlocked: true,
+			wantSubstr:  "HOME environment variable is empty",
+		},
+		{
+			name:        "empty osUserHome fails closed",
+			noCtl:       "",
+			homeEnv:     "/Users/alice",
+			osUserHome:  "",
+			goos:        "darwin",
+			wantBlocked: true,
+			wantSubstr:  "could not resolve OS user home",
+		},
+		{
 			name:        "HOME under /tmp blocks",
 			noCtl:       "",
 			homeEnv:     "/tmp/hqa-1234",
+			osUserHome:  "/Users/alice",
+			goos:        "darwin",
+			wantBlocked: true,
+			wantSubstr:  "temporary sandbox",
+		},
+		{
+			name:        "HOME under /private/tmp blocks",
+			noCtl:       "",
+			homeEnv:     "/private/tmp/hqa-5678",
 			osUserHome:  "/Users/alice",
 			goos:        "darwin",
 			wantBlocked: true,
@@ -260,6 +287,8 @@ func TestRestartScriptsIncludePreserveDetachedAnd0600ConfigRollback(t *testing.T
 				"CONFIG_PATH='/home/alice/.hydra/config.yaml'",
 				"CONFIG_BACKUP_PATH='/home/alice/.hydra/config.yaml.bak'",
 				"restore_config_backup()",
+				`! -L "${src}" && ! -L "${dst}"`,
+				"umask 077",
 				"chmod 0600",
 				`restore_config_backup "${CONFIG_BACKUP_PATH}" "${CONFIG_PATH}"`,
 			} {

@@ -25,6 +25,7 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/agent/fspolicy"
 	"github.com/66Ronghua99/Hydra/internal/agent/guard"
 	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
+	"github.com/66Ronghua99/Hydra/internal/fssec"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 	"github.com/66Ronghua99/Hydra/internal/updater"
 )
@@ -39,7 +40,10 @@ const (
 	cliInstallEmitThrottle   = 250 * time.Millisecond
 )
 
-var ansiEscapeRE = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[@-Z\\-_]`)
+var (
+	ansiEscapeRE         = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[@-Z\\-_]`)
+	proxyCredsFallbackRE = regexp.MustCompile(`(?i)(https?|socks5h?)://[^:@\s/]+:[^@\s/]+@`)
+)
 
 // CLIInstallManagerOptions configures read-only CLI health/prereq detection and
 // controlled, shell-free, proxy-aware package installation.
@@ -955,11 +959,12 @@ func (m *CLIInstallManager) streamInstallOutput(job *activeCLIInstallJob, r io.R
 			cleaned := sanitizeInstallChunk(chunk, job.rawProxyURL)
 			if cleaned != "" {
 				m.mu.Lock()
-				job.snapshot.LogTail, job.snapshot.LogTruncated = appendLogTail(
+				job.snapshot.LogTail, job.snapshot.LogTruncated = appendAndRedactLogTail(
 					job.snapshot.LogTail,
 					cleaned,
 					job.snapshot.LogTruncated,
 					cliInstallLogMaxBytes,
+					job.rawProxyURL,
 				)
 				job.snapshot.UpdatedAt = m.now().Unix()
 				m.mu.Unlock()
@@ -1012,17 +1017,44 @@ func redactInstallText(text, rawProxyURL string) string {
 	}
 	out := redactSecretFromText(text, rawProxyURL)
 	trimmed := strings.TrimSpace(rawProxyURL)
-	if trimmed == "" {
-		return out
-	}
-	if u, err := url.Parse(trimmed); err == nil && u.User != nil {
-		if pass, ok := u.User.Password(); ok && pass != "" {
-			if esc := url.QueryEscape(pass); esc != "" && esc != pass {
-				out = strings.ReplaceAll(out, esc, "***")
+	if trimmed != "" {
+		if u, err := url.Parse(trimmed); err == nil && u.User != nil {
+			if userInfo := u.User.String(); userInfo != "" && strings.Contains(userInfo, ":") {
+				out = strings.ReplaceAll(out, userInfo, "***:***")
+			}
+			if pass, ok := u.User.Password(); ok && pass != "" {
+				out = strings.ReplaceAll(out, pass, "***")
+				if qEsc := url.QueryEscape(pass); qEsc != "" && qEsc != pass {
+					out = strings.ReplaceAll(out, qEsc, "***")
+				}
+				if pEsc := url.PathEscape(pass); pEsc != "" && pEsc != pass {
+					out = strings.ReplaceAll(out, pEsc, "***")
+				}
 			}
 		}
 	}
-	return out
+	return proxyCredsFallbackRE.ReplaceAllString(out, "${1}://***:***@")
+}
+
+func appendAndRedactLogTail(existing, addition string, alreadyTruncated bool, maxBytes int, rawProxyURL string) (string, bool) {
+	// Only the seam spanning the end of existing + addition can reassemble a
+	// credential split across chunk boundaries. Redacting just that bounded
+	// overlap keeps streaming O(N) even at 64 KiB under heavy output.
+	overlap := 512
+	if need := len(rawProxyURL)*3 + 128; need > overlap {
+		overlap = need
+	}
+	if len(existing) <= overlap {
+		merged := redactInstallText(existing+addition, rawProxyURL)
+		return appendLogTail("", merged, alreadyTruncated, maxBytes)
+	}
+	cut := len(existing) - overlap
+	for cut > 0 && !utf8.RuneStart(existing[cut]) {
+		cut--
+	}
+	prefix := existing[:cut]
+	seam := redactInstallText(existing[cut:]+addition, rawProxyURL)
+	return appendLogTail(prefix, seam, alreadyTruncated, maxBytes)
 }
 
 func appendLogTail(existing, addition string, alreadyTruncated bool, maxBytes int) (string, bool) {
@@ -1044,7 +1076,7 @@ func (m *CLIInstallManager) finishInstallJob(job *activeCLIInstallJob, status st
 	var resolvedPath, version string
 	var needsPin bool
 	if status == "succeeded" {
-		probeCtx, cancel := context.WithTimeout(context.Background(), m.versionTimeout+2*time.Second)
+		probeCtx, cancel := context.WithTimeout(m.baseCtx, m.versionTimeout+2*time.Second)
 		resolvedPath, version, needsPin = m.probeSingleCLI(probeCtx, job.snapshot.CLI)
 		cancel()
 	}
@@ -1103,24 +1135,151 @@ func formatCLIInstallAuditDetail(cli, action string, usedProxy bool, redactedPro
 
 // prepareDirectToolCommand invokes bin directly with ZERO shell (no sh -c / cmd /c).
 // On Windows, if bin is npm.cmd, it resolves sibling node.exe + npm-cli.js directly
-// so npm runs natively without cmd.exe.
+// with strict symlink/reparse and containment validation and fails closed on error
+// (never falling back to cmd.exe).
 func prepareDirectToolCommand(ctx context.Context, bin string, args []string) (*exec.Cmd, error) {
 	if goruntime.GOOS == "windows" && strings.EqualFold(filepath.Base(bin), "npm.cmd") {
-		dir := filepath.Dir(bin)
-		nodeExe := filepath.Join(dir, "node.exe")
-		npmCLI := filepath.Join(dir, "node_modules", "npm", "bin", "npm-cli.js")
-		if procutil.ValidateWindowsBinaryPath(nodeExe) == nil {
-			if nInfo, nErr := os.Stat(nodeExe); nErr == nil && nInfo.Mode().IsRegular() {
-				if sInfo, sErr := os.Stat(npmCLI); sErr == nil && sInfo.Mode().IsRegular() {
-					cmdArgs := append([]string{npmCLI}, args...)
-					cmd := exec.CommandContext(ctx, nodeExe, cmdArgs...)
-					procutil.ConfigureNoWindow(cmd)
-					return cmd, nil
-				}
-			}
+		nodeExe, npmCLI, err := resolveWindowsNPMDirectTarget(bin)
+		if err != nil {
+			return nil, err
 		}
+		cmdArgs := append([]string{npmCLI}, args...)
+		cmd := exec.CommandContext(ctx, nodeExe, cmdArgs...)
+		procutil.ConfigureNoWindow(cmd)
+		return cmd, nil
 	}
 	return procutil.PrepareCommandContext(ctx, bin, args, procutil.LaunchOptions{AllowCmdFallback: false})
+}
+
+// resolveWindowsNPMDirectTarget validates a Windows npm.cmd path and resolves its
+// sibling node.exe and node_modules/npm/bin/npm-cli.js targets with zero-symlink/reparse
+// traversal and strict containment inside npm.cmd's canonical directory.
+func resolveWindowsNPMDirectTarget(bin string) (nodeExe string, npmCLI string, err error) {
+	return resolveWindowsNPMDirectTargetForOS(bin, "windows")
+}
+
+func resolveWindowsNPMDirectTargetForOS(bin, goos string) (string, string, error) {
+	trimmed := strings.TrimSpace(bin)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\x00\r\n") {
+		return "", "", fmt.Errorf("invalid npm.cmd path")
+	}
+	validateBinPath := func(p string) error {
+		if goos == "windows" {
+			return procutil.ValidateWindowsBinaryPath(p)
+		}
+		if !filepath.IsAbs(p) {
+			return fmt.Errorf("path %q must be absolute", p)
+		}
+		return fssec.ValidateHostPathSyntax(p)
+	}
+	validateFilePath := func(p string) error {
+		if goos == "windows" {
+			return fssec.ValidateWindowsPathSyntax(p)
+		}
+		if !filepath.IsAbs(p) {
+			return fmt.Errorf("path %q must be absolute", p)
+		}
+		return fssec.ValidateHostPathSyntax(p)
+	}
+
+	if err := validateBinPath(trimmed); err != nil {
+		return "", "", fmt.Errorf("unsafe npm.cmd path: %w", err)
+	}
+	resolvedBin, err := filepath.EvalSymlinks(trimmed)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve npm.cmd path: %w", err)
+	}
+	resolvedBin = filepath.Clean(resolvedBin)
+	if err := validateBinPath(resolvedBin); err != nil {
+		return "", "", fmt.Errorf("unsafe resolved npm.cmd path: %w", err)
+	}
+	binInfo, err := os.Lstat(resolvedBin)
+	if err != nil || fssec.IsReparseOrSymlink(binInfo) || !binInfo.Mode().IsRegular() {
+		return "", "", fmt.Errorf("resolved npm.cmd is not a regular file")
+	}
+	dir := filepath.Dir(resolvedBin)
+
+	// 1. Validate sibling node.exe (Lstat regular + non-symlink/reparse + EvalSymlinks containment).
+	nodeExe := filepath.Join(dir, "node.exe")
+	if err := validateBinPath(nodeExe); err != nil {
+		return "", "", fmt.Errorf("unsafe node.exe path: %w", err)
+	}
+	nInfo, err := os.Lstat(nodeExe)
+	if err != nil {
+		return "", "", fmt.Errorf("stat node.exe: %w", err)
+	}
+	if fssec.IsReparseOrSymlink(nInfo) || !nInfo.Mode().IsRegular() {
+		return "", "", fmt.Errorf("node.exe must be a regular non-symlink file")
+	}
+	resolvedNode, err := filepath.EvalSymlinks(nodeExe)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve node.exe: %w", err)
+	}
+	resolvedNode = filepath.Clean(resolvedNode)
+	if err := validateBinPath(resolvedNode); err != nil {
+		return "", "", fmt.Errorf("unsafe resolved node.exe path: %w", err)
+	}
+	if !isPathStrictlyContainedInDir(resolvedNode, dir, goos) {
+		return "", "", fmt.Errorf("node.exe escapes npm directory")
+	}
+
+	// 2. Validate every parent directory along node_modules/npm/bin against symlink/reparse points.
+	curDir := dir
+	for _, seg := range []string{"node_modules", "npm", "bin"} {
+		curDir = filepath.Join(curDir, seg)
+		if err := validateFilePath(curDir); err != nil {
+			return "", "", fmt.Errorf("unsafe npm directory %s: %w", seg, err)
+		}
+		dInfo, err := os.Lstat(curDir)
+		if err != nil {
+			return "", "", fmt.Errorf("stat npm directory %s: %w", seg, err)
+		}
+		if fssec.IsReparseOrSymlink(dInfo) || !dInfo.IsDir() {
+			return "", "", fmt.Errorf("npm directory %s must be a non-symlink directory", seg)
+		}
+	}
+
+	// 3. Validate npm-cli.js (syntax + Lstat regular + non-symlink/reparse + EvalSymlinks containment).
+	npmCLI := filepath.Join(curDir, "npm-cli.js")
+	if err := validateFilePath(npmCLI); err != nil {
+		return "", "", fmt.Errorf("unsafe npm-cli.js path: %w", err)
+	}
+	sInfo, err := os.Lstat(npmCLI)
+	if err != nil {
+		return "", "", fmt.Errorf("stat npm-cli.js: %w", err)
+	}
+	if fssec.IsReparseOrSymlink(sInfo) || !sInfo.Mode().IsRegular() {
+		return "", "", fmt.Errorf("npm-cli.js must be a regular non-symlink file")
+	}
+	resolvedCLI, err := filepath.EvalSymlinks(npmCLI)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve npm-cli.js: %w", err)
+	}
+	resolvedCLI = filepath.Clean(resolvedCLI)
+	if err := validateFilePath(resolvedCLI); err != nil {
+		return "", "", fmt.Errorf("unsafe resolved npm-cli.js path: %w", err)
+	}
+	if !isPathStrictlyContainedInDir(resolvedCLI, dir, goos) {
+		return "", "", fmt.Errorf("npm-cli.js escapes npm directory")
+	}
+
+	return resolvedNode, resolvedCLI, nil
+}
+
+func isPathStrictlyContainedInDir(target, dir, goos string) bool {
+	norm := func(p string) string {
+		s := filepath.ToSlash(filepath.Clean(p))
+		if goos == "windows" || goos == "darwin" {
+			s = strings.ToLower(s)
+		}
+		return strings.TrimRight(s, "/")
+	}
+	nTarget := norm(target)
+	nDir := norm(dir)
+	if nTarget == "" || nDir == "" || nTarget == nDir {
+		return false
+	}
+	return strings.HasPrefix(nTarget, nDir+"/")
 }
 
 func newCLIInstallJobID() string {
