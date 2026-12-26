@@ -23,6 +23,10 @@ import {
 } from "@hydra/protocol";
 import { isCoworkerOrWorkroomEvent } from "../../hooks/useFleetSync.js";
 import { CoworkerProfileDrawer } from "./CoworkerProfileDrawer.js";
+import { CoworkerProfileEditorForm } from "./CoworkerProfileEditorForm.js";
+import { CoworkerProfileTransferMenu } from "./CoworkerProfileTransferMenu.js";
+import { CoworkerProfileTrustPanels } from "./CoworkerProfileTrustPanels.js";
+import { CoworkerSetupCloseGuardModal } from "./CoworkerSetupCloseGuardModal.js";
 import {
   CoworkerSetupChatPanel,
   isSetupChatBlockedByUntrusted,
@@ -165,6 +169,13 @@ afterEach(() => {
   resetHarness();
 });
 
+const STATELESS_DRAWER_SUBPANELS = new Set<unknown>([
+  CoworkerProfileEditorForm,
+  CoworkerProfileTransferMenu,
+  CoworkerProfileTrustPanels,
+  CoworkerSetupCloseGuardModal,
+]);
+
 function findElements(
   node: React.ReactNode,
   pred: (el: React.ReactElement<Record<string, unknown>>) => boolean
@@ -178,6 +189,10 @@ function findElements(
     if (!React.isValidElement(n)) return;
     const el = n as React.ReactElement<Record<string, unknown>>;
     if (pred(el)) out.push(el);
+    if (typeof el.type === "function" && STATELESS_DRAWER_SUBPANELS.has(el.type)) {
+      walk((el.type as (props: Record<string, unknown>) => React.ReactNode)(el.props));
+      return;
+    }
     walk(el.props.children as React.ReactNode);
   };
   walk(node);
