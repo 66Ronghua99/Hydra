@@ -318,13 +318,32 @@ func (r *Roster) loadCoworkerLocked(normScope, id, dir string) (protocol.Coworke
 		return protocol.CoworkerDetail{}, fmt.Errorf("read %s: %w", coworkerMemoryFile, err)
 	}
 
-	configHash := ComputeConfigHash(yamlBytes, soulBytes)
-	trustStatus, err := r.evaluateTrustLocked(normScope, id, configHash)
-	if err != nil {
-		return protocol.CoworkerDetail{}, err
+	privateSkills, skillHashFiles, skillErr := scanCoworkerSkillsDir(dir)
+	var (
+		configHash      string
+		trustStatus     string
+		validationError string
+	)
+	if skillErr != nil {
+		// Fail closed: mark the coworker untrusted with validation_error rather than
+		// crashing roster discovery or detail inspection.
+		privateSkills = nil
+		trustStatus = TrustStatusUntrusted
+		validationError = skillErr.Error()
+	} else {
+		configHash = ComputeConfigHashWithSkills(yamlBytes, soulBytes, skillHashFiles)
+		trustStatus, err = r.evaluateTrustLocked(normScope, id, configHash)
+		if err != nil {
+			return protocol.CoworkerDetail{}, err
+		}
 	}
 
 	updatedAt := maxModTime(yamlPath, soulPath, memoryPath)
+	for _, sk := range privateSkills {
+		if sk.UpdatedAt > updatedAt {
+			updatedAt = sk.UpdatedAt
+		}
+	}
 	skills := make([]string, len(cfg.Skills))
 	copy(skills, cfg.Skills)
 
@@ -345,11 +364,13 @@ func (r *Roster) loadCoworkerLocked(normScope, id, dir string) (protocol.Coworke
 		Permissions: protocol.CoworkerPermissionsSpec{
 			CLIPermission: perm,
 		},
-		Skills:      skills,
-		TrustStatus: trustStatus,
-		ConfigHash:  configHash,
-		SoulPreview: SoulPreview(string(soulBytes)),
-		UpdatedAt:   updatedAt,
+		Skills:            skills,
+		TrustStatus:       trustStatus,
+		ConfigHash:        configHash,
+		ValidationError:   validationError,
+		SoulPreview:       SoulPreview(string(soulBytes)),
+		PrivateSkillCount: len(privateSkills),
+		UpdatedAt:         updatedAt,
 	}
 
 	return protocol.CoworkerDetail{
@@ -615,6 +636,9 @@ func (r *Roster) Trust(scopeRoot, id, expectedHash string, trusted bool) (protoc
 		return protocol.CoworkerSummary{}, err
 	}
 	if trusted {
+		if detail.Summary.ValidationError != "" {
+			return protocol.CoworkerSummary{}, fmt.Errorf("%w: cannot trust coworker with validation error: %s", ErrInvalidInput, detail.Summary.ValidationError)
+		}
 		trimmedHash := strings.TrimSpace(expectedHash)
 		if trimmedHash == "" {
 			return protocol.CoworkerSummary{}, fmt.Errorf("%w: config_hash is required when granting trust", ErrInvalidInput)

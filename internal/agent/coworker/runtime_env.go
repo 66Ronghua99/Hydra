@@ -512,6 +512,7 @@ func computeInternalRoots(globalDir string) []string {
 	roots := []string{
 		filepath.Join(cleanGlobal, "workrooms"),
 		filepath.Join(cleanGlobal, workroomWorktreesDirName),
+		filepath.Join(cleanGlobal, "coworkers"),
 	}
 	if eval, err := filepath.EvalSymlinks(cleanGlobal); err == nil {
 		resolvedGlobal := filepath.Clean(eval)
@@ -519,31 +520,93 @@ func computeInternalRoots(globalDir string) []string {
 			roots = append(roots,
 				filepath.Join(resolvedGlobal, "workrooms"),
 				filepath.Join(resolvedGlobal, workroomWorktreesDirName),
+				filepath.Join(resolvedGlobal, "coworkers"),
 			)
 		}
 	}
 	return roots
 }
 
+func computeCoworkerConfigRoots(cleanGlobal string) []string {
+	if cleanGlobal == "" {
+		return nil
+	}
+	roots := []string{
+		filepath.Join(cleanGlobal, "coworkers"),
+	}
+	if eval, err := filepath.EvalSymlinks(cleanGlobal); err == nil {
+		resolvedGlobal := filepath.Clean(eval)
+		if resolvedGlobal != cleanGlobal {
+			roots = append(roots, filepath.Join(resolvedGlobal, "coworkers"))
+		}
+	}
+	return roots
+}
+
+func hasProjectCoworkersSegment(p string) bool {
+	slash := filepath.ToSlash(filepath.Clean(p))
+	return strings.Contains(slash, "/.hydra/coworkers/") || strings.HasSuffix(slash, "/.hydra/coworkers")
+}
+
 // IsInternalPath reports whether projectPath lies inside Hydra's internal Coworker
-// workspace directories (<globalDir>/workrooms/ or <globalDir>/workroom-worktrees/).
+// workspace or config directories (<globalDir>/workrooms/, <globalDir>/workroom-worktrees/,
+// <globalDir>/coworkers/, or any Project-Local <project>/.hydra/coworkers/... subtree).
+// It NEVER classifies a normal project root directory as internal.
 func (m *Manager) IsInternalPath(projectPath string) bool {
-	if m == nil || strings.TrimSpace(projectPath) == "" || len(m.internalRoots) == 0 {
+	if m == nil || strings.TrimSpace(projectPath) == "" {
 		return false
 	}
 	cleanTarget := filepath.Clean(projectPath)
+	if hasProjectCoworkersSegment(cleanTarget) {
+		return true
+	}
 	for _, root := range m.internalRoots {
 		if isPathWithin(root, cleanTarget) {
 			return true
 		}
 	}
-	// Only resolve symlinks if cleanTarget could plausibly be a symlinked alias
-	// to our globalDir (skip EvalSymlinks for normal non-symlinked project paths
-	// when cleanTarget's parent directory is clearly unrelated, or check Lstat).
 	if eval, err := filepath.EvalSymlinks(cleanTarget); err == nil {
 		resolvedTarget := filepath.Clean(eval)
 		if resolvedTarget != cleanTarget {
+			if hasProjectCoworkersSegment(resolvedTarget) {
+				return true
+			}
 			for _, root := range m.internalRoots {
+				if isPathWithin(root, resolvedTarget) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// IsCoworkerConfigPath reports whether projectPath lies strictly inside a
+// Coworker configuration directory (<globalDir>/coworkers/... or any
+// Project-Local <project>/.hydra/coworkers/... subtree), used as the working
+// directory of ephemeral 1v1 Setup Sessions. Unlike IsInternalPath, it NEVER
+// matches <globalDir>/workrooms/... or <globalDir>/workroom-worktrees/... so
+// normal Workroom member sessions keep receiving live updates and interactions.
+func (m *Manager) IsCoworkerConfigPath(projectPath string) bool {
+	if m == nil || strings.TrimSpace(projectPath) == "" {
+		return false
+	}
+	cleanTarget := filepath.Clean(projectPath)
+	if hasProjectCoworkersSegment(cleanTarget) {
+		return true
+	}
+	for _, root := range m.coworkerConfigRoots {
+		if isPathWithin(root, cleanTarget) {
+			return true
+		}
+	}
+	if eval, err := filepath.EvalSymlinks(cleanTarget); err == nil {
+		resolvedTarget := filepath.Clean(eval)
+		if resolvedTarget != cleanTarget {
+			if hasProjectCoworkersSegment(resolvedTarget) {
+				return true
+			}
+			for _, root := range m.coworkerConfigRoots {
 				if isPathWithin(root, resolvedTarget) {
 					return true
 				}

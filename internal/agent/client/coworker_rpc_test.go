@@ -212,6 +212,140 @@ func (s *stubCoworkerService) TriggerWorkroomSchedule(_ context.Context, req pro
 	}, nil
 }
 
+func (s *stubCoworkerService) ListCoworkerSkills(_ context.Context, req protocol.ListCoworkerSkillsRequest) (*protocol.ListCoworkerSkillsResponse, error) {
+	s.record("list_coworker_skills")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.ListCoworkerSkillsResponse{
+		ID:        req.ID,
+		ScopeRoot: req.ScopeRoot,
+		SkillsDir: "/tmp/skills",
+		Skills:    []protocol.CoworkerSkillSummary{{DirName: "release", Name: "release", Description: "Release checks"}},
+	}, nil
+}
+
+func (s *stubCoworkerService) GetCoworkerSkill(_ context.Context, req protocol.GetCoworkerSkillRequest) (*protocol.GetCoworkerSkillResponse, error) {
+	s.record("get_coworker_skill")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.GetCoworkerSkillResponse{
+		Skill: protocol.CoworkerSkillDetail{
+			Summary: protocol.CoworkerSkillSummary{DirName: req.SkillName, Name: req.SkillName},
+			RelPath: "SKILL.md",
+			Content: "# Skill",
+		},
+	}, nil
+}
+
+func (s *stubCoworkerService) DeleteCoworkerSkill(_ context.Context, req protocol.DeleteCoworkerSkillRequest) (*protocol.DeleteCoworkerSkillResponse, error) {
+	s.record("delete_coworker_skill")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.DeleteCoworkerSkillResponse{
+		OK:       true,
+		Coworker: protocol.CoworkerSummary{ID: req.ID, ScopeRoot: req.ScopeRoot, PrivateSkillCount: 0},
+	}, nil
+}
+
+func (s *stubCoworkerService) GetCoworkerSetupSession(_ context.Context, req protocol.GetCoworkerSetupSessionRequest) (*protocol.GetCoworkerSetupSessionResponse, error) {
+	s.record("get_coworker_setup_session")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.GetCoworkerSetupSessionResponse{
+		Active: true,
+		Session: &protocol.CoworkerSetupSessionState{
+			SetupID:    "setup-1234567890ab",
+			MachineID:  "m1",
+			CoworkerID: req.ID,
+			ScopeRoot:  req.ScopeRoot,
+			Status:     "idle",
+		},
+	}, nil
+}
+
+func (s *stubCoworkerService) StartCoworkerSetupSession(_ context.Context, req protocol.StartCoworkerSetupSessionRequest) (*protocol.StartCoworkerSetupSessionResponse, error) {
+	s.record("start_coworker_setup_session")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.StartCoworkerSetupSessionResponse{
+		OK: true,
+		Session: protocol.CoworkerSetupSessionState{
+			SetupID:    "setup-1234567890ab",
+			MachineID:  "m1",
+			CoworkerID: req.ID,
+			ScopeRoot:  req.ScopeRoot,
+			Status:     "running",
+		},
+	}, nil
+}
+
+func (s *stubCoworkerService) SendCoworkerSetupPrompt(_ context.Context, req protocol.SendCoworkerSetupPromptRequest) (*protocol.SendCoworkerSetupPromptResponse, error) {
+	s.record("send_coworker_setup_prompt")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.SendCoworkerSetupPromptResponse{
+		OK: true,
+		Session: protocol.CoworkerSetupSessionState{
+			SetupID:    "setup-1234567890ab",
+			MachineID:  "m1",
+			CoworkerID: req.ID,
+			ScopeRoot:  req.ScopeRoot,
+			Status:     "running",
+		},
+	}, nil
+}
+
+func (s *stubCoworkerService) RespondCoworkerSetupInteraction(_ context.Context, req protocol.RespondCoworkerSetupInteractionRequest) (*protocol.RespondCoworkerSetupInteractionResponse, error) {
+	s.record("respond_coworker_setup_interaction")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.RespondCoworkerSetupInteractionResponse{
+		OK: true,
+		Session: protocol.CoworkerSetupSessionState{
+			SetupID:    "setup-1234567890ab",
+			MachineID:  "m1",
+			CoworkerID: req.ID,
+			ScopeRoot:  req.ScopeRoot,
+			Status:     "running",
+		},
+	}, nil
+}
+
+func (s *stubCoworkerService) AbortCoworkerSetupTurn(_ context.Context, req protocol.AbortCoworkerSetupTurnRequest) (*protocol.AbortCoworkerSetupTurnResponse, error) {
+	s.record("abort_coworker_setup_turn")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.AbortCoworkerSetupTurnResponse{
+		OK: true,
+		Session: protocol.CoworkerSetupSessionState{
+			SetupID:    "setup-1234567890ab",
+			MachineID:  "m1",
+			CoworkerID: req.ID,
+			ScopeRoot:  req.ScopeRoot,
+			Status:     "idle",
+		},
+	}, nil
+}
+
+func (s *stubCoworkerService) CloseCoworkerSetupSession(_ context.Context, req protocol.CloseCoworkerSetupSessionRequest) (*protocol.CloseCoworkerSetupSessionResponse, error) {
+	s.record("close_coworker_setup_session")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.CloseCoworkerSetupSessionResponse{
+		OK:       true,
+		Coworker: &protocol.CoworkerSummary{ID: req.ID, ScopeRoot: req.ScopeRoot},
+	}, nil
+}
+
 func (s *stubCoworkerService) TrustCoworker(_ context.Context, req protocol.TrustCoworkerRequest) (*protocol.TrustCoworkerResponse, error) {
 	s.record("trust_coworker")
 	if s.errOverride != nil {
@@ -499,6 +633,9 @@ func TestCoworkerRPC_All4ReadAnd16SignedWrites(t *testing.T) {
 		{protocol.ActionListMemoryCandidates, protocol.ListMemoryCandidatesRequest{CoworkerID: "dev"}},
 		{protocol.ActionListMemoryRevisions, protocol.ListMemoryRevisionsRequest{TargetType: "coworker", CoworkerID: "dev"}},
 		{protocol.ActionListWorkroomSchedules, protocol.ListWorkroomSchedulesRequest{RoomID: "rm-1"}},
+		{protocol.ActionListCoworkerSkills, protocol.ListCoworkerSkillsRequest{ID: "dev"}},
+		{protocol.ActionGetCoworkerSkill, protocol.GetCoworkerSkillRequest{ID: "dev", SkillName: "release"}},
+		{protocol.ActionGetCoworkerSetupSession, protocol.GetCoworkerSetupSessionRequest{ID: "dev"}},
 	}
 	for _, rc := range readCases {
 		raw, _ := json.Marshal(rc.payload)
@@ -512,9 +649,19 @@ func TestCoworkerRPC_All4ReadAnd16SignedWrites(t *testing.T) {
 	}
 
 	// Read with outside scope_root must be rejected.
-	badScope, _ := json.Marshal(protocol.ListCoworkersRequest{ScopeRoot: outsideDir})
-	if _, rpcErr := tc.dispatch(ctx, protocol.ActionListCoworkers, badScope); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
-		t.Fatalf("expected ERR_PATH_FORBIDDEN for outside scope_root, got %+v", rpcErr)
+	for _, bad := range []struct {
+		action  string
+		payload any
+	}{
+		{protocol.ActionListCoworkers, protocol.ListCoworkersRequest{ScopeRoot: outsideDir}},
+		{protocol.ActionListCoworkerSkills, protocol.ListCoworkerSkillsRequest{ID: "dev", ScopeRoot: outsideDir}},
+		{protocol.ActionGetCoworkerSkill, protocol.GetCoworkerSkillRequest{ID: "dev", ScopeRoot: outsideDir, SkillName: "release"}},
+		{protocol.ActionGetCoworkerSetupSession, protocol.GetCoworkerSetupSessionRequest{ID: "dev", ScopeRoot: outsideDir}},
+	} {
+		badScope, _ := json.Marshal(bad.payload)
+		if _, rpcErr := tc.dispatch(ctx, bad.action, badScope); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+			t.Fatalf("expected ERR_PATH_FORBIDDEN for outside scope_root on %s, got %+v", bad.action, rpcErr)
+		}
 	}
 
 	// --- 16 Signed Write RPCs ---
@@ -558,10 +705,16 @@ func TestCoworkerRPC_All4ReadAnd16SignedWrites(t *testing.T) {
 		{protocol.ActionUpdateWorkroomSchedule, protocol.UpdateWorkroomScheduleRequest{RoomID: "rm-1", ScheduleID: "sch-1234567890ab", Name: &name}},
 		{protocol.ActionDeleteWorkroomSchedule, protocol.DeleteWorkroomScheduleRequest{RoomID: "rm-1", ScheduleID: "sch-1234567890ab"}},
 		{protocol.ActionTriggerWorkroomSchedule, protocol.TriggerWorkroomScheduleRequest{RoomID: "rm-1", ScheduleID: "sch-1234567890ab"}},
+		{protocol.ActionDeleteCoworkerSkill, protocol.DeleteCoworkerSkillRequest{ID: "dev", SkillName: "release"}},
+		{protocol.ActionStartCoworkerSetupSession, protocol.StartCoworkerSetupSessionRequest{ID: "dev", Prompt: "Create a release checklist skill"}},
+		{protocol.ActionSendCoworkerSetupPrompt, protocol.SendCoworkerSetupPromptRequest{ID: "dev", Prompt: "Add a script helper"}},
+		{protocol.ActionRespondCoworkerSetupInteraction, protocol.RespondCoworkerSetupInteractionRequest{ID: "dev", InteractionID: "int-1", Decision: "allow_once"}},
+		{protocol.ActionAbortCoworkerSetupTurn, protocol.AbortCoworkerSetupTurnRequest{ID: "dev"}},
+		{protocol.ActionCloseCoworkerSetupSession, protocol.CloseCoworkerSetupSessionRequest{ID: "dev"}},
 	}
 
-	if len(writeCases) != 27 {
-		t.Fatalf("expected 27 write actions, got %d", len(writeCases))
+	if len(writeCases) != 33 {
+		t.Fatalf("expected 33 write actions, got %d", len(writeCases))
 	}
 
 	for i, wc := range writeCases {

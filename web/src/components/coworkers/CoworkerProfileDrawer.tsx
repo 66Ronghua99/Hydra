@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -12,6 +12,8 @@ import {
   FolderGit2,
   Globe,
   Loader2,
+  MessageSquareCode,
+  Power,
   RefreshCw,
   Save,
   Share2,
@@ -20,15 +22,23 @@ import {
   Sparkles,
   Trash2,
   Upload,
+  Wrench,
   X,
 } from "lucide-react";
 import {
+  ActionCloseCoworkerSetupSession,
   ActionDeleteCoworker,
+  ActionGetCoworkerSetupSession,
   ActionTrustCoworker,
   ActionUpdateCoworker,
+  EventCoworkerSetupSessionUpdated,
+  type CloseCoworkerSetupSessionResponse,
   type CoworkerDetail,
+  type CoworkerSetupSessionState,
+  type CoworkerSetupSessionUpdatedEvent,
   type CoworkerSummary,
   type DeleteCoworkerResponse,
+  type GetCoworkerSetupSessionResponse,
   type HydraClient,
   type MachineInfo,
   type TrustCoworkerRequest,
@@ -41,6 +51,14 @@ import { MarkdownContent } from "../MarkdownContent.js";
 import { CoworkerMemoryPanels } from "./CoworkerMemoryPanels.js";
 import { CoworkerRuntimeFields } from "./CoworkerRuntimeFields.js";
 import { buildScopeDiskPathPreview } from "./CoworkerScopeSelector.js";
+import { CoworkerSkillsTab } from "./CoworkerSkillsTab.js";
+import {
+  CoworkerSetupChatPanel,
+  isSetupSessionActive,
+  mergeCoworkerSetupSession,
+} from "./CoworkerSetupChatPanel.js";
+
+export { mergeCoworkerSetupSession };
 import { pathBaseName } from "../../utils/pathUtils.js";
 import {
   buildPortableCoworkerBundle,
@@ -151,17 +169,21 @@ function initFieldsFromSummary(
   };
 }
 
+export type CoworkerProfileDocTab = "soul" | "memory" | "skills" | "setup";
+
 export interface CoworkerProfileDrawerProps {
   client: HydraClient;
   vault: VaultKeyManager;
   machineId: string;
   coworker: CoworkerSummary;
   initialDetail?: CoworkerDetail | null;
-  initialDoc?: "soul" | "memory";
+  initialDoc?: CoworkerProfileDocTab;
+  initialSetupSession?: CoworkerSetupSessionState | null;
   reloadTrigger?: number;
   writableOtherMachines?: ReadonlyArray<MachineInfo>;
   onClose: () => void;
   onUpdated: (detail: CoworkerDetail) => void;
+  onSummaryUpdated?: (summary: CoworkerSummary) => void;
   onDeleted: (coworkerId: string, scopeRoot: string) => void;
   onTrusted?: (summary: CoworkerSummary) => void;
   onPendingMemoryCountChanged?: (
@@ -182,10 +204,12 @@ export function CoworkerProfileDrawer({
   coworker,
   initialDetail,
   initialDoc = "soul",
+  initialSetupSession = null,
   reloadTrigger = 0,
   writableOtherMachines = [],
   onClose,
   onUpdated,
+  onSummaryUpdated,
   onDeleted,
   onTrusted,
   onPendingMemoryCountChanged,
@@ -214,9 +238,19 @@ export function CoworkerProfileDrawer({
   const [trusting, setTrusting] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [activeDoc, setActiveDoc] = useState<"soul" | "memory">(initialDoc);
+  const [activeDoc, setActiveDoc] = useState<CoworkerProfileDocTab>(initialDoc);
   const [docMode, setDocMode] = useState<"edit" | "preview">("edit");
   const [memoryRefreshSignal, setMemoryRefreshSignal] = useState(0);
+  const [skillsRefreshSignal, setSkillsRefreshSignal] = useState(0);
+  const [privateSkillCount, setPrivateSkillCount] = useState<number>(
+    () => (initialDetail?.summary ?? coworker).private_skill_count ?? 0
+  );
+  const [setupSession, setSetupSession] = useState<CoworkerSetupSessionState | null>(
+    initialSetupSession
+  );
+  const [loadingSetupSession, setLoadingSetupSession] = useState(false);
+  const [showCloseGuard, setShowCloseGuard] = useState(false);
+  const [destroyingOnClose, setDestroyingOnClose] = useState(false);
   const [pendingCandidateCount, setPendingCandidateCount] = useState(
     () => (initialDetail?.summary ?? coworker).pending_memory_candidates ?? 0
   );
@@ -269,12 +303,184 @@ export function CoworkerProfileDrawer({
 
   const coworkerId = coworker.id;
   const coworkerScopeRoot = coworker.scope_root;
+  const targetKey = `${machineId}::${coworkerScopeRoot}::${coworkerId}`;
+  const activeTargetKeyRef = useRef(targetKey);
+  activeTargetKeyRef.current = targetKey;
+  const detailSeqRef = useRef(0);
+  const unmountedRef = useRef(false);
   const onPendingMemoryCountChangedRef = useRef(onPendingMemoryCountChanged);
   onPendingMemoryCountChangedRef.current = onPendingMemoryCountChanged;
+  const onSummaryUpdatedRef = useRef(onSummaryUpdated);
+  onSummaryUpdatedRef.current = onSummaryUpdated;
+  const onUpdatedRef = useRef(onUpdated);
+  onUpdatedRef.current = onUpdated;
+  const prevSetupStatusRef = useRef<string | null>(initialSetupSession?.status ?? null);
+  const setupSessionRef = useRef<CoworkerSetupSessionState | null>(initialSetupSession);
+  setupSessionRef.current = setupSession;
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      detailSeqRef.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     setActiveDoc(initialDoc);
   }, [coworkerId, coworkerScopeRoot, initialDoc]);
+
+  const refreshCoworkerDetailSilently = useCallback(async () => {
+    if (!machineId || typeof client.getCoworker !== "function") return;
+    const expectedTargetKey = targetKey;
+    const reqSeq = ++detailSeqRef.current;
+    try {
+      const resp = await client.getCoworker(machineId, {
+        id: coworkerId,
+        scope_root: coworkerScopeRoot || undefined,
+      });
+      if (
+        unmountedRef.current ||
+        activeTargetKeyRef.current !== expectedTargetKey ||
+        detailSeqRef.current !== reqSeq
+      ) {
+        return;
+      }
+      if (!resp.error && resp.payload?.coworker) {
+        const detail = resp.payload.coworker;
+        setSummary(detail.summary);
+        setPrivateSkillCount(detail.summary.private_skill_count ?? 0);
+        setLoadedSoulMd(detail.soul_md);
+        setLoadedMemoryMd(detail.memory_md);
+        setFields((prev) => ({
+          ...prev,
+          soulMd: detail.soul_md,
+          memoryMd: detail.memory_md,
+        }));
+        onUpdatedRef.current(detail);
+        if (
+          Boolean(detail.summary.scope_root) &&
+          detail.summary.trust_status !== "trusted"
+        ) {
+          setNotice(t("profile.setupModifiedReTrustNotice"));
+        }
+      }
+    } catch {
+      // ignore silent refresh failure
+    }
+  }, [client, machineId, coworkerId, coworkerScopeRoot, targetKey, t]);
+
+  // Probe active ephemeral Setup Chat session & subscribe to live updates (machine+coworker+scope isolated)
+  useEffect(() => {
+    let alive = true;
+    setShowCloseGuard(false);
+    setDestroyingOnClose(false);
+    if (!initialSetupSession) {
+      setupSessionRef.current = null;
+      setSetupSession(null);
+    } else {
+      setupSessionRef.current = initialSetupSession;
+    }
+    prevSetupStatusRef.current = initialSetupSession?.status ?? null;
+
+    if (machineId && typeof client.rpc === "function") {
+      setLoadingSetupSession(true);
+      void client
+        .rpc<GetCoworkerSetupSessionResponse>(
+          machineId,
+          ActionGetCoworkerSetupSession,
+          {
+            id: coworkerId,
+            scope_root: coworkerScopeRoot || undefined,
+          }
+        )
+        .then((resp) => {
+          if (!alive) return;
+          if (!resp.error && resp.payload) {
+            const activeSess =
+              resp.payload.active && resp.payload.session
+                ? resp.payload.session
+                : null;
+            if (!activeSess) {
+              // Do not clobber a newer session already started via WS/RPC while probe was in flight
+              if (!setupSessionRef.current) {
+                setSetupSession(null);
+                prevSetupStatusRef.current = null;
+              }
+              return;
+            }
+            const merged = mergeCoworkerSetupSession(setupSessionRef.current, activeSess);
+            setupSessionRef.current = merged;
+            prevSetupStatusRef.current = merged?.status ?? null;
+            setSetupSession((prev) => mergeCoworkerSetupSession(prev, activeSess));
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (alive) setLoadingSetupSession(false);
+        });
+    }
+
+    if (typeof client.subscribeEvent !== "function") {
+      return () => {
+        alive = false;
+      };
+    }
+
+    const unsub = client.subscribeEvent((frame) => {
+      if (!alive || frame.action !== EventCoworkerSetupSessionUpdated) return;
+      const ev = frame.payload as CoworkerSetupSessionUpdatedEvent | undefined;
+      if (!ev) return;
+      if (
+        ev.machine_id !== machineId ||
+        ev.coworker_id !== coworkerId ||
+        (ev.scope_root || "") !== (coworkerScopeRoot || "")
+      ) {
+        return;
+      }
+
+      if (ev.closed || !ev.session || ev.session.status === "closed") {
+        setupSessionRef.current = null;
+        setSetupSession(null);
+        prevSetupStatusRef.current = null;
+        setSkillsRefreshSignal((n) => n + 1);
+        void refreshCoworkerDetailSilently();
+        return;
+      }
+
+      const prevSess = setupSessionRef.current;
+      const merged = mergeCoworkerSetupSession(prevSess, ev.session);
+      if (merged === prevSess) {
+        return;
+      }
+      const prevStatus = prevSetupStatusRef.current ?? prevSess?.status ?? null;
+      const nextStatus = merged?.status ?? null;
+      setupSessionRef.current = merged;
+      prevSetupStatusRef.current = nextStatus;
+      setSetupSession((cur) => mergeCoworkerSetupSession(cur, ev.session!));
+
+      const wasRunning =
+        prevStatus === "running" || prevStatus === "waiting_input";
+      const nowSettled = nextStatus === "idle" || nextStatus === "error";
+      if (wasRunning && nowSettled) {
+        setSkillsRefreshSignal((n) => n + 1);
+        void refreshCoworkerDetailSilently();
+      }
+    });
+
+    return () => {
+      alive = false;
+      detailSeqRef.current += 1;
+      unsub();
+    };
+  }, [
+    client,
+    machineId,
+    coworkerId,
+    coworkerScopeRoot,
+    initialSetupSession,
+    refreshCoworkerDetailSilently,
+  ]);
 
   const catalogState = useCoworkerCliCatalog(
     client,
@@ -369,6 +575,9 @@ export function CoworkerProfileDrawer({
     setPendingCandidateCount(
       (matchingDetail?.summary ?? targetSummary).pending_memory_candidates ?? 0
     );
+    setPrivateSkillCount(
+      (matchingDetail?.summary ?? targetSummary).private_skill_count ?? 0
+    );
 
     if (machineId && typeof client.listMemoryCandidates === "function") {
       void client
@@ -412,6 +621,7 @@ export function CoworkerProfileDrawer({
         if (resp.payload?.coworker) {
           const detail = resp.payload.coworker;
           setSummary(detail.summary);
+          setPrivateSkillCount(detail.summary.private_skill_count ?? 0);
           setFields(initFieldsFromSummary(detail.summary, detail));
           setLoadedSoulMd(detail.soul_md);
           setLoadedMemoryMd(detail.memory_md);
@@ -525,6 +735,112 @@ export function CoworkerProfileDrawer({
     onDeleted(summary.id, summary.scope_root);
   };
 
+  const hasActiveSetupSession = isSetupSessionActive(setupSession);
+  const setupNeedsApproval =
+    hasActiveSetupSession &&
+    (setupSession.status === "waiting_input" ||
+      (setupSession.pending_interactions?.length ?? 0) > 0);
+
+  const handleRequestClose = useCallback(() => {
+    if (hasActiveSetupSession) {
+      setShowCloseGuard(true);
+      return;
+    }
+    onClose();
+  }, [hasActiveSetupSession, onClose]);
+
+  const handleDestroyAndClose = async () => {
+    if (destroyingOnClose) return;
+    setDestroyingOnClose(true);
+    setError("");
+    const res =
+      await dispatchSignedCoworkerAction<CloseCoworkerSetupSessionResponse>({
+        client,
+        vault,
+        machineId,
+        action: ActionCloseCoworkerSetupSession,
+        payload: {
+          id: summary.id,
+          scope_root: summary.scope_root || undefined,
+        },
+        onRequestUnlock,
+      });
+    setDestroyingOnClose(false);
+    if (res.locked) return;
+    if (!res.ok) {
+      setShowCloseGuard(false);
+      setError(res.error ?? t("setupChat.errDestroy"));
+      return;
+    }
+    setSetupSession(null);
+    setShowCloseGuard(false);
+    if (res.payload?.coworker) {
+      setSummary(res.payload.coworker);
+      setPrivateSkillCount(res.payload.coworker.private_skill_count ?? 0);
+      onSummaryUpdatedRef.current?.(res.payload.coworker);
+    }
+    onClose();
+  };
+
+  const handleSetupSessionChange = useCallback(
+    (next: CoworkerSetupSessionState | null) => {
+      if (next === null) {
+        setupSessionRef.current = null;
+        prevSetupStatusRef.current = null;
+        setSetupSession(null);
+        return;
+      }
+      const merged = mergeCoworkerSetupSession(setupSessionRef.current, next);
+      setupSessionRef.current = merged;
+      prevSetupStatusRef.current = merged?.status ?? null;
+      setSetupSession((prev) => mergeCoworkerSetupSession(prev, next));
+    },
+    []
+  );
+
+  const handleSetupDestroyed = useCallback(
+    (updatedSummary?: CoworkerSummary) => {
+      setupSessionRef.current = null;
+      setSetupSession(null);
+      prevSetupStatusRef.current = null;
+      setSkillsRefreshSignal((n) => n + 1);
+      if (updatedSummary) {
+        setSummary(updatedSummary);
+        setPrivateSkillCount(updatedSummary.private_skill_count ?? 0);
+        onSummaryUpdatedRef.current?.(updatedSummary);
+      }
+      setNotice(t("profile.setupDestroyedNotice"));
+      void refreshCoworkerDetailSilently();
+    },
+    [refreshCoworkerDetailSilently, t]
+  );
+
+  const handleSkillCountChanged = useCallback(
+    (count: number) => {
+      setPrivateSkillCount(count);
+      setSummary((prev) => {
+        if ((prev.private_skill_count ?? 0) === count) return prev;
+        const next = { ...prev, private_skill_count: count };
+        onSummaryUpdatedRef.current?.(next);
+        return next;
+      });
+    },
+    []
+  );
+
+  const handleCoworkerSummaryFromSkills = useCallback(
+    (updated: CoworkerSummary) => {
+      setSummary(updated);
+      setPrivateSkillCount(updated.private_skill_count ?? 0);
+      onSummaryUpdatedRef.current?.(updated);
+    },
+    []
+  );
+
+  const handleOpenSetupTab = useCallback(() => {
+    setActiveDoc("setup");
+  }, []);
+
   const currentDocValue = activeDoc === "soul" ? fields.soulMd : fields.memoryMd;
   const setCurrentDocValue = (val: string) => {
     if (activeDoc === "soul") {
@@ -537,7 +853,7 @@ export function CoworkerProfileDrawer({
   return (
     <div
       className="fixed inset-0 z-50 flex justify-end bg-overlay"
-      onClick={onClose}
+      onClick={handleRequestClose}
     >
       <aside
         role="dialog"
@@ -694,7 +1010,7 @@ export function CoworkerProfileDrawer({
 
             <button
               type="button"
-              onClick={onClose}
+              onClick={handleRequestClose}
               aria-label={t("profile.closeAria")}
               className="h-7 w-7 inline-flex items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg shrink-0"
             >
@@ -703,10 +1019,115 @@ export function CoworkerProfileDrawer({
           </div>
         </div>
 
+        {/* 4-Tab Drawer Navigation (SOUL.md | MEMORY.md | Skills | Setup Chat) */}
+        <div
+          data-testid="coworker-profile-tabs"
+          role="tablist"
+          className="shrink-0 px-3 py-2 border-b border-line-subtle bg-surface flex flex-wrap items-center gap-1"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeDoc === "soul"}
+            data-testid="profile-tab-soul"
+            onClick={() => setActiveDoc("soul")}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
+              activeDoc === "soul"
+                ? "bg-elevated text-fg border border-line"
+                : "text-fg-muted hover:text-fg hover:bg-hover border border-transparent"
+            }`}
+          >
+            <Sparkles className="h-3.5 w-3.5 text-accent-text shrink-0" />
+            <span>SOUL.md</span>
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeDoc === "memory"}
+            data-testid="profile-tab-memory"
+            onClick={() => setActiveDoc("memory")}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
+              activeDoc === "memory"
+                ? "bg-elevated text-fg border border-line"
+                : "text-fg-muted hover:text-fg hover:bg-hover border border-transparent"
+            }`}
+          >
+            <BookOpen className="h-3.5 w-3.5 text-success shrink-0" />
+            <span>MEMORY.md</span>
+            {pendingCandidateCount > 0 && (
+              <span
+                data-testid="profile-memory-pending-badge"
+                className="rounded-full bg-warning-subtle border border-warning-line px-1.5 py-0.25 text-[10px] font-semibold text-warning tabular-nums"
+              >
+                {pendingCandidateCount}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeDoc === "skills"}
+            data-testid="profile-tab-skills"
+            onClick={() => setActiveDoc("skills")}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
+              activeDoc === "skills"
+                ? "bg-elevated text-fg border border-line"
+                : "text-fg-muted hover:text-fg hover:bg-hover border border-transparent"
+            }`}
+          >
+            <Wrench className="h-3.5 w-3.5 text-info shrink-0" />
+            <span>{t("profile.tabSkills")}</span>
+            {privateSkillCount > 0 && (
+              <span
+                data-testid="profile-skills-count-badge"
+                className="rounded-full bg-info-subtle border border-info-line px-1.5 py-0.25 text-[10px] font-semibold text-info tabular-nums"
+              >
+                {privateSkillCount}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeDoc === "setup"}
+            data-testid="profile-tab-setup"
+            onClick={() => setActiveDoc("setup")}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
+              activeDoc === "setup"
+                ? "bg-elevated text-fg border border-line"
+                : "text-fg-muted hover:text-fg hover:bg-hover border border-transparent"
+            }`}
+          >
+            <MessageSquareCode className="h-3.5 w-3.5 text-accent-text shrink-0" />
+            <span>{t("profile.tabSetupChat")}</span>
+            {hasActiveSetupSession && (
+              <span
+                data-testid="profile-setup-active-dot"
+                data-setup-dot-tone={setupNeedsApproval ? "approval" : "active"}
+                aria-label={
+                  setupNeedsApproval
+                    ? t("profile.setupActiveDotApprovalAria")
+                    : t("profile.setupActiveDotRunningAria")
+                }
+                className={`h-2 w-2 rounded-full animate-pulse shrink-0 ${
+                  setupNeedsApproval ? "bg-warning-solid" : "bg-success-solid"
+                }`}
+              />
+            )}
+          </button>
+        </div>
+
         {/* Body */}
         <div
           data-testid="coworker-profile-drawer-body"
-          className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4"
+          className={
+            activeDoc === "setup"
+              ? "flex-1 min-h-0 flex flex-col overflow-hidden p-4 gap-3"
+              : "flex-1 min-h-0 overflow-y-auto p-4 space-y-4"
+          }
         >
           {error && (
             <div
@@ -725,7 +1146,8 @@ export function CoworkerProfileDrawer({
             </div>
           )}
 
-          {/* Scope & Trust Overview Card */}
+          {/* Scope & Trust Overview Card (hidden in Setup Chat to maximize chat height) */}
+          {activeDoc !== "setup" && (
           <section
             data-testid="coworker-profile-scope-card"
             className="shrink-0 rounded-xl border border-line bg-canvas p-3 flex flex-col gap-1.5"
@@ -787,6 +1209,7 @@ export function CoworkerProfileDrawer({
               )}
             </div>
           </section>
+          )}
 
           {/* Repo-local Trust / Re-Trust Review Panel */}
           {needsTrust && (
@@ -857,7 +1280,34 @@ export function CoworkerProfileDrawer({
             </section>
           )}
 
-          {loading ? (
+          {activeDoc === "skills" ? (
+            <CoworkerSkillsTab
+              client={client}
+              vault={vault}
+              machineId={machineId}
+              coworkerId={summary.id}
+              scopeRoot={summary.scope_root}
+              writesDisabled={writesDisabled}
+              refreshSignal={skillsRefreshSignal}
+              onOpenSetupChat={handleOpenSetupTab}
+              onSkillCountChanged={handleSkillCountChanged}
+              onCoworkerSummaryUpdated={handleCoworkerSummaryFromSkills}
+              onRequestUnlock={onRequestUnlock}
+            />
+          ) : activeDoc === "setup" ? (
+            <CoworkerSetupChatPanel
+              client={client}
+              vault={vault}
+              machineId={machineId}
+              coworker={summary}
+              session={setupSession}
+              loadingSession={loadingSetupSession}
+              writesDisabled={writesDisabled}
+              onSessionChange={handleSetupSessionChange}
+              onDestroyed={handleSetupDestroyed}
+              onRequestUnlock={onRequestUnlock}
+            />
+          ) : loading ? (
             <div className="flex items-center justify-center py-10 text-xs text-fg-muted gap-2">
               <Loader2 className="h-4 w-4 animate-spin" />
               <span>{t("profile.loadingDocs")}</span>
@@ -1016,7 +1466,6 @@ export function CoworkerProfileDrawer({
                     </button>
                     <button
                       type="button"
-                      data-testid="profile-tab-memory"
                       onClick={() => setActiveDoc("memory")}
                       className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition ${
                         activeDoc === "memory"
@@ -1026,14 +1475,6 @@ export function CoworkerProfileDrawer({
                     >
                       <BookOpen className="h-3.5 w-3.5 text-success" />
                       <span>MEMORY.md</span>
-                      {pendingCandidateCount > 0 && (
-                        <span
-                          data-testid="profile-memory-pending-badge"
-                          className="rounded-full bg-warning-subtle border border-warning-line px-1.5 py-0.25 text-[10px] font-semibold text-warning tabular-nums"
-                        >
-                          {pendingCandidateCount}
-                        </span>
-                      )}
                     </button>
                   </div>
 
@@ -1173,27 +1614,100 @@ export function CoworkerProfileDrawer({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={onClose}
+              onClick={handleRequestClose}
               className="rounded-lg border border-line bg-surface px-3 py-1.5 text-xs font-medium text-fg-secondary hover:bg-hover transition"
             >
               {t("common.close")}
             </button>
-            <button
-              type="button"
-              disabled={!saveAllowed}
-              onClick={() => void handleSave()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover px-3.5 py-1.5 text-xs font-medium text-accent-fg disabled:opacity-50 transition"
-            >
-              {saving ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Save className="h-3.5 w-3.5" />
-              )}
-              <span>{t("profile.saveChanges")}</span>
-            </button>
+            {(activeDoc === "soul" || activeDoc === "memory") && (
+              <button
+                type="button"
+                disabled={!saveAllowed}
+                onClick={() => void handleSave()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover px-3.5 py-1.5 text-xs font-medium text-accent-fg disabled:opacity-50 transition"
+              >
+                {saving ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Save className="h-3.5 w-3.5" />
+                )}
+                <span>{t("profile.saveChanges")}</span>
+              </button>
+            )}
           </div>
         </div>
       </aside>
+
+      {/* Active Setup Chat Close Guard Modal */}
+      {showCloseGuard && (
+        <div
+          data-testid="setup-close-guard-backdrop"
+          onClick={(e) => {
+            e.stopPropagation();
+            if (!destroyingOnClose) setShowCloseGuard(false);
+          }}
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-overlay/60 p-4"
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            data-testid="setup-close-guard-dialog"
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-2xl border border-line bg-surface shadow-2xl p-5 flex flex-col gap-4"
+          >
+            <div className="flex items-start gap-3">
+              <div className="h-8 w-8 rounded-lg border border-warning-line bg-warning-subtle text-warning shrink-0 flex items-center justify-center">
+                <AlertTriangle className="h-4 w-4" />
+              </div>
+              <div className="min-w-0 flex-1 space-y-1">
+                <h3 className="text-sm font-semibold text-fg">
+                  {t("profile.setupCloseGuardTitle")}
+                </h3>
+                <p className="text-xs text-fg-secondary leading-relaxed">
+                  {t("profile.setupCloseGuardDesc")}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={destroyingOnClose}
+                onClick={() => setShowCloseGuard(false)}
+                className="h-8 rounded-lg border border-line bg-canvas hover:bg-hover px-3 text-xs font-medium text-fg-muted hover:text-fg disabled:opacity-40 transition"
+              >
+                {t("common.cancel")}
+              </button>
+              <button
+                type="button"
+                data-testid="setup-close-keep-running-btn"
+                disabled={destroyingOnClose}
+                onClick={() => {
+                  setShowCloseGuard(false);
+                  onClose();
+                }}
+                className="h-8 rounded-lg border border-line bg-surface hover:bg-hover px-3 text-xs font-medium text-fg disabled:opacity-40 transition"
+              >
+                {t("profile.setupKeepRunningBtn")}
+              </button>
+              <button
+                type="button"
+                data-testid="setup-close-destroy-btn"
+                disabled={destroyingOnClose || writesDisabled}
+                onClick={() => void handleDestroyAndClose()}
+                className="h-8 inline-flex items-center gap-1.5 rounded-lg border border-danger-line bg-danger-subtle hover:opacity-90 px-3 text-xs font-semibold text-danger disabled:opacity-40 transition"
+              >
+                {destroyingOnClose ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Power className="h-3.5 w-3.5" />
+                )}
+                <span>{t("profile.setupEndAndDestroyBtn")}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

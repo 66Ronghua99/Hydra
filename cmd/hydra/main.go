@@ -250,6 +250,7 @@ Commands:
   coworker [--ctx <path>] memory [show | append [--body-file <path>] | edit --expected-hash <sha256> [--body-file <path>]]  (alias: replace)
   coworker [--ctx <path>] room-memory [show | append [--body-file <path>] | edit --expected-hash <sha256> [--body-file <path>]]  (alias: replace)
   coworker [--ctx <path>] schedule <list|create|update|pause|resume|delete> [flags]
+  coworker [--ctx <path>] skill <list|read> [flags]
   coworker [--ctx <path>] idle [--note <reason>]
   coworker [--ctx <path>] complete --summary <md>
 

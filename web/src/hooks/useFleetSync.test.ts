@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   EventCoworkerDraftJobUpdated,
   EventCoworkerRosterUpdated,
+  EventCoworkerSetupSessionUpdated,
   EventTaskAskOpened,
   EventTaskHubDraftJobUpdated,
   EventWorkroomMemberStatus,
@@ -428,6 +429,7 @@ describe("startFleetSyncSession teardown lifecycle", () => {
       EventWorkroomSchedulesUpdated,
       EventCoworkerRosterUpdated,
       EventCoworkerDraftJobUpdated,
+      EventCoworkerSetupSessionUpdated,
     ];
     for (const action of coworkerEvents) {
       expect(isCoworkerOrWorkroomEvent(action)).toBe(true);

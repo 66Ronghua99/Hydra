@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	_ "time/tzdata"
 
@@ -384,18 +385,34 @@ func runServe(args []string) {
 		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "omp", DefaultBinary: "omp", ExtraEnv: driverExtraEnv, EnvProvider: netMgr.RuntimeProxyEnv}),
 		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "kimi-code", DefaultBinary: "kimi", ExtraEnv: driverExtraEnv, EnvProvider: netMgr.RuntimeProxyEnv}),
 	}
-	var rtMgr *runtime.Manager
+	var (
+		rtMgr    *runtime.Manager
+		cwMgrPtr atomic.Pointer[coworker.Manager]
+	)
 	rtMgr = runtime.NewManager(cfg, st, rtDrivers, runtime.ManagerCallbacks{
 		OnSessionUpdated: func(evCtx context.Context, agentType, sessionID string) {
 			mgr.NotifySessionStateChanged(evCtx, agentType, sessionID)
 		},
 		OnInteractionRequested: func(evCtx context.Context, ev protocol.InteractionRequestedEvent) {
+			if _, suppress := classifyCoworkerInternalSession(cwMgrPtr.Load(), rtMgr, ev.AgentType, ev.SessionID); suppress {
+				return
+			}
 			_ = tc.EmitEvent(evCtx, "session.interaction_requested", ev)
 		},
 		OnInteractionResolved: func(evCtx context.Context, ev protocol.InteractionResolvedEvent) {
+			if _, suppress := classifyCoworkerInternalSession(cwMgrPtr.Load(), rtMgr, ev.AgentType, ev.SessionID); suppress {
+				return
+			}
 			_ = tc.EmitEvent(evCtx, "session.interaction_resolved", ev)
 		},
 		OnLiveUpdate: func(evCtx context.Context, ev protocol.SessionLiveUpdateEvent) {
+			cw := cwMgrPtr.Load()
+			if isSetup, suppress := classifyCoworkerInternalSession(cw, rtMgr, ev.AgentType, ev.SessionID); suppress {
+				if isSetup {
+					cw.OnRuntimeLiveUpdate(ev)
+				}
+				return
+			}
 			_ = tc.EmitEvent(evCtx, "session.live_update", ev)
 		},
 		OnTurnFinished: func(evCtx context.Context, agentType, sessionID string, turnErr error) {
@@ -514,6 +531,7 @@ func runServe(args []string) {
 	if err != nil {
 		log.Fatalf("init coworker manager: %v", err)
 	}
+	cwMgrPtr.Store(cwMgr)
 	g.SetAfterModeChange(func(mode string) {
 		cwMgr.OnModeChange(mode)
 		thMgr.OnModeChange(mode)
@@ -638,6 +656,25 @@ func getenvFallback(primary, legacy string) string {
 		return v
 	}
 	return strings.TrimSpace(os.Getenv(legacy))
+}
+
+// classifyCoworkerInternalSession determines whether a runtime callback event
+// belongs to an active ephemeral 1v1 Setup Session (including the early
+// CreateSession startup window before setupBySessionKey is populated, identified
+// via IsCoworkerConfigPath). Normal Workroom member sessions running in
+// workrooms/<id>/scratch or workroom-worktrees/<id>/<member> are NOT matched so
+// embedded Member Live View continues receiving live updates and interactions.
+func classifyCoworkerInternalSession(cw *coworker.Manager, rtMgr *runtime.Manager, agentType, sessionID string) (isSetup bool, suppressMain bool) {
+	if cw == nil {
+		return false, false
+	}
+	if cw.IsSetupSession(agentType, sessionID) {
+		return true, true
+	}
+	if rtMgr != nil && cw.IsCoworkerConfigPath(rtMgr.SessionProjectPath(agentType, sessionID)) {
+		return false, true
+	}
+	return false, false
 }
 
 // parseCoworkerTurnStallHardSecEnv parses HYDRA_COWORKER_TURN_STALL_TIMEOUT_SEC

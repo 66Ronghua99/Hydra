@@ -200,11 +200,25 @@ func (m *Manager) UpdateCoworker(_ context.Context, req protocol.UpdateCoworkerR
 }
 
 func (m *Manager) DeleteCoworker(_ context.Context, req protocol.DeleteCoworkerRequest) (*protocol.DeleteCoworkerResponse, error) {
+	id := strings.TrimSpace(req.ID)
+	if err := ValidateCoworkerID(id); err != nil {
+		return nil, err
+	}
 	normScope, err := NormalizeScopeRoot(req.ScopeRoot, m.fsPolicy())
 	if err != nil {
 		return nil, err
 	}
-	if err := m.roster.Delete(normScope, req.ID); err != nil {
+	// Destroy any active ephemeral Setup Session BEFORE removing the coworker
+	// directory so the runtime subprocess releases cwd (critical on Windows),
+	// frees the concurrent setup slot, and broadcasts closed=true.
+	sk := setupKey{scopeRoot: normScope, coworkerID: id}
+	m.mu.Lock()
+	_, hasSetup := m.setupSessions[sk]
+	m.mu.Unlock()
+	if hasSetup {
+		m.destroySetupSession(sk, true)
+	}
+	if err := m.roster.Delete(normScope, id); err != nil {
 		return nil, err
 	}
 	m.emitRosterUpdated(normScope)

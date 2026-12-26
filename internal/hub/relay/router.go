@@ -1775,6 +1775,9 @@ func isKnownAction(action string) bool {
 		protocol.ActionListMemoryCandidates,
 		protocol.ActionListMemoryRevisions,
 		protocol.ActionListWorkroomSchedules,
+		protocol.ActionListCoworkerSkills,
+		protocol.ActionGetCoworkerSkill,
+		protocol.ActionGetCoworkerSetupSession,
 		protocol.ActionCreateCoworker,
 		protocol.ActionUpdateCoworker,
 		protocol.ActionDeleteCoworker,
@@ -1803,7 +1806,13 @@ func isKnownAction(action string) bool {
 		protocol.ActionCreateWorkroomSchedule,
 		protocol.ActionUpdateWorkroomSchedule,
 		protocol.ActionDeleteWorkroomSchedule,
-		protocol.ActionTriggerWorkroomSchedule:
+		protocol.ActionTriggerWorkroomSchedule,
+		protocol.ActionDeleteCoworkerSkill,
+		protocol.ActionStartCoworkerSetupSession,
+		protocol.ActionSendCoworkerSetupPrompt,
+		protocol.ActionRespondCoworkerSetupInteraction,
+		protocol.ActionAbortCoworkerSetupTurn,
+		protocol.ActionCloseCoworkerSetupSession:
 		return true
 	default:
 		return false

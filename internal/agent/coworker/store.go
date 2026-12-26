@@ -327,6 +327,13 @@ CREATE TABLE IF NOT EXISTS coworker_draft_sessions (
 	PRIMARY KEY (agent_type, session_id)
 );
 
+CREATE TABLE IF NOT EXISTS coworker_setup_sessions (
+	agent_type TEXT NOT NULL,
+	session_id TEXT NOT NULL,
+	created_at INTEGER NOT NULL,
+	PRIMARY KEY (agent_type, session_id)
+);
+
 CREATE TABLE IF NOT EXISTS coworker_memory_candidates (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	scope_root TEXT NOT NULL DEFAULT '',

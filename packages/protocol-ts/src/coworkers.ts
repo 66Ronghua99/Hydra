@@ -1,6 +1,11 @@
 // ---- Coworkers & Persistent Multi-Agent Workrooms ----
 
-import type { PermissionMode, PromptAttachment } from "./types.js";
+import type {
+  LiveActivity,
+  PendingInteraction,
+  PermissionMode,
+  PromptAttachment,
+} from "./types.js";
 
 // Read RPC actions
 export const ActionListCoworkers = "list_coworkers" as const;
@@ -11,6 +16,9 @@ export const ActionGetWorkroomMemory = "get_workroom_memory" as const;
 export const ActionListMemoryCandidates = "list_memory_candidates" as const;
 export const ActionListMemoryRevisions = "list_memory_revisions" as const;
 export const ActionListWorkroomSchedules = "list_workroom_schedules" as const;
+export const ActionListCoworkerSkills = "list_coworker_skills" as const;
+export const ActionGetCoworkerSkill = "get_coworker_skill" as const;
+export const ActionGetCoworkerSetupSession = "get_coworker_setup_session" as const;
 
 // Write RPC actions (Ed25519 signed via ControlGuard)
 export const ActionCreateCoworker = "create_coworker" as const;
@@ -42,10 +50,19 @@ export const ActionCreateWorkroomSchedule = "create_workroom_schedule" as const;
 export const ActionUpdateWorkroomSchedule = "update_workroom_schedule" as const;
 export const ActionDeleteWorkroomSchedule = "delete_workroom_schedule" as const;
 export const ActionTriggerWorkroomSchedule = "trigger_workroom_schedule" as const;
+export const ActionDeleteCoworkerSkill = "delete_coworker_skill" as const;
+export const ActionStartCoworkerSetupSession = "start_coworker_setup_session" as const;
+export const ActionSendCoworkerSetupPrompt = "send_coworker_setup_prompt" as const;
+export const ActionRespondCoworkerSetupInteraction =
+  "respond_coworker_setup_interaction" as const;
+export const ActionAbortCoworkerSetupTurn = "abort_coworker_setup_turn" as const;
+export const ActionCloseCoworkerSetupSession = "close_coworker_setup_session" as const;
 
 // WebSocket event constants
 export const EventCoworkerRosterUpdated = "coworker.roster_updated" as const;
 export const EventCoworkerDraftJobUpdated = "coworker.draft_job_updated" as const;
+export const EventCoworkerSetupSessionUpdated =
+  "coworker.setup_session_updated" as const;
 export const EventWorkroomUpdated = "workroom.updated" as const;
 export const EventWorkroomMessage = "workroom.message" as const;
 export const EventWorkroomMemberStatus = "workroom.member_status" as const;
@@ -82,6 +99,7 @@ export interface CoworkerSummary {
   soul_preview?: string;
   validation_error?: string;
   pending_memory_candidates?: number;
+  private_skill_count?: number;
   updated_at: number;
 }
 
@@ -801,4 +819,166 @@ export interface WorkroomSchedulesUpdatedEvent {
   machine_id: string;
   room_id: string;
   schedules: WorkroomSchedule[];
+}
+
+// ---- Per-Coworker Private Skills & Ephemeral 1v1 Setup Session ----
+
+export interface CoworkerSkillSummary {
+  dir_name: string;
+  name: string;
+  description?: string;
+  file_count: number;
+  total_bytes: number;
+  files?: string[];
+  updated_at: number;
+}
+
+export interface CoworkerSkillDetail {
+  summary: CoworkerSkillSummary;
+  rel_path: string;
+  content: string;
+}
+
+export interface ListCoworkerSkillsRequest {
+  id: string;
+  scope_root?: string;
+}
+
+export interface ListCoworkerSkillsResponse {
+  id: string;
+  scope_root: string;
+  skills_dir: string;
+  skills: CoworkerSkillSummary[];
+}
+
+export interface GetCoworkerSkillRequest {
+  id: string;
+  scope_root?: string;
+  skill_name: string;
+  rel_path?: string;
+}
+
+export interface GetCoworkerSkillResponse {
+  skill: CoworkerSkillDetail;
+}
+
+export interface DeleteCoworkerSkillRequest {
+  id: string;
+  scope_root?: string;
+  skill_name: string;
+}
+
+export interface DeleteCoworkerSkillResponse {
+  ok: boolean;
+  coworker: CoworkerSummary;
+}
+
+export type CoworkerSetupMessageRole = "owner" | "assistant" | "system";
+
+export interface CoworkerSetupMessage {
+  id: string;
+  role: CoworkerSetupMessageRole;
+  body_md: string;
+  created_at: number;
+}
+
+export type CoworkerSetupSessionStatus =
+  | "idle"
+  | "running"
+  | "waiting_input"
+  | "error"
+  | "closed";
+
+export interface CoworkerSetupSessionState {
+  setup_id: string;
+  revision?: number;
+  machine_id: string;
+  coworker_id: string;
+  scope_root: string;
+  work_dir: string;
+  agent_type: string;
+  model?: string;
+  effort?: string;
+  status: CoworkerSetupSessionStatus;
+  activity?: LiveActivity;
+  streaming_markdown?: string;
+  messages: CoworkerSetupMessage[];
+  pending_interactions?: PendingInteraction[];
+  last_error?: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface GetCoworkerSetupSessionRequest {
+  id: string;
+  scope_root?: string;
+}
+
+export interface GetCoworkerSetupSessionResponse {
+  active: boolean;
+  session?: CoworkerSetupSessionState;
+}
+
+export interface StartCoworkerSetupSessionRequest {
+  id: string;
+  scope_root?: string;
+  prompt: string;
+}
+
+export interface StartCoworkerSetupSessionResponse {
+  ok: boolean;
+  session: CoworkerSetupSessionState;
+}
+
+export interface SendCoworkerSetupPromptRequest {
+  id: string;
+  scope_root?: string;
+  prompt: string;
+}
+
+export interface SendCoworkerSetupPromptResponse {
+  ok: boolean;
+  session: CoworkerSetupSessionState;
+}
+
+export interface RespondCoworkerSetupInteractionRequest {
+  id: string;
+  scope_root?: string;
+  interaction_id: string;
+  decision?: string;
+  answers?: Record<string, string[]>;
+  custom_texts?: Record<string, string>;
+}
+
+export interface RespondCoworkerSetupInteractionResponse {
+  ok: boolean;
+  session: CoworkerSetupSessionState;
+}
+
+export interface AbortCoworkerSetupTurnRequest {
+  id: string;
+  scope_root?: string;
+}
+
+export interface AbortCoworkerSetupTurnResponse {
+  ok: boolean;
+  session: CoworkerSetupSessionState;
+}
+
+export interface CloseCoworkerSetupSessionRequest {
+  id: string;
+  scope_root?: string;
+}
+
+export interface CloseCoworkerSetupSessionResponse {
+  ok: boolean;
+  coworker?: CoworkerSummary;
+}
+
+export interface CoworkerSetupSessionUpdatedEvent {
+  machine_id: string;
+  coworker_id: string;
+  scope_root: string;
+  closed?: boolean;
+  session?: CoworkerSetupSessionState;
 }

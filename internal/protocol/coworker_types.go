@@ -27,9 +27,10 @@ type CoworkerSummary struct {
 	Skills          []string                `json:"skills,omitempty"`
 	TrustStatus     string                  `json:"trust_status"` // "trusted" | "untrusted" | "modified"
 	ConfigHash      string                  `json:"config_hash"`
-	SoulPreview     string                  `json:"soul_preview,omitempty"`
+	SoulPreview             string                  `json:"soul_preview,omitempty"`
 	ValidationError         string                  `json:"validation_error,omitempty"`
 	PendingMemoryCandidates int                     `json:"pending_memory_candidates,omitempty"`
+	PrivateSkillCount       int                     `json:"private_skill_count,omitempty"`
 	UpdatedAt               int64                   `json:"updated_at"`
 }
 
@@ -856,4 +857,161 @@ type WorkroomSchedulesUpdatedEvent struct {
 	MachineID string             `json:"machine_id"`
 	RoomID    string             `json:"room_id"`
 	Schedules []WorkroomSchedule `json:"schedules"`
+}
+
+// --- Per-Coworker Private Skills & Ephemeral 1v1 Setup Session ---
+
+// CoworkerSkillSummary summarizes a private skill stored under a Coworker's skills/ directory.
+type CoworkerSkillSummary struct {
+	DirName     string   `json:"dir_name"`
+	Name        string   `json:"name"`
+	Description string   `json:"description,omitempty"`
+	FileCount   int      `json:"file_count"`
+	TotalBytes  int64    `json:"total_bytes"`
+	Files       []string `json:"files,omitempty"`
+	UpdatedAt   int64    `json:"updated_at"`
+}
+
+// CoworkerSkillDetail returns a private skill's metadata and the content of a requested file.
+type CoworkerSkillDetail struct {
+	Summary CoworkerSkillSummary `json:"summary"`
+	RelPath string               `json:"rel_path"`
+	Content string               `json:"content"`
+}
+
+type ListCoworkerSkillsRequest struct {
+	ID        string `json:"id"`
+	ScopeRoot string `json:"scope_root,omitempty"`
+}
+
+type ListCoworkerSkillsResponse struct {
+	ID        string                 `json:"id"`
+	ScopeRoot string                 `json:"scope_root"`
+	SkillsDir string                 `json:"skills_dir"`
+	Skills    []CoworkerSkillSummary `json:"skills"`
+}
+
+type GetCoworkerSkillRequest struct {
+	ID        string `json:"id"`
+	ScopeRoot string `json:"scope_root,omitempty"`
+	SkillName string `json:"skill_name"`
+	RelPath   string `json:"rel_path,omitempty"`
+}
+
+type GetCoworkerSkillResponse struct {
+	Skill CoworkerSkillDetail `json:"skill"`
+}
+
+type DeleteCoworkerSkillRequest struct {
+	ID        string `json:"id"`
+	ScopeRoot string `json:"scope_root,omitempty"`
+	SkillName string `json:"skill_name"`
+}
+
+type DeleteCoworkerSkillResponse struct {
+	OK       bool            `json:"ok"`
+	Coworker CoworkerSummary `json:"coworker"`
+}
+
+// CoworkerSetupMessage represents a single in-memory turn in an ephemeral 1v1 Setup Chat.
+type CoworkerSetupMessage struct {
+	ID        string `json:"id"`
+	Role      string `json:"role"` // "owner" | "assistant" | "system"
+	BodyMD    string `json:"body_md"`
+	CreatedAt int64  `json:"created_at"`
+}
+
+// CoworkerSetupSessionState is the live in-memory snapshot of an ephemeral 1v1 Coworker Setup Session.
+type CoworkerSetupSessionState struct {
+	SetupID             string                 `json:"setup_id"`
+	Revision            int64                  `json:"revision,omitempty"`
+	MachineID           string                 `json:"machine_id"`
+	CoworkerID          string                 `json:"coworker_id"`
+	ScopeRoot           string                 `json:"scope_root"`
+	WorkDir             string                 `json:"work_dir"`
+	AgentType           string                 `json:"agent_type"`
+	Model               string                 `json:"model,omitempty"`
+	Effort              string                 `json:"effort,omitempty"`
+	Status              string                 `json:"status"` // "idle" | "running" | "waiting_input" | "error" | "closed"
+	Activity            *LiveActivity          `json:"activity,omitempty"`
+	StreamingMarkdown   string                 `json:"streaming_markdown,omitempty"`
+	Messages            []CoworkerSetupMessage `json:"messages"`
+	PendingInteractions []PendingInteraction   `json:"pending_interactions,omitempty"`
+	LastError           string                 `json:"last_error,omitempty"`
+	CreatedAt           int64                  `json:"created_at"`
+	UpdatedAt           int64                  `json:"updated_at"`
+}
+
+type GetCoworkerSetupSessionRequest struct {
+	ID        string `json:"id"`
+	ScopeRoot string `json:"scope_root,omitempty"`
+}
+
+type GetCoworkerSetupSessionResponse struct {
+	Active  bool                       `json:"active"`
+	Session *CoworkerSetupSessionState `json:"session,omitempty"`
+}
+
+type StartCoworkerSetupSessionRequest struct {
+	ID        string `json:"id"`
+	ScopeRoot string `json:"scope_root,omitempty"`
+	Prompt    string `json:"prompt"`
+}
+
+type StartCoworkerSetupSessionResponse struct {
+	OK      bool                      `json:"ok"`
+	Session CoworkerSetupSessionState `json:"session"`
+}
+
+type SendCoworkerSetupPromptRequest struct {
+	ID        string `json:"id"`
+	ScopeRoot string `json:"scope_root,omitempty"`
+	Prompt    string `json:"prompt"`
+}
+
+type SendCoworkerSetupPromptResponse struct {
+	OK      bool                      `json:"ok"`
+	Session CoworkerSetupSessionState `json:"session"`
+}
+
+type RespondCoworkerSetupInteractionRequest struct {
+	ID            string              `json:"id"`
+	ScopeRoot     string              `json:"scope_root,omitempty"`
+	InteractionID string              `json:"interaction_id"`
+	Decision      string              `json:"decision,omitempty"`
+	Answers       map[string][]string `json:"answers,omitempty"`
+	CustomTexts   map[string]string   `json:"custom_texts,omitempty"`
+}
+
+type RespondCoworkerSetupInteractionResponse struct {
+	OK      bool                      `json:"ok"`
+	Session CoworkerSetupSessionState `json:"session"`
+}
+
+type AbortCoworkerSetupTurnRequest struct {
+	ID        string `json:"id"`
+	ScopeRoot string `json:"scope_root,omitempty"`
+}
+
+type AbortCoworkerSetupTurnResponse struct {
+	OK      bool                      `json:"ok"`
+	Session CoworkerSetupSessionState `json:"session"`
+}
+
+type CloseCoworkerSetupSessionRequest struct {
+	ID        string `json:"id"`
+	ScopeRoot string `json:"scope_root,omitempty"`
+}
+
+type CloseCoworkerSetupSessionResponse struct {
+	OK       bool             `json:"ok"`
+	Coworker *CoworkerSummary `json:"coworker,omitempty"`
+}
+
+type CoworkerSetupSessionUpdatedEvent struct {
+	MachineID  string                     `json:"machine_id"`
+	CoworkerID string                     `json:"coworker_id"`
+	ScopeRoot  string                     `json:"scope_root"`
+	Closed     bool                       `json:"closed,omitempty"`
+	Session    *CoworkerSetupSessionState `json:"session,omitempty"`
 }

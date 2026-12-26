@@ -2,6 +2,7 @@ package coworker
 
 import (
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -33,6 +34,8 @@ type BootstrapPreambleInput struct {
 	MemoryPath        string
 	RoomMemoryMD      string
 	PendingCandidates []protocol.MemoryCandidate
+	PrivateSkills     []protocol.CoworkerSkillSummary
+	PrivateSkillsDir  string
 	ScratchDir        string
 	HandoffSummary    string
 	CoworkerSockPath  string
@@ -78,6 +81,39 @@ func BuildBootstrapPreamble(in BootstrapPreambleInput) string {
 		b.WriteString("\n## Role & Instructions (SOUL.md)\n\n")
 		b.WriteString(soul)
 		b.WriteString("\n")
+	}
+
+	if len(in.PrivateSkills) > 0 {
+		header := "## Your Private Skills\n\nWhen a task matches a private skill below, read its `SKILL.md` first as your execution baseline, then apply `MEMORY.md` for Owner preferences. If your runtime sandbox restricts direct file reads, use `<cw> skill read <skill-name>` (or `<cw> skill list` / `<cw> skill read <skill-name> <relpath>`) for read-only access:\n\n"
+		const trailerReserve = 96
+		budget := MaxInlinePrivateSkillsBytes - len(header) - trailerReserve
+		if budget < 256 {
+			budget = 256
+		}
+		var skBuf strings.Builder
+		omitted := 0
+		for _, sk := range in.PrivateSkills {
+			skillPath := sk.DirName + "/SKILL.md"
+			if strings.TrimSpace(in.PrivateSkillsDir) != "" {
+				skillPath = filepath.Join(in.PrivateSkillsDir, sk.DirName, skillMDFileName)
+			}
+			line := fmt.Sprintf("- **%s** (`%s`)", sk.Name, sk.DirName)
+			if d := strings.TrimSpace(sk.Description); d != "" {
+				line += ": " + d
+			}
+			line += fmt.Sprintf(" — path: `%s`\n", skillPath)
+			if skBuf.Len()+len(line) > budget {
+				omitted++
+				continue
+			}
+			skBuf.WriteString(line)
+		}
+		b.WriteString("\n")
+		b.WriteString(header)
+		b.WriteString(skBuf.String())
+		if omitted > 0 {
+			fmt.Fprintf(&b, "\n[... %d more private skill(s) omitted inline; run `<cw> skill list` to view all ...]\n", omitted)
+		}
 	}
 
 	cliPrefix := coworkerCLIPrefix(in)
@@ -238,6 +274,7 @@ func BuildBootstrapPreamble(in BootstrapPreambleInput) string {
 	b.WriteString("- `<cw> history [--limit N] [--before <id>] [--sender <id>] [--json]` — read-only index (default 20, max 50).\n")
 	b.WriteString("- `<cw> show <msg_id> [--max-bytes N] [--json]` — read-only full message (default 32 KiB, max 64 KiB).\n")
 	b.WriteString("- `<cw> idle` — end turn with no message.\n")
+	b.WriteString("- `<cw> skill list|read <name> [relpath]` — private skills.\n")
 	b.WriteString("- `<cw> schedule list|create|update|pause|resume|delete` — room cron schedules (`--body-file - <<'EOF'`, `--to @<id>|@lead|@all` never `@owner`, `>=5m`, posts notice).\n")
 	b.WriteString("- Other: `<cw> refresh --summary-file - <<'EOF' ... EOF` (single-rotation handoff only; target <= 2 KiB); `<cw> memory show|append|edit --expected-hash <sha256>` (Owner prefs/red lines or rare universal principles only; skip if none); `<cw> room-memory show|append|edit --expected-hash <sha256>` (room goal/decisions/baseline; no PR diaries; skip if unchanged)")
 	if isLead || isSolo {

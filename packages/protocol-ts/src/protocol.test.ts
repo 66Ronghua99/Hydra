@@ -33,6 +33,15 @@ import {
   ActionInviteWorkroomMember,
   ActionListCLIAccounts,
   ActionListCoworkers,
+  ActionListCoworkerSkills,
+  ActionGetCoworkerSkill,
+  ActionGetCoworkerSetupSession,
+  ActionDeleteCoworkerSkill,
+  ActionStartCoworkerSetupSession,
+  ActionSendCoworkerSetupPrompt,
+  ActionRespondCoworkerSetupInteraction,
+  ActionAbortCoworkerSetupTurn,
+  ActionCloseCoworkerSetupSession,
   ActionListMemoryCandidates,
   ActionListMemoryRevisions,
   ActionListTaskGroups,
@@ -76,6 +85,7 @@ import {
   EventCLIAccountUpdated,
   EventCLILoginUpdated,
   EventCoworkerRosterUpdated,
+  EventCoworkerSetupSessionUpdated,
   EventFleetUpdateProgress,
   EventSessionQueueUpdated,
   EventTaskAskOpened,
@@ -128,7 +138,17 @@ import {
   type CoworkerDetail,
   type CoworkerRosterUpdatedEvent,
   type CoworkerScopeSummary,
+  type CoworkerSetupSessionState,
+  type CoworkerSetupSessionUpdatedEvent,
+  type CoworkerSkillDetail,
+  type CoworkerSkillSummary,
   type CoworkerSummary,
+  type DeleteCoworkerSkillRequest,
+  type StartCoworkerSetupSessionRequest,
+  type SendCoworkerSetupPromptRequest,
+  type RespondCoworkerSetupInteractionRequest,
+  type AbortCoworkerSetupTurnRequest,
+  type CloseCoworkerSetupSessionRequest,
   type CreateCoworkerRequest,
   type CreateTaskGroupRequest,
   type CreateTaskRequest,
@@ -3962,5 +3982,132 @@ describe("PR-F2 protocol-ts NDJSON cursor & persistent IDB cache", () => {
     };
     expect(listResp.known_scopes?.[0].is_git_repo).toBe(true);
     expect(rosterEv.known_scopes?.[0].coworker_count).toBe(2);
+  });
+
+  it("exports coworker private skills & setup session actions/types and signs all 6 write actions with Ed25519", async () => {
+    expect(ActionListCoworkerSkills).toBe("list_coworker_skills");
+    expect(ActionGetCoworkerSkill).toBe("get_coworker_skill");
+    expect(ActionGetCoworkerSetupSession).toBe("get_coworker_setup_session");
+    expect(ActionDeleteCoworkerSkill).toBe("delete_coworker_skill");
+    expect(ActionStartCoworkerSetupSession).toBe("start_coworker_setup_session");
+    expect(ActionSendCoworkerSetupPrompt).toBe("send_coworker_setup_prompt");
+    expect(ActionRespondCoworkerSetupInteraction).toBe("respond_coworker_setup_interaction");
+    expect(ActionAbortCoworkerSetupTurn).toBe("abort_coworker_setup_turn");
+    expect(ActionCloseCoworkerSetupSession).toBe("close_coworker_setup_session");
+    expect(EventCoworkerSetupSessionUpdated).toBe("coworker.setup_session_updated");
+
+    const delReq: DeleteCoworkerSkillRequest = {
+      id: "swarm",
+      scope_root: "/repos/alpha",
+      skill_name: "go-lint",
+    };
+    const startReq: StartCoworkerSetupSessionRequest = {
+      id: "swarm",
+      scope_root: "/repos/alpha",
+      prompt: "Install my private lint skill",
+    };
+    const sendReq: SendCoworkerSetupPromptRequest = {
+      id: "swarm",
+      scope_root: "/repos/alpha",
+      prompt: "Also refine SOUL.md",
+    };
+    const respReq: RespondCoworkerSetupInteractionRequest = {
+      id: "swarm",
+      scope_root: "/repos/alpha",
+      interaction_id: "int-1",
+      decision: "allow_once",
+    };
+    const abortReq: AbortCoworkerSetupTurnRequest = {
+      id: "swarm",
+      scope_root: "/repos/alpha",
+    };
+    const closeReq: CloseCoworkerSetupSessionRequest = {
+      id: "swarm",
+      scope_root: "/repos/alpha",
+    };
+
+    const canonicalStart = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-setup-1",
+        machine_id: "m-01",
+        action: ActionStartCoworkerSetupSession,
+        issued_at: 1796221100,
+        nonce: "nonce-setup-1",
+        payload: startReq,
+      })
+    );
+    expect(canonicalStart).toBe(
+      `{"action":"start_coworker_setup_session","issued_at":1796221100,"machine_id":"m-01","nonce":"nonce-setup-1","payload":{"id":"swarm","prompt":"Install my private lint skill","scope_root":"/repos/alpha"},"req_id":"req-setup-1"}`
+    );
+
+    const vm = new VaultKeyManager();
+    await vm.unlockWithPassphrase(
+      GO_VECTOR_PASSPHRASE,
+      GO_VECTOR_SALT_B64,
+      false,
+      GO_VECTOR_PUBKEY_B64
+    );
+    const pubKey = await crypto.subtle.importKey(
+      "raw",
+      base64ToUint8Array(GO_VECTOR_PUBKEY_B64),
+      { name: "Ed25519" },
+      false,
+      ["verify"]
+    );
+    for (const [action, payload] of [
+      [ActionDeleteCoworkerSkill, delReq],
+      [ActionStartCoworkerSetupSession, startReq],
+      [ActionSendCoworkerSetupPrompt, sendReq],
+      [ActionRespondCoworkerSetupInteraction, respReq],
+      [ActionAbortCoworkerSetupTurn, abortReq],
+      [ActionCloseCoworkerSetupSession, closeReq],
+    ] as const) {
+      const env = await vm.signWriteEnvelope("m-01", action, payload);
+      const { owner_sig, ...unsigned } = env;
+      const valid = await crypto.subtle.verify(
+        { name: "Ed25519" },
+        pubKey,
+        base64ToUint8Array(owner_sig),
+        new Uint8Array(canonicalWriteBytes(unsigned))
+      );
+      expect(valid).toBe(true);
+    }
+
+    const skill: CoworkerSkillSummary = {
+      dir_name: "go-lint",
+      name: "Go Lint",
+      description: "Strict Go linting checklist",
+      file_count: 2,
+      total_bytes: 512,
+      files: ["SKILL.md", "scripts/check.sh"],
+      updated_at: 1796221100,
+    };
+    const detail: CoworkerSkillDetail = {
+      summary: skill,
+      rel_path: "SKILL.md",
+      content: "---\nname: Go Lint\n---\n# Go Lint",
+    };
+    const sess: CoworkerSetupSessionState = {
+      setup_id: "setup-abcdef012345",
+      machine_id: "m-01",
+      coworker_id: "swarm",
+      scope_root: "/repos/alpha",
+      work_dir: "/repos/alpha/.hydra/coworkers/swarm",
+      agent_type: "codex",
+      status: "idle",
+      messages: [
+        { id: "msg-1", role: "owner", body_md: startReq.prompt, created_at: 1796221100 },
+      ],
+      created_at: 1796221100,
+      updated_at: 1796221105,
+    };
+    const ev: CoworkerSetupSessionUpdatedEvent = {
+      machine_id: "m-01",
+      coworker_id: "swarm",
+      scope_root: "/repos/alpha",
+      session: sess,
+    };
+    expect(detail.summary.dir_name).toBe("go-lint");
+    expect(ev.session?.setup_id).toBe("setup-abcdef012345");
   });
 });
