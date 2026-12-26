@@ -55,7 +55,7 @@ test.describe("Machine Hot Config & DirectoryPicker + New Project E2E", () => {
       await expect(page.getByTestId("cli-full-access-confirm-dialog")).toHaveCount(0);
     }
     // false -> true MUST show role="alertdialog" confirmation
-    await codexFullAccess.check();
+    await codexFullAccess.click();
     const fullAccessDialog = page.getByTestId("cli-full-access-confirm-dialog");
     await expect(fullAccessDialog).toBeVisible();
     await fullAccessDialog.getByTestId("cli-full-access-confirm-btn").click();
@@ -79,7 +79,7 @@ test.describe("Machine Hot Config & DirectoryPicker + New Project E2E", () => {
     await page.getByRole("button", { name: /New Session/i }).first().click();
     const newSessionDialog = page.getByRole("dialog", { name: /New Session/i });
     await expect(newSessionDialog).toBeVisible();
-    const browseBtn = newSessionDialog.getByRole("button", { name: /^Browse$/i }).first();
+    const browseBtn = newSessionDialog.getByRole("button", { name: /^Browse\.\.\.$/i }).first();
     if (await browseBtn.isVisible().catch(() => false)) {
       await browseBtn.click();
     }
@@ -111,7 +111,7 @@ test.describe("Machine Hot Config & DirectoryPicker + New Project E2E", () => {
     expect(fs.existsSync(path.join(expectedCreatedPath, ".git"))).toBe(true);
 
     // Reopen DirectoryPicker inside extraRoot and test duplicate name ERR_CONFLICT
-    await newSessionDialog.getByRole("button", { name: /^Browse$/i }).first().click();
+    await newSessionDialog.getByRole("button", { name: /^Browse\.\.\.$/i }).first().click();
     const extraJump2 = newSessionDialog
       .getByRole("button", { name: path.basename(extraRoot) })
       .first();
@@ -139,7 +139,7 @@ test.describe("Machine Hot Config & DirectoryPicker + New Project E2E", () => {
     await page.getByRole("button", { name: "设置" }).first().click();
     const zhSettings = page.getByRole("dialog", { name: "设置" });
     await expect(zhSettings).toBeVisible({ timeout: 15_000 });
-    await zhSettings.getByRole("button", { name: "主机与 Skills" }).click();
+    await zhSettings.getByRole("tab", { name: "主机与 Skills" }).click();
 
     await expect(zhSettings.getByTestId("machine-subtab-general")).toContainText("基础与目录");
     await expect(zhSettings.getByTestId("machine-subtab-clis")).toContainText("CLI 引擎");
