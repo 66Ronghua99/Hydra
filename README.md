@@ -76,6 +76,14 @@ Download **Hydra Companion** (everything included):
 - [Linux x64 (.deb)](https://github.com/66Ronghua99/Hydra/releases/download/dev-latest/hydra-companion-linux-amd64.deb)
 - [All releases](https://github.com/66Ronghua99/Hydra/releases)
 
+> [!NOTE]
+> **First-time launch (unsigned open-source builds)**
+> - **macOS** (*"Hydra Companion is damaged and can't be opened"* or *"Apple could not verify"*):
+>   - **Fastest (Terminal)**: Drag **Hydra Companion.app** into `/Applications`, then run `xattr -cr "/Applications/Hydra Companion.app"` (or run `xattr -cr ~/Downloads/hydra-companion-darwin-arm64.dmg` before opening the DMG).
+>   - **System Settings (incl. macOS Sequoia)**: Open **System Settings → Privacy & Security → Open Anyway**.
+> - **Windows** (*"Windows protected your PC"*): Click **More info → Run anyway** (you can verify the installer's SHA-256 against `hydra-companion-checksums.txt` on the GitHub Release page first).
+> - [Full installation & troubleshooting guide →](docs/getting-started.md#troubleshooting-app-wont-open-after-installing)
+
 Open **Hydra Companion**, choose **Local Standalone**, set your credentials and workspace folder, and launch Hydra in your browser—no terminal or Tailscale required. When you want phone access or additional machines, switch to **Tailscale Remote** in one click from the Companion dashboard. [Getting Started →](docs/getting-started.md)
 
 ### CLI / Headless Servers (macOS & Linux)

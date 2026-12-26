@@ -14,15 +14,20 @@ Every **Hydra Companion** installer is self-contained with all required binaries
 ### Download & Install
 Download the installer for your platform from [GitHub Releases](https://github.com/66Ronghua99/Hydra/releases):
 - **macOS (Apple Silicon)**: [`hydra-companion-darwin-arm64.dmg`](https://github.com/66Ronghua99/Hydra/releases/download/dev-latest/hydra-companion-darwin-arm64.dmg)
-  - Open-source macOS builds are currently unsigned. Remove the browser quarantine flag before opening the first downloaded DMG, then drag **Hydra Companion.app** to `/Applications`:
+  - Open the DMG, drag **Hydra Companion.app** into `/Applications`, and clear the browser quarantine flag (open-source builds are currently unsigned):
     ```bash
-    xattr -cr ~/Downloads/hydra-companion-darwin-arm64.dmg
+    xattr -cr "/Applications/Hydra Companion.app"
     ```
+    *(Alternatively, run `xattr -cr ~/Downloads/hydra-companion-darwin-arm64.dmg` before opening the DMG, or allow it via **System Settings → Privacy & Security → Open Anyway**.)*
+  - Once launched, **Hydra Companion** lives in your **top menu bar tray**—click the Hydra tray icon anytime to reopen or hide the window.
   - *(Subsequent upgrades via the built-in self-updater replace the `.app` locally without quarantine flags.)*
 - **Windows (x64)**: [`hydra-windows-amd64-setup.exe`](https://github.com/66Ronghua99/Hydra/releases/download/dev-latest/hydra-windows-amd64-setup.exe)
   - Runs as a single current-user installer with no admin/UAC prompt required.
+  - Because open-source builds are not EV code-signed, Windows SmartScreen may show *"Windows protected your PC"*—click **More info → Run anyway** (you can verify the installer's SHA-256 against `hydra-companion-checksums.txt` first).
 - **Linux (x64)**: [`hydra-companion-linux-amd64.deb`](https://github.com/66Ronghua99/Hydra/releases/download/dev-latest/hydra-companion-linux-amd64.deb)
-  - Install via `sudo dpkg -i ~/Downloads/hydra-companion-linux-amd64.deb` (or your desktop software installer).
+  - Install via `sudo dpkg -i ~/Downloads/hydra-companion-linux-amd64.deb` (or your desktop software installer). If `dpkg` reports missing dependencies, run `sudo apt-get install -f`.
+
+If the app still won't open on first launch, see [Troubleshooting: App Won't Open After Installing](#troubleshooting-app-wont-open-after-installing).
 
 ### Launch in 3 Steps (Zero Terminal)
 1. Open **Hydra Companion** and pick **Local Standalone (Recommended)**.
@@ -128,6 +133,47 @@ curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/dev/scripts/insta
 # Download via an HTTPS GitHub mirror:
 curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/dev/scripts/install.sh | bash -s -- \
   --role worker --mirror https://your-https-mirror.example.com
+```
+
+---
+
+## Troubleshooting: App Won't Open After Installing
+
+Open-source **Hydra Companion** builds are currently unsigned (no paid Apple Developer notarization or Windows EV code-signing certificate yet), so OS download-quarantine guards may block the very first launch. Keep system-wide security protections enabled—only allow the verified Hydra file itself using the steps below.
+
+### macOS (Gatekeeper: *"is damaged and can't be opened"* or *"Apple could not verify"*)
+1. **Recommended (Terminal — works on all macOS versions including Sequoia)**:
+   Make sure **Hydra Companion.app** is copied to `/Applications`, then clear the `com.apple.quarantine` attribute on that app only:
+   ```bash
+   xattr -cr "/Applications/Hydra Companion.app"
+   ```
+   *(If macOS blocks opening the `.dmg` itself, run `xattr -cr ~/Downloads/hydra-companion-darwin-arm64.dmg` first.)*
+2. **System Settings (GUI)**:
+   Try opening **Hydra Companion** once, dismiss the dialog, then go to **System Settings → Privacy & Security**, scroll to the **Security** section, and click **Open Anyway**.
+3. **App launched, but where is the window?**
+   On macOS, **Hydra Companion** runs as a **top menu bar tray app**—look for the Hydra icon in the menu bar near the clock and click it to show the window.
+
+### Windows (SmartScreen: *"Windows protected your PC"*)
+1. In the blue SmartScreen prompt, click **More info** and then **Run anyway**.
+2. If Windows marks the downloaded `.exe` as blocked in File Explorer, right-click `hydra-windows-amd64-setup.exe` → **Properties** → check **Unblock** → **Apply**.
+
+### Verify SHA-256 Checksum Offline (Recommended Before Allowing)
+Every release publishes [`hydra-companion-checksums.txt`](https://github.com/66Ronghua99/Hydra/releases) alongside the installers. Compare your local hash against the matching line in `hydra-companion-checksums.txt`:
+
+- **macOS / Linux**:
+  ```bash
+  shasum -a 256 ~/Downloads/hydra-companion-darwin-arm64.dmg
+  ```
+- **Windows (PowerShell)**:
+  ```powershell
+  Get-FileHash -Algorithm SHA256 "$HOME\Downloads\hydra-windows-amd64-setup.exe"
+  ```
+
+### Linux (`.deb` Dependency Errors)
+If `sudo dpkg -i ~/Downloads/hydra-companion-linux-amd64.deb` exits with missing package dependencies (for example WebKitGTK or AppIndicator libraries), install them and finish configuring the package with:
+
+```bash
+sudo apt-get update && sudo apt-get install -f
 ```
 
 ---
