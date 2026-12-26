@@ -1,10 +1,103 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { WorkroomMessage, WorkroomSummary } from "@hydra/protocol";
 import { resolveWorkroomFileTarget } from "./coworkerFileLinks.js";
 import { RoomFeedMessageCard } from "./RoomFeedMessageCard.js";
-import { translate } from "../../i18n/index.js";
+import { translate, type TranslateFn } from "../../i18n/index.js";
+
+const protocolSpy = vi.hoisted(() => ({
+  extractMessageFileReferences: null as ReturnType<typeof vi.fn> | null,
+}));
+
+vi.mock("@hydra/protocol", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@hydra/protocol")>();
+  const spy = vi.fn(actual.extractMessageFileReferences);
+  protocolSpy.extractMessageFileReferences = spy;
+  return {
+    ...actual,
+    extractMessageFileReferences: spy,
+  };
+});
+
+const hookHarness = vi.hoisted(() => ({
+  active: false,
+  slots: [] as unknown[],
+  cursor: 0,
+}));
+
+function depsChanged(prev?: unknown[], next?: unknown[]): boolean {
+  if (!prev || !next || prev.length !== next.length) return true;
+  for (let i = 0; i < prev.length; i++) {
+    if (!Object.is(prev[i], next[i])) return true;
+  }
+  return false;
+}
+
+vi.mock("react", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("react")>();
+  const useState = ((init: unknown) => {
+    if (!hookHarness.active) {
+      return (actual.useState as (i: unknown) => unknown)(init);
+    }
+    const idx = hookHarness.cursor++;
+    if (idx >= hookHarness.slots.length) {
+      hookHarness.slots.push(typeof init === "function" ? (init as () => unknown)() : init);
+    }
+    const setState = (next: unknown) => {
+      hookHarness.slots[idx] =
+        typeof next === "function"
+          ? (next as (prev: unknown) => unknown)(hookHarness.slots[idx])
+          : next;
+    };
+    return [hookHarness.slots[idx], setState];
+  }) as unknown as typeof actual.useState;
+  const useMemo = ((fn: () => unknown, deps?: unknown[]) => {
+    if (!hookHarness.active) {
+      return actual.useMemo(fn, deps as React.DependencyList);
+    }
+    const idx = hookHarness.cursor++;
+    const prev = hookHarness.slots[idx] as { val: unknown; deps?: unknown[] } | undefined;
+    if (!prev || depsChanged(prev.deps, deps)) {
+      hookHarness.slots[idx] = { val: fn(), deps };
+    }
+    return (hookHarness.slots[idx] as { val: unknown }).val;
+  }) as unknown as typeof actual.useMemo;
+  return {
+    ...actual,
+    default: {
+      ...actual,
+      useState,
+      useMemo,
+    },
+    useState,
+    useMemo,
+  };
+});
+
+afterEach(() => {
+  hookHarness.active = false;
+  hookHarness.slots = [];
+  hookHarness.cursor = 0;
+  protocolSpy.extractMessageFileReferences?.mockClear();
+});
+
+function findElement(
+  node: React.ReactNode,
+  pred: (el: React.ReactElement<Record<string, unknown>>) => boolean
+): React.ReactElement<Record<string, unknown>> | null {
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const found = findElement(child, pred);
+      if (found) return found;
+    }
+    return null;
+  }
+  if (!React.isValidElement(node)) return null;
+  const el = node as React.ReactElement<Record<string, unknown>>;
+  if (pred(el)) return el;
+  return findElement(el.props.children as React.ReactNode, pred);
+}
 
 function makeWorkroom(overrides: Partial<WorkroomSummary> = {}): WorkroomSummary {
   return {
@@ -278,5 +371,123 @@ describe("RoomFeedMessageCard Referenced Files chip bar", () => {
     expect(html).toContain('data-file-path="/Users/dev/demo/report.pdf"');
     expect(html).not.toContain('data-file-path="README.md"');
     expect(html).not.toContain('data-testid="feed-file-workspace-select-77"');
+  });
+
+  it("memoizes extractMessageFileReferences across unrelated workroom updates (MF-1 perf regression)", () => {
+    const spy = protocolSpy.extractMessageFileReferences!;
+    spy.mockClear();
+
+    const baseRoom = makeWorkroom({
+      updated_at: 1700000100,
+      message_count: 3,
+      members: [
+        {
+          room_id: "rm-1",
+          coworker_id: "swarm",
+          display_name: "Swarm",
+          scope_root: "",
+          status: "idle",
+          consecutive_failures: 0,
+          last_read_msg_id: 77,
+          joined_at: 1700000000,
+          last_active_at: 1700000100,
+        },
+      ],
+    });
+    const msg: WorkroomMessage = {
+      id: 77,
+      room_id: baseRoom.id,
+      sender_type: "coworker",
+      sender_id: "swarm",
+      recipients: ["owner"],
+      kind: "message",
+      body_md: "Please check `docs/spec.md` and `src/App.tsx:10`.",
+      created_at: 1700000100,
+    };
+    const stableT: TranslateFn = (k, p) => translate("en", k, p);
+    const noop = () => {};
+    const cardFn = (
+      RoomFeedMessageCard as unknown as {
+        type: (p: React.ComponentProps<typeof RoomFeedMessageCard>) => React.ReactNode;
+      }
+    ).type;
+
+    const getRefsBar = (room: WorkroomSummary, overrideMsg = msg, primary = "/Users/dev/codes/app") => {
+      const tree = cardFn({
+        msg: overrideMsg,
+        workroom: room,
+        primaryPath: primary,
+        isArchived: false,
+        expanded: false,
+        isJumpHighlighted: false,
+        locale: "en",
+        t: stableT,
+        onToggleRefreshMarker: noop,
+        onQuoteForward: noop,
+        onOpenFileLink: noop,
+        registerMessageNode: noop,
+      });
+      return findElement(tree, (el) => {
+        const memoType = el.type as { $$typeof?: symbol; type?: { name?: string } };
+        return (
+          memoType?.$$typeof === Symbol.for("react.memo") &&
+          Boolean(memoType?.type?.name?.startsWith("FeedReferencedFilesBar"))
+        );
+      });
+    };
+
+    // 1. Initial render: FeedReferencedFilesBar is React.memo-wrapped and extracts once
+    const bar1 = getRefsBar(baseRoom);
+    expect(bar1).not.toBeNull();
+    expect(bar1!.props).not.toHaveProperty("workroom");
+
+    const barFn = (
+      bar1!.type as unknown as {
+        type: (p: Record<string, unknown>) => React.ReactNode;
+      }
+    ).type;
+
+    hookHarness.active = true;
+    hookHarness.cursor = 0;
+    barFn(bar1!.props);
+    expect(spy).toHaveBeenCalledTimes(1);
+
+    // 2. Unrelated workroom changes (updated_at, message_count, member status) with same workspaces ref:
+    //    FeedReferencedFilesBar receives strictly Object.is-equal props (React.memo bailout)
+    //    AND even if re-executed, useMemo hits cache -> still called strictly once.
+    const updatedRoomSameWorkspaces: WorkroomSummary = {
+      ...baseRoom,
+      updated_at: 1700000999,
+      message_count: 99,
+      members: [{ ...baseRoom.members[0]!, status: "running" }],
+    };
+    const bar2 = getRefsBar(updatedRoomSameWorkspaces);
+    expect(bar2).not.toBeNull();
+    for (const key of Object.keys(bar1!.props)) {
+      expect(Object.is(bar1!.props[key], bar2!.props[key]), `prop ${key} must remain referentially equal`).toBe(
+        true
+      );
+    }
+
+    // 3. Even when WS snapshot replaces workspaces with a brand-new array reference,
+    //    FeedReferencedFilesBar re-renders and hits useMemo([bodyMd, primaryPath]) -> STILL 1 call!
+    const updatedRoomNewWorkspaces: WorkroomSummary = {
+      ...updatedRoomSameWorkspaces,
+      workspaces: baseRoom.workspaces.map((w) => ({ ...w })),
+    };
+    const bar3 = getRefsBar(updatedRoomNewWorkspaces);
+    expect(bar3).not.toBeNull();
+    hookHarness.cursor = 0;
+    barFn(bar3!.props);
+    expect(spy).toHaveBeenCalledTimes(1);
+
+    // 4. Only when body_md or primaryPath changes does extraction recompute
+    const bar4 = getRefsBar(updatedRoomNewWorkspaces, {
+      ...msg,
+      body_md: "Updated reference `README.md`.",
+    });
+    hookHarness.cursor = 0;
+    barFn(bar4!.props);
+    expect(spy).toHaveBeenCalledTimes(2);
   });
 });

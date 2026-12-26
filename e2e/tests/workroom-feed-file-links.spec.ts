@@ -89,6 +89,11 @@ test.describe("Workroom Feed Clickable File References E2E", () => {
       Buffer.from(TINY_PNG_BASE64, "base64")
     );
     fs.writeFileSync(path.join(docsDir, "report.pdf"), MINIMAL_PDF_CONTENT, "utf8");
+    fs.writeFileSync(
+      path.join(qaEnv.repoDir, ".env"),
+      "HYDRA_E2E_SECRET_DO_NOT_LEAK=top-secret-value\n",
+      "utf8"
+    );
 
     await loginAndUnlock(page, qaEnv);
     await setMachineMode(page, "control");
@@ -118,7 +123,7 @@ test.describe("Workroom Feed Clickable File References E2E", () => {
     const absPdfPath = path.join(qaEnv.repoDir, "docs", "report.pdf");
     const msgText = [
       "Please inspect `docs/notes.ts:2-3`, `assets/diagram.png`, and " + absPdfPath + ".",
-      "Ignore CLI `go test ./...`, version `v1.2.3`, and secret `.env`.",
+      "Ignore CLI `go test ./...`, version `v1.2.3`, and secret `.env` (explicit trap: [secret](.env)).",
     ].join("\n");
 
     const input = page.getByLabel("Workroom message input");
@@ -160,6 +165,16 @@ test.describe("Workroom Feed Clickable File References E2E", () => {
     await expect(
       page.locator('iframe[src^="blob:"], object[data^="blob:"], [data-testid="media-pdf-preview"]').first()
     ).toBeVisible({ timeout: 15_000 });
+
+    // 4b. Click explicit sensitive link [secret](.env) -> verify backend rejection error is shown and secret never leaks
+    const secretLinkBtn = page.getByRole("button", { name: "secret", exact: true }).first();
+    await expect(secretLinkBtn).toBeVisible();
+    await secretLinkBtn.click();
+    const viewerAlert = page.getByRole("alert").filter({
+      hasText: /sensitive|blocked|forbidden|ERR_PATH_FORBIDDEN|denied/i,
+    });
+    await expect(viewerAlert.first()).toBeVisible({ timeout: 15_000 });
+    await expect(page.locator("body")).not.toContainText("HYDRA_E2E_SECRET_DO_NOT_LEAK");
 
     // 5. Switch to zh-CN and test 390x844 mobile FileViewerModal with zero horizontal overflow
     await page.evaluate(() => {
