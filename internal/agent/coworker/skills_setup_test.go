@@ -587,6 +587,23 @@ func TestSetupSessionFullLifecycleInteractionsThrottleAndWatcherIsolation(t *tes
 	if !mgr.IsInternalPath(filepath.Join(mgr.globalDir, "coworkers", "global-bot")) {
 		t.Fatalf("expected IsInternalPath=true for global coworker dir")
 	}
+	// IsCoworkerConfigPath matches ONLY coworker config dirs (global & project-local),
+	// NEVER workrooms/<id>/scratch, workroom-worktrees/<id>/<member>, or normal project roots.
+	if !mgr.IsCoworkerConfigPath(startResp.Session.WorkDir) {
+		t.Fatalf("expected IsCoworkerConfigPath=true for project-local coworker dir %q", startResp.Session.WorkDir)
+	}
+	if !mgr.IsCoworkerConfigPath(filepath.Join(mgr.globalDir, "coworkers", "global-bot")) {
+		t.Fatalf("expected IsCoworkerConfigPath=true for global coworker dir")
+	}
+	for _, nonConfigPath := range []string{
+		filepath.Join(mgr.globalDir, "workrooms", "rm-1", "scratch"),
+		filepath.Join(mgr.globalDir, "workroom-worktrees", "rm-1", "m1"),
+		projectDir,
+	} {
+		if mgr.IsCoworkerConfigPath(nonConfigPath) {
+			t.Fatalf("expected IsCoworkerConfigPath=false for %q", nonConfigPath)
+		}
+	}
 
 	// GetCoworkerSetupSession recovers state.
 	got, err := mgr.GetCoworkerSetupSession(ctx, protocol.GetCoworkerSetupSessionRequest{ID: "ops", ScopeRoot: projectDir})

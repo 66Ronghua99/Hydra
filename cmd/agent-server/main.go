@@ -658,12 +658,12 @@ func getenvFallback(primary, legacy string) string {
 	return strings.TrimSpace(os.Getenv(legacy))
 }
 
-// parseCoworkerTurnStallHardSecEnv parses HYDRA_COWORKER_TURN_STALL_TIMEOUT_SEC
-// strictly in integer seconds and clamps to [60, 3600] BEFORE any time.Duration
-// multiplication so huge integers can never overflow int64 nanoseconds.
 // classifyCoworkerInternalSession determines whether a runtime callback event
-// belongs to an active Setup Session or any Coworker internal working directory
-// (including the early CreateSession window before setupBySessionKey is populated).
+// belongs to an active ephemeral 1v1 Setup Session (including the early
+// CreateSession startup window before setupBySessionKey is populated, identified
+// via IsCoworkerConfigPath). Normal Workroom member sessions running in
+// workrooms/<id>/scratch or workroom-worktrees/<id>/<member> are NOT matched so
+// embedded Member Live View continues receiving live updates and interactions.
 func classifyCoworkerInternalSession(cw *coworker.Manager, rtMgr *runtime.Manager, agentType, sessionID string) (isSetup bool, suppressMain bool) {
 	if cw == nil {
 		return false, false
@@ -671,12 +671,15 @@ func classifyCoworkerInternalSession(cw *coworker.Manager, rtMgr *runtime.Manage
 	if cw.IsSetupSession(agentType, sessionID) {
 		return true, true
 	}
-	if rtMgr != nil && cw.IsInternalPath(rtMgr.SessionProjectPath(agentType, sessionID)) {
+	if rtMgr != nil && cw.IsCoworkerConfigPath(rtMgr.SessionProjectPath(agentType, sessionID)) {
 		return false, true
 	}
 	return false, false
 }
 
+// parseCoworkerTurnStallHardSecEnv parses HYDRA_COWORKER_TURN_STALL_TIMEOUT_SEC
+// strictly in integer seconds and clamps to [60, 3600] BEFORE any time.Duration
+// multiplication so huge integers can never overflow int64 nanoseconds.
 func parseCoworkerTurnStallHardSecEnv(raw string) int {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {

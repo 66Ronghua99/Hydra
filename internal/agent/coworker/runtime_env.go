@@ -527,6 +527,22 @@ func computeInternalRoots(globalDir string) []string {
 	return roots
 }
 
+func computeCoworkerConfigRoots(cleanGlobal string) []string {
+	if cleanGlobal == "" {
+		return nil
+	}
+	roots := []string{
+		filepath.Join(cleanGlobal, "coworkers"),
+	}
+	if eval, err := filepath.EvalSymlinks(cleanGlobal); err == nil {
+		resolvedGlobal := filepath.Clean(eval)
+		if resolvedGlobal != cleanGlobal {
+			roots = append(roots, filepath.Join(resolvedGlobal, "coworkers"))
+		}
+	}
+	return roots
+}
+
 func hasProjectCoworkersSegment(p string) bool {
 	slash := filepath.ToSlash(filepath.Clean(p))
 	return strings.Contains(slash, "/.hydra/coworkers/") || strings.HasSuffix(slash, "/.hydra/coworkers")
@@ -556,6 +572,41 @@ func (m *Manager) IsInternalPath(projectPath string) bool {
 				return true
 			}
 			for _, root := range m.internalRoots {
+				if isPathWithin(root, resolvedTarget) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// IsCoworkerConfigPath reports whether projectPath lies strictly inside a
+// Coworker configuration directory (<globalDir>/coworkers/... or any
+// Project-Local <project>/.hydra/coworkers/... subtree), used as the working
+// directory of ephemeral 1v1 Setup Sessions. Unlike IsInternalPath, it NEVER
+// matches <globalDir>/workrooms/... or <globalDir>/workroom-worktrees/... so
+// normal Workroom member sessions keep receiving live updates and interactions.
+func (m *Manager) IsCoworkerConfigPath(projectPath string) bool {
+	if m == nil || strings.TrimSpace(projectPath) == "" {
+		return false
+	}
+	cleanTarget := filepath.Clean(projectPath)
+	if hasProjectCoworkersSegment(cleanTarget) {
+		return true
+	}
+	for _, root := range m.coworkerConfigRoots {
+		if isPathWithin(root, cleanTarget) {
+			return true
+		}
+	}
+	if eval, err := filepath.EvalSymlinks(cleanTarget); err == nil {
+		resolvedTarget := filepath.Clean(eval)
+		if resolvedTarget != cleanTarget {
+			if hasProjectCoworkersSegment(resolvedTarget) {
+				return true
+			}
+			for _, root := range m.coworkerConfigRoots {
 				if isPathWithin(root, resolvedTarget) {
 					return true
 				}

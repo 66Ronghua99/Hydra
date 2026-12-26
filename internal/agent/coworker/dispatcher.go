@@ -159,6 +159,7 @@ type Manager struct {
 	sockPath              string
 	hydraBin              string
 	internalRoots           []string
+	coworkerConfigRoots     []string
 	defaultTurnStallHardSec int
 	turnStallTimeout        time.Duration
 	turnStallWarnTimeout    time.Duration
@@ -276,6 +277,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		sockPath:                filepath.Clean(sockPath),
 		hydraBin:                resolveHydraBinary(cfg.HydraBin),
 		internalRoots:           computeInternalRoots(cleanGlobal),
+		coworkerConfigRoots:     computeCoworkerConfigRoots(cleanGlobal),
 		defaultTurnStallHardSec: defaultHardSec,
 		turnStallTimeout:        stallTimeout,
 		turnStallWarnTimeout:    stallWarnTimeout,

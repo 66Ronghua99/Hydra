@@ -89,7 +89,9 @@ func TestClassifyCoworkerInternalSessionEarlyCreateWindow(t *testing.T) {
 	projectDir := filepath.Join(tmp, "my-repo")
 	globalCWDir := filepath.Join(globalDir, "coworkers", "alpha")
 	localCWDir := filepath.Join(projectDir, ".hydra", "coworkers", "beta")
-	for _, d := range []string{globalCWDir, localCWDir} {
+	workroomScratchDir := filepath.Join(globalDir, "workrooms", "rm-1", "scratch")
+	workroomWorktreeDir := filepath.Join(globalDir, "workroom-worktrees", "rm-1", "m1")
+	for _, d := range []string{globalCWDir, localCWDir, workroomScratchDir, workroomWorktreeDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
@@ -114,9 +116,10 @@ func TestClassifyCoworkerInternalSessionEarlyCreateWindow(t *testing.T) {
 	t.Cleanup(cwMgr.Shutdown)
 
 	var (
-		rtMgr             *runtime.Manager
-		mainEventsEmitted atomic.Int32
-		checkedDuringSend atomic.Bool
+		rtMgr                 *runtime.Manager
+		mainInteractionsEmit  atomic.Int32
+		mainLiveUpdatesEmit   atomic.Int32
+		checkedDuringSend     atomic.Bool
 	)
 	drv := &earlyEventMockDriver{}
 	cfg := &config.Config{
@@ -130,7 +133,7 @@ func TestClassifyCoworkerInternalSessionEarlyCreateWindow(t *testing.T) {
 			if _, suppress := classifyCoworkerInternalSession(cwMgr, rtMgr, ev.AgentType, ev.SessionID); suppress {
 				return
 			}
-			mainEventsEmitted.Add(1)
+			mainInteractionsEmit.Add(1)
 		},
 		OnLiveUpdate: func(_ context.Context, ev protocol.SessionLiveUpdateEvent) {
 			if isSetup, suppress := classifyCoworkerInternalSession(cwMgr, rtMgr, ev.AgentType, ev.SessionID); suppress {
@@ -139,7 +142,7 @@ func TestClassifyCoworkerInternalSessionEarlyCreateWindow(t *testing.T) {
 				}
 				return
 			}
-			mainEventsEmitted.Add(1)
+			mainLiveUpdatesEmit.Add(1)
 		},
 	})
 	t.Cleanup(func() { rtMgr.Shutdown(context.Background()) })
@@ -184,11 +187,30 @@ func TestClassifyCoworkerInternalSessionEarlyCreateWindow(t *testing.T) {
 			t.Fatalf("expected (isSetup=false, suppress=true) for internal dir %q, got (%v, %v)", internalDir, isSetup, suppress)
 		}
 	}
-	if got := mainEventsEmitted.Load(); got != 0 {
-		t.Fatalf("expected 0 main-channel events leaked for internal coworker dirs, got %d", got)
+	if gotI, gotL := mainInteractionsEmit.Load(), mainLiveUpdatesEmit.Load(); gotI != 0 || gotL != 0 {
+		t.Fatalf("expected 0 main-channel events leaked for coworker config dirs, got interactions=%d liveUpdates=%d", gotI, gotL)
 	}
 
-	// 2. Normal user project session must NOT be suppressed.
+	// 2. Workroom scratch & worktree sessions MUST NOT be suppressed so embedded
+	//    WorkroomMemberView keeps receiving live updates and interaction approvals.
+	for _, memberDir := range []string{workroomScratchDir, workroomWorktreeDir} {
+		beforeI := mainInteractionsEmit.Load()
+		beforeL := mainLiveUpdatesEmit.Load()
+		sidMember, _, rpcErr := rtMgr.CreateSession(context.Background(), "codex", memberDir, runtime.PromptInput{Text: "workroom turn"}, runtime.ConfigPatch{})
+		if rpcErr != nil {
+			t.Fatalf("CreateSession(%s): %+v", memberDir, rpcErr)
+		}
+		if isSetup, suppress := classifyCoworkerInternalSession(cwMgr, rtMgr, "codex", sidMember); isSetup || suppress {
+			t.Fatalf("expected Workroom member dir %q NOT to be suppressed, got (%v, %v)", memberDir, isSetup, suppress)
+		}
+		if mainInteractionsEmit.Load() <= beforeI || mainLiveUpdatesEmit.Load() <= beforeL {
+			t.Fatalf("expected Workroom member dir %q to emit both interaction & live_update events", memberDir)
+		}
+	}
+
+	// 3. Normal user project session must NOT be suppressed.
+	beforeI := mainInteractionsEmit.Load()
+	beforeL := mainLiveUpdatesEmit.Load()
 	sidUser, _, rpcErr := rtMgr.CreateSession(context.Background(), "codex", projectDir, runtime.PromptInput{Text: "hello"}, runtime.ConfigPatch{})
 	if rpcErr != nil {
 		t.Fatalf("CreateSession(projectDir): %+v", rpcErr)
@@ -196,7 +218,7 @@ func TestClassifyCoworkerInternalSessionEarlyCreateWindow(t *testing.T) {
 	if isSetup, suppress := classifyCoworkerInternalSession(cwMgr, rtMgr, "codex", sidUser); isSetup || suppress {
 		t.Fatalf("expected normal project session NOT to be suppressed, got (%v, %v)", isSetup, suppress)
 	}
-	if got := mainEventsEmitted.Load(); got == 0 {
+	if mainInteractionsEmit.Load() <= beforeI || mainLiveUpdatesEmit.Load() <= beforeL {
 		t.Fatalf("expected normal project session events to reach main channel")
 	}
 }
