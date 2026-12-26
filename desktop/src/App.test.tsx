@@ -606,11 +606,28 @@ describe("Hydra Desktop Companion v2 — State-Aware UI & Security Invariants", 
       app_bundle_path: "/Applications/Hydra Companion.app",
       app_bundle_writable: true,
     };
+    const macReplaceApplied: ApplyUpdateResult = {
+      strategy: "macos_self_replace",
+      release_tag: "v0.2.0",
+      asset_name: "hydra-companion-darwin-arm64.app.tar.gz",
+      sha256: "a".repeat(64),
+      target_path: "/Applications/Hydra Companion.app",
+      restarted: true,
+      install_command: null,
+      message: "Updated Hydra Companion. Closing this version and launching the new version...",
+    };
     const htmlMacReplace = renderToStaticMarkup(
-      <App initialSnapshot={baseSnap} initialLocale="en" initialUpdateCheck={macReplaceCheck} />
+      <App
+        initialSnapshot={baseSnap}
+        initialLocale="en"
+        initialUpdateCheck={macReplaceCheck}
+        initialApplyResult={macReplaceApplied}
+      />
     );
     expect(htmlMacReplace).toContain("Update &amp; Restart");
     expect(htmlMacReplace).toContain("aaaaaaaaaaaaaaaa");
+    expect(htmlMacReplace).toContain('data-testid="update-restarting-note"');
+    expect(htmlMacReplace).toContain("Closing this version and launching the new version");
 
     const macDmgCheck: UpdateCheckResult = {
       ...macReplaceCheck,

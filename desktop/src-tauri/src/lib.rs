@@ -31,8 +31,8 @@ use crate::hub_init::{initialize_embedded_hub_once, HubInitRequest, HubInitRespo
 use crate::installer::{
     apply_companion_update as run_apply_companion_update,
     check_companion_update as run_check_companion_update,
-    install_hydra_binaries as run_install_hydra_binaries, ApplyUpdateResult,
-    InstallBinariesResult, InstallNetworkOptions, UpdateCheckResult,
+    install_hydra_binaries as run_install_hydra_binaries, spawn_macos_relaunch_after_exit,
+    ApplyUpdateResult, InstallBinariesResult, InstallNetworkOptions, UpdateCheckResult,
 };
 use crate::local_mode::{
     inspect_local_hub_status_default, setup_local_standalone_once, switch_hub_network_mode_once,
@@ -242,6 +242,44 @@ async fn apply_companion_update(
         let exit_handle = app.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(250));
+            exit_handle.exit(0);
+        });
+    } else if res.strategy == "macos_self_replace" && !is_sandboxed_service_env() {
+        let target_path = Path::new(&res.target_path);
+        let meta = crate::security::assert_not_reparse_or_symlink(target_path)?;
+        let is_app_bundle = target_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.ends_with(".app") && n != ".app")
+            .unwrap_or(false);
+        if !meta.is_dir() || !is_app_bundle {
+            return Err(format!(
+                "Replaced macOS bundle path '{}' is not a valid .app directory",
+                target_path.display()
+            ));
+        }
+        spawn_macos_relaunch_after_exit(target_path, std::process::id())?;
+        // Record applied SHA-256 strictly AFTER the detached relaunch helper has spawned
+        // successfully, preventing permanent update lockout if helper launch fails.
+        if let Ok(hydra_dir) = hydra_home_dir() {
+            let _ = crate::companion_state::update_companion_preferences_at(
+                &hydra_dir,
+                CompanionPreferencesPatch {
+                    last_applied_companion_sha256: Some(res.sha256.clone()),
+                    ..Default::default()
+                },
+            );
+        }
+        res.restarted = true;
+        res.message =
+            "Updated Hydra Companion. Closing this version and launching the new version..."
+                .to_string();
+        let _ = app.emit("hydra://refresh", ());
+        let exit_handle = app.clone();
+        let pm_for_exit = Arc::clone(pm.inner());
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            pm_for_exit.shutdown_all();
             exit_handle.exit(0);
         });
     }
@@ -527,8 +565,8 @@ fn sync_tray_menu(app: AppHandle) -> Result<(), String> {
 
 fn show_main_window(app: &AppHandle, tab: Option<&str>) {
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
         let _ = window.unminimize();
+        let _ = window.show();
         let _ = window.set_focus();
     }
     if let Some(target_tab) = tab {
@@ -836,6 +874,11 @@ pub fn run() {
     let app = builder
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
+            #[cfg(target_os = "macos")]
+            {
+                // Run purely as a macOS menu bar tray accessory (hidden from Dock).
+                let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            }
             process_manager.auto_start_configured();
             #[cfg(not(windows))]
             {
