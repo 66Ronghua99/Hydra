@@ -3,7 +3,7 @@ import { expect, loginAndUnlock, setMachineMode, test } from "../src/fixtures.js
 import type { Page } from "@playwright/test";
 
 async function openCoworkersView(page: Page): Promise<void> {
-  const navBtn = page.getByRole("button", { name: /^Coworkers|AI 同事/i }).first();
+  const navBtn = page.getByRole("button", { name: /Coworkers|Co-Workers|AI 同事/i }).first();
   await expect(navBtn).toBeVisible();
   await navBtn.click();
   await expect(page.getByTestId("coworkers-view")).toBeVisible();
@@ -46,10 +46,12 @@ test.describe("Coworker Global vs Project-Local Scope E2E", () => {
       const picker = recruitDialog.getByTestId("recruit-scope-dir-picker");
       await expect(picker).toBeVisible();
       const demoDirBtn = picker.getByRole("button", { name: new RegExp(demoRepoName, "i") }).first();
-      if (await demoDirBtn.isVisible().catch(() => false)) {
-        await demoDirBtn.click();
-      }
-      const useThisBtn = picker.getByRole("button", { name: /Use This Directory|选择当前目录/i });
+      await expect(demoDirBtn).toBeVisible({ timeout: 10_000 });
+      await demoDirBtn.click();
+      await expect(picker).toContainText(demoRepoName);
+      const useThisBtn = picker.getByRole("button", {
+        name: /Use This Folder|Use This Directory|使用此目录|选择当前目录/i,
+      });
       await expect(useThisBtn).toBeVisible();
       await useThisBtn.click();
     }
