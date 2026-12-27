@@ -83,8 +83,6 @@ var fileLOCRatchet = map[string]int{
 	"internal/agent/checkpoint/manager.go":      878,
 	"internal/agent/config/discover.go":         952,
 	"internal/agent/files/write.go":             809,
-	"internal/agent/runtime/broker/client.go":   909,
-	"internal/agent/runtime/broker/server.go":   1766,
 	"internal/agent/runtime/jsonrpc.go":         1144,
 	"internal/agent/skillsmgr/manager.go":       971,
 	"internal/agent/store/state.go":             1451,

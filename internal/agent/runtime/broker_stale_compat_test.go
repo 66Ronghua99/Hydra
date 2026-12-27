@@ -319,8 +319,8 @@ func TestLegacyBrokerWithoutCapabilityStripsSSHConnectionOnEnsureProc(t *testing
 	})
 	drv.SetBrokerProvider(
 		func(ctx context.Context) (*broker.Client, error) { return client, nil },
-		func(string, *jsonrpcConn) {},
-		func(string, *jsonrpcConn) {},
+		func(string, brokerProcConn) {},
+		func(string, brokerProcConn) {},
 	)
 
 	conn, release, err := drv.acquireConnForDir(context.Background(), config.CLIPolicy{}, "", false)
@@ -371,8 +371,8 @@ func TestEnsureProcFallbackRetryWhenBrokerRejectsSSHConnection(t *testing.T) {
 	})
 	drv.SetBrokerProvider(
 		func(ctx context.Context) (*broker.Client, error) { return client, nil },
-		func(string, *jsonrpcConn) {},
-		func(string, *jsonrpcConn) {},
+		func(string, brokerProcConn) {},
+		func(string, brokerProcConn) {},
 	)
 
 	conn, release, err := drv.acquireConnForDir(context.Background(), config.CLIPolicy{}, "", false)

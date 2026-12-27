@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 	"github.com/66Ronghua99/Hydra/internal/version"
 )
 
@@ -493,5 +494,313 @@ func TestValidateEnvOverridesPerCLIAPIKeysAndGlobalSyncRejection(t *testing.T) {
 	}
 	if _, err := validateSyncableSpawnEnv([]string{"ANTHROPIC_BASE_URL=https://api.minimaxi.com/anthropic"}); err == nil {
 		t.Fatalf("validateSyncableSpawnEnv must reject ANTHROPIC_BASE_URL")
+	}
+}
+
+func TestAllowlistClaudePerSessionArgsAndFailClosed(t *testing.T) {
+	root := makeShortTempDir(t)
+	cfgDir := filepath.Join(root, "cfg")
+	geminiDir := filepath.Join(root, ".gemini")
+	projDir := filepath.Join(root, "project")
+	extraDir := filepath.Join(root, "extra")
+	for _, d := range []string{cfgDir, geminiDir, projDir, extraDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	fakeBin := writeFakeCLIWrapper(t, root, "fake-claude.sh")
+	writeTestBrokerConfig(t, cfgDir, fakeBin, func(cfg *config.Config) {
+		cfg.EnabledCLIs = []string{"agy", "codex", "omp", "kimi-code", "claude"}
+		cfg.CLIPolicies["claude"] = config.CLIPolicy{
+			BinaryPath:      fakeBin,
+			AllowFullAccess: false,
+		}
+	})
+
+	// 1. Valid fresh Claude session request resolves canonical ProcID, WorkDir, and exact args.
+	spec, err := resolveSpawnSpec(cfgDir, geminiDir, nil, EnsureProcRequest{
+		AgentType:      "claude",
+		SessionID:      "sess-123",
+		ProjectPath:    projDir,
+		Resume:         false,
+		PermissionMode: protocol.PermissionModeWorkspaceWrite,
+		AgentMode:      "default",
+		Model:          "claude-sonnet-4-6",
+		Effort:         "high",
+		AdditionalDirs: []string{extraDir},
+	})
+	if err != nil {
+		t.Fatalf("valid claude EnsureProcRequest failed: %v", err)
+	}
+	if spec.ProcID != "claude:sess-123" {
+		t.Fatalf("ProcID = %q, want %q", spec.ProcID, "claude:sess-123")
+	}
+	if spec.WorkDir != projDir {
+		t.Fatalf("WorkDir = %q, want %q", spec.WorkDir, projDir)
+	}
+	joined := strings.Join(spec.Args, " ")
+	for _, want := range []string{
+		"--permission-mode=acceptEdits",
+		"--session-id=sess-123",
+		"--model=claude-sonnet-4-6",
+		"--effort=high",
+		"--add-dir " + extraDir,
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected args to contain %q, got %v", want, spec.Args)
+		}
+	}
+
+	// 2. Resume=true + read-only / plan produces --permission-mode=plan and --resume=<id>.
+	resumeSpec, err := resolveSpawnSpec(cfgDir, geminiDir, nil, EnsureProcRequest{
+		ProcID:         ProcIDForSession("claude", "sess-123"),
+		AgentType:      "claude",
+		SessionID:      "sess-123",
+		ProjectPath:    projDir,
+		Resume:         true,
+		PermissionMode: protocol.PermissionModeWorkspaceWrite,
+		AgentMode:      "plan",
+	})
+	if err != nil {
+		t.Fatalf("valid resume claude EnsureProcRequest failed: %v", err)
+	}
+	resumeJoined := strings.Join(resumeSpec.Args, " ")
+	if !strings.Contains(resumeJoined, "--permission-mode=plan") || !strings.Contains(resumeJoined, "--resume=sess-123") {
+		t.Fatalf("unexpected resume args: %v", resumeSpec.Args)
+	}
+
+	roSpec, err := resolveSpawnSpec(cfgDir, geminiDir, nil, EnsureProcRequest{
+		AgentType:      "claude",
+		SessionID:      "sess-ro",
+		ProjectPath:    projDir,
+		PermissionMode: protocol.PermissionModeReadOnly,
+	})
+	if err != nil {
+		t.Fatalf("valid read-only claude EnsureProcRequest failed: %v", err)
+	}
+	if !strings.Contains(strings.Join(roSpec.Args, " "), "--permission-mode=plan") {
+		t.Fatalf("expected --permission-mode=plan for read-only, got %v", roSpec.Args)
+	}
+
+	// 3. Non-claude CLIs MUST reject any per-session launch field fail-closed (including whitespace-only).
+	for _, cli := range []string{"agy", "codex", "omp", "kimi-code"} {
+		badReqs := []EnsureProcRequest{
+			{AgentType: cli, SessionID: "s1"},
+			{AgentType: cli, SessionID: "   "},
+			{AgentType: cli, ProjectPath: projDir},
+			{AgentType: cli, ProjectPath: " "},
+			{AgentType: cli, Resume: true},
+			{AgentType: cli, PermissionMode: protocol.PermissionModeDefault},
+			{AgentType: cli, AgentMode: "plan"},
+			{AgentType: cli, Model: "claude-sonnet-4-6"},
+			{AgentType: cli, Effort: "high"},
+			{AgentType: cli, AdditionalDirs: []string{extraDir}},
+		}
+		for _, req := range badReqs {
+			if _, err := resolveSpawnSpec(cfgDir, geminiDir, nil, req); err == nil {
+				t.Fatalf("expected non-claude %q to reject per-session request %+v", cli, req)
+			}
+		}
+	}
+
+	// 4. Fail-closed rejections for invalid Claude fields, underscored modes, and policy violations.
+	notADirFile := filepath.Join(root, "plain.txt")
+	if err := os.WriteFile(notADirFile, []byte("hi"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	invalidClaudeReqs := []struct {
+		name string
+		req  EnsureProcRequest
+	}{
+		{"empty_session_id", EnsureProcRequest{AgentType: "claude", ProjectPath: projDir}},
+		{"flag_session_id", EnsureProcRequest{AgentType: "claude", SessionID: "--evil", ProjectPath: projDir}},
+		{"slash_session_id", EnsureProcRequest{AgentType: "claude", SessionID: "a/b", ProjectPath: projDir}},
+		{"space_session_id", EnsureProcRequest{AgentType: "claude", SessionID: "a b", ProjectPath: projDir}},
+		{"dotdot_session_id", EnsureProcRequest{AgentType: "claude", SessionID: "..", ProjectPath: projDir}},
+		{"relative_project_path", EnsureProcRequest{AgentType: "claude", SessionID: "s1", ProjectPath: "rel/dir"}},
+		{"missing_project_path", EnsureProcRequest{AgentType: "claude", SessionID: "s1", ProjectPath: filepath.Join(root, "nope")}},
+		{"file_project_path", EnsureProcRequest{AgentType: "claude", SessionID: "s1", ProjectPath: notADirFile}},
+		{"app_data_dir_on_claude", EnsureProcRequest{AgentType: "claude", SessionID: "s1", ProjectPath: projDir, AppDataDir: projDir}},
+		{"full_access_disallowed", EnsureProcRequest{AgentType: "claude", SessionID: "s1", ProjectPath: projDir, PermissionMode: protocol.PermissionModeFullAccess}},
+		{"underscored_workspace_write", EnsureProcRequest{AgentType: "claude", SessionID: "s1", ProjectPath: projDir, PermissionMode: "workspace_write"}},
+		{"underscored_read_only", EnsureProcRequest{AgentType: "claude", SessionID: "s1", ProjectPath: projDir, PermissionMode: "read_only"}},
+		{"underscored_full_access", EnsureProcRequest{AgentType: "claude", SessionID: "s1", ProjectPath: projDir, PermissionMode: "full_access"}},
+		{"unknown_permission_mode", EnsureProcRequest{AgentType: "claude", SessionID: "s1", ProjectPath: projDir, PermissionMode: "yolo"}},
+		{"unknown_agent_mode", EnsureProcRequest{AgentType: "claude", SessionID: "s1", ProjectPath: projDir, AgentMode: "evil"}},
+		{"bad_model", EnsureProcRequest{AgentType: "claude", SessionID: "s1", ProjectPath: projDir, Model: "--exec=bad"}},
+		{"bad_effort", EnsureProcRequest{AgentType: "claude", SessionID: "s1", ProjectPath: projDir, Effort: "ultra"}},
+		{"relative_additional_dir", EnsureProcRequest{AgentType: "claude", SessionID: "s1", ProjectPath: projDir, AdditionalDirs: []string{"relative"}}},
+		{"mismatched_proc_id", EnsureProcRequest{AgentType: "claude", ProcID: "claude:other", SessionID: "s1", ProjectPath: projDir}},
+	}
+	for _, tc := range invalidClaudeReqs {
+		if _, err := resolveSpawnSpec(cfgDir, geminiDir, nil, tc.req); err == nil {
+			t.Fatalf("expected invalid claude request %q (%+v) to be rejected", tc.name, tc.req)
+		}
+	}
+
+	// 5. full-access succeeds once AllowFullAccess=true is explicitly enabled in config.yaml.
+	writeTestBrokerConfig(t, cfgDir, fakeBin, func(cfg *config.Config) {
+		cfg.EnabledCLIs = []string{"claude"}
+		cfg.CLIPolicies["claude"] = config.CLIPolicy{
+			BinaryPath:      fakeBin,
+			AllowFullAccess: true,
+		}
+	})
+	fullSpec, err := resolveSpawnSpec(cfgDir, geminiDir, nil, EnsureProcRequest{
+		AgentType:      "claude",
+		SessionID:      "s-full",
+		ProjectPath:    projDir,
+		PermissionMode: protocol.PermissionModeFullAccess,
+	})
+	if err != nil {
+		t.Fatalf("expected full-access to succeed when AllowFullAccess=true, got %v", err)
+	}
+	if !strings.Contains(strings.Join(fullSpec.Args, " "), "--permission-mode=bypassPermissions") {
+		t.Fatalf("expected --permission-mode=bypassPermissions, got %v", fullSpec.Args)
+	}
+}
+
+func TestPrepareChildEnvClaudeHostKeyIsolation(t *testing.T) {
+	baseEnv := []string{
+		"PATH=/usr/bin",
+		"ANTHROPIC_API_KEY=sk-host-official-secret",
+		"ANTHROPIC_AUTH_TOKEN=sk-host-old-token",
+		"ANTHROPIC_BASE_URL=https://stale.host.example",
+		"ANTHROPIC_MODEL=claude-host-model",
+		"ANTHROPIC_DEFAULT_SONNET_MODEL=sonnet-host",
+		"ANTHROPIC_DEFAULT_OPUS_MODEL=opus-host",
+		"ANTHROPIC_DEFAULT_HAIKU_MODEL=haiku-host",
+		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=0",
+	}
+	thirdParty := []string{
+		"ANTHROPIC_BASE_URL=https://api.minimaxi.com/anthropic",
+		"ANTHROPIC_AUTH_TOKEN=sk-mm-profile-token-9999",
+		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
+	}
+
+	got := prepareChildEnv("claude", baseEnv, thirdParty)
+	envMap := make(map[string]string, len(got))
+	for _, kv := range got {
+		if idx := strings.IndexByte(kv, '='); idx > 0 {
+			envMap[kv[:idx]] = kv[idx+1:]
+		}
+	}
+	for _, strippedKey := range []string{
+		"ANTHROPIC_API_KEY",
+		"ANTHROPIC_MODEL",
+		"ANTHROPIC_DEFAULT_SONNET_MODEL",
+		"ANTHROPIC_DEFAULT_OPUS_MODEL",
+		"ANTHROPIC_DEFAULT_HAIKU_MODEL",
+	} {
+		if _, leaked := envMap[strippedKey]; leaked {
+			t.Fatalf("host %s leaked into third-party claude child env: %v", strippedKey, got)
+		}
+	}
+	if envMap["ANTHROPIC_BASE_URL"] != "https://api.minimaxi.com/anthropic" ||
+		envMap["ANTHROPIC_AUTH_TOKEN"] != "sk-mm-profile-token-9999" ||
+		envMap["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] != "1" {
+		t.Fatalf("expected third-party overrides applied cleanly, got %v", envMap)
+	}
+
+	// Official profile (no ANTHROPIC_BASE_URL override) preserves host ANTHROPIC_API_KEY.
+	official := prepareChildEnv("claude", []string{"PATH=/usr/bin", "ANTHROPIC_API_KEY=sk-host-official-secret"}, nil)
+	foundHost := false
+	for _, kv := range official {
+		if kv == "ANTHROPIC_API_KEY=sk-host-official-secret" {
+			foundHost = true
+		}
+	}
+	if !foundHost {
+		t.Fatalf("expected official claude profile to preserve host ANTHROPIC_API_KEY, got %v", official)
+	}
+
+	// End-to-end broker spawn verifies host ANTHROPIC_API_KEY never leaks into child process.
+	t.Setenv("ANTHROPIC_API_KEY", "sk-host-live-secret-do-not-leak")
+	t.Setenv("ANTHROPIC_MODEL", "claude-host-leaked")
+
+	root := makeShortTempDir(t)
+	cfgDir := filepath.Join(root, "cfg")
+	projDir := filepath.Join(root, "proj")
+	for _, d := range []string{cfgDir, projDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	envDump := filepath.Join(root, "claude-broker-env.txt")
+	cwdDump := filepath.Join(root, "claude-broker-cwd.txt")
+	fakeClaude := filepath.Join(root, "fake-claude.sh")
+	script := "#!/bin/sh\npwd > \"" + cwdDump + "\"\nenv > \"" + envDump + "\"\n" +
+		"echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-iso\"}'\n" +
+		"while IFS= read -r _; do echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false}'; done\n"
+	if err := os.WriteFile(fakeClaude, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestBrokerConfig(t, cfgDir, fakeClaude, func(cfg *config.Config) {
+		cfg.EnabledCLIs = []string{"claude"}
+		cfg.CLIPolicies["claude"] = config.CLIPolicy{BinaryPath: fakeClaude}
+	})
+
+	_, sock, _, stopSrv := startTestServer(t, Options{
+		ConfigDir:  cfgDir,
+		SocketPath: DefaultSocketPath(cfgDir),
+		LockPath:   DefaultLockPath(cfgDir),
+	})
+	defer func() { _ = stopSrv() }()
+
+	stdoutCh := make(chan []byte, 4)
+	client, welcome, err := Dial(context.Background(), sock, ClientHandlers{
+		OnStdout: func(_ string, _ uint64, line []byte, _ bool) {
+			stdoutCh <- append([]byte(nil), line...)
+		},
+	})
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	if !welcome.HasCapability(CapabilityClaudePerSession) {
+		t.Fatalf("expected welcome to advertise %q, got %v", CapabilityClaudePerSession, welcome.Capabilities)
+	}
+
+	snap, err := client.EnsureProc(context.Background(), EnsureProcRequest{
+		AgentType:    "claude",
+		SessionID:    "s-iso",
+		ProjectPath:  projDir,
+		EnvOverrides: thirdParty,
+	})
+	if err != nil {
+		t.Fatalf("EnsureProc(claude): %v", err)
+	}
+	if snap.ProcID != "claude:s-iso" {
+		t.Fatalf("ProcID = %q, want %q", snap.ProcID, "claude:s-iso")
+	}
+
+	select {
+	case <-stdoutCh:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for fake claude init frame")
+	}
+
+	dumpedEnv, err := os.ReadFile(envDump)
+	if err != nil {
+		t.Fatalf("read env dump: %v", err)
+	}
+	if strings.Contains(string(dumpedEnv), "ANTHROPIC_API_KEY=") || strings.Contains(string(dumpedEnv), "sk-host-live-secret") {
+		t.Fatalf("host ANTHROPIC_API_KEY leaked through broker into claude child:\n%s", string(dumpedEnv))
+	}
+	if strings.Contains(string(dumpedEnv), "claude-host-leaked") {
+		t.Fatalf("host ANTHROPIC_MODEL leaked through broker into claude child:\n%s", string(dumpedEnv))
+	}
+	if !strings.Contains(string(dumpedEnv), "ANTHROPIC_BASE_URL=https://api.minimaxi.com/anthropic") {
+		t.Fatalf("missing ANTHROPIC_BASE_URL override in claude child:\n%s", string(dumpedEnv))
+	}
+	dumpedCwd, err := os.ReadFile(cwdDump)
+	if err != nil {
+		t.Fatalf("read cwd dump: %v", err)
+	}
+	gotCwd, _ := filepath.EvalSymlinks(strings.TrimSpace(string(dumpedCwd)))
+	wantCwd, _ := filepath.EvalSymlinks(projDir)
+	if gotCwd != wantCwd {
+		t.Fatalf("claude child cwd = %q, want %q", gotCwd, wantCwd)
 	}
 }

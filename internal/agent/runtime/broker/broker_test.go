@@ -2095,3 +2095,69 @@ func TestTieredBufferReplaySinceReportsBufferEndSeqAfterAckEviction(t *testing.T
 		t.Fatalf("expected DroppedFrames=0, got %d", res.DroppedFrames)
 	}
 }
+
+func TestTieredBufferClaudeStreamJSONResultCriticalAndControlRequestDedup(t *testing.T) {
+	// Small ring (3 frames) so streaming deltas overflow the ring while critical
+	// result frames and pending control_requests MUST survive for replay.
+	b := newTieredBuffer(4096, 3, 2048, 16, 16)
+
+	// 1. Emit Claude control_request -> tracked in PendingServerRequests.
+	ctrlLine := []byte(`{"type":"control_request","request_id":"req-bash-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"}}}`)
+	fCtrl, ok := b.AppendStdoutValidated(ctrlLine)
+	if !ok || fCtrl.Seq != 1 {
+		t.Fatalf("AppendStdoutValidated(control_request) = (%+v, %v), want seq=1 ok=true", fCtrl, ok)
+	}
+
+	// 2. Emit Claude result frame -> MUST be marked Critical=true.
+	resLine := []byte(`{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn"}`)
+	fRes, ok := b.AppendStdoutValidated(resLine)
+	if !ok || !fRes.Critical {
+		t.Fatalf("expected Claude result frame to be Critical=true, got (%+v, %v)", fRes, ok)
+	}
+
+	// 3. Overflow the 3-frame streaming ring with non-critical text_delta frames.
+	for i := 0; i < 6; i++ {
+		delta := []byte(`{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"chunk"}}}`)
+		fDelta, ok := b.AppendStdoutValidated(delta)
+		if !ok || fDelta.Critical {
+			t.Fatalf("expected text_delta Critical=false, got (%+v, %v)", fDelta, ok)
+		}
+	}
+
+	// 4. ReplaySince(0): result frame MUST survive ring eviction, and pending control_request MUST be present.
+	rep := b.ReplaySince(0)
+	foundResult := false
+	for _, f := range rep.Frames {
+		if f.Seq == fRes.Seq && f.Critical {
+			foundResult = true
+		}
+	}
+	if !foundResult {
+		t.Fatalf("expected critical Claude result frame (seq=%d) to survive ring eviction, frames=%+v", fRes.Seq, rep.Frames)
+	}
+	if len(rep.PendingServerRequests) != 1 {
+		t.Fatalf("expected 1 pending Claude control_request, got %d (%+v)", len(rep.PendingServerRequests), rep.PendingServerRequests)
+	}
+	if rep.PendingServerRequests[0].Method != "control_request" || string(rep.PendingServerRequests[0].RawID) != `"req-bash-1"` {
+		t.Fatalf("unexpected pending control_request metadata: %+v", rep.PendingServerRequests[0])
+	}
+
+	// 5. Client-sent interrupt control_request must NOT clear server's pending can_use_tool request.
+	b.NoteClientStdin([]byte(`{"type":"control_request","request_id":"int-99","request":{"subtype":"interrupt"}}`))
+	if got := len(b.ReplaySince(0).PendingServerRequests); got != 1 {
+		t.Fatalf("client interrupt control_request unexpectedly cleared pending requests (got %d)", got)
+	}
+
+	// 6. Client control_response with matching response.request_id clears the pending entry.
+	b.NoteClientStdin([]byte(`{"type":"control_response","response":{"subtype":"success","request_id":"req-bash-1","response":{"behavior":"allow"}}}`))
+	if got := len(b.ReplaySince(0).PendingServerRequests); got != 0 {
+		t.Fatalf("expected pending Claude control_request to be cleared by control_response, got %d", got)
+	}
+
+	// 7. Escaped JSON keys/values still classify properly via json.Unmarshal fallback.
+	escapedResult := []byte(`{"\u0074ype":"result","subtype":"success"}`)
+	fEsc, ok := b.AppendStdoutValidated(escapedResult)
+	if !ok || !fEsc.Critical {
+		t.Fatalf("expected escaped Claude result frame to be Critical=true, got (%+v, %v)", fEsc, ok)
+	}
+}

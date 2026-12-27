@@ -1,16 +1,106 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
+	"github.com/66Ronghua99/Hydra/internal/agent/runtime/broker"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
+
+type claudeProcess struct {
+	brokerConn *claudeBrokerConn
+
+	cmd       *exec.Cmd
+	pg        *procutil.ProcessGroup
+	stdin     io.WriteCloser
+	writeMu   sync.Mutex
+	cancel    context.CancelFunc
+	done      chan struct{}
+	stderrMu  sync.Mutex
+	stderrBuf bytes.Buffer
+}
+
+func (p *claudeProcess) isBrokerBacked() bool {
+	return p != nil && p.brokerConn != nil
+}
+
+func (p *claudeProcess) isBrokerDetached() bool {
+	return p != nil && p.brokerConn != nil && p.brokerConn.IsDetached()
+}
+
+func (p *claudeProcess) doneCh() <-chan struct{} {
+	if p == nil {
+		ch := make(chan struct{})
+		close(ch)
+		return ch
+	}
+	if p.brokerConn != nil {
+		return p.brokerConn.Done()
+	}
+	return p.done
+}
+
+func (p *claudeProcess) writeJSONLine(v any) error {
+	if p == nil {
+		return fmt.Errorf("claude process is not running")
+	}
+	if p.brokerConn != nil {
+		return p.brokerConn.WriteJSONLine(v)
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	if p.stdin == nil {
+		return fmt.Errorf("claude stdin closed")
+	}
+	_, err = p.stdin.Write(b)
+	return err
+}
+
+func (p *claudeProcess) appendStderr(chunk []byte) {
+	if len(chunk) == 0 {
+		return
+	}
+	p.stderrMu.Lock()
+	if p.stderrBuf.Len()+len(chunk) > claudeMaxStderrTailBytes {
+		combined := append(p.stderrBuf.Bytes(), chunk...)
+		if len(combined) > claudeMaxStderrTailBytes {
+			combined = combined[len(combined)-claudeMaxStderrTailBytes:]
+		}
+		p.stderrBuf.Reset()
+		_, _ = p.stderrBuf.Write(combined)
+	} else {
+		_, _ = p.stderrBuf.Write(chunk)
+	}
+	p.stderrMu.Unlock()
+}
+
+func (p *claudeProcess) stderrTail() string {
+	if p == nil {
+		return ""
+	}
+	if p.brokerConn != nil {
+		return p.brokerConn.StderrTail()
+	}
+	p.stderrMu.Lock()
+	defer p.stderrMu.Unlock()
+	return strings.TrimSpace(p.stderrBuf.String())
+}
 
 func (d *ClaudeDriver) spawnSessionProcess(sess *claudeSession, bin string, args []string, dir string) (*claudeProcess, error) {
 	procCtx, cancel := context.WithCancel(d.baseCtx)
@@ -89,11 +179,52 @@ func (d *ClaudeDriver) spawnSessionProcess(sess *claudeSession, bin string, args
 	return proc, nil
 }
 
+func (d *ClaudeDriver) terminateProc(ctx context.Context, proc *claudeProcess, grace time.Duration) {
+	d.terminateProcWithExit(ctx, proc, grace, nil)
+}
+
+func (d *ClaudeDriver) terminateProcWithExit(ctx context.Context, proc *claudeProcess, grace time.Duration, exitErr error) {
+	if proc == nil {
+		return
+	}
+	if proc.brokerConn != nil {
+		d.mu.Lock()
+		humanUnreg := d.brokerUnregisterFn
+		botUnreg := d.brokerBotUnregisterFn
+		d.mu.Unlock()
+
+		unregisterBrokerProcConn(proc.brokerConn, humanUnreg, botUnreg)
+		killCtx := ctx
+		if killCtx == nil {
+			killCtx = context.Background()
+		}
+		killCtx, cancel := context.WithTimeout(killCtx, 7*time.Second)
+		if bc := proc.brokerConn.BrokerClient(); bc != nil {
+			_ = bc.KillProc(killCtx, proc.brokerConn.BrokerProcID())
+		}
+		cancel()
+		if exitErr != nil {
+			proc.brokerConn.TriggerRemoteExit(exitErr)
+		} else {
+			proc.brokerConn.Detach()
+		}
+		return
+	}
+	stopClaudeProcessGracefully(proc, grace)
+}
+
 func (d *ClaudeDriver) abortProcessHard(sess *claudeSession, proc *claudeProcess) {
 	if proc == nil {
 		return
 	}
-	stopClaudeProcessGracefully(proc, 500*time.Millisecond)
+	d.mu.Lock()
+	reason := sess.circuitBrokenReason
+	d.mu.Unlock()
+	var err error
+	if reason != "" {
+		err = errors.New(reason)
+	}
+	d.terminateProcWithExit(context.Background(), proc, 500*time.Millisecond, err)
 }
 
 func stopClaudeProcessGracefully(proc *claudeProcess, grace time.Duration) {
@@ -135,6 +266,7 @@ func stopClaudeProcessGracefully(proc *claudeProcess, grace time.Duration) {
 
 func (d *ClaudeDriver) onProcessStopped(sess *claudeSession, proc *claudeProcess, waitErr error) {
 	d.mu.Lock()
+	detached := d.detached || proc.isBrokerDetached()
 	wasCurrent := sess.proc == proc
 	if wasCurrent {
 		sess.proc = nil
@@ -146,9 +278,19 @@ func (d *ClaudeDriver) onProcessStopped(sess *claudeSession, proc *claudeProcess
 	if wasCurrent {
 		sess.turnActive = false
 		sess.cancelRequested = false
+		sess.activeTurnSnapshot = nil
 	}
+	humanUnreg := d.brokerUnregisterFn
+	botUnreg := d.brokerBotUnregisterFn
 	cb := d.cb
 	d.mu.Unlock()
+
+	if proc != nil && proc.brokerConn != nil {
+		unregisterBrokerProcConn(proc.brokerConn, humanUnreg, botUnreg)
+	}
+	if detached {
+		return
+	}
 
 	key := SessionKey{AgentType: "claude", SessionID: sess.sessionID}
 	if wasCurrent && wasTurnActive && cb.OnTurnFinished != nil {
@@ -180,7 +322,7 @@ func (d *ClaudeDriver) onProcessStopped(sess *claudeSession, proc *claudeProcess
 	}
 }
 
-func (d *ClaudeDriver) CloseSession(_ context.Context, sessionID string) error {
+func (d *ClaudeDriver) CloseSession(ctx context.Context, sessionID string) error {
 	d.mu.Lock()
 	sess, ok := d.sessions[sessionID]
 	if ok {
@@ -200,14 +342,19 @@ func (d *ClaudeDriver) CloseSession(_ context.Context, sessionID string) error {
 	}
 	d.mu.Unlock()
 	if proc != nil {
-		stopClaudeProcessGracefully(proc, time.Second)
+		if proc.brokerConn != nil {
+			if bc := proc.brokerConn.BrokerClient(); bc != nil {
+				_ = bc.DeleteSession(proc.brokerConn.BrokerProcID(), sessionID)
+			}
+		}
+		d.terminateProc(ctx, proc, time.Second)
 	}
 	return nil
 }
 
 // RecycleIdle closes all idle claude processes so updated Provider Profile env vars
 // take effect immediately on the next prompt, without ever interrupting active turns.
-func (d *ClaudeDriver) RecycleIdle(_ context.Context) (bool, int) {
+func (d *ClaudeDriver) RecycleIdle(ctx context.Context) (bool, int) {
 	d.mu.Lock()
 	var idleProcs []*claudeProcess
 	activeTurns := 0
@@ -227,12 +374,12 @@ func (d *ClaudeDriver) RecycleIdle(_ context.Context) (bool, int) {
 	d.mu.Unlock()
 
 	for _, proc := range idleProcs {
-		stopClaudeProcessGracefully(proc, time.Second)
+		d.terminateProc(ctx, proc, time.Second)
 	}
 	return len(idleProcs) > 0 || activeTurns == 0, activeTurns
 }
 
-func (d *ClaudeDriver) EvictIdleProcess(_ context.Context, idleTTL time.Duration) {
+func (d *ClaudeDriver) EvictIdleProcess(ctx context.Context, idleTTL time.Duration) {
 	if idleTTL <= 0 {
 		return
 	}
@@ -250,7 +397,7 @@ func (d *ClaudeDriver) EvictIdleProcess(_ context.Context, idleTTL time.Duration
 	}
 	d.mu.Unlock()
 	for _, proc := range evict {
-		stopClaudeProcessGracefully(proc, time.Second)
+		d.terminateProc(ctx, proc, time.Second)
 	}
 }
 
@@ -268,8 +415,9 @@ func (d *ClaudeDriver) ResidentProcesses() []ResidentProcessInfo {
 			inUse = 1
 		}
 		out = append(out, ResidentProcessInfo{
-			ProcKey:    "claude:" + id,
+			ProcKey:    broker.ProcIDForSession("claude", id),
 			AgentType:  "claude",
+			BotBroker:  sess.useBotBroker,
 			LastUsedAt: sess.lastUsedAt,
 			InUse:      inUse,
 			Busy:       busy,
@@ -279,7 +427,7 @@ func (d *ClaudeDriver) ResidentProcesses() []ResidentProcessInfo {
 	return out
 }
 
-func (d *ClaudeDriver) EvictIdleProcessByKey(_ context.Context, procKey string, expectedSessionIDs []string) (bool, []string) {
+func (d *ClaudeDriver) EvictIdleProcessByKey(ctx context.Context, procKey string, expectedSessionIDs []string) (bool, []string) {
 	id := strings.TrimPrefix(procKey, "claude:")
 	if id == procKey || id == "" {
 		return false, nil
@@ -302,11 +450,11 @@ func (d *ClaudeDriver) EvictIdleProcessByKey(_ context.Context, procKey string, 
 	sess.proc = nil
 	d.mu.Unlock()
 
-	stopClaudeProcessGracefully(proc, time.Second)
+	d.terminateProc(ctx, proc, time.Second)
 	return true, []string{id}
 }
 
-func (d *ClaudeDriver) Shutdown(_ context.Context) error {
+func (d *ClaudeDriver) Shutdown(ctx context.Context) error {
 	d.mu.Lock()
 	procs := make([]*claudeProcess, 0, len(d.sessions))
 	for _, sess := range d.sessions {
@@ -326,10 +474,11 @@ func (d *ClaudeDriver) Shutdown(_ context.Context) error {
 		sess.pending = nil
 	}
 	d.sessions = make(map[string]*claudeSession)
+	d.attachedByClient = make(map[*broker.Client]attachedBrokerState)
 	d.mu.Unlock()
 
 	for _, proc := range procs {
-		stopClaudeProcessGracefully(proc, time.Second)
+		d.terminateProc(ctx, proc, time.Second)
 	}
 	d.baseCancel()
 	d.wg.Wait()

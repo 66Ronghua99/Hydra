@@ -124,7 +124,13 @@ func (d *ClaudeDriver) handleControlRequest(sess *claudeSession, proc *claudePro
 	d.mu.Lock()
 	if sess.pending == nil {
 		d.mu.Unlock()
-		_ = writeClaudeControlResponse(proc, reqID, "deny", nil, "Session closed")
+		if !d.isDetached() && !proc.isBrokerDetached() {
+			_ = writeClaudeControlResponse(proc, reqID, "deny", nil, "Session closed")
+		}
+		return
+	}
+	if _, dup := sess.pending[interactionID]; dup {
+		d.mu.Unlock()
 		return
 	}
 	sess.pending[interactionID] = pend
@@ -149,18 +155,22 @@ func (d *ClaudeDriver) handleControlRequest(sess *claudeSession, proc *claudePro
 		defer d.wg.Done()
 		select {
 		case resp, ok := <-pend.ch:
+			if d.isDetached() || proc.isBrokerDetached() {
+				return
+			}
 			if !ok {
 				_ = writeClaudeControlResponse(proc, reqID, "deny", nil, "Session closed")
 				return
 			}
 			d.applyInteractionResponse(sess, proc, pend, resp)
-		case <-proc.done:
+		case <-proc.doneCh():
 		case <-d.baseCtx.Done():
 		}
 		d.mu.Lock()
 		delete(sess.pending, interactionID)
+		detached := d.detached || proc.isBrokerDetached()
 		d.mu.Unlock()
-		if cb.OnInteractionResolved != nil {
+		if !detached && cb.OnInteractionResolved != nil {
 			cb.OnInteractionResolved(key, interactionID)
 		}
 	}()
@@ -266,6 +276,9 @@ func (d *ClaudeDriver) applyInteractionResponse(sess *claudeSession, proc *claud
 		d.mu.Lock()
 		sess.sessionAllowedTools[pend.toolName] = true
 		d.mu.Unlock()
+		if proc.isBrokerBacked() {
+			d.syncLatestSessionMeta(sess.sessionID)
+		}
 		_ = writeClaudeControlResponse(proc, pend.requestID, "allow", pend.rawInput, "")
 	default:
 		_ = writeClaudeControlResponse(proc, pend.requestID, "deny", nil, "User rejected tool execution")
@@ -345,6 +358,9 @@ func (d *ClaudeDriver) CancelTurn(ctx context.Context, sessionID string) error {
 	if proc == nil {
 		return nil
 	}
+	if proc.isBrokerBacked() {
+		d.syncLatestSessionMeta(sessionID)
+	}
 
 	// Step 1: send official stream-json interrupt control_request.
 	_ = proc.writeJSONLine(map[string]any{
@@ -372,7 +388,7 @@ waitLoop:
 			return nil
 		}
 		select {
-		case <-proc.done:
+		case <-proc.doneCh():
 			return nil
 		case <-ctx.Done():
 			break waitLoop
@@ -380,7 +396,7 @@ waitLoop:
 		}
 	}
 
-	// Step 2: graceful SIGINT -> SIGTERM fallback so session stays resumable via --resume.
-	stopClaudeProcessGracefully(proc, time.Second)
+	// Step 2: graceful SIGINT -> SIGTERM (or broker KillProc) fallback so session stays resumable via --resume.
+	d.terminateProcWithExit(ctx, proc, time.Second, context.Canceled)
 	return nil
 }

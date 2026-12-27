@@ -2367,7 +2367,7 @@ func (b *blockingAttachDriver) CancelTurn(context.Context, string) error        
 func (b *blockingAttachDriver) CloseSession(context.Context, string) error      { return nil }
 func (b *blockingAttachDriver) EvictIdleProcess(context.Context, time.Duration) {}
 func (b *blockingAttachDriver) Shutdown(context.Context) error                  { return nil }
-func (b *blockingAttachDriver) SetBrokerProvider(func(context.Context) (*broker.Client, error), func(string, *jsonrpcConn), func(string, *jsonrpcConn)) {
+func (b *blockingAttachDriver) SetBrokerProvider(func(context.Context) (*broker.Client, error), func(string, brokerProcConn), func(string, brokerProcConn)) {
 }
 func (b *blockingAttachDriver) AttachFromBroker(_ *broker.Client, _ []broker.ProcSnapshot, _ []broker.ExitedTombstone) []ReattachedSession {
 	close(b.entered)
@@ -3716,7 +3716,7 @@ func TestBotBrokerDisconnectBeforeRegisterPreservesLiveHumanSession(t *testing.T
 			}
 
 			var mgr2 *Manager
-			var humanConnBefore *jsonrpcConn
+			var humanConnBefore brokerProcConn
 			hook := &hookBotAttachDriver{
 				Driver:                 baseDrv,
 				BrokerAttachableDriver: badDrv,
