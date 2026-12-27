@@ -144,7 +144,12 @@ describe("MarkdownContent", () => {
     expect(html).toContain("hydra-math-display");
     expect(html).toContain("overflow-x-auto overscroll-x-contain");
     expect(html).toContain("Costs $5 and $10, shell var $HOME/$USER");
-    expect(html).toContain("<code>$x + y$</code>".replace("<code>", '<code class="rounded bg-code-inline border border-line-subtle px-1.5 py-0.5 font-mono text-[12px] text-code-fg">'));
+    expect(html).toContain(
+      "<code>$x + y$</code>".replace(
+        "<code>",
+        '<code class="rounded bg-code-inline border border-line-subtle px-1.5 py-0.5 font-mono text-[12px] text-code-fg break-words [overflow-wrap:anywhere]">'
+      )
+    );
     expect(html).toContain("math (1 lines)");
     expect(html).toContain("raw fenced code block");
   });
@@ -190,5 +195,33 @@ describe("MarkdownContent", () => {
     );
     expect(noWsHtml).toContain('title="/Users/dev/demo/report.pdf"');
     expect(noWsHtml).not.toContain('title="README.md"');
+  });
+
+  it("clamps long absolute inline-file-link chips and wraps long inline code tokens for narrow mobile cards", () => {
+    const longPath = "/Users/cory/Movies/Temp/measure_ab_tokens.py";
+    const longToken = "sha256_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const md = `Inspect \`${longPath}\` and hash \`${longToken}\`.`;
+
+    const html = renderToStaticMarkup(
+      React.createElement(MarkdownContent, {
+        markdown: md,
+        projectPath: "/Users/cory/codes/ACtrls",
+        onOpenFileLink: () => {},
+      })
+    );
+
+    // Inline file link chip must stay bounded within narrow mobile cards and truncate inner path text
+    expect(html).toMatch(
+      new RegExp(
+        `<button[^>]*data-testid="inline-file-link"[^>]*title="${longPath}"[^>]*class="[^"]*max-w-full[^"]*min-w-0[^"]*"[^>]*>[\\s\\S]*?<span class="truncate min-w-0">${longPath}</span></button>`
+      )
+    );
+
+    // Plain inline <code> must allow wrapping super-long unbroken tokens/hashes
+    expect(html).toMatch(
+      new RegExp(
+        `<code class="[^"]*break-words \\[overflow-wrap:anywhere\\][^"]*">${longToken}</code>`
+      )
+    );
   });
 });

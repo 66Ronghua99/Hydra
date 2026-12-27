@@ -127,7 +127,7 @@ const FeedReferencedFilesBar = React.memo(function FeedReferencedFilesBar({
   return (
     <div
       data-testid={`feed-referenced-files-${msgId}`}
-      className="pt-1.5 border-t border-line-subtle/70 flex flex-col gap-1.5"
+      className="pt-1.5 border-t border-line-subtle/70 flex flex-col gap-1.5 min-w-0"
     >
       <div className="flex flex-wrap items-center justify-between gap-1.5">
         <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-fg-muted">
@@ -157,7 +157,7 @@ const FeedReferencedFilesBar = React.memo(function FeedReferencedFilesBar({
         )}
       </div>
 
-      <div className="flex flex-wrap items-center gap-1.5">
+      <div className="flex flex-wrap items-center gap-1.5 min-w-0">
         {visibleRefs.map((ref) => {
           const visual = fileRefChipVisual(ref.mediaKind);
           const lineTag =
@@ -178,7 +178,7 @@ const FeedReferencedFilesBar = React.memo(function FeedReferencedFilesBar({
               className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] max-w-full min-w-0 cursor-pointer transition ${visual.chipClass}`}
             >
               {visual.icon}
-              <span className="font-mono font-medium truncate max-w-[180px] sm:max-w-[220px]">
+              <span className="font-mono font-medium truncate min-w-0 max-w-[180px] sm:max-w-[220px]">
                 {ref.displayName}
               </span>
               {lineTag && (
@@ -294,7 +294,7 @@ function RoomFeedMessageCardInner({
             <div className="h-px flex-1 bg-line-subtle" />
           </div>
           {hasNote && expanded && (
-            <div className="rounded-xl border border-line-subtle bg-surface-subtle px-3 py-2 text-xs text-fg-secondary">
+            <div className="min-w-0 overflow-hidden rounded-xl border border-line-subtle bg-surface-subtle px-3 py-2 text-xs text-fg-secondary [overflow-wrap:anywhere]">
               <MarkdownContent
                 markdown={noteText}
                 projectPath={primaryPath}
@@ -334,7 +334,7 @@ function RoomFeedMessageCardInner({
           </div>
         </button>
         {expanded && (
-          <div className="pt-1.5 border-t border-line-subtle text-xs text-fg-secondary">
+          <div className="min-w-0 overflow-hidden pt-1.5 border-t border-line-subtle text-xs text-fg-secondary [overflow-wrap:anywhere]">
             <MarkdownContent
               markdown={msg.body_md || t("feed.noHandoffSummary")}
               projectPath={primaryPath}
@@ -437,7 +437,7 @@ function RoomFeedMessageCardInner({
       data-workroom-msg-id={msg.id}
       data-sender-type={msg.sender_type}
       data-addressed-to-owner={isToOwner ? "true" : undefined}
-      className={`hydra-card-contain rounded-xl border p-3.5 flex flex-col gap-2 transition-shadow ${cardToneClass} ${jumpHighlightClass}`}
+      className={`hydra-card-contain min-w-0 rounded-xl border p-3.5 flex flex-col gap-2 transition-shadow ${cardToneClass} ${jumpHighlightClass}`}
     >
       {/* From -> To Header */}
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -597,7 +597,7 @@ function RoomFeedMessageCardInner({
 
       {/* Markdown Body */}
       {msg.body_md.trim().length > 0 && (
-        <div className="text-xs text-fg leading-relaxed">
+        <div className="min-w-0 overflow-hidden text-xs text-fg leading-relaxed [overflow-wrap:anywhere]">
           <MarkdownContent
             markdown={msg.body_md}
             projectPath={primaryPath}

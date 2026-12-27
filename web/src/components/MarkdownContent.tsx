@@ -285,16 +285,16 @@ const MarkdownBlock = React.memo(function MarkdownBlock({
                   data-file-kind={kind}
                   title={formatFileLinkTitle(parsedInline)}
                   onClick={() => onOpenFileLinkRef.current(parsedInline)}
-                  className="inline-flex items-center gap-1 align-baseline rounded bg-code-inline border border-line-subtle hover:border-accent-line hover:bg-accent-subtle/60 px-1.5 py-0.25 font-mono text-[12px] text-code-fg hover:text-accent-text cursor-pointer select-text transition"
+                  className="inline-flex items-center gap-1 max-w-full min-w-0 align-bottom rounded bg-code-inline border border-line-subtle hover:border-accent-line hover:bg-accent-subtle/60 px-1.5 py-0.25 font-mono text-[12px] text-code-fg hover:text-accent-text cursor-pointer select-text transition"
                 >
                   {renderInlineFileKindIcon(kind)}
-                  <span>{children}</span>
+                  <span className="truncate min-w-0">{children}</span>
                 </button>
               );
             }
           }
           return (
-            <code className="rounded bg-code-inline border border-line-subtle px-1.5 py-0.5 font-mono text-[12px] text-code-fg">
+            <code className="rounded bg-code-inline border border-line-subtle px-1.5 py-0.5 font-mono text-[12px] text-code-fg break-words [overflow-wrap:anywhere]">
               {children}
             </code>
           );
@@ -311,7 +311,7 @@ const MarkdownBlock = React.memo(function MarkdownBlock({
             <button
               type="button"
               onClick={() => onOpenFileLinkRef.current(classified.link)}
-              className="inline text-accent-text underline decoration-accent-line hover:opacity-80 font-mono text-xs cursor-pointer transition"
+              className="inline text-left text-accent-text underline decoration-accent-line hover:opacity-80 font-mono text-xs cursor-pointer break-words [overflow-wrap:anywhere] transition"
             >
               {children}
             </button>
@@ -323,7 +323,7 @@ const MarkdownBlock = React.memo(function MarkdownBlock({
               href={classified.href}
               target="_blank"
               rel="noopener noreferrer"
-              className="text-accent-text underline decoration-accent-line hover:opacity-80 transition"
+              className="text-accent-text underline decoration-accent-line hover:opacity-80 break-words [overflow-wrap:anywhere] transition"
             >
               {children}
             </a>
@@ -367,7 +367,7 @@ function MarkdownContentInner({
   const { blocks } = useMemo(() => splitMarkdownBlocks(markdown), [markdown]);
 
   return (
-    <div className="text-sm leading-relaxed text-fg-secondary max-w-none break-words space-y-2">
+    <div className="min-w-0 text-sm leading-relaxed text-fg-secondary max-w-none break-words [overflow-wrap:anywhere] space-y-2">
       {blocks.map((block, idx) => (
         <MarkdownBlock
           key={idx}
