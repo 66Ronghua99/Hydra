@@ -136,6 +136,10 @@ export function validateClaudeModelOverride(raw: string): boolean {
   return CLAUDE_MODEL_NAME_RE.test(trimmed);
 }
 
+export function normalizeClaudeAuthMode(raw?: string): ClaudeProviderAuthMode {
+  return raw === "api_key" ? "api_key" : "auth_token";
+}
+
 export function validateClaudeProfileName(raw: string): boolean {
   const trimmed = raw.trim();
   if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return false;
@@ -386,7 +390,7 @@ export function ClaudeProvidersPanel({
     setPresetId(profile.preset_id ?? "");
     setName(profile.name);
     setBaseUrl(profile.base_url ?? "");
-    setAuthMode(profile.auth_mode || "auth_token");
+    setAuthMode(normalizeClaudeAuthMode(profile.auth_mode));
     setAuthToken("");
     setModelHint("");
     setModel(profile.model ?? "");
@@ -415,7 +419,7 @@ export function ClaudeProvidersPanel({
       setName(preset.preset_id === "custom" ? "" : preset.name);
     }
     setBaseUrl(preset.base_url ?? "");
-    setAuthMode(preset.auth_mode || "auth_token");
+    setAuthMode(normalizeClaudeAuthMode(preset.auth_mode));
     setDisableTraffic(Boolean(preset.disable_nonessential_traffic));
     setModelHint(preset.default_model_hint ?? "");
     setActionErr("");
