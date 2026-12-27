@@ -7,19 +7,10 @@ import type {
   WorkroomSummary,
 } from "@hydra/protocol";
 import { buildFileTargetKey } from "../utils/mediaPreview.js";
-import {
-  MAX_FILE_CACHE_BYTES,
-  MAX_FILE_CACHE_ENTRIES,
-  MAX_SESSION_CACHED_MESSAGES,
-  MAX_SESSION_CACHE_ENTRIES,
-  MAX_WORKROOM_CACHED_MESSAGES,
-  MAX_WORKROOM_CACHE_ENTRIES,
-  clearAllRuntimeMemoryCaches,
-  clearMachineRuntimeMemoryCaches,
-  isEvictingFileErrorCode,
-  pruneRuntimeMemoryCaches,
-  runtimeMemoryCache,
-} from "./memoryCache.js";
+import { captureCacheEpoch, clearAllRuntimeMemoryCaches, clearMachineRuntimeMemoryCaches, isCacheEpochCurrent, pruneRuntimeMemoryCaches } from "./cacheLifecycle.js";
+import { MAX_FILE_CACHE_BYTES, MAX_FILE_CACHE_ENTRIES, fileBlobCache, isEvictingFileErrorCode } from "./fileBlobCache.js";
+import { MAX_SESSION_CACHED_MESSAGES, MAX_SESSION_CACHE_ENTRIES, sessionMessagesCache } from "./sessionMessagesCache.js";
+import { MAX_WORKROOM_CACHED_MESSAGES, MAX_WORKROOM_CACHE_ENTRIES, workroomCache } from "./workroomCache.js";
 
 function makeFile(content = "hello", over: Partial<FileContentResponse> = {}): FileContentResponse {
   return {
@@ -111,11 +102,11 @@ describe("runtimeMemoryCache (RAM-only LRU + blob pin/unpin + security teardown)
       size: 1024,
     });
     const pdfKey = buildFileTargetKey("m1", "/repo", "spec.pdf");
-    const pdfUrl = runtimeMemoryCache.ensureMediaBlobUrl(pdfKey, "m1", pdfFile, "pdf", stub.api);
-    const unpinPdf = runtimeMemoryCache.pinBlobUrl(pdfUrl, "m1");
+    const pdfUrl = fileBlobCache.ensureMediaBlobUrl(pdfKey, "m1", pdfFile, "pdf", stub.api);
+    const unpinPdf = fileBlobCache.pinBlobUrl(pdfUrl, "m1");
 
     for (let i = 0; i < MAX_FILE_CACHE_ENTRIES; i += 1) {
-      runtimeMemoryCache.setFile(
+      fileBlobCache.setFile(
         buildFileTargetKey("m1", "/repo", `f-${i}.txt`),
         {
           machineId: "m1",
@@ -126,32 +117,32 @@ describe("runtimeMemoryCache (RAM-only LRU + blob pin/unpin + security teardown)
       );
     }
 
-    expect(runtimeMemoryCache.fileCacheSize).toBe(MAX_FILE_CACHE_ENTRIES);
+    expect(fileBlobCache.fileCacheSize).toBe(MAX_FILE_CACHE_ENTRIES);
     // Pinned entry was NOT evicted when unpinned candidates existed, and its blob was NOT revoked
-    expect(runtimeMemoryCache.getFile(pdfKey)?.blobUrl).toBe(pdfUrl);
+    expect(fileBlobCache.getFile(pdfKey)?.blobUrl).toBe(pdfUrl);
     expect(stub.revoked).not.toContain(pdfUrl);
     // Oldest unpinned entry WAS evicted and revoked immediately
     expect(stub.revoked).toContain("blob:unpinned-0");
 
     // Now force eviction / replacement of pinned entry: blob revoke is deferred until unpinned
-    runtimeMemoryCache.evictFile(pdfKey, stub.api);
-    expect(runtimeMemoryCache.getFile(pdfKey)).toBeUndefined();
+    fileBlobCache.evictFile(pdfKey, stub.api);
+    expect(fileBlobCache.getFile(pdfKey)).toBeUndefined();
     expect(stub.revoked).not.toContain(pdfUrl);
 
     unpinPdf();
     // Wait: unpinBlobUrl uses defaultUrlApi when called from release closure, so test explicit unpin too
-    const pdfUrl2 = runtimeMemoryCache.ensureMediaBlobUrl(pdfKey, "m1", pdfFile, "pdf", stub.api);
-    runtimeMemoryCache.pinBlobUrl(pdfUrl2, "m1");
-    runtimeMemoryCache.evictFile(pdfKey, stub.api);
+    const pdfUrl2 = fileBlobCache.ensureMediaBlobUrl(pdfKey, "m1", pdfFile, "pdf", stub.api);
+    fileBlobCache.pinBlobUrl(pdfUrl2, "m1");
+    fileBlobCache.evictFile(pdfKey, stub.api);
     expect(stub.revoked).not.toContain(pdfUrl2);
-    runtimeMemoryCache.unpinBlobUrl(pdfUrl2, stub.api);
+    fileBlobCache.unpinBlobUrl(pdfUrl2, stub.api);
     expect(stub.revoked).toContain(pdfUrl2);
 
     // Byte cap enforcement (32 MiB)
     clearAllRuntimeMemoryCaches(stub.api);
     const tenMiB = 10 * 1024 * 1024;
     for (let i = 0; i < 4; i += 1) {
-      runtimeMemoryCache.setFile(
+      fileBlobCache.setFile(
         buildFileTargetKey("m1", "/repo", `big-${i}.pdf`),
         {
           machineId: "m1",
@@ -162,8 +153,8 @@ describe("runtimeMemoryCache (RAM-only LRU + blob pin/unpin + security teardown)
         stub.api
       );
     }
-    expect(runtimeMemoryCache.fileCacheBytes).toBeLessThanOrEqual(MAX_FILE_CACHE_BYTES);
-    expect(runtimeMemoryCache.fileCacheSize).toBe(3);
+    expect(fileBlobCache.fileCacheBytes).toBeLessThanOrEqual(MAX_FILE_CACHE_BYTES);
+    expect(fileBlobCache.fileCacheSize).toBe(3);
     expect(stub.revoked).toContain("blob:big-0");
   });
 
@@ -172,20 +163,20 @@ describe("runtimeMemoryCache (RAM-only LRU + blob pin/unpin + security teardown)
     const m1Key = buildFileTargetKey("m1", "/repo", "a.png");
     const m2Key = buildFileTargetKey("m2", "/repo", "a.png");
 
-    runtimeMemoryCache.setFile(
+    fileBlobCache.setFile(
       m1Key,
       { machineId: "m1", data: makeFile("a"), blobUrl: "blob:m1-pinned" },
       stub.api
     );
-    runtimeMemoryCache.pinBlobUrl("blob:m1-pinned", "m1");
-    runtimeMemoryCache.setFile(
+    fileBlobCache.pinBlobUrl("blob:m1-pinned", "m1");
+    fileBlobCache.setFile(
       m2Key,
       { machineId: "m2", data: makeFile("b"), blobUrl: "blob:m2-pinned" },
       stub.api
     );
-    runtimeMemoryCache.pinBlobUrl("blob:m2-pinned", "m2");
+    fileBlobCache.pinBlobUrl("blob:m2-pinned", "m2");
 
-    runtimeMemoryCache.setWorkroom({
+    workroomCache.setWorkroom({
       machineId: "m1",
       roomId: "r1",
       workroom: makeRoom("r1"),
@@ -196,7 +187,7 @@ describe("runtimeMemoryCache (RAM-only LRU + blob pin/unpin + security teardown)
       appliedEpochCount: 0,
       historyExpanded: false,
     });
-    runtimeMemoryCache.setWorkroom({
+    workroomCache.setWorkroom({
       machineId: "m2",
       roomId: "r1",
       workroom: makeRoom("r1"),
@@ -207,52 +198,52 @@ describe("runtimeMemoryCache (RAM-only LRU + blob pin/unpin + security teardown)
       appliedEpochCount: 0,
       historyExpanded: false,
     });
-    runtimeMemoryCache.setSessionMessages("m1:agy:s1", [makeContentMsg(1)]);
-    runtimeMemoryCache.setSessionMessages("m2:agy:s1", [makeContentMsg(2)]);
-    runtimeMemoryCache.setLastSelectedWorkroom("m1", "r1");
-    runtimeMemoryCache.setLastSelectedWorkroom("m2", "r1");
-    runtimeMemoryCache.setCoworkerTemplates("m1", [{ id: "t1" } as CoworkerTemplate]);
-    runtimeMemoryCache.setCoworkerTemplates("m2", [{ id: "t2" } as CoworkerTemplate]);
+    sessionMessagesCache.setSessionMessages("m1:agy:s1", [makeContentMsg(1)]);
+    sessionMessagesCache.setSessionMessages("m2:agy:s1", [makeContentMsg(2)]);
+    workroomCache.setLastSelectedWorkroom("m1", "r1");
+    workroomCache.setLastSelectedWorkroom("m2", "r1");
+    workroomCache.setCoworkerTemplates("m1", [{ id: "t1" } as CoworkerTemplate]);
+    workroomCache.setCoworkerTemplates("m2", [{ id: "t2" } as CoworkerTemplate]);
 
     // Machine isolation: same roomId/filePath on m1 vs m2 never collide
-    expect(runtimeMemoryCache.getWorkroom("m1", "r1")?.messages[0]?.id).toBe(1);
-    expect(runtimeMemoryCache.getWorkroom("m2", "r1")?.messages[0]?.id).toBe(2);
+    expect(workroomCache.getWorkroom("m1", "r1")?.messages[0]?.id).toBe(1);
+    expect(workroomCache.getWorkroom("m2", "r1")?.messages[0]?.id).toBe(2);
 
     // Revoking m1 clears ONLY m1 caches and force-revokes m1 pinned blob
     clearMachineRuntimeMemoryCaches("m1", stub.api);
     expect(stub.revoked).toContain("blob:m1-pinned");
     expect(stub.revoked).not.toContain("blob:m2-pinned");
-    expect(runtimeMemoryCache.getFile(m1Key)).toBeUndefined();
-    expect(runtimeMemoryCache.getWorkroom("m1", "r1")).toBeUndefined();
-    expect(runtimeMemoryCache.getSessionMessages("m1:agy:s1")).toBeUndefined();
-    expect(runtimeMemoryCache.getLastSelectedWorkroom("m1")).toBeNull();
-    expect(runtimeMemoryCache.getCoworkerTemplates("m1")).toBeUndefined();
+    expect(fileBlobCache.getFile(m1Key)).toBeUndefined();
+    expect(workroomCache.getWorkroom("m1", "r1")).toBeUndefined();
+    expect(sessionMessagesCache.getSessionMessages("m1:agy:s1")).toBeUndefined();
+    expect(workroomCache.getLastSelectedWorkroom("m1")).toBeNull();
+    expect(workroomCache.getCoworkerTemplates("m1")).toBeUndefined();
 
     // m2 remains intact
-    expect(runtimeMemoryCache.getFile(m2Key)?.blobUrl).toBe("blob:m2-pinned");
-    expect(runtimeMemoryCache.getWorkroom("m2", "r1")).toBeDefined();
-    expect(runtimeMemoryCache.getSessionMessages("m2:agy:s1")).toBeDefined();
-    expect(runtimeMemoryCache.getLastSelectedWorkroom("m2")).toBe("r1");
-    expect(runtimeMemoryCache.getCoworkerTemplates("m2")).toHaveLength(1);
+    expect(fileBlobCache.getFile(m2Key)?.blobUrl).toBe("blob:m2-pinned");
+    expect(workroomCache.getWorkroom("m2", "r1")).toBeDefined();
+    expect(sessionMessagesCache.getSessionMessages("m2:agy:s1")).toBeDefined();
+    expect(workroomCache.getLastSelectedWorkroom("m2")).toBe("r1");
+    expect(workroomCache.getCoworkerTemplates("m2")).toHaveLength(1);
 
     // Prune drops machines not in validIds
     pruneRuntimeMemoryCaches(new Set(["m2"]), stub.api);
-    expect(runtimeMemoryCache.getFile(m2Key)).toBeDefined();
+    expect(fileBlobCache.getFile(m2Key)).toBeDefined();
 
     // clearAll (logout / 401) unconditionally empties everything and force-revokes all blobs
     clearAllRuntimeMemoryCaches(stub.api);
     expect(stub.revoked).toContain("blob:m2-pinned");
-    expect(runtimeMemoryCache.fileCacheSize).toBe(0);
-    expect(runtimeMemoryCache.workroomCacheSize).toBe(0);
-    expect(runtimeMemoryCache.sessionCacheSize).toBe(0);
-    expect(runtimeMemoryCache.lastSelectedWorkroomSize).toBe(0);
-    expect(runtimeMemoryCache.coworkerTemplatesCacheSize).toBe(0);
-    expect(runtimeMemoryCache.trackedBlobUrlCount).toBe(0);
+    expect(fileBlobCache.fileCacheSize).toBe(0);
+    expect(workroomCache.workroomCacheSize).toBe(0);
+    expect(sessionMessagesCache.sessionCacheSize).toBe(0);
+    expect(workroomCache.lastSelectedWorkroomSize).toBe(0);
+    expect(workroomCache.coworkerTemplatesCacheSize).toBe(0);
+    expect(fileBlobCache.trackedBlobUrlCount).toBe(0);
   });
 
   it("caps workroom and session caches and updates cached workrooms on WS events", () => {
     for (let i = 0; i < MAX_WORKROOM_CACHE_ENTRIES + 3; i += 1) {
-      runtimeMemoryCache.setWorkroom({
+      workroomCache.setWorkroom({
         machineId: "m1",
         roomId: `r-${i}`,
         workroom: makeRoom(`r-${i}`),
@@ -264,14 +255,14 @@ describe("runtimeMemoryCache (RAM-only LRU + blob pin/unpin + security teardown)
         historyExpanded: false,
       });
     }
-    expect(runtimeMemoryCache.workroomCacheSize).toBe(MAX_WORKROOM_CACHE_ENTRIES);
-    expect(runtimeMemoryCache.getWorkroom("m1", "r-0")).toBeUndefined();
+    expect(workroomCache.workroomCacheSize).toBe(MAX_WORKROOM_CACHE_ENTRIES);
+    expect(workroomCache.getWorkroom("m1", "r-0")).toBeUndefined();
 
     // Truncates messages over 200 and sets hasMore = true
     const many = Array.from({ length: MAX_WORKROOM_CACHED_MESSAGES + 15 }, (_, idx) =>
       makeRoomMsg("r-big", idx + 1)
     );
-    const saved = runtimeMemoryCache.setWorkroom({
+    const saved = workroomCache.setWorkroom({
       machineId: "m1",
       roomId: "r-big",
       workroom: makeRoom("r-big"),
@@ -287,28 +278,28 @@ describe("runtimeMemoryCache (RAM-only LRU + blob pin/unpin + security teardown)
     expect(saved.hasMore).toBe(true);
 
     // WS message appends cleanly; epoch advance resets cached cycle atomically
-    runtimeMemoryCache.applyWorkroomMessageEvent("m1", "r-big", makeRoomMsg("r-big", 999));
-    expect(runtimeMemoryCache.getWorkroom("m1", "r-big")?.messages.at(-1)?.id).toBe(999);
-    runtimeMemoryCache.applyWorkroomUpdatedEvent(
+    workroomCache.applyWorkroomMessageEvent("m1", "r-big", makeRoomMsg("r-big", 999));
+    expect(workroomCache.getWorkroom("m1", "r-big")?.messages.at(-1)?.id).toBe(999);
+    workroomCache.applyWorkroomUpdatedEvent(
       "m1",
       makeRoom("r-big", { feed_epoch_msg_id: 1000, feed_epoch_count: 1 })
     );
-    const afterEpoch = runtimeMemoryCache.getWorkroom("m1", "r-big");
+    const afterEpoch = workroomCache.getWorkroom("m1", "r-big");
     expect(afterEpoch?.messages).toEqual([]);
     expect(afterEpoch?.appliedEpochMsgId).toBe(1000);
     expect(afterEpoch?.appliedEpochCount).toBe(1);
 
     // Session cache bounds
     for (let i = 0; i < MAX_SESSION_CACHE_ENTRIES + 4; i += 1) {
-      runtimeMemoryCache.setSessionMessages(
+      sessionMessagesCache.setSessionMessages(
         `m1:agy:s-${i}`,
         Array.from({ length: MAX_SESSION_CACHED_MESSAGES + 10 }, (_, idx) =>
           makeContentMsg(idx + 1)
         )
       );
     }
-    expect(runtimeMemoryCache.sessionCacheSize).toBe(MAX_SESSION_CACHE_ENTRIES);
-    const lastSess = runtimeMemoryCache.getSessionMessages(
+    expect(sessionMessagesCache.sessionCacheSize).toBe(MAX_SESSION_CACHE_ENTRIES);
+    const lastSess = sessionMessagesCache.getSessionMessages(
       `m1:agy:s-${MAX_SESSION_CACHE_ENTRIES + 3}`
     );
     expect(lastSess?.messages).toHaveLength(MAX_SESSION_CACHED_MESSAGES);
@@ -324,25 +315,25 @@ describe("runtimeMemoryCache (RAM-only LRU + blob pin/unpin + security teardown)
   });
 
   it("invalidates captured cache clear epochs on clearAll, clearMachine, and pruneMachines (even before first write)", () => {
-    const epM1 = runtimeMemoryCache.captureEpoch("m1");
-    const epM2 = runtimeMemoryCache.captureEpoch("m2");
-    expect(runtimeMemoryCache.isEpochCurrent("m1", epM1)).toBe(true);
-    expect(runtimeMemoryCache.isEpochCurrent("m2", epM2)).toBe(true);
+    const epM1 = captureCacheEpoch("m1");
+    const epM2 = captureCacheEpoch("m2");
+    expect(isCacheEpochCurrent("m1", epM1)).toBe(true);
+    expect(isCacheEpochCurrent("m2", epM2)).toBe(true);
 
     // Revoking m1 invalidates m1 epoch only; m2 stays valid.
     clearMachineRuntimeMemoryCaches("m1");
-    expect(runtimeMemoryCache.isEpochCurrent("m1", epM1)).toBe(false);
-    expect(runtimeMemoryCache.isEpochCurrent("m2", epM2)).toBe(true);
+    expect(isCacheEpochCurrent("m1", epM1)).toBe(false);
+    expect(isCacheEpochCurrent("m2", epM2)).toBe(true);
 
     // Prune drops m3 even though m3 has never written a cache entry yet.
-    const epM3 = runtimeMemoryCache.captureEpoch("m3");
-    expect(runtimeMemoryCache.isEpochCurrent("m3", epM3)).toBe(true);
+    const epM3 = captureCacheEpoch("m3");
+    expect(isCacheEpochCurrent("m3", epM3)).toBe(true);
     pruneRuntimeMemoryCaches(new Set(["m2"]));
-    expect(runtimeMemoryCache.isEpochCurrent("m3", epM3)).toBe(false);
-    expect(runtimeMemoryCache.isEpochCurrent("m2", epM2)).toBe(true);
+    expect(isCacheEpochCurrent("m3", epM3)).toBe(false);
+    expect(isCacheEpochCurrent("m2", epM2)).toBe(true);
 
     // clearAll invalidates every machine epoch globally.
     clearAllRuntimeMemoryCaches();
-    expect(runtimeMemoryCache.isEpochCurrent("m2", epM2)).toBe(false);
+    expect(isCacheEpochCurrent("m2", epM2)).toBe(false);
   });
 });

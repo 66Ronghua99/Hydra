@@ -1,9 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FileContentResponse, HydraClient, RawMediaFileResult } from "@hydra/protocol";
-import {
-  clearAllRuntimeMemoryCaches,
-  runtimeMemoryCache,
-} from "../cache/memoryCache.js";
+import { clearAllRuntimeMemoryCaches } from "../cache/cacheLifecycle.js";
+import { fileBlobCache } from "../cache/fileBlobCache.js";
 import { buildFileTargetKey, isBinaryMediaCandidatePath } from "./mediaPreview.js";
 import { loadViewerFile } from "./loadViewerFile.js";
 
@@ -158,7 +156,7 @@ describe("loadViewerFile (raw binary streaming, ETag 304, strict fallback, cache
       expect(r4.blobUrl).toBe("blob:raw-2");
     }
     expect(revokedUrls).toContain("blob:raw-1");
-    expect(runtimeMemoryCache.getFile(buildFileTargetKey("m1", "/repo", "docs/spec.pdf"))?.etag).toBe(
+    expect(fileBlobCache.getFile(buildFileTargetKey("m1", "/repo", "docs/spec.pdf"))?.etag).toBe(
       etag2
     );
   });
@@ -226,7 +224,7 @@ describe("loadViewerFile (raw binary streaming, ETag 304, strict fallback, cache
     // Prime a cached raw image, then force-refresh hits 403 ERR_PATH_FORBIDDEN:
     // MUST NOT fall back to file_read AND MUST evict old cache + revoke blob URL!
     const key = buildFileTargetKey("m1", "/repo", "secret.png");
-    runtimeMemoryCache.setRawMediaBlob(key, {
+    fileBlobCache.setRawMediaBlob(key, {
       machineId: "m1",
       data: {
         path: "secret.png",
@@ -240,7 +238,7 @@ describe("loadViewerFile (raw binary streaming, ETag 304, strict fallback, cache
       blobKind: "image",
       etag: '"sha256:cccc"',
     });
-    const oldBlobUrl = runtimeMemoryCache.getFile(key)?.blobUrl;
+    const oldBlobUrl = fileBlobCache.getFile(key)?.blobUrl;
     expect(oldBlobUrl).toBeTruthy();
 
     readRaw.mockResolvedValueOnce({
@@ -259,7 +257,7 @@ describe("loadViewerFile (raw binary streaming, ETag 304, strict fallback, cache
     });
     expect(r403.status).toBe("error");
     expect(rpc).toHaveBeenCalledTimes(2); // NO fallback!
-    expect(runtimeMemoryCache.getFile(key)).toBeUndefined();
+    expect(fileBlobCache.getFile(key)).toBeUndefined();
     expect(revokedUrls).toContain(oldBlobUrl);
 
     // 413 Payload Too Large -> NO fallback!
@@ -336,6 +334,6 @@ describe("loadViewerFile (raw binary streaming, ETag 304, strict fallback, cache
     });
     const lateRes = await pending;
     expect(lateRes.status).toBe("aborted");
-    expect(runtimeMemoryCache.fileCacheSize).toBe(0);
+    expect(fileBlobCache.fileCacheSize).toBe(0);
   });
 });

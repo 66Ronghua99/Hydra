@@ -44,7 +44,7 @@ import type { RosterExportAction } from "./TeamRosterPanel.js";
 import {
   getWorkroomPrimaryWorkspace,
   resolveEffectiveWorkspacePath,
-} from "./coworkersState.js";
+} from "../../lib/workroomState.js";
 import {
   buildWorkroomSearchableRoots,
   resolveWorkroomFileTarget,

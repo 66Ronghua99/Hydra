@@ -15,6 +15,22 @@ import {
   type UseAppNavigationParams,
 } from "./useAppNavigation.js";
 import { initialNavState, type WorkspaceNavState } from "../views/workspaceState.js";
+import { useNavigationStore } from "../stores/navigationStore.js";
+
+vi.mock("zustand", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("zustand")>();
+  const { createStore } = await import("zustand/vanilla");
+  const makeStore = (initializer: unknown) => {
+    const store = createStore(initializer as never);
+    const useBoundStore = (selector?: (s: unknown) => unknown) =>
+      selector ? selector(store.getState()) : store.getState();
+    return Object.assign(useBoundStore, store);
+  };
+  return {
+    ...actual,
+    create: (initializer?: unknown) => (initializer ? makeStore(initializer) : makeStore),
+  };
+});
 
 const hookHarness = vi.hoisted(() => ({
   slots: [] as unknown[],
@@ -117,6 +133,7 @@ function resetHarness() {
   hookHarness.effects = [];
   hookHarness.prevDeps = [];
   hookHarness.cleanups = [];
+  useNavigationStore.getState().resetNavigationState();
 }
 
 afterEach(() => {

@@ -7,7 +7,7 @@ import {
   GitCompareArrows,
 } from "lucide-react";
 import type { WorkroomWorkspaceMount } from "@hydra/protocol";
-import { resolveEffectiveWorkspacePath } from "./coworkersState.js";
+import { resolveEffectiveWorkspacePath } from "../../lib/workroomState.js";
 import { Tooltip } from "../Tooltip.js";
 import { shortenPathLabel } from "./coworkerUtils.js";
 import type { TranslateFn } from "../../i18n/index.js";

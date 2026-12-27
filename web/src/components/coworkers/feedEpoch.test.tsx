@@ -7,7 +7,7 @@ import {
   mergeReferencedMessages,
   mergeWorkroomInList,
   mergeWorkroomSummary,
-} from "./coworkersState.js";
+} from "../../lib/workroomState.js";
 import { RoomFeedPanel } from "./RoomFeedPanel.js";
 
 function makeWorkroom(overrides: Partial<WorkroomSummary> = {}): WorkroomSummary {

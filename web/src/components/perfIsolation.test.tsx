@@ -31,7 +31,7 @@ import {
   computeMemberUnreadCount,
   computeWorkroomUnreadCountsByMember,
 } from "./coworkers/WorkroomRightRail.js";
-import { appendUniqueWorkroomMessage } from "./coworkers/coworkersState.js";
+import { appendUniqueWorkroomMessage } from "../lib/workroomState.js";
 import { mergeWorkroomMessages } from "../hooks/coworkersDataHelpers.js";
 import { useCoworkersData } from "../hooks/useCoworkersData.js";
 import { CoworkersView } from "../views/CoworkersView.js";
@@ -53,11 +53,10 @@ import {
   pruneMobileKeepAliveSessions,
   reconcileMobileKeepAliveSessions,
 } from "../hooks/useAppNavigation.js";
-import {
-  clearAllRuntimeMemoryCaches,
-  clearMachineRuntimeMemoryCaches,
-  runtimeMemoryCache,
-} from "../cache/memoryCache.js";
+import { clearAllRuntimeMemoryCaches, clearMachineRuntimeMemoryCaches } from "../cache/cacheLifecycle.js";
+import { fileBlobCache } from "../cache/fileBlobCache.js";
+import { sessionMessagesCache } from "../cache/sessionMessagesCache.js";
+import { workroomCache } from "../cache/workroomCache.js";
 
 const hookHarness = vi.hoisted(() => ({
   slots: [] as unknown[],
@@ -471,16 +470,16 @@ describe("reconcileKeepAliveTabIds (bounded per-pane LRU keep-alive)", () => {
       revoked.push(u);
     });
     try {
-      runtimeMemoryCache.setFile("m1\0/repo\0spec.pdf", {
+      fileBlobCache.setFile("m1\0/repo\0spec.pdf", {
         machineId: "m1",
         data: { path: "spec.pdf", content: "", encoding: "base64", mime_type: "application/pdf", size: 10, truncated: false },
         blobUrl: "blob:teardown-pinned",
       });
-      runtimeMemoryCache.pinBlobUrl("blob:teardown-pinned", "m1");
-      runtimeMemoryCache.setSessionMessages("m1:agy:s1", [
+      fileBlobCache.pinBlobUrl("blob:teardown-pinned", "m1");
+      sessionMessagesCache.setSessionMessages("m1:agy:s1", [
         { seq: 1, role: "user", markdown: "hi", timestamp: 1, origin: "remote" },
       ]);
-      runtimeMemoryCache.setLastSelectedWorkroom("m1", "wr-1");
+      workroomCache.setLastSelectedWorkroom("m1", "wr-1");
 
       await executeSessionTeardown(
         {
@@ -494,9 +493,9 @@ describe("reconcileKeepAliveTabIds (bounded per-pane LRU keep-alive)", () => {
         { callServerLogout: false, clearPersistedVault: false }
       );
 
-      expect(runtimeMemoryCache.fileCacheSize).toBe(0);
-      expect(runtimeMemoryCache.sessionCacheSize).toBe(0);
-      expect(runtimeMemoryCache.lastSelectedWorkroomSize).toBe(0);
+      expect(fileBlobCache.fileCacheSize).toBe(0);
+      expect(sessionMessagesCache.sessionCacheSize).toBe(0);
+      expect(workroomCache.lastSelectedWorkroomSize).toBe(0);
       expect(revoked).toContain("blob:teardown-pinned");
     } finally {
       URL.revokeObjectURL = origRevoke;
@@ -904,8 +903,8 @@ describe("Keep-Alive TabVisibilityContext isolation (P1 regressions)", () => {
     );
     clearAllRuntimeMemoryCaches();
     resetHarness();
-    expect(runtimeMemoryCache.workroomCacheSize).toBe(0);
-    expect(runtimeMemoryCache.getWorkroom("m1", "wr-secret")).toBeUndefined();
+    expect(workroomCache.workroomCacheSize).toBe(0);
+    expect(workroomCache.getWorkroom("m1", "wr-secret")).toBeUndefined();
 
     // (b) Mount useCoworkersData -> clearMachineRuntimeMemoryCaches("m1") (revoke) -> unmount => m1 MUST stay empty.
     renderHarness(() =>
@@ -922,7 +921,7 @@ describe("Keep-Alive TabVisibilityContext isolation (P1 regressions)", () => {
     );
     clearMachineRuntimeMemoryCaches("m1");
     resetHarness();
-    expect(runtimeMemoryCache.getWorkroom("m1", "wr-secret")).toBeUndefined();
+    expect(workroomCache.getWorkroom("m1", "wr-secret")).toBeUndefined();
 
     // (c) Normal unmount (without logout/revoke) still snapshots to RAM cache for 0ms re-entry.
     renderHarness(() =>
@@ -938,7 +937,7 @@ describe("Keep-Alive TabVisibilityContext isolation (P1 regressions)", () => {
       })
     );
     resetHarness();
-    expect(runtimeMemoryCache.getWorkroom("m1", "wr-secret")?.messages).toHaveLength(1);
+    expect(workroomCache.getWorkroom("m1", "wr-secret")?.messages).toHaveLength(1);
     clearAllRuntimeMemoryCaches();
   });
 
@@ -981,7 +980,7 @@ describe("Keep-Alive TabVisibilityContext isolation (P1 regressions)", () => {
     });
     await Promise.resolve();
     await Promise.resolve();
-    expect(runtimeMemoryCache.fileCacheSize).toBe(0);
+    expect(fileBlobCache.fileCacheSize).toBe(0);
 
     // 2. FileViewerModal in-flight file_read -> logout (clearAll) + unmount -> late resolution must NOT repopulate cache.
     const modalClient = {
@@ -1024,7 +1023,7 @@ describe("Keep-Alive TabVisibilityContext isolation (P1 regressions)", () => {
       });
       await Promise.resolve();
       await Promise.resolve();
-      expect(runtimeMemoryCache.fileCacheSize).toBe(0);
+      expect(fileBlobCache.fileCacheSize).toBe(0);
     } finally {
       vi.unstubAllGlobals();
     }

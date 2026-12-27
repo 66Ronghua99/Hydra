@@ -19,8 +19,9 @@ import { normalizeDirPath } from "../utils/pathUtils.js";
 import {
   mergeReferencedMessages,
   mergeWorkroomInList,
-} from "../components/coworkers/coworkersState.js";
-import { runtimeMemoryCache } from "../cache/memoryCache.js";
+} from "../lib/workroomState.js";
+import { captureCacheEpoch, isCacheEpochCurrent } from "../cache/cacheLifecycle.js";
+import { workroomCache } from "../cache/workroomCache.js";
 import {
   computeMergedHasMore,
   mergeOlderWorkroomMessages,
@@ -129,7 +130,7 @@ export async function fetchCoworkersSnapshot(opts: {
   }
   setLoading(true);
   setError("");
-  const cacheEpoch = runtimeMemoryCache.captureEpoch(activeMachineId);
+  const cacheEpoch = captureCacheEpoch(activeMachineId);
   try {
     const workroomsPromise =
       prewarmedWorkrooms !== undefined
@@ -158,7 +159,7 @@ export async function fetchCoworkersSnapshot(opts: {
     if (
       refs.unmountedRef.current ||
       refs.loadAllSeqRef.current !== seq ||
-      !runtimeMemoryCache.isEpochCurrent(activeMachineId, cacheEpoch)
+      !isCacheEpochCurrent(activeMachineId, cacheEpoch)
     ) {
       return;
     }
@@ -169,7 +170,7 @@ export async function fetchCoworkersSnapshot(opts: {
       refs.workroomsInitializedForMachineRef.current = activeMachineId;
       setWorkrooms(nextRooms);
       setSelectedWorkroomId((prev) => {
-        const preferred = prev ?? runtimeMemoryCache.getLastSelectedWorkroom(activeMachineId);
+        const preferred = prev ?? workroomCache.getLastSelectedWorkroom(activeMachineId);
         return pickDefaultWorkroomId(preferred, nextRooms);
       });
     }
@@ -177,7 +178,7 @@ export async function fetchCoworkersSnapshot(opts: {
       setCoworkers(rosterResp.payload.coworkers ?? []);
       setKnownScopes?.(rosterResp.payload.known_scopes ?? []);
       if (rosterResp.payload.templates && rosterResp.payload.templates.length > 0) {
-        runtimeMemoryCache.setCoworkerTemplates(activeMachineId, rosterResp.payload.templates);
+        workroomCache.setCoworkerTemplates(activeMachineId, rosterResp.payload.templates);
         setTemplates(rosterResp.payload.templates);
       }
       setDraftJobs?.(rosterResp.payload.draft_jobs ?? []);
@@ -495,12 +496,12 @@ export async function fetchWorkroomDetail(opts: {
     setRoomActionErr("");
   }
 
-  const cacheEpoch = runtimeMemoryCache.captureEpoch(activeMachineId);
+  const cacheEpoch = captureCacheEpoch(activeMachineId);
   const isStale = () =>
     refs.unmountedRef.current ||
     refs.loadRoomSeqRef.current !== seq ||
     refs.selectedWorkroomIdRef.current !== roomId ||
-    !runtimeMemoryCache.isEpochCurrent(activeMachineId, cacheEpoch);
+    !isCacheEpochCurrent(activeMachineId, cacheEpoch);
 
   const localMaxId =
     incremental && hasExistingSameRoomMessages
@@ -730,7 +731,7 @@ export async function fetchWorkroomSchedules(opts: {
     }
     return;
   }
-  const cacheEpoch = runtimeMemoryCache.captureEpoch(activeMachineId);
+  const cacheEpoch = captureCacheEpoch(activeMachineId);
   setLoadingSchedules(true);
   try {
     const resp = await client.rpc<ListWorkroomSchedulesResponse>(
@@ -742,7 +743,7 @@ export async function fetchWorkroomSchedules(opts: {
       refs.unmountedRef.current ||
       refs.loadSchedulesSeqRef.current !== seq ||
       refs.selectedWorkroomIdRef.current !== roomId ||
-      !runtimeMemoryCache.isEpochCurrent(activeMachineId, cacheEpoch)
+      !isCacheEpochCurrent(activeMachineId, cacheEpoch)
     ) {
       return;
     }

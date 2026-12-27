@@ -31,7 +31,7 @@ import { WorkroomScheduleModal } from "./WorkroomScheduleModal.js";
 import type {
   CoworkersSubView,
   WorkroomCenterPerspective,
-} from "./coworkersState.js";
+} from "../../lib/workroomState.js";
 import { coworkerCompositeKey } from "./coworkerUtils.js";
 import type {
   CoworkerTransferModalState,

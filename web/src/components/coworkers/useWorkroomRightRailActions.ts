@@ -23,7 +23,7 @@ import {
   type WorkroomSummary,
 } from "@hydra/protocol";
 import { getAddressedMembersForMessage } from "./roomFeedHelpers.js";
-import { applyMemberStatusToWorkroom } from "./coworkersState.js";
+import { applyMemberStatusToWorkroom } from "../../lib/workroomState.js";
 import {
   buildWorkroomConfirmation,
   type WorkroomConfirmationSpec,
