@@ -453,7 +453,7 @@ func (p *Policy) IsSecretFile(absPath, root string) bool {
 }
 
 // IsSecretFileWithinManagedRoot behaves like IsSecretFile while exempting ONLY
-// $HOME/.hydra and $HOME/.actrl hard-deny prefixes when the target lives
+// $HOME/.hydra (and legacy state-dir) hard-deny prefixes when the target lives
 // strictly inside a verified managed root (such as a Workroom worktree or
 // scratch directory). All other host hard-denies, nested sensitive directory
 // segments (.ssh, .hydra, .config/gh), secret deny globs (.env*, *.key, etc.),

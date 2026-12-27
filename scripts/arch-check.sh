@@ -18,19 +18,15 @@ pnpm exec knip
 echo "==> [4/6] TypeScript module boundary & cycle check (dependency-cruiser)"
 pnpm exec depcruise --config .dependency-cruiser.cjs packages/protocol-ts/src web/src
 
-echo "==> [5/6] Raw string-literal .rpc() ratchet guard (remaining R1.2 files only)"
+echo "==> [5/6] Raw string-literal .rpc() guard (zero tolerance)"
 python3 - <<'PYEOF'
 import os
 import re
 import sys
 
-# Grandfathered production TS files still calling client.rpc(..., "literal").
-# Ratchet rule: counts may only shrink; zero new files or additional literal calls allowed.
-RATCHET = {
-    "web/src/components/FileViewerContent.tsx": 2,
-    "web/src/components/FileViewerModal.tsx": 3,
-    "web/src/components/RightFileTreeSidebar.tsx": 1,
-}
+# Zero-tolerance guard: all production TS .rpc() calls MUST use typed Action* constants
+# exported by @hydra/protocol (ratchet fully burned down to 0 in R1.1 + R1.2).
+RATCHET = {}
 
 rpc_call_re = re.compile(r'\.rpc\s*(?:<|(?=\())')
 string_lit_re = re.compile(r'^(?:"([a-z0-9_]+)"|\'([a-z0-9_]+)\'|`([a-z0-9_]+)`)')

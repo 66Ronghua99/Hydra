@@ -4,6 +4,7 @@ import {
   ActionFileDelete,
   ActionFileMkdir,
   ActionFileRename,
+  ActionFileTree,
   type FileCreateRequest,
   type FileDeleteRequest,
   type FileMkdirRequest,
@@ -75,7 +76,7 @@ export function useFileTreeCrud({
       setLoadingDirs((prev) => ({ ...prev, [relDir]: true }));
       setTreeErr("");
       try {
-        const resp = await client.rpc<{ entries: FileTreeEntry[] }>(machineId, "file_tree", {
+        const resp = await client.rpc<{ entries: FileTreeEntry[] }>(machineId, ActionFileTree, {
           project_path: projectPath,
           rel_dir: relDir,
           include_ignored: false,

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ActionFileRead,
   ActionFileWrite,
   type FileWriteRequest,
   type HydraClient,
@@ -411,7 +412,7 @@ export function useFileEditorSession({
 
   const fetchFreshFileRead = useCallback(
     (relPath: string) =>
-      client.rpc<{ sha256?: string; content?: string }>(machineId, "file_read", {
+      client.rpc<{ sha256?: string; content?: string }>(machineId, ActionFileRead, {
         project_path: projectPath,
         rel_path: relPath,
       }),
