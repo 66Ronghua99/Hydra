@@ -40,8 +40,8 @@ async function createQuickWorkroom(page: Page, title: string, memberName: string
   await expect(modal).toBeHidden();
 }
 
-test.describe("Workroom Scheduled Triggers E2E", () => {
-  test("creates, previews, triggers Run Now (verifying feed badge), pauses, edits, deletes with confirmation, switches to zh-CN, and adapts cleanly to 390x844 mobile", async ({
+test.describe("Workroom Scheduled Triggers Visual Picker E2E", () => {
+  test("creates via zero-Cron visual scroll-wheel picker, triggers Run Now, pauses, echoes visual time on edit, validates <5m in collapsed Advanced Cron, switches to zh-CN & 390x844 mobile with zero overflow, and deletes with confirmation", async ({
     page,
     qaEnv,
   }) => {
@@ -67,37 +67,43 @@ test.describe("Workroom Scheduled Triggers E2E", () => {
     const modal = page.getByTestId("workroom-schedule-modal");
     await expect(modal).toBeVisible();
 
-    // 2. Verify <5m cron validation blocks submit, then select preset & verify next 3 runs.
-    await modal.getByTestId("schedule-name-input").fill("Daily Standup Check");
-    await modal.getByTestId("schedule-cron-input").fill("*/2 * * * *");
-    await expect(modal.getByTestId("schedule-cron-error")).toBeVisible();
-    await expect(modal.getByTestId("schedule-submit-btn")).toBeDisabled();
+    // 2. Pure visual mode (zero Cron input visible!): pick Daily 03:45 via scroll-wheel time picker.
+    await expect(modal.getByTestId("schedule-mode-daily")).toBeVisible();
+    await expect(modal.getByTestId("schedule-mode-weekly")).toBeVisible();
+    await expect(modal.getByTestId("schedule-mode-monthly")).toBeVisible();
+    await expect(modal.getByTestId("schedule-mode-interval")).toBeVisible();
+    await expect(modal.getByTestId("schedule-cron-input")).toBeHidden();
 
-    await modal.getByTestId("schedule-preset-every15m").click();
-    await expect(modal.getByTestId("schedule-cron-input")).toHaveValue("*/15 * * * *");
+    await modal.getByTestId("schedule-name-input").fill("Nightly Build Watch");
+    await modal.getByTestId("wheel-hour-03").click();
+    await modal.getByTestId("wheel-minute-45").click();
+    await expect(modal.getByTestId("schedule-time-readout")).toHaveText("03:45");
+    await expect(modal.getByTestId("schedule-cron-description")).toContainText(
+      "Every day at 03:45"
+    );
     await expect(modal.getByTestId("schedule-next-runs").locator("li")).toHaveCount(3);
 
     await modal.getByTestId("schedule-recipient-all").click();
     await modal
       .getByTestId("schedule-prompt-input")
-      .fill("Post a brief standup check and list any open blockers.");
+      .fill("Run nightly release health check and summarize blockers.");
     await expect(modal.getByTestId("schedule-submit-btn")).toBeEnabled();
     await modal.getByTestId("schedule-submit-btn").click();
     await expect(modal).toBeHidden();
 
-    // 3. Verify schedule item appears in card + header badge shows "1".
+    // 3. Verify schedule item appears in card with human-first summary + header badge shows "1".
     await expect(page.getByTestId("workroom-schedules-header-badge")).toHaveText("1");
     await expect(schedulesCard.getByTestId("schedules-active-pill")).toContainText("1 active");
     const firstItem = schedulesCard.locator('[data-testid^="schedule-item-"]').first();
     await expect(firstItem).toBeVisible();
-    await expect(firstItem).toContainText("Daily Standup Check");
-    await expect(firstItem).toContainText("*/15 * * * *");
+    await expect(firstItem).toContainText("Nightly Build Watch");
+    await expect(firstItem).toContainText("Every day at 03:45");
 
-    // 4. Click Run Now and verify feed renders Scheduled · Daily Standup Check + Run Now badge.
+    // 4. Click Run Now and verify feed renders Scheduled · Nightly Build Watch + Run Now badge.
     await firstItem.locator('[data-testid^="schedule-run-now-"]').click();
     const scheduledFeedBadge = page.locator('[data-testid^="schedule-msg-badge-"]').first();
     await expect(scheduledFeedBadge).toBeVisible({ timeout: 20_000 });
-    await expect(scheduledFeedBadge).toContainText("Scheduled · Daily Standup Check");
+    await expect(scheduledFeedBadge).toContainText("Scheduled · Nightly Build Watch");
     const manualSubBadge = page.locator('[data-testid^="schedule-msg-manual-badge-"]').first();
     await expect(manualSubBadge).toBeVisible();
     await expect(manualSubBadge).toContainText("Run Now");
@@ -108,57 +114,88 @@ test.describe("Workroom Scheduled Triggers E2E", () => {
     await expect(firstItem).toContainText("Paused");
     await expect(page.getByTestId("workroom-schedules-header-badge")).toBeHidden();
 
-    // 6. Edit schedule -> re-enable & rename -> verify updated name persists after reload.
+    // 6. Edit schedule -> verify 03:45 echoes automatically in visual mode (Advanced still collapsed!),
+    //    test Advanced Custom Cron <5m block, then switch to Weekly Weekdays 09:00, re-enable & save.
     await firstItem.locator('[data-testid^="schedule-edit-"]').click();
     const editModal = page.getByTestId("workroom-schedule-modal");
     await expect(editModal).toBeVisible();
+    await expect(editModal.getByTestId("schedule-time-readout")).toHaveText("03:45");
+    await expect(editModal.getByTestId("schedule-cron-input")).toBeHidden();
+
+    // Expand Advanced Custom Cron and verify <5m guard blocks submission
+    await editModal.getByTestId("schedule-advanced-cron-toggle").click();
+    const cronInput = editModal.getByTestId("schedule-cron-input");
+    await expect(cronInput).toBeVisible();
+    await expect(cronInput).toHaveValue("45 3 * * *");
+    await cronInput.fill("*/2 * * * *");
+    await expect(editModal.getByTestId("schedule-cron-error")).toBeVisible();
+    await expect(editModal.getByTestId("schedule-submit-btn")).toBeDisabled();
+
+    // Switch back to visual Weekly mode (Weekdays at 09:00)
+    await editModal.getByTestId("schedule-mode-weekly").click();
+    await editModal.getByTestId("schedule-weekly-quick-weekdays").click();
+    await editModal.getByTestId("wheel-hour-09").click();
+    await editModal.getByTestId("wheel-minute-00").click();
+    await expect(editModal.getByTestId("schedule-cron-description")).toContainText(
+      "Weekdays at 09:00"
+    );
+
     await editModal.getByTestId("schedule-name-input").fill("Standup Check v2");
     await editModal.getByTestId("schedule-enabled-checkbox").check();
     await editModal.getByTestId("schedule-submit-btn").click();
     await expect(editModal).toBeHidden();
 
     await expect(firstItem).toContainText("Standup Check v2");
+    await expect(firstItem).toContainText("Weekdays at 09:00");
     await expect(page.getByTestId("workroom-schedules-header-badge")).toHaveText("1");
 
-    // 7. Switch to zh-CN and verify localized UI with zero raw i18n keys.
+    // 7. Switch to zh-CN & 390x844 mobile viewport -> verify localized visual picker, single-row 4-mode bar, zero overflow.
+    await page.setViewportSize({ width: 390, height: 844 });
     await page.evaluate(() => {
       window.localStorage.setItem("hydra.locale", "zh-CN");
     });
     await page.reload();
     await openCoworkersView(page);
-    await page.getByText("Schedules E2E Room").first().click();
-    await page.getByTestId("workroom-schedules-header-btn").click();
-    await expect(page.getByTestId("workroom-schedules-card")).toContainText("定时任务");
-    await expect(page.getByTestId("workroom-schedules-card")).toContainText("Standup Check v2");
+    await page.getByTestId("coworkers-tab-workrooms").click();
+
+    const headerClockBtn = page.getByTestId("workroom-schedules-header-btn");
+    await expect(headerClockBtn).toBeVisible({ timeout: 15_000 });
+    await headerClockBtn.click();
+
+    const mobileCard = page.locator('[data-testid="workroom-schedules-card"]:visible');
+    await expect(mobileCard).toBeVisible();
+    await expect(mobileCard).toContainText("定时任务");
+    await expect(mobileCard).toContainText("Standup Check v2");
+    await expect(mobileCard).toContainText("每周一至周五 09:00");
     await expect(page.locator("body")).not.toContainText("schedules.");
 
-    // 8. Verify 390x844 mobile viewport: header clock opens right drawer + modal has zero horizontal overflow.
-    await page.setViewportSize({ width: 390, height: 844 });
-    const mobileCoworkersTab = page.getByRole("button", { name: /AI 同事|Co-Workers|Coworkers/i }).first();
-    await expect(mobileCoworkersTab).toBeVisible({ timeout: 10_000 });
-    await mobileCoworkersTab.click();
-    const headerClockBtn = page.getByTestId("workroom-schedules-header-btn");
-    if (!(await headerClockBtn.isVisible().catch(() => false))) {
-      const mobileRoomEntry = page.getByText("Schedules E2E Room").first();
-      if (await mobileRoomEntry.isVisible().catch(() => false)) {
-        await mobileRoomEntry.click();
-      }
-    }
-    await expect(headerClockBtn).toBeVisible({ timeout: 10_000 });
-    await headerClockBtn.click();
-    const mobileCard = page.getByTestId("workroom-schedules-card");
-    await expect(mobileCard).toBeVisible();
     await mobileCard.getByTestId("schedules-new-btn").click();
     const mobileModal = page.getByTestId("workroom-schedule-modal");
     await expect(mobileModal).toBeVisible();
+    await expect(mobileModal.getByTestId("schedule-mode-daily")).toContainText("每天");
+    await expect(mobileModal.getByTestId("schedule-mode-weekly")).toContainText("每周");
+    await expect(mobileModal.getByTestId("schedule-mode-monthly")).toContainText("每月");
+    await expect(mobileModal.getByTestId("schedule-mode-interval")).toContainText("每隔");
+
+    // 4-mode segmented bar stays crisp single-row on 390px mobile
+    const modeBarBox = await mobileModal
+      .getByRole("tablist", { name: "定时触发频率" })
+      .boundingBox();
+    expect(modeBarBox).not.toBeNull();
+    expect(modeBarBox!.height).toBeLessThanOrEqual(52);
+
+    // Test Weekly circular weekday row fits cleanly with zero horizontal overflow on 390px mobile
+    await mobileModal.getByTestId("schedule-mode-weekly").click();
+    await expect(mobileModal.getByTestId("schedule-weekday-1")).toBeVisible();
     const hasOverflow = await page.evaluate(
-      () => document.documentElement.scrollWidth > document.documentElement.clientWidth
+      () => document.documentElement.scrollWidth > window.innerWidth
     );
     expect(hasOverflow).toBe(false);
+
     await mobileModal.getByRole("button", { name: /关闭|Close/i }).click();
     await expect(mobileModal).toBeHidden();
 
-    // 9. Delete schedule via two-step confirmation modal.
+    // 8. Delete schedule via two-step confirmation modal.
     await mobileCard.locator('[data-testid^="schedule-delete-"]').first().click();
     const confirmDialog = page.getByTestId("confirm-action-dialog");
     await expect(confirmDialog).toBeVisible();
