@@ -107,8 +107,8 @@ func TestDiscoverCLIBinariesSecurityAndSymlinks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DiscoverCLIBinaries: %v", err)
 	}
-	if len(resp.CLIs) != 6 {
-		t.Fatalf("expected 6 supported CLIs, got %d", len(resp.CLIs))
+	if len(resp.CLIs) != 7 {
+		t.Fatalf("expected 7 supported CLIs, got %d", len(resp.CLIs))
 	}
 
 	byCLI := make(map[string]int)

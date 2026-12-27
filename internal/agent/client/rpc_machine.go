@@ -90,6 +90,22 @@ func (tc *TunnelClient) dispatchMachineRead(action string, rawPayload json.RawMe
 			Keys:      items,
 		}, nil, true
 
+	case protocol.ActionListClaudeProfiles:
+		ps, _ := tc.claudeProfilesStore()
+		if ps == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrNotSupported, Message: "claude provider profiles not configured"}, true
+		}
+		activeID, profiles, presets, err := ps.List()
+		if err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}, true
+		}
+		return &protocol.ListClaudeProfilesResponse{
+			MachineID:       tc.cfg.MachineID,
+			ActiveProfileID: activeID,
+			Profiles:        profiles,
+			Presets:         presets,
+		}, nil, true
+
 	default:
 		return nil, nil, false
 	}
@@ -489,6 +505,129 @@ func (tc *TunnelClient) dispatchMachineWrite(ctx context.Context, env protocol.S
 		return &protocol.DeleteMachineAPIKeyResponse{
 			OK:   true,
 			Item: item,
+		}, nil, true
+
+	case protocol.ActionUpsertClaudeProfile:
+		ps, recycleIdle := tc.claudeProfilesStore()
+		if ps == nil {
+			tc.guard.RecordAudit(protocol.ActionUpsertClaudeProfile, "rejected", "claude_profiles_not_configured")
+			return nil, &protocol.RPCError{Code: protocol.ErrNotSupported, Message: "claude provider profiles not configured"}, true
+		}
+		var req protocol.UpsertClaudeProfilePayload
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			tc.guard.RecordAudit(protocol.ActionUpsertClaudeProfile, "failed", "invalid_payload")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid upsert_claude_profile payload"}, true
+		}
+		safeID := sanitizeAPIKeyAuditField(req.ID)
+		if tc.guard.Mode() == config.ModeReadOnly {
+			tc.guard.RecordAudit(protocol.ActionUpsertClaudeProfile, "rejected", fmt.Sprintf("readonly_mode id=%s", safeID))
+			return nil, &protocol.RPCError{Code: protocol.ErrMachineReadOnly, Message: "machine is in read-only kill-switch mode"}, true
+		}
+		activeID, view, profiles, err := ps.Upsert(req)
+		if err != nil {
+			code := protocol.ErrInternal
+			switch {
+			case errors.Is(err, secrets.ErrInvalidInput):
+				code = protocol.ErrBadRequest
+			case errors.Is(err, secrets.ErrConflict):
+				code = protocol.ErrConflict
+			}
+			safeMsg := redactSecretFromText(err.Error(), req.AuthToken)
+			if trimmed := strings.TrimSpace(req.AuthToken); trimmed != "" && trimmed != req.AuthToken {
+				safeMsg = redactSecretFromText(safeMsg, trimmed)
+			}
+			tc.guard.RecordAudit(protocol.ActionUpsertClaudeProfile, "failed", fmt.Sprintf("id=%s code=%s", safeID, code))
+			return nil, &protocol.RPCError{Code: code, Message: safeMsg}, true
+		}
+		if recycleIdle != nil {
+			_, _ = recycleIdle(ctx, "claude")
+		}
+		tc.guard.RecordAudit(
+			protocol.ActionUpsertClaudeProfile,
+			"ok",
+			fmt.Sprintf("id=%s base_url=%s auth_mode=%s token_masked=%s activate=%t", view.ID, view.BaseURL, view.AuthMode, view.TokenMasked, req.Activate),
+		)
+		return &protocol.UpsertClaudeProfileResponse{
+			OK:              true,
+			ActiveProfileID: activeID,
+			Profile:         view,
+			Profiles:        profiles,
+		}, nil, true
+
+	case protocol.ActionDeleteClaudeProfile:
+		ps, recycleIdle := tc.claudeProfilesStore()
+		if ps == nil {
+			tc.guard.RecordAudit(protocol.ActionDeleteClaudeProfile, "rejected", "claude_profiles_not_configured")
+			return nil, &protocol.RPCError{Code: protocol.ErrNotSupported, Message: "claude provider profiles not configured"}, true
+		}
+		var req protocol.DeleteClaudeProfilePayload
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			tc.guard.RecordAudit(protocol.ActionDeleteClaudeProfile, "failed", "invalid_payload")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid delete_claude_profile payload"}, true
+		}
+		safeID := sanitizeAPIKeyAuditField(req.ID)
+		if tc.guard.Mode() == config.ModeReadOnly {
+			tc.guard.RecordAudit(protocol.ActionDeleteClaudeProfile, "rejected", fmt.Sprintf("readonly_mode id=%s", safeID))
+			return nil, &protocol.RPCError{Code: protocol.ErrMachineReadOnly, Message: "machine is in read-only kill-switch mode"}, true
+		}
+		activeID, profiles, err := ps.Delete(req.ID)
+		if err != nil {
+			code := protocol.ErrInternal
+			switch {
+			case errors.Is(err, secrets.ErrInvalidInput):
+				code = protocol.ErrBadRequest
+			case errors.Is(err, secrets.ErrNotFound):
+				code = protocol.ErrNotFound
+			}
+			tc.guard.RecordAudit(protocol.ActionDeleteClaudeProfile, "failed", fmt.Sprintf("id=%s code=%s", safeID, code))
+			return nil, &protocol.RPCError{Code: code, Message: err.Error()}, true
+		}
+		if recycleIdle != nil {
+			_, _ = recycleIdle(ctx, "claude")
+		}
+		tc.guard.RecordAudit(protocol.ActionDeleteClaudeProfile, "ok", fmt.Sprintf("id=%s active=%s", safeID, activeID))
+		return &protocol.DeleteClaudeProfileResponse{
+			OK:              true,
+			ActiveProfileID: activeID,
+			Profiles:        profiles,
+		}, nil, true
+
+	case protocol.ActionActivateClaudeProfile:
+		ps, recycleIdle := tc.claudeProfilesStore()
+		if ps == nil {
+			tc.guard.RecordAudit(protocol.ActionActivateClaudeProfile, "rejected", "claude_profiles_not_configured")
+			return nil, &protocol.RPCError{Code: protocol.ErrNotSupported, Message: "claude provider profiles not configured"}, true
+		}
+		var req protocol.ActivateClaudeProfilePayload
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			tc.guard.RecordAudit(protocol.ActionActivateClaudeProfile, "failed", "invalid_payload")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid activate_claude_profile payload"}, true
+		}
+		safeID := sanitizeAPIKeyAuditField(req.ID)
+		if tc.guard.Mode() == config.ModeReadOnly {
+			tc.guard.RecordAudit(protocol.ActionActivateClaudeProfile, "rejected", fmt.Sprintf("readonly_mode id=%s", safeID))
+			return nil, &protocol.RPCError{Code: protocol.ErrMachineReadOnly, Message: "machine is in read-only kill-switch mode"}, true
+		}
+		activeID, profiles, err := ps.Activate(req.ID)
+		if err != nil {
+			code := protocol.ErrInternal
+			switch {
+			case errors.Is(err, secrets.ErrInvalidInput):
+				code = protocol.ErrBadRequest
+			case errors.Is(err, secrets.ErrNotFound):
+				code = protocol.ErrNotFound
+			}
+			tc.guard.RecordAudit(protocol.ActionActivateClaudeProfile, "failed", fmt.Sprintf("id=%s code=%s", safeID, code))
+			return nil, &protocol.RPCError{Code: code, Message: err.Error()}, true
+		}
+		if recycleIdle != nil {
+			_, _ = recycleIdle(ctx, "claude")
+		}
+		tc.guard.RecordAudit(protocol.ActionActivateClaudeProfile, "ok", fmt.Sprintf("id=%s", activeID))
+		return &protocol.ActivateClaudeProfileResponse{
+			OK:              true,
+			ActiveProfileID: activeID,
+			Profiles:        profiles,
 		}, nil, true
 
 	default:

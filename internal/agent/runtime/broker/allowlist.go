@@ -473,6 +473,15 @@ func validateEnvOverrides(agentType string, overrides []string) ([]string, error
 			out = append(out, kv)
 			continue
 		}
+		if agentType == "claude" {
+			if isClaudeKey, err := clidesc.ValidateClaudeProfileEnvVar(key, val); isClaudeKey {
+				if err != nil {
+					return nil, fmt.Errorf("invalid env_override %q for claude: %w", key, err)
+				}
+				out = append(out, kv)
+				continue
+			}
+		}
 		if clidesc.CLIAllowsAPIKeyEnv(agentType, key) {
 			if err := clidesc.ValidateAPIKeyEnvValue(val); err != nil {
 				return nil, fmt.Errorf("invalid env_override %q: %w", key, err)

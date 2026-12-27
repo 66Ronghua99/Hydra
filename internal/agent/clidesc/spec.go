@@ -137,6 +137,22 @@ var supportedCLISpecs = []CLISpec{
 		DefaultSkillsDirRel: []string{".qwen", "skills"},
 		DocsURL:             "https://github.com/QwenLM/qwen-code",
 	},
+	{
+		ID:                   "claude",
+		DisplayName:          "Claude Code",
+		SkillsTargetLabel:    "Claude Code",
+		ShortLabel:           "claude",
+		DefaultBinary:        "claude",
+		BrokerBaseArgs:       []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-prompt-tool", "stdio"},
+		UnixBinaryNames:      []string{"claude"},
+		WinBinaryNames:       []string{"claude.exe", "claude.cmd", "claude.bat", "claude.com"},
+		SingleCWD:            false,
+		AuthModes:            []string{"oauth", "api_key"},
+		SupportsOAuthAccount: false,
+		AllowedAPIKeyEnvs:    []string{"ANTHROPIC_API_KEY"},
+		DefaultSkillsDirRel:  []string{".claude", "skills"},
+		DocsURL:              "https://docs.anthropic.com/en/docs/claude-code",
+	},
 }
 
 var cliSpecByID = func() map[string]CLISpec {

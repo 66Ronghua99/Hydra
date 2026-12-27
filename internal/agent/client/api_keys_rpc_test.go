@@ -48,14 +48,14 @@ func TestMachineAPIKeysRPCSecurityAuditAndIdleRecycle(t *testing.T) {
 
 	// 1. GetMachineConfig & GetMachineCLIStatus expose CLIDescriptors.
 	cfgResp := cfgMgr.GetMachineConfig()
-	if len(cfgResp.CLIDescriptors) != 6 || cfgResp.CLIDescriptors[0].ID != "codex" || cfgResp.CLIDescriptors[4].ID != "opencode" || cfgResp.CLIDescriptors[5].ID != "qwen-code" {
+	if len(cfgResp.CLIDescriptors) != 7 || cfgResp.CLIDescriptors[0].ID != "codex" || cfgResp.CLIDescriptors[4].ID != "opencode" || cfgResp.CLIDescriptors[5].ID != "qwen-code" || cfgResp.CLIDescriptors[6].ID != "claude" {
 		t.Fatalf("GetMachineConfig().CLIDescriptors = %+v", cfgResp.CLIDescriptors)
 	}
 	cliStatusResp, cliStatusErr := cliMgr.GetStatus(ctx, protocol.GetMachineCLIStatusRequest{})
 	if cliStatusErr != nil {
 		t.Fatalf("GetStatus error: %+v", cliStatusErr)
 	}
-	if len(cliStatusResp.CLIDescriptors) != 6 || cliStatusResp.CLIDescriptors[3].ID != "agy" || cliStatusResp.CLIDescriptors[5].ID != "qwen-code" {
+	if len(cliStatusResp.CLIDescriptors) != 7 || cliStatusResp.CLIDescriptors[3].ID != "agy" || cliStatusResp.CLIDescriptors[6].ID != "claude" {
 		t.Fatalf("GetStatus().CLIDescriptors = %+v", cliStatusResp.CLIDescriptors)
 	}
 

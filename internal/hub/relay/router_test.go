@@ -3455,6 +3455,10 @@ func TestIsKnownActionCoversMachineAPIKeys(t *testing.T) {
 		protocol.ActionListMachineAPIKeys,
 		protocol.ActionSetMachineAPIKey,
 		protocol.ActionDeleteMachineAPIKey,
+		protocol.ActionListClaudeProfiles,
+		protocol.ActionUpsertClaudeProfile,
+		protocol.ActionDeleteClaudeProfile,
+		protocol.ActionActivateClaudeProfile,
 	} {
 		if !isKnownAction(a) {
 			t.Fatalf("expected relay isKnownAction(%q) == true", a)

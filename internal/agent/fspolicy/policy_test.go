@@ -665,3 +665,46 @@ func TestOpenCodeAndQwenSensitiveDirectoriesHardDenied(t *testing.T) {
 		}
 	}
 }
+
+func TestClaudeSensitiveFilesAndSymlinkEscapesHardDenied(t *testing.T) {
+	home := t.TempDir()
+	proj := filepath.Join(home, "workspace", "repo")
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	claudeSettings := filepath.Join(home, ".claude", "settings.json")
+	claudeSession := filepath.Join(home, ".claude", "projects", "encoded-repo", "11111111-1111-1111-1111-111111111111.jsonl")
+	claudeJSON := filepath.Join(home, ".claude.json")
+	for _, target := range []string{claudeSettings, claudeSession, claudeJSON} {
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(target, []byte(`{"secret":"token"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	p := New(Options{
+		AllowedRoots: []string{home},
+		HomeDir:      home,
+	})
+	if !p.IsHostHardDenied(claudeSettings) {
+		t.Fatalf("expected ~/.claude/settings.json to be hard-denied")
+	}
+	if !p.IsHostHardDenied(claudeSession) {
+		t.Fatalf("expected ~/.claude/projects/... to be hard-denied")
+	}
+	if !p.IsSecretFile(claudeJSON, home) {
+		t.Fatalf("expected ~/.claude.json to be blocked as secret file")
+	}
+	if runtime.GOOS != "windows" {
+		symSettings := filepath.Join(proj, "claude-settings.json")
+		if err := os.Symlink(claudeSettings, symSettings); err != nil {
+			t.Fatal(err)
+		}
+		if !p.IsHostHardDenied(symSettings) {
+			t.Fatalf("expected symlink to ~/.claude/settings.json to be hard-denied")
+		}
+	}
+}

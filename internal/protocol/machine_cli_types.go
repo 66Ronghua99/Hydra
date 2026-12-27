@@ -116,6 +116,94 @@ type DeleteMachineAPIKeyResponse struct {
 	Item MachineAPIKeyItem `json:"item"`
 }
 
+// ClaudeProviderPreset describes a built-in quick-fill template for a Claude Code provider profile.
+type ClaudeProviderPreset struct {
+	PresetID                   string `json:"preset_id"`
+	Name                       string `json:"name"`
+	BaseURL                    string `json:"base_url,omitempty"`
+	AuthMode                   string `json:"auth_mode"` // "auth_token" | "api_key"
+	DefaultModelHint           string `json:"default_model_hint,omitempty"`
+	DisableNonessentialTraffic bool   `json:"disable_nonessential_traffic,omitempty"`
+}
+
+// ClaudeProviderProfileView is the strictly write-only projection of a Claude Code provider profile.
+// Plaintext auth tokens are never returned; only HasToken and TokenMasked ("••••xxxx").
+type ClaudeProviderProfileView struct {
+	ID                         string `json:"id"`
+	Name                       string `json:"name"`
+	PresetID                   string `json:"preset_id,omitempty"`
+	BuiltIn                    bool   `json:"built_in,omitempty"` // true only for "official"
+	Active                     bool   `json:"active"`
+	BaseURL                    string `json:"base_url,omitempty"`
+	AuthMode                   string `json:"auth_mode,omitempty"` // "auth_token" | "api_key"
+	HasToken                   bool   `json:"has_token,omitempty"`
+	TokenMasked                string `json:"token_masked,omitempty"`
+	Model                      string `json:"model,omitempty"`
+	SonnetModel                string `json:"sonnet_model,omitempty"`
+	OpusModel                  string `json:"opus_model,omitempty"`
+	HaikuModel                 string `json:"haiku_model,omitempty"`
+	DisableNonessentialTraffic bool   `json:"disable_nonessential_traffic,omitempty"`
+	UpdatedAt                  int64  `json:"updated_at,omitempty"`
+}
+
+// ListClaudeProfilesResponse returns all configured Claude Code provider profiles and presets.
+type ListClaudeProfilesResponse struct {
+	MachineID       string                      `json:"machine_id"`
+	ActiveProfileID string                      `json:"active_profile_id"` // defaults to "official"
+	Profiles        []ClaudeProviderProfileView `json:"profiles"`
+	Presets         []ClaudeProviderPreset      `json:"presets"`
+}
+
+// UpsertClaudeProfilePayload is the signed-write payload for ActionUpsertClaudeProfile.
+// AuthToken is strictly write-only and must never be echoed or logged.
+type UpsertClaudeProfilePayload struct {
+	ID                         string `json:"id,omitempty"`
+	Name                       string `json:"name"`
+	PresetID                   string `json:"preset_id,omitempty"`
+	BaseURL                    string `json:"base_url"`
+	AuthMode                   string `json:"auth_mode,omitempty"`      // defaults to "auth_token"
+	AuthToken                  string `json:"auth_token,omitempty"`     // write-only
+	PreserveToken              bool   `json:"preserve_token,omitempty"` // keep existing token on update
+	Model                      string `json:"model,omitempty"`
+	SonnetModel                string `json:"sonnet_model,omitempty"`
+	OpusModel                  string `json:"opus_model,omitempty"`
+	HaikuModel                 string `json:"haiku_model,omitempty"`
+	DisableNonessentialTraffic bool   `json:"disable_nonessential_traffic,omitempty"`
+	Activate                   bool   `json:"activate,omitempty"`
+}
+
+// UpsertClaudeProfileResponse confirms profile persistence and returns masked profile views.
+type UpsertClaudeProfileResponse struct {
+	OK              bool                        `json:"ok"`
+	ActiveProfileID string                      `json:"active_profile_id"`
+	Profile         ClaudeProviderProfileView   `json:"profile"`
+	Profiles        []ClaudeProviderProfileView `json:"profiles"`
+}
+
+// DeleteClaudeProfilePayload is the signed-write payload for ActionDeleteClaudeProfile.
+type DeleteClaudeProfilePayload struct {
+	ID string `json:"id"`
+}
+
+// DeleteClaudeProfileResponse confirms profile deletion and returns the updated profile list.
+type DeleteClaudeProfileResponse struct {
+	OK              bool                        `json:"ok"`
+	ActiveProfileID string                      `json:"active_profile_id"`
+	Profiles        []ClaudeProviderProfileView `json:"profiles"`
+}
+
+// ActivateClaudeProfilePayload is the signed-write payload for ActionActivateClaudeProfile.
+type ActivateClaudeProfilePayload struct {
+	ID string `json:"id"` // "official" or custom profile ID
+}
+
+// ActivateClaudeProfileResponse confirms active profile switch and returns the updated list.
+type ActivateClaudeProfileResponse struct {
+	OK              bool                        `json:"ok"`
+	ActiveProfileID string                      `json:"active_profile_id"`
+	Profiles        []ClaudeProviderProfileView `json:"profiles"`
+}
+
 // GetMachineCLIStatusResponse returns full read-only CLI health and install state for a machine.
 type GetMachineCLIStatusResponse struct {
 	MachineID      string                         `json:"machine_id"`

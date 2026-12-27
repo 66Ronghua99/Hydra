@@ -281,6 +281,19 @@ import {
   type SetMachineAPIKeyResponse,
   type DeleteMachineAPIKeyPayload,
   type DeleteMachineAPIKeyResponse,
+  ActionListClaudeProfiles,
+  ActionUpsertClaudeProfile,
+  ActionDeleteClaudeProfile,
+  ActionActivateClaudeProfile,
+  type ClaudeProviderPreset,
+  type ClaudeProviderProfileView,
+  type ListClaudeProfilesResponse,
+  type UpsertClaudeProfilePayload,
+  type UpsertClaudeProfileResponse,
+  type DeleteClaudeProfilePayload,
+  type DeleteClaudeProfileResponse,
+  type ActivateClaudeProfilePayload,
+  type ActivateClaudeProfileResponse,
 } from "./index.js";
 
 // Cross-check vectors generated directly from Go internal/crypto/ed25519.go
@@ -4734,5 +4747,142 @@ describe("PR-F2 protocol-ts NDJSON cursor & persistent IDB cache", () => {
     expect(listResp.keys[0].masked_hint).toBe("••••7890");
     expect(setResp.ok).toBe(true);
     expect(delResp.item.source).toBe("unset");
+  });
+
+  it("canonicalizes and signs Stage 2 Claude provider profile RPCs identically to Go", async () => {
+    expect(ActionListClaudeProfiles).toBe("list_claude_profiles");
+    expect(ActionUpsertClaudeProfile).toBe("upsert_claude_profile");
+    expect(ActionDeleteClaudeProfile).toBe("delete_claude_profile");
+    expect(ActionActivateClaudeProfile).toBe("activate_claude_profile");
+
+    const upsertPayload: UpsertClaudeProfilePayload = {
+      id: "minimax-prod",
+      name: "MiniMax",
+      preset_id: "minimax",
+      base_url: "https://api.minimaxi.com/anthropic",
+      auth_mode: "auth_token",
+      auth_token: "sk-mm-secret-9999",
+      disable_nonessential_traffic: true,
+      activate: true,
+    };
+    const canonUpsert = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-cp-1",
+        machine_id: "m-01",
+        action: ActionUpsertClaudeProfile,
+        issued_at: 1796221600,
+        nonce: "nonce-cp-1",
+        payload: upsertPayload,
+      })
+    );
+    expect(canonUpsert).toBe(
+      '{"action":"upsert_claude_profile","issued_at":1796221600,"machine_id":"m-01","nonce":"nonce-cp-1","payload":{"activate":true,"auth_mode":"auth_token","auth_token":"sk-mm-secret-9999","base_url":"https://api.minimaxi.com/anthropic","disable_nonessential_traffic":true,"id":"minimax-prod","name":"MiniMax","preset_id":"minimax"},"req_id":"req-cp-1"}'
+    );
+
+    const activatePayload: ActivateClaudeProfilePayload = { id: "minimax-prod" };
+    const canonAct = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-cp-2",
+        machine_id: "m-01",
+        action: ActionActivateClaudeProfile,
+        issued_at: 1796221601,
+        nonce: "nonce-cp-2",
+        payload: activatePayload,
+      })
+    );
+    expect(canonAct).toBe(
+      '{"action":"activate_claude_profile","issued_at":1796221601,"machine_id":"m-01","nonce":"nonce-cp-2","payload":{"id":"minimax-prod"},"req_id":"req-cp-2"}'
+    );
+
+    const deletePayload: DeleteClaudeProfilePayload = { id: "minimax-prod" };
+    const canonDel = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-cp-3",
+        machine_id: "m-01",
+        action: ActionDeleteClaudeProfile,
+        issued_at: 1796221602,
+        nonce: "nonce-cp-3",
+        payload: deletePayload,
+      })
+    );
+    expect(canonDel).toBe(
+      '{"action":"delete_claude_profile","issued_at":1796221602,"machine_id":"m-01","nonce":"nonce-cp-3","payload":{"id":"minimax-prod"},"req_id":"req-cp-3"}'
+    );
+
+    const vm = new VaultKeyManager();
+    await vm.unlockWithPassphrase(
+      GO_VECTOR_PASSPHRASE,
+      GO_VECTOR_SALT_B64,
+      false,
+      GO_VECTOR_PUBKEY_B64
+    );
+    const pubKey = await crypto.subtle.importKey(
+      "raw",
+      base64ToUint8Array(GO_VECTOR_PUBKEY_B64),
+      { name: "Ed25519" },
+      false,
+      ["verify"]
+    );
+
+    for (const [action, payload] of [
+      [ActionUpsertClaudeProfile, upsertPayload],
+      [ActionActivateClaudeProfile, activatePayload],
+      [ActionDeleteClaudeProfile, deletePayload],
+    ] as const) {
+      const env = await vm.signWriteEnvelope("m-01", action, payload);
+      const { owner_sig, ...unsigned } = env;
+      const valid = await crypto.subtle.verify(
+        { name: "Ed25519" },
+        pubKey,
+        base64ToUint8Array(owner_sig),
+        new Uint8Array(canonicalWriteBytes(unsigned))
+      );
+      expect(valid).toBe(true);
+    }
+
+    const preset: ClaudeProviderPreset = {
+      preset_id: "minimax",
+      name: "MiniMax",
+      base_url: "https://api.minimaxi.com/anthropic",
+      auth_mode: "auth_token",
+      disable_nonessential_traffic: true,
+    };
+    const profile: ClaudeProviderProfileView = {
+      id: "minimax-prod",
+      name: "MiniMax",
+      preset_id: "minimax",
+      active: true,
+      base_url: "https://api.minimaxi.com/anthropic",
+      auth_mode: "auth_token",
+      has_token: true,
+      token_masked: "••••9999",
+      disable_nonessential_traffic: true,
+    };
+    const listResp: ListClaudeProfilesResponse = {
+      machine_id: "m-01",
+      active_profile_id: "minimax-prod",
+      profiles: [profile],
+      presets: [preset],
+    };
+    const upsertResp: UpsertClaudeProfileResponse = {
+      ok: true,
+      active_profile_id: "minimax-prod",
+      profile,
+      profiles: [profile],
+    };
+    const actResp: ActivateClaudeProfileResponse = {
+      ok: true,
+      active_profile_id: "minimax-prod",
+      profiles: [profile],
+    };
+    const delResp: DeleteClaudeProfileResponse = {
+      ok: true,
+      active_profile_id: "official",
+      profiles: [],
+    };
+    expect(listResp.presets[0].preset_id).toBe("minimax");
+    expect(upsertResp.profile.token_masked).toBe("••••9999");
+    expect(actResp.active_profile_id).toBe("minimax-prod");
+    expect(delResp.active_profile_id).toBe("official");
   });
 });

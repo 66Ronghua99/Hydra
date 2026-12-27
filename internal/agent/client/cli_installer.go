@@ -642,6 +642,22 @@ func (m *CLIInstallManager) buildCLIItemStatus(
 				item.InstallPrereqHint = "Upgrade Node.js to >= 20 to enable one-click install for qwen-code"
 			}
 		}
+	case "claude":
+		if prereqs["npm"].Available {
+			item.InstallStrategy = "auto_package"
+			item.PackageManager = "npm"
+			item.GuidedCommand = "npm install -g @anthropic-ai/claude-code@latest"
+		} else {
+			item.InstallStrategy = "guided_copy"
+			item.InstallPrereqMissing = "npm"
+			item.InstallPrereqHint = "Install Node.js (includes npm) to enable one-click install"
+			item.InstallPrereqDocsURL = "https://nodejs.org/"
+			if isWin {
+				item.GuidedCommand = "irm https://claude.ai/install.ps1 | iex"
+			} else {
+				item.GuidedCommand = "curl -fsSL https://claude.ai/install.sh | bash"
+			}
+		}
 	}
 
 	if item.GuidedCommand != "" &&
@@ -713,6 +729,11 @@ func hardcodedInstallRecipe(cli string) (installRecipe, *protocol.RPCError) {
 			tool:         "npm",
 			args:         []string{"install", "-g", "@qwen-code/qwen-code@latest"},
 			minNodeMajor: 20,
+		}, nil
+	case "claude":
+		return installRecipe{
+			tool: "npm",
+			args: []string{"install", "-g", "@anthropic-ai/claude-code@latest"},
 		}, nil
 	case "agy":
 		return installRecipe{}, &protocol.RPCError{

@@ -454,4 +454,44 @@ func TestValidateEnvOverridesPerCLIAPIKeysAndGlobalSyncRejection(t *testing.T) {
 	if collected := collectSyncableSpawnEnv([]string{"PATH=/usr/bin", "OPENAI_API_KEY=sk-valid-openai-1234"}); len(collected) != 1 || collected[0] != "PATH=/usr/bin" {
 		t.Fatalf("collectSyncableSpawnEnv must ignore API keys, got %v", collected)
 	}
+
+	// Claude-specific provider profile env vars are strictly scoped to claude and validated.
+	claudeValidEnv := []string{
+		"ANTHROPIC_BASE_URL=https://api.minimaxi.com/anthropic",
+		"ANTHROPIC_AUTH_TOKEN=sk-mm-valid-123456",
+		"ANTHROPIC_MODEL=MiniMax-M1",
+		"ANTHROPIC_DEFAULT_SONNET_MODEL=claude-sonnet-4-5",
+		"ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-4-5",
+		"ANTHROPIC_DEFAULT_HAIKU_MODEL=claude-haiku-4-5",
+		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
+	}
+	if got, err := validateEnvOverrides("claude", claudeValidEnv); err != nil || len(got) != len(claudeValidEnv) {
+		t.Fatalf("expected valid claude profile env overrides allowed, got (%v, %v)", got, err)
+	}
+	// Reject Claude profile env vars on non-claude CLIs and reject unsafe values even on claude.
+	for _, tc := range []struct {
+		cli string
+		kv  string
+	}{
+		{"codex", "ANTHROPIC_BASE_URL=https://api.minimaxi.com/anthropic"},
+		{"omp", "ANTHROPIC_AUTH_TOKEN=sk-mm-valid-123456"},
+		{"opencode", "ANTHROPIC_BASE_URL=https://api.minimaxi.com/anthropic"},
+		{"agy", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1"},
+		{"claude", "ANTHROPIC_BASE_URL=http://insecure.example.com"},
+		{"claude", "ANTHROPIC_BASE_URL=https://169.254.169.254/latest"},
+		{"claude", "ANTHROPIC_BASE_URL=https://user:pass@api.anthropic.com"},
+		{"claude", "ANTHROPIC_MODEL=bad model with spaces"},
+		{"claude", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=yes"},
+		{"claude", "OPENAI_API_KEY=sk-valid-openai-1234"},
+	} {
+		if _, err := validateEnvOverrides(tc.cli, []string{tc.kv}); err == nil {
+			t.Fatalf("expected validateEnvOverrides(%q, %q) to be rejected", tc.cli, tc.kv)
+		}
+	}
+	if _, err := validateSyncableSpawnEnv([]string{"ANTHROPIC_AUTH_TOKEN=sk-mm-valid-123456"}); err == nil {
+		t.Fatalf("validateSyncableSpawnEnv must reject ANTHROPIC_AUTH_TOKEN")
+	}
+	if _, err := validateSyncableSpawnEnv([]string{"ANTHROPIC_BASE_URL=https://api.minimaxi.com/anthropic"}); err == nil {
+		t.Fatalf("validateSyncableSpawnEnv must reject ANTHROPIC_BASE_URL")
+	}
 }
