@@ -507,6 +507,9 @@ export function SessionChatComposerDock({
               tabIndex={imageAttachDisabled ? -1 : 0}
               aria-disabled={imageAttachDisabled || undefined}
               aria-label={t("chat.view.attachImageAria")}
+              onClick={(e) => {
+                if (imageAttachDisabled) e.preventDefault();
+              }}
               onKeyDown={(e) => {
                 if (!imageAttachDisabled && (e.key === "Enter" || e.key === " ")) {
                   e.preventDefault();
@@ -515,7 +518,7 @@ export function SessionChatComposerDock({
               }}
               className={`h-11 w-8 sm:w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface text-fg-muted transition ${
                 imageAttachDisabled
-                  ? "opacity-40 pointer-events-none"
+                  ? "opacity-40 cursor-not-allowed"
                   : "cursor-pointer hover:bg-hover hover:text-fg"
               }`}
             >

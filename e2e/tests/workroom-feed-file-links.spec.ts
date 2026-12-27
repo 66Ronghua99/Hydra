@@ -188,6 +188,11 @@ test.describe("Workroom Feed Clickable File References E2E", () => {
     await page.setViewportSize({ width: 390, height: 844 });
     await openCoworkersView(page);
 
+    const mobileList = page.getByTestId("mobile-workrooms-list");
+    if (await mobileList.isVisible({ timeout: 5_000 }).catch(() => false)) {
+      await mobileList.getByText("Feed File Links E2E").first().click();
+    }
+
     const mobileRefBar = page.locator('[data-testid^="feed-referenced-files-"]').first();
     await expect(mobileRefBar).toBeVisible({ timeout: 15_000 });
     await expect(mobileRefBar).toContainText("引用文件");

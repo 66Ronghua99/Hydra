@@ -619,6 +619,9 @@ export function RoomFeedComposer({
                 max: MAX_PROMPT_IMAGES,
               })}
               aria-label={t("chat.view.attachImageAria")}
+              onClick={(e) => {
+                if (imageAttachDisabled) e.preventDefault();
+              }}
               onKeyDown={(e) => {
                 if (!imageAttachDisabled && (e.key === "Enter" || e.key === " ")) {
                   e.preventDefault();
@@ -627,7 +630,7 @@ export function RoomFeedComposer({
               }}
               className={`h-9 w-8 sm:w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface-subtle text-fg-muted transition ${
                 imageAttachDisabled
-                  ? "opacity-40 pointer-events-none"
+                  ? "opacity-40 cursor-not-allowed"
                   : "cursor-pointer hover:bg-hover hover:text-fg"
               }`}
             >
@@ -904,9 +907,12 @@ export function RoomFeedComposer({
               htmlFor={imageAttachDisabled ? undefined : imageInputId}
               data-testid="mobile-attach-image-label"
               aria-disabled={imageAttachDisabled || undefined}
+              onClick={(e) => {
+                if (imageAttachDisabled) e.preventDefault();
+              }}
               className={`w-full flex items-center gap-3 rounded-xl border border-line bg-surface-subtle px-3.5 py-3 text-left transition ${
                 imageAttachDisabled
-                  ? "opacity-45 pointer-events-none"
+                  ? "opacity-45 cursor-not-allowed"
                   : "cursor-pointer hover:bg-hover active:bg-active"
               }`}
             >

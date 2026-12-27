@@ -713,6 +713,9 @@ export function NewSessionModal({
                     role="button"
                     tabIndex={imageAttachDisabled ? -1 : 0}
                     aria-disabled={imageAttachDisabled || undefined}
+                    onClick={(e) => {
+                      if (imageAttachDisabled) e.preventDefault();
+                    }}
                     onKeyDown={(e) => {
                       if (imageAttachDisabled) return;
                       if (e.key === "Enter" || e.key === " ") {
@@ -726,7 +729,7 @@ export function NewSessionModal({
                     })}
                     className={`inline-flex items-center gap-1 rounded-md border border-line bg-surface-subtle px-2 py-0.5 text-[11px] text-fg-secondary transition ${
                       imageAttachDisabled
-                        ? "opacity-40 pointer-events-none"
+                        ? "opacity-40 cursor-not-allowed"
                         : "cursor-pointer hover:bg-hover hover:text-fg"
                     }`}
                   >
