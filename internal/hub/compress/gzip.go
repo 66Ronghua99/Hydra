@@ -58,7 +58,8 @@ func releaseGzipWriter(gz *gzip.Writer, closeStream bool) {
 //   - Must be mounted INSIDE security.Wrap so rejected requests incur zero compression work.
 //   - Directly passes through WebSocket/Upgrade requests, HEAD/Range requests, and
 //     excluded routes (/api/auth/*, /api/machines/pairing-token, /api/machines/enroll,
-//     /api/machines/*/files/raw, /ws/*, /healthz) without wrapping the ResponseWriter.
+//     /api/machines/*/files/raw, /api/machines/*/files/stream, /ws/*, /healthz)
+//     without wrapping the ResponseWriter.
 //   - Compresses only explicit allowlisted MIME types, skips 1xx/204/304 and already-encoded
 //     responses, enforces MinCompressBytes for non-streaming responses, and commits gzip headers
 //     before the first Flush() on streaming application/x-ndjson responses.
@@ -122,7 +123,8 @@ func matchExcludedPath(p string) bool {
 		trimmed == "/api/machines/enroll" {
 		return true
 	}
-	if strings.HasPrefix(trimmed, "/api/machines/") && strings.HasSuffix(trimmed, "/files/raw") {
+	if strings.HasPrefix(trimmed, "/api/machines/") &&
+		(strings.HasSuffix(trimmed, "/files/raw") || strings.HasSuffix(trimmed, "/files/stream")) {
 		return true
 	}
 	return false

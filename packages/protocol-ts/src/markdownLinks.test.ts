@@ -82,6 +82,12 @@ describe("classifyFileRefKind", () => {
     expect(classifyFileRefKind("assets/diagram.svg")).not.toBe("image");
     expect(classifyFileRefKind("assets/diagram.svg")).toBe("text");
 
+    for (const ext of [".mp4", ".m4v", ".webm", ".mov"]) {
+      expect(classifyFileRefKind(`renders/final${ext}`), `video ext ${ext}`).toBe("video");
+      expect(parseInlineCodeFileLink(`final${ext}`, "/proj")).toEqual({ path: `final${ext}` });
+    }
+    expect(classifyFileRefKind("renders/raw.mkv")).not.toBe("video");
+
     expect(classifyFileRefKind("docs/spec.md")).toBe("markdown");
     expect(classifyFileRefKind("docs/guide.mdx")).toBe("markdown");
 

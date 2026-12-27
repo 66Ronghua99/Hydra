@@ -4,7 +4,7 @@ export interface ParsedFileLink {
   endLine?: number;
 }
 
-export type FileRefMediaKind = "pdf" | "image" | "markdown" | "code" | "text";
+export type FileRefMediaKind = "pdf" | "image" | "video" | "markdown" | "code" | "text";
 
 export interface ExtractedFileReference {
   link: ParsedFileLink;
@@ -49,6 +49,8 @@ const IMAGE_EXTENSIONS = new Set([
   ".ico",
   ".avif",
 ]);
+
+const VIDEO_EXTENSIONS = new Set([".mp4", ".m4v", ".webm", ".mov"]);
 
 const MARKDOWN_EXTENSIONS = new Set([".md", ".mdx"]);
 
@@ -139,6 +141,7 @@ const TEXT_EXTENSIONS = new Set([
 const ALL_KNOWN_PATH_EXTENSIONS = new Set<string>([
   ".pdf",
   ...IMAGE_EXTENSIONS,
+  ...VIDEO_EXTENSIONS,
   ...MARKDOWN_EXTENSIONS,
   ...CODE_EXTENSIONS,
   ...TEXT_EXTENSIONS,
@@ -152,6 +155,10 @@ const HIGH_CONFIDENCE_STANDALONE_EXTENSIONS = new Set([
   ".jpeg",
   ".gif",
   ".webp",
+  ".mp4",
+  ".m4v",
+  ".webm",
+  ".mov",
   ".md",
   ".mdx",
   ".tsx",
@@ -407,6 +414,7 @@ export function classifyFileRefKind(rawPath: string): FileRefMediaKind {
   const ext = getLowerExtension(base);
   if (ext === ".pdf") return "pdf";
   if (IMAGE_EXTENSIONS.has(ext)) return "image";
+  if (VIDEO_EXTENSIONS.has(ext)) return "video";
   if (MARKDOWN_EXTENSIONS.has(ext)) return "markdown";
   if (CODE_EXTENSIONS.has(ext)) return "code";
   return "text";

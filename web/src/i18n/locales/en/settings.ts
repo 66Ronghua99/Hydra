@@ -111,6 +111,20 @@ export const EN_SETTINGS = {
   "media.imageRenderFailed":
     "Failed to render image preview for {{name}}. You can still download the file to inspect it locally.",
   "media.preparingImage": "Preparing image preview...",
+  "media.preparingVideo": "Preparing streaming video preview...",
+  "media.videoRetry": "Retry",
+  "media.videoUnsupportedFormat":
+    "Unsupported video format. Only magic-byte-verified MP4, WebM, and MOV videos can be streamed.",
+  "media.videoTooLarge": "Video exceeds the 512 MiB streaming limit.",
+  "media.videoForbidden": "Access to this video file is forbidden.",
+  "media.videoNotFound": "Video file not found.",
+  "media.videoTicketExpired": "Video stream ticket expired. Click Retry to refresh.",
+  "media.videoNotSupported": "This machine's agent-server does not support video streaming yet.",
+  "media.videoMachineOffline": "Machine is offline.",
+  "media.videoLoadFailed": "Failed to open video stream (HTTP {{status}}).",
+  "media.videoLoadFailedGeneric": "Failed to open video stream.",
+  "media.videoPlaybackFailed":
+    "This browser could not play {{name}} inline (codec unsupported or stream expired). Try Retry or download the file to play locally.",
 
   // MermaidBlock
   "mermaid.renderFailed": "Failed to render Mermaid diagram",

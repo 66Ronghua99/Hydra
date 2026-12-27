@@ -7,6 +7,7 @@ import {
   CornerUpRight,
   FileCode2,
   FileText,
+  Film,
   FolderOpen,
   Image as ImageIcon,
   Network,
@@ -65,6 +66,12 @@ function fileRefChipVisual(kind: FileRefMediaKind): {
         icon: <ImageIcon className="h-3.5 w-3.5 shrink-0 text-info" />,
         chipClass:
           "border-info-line/60 bg-info-subtle/35 hover:border-info-line hover:bg-info-subtle/60 text-fg",
+      };
+    case "video":
+      return {
+        icon: <Film className="h-3.5 w-3.5 shrink-0 text-accent-text" />,
+        chipClass:
+          "border-accent-line/60 bg-accent-subtle/35 hover:border-accent-line hover:bg-accent-subtle/60 text-fg",
       };
     case "markdown":
       return {

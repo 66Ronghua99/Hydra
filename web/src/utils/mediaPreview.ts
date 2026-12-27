@@ -30,13 +30,40 @@ export const BINARY_MEDIA_CANDIDATE_EXTENSIONS: ReadonlySet<string> = new Set([
   ".avif",
 ]);
 
-export function isBinaryMediaCandidatePath(filePath: string): boolean {
+/**
+ * File extensions eligible for Pure-Relay HTTP Range streaming via
+ * GET/HEAD /api/machines/{id}/files/stream (magic-byte verified on agent).
+ */
+export const VIDEO_MEDIA_CANDIDATE_EXTENSIONS: ReadonlySet<string> = new Set([
+  ".mp4",
+  ".m4v",
+  ".webm",
+  ".mov",
+]);
+
+export const PREVIEWABLE_VIDEO_MIMES: ReadonlySet<string> = new Set([
+  "video/mp4",
+  "video/quicktime",
+  "video/webm",
+]);
+
+function getLowerExtension(filePath: string): string {
   const lower = filePath.trim().toLowerCase();
   const slashIdx = Math.max(lower.lastIndexOf("/"), lower.lastIndexOf("\\"));
   const base = slashIdx >= 0 ? lower.slice(slashIdx + 1) : lower;
   const dotIdx = base.lastIndexOf(".");
-  if (dotIdx <= 0) return false;
-  return BINARY_MEDIA_CANDIDATE_EXTENSIONS.has(base.slice(dotIdx));
+  if (dotIdx <= 0) return "";
+  return base.slice(dotIdx);
+}
+
+export function isBinaryMediaCandidatePath(filePath: string): boolean {
+  const ext = getLowerExtension(filePath);
+  return ext !== "" && BINARY_MEDIA_CANDIDATE_EXTENSIONS.has(ext);
+}
+
+export function isVideoMediaCandidatePath(filePath: string): boolean {
+  const ext = getLowerExtension(filePath);
+  return ext !== "" && VIDEO_MEDIA_CANDIDATE_EXTENSIONS.has(ext);
 }
 
 export type FilePreviewKind =

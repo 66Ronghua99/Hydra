@@ -230,6 +230,9 @@ type TunnelClient struct {
 	active *activeConn
 	rpcSem chan struct{}
 
+	streamMu      sync.Mutex
+	activeStreams map[string]*activeFileStream
+
 	// Optional test timing overrides (zero means package defaults).
 	rpcTimeoutOverride      time.Duration
 	writeTimeoutOverride    time.Duration
@@ -914,6 +917,16 @@ func (tc *TunnelClient) connectAndServe(ctx context.Context) (bool, error) {
 		if frame.Type != protocol.FrameTypeRPCRequest {
 			continue
 		}
+		// Stream flow-control ACKs and cancellations bypass rpcSem so active
+		// transfers can never deadlock or stall under concurrent RPC load.
+		switch frame.Action {
+		case protocol.ActionFileStreamAck:
+			tc.handleFileStreamAck(frame.Payload)
+			continue
+		case protocol.ActionFileStreamCancel:
+			tc.handleFileStreamCancel(frame.Payload)
+			continue
+		}
 		select {
 		case sem <- struct{}{}:
 			rpcTracker.add()
@@ -947,6 +960,8 @@ func (tc *TunnelClient) rpcTimeoutForAction(action string) time.Duration {
 		return tc.rpcTimeoutOverride
 	}
 	switch action {
+	case protocol.ActionFileStreamRange:
+		return fileStreamRPCTimeout
 	case protocol.ActionFileReadRaw:
 		return rawFileRPCTimeout
 	case protocol.ActionFileRead:
@@ -969,6 +984,10 @@ func (tc *TunnelClient) handleRPC(connCtx context.Context, ac *activeConn, req p
 
 	if req.Action == protocol.ActionFileReadRaw {
 		tc.handleFileReadRawRPC(rpcCtx, connCtx, ac, req)
+		return
+	}
+	if req.Action == protocol.ActionFileStreamRange {
+		tc.handleFileStreamRangeRPC(rpcCtx, connCtx, ac, req)
 		return
 	}
 

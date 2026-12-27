@@ -7,10 +7,12 @@ import type {
 } from "@hydra/protocol";
 import { MarkdownContent } from "./MarkdownContent.js";
 import { MediaFilePreview } from "./MediaFilePreview.js";
+import { VideoFilePreview, type VideoFileMetadata } from "./VideoFilePreview.js";
 import {
   buildFileTargetKey,
   deriveFileViewerState,
   formatFileSize,
+  isVideoMediaCandidatePath,
   type MediaPreviewKind,
   type ScopedFileContent,
 } from "../utils/mediaPreview.js";
@@ -58,6 +60,8 @@ export function FileViewerModal({
   const [loadedFile, setLoadedFile] = useState<ScopedFileContent | null>(null);
   const [loadingFile, setLoadingFile] = useState(false);
   const [loadedErr, setLoadedErr] = useState<{ key: string; message: string } | null>(null);
+  const [videoMeta, setVideoMeta] = useState<(VideoFileMetadata & { key: string }) | null>(null);
+  const [videoReloadToken, setVideoReloadToken] = useState(0);
   const [previewMode, setPreviewMode] = useState(highlightStart === undefined);
   const lineRef = useRef<HTMLDivElement | null>(null);
   const fileReqSeqRef = useRef(0);
@@ -105,6 +109,14 @@ export function FileViewerModal({
       setPreviewMode(range.start === undefined);
       setLoadedErr(null);
       setDrawerOpen(false);
+      if (isVideoMediaCandidatePath(relPath)) {
+        setLoadedFile(null);
+        setLoadingFile(false);
+        if (force) {
+          setVideoReloadToken((n) => n + 1);
+        }
+        return;
+      }
       if (!force) {
         const cached = runtimeMemoryCache.getFile(reqKey);
         if (cached) {
@@ -182,6 +194,8 @@ export function FileViewerModal({
     suppressWhileLoading:
       loadingFile && loadedFile?.key !== buildFileTargetKey(machineId, projectPath, selectedPath),
   });
+  const isVideoCandidate = Boolean(selectedPath) && isVideoMediaCandidatePath(selectedPath);
+  const activeVideoMeta = videoMeta?.key === targetKey ? videoMeta : null;
   const activeFileErr = loadedErr?.key === targetKey ? loadedErr.message : "";
 
   const mediaPreviewKind: MediaPreviewKind | null = showMediaPreview
@@ -298,13 +312,22 @@ export function FileViewerModal({
           <span className="truncate font-mono text-xs text-fg" title={selectedPath || projectPath}>
             {selectedPath || projectPath}
           </span>
-          {!loadingFile && activeFile && (isBinaryMedia || isUnsupportedBinary) && (
+          {isVideoCandidate && activeVideoMeta ? (
             <span className="hidden sm:inline text-[11px] text-fg-muted tabular-nums shrink-0">
               {t("files.binaryMetaReadOnly", {
-                mime: activeFile.mime_type || "application/octet-stream",
-                size: formatFileSize(activeFile.size),
+                mime: activeVideoMeta.mimeType,
+                size: formatFileSize(activeVideoMeta.size),
               })}
             </span>
+          ) : (
+            !loadingFile && activeFile && (isBinaryMedia || isUnsupportedBinary) && (
+              <span className="hidden sm:inline text-[11px] text-fg-muted tabular-nums shrink-0">
+                {t("files.binaryMetaReadOnly", {
+                  mime: activeFile.mime_type || "application/octet-stream",
+                  size: formatFileSize(activeFile.size),
+                })}
+              </span>
+            )
           )}
         </div>
         <div className="flex items-center gap-2 shrink-0">
@@ -384,10 +407,24 @@ export function FileViewerModal({
         {/* Read-only file content pane */}
         <main
           className={`flex-1 min-h-0 bg-canvas ${
-            showMediaPreview ? "flex flex-col overflow-hidden" : "overflow-auto p-3 md:p-5"
+            isVideoCandidate || showMediaPreview
+              ? "flex flex-col overflow-hidden"
+              : "overflow-auto p-3 md:p-5"
           }`}
         >
-          {activeFileErr && (
+          {isVideoCandidate ? (
+            <VideoFilePreview
+              key={targetKey}
+              client={client}
+              machineId={machineId}
+              projectPath={projectPath}
+              filePath={selectedPath}
+              reloadToken={videoReloadToken}
+              onMetadataLoaded={(meta) => setVideoMeta({ key: targetKey, ...meta })}
+            />
+          ) : (
+            <>
+              {activeFileErr && (
             <div
               role="alert"
               data-testid="file-viewer-error"
@@ -472,6 +509,8 @@ export function FileViewerModal({
                   })}
                 </div>
               )}
+            </>
+          )}
             </>
           )}
         </main>

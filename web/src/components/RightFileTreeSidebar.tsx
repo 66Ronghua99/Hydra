@@ -6,6 +6,7 @@ import {
   Columns2,
   FileCode2,
   FileText,
+  Film,
   Folder,
   FolderGit2,
   FolderOpen,
@@ -26,6 +27,7 @@ import type {
 import { projectContextFromWorkroomMount } from "../workbench/workbenchState.js";
 import { attachPopoverDismissListeners } from "./WorkbenchPaneTabBar.js";
 import { Tooltip } from "./Tooltip.js";
+import { isVideoMediaCandidatePath } from "../utils/mediaPreview.js";
 import { shortenPath } from "../views/sorting.js";
 import { useTranslation, type MessageKey } from "../i18n/index.js";
 
@@ -267,6 +269,7 @@ function RightFileTreeSidebarInner({
     return entries.map((e) => {
       const isSelected = !e.is_dir && selectedFilePath === e.path;
       const isMd = !e.is_dir && e.name.toLowerCase().endsWith(".md");
+      const isVideo = !e.is_dir && isVideoMediaCandidatePath(e.name);
       return (
         <div key={e.path}>
           <div
@@ -300,7 +303,9 @@ function RightFileTreeSidebarInner({
               ) : (
                 <>
                   <span className="w-3 shrink-0" />
-                  {isMd ? (
+                  {isVideo ? (
+                    <Film className="h-3.5 w-3.5 text-accent-text shrink-0" />
+                  ) : isMd ? (
                     <FileText className="h-3.5 w-3.5 text-accent-text shrink-0" />
                   ) : (
                     <FileCode2 className="h-3.5 w-3.5 text-fg-faint shrink-0" />

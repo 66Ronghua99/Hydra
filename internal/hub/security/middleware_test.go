@@ -918,3 +918,96 @@ func TestBlockedAuditSanitizationAndRateLimit(t *testing.T) {
 		t.Fatalf("expected audit writes to resume to %d in next window, got %d", defaultBlockedAuditLimit+1, got)
 	}
 }
+
+func TestValidateMediaStreamFetch(t *testing.T) {
+	pubURL := "https://hydra-host.tail1234.ts.net"
+	mkReq := func(headers map[string][]string) *http.Request {
+		req := httptest.NewRequest(http.MethodGet, pubURL+"/api/machines/m1/files/stream?ticket=tok", nil)
+		for k, vals := range headers {
+			for _, v := range vals {
+				req.Header.Add(k, v)
+			}
+		}
+		return req
+	}
+
+	cases := []struct {
+		name       string
+		isDownload bool
+		headers    map[string][]string
+		wantOK     bool
+	}{
+		{
+			name:    "same-origin video element",
+			headers: map[string][]string{"Sec-Fetch-Site": {"same-origin"}, "Sec-Fetch-Mode": {"no-cors"}, "Sec-Fetch-Dest": {"video"}},
+			wantOK:  true,
+		},
+		{
+			name:    "same-origin audio element",
+			headers: map[string][]string{"Sec-Fetch-Site": {"same-origin"}, "Sec-Fetch-Mode": {"no-cors"}, "Sec-Fetch-Dest": {"audio"}},
+			wantOK:  true,
+		},
+		{
+			name:    "same-origin fetch HEAD probe",
+			headers: map[string][]string{"Sec-Fetch-Site": {"same-origin"}, "Sec-Fetch-Mode": {"cors"}, "Sec-Fetch-Dest": {"empty"}},
+			wantOK:  true,
+		},
+		{
+			name:       "same-origin download navigation allowed when download=1",
+			isDownload: true,
+			headers:    map[string][]string{"Sec-Fetch-Site": {"same-origin"}, "Sec-Fetch-Mode": {"navigate"}, "Sec-Fetch-Dest": {"document"}},
+			wantOK:     true,
+		},
+		{
+			name:       "navigation blocked when download=0",
+			isDownload: false,
+			headers:    map[string][]string{"Sec-Fetch-Site": {"same-origin"}, "Sec-Fetch-Mode": {"navigate"}, "Sec-Fetch-Dest": {"document"}},
+			wantOK:     false,
+		},
+		{
+			name:       "nested-navigate blocked even when download=1",
+			isDownload: true,
+			headers:    map[string][]string{"Sec-Fetch-Site": {"same-origin"}, "Sec-Fetch-Mode": {"nested-navigate"}, "Sec-Fetch-Dest": {"document"}},
+			wantOK:     false,
+		},
+		{
+			name:    "cross-site video blocked",
+			headers: map[string][]string{"Sec-Fetch-Site": {"cross-site"}, "Sec-Fetch-Dest": {"video"}},
+			wantOK:  false,
+		},
+		{
+			name:    "image destination blocked",
+			headers: map[string][]string{"Sec-Fetch-Site": {"same-origin"}, "Sec-Fetch-Dest": {"image"}},
+			wantOK:  false,
+		},
+		{
+			name:    "iframe destination blocked",
+			headers: map[string][]string{"Sec-Fetch-Site": {"same-origin"}, "Sec-Fetch-Dest": {"iframe"}},
+			wantOK:  false,
+		},
+		{
+			name:    "bad origin blocked",
+			headers: map[string][]string{"Sec-Fetch-Site": {"same-origin"}, "Sec-Fetch-Dest": {"video"}, "Origin": {"https://evil.example.com"}},
+			wantOK:  false,
+		},
+		{
+			name:    "duplicate Range header blocked",
+			headers: map[string][]string{"Sec-Fetch-Site": {"same-origin"}, "Sec-Fetch-Dest": {"video"}, "Range": {"bytes=0-1", "bytes=2-3"}},
+			wantOK:  false,
+		},
+		{
+			name:    "duplicate Sec-Fetch-Site blocked",
+			headers: map[string][]string{"Sec-Fetch-Site": {"same-origin", "cross-site"}, "Sec-Fetch-Dest": {"video"}},
+			wantOK:  false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			msg, ok := ValidateMediaStreamFetch(pubURL, true, mkReq(tc.headers), tc.isDownload)
+			if ok != tc.wantOK {
+				t.Fatalf("got ok=%v (msg=%q), want %v", ok, msg, tc.wantOK)
+			}
+		})
+	}
+}

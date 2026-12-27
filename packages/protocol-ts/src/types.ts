@@ -514,6 +514,23 @@ export type RawMediaFileResult =
       error: RPCError;
     };
 
+export interface MediaStreamTicketResponse {
+  ticket: string;
+  expires_at: number;
+}
+
+export type MediaStreamTicketResult =
+  | {
+      status: "ok";
+      ticket: string;
+      expiresAt: number;
+    }
+  | {
+      status: "error";
+      httpStatus: number;
+      error: RPCError;
+    };
+
 export interface GitDiffResponse {
   status_short: string;
   diff_stat: string;
