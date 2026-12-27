@@ -999,7 +999,7 @@ func (tc *TunnelClient) rpcTimeoutForAction(action string) time.Duration {
 		return rawFileRPCTimeout
 	case protocol.ActionFileRead:
 		return fileReadRPCTimeout
-	case protocol.ActionFileTree:
+	case protocol.ActionFileTree, protocol.ActionFileDelete:
 		return fileTreeRPCTimeout
 	case protocol.ActionRefreshCLIAccount:
 		return refreshAccountTimeout

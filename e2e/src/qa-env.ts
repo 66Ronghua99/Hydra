@@ -20,7 +20,103 @@ export interface QAEnvOptions {
   machineName?: string;
   agyBinary?: string;
   runId?: string;
+  binDir?: string;
   extraAgentEnv?: Record<string, string>;
+}
+
+export const REQUIRED_QA_BINARIES = [
+  "hub",
+  "agent-server",
+  "hydra",
+  "fake-acp",
+] as const;
+
+function binaryFileName(name: string): string {
+  return process.platform === "win32" ? `${name}.exe` : name;
+}
+
+export function hasPrebuiltBinaries(binDir: string): boolean {
+  const trimmed = binDir.trim();
+  if (!trimmed || !fs.existsSync(trimmed)) {
+    return false;
+  }
+  return REQUIRED_QA_BINARIES.every((name) => {
+    const filePath = path.join(trimmed, binaryFileName(name));
+    try {
+      return fs.statSync(filePath).isFile();
+    } catch {
+      return false;
+    }
+  });
+}
+
+function linkOrCopyPrebuiltBinaries(srcBinDir: string, dstBinDir: string): void {
+  fs.mkdirSync(dstBinDir, { recursive: true });
+  for (const name of REQUIRED_QA_BINARIES) {
+    const fileName = binaryFileName(name);
+    const src = path.join(srcBinDir, fileName);
+    const dst = path.join(dstBinDir, fileName);
+    if (fs.existsSync(dst)) {
+      fs.rmSync(dst, { force: true });
+    }
+    if (process.platform === "win32") {
+      fs.copyFileSync(src, dst);
+    } else {
+      fs.symlinkSync(src, dst);
+    }
+  }
+}
+
+function buildHermeticFakeAgentPath(binDir: string, extraPath?: string): string {
+  const realHome = path.resolve(os.homedir());
+  const inherited = (process.env.PATH ?? "")
+    .split(path.delimiter)
+    .filter((entry) => {
+      const trimmed = entry.trim();
+      if (!trimmed) return false;
+      const resolved = path.resolve(trimmed);
+      const rel = path.relative(realHome, resolved);
+      // Exclude host user-home directories (e.g. ~/.local/bin, ~/.kimi-code/bin)
+      // in fake mode so agent-server stays hermetic and never spawns real host CLIs.
+      if (rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))) {
+        return false;
+      }
+      return true;
+    });
+  const parts = [
+    ...(extraPath ? [extraPath] : []),
+    binDir,
+    ...inherited,
+  ];
+  return parts.join(path.delimiter);
+}
+
+function assertPathInsideDir(parentDir: string, targetPath: string, label: string): void {
+  const rel = path.relative(path.resolve(parentDir), path.resolve(targetPath));
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new Error(
+      `Refusing to run QA env: ${label} (${targetPath}) must stay strictly inside qaDir (${parentDir})`,
+    );
+  }
+}
+
+function linkReadOnlyLiveAgyAuthFiles(targetGeminiDir: string): void {
+  const realGeminiDir = path.join(os.homedir(), ".gemini");
+  if (!fs.existsSync(realGeminiDir)) return;
+  fs.mkdirSync(targetGeminiDir, { recursive: true });
+  // Symlink read-only auth pointers if present without copying secret material
+  // or creating/writing anything inside real ~/.gemini/.
+  for (const authFile of ["oauth_creds.json", "google_accounts.json"]) {
+    const src = path.join(realGeminiDir, authFile);
+    const dst = path.join(targetGeminiDir, authFile);
+    if (fs.existsSync(src) && !fs.existsSync(dst)) {
+      try {
+        fs.symlinkSync(src, dst);
+      } catch {
+        // Best-effort: Keychain-backed auth does not require file symlinks.
+      }
+    }
+  }
 }
 
 export interface QAEnvMetadata {
@@ -388,21 +484,39 @@ function resolveLiveAgyBinary(override?: string): string {
   throw new Error("live-agy mode requires `agy` in PATH (or pass --agy-binary)");
 }
 
-function writeLiveAgyWrapper(binDir: string, realAgyBin: string, appDataName: string): string {
+function writeLiveAgyWrapper(
+  binDir: string,
+  realAgyBin: string,
+  geminiDir: string,
+  appDataName: string,
+): string {
   const wrapperPath = path.join(binDir, "live-agy-wrapper");
   const script = [
     "#!/usr/bin/env bash",
     "set -euo pipefail",
     `REAL_AGY=${JSON.stringify(realAgyBin)}`,
+    `GEMINI_DIR=${JSON.stringify(geminiDir)}`,
     `APP_DATA_DIR=${JSON.stringify(appDataName)}`,
     'if [[ "${1:-}" == "acp" ]]; then',
     "  shift",
+    '  EXTRA_ARGS=()',
+    '  HAS_GEMINI_DIR=0',
+    '  HAS_APP_DATA_DIR=0',
     '  for arg in "$@"; do',
-    '    if [[ "$arg" == "--app-data-dir" || "$arg" == --app-data-dir=* ]]; then',
-    '      exec "${REAL_AGY}" acp "$@"',
+    '    if [[ "$arg" == "--gemini-dir" || "$arg" == --gemini-dir=* || "$arg" == "--gemini_dir" || "$arg" == --gemini_dir=* ]]; then',
+    '      HAS_GEMINI_DIR=1',
+    "    fi",
+    '    if [[ "$arg" == "--app-data-dir" || "$arg" == --app-data-dir=* || "$arg" == "--app_data_dir" || "$arg" == --app_data_dir=* ]]; then',
+    '      HAS_APP_DATA_DIR=1',
     "    fi",
     "  done",
-    '  exec "${REAL_AGY}" acp --app-data-dir "${APP_DATA_DIR}" "$@"',
+    '  if [[ "$HAS_GEMINI_DIR" -eq 0 ]]; then',
+    '    EXTRA_ARGS+=(--gemini-dir "${GEMINI_DIR}")',
+    "  fi",
+    '  if [[ "$HAS_APP_DATA_DIR" -eq 0 ]]; then',
+    '    EXTRA_ARGS+=(--app-data-dir "${APP_DATA_DIR}")',
+    "  fi",
+    '  exec "${REAL_AGY}" acp "${EXTRA_ARGS[@]}" "$@"',
     "fi",
     'exec "${REAL_AGY}" "$@"',
     "",
@@ -411,9 +525,12 @@ function writeLiveAgyWrapper(binDir: string, realAgyBin: string, appDataName: st
   return wrapperPath;
 }
 
-function buildBinaries(binDir: string, skipBuild: boolean): void {
+export function buildQABinaries(
+  binDir: string,
+  opts: { skipWebBuild?: boolean } = {},
+): void {
   fs.mkdirSync(binDir, { recursive: true });
-  if (!skipBuild) {
+  if (!opts.skipWebBuild) {
     runChecked("pnpm", ["--dir", "web", "build"], { label: "pnpm --dir web build" });
   }
   const targets: Array<[string, string]> = [
@@ -423,7 +540,7 @@ function buildBinaries(binDir: string, skipBuild: boolean): void {
     ["fake-acp", "./cmd/fake-acp"],
   ];
   for (const [name, pkg] of targets) {
-    runChecked("go", ["build", "-o", path.join(binDir, name), pkg], {
+    runChecked("go", ["build", "-o", path.join(binDir, binaryFileName(name)), pkg], {
       label: `go build ${pkg}`,
     });
   }
@@ -554,21 +671,33 @@ export async function startQAEnv(opts: QAEnvOptions = {}): Promise<QAEnvHandle> 
   const rawQaDir = fs.mkdtempSync(path.join(tmpBase, "hqa-"));
   const qaDir = fs.realpathSync(rawQaDir);
   const binDir = path.join(qaDir, "bin");
-  const agentServerBin = path.join(binDir, "agent-server");
+  const agentServerBin = path.join(binDir, binaryFileName("agent-server"));
   const agentConfigDir = path.join(qaDir, "agent");
-  const qaHomeDir = mode === "fake" ? path.join(qaDir, "home") : undefined;
+  // Always isolate HOME inside qaDir for both fake and live-agy modes so
+  // neither agent-server nor live-agy can mutate the real user home directory.
+  const qaHomeDir = path.join(qaDir, "home");
   const workspaceRoot = path.join(qaDir, "workspace");
   const repoDir = path.join(workspaceRoot, "demo-repo");
   const remoteDir = path.join(qaDir, "remotes", "demo-repo.git");
   const liveAgyAppDataName = mode === "live-agy" ? `hydra-qa-${runId}` : undefined;
+  const liveAgyGeminiDir =
+    mode === "live-agy" ? path.join(qaDir, "live-agy-gemini") : undefined;
   const liveAgyAppDataDir =
-    liveAgyAppDataName !== undefined
-      ? path.join(os.homedir(), ".gemini", liveAgyAppDataName)
+    liveAgyGeminiDir !== undefined && liveAgyAppDataName !== undefined
+      ? path.join(liveAgyGeminiDir, liveAgyAppDataName)
       : undefined;
   const agyBrainDir =
     liveAgyAppDataDir !== undefined
       ? path.join(liveAgyAppDataDir, "brain")
       : path.join(qaDir, "agy-brain");
+
+  // Fail-closed guard: refuse to start if any isolated dir resolves outside qaDir.
+  assertPathInsideDir(qaDir, qaHomeDir, "qaHomeDir");
+  assertPathInsideDir(qaDir, agyBrainDir, "agyBrainDir");
+  if (liveAgyAppDataDir) {
+    assertPathInsideDir(qaDir, liveAgyAppDataDir, "liveAgyAppDataDir");
+  }
+
   const tmuxDir = path.join(qaDir, "tmux");
   const logsDir = path.join(qaDir, "logs");
   const hubDbPath = path.join(qaDir, "hub.db");
@@ -579,21 +708,28 @@ export async function startQAEnv(opts: QAEnvOptions = {}): Promise<QAEnvHandle> 
   fs.mkdirSync(tmuxDir, { recursive: true });
   fs.mkdirSync(logsDir, { recursive: true });
   fs.mkdirSync(agyBrainDir, { recursive: true });
-  if (qaHomeDir) {
-    fs.mkdirSync(qaHomeDir, { recursive: true });
+  fs.mkdirSync(qaHomeDir, { recursive: true });
+  if (mode === "live-agy" && liveAgyGeminiDir) {
+    linkReadOnlyLiveAgyAuthFiles(liveAgyGeminiDir);
+    linkReadOnlyLiveAgyAuthFiles(path.join(qaHomeDir, ".gemini"));
   }
   for (const emptySub of ["empty-codex", "empty-omp", "empty-kimi"]) {
     fs.mkdirSync(path.join(qaDir, emptySub), { recursive: true });
   }
 
-  const baseQAEnv = buildSanitizedQAEnv(qaHomeDir ? { HOME: qaHomeDir } : {});
+  const baseQAEnv = buildSanitizedQAEnv({ HOME: qaHomeDir });
   installSignalCleanupHooks();
 
   let hubProc: ChildProcess | undefined;
   let agentProc: ChildProcess | undefined;
 
   try {
-    buildBinaries(binDir, skipBuild);
+    const prebuiltBinDir = (opts.binDir ?? process.env.HYDRA_QA_BIN_DIR ?? "").trim();
+    if (prebuiltBinDir && hasPrebuiltBinaries(prebuiltBinDir)) {
+      linkOrCopyPrebuiltBinaries(prebuiltBinDir, binDir);
+    } else {
+      buildQABinaries(binDir, { skipWebBuild: skipBuild });
+    }
     initDisposableGitRepo(repoDir, remoteDir);
 
     const password = "qa-owner-password-1234";
@@ -673,9 +809,14 @@ export async function startQAEnv(opts: QAEnvOptions = {}): Promise<QAEnvHandle> 
     }
 
     const agyBinaryPath =
-      mode === "live-agy" && liveAgyAppDataName
-        ? writeLiveAgyWrapper(binDir, resolveLiveAgyBinary(opts.agyBinary), liveAgyAppDataName)
-        : path.join(binDir, "fake-acp");
+      mode === "live-agy" && liveAgyGeminiDir && liveAgyAppDataName
+        ? writeLiveAgyWrapper(
+            binDir,
+            resolveLiveAgyBinary(opts.agyBinary),
+            liveAgyGeminiDir,
+            liveAgyAppDataName,
+          )
+        : path.join(binDir, binaryFileName("fake-acp"));
 
     cfgDoc.enabled_clis = ["agy"];
     cfgDoc.accounts = {
@@ -749,12 +890,17 @@ export async function startQAEnv(opts: QAEnvOptions = {}): Promise<QAEnvHandle> 
       { label: "agent-server bot-trust qa-worker-bot", env: baseQAEnv },
     );
 
+    const agentPath =
+      mode === "fake"
+        ? buildHermeticFakeAgentPath(binDir, opts.extraAgentEnv?.PATH)
+        : opts.extraAgentEnv?.PATH
+          ? `${opts.extraAgentEnv.PATH}${path.delimiter}${binDir}${path.delimiter}${process.env.PATH ?? ""}`
+          : `${binDir}${path.delimiter}${process.env.PATH ?? ""}`;
+
     const agentEnv: NodeJS.ProcessEnv = buildSanitizedQAEnv({
       ...(opts.extraAgentEnv ?? {}),
-      ...(qaHomeDir ? { HOME: qaHomeDir } : {}),
-      PATH: opts.extraAgentEnv?.PATH
-        ? `${opts.extraAgentEnv.PATH}:${binDir}:${process.env.PATH ?? ""}`
-        : `${binDir}:${process.env.PATH ?? ""}`,
+      HOME: qaHomeDir,
+      PATH: agentPath,
       TMUX_TMPDIR: tmuxDir,
       HYDRA_AGY_BRAIN_DIR: agyBrainDir,
       HYDRA_ORCA_AGY_SESSIONS_DIR: "off",
@@ -804,7 +950,7 @@ export async function startQAEnv(opts: QAEnvOptions = {}): Promise<QAEnvHandle> 
       qaHomeDir,
       agyBrainDir,
       liveAgyAppDataDir,
-      hydraBin: path.join(binDir, "hydra"),
+      hydraBin: path.join(binDir, binaryFileName("hydra")),
       controlSockPath: path.join(agentConfigDir, "run", "control.sock"),
       hubLogPath,
       agentLogPath,
@@ -854,7 +1000,7 @@ export async function stopQAEnv(
   const agentServerBin = handle.agentServerBin ?? path.join(handle.qaDir, "bin", "agent-server");
   const qaHomeDir =
     handle.qaHomeDir ??
-    (handle.mode === "fake" && fs.existsSync(path.join(handle.qaDir, "home"))
+    (fs.existsSync(path.join(handle.qaDir, "home"))
       ? path.join(handle.qaDir, "home")
       : undefined);
 

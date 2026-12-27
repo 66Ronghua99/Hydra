@@ -164,8 +164,14 @@ test.describe("Workroom Graceful Refresh, Refresh All, Force Reset & Memory Evol
     await expect(confirmDialog).not.toContainText("workroom.confirm.");
     await page.getByTestId("confirm-action-cancel-btn").click();
     await expect(confirmDialog).toBeHidden();
-    // Wait briefly and verify zero refresh_workroom_all RPC fired and no marker appeared.
-    await page.waitForTimeout(300);
+    // Flush two browser animation frames and verify zero refresh_workroom_all RPC fired.
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        ),
+    );
+    await expect(refreshAllBtn).toBeEnabled();
     expect(refreshAllRpcCount).toBe(0);
     await expect(page.locator('[data-testid^="context-refresh-marker-"]')).toHaveCount(0);
 

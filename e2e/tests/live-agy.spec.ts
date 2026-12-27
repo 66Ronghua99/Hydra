@@ -70,27 +70,18 @@ test.describe("Layer B: Real Subscription Live Smoke (agy)", () => {
     await expect(dialog).toBeHidden({ timeout: 30_000 });
 
     // Approve tool permission card if agy asks for write confirmation in default permission mode.
-    const deadline = Date.now() + 90_000;
-    while (Date.now() < deadline) {
-      const replyVisible = await page
-        .locator("p, code, pre")
-        .filter({ hasText: "HYDRA_LIVE_AGY_OK" })
-        .nth(1)
-        .isVisible()
-        .catch(() => false);
-      const stopHidden = await page
-        .getByRole("button", { name: /^(Stop|Abort)$/i })
-        .isHidden()
-        .catch(() => true);
-      if (replyVisible && stopHidden) {
-        break;
-      }
+    await expect(async () => {
       const allowBtn = page.getByRole("button", { name: /Allow once/i }).first();
       if (await allowBtn.isVisible().catch(() => false)) {
         await allowBtn.click();
       }
-      await page.waitForTimeout(500);
-    }
+      await expect(
+        page.locator("p, code, pre").filter({ hasText: "HYDRA_LIVE_AGY_OK" }).nth(1),
+      ).toBeVisible({ timeout: 1_000 });
+      await expect(page.getByRole("button", { name: /^(Stop|Abort)$/i })).toBeHidden({
+        timeout: 1_000,
+      });
+    }).toPass({ timeout: 90_000, intervals: [500, 1000] });
 
     await waitForTurnIdle(page);
     await expect(page.getByText("HYDRA_LIVE_AGY_OK").nth(1)).toBeVisible({ timeout: 30_000 });

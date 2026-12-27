@@ -2593,27 +2593,33 @@ func TestIsKnownActionCoversCoworkerRPCs(t *testing.T) {
 }
 
 func TestRPCTimeoutForAction(t *testing.T) {
-	if got := rpcTimeoutForAction(protocol.ActionAIDraftCoworker); got != aiDraftCoworkerRPCTimeout || got < 120*time.Second {
-		t.Fatalf("expected ActionAIDraftCoworker timeout >= 120s, got %v", got)
+	if rpcTimeout != 30*time.Second {
+		t.Fatalf("expected default rpcTimeout 30s, got %v", rpcTimeout)
 	}
-	if got := rpcTimeoutForAction(protocol.ActionRefreshCLIAccount); got != refreshAccountRPCTimeout || got < 60*time.Second {
-		t.Fatalf("expected ActionRefreshCLIAccount timeout >= 60s, got %v", got)
+	if got := rpcTimeoutForAction(protocol.ActionAIDraftCoworker); got != aiDraftCoworkerRPCTimeout || got < 125*time.Second {
+		t.Fatalf("expected ActionAIDraftCoworker timeout >= 125s, got %v", got)
 	}
-	if got := rpcTimeoutForAction(protocol.ActionSelfUpdate); got != selfUpdateRPCTimeout || got < 6*time.Minute {
-		t.Fatalf("expected ActionSelfUpdate timeout >= 6m, got %v", got)
+	if got := rpcTimeoutForAction(protocol.ActionRefreshCLIAccount); got != refreshAccountRPCTimeout || got < 65*time.Second {
+		t.Fatalf("expected ActionRefreshCLIAccount timeout >= 65s, got %v", got)
 	}
-	if fileTreeRPCTimeout != 45*time.Second || rpcTimeoutForAction(protocol.ActionFileTree) != fileTreeRPCTimeout {
-		t.Fatalf("expected ActionFileTree timeout 45s, got %v", rpcTimeoutForAction(protocol.ActionFileTree))
+	if got := rpcTimeoutForAction(protocol.ActionSelfUpdate); got != selfUpdateRPCTimeout || got < 6*time.Minute+15*time.Second {
+		t.Fatalf("expected ActionSelfUpdate timeout >= 6m15s, got %v", got)
 	}
-	if fileReadRPCTimeout != 60*time.Second || rpcTimeoutForAction(protocol.ActionFileRead) != fileReadRPCTimeout {
-		t.Fatalf("expected ActionFileRead timeout 60s, got %v", rpcTimeoutForAction(protocol.ActionFileRead))
+	if fileTreeRPCTimeout != 50*time.Second || rpcTimeoutForAction(protocol.ActionFileTree) != fileTreeRPCTimeout {
+		t.Fatalf("expected ActionFileTree timeout 50s, got %v", rpcTimeoutForAction(protocol.ActionFileTree))
 	}
-	if rawFileRPCTimeout != 90*time.Second {
-		t.Fatalf("expected rawFileRPCTimeout 90s, got %v", rawFileRPCTimeout)
+	if rpcTimeoutForAction(protocol.ActionFileDelete) != fileTreeRPCTimeout {
+		t.Fatalf("expected ActionFileDelete timeout 50s, got %v", rpcTimeoutForAction(protocol.ActionFileDelete))
+	}
+	if fileReadRPCTimeout != 65*time.Second || rpcTimeoutForAction(protocol.ActionFileRead) != fileReadRPCTimeout {
+		t.Fatalf("expected ActionFileRead timeout 65s, got %v", rpcTimeoutForAction(protocol.ActionFileRead))
+	}
+	if rawFileRPCTimeout != 95*time.Second || RawFileRPCTimeout() != 95*time.Second {
+		t.Fatalf("expected rawFileRPCTimeout 95s, got %v", rawFileRPCTimeout)
 	}
 	rt := &Router{}
-	if got := rt.effectiveRawFileTimeout(); got != 90*time.Second {
-		t.Fatalf("expected default effectiveRawFileTimeout 90s, got %v", got)
+	if got := rt.effectiveRawFileTimeout(); got != 95*time.Second {
+		t.Fatalf("expected default effectiveRawFileTimeout 95s, got %v", got)
 	}
 	rt.rawFileTimeoutOverride = 250 * time.Millisecond
 	if got := rt.effectiveRawFileTimeout(); got != 250*time.Millisecond {
@@ -3466,5 +3472,126 @@ func TestIsKnownActionCoversMachineAPIKeys(t *testing.T) {
 		if got := rpcTimeoutForAction(a); got != rpcTimeout {
 			t.Fatalf("rpcTimeoutForAction(%q) = %v, want %v", a, got, rpcTimeout)
 		}
+	}
+}
+
+func TestHandleStreamSessionsBoundedConcurrency(t *testing.T) {
+	env := newTestHubEnv(t)
+	if got := env.rt.effectiveStreamSessionsConcurrency(); got != maxStreamSessionsConcurrency {
+		t.Fatalf("default streamSessionsConcurrency = %d, want %d", got, maxStreamSessionsConcurrency)
+	}
+	const (
+		machineCount   = 12
+		maxConcurrency = 3
+	)
+	env.rt.streamSessionsConcurrencyOverride = maxConcurrency
+
+	cookies := env.loginOwner(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	var (
+		inFlight    atomic.Int32
+		maxInFlight atomic.Int32
+	)
+	expectedIDs := make(map[string]bool, machineCount)
+	for i := 0; i < machineCount; i++ {
+		name := fmt.Sprintf("fleet-box-%02d", i)
+		machineID, _, mPriv := env.enrollMachine(t, cookies, name)
+		expectedIDs[machineID] = false
+
+		conn, err := dialAndAuthAgent(t, ctx, env.srv.URL, machineID, mPriv)
+		if err != nil {
+			t.Fatalf("dialAndAuthAgent(%s): %v", name, err)
+		}
+		t.Cleanup(func() { _ = conn.CloseNow() })
+
+		go func(c *websocket.Conn, mid string) {
+			payload, _ := json.Marshal(map[string]any{
+				"mode":     "control",
+				"sessions": []map[string]any{{"id": "s-" + mid}},
+			})
+			for {
+				_, raw, rErr := c.Read(ctx)
+				if rErr != nil {
+					return
+				}
+				var req protocol.WireFrame
+				if json.Unmarshal(raw, &req) != nil || req.Type != protocol.FrameTypeRPCRequest {
+					continue
+				}
+				cur := inFlight.Add(1)
+				for {
+					prev := maxInFlight.Load()
+					if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				time.Sleep(40 * time.Millisecond)
+				inFlight.Add(-1)
+
+				respBytes, _ := json.Marshal(protocol.WireFrame{
+					Type:      protocol.FrameTypeRPCResponse,
+					ID:        req.ID,
+					Action:    req.Action,
+					MachineID: mid,
+					Payload:   payload,
+				})
+				_ = c.Write(ctx, websocket.MessageText, respBytes)
+			}
+		}(conn, machineID)
+	}
+
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, env.srv.URL+"/api/machines/sessions/stream", nil)
+	for _, c := range cookies {
+		req.AddCookie(c)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET /api/machines/sessions/stream: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	sc := bufio.NewScanner(resp.Body)
+	received := 0
+	for sc.Scan() {
+		var line struct {
+			MachineID string          `json:"machine_id"`
+			Data      json.RawMessage `json:"data"`
+			Error     string          `json:"error"`
+		}
+		if err := json.Unmarshal(sc.Bytes(), &line); err != nil {
+			t.Fatalf("invalid NDJSON line %q: %v", sc.Text(), err)
+		}
+		if line.Error != "" {
+			t.Fatalf("unexpected error for %s: %s", line.MachineID, line.Error)
+		}
+		if _, ok := expectedIDs[line.MachineID]; !ok {
+			t.Fatalf("unexpected machine_id %q", line.MachineID)
+		}
+		expectedIDs[line.MachineID] = true
+		received++
+	}
+	if err := sc.Err(); err != nil {
+		t.Fatalf("scanner error: %v", err)
+	}
+	if received != machineCount {
+		t.Fatalf("received %d NDJSON lines, want %d", received, machineCount)
+	}
+	for id, seen := range expectedIDs {
+		if !seen {
+			t.Fatalf("missing stream response for machine %s", id)
+		}
+	}
+	peak := maxInFlight.Load()
+	if peak == 0 || peak > maxConcurrency {
+		t.Fatalf("peak concurrent list_sessions RPCs = %d, want in [1, %d]", peak, maxConcurrency)
+	}
+	if peak < 2 {
+		t.Fatalf("expected concurrent fan-out up to %d, observed peak=%d", maxConcurrency, peak)
 	}
 }

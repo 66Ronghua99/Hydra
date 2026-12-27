@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test as baseTest } from "@playwright/test";
 import { expect, loginAndUnlock, setMachineMode } from "../src/fixtures.js";
-import { startQAEnv, stopQAEnv } from "../src/qa-env.js";
+import { startQAEnv, stopQAEnv, type QAEnvHandle } from "../src/qa-env.js";
 
 function createFakeStage1BinDir(): { rootDir: string; binDir: string } {
   const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "hydra-stage1-cli-e2e-"));
@@ -164,19 +164,18 @@ baseTest.describe("Stage 1: OpenCode & Qwen Code Full-Stack Native Integration E
       const { rootDir, binDir } = createFakeStage1BinDir();
       const opencodeDbPath = path.join(rootDir, "opencode-data", "opencode.db");
       const qwenDir = path.join(rootDir, "qwen-projects");
-
-      const env = await startQAEnv({
-        mode: "fake",
-        skipBuild: process.env.HYDRA_QA_SKIP_BUILD === "1",
-        extraAgentEnv: {
-          HYDRA_CLI_INSTALL_TEST_BIN_DIR: binDir,
-          HYDRA_OPENCODE_DB_PATH: opencodeDbPath,
-          HYDRA_QWEN_DIR: qwenDir,
-        },
-      });
-
+      let env: QAEnvHandle | undefined;
       const dashscopeSecret = "sk-dash-stage1-e2e-secret-7b4c";
       try {
+        env = await startQAEnv({
+          mode: "fake",
+          skipBuild: process.env.HYDRA_QA_SKIP_BUILD === "1",
+          extraAgentEnv: {
+            HYDRA_CLI_INSTALL_TEST_BIN_DIR: binDir,
+            HYDRA_OPENCODE_DB_PATH: opencodeDbPath,
+            HYDRA_QWEN_DIR: qwenDir,
+          },
+        });
         seedOpenCodeSqliteDB(opencodeDbPath, env.repoDir);
         seedQwenJsonlSession(qwenDir, env.repoDir);
 
@@ -308,7 +307,9 @@ baseTest.describe("Stage 1: OpenCode & Qwen Code Full-Stack Native Integration E
         );
         expect(hasOverflow).toBe(false);
       } finally {
-        await stopQAEnv(env);
+        if (env) {
+          await stopQAEnv(env);
+        }
         fs.rmSync(rootDir, { recursive: true, force: true });
       }
     }

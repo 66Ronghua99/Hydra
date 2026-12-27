@@ -38,16 +38,17 @@ const (
 	wsPingInterval            = 25 * time.Second
 	wsPingTimeout             = 20 * time.Second
 	wsMaxMissedPings          = 3
-	agentWriteTimeout         = 45 * time.Second
-	rpcTimeout                = 20 * time.Second
-	fileTreeRPCTimeout        = 45 * time.Second
-	fileReadRPCTimeout        = 60 * time.Second
-	rawFileRPCTimeout         = 90 * time.Second
-	refreshAccountRPCTimeout  = 65 * time.Second
-	aiDraftCoworkerRPCTimeout = 125 * time.Second
-	selfUpdateRPCTimeout      = 6*time.Minute + 15*time.Second
-	streamSessionTimeout      = 12 * time.Second
-	notifyTimeout         = 15 * time.Second
+	agentWriteTimeout            = 45 * time.Second
+	rpcTimeout                   = 30 * time.Second
+	fileTreeRPCTimeout           = 50 * time.Second
+	fileReadRPCTimeout           = 65 * time.Second
+	rawFileRPCTimeout            = 95 * time.Second
+	refreshAccountRPCTimeout     = 65 * time.Second
+	aiDraftCoworkerRPCTimeout    = 125 * time.Second
+	selfUpdateRPCTimeout         = 6*time.Minute + 15*time.Second
+	streamSessionTimeout         = 12 * time.Second
+	maxStreamSessionsConcurrency = 16
+	notifyTimeout                = 15 * time.Second
 	clientSendBuffer           = 64
 	clientWriteTimeout         = 5 * time.Second
 	clientCompressionThreshold = 8 << 10
@@ -258,14 +259,15 @@ type Router struct {
 	activeMediaStreams map[string]activeMediaStreamEntry
 	onMachineConnected func(MachineRuntimeMeta)
 
-	// Optional test timing overrides (zero means package defaults).
-	wsPingIntervalOverride         time.Duration
-	wsPingTimeoutOverride          time.Duration
-	wsMaxMissedPingsOverride       int
-	agentWriteTimeoutOverride      time.Duration
-	rawFileTimeoutOverride         time.Duration
-	mediaStreamIdleTimeoutOverride time.Duration
-	mediaStreamMaxDurationOverride time.Duration
+	// Optional test timing/concurrency overrides (zero means package defaults).
+	wsPingIntervalOverride            time.Duration
+	wsPingTimeoutOverride             time.Duration
+	wsMaxMissedPingsOverride          int
+	agentWriteTimeoutOverride         time.Duration
+	rawFileTimeoutOverride            time.Duration
+	mediaStreamIdleTimeoutOverride    time.Duration
+	mediaStreamMaxDurationOverride    time.Duration
+	streamSessionsConcurrencyOverride int
 }
 
 func (rt *Router) effectiveWSPingInterval() time.Duration {
@@ -315,6 +317,13 @@ func (rt *Router) effectiveMediaStreamMaxDuration() time.Duration {
 		return rt.mediaStreamMaxDurationOverride
 	}
 	return mediaStreamMaxDuration
+}
+
+func (rt *Router) effectiveStreamSessionsConcurrency() int {
+	if rt.streamSessionsConcurrencyOverride > 0 {
+		return rt.streamSessionsConcurrencyOverride
+	}
+	return maxStreamSessionsConcurrency
 }
 
 func NewRouter(st *store.Store, authSvc *auth.Service, disp *notify.Dispatcher, publicBaseURL string) *Router {
@@ -715,12 +724,30 @@ func (rt *Router) handleStreamSessions(w http.ResponseWriter, r *http.Request) {
 	}
 	rt.mu.RUnlock()
 
+	if len(conns) == 0 {
+		return
+	}
+	limit := rt.effectiveStreamSessionsConcurrency()
+	if limit > len(conns) {
+		limit = len(conns)
+	}
+	sem := make(chan struct{}, limit)
+
 	var writeMu sync.Mutex
 	var wg sync.WaitGroup
 	for _, mc := range conns {
+		select {
+		case sem <- struct{}{}:
+		case <-r.Context().Done():
+			wg.Wait()
+			return
+		}
 		wg.Add(1)
 		go func(m *machineConn) {
-			defer wg.Done()
+			defer func() {
+				<-sem
+				wg.Done()
+			}()
 			ctx, cancel := context.WithTimeout(r.Context(), streamSessionTimeout)
 			defer cancel()
 			resp, err := m.callRPC(ctx, protocol.ActionListSessions, json.RawMessage(`{}`))
@@ -1905,6 +1932,19 @@ func isKnownAction(action string) bool {
 	default:
 		return false
 	}
+}
+
+// RPCTimeoutForAction returns the Hub-side RPC timeout for the given action.
+// Every timeout is strictly greater than the corresponding Agent-side timeout
+// (at least +5s margin) so the Hub does not prematurely return 504 before the
+// Agent finishes or returns its own structured timeout error.
+func RPCTimeoutForAction(action string) time.Duration {
+	return rpcTimeoutForAction(action)
+}
+
+// RawFileRPCTimeout returns the Hub-side default timeout for raw media file reads.
+func RawFileRPCTimeout() time.Duration {
+	return rawFileRPCTimeout
 }
 
 func rpcTimeoutForAction(action string) time.Duration {

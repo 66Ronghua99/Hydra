@@ -31,6 +31,9 @@ func TestTunnelClientRPCTimeoutForFileActions(t *testing.T) {
 	if got := tc.rpcTimeoutForAction(protocol.ActionFileTree); got != 45*time.Second {
 		t.Fatalf("ActionFileTree timeout = %v, want 45s", got)
 	}
+	if got := tc.rpcTimeoutForAction(protocol.ActionFileDelete); got != 45*time.Second {
+		t.Fatalf("ActionFileDelete timeout = %v, want 45s", got)
+	}
 	if got := tc.rpcTimeoutForAction(protocol.ActionSelfUpdate); got != selfUpdateRPCTimeout {
 		t.Fatalf("ActionSelfUpdate timeout = %v, want %v", got, selfUpdateRPCTimeout)
 	}
@@ -47,6 +50,9 @@ func TestTunnelClientRPCTimeoutForFileActions(t *testing.T) {
 	}
 	if got := tc.rpcTimeoutForAction(protocol.ActionFileTree); got != 123*time.Millisecond {
 		t.Fatalf("override ActionFileTree timeout = %v, want 123ms", got)
+	}
+	if got := tc.rpcTimeoutForAction(protocol.ActionFileDelete); got != 123*time.Millisecond {
+		t.Fatalf("override ActionFileDelete timeout = %v, want 123ms", got)
 	}
 	if got := tc.rpcTimeoutForAction(protocol.ActionSelfUpdate); got != selfUpdateRPCTimeout {
 		t.Fatalf("ActionSelfUpdate must ignore rpcTimeoutOverride, got %v", got)

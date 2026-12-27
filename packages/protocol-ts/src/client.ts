@@ -91,6 +91,26 @@ const LEGACY_CACHE_IDB_NAME = "actrls_cache_v1";
 const CACHE_IDB_STORE = "snapshots";
 const CACHE_IDB_KEY = "latest";
 
+export const WS_RECONNECT_INITIAL_MS = 1000;
+export const WS_RECONNECT_MAX_MS = 15000;
+export const WS_RECONNECT_JITTER_RATIO = 0.25;
+
+/**
+ * Computes a randomized reconnect delay with ±25% uniform jitter around baseMs
+ * (clamped to WS_RECONNECT_MAX_MS) to avoid reconnect thundering herds.
+ */
+export function computeWSReconnectDelay(
+  baseMs: number,
+  randomFn: () => number = Math.random
+): number {
+  const clampedBase = Math.max(0, Math.min(baseMs, WS_RECONNECT_MAX_MS));
+  if (clampedBase === 0) return 0;
+  const r = randomFn();
+  const normalized = Number.isFinite(r) ? Math.min(1, Math.max(0, r)) : 0.5;
+  const factor = 1 - WS_RECONNECT_JITTER_RATIO + normalized * (WS_RECONNECT_JITTER_RATIO * 2);
+  return Math.max(1, Math.round(clampedBase * factor));
+}
+
 const KNOWN_ERROR_CODES = new Set<ErrorCode>([
   "ERR_INVALID_SIGNATURE",
   "ERR_CLOCK_SKEW",
@@ -1080,7 +1100,7 @@ export class HydraClient {
     let closed = false;
     let ws: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-    let retryMs = 1000;
+    let retryMs = WS_RECONNECT_INITIAL_MS;
     let hasConnectedOnce = false;
 
     const clearReconnectTimer = () => {
@@ -1107,7 +1127,7 @@ export class HydraClient {
           socket.close();
           return;
         }
-        retryMs = 1000;
+        retryMs = WS_RECONNECT_INITIAL_MS;
         if (hasConnectedOnce) {
           onReconnect?.();
         }
@@ -1148,8 +1168,9 @@ export class HydraClient {
             return;
           }
           clearReconnectTimer();
-          reconnectTimer = setTimeout(open, retryMs);
-          retryMs = Math.min(retryMs * 2, 15000);
+          const delayMs = computeWSReconnectDelay(retryMs);
+          reconnectTimer = setTimeout(open, delayMs);
+          retryMs = Math.min(retryMs * 2, WS_RECONNECT_MAX_MS);
         })();
       };
     };
