@@ -38,7 +38,7 @@ var (
 // shell-free installation job returning immediately with the initial job snapshot.
 func (m *CLIInstallManager) StartInstall(req protocol.InstallMachineCLIPayload) (*protocol.InstallMachineCLIResponse, *protocol.RPCError) {
 	cli := strings.TrimSpace(req.CLI)
-	recipe, rpcErr := hardcodedInstallRecipe(cli)
+	recipe, rpcErr := lookupInstallRecipe(cli)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}

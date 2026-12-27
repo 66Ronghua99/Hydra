@@ -4,25 +4,45 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
+// InstallRecipe declares how a coding CLI is installed, updated, and guided
+// across Unix and Windows hosts so Agent, Hydra CLI, and Desktop Companion
+// share a single source of truth.
+type InstallRecipe struct {
+	Tool                      string   // "npm" | "uv" | "" ("" = guided-only, e.g. agy)
+	Package                   string   // e.g. "@openai/codex@latest", "kimi-cli"
+	Args                      []string // e.g. ["install", "-g", "@openai/codex@latest"]
+	MinNodeMajor              int      // e.g. 20 for qwen-code; 0 otherwise
+	GuidedPkgCommand          string   // package-manager guided command (e.g. "npm install -g ...")
+	GuidedUnixCommand         string   // fallback guided command on Unix
+	GuidedWinCommand          string   // fallback guided command on Windows
+	AlwaysUsePkgGuidedCommand bool     // if true, prefer GuidedPkgCommand even when prereq is missing
+	PrereqHint                string
+	PrereqMinNodeHint         string
+	PrereqDocsURL             string
+}
+
 // CLISpec is the single source of truth for static metadata of each official
 // coding agent CLI supported by Hydra.
 type CLISpec struct {
-	ID                   string   // "codex" | "omp" | "kimi-code" | "agy"
-	DisplayName          string   // "Codex" | "OMP" | "Kimi Code" | "AGY"
-	SkillsTargetLabel    string   // "Codex CLI" | "Oh My Pi (omp)" | "Kimi Code" | "Antigravity (agy)"
-	ShortLabel           string   // "codex" | "omp" | "kimi" | "agy"
-	DefaultBinary        string   // "codex" | "omp" | "kimi" | "agy"
-	BrokerBaseArgs       []string // ["app-server","--stdio"] | ["acp"]
-	UnixBinaryNames      []string
-	WinBinaryNames       []string
-	SingleCWD            bool     // omp=true, kimi-code=true; codex=false, agy=false
-	AuthModes            []string // "oauth" | "api_key"
-	SupportsOAuthAccount bool     // codex=true, agy=true (Hydra-managed multi-account switching)
-	AllowedAPIKeyEnvs    []string // least-privilege official API key env allowlist
-	DefaultSkillsDirRel  []string // relative to $HOME
-	DocsURL              string
-	UpstreamRegistry     string // "npm" | "pypi" | ""
-	UpstreamPackage      string // e.g. "@openai/codex", "kimi-cli", ""
+	ID                       string   // "codex" | "omp" | "kimi-code" | "agy" | "opencode" | "qwen-code" | "claude"
+	DisplayName              string   // "Codex" | "OMP" | "Kimi Code" | "AGY" | "OpenCode" | "Qwen Code" | "Claude Code"
+	SkillsTargetLabel        string   // "Codex CLI" | "Oh My Pi (omp)" | "Kimi Code" | "Antigravity (agy)"
+	ShortLabel               string   // "codex" | "omp" | "kimi" | "agy"
+	DefaultBinary            string   // "codex" | "omp" | "kimi" | "agy"
+	BrokerBaseArgs           []string // ["app-server","--stdio"] | ["acp"]
+	UnixBinaryNames          []string
+	WinBinaryNames           []string
+	ExtraWinHomeSubdirs      []string // relative to %USERPROFILE%, e.g. [".kimi-code/bin"]
+	RequiresGitBashOnWindows bool
+	SingleCWD                bool     // omp=true, kimi-code=true; codex=false, agy=false
+	AuthModes                []string // "oauth" | "api_key"
+	SupportsOAuthAccount     bool     // codex=true, agy=true (Hydra-managed multi-account switching)
+	AllowedAPIKeyEnvs        []string // least-privilege official API key env allowlist
+	DefaultSkillsDirRel      []string // relative to $HOME
+	DocsURL                  string
+	UpstreamRegistry         string // "npm" | "pypi" | ""
+	UpstreamPackage          string // e.g. "@openai/codex", "kimi-cli", ""
+	InstallRecipe            InstallRecipe
 }
 
 // supportedCLISpecs defines all official CLIs in canonical display order.
@@ -44,6 +64,17 @@ var supportedCLISpecs = []CLISpec{
 		DocsURL:              "https://github.com/openai/codex",
 		UpstreamRegistry:     "npm",
 		UpstreamPackage:      "@openai/codex",
+		InstallRecipe: InstallRecipe{
+			Tool:                      "npm",
+			Package:                   "@openai/codex@latest",
+			Args:                      []string{"install", "-g", "@openai/codex@latest"},
+			GuidedPkgCommand:          "npm install -g @openai/codex@latest",
+			GuidedUnixCommand:         "npm install -g @openai/codex@latest",
+			GuidedWinCommand:          "npm install -g @openai/codex@latest",
+			AlwaysUsePkgGuidedCommand: true,
+			PrereqHint:                "Install Node.js (includes npm) to enable one-click install",
+			PrereqDocsURL:             "https://nodejs.org",
+		},
 	},
 	{
 		ID:                   "omp",
@@ -68,24 +99,46 @@ var supportedCLISpecs = []CLISpec{
 		DocsURL:             "https://github.com/can1357/oh-my-pi",
 		UpstreamRegistry:    "npm",
 		UpstreamPackage:     "@oh-my-pi/pi-coding-agent",
+		InstallRecipe: InstallRecipe{
+			Tool:                      "npm",
+			Package:                   "@oh-my-pi/pi-coding-agent@latest",
+			Args:                      []string{"install", "-g", "@oh-my-pi/pi-coding-agent@latest"},
+			GuidedPkgCommand:          "npm install -g @oh-my-pi/pi-coding-agent@latest",
+			GuidedUnixCommand:         "npm install -g @oh-my-pi/pi-coding-agent@latest",
+			GuidedWinCommand:          "npm install -g @oh-my-pi/pi-coding-agent@latest",
+			AlwaysUsePkgGuidedCommand: true,
+			PrereqHint:                "Install Node.js (includes npm) to enable one-click install",
+			PrereqDocsURL:             "https://nodejs.org",
+		},
 	},
 	{
-		ID:                   "kimi-code",
-		DisplayName:          "Kimi Code",
-		SkillsTargetLabel:    "Kimi Code",
-		ShortLabel:           "kimi",
-		DefaultBinary:        "kimi",
-		BrokerBaseArgs:       []string{"acp"},
-		UnixBinaryNames:      []string{"kimi", "kimi-code"},
-		WinBinaryNames:       []string{"kimi.exe", "kimi.cmd", "kimi.bat", "kimi.com", "kimi-code.exe", "kimi-code.cmd"},
-		SingleCWD:            true,
-		AuthModes:            []string{"oauth", "api_key"},
-		SupportsOAuthAccount: false,
-		AllowedAPIKeyEnvs:    []string{"MOONSHOT_API_KEY"},
-		DefaultSkillsDirRel:  []string{".kimi-code", "skills"},
-		DocsURL:              "https://github.com/MoonshotAI/kimi-cli",
-		UpstreamRegistry:     "pypi",
-		UpstreamPackage:      "kimi-cli",
+		ID:                       "kimi-code",
+		DisplayName:              "Kimi Code",
+		SkillsTargetLabel:        "Kimi Code",
+		ShortLabel:               "kimi",
+		DefaultBinary:            "kimi",
+		BrokerBaseArgs:           []string{"acp"},
+		UnixBinaryNames:          []string{"kimi", "kimi-code"},
+		WinBinaryNames:           []string{"kimi.exe", "kimi.cmd", "kimi.bat", "kimi.com", "kimi-code.exe", "kimi-code.cmd"},
+		ExtraWinHomeSubdirs:      []string{".kimi-code/bin"},
+		RequiresGitBashOnWindows: true,
+		SingleCWD:                true,
+		AuthModes:                []string{"oauth", "api_key"},
+		SupportsOAuthAccount:     false,
+		AllowedAPIKeyEnvs:        []string{"MOONSHOT_API_KEY"},
+		DefaultSkillsDirRel:      []string{".kimi-code", "skills"},
+		DocsURL:                  "https://github.com/MoonshotAI/kimi-cli",
+		UpstreamRegistry:         "pypi",
+		UpstreamPackage:          "kimi-cli",
+		InstallRecipe: InstallRecipe{
+			Tool:              "uv",
+			Package:           "kimi-cli",
+			Args:              []string{"tool", "install", "--upgrade", "kimi-cli"},
+			GuidedUnixCommand: "curl -L code.kimi.com/install.sh | bash",
+			GuidedWinCommand:  "irm https://code.kimi.com/install.ps1 | iex",
+			PrereqHint:        "Install uv to enable one-click install for kimi-code",
+			PrereqDocsURL:     "https://docs.astral.sh/uv/getting-started/installation/",
+		},
 	},
 	{
 		ID:                   "agy",
@@ -104,6 +157,10 @@ var supportedCLISpecs = []CLISpec{
 		DocsURL:              "https://antigravity.google",
 		UpstreamRegistry:     "",
 		UpstreamPackage:      "",
+		InstallRecipe: InstallRecipe{
+			GuidedUnixCommand: "curl -fsSL https://antigravity.google/install.sh | bash",
+			GuidedWinCommand:  "irm https://antigravity.google/install.ps1 | iex",
+		},
 	},
 	{
 		ID:                   "opencode",
@@ -114,6 +171,7 @@ var supportedCLISpecs = []CLISpec{
 		BrokerBaseArgs:       []string{"acp"},
 		UnixBinaryNames:      []string{"opencode"},
 		WinBinaryNames:       []string{"opencode.exe", "opencode.cmd", "opencode.bat", "opencode.com"},
+		ExtraWinHomeSubdirs:  []string{".opencode/bin"},
 		SingleCWD:            true,
 		AuthModes:            []string{"api_key", "oauth"},
 		SupportsOAuthAccount: false,
@@ -129,6 +187,16 @@ var supportedCLISpecs = []CLISpec{
 		DocsURL:             "https://opencode.ai/docs",
 		UpstreamRegistry:    "npm",
 		UpstreamPackage:     "@opencode/cli",
+		InstallRecipe: InstallRecipe{
+			Tool:              "npm",
+			Package:           "@opencode/cli@latest",
+			Args:              []string{"install", "-g", "@opencode/cli@latest"},
+			GuidedPkgCommand:  "npm install -g @opencode/cli@latest",
+			GuidedUnixCommand: "curl -fsSL https://opencode.ai/v2/install | bash",
+			GuidedWinCommand:  "npm install -g @opencode/cli@latest",
+			PrereqHint:        "Install Node.js (includes npm) to enable one-click install",
+			PrereqDocsURL:     "https://nodejs.org/",
+		},
 	},
 	{
 		ID:                   "qwen-code",
@@ -150,6 +218,19 @@ var supportedCLISpecs = []CLISpec{
 		DocsURL:             "https://github.com/QwenLM/qwen-code",
 		UpstreamRegistry:    "npm",
 		UpstreamPackage:     "@qwen-code/qwen-code",
+		InstallRecipe: InstallRecipe{
+			Tool:                      "npm",
+			Package:                   "@qwen-code/qwen-code@latest",
+			Args:                      []string{"install", "-g", "@qwen-code/qwen-code@latest"},
+			MinNodeMajor:              20,
+			GuidedPkgCommand:          "npm install -g @qwen-code/qwen-code@latest",
+			GuidedUnixCommand:         "npm install -g @qwen-code/qwen-code@latest",
+			GuidedWinCommand:          "npm install -g @qwen-code/qwen-code@latest",
+			AlwaysUsePkgGuidedCommand: true,
+			PrereqHint:                "Install Node.js (>= 20, includes npm) to enable one-click install for qwen-code",
+			PrereqMinNodeHint:         "Upgrade Node.js to >= 20 to enable one-click install for qwen-code",
+			PrereqDocsURL:             "https://nodejs.org/",
+		},
 	},
 	{
 		ID:                   "claude",
@@ -160,6 +241,7 @@ var supportedCLISpecs = []CLISpec{
 		BrokerBaseArgs:       []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-prompt-tool", "stdio"},
 		UnixBinaryNames:      []string{"claude"},
 		WinBinaryNames:       []string{"claude.exe", "claude.cmd", "claude.bat", "claude.com"},
+		ExtraWinHomeSubdirs:  []string{".local/bin"},
 		SingleCWD:            false,
 		AuthModes:            []string{"oauth", "api_key"},
 		SupportsOAuthAccount: false,
@@ -168,6 +250,16 @@ var supportedCLISpecs = []CLISpec{
 		DocsURL:              "https://docs.anthropic.com/en/docs/claude-code",
 		UpstreamRegistry:     "npm",
 		UpstreamPackage:      "@anthropic-ai/claude-code",
+		InstallRecipe: InstallRecipe{
+			Tool:              "npm",
+			Package:           "@anthropic-ai/claude-code@latest",
+			Args:              []string{"install", "-g", "@anthropic-ai/claude-code@latest"},
+			GuidedPkgCommand:  "npm install -g @anthropic-ai/claude-code@latest",
+			GuidedUnixCommand: "curl -fsSL https://claude.ai/install.sh | bash",
+			GuidedWinCommand:  "irm https://claude.ai/install.ps1 | iex",
+			PrereqHint:        "Install Node.js (includes npm) to enable one-click install",
+			PrereqDocsURL:     "https://nodejs.org/",
+		},
 	},
 }
 
@@ -189,6 +281,12 @@ func cloneCLISpec(spec CLISpec) CLISpec {
 	}
 	if len(spec.WinBinaryNames) > 0 {
 		cp.WinBinaryNames = append([]string(nil), spec.WinBinaryNames...)
+	}
+	if len(spec.ExtraWinHomeSubdirs) > 0 {
+		cp.ExtraWinHomeSubdirs = append([]string(nil), spec.ExtraWinHomeSubdirs...)
+	}
+	if len(spec.InstallRecipe.Args) > 0 {
+		cp.InstallRecipe.Args = append([]string(nil), spec.InstallRecipe.Args...)
 	}
 	if len(spec.AuthModes) > 0 {
 		cp.AuthModes = append([]string(nil), spec.AuthModes...)

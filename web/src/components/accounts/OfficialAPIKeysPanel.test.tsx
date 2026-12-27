@@ -449,6 +449,15 @@ describe("OfficialAPIKeysPanel & AccountsSettingsSection subtabs", () => {
     const codexHtml = renderToStaticMarkup(
       <MachineCLIAuthHintRow
         cli="codex"
+        descriptor={{
+          id: "codex",
+          display_name: "Codex",
+          short_label: "codex",
+          single_cwd: false,
+          auth_modes: ["oauth", "api_key"],
+          api_key_envs: ["OPENAI_API_KEY"],
+          supports_oauth_account: true,
+        }}
         apiKeys={sampleKeys}
         onOpenAccountsTab={onOpenAccountsTab}
       />
@@ -461,6 +470,15 @@ describe("OfficialAPIKeysPanel & AccountsSettingsSection subtabs", () => {
     const agyHtml = renderToStaticMarkup(
       <MachineCLIAuthHintRow
         cli="agy"
+        descriptor={{
+          id: "agy",
+          display_name: "AGY",
+          short_label: "agy",
+          single_cwd: false,
+          auth_modes: ["oauth"],
+          api_key_envs: [],
+          supports_oauth_account: true,
+        }}
         apiKeys={sampleKeys}
         onOpenAccountsTab={onOpenAccountsTab}
       />
@@ -472,6 +490,15 @@ describe("OfficialAPIKeysPanel & AccountsSettingsSection subtabs", () => {
     const opencodeHtml = renderToStaticMarkup(
       <MachineCLIAuthHintRow
         cli="opencode"
+        descriptor={{
+          id: "opencode",
+          display_name: "OpenCode",
+          short_label: "opencode",
+          single_cwd: true,
+          auth_modes: ["api_key", "oauth"],
+          api_key_envs: ["DASHSCOPE_API_KEY", "OPENAI_API_KEY"],
+          supports_oauth_account: false,
+        }}
         apiKeys={[]}
         onOpenAccountsTab={onOpenAccountsTab}
       />
@@ -482,6 +509,15 @@ describe("OfficialAPIKeysPanel & AccountsSettingsSection subtabs", () => {
     const qwenHtml = renderToStaticMarkup(
       <MachineCLIAuthHintRow
         cli="qwen-code"
+        descriptor={{
+          id: "qwen-code",
+          display_name: "Qwen Code",
+          short_label: "qwen",
+          single_cwd: true,
+          auth_modes: ["oauth", "api_key"],
+          api_key_envs: ["DASHSCOPE_API_KEY", "OPENAI_API_KEY"],
+          supports_oauth_account: false,
+        }}
         apiKeys={[]}
         onOpenAccountsTab={onOpenAccountsTab}
       />

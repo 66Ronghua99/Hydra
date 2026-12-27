@@ -1105,6 +1105,27 @@ describe("MachineSkillsSection Phase 2 — CLI Environment, Install, Guided Copy
 
     const stage1Status: GetMachineCLIStatusResponse = {
       ...baseCliStatus,
+      cli_descriptors: [
+        ...(baseCliStatus.cli_descriptors ?? []),
+        {
+          id: "opencode",
+          display_name: "OpenCode",
+          short_label: "opencode",
+          single_cwd: true,
+          auth_modes: ["api_key", "oauth"],
+          api_key_envs: ["DASHSCOPE_API_KEY", "OPENAI_API_KEY"],
+          supports_oauth_account: false,
+        },
+        {
+          id: "qwen-code",
+          display_name: "Qwen Code",
+          short_label: "qwen",
+          single_cwd: true,
+          auth_modes: ["oauth", "api_key"],
+          api_key_envs: ["DASHSCOPE_API_KEY", "OPENAI_API_KEY"],
+          supports_oauth_account: false,
+        },
+      ],
       prereqs: {
         node: { available: true, path: "/usr/local/bin/node", version: "v22.0.0" },
         npm: { available: true, path: "/usr/local/bin/npm", version: "10.8.2" },

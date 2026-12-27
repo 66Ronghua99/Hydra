@@ -434,104 +434,51 @@ func (m *CLIInstallManager) buildCLIItemStatus(
 		Version:              probe.version,
 	}
 
-	if spec, ok := clidesc.LookupSpec(probe.cli); ok && spec.DocsURL != "" {
+	spec, ok := clidesc.LookupSpec(probe.cli)
+	if ok && spec.DocsURL != "" {
 		item.DocsURL = spec.DocsURL
 	}
 
 	isWin := m.goos == "windows"
-	switch probe.cli {
-	case "codex":
-		item.GuidedCommand = "npm install -g @openai/codex@latest"
-		if prereqs["npm"].Available {
-			item.InstallStrategy = "auto_package"
-			item.PackageManager = "npm"
-		} else {
-			item.InstallStrategy = "guided_copy"
-			item.InstallPrereqMissing = "npm"
-			item.InstallPrereqHint = "Install Node.js (includes npm) to enable one-click install"
-			item.InstallPrereqDocsURL = "https://nodejs.org"
-		}
-	case "omp":
-		item.GuidedCommand = "npm install -g @oh-my-pi/pi-coding-agent@latest"
-		if prereqs["npm"].Available {
-			item.InstallStrategy = "auto_package"
-			item.PackageManager = "npm"
-		} else {
-			item.InstallStrategy = "guided_copy"
-			item.InstallPrereqMissing = "npm"
-			item.InstallPrereqHint = "Install Node.js (includes npm) to enable one-click install"
-			item.InstallPrereqDocsURL = "https://nodejs.org"
-		}
-	case "kimi-code":
+	if ok {
+		r := spec.InstallRecipe
+		fallbackGuided := r.GuidedUnixCommand
 		if isWin {
-			item.GuidedCommand = "irm https://code.kimi.com/install.ps1 | iex"
-		} else {
-			item.GuidedCommand = "curl -L code.kimi.com/install.sh | bash"
+			fallbackGuided = r.GuidedWinCommand
 		}
-		if prereqs["uv"].Available {
-			item.InstallStrategy = "auto_package"
-			item.PackageManager = "uv"
-		} else {
+		if r.Tool == "" {
 			item.InstallStrategy = "guided_copy"
-			item.InstallPrereqMissing = "uv"
-			item.InstallPrereqHint = "Install uv to enable one-click install for kimi-code"
-			item.InstallPrereqDocsURL = "https://docs.astral.sh/uv/getting-started/installation/"
-		}
-	case "agy":
-		item.InstallStrategy = "guided_copy"
-		if isWin {
-			item.GuidedCommand = "irm https://antigravity.google/install.ps1 | iex"
+			item.GuidedCommand = fallbackGuided
 		} else {
-			item.GuidedCommand = "curl -fsSL https://antigravity.google/install.sh | bash"
-		}
-	case "opencode":
-		if prereqs["npm"].Available {
-			item.InstallStrategy = "auto_package"
-			item.PackageManager = "npm"
-			item.GuidedCommand = "npm install -g @opencode/cli@latest"
-		} else {
-			item.InstallStrategy = "guided_copy"
-			item.InstallPrereqMissing = "npm"
-			item.InstallPrereqHint = "Install Node.js (includes npm) to enable one-click install"
-			item.InstallPrereqDocsURL = "https://nodejs.org/"
-			if isWin {
-				item.GuidedCommand = "npm install -g @opencode/cli@latest"
-			} else {
-				item.GuidedCommand = "curl -fsSL https://opencode.ai/v2/install | bash"
+			toolOK := prereqs[r.Tool].Available
+			nodeOK := true
+			if r.MinNodeMajor > 0 {
+				major, parsed := parseNodeMajorVersion(prereqs["node"].Version)
+				nodeOK = prereqs["node"].Available && parsed && major >= r.MinNodeMajor
 			}
-		}
-	case "qwen-code":
-		item.GuidedCommand = "npm install -g @qwen-code/qwen-code@latest"
-		nodeMajor, nodeOK := parseNodeMajorVersion(prereqs["node"].Version)
-		node20OK := prereqs["node"].Available && nodeOK && nodeMajor >= 20
-		if prereqs["npm"].Available && node20OK {
-			item.InstallStrategy = "auto_package"
-			item.PackageManager = "npm"
-		} else {
-			item.InstallStrategy = "guided_copy"
-			item.InstallPrereqDocsURL = "https://nodejs.org/"
-			if !prereqs["npm"].Available {
-				item.InstallPrereqMissing = "npm"
-				item.InstallPrereqHint = "Install Node.js (>= 20, includes npm) to enable one-click install for qwen-code"
+			if toolOK && nodeOK {
+				item.InstallStrategy = "auto_package"
+				item.PackageManager = r.Tool
+				if r.GuidedPkgCommand != "" {
+					item.GuidedCommand = r.GuidedPkgCommand
+				} else {
+					item.GuidedCommand = fallbackGuided
+				}
 			} else {
-				item.InstallPrereqMissing = "node20"
-				item.InstallPrereqHint = "Upgrade Node.js to >= 20 to enable one-click install for qwen-code"
-			}
-		}
-	case "claude":
-		if prereqs["npm"].Available {
-			item.InstallStrategy = "auto_package"
-			item.PackageManager = "npm"
-			item.GuidedCommand = "npm install -g @anthropic-ai/claude-code@latest"
-		} else {
-			item.InstallStrategy = "guided_copy"
-			item.InstallPrereqMissing = "npm"
-			item.InstallPrereqHint = "Install Node.js (includes npm) to enable one-click install"
-			item.InstallPrereqDocsURL = "https://nodejs.org/"
-			if isWin {
-				item.GuidedCommand = "irm https://claude.ai/install.ps1 | iex"
-			} else {
-				item.GuidedCommand = "curl -fsSL https://claude.ai/install.sh | bash"
+				item.InstallStrategy = "guided_copy"
+				item.InstallPrereqDocsURL = r.PrereqDocsURL
+				if !toolOK {
+					item.InstallPrereqMissing = r.Tool
+					item.InstallPrereqHint = r.PrereqHint
+				} else {
+					item.InstallPrereqMissing = fmt.Sprintf("node%d", r.MinNodeMajor)
+					item.InstallPrereqHint = r.PrereqMinNodeHint
+				}
+				if r.AlwaysUsePkgGuidedCommand && r.GuidedPkgCommand != "" {
+					item.GuidedCommand = r.GuidedPkgCommand
+				} else {
+					item.GuidedCommand = fallbackGuided
+				}
 			}
 		}
 	}
@@ -578,49 +525,24 @@ func parseNodeMajorVersion(raw string) (int, bool) {
 	return major, true
 }
 
-func hardcodedInstallRecipe(cli string) (installRecipe, *protocol.RPCError) {
-	switch cli {
-	case "codex":
-		return installRecipe{
-			tool: "npm",
-			args: []string{"install", "-g", "@openai/codex@latest"},
-		}, nil
-	case "omp":
-		return installRecipe{
-			tool: "npm",
-			args: []string{"install", "-g", "@oh-my-pi/pi-coding-agent@latest"},
-		}, nil
-	case "kimi-code":
-		return installRecipe{
-			tool: "uv",
-			args: []string{"tool", "install", "--upgrade", "kimi-cli"},
-		}, nil
-	case "opencode":
-		return installRecipe{
-			tool: "npm",
-			args: []string{"install", "-g", "@opencode/cli@latest"},
-		}, nil
-	case "qwen-code":
-		return installRecipe{
-			tool:         "npm",
-			args:         []string{"install", "-g", "@qwen-code/qwen-code@latest"},
-			minNodeMajor: 20,
-		}, nil
-	case "claude":
-		return installRecipe{
-			tool: "npm",
-			args: []string{"install", "-g", "@anthropic-ai/claude-code@latest"},
-		}, nil
-	case "agy":
-		return installRecipe{}, &protocol.RPCError{
-			Code:    protocol.ErrNotSupported,
-			Message: "agy does not support automatic installation; use the guided install command",
-		}
-	default:
+func lookupInstallRecipe(cli string) (installRecipe, *protocol.RPCError) {
+	if !clidesc.IsSupportedCLI(cli) {
 		return installRecipe{}, &protocol.RPCError{
 			Code:    protocol.ErrBadRequest,
 			Message: fmt.Sprintf("unsupported cli %q", cli),
 		}
 	}
+	spec, _ := clidesc.LookupSpec(cli)
+	if spec.InstallRecipe.Tool == "" || len(spec.InstallRecipe.Args) == 0 {
+		return installRecipe{}, &protocol.RPCError{
+			Code:    protocol.ErrNotSupported,
+			Message: fmt.Sprintf("%s does not support automatic installation; use the guided install command", spec.ID),
+		}
+	}
+	return installRecipe{
+		tool:         spec.InstallRecipe.Tool,
+		args:         append([]string(nil), spec.InstallRecipe.Args...),
+		minNodeMajor: spec.InstallRecipe.MinNodeMajor,
+	}, nil
 }
 
