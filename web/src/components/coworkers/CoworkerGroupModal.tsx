@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowDown,
@@ -85,6 +85,14 @@ export function CoworkerGroupModal({
   const [charterOpen, setCharterOpen] = useState(Boolean(group?.default_charter?.trim()));
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const effectiveLeadId = useMemo(() => {
     if (!defaultLeadId) return "";
@@ -169,61 +177,76 @@ export function CoworkerGroupModal({
     setSubmitting(true);
     setError("");
 
-    if (isEdit && group) {
-      const payload: UpdateCoworkerGroupRequest = {
-        group_id: group.id,
+    try {
+      if (isEdit && group) {
+        const payload: UpdateCoworkerGroupRequest = {
+          group_id: group.id,
+          name: name.trim(),
+          description: description.trim(),
+          default_lead_id: effectiveLeadId,
+          default_charter: defaultCharter,
+          members,
+        };
+        const res = await dispatchSignedCoworkerAction<UpdateCoworkerGroupResponse>({
+          client,
+          vault,
+          machineId,
+          action: ActionUpdateCoworkerGroup,
+          payload,
+          onRequestUnlock,
+        });
+        if (!mountedRef.current) return;
+        if (res.locked) return;
+        if (!res.ok) {
+          setError(res.error ?? t("groups.errSave"));
+          return;
+        }
+        if (res.payload?.group) {
+          onSaved(res.payload.group);
+        }
+        onClose();
+        return;
+      }
+
+      const payload: CreateCoworkerGroupRequest = {
         name: name.trim(),
-        description: description.trim(),
-        default_lead_id: effectiveLeadId,
-        default_charter: defaultCharter,
+        description: description.trim() || undefined,
+        default_lead_id: effectiveLeadId || undefined,
+        default_charter: defaultCharter.trim() || undefined,
         members,
       };
-      const res = await dispatchSignedCoworkerAction<UpdateCoworkerGroupResponse>({
+      const res = await dispatchSignedCoworkerAction<CreateCoworkerGroupResponse>({
         client,
         vault,
         machineId,
-        action: ActionUpdateCoworkerGroup,
+        action: ActionCreateCoworkerGroup,
         payload,
         onRequestUnlock,
       });
-      setSubmitting(false);
+      if (!mountedRef.current) return;
       if (res.locked) return;
       if (!res.ok) {
-        setError(res.error ?? t("groups.errSave"));
+        setError(res.error ?? t("groups.errCreate"));
         return;
       }
       if (res.payload?.group) {
         onSaved(res.payload.group);
       }
       onClose();
-      return;
+    } catch (e) {
+      if (!mountedRef.current) return;
+      setError(
+        e instanceof Error
+          ? e.message
+          : isEdit
+            ? t("groups.errSave")
+            : t("groups.errCreate")
+      );
+    } finally {
+      if (mountedRef.current) {
+        setSubmitting(false);
+      }
     }
-
-    const payload: CreateCoworkerGroupRequest = {
-      name: name.trim(),
-      description: description.trim() || undefined,
-      default_lead_id: effectiveLeadId || undefined,
-      default_charter: defaultCharter.trim() || undefined,
-      members,
-    };
-    const res = await dispatchSignedCoworkerAction<CreateCoworkerGroupResponse>({
-      client,
-      vault,
-      machineId,
-      action: ActionCreateCoworkerGroup,
-      payload,
-      onRequestUnlock,
-    });
-    setSubmitting(false);
-    if (res.locked) return;
-    if (!res.ok) {
-      setError(res.error ?? t("groups.errCreate"));
-      return;
-    }
-    if (res.payload?.group) {
-      onSaved(res.payload.group);
-    }
-    onClose();
   };
 
   const nameRunes = runeLength(name.trim());

@@ -62,7 +62,16 @@ export function WorkroomGroupSyncModal({
   const [submitError, setSubmitError] = useState("");
 
   const reqSeqRef = useRef(0);
+  const mountedRef = useRef(true);
   const initialReportRef = useRef(initialReport);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      reqSeqRef.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     if (initialReportRef.current) {
@@ -80,7 +89,7 @@ export function WorkroomGroupSyncModal({
           ActionPreviewWorkroomGroupSync,
           { room_id: workroom.id, group_id: groupId }
         );
-        if (seq !== reqSeqRef.current) return;
+        if (!mountedRef.current || seq !== reqSeqRef.current) return;
         if (resp.error) {
           setLoadError(resp.error.message || t("groups.sync.errPreview"));
           return;
@@ -89,10 +98,10 @@ export function WorkroomGroupSyncModal({
           setReport(resp.payload.report);
         }
       } catch (e) {
-        if (seq !== reqSeqRef.current) return;
+        if (!mountedRef.current || seq !== reqSeqRef.current) return;
         setLoadError(e instanceof Error ? e.message : t("groups.sync.errPreview"));
       } finally {
-        if (seq === reqSeqRef.current) {
+        if (mountedRef.current && seq === reqSeqRef.current) {
           setLoading(false);
         }
       }
@@ -110,24 +119,33 @@ export function WorkroomGroupSyncModal({
       force_remove_running: applyRemovals && forceRemoveRunning,
       notify_lead: notifyLead,
     };
-    const res = await dispatchSignedCoworkerAction<SyncWorkroomGroupResponse>({
-      client,
-      vault,
-      machineId,
-      action: ActionSyncWorkroomGroup,
-      payload,
-      onRequestUnlock,
-    });
-    setSubmitting(false);
-    if (res.locked) return;
-    if (!res.ok) {
-      setSubmitError(res.error ?? t("groups.sync.errApply"));
-      return;
+    try {
+      const res = await dispatchSignedCoworkerAction<SyncWorkroomGroupResponse>({
+        client,
+        vault,
+        machineId,
+        action: ActionSyncWorkroomGroup,
+        payload,
+        onRequestUnlock,
+      });
+      if (!mountedRef.current) return;
+      if (res.locked) return;
+      if (!res.ok) {
+        setSubmitError(res.error ?? t("groups.sync.errApply"));
+        return;
+      }
+      if (res.payload?.workroom && res.payload.report) {
+        onSynced(res.payload.workroom, res.payload.report);
+      }
+      onClose();
+    } catch (e) {
+      if (!mountedRef.current) return;
+      setSubmitError(e instanceof Error ? e.message : t("groups.sync.errApply"));
+    } finally {
+      if (mountedRef.current) {
+        setSubmitting(false);
+      }
     }
-    if (res.payload?.workroom && res.payload.report) {
-      onSynced(res.payload.workroom, res.payload.report);
-    }
-    onClose();
   };
 
   const added = report?.added ?? [];

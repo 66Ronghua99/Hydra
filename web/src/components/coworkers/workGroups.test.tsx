@@ -20,6 +20,7 @@ import { I18nProvider, translate, type TranslateFn } from "../../i18n/index.js";
 import { dispatchCoworkersEventFrame } from "../../hooks/coworkersEventDispatch.js";
 import { fetchCoworkersSnapshot } from "../../hooks/coworkersDataFetchers.js";
 import { TeamRosterPanel } from "./TeamRosterPanel.js";
+import { CoworkerGroupModal } from "./CoworkerGroupModal.js";
 import { NewWorkroomModal, buildCreateWorkroomPayload } from "./NewWorkroomModal.js";
 import { WorkroomRightRail } from "./WorkroomRightRail.js";
 import { WorkroomGroupSyncModal } from "./WorkroomGroupSyncModal.js";
@@ -860,5 +861,98 @@ describe("TeamRosterPanel, NewWorkroomModal, WorkroomRightRail & WorkroomGroupSy
     expect(ActionCreateCoworkerGroup).toBe("create_coworker_group");
     expect(ActionPreviewWorkroomGroupSync).toBe("preview_workroom_group_sync");
     expect(ActionSyncWorkroomGroup).toBe("sync_workroom_group");
+  });
+
+  it("ignores late RPC responses after WorkroomGroupSyncModal or CoworkerGroupModal unmounts (Nit 1)", async () => {
+    let resolveSync!: (val: unknown) => void;
+    const syncClient = {
+      rpc: vi.fn(
+        () =>
+          new Promise((resolve) => {
+            resolveSync = resolve;
+          })
+      ),
+    } as unknown as HydraClient;
+    const onSynced = vi.fn();
+    const onCloseSync = vi.fn();
+
+    const syncTree = renderWithHarness(() =>
+      WorkroomGroupSyncModal({
+        client: syncClient,
+        vault: makeStubVault(),
+        machineId: "m-1",
+        workroom: sampleWorkroom,
+        groupId: "core-dev",
+        groupName: "Core Dev Squad",
+        initialReport: {
+          group_id: "core-dev",
+          group_name: "Core Dev Squad",
+          target_rev: 2,
+          added: ["swarm"],
+        },
+        onClose: onCloseSync,
+        onSynced,
+        onRequestUnlock: vi.fn(),
+      })
+    );
+    const syncBtn = findElements(
+      syncTree,
+      (el) => el.props["data-testid"] === "group-sync-confirm-btn"
+    )[0]!;
+    (syncBtn.props.onClick as () => void)();
+    await Promise.resolve();
+    // Unmount modal before RPC resolves (e.g. machine switch)
+    resetHarness();
+    resolveSync({
+      type: "rpc_response",
+      payload: {
+        ok: true,
+        workroom: sampleWorkroom,
+        report: { group_id: "core-dev", group_name: "Core Dev Squad", target_rev: 2 },
+      },
+    });
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    expect(onSynced).not.toHaveBeenCalled();
+    expect(onCloseSync).not.toHaveBeenCalled();
+
+    // Same guard for CoworkerGroupModal
+    let resolveSave!: (val: unknown) => void;
+    const groupClient = {
+      rpc: vi.fn(
+        () =>
+          new Promise((resolve) => {
+            resolveSave = resolve;
+          })
+      ),
+    } as unknown as HydraClient;
+    const onSaved = vi.fn();
+    const onCloseGroup = vi.fn();
+
+    const groupTree = renderWithHarness(() =>
+      CoworkerGroupModal({
+        client: groupClient,
+        vault: makeStubVault(),
+        machineId: "m-1",
+        coworkers: [cwLead, cwDev],
+        group: groupCore,
+        onClose: onCloseGroup,
+        onSaved,
+        onRequestUnlock: vi.fn(),
+      })
+    );
+    const saveBtn = findElements(
+      groupTree,
+      (el) => el.props["data-testid"] === "group-modal-submit-btn"
+    )[0]!;
+    (saveBtn.props.onClick as () => void)();
+    await Promise.resolve();
+    resetHarness();
+    resolveSave({
+      type: "rpc_response",
+      payload: { ok: true, group: groupCore },
+    });
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    expect(onSaved).not.toHaveBeenCalled();
+    expect(onCloseGroup).not.toHaveBeenCalled();
   });
 });
