@@ -97,6 +97,39 @@ func TestSupportedCLISpecsRegistryConsistency(t *testing.T) {
 			t.Fatalf("spec %q upstream = (%q, %q), want (%q, %q)", id, spec.UpstreamRegistry, spec.UpstreamPackage, want[0], want[1])
 		}
 	}
+
+	// InstallRecipe, ExtraWinHomeSubdirs, RequiresGitBashOnWindows & defensive copy checks.
+	kimiSpec, _ := LookupSpec("kimi-code")
+	if !kimiSpec.RequiresGitBashOnWindows || !reflect.DeepEqual(kimiSpec.ExtraWinHomeSubdirs, []string{".kimi-code/bin"}) {
+		t.Fatalf("unexpected kimi-code windows metadata: %+v", kimiSpec)
+	}
+	if kimiSpec.InstallRecipe.Tool != "uv" || !reflect.DeepEqual(kimiSpec.InstallRecipe.Args, []string{"tool", "install", "--upgrade", "kimi-cli"}) {
+		t.Fatalf("unexpected kimi-code install recipe: %+v", kimiSpec.InstallRecipe)
+	}
+	qwenSpec, _ := LookupSpec("qwen-code")
+	if qwenSpec.InstallRecipe.Tool != "npm" || qwenSpec.InstallRecipe.MinNodeMajor != 20 {
+		t.Fatalf("unexpected qwen-code install recipe: %+v", qwenSpec.InstallRecipe)
+	}
+	agySpec, _ := LookupSpec("agy")
+	if agySpec.InstallRecipe.Tool != "" || agySpec.InstallRecipe.GuidedUnixCommand == "" || agySpec.InstallRecipe.GuidedWinCommand == "" {
+		t.Fatalf("unexpected agy install recipe: %+v", agySpec.InstallRecipe)
+	}
+	opencodeSpec, _ := LookupSpec("opencode")
+	if !reflect.DeepEqual(opencodeSpec.ExtraWinHomeSubdirs, []string{".opencode/bin"}) {
+		t.Fatalf("unexpected opencode extra win subdirs: %v", opencodeSpec.ExtraWinHomeSubdirs)
+	}
+	claudeSpec, _ := LookupSpec("claude")
+	if !reflect.DeepEqual(claudeSpec.ExtraWinHomeSubdirs, []string{".local/bin"}) {
+		t.Fatalf("unexpected claude extra win subdirs: %v", claudeSpec.ExtraWinHomeSubdirs)
+	}
+
+	// Mutating returned slices must never mutate the global registry.
+	kimiSpec.ExtraWinHomeSubdirs[0] = "mutated"
+	kimiSpec.InstallRecipe.Args[0] = "mutated"
+	freshKimi, _ := LookupSpec("kimi-code")
+	if freshKimi.ExtraWinHomeSubdirs[0] != ".kimi-code/bin" || freshKimi.InstallRecipe.Args[0] != "tool" {
+		t.Fatalf("cloneCLISpec leaked mutable slices: %+v", freshKimi)
+	}
 }
 
 func TestAllowedAPIKeysAndLeastPrivilegeMatrix(t *testing.T) {

@@ -54,7 +54,7 @@ func main() {
 		log.Printf("warning: harden DLL search path: %v", err)
 	}
 	if len(os.Args) < 2 {
-		log.Fatalf("usage: agent-server <enroll|serve|mode|bot-trust|skills|runtime-broker|runtime|version> [flags]")
+		log.Fatalf("usage: agent-server <enroll|serve|mode|bot-trust|skills|cli-admin|runtime-broker|runtime|version> [flags]")
 	}
 	switch os.Args[1] {
 	case "enroll":
@@ -67,6 +67,8 @@ func main() {
 		runBotTrust(os.Args[2:])
 	case "skills":
 		runSkills(os.Args[2:])
+	case "cli-admin":
+		runCLIAdmin(os.Args[2:])
 	case "runtime-broker":
 		runRuntimeBroker(os.Args[2:])
 	case "runtime":
@@ -74,7 +76,7 @@ func main() {
 	case "version", "--version", "-version":
 		fmt.Println(version.Current().String())
 	default:
-		log.Fatalf("unknown subcommand %q (expected enroll, serve, mode, bot-trust, skills, runtime-broker, runtime, or version)", os.Args[1])
+		log.Fatalf("unknown subcommand %q (expected enroll, serve, mode, bot-trust, skills, cli-admin, runtime-broker, runtime, or version)", os.Args[1])
 	}
 }
 

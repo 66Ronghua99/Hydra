@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use serde::{Deserialize, Serialize};
 
 use crate::bundled_binaries::{inspect_bundled_binaries_readonly, StagedBinaryItem};
-use crate::cli_registry::{cli_spec_infos, CliSpecInfo, CLI_SPECS};
+use crate::cli_registry::{cli_spec_infos, CliSpecInfo};
 use crate::companion_state::{
     companion_prefs_path, derive_effective_mode_and_url_with_signals, read_companion_preferences,
     CompanionPreferences,
@@ -155,8 +155,8 @@ pub fn augmented_search_dirs() -> Vec<PathBuf> {
             push_win(PathBuf::from(raw).join("npm"));
         }
         if let Some(ref home_dir) = home {
-            for spec in CLI_SPECS {
-                for rel in spec.extra_win_home_subdirs {
+            for spec in cli_spec_infos() {
+                for rel in &spec.extra_win_home_subdirs {
                     let mut p = home_dir.clone();
                     for seg in rel.split('/') {
                         if !seg.is_empty() {
@@ -1004,8 +1004,8 @@ pub fn collect_environment_snapshot_with_manager(
             .collect()
     };
 
-    let coding_clis = detect_coding_clis(&search_dirs);
     let cli_specs = cli_spec_infos();
+    let coding_clis = detect_coding_clis_from_specs(&search_dirs, &cli_specs);
 
     let hub_unit_has_ts = env::var_os("HOME")
         .map(PathBuf::from)
@@ -1057,8 +1057,17 @@ pub fn collect_environment_snapshot_with_manager(
     })
 }
 
+#[cfg(test)]
 fn detect_coding_clis(search_dirs: &[PathBuf]) -> Vec<BinaryCheck> {
-    CLI_SPECS
+    let specs = cli_spec_infos();
+    detect_coding_clis_from_specs(search_dirs, &specs)
+}
+
+fn detect_coding_clis_from_specs(
+    search_dirs: &[PathBuf],
+    specs: &[CliSpecInfo],
+) -> Vec<BinaryCheck> {
+    specs
         .iter()
         .map(|spec| {
             let found = spec
@@ -1066,7 +1075,7 @@ fn detect_coding_clis(search_dirs: &[PathBuf]) -> Vec<BinaryCheck> {
                 .iter()
                 .find_map(|bin_name| find_in_dirs(search_dirs, bin_name));
             BinaryCheck {
-                id: spec.id.to_string(),
+                id: spec.id.clone(),
                 installed: found.is_some(),
                 path: found
                     .map(|p| p.to_string_lossy().into_owned())
