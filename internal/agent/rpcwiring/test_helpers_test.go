@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
-	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/cliadmin"
 	"github.com/66Ronghua99/Hydra/internal/agent/client"
@@ -113,8 +112,4 @@ func (t *testTunnelClient) SetClaudeProfilesStore(st ClaudeProfilesService, recy
 	t.Dispatcher.claudeProfiles = st
 	t.Dispatcher.claudeRecycleIdle = recycle
 	t.Dispatcher.mu.Unlock()
-}
-
-func (t *testTunnelClient) setRPCTimeoutOverride(d time.Duration) {
-	t.TunnelClient.SetRPCTimeoutOverride(d)
 }
