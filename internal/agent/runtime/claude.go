@@ -608,6 +608,10 @@ func (d *ClaudeDriver) SendPrompt(ctx context.Context, sessionID string, input P
 		d.mu.Unlock()
 		return err
 	}
+	if d.baseCtx.Err() != nil {
+		d.mu.Unlock()
+		return fmt.Errorf("claude driver is shutting down")
+	}
 
 	var staleProc *claudeProcess
 	if needRespawn && sess.proc != nil {
@@ -616,6 +620,7 @@ func (d *ClaudeDriver) SendPrompt(ctx context.Context, sessionID string, input P
 	}
 
 	proc := sess.proc
+	spawnedNew := false
 	var spawnArgs []string
 	var spawnBin, spawnDir string
 	if proc == nil {
@@ -628,23 +633,10 @@ func (d *ClaudeDriver) SendPrompt(ctx context.Context, sessionID string, input P
 		spawnBin = d.resolveBinary(sess.policy)
 		spawnDir = sess.projectPath
 	}
-	d.mu.Unlock()
 
-	if staleProc != nil {
-		stopClaudeProcessGracefully(staleProc, time.Second)
-	}
-
-	if proc == nil {
-		var err error
-		proc, err = d.spawnSessionProcess(sess, spawnBin, spawnArgs, spawnDir)
-		if err != nil {
-			return err
-		}
-	}
-
-	d.mu.Lock()
-	sess.proc = proc
-	sess.hasStartedOnDisk = true
+	// Atomically claim the active turn slot under d.mu BEFORE unlocking so
+	// concurrent SendPrompt calls immediately fail with ERR_SESSION_BUSY and
+	// never spawn duplicate claude child processes.
 	sess.turnActive = true
 	sess.turnSeq++
 	turnID := fmt.Sprintf("claude-%s-%d", sess.sessionID, sess.turnSeq)
@@ -656,6 +648,40 @@ func (d *ClaudeDriver) SendPrompt(ctx context.Context, sessionID string, input P
 	sess.circuitBrokenReason = ""
 	sess.denyStreak = 0
 	sess.lastUsedAt = time.Now()
+	d.mu.Unlock()
+
+	if staleProc != nil {
+		stopClaudeProcessGracefully(staleProc, time.Second)
+	}
+
+	if proc == nil {
+		var err error
+		proc, err = d.spawnSessionProcess(sess, spawnBin, spawnArgs, spawnDir)
+		if err != nil {
+			d.mu.Lock()
+			sess.turnActive = false
+			d.mu.Unlock()
+			return err
+		}
+		spawnedNew = true
+	}
+
+	d.mu.Lock()
+	if d.sessions[sessionID] != sess || d.baseCtx.Err() != nil || sess.cancelRequested {
+		wasCancelled := sess.cancelRequested
+		sess.turnActive = false
+		sess.cancelRequested = false
+		d.mu.Unlock()
+		if spawnedNew && proc != nil {
+			stopClaudeProcessGracefully(proc, 500*time.Millisecond)
+		}
+		if wasCancelled {
+			return context.Canceled
+		}
+		return fmt.Errorf("claude: session %q closed while starting turn", sessionID)
+	}
+	sess.proc = proc
+	sess.hasStartedOnDisk = true
 	sess.config = buildClaudeConfigState(sess)
 	cb := d.cb
 	d.mu.Unlock()
@@ -738,7 +764,7 @@ func (d *ClaudeDriver) spawnSessionProcess(sess *claudeSession, bin string, args
 		return nil, err
 	}
 	cmd.Dir = dir
-	cmd.Env = procutil.MergeEnv(os.Environ(), d.spawnEnv())
+	cmd.Env = buildClaudeChildEnv(os.Environ(), d.spawnEnv())
 	procutil.ConfigureProcessGroup(cmd)
 
 	stdin, err := cmd.StdinPipe()
@@ -1442,6 +1468,7 @@ func (d *ClaudeDriver) CancelTurn(ctx context.Context, sessionID string) error {
 	deadline := time.Now().Add(grace)
 	ticker := time.NewTicker(25 * time.Millisecond)
 	defer ticker.Stop()
+waitLoop:
 	for time.Now().Before(deadline) {
 		d.mu.Lock()
 		active := sess.turnActive
@@ -1453,7 +1480,7 @@ func (d *ClaudeDriver) CancelTurn(ctx context.Context, sessionID string) error {
 		case <-proc.done:
 			return nil
 		case <-ctx.Done():
-			break
+			break waitLoop
 		case <-ticker.C:
 		}
 	}
@@ -1564,8 +1591,11 @@ func (d *ClaudeDriver) CloseSession(_ context.Context, sessionID string) error {
 	if sess != nil {
 		proc = sess.proc
 		sess.proc = nil
-		for _, pend := range sess.pending {
-			close(pend.ch)
+		for id, pend := range sess.pending {
+			select {
+			case pend.ch <- InteractionResponse{InteractionID: id, Decision: "reject"}:
+			default:
+			}
 		}
 		sess.pending = nil
 	}
@@ -1688,8 +1718,11 @@ func (d *ClaudeDriver) Shutdown(_ context.Context) error {
 			procs = append(procs, sess.proc)
 			sess.proc = nil
 		}
-		for _, pend := range sess.pending {
-			close(pend.ch)
+		for id, pend := range sess.pending {
+			select {
+			case pend.ch <- InteractionResponse{InteractionID: id, Decision: "reject"}:
+			default:
+			}
 		}
 		sess.pending = nil
 	}
@@ -1702,4 +1735,45 @@ func (d *ClaudeDriver) Shutdown(_ context.Context) error {
 	d.baseCancel()
 	d.wg.Wait()
 	return nil
+}
+
+var claudeProfileEnvKeys = map[string]struct{}{
+	"ANTHROPIC_BASE_URL":                       {},
+	"ANTHROPIC_AUTH_TOKEN":                     {},
+	"ANTHROPIC_API_KEY":                        {},
+	"ANTHROPIC_MODEL":                          {},
+	"ANTHROPIC_DEFAULT_SONNET_MODEL":           {},
+	"ANTHROPIC_DEFAULT_OPUS_MODEL":             {},
+	"ANTHROPIC_DEFAULT_HAIKU_MODEL":            {},
+	"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": {},
+}
+
+// buildClaudeChildEnv constructs the environment for a spawned claude child process.
+// Whenever a non-official provider profile is active (signaled by ANTHROPIC_BASE_URL in extraEnv),
+// all 8 Anthropic/Claude credential and model variables are stripped from the inherited host
+// environment before merging extraEnv so host ANTHROPIC_API_KEY can never leak to third-party endpoints.
+func buildClaudeChildEnv(hostEnv, extraEnv []string) []string {
+	hasCustomBaseURL := false
+	for _, kv := range extraEnv {
+		if idx := strings.IndexByte(kv, '='); idx > 0 {
+			if strings.EqualFold(kv[:idx], "ANTHROPIC_BASE_URL") && strings.TrimSpace(kv[idx+1:]) != "" {
+				hasCustomBaseURL = true
+				break
+			}
+		}
+	}
+	baseEnv := hostEnv
+	if hasCustomBaseURL {
+		filtered := make([]string, 0, len(hostEnv))
+		for _, kv := range hostEnv {
+			if idx := strings.IndexByte(kv, '='); idx > 0 {
+				if _, strip := claudeProfileEnvKeys[strings.ToUpper(kv[:idx])]; strip {
+					continue
+				}
+			}
+			filtered = append(filtered, kv)
+		}
+		baseEnv = filtered
+	}
+	return procutil.MergeEnv(baseEnv, extraEnv)
 }

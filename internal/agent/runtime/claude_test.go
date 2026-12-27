@@ -289,3 +289,239 @@ done
 		t.Fatalf("unexpected AskUserQuestion interaction: %+v", qItem)
 	}
 }
+
+func TestClaudeDriverHostEnvIsolationWhenThirdPartyProfileActive(t *testing.T) {
+	// Pure unit verification of buildClaudeChildEnv (runs on all OSes including Windows).
+	hostEnv := []string{
+		"PATH=/usr/bin",
+		"ANTHROPIC_API_KEY=sk-host-official-secret",
+		"ANTHROPIC_BASE_URL=https://stale.host.example",
+		"ANTHROPIC_MODEL=claude-old-host",
+		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=0",
+	}
+	thirdPartyExtra := []string{
+		"ANTHROPIC_BASE_URL=https://api.minimaxi.com/anthropic",
+		"ANTHROPIC_AUTH_TOKEN=sk-mm-profile-token-9999",
+		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
+	}
+	childThirdParty := buildClaudeChildEnv(hostEnv, thirdPartyExtra)
+	for _, kv := range childThirdParty {
+		if strings.HasPrefix(strings.ToUpper(kv), "ANTHROPIC_API_KEY=") {
+			t.Fatalf("host ANTHROPIC_API_KEY leaked into third-party profile child env: %v", childThirdParty)
+		}
+		if strings.HasPrefix(strings.ToUpper(kv), "ANTHROPIC_MODEL=") {
+			t.Fatalf("stale host ANTHROPIC_MODEL leaked into third-party profile child env: %v", childThirdParty)
+		}
+	}
+	// Official profile (no ANTHROPIC_BASE_URL in extra) preserves host ANTHROPIC_API_KEY.
+	childOfficial := buildClaudeChildEnv([]string{"PATH=/usr/bin", "ANTHROPIC_API_KEY=sk-host-official-secret"}, nil)
+	foundHostKey := false
+	for _, kv := range childOfficial {
+		if kv == "ANTHROPIC_API_KEY=sk-host-official-secret" {
+			foundHostKey = true
+		}
+	}
+	if !foundHostKey {
+		t.Fatalf("official profile must preserve host ANTHROPIC_API_KEY, got %v", childOfficial)
+	}
+
+	if goruntime.GOOS == "windows" {
+		return
+	}
+
+	// End-to-end spawn verification with t.Setenv("ANTHROPIC_API_KEY", ...).
+	t.Setenv("ANTHROPIC_API_KEY", "sk-host-official-secret")
+	t.Setenv("ANTHROPIC_MODEL", "claude-host-leaked-model")
+
+	tmp := t.TempDir()
+	projDir := filepath.Join(tmp, "proj")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	envDumpFile := filepath.Join(tmp, "child-env.txt")
+	fakeBin := writeFakeClaudeScript(t, tmp, `
+env > "`+envDumpFile+`"
+while IFS= read -r _; do
+  echo '{"type":"result","subtype":"success","is_error":false,"result":"ok"}'
+done
+`)
+
+	drv := NewClaudeDriver(ClaudeDriverOptions{
+		DefaultBinary: fakeBin,
+		EnvProvider: func() []string {
+			return append([]string(nil), thirdPartyExtra...)
+		},
+	})
+	defer func() { _ = drv.Shutdown(context.Background()) }()
+
+	done := make(chan protocol.TurnOutcome, 1)
+	drv.SetCallbacks(DriverCallbacks{
+		OnTurnFinished: func(_ SessionKey, o protocol.TurnOutcome) { done <- o },
+	})
+
+	policy := config.CLIPolicy{BinaryPath: fakeBin}
+	snap, err := drv.OpenSession(context.Background(), OpenSessionRequest{
+		AgentType:   "claude",
+		ProjectPath: projDir,
+		CreateNew:   true,
+		Policy:      policy,
+	})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	if err := drv.SendPrompt(context.Background(), snap.SessionID, PromptInput{Text: "hi"}, nil, policy); err != nil {
+		t.Fatalf("SendPrompt: %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for turn")
+	}
+
+	dumpedBytes, err := os.ReadFile(envDumpFile)
+	if err != nil {
+		t.Fatalf("read child env dump: %v", err)
+	}
+	dumped := string(dumpedBytes)
+	if strings.Contains(dumped, "ANTHROPIC_API_KEY=") || strings.Contains(dumped, "sk-host-official-secret") {
+		t.Fatalf("host ANTHROPIC_API_KEY leaked into spawned child process:\n%s", dumped)
+	}
+	if strings.Contains(dumped, "claude-host-leaked-model") {
+		t.Fatalf("host ANTHROPIC_MODEL leaked into spawned child process:\n%s", dumped)
+	}
+	if !strings.Contains(dumped, "ANTHROPIC_BASE_URL=https://api.minimaxi.com/anthropic") ||
+		!strings.Contains(dumped, "ANTHROPIC_AUTH_TOKEN=sk-mm-profile-token-9999") {
+		t.Fatalf("expected active profile env vars in child process:\n%s", dumped)
+	}
+}
+
+func TestClaudeDriverConcurrencySendPromptBusyAndRespondVsCloseNoPanic(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("unix shell fake claude concurrency test")
+	}
+
+	tmp := t.TempDir()
+	projDir := filepath.Join(tmp, "proj")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	spawnCountFile := filepath.Join(tmp, "spawns.log")
+	fakeBin := writeFakeClaudeScript(t, tmp, `
+echo "spawn" >> "`+spawnCountFile+`"
+while IFS= read -r _; do
+  echo '{"type":"control_request","request_id":"req-race-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"echo 1"}}}'
+  IFS= read -r _ || exit 0
+  echo '{"type":"result","subtype":"success","is_error":false,"result":"done"}'
+done
+`)
+
+	drv := NewClaudeDriver(ClaudeDriverOptions{
+		DefaultBinary: fakeBin,
+		CancelGrace:   200 * time.Millisecond,
+	})
+	defer func() { _ = drv.Shutdown(context.Background()) }()
+
+	interactions := make(chan protocol.PendingInteraction, 8)
+	drv.SetCallbacks(DriverCallbacks{
+		OnInteractionRequested: func(_ SessionKey, item protocol.PendingInteraction) {
+			interactions <- item
+		},
+	})
+
+	policy := config.CLIPolicy{BinaryPath: fakeBin}
+	snap, err := drv.OpenSession(context.Background(), OpenSessionRequest{
+		AgentType:   "claude",
+		ProjectPath: projDir,
+		CreateNew:   true,
+		Policy:      policy,
+	})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+
+	// 1. Concurrent SendPrompt calls on the same session: exactly one succeeds, the other gets ERR_SESSION_BUSY, and only 1 process spawns.
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i := 0; i < 2; i++ {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = drv.SendPrompt(context.Background(), snap.SessionID, PromptInput{Text: "race-prompt"}, nil, policy)
+		}()
+	}
+	wg.Wait()
+
+	okCount := 0
+	busyCount := 0
+	for _, e := range errs {
+		if e == nil {
+			okCount++
+			continue
+		}
+		var rpcErr *protocol.RPCError
+		if errors.As(e, &rpcErr) && rpcErr.Code == protocol.ErrSessionBusy {
+			busyCount++
+		} else {
+			t.Fatalf("unexpected concurrent SendPrompt error: %v", e)
+		}
+	}
+	if okCount != 1 || busyCount != 1 {
+		t.Fatalf("expected 1 ok and 1 ERR_SESSION_BUSY, got ok=%d busy=%d errs=%v", okCount, busyCount, errs)
+	}
+
+	// 2. Concurrent RespondInteraction vs CloseSession must NEVER panic (no send on closed channel).
+	var item protocol.PendingInteraction
+	select {
+	case item = <-interactions:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for interaction")
+	}
+
+	var closeWG sync.WaitGroup
+	closeWG.Add(2)
+	go func() {
+		defer closeWG.Done()
+		_ = drv.RespondInteraction(context.Background(), snap.SessionID, InteractionResponse{
+			InteractionID: item.InteractionID,
+			Decision:      "allow_once",
+		})
+	}()
+	go func() {
+		defer closeWG.Done()
+		_ = drv.CloseSession(context.Background(), snap.SessionID)
+	}()
+	closeWG.Wait()
+
+	// Verify only 1 process was ever spawned.
+	spawnData, _ := os.ReadFile(spawnCountFile)
+	if lines := strings.Fields(string(spawnData)); len(lines) != 1 {
+		t.Fatalf("expected exactly 1 spawned process, got %d (%q)", len(lines), string(spawnData))
+	}
+
+	// 3. CancelTurn with an already-cancelled ctx exits waitLoop promptly without spinning.
+	snap2, err := drv.OpenSession(context.Background(), OpenSessionRequest{
+		AgentType:   "claude",
+		ProjectPath: projDir,
+		CreateNew:   true,
+		Policy:      policy,
+	})
+	if err != nil {
+		t.Fatalf("OpenSession 2: %v", err)
+	}
+	if err := drv.SendPrompt(context.Background(), snap2.SessionID, PromptInput{Text: "cancel-ctx"}, nil, policy); err != nil {
+		t.Fatalf("SendPrompt 2: %v", err)
+	}
+	select {
+	case <-interactions:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for interaction 2")
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	_ = drv.CancelTurn(canceledCtx, snap2.SessionID)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("CancelTurn with cancelled ctx took too long (%v); waitLoop may have spun", elapsed)
+	}
+}
