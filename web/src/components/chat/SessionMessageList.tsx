@@ -564,6 +564,7 @@ function SessionMessageListInner({
     <div className="relative flex-1 min-h-0">
       <div
         ref={scrollContainerRef}
+        data-testid="session-message-timeline"
         onScroll={onScroll}
         onWheel={onUserScrollInterrupt}
         onTouchMove={onUserScrollInterrupt}

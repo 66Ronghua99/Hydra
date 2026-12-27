@@ -304,4 +304,177 @@ test.describe("Mobile Space Budget Gate (Phase 1 — 10-Member Stress Workroom +
 
     expect(pageErrors, `Unexpected page errors: ${pageErrors.join("; ")}`).toEqual([]);
   });
+
+  test("Coding Session Phase 2 mobile budget: >=70% (390×844), >=48% (390×480 keyboard), single-row <=34px config trigger (0 right clipping), unified config sheet, >=40px + sheet with native <label> + sr-only input, 16px <=48px textarea, and EN/zh-CN zero raw keys", async ({
+    page,
+    qaEnv,
+  }) => {
+    test.setTimeout(150_000);
+
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => {
+      pageErrors.push(err.message);
+    });
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await loginAndUnlock(page, qaEnv);
+    await setMachineMode(page, "control");
+
+    // 1. Create a native Coding Session on mobile
+    await page.getByTestId("mobile-nav-workspace").click();
+    await page.getByRole("button", { name: /^New( Session)?$/i }).first().click();
+    const newSessionDialog = page.getByRole("dialog", { name: "New Session" });
+    await expect(newSessionDialog).toBeVisible();
+    await newSessionDialog.getByLabel("CLI Agent").selectOption("agy");
+    await newSessionDialog.locator("#hydra-project-path-input").fill(qaEnv.repoDir);
+    await newSessionDialog
+      .locator("textarea")
+      .fill("Phase 2 mobile coding session space budget baseline [delay:20]");
+    await newSessionDialog.getByRole("button", { name: "Create Session" }).click();
+    await expect(newSessionDialog).toBeHidden({ timeout: 15_000 });
+
+    await expect(
+      page.getByText(/FAKE_ACP_REPLY:.*Phase 2 mobile coding session space budget baseline/)
+    ).toBeVisible({ timeout: 25_000 });
+
+    // =========================================================================
+    // 2. 390×844 Static Budget: message list >= 70% (>= 590px), config trigger
+    //    <= 34px with 0 right-edge clipping, textarea >= 16px & <= 48px empty
+    // =========================================================================
+    const timeline = page.getByTestId("session-message-timeline");
+    const configTrigger = page.getByTestId("mobile-session-config-trigger");
+    const plusBtn = page.getByTestId("mobile-session-plus-btn");
+    const textarea = page.locator("textarea:visible").last();
+
+    const timelineBox844 = await mustBox(timeline, "session-message-timeline (390×844)");
+    expect(
+      timelineBox844.height,
+      `390×844 Coding Session timeline (${timelineBox844.height}px) must be >= 590px (>= 70%)`
+    ).toBeGreaterThanOrEqual(590);
+
+    const configTriggerBox = await mustBox(configTrigger, "mobile-session-config-trigger (390×844)");
+    expect(
+      configTriggerBox.height,
+      `mobile-session-config-trigger height (${configTriggerBox.height}px) must be <= 34px`
+    ).toBeLessThanOrEqual(34);
+    expect(
+      configTriggerBox.x + configTriggerBox.width,
+      "mobile-session-config-trigger must not clip past right edge of 390px viewport"
+    ).toBeLessThanOrEqual(390 + 0.5);
+
+    const plusBtnBox = await mustBox(plusBtn, "mobile-session-plus-btn (390×844)");
+    expect(plusBtnBox.width, "+ button width must be >= 40px").toBeGreaterThanOrEqual(40);
+    expect(plusBtnBox.height, "+ button height must be >= 40px").toBeGreaterThanOrEqual(40);
+
+    const textareaBox844 = await mustBox(textarea, "session textarea (390×844)");
+    expect(
+      textareaBox844.height,
+      `Empty mobile session textarea height (${textareaBox844.height}px) must be <= 48px`
+    ).toBeLessThanOrEqual(48);
+    const fontSizePx = await textarea.evaluate((el) =>
+      parseFloat(window.getComputedStyle(el).fontSize)
+    );
+    expect(
+      fontSizePx,
+      `Mobile session textarea fontSize (${fontSizePx}px) must be >= 16px`
+    ).toBeGreaterThanOrEqual(16);
+    await expectZeroHorizontalOverflow(page, "390×844 Coding Session (EN)");
+
+    // =========================================================================
+    // 3. Unified Config BottomSheet: Permission (full-access policy disabled),
+    //    Plan toggle, Model, Reasoning Effort
+    // =========================================================================
+    await configTrigger.click();
+    const configSheet = page.getByTestId("mobile-session-config-sheet");
+    await expect(configSheet).toBeVisible();
+    await expect(configSheet.getByTestId("permission-option-read-only")).toBeEnabled();
+    await expect(configSheet.getByTestId("permission-option-default")).toBeEnabled();
+    await expect(configSheet.getByTestId("permission-option-workspace-write")).toBeEnabled();
+    await expect(configSheet.getByTestId("permission-option-full-access")).toBeDisabled();
+
+    const planToggle = configSheet.getByTestId("composer-plan-toggle");
+    await expect(planToggle).toBeVisible();
+    await planToggle.click();
+    await expect(planToggle).toHaveAttribute("aria-pressed", "true", { timeout: 10_000 });
+    await page.keyboard.press("Escape");
+    await expect(configSheet).toBeHidden();
+    await expect(page.getByTestId("mobile-session-plan-badge")).toBeVisible();
+
+    // =========================================================================
+    // 4. `+` Actions BottomSheet: native <label htmlFor> + sr-only <input>
+    // =========================================================================
+    const fileInput = page.getByTestId("session-image-input");
+    const fileInputMeta = await fileInput.evaluate((el) => ({
+      id: el.id,
+      display: window.getComputedStyle(el).display,
+    }));
+    expect(fileInputMeta.id.length).toBeGreaterThan(0);
+    expect(fileInputMeta.display).not.toBe("none");
+
+    await plusBtn.click();
+    const actionsSheet = page.getByTestId("mobile-session-actions-sheet");
+    await expect(actionsSheet).toBeVisible();
+    const attachImgLabel = actionsSheet.getByTestId("mobile-session-attach-image-label");
+    await expect(attachImgLabel).toBeVisible();
+    const labelMeta = await attachImgLabel.evaluate((el) => ({
+      tagName: el.tagName,
+      htmlFor: (el as HTMLLabelElement).htmlFor,
+    }));
+    expect(labelMeta.tagName).toBe("LABEL");
+    expect(labelMeta.htmlFor).toBe(fileInputMeta.id);
+
+    await expect(actionsSheet.getByTestId("mobile-session-attach-file-btn")).toBeVisible();
+    await expect(actionsSheet.getByTestId("mobile-session-slash-btn")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(actionsSheet).toBeHidden();
+
+    // =========================================================================
+    // 5. 390×480 Keyboard-Open Budget: message list >= 48% (>= 230px)
+    // =========================================================================
+    await page.setViewportSize({ width: 390, height: 480 });
+    await textarea.click();
+    const timelineBox480 = await mustBox(timeline, "session-message-timeline (390×480 keyboard)");
+    expect(
+      timelineBox480.height,
+      `390×480 Coding Session timeline (${timelineBox480.height}px) must be >= 230px (>= 48%)`
+    ).toBeGreaterThanOrEqual(230);
+
+    const textareaBox480 = await mustBox(textarea, "session textarea (390×480)");
+    const submitBox480 = await mustBox(
+      page.getByTestId("composer-submit-button"),
+      "composer-submit-button (390×480)"
+    );
+    expect(textareaBox480.y + textareaBox480.height).toBeLessThanOrEqual(480);
+    expect(submitBox480.y + submitBox480.height).toBeLessThanOrEqual(480);
+    await expectZeroHorizontalOverflow(page, "390×480 Coding Session keyboard (EN)");
+
+    // =========================================================================
+    // 6. Bilingual EN & zh-CN zero raw keys + 0 pageerror
+    // =========================================================================
+    const bodyTextEn = await page.locator("body").innerText();
+    expect(bodyTextEn).not.toContain("chat.controls.mobile");
+    expect(bodyTextEn).not.toContain("chat.composer.mobile");
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.evaluate(() => {
+      window.localStorage.setItem("hydra.locale", "zh-CN");
+    });
+    await page.reload();
+    await expect(page.getByTestId("mobile-nav-workspace")).toBeVisible({ timeout: 15_000 });
+    await page.getByTestId("mobile-nav-workspace").click();
+    const expandRepoZh = page.getByRole("button", { name: /Expand demo-repo|展开 demo-repo/i }).first();
+    if (await expandRepoZh.isVisible({ timeout: 2_000 }).catch(() => false)) {
+      await expandRepoZh.click();
+    }
+    await page.getByText("Phase 2 mobile coding session space budget baseline").first().click();
+
+    await expect(page.getByTestId("mobile-session-config-trigger")).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByTestId("mobile-session-plus-btn")).toBeVisible();
+    await expectZeroHorizontalOverflow(page, "390×844 Coding Session (zh-CN)");
+    const bodyTextZh = await page.locator("body").innerText();
+    expect(bodyTextZh).not.toContain("chat.controls.mobile");
+    expect(bodyTextZh).not.toContain("chat.composer.mobile");
+
+    expect(pageErrors, `Unexpected page errors: ${pageErrors.join("; ")}`).toEqual([]);
+  });
 });
