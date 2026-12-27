@@ -1,0 +1,311 @@
+name: CLI Compatibility Watch
+
+on:
+  schedule:
+    # Daily at 02:00 UTC (10:00 CST)
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      cli:
+        description: "Optional CLI ID to check (default: all public CLIs)"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - codex
+          - omp
+          - kimi-code
+          - opencode
+          - qwen-code
+          - claude
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cli-compat-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    name: Upstream CLI Protocol Compatibility Sentinel
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Validate workflow input
+        id: validate
+        env:
+          INPUT_CLI: ${{ inputs.cli || 'all' }}
+        run: |
+          set -euo pipefail
+          case "${INPUT_CLI}" in
+            all|codex|omp|kimi-code|opencode|qwen-code|claude)
+              echo "selected_cli=${INPUT_CLI}" >> "${GITHUB_OUTPUT}"
+              ;;
+            *)
+              echo "Invalid cli input: ${INPUT_CLI}" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Run sentinel self-tests (zero external network)
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+        run: node --test scripts/cli-compat-probe.test.mjs
+
+      - name: Install latest public CLIs in isolated RUNNER_TEMP
+        env:
+          SELECTED_CLI: ${{ steps.validate.outputs.selected_cli }}
+        run: |
+          set -euo pipefail
+          SENTINEL_DIR="${RUNNER_TEMP}/cli-sentinel"
+          INSTALL_HOME="${SENTINEL_DIR}/install-home"
+          mkdir -p "${SENTINEL_DIR}/npm" "${SENTINEL_DIR}/uv-tools" "${SENTINEL_DIR}/uv-bin" "${INSTALL_HOME}"
+
+          node --input-type=module - "${SELECTED_CLI}" "${SENTINEL_DIR}" "${INSTALL_HOME}" <<'NODEEOF'
+          import { execFileSync } from "node:child_process";
+          import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+          import path from "node:path";
+
+          const [selectedCli, sentinelDir, installHome] = process.argv.slice(2);
+          const baseline = JSON.parse(readFileSync("scripts/cli-compat-baseline.json", "utf8"));
+          const targets = selectedCli === "all" ? Object.keys(baseline.clis) : [selectedCli];
+
+          const baseEnv = {
+            PATH: process.env.PATH || "",
+            HOME: installHome,
+            TMPDIR: path.join(sentinelDir, "tmp"),
+            XDG_CACHE_HOME: path.join(installHome, ".cache"),
+            XDG_CONFIG_HOME: path.join(installHome, ".config"),
+            XDG_DATA_HOME: path.join(installHome, ".local", "share"),
+            CI: "1",
+            NO_COLOR: "1",
+            HYDRA_NO_SERVICE_CTL: "1",
+          };
+          mkdirSync(baseEnv.TMPDIR, { recursive: true });
+
+          const binMap = {};
+          const installErrors = {};
+
+          const needsPyPI = targets.some((id) => baseline.clis[id]?.registry === "pypi");
+          let uvBin = "";
+          if (needsPyPI) {
+            const venvDir = path.join(sentinelDir, "venv");
+            try {
+              execFileSync("python3", ["-m", "venv", venvDir], { env: baseEnv, stdio: "inherit", timeout: 120_000 });
+              execFileSync(path.join(venvDir, "bin", "pip"), ["install", "--no-cache-dir", "uv"], {
+                env: baseEnv,
+                stdio: "inherit",
+                timeout: 180_000,
+              });
+              uvBin = path.join(venvDir, "bin", "uv");
+            } catch (err) {
+              uvBin = "";
+              for (const id of targets) {
+                if (baseline.clis[id]?.registry === "pypi") {
+                  installErrors[id] = `Failed to bootstrap uv in isolated venv: ${err.message}`;
+                }
+              }
+            }
+          }
+
+          for (const id of targets) {
+            const spec = baseline.clis[id];
+            if (!spec || installErrors[id]) continue;
+            console.log(`==> Installing ${id} (${spec.registry}: ${spec.package}@latest)`);
+            try {
+              if (spec.registry === "npm") {
+                const prefixDir = path.join(sentinelDir, "npm", id);
+                mkdirSync(prefixDir, { recursive: true });
+                execFileSync(
+                  "npm",
+                  ["install", "--no-audit", "--no-fund", "--prefix", prefixDir, `${spec.package}@latest`],
+                  { env: baseEnv, stdio: "inherit", timeout: 300_000 },
+                );
+                const binPath = path.join(prefixDir, "node_modules", ".bin", spec.binary);
+                if (!existsSync(binPath)) {
+                  throw new Error(`Expected npm binary not found: ${spec.binary}`);
+                }
+                binMap[id] = binPath;
+              } else if (spec.registry === "pypi") {
+                const uvBinDir = path.join(sentinelDir, "uv-bin");
+                const uvToolDir = path.join(sentinelDir, "uv-tools");
+                execFileSync(
+                  uvBin,
+                  ["tool", "install", "--force", spec.package],
+                  {
+                    env: { ...baseEnv, UV_TOOL_DIR: uvToolDir, UV_TOOL_BIN_DIR: uvBinDir },
+                    stdio: "inherit",
+                    timeout: 300_000,
+                  },
+                );
+                const binPath = path.join(uvBinDir, spec.binary);
+                if (!existsSync(binPath)) {
+                  throw new Error(`Expected uv tool binary not found: ${spec.binary}`);
+                }
+                binMap[id] = binPath;
+              }
+            } catch (err) {
+              console.error(`Install failed for ${id}: ${err.message}`);
+              installErrors[id] = `Install failed: ${err.message}`;
+            }
+          }
+
+          writeFileSync(path.join(sentinelDir, "bin-map.json"), JSON.stringify(binMap, null, 2));
+          writeFileSync(path.join(sentinelDir, "install-errors.json"), JSON.stringify(installErrors, null, 2));
+          NODEEOF
+
+      - name: Run 3-stage keyless compatibility probe
+        id: probe
+        env:
+          SELECTED_CLI: ${{ steps.validate.outputs.selected_cli }}
+          HYDRA_NO_SERVICE_CTL: "1"
+          HYDRA_CLI_COMPAT_RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+        run: |
+          set -euo pipefail
+          SENTINEL_DIR="${RUNNER_TEMP}/cli-sentinel"
+          REPORT_DIR="${SENTINEL_DIR}/report"
+          mkdir -p "${REPORT_DIR}"
+
+          ARGS=(
+            scripts/cli-compat-probe.mjs
+            --cli "${SELECTED_CLI}"
+            --install-errors "${SENTINEL_DIR}/install-errors.json"
+            --summary-json "${REPORT_DIR}/cli-compat-summary.json"
+            --markdown "${REPORT_DIR}/cli-compat-report.md"
+            --timeout-ms 10000
+          )
+
+          while IFS= read -r entry; do
+            if [[ -n "${entry}" ]]; then
+              ARGS+=(--bin "${entry}")
+            fi
+          done < <(node -e '
+            const fs = require("node:fs");
+            const m = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            for (const [k, v] of Object.entries(m)) console.log(`${k}=${v}`);
+          ' "${SENTINEL_DIR}/bin-map.json")
+
+          set +e
+          node "${ARGS[@]}"
+          PROBE_EXIT=$?
+          set -e
+
+          echo "probe_exit=${PROBE_EXIT}" >> "${GITHUB_OUTPUT}"
+          cat "${REPORT_DIR}/cli-compat-report.md" >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload sanitized sentinel artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cli-compat-sentinel-report
+          path: ${{ runner.temp }}/cli-sentinel/report/
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Sync deduplicated cli-compat-alert issue
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_SLUG: ${{ github.repository }}
+          SELECTED_CLI: ${{ steps.validate.outputs.selected_cli }}
+          RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          SUMMARY_PATH: "${{ runner.temp }}/cli-sentinel/report/cli-compat-summary.json"
+          REPORT_PATH: "${{ runner.temp }}/cli-sentinel/report/cli-compat-report.md"
+        run: |
+          set -euo pipefail
+          if [[ ! -f "${SUMMARY_PATH}" || ! -f "${REPORT_PATH}" ]]; then
+            echo "Sentinel summary/report missing; skipping issue sync."
+            exit 0
+          fi
+
+          NEEDS_ALERT="$(node -e 'const s = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); console.log(s.needs_alert ? "true" : "false");' "${SUMMARY_PATH}")"
+          OVERALL_STATUS="$(node -e 'const s = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); console.log(s.overall_status || "fail");' "${SUMMARY_PATH}")"
+          FAILED_LIST="$(node -e 'const s = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); console.log((s.failed_clis || []).join(", "));' "${SUMMARY_PATH}")"
+          MAJOR_LIST="$(node -e 'const s = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); console.log((s.major_bump_clis || []).join(", "));' "${SUMMARY_PATH}")"
+
+          gh label create "cli-compat-alert" \
+            --repo "${REPO_SLUG}" \
+            --color "D93F0B" \
+            --description "Automated upstream coding CLI compatibility or major version alert" \
+            2>/dev/null || true
+
+          EXISTING_ISSUE="$(gh issue list \
+            --repo "${REPO_SLUG}" \
+            --label "cli-compat-alert" \
+            --state open \
+            --limit 1 \
+            --json number \
+            --jq '.[0].number // ""')"
+
+          COMMENT_FILE="${RUNNER_TEMP}/cli-sentinel/issue-comment.md"
+
+          if [[ "${NEEDS_ALERT}" == "true" ]]; then
+            ISSUE_TITLE="[CLI Compat Alert] Upstream CLI compatibility issue or major version bump"
+            if [[ -z "${EXISTING_ISSUE}" ]]; then
+              gh issue create \
+                --repo "${REPO_SLUG}" \
+                --title "${ISSUE_TITLE}" \
+                --label "cli-compat-alert" \
+                --body-file "${REPORT_PATH}"
+            else
+              gh issue edit "${EXISTING_ISSUE}" \
+                --repo "${REPO_SLUG}" \
+                --body-file "${REPORT_PATH}"
+              {
+                echo "### Sentinel Run Update (\`${OVERALL_STATUS}\`)"
+                echo ""
+                echo "- **Workflow run**: ${RUN_URL}"
+                echo "- **Scope**: \`${SELECTED_CLI}\`"
+                if [[ -n "${FAILED_LIST}" ]]; then
+                  echo "- **Failed CLIs**: \`${FAILED_LIST}\`"
+                fi
+                if [[ -n "${MAJOR_LIST}" ]]; then
+                  echo "- **Unverified Major Bumps**: \`${MAJOR_LIST}\`"
+                fi
+                echo ""
+                echo "Issue body has been updated with the latest sanitized report."
+              } > "${COMMENT_FILE}"
+              gh issue comment "${EXISTING_ISSUE}" \
+                --repo "${REPO_SLUG}" \
+                --body-file "${COMMENT_FILE}"
+            fi
+          elif [[ -n "${EXISTING_ISSUE}" && "${SELECTED_CLI}" == "all" ]]; then
+            {
+              echo "### Sentinel Recovery: All Public CLIs Green"
+              echo ""
+              echo "All 6 public coding CLIs passed registry, \`--help\`, and keyless stdio protocol checks with no unverified major version bumps."
+              echo ""
+              echo "- **Workflow run**: ${RUN_URL}"
+              echo ""
+              echo "Please review and close this alert issue if no manual follow-up remains."
+            } > "${COMMENT_FILE}"
+            gh issue comment "${EXISTING_ISSUE}" \
+              --repo "${REPO_SLUG}" \
+              --body-file "${COMMENT_FILE}"
+          fi
+
+      - name: Fail job on compatibility regression
+        env:
+          SUMMARY_PATH: "${{ runner.temp }}/cli-sentinel/report/cli-compat-summary.json"
+        run: |
+          set -euo pipefail
+          OVERALL_STATUS="$(node -e 'const s = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); console.log(s.overall_status || "fail");' "${SUMMARY_PATH}")"
+          if [[ "${OVERALL_STATUS}" == "warn_major_bump" ]]; then
+            echo "::warning::Unverified upstream major CLI version bump detected; check the cli-compat-alert issue and update scripts/cli-compat-baseline.json after verification."
+          elif [[ "${OVERALL_STATUS}" != "pass" ]]; then
+            echo "::error::Upstream CLI compatibility sentinel failed (${OVERALL_STATUS}); see summary and cli-compat-alert issue."
+            exit 1
+          fi
