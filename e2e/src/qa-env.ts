@@ -54,7 +54,7 @@ function linkOrCopyPrebuiltBinaries(srcBinDir: string, dstBinDir: string): void 
   fs.mkdirSync(dstBinDir, { recursive: true });
   for (const name of REQUIRED_QA_BINARIES) {
     const fileName = binaryFileName(name);
-    const src = path.join(srcBinDir, fileName);
+    const src = path.resolve(srcBinDir, fileName);
     const dst = path.join(dstBinDir, fileName);
     if (fs.existsSync(dst)) {
       fs.rmSync(dst, { force: true });
