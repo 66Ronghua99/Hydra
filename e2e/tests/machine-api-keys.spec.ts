@@ -17,11 +17,11 @@ test.describe("Stage 0: Write-Only Official API Keys & CLI Engines Auth Jump E2E
     await loginAndUnlock(page, qaEnv);
     await setMachineMode(page, "control");
 
-    // 1. Open Settings -> CLI Accounts -> verify default tab is OAuth Accounts, then switch to Official API Keys
+    // 1. Open Settings -> Accounts -> verify default tab is OAuth Accounts, then switch to Official API Keys
     await page.getByRole("button", { name: "Settings" }).first().click();
     const settingsDialog = page.getByRole("dialog", { name: "Settings" });
     await expect(settingsDialog).toBeVisible();
-    await settingsDialog.getByRole("button", { name: "CLI Accounts" }).click();
+    await settingsDialog.getByRole("button", { name: "Accounts" }).click();
 
     await expect(settingsDialog.getByTestId("accounts-tab-oauth")).toHaveAttribute(
       "aria-selected",

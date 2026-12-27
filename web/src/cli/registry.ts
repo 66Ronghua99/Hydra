@@ -60,7 +60,7 @@ export const CLI_VISUAL_REGISTRY: Readonly<Record<string, CLIVisualMeta>> = {
     badgeClass:
       "bg-indigo-500/12 text-indigo-700 dark:text-indigo-300 border-indigo-500/25 dark:border-indigo-400/20",
     singleCwd: true,
-    authModes: ["api_key", "oauth"],
+    authModes: ["oauth", "api_key"],
     supportsOAuthAccount: false,
     apiKeyEnvs: ["MOONSHOT_API_KEY"],
   },
