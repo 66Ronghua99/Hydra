@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { RefreshCw, Star, UserMinus, UserPlus, Users, X } from "lucide-react";
+import { Network, RefreshCw, Star, UserMinus, UserPlus, Users, X } from "lucide-react";
 import {
   EventWorkroomMessage,
   type HydraClient,
@@ -105,6 +105,8 @@ export function WorkroomRosterToast({
         return <RefreshCw className="h-3.5 w-3.5 text-info shrink-0" />;
       case "lead_changed":
         return <Star className="h-3.5 w-3.5 text-accent-text fill-current shrink-0" />;
+      case "org_updated":
+        return <Network className="h-3.5 w-3.5 text-accent-text shrink-0" />;
       default:
         return <UserPlus className="h-3.5 w-3.5 text-success shrink-0" />;
     }

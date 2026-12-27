@@ -842,16 +842,19 @@ func TestCoworkerCLISkillListAndRead(t *testing.T) {
 func TestCoworkerCLIRosterReadOnly(t *testing.T) {
 	sockPath, roomID, _, leadTokenFile, devTokenFile, mgr := setupCoworkerUDSFixture(t)
 
-	// Set a charter on the room so we verify charter & roster_rev are returned.
+	// Set charter + org hierarchy metadata on the room so we verify role_tag, reports_to, room_mandate.
 	charter := "Ship Phase A with zero regressions."
-	if _, err := mgr.UpdateWorkroom(context.Background(), protocol.UpdateWorkroomRequest{
-		RoomID: roomID,
-		// UpdateWorkroom updates title/goal; update charter via store to simulate room created with charter.
+	subRole := coworker.RoleTagSubLead
+	repLead := "lead"
+	devMandate := "Own backend API and tests."
+	if _, err := mgr.UpdateWorkroomOrg(context.Background(), protocol.UpdateWorkroomOrgRequest{
+		RoomID:  roomID,
+		Charter: &charter,
+		Members: []protocol.WorkroomMemberOrgPatch{
+			{CoworkerID: "dev", RoleTag: &subRole, ReportsTo: &repLead, RoomMandate: &devMandate},
+		},
 	}); err != nil {
-		t.Fatalf("UpdateWorkroom: %v", err)
-	}
-	if _, err := mgr.Store().UpdateWorkroom(roomID, coworker.WorkroomPatch{Charter: &charter}); err != nil {
-		t.Fatalf("Store.UpdateWorkroom(charter): %v", err)
+		t.Fatalf("UpdateWorkroomOrg: %v", err)
 	}
 
 	runAs := func(coworkerID, tokenFile string, args ...string) (string, error) {
@@ -869,7 +872,7 @@ func TestCoworkerCLIRosterReadOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dev roster failed: %v", err)
 	}
-	for _, want := range []string{"Workroom CLI Test Room", roomID, "rev 1", "Lead: @lead", "Charter:", "Ship Phase A", "@lead", "@dev", "★ Lead"} {
+	for _, want := range []string{"Workroom CLI Test Room", roomID, "rev 2", "Lead: @lead", "Charter:", "Ship Phase A", "@lead", "@dev", "★ Lead", "[sub_lead]", "-> @lead", "Own backend API and tests."} {
 		if !strings.Contains(textOut, want) {
 			t.Fatalf("roster text output missing %q:\n%s", want, textOut)
 		}
@@ -893,5 +896,17 @@ func TestCoworkerCLIRosterReadOnly(t *testing.T) {
 	}
 	if !parsed.OK || parsed.RoomID != roomID || parsed.LeadCoworkerID != "lead" || parsed.Charter != charter || len(parsed.Members) != 2 {
 		t.Fatalf("unexpected roster --json response: %+v", parsed)
+	}
+	var foundDev bool
+	for _, m := range parsed.Members {
+		if m.CoworkerID == "dev" {
+			foundDev = true
+			if m.RoleTag != coworker.RoleTagSubLead || m.ReportsTo != "lead" || m.RoomMandate != devMandate {
+				t.Fatalf("unexpected dev org fields in roster --json: %+v", m)
+			}
+		}
+	}
+	if !foundDev {
+		t.Fatalf("dev not found in roster --json members")
 	}
 }

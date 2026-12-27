@@ -373,6 +373,7 @@ function CoworkersViewInner({
     groupId: string;
     groupName: string;
   } | null>(null);
+  const [showOrgModal, setShowOrgModal] = useState(false);
   const [showRecruitModal, setShowRecruitModal] = useState(false);
   const [recruitDefaultScopeRoot, setRecruitDefaultScopeRoot] = useState("");
   const [scheduleModal, setScheduleModal] = useState<{
@@ -385,6 +386,7 @@ function CoworkersViewInner({
   useEffect(() => {
     setScheduleModal(null);
     setGroupSyncModal(null);
+    setShowOrgModal(false);
   }, [activeMachineId, selectedWorkroomId]);
 
   useEffect(() => {
@@ -600,6 +602,10 @@ function CoworkersViewInner({
 
   const handleOpenGroupSync = useCallback((groupId: string, groupName: string) => {
     setGroupSyncModal({ groupId, groupName });
+  }, []);
+
+  const handleOpenOrgModal = useCallback(() => {
+    setShowOrgModal(true);
   }, []);
 
   const handleOpenSchedules = useCallback(() => {
@@ -1193,6 +1199,7 @@ function CoworkersViewInner({
                 onInspectMember={handleInspectMember}
                 onWorkroomUpdated={handleWorkroomUpdated}
                 onOpenGroupSync={handleOpenGroupSync}
+                onOpenOrgModal={handleOpenOrgModal}
                 onBrowseWorkspace={handleBrowseWorkspaceMount}
                 onOpenWorkspaceDiff={handleOpenWorkspaceMountDiff}
                 activeWorkspaceMountId={activeWorkspaceMountId}
@@ -1248,6 +1255,7 @@ function CoworkersViewInner({
                     onInspectMember={handleInspectMember}
                     onWorkroomUpdated={handleWorkroomUpdated}
                     onOpenGroupSync={handleOpenGroupSync}
+                    onOpenOrgModal={handleOpenOrgModal}
                     onBrowseWorkspace={handleBrowseWorkspaceMount}
                     onOpenWorkspaceDiff={handleOpenWorkspaceMountDiff}
                     writesDisabled={writesDisabled}
@@ -1293,6 +1301,8 @@ function CoworkersViewInner({
         onGroupSaved={handleGroupSaved}
         groupSyncModal={groupSyncModal}
         onCloseGroupSyncModal={() => setGroupSyncModal(null)}
+        showOrgModal={showOrgModal}
+        onCloseOrgModal={() => setShowOrgModal(false)}
         onWorkroomUpdated={handleWorkroomUpdated}
         showRecruitModal={showRecruitModal}
         recruitDefaultScopeRoot={recruitDefaultScopeRoot}

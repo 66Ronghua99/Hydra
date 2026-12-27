@@ -1,17 +1,22 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
+  ChevronDown,
+  ChevronRight,
   Folder,
   FolderGit2,
   FolderOpen,
   GitBranch,
   GitCompareArrows,
   Link2,
+  List,
   Loader2,
+  Network,
   Pause,
   Play,
   RefreshCw,
   RotateCcw,
+  ScrollText,
   Square,
   Star,
   Unlink,
@@ -45,6 +50,7 @@ import {
   type WorkroomWorkspaceMount,
 } from "@hydra/protocol";
 import { formatRosterDeltaCounts } from "./workGroupHelpers.js";
+import { buildOrgTreeRows, roleTagBadgeClass } from "./workroomOrgHelpers.js";
 import { getAddressedMembersForMessage } from "./roomFeedHelpers.js";
 import {
   applyMemberStatusToWorkroom,
@@ -151,6 +157,8 @@ export interface WorkroomRightRailProps {
   onInspectMember: (member: WorkroomMember) => void;
   onWorkroomUpdated?: (room: WorkroomSummary) => void;
   onOpenGroupSync?: (groupId: string, groupName: string) => void;
+  onOpenOrgModal?: () => void;
+  initialMemberViewMode?: "list" | "org_tree";
   onBrowseWorkspace?: (mount: WorkroomWorkspaceMount) => void;
   onOpenWorkspaceDiff?: (mount: WorkroomWorkspaceMount) => void;
   activeWorkspaceMountId?: string | null;
@@ -190,6 +198,8 @@ function WorkroomRightRailInner({
   onInspectMember,
   onWorkroomUpdated,
   onOpenGroupSync,
+  onOpenOrgModal,
+  initialMemberViewMode = "list",
   onBrowseWorkspace,
   onOpenWorkspaceDiff,
   activeWorkspaceMountId = null,
@@ -206,6 +216,10 @@ function WorkroomRightRailInner({
 }: WorkroomRightRailProps) {
   const { t, locale } = useTranslation();
   const isTabVisible = useTabVisibility();
+  const [memberViewMode, setMemberViewMode] = useState<"list" | "org_tree">(
+    initialMemberViewMode
+  );
+  const [charterExpanded, setCharterExpanded] = useState(false);
   const [inviteOpen, setInviteOpen] = useState(false);
   const [inviteMode, setInviteMode] = useState<"individual" | "group">("individual");
   const [inviteId, setInviteId] = useState("");
@@ -240,6 +254,24 @@ function WorkroomRightRailInner({
   }, [groups, groupsSupported]);
 
   const linkedGroups = workroom.linked_groups ?? [];
+
+  const orgTreeRows = useMemo(
+    () => buildOrgTreeRows(workroom.members, workroom.lead_coworker_id),
+    [workroom.members, workroom.lead_coworker_id]
+  );
+
+  const roleBadgeLabel = (role: "lead" | "sub_lead" | "assistant" | "member"): string => {
+    switch (role) {
+      case "lead":
+        return t("org.role.lead");
+      case "sub_lead":
+        return t("org.role.subLead");
+      case "assistant":
+        return t("org.role.assistant");
+      default:
+        return t("org.role.member");
+    }
+  };
 
   const unreadCountsByMember = useMemo(
     () => computeWorkroomUnreadCountsByMember(workroom, messages),
@@ -634,7 +666,178 @@ function WorkroomRightRailInner({
           </div>
         )}
 
-        {/* Member List */}
+        {/* Compact List | Org Tree & Edit Org Sub-Row (kept strictly below header so header stays <= 32px) */}
+        {workroom.members.length > 0 && (
+          <div
+            data-testid="right-rail-org-controls"
+            className="flex items-center justify-between gap-1.5 min-w-0"
+          >
+            <div
+              role="tablist"
+              aria-label={t("org.memberViewToggleAria")}
+              className="inline-flex items-center rounded-lg border border-line-subtle bg-surface-subtle p-0.5"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={memberViewMode === "list"}
+                data-testid="right-rail-view-list"
+                onClick={() => setMemberViewMode("list")}
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10.5px] font-medium transition ${
+                  memberViewMode === "list"
+                    ? "bg-surface text-fg border border-line-subtle"
+                    : "text-fg-muted hover:text-fg"
+                }`}
+              >
+                <List className="h-3 w-3 shrink-0" />
+                <span>{t("org.viewList")}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={memberViewMode === "org_tree"}
+                data-testid="right-rail-view-org-tree"
+                onClick={() => setMemberViewMode("org_tree")}
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10.5px] font-medium transition ${
+                  memberViewMode === "org_tree"
+                    ? "bg-surface text-fg border border-line-subtle"
+                    : "text-fg-muted hover:text-fg"
+                }`}
+              >
+                <Network className="h-3 w-3 shrink-0" />
+                <span>{t("org.viewOrgTree")}</span>
+              </button>
+            </div>
+
+            {!isArchived && onOpenOrgModal && (
+              <button
+                type="button"
+                data-testid="right-rail-edit-org-btn"
+                disabled={writesDisabled}
+                onClick={onOpenOrgModal}
+                title={t("org.editOrgTitle")}
+                className="h-6 inline-flex items-center gap-1 rounded-md border border-line bg-canvas hover:bg-hover disabled:opacity-45 px-2 text-[10.5px] font-medium text-fg-secondary hover:text-fg transition shrink-0"
+              >
+                <Network className="h-3 w-3 shrink-0" />
+                <span>{t("org.editOrgBtn")}</span>
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Member List OR Org Tree */}
+        {memberViewMode === "org_tree" ? (
+          <div data-testid="right-rail-org-tree" className="flex flex-col gap-1.5">
+            {workroom.charter?.trim() && (
+              <div
+                data-testid="right-rail-charter-capsule"
+                className="rounded-xl border border-line-subtle bg-surface-subtle p-2 space-y-1"
+              >
+                <div className="flex items-center justify-between gap-1.5">
+                  <button
+                    type="button"
+                    aria-expanded={charterExpanded}
+                    onClick={() => setCharterExpanded((v) => !v)}
+                    className="inline-flex items-center gap-1 text-[10.5px] font-medium text-fg-secondary hover:text-fg min-w-0"
+                  >
+                    {charterExpanded ? (
+                      <ChevronDown className="h-3 w-3 shrink-0" />
+                    ) : (
+                      <ChevronRight className="h-3 w-3 shrink-0" />
+                    )}
+                    <ScrollText className="h-3 w-3 text-accent-text shrink-0" />
+                    <span className="truncate">{t("org.charterCapsuleLabel")}</span>
+                  </button>
+                  {!isArchived && onOpenOrgModal && (
+                    <button
+                      type="button"
+                      disabled={writesDisabled}
+                      onClick={onOpenOrgModal}
+                      className="text-[10px] font-medium text-accent-text hover:underline disabled:opacity-40 shrink-0"
+                    >
+                      {t("org.editOrgShort")}
+                    </button>
+                  )}
+                </div>
+                {charterExpanded ? (
+                  <p className="text-[11px] text-fg-secondary whitespace-pre-wrap break-words leading-relaxed">
+                    {workroom.charter}
+                  </p>
+                ) : (
+                  <p className="text-[10.5px] text-fg-muted truncate" title={workroom.charter}>
+                    {workroom.charter}
+                  </p>
+                )}
+              </div>
+            )}
+
+            {orgTreeRows.map((row) => {
+              const member = row.member;
+              const token = getCoworkerColorToken(member.color, member.coworker_id);
+              const indentClass =
+                row.depth === 0 ? "" : row.depth === 1 ? "ml-3 pl-2 border-l-2 border-line-subtle" : "ml-6 pl-2 border-l-2 border-line-subtle";
+              const mandate = (member.room_mandate ?? "").trim();
+
+              return (
+                <div
+                  key={member.coworker_id}
+                  data-testid={`org-tree-node-${member.coworker_id}`}
+                  data-org-depth={row.depth}
+                  data-org-role={row.effectiveRole}
+                  className={indentClass}
+                >
+                  <button
+                    type="button"
+                    onClick={() => onInspectMember(member)}
+                    className="w-full rounded-xl border border-line bg-canvas hover:bg-hover px-2.5 py-2 text-left flex flex-col gap-1 transition"
+                  >
+                    <div className="flex items-center justify-between gap-1.5 min-w-0">
+                      <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                        <div
+                          className={`h-5 w-5 rounded-md border flex items-center justify-center text-[10px] font-semibold shrink-0 ${token.avatar}`}
+                        >
+                          {member.avatar?.trim() ||
+                            getCoworkerInitials(member.display_name, member.coworker_id)}
+                        </div>
+                        <span className="text-xs font-medium text-fg truncate">
+                          {member.display_name || member.coworker_id}
+                        </span>
+                        {row.effectiveRole !== "member" && (
+                          <span
+                            data-testid={`org-tree-role-${member.coworker_id}`}
+                            className={`inline-flex items-center gap-0.5 rounded border px-1 py-0.25 text-[9.5px] font-medium shrink-0 ${roleTagBadgeClass(
+                              row.effectiveRole
+                            )}`}
+                          >
+                            {row.effectiveRole === "lead" && (
+                              <Star className="h-2.5 w-2.5 fill-current shrink-0" />
+                            )}
+                            <span>{roleBadgeLabel(row.effectiveRole)}</span>
+                          </span>
+                        )}
+                      </div>
+                      <span
+                        title={formatWorkroomMemberStatus(member.status, locale)}
+                        className={`h-2 w-2 rounded-full shrink-0 ${workroomMemberStatusDotClass(
+                          member.status
+                        )}`}
+                      />
+                    </div>
+                    {mandate && (
+                      <p
+                        data-testid={`org-tree-mandate-${member.coworker_id}`}
+                        title={mandate}
+                        className="text-[10.5px] text-fg-muted truncate pl-6"
+                      >
+                        {mandate}
+                      </p>
+                    )}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        ) : (
         <div className="flex flex-col gap-2">
           {workroom.members.map((member) => {
             const isLead = workroom.lead_coworker_id === member.coworker_id;
@@ -859,6 +1062,7 @@ function WorkroomRightRailInner({
             );
           })}
         </div>
+        )}
       </section>
 
       {/* Linked Work Groups Section */}

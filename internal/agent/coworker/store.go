@@ -68,6 +68,9 @@ type MemberPatch struct {
 	Title                 *string
 	Avatar                *string
 	Color                 *string
+	RoleTag               *string
+	ReportsTo             *string
+	RoomMandate           *string
 	WorkspaceAccess       *map[string]string
 	SessionAgentType      *string
 	SessionID             *string
@@ -391,6 +394,9 @@ CREATE TABLE IF NOT EXISTS coworker_group_members (
 	coworker_id TEXT NOT NULL,
 	scope_root TEXT NOT NULL DEFAULT '',
 	default_access TEXT NOT NULL DEFAULT 'ro',
+	role_tag TEXT NOT NULL DEFAULT 'member',
+	default_reports_to TEXT NOT NULL DEFAULT '',
+	default_mandate TEXT NOT NULL DEFAULT '',
 	sort_order INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (group_id, coworker_id, scope_root)
 );
@@ -452,6 +458,24 @@ CREATE TABLE IF NOT EXISTS workroom_roster_events (
 		return err
 	}
 	if err := s.ensureColumnExists("workroom_members", "seen_roster_rev", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := s.ensureColumnExists("workroom_members", "role_tag", "TEXT NOT NULL DEFAULT 'member'"); err != nil {
+		return err
+	}
+	if err := s.ensureColumnExists("workroom_members", "reports_to", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := s.ensureColumnExists("workroom_members", "room_mandate", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := s.ensureColumnExists("coworker_group_members", "role_tag", "TEXT NOT NULL DEFAULT 'member'"); err != nil {
+		return err
+	}
+	if err := s.ensureColumnExists("coworker_group_members", "default_reports_to", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := s.ensureColumnExists("coworker_group_members", "default_mandate", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
 	if err := s.ensureColumnExists("workroom_linked_groups", "synced_member_ids_json", "TEXT NOT NULL DEFAULT '[]'"); err != nil {

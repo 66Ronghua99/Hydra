@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { AtSign, ImagePlus, Loader2, Send, Star, X } from "lucide-react";
 import type {
   FileTreeEntry,
@@ -9,6 +9,13 @@ import type {
 } from "@hydra/protocol";
 import { ComposerAttachmentBar } from "../ComposerAttachmentBar.js";
 import { FeedFilePickerPopover } from "./FeedFilePickerPopover.js";
+import { RoomFeedMentionPopover } from "./RoomFeedMentionPopover.js";
+import {
+  buildComposerMentionMenu,
+  detectActiveMentionQuery,
+  type ComposerMentionSelectableItem,
+  type DetectedMentionToken,
+} from "./workroomOrgHelpers.js";
 import type { ChatComposerKeyboardHandlers } from "../../utils/composerKeyboard.js";
 import {
   ALLOWED_IMAGE_MIMES,
@@ -104,6 +111,132 @@ export function RoomFeedComposer({
   const canSend =
     hasSendableContent ??
     (draftBody.trim().length > 0 || attachedImages.length > 0 || attachedFiles.length > 0);
+
+  const [mentionToken, setMentionToken] = useState<DetectedMentionToken | null>(null);
+  const [mentionActiveIndex, setMentionActiveIndex] = useState(0);
+
+  useEffect(() => {
+    if (isArchived || writesDisabled || sending || filePickerOpen) {
+      setMentionToken(null);
+    }
+  }, [isArchived, writesDisabled, sending, filePickerOpen]);
+
+  useEffect(() => {
+    if (!draftBody) {
+      setMentionToken(null);
+    }
+  }, [draftBody]);
+
+  const mentionMenu = useMemo(
+    () => (mentionToken ? buildComposerMentionMenu(workroom, mentionToken.query) : null),
+    [mentionToken, workroom]
+  );
+
+  const mentionPopoverOpen = Boolean(
+    mentionToken &&
+      mentionMenu &&
+      (mentionMenu.items.length > 0 || mentionMenu.aliasHints.length > 0) &&
+      !isArchived &&
+      !writesDisabled &&
+      !sending &&
+      !filePickerOpen
+  );
+
+  const refreshMentionAtCursor = useCallback((text: string, cursor: number | null) => {
+    const pos = cursor ?? text.length;
+    const detected = detectActiveMentionQuery(text, pos);
+    setMentionToken((prev) => {
+      if (
+        prev &&
+        detected &&
+        prev.query === detected.query &&
+        prev.startIndex === detected.startIndex &&
+        prev.endIndex === detected.endIndex
+      ) {
+        return prev;
+      }
+      if (detected) {
+        setMentionActiveIndex(0);
+      }
+      return detected;
+    });
+  }, []);
+
+  const handleSelectMention = useCallback(
+    (item: ComposerMentionSelectableItem) => {
+      if (!mentionToken) return;
+      const before = draftBody.slice(0, mentionToken.startIndex);
+      const after = draftBody.slice(mentionToken.endIndex);
+      const needsSpace = !after.startsWith(" ");
+      const inserted = `${item.token}${needsSpace ? " " : ""}`;
+      const nextBody = `${before}${inserted}${after}`;
+      const nextCursor = before.length + inserted.length;
+      onDraftBodyChange(nextBody);
+      setMentionToken(null);
+      setMentionActiveIndex(0);
+      requestAnimationFrame(() => {
+        const el = textareaRef?.current;
+        if (el) {
+          el.focus();
+          try {
+            el.setSelectionRange(nextCursor, nextCursor);
+          } catch {
+            // ignore unsupported selectionRange environments
+          }
+        }
+      });
+    },
+    [draftBody, mentionToken, onDraftBodyChange, textareaRef]
+  );
+
+  const handleTextareaKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+      if (mentionPopoverOpen && mentionMenu && !e.nativeEvent.isComposing) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          setMentionToken(null);
+          return;
+        }
+        if (mentionMenu.items.length > 0) {
+          if (e.key === "ArrowDown") {
+            e.preventDefault();
+            setMentionActiveIndex((prev) => (prev + 1) % mentionMenu.items.length);
+            return;
+          }
+          if (e.key === "ArrowUp") {
+            e.preventDefault();
+            setMentionActiveIndex(
+              (prev) => (prev - 1 + mentionMenu.items.length) % mentionMenu.items.length
+            );
+            return;
+          }
+          if (
+            (e.key === "Enter" && !e.shiftKey && !e.metaKey && !e.ctrlKey) ||
+            e.key === "Tab"
+          ) {
+            e.preventDefault();
+            const safeIdx = Math.min(
+              Math.max(0, mentionActiveIndex),
+              mentionMenu.items.length - 1
+            );
+            const selected = mentionMenu.items[safeIdx];
+            if (selected) {
+              handleSelectMention(selected);
+            }
+            return;
+          }
+        }
+      }
+      composerKeyboard.onKeyDown(e);
+    },
+    [
+      composerKeyboard,
+      handleSelectMention,
+      mentionActiveIndex,
+      mentionMenu,
+      mentionPopoverOpen,
+    ]
+  );
 
   return (
     <div
@@ -273,6 +406,16 @@ export function RoomFeedComposer({
 
       {/* Input & Send */}
       <div className="relative flex items-end gap-1.5 sm:gap-2">
+        {mentionPopoverOpen && mentionMenu && (
+          <RoomFeedMentionPopover
+            data={mentionMenu}
+            activeIndex={mentionActiveIndex}
+            t={t}
+            onActiveIndexChange={setMentionActiveIndex}
+            onSelect={handleSelectMention}
+          />
+        )}
+
         {filePickerOpen && primaryPath && client && machineId && !isArchived && !writesDisabled && (
           <FeedFilePickerPopover
             client={client}
@@ -343,7 +486,18 @@ export function RoomFeedComposer({
           aria-label={t("feed.inputAria")}
           disabled={isArchived || writesDisabled || sending}
           value={draftBody}
-          onChange={(e) => onDraftBodyChange(e.target.value)}
+          onChange={(e) => {
+            const val = e.target.value;
+            onDraftBodyChange(val);
+            refreshMentionAtCursor(val, e.target.selectionStart);
+          }}
+          onClick={(e) => {
+            refreshMentionAtCursor(e.currentTarget.value, e.currentTarget.selectionStart);
+          }}
+          onKeyUp={(e) => {
+            if (e.key === "Escape" || e.key === "ArrowDown" || e.key === "ArrowUp") return;
+            refreshMentionAtCursor(e.currentTarget.value, e.currentTarget.selectionStart);
+          }}
           onPaste={(e) => {
             if (isArchived || writesDisabled || sending) return;
             const pasted = Array.from(e.clipboardData?.files ?? []).filter((f) =>
@@ -356,8 +510,11 @@ export function RoomFeedComposer({
           }}
           onCompositionStart={composerKeyboard.onCompositionStart}
           onCompositionEnd={composerKeyboard.onCompositionEnd}
-          onBlur={composerKeyboard.onBlur}
-          onKeyDown={composerKeyboard.onKeyDown}
+          onBlur={(e) => {
+            composerKeyboard.onBlur(e);
+            setMentionToken(null);
+          }}
+          onKeyDown={handleTextareaKeyDown}
           rows={2}
           placeholder={
             isArchived ? t("feed.placeholderArchived") : t("feed.placeholderActive")

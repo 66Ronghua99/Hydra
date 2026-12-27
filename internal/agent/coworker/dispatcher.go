@@ -69,9 +69,10 @@ type ManagerConfig struct {
 	SetupSessionReapInterval time.Duration
 	NowFn                    func() time.Time
 	ContextHealthThresholds ContextHealthThresholds
-	MaxMemoryWritesPerTurn  int
-	MaxMemoryWritesPerHour  int
-	EphemeralImageTTL      time.Duration
+	MaxMemoryWritesPerTurn   int
+	MaxMemoryWritesPerHour   int
+	MaxConcurrentMemberTurns int
+	EphemeralImageTTL        time.Duration
 	EphemeralImageMaxBytes int
 	Store                  *Store
 	Roster                 *Roster
@@ -151,6 +152,17 @@ type memberTurnState struct {
 	memWriteTimes        []time.Time
 }
 
+type queuedDelivery struct {
+	roomID            string
+	coworkerID        string
+	priority          int
+	seq               uint64
+	coworkerTriggered bool
+	handoffSummary    string
+	extraPrompt       string
+	watchdogTurn      bool
+}
+
 // Manager orchestrates persistent Coworker sessions, Addressed Actor Mailboxes,
 // and unattended Workroom safeguards.
 type Manager struct {
@@ -170,9 +182,10 @@ type Manager struct {
 	scheduleTickInterval   time.Duration
 	setupIdleTTL           time.Duration
 	setupReapInterval      time.Duration
-	maxMemWritesPerTurn    int
-	maxMemWritesPerHour    int
-	ephemeralImageTTL      time.Duration
+	maxMemWritesPerTurn      int
+	maxMemWritesPerHour      int
+	maxConcurrentMemberTurns int
+	ephemeralImageTTL        time.Duration
 	ephemeralImageMaxBytes int
 	nowFn                  func() time.Time
 	store                  *Store
@@ -198,6 +211,9 @@ type Manager struct {
 	readOnly                 bool
 	members                  map[memberKey]*memberTurnState
 	sessionIndex             map[runtime.SessionKey]memberKey
+	activeRoomLead           map[string]string // roomID -> leadCoworkerID for active rooms (O(1) Lead LRU protection)
+	pendingDeliveries        map[string]map[string]*queuedDelivery
+	pendingDeliverySeq       uint64
 	knownSessions            map[runtime.SessionKey]struct{}
 	knownSessionsHydrated    bool
 	pendingCreates           int
@@ -271,45 +287,54 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	if scheduleTick <= 0 {
 		scheduleTick = DefaultScheduleTickInterval
 	}
+	maxConcurrent := cfg.MaxConcurrentMemberTurns
+	if maxConcurrent <= 0 {
+		maxConcurrent = DefaultMaxConcurrentMemberTurns
+	} else if maxConcurrent > MaxConcurrentMemberTurnsLimit {
+		maxConcurrent = MaxConcurrentMemberTurnsLimit
+	}
 	baseCtx, cancel := context.WithCancel(context.Background())
 	readOnly := cfg.Guard != nil && cfg.Guard.Mode() == config.ModeReadOnly
 	cleanGlobal := filepath.Clean(globalDir)
 	mgr := &Manager{
-		machineID:               strings.TrimSpace(cfg.MachineID),
-		globalDir:               cleanGlobal,
-		sockPath:                filepath.Clean(sockPath),
-		hydraBin:                resolveHydraBinary(cfg.HydraBin),
-		internalRoots:           computeInternalRoots(cleanGlobal),
-		coworkerConfigRoots:     computeCoworkerConfigRoots(cleanGlobal),
-		defaultTurnStallHardSec: defaultHardSec,
-		turnStallTimeout:        stallTimeout,
-		turnStallWarnTimeout:    stallWarnTimeout,
-		turnStallPollInterval:   stallPoll,
-		abortSettleTimeout:     abortSettle,
-		wrapupTimeout:          cfg.WrapupTimeout,
-		autoRotateIdleDelay:    cfg.AutoRotateIdleDelay,
-		scheduleTickInterval:   scheduleTick,
-		setupIdleTTL:           cfg.SetupSessionIdleTTL,
-		setupReapInterval:      cfg.SetupSessionReapInterval,
-		nowFn:                  cfg.NowFn,
-		maxMemWritesPerTurn:    cfg.MaxMemoryWritesPerTurn,
-		maxMemWritesPerHour:    cfg.MaxMemoryWritesPerHour,
-		ephemeralImageTTL:      cfg.EphemeralImageTTL,
-		ephemeralImageMaxBytes: cfg.EphemeralImageMaxBytes,
-		store:                  cfg.Store,
-		roster:                 cfg.Roster,
-		rt:                     cfg.Runtime,
-		files:                  cfg.Files,
-		guard:                  cfg.Guard,
-		knownProjectRoots:      cfg.KnownProjectRoots,
-		onEvent:                cfg.OnEvent,
-		onNotifyOwner:          cfg.OnNotifyOwner,
-		ctx:                    baseCtx,
-		cancel:                 cancel,
-		readOnly:               readOnly,
-		members:                make(map[memberKey]*memberTurnState),
-		sessionIndex:           make(map[runtime.SessionKey]memberKey),
-		knownSessions:          make(map[runtime.SessionKey]struct{}),
+		machineID:                strings.TrimSpace(cfg.MachineID),
+		globalDir:                cleanGlobal,
+		sockPath:                 filepath.Clean(sockPath),
+		hydraBin:                 resolveHydraBinary(cfg.HydraBin),
+		internalRoots:            computeInternalRoots(cleanGlobal),
+		coworkerConfigRoots:      computeCoworkerConfigRoots(cleanGlobal),
+		defaultTurnStallHardSec:  defaultHardSec,
+		turnStallTimeout:         stallTimeout,
+		turnStallWarnTimeout:     stallWarnTimeout,
+		turnStallPollInterval:    stallPoll,
+		abortSettleTimeout:       abortSettle,
+		wrapupTimeout:            cfg.WrapupTimeout,
+		autoRotateIdleDelay:      cfg.AutoRotateIdleDelay,
+		scheduleTickInterval:     scheduleTick,
+		setupIdleTTL:             cfg.SetupSessionIdleTTL,
+		setupReapInterval:        cfg.SetupSessionReapInterval,
+		nowFn:                    cfg.NowFn,
+		maxMemWritesPerTurn:      cfg.MaxMemoryWritesPerTurn,
+		maxMemWritesPerHour:      cfg.MaxMemoryWritesPerHour,
+		maxConcurrentMemberTurns: maxConcurrent,
+		ephemeralImageTTL:        cfg.EphemeralImageTTL,
+		ephemeralImageMaxBytes:   cfg.EphemeralImageMaxBytes,
+		store:                    cfg.Store,
+		roster:                   cfg.Roster,
+		rt:                       cfg.Runtime,
+		files:                    cfg.Files,
+		guard:                    cfg.Guard,
+		knownProjectRoots:        cfg.KnownProjectRoots,
+		onEvent:                  cfg.OnEvent,
+		onNotifyOwner:            cfg.OnNotifyOwner,
+		ctx:                      baseCtx,
+		cancel:                   cancel,
+		readOnly:                 readOnly,
+		members:                  make(map[memberKey]*memberTurnState),
+		sessionIndex:             make(map[runtime.SessionKey]memberKey),
+		activeRoomLead:           make(map[string]string),
+		pendingDeliveries:        make(map[string]map[string]*queuedDelivery),
+		knownSessions:            make(map[runtime.SessionKey]struct{}),
 		earlyTurnFinished:      make(map[runtime.SessionKey]error),
 		earlyInteractions:      make(map[runtime.SessionKey][]protocol.PendingInteraction),
 		earlyContextTelemetry:  make(map[runtime.SessionKey]*earlyTelemetryAcc),
@@ -385,6 +410,14 @@ func (m *Manager) Start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("rehydrate workrooms: %w", err)
 	}
+	m.mu.Lock()
+	clear(m.activeRoomLead)
+	for _, r := range rooms {
+		if r.Status == WorkroomStatusActive && strings.TrimSpace(r.LeadCoworkerID) != "" {
+			m.activeRoomLead[r.ID] = strings.TrimSpace(r.LeadCoworkerID)
+		}
+	}
+	m.mu.Unlock()
 
 	type pendingFailure struct {
 		roomID string
@@ -602,6 +635,7 @@ func (m *Manager) OnModeChange(mode string) {
 		for _, st := range m.members {
 			m.stopAutoRotateTimerLocked(st)
 		}
+		clear(m.pendingDeliveries)
 	}
 	m.mu.Unlock()
 
@@ -987,6 +1021,8 @@ func (m *Manager) CompleteWorkroom(ctx context.Context, roomID, coworkerID, summ
 	m.mu.Lock()
 	st := m.ensureMemberStateLocked(mk)
 	st.sentInCurrentTurn++
+	delete(m.activeRoomLead, roomID)
+	delete(m.pendingDeliveries, roomID)
 	m.mu.Unlock()
 
 	m.emitWorkroomUpdated(updated)
@@ -1141,6 +1177,7 @@ func (m *Manager) abortMemberInternal(ctx context.Context, roomID, coworkerID st
 		return protocol.WorkroomMember{}, err
 	}
 	m.emitMemberStatus(roomID, updated)
+	m.drainPendingRoomDeliveries(roomID)
 
 	if drainUnread && !m.isReadOnly() {
 		if freshRoom, rerr := m.store.GetWorkroom(roomID); rerr == nil && freshRoom.Status == WorkroomStatusActive {
@@ -1186,15 +1223,45 @@ func (m *Manager) scheduleDeliveryWithOptions(roomID, coworkerID string, coworke
 	}
 
 	mk := memberKey{roomID: roomID, coworkerID: coworkerID}
+	priority := RoleDispatchPriority(coworkerID, room.LeadCoworkerID, member.RoleTag)
 	m.mu.Lock()
 	if m.ctx.Err() != nil || m.readOnly {
 		m.mu.Unlock()
 		return
 	}
+	if room.Status == WorkroomStatusActive && strings.TrimSpace(room.LeadCoworkerID) != "" {
+		m.activeRoomLead[room.ID] = strings.TrimSpace(room.LeadCoworkerID)
+	} else {
+		delete(m.activeRoomLead, room.ID)
+	}
 	st := m.ensureMemberStateLocked(mk)
 	if st.inFlight || member.Status == MemberStatusRunning || member.Status == MemberStatusWaitingInput {
 		m.mu.Unlock()
 		return
+	}
+
+	// Enforce per-room concurrent turn gate (default 6, priority: lead > sub_lead > assistant > member > FIFO).
+	activeInRoom := m.activeRoomTurnsLocked(roomID)
+	if m.maxConcurrentMemberTurns > 0 && activeInRoom >= m.maxConcurrentMemberTurns {
+		m.enqueuePendingDeliveryLocked(&queuedDelivery{
+			roomID:            roomID,
+			coworkerID:        coworkerID,
+			priority:          priority,
+			coworkerTriggered: coworkerTriggered,
+			handoffSummary:    handoffSummary,
+			extraPrompt:       extraPrompt,
+			watchdogTurn:      watchdogTurn,
+		})
+		m.mu.Unlock()
+		return
+	}
+
+	// Remove any stale queued entry for this member now that it claimed a slot.
+	if roomQ, ok := m.pendingDeliveries[roomID]; ok {
+		delete(roomQ, coworkerID)
+		if len(roomQ) == 0 {
+			delete(m.pendingDeliveries, roomID)
+		}
 	}
 
 	// Reserve execution slot before releasing lock.
@@ -1220,6 +1287,8 @@ func (m *Manager) scheduleDeliveryWithOptions(roomID, coworkerID string, coworke
 				cur.inFlight = false
 				cur.turnDispatched = false
 			}
+			delete(m.pendingDeliveries, roomID)
+			delete(m.activeRoomLead, roomID)
 			m.mu.Unlock()
 			return
 		}
@@ -1246,6 +1315,7 @@ func (m *Manager) scheduleDeliveryWithOptions(roomID, coworkerID string, coworke
 			cur.turnDispatched = false
 		}
 		m.mu.Unlock()
+		m.drainPendingRoomDeliveries(roomID)
 		return
 	}
 	m.emitMemberStatus(roomID, updatedMember)
@@ -1799,6 +1869,129 @@ func (m *Manager) clearInFlight(roomID, coworkerID string) {
 		st.turnDispatched = false
 	}
 	m.mu.Unlock()
+	m.drainPendingRoomDeliveries(roomID)
+}
+
+func (m *Manager) activeRoomTurnsLocked(roomID string) int {
+	count := 0
+	for mk, st := range m.members {
+		if mk.roomID == roomID && st.inFlight {
+			count++
+		}
+	}
+	return count
+}
+
+func (m *Manager) enqueuePendingDeliveryLocked(item *queuedDelivery) {
+	roomQ := m.pendingDeliveries[item.roomID]
+	if roomQ == nil {
+		roomQ = make(map[string]*queuedDelivery)
+		m.pendingDeliveries[item.roomID] = roomQ
+	}
+	if existing, ok := roomQ[item.coworkerID]; ok {
+		if item.priority < existing.priority {
+			existing.priority = item.priority
+		}
+		if !item.coworkerTriggered {
+			existing.coworkerTriggered = false
+		}
+		if strings.TrimSpace(item.handoffSummary) != "" {
+			existing.handoffSummary = item.handoffSummary
+		}
+		if strings.TrimSpace(item.extraPrompt) != "" {
+			existing.extraPrompt = item.extraPrompt
+		}
+		existing.watchdogTurn = existing.watchdogTurn && item.watchdogTurn
+		return
+	}
+	m.pendingDeliverySeq++
+	item.seq = m.pendingDeliverySeq
+	roomQ[item.coworkerID] = item
+}
+
+func (m *Manager) clearPendingRoomDeliveries(roomID string) {
+	m.mu.Lock()
+	delete(m.pendingDeliveries, roomID)
+	m.mu.Unlock()
+}
+
+func (m *Manager) drainPendingRoomDeliveries(roomID string) {
+	for {
+		m.mu.Lock()
+		if m.shuttingDown || m.readOnly || (m.ctx != nil && m.ctx.Err() != nil) {
+			delete(m.pendingDeliveries, roomID)
+			m.mu.Unlock()
+			return
+		}
+		roomQ := m.pendingDeliveries[roomID]
+		if len(roomQ) == 0 {
+			m.mu.Unlock()
+			return
+		}
+		if m.maxConcurrentMemberTurns > 0 && m.activeRoomTurnsLocked(roomID) >= m.maxConcurrentMemberTurns {
+			m.mu.Unlock()
+			return
+		}
+		var best *queuedDelivery
+		for _, cand := range roomQ {
+			if best == nil || cand.priority < best.priority || (cand.priority == best.priority && cand.seq < best.seq) {
+				best = cand
+			}
+		}
+		if best == nil {
+			m.mu.Unlock()
+			return
+		}
+		delete(roomQ, best.coworkerID)
+		if len(roomQ) == 0 {
+			delete(m.pendingDeliveries, roomID)
+		}
+		m.mu.Unlock()
+
+		m.scheduleDeliveryWithOptions(
+			best.roomID,
+			best.coworkerID,
+			best.coworkerTriggered,
+			best.handoffSummary,
+			best.extraPrompt,
+			best.watchdogTurn,
+		)
+	}
+}
+
+// refreshActiveRoomLeadCache updates the O(1) in-memory map of active rooms' Lead
+// coworker IDs used by IsActiveLeadSession (zero SQLite IO during runtime LRU eviction).
+func (m *Manager) refreshActiveRoomLeadCache(roomID string) {
+	room, err := m.store.GetWorkroom(roomID)
+	m.mu.Lock()
+	if err != nil || room.Status != WorkroomStatusActive || strings.TrimSpace(room.LeadCoworkerID) == "" {
+		delete(m.activeRoomLead, roomID)
+	} else {
+		m.activeRoomLead[room.ID] = strings.TrimSpace(room.LeadCoworkerID)
+	}
+	m.mu.Unlock()
+}
+
+// IsActiveLeadSession returns true in O(1) memory (zero SQLite IO) when (agentType, sessionID)
+// is currently the session of the top Room Lead in an active Workroom. Used by runtime.Manager
+// to prefer evicting non-Lead idle processes before an active Room Lead process.
+func (m *Manager) IsActiveLeadSession(agentType, sessionID string) bool {
+	key := runtime.SessionKey{
+		AgentType: strings.TrimSpace(agentType),
+		SessionID: strings.TrimSpace(sessionID),
+	}
+	if key.AgentType == "" || key.SessionID == "" {
+		return false
+	}
+	m.mu.Lock()
+	mk, ok := m.sessionIndex[key]
+	if !ok {
+		m.mu.Unlock()
+		return false
+	}
+	leadID, active := m.activeRoomLead[mk.roomID]
+	m.mu.Unlock()
+	return active && leadID != "" && leadID == mk.coworkerID
 }
 
 func (m *Manager) revertMemberIdle(roomID, coworkerID string) {

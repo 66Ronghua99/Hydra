@@ -104,6 +104,9 @@ type WorkroomMember struct {
 	Title                 string                       `json:"title,omitempty"`
 	Avatar                string                       `json:"avatar,omitempty"`
 	Color                 string                       `json:"color,omitempty"`
+	RoleTag               string                       `json:"role_tag,omitempty"` // "lead" | "sub_lead" | "assistant" | "member"
+	ReportsTo             string                       `json:"reports_to,omitempty"`
+	RoomMandate           string                       `json:"room_mandate,omitempty"`
 	WorkspaceAccess       map[string]string            `json:"workspace_access,omitempty"`
 	SessionAgentType      string                       `json:"session_agent_type,omitempty"`
 	SessionID             string                       `json:"session_id,omitempty"`
@@ -158,12 +161,14 @@ type WorkroomMessageMeta struct {
 	CronExpr        string   `json:"cron_expr,omitempty"`
 	Timezone        string   `json:"timezone,omitempty"`
 	ManualTrigger   bool     `json:"manual_trigger,omitempty"`
-	RosterEventKind string   `json:"roster_event_kind,omitempty"` // "member_joined" | "member_left" | "group_imported" | "group_synced" | "lead_changed"
+	RosterEventKind string   `json:"roster_event_kind,omitempty"` // "member_joined" | "member_left" | "group_imported" | "group_synced" | "lead_changed" | "org_updated"
 	RosterRev       int64    `json:"roster_rev,omitempty"`
 	GroupID         string   `json:"group_id,omitempty"`
 	GroupName       string   `json:"group_name,omitempty"`
 	AddedMembers    []string `json:"added_members,omitempty"`
 	RemovedMembers  []string `json:"removed_members,omitempty"`
+	UpdatedMembers  []string `json:"updated_members,omitempty"`
+	CharterUpdated  bool     `json:"charter_updated,omitempty"`
 	LeadCoworkerID  string   `json:"lead_coworker_id,omitempty"`
 }
 
@@ -378,6 +383,9 @@ type WorkroomMemberInviteSpec struct {
 	CoworkerID      string            `json:"coworker_id"`
 	ScopeRoot       string            `json:"scope_root,omitempty"`
 	WorkspaceAccess map[string]string `json:"workspace_access,omitempty"`
+	RoleTag         string            `json:"role_tag,omitempty"`
+	ReportsTo       string            `json:"reports_to,omitempty"`
+	RoomMandate     string            `json:"room_mandate,omitempty"`
 }
 
 // CreateWorkroomRequest creates a new Workroom with initial workspaces and members.
@@ -504,6 +512,9 @@ type InviteWorkroomMemberRequest struct {
 	CoworkerID      string            `json:"coworker_id"`
 	ScopeRoot       string            `json:"scope_root,omitempty"`
 	WorkspaceAccess map[string]string `json:"workspace_access,omitempty"`
+	RoleTag         string            `json:"role_tag,omitempty"`
+	ReportsTo       string            `json:"reports_to,omitempty"`
+	RoomMandate     string            `json:"room_mandate,omitempty"`
 	SetAsLead       bool              `json:"set_as_lead,omitempty"`
 	NotifyLead      *bool             `json:"notify_lead,omitempty"`
 }
@@ -1035,22 +1046,28 @@ type CoworkerSetupSessionUpdatedEvent struct {
 // --- Work Groups & Dynamic Sync DTOs ---
 
 type CoworkerGroupMemberSpec struct {
-	CoworkerID    string `json:"coworker_id"`
-	ScopeRoot     string `json:"scope_root,omitempty"`
-	DefaultAccess string `json:"default_access,omitempty"` // "ro" (default) | "rw"
+	CoworkerID       string `json:"coworker_id"`
+	ScopeRoot        string `json:"scope_root,omitempty"`
+	DefaultAccess    string `json:"default_access,omitempty"` // "ro" (default) | "rw"
+	RoleTag          string `json:"role_tag,omitempty"`       // "lead" | "sub_lead" | "assistant" | "member"
+	DefaultReportsTo string `json:"default_reports_to,omitempty"`
+	DefaultMandate   string `json:"default_mandate,omitempty"` // <= 1024 B
 }
 
 type CoworkerGroupMemberView struct {
-	CoworkerID    string `json:"coworker_id"`
-	ScopeRoot     string `json:"scope_root,omitempty"`
-	DefaultAccess string `json:"default_access"`
-	SortOrder     int    `json:"sort_order"`
-	DisplayName   string `json:"display_name,omitempty"`
-	Title         string `json:"title,omitempty"`
-	Avatar        string `json:"avatar,omitempty"`
-	Color         string `json:"color,omitempty"`
-	TrustStatus   string `json:"trust_status,omitempty"` // "trusted" | "untrusted" | "modified" | "missing"
-	CLI           string `json:"cli,omitempty"`
+	CoworkerID       string `json:"coworker_id"`
+	ScopeRoot        string `json:"scope_root,omitempty"`
+	DefaultAccess    string `json:"default_access"`
+	RoleTag          string `json:"role_tag,omitempty"`
+	DefaultReportsTo string `json:"default_reports_to,omitempty"`
+	DefaultMandate   string `json:"default_mandate,omitempty"`
+	SortOrder        int    `json:"sort_order"`
+	DisplayName      string `json:"display_name,omitempty"`
+	Title            string `json:"title,omitempty"`
+	Avatar           string `json:"avatar,omitempty"`
+	Color            string `json:"color,omitempty"`
+	TrustStatus      string `json:"trust_status,omitempty"` // "trusted" | "untrusted" | "modified" | "missing"
+	CLI              string `json:"cli,omitempty"`
 }
 
 type CoworkerGroup struct {
@@ -1212,4 +1229,26 @@ type UpdateWorkroomGroupLinkResponse struct {
 type CoworkerGroupsUpdatedEvent struct {
 	MachineID string          `json:"machine_id"`
 	Groups    []CoworkerGroup `json:"groups"`
+}
+
+// --- Workroom Org Hierarchy & Mandate Update RPC ---
+
+type WorkroomMemberOrgPatch struct {
+	CoworkerID  string  `json:"coworker_id"`
+	RoleTag     *string `json:"role_tag,omitempty"`     // "lead" | "sub_lead" | "assistant" | "member"
+	ReportsTo   *string `json:"reports_to,omitempty"`   // "" clears reporting line
+	RoomMandate *string `json:"room_mandate,omitempty"` // "" clears mandate; <= 1024 B
+}
+
+type UpdateWorkroomOrgRequest struct {
+	RoomID                string                   `json:"room_id"`
+	LeadCoworkerID        *string                  `json:"lead_coworker_id,omitempty"`
+	Charter               *string                  `json:"charter,omitempty"`
+	Members               []WorkroomMemberOrgPatch `json:"members,omitempty"`
+	NotifyLeadDoubleCheck bool                     `json:"notify_lead_double_check,omitempty"`
+}
+
+type UpdateWorkroomOrgResponse struct {
+	OK       bool            `json:"ok"`
+	Workroom WorkroomSummary `json:"workroom"`
 }

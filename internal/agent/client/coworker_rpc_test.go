@@ -442,6 +442,17 @@ func (s *stubCoworkerService) UpdateWorkroomGroupLink(_ context.Context, req pro
 	}, nil
 }
 
+func (s *stubCoworkerService) UpdateWorkroomOrg(_ context.Context, req protocol.UpdateWorkroomOrgRequest) (*protocol.UpdateWorkroomOrgResponse, error) {
+	s.record("update_workroom_org")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.UpdateWorkroomOrgResponse{
+		OK:       true,
+		Workroom: protocol.WorkroomSummary{ID: req.RoomID},
+	}, nil
+}
+
 func (s *stubCoworkerService) TrustCoworker(_ context.Context, req protocol.TrustCoworkerRequest) (*protocol.TrustCoworkerResponse, error) {
 	s.record("trust_coworker")
 	if s.errOverride != nil {
@@ -822,10 +833,11 @@ func TestCoworkerRPC_All4ReadAnd16SignedWrites(t *testing.T) {
 		{protocol.ActionImportGroupToWorkroom, protocol.ImportGroupToWorkroomRequest{RoomID: "rm-1", GroupID: "grp-1", SyncMode: "manual"}},
 		{protocol.ActionSyncWorkroomGroup, protocol.SyncWorkroomGroupRequest{RoomID: "rm-1", GroupID: "grp-1"}},
 		{protocol.ActionUpdateWorkroomGroupLink, protocol.UpdateWorkroomGroupLinkRequest{RoomID: "rm-1", GroupID: "grp-1", SyncMode: &syncAuto}},
+		{protocol.ActionUpdateWorkroomOrg, protocol.UpdateWorkroomOrgRequest{RoomID: "rm-1", Charter: &title, NotifyLeadDoubleCheck: true}},
 	}
 
-	if len(writeCases) != 39 {
-		t.Fatalf("expected 39 write actions, got %d", len(writeCases))
+	if len(writeCases) != 40 {
+		t.Fatalf("expected 40 write actions, got %d", len(writeCases))
 	}
 
 	for i, wc := range writeCases {

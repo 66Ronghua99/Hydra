@@ -110,6 +110,7 @@ func TestCoworkerDispatchNilServiceRejectionAndAudit(t *testing.T) {
 		protocol.ActionUpdateWorkroomMemory,
 		protocol.ActionCreateCoworkerGroup,
 		protocol.ActionImportGroupToWorkroom,
+		protocol.ActionUpdateWorkroomOrg,
 	}
 	for _, action := range writeActions {
 		res, rpcErr, handled := tc.dispatchCoworkerWrite(ctx, protocol.SignedWriteEnvelope{
@@ -188,6 +189,7 @@ func TestCoworkerDispatchInvalidPayloadAndAudit(t *testing.T) {
 		protocol.ActionCreateWorkroomSchedule,
 		protocol.ActionCreateCoworkerGroup,
 		protocol.ActionSyncWorkroomGroup,
+		protocol.ActionUpdateWorkroomOrg,
 	}
 	for _, action := range writeMalformed {
 		res, rpcErr, handled := tc.dispatchCoworkerWrite(ctx, protocol.SignedWriteEnvelope{

@@ -1837,6 +1837,7 @@ func isKnownAction(action string) bool {
 		protocol.ActionImportGroupToWorkroom,
 		protocol.ActionSyncWorkroomGroup,
 		protocol.ActionUpdateWorkroomGroupLink,
+		protocol.ActionUpdateWorkroomOrg,
 		protocol.ActionStartCoworkerSetupSession,
 		protocol.ActionSendCoworkerSetupPrompt,
 		protocol.ActionRespondCoworkerSetupInteraction,

@@ -96,11 +96,14 @@ func (m *Manager) hydrateGroupDTO(g StoredCoworkerGroup) protocol.CoworkerGroup 
 	members := make([]protocol.CoworkerGroupMemberView, 0, len(g.Members))
 	for _, gm := range g.Members {
 		view := protocol.CoworkerGroupMemberView{
-			CoworkerID:    gm.CoworkerID,
-			ScopeRoot:     gm.ScopeRoot,
-			DefaultAccess: gm.DefaultAccess,
-			SortOrder:     gm.SortOrder,
-			TrustStatus:   "missing",
+			CoworkerID:       gm.CoworkerID,
+			ScopeRoot:        gm.ScopeRoot,
+			DefaultAccess:    gm.DefaultAccess,
+			RoleTag:          gm.RoleTag,
+			DefaultReportsTo: gm.DefaultReportsTo,
+			DefaultMandate:   gm.DefaultMandate,
+			SortOrder:        gm.SortOrder,
+			TrustStatus:      "missing",
 		}
 		if detail, err := m.roster.Get(gm.ScopeRoot, gm.CoworkerID); err == nil {
 			view.DisplayName = detail.Summary.Name
@@ -156,10 +159,13 @@ func (m *Manager) normalizeGroupMemberSpecs(specs []protocol.CoworkerGroupMember
 			}
 		}
 		out = append(out, StoredCoworkerGroupMember{
-			CoworkerID:    strings.TrimSpace(spec.CoworkerID),
-			ScopeRoot:     normScope,
-			DefaultAccess: strings.TrimSpace(spec.DefaultAccess),
-			SortOrder:     i,
+			CoworkerID:       strings.TrimSpace(spec.CoworkerID),
+			ScopeRoot:        normScope,
+			DefaultAccess:    strings.TrimSpace(spec.DefaultAccess),
+			RoleTag:          strings.TrimSpace(spec.RoleTag),
+			DefaultReportsTo: strings.TrimSpace(spec.DefaultReportsTo),
+			DefaultMandate:   strings.TrimSpace(spec.DefaultMandate),
+			SortOrder:        i,
 		})
 	}
 	return out, nil
@@ -733,21 +739,47 @@ func (m *Manager) evaluateAndApplyGroupSync(
 		return room, report, nil
 	}
 
-	// 3. Apply removals safely (never force-killing running members unless ForceRemoveRunning=true).
+	// 3. Apply removals safely (never force-killing running/waiting_input/inFlight members unless ForceRemoveRunning=true),
+	//    atomically re-attaching subordinates of any removed middle node.
+	var reattachedMembers []string
+	reattachedSeen := make(map[string]struct{})
 	for _, mem := range toRemove {
 		m.cancelAutoRotateForMember(room.ID, mem.CoworkerID)
 		m.teardownMemberRuntime(ctx, room.ID, mem)
 		m.releaseEphemeralImagesForMember(room.ID, mem.CoworkerID)
 		m.CleanupMemberTokenFile(room.ID, mem.CoworkerID)
-		if err := m.store.RemoveWorkroomMember(room.ID, mem.CoworkerID); err != nil {
+		reattached, err := m.store.RemoveWorkroomMemberWithReattach(room.ID, mem.CoworkerID)
+		if err != nil {
 			return protocol.WorkroomSummary{}, report, err
 		}
+		for _, rid := range reattached {
+			if _, dup := reattachedSeen[rid]; !dup {
+				reattachedSeen[rid] = struct{}{}
+				reattachedMembers = append(reattachedMembers, rid)
+			}
+		}
 		if room.LeadCoworkerID == mem.CoworkerID {
-			empty := ""
-			_, _ = m.store.UpdateWorkroom(room.ID, WorkroomPatch{LeadCoworkerID: &empty})
 			room.LeadCoworkerID = ""
 		}
+		m.drainPendingRoomDeliveries(room.ID)
 	}
+
+	// Reload surviving room members so org coordination sees accurate current state.
+	survivingRoom := room
+	if len(toRemove) > 0 {
+		if fresh, ferr := m.store.GetWorkroom(room.ID); ferr == nil {
+			survivingRoom = fresh
+		}
+	}
+	effectiveTopLead := survivingRoom.LeadCoworkerID
+	if opts.ApplyLead && group.DefaultLeadID != "" && effectiveTopLead == "" {
+		effectiveTopLead = group.DefaultLeadID
+	}
+	addedIDSet := make(map[string]struct{}, len(toAdd))
+	for _, mem := range toAdd {
+		addedIDSet[mem.CoworkerID] = struct{}{}
+	}
+	coordinatedOrg := CoordinateImportedGroupOrg(survivingRoom.Members, effectiveTopLead, group, addedIDSet)
 
 	// 4. Apply additions (new members remain strictly idle; zero cold-start processes spawned).
 	// If a concurrent InviteWorkroomMember filled the 16-member cap or inserted the same coworker
@@ -756,6 +788,11 @@ func (m *Manager) evaluateAndApplyGroupSync(
 	roomToken, _ := m.store.GetWorkroomToken(room.ID)
 	actualAdded := make([]string, 0, len(toAdd))
 	for _, mem := range toAdd {
+		if orgNode, ok := coordinatedOrg[mem.CoworkerID]; ok {
+			mem.RoleTag = orgNode.RoleTag
+			mem.ReportsTo = orgNode.ReportsTo
+			mem.RoomMandate = orgNode.Mandate
+		}
 		added, err := m.store.AddWorkroomMember(mem)
 		if err != nil {
 			delete(nextSyncedSet, mem.CoworkerID)
@@ -782,13 +819,30 @@ func (m *Manager) evaluateAndApplyGroupSync(
 
 	// 5. Optional Lead & Charter inheritance on import.
 	leadChanged := false
-	newLeadID := room.LeadCoworkerID
-	if opts.ApplyLead && group.DefaultLeadID != "" && room.LeadCoworkerID != group.DefaultLeadID {
-		if _, err := m.store.GetWorkroomMember(room.ID, group.DefaultLeadID); err == nil {
-			lead := group.DefaultLeadID
-			if _, uerr := m.store.UpdateWorkroom(room.ID, WorkroomPatch{LeadCoworkerID: &lead}); uerr == nil {
-				leadChanged = true
-				newLeadID = lead
+	newLeadID := survivingRoom.LeadCoworkerID
+	if opts.ApplyLead && group.DefaultLeadID != "" && survivingRoom.LeadCoworkerID != group.DefaultLeadID {
+		if freshRoom, ferr := m.store.GetWorkroom(room.ID); ferr == nil {
+			hasTarget := false
+			orgNodes := make([]OrgNode, len(freshRoom.Members))
+			for i, mem := range freshRoom.Members {
+				if mem.CoworkerID == group.DefaultLeadID {
+					hasTarget = true
+				}
+				orgNodes[i] = OrgNode{ID: mem.CoworkerID, RoleTag: mem.RoleTag, ReportsTo: mem.ReportsTo, Mandate: mem.RoomMandate}
+			}
+			if hasTarget {
+				rebalanced, changedIDs := RebalanceOnLeadChange(orgNodes, freshRoom.LeadCoworkerID, group.DefaultLeadID)
+				if uerr := m.store.ApplyWorkroomOrgTx(room.ID, group.DefaultLeadID, freshRoom.Charter, rebalanced); uerr == nil {
+					leadChanged = true
+					newLeadID = group.DefaultLeadID
+					for _, cid := range changedIDs {
+						if _, dup := reattachedSeen[cid]; !dup {
+							reattachedSeen[cid] = struct{}{}
+							reattachedMembers = append(reattachedMembers, cid)
+						}
+					}
+					m.refreshActiveRoomLeadCache(room.ID)
+				}
 			}
 		}
 	}
@@ -825,7 +879,7 @@ func (m *Manager) evaluateAndApplyGroupSync(
 	}
 
 	// 7. Record atomic roster_rev + single merged system_notice + optional Lead-only gentle wakeup.
-	if len(report.Added) > 0 || len(report.Removed) > 0 || leadChanged {
+	if len(report.Added) > 0 || len(report.Removed) > 0 || len(reattachedMembers) > 0 || leadChanged {
 		eventKind := opts.EventKind
 		if eventKind == "" {
 			eventKind = RosterEventKindGroupSynced
@@ -836,6 +890,7 @@ func (m *Manager) evaluateAndApplyGroupSync(
 			GroupName:       group.Name,
 			AddedMembers:    report.Added,
 			RemovedMembers:  report.Removed,
+			UpdatedMembers:  reattachedMembers,
 		}
 		if leadChanged {
 			meta.LeadCoworkerID = newLeadID
@@ -861,6 +916,8 @@ func (m *Manager) recordRosterChangeAndNotify(roomID, kind string, meta protocol
 		GroupName:      meta.GroupName,
 		AddedMembers:   meta.AddedMembers,
 		RemovedMembers: meta.RemovedMembers,
+		UpdatedMembers: meta.UpdatedMembers,
+		CharterUpdated: meta.CharterUpdated,
 		LeadCoworkerID: meta.LeadCoworkerID,
 	}
 	newRev, err := m.store.RecordRosterEvent(roomID, kind, payload)
@@ -963,11 +1020,30 @@ func formatRosterSystemNoticeBody(kind string, meta protocol.WorkroomMessageMeta
 		} else {
 			summary = fmt.Sprintf("Work Group %q synced.", groupLabel)
 		}
+	case RosterEventKindOrgUpdated:
+		var parts []string
+		if meta.CharterUpdated {
+			parts = append(parts, "charter updated")
+		}
+		if strings.TrimSpace(meta.LeadCoworkerID) != "" {
+			parts = append(parts, fmt.Sprintf("Room Lead set to @%s", strings.TrimSpace(meta.LeadCoworkerID)))
+		}
+		if len(meta.UpdatedMembers) > 0 {
+			parts = append(parts, "updated org/mandates for "+formatAtMentions(meta.UpdatedMembers))
+		}
+		if len(parts) > 0 {
+			summary = "Organization update: " + strings.Join(parts, "; ") + "."
+		} else {
+			summary = "Workroom organization updated."
+		}
 	default:
 		summary = "Workroom roster updated."
 	}
 
 	if notifyLead && strings.TrimSpace(leadID) != "" {
+		if kind == RosterEventKindOrgUpdated {
+			return summary + "\n\nRoom Lead (@" + strings.TrimSpace(leadID) + "): please double-check the updated Room Charter, reporting hierarchy, and member mandates; confirm or propose adjustments to `@owner`, or run `<cw> idle` if everything looks good."
+		}
 		return summary + "\n\nRoom Lead (@" + strings.TrimSpace(leadID) + "): please review whether any active or pending work should be split or delegated to keep your main thread light; run `<cw> idle` if no rebalance is needed."
 	}
 	return summary
@@ -1012,6 +1088,27 @@ func (m *Manager) BuildRosterDeltaPrompt(room protocol.WorkroomSummary, afterRev
 			}
 			for _, cid := range ev.Payload.RemovedMembers {
 				fmt.Fprintf(&b, "- - @%s left the workroom\n", cid)
+			}
+			if ev.Payload.CharterUpdated {
+				b.WriteString("- * Workroom Charter was updated (run `<cw> roster` to read the latest charter)\n")
+			}
+			for _, cid := range ev.Payload.UpdatedMembers {
+				if mem, ok := memberByID[cid]; ok {
+					roleTag := mem.RoleTag
+					if roleTag == "" {
+						roleTag = RoleTagMember
+					}
+					repPart := ""
+					if strings.TrimSpace(mem.ReportsTo) != "" {
+						repPart = " -> @" + strings.TrimSpace(mem.ReportsTo)
+					}
+					mandatePart := ""
+					if strings.TrimSpace(mem.RoomMandate) != "" {
+						safeM := strings.NewReplacer("<", "&lt;", ">", "&gt;").Replace(singleLinePreview(mem.RoomMandate, 96))
+						mandatePart = fmt.Sprintf(" | mandate: %s", safeM)
+					}
+					fmt.Fprintf(&b, "- ~ @%s [%s]%s%s\n", cid, roleTag, repPart, mandatePart)
+				}
 			}
 			if ev.Kind == RosterEventKindLeadChanged || strings.TrimSpace(ev.Payload.LeadCoworkerID) != "" {
 				if lead := strings.TrimSpace(ev.Payload.LeadCoworkerID); lead != "" {
@@ -1061,6 +1158,9 @@ type RosterMemberView struct {
 	CoworkerID    string `json:"coworker_id"`
 	DisplayName   string `json:"display_name"`
 	Title         string `json:"title,omitempty"`
+	RoleTag       string `json:"role_tag,omitempty"`
+	ReportsTo     string `json:"reports_to,omitempty"`
+	RoomMandate   string `json:"room_mandate,omitempty"`
 	Status        string `json:"status"`
 	IsLead        bool   `json:"is_lead"`
 	AccessSummary string `json:"access_summary"`
@@ -1077,7 +1177,7 @@ type WorkroomRosterView struct {
 }
 
 // RosterForCoworker returns a strictly read-only snapshot of the Workroom's current
-// members, Lead, roster_rev, and optional Charter for an authenticated member.
+// members, Lead, hierarchy/mandates, roster_rev, and optional Charter for an authenticated member.
 func (m *Manager) RosterForCoworker(roomID, _ string) (WorkroomRosterView, error) {
 	room, err := m.store.GetWorkroom(roomID)
 	if err != nil {
@@ -1085,10 +1185,21 @@ func (m *Manager) RosterForCoworker(roomID, _ string) (WorkroomRosterView, error
 	}
 	members := make([]RosterMemberView, 0, len(room.Members))
 	for _, mem := range room.Members {
+		roleTag := mem.RoleTag
+		if roleTag == "" {
+			if room.LeadCoworkerID != "" && mem.CoworkerID == room.LeadCoworkerID {
+				roleTag = RoleTagLead
+			} else {
+				roleTag = RoleTagMember
+			}
+		}
 		members = append(members, RosterMemberView{
 			CoworkerID:    mem.CoworkerID,
 			DisplayName:   mem.DisplayName,
 			Title:         mem.Title,
+			RoleTag:       roleTag,
+			ReportsTo:     mem.ReportsTo,
+			RoomMandate:   mem.RoomMandate,
 			Status:        mem.Status,
 			IsLead:        room.LeadCoworkerID != "" && mem.CoworkerID == room.LeadCoworkerID,
 			AccessSummary: formatMemberAccessSummary(room.Workspaces, mem),

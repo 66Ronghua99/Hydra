@@ -31,6 +31,24 @@ func (m *Manager) validateAndBuildMember(roomID string, spec protocol.WorkroomMe
 		}
 		access[strings.TrimSpace(k)] = v
 	}
+	roleTag := strings.TrimSpace(spec.RoleTag)
+	if roleTag != "" {
+		var rerr error
+		roleTag, rerr = NormalizeRoleTag(roleTag)
+		if rerr != nil {
+			return protocol.WorkroomMember{}, rerr
+		}
+	}
+	reportsTo := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(spec.ReportsTo), "@"))
+	if reportsTo != "" {
+		if err := ValidateCoworkerID(reportsTo); err != nil {
+			return protocol.WorkroomMember{}, fmt.Errorf("%w: invalid reports_to %q", ErrInvalidInput, spec.ReportsTo)
+		}
+	}
+	mandate, err := ValidateRoomMandate(spec.RoomMandate)
+	if err != nil {
+		return protocol.WorkroomMember{}, err
+	}
 	return protocol.WorkroomMember{
 		RoomID:          roomID,
 		CoworkerID:      detail.Summary.ID,
@@ -39,6 +57,9 @@ func (m *Manager) validateAndBuildMember(roomID string, spec protocol.WorkroomMe
 		Title:           detail.Summary.Title,
 		Avatar:          detail.Summary.Avatar,
 		Color:           detail.Summary.Color,
+		RoleTag:         roleTag,
+		ReportsTo:       reportsTo,
+		RoomMandate:     mandate,
 		WorkspaceAccess: access,
 		Status:          MemberStatusIdle,
 	}, nil
@@ -59,14 +80,18 @@ func (m *Manager) teardownMemberRuntime(ctx context.Context, roomID string, memb
 }
 
 func (m *Manager) InviteWorkroomMember(_ context.Context, req protocol.InviteWorkroomMemberRequest) (*protocol.InviteWorkroomMemberResponse, error) {
+	m.groupSyncMu.Lock()
 	room, err := m.store.GetWorkroom(req.RoomID)
 	if err != nil {
+		m.groupSyncMu.Unlock()
 		return nil, err
 	}
 	if room.Status == WorkroomStatusArchived {
+		m.groupSyncMu.Unlock()
 		return nil, fmt.Errorf("%w: workroom %q is archived", ErrConflict, req.RoomID)
 	}
 	if len(room.Members) >= MaxMembersPerWorkroom {
+		m.groupSyncMu.Unlock()
 		return nil, fmt.Errorf("%w: workroom %q reached maximum member limit (%d)", ErrInvalidInput, req.RoomID, MaxMembersPerWorkroom)
 	}
 
@@ -74,14 +99,65 @@ func (m *Manager) InviteWorkroomMember(_ context.Context, req protocol.InviteWor
 		CoworkerID:      req.CoworkerID,
 		ScopeRoot:       req.ScopeRoot,
 		WorkspaceAccess: req.WorkspaceAccess,
+		RoleTag:         req.RoleTag,
+		ReportsTo:       req.ReportsTo,
+		RoomMandate:     req.RoomMandate,
 	}
 	member, err := m.validateAndBuildMember(room.ID, memberSpec)
 	if err != nil {
+		m.groupSyncMu.Unlock()
 		return nil, err
+	}
+
+	// Validate org tree invariants before inserting (including SetAsLead rebalance if requested).
+	nextTopLead := room.LeadCoworkerID
+	if req.SetAsLead {
+		nextTopLead = member.CoworkerID
+		member.RoleTag = RoleTagLead
+		member.ReportsTo = ""
+	}
+	candidateNodes := make([]OrgNode, 0, len(room.Members)+1)
+	for _, existing := range room.Members {
+		role := existing.RoleTag
+		if room.LeadCoworkerID != "" && existing.CoworkerID == room.LeadCoworkerID {
+			role = RoleTagLead
+		} else if role == "" {
+			role = RoleTagMember
+		}
+		candidateNodes = append(candidateNodes, OrgNode{
+			ID:        existing.CoworkerID,
+			RoleTag:   role,
+			ReportsTo: existing.ReportsTo,
+			Mandate:   existing.RoomMandate,
+		})
+	}
+	candidateNodes = append(candidateNodes, OrgNode{
+		ID:        member.CoworkerID,
+		RoleTag:   member.RoleTag,
+		ReportsTo: member.ReportsTo,
+		Mandate:   member.RoomMandate,
+	})
+	var rebalancedNodes []OrgNode
+	if req.SetAsLead && room.LeadCoworkerID != "" && room.LeadCoworkerID != member.CoworkerID {
+		candidateNodes, _ = RebalanceOnLeadChange(candidateNodes, room.LeadCoworkerID, member.CoworkerID)
+		rebalancedNodes = candidateNodes
+	}
+	validatedOrg, err := ValidateOrgTree(candidateNodes, nextTopLead)
+	if err != nil {
+		m.groupSyncMu.Unlock()
+		return nil, err
+	}
+	for _, n := range validatedOrg {
+		if n.ID == member.CoworkerID {
+			member.RoleTag = n.RoleTag
+			member.ReportsTo = n.ReportsTo
+			member.RoomMandate = n.Mandate
+		}
 	}
 
 	added, err := m.store.AddWorkroomMember(member)
 	if err != nil {
+		m.groupSyncMu.Unlock()
 		return nil, err
 	}
 	if tok, terr := m.store.GetWorkroomToken(room.ID); terr == nil && strings.TrimSpace(tok) != "" {
@@ -93,16 +169,26 @@ func (m *Manager) InviteWorkroomMember(_ context.Context, req protocol.InviteWor
 		AddedMembers:    []string{added.CoworkerID},
 	}
 	if req.SetAsLead {
-		leadID := added.CoworkerID
-		if _, err := m.store.UpdateWorkroom(room.ID, WorkroomPatch{LeadCoworkerID: &leadID}); err != nil {
-			return nil, err
+		if len(rebalancedNodes) > 0 {
+			if err := m.store.ApplyWorkroomOrgTx(room.ID, added.CoworkerID, room.Charter, validatedOrg); err != nil {
+				m.groupSyncMu.Unlock()
+				return nil, err
+			}
+		} else {
+			leadID := added.CoworkerID
+			if _, err := m.store.UpdateWorkroom(room.ID, WorkroomPatch{LeadCoworkerID: &leadID}); err != nil {
+				m.groupSyncMu.Unlock()
+				return nil, err
+			}
 		}
-		meta.LeadCoworkerID = leadID
+		m.refreshActiveRoomLeadCache(room.ID)
+		meta.LeadCoworkerID = added.CoworkerID
 	}
 
 	m.recordRosterChangeAndNotify(room.ID, RosterEventKindMemberJoined, meta, boolOrDefault(req.NotifyLead, true))
 
 	updated, err := m.store.GetWorkroom(room.ID)
+	m.groupSyncMu.Unlock()
 	if err != nil {
 		return nil, err
 	}
@@ -129,28 +215,32 @@ func (m *Manager) RemoveWorkroomMember(ctx context.Context, req protocol.RemoveW
 	}
 	m.cancelAutoRotateForMember(room.ID, req.CoworkerID)
 
+	// Keep potentially blocking runtime cancellation outside groupSyncMu.
 	m.teardownMemberRuntime(ctx, room.ID, member)
 
 	m.releaseEphemeralImagesForMember(room.ID, member.CoworkerID)
 	m.CleanupMemberTokenFile(room.ID, member.CoworkerID)
 
-	if err := m.store.RemoveWorkroomMember(room.ID, member.CoworkerID); err != nil {
+	m.groupSyncMu.Lock()
+	reattached, err := m.store.RemoveWorkroomMemberWithReattach(room.ID, member.CoworkerID)
+	if err != nil {
+		m.groupSyncMu.Unlock()
 		return nil, err
 	}
-	if room.LeadCoworkerID == member.CoworkerID {
-		empty := ""
-		_, _ = m.store.UpdateWorkroom(room.ID, WorkroomPatch{LeadCoworkerID: &empty})
-	}
+	m.refreshActiveRoomLeadCache(room.ID)
 
 	m.recordRosterChangeAndNotify(room.ID, RosterEventKindMemberLeft, protocol.WorkroomMessageMeta{
 		RosterEventKind: RosterEventKindMemberLeft,
 		RemovedMembers:  []string{member.CoworkerID},
+		UpdatedMembers:  reattached,
 	}, boolOrDefault(req.NotifyLead, true))
 
 	updated, err := m.store.GetWorkroom(room.ID)
+	m.groupSyncMu.Unlock()
 	if err != nil {
 		return nil, err
 	}
+	m.drainPendingRoomDeliveries(room.ID)
 	m.emitWorkroomUpdated(updated)
 	return &protocol.RemoveWorkroomMemberResponse{
 		OK:       true,
@@ -159,34 +249,65 @@ func (m *Manager) RemoveWorkroomMember(ctx context.Context, req protocol.RemoveW
 }
 
 func (m *Manager) SetWorkroomLead(_ context.Context, req protocol.SetWorkroomLeadRequest) (*protocol.SetWorkroomLeadResponse, error) {
+	m.groupSyncMu.Lock()
 	room, err := m.store.GetWorkroom(req.RoomID)
 	if err != nil {
+		m.groupSyncMu.Unlock()
 		return nil, err
 	}
 	if room.Status == WorkroomStatusArchived {
+		m.groupSyncMu.Unlock()
 		return nil, fmt.Errorf("%w: workroom %q is archived", ErrConflict, req.RoomID)
 	}
 
 	leadID := strings.TrimSpace(req.LeadCoworkerID)
 	if leadID != "" {
 		if _, err := m.store.GetWorkroomMember(room.ID, leadID); err != nil {
+			m.groupSyncMu.Unlock()
 			return nil, fmt.Errorf("%w: coworker %q is not a member of workroom %q", ErrNotFound, leadID, room.ID)
 		}
 	}
 
 	changed := leadID != room.LeadCoworkerID
-	updated, err := m.store.UpdateWorkroom(room.ID, WorkroomPatch{LeadCoworkerID: &leadID})
-	if err != nil {
-		return nil, err
-	}
+	var updatedMembers []string
 	if changed {
+		nodes := make([]OrgNode, len(room.Members))
+		for i, mem := range room.Members {
+			role := mem.RoleTag
+			if room.LeadCoworkerID != "" && mem.CoworkerID == room.LeadCoworkerID {
+				role = RoleTagLead
+			} else if role == "" {
+				role = RoleTagMember
+			}
+			nodes[i] = OrgNode{
+				ID:        mem.CoworkerID,
+				RoleTag:   role,
+				ReportsTo: mem.ReportsTo,
+				Mandate:   mem.RoomMandate,
+			}
+		}
+		rebalanced, changedIDs := RebalanceOnLeadChange(nodes, room.LeadCoworkerID, leadID)
+		validated, verr := ValidateOrgTree(rebalanced, leadID)
+		if verr != nil {
+			m.groupSyncMu.Unlock()
+			return nil, verr
+		}
+		if err := m.store.ApplyWorkroomOrgTx(room.ID, leadID, room.Charter, validated); err != nil {
+			m.groupSyncMu.Unlock()
+			return nil, err
+		}
+		updatedMembers = changedIDs
+		m.refreshActiveRoomLeadCache(room.ID)
 		m.recordRosterChangeAndNotify(room.ID, RosterEventKindLeadChanged, protocol.WorkroomMessageMeta{
 			RosterEventKind: RosterEventKindLeadChanged,
 			LeadCoworkerID:  leadID,
+			UpdatedMembers:  updatedMembers,
 		}, false)
-		if fresh, ferr := m.store.GetWorkroom(room.ID); ferr == nil {
-			updated = fresh
-		}
+	}
+	updated, err := m.store.GetWorkroom(room.ID)
+	m.groupSyncMu.Unlock()
+	if err != nil {
+		return nil, err
 	}
 	m.emitWorkroomUpdated(updated)
 	return &protocol.SetWorkroomLeadResponse{

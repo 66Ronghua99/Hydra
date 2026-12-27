@@ -3438,6 +3438,7 @@ func TestIsKnownActionCoversCoworkerWorkGroups(t *testing.T) {
 		protocol.ActionImportGroupToWorkroom,
 		protocol.ActionSyncWorkroomGroup,
 		protocol.ActionUpdateWorkroomGroupLink,
+		protocol.ActionUpdateWorkroomOrg,
 	}
 	for _, a := range actions {
 		if !isKnownAction(a) {

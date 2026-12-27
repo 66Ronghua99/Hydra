@@ -221,6 +221,22 @@ export function formatRosterEventCopy(
     headline = leadId
       ? t("groups.rosterEvent.leadChanged", { lead: `@${leadId.replace(/^@/, "")}` })
       : t("groups.rosterEvent.leadCleared");
+  } else if (kind === "org_updated") {
+    const updated = meta?.updated_members ?? [];
+    const charterUpdated = Boolean(meta?.charter_updated);
+    if (charterUpdated && updated.length > 0) {
+      headline = t("org.rosterEvent.orgAndCharterUpdated", {
+        count: updated.length,
+      });
+    } else if (charterUpdated) {
+      headline = t("org.rosterEvent.charterUpdated");
+    } else if (updated.length > 0) {
+      headline = t("org.rosterEvent.orgUpdatedMembers", {
+        members: formatList(updated.slice(0, 3)) + (updated.length > 3 ? ` +${updated.length - 3}` : ""),
+      });
+    } else {
+      headline = t("org.rosterEvent.orgUpdatedGeneric");
+    }
   }
 
   return {
