@@ -1,5 +1,6 @@
 pub mod bundled_binaries;
 pub mod cli_registry;
+pub mod cli_updater;
 pub mod companion_state;
 pub mod config;
 pub mod enroll_parse;
@@ -21,6 +22,12 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, WindowEvent};
 
 use crate::bundled_binaries::{stage_bundled_binaries_default, StageBundledBinariesResult};
+use crate::cli_updater::{
+    cancel_coding_cli_install as run_cancel_coding_cli_install,
+    check_coding_cli_updates as run_check_coding_cli_updates,
+    install_or_update_coding_cli as run_install_or_update_coding_cli, CodingCliInstallResult,
+    CodingCliUpdatesSnapshot,
+};
 use crate::companion_state::{
     load_default_companion_preferences, save_default_companion_preferences,
     set_default_pinned_hub_url, CompanionPreferences, CompanionPreferencesPatch, HubNetworkMode,
@@ -59,6 +66,32 @@ use crate::system::{
     EnvironmentSnapshot, ServiceStatus, WorkerEnrollRequest,
 };
 use crate::tailscale::{configure_tailscale_serve_https, TailscaleStatus};
+
+#[tauri::command]
+async fn check_coding_cli_updates(force_refresh: bool) -> Result<CodingCliUpdatesSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || run_check_coding_cli_updates(force_refresh))
+        .await
+        .map_err(|e| format!("CLI update check task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn install_or_update_coding_cli(
+    app: AppHandle,
+    cli: String,
+    action: String,
+    use_proxy: Option<bool>,
+) -> Result<CodingCliInstallResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        run_install_or_update_coding_cli(&app, cli, action, use_proxy)
+    })
+    .await
+    .map_err(|e| format!("CLI install/update task failed: {e}"))?
+}
+
+#[tauri::command]
+fn cancel_coding_cli_install() -> Result<bool, String> {
+    run_cancel_coding_cli_install()
+}
 
 #[tauri::command]
 fn get_environment_snapshot(pm: State<'_, Arc<ProcessManager>>) -> Result<EnvironmentSnapshot, String> {
@@ -917,6 +950,9 @@ pub fn run() {
             install_hydra_binaries,
             check_companion_update,
             apply_companion_update,
+            check_coding_cli_updates,
+            install_or_update_coding_cli,
+            cancel_coding_cli_install,
             initialize_embedded_hub,
             start_embedded_hub,
             start_embedded_agent,
