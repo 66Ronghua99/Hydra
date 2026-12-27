@@ -17,6 +17,7 @@ linters:
         taskhub_no_coworker:
           list-mode: lax
           files:
+            - "**/internal/agent/taskhub/*.go"
             - "**/internal/agent/taskhub/**/*.go"
             - "!$test"
           deny:
@@ -25,6 +26,7 @@ linters:
         coworker_no_taskhub:
           list-mode: lax
           files:
+            - "**/internal/agent/coworker/*.go"
             - "**/internal/agent/coworker/**/*.go"
             - "!$test"
           deny:
@@ -33,7 +35,9 @@ linters:
         runtime_watcher_no_orchestrators:
           list-mode: lax
           files:
+            - "**/internal/agent/runtime/*.go"
             - "**/internal/agent/runtime/**/*.go"
+            - "**/internal/agent/watcher/*.go"
             - "**/internal/agent/watcher/**/*.go"
             - "!$test"
           deny:
@@ -44,6 +48,7 @@ linters:
         hub_no_agent:
           list-mode: lax
           files:
+            - "**/internal/hub/*.go"
             - "**/internal/hub/**/*.go"
             - "!$test"
           deny:
@@ -52,6 +57,7 @@ linters:
         protocol_no_agent_or_hub:
           list-mode: lax
           files:
+            - "**/internal/protocol/*.go"
             - "**/internal/protocol/**/*.go"
             - "!$test"
           deny:
@@ -62,7 +68,9 @@ linters:
         fspolicy_fssec_no_higher_layers:
           list-mode: lax
           files:
+            - "**/internal/agent/fspolicy/*.go"
             - "**/internal/agent/fspolicy/**/*.go"
+            - "**/internal/fssec/*.go"
             - "**/internal/fssec/**/*.go"
             - "!$test"
           deny:

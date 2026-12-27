@@ -51,7 +51,120 @@ RATCHET = {
     "web/src/utils/resolveProjectFileLink.ts": 1,
 }
 
-rpc_re = re.compile(r'\.rpc\s*(?:<[^>]*>)?\s*\([^)]*?,\s*["\']([a-z0-9_]+)["\']', re.DOTALL)
+rpc_call_re = re.compile(r'\.rpc\s*(?:<|(?=\())')
+string_lit_re = re.compile(r'^(?:"([a-z0-9_]+)"|\'([a-z0-9_]+)\'|`([a-z0-9_]+)`)')
+
+
+def skip_string(src: str, idx: int) -> int:
+    quote = src[idx]
+    idx += 1
+    n = len(src)
+    while idx < n:
+        ch = src[idx]
+        if ch == "\\":
+            idx += 2
+            continue
+        if ch == quote:
+            return idx + 1
+        idx += 1
+    return n
+
+
+def skip_comment(src: str, idx: int) -> int:
+    n = len(src)
+    if src.startswith("//", idx):
+        nl = src.find("\n", idx + 2)
+        return n if nl == -1 else nl + 1
+    if src.startswith("/*", idx):
+        end = src.find("*/", idx + 2)
+        return n if end == -1 else end + 2
+    return idx
+
+
+def find_raw_rpc_literals(src: str):
+    """Scan .rpc<...>(arg1, arg2, ...) with balanced delimiter depth so nested calls
+    such as client.rpc(getMachineId(), "action", {}) cannot bypass the ratchet."""
+    matches = []
+    n = len(src)
+    for m in rpc_call_re.finditer(src):
+        i = m.end()
+        # If generic type arguments `<...>` follow `.rpc`, balance angle brackets first.
+        if src[i - 1] == "<":
+            depth = 1
+            while i < n and depth > 0:
+                ch = src[i]
+                if ch in ('"', "'", "`"):
+                    i = skip_string(src, i)
+                    continue
+                if ch == "/" and (src.startswith("//", i) or src.startswith("/*", i)):
+                    i = skip_comment(src, i)
+                    continue
+                if ch == "<":
+                    depth += 1
+                elif ch == ">":
+                    depth -= 1
+                i += 1
+            while i < n and src[i].isspace():
+                i += 1
+        if i >= n or src[i] != "(":
+            continue
+        i += 1  # step past '('
+
+        # Scan arg1 up to the first top-level comma, tracking (), [], {}, and strings/comments.
+        paren_depth = 0
+        bracket_depth = 0
+        brace_depth = 0
+        found_comma = False
+        while i < n:
+            ch = src[i]
+            if ch in ('"', "'", "`"):
+                i = skip_string(src, i)
+                continue
+            if ch == "/" and (src.startswith("//", i) or src.startswith("/*", i)):
+                i = skip_comment(src, i)
+                continue
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                if paren_depth == 0 and bracket_depth == 0 and brace_depth == 0:
+                    break
+                paren_depth = max(0, paren_depth - 1)
+            elif ch == "[":
+                bracket_depth += 1
+            elif ch == "]":
+                bracket_depth = max(0, bracket_depth - 1)
+            elif ch == "{":
+                brace_depth += 1
+            elif ch == "}":
+                brace_depth = max(0, brace_depth - 1)
+            elif ch == "," and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0:
+                found_comma = True
+                i += 1
+                break
+            i += 1
+        if not found_comma:
+            continue
+
+        # Skip whitespace/comments before arg2 and inspect if arg2 is a raw string literal.
+        while i < n:
+            if src[i].isspace():
+                i += 1
+            elif src.startswith("//", i) or src.startswith("/*", i):
+                i = skip_comment(src, i)
+            else:
+                break
+        lit = string_lit_re.match(src[i:])
+        if lit:
+            action = lit.group(1) or lit.group(2) or lit.group(3)
+            matches.append(action)
+    return matches
+
+
+# Self-check balanced scanner catches nested-call first arg (e.g. client.rpc(getMachineId(), "foo", {})).
+assert find_raw_rpc_literals('client.rpc(getMachineId(a, b), "new_action", {})') == ["new_action"]
+assert find_raw_rpc_literals('client.rpc<Resp>(getId(), `raw_act`, {})') == ["raw_act"]
+assert find_raw_rpc_literals('client.rpc(getId(), ActionKnown, {})') == []
+
 violations = []
 total_calls = 0
 total_files = 0
@@ -67,7 +180,7 @@ for root_dir in ("web/src", "packages/protocol-ts/src"):
                 continue
             rel = os.path.relpath(os.path.join(cur_root, fname), ".").replace(os.sep, "/")
             with open(rel, "r", encoding="utf-8") as fh:
-                matches = rpc_re.findall(fh.read())
+                matches = find_raw_rpc_literals(fh.read())
             if not matches:
                 continue
             count = len(matches)
