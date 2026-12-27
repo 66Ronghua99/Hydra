@@ -1,10 +1,17 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { WorkroomMessage, WorkroomSummary } from "@hydra/protocol";
+import type { HydraClient, WorkroomMessage, WorkroomSummary } from "@hydra/protocol";
 import { resolveWorkroomFileTarget } from "./coworkerFileLinks.js";
 import { RoomFeedMessageCard } from "./RoomFeedMessageCard.js";
-import { translate, type TranslateFn } from "../../i18n/index.js";
+import { FileLinkCandidatesModal } from "../FileLinkCandidatesModal.js";
+import {
+  extractContextHintPaths,
+  isLikelySecretRelativePath,
+  matchesRelativePathSuffix,
+  resolveProjectFileLink,
+} from "../../utils/resolveProjectFileLink.js";
+import { I18nProvider, translate, type TranslateFn } from "../../i18n/index.js";
 
 const protocolSpy = vi.hoisted(() => ({
   extractMessageFileReferences: null as ReturnType<typeof vi.fn> | null,
@@ -513,5 +520,161 @@ describe("RoomFeedMessageCard Referenced Files chip bar", () => {
     hookHarness.cursor = 0;
     barFn(bar4!.props);
     expect(spy).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("resolveProjectFileLink & FileLinkCandidatesModal", () => {
+  it("enforces strict path-boundary suffix matching and detects likely secret paths", () => {
+    expect(matchesRelativePathSuffix("episodes/ep01/script-v1.md", "script-v1.md")).toBe(true);
+    expect(matchesRelativePathSuffix("episodes/ep01/script-v1.md", "ep01/script-v1.md")).toBe(true);
+    expect(matchesRelativePathSuffix("script-v1.md", "script-v1.md")).toBe(true);
+    expect(matchesRelativePathSuffix("episodes/ep01/my-script-v1.md", "script-v1.md")).toBe(false);
+    expect(matchesRelativePathSuffix("episodes/ep01/script-v1.md.bak", "script-v1.md")).toBe(false);
+    expect(matchesRelativePathSuffix("../outside/script-v1.md", "script-v1.md")).toBe(false);
+    expect(matchesRelativePathSuffix("episodes/EP01/Script-V1.md", "ep01/script-v1.md", true)).toBe(
+      true
+    );
+
+    expect(isLikelySecretRelativePath(".env")).toBe(true);
+    expect(isLikelySecretRelativePath("episodes/ep01/.env.local")).toBe(true);
+    expect(isLikelySecretRelativePath("certs/server.key")).toBe(true);
+    expect(isLikelySecretRelativePath("episodes/credentials/token.yaml")).toBe(true);
+    expect(isLikelySecretRelativePath("episodes/ep01/script-v1.md")).toBe(false);
+  });
+
+  it("resolves unique subdir/cross-workspace matches, flags duplicates with context-hint boost, and guards secret/missing paths", async () => {
+    const rpc = vi.fn(
+      async (_mid: string, _action: string, payload: { project_path: string; query: string }) => {
+        if (payload.query === "script-v1.md" && payload.project_path === "/ws/primary") {
+          return {
+            payload: {
+              entries: [
+                { name: "script-v1.md.bak", path: "episodes/ep01/script-v1.md.bak", is_dir: false },
+                { name: "script-v1.md", path: "episodes/ep01/script-v1.md", is_dir: false },
+              ],
+              truncated: false,
+            },
+          };
+        }
+        if (payload.query === "dup.md") {
+          if (payload.project_path === "/ws/primary") {
+            return {
+              payload: {
+                entries: [{ name: "dup.md", path: "ep01/dup.md", is_dir: false }],
+                truncated: false,
+              },
+            };
+          }
+          return {
+            payload: {
+              entries: [{ name: "dup.md", path: "ep02/dup.md", is_dir: false }],
+              truncated: false,
+            },
+          };
+        }
+        return { payload: { entries: [], truncated: false } };
+      }
+    );
+
+    const roots = [
+      { projectPath: "/ws/primary", projectName: "Primary", workspaceId: "ws1", isPrimary: true },
+      { projectPath: "/ws/secondary", projectName: "Secondary", workspaceId: "ws2", isPrimary: false },
+    ];
+
+    const mockClient = { rpc } as unknown as Pick<HydraClient, "rpc">;
+
+    // 1. Unique exact-boundary subdir match ignores .bak noise
+    const single = await resolveProjectFileLink({
+      client: mockClient,
+      machineId: "m1",
+      link: { path: "script-v1.md", startLine: 4 },
+      roots,
+    });
+    expect(single).toEqual({
+      kind: "open",
+      candidate: expect.objectContaining({
+        projectPath: "/ws/primary",
+        filePath: "episodes/ep01/script-v1.md",
+      }),
+      link: { path: "episodes/ep01/script-v1.md", startLine: 4 },
+    });
+
+    // 2. Cross-workspace duplicates surface ambiguity picker with context-hint boosting
+    const hints = extractContextHintPaths(["Earlier we edited `ep02/dup.md`."], "/ws/primary");
+    const ambig = await resolveProjectFileLink({
+      client: mockClient,
+      machineId: "m1",
+      link: { path: "dup.md" },
+      roots,
+      contextHintPaths: hints,
+    });
+    expect(ambig.kind).toBe("ambiguous");
+    if (ambig.kind === "ambiguous") {
+      expect(ambig.candidates.map((c) => `${c.projectName}:${c.filePath}`)).toEqual([
+        "Secondary:ep02/dup.md",
+        "Primary:ep01/dup.md",
+      ]);
+      expect(ambig.candidates[0]?.matchedContextHint).toBe(true);
+    }
+
+    // 3. Missing non-secret file returns not_found
+    const missing = await resolveProjectFileLink({
+      client: mockClient,
+      machineId: "m1",
+      link: { path: "does-not-exist.md" },
+      roots,
+      directFallback: { projectPath: "/ws/primary", projectName: "Primary", filePath: "does-not-exist.md" },
+    });
+    expect(missing.kind).toBe("not_found");
+
+    // 4. Explicit secret filename falls back to direct target so backend ERR_PATH_FORBIDDEN fires
+    const secretRes = await resolveProjectFileLink({
+      client: mockClient,
+      machineId: "m1",
+      link: { path: ".env" },
+      roots,
+      directFallback: { projectPath: "/ws/primary", projectName: "Primary", filePath: ".env" },
+    });
+    expect(secretRes.kind).toBe("open");
+    if (secretRes.kind === "open") {
+      expect(secretRes.candidate.filePath).toBe(".env");
+    }
+  });
+
+  it("renders FileLinkCandidatesModal cleanly in EN and zh-CN with context badges and zero raw i18n keys", () => {
+    const state = {
+      requestedPath: "script-v1.md",
+      link: { path: "script-v1.md", startLine: 2 },
+      candidates: [
+        {
+          projectPath: "/ws/a",
+          projectName: "Repo A",
+          filePath: "episodes/ep01/script-v1.md",
+          isPrimary: true,
+          matchedContextHint: true,
+        },
+        {
+          projectPath: "/ws/b",
+          projectName: "Repo B",
+          filePath: "episodes/ep02/script-v1.md",
+          isPrimary: false,
+        },
+      ],
+    };
+
+    for (const loc of ["en", "zh-CN"] as const) {
+      const html = renderToStaticMarkup(
+        <I18nProvider initialLocale={loc}>
+          <FileLinkCandidatesModal state={state} onSelect={() => {}} onClose={() => {}} />
+        </I18nProvider>
+      );
+      expect(html).toContain('data-testid="file-link-candidates-modal"');
+      expect(html).toContain('data-candidate-path="episodes/ep01/script-v1.md"');
+      expect(html).toContain('data-candidate-path="episodes/ep02/script-v1.md"');
+      expect(html).toContain('data-testid="file-link-candidate-context-badge"');
+      expect(html).toContain("Repo A");
+      expect(html).toContain("Repo B");
+      expect(html).not.toContain("files.linkCandidates");
+    }
   });
 });

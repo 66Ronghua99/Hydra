@@ -9,6 +9,7 @@ import {
   resolveEffectiveWorkspacePath,
 } from "./coworkersState.js";
 import { normalizeDirPath, pathBaseName } from "../../utils/pathUtils.js";
+import type { SearchableFileRoot } from "../../utils/resolveProjectFileLink.js";
 
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const TRAVERSAL_RE = /(^|[\\/])\.\.([\\/]|$)/;
@@ -235,4 +236,66 @@ export function resolveWorkroomFileTarget(
     workspaceId: primary.id,
     source: "workspace",
   };
+}
+
+/**
+ * Builds the priority-ordered list of searchable mounted workspace roots for
+ * resolving a relative/bare file link across all workspaces in a Workroom.
+ *
+ * Priority order:
+ *   1. Explicitly preferred workspace (from Referenced Files selector) or matched prefix workspace
+ *   2. Primary workspace
+ *   3. Remaining mounted workspaces
+ */
+export function buildWorkroomSearchableRoots(
+  workroom: Pick<WorkroomSummary, "title" | "workspaces">,
+  resolvedTarget: Extract<ResolvedWorkroomFileTarget, { ok: true }>,
+  originalRelPath: string,
+  preferredWorkspaceId?: string
+): SearchableFileRoot[] {
+  const workspaces = workroom.workspaces ?? [];
+  if (workspaces.length === 0) return [];
+
+  const primary = getWorkroomPrimaryWorkspace(workroom as WorkroomSummary);
+  const ordered: WorkroomWorkspaceMount[] = [];
+  const seenIds = new Set<string>();
+
+  const pushMount = (ws: WorkroomWorkspaceMount | undefined | null) => {
+    if (!ws || seenIds.has(ws.id)) return;
+    seenIds.add(ws.id);
+    ordered.push(ws);
+  };
+
+  if (preferredWorkspaceId) {
+    pushMount(workspaces.find((ws) => ws.id === preferredWorkspaceId));
+  }
+  if (resolvedTarget.workspaceId) {
+    pushMount(workspaces.find((ws) => ws.id === resolvedTarget.workspaceId));
+  }
+  pushMount(primary);
+  for (const ws of workspaces) {
+    pushMount(ws);
+  }
+
+  const cleanedOriginal = originalRelPath.trim().replace(/\\/g, "/").replace(/^(\.\/)+/, "");
+  const roots: SearchableFileRoot[] = [];
+  for (const ws of ordered) {
+    const effectivePath = resolveEffectiveWorkspacePath(ws);
+    if (!effectivePath) continue;
+    const extraQuery =
+      ws.id === resolvedTarget.workspaceId &&
+      resolvedTarget.filePath &&
+      resolvedTarget.filePath !== cleanedOriginal
+        ? resolvedTarget.filePath
+        : undefined;
+    roots.push({
+      projectPath: effectivePath,
+      projectName: workspaceDisplayName(ws, effectivePath),
+      workspaceId: ws.id,
+      isPrimary: Boolean(primary && ws.id === primary.id),
+      rawPath: ws.path,
+      extraQuery,
+    });
+  }
+  return roots;
 }

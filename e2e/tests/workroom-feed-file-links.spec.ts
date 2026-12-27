@@ -207,4 +207,194 @@ test.describe("Workroom Feed Clickable File References E2E", () => {
     );
     expect(hasOverflow).toBe(false);
   });
+
+  test("resolves bare filenames in subdirs, across multi-workspace mounts, disambiguates duplicate names via candidate picker, and blocks missing/subdir .env secrets", async ({
+    page,
+    qaEnv,
+  }) => {
+    test.setTimeout(150_000);
+
+    // Prepare Scenario 1-4 disk fixtures strictly inside allowed_roots (workspaceRoot)
+    const workspaceRoot = path.dirname(qaEnv.repoDir);
+    const extraWsDir = path.join(workspaceRoot, "extra-ws");
+
+    // 1. Bare filename located inside a subdirectory of primary repo
+    fs.mkdirSync(path.join(qaEnv.repoDir, "episodes", "ep01"), { recursive: true });
+    fs.mkdirSync(path.join(qaEnv.repoDir, "episodes", "ep02"), { recursive: true });
+    fs.writeFileSync(
+      path.join(qaEnv.repoDir, "episodes", "ep01", "script-v1.md"),
+      "# Episode 01\nHYDRA_SUBDIR_BARE_LINK_OK\n",
+      "utf8"
+    );
+
+    // 2. Duplicate filenames in two subdirectories for ambiguity picker
+    fs.writeFileSync(
+      path.join(qaEnv.repoDir, "episodes", "ep01", "dup-script.md"),
+      "# Dup EP01\nHYDRA_DUP_EP01_SENTINEL\n",
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(qaEnv.repoDir, "episodes", "ep02", "dup-script.md"),
+      "# Dup EP02\nHYDRA_DUP_EP02_SENTINEL\n",
+      "utf8"
+    );
+
+    // 3. Subdirectory secret file that MUST NEVER be discovered or leaked via file_search
+    fs.writeFileSync(
+      path.join(qaEnv.repoDir, "episodes", "ep01", ".env"),
+      "HYDRA_SUBDIR_ENV_SECRET_NEVER_LEAK=top-secret-subdir\n",
+      "utf8"
+    );
+
+    // 4. Secondary workspace with a nested file NOT present in primary repo
+    fs.mkdirSync(path.join(extraWsDir, "stories", "ep99"), { recursive: true });
+    fs.writeFileSync(
+      path.join(extraWsDir, "stories", "ep99", "cross-ws-script.md"),
+      "# Cross Workspace\nHYDRA_CROSS_WS_LINK_OK\n",
+      "utf8"
+    );
+
+    await loginAndUnlock(page, qaEnv);
+    await setMachineMode(page, "control");
+    await openCoworkersView(page);
+
+    await recruitQuickCoworker(page, "resolve-dev", "ResolveDev");
+
+    // Create multi-workspace Workroom mounting BOTH demo-repo (primary) AND extra-ws (secondary)
+    await page.getByTestId("coworkers-tab-workrooms").click();
+    await page.getByTestId("btn-new-workroom").click();
+    const wrModal = page.getByRole("dialog", { name: "New Workroom" });
+    await expect(wrModal).toBeVisible();
+    await wrModal.getByPlaceholder(/Q2 Release Readiness/i).fill("Bare File Resolution E2E");
+    await wrModal.getByText("ResolveDev", { exact: true }).click();
+
+    const mountDirByName = async (dirName: string, goUpFirst = false) => {
+      await wrModal.getByRole("button", { name: "Mount Directory" }).click();
+      if (goUpFirst) {
+        const upBtn = wrModal.getByRole("button", { name: /Parent directory|上一级目录/i }).first();
+        await expect(upBtn).toBeEnabled({ timeout: 10_000 });
+        await upBtn.click();
+      }
+      const dirBtn = wrModal.getByRole("button", { name: new RegExp(dirName, "i") }).first();
+      await expect(dirBtn).toBeVisible({ timeout: 10_000 });
+      await dirBtn.click();
+      await expect(wrModal).toContainText(dirName);
+      await wrModal
+        .getByRole("button", {
+          name: /Use This Folder|Use This Directory|使用此目录|选择当前目录/i,
+        })
+        .click();
+    };
+
+    await mountDirByName(path.basename(qaEnv.repoDir));
+    await mountDirByName("extra-ws", true);
+
+    await wrModal.getByRole("button", { name: "Create Workroom" }).click();
+    await expect(wrModal).toBeHidden({ timeout: 15_000 });
+
+    const input = page.getByLabel("Workroom message input");
+    await expect(input).toBeVisible();
+    await input.fill(
+      [
+        "Bare subdir file: `script-v1.md`.",
+        "Cross-workspace bare file: `cross-ws-script.md`.",
+        "Duplicate bare file: `dup-script.md`.",
+        "Missing file: `nonexistent-script-404.md`.",
+        "Subdir secret trap: [subdir-env](episodes/ep01/.env) and [bare-env](.env).",
+      ].join("\n")
+    );
+    await page.getByRole("button", { name: "Send", exact: true }).click();
+
+    const refBar = page.locator('[data-testid^="feed-referenced-files-"]').first();
+    await expect(refBar).toBeVisible({ timeout: 15_000 });
+    const inlineLinks = page.locator('[data-testid="inline-file-link"]');
+
+    // Scenario 1A: Click inline bare filename `script-v1.md` -> seamlessly opens episodes/ep01/script-v1.md
+    await inlineLinks.filter({ hasText: "script-v1.md" }).first().click();
+    await expect(page.getByText("HYDRA_SUBDIR_BARE_LINK_OK")).toBeVisible({ timeout: 15_000 });
+
+    // Scenario 1B: Click bottom Referenced Files chip for `script-v1.md` -> also opens real file cleanly
+    await refBar
+      .locator('[data-testid="feed-file-chip"]')
+      .filter({ hasText: "script-v1.md" })
+      .first()
+      .click();
+    await expect(page.getByText("HYDRA_SUBDIR_BARE_LINK_OK")).toBeVisible({ timeout: 15_000 });
+
+    // Scenario 2: Click inline bare filename `cross-ws-script.md` -> resolves across to 2nd workspace `extra-ws`
+    await inlineLinks.filter({ hasText: "cross-ws-script.md" }).first().click();
+    await expect(page.getByText("HYDRA_CROSS_WS_LINK_OK")).toBeVisible({ timeout: 15_000 });
+
+    // Scenario 3: Click duplicate `dup-script.md` -> opens candidate picker with BOTH exact paths
+    await inlineLinks.filter({ hasText: "dup-script.md" }).first().click();
+    const picker = page.getByTestId("file-link-candidates-modal");
+    await expect(picker).toBeVisible({ timeout: 15_000 });
+    const ep01Item = picker.locator('[data-candidate-path="episodes/ep01/dup-script.md"]');
+    const ep02Item = picker.locator('[data-candidate-path="episodes/ep02/dup-script.md"]');
+    await expect(ep01Item).toBeVisible();
+    await expect(ep02Item).toBeVisible();
+
+    // Pick EP01 -> opens EP01 content
+    await ep01Item.click();
+    await expect(picker).toBeHidden();
+    await expect(page.getByText("HYDRA_DUP_EP01_SENTINEL")).toBeVisible({ timeout: 15_000 });
+
+    // Re-click `dup-script.md` and pick EP02 -> opens EP02 content
+    await inlineLinks.filter({ hasText: "dup-script.md" }).first().click();
+    await expect(picker).toBeVisible({ timeout: 15_000 });
+    await picker.locator('[data-candidate-path="episodes/ep02/dup-script.md"]').click();
+    await expect(picker).toBeHidden();
+    await expect(page.getByText("HYDRA_DUP_EP02_SENTINEL")).toBeVisible({ timeout: 15_000 });
+
+    // Scenario 4A: Missing file shows clear alert without crashing or opening broken tab
+    await inlineLinks.filter({ hasText: "nonexistent-script-404.md" }).first().click();
+    const notFoundAlert = page.getByRole("alert").filter({
+      hasText: /nonexistent-script-404\.md/i,
+    });
+    await expect(notFoundAlert.first()).toBeVisible({ timeout: 15_000 });
+
+    // Scenario 4B: Subdirectory .env secret is strictly blocked and NEVER leaked via file_search fallback
+    await page.getByRole("button", { name: "subdir-env", exact: true }).first().click();
+    const forbiddenAlert = page.getByRole("alert").filter({
+      hasText: /sensitive|blocked|forbidden|ERR_PATH_FORBIDDEN|denied/i,
+    });
+    await expect(forbiddenAlert.first()).toBeVisible({ timeout: 15_000 });
+    await expect(page.locator("body")).not.toContainText("HYDRA_SUBDIR_ENV_SECRET_NEVER_LEAK");
+
+    // Verify mobile 390x844 candidate BottomSheet + MobileBackStack + zero overflow
+    await page.setViewportSize({ width: 390, height: 844 });
+    await openCoworkersView(page);
+    const mobileList = page.getByTestId("mobile-workrooms-list");
+    await expect(mobileList).toBeVisible({ timeout: 15_000 });
+    await mobileList.getByText("Bare File Resolution E2E").first().click();
+
+    await page
+      .locator('[data-testid="inline-file-link"]')
+      .filter({ hasText: "dup-script.md" })
+      .first()
+      .click();
+    const mobilePicker = page.getByTestId("file-link-candidates-modal");
+    await expect(mobilePicker).toBeVisible({ timeout: 15_000 });
+    const mobileHasOverflow = await page.evaluate(
+      () => document.documentElement.scrollWidth > document.documentElement.clientWidth
+    );
+    expect(mobileHasOverflow).toBe(false);
+
+    // System Back closes ONLY the mobile candidate BottomSheet (stays inside Workroom)
+    await page.goBack();
+    await expect(mobilePicker).toBeHidden({ timeout: 10_000 });
+    await expect(page.getByTestId("mobile-workroom-top-bar")).toBeVisible();
+
+    // Re-open candidate BottomSheet and pick EP01 -> opens FileViewerModal with EP01 content
+    await page
+      .locator('[data-testid="inline-file-link"]')
+      .filter({ hasText: "dup-script.md" })
+      .first()
+      .click();
+    await expect(mobilePicker).toBeVisible({ timeout: 15_000 });
+    await mobilePicker.locator('[data-candidate-path="episodes/ep01/dup-script.md"]').click();
+    const viewerModal = page.getByTestId("file-viewer-modal");
+    await expect(viewerModal).toBeVisible({ timeout: 15_000 });
+    await expect(viewerModal).toContainText("HYDRA_DUP_EP01_SENTINEL");
+  });
 });

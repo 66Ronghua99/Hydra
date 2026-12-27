@@ -327,6 +327,9 @@ function CoworkersViewInner({
     setInlineFileModal,
     inlineDiffModal,
     setInlineDiffModal,
+    fileLinkCandidates,
+    setFileLinkCandidates,
+    handleSelectFileLinkCandidate,
     handleExportCoworkers,
     handleCancelDraftJob,
     handleDismissDraftJob,
@@ -345,6 +348,7 @@ function CoworkersViewInner({
     activeMachine,
     activeMachineId,
     selectedWorkroom,
+    messages,
     onRequestUnlock,
     setError,
     setRoomActionErr,
@@ -1578,6 +1582,9 @@ function CoworkersViewInner({
         recruitDefaultScopeRoot={recruitDefaultScopeRoot}
         inlineFileModal={inlineFileModal}
         inlineDiffModal={inlineDiffModal}
+        fileLinkCandidates={fileLinkCandidates}
+        onSelectFileLinkCandidate={handleSelectFileLinkCandidate}
+        onCloseFileLinkCandidates={() => setFileLinkCandidates(null)}
         selectedWorkroom={selectedWorkroom}
         scheduleModal={scheduleModal}
         onCloseScheduleModal={() => setScheduleModal(null)}

@@ -1,5 +1,5 @@
 import type React from "react";
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActionAIDraftCoworker,
   ActionCancelCoworkerDraft,
@@ -8,6 +8,7 @@ import {
   ActionDismissCoworkerDraft,
   ActionTriggerWorkroomSchedule,
   ActionUpdateWorkroomSchedule,
+  isAbsoluteFilePath,
   type AIDraftCoworkerResponse,
   type CoworkerDetail,
   type CoworkerDraftJob,
@@ -40,11 +41,21 @@ import {
 import type { CoworkerTransferModalState } from "./CoworkersModalsHost.js";
 import type { RosterExportAction } from "./TeamRosterPanel.js";
 import {
+  getWorkroomPrimaryWorkspace,
   resolveEffectiveWorkspacePath,
 } from "./coworkersState.js";
-import { resolveWorkroomFileTarget } from "./coworkerFileLinks.js";
+import {
+  buildWorkroomSearchableRoots,
+  resolveWorkroomFileTarget,
+} from "./coworkerFileLinks.js";
 import { dispatchSignedCoworkerAction } from "./coworkerUtils.js";
 import { upsertDraftJobInList } from "../../hooks/coworkersDataHelpers.js";
+import {
+  extractContextHintPaths,
+  resolveProjectFileLink,
+  type FileLinkCandidate,
+} from "../../utils/resolveProjectFileLink.js";
+import type { FileLinkCandidatesModalState } from "../FileLinkCandidatesModal.js";
 import type { TranslateFn } from "../../i18n/index.js";
 
 export interface InlineFileModalState {
@@ -64,6 +75,7 @@ export interface UseCoworkersActionsOptions {
   activeMachine: MachineInfo | null;
   activeMachineId: string;
   selectedWorkroom: WorkroomSummary | null;
+  messages?: ReadonlyArray<WorkroomMessage>;
   onRequestUnlock: () => void;
   setError: React.Dispatch<React.SetStateAction<string>>;
   setRoomActionErr: React.Dispatch<React.SetStateAction<string>>;
@@ -99,6 +111,9 @@ export interface UseCoworkersActionsResult {
   setInlineFileModal: React.Dispatch<React.SetStateAction<InlineFileModalState | null>>;
   inlineDiffModal: InlineDiffModalState | null;
   setInlineDiffModal: React.Dispatch<React.SetStateAction<InlineDiffModalState | null>>;
+  fileLinkCandidates: FileLinkCandidatesModalState | null;
+  setFileLinkCandidates: React.Dispatch<React.SetStateAction<FileLinkCandidatesModalState | null>>;
+  handleSelectFileLinkCandidate: (candidate: FileLinkCandidate, link: ParsedFileLink) => void;
   handleExportCoworkers: (
     selected: ReadonlyArray<CoworkerSummary>,
     action: RosterExportAction,
@@ -130,7 +145,7 @@ export interface UseCoworkersActionsResult {
   }>;
   handleBrowseWorkspaceMount: (mount: WorkroomWorkspaceMount) => void;
   handleOpenWorkspaceMountDiff: (mount: WorkroomWorkspaceMount) => void;
-  handleOpenFeedFileLink: (link: ParsedFileLink, preferredWorkspaceId?: string) => void;
+  handleOpenFeedFileLink: (link: ParsedFileLink, preferredWorkspaceId?: string) => Promise<void>;
 }
 
 export function useCoworkersActions({
@@ -139,6 +154,7 @@ export function useCoworkersActions({
   activeMachine,
   activeMachineId,
   selectedWorkroom,
+  messages,
   onRequestUnlock,
   setError,
   setRoomActionErr,
@@ -159,6 +175,26 @@ export function useCoworkersActions({
   // Mobile / standalone FileViewer & GitDiff modals
   const [inlineFileModal, setInlineFileModal] = useState<InlineFileModalState | null>(null);
   const [inlineDiffModal, setInlineDiffModal] = useState<InlineDiffModalState | null>(null);
+  const [fileLinkCandidates, setFileLinkCandidates] =
+    useState<FileLinkCandidatesModalState | null>(null);
+
+  const messagesRef = useRef<ReadonlyArray<WorkroomMessage>>(messages ?? []);
+  messagesRef.current = messages ?? [];
+  const fileLinkResolveSeqRef = useRef(0);
+  const activeFileScopeKey = `${activeMachineId}::${selectedWorkroom?.id ?? ""}`;
+  const activeFileScopeKeyRef = useRef(activeFileScopeKey);
+  activeFileScopeKeyRef.current = activeFileScopeKey;
+
+  useEffect(() => {
+    fileLinkResolveSeqRef.current += 1;
+    setFileLinkCandidates(null);
+  }, [activeFileScopeKey]);
+
+  useEffect(() => {
+    return () => {
+      fileLinkResolveSeqRef.current += 1;
+    };
+  }, []);
 
   const handleExportCoworkers = useCallback(
     async (
@@ -458,8 +494,52 @@ export function useCoworkersActions({
     [activeMachineId, onOpenWorkspaceDiff]
   );
 
+  const openResolvedFileTarget = useCallback(
+    (
+      projectPath: string,
+      projectName: string,
+      filePath: string,
+      link: ParsedFileLink
+    ) => {
+      const resolvedLink: ParsedFileLink = {
+        ...link,
+        path: filePath,
+      };
+      if (onOpenFileLink) {
+        onOpenFileLink({
+          machineId: activeMachineId,
+          projectPath,
+          projectName: projectName || selectedWorkroom?.title || projectPath,
+          link: resolvedLink,
+        });
+      } else {
+        setInlineFileModal({
+          projectPath,
+          filePath,
+          highlightStart: link.startLine,
+          highlightEnd: link.endLine,
+        });
+      }
+    },
+    [activeMachineId, selectedWorkroom?.title, onOpenFileLink]
+  );
+
+  const handleSelectFileLinkCandidate = useCallback(
+    (candidate: FileLinkCandidate, link: ParsedFileLink) => {
+      setFileLinkCandidates(null);
+      setRoomActionErr("");
+      openResolvedFileTarget(
+        candidate.projectPath,
+        candidate.projectName,
+        candidate.filePath,
+        link
+      );
+    },
+    [openResolvedFileTarget, setRoomActionErr]
+  );
+
   const handleOpenFeedFileLink = useCallback(
-    (link: ParsedFileLink, preferredWorkspaceId?: string) => {
+    async (link: ParsedFileLink, preferredWorkspaceId?: string) => {
       if (!activeMachineId || !selectedWorkroom) return;
       const resolved = resolveWorkroomFileTarget(
         link,
@@ -467,6 +547,7 @@ export function useCoworkersActions({
         preferredWorkspaceId
       );
       if (!resolved.ok) {
+        setFileLinkCandidates(null);
         if (resolved.reason === "no_workspace") {
           setRoomActionErr(t("feed.fileLinkErrNoWorkspace", { path: link.path }));
         } else if (resolved.reason === "filesystem_root") {
@@ -477,27 +558,89 @@ export function useCoworkersActions({
         return;
       }
       setRoomActionErr("");
-      const resolvedLink: ParsedFileLink = {
-        ...link,
-        path: resolved.filePath,
-      };
-      if (onOpenFileLink) {
-        onOpenFileLink({
-          machineId: activeMachineId,
-          projectPath: resolved.projectPath,
-          projectName: resolved.projectName || selectedWorkroom.title,
-          link: resolvedLink,
-        });
-      } else {
-        setInlineFileModal({
-          projectPath: resolved.projectPath,
-          filePath: resolved.filePath,
-          highlightStart: link.startLine,
-          highlightEnd: link.endLine,
-        });
+
+      // Absolute paths already resolve deterministically without searching workspaces.
+      if (isAbsoluteFilePath(link.path) || resolved.source === "absolute") {
+        fileLinkResolveSeqRef.current += 1;
+        setFileLinkCandidates(null);
+        openResolvedFileTarget(
+          resolved.projectPath,
+          resolved.projectName,
+          resolved.filePath,
+          link
+        );
+        return;
       }
+
+      const reqId = ++fileLinkResolveSeqRef.current;
+      const reqScopeKey = activeFileScopeKeyRef.current;
+
+      const roots = buildWorkroomSearchableRoots(
+        selectedWorkroom,
+        resolved,
+        link.path,
+        preferredWorkspaceId
+      );
+      const primaryWs = getWorkroomPrimaryWorkspace(selectedWorkroom);
+      const primaryPath = primaryWs ? resolveEffectiveWorkspacePath(primaryWs) : "";
+      const contextHintPaths = extractContextHintPaths(
+        messagesRef.current.map((m) => m.body_md),
+        primaryPath
+      );
+
+      const outcome = await resolveProjectFileLink({
+        client,
+        machineId: activeMachineId,
+        link,
+        roots,
+        directFallback: {
+          projectPath: resolved.projectPath,
+          projectName: resolved.projectName,
+          filePath: resolved.filePath,
+          workspaceId: resolved.workspaceId,
+        },
+        contextHintPaths,
+      });
+
+      // Discard stale responses after rapid double-click, room switch, machine switch, or unmount.
+      if (
+        reqId !== fileLinkResolveSeqRef.current ||
+        reqScopeKey !== activeFileScopeKeyRef.current
+      ) {
+        return;
+      }
+
+      if (outcome.kind === "open") {
+        setFileLinkCandidates(null);
+        openResolvedFileTarget(
+          outcome.candidate.projectPath,
+          outcome.candidate.projectName,
+          outcome.candidate.filePath,
+          outcome.link
+        );
+        return;
+      }
+
+      if (outcome.kind === "ambiguous") {
+        setFileLinkCandidates({
+          requestedPath: outcome.requestedPath,
+          link: outcome.link,
+          candidates: outcome.candidates,
+        });
+        return;
+      }
+
+      setFileLinkCandidates(null);
+      setRoomActionErr(t("feed.fileLinkErrNotFound", { path: outcome.requestedPath }));
     },
-    [activeMachineId, selectedWorkroom, onOpenFileLink, setRoomActionErr, t]
+    [
+      activeMachineId,
+      client,
+      openResolvedFileTarget,
+      selectedWorkroom,
+      setRoomActionErr,
+      t,
+    ]
   );
 
   return {
@@ -506,6 +649,9 @@ export function useCoworkersActions({
     setInlineFileModal,
     inlineDiffModal,
     setInlineDiffModal,
+    fileLinkCandidates,
+    setFileLinkCandidates,
+    handleSelectFileLinkCandidate,
     handleExportCoworkers,
     handleCancelDraftJob,
     handleDismissDraftJob,

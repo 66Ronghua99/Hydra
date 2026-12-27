@@ -75,15 +75,31 @@ vi.mock("react", async (importOriginal) => {
     return (hookState.slots[idx] as { fn: unknown }).fn;
   }) as unknown as typeof actual.useCallback;
 
+  const useRef = ((init: unknown) => {
+    const idx = hookState.cursor++;
+    if (idx >= hookState.slots.length) {
+      hookState.slots.push({ current: init });
+    }
+    return hookState.slots[idx];
+  }) as unknown as typeof actual.useRef;
+
+  const useEffect = ((_fn: () => void | (() => void), _deps?: unknown[]) => {
+    // No-op in lightweight synchronous hook harness; explicit state resets are tested directly.
+  }) as unknown as typeof actual.useEffect;
+
   return {
     ...actual,
     default: {
       ...actual,
       useState,
       useCallback,
+      useRef,
+      useEffect,
     },
     useState,
     useCallback,
+    useRef,
+    useEffect,
   };
 });
 
@@ -405,7 +421,7 @@ describe("useCoworkersActions", () => {
     expect(lockedOpts.client.rpc).not.toHaveBeenCalled();
   });
 
-  it("falls back to inline file/diff modals when parent workbench callbacks are omitted and delegates when provided", () => {
+  it("falls back to inline file/diff modals when parent workbench callbacks are omitted and delegates when provided", async () => {
     const fileLink: ParsedFileLink = {
       path: "src/app.ts",
       startLine: 10,
@@ -424,7 +440,7 @@ describe("useCoworkersActions", () => {
     actions = renderHook(() => useCoworkersActions(inlineOpts));
     expect(actions.inlineDiffModal).toEqual({ projectPath: "/repo/hydra-wt" });
 
-    actions.handleOpenFeedFileLink(fileLink);
+    await actions.handleOpenFeedFileLink(fileLink);
     actions = renderHook(() => useCoworkersActions(inlineOpts));
     expect(actions.inlineFileModal).toEqual({
       projectPath: "/repo/hydra-wt",
@@ -447,7 +463,7 @@ describe("useCoworkersActions", () => {
 
     actions.handleBrowseWorkspaceMount(primaryMount);
     actions.handleOpenWorkspaceMountDiff(primaryMount);
-    actions.handleOpenFeedFileLink(fileLink);
+    await actions.handleOpenFeedFileLink(fileLink);
 
     expect(onBrowseWorkspace).toHaveBeenCalledWith({
       machineId: "m1",
@@ -572,7 +588,7 @@ describe("useCoworkersActions", () => {
     expect(applyScheduleRemoved).toHaveBeenCalledWith("wr-1", "sch-new");
   });
 
-  it("resolves multi-workspace, absolute, and 0-workspace feed file links with explicit error reporting", () => {
+  it("resolves multi-workspace, absolute, bare-filename subdir, ambiguous candidate picker, not-found, and stale-click race safely", async () => {
     const onOpenFileLink = vi.fn();
     const setRoomActionErr = vi.fn();
     const multiRoom: WorkroomSummary = {
@@ -605,24 +621,118 @@ describe("useCoworkersActions", () => {
       updated_at: 1700000000,
     };
 
+    const rpc = vi.fn(
+      async (
+        _mid: string,
+        action: string,
+        payload: { project_path?: string; query?: string }
+      ) => {
+        if (action !== "file_search") return { payload: { ok: true } };
+        if (payload.query === "spec.pdf" && payload.project_path === "/repo/docs") {
+          return {
+            payload: {
+              entries: [{ name: "spec.pdf", path: "guides/spec.pdf", is_dir: false, size: 100 }],
+              truncated: false,
+            },
+          };
+        }
+        if (payload.query === "cross-ws.md" && payload.project_path === "/repo/docs") {
+          return {
+            payload: {
+              entries: [
+                { name: "cross-ws.md", path: "stories/ep02/cross-ws.md", is_dir: false, size: 80 },
+              ],
+              truncated: false,
+            },
+          };
+        }
+        if (payload.query === "dup.md" && payload.project_path === "/repo/app") {
+          return {
+            payload: {
+              entries: [
+                { name: "dup.md", path: "episodes/ep01/dup.md", is_dir: false, size: 50 },
+                { name: "dup.md", path: "episodes/ep02/dup.md", is_dir: false, size: 60 },
+              ],
+              truncated: false,
+            },
+          };
+        }
+        return { payload: { entries: [], truncated: false } };
+      }
+    );
+
+    const recentMessages: WorkroomMessage[] = [
+      {
+        id: 10,
+        room_id: "wr-1",
+        sender_type: "coworker",
+        sender_id: "writer",
+        recipients: ["owner"],
+        kind: "message",
+        body_md: "Updated `episodes/ep02/dup.md` earlier.",
+        created_at: 1700000050,
+      },
+    ];
+
     const opts = createBaseOptions({
+      client: { rpc } as unknown as HydraClient,
       selectedWorkroom: multiRoom,
+      messages: recentMessages,
       onOpenFileLink,
       setRoomActionErr,
     });
-    const actions = renderHook(() => useCoworkersActions(opts));
+    let actions = renderHook(() => useCoworkersActions(opts));
 
-    // 1. Preferred workspace ID routes relative path to secondary mount
-    actions.handleOpenFeedFileLink({ path: "spec.pdf" }, "docs");
+    // 1. Preferred workspace ID resolves nested file in secondary mount
+    await actions.handleOpenFeedFileLink({ path: "spec.pdf" }, "docs");
     expect(onOpenFileLink).toHaveBeenLastCalledWith({
       machineId: "m1",
       projectPath: "/repo/docs",
       projectName: "Docs",
-      link: { path: "spec.pdf" },
+      link: { path: "guides/spec.pdf" },
     });
 
-    // 2. External absolute path splits into dirname + basename
-    actions.handleOpenFeedFileLink({ path: "/Users/dev/shared/diagram.png" });
+    // 2. Bare filename in secondary workspace resolves seamlessly without preferredWorkspaceId
+    await actions.handleOpenFeedFileLink({ path: "cross-ws.md", startLine: 3 });
+    expect(onOpenFileLink).toHaveBeenLastCalledWith({
+      machineId: "m1",
+      projectPath: "/repo/docs",
+      projectName: "Docs",
+      link: { path: "stories/ep02/cross-ws.md", startLine: 3 },
+    });
+
+    // 3. Duplicate basename opens candidate picker with context-hinted match sorted first
+    await actions.handleOpenFeedFileLink({ path: "dup.md" });
+    actions = renderHook(() => useCoworkersActions(opts));
+    expect(actions.fileLinkCandidates?.candidates.map((c) => c.filePath)).toEqual([
+      "episodes/ep02/dup.md",
+      "episodes/ep01/dup.md",
+    ]);
+    expect(actions.fileLinkCandidates?.candidates[0]?.matchedContextHint).toBe(true);
+    expect(actions.fileLinkCandidates?.candidates[1]?.matchedContextHint).toBe(false);
+
+    // Selecting a candidate clears picker and opens exact target
+    actions.handleSelectFileLinkCandidate(
+      actions.fileLinkCandidates!.candidates[1]!,
+      actions.fileLinkCandidates!.link
+    );
+    actions = renderHook(() => useCoworkersActions(opts));
+    expect(actions.fileLinkCandidates).toBeNull();
+    expect(onOpenFileLink).toHaveBeenLastCalledWith({
+      machineId: "m1",
+      projectPath: "/repo/app",
+      projectName: "App",
+      link: { path: "episodes/ep01/dup.md" },
+    });
+
+    // 4. Missing file reports clear not-found error without calling onOpenFileLink
+    const callCountBeforeMissing = onOpenFileLink.mock.calls.length;
+    await actions.handleOpenFeedFileLink({ path: "missing-404.md" });
+    expect(onOpenFileLink.mock.calls.length).toBe(callCountBeforeMissing);
+    expect(setRoomActionErr).toHaveBeenLastCalledWith(expect.stringContaining("missing-404.md"));
+
+    // 5. External absolute path splits into dirname + basename synchronously without file_search
+    await actions.handleOpenFeedFileLink({ path: "/Users/dev/shared/diagram.png" });
     expect(onOpenFileLink).toHaveBeenLastCalledWith({
       machineId: "m1",
       projectPath: "/Users/dev/shared",
@@ -630,7 +740,46 @@ describe("useCoworkersActions", () => {
       link: { path: "diagram.png" },
     });
 
-    // 3. 0-workspace room with relative path reports explicit error via setRoomActionErr
+    // 6. Stale click race: slower first click is discarded when a second click supersedes it
+    let resolveSlow!: (v: unknown) => void;
+    const raceRpc = vi.fn(async (_mid: string, _action: string, p: { query?: string }) => {
+      if (p.query === "slow.md") {
+        return new Promise((r) => {
+          resolveSlow = r;
+        });
+      }
+      return {
+        payload: {
+          entries: [{ name: "fast.md", path: "dir/fast.md", is_dir: false, size: 10 }],
+          truncated: false,
+        },
+      };
+    });
+    resetHarness();
+    const raceOpen = vi.fn();
+    const raceActions = renderHook(() =>
+      useCoworkersActions(
+        createBaseOptions({
+          client: { rpc: raceRpc } as unknown as HydraClient,
+          onOpenFileLink: raceOpen,
+        })
+      )
+    );
+    const slowPromise = raceActions.handleOpenFeedFileLink({ path: "slow.md" });
+    await raceActions.handleOpenFeedFileLink({ path: "fast.md" });
+    resolveSlow({
+      payload: {
+        entries: [{ name: "slow.md", path: "dir/slow.md", is_dir: false, size: 10 }],
+        truncated: false,
+      },
+    });
+    await slowPromise;
+    expect(raceOpen).toHaveBeenCalledTimes(1);
+    expect(raceOpen).toHaveBeenCalledWith(
+      expect.objectContaining({ link: { path: "dir/fast.md" } })
+    );
+
+    // 7. 0-workspace room with relative path reports explicit error via setRoomActionErr
     resetHarness();
     const noWsErr = vi.fn();
     const noWsOpen = vi.fn();
@@ -643,7 +792,7 @@ describe("useCoworkersActions", () => {
         })
       )
     );
-    noWsActions.handleOpenFeedFileLink({ path: "README.md" });
+    await noWsActions.handleOpenFeedFileLink({ path: "README.md" });
     expect(noWsOpen).not.toHaveBeenCalled();
     expect(noWsErr).toHaveBeenCalledWith(expect.stringContaining("README.md"));
   });

@@ -1383,32 +1383,42 @@ func scoreFileMatch(name, relSlash, query string, terms []string) (int, bool) {
 	if query == "" {
 		return 100, true
 	}
+	normQuery := strings.TrimPrefix(strings.ReplaceAll(query, "\\", "/"), "./")
+	normQuery = strings.TrimPrefix(normQuery, "/")
+	if normQuery == "" {
+		return 100, true
+	}
 	lowerName := strings.ToLower(name)
 	lowerPath := strings.ToLower(relSlash)
 	switch {
-	case lowerName == query:
+	case lowerPath == normQuery:
 		return 0, true
-	case strings.HasPrefix(lowerName, query):
+	case strings.HasSuffix(lowerPath, "/"+normQuery):
 		return 1, true
-	case strings.Contains(lowerName, query):
+	case lowerName == normQuery:
+		return 1, true
+	case strings.HasPrefix(lowerName, normQuery):
 		return 2, true
-	case strings.Contains(lowerPath, query):
+	case strings.Contains(lowerName, normQuery):
 		return 3, true
+	case strings.Contains(lowerPath, normQuery):
+		return 4, true
 	}
 	if len(terms) > 1 {
 		allMatch := true
 		for _, t := range terms {
-			if !strings.Contains(lowerPath, t) {
+			normTerm := strings.ReplaceAll(t, "\\", "/")
+			if !strings.Contains(lowerPath, normTerm) {
 				allMatch = false
 				break
 			}
 		}
 		if allMatch {
-			return 4, true
+			return 5, true
 		}
 	}
-	if isSubsequence(query, lowerPath) {
-		return 5, true
+	if isSubsequence(normQuery, lowerPath) {
+		return 6, true
 	}
 	return 0, false
 }

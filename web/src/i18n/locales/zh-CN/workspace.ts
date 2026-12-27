@@ -98,6 +98,10 @@ export const ZH_CN_WORKSPACE: Record<keyof typeof EN_WORKSPACE, string> = {
   "files.truncatedTab": "文件超过 1 MiB 只读上限，仅显示前 1 MiB 内容。",
   "files.unknownMime": "未知 MIME 类型",
   "files.unsupportedBinary": "不支持预览的二进制文件（{{mime}}，{{size}}），出于安全原因已禁用预览。",
+  "files.linkCandidatesTitle": "找到多个匹配「{{path}}」的文件",
+  "files.linkCandidatesSubtitle": "共找到 {{count}} 个匹配文件，请选择要打开的一项：",
+  "files.linkCandidatesContextHint": "近期对话提及",
+  "files.linkNotFound": "在当前项目中未找到文件「{{path}}」。",
 
   // GitDiffModal & GitDiffContent
   "diff.title": "Git 变更",

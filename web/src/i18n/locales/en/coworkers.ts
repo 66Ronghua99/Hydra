@@ -196,6 +196,7 @@ export const EN_COWORKERS = {
   "feed.fileLinkErrNoWorkspace": "Cannot open relative path \"{{path}}\": no workspace is mounted in this Workroom.",
   "feed.fileLinkErrFilesystemRoot": "Cannot open \"{{path}}\": filesystem root directories cannot be browsed directly.",
   "feed.fileLinkErrInvalidPath": "Cannot open invalid or unsafe file path \"{{path}}\".",
+  "feed.fileLinkErrNotFound": "File \"{{path}}\" was not found in any workspace mounted in this Workroom.",
   "feed.dropImagesHint": "Drop images to attach",
   "feed.kind.handoff": "Handoff",
   "feed.kind.escalation": "Escalation",

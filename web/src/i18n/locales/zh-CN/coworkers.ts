@@ -198,6 +198,7 @@ export const ZH_CN_COWORKERS: Record<keyof typeof EN_COWORKERS, string> = {
   "feed.fileLinkErrNoWorkspace": "无法打开相对路径「{{path}}」：当前协作室未挂载任何工作区。",
   "feed.fileLinkErrFilesystemRoot": "无法打开「{{path}}」：不支持直接打开文件系统根目录下的文件。",
   "feed.fileLinkErrInvalidPath": "无法打开无效或不安全的文件路径「{{path}}」。",
+  "feed.fileLinkErrNotFound": "在当前协作室挂载的工作区中未找到文件「{{path}}」。",
   "feed.dropImagesHint": "松开鼠标添加图片",
   "feed.kind.handoff": "交接",
   "feed.kind.escalation": "请求拍板",

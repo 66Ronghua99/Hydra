@@ -96,6 +96,10 @@ export const EN_WORKSPACE = {
   "files.truncatedTab": "File exceeds 1 MiB read-only cap; displaying first 1 MiB.",
   "files.unknownMime": "unknown MIME type",
   "files.unsupportedBinary": "Unsupported binary file ({{mime}}, {{size}}). Preview is disabled for safety.",
+  "files.linkCandidatesTitle": "Multiple files match \"{{path}}\"",
+  "files.linkCandidatesSubtitle": "Found {{count}} matching files. Select the file you want to open:",
+  "files.linkCandidatesContextHint": "Mentioned in conversation",
+  "files.linkNotFound": "File \"{{path}}\" was not found in this project.",
 
   // GitDiffModal & GitDiffContent
   "diff.title": "Git Diff",
