@@ -567,6 +567,7 @@ func runServe(args []string) {
 		cliInstMgr.OnModeChange(mode)
 	})
 	fileSvc.SetWorkroomRootResolver(cwMgr.ResolveAllowedWorkroomRoot)
+	fileSvc.SetWorkroomWriteGuard(cwMgr.CheckWorkroomPathWritable)
 	rtMgr.SetProtectedSessionLookup(cwMgr.IsActiveLeadSession)
 	mgr.SetBotSessionLookup(func(agentType, sessionID string) bool {
 		return thMgr.IsBotSession(agentType, sessionID) || cwMgr.IsCoworkerSession(agentType, sessionID)

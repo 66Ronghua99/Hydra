@@ -74,6 +74,7 @@ type Service struct {
 	basePolicy           *fspolicy.Policy
 	derivedPolicy        *fspolicy.Policy
 	workroomRootResolver func(resolvedPath string) (string, bool)
+	workroomWriteGuard   func(projReal, workroomID string) *protocol.RPCError
 }
 
 func (s *Service) activePolicy() *fspolicy.Policy {
@@ -1100,12 +1101,19 @@ func (s *Service) ReadFile(projectPath, reqPath string) (*protocol.FileContentRe
 		mimeType = "image/svg+xml"
 	}
 
+	var contentSHA string
+	if !truncated {
+		sum := sha256.Sum256(raw)
+		contentSHA = hex.EncodeToString(sum[:])
+	}
+
 	return &protocol.FileContentResponse{
 		Path:      filepath.ToSlash(rel),
 		Content:   string(raw),
 		MIMEType:  mimeType,
 		Truncated: truncated,
 		Size:      finfo.Size(),
+		SHA256:    contentSHA,
 	}, nil
 }
 

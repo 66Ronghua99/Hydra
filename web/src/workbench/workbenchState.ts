@@ -120,6 +120,9 @@ export function fileTab(opts: {
   filePath: string;
   highlightStart?: number;
   highlightEnd?: number;
+  initialEditMode?: boolean;
+  workroomId?: string;
+  mountAccess?: "rw" | "ro";
 }): WorkbenchTab {
   const base = pathBaseName(opts.filePath, opts.filePath) || opts.filePath;
   return {
@@ -131,6 +134,9 @@ export function fileTab(opts: {
     filePath: opts.filePath,
     highlightStart: opts.highlightStart,
     highlightEnd: opts.highlightEnd,
+    initialEditMode: opts.initialEditMode,
+    workroomId: opts.workroomId,
+    mountAccess: opts.mountAccess,
     title: base,
   };
 }
@@ -870,4 +876,81 @@ export function resolveRightFileTreeState(opts: {
     activeWorkroom: auto.activeWorkroom,
     emptyReason: auto.project ? null : auto.emptyReason,
   };
+}
+
+function remapPathPrefix(filePath: string, fromPath: string, toPath: string): string | null {
+  if (filePath === fromPath) return toPath;
+  const prefix = fromPath.endsWith("/") ? fromPath : `${fromPath}/`;
+  if (filePath.startsWith(prefix)) {
+    return `${toPath}/${filePath.slice(prefix.length)}`;
+  }
+  return null;
+}
+
+export function renameWorkbenchFileTabs(
+  state: WorkbenchState,
+  machineId: string,
+  projectPath: string,
+  fromPath: string,
+  toPath: string
+): WorkbenchState {
+  let changed = false;
+  const nextPanes = state.panes.map((pane) => {
+    let nextActiveId = pane.activeTabId;
+    const nextTabs = pane.tabs.map((tab) => {
+      if (
+        tab.kind !== "file" ||
+        tab.machineId !== machineId ||
+        tab.projectPath !== projectPath
+      ) {
+        return tab;
+      }
+      const nextFilePath = remapPathPrefix(tab.filePath, fromPath, toPath);
+      if (!nextFilePath) return tab;
+      changed = true;
+      const nextTab = fileTab({
+        machineId: tab.machineId,
+        projectPath: tab.projectPath,
+        projectName: tab.projectName,
+        filePath: nextFilePath,
+        highlightStart: tab.highlightStart,
+        highlightEnd: tab.highlightEnd,
+        workroomId: tab.workroomId,
+        mountAccess: tab.mountAccess,
+      });
+      if (nextActiveId === tab.id) {
+        nextActiveId = nextTab.id;
+      }
+      return nextTab;
+    });
+    return { ...pane, tabs: nextTabs, activeTabId: nextActiveId };
+  });
+  return changed ? { ...state, panes: nextPanes } : state;
+}
+
+export function closeWorkbenchFileTabsForPath(
+  state: WorkbenchState,
+  machineId: string,
+  projectPath: string,
+  deletedPath: string
+): WorkbenchState {
+  const prefix = deletedPath.endsWith("/") ? deletedPath : `${deletedPath}/`;
+  let next = state;
+  const toClose: Array<{ paneId: PaneId; tabId: string }> = [];
+  for (const pane of state.panes) {
+    for (const tab of pane.tabs) {
+      if (
+        tab.kind === "file" &&
+        tab.machineId === machineId &&
+        tab.projectPath === projectPath &&
+        (tab.filePath === deletedPath || tab.filePath.startsWith(prefix))
+      ) {
+        toClose.push({ paneId: pane.id, tabId: tab.id });
+      }
+    }
+  }
+  for (const item of toClose) {
+    next = closeWorkbenchTab(next, item.paneId, item.tabId);
+  }
+  return next;
 }

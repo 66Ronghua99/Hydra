@@ -7,6 +7,7 @@ import type {
   WorkroomSummary,
   WorkroomWorkspaceMount,
 } from "@hydra/protocol";
+import { ConfirmActionModal } from "./ConfirmActionModal.js";
 import { DesktopSidebar } from "./DesktopSidebar.js";
 import { DesktopWorkbenchHeader } from "./DesktopWorkbenchHeader.js";
 import { RightFileTreeSidebar } from "./RightFileTreeSidebar.js";
@@ -33,6 +34,7 @@ import type {
 import { useDesktopWorkbenchInteractions } from "../workbench/useDesktopWorkbenchInteractions.js";
 import { TabVisibilityContext } from "../workbench/tabVisibilityContext.js";
 import {
+  closeWorkbenchFileTabsForPath,
   closeWorkbenchTab,
   closeWorkbenchTabsForRemovedMachines,
   computeWorkbenchFocusContextKey,
@@ -49,6 +51,7 @@ import {
   projectTab,
   rebindWorkbenchSessionTab,
   reconcileKeepAliveTabIds,
+  renameWorkbenchFileTabs,
   renameWorkbenchSessionTab,
   reorderOrMoveWorkbenchTab,
   resolveRightFileTreeState,
@@ -197,6 +200,14 @@ export function DesktopWorkbench({
   const [pendingChatFile, setPendingChatFile] = useState<
     (ExternalFileAttachmentRequest & { sessionKey: string }) | null
   >(null);
+  const [dirtyTabIds, setDirtyTabIds] = useState<Set<string>>(() => new Set());
+  const [pendingCloseDirtyTab, setPendingCloseDirtyTab] = useState<{
+    paneId: PaneId;
+    tabId: string;
+    filePath: string;
+  } | null>(null);
+  const dirtyTabIdsRef = useRef(dirtyTabIds);
+  dirtyTabIdsRef.current = dirtyTabIds;
   const extFileSeqRef = useRef(0);
   const prevExternalOpenTasksSeqRef = useRef(externalOpenTasksSeq);
   const prevExternalOpenCoworkersSeqRef = useRef(externalOpenCoworkersSeq);
@@ -584,8 +595,23 @@ export function DesktopWorkbench({
       proj: ActiveProjectContext,
       relPath: string,
       target: "active" | "side" | PaneId = "active",
-      range?: { start?: number; end?: number }
+      range?: { start?: number; end?: number },
+      opts?: { initialEditMode?: boolean }
     ) => {
+      let roomId = proj.roomId;
+      let mountAccess = proj.mountAccess;
+      if (!roomId && rightFileTreeResolvedRef.current.activeWorkroom) {
+        const aw = rightFileTreeResolvedRef.current.activeWorkroom;
+        const matchedMount = aw.mounts.find(
+          (m) =>
+            m.path === proj.projectPath ||
+            m.git_worktree?.worktree_path === proj.projectPath
+        );
+        if (matchedMount) {
+          roomId = aw.roomId;
+          mountAccess = matchedMount.access === "ro" ? "ro" : "rw";
+        }
+      }
       const tab = fileTab({
         machineId: proj.machineId,
         projectPath: proj.projectPath,
@@ -593,6 +619,9 @@ export function DesktopWorkbench({
         filePath: relPath,
         highlightStart: range?.start,
         highlightEnd: range?.end,
+        initialEditMode: opts?.initialEditMode,
+        workroomId: roomId,
+        mountAccess,
       });
       setWb((prev) => openWorkbenchTab(prev, tab, target));
     },
@@ -611,7 +640,28 @@ export function DesktopWorkbench({
     []
   );
 
+  const handleFileTabDirtyChange = useCallback((tabId: string, dirty: boolean) => {
+    setDirtyTabIds((prev) => {
+      const has = prev.has(tabId);
+      if (dirty === has) return prev;
+      const next = new Set(prev);
+      if (dirty) next.add(tabId);
+      else next.delete(tabId);
+      return next;
+    });
+  }, []);
+
   const handleCloseTab = useCallback((paneId: PaneId, tabId: string) => {
+    if (dirtyTabIdsRef.current.has(tabId)) {
+      const pane = wbRef.current.panes.find((p) => p.id === paneId);
+      const tab = pane?.tabs.find((t) => t.id === tabId);
+      setPendingCloseDirtyTab({
+        paneId,
+        tabId,
+        filePath: tab?.kind === "file" ? tab.filePath : (tab?.title ?? tabId),
+      });
+      return;
+    }
     setWb((prev) => closeWorkbenchTab(prev, paneId, tabId));
   }, []);
 
@@ -779,12 +829,26 @@ export function DesktopWorkbench({
   }, []);
 
   const handleOpenRightTreeFile = useCallback(
-    (filePath: string, target: "active" | "side") => {
+    (filePath: string, target: "active" | "side", opts?: { initialEditMode?: boolean }) => {
       const proj = rightFileTreeResolvedRef.current.project;
       if (!proj) return;
-      openFileInWorkbench(proj, filePath, target);
+      openFileInWorkbench(proj, filePath, target, undefined, opts);
     },
     [openFileInWorkbench]
+  );
+
+  const handleRightTreePathRenamed = useCallback(
+    (machineId: string, projectPath: string, fromPath: string, toPath: string) => {
+      setWb((prev) => renameWorkbenchFileTabs(prev, machineId, projectPath, fromPath, toPath));
+    },
+    []
+  );
+
+  const handleRightTreePathDeleted = useCallback(
+    (machineId: string, projectPath: string, deletedPath: string) => {
+      setWb((prev) => closeWorkbenchFileTabsForPath(prev, machineId, projectPath, deletedPath));
+    },
+    []
   );
 
   const handleAttachRightTreeFile = useCallback(
@@ -976,6 +1040,7 @@ export function DesktopWorkbench({
                       onSplitRight={handleSplitRight}
                       onMoveTabToOtherPane={handleMoveTabToOtherPane}
                       onToggleRightSidebar={handleToggleRightSidebar}
+                      dirtyTabIds={dirtyTabIds}
                     />
 
                     {/* Active Tab Content (plus right-edge drop overlay when dragging a tab in single-pane mode) */}
@@ -1079,6 +1144,7 @@ export function DesktopWorkbench({
                                 onActiveWorkspaceChange={setCoworkersCtx}
                                 onOpenFileInWorkbench={openFileInWorkbench}
                                 onOpenDiffInWorkbench={openDiffInWorkbench}
+                                onFileTabDirtyChange={handleFileTabDirtyChange}
                                 onToggleFilesPanel={handleToggleFilesPanel}
                                 onChangeProjectFilter={handleChangeProjectFilter}
                                 findVisibleNativeSessionKey={findVisibleNativeSessionKey}
@@ -1109,6 +1175,8 @@ export function DesktopWorkbench({
         {wb.rightSidebarOpen && (
           <RightFileTreeSidebar
             client={client}
+            vault={vault}
+            machines={machines}
             resolvedContext={rightFileTreeResolved}
             availableProjects={availableProjects}
             selectedFilePath={activeFilePath}
@@ -1119,9 +1187,36 @@ export function DesktopWorkbench({
             onAttachFile={canAttachRightTreeFile ? handleAttachRightTreeFile : undefined}
             onOpenDiff={handleOpenRightTreeDiff}
             onClose={handleCloseRightSidebar}
+            onRequestUnlock={onRequestUnlock}
+            onPathRenamed={handleRightTreePathRenamed}
+            onPathDeleted={handleRightTreePathDeleted}
           />
         )}
       </div>
+
+      <ConfirmActionModal
+        open={Boolean(pendingCloseDirtyTab)}
+        title={t("files.editor.unsavedTitle")}
+        description={t("files.editor.unsavedDesc", {
+          path: pendingCloseDirtyTab?.filePath ?? "",
+        })}
+        confirmLabel={t("files.editor.unsavedDiscard")}
+        cancelLabel={t("files.editor.unsavedKeepEditing")}
+        tone="warning"
+        onConfirm={() => {
+          const target = pendingCloseDirtyTab;
+          setPendingCloseDirtyTab(null);
+          if (!target) return;
+          setDirtyTabIds((prev) => {
+            if (!prev.has(target.tabId)) return prev;
+            const next = new Set(prev);
+            next.delete(target.tabId);
+            return next;
+          });
+          setWb((prev) => closeWorkbenchTab(prev, target.paneId, target.tabId));
+        }}
+        onCancel={() => setPendingCloseDirtyTab(null)}
+      />
     </div>
   );
 }

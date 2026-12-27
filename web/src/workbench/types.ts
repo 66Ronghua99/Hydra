@@ -47,6 +47,9 @@ export type WorkbenchTab =
       filePath: string;
       highlightStart?: number;
       highlightEnd?: number;
+      initialEditMode?: boolean;
+      workroomId?: string;
+      mountAccess?: "rw" | "ro";
       title: string;
     }
   | {

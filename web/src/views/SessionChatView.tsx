@@ -906,11 +906,14 @@ function SessionChatViewInner({
       {fileModal && (
         <FileViewerModal
           client={client}
+          vault={vault}
+          machine={machine}
           machineId={session.machine_id}
           projectPath={session.project_path}
           initialPath={fileModal.path}
           highlightStart={"startLine" in fileModal ? fileModal.startLine : undefined}
           highlightEnd={"endLine" in fileModal ? fileModal.endLine : undefined}
+          onRequestUnlock={onRequestUnlock}
           onClose={() => setFileModal(null)}
         />
       )}

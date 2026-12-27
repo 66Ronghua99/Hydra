@@ -1095,6 +1095,9 @@ func (tc *TunnelClient) dispatchSignedWrite(ctx context.Context, env protocol.Si
 	if res, rpcErr, handled := tc.dispatchSessionWrite(ctx, env); handled {
 		return res, rpcErr
 	}
+	if res, rpcErr, handled := tc.dispatchFileWrite(ctx, env); handled {
+		return res, rpcErr
+	}
 	if res, rpcErr, handled := tc.dispatchTaskHubWrite(ctx, env); handled {
 		return res, rpcErr
 	}

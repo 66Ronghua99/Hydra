@@ -5,19 +5,36 @@ import {
   ChevronRight,
   Columns2,
   FileCode2,
+  FilePlus2,
   FileText,
   Film,
   Folder,
   FolderGit2,
   FolderOpen,
+  FolderPlus,
   GitBranch,
   GitCompare,
+  Pencil,
   Plus,
   RefreshCw,
+  Trash2,
   Undo2,
   X,
 } from "lucide-react";
-import type { HydraClient, FileTreeEntry } from "@hydra/protocol";
+import {
+  ActionFileCreate,
+  ActionFileDelete,
+  ActionFileMkdir,
+  ActionFileRename,
+  type FileCreateRequest,
+  type FileDeleteRequest,
+  type FileMkdirRequest,
+  type FileRenameRequest,
+  type FileTreeEntry,
+  type HydraClient,
+  type MachineInfo,
+  type VaultKeyManager,
+} from "@hydra/protocol";
 import type {
   ActiveProjectContext,
   ResolvedRightFileTreeContext,
@@ -26,10 +43,29 @@ import type {
 } from "../workbench/types.js";
 import { projectContextFromWorkroomMount } from "../workbench/workbenchState.js";
 import { attachPopoverDismissListeners } from "./WorkbenchPaneTabBar.js";
+import { FileTreeActionDialog, type FileTreeDialogState } from "./FileTreeActionDialogs.js";
 import { Tooltip } from "./Tooltip.js";
 import { isVideoMediaCandidatePath } from "../utils/mediaPreview.js";
 import { shortenPath } from "../views/sorting.js";
+import {
+  evictCachedFileAndDescendants,
+  isNonEmptyDirDeleteError,
+  joinRelPath,
+  normalizeClientRelPath,
+  parentRelDir,
+  resolveFileWriteGate,
+  type FileWriteDisabledReason,
+} from "../utils/fileWriteOps.js";
 import { useTranslation, type MessageKey } from "../i18n/index.js";
+
+const TREE_DISABLED_REASON_KEY: Record<FileWriteDisabledReason, MessageKey> = {
+  offline: "files.editor.disabledOffline",
+  readonly_machine: "files.editor.disabledReadonlyMachine",
+  readonly_mount: "files.editor.disabledReadonlyMount",
+  truncated: "files.editor.disabledTruncated",
+  binary: "files.editor.disabledBinary",
+  unavailable: "files.readOnlyBadge",
+};
 
 export interface SwitcherWorkroomMountItem {
   mountId: string;
@@ -142,21 +178,32 @@ const EMPTY_REASON_KEYS: Record<RightFileTreeEmptyReason, MessageKey> = {
 
 export interface RightFileTreeSidebarProps {
   client: HydraClient;
+  vault?: VaultKeyManager;
+  machines?: MachineInfo[];
   resolvedContext: ResolvedRightFileTreeContext;
   availableProjects: ActiveProjectContext[];
   selectedFilePath: string | null;
   onSelectWorkroomMount?: (roomId: string, mountId: string) => void;
   onSelectProject: (proj: ActiveProjectContext) => void;
   onReturnToAuto?: () => void;
-  onOpenFile: (filePath: string, target: "active" | "side") => void;
+  onOpenFile: (
+    filePath: string,
+    target: "active" | "side",
+    opts?: { initialEditMode?: boolean }
+  ) => void;
   onAttachFile?: (filePath: string) => void;
   onOpenDiff: () => void;
   onClose: () => void;
+  onRequestUnlock?: () => void;
+  onPathRenamed?: (machineId: string, projectPath: string, fromPath: string, toPath: string) => void;
+  onPathDeleted?: (machineId: string, projectPath: string, deletedPath: string) => void;
   initialSwitcherOpen?: boolean;
 }
 
 function RightFileTreeSidebarInner({
   client,
+  vault,
+  machines,
   resolvedContext,
   availableProjects,
   selectedFilePath,
@@ -167,6 +214,9 @@ function RightFileTreeSidebarInner({
   onAttachFile,
   onOpenDiff,
   onClose,
+  onRequestUnlock,
+  onPathRenamed,
+  onPathDeleted,
   initialSwitcherOpen = false,
 }: RightFileTreeSidebarProps) {
   const { t } = useTranslation();
@@ -178,12 +228,34 @@ function RightFileTreeSidebarInner({
   const [filter, setFilter] = useState("");
   const [err, setErr] = useState("");
   const [switcherOpen, setSwitcherOpen] = useState(initialSwitcherOpen);
+  const [dialog, setDialog] = useState<FileTreeDialogState | null>(null);
+  const [dialogBusy, setDialogBusy] = useState(false);
+  const [dialogErr, setDialogErr] = useState("");
   const projectEpochRef = useRef(0);
   const switcherContainerRef = useRef<HTMLDivElement | null>(null);
   const switcherTriggerRef = useRef<HTMLButtonElement | null>(null);
 
   const machineId = project?.machineId ?? "";
   const projectPath = project?.projectPath ?? "";
+  const activeMachine = useMemo(
+    () => machines?.find((m) => m.machine_id === machineId) ?? null,
+    [machines, machineId]
+  );
+
+  const writeGate = useMemo(
+    () =>
+      resolveFileWriteGate({
+        machine: activeMachine,
+        mountAccess: project?.mountAccess,
+        hasVault: Boolean(vault),
+      }),
+    [activeMachine, project?.mountAccess, vault]
+  );
+
+  const treeWriteDisabledTitle =
+    !writeGate.canTreeMutate && writeGate.treeReason
+      ? t(TREE_DISABLED_REASON_KEY[writeGate.treeReason])
+      : undefined;
 
   const switcherGroups = useMemo(
     () =>
@@ -229,6 +301,16 @@ function RightFileTreeSidebarInner({
     [client, machineId, projectPath, t]
   );
 
+  const refreshDirs = useCallback(
+    async (dirs: string[]) => {
+      const unique = Array.from(new Set(dirs.filter(Boolean)));
+      for (const dir of unique) {
+        await loadDir(dir);
+      }
+    },
+    [loadDir]
+  );
+
   useEffect(() => {
     projectEpochRef.current += 1;
     setTreeMap({});
@@ -236,6 +318,8 @@ function RightFileTreeSidebarInner({
     setLoadingDirs({});
     setFilter("");
     setErr("");
+    setDialog(null);
+    setDialogErr("");
     if (machineId && projectPath) {
       void loadDir(".");
     }
@@ -262,6 +346,153 @@ function RightFileTreeSidebarInner({
     }
   };
 
+  const ensureUnlocked = useCallback((): boolean => {
+    if (!vault) return false;
+    if (!vault.isUnlocked()) {
+      onRequestUnlock?.();
+      return false;
+    }
+    return true;
+  }, [vault, onRequestUnlock]);
+
+  const handleSubmitNewFile = useCallback(
+    async (parentDir: string, name: string) => {
+      if (!vault || !machineId || !projectPath || !ensureUnlocked()) return;
+      const targetPath = joinRelPath(parentDir, name);
+      if (!targetPath) return;
+      setDialogBusy(true);
+      setDialogErr("");
+      try {
+        const payload: FileCreateRequest = {
+          project_path: projectPath,
+          path: targetPath,
+          content: "",
+          ...(project?.roomId ? { workroom_id: project.roomId } : {}),
+        };
+        const env = await vault.signWriteEnvelope(machineId, ActionFileCreate, payload);
+        const resp = await client.createFile(machineId, env);
+        if (resp.error) {
+          setDialogErr(`${resp.error.code}: ${resp.error.message}`);
+          return;
+        }
+        setDialog(null);
+        const targetParent = parentRelDir(targetPath);
+        if (targetParent !== ".") {
+          setExpanded((prev) => ({ ...prev, [parentDir]: true, [targetParent]: true }));
+        }
+        await refreshDirs([".", parentDir, targetParent]);
+        onOpenFile(targetPath, "active", { initialEditMode: true });
+      } catch (e) {
+        setDialogErr(e instanceof Error ? e.message : t("files.crud.actionFailed"));
+      } finally {
+        setDialogBusy(false);
+      }
+    },
+    [vault, machineId, projectPath, ensureUnlocked, project?.roomId, client, refreshDirs, onOpenFile, t]
+  );
+
+  const handleSubmitNewFolder = useCallback(
+    async (parentDir: string, name: string) => {
+      if (!vault || !machineId || !projectPath || !ensureUnlocked()) return;
+      const targetPath = joinRelPath(parentDir, name);
+      if (!targetPath) return;
+      setDialogBusy(true);
+      setDialogErr("");
+      try {
+        const payload: FileMkdirRequest = {
+          project_path: projectPath,
+          path: targetPath,
+          ...(project?.roomId ? { workroom_id: project.roomId } : {}),
+        };
+        const env = await vault.signWriteEnvelope(machineId, ActionFileMkdir, payload);
+        const resp = await client.mkdir(machineId, env);
+        if (resp.error) {
+          setDialogErr(`${resp.error.code}: ${resp.error.message}`);
+          return;
+        }
+        setDialog(null);
+        const targetParent = parentRelDir(targetPath);
+        setExpanded((prev) => ({ ...prev, [parentDir]: true, [targetParent]: true }));
+        await refreshDirs([".", parentDir, targetParent]);
+      } catch (e) {
+        setDialogErr(e instanceof Error ? e.message : t("files.crud.actionFailed"));
+      } finally {
+        setDialogBusy(false);
+      }
+    },
+    [vault, machineId, projectPath, ensureUnlocked, project?.roomId, client, refreshDirs, t]
+  );
+
+  const handleSubmitRename = useCallback(
+    async (fromPath: string, rawToPath: string) => {
+      if (!vault || !machineId || !projectPath || !ensureUnlocked()) return;
+      const toPath = normalizeClientRelPath(rawToPath);
+      if (!toPath) return;
+      setDialogBusy(true);
+      setDialogErr("");
+      try {
+        const payload: FileRenameRequest = {
+          project_path: projectPath,
+          from_path: fromPath,
+          to_path: toPath,
+          ...(project?.roomId ? { workroom_id: project.roomId } : {}),
+        };
+        const env = await vault.signWriteEnvelope(machineId, ActionFileRename, payload);
+        const resp = await client.renameFile(machineId, env);
+        if (resp.error) {
+          setDialogErr(`${resp.error.code}: ${resp.error.message}`);
+          return;
+        }
+        evictCachedFileAndDescendants(machineId, projectPath, fromPath);
+        evictCachedFileAndDescendants(machineId, projectPath, toPath);
+        setDialog(null);
+        await refreshDirs([".", parentRelDir(fromPath), parentRelDir(toPath)]);
+        onPathRenamed?.(machineId, projectPath, fromPath, toPath);
+      } catch (e) {
+        setDialogErr(e instanceof Error ? e.message : t("files.crud.actionFailed"));
+      } finally {
+        setDialogBusy(false);
+      }
+    },
+    [vault, machineId, projectPath, ensureUnlocked, project?.roomId, client, refreshDirs, onPathRenamed, t]
+  );
+
+  const handleSubmitDelete = useCallback(
+    async (targetPath: string, recursive: boolean) => {
+      if (!vault || !machineId || !projectPath || !ensureUnlocked()) return;
+      setDialogBusy(true);
+      setDialogErr("");
+      try {
+        const payload: FileDeleteRequest = {
+          project_path: projectPath,
+          path: targetPath,
+          recursive,
+          ...(project?.roomId ? { workroom_id: project.roomId } : {}),
+        };
+        const env = await vault.signWriteEnvelope(machineId, ActionFileDelete, payload);
+        const resp = await client.deleteFile(machineId, env);
+        if (resp.error) {
+          if (isNonEmptyDirDeleteError(resp.error) && !recursive && dialog?.kind === "delete" && dialog.isDir) {
+            setDialog({ ...dialog, requireRecursiveConfirm: true });
+            setDialogErr("");
+            return;
+          }
+          setDialogErr(`${resp.error.code}: ${resp.error.message}`);
+          return;
+        }
+        evictCachedFileAndDescendants(machineId, projectPath, targetPath);
+        setDialog(null);
+        await refreshDirs([".", parentRelDir(targetPath)]);
+        onPathDeleted?.(machineId, projectPath, targetPath);
+      } catch (e) {
+        setDialogErr(e instanceof Error ? e.message : t("files.crud.actionFailed"));
+      } finally {
+        setDialogBusy(false);
+      }
+    },
+    [vault, machineId, projectPath, ensureUnlocked, project?.roomId, client, dialog, refreshDirs, onPathDeleted, t]
+  );
+
   const renderTree = (dir: string, depth: number) => {
     const entries = (treeMap[dir] ?? []).filter(
       (e) => !filter || e.is_dir || e.name.toLowerCase().includes(filter.toLowerCase())
@@ -273,6 +504,7 @@ function RightFileTreeSidebarInner({
       return (
         <div key={e.path}>
           <div
+            data-testid={`tree-row-${e.path}`}
             className={`group flex items-center pr-1.5 transition ${
               isSelected
                 ? "bg-active text-fg font-medium"
@@ -317,6 +549,70 @@ function RightFileTreeSidebarInner({
                 <span className="ml-auto text-[10px] text-fg-muted">...</span>
               )}
             </button>
+            {writeGate.canTreeMutate && e.is_dir && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDialogErr("");
+                    setDialog({ kind: "new_file", parentDir: e.path });
+                  }}
+                  title={t("files.crud.newFile")}
+                  aria-label={`${t("files.crud.newFile")} (${e.path})`}
+                  className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded text-fg-muted hover:bg-hover hover:text-fg transition shrink-0"
+                >
+                  <FilePlus2 className="h-3 w-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDialogErr("");
+                    setDialog({ kind: "new_folder", parentDir: e.path });
+                  }}
+                  title={t("files.crud.newFolder")}
+                  aria-label={`${t("files.crud.newFolder")} (${e.path})`}
+                  className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded text-fg-muted hover:bg-hover hover:text-fg transition shrink-0"
+                >
+                  <FolderPlus className="h-3 w-3" />
+                </button>
+              </>
+            )}
+            {writeGate.canTreeMutate && (
+              <>
+                <button
+                  type="button"
+                  data-testid={`tree-rename-${e.path}`}
+                  onClick={() => {
+                    setDialogErr("");
+                    setDialog({ kind: "rename", fromPath: e.path, isDir: e.is_dir });
+                  }}
+                  title={t("files.crud.rename")}
+                  aria-label={`${t("files.crud.rename")} ${e.name}`}
+                  className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded text-fg-muted hover:bg-hover hover:text-fg transition shrink-0"
+                >
+                  <Pencil className="h-3 w-3" />
+                </button>
+                <button
+                  type="button"
+                  data-testid={`tree-delete-${e.path}`}
+                  onClick={() => {
+                    setDialogErr("");
+                    setDialog({
+                      kind: "delete",
+                      path: e.path,
+                      name: e.name,
+                      isDir: e.is_dir,
+                      requireRecursiveConfirm: false,
+                    });
+                  }}
+                  title={t("files.crud.delete")}
+                  aria-label={`${t("files.crud.delete")} ${e.name}`}
+                  className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded text-fg-muted hover:bg-danger-subtle hover:text-danger transition shrink-0"
+                >
+                  <Trash2 className="h-3 w-3" />
+                </button>
+              </>
+            )}
             {!e.is_dir && onAttachFile && (
               <button
                 type="button"
@@ -390,6 +686,46 @@ function RightFileTreeSidebarInner({
         <div className="flex items-center gap-0.5 shrink-0">
           {project && (
             <>
+              {vault && (
+                <>
+                  <Tooltip
+                    content={treeWriteDisabledTitle ?? t("files.crud.newFile")}
+                    side="bottom"
+                  >
+                    <button
+                      type="button"
+                      data-testid="tree-new-file-btn"
+                      disabled={!writeGate.canTreeMutate}
+                      onClick={() => {
+                        setDialogErr("");
+                        setDialog({ kind: "new_file", parentDir: "." });
+                      }}
+                      aria-label={t("files.crud.newFile")}
+                      className="h-6 w-6 inline-flex items-center justify-center rounded text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-40 transition"
+                    >
+                      <FilePlus2 className="h-3.5 w-3.5" />
+                    </button>
+                  </Tooltip>
+                  <Tooltip
+                    content={treeWriteDisabledTitle ?? t("files.crud.newFolder")}
+                    side="bottom"
+                  >
+                    <button
+                      type="button"
+                      data-testid="tree-new-folder-btn"
+                      disabled={!writeGate.canTreeMutate}
+                      onClick={() => {
+                        setDialogErr("");
+                        setDialog({ kind: "new_folder", parentDir: "." });
+                      }}
+                      aria-label={t("files.crud.newFolder")}
+                      className="h-6 w-6 inline-flex items-center justify-center rounded text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-40 transition"
+                    >
+                      <FolderPlus className="h-3.5 w-3.5" />
+                    </button>
+                  </Tooltip>
+                </>
+              )}
               <Tooltip content={t("files.openDiffTab")} side="bottom">
                 <button
                   type="button"
@@ -740,6 +1076,20 @@ function RightFileTreeSidebarInner({
           </div>
         </>
       )}
+
+      <FileTreeActionDialog
+        dialog={dialog}
+        busy={dialogBusy}
+        error={dialogErr}
+        onCancel={() => {
+          setDialog(null);
+          setDialogErr("");
+        }}
+        onSubmitNewFile={(pDir, name) => void handleSubmitNewFile(pDir, name)}
+        onSubmitNewFolder={(pDir, name) => void handleSubmitNewFolder(pDir, name)}
+        onSubmitRename={(from, to) => void handleSubmitRename(from, to)}
+        onSubmitDelete={(target, recursive) => void handleSubmitDelete(target, recursive)}
+      />
     </aside>
   );
 }

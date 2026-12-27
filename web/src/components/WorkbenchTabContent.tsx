@@ -130,12 +130,14 @@ export interface WorkbenchTabContentProps {
     proj: ActiveProjectContext,
     relPath: string,
     target?: "active" | "side" | PaneId,
-    range?: { start?: number; end?: number }
+    range?: { start?: number; end?: number },
+    opts?: { initialEditMode?: boolean }
   ) => void;
   onOpenDiffInWorkbench: (
     proj: ActiveProjectContext,
     target?: "active" | "side" | PaneId
   ) => void;
+  onFileTabDirtyChange?: (tabId: string, dirty: boolean) => void;
   onToggleFilesPanel: (paneId: PaneId) => void;
   onChangeProjectFilter: (
     filterKey: string,
@@ -188,6 +190,7 @@ function WorkbenchTabContentInner({
   onActiveWorkspaceChange,
   onOpenFileInWorkbench,
   onOpenDiffInWorkbench,
+  onFileTabDirtyChange,
   onToggleFilesPanel,
   onChangeProjectFilter,
   findVisibleNativeSessionKey,
@@ -407,6 +410,13 @@ function WorkbenchTabContentInner({
     []
   );
 
+  const handleFileTabDirtyChange = useCallback(
+    (dirty: boolean) => {
+      onFileTabDirtyChange?.(latestRef.current.tab.id, dirty);
+    },
+    [onFileTabDirtyChange]
+  );
+
   switch (tab.kind) {
     case "inbox":
       return (
@@ -557,16 +567,25 @@ function WorkbenchTabContentInner({
       const canAttachFile = Boolean(
         findVisibleNativeSessionKey(tab.machineId, tab.projectPath)
       );
+      const fileMachine =
+        machines.find((m) => m.machine_id === tab.machineId) ?? null;
       return (
         <FileViewerContent
           client={client}
+          vault={vault}
+          machine={fileMachine}
           machineId={tab.machineId}
           projectPath={tab.projectPath}
           filePath={tab.filePath}
+          workroomId={tab.workroomId}
+          mountAccess={tab.mountAccess}
           highlightStart={tab.highlightStart}
           highlightEnd={tab.highlightEnd}
+          initialEditMode={tab.initialEditMode}
           onOpenFileLink={handleFileOpenLink}
           onAttachToChat={canAttachFile ? handleFileAttachToChat : undefined}
+          onRequestUnlock={onRequestUnlock}
+          onDirtyChange={handleFileTabDirtyChange}
         />
       );
     }

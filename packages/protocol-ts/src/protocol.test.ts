@@ -21,6 +21,17 @@ import {
   ActionDeleteCoworker,
   ActionDismissError,
   ActionDismissMemoryCandidate,
+  ActionFileCreate,
+  ActionFileDelete,
+  ActionFileMkdir,
+  ActionFileRename,
+  ActionFileWrite,
+  type FileContentResponse,
+  type FileCreateRequest,
+  type FileDeleteRequest,
+  type FileMkdirRequest,
+  type FileRenameRequest,
+  type FileWriteRequest,
   ActionGetBotSchema,
   ActionGetCLILoginStatus,
   ActionGetCoworker,
@@ -4911,5 +4922,91 @@ describe("PR-F2 protocol-ts NDJSON cursor & persistent IDB cache", () => {
     expect(upsertResp.profile.token_masked).toBe("••••9999");
     expect(actResp.active_profile_id).toBe("minimax-prod");
     expect(delResp.active_profile_id).toBe("official");
+  });
+
+  it("canonicalizes and signs all 5 file write RPC actions and preserves FileContentResponse.sha256", async () => {
+    const vm = new VaultKeyManager();
+    await vm.unlockWithPassphrase(
+      GO_VECTOR_PASSPHRASE,
+      GO_VECTOR_SALT_B64,
+      false,
+      GO_VECTOR_PUBKEY_B64
+    );
+    const pubKey = await crypto.subtle.importKey(
+      "raw",
+      base64ToUint8Array(GO_VECTOR_PUBKEY_B64),
+      { name: "Ed25519" },
+      false,
+      ["verify"]
+    );
+
+    const writePayload: FileWriteRequest = {
+      project_path: "/tmp/repo",
+      path: "docs/readme.md",
+      content: "# Hello\n",
+      expected_sha256: "0123456789abcdef",
+      workroom_id: "rm-1234567890ab",
+    };
+    const writeBytes = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-fw-1",
+        machine_id: "m-01",
+        action: ActionFileWrite,
+        issued_at: 1796222000,
+        nonce: "nonce-fw-1",
+        payload: writePayload,
+      })
+    );
+    expect(writeBytes).toBe(
+      `{"action":"file_write","issued_at":1796222000,"machine_id":"m-01","nonce":"nonce-fw-1","payload":{"content":"# Hello\\n","expected_sha256":"0123456789abcdef","path":"docs/readme.md","project_path":"/tmp/repo","workroom_id":"rm-1234567890ab"},"req_id":"req-fw-1"}`
+    );
+
+    const createPayload: FileCreateRequest = {
+      project_path: "/tmp/repo",
+      path: "notes/new.md",
+      content: "hi\n",
+    };
+    const mkdirPayload: FileMkdirRequest = {
+      project_path: "/tmp/repo",
+      path: "notes/sub",
+    };
+    const renamePayload: FileRenameRequest = {
+      project_path: "/tmp/repo",
+      from_path: "a.md",
+      to_path: "b.md",
+    };
+    const deletePayload: FileDeleteRequest = {
+      project_path: "/tmp/repo",
+      path: "old-dir",
+      recursive: true,
+    };
+
+    for (const [action, payload] of [
+      [ActionFileWrite, writePayload],
+      [ActionFileCreate, createPayload],
+      [ActionFileMkdir, mkdirPayload],
+      [ActionFileRename, renamePayload],
+      [ActionFileDelete, deletePayload],
+    ] as const) {
+      const env = await vm.signWriteEnvelope("m-01", action, payload);
+      const { owner_sig, ...unsigned } = env;
+      const valid = await crypto.subtle.verify(
+        { name: "Ed25519" },
+        pubKey,
+        base64ToUint8Array(owner_sig),
+        new Uint8Array(canonicalWriteBytes(unsigned))
+      );
+      expect(valid).toBe(true);
+    }
+
+    const fc: FileContentResponse = {
+      path: "docs/readme.md",
+      content: "# Hello\n",
+      encoding: "utf-8",
+      truncated: false,
+      size: 8,
+      sha256: "0123456789abcdef",
+    };
+    expect(fc.sha256).toBe("0123456789abcdef");
   });
 });

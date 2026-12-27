@@ -619,6 +619,7 @@ export interface WorkbenchPaneTabBarProps {
   onSplitRight: (paneId: PaneId) => void;
   onMoveTabToOtherPane: (paneId: PaneId, tabId: string) => void;
   onToggleRightSidebar: () => void;
+  dirtyTabIds?: ReadonlySet<string>;
   initialOverflowState?: TabOverflowState;
   initialAllTabsOpen?: boolean;
 }
@@ -645,6 +646,7 @@ function WorkbenchPaneTabBarInner({
   onSplitRight,
   onMoveTabToOtherPane,
   onToggleRightSidebar,
+  dirtyTabIds,
   initialOverflowState,
   initialAllTabsOpen = false,
 }: WorkbenchPaneTabBarProps) {
@@ -939,6 +941,13 @@ function WorkbenchPaneTabBarInner({
                   )}
                   {renderTabIcon(tab)}
                   <span className="truncate font-medium flex-1">{displayTitle}</span>
+                  {dirtyTabIds?.has(tab.id) && (
+                    <span
+                      data-testid="tab-unsaved-dot"
+                      aria-label={t("files.editor.unsaved")}
+                      className="h-1.5 w-1.5 rounded-full bg-warning-solid shrink-0"
+                    />
+                  )}
                   <Tooltip content={t("workbench.closeTab", { title: displayTitle })} side="bottom">
                     <button
                       type="button"

@@ -2894,3 +2894,117 @@ func TestClaudeProfilesProtocolContract(t *testing.T) {
 		t.Fatalf("canonical delete_claude_profile mismatch:\ngot:  %s\nwant: %s", string(canonDel), wantDel)
 	}
 }
+
+func TestFileWriteProtocolClassificationAndCanonicalization(t *testing.T) {
+	writes := []string{
+		ActionFileWrite,
+		ActionFileCreate,
+		ActionFileMkdir,
+		ActionFileRename,
+		ActionFileDelete,
+	}
+	for _, a := range writes {
+		if !IsControlWriteAction(a) {
+			t.Fatalf("expected %s to require Ed25519 signed write", a)
+		}
+	}
+	for _, a := range []string{ActionFileTree, ActionFileRead, ActionFileSearch} {
+		if IsControlWriteAction(a) {
+			t.Fatalf("expected %s to remain read-only", a)
+		}
+	}
+
+	rawWrite, err := json.Marshal(FileWriteRequest{
+		ProjectPath:    "/tmp/repo",
+		Path:           "docs/readme.md",
+		Content:        "# Hello\n",
+		ExpectedSHA256: "0123456789abcdef",
+		WorkroomID:     "rm-1234567890ab",
+	})
+	if err != nil {
+		t.Fatalf("marshal FileWriteRequest: %v", err)
+	}
+	canonWrite, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-fw-1",
+		MachineID: "m-01",
+		Action:    ActionFileWrite,
+		IssuedAt:  1796222000,
+		Nonce:     "nonce-fw-1",
+		Payload:   rawWrite,
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(file_write): %v", err)
+	}
+	wantWrite := `{"action":"file_write","issued_at":1796222000,"machine_id":"m-01","nonce":"nonce-fw-1","payload":{"content":"# Hello\n","expected_sha256":"0123456789abcdef","path":"docs/readme.md","project_path":"/tmp/repo","workroom_id":"rm-1234567890ab"},"req_id":"req-fw-1"}`
+	if string(canonWrite) != wantWrite {
+		t.Fatalf("canonical file_write mismatch:\ngot:  %s\nwant: %s", string(canonWrite), wantWrite)
+	}
+
+	rawRename, err := json.Marshal(FileRenameRequest{
+		ProjectPath: "/tmp/repo",
+		FromPath:    "a.md",
+		ToPath:      "b.md",
+	})
+	if err != nil {
+		t.Fatalf("marshal FileRenameRequest: %v", err)
+	}
+	canonRename, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-fr-1",
+		MachineID: "m-01",
+		Action:    ActionFileRename,
+		IssuedAt:  1796222001,
+		Nonce:     "nonce-fr-1",
+		Payload:   rawRename,
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(file_rename): %v", err)
+	}
+	wantRename := `{"action":"file_rename","issued_at":1796222001,"machine_id":"m-01","nonce":"nonce-fr-1","payload":{"from_path":"a.md","project_path":"/tmp/repo","to_path":"b.md"},"req_id":"req-fr-1"}`
+	if string(canonRename) != wantRename {
+		t.Fatalf("canonical file_rename mismatch:\ngot:  %s\nwant: %s", string(canonRename), wantRename)
+	}
+
+	rawDel, err := json.Marshal(FileDeleteRequest{
+		ProjectPath: "/tmp/repo",
+		Path:        "old-dir",
+		Recursive:   true,
+	})
+	if err != nil {
+		t.Fatalf("marshal FileDeleteRequest: %v", err)
+	}
+	canonDel, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-fd-1",
+		MachineID: "m-01",
+		Action:    ActionFileDelete,
+		IssuedAt:  1796222002,
+		Nonce:     "nonce-fd-1",
+		Payload:   rawDel,
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(file_delete): %v", err)
+	}
+	wantDel := `{"action":"file_delete","issued_at":1796222002,"machine_id":"m-01","nonce":"nonce-fd-1","payload":{"path":"old-dir","project_path":"/tmp/repo","recursive":true},"req_id":"req-fd-1"}`
+	if string(canonDel) != wantDel {
+		t.Fatalf("canonical file_delete mismatch:\ngot:  %s\nwant: %s", string(canonDel), wantDel)
+	}
+
+	fc := FileContentResponse{
+		Path:      "docs/readme.md",
+		Content:   "# Hello\n",
+		Encoding:  "utf-8",
+		Truncated: false,
+		Size:      8,
+		SHA256:    "abc123",
+	}
+	fcJSON, err := json.Marshal(fc)
+	if err != nil {
+		t.Fatalf("marshal FileContentResponse: %v", err)
+	}
+	var fcDecoded FileContentResponse
+	if err := json.Unmarshal(fcJSON, &fcDecoded); err != nil {
+		t.Fatalf("unmarshal FileContentResponse: %v", err)
+	}
+	if fcDecoded.SHA256 != "abc123" {
+		t.Fatalf("expected sha256 round-trip, got %q", fcDecoded.SHA256)
+	}
+}
