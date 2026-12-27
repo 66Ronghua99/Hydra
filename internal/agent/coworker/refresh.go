@@ -588,6 +588,7 @@ func (m *Manager) runGracefulWrapupTurn(roomID, coworkerID string, expectedGen u
 
 	room, err := m.store.GetWorkroom(roomID)
 	if err != nil || room.Status == WorkroomStatusArchived {
+		releasedSlot := false
 		m.mu.Lock()
 		if st, ok := m.members[mk]; ok && st.turnGen == expectedGen {
 			m.stopTurnStallWatchLocked(st)
@@ -598,12 +599,16 @@ func (m *Manager) runGracefulWrapupTurn(roomID, coworkerID string, expectedGen u
 			st.refreshPhase = refreshPhaseNone
 			st.pendingRefreshNote = ""
 			st.inFlight = false
+			releasedSlot = true
 		}
 		m.mu.Unlock()
 		if err != nil {
 			idle := MemberStatusIdle
 			if updated, uerr := m.store.UpdateWorkroomMember(roomID, coworkerID, MemberPatch{Status: &idle}); uerr == nil {
 				m.emitMemberStatus(roomID, updated)
+			}
+			if releasedSlot {
+				m.drainPendingRoomDeliveries(roomID)
 			}
 		}
 		return

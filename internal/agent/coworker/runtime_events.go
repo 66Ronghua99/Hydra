@@ -115,11 +115,16 @@ func (m *Manager) handleTurnFinishedInternal(key runtime.SessionKey, turnErr err
 	m.stopWrapupWatchLocked(st)
 	if st.aborted {
 		st.aborted = false
+		releasedSlot := false
 		if !st.aborting {
 			st.inFlight = false
 			st.turnDispatched = false
+			releasedSlot = true
 		}
 		m.mu.Unlock()
+		if releasedSlot {
+			m.drainPendingRoomDeliveries(mk.roomID)
+		}
 		return
 	}
 	if !st.inFlight {
@@ -800,6 +805,7 @@ func (m *Manager) handleTurnStallTimeout(mk memberKey, key runtime.SessionKey, e
 		delete(m.sessionIndex, key)
 	}
 	m.mu.Unlock()
+	defer m.drainPendingRoomDeliveries(mk.roomID)
 
 	if m.rt != nil && key.SessionID != "" && key.AgentType != "" {
 		_ = m.rt.CancelTurn(context.Background(), key.AgentType, key.SessionID)

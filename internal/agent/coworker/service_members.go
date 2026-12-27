@@ -80,14 +80,18 @@ func (m *Manager) teardownMemberRuntime(ctx context.Context, roomID string, memb
 }
 
 func (m *Manager) InviteWorkroomMember(_ context.Context, req protocol.InviteWorkroomMemberRequest) (*protocol.InviteWorkroomMemberResponse, error) {
+	m.groupSyncMu.Lock()
 	room, err := m.store.GetWorkroom(req.RoomID)
 	if err != nil {
+		m.groupSyncMu.Unlock()
 		return nil, err
 	}
 	if room.Status == WorkroomStatusArchived {
+		m.groupSyncMu.Unlock()
 		return nil, fmt.Errorf("%w: workroom %q is archived", ErrConflict, req.RoomID)
 	}
 	if len(room.Members) >= MaxMembersPerWorkroom {
+		m.groupSyncMu.Unlock()
 		return nil, fmt.Errorf("%w: workroom %q reached maximum member limit (%d)", ErrInvalidInput, req.RoomID, MaxMembersPerWorkroom)
 	}
 
@@ -101,6 +105,7 @@ func (m *Manager) InviteWorkroomMember(_ context.Context, req protocol.InviteWor
 	}
 	member, err := m.validateAndBuildMember(room.ID, memberSpec)
 	if err != nil {
+		m.groupSyncMu.Unlock()
 		return nil, err
 	}
 
@@ -139,6 +144,7 @@ func (m *Manager) InviteWorkroomMember(_ context.Context, req protocol.InviteWor
 	}
 	validatedOrg, err := ValidateOrgTree(candidateNodes, nextTopLead)
 	if err != nil {
+		m.groupSyncMu.Unlock()
 		return nil, err
 	}
 	for _, n := range validatedOrg {
@@ -151,6 +157,7 @@ func (m *Manager) InviteWorkroomMember(_ context.Context, req protocol.InviteWor
 
 	added, err := m.store.AddWorkroomMember(member)
 	if err != nil {
+		m.groupSyncMu.Unlock()
 		return nil, err
 	}
 	if tok, terr := m.store.GetWorkroomToken(room.ID); terr == nil && strings.TrimSpace(tok) != "" {
@@ -164,11 +171,13 @@ func (m *Manager) InviteWorkroomMember(_ context.Context, req protocol.InviteWor
 	if req.SetAsLead {
 		if len(rebalancedNodes) > 0 {
 			if err := m.store.ApplyWorkroomOrgTx(room.ID, added.CoworkerID, room.Charter, validatedOrg); err != nil {
+				m.groupSyncMu.Unlock()
 				return nil, err
 			}
 		} else {
 			leadID := added.CoworkerID
 			if _, err := m.store.UpdateWorkroom(room.ID, WorkroomPatch{LeadCoworkerID: &leadID}); err != nil {
+				m.groupSyncMu.Unlock()
 				return nil, err
 			}
 		}
@@ -179,6 +188,7 @@ func (m *Manager) InviteWorkroomMember(_ context.Context, req protocol.InviteWor
 	m.recordRosterChangeAndNotify(room.ID, RosterEventKindMemberJoined, meta, boolOrDefault(req.NotifyLead, true))
 
 	updated, err := m.store.GetWorkroom(room.ID)
+	m.groupSyncMu.Unlock()
 	if err != nil {
 		return nil, err
 	}
@@ -205,17 +215,19 @@ func (m *Manager) RemoveWorkroomMember(ctx context.Context, req protocol.RemoveW
 	}
 	m.cancelAutoRotateForMember(room.ID, req.CoworkerID)
 
+	// Keep potentially blocking runtime cancellation outside groupSyncMu.
 	m.teardownMemberRuntime(ctx, room.ID, member)
 
 	m.releaseEphemeralImagesForMember(room.ID, member.CoworkerID)
 	m.CleanupMemberTokenFile(room.ID, member.CoworkerID)
 
+	m.groupSyncMu.Lock()
 	reattached, err := m.store.RemoveWorkroomMemberWithReattach(room.ID, member.CoworkerID)
 	if err != nil {
+		m.groupSyncMu.Unlock()
 		return nil, err
 	}
 	m.refreshActiveRoomLeadCache(room.ID)
-	m.drainPendingRoomDeliveries(room.ID)
 
 	m.recordRosterChangeAndNotify(room.ID, RosterEventKindMemberLeft, protocol.WorkroomMessageMeta{
 		RosterEventKind: RosterEventKindMemberLeft,
@@ -224,9 +236,11 @@ func (m *Manager) RemoveWorkroomMember(ctx context.Context, req protocol.RemoveW
 	}, boolOrDefault(req.NotifyLead, true))
 
 	updated, err := m.store.GetWorkroom(room.ID)
+	m.groupSyncMu.Unlock()
 	if err != nil {
 		return nil, err
 	}
+	m.drainPendingRoomDeliveries(room.ID)
 	m.emitWorkroomUpdated(updated)
 	return &protocol.RemoveWorkroomMemberResponse{
 		OK:       true,

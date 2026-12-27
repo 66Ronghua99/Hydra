@@ -832,3 +832,327 @@ func TestOrgHierarchy_Preamble3KiBBudgetSelectiveMandatesAndUDSRoster(t *testing
 		t.Fatalf("sub1 not found in UDS roster")
 	}
 }
+
+func TestOrgHierarchy_CreateWorkroomPreselectedMembersInheritGroupOrg(t *testing.T) {
+	env := newGroupTestEnv(t)
+	ctx := context.Background()
+
+	for _, id := range []string{"org-lead", "org-sub", "org-asst", "org-dev", "org-custom", "l2", "s2", "d2"} {
+		env.createCoworker(t, "", id, strings.ToUpper(id), true)
+	}
+
+	// Single 3-level group matching NewWorkroomModal's Start Workroom flow.
+	g1, err := env.mgr.CreateCoworkerGroup(ctx, protocol.CreateCoworkerGroupRequest{
+		Name:          "Core Delivery",
+		DefaultLeadID: "org-lead",
+		Members: []protocol.CoworkerGroupMemberSpec{
+			{CoworkerID: "org-lead", RoleTag: RoleTagLead, DefaultAccess: "rw", DefaultMandate: "Own delivery"},
+			{CoworkerID: "org-sub", RoleTag: RoleTagSubLead, DefaultReportsTo: "org-lead", DefaultAccess: "rw", DefaultMandate: "Own backend"},
+			{CoworkerID: "org-asst", RoleTag: RoleTagAssistant, DefaultReportsTo: "org-lead", DefaultAccess: "ro", DefaultMandate: "Track CI"},
+			{CoworkerID: "org-dev", RoleTag: RoleTagMember, DefaultReportsTo: "org-sub", DefaultAccess: "rw", DefaultMandate: "Ship APIs"},
+			{CoworkerID: "org-custom", RoleTag: RoleTagMember, DefaultReportsTo: "org-sub", DefaultAccess: "rw", DefaultMandate: "Group default mandate"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCoworkerGroup g1: %v", err)
+	}
+
+	// Simulate NewWorkroomModal payload: req.Members pre-filled with empty org fields,
+	// plus 1 explicit caller override on org-custom (must NOT be clobbered by group default!).
+	room1, err := env.mgr.CreateWorkroom(ctx, protocol.CreateWorkroomRequest{
+		Title:          "Preselected Single Group Room",
+		LeadCoworkerID: "org-lead",
+		Members: []protocol.WorkroomMemberInviteSpec{
+			{CoworkerID: "org-lead"},
+			{CoworkerID: "org-sub"},
+			{CoworkerID: "org-asst"},
+			{CoworkerID: "org-dev"},
+			{CoworkerID: "org-custom", RoomMandate: "Explicit room override"},
+		},
+		LinkedGroups: []protocol.WorkroomLinkedGroupSpec{
+			{GroupID: g1.Group.ID, SyncMode: GroupSyncModeManual},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkroom single preselected group: %v", err)
+	}
+	byID := map[string]protocol.WorkroomMember{}
+	for _, m := range room1.Workroom.Members {
+		byID[m.CoworkerID] = m
+	}
+	if byID["org-lead"].RoleTag != RoleTagLead || byID["org-lead"].RoomMandate != "Own delivery" {
+		t.Fatalf("org-lead failed to inherit group org: %+v", byID["org-lead"])
+	}
+	if byID["org-sub"].RoleTag != RoleTagSubLead || byID["org-sub"].ReportsTo != "org-lead" || byID["org-sub"].RoomMandate != "Own backend" {
+		t.Fatalf("org-sub failed to inherit group org: %+v", byID["org-sub"])
+	}
+	if byID["org-asst"].RoleTag != RoleTagAssistant || byID["org-asst"].ReportsTo != "org-lead" || byID["org-asst"].RoomMandate != "Track CI" {
+		t.Fatalf("org-asst failed to inherit group org: %+v", byID["org-asst"])
+	}
+	if byID["org-dev"].RoleTag != RoleTagMember || byID["org-dev"].ReportsTo != "org-sub" || byID["org-dev"].RoomMandate != "Ship APIs" {
+		t.Fatalf("org-dev failed to inherit group org (depth 3): %+v", byID["org-dev"])
+	}
+	if byID["org-custom"].RoomMandate != "Explicit room override" || byID["org-custom"].ReportsTo != "" {
+		t.Fatalf("explicit override on org-custom must be preserved, got: %+v", byID["org-custom"])
+	}
+
+	// Second group with its own 3-level hierarchy (l2 -> s2 -> d2), merged with g1 while
+	// ALL members are pre-selected in req.Members (matching NewWorkroomModal multi-group flow).
+	g2, err := env.mgr.CreateCoworkerGroup(ctx, protocol.CreateCoworkerGroupRequest{
+		Name:          "Secondary Squad",
+		DefaultLeadID: "l2",
+		Members: []protocol.CoworkerGroupMemberSpec{
+			{CoworkerID: "l2", RoleTag: RoleTagLead, DefaultAccess: "rw", DefaultMandate: "Lead squad 2"},
+			{CoworkerID: "s2", RoleTag: RoleTagSubLead, DefaultReportsTo: "l2", DefaultAccess: "rw", DefaultMandate: "Sub squad 2"},
+			{CoworkerID: "d2", RoleTag: RoleTagMember, DefaultReportsTo: "s2", DefaultAccess: "rw", DefaultMandate: "Dev squad 2"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCoworkerGroup g2: %v", err)
+	}
+
+	room2, err := env.mgr.CreateWorkroom(ctx, protocol.CreateWorkroomRequest{
+		Title:          "Preselected Multi-Group Room",
+		LeadCoworkerID: "org-lead",
+		Members: []protocol.WorkroomMemberInviteSpec{
+			{CoworkerID: "org-lead"},
+			{CoworkerID: "org-sub"},
+			{CoworkerID: "org-dev"},
+			{CoworkerID: "l2"},
+			{CoworkerID: "s2"},
+			{CoworkerID: "d2"},
+		},
+		LinkedGroups: []protocol.WorkroomLinkedGroupSpec{
+			{GroupID: g1.Group.ID, SyncMode: GroupSyncModeManual},
+			{GroupID: g2.Group.ID, SyncMode: GroupSyncModeManual},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkroom multi preselected groups: %v", err)
+	}
+	byID2 := map[string]protocol.WorkroomMember{}
+	for _, m := range room2.Workroom.Members {
+		byID2[m.CoworkerID] = m
+	}
+	if byID2["l2"].RoleTag != RoleTagSubLead || byID2["l2"].ReportsTo != "org-lead" || byID2["l2"].RoomMandate != "Lead squad 2" {
+		t.Fatalf("expected l2 demoted to sub_lead under org-lead with mandate, got: %+v", byID2["l2"])
+	}
+	if byID2["s2"].ReportsTo != "l2" || byID2["d2"].ReportsTo != "l2" {
+		t.Fatalf("expected s2 and flattened d2 reporting to l2 (depth <= 3), got s2=%+v d2=%+v", byID2["s2"], byID2["d2"])
+	}
+}
+
+func TestOrgHierarchy_StallTimeoutDrainsPendingConcurrencyQueue(t *testing.T) {
+	tmp := t.TempDir()
+	globalDir := filepath.Join(tmp, ".hydra")
+	ownerPub, _, err := crypto.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatalf("GenerateEd25519Keypair: %v", err)
+	}
+	cfg := &config.Config{
+		MachineID:   "m-stall-drain",
+		MachineName: "devbox",
+		OwnerPubKey: crypto.EncodePublicKey(ownerPub),
+		Mode:        config.ModeControl,
+		EnabledCLIs: []string{"codex"},
+	}
+	g, err := guard.New(cfg, filepath.Join(tmp, "audit.jsonl"))
+	if err != nil {
+		t.Fatalf("guard.New: %v", err)
+	}
+	st, err := OpenStore(filepath.Join(globalDir, "coworkers.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	roster := NewRoster(globalDir, st, g.FSPolicy())
+	rt := newMockRuntimeBridge()
+
+	mgr, err := NewManager(ManagerConfig{
+		MachineID:                "m-stall-drain",
+		GlobalDir:                globalDir,
+		Store:                    st,
+		Roster:                   roster,
+		Guard:                    g,
+		Runtime:                  rt,
+		MaxConcurrentMemberTurns: 1,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	if err := mgr.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(mgr.Shutdown)
+
+	ctx := context.Background()
+	for _, id := range []string{"lead", "dev"} {
+		_, _ = mgr.CreateCoworker(ctx, protocol.CreateCoworkerRequest{
+			ID: id, Name: id, Runtime: protocol.CoworkerRuntimeSpec{CLI: "codex"}, SoulMD: "# " + id,
+		})
+	}
+	roomRes, err := mgr.CreateWorkroom(ctx, protocol.CreateWorkroomRequest{
+		Title:          "Stall Drain Room",
+		LeadCoworkerID: "lead",
+		Members: []protocol.WorkroomMemberInviteSpec{
+			{CoworkerID: "lead", RoleTag: RoleTagLead},
+			{CoworkerID: "dev", RoleTag: RoleTagMember, ReportsTo: "lead"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkroom: %v", err)
+	}
+	roomID := roomRes.Workroom.ID
+
+	// Broadcast @all with MaxConcurrentMemberTurns=1 -> lead takes the 1 slot, dev queues in pendingDeliveries.
+	if _, err := mgr.PostWorkroomMessage(ctx, protocol.PostWorkroomMessageRequest{
+		RoomID:     roomID,
+		Recipients: []string{"@all"},
+		BodyMD:     "Start work",
+	}); err != nil {
+		t.Fatalf("PostWorkroomMessage: %v", err)
+	}
+	leadCall := rt.WaitForCall(t, 3*time.Second)
+	leadKey := runtime.SessionKey{AgentType: leadCall.AgentType, SessionID: leadCall.SessionID}
+	waitUntil(t, 2*time.Second, "lead turn dispatched and dev queued", func() bool {
+		mgr.mu.Lock()
+		defer mgr.mu.Unlock()
+		stLead := mgr.members[memberKey{roomID: roomID, coworkerID: "lead"}]
+		return stLead != nil && stLead.inFlight && stLead.turnDispatched && len(mgr.pendingDeliveries[roomID]) == 1
+	})
+	mgr.mu.Lock()
+	leadGen := mgr.members[memberKey{roomID: roomID, coworkerID: "lead"}].turnGen
+	mgr.mu.Unlock()
+
+	// Trigger stall timeout on lead -> MUST immediately drain and start queued `dev`!
+	mgr.handleTurnStallTimeout(memberKey{roomID: roomID, coworkerID: "lead"}, leadKey, leadGen, time.Minute)
+
+	devCall := rt.WaitForCall(t, 3*time.Second)
+	if !strings.Contains(devCall.Prompt, "(`@dev`)") {
+		t.Fatalf("expected queued @dev to be drained after lead stall timeout, got:\n%s", devCall.Prompt)
+	}
+	devKey := runtime.SessionKey{AgentType: devCall.AgentType, SessionID: devCall.SessionID}
+	waitUntil(t, 2*time.Second, "dev session recorded", func() bool {
+		m, err := st.GetWorkroomMember(roomID, "dev")
+		return err == nil && m.SessionID == devCall.SessionID
+	})
+	_ = mgr.MarkCoworkerIdle(roomID, "dev")
+	rt.EmitTurnFinished(devKey, nil)
+}
+
+func TestOrgHierarchy_ConcurrentOrgAndMemberMutationsStayValid(t *testing.T) {
+	env := newGroupTestEnv(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	for _, id := range []string{"lead", "sub1", "sub2", "dev1", "dev2", "inv1", "inv2", "inv3"} {
+		env.createCoworker(t, "", id, strings.ToUpper(id), true)
+	}
+	roomRes, err := env.mgr.CreateWorkroom(ctx, protocol.CreateWorkroomRequest{
+		Title:          "Concurrent Org Stress Room",
+		LeadCoworkerID: "lead",
+		Members: []protocol.WorkroomMemberInviteSpec{
+			{CoworkerID: "lead", RoleTag: RoleTagLead},
+			{CoworkerID: "sub1", RoleTag: RoleTagSubLead, ReportsTo: "lead"},
+			{CoworkerID: "sub2", RoleTag: RoleTagSubLead, ReportsTo: "lead"},
+			{CoworkerID: "dev1", RoleTag: RoleTagMember, ReportsTo: "sub1"},
+			{CoworkerID: "dev2", RoleTag: RoleTagMember, ReportsTo: "sub2"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkroom: %v", err)
+	}
+	roomID := roomRes.Workroom.ID
+	notifyFalse := false
+
+	var wg sync.WaitGroup
+	// Goroutine 1: Invite inv1 reporting to sub1, then inv2 as Lead.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = env.mgr.InviteWorkroomMember(ctx, protocol.InviteWorkroomMemberRequest{
+			RoomID:     roomID,
+			CoworkerID: "inv1",
+			RoleTag:    RoleTagMember,
+			ReportsTo:  "sub1",
+			NotifyLead: &notifyFalse,
+		})
+		_, _ = env.mgr.InviteWorkroomMember(ctx, protocol.InviteWorkroomMemberRequest{
+			RoomID:     roomID,
+			CoworkerID: "inv2",
+			SetAsLead:  true,
+			NotifyLead: &notifyFalse,
+		})
+	}()
+	// Goroutine 2: Concurrently remove sub1 (racing with inv1's ReportsTo="sub1" and org updates!).
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = env.mgr.RemoveWorkroomMember(ctx, protocol.RemoveWorkroomMemberRequest{
+			RoomID:     roomID,
+			CoworkerID: "sub1",
+			NotifyLead: &notifyFalse,
+		})
+	}()
+	// Goroutine 3: Concurrently update org charter & mandates.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 4; i++ {
+			ch := fmt.Sprintf("Charter rev %d", i)
+			m := fmt.Sprintf("Mandate %d", i)
+			_, _ = env.mgr.UpdateWorkroomOrg(ctx, protocol.UpdateWorkroomOrgRequest{
+				RoomID:  roomID,
+				Charter: &ch,
+				Members: []protocol.WorkroomMemberOrgPatch{
+					{CoworkerID: "dev2", RoomMandate: &m},
+				},
+			})
+		}
+	}()
+	// Goroutine 4: Concurrently swap top Lead and invite inv3.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = env.mgr.SetWorkroomLead(ctx, protocol.SetWorkroomLeadRequest{
+			RoomID:         roomID,
+			LeadCoworkerID: "sub2",
+		})
+		_, _ = env.mgr.InviteWorkroomMember(ctx, protocol.InviteWorkroomMemberRequest{
+			RoomID:     roomID,
+			CoworkerID: "inv3",
+			RoleTag:    RoleTagAssistant,
+			NotifyLead: &notifyFalse,
+		})
+	}()
+
+	doneCh := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(doneCh)
+	}()
+	select {
+	case <-doneCh:
+	case <-ctx.Done():
+		t.Fatalf("concurrent org & member mutations deadlocked: %v", ctx.Err())
+	}
+
+	// Persisted room MUST strictly satisfy ALL 5 org-tree invariants (zero dangling reports_to,
+	// zero double lead, zero cycles, depth <= 3)!
+	finalRoom, err := env.mgr.GetWorkroom(ctx, protocol.GetWorkroomRequest{RoomID: roomID})
+	if err != nil {
+		t.Fatalf("GetWorkroom final: %v", err)
+	}
+	nodes := make([]OrgNode, len(finalRoom.Workroom.Members))
+	for i, m := range finalRoom.Workroom.Members {
+		nodes[i] = OrgNode{
+			ID:        m.CoworkerID,
+			RoleTag:   m.RoleTag,
+			ReportsTo: m.ReportsTo,
+			Mandate:   m.RoomMandate,
+		}
+	}
+	if _, err := ValidateOrgTree(nodes, finalRoom.Workroom.LeadCoworkerID); err != nil {
+		t.Fatalf("final persisted org tree violated invariants (lead=%q, nodes=%+v): %v", finalRoom.Workroom.LeadCoworkerID, nodes, err)
+	}
+}

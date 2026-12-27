@@ -189,6 +189,7 @@ func (m *Manager) CreateWorkroom(ctx context.Context, req protocol.CreateWorkroo
 
 	members := make([]protocol.WorkroomMember, 0, len(req.Members))
 	seenMembers := make(map[string]protocol.WorkroomMember, len(req.Members))
+	explicitOrgOverride := make(map[string]bool, len(req.Members))
 	for _, spec := range req.Members {
 		member, err := m.validateAndBuildMember(roomID, spec)
 		if err != nil {
@@ -202,6 +203,9 @@ func (m *Manager) CreateWorkroom(ctx context.Context, req protocol.CreateWorkroo
 			cleanupWorktrees()
 			return nil, fmt.Errorf("%w: workroom exceeds maximum member limit (%d)", ErrInvalidInput, MaxMembersPerWorkroom)
 		}
+		if strings.TrimSpace(spec.RoleTag) != "" || strings.TrimSpace(spec.ReportsTo) != "" || strings.TrimSpace(spec.RoomMandate) != "" {
+			explicitOrgOverride[member.CoworkerID] = true
+		}
 		seenMembers[member.CoworkerID] = member
 		members = append(members, member)
 	}
@@ -213,9 +217,11 @@ func (m *Manager) CreateWorkroom(ctx context.Context, req protocol.CreateWorkroo
 	var groupLeadCandidates []string
 	seenLeadCandidates := make(map[string]struct{})
 
-	// Track which members were added from each linked group so we can coordinate
-	// multi-group hierarchies once the unique top Lead is resolved.
+	// Track which members inherit org hierarchy/mandates from each linked group (including
+	// pre-selected req.Members whose org fields were left empty by NewWorkroomModal) so we
+	// can coordinate multi-group hierarchies once the unique top Lead is resolved.
 	groupAddedMemberSets := make([]map[string]struct{}, len(linkedPlans))
+	claimedByLinkedGroup := make(map[string]bool)
 
 	for idx := range linkedPlans {
 		lp := &linkedPlans[idx]
@@ -234,6 +240,13 @@ func (m *Manager) CreateWorkroom(ctx context.Context, req protocol.CreateWorkroo
 					report.SkippedExisting = append(report.SkippedExisting, gm.CoworkerID)
 					// Explicit member matches this linked group's member; track under synced_member_ids_json.
 					lp.syncedMemberIDs = append(lp.syncedMemberIDs, gm.CoworkerID)
+					// If caller did not pass explicit org overrides in req.Members (e.g. NewWorkroomModal
+					// pre-selecting group members) and no earlier group claimed this member, inherit
+					// hierarchy/mandate from this linked group via CoordinateImportedGroupOrg.
+					if !explicitOrgOverride[gm.CoworkerID] && !claimedByLinkedGroup[gm.CoworkerID] {
+						claimedByLinkedGroup[gm.CoworkerID] = true
+						groupAddedMemberSets[idx][gm.CoworkerID] = struct{}{}
+					}
 				} else {
 					report.SkippedConflict = append(report.SkippedConflict, protocol.GroupSyncSkippedMember{
 						CoworkerID: gm.CoworkerID,
@@ -306,6 +319,7 @@ func (m *Manager) CreateWorkroom(ctx context.Context, req protocol.CreateWorkroo
 			members = append(members, mem)
 			report.Added = append(report.Added, mem.CoworkerID)
 			lp.syncedMemberIDs = append(lp.syncedMemberIDs, mem.CoworkerID)
+			claimedByLinkedGroup[mem.CoworkerID] = true
 			groupAddedMemberSets[idx][mem.CoworkerID] = struct{}{}
 		}
 		if lp.group.DefaultLeadID != "" {
