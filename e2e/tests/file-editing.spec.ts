@@ -18,9 +18,11 @@ test.describe("Controlled File Editing, Markdown Split & File Tree CRUD", () => 
     await setMachineMode(page, "control");
 
     // Start a session in demo-repo so the workbench binds demo-repo as active project context.
-    const seed = "FILE_EDITING_E2E_SEED [delay:20]";
+    const seed = `FILE_EDITING_E2E_SEED_${Date.now()} [delay:20]`;
     await createAgySession(page, qaEnv.repoDir, seed);
-    await expect(page.getByText(`FAKE_ACP_REPLY: ${seed}`)).toBeVisible();
+    await expect(
+      page.getByTestId("session-message-timeline").getByText(`FAKE_ACP_REPLY: ${seed}`).first()
+    ).toBeVisible();
     await waitForTurnIdle(page);
 
     // Open the right File Tree sidebar.
@@ -132,5 +134,104 @@ test.describe("Controlled File Editing, Markdown Split & File Tree CRUD", () => 
     await page.getByRole("button", { name: "hello.ts", exact: true }).click();
     await expect(page.getByText("export function greet")).toBeVisible();
     await expect(page.getByTestId("file-mode-edit")).toBeDisabled();
+  });
+
+  test("mobile 390x844 FileViewerModal keeps title & unsaved badge visible and preserves MobileBackStack depth across repeated unsaved back gestures", async ({
+    page,
+    qaEnv,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    fs.writeFileSync(path.join(qaEnv.repoDir, "README.md"), "# Mobile Readme\n\nInitial text.\n", "utf-8");
+
+    await loginAndUnlock(page, qaEnv);
+    await setMachineMode(page, "control");
+
+    const seed = `MOBILE_FILE_EDIT_SEED_${Date.now()} [delay:20]`;
+    await page.getByTestId("mobile-nav-workspace").click();
+    await page.getByRole("button", { name: /^New( Session)?$/i }).first().click();
+    const newSessionDialog = page.getByRole("dialog", { name: "New Session" });
+    await expect(newSessionDialog).toBeVisible();
+    await newSessionDialog.getByLabel("CLI Agent").selectOption("agy");
+    await newSessionDialog.locator("#hydra-project-path-input").fill(qaEnv.repoDir);
+    await newSessionDialog.locator("textarea").fill(seed);
+    await newSessionDialog.getByRole("button", { name: "Create Session" }).click();
+    await expect(newSessionDialog).toBeHidden({ timeout: 15_000 });
+    await expect(
+      page.getByTestId("session-message-timeline").getByText(`FAKE_ACP_REPLY: ${seed}`).first()
+    ).toBeVisible({ timeout: 25_000 });
+    await waitForTurnIdle(page);
+
+    const readDepth = () =>
+      page.evaluate(() => {
+        const s = window.history.state as { __hydraMobileDepth?: number } | null;
+        return typeof s?.__hydraMobileDepth === "number" ? s.__hydraMobileDepth : -1;
+      });
+    await expect.poll(readDepth).toBe(1);
+
+    // Open mobile FileViewerModal from session tools menu -> Browse Files, then select README.md.
+    await page.getByTestId("session-tools-menu-btn").click();
+    await page.getByRole("menuitem", { name: /Browse Files/i }).click();
+    await expect(page.getByTestId("file-viewer-modal")).toBeVisible();
+    await page.getByRole("button", { name: "README.md" }).first().click();
+
+    // Wait for MobileBackStack reconciliation: session (1) + file-modal (1) = depth 2 (no duplicate host layer!).
+    await expect.poll(readDepth).toBe(2);
+
+    // Enter Edit mode and make unsaved edits.
+    await page.getByTestId("modal-file-mode-edit").click();
+    const cmContent = page.getByTestId("codemirror-content");
+    await expect(cmContent).toBeVisible();
+    await cmContent.click();
+    await page.keyboard.press("End");
+    await page.keyboard.type(" Mobile edit!");
+
+    // Verify filename and Unsaved badge are visibly rendered (not squeezed to 0px) and within 390px viewport.
+    const titleEl = page.getByTestId("modal-file-title");
+    const unsavedEl = page.getByTestId("modal-file-unsaved-badge");
+    const saveBtn = page.getByTestId("modal-file-save-btn");
+    await expect(titleEl).toBeVisible();
+    await expect(unsavedEl).toBeVisible();
+    await expect(saveBtn).toBeVisible();
+
+    const titleBox = await titleEl.boundingBox();
+    const unsavedBox = await unsavedEl.boundingBox();
+    const saveBox = await saveBtn.boundingBox();
+    expect(titleBox && titleBox.width).toBeGreaterThan(40);
+    expect(titleBox && titleBox.x + titleBox.width).toBeLessThanOrEqual(390);
+    expect(unsavedBox && unsavedBox.width).toBeGreaterThan(30);
+    expect(unsavedBox && unsavedBox.x + unsavedBox.width).toBeLessThanOrEqual(390);
+    expect(saveBox && saveBox.x + saveBox.width).toBeLessThanOrEqual(390);
+
+    // Back #1 while dirty -> ConfirmActionModal opens (depth reconciles to 3), Keep Editing restores depth to 2!
+    await page.goBack();
+    await expect(page.getByTestId("confirm-action-dialog")).toBeVisible();
+    await expect(page.getByTestId("file-viewer-modal")).toBeVisible();
+    await expect.poll(readDepth).toBe(3);
+
+    await page.getByTestId("confirm-action-cancel-btn").click();
+    await expect(page.getByTestId("confirm-action-dialog")).toBeHidden();
+    await expect(page.getByTestId("file-viewer-modal")).toBeVisible();
+    await expect.poll(readDepth).toBe(2);
+    await expect(cmContent).toContainText("Mobile edit!");
+
+    // Back #2 while dirty -> ConfirmActionModal opens again (depth 3); pressing Back again closes only ConfirmActionModal back to depth 2!
+    await page.goBack();
+    await expect(page.getByTestId("confirm-action-dialog")).toBeVisible();
+    await expect.poll(readDepth).toBe(3);
+
+    await page.goBack();
+    await expect(page.getByTestId("confirm-action-dialog")).toBeHidden();
+    await expect(page.getByTestId("file-viewer-modal")).toBeVisible();
+    await expect.poll(readDepth).toBe(2);
+    await expect(cmContent).toContainText("Mobile edit!");
+
+    // Save changes and verify clean Back closes FileViewerModal back to session (depth 1).
+    await saveBtn.click();
+    await expect(page.getByTestId("modal-file-saved-badge")).toBeVisible();
+    expect(fs.readFileSync(path.join(qaEnv.repoDir, "README.md"), "utf-8")).toContain("Mobile edit!");
+
+    await page.goBack();
+    await expect(page.getByTestId("file-viewer-modal")).toBeHidden();
+    await expect.poll(readDepth).toBe(1);
   });
 });

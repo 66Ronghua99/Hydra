@@ -371,11 +371,36 @@ export function FileViewerModal({
     [isDirty, selectedPath, openFileNow]
   );
 
+  const isTabVisible = useTabVisibility();
+
   useMobileBackLayer({
     id: `file-viewer-modal:${machineId}:${projectPath}`,
-    active: true,
-    priority: MOBILE_BACK_PRIORITY.sheet,
+    active: isTabVisible,
+    priority: MOBILE_BACK_PRIORITY.drawer,
     onBack: requestClose,
+  });
+
+  const handleBackCloseDialog = useCallback(() => {
+    setDialog(null);
+    setDialogErr("");
+  }, []);
+
+  useMobileBackLayer({
+    id: `file-viewer-modal-dialog:${machineId}:${projectPath}`,
+    active: isTabVisible && Boolean(dialog) && !dialogBusy,
+    priority: MOBILE_BACK_PRIORITY.sheet,
+    onBack: handleBackCloseDialog,
+  });
+
+  const handleBackDismissDiscard = useCallback(() => {
+    setPendingDiscard(null);
+  }, []);
+
+  useMobileBackLayer({
+    id: `file-viewer-modal-discard:${machineId}:${projectPath}`,
+    active: isTabVisible && Boolean(pendingDiscard),
+    priority: MOBILE_BACK_PRIORITY.sheet + 10,
+    onBack: handleBackDismissDiscard,
   });
 
   const mediaPreviewKind: MediaPreviewKind | null =
@@ -417,8 +442,6 @@ export function FileViewerModal({
       lineRef.current.scrollIntoView({ block: "center" });
     }
   }, [activeFile, activeHighlight.start, previewMode]);
-
-  const isTabVisible = useTabVisibility();
 
   useEffect(() => {
     if (!isTabVisible || dialog || pendingDiscard) return;
@@ -812,8 +835,8 @@ export function FileViewerModal({
       aria-modal="true"
       aria-label={t("files.projectViewerAria")}
     >
-      <header className="h-12 flex items-center justify-between gap-2 border-b border-line-subtle px-3 bg-surface-subtle">
-        <div className="flex items-center gap-2 min-w-0">
+      <header className="flex flex-wrap md:flex-nowrap items-center justify-between gap-x-2 gap-y-1.5 border-b border-line-subtle px-3 py-2 md:py-0 md:h-12 bg-surface-subtle shrink-0">
+        <div className="order-1 flex items-center gap-2 min-w-0 flex-1">
           <button
             type="button"
             onClick={() => setDrawerOpen((d) => !d)}
@@ -821,7 +844,11 @@ export function FileViewerModal({
           >
             {t("files.title")}
           </button>
-          <span className="truncate font-mono text-xs text-fg" title={selectedPath || projectPath}>
+          <span
+            data-testid="modal-file-title"
+            className="truncate font-mono text-xs text-fg min-w-0"
+            title={selectedPath || projectPath}
+          >
             {selectedPath || projectPath}
           </span>
           {isDirty && (
@@ -834,7 +861,10 @@ export function FileViewerModal({
             </span>
           )}
           {justSaved && !isDirty && (
-            <span className="inline-flex items-center gap-1 rounded border border-success-line bg-success-subtle px-1.5 py-0.5 text-[10px] font-medium text-success shrink-0">
+            <span
+              data-testid="modal-file-saved-badge"
+              className="inline-flex items-center gap-1 rounded border border-success-line bg-success-subtle px-1.5 py-0.5 text-[10px] font-medium text-success shrink-0"
+            >
               <Check className="h-2.5 w-2.5" />
               {t("files.editor.saved")}
             </span>
@@ -857,138 +887,147 @@ export function FileViewerModal({
             )
           )}
         </div>
-        <div className="flex items-center gap-1.5 shrink-0">
-          {canShowEditorControls && isMarkdown && (
-            <div className="inline-flex items-center rounded-lg border border-line bg-surface p-0.5">
-              <button
-                type="button"
-                data-testid="modal-file-mode-preview"
-                onClick={() => {
-                  setPreviewMode(true);
-                  setEditMode("preview");
-                }}
-                className={`h-6 inline-flex items-center gap-1 rounded-md px-2 text-xs transition ${
-                  showMarkdownPreviewOnly ? "bg-active text-fg font-medium" : "text-fg-secondary"
-                }`}
-              >
-                <Eye className="h-3 w-3" />
-                <span>{t("files.editor.previewMode")}</span>
-              </button>
-              <button
-                type="button"
-                data-testid="modal-file-mode-split"
-                disabled={!writeGate.canEditFile}
-                title={editDisabledReasonTitle}
-                onClick={() => setEditMode("split")}
-                className={`hidden md:inline-flex h-6 items-center gap-1 rounded-md px-2 text-xs transition disabled:opacity-40 ${
-                  editMode === "split" ? "bg-active text-fg font-medium" : "text-fg-secondary"
-                }`}
-              >
-                <Columns2 className="h-3 w-3" />
-                <span>{t("files.editor.splitMode")}</span>
-              </button>
-              <button
-                type="button"
-                data-testid="modal-file-mode-edit"
-                disabled={!writeGate.canEditFile}
-                title={editDisabledReasonTitle}
-                onClick={() => setEditMode("edit")}
-                className={`h-6 inline-flex items-center gap-1 rounded-md px-2 text-xs transition disabled:opacity-40 ${
-                  editMode === "edit" ? "bg-active text-fg font-medium" : "text-fg-secondary"
-                }`}
-              >
-                <Pencil className="h-3 w-3" />
-                <span>{t("files.editor.editMode")}</span>
-              </button>
-            </div>
-          )}
 
-          {canShowEditorControls && !isMarkdown && (
-            <div className="inline-flex items-center rounded-lg border border-line bg-surface p-0.5">
-              <button
-                type="button"
-                data-testid="modal-file-mode-view"
-                onClick={() => setEditMode("view")}
-                className={`h-6 inline-flex items-center gap-1 rounded-md px-2 text-xs transition ${
-                  !isEditing ? "bg-active text-fg font-medium" : "text-fg-secondary"
-                }`}
-              >
-                <Code2 className="h-3 w-3" />
-                <span>{t("files.editor.viewMode")}</span>
-              </button>
-              <button
-                type="button"
-                data-testid="modal-file-mode-edit"
-                disabled={!writeGate.canEditFile}
-                title={editDisabledReasonTitle}
-                onClick={() => setEditMode("edit")}
-                className={`h-6 inline-flex items-center gap-1 rounded-md px-2 text-xs transition disabled:opacity-40 ${
-                  isEditing ? "bg-active text-fg font-medium" : "text-fg-secondary"
-                }`}
-              >
-                <Pencil className="h-3 w-3" />
-                <span>{t("files.editor.editMode")}</span>
-              </button>
-            </div>
-          )}
+        <button
+          type="button"
+          onClick={requestClose}
+          className="order-2 md:order-3 rounded-lg border border-line bg-elevated px-2.5 py-1 text-xs text-fg hover:bg-active shrink-0 transition"
+        >
+          {t("common.close")}
+        </button>
 
-          {canShowEditorControls && (isEditing || isDirty) && writeGate.canEditFile && (
-            <button
-              type="button"
-              data-testid="modal-file-save-btn"
-              disabled={saving || (!isDirty && !vaultLocked)}
-              onClick={() => void executeSave()}
-              className="h-7 inline-flex items-center gap-1 rounded-lg border border-transparent bg-accent hover:bg-accent-hover px-2.5 text-xs font-medium text-accent-fg disabled:opacity-40 transition"
-            >
-              {saving ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : vaultLocked ? (
-                <Lock className="h-3.5 w-3.5" />
-              ) : (
-                <Save className="h-3.5 w-3.5" />
+        {(canShowEditorControls || (!loadingFile && isPreviewableText && activeFile) || selectedPath) && (
+          <div className="order-3 md:order-2 w-full md:w-auto flex items-center justify-between md:justify-end gap-1.5 pt-1.5 md:pt-0 border-t border-line-subtle/60 md:border-t-0 shrink-0">
+            <div className="flex items-center gap-1.5">
+              {canShowEditorControls && isMarkdown && (
+                <div className="inline-flex items-center rounded-lg border border-line bg-surface p-0.5">
+                  <button
+                    type="button"
+                    data-testid="modal-file-mode-preview"
+                    onClick={() => {
+                      setPreviewMode(true);
+                      setEditMode("preview");
+                    }}
+                    className={`h-6 inline-flex items-center gap-1 rounded-md px-2 text-xs transition ${
+                      showMarkdownPreviewOnly ? "bg-active text-fg font-medium" : "text-fg-secondary"
+                    }`}
+                  >
+                    <Eye className="h-3 w-3" />
+                    <span>{t("files.editor.previewMode")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="modal-file-mode-split"
+                    disabled={!writeGate.canEditFile}
+                    title={editDisabledReasonTitle}
+                    onClick={() => setEditMode("split")}
+                    className={`hidden md:inline-flex h-6 items-center gap-1 rounded-md px-2 text-xs transition disabled:opacity-40 ${
+                      editMode === "split" ? "bg-active text-fg font-medium" : "text-fg-secondary"
+                    }`}
+                  >
+                    <Columns2 className="h-3 w-3" />
+                    <span>{t("files.editor.splitMode")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="modal-file-mode-edit"
+                    disabled={!writeGate.canEditFile}
+                    title={editDisabledReasonTitle}
+                    onClick={() => setEditMode("edit")}
+                    className={`h-6 inline-flex items-center gap-1 rounded-md px-2 text-xs transition disabled:opacity-40 ${
+                      editMode === "edit" ? "bg-active text-fg font-medium" : "text-fg-secondary"
+                    }`}
+                  >
+                    <Pencil className="h-3 w-3" />
+                    <span>{t("files.editor.editMode")}</span>
+                  </button>
+                </div>
               )}
-              <span>{saving ? t("files.editor.saving") : t("files.editor.save")}</span>
-            </button>
-          )}
 
-          {!loadingFile &&
-            isPreviewableText &&
-            activeFile &&
-            (!canShowEditorControls || (!isMarkdown && !isEditing)) && (
-              <button
-                type="button"
-                onClick={() => setPreviewMode((p) => !p)}
-                className="rounded-lg border border-line bg-surface px-2.5 py-1 text-xs text-fg-secondary hover:bg-hover hover:text-fg transition"
-              >
-                {previewMode ? t("files.raw") : t("files.preview")}
-              </button>
-            )}
-          {selectedPath && (
-            <button
-              type="button"
-              disabled={loadingFile}
-              onClick={() => {
-                if (isDirty) {
-                  setPendingDiscard({ kind: "reload" });
-                } else {
-                  void openFileNow(selectedPath, activeHighlight, true, isEditing);
-                }
-              }}
-              title={t("files.reloadFile")}
-              aria-label={t("files.reloadFile")}
-              className="h-7 w-7 inline-flex items-center justify-center rounded-lg border border-line bg-surface text-fg-secondary hover:bg-hover hover:text-fg disabled:opacity-40 transition"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${loadingFile ? "animate-spin" : ""}`} />
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={requestClose}
-            className="rounded-lg border border-line bg-elevated px-2.5 py-1 text-xs text-fg hover:bg-active transition"
-          >
-            {t("common.close")}
-          </button>
-        </div>
+              {canShowEditorControls && !isMarkdown && (
+                <div className="inline-flex items-center rounded-lg border border-line bg-surface p-0.5">
+                  <button
+                    type="button"
+                    data-testid="modal-file-mode-view"
+                    onClick={() => setEditMode("view")}
+                    className={`h-6 inline-flex items-center gap-1 rounded-md px-2 text-xs transition ${
+                      !isEditing ? "bg-active text-fg font-medium" : "text-fg-secondary"
+                    }`}
+                  >
+                    <Code2 className="h-3 w-3" />
+                    <span>{t("files.editor.viewMode")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="modal-file-mode-edit"
+                    disabled={!writeGate.canEditFile}
+                    title={editDisabledReasonTitle}
+                    onClick={() => setEditMode("edit")}
+                    className={`h-6 inline-flex items-center gap-1 rounded-md px-2 text-xs transition disabled:opacity-40 ${
+                      isEditing ? "bg-active text-fg font-medium" : "text-fg-secondary"
+                    }`}
+                  >
+                    <Pencil className="h-3 w-3" />
+                    <span>{t("files.editor.editMode")}</span>
+                  </button>
+                </div>
+              )}
+
+              {!loadingFile &&
+                isPreviewableText &&
+                activeFile &&
+                (!canShowEditorControls || (!isMarkdown && !isEditing)) && (
+                  <button
+                    type="button"
+                    onClick={() => setPreviewMode((p) => !p)}
+                    className="rounded-lg border border-line bg-surface px-2.5 py-1 text-xs text-fg-secondary hover:bg-hover hover:text-fg transition"
+                  >
+                    {previewMode ? t("files.raw") : t("files.preview")}
+                  </button>
+                )}
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              {canShowEditorControls && (isEditing || isDirty) && writeGate.canEditFile && (
+                <button
+                  type="button"
+                  data-testid="modal-file-save-btn"
+                  disabled={saving || (!isDirty && !vaultLocked)}
+                  onClick={() => void executeSave()}
+                  className="h-7 inline-flex items-center gap-1 rounded-lg border border-transparent bg-accent hover:bg-accent-hover px-2.5 text-xs font-medium text-accent-fg disabled:opacity-40 transition"
+                >
+                  {saving ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : vaultLocked ? (
+                    <Lock className="h-3.5 w-3.5" />
+                  ) : (
+                    <Save className="h-3.5 w-3.5" />
+                  )}
+                  <span>{saving ? t("files.editor.saving") : t("files.editor.save")}</span>
+                </button>
+              )}
+
+              {selectedPath && (
+                <button
+                  type="button"
+                  disabled={loadingFile}
+                  onClick={() => {
+                    if (isDirty) {
+                      setPendingDiscard({ kind: "reload" });
+                    } else {
+                      void openFileNow(selectedPath, activeHighlight, true, isEditing);
+                    }
+                  }}
+                  title={t("files.reloadFile")}
+                  aria-label={t("files.reloadFile")}
+                  className="h-7 w-7 inline-flex items-center justify-center rounded-lg border border-line bg-surface text-fg-secondary hover:bg-hover hover:text-fg disabled:opacity-40 transition"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${loadingFile ? "animate-spin" : ""}`} />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
       </header>
 
       <div className="relative flex-1 flex min-h-0">
