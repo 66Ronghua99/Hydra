@@ -44,7 +44,7 @@ import { WorkroomStageHeader } from "../components/coworkers/WorkroomStageHeader
 import { WorkroomsListRail } from "../components/coworkers/WorkroomsListRail.js";
 import { getRightRailToggleIndicator } from "../components/coworkers/coworkersRailLayout.js";
 import { MobileTopBar } from "../components/mobile/MobileTopBar.js";
-import { useIsMobile } from "../components/mobile/useIsMobile.js";
+import { useIsCompactMobile, useIsMobile } from "../components/mobile/useIsMobile.js";
 import {
   getWorkroomPrimaryWorkspace,
   type CoworkersSubView,
@@ -203,6 +203,7 @@ function CoworkersViewInner({
   const { t } = useTranslation();
   const isTabVisible = useTabVisibility();
   const isMobile = useIsMobile();
+  const isCompactMobile = useIsCompactMobile();
   const [mobileInRoom, setMobileInRoom] = useState(false);
   const activeMachine = useMemo(() => {
     if (machines.length === 0) return null;
@@ -874,11 +875,12 @@ function CoworkersViewInner({
               data-testid="btn-new-workroom"
               onClick={openNewWorkroomModal}
               disabled={writesDisabled}
-              className="h-7 inline-flex items-center gap-1 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-2.5 text-xs font-medium text-accent-fg transition"
+              className="h-7 whitespace-nowrap inline-flex items-center gap-1 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-2.5 text-xs font-medium text-accent-fg transition"
             >
-              <Plus className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">{t("coworkers.newWorkroom")}</span>
-              <span className="sm:hidden">{t("coworkers.newRoomShort")}</span>
+              <Plus className="h-3.5 w-3.5 shrink-0" />
+              <span>
+                {isCompactMobile ? t("coworkers.newRoomShort") : t("coworkers.newWorkroom")}
+              </span>
             </button>
           ) : (
             <button
@@ -889,11 +891,12 @@ function CoworkersViewInner({
                 setShowRecruitModal(true);
               }}
               disabled={writesDisabled}
-              className="h-7 inline-flex items-center gap-1 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-2.5 text-xs font-medium text-accent-fg transition"
+              className="h-7 whitespace-nowrap inline-flex items-center gap-1 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-2.5 text-xs font-medium text-accent-fg transition"
             >
-              <UserPlus className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">{t("coworkers.recruitCoworker")}</span>
-              <span className="sm:hidden">{t("coworkers.recruit")}</span>
+              <UserPlus className="h-3.5 w-3.5 shrink-0" />
+              <span>
+                {isCompactMobile ? t("coworkers.recruit") : t("coworkers.recruitCoworker")}
+              </span>
             </button>
           )}
         </div>
@@ -988,8 +991,20 @@ function CoworkersViewInner({
 
       {/* Main Content */}
       {subView === "roster" ? (
-        <div className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-4">
-          <div className="max-w-6xl mx-auto">
+        <div
+          className={
+            isCompactMobile
+              ? "flex-1 min-h-0 flex flex-col overflow-hidden"
+              : "flex-1 min-h-0 overflow-y-auto p-3 sm:p-4"
+          }
+        >
+          <div
+            className={
+              isCompactMobile
+                ? "flex-1 min-h-0 flex flex-col overflow-hidden"
+                : "max-w-6xl mx-auto"
+            }
+          >
             <TeamRosterPanel
               client={client}
               machineId={activeMachineId}
@@ -1003,6 +1018,7 @@ function CoworkersViewInner({
               selectedCoworkerKey={selectedRosterKey}
               writesDisabled={writesDisabled}
               writableOtherMachines={writableOtherMachines}
+              hideHeaderRecruitButton={isCompactMobile}
               onSelectCoworker={(c, opts) => {
                 setSelectedRosterInitialDoc(opts?.initialDoc ?? "soul");
                 setSelectedRosterKey(coworkerCompositeKey(c));

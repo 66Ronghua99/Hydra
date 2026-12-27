@@ -9,6 +9,7 @@ import {
   LayoutList,
   Plus,
   RefreshCw,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   Wand2,
@@ -44,6 +45,9 @@ import { TaskHubDraftJobsStrip } from "../components/tasks/TaskHubDraftJobsStrip
 import { TaskGroupsAndStandaloneSection } from "../components/tasks/TaskGroupSection.js";
 import { TaskList } from "../components/tasks/TaskList.js";
 import { TasksScopeRail } from "../components/tasks/TasksScopeRail.js";
+import { MobileBottomSheet } from "../components/mobile/MobileBottomSheet.js";
+import { useIsCompactMobile } from "../components/mobile/useIsMobile.js";
+import { useTabVisibility } from "../workbench/tabVisibilityContext.js";
 import {
   buildPendingGroupsByScope,
   buildTaskCountByScope,
@@ -185,6 +189,9 @@ interface Props {
   syncGeneration?: number;
   defaultScope?: string;
   defaultProjectSubTab?: ProjectSubTab;
+  forceMobile?: boolean;
+  initialMobileFilterSheetOpen?: boolean;
+  initialConfirmArchive?: boolean;
 }
 
 type ProjectSubTab = "tasks" | "groups" | "worktrees";
@@ -206,8 +213,15 @@ export function TasksView({
   syncGeneration = 0,
   defaultScope = "",
   defaultProjectSubTab = "tasks",
+  forceMobile,
+  initialMobileFilterSheetOpen = false,
+  initialConfirmArchive = false,
 }: Props) {
   const { t, locale } = useTranslation();
+  const detectedCompactMobile = useIsCompactMobile();
+  const isMobile = forceMobile ?? detectedCompactMobile;
+  const isTabVisible = useTabVisibility();
+  const [mobileFilterOpen, setMobileFilterOpen] = useState(initialMobileFilterSheetOpen);
   const statusFilterOptions = useMemo(() => getTaskStatusFilterOptions(locale), [locale]);
   const activeMachine = useMemo(
     () => resolveActiveMachine(machines, selectedMachineId),
@@ -215,6 +229,22 @@ export function TasksView({
   );
 
   const machineId = activeMachine?.machine_id ?? "";
+  const prevMachineIdRef = useRef<string>(machineId);
+
+  useEffect(() => {
+    if (!isTabVisible) {
+      setMobileFilterOpen(false);
+      setConfirmArchive(false);
+    }
+  }, [isTabVisible]);
+
+  useEffect(() => {
+    if (prevMachineIdRef.current !== machineId) {
+      prevMachineIdRef.current = machineId;
+      setMobileFilterOpen(false);
+      setConfirmArchive(false);
+    }
+  }, [machineId]);
 
   // "" means Global view; non-empty string means a canonical Project / Git Repo root.
   const [selectedScope, setSelectedScope] = useState<string>(defaultScope);
@@ -245,7 +275,7 @@ export function TasksView({
     scopeRoot: string;
     botId: string;
   } | null>(null);
-  const [confirmArchive, setConfirmArchive] = useState(false);
+  const [confirmArchive, setConfirmArchive] = useState(initialConfirmArchive);
   const [confirmCancelGroupId, setConfirmCancelGroupId] = useState<string | null>(null);
   const [globalBotsExpandedOverride, setGlobalBotsExpandedOverride] = useState<boolean | null>(
     null
@@ -498,8 +528,137 @@ export function TasksView({
     setGroupFilter("all");
   };
 
+  const mobileFilterCount =
+    (statusFilter !== "all" ? 1 : 0) +
+    (!isGlobalView && groupFilter !== "all" ? 1 : 0) +
+    (viewMode !== "blocks" ? 1 : 0) +
+    (!isGlobalView && projectSubTab !== "tasks" ? 1 : 0);
+
   return (
     <div className="h-full flex flex-col bg-canvas text-fg overflow-hidden">
+      {isMobile ? (
+        /* Compact Mobile 2-Row Top Chrome (<= 82px total) */
+        <div
+          data-testid="mobile-tasks-header"
+          className="shrink-0 border-b border-line-subtle bg-surface-subtle"
+        >
+          {/* Row 1: Scope selector + Refresh + AI Create + New Task */}
+          <div className="h-10 px-2.5 flex items-center justify-between gap-1.5 border-b border-line-subtle/60">
+            <select
+              data-testid="mobile-tasks-scope-select"
+              aria-label={t("tasks.mobile.scopeAria")}
+              value={selectedScope}
+              onChange={(e) => {
+                setSelectedScope(e.target.value);
+                setGroupFilter("all");
+              }}
+              className="h-7 min-w-0 max-w-[175px] flex-1 rounded-md border border-line bg-input px-2 text-xs font-medium text-fg truncate"
+            >
+              {visibleScopes.map((sc) => {
+                const isGlob = sc.scope_root === "";
+                const count = isGlob ? allTasks.length : (taskCountByScope.get(sc.scope_root) ?? 0);
+                return (
+                  <option key={sc.scope_root || "__global"} value={sc.scope_root}>
+                    {`${isGlob ? t("common.global") : sc.name} (${count})`}
+                  </option>
+                );
+              })}
+            </select>
+
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => void refreshAll()}
+                aria-label={t("tasks.refreshAria")}
+                className="h-7 w-7 inline-flex items-center justify-center rounded-md border border-line bg-surface hover:bg-hover text-fg-secondary"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+              </button>
+              <button
+                type="button"
+                data-testid="tasks-ai-create-btn"
+                disabled={isReadOnly || isOffline}
+                title={
+                  isOffline
+                    ? t("tasks.bots.aiOfflineTooltip")
+                    : isReadOnly
+                      ? t("tasks.bots.aiReadOnlyTooltip")
+                      : t("tasks.aiCreateTooltip")
+                }
+                onClick={() => {
+                  if (isReadOnly || isOffline) return;
+                  handleOpenAICreate(
+                    !isGlobalView && projectSubTab === "groups" ? "workflow" : "task",
+                    selectedScope
+                  );
+                }}
+                className="h-7 inline-flex items-center gap-1 rounded-md bg-accent hover:bg-accent-hover disabled:opacity-40 px-2 text-xs font-medium text-accent-fg"
+              >
+                <Wand2 className="h-3.5 w-3.5" />
+                <span>{t("tasks.aiCreateShort")}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="mobile-tasks-new-btn"
+                disabled={isReadOnly || isOffline}
+                title={
+                  isOffline
+                    ? t("tasks.bots.aiOfflineTooltip")
+                    : isReadOnly
+                      ? t("tasks.bots.aiReadOnlyTooltip")
+                      : t("tasks.newTaskTooltip")
+                }
+                onClick={() => {
+                  if (isReadOnly || isOffline) return;
+                  setNewTaskDefaults({ scopeRoot: selectedScope });
+                }}
+                className="h-7 inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover disabled:opacity-40 px-2 text-xs font-medium text-fg-secondary"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>{t("tasks.newTaskShort")}</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Row 2: Compact Status Summary + Filter (N) Button */}
+          <div className="h-9 px-2.5 bg-surface flex items-center justify-between gap-2">
+            <span className="min-w-0 flex-1 truncate text-[11px] text-fg-muted tabular-nums">
+              {metrics
+                ? t("tasks.mobile.summaryLine", {
+                    running: metrics.running_tasks,
+                    queued: metrics.queued_tasks,
+                    needsYou: metrics.needs_you_tasks,
+                  })
+                : t("tasks.global.taskCount", {
+                    count: scopedTasks.length,
+                    unit:
+                      scopedTasks.length === 1
+                        ? t("tasks.scopes.taskSingular")
+                        : t("tasks.scopes.taskPlural"),
+                  })}
+            </span>
+
+            <button
+              type="button"
+              data-testid="mobile-tasks-filter-btn"
+              onClick={() => setMobileFilterOpen(true)}
+              className={`h-7 shrink-0 inline-flex items-center gap-1 rounded-md border px-2 text-[11px] font-medium whitespace-nowrap transition ${
+                mobileFilterCount > 0
+                  ? "border-accent-line bg-accent-subtle text-accent-text"
+                  : "border-line bg-surface-subtle text-fg-secondary hover:bg-hover"
+              }`}
+            >
+              <SlidersHorizontal className="h-3 w-3 shrink-0" />
+              <span>
+                {mobileFilterCount > 0
+                  ? t("tasks.mobile.filterBtnCount", { count: mobileFilterCount })
+                  : t("tasks.mobile.filterBtn")}
+              </span>
+            </button>
+          </div>
+        </div>
+      ) : (
+      <>
       {/* Top Toolbar */}
       <div
         className={`px-3 sm:px-4 py-2 border-b border-line-subtle bg-surface-subtle flex ${
@@ -667,6 +826,8 @@ export function TasksView({
           </span>
         </div>
       )}
+      </>
+      )}
 
       {err && (
         <div className="mx-4 mt-3 rounded-lg border border-danger-line bg-danger-subtle px-3 py-2 text-xs text-danger shrink-0">
@@ -676,20 +837,22 @@ export function TasksView({
 
       {/* Main 2-column layout inside standalone Tasks Tab: Scope Rail + Content */}
       <div className="flex-1 min-h-0 flex flex-col md:flex-row overflow-hidden">
-        {/* Left/Top Scope Navigation Rail (Global + Active Projects/Git Repos) */}
-        <TasksScopeRail
-          visibleScopes={visibleScopes}
-          selectedScope={selectedScope}
-          allTasksCount={allTasks.length}
-          allOpenAsks={allOpenAsks}
-          taskGroups={taskGroups}
-          taskCountByScope={taskCountByScope}
-          pendingGroupsByScope={pendingGroupsByScope}
-          onSelectScope={(scopeRoot) => {
-            setSelectedScope(scopeRoot);
-            setGroupFilter("all");
-          }}
-        />
+        {/* Left/Top Scope Navigation Rail (Desktop/Tablet; Mobile uses compact top scope dropdown) */}
+        {!isMobile && (
+          <TasksScopeRail
+            visibleScopes={visibleScopes}
+            selectedScope={selectedScope}
+            allTasksCount={allTasks.length}
+            allOpenAsks={allOpenAsks}
+            taskGroups={taskGroups}
+            taskCountByScope={taskCountByScope}
+            pendingGroupsByScope={pendingGroupsByScope}
+            onSelectScope={(scopeRoot) => {
+              setSelectedScope(scopeRoot);
+              setGroupFilter("all");
+            }}
+          />
+        )}
 
         {/* Right Main Content */}
         <div
@@ -731,6 +894,7 @@ export function TasksView({
                 isWorkflowActive ? "flex-1 min-h-0 flex flex-col gap-3" : "space-y-4"
               }
             >
+              {!isMobile && (
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line-subtle pb-2 shrink-0">
                 <div className="flex items-center gap-2 text-xs font-semibold text-fg">
                   <Globe className="h-3.5 w-3.5 text-accent-text shrink-0" />
@@ -761,6 +925,7 @@ export function TasksView({
                   <TasksViewModeSwitcher value={viewMode} onChange={handleViewModeChange} />
                 </div>
               </div>
+              )}
 
               {viewMode === "workflow" ? (
                 <div className="flex-1 min-h-0 flex flex-col">
@@ -885,6 +1050,7 @@ export function TasksView({
                 isWorkflowActive ? "flex-1 min-h-0 flex flex-col gap-3" : "space-y-4"
               }
             >
+              {!isMobile && (
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line-subtle pb-2 shrink-0">
                 <div className="flex items-center gap-1">
                   {(
@@ -962,6 +1128,7 @@ export function TasksView({
                   </div>
                 )}
               </div>
+              )}
 
               {projectSubTab === "tasks" &&
                 (viewMode === "workflow" ? (
@@ -1201,6 +1368,222 @@ export function TasksView({
           onClose={() => setMemoryTarget(null)}
           onRequestUnlock={onRequestUnlock}
         />
+      )}
+
+      {/* Mobile Tasks Filter & View Bottom Sheet */}
+      {isMobile && (
+        <MobileBottomSheet
+          open={mobileFilterOpen && isTabVisible}
+          title={t("tasks.mobile.filterSheetTitle")}
+          closeAriaLabel={t("common.close")}
+          testId="mobile-tasks-filter-sheet"
+          onClose={() => {
+            setMobileFilterOpen(false);
+            setConfirmArchive(false);
+          }}
+          headerExtra={
+            mobileFilterCount > 0 ? (
+              <button
+                type="button"
+                onClick={() => {
+                  clearFilters();
+                  handleViewModeChange("blocks");
+                  setProjectSubTab("tasks");
+                }}
+                className="text-xs font-medium text-accent-text hover:underline"
+              >
+                {t("tasks.mobile.resetFilters")}
+              </button>
+            ) : undefined
+          }
+        >
+          <div className="space-y-4">
+            {/* Project Sub-Tabs (Tasks | Bot Pipelines | Worktrees) */}
+            {!isGlobalView && (
+              <section className="space-y-1.5">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-fg-muted px-0.5">
+                  {t("tasks.mobile.sectionSubtab")}
+                </div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(
+                    [
+                      { id: "tasks", label: t("tasks.subtab.tasks", { count: scopedTasks.length }) },
+                      {
+                        id: "groups",
+                        label: t("tasks.subtab.botPipelines", { count: scopedGroups.length }),
+                      },
+                      {
+                        id: "worktrees",
+                        label: t("tasks.subtab.worktrees", { count: activeWorktrees.length }),
+                      },
+                    ] as const
+                  ).map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      data-testid={`mobile-tasks-subtab-${tab.id}`}
+                      onClick={() => setProjectSubTab(tab.id)}
+                      className={`min-h-[38px] rounded-xl border px-2 py-1.5 text-xs font-medium transition truncate ${
+                        projectSubTab === tab.id
+                          ? "border-accent-line bg-accent-subtle text-accent-text"
+                          : "border-line bg-surface-subtle text-fg-secondary hover:bg-hover"
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+              </section>
+            )}
+
+            {/* Status Filter */}
+            <section className="space-y-1.5">
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-fg-muted px-0.5">
+                {t("tasks.mobile.sectionStatus")}
+              </div>
+              <select
+                data-testid="mobile-tasks-status-filter"
+                aria-label={t("tasks.filter.byStatusAria")}
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value)}
+                className="w-full min-h-[40px] rounded-xl border border-line bg-input px-3 py-2 text-xs text-fg"
+              >
+                {statusFilterOptions.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </section>
+
+            {/* Bot Pipeline Filter */}
+            {!isGlobalView && scopedGroups.length > 0 && (
+              <section className="space-y-1.5">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-fg-muted px-0.5">
+                  {t("tasks.mobile.sectionPipeline")}
+                </div>
+                <select
+                  data-testid="mobile-tasks-group-filter"
+                  value={groupFilter}
+                  onChange={(e) => setGroupFilter(e.target.value)}
+                  className="w-full min-h-[40px] rounded-xl border border-line bg-input px-3 py-2 text-xs text-fg"
+                >
+                  <option value="all">{t("tasks.filter.allBotPipelines")}</option>
+                  {scopedGroups.map((g) => (
+                    <option key={g.id} value={g.id}>
+                      {g.name}
+                    </option>
+                  ))}
+                </select>
+              </section>
+            )}
+
+            {/* View Mode */}
+            <section className="space-y-1.5">
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-fg-muted px-0.5">
+                {t("tasks.mobile.sectionView")}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <TasksViewModeSwitcher value={viewMode} onChange={handleViewModeChange} />
+                {!isGlobalView && viewMode === "blocks" && (
+                  <button
+                    type="button"
+                    onClick={() => setCausalMode((v) => !v)}
+                    className="h-8 rounded-lg border border-line bg-surface-subtle hover:bg-hover px-3 text-xs text-fg-secondary"
+                  >
+                    {causalMode ? t("tasks.viewCausal") : t("tasks.viewFlat")}
+                  </button>
+                )}
+              </div>
+            </section>
+
+            {/* Actions */}
+            <section className="space-y-1.5">
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-fg-muted px-0.5">
+                {t("tasks.mobile.sectionActions")}
+              </div>
+              <div className="space-y-1.5">
+                {onOpenMachineSettings && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileFilterOpen(false);
+                      onOpenMachineSettings();
+                    }}
+                    className="w-full min-h-[44px] flex items-center gap-3 rounded-xl border border-line bg-surface-subtle hover:bg-hover px-3.5 py-2.5 text-left text-xs font-medium text-fg"
+                  >
+                    <Sparkles className="h-4 w-4 text-accent-text shrink-0" />
+                    <span>
+                      {skillsNeedsUpdate
+                        ? t("tasks.skills.installOrUpdate")
+                        : t("tasks.skills.label")}
+                    </span>
+                  </button>
+                )}
+                {confirmArchive ? (
+                  <div
+                    data-testid="mobile-tasks-archive-confirm"
+                    className="rounded-xl border border-warning-line bg-warning-subtle p-3 space-y-2 text-xs text-warning"
+                  >
+                    <p className="leading-snug">
+                      {isGlobalView
+                        ? t("tasks.archive.globalPrompt")
+                        : t("tasks.archive.projectPrompt")}
+                    </p>
+                    <div className="flex items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        data-testid="mobile-tasks-archive-cancel-btn"
+                        onClick={() => setConfirmArchive(false)}
+                        className="h-8 rounded-lg border border-line bg-surface hover:bg-hover px-3 text-xs font-medium text-fg-secondary"
+                      >
+                        {t("common.cancel")}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="mobile-tasks-archive-confirm-btn"
+                        disabled={busyAction || isReadOnly || isOffline}
+                        onClick={() => {
+                          if (busyAction || isReadOnly || isOffline) return;
+                          setConfirmArchive(false);
+                          setMobileFilterOpen(false);
+                          void sendSigned("archive_tasks", {
+                            project_root: selectedScope || undefined,
+                            older_than_hours: 0,
+                          });
+                        }}
+                        className="h-8 rounded-lg bg-warning-solid hover:opacity-90 disabled:opacity-45 px-3 text-xs font-semibold text-accent-fg"
+                      >
+                        {t("tasks.archive.confirm")}
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    data-testid="mobile-tasks-archive-btn"
+                    disabled={busyAction || isReadOnly || isOffline}
+                    title={
+                      isOffline
+                        ? t("tasks.bots.aiOfflineTooltip")
+                        : isReadOnly
+                          ? t("tasks.bots.aiReadOnlyTooltip")
+                          : t("tasks.archive.title")
+                    }
+                    onClick={() => {
+                      if (busyAction || isReadOnly || isOffline) return;
+                      setConfirmArchive(true);
+                    }}
+                    className="w-full min-h-[44px] flex items-center gap-3 rounded-xl border border-line bg-surface-subtle hover:bg-hover disabled:opacity-45 px-3.5 py-2.5 text-left text-xs font-medium text-fg"
+                  >
+                    <Archive className="h-4 w-4 text-fg-muted shrink-0" />
+                    <span>{t("tasks.archive.button")}</span>
+                  </button>
+                )}
+              </div>
+            </section>
+          </div>
+        </MobileBottomSheet>
       )}
     </div>
   );

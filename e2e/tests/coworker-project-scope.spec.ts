@@ -138,8 +138,12 @@ test.describe("Coworker Global vs Project-Local Scope E2E", () => {
     await page.setViewportSize({ width: 390, height: 844 });
     await openCoworkersView(page);
     await page.getByTestId("coworkers-tab-roster").click();
+    await page.getByTestId("mobile-roster-filter-btn").click();
+    await expect(page.getByTestId("mobile-roster-filter-sheet")).toBeVisible({ timeout: 10_000 });
     await expect(page.getByTestId("roster-scope-tab-repo")).toContainText("项目专属");
     await expect(page.locator("body")).not.toContainText("scope.selectorTitle");
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("mobile-roster-filter-sheet")).toBeHidden({ timeout: 10_000 });
 
     await page.getByTestId("btn-recruit-coworker").click();
     await expect(page.getByTestId("recruit-scope-selector")).toBeVisible();

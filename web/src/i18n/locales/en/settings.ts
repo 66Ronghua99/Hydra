@@ -862,4 +862,12 @@ export const EN_SETTINGS = {
   "updates.codingClis.relMinutesAgo": "{{count}}m ago",
   "updates.codingClis.relHoursAgo": "{{count}}h ago",
   "updates.codingClis.relDaysAgo": "{{count}}d ago",
+
+  // Mobile Phase 3: Full-Screen 2-Level Settings Navigation
+  "settings.mobileBackToIndexAria": "Back to settings",
+  "settings.mobileSummary.appearance": "Theme, density & language",
+  "settings.mobileSummary.mobileTailscale": "PWA install, QR link & Tailscale",
+  "settings.mobileSummary.machineSkills": "Paths, CLI engines & platform skills",
+  "settings.mobileSummary.accounts": "OAuth accounts, API keys & Claude providers",
+  "settings.mobileSummary.systemUpdates": "Hub, agent fleet & Coding CLI updates",
 } as const;

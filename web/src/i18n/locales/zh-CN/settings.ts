@@ -830,4 +830,12 @@ export const ZH_CN_SETTINGS = {
   "updates.codingClis.relMinutesAgo": "{{count}} 分钟前",
   "updates.codingClis.relHoursAgo": "{{count}} 小时前",
   "updates.codingClis.relDaysAgo": "{{count}} 天前",
+
+  // Mobile Phase 3: Full-Screen 2-Level Settings Navigation
+  "settings.mobileBackToIndexAria": "返回设置列表",
+  "settings.mobileSummary.appearance": "主题、排版密度与语言",
+  "settings.mobileSummary.mobileTailscale": "PWA 安装、扫码直连与 Tailscale",
+  "settings.mobileSummary.machineSkills": "目录白名单、CLI 引擎与平台技能",
+  "settings.mobileSummary.accounts": "OAuth 账号、API Key 与 Claude 供应商",
+  "settings.mobileSummary.systemUpdates": "Hub、主机集群与 Coding CLI 更新",
 } satisfies Record<keyof typeof EN_SETTINGS, string>;

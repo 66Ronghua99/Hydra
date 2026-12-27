@@ -554,4 +554,17 @@ export const ZH_CN_TASKS = {
   "tasks.aiDraft.preview.startFailed": "启动 AI 生成失败。",
   "tasks.aiDraft.preview.cancelFailed": "取消草稿失败。",
   "tasks.aiDraft.preview.dismissFailed": "关闭草稿失败。",
+
+  // Mobile Phase 3: Compact Tasks Bar & Filter Sheet
+  "tasks.mobile.scopeAria": "选择任务作用域",
+  "tasks.mobile.filterBtn": "筛选",
+  "tasks.mobile.filterBtnCount": "筛选 ({{count}})",
+  "tasks.mobile.filterSheetTitle": "筛选与视图",
+  "tasks.mobile.summaryLine": "运行 {{running}} · 排队 {{queued}} · 待处理 {{needsYou}}",
+  "tasks.mobile.sectionSubtab": "分区",
+  "tasks.mobile.sectionStatus": "状态筛选",
+  "tasks.mobile.sectionPipeline": "Bot 流水线",
+  "tasks.mobile.sectionView": "视图模式",
+  "tasks.mobile.sectionActions": "快捷操作",
+  "tasks.mobile.resetFilters": "重置",
 } satisfies Record<keyof typeof EN_TASKS, string>;

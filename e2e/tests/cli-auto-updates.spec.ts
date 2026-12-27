@@ -247,6 +247,10 @@ baseTest.describe("PR 2: Coding CLI Auto-Update Check, Safe Update All & Major G
         );
         expect(hasOverflowCli).toBe(false);
 
+        const backToSettingsIndex = zhSettings.getByTestId("mobile-settings-back-btn");
+        if (await backToSettingsIndex.isVisible().catch(() => false)) {
+          await backToSettingsIndex.click();
+        }
         await zhSettings.getByRole("tab", { name: "系统更新" }).click();
         await expect(zhSettings.getByTestId("system-updates-coding-clis-card")).toBeVisible({
           timeout: 15_000,

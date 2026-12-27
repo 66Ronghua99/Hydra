@@ -948,4 +948,13 @@ export const ZH_CN_COWORKERS: Record<keyof typeof EN_COWORKERS, string> = {
   "mobile.workroom.bannerDetailsTitle": "工作间状态详情",
   "mobile.workroom.bannerViewSummary": "详情",
   "mobile.workroom.composerPlaceholder": "发消息给协作室…",
+
+  // Mobile Phase 3: Roster List Compaction & Filter Sheet
+  "mobile.roster.filterBtn": "筛选",
+  "mobile.roster.filterBtnCount": "筛选 ({{count}})",
+  "mobile.roster.filterSheetTitle": "阵容筛选与操作",
+  "mobile.roster.scopeSection": "作用域",
+  "mobile.roster.projectSection": "项目",
+  "mobile.roster.actionsSection": "快捷操作",
+  "mobile.roster.resetFilters": "重置",
 };
