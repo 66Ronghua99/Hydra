@@ -28,12 +28,14 @@ import {
 } from "lucide-react";
 import type {
   CoworkerDraftJob,
+  CoworkerGroup,
   CoworkerScopeSummary,
   CoworkerSummary,
   HydraClient,
   MachineInfo,
 } from "@hydra/protocol";
 import { DirectoryPicker } from "../DirectoryPicker.js";
+import { TeamRosterGroupsTab } from "./TeamRosterGroupsTab.js";
 import { normalizeDirPath, pathBaseName } from "../../utils/pathUtils.js";
 import {
   coworkerCompositeKey,
@@ -48,6 +50,7 @@ import { useTranslation } from "../../i18n/index.js";
 import { useTabVisibility } from "../../workbench/tabVisibilityContext.js";
 
 export type RosterScopeFilter = "all" | "global" | "repo";
+export type TeamRosterSectionTab = "coworkers" | "groups";
 
 export function filterRosterCoworkers(
   coworkers: ReadonlyArray<CoworkerSummary>,
@@ -127,6 +130,9 @@ export interface TeamRosterPanelProps {
   client?: HydraClient;
   machineId?: string;
   coworkers: ReadonlyArray<CoworkerSummary>;
+  groups?: ReadonlyArray<CoworkerGroup>;
+  groupsSupported?: boolean;
+  initialRosterTab?: TeamRosterSectionTab;
   knownScopes?: ReadonlyArray<CoworkerScopeSummary>;
   draftJobs?: ReadonlyArray<CoworkerDraftJob>;
   loading?: boolean;
@@ -139,6 +145,10 @@ export interface TeamRosterPanelProps {
     opts?: { initialDoc?: "soul" | "memory" | "skills" | "setup" }
   ) => void;
   onRecruitClick: (defaultScopeRoot?: string) => void;
+  onCreateGroupClick?: () => void;
+  onEditGroupClick?: (group: CoworkerGroup) => void;
+  onDeleteGroup?: (group: CoworkerGroup) => Promise<{ ok: boolean; error?: string }>;
+  onStartWorkroomWithGroup?: (group: CoworkerGroup) => void;
   onScanProjectScope?: (
     scopeRoot: string
   ) => Promise<{ ok: boolean; scopeRoot: string; foundCount: number; error?: string }>;
@@ -158,6 +168,9 @@ export function TeamRosterPanel({
   client,
   machineId,
   coworkers,
+  groups = [],
+  groupsSupported = true,
+  initialRosterTab = "coworkers",
   knownScopes = [],
   draftJobs = [],
   loading = false,
@@ -167,6 +180,10 @@ export function TeamRosterPanel({
   writableOtherMachines = [],
   onSelectCoworker,
   onRecruitClick,
+  onCreateGroupClick,
+  onEditGroupClick,
+  onDeleteGroup,
+  onStartWorkroomWithGroup,
   onScanProjectScope,
   onOpenImport,
   onExportCoworkers,
@@ -176,6 +193,7 @@ export function TeamRosterPanel({
   onRetryDraftJob,
 }: TeamRosterPanelProps) {
   const { t, locale } = useTranslation();
+  const [rosterTab, setRosterTab] = useState<TeamRosterSectionTab>(initialRosterTab);
   const [scopeFilter, setScopeFilter] = useState<RosterScopeFilter>("all");
   const [selectedProjectScope, setSelectedProjectScope] = useState<string>("");
   const [scanPickerOpen, setScanPickerOpen] = useState(false);
@@ -393,6 +411,15 @@ export function TeamRosterPanel({
     }
   };
 
+  useEffect(() => {
+    if (!groupsSupported && rosterTab === "groups") {
+      setRosterTab("coworkers");
+    }
+  }, [groupsSupported, rosterTab]);
+
+  const effectiveRosterTab: TeamRosterSectionTab =
+    groupsSupported ? rosterTab : "coworkers";
+
   return (
     <section
       aria-label={t("roster.title")}
@@ -400,12 +427,52 @@ export function TeamRosterPanel({
     >
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
           <Users className="h-4 w-4 text-accent-text shrink-0" />
           <h2 className="text-sm font-semibold text-fg truncate">{t("roster.title")}</h2>
-          <span className="rounded-full border border-line bg-elevated px-2 py-0.5 text-[11px] font-medium text-fg-secondary">
-            {coworkers.length}
-          </span>
+          {groupsSupported ? (
+            <div
+              role="tablist"
+              aria-label={t("groups.rosterTabsAria")}
+              className="inline-flex items-center rounded-lg border border-line-subtle bg-surface-subtle p-0.5"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={effectiveRosterTab === "coworkers"}
+                data-testid="roster-tab-coworkers"
+                onClick={() => setRosterTab("coworkers")}
+                className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
+                  effectiveRosterTab === "coworkers"
+                    ? "bg-surface text-fg shadow-xs border border-line-subtle"
+                    : "text-fg-muted hover:text-fg"
+                }`}
+              >
+                {t("groups.tabCoworkers", { count: coworkers.length })}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={effectiveRosterTab === "groups"}
+                data-testid="roster-tab-groups"
+                onClick={() => {
+                  setSelectMode(false);
+                  setRosterTab("groups");
+                }}
+                className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
+                  effectiveRosterTab === "groups"
+                    ? "bg-surface text-fg shadow-xs border border-line-subtle"
+                    : "text-fg-muted hover:text-fg"
+                }`}
+              >
+                {t("groups.tabGroups", { count: groups.length })}
+              </button>
+            </div>
+          ) : (
+            <span className="rounded-full border border-line bg-elevated px-2 py-0.5 text-[11px] font-medium text-fg-secondary">
+              {coworkers.length}
+            </span>
+          )}
           {untrustedCount > 0 && (
             <span
               data-testid="roster-untrusted-count"
@@ -436,40 +503,70 @@ export function TeamRosterPanel({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-          {!selectMode && onExportCoworkers && coworkers.length > 0 && (
-            <button
-              type="button"
-              data-testid="roster-export-sync-btn"
-              onClick={enterSelectMode}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface hover:bg-hover px-2.5 py-1.5 text-xs font-medium text-fg-secondary hover:text-fg transition shrink-0"
-            >
-              <Share2 className="h-3.5 w-3.5" />
-              <span>{t("transfer.rosterExportSyncBtn")}</span>
-            </button>
+          {effectiveRosterTab === "groups" ? (
+            onCreateGroupClick && (
+              <button
+                type="button"
+                data-testid="btn-new-group"
+                disabled={writesDisabled}
+                onClick={onCreateGroupClick}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-3 py-1.5 text-xs font-medium text-accent-fg transition shrink-0"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>{t("groups.newGroupBtn")}</span>
+              </button>
+            )
+          ) : (
+            <>
+              {!selectMode && onExportCoworkers && coworkers.length > 0 && (
+                <button
+                  type="button"
+                  data-testid="roster-export-sync-btn"
+                  onClick={enterSelectMode}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface hover:bg-hover px-2.5 py-1.5 text-xs font-medium text-fg-secondary hover:text-fg transition shrink-0"
+                >
+                  <Share2 className="h-3.5 w-3.5" />
+                  <span>{t("transfer.rosterExportSyncBtn")}</span>
+                </button>
+              )}
+              {!selectMode && onOpenImport && (
+                <button
+                  type="button"
+                  data-testid="roster-import-btn"
+                  disabled={writesDisabled}
+                  onClick={onOpenImport}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface hover:bg-hover disabled:opacity-40 px-2.5 py-1.5 text-xs font-medium text-fg-secondary hover:text-fg transition shrink-0"
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  <span>{t("transfer.rosterImportBtn")}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={writesDisabled}
+                onClick={() => onRecruitClick(effectiveDefaultRecruitScope || undefined)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-3 py-1.5 text-xs font-medium text-accent-fg transition shrink-0"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>{t("coworkers.recruitCoworker")}</span>
+              </button>
+            </>
           )}
-          {!selectMode && onOpenImport && (
-            <button
-              type="button"
-              data-testid="roster-import-btn"
-              disabled={writesDisabled}
-              onClick={onOpenImport}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface hover:bg-hover disabled:opacity-40 px-2.5 py-1.5 text-xs font-medium text-fg-secondary hover:text-fg transition shrink-0"
-            >
-              <Upload className="h-3.5 w-3.5" />
-              <span>{t("transfer.rosterImportBtn")}</span>
-            </button>
-          )}
-          <button
-            type="button"
-            disabled={writesDisabled}
-            onClick={() => onRecruitClick(effectiveDefaultRecruitScope || undefined)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-3 py-1.5 text-xs font-medium text-accent-fg transition shrink-0"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            <span>{t("coworkers.recruitCoworker")}</span>
-          </button>
         </div>
       </div>
+
+      {effectiveRosterTab === "groups" ? (
+        <TeamRosterGroupsTab
+          groups={groups}
+          loading={loading}
+          writesDisabled={writesDisabled}
+          onCreateGroupClick={onCreateGroupClick}
+          onEditGroupClick={onEditGroupClick}
+          onDeleteGroup={onDeleteGroup}
+          onStartWorkroomWithGroup={onStartWorkroomWithGroup}
+        />
+      ) : (
+        <>
 
       {/* Multi-select Export / Sync Bar */}
       {selectMode && (
@@ -1164,6 +1261,8 @@ export function TeamRosterPanel({
             );
           })}
         </div>
+      )}
+        </>
       )}
     </section>
   );

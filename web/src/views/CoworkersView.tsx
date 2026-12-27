@@ -13,7 +13,10 @@ import {
   X,
 } from "lucide-react";
 import {
+  ActionDeleteCoworkerGroup,
+  type CoworkerGroup,
   type CoworkerSummary,
+  type DeleteCoworkerGroupResponse,
   type HydraClient,
   type MachineInfo,
   type ParsedFileLink,
@@ -40,7 +43,10 @@ import {
   type CoworkersSubView,
   type WorkroomCenterPerspective,
 } from "../components/coworkers/coworkersState.js";
-import { coworkerCompositeKey } from "../components/coworkers/coworkerUtils.js";
+import {
+  coworkerCompositeKey,
+  dispatchSignedCoworkerAction,
+} from "../components/coworkers/coworkerUtils.js";
 import { useCoworkersActions } from "../components/coworkers/useCoworkersActions.js";
 import { useCoworkersRailController } from "../components/coworkers/useCoworkersRailController.js";
 import {
@@ -144,6 +150,8 @@ export interface CoworkersViewProps {
   initialSubView?: CoworkersSubView;
   initialWorkrooms?: WorkroomSummary[];
   initialCoworkers?: CoworkerSummary[];
+  initialGroups?: CoworkerGroup[];
+  initialGroupsSupported?: boolean;
   initialSelectedWorkroomId?: string | null;
   initialMessages?: WorkroomMessage[];
   initialSchedules?: WorkroomSchedule[];
@@ -174,6 +182,8 @@ function CoworkersViewInner({
   initialSubView = "workrooms",
   initialWorkrooms,
   initialCoworkers,
+  initialGroups,
+  initialGroupsSupported,
   initialSelectedWorkroomId,
   initialMessages,
   initialSchedules,
@@ -219,6 +229,9 @@ function CoworkersViewInner({
     workrooms,
     coworkers,
     setCoworkers,
+    groups,
+    setGroups,
+    groupsSupported,
     knownScopes,
     scanProjectScope,
     templates,
@@ -268,6 +281,8 @@ function CoworkersViewInner({
     fetchWorkroomsShared,
     initialWorkrooms,
     initialCoworkers,
+    initialGroups,
+    initialGroupsSupported,
     initialSelectedWorkroomId,
     initialMessages,
     initialSchedules,
@@ -349,6 +364,15 @@ function CoworkersViewInner({
   const [showNewWorkroomModal, setShowNewWorkroomModal] = useState(false);
   const [newWorkroomInitialMemberIds, setNewWorkroomInitialMemberIds] = useState<string[]>([]);
   const [newWorkroomInitialMemberKeys, setNewWorkroomInitialMemberKeys] = useState<string[]>([]);
+  const [newWorkroomInitialGroupId, setNewWorkroomInitialGroupId] = useState<string | null>(null);
+  const [groupModal, setGroupModal] = useState<{
+    open: boolean;
+    group: CoworkerGroup | null;
+  } | null>(null);
+  const [groupSyncModal, setGroupSyncModal] = useState<{
+    groupId: string;
+    groupName: string;
+  } | null>(null);
   const [showRecruitModal, setShowRecruitModal] = useState(false);
   const [recruitDefaultScopeRoot, setRecruitDefaultScopeRoot] = useState("");
   const [scheduleModal, setScheduleModal] = useState<{
@@ -357,10 +381,15 @@ function CoworkersViewInner({
   } | null>(null);
   const [schedulesFocusSeq, setSchedulesFocusSeq] = useState(0);
 
-  // Close schedule modal cleanly whenever machine or selected workroom changes.
+  // Close room-scoped modals cleanly whenever machine or selected workroom changes.
   useEffect(() => {
     setScheduleModal(null);
+    setGroupSyncModal(null);
   }, [activeMachineId, selectedWorkroomId]);
+
+  useEffect(() => {
+    setGroupModal(null);
+  }, [activeMachineId]);
 
   // M13: Fetch starter templates lazily on first Recruit modal open (RAM-cached per machine).
   useEffect(() => {
@@ -535,9 +564,43 @@ function CoworkersViewInner({
   const openNewWorkroomModal = useCallback(() => {
     setNewWorkroomInitialMemberIds([]);
     setNewWorkroomInitialMemberKeys([]);
+    setNewWorkroomInitialGroupId(null);
     setShowNewWorkroomModal(true);
     closeLeftDrawer();
   }, [closeLeftDrawer]);
+
+  const handleGroupSaved = useCallback(
+    (saved: CoworkerGroup) => {
+      setGroups((prev) => {
+        const exists = prev.some((g) => g.id === saved.id);
+        return exists ? prev.map((g) => (g.id === saved.id ? saved : g)) : [saved, ...prev];
+      });
+    },
+    [setGroups]
+  );
+
+  const handleDeleteGroup = useCallback(
+    async (group: CoworkerGroup): Promise<{ ok: boolean; error?: string }> => {
+      if (!activeMachineId) return { ok: false, error: "No active machine" };
+      const res = await dispatchSignedCoworkerAction<DeleteCoworkerGroupResponse>({
+        client,
+        vault,
+        machineId: activeMachineId,
+        action: ActionDeleteCoworkerGroup,
+        payload: { group_id: group.id },
+        onRequestUnlock,
+      });
+      if (res.locked) return { ok: false };
+      if (!res.ok) return { ok: false, error: res.error ?? t("groups.errDelete") };
+      setGroups((prev) => prev.filter((g) => g.id !== group.id));
+      return { ok: true };
+    },
+    [activeMachineId, client, vault, onRequestUnlock, setGroups, t]
+  );
+
+  const handleOpenGroupSync = useCallback((groupId: string, groupName: string) => {
+    setGroupSyncModal({ groupId, groupName });
+  }, []);
 
   const handleOpenSchedules = useCallback(() => {
     expandRightRail();
@@ -869,6 +932,8 @@ function CoworkersViewInner({
               client={client}
               machineId={activeMachineId}
               coworkers={coworkers}
+              groups={groups}
+              groupsSupported={groupsSupported}
               knownScopes={knownScopes}
               draftJobs={draftJobs}
               loading={loading}
@@ -884,6 +949,15 @@ function CoworkersViewInner({
                 setRecruitDefaultScopeRoot(defaultScopeRoot ?? "");
                 setShowRecruitModal(true);
               }}
+              onCreateGroupClick={() => setGroupModal({ open: true, group: null })}
+              onEditGroupClick={(g) => setGroupModal({ open: true, group: g })}
+              onDeleteGroup={handleDeleteGroup}
+              onStartWorkroomWithGroup={(g) => {
+                setNewWorkroomInitialMemberIds([]);
+                setNewWorkroomInitialMemberKeys([]);
+                setNewWorkroomInitialGroupId(g.id);
+                setShowNewWorkroomModal(true);
+              }}
               onScanProjectScope={isOnline ? scanProjectScope : undefined}
               onOpenImport={
                 activeMachine
@@ -898,6 +972,7 @@ function CoworkersViewInner({
               onStartWorkroomWith={(c) => {
                 setNewWorkroomInitialMemberIds([c.id]);
                 setNewWorkroomInitialMemberKeys([coworkerCompositeKey(c)]);
+                setNewWorkroomInitialGroupId(null);
                 setShowNewWorkroomModal(true);
               }}
               onCancelDraftJob={(jobId) => void handleCancelDraftJob(jobId)}
@@ -1053,6 +1128,7 @@ function CoworkersViewInner({
                           onCollapseHistory={handleCollapseHistory}
                           onMessagePosted={handleMessagePosted}
                           onWorkroomUpdated={handleWorkroomUpdated}
+                          onOpenGroupSync={handleOpenGroupSync}
                           onOpenFileLink={handleOpenFeedFileLink}
                           onRequestUnlock={onRequestUnlock}
                         />
@@ -1112,8 +1188,11 @@ function CoworkersViewInner({
                 workroom={selectedWorkroom}
                 messages={messages}
                 availableCoworkers={coworkers}
+                groups={groups}
+                groupsSupported={groupsSupported}
                 onInspectMember={handleInspectMember}
                 onWorkroomUpdated={handleWorkroomUpdated}
+                onOpenGroupSync={handleOpenGroupSync}
                 onBrowseWorkspace={handleBrowseWorkspaceMount}
                 onOpenWorkspaceDiff={handleOpenWorkspaceMountDiff}
                 activeWorkspaceMountId={activeWorkspaceMountId}
@@ -1164,8 +1243,11 @@ function CoworkersViewInner({
                     workroom={selectedWorkroom}
                     messages={messages}
                     availableCoworkers={coworkers}
+                    groups={groups}
+                    groupsSupported={groupsSupported}
                     onInspectMember={handleInspectMember}
                     onWorkroomUpdated={handleWorkroomUpdated}
+                    onOpenGroupSync={handleOpenGroupSync}
                     onBrowseWorkspace={handleBrowseWorkspaceMount}
                     onOpenWorkspaceDiff={handleOpenWorkspaceMountDiff}
                     writesDisabled={writesDisabled}
@@ -1194,6 +1276,8 @@ function CoworkersViewInner({
         writesDisabled={writesDisabled}
         writableOtherMachines={writableOtherMachines}
         coworkers={coworkers}
+        groups={groups}
+        groupsSupported={groupsSupported}
         knownScopes={knownScopes}
         templates={templates}
         selectedRosterCoworker={selectedRosterCoworker}
@@ -1203,6 +1287,13 @@ function CoworkersViewInner({
         showNewWorkroomModal={showNewWorkroomModal}
         newWorkroomInitialMemberIds={newWorkroomInitialMemberIds}
         newWorkroomInitialMemberKeys={newWorkroomInitialMemberKeys}
+        newWorkroomInitialGroupId={newWorkroomInitialGroupId}
+        groupModal={groupModal}
+        onCloseGroupModal={() => setGroupModal(null)}
+        onGroupSaved={handleGroupSaved}
+        groupSyncModal={groupSyncModal}
+        onCloseGroupSyncModal={() => setGroupSyncModal(null)}
+        onWorkroomUpdated={handleWorkroomUpdated}
         showRecruitModal={showRecruitModal}
         recruitDefaultScopeRoot={recruitDefaultScopeRoot}
         inlineFileModal={inlineFileModal}

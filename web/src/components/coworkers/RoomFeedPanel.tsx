@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ArrowDown, ChevronDown, ChevronUp, History, Loader2, RefreshCw } from "lucide-react";
+import { ArrowDown, ChevronDown, ChevronUp, History, Loader2, RefreshCw, Users } from "lucide-react";
 import {
   ActionAcknowledgeWorkroom,
   ActionArchiveWorkroom,
@@ -50,6 +50,12 @@ import { buildWorkroomConfirmation } from "./workroomConfirmations.js";
 import { useTabVisibility } from "../../workbench/tabVisibilityContext.js";
 import { RoomFeedMessageCard } from "./RoomFeedMessageCard.js";
 import { RoomFeedComposer } from "./RoomFeedComposer.js";
+import { WorkroomRosterToast } from "./WorkroomRosterToast.js";
+import {
+  formatRosterDeltaCounts,
+  getOutOfSyncLinkedGroups,
+  isRosterSystemNoticeMessage,
+} from "./workGroupHelpers.js";
 import { useTranslation, type TranslateFn } from "../../i18n/index.js";
 
 export interface RoomFeedPanelProps {
@@ -67,6 +73,7 @@ export interface RoomFeedPanelProps {
   onCollapseHistory?: () => void;
   onMessagePosted?: (resp: PostWorkroomMessageResponse) => void;
   onWorkroomUpdated?: (room: WorkroomSummary) => void;
+  onOpenGroupSync?: (groupId: string, groupName: string) => void;
   onOpenFileLink?: (link: ParsedFileLink, preferredWorkspaceId?: string) => void;
   onRequestUnlock: () => void;
 }
@@ -75,6 +82,9 @@ function estimateRoomMessageHeight(msg: WorkroomMessage | undefined): number {
   if (!msg) return 110;
   if (msg.kind === "context_refresh") {
     return msg.sender_type === "system" ? 34 : 44;
+  }
+  if (msg.kind === "system_notice" && isRosterSystemNoticeMessage(msg)) {
+    return 44;
   }
   const len = msg.body_md.length;
   const attExtra = msg.attachments && msg.attachments.length > 0 ? 36 : 0;
@@ -636,6 +646,7 @@ function RoomFeedPanelInner({
   onCollapseHistory,
   onMessagePosted,
   onWorkroomUpdated,
+  onOpenGroupSync,
   onOpenFileLink,
   onRequestUnlock,
 }: RoomFeedPanelProps) {
@@ -877,6 +888,8 @@ function RoomFeedPanelInner({
     ? buildWorkroomConfirmation({ kind: "archive", workroomTitle: workroom.title }, t)
     : null;
 
+  const outOfSyncGroups = useMemo(() => getOutOfSyncLinkedGroups(workroom), [workroom]);
+
   return (
     <div className="flex flex-col h-full min-h-0 bg-canvas rounded-2xl border border-line overflow-hidden">
       <RoomFeedBanners
@@ -890,6 +903,52 @@ function RoomFeedPanelInner({
         onBannerAction={onBannerActionStable}
         onDismissBannerError={handleDismissBannerError}
       />
+
+      {/* Out-of-Sync Linked Work Group Banner */}
+      {!isArchived && outOfSyncGroups.length > 0 && (
+        <div
+          role="status"
+          data-testid="workroom-group-sync-banner"
+          className="shrink-0 border-b border-warning-line bg-warning-subtle/70 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-warning"
+        >
+          <div className="flex items-center gap-2 min-w-0 flex-1">
+            <Users className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">
+              {outOfSyncGroups.length === 1
+                ? t("groups.feedSyncBannerSingle", {
+                    name: outOfSyncGroups[0]!.group_name,
+                    delta: formatRosterDeltaCounts(outOfSyncGroups[0]!) || "updated",
+                  })
+                : t("groups.feedSyncBannerMulti", { count: outOfSyncGroups.length })}
+            </span>
+          </div>
+          {onOpenGroupSync && (
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              {outOfSyncGroups.slice(0, 2).map((lg) => (
+                <button
+                  key={lg.group_id}
+                  type="button"
+                  data-testid={
+                    outOfSyncGroups.length === 1
+                      ? "workroom-group-sync-banner-btn"
+                      : `workroom-group-sync-banner-btn-${lg.group_id}`
+                  }
+                  disabled={writesDisabled}
+                  onClick={() => onOpenGroupSync(lg.group_id, lg.group_name)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-warning-line bg-surface hover:bg-hover disabled:opacity-40 px-2.5 py-1 text-[11px] font-medium text-warning transition"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  <span>
+                    {outOfSyncGroups.length === 1
+                      ? t("groups.previewAndSyncBtn")
+                      : `${t("groups.previewAndSyncBtn")} (${lg.group_name})`}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {archiveConfirmSpec && (
         <ConfirmActionModal
@@ -907,8 +966,13 @@ function RoomFeedPanelInner({
         />
       )}
 
-      {/* Message Timeline + Floating Jump Controls */}
+      {/* Message Timeline + Floating Jump Controls + Non-Blocking 6s Roster Toast */}
       <div className="relative flex-1 min-h-0 flex flex-col">
+        <WorkroomRosterToast
+          client={client}
+          machineId={machineId}
+          roomId={workroom.id}
+        />
         <div
           ref={timelineRef}
           data-testid="room-feed-timeline"
