@@ -1965,6 +1965,8 @@ describe("Hydra Desktop Companion v2 — State-Aware UI & Security Invariants", 
     expect(fallbackHtml).toContain("<code>kimi-code</code>");
     expect(fallbackHtml).toContain("<code>opencode</code>");
     expect(fallbackHtml).toContain("<code>qwen-code</code>");
+    expect(fallbackHtml).toContain("npm install -g @opencode/cli@latest");
     expect(fallbackHtml).toContain("npm install -g @qwen-code/qwen-code@latest");
+    expect(fallbackHtml).not.toContain("opencode-ai");
   });
 });
