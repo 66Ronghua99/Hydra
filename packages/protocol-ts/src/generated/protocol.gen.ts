@@ -391,7 +391,7 @@ export interface WorkroomSummary {
   charter?: string;
   roster_rev?: number /* int64 */;
   status: 'active' | 'paused' | 'completed' | 'archived'; // "active" | "paused" | "completed" | "archived"
-  pause_reason: string; // "" | "owner_paused" | "hard_fuse" | "needs_owner" | "readonly_mode"
+  pause_reason: '' | 'owner_paused' | 'hard_fuse' | 'needs_owner' | 'readonly_mode'; // "" | "owner_paused" | "hard_fuse" | "needs_owner" | "readonly_mode"
   lead_coworker_id?: string;
   workspaces: WorkroomWorkspaceMount[];
   linked_groups?: WorkroomLinkedGroupSummary[];

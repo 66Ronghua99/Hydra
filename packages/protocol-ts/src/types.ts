@@ -90,12 +90,19 @@ export interface WorkroomMember extends Omit<Gen.WorkroomMember, "title" | "unre
   unread_count?: number;
 }
 
+export type WorkroomPauseReason =
+  | ""
+  | "owner_paused"
+  | "hard_fuse"
+  | "needs_owner"
+  | "readonly_mode";
+
 export interface WorkroomSummary
   extends Omit<
     Gen.WorkroomSummary,
     "pause_reason" | "turn_stall_warn_sec" | "turn_stall_hard_sec" | "members"
   > {
-  pause_reason?: string;
+  pause_reason?: WorkroomPauseReason;
   turn_stall_warn_sec?: number;
   turn_stall_hard_sec?: number;
   members: WorkroomMember[];

@@ -36,14 +36,13 @@ ensure_tygo() {
     return 0
   fi
   mkdir -p "$cache_dir"
-  local tmp_bin_dir
-  tmp_bin_dir="$(mktemp -d)"
   (
+    tmp_bin_dir="$(mktemp -d)"
+    trap 'rm -rf "$tmp_bin_dir"' EXIT
     cd "$ROOT_DIR"
     GOBIN="$tmp_bin_dir" go install "github.com/gzuidhof/tygo@${TYGO_VERSION}"
+    mv -f "${tmp_bin_dir}/tygo${bin_ext}" "$TYGO_BIN"
   )
-  mv -f "${tmp_bin_dir}/tygo${bin_ext}" "$TYGO_BIN"
-  rm -rf "$tmp_bin_dir"
 }
 
 run_tygo() {

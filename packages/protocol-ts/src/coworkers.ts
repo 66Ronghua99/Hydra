@@ -8,6 +8,7 @@ import type {
   CreateWorkroomRequest,
   GetWorkroomResponse,
   ListWorkroomsResponse,
+  WorkroomPauseReason,
   WorkroomSummary,
 } from "./types.js";
 
@@ -43,6 +44,7 @@ export type {
   CreateWorkroomRequest,
   GetWorkroomResponse,
   ListWorkroomsResponse,
+  WorkroomPauseReason,
 };
 
 export type CoworkerTrustStatus = "trusted" | "untrusted" | "modified";
@@ -50,13 +52,6 @@ export type WorkroomMemberStatus = "idle" | "running" | "waiting_input" | "error
 export type ContextHealthLevel = "fresh" | "warm" | "heavy";
 export type WorkroomMemberRoleTag = "lead" | "sub_lead" | "assistant" | "member";
 export type WorkroomStatus = "active" | "paused" | "completed" | "archived";
-
-export type WorkroomPauseReason =
-  | ""
-  | "owner_paused"
-  | "hard_fuse"
-  | "needs_owner"
-  | "readonly_mode";
 
 export type WorkroomMessageKind =
   | "message"

@@ -131,7 +131,7 @@ type WorkroomSummary struct {
 	Charter                   string                       `json:"charter,omitempty"`
 	RosterRev                 int64                        `json:"roster_rev,omitempty"`
 	Status                    string                       `json:"status" tstype:"'active' | 'paused' | 'completed' | 'archived'"`       // "active" | "paused" | "completed" | "archived"
-	PauseReason               string                       `json:"pause_reason"` // "" | "owner_paused" | "hard_fuse" | "needs_owner" | "readonly_mode"
+	PauseReason               string                       `json:"pause_reason" tstype:"'' | 'owner_paused' | 'hard_fuse' | 'needs_owner' | 'readonly_mode'"` // "" | "owner_paused" | "hard_fuse" | "needs_owner" | "readonly_mode"
 	LeadCoworkerID            string                       `json:"lead_coworker_id,omitempty"`
 	Workspaces                []WorkroomWorkspaceMount     `json:"workspaces"`
 	LinkedGroups              []WorkroomLinkedGroupSummary `json:"linked_groups,omitempty"`
