@@ -275,8 +275,8 @@ func (m *CLIInstallManager) OnModeChange(mode string) {
 	m.mu.Lock()
 	job := m.activeJob
 	if job != nil {
-		job.cancelled.Store(true)
 		job.setCancelReason("cancelled: machine switched to read-only mode")
+		job.cancelled.Store(true)
 		job.cancel()
 	}
 	m.mu.Unlock()
@@ -291,8 +291,8 @@ func (m *CLIInstallManager) Shutdown() {
 	m.shuttingDown = true
 	job := m.activeJob
 	if job != nil {
-		job.cancelled.Store(true)
 		job.setCancelReason("cancelled: daemon shutting down")
+		job.cancelled.Store(true)
 		job.cancel()
 	}
 	m.mu.Unlock()
@@ -779,8 +779,8 @@ func (m *CLIInstallManager) CancelInstall(req protocol.CancelMachineCLIInstallPa
 			Message: fmt.Sprintf("job_id %q does not match active install job %q", wantJobID, m.activeJob.snapshot.JobID),
 		}
 	}
-	m.activeJob.cancelled.Store(true)
 	m.activeJob.setCancelReason("cancelled by owner")
+	m.activeJob.cancelled.Store(true)
 	m.activeJob.cancel()
 	snap := cloneJobSnapshot(m.activeJob.snapshot)
 	m.mu.Unlock()
@@ -822,38 +822,46 @@ func (m *CLIInstallManager) buildInstallProcessEnv(tool string, netCfg updater.N
 	return procutil.MergeEnv(stripped, overrides)
 }
 
-func (m *CLIInstallManager) runInstallJob(
-	jobCtx context.Context,
-	job *activeCLIInstallJob,
-	toolBin string,
-	args []string,
-	env []string,
-) {
+func (m *CLIInstallManager) finishInstallFailure(jobCtx context.Context, job *activeCLIInstallJob, err error, exitCode *int, fallbackMsg string) {
+	switch {
+	case job.cancelled.Load() || errors.Is(jobCtx.Err(), context.Canceled) || errors.Is(err, context.Canceled):
+		reason := job.getCancelReason()
+		if reason == "" {
+			reason = "cancelled"
+		}
+		m.finishInstallJob(job, "cancelled", exitCode, reason)
+	case errors.Is(jobCtx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded):
+		m.finishInstallJob(job, "failed", nil, fmt.Sprintf("installation timed out after %s", m.installTimeout))
+	default:
+		m.finishInstallJob(job, "failed", exitCode, redactInstallText(fallbackMsg, job.rawProxyURL))
+	}
+}
+
+func (m *CLIInstallManager) runInstallJob(jobCtx context.Context, job *activeCLIInstallJob, toolBin string, args, env []string) {
 	defer m.wg.Done()
 	defer job.cancel()
-
+	if job.cancelled.Load() || jobCtx.Err() != nil {
+		m.finishInstallFailure(jobCtx, job, jobCtx.Err(), nil, "cancelled before start")
+		return
+	}
 	cmd, err := prepareDirectToolCommand(jobCtx, toolBin, args)
 	if err != nil {
-		m.finishInstallJob(job, "failed", nil, redactInstallText(err.Error(), job.rawProxyURL))
+		m.finishInstallFailure(jobCtx, job, err, nil, err.Error())
 		return
 	}
-	cmd.Stdin = nil
-	cmd.Env = env
+	cmd.Stdin, cmd.Env = nil, env
 	procutil.ConfigureProcessGroup(cmd)
-
 	pr, pw, pipeErr := os.Pipe()
 	if pipeErr != nil {
-		m.finishInstallJob(job, "failed", nil, redactInstallText(fmt.Sprintf("create output pipe: %v", pipeErr), job.rawProxyURL))
+		m.finishInstallFailure(jobCtx, job, pipeErr, nil, fmt.Sprintf("create output pipe: %v", pipeErr))
 		return
 	}
-	cmd.Stdout = pw
-	cmd.Stderr = pw
-
+	cmd.Stdout, cmd.Stderr = pw, pw
 	pg, startErr := procutil.StartProcessGroup(cmd)
 	_ = pw.Close()
 	if startErr != nil {
 		_ = pr.Close()
-		m.finishInstallJob(job, "failed", nil, redactInstallText(fmt.Sprintf("start %s: %v", filepath.Base(toolBin), startErr), job.rawProxyURL))
+		m.finishInstallFailure(jobCtx, job, startErr, nil, fmt.Sprintf("start %s: %v", filepath.Base(toolBin), startErr))
 		return
 	}
 	defer func() { _ = pg.Close() }()
@@ -868,7 +876,6 @@ func (m *CLIInstallManager) runInstallJob(
 		case <-watchDone:
 		}
 	}()
-
 	readerDone := make(chan struct{})
 	go func() {
 		defer close(readerDone)
@@ -881,40 +888,23 @@ func (m *CLIInstallManager) runInstallJob(
 	<-readerDone
 
 	var exitCodePtr *int
-	status := "succeeded"
-	errMsg := ""
-
-	switch {
-	case job.cancelled.Load():
-		status = "cancelled"
-		errMsg = job.getCancelReason()
-		if errMsg == "" {
-			errMsg = "cancelled"
-		}
-		if waitErr != nil {
-			var ee *exec.ExitError
-			if errors.As(waitErr, &ee) {
-				code := ee.ExitCode()
-				exitCodePtr = &code
-			}
-		}
-	case errors.Is(jobCtx.Err(), context.DeadlineExceeded):
-		status = "failed"
-		errMsg = fmt.Sprintf("installation timed out after %s", m.installTimeout)
-	case waitErr != nil:
-		status = "failed"
+	if waitErr != nil {
 		var ee *exec.ExitError
 		if errors.As(waitErr, &ee) {
 			code := ee.ExitCode()
 			exitCodePtr = &code
 		}
-		errMsg = redactInstallText(waitErr.Error(), job.rawProxyURL)
-	default:
-		zero := 0
-		exitCodePtr = &zero
 	}
-
-	m.finishInstallJob(job, status, exitCodePtr, errMsg)
+	if waitErr != nil || job.cancelled.Load() || jobCtx.Err() != nil {
+		fallback := ""
+		if waitErr != nil {
+			fallback = waitErr.Error()
+		}
+		m.finishInstallFailure(jobCtx, job, waitErr, exitCodePtr, fallback)
+		return
+	}
+	zero := 0
+	m.finishInstallJob(job, "succeeded", &zero, "")
 }
 
 func (m *CLIInstallManager) streamInstallOutput(job *activeCLIInstallJob, r io.Reader) {
