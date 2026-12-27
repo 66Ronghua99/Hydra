@@ -29,8 +29,8 @@ import {
   markRoomMessageSeen,
   mergeWorkroomInList,
   mergeWorkroomSummary,
-} from "../components/coworkers/coworkersState.js";
-import { runtimeMemoryCache } from "../cache/memoryCache.js";
+} from "../lib/workroomState.js";
+import { workroomCache } from "../cache/workroomCache.js";
 import { upsertDraftJobInList } from "./coworkersDataHelpers.js";
 
 export interface CoworkersEventHandlers {
@@ -110,7 +110,7 @@ export function dispatchCoworkersEventFrame(
     if (!payload?.workroom) return false;
     const updatedRoom = payload.workroom;
     handlers.markWorkroomsInitialized(activeMachineId);
-    runtimeMemoryCache.applyWorkroomUpdatedEvent(activeMachineId, updatedRoom);
+    workroomCache.applyWorkroomUpdatedEvent(activeMachineId, updatedRoom);
     handlers.setWorkrooms((prev) => mergeWorkroomInList(prev, updatedRoom));
     if (handlers.getSelectedWorkroomId() === updatedRoom.id) {
       handlers.setSelectedWorkroomDetail((prev) =>
@@ -133,7 +133,7 @@ export function dispatchCoworkersEventFrame(
       payload.room_id,
       payload.message.id
     );
-    runtimeMemoryCache.applyWorkroomMessageEvent(
+    workroomCache.applyWorkroomMessageEvent(
       activeMachineId,
       payload.room_id,
       payload.message
@@ -150,7 +150,7 @@ export function dispatchCoworkersEventFrame(
   if (frame.action === EventWorkroomMemberStatus) {
     const payload = frame.payload as WorkroomMemberStatusEvent | undefined;
     if (!payload?.room_id || !payload.member?.coworker_id) return false;
-    runtimeMemoryCache.applyWorkroomMemberStatusEvent(activeMachineId, payload);
+    workroomCache.applyWorkroomMemberStatusEvent(activeMachineId, payload);
     handlers.setWorkrooms((prev) => prev.map((r) => applyMemberStatusToWorkroom(r, payload)));
     handlers.setSelectedWorkroomDetail((prev) =>
       prev ? applyMemberStatusToWorkroom(prev, payload) : prev

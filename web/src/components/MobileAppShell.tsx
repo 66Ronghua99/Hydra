@@ -27,6 +27,11 @@ import { WorkspaceView } from "../views/WorkspaceView.js";
 import { ProjectDetailView } from "../views/ProjectDetailView.js";
 import { SessionChatView } from "../views/SessionChatView.js";
 import { sessionCompositeKey } from "../views/sorting.js";
+import { useAuthVaultStore } from "../stores/authVaultStore.js";
+import { useFleetStore } from "../stores/fleetStore.js";
+import { useNavigationStore } from "../stores/navigationStore.js";
+import { useNotificationsStore } from "../stores/notificationsStore.js";
+import { useUiModalStore } from "../stores/uiModalStore.js";
 import type { MainSection, ReturnTarget, WorkspaceNavState } from "../views/workspaceState.js";
 
 const LazyCoworkersView = React.lazy(() =>
@@ -39,7 +44,7 @@ const LazyTasksView = React.lazy(() =>
 export interface MobileAppShellProps {
   client: HydraClient;
   vault: VaultKeyManager;
-  machines: MachineInfo[];
+  machines?: MachineInfo[];
   activeMachine: MachineInfo | null;
   activeMachineId: string | null;
   focusedMachine: MachineInfo | null;
@@ -48,28 +53,28 @@ export interface MobileAppShellProps {
   pinnedSessions: SessionSummary[];
   unreadByMachine: Record<string, number>;
   actionableCount: number;
-  tasksNeedsYouByMachine: Record<string, number>;
+  tasksNeedsYouByMachine?: Record<string, number>;
   activeTasksNeedsYouCount: number;
-  coworkersNeedsBossByMachine: Record<string, number>;
+  coworkersNeedsBossByMachine?: Record<string, number>;
   activeCoworkersNeedsBossCount: number;
   activeMachineSharedWorkrooms: WorkroomSummary[] | undefined;
   activeMachineSharedWorkroomsSyncGen: number | undefined;
   fetchWorkroomsShared: (machineId: string) => Promise<WorkroomSummary[] | null>;
-  nav: WorkspaceNavState;
+  nav?: WorkspaceNavState;
   syncedActiveSession: SessionSummary | null;
-  fallbackActiveSession: SessionSummary | null;
-  mountedMobileSections: MainSection[];
-  mobileKeepAliveSessionKeys: string[];
-  mobileKeepAliveSnapshots: Record<string, SessionSummary>;
-  coworkersMobileImmersive: boolean;
-  onCoworkersMobileImmersiveChange: (immersive: boolean) => void;
+  fallbackActiveSession?: SessionSummary | null;
+  mountedMobileSections?: MainSection[];
+  mobileKeepAliveSessionKeys?: string[];
+  mobileKeepAliveSnapshots?: Record<string, SessionSummary>;
+  coworkersMobileImmersive?: boolean;
+  onCoworkersMobileImmersiveChange?: (immersive: boolean) => void;
   mainScrollRef: React.RefObject<HTMLDivElement | null>;
-  unlocked: boolean;
-  bannerErr: string;
-  onDismissBannerErr: () => void;
+  unlocked?: boolean;
+  bannerErr?: string;
+  onDismissBannerErr?: () => void;
   skillsNeedsUpdate: boolean;
-  releaseUpdateAvailable: boolean;
-  syncGeneration: number;
+  releaseUpdateAvailable?: boolean;
+  syncGeneration?: number;
   onSelectMachine: (machineId: string) => void;
   onToggleMode: (machineId: string, nextMode: "control" | "readonly") => void;
   onOpenAddMachine: () => void;
@@ -103,7 +108,7 @@ export interface MobileAppShellProps {
 export function MobileAppShell({
   client,
   vault,
-  machines,
+  machines: machinesProp,
   activeMachine,
   activeMachineId,
   focusedMachine,
@@ -112,28 +117,28 @@ export function MobileAppShell({
   pinnedSessions,
   unreadByMachine,
   actionableCount,
-  tasksNeedsYouByMachine,
+  tasksNeedsYouByMachine: tasksNeedsYouByMachineProp,
   activeTasksNeedsYouCount,
-  coworkersNeedsBossByMachine,
+  coworkersNeedsBossByMachine: coworkersNeedsBossByMachineProp,
   activeCoworkersNeedsBossCount,
   activeMachineSharedWorkrooms,
   activeMachineSharedWorkroomsSyncGen,
   fetchWorkroomsShared,
-  nav,
+  nav: navProp,
   syncedActiveSession,
-  fallbackActiveSession,
-  mountedMobileSections,
-  mobileKeepAliveSessionKeys,
-  mobileKeepAliveSnapshots,
-  coworkersMobileImmersive,
-  onCoworkersMobileImmersiveChange,
+  fallbackActiveSession: fallbackActiveSessionProp,
+  mountedMobileSections: mountedMobileSectionsProp,
+  mobileKeepAliveSessionKeys: mobileKeepAliveSessionKeysProp,
+  mobileKeepAliveSnapshots: mobileKeepAliveSnapshotsProp,
+  coworkersMobileImmersive: coworkersMobileImmersiveProp,
+  onCoworkersMobileImmersiveChange: onCoworkersMobileImmersiveChangeProp,
   mainScrollRef,
-  unlocked,
-  bannerErr,
-  onDismissBannerErr,
+  unlocked: unlockedProp,
+  bannerErr: bannerErrProp,
+  onDismissBannerErr: onDismissBannerErrProp,
   skillsNeedsUpdate,
-  releaseUpdateAvailable,
-  syncGeneration,
+  releaseUpdateAvailable: releaseUpdateAvailableProp,
+  syncGeneration: syncGenerationProp,
   onSelectMachine,
   onToggleMode,
   onOpenAddMachine,
@@ -159,6 +164,43 @@ export function MobileAppShell({
   onActiveTasksNeedsYouCountChange,
   onCoworkersNeedsBossCountChange,
 }: MobileAppShellProps) {
+  const storeMachines = useFleetStore((s) => s.machines);
+  const storeSyncGeneration = useFleetStore((s) => s.syncGeneration);
+  const storeReleaseUpdateAvailable = useFleetStore((s) => s.releaseUpdateAvailable);
+  const storeUnlocked = useAuthVaultStore((s) => s.unlocked);
+  const storeNav = useNavigationStore((s) => s.nav);
+  const storeFallbackActiveSession = useNavigationStore((s) => s.fallbackActiveSession);
+  const storeMountedMobileSections = useNavigationStore((s) => s.mountedMobileSections);
+  const storeMobileKeepAliveSessionKeys = useNavigationStore((s) => s.mobileKeepAliveSessionKeys);
+  const storeMobileKeepAliveSnapshots = useNavigationStore((s) => s.mobileKeepAliveSnapshots);
+  const storeCoworkersMobileImmersive = useNavigationStore((s) => s.coworkersMobileImmersive);
+  const storeTasksNeedsYouByMachine = useNotificationsStore((s) => s.tasksNeedsYouByMachine);
+  const storeCoworkersNeedsBossByMachine = useNotificationsStore(
+    (s) => s.coworkersNeedsBossByMachine
+  );
+  const storeBannerErr = useUiModalStore((s) => s.bannerErr);
+
+  const machines = machinesProp ?? storeMachines;
+  const tasksNeedsYouByMachine = tasksNeedsYouByMachineProp ?? storeTasksNeedsYouByMachine;
+  const coworkersNeedsBossByMachine =
+    coworkersNeedsBossByMachineProp ?? storeCoworkersNeedsBossByMachine;
+  const nav = navProp ?? storeNav;
+  const fallbackActiveSession =
+    fallbackActiveSessionProp !== undefined ? fallbackActiveSessionProp : storeFallbackActiveSession;
+  const mountedMobileSections = mountedMobileSectionsProp ?? storeMountedMobileSections;
+  const mobileKeepAliveSessionKeys =
+    mobileKeepAliveSessionKeysProp ?? storeMobileKeepAliveSessionKeys;
+  const mobileKeepAliveSnapshots = mobileKeepAliveSnapshotsProp ?? storeMobileKeepAliveSnapshots;
+  const coworkersMobileImmersive = coworkersMobileImmersiveProp ?? storeCoworkersMobileImmersive;
+  const onCoworkersMobileImmersiveChange =
+    onCoworkersMobileImmersiveChangeProp ??
+    ((v: boolean) => useNavigationStore.getState().setCoworkersMobileImmersive(v));
+  const unlocked = unlockedProp ?? storeUnlocked;
+  const bannerErr = bannerErrProp ?? storeBannerErr;
+  const onDismissBannerErr =
+    onDismissBannerErrProp ?? (() => useUiModalStore.getState().setBannerErr(""));
+  const releaseUpdateAvailable = releaseUpdateAvailableProp ?? storeReleaseUpdateAvailable;
+  const syncGeneration = syncGenerationProp ?? storeSyncGeneration;
   const { t, locale, setLocale } = useTranslation();
   const onlineCount = machines.filter((m) => m.online).length;
   const hideMobileChrome =

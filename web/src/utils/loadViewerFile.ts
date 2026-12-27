@@ -1,8 +1,6 @@
 import { ActionFileRead, type FileContentResponse, type HydraClient } from "@hydra/protocol";
-import {
-  isEvictingFileErrorCode,
-  runtimeMemoryCache,
-} from "../cache/memoryCache.js";
+import { captureCacheEpoch, isCacheEpochCurrent } from "../cache/cacheLifecycle.js";
+import { fileBlobCache, isEvictingFileErrorCode } from "../cache/fileBlobCache.js";
 import {
   PREVIEWABLE_IMAGE_MIMES,
   PREVIEWABLE_PDF_MIME,
@@ -40,15 +38,15 @@ export async function loadViewerFile(params: {
     fallbackErrorText,
   } = params;
   const reqKey = buildFileTargetKey(machineId, projectPath, filePath);
-  const cacheEpoch = runtimeMemoryCache.captureEpoch(machineId);
-  const existing = runtimeMemoryCache.getFile(reqKey);
+  const cacheEpoch = captureCacheEpoch(machineId);
+  const existing = fileBlobCache.getFile(reqKey);
 
   if (!force && existing) {
     return { status: "ok", data: existing.data, blobUrl: existing.blobUrl };
   }
 
   const isStale = () =>
-    !isStillActive() || !runtimeMemoryCache.isEpochCurrent(machineId, cacheEpoch);
+    !isStillActive() || !isCacheEpochCurrent(machineId, cacheEpoch);
 
   if (
     isBinaryMediaCandidatePath(filePath) &&
@@ -63,7 +61,7 @@ export async function loadViewerFile(params: {
       }
 
       if (rawRes.status === "not_modified") {
-        const current = runtimeMemoryCache.touchFileEtag(reqKey, rawRes.etag);
+        const current = fileBlobCache.touchFileEtag(reqKey, rawRes.etag);
         if (current) {
           return {
             status: "ok",
@@ -100,7 +98,7 @@ export async function loadViewerFile(params: {
           truncated: false,
           size: rawRes.size,
         };
-        const stored = runtimeMemoryCache.setRawMediaBlob(reqKey, {
+        const stored = fileBlobCache.setRawMediaBlob(reqKey, {
           machineId,
           data,
           blob: rawRes.blob,
@@ -117,7 +115,7 @@ export async function loadViewerFile(params: {
           rawRes.httpStatus === 404 ||
           isEvictingFileErrorCode(rawRes.error.code)
         ) {
-          runtimeMemoryCache.evictFile(reqKey);
+          fileBlobCache.evictFile(reqKey);
         }
         return {
           status: "error",
@@ -148,7 +146,7 @@ export async function loadViewerFile(params: {
     }
     if (resp.error) {
       if (isEvictingFileErrorCode(resp.error.code)) {
-        runtimeMemoryCache.evictFile(reqKey);
+        fileBlobCache.evictFile(reqKey);
       }
       return {
         status: "error",
@@ -156,7 +154,7 @@ export async function loadViewerFile(params: {
       };
     }
     if (resp.payload) {
-      runtimeMemoryCache.setFile(reqKey, {
+      fileBlobCache.setFile(reqKey, {
         machineId,
         data: resp.payload,
       });

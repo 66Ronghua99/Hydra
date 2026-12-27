@@ -4,10 +4,8 @@ import type {
   WorkroomSummary,
 } from "@hydra/protocol";
 import { groupWorkroomsByAttention } from "../components/coworkers/coworkerUtils.js";
-import {
-  runtimeMemoryCache,
-  type CacheClearEpochSnapshot,
-} from "../cache/memoryCache.js";
+import { isCacheEpochCurrent, type CacheClearEpochSnapshot } from "../cache/cacheLifecycle.js";
+import { workroomCache } from "../cache/workroomCache.js";
 
 export function pickDefaultWorkroomId(
   prevSelectedId: string | null,
@@ -157,10 +155,10 @@ export function saveWorkroomSnapshotToCache(input: WorkroomSnapshotCacheInput): 
   if (!machineId || !roomId || !workroom || workroom.id !== roomId) {
     return false;
   }
-  if (cacheEpoch && !runtimeMemoryCache.isEpochCurrent(machineId, cacheEpoch)) {
+  if (cacheEpoch && !isCacheEpochCurrent(machineId, cacheEpoch)) {
     return false;
   }
-  runtimeMemoryCache.setWorkroom({
+  workroomCache.setWorkroom({
     machineId,
     roomId,
     workroom,

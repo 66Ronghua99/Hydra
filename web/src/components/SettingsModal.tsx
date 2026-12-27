@@ -39,17 +39,16 @@ import {
 import { useIsCompactMobile } from "./mobile/useIsMobile.js";
 import { useTranslation } from "../i18n/index.js";
 
-export type SettingsSection =
-  | "appearance"
-  | "mobile_tailscale"
-  | "machine_skills"
-  | "accounts"
-  | "system_updates";
+import { useAuthVaultStore } from "../stores/authVaultStore.js";
+import { useFleetStore } from "../stores/fleetStore.js";
+import type { SettingsSection } from "../stores/uiModalStore.js";
+
+export type { SettingsSection };
 
 export interface SettingsModalProps {
-  client: HydraClient;
-  vault: VaultKeyManager;
-  machines: MachineInfo[];
+  client?: HydraClient;
+  vault?: VaultKeyManager;
+  machines?: MachineInfo[];
   activeMachine: MachineInfo | null;
   sessions: SessionSummary[];
   initialSection?: SettingsSection;
@@ -79,9 +78,9 @@ export interface SettingsModalProps {
 }
 
 export function SettingsModal({
-  client,
-  vault,
-  machines,
+  client: clientProp,
+  vault: vaultProp,
+  machines: machinesProp,
   activeMachine,
   sessions,
   initialSection: initialSectionProp,
@@ -90,7 +89,7 @@ export function SettingsModal({
   initialMachineSubTab,
   initialAccountsSubtab = "oauth",
   skillsNeedsUpdate = false,
-  releaseUpdateAvailable = false,
+  releaseUpdateAvailable: releaseUpdateAvailableProp,
   onToggleMode,
   onRequestUnlock,
   onSkillsStatusUpdated,
@@ -109,6 +108,14 @@ export function SettingsModal({
   initialAccountsData = null,
   mobileHubOriginOverride,
 }: SettingsModalProps) {
+  const storeClient = useAuthVaultStore((s) => s.client);
+  const storeVault = useAuthVaultStore((s) => s.vault);
+  const storeMachines = useFleetStore((s) => s.machines);
+  const storeReleaseUpdateAvailable = useFleetStore((s) => s.releaseUpdateAvailable);
+  const client = clientProp ?? storeClient;
+  const vault = vaultProp ?? storeVault;
+  const machines = machinesProp ?? storeMachines;
+  const releaseUpdateAvailable = releaseUpdateAvailableProp ?? storeReleaseUpdateAvailable;
   const { t } = useTranslation();
   const initialSection: SettingsSection = initialSectionProp ?? "machine_skills";
   const detectedCompactMobile = useIsCompactMobile();

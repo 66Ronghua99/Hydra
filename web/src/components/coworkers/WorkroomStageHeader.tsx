@@ -36,7 +36,7 @@ import {
   parseAndValidateStallMinutes,
   secondsToStallMinutes,
 } from "./stallConfig.js";
-import type { WorkroomCenterPerspective } from "./coworkersState.js";
+import type { WorkroomCenterPerspective } from "../../lib/workroomState.js";
 import { buildWorkroomConfirmation } from "./workroomConfirmations.js";
 import { useTranslation } from "../../i18n/index.js";
 import { useTabVisibility } from "../../workbench/tabVisibilityContext.js";

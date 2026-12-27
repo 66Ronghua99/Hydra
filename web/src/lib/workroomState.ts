@@ -59,9 +59,6 @@ export function buildMemberSessionSummary(opts: {
     last_read_seq: 0,
     has_unread: false,
     watched: false,
-    // Never mirror volatile `workroom.updated_at` or in-flight `member.last_active_at`
-    // while a member turn is actively running (#805), so `useSessionLiveSync` does not
-    // repeatedly restart & starve its initial `read_messages` RPC.
     last_completed_at: historicalSession
       ? historicalSession.ended_at || historicalSession.started_at || 0
       : isLiveRunning
@@ -70,13 +67,6 @@ export function buildMemberSessionSummary(opts: {
   };
 }
 
-/**
- * Detects an out-of-order pre-rotation snapshot (e.g. an HTTP `RefreshWorkroomAll`
- * response or delayed `workroom.updated` frame carrying the member's pre-rotation
- * `running` status and old `session_id`) arriving after `workroom.member_status`
- * has already rotated the member to `idle` with a cleared `session_id` and persisted
- * `pending_refresh_summary`.
- */
 function isStalePreRefreshMemberSnapshot(
   cur: WorkroomMember,
   inc: WorkroomMember
@@ -92,14 +82,6 @@ function isStalePreRefreshMemberSnapshot(
   );
 }
 
-/**
- * Monotonically merges an incoming WorkroomSummary (e.g. from `workroom.updated`,
- * `GetWorkroom`, or `RefreshWorkroomAll`) onto existing client state so stale or
- * out-of-order WebSocket/HTTP snapshots can never regress `feed_epoch_msg_id` /
- * `feed_epoch_count` / `earlier_message_count` (`#696 [E3]`), overwrite members
- * whose watermark or graceful rotation already completed, or wipe cached member
- * session histories.
- */
 export function mergeWorkroomSummary(
   prev: WorkroomSummary | null | undefined,
   incoming: WorkroomSummary
@@ -175,14 +157,6 @@ export function mergeWorkroomInList(
   return next;
 }
 
-/**
- * Monotonically merges a WorkroomSummary returned in an HTTP PostWorkroomMessageResponse
- * onto existing live client state. Because `deliverTurn` runs asynchronously and pushes
- * WebSocket events (`workroom.member_status`, `workroom.updated`, `workroom.message`)
- * that can arrive before the HTTP RPC response, this prevents an older HTTP snapshot
- * from regressing any member whose watermark (`last_read_msg_id`) already advanced,
- * or regressing room message_count / needs_owner_attention when newer events arrived.
- */
 export function mergePostMessageWorkroomSnapshot(
   prev: WorkroomSummary | null | undefined,
   incoming: WorkroomSummary
@@ -257,10 +231,6 @@ export function mergePostMessageWorkroomSnapshot(
   };
 }
 
-/**
- * Merges server-truncated cross-epoch referenced message previews into a dedicated
- * lookup map (never mutating the main `messages` timeline array).
- */
 export function mergeReferencedMessages(
   prev: Readonly<Record<number, WorkroomMessage>>,
   incoming: ReadonlyArray<WorkroomMessage> | undefined
@@ -292,8 +262,6 @@ export function applyMemberStatusToWorkroom(
     return {
       ...m,
       ...ev.member,
-      // Go serializes empty strings with `omitempty`, so cleared runtime fields
-      // are absent from JSON and must overwrite stale client values explicitly.
       session_id: ev.member.session_id ?? "",
       session_agent_type: ev.member.session_agent_type ?? "",
       last_error: ev.member.last_error ?? "",
@@ -317,14 +285,11 @@ export function appendUniqueWorkroomMessage(
   }
   const last = prev[len - 1]!;
   if (msg.id > last.id) {
-    // O(1) strictly increasing append fast-path (normal real-time WS arrival).
     return [...prev, msg];
   }
   if (msg.id === last.id) {
-    // Duplicate ID: preserve referential equality so React skips unnecessary re-renders.
     return prev as WorkroomMessage[];
   }
-  // Binary search for duplicate check + exact insertion index in O(log N) comparisons.
   let lo = 0;
   let hi = len;
   while (lo < hi) {
@@ -346,17 +311,9 @@ export function appendUniqueWorkroomMessage(
 
 export interface HistoricalMemberSessionOption {
   session: WorkroomMemberSession;
-  /** 1-based chronological session number (Session #1 = oldest). */
   sessionNumber: number;
 }
 
-/**
- * Extracts pre-refresh historical sessions for a workroom member.
- * Backend `ListMemberSessions` returns all sessions ordered `started_at ASC`
- * (oldest first), including the active live session (`session_id === member.session_id`).
- * Excludes the active live session, assigns 1-based chronological numbers, and
- * returns options newest-first for the dropdown.
- */
 export function getHistoricalMemberSessions(
   member?: Pick<WorkroomMember, "session_id" | "sessions"> | null
 ): HistoricalMemberSessionOption[] {

@@ -50,7 +50,7 @@ import {
   getWorkroomPrimaryWorkspace,
   type CoworkersSubView,
   type WorkroomCenterPerspective,
-} from "../components/coworkers/coworkersState.js";
+} from "../lib/workroomState.js";
 import {
   coworkerCompositeKey,
   dispatchSignedCoworkerAction,
@@ -78,7 +78,7 @@ export {
   mergeWorkroomInList,
   type CoworkersSubView,
   type WorkroomCenterPerspective,
-} from "../components/coworkers/coworkersState.js";
+} from "../lib/workroomState.js";
 
 export {
   LEFT_RAIL_COLLAPSED_STORAGE_KEY,

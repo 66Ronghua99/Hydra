@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  isAbsoluteFilePath,
   type HydraClient,
   type ContentMessage,
   type MachineInfo,
@@ -9,13 +8,6 @@ import {
   type SessionSummary,
   type VaultKeyManager,
 } from "@hydra/protocol";
-import { FileViewerModal } from "../components/FileViewerModal.js";
-import {
-  FileLinkCandidatesModal,
-  type FileLinkCandidatesModalState,
-} from "../components/FileLinkCandidatesModal.js";
-import { GitDiffModal } from "../components/GitDiffModal.js";
-import { RewindSessionModal } from "../components/RewindSessionModal.js";
 import { SessionChatHeader } from "../components/chat/SessionChatHeader.js";
 import { LocalTmuxDrawer } from "../components/chat/LocalTmuxDrawer.js";
 import { SessionMessageList } from "../components/chat/SessionMessageList.js";
@@ -23,12 +15,16 @@ import {
   SessionComposerContainer,
   type SessionComposerBridge,
 } from "../components/chat/SessionComposerContainer.js";
+import { SessionChatModals } from "../components/chat/SessionChatModals.js";
 import { useSessionScrollNavigation } from "../components/chat/useSessionScrollNavigation.js";
 import { type ExternalFileAttachmentRequest } from "../components/chat/useSessionComposerDraft.js";
 import { useSessionLiveSync } from "../components/chat/useSessionLiveSync.js";
 import { useSessionActions } from "../components/chat/useSessionActions.js";
-import type { ConfigUpdatePatch } from "../components/ComposerControlStrip.js";
-import type { InteractionAnswerPayload } from "../components/InteractionCard.js";
+import {
+  buildSessionControlCommandContext,
+  useSessionFileLinks,
+  useSessionViewCallbacks,
+} from "../components/chat/useSessionFileLinks.js";
 import {
   executeControlSlashCommandAction,
   mergeControlAndCLISlashCommands,
@@ -44,11 +40,6 @@ import {
   MOBILE_BACK_PRIORITY,
   useMobileBackLayer,
 } from "../components/mobile/MobileBackStackContext.js";
-import {
-  extractContextHintPaths,
-  resolveProjectFileLink,
-  type FileLinkCandidate,
-} from "../utils/resolveProjectFileLink.js";
 
 export {
   SMOOTH_SCROLL_LOCK_MS,
@@ -141,28 +132,12 @@ function SessionChatViewInner({
   const sessionKey = sessionCompositeKey(session);
   const abortStateRef = useRef<AbortState>(IDLE_ABORT_STATE);
   const [err, setErr] = useState("");
-  const [fileModal, setFileModal] = useState<ParsedFileLink | { path?: string } | null>(null);
-  const [fileLinkCandidates, setFileLinkCandidates] =
-    useState<FileLinkCandidatesModalState | null>(null);
   const [showDiff, setShowDiff] = useState(false);
   const activeSessionKeyRef = useRef<string>(sessionKey);
   activeSessionKeyRef.current = sessionKey;
   const isTabVisibleRef = useRef<boolean>(isTabVisible);
   isTabVisibleRef.current = isTabVisible;
-  const fileLinkResolveSeqRef = useRef(0);
   const unmountedRef = useRef(false);
-
-  useEffect(() => {
-    fileLinkResolveSeqRef.current += 1;
-    setFileLinkCandidates(null);
-  }, [sessionKey]);
-
-  useEffect(() => {
-    if (!isTabVisible) {
-      fileLinkResolveSeqRef.current += 1;
-      setFileLinkCandidates(null);
-    }
-  }, [isTabVisible]);
 
   // Imperative refs bridged to `SessionComposerContainer` so typing never re-renders SessionChatView.
   const composerBridgeRef = useRef<SessionComposerBridge | null>(null);
@@ -283,23 +258,7 @@ function SessionChatViewInner({
     return executeControlSlashCommandAction(parsed, ctx);
   }, []);
 
-  const {
-    scrollContainerRef,
-    userMsgRefs,
-    virtualizerBridgeRef,
-    turnJumpItems,
-    activeTurnSeq,
-    highlightedTurnSeq,
-    showJumpLatest,
-    scrollToBottom,
-    handleScroll,
-    handleUserScrollInterrupt,
-    jumpToTurn,
-    jumpToTop,
-    markOwnSendScroll,
-    notifyVirtualSizeChange,
-    isStickyFollowingBottom,
-  } = useSessionScrollNavigation({
+  const scroll = useSessionScrollNavigation({
     sessionKey,
     locale,
     messageState,
@@ -308,102 +267,27 @@ function SessionChatViewInner({
     displayTail,
   });
 
-  const onOpenFileLinkTabRef = useRef(onOpenFileLinkTab);
-  onOpenFileLinkTabRef.current = onOpenFileLinkTab;
-
-  const openSessionResolvedFile = useCallback((resolvedLink: ParsedFileLink) => {
-    if (onOpenFileLinkTabRef.current) {
-      onOpenFileLinkTabRef.current(resolvedLink);
-    } else {
-      setFileModal(resolvedLink);
-    }
-  }, []);
-
-  const handleSelectFileLinkCandidate = useCallback(
-    (candidate: FileLinkCandidate, link: ParsedFileLink) => {
-      setFileLinkCandidates(null);
-      setErr("");
-      openSessionResolvedFile({ ...link, path: candidate.filePath });
-    },
-    [openSessionResolvedFile]
-  );
-
-  const handleOpenFileLink = useCallback(
-    (link: ParsedFileLink) => {
-      if (
-        (delegateFileLinkResolution && onOpenFileLinkTabRef.current) ||
-        !session.project_path ||
-        isAbsoluteFilePath(link.path)
-      ) {
-        fileLinkResolveSeqRef.current += 1;
-        setFileLinkCandidates(null);
-        openSessionResolvedFile(link);
-        return;
-      }
-      const reqId = ++fileLinkResolveSeqRef.current;
-      const reqSessionKey = activeSessionKeyRef.current;
-      const contextHintPaths = extractContextHintPaths(
-        messagesRef.current.map((m) => m.markdown),
-        session.project_path
-      );
-      void resolveProjectFileLink({
-        client,
-        machineId: session.machine_id,
-        link,
-        roots: [
-          {
-            projectPath: session.project_path,
-            projectName: session.project_name || session.project_id,
-            isPrimary: true,
-          },
-        ],
-        directFallback: {
-          projectPath: session.project_path,
-          projectName: session.project_name || session.project_id,
-          filePath: link.path,
-          isPrimary: true,
-        },
-        contextHintPaths,
-      }).then((outcome) => {
-        if (
-          unmountedRef.current ||
-          !isTabVisibleRef.current ||
-          reqId !== fileLinkResolveSeqRef.current ||
-          reqSessionKey !== activeSessionKeyRef.current
-        ) {
-          return;
-        }
-        if (outcome.kind === "open") {
-          setFileLinkCandidates(null);
-          setErr("");
-          openSessionResolvedFile(outcome.link);
-          return;
-        }
-        if (outcome.kind === "ambiguous") {
-          setErr("");
-          setFileLinkCandidates({
-            requestedPath: outcome.requestedPath,
-            link: outcome.link,
-            candidates: outcome.candidates,
-          });
-          return;
-        }
-        setFileLinkCandidates(null);
-        setErr(t("files.linkNotFound", { path: outcome.requestedPath }));
-      });
-    },
-    [
-      client,
-      delegateFileLinkResolution,
-      messagesRef,
-      openSessionResolvedFile,
-      session.machine_id,
-      session.project_id,
-      session.project_name,
-      session.project_path,
-      t,
-    ]
-  );
+  const {
+    fileModal,
+    setFileModal,
+    fileLinkCandidates,
+    setFileLinkCandidates,
+    handleSelectFileLinkCandidate,
+    handleOpenFileLink,
+  } = useSessionFileLinks({
+    client,
+    session,
+    sessionKey,
+    isTabVisible,
+    isTabVisibleRef,
+    activeSessionKeyRef,
+    unmountedRef,
+    messagesRef,
+    delegateFileLinkResolution,
+    onOpenFileLinkTab,
+    setErr,
+    t,
+  });
 
   useEffect(() => {
     unmountedRef.current = false;
@@ -418,7 +302,6 @@ function SessionChatViewInner({
 
   useEffect(() => {
     if (!isTabVisible) {
-      setFileModal(null);
       setShowDiff(false);
       setShowTmux(false);
     }
@@ -434,48 +317,7 @@ function SessionChatViewInner({
     setShowTmux(false);
   }, []);
 
-  const {
-    sending,
-    configBusy,
-    takeoverBusy,
-    watchBusy,
-    abortBusy,
-    submittingInteractionId,
-    ctrlNotice,
-    setCtrlNotice,
-    showCtrlNotice,
-    editingTitle,
-    setEditingTitle,
-    renameBusy,
-    titleOverride,
-    rewindTarget,
-    setRewindTarget,
-    rewindBusy,
-    rewindErr,
-    setRewindErr,
-    forkBusySeq,
-    undoRestoreCheckpointId,
-    setUndoRestoreCheckpointId,
-    queueBusyIds,
-    machineReadOnly,
-    machineOffline,
-    queueActionsDisabled,
-    queueDisabledReason,
-    customSendAllowsAttachments,
-    toggleWatch,
-    updateSessionConfig,
-    takeoverNative,
-    respondToInteraction,
-    handleRenameSession,
-    sendPrompt,
-    insertQueuedPrompt,
-    cancelQueuedPrompt,
-    confirmRewind,
-    cancelPendingRewind,
-    undoWorkspaceRestore,
-    forkFrom,
-    abortRun,
-  } = useSessionActions({
+  const act = useSessionActions({
     client,
     vault,
     session,
@@ -500,7 +342,7 @@ function SessionChatViewInner({
     customSendSupportsAttachments,
     tryExecuteControlSlashCommand: tryExecuteControlSlashCommandProxy,
     clearSentDraft: clearSentDraftProxy,
-    markOwnSendScroll,
+    markOwnSendScroll: scroll.markOwnSendScroll,
     beginQueueMutationSync,
     commitSendPromptQueueMutation,
     commitQueueActionMutation,
@@ -522,7 +364,9 @@ function SessionChatViewInner({
   });
 
   const effectiveTitle =
-    titleOverride && titleOverride.key === sessionKey ? titleOverride.title : session.title;
+    act.titleOverride && act.titleOverride.key === sessionKey
+      ? act.titleOverride.title
+      : session.title;
   const effectiveSession = useMemo(
     () =>
       summaryStatus === session.status && effectiveTitle === session.title
@@ -532,205 +376,87 @@ function SessionChatViewInner({
   );
 
   const attachmentsDisabled =
-    Boolean(composerDisabled) || (Boolean(onCustomSendPrompt) && !customSendAllowsAttachments);
+    Boolean(composerDisabled) ||
+    (Boolean(onCustomSendPrompt) && !act.customSendAllowsAttachments);
 
-  // Keep latest action refs so memoized children receive referentially stable callbacks
-  // without stale closures across session/config updates.
-  const actionsRef = useRef({
-    toggleWatch,
-    updateSessionConfig,
-    takeoverNative,
-    respondToInteraction,
-    handleRenameSession,
-    sendPrompt,
-    insertQueuedPrompt,
-    cancelQueuedPrompt,
-    cancelPendingRewind,
-    undoWorkspaceRestore,
-    forkFrom,
-    abortRun,
-    handleDismissError,
-    onOpenFilesPanel,
-    onOpenDiffTab,
-  });
-  actionsRef.current = {
-    toggleWatch,
-    updateSessionConfig,
-    takeoverNative,
-    respondToInteraction,
-    handleRenameSession,
-    sendPrompt,
-    insertQueuedPrompt,
-    cancelQueuedPrompt,
-    cancelPendingRewind,
-    undoWorkspaceRestore,
-    forkFrom,
-    abortRun,
-    handleDismissError,
-    onOpenFilesPanel,
-    onOpenDiffTab,
-  };
-
-  controlCommandCtxRef.current = {
+  controlCommandCtxRef.current = buildSessionControlCommandContext({
     session,
     effectiveSession,
     liveConfig,
     messages: messagesRef.current,
-    machineReadOnly,
-    machineOffline,
+    machineReadOnly: act.machineReadOnly,
+    machineOffline: act.machineOffline,
     isNativeControl,
     isActiveTurn,
-    forkBusy: forkBusySeq !== null,
+    forkBusy: act.forkBusySeq !== null,
     vaultUnlocked: vault.isUnlocked(),
-    hasOpenNewSession: Boolean(onOpenNewSession),
+    onOpenNewSession,
+    onOpenDiffTab,
+    setShowDiff,
     t,
     setErr,
-    showNotice: showCtrlNotice,
+    showNotice: act.showCtrlNotice,
     requestUnlock: onRequestUnlock,
-    startEditTitle: () => setEditingTitle(true),
-    renameSession: handleRenameSession,
-    forkFrom: () => forkFrom(),
-    openRewind: (target) => {
-      setRewindErr("");
-      setRewindTarget(target);
-    },
-    openNewSession: (opts) => onOpenNewSession?.(opts),
-    openDiff: () => {
-      if (onOpenDiffTab) {
-        onOpenDiffTab();
-      } else {
-        setShowDiff(true);
-      }
-    },
-    togglePin: onTogglePin,
-    toggleWatch,
-    updateSessionConfig,
-    downloadMarkdown: (filename, markdown) => {
-      if (typeof document !== "undefined" && typeof URL !== "undefined") {
-        const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
-        const url = URL.createObjectURL(blob);
-        const anchor = document.createElement("a");
-        anchor.href = url;
-        anchor.download = filename;
-        document.body.appendChild(anchor);
-        anchor.click();
-        document.body.removeChild(anchor);
-        URL.revokeObjectURL(url);
-      }
-    },
-  };
+    setEditingTitle: act.setEditingTitle,
+    handleRenameSession: act.handleRenameSession,
+    forkFrom: act.forkFrom,
+    setRewindErr: act.setRewindErr,
+    setRewindTarget: act.setRewindTarget,
+    onTogglePin,
+    toggleWatch: act.toggleWatch,
+    updateSessionConfig: act.updateSessionConfig,
+  });
 
-  // Stable memoized callbacks for `SessionChatHeader`, `SessionMessageList`, and `SessionComposerContainer`.
-  const handleStartEditTitle = useCallback(() => {
-    setErr("");
-    setEditingTitle(true);
-  }, [setEditingTitle]);
-  const handleCancelEditTitle = useCallback(() => setEditingTitle(false), [setEditingTitle]);
-  const handleCommitTitle = useCallback((nextTitle: string) => {
-    void actionsRef.current.handleRenameSession(nextTitle);
-  }, []);
-  const handleToggleWatch = useCallback(() => {
-    void actionsRef.current.toggleWatch();
-  }, []);
-  const handleOpenFilesDesktop = useCallback(() => {
-    if (actionsRef.current.onOpenFilesPanel) {
-      actionsRef.current.onOpenFilesPanel();
-    } else {
-      setFileModal({});
-    }
-  }, []);
-
-  const handleCloseDiffModal = useCallback(() => setShowDiff(false), []);
-  const handleCloseTmuxDrawer = useCallback(() => setShowTmux(false), []);
-  const handleCloseRewindModal = useCallback(() => {
-    setRewindErr("");
-    setRewindTarget(null);
-  }, [setRewindErr, setRewindTarget]);
+  const cb = useSessionViewCallbacks({
+    actions: {
+      toggleWatch: act.toggleWatch,
+      updateSessionConfig: act.updateSessionConfig,
+      takeoverNative: act.takeoverNative,
+      respondToInteraction: act.respondToInteraction,
+      handleRenameSession: act.handleRenameSession,
+      sendPrompt: act.sendPrompt,
+      insertQueuedPrompt: act.insertQueuedPrompt,
+      cancelQueuedPrompt: act.cancelQueuedPrompt,
+      cancelPendingRewind: act.cancelPendingRewind,
+      undoWorkspaceRestore: act.undoWorkspaceRestore,
+      forkFrom: act.forkFrom,
+      abortRun: act.abortRun,
+      handleDismissError,
+      onOpenFilesPanel,
+      onOpenDiffTab,
+    },
+    setErr,
+    setEditingTitle: act.setEditingTitle,
+    setFileModal,
+    setShowDiff,
+    setShowTmux,
+    setRewindErr: act.setRewindErr,
+    setRewindTarget: act.setRewindTarget,
+    setCtrlNotice: act.setCtrlNotice,
+    setUndoRestoreCheckpointId: act.setUndoRestoreCheckpointId,
+    scrollToBottom: scroll.scrollToBottom,
+  });
 
   useMobileBackLayer({
     id: `session:${sessionKey}:diff-modal`,
     active: !embeddedInTab && isTabVisible && showDiff,
     priority: MOBILE_BACK_PRIORITY.drawer,
-    onBack: handleCloseDiffModal,
+    onBack: cb.handleCloseDiffModal,
   });
 
   useMobileBackLayer({
     id: `session:${sessionKey}:tmux-drawer`,
     active: !embeddedInTab && isTabVisible && showTmux,
     priority: MOBILE_BACK_PRIORITY.drawer,
-    onBack: handleCloseTmuxDrawer,
+    onBack: cb.handleCloseTmuxDrawer,
   });
 
   useMobileBackLayer({
     id: `session:${sessionKey}:rewind-modal`,
-    active: !embeddedInTab && isTabVisible && Boolean(rewindTarget),
+    active: !embeddedInTab && isTabVisible && Boolean(act.rewindTarget),
     priority: MOBILE_BACK_PRIORITY.drawer,
-    onBack: handleCloseRewindModal,
+    onBack: cb.handleCloseRewindModal,
   });
-  const handleOpenFilesMobile = useCallback(() => setFileModal({}), []);
-  const handleOpenDiffDesktop = useCallback(() => {
-    if (actionsRef.current.onOpenDiffTab) {
-      actionsRef.current.onOpenDiffTab();
-    } else {
-      setShowDiff(true);
-    }
-  }, []);
-  const handleOpenDiffMobile = useCallback(() => setShowDiff(true), []);
-  const handleForkSession = useCallback(() => {
-    void actionsRef.current.forkFrom();
-  }, []);
-  const handleToggleTmux = useCallback(() => setShowTmux((v) => !v), []);
-  const handleAbort = useCallback(() => {
-    void actionsRef.current.abortRun();
-  }, []);
-
-  const handleSelectRewindTarget = useCallback(
-    (m: ContentMessage) => {
-      setRewindErr("");
-      setRewindTarget(m);
-    },
-    [setRewindErr, setRewindTarget]
-  );
-  const handleForkFromSeq = useCallback((seq: number) => {
-    void actionsRef.current.forkFrom(seq);
-  }, []);
-  const handleJumpBottom = useCallback(() => {
-    scrollToBottom("smooth", true);
-  }, [scrollToBottom]);
-
-  const handleClearErr = useCallback(() => setErr(""), []);
-  const handleDismissCtrlNotice = useCallback(() => setCtrlNotice(""), [setCtrlNotice]);
-  const handleCancelPendingRewind = useCallback(() => {
-    void actionsRef.current.cancelPendingRewind();
-  }, []);
-  const handleUndoWorkspaceRestore = useCallback(() => {
-    void actionsRef.current.undoWorkspaceRestore();
-  }, []);
-  const handleDismissUndoRestore = useCallback(
-    () => setUndoRestoreCheckpointId(null),
-    [setUndoRestoreCheckpointId]
-  );
-  const handleDismissErrorStable = useCallback(() => {
-    void actionsRef.current.handleDismissError();
-  }, []);
-  const handleRespondInteractionStable = useCallback((ans: InteractionAnswerPayload) => {
-    void actionsRef.current.respondToInteraction(ans);
-  }, []);
-  const handleInsertQueuedPromptStable = useCallback((queueId: string) => {
-    void actionsRef.current.insertQueuedPrompt(queueId);
-  }, []);
-  const handleCancelQueuedPromptStable = useCallback((queueId: string) => {
-    void actionsRef.current.cancelQueuedPrompt(queueId);
-  }, []);
-  const handleUpdateConfigStable = useCallback((patch: ConfigUpdatePatch) => {
-    void actionsRef.current.updateSessionConfig(patch);
-  }, []);
-  const handleTakeoverNativeStable = useCallback(() => {
-    void actionsRef.current.takeoverNative();
-  }, []);
-  const handleSendPromptStable = useCallback((text: string) => {
-    void actionsRef.current.sendPrompt(text);
-  }, []);
 
   return (
     <div className="flex flex-col h-full min-h-0 bg-canvas">
@@ -747,33 +473,33 @@ function SessionChatViewInner({
         isNativeControl={isNativeControl}
         hasLocalTmux={hasLocalTmux}
         showTmux={showTmux}
-        watchBusy={watchBusy}
-        forkBusySeq={forkBusySeq}
-        abortBusy={abortBusy}
-        canRename={!onCustomSendPrompt && !machineReadOnly && !machineOffline}
+        watchBusy={act.watchBusy}
+        forkBusySeq={act.forkBusySeq}
+        abortBusy={act.abortBusy}
+        canRename={!onCustomSendPrompt && !act.machineReadOnly && !act.machineOffline}
         renameDisabledReason={
-          machineOffline
+          act.machineOffline
             ? t("chat.view.machineOffline")
-            : machineReadOnly
+            : act.machineReadOnly
               ? t("chat.header.renameReadOnlyTooltip")
               : undefined
         }
-        renameBusy={renameBusy}
-        editingTitle={editingTitle}
-        onStartEditTitle={onCustomSendPrompt ? undefined : handleStartEditTitle}
-        onCancelEditTitle={handleCancelEditTitle}
-        onCommitTitle={onCustomSendPrompt ? undefined : handleCommitTitle}
+        renameBusy={act.renameBusy}
+        editingTitle={act.editingTitle}
+        onStartEditTitle={onCustomSendPrompt ? undefined : cb.handleStartEditTitle}
+        onCancelEditTitle={cb.handleCancelEditTitle}
+        onCommitTitle={onCustomSendPrompt ? undefined : cb.handleCommitTitle}
         onBack={onBack}
         onSelectSession={onSelectSession}
         onTogglePin={onTogglePin}
-        onToggleWatch={handleToggleWatch}
-        onOpenFilesDesktop={handleOpenFilesDesktop}
-        onOpenFilesMobile={handleOpenFilesMobile}
-        onOpenDiffDesktop={handleOpenDiffDesktop}
-        onOpenDiffMobile={handleOpenDiffMobile}
-        onForkSession={handleForkSession}
-        onToggleTmux={handleToggleTmux}
-        onAbort={handleAbort}
+        onToggleWatch={cb.handleToggleWatch}
+        onOpenFilesDesktop={cb.handleOpenFilesDesktop}
+        onOpenFilesMobile={cb.handleOpenFilesMobile}
+        onOpenDiffDesktop={cb.handleOpenDiffDesktop}
+        onOpenDiffMobile={cb.handleOpenDiffMobile}
+        onForkSession={cb.handleForkSession}
+        onToggleTmux={cb.handleToggleTmux}
+        onAbort={cb.handleAbort}
       />
 
       {hasLocalTmux && showTmux && session.pane_id && (
@@ -799,25 +525,25 @@ function SessionChatViewInner({
         loadingMessages={loadingMessages}
         isActiveTurn={isActiveTurn}
         isNativeControl={isNativeControl}
-        rewindBusy={rewindBusy}
-        forkBusySeq={forkBusySeq}
-        scrollContainerRef={scrollContainerRef}
-        userMsgRefs={userMsgRefs}
-        virtualizerBridgeRef={virtualizerBridgeRef}
-        onVirtualSizeChange={notifyVirtualSizeChange}
-        isStickyFollowingBottom={isStickyFollowingBottom}
-        turnJumpItems={turnJumpItems}
-        activeTurnSeq={activeTurnSeq}
-        highlightedTurnSeq={highlightedTurnSeq}
-        showJumpLatest={showJumpLatest}
-        onScroll={handleScroll}
-        onUserScrollInterrupt={handleUserScrollInterrupt}
+        rewindBusy={act.rewindBusy}
+        forkBusySeq={act.forkBusySeq}
+        scrollContainerRef={scroll.scrollContainerRef}
+        userMsgRefs={scroll.userMsgRefs}
+        virtualizerBridgeRef={scroll.virtualizerBridgeRef}
+        onVirtualSizeChange={scroll.notifyVirtualSizeChange}
+        isStickyFollowingBottom={scroll.isStickyFollowingBottom}
+        turnJumpItems={scroll.turnJumpItems}
+        activeTurnSeq={scroll.activeTurnSeq}
+        highlightedTurnSeq={scroll.highlightedTurnSeq}
+        showJumpLatest={scroll.showJumpLatest}
+        onScroll={scroll.handleScroll}
+        onUserScrollInterrupt={scroll.handleUserScrollInterrupt}
         onOpenFileLink={handleOpenFileLink}
-        onSelectRewindTarget={handleSelectRewindTarget}
-        onForkFrom={handleForkFromSeq}
-        onJumpToTurn={jumpToTurn}
-        onJumpTop={jumpToTop}
-        onJumpBottom={handleJumpBottom}
+        onSelectRewindTarget={cb.handleSelectRewindTarget}
+        onForkFrom={cb.handleForkFromSeq}
+        onJumpToTurn={scroll.jumpToTurn}
+        onJumpTop={scroll.jumpToTop}
+        onJumpBottom={cb.handleJumpBottom}
       />
 
       <SessionComposerContainer
@@ -843,32 +569,32 @@ function SessionChatViewInner({
         effectiveErrorMsg={effectiveErrorMsg}
         effectiveErrorAt={effectiveErrorAt}
         dismissBusy={dismissBusy}
-        abortBusy={abortBusy}
+        abortBusy={act.abortBusy}
         pendingInteractions={pendingInteractions}
-        submittingInteractionId={submittingInteractionId}
+        submittingInteractionId={act.submittingInteractionId}
         promptQueue={promptQueue}
-        queueBusyIds={queueBusyIds}
-        queueActionsDisabled={queueActionsDisabled}
-        queueDisabledReason={queueDisabledReason}
-        configBusy={configBusy}
-        takeoverBusy={takeoverBusy}
-        sending={sending}
-        rewindBusy={rewindBusy}
+        queueBusyIds={act.queueBusyIds}
+        queueActionsDisabled={act.queueActionsDisabled}
+        queueDisabledReason={act.queueDisabledReason}
+        configBusy={act.configBusy}
+        takeoverBusy={act.takeoverBusy}
+        sending={act.sending}
+        rewindBusy={act.rewindBusy}
         err={err}
-        ctrlNotice={ctrlNotice}
+        ctrlNotice={act.ctrlNotice}
         pendingRewind={pendingRewind}
-        undoRestoreCheckpointId={undoRestoreCheckpointId}
+        undoRestoreCheckpointId={act.undoRestoreCheckpointId}
         slashCommands={mergedSlashCommands}
         supportsImages={supportsImages}
         supportsFileContext={supportsFileContext}
         supportsSlashCommands={supportsSlashCommands}
         allowDollarSkill={allowDollarSkill}
-        machineOffline={machineOffline}
+        machineOffline={act.machineOffline}
         attachmentsDisabled={attachmentsDisabled}
         composerDisabled={composerDisabled}
         composerPlaceholder={composerPlaceholder}
         hasCustomSendPrompt={Boolean(onCustomSendPrompt)}
-        customSendAllowsAttachments={customSendAllowsAttachments}
+        customSendAllowsAttachments={act.customSendAllowsAttachments}
         pendingExternalFile={pendingExternalFile}
         onConsumeExternalFile={onConsumeExternalFile}
         onExecuteControlSlashCommand={onCustomSendPrompt ? undefined : executeControlSlashCommand}
@@ -878,68 +604,41 @@ function SessionChatViewInner({
         attachedFilesRef={composerAttachedFilesRef}
         textareaRef={composerTextareaRef}
         onError={setErr}
-        onClearError={handleClearErr}
-        onDismissCtrlNotice={handleDismissCtrlNotice}
-        onCancelPendingRewind={handleCancelPendingRewind}
-        onUndoWorkspaceRestore={handleUndoWorkspaceRestore}
-        onDismissUndoRestore={handleDismissUndoRestore}
-        onDismissError={handleDismissErrorStable}
-        onAbort={handleAbort}
-        onRespondInteraction={handleRespondInteractionStable}
-        onInsertQueuedPrompt={handleInsertQueuedPromptStable}
-        onCancelQueuedPrompt={handleCancelQueuedPromptStable}
-        onUpdateConfig={handleUpdateConfigStable}
-        onTakeoverNative={handleTakeoverNativeStable}
-        onSendPrompt={handleSendPromptStable}
+        onClearError={cb.handleClearErr}
+        onDismissCtrlNotice={cb.handleDismissCtrlNotice}
+        onCancelPendingRewind={cb.handleCancelPendingRewind}
+        onUndoWorkspaceRestore={cb.handleUndoWorkspaceRestore}
+        onDismissUndoRestore={cb.handleDismissUndoRestore}
+        onDismissError={cb.handleDismissErrorStable}
+        onAbort={cb.handleAbort}
+        onRespondInteraction={cb.handleRespondInteractionStable}
+        onInsertQueuedPrompt={cb.handleInsertQueuedPromptStable}
+        onCancelQueuedPrompt={cb.handleCancelQueuedPromptStable}
+        onUpdateConfig={cb.handleUpdateConfigStable}
+        onTakeoverNative={cb.handleTakeoverNativeStable}
+        onSendPrompt={cb.handleSendPromptStable}
       />
 
-      {fileModal && (
-        <FileViewerModal
-          client={client}
-          vault={vault}
-          machine={machine}
-          machineId={session.machine_id}
-          projectPath={session.project_path}
-          initialPath={fileModal.path}
-          highlightStart={"startLine" in fileModal ? fileModal.startLine : undefined}
-          highlightEnd={"endLine" in fileModal ? fileModal.endLine : undefined}
-          onRequestUnlock={onRequestUnlock}
-          onClose={() => setFileModal(null)}
-        />
-      )}
-      {fileLinkCandidates && (
-        <FileLinkCandidatesModal
-          state={fileLinkCandidates}
-          onSelect={handleSelectFileLinkCandidate}
-          onClose={() => setFileLinkCandidates(null)}
-        />
-      )}
-      {showDiff && (
-        <GitDiffModal
-          client={client}
-          machineId={session.machine_id}
-          projectPath={session.project_path}
-          onClose={() => setShowDiff(false)}
-        />
-      )}
-      {rewindTarget && (
-        <RewindSessionModal
-          client={client}
-          session={session}
-          targetMessage={rewindTarget}
-          subsequentCount={Math.max(
-            0,
-            messages.length - 1 - messages.findIndex((m) => m.seq === rewindTarget.seq)
-          )}
-          submitting={rewindBusy}
-          errorMsg={rewindErr}
-          onClose={() => {
-            setRewindErr("");
-            setRewindTarget(null);
-          }}
-          onConfirm={(opts) => void confirmRewind(opts)}
-        />
-      )}
+      <SessionChatModals
+        client={client}
+        vault={vault}
+        machine={machine}
+        session={session}
+        messages={messages}
+        fileModal={fileModal}
+        fileLinkCandidates={fileLinkCandidates}
+        showDiff={showDiff}
+        rewindTarget={act.rewindTarget}
+        rewindBusy={act.rewindBusy}
+        rewindErr={act.rewindErr}
+        onRequestUnlock={onRequestUnlock}
+        onCloseFileModal={() => setFileModal(null)}
+        onSelectFileLinkCandidate={handleSelectFileLinkCandidate}
+        onCloseFileLinkCandidates={() => setFileLinkCandidates(null)}
+        onCloseDiff={() => setShowDiff(false)}
+        onCloseRewind={cb.handleCloseRewindModal}
+        onConfirmRewind={(opts) => void act.confirmRewind(opts)}
+      />
     </div>
   );
 }

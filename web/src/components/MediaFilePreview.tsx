@@ -8,7 +8,7 @@ import {
   triggerBlobDownload,
   type MediaPreviewKind,
 } from "../utils/mediaPreview.js";
-import { runtimeMemoryCache } from "../cache/memoryCache.js";
+import { fileBlobCache } from "../cache/fileBlobCache.js";
 import { DEFAULT_LOCALE, translate, useTranslation, type Locale } from "../i18n/index.js";
 
 export type ImageZoomMode = "fit" | "actual";
@@ -339,7 +339,7 @@ export function MediaFilePreview({
       if (!cachedBlobUrl) {
         return;
       }
-      return runtimeMemoryCache.pinBlobUrl(cachedBlobUrl, machineId);
+      return fileBlobCache.pinBlobUrl(cachedBlobUrl, machineId);
     }
 
     setLocalBlobUrl(null);

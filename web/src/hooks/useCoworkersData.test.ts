@@ -11,12 +11,9 @@ import {
   type WorkroomMessage,
   type WorkroomSummary,
 } from "@hydra/protocol";
-import {
-  clearAllRuntimeMemoryCaches,
-  clearMachineRuntimeMemoryCaches,
-  runtimeMemoryCache,
-} from "../cache/memoryCache.js";
-import { buildMemberSessionSummary } from "../components/coworkers/coworkersState.js";
+import { captureCacheEpoch, clearAllRuntimeMemoryCaches, clearMachineRuntimeMemoryCaches } from "../cache/cacheLifecycle.js";
+import { workroomCache } from "../cache/workroomCache.js";
+import { buildMemberSessionSummary } from "../lib/workroomState.js";
 import {
   computeMergedHasMore,
   mergeOlderWorkroomMessages,
@@ -803,7 +800,7 @@ describe("PR-2 after_msg_id delta sync (all 4 branches + dual epoch check), M13 
     expect(getWorkroom).toHaveBeenCalledTimes(2);
     expect(h.getState().messages.map((m) => m.id)).toEqual([200, 201]);
     expect(h.getState().hasMore).toBe(true);
-    expect(runtimeMemoryCache.getWorkroom("m1", "wr-1")?.messages.map((m) => m.id)).toEqual([
+    expect(workroomCache.getWorkroom("m1", "wr-1")?.messages.map((m) => m.id)).toEqual([
       200, 201,
     ]);
   });
@@ -898,10 +895,10 @@ describe("PR-2 after_msg_id delta sync (all 4 branches + dual epoch check), M13 
         messages: [msg],
       })
     ).toBe(false);
-    expect(runtimeMemoryCache.getWorkroom("m1", "wr-2")).toBeUndefined();
+    expect(workroomCache.getWorkroom("m1", "wr-2")).toBeUndefined();
 
     // Persists snapshot when epoch is current
-    const epoch = runtimeMemoryCache.captureEpoch("m1");
+    const epoch = captureCacheEpoch("m1");
     expect(
       saveWorkroomSnapshotToCache({
         machineId: "m1",
@@ -913,7 +910,7 @@ describe("PR-2 after_msg_id delta sync (all 4 branches + dual epoch check), M13 
         cacheEpoch: epoch,
       })
     ).toBe(true);
-    const cached = runtimeMemoryCache.getWorkroom("m1", "wr-1");
+    const cached = workroomCache.getWorkroom("m1", "wr-1");
     expect(cached?.messages.map((m) => m.id)).toEqual([15]);
     expect(cached?.appliedEpochMsgId).toBe(12);
     expect(cached?.appliedEpochCount).toBe(2);
@@ -931,7 +928,7 @@ describe("PR-2 after_msg_id delta sync (all 4 branches + dual epoch check), M13 
         cacheEpoch: epoch,
       })
     ).toBe(false);
-    expect(runtimeMemoryCache.getWorkroom("m1", "wr-1")).toBeUndefined();
+    expect(workroomCache.getWorkroom("m1", "wr-1")).toBeUndefined();
   });
 
   it("upsertDraftJobInList sorts active/failed jobs newest-first and removes completed/cancelled/removed", () => {

@@ -18,10 +18,11 @@ import {
   mergePostMessageWorkroomSnapshot,
   mergeWorkroomInList,
   mergeWorkroomSummary,
-} from "../components/coworkers/coworkersState.js";
+} from "../lib/workroomState.js";
 import { groupWorkroomsByAttention } from "../components/coworkers/coworkerUtils.js";
 import { countNeedsBossWorkrooms } from "./useCoworkerNotifications.js";
-import { runtimeMemoryCache } from "../cache/memoryCache.js";
+import { captureCacheEpoch, isCacheEpochCurrent } from "../cache/cacheLifecycle.js";
+import { workroomCache } from "../cache/workroomCache.js";
 import {
   pickDefaultWorkroomId,
   resolveWorkroomEffectLoad,
@@ -88,7 +89,7 @@ export function useCoworkersData({
   const resolvedInitialRoomId = useMemo(() => {
     if (initialSelectedWorkroomId !== undefined) return initialSelectedWorkroomId;
     const remembered = activeMachineId
-      ? runtimeMemoryCache.getLastSelectedWorkroom(activeMachineId)
+      ? workroomCache.getLastSelectedWorkroom(activeMachineId)
       : null;
     if (seedWorkrooms && seedWorkrooms.length > 0) {
       return pickDefaultWorkroomId(remembered, seedWorkrooms);
@@ -100,7 +101,7 @@ export function useCoworkersData({
 
   const initialCachedRoom =
     !initialMessages && activeMachineId && resolvedInitialRoomId
-      ? runtimeMemoryCache.getWorkroom(activeMachineId, resolvedInitialRoomId)
+      ? workroomCache.getWorkroom(activeMachineId, resolvedInitialRoomId)
       : undefined;
 
   const [workrooms, setWorkrooms] = useState<WorkroomSummary[]>(seedWorkrooms ?? []);
@@ -113,7 +114,7 @@ export function useCoworkersData({
     initialKnownScopes ?? []
   );
   const [templates, setTemplates] = useState<CoworkerTemplate[]>(() =>
-    activeMachineId ? (runtimeMemoryCache.getCoworkerTemplates(activeMachineId) ?? []) : []
+    activeMachineId ? (workroomCache.getCoworkerTemplates(activeMachineId) ?? []) : []
   );
   const [draftJobs, setDraftJobs] = useState<CoworkerDraftJob[]>([]);
   const [loading, setLoading] = useState(
@@ -322,12 +323,12 @@ export function useCoworkersData({
       if (!activeMachineId || !isOnline || !scopeRoot) {
         return { ok: false, scopeRoot, foundCount: 0, error: "Machine offline or empty path" };
       }
-      const cacheEpoch = runtimeMemoryCache.captureEpoch(activeMachineId);
+      const cacheEpoch = captureCacheEpoch(activeMachineId);
       try {
         const resp = await client.listCoworkers(activeMachineId, { scope_root: scopeRoot });
         if (
           unmountedRef.current ||
-          !runtimeMemoryCache.isEpochCurrent(activeMachineId, cacheEpoch)
+          !isCacheEpochCurrent(activeMachineId, cacheEpoch)
         ) {
           return { ok: false, scopeRoot, foundCount: 0 };
         }
@@ -373,21 +374,21 @@ export function useCoworkersData({
   // M13: Lazy-load recruit templates once per machine on modal open & keep in RAM cache.
   const loadTemplatesOnDemand = useCallback(async () => {
     if (!activeMachineId || !isOnline) return;
-    const cached = runtimeMemoryCache.getCoworkerTemplates(activeMachineId);
+    const cached = workroomCache.getCoworkerTemplates(activeMachineId);
     if (cached && cached.length > 0) {
       setTemplates(cached);
       return;
     }
     if (templatesLoadingRef.current) return;
     templatesLoadingRef.current = true;
-    const cacheEpoch = runtimeMemoryCache.captureEpoch(activeMachineId);
+    const cacheEpoch = captureCacheEpoch(activeMachineId);
     try {
       const resp = await client.listCoworkers(activeMachineId, { include_templates: true });
-      if (unmountedRef.current || !runtimeMemoryCache.isEpochCurrent(activeMachineId, cacheEpoch)) {
+      if (unmountedRef.current || !isCacheEpochCurrent(activeMachineId, cacheEpoch)) {
         return;
       }
       if (!resp.error && resp.payload?.templates) {
-        runtimeMemoryCache.setCoworkerTemplates(activeMachineId, resp.payload.templates);
+        workroomCache.setCoworkerTemplates(activeMachineId, resp.payload.templates);
         setTemplates(resp.payload.templates);
       }
     } catch {
@@ -570,7 +571,7 @@ export function useCoworkersData({
   // Remember last selected workroom per machine in RAM-only cache (cleared on logout/revoke).
   useEffect(() => {
     if (activeMachineId && selectedWorkroomId) {
-      runtimeMemoryCache.setLastSelectedWorkroom(activeMachineId, selectedWorkroomId);
+      workroomCache.setLastSelectedWorkroom(activeMachineId, selectedWorkroomId);
     }
   }, [activeMachineId, selectedWorkroomId]);
 
@@ -578,7 +579,7 @@ export function useCoworkersData({
   // so returning is 0ms, while strictly skipping write-back if logout / 401 / machine revocation
   // advanced the cache clear epoch ([C2-1]).
   useEffect(() => {
-    const mountEpoch = runtimeMemoryCache.captureEpoch(activeMachineId);
+    const mountEpoch = captureCacheEpoch(activeMachineId);
     return () => {
       const curRoomId = selectedWorkroomIdRef.current;
       saveWorkroomSnapshotToCache({
@@ -705,7 +706,7 @@ export function useCoworkersData({
   const handleWorkroomUpdated = useCallback(
     (updated: WorkroomSummary) => {
       workroomsInitializedForMachineRef.current = activeMachineId;
-      runtimeMemoryCache.applyWorkroomUpdatedEvent(activeMachineId, updated);
+      workroomCache.applyWorkroomUpdatedEvent(activeMachineId, updated);
       setWorkrooms((prev) => mergeWorkroomInList(prev, updated));
       if (selectedWorkroomIdRef.current === updated.id) {
         setSelectedWorkroomDetail((prev) =>
@@ -729,7 +730,7 @@ export function useCoworkersData({
           resp.message.room_id,
           resp.message.id
         );
-        runtimeMemoryCache.applyWorkroomMessageEvent(
+        workroomCache.applyWorkroomMessageEvent(
           activeMachineId,
           resp.message.room_id,
           resp.message
@@ -741,7 +742,7 @@ export function useCoworkersData({
       if (resp.workroom) {
         const incoming = resp.workroom;
         workroomsInitializedForMachineRef.current = activeMachineId;
-        runtimeMemoryCache.applyWorkroomUpdatedEvent(activeMachineId, incoming);
+        workroomCache.applyWorkroomUpdatedEvent(activeMachineId, incoming);
         setWorkrooms((prev) => {
           const existing = prev.find((r) => r.id === incoming.id);
           return mergeWorkroomInList(
@@ -777,7 +778,7 @@ export function useCoworkersData({
       const initMsgs = resp.initial_message ? [resp.initial_message] : [];
       setMessages(initMsgs);
       setHasMoreMessages(false);
-      runtimeMemoryCache.setLastSelectedWorkroom(activeMachineId, resp.workroom.id);
+      workroomCache.setLastSelectedWorkroom(activeMachineId, resp.workroom.id);
       saveWorkroomSnapshotToCache({
         machineId: activeMachineId,
         roomId: resp.workroom.id,
@@ -817,7 +818,7 @@ export function useCoworkersData({
         setRoomActionErr("");
 
         const cached = activeMachineId
-          ? runtimeMemoryCache.getWorkroom(activeMachineId, roomId)
+          ? workroomCache.getWorkroom(activeMachineId, roomId)
           : undefined;
         if (cached) {
           // Cache hit: render in 0ms without clearing messages or flashing loadingRoom,
@@ -842,7 +843,7 @@ export function useCoworkersData({
         }
       }
       if (activeMachineId) {
-        runtimeMemoryCache.setLastSelectedWorkroom(activeMachineId, roomId);
+        workroomCache.setLastSelectedWorkroom(activeMachineId, roomId);
       }
       setSelectedWorkroomId(roomId);
     },

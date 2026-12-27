@@ -10,7 +10,8 @@ import {
   type WireFrame,
 } from "@hydra/protocol";
 import { IDLE_ABORT_STATE, beginAbortState, type AbortState } from "../../utils/abortControl.js";
-import { clearAllRuntimeMemoryCaches, runtimeMemoryCache } from "../../cache/memoryCache.js";
+import { clearAllRuntimeMemoryCaches } from "../../cache/cacheLifecycle.js";
+import { sessionMessagesCache } from "../../cache/sessionMessagesCache.js";
 import {
   computeAutoMarkReadSeq,
   initialConfigFromSummary,
@@ -1024,7 +1025,7 @@ describe("useSessionLiveSync", () => {
       { seq: 2, role: "assistant", markdown: "Hi", timestamp: 11, origin: "local" },
       { seq: 3, role: "user", markdown: "Rewind target", timestamp: 12, origin: "remote" },
     ];
-    runtimeMemoryCache.setSessionMessages("m-1:agy:sess-cached", initialMsgs, "m-1");
+    sessionMessagesCache.setSessionMessages("m-1:agy:sess-cached", initialMsgs, "m-1");
 
     const rewoundMsgs: ContentMessage[] = [initialMsgs[0]!];
     const readDeferred = createDeferred<MockRpcResponse>();
@@ -1058,7 +1059,7 @@ describe("useSessionLiveSync", () => {
 
     state = renderHook(params);
     expect(state.messages).toEqual(rewoundMsgs);
-    expect(runtimeMemoryCache.getSessionMessages("m-1:agy:sess-cached")?.messages).toEqual(
+    expect(sessionMessagesCache.getSessionMessages("m-1:agy:sess-cached")?.messages).toEqual(
       rewoundMsgs
     );
   });

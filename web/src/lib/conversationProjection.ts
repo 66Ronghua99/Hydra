@@ -23,6 +23,24 @@ export interface LiveProjectionError {
   at?: number;
 }
 
+/**
+ * Reserved extensible rich block shape for future multi-modal / structured conversation items
+ * (strictly additive; zero behavioral change to existing Markdown projection).
+ */
+export interface ContentBlock {
+  type: string;
+  text?: string;
+  data?: Record<string, unknown>;
+}
+
+/**
+ * Reserved extensible projected message item shape (superset of `ContentMessage`).
+ */
+export interface ProjectedMessageItem extends ContentMessage {
+  contentBlocks?: ContentBlock[];
+  author?: string;
+}
+
 export interface LiveProjectionState {
   liveRevision: number;
   hasLiveStatus: boolean;
@@ -673,7 +691,7 @@ export function isSegmentActivelyStreaming(
  * strictly after the last non-pending user message in `messages`.
  */
 export function hasPersistedTurnAssistantMessage(
-  messages: readonly ContentMessage[],
+  messages: readonly ProjectedMessageItem[],
   turnBaseSeq: number,
   turnId?: string
 ): boolean {
@@ -720,7 +738,7 @@ export function hasPersistedTurnAssistantMessage(
  *   persisted assistant message for that turn (preventing duplication once transcript catches up).
  */
 export function selectDisplayTail(
-  messages: readonly ContentMessage[],
+  messages: readonly ProjectedMessageItem[],
   state: LiveProjectionState
 ): LiveSegment[] {
   if (state.status === "running" || state.status === "waiting_input") {

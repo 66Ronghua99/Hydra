@@ -1,133 +1,28 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import type { MachineInfo, SessionSummary } from "@hydra/protocol";
 import {
   MOBILE_BACK_PRIORITY,
   useMobileBackLayer,
 } from "../components/mobile/MobileBackStackContext.js";
+import { useNavigationStore } from "../stores/navigationStore.js";
 import { sessionCompositeKey } from "../views/sorting.js";
 import {
-  closeProjectNav,
-  closeSessionNav,
-  computeNextNavAfterMachineRevoked,
-  initialNavState,
-  openProjectNav,
-  openSessionNav,
-  parseNavFromHash,
   serializeNavToHash,
-  toggleProjectExpandedNav,
   type MainSection,
   type ReturnTarget,
   type WorkspaceNavState,
 } from "../views/workspaceState.js";
 
-export const MAX_MOBILE_KEEP_ALIVE_SESSIONS = 2;
-
-export function reconcileMobileKeepAliveSessions(
-  prevKeys: ReadonlyArray<string>,
-  activeSessionKey: string | null,
-  maxCached = MAX_MOBILE_KEEP_ALIVE_SESSIONS
-): string[] {
-  const cap = Math.max(1, maxCached);
-  const next = prevKeys.filter((k) => k && k !== activeSessionKey);
-  if (activeSessionKey) {
-    next.push(activeSessionKey);
-  }
-  while (next.length > cap) {
-    next.shift();
-  }
-  if (next.length === prevKeys.length && next.every((k, i) => k === prevKeys[i])) {
-    return prevKeys as string[];
-  }
-  return next;
-}
-
-export function pruneMobileKeepAliveSessions(
-  prevKeys: ReadonlyArray<string>,
-  validMachineIds: ReadonlySet<string>
-): string[] {
-  const next = prevKeys.filter((key) => {
-    const idx = key.indexOf(":");
-    const machineId = idx > 0 ? key.slice(0, idx) : "";
-    return Boolean(machineId) && validMachineIds.has(machineId);
-  });
-  return next.length === prevKeys.length ? (prevKeys as string[]) : next;
-}
-
-export function pruneMobileKeepAliveSnapshotsByPredicate(
-  prev: Record<string, SessionSummary>,
-  keep: (key: string, summary: SessionSummary) => boolean
-): Record<string, SessionSummary> {
-  let changed = false;
-  const next: Record<string, SessionSummary> = {};
-  for (const [key, summary] of Object.entries(prev)) {
-    if (keep(key, summary)) {
-      next[key] = summary;
-    } else {
-      changed = true;
-    }
-  }
-  return changed ? next : prev;
-}
-
-export function pruneMobileKeepAliveSnapshotsForValidMachines(
-  prev: Record<string, SessionSummary>,
-  validMachineIds: ReadonlySet<string>
-): Record<string, SessionSummary> {
-  return pruneMobileKeepAliveSnapshotsByPredicate(prev, (_key, summary) =>
-    validMachineIds.has(summary.machine_id)
-  );
-}
-
-export function pruneMobileKeepAliveSnapshotsForRevokedMachine(
-  prev: Record<string, SessionSummary>,
-  revokedMachineId: string
-): Record<string, SessionSummary> {
-  return pruneMobileKeepAliveSnapshotsByPredicate(
-    prev,
-    (_key, summary) => summary.machine_id !== revokedMachineId
-  );
-}
-
-export function reconcileMobileKeepAliveSnapshots(
-  prev: Record<string, SessionSummary>,
-  keepKeys: ReadonlyArray<string>,
-  activeKey: string | null,
-  activeSession: SessionSummary | null
-): Record<string, SessionSummary> {
-  const keepSet = new Set(keepKeys);
-  if (activeKey && activeSession) {
-    keepSet.add(activeKey);
-  }
-  const pruned = pruneMobileKeepAliveSnapshotsByPredicate(prev, (key) => keepSet.has(key));
-  if (activeKey && activeSession && pruned[activeKey] !== activeSession) {
-    return { ...pruned, [activeKey]: activeSession };
-  }
-  return pruned;
-}
-
-export function rebindMobileKeepAliveSnapshots(
-  prev: Record<string, SessionSummary>,
-  oldSessionKey: string,
-  newSessionKey: string,
-  nextSummary: SessionSummary
-): Record<string, SessionSummary> {
-  if (!(oldSessionKey in prev)) return prev;
-  const next = { ...prev, [newSessionKey]: nextSummary };
-  delete next[oldSessionKey];
-  return next;
-}
-
-export function renameMobileKeepAliveSnapshot(
-  prev: Record<string, SessionSummary>,
-  sessionKey: string,
-  nextTitle?: string,
-  summary?: SessionSummary
-): Record<string, SessionSummary> {
-  const existing = prev[sessionKey];
-  if (!existing) return prev;
-  const updated = summary ?? (nextTitle ? { ...existing, title: nextTitle } : existing);
-  return updated === existing ? prev : { ...prev, [sessionKey]: updated };
-}
+export {
+  MAX_MOBILE_KEEP_ALIVE_SESSIONS,
+  pruneMobileKeepAliveSessions,
+  pruneMobileKeepAliveSnapshotsForRevokedMachine,
+  pruneMobileKeepAliveSnapshotsForValidMachines,
+  rebindMobileKeepAliveSnapshots,
+  reconcileMobileKeepAliveSessions,
+  reconcileMobileKeepAliveSnapshots,
+  renameMobileKeepAliveSnapshot,
+} from "../stores/navigationStore.js";
 
 export function computeMobileStructuralKey(nav: WorkspaceNavState): string {
   return [
@@ -179,7 +74,6 @@ export interface UseAppNavigationResult {
   coworkersMobileImmersive: boolean;
   setCoworkersMobileImmersive: (immersive: boolean) => void;
   mainScrollRef: React.RefObject<HTMLDivElement | null>;
-  saveCurrentScroll: () => void;
   selectMachine: (machineId: string) => void;
   toggleExpandProject: (machineId: string, projectId: string) => void;
   openProject: (machineId: string, projectId: string) => void;
@@ -190,7 +84,6 @@ export interface UseAppNavigationResult {
   selectSession: (session: SessionSummary, source: ReturnTarget) => void;
   backFromSession: () => void;
   openTasksForMachine: (machineId: string) => void;
-  pruneForValidMachines: (validIds: ReadonlySet<string>) => void;
   pruneForRevokedMachine: (
     revokedId: string,
     remainingMachines: ReadonlyArray<Pick<MachineInfo, "machine_id" | "online">>
@@ -205,7 +98,6 @@ export interface UseAppNavigationResult {
     nextTitle?: string,
     summary?: SessionSummary
   ) => void;
-  patchFallbackSession: (updater: (prev: SessionSummary) => SessionSummary) => void;
   resetNavigationState: () => void;
 }
 
@@ -214,20 +106,12 @@ export function useAppNavigation({
   machines,
   allSessions,
 }: UseAppNavigationParams): UseAppNavigationResult {
-  const [nav, setNav] = useState<WorkspaceNavState>(() =>
-    typeof window !== "undefined" ? parseNavFromHash(window.location.hash) : initialNavState()
-  );
-  const [fallbackActiveSession, setFallbackActiveSession] = useState<SessionSummary | null>(null);
-  const [mountedMobileSections, setMountedMobileSections] = useState<MainSection[]>(() => [
-    nav.section,
-  ]);
-  const [mobileKeepAliveSessionKeys, setMobileKeepAliveSessionKeys] = useState<string[]>(() =>
-    nav.activeSessionKey ? [nav.activeSessionKey] : []
-  );
-  const [mobileKeepAliveSnapshots, setMobileKeepAliveSnapshots] = useState<
-    Record<string, SessionSummary>
-  >({});
-  const [coworkersMobileImmersive, setCoworkersMobileImmersive] = useState(false);
+  const nav = useNavigationStore((s) => s.nav);
+  const fallbackActiveSession = useNavigationStore((s) => s.fallbackActiveSession);
+  const mountedMobileSections = useNavigationStore((s) => s.mountedMobileSections);
+  const mobileKeepAliveSessionKeys = useNavigationStore((s) => s.mobileKeepAliveSessionKeys);
+  const mobileKeepAliveSnapshots = useNavigationStore((s) => s.mobileKeepAliveSnapshots);
+  const coworkersMobileImmersive = useNavigationStore((s) => s.coworkersMobileImmersive);
 
   const mainScrollRef = useRef<HTMLDivElement | null>(null);
   const savedScrollTopRef = useRef<Record<string, number>>({});
@@ -235,8 +119,6 @@ export function useAppNavigation({
 
   // Sync mobile navigation state to URL hash using replaceState ONLY (never pushState),
   // preserving window.history.state (including __hydraMobileDepth).
-  // Hierarchical Back navigation is owned exclusively by MobileBackStackProvider, so
-  // pressing Back on mobile NEVER reverts selectedMachineId or jumps to stale tabs.
   useEffect(() => {
     if (typeof window === "undefined" || isDesktop) return;
     const nextHash = serializeNavToHash(nav);
@@ -277,36 +159,17 @@ export function useAppNavigation({
     return mobileKeepAliveSnapshots[nav.activeSessionKey] ?? null;
   }, [allSessions, nav.activeSessionKey, fallbackActiveSession, mobileKeepAliveSnapshots]);
 
-  // Track visited mobile top-level sections for lazy-mount + hidden Keep-Alive.
   useEffect(() => {
     if (isDesktop) return;
-    setMountedMobileSections((prev) =>
-      prev.includes(nav.section) ? prev : [...prev, nav.section]
-    );
+    useNavigationStore.getState().syncMountedSection(nav.section);
   }, [isDesktop, nav.section]);
 
-  // Track recent mobile sessions (LRU cap = MAX_MOBILE_KEEP_ALIVE_SESSIONS) so returning
-  // to a recently opened chat renders in 0ms without remounting or refetching.
   useEffect(() => {
     if (isDesktop) return;
     const activeKey = syncedActiveSession ? sessionCompositeKey(syncedActiveSession) : null;
-    setMobileKeepAliveSessionKeys((prev) => reconcileMobileKeepAliveSessions(prev, activeKey));
+    useNavigationStore.getState().syncKeepAliveSession(activeKey, syncedActiveSession);
   }, [isDesktop, syncedActiveSession]);
 
-  useEffect(() => {
-    if (isDesktop) return;
-    const activeKey = syncedActiveSession ? sessionCompositeKey(syncedActiveSession) : null;
-    setMobileKeepAliveSnapshots((prev) =>
-      reconcileMobileKeepAliveSnapshots(
-        prev,
-        mobileKeepAliveSessionKeys,
-        activeKey,
-        syncedActiveSession
-      )
-    );
-  }, [isDesktop, mobileKeepAliveSessionKeys, syncedActiveSession]);
-
-  // Preserve & restore scroll positions on mobile when navigating between lists and SessionChatView.
   const currentMainViewKey = computeMobileMainViewKey(
     nav,
     activeMachineId,
@@ -333,66 +196,57 @@ export function useAppNavigation({
     });
   }, [currentMainViewKey, isDesktop]);
 
+  const setCoworkersMobileImmersive = useCallback((v: boolean) => {
+    useNavigationStore.getState().setCoworkersMobileImmersive(v);
+  }, []);
+
   const selectMachine = useCallback((id: string) => {
-    setCoworkersMobileImmersive(false);
-    setNav((prev) => ({
-      ...prev,
-      selectedMachineId: id,
-      focusedProject:
-        prev.focusedProject && prev.focusedProject.machineId !== id
-          ? null
-          : prev.focusedProject,
-      activeSessionKey:
-        prev.activeSessionKey && !prev.activeSessionKey.startsWith(`${id}:`)
-          ? null
-          : prev.activeSessionKey,
-    }));
+    useNavigationStore.getState().selectMachine(id);
   }, []);
 
   const toggleExpandProject = useCallback((machineId: string, projectId: string) => {
-    setNav((prev) => toggleProjectExpandedNav(prev, machineId, projectId));
+    useNavigationStore.getState().toggleExpandProject(machineId, projectId);
   }, []);
 
   const openProject = useCallback(
     (machineId: string, projectId: string) => {
       saveCurrentScroll();
-      setNav((prev) => openProjectNav(prev, machineId, projectId));
+      useNavigationStore.getState().openProject(machineId, projectId);
     },
     [saveCurrentScroll]
   );
 
   const closeProject = useCallback(() => {
     saveCurrentScroll();
-    setNav((prev) => closeProjectNav(prev));
+    useNavigationStore.getState().closeProject();
   }, [saveCurrentScroll]);
 
   const setSection = useCallback(
     (section: MainSection) => {
       saveCurrentScroll();
-      setNav((prev) => ({ ...prev, section }));
+      useNavigationStore.getState().setSection(section);
     },
     [saveCurrentScroll]
   );
 
   const setAgentFilter = useCallback((agent: string) => {
-    setNav((prev) => ({ ...prev, agentFilter: agent }));
+    useNavigationStore.getState().setAgentFilter(agent);
   }, []);
 
   const toggleShowAutomated = useCallback(() => {
-    setNav((prev) => ({ ...prev, showAutomated: !prev.showAutomated }));
+    useNavigationStore.getState().toggleShowAutomated();
   }, []);
 
   const selectSession = useCallback(
     (s: SessionSummary, source: ReturnTarget) => {
       saveCurrentScroll();
-      setFallbackActiveSession(s);
-      setNav((prev) => openSessionNav(prev, s, source));
+      useNavigationStore.getState().selectSession(s, source);
     },
     [saveCurrentScroll]
   );
 
   const backFromSession = useCallback(() => {
-    setNav((prev) => closeSessionNav(prev));
+    useNavigationStore.getState().backFromSession();
   }, []);
 
   const hasFocusedProjectLayer =
@@ -418,93 +272,37 @@ export function useAppNavigation({
   const openTasksForMachine = useCallback(
     (machineId: string) => {
       saveCurrentScroll();
-      setFallbackActiveSession(null);
-      setNav((prev) => ({
-        ...prev,
-        selectedMachineId: machineId,
-        focusedProject:
-          prev.focusedProject && prev.focusedProject.machineId !== machineId
-            ? null
-            : prev.focusedProject,
-        activeSessionKey: null,
-        section: "tasks",
-      }));
+      useNavigationStore.getState().openTasksForMachine(machineId);
     },
     [saveCurrentScroll]
   );
-
-  const pruneForValidMachines = useCallback((validIds: ReadonlySet<string>) => {
-    setMobileKeepAliveSessionKeys((prev) => pruneMobileKeepAliveSessions(prev, validIds));
-    setMobileKeepAliveSnapshots((prev) =>
-      pruneMobileKeepAliveSnapshotsForValidMachines(prev, validIds)
-    );
-  }, []);
 
   const pruneForRevokedMachine = useCallback(
     (
       revokedId: string,
       remainingMachines: ReadonlyArray<Pick<MachineInfo, "machine_id" | "online">>
     ) => {
-      setMobileKeepAliveSessionKeys((prev) =>
-        prev.filter((key) => !key.startsWith(`${revokedId}:`))
-      );
-      setMobileKeepAliveSnapshots((prev) =>
-        pruneMobileKeepAliveSnapshotsForRevokedMachine(prev, revokedId)
-      );
-      setFallbackActiveSession((prev) =>
-        prev && prev.machine_id === revokedId ? null : prev
-      );
-      setNav((prev) => computeNextNavAfterMachineRevoked(prev, remainingMachines, revokedId));
+      useNavigationStore.getState().pruneForRevokedMachine(revokedId, remainingMachines);
     },
     []
   );
 
   const applySessionRebound = useCallback(
     (oldSessionKey: string, newSessionKey: string, nextSummary: SessionSummary) => {
-      setFallbackActiveSession((prev) =>
-        prev && sessionCompositeKey(prev) === oldSessionKey ? nextSummary : prev
-      );
-      setMobileKeepAliveSessionKeys((prev) =>
-        prev.map((k) => (k === oldSessionKey ? newSessionKey : k))
-      );
-      setMobileKeepAliveSnapshots((prev) =>
-        rebindMobileKeepAliveSnapshots(prev, oldSessionKey, newSessionKey, nextSummary)
-      );
-      setNav((prev) =>
-        prev.activeSessionKey === oldSessionKey ? { ...prev, activeSessionKey: newSessionKey } : prev
-      );
+      useNavigationStore.getState().applySessionRebound(oldSessionKey, newSessionKey, nextSummary);
     },
     []
   );
 
   const applySessionRenamed = useCallback(
     (sessionKey: string, nextTitle?: string, summary?: SessionSummary) => {
-      setFallbackActiveSession((prev) => {
-        if (summary) return summary;
-        if (!prev) return prev;
-        return nextTitle ? { ...prev, title: nextTitle } : prev;
-      });
-      setMobileKeepAliveSnapshots((prev) =>
-        renameMobileKeepAliveSnapshot(prev, sessionKey, nextTitle, summary)
-      );
-    },
-    []
-  );
-
-  const patchFallbackSession = useCallback(
-    (updater: (prev: SessionSummary) => SessionSummary) => {
-      setFallbackActiveSession((prev) => (prev ? updater(prev) : prev));
+      useNavigationStore.getState().applySessionRenamed(sessionKey, nextTitle, summary);
     },
     []
   );
 
   const resetNavigationState = useCallback(() => {
-    setFallbackActiveSession(null);
-    setMountedMobileSections(["inbox"]);
-    setMobileKeepAliveSessionKeys([]);
-    setMobileKeepAliveSnapshots({});
-    setCoworkersMobileImmersive(false);
-    setNav(initialNavState());
+    useNavigationStore.getState().resetNavigationState();
     savedScrollTopRef.current = {};
   }, []);
 
@@ -521,7 +319,6 @@ export function useAppNavigation({
     coworkersMobileImmersive,
     setCoworkersMobileImmersive,
     mainScrollRef,
-    saveCurrentScroll,
     selectMachine,
     toggleExpandProject,
     openProject,
@@ -532,11 +329,9 @@ export function useAppNavigation({
     selectSession,
     backFromSession,
     openTasksForMachine,
-    pruneForValidMachines,
     pruneForRevokedMachine,
     applySessionRebound,
     applySessionRenamed,
-    patchFallbackSession,
     resetNavigationState,
   };
 }

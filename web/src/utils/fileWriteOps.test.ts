@@ -14,7 +14,7 @@ import {
   renameWorkbenchFileTabs,
 } from "../workbench/workbenchState.js";
 import { detectEditorLanguage } from "../components/editor/CodeMirrorEditor.js";
-import { runtimeMemoryCache } from "../cache/memoryCache.js";
+import { fileBlobCache } from "../cache/fileBlobCache.js";
 import { buildFileTargetKey } from "./mediaPreview.js";
 
 describe("fileWriteOps", () => {
@@ -147,14 +147,14 @@ describe("fileWriteOps", () => {
     const k1 = buildFileTargetKey("m1", "/repo", "docs/a.md");
     const k2 = buildFileTargetKey("m1", "/repo", "docs/sub/b.md");
     const k3 = buildFileTargetKey("m1", "/repo", "src/index.ts");
-    runtimeMemoryCache.setFile(k1, { machineId: "m1", data: sampleTextFile });
-    runtimeMemoryCache.setFile(k2, { machineId: "m1", data: sampleTextFile });
-    runtimeMemoryCache.setFile(k3, { machineId: "m1", data: sampleTextFile });
-    runtimeMemoryCache.evictFilesByPrefix(buildFileTargetKey("m1", "/repo", "docs/"));
-    expect(runtimeMemoryCache.getFile(k1)).toBeUndefined();
-    expect(runtimeMemoryCache.getFile(k2)).toBeUndefined();
-    expect(runtimeMemoryCache.getFile(k3)).toBeDefined();
-    runtimeMemoryCache.evictFile(k3);
+    fileBlobCache.setFile(k1, { machineId: "m1", data: sampleTextFile });
+    fileBlobCache.setFile(k2, { machineId: "m1", data: sampleTextFile });
+    fileBlobCache.setFile(k3, { machineId: "m1", data: sampleTextFile });
+    fileBlobCache.evictFilesByPrefix(buildFileTargetKey("m1", "/repo", "docs/"));
+    expect(fileBlobCache.getFile(k1)).toBeUndefined();
+    expect(fileBlobCache.getFile(k2)).toBeUndefined();
+    expect(fileBlobCache.getFile(k3)).toBeDefined();
+    fileBlobCache.evictFile(k3);
   });
 
   it("detects CodeMirror languages for common file types", () => {

@@ -75,7 +75,7 @@ import { CoworkerMemoryPanels } from "./CoworkerMemoryPanels.js";
 import {
   applyMemberStatusToWorkroom,
   mergePostMessageWorkroomSnapshot,
-} from "./coworkersState.js";
+} from "../../lib/workroomState.js";
 
 function makeStubClient(): HydraClient {
   return {

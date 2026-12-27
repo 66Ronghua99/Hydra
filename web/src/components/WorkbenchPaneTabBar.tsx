@@ -1,596 +1,49 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeftRight,
-  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   Columns2,
   PanelRightClose,
   PanelRightOpen,
-  Server,
   X,
 } from "lucide-react";
 import type { MachineInfo, SessionSummary } from "@hydra/protocol";
 import type { PaneId, WorkbenchPaneState, WorkbenchTab } from "../workbench/types.js";
 import { Tooltip } from "./Tooltip.js";
-import { translate, useTranslation, type Locale, type MessageKey } from "../i18n/index.js";
+import { useTranslation } from "../i18n/index.js";
+import {
+  attachPopoverDismissListeners,
+  attachTabStripObservers,
+  buildWorkbenchTabTooltipData,
+  computeTabOverflowState,
+  EMPTY_OVERFLOW,
+  resolvePaneLabel,
+  resolveTabDisplayTitle,
+  scrollActiveTabIntoView,
+  scrollTabStripByDirection,
+  TAB_DRAG_MIME,
+  type ResizeObserverLike,
+  type TabDropIndicatorState,
+  type TabOverflowState,
+} from "./workbenchTabBarHelpers.js";
+import { WorkbenchAllTabsMenu, WorkbenchTabTooltipCard } from "./WorkbenchTabPopover.js";
 
-const PANE_LABEL_KEYS: Record<PaneId, MessageKey> = {
-  primary: "workbench.pane.primary",
-  secondary: "workbench.pane.secondary",
-};
-
-function resolvePaneLabel(paneId: PaneId, locale: Locale = "en"): string {
-  if (Object.hasOwn(PANE_LABEL_KEYS, paneId)) {
-    return translate(locale, PANE_LABEL_KEYS[paneId]);
-  }
-  return paneId;
-}
-
-export const TAB_DRAG_MIME = "application/x-hydra-tab";
-export const TAB_OVERFLOW_EPSILON = 1;
-
-export interface TabOverflowState {
-  hasOverflow: boolean;
-  canScrollLeft: boolean;
-  canScrollRight: boolean;
-}
-
-export type TabDropIndicatorState = {
-  paneId: PaneId;
-  index: number;
-  edge?: "split-right";
-};
-
-export interface WheelScrollTarget {
-  scrollLeft: number;
-  readonly scrollWidth: number;
-  readonly clientWidth: number;
-}
-
-export interface WheelLikeEvent {
-  deltaX: number;
-  deltaY: number;
-  deltaMode?: number;
-  ctrlKey?: boolean;
-  preventDefault: () => void;
-}
-
-const EMPTY_OVERFLOW: TabOverflowState = {
-  hasOverflow: false,
-  canScrollLeft: false,
-  canScrollRight: false,
-};
-
-export function computeTabOverflowState(metrics: {
-  scrollLeft: number;
-  scrollWidth: number;
-  clientWidth: number;
-}): TabOverflowState {
-  if (metrics.clientWidth <= 0) {
-    return EMPTY_OVERFLOW;
-  }
-  const maxScrollLeft = Math.max(0, metrics.scrollWidth - metrics.clientWidth);
-  if (maxScrollLeft <= TAB_OVERFLOW_EPSILON) {
-    return EMPTY_OVERFLOW;
-  }
-  return {
-    hasOverflow: true,
-    canScrollLeft: metrics.scrollLeft > TAB_OVERFLOW_EPSILON,
-    canScrollRight: metrics.scrollLeft < maxScrollLeft - TAB_OVERFLOW_EPSILON,
-  };
-}
-
-export function normalizeWheelDeltaY(
-  event: Pick<WheelLikeEvent, "deltaY" | "deltaMode">,
-  clientWidth: number
-): number {
-  const mode = event.deltaMode ?? 0;
-  if (mode === 1) {
-    return event.deltaY * 24;
-  }
-  if (mode === 2) {
-    return event.deltaY * Math.max(clientWidth, 100);
-  }
-  return event.deltaY;
-}
-
-export function handleTabStripWheelEvent(
-  el: WheelScrollTarget,
-  event: WheelLikeEvent
-): boolean {
-  if (event.ctrlKey) return false;
-  if (event.deltaY === 0 || event.deltaX !== 0) return false;
-  if (el.clientWidth <= 0) return false;
-
-  const maxScrollLeft = Math.max(0, el.scrollWidth - el.clientWidth);
-  if (maxScrollLeft <= TAB_OVERFLOW_EPSILON) return false;
-
-  const delta = normalizeWheelDeltaY(event, el.clientWidth);
-  if (delta === 0) return false;
-
-  const canScrollInDirection =
-    delta > 0
-      ? el.scrollLeft < maxScrollLeft - TAB_OVERFLOW_EPSILON
-      : el.scrollLeft > TAB_OVERFLOW_EPSILON;
-
-  if (!canScrollInDirection) return false;
-
-  const nextScrollLeft = Math.max(0, Math.min(maxScrollLeft, el.scrollLeft + delta));
-  el.scrollLeft = nextScrollLeft;
-  event.preventDefault();
-  return true;
-}
-
-export function computeTabScrollStep(clientWidth: number): number {
-  return Math.max(120, Math.round(clientWidth * 0.7));
-}
-
-export function scrollTabStripByDirection(
-  el: WheelScrollTarget & {
-    scrollBy?: (options: ScrollToOptions) => void;
-  },
-  direction: "left" | "right"
-): number {
-  const maxScrollLeft = Math.max(0, el.scrollWidth - el.clientWidth);
-  const step = computeTabScrollStep(el.clientWidth);
-  const delta = direction === "left" ? -step : step;
-  const target = Math.max(0, Math.min(maxScrollLeft, el.scrollLeft + delta));
-
-  if (typeof el.scrollBy === "function") {
-    try {
-      el.scrollBy({ left: delta, behavior: "smooth" });
-      return target;
-    } catch {
-      // Fallback for environments where scrollBy does not support options object
-    }
-  }
-  el.scrollLeft = target;
-  return target;
-}
-
-export function scrollActiveTabIntoView(
-  tabElement: { scrollIntoView?: (options?: ScrollIntoViewOptions) => void } | null | undefined
-): boolean {
-  if (!tabElement || typeof tabElement.scrollIntoView !== "function") {
-    return false;
-  }
-  tabElement.scrollIntoView({ block: "nearest", inline: "nearest" });
-  return true;
-}
-
-export interface ResizeObserverLike {
-  observe: (target: Element) => void;
-  disconnect: () => void;
-}
-
-export type ResizeObserverCtorLike = new (
-  callback: ResizeObserverCallback
-) => ResizeObserverLike;
-
-export function attachTabStripObservers(
-  el: HTMLElement,
-  callbacks: {
-    onOverflowChange: () => void;
-  },
-  ResizeObserverCtor: ResizeObserverCtorLike | undefined =
-    typeof ResizeObserver !== "undefined" ? ResizeObserver : undefined,
-  win: Pick<Window, "addEventListener" | "removeEventListener"> | undefined =
-    typeof window !== "undefined" ? window : undefined
-): () => void {
-  const onScroll = () => {
-    callbacks.onOverflowChange();
-  };
-
-  const onWheel = (event: WheelEvent) => {
-    if (handleTabStripWheelEvent(el, event)) {
-      callbacks.onOverflowChange();
-    }
-  };
-
-  el.addEventListener("scroll", onScroll, { passive: true });
-  el.addEventListener("wheel", onWheel, { passive: false });
-
-  let ro: ResizeObserverLike | null = null;
-  let usingWindowResize = false;
-
-  if (ResizeObserverCtor) {
-    ro = new ResizeObserverCtor(() => {
-      callbacks.onOverflowChange();
-    });
-    ro.observe(el);
-  } else if (win) {
-    usingWindowResize = true;
-    win.addEventListener("resize", onScroll);
-  }
-
-  return () => {
-    el.removeEventListener("scroll", onScroll);
-    el.removeEventListener("wheel", onWheel);
-    if (ro) {
-      ro.disconnect();
-    }
-    if (usingWindowResize && win) {
-      win.removeEventListener("resize", onScroll);
-    }
-  };
-}
-
-export type PopoverDismissReason = "outside" | "escape";
-
-export function attachPopoverDismissListeners(
-  container: Pick<HTMLElement, "contains"> | null,
-  onDismiss: (reason: PopoverDismissReason) => void,
-  onKeyDownExtra?: (event: KeyboardEvent) => void,
-  doc: Pick<Document, "addEventListener" | "removeEventListener"> | undefined =
-    typeof document !== "undefined" ? document : undefined
-): () => void {
-  if (!doc) {
-    return () => {};
-  }
-
-  const onPointerDown = (event: Event) => {
-    const target = (event as PointerEvent).target as Node | null;
-    if (container && target && !container.contains(target)) {
-      onDismiss("outside");
-    }
-  };
-
-  const onKeyDown = (event: Event) => {
-    const keyEvent = event as KeyboardEvent;
-    if (keyEvent.key === "Escape") {
-      keyEvent.preventDefault();
-      onDismiss("escape");
-      return;
-    }
-    onKeyDownExtra?.(keyEvent);
-  };
-
-  doc.addEventListener("pointerdown", onPointerDown);
-  doc.addEventListener("keydown", onKeyDown);
-
-  return () => {
-    doc.removeEventListener("pointerdown", onPointerDown);
-    doc.removeEventListener("keydown", onKeyDown);
-  };
-}
-
-export function resolveTabDisplayTitle(
-  tab: WorkbenchTab,
-  sessions: SessionSummary[],
-  locale: Locale = "en"
-): string {
-  if (tab.kind === "inbox") {
-    return translate(locale, "nav.inbox");
-  }
-  if (tab.kind === "tasks") {
-    return translate(locale, "nav.workflow");
-  }
-  if (tab.kind === "coworkers") {
-    return translate(locale, "nav.coworkers");
-  }
-  if (tab.kind === "diff") {
-    return translate(locale, "workbench.tabDiffPrefix", { name: tab.projectName });
-  }
-  if (tab.kind !== "session") {
-    return tab.title;
-  }
-  return (
-    sessions.find(
-      (s) =>
-        s.machine_id === tab.machineId &&
-        s.agent_type === tab.agentType &&
-        s.session_id === tab.sessionId
-    )?.title || tab.title
-  );
-}
-
-export interface WorkbenchAllTabsMenuProps {
-  paneId: PaneId;
-  tabs: WorkbenchTab[];
-  activeTabId: string | null;
-  sessions: SessionSummary[];
-  renderTabIcon: (tab: WorkbenchTab) => React.ReactNode;
-  onSelectTab: (tabId: string) => void;
-  onCloseTab: (tabId: string) => void;
-  menuRef?: React.RefObject<HTMLDivElement | null>;
-}
-
-export function WorkbenchAllTabsMenu({
-  paneId,
-  tabs,
-  activeTabId,
-  sessions,
-  renderTabIcon,
-  onSelectTab,
-  onCloseTab,
-  menuRef,
-}: WorkbenchAllTabsMenuProps) {
-  const { t, locale } = useTranslation();
-  return (
-    <div
-      ref={menuRef}
-      role="menu"
-      aria-label={t("workbench.allOpenTabsInPaneAria", { pane: resolvePaneLabel(paneId, locale) })}
-      className="absolute right-0 top-full mt-1 z-50 w-64 max-w-[min(16rem,calc(100vw-2rem))] max-h-80 flex flex-col rounded-xl border border-line bg-surface p-1.5 shadow-2xl"
-    >
-      <div className="px-2 py-1 flex items-center justify-between text-[10px] font-medium uppercase tracking-wider text-fg-muted shrink-0">
-        <span>{t("workbench.openTabsHeading")}</span>
-        <span className="tabular-nums">{tabs.length}</span>
-      </div>
-      <div className="min-h-0 flex-1 overflow-y-auto space-y-0.5 py-0.5">
-        {tabs.map((tab) => {
-          const isActive = tab.id === activeTabId;
-          const displayTitle = resolveTabDisplayTitle(tab, sessions, locale);
-          return (
-            <div
-              key={tab.id}
-              className={`group flex items-center gap-1 rounded-lg pr-1 transition ${
-                isActive
-                  ? "bg-active text-fg"
-                  : "text-fg-secondary hover:bg-hover hover:text-fg"
-              }`}
-            >
-              <button
-                type="button"
-                role="menuitem"
-                aria-current={isActive ? "true" : undefined}
-                onClick={() => onSelectTab(tab.id)}
-                title={displayTitle}
-                className="flex-1 min-w-0 flex items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs focus:outline-none focus:ring-1 focus:ring-accent-line"
-              >
-                {renderTabIcon(tab)}
-                <span className="truncate flex-1 font-medium">{displayTitle}</span>
-                {isActive && (
-                  <Check className="h-3.5 w-3.5 text-accent-text shrink-0" aria-hidden="true" />
-                )}
-              </button>
-              <button
-                type="button"
-                aria-label={t("workbench.closeTab", { title: displayTitle })}
-                title={t("workbench.closeTab", { title: displayTitle })}
-                onClick={(ev) => {
-                  ev.stopPropagation();
-                  onCloseTab(tab.id);
-                }}
-                className="h-5 w-5 inline-flex items-center justify-center rounded text-fg-muted hover:bg-active hover:text-fg transition shrink-0"
-              >
-                <X className="h-3 w-3 pointer-events-none" />
-              </button>
-            </div>
-          );
-        })}
-      </div>
-    </div>
-  );
-}
-
-export type MachineTooltipStatus = "online" | "offline" | "readonly";
-
-export interface WorkbenchTabTooltipData {
-  kind: WorkbenchTab["kind"];
-  title: string;
-  subtitle?: string;
-  machineName?: string;
-  machineOs?: string;
-  machineStatus?: MachineTooltipStatus;
-  machineStatusLabel?: string;
-  agentType?: string;
-  projectName?: string;
-  projectPath?: string;
-  filePath?: string;
-  dragHint: string;
-}
-
-export function buildWorkbenchTabTooltipData(
-  tab: WorkbenchTab,
-  sessions: ReadonlyArray<SessionSummary>,
-  machines: ReadonlyArray<MachineInfo> = [],
-  locale: Locale = "en"
-): WorkbenchTabTooltipData {
-  const title = resolveTabDisplayTitle(tab, sessions as SessionSummary[], locale);
-  const dragHint = translate(locale, "workbench.tooltip.dragHint");
-
-  if (tab.kind === "inbox") {
-    return {
-      kind: tab.kind,
-      title,
-      subtitle: translate(locale, "workbench.tooltip.inboxDesc"),
-      dragHint,
-    };
-  }
-  if (tab.kind === "tasks") {
-    return {
-      kind: tab.kind,
-      title,
-      subtitle: translate(locale, "workbench.tooltip.tasksDesc"),
-      dragHint,
-    };
-  }
-  if (tab.kind === "coworkers") {
-    return {
-      kind: tab.kind,
-      title,
-      subtitle: translate(locale, "workbench.tooltip.coworkersDesc"),
-      dragHint,
-    };
-  }
-
-  const machine = machines.find((m) => m.machine_id === tab.machineId);
-  const machineName =
-    machine?.name || tab.machineId || translate(locale, "workbench.tooltip.unknownMachine");
-  let machineStatus: MachineTooltipStatus = "offline";
-  let machineStatusLabel = translate(locale, "workbench.tooltip.statusOffline");
-  if (machine?.online) {
-    if (machine.mode === "readonly") {
-      machineStatus = "readonly";
-      machineStatusLabel = translate(locale, "workbench.tooltip.statusReadOnly");
-    } else {
-      machineStatus = "online";
-      machineStatusLabel = translate(locale, "workbench.tooltip.statusOnline");
-    }
-  }
-
-  const baseMachine = {
-    machineName,
-    machineOs: machine?.os || undefined,
-    machineStatus,
-    machineStatusLabel,
-  };
-
-  if (tab.kind === "session") {
-    return {
-      kind: tab.kind,
-      title,
-      ...baseMachine,
-      agentType: tab.agentType,
-      projectName: tab.projectName || undefined,
-      projectPath: tab.projectPath || undefined,
-      dragHint,
-    };
-  }
-
-  if (tab.kind === "project") {
-    return {
-      kind: tab.kind,
-      title,
-      ...baseMachine,
-      projectName: tab.projectName || undefined,
-      projectPath: tab.projectPath || undefined,
-      dragHint,
-    };
-  }
-
-  if (tab.kind === "file") {
-    let formattedFilePath = tab.filePath;
-    if (tab.highlightStart !== undefined) {
-      formattedFilePath =
-        tab.highlightEnd !== undefined && tab.highlightEnd !== tab.highlightStart
-          ? `${tab.filePath}:L${tab.highlightStart}-L${tab.highlightEnd}`
-          : `${tab.filePath}:L${tab.highlightStart}`;
-    }
-    return {
-      kind: tab.kind,
-      title,
-      ...baseMachine,
-      projectName: tab.projectName || undefined,
-      projectPath: tab.projectPath || undefined,
-      filePath: formattedFilePath,
-      dragHint,
-    };
-  }
-
-  return {
-    kind: tab.kind,
-    title,
-    ...baseMachine,
-    projectName: tab.projectName || undefined,
-    projectPath: tab.projectPath || undefined,
-    dragHint,
-  };
-}
-
-export function WorkbenchTabTooltipCard({
-  data,
-  locale,
-}: {
-  data: WorkbenchTabTooltipData;
-  locale: Locale;
-}) {
-  const statusBadgeClass =
-    data.machineStatus === "online"
-      ? "border-success-line bg-success-subtle text-success"
-      : data.machineStatus === "readonly"
-        ? "border-warning-line bg-warning-subtle text-warning"
-        : "border-line bg-surface text-fg-muted";
-
-  const statusDotClass =
-    data.machineStatus === "online"
-      ? "bg-success-solid"
-      : data.machineStatus === "readonly"
-        ? "bg-warning-solid"
-        : "bg-fg-faint";
-
-  return (
-    <div
-      data-testid="workbench-tab-tooltip-card"
-      className="min-w-[200px] max-w-[320px] space-y-1.5 text-left"
-    >
-      <div className="font-semibold text-xs text-fg break-words leading-snug">
-        {data.title}
-      </div>
-
-      {data.subtitle && (
-        <div className="text-[11px] text-fg-secondary leading-snug">{data.subtitle}</div>
-      )}
-
-      {(data.machineName || data.agentType || data.filePath || data.projectPath) && (
-        <div className="space-y-1 pt-1 border-t border-line-subtle text-[11px]">
-          {data.machineName && (
-            <div className="flex items-center justify-between gap-2 min-w-0">
-              <span className="inline-flex items-center gap-1 text-fg-muted shrink-0">
-                <Server className="h-3 w-3 shrink-0" />
-                <span>{translate(locale, "workbench.tooltip.machine")}</span>
-              </span>
-              <span className="inline-flex items-center gap-1.5 min-w-0">
-                <span className="font-medium text-fg truncate">
-                  {data.machineName}
-                  {data.machineOs ? ` · ${data.machineOs}` : ""}
-                </span>
-                {data.machineStatusLabel && (
-                  <span
-                    className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.25 text-[10px] font-medium shrink-0 ${statusBadgeClass}`}
-                  >
-                    <span className={`h-1.5 w-1.5 rounded-full ${statusDotClass}`} />
-                    <span>{data.machineStatusLabel}</span>
-                  </span>
-                )}
-              </span>
-            </div>
-          )}
-
-          {data.agentType && (
-            <div className="flex items-center justify-between gap-2 min-w-0">
-              <span className="text-fg-muted shrink-0">
-                {translate(locale, "workbench.tooltip.agent")}
-              </span>
-              <span className="rounded border border-line bg-surface px-1.5 py-0.25 font-mono text-[10.5px] text-fg-secondary truncate">
-                {data.agentType}
-              </span>
-            </div>
-          )}
-
-          {data.filePath && (
-            <div className="flex items-start justify-between gap-2 min-w-0">
-              <span className="text-fg-muted shrink-0">
-                {translate(locale, "workbench.tooltip.file")}
-              </span>
-              <span className="font-mono text-[10.5px] text-fg-secondary break-all text-right">
-                {data.filePath}
-              </span>
-            </div>
-          )}
-
-          {data.projectPath && (
-            <div className="flex items-start justify-between gap-2 min-w-0">
-              <span className="text-fg-muted shrink-0">
-                {translate(locale, "workbench.tooltip.project")}
-              </span>
-              <span className="font-mono text-[10.5px] text-fg-secondary break-all text-right">
-                {data.projectPath}
-              </span>
-            </div>
-          )}
-        </div>
-      )}
-
-      <div className="pt-1 border-t border-line-subtle text-[10px] text-fg-muted">
-        {data.dragHint}
-      </div>
-    </div>
-  );
-}
+export {
+  attachPopoverDismissListeners,
+  attachTabStripObservers,
+  buildWorkbenchTabTooltipData,
+  computeTabOverflowState,
+  handleTabStripWheelEvent,
+  scrollActiveTabIntoView,
+  scrollTabStripByDirection,
+  TAB_DRAG_MIME,
+  type ResizeObserverLike,
+  type TabDropIndicatorState,
+  type TabOverflowState,
+} from "./workbenchTabBarHelpers.js";
+export { WorkbenchAllTabsMenu, WorkbenchTabTooltipCard } from "./WorkbenchTabPopover.js";
 
 export interface WorkbenchPaneTabBarProps {
   pane: WorkbenchPaneState;
@@ -677,9 +130,7 @@ function WorkbenchPaneTabBarInner({
 
   const tabLayoutSignature = useMemo(
     () =>
-      pane.tabs
-        .map((t) => `${t.id}:${resolveTabDisplayTitle(t, sessions, locale)}`)
-        .join("|"),
+      pane.tabs.map((t) => `${t.id}:${resolveTabDisplayTitle(t, sessions, locale)}`).join("|"),
     [pane.tabs, sessions, locale]
   );
 
@@ -695,9 +146,7 @@ function WorkbenchPaneTabBarInner({
   }, [tabLayoutSignature, syncOverflow]);
 
   useEffect(() => {
-    if (!overflow.hasOverflow && allTabsOpen) {
-      setAllTabsOpen(false);
-    }
+    if (!overflow.hasOverflow && allTabsOpen) setAllTabsOpen(false);
   }, [overflow.hasOverflow, allTabsOpen]);
 
   useEffect(() => {
@@ -706,19 +155,15 @@ function WorkbenchPaneTabBarInner({
       tabElementsRef.current.get(pane.activeTabId) ??
       tabStripRef.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]') ??
       null;
-    if (scrollActiveTabIntoView(activeEl)) {
-      syncOverflow();
-    }
+    if (scrollActiveTabIntoView(activeEl)) syncOverflow();
   }, [pane.activeTabId, overflow.hasOverflow, syncOverflow]);
 
   useEffect(() => {
     if (!allTabsOpen) return;
-
     const getMenuItems = (): HTMLButtonElement[] =>
       menuRef.current
         ? Array.from(menuRef.current.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]'))
         : [];
-
     const items = getMenuItems();
     const activeItem =
       items.find((el) => el.getAttribute("aria-current") === "true") ?? items[0];
@@ -728,9 +173,7 @@ function WorkbenchPaneTabBarInner({
       menuContainerRef.current,
       (reason) => {
         setAllTabsOpen(false);
-        if (reason === "escape") {
-          menuTriggerRef.current?.focus();
-        }
+        if (reason === "escape") menuTriggerRef.current?.focus();
       },
       (e) => {
         if (
@@ -771,9 +214,7 @@ function WorkbenchPaneTabBarInner({
     onSelectTab(pane.id, tabId);
     setAllTabsOpen(false);
     const targetEl = tabElementsRef.current.get(tabId);
-    if (scrollActiveTabIntoView(targetEl)) {
-      syncOverflow();
-    }
+    if (scrollActiveTabIntoView(targetEl)) syncOverflow();
   };
 
   return (
@@ -788,9 +229,7 @@ function WorkbenchPaneTabBarInner({
       }}
       onDragLeave={(e) => {
         if (!dragTab) return;
-        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-          onUpdateDropIndicator(null);
-        }
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) onUpdateDropIndicator(null);
       }}
       onDrop={(e) => {
         if (!isTabDragEvent(e) || !dragTab) return;
@@ -836,8 +275,7 @@ function WorkbenchPaneTabBarInner({
         >
           {pane.tabs.map((tab, tabIdx) => {
             const isActiveTab = tab.id === pane.activeTabId;
-            const isBeingDragged =
-              dragTab?.paneId === pane.id && dragTab?.tabId === tab.id;
+            const isBeingDragged = dragTab?.paneId === pane.id && dragTab?.tabId === tab.id;
             const showDropBefore =
               Boolean(dragTab) &&
               dropIndicator?.paneId === pane.id &&
@@ -863,11 +301,8 @@ function WorkbenchPaneTabBarInner({
               >
                 <div
                   ref={(node) => {
-                    if (node) {
-                      tabElementsRef.current.set(tab.id, node);
-                    } else {
-                      tabElementsRef.current.delete(tab.id);
-                    }
+                    if (node) tabElementsRef.current.set(tab.id, node);
+                    else tabElementsRef.current.delete(tab.id);
                   }}
                   role="tab"
                   aria-selected={isActiveTab}
@@ -907,9 +342,7 @@ function WorkbenchPaneTabBarInner({
                     });
                     onEndTabDrag();
                   }}
-                  onDragEnd={() => {
-                    onEndTabDrag();
-                  }}
+                  onDragEnd={onEndTabDrag}
                   onClick={() => onSelectTab(pane.id, tab.id)}
                   className={`group relative h-full min-w-[88px] max-w-[200px] shrink-0 flex items-center gap-1.5 px-2.5 border-r border-line-subtle cursor-grab active:cursor-grabbing transition text-[11.5px] ${
                     isBeingDragged ? "opacity-45" : ""
@@ -1020,9 +453,7 @@ function WorkbenchPaneTabBarInner({
                 aria-expanded={allTabsOpen}
                 aria-label={t("workbench.allOpenTabs")}
                 className={`h-6 px-1.5 inline-flex items-center gap-0.5 rounded text-[11px] transition ${
-                  allTabsOpen
-                    ? "bg-active text-fg"
-                    : "text-fg-muted hover:bg-hover hover:text-fg"
+                  allTabsOpen ? "bg-active text-fg" : "text-fg-muted hover:bg-hover hover:text-fg"
                 }`}
               >
                 <span className="tabular-nums font-medium">{pane.tabs.length}</span>
@@ -1046,14 +477,9 @@ function WorkbenchPaneTabBarInner({
         </div>
       )}
 
-      {/* Pane actions: Split Right (also accepts tab drop to split!), Move Tab, Right File Tree Toggle */}
       <div className="flex items-center gap-0.5 px-1.5 shrink-0 border-l border-line-subtle">
         {currentTab && (
-          <Tooltip
-            content={t("workbench.splitPaneRightDesc")}
-            shortcut="⌘\"
-            side="bottom"
-          >
+          <Tooltip content={t("workbench.splitPaneRightDesc")} shortcut="⌘\" side="bottom">
             <button
               type="button"
               onClick={() => onSplitRight(pane.id)}
@@ -1066,9 +492,8 @@ function WorkbenchPaneTabBarInner({
               }}
               onDragLeave={(ev) => {
                 if (!dragTab) return;
-                if (!ev.currentTarget.contains(ev.relatedTarget as Node | null)) {
+                if (!ev.currentTarget.contains(ev.relatedTarget as Node | null))
                   onUpdateDropIndicator(null);
-                }
               }}
               onDrop={(ev) => {
                 if (!isTabDragEvent(ev) || !dragTab || isSplit || pane.tabs.length <= 1) return;
@@ -1105,11 +530,7 @@ function WorkbenchPaneTabBarInner({
           </Tooltip>
         )}
         {isRightmostPane && (
-          <Tooltip
-            content={t("workbench.toggleFileTree")}
-            shortcut="⌘⇧E"
-            side="bottom"
-          >
+          <Tooltip content={t("workbench.toggleFileTree")} shortcut="⌘⇧E" side="bottom">
             <button
               type="button"
               data-testid="toggle-files-sidebar-btn"

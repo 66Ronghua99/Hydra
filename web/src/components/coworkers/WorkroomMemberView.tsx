@@ -25,7 +25,7 @@ import {
   buildMemberSessionSummary,
   getHistoricalMemberSessions,
   getWorkroomPrimaryWorkspace,
-} from "./coworkersState.js";
+} from "../../lib/workroomState.js";
 import { Tooltip } from "../Tooltip.js";
 import { ConfirmActionModal } from "../ConfirmActionModal.js";
 import { buildWorkroomConfirmation } from "./workroomConfirmations.js";

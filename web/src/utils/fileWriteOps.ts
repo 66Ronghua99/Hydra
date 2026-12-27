@@ -1,6 +1,6 @@
 import type { FileContentResponse, MachineInfo } from "@hydra/protocol";
 import { buildFileTargetKey } from "./mediaPreview.js";
-import { runtimeMemoryCache } from "../cache/memoryCache.js";
+import { fileBlobCache } from "../cache/fileBlobCache.js";
 
 export type FileWriteDisabledReason =
   | "offline"
@@ -126,12 +126,12 @@ export function evictCachedFileAndDescendants(
   relPath: string
 ): void {
   const exactKey = buildFileTargetKey(machineId, projectPath, relPath);
-  runtimeMemoryCache.evictFile(exactKey);
-  if (typeof runtimeMemoryCache.evictFilesByPrefix === "function") {
+  fileBlobCache.evictFile(exactKey);
+  if (typeof fileBlobCache.evictFilesByPrefix === "function") {
     const clean = normalizeClientRelPath(relPath);
     if (clean) {
       const dirPrefix = buildFileTargetKey(machineId, projectPath, `${clean}/`);
-      runtimeMemoryCache.evictFilesByPrefix(dirPrefix);
+      fileBlobCache.evictFilesByPrefix(dirPrefix);
     }
   }
 }

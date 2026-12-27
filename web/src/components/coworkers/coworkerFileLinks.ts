@@ -7,7 +7,7 @@ import {
 import {
   getWorkroomPrimaryWorkspace,
   resolveEffectiveWorkspacePath,
-} from "./coworkersState.js";
+} from "../../lib/workroomState.js";
 import { normalizeDirPath, pathBaseName } from "../../utils/pathUtils.js";
 import type { SearchableFileRoot } from "../../utils/resolveProjectFileLink.js";
 

@@ -21,7 +21,7 @@ import {
   type FileWriteDisabledReason,
 } from "../utils/fileWriteOps.js";
 import { loadViewerFile } from "../utils/loadViewerFile.js";
-import { runtimeMemoryCache } from "../cache/memoryCache.js";
+import { fileBlobCache } from "../cache/fileBlobCache.js";
 import { useTranslation, type MessageKey } from "../i18n/index.js";
 
 export type FileEditorViewMode = "view" | "preview" | "split" | "edit";
@@ -81,11 +81,11 @@ export function useFileEditorSession({
 
   const [loadedFile, setLoadedFile] = useState<ScopedFileContent | null>(() => {
     if (!filePath || isVideoCandidate) return null;
-    const cached = runtimeMemoryCache.getFile(initialKey);
+    const cached = fileBlobCache.getFile(initialKey);
     return cached ? { key: initialKey, data: cached.data, blobUrl: cached.blobUrl } : null;
   });
   const [loading, setLoading] = useState<boolean>(() =>
-    !filePath || isVideoCandidate ? false : !runtimeMemoryCache.getFile(initialKey)
+    !filePath || isVideoCandidate ? false : !fileBlobCache.getFile(initialKey)
   );
   const [loadedErr, setLoadedErr] = useState<{ key: string; message: string } | null>(null);
   const [videoMeta, setVideoMeta] = useState<(VideoFileMetadata & { key: string }) | null>(null);
@@ -245,7 +245,7 @@ export function useFileEditorSession({
       return { url: scopedBlobUrl, error: "" };
     }
     try {
-      const url = runtimeMemoryCache.ensureMediaBlobUrl(
+      const url = fileBlobCache.ensureMediaBlobUrl(
         targetKey,
         machineId,
         activeFile,
@@ -311,7 +311,7 @@ export function useFileEditorSession({
       const reqId = ++reqSeqRef.current;
       const reqKey = buildFileTargetKey(machineId, projectPath, relPath);
       if (!force) {
-        const cached = runtimeMemoryCache.getFile(reqKey);
+        const cached = fileBlobCache.getFile(reqKey);
         if (cached) {
           setLoadedErr(null);
           setLoadedFile({ key: reqKey, data: cached.data, blobUrl: cached.blobUrl });
@@ -491,7 +491,7 @@ export function useFileEditorSession({
           sha256: nextSha,
           truncated: false,
         };
-        runtimeMemoryCache.setFile(saveTargetKey, { machineId, data: nextFileData });
+        fileBlobCache.setFile(saveTargetKey, { machineId, data: nextFileData });
         setLoadedFile({ key: saveTargetKey, data: nextFileData });
         setSavedContent(draftContent);
         setExpectedSHA256(nextSha);

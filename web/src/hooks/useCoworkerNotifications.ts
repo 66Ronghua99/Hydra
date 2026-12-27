@@ -10,7 +10,7 @@ import {
   type WorkroomUpdatedEvent,
 } from "@hydra/protocol";
 
-import { mergeWorkroomInList } from "../components/coworkers/coworkersState.js";
+import { mergeWorkroomInList } from "../lib/workroomState.js";
 
 export function countNeedsBossWorkrooms(
   rooms: ReadonlyArray<Pick<WorkroomSummary, "status" | "needs_owner_attention">>
