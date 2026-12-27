@@ -27,6 +27,7 @@ import {
   type CLIAccountUpdatedEvent,
   type HydraClient,
   type ListCLIAccountsResponse,
+  type ListClaudeProfilesResponse,
   type MachineAPIKeyItem,
   type MachineInfo,
   type VaultKeyManager,
@@ -38,12 +39,13 @@ import {
   isUnsupportedAccountsError,
   storageBackendLabel,
 } from "./AccountQuotaBadges.js";
+import { ClaudeProvidersPanel } from "./ClaudeProvidersPanel.js";
 import { HeadlessLoginModal } from "./HeadlessLoginModal.js";
 import { OfficialAPIKeysPanel } from "./OfficialAPIKeysPanel.js";
 import { getCLIVisualMeta } from "../../cli/registry.js";
 import { DEFAULT_LOCALE, useTranslation, type Locale } from "../../i18n/index.js";
 
-export type AccountsSubTab = "oauth" | "api_keys";
+export type AccountsSubTab = "oauth" | "api_keys" | "claude_providers";
 
 function formatRelativeOrDate(unixSec?: number, locale: Locale = DEFAULT_LOCALE): string {
   if (!unixSec || unixSec <= 0) return "";
@@ -111,6 +113,7 @@ export interface AccountsSettingsSectionProps {
   initialData?: ListCLIAccountsResponse | null;
   initialSubtab?: AccountsSubTab;
   initialAPIKeys?: MachineAPIKeyItem[] | null;
+  initialClaudeProfiles?: ListClaudeProfilesResponse | null;
 }
 
 export function AccountsSettingsSection({
@@ -121,6 +124,7 @@ export function AccountsSettingsSection({
   initialData = null,
   initialSubtab = "oauth",
   initialAPIKeys = null,
+  initialClaudeProfiles = null,
 }: AccountsSettingsSectionProps) {
   const { t, locale } = useTranslation();
   const [subTab, setSubTab] = useState<AccountsSubTab>(initialSubtab);
@@ -661,12 +665,12 @@ export function AccountsSettingsSection({
         )}
       </div>
 
-      {/* Subtab Bar: OAuth Accounts (default) | Official API Keys */}
+      {/* Subtab Bar: OAuth Accounts (default) | Official API Keys | Claude Providers */}
       <div className="shrink-0 border-b border-line-subtle bg-surface px-5 py-2">
         <div
           role="tablist"
           aria-label={t("accounts.subtabs.aria")}
-          className="inline-flex items-center gap-1 rounded-lg border border-line-subtle bg-surface-subtle p-1"
+          className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-line-subtle bg-surface-subtle p-1 max-w-full"
         >
           <button
             type="button"
@@ -696,6 +700,20 @@ export function AccountsSettingsSection({
           >
             {t("accounts.subtabs.apiKeys")}
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subTab === "claude_providers"}
+            data-testid="accounts-tab-claude-providers"
+            onClick={() => setSubTab("claude_providers")}
+            className={`px-3 py-1 rounded-md text-xs font-medium transition ${
+              subTab === "claude_providers"
+                ? "bg-surface text-fg shadow-xs"
+                : "text-fg-muted hover:text-fg-secondary"
+            }`}
+          >
+            {t("accounts.subtabs.claudeProviders")}
+          </button>
         </div>
       </div>
 
@@ -708,6 +726,14 @@ export function AccountsSettingsSection({
             machine={machine}
             onRequestUnlock={onRequestUnlock}
             initialKeys={initialAPIKeys}
+          />
+        ) : subTab === "claude_providers" ? (
+          <ClaudeProvidersPanel
+            client={client}
+            vault={vault}
+            machine={machine}
+            onRequestUnlock={onRequestUnlock}
+            initialData={initialClaudeProfiles}
           />
         ) : (
           <>

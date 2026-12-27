@@ -137,6 +137,7 @@ export interface MachineCLIAuthHintRowProps {
   cli: string;
   descriptor?: CLIDescriptorView | null;
   apiKeys?: ReadonlyArray<MachineAPIKeyItem> | null;
+  activeClaudeProviderName?: string | null;
   onOpenAccountsTab?: (subtab?: AccountsSubTab) => void;
 }
 
@@ -144,6 +145,7 @@ export function MachineCLIAuthHintRow({
   cli,
   descriptor,
   apiKeys,
+  activeClaudeProviderName,
   onOpenAccountsTab,
 }: MachineCLIAuthHintRowProps) {
   const { t } = useTranslation();
@@ -151,7 +153,8 @@ export function MachineCLIAuthHintRow({
   const supportsApiKey =
     meta.apiKeyEnvs.length > 0 || meta.authModes.includes("api_key");
   const supportsOAuth = meta.supportsOAuthAccount;
-  if (!supportsApiKey && !supportsOAuth) return null;
+  const isClaude = cli === "claude";
+  if (!supportsApiKey && !supportsOAuth && !isClaude) return null;
 
   const hasReadyApiKey =
     supportsApiKey &&
@@ -162,6 +165,9 @@ export function MachineCLIAuthHintRow({
         (meta.apiKeyEnvs.includes(k.env_key) || k.consumers.includes(cli))
     );
 
+  const claudeProviderDisplay =
+    activeClaudeProviderName?.trim() || t("machineConfig.cliAuthClaudeOfficial");
+
   return (
     <div
       data-testid={`cli-auth-hint-${cli}`}
@@ -169,7 +175,18 @@ export function MachineCLIAuthHintRow({
     >
       <div className="flex flex-wrap items-center gap-1.5 min-w-0">
         <KeyRound className="h-3 w-3 text-fg-muted shrink-0" />
-        {hasReadyApiKey ? (
+        {isClaude ? (
+          <span
+            data-testid="cli-auth-claude-provider"
+            className="inline-flex items-center gap-1 rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.25 text-[10px] font-medium text-amber-700 dark:text-amber-300"
+          >
+            <span>
+              {t("machineConfig.cliAuthClaudeProvider", {
+                provider: claudeProviderDisplay,
+              })}
+            </span>
+          </span>
+        ) : hasReadyApiKey ? (
           <span
             data-testid={`cli-auth-api-key-ready-${cli}`}
             className="inline-flex items-center gap-1 rounded border border-success-line bg-success-subtle px-1.5 py-0.25 text-[10px] font-medium text-success"
@@ -190,25 +207,38 @@ export function MachineCLIAuthHintRow({
 
       {onOpenAccountsTab && (
         <div className="flex items-center gap-2 shrink-0">
-          {supportsOAuth && (
+          {isClaude ? (
             <button
               type="button"
-              data-testid={`cli-auth-open-oauth-${cli}`}
-              onClick={() => onOpenAccountsTab("oauth")}
+              data-testid="cli-auth-open-claude-providers"
+              onClick={() => onOpenAccountsTab("claude_providers")}
               className="text-[10.5px] font-medium text-accent-text hover:underline"
             >
-              {t("machineConfig.cliAuthOpenOAuthBtn")}
+              {t("machineConfig.cliAuthOpenClaudeProvidersBtn")}
             </button>
-          )}
-          {supportsApiKey && (
-            <button
-              type="button"
-              data-testid={`cli-auth-open-api-keys-${cli}`}
-              onClick={() => onOpenAccountsTab("api_keys")}
-              className="text-[10.5px] font-medium text-accent-text hover:underline"
-            >
-              {t("machineConfig.cliAuthOpenApiKeysBtn")}
-            </button>
+          ) : (
+            <>
+              {supportsOAuth && (
+                <button
+                  type="button"
+                  data-testid={`cli-auth-open-oauth-${cli}`}
+                  onClick={() => onOpenAccountsTab("oauth")}
+                  className="text-[10.5px] font-medium text-accent-text hover:underline"
+                >
+                  {t("machineConfig.cliAuthOpenOAuthBtn")}
+                </button>
+              )}
+              {supportsApiKey && (
+                <button
+                  type="button"
+                  data-testid={`cli-auth-open-api-keys-${cli}`}
+                  onClick={() => onOpenAccountsTab("api_keys")}
+                  className="text-[10.5px] font-medium text-accent-text hover:underline"
+                >
+                  {t("machineConfig.cliAuthOpenApiKeysBtn")}
+                </button>
+              )}
+            </>
           )}
         </div>
       )}
@@ -704,6 +734,10 @@ export function MachineCLIInstallCardSection({
                 type="button"
                 data-testid={`cli-post-install-signin-${cli}`}
                 onClick={() => {
+                  if (cli === "claude") {
+                    onOpenAccountsTab("claude_providers");
+                    return;
+                  }
                   const meta = getCLIVisualMeta(cli, descriptor);
                   onOpenAccountsTab(
                     meta.supportsOAuthAccount

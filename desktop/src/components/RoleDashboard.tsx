@@ -37,7 +37,7 @@ import {
 } from "../utils/tauriApi";
 import { UpdateCard } from "./UpdateCard";
 
-const ALL_CLIS = ["agy", "codex", "omp", "kimi-code", "opencode", "qwen-code"] as const;
+const ALL_CLIS = ["agy", "codex", "omp", "kimi-code", "opencode", "qwen-code", "claude"] as const;
 
 export interface WorkerConfigDraft {
   allowedRoots: string[];
@@ -317,6 +317,7 @@ const WINDOWS_CLI_INSTALL_GUIDES: Array<{
   { id: "omp", command: "npm install -g @oh-my-pi/pi-coding-agent", requiresGitBash: false },
   { id: "opencode", command: "npm install -g @opencode/cli@latest", requiresGitBash: false },
   { id: "qwen-code", command: "npm install -g @qwen-code/qwen-code@latest", requiresGitBash: false },
+  { id: "claude", command: "npm install -g @anthropic-ai/claude-code@latest", requiresGitBash: false },
 ];
 
 export interface RoleDashboardProps {

@@ -14,7 +14,7 @@ import {
 import { AgentBadge, AgentIcon, shortAgentLabel } from "../components/AgentBadge.js";
 
 describe("web/src/cli/registry — single-source CLI visual metadata & fallback", () => {
-  it("registers all 6 Stage 1 built-in CLIs with expected capabilities and styles", () => {
+  it("registers all 7 Stage 2 built-in CLIs with expected capabilities and styles", () => {
     expect([...BUILTIN_CLI_ORDER]).toEqual([
       "codex",
       "omp",
@@ -22,6 +22,7 @@ describe("web/src/cli/registry — single-source CLI visual metadata & fallback"
       "agy",
       "opencode",
       "qwen-code",
+      "claude",
     ]);
     expect(CLI_VISUAL_REGISTRY.codex?.displayName).toBe("Codex");
     expect(CLI_VISUAL_REGISTRY.codex?.supportsOAuthAccount).toBe(true);
@@ -58,22 +59,36 @@ describe("web/src/cli/registry — single-source CLI visual metadata & fallback"
     expect(CLI_VISUAL_REGISTRY["qwen-code"]?.iconClass).toContain("sky");
     expect(shortAgentLabel("qwen-code")).toBe("qwen");
     expect(shortAgentLabel("opencode")).toBe("opencode");
+
+    // Stage 2: Native Claude Code
+    expect(CLI_VISUAL_REGISTRY.claude).toMatchObject({
+      id: "claude",
+      displayName: "Claude Code",
+      shortLabel: "claude",
+      singleCwd: false,
+      authModes: ["oauth", "api_key"],
+      supportsOAuthAccount: false,
+      apiKeyEnvs: ["ANTHROPIC_API_KEY"],
+    });
+    expect(CLI_VISUAL_REGISTRY.claude?.iconClass).toContain("amber");
+    expect(CLI_VISUAL_REGISTRY.claude?.badgeClass).toContain("amber");
+    expect(shortAgentLabel("claude")).toBe("claude");
   });
 
   it("merges server descriptors and degrades cleanly for unknown future CLIs", () => {
-    const claudeDesc: CLIDescriptorView = {
-      id: "claude-code",
-      display_name: "Claude Code",
-      short_label: "claude",
+    const customDesc: CLIDescriptorView = {
+      id: "future-acp",
+      display_name: "Future ACP",
+      short_label: "future",
       single_cwd: true,
       auth_modes: ["api_key", "oauth"],
       api_key_envs: ["ANTHROPIC_API_KEY"],
       supports_oauth_account: false,
     };
 
-    const metaWithDesc = getCLIVisualMeta("claude-code", claudeDesc);
-    expect(metaWithDesc.displayName).toBe("Claude Code");
-    expect(metaWithDesc.shortLabel).toBe("claude");
+    const metaWithDesc = getCLIVisualMeta("future-acp", customDesc);
+    expect(metaWithDesc.displayName).toBe("Future ACP");
+    expect(metaWithDesc.shortLabel).toBe("future");
     expect(metaWithDesc.singleCwd).toBe(true);
     expect(metaWithDesc.apiKeyEnvs).toEqual(["ANTHROPIC_API_KEY"]);
     expect(metaWithDesc.iconClass).toBe(FALLBACK_CLI_STYLE.iconClass);
@@ -87,8 +102,8 @@ describe("web/src/cli/registry — single-source CLI visual metadata & fallback"
     expect(shortAgentLabel("future-cli")).toBe("future-cli");
 
     // mergeSupportedCLIs appends unknown future CLIs without duplicates
-    expect(mergeSupportedCLIs(["codex", "claude-code"], [claudeDesc])).toEqual([
-      "claude-code",
+    expect(mergeSupportedCLIs(["codex", "future-acp"], [customDesc])).toEqual([
+      "future-acp",
       "codex",
     ]);
     expect(mergeSupportedCLIs()).toEqual([...BUILTIN_CLI_ORDER]);
@@ -98,22 +113,24 @@ describe("web/src/cli/registry — single-source CLI visual metadata & fallback"
     expect(isSingleCwdCLI("opencode")).toBe(true);
     expect(isSingleCwdCLI("qwen-code")).toBe(true);
     expect(isSingleCwdCLI("codex")).toBe(false);
-    expect(isSingleCwdCLI("claude-code", [claudeDesc])).toBe(true);
-    expect(isSingleCwdCLI("claude-code")).toBe(false);
+    expect(isSingleCwdCLI("claude")).toBe(false);
+    expect(isSingleCwdCLI("future-acp", [customDesc])).toBe(true);
+    expect(isSingleCwdCLI("future-acp")).toBe(false);
 
-    // buildCLILabelMap includes all 6 built-in CLIs and server-provided CLIs
-    const labels = buildCLILabelMap([claudeDesc]);
+    // buildCLILabelMap includes all 7 built-in CLIs and server-provided CLIs
+    const labels = buildCLILabelMap([customDesc]);
     expect(labels.codex).toBe("Codex");
     expect(labels.opencode).toBe("OpenCode");
     expect(labels["qwen-code"]).toBe("Qwen Code");
-    expect(labels["claude-code"]).toBe("Claude Code");
+    expect(labels.claude).toBe("Claude Code");
+    expect(labels["future-acp"]).toBe("Future ACP");
 
     // AgentBadge & AgentIcon render generic >_ terminal mark & neutral badge for unknown CLI
     const badgeHtml = renderToStaticMarkup(
-      <AgentBadge agent="claude-code" descriptor={claudeDesc} />
+      <AgentBadge agent="future-acp" descriptor={customDesc} />
     );
-    expect(badgeHtml).toContain('data-agent-icon="claude-code"');
-    expect(badgeHtml).toContain("claude");
+    expect(badgeHtml).toContain('data-agent-icon="future-acp"');
+    expect(badgeHtml).toContain("future");
     expect(badgeHtml).toContain("M3.5 4.75L7.75 8L3.5 11.25");
 
     const iconHtml = renderToStaticMarkup(<AgentIcon agent="future-cli" />);

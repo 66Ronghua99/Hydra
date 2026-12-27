@@ -7,6 +7,7 @@ export const BUILTIN_CLI_ORDER = [
   "agy",
   "opencode",
   "qwen-code",
+  "claude",
 ] as const;
 export type BuiltinCLIId = (typeof BUILTIN_CLI_ORDER)[number];
 
@@ -114,6 +115,18 @@ export const CLI_VISUAL_REGISTRY: Readonly<Record<string, CLIVisualMeta>> = {
     authModes: ["oauth", "api_key"],
     supportsOAuthAccount: false,
     apiKeyEnvs: ["DASHSCOPE_API_KEY", "OPENAI_API_KEY"],
+  },
+  claude: {
+    id: "claude",
+    displayName: "Claude Code",
+    shortLabel: "claude",
+    iconClass: "text-amber-600 dark:text-amber-400",
+    badgeClass:
+      "bg-amber-500/12 text-amber-700 dark:text-amber-300 border-amber-500/25 dark:border-amber-400/20",
+    singleCwd: false,
+    authModes: ["oauth", "api_key"],
+    supportsOAuthAccount: false,
+    apiKeyEnvs: ["ANTHROPIC_API_KEY"],
   },
 };
 

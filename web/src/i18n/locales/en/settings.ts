@@ -704,6 +704,7 @@ export const EN_SETTINGS = {
   "accounts.subtabs.aria": "CLI credential sections",
   "accounts.subtabs.oauth": "OAuth Accounts",
   "accounts.subtabs.apiKeys": "Official API Keys",
+  "accounts.subtabs.claudeProviders": "Claude Providers",
   "accounts.apiKeys.securityTitle": "Write-only local API keys",
   "accounts.apiKeys.securityDesc":
     "Keys are saved locally on {{name}} in a private 0600 secrets file, never persisted on the Hub, and never shown in plaintext again after saving.",
@@ -749,4 +750,82 @@ export const EN_SETTINGS = {
   "machineConfig.cliAuthOpenApiKeysBtn": "API Keys",
   "machineConfig.cliPrereqMissingNode20":
     "Node.js >= 20 and npm are required for one-click install. Upgrade Node.js or run the official command below.",
+
+  // Stage 2: Claude Code Non-Invasive Provider Profiles
+  "machineConfig.cliAuthClaudeProvider": "Provider: {{provider}}",
+  "machineConfig.cliAuthClaudeOfficial": "Official",
+  "machineConfig.cliAuthOpenClaudeProvidersBtn": "Claude Providers",
+  "accounts.claudeProviders.securityTitle": "Non-invasive local Claude Provider profiles",
+  "accounts.claudeProviders.securityDesc":
+    "Saved only on {{name}} in ~/.hydra/secrets/claude_profiles.json (0600). Never modifies ~/.claude/settings.json, zero Hub disk storage, and tokens are never echoed back.",
+  "accounts.claudeProviders.roBanner":
+    "Machine is in read-only mode. Switch to Control mode to add, edit, switch, or delete Claude Provider profiles.",
+  "accounts.claudeProviders.offlineHint":
+    "Bring {{name}} online to view or manage its Claude Code Provider profiles.",
+  "accounts.claudeProviders.unsupportedTitle": "Claude Providers Not Supported on This Agent",
+  "accounts.claudeProviders.unsupportedDesc":
+    "The agent-server running on {{name}} does not support list_claude_profiles yet. Upgrade agent-server to manage Claude Provider profiles.",
+  "accounts.claudeProviders.loading": "Loading Claude Provider profiles...",
+  "accounts.claudeProviders.addBtn": "Add Provider Profile",
+  "accounts.claudeProviders.builtInBadge": "Built-in",
+  "accounts.claudeProviders.activeBadge": "Active",
+  "accounts.claudeProviders.officialDesc":
+    "Uses your machine's native Claude Code login (or Official ANTHROPIC_API_KEY if configured).",
+  "accounts.claudeProviders.useBtn": "Use",
+  "accounts.claudeProviders.editBtn": "Edit",
+  "accounts.claudeProviders.deleteBtn": "Delete",
+  "accounts.claudeProviders.deleteConfirmDesc":
+    "Delete profile \"{{name}}\"? If it is active, Claude Code will automatically fall back to Official Claude Login.",
+  "accounts.claudeProviders.deleteConfirmBtn": "Confirm Delete",
+  "accounts.claudeProviders.tokenLabel": "Token:",
+  "accounts.claudeProviders.authModeAuthToken": "ANTHROPIC_AUTH_TOKEN",
+  "accounts.claudeProviders.authModeApiKey": "ANTHROPIC_API_KEY",
+  "accounts.claudeProviders.modelBadge": "Model: {{model}}",
+  "accounts.claudeProviders.nonEssentialOffBadge": "Telemetry/non-essential off",
+  "accounts.claudeProviders.formCreateTitle": "New Claude Provider Profile",
+  "accounts.claudeProviders.formEditTitle": "Edit Profile — {{name}}",
+  "accounts.claudeProviders.presetsLabel": "Quick Presets",
+  "accounts.claudeProviders.nameLabel": "Profile Name",
+  "accounts.claudeProviders.namePlaceholder": "e.g. MiniMax Coding Plan",
+  "accounts.claudeProviders.baseUrlLabel": "Base URL",
+  "accounts.claudeProviders.baseUrlPlaceholder": "https://api.example.com/anthropic",
+  "accounts.claudeProviders.baseUrlHint":
+    "Must use https:// without trailing /v1 (private cloud metadata hosts are blocked).",
+  "accounts.claudeProviders.authModeLabel": "Auth Header Mode",
+  "accounts.claudeProviders.authModeTokenOption": "Auth Token (ANTHROPIC_AUTH_TOKEN — recommended for 3rd-party)",
+  "accounts.claudeProviders.authModeApiKeyOption": "API Key (ANTHROPIC_API_KEY — Anthropic official API)",
+  "accounts.claudeProviders.tokenInputLabel": "API Token (write-only)",
+  "accounts.claudeProviders.tokenPlaceholderNew": "Paste provider API token...",
+  "accounts.claudeProviders.tokenPlaceholderEdit": "Leave blank to keep existing token ({{mask}})",
+  "accounts.claudeProviders.tokenEditHint":
+    "Leave empty to preserve the currently stored token ({{mask}}). Tokens are cleared from memory immediately on save or cancel.",
+  "accounts.claudeProviders.advancedToggle": "Advanced Model Overrides",
+  "accounts.claudeProviders.modelLabel": "Default Model (ANTHROPIC_MODEL)",
+  "accounts.claudeProviders.sonnetLabel": "Sonnet Override (ANTHROPIC_DEFAULT_SONNET_MODEL)",
+  "accounts.claudeProviders.opusLabel": "Opus Override (ANTHROPIC_DEFAULT_OPUS_MODEL)",
+  "accounts.claudeProviders.haikuLabel": "Haiku Override (ANTHROPIC_DEFAULT_HAIKU_MODEL)",
+  "accounts.claudeProviders.disableTrafficLabel": "Disable non-essential traffic",
+  "accounts.claudeProviders.disableTrafficHint":
+    "Injects CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 (recommended for third-party Anthropic-compatible endpoints).",
+  "accounts.claudeProviders.activateNowLabel": "Activate immediately after saving",
+  "accounts.claudeProviders.saveBtn": "Save Profile",
+  "accounts.claudeProviders.savingBtn": "Saving...",
+  "accounts.claudeProviders.noticeSaved":
+    "Saved profile \"{{name}}\".",
+  "accounts.claudeProviders.noticeActivated":
+    "Activated \"{{name}}\". New Claude Code sessions will use this provider immediately (running turns are not interrupted).",
+  "accounts.claudeProviders.noticeDeleted":
+    "Deleted profile \"{{name}}\".",
+  "accounts.claudeProviders.noticeDeletedFallback":
+    "Deleted profile \"{{name}}\" and fell back to Official Claude Login.",
+  "accounts.claudeProviders.errLoad": "Failed to load Claude Provider profiles.",
+  "accounts.claudeProviders.errSave": "Failed to save Claude Provider profile.",
+  "accounts.claudeProviders.errDelete": "Failed to delete Claude Provider profile.",
+  "accounts.claudeProviders.errActivate": "Failed to switch active Claude Provider profile.",
+  "accounts.claudeProviders.errNameRequired": "Profile name is required (1–64 characters).",
+  "accounts.claudeProviders.errBaseUrlRequired": "Base URL is required.",
+  "accounts.claudeProviders.errBaseUrlHttps": "Base URL must be a valid https:// URL without credentials, query, or fragment.",
+  "accounts.claudeProviders.errBaseUrlBlocked": "This Base URL host is blocked by SSRF protection.",
+  "accounts.claudeProviders.errModelInvalid":
+    "Model override must start with a letter or digit and contain only letters, digits, '.', '_', ':', '/', or '-'.",
 } as const;

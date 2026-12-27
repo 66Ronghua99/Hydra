@@ -48,7 +48,7 @@ function makeSession(overrides: Partial<SessionSummary>): SessionSummary {
 }
 
 describe("AgentIcon", () => {
-  it("renders distinct inline SVG marks for all 6 built-in CLIs and fallback", () => {
+  it("renders distinct inline SVG marks for all 7 built-in CLIs and fallback", () => {
     const agents = [
       "codex",
       "agy",
@@ -56,6 +56,7 @@ describe("AgentIcon", () => {
       "omp",
       "opencode",
       "qwen-code",
+      "claude",
       "unknown-cli",
     ] as const;
     const bodies = new Map<string, string>();
@@ -101,6 +102,9 @@ describe("AgentIcon", () => {
     );
     expect(renderToStaticMarkup(<AgentIcon agent="qwen-code" />)).toContain(
       "text-sky-600 dark:text-sky-400"
+    );
+    expect(renderToStaticMarkup(<AgentIcon agent="claude" />)).toContain(
+      "text-amber-600 dark:text-amber-400"
     );
     expect(renderToStaticMarkup(<AgentIcon agent="custom" className="opacity-70" />)).toContain(
       "text-fg-muted opacity-70"

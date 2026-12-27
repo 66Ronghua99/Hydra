@@ -394,6 +394,7 @@ interface MachineCLIEnginesPanelProps {
   discovery: ReadonlyArray<CLIBinaryDiscoveryItem>;
   cliStatus?: GetMachineCLIStatusResponse | null;
   apiKeys?: ReadonlyArray<MachineAPIKeyItem> | null;
+  activeClaudeProviderName?: string | null;
   cliActionError?: string;
   startingInstall?: boolean;
   cancellingJob?: boolean;
@@ -420,6 +421,7 @@ export function MachineCLIEnginesPanel({
   discovery,
   cliStatus = null,
   apiKeys = null,
+  activeClaudeProviderName = null,
   cliActionError = "",
   startingInstall = false,
   cancellingJob = false,
@@ -869,11 +871,12 @@ export function MachineCLIEnginesPanel({
                   )}
                 </div>
 
-                {/* Stage 0: Compact Auth Readiness & Direct Jump to CLI Accounts */}
+                {/* Stage 0/2: Compact Auth Readiness / Active Claude Provider & Direct Jump to CLI Accounts */}
                 <MachineCLIAuthHintRow
                   cli={cli}
                   descriptor={descriptor}
                   apiKeys={apiKeys}
+                  activeClaudeProviderName={activeClaudeProviderName}
                   onOpenAccountsTab={onOpenAccountsTab}
                 />
 

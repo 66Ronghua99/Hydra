@@ -62,7 +62,7 @@ Connect multi-user Linux and GPU servers even when you don't have `sudo`. Hydra 
 ## Supported Agents
 
 <p>
-  <kbd>Codex</kbd> · <kbd>Antigravity (agy)</kbd> · <kbd>OMP</kbd> · <kbd>Kimi Code</kbd> · <kbd>OpenCode</kbd> · <kbd>Qwen Code</kbd>
+  <kbd>Codex</kbd> · <kbd>Antigravity (agy)</kbd> · <kbd>OMP</kbd> · <kbd>Kimi Code</kbd> · <kbd>OpenCode</kbd> · <kbd>Qwen Code</kbd> · <kbd>Claude Code</kbd>
 </p>
 
 ---

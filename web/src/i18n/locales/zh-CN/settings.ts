@@ -674,6 +674,7 @@ export const ZH_CN_SETTINGS = {
   "accounts.subtabs.aria": "CLI 凭据分区",
   "accounts.subtabs.oauth": "OAuth 账号",
   "accounts.subtabs.apiKeys": "官方 API Key",
+  "accounts.subtabs.claudeProviders": "Claude Providers",
   "accounts.apiKeys.securityTitle": "只写本地官方 API Key 保险箱",
   "accounts.apiKeys.securityDesc":
     "密钥仅保存在目标主机 {{name}} 本地的 0600 独立私密文件中，Hub 零落盘，保存后永不再明文回显。",
@@ -717,4 +718,82 @@ export const ZH_CN_SETTINGS = {
   "machineConfig.cliAuthOpenApiKeysBtn": "官方 API Key",
   "machineConfig.cliPrereqMissingNode20":
     "一键安装需要 Node.js >= 20 与 npm。请先升级 Node.js，或在终端执行下方官方命令。",
+
+  // Stage 2: Claude Code Non-Invasive Provider Profiles
+  "machineConfig.cliAuthClaudeProvider": "当前 Provider：{{provider}}",
+  "machineConfig.cliAuthClaudeOfficial": "官方默认",
+  "machineConfig.cliAuthOpenClaudeProvidersBtn": "Claude Providers",
+  "accounts.claudeProviders.securityTitle": "非侵入式本地 Claude Provider 配置",
+  "accounts.claudeProviders.securityDesc":
+    "所有配置仅保存在目标主机 {{name}} 的 ~/.hydra/secrets/claude_profiles.json（0600），绝不修改你的 ~/.claude/settings.json，Hub 零落盘，保存后永不明文回显 Token。",
+  "accounts.claudeProviders.roBanner":
+    "当前主机处于只读模式，请先切换为控制模式后再新增、编辑、切换或删除 Claude Provider 配置。",
+  "accounts.claudeProviders.offlineHint":
+    "请先将 {{name}} 上线后再查看或管理 Claude Code Provider 配置。",
+  "accounts.claudeProviders.unsupportedTitle": "当前 Agent 暂不支持 Claude Providers 切换",
+  "accounts.claudeProviders.unsupportedDesc":
+    "{{name}} 上运行的 agent-server 尚未支持 list_claude_profiles，请升级 agent-server 后重试。",
+  "accounts.claudeProviders.loading": "正在加载 Claude Provider 配置...",
+  "accounts.claudeProviders.addBtn": "新增 Provider 配置",
+  "accounts.claudeProviders.builtInBadge": "内置默认",
+  "accounts.claudeProviders.activeBadge": "当前生效",
+  "accounts.claudeProviders.officialDesc":
+    "使用目标主机原生 Claude Code 登录（或已配置的官方 ANTHROPIC_API_KEY）。",
+  "accounts.claudeProviders.useBtn": "启用",
+  "accounts.claudeProviders.editBtn": "编辑",
+  "accounts.claudeProviders.deleteBtn": "删除",
+  "accounts.claudeProviders.deleteConfirmDesc":
+    "确认删除配置“{{name}}”？若该配置当前正在生效，将自动回退至官方原生登录。",
+  "accounts.claudeProviders.deleteConfirmBtn": "确认删除",
+  "accounts.claudeProviders.tokenLabel": "Token：",
+  "accounts.claudeProviders.authModeAuthToken": "ANTHROPIC_AUTH_TOKEN",
+  "accounts.claudeProviders.authModeApiKey": "ANTHROPIC_API_KEY",
+  "accounts.claudeProviders.modelBadge": "模型：{{model}}",
+  "accounts.claudeProviders.nonEssentialOffBadge": "已关闭非必要请求",
+  "accounts.claudeProviders.formCreateTitle": "新增 Claude Provider 配置",
+  "accounts.claudeProviders.formEditTitle": "编辑配置 — {{name}}",
+  "accounts.claudeProviders.presetsLabel": "一键预设快填",
+  "accounts.claudeProviders.nameLabel": "配置名称",
+  "accounts.claudeProviders.namePlaceholder": "例如：MiniMax Coding Plan",
+  "accounts.claudeProviders.baseUrlLabel": "接口地址（Base URL）",
+  "accounts.claudeProviders.baseUrlPlaceholder": "https://api.example.com/anthropic",
+  "accounts.claudeProviders.baseUrlHint":
+    "仅支持 https:// 且勿加尾部 /v1（已拦截云元数据等 SSRF 地址）。",
+  "accounts.claudeProviders.authModeLabel": "认证环境变量模式",
+  "accounts.claudeProviders.authModeTokenOption": "Auth Token（ANTHROPIC_AUTH_TOKEN — 第三方兼容端点推荐）",
+  "accounts.claudeProviders.authModeApiKeyOption": "API Key（ANTHROPIC_API_KEY — Anthropic 官方直连）",
+  "accounts.claudeProviders.tokenInputLabel": "API Token（只写不回显）",
+  "accounts.claudeProviders.tokenPlaceholderNew": "粘贴该 Provider 的 API Token...",
+  "accounts.claudeProviders.tokenPlaceholderEdit": "留空以保留已保存的 Token（{{mask}}）",
+  "accounts.claudeProviders.tokenEditHint":
+    "编辑时留空将保留现有 Token（{{mask}}）；提交或取消后会立即清空页面内存。",
+  "accounts.claudeProviders.advancedToggle": "高级模型映射与选项",
+  "accounts.claudeProviders.modelLabel": "默认模型（ANTHROPIC_MODEL）",
+  "accounts.claudeProviders.sonnetLabel": "Sonnet 映射（ANTHROPIC_DEFAULT_SONNET_MODEL）",
+  "accounts.claudeProviders.opusLabel": "Opus 映射（ANTHROPIC_DEFAULT_OPUS_MODEL）",
+  "accounts.claudeProviders.haikuLabel": "Haiku 映射（ANTHROPIC_DEFAULT_HAIKU_MODEL）",
+  "accounts.claudeProviders.disableTrafficLabel": "关闭非必要遥测/附加流量",
+  "accounts.claudeProviders.disableTrafficHint":
+    "注入 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1（第三方 Anthropic 兼容网关建议开启）。",
+  "accounts.claudeProviders.activateNowLabel": "保存后立即激活生效",
+  "accounts.claudeProviders.saveBtn": "保存配置",
+  "accounts.claudeProviders.savingBtn": "保存中...",
+  "accounts.claudeProviders.noticeSaved":
+    "已保存配置“{{name}}”。",
+  "accounts.claudeProviders.noticeActivated":
+    "已切换至“{{name}}”，新启动的 Claude Code 会话将立即生效（运行中的对话不受打断）。",
+  "accounts.claudeProviders.noticeDeleted":
+    "已删除配置“{{name}}”。",
+  "accounts.claudeProviders.noticeDeletedFallback":
+    "已删除配置“{{name}}”，并已自动回退至官方原生登录。",
+  "accounts.claudeProviders.errLoad": "加载 Claude Provider 配置失败。",
+  "accounts.claudeProviders.errSave": "保存 Claude Provider 配置失败。",
+  "accounts.claudeProviders.errDelete": "删除 Claude Provider 配置失败。",
+  "accounts.claudeProviders.errActivate": "切换 Claude Provider 配置失败。",
+  "accounts.claudeProviders.errNameRequired": "请输入配置名称（1–64 个字符）。",
+  "accounts.claudeProviders.errBaseUrlRequired": "请输入 Base URL。",
+  "accounts.claudeProviders.errBaseUrlHttps": "Base URL 必须是合法的 https:// 地址，且不能包含凭据、查询参数或片段。",
+  "accounts.claudeProviders.errBaseUrlBlocked": "该 Base URL 主机地址已被 SSRF 安全策略拦截。",
+  "accounts.claudeProviders.errModelInvalid":
+    "模型名称必须以字母或数字开头，且仅能包含字母、数字、'.'、'_'、':'、'/' 或 '-'。",
 } satisfies Record<keyof typeof EN_SETTINGS, string>;
