@@ -333,15 +333,15 @@ test.describe("Mobile Space Budget Gate (Phase 1 — 10-Member Stress Workroom +
     await newSessionDialog.getByRole("button", { name: "Create Session" }).click();
     await expect(newSessionDialog).toBeHidden({ timeout: 15_000 });
 
+    const timeline = page.getByTestId("session-message-timeline");
     await expect(
-      page.getByText(/FAKE_ACP_REPLY:.*Phase 2 mobile coding session space budget baseline/)
+      timeline.getByText(/FAKE_ACP_REPLY:.*Phase 2 mobile coding session space budget baseline/).first()
     ).toBeVisible({ timeout: 25_000 });
 
     // =========================================================================
     // 2. 390×844 Static Budget: message list >= 70% (>= 590px), config trigger
     //    <= 34px with 0 right-edge clipping, textarea >= 16px & <= 48px empty
     // =========================================================================
-    const timeline = page.getByTestId("session-message-timeline");
     const configTrigger = page.getByTestId("mobile-session-config-trigger");
     const plusBtn = page.getByTestId("mobile-session-plus-btn");
     const textarea = page.locator("textarea:visible").last();
