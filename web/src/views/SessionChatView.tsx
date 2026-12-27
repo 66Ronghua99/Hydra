@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  isAbsoluteFilePath,
   type HydraClient,
   type ContentMessage,
   type MachineInfo,
@@ -9,6 +10,10 @@ import {
   type VaultKeyManager,
 } from "@hydra/protocol";
 import { FileViewerModal } from "../components/FileViewerModal.js";
+import {
+  FileLinkCandidatesModal,
+  type FileLinkCandidatesModalState,
+} from "../components/FileLinkCandidatesModal.js";
 import { GitDiffModal } from "../components/GitDiffModal.js";
 import { RewindSessionModal } from "../components/RewindSessionModal.js";
 import { SessionChatHeader } from "../components/chat/SessionChatHeader.js";
@@ -39,6 +44,11 @@ import {
   MOBILE_BACK_PRIORITY,
   useMobileBackLayer,
 } from "../components/mobile/MobileBackStackContext.js";
+import {
+  extractContextHintPaths,
+  resolveProjectFileLink,
+  type FileLinkCandidate,
+} from "../utils/resolveProjectFileLink.js";
 
 export {
   SMOOTH_SCROLL_LOCK_MS,
@@ -81,6 +91,8 @@ interface Props {
   onSessionRebound?: (oldSessionKey: string, nextSummary: SessionSummary) => void;
   syncGeneration?: number;
   onOpenFileLinkTab?: (link: ParsedFileLink) => void;
+  /** When true, delegates raw file links directly to `onOpenFileLinkTab` (e.g. Workroom multi-workspace resolver). */
+  delegateFileLinkResolution?: boolean;
   onOpenFilesPanel?: () => void;
   onOpenDiffTab?: () => void;
   onOpenNewSession?: (opts?: { machineId?: string; projectPath?: string; agent?: string }) => void;
@@ -114,6 +126,7 @@ function SessionChatViewInner({
   onSessionRebound,
   syncGeneration = 0,
   onOpenFileLinkTab,
+  delegateFileLinkResolution = false,
   onOpenFilesPanel,
   onOpenDiffTab,
   onOpenNewSession,
@@ -131,10 +144,27 @@ function SessionChatViewInner({
   const abortStateRef = useRef<AbortState>(IDLE_ABORT_STATE);
   const [err, setErr] = useState("");
   const [fileModal, setFileModal] = useState<ParsedFileLink | { path?: string } | null>(null);
+  const [fileLinkCandidates, setFileLinkCandidates] =
+    useState<FileLinkCandidatesModalState | null>(null);
   const [showDiff, setShowDiff] = useState(false);
   const activeSessionKeyRef = useRef<string>(sessionKey);
   activeSessionKeyRef.current = sessionKey;
+  const isTabVisibleRef = useRef<boolean>(isTabVisible);
+  isTabVisibleRef.current = isTabVisible;
+  const fileLinkResolveSeqRef = useRef(0);
   const unmountedRef = useRef(false);
+
+  useEffect(() => {
+    fileLinkResolveSeqRef.current += 1;
+    setFileLinkCandidates(null);
+  }, [sessionKey]);
+
+  useEffect(() => {
+    if (!isTabVisible) {
+      fileLinkResolveSeqRef.current += 1;
+      setFileLinkCandidates(null);
+    }
+  }, [isTabVisible]);
 
   // Imperative refs bridged to `SessionComposerContainer` so typing never re-renders SessionChatView.
   const composerBridgeRef = useRef<SessionComposerBridge | null>(null);
@@ -283,13 +313,99 @@ function SessionChatViewInner({
   const onOpenFileLinkTabRef = useRef(onOpenFileLinkTab);
   onOpenFileLinkTabRef.current = onOpenFileLinkTab;
 
-  const handleOpenFileLink = useCallback((link: ParsedFileLink) => {
+  const openSessionResolvedFile = useCallback((resolvedLink: ParsedFileLink) => {
     if (onOpenFileLinkTabRef.current) {
-      onOpenFileLinkTabRef.current(link);
+      onOpenFileLinkTabRef.current(resolvedLink);
     } else {
-      setFileModal(link);
+      setFileModal(resolvedLink);
     }
   }, []);
+
+  const handleSelectFileLinkCandidate = useCallback(
+    (candidate: FileLinkCandidate, link: ParsedFileLink) => {
+      setFileLinkCandidates(null);
+      setErr("");
+      openSessionResolvedFile({ ...link, path: candidate.filePath });
+    },
+    [openSessionResolvedFile]
+  );
+
+  const handleOpenFileLink = useCallback(
+    (link: ParsedFileLink) => {
+      if (
+        (delegateFileLinkResolution && onOpenFileLinkTabRef.current) ||
+        !session.project_path ||
+        isAbsoluteFilePath(link.path)
+      ) {
+        fileLinkResolveSeqRef.current += 1;
+        setFileLinkCandidates(null);
+        openSessionResolvedFile(link);
+        return;
+      }
+      const reqId = ++fileLinkResolveSeqRef.current;
+      const reqSessionKey = activeSessionKeyRef.current;
+      const contextHintPaths = extractContextHintPaths(
+        messagesRef.current.map((m) => m.markdown),
+        session.project_path
+      );
+      void resolveProjectFileLink({
+        client,
+        machineId: session.machine_id,
+        link,
+        roots: [
+          {
+            projectPath: session.project_path,
+            projectName: session.project_name || session.project_id,
+            isPrimary: true,
+          },
+        ],
+        directFallback: {
+          projectPath: session.project_path,
+          projectName: session.project_name || session.project_id,
+          filePath: link.path,
+          isPrimary: true,
+        },
+        contextHintPaths,
+      }).then((outcome) => {
+        if (
+          unmountedRef.current ||
+          !isTabVisibleRef.current ||
+          reqId !== fileLinkResolveSeqRef.current ||
+          reqSessionKey !== activeSessionKeyRef.current
+        ) {
+          return;
+        }
+        if (outcome.kind === "open") {
+          setFileLinkCandidates(null);
+          setErr("");
+          openSessionResolvedFile(outcome.link);
+          return;
+        }
+        if (outcome.kind === "ambiguous") {
+          setErr("");
+          setFileLinkCandidates({
+            requestedPath: outcome.requestedPath,
+            link: outcome.link,
+            candidates: outcome.candidates,
+          });
+          return;
+        }
+        setFileLinkCandidates(null);
+        setErr(t("files.linkNotFound", { path: outcome.requestedPath }));
+      });
+    },
+    [
+      client,
+      delegateFileLinkResolution,
+      messagesRef,
+      openSessionResolvedFile,
+      session.machine_id,
+      session.project_id,
+      session.project_name,
+      session.project_path,
+      t,
+    ]
+  );
 
   useEffect(() => {
     unmountedRef.current = false;
@@ -796,6 +912,13 @@ function SessionChatViewInner({
           highlightStart={"startLine" in fileModal ? fileModal.startLine : undefined}
           highlightEnd={"endLine" in fileModal ? fileModal.endLine : undefined}
           onClose={() => setFileModal(null)}
+        />
+      )}
+      {fileLinkCandidates && (
+        <FileLinkCandidatesModal
+          state={fileLinkCandidates}
+          onSelect={handleSelectFileLinkCandidate}
+          onClose={() => setFileLinkCandidates(null)}
         />
       )}
       {showDiff && (

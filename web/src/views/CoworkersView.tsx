@@ -321,12 +321,17 @@ function CoworkersViewInner({
     [coworkers]
   );
 
+  const [subView, setSubView] = useState<CoworkersSubView>(initialSubView);
+
   const {
     roomActionBusy,
     inlineFileModal,
     setInlineFileModal,
     inlineDiffModal,
     setInlineDiffModal,
+    fileLinkCandidates,
+    setFileLinkCandidates,
+    handleSelectFileLinkCandidate,
     handleExportCoworkers,
     handleCancelDraftJob,
     handleDismissDraftJob,
@@ -345,6 +350,8 @@ function CoworkersViewInner({
     activeMachine,
     activeMachineId,
     selectedWorkroom,
+    messages,
+    fileLinkSurfaceActive: isTabVisible && subView === "workrooms",
     onRequestUnlock,
     setError,
     setRoomActionErr,
@@ -360,7 +367,6 @@ function CoworkersViewInner({
     t,
   });
 
-  const [subView, setSubView] = useState<CoworkersSubView>(initialSubView);
   const [perspective, setPerspective] = useState<WorkroomCenterPerspective>(initialPerspective);
   const [inspectedMemberId, setInspectedMemberId] = useState<string | null>(
     initialInspectedMemberId
@@ -1578,6 +1584,9 @@ function CoworkersViewInner({
         recruitDefaultScopeRoot={recruitDefaultScopeRoot}
         inlineFileModal={inlineFileModal}
         inlineDiffModal={inlineDiffModal}
+        fileLinkCandidates={fileLinkCandidates}
+        onSelectFileLinkCandidate={handleSelectFileLinkCandidate}
+        onCloseFileLinkCandidates={() => setFileLinkCandidates(null)}
         selectedWorkroom={selectedWorkroom}
         scheduleModal={scheduleModal}
         onCloseScheduleModal={() => setScheduleModal(null)}

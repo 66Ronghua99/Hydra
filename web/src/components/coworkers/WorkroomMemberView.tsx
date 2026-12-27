@@ -441,6 +441,7 @@ export function WorkroomMemberView({
             onSessionChanged={onReloadWorkroom}
             syncGeneration={syncGeneration}
             onOpenFileLinkTab={onOpenFileLink}
+            delegateFileLinkResolution={true}
             onOpenFilesPanel={handleOpenFilesPanel}
             onOpenDiffTab={handleOpenDiffTab}
             onCustomSendPrompt={handleSendToInspectedMember}

@@ -1263,8 +1263,8 @@ func (s *Service) SearchFiles(projectPath, query string, limit int) (*protocol.F
 		limit = MaxSearchLimit
 	}
 
-	q := strings.ToLower(strings.TrimSpace(query))
-	terms := strings.Fields(q)
+	q := normalizeSearchQuery(query)
+	terms := normalizeSearchTerms(strings.Fields(strings.ToLower(strings.TrimSpace(query))))
 
 	type scoredEntry struct {
 		entry protocol.FileTreeEntry
@@ -1379,36 +1379,70 @@ func (s *Service) SearchFiles(projectPath, query string, limit int) (*protocol.F
 	}, nil
 }
 
-func scoreFileMatch(name, relSlash, query string, terms []string) (int, bool) {
-	if query == "" {
+func normalizeSearchQuery(query string) string {
+	s := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(query)), "\\", "/")
+	for {
+		switch {
+		case strings.HasPrefix(s, "./"):
+			s = strings.TrimPrefix(s, "./")
+		case strings.HasPrefix(s, "/"):
+			s = strings.TrimPrefix(s, "/")
+		case strings.HasSuffix(s, "/"):
+			s = strings.TrimSuffix(s, "/")
+		default:
+			return s
+		}
+	}
+}
+
+func normalizeSearchTerms(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(raw))
+	for _, t := range raw {
+		norm := strings.ReplaceAll(t, "\\", "/")
+		if norm != "" {
+			out = append(out, norm)
+		}
+	}
+	return out
+}
+
+func scoreFileMatch(name, relSlash, normQuery string, normTerms []string) (int, bool) {
+	if normQuery == "" {
 		return 100, true
 	}
 	lowerName := strings.ToLower(name)
 	lowerPath := strings.ToLower(relSlash)
 	switch {
-	case lowerName == query:
+	case lowerPath == normQuery:
 		return 0, true
-	case strings.HasPrefix(lowerName, query):
+	case strings.HasSuffix(lowerPath, "/"+normQuery):
 		return 1, true
-	case strings.Contains(lowerName, query):
+	case lowerName == normQuery:
+		return 1, true
+	case strings.HasPrefix(lowerName, normQuery):
 		return 2, true
-	case strings.Contains(lowerPath, query):
+	case strings.Contains(lowerName, normQuery):
 		return 3, true
+	case strings.Contains(lowerPath, normQuery):
+		return 4, true
 	}
-	if len(terms) > 1 {
+	if len(normTerms) > 1 {
 		allMatch := true
-		for _, t := range terms {
+		for _, t := range normTerms {
 			if !strings.Contains(lowerPath, t) {
 				allMatch = false
 				break
 			}
 		}
 		if allMatch {
-			return 4, true
+			return 5, true
 		}
 	}
-	if isSubsequence(query, lowerPath) {
-		return 5, true
+	if isSubsequence(normQuery, lowerPath) {
+		return 6, true
 	}
 	return 0, false
 }

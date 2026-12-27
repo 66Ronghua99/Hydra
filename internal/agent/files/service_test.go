@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -871,6 +872,91 @@ func TestSearchFilesRankingAndSecurity(t *testing.T) {
 	}
 	if !lim.Truncated || len(lim.Entries) != 2 {
 		t.Fatalf("expected truncated=true len=2, got %+v", lim)
+	}
+}
+
+func TestSearchFilesExactSuffixRankingAndSubdirSecrets(t *testing.T) {
+	root := t.TempDir()
+	proj := filepath.Join(root, "repo")
+
+	dirs := []string{
+		"episodes/ep01",
+		"episodes/ep02",
+		"episodes/credentials",
+		"episodes/.ssh",
+		"x/ep01",
+	}
+	for _, d := range dirs {
+		if err := os.MkdirAll(filepath.Join(proj, d), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	// Create exact targets and 60 shorter substring decoys (e.g. x/ep01/script-v1.md.00 .. .59)
+	// so naive substring ranking would evict the exact suffix match past limit=5.
+	for _, rel := range []string{
+		"script-v1.md",
+		"script-v1.md.bak",
+		"episodes/ep01/script-v1.md",
+		"episodes/ep02/script-v1.md",
+		"episodes/ep01/.env",
+		"episodes/ep01/.env.local",
+		"episodes/ep01/server.key",
+		"episodes/ep01/credentials.yaml",
+		"episodes/credentials/token.yaml",
+		"episodes/.ssh/id_rsa",
+	} {
+		if err := os.WriteFile(filepath.Join(proj, rel), []byte("body:"+rel), 0o644); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+	for i := 0; i < 60; i++ {
+		decoy := fmt.Sprintf("x/ep01/script-v1.md.%02d", i)
+		if err := os.WriteFile(filepath.Join(proj, decoy), []byte("decoy"), 0o644); err != nil {
+			t.Fatalf("write %s: %v", decoy, err)
+		}
+	}
+
+	svc := newTestService(t, root)
+
+	// 1. Exact path-boundary suffix query ("ep01/script-v1.md") MUST rank episodes/ep01/script-v1.md
+	//    first even with 60 shorter substring decoys and tight limit=5.
+	suffixRes, rpcErr := svc.SearchFiles(proj, "ep01/script-v1.md", 5)
+	if rpcErr != nil {
+		t.Fatalf("SearchFiles suffix: %v", rpcErr)
+	}
+	if len(suffixRes.Entries) == 0 || suffixRes.Entries[0].Path != "episodes/ep01/script-v1.md" {
+		t.Fatalf("expected episodes/ep01/script-v1.md ranked #1, got %+v", suffixRes.Entries)
+	}
+
+	// 2. Bare basename query ("script-v1.md") ranks root exact match first, then both exact subdir matches,
+	//    strictly ahead of script-v1.md.bak and all 60 decoys.
+	bareRes, rpcErr := svc.SearchFiles(proj, "script-v1.md", 5)
+	if rpcErr != nil {
+		t.Fatalf("SearchFiles bare: %v", rpcErr)
+	}
+	if len(bareRes.Entries) < 3 {
+		t.Fatalf("expected at least 3 matches, got %+v", bareRes.Entries)
+	}
+	if bareRes.Entries[0].Path != "script-v1.md" ||
+		bareRes.Entries[1].Path != "episodes/ep01/script-v1.md" ||
+		bareRes.Entries[2].Path != "episodes/ep02/script-v1.md" {
+		t.Fatalf("unexpected bare basename ranking: %+v", bareRes.Entries)
+	}
+
+	// 3. Subdirectory sensitive files MUST NEVER be returned for direct or empty queries.
+	for _, secretQuery := range []string{".env", ".env.local", "server.key", "credentials.yaml", "token.yaml", "id_rsa", "ep01/.env", ""} {
+		res, err := svc.SearchFiles(proj, secretQuery, 50)
+		if err != nil {
+			t.Fatalf("SearchFiles(%q): %v", secretQuery, err)
+		}
+		for _, e := range res.Entries {
+			for _, forbidden := range []string{".env", "server.key", "credentials", "token.yaml", "id_rsa"} {
+				if strings.Contains(e.Path, forbidden) {
+					t.Fatalf("SearchFiles(%q) leaked sensitive file %q", secretQuery, e.Path)
+				}
+			}
+		}
 	}
 }
 

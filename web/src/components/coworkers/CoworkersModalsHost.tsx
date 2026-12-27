@@ -10,6 +10,7 @@ import type {
   CreateWorkroomScheduleRequest,
   HydraClient,
   MachineInfo,
+  ParsedFileLink,
   UpdateWorkroomScheduleRequest,
   VaultKeyManager,
   WorkroomSchedule,
@@ -43,7 +44,12 @@ import type {
   InlineFileModalState,
 } from "./useCoworkersActions.js";
 import { FileViewerModal } from "../FileViewerModal.js";
+import {
+  FileLinkCandidatesModal,
+  type FileLinkCandidatesModalState,
+} from "../FileLinkCandidatesModal.js";
 import { GitDiffModal } from "../GitDiffModal.js";
+import type { FileLinkCandidate } from "../../utils/resolveProjectFileLink.js";
 import { upsertDraftJobInList } from "../../hooks/coworkersDataHelpers.js";
 
 export interface CoworkerTransferModalState {
@@ -86,6 +92,9 @@ export interface CoworkersModalsHostProps {
   recruitDefaultScopeRoot?: string;
   inlineFileModal: InlineFileModalState | null;
   inlineDiffModal: InlineDiffModalState | null;
+  fileLinkCandidates?: FileLinkCandidatesModalState | null;
+  onSelectFileLinkCandidate?: (candidate: FileLinkCandidate, link: ParsedFileLink) => void;
+  onCloseFileLinkCandidates?: () => void;
   selectedWorkroom?: WorkroomSummary | null;
   scheduleModal?: { open: boolean; schedule: WorkroomSchedule | null } | null;
   onCloseScheduleModal?: () => void;
@@ -143,6 +152,9 @@ export function CoworkersModalsHost({
   recruitDefaultScopeRoot = "",
   inlineFileModal,
   inlineDiffModal,
+  fileLinkCandidates = null,
+  onSelectFileLinkCandidate,
+  onCloseFileLinkCandidates,
   selectedWorkroom = null,
   scheduleModal = null,
   onCloseScheduleModal,
@@ -403,6 +415,15 @@ export function CoworkersModalsHost({
           machineId={activeMachineId}
           projectPath={inlineDiffModal.projectPath}
           onClose={() => setInlineDiffModal(null)}
+        />
+      )}
+
+      {/* Ambiguous File Reference Candidate Picker (desktop modal / mobile BottomSheet) */}
+      {fileLinkCandidates && onSelectFileLinkCandidate && onCloseFileLinkCandidates && (
+        <FileLinkCandidatesModal
+          state={fileLinkCandidates}
+          onSelect={onSelectFileLinkCandidate}
+          onClose={onCloseFileLinkCandidates}
         />
       )}
 
