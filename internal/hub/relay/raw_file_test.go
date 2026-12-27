@@ -23,6 +23,7 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/agent/files"
 	"github.com/66Ronghua99/Hydra/internal/agent/guard"
+	"github.com/66Ronghua99/Hydra/internal/agent/rpcwiring"
 	"github.com/66Ronghua99/Hydra/internal/crypto"
 	"github.com/66Ronghua99/Hydra/internal/hub/auth"
 	"github.com/66Ronghua99/Hydra/internal/hub/compress"
@@ -165,7 +166,12 @@ func newFullStackRawFileEnv(t *testing.T) (*testHubEnv, string, string, string) 
 		MachineID:   machineID,
 		MachineName: "raw-media-box",
 	}
-	tc := agentclient.NewTunnelClient(agentCfg, mPriv, g, nil, nil, filesSvc, nil)
+	tc := agentclient.NewTunnelClient(agentCfg, mPriv, g, filesSvc)
+	rpcwiring.RegisterAll(tc, rpcwiring.Dependencies{
+		Config: agentCfg,
+		Guard:  g,
+		Files:  filesSvc,
+	})
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go func() {
@@ -933,11 +939,18 @@ func TestRawMediaChunkedConcurrentFileTreeAndHeartbeatNoHoLBlocking(t *testing.T
 	if err != nil {
 		t.Fatalf("guard.New: %v", err)
 	}
-	tc := agentclient.NewTunnelClient(&config.Config{
+	pacedCfg := &config.Config{
 		HubURL:      proxyURL,
 		MachineID:   machineID,
 		MachineName: "paced-nas-box",
-	}, mPriv, g, nil, nil, files.NewService(g, config.DefaultSecretDenyGlobs()), nil)
+	}
+	pacedFiles := files.NewService(g, config.DefaultSecretDenyGlobs())
+	tc := agentclient.NewTunnelClient(pacedCfg, mPriv, g, pacedFiles)
+	rpcwiring.RegisterAll(tc, rpcwiring.Dependencies{
+		Config: pacedCfg,
+		Guard:  g,
+		Files:  pacedFiles,
+	})
 	ctx, cancel := context.WithCancel(context.Background())
 	runDone := make(chan struct{})
 	go func() {
@@ -1162,6 +1175,9 @@ func TestRawMediaChunkedCompatAndFailClosed502(t *testing.T) {
 				})
 				_ = agentConn.Write(ctx, websocket.MessageText, errResp)
 
+			case "stalled_before_chunk0":
+				// Never send chunk 0 -> Hub must return 504 before writing headers.
+
 			case "stalled_after_chunk0":
 				writeRawHYB1(protocol.RawFileFrameHeader{
 					ID: req.ID, Path: "a.pdf", MIMEType: "application/pdf",
@@ -1184,9 +1200,9 @@ func TestRawMediaChunkedCompatAndFailClosed502(t *testing.T) {
 		if err != nil {
 			return nil, nil, err
 		}
-		b, _ := io.ReadAll(resp.Body)
+		b, readErr := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
-		return resp, b, nil
+		return resp, b, readErr
 	}
 
 	// 1. Old Agent single-frame response (even >128 KiB) works cleanly and Hub sets Chunked=true.
@@ -1196,15 +1212,41 @@ func TestRawMediaChunkedCompatAndFailClosed502(t *testing.T) {
 		t.Fatalf("old_agent_single_frame: %v", err)
 	}
 	if !(<-sawChunkedFlag) {
-		t.Fatalf("expected Hub callRawFile to request Chunked=true")
+		t.Fatalf("expected Hub streamRawFile to request Chunked=true")
 	}
 	if rOK.StatusCode != http.StatusOK || !bytes.Equal(bOK, legacyBigPDF) {
 		t.Fatalf("old_agent_single_frame mismatch: status=%d len=%d", rOK.StatusCode, len(bOK))
 	}
 
-	// 2. All malformed/tampered/out-of-order chunk streams fail-closed with 502.
-	badModes := []string{
-		"out_of_order_first",
+	// 2a. Pre-header / chunk-0 violation still fails closed with HTTP 502.
+	t.Run("out_of_order_first", func(t *testing.T) {
+		modeCh <- "out_of_order_first"
+		resp, body, err := doRaw()
+		if err != nil {
+			t.Fatalf("out_of_order_first request failed: %v", err)
+		}
+		<-sawChunkedFlag
+		if resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("out_of_order_first: status=%d, want 502 (body=%s)", resp.StatusCode, string(body))
+		}
+	})
+
+	// 2b. Pre-header stall before chunk 0 still times out cleanly with HTTP 504.
+	t.Run("stalled_before_chunk0", func(t *testing.T) {
+		modeCh <- "stalled_before_chunk0"
+		resp, _, err := doRaw()
+		if err != nil {
+			t.Fatalf("stalled_before_chunk0 request failed: %v", err)
+		}
+		<-sawChunkedFlag
+		if resp.StatusCode != http.StatusGatewayTimeout {
+			t.Fatalf("stalled_before_chunk0: status=%d, want 504", resp.StatusCode)
+		}
+	})
+
+	// 2c. Zero-buffer streaming HYB1: post-chunk-0 mid-stream faults abort before
+	// completing Content-Length so the client observes io.ErrUnexpectedEOF (truncated stream).
+	midStreamFaultModes := []string{
 		"out_of_order_second",
 		"tampered_mime",
 		"tampered_etag",
@@ -1212,30 +1254,18 @@ func TestRawMediaChunkedCompatAndFailClosed502(t *testing.T) {
 		"size_underflow",
 		"size_overflow",
 		"mid_stream_text_frame",
+		"stalled_after_chunk0",
 	}
-	for _, m := range badModes {
+	for _, m := range midStreamFaultModes {
 		t.Run(m, func(t *testing.T) {
 			modeCh <- m
-			resp, body, err := doRaw()
-			if err != nil {
-				t.Fatalf("%s request failed: %v", m, err)
-			}
+			resp, body, readErr := doRaw()
 			<-sawChunkedFlag
-			if resp.StatusCode != http.StatusBadGateway {
-				t.Fatalf("%s: status=%d, want 502 (body=%s)", m, resp.StatusCode, string(body))
+			if readErr == nil && (resp == nil || resp.ContentLength <= 0 || int64(len(body)) >= resp.ContentLength) {
+				t.Fatalf("%s: expected mid-stream abort / io.ErrUnexpectedEOF, got status=%v len=%d contentLength=%v err=%v",
+					m, resp.StatusCode, len(body), resp.ContentLength, readErr)
 			}
 		})
-	}
-
-	// 3. Stalled transfer after chunk 0 times out cleanly with 504 (honoring rawFileTimeoutOverride).
-	modeCh <- "stalled_after_chunk0"
-	r504, _, err := doRaw()
-	if err != nil {
-		t.Fatalf("stalled_after_chunk0: %v", err)
-	}
-	<-sawChunkedFlag
-	if r504.StatusCode != http.StatusGatewayTimeout {
-		t.Fatalf("stalled_after_chunk0: status=%d, want 504", r504.StatusCode)
 	}
 
 	// 4. Channel overflow on rawFileWaiter immediately fails closed with errRawFileInvalid.

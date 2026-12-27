@@ -292,7 +292,12 @@ func TestHubEnrollHandshakeRelayAndOfflineNotify(t *testing.T) {
 	// 4. Machine connects over /ws/agent and completes Ed25519 challenge-response
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	agentConn, err := dialAndAuthAgent(t, ctx, env.srv.URL, machineID, mPriv)
+	agentConn, err := dialAndAuthAgentWithMeta(t, ctx, env.srv.URL, machineID, mPriv, protocol.AuthResponse{
+		Capabilities: &protocol.AgentCapabilities{
+			ReadActions:  []string{protocol.ActionListSessions, protocol.ActionReadMessages},
+			WriteActions: []string{protocol.ActionSendPrompt},
+		},
+	})
 	if err != nil {
 		t.Fatalf("dialAndAuthAgent: %v", err)
 	}
@@ -1188,14 +1193,16 @@ func TestInteractionRequestedTriggersOfflinePushWithoutPersistence(t *testing.T)
 }
 
 func TestIsKnownActionIncludesFileSearch(t *testing.T) {
-	if !isKnownAction(protocol.ActionFileSearch) {
-		t.Fatalf("expected Hub router allowlist to accept %q", protocol.ActionFileSearch)
+	if !isMachineRelayAction(protocol.ActionFileSearch) {
+		t.Fatalf("expected Hub router syntax gate to accept %q", protocol.ActionFileSearch)
 	}
-	if !isKnownAction(protocol.ActionDismissError) {
-		t.Fatalf("expected Hub router allowlist to accept %q", protocol.ActionDismissError)
+	if !isMachineRelayAction(protocol.ActionDismissError) {
+		t.Fatalf("expected Hub router syntax gate to accept %q", protocol.ActionDismissError)
 	}
-	if isKnownAction("unknown_rpc_action") {
-		t.Fatalf("expected Hub router allowlist to reject unknown actions")
+	for _, invalid := range []string{"", "UPPER_CASE", "dotted.event", "bad action", strings.Repeat("a", 65)} {
+		if isMachineRelayAction(invalid) {
+			t.Fatalf("expected Hub router syntax gate to reject %q", invalid)
+		}
 	}
 }
 
@@ -1232,12 +1239,12 @@ func TestIsKnownActionIncludesTaskHubActions(t *testing.T) {
 		protocol.ActionSelfUpdate,
 	}
 	for _, a := range actions {
-		if !isKnownAction(a) {
-			t.Fatalf("expected Hub router allowlist to accept %q", a)
+		if !isMachineRelayAction(a) {
+			t.Fatalf("expected Hub router syntax gate to accept %q", a)
 		}
 	}
-	if isKnownAction(protocol.ActionHubSelfUpdate) {
-		t.Fatalf("expected Hub router allowlist to reject hub-only action %q on machine RPC", protocol.ActionHubSelfUpdate)
+	if isMachineRelayAction(protocol.ActionHubSelfUpdate) {
+		t.Fatalf("expected Hub router gate to reject hub-only action %q on machine RPC", protocol.ActionHubSelfUpdate)
 	}
 }
 
@@ -1849,14 +1856,14 @@ func TestClientWSCompressionAndOriginEnforcement(t *testing.T) {
 }
 
 func TestNetworkConfigActionGatingAndRelay(t *testing.T) {
-	if !isKnownAction(protocol.ActionGetMachineNetworkConfig) {
-		t.Fatalf("expected Hub router allowlist to accept %q", protocol.ActionGetMachineNetworkConfig)
+	if !isMachineRelayAction(protocol.ActionGetMachineNetworkConfig) {
+		t.Fatalf("expected Hub router gate to accept %q", protocol.ActionGetMachineNetworkConfig)
 	}
-	if !isKnownAction(protocol.ActionSetMachineNetworkConfig) {
-		t.Fatalf("expected Hub router allowlist to accept %q", protocol.ActionSetMachineNetworkConfig)
+	if !isMachineRelayAction(protocol.ActionSetMachineNetworkConfig) {
+		t.Fatalf("expected Hub router gate to accept %q", protocol.ActionSetMachineNetworkConfig)
 	}
-	if isKnownAction(protocol.ActionSetHubNetworkConfig) {
-		t.Fatalf("expected Hub router allowlist to reject hub-only action %q on machine RPC", protocol.ActionSetHubNetworkConfig)
+	if isMachineRelayAction(protocol.ActionSetHubNetworkConfig) {
+		t.Fatalf("expected Hub router gate to reject hub-only action %q on machine RPC", protocol.ActionSetHubNetworkConfig)
 	}
 
 	env := newTestHubEnv(t)
@@ -2056,8 +2063,8 @@ func TestRouterOnMachineConnectedCallback(t *testing.T) {
 
 func TestPromptQueueActionGatingRelayAndEventPassThrough(t *testing.T) {
 	for _, action := range []string{protocol.ActionCancelQueuedPrompt, protocol.ActionInsertQueuedPrompt} {
-		if !isKnownAction(action) {
-			t.Fatalf("expected Hub router allowlist to accept %q", action)
+		if !isMachineRelayAction(action) {
+			t.Fatalf("expected Hub router gate to accept %q", action)
 		}
 		if !protocol.IsControlWriteAction(action) {
 			t.Fatalf("expected %q to be classified as control write action", action)
@@ -2496,20 +2503,19 @@ func TestIsKnownActionCoversCLIAccountRPCs(t *testing.T) {
 		protocol.ActionDeleteCLIAccount,
 	}
 	for _, action := range allowed {
-		if !isKnownAction(action) {
-			t.Fatalf("expected Hub relay isKnownAction(%q) == true", action)
+		if !isMachineRelayAction(action) {
+			t.Fatalf("expected Hub relay isMachineRelayAction(%q) == true", action)
 		}
 	}
 
-	// Events and unknown actions must not be accepted as RPC actions.
+	// Events must not be accepted as RPC actions.
 	disallowed := []string{
 		protocol.EventCLIAccountUpdated,
 		protocol.EventCLILoginUpdated,
-		"unknown_cli_account_action",
 	}
 	for _, action := range disallowed {
-		if isKnownAction(action) {
-			t.Fatalf("expected Hub relay isKnownAction(%q) == false", action)
+		if isMachineRelayAction(action) {
+			t.Fatalf("expected Hub relay isMachineRelayAction(%q) == false", action)
 		}
 	}
 }
@@ -2569,8 +2575,8 @@ func TestIsKnownActionCoversCoworkerRPCs(t *testing.T) {
 		t.Fatalf("expected 46 coworker actions, got %d", len(allowed))
 	}
 	for _, action := range allowed {
-		if !isKnownAction(action) {
-			t.Fatalf("expected Hub relay isKnownAction(%q) == true", action)
+		if !isMachineRelayAction(action) {
+			t.Fatalf("expected Hub relay isMachineRelayAction(%q) == true", action)
 		}
 	}
 
@@ -2583,11 +2589,10 @@ func TestIsKnownActionCoversCoworkerRPCs(t *testing.T) {
 		protocol.EventWorkroomMemberStatus,
 		protocol.EventWorkroomNeedsAttention,
 		protocol.EventWorkroomSchedulesUpdated,
-		"unknown_coworker_action",
 	}
 	for _, action := range disallowed {
-		if isKnownAction(action) {
-			t.Fatalf("expected Hub relay isKnownAction(%q) == false", action)
+		if isMachineRelayAction(action) {
+			t.Fatalf("expected Hub relay isMachineRelayAction(%q) == false", action)
 		}
 	}
 }
@@ -2640,15 +2645,15 @@ func TestRPCTimeoutForAction(t *testing.T) {
 		protocol.ActionDismissTaskHubDraft,
 	}
 	for _, action := range taskHubDraftActions {
-		if !isKnownAction(action) {
-			t.Fatalf("expected Hub relay isKnownAction(%q) == true", action)
+		if !isMachineRelayAction(action) {
+			t.Fatalf("expected Hub relay isMachineRelayAction(%q) == true", action)
 		}
 		if got := rpcTimeoutForAction(action); got != rpcTimeout {
 			t.Fatalf("expected async TaskHub draft action %q to use default short rpcTimeout %v, got %v", action, rpcTimeout, got)
 		}
 	}
-	if isKnownAction(protocol.EventTaskHubDraftJobUpdated) {
-		t.Fatalf("event %q must not be in isKnownAction", protocol.EventTaskHubDraftJobUpdated)
+	if isMachineRelayAction(protocol.EventTaskHubDraftJobUpdated) {
+		t.Fatalf("event %q must not be accepted as RPC action", protocol.EventTaskHubDraftJobUpdated)
 	}
 
 	// All 5 Workroom Schedule actions MUST be allowlisted and use default short rpcTimeout.
@@ -2660,15 +2665,15 @@ func TestRPCTimeoutForAction(t *testing.T) {
 		protocol.ActionTriggerWorkroomSchedule,
 	}
 	for _, action := range workroomScheduleActions {
-		if !isKnownAction(action) {
-			t.Fatalf("expected Hub relay isKnownAction(%q) == true", action)
+		if !isMachineRelayAction(action) {
+			t.Fatalf("expected Hub relay isMachineRelayAction(%q) == true", action)
 		}
 		if got := rpcTimeoutForAction(action); got != rpcTimeout {
 			t.Fatalf("expected Workroom schedule action %q to use default short rpcTimeout %v, got %v", action, rpcTimeout, got)
 		}
 	}
-	if isKnownAction(protocol.EventWorkroomSchedulesUpdated) {
-		t.Fatalf("event %q must not be in isKnownAction", protocol.EventWorkroomSchedulesUpdated)
+	if isMachineRelayAction(protocol.EventWorkroomSchedulesUpdated) {
+		t.Fatalf("event %q must not be accepted as RPC action", protocol.EventWorkroomSchedulesUpdated)
 	}
 
 	// All 9 Coworker private skills & setup session actions MUST be allowlisted and use default short rpcTimeout.
@@ -2684,15 +2689,15 @@ func TestRPCTimeoutForAction(t *testing.T) {
 		protocol.ActionCloseCoworkerSetupSession,
 	}
 	for _, action := range coworkerSkillsSetupActions {
-		if !isKnownAction(action) {
-			t.Fatalf("expected Hub relay isKnownAction(%q) == true", action)
+		if !isMachineRelayAction(action) {
+			t.Fatalf("expected Hub relay isMachineRelayAction(%q) == true", action)
 		}
 		if got := rpcTimeoutForAction(action); got != rpcTimeout {
 			t.Fatalf("expected Coworker skill/setup action %q to use default short rpcTimeout %v, got %v", action, rpcTimeout, got)
 		}
 	}
-	if isKnownAction(protocol.EventCoworkerSetupSessionUpdated) {
-		t.Fatalf("event %q must not be in isKnownAction", protocol.EventCoworkerSetupSessionUpdated)
+	if isMachineRelayAction(protocol.EventCoworkerSetupSessionUpdated) {
+		t.Fatalf("event %q must not be accepted as RPC action", protocol.EventCoworkerSetupSessionUpdated)
 	}
 }
 
@@ -3337,18 +3342,18 @@ func TestIsKnownActionCoversMachineConfigAndProjectDirRPCs(t *testing.T) {
 		protocol.ActionRestartMachineAgent,
 	}
 	for _, act := range allowed {
-		if !isKnownAction(act) {
-			t.Fatalf("expected Hub relay isKnownAction(%q) == true", act)
+		if !isMachineRelayAction(act) {
+			t.Fatalf("expected Hub relay isMachineRelayAction(%q) == true", act)
 		}
 		if got := rpcTimeoutForAction(act); got != rpcTimeout {
 			t.Fatalf("expected default rpcTimeout (%v) for %s, got %v", rpcTimeout, act, got)
 		}
 	}
-	if isKnownAction(protocol.EventMachineConfigUpdated) {
-		t.Fatalf("event %q must not be accepted by isKnownAction", protocol.EventMachineConfigUpdated)
+	if isMachineRelayAction(protocol.EventMachineConfigUpdated) {
+		t.Fatalf("event %q must not be accepted as RPC action", protocol.EventMachineConfigUpdated)
 	}
-	if isKnownAction(protocol.EventMachineCLIInstallUpdated) {
-		t.Fatalf("event %q must not be accepted by isKnownAction", protocol.EventMachineCLIInstallUpdated)
+	if isMachineRelayAction(protocol.EventMachineCLIInstallUpdated) {
+		t.Fatalf("event %q must not be accepted as RPC action", protocol.EventMachineCLIInstallUpdated)
 	}
 }
 
@@ -3447,12 +3452,12 @@ func TestIsKnownActionCoversCoworkerWorkGroups(t *testing.T) {
 		protocol.ActionUpdateWorkroomOrg,
 	}
 	for _, a := range actions {
-		if !isKnownAction(a) {
-			t.Fatalf("expected relay isKnownAction(%q) == true", a)
+		if !isMachineRelayAction(a) {
+			t.Fatalf("expected relay isMachineRelayAction(%q) == true", a)
 		}
 	}
-	if isKnownAction(protocol.EventCoworkerGroupsUpdated) {
-		t.Fatalf("event %q must not be listed in isKnownAction", protocol.EventCoworkerGroupsUpdated)
+	if isMachineRelayAction(protocol.EventCoworkerGroupsUpdated) {
+		t.Fatalf("event %q must not be accepted as RPC action", protocol.EventCoworkerGroupsUpdated)
 	}
 }
 
@@ -3466,8 +3471,8 @@ func TestIsKnownActionCoversMachineAPIKeys(t *testing.T) {
 		protocol.ActionDeleteClaudeProfile,
 		protocol.ActionActivateClaudeProfile,
 	} {
-		if !isKnownAction(a) {
-			t.Fatalf("expected relay isKnownAction(%q) == true", a)
+		if !isMachineRelayAction(a) {
+			t.Fatalf("expected relay isMachineRelayAction(%q) == true", a)
 		}
 		if got := rpcTimeoutForAction(a); got != rpcTimeout {
 			t.Fatalf("rpcTimeoutForAction(%q) = %v, want %v", a, got, rpcTimeout)

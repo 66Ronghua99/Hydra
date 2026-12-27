@@ -267,30 +267,30 @@ func (e *RPCError) Error() string {
 }
 
 type WireFrame struct {
-	Type      string          `json:"type"`
-	ID        string          `json:"id,omitempty"`
-	Action    string          `json:"action,omitempty"`
-	MachineID string          `json:"machine_id,omitempty"`
-	Payload   json.RawMessage `json:"payload,omitempty"`
-	Error     *RPCError       `json:"error,omitempty"`
+	Type         string                `json:"type"`
+	ID           string                `json:"id,omitempty"`
+	Action       string                `json:"action,omitempty"`
+	MachineID    string                `json:"machine_id,omitempty"`
+	Payload      json.RawMessage       `json:"payload,omitempty"`
+	Error        *RPCError             `json:"error,omitempty"`
+	Notification *PushNotificationMeta `json:"notification,omitempty"`
 }
-
 type AuthChallenge struct {
 	Nonce     string `json:"nonce"`
 	Timestamp int64  `json:"timestamp"`
 }
-
 type AuthResponse struct {
-	MachineID string `json:"machine_id"`
-	Nonce     string `json:"nonce"`
-	Timestamp int64  `json:"timestamp"`
-	Signature string `json:"signature"`
-	Version   string `json:"version,omitempty"`
-	Channel   string `json:"channel,omitempty"`
-	Commit    string `json:"commit,omitempty"`
-	OS        string `json:"os,omitempty"`
-	Arch      string `json:"arch,omitempty"`
-	Mode      string `json:"mode,omitempty"`
+	MachineID    string             `json:"machine_id"`
+	Nonce        string             `json:"nonce"`
+	Timestamp    int64              `json:"timestamp"`
+	Signature    string             `json:"signature"`
+	Version      string             `json:"version,omitempty"`
+	Channel      string             `json:"channel,omitempty"`
+	Commit       string             `json:"commit,omitempty"`
+	OS           string             `json:"os,omitempty"`
+	Arch         string             `json:"arch,omitempty"`
+	Mode         string             `json:"mode,omitempty"`
+	Capabilities *AgentCapabilities `json:"capabilities,omitempty"`
 }
 
 type SignedWriteEnvelope struct {

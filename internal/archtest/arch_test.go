@@ -18,7 +18,7 @@ import (
 const (
 	modulePrefix               = "github.com/66Ronghua99/Hydra/"
 	maxNewProdFileLOC          = 800
-	maxAgentClientInternalDeps = 20
+	maxAgentClientInternalDeps = 8
 )
 
 type goPackage struct {
@@ -76,10 +76,6 @@ var fileLOCRatchet = map[string]int{
 	"internal/agent/accounts/manager.go":        1316,
 	"internal/agent/adapters/opencode/adapter.go": 860,
 	"internal/agent/checkpoint/manager.go":      878,
-	"internal/agent/client/cli_installer.go":    1522,
-	"internal/agent/client/cli_update_check.go": 932,
-	"internal/agent/client/rpc_sessions.go":     972,
-	"internal/agent/client/tunnel.go":           1128,
 	"internal/agent/config/discover.go":         952,
 	"internal/agent/coworker/dispatcher.go":     2090,
 	"internal/agent/coworker/groups.go":         1216,
@@ -109,7 +105,6 @@ var fileLOCRatchet = map[string]int{
 	"internal/agent/watcher/rewind.go":          1091,
 	"internal/agent/watcher/scan.go":            970,
 	"internal/agent/watcher/session_rpcs.go":    887,
-	"internal/hub/relay/router.go":              2049,
 	"internal/hub/security/middleware.go":       862,
 	"internal/hub/store/store.go":               815,
 	"internal/hub/updater/coordinator.go":       924,
@@ -133,7 +128,6 @@ var legacyActrlAllowlist = map[string]struct{}{
 	"cmd/hydra/main.go":                          {},
 	"internal/agent/adapters/adapter.go":         {},
 	"internal/agent/checkpoint/manager.go":       {},
-	"internal/agent/client/project_dir.go":       {},
 	"internal/agent/config/config.go":            {},
 	"internal/agent/fspolicy/managed_root.go":    {},
 	"internal/agent/fspolicy/sensitive.go":       {},
@@ -141,6 +135,7 @@ var legacyActrlAllowlist = map[string]struct{}{
 	"internal/agent/runtime/broker/client.go":    {},
 	"internal/agent/runtime/broker/server.go":    {},
 	"internal/agent/skillsmgr/manager.go":        {},
+	"internal/agent/sysconfig/project_dir.go":    {},
 	"internal/agent/taskhub/config.go":           {},
 	"internal/agent/taskhub/manager.go":          {},
 	"internal/agent/taskhub/manager_rehydrate.go": {},

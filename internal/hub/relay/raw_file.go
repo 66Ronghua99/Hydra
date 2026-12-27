@@ -63,136 +63,6 @@ func (mc *machineConn) deliverRawBinary(hdr protocol.RawFileFrameHeader, body []
 	waiter.deliver(rawFileReply{header: hdr, body: body})
 }
 
-func (mc *machineConn) callRawFile(ctx context.Context, req protocol.FileReadRawRequest) (rawFileReply, error) {
-	if err := ctx.Err(); err != nil {
-		return rawFileReply{}, err
-	}
-	select {
-	case <-mc.closed:
-		return rawFileReply{}, errMachineDisconnected
-	default:
-	}
-
-	req.Chunked = true
-	payload, err := marshalNoEscape(req)
-	if err != nil {
-		return rawFileReply{}, err
-	}
-
-	reqID := uuid.NewString()
-	waiter := newRawFileWaiter()
-	mc.pendMu.Lock()
-	if mc.pendingRaw == nil {
-		mc.pendingRaw = make(map[string]*rawFileWaiter)
-	}
-	mc.pendingRaw[reqID] = waiter
-	mc.pendMu.Unlock()
-	defer func() {
-		mc.pendMu.Lock()
-		delete(mc.pendingRaw, reqID)
-		mc.pendMu.Unlock()
-	}()
-
-	if err := mc.sendFrame(protocol.WireFrame{
-		Type:      protocol.FrameTypeRPCRequest,
-		ID:        reqID,
-		Action:    protocol.ActionFileReadRaw,
-		MachineID: mc.id,
-		Payload:   payload,
-	}); err != nil {
-		select {
-		case <-mc.closed:
-			return rawFileReply{}, errMachineDisconnected
-		default:
-			return rawFileReply{}, err
-		}
-	}
-
-	nextReply := func() (rawFileReply, error) {
-		select {
-		case <-waiter.overflow:
-			return rawFileReply{}, fmt.Errorf("%w: chunk queue overflow", errRawFileInvalid)
-		default:
-		}
-		select {
-		case <-waiter.overflow:
-			return rawFileReply{}, fmt.Errorf("%w: chunk queue overflow", errRawFileInvalid)
-		case reply := <-waiter.ch:
-			return reply, nil
-		case <-mc.closed:
-			return rawFileReply{}, errMachineDisconnected
-		case <-ctx.Done():
-			return rawFileReply{}, ctx.Err()
-		}
-	}
-
-	first, err := nextReply()
-	if err != nil {
-		return rawFileReply{}, err
-	}
-	if first.textFrame != nil {
-		return first, nil
-	}
-	if first.header.TotalChunks == 0 {
-		// Legacy single-frame HYB1 response (old Agent or <= 128 KiB payload).
-		return first, nil
-	}
-
-	// Chunked HYB1 reassembly (strict fail-closed -> 502 on any violation).
-	hdr := first.header
-	if hdr.ChunkIndex != 0 ||
-		hdr.TotalChunks < 1 || hdr.TotalChunks > protocol.MaxRawFileChunks ||
-		hdr.Size <= 0 || hdr.Size > protocol.MaxRawFilePayloadBytes ||
-		!protocol.IsAllowedRawBinaryMIME(hdr.MIMEType) ||
-		hasRawControlChars(hdr.ETag) || hasRawControlChars(hdr.Path) ||
-		len(first.body) == 0 || int64(len(first.body)) > hdr.Size {
-		return rawFileReply{}, fmt.Errorf("%w: invalid initial chunk metadata", errRawFileInvalid)
-	}
-
-	initCap := int(hdr.Size)
-	if hdr.TotalChunks > 1 && len(first.body) < protocol.RawFileChunkSize/2 && initCap > len(first.body)*2 {
-		initCap = len(first.body) * 2
-	}
-	assembled := make([]byte, 0, initCap)
-	assembled = append(assembled, first.body...)
-
-	for expectedIdx := 1; expectedIdx < hdr.TotalChunks; expectedIdx++ {
-		chunk, err := nextReply()
-		if err != nil {
-			return rawFileReply{}, err
-		}
-		if chunk.textFrame != nil {
-			return rawFileReply{}, fmt.Errorf("%w: unexpected text frame mid-stream", errRawFileInvalid)
-		}
-		chdr := chunk.header
-		if chdr.ChunkIndex != expectedIdx ||
-			chdr.TotalChunks != hdr.TotalChunks ||
-			chdr.Size != hdr.Size ||
-			chdr.MIMEType != hdr.MIMEType ||
-			chdr.ETag != hdr.ETag ||
-			chdr.Path != hdr.Path ||
-			len(chunk.body) == 0 ||
-			int64(len(assembled))+int64(len(chunk.body)) > hdr.Size {
-			return rawFileReply{}, fmt.Errorf("%w: chunk %d integrity mismatch", errRawFileInvalid, expectedIdx)
-		}
-		assembled = append(assembled, chunk.body...)
-	}
-
-	select {
-	case <-waiter.overflow:
-		return rawFileReply{}, fmt.Errorf("%w: chunk queue overflow", errRawFileInvalid)
-	default:
-	}
-	if int64(len(assembled)) != hdr.Size {
-		return rawFileReply{}, fmt.Errorf("%w: assembled size %d does not match declared size %d", errRawFileInvalid, len(assembled), hdr.Size)
-	}
-
-	return rawFileReply{
-		header: hdr,
-		body:   assembled,
-	}, nil
-}
-
 func (rt *Router) handleRawFile(w http.ResponseWriter, r *http.Request) {
 	if errMsg, ok := security.ValidateRawFileFetch(rt.publicBaseURL, rt.isTailscaleServe(), r); !ok {
 		writeRawFileError(w, http.StatusForbidden, protocol.ErrUnauthorized, errMsg)
@@ -235,11 +105,83 @@ func (rt *Router) handleRawFile(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), rt.effectiveRawFileTimeout())
 	defer cancel()
 
-	reply, err := mc.callRawFile(ctx, protocol.FileReadRawRequest{
+	rt.streamRawFile(ctx, w, mc, protocol.FileReadRawRequest{
 		ProjectPath: projectPath,
 		Path:        filePath,
 		IfNoneMatch: ifNoneMatch,
+		Chunked:     true,
 	})
+}
+
+// streamRawFile proxies HYB1 binary file chunks directly from agent-server to
+// http.ResponseWriter without buffering the full <=10 MiB payload in Hub RAM.
+// Pre-header / chunk-0 violations return strict 502/503/504 HTTP errors;
+// post-chunk-0 mid-stream faults abort before completing Content-Length so the
+// HTTP client observes io.ErrUnexpectedEOF (matching media_stream.go).
+func (rt *Router) streamRawFile(ctx context.Context, w http.ResponseWriter, mc *machineConn, req protocol.FileReadRawRequest) {
+	if err := ctx.Err(); err != nil {
+		writeRawFileError(w, http.StatusGatewayTimeout, protocol.ErrInternal, "machine request timed out")
+		return
+	}
+	if mc.isClosed() {
+		writeRawFileError(w, http.StatusServiceUnavailable, protocol.ErrMachineOffline, "machine disconnected")
+		return
+	}
+
+	payload, err := marshalNoEscape(req)
+	if err != nil {
+		writeRawFileError(w, http.StatusInternalServerError, protocol.ErrInternal, "failed to encode file request")
+		return
+	}
+
+	reqID := uuid.NewString()
+	waiter := newRawFileWaiter()
+	mc.pendMu.Lock()
+	if mc.pendingRaw == nil {
+		mc.pendingRaw = make(map[string]*rawFileWaiter)
+	}
+	mc.pendingRaw[reqID] = waiter
+	mc.pendMu.Unlock()
+	defer func() {
+		mc.pendMu.Lock()
+		delete(mc.pendingRaw, reqID)
+		mc.pendMu.Unlock()
+	}()
+
+	if err := mc.sendFrame(protocol.WireFrame{
+		Type:      protocol.FrameTypeRPCRequest,
+		ID:        reqID,
+		Action:    protocol.ActionFileReadRaw,
+		MachineID: mc.id,
+		Payload:   payload,
+	}); err != nil {
+		if mc.isClosed() {
+			writeRawFileError(w, http.StatusServiceUnavailable, protocol.ErrMachineOffline, "machine disconnected")
+			return
+		}
+		writeRawFileError(w, http.StatusGatewayTimeout, protocol.ErrInternal, "machine request timed out")
+		return
+	}
+
+	nextReply := func() (rawFileReply, error) {
+		select {
+		case <-waiter.overflow:
+			return rawFileReply{}, fmt.Errorf("%w: chunk queue overflow", errRawFileInvalid)
+		default:
+		}
+		select {
+		case <-waiter.overflow:
+			return rawFileReply{}, fmt.Errorf("%w: chunk queue overflow", errRawFileInvalid)
+		case reply := <-waiter.ch:
+			return reply, nil
+		case <-mc.closed:
+			return rawFileReply{}, errMachineDisconnected
+		case <-ctx.Done():
+			return rawFileReply{}, ctx.Err()
+		}
+	}
+
+	first, err := nextReply()
 	if err != nil {
 		if errors.Is(err, errMachineDisconnected) {
 			writeRawFileError(w, http.StatusServiceUnavailable, protocol.ErrMachineOffline, "machine disconnected")
@@ -252,34 +194,91 @@ func (rt *Router) handleRawFile(w http.ResponseWriter, r *http.Request) {
 		writeRawFileError(w, http.StatusGatewayTimeout, protocol.ErrInternal, "machine request timed out")
 		return
 	}
-
-	if reply.textFrame != nil {
-		rt.writeRawFileTextReply(w, reply.textFrame)
+	if first.textFrame != nil {
+		rt.writeRawFileTextReply(w, first.textFrame)
 		return
 	}
 
-	// Secondary Hub MIME allowlist & metadata validation (fail-closed 502).
-	if !protocol.IsAllowedRawBinaryMIME(reply.header.MIMEType) ||
-		len(reply.body) > protocol.MaxRawFilePayloadBytes ||
-		int64(len(reply.body)) != reply.header.Size ||
-		hasRawControlChars(reply.header.ETag) ||
-		hasRawControlChars(reply.header.Path) {
+	hdr := first.header
+	if hdr.TotalChunks == 0 {
+		// Legacy single-frame HYB1 response (old Agent or <= 128 KiB payload).
+		if !protocol.IsAllowedRawBinaryMIME(hdr.MIMEType) ||
+			len(first.body) > protocol.MaxRawFilePayloadBytes ||
+			int64(len(first.body)) != hdr.Size ||
+			hasRawControlChars(hdr.ETag) ||
+			hasRawControlChars(hdr.Path) {
+			writeRawFileError(w, http.StatusBadGateway, protocol.ErrInternal, "invalid binary media response from agent")
+			return
+		}
+		writeRawFileOKHeaders(w.Header(), hdr)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(first.body)
+		return
+	}
+
+	// Strict chunk-0 metadata validation before committing HTTP 200 headers.
+	if hdr.ChunkIndex != 0 ||
+		hdr.TotalChunks < 1 || hdr.TotalChunks > protocol.MaxRawFileChunks ||
+		hdr.Size <= 0 || hdr.Size > protocol.MaxRawFilePayloadBytes ||
+		!protocol.IsAllowedRawBinaryMIME(hdr.MIMEType) ||
+		hasRawControlChars(hdr.ETag) || hasRawControlChars(hdr.Path) ||
+		len(first.body) == 0 || int64(len(first.body)) > hdr.Size ||
+		(hdr.TotalChunks == 1 && int64(len(first.body)) != hdr.Size) {
 		writeRawFileError(w, http.StatusBadGateway, protocol.ErrInternal, "invalid binary media response from agent")
 		return
 	}
 
-	setRawFileDefenseHeaders(w.Header())
-	w.Header().Set("Content-Type", reply.header.MIMEType)
-	w.Header().Set("Content-Length", strconv.Itoa(len(reply.body)))
-	if reply.header.ETag != "" {
-		w.Header().Set("ETag", reply.header.ETag)
-	}
-	if reply.header.Path != "" {
-		w.Header().Set("X-Hydra-File-Path", url.PathEscape(reply.header.Path))
-	}
-	w.Header().Set("X-Hydra-File-Size", strconv.FormatInt(reply.header.Size, 10))
+	writeRawFileOKHeaders(w.Header(), hdr)
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(reply.body)
+
+	flusher, _ := w.(http.Flusher)
+	if _, err := w.Write(first.body); err != nil {
+		return
+	}
+	if flusher != nil {
+		flusher.Flush()
+	}
+
+	written := int64(len(first.body))
+	for expectedIdx := 1; expectedIdx < hdr.TotalChunks; expectedIdx++ {
+		chunk, err := nextReply()
+		if err != nil || chunk.textFrame != nil {
+			return
+		}
+		chdr := chunk.header
+		nextWritten := written + int64(len(chunk.body))
+		if chdr.ChunkIndex != expectedIdx ||
+			chdr.TotalChunks != hdr.TotalChunks ||
+			chdr.Size != hdr.Size ||
+			chdr.MIMEType != hdr.MIMEType ||
+			chdr.ETag != hdr.ETag ||
+			chdr.Path != hdr.Path ||
+			len(chunk.body) == 0 ||
+			nextWritten > hdr.Size ||
+			(expectedIdx == hdr.TotalChunks-1 && nextWritten != hdr.Size) {
+			return
+		}
+		if _, err := w.Write(chunk.body); err != nil {
+			return
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+		written = nextWritten
+	}
+}
+
+func writeRawFileOKHeaders(h http.Header, hdr protocol.RawFileFrameHeader) {
+	setRawFileDefenseHeaders(h)
+	h.Set("Content-Type", hdr.MIMEType)
+	h.Set("Content-Length", strconv.FormatInt(hdr.Size, 10))
+	if hdr.ETag != "" {
+		h.Set("ETag", hdr.ETag)
+	}
+	if hdr.Path != "" {
+		h.Set("X-Hydra-File-Path", url.PathEscape(hdr.Path))
+	}
+	h.Set("X-Hydra-File-Size", strconv.FormatInt(hdr.Size, 10))
 }
 
 func (rt *Router) writeRawFileTextReply(w http.ResponseWriter, frame *protocol.WireFrame) {

@@ -89,12 +89,10 @@ func TestTunnelHeartbeatToleratesMissedPingsAndDisconnectsOnThreshold(t *testing
 		if err != nil {
 			t.Fatalf("guard.New: %v", err)
 		}
-		sp := &mockSessionProvider{
-			messages: map[string][]protocol.ContentMessage{
-				"codex:s1": {{Seq: 1, Role: "assistant", Markdown: "pong-recovered", Timestamp: 1}},
-			},
-		}
-		tc := NewTunnelClient(cfg, mPriv, g, nil, nil, nil, sp)
+		tc := NewTunnelClient(cfg, mPriv, g, nil)
+		tc.RegisterRead(protocol.ActionReadMessages, 0, func(_ context.Context, _ json.RawMessage) (any, *protocol.RPCError) {
+			return map[string]any{"messages": []protocol.ContentMessage{{Seq: 1, Role: "assistant", Markdown: "pong-recovered", Timestamp: 1}}}, nil
+		})
 		tc.pingIntervalOverride = 60 * time.Millisecond
 		tc.pingTimeoutOverride = 45 * time.Millisecond
 		tc.maxMissedPingsOverride = 3
@@ -202,7 +200,7 @@ func TestTunnelHeartbeatToleratesMissedPingsAndDisconnectsOnThreshold(t *testing
 		if err != nil {
 			t.Fatalf("guard.New: %v", err)
 		}
-		tc := NewTunnelClient(cfg, mPriv, g, nil, nil, nil, &mockSessionProvider{})
+		tc := NewTunnelClient(cfg, mPriv, g, nil)
 		tc.pingIntervalOverride = 60 * time.Millisecond
 		tc.pingTimeoutOverride = 45 * time.Millisecond
 		tc.maxMissedPingsOverride = 3
@@ -271,7 +269,7 @@ func TestTunnelHeartbeatToleratesMissedPingsAndDisconnectsOnThreshold(t *testing
 		if err != nil {
 			t.Fatalf("guard.New: %v", err)
 		}
-		tc := NewTunnelClient(cfg, mPriv, g, nil, nil, nil, &mockSessionProvider{})
+		tc := NewTunnelClient(cfg, mPriv, g, nil)
 		tc.pingIntervalOverride = 45 * time.Millisecond
 		tc.pingTimeoutOverride = 35 * time.Millisecond
 		tc.maxMissedPingsOverride = 3

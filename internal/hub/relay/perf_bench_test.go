@@ -298,7 +298,7 @@ func TestHubRelayFastEventPathEnforcesAuthenticatedMachineIDAndConcurrentFanout(
 
 	for j := 0; j < numMsgs; j++ {
 		raw := buildEventWireBytes("session.live_update", "m_auth", json.RawMessage(`{"seq":1,"text":"hello"}`))
-		env.rt.handleAgentEventBytes("m_auth", "session.live_update", json.RawMessage(`{"seq":1,"text":"hello"}`), raw)
+		env.rt.handleAgentEventBytes("m_auth", "session.live_update", json.RawMessage(`{"seq":1,"text":"hello"}`), nil, raw)
 	}
 	wg.Wait()
 	close(errs)

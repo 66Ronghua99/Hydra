@@ -89,7 +89,19 @@ func TestHandleFileReadRawChunkedLegacyCompatAndInterleaving(t *testing.T) {
 		t.Fatalf("guard.New: %v", err)
 	}
 	filesSvc := files.NewService(g, config.DefaultSecretDenyGlobs())
-	tc := NewTunnelClient(cfg, mPriv, g, nil, nil, filesSvc, &mockSessionProvider{})
+	tc := NewTunnelClient(cfg, mPriv, g, filesSvc)
+	tc.RegisterRead(protocol.ActionFileTree, fileTreeRPCTimeout, func(_ context.Context, raw json.RawMessage) (any, *protocol.RPCError) {
+		var p struct {
+			ProjectPath string `json:"project_path"`
+			RelDir      string `json:"rel_dir"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		entries, rpcErr := filesSvc.ListTree(p.ProjectPath, p.RelDir, false)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		return map[string]any{"entries": entries}, nil
+	})
 	tc.initialBackoffOverride = 20 * time.Millisecond
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -202,12 +214,10 @@ func TestHandleFileReadRawChunkedLegacyCompatAndInterleaving(t *testing.T) {
 		t.Fatalf("unexpected small png single frame: hdr=%+v len=%d", smallHdr, len(smallBody))
 	}
 
-	// 4. Verify concurrent file_tree and Ping interleave during a multi-chunk transfer
-	//    because each 128 KiB chunk releases ac.writeMu upon completion.
-	// Hold ac.writeMu briefly, fire file_read_raw (9 chunks) + file_tree, then verify
-	// both complete cleanly and Ping succeeds while streaming.
-	ac := waitForActiveConn(t, tc, 2*time.Second)
-	ac.writeMu.Lock()
+	// 4. Verify concurrent file_tree (highPri) and Ping interleave during a multi-chunk
+	//    transfer (bulk) under the 2-lane control-priority writer.
+	_ = waitForActiveConn(t, tc, 2*time.Second)
+	resumeWrites := tc.PauseActiveWritesForTest()
 	sendRawReq("req-interleave-pdf", "main.pdf", true)
 	treePayload, _ := json.Marshal(map[string]any{"project_path": projRoot})
 	treeReqBytes, _ := json.Marshal(protocol.WireFrame{
@@ -217,11 +227,11 @@ func TestHandleFileReadRawChunkedLegacyCompatAndInterleaving(t *testing.T) {
 		Payload: treePayload,
 	})
 	if err := mac.conn.Write(ctx, websocket.MessageText, treeReqBytes); err != nil {
-		ac.writeMu.Unlock()
+		resumeWrites()
 		t.Fatalf("write file_tree RPC: %v", err)
 	}
 	time.Sleep(30 * time.Millisecond)
-	ac.writeMu.Unlock()
+	resumeWrites()
 
 	pingDone := make(chan error, 1)
 	go func() {
@@ -349,7 +359,19 @@ func TestHandleFileReadRawMidStreamRPCTimeoutKeepsTunnelAlive(t *testing.T) {
 		t.Fatalf("guard.New: %v", err)
 	}
 	filesSvc := files.NewService(g, config.DefaultSecretDenyGlobs())
-	tc := NewTunnelClient(cfg, mPriv, g, nil, nil, filesSvc, &mockSessionProvider{})
+	tc := NewTunnelClient(cfg, mPriv, g, filesSvc)
+	tc.RegisterRead(protocol.ActionFileTree, fileTreeRPCTimeout, func(_ context.Context, raw json.RawMessage) (any, *protocol.RPCError) {
+		var p struct {
+			ProjectPath string `json:"project_path"`
+			RelDir      string `json:"rel_dir"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		entries, rpcErr := filesSvc.ListTree(p.ProjectPath, p.RelDir, false)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		return map[string]any{"entries": entries}, nil
+	})
 	tc.rpcTimeoutOverride = 70 * time.Millisecond
 	tc.initialBackoffOverride = 20 * time.Millisecond
 
