@@ -248,6 +248,10 @@ baseTest.describe("Stage 1: OpenCode & Qwen Code Full-Stack Native Integration E
 
         // 3. Reload so newly enabled adapters sync pre-seeded OpenCode SQLite & Qwen JSONL sessions
         await page.reload();
+        const expandDemoBtn = page.getByRole("button", { name: "Expand demo-repo" });
+        await expect(expandDemoBtn).toBeVisible({ timeout: 25_000 });
+        await expandDemoBtn.click();
+
         const opencodeSessionItem = page.getByText("OpenCode E2E Session").first();
         await expect(opencodeSessionItem).toBeVisible({ timeout: 25_000 });
         await opencodeSessionItem.click();
