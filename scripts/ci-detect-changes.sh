@@ -40,6 +40,8 @@ PACKAGING_CHECK_PATHS=(
   scripts/package-desktop.sh
   scripts/package-desktop.ps1
   scripts/test-package-desktop.sh
+  scripts/macos-sign-and-notarize.sh
+  scripts/overlay-signed-core-darwin.sh
   scripts/ci-detect-changes.sh
   scripts/dev-build-detect-changes.sh
   scripts/test-ci-workflows.sh

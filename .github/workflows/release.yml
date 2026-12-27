@@ -72,6 +72,8 @@ jobs:
     runs-on: macos-latest
     permissions:
       contents: read
+    outputs:
+      signed_core_darwin: ${{ steps.core_sign.outputs.signed_core_darwin }}
     steps:
       - name: Checkout repository (full history)
         uses: actions/checkout@v4
@@ -184,6 +186,15 @@ jobs:
           HYDRA_COMPANION_VERSION: ${{ steps.ver.outputs.version }}
           HYDRA_COMPANION_COMMIT: ${{ github.sha }}
           BUILT_AT: ${{ steps.ver.outputs.built_at }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
           export SHORT_SHA="$(git rev-parse --short=7 HEAD)"
@@ -191,11 +202,59 @@ jobs:
           node -e 'console.log(JSON.stringify({ platform: "darwin-arm64", version: process.env.HYDRA_COMPANION_VERSION, commit: process.env.SHORT_SHA, built_at: process.env.BUILT_AT }, null, 2))' \
             > dist/desktop/build-meta-darwin-arm64.json
 
+      - name: Sign, notarize, and package signed Core darwin-arm64 OTA tarballs
+        id: core_sign
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${APPLE_CERTIFICATE:-}" ]]; then
+            echo "signed_core_darwin=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          rm -rf dist/core-darwin-stage dist/core-darwin
+          mkdir -p dist/core-darwin-stage/hub dist/core-darwin-stage/agent dist/core-darwin
+          cp -f dist/sidecars/hydra-hub-aarch64-apple-darwin dist/core-darwin-stage/hub/hub
+          cp -f dist/sidecars/hydra-agent-server-aarch64-apple-darwin dist/core-darwin-stage/agent/agent-server
+          cp -f dist/sidecars/hydra-aarch64-apple-darwin dist/core-darwin-stage/agent/hydra
+          chmod 0755 dist/core-darwin-stage/hub/hub dist/core-darwin-stage/agent/agent-server dist/core-darwin-stage/agent/hydra
+
+          ./scripts/macos-sign-and-notarize.sh --sign-binaries \
+            dist/core-darwin-stage/hub/hub \
+            dist/core-darwin-stage/agent/agent-server \
+            dist/core-darwin-stage/agent/hydra
+
+          COPYFILE_DISABLE=1 tar -czf dist/core-darwin/hydra-hub-darwin-arm64.tar.gz -C dist/core-darwin-stage/hub hub
+          COPYFILE_DISABLE=1 tar -czf dist/core-darwin/hydra-agent-darwin-arm64.tar.gz -C dist/core-darwin-stage/agent agent-server hydra
+          (
+            cd dist/core-darwin
+            shasum -a 256 hydra-agent-darwin-arm64.tar.gz hydra-hub-darwin-arm64.tar.gz > checksums-core-darwin-arm64.sha256
+          )
+          echo "signed_core_darwin=true" >> "${GITHUB_OUTPUT}"
+
       - name: Upload macOS desktop companion artifact
         uses: actions/upload-artifact@v4
         with:
           name: desktop-companion-darwin-arm64
           path: dist/desktop/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload signed Core darwin-arm64 OTA artifact
+        if: steps.core_sign.outputs.signed_core_darwin == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-signed-darwin-arm64
+          path: dist/core-darwin/
           if-no-files-found: error
           retention-days: 1
 
@@ -608,6 +667,17 @@ jobs:
             --tag "${TAG}" \
             --repo "${REPO_SLUG}" \
             --out dist/release
+
+      - name: Download signed Core darwin-arm64 OTA artifact
+        if: steps.tag.outputs.skip != 'true' && needs.build-desktop-darwin.outputs.signed_core_darwin == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: core-signed-darwin-arm64
+          path: dist/core-darwin-in
+
+      - name: Overlay signed Core darwin-arm64 tarballs & recalculate checksums/manifest
+        if: steps.tag.outputs.skip != 'true' && needs.build-desktop-darwin.outputs.signed_core_darwin == 'true'
+        run: ./scripts/overlay-signed-core-darwin.sh dist/core-darwin-in dist/release
 
       - name: Download macOS desktop artifact
         if: steps.tag.outputs.skip != 'true'

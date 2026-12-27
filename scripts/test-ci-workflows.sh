@@ -54,6 +54,17 @@ raise "dev-build.yml missing workflow-level concurrency cancel-in-progress=false
   raise "#{pub_job} must guard with !cancelled()" unless cond.include?("!cancelled()")
 end
 
+pub_dev_cond = dev.dig("jobs", "publish-dev", "if").to_s
+raise "publish-dev must NOT block Core Unix publish when build-desktop-darwin fails" if pub_dev_cond.include?("needs.build-desktop-darwin.result")
+pub_dev_steps = dev.dig("jobs", "publish-dev", "steps") || []
+overlay_steps = pub_dev_steps.select { |s| s["name"].to_s.include?("signed Core darwin-arm64") }
+raise "publish-dev missing signed Core darwin-arm64 steps" unless overlay_steps.length == 2
+overlay_steps.each do |st|
+  s_if = st["if"].to_s
+  raise "overlay step '#{st["name"]}' must gate on needs.build-desktop-darwin.result == 'success'" unless s_if.include?("needs.build-desktop-darwin.result == 'success'")
+  raise "overlay step '#{st["name"]}' must gate on signed_core_darwin == 'true'" unless s_if.include?("needs.build-desktop-darwin.outputs.signed_core_darwin == 'true'")
+end
+
 puts "YAML_STRUCT_OK"
 RBEOF
 else
@@ -79,6 +90,18 @@ for pub_job in ("publish-dev", "publish-dev-desktop"):
     cond = str(dev.get("jobs", {}).get(pub_job, {}).get("if", ""))
     assert "needs.test.result == 'skipped'" in cond
     assert "!cancelled()" in cond
+
+pub_dev_cond = str(dev.get("jobs", {}).get("publish-dev", {}).get("if", ""))
+assert "needs.build-desktop-darwin.result" not in pub_dev_cond, "publish-dev must NOT block Core Unix publish when build-desktop-darwin fails"
+overlay_steps = [
+    s for s in (dev.get("jobs", {}).get("publish-dev", {}).get("steps") or [])
+    if "signed Core darwin-arm64" in str(s.get("name", ""))
+]
+assert len(overlay_steps) == 2
+for st in overlay_steps:
+    s_if = str(st.get("if", ""))
+    assert "needs.build-desktop-darwin.result == 'success'" in s_if
+    assert "needs.build-desktop-darwin.outputs.signed_core_darwin == 'true'" in s_if
 
 print("YAML_STRUCT_OK")
 PYEOF
@@ -347,4 +370,260 @@ run_dev_detect "${DEV_OUT}" "${WINAPI_SHA}" "${ASSETS_ALL}" "true" "auto" "auto"
 assert_kv "dev_manual_overrides_trump_auto" "${DEV_OUT}" \
   core_unix=true desktop_darwin=false desktop_linux=false desktop_windows=false
 
-echo "All ${PASS_COUNT} CI & Dev-Build workflow stratification tests passed."
+# ---------------------------------------------------------------------------
+# 4. All workflow YAML validity & zero direct secrets interpolation in run:
+# ---------------------------------------------------------------------------
+python3 - "${ROOT_DIR}/.github/workflows" <<'PYEOF'
+import glob
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+wf_dir = sys.argv[1]
+files = sorted(glob.glob(os.path.join(wf_dir, "*.yml")))
+assert files, "no workflow files found"
+
+has_ruby = shutil.which("ruby") is not None
+secret_interp_re = re.compile(r"\$\{\{\s*secrets\.[A-Za-z0-9_]+\s*\}\}")
+for path in files:
+    raw = open(path, "r", encoding="utf-8").read()
+    if has_ruby:
+        if subprocess.run(["ruby", "-ryaml", "-e", "YAML.safe_load(File.read(ARGV[0]), aliases: true)", path], capture_output=True).returncode != 0:
+            raise SystemExit(f"Invalid YAML in {path}")
+    else:
+        import yaml
+        yaml.safe_load(raw)
+    # Ensure no run: block directly interpolates ${{ secrets.* }} (must pass via env:).
+    lines = raw.splitlines()
+    in_run = False
+    run_indent = 0
+    for idx, line in enumerate(lines, 1):
+        stripped = line.lstrip(" ")
+        indent = len(line) - len(stripped)
+        if not stripped or stripped.startswith("#"):
+            continue
+        if in_run:
+            if indent <= run_indent:
+                in_run = False
+            else:
+                if secret_interp_re.search(line):
+                    raise SystemExit(f"Direct secrets interpolation in run: block at {path}:{idx}")
+                continue
+        if stripped.startswith("run:"):
+            rest = stripped[4:].strip()
+            if rest in ("|", "|-", ">", ">-"):
+                in_run = True
+                run_indent = indent
+            elif secret_interp_re.search(rest):
+                raise SystemExit(f"Direct secrets interpolation in inline run: at {path}:{idx}")
+print(f"WORKFLOW_SECURITY_OK ({len(files)} files)")
+PYEOF
+pass "all_workflows_yaml_and_no_secret_shell_interpolation"
+
+# ---------------------------------------------------------------------------
+# 5. macos-sign-and-notarize.sh offline dry-run & fail-closed checks
+# ---------------------------------------------------------------------------
+SIGN_SCRIPT="${SCRIPT_DIR}/macos-sign-and-notarize.sh"
+OVERLAY_SCRIPT="${SCRIPT_DIR}/overlay-signed-core-darwin.sh"
+bash -n "${SIGN_SCRIPT}" "${OVERLAY_SCRIPT}"
+pass "macos_signing_scripts_bash_syntax"
+
+SIGN_TMP="${TMP_ROOT}/sign-tmp"
+mkdir -p "${SIGN_TMP}"
+FAKE_BIN="${SIGN_TMP}/fake-bin"
+printf '#!/bin/sh\necho ok\n' > "${FAKE_BIN}"
+chmod 0755 "${FAKE_BIN}"
+
+# 5a. Graceful skip (exit 0) when APPLE_CERTIFICATE is unset.
+out="$(env -u APPLE_CERTIFICATE -u APPLE_CERTIFICATE_PASSWORD -u APPLE_API_KEY -u APPLE_ID TMPDIR="${SIGN_TMP}" \
+  "${SIGN_SCRIPT}" --sign-binaries "${FAKE_BIN}" 2>&1)" || fail "macos_sign_skip_without_cert" "expected exit 0, got: ${out}"
+[[ "${out}" == *"skipping"* ]] || fail "macos_sign_skip_without_cert" "expected skip notice, got: ${out}"
+pass "macos_sign_skip_without_cert"
+
+# 5b. Fail-closed when APPLE_CERTIFICATE is set without APPLE_CERTIFICATE_PASSWORD (no secret leakage).
+SECRET_CERT="ZHVtbXktY2VydC1zZWNyZXQtMTIzNDU="
+SECRET_PASS="super-secret-p12-pass-98765"
+if out="$(env -u APPLE_CERTIFICATE_PASSWORD -u APPLE_API_KEY -u APPLE_ID TMPDIR="${SIGN_TMP}" \
+  APPLE_CERTIFICATE="${SECRET_CERT}" \
+  "${SIGN_SCRIPT}" --sign-binaries "${FAKE_BIN}" 2>&1)"; then
+  fail "macos_sign_missing_cert_password" "expected failure, succeeded: ${out}"
+fi
+[[ "${out}" == *"APPLE_CERTIFICATE_PASSWORD"* ]] || fail "macos_sign_missing_cert_password" "unexpected error: ${out}"
+[[ "${out}" != *"${SECRET_CERT}"* ]] || fail "macos_sign_missing_cert_password" "secret leaked in output"
+pass "macos_sign_missing_cert_password"
+
+# 5c. Fail-closed when notarization credentials are missing.
+if out="$(env -u APPLE_API_KEY -u APPLE_API_KEY_ID -u APPLE_API_ISSUER -u APPLE_ID -u APPLE_PASSWORD -u APPLE_TEAM_ID -u HYDRA_MACOS_SKIP_NOTARIZE TMPDIR="${SIGN_TMP}" \
+  APPLE_CERTIFICATE="${SECRET_CERT}" APPLE_CERTIFICATE_PASSWORD="${SECRET_PASS}" \
+  "${SIGN_SCRIPT}" --sign-binaries "${FAKE_BIN}" 2>&1)"; then
+  fail "macos_sign_missing_notary_creds" "expected failure, succeeded: ${out}"
+fi
+[[ "${out}" == *"notarization credentials"* ]] || fail "macos_sign_missing_notary_creds" "unexpected error: ${out}"
+[[ "${out}" != *"${SECRET_PASS}"* && "${out}" != *"${SECRET_CERT}"* ]] || fail "macos_sign_missing_notary_creds" "secret leaked in output"
+pass "macos_sign_missing_notary_creds"
+
+# 5d. Fail-closed on partial API Key credentials.
+if out="$(env -u APPLE_API_KEY_ID -u APPLE_API_ISSUER -u APPLE_ID -u APPLE_PASSWORD -u APPLE_TEAM_ID -u HYDRA_MACOS_SKIP_NOTARIZE TMPDIR="${SIGN_TMP}" \
+  APPLE_CERTIFICATE="${SECRET_CERT}" APPLE_CERTIFICATE_PASSWORD="${SECRET_PASS}" APPLE_API_KEY="cDgtc2VjcmV0" \
+  "${SIGN_SCRIPT}" --sign-binaries "${FAKE_BIN}" 2>&1)"; then
+  fail "macos_sign_partial_api_key" "expected failure, succeeded: ${out}"
+fi
+[[ "${out}" == *"incomplete App Store Connect API Key"* ]] || fail "macos_sign_partial_api_key" "unexpected error: ${out}"
+[[ "${out}" != *"cDgtc2VjcmV0"* && "${out}" != *"${SECRET_PASS}"* ]] || fail "macos_sign_partial_api_key" "secret leaked"
+pass "macos_sign_partial_api_key"
+
+# 5e. Fail-closed on invalid base64 cert AND clean temp dir removal (zero residue).
+if out="$(TMPDIR="${SIGN_TMP}" \
+  APPLE_CERTIFICATE="!!!not-valid-base64!!!" APPLE_CERTIFICATE_PASSWORD="${SECRET_PASS}" HYDRA_MACOS_SKIP_NOTARIZE=1 \
+  "${SIGN_SCRIPT}" --sign-binaries "${FAKE_BIN}" 2>&1)"; then
+  fail "macos_sign_invalid_base64_cleanup" "expected failure, succeeded: ${out}"
+fi
+[[ "${out}" != *"${SECRET_PASS}"* ]] || fail "macos_sign_invalid_base64_cleanup" "password leaked"
+leftovers="$(find "${SIGN_TMP}" -maxdepth 1 -name 'hydra-macos-sign.*' 2>/dev/null || true)"
+[[ -z "${leftovers}" ]] || fail "macos_sign_invalid_base64_cleanup" "leftover temp dirs found: ${leftovers}"
+pass "macos_sign_invalid_base64_cleanup"
+
+# ---------------------------------------------------------------------------
+# 6. overlay-signed-core-darwin.sh checksums.txt & manifest.json consistency
+# ---------------------------------------------------------------------------
+OV_SIGNED="${TMP_ROOT}/ov-signed"
+OV_REL="${TMP_ROOT}/ov-release"
+mkdir -p "${OV_SIGNED}" "${OV_REL}"
+
+printf 'linux-hub-bytes' > "${OV_REL}/hydra-hub-linux-amd64.tar.gz"
+printf 'unsigned-darwin-hub' > "${OV_REL}/hydra-hub-darwin-arm64.tar.gz"
+printf 'unsigned-darwin-agent' > "${OV_REL}/hydra-agent-darwin-arm64.tar.gz"
+printf '#!/bin/sh\n' > "${OV_REL}/uninstall.sh"
+
+printf 'SIGNED-DARWIN-HUB-PAYLOAD-123456' > "${OV_SIGNED}/hydra-hub-darwin-arm64.tar.gz"
+printf 'SIGNED-DARWIN-AGENT-PAYLOAD-987654321' > "${OV_SIGNED}/hydra-agent-darwin-arm64.tar.gz"
+
+python3 - "${OV_SIGNED}" "${OV_REL}" <<'PYEOF'
+import hashlib, json, os, sys
+
+signed_dir, rel_dir = sys.argv[1], sys.argv[2]
+
+def h(p):
+    return hashlib.sha256(open(p, "rb").read()).hexdigest()
+
+with open(os.path.join(rel_dir, "checksums.txt"), "w", encoding="utf-8") as fh:
+    for fn in sorted(os.listdir(rel_dir)):
+        if fn in ("checksums.txt", "manifest.json"):
+            continue
+        fh.write(f"{h(os.path.join(rel_dir, fn))}  {fn}\n")
+
+manifest = {
+    "schema_version": 1,
+    "channel": "dev",
+    "version": "dev-20261227-abcdef1",
+    "artifacts": {
+        "hub-linux-amd64": {
+            "filename": "hydra-hub-linux-amd64.tar.gz",
+            "sha256": h(os.path.join(rel_dir, "hydra-hub-linux-amd64.tar.gz")),
+            "size": os.path.getsize(os.path.join(rel_dir, "hydra-hub-linux-amd64.tar.gz")),
+        },
+        "hub-darwin-arm64": {
+            "filename": "hydra-hub-darwin-arm64.tar.gz",
+            "sha256": h(os.path.join(rel_dir, "hydra-hub-darwin-arm64.tar.gz")),
+            "size": os.path.getsize(os.path.join(rel_dir, "hydra-hub-darwin-arm64.tar.gz")),
+        },
+        "agent-darwin-arm64": {
+            "filename": "hydra-agent-darwin-arm64.tar.gz",
+            "sha256": h(os.path.join(rel_dir, "hydra-agent-darwin-arm64.tar.gz")),
+            "size": os.path.getsize(os.path.join(rel_dir, "hydra-agent-darwin-arm64.tar.gz")),
+        },
+    },
+}
+with open(os.path.join(rel_dir, "manifest.json"), "w", encoding="utf-8") as fh:
+    json.dump(manifest, fh, indent=2)
+
+with open(os.path.join(signed_dir, "checksums-core-darwin-arm64.sha256"), "w", encoding="utf-8") as fh:
+    for fn in ("hydra-agent-darwin-arm64.tar.gz", "hydra-hub-darwin-arm64.tar.gz"):
+        fh.write(f"{h(os.path.join(signed_dir, fn))}  {fn}\n")
+PYEOF
+
+"${OVERLAY_SCRIPT}" "${OV_SIGNED}" "${OV_REL}" >/dev/null
+
+python3 - "${OV_SIGNED}" "${OV_REL}" <<'PYEOF'
+import hashlib, json, os, sys
+
+signed_dir, rel_dir = sys.argv[1], sys.argv[2]
+
+def h(p):
+    return hashlib.sha256(open(p, "rb").read()).hexdigest()
+
+want_hub = h(os.path.join(signed_dir, "hydra-hub-darwin-arm64.tar.gz"))
+want_agent = h(os.path.join(signed_dir, "hydra-agent-darwin-arm64.tar.gz"))
+want_linux = h(os.path.join(rel_dir, "hydra-hub-linux-amd64.tar.gz"))
+
+assert h(os.path.join(rel_dir, "hydra-hub-darwin-arm64.tar.gz")) == want_hub
+assert h(os.path.join(rel_dir, "hydra-agent-darwin-arm64.tar.gz")) == want_agent
+
+cs = {}
+for line in open(os.path.join(rel_dir, "checksums.txt"), encoding="utf-8"):
+    digest, fname = line.strip().split("  ")
+    cs[fname] = digest
+assert cs["hydra-hub-darwin-arm64.tar.gz"] == want_hub
+assert cs["hydra-agent-darwin-arm64.tar.gz"] == want_agent
+assert cs["hydra-hub-linux-amd64.tar.gz"] == want_linux
+
+m = json.load(open(os.path.join(rel_dir, "manifest.json"), encoding="utf-8"))
+assert m["artifacts"]["hub-darwin-arm64"]["sha256"] == want_hub
+assert m["artifacts"]["hub-darwin-arm64"]["size"] == os.path.getsize(os.path.join(signed_dir, "hydra-hub-darwin-arm64.tar.gz"))
+assert m["artifacts"]["agent-darwin-arm64"]["sha256"] == want_agent
+assert m["artifacts"]["agent-darwin-arm64"]["size"] == os.path.getsize(os.path.join(signed_dir, "hydra-agent-darwin-arm64.tar.gz"))
+assert m["artifacts"]["hub-linux-amd64"]["sha256"] == want_linux
+PYEOF
+pass "overlay_signed_core_darwin_checksums_and_manifest_sync"
+
+# 6b. Tampered 2nd signed tarball fails closed in Phase 1 WITHOUT mutating 1st target!
+ORIG_HUB_BYTES="$(cat "${OV_REL}/hydra-hub-darwin-arm64.tar.gz")"
+printf 'NEW-HUB-SHOULD-NOT-LAND' > "${OV_SIGNED}/hydra-hub-darwin-arm64.tar.gz"
+printf 'TAMPERED-AGENT' > "${OV_SIGNED}/hydra-agent-darwin-arm64.tar.gz"
+python3 - "${OV_SIGNED}" <<'PYEOF'
+import hashlib, os, sys
+sd = sys.argv[1]
+hub_sha = hashlib.sha256(open(os.path.join(sd, "hydra-hub-darwin-arm64.tar.gz"), "rb").read()).hexdigest()
+# Keep agent hash stale (mismatched) while hub hash matches -> 2nd artifact fails preflight.
+with open(os.path.join(sd, "checksums-core-darwin-arm64.sha256"), "w", encoding="utf-8") as fh:
+    fh.write(f"{'0' * 64}  hydra-agent-darwin-arm64.tar.gz\n")
+    fh.write(f"{hub_sha}  hydra-hub-darwin-arm64.tar.gz\n")
+PYEOF
+if "${OVERLAY_SCRIPT}" "${OV_SIGNED}" "${OV_REL}" >/dev/null 2>&1; then
+  fail "overlay_signed_core_darwin_atomic_preflight" "expected failure on 2nd artifact SHA-256 mismatch"
+fi
+[[ "$(cat "${OV_REL}/hydra-hub-darwin-arm64.tar.gz")" == "${ORIG_HUB_BYTES}" ]] \
+  || fail "overlay_signed_core_darwin_atomic_preflight" "1st target tarball was mutated despite 2nd artifact failure!"
+pass "overlay_signed_core_darwin_atomic_preflight"
+
+# 6c. Symlink signed tarball is rejected fail-closed.
+OV_SYM="${TMP_ROOT}/ov-sym"
+mkdir -p "${OV_SYM}"
+printf 'REAL-AGENT' > "${OV_SYM}/hydra-agent-darwin-arm64.tar.gz"
+printf 'OUTSIDE' > "${TMP_ROOT}/outside-hub.tar.gz"
+ln -s "${TMP_ROOT}/outside-hub.tar.gz" "${OV_SYM}/hydra-hub-darwin-arm64.tar.gz"
+python3 - "${OV_SYM}" <<'PYEOF'
+import hashlib, os, sys
+sd = sys.argv[1]
+def h(p): return hashlib.sha256(open(p, "rb").read()).hexdigest()
+with open(os.path.join(sd, "checksums-core-darwin-arm64.sha256"), "w", encoding="utf-8") as fh:
+    fh.write(f"{h(os.path.join(sd, 'hydra-agent-darwin-arm64.tar.gz'))}  hydra-agent-darwin-arm64.tar.gz\n")
+    fh.write(f"{h(os.path.join(sd, 'hydra-hub-darwin-arm64.tar.gz'))}  hydra-hub-darwin-arm64.tar.gz\n")
+PYEOF
+if "${OVERLAY_SCRIPT}" "${OV_SYM}" "${OV_REL}" >/dev/null 2>&1; then
+  fail "overlay_signed_core_darwin_rejects_symlink" "expected failure on symlink signed tarball"
+fi
+pass "overlay_signed_core_darwin_rejects_symlink"
+
+# 6d. Path traversal / non-plain filename in checksums.txt is rejected fail-closed.
+OV_TRAV_REL="${TMP_ROOT}/ov-trav-rel"
+cp -R "${OV_REL}" "${OV_TRAV_REL}"
+printf '%064d  ../escape.tar.gz\n' 0 >> "${OV_TRAV_REL}/checksums.txt"
+if "${OVERLAY_SCRIPT}" "${OV_SIGNED}" "${OV_TRAV_REL}" >/dev/null 2>&1; then
+  fail "overlay_signed_core_darwin_rejects_traversal_filename" "expected failure on traversal filename in checksums.txt"
+fi
+pass "overlay_signed_core_darwin_rejects_traversal_filename"
+
+echo "All ${PASS_COUNT} CI, Dev-Build & macOS signing workflow tests passed."

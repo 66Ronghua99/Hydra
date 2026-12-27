@@ -14,7 +14,8 @@ Every **Hydra Companion** installer is self-contained with all required binaries
 ### Download & Install
 Download the installer for your platform from [GitHub Releases](https://github.com/66Ronghua99/Hydra/releases):
 - **macOS (Apple Silicon)**: [`hydra-companion-darwin-arm64.dmg`](https://github.com/66Ronghua99/Hydra/releases/download/dev-latest/hydra-companion-darwin-arm64.dmg)
-  - Open the DMG, drag **Hydra Companion.app** into `/Applications`, and clear the browser quarantine flag (open-source builds are currently unsigned):
+  - Open the DMG and drag **Hydra Companion.app** into `/Applications`.
+  - Official releases built with Apple Developer ID signing and notarization open directly under Gatekeeper. If you are running an unsigned local or fork build, clear the browser quarantine flag first:
     ```bash
     xattr -cr "/Applications/Hydra Companion.app"
     ```
@@ -139,7 +140,7 @@ curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/dev/scripts/insta
 
 ## Troubleshooting: App Won't Open After Installing
 
-Open-source **Hydra Companion** builds are currently unsigned (no paid Apple Developer notarization or Windows EV code-signing certificate yet), so OS download-quarantine guards may block the very first launch. Keep system-wide security protections enabled—only allow the verified Hydra file itself using the steps below.
+Official macOS releases are signed with an Apple Developer ID certificate and notarized by Apple whenever release signing secrets are configured. Unsigned local/fork macOS builds and Windows builds (not EV code-signed) may still trigger OS download-quarantine guards on first launch. Keep system-wide security protections enabled—only allow the verified Hydra file itself using the steps below.
 
 ### macOS (Gatekeeper: *"is damaged and can't be opened"* or *"Apple could not verify"*)
 1. **Recommended (Terminal — works on all macOS versions including Sequoia)**:

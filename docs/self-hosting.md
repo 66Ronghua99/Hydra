@@ -102,4 +102,29 @@ See [AGENTS.md](../AGENTS.md) for architecture invariants, safe remote hot-updat
 
 ---
 
+## macOS Code Signing & Apple Notarization (Release Maintainers)
+
+Both `.github/workflows/dev-build.yml` and `.github/workflows/release.yml` support optional, fail-closed Apple Developer ID signing and notarization via `scripts/macos-sign-and-notarize.sh`:
+
+- **Signed & notarized artifacts**:
+  - **Hydra Companion** (`Hydra Companion.app` with its 3 embedded Go sidecars `hydra-hub`, `hydra-agent-server`, `hydra`, signed inside-out with hardened runtime, notarized & stapled, then packaged into a signed, notarized, stapled `.dmg` and `.app.tar.gz`).
+  - **Core `darwin-arm64` OTA binaries** (`hydra-hub`, `hydra-agent-server`, `hydra` inside `hydra-hub-darwin-arm64.tar.gz` and `hydra-agent-darwin-arm64.tar.gz`, overlaid into `checksums.txt` and `manifest.json` with verified SHA-256 parity).
+- **Graceful skip**: When `APPLE_CERTIFICATE` is not set (such as on forks or PR CI), signing is skipped cleanly and unsigned builds continue to pass. When `APPLE_CERTIFICATE` is set, missing passwords or notarization credentials fail closed.
+
+### Repository GitHub Secrets Checklist
+
+| Secret | Required | Description |
+|---|---|---|
+| `APPLE_CERTIFICATE` | Yes (to enable) | Base64-encoded Developer ID Application `.p12` certificate (`base64 -i cert.p12 \| pbcopy`) |
+| `APPLE_CERTIFICATE_PASSWORD` | Yes (with cert) | Export password for the `.p12` certificate |
+| `APPLE_SIGNING_IDENTITY` | Optional | Explicit `Developer ID Application: ...` identity (auto-detected if exactly 1 exists in the `.p12`) |
+| `APPLE_API_KEY` | Method A (recommended) | Base64-encoded App Store Connect API `.p8` private key |
+| `APPLE_API_KEY_ID` | Method A | App Store Connect API Key ID |
+| `APPLE_API_ISSUER` | Method A | App Store Connect Issuer UUID |
+| `APPLE_ID` | Method B (fallback) | Apple Developer Apple ID email |
+| `APPLE_PASSWORD` | Method B | App-specific password generated at `appleid.apple.com` |
+| `APPLE_TEAM_ID` | Method B | 10-character Apple Developer Team ID |
+
+---
+
 *Migration note for early adopters:* Legacy `ACtrls` naming (`~/.actrl`, `actrl`, `com.actrls.*`, `actrl-*`) is deprecated; migrate local configuration and services to `~/.hydra`, `hydra`, `com.hydra.*`, and `hydra-*.service`.
