@@ -10,7 +10,7 @@ import {
 } from "lucide-react";
 import {
   ActionUpdateWorkroomOrg,
-  type CoworkerOrgRoleTag,
+  type WorkroomMemberRoleTag,
   type HydraClient,
   type UpdateWorkroomOrgRequest,
   type UpdateWorkroomOrgResponse,
@@ -40,7 +40,7 @@ interface MemberOrgDraftRow {
   title?: string;
   avatar?: string;
   color?: string;
-  role_tag: CoworkerOrgRoleTag;
+  role_tag: WorkroomMemberRoleTag;
   reports_to: string;
   room_mandate: string;
 }
@@ -417,7 +417,7 @@ export function WorkroomOrgModal({
                             value={m.role_tag}
                             onChange={(e) =>
                               updateMemberRow(m.coworker_id, {
-                                role_tag: e.target.value as CoworkerOrgRoleTag,
+                                role_tag: e.target.value as WorkroomMemberRoleTag,
                               })
                             }
                             className="flex-1 min-w-0 rounded-lg border border-line bg-input px-2 py-1 text-xs text-fg focus:outline-none focus:border-accent-line disabled:opacity-50"

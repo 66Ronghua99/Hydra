@@ -1,5 +1,5 @@
 import type {
-  CoworkerOrgRoleTag,
+  WorkroomMemberRoleTag,
   WorkroomMember,
   WorkroomSummary,
 } from "@hydra/protocol";
@@ -10,14 +10,14 @@ export const MAX_ROOM_MANDATE_BYTES = 1024;
 export const MAX_WORKROOM_CHARTER_BYTES = MAX_GROUP_CHARTER_BYTES;
 export const DEFAULT_MAX_CONCURRENT_MEMBER_TURNS = 6;
 
-export const ORG_ROLE_TAGS: ReadonlyArray<CoworkerOrgRoleTag> = [
+export const ORG_ROLE_TAGS: ReadonlyArray<WorkroomMemberRoleTag> = [
   "lead",
   "sub_lead",
   "assistant",
   "member",
 ];
 
-export const ORG_ROLE_PRIORITY: Record<CoworkerOrgRoleTag, number> = {
+export const ORG_ROLE_PRIORITY: Record<WorkroomMemberRoleTag, number> = {
   lead: 0,
   sub_lead: 1,
   assistant: 2,
@@ -27,7 +27,7 @@ export const ORG_ROLE_PRIORITY: Record<CoworkerOrgRoleTag, number> = {
 export function normalizeOrgRoleTag(
   raw: string | undefined,
   isTopLead: boolean
-): CoworkerOrgRoleTag {
+): WorkroomMemberRoleTag {
   if (isTopLead) return "lead";
   if (raw === "sub_lead" || raw === "assistant" || raw === "member") {
     return raw;
@@ -168,14 +168,14 @@ export function getAllowedReportsToCandidates(
  * new lead reports_to == "", previous lead demoted cleanly).
  */
 export function reconcileOrgDraftOnLeadChange<
-  T extends { coworker_id: string; role_tag: CoworkerOrgRoleTag; reports_to: string },
+  T extends { coworker_id: string; role_tag: WorkroomMemberRoleTag; reports_to: string },
 >(prevNodes: ReadonlyArray<T>, prevLeadId: string, nextLeadId: string): T[] {
   const hasChildren = (id: string, list: ReadonlyArray<T>) =>
     list.some((m) => m.reports_to === id && m.coworker_id !== id);
 
   let next = prevNodes.map((m) => {
     if (nextLeadId && m.coworker_id === nextLeadId) {
-      return { ...m, role_tag: "lead" as CoworkerOrgRoleTag, reports_to: "" };
+      return { ...m, role_tag: "lead" as WorkroomMemberRoleTag, reports_to: "" };
     }
     if (prevLeadId && m.coworker_id === prevLeadId && prevLeadId !== nextLeadId) {
       const stillManagesOthers = prevNodes.some(
@@ -186,12 +186,12 @@ export function reconcileOrgDraftOnLeadChange<
       );
       return {
         ...m,
-        role_tag: (stillManagesOthers ? "sub_lead" : "member") as CoworkerOrgRoleTag,
+        role_tag: (stillManagesOthers ? "sub_lead" : "member") as WorkroomMemberRoleTag,
         reports_to: nextLeadId || "",
       };
     }
     if (m.role_tag === "lead" && m.coworker_id !== nextLeadId) {
-      return { ...m, role_tag: "member" as CoworkerOrgRoleTag };
+      return { ...m, role_tag: "member" as WorkroomMemberRoleTag };
     }
     return { ...m };
   });
@@ -225,7 +225,7 @@ export function reconcileOrgDraftOnLeadChange<
       const stillHasReports = hasChildren(prevLeadId, next);
       next = next.map((m) =>
         m.coworker_id === prevLeadId && m.role_tag === "sub_lead" && !stillHasReports
-          ? { ...m, role_tag: "member" as CoworkerOrgRoleTag }
+          ? { ...m, role_tag: "member" as WorkroomMemberRoleTag }
           : m
       );
     }
@@ -236,7 +236,7 @@ export function reconcileOrgDraftOnLeadChange<
 
 export interface OrgTreeRow {
   member: WorkroomMember;
-  effectiveRole: CoworkerOrgRoleTag;
+  effectiveRole: WorkroomMemberRoleTag;
   depth: 0 | 1 | 2;
   parentId: string;
   directReportCount: number;
@@ -256,7 +256,7 @@ export function buildOrgTreeRows(
     topLeadId && members.some((m) => m.coworker_id === topLeadId) ? topLeadId : "";
   const memberById = new Map(members.map((m) => [m.coworker_id, m]));
 
-  const effectiveRoleOf = (m: WorkroomMember): CoworkerOrgRoleTag =>
+  const effectiveRoleOf = (m: WorkroomMember): WorkroomMemberRoleTag =>
     normalizeOrgRoleTag(m.role_tag, Boolean(leadId && m.coworker_id === leadId));
 
   // Determine effective parent for tree layout:
@@ -368,7 +368,7 @@ export interface ComposerMentionSelectableItem {
   kind: "member" | "all";
   token: string;
   label: string;
-  roleTag?: CoworkerOrgRoleTag;
+  roleTag?: WorkroomMemberRoleTag;
   reportsTo?: string;
   memberCount?: number;
   showQueueHint?: boolean;
@@ -436,7 +436,7 @@ export function buildComposerMentionMenu(
   return { items, aliasHints };
 }
 
-export function roleTagBadgeClass(role: CoworkerOrgRoleTag): string {
+export function roleTagBadgeClass(role: WorkroomMemberRoleTag): string {
   switch (role) {
     case "lead":
       return "border-warning-line bg-warning-subtle text-warning";

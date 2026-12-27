@@ -1,6 +1,6 @@
 import React from "react";
 import { AtSign, Info, Star, Users } from "lucide-react";
-import type { CoworkerOrgRoleTag } from "@hydra/protocol";
+import type { WorkroomMemberRoleTag } from "@hydra/protocol";
 import type { TranslateFn } from "../../i18n/index.js";
 import {
   DEFAULT_MAX_CONCURRENT_MEMBER_TURNS,
@@ -17,7 +17,7 @@ export interface RoomFeedMentionPopoverProps {
   onSelect: (item: ComposerMentionSelectableItem) => void;
 }
 
-function roleLabel(role: CoworkerOrgRoleTag, t: TranslateFn): string {
+function roleLabel(role: WorkroomMemberRoleTag, t: TranslateFn): string {
   switch (role) {
     case "lead":
       return t("org.role.lead");

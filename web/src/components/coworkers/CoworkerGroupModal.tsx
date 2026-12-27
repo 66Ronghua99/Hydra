@@ -19,7 +19,7 @@ import {
   ActionUpdateCoworkerGroup,
   type CoworkerGroup,
   type CoworkerGroupMemberSpec,
-  type CoworkerOrgRoleTag,
+  type WorkroomMemberRoleTag,
   type CoworkerSummary,
   type CreateCoworkerGroupRequest,
   type CreateCoworkerGroupResponse,
@@ -594,7 +594,7 @@ export function CoworkerGroupModal({
                               value={effectiveRole}
                               onChange={(e) =>
                                 updateMemberOrgField(m.coworker_id, {
-                                  role_tag: e.target.value as CoworkerOrgRoleTag,
+                                  role_tag: e.target.value as WorkroomMemberRoleTag,
                                 })
                               }
                               className="flex-1 min-w-0 rounded-md border border-line bg-input px-2 py-0.5 text-[11px] text-fg focus:outline-none focus:border-accent-line disabled:opacity-50"
