@@ -191,6 +191,7 @@ interface Props {
   defaultProjectSubTab?: ProjectSubTab;
   forceMobile?: boolean;
   initialMobileFilterSheetOpen?: boolean;
+  initialConfirmArchive?: boolean;
 }
 
 type ProjectSubTab = "tasks" | "groups" | "worktrees";
@@ -214,6 +215,7 @@ export function TasksView({
   defaultProjectSubTab = "tasks",
   forceMobile,
   initialMobileFilterSheetOpen = false,
+  initialConfirmArchive = false,
 }: Props) {
   const { t, locale } = useTranslation();
   const detectedCompactMobile = useIsCompactMobile();
@@ -232,6 +234,7 @@ export function TasksView({
   useEffect(() => {
     if (!isTabVisible) {
       setMobileFilterOpen(false);
+      setConfirmArchive(false);
     }
   }, [isTabVisible]);
 
@@ -239,6 +242,7 @@ export function TasksView({
     if (prevMachineIdRef.current !== machineId) {
       prevMachineIdRef.current = machineId;
       setMobileFilterOpen(false);
+      setConfirmArchive(false);
     }
   }, [machineId]);
 
@@ -271,7 +275,7 @@ export function TasksView({
     scopeRoot: string;
     botId: string;
   } | null>(null);
-  const [confirmArchive, setConfirmArchive] = useState(false);
+  const [confirmArchive, setConfirmArchive] = useState(initialConfirmArchive);
   const [confirmCancelGroupId, setConfirmCancelGroupId] = useState<string | null>(null);
   const [globalBotsExpandedOverride, setGlobalBotsExpandedOverride] = useState<boolean | null>(
     null
@@ -573,21 +577,42 @@ export function TasksView({
               <button
                 type="button"
                 data-testid="tasks-ai-create-btn"
-                onClick={() =>
+                disabled={isReadOnly || isOffline}
+                title={
+                  isOffline
+                    ? t("tasks.bots.aiOfflineTooltip")
+                    : isReadOnly
+                      ? t("tasks.bots.aiReadOnlyTooltip")
+                      : t("tasks.aiCreateTooltip")
+                }
+                onClick={() => {
+                  if (isReadOnly || isOffline) return;
                   handleOpenAICreate(
                     !isGlobalView && projectSubTab === "groups" ? "workflow" : "task",
                     selectedScope
-                  )
-                }
-                className="h-7 inline-flex items-center gap-1 rounded-md bg-accent hover:bg-accent-hover px-2 text-xs font-medium text-accent-fg"
+                  );
+                }}
+                className="h-7 inline-flex items-center gap-1 rounded-md bg-accent hover:bg-accent-hover disabled:opacity-40 px-2 text-xs font-medium text-accent-fg"
               >
                 <Wand2 className="h-3.5 w-3.5" />
                 <span>{t("tasks.aiCreateShort")}</span>
               </button>
               <button
                 type="button"
-                onClick={() => setNewTaskDefaults({ scopeRoot: selectedScope })}
-                className="h-7 inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 text-xs font-medium text-fg-secondary"
+                data-testid="mobile-tasks-new-btn"
+                disabled={isReadOnly || isOffline}
+                title={
+                  isOffline
+                    ? t("tasks.bots.aiOfflineTooltip")
+                    : isReadOnly
+                      ? t("tasks.bots.aiReadOnlyTooltip")
+                      : t("tasks.newTaskTooltip")
+                }
+                onClick={() => {
+                  if (isReadOnly || isOffline) return;
+                  setNewTaskDefaults({ scopeRoot: selectedScope });
+                }}
+                className="h-7 inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover disabled:opacity-40 px-2 text-xs font-medium text-fg-secondary"
               >
                 <Plus className="h-3.5 w-3.5" />
                 <span>{t("tasks.newTaskShort")}</span>
@@ -1352,7 +1377,10 @@ export function TasksView({
           title={t("tasks.mobile.filterSheetTitle")}
           closeAriaLabel={t("common.close")}
           testId="mobile-tasks-filter-sheet"
-          onClose={() => setMobileFilterOpen(false)}
+          onClose={() => {
+            setMobileFilterOpen(false);
+            setConfirmArchive(false);
+          }}
           headerExtra={
             mobileFilterCount > 0 ? (
               <button
@@ -1492,21 +1520,66 @@ export function TasksView({
                     </span>
                   </button>
                 )}
-                <button
-                  type="button"
-                  disabled={busyAction}
-                  onClick={() => {
-                    setMobileFilterOpen(false);
-                    void sendSigned("archive_tasks", {
-                      project_root: selectedScope || undefined,
-                      older_than_hours: 0,
-                    });
-                  }}
-                  className="w-full min-h-[44px] flex items-center gap-3 rounded-xl border border-line bg-surface-subtle hover:bg-hover disabled:opacity-45 px-3.5 py-2.5 text-left text-xs font-medium text-fg"
-                >
-                  <Archive className="h-4 w-4 text-fg-muted shrink-0" />
-                  <span>{t("tasks.archive.button")}</span>
-                </button>
+                {confirmArchive ? (
+                  <div
+                    data-testid="mobile-tasks-archive-confirm"
+                    className="rounded-xl border border-warning-line bg-warning-subtle p-3 space-y-2 text-xs text-warning"
+                  >
+                    <p className="leading-snug">
+                      {isGlobalView
+                        ? t("tasks.archive.globalPrompt")
+                        : t("tasks.archive.projectPrompt")}
+                    </p>
+                    <div className="flex items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        data-testid="mobile-tasks-archive-cancel-btn"
+                        onClick={() => setConfirmArchive(false)}
+                        className="h-8 rounded-lg border border-line bg-surface hover:bg-hover px-3 text-xs font-medium text-fg-secondary"
+                      >
+                        {t("common.cancel")}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="mobile-tasks-archive-confirm-btn"
+                        disabled={busyAction || isReadOnly || isOffline}
+                        onClick={() => {
+                          if (busyAction || isReadOnly || isOffline) return;
+                          setConfirmArchive(false);
+                          setMobileFilterOpen(false);
+                          void sendSigned("archive_tasks", {
+                            project_root: selectedScope || undefined,
+                            older_than_hours: 0,
+                          });
+                        }}
+                        className="h-8 rounded-lg bg-warning-solid hover:opacity-90 disabled:opacity-45 px-3 text-xs font-semibold text-accent-fg"
+                      >
+                        {t("tasks.archive.confirm")}
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    data-testid="mobile-tasks-archive-btn"
+                    disabled={busyAction || isReadOnly || isOffline}
+                    title={
+                      isOffline
+                        ? t("tasks.bots.aiOfflineTooltip")
+                        : isReadOnly
+                          ? t("tasks.bots.aiReadOnlyTooltip")
+                          : t("tasks.archive.title")
+                    }
+                    onClick={() => {
+                      if (busyAction || isReadOnly || isOffline) return;
+                      setConfirmArchive(true);
+                    }}
+                    className="w-full min-h-[44px] flex items-center gap-3 rounded-xl border border-line bg-surface-subtle hover:bg-hover disabled:opacity-45 px-3.5 py-2.5 text-left text-xs font-medium text-fg"
+                  >
+                    <Archive className="h-4 w-4 text-fg-muted shrink-0" />
+                    <span>{t("tasks.archive.button")}</span>
+                  </button>
+                )}
               </div>
             </section>
           </div>

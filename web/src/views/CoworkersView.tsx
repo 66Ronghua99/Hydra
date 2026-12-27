@@ -875,11 +875,12 @@ function CoworkersViewInner({
               data-testid="btn-new-workroom"
               onClick={openNewWorkroomModal}
               disabled={writesDisabled}
-              className="h-7 inline-flex items-center gap-1 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-2.5 text-xs font-medium text-accent-fg transition"
+              className="h-7 whitespace-nowrap inline-flex items-center gap-1 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-2.5 text-xs font-medium text-accent-fg transition"
             >
-              <Plus className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">{t("coworkers.newWorkroom")}</span>
-              <span className="sm:hidden">{t("coworkers.newRoomShort")}</span>
+              <Plus className="h-3.5 w-3.5 shrink-0" />
+              <span>
+                {isCompactMobile ? t("coworkers.newRoomShort") : t("coworkers.newWorkroom")}
+              </span>
             </button>
           ) : (
             <button
@@ -890,11 +891,12 @@ function CoworkersViewInner({
                 setShowRecruitModal(true);
               }}
               disabled={writesDisabled}
-              className="h-7 inline-flex items-center gap-1 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-2.5 text-xs font-medium text-accent-fg transition"
+              className="h-7 whitespace-nowrap inline-flex items-center gap-1 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-2.5 text-xs font-medium text-accent-fg transition"
             >
-              <UserPlus className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">{t("coworkers.recruitCoworker")}</span>
-              <span className="sm:hidden">{t("coworkers.recruit")}</span>
+              <UserPlus className="h-3.5 w-3.5 shrink-0" />
+              <span>
+                {isCompactMobile ? t("coworkers.recruit") : t("coworkers.recruitCoworker")}
+              </span>
             </button>
           )}
         </div>

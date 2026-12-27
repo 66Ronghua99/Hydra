@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import type {
   CoworkerSummary,
   HydraClient,
+  ListCLIAccountsResponse,
   MachineInfo,
   VaultKeyManager,
 } from "@hydra/protocol";
@@ -112,9 +113,78 @@ describe("Mobile-APP Phase 3: Full-Screen 2-Level Settings, Compact Roster & Tas
     expect(html).toContain('data-testid="mobile-settings-detail"');
     expect(html).toContain('data-testid="mobile-settings-back-btn"');
     expect(html).toContain('data-testid="machine-skills-body"');
+    expect(html).toContain('data-testid="mobile-machine-refresh-btn"');
     expect(html).not.toContain('data-testid="mobile-settings-index"');
     // Duplicate machine sub-header (with Refresh button) is hidden in compactMobileHeader mode
     expect(html).not.toContain('border-b border-line-subtle px-5 py-3 bg-surface-subtle');
+  });
+
+  it("preserves OAuth Refresh All & + Add Account inside accounts-settings-body on mobile and respects readonly mode", () => {
+    const accountsData: ListCLIAccountsResponse = {
+      machine_id: "m-mac",
+      enabled: true,
+      allow_remote_login: true,
+      keepalive_interval_sec: 300,
+      clis: [
+        {
+          cli: "codex",
+          supported: true,
+          storage_backend: "file",
+          accounts: [],
+        },
+      ],
+    };
+
+    const controlHtml = renderToStaticMarkup(
+      <I18nProvider initialLocale="en">
+        <SettingsModal
+          client={mockClient}
+          vault={mockVault}
+          machines={[mockMachine]}
+          activeMachine={mockMachine}
+          sessions={[]}
+          initialSection="accounts"
+          initialMobileView="detail"
+          initialAccountsData={accountsData}
+          forceMobile={true}
+          onToggleMode={vi.fn()}
+          onRequestUnlock={vi.fn()}
+          onClose={vi.fn()}
+        />
+      </I18nProvider>
+    );
+
+    expect(controlHtml).toContain('data-testid="mobile-accounts-oauth-actions"');
+    expect(controlHtml).toContain('data-testid="mobile-accounts-refresh-all-btn"');
+    expect(controlHtml).toContain('data-testid="mobile-accounts-add-btn"');
+    expect(controlHtml).toContain("whitespace-nowrap shrink-0");
+    expect(controlHtml).not.toMatch(
+      /<button[^>]*data-testid="mobile-accounts-add-btn"[^>]*disabled=""/
+    );
+
+    const readonlyMachine: MachineInfo = { ...mockMachine, mode: "readonly" };
+    const roHtml = renderToStaticMarkup(
+      <I18nProvider initialLocale="en">
+        <SettingsModal
+          client={mockClient}
+          vault={mockVault}
+          machines={[readonlyMachine]}
+          activeMachine={readonlyMachine}
+          sessions={[]}
+          initialSection="accounts"
+          initialMobileView="detail"
+          initialAccountsData={accountsData}
+          forceMobile={true}
+          onToggleMode={vi.fn()}
+          onRequestUnlock={vi.fn()}
+          onClose={vi.fn()}
+        />
+      </I18nProvider>
+    );
+    expect(roHtml).toMatch(
+      /<button[^>]*data-testid="mobile-accounts-refresh-all-btn"[^>]*disabled=""/
+    );
+    expect(roHtml).toMatch(/<button[^>]*data-testid="mobile-accounts-add-btn"[^>]*disabled=""/);
   });
 
   it("hides duplicate Recruit button in TeamRosterPanel and renders compact mobile toolbar + Filter sheet (auto-suppressed when hidden)", () => {
@@ -205,5 +275,47 @@ describe("Mobile-APP Phase 3: Full-Screen 2-Level Settings, Compact Roster & Tas
       </I18nProvider>
     );
     expect(hiddenHtml).not.toContain('data-testid="mobile-tasks-filter-sheet"');
+  });
+
+  it("disables mobile Tasks write buttons & Archive in readonly mode and uses two-step Archive confirmation", () => {
+    const readonlyMachine: MachineInfo = { ...mockMachine, mode: "readonly" };
+    const roHtml = renderToStaticMarkup(
+      <I18nProvider initialLocale="en">
+        <TasksView
+          client={mockClient}
+          vault={mockVault}
+          machines={[readonlyMachine]}
+          selectedMachineId="m-mac"
+          onOpenBotSession={vi.fn()}
+          onRequestUnlock={vi.fn()}
+          forceMobile={true}
+          initialMobileFilterSheetOpen={true}
+        />
+      </I18nProvider>
+    );
+
+    expect(roHtml).toMatch(/<button[^>]*data-testid="tasks-ai-create-btn"[^>]*disabled=""/);
+    expect(roHtml).toMatch(/<button[^>]*data-testid="mobile-tasks-new-btn"[^>]*disabled=""/);
+    expect(roHtml).toMatch(/<button[^>]*data-testid="mobile-tasks-archive-btn"[^>]*disabled=""/);
+
+    // Two-step confirmation renders explicit confirm/cancel controls instead of firing RPC immediately
+    const confirmHtml = renderToStaticMarkup(
+      <I18nProvider initialLocale="en">
+        <TasksView
+          client={mockClient}
+          vault={mockVault}
+          machines={[mockMachine]}
+          selectedMachineId="m-mac"
+          onOpenBotSession={vi.fn()}
+          onRequestUnlock={vi.fn()}
+          forceMobile={true}
+          initialMobileFilterSheetOpen={true}
+          initialConfirmArchive={true}
+        />
+      </I18nProvider>
+    );
+    expect(confirmHtml).toContain('data-testid="mobile-tasks-archive-confirm"');
+    expect(confirmHtml).toContain('data-testid="mobile-tasks-archive-confirm-btn"');
+    expect(confirmHtml).toContain('data-testid="mobile-tasks-archive-cancel-btn"');
   });
 });

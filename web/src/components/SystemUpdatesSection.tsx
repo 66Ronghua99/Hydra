@@ -617,11 +617,25 @@ export function SystemUpdatesSection({
           initialHubNetworkConfig={initialHubNetworkConfig}
           initialMachineNetworkConfigs={initialMachineNetworkConfigs}
         />
+
+        {compactMobileHeader && (
+          <div className="text-[11px] text-fg-muted leading-snug pt-1">
+            {t("updates.footerVerify")}
+          </div>
+        )}
       </div>
 
       {/* Section Footer */}
-      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-t border-line-subtle bg-surface-subtle px-5 py-3">
-        <div className="text-[11px] text-fg-muted">{t("updates.footerVerify")}</div>
+      <div
+        className={`shrink-0 flex items-center gap-2 border-t border-line-subtle bg-surface-subtle ${
+          compactMobileHeader
+            ? "justify-end px-3 py-2"
+            : "flex-wrap justify-between px-5 py-3"
+        }`}
+      >
+        {!compactMobileHeader && (
+          <div className="text-[11px] text-fg-muted">{t("updates.footerVerify")}</div>
+        )}
 
         <button
           type="button"
@@ -634,7 +648,7 @@ export function SystemUpdatesSection({
             activeChannel.loading
           }
           onClick={() => void handleStartFleetUpdate()}
-          className="h-8 inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-3.5 text-xs font-semibold text-accent-fg transition"
+          className="h-8 whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-3.5 text-xs font-semibold text-accent-fg transition"
         >
           {submitting ? (
             <Loader2 className="h-3.5 w-3.5 animate-spin" />

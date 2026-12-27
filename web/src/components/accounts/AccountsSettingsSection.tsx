@@ -752,6 +752,63 @@ export function AccountsSettingsSection({
           />
         ) : (
           <>
+        {compactMobileHeader &&
+          machine.online &&
+          data?.enabled &&
+          activeCLIStatus?.supported && (
+            <div
+              data-testid="mobile-accounts-oauth-actions"
+              className="flex items-center justify-end gap-1.5"
+            >
+              <button
+                type="button"
+                data-testid="mobile-accounts-refresh-all-btn"
+                disabled={isRO || busyKey !== null || loading}
+                title={
+                  isRO
+                    ? t("accounts.section.roRefreshTitle")
+                    : t("accounts.section.refreshAllTitle", {
+                        cli: cliDisplayName(activeCLIStatus.cli),
+                      })
+                }
+                onClick={() => void handleRefresh(activeCLIStatus.cli)}
+                className="h-7 px-2.5 whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface text-[11px] font-medium text-fg-secondary hover:bg-hover hover:text-fg disabled:opacity-40 transition"
+              >
+                <RefreshCw
+                  className={`h-3 w-3 shrink-0 ${
+                    busyKey === `refresh-all:${activeCLIStatus.cli}` ? "animate-spin" : ""
+                  }`}
+                />
+                <span>{t("accounts.section.refreshAll")}</span>
+              </button>
+
+              {data.allow_remote_login && (
+                <button
+                  type="button"
+                  data-testid="mobile-accounts-add-btn"
+                  disabled={isRO || busyKey !== null}
+                  title={
+                    isRO
+                      ? t("accounts.section.roAddTitle")
+                      : t("accounts.section.addAccountTitle", {
+                          cli: cliDisplayName(activeCLIStatus.cli),
+                        })
+                  }
+                  onClick={() =>
+                    setLoginTarget({
+                      cli: activeCLIStatus.cli,
+                      activateOnSuccess: activeCLIStatus.accounts.length === 0,
+                    })
+                  }
+                  className="h-7 px-2.5 whitespace-nowrap shrink-0 inline-flex items-center gap-1 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 text-[11px] font-semibold text-accent-fg transition"
+                >
+                  <Plus className="h-3.5 w-3.5 shrink-0" />
+                  <span>{t("accounts.section.addAccount")}</span>
+                </button>
+              )}
+            </div>
+          )}
+
         {isRO && machine.online && (
           <div className="rounded-xl border border-warning-line bg-warning-subtle px-3.5 py-2.5 text-xs text-warning flex items-center gap-2">
             <Shield className="h-3.5 w-3.5 shrink-0" />
@@ -1215,8 +1272,12 @@ export function AccountsSettingsSection({
       </div>
 
       {/* Footer */}
-      <div className="shrink-0 flex items-center justify-between gap-2 border-t border-line-subtle bg-surface-subtle px-5 py-2.5 text-[11px] text-fg-muted">
-        <span>
+      <div
+        className={`shrink-0 flex items-center justify-between gap-2 border-t border-line-subtle bg-surface-subtle text-[11px] text-fg-muted ${
+          compactMobileHeader ? "px-3 py-2" : "px-5 py-2.5"
+        }`}
+      >
+        <span className="min-w-0 leading-snug">
           {isRO ? t("accounts.section.footerRO") : t("accounts.section.footerControl")}
         </span>
         {subTab === "oauth" && machine.online && (
@@ -1224,9 +1285,9 @@ export function AccountsSettingsSection({
             type="button"
             disabled={loading}
             onClick={() => void loadAccounts()}
-            className="inline-flex items-center gap-1 text-[11px] text-fg-secondary hover:text-fg disabled:opacity-40"
+            className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 text-[11px] text-fg-secondary hover:text-fg disabled:opacity-40"
           >
-            <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
+            <RefreshCw className={`h-3 w-3 shrink-0 ${loading ? "animate-spin" : ""}`} />
             <span>{t("accounts.section.reload")}</span>
           </button>
         )}

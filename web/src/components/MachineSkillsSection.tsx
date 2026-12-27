@@ -350,65 +350,106 @@ export function MachineSkillsSection({
 
       {/* Segmented Sub-Tabs: General & Paths | CLI Engines | Skills */}
       <div
-        role="tablist"
-        aria-label={t("machineConfig.subtabsAria")}
         data-testid="machine-skills-subtabs"
-        className={`shrink-0 flex items-center gap-1 border-b border-line-subtle bg-surface ${
-          compactMobileHeader
-            ? "flex-nowrap overflow-x-auto no-scrollbar px-3 py-1.5"
-            : "flex-wrap px-5 py-2"
+        className={`shrink-0 flex items-center justify-between gap-1 border-b border-line-subtle bg-surface ${
+          compactMobileHeader ? "px-3 py-1.5" : "px-5 py-2"
         }`}
       >
-        {(
-          [
-            {
-              id: "general" as const,
-              label: t("machineConfig.tabGeneral"),
-              icon: Sliders,
-              dot: false,
-            },
-            {
-              id: "clis" as const,
-              label: t("machineConfig.tabCLIs"),
-              icon: Cpu,
-              dot: false,
-            },
-            {
-              id: "skills" as const,
-              label: t("machineConfig.tabSkills"),
-              icon: Sparkles,
-              dot: Boolean(skills.status?.needs_update),
-            },
-          ] as const
-        ).map((tab) => {
-          const Icon = tab.icon;
-          const active = subTab === tab.id;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={active}
-              data-testid={`machine-subtab-${tab.id}`}
-              onClick={() => setSubTab(tab.id)}
-              className={`h-7 inline-flex items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition ${
-                active
-                  ? "border-line bg-elevated text-fg"
-                  : "border-transparent text-fg-muted hover:bg-hover hover:text-fg"
+        <div
+          role="tablist"
+          aria-label={t("machineConfig.subtabsAria")}
+          className={`flex items-center gap-1 min-w-0 ${
+            compactMobileHeader
+              ? "flex-1 flex-nowrap overflow-x-auto no-scrollbar"
+              : "flex-wrap"
+          }`}
+        >
+          {(
+            [
+              {
+                id: "general" as const,
+                label: t("machineConfig.tabGeneral"),
+                icon: Sliders,
+                dot: false,
+              },
+              {
+                id: "clis" as const,
+                label: t("machineConfig.tabCLIs"),
+                icon: Cpu,
+                dot: false,
+              },
+              {
+                id: "skills" as const,
+                label: t("machineConfig.tabSkills"),
+                icon: Sparkles,
+                dot: Boolean(skills.status?.needs_update),
+              },
+            ] as const
+          ).map((tab) => {
+            const Icon = tab.icon;
+            const active = subTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                data-testid={`machine-subtab-${tab.id}`}
+                onClick={() => setSubTab(tab.id)}
+                className={`h-7 shrink-0 whitespace-nowrap inline-flex items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition ${
+                  active
+                    ? "border-line bg-elevated text-fg"
+                    : "border-transparent text-fg-muted hover:bg-hover hover:text-fg"
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5 shrink-0" />
+                <span>{tab.label}</span>
+                {tab.dot && (
+                  <span
+                    data-testid="machine-subtab-skills-dot"
+                    aria-hidden="true"
+                    className="h-2 w-2 rounded-full bg-warning-solid shrink-0"
+                  />
+                )}
+              </button>
+            );
+          })}
+        </div>
+
+        {compactMobileHeader && machine.online && (
+          <button
+            type="button"
+            data-testid="mobile-machine-refresh-btn"
+            disabled={
+              skills.loading ||
+              config.loadingConfig ||
+              config.savingConfig ||
+              cli.loadingCliStatus ||
+              skills.busy !== null
+            }
+            onClick={() => {
+              void skills.loadStatus();
+              if (!config.legacyUnsupported) {
+                void config.loadMachineConfig();
+                void config.loadBinaryDiscovery();
+              }
+              if (!cli.cliStatusLegacyUnsupported) {
+                void cli.loadCliStatus(true);
+              }
+            }}
+            title={t("skills.refreshTitle")}
+            aria-label={t("skills.refreshTitle")}
+            className="h-7 w-7 inline-flex items-center justify-center rounded-lg border border-line text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-40 transition shrink-0"
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${
+                skills.loading || config.loadingConfig || cli.loadingCliStatus
+                  ? "animate-spin"
+                  : ""
               }`}
-            >
-              <Icon className="h-3.5 w-3.5 shrink-0" />
-              <span>{tab.label}</span>
-              {tab.dot && (
-                <span
-                  data-testid="machine-subtab-skills-dot"
-                  aria-hidden="true"
-                  className="h-2 w-2 rounded-full bg-warning-solid shrink-0"
-                />
-              )}
-            </button>
-          );
-        })}
+            />
+          </button>
+        )}
       </div>
 
       {/* Scrollable Body */}
