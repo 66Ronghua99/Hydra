@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
@@ -176,7 +177,7 @@ func validateSessionID(id string) error {
 		return fmt.Errorf("opencode: invalid session id %q", id)
 	}
 	for _, r := range id {
-		if r == 0 || r == '\n' || r == '\r' || r == '/' || r == '\\' || r < 0x20 || r == 0x7f {
+		if r == 0 || r == '/' || r == '\\' || r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
 			return fmt.Errorf("opencode: invalid session id %q", id)
 		}
 	}
@@ -787,11 +788,16 @@ func buildSessionRecord(
 		}
 	}
 
+	projectPath := ""
+	if trimmedDir := strings.TrimSpace(s.directory); trimmedDir != "" && filepath.IsAbs(trimmedDir) {
+		projectPath = filepath.Clean(trimmedDir)
+	}
+
 	return &adapters.SessionRecord{
 		AgentType:               "opencode",
 		SessionID:               s.id,
 		Title:                   title,
-		ProjectPath:             filepath.Clean(s.directory),
+		ProjectPath:             projectPath,
 		FilePath:                sessionFilePath(dbPath, s.id),
 		Status:                  "idle",
 		IsAutomated:             strings.TrimSpace(s.parentID) != "",
@@ -805,8 +811,9 @@ func buildSessionRecord(
 }
 
 func (a *Adapter) RunNewSession(ctx context.Context, projectPath, prompt string, opts adapters.PromptOptions) (*exec.Cmd, error) {
-	if strings.TrimSpace(projectPath) == "" {
-		return nil, fmt.Errorf("opencode: project path is required")
+	trimmedPath := strings.TrimSpace(projectPath)
+	if trimmedPath == "" || !filepath.IsAbs(trimmedPath) || strings.ContainsRune(trimmedPath, 0) {
+		return nil, fmt.Errorf("opencode: absolute project path is required")
 	}
 	if strings.ContainsRune(prompt, 0) {
 		return nil, fmt.Errorf("opencode: prompt must not contain NUL byte")
@@ -815,14 +822,14 @@ func (a *Adapter) RunNewSession(ctx context.Context, projectPath, prompt string,
 	if strings.TrimSpace(opts.Policy.BinaryPath) != "" {
 		bin = strings.TrimSpace(opts.Policy.BinaryPath)
 	}
-	cmd, err := procutil.PrepareCommandContext(ctx, bin, []string{"run", prompt}, procutil.LaunchOptions{
+	cmd, err := procutil.PrepareCommandContext(ctx, bin, []string{"run", "--", prompt}, procutil.LaunchOptions{
 		AgentType:        a.Name(),
 		AllowCmdFallback: false,
 	})
 	if err != nil {
 		return nil, err
 	}
-	cmd.Dir = projectPath
+	cmd.Dir = filepath.Clean(trimmedPath)
 	return cmd, nil
 }
 
@@ -830,8 +837,9 @@ func (a *Adapter) RunFollowUp(ctx context.Context, rec adapters.SessionRecord, p
 	if err := validateSessionID(rec.SessionID); err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(rec.ProjectPath) == "" {
-		return nil, fmt.Errorf("opencode: project path is required")
+	trimmedPath := strings.TrimSpace(rec.ProjectPath)
+	if trimmedPath == "" || !filepath.IsAbs(trimmedPath) || strings.ContainsRune(trimmedPath, 0) {
+		return nil, fmt.Errorf("opencode: absolute project path is required")
 	}
 	if strings.ContainsRune(prompt, 0) {
 		return nil, fmt.Errorf("opencode: prompt must not contain NUL byte")
@@ -840,13 +848,13 @@ func (a *Adapter) RunFollowUp(ctx context.Context, rec adapters.SessionRecord, p
 	if strings.TrimSpace(opts.Policy.BinaryPath) != "" {
 		bin = strings.TrimSpace(opts.Policy.BinaryPath)
 	}
-	cmd, err := procutil.PrepareCommandContext(ctx, bin, []string{"run", "--session", rec.SessionID, prompt}, procutil.LaunchOptions{
+	cmd, err := procutil.PrepareCommandContext(ctx, bin, []string{"run", "--session=" + rec.SessionID, "--", prompt}, procutil.LaunchOptions{
 		AgentType:        a.Name(),
 		AllowCmdFallback: false,
 	})
 	if err != nil {
 		return nil, err
 	}
-	cmd.Dir = rec.ProjectPath
+	cmd.Dir = filepath.Clean(trimmedPath)
 	return cmd, nil
 }

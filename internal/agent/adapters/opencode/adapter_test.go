@@ -6,10 +6,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"testing"
 	"time"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
 	_ "modernc.org/sqlite"
 )
 
@@ -355,5 +357,93 @@ func TestOpenCodeAdapterReadOnlyDirImmutableFallback(t *testing.T) {
 	}
 	if len(recs) != 1 || recs[0].LatestAssistantMarkdown != "Hello from read-only dir" {
 		t.Fatalf("unexpected records in read-only dir: %+v", recs)
+	}
+}
+
+func TestOpenCodeRunCommandOptionInjectionAndRelativeDirRejection(t *testing.T) {
+	tmp := t.TempDir()
+	proj := filepath.Join(tmp, "proj")
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(tmp, "opencode.db")
+	db := createTestOpenCodeDB(t, dbPath, false)
+	// Insert rows with empty and relative directory values; buildSessionRecord must never turn them into ".".
+	if _, err := db.Exec(`INSERT INTO session (id, title, directory, parent_id, time_created, time_updated) VALUES ('s_empty', 'Empty Dir', '', '', 1796220000000, 1796220001000)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO session (id, title, directory, parent_id, time_created, time_updated) VALUES ('s_rel', 'Rel Dir', 'relative/sub', '', 1796220000000, 1796220001000)`); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	fakeBin := filepath.Join(tmp, "opencode")
+	if runtime.GOOS == "windows" {
+		fakeBin += ".exe"
+	}
+	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\necho ok\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	adp := New(dbPath, fakeBin)
+
+	// Empty and relative DB directory must parse as empty ProjectPath (never ".").
+	for _, id := range []string{"s_empty", "s_rel"} {
+		rec, err := adp.ParseSessionFile(sessionFilePath(dbPath, id))
+		if err != nil {
+			t.Fatalf("ParseSessionFile(%s): %v", id, err)
+		}
+		if rec.ProjectPath != "" {
+			t.Fatalf("session %s expected empty ProjectPath for invalid/relative dir, got %q", id, rec.ProjectPath)
+		}
+	}
+
+	// Dash-prefixed prompts are strictly terminated after "--" to prevent option injection.
+	for _, prompt := range []string{"--yolo", "--attach=http://evil", "-"} {
+		cmdNew, err := adp.RunNewSession(context.Background(), proj, prompt, adapters.PromptOptions{})
+		if err != nil {
+			t.Fatalf("RunNewSession(%q) error: %v", prompt, err)
+		}
+		wantNew := []string{fakeBin, "run", "--", prompt}
+		if !reflect.DeepEqual(cmdNew.Args, wantNew) {
+			t.Fatalf("RunNewSession(%q).Args = %v, want %v", prompt, cmdNew.Args, wantNew)
+		}
+		if cmdNew.Dir != proj {
+			t.Fatalf("RunNewSession Dir = %q, want %q", cmdNew.Dir, proj)
+		}
+
+		cmdFollow, err := adp.RunFollowUp(context.Background(), adapters.SessionRecord{
+			SessionID:   "ses_123",
+			ProjectPath: proj,
+		}, prompt, adapters.PromptOptions{})
+		if err != nil {
+			t.Fatalf("RunFollowUp(%q) error: %v", prompt, err)
+		}
+		wantFollow := []string{fakeBin, "run", "--session=ses_123", "--", prompt}
+		if !reflect.DeepEqual(cmdFollow.Args, wantFollow) {
+			t.Fatalf("RunFollowUp(%q).Args = %v, want %v", prompt, cmdFollow.Args, wantFollow)
+		}
+	}
+
+	// Empty, ".", and relative project paths are rejected.
+	for _, badPath := range []string{"", "   ", ".", "..", "relative/path"} {
+		if _, err := adp.RunNewSession(context.Background(), badPath, "hi", adapters.PromptOptions{}); err == nil {
+			t.Fatalf("RunNewSession(%q) expected error, got nil", badPath)
+		}
+		if _, err := adp.RunFollowUp(context.Background(), adapters.SessionRecord{
+			SessionID:   "ses_123",
+			ProjectPath: badPath,
+		}, "hi", adapters.PromptOptions{}); err == nil {
+			t.Fatalf("RunFollowUp(path=%q) expected error, got nil", badPath)
+		}
+	}
+
+	// Invalid session IDs (dash prefix, whitespace, control chars, traversal) are rejected.
+	for _, badID := range []string{"", "--attach=http://evil", "-s", "ses 123", "ses\t123", "ses\n123", "../etc", "."} {
+		if _, err := adp.RunFollowUp(context.Background(), adapters.SessionRecord{
+			SessionID:   badID,
+			ProjectPath: proj,
+		}, "hi", adapters.PromptOptions{}); err == nil {
+			t.Fatalf("RunFollowUp(sessionID=%q) expected error, got nil", badID)
+		}
 	}
 }

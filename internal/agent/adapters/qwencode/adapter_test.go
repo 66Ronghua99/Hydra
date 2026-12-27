@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
 )
 
 func TestQwenCodeAdapterGoldenContentOnlyCorruptLinesAndAllowedRoots(t *testing.T) {
@@ -150,4 +153,70 @@ func TestQwenCodeAdapterGoldenContentOnlyCorruptLinesAndAllowedRoots(t *testing.
 func mustJSON(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
+}
+
+func TestQwenCodeRunCommandOptionInjectionAndRelativeDirRejection(t *testing.T) {
+	tmp := t.TempDir()
+	proj := filepath.Join(tmp, "proj")
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fakeBin := filepath.Join(tmp, "qwen")
+	if runtime.GOOS == "windows" {
+		fakeBin += ".exe"
+	}
+	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\necho ok\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	adp := New(filepath.Join(tmp, "projects"), fakeBin)
+
+	// Dash-prefixed prompts use -p=<prompt> and --resume=<id> to eliminate option injection.
+	for _, prompt := range []string{"--yolo", "--attach=http://evil", "-"} {
+		cmdNew, err := adp.RunNewSession(context.Background(), proj, prompt, adapters.PromptOptions{})
+		if err != nil {
+			t.Fatalf("RunNewSession(%q) error: %v", prompt, err)
+		}
+		wantNew := []string{fakeBin, "-p=" + prompt}
+		if !reflect.DeepEqual(cmdNew.Args, wantNew) {
+			t.Fatalf("RunNewSession(%q).Args = %v, want %v", prompt, cmdNew.Args, wantNew)
+		}
+		if cmdNew.Dir != proj {
+			t.Fatalf("RunNewSession Dir = %q, want %q", cmdNew.Dir, proj)
+		}
+
+		cmdFollow, err := adp.RunFollowUp(context.Background(), adapters.SessionRecord{
+			SessionID:   "qwen-sess-1",
+			ProjectPath: proj,
+		}, prompt, adapters.PromptOptions{})
+		if err != nil {
+			t.Fatalf("RunFollowUp(%q) error: %v", prompt, err)
+		}
+		wantFollow := []string{fakeBin, "--resume=qwen-sess-1", "-p=" + prompt}
+		if !reflect.DeepEqual(cmdFollow.Args, wantFollow) {
+			t.Fatalf("RunFollowUp(%q).Args = %v, want %v", prompt, cmdFollow.Args, wantFollow)
+		}
+	}
+
+	// Empty, ".", and relative project paths are rejected.
+	for _, badPath := range []string{"", "   ", ".", "..", "relative/path"} {
+		if _, err := adp.RunNewSession(context.Background(), badPath, "hi", adapters.PromptOptions{}); err == nil {
+			t.Fatalf("RunNewSession(%q) expected error, got nil", badPath)
+		}
+		if _, err := adp.RunFollowUp(context.Background(), adapters.SessionRecord{
+			SessionID:   "qwen-sess-1",
+			ProjectPath: badPath,
+		}, "hi", adapters.PromptOptions{}); err == nil {
+			t.Fatalf("RunFollowUp(path=%q) expected error, got nil", badPath)
+		}
+	}
+
+	// Invalid session IDs (dash prefix, whitespace, control chars, traversal) are rejected.
+	for _, badID := range []string{"", "--yolo", "-r", "sess 1", "sess\t1", "sess\n1", "../etc", "."} {
+		if _, err := adp.RunFollowUp(context.Background(), adapters.SessionRecord{
+			SessionID:   badID,
+			ProjectPath: proj,
+		}, "hi", adapters.PromptOptions{}); err == nil {
+			t.Fatalf("RunFollowUp(sessionID=%q) expected error, got nil", badID)
+		}
+	}
 }
