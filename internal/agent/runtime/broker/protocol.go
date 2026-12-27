@@ -61,6 +61,11 @@ const (
 	// broker.update_spawn_env for future child spawns without restarting live procs.
 	CapabilitySyncSpawnEnv = "sync_spawn_env"
 
+	// CapabilityClaudePerSession advertises that the broker supports per-session
+	// Claude Code (`stream-json`) launches with strict allowlist validation and
+	// stream-json result/control_request buffering.
+	CapabilityClaudePerSession = "claude_per_session"
+
 	// DefaultAgyLinuxSSHConnectionEnv forces Linux `agy` processes to select pure
 	// file-based OAuth storage via composite_token_storage rather than failing
 	// against a locked headless gnome-keyring.
@@ -69,7 +74,12 @@ const (
 
 // CurrentCapabilities returns the capability tokens advertised by this broker binary.
 func CurrentCapabilities() []string {
-	return []string{CapabilityAgySSHConnectionEnv, CapabilityBinaryStdoutFrame, CapabilitySyncSpawnEnv}
+	return []string{
+		CapabilityAgySSHConnectionEnv,
+		CapabilityBinaryStdoutFrame,
+		CapabilitySyncSpawnEnv,
+		CapabilityClaudePerSession,
+	}
 }
 
 // DefaultSocketPath returns the canonical Unix domain socket path for the runtime broker.
@@ -127,6 +137,12 @@ func ProcID(agentType, appDataDir string) string {
 	return agent + ":" + dir
 }
 
+// ProcIDForSession returns the canonical broker process identifier `<agentType>:<sessionID>`
+// for per-session broker-managed CLIs such as Claude Code.
+func ProcIDForSession(agentType, sessionID string) string {
+	return strings.TrimSpace(agentType) + ":" + strings.TrimSpace(sessionID)
+}
+
 // Options configures a standalone runtime broker Server.
 type Options struct {
 	ConfigDir              string
@@ -158,6 +174,16 @@ type EnsureProcRequest struct {
 	AgentType    string   `json:"agent_type"`
 	AppDataDir   string   `json:"app_data_dir,omitempty"`
 	EnvOverrides []string `json:"env_overrides,omitempty"`
+
+	// Optional per-session launch fields (strictly allowlisted for agent_type == "claude").
+	SessionID      string   `json:"session_id,omitempty"`
+	ProjectPath    string   `json:"project_path,omitempty"`
+	Resume         bool     `json:"resume,omitempty"`
+	PermissionMode string   `json:"permission_mode,omitempty"`
+	AgentMode      string   `json:"agent_mode,omitempty"`
+	Model          string   `json:"model,omitempty"`
+	Effort         string   `json:"effort,omitempty"`
+	AdditionalDirs []string `json:"additional_dirs,omitempty"`
 }
 
 // PendingServerRequest captures a server-initiated JSON-RPC request awaiting a client response.

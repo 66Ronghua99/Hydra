@@ -160,10 +160,10 @@ type ACPDriver struct {
 	supportsFork             bool
 	brokerEnsureFn           func(ctx context.Context) (*broker.Client, error)
 	brokerBotEnsureFn        func(ctx context.Context) (*broker.Client, error)
-	brokerRegisterFn         func(procID string, conn *jsonrpcConn)
-	brokerUnregisterFn       func(procID string, conn *jsonrpcConn)
-	brokerBotRegisterFn      func(procID string, conn *jsonrpcConn)
-	brokerBotUnregisterFn    func(procID string, conn *jsonrpcConn)
+	brokerRegisterFn         func(procID string, conn brokerProcConn)
+	brokerUnregisterFn       func(procID string, conn brokerProcConn)
+	brokerBotRegisterFn      func(procID string, conn brokerProcConn)
+	brokerBotUnregisterFn    func(procID string, conn brokerProcConn)
 	attachedByClient         map[*broker.Client]attachedBrokerState
 	detached                 bool
 	baseCtx                  context.Context
@@ -543,7 +543,7 @@ func (d *ACPDriver) CloseSession(ctx context.Context, sessionID string) error {
 		}
 		d.mu.Unlock()
 		if shouldClose {
-			unregisterBrokerConn(conn, humanUnreg, botUnreg)
+			unregisterBrokerProcConn(conn, humanUnreg, botUnreg)
 			_ = conn.Close(ctx)
 		}
 	}
@@ -583,7 +583,7 @@ func (d *ACPDriver) Shutdown(ctx context.Context) error {
 	}
 	var firstErr error
 	for _, conn := range conns {
-		unregisterBrokerConn(conn, humanUnreg, botUnreg)
+		unregisterBrokerProcConn(conn, humanUnreg, botUnreg)
 		if err := conn.Close(ctx); err != nil && firstErr == nil {
 			firstErr = err
 		}

@@ -82,7 +82,7 @@ type botBrokerState struct {
 	client          *broker.Client
 	attachingClient *broker.Client
 	clientGen       uint64
-	conns           map[string]*jsonrpcConn
+	conns           map[string]brokerProcConn
 	dialHolding     bool
 	holdingProcs    map[string]struct{}
 	queuedByProc    map[string]*procHoldQueue
@@ -102,7 +102,7 @@ type brokerPoolView struct {
 	dialHolding     *bool
 	holdingProcs    *map[string]struct{}
 	queuedByProc    *map[string]*procHoldQueue
-	conns           *map[string]*jsonrpcConn
+	conns           *map[string]brokerProcConn
 }
 
 func (m *Manager) brokerPool(bot bool) brokerPoolView {
@@ -150,7 +150,7 @@ func (m *Manager) SetBrokerConfig(opts broker.SpawnOptions) {
 	m.brokerEnabled = true
 	m.brokerOpts = opts
 	if m.brokerConns == nil {
-		m.brokerConns = make(map[string]*jsonrpcConn)
+		m.brokerConns = make(map[string]brokerProcConn)
 	}
 	if !m.botBroker.enabled {
 		m.botBroker.enabled = true
@@ -161,7 +161,7 @@ func (m *Manager) SetBrokerConfig(opts broker.SpawnOptions) {
 		}
 	}
 	if m.botBroker.conns == nil {
-		m.botBroker.conns = make(map[string]*jsonrpcConn)
+		m.botBroker.conns = make(map[string]brokerProcConn)
 	}
 	m.brokerMu.Unlock()
 
@@ -190,7 +190,7 @@ func (m *Manager) SetBotBrokerConfig(opts broker.SpawnOptions) {
 	m.botBroker.enabled = true
 	m.botBroker.opts = opts
 	if m.botBroker.conns == nil {
-		m.botBroker.conns = make(map[string]*jsonrpcConn)
+		m.botBroker.conns = make(map[string]brokerProcConn)
 	}
 	m.brokerMu.Unlock()
 
@@ -208,23 +208,23 @@ func (m *Manager) SetBotBrokerConfig(opts broker.SpawnOptions) {
 	}
 }
 
-func (m *Manager) registerBrokerConn(procID string, conn *jsonrpcConn) {
+func (m *Manager) registerBrokerConn(procID string, conn brokerProcConn) {
 	m.registerBrokerConnFor(false, procID, conn)
 }
 
-func (m *Manager) unregisterBrokerConn(procID string, conn *jsonrpcConn) {
+func (m *Manager) unregisterBrokerConn(procID string, conn brokerProcConn) {
 	m.unregisterBrokerConnFor(false, procID, conn)
 }
 
-func (m *Manager) registerBotBrokerConn(procID string, conn *jsonrpcConn) {
+func (m *Manager) registerBotBrokerConn(procID string, conn brokerProcConn) {
 	m.registerBrokerConnFor(true, procID, conn)
 }
 
-func (m *Manager) unregisterBotBrokerConn(procID string, conn *jsonrpcConn) {
+func (m *Manager) unregisterBotBrokerConn(procID string, conn brokerProcConn) {
 	m.unregisterBrokerConnFor(true, procID, conn)
 }
 
-func (m *Manager) registerBrokerConnFor(bot bool, procID string, conn *jsonrpcConn) {
+func (m *Manager) registerBrokerConnFor(bot bool, procID string, conn brokerProcConn) {
 	if procID == "" || conn == nil {
 		return
 	}
@@ -241,13 +241,13 @@ func (m *Manager) registerBrokerConnFor(bot bool, procID string, conn *jsonrpcCo
 		return
 	}
 	if *pool.conns == nil {
-		*pool.conns = make(map[string]*jsonrpcConn)
+		*pool.conns = make(map[string]brokerProcConn)
 	}
 	(*pool.conns)[procID] = conn
 	m.brokerMu.Unlock()
 }
 
-func (m *Manager) unregisterBrokerConnFor(bot bool, procID string, conn *jsonrpcConn) {
+func (m *Manager) unregisterBrokerConnFor(bot bool, procID string, conn brokerProcConn) {
 	if procID == "" {
 		return
 	}
@@ -316,7 +316,7 @@ func (m *Manager) brokerClientHandlersFor(bot bool, gen uint64) broker.ClientHan
 					seq:    seq,
 					line:   lineCopy,
 				})
-				var bypassConn *jsonrpcConn
+				var bypassConn brokerProcConn
 				if !*pool.dialHolding && holding {
 					if conn := (*pool.conns)[procID]; conn != nil && isPostAttachClientResponse(lineCopy, conn.InitialIDFloor()) {
 						bypassConn = conn
@@ -408,7 +408,7 @@ func (m *Manager) brokerClientHandlersFor(bot bool, gen uint64) broker.ClientHan
 			*pool.dialHolding = false
 			*pool.holdingProcs = nil
 			*pool.queuedByProc = nil
-			conns := make([]*jsonrpcConn, 0, len(*pool.conns))
+			conns := make([]brokerProcConn, 0, len(*pool.conns))
 			for procID, conn := range *pool.conns {
 				if conn != nil {
 					conns = append(conns, conn)
@@ -560,7 +560,7 @@ func (m *Manager) Detach() {
 		c := *pool.client
 		*pool.client = nil
 		*pool.attachingClient = nil
-		*pool.conns = make(map[string]*jsonrpcConn)
+		*pool.conns = make(map[string]brokerProcConn)
 		*pool.dialHolding = false
 		*pool.holdingProcs = nil
 		*pool.queuedByProc = nil
@@ -606,7 +606,7 @@ func (m *Manager) killAllForPool(ctx context.Context, bot bool) error {
 	if client != nil {
 		err := client.KillAll(ctx, false)
 		m.brokerMu.Lock()
-		conns := make([]*jsonrpcConn, 0, len(*pool.conns))
+		conns := make([]brokerProcConn, 0, len(*pool.conns))
 		for procID, conn := range *pool.conns {
 			if conn != nil {
 				conns = append(conns, conn)

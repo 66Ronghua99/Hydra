@@ -98,3 +98,27 @@ func TestEmitBrokerTombstones(t *testing.T) {
 		t.Fatalf("unexpected exit errs: %v", errs)
 	}
 }
+
+func TestServerRequestIDKeyFromLineAndPendingKeyClaudeControlRequest(t *testing.T) {
+	rpcLine := []byte(`{"jsonrpc":"2.0","id":42,"method":"session/request_permission","params":{}}`)
+	if got := serverRequestIDKeyFromLine(rpcLine); got != "42" {
+		t.Fatalf("JSON-RPC serverRequestIDKeyFromLine = %q, want %q", got, "42")
+	}
+
+	claudeLine := []byte(`{"type":"control_request","request_id":"req-abc-1","request":{"subtype":"can_use_tool"}}`)
+	if got := serverRequestIDKeyFromLine(claudeLine); got != "claude:req-abc-1" {
+		t.Fatalf("Claude serverRequestIDKeyFromLine = %q, want %q", got, "claude:req-abc-1")
+	}
+	if got := serverRequestIDKeyFromLine([]byte(`{"type":"result","subtype":"success"}`)); got != "" {
+		t.Fatalf("Claude result must not match serverRequestIDKeyFromLine, got %q", got)
+	}
+
+	pending := broker.PendingServerRequest{
+		RawID:   json.RawMessage(`"req-abc-1"`),
+		Method:  "control_request",
+		RawLine: claudeLine,
+	}
+	if got := pendingServerRequestKey(pending); got != "claude:req-abc-1" {
+		t.Fatalf("pendingServerRequestKey(claude) = %q, want %q", got, "claude:req-abc-1")
+	}
+}

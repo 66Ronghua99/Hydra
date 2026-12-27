@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"math"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,13 +15,23 @@ const (
 	defaultPendingMaxBytes  = 2 * 1024 * 1024
 )
 
-type jsonRPCHeader struct {
-	ID     json.RawMessage `json:"id"`
-	Method string          `json:"method"`
+type frameHeaderPeek struct {
+	ID        json.RawMessage `json:"id"`
+	Method    string          `json:"method"`
+	Type      string          `json:"type"`
+	RequestID string          `json:"request_id"`
 }
 
 type jsonRPCParamsPeek struct {
-	Params json.RawMessage `json:"params"`
+	Params  json.RawMessage `json:"params"`
+	Request json.RawMessage `json:"request"`
+}
+
+type claudeControlResponsePeek struct {
+	Type     string `json:"type"`
+	Response struct {
+		RequestID string `json:"request_id"`
+	} `json:"response"`
 }
 
 type pendingReqEntry struct {
@@ -156,57 +165,6 @@ func newTieredBuffer(ringMaxBytes, ringMaxFrames, maxSingleRingBytes, criticalMa
 	}
 }
 
-func hasNonNullID(raw json.RawMessage) bool {
-	trimmed := bytes.TrimSpace(raw)
-	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
-}
-
-func canonicalJSONID(raw json.RawMessage) string {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return ""
-	}
-	// JSON string: unmarshal + marshal normalizes escape sequences.
-	if trimmed[0] == '"' {
-		var s string
-		if err := json.Unmarshal(trimmed, &s); err == nil {
-			if norm, err := json.Marshal(s); err == nil {
-				return string(norm)
-			}
-		}
-	}
-	// JSON integer: normalize formatting.
-	if n, ok := parseInt64JSON(trimmed); ok {
-		return strconv.FormatInt(n, 10)
-	}
-	var compacted bytes.Buffer
-	if err := json.Compact(&compacted, trimmed); err == nil {
-		return compacted.String()
-	}
-	return string(trimmed)
-}
-
-func parseInt64JSON(raw json.RawMessage) (int64, bool) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] == '"' {
-		return 0, false
-	}
-	n, err := strconv.ParseInt(string(trimmed), 10, 64)
-	if err != nil {
-		return 0, false
-	}
-	return n, true
-}
-
-func isTurnLifecycleMethod(method string) bool {
-	switch method {
-	case "turn/started", "turn/completed", "turn/failed", "thread/status/changed":
-		return true
-	default:
-		return false
-	}
-}
-
 func isTurnLifecycleMethodBytes(method []byte) bool {
 	switch string(method) {
 	case "turn/started", "turn/completed", "turn/failed", "thread/status/changed":
@@ -216,246 +174,102 @@ func isTurnLifecycleMethodBytes(method []byte) bool {
 	}
 }
 
-// scanJSONRPCHeaderFast extracts top-level "id" and "method" slices from a single
-// JSON object in one zero-allocation pass. Returns fallback=true if the object contains
-// escaped keys/method values or non-trivial syntax so callers can fall back to json.Unmarshal.
-func skipJSONWS(data []byte, i int) int {
-	for i < len(data) {
-		switch data[i] {
-		case ' ', '\t', '\r', '\n':
-			i++
-		default:
-			return i
-		}
-	}
-	return i
-}
-
-func scanJSONString(data []byte, i int) (start, end, next int, hasEscape, ok bool) {
-	n := len(data)
-	if i >= n || data[i] != '"' {
-		return 0, 0, i, false, false
-	}
-	i++
-	start = i
-	for i < n {
-		c := data[i]
-		if c == '"' {
-			return start, i, i + 1, hasEscape, true
-		}
-		if c == '\\' {
-			hasEscape = true
-			i += 2
-			if i > n {
-				return 0, 0, i, true, false
-			}
-			continue
-		}
-		if c < 0x20 {
-			return 0, 0, i, hasEscape, false
-		}
-		i++
-	}
-	return 0, 0, i, hasEscape, false
-}
-
-func skipJSONValue(data []byte, i int) (valStart, valEnd, next int, ok bool) {
-	n := len(data)
-	i = skipJSONWS(data, i)
-	if i >= n {
-		return 0, 0, i, false
-	}
-	valStart = i
-	switch data[i] {
-	case '"':
-		_, _, nextIdx, _, sok := scanJSONString(data, i)
-		if !sok {
-			return 0, 0, nextIdx, false
-		}
-		return valStart, nextIdx, nextIdx, true
-	case '{', '[':
-		depth := 0
-		inStr := false
-		for i < n {
-			c := data[i]
-			if inStr {
-				if c == '\\' {
-					i += 2
-					if i > n {
-						return 0, 0, i, false
-					}
-					continue
-				}
-				if c == '"' {
-					inStr = false
-				}
-				i++
-				continue
-			}
-			if c == '"' {
-				inStr = true
-			} else if c == '{' || c == '[' {
-				depth++
-			} else if c == '}' || c == ']' {
-				depth--
-				if depth == 0 {
-					i++
-					return valStart, i, i, true
-				}
-			}
-			i++
-		}
-		return 0, 0, i, false
-	default:
-		for i < n {
-			c := data[i]
-			if c == ',' || c == '}' || c == ']' || c == ' ' || c == '\t' || c == '\r' || c == '\n' {
-				break
-			}
-			i++
-		}
-		if i == valStart {
-			return 0, 0, i, false
-		}
-		return valStart, i, i, true
-	}
-}
-
-func scanJSONRPCHeaderFast(data []byte) (idRaw []byte, methodRaw []byte, hasMethod bool, valid bool, fallback bool) {
-	n := len(data)
-	i := skipJSONWS(data, 0)
-	if i >= n || data[i] != '{' {
-		return nil, nil, false, false, false
-	}
-	i = skipJSONWS(data, i+1)
-	if i < n && data[i] == '}' {
-		i = skipJSONWS(data, i+1)
-		return nil, nil, false, i == n, false
-	}
-
-	for {
-		i = skipJSONWS(data, i)
-		ks, ke, nextI, kEsc, kok := scanJSONString(data, i)
-		if !kok {
-			return nil, nil, false, false, false
-		}
-		if kEsc {
-			return nil, nil, false, false, true
-		}
-		key := data[ks:ke]
-		i = skipJSONWS(data, nextI)
-		if i >= n || data[i] != ':' {
-			return nil, nil, false, false, false
-		}
-		i = skipJSONWS(data, i+1)
-		if len(key) == 6 && string(key) == "method" {
-			if i < n && data[i] == '"' {
-				ms, me, nextVal, mEsc, mok := scanJSONString(data, i)
-				if !mok {
-					return nil, nil, false, false, false
-				}
-				if mEsc {
-					return nil, nil, false, false, true
-				}
-				methodRaw = data[ms:me]
-				hasMethod = true
-				i = nextVal
-			} else {
-				_, _, nextVal, vok := skipJSONValue(data, i)
-				if !vok {
-					return nil, nil, false, false, false
-				}
-				// Last-key-wins semantics (RFC 8259 / encoding/json): a subsequent
-				// non-string "method" (e.g. null) clears any earlier string "method".
-				methodRaw = nil
-				hasMethod = false
-				i = nextVal
-			}
-		} else if len(key) == 2 && string(key) == "id" {
-			vs, ve, nextVal, vok := skipJSONValue(data, i)
-			if !vok {
-				return nil, nil, false, false, false
-			}
-			idRaw = data[vs:ve]
-			i = nextVal
-		} else {
-			_, _, nextVal, vok := skipJSONValue(data, i)
-			if !vok {
-				return nil, nil, false, false, false
-			}
-			i = nextVal
-		}
-		i = skipJSONWS(data, i)
-		if i >= n {
-			return nil, nil, false, false, false
-		}
-		if data[i] == ',' {
-			i++
-			continue
-		}
-		if data[i] == '}' {
-			i = skipJSONWS(data, i+1)
-			return idRaw, methodRaw, hasMethod, i == n, false
-		}
-		return nil, nil, false, false, false
-	}
+func claudePendingKey(requestID string) string {
+	return "claude:" + requestID
 }
 
 // AppendStdoutValidated validates line as a strict RFC 8259 JSON object via
-// stdlib json.Valid (0-alloc), extracts id/method in a single pass, and stores
-// it in the tiered buffer. Returns (frame, false) if line is not valid JSON.
+// stdlib json.Valid (0-alloc), extracts JSON-RPC / Claude stream-json framing
+// fields in a single pass, and stores it in the tiered buffer. Returns (frame, false)
+// if line is not valid JSON.
 func (b *tieredBuffer) AppendStdoutValidated(line []byte) (BufferedFrame, bool) {
 	trimmed := bytes.TrimSpace(line)
 	if len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(trimmed) {
 		return BufferedFrame{}, false
 	}
-	idRaw, methodRaw, hasMethod, valid, fallback := scanJSONRPCHeaderFast(trimmed)
+	hdr, valid, fallback := scanFrameHeaderFast(trimmed)
 	if fallback || !valid {
-		var hdr jsonRPCHeader
-		if err := json.Unmarshal(trimmed, &hdr); err != nil {
+		var parsed frameHeaderPeek
+		if err := json.Unmarshal(trimmed, &parsed); err != nil {
 			return BufferedFrame{}, false
 		}
-		idRaw = hdr.ID
-		methodRaw = []byte(strings.TrimSpace(hdr.Method))
-		hasMethod = len(methodRaw) > 0
+		hdr = scannedFrameHeader{
+			idRaw:        parsed.ID,
+			methodRaw:    []byte(strings.TrimSpace(parsed.Method)),
+			hasMethod:    strings.TrimSpace(parsed.Method) != "",
+			typeRaw:      []byte(strings.TrimSpace(parsed.Type)),
+			hasType:      strings.TrimSpace(parsed.Type) != "",
+			requestIDRaw: []byte(strings.TrimSpace(parsed.RequestID)),
+			hasRequestID: strings.TrimSpace(parsed.RequestID) != "",
+		}
 	}
-	return b.appendClassified(trimmed, idRaw, methodRaw, hasMethod), true
+	return b.appendClassified(trimmed, hdr), true
 }
 
-// AppendStdout classifies and stores a single JSON-RPC stdout line from a child CLI.
+// AppendStdout classifies and stores a single JSON-RPC or stream-json stdout line from a child CLI.
 func (b *tieredBuffer) AppendStdout(line []byte) BufferedFrame {
 	trimmed := bytes.TrimSpace(line)
-	idRaw, methodRaw, hasMethod, valid, fallback := scanJSONRPCHeaderFast(trimmed)
+	hdr, valid, fallback := scanFrameHeaderFast(trimmed)
 	if fallback || !valid {
-		var hdr jsonRPCHeader
-		_ = json.Unmarshal(trimmed, &hdr)
-		idRaw = hdr.ID
-		methodRaw = []byte(strings.TrimSpace(hdr.Method))
-		hasMethod = len(methodRaw) > 0
+		var parsed frameHeaderPeek
+		_ = json.Unmarshal(trimmed, &parsed)
+		hdr = scannedFrameHeader{
+			idRaw:        parsed.ID,
+			methodRaw:    []byte(strings.TrimSpace(parsed.Method)),
+			hasMethod:    strings.TrimSpace(parsed.Method) != "",
+			typeRaw:      []byte(strings.TrimSpace(parsed.Type)),
+			hasType:      strings.TrimSpace(parsed.Type) != "",
+			requestIDRaw: []byte(strings.TrimSpace(parsed.RequestID)),
+			hasRequestID: strings.TrimSpace(parsed.RequestID) != "",
+		}
 	}
-	return b.appendClassified(trimmed, idRaw, methodRaw, hasMethod)
+	return b.appendClassified(trimmed, hdr)
 }
 
-func (b *tieredBuffer) appendClassified(trimmed, idRaw, methodRaw []byte, hasMethod bool) BufferedFrame {
+func (b *tieredBuffer) appendClassified(trimmed []byte, hdr scannedFrameHeader) BufferedFrame {
 	lineCopy := make(json.RawMessage, len(trimmed))
 	copy(lineCopy, trimmed)
 
-	trimmedMethod := bytes.TrimSpace(methodRaw)
-	hasID := hasNonNullID(idRaw)
-	nonEmptyMethod := hasMethod && len(trimmedMethod) > 0
+	trimmedMethod := bytes.TrimSpace(hdr.methodRaw)
+	trimmedType := bytes.TrimSpace(hdr.typeRaw)
+	trimmedReqID := bytes.TrimSpace(hdr.requestIDRaw)
+
+	hasID := hasNonNullID(hdr.idRaw)
+	nonEmptyMethod := hdr.hasMethod && len(trimmedMethod) > 0
 
 	isResponse := hasID && !nonEmptyMethod
 	isTurnLifecycle := !hasID && nonEmptyMethod && isTurnLifecycleMethodBytes(trimmedMethod)
-	isServerReq := hasID && nonEmptyMethod
-	isCritical := isResponse || isTurnLifecycle
+	isClaudeResult := !hasID && !nonEmptyMethod && hdr.hasType && bytes.Equal(trimmedType, []byte("result"))
+	isJSONRPCServerReq := hasID && nonEmptyMethod
+	isClaudeControlReq := !hasID && !nonEmptyMethod && hdr.hasType && bytes.Equal(trimmedType, []byte("control_request")) && hdr.hasRequestID && len(trimmedReqID) > 0
 
-	var method string
-	var paramsCopy json.RawMessage
-	if isServerReq {
+	isCritical := isResponse || isTurnLifecycle || isClaudeResult
+	isServerReq := isJSONRPCServerReq || isClaudeControlReq
+
+	var (
+		pendingKey string
+		rawIDCopy  json.RawMessage
+		method     string
+		paramsCopy json.RawMessage
+	)
+	if isJSONRPCServerReq {
+		pendingKey = canonicalJSONID(hdr.idRaw)
+		rawIDCopy = cloneRaw(bytes.TrimSpace(hdr.idRaw))
 		method = string(trimmedMethod)
 		var p jsonRPCParamsPeek
 		if err := json.Unmarshal(lineCopy, &p); err == nil && len(p.Params) > 0 {
 			paramsCopy = cloneRaw(p.Params)
+		}
+	} else if isClaudeControlReq {
+		reqIDStr := string(trimmedReqID)
+		pendingKey = claudePendingKey(reqIDStr)
+		if encodedID, err := json.Marshal(reqIDStr); err == nil {
+			rawIDCopy = encodedID
+		}
+		method = "control_request"
+		var p jsonRPCParamsPeek
+		if err := json.Unmarshal(lineCopy, &p); err == nil && len(p.Request) > 0 {
+			paramsCopy = cloneRaw(p.Request)
 		}
 	}
 
@@ -493,7 +307,7 @@ func (b *tieredBuffer) appendClassified(trimmed, idRaw, methodRaw []byte, hasMet
 
 	inPending := false
 	if isServerReq {
-		key := canonicalJSONID(idRaw)
+		key := pendingKey
 		entryBytes := len(lineCopy) + len(paramsCopy)
 		if key != "" && entryBytes <= b.pendingMaxBytes {
 			inPending = true
@@ -503,7 +317,7 @@ func (b *tieredBuffer) appendClassified(trimmed, idRaw, methodRaw []byte, hasMet
 				existing.seq = seq
 				existing.bytes = entryBytes
 				existing.req = PendingServerRequest{
-					RawID:      cloneRaw(bytes.TrimSpace(idRaw)),
+					RawID:      rawIDCopy,
 					Method:     method,
 					Params:     paramsCopy,
 					RawLine:    cloneRaw(lineCopy),
@@ -517,7 +331,7 @@ func (b *tieredBuffer) appendClassified(trimmed, idRaw, methodRaw []byte, hasMet
 					seq:   seq,
 					bytes: entryBytes,
 					req: PendingServerRequest{
-						RawID:      cloneRaw(bytes.TrimSpace(idRaw)),
+						RawID:      rawIDCopy,
 						Method:     method,
 						Params:     paramsCopy,
 						RawLine:    cloneRaw(lineCopy),
@@ -583,18 +397,30 @@ func (b *tieredBuffer) evictRingLocked() {
 	}
 }
 
-// NoteClientStdin inspects a client-written JSON-RPC line to track the monotonic
-// numeric RPC ID floor and clear answered server-initiated requests.
+// NoteClientStdin inspects a client-written JSON-RPC or Claude stream-json line
+// to track the monotonic numeric RPC ID floor and clear answered server-initiated
+// requests (including Claude control_request/control_response pairs).
 func (b *tieredBuffer) NoteClientStdin(line []byte) {
 	trimmed := bytes.TrimSpace(line)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return
 	}
-	var hdr jsonRPCHeader
+	var hdr frameHeaderPeek
 	if err := json.Unmarshal(trimmed, &hdr); err != nil {
 		return
 	}
+
 	if !hasNonNullID(hdr.ID) {
+		if strings.EqualFold(strings.TrimSpace(hdr.Type), "control_response") {
+			var cr claudeControlResponsePeek
+			if json.Unmarshal(trimmed, &cr) == nil {
+				if reqID := strings.TrimSpace(cr.Response.RequestID); reqID != "" {
+					b.mu.Lock()
+					b.removePendingLocked(claudePendingKey(reqID))
+					b.mu.Unlock()
+				}
+			}
+		}
 		return
 	}
 	method := strings.TrimSpace(hdr.Method)
@@ -617,10 +443,12 @@ func (b *tieredBuffer) NoteClientStdin(line []byte) {
 	}
 
 	// Client response to a server-initiated request: remove matching pending entry.
-	key := canonicalJSONID(hdr.ID)
-	if key == "" {
-		return
+	if key := canonicalJSONID(hdr.ID); key != "" {
+		b.removePendingLocked(key)
 	}
+}
+
+func (b *tieredBuffer) removePendingLocked(key string) {
 	entry, ok := b.pendingByKey[key]
 	if !ok {
 		return

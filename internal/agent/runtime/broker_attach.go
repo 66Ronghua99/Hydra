@@ -232,7 +232,7 @@ func (m *Manager) attachExistingPool(ctx context.Context, bot bool) error {
 			*pool.holdingProcs = nil
 			*pool.queuedByProc = nil
 		}
-		var orphanConns []*jsonrpcConn
+		var orphanConns []brokerProcConn
 		for procID, conn := range *pool.conns {
 			if conn != nil && conn.BrokerClient() == client {
 				orphanConns = append(orphanConns, conn)
@@ -505,11 +505,11 @@ func (m *Manager) syncActiveTurnSnapshotsForDetach() {
 	m.brokerMu.Lock()
 	humanClient := m.brokerClient
 	botClient := m.botBroker.client
-	humanConns := make(map[string]*jsonrpcConn, len(m.brokerConns))
+	humanConns := make(map[string]brokerProcConn, len(m.brokerConns))
 	for k, c := range m.brokerConns {
 		humanConns[k] = c
 	}
-	botConns := make(map[string]*jsonrpcConn, len(m.botBroker.conns))
+	botConns := make(map[string]brokerProcConn, len(m.botBroker.conns))
 	for k, c := range m.botBroker.conns {
 		botConns[k] = c
 	}
@@ -519,7 +519,7 @@ func (m *Manager) syncActiveTurnSnapshotsForDetach() {
 		return
 	}
 
-	refreshDropped := func(client *broker.Client, conns map[string]*jsonrpcConn) {
+	refreshDropped := func(client *broker.Client, conns map[string]brokerProcConn) {
 		if client == nil || len(conns) == 0 {
 			return
 		}

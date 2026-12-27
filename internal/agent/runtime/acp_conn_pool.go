@@ -133,8 +133,8 @@ func (d *ACPDriver) acquireConnForDir(ctx context.Context, policy config.CLIPoli
 		}
 	}
 	var ensureFn func(ctx context.Context) (*broker.Client, error)
-	var registerFn func(procID string, conn *jsonrpcConn)
-	var unregisterFn func(procID string, conn *jsonrpcConn)
+	var registerFn func(procID string, conn brokerProcConn)
+	var unregisterFn func(procID string, conn brokerProcConn)
 	if useBotBroker {
 		if d.brokerBotEnsureFn != nil {
 			ensureFn = d.brokerBotEnsureFn
@@ -464,7 +464,7 @@ func (d *ACPDriver) handleConnExit(exited *jsonrpcConn, err error) {
 		cancel()
 	}
 
-	unregisterBrokerConn(exited, humanUnreg, botUnreg)
+	unregisterBrokerProcConn(exited, humanUnreg, botUnreg)
 
 	if cb.OnProcessExited != nil && len(sids) > 0 {
 		cb.OnProcessExited(d.opts.AgentType, sids, err)
@@ -512,7 +512,7 @@ func (d *ACPDriver) EvictIdleProcess(ctx context.Context, idleTTL time.Duration)
 		}
 	}
 	for _, conn := range toClose {
-		unregisterBrokerConn(conn, humanUnreg, botUnreg)
+		unregisterBrokerProcConn(conn, humanUnreg, botUnreg)
 		_ = conn.Close(ctx)
 	}
 }
@@ -664,7 +664,7 @@ func (d *ACPDriver) EvictIdleProcessByKey(ctx context.Context, procKey string, e
 			}
 		}
 	}
-	unregisterBrokerConn(conn, humanUnreg, botUnreg)
+	unregisterBrokerProcConn(conn, humanUnreg, botUnreg)
 	_ = conn.Close(ctx)
 	return true, sessionIDs
 }
@@ -753,7 +753,7 @@ func (d *ACPDriver) RecycleIdle(ctx context.Context) (bool, int) {
 	d.connStartMu.Unlock()
 
 	for _, conn := range toClose {
-		unregisterBrokerConn(conn, humanUnreg, botUnreg)
+		unregisterBrokerProcConn(conn, humanUnreg, botUnreg)
 		_ = conn.Close(ctx)
 	}
 	return true, 0

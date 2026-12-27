@@ -12,8 +12,8 @@ import (
 
 func (d *CodexDriver) SetBrokerProvider(
 	ensureFn func(ctx context.Context) (*broker.Client, error),
-	registerConnFn func(procID string, conn *jsonrpcConn),
-	unregisterConnFn func(procID string, conn *jsonrpcConn),
+	registerConnFn func(procID string, conn brokerProcConn),
+	unregisterConnFn func(procID string, conn brokerProcConn),
 ) {
 	d.mu.Lock()
 	d.brokerEnsureFn = ensureFn
@@ -24,8 +24,8 @@ func (d *CodexDriver) SetBrokerProvider(
 
 func (d *CodexDriver) SetBotBrokerProvider(
 	ensureBotFn func(ctx context.Context) (*broker.Client, error),
-	registerBotConnFn func(procID string, conn *jsonrpcConn),
-	unregisterBotConnFn func(procID string, conn *jsonrpcConn),
+	registerBotConnFn func(procID string, conn brokerProcConn),
+	unregisterBotConnFn func(procID string, conn brokerProcConn),
 ) {
 	d.mu.Lock()
 	d.brokerBotEnsureFn = ensureBotFn
@@ -192,7 +192,7 @@ func (d *CodexDriver) attachFromBroker(client *broker.Client, procs []broker.Pro
 		cleanup  func()
 	}
 	var regs []brokerConnReg
-	var oldConns []*jsonrpcConn
+	var oldConns []brokerProcConn
 	var waits []pendingTurnStartWait
 	var reattached []ReattachedSession
 
@@ -455,7 +455,7 @@ func (d *CodexDriver) Detach() {
 	d.detachMu.Lock()
 	d.mu.Lock()
 	d.detached = true
-	var conns []*jsonrpcConn
+	var conns []brokerProcConn
 	if d.conn != nil {
 		if d.conn.IsBrokerBacked() {
 			d.conn.detached.Store(true)

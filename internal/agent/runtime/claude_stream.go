@@ -58,6 +58,9 @@ func readLineCapped(r *bufio.Reader, maxBytes int) ([]byte, error) {
 }
 
 func (d *ClaudeDriver) handleInboundLine(sess *claudeSession, proc *claudeProcess, raw []byte) {
+	if d.isDetached() || proc.isBrokerDetached() {
+		return
+	}
 	var envelope struct {
 		Type          string          `json:"type"`
 		Subtype       string          `json:"subtype"`
@@ -102,6 +105,9 @@ func (d *ClaudeDriver) handleInboundLine(sess *claudeSession, proc *claudeProces
 			cfgCopy := sess.config
 			cmdsCopy := append([]protocol.SlashCommand(nil), sess.commands...)
 			d.mu.Unlock()
+			if proc.isBrokerBacked() {
+				d.syncLatestSessionMeta(sess.sessionID)
+			}
 			if cb.OnConfigChanged != nil {
 				cb.OnConfigChanged(key, cfgCopy)
 			}
@@ -127,7 +133,12 @@ func (d *ClaudeDriver) handleInboundLine(sess *claudeSession, proc *claudeProces
 		sess.turnActive = false
 		sess.lastUsedAt = time.Now()
 		sess.cancelRequested = false
+		sess.activeTurnSnapshot = nil
 		d.mu.Unlock()
+
+		if proc.isBrokerBacked() {
+			d.syncLatestSessionMeta(sess.sessionID)
+		}
 
 		if !sawText && !envelope.IsError && strings.TrimSpace(envelope.Result) != "" && cb.OnContentDelta != nil {
 			cb.OnContentDelta(key, turnID, segID, envelope.Result)

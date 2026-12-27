@@ -199,8 +199,8 @@ func (d *CodexDriver) acquireConnFor(ctx context.Context, policy config.CLIPolic
 		}
 	}
 	var ensureFn func(ctx context.Context) (*broker.Client, error)
-	var registerFn func(procID string, conn *jsonrpcConn)
-	var unregisterFn func(procID string, conn *jsonrpcConn)
+	var registerFn func(procID string, conn brokerProcConn)
+	var unregisterFn func(procID string, conn brokerProcConn)
 	if useBotBroker {
 		if d.brokerBotEnsureFn != nil {
 			ensureFn = d.brokerBotEnsureFn
@@ -355,7 +355,7 @@ func (d *CodexDriver) handleConnExit(exited *jsonrpcConn, err error) {
 	cb := d.cb
 	d.mu.Unlock()
 
-	unregisterBrokerConn(exited, humanUnreg, botUnreg)
+	unregisterBrokerProcConn(exited, humanUnreg, botUnreg)
 
 	if cb.OnProcessExited != nil && len(tids) > 0 {
 		cb.OnProcessExited("codex", tids, err)
@@ -433,7 +433,7 @@ func (d *CodexDriver) EvictIdleProcess(ctx context.Context, idleTTL time.Duratio
 	}
 	d.mu.Unlock()
 	for _, conn := range toClose {
-		unregisterBrokerConn(conn, humanUnreg, botUnreg)
+		unregisterBrokerProcConn(conn, humanUnreg, botUnreg)
 		_ = conn.Close(ctx)
 	}
 }
@@ -578,7 +578,7 @@ func (d *CodexDriver) EvictIdleProcessByKey(ctx context.Context, procKey string,
 			}
 		}
 	}
-	unregisterBrokerConn(conn, humanUnreg, botUnreg)
+	unregisterBrokerProcConn(conn, humanUnreg, botUnreg)
 	_ = conn.Close(ctx)
 	return true, threadIDs
 }
@@ -666,7 +666,7 @@ func (d *CodexDriver) RecycleIdle(ctx context.Context) (bool, int) {
 	d.connStartMu.Unlock()
 
 	for _, conn := range toClose {
-		unregisterBrokerConn(conn, humanUnreg, botUnreg)
+		unregisterBrokerProcConn(conn, humanUnreg, botUnreg)
 		_ = conn.Close(ctx)
 	}
 	return true, 0

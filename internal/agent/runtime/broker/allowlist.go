@@ -13,6 +13,7 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
 	"github.com/66Ronghua99/Hydra/internal/fssec"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
 type agentSpec struct {
@@ -179,9 +180,26 @@ type resolvedSpawnSpec struct {
 	ProcID       string
 	AgentType    string
 	AppDataDir   string
+	WorkDir      string
 	Binary       string
 	Args         []string
 	EnvOverrides []string
+}
+
+const (
+	maxClaudeSessionIDBytes  = 256
+	maxClaudeAdditionalDirs  = 64
+)
+
+func hasPerSessionFields(req EnsureProcRequest) bool {
+	return req.SessionID != "" ||
+		req.ProjectPath != "" ||
+		req.Resume ||
+		req.PermissionMode != "" ||
+		req.AgentMode != "" ||
+		req.Model != "" ||
+		req.Effort != "" ||
+		len(req.AdditionalDirs) > 0
 }
 
 // resolveSpawnSpec loads <configDir>/config.yaml and strictly validates the requested
@@ -225,12 +243,34 @@ func resolveSpawnSpec(configDir, geminiDir string, baseEnv []string, req EnsureP
 		return resolvedSpawnSpec{}, fmt.Errorf("invalid binary for %q: %w", agentType, err)
 	}
 
-	cleanAppDataDir, args, err := resolveAndValidateArgs(agentType, spec.baseArgs, req.AppDataDir, geminiDir)
-	if err != nil {
-		return resolvedSpawnSpec{}, err
+	if agentType != "claude" && hasPerSessionFields(req) {
+		return resolvedSpawnSpec{}, fmt.Errorf("%s does not support per-session launch parameters", agentType)
 	}
 
-	canonicalID := ProcID(agentType, cleanAppDataDir)
+	var (
+		cleanAppDataDir string
+		workDir         string
+		args            []string
+		canonicalID     string
+	)
+	if agentType == "claude" {
+		if strings.TrimSpace(req.AppDataDir) != "" {
+			return resolvedSpawnSpec{}, fmt.Errorf("claude does not support app_data_dir")
+		}
+		var sessionID string
+		sessionID, workDir, args, err = resolveAndValidateClaudeArgs(spec.baseArgs, policy, req)
+		if err != nil {
+			return resolvedSpawnSpec{}, err
+		}
+		canonicalID = ProcIDForSession(agentType, sessionID)
+	} else {
+		cleanAppDataDir, args, err = resolveAndValidateArgs(agentType, spec.baseArgs, req.AppDataDir, geminiDir)
+		if err != nil {
+			return resolvedSpawnSpec{}, err
+		}
+		canonicalID = ProcID(agentType, cleanAppDataDir)
+	}
+
 	if reqID := strings.TrimSpace(req.ProcID); reqID != "" && reqID != canonicalID {
 		return resolvedSpawnSpec{}, fmt.Errorf("proc_id %q does not match canonical %q", req.ProcID, canonicalID)
 	}
@@ -244,10 +284,137 @@ func resolveSpawnSpec(configDir, geminiDir string, baseEnv []string, req EnsureP
 		ProcID:       canonicalID,
 		AgentType:    agentType,
 		AppDataDir:   cleanAppDataDir,
+		WorkDir:      workDir,
 		Binary:       resolvedBinary,
 		Args:         args,
 		EnvOverrides: envOverrides,
 	}, nil
+}
+
+func validateClaudeSessionID(id string) error {
+	if id == "" || len(id) > maxClaudeSessionIDBytes || strings.TrimSpace(id) != id {
+		return fmt.Errorf("claude: invalid session_id")
+	}
+	if strings.HasPrefix(id, "-") || id == "." || id == ".." {
+		return fmt.Errorf("claude: invalid session_id %q", id)
+	}
+	for _, r := range id {
+		if r == 0 || r == '/' || r == '\\' || r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return fmt.Errorf("claude: invalid session_id %q", id)
+		}
+	}
+	return nil
+}
+
+func validateExistingAbsDir(fieldName, raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("claude: %s is required", fieldName)
+	}
+	if strings.ContainsRune(trimmed, 0) {
+		return "", fmt.Errorf("claude: %s contains NUL byte", fieldName)
+	}
+	clean := filepath.Clean(trimmed)
+	if !filepath.IsAbs(clean) {
+		return "", fmt.Errorf("claude: %s must be an absolute directory: %q", fieldName, raw)
+	}
+	info, err := os.Stat(clean)
+	if err != nil {
+		return "", fmt.Errorf("claude: %s unavailable: %w", fieldName, err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("claude: %s must be an existing directory: %q", fieldName, clean)
+	}
+	return clean, nil
+}
+
+func resolveClaudePermissionFlag(permMode, agentMode string, allowFull bool) (string, error) {
+	normPerm := strings.ToLower(strings.TrimSpace(permMode))
+	if normPerm == "" {
+		normPerm = protocol.PermissionModeDefault
+	}
+	switch normPerm {
+	case protocol.PermissionModeReadOnly,
+		protocol.PermissionModeDefault,
+		protocol.PermissionModeWorkspaceWrite,
+		protocol.PermissionModeFullAccess:
+	default:
+		return "", fmt.Errorf("claude: unsupported permission_mode %q", permMode)
+	}
+	if normPerm == protocol.PermissionModeFullAccess && !allowFull {
+		return "", fmt.Errorf("claude: %s permission_mode is disabled by local machine policy", protocol.PermissionModeFullAccess)
+	}
+	normAgentMode := strings.ToLower(strings.TrimSpace(agentMode))
+	switch normAgentMode {
+	case "", "default":
+	case "plan":
+		return "plan", nil
+	default:
+		return "", fmt.Errorf("claude: unsupported agent_mode %q", agentMode)
+	}
+	switch normPerm {
+	case protocol.PermissionModeReadOnly:
+		return "plan", nil
+	case protocol.PermissionModeDefault:
+		return "default", nil
+	case protocol.PermissionModeWorkspaceWrite:
+		return "acceptEdits", nil
+	case protocol.PermissionModeFullAccess:
+		return "bypassPermissions", nil
+	default:
+		return "", fmt.Errorf("claude: unsupported permission_mode %q", permMode)
+	}
+}
+
+func resolveAndValidateClaudeArgs(baseArgs []string, policy config.CLIPolicy, req EnsureProcRequest) (string, string, []string, error) {
+	if err := validateClaudeSessionID(req.SessionID); err != nil {
+		return "", "", nil, err
+	}
+	workDir, err := validateExistingAbsDir("project_path", req.ProjectPath)
+	if err != nil {
+		return "", "", nil, err
+	}
+	permFlag, err := resolveClaudePermissionFlag(req.PermissionMode, req.AgentMode, policy.AllowFullAccess)
+	if err != nil {
+		return "", "", nil, err
+	}
+
+	args := append([]string(nil), baseArgs...)
+	args = append(args, "--permission-mode="+permFlag)
+	if req.Resume {
+		args = append(args, "--resume="+req.SessionID)
+	} else {
+		args = append(args, "--session-id="+req.SessionID)
+	}
+
+	if m := strings.TrimSpace(req.Model); m != "" {
+		if err := clidesc.ValidateClaudeModelName(m); err != nil {
+			return "", "", nil, fmt.Errorf("claude: %w", err)
+		}
+		args = append(args, "--model="+m)
+	}
+
+	if eff := strings.ToLower(strings.TrimSpace(req.Effort)); eff != "" {
+		switch eff {
+		case "low", "medium", "high", "xhigh", "max":
+			args = append(args, "--effort="+eff)
+		default:
+			return "", "", nil, fmt.Errorf("claude: unsupported effort %q", req.Effort)
+		}
+	}
+
+	if len(req.AdditionalDirs) > maxClaudeAdditionalDirs {
+		return "", "", nil, fmt.Errorf("claude: too many additional_dirs (%d > max %d)", len(req.AdditionalDirs), maxClaudeAdditionalDirs)
+	}
+	for _, rawDir := range req.AdditionalDirs {
+		cleanDir, err := validateExistingAbsDir("additional_dirs entry", rawDir)
+		if err != nil {
+			return "", "", nil, err
+		}
+		args = append(args, "--add-dir", cleanDir)
+	}
+
+	return req.SessionID, workDir, args, nil
 }
 
 // ResolveBinaryInEnv resolves the executable path for agentType using an optional
@@ -512,6 +679,49 @@ func defaultAgentEnvOverrides(agentType string, baseEnv, overrides []string) []s
 func hasNonEmptyEnvKey(entries []string, key string) bool {
 	val, ok := procutil.LookupEnv(entries, key)
 	return ok && strings.TrimSpace(val) != ""
+}
+
+var claudeProfileEnvKeys = map[string]struct{}{
+	"ANTHROPIC_BASE_URL":                       {},
+	"ANTHROPIC_AUTH_TOKEN":                     {},
+	"ANTHROPIC_API_KEY":                        {},
+	"ANTHROPIC_MODEL":                          {},
+	"ANTHROPIC_DEFAULT_SONNET_MODEL":           {},
+	"ANTHROPIC_DEFAULT_OPUS_MODEL":             {},
+	"ANTHROPIC_DEFAULT_HAIKU_MODEL":            {},
+	"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": {},
+}
+
+// prepareChildEnv constructs the final environment for a spawned broker child process.
+// When agentType == "claude" and overrides sets a non-empty ANTHROPIC_BASE_URL, all 8
+// host claudeProfileEnvKeys are stripped from baseEnv before merging overrides so host
+// ANTHROPIC_API_KEY or stale model/auth variables can never leak to third-party endpoints.
+func prepareChildEnv(agentType string, baseEnv, overrides []string) []string {
+	effectiveBase := baseEnv
+	if agentType == "claude" {
+		hasCustomBaseURL := false
+		for _, kv := range overrides {
+			if idx := strings.IndexByte(kv, '='); idx > 0 {
+				if strings.EqualFold(kv[:idx], "ANTHROPIC_BASE_URL") && strings.TrimSpace(kv[idx+1:]) != "" {
+					hasCustomBaseURL = true
+					break
+				}
+			}
+		}
+		if hasCustomBaseURL {
+			filtered := make([]string, 0, len(baseEnv))
+			for _, kv := range baseEnv {
+				if idx := strings.IndexByte(kv, '='); idx > 0 {
+					if _, strip := claudeProfileEnvKeys[strings.ToUpper(kv[:idx])]; strip {
+						continue
+					}
+				}
+				filtered = append(filtered, kv)
+			}
+			effectiveBase = filtered
+		}
+	}
+	return mergeEnv(effectiveBase, overrides)
 }
 
 func mergeEnv(base, overrides []string) []string {

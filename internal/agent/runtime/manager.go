@@ -164,7 +164,7 @@ type Manager struct {
 	brokerAttachingClient *broker.Client
 	brokerGen             atomic.Uint64
 	brokerClientGen       uint64
-	brokerConns           map[string]*jsonrpcConn
+	brokerConns           map[string]brokerProcConn
 	brokerDialHolding     bool
 	brokerHoldingProcs    map[string]struct{}
 	brokerQueuedByProc    map[string]*procHoldQueue
@@ -209,9 +209,9 @@ func NewManager(
 		sessions:           make(map[SessionKey]*managedSession),
 		opening:            make(map[SessionKey]chan struct{}),
 		catalogCache:       make(map[catalogCacheKey]catalogCacheEntry),
-		brokerConns:        make(map[string]*jsonrpcConn),
+		brokerConns:        make(map[string]brokerProcConn),
 		botBroker: botBrokerState{
-			conns: make(map[string]*jsonrpcConn),
+			conns: make(map[string]brokerProcConn),
 		},
 		baseCtx:    baseCtx,
 		baseCancel: baseCancel,
@@ -371,7 +371,7 @@ func (m *Manager) Shutdown(ctx context.Context) {
 	client := m.brokerClient
 	m.brokerClient = nil
 	m.brokerAttachingClient = nil
-	m.brokerConns = make(map[string]*jsonrpcConn)
+	m.brokerConns = make(map[string]brokerProcConn)
 	m.brokerDialHolding = false
 	m.brokerHoldingProcs = nil
 	m.brokerQueuedByProc = nil
@@ -379,7 +379,7 @@ func (m *Manager) Shutdown(ctx context.Context) {
 	botClient := m.botBroker.client
 	m.botBroker.client = nil
 	m.botBroker.attachingClient = nil
-	m.botBroker.conns = make(map[string]*jsonrpcConn)
+	m.botBroker.conns = make(map[string]brokerProcConn)
 	m.botBroker.dialHolding = false
 	m.botBroker.holdingProcs = nil
 	m.botBroker.queuedByProc = nil

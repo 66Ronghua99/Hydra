@@ -14,6 +14,34 @@ import (
 
 const detachNonBrokerCloseTimeout = 5 * time.Second
 
+// brokerProcConn abstracts a broker-hosted (or local) runtime process connection
+// shared by JSON-RPC drivers (*jsonrpcConn) and lightweight NDJSON drivers (*claudeBrokerConn).
+type brokerProcConn interface {
+	IsBrokerBacked() bool
+	IsBotBroker() bool
+	BrokerClient() *broker.Client
+	BrokerProcID() string
+	InitialIDFloor() int64
+	IsDetached() bool
+	isDone() bool
+	AckedSeq() uint64
+	noteAckedSeq(seq uint64)
+	LastDroppedFrames() uint64
+	SetLastDroppedFrames(dropped uint64)
+	noteSeq(seq uint64) bool
+	AppendStderrLine(line string)
+	DispatchingSeq() uint64
+	InjectIncomingLine(line []byte)
+	InjectIncomingLineWaitReady(line []byte) bool
+	InjectIncomingLineWithSeq(seq uint64, line []byte) bool
+	InjectIncomingLineWithSeqWaitReady(seq uint64, line []byte) bool
+	TriggerRemoteExit(err error)
+	Detach()
+	Close(ctx context.Context) error
+}
+
+var _ brokerProcConn = (*jsonrpcConn)(nil)
+
 type attachedBrokerState struct {
 	procs      []broker.ProcSnapshot
 	tombstones []broker.ExitedTombstone
@@ -23,7 +51,33 @@ type attachedBrokerState struct {
 
 type brokerConnReg struct {
 	procID string
-	conn   *jsonrpcConn
+	conn   brokerProcConn
+}
+
+func unregisterBrokerProcConn(conn brokerProcConn, humanUnreg, botUnreg func(string, brokerProcConn)) {
+	if conn == nil || !conn.IsBrokerBacked() {
+		return
+	}
+	if jconn, ok := conn.(*jsonrpcConn); ok {
+		var hFn, bFn func(string, *jsonrpcConn)
+		if humanUnreg != nil {
+			hFn = func(pid string, c *jsonrpcConn) { humanUnreg(pid, c) }
+		}
+		if botUnreg != nil {
+			bFn = func(pid string, c *jsonrpcConn) { botUnreg(pid, c) }
+		}
+		unregisterBrokerConn(jconn, hFn, bFn)
+		return
+	}
+	if conn.IsBotBroker() {
+		if botUnreg != nil {
+			botUnreg(conn.BrokerProcID(), conn)
+		}
+		return
+	}
+	if humanUnreg != nil {
+		humanUnreg(conn.BrokerProcID(), conn)
+	}
 }
 
 func syncBrokerUpsert(client *broker.Client, procID, sessionID string, raw json.RawMessage) {
@@ -33,14 +87,14 @@ func syncBrokerUpsert(client *broker.Client, procID, sessionID string, raw json.
 	_ = client.UpsertSession(procID, sessionID, raw)
 }
 
-func connBrokerSeq(conn *jsonrpcConn) uint64 {
+func connBrokerSeq(conn brokerProcConn) uint64 {
 	if conn == nil || !conn.IsBrokerBacked() {
 		return 0
 	}
 	return conn.AckedSeq()
 }
 
-func connDispatchBrokerSeq(conn *jsonrpcConn) uint64 {
+func connDispatchBrokerSeq(conn brokerProcConn) uint64 {
 	if conn == nil || !conn.IsBrokerBacked() {
 		return 0
 	}
@@ -51,7 +105,7 @@ func connDispatchBrokerSeq(conn *jsonrpcConn) uint64 {
 // hot-reload active-turn snapshot persistence and updates curSnap/lastLiveRev in place.
 // Caller must hold the driver's mutex.
 func applyActiveTurnSnapshotUpdate(
-	conn *jsonrpcConn,
+	conn brokerProcConn,
 	activeTurn bool,
 	pendingCancel bool,
 	cancelledTurnID string,
@@ -126,16 +180,16 @@ func filterBrokerProcsAndTombstones(
 // non-broker local child processes with a bounded 5s timeout. Caller must NOT hold
 // any driver mutex.
 func detachBrokerConns(
-	conns []*jsonrpcConn,
-	humanUnreg func(procID string, conn *jsonrpcConn),
-	botUnreg func(procID string, conn *jsonrpcConn),
+	conns []brokerProcConn,
+	humanUnreg func(procID string, conn brokerProcConn),
+	botUnreg func(procID string, conn brokerProcConn),
 ) {
 	for _, conn := range conns {
 		if conn == nil {
 			continue
 		}
 		if conn.IsBrokerBacked() {
-			unregisterBrokerConn(conn, humanUnreg, botUnreg)
+			unregisterBrokerProcConn(conn, humanUnreg, botUnreg)
 			conn.Detach()
 		} else {
 			closeCtx, cancel := context.WithTimeout(context.Background(), detachNonBrokerCloseTimeout)
@@ -152,7 +206,7 @@ func replayBrokerProc(
 	client *broker.Client,
 	agentType string,
 	procID string,
-	conn *jsonrpcConn,
+	conn brokerProcConn,
 	cursor procReplayCursor,
 	cb DriverCallbacks,
 	isDetached func() bool,
@@ -181,7 +235,7 @@ func replayBrokerProc(
 
 	pendingReqIDs := make(map[string]struct{}, len(res.PendingServerRequests))
 	for _, req := range res.PendingServerRequests {
-		if key := canonicalJSONID(req.RawID); key != "" {
+		if key := pendingServerRequestKey(req); key != "" {
 			pendingReqIDs[key] = struct{}{}
 		}
 	}
@@ -225,7 +279,7 @@ func replayBrokerProc(
 		if conn.IsDetached() || isDetached() || conn.isDone() {
 			break
 		}
-		key := canonicalJSONID(req.RawID)
+		key := pendingServerRequestKey(req)
 		if key != "" {
 			if _, seen := seenReqIDs[key]; seen {
 				continue
@@ -268,16 +322,36 @@ func emitBrokerTombstones(
 
 func serverRequestIDKeyFromLine(line []byte) string {
 	var hdr struct {
-		ID     json.RawMessage `json:"id"`
-		Method string          `json:"method"`
+		ID        json.RawMessage `json:"id"`
+		Method    string          `json:"method"`
+		Type      string          `json:"type"`
+		RequestID string          `json:"request_id"`
 	}
 	if json.Unmarshal(line, &hdr) != nil {
 		return ""
 	}
-	if !hasNonNullID(hdr.ID) || strings.TrimSpace(hdr.Method) == "" {
-		return ""
+	if hasNonNullID(hdr.ID) && strings.TrimSpace(hdr.Method) != "" {
+		return canonicalJSONID(hdr.ID)
 	}
-	return canonicalJSONID(hdr.ID)
+	if !hasNonNullID(hdr.ID) && strings.TrimSpace(hdr.Method) == "" && strings.EqualFold(strings.TrimSpace(hdr.Type), "control_request") {
+		if reqID := strings.TrimSpace(hdr.RequestID); reqID != "" {
+			return "claude:" + reqID
+		}
+	}
+	return ""
+}
+
+func pendingServerRequestKey(req broker.PendingServerRequest) string {
+	if strings.EqualFold(strings.TrimSpace(req.Method), "control_request") {
+		var reqID string
+		if len(req.RawID) > 0 && json.Unmarshal(req.RawID, &reqID) == nil {
+			if trimmed := strings.TrimSpace(reqID); trimmed != "" {
+				return "claude:" + trimmed
+			}
+		}
+		return serverRequestIDKeyFromLine(req.RawLine)
+	}
+	return canonicalJSONID(req.RawID)
 }
 
 func pendingServerRequestRawLine(req broker.PendingServerRequest) []byte {

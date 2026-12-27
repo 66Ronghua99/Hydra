@@ -1,12 +1,9 @@
 package runtime
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -15,7 +12,7 @@ import (
 
 	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
-	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
+	"github.com/66Ronghua99/Hydra/internal/agent/runtime/broker"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 	"github.com/google/uuid"
 )
@@ -29,10 +26,13 @@ const (
 )
 
 var (
-	_ Driver                  = (*ClaudeDriver)(nil)
-	_ IdleRecyclableDriver    = (*ClaudeDriver)(nil)
-	_ ResidentProcessManager  = (*ClaudeDriver)(nil)
-	_ ImageCapabilityReporter = (*ClaudeDriver)(nil)
+	_ Driver                   = (*ClaudeDriver)(nil)
+	_ BrokerAttachableDriver   = (*ClaudeDriver)(nil)
+	_ BotBrokerAwareDriver     = (*ClaudeDriver)(nil)
+	_ ActiveTurnSnapshotSyncer = (*ClaudeDriver)(nil)
+	_ IdleRecyclableDriver     = (*ClaudeDriver)(nil)
+	_ ResidentProcessManager   = (*ClaudeDriver)(nil)
+	_ ImageCapabilityReporter  = (*ClaudeDriver)(nil)
 )
 
 // ClaudeDriverOptions configures the native official Claude Code bidirectional
@@ -54,62 +54,10 @@ type claudePendingInteraction struct {
 	ch            chan InteractionResponse
 }
 
-type claudeProcess struct {
-	cmd       *exec.Cmd
-	pg        *procutil.ProcessGroup
-	stdin     io.WriteCloser
-	writeMu   sync.Mutex
-	cancel    context.CancelFunc
-	done      chan struct{}
-	stderrMu  sync.Mutex
-	stderrBuf bytes.Buffer
-}
-
-func (p *claudeProcess) writeJSONLine(v any) error {
-	if p == nil {
-		return fmt.Errorf("claude process is not running")
-	}
-	b, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-	b = append(b, '\n')
-	p.writeMu.Lock()
-	defer p.writeMu.Unlock()
-	if p.stdin == nil {
-		return fmt.Errorf("claude stdin closed")
-	}
-	_, err = p.stdin.Write(b)
-	return err
-}
-
-func (p *claudeProcess) appendStderr(chunk []byte) {
-	if len(chunk) == 0 {
-		return
-	}
-	p.stderrMu.Lock()
-	if p.stderrBuf.Len()+len(chunk) > claudeMaxStderrTailBytes {
-		combined := append(p.stderrBuf.Bytes(), chunk...)
-		if len(combined) > claudeMaxStderrTailBytes {
-			combined = combined[len(combined)-claudeMaxStderrTailBytes:]
-		}
-		p.stderrBuf.Reset()
-		_, _ = p.stderrBuf.Write(combined)
-	} else {
-		_, _ = p.stderrBuf.Write(chunk)
-	}
-	p.stderrMu.Unlock()
-}
-
-func (p *claudeProcess) stderrTail() string {
-	p.stderrMu.Lock()
-	defer p.stderrMu.Unlock()
-	return strings.TrimSpace(p.stderrBuf.String())
-}
-
 type claudeSession struct {
 	sessionID        string
 	projectPath      string
+	useBotBroker     bool
 	hasStartedOnDisk bool // true when resuming an existing session or after first spawn
 	permissionMode   string
 	allowFull        bool
@@ -136,6 +84,8 @@ type claudeSession struct {
 	denyStreak          int
 	pending             map[string]*claudePendingInteraction
 	sessionAllowedTools map[string]bool
+	activeTurnSnapshot  *ActiveTurnSnapshot
+	lastSnapshotLiveRev uint64
 }
 
 // ClaudeDriver implements Hydra's native bidirectional runtime Driver for the
@@ -145,10 +95,21 @@ type ClaudeDriver struct {
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
 
-	mu       sync.Mutex
-	cb       DriverCallbacks
-	sessions map[string]*claudeSession
-	wg       sync.WaitGroup
+	detachMu sync.RWMutex
+	upsertMu sync.Mutex
+
+	mu                    sync.Mutex
+	cb                    DriverCallbacks
+	sessions              map[string]*claudeSession
+	brokerEnsureFn        func(ctx context.Context) (*broker.Client, error)
+	brokerBotEnsureFn     func(ctx context.Context) (*broker.Client, error)
+	brokerRegisterFn      func(procID string, conn brokerProcConn)
+	brokerUnregisterFn    func(procID string, conn brokerProcConn)
+	brokerBotRegisterFn   func(procID string, conn brokerProcConn)
+	brokerBotUnregisterFn func(procID string, conn brokerProcConn)
+	attachedByClient      map[*broker.Client]attachedBrokerState
+	detached              bool
+	wg                    sync.WaitGroup
 }
 
 // NewClaudeDriver constructs a native ClaudeDriver.
@@ -411,6 +372,9 @@ func (d *ClaudeDriver) OpenSession(_ context.Context, req OpenSessionRequest) (*
 		}
 		existing.allowFull = req.Policy.AllowFullAccess
 		existing.policy = req.Policy
+		if req.UseBotBroker || req.Patch.UseBotBroker {
+			existing.useBotBroker = true
+		}
 		existing.autoApproveTools = req.Patch.AutoApproveTools
 		existing.toolApprovalMode = req.Patch.EffectiveToolApprovalMode()
 		if len(req.Patch.AdditionalDirs) > 0 {
@@ -428,6 +392,7 @@ func (d *ClaudeDriver) OpenSession(_ context.Context, req OpenSessionRequest) (*
 	sess := &claudeSession{
 		sessionID:           sessionID,
 		projectPath:         projPath,
+		useBotBroker:        req.UseBotBroker || req.Patch.UseBotBroker,
 		hasStartedOnDisk:    !req.CreateNew && strings.TrimSpace(req.SessionID) != "",
 		permissionMode:      permMode,
 		allowFull:           req.Policy.AllowFullAccess,
@@ -471,7 +436,7 @@ func buildClaudeConfigState(sess *claudeSession) protocol.SessionConfigState {
 	}
 }
 
-func (d *ClaudeDriver) UpdateConfig(_ context.Context, sessionID string, patch ConfigPatch, policy config.CLIPolicy) (*protocol.SessionConfigState, error) {
+func (d *ClaudeDriver) UpdateConfig(ctx context.Context, sessionID string, patch ConfigPatch, policy config.CLIPolicy) (*protocol.SessionConfigState, error) {
 	d.mu.Lock()
 	sess, ok := d.sessions[sessionID]
 	if !ok || sess == nil {
@@ -533,12 +498,15 @@ func (d *ClaudeDriver) UpdateConfig(_ context.Context, sessionID string, patch C
 		idleProc = sess.proc
 		sess.proc = nil
 	}
+	syncBrokerMeta := idleProc == nil && sess.proc != nil && sess.proc.isBrokerBacked()
 	sess.config = buildClaudeConfigState(sess)
 	cfgCopy := sess.config
 	d.mu.Unlock()
 
 	if idleProc != nil {
-		stopClaudeProcessGracefully(idleProc, time.Second)
+		d.terminateProc(ctx, idleProc, time.Second)
+	} else if syncBrokerMeta {
+		d.syncLatestSessionMeta(sessionID)
 	}
 	return &cfgCopy, nil
 }
@@ -548,7 +516,14 @@ func (d *ClaudeDriver) SendPrompt(ctx context.Context, sessionID string, input P
 		return fmt.Errorf("claude: prompt input is empty")
 	}
 
+	d.detachMu.RLock()
+	defer d.detachMu.RUnlock()
+
 	d.mu.Lock()
+	if d.detached || d.baseCtx.Err() != nil {
+		d.mu.Unlock()
+		return fmt.Errorf("claude driver is shutting down")
+	}
 	sess, ok := d.sessions[sessionID]
 	if !ok || sess == nil {
 		d.mu.Unlock()
@@ -605,10 +580,6 @@ func (d *ClaudeDriver) SendPrompt(ctx context.Context, sessionID string, input P
 		d.mu.Unlock()
 		return err
 	}
-	if d.baseCtx.Err() != nil {
-		d.mu.Unlock()
-		return fmt.Errorf("claude driver is shutting down")
-	}
 
 	var staleProc *claudeProcess
 	if needRespawn && sess.proc != nil {
@@ -620,6 +591,8 @@ func (d *ClaudeDriver) SendPrompt(ctx context.Context, sessionID string, input P
 	spawnedNew := false
 	var spawnArgs []string
 	var spawnBin, spawnDir string
+	var brokerReq broker.EnsureProcRequest
+	useBotBroker := sess.useBotBroker
 	if proc == nil {
 		var err error
 		spawnArgs, err = buildClaudeLaunchArgs(sess)
@@ -629,6 +602,19 @@ func (d *ClaudeDriver) SendPrompt(ctx context.Context, sessionID string, input P
 		}
 		spawnBin = d.resolveBinary(sess.policy)
 		spawnDir = sess.projectPath
+		brokerReq = broker.EnsureProcRequest{
+			ProcID:         broker.ProcIDForSession("claude", sess.sessionID),
+			AgentType:      "claude",
+			EnvOverrides:   d.spawnEnv(),
+			SessionID:      sess.sessionID,
+			ProjectPath:    sess.projectPath,
+			Resume:         sess.hasStartedOnDisk,
+			PermissionMode: sess.permissionMode,
+			AgentMode:      sess.agentMode,
+			Model:          sess.model,
+			Effort:         sess.effort,
+			AdditionalDirs: append([]string(nil), sess.additionalDirs...),
+		}
 	}
 
 	// Atomically claim the active turn slot under d.mu BEFORE unlocking so
@@ -644,44 +630,82 @@ func (d *ClaudeDriver) SendPrompt(ctx context.Context, sessionID string, input P
 	sess.cancelRequested = false
 	sess.circuitBrokenReason = ""
 	sess.denyStreak = 0
+	sess.activeTurnSnapshot = nil
+	sess.lastSnapshotLiveRev = 0
 	sess.lastUsedAt = time.Now()
 	d.mu.Unlock()
 
 	if staleProc != nil {
-		stopClaudeProcessGracefully(staleProc, time.Second)
+		d.terminateProc(ctx, staleProc, time.Second)
 	}
 
 	if proc == nil {
-		var err error
-		proc, err = d.spawnSessionProcess(sess, spawnBin, spawnArgs, spawnDir)
+		brokerProc, usedBroker, err := d.spawnBrokerSessionProcess(ctx, sess, useBotBroker, brokerReq)
 		if err != nil {
 			d.mu.Lock()
 			sess.turnActive = false
 			d.mu.Unlock()
 			return err
 		}
-		spawnedNew = true
+		if usedBroker {
+			proc = brokerProc
+			spawnedNew = true
+		} else {
+			proc, err = d.spawnSessionProcess(sess, spawnBin, spawnArgs, spawnDir)
+			if err != nil {
+				d.mu.Lock()
+				sess.turnActive = false
+				d.mu.Unlock()
+				return err
+			}
+			spawnedNew = true
+		}
 	}
 
 	d.mu.Lock()
-	if d.sessions[sessionID] != sess || d.baseCtx.Err() != nil || sess.cancelRequested {
+	if d.sessions[sessionID] != sess || d.detached || d.baseCtx.Err() != nil || sess.cancelRequested {
 		wasCancelled := sess.cancelRequested
 		sess.turnActive = false
 		sess.cancelRequested = false
 		d.mu.Unlock()
 		if spawnedNew && proc != nil {
-			stopClaudeProcessGracefully(proc, 500*time.Millisecond)
+			d.terminateProc(context.Background(), proc, 500*time.Millisecond)
 		}
 		if wasCancelled {
 			return context.Canceled
 		}
 		return fmt.Errorf("claude: session %q closed while starting turn", sessionID)
 	}
+	if proc.brokerConn != nil && proc.brokerConn.isDone() {
+		sess.turnActive = false
+		sess.cancelRequested = false
+		sess.activeTurnSnapshot = nil
+		humanUnreg := d.brokerUnregisterFn
+		botUnreg := d.brokerBotUnregisterFn
+		d.mu.Unlock()
+		unregisterBrokerProcConn(proc.brokerConn, humanUnreg, botUnreg)
+		exitErr := proc.brokerConn.ExitErr()
+		tail := proc.stderrTail()
+		switch {
+		case exitErr != nil && tail != "":
+			return fmt.Errorf("claude process exited during startup: %w: %s", exitErr, tail)
+		case exitErr != nil:
+			return fmt.Errorf("claude process exited during startup: %w", exitErr)
+		case tail != "":
+			return fmt.Errorf("claude process exited during startup: %s", tail)
+		default:
+			return fmt.Errorf("claude process exited during startup")
+		}
+	}
 	sess.proc = proc
 	sess.hasStartedOnDisk = true
 	sess.config = buildClaudeConfigState(sess)
 	cb := d.cb
 	d.mu.Unlock()
+
+	if proc.isBrokerBacked() {
+		d.syncLatestSessionMeta(sessionID)
+	}
 
 	key := SessionKey{AgentType: "claude", SessionID: sessionID}
 	if cb.OnTurnStarted != nil {
@@ -692,11 +716,12 @@ func (d *ClaudeDriver) SendPrompt(ctx context.Context, sessionID string, input P
 	if err := proc.writeJSONLine(frame); err != nil {
 		d.mu.Lock()
 		sess.turnActive = false
+		sess.activeTurnSnapshot = nil
 		if sess.proc == proc {
 			sess.proc = nil
 		}
 		d.mu.Unlock()
-		stopClaudeProcessGracefully(proc, 500*time.Millisecond)
+		d.terminateProc(context.Background(), proc, 500*time.Millisecond)
 		if cb.OnTurnFinished != nil {
 			cb.OnTurnFinished(key, TurnOutcomeFromError(turnID, err))
 		}

@@ -330,7 +330,7 @@ type ActiveTurnSnapshotSyncer interface {
 // BrokerAttachableDriver is optionally implemented by Drivers that host CLI child processes
 // through the detached runtime broker and support seamless attach, replay, and detach.
 type BrokerAttachableDriver interface {
-	SetBrokerProvider(ensureFn func(ctx context.Context) (*broker.Client, error), registerConnFn func(procID string, conn *jsonrpcConn), unregisterConnFn func(procID string, conn *jsonrpcConn))
+	SetBrokerProvider(ensureFn func(ctx context.Context) (*broker.Client, error), registerConnFn func(procID string, conn brokerProcConn), unregisterConnFn func(procID string, conn brokerProcConn))
 	AttachFromBroker(client *broker.Client, procs []broker.ProcSnapshot, tombstones []broker.ExitedTombstone) []ReattachedSession
 	ReplayFromBroker(ctx context.Context, client *broker.Client) error
 	Detach()
@@ -341,8 +341,8 @@ type BrokerAttachableDriver interface {
 type BotBrokerAwareDriver interface {
 	SetBotBrokerProvider(
 		ensureBotFn func(ctx context.Context) (*broker.Client, error),
-		registerBotConnFn func(procID string, conn *jsonrpcConn),
-		unregisterBotConnFn func(procID string, conn *jsonrpcConn),
+		registerBotConnFn func(procID string, conn brokerProcConn),
+		unregisterBotConnFn func(procID string, conn brokerProcConn),
 	)
 	AttachFromBotBroker(client *broker.Client, procs []broker.ProcSnapshot, tombstones []broker.ExitedTombstone) []ReattachedSession
 }

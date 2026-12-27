@@ -14,8 +14,8 @@ import (
 
 func (d *ACPDriver) SetBrokerProvider(
 	ensureFn func(ctx context.Context) (*broker.Client, error),
-	registerConnFn func(procID string, conn *jsonrpcConn),
-	unregisterConnFn func(procID string, conn *jsonrpcConn),
+	registerConnFn func(procID string, conn brokerProcConn),
+	unregisterConnFn func(procID string, conn brokerProcConn),
 ) {
 	d.mu.Lock()
 	d.brokerEnsureFn = ensureFn
@@ -26,8 +26,8 @@ func (d *ACPDriver) SetBrokerProvider(
 
 func (d *ACPDriver) SetBotBrokerProvider(
 	ensureBotFn func(ctx context.Context) (*broker.Client, error),
-	registerBotConnFn func(procID string, conn *jsonrpcConn),
-	unregisterBotConnFn func(procID string, conn *jsonrpcConn),
+	registerBotConnFn func(procID string, conn brokerProcConn),
+	unregisterBotConnFn func(procID string, conn brokerProcConn),
 ) {
 	d.mu.Lock()
 	d.brokerBotEnsureFn = ensureBotFn
@@ -206,7 +206,7 @@ func (d *ACPDriver) attachFromBroker(client *broker.Client, procs []broker.ProcS
 	}
 
 	var regs []brokerConnReg
-	var oldConns []*jsonrpcConn
+	var oldConns []brokerProcConn
 	var waits []pendingPromptWait
 	var reattached []ReattachedSession
 
@@ -445,7 +445,7 @@ func (d *ACPDriver) Detach() {
 	d.detachMu.Lock()
 	d.mu.Lock()
 	d.detached = true
-	var conns []*jsonrpcConn
+	var conns []brokerProcConn
 	for _, entry := range d.conns {
 		if entry != nil && entry.conn != nil {
 			if entry.conn.IsBrokerBacked() {
