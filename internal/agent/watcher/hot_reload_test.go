@@ -9,6 +9,7 @@ import (
 
 	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/store"
 )
 
 type hotReloadStubAdapter struct {
@@ -30,8 +31,17 @@ func TestWatcherUpdateConfigHotReloadRaceFree(t *testing.T) {
 	tmp := t.TempDir()
 	rootA := filepath.Join(tmp, "rootA")
 	rootB := filepath.Join(tmp, "rootB")
+	wtDir := filepath.Join(tmp, "worktrees")
+	botWorkDir := filepath.Join(wtDir, "bot-1")
 	_ = os.MkdirAll(rootA, 0o755)
 	_ = os.MkdirAll(rootB, 0o755)
+	_ = os.MkdirAll(botWorkDir, 0o755)
+
+	st, err := store.Open(filepath.Join(tmp, "state.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
 
 	cfg := &config.Config{
 		MachineID:    "m-watch-1",
@@ -47,14 +57,17 @@ func TestWatcherUpdateConfigHotReloadRaceFree(t *testing.T) {
 	aCodex := &hotReloadStubAdapter{
 		name: "codex",
 		records: []adapters.SessionRecord{
-			{AgentType: "codex", SessionID: "s-bot", ProjectPath: rootA},
+			{AgentType: "codex", SessionID: "s-bot", ProjectPath: botWorkDir},
 		},
 	}
 	aAgy := &hotReloadStubAdapter{name: "agy"}
 
-	mgr := NewManager(cfg, nil, nil, []adapters.AgentAdapter{aCodex, aAgy}, nil)
-	mgr.SetBotSessionLookup(func(agentType, sessionID string) bool {
-		return agentType == "codex" && sessionID == "s-bot"
+	mgr := NewManager(cfg, st, nil, []adapters.AgentAdapter{aCodex, aAgy}, nil)
+	mgr.SetBotSessionResolver(wtDir, func(agentType, sessionID string) (string, string, bool) {
+		if agentType == "codex" && sessionID == "s-bot" {
+			return botWorkDir, rootB, true
+		}
+		return "", "", false
 	})
 	defer mgr.Stop()
 
@@ -65,7 +78,7 @@ func TestWatcherUpdateConfigHotReloadRaceFree(t *testing.T) {
 		isBot: false,
 	}
 	mgr.sessions["codex:s-bot"] = cachedSession{
-		rec:   adapters.SessionRecord{AgentType: "codex", SessionID: "s-bot", ProjectPath: rootA},
+		rec:   adapters.SessionRecord{AgentType: "codex", SessionID: "s-bot", ProjectPath: botWorkDir},
 		isBot: true,
 	}
 	mgr.mu.Unlock()
@@ -101,6 +114,9 @@ func TestWatcherUpdateConfigHotReloadRaceFree(t *testing.T) {
 
 	close(stop)
 	wg.Wait()
+
+	// Run a synchronous TriggerScan so we deterministically verify state after rescan completes.
+	mgr.TriggerScan(context.Background())
 
 	if mgr.currentConfig().MachineName != "NewWatch" {
 		t.Fatalf("expected MachineName=NewWatch, got %q", mgr.currentConfig().MachineName)

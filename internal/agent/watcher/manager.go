@@ -2,9 +2,7 @@ package watcher
 
 import (
 	"context"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,7 +11,6 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
 	"github.com/66Ronghua99/Hydra/internal/agent/checkpoint"
 	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
-	"github.com/66Ronghua99/Hydra/internal/agent/client"
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/agent/promptinput"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
@@ -31,39 +28,6 @@ const (
 
 // ContextFileResolver validates and prepares project files for prompt context injection.
 type ContextFileResolver = promptinput.ContextFileResolver
-
-var (
-	_ client.SessionProvider = (*Manager)(nil)
-	_ TmuxBridge             = (*tmux.Bridge)(nil)
-)
-
-// EventSink forwards real-time session events (session.updated, session.turn_completed,
-// session.interaction_requested, session.interaction_resolved, session.live_update)
-// to the Hub over the outbound tunnel.
-type EventSink func(ctx context.Context, action string, payload any) error
-
-// TmuxBridge abstracts local tmux inspection and bounded prompt/key injection
-// (implemented by *tmux.Bridge).
-type TmuxBridge interface {
-	Available() bool
-	ListPanes(ctx context.Context) ([]tmux.PaneInfo, error)
-	SendPrompt(ctx context.Context, paneID, text string) error
-	SendQuickKey(ctx context.Context, paneID, key string) error
-	CaptureTail(ctx context.Context, paneID string, lines int) (string, error)
-}
-
-// FreshTmuxBridge is optionally implemented by *tmux.Bridge so write/takeover
-// RPCs and presence checks can strictly bypass the short background TTL cache ([W2-3]).
-type FreshTmuxBridge interface {
-	ListPanesFresh(ctx context.Context) ([]tmux.PaneInfo, error)
-	InvalidateCache()
-}
-
-// AgentBinaryConfigurableTmuxBridge is optionally implemented by *tmux.Bridge
-// so ps inspection runs only when at least one pane matches an enabled CLI binary.
-type AgentBinaryConfigurableTmuxBridge interface {
-	SetAgentBinaries(binaries []string)
-}
 
 type cachedSession struct {
 	rec                 adapters.SessionRecord
@@ -133,23 +97,23 @@ type Manager struct {
 	allAdapters    map[string]adapters.AgentAdapter
 	adapters       map[string]adapters.AgentAdapter
 	adaptersAtomic atomic.Pointer[map[string]adapters.AgentAdapter]
-	rt             *runtime.Manager
-	files       ContextFileResolver
-	policy      PromptPolicyChecker
-	checkpoints *checkpoint.Manager
-	emit        EventSink
+	rt             RuntimeCoordinator
+	files          ContextFileResolver
+	policy         PromptPolicyChecker
+	checkpoints    *checkpoint.Manager
+	emit           EventSink
 
-	sampleDesktopIdle      func(ctx context.Context) (int64, bool)
-	auditFn                func(action, status, detail string)
-	nowFunc                func() time.Time
-	botSessionLookup       func(agentType, sessionID string) bool
-	internalPathLookup     func(projectPath string) bool
-	botSessionResolver     func(agentType, sessionID string) (workDir, projectRoot string, ok bool)
-	managedWorktreeDir     string
-	extraManagedWorktrees  []string
-	debounceInterval       time.Duration
-	fallbackInterval       time.Duration
-	watchTreeSyncPeriod    time.Duration
+	sampleDesktopIdle     func(ctx context.Context) (int64, bool)
+	auditFn               func(action, status, detail string)
+	nowFunc               func() time.Time
+	botSessionLookup      func(agentType, sessionID string) bool
+	internalPathLookup    func(projectPath string) bool
+	botSessionResolver    func(agentType, sessionID string) (workDir, projectRoot string, ok bool)
+	managedWorktreeDir    string
+	extraManagedWorktrees []string
+	debounceInterval      time.Duration
+	fallbackInterval      time.Duration
+	watchTreeSyncPeriod   time.Duration
 
 	tmuxOpsMu     sync.Mutex
 	tmuxBusy      map[string]bool
@@ -231,16 +195,16 @@ func NewManager(
 	}
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &Manager{
-		cfg:                    cfg,
-		state:                  st,
-		tmux:                   tb,
-		runs:                   adapters.NewRunManager(),
-		allAdapters:            allMap,
-		adapters:               amap,
-		emit:                   emit,
-		debounceInterval:       fsDebounceInterval,
-		fallbackInterval:       fallbackScanInterval,
-		watchTreeSyncPeriod:    watchTreeSyncInterval,
+		cfg:                   cfg,
+		state:                 st,
+		tmux:                  tb,
+		runs:                  adapters.NewRunManager(),
+		allAdapters:           allMap,
+		adapters:              amap,
+		emit:                  emit,
+		debounceInterval:      fsDebounceInterval,
+		fallbackInterval:      fallbackScanInterval,
+		watchTreeSyncPeriod:   watchTreeSyncInterval,
 		tmuxBusy:              make(map[string]bool),
 		sessionOpBusy:         make(map[string]bool),
 		scanSem:               make(chan struct{}, 1),
@@ -328,20 +292,36 @@ func (m *Manager) UpdateConfig(next *config.Config) {
 	}
 	m.mu.Unlock()
 
-	if m.baseCtx != nil {
-		go m.TriggerScan(m.baseCtx)
+	if m.state != nil {
+		m.lifeMu.Lock()
+		if !m.stopping && m.baseCtx != nil && m.baseCtx.Err() == nil {
+			ctx := m.baseCtx
+			m.bgWG.Add(1)
+			go func() {
+				defer m.bgWG.Done()
+				m.TriggerScan(ctx)
+			}()
+		}
+		m.lifeMu.Unlock()
 	}
 }
 
-// SetRuntime attaches the native interactive runtime Manager to this watcher Manager.
-func (m *Manager) SetRuntime(rt *runtime.Manager) {
+// SetCoordinator attaches a RuntimeCoordinator implementation to this watcher Manager.
+func (m *Manager) SetCoordinator(rt RuntimeCoordinator) {
 	m.lifeMu.Lock()
 	m.rt = rt
 	m.lifeMu.Unlock()
-	if rt != nil {
-		rt.SetDefaultWatcherHooks(m.LookupSessionSeqWatermark, m.ScanSessionNow)
-		rt.SetCheckAdapterStillRunning(m.IsAdapterBackgroundRunning)
+}
+
+// SetRuntime attaches the native interactive runtime Manager to this watcher Manager
+// and registers this watcher's TurnStateHooks back onto rt.
+func (m *Manager) SetRuntime(rt *runtime.Manager) {
+	if rt == nil {
+		m.SetCoordinator(nil)
+		return
 	}
+	m.SetCoordinator(rt)
+	rt.SetTurnStateHooks(m)
 }
 
 // AddBackgroundIdleListener registers a callback invoked whenever an adapter with
@@ -443,7 +423,7 @@ func (m *Manager) fileResolver() ContextFileResolver {
 	return r
 }
 
-func (m *Manager) runtimeMgr() *runtime.Manager {
+func (m *Manager) runtimeMgr() RuntimeCoordinator {
 	m.lifeMu.Lock()
 	rt := m.rt
 	m.lifeMu.Unlock()
@@ -765,59 +745,4 @@ func (m *Manager) isSessionRunning(agentType, sessionID string) bool {
 		return m.runs.IsRunning(pendingKey)
 	}
 	return false
-}
-
-func samePath(a, b string) bool {
-	if strings.TrimSpace(a) == "" || strings.TrimSpace(b) == "" {
-		return false
-	}
-	ca, cb := filepath.Clean(a), filepath.Clean(b)
-	if ca == cb {
-		return true
-	}
-	ra, errA := filepath.EvalSymlinks(ca)
-	rb, errB := filepath.EvalSymlinks(cb)
-	return errA == nil && errB == nil && filepath.Clean(ra) == filepath.Clean(rb)
-}
-
-func sameOrSubPath(parent, child string) bool {
-	if samePath(parent, child) {
-		return true
-	}
-	cp, cc := filepath.Clean(parent), filepath.Clean(child)
-	if rp, err := filepath.EvalSymlinks(cp); err == nil {
-		cp = filepath.Clean(rp)
-	}
-	if rc, err := filepath.EvalSymlinks(cc); err == nil {
-		cc = filepath.Clean(rc)
-	}
-	if cp == cc {
-		return true
-	}
-	return strings.HasPrefix(cc, cp+string(filepath.Separator))
-}
-
-func projectName(projectPath string) string {
-	trimmed := strings.TrimSpace(projectPath)
-	if trimmed == "" {
-		return ""
-	}
-	return filepath.Base(filepath.Clean(trimmed))
-}
-
-func projectID(projectPath string) string {
-	trimmed := strings.TrimSpace(projectPath)
-	if trimmed == "" {
-		return ""
-	}
-	return adapters.ProjectID(trimmed)
-}
-
-func isGitRepo(projectPath string) bool {
-	trimmed := strings.TrimSpace(projectPath)
-	if trimmed == "" {
-		return false
-	}
-	_, err := os.Stat(filepath.Join(trimmed, ".git"))
-	return err == nil
 }

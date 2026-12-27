@@ -264,10 +264,9 @@ func TestAppendBoundedBrokerEvent_CapsMemoryAndPreservesExited(t *testing.T) {
 
 	// Even when full, brokerEvExited must ALWAYS be preserved.
 	appendBoundedBrokerEvent(&queues, "p1", queuedBrokerEvent{
-		kind:      brokerEvExited,
-		procID:    "p1",
-		agentType: "agy",
-		exitErr:   "exit status 1",
+		kind:    brokerEvExited,
+		procID:  "p1",
+		exitErr: "exit status 1",
 	})
 	last := q.events[len(q.events)-1]
 	if last.kind != brokerEvExited || last.exitErr != "exit status 1" {

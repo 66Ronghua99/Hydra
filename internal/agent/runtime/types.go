@@ -367,6 +367,15 @@ type ResidentProcessInfo struct {
 	SessionIDs []string
 }
 
+// TurnStateHooks provides optional watcher-side state queries and targeted rescans
+// used by runtime.Manager to lock turnBaseSeq, verify disk persistence on turn finish,
+// and detect out-of-band adapter background execution (e.g. agy).
+type TurnStateHooks interface {
+	LookupSessionSeqWatermark(agentType, sessionID string) (assistantSeq int64, userSeq int64)
+	ScanSessionNow(ctx context.Context, agentType, sessionID string)
+	IsAdapterBackgroundRunning(agentType, sessionID string) bool
+}
+
 // ResidentProcessManager is optionally implemented by Drivers to report live CLI
 // child processes and evict a specific idle process under LRU memory pressure.
 type ResidentProcessManager interface {

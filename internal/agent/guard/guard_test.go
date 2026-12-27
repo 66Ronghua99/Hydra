@@ -983,3 +983,68 @@ func TestCLIAccountWriteActionsVerifyAndRedactedAudit(t *testing.T) {
 		t.Fatalf("expected redacted req_id audit entry for submit_cli_login_code, got:\n%s", auditText)
 	}
 }
+
+func TestValidatePromptPolicyAndConfig(t *testing.T) {
+	ownerPub, _, err := crypto.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatalf("GenerateEd25519Keypair: %v", err)
+	}
+	root := t.TempDir()
+	strPtr := func(s string) *string { return &s }
+
+	g, err := New(&config.Config{
+		MachineID:    "m-prompt-policy",
+		OwnerPubKey:  crypto.EncodePublicKey(ownerPub),
+		Mode:         config.ModeControl,
+		EnabledCLIs:  []string{"codex"},
+		AllowedRoots: []string{root},
+		CLIPolicies: map[string]config.CLIPolicy{
+			"codex": {
+				AllowFullAccess: false,
+				AllowedModels:   []string{"gpt-6.2-sol"},
+			},
+		},
+	}, "")
+	if err != nil {
+		t.Fatalf("New guard: %v", err)
+	}
+
+	if rpcErr := g.ValidatePromptPolicy("codex", root, PromptConfig{
+		PermissionMode: strPtr(protocol.PermissionModeWorkspaceWrite),
+		Model:          strPtr("gpt-6.2-sol"),
+		Effort:         strPtr("high"),
+		AgentMode:      strPtr("plan"),
+	}); rpcErr != nil {
+		t.Fatalf("expected valid prompt config allowed, got %+v", rpcErr)
+	}
+	if rpcErr := g.ValidatePromptPolicy("codex", root, PromptConfig{PermissionMode: strPtr("bogus")}); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected ErrBadRequest for invalid permission_mode, got %+v", rpcErr)
+	}
+	if rpcErr := g.ValidatePromptPolicy("codex", root, PromptConfig{PermissionMode: strPtr(protocol.PermissionModeFullAccess)}); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ErrPathForbidden for full-access when disallowed, got %+v", rpcErr)
+	}
+	if rpcErr := g.ValidatePromptPolicy("codex", root, PromptConfig{Model: strPtr("other-model")}); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ErrPathForbidden for disallowed model, got %+v", rpcErr)
+	}
+	if rpcErr := g.ValidatePromptPolicy("codex", root, PromptConfig{Effort: strPtr("bad effort!")}); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected ErrBadRequest for invalid effort, got %+v", rpcErr)
+	}
+	if rpcErr := g.ValidatePromptPolicy("codex", root, PromptConfig{
+		PermissionMode: strPtr(protocol.PermissionModeReadOnly),
+		AgentMode:      strPtr("auto"),
+	}); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected ErrBadRequest for privileged agent_mode with read-only, got %+v", rpcErr)
+	}
+	if rpcErr := g.ValidatePromptPolicy("agy", root, PromptConfig{}); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ErrPathForbidden for disabled CLI, got %+v", rpcErr)
+	}
+	if rpcErr := g.ValidatePromptPolicy("codex", "/outside/root", PromptConfig{}); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ErrPathForbidden for outside path, got %+v", rpcErr)
+	}
+	if err := g.SetMode(config.ModeReadOnly); err != nil {
+		t.Fatalf("SetMode: %v", err)
+	}
+	if rpcErr := g.ValidatePromptPolicy("codex", root, PromptConfig{}); rpcErr == nil || rpcErr.Code != protocol.ErrMachineReadOnly {
+		t.Fatalf("expected ErrMachineReadOnly in read-only mode, got %+v", rpcErr)
+	}
+}
