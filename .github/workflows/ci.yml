@@ -124,7 +124,7 @@ jobs:
         if: needs.changes.outputs.run_packaging_check == 'true'
         run: |
           set -euo pipefail
-          bash -n scripts/package-desktop.sh scripts/test-package-desktop.sh scripts/build-release.sh scripts/ci-detect-changes.sh scripts/dev-build-detect-changes.sh scripts/test-ci-workflows.sh
+          bash -n scripts/package-desktop.sh scripts/test-package-desktop.sh scripts/build-release.sh scripts/ci-detect-changes.sh scripts/dev-build-detect-changes.sh scripts/test-ci-workflows.sh scripts/macos-sign-and-notarize.sh scripts/overlay-signed-core-darwin.sh
           python3 - <<'PYEOF'
           import json
 

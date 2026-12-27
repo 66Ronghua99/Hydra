@@ -23,6 +23,8 @@ CORE_UNIX_PATHS=(
   go.mod
   go.sum
   scripts/build-release.sh
+  scripts/macos-sign-and-notarize.sh
+  scripts/overlay-signed-core-darwin.sh
   scripts/dev-build-detect-changes.sh
   .github/workflows/dev-build.yml
 )
@@ -39,6 +41,7 @@ UNIX_DESKTOP_PATHS=(
   desktop/
   desktop/src-tauri/tauri.unix.conf.json
   scripts/package-desktop.sh
+  scripts/macos-sign-and-notarize.sh
   scripts/dev-build-detect-changes.sh
   .github/workflows/dev-build.yml
   ":(exclude)desktop/src-tauri/src/win_api.rs"

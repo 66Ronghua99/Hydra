@@ -464,29 +464,35 @@ record_artifact() {
 
 case "${OS_ID}" in
   darwin)
+    MACOS_SIGNED=0
+    if [[ -n "${APPLE_CERTIFICATE:-}" ]]; then
+      MACOS_SIGNED=1
+    fi
+
     if [[ "${SKIP_BUILD}" == "0" ]]; then
-      echo "Building self-contained Hydra Companion for ${PLATFORM} (bundles: dmg,app)..."
-      CI="${CI:-true}" pnpm --dir "${DESKTOP_DIR}" tauri build \
-        --config src-tauri/tauri.unix.conf.json \
-        --bundles dmg,app
+      if [[ "${MACOS_SIGNED}" == "1" ]]; then
+        echo "Building self-contained Hydra Companion for ${PLATFORM} (bundles: app; DMG built after signing & notarization)..."
+        CI="${CI:-true}" pnpm --dir "${DESKTOP_DIR}" tauri build \
+          --config src-tauri/tauri.unix.conf.json \
+          --bundles app
+      else
+        echo "Building self-contained Hydra Companion for ${PLATFORM} (bundles: dmg,app)..."
+        CI="${CI:-true}" pnpm --dir "${DESKTOP_DIR}" tauri build \
+          --config src-tauri/tauri.unix.conf.json \
+          --bundles dmg,app
+      fi
     fi
 
     shopt -s nullglob
     APP_MATCHES=("${BUNDLE_DIR}"/macos/*.app)
-    DMG_MATCHES=("${BUNDLE_DIR}"/dmg/*.dmg)
     shopt -u nullglob
 
     if [[ "${#APP_MATCHES[@]}" -ne 1 || ! -d "${APP_MATCHES[0]}" ]]; then
       echo "Error: expected exactly 1 .app bundle under ${BUNDLE_DIR}/macos (found ${#APP_MATCHES[@]})" >&2
       exit 1
     fi
-    if [[ "${#DMG_MATCHES[@]}" -ne 1 || ! -s "${DMG_MATCHES[0]}" ]]; then
-      echo "Error: expected exactly 1 non-empty .dmg installer under ${BUNDLE_DIR}/dmg (found ${#DMG_MATCHES[@]})" >&2
-      exit 1
-    fi
 
     APP_SRC="${APP_MATCHES[0]}"
-    DMG_SRC="${DMG_MATCHES[0]}"
 
     # Verify bundled Unix sidecars land next to main executable inside .app/Contents/MacOS/ ([LM-BUNDLE-2]).
     MACOS_BIN_DIR="${APP_SRC}/Contents/MacOS"
@@ -501,8 +507,22 @@ case "${OS_ID}" in
     DMG_OUT="${OUT_DIR}/hydra-companion-${PLATFORM}.dmg"
     APP_TAR_OUT="${OUT_DIR}/hydra-companion-${PLATFORM}.app.tar.gz"
 
-    cp -f "${DMG_SRC}" "${DMG_OUT}"
-    tar -C "$(dirname "${APP_SRC}")" -czf "${APP_TAR_OUT}" "$(basename "${APP_SRC}")"
+    if [[ "${MACOS_SIGNED}" == "1" ]]; then
+      "${SCRIPT_DIR}/macos-sign-and-notarize.sh" --sign-app-and-build-dmg "${APP_SRC}" "${DMG_OUT}"
+    else
+      shopt -s nullglob
+      DMG_MATCHES=("${BUNDLE_DIR}"/dmg/*.dmg)
+      shopt -u nullglob
+      if [[ "${#DMG_MATCHES[@]}" -ne 1 || ! -s "${DMG_MATCHES[0]}" ]]; then
+        echo "Error: expected exactly 1 non-empty .dmg installer under ${BUNDLE_DIR}/dmg (found ${#DMG_MATCHES[@]})" >&2
+        exit 1
+      fi
+      cp -f "${DMG_MATCHES[0]}" "${DMG_OUT}"
+    fi
+
+    # COPYFILE_DISABLE=1 prevents macOS BSD tar from emitting AppleDouble (._*) files
+    # that would otherwise break codesign --verify --deep --strict after OTA extraction.
+    COPYFILE_DISABLE=1 tar -C "$(dirname "${APP_SRC}")" -czf "${APP_TAR_OUT}" "$(basename "${APP_SRC}")"
 
     record_artifact "${DMG_OUT}"
     record_artifact "${APP_TAR_OUT}"
