@@ -42,15 +42,17 @@ export function MachineCLIEnvSummaryBar({
   onOpenGeneralTab,
 }: MachineCLIEnvSummaryBarProps) {
   const { t } = useTranslation();
+  const node = cliStatus.prereqs?.node;
   const npm = cliStatus.prereqs?.npm;
   const uv = cliStatus.prereqs?.uv;
   const proxy = cliStatus.proxy;
   const isProxy = proxy?.mode === "proxy" && Boolean(proxy.proxy_url_redacted);
 
-  const prereqItems = [
-    { key: "npm", status: npm },
-    { key: "uv", status: uv },
-  ] as const;
+  const prereqItems: Array<{ key: "node" | "npm" | "uv"; status: typeof npm }> = [];
+  if (node !== undefined) {
+    prereqItems.push({ key: "node", status: node });
+  }
+  prereqItems.push({ key: "npm", status: npm }, { key: "uv", status: uv });
 
   return (
     <div
@@ -177,6 +179,10 @@ export function MachineCLIAuthHintRow({
           </span>
         ) : supportsOAuth ? (
           <span className="text-fg-secondary">{t("machineConfig.cliAuthOAuthLabel")}</span>
+        ) : cli === "opencode" ? (
+          <span className="text-fg-muted">{t("machineConfig.cliAuthOpencodeHint")}</span>
+        ) : cli === "qwen-code" ? (
+          <span className="text-fg-muted">{t("machineConfig.cliAuthQwenHint")}</span>
         ) : (
           <span className="text-fg-muted">{t("machineConfig.cliAuthApiKeySupported")}</span>
         )}
@@ -444,10 +450,12 @@ export function MachineCLIInstallCardSection({
               className="rounded-lg border border-warning-line bg-warning-subtle px-2.5 py-1.5 text-[10.5px] text-warning flex flex-wrap items-center justify-between gap-1.5"
             >
               <span className="break-words">
-                {cliItem.install_prereq_hint ||
-                  t("machineConfig.cliPrereqMissingFallback", {
-                    tool: cliItem.install_prereq_missing,
-                  })}
+                {cliItem.install_prereq_missing === "node20"
+                  ? t("machineConfig.cliPrereqMissingNode20")
+                  : cliItem.install_prereq_hint ||
+                    t("machineConfig.cliPrereqMissingFallback", {
+                      tool: cliItem.install_prereq_missing,
+                    })}
               </span>
               {safePrereqDocsUrl && (
                 <a

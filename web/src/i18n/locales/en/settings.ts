@@ -743,6 +743,10 @@ export const EN_SETTINGS = {
   "machineConfig.cliAuthApiKeyReady": "API Key Ready",
   "machineConfig.cliAuthOAuthLabel": "OAuth Accounts",
   "machineConfig.cliAuthApiKeySupported": "Supports Official API Keys",
+  "machineConfig.cliAuthOpencodeHint": "Official API Keys or local `opencode auth login`",
+  "machineConfig.cliAuthQwenHint": "Official API Keys or local Qwen OAuth",
   "machineConfig.cliAuthOpenOAuthBtn": "OAuth Accounts",
   "machineConfig.cliAuthOpenApiKeysBtn": "API Keys",
+  "machineConfig.cliPrereqMissingNode20":
+    "Node.js >= 20 and npm are required for one-click install. Upgrade Node.js or run the official command below.",
 } as const;

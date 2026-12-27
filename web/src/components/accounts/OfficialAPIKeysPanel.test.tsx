@@ -467,5 +467,48 @@ describe("OfficialAPIKeysPanel & AccountsSettingsSection subtabs", () => {
     );
     expect(agyHtml).toContain('data-testid="cli-auth-open-oauth-agy"');
     expect(agyHtml).not.toContain('data-testid="cli-auth-open-api-keys-agy"');
+
+    // Stage 1: OpenCode & Qwen Code auth hints + DASHSCOPE_API_KEY consumers
+    const opencodeHtml = renderToStaticMarkup(
+      <MachineCLIAuthHintRow
+        cli="opencode"
+        apiKeys={[]}
+        onOpenAccountsTab={onOpenAccountsTab}
+      />
+    );
+    expect(opencodeHtml).toContain("opencode auth login");
+    expect(opencodeHtml).toContain('data-testid="cli-auth-open-api-keys-opencode"');
+
+    const qwenHtml = renderToStaticMarkup(
+      <MachineCLIAuthHintRow
+        cli="qwen-code"
+        apiKeys={[]}
+        onOpenAccountsTab={onOpenAccountsTab}
+      />
+    );
+    expect(qwenHtml).toContain("Qwen OAuth");
+    expect(qwenHtml).toContain('data-testid="cli-auth-open-api-keys-qwen-code"');
+
+    const dashscopeWithConsumersHtml = renderToStaticMarkup(
+      <OfficialAPIKeysPanel
+        client={{ rpc: vi.fn() } as unknown as HydraClient}
+        vault={makeVault(true)}
+        machine={machineA}
+        onRequestUnlock={vi.fn()}
+        initialKeys={[
+          {
+            env_key: "DASHSCOPE_API_KEY",
+            provider_id: "dashscope",
+            display_name: "Alibaba DashScope (Qwen)",
+            source: "unset",
+            consumers: ["opencode", "qwen-code"],
+          },
+        ]}
+      />
+    );
+    expect(dashscopeWithConsumersHtml).toContain('data-agent-icon="opencode"');
+    expect(dashscopeWithConsumersHtml).toContain('data-agent-icon="qwen-code"');
+    expect(dashscopeWithConsumersHtml).toContain(">opencode<");
+    expect(dashscopeWithConsumersHtml).toContain(">qwen<");
   });
 });

@@ -107,8 +107,8 @@ func TestDiscoverCLIBinariesSecurityAndSymlinks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DiscoverCLIBinaries: %v", err)
 	}
-	if len(resp.CLIs) != 4 {
-		t.Fatalf("expected 4 supported CLIs, got %d", len(resp.CLIs))
+	if len(resp.CLIs) != 6 {
+		t.Fatalf("expected 6 supported CLIs, got %d", len(resp.CLIs))
 	}
 
 	byCLI := make(map[string]int)
@@ -267,5 +267,86 @@ custom_nested:
 		if _, err := SavePreservingYAML(symCfg, updated, []string{"machine_name"}); err == nil {
 			t.Fatalf("expected SavePreservingYAML to refuse symlink config file")
 		}
+	}
+}
+
+func TestOpenCodeBinDiscoveryAndSensitivePaths(t *testing.T) {
+	home := t.TempDir()
+	// 1. IsSensitivePath must block OpenCode and Qwen credential/data directories.
+	for _, sensitive := range []string{
+		filepath.Join(home, ".local", "share", "opencode", "opencode.db"),
+		filepath.Join(home, ".local", "share", "opencode", "auth.json"),
+		filepath.Join(home, ".config", "opencode", "opencode.json"),
+		filepath.Join(home, "AppData", "Local", "opencode", "opencode.db"),
+		filepath.Join(home, "AppData", "Roaming", "opencode", "auth.json"),
+		filepath.Join(home, ".qwen", "oauth_creds.json"),
+	} {
+		if !IsSensitivePath(sensitive) {
+			t.Fatalf("expected config.IsSensitivePath(%q) == true", sensitive)
+		}
+	}
+
+	// 2. ~/.opencode/bin is included in default trusted scan dirs and discovers opencode.
+	if runtime.GOOS == "windows" {
+		return
+	}
+	fakeHome := t.TempDir()
+	opencodeBinDir := filepath.Join(fakeHome, ".opencode", "bin")
+	if err := os.MkdirAll(opencodeBinDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	opencodeBin := filepath.Join(opencodeBinDir, "opencode")
+	if err := os.WriteFile(opencodeBin, []byte("#!/bin/sh\necho opencode 2.6.7\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Use empty TempDirs so t.TempDir() isn't filtered out as /tmp during this unit test.
+	resp, err := DiscoverCLIBinaries(DiscoverCLIBinariesOptions{
+		CLI:      "opencode",
+		GOOS:     "linux",
+		HomeDir:  fakeHome,
+		PathEnv:  "",
+		TempDirs: []string{"/nonexistent-tmp-sentinel"},
+		EnvLookup: func(string) string {
+			return ""
+		},
+	})
+	if err != nil {
+		t.Fatalf("DiscoverCLIBinaries(opencode) error: %v", err)
+	}
+	if len(resp.CLIs) != 1 || len(resp.CLIs[0].Candidates) == 0 {
+		t.Fatalf("expected ~/.opencode/bin/opencode to be discovered, got %+v", resp.CLIs)
+	}
+	found := false
+	for _, c := range resp.CLIs[0].Candidates {
+		if c.Path == opencodeBin {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected %q in candidates, got %+v", opencodeBin, resp.CLIs[0].Candidates)
+	}
+
+	// 3. DiscoverPrereqBinary supports "node".
+	nodeDir := filepath.Join(fakeHome, ".local", "bin")
+	if err := os.MkdirAll(nodeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nodeBin := filepath.Join(nodeDir, "node")
+	if err := os.WriteFile(nodeBin, []byte("#!/bin/sh\necho v20.11.0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gotNode, ok := DiscoverPrereqBinary("node", DiscoverPrereqOptions{
+		GOOS:     "linux",
+		HomeDir:  fakeHome,
+		PathEnv:  nodeDir,
+		TempDirs: []string{"/nonexistent-tmp-sentinel"},
+		EnvLookup: func(string) string {
+			return ""
+		},
+	})
+	if !ok || gotNode != nodeBin {
+		t.Fatalf("DiscoverPrereqBinary(node) = (%q, %v), want (%q, true)", gotNode, ok, nodeBin)
 	}
 }

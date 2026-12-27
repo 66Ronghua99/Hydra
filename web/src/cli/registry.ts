@@ -1,6 +1,13 @@
 import type { CLIAuthMode, CLIDescriptorView } from "@hydra/protocol";
 
-export const BUILTIN_CLI_ORDER = ["codex", "omp", "kimi-code", "agy"] as const;
+export const BUILTIN_CLI_ORDER = [
+  "codex",
+  "omp",
+  "kimi-code",
+  "agy",
+  "opencode",
+  "qwen-code",
+] as const;
 export type BuiltinCLIId = (typeof BUILTIN_CLI_ORDER)[number];
 
 export interface CLIVisualMeta {
@@ -76,6 +83,37 @@ export const CLI_VISUAL_REGISTRY: Readonly<Record<string, CLIVisualMeta>> = {
     authModes: ["oauth"],
     supportsOAuthAccount: true,
     apiKeyEnvs: [],
+  },
+  opencode: {
+    id: "opencode",
+    displayName: "OpenCode",
+    shortLabel: "opencode",
+    iconClass: "text-emerald-600 dark:text-emerald-400",
+    badgeClass:
+      "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border-emerald-500/25 dark:border-emerald-400/20",
+    singleCwd: true,
+    authModes: ["api_key", "oauth"],
+    supportsOAuthAccount: false,
+    apiKeyEnvs: [
+      "OPENAI_API_KEY",
+      "ANTHROPIC_API_KEY",
+      "MOONSHOT_API_KEY",
+      "DEEPSEEK_API_KEY",
+      "OPENROUTER_API_KEY",
+      "DASHSCOPE_API_KEY",
+    ],
+  },
+  "qwen-code": {
+    id: "qwen-code",
+    displayName: "Qwen Code",
+    shortLabel: "qwen",
+    iconClass: "text-sky-600 dark:text-sky-400",
+    badgeClass:
+      "bg-sky-500/12 text-sky-700 dark:text-sky-300 border-sky-500/25 dark:border-sky-400/20",
+    singleCwd: true,
+    authModes: ["oauth", "api_key"],
+    supportsOAuthAccount: false,
+    apiKeyEnvs: ["DASHSCOPE_API_KEY", "OPENAI_API_KEY"],
   },
 };
 

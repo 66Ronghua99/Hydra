@@ -608,3 +608,60 @@ func TestIsSecretFileCaseInsensitiveRootPrefixMismatch(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenCodeAndQwenSensitiveDirectoriesHardDenied(t *testing.T) {
+	home := t.TempDir()
+	proj := filepath.Join(home, "workspace", "app")
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	sensitivePaths := []string{
+		filepath.Join(home, ".local", "share", "opencode", "opencode.db"),
+		filepath.Join(home, ".local", "share", "opencode", "auth.json"),
+		filepath.Join(home, ".config", "opencode", "opencode.json"),
+		filepath.Join(home, "AppData", "Local", "opencode", "opencode.db"),
+		filepath.Join(home, "AppData", "Roaming", "opencode", "auth.json"),
+		filepath.Join(home, ".qwen", "oauth_creds.json"),
+		filepath.Join(home, ".qwen", "projects", "proj1", "chats", "s1.jsonl"),
+	}
+	for _, target := range sensitivePaths {
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(target, []byte(`{"secret":"token"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	p := New(Options{
+		AllowedRoots: []string{home},
+		HomeDir:      home,
+	})
+	for _, target := range sensitivePaths {
+		if !p.IsHostHardDenied(target) {
+			t.Fatalf("expected fspolicy.IsHostHardDenied(%q) == true", target)
+		}
+	}
+
+	// Symlink inside an allowed project pointing to opencode auth.json / opencode.db / .qwen/oauth_creds.json must be rejected.
+	if runtime.GOOS != "windows" {
+		links := []struct {
+			linkName string
+			target   string
+		}{
+			{"escape-opencode-db.txt", filepath.Join(home, ".local", "share", "opencode", "opencode.db")},
+			{"escape-opencode-cfg.txt", filepath.Join(home, ".config", "opencode", "opencode.json")},
+			{"escape-qwen-oauth.txt", filepath.Join(home, ".qwen", "oauth_creds.json")},
+		}
+		for _, tc := range links {
+			linkPath := filepath.Join(proj, tc.linkName)
+			if err := os.Symlink(tc.target, linkPath); err != nil {
+				t.Fatalf("symlink %s: %v", tc.linkName, err)
+			}
+			if !p.IsHostHardDenied(linkPath) {
+				t.Fatalf("expected symlink escape %q -> %q to be hard-denied", linkPath, tc.target)
+			}
+		}
+	}
+}

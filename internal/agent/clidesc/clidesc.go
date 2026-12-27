@@ -134,16 +134,48 @@ var (
 			HasNativeSegmentID:      false,
 			ParserVersion:           1,
 		},
+		"opencode": {
+			AgentType:               "opencode",
+			SafeModes:               makeSet("default", "plan", "ask", "edit", "code", "normal", "safe", "review", "chat", "build"),
+			PrivilegedModes:         makeSet(commonPrivilegedModes...),
+			QuestionKinds:           makeSet("ask_question", "ask_user_question", "ask_user", "request_user_input", "elicitation", "question", "ask"),
+			QuestionTitles:          makeSet("ask_question", "ask_user_question", "ask_user", "request_user_input", "elicitation"),
+			OnceOptions:             makeSet(commonACPOptionsOnce...),
+			SessionOptions:          makeSet(commonACPOptionsSession...),
+			RejectOptions:           makeSet(commonACPOptionsReject...),
+			WritesMidTurnTranscript: true,
+			HasBackgroundRunState:   false,
+			HasNativeSegmentID:      false,
+			ParserVersion:           1,
+		},
+		"qwen-code": {
+			AgentType:               "qwen-code",
+			SafeModes:               makeSet("default", "plan", "ask", "edit", "code", "normal", "safe", "review", "chat"),
+			PrivilegedModes:         makeSet(commonPrivilegedModes...),
+			QuestionKinds:           makeSet("ask_question", "ask_user_question", "ask_user", "request_user_input", "elicitation", "question", "ask"),
+			QuestionTitles:          makeSet("ask_question", "ask_user_question", "ask_user", "request_user_input", "elicitation"),
+			OnceOptions:             makeSet(commonACPOptionsOnce...),
+			SessionOptions:          makeSet(commonACPOptionsSession...),
+			RejectOptions:           makeSet(commonACPOptionsReject...),
+			WritesMidTurnTranscript: false,
+			HasBackgroundRunState:   false,
+			HasNativeSegmentID:      false,
+			ParserVersion:           1,
+		},
 	}
 )
 
-// NormalizeAgentType canonicalizes CLI agent identifiers (for example "kimi" -> "kimi-code").
+// NormalizeAgentType canonicalizes CLI agent identifiers (for example "kimi" -> "kimi-code", "qwen" -> "qwen-code").
 func NormalizeAgentType(agentType string) string {
 	norm := strings.ToLower(strings.TrimSpace(agentType))
-	if norm == "kimi" {
+	switch norm {
+	case "kimi":
 		return "kimi-code"
+	case "qwen":
+		return "qwen-code"
+	default:
+		return norm
 	}
-	return norm
 }
 
 // Lookup returns the explicit Descriptor for agentType if known.

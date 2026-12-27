@@ -327,6 +327,7 @@ var defaultDeniedDirNames = map[string]bool{
 	".gemini":    true,
 	".omp":       true,
 	".kimi-code": true,
+	".qwen":      true,
 }
 
 var defaultDeniedDirNameList = []string{
@@ -343,6 +344,7 @@ var defaultDeniedDirNameList = []string{
 	".gemini",
 	".omp",
 	".kimi-code",
+	".qwen",
 }
 
 var defaultDeniedPathPrefixes = []string{
@@ -360,7 +362,11 @@ var defaultDeniedPathPrefixes = []string{
 var defaultDeniedSubpaths = []string{
 	"/.config/gh",
 	"/.config/gcloud",
+	"/.local/share/opencode",
+	"/.config/opencode",
 	"/library/keychains",
+	"/appdata/local/opencode",
+	"/appdata/roaming/opencode",
 	"/appdata/roaming/microsoft/credentials",
 	"/appdata/roaming/microsoft/protect",
 	"/appdata/roaming/microsoft/vault",
@@ -388,6 +394,8 @@ func DefaultDeniedSubpaths() []string {
 	return []string{
 		".config/gh",
 		".config/gcloud",
+		".local/share/opencode",
+		".config/opencode",
 		"library/keychains",
 	}
 }

@@ -402,6 +402,22 @@ func TestValidateEnvOverridesPerCLIAPIKeysAndGlobalSyncRejection(t *testing.T) {
 	if got, err := validateEnvOverrides("kimi-code", []string{"MOONSHOT_API_KEY=sk-moon-valid-1234"}); err != nil || len(got) != 1 {
 		t.Fatalf("kimi-code MOONSHOT_API_KEY should be allowed, got (%v, %v)", got, err)
 	}
+	if got, err := validateEnvOverrides("opencode", []string{
+		"OPENAI_API_KEY=sk-valid-openai-1234",
+		"ANTHROPIC_API_KEY=sk-ant-valid-1234",
+		"MOONSHOT_API_KEY=sk-moon-valid-1234",
+		"DEEPSEEK_API_KEY=sk-deep-valid-1234",
+		"OPENROUTER_API_KEY=sk-or-valid-1234",
+		"DASHSCOPE_API_KEY=sk-dash-valid-1234",
+	}); err != nil || len(got) != 6 {
+		t.Fatalf("opencode official API keys should be allowed, got (%v, %v)", got, err)
+	}
+	if got, err := validateEnvOverrides("qwen-code", []string{
+		"DASHSCOPE_API_KEY=sk-dash-valid-1234",
+		"OPENAI_API_KEY=sk-valid-openai-1234",
+	}); err != nil || len(got) != 2 {
+		t.Fatalf("qwen-code official API keys should be allowed, got (%v, %v)", got, err)
+	}
 
 	// Cross-CLI injection and disallowed keys are hard-rejected.
 	crossCases := []struct {
@@ -414,6 +430,11 @@ func TestValidateEnvOverridesPerCLIAPIKeysAndGlobalSyncRejection(t *testing.T) {
 		{"agy", "ANTHROPIC_API_KEY=sk-ant-valid-1234"},
 		{"kimi-code", "OPENAI_API_KEY=sk-valid-openai-1234"},
 		{"omp", "DASHSCOPE_API_KEY=sk-dash-valid-1234"},
+		{"qwen-code", "ANTHROPIC_API_KEY=sk-ant-valid-1234"},
+		{"qwen-code", "MOONSHOT_API_KEY=sk-moon-valid-1234"},
+		{"opencode", "GEMINI_API_KEY=sk-gem-valid-1234"},
+		{"opencode", "PATH=/evil"},
+		{"qwen-code", "LD_PRELOAD=/evil.so"},
 		{"codex", "PATH=/evil"},
 		{"codex", "LD_PRELOAD=/evil.so"},
 		{"codex", "OPENAI_API_KEY=short7"},

@@ -48,14 +48,14 @@ func TestMachineAPIKeysRPCSecurityAuditAndIdleRecycle(t *testing.T) {
 
 	// 1. GetMachineConfig & GetMachineCLIStatus expose CLIDescriptors.
 	cfgResp := cfgMgr.GetMachineConfig()
-	if len(cfgResp.CLIDescriptors) != 4 || cfgResp.CLIDescriptors[0].ID != "codex" {
+	if len(cfgResp.CLIDescriptors) != 6 || cfgResp.CLIDescriptors[0].ID != "codex" || cfgResp.CLIDescriptors[4].ID != "opencode" || cfgResp.CLIDescriptors[5].ID != "qwen-code" {
 		t.Fatalf("GetMachineConfig().CLIDescriptors = %+v", cfgResp.CLIDescriptors)
 	}
 	cliStatusResp, cliStatusErr := cliMgr.GetStatus(ctx, protocol.GetMachineCLIStatusRequest{})
 	if cliStatusErr != nil {
 		t.Fatalf("GetStatus error: %+v", cliStatusErr)
 	}
-	if len(cliStatusResp.CLIDescriptors) != 4 || cliStatusResp.CLIDescriptors[3].ID != "agy" {
+	if len(cliStatusResp.CLIDescriptors) != 6 || cliStatusResp.CLIDescriptors[3].ID != "agy" || cliStatusResp.CLIDescriptors[5].ID != "qwen-code" {
 		t.Fatalf("GetStatus().CLIDescriptors = %+v", cliStatusResp.CLIDescriptors)
 	}
 
@@ -114,8 +114,8 @@ func TestMachineAPIKeysRPCSecurityAuditAndIdleRecycle(t *testing.T) {
 	gotRecycled := append([]string(nil), recycled...)
 	recycled = nil
 	recycledMu.Unlock()
-	if !reflect.DeepEqual(gotRecycled, []string{"codex", "omp"}) {
-		t.Fatalf("expected RecycleIdleDriver called for [codex omp], got %v", gotRecycled)
+	if !reflect.DeepEqual(gotRecycled, []string{"codex", "omp", "opencode", "qwen-code"}) {
+		t.Fatalf("expected RecycleIdleDriver called for [codex omp opencode qwen-code], got %v", gotRecycled)
 	}
 
 	// 5. Replaying the exact same signed envelope is rejected by ControlGuard.
@@ -174,8 +174,8 @@ func TestMachineAPIKeysRPCSecurityAuditAndIdleRecycle(t *testing.T) {
 	recycledMu.Lock()
 	gotRecycled = append([]string(nil), recycled...)
 	recycledMu.Unlock()
-	if !reflect.DeepEqual(gotRecycled, []string{"codex", "omp"}) {
-		t.Fatalf("expected RecycleIdleDriver called for [codex omp] on delete, got %v", gotRecycled)
+	if !reflect.DeepEqual(gotRecycled, []string{"codex", "omp", "opencode", "qwen-code"}) {
+		t.Fatalf("expected RecycleIdleDriver called for [codex omp opencode qwen-code] on delete, got %v", gotRecycled)
 	}
 
 	// 9. Audit log must NEVER contain any plaintext API key values.

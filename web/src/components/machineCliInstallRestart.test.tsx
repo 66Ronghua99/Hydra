@@ -1074,4 +1074,115 @@ describe("MachineSkillsSection Phase 2 — CLI Environment, Install, Guided Copy
     );
     expect(refreshBtnsAfter[0]!.props.disabled).toBe(false);
   });
+
+  it("renders prereqs.node badge, 6-CLI Stage 1 cards (OpenCode + Qwen Code), and bilingual node20 missing-prereq hints", () => {
+    const client = {
+      rpc: vi.fn().mockResolvedValue({ type: "rpc_response", payload: {} }),
+    } as unknown as HydraClient;
+
+    const stage1Config: GetMachineConfigResponse = {
+      ...baseConfig,
+      enabled_clis: ["agy", "opencode"],
+      supported_clis: ["codex", "omp", "kimi-code", "agy", "opencode", "qwen-code"],
+      cli_policies: {
+        ...baseConfig.cli_policies,
+        opencode: {
+          binary_path: "",
+          default_permission: "default",
+          allow_full_access: true,
+          allowed_models: [],
+          disable_native_runtime: false,
+        },
+        "qwen-code": {
+          binary_path: "",
+          default_permission: "default",
+          allow_full_access: true,
+          allowed_models: [],
+          disable_native_runtime: false,
+        },
+      },
+    };
+
+    const stage1Status: GetMachineCLIStatusResponse = {
+      ...baseCliStatus,
+      prereqs: {
+        node: { available: true, path: "/usr/local/bin/node", version: "v22.0.0" },
+        npm: { available: true, path: "/usr/local/bin/npm", version: "10.8.2" },
+        uv: { available: false },
+      },
+      clis: [
+        ...baseCliStatus.clis,
+        {
+          cli: "opencode",
+          enabled: true,
+          installed: true,
+          resolved_path: "/usr/local/bin/opencode",
+          version: "0.15.2",
+          install_strategy: "auto_package",
+          package_manager: "npm",
+          docs_url: "https://opencode.ai/docs",
+        },
+        {
+          cli: "qwen-code",
+          enabled: false,
+          installed: false,
+          install_strategy: "guided_copy",
+          package_manager: "npm",
+          install_prereq_missing: "node20",
+          install_prereq_docs_url: "https://nodejs.org/",
+          guided_command: "npm install -g @qwen-code/qwen-code@latest",
+          docs_url: "https://github.com/QwenLM/qwen-code",
+        },
+      ],
+    };
+
+    const enHtml = renderToStaticMarkup(
+      <I18nProvider initialLocale="en">
+        <MachineSkillsSection
+          client={client}
+          vault={makeStubVault()}
+          machine={machineA}
+          machines={[machineA]}
+          onToggleMode={vi.fn()}
+          onRequestUnlock={vi.fn()}
+          initialSubTab="clis"
+          initialMachineConfig={stage1Config}
+          initialBinaryDiscovery={baseDiscovery}
+          initialCliStatus={stage1Status}
+        />
+      </I18nProvider>
+    );
+
+    expect(enHtml).toContain('data-testid="cli-prereq-badge-node"');
+    expect(enHtml).toContain("v22.0.0");
+    expect(enHtml).toContain('data-testid="cli-engine-card-opencode"');
+    expect(enHtml).toContain('data-testid="cli-engine-card-qwen-code"');
+    expect(enHtml).toContain("v0.15.2");
+    expect(enHtml).toContain('data-testid="cli-prereq-missing-qwen-code"');
+    expect(enHtml).toContain("Node.js");
+    expect(enHtml).toContain("20");
+    expect(enHtml).toContain("opencode auth login");
+
+    const zhHtml = renderToStaticMarkup(
+      <I18nProvider initialLocale="zh-CN">
+        <MachineSkillsSection
+          client={client}
+          vault={makeStubVault()}
+          machine={machineA}
+          machines={[machineA]}
+          onToggleMode={vi.fn()}
+          onRequestUnlock={vi.fn()}
+          initialSubTab="clis"
+          initialMachineConfig={stage1Config}
+          initialBinaryDiscovery={baseDiscovery}
+          initialCliStatus={stage1Status}
+        />
+      </I18nProvider>
+    );
+
+    expect(zhHtml).toContain('data-testid="cli-prereq-badge-node"');
+    expect(zhHtml).toContain('data-testid="cli-prereq-missing-qwen-code"');
+    expect(zhHtml).toContain("Node.js &gt;= 20");
+    expect(zhHtml).toContain("Qwen OAuth");
+  });
 });

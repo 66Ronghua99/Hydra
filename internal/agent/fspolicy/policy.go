@@ -64,6 +64,7 @@ var defaultDeniedDirNameList = []string{
 	".gemini",
 	".omp",
 	".kimi-code",
+	".qwen",
 }
 
 var defaultDeniedDirNames = map[string]bool{
@@ -80,6 +81,7 @@ var defaultDeniedDirNames = map[string]bool{
 	".gemini":    true,
 	".omp":       true,
 	".kimi-code": true,
+	".qwen":      true,
 }
 
 var defaultHomeDeniedRelPaths = []string{
@@ -99,6 +101,11 @@ var defaultHomeDeniedRelPaths = []string{
 	".gemini",
 	".omp",
 	".kimi-code",
+	".qwen",
+	".local/share/opencode",
+	".config/opencode",
+	"AppData/Local/opencode",
+	"AppData/Roaming/opencode",
 	"AppData/Roaming/Microsoft/Credentials",
 	"AppData/Roaming/Microsoft/Protect",
 	"AppData/Roaming/Microsoft/Vault",
@@ -124,7 +131,11 @@ var defaultSystemDeniedPrefixes = []string{
 var defaultDeniedSubpathList = []string{
 	".config/gh",
 	".config/gcloud",
+	".local/share/opencode",
+	".config/opencode",
 	"library/keychains",
+	"appdata/local/opencode",
+	"appdata/roaming/opencode",
 	"appdata/roaming/microsoft/credentials",
 	"appdata/roaming/microsoft/protect",
 	"appdata/roaming/microsoft/vault",

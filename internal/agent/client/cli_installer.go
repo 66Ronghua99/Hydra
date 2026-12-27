@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	goruntime "runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -345,7 +346,7 @@ func (m *CLIInstallManager) probeAll(ctx context.Context, now time.Time) *cached
 	_, policies := m.currentEnabledAndPolicies()
 	policy := m.fsPolicy()
 
-	prereqNames := []string{"npm", "uv", "git"}
+	prereqNames := []string{"npm", "node", "uv", "git"}
 	prereqs := make(map[string]protocol.MachinePrereqStatus, len(prereqNames))
 	var prereqMu sync.Mutex
 	var wg sync.WaitGroup
@@ -607,6 +608,40 @@ func (m *CLIInstallManager) buildCLIItemStatus(
 		} else {
 			item.GuidedCommand = "curl -fsSL https://antigravity.google/install.sh | bash"
 		}
+	case "opencode":
+		if prereqs["npm"].Available {
+			item.InstallStrategy = "auto_package"
+			item.PackageManager = "npm"
+			item.GuidedCommand = "npm install -g @opencode/cli@latest"
+		} else {
+			item.InstallStrategy = "guided_copy"
+			item.InstallPrereqMissing = "npm"
+			item.InstallPrereqHint = "Install Node.js (includes npm) to enable one-click install"
+			item.InstallPrereqDocsURL = "https://nodejs.org/"
+			if isWin {
+				item.GuidedCommand = "npm install -g @opencode/cli@latest"
+			} else {
+				item.GuidedCommand = "curl -fsSL https://opencode.ai/v2/install | bash"
+			}
+		}
+	case "qwen-code":
+		item.GuidedCommand = "npm install -g @qwen-code/qwen-code@latest"
+		nodeMajor, nodeOK := parseNodeMajorVersion(prereqs["node"].Version)
+		node20OK := prereqs["node"].Available && nodeOK && nodeMajor >= 20
+		if prereqs["npm"].Available && node20OK {
+			item.InstallStrategy = "auto_package"
+			item.PackageManager = "npm"
+		} else {
+			item.InstallStrategy = "guided_copy"
+			item.InstallPrereqDocsURL = "https://nodejs.org/"
+			if !prereqs["npm"].Available {
+				item.InstallPrereqMissing = "npm"
+				item.InstallPrereqHint = "Install Node.js (>= 20, includes npm) to enable one-click install for qwen-code"
+			} else {
+				item.InstallPrereqMissing = "node20"
+				item.InstallPrereqHint = "Upgrade Node.js to >= 20 to enable one-click install for qwen-code"
+			}
+		}
 	}
 
 	if item.GuidedCommand != "" &&
@@ -626,8 +661,29 @@ func (m *CLIInstallManager) buildCLIItemStatus(
 }
 
 type installRecipe struct {
-	tool string
-	args []string
+	tool         string
+	args         []string
+	minNodeMajor int
+}
+
+func parseNodeMajorVersion(raw string) (int, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, false
+	}
+	trimmed = strings.TrimPrefix(strings.TrimPrefix(trimmed, "v"), "V")
+	end := 0
+	for end < len(trimmed) && trimmed[end] >= '0' && trimmed[end] <= '9' {
+		end++
+	}
+	if end == 0 {
+		return 0, false
+	}
+	major, err := strconv.Atoi(trimmed[:end])
+	if err != nil || major <= 0 {
+		return 0, false
+	}
+	return major, true
 }
 
 func hardcodedInstallRecipe(cli string) (installRecipe, *protocol.RPCError) {
@@ -646,6 +702,17 @@ func hardcodedInstallRecipe(cli string) (installRecipe, *protocol.RPCError) {
 		return installRecipe{
 			tool: "uv",
 			args: []string{"tool", "install", "--upgrade", "kimi-cli"},
+		}, nil
+	case "opencode":
+		return installRecipe{
+			tool: "npm",
+			args: []string{"install", "-g", "@opencode/cli@latest"},
+		}, nil
+	case "qwen-code":
+		return installRecipe{
+			tool:         "npm",
+			args:         []string{"install", "-g", "@qwen-code/qwen-code@latest"},
+			minNodeMajor: 20,
 		}, nil
 	case "agy":
 		return installRecipe{}, &protocol.RPCError{
@@ -686,6 +753,27 @@ func (m *CLIInstallManager) StartInstall(req protocol.InstallMachineCLIPayload) 
 		return nil, &protocol.RPCError{
 			Code:    protocol.ErrNotSupported,
 			Message: fmt.Sprintf("required package manager %q was not found in trusted directories", recipe.tool),
+		}
+	}
+	if recipe.minNodeMajor > 0 {
+		nodeBin, nodeFound := m.discoverPrereqFn("node", config.DiscoverPrereqOptions{
+			GOOS:     m.goos,
+			HomeDir:  m.homeDir,
+			FSPolicy: m.fsPolicy(),
+		})
+		if !nodeFound || strings.TrimSpace(nodeBin) == "" {
+			return nil, &protocol.RPCError{
+				Code:    protocol.ErrNotSupported,
+				Message: fmt.Sprintf("%s requires Node.js >= %d, which was not found in trusted directories", cli, recipe.minNodeMajor),
+			}
+		}
+		nodeVer := m.probeBinaryVersion(m.baseCtx, nodeBin)
+		major, okVer := parseNodeMajorVersion(nodeVer)
+		if !okVer || major < recipe.minNodeMajor {
+			return nil, &protocol.RPCError{
+				Code:    protocol.ErrNotSupported,
+				Message: fmt.Sprintf("%s requires Node.js >= %d (detected %q)", cli, recipe.minNodeMajor, nodeVer),
+			}
 		}
 	}
 

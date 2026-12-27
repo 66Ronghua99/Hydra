@@ -711,6 +711,10 @@ export const ZH_CN_SETTINGS = {
   "machineConfig.cliAuthApiKeyReady": "API Key 已就绪",
   "machineConfig.cliAuthOAuthLabel": "OAuth 账号",
   "machineConfig.cliAuthApiKeySupported": "支持官方 API Key",
+  "machineConfig.cliAuthOpencodeHint": "支持官方 API Key 或本机 `opencode auth login`",
+  "machineConfig.cliAuthQwenHint": "支持官方 API Key 或本机 Qwen OAuth 登录",
   "machineConfig.cliAuthOpenOAuthBtn": "OAuth 账号",
   "machineConfig.cliAuthOpenApiKeysBtn": "官方 API Key",
+  "machineConfig.cliPrereqMissingNode20":
+    "一键安装需要 Node.js >= 20 与 npm。请先升级 Node.js，或在终端执行下方官方命令。",
 } satisfies Record<keyof typeof EN_SETTINGS, string>;
