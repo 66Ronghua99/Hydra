@@ -16,6 +16,7 @@ import {
   toggleScheduleRecipientSelection,
   type WorkroomScheduleModalProps,
 } from "./WorkroomScheduleModal.js";
+import { ScrollWheelTimePicker } from "./ScrollWheelTimePicker.js";
 import { RoomFeedMessageCard } from "./RoomFeedMessageCard.js";
 import { WorkroomStageHeader } from "./WorkroomStageHeader.js";
 import { dispatchCoworkersEventFrame } from "../../hooks/coworkersEventDispatch.js";
@@ -192,6 +193,26 @@ function findElementByTestId(
   return findElementByTestId(props.children as React.ReactNode, testId);
 }
 
+function findElementByType(
+  node: React.ReactNode,
+  componentType: unknown
+): React.ReactElement<Record<string, unknown>> | null {
+  if (!node || typeof node !== "object") return null;
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const found = findElementByType(child, componentType);
+      if (found) return found;
+    }
+    return null;
+  }
+  if (!React.isValidElement(node)) return null;
+  if (node.type === componentType) {
+    return node as React.ReactElement<Record<string, unknown>>;
+  }
+  const props = node.props as Record<string, unknown>;
+  return findElementByType(props.children as React.ReactNode, componentType);
+}
+
 afterEach(() => {
   resetHookHarness();
 });
@@ -325,7 +346,10 @@ describe("Workroom Schedules UI & Event Flows", () => {
     expect(html).toContain('data-testid="schedule-item-sch-1"');
     expect(html).toContain('data-testid="schedule-creator-sch-1"');
     expect(html).toContain("by @xqc");
+    expect(html).toContain('data-testid="schedule-human-summary-sch-1"');
     expect(html).toContain("Weekdays at 09:00");
+    // Raw cron is kept in hover title tooltip rather than cluttering the card face
+    expect(html).toContain('title="0 9 * * 1-5 · Asia/Shanghai"');
     expect(html).toContain("@lead");
     expect(html).toContain("Skipped (busy)");
     expect(html).toContain("Error");
@@ -366,7 +390,7 @@ describe("Workroom Schedules UI & Event Flows", () => {
     expect(archivedHtml).toContain('data-testid="schedule-delete-sch-1"');
   });
 
-  it("renders WorkroomScheduleModal in create and edit modes with presets, next 3 runs, mobile-safe classes, and <5m error blocking", () => {
+  it("renders WorkroomScheduleModal with 4-mode visual picker, scroll-wheel time picker, collapsed advanced Cron by default, complex Cron auto-expand, and <5m error blocking", () => {
     const room = makeWorkroom();
     const createHtml = renderToStaticMarkup(
       <WorkroomScheduleModal
@@ -382,14 +406,20 @@ describe("Workroom Schedules UI & Event Flows", () => {
     expect(createHtml).toContain('data-testid="workroom-schedule-modal"');
     expect(createHtml).toContain('role="dialog"');
     expect(createHtml).toContain("New Scheduled Trigger");
-    // 7 preset chips
-    expect(createHtml).toContain('data-testid="schedule-preset-every15m"');
-    expect(createHtml).toContain('data-testid="schedule-preset-hourly"');
-    expect(createHtml).toContain('data-testid="schedule-preset-every6h"');
-    expect(createHtml).toContain('data-testid="schedule-preset-daily0900"');
-    expect(createHtml).toContain('data-testid="schedule-preset-weekdays0900"');
-    expect(createHtml).toContain('data-testid="schedule-preset-weeklyMon0900"');
-    expect(createHtml).toContain('data-testid="schedule-preset-custom"');
+    // Clean single-row 4-mode switcher (no cluttered preset buttons)
+    expect(createHtml).toContain('data-testid="schedule-mode-daily"');
+    expect(createHtml).toContain('data-testid="schedule-mode-weekly"');
+    expect(createHtml).toContain('data-testid="schedule-mode-monthly"');
+    expect(createHtml).toContain('data-testid="schedule-mode-interval"');
+    expect(createHtml).not.toContain('data-testid="schedule-preset-every15m"');
+    // Scroll-wheel time picker visible by default in Daily mode (09:00)
+    expect(createHtml).toContain('data-testid="schedule-time-wheel"');
+    expect(createHtml).toContain('data-testid="wheel-hour-09"');
+    expect(createHtml).toContain('data-testid="wheel-minute-00"');
+    expect(createHtml).toContain("Every day at 09:00");
+    // Advanced Custom Cron is collapsed by default (zero Cron input shown to regular users)
+    expect(createHtml).toContain('data-testid="schedule-advanced-cron-toggle"');
+    expect(createHtml).not.toContain('data-testid="schedule-cron-input"');
     // Live next 3 runs preview
     expect(createHtml).toContain('data-testid="schedule-cron-preview"');
     expect(createHtml).toContain('data-testid="schedule-next-runs"');
@@ -404,7 +434,39 @@ describe("Workroom Schedules UI & Event Flows", () => {
     expect(createHtml).toContain("overflow-y-auto");
     expect(createHtml).toContain("min-h-10");
 
-    // Edit mode with invalid < 5m cron renders red error and disables submit
+    // Edit mode with standard visual cron (0 9 * * 1-5) keeps Advanced collapsed and opens Weekly mode
+    const stdSchedule = makeSchedule({ cron_expr: "0 9 * * 1-5", name: "Weekday Check" });
+    const editStdHtml = renderToStaticMarkup(
+      <WorkroomScheduleModal
+        open={true}
+        workroom={room}
+        schedule={stdSchedule}
+        onClose={vi.fn()}
+        onSubmitCreate={vi.fn(async () => ({ ok: true }))}
+        onSubmitUpdate={vi.fn(async () => ({ ok: true }))}
+      />
+    );
+    expect(editStdHtml).toContain('data-testid="schedule-weekday-1"');
+    expect(editStdHtml).toContain("Weekdays at 09:00");
+    expect(editStdHtml).not.toContain('data-testid="schedule-cron-input"');
+
+    // Edit mode with complex non-visual cron auto-expands Advanced Cron and preserves it untouched
+    const complexSchedule = makeSchedule({ cron_expr: "0 9,18 * * *", name: "Twice Daily" });
+    const editComplexHtml = renderToStaticMarkup(
+      <WorkroomScheduleModal
+        open={true}
+        workroom={room}
+        schedule={complexSchedule}
+        onClose={vi.fn()}
+        onSubmitCreate={vi.fn(async () => ({ ok: true }))}
+        onSubmitUpdate={vi.fn(async () => ({ ok: true }))}
+      />
+    );
+    expect(editComplexHtml).toContain('data-testid="schedule-cron-input"');
+    expect(editComplexHtml).toContain('value="0 9,18 * * *"');
+    expect(editComplexHtml).toContain('data-testid="schedule-custom-cron-active-badge"');
+
+    // Edit mode with invalid < 5m cron auto-expands Advanced, renders red error, and disables submit
     const badSchedule = makeSchedule({ cron_expr: "*/2 * * * *", name: "Too Fast" });
     const editBadHtml = renderToStaticMarkup(
       <WorkroomScheduleModal
@@ -417,9 +479,91 @@ describe("Workroom Schedules UI & Event Flows", () => {
       />
     );
     expect(editBadHtml).toContain("Edit Scheduled Trigger");
+    expect(editBadHtml).toContain('data-testid="schedule-cron-input"');
     expect(editBadHtml).toContain('data-testid="schedule-cron-error"');
     expect(editBadHtml).toContain("Minimum interval is 5 minutes");
     expect(editBadHtml).toMatch(/data-testid="schedule-submit-btn"[^>]*disabled=""/);
+
+    // Read-only mode disables frequency tabs and advanced cron input consistently
+    const readonlyHtml = renderToStaticMarkup(
+      <WorkroomScheduleModal
+        open={true}
+        workroom={room}
+        schedule={complexSchedule}
+        writesDisabled={true}
+        onClose={vi.fn()}
+        onSubmitCreate={vi.fn(async () => ({ ok: true }))}
+        onSubmitUpdate={vi.fn(async () => ({ ok: true }))}
+      />
+    );
+    expect(readonlyHtml).toMatch(/data-testid="schedule-mode-daily"[^>]*disabled=""/);
+    expect(readonlyHtml).toMatch(/data-testid="schedule-cron-input"[^>]*disabled=""/);
+  });
+
+  it("supports interactive visual mode switching, scroll-wheel selection, monthly 31 hint, interval modes, and <5m advanced guard", () => {
+    const room = makeWorkroom();
+    const baseProps: WorkroomScheduleModalProps = {
+      open: true,
+      workroom: room,
+      schedule: null,
+      onClose: vi.fn(),
+      onSubmitCreate: vi.fn(async () => ({ ok: true })),
+      onSubmitUpdate: vi.fn(async () => ({ ok: true })),
+    };
+
+    // 1. Default Daily mode -> pick 03:45 on wheel
+    let tree = renderStatefulModal(baseProps);
+    expect(findElementByTestId(tree, "schedule-cron-input")).toBeNull();
+    const wheelEl = findElementByType(tree, ScrollWheelTimePicker)!;
+    expect(wheelEl).not.toBeNull();
+    (wheelEl.props.onChange as (next: { hour: number; minute: number }) => void)({
+      hour: 3,
+      minute: 45,
+    });
+    tree = renderStatefulModal(baseProps);
+    expect(findElementByTestId(tree, "schedule-cron-description")!.props.children).toBe(
+      "Every day at 03:45"
+    );
+
+    // 2. Switch to Monthly mode -> select day 31 -> short-month hint appears
+    (findElementByTestId(tree, "schedule-mode-monthly")!.props.onClick as () => void)();
+    tree = renderStatefulModal(baseProps);
+    (
+      findElementByTestId(tree, "schedule-monthly-day-select")!.props.onChange as (e: {
+        target: { value: string };
+      }) => void
+    )({ target: { value: "31" } });
+    tree = renderStatefulModal(baseProps);
+    expect(findElementByTestId(tree, "schedule-monthly-short-month-hint")).not.toBeNull();
+    expect(findElementByTestId(tree, "schedule-cron-description")!.props.children).toBe(
+      "Monthly on day 31 at 03:45"
+    );
+
+    // 3. Switch to Interval mode -> select Hours -> 6h at :15
+    (findElementByTestId(tree, "schedule-mode-interval")!.props.onClick as () => void)();
+    tree = renderStatefulModal(baseProps);
+    (findElementByTestId(tree, "schedule-interval-unit-hours")!.props.onClick as () => void)();
+    tree = renderStatefulModal(baseProps);
+    (findElementByTestId(tree, "schedule-interval-hour-6")!.props.onClick as () => void)();
+    tree = renderStatefulModal(baseProps);
+    (findElementByTestId(tree, "schedule-interval-hour-min-15")!.props.onClick as () => void)();
+    tree = renderStatefulModal(baseProps);
+    expect(findElementByTestId(tree, "schedule-cron-description")!.props.children).toBe(
+      "Every 6 hours at :15"
+    );
+
+    // 4. Open Advanced Custom Cron -> verify compiled cron "15 */6 * * *" & test <5m block
+    (findElementByTestId(tree, "schedule-advanced-cron-toggle")!.props.onClick as () => void)();
+    tree = renderStatefulModal(baseProps);
+    const cronInput = findElementByTestId(tree, "schedule-cron-input")!;
+    expect(cronInput.props.value).toBe("15 */6 * * *");
+
+    (cronInput.props.onChange as (e: { target: { value: string } }) => void)({
+      target: { value: "*/3 * * * *" },
+    });
+    tree = renderStatefulModal(baseProps);
+    expect(findElementByTestId(tree, "schedule-cron-error")).not.toBeNull();
+    expect(findElementByTestId(tree, "schedule-submit-btn")!.props.disabled).toBe(true);
   });
 
   it("renders RoomFeedMessageCard with Scheduled badge, optional Run Now badge, and info card tone", () => {
@@ -628,7 +772,7 @@ describe("Workroom Schedules UI & Event Flows", () => {
     const onSubmitCreate = vi.fn(async () => ({ ok: true }));
     const onSubmitUpdate = vi.fn(async () => ({ ok: true }));
 
-    // 1. Open modal in edit mode
+    // 1. Open modal in edit mode (0 9 * * 1-5 -> Weekly mode, advanced collapsed)
     let tree = renderStatefulModal({
       open: true,
       workroom: baseRoom,
@@ -639,20 +783,32 @@ describe("Workroom Schedules UI & Event Flows", () => {
     });
 
     const nameEl = findElementByTestId(tree, "schedule-name-input")!;
-    const cronEl = findElementByTestId(tree, "schedule-cron-input")!;
     const promptEl = findElementByTestId(tree, "schedule-prompt-input")!;
     const enabledEl = findElementByTestId(tree, "schedule-enabled-checkbox")!;
     expect(nameEl.props.value).toBe("Original Standup");
-    expect(cronEl.props.value).toBe("0 9 * * 1-5");
+    expect(findElementByTestId(tree, "schedule-cron-description")!.props.children).toBe(
+      "Weekdays at 09:00"
+    );
     expect(promptEl.props.value).toBe("Original prompt");
     expect(enabledEl.props.checked).toBe(true);
 
-    // 2. Simulate user editing name, cronExpr, promptMd, and enabled
+    // 2. Simulate user editing name, visual time (03:45 daily), promptMd, and enabled
     (nameEl.props.onChange as (e: { target: { value: string } }) => void)({
       target: { value: "Edited Standup Draft" },
     });
-    (cronEl.props.onChange as (e: { target: { value: string } }) => void)({
-      target: { value: "*/15 * * * *" },
+    (findElementByTestId(tree, "schedule-mode-daily")!.props.onClick as () => void)();
+    tree = renderStatefulModal({
+      open: true,
+      workroom: baseRoom,
+      schedule: baseSchedule,
+      onClose,
+      onSubmitCreate,
+      onSubmitUpdate,
+    });
+    const wheel = findElementByType(tree, ScrollWheelTimePicker)!;
+    (wheel.props.onChange as (next: { hour: number; minute: number }) => void)({
+      hour: 3,
+      minute: 45,
     });
     (promptEl.props.onChange as (e: { target: { value: string } }) => void)({
       target: { value: "User is actively typing a brand-new prompt..." },
@@ -675,7 +831,9 @@ describe("Workroom Schedules UI & Event Flows", () => {
     expect(findElementByTestId(tree, "schedule-name-input")!.props.value).toBe(
       "Edited Standup Draft"
     );
-    expect(findElementByTestId(tree, "schedule-cron-input")!.props.value).toBe("*/15 * * * *");
+    expect(findElementByTestId(tree, "schedule-cron-description")!.props.children).toBe(
+      "Every day at 03:45"
+    );
     expect(findElementByTestId(tree, "schedule-prompt-input")!.props.value).toBe(
       "User is actively typing a brand-new prompt..."
     );
@@ -710,8 +868,57 @@ describe("Workroom Schedules UI & Event Flows", () => {
     expect(findElementByTestId(tree, "schedule-name-input")!.props.value).toBe(
       "Server Updated Standup"
     );
-    expect(findElementByTestId(tree, "schedule-cron-input")!.props.value).toBe("0 9 * * 1-5");
+    expect(findElementByTestId(tree, "schedule-cron-description")!.props.children).toBe(
+      "Weekdays at 09:00"
+    );
     expect(findElementByTestId(tree, "schedule-prompt-input")!.props.value).toBe("Server prompt");
     expect(findElementByTestId(tree, "schedule-enabled-checkbox")!.props.checked).toBe(true);
+  });
+
+  it("ScrollWheelTimePicker supports direct item click, stepper wrap-around, and keyboard navigation", () => {
+    const onChange = vi.fn();
+    setHookHarness(true);
+    hookState.cursor = 0;
+    hookState.effectCursor = 0;
+    const tree = ScrollWheelTimePicker({
+      hour: 0,
+      minute: 59,
+      hourLabel: "Hour",
+      minuteLabel: "Min",
+      timeHeading: "Run time",
+      onChange,
+    });
+    // Expand both WheelColumn children inside the flex container
+    const renderCols = (node: React.ReactNode): React.ReactNode => {
+      if (!node || typeof node !== "object") return node;
+      if (Array.isArray(node)) return node.map(renderCols);
+      if (!React.isValidElement(node)) return node;
+      if (typeof node.type === "function") {
+        return renderCols((node.type as (p: unknown) => React.ReactNode)(node.props));
+      }
+      const p = node.props as Record<string, unknown>;
+      return React.cloneElement(node, undefined, renderCols(p.children as React.ReactNode));
+    };
+    const expanded = renderCols(tree);
+
+    // Direct click on hour 03
+    (findElementByTestId(expanded, "wheel-hour-03")!.props.onClick as () => void)();
+    expect(onChange).toHaveBeenLastCalledWith({ hour: 3, minute: 59 });
+
+    // Wrap-around decrement from hour 00 -> 23
+    (findElementByTestId(expanded, "wheel-hour-dec")!.props.onClick as () => void)();
+    expect(onChange).toHaveBeenLastCalledWith({ hour: 23, minute: 59 });
+
+    // Wrap-around increment from minute 59 -> 00
+    (findElementByTestId(expanded, "wheel-minute-inc")!.props.onClick as () => void)();
+    expect(onChange).toHaveBeenLastCalledWith({ hour: 0, minute: 0 });
+
+    // Keyboard ArrowDown on hour listbox (0 -> 1)
+    const hourList = findElementByTestId(expanded, "wheel-hour-list")!;
+    (hourList.props.onKeyDown as (e: { key: string; preventDefault: () => void }) => void)({
+      key: "ArrowDown",
+      preventDefault: vi.fn(),
+    });
+    expect(onChange).toHaveBeenLastCalledWith({ hour: 1, minute: 59 });
   });
 });

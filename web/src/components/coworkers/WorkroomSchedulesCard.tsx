@@ -14,10 +14,8 @@ import {
 import type { WorkroomSchedule, WorkroomSummary } from "@hydra/protocol";
 import { ConfirmActionModal } from "../ConfirmActionModal.js";
 import { Tooltip } from "../Tooltip.js";
-import {
-  describeCronExpr,
-  formatNextRunCountdown,
-} from "./cronPreview.js";
+import { formatNextRunCountdown } from "./cronPreview.js";
+import { formatHumanScheduleSummary } from "./scheduleVisual.js";
 import { formatRecipientBadge } from "./roomFeedHelpers.js";
 import { buildWorkroomConfirmation } from "./workroomConfirmations.js";
 import { useTranslation } from "../../i18n/index.js";
@@ -281,7 +279,12 @@ export function WorkroomSchedulesCard({
               const isToggling = busyKey === `toggle-${sch.id}`;
               const isRunning = busyKey === `run-${sch.id}`;
               const isDeleting = busyKey === `del-${sch.id}`;
-              const humanDesc = describeCronExpr(sch.cron_expr, locale);
+              const humanDesc = formatHumanScheduleSummary(
+                null,
+                sch.cron_expr,
+                sch.timezone || "UTC",
+                locale
+              );
               const statusTooltip = statusSpec
                 ? [
                     t("schedules.runCountTooltip", { count: sch.run_count }),
@@ -317,8 +320,15 @@ export function WorkroomSchedulesCard({
                           </span>
                         )}
                       </div>
-                      <div className="text-[11px] text-fg-secondary leading-snug mt-0.5">
-                        {humanDesc}
+                      <div
+                        data-testid={`schedule-human-summary-${sch.id}`}
+                        title={`${sch.cron_expr} · ${sch.timezone || "UTC"}`}
+                        className="flex flex-wrap items-center gap-1.5 text-[11px] text-fg-secondary leading-snug mt-0.5"
+                      >
+                        <span className="font-medium text-fg-secondary">{humanDesc}</span>
+                        <span className="text-[10px] text-fg-muted truncate">
+                          · {sch.timezone || "UTC"}
+                        </span>
                       </div>
                     </div>
 
@@ -345,14 +355,6 @@ export function WorkroomSchedulesCard({
                         <Loader2 className="absolute inset-0 m-auto h-3 w-3 animate-spin text-accent-fg" />
                       )}
                     </button>
-                  </div>
-
-                  {/* Cron expr + Timezone */}
-                  <div className="flex flex-wrap items-center gap-1 font-mono text-[10px] text-fg-muted">
-                    <span className="rounded border border-line-subtle bg-surface px-1.5 py-0.25 text-fg-secondary">
-                      {sch.cron_expr}
-                    </span>
-                    <span className="truncate">{sch.timezone || "UTC"}</span>
                   </div>
 
                   {/* Target Recipients */}
