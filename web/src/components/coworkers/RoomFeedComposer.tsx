@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useId, useMemo, useState } from "react";
 import {
   AtSign,
   Check,
@@ -160,7 +160,7 @@ export function RoomFeedComposer({
   onDropNonImageError,
   onSend,
 }: RoomFeedComposerProps) {
-  const imageInputId = `hydra-feed-image-input-${workroom.id}`;
+  const imageInputId = `hydra-feed-image-input-${useId()}`;
   const { isKeyboardOpen } = useMobileKeyboard();
   const [recipientSheetOpen, setRecipientSheetOpen] = useState(false);
   const [recipientQuery, setRecipientQuery] = useState("");
@@ -699,7 +699,11 @@ export function RoomFeedComposer({
           onKeyDown={handleTextareaKeyDown}
           rows={isMobile ? 1 : 2}
           placeholder={
-            isArchived ? t("feed.placeholderArchived") : t("feed.placeholderActive")
+            isArchived
+              ? t("feed.placeholderArchived")
+              : isMobile
+                ? t("mobile.workroom.composerPlaceholder")
+                : t("feed.placeholderActive")
           }
           className={
             isMobile

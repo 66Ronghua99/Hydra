@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useId } from "react";
 import { ArrowUp, AtSign, History, ImagePlus, Loader2, RotateCcw, Slash } from "lucide-react";
 import type {
   FileTreeEntry,
@@ -41,6 +41,14 @@ import type {
 } from "../../utils/promptQueue.js";
 import type { ActiveSlashTrigger } from "../../utils/slashCommand.js";
 import type { computeStallState } from "../../utils/stallDetection.js";
+
+function useSafeSessionImageInputId(): string {
+  try {
+    return `hydra-session-image-input-${useId()}`;
+  } catch {
+    return "hydra-session-image-input-fallback";
+  }
+}
 
 export interface SessionChatComposerDockProps {
   client: HydraClient;
@@ -223,7 +231,7 @@ export function SessionChatComposerDock({
 }: SessionChatComposerDockProps) {
   const { t } = useTranslation();
 
-  const imageInputId = `hydra-session-image-input-${(machineId || "active").replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+  const imageInputId = useSafeSessionImageInputId();
   const imageAttachDisabled =
     !supportsImages ||
     attachmentsDisabled ||

@@ -552,8 +552,7 @@ function CoworkersViewInner({
   }, [perspective, selectedWorkroom]);
 
   useEffect(() => {
-    if (!isTabVisible) return;
-    onMobileImmersiveChange?.(isMobileImmersive);
+    onMobileImmersiveChange?.(isTabVisible ? isMobileImmersive : false);
   }, [isMobileImmersive, isTabVisible, onMobileImmersiveChange]);
 
   useEffect(() => {

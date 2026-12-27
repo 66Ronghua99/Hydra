@@ -322,16 +322,29 @@ describe("SessionChatComposerDock", () => {
     expect(disabledSubmitBtn.props.disabled).toBe(true);
   });
 
-  it("uses native <label htmlFor> + sr-only file input (never display:none hidden) for iOS WebKit image attach", () => {
-    const html = renderToStaticMarkup(<SessionChatComposerDock {...makeProps()} />);
-    expect(html).toMatch(
-      /<label[^>]*for="hydra-session-image-input-m-1"[^>]*aria-label="Attach image"/
+  it("uses native <label htmlFor> + sr-only file input with unique useId() per instance on same machineId", () => {
+    const html = renderToStaticMarkup(
+      <>
+        <SessionChatComposerDock {...makeProps({ machineId: "m-1" })} />
+        <SessionChatComposerDock {...makeProps({ machineId: "m-1" })} />
+      </>
     );
-    expect(html).toMatch(
-      /<input[^>]*id="hydra-session-image-input-m-1"[^>]*class="sr-only"/
+
+    const inputIds = Array.from(
+      html.matchAll(/<input[^>]*id="(hydra-session-image-input-[^"]+)"[^>]*class="sr-only"/g),
+      (m) => m[1]
     );
-    expect(html).not.toMatch(
-      /<input[^>]*id="hydra-session-image-input-m-1"[^>]*class="hidden"/
+    const labelFors = Array.from(
+      html.matchAll(/<label[^>]*for="(hydra-session-image-input-[^"]+)"[^>]*aria-label="Attach image"/g),
+      (m) => m[1]
     );
+
+    expect(inputIds).toHaveLength(2);
+    expect(labelFors).toHaveLength(2);
+    expect(inputIds[0]).toBe(labelFors[0]);
+    expect(inputIds[1]).toBe(labelFors[1]);
+    // Two mounted keep-alive sessions on the same machine MUST NOT collide on DOM id
+    expect(inputIds[0]).not.toBe(inputIds[1]);
+    expect(html).not.toMatch(/<input[^>]*id="hydra-session-image-input-[^"]*"[^>]*class="hidden"/);
   });
 });

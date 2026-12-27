@@ -96,6 +96,15 @@ vi.mock("react", async (importOriginal) => {
     return fn;
   }) as unknown as typeof actual.useCallback;
 
+  const useId = (() => {
+    if (!useHarness) return actual.useId();
+    const idx = hookState.cursor++;
+    if (idx >= hookState.slots.length) {
+      hookState.slots.push(`:r${idx}:`);
+    }
+    return hookState.slots[idx] as string;
+  }) as unknown as typeof actual.useId;
+
   return {
     ...actual,
     default: {
@@ -105,12 +114,14 @@ vi.mock("react", async (importOriginal) => {
       useMemo,
       useEffect,
       useCallback,
+      useId,
     },
     useState,
     useRef,
     useMemo,
     useEffect,
     useCallback,
+    useId,
     __setHarnessEnabled: setHarnessEnabled,
   };
 });

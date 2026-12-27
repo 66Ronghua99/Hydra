@@ -614,4 +614,40 @@ describe("openBlobUrlInNewTab (iOS Safari / PWA Bug A fix)", () => {
     expect(clickSpy).toHaveBeenCalledTimes(1);
     expect(removeSpy).toHaveBeenCalledTimes(1);
   });
+
+  it("fails closed on non-blob schemes and cross-origin blob URLs without calling window.open or createElement", () => {
+    const openSpy = vi.fn(() => ({} as Window));
+    const createElementSpy = vi.fn();
+    const fakeWin = {
+      open: openSpy,
+      location: { origin: "https://hydra.local" },
+    };
+    const fakeDoc = {
+      createElement: createElementSpy,
+      body: { appendChild: vi.fn(), removeChild: vi.fn() },
+    } as unknown as Pick<Document, "createElement" | "body">;
+
+    const blockedUrls = [
+      "",
+      "https://evil.example",
+      "https://evil.example/doc.pdf",
+      "javascript:alert(1)",
+      "data:text/html,<script>alert(1)</script>",
+      "blob:https://evil.example/123",
+      "blob:https://hydra.local.evil.example/123",
+    ];
+
+    for (const url of blockedUrls) {
+      expect(openBlobUrlInNewTab(url, fakeWin, fakeDoc), `should reject ${url}`).toBe(false);
+    }
+    expect(openSpy).not.toHaveBeenCalled();
+    expect(createElementSpy).not.toHaveBeenCalled();
+
+    // Same-origin blob URL passes cleanly
+    expect(
+      openBlobUrlInNewTab("blob:https://hydra.local/same-origin-pdf", fakeWin, fakeDoc)
+    ).toBe(true);
+    expect(openSpy).toHaveBeenCalledTimes(1);
+    expect(openSpy).toHaveBeenCalledWith("blob:https://hydra.local/same-origin-pdf", "_blank");
+  });
 });

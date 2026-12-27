@@ -279,12 +279,19 @@ export function MediaFilePreviewView({
  */
 export function openBlobUrlInNewTab(
   blobUrl: string,
-  win: Pick<Window, "open"> | undefined = typeof window !== "undefined" ? window : undefined,
+  win: (Pick<Window, "open"> & { location?: Pick<Location, "origin"> }) | undefined =
+    typeof window !== "undefined" ? window : undefined,
   doc: Pick<Document, "createElement" | "body"> | undefined = typeof document !== "undefined"
     ? document
     : undefined
 ): boolean {
-  if (!blobUrl) return false;
+  if (!blobUrl || !blobUrl.startsWith("blob:")) return false;
+  const currentOrigin = win?.location?.origin;
+  if (currentOrigin && currentOrigin !== "null") {
+    if (!blobUrl.startsWith(`blob:${currentOrigin}/`)) {
+      return false;
+    }
+  }
   if (win && typeof win.open === "function") {
     const opened = win.open(blobUrl, "_blank");
     if (opened) return true;

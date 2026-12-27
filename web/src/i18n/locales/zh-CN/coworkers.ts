@@ -947,4 +947,5 @@ export const ZH_CN_COWORKERS: Record<keyof typeof EN_COWORKERS, string> = {
   "mobile.workroom.attachFileHint": "引用工作区文件（{{count}}/{{max}}）",
   "mobile.workroom.bannerDetailsTitle": "工作间状态详情",
   "mobile.workroom.bannerViewSummary": "详情",
+  "mobile.workroom.composerPlaceholder": "发消息给协作室…",
 };

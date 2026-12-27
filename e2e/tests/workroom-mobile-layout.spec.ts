@@ -264,7 +264,7 @@ test.describe("Mobile 390×844 Coworkers & Embedded Member Live View Layout", ()
     await page.getByTestId("toggle-right-rail-btn").click();
     const openMemberCard = page.locator('[data-testid="rail-member-mob-dev"]:visible');
     await expect(openMemberCard).toBeVisible({ timeout: 10_000 });
-    await openMemberCard.click();
+    await openMemberCard.getByRole("button").first().click();
 
     const memberView = page.getByTestId("coworkers-member-view");
     await expect(memberView).toBeVisible();

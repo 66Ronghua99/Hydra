@@ -199,6 +199,7 @@ describe("Mobile Workroom Composer & Bug B (iOS WebKit native <label htmlFor> + 
     expect(html).toContain('data-testid="feed-send-btn"');
     expect(html).toContain("text-[16px]");
     expect(html).toContain('rows="1"');
+    expect(html).toContain('placeholder="Message the room..."');
     // Must NOT render desktop multi-row recipient chips wall
     expect(html).not.toContain("@dev-10");
     // Bug B: file input MUST use sr-only, NEVER display:none (`hidden`)
@@ -230,12 +231,15 @@ describe("Mobile Workroom Composer & Bug B (iOS WebKit native <label htmlFor> + 
         onSend={vi.fn()}
       />
     );
-    expect(feedDesktopHtml).toMatch(
-      /<label[^>]*for="hydra-feed-image-input-rm-stress"[^>]*data-testid="feed-attach-image-btn"/
+    const labelMatch = feedDesktopHtml.match(
+      /<label[^>]*for="(hydra-feed-image-input-[^"]+)"[^>]*data-testid="feed-attach-image-btn"/
     );
-    expect(feedDesktopHtml).toMatch(
-      /<input[^>]*id="hydra-feed-image-input-rm-stress"[^>]*class="sr-only"/
+    const inputMatch = feedDesktopHtml.match(
+      /<input[^>]*id="(hydra-feed-image-input-[^"]+)"[^>]*class="sr-only"/
     );
+    expect(labelMatch).not.toBeNull();
+    expect(inputMatch).not.toBeNull();
+    expect(labelMatch![1]).toBe(inputMatch![1]);
   });
 
   it("renders RoomFeedBanners as compact single-row (h-10 max-h-11) on mobile", () => {

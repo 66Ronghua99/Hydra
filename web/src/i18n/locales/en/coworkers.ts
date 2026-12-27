@@ -945,4 +945,5 @@ export const EN_COWORKERS = {
   "mobile.workroom.attachFileHint": "Reference a workspace file ({{count}}/{{max}})",
   "mobile.workroom.bannerDetailsTitle": "Workroom Status",
   "mobile.workroom.bannerViewSummary": "Details",
+  "mobile.workroom.composerPlaceholder": "Message the room...",
 } as const;
