@@ -539,6 +539,9 @@ describe("resolveProjectFileLink & FileLinkCandidatesModal", () => {
     expect(isLikelySecretRelativePath("episodes/ep01/.env.local")).toBe(true);
     expect(isLikelySecretRelativePath("certs/server.key")).toBe(true);
     expect(isLikelySecretRelativePath("episodes/credentials/token.yaml")).toBe(true);
+    expect(isLikelySecretRelativePath(".my.cnf")).toBe(true);
+    expect(isLikelySecretRelativePath(".git/config")).toBe(true);
+    expect(isLikelySecretRelativePath("sub/.git/config")).toBe(true);
     expect(isLikelySecretRelativePath("episodes/ep01/script-v1.md")).toBe(false);
   });
 
@@ -669,6 +672,8 @@ describe("resolveProjectFileLink & FileLinkCandidatesModal", () => {
         </I18nProvider>
       );
       expect(html).toContain('data-testid="file-link-candidates-modal"');
+      expect(html).toContain('role="listbox"');
+      expect(html).toContain('role="option"');
       expect(html).toContain('data-candidate-path="episodes/ep01/script-v1.md"');
       expect(html).toContain('data-candidate-path="episodes/ep02/script-v1.md"');
       expect(html).toContain('data-testid="file-link-candidate-context-badge"');

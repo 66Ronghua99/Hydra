@@ -76,6 +76,8 @@ export interface UseCoworkersActionsOptions {
   activeMachineId: string;
   selectedWorkroom: WorkroomSummary | null;
   messages?: ReadonlyArray<WorkroomMessage>;
+  /** True while the Workroom feed/member surface is actively visible (guards Keep-Alive & Roster switches). */
+  fileLinkSurfaceActive?: boolean;
   onRequestUnlock: () => void;
   setError: React.Dispatch<React.SetStateAction<string>>;
   setRoomActionErr: React.Dispatch<React.SetStateAction<string>>;
@@ -155,6 +157,7 @@ export function useCoworkersActions({
   activeMachineId,
   selectedWorkroom,
   messages,
+  fileLinkSurfaceActive = true,
   onRequestUnlock,
   setError,
   setRoomActionErr,
@@ -184,11 +187,20 @@ export function useCoworkersActions({
   const activeFileScopeKey = `${activeMachineId}::${selectedWorkroom?.id ?? ""}`;
   const activeFileScopeKeyRef = useRef(activeFileScopeKey);
   activeFileScopeKeyRef.current = activeFileScopeKey;
+  const fileLinkSurfaceActiveRef = useRef(fileLinkSurfaceActive);
+  fileLinkSurfaceActiveRef.current = fileLinkSurfaceActive;
 
   useEffect(() => {
     fileLinkResolveSeqRef.current += 1;
     setFileLinkCandidates(null);
   }, [activeFileScopeKey]);
+
+  useEffect(() => {
+    if (!fileLinkSurfaceActive) {
+      fileLinkResolveSeqRef.current += 1;
+      setFileLinkCandidates(null);
+    }
+  }, [fileLinkSurfaceActive]);
 
   useEffect(() => {
     return () => {
@@ -547,6 +559,7 @@ export function useCoworkersActions({
         preferredWorkspaceId
       );
       if (!resolved.ok) {
+        fileLinkResolveSeqRef.current += 1;
         setFileLinkCandidates(null);
         if (resolved.reason === "no_workspace") {
           setRoomActionErr(t("feed.fileLinkErrNoWorkspace", { path: link.path }));
@@ -602,8 +615,10 @@ export function useCoworkersActions({
         contextHintPaths,
       });
 
-      // Discard stale responses after rapid double-click, room switch, machine switch, or unmount.
+      // Discard stale responses after rapid double-click, room switch, machine switch,
+      // Keep-Alive tab hide, Roster switch, or unmount.
       if (
+        !fileLinkSurfaceActiveRef.current ||
         reqId !== fileLinkResolveSeqRef.current ||
         reqScopeKey !== activeFileScopeKeyRef.current
       ) {

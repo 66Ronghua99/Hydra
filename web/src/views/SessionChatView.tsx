@@ -149,6 +149,8 @@ function SessionChatViewInner({
   const [showDiff, setShowDiff] = useState(false);
   const activeSessionKeyRef = useRef<string>(sessionKey);
   activeSessionKeyRef.current = sessionKey;
+  const isTabVisibleRef = useRef<boolean>(isTabVisible);
+  isTabVisibleRef.current = isTabVisible;
   const fileLinkResolveSeqRef = useRef(0);
   const unmountedRef = useRef(false);
 
@@ -156,6 +158,13 @@ function SessionChatViewInner({
     fileLinkResolveSeqRef.current += 1;
     setFileLinkCandidates(null);
   }, [sessionKey]);
+
+  useEffect(() => {
+    if (!isTabVisible) {
+      fileLinkResolveSeqRef.current += 1;
+      setFileLinkCandidates(null);
+    }
+  }, [isTabVisible]);
 
   // Imperative refs bridged to `SessionComposerContainer` so typing never re-renders SessionChatView.
   const composerBridgeRef = useRef<SessionComposerBridge | null>(null);
@@ -360,6 +369,7 @@ function SessionChatViewInner({
       }).then((outcome) => {
         if (
           unmountedRef.current ||
+          !isTabVisibleRef.current ||
           reqId !== fileLinkResolveSeqRef.current ||
           reqSessionKey !== activeSessionKeyRef.current
         ) {

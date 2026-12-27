@@ -321,6 +321,8 @@ function CoworkersViewInner({
     [coworkers]
   );
 
+  const [subView, setSubView] = useState<CoworkersSubView>(initialSubView);
+
   const {
     roomActionBusy,
     inlineFileModal,
@@ -349,6 +351,7 @@ function CoworkersViewInner({
     activeMachineId,
     selectedWorkroom,
     messages,
+    fileLinkSurfaceActive: isTabVisible && subView === "workrooms",
     onRequestUnlock,
     setError,
     setRoomActionErr,
@@ -364,7 +367,6 @@ function CoworkersViewInner({
     t,
   });
 
-  const [subView, setSubView] = useState<CoworkersSubView>(initialSubView);
   const [perspective, setPerspective] = useState<WorkroomCenterPerspective>(initialPerspective);
   const [inspectedMemberId, setInspectedMemberId] = useState<string | null>(
     initialInspectedMemberId

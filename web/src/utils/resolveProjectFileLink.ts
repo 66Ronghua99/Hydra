@@ -13,13 +13,17 @@ const SECRET_BASENAME_RES: ReadonlyArray<RegExp> = [
   /^\.env(\..+)?$/i,
   /\.(pem|key|p12|pfx|p8|jks|kdbx|tfvars)$/i,
   /^id_(rsa|ed25519|ecdsa|dsa)(\..+)?$/i,
-  /^\.(npmrc|netrc|pgpass|pypirc|git-credentials|vault-token|claude\.json|zsh_history|bash_history|sh_history)$/i,
+  /^\.(npmrc|netrc|pgpass|my\.cnf|pypirc|git-credentials|vault-token|claude\.json|zsh_history|bash_history|sh_history)$/i,
   /^credentials(\.(json|toml|yaml|yml))?$/i,
   /credentials.*\.json$/i,
   /^config\.local\.yaml$/i,
   /^kubeconfig/i,
   /^terraform\.tfstate/i,
   /^ntuser\.dat/i,
+];
+
+const SECRET_SUBPATH_RES: ReadonlyArray<RegExp> = [
+  /(^|\/)\.git\/config$/i,
 ];
 
 const SECRET_DIR_SEGMENTS = new Set([
@@ -103,6 +107,9 @@ export function normalizeRelativeQueryPath(rawPath: string): string | null {
 export function isLikelySecretRelativePath(relPath: string): boolean {
   const norm = normalizeRelativeQueryPath(relPath);
   if (!norm) return false;
+  if (SECRET_SUBPATH_RES.some((re) => re.test(norm))) {
+    return true;
+  }
   const segments = norm.split("/");
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i]!;

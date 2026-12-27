@@ -30,6 +30,9 @@ const hookState = vi.hoisted(() => ({
   slots: [] as unknown[],
   cursor: 0,
   dirty: false,
+  effects: [] as Array<{ deps: unknown[] | undefined; fn: () => void | (() => void) }>,
+  prevDeps: [] as Array<unknown[] | undefined>,
+  cleanups: [] as Array<(() => void) | undefined>,
 }));
 
 function depsChanged(prev?: unknown[], next?: unknown[]): boolean {
@@ -83,8 +86,8 @@ vi.mock("react", async (importOriginal) => {
     return hookState.slots[idx];
   }) as unknown as typeof actual.useRef;
 
-  const useEffect = ((_fn: () => void | (() => void), _deps?: unknown[]) => {
-    // No-op in lightweight synchronous hook harness; explicit state resets are tested directly.
+  const useEffect = ((fn: () => void | (() => void), deps?: unknown[]) => {
+    hookState.effects.push({ deps, fn });
   }) as unknown as typeof actual.useEffect;
 
   return {
@@ -106,13 +109,29 @@ vi.mock("react", async (importOriginal) => {
 function renderHook<T>(fn: () => T): T {
   hookState.cursor = 0;
   hookState.dirty = false;
-  return fn();
+  hookState.effects = [];
+  const res = fn();
+  hookState.effects.forEach((eff, idx) => {
+    if (depsChanged(hookState.prevDeps[idx], eff.deps)) {
+      hookState.cleanups[idx]?.();
+      const cleanup = eff.fn();
+      hookState.cleanups[idx] = typeof cleanup === "function" ? cleanup : undefined;
+      hookState.prevDeps[idx] = eff.deps;
+    }
+  });
+  return res;
 }
 
 function resetHarness() {
+  for (const cleanup of hookState.cleanups) {
+    cleanup?.();
+  }
   hookState.slots = [];
   hookState.cursor = 0;
   hookState.dirty = false;
+  hookState.effects = [];
+  hookState.prevDeps = [];
+  hookState.cleanups = [];
 }
 
 const tEn: TranslateFn = (key, params) => translate("en", key, params);
@@ -779,7 +798,68 @@ describe("useCoworkersActions", () => {
       expect.objectContaining({ link: { path: "dir/fast.md" } })
     );
 
-    // 7. 0-workspace room with relative path reports explicit error via setRoomActionErr
+    // 7. Keep-Alive hide / Workrooms -> Roster switch cancels in-flight search & clears candidates
+    let resolveHiddenSearch!: (v: unknown) => void;
+    const hideRpc = vi.fn(async () => new Promise((r) => {
+      resolveHiddenSearch = r;
+    }));
+    resetHarness();
+    const hideOpen = vi.fn();
+    const hideOpts = createBaseOptions({
+      client: { rpc: hideRpc } as unknown as HydraClient,
+      fileLinkSurfaceActive: true,
+      onOpenFileLink: hideOpen,
+    });
+    let hideActions = renderHook(() => useCoworkersActions(hideOpts));
+    const pendingSearch = hideActions.handleOpenFeedFileLink({ path: "late-file.md" });
+
+    // User switches to Roster or hides Keep-Alive tab before RPC returns
+    hideActions = renderHook(() =>
+      useCoworkersActions({ ...hideOpts, fileLinkSurfaceActive: false })
+    );
+    resolveHiddenSearch({
+      payload: {
+        entries: [{ name: "late-file.md", path: "dir/late-file.md", is_dir: false, size: 12 }],
+        truncated: false,
+      },
+    });
+    await pendingSearch;
+    hideActions = renderHook(() =>
+      useCoworkersActions({ ...hideOpts, fileLinkSurfaceActive: false })
+    );
+    expect(hideOpen).not.toHaveBeenCalled();
+    expect(hideActions.fileLinkCandidates).toBeNull();
+
+    // 8. Invalid path click cancels an earlier in-flight slow file_search so it cannot clobber the error
+    let resolveEarlierSlow!: (v: unknown) => void;
+    const invalidRaceRpc = vi.fn(async () => new Promise((r) => {
+      resolveEarlierSlow = r;
+    }));
+    resetHarness();
+    const invalidRaceOpen = vi.fn();
+    const invalidRaceErr = vi.fn();
+    const invalidRaceActions = renderHook(() =>
+      useCoworkersActions(
+        createBaseOptions({
+          client: { rpc: invalidRaceRpc } as unknown as HydraClient,
+          onOpenFileLink: invalidRaceOpen,
+          setRoomActionErr: invalidRaceErr,
+        })
+      )
+    );
+    const earlierSlow = invalidRaceActions.handleOpenFeedFileLink({ path: "slow-valid.md" });
+    await invalidRaceActions.handleOpenFeedFileLink({ path: "../escape.txt" });
+    resolveEarlierSlow({
+      payload: {
+        entries: [{ name: "slow-valid.md", path: "dir/slow-valid.md", is_dir: false, size: 10 }],
+        truncated: false,
+      },
+    });
+    await earlierSlow;
+    expect(invalidRaceOpen).not.toHaveBeenCalled();
+    expect(invalidRaceErr).toHaveBeenLastCalledWith(expect.stringContaining("../escape.txt"));
+
+    // 9. 0-workspace room with relative path reports explicit error via setRoomActionErr
     resetHarness();
     const noWsErr = vi.fn();
     const noWsOpen = vi.fn();

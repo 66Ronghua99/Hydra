@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useMemo } from "react";
+import React, { useEffect, useId, useMemo, useRef } from "react";
 import {
   FileCode2,
   FileText,
@@ -19,6 +19,7 @@ import {
   useMobileBackLayer,
 } from "./mobile/MobileBackStackContext.js";
 import { useIsCompactMobile } from "./mobile/useIsMobile.js";
+import { useTabVisibility } from "../workbench/tabVisibilityContext.js";
 import { useTranslation } from "../i18n/index.js";
 
 export interface FileLinkCandidatesModalState {
@@ -70,30 +71,34 @@ export function FileLinkCandidatesModal({
 }: FileLinkCandidatesModalProps) {
   const { t } = useTranslation();
   const isCompactMobile = useIsCompactMobile();
+  const isTabVisible = useTabVisibility();
   const titleId = useId();
   const open = Boolean(state && state.candidates.length > 0);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   // Desktop modal uses MobileBackLayer so 768-1023px tablets also pop cleanly on Back;
   // compact mobile delegates to MobileBottomSheet's built-in sheet layer.
+  // Gated on `isTabVisible` so hidden Keep-Alive tabs never hijack Back or Escape.
   useMobileBackLayer({
     id: `file-link-candidates-modal:${titleId}`,
-    active: open && !isCompactMobile,
+    active: open && !isCompactMobile && isTabVisible,
     priority: MOBILE_BACK_PRIORITY.sheet,
-    onBack: onClose,
+    onBack: () => onCloseRef.current(),
   });
 
   useEffect(() => {
-    if (!open || isCompactMobile || typeof window === "undefined") return;
+    if (!open || !isTabVisible || isCompactMobile || typeof window === "undefined") return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
-        onClose();
+        onCloseRef.current();
       }
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [open, isCompactMobile, onClose]);
+  }, [open, isTabVisible, isCompactMobile]);
 
   const hasMultipleWorkspaces = useMemo(() => {
     if (!state) return false;
@@ -122,6 +127,8 @@ export function FileLinkCandidatesModal({
             <button
               key={key}
               type="button"
+              role="option"
+              aria-selected={false}
               data-testid="file-link-candidate-item"
               data-candidate-path={candidate.filePath}
               data-workspace-name={candidate.projectName}
