@@ -35,7 +35,27 @@ signed_dir, release_dir = sys.argv[1], sys.argv[2]
 
 line_re = re.compile(r"^([0-9a-f]{64})  (\S+)$")
 
+
+def assert_regular_non_symlink(path, label):
+    if os.path.islink(path):
+        raise SystemExit(f"Refusing symlink {label}: {path}")
+    if not os.path.isfile(path):
+        raise SystemExit(f"Missing or non-regular {label}: {path}")
+
+
+def assert_plain_filename(fname, source_path):
+    if (
+        not fname
+        or "/" in fname
+        or "\\" in fname
+        or fname in (".", "..")
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in fname)
+    ):
+        raise SystemExit(f"Refusing non-plain filename {fname!r} in {source_path}")
+
+
 def sha256_file(path):
+    assert_regular_non_symlink(path, "file")
     h = hashlib.sha256()
     with open(path, "rb") as fh:
         while True:
@@ -45,7 +65,9 @@ def sha256_file(path):
             h.update(chunk)
     return h.hexdigest()
 
+
 def load_checksums(path):
+    assert_regular_non_symlink(path, "checksum file")
     out = {}
     with open(path, "r", encoding="utf-8") as fh:
         for raw in fh:
@@ -55,14 +77,19 @@ def load_checksums(path):
             m = line_re.match(s)
             if not m:
                 raise SystemExit(f"Malformed checksum line in {path}: {s!r}")
-            out[m.group(2)] = m.group(1)
+            fname = m.group(2)
+            assert_plain_filename(fname, path)
+            out[fname] = m.group(1)
     return out
 
-frag_path = os.path.join(signed_dir, "checksums-core-darwin-arm64.sha256")
-if not os.path.isfile(frag_path):
-    raise SystemExit(f"Missing signed core darwin checksum fragment: {frag_path}")
 
+# ---------------------------------------------------------------------------
+# Phase 1: Full read-only preflight validation (zero mutations before all pass)
+# ---------------------------------------------------------------------------
+frag_path = os.path.join(signed_dir, "checksums-core-darwin-arm64.sha256")
+assert_regular_non_symlink(frag_path, "signed core darwin checksum fragment")
 frag = load_checksums(frag_path)
+
 expected = {
     "hub-darwin-arm64": "hydra-hub-darwin-arm64.tar.gz",
     "agent-darwin-arm64": "hydra-agent-darwin-arm64.tar.gz",
@@ -74,8 +101,8 @@ if set(frag.keys()) != set(expected.values()):
 
 checksums_path = os.path.join(release_dir, "checksums.txt")
 manifest_path = os.path.join(release_dir, "manifest.json")
-if not os.path.isfile(checksums_path) or not os.path.isfile(manifest_path):
-    raise SystemExit(f"Release dir '{release_dir}' missing checksums.txt or manifest.json")
+assert_regular_non_symlink(checksums_path, "release checksums.txt")
+assert_regular_non_symlink(manifest_path, "release manifest.json")
 
 checksums = load_checksums(checksums_path)
 with open(manifest_path, "r", encoding="utf-8") as fh:
@@ -85,10 +112,14 @@ artifacts = manifest.get("artifacts")
 if not isinstance(artifacts, dict):
     raise SystemExit("manifest.json missing artifacts mapping")
 
+validated_overlays = []
 for art_key, filename in expected.items():
+    assert_plain_filename(filename, "expected")
     src = os.path.join(signed_dir, filename)
-    if not os.path.isfile(src) or os.path.getsize(src) == 0:
-        raise SystemExit(f"Missing or empty signed tarball: {src}")
+    assert_regular_non_symlink(src, f"signed tarball '{filename}'")
+    src_size = os.path.getsize(src)
+    if src_size == 0:
+        raise SystemExit(f"Empty signed tarball: {src}")
     actual_sha = sha256_file(src)
     if actual_sha != frag[filename]:
         raise SystemExit(
@@ -96,24 +127,48 @@ for art_key, filename in expected.items():
         )
 
     dst = os.path.join(release_dir, filename)
+    if os.path.islink(dst):
+        raise SystemExit(f"Refusing to overwrite symlink destination tarball: {dst}")
+    if os.path.exists(dst) and not os.path.isfile(dst):
+        raise SystemExit(f"Refusing to overwrite non-regular destination tarball: {dst}")
+
+    if art_key not in artifacts or not isinstance(artifacts[art_key], dict):
+        raise SystemExit(f"manifest.json missing expected artifact key '{art_key}'")
+
+    validated_overlays.append((art_key, filename, src, dst, actual_sha, src_size))
+
+# Preflight every untouched file referenced by checksums.txt as well.
+for fname in sorted(checksums.keys()):
+    if fname in expected.values():
+        continue
+    assert_plain_filename(fname, checksums_path)
+    target = os.path.join(release_dir, fname)
+    assert_regular_non_symlink(target, f"release artifact '{fname}'")
+
+# ---------------------------------------------------------------------------
+# Phase 2: Atomic overlay & metadata commit (only after 100% preflight pass)
+# ---------------------------------------------------------------------------
+for art_key, filename, src, dst, actual_sha, src_size in validated_overlays:
     tmp_dst = dst + ".signed.tmp"
+    if os.path.islink(tmp_dst):
+        raise SystemExit(f"Refusing symlink staging file: {tmp_dst}")
     shutil.copy2(src, tmp_dst)
     os.replace(tmp_dst, dst)
 
     checksums[filename] = actual_sha
-    if art_key not in artifacts or not isinstance(artifacts[art_key], dict):
-        raise SystemExit(f"manifest.json missing expected artifact key '{art_key}'")
     artifacts[art_key]["filename"] = filename
     artifacts[art_key]["sha256"] = actual_sha
-    artifacts[art_key]["size"] = os.path.getsize(dst)
+    artifacts[art_key]["size"] = src_size
 
-# Atomically write re-sorted checksums.txt and verify every single file in release_dir.
+# Atomically write re-sorted checksums.txt and verify every single file on disk.
 tmp_checksums = checksums_path + ".tmp"
+if os.path.islink(tmp_checksums):
+    raise SystemExit(f"Refusing symlink temp checksums file: {tmp_checksums}")
 with open(tmp_checksums, "w", encoding="utf-8", newline="\n") as out:
     for fname in sorted(checksums.keys()):
+        assert_plain_filename(fname, checksums_path)
         target = os.path.join(release_dir, fname)
-        if not os.path.isfile(target):
-            raise SystemExit(f"checksums.txt references missing file '{fname}'")
+        assert_regular_non_symlink(target, f"release artifact '{fname}'")
         verified_sha = sha256_file(target)
         if verified_sha != checksums[fname]:
             raise SystemExit(
@@ -131,6 +186,8 @@ for art_key, entry in artifacts.items():
         )
 
 tmp_manifest = manifest_path + ".tmp"
+if os.path.islink(tmp_manifest):
+    raise SystemExit(f"Refusing symlink temp manifest file: {tmp_manifest}")
 with open(tmp_manifest, "w", encoding="utf-8", newline="\n") as out:
     json.dump(manifest, out, indent=2)
     out.write("\n")

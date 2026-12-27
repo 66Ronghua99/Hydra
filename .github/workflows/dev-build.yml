@@ -582,7 +582,6 @@ jobs:
       github.repository == '66Ronghua99/Hydra' &&
       needs.changes.result == 'success' &&
       (needs.test.result == 'success' || needs.test.result == 'skipped') &&
-      (needs.build-desktop-darwin.result == 'success' || needs.build-desktop-darwin.result == 'skipped') &&
       needs.changes.outputs.core_unix == 'true'
     runs-on: ubuntu-latest
     concurrency:
@@ -633,14 +632,14 @@ jobs:
             --out dist/dev
 
       - name: Download signed Core darwin-arm64 OTA artifact
-        if: needs.build-desktop-darwin.outputs.signed_core_darwin == 'true'
+        if: needs.build-desktop-darwin.result == 'success' && needs.build-desktop-darwin.outputs.signed_core_darwin == 'true'
         uses: actions/download-artifact@v4
         with:
           name: core-signed-darwin-arm64
           path: dist/core-darwin-in
 
       - name: Overlay signed Core darwin-arm64 tarballs & recalculate checksums/manifest
-        if: needs.build-desktop-darwin.outputs.signed_core_darwin == 'true'
+        if: needs.build-desktop-darwin.result == 'success' && needs.build-desktop-darwin.outputs.signed_core_darwin == 'true'
         run: ./scripts/overlay-signed-core-darwin.sh dist/core-darwin-in dist/dev
 
       - name: Upload core artifacts and update dev-latest Pre-release

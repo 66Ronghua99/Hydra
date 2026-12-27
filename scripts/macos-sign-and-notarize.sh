@@ -165,12 +165,12 @@ chmod 0700 "${WORK_DIR}"
 KEYCHAIN_PATH="${WORK_DIR}/hydra-sign-$$.keychain-db"
 KEYCHAIN_CREATED=0
 ORIG_KEYCHAINS=()
-HAVE_ORIG_KEYCHAINS=0
+KEYCHAIN_SEARCH_MODIFIED=0
 
 cleanup() {
   local rc=$?
   set +e
-  if [[ "${HAVE_ORIG_KEYCHAINS}" == "1" ]]; then
+  if [[ "${KEYCHAIN_SEARCH_MODIFIED}" == "1" ]]; then
     if [[ "${#ORIG_KEYCHAINS[@]}" -gt 0 ]]; then
       security list-keychains -d user -s "${ORIG_KEYCHAINS[@]}" >/dev/null 2>&1 || true
     else
@@ -225,7 +225,6 @@ while IFS= read -r kc_line; do
     ORIG_KEYCHAINS+=("${kc_trimmed}")
   fi
 done < <(security list-keychains -d user 2>/dev/null || true)
-HAVE_ORIG_KEYCHAINS=1
 
 CERT_P12="${WORK_DIR}/cert.p12"
 decode_base64_to_file "APPLE_CERTIFICATE" "${CERT_P12}"
@@ -249,6 +248,7 @@ security set-key-partition-list \
   -k "${KEYCHAIN_PASS}" \
   "${KEYCHAIN_PATH}" >/dev/null
 
+KEYCHAIN_SEARCH_MODIFIED=1
 if [[ "${#ORIG_KEYCHAINS[@]}" -gt 0 ]]; then
   security list-keychains -d user -s "${KEYCHAIN_PATH}" "${ORIG_KEYCHAINS[@]}"
 else
@@ -259,8 +259,25 @@ fi
 IDENTITY_LIST="$(security find-identity -v -p codesigning "${KEYCHAIN_PATH}" 2>/dev/null || true)"
 IDENTITY=""
 if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
-  if ! printf '%s\n' "${IDENTITY_LIST}" | grep -Fq "${APPLE_SIGNING_IDENTITY}"; then
-    echo "Error: configured APPLE_SIGNING_IDENTITY was not found as a valid codesigning identity in the imported certificate" >&2
+  matched_explicit=0
+  if [[ "${APPLE_SIGNING_IDENTITY}" =~ ^[0-9A-Fa-f]{40}$ ]]; then
+    want_fp="$(printf '%s' "${APPLE_SIGNING_IDENTITY}" | tr '[:lower:]' '[:upper:]')"
+    if printf '%s\n' "${IDENTITY_LIST}" | grep -Eq "^[[:space:]]*[0-9]+\)[[:space:]]+${want_fp}[[:space:]]+\""; then
+      matched_explicit=1
+    fi
+  else
+    while IFS= read -r id_name; do
+      if [[ "${id_name}" == "${APPLE_SIGNING_IDENTITY}" ]]; then
+        matched_explicit=1
+        break
+      fi
+    done < <(
+      printf '%s\n' "${IDENTITY_LIST}" \
+        | sed -nE 's/^[[:space:]]*[0-9]+\)[[:space:]]+[0-9A-Fa-f]{40}[[:space:]]+"([^"]+)"/\1/p'
+    )
+  fi
+  if [[ "${matched_explicit}" -ne 1 ]]; then
+    echo "Error: configured APPLE_SIGNING_IDENTITY was not found as an exact valid codesigning identity in the imported certificate" >&2
     exit 1
   fi
   IDENTITY="${APPLE_SIGNING_IDENTITY}"
@@ -375,7 +392,8 @@ PYEOF
       echo "[macos-sign] Fetching Apple notarization log for submission ${parsed_id}..." >&2
       xcrun notarytool log "${parsed_id}" "${NOTARY_ARGS[@]}" >&2 || true
     elif [[ -s "${json_out}" ]]; then
-      cat "${json_out}" >&2
+      head -c 8192 "${json_out}" >&2
+      printf '\n' >&2
     fi
     exit 1
   fi

@@ -54,6 +54,17 @@ raise "dev-build.yml missing workflow-level concurrency cancel-in-progress=false
   raise "#{pub_job} must guard with !cancelled()" unless cond.include?("!cancelled()")
 end
 
+pub_dev_cond = dev.dig("jobs", "publish-dev", "if").to_s
+raise "publish-dev must NOT block Core Unix publish when build-desktop-darwin fails" if pub_dev_cond.include?("needs.build-desktop-darwin.result")
+pub_dev_steps = dev.dig("jobs", "publish-dev", "steps") || []
+overlay_steps = pub_dev_steps.select { |s| s["name"].to_s.include?("signed Core darwin-arm64") }
+raise "publish-dev missing signed Core darwin-arm64 steps" unless overlay_steps.length == 2
+overlay_steps.each do |st|
+  s_if = st["if"].to_s
+  raise "overlay step '#{st["name"]}' must gate on needs.build-desktop-darwin.result == 'success'" unless s_if.include?("needs.build-desktop-darwin.result == 'success'")
+  raise "overlay step '#{st["name"]}' must gate on signed_core_darwin == 'true'" unless s_if.include?("needs.build-desktop-darwin.outputs.signed_core_darwin == 'true'")
+end
+
 puts "YAML_STRUCT_OK"
 RBEOF
 else
@@ -79,6 +90,18 @@ for pub_job in ("publish-dev", "publish-dev-desktop"):
     cond = str(dev.get("jobs", {}).get(pub_job, {}).get("if", ""))
     assert "needs.test.result == 'skipped'" in cond
     assert "!cancelled()" in cond
+
+pub_dev_cond = str(dev.get("jobs", {}).get("publish-dev", {}).get("if", ""))
+assert "needs.build-desktop-darwin.result" not in pub_dev_cond, "publish-dev must NOT block Core Unix publish when build-desktop-darwin fails"
+overlay_steps = [
+    s for s in (dev.get("jobs", {}).get("publish-dev", {}).get("steps") or [])
+    if "signed Core darwin-arm64" in str(s.get("name", ""))
+]
+assert len(overlay_steps) == 2
+for st in overlay_steps:
+    s_if = str(st.get("if", ""))
+    assert "needs.build-desktop-darwin.result == 'success'" in s_if
+    assert "needs.build-desktop-darwin.outputs.signed_core_darwin == 'true'" in s_if
 
 print("YAML_STRUCT_OK")
 PYEOF
@@ -555,11 +578,52 @@ assert m["artifacts"]["hub-linux-amd64"]["sha256"] == want_linux
 PYEOF
 pass "overlay_signed_core_darwin_checksums_and_manifest_sync"
 
-# 6b. Tampered signed tarball fails closed without mutating release dir.
-printf 'TAMPERED' > "${OV_SIGNED}/hydra-hub-darwin-arm64.tar.gz"
+# 6b. Tampered 2nd signed tarball fails closed in Phase 1 WITHOUT mutating 1st target!
+ORIG_HUB_BYTES="$(cat "${OV_REL}/hydra-hub-darwin-arm64.tar.gz")"
+printf 'NEW-HUB-SHOULD-NOT-LAND' > "${OV_SIGNED}/hydra-hub-darwin-arm64.tar.gz"
+printf 'TAMPERED-AGENT' > "${OV_SIGNED}/hydra-agent-darwin-arm64.tar.gz"
+python3 - "${OV_SIGNED}" <<'PYEOF'
+import hashlib, os, sys
+sd = sys.argv[1]
+hub_sha = hashlib.sha256(open(os.path.join(sd, "hydra-hub-darwin-arm64.tar.gz"), "rb").read()).hexdigest()
+# Keep agent hash stale (mismatched) while hub hash matches -> 2nd artifact fails preflight.
+with open(os.path.join(sd, "checksums-core-darwin-arm64.sha256"), "w", encoding="utf-8") as fh:
+    fh.write(f"{'0' * 64}  hydra-agent-darwin-arm64.tar.gz\n")
+    fh.write(f"{hub_sha}  hydra-hub-darwin-arm64.tar.gz\n")
+PYEOF
 if "${OVERLAY_SCRIPT}" "${OV_SIGNED}" "${OV_REL}" >/dev/null 2>&1; then
-  fail "overlay_signed_core_darwin_rejects_tamper" "expected failure on SHA-256 mismatch"
+  fail "overlay_signed_core_darwin_atomic_preflight" "expected failure on 2nd artifact SHA-256 mismatch"
 fi
-pass "overlay_signed_core_darwin_rejects_tamper"
+[[ "$(cat "${OV_REL}/hydra-hub-darwin-arm64.tar.gz")" == "${ORIG_HUB_BYTES}" ]] \
+  || fail "overlay_signed_core_darwin_atomic_preflight" "1st target tarball was mutated despite 2nd artifact failure!"
+pass "overlay_signed_core_darwin_atomic_preflight"
+
+# 6c. Symlink signed tarball is rejected fail-closed.
+OV_SYM="${TMP_ROOT}/ov-sym"
+mkdir -p "${OV_SYM}"
+printf 'REAL-AGENT' > "${OV_SYM}/hydra-agent-darwin-arm64.tar.gz"
+printf 'OUTSIDE' > "${TMP_ROOT}/outside-hub.tar.gz"
+ln -s "${TMP_ROOT}/outside-hub.tar.gz" "${OV_SYM}/hydra-hub-darwin-arm64.tar.gz"
+python3 - "${OV_SYM}" <<'PYEOF'
+import hashlib, os, sys
+sd = sys.argv[1]
+def h(p): return hashlib.sha256(open(p, "rb").read()).hexdigest()
+with open(os.path.join(sd, "checksums-core-darwin-arm64.sha256"), "w", encoding="utf-8") as fh:
+    fh.write(f"{h(os.path.join(sd, 'hydra-agent-darwin-arm64.tar.gz'))}  hydra-agent-darwin-arm64.tar.gz\n")
+    fh.write(f"{h(os.path.join(sd, 'hydra-hub-darwin-arm64.tar.gz'))}  hydra-hub-darwin-arm64.tar.gz\n")
+PYEOF
+if "${OVERLAY_SCRIPT}" "${OV_SYM}" "${OV_REL}" >/dev/null 2>&1; then
+  fail "overlay_signed_core_darwin_rejects_symlink" "expected failure on symlink signed tarball"
+fi
+pass "overlay_signed_core_darwin_rejects_symlink"
+
+# 6d. Path traversal / non-plain filename in checksums.txt is rejected fail-closed.
+OV_TRAV_REL="${TMP_ROOT}/ov-trav-rel"
+cp -R "${OV_REL}" "${OV_TRAV_REL}"
+printf '%064d  ../escape.tar.gz\n' 0 >> "${OV_TRAV_REL}/checksums.txt"
+if "${OVERLAY_SCRIPT}" "${OV_SIGNED}" "${OV_TRAV_REL}" >/dev/null 2>&1; then
+  fail "overlay_signed_core_darwin_rejects_traversal_filename" "expected failure on traversal filename in checksums.txt"
+fi
+pass "overlay_signed_core_darwin_rejects_traversal_filename"
 
 echo "All ${PASS_COUNT} CI, Dev-Build & macOS signing workflow tests passed."
