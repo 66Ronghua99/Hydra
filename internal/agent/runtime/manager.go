@@ -268,6 +268,9 @@ type Manager struct {
 	interactionResolvedListeners []func(key SessionKey, interactionID string)
 	permissionDecisionListeners  []func(key SessionKey, dec PermissionDecision)
 
+	protectedLookupMu      sync.RWMutex
+	protectedSessionLookup func(agentType, sessionID string) bool
+
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
 	bgWG       sync.WaitGroup
@@ -3857,6 +3860,26 @@ func (m *Manager) EvictIdleSessions(ctx context.Context) int {
 	return len(victims) + lruEvicted
 }
 
+// SetProtectedSessionLookup registers an optional thread-safe predicate indicating
+// sessions that should be kept resident in preference to ordinary idle processes during
+// LRU eviction (e.g. active Workroom Lead sessions). Protected processes are still
+// subject to maxProcs when all resident idle processes are protected (preventing OOM).
+func (m *Manager) SetProtectedSessionLookup(fn func(agentType, sessionID string) bool) {
+	m.protectedLookupMu.Lock()
+	m.protectedSessionLookup = fn
+	m.protectedLookupMu.Unlock()
+}
+
+func (m *Manager) isSessionProtected(agentType, sessionID string) bool {
+	m.protectedLookupMu.RLock()
+	fn := m.protectedSessionLookup
+	m.protectedLookupMu.RUnlock()
+	if fn == nil {
+		return false
+	}
+	return fn(agentType, sessionID)
+}
+
 // EvictLRUProcesses enforces cfg.EffectiveMaxResidentProcs() across all drivers
 // implementing ResidentProcessManager by evicting the least-recently-used idle
 // runtime processes. Active, waiting, cancelling, background-running, in-flight
@@ -3896,6 +3919,7 @@ func (m *Manager) evictLRUProcesses(ctx context.Context, protectKey *SessionKey)
 		rpm         ResidentProcessManager
 		lastActive  time.Time
 		sessionKeys []SessionKey
+		protected   bool
 	}
 	totalResident := 0
 	var idleCandidates []candidate
@@ -3971,7 +3995,25 @@ func (m *Manager) evictLRUProcesses(ctx context.Context, protectKey *SessionKey)
 		return 0
 	}
 
+	// Evaluate protected-session preference outside m.mu to avoid lock nesting with coworker.Manager.
+	m.protectedLookupMu.RLock()
+	protectedFn := m.protectedSessionLookup
+	m.protectedLookupMu.RUnlock()
+	if protectedFn != nil {
+		for i := range filtered {
+			for _, sid := range filtered[i].info.SessionIDs {
+				if protectedFn(filtered[i].info.AgentType, sid) {
+					filtered[i].protected = true
+					break
+				}
+			}
+		}
+	}
+
 	sort.Slice(filtered, func(i, j int) bool {
+		if filtered[i].protected != filtered[j].protected {
+			return !filtered[i].protected
+		}
 		if !filtered[i].lastActive.Equal(filtered[j].lastActive) {
 			return filtered[i].lastActive.Before(filtered[j].lastActive)
 		}

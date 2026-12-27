@@ -622,6 +622,7 @@ func (s *Store) hydrateWorkroomBatch(rooms []protocol.WorkroomSummary, maxMsgIDB
 	memIndex := make(map[memberKey]memRef, n*4)
 	memRows, err := s.db.Query(
 		`SELECT room_id, coworker_id, scope_root, display_name, title, avatar, color,
+		        role_tag, reports_to, room_mandate,
 		        workspace_access_json, session_agent_type, session_id, status,
 		        last_error, consecutive_failures, last_read_msg_id, seen_roster_rev, pending_refresh_summary,
 		        joined_at, last_active_at

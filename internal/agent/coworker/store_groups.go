@@ -15,10 +15,13 @@ import (
 
 // StoredCoworkerGroupMember represents a persisted member reference inside a Work Group.
 type StoredCoworkerGroupMember struct {
-	CoworkerID    string
-	ScopeRoot     string
-	DefaultAccess string
-	SortOrder     int
+	CoworkerID       string
+	ScopeRoot        string
+	DefaultAccess    string
+	RoleTag          string
+	DefaultReportsTo string
+	DefaultMandate   string
+	SortOrder        int
 }
 
 // StoredCoworkerGroup represents a persisted Work Group record in coworkers.db.
@@ -63,6 +66,8 @@ type RosterEventPayload struct {
 	GroupName      string   `json:"group_name,omitempty"`
 	AddedMembers   []string `json:"added_members,omitempty"`
 	RemovedMembers []string `json:"removed_members,omitempty"`
+	UpdatedMembers []string `json:"updated_members,omitempty"`
+	CharterUpdated bool     `json:"charter_updated,omitempty"`
 	LeadCoworkerID string   `json:"lead_coworker_id,omitempty"`
 }
 
@@ -139,6 +144,7 @@ func validateGroupMembers(members []StoredCoworkerGroupMember, defaultLeadID str
 	}
 	seenIDs := make(map[string]struct{}, len(members))
 	out := make([]StoredCoworkerGroupMember, 0, len(members))
+	orgNodes := make([]OrgNode, 0, len(members))
 	for i, m := range members {
 		id := strings.TrimSpace(m.CoworkerID)
 		if err := ValidateCoworkerID(id); err != nil {
@@ -156,10 +162,19 @@ func validateGroupMembers(members []StoredCoworkerGroupMember, defaultLeadID str
 			return nil, err
 		}
 		out = append(out, StoredCoworkerGroupMember{
-			CoworkerID:    id,
-			ScopeRoot:     strings.TrimSpace(m.ScopeRoot),
-			DefaultAccess: access,
-			SortOrder:     i,
+			CoworkerID:       id,
+			ScopeRoot:        strings.TrimSpace(m.ScopeRoot),
+			DefaultAccess:    access,
+			RoleTag:          strings.TrimSpace(m.RoleTag),
+			DefaultReportsTo: strings.TrimSpace(m.DefaultReportsTo),
+			DefaultMandate:   strings.TrimSpace(m.DefaultMandate),
+			SortOrder:        i,
+		})
+		orgNodes = append(orgNodes, OrgNode{
+			ID:        id,
+			RoleTag:   m.RoleTag,
+			ReportsTo: m.DefaultReportsTo,
+			Mandate:   m.DefaultMandate,
 		})
 	}
 	lead := strings.TrimSpace(defaultLeadID)
@@ -170,6 +185,15 @@ func validateGroupMembers(members []StoredCoworkerGroupMember, defaultLeadID str
 		if _, ok := seenIDs[lead]; !ok {
 			return nil, fmt.Errorf("%w: default_lead_id %q must be a member of the group", ErrInvalidInput, lead)
 		}
+	}
+	validatedOrg, err := ValidateOrgTree(orgNodes, lead)
+	if err != nil {
+		return nil, err
+	}
+	for i := range out {
+		out[i].RoleTag = validatedOrg[i].RoleTag
+		out[i].DefaultReportsTo = validatedOrg[i].ReportsTo
+		out[i].DefaultMandate = validatedOrg[i].Mandate
 	}
 	return out, nil
 }
@@ -226,9 +250,9 @@ func (s *Store) CreateCoworkerGroup(g StoredCoworkerGroup) (StoredCoworkerGroup,
 
 	for _, m := range members {
 		if _, err := tx.Exec(
-			`INSERT INTO coworker_group_members (group_id, coworker_id, scope_root, default_access, sort_order)
-			 VALUES (?, ?, ?, ?, ?)`,
-			id, m.CoworkerID, m.ScopeRoot, m.DefaultAccess, m.SortOrder,
+			`INSERT INTO coworker_group_members (group_id, coworker_id, scope_root, default_access, role_tag, default_reports_to, default_mandate, sort_order)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			id, m.CoworkerID, m.ScopeRoot, m.DefaultAccess, m.RoleTag, m.DefaultReportsTo, m.DefaultMandate, m.SortOrder,
 		); err != nil {
 			return StoredCoworkerGroup{}, fmt.Errorf("insert coworker group member: %w", err)
 		}
@@ -272,7 +296,7 @@ func (s *Store) GetCoworkerGroup(groupID string) (StoredCoworkerGroup, error) {
 
 func (s *Store) listGroupMembers(groupID string) ([]StoredCoworkerGroupMember, error) {
 	rows, err := s.db.Query(
-		`SELECT coworker_id, scope_root, default_access, sort_order
+		`SELECT coworker_id, scope_root, default_access, role_tag, default_reports_to, default_mandate, sort_order
 		 FROM coworker_group_members
 		 WHERE group_id = ?
 		 ORDER BY sort_order ASC, coworker_id ASC`,
@@ -285,8 +309,11 @@ func (s *Store) listGroupMembers(groupID string) ([]StoredCoworkerGroupMember, e
 	out := make([]StoredCoworkerGroupMember, 0)
 	for rows.Next() {
 		var m StoredCoworkerGroupMember
-		if err := rows.Scan(&m.CoworkerID, &m.ScopeRoot, &m.DefaultAccess, &m.SortOrder); err != nil {
+		if err := rows.Scan(&m.CoworkerID, &m.ScopeRoot, &m.DefaultAccess, &m.RoleTag, &m.DefaultReportsTo, &m.DefaultMandate, &m.SortOrder); err != nil {
 			return nil, fmt.Errorf("scan coworker group member: %w", err)
+		}
+		if m.RoleTag == "" {
+			m.RoleTag = RoleTagMember
 		}
 		out = append(out, m)
 	}
@@ -334,7 +361,7 @@ func (s *Store) ListCoworkerGroups() ([]StoredCoworkerGroup, error) {
 	}
 
 	mRows, err := s.db.Query(
-		`SELECT group_id, coworker_id, scope_root, default_access, sort_order
+		`SELECT group_id, coworker_id, scope_root, default_access, role_tag, default_reports_to, default_mandate, sort_order
 		 FROM coworker_group_members
 		 ORDER BY group_id ASC, sort_order ASC, coworker_id ASC`,
 	)
@@ -347,8 +374,11 @@ func (s *Store) ListCoworkerGroups() ([]StoredCoworkerGroup, error) {
 			gid string
 			m   StoredCoworkerGroupMember
 		)
-		if err := mRows.Scan(&gid, &m.CoworkerID, &m.ScopeRoot, &m.DefaultAccess, &m.SortOrder); err != nil {
+		if err := mRows.Scan(&gid, &m.CoworkerID, &m.ScopeRoot, &m.DefaultAccess, &m.RoleTag, &m.DefaultReportsTo, &m.DefaultMandate, &m.SortOrder); err != nil {
 			return nil, fmt.Errorf("scan coworker group member: %w", err)
+		}
+		if m.RoleTag == "" {
+			m.RoleTag = RoleTagMember
 		}
 		if idx, ok := idxByID[gid]; ok {
 			groups[idx].Members = append(groups[idx].Members, m)
@@ -388,7 +418,7 @@ func (s *Store) UpdateCoworkerGroup(groupID string, patch GroupPatch) (StoredCow
 
 	curMembers := make([]StoredCoworkerGroupMember, 0)
 	mRows, err := tx.Query(
-		`SELECT coworker_id, scope_root, default_access, sort_order
+		`SELECT coworker_id, scope_root, default_access, role_tag, default_reports_to, default_mandate, sort_order
 		 FROM coworker_group_members WHERE group_id = ?
 		 ORDER BY sort_order ASC, coworker_id ASC`,
 		id,
@@ -398,7 +428,7 @@ func (s *Store) UpdateCoworkerGroup(groupID string, patch GroupPatch) (StoredCow
 	}
 	for mRows.Next() {
 		var m StoredCoworkerGroupMember
-		if err := mRows.Scan(&m.CoworkerID, &m.ScopeRoot, &m.DefaultAccess, &m.SortOrder); err != nil {
+		if err := mRows.Scan(&m.CoworkerID, &m.ScopeRoot, &m.DefaultAccess, &m.RoleTag, &m.DefaultReportsTo, &m.DefaultMandate, &m.SortOrder); err != nil {
 			_ = mRows.Close()
 			return StoredCoworkerGroup{}, err
 		}
@@ -450,6 +480,26 @@ func (s *Store) UpdateCoworkerGroup(groupID string, patch GroupPatch) (StoredCow
 		}
 	}
 
+	if patch.Members == nil && patch.DefaultLeadID != nil && nextLead != cur.DefaultLeadID {
+		nodes := make([]OrgNode, len(nextMembers))
+		for i, m := range nextMembers {
+			nodes[i] = OrgNode{
+				ID:        m.CoworkerID,
+				RoleTag:   m.RoleTag,
+				ReportsTo: m.DefaultReportsTo,
+				Mandate:   m.DefaultMandate,
+			}
+		}
+		rebalanced, _ := RebalanceOnLeadChange(nodes, cur.DefaultLeadID, nextLead)
+		updatedNext := make([]StoredCoworkerGroupMember, len(nextMembers))
+		copy(updatedNext, nextMembers)
+		for i := range updatedNext {
+			updatedNext[i].RoleTag = rebalanced[i].RoleTag
+			updatedNext[i].DefaultReportsTo = rebalanced[i].ReportsTo
+		}
+		nextMembers = updatedNext
+	}
+
 	validatedMembers, err := validateGroupMembers(nextMembers, nextLead)
 	if err != nil {
 		return StoredCoworkerGroup{}, err
@@ -466,15 +516,15 @@ func (s *Store) UpdateCoworkerGroup(groupID string, patch GroupPatch) (StoredCow
 		return StoredCoworkerGroup{}, fmt.Errorf("update coworker group: %w", err)
 	}
 
-	if patch.Members != nil {
+	if patch.Members != nil || (patch.DefaultLeadID != nil && nextLead != cur.DefaultLeadID) {
 		if _, err := tx.Exec(`DELETE FROM coworker_group_members WHERE group_id = ?`, id); err != nil {
 			return StoredCoworkerGroup{}, fmt.Errorf("clear group members: %w", err)
 		}
 		for _, m := range validatedMembers {
 			if _, err := tx.Exec(
-				`INSERT INTO coworker_group_members (group_id, coworker_id, scope_root, default_access, sort_order)
-				 VALUES (?, ?, ?, ?, ?)`,
-				id, m.CoworkerID, m.ScopeRoot, m.DefaultAccess, m.SortOrder,
+				`INSERT INTO coworker_group_members (group_id, coworker_id, scope_root, default_access, role_tag, default_reports_to, default_mandate, sort_order)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+				id, m.CoworkerID, m.ScopeRoot, m.DefaultAccess, m.RoleTag, m.DefaultReportsTo, m.DefaultMandate, m.SortOrder,
 			); err != nil {
 				return StoredCoworkerGroup{}, fmt.Errorf("reinsert group member: %w", err)
 			}

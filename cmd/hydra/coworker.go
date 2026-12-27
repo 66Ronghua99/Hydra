@@ -1520,6 +1520,9 @@ func (c *coworkerClient) cmdRoster(args []string) error {
 			CoworkerID    string `json:"coworker_id"`
 			DisplayName   string `json:"display_name"`
 			Title         string `json:"title"`
+			RoleTag       string `json:"role_tag"`
+			ReportsTo     string `json:"reports_to"`
+			RoomMandate   string `json:"room_mandate"`
 			Status        string `json:"status"`
 			IsLead        bool   `json:"is_lead"`
 			AccessSummary string `json:"access_summary"`
@@ -1533,16 +1536,25 @@ func (c *coworkerClient) cmdRoster(args []string) error {
 		fmt.Fprintf(c.stdout, "Lead: @%s\n", resp.LeadCoworkerID)
 	}
 	for _, m := range resp.Members {
-		leadMark := ""
+		roleMark := ""
 		if m.IsLead {
-			leadMark = " ★ Lead"
+			roleMark = " ★ Lead"
+		} else if rt := strings.TrimSpace(m.RoleTag); rt != "" && rt != "member" {
+			roleMark = fmt.Sprintf(" [%s]", rt)
+		}
+		repMark := ""
+		if rep := strings.TrimSpace(m.ReportsTo); rep != "" {
+			repMark = fmt.Sprintf(" -> @%s", rep)
 		}
 		titlePart := ""
 		if strings.TrimSpace(m.Title) != "" {
 			titlePart = fmt.Sprintf(" (%s)", strings.TrimSpace(m.Title))
 		}
-		fmt.Fprintf(c.stdout, "- @%s — %s%s%s [%s] access: %s\n",
-			m.CoworkerID, m.DisplayName, titlePart, leadMark, m.Status, m.AccessSummary)
+		fmt.Fprintf(c.stdout, "- @%s — %s%s%s%s [%s] access: %s\n",
+			m.CoworkerID, m.DisplayName, titlePart, roleMark, repMark, m.Status, m.AccessSummary)
+		if mandate := strings.TrimSpace(m.RoomMandate); mandate != "" {
+			fmt.Fprintf(c.stdout, "  mandate: %s\n", mandate)
+		}
 	}
 	if strings.TrimSpace(resp.Charter) != "" {
 		fmt.Fprintf(c.stdout, "\nCharter:\n%s\n", strings.TrimSpace(resp.Charter))

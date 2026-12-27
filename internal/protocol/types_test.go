@@ -2546,6 +2546,7 @@ func TestCoworkerWorkGroupsProtocolContracts(t *testing.T) {
 		{"ActionImportGroupToWorkroom", ActionImportGroupToWorkroom, "import_group_to_workroom"},
 		{"ActionSyncWorkroomGroup", ActionSyncWorkroomGroup, "sync_workroom_group"},
 		{"ActionUpdateWorkroomGroupLink", ActionUpdateWorkroomGroupLink, "update_workroom_group_link"},
+		{"ActionUpdateWorkroomOrg", ActionUpdateWorkroomOrg, "update_workroom_org"},
 	}
 	for _, tc := range writeActions {
 		if tc.val != tc.want {
@@ -2615,5 +2616,36 @@ func TestCoworkerWorkGroupsProtocolContracts(t *testing.T) {
 	wantSync := `{"action":"sync_workroom_group","issued_at":1796221401,"machine_id":"m-01","nonce":"nonce-sync-1","payload":{"apply_removals":true,"group_id":"dev-core","notify_lead":true,"room_id":"rm-01"},"req_id":"req-sync-1"}`
 	if string(canonSync) != wantSync {
 		t.Fatalf("canonical sync_workroom_group mismatch:\ngot:  %s\nwant: %s", string(canonSync), wantSync)
+	}
+
+	subRole := "sub_lead"
+	repTo := "xqc"
+	mandate := "Own backend API"
+	charter := "Ship Phase B cleanly"
+	rawOrg, err := json.Marshal(UpdateWorkroomOrgRequest{
+		RoomID:  "rm-01",
+		Charter: &charter,
+		Members: []WorkroomMemberOrgPatch{
+			{CoworkerID: "swarm", RoleTag: &subRole, ReportsTo: &repTo, RoomMandate: &mandate},
+		},
+		NotifyLeadDoubleCheck: true,
+	})
+	if err != nil {
+		t.Fatalf("marshal UpdateWorkroomOrgRequest: %v", err)
+	}
+	canonOrg, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-org-1",
+		MachineID: "m-01",
+		Action:    ActionUpdateWorkroomOrg,
+		IssuedAt:  1796221402,
+		Nonce:     "nonce-org-1",
+		Payload:   rawOrg,
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(update_workroom_org): %v", err)
+	}
+	wantOrg := `{"action":"update_workroom_org","issued_at":1796221402,"machine_id":"m-01","nonce":"nonce-org-1","payload":{"charter":"Ship Phase B cleanly","members":[{"coworker_id":"swarm","reports_to":"xqc","role_tag":"sub_lead","room_mandate":"Own backend API"}],"notify_lead_double_check":true,"room_id":"rm-01"},"req_id":"req-org-1"}`
+	if string(canonOrg) != wantOrg {
+		t.Fatalf("canonical update_workroom_org mismatch:\ngot:  %s\nwant: %s", string(canonOrg), wantOrg)
 	}
 }

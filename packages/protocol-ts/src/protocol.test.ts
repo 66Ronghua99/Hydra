@@ -129,6 +129,9 @@ import {
   ActionUpdateTaskGroup,
   ActionUpdateWorkroom,
   ActionUpdateWorkroomMemory,
+  ActionUpdateWorkroomOrg,
+  type UpdateWorkroomOrgRequest,
+  type WorkroomMemberOrgPatch,
   AskKindRuntimeInteraction,
   ErrUpdateInProgress,
   EventCLIAccountUpdated,
@@ -4584,5 +4587,42 @@ describe("PR-F2 protocol-ts NDJSON cursor & persistent IDB cache", () => {
     expect(grp.id).toBe("dev-core");
     expect(linked.out_of_sync).toBe(true);
     expect(report.added).toEqual(["swarm"]);
+
+    // Phase B: update_workroom_org canonical JSON & Ed25519 signing parity with Go
+    expect(ActionUpdateWorkroomOrg).toBe("update_workroom_org");
+    const orgPatch: WorkroomMemberOrgPatch = {
+      coworker_id: "swarm",
+      role_tag: "sub_lead",
+      reports_to: "xqc",
+      room_mandate: "Own backend API",
+    };
+    const orgPayload: UpdateWorkroomOrgRequest = {
+      room_id: "rm-01",
+      charter: "Ship Phase B cleanly",
+      members: [orgPatch],
+      notify_lead_double_check: true,
+    };
+    const canonOrg = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-org-1",
+        machine_id: "m-01",
+        action: ActionUpdateWorkroomOrg,
+        issued_at: 1796221402,
+        nonce: "nonce-org-1",
+        payload: orgPayload,
+      })
+    );
+    expect(canonOrg).toBe(
+      '{"action":"update_workroom_org","issued_at":1796221402,"machine_id":"m-01","nonce":"nonce-org-1","payload":{"charter":"Ship Phase B cleanly","members":[{"coworker_id":"swarm","reports_to":"xqc","role_tag":"sub_lead","room_mandate":"Own backend API"}],"notify_lead_double_check":true,"room_id":"rm-01"},"req_id":"req-org-1"}'
+    );
+    const orgEnv = await vm.signWriteEnvelope("m-01", ActionUpdateWorkroomOrg, orgPayload);
+    const { owner_sig: orgSig, ...orgUnsigned } = orgEnv;
+    const orgValid = await crypto.subtle.verify(
+      { name: "Ed25519" },
+      pubKey,
+      base64ToUint8Array(orgSig),
+      new Uint8Array(canonicalWriteBytes(orgUnsigned))
+    );
+    expect(orgValid).toBe(true);
   });
 });

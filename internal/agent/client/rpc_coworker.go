@@ -73,6 +73,7 @@ type CoworkerService interface {
 	ImportGroupToWorkroom(ctx context.Context, req protocol.ImportGroupToWorkroomRequest) (*protocol.ImportGroupToWorkroomResponse, error)
 	SyncWorkroomGroup(ctx context.Context, req protocol.SyncWorkroomGroupRequest) (*protocol.SyncWorkroomGroupResponse, error)
 	UpdateWorkroomGroupLink(ctx context.Context, req protocol.UpdateWorkroomGroupLinkRequest) (*protocol.UpdateWorkroomGroupLinkResponse, error)
+	UpdateWorkroomOrg(ctx context.Context, req protocol.UpdateWorkroomOrgRequest) (*protocol.UpdateWorkroomOrgResponse, error)
 }
 
 // Compile-time check that *coworker.Manager implements CoworkerService.

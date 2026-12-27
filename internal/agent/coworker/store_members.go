@@ -76,6 +76,23 @@ func insertMemberTx(tx *sql.Tx, roomID string, m protocol.WorkroomMember, now in
 	if err != nil {
 		return fmt.Errorf("marshal workspace_access: %w", err)
 	}
+	roleTag, err := NormalizeRoleTag(m.RoleTag)
+	if err != nil {
+		return err
+	}
+	reportsTo := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(m.ReportsTo), "@"))
+	if reportsTo != "" {
+		if err := ValidateCoworkerID(reportsTo); err != nil {
+			return fmt.Errorf("%w: invalid reports_to %q", ErrInvalidInput, m.ReportsTo)
+		}
+		if reportsTo == m.CoworkerID {
+			return fmt.Errorf("%w: member %q cannot report to self", ErrInvalidInput, m.CoworkerID)
+		}
+	}
+	mandate, err := ValidateRoomMandate(m.RoomMandate)
+	if err != nil {
+		return err
+	}
 	joinedAt := m.JoinedAt
 	if joinedAt == 0 {
 		joinedAt = now
@@ -83,11 +100,13 @@ func insertMemberTx(tx *sql.Tx, roomID string, m protocol.WorkroomMember, now in
 	_, err = tx.Exec(
 		`INSERT INTO workroom_members (
 			room_id, coworker_id, scope_root, display_name, title, avatar, color,
+			role_tag, reports_to, room_mandate,
 			workspace_access_json, session_agent_type, session_id, status,
 			last_error, consecutive_failures, last_read_msg_id, seen_roster_rev, pending_refresh_summary,
 			joined_at, last_active_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		roomID, m.CoworkerID, m.ScopeRoot, displayName, m.Title, m.Avatar, m.Color,
+		roleTag, reportsTo, mandate,
 		string(accessJSON), m.SessionAgentType, m.SessionID, status,
 		m.LastError, m.ConsecutiveFailures, m.LastReadMsgID, m.SeenRosterRev, m.PendingRefreshSummary,
 		joinedAt, m.LastActiveAt,
@@ -114,6 +133,7 @@ func (s *Store) GetWorkroomMember(roomID, coworkerID string) (protocol.WorkroomM
 	}
 	row := s.db.QueryRow(
 		`SELECT room_id, coworker_id, scope_root, display_name, title, avatar, color,
+		        role_tag, reports_to, room_mandate,
 		        workspace_access_json, session_agent_type, session_id, status,
 		        last_error, consecutive_failures, last_read_msg_id, seen_roster_rev, pending_refresh_summary,
 		        joined_at, last_active_at
@@ -163,6 +183,35 @@ func (s *Store) UpdateWorkroomMember(roomID, coworkerID string, patch MemberPatc
 	if patch.Color != nil {
 		setClauses = append(setClauses, "color = ?")
 		args = append(args, strings.TrimSpace(*patch.Color))
+	}
+	if patch.RoleTag != nil {
+		rt, err := NormalizeRoleTag(*patch.RoleTag)
+		if err != nil {
+			return protocol.WorkroomMember{}, err
+		}
+		setClauses = append(setClauses, "role_tag = ?")
+		args = append(args, rt)
+	}
+	if patch.ReportsTo != nil {
+		rep := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(*patch.ReportsTo), "@"))
+		if rep != "" {
+			if err := ValidateCoworkerID(rep); err != nil {
+				return protocol.WorkroomMember{}, err
+			}
+			if rep == coworkerID {
+				return protocol.WorkroomMember{}, fmt.Errorf("%w: member %q cannot report to self", ErrInvalidInput, coworkerID)
+			}
+		}
+		setClauses = append(setClauses, "reports_to = ?")
+		args = append(args, rep)
+	}
+	if patch.RoomMandate != nil {
+		mandate, err := ValidateRoomMandate(*patch.RoomMandate)
+		if err != nil {
+			return protocol.WorkroomMember{}, err
+		}
+		setClauses = append(setClauses, "room_mandate = ?")
+		args = append(args, mandate)
 	}
 	if patch.WorkspaceAccess != nil {
 		for mountID, access := range *patch.WorkspaceAccess {
@@ -231,12 +280,87 @@ func (s *Store) UpdateWorkroomMember(roomID, coworkerID string, patch MemberPatc
 	return s.GetWorkroomMember(roomID, coworkerID)
 }
 
-// RemoveWorkroomMember removes a Coworker from a Workroom (and clears lead_coworker_id if they were lead).
+// RemoveWorkroomMember removes a Coworker from a Workroom, atomically re-attaching
+// any subordinates to the removed member's manager (or top Lead) in the same transaction.
 func (s *Store) RemoveWorkroomMember(roomID, coworkerID string) error {
+	_, err := s.RemoveWorkroomMemberWithReattach(roomID, coworkerID)
+	return err
+}
+
+// RemoveWorkroomMemberWithReattach removes coworkerID from roomID and atomically re-attaches
+// all subordinates in the same transaction, returning IDs of re-attached members.
+func (s *Store) RemoveWorkroomMemberWithReattach(roomID, coworkerID string) ([]string, error) {
 	if err := ValidateRoomID(roomID); err != nil {
-		return err
+		return nil, err
 	}
 	if err := ValidateCoworkerID(coworkerID); err != nil {
+		return nil, err
+	}
+	now := time.Now().Unix()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var topLead string
+	if err := tx.QueryRow(`SELECT lead_coworker_id FROM workrooms WHERE id = ?`, roomID).Scan(&topLead); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("%w: workroom %q", ErrNotFound, roomID)
+		}
+		return nil, fmt.Errorf("load workroom lead before member removal: %w", err)
+	}
+
+	rows, err := tx.Query(`SELECT coworker_id, role_tag, reports_to, room_mandate FROM workroom_members WHERE room_id = ?`, roomID)
+	if err != nil {
+		return nil, fmt.Errorf("load members for reattach: %w", err)
+	}
+	nodes := make([]OrgNode, 0)
+	for rows.Next() {
+		var n OrgNode
+		if err := rows.Scan(&n.ID, &n.RoleTag, &n.ReportsTo, &n.Mandate); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		nodes = append(nodes, n)
+	}
+	_ = rows.Close()
+
+	res, err := tx.Exec(`DELETE FROM workroom_members WHERE room_id = ? AND coworker_id = ?`, roomID, coworkerID)
+	if err != nil {
+		return nil, fmt.Errorf("delete workroom member: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return nil, fmt.Errorf("%w: member %q in workroom %q", ErrNotFound, coworkerID, roomID)
+	}
+
+	remaining, reattached := ReattachOnMemberRemoval(nodes, coworkerID, topLead)
+	for _, rem := range remaining {
+		if _, err := tx.Exec(
+			`UPDATE workroom_members SET role_tag = ?, reports_to = ? WHERE room_id = ? AND coworker_id = ?`,
+			rem.RoleTag, rem.ReportsTo, roomID, rem.ID,
+		); err != nil {
+			return nil, fmt.Errorf("reattach subordinate %q: %w", rem.ID, err)
+		}
+	}
+
+	if _, err := tx.Exec(
+		`UPDATE workrooms SET lead_coworker_id = CASE WHEN lead_coworker_id = ? THEN '' ELSE lead_coworker_id END, updated_at = ? WHERE id = ?`,
+		coworkerID, now, roomID,
+	); err != nil {
+		return nil, fmt.Errorf("update workroom after member removal: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return reattached, nil
+}
+
+// ApplyWorkroomOrgTx atomically updates lead_coworker_id, charter, and member org fields
+// in a single SQLite transaction. Callers must validate nodes via ValidateOrgTree first.
+func (s *Store) ApplyWorkroomOrgTx(roomID, leadCoworkerID, charter string, nodes []OrgNode) error {
+	if err := ValidateRoomID(roomID); err != nil {
 		return err
 	}
 	now := time.Now().Unix()
@@ -246,19 +370,23 @@ func (s *Store) RemoveWorkroomMember(roomID, coworkerID string) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	res, err := tx.Exec(`DELETE FROM workroom_members WHERE room_id = ? AND coworker_id = ?`, roomID, coworkerID)
+	res, err := tx.Exec(
+		`UPDATE workrooms SET lead_coworker_id = ?, charter = ?, updated_at = ? WHERE id = ?`,
+		strings.TrimSpace(leadCoworkerID), charter, now, roomID,
+	)
 	if err != nil {
-		return fmt.Errorf("delete workroom member: %w", err)
+		return fmt.Errorf("update workroom org header: %w", err)
 	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return fmt.Errorf("%w: member %q in workroom %q", ErrNotFound, coworkerID, roomID)
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("%w: workroom %q", ErrNotFound, roomID)
 	}
-	if _, err := tx.Exec(
-		`UPDATE workrooms SET lead_coworker_id = CASE WHEN lead_coworker_id = ? THEN '' ELSE lead_coworker_id END, updated_at = ? WHERE id = ?`,
-		coworkerID, now, roomID,
-	); err != nil {
-		return fmt.Errorf("update workroom after member removal: %w", err)
+	for _, node := range nodes {
+		if _, err := tx.Exec(
+			`UPDATE workroom_members SET role_tag = ?, reports_to = ?, room_mandate = ? WHERE room_id = ? AND coworker_id = ?`,
+			node.RoleTag, node.ReportsTo, node.Mandate, roomID, node.ID,
+		); err != nil {
+			return fmt.Errorf("update member org %q: %w", node.ID, err)
+		}
 	}
 	return tx.Commit()
 }
@@ -553,11 +681,15 @@ func scanWorkroomMember(sc rowScanner) (protocol.WorkroomMember, error) {
 	)
 	if err := sc.Scan(
 		&m.RoomID, &m.CoworkerID, &m.ScopeRoot, &m.DisplayName, &m.Title, &m.Avatar, &m.Color,
+		&m.RoleTag, &m.ReportsTo, &m.RoomMandate,
 		&accessJSON, &m.SessionAgentType, &m.SessionID, &m.Status,
 		&m.LastError, &m.ConsecutiveFailures, &m.LastReadMsgID, &m.SeenRosterRev, &m.PendingRefreshSummary,
 		&m.JoinedAt, &m.LastActiveAt,
 	); err != nil {
 		return protocol.WorkroomMember{}, err
+	}
+	if m.RoleTag == "" {
+		m.RoleTag = RoleTagMember
 	}
 	if accessJSON != "" && accessJSON != "{}" {
 		if err := json.Unmarshal([]byte(accessJSON), &m.WorkspaceAccess); err != nil {

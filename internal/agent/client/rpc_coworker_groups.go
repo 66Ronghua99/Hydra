@@ -199,6 +199,29 @@ func (tc *TunnelClient) dispatchCoworkerGroupsWrite(ctx context.Context, env pro
 		)
 		return resp, nil, true
 
+	case protocol.ActionUpdateWorkroomOrg:
+		cw, rpcErr := tc.requireCoworkerWriteService(env.Action)
+		if rpcErr != nil {
+			return nil, rpcErr, true
+		}
+		req, rpcErr := unmarshalCoworkerWritePayload[protocol.UpdateWorkroomOrgRequest](tc, env)
+		if rpcErr != nil {
+			return nil, rpcErr, true
+		}
+		if strings.TrimSpace(req.RoomID) == "" {
+			return tc.coworkerWriteBadRequest(env.Action, "missing_room_id", "room_id is required")
+		}
+		resp, err := cw.UpdateWorkroomOrg(ctx, req)
+		if err != nil {
+			return tc.coworkerWriteError(env.Action, fmt.Sprintf("room=%s", strings.TrimSpace(req.RoomID)), err)
+		}
+		tc.guard.RecordAudit(
+			env.Action,
+			"ok",
+			fmt.Sprintf("room=%s members=%d notify_lead=%t", resp.Workroom.ID, len(req.Members), req.NotifyLeadDoubleCheck),
+		)
+		return resp, nil, true
+
 	default:
 		return nil, nil, false
 	}

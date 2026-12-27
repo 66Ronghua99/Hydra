@@ -66,6 +66,7 @@ export const ActionDeleteCoworkerGroup = "delete_coworker_group" as const;
 export const ActionImportGroupToWorkroom = "import_group_to_workroom" as const;
 export const ActionSyncWorkroomGroup = "sync_workroom_group" as const;
 export const ActionUpdateWorkroomGroupLink = "update_workroom_group_link" as const;
+export const ActionUpdateWorkroomOrg = "update_workroom_org" as const;
 
 // WebSocket event constants
 export const EventCoworkerRosterUpdated = "coworker.roster_updated" as const;
@@ -171,6 +172,8 @@ export interface WorkroomMemberContextHealth {
   context_window_tokens?: number;
 }
 
+export type WorkroomMemberRoleTag = "lead" | "sub_lead" | "assistant" | "member";
+
 export interface WorkroomMember {
   room_id: string;
   coworker_id: string;
@@ -179,6 +182,9 @@ export interface WorkroomMember {
   title?: string;
   avatar?: string;
   color?: string;
+  role_tag?: WorkroomMemberRoleTag;
+  reports_to?: string;
+  room_mandate?: string;
   workspace_access?: Record<string, "rw" | "ro">;
   session_agent_type?: string;
   session_id?: string;
@@ -248,7 +254,8 @@ export type WorkroomRosterEventKind =
   | "member_left"
   | "group_imported"
   | "group_synced"
-  | "lead_changed";
+  | "lead_changed"
+  | "org_updated";
 
 export interface WorkroomMessageMeta {
   schedule_id?: string;
@@ -262,6 +269,8 @@ export interface WorkroomMessageMeta {
   group_name?: string;
   added_members?: string[];
   removed_members?: string[];
+  updated_members?: string[];
+  charter_updated?: boolean;
   lead_coworker_id?: string;
 }
 
@@ -458,6 +467,9 @@ export interface WorkroomMemberSpec {
   coworker_id: string;
   scope_root?: string;
   workspace_access?: Record<string, "rw" | "ro">;
+  role_tag?: WorkroomMemberRoleTag;
+  reports_to?: string;
+  room_mandate?: string;
 }
 
 export interface CreateWorkroomRequest {
@@ -549,6 +561,9 @@ export interface InviteWorkroomMemberRequest {
   coworker_id: string;
   scope_root?: string;
   workspace_access?: Record<string, "rw" | "ro">;
+  role_tag?: WorkroomMemberRoleTag;
+  reports_to?: string;
+  room_mandate?: string;
   set_as_lead?: boolean;
   notify_lead?: boolean;
 }
@@ -1029,12 +1044,18 @@ export interface CoworkerGroupMemberSpec {
   coworker_id: string;
   scope_root?: string;
   default_access?: "ro" | "rw";
+  role_tag?: WorkroomMemberRoleTag;
+  default_reports_to?: string;
+  default_mandate?: string;
 }
 
 export interface CoworkerGroupMemberView {
   coworker_id: string;
   scope_root?: string;
   default_access: "ro" | "rw";
+  role_tag?: WorkroomMemberRoleTag;
+  default_reports_to?: string;
+  default_mandate?: string;
   sort_order: number;
   display_name?: string;
   title?: string;
@@ -1203,4 +1224,24 @@ export interface UpdateWorkroomGroupLinkResponse {
 export interface CoworkerGroupsUpdatedEvent {
   machine_id: string;
   groups: CoworkerGroup[];
+}
+
+export interface WorkroomMemberOrgPatch {
+  coworker_id: string;
+  role_tag?: WorkroomMemberRoleTag;
+  reports_to?: string;
+  room_mandate?: string;
+}
+
+export interface UpdateWorkroomOrgRequest {
+  room_id: string;
+  lead_coworker_id?: string;
+  charter?: string;
+  members?: WorkroomMemberOrgPatch[];
+  notify_lead_double_check?: boolean;
+}
+
+export interface UpdateWorkroomOrgResponse {
+  ok: boolean;
+  workroom: WorkroomSummary;
 }

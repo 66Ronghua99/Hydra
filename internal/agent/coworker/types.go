@@ -67,9 +67,19 @@ const (
 	MaxMembersPerWorkroom      = 16
 	MaxGroupNameRunes          = 64
 	MaxGroupDescriptionBytes   = 512
-	MaxGroupCharterBytes       = 4 * 1024
-	MaxRosterEventsPerWorkroom = 32
-	MaxRosterDeltaBytes        = 1024
+	MaxGroupCharterBytes            = 4 * 1024
+	MaxRoomMandateBytes             = 1024
+	MaxOrgDepth                     = 3
+	MaxInlineRosterBytes            = 3 * 1024
+	DefaultMaxConcurrentMemberTurns = 6
+	MaxConcurrentMemberTurnsLimit   = 16
+	MaxRosterEventsPerWorkroom      = 32
+	MaxRosterDeltaBytes             = 1024
+
+	RoleTagLead      = "lead"
+	RoleTagSubLead   = "sub_lead"
+	RoleTagAssistant = "assistant"
+	RoleTagMember    = "member"
 
 	GroupSyncModeManual = "manual"
 	GroupSyncModeAuto   = "auto"
@@ -79,6 +89,7 @@ const (
 	RosterEventKindGroupImported = "group_imported"
 	RosterEventKindGroupSynced   = "group_synced"
 	RosterEventKindLeadChanged   = "lead_changed"
+	RosterEventKindOrgUpdated    = "org_updated"
 
 	MessageKindMessage        = "message"
 	MessageKindHandoff        = "handoff"

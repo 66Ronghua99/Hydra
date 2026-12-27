@@ -463,3 +463,80 @@ func TestEvictLRUProcesses_ConcurrentSendPromptAndOpenSessionNoRaceOrZombie(t *t
 	}
 	mgr.mu.Unlock()
 }
+
+func TestEvictLRUProcesses_ProtectedLeadPreferenceAndCap(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	drv := newFakeResidentDriver("agy")
+	cfg := &config.Config{
+		MachineID:        "m-lru-lead",
+		EnabledCLIs:      []string{"agy"},
+		MaxResidentProcs: 2,
+	}
+	mgr := NewManager(cfg, nil, []Driver{drv}, ManagerCallbacks{})
+	defer mgr.Shutdown(context.Background())
+
+	addIdleProc := func(procKey, sid string, lastUsed time.Time) {
+		drv.procMu.Lock()
+		drv.procs[procKey] = &fakeResidentProc{
+			info: ResidentProcessInfo{
+				AgentType:  "agy",
+				ProcKey:    procKey,
+				SessionIDs: []string{sid},
+				LastUsedAt: lastUsed,
+			},
+			autoApproveTools: true,
+		}
+		drv.procMu.Unlock()
+
+		key := SessionKey{AgentType: "agy", SessionID: sid}
+		mgr.mu.Lock()
+		mgr.sessions[key] = &managedSession{
+			key:          key,
+			projectPath:  "/proj",
+			status:       "idle",
+			pending:      make(map[string]protocol.PendingInteraction),
+			resolving:    make(map[string]bool),
+			lastActiveAt: lastUsed,
+		}
+		mgr.mu.Unlock()
+	}
+
+	// Register 4 idle procs:
+	// - proc-lead-1: OLDEST timestamp (t+1s), protected active Room Lead
+	// - proc-lead-2: t+2s, protected active Room Lead
+	// - proc-member-a: t+10s, unprotected ordinary member
+	// - proc-member-b: NEWEST timestamp (t+20s), unprotected ordinary member
+	addIdleProc("proc-lead-1", "s-lead-1", now.Add(1*time.Second))
+	addIdleProc("proc-lead-2", "s-lead-2", now.Add(2*time.Second))
+	addIdleProc("proc-member-a", "s-mem-a", now.Add(10*time.Second))
+	addIdleProc("proc-member-b", "s-mem-b", now.Add(20*time.Second))
+
+	mgr.SetProtectedSessionLookup(func(agentType, sessionID string) bool {
+		return agentType == "agy" && (sessionID == "s-lead-1" || sessionID == "s-lead-2")
+	})
+
+	// MaxResidentProcs=2: MUST evict both unprotected members (even though newer!),
+	// preserving both active Room Lead processes!
+	if evicted := mgr.EvictLRUProcesses(context.Background()); evicted != 2 {
+		t.Fatalf("expected 2 evictions (both unprotected members), got %d", evicted)
+	}
+	drv.procMu.Lock()
+	evicted := append([]string(nil), drv.evictedKeys...)
+	drv.procMu.Unlock()
+	if len(evicted) != 2 || evicted[0] != "proc-member-a" || evicted[1] != "proc-member-b" {
+		t.Fatalf("expected unprotected members evicted in LRU order [proc-member-a proc-member-b], got %v", evicted)
+	}
+	if !mgr.HasLiveSession("agy", "s-lead-1") || !mgr.HasLiveSession("agy", "s-lead-2") {
+		t.Fatalf("expected both protected Lead sessions to remain resident")
+	}
+
+	// Lower MaxResidentProcs=1 when ONLY protected Lead sessions remain:
+	// MUST still respect maxProcs to prevent OOM, evicting the oldest protected Lead (proc-lead-1).
+	cfg.MaxResidentProcs = 1
+	if evicted := mgr.EvictLRUProcesses(context.Background()); evicted != 1 {
+		t.Fatalf("expected 1 eviction when all remaining procs are protected and exceed maxProcs, got %d", evicted)
+	}
+	if mgr.HasLiveSession("agy", "s-lead-1") || !mgr.HasLiveSession("agy", "s-lead-2") {
+		t.Fatalf("expected oldest protected proc-lead-1 evicted and newer proc-lead-2 retained")
+	}
+}

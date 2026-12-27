@@ -224,6 +224,7 @@ const (
 	ActionImportGroupToWorkroom           = "import_group_to_workroom"
 	ActionSyncWorkroomGroup               = "sync_workroom_group"
 	ActionUpdateWorkroomGroupLink         = "update_workroom_group_link"
+	ActionUpdateWorkroomOrg               = "update_workroom_org"
 
 	// Coworkers & Workrooms ephemeral live events
 	EventCoworkerRosterUpdated       = "coworker.roster_updated"
@@ -799,6 +800,7 @@ func IsControlWriteAction(action string) bool {
 		ActionImportGroupToWorkroom,
 		ActionSyncWorkroomGroup,
 		ActionUpdateWorkroomGroupLink,
+		ActionUpdateWorkroomOrg,
 		ActionDeleteWorkroomSchedule,
 		ActionTriggerWorkroomSchedule,
 		ActionDeleteCoworkerSkill,
