@@ -25,6 +25,7 @@ import type {
   GetMachineConfigResponse,
   HydraClient,
   MachineAPIKeyItem,
+  MachineCLIItemStatus,
   MachineInfo,
 } from "@hydra/protocol";
 import type { AccountsSubTab } from "./accounts/AccountsSettingsSection.js";
@@ -34,12 +35,14 @@ import {
   MachineCLIAuthHintRow,
   MachineCLIEnvSummaryBar,
   MachineCLIInstallCardSection,
+  MajorCLIUpdateConfirmDialog,
 } from "./MachineCLIInstallControls.js";
 import {
   findCLIStatusItem,
   formatCLIVersionBadge,
   getJobForCLI,
   shouldOfferPostInstallEnable,
+  type BatchCLIUpdateState,
 } from "./machineCliHelpers.js";
 import {
   MACHINE_CLI_LABELS,
@@ -396,6 +399,8 @@ interface MachineCLIEnginesPanelProps {
   apiKeys?: ReadonlyArray<MachineAPIKeyItem> | null;
   activeClaudeProviderName?: string | null;
   cliActionError?: string;
+  checkingUpdates?: boolean;
+  batchUpdate?: BatchCLIUpdateState | null;
   startingInstall?: boolean;
   cancellingJob?: boolean;
   quickEnablingCli?: string | null;
@@ -406,6 +411,10 @@ interface MachineCLIEnginesPanelProps {
   isReadOnly: boolean;
   saving: boolean;
   onRescan: () => void;
+  onCheckUpdates?: () => void;
+  onStartBatchUpdateAll?: () => void;
+  onCancelBatchUpdate?: () => void;
+  onDismissBatchUpdate?: () => void;
   onChangeDraft: React.Dispatch<React.SetStateAction<MachineConfigDraft | null>>;
   onStartInstall?: (cli: string, action: "install" | "update", useProxy?: boolean) => void;
   onCancelInstall?: (jobId?: string) => void;
@@ -423,6 +432,8 @@ export function MachineCLIEnginesPanel({
   apiKeys = null,
   activeClaudeProviderName = null,
   cliActionError = "",
+  checkingUpdates = false,
+  batchUpdate = null,
   startingInstall = false,
   cancellingJob = false,
   quickEnablingCli = null,
@@ -433,6 +444,10 @@ export function MachineCLIEnginesPanel({
   isReadOnly,
   saving,
   onRescan,
+  onCheckUpdates,
+  onStartBatchUpdateAll,
+  onCancelBatchUpdate,
+  onDismissBatchUpdate,
   onChangeDraft,
   onStartInstall,
   onCancelInstall,
@@ -443,6 +458,10 @@ export function MachineCLIEnginesPanel({
   const { t } = useTranslation();
   const [expandedAdvanced, setExpandedAdvanced] = useState<Record<string, boolean>>({});
   const [confirmFullAccessCli, setConfirmFullAccessCli] = useState<string | null>(null);
+  const [confirmMajorUpdate, setConfirmMajorUpdate] = useState<{
+    item: MachineCLIItemStatus;
+    useProxy?: boolean;
+  } | null>(null);
 
   if (!machine.online) {
     return (
@@ -555,6 +574,15 @@ export function MachineCLIEnginesPanel({
       {cliStatus && (
         <MachineCLIEnvSummaryBar
           cliStatus={cliStatus}
+          isReadOnly={isReadOnly}
+          checkingUpdates={checkingUpdates}
+          startingInstall={startingInstall}
+          cancellingJob={cancellingJob}
+          batchUpdate={batchUpdate}
+          onCheckUpdates={onCheckUpdates}
+          onStartBatchUpdateAll={onStartBatchUpdateAll}
+          onCancelBatchUpdate={onCancelBatchUpdate}
+          onDismissBatchUpdate={onDismissBatchUpdate}
           onOpenGeneralTab={onOpenGeneralTab}
         />
       )}
@@ -619,6 +647,19 @@ export function MachineCLIEnginesPanel({
               cliStatusItem?.version ||
                 (cliJob?.status === "succeeded" ? cliJob.version : undefined)
             );
+            const latestVersionBadge = formatCLIVersionBadge(cliStatusItem?.latest_version);
+            const hasUpdateBadge = Boolean(
+              cliStatusItem?.installed &&
+                cliStatusItem.update_available &&
+                latestVersionBadge
+            );
+            const isMajorUpdate =
+              hasUpdateBadge && cliStatusItem?.update_bump_kind === "major";
+            const isManagedExternally =
+              cli === "agy" &&
+              cliStatusItem?.install_strategy === "guided_copy" &&
+              !cliStatusItem.install_prereq_missing &&
+              cliStatusItem.update_check_status === "unsupported";
             const candidates = disc?.candidates ?? [];
             const origConfiguredPath =
               config.cli_policies?.[cli]?.binary_path ||
@@ -672,13 +713,45 @@ export function MachineCLIEnginesPanel({
                     >
                       {statusBadge.label}
                     </span>
-                    {versionBadge && (
+                    {hasUpdateBadge ? (
+                      <span
+                        data-testid={`cli-update-badge-${cli}`}
+                        title={`${cliStatusItem?.version || ""} → ${cliStatusItem?.latest_version || ""}`}
+                        className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-mono shrink-0 ${
+                          isMajorUpdate
+                            ? "border-warning-line bg-warning-subtle text-warning"
+                            : "border-info-line bg-info-subtle text-info"
+                        }`}
+                      >
+                        <span data-testid={`cli-engine-version-${cli}`}>
+                          {versionBadge || cliStatusItem?.version}
+                        </span>
+                        <span aria-hidden="true">→</span>
+                        <span>{latestVersionBadge}</span>
+                      </span>
+                    ) : versionBadge ? (
                       <span
                         data-testid={`cli-engine-version-${cli}`}
                         title={cliStatusItem?.version || cliJob?.version}
                         className="rounded-md border border-line-subtle bg-canvas px-1.5 py-0.5 text-[10px] font-mono text-fg-secondary shrink-0"
                       >
                         {versionBadge}
+                      </span>
+                    ) : null}
+                    {isMajorUpdate && (
+                      <span
+                        data-testid={`cli-major-badge-${cli}`}
+                        className="rounded-md border border-warning-line bg-warning-subtle px-1.5 py-0.5 text-[10px] font-semibold text-warning shrink-0"
+                      >
+                        {t("machineConfig.cliMajorBadge")}
+                      </span>
+                    )}
+                    {isManagedExternally && (
+                      <span
+                        data-testid={`cli-managed-externally-${cli}`}
+                        className="rounded-md border border-line-subtle bg-canvas px-1.5 py-0.5 text-[10px] text-fg-muted shrink-0"
+                      >
+                        {t("machineConfig.cliManagedExternally")}
                       </span>
                     )}
                   </div>
@@ -888,7 +961,10 @@ export function MachineCLIEnginesPanel({
                     cliItem={cliStatusItem}
                     proxy={cliStatus?.proxy}
                     job={cliJob}
-                    otherJobRunning={otherJobRunning}
+                    otherJobRunning={
+                      otherJobRunning ||
+                      (Boolean(batchUpdate?.running) && batchUpdate?.currentCli !== cli)
+                    }
                     isReadOnly={isReadOnly}
                     savingConfig={saving}
                     startingInstall={startingInstall}
@@ -901,6 +977,9 @@ export function MachineCLIEnginesPanel({
                       cliJob
                     )}
                     onStartInstall={onStartInstall}
+                    onRequestMajorUpdate={(item, useProxy) =>
+                      setConfirmMajorUpdate({ item, useProxy })
+                    }
                     onCancelInstall={onCancelInstall}
                     onRedetect={onRescan}
                     onQuickEnable={onQuickEnableCLI}
@@ -912,6 +991,28 @@ export function MachineCLIEnginesPanel({
           })}
         </div>
       ) : null}
+
+      {/* Major CLI update confirmation dialog */}
+      <MajorCLIUpdateConfirmDialog
+        open={confirmMajorUpdate !== null}
+        cliItem={confirmMajorUpdate?.item ?? null}
+        cliDisplayName={
+          confirmMajorUpdate
+            ? getCLIVisualMeta(
+                confirmMajorUpdate.item.cli,
+                descriptorMap.get(confirmMajorUpdate.item.cli)
+              ).displayName
+            : undefined
+        }
+        submitting={startingInstall}
+        onCancel={() => setConfirmMajorUpdate(null)}
+        onConfirm={() => {
+          if (!confirmMajorUpdate) return;
+          const { item, useProxy } = confirmMajorUpdate;
+          setConfirmMajorUpdate(null);
+          onStartInstall?.(item.cli, "update", useProxy);
+        }}
+      />
 
       {/* High-risk confirmation dialog for enabling Allow Full Access (false -> true) */}
       {confirmFullAccessCli && (

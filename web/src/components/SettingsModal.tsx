@@ -92,11 +92,19 @@ export function SettingsModal({
 }: SettingsModalProps) {
   const { t } = useTranslation();
   const [section, setSection] = useState<SettingsSection>(initialSection);
+  const [machineSubTab, setMachineSubTab] = useState<MachineSkillsSubTab | undefined>(
+    initialMachineSubTab
+  );
   const [accountsSubtab, setAccountsSubtab] = useState<AccountsSubTab>(initialAccountsSubtab);
 
   const handleOpenAccountsTab = (subtab?: AccountsSubTab) => {
     setAccountsSubtab(subtab ?? "oauth");
     setSection("accounts");
+  };
+
+  const handleOpenCLIEngines = () => {
+    setMachineSubTab("clis");
+    setSection("machine_skills");
   };
 
   useEffect(() => {
@@ -283,7 +291,7 @@ export function SettingsModal({
                 onStatusUpdated={onSkillsStatusUpdated}
                 onMachineRevoked={onMachineRevoked}
                 onOpenAccountsTab={handleOpenAccountsTab}
-                initialSubTab={initialMachineSubTab}
+                initialSubTab={machineSubTab}
                 initialStatus={initialSkillsStatus}
                 initialNetworkConfig={initialMachineNetworkConfig}
               />
@@ -301,8 +309,10 @@ export function SettingsModal({
                 client={client}
                 vault={vault}
                 machines={machines}
+                activeMachine={activeMachine}
                 sessions={sessions}
                 onRequestUnlock={onRequestUnlock}
+                onOpenCLIEngines={handleOpenCLIEngines}
                 onReleaseStatusChange={onReleaseStatusChange}
                 onFleetUpdated={onFleetUpdated}
                 initialTab={initialUpdatesTab}
