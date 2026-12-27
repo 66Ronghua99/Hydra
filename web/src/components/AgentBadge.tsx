@@ -149,6 +149,19 @@ function renderAgentMark(agent: string): React.ReactNode {
           <circle cx="8" cy="8" r="1.45" fill="currentColor" />
         </>
       );
+    case "claude":
+      // Claude Code warm starburst / radial spark mark
+      return (
+        <>
+          <path
+            d="M8 1.9v12.2M1.9 8h12.2M3.7 3.7l8.6 8.6M12.3 3.7l-8.6 8.6"
+            stroke="currentColor"
+            strokeWidth="1.45"
+            strokeLinecap="round"
+          />
+          <circle cx="8" cy="8" r="1.7" fill="currentColor" />
+        </>
+      );
     default:
       // Generic CLI terminal prompt fallback ( >_ )
       return (

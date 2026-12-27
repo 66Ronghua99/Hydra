@@ -19,6 +19,7 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/agent/accounts"
 	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
 	"github.com/66Ronghua99/Hydra/internal/agent/adapters/agy"
+	claudeadapter "github.com/66Ronghua99/Hydra/internal/agent/adapters/claude"
 	"github.com/66Ronghua99/Hydra/internal/agent/adapters/codex"
 	"github.com/66Ronghua99/Hydra/internal/agent/adapters/kimi"
 	"github.com/66Ronghua99/Hydra/internal/agent/adapters/omp"
@@ -352,6 +353,7 @@ func runServe(args []string) {
 		agy.New(getenvFallback("HYDRA_AGY_BRAIN_DIR", "ACTRLS_AGY_BRAIN_DIR"), "").WithOrcaSessionsRoot(getenvFallback("HYDRA_ORCA_AGY_SESSIONS_DIR", "ACTRLS_ORCA_AGY_SESSIONS_DIR")),
 		opencode.New(getenvFallback("HYDRA_OPENCODE_DB_PATH", ""), ""),
 		qwencode.New(getenvFallback("HYDRA_QWEN_DIR", ""), ""),
+		claudeadapter.New(getenvFallback("HYDRA_CLAUDE_DIR", ""), ""),
 	}
 	mgr := watcher.NewManager(cfg, st, tb, adapterList, tc.EmitEvent)
 	mgr.SetAuditFunc(g.RecordAudit)
@@ -361,6 +363,7 @@ func runServe(args []string) {
 	mgr.SetCheckpoints(cpMgr)
 
 	secretStore := secrets.NewStore(*dir)
+	claudeProfilesStore := secrets.NewClaudeProfilesStore(*dir)
 	sockPath := filepath.Join(*dir, "run", "control.sock")
 	runSockPath := filepath.Join(*dir, "run", "run.sock")
 	driverExtraEnv := []string{"HYDRA_SOCK=" + sockPath, "ACTRL_SOCK=" + sockPath}
@@ -375,6 +378,7 @@ func runServe(args []string) {
 		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "kimi-code", DefaultBinary: "kimi", ExtraEnv: driverExtraEnv, EnvProvider: buildDriverEnvProvider("kimi-code", netMgr.RuntimeProxyEnv, secretStore)}),
 		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "opencode", DefaultBinary: "opencode", ACPArgs: []string{"acp"}, ExtraEnv: driverExtraEnv, EnvProvider: buildDriverEnvProvider("opencode", netMgr.RuntimeProxyEnv, secretStore)}),
 		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "qwen-code", DefaultBinary: "qwen", ACPArgs: []string{"--acp"}, ExtraEnv: driverExtraEnv, EnvProvider: buildDriverEnvProvider("qwen-code", netMgr.RuntimeProxyEnv, secretStore)}),
+		runtime.NewClaudeDriver(runtime.ClaudeDriverOptions{DefaultBinary: "claude", ExtraEnv: driverExtraEnv, EnvProvider: buildClaudeDriverEnvProvider(netMgr.RuntimeProxyEnv, secretStore, claudeProfilesStore)}),
 	}
 	var (
 		rtMgr    *runtime.Manager
@@ -480,6 +484,7 @@ func runServe(args []string) {
 	})
 	tc.SetCLIInstallManager(cliInstMgr)
 	tc.SetAPIKeyStore(secretStore, rtMgr.RecycleIdleDriver)
+	tc.SetClaudeProfilesStore(claudeProfilesStore, rtMgr.RecycleIdleDriver)
 	accMgr := accounts.NewManager(accounts.ManagerOptions{
 		MachineID:        cfg.MachineID,
 		VaultDir:         filepath.Join(*dir, "accounts"),
@@ -692,6 +697,28 @@ func buildDriverEnvProvider(cliID string, proxyProvider func() []string, secretS
 		}
 		if secretStore != nil {
 			out = append(out, secretStore.EnvForCLI(cliID)...)
+		}
+		return out
+	}
+}
+
+// buildClaudeDriverEnvProvider merges machine runtime proxy env with the active
+// Claude Code Provider Profile (falling back to cli_env.json ANTHROPIC_API_KEY
+// only when the built-in "official" profile is active, preventing dual-auth conflicts).
+func buildClaudeDriverEnvProvider(
+	proxyProvider func() []string,
+	secretStore *secrets.Store,
+	claudeProfiles *secrets.ClaudeProfilesStore,
+) func() []string {
+	return func() []string {
+		var out []string
+		if proxyProvider != nil {
+			out = append(out, proxyProvider()...)
+		}
+		if claudeProfiles != nil {
+			out = append(out, claudeProfiles.EnvForClaude(secretStore)...)
+		} else if secretStore != nil {
+			out = append(out, secretStore.EnvForCLI("claude")...)
 		}
 		return out
 	}

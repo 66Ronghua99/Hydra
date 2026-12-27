@@ -13,11 +13,13 @@ import {
   Terminal,
 } from "lucide-react";
 import {
+  ActionListClaudeProfiles,
   ActionListMachineAPIKeys,
   type CLIBinaryDiscoveryItem,
   type GetMachineCLIStatusResponse,
   type GetMachineConfigResponse,
   type HydraClient,
+  type ListClaudeProfilesResponse,
   type ListMachineAPIKeysResponse,
   type MachineAPIKeyItem,
   type MachineInfo,
@@ -26,6 +28,7 @@ import {
   type VaultKeyManager,
 } from "@hydra/protocol";
 import type { AccountsSubTab } from "./accounts/AccountsSettingsSection.js";
+import { getActiveClaudeProviderDisplayName } from "./accounts/ClaudeProvidersPanel.js";
 import { NetworkAccelCard } from "./NetworkAccelCard.js";
 import {
   MachineCLIEnginesPanel,
@@ -70,6 +73,7 @@ export interface MachineSkillsSectionProps {
   onOpenAccountsTab?: (subtab?: AccountsSubTab) => void;
   initialSubTab?: MachineSkillsSubTab;
   initialApiKeys?: MachineAPIKeyItem[] | null;
+  initialClaudeProfiles?: ListClaudeProfilesResponse | null;
   initialStatus?: MachineSkillsStatusResponse | null;
   initialNetworkConfig?: NetworkAccelConfigView | null;
   initialMachineConfig?: GetMachineConfigResponse | null;
@@ -93,6 +97,7 @@ export function MachineSkillsSection({
   onOpenAccountsTab,
   initialSubTab = "general",
   initialApiKeys = null,
+  initialClaudeProfiles = null,
   initialStatus = null,
   initialNetworkConfig = null,
   initialMachineConfig = null,
@@ -107,6 +112,9 @@ export function MachineSkillsSection({
   const [subTab, setSubTab] = useState<MachineSkillsSubTab>(initialSubTab);
   const [revokeNotice, setRevokeNotice] = useState("");
   const [apiKeys, setApiKeys] = useState<MachineAPIKeyItem[] | null>(initialApiKeys);
+  const [claudeProfiles, setClaudeProfiles] = useState<ListClaudeProfilesResponse | null>(
+    initialClaudeProfiles
+  );
 
   useEffect(() => {
     if (initialApiKeys !== null) return;
@@ -131,6 +139,39 @@ export function MachineSkillsSection({
       cancelled = true;
     };
   }, [client, initialApiKeys, machine?.machine_id, machine?.online, subTab]);
+
+  useEffect(() => {
+    if (initialClaudeProfiles !== null) return;
+    const targetMachineId = machine?.machine_id ?? "";
+    setClaudeProfiles(null);
+    if (!targetMachineId || !machine?.online || subTab !== "clis") {
+      return;
+    }
+    let cancelled = false;
+    void client
+      .rpc<ListClaudeProfilesResponse>(targetMachineId, ActionListClaudeProfiles, {})
+      .then((resp) => {
+        if (cancelled) return;
+        if (!resp.error && resp.payload && Array.isArray(resp.payload.profiles)) {
+          setClaudeProfiles(resp.payload);
+        }
+      })
+      .catch(() => {
+        // Silently degrade for legacy agents without Claude provider profile support
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, initialClaudeProfiles, machine?.machine_id, machine?.online, subTab]);
+
+  const activeClaudeProviderName = useMemo(
+    () =>
+      getActiveClaudeProviderDisplayName(
+        claudeProfiles,
+        t("machineConfig.cliAuthClaudeOfficial")
+      ),
+    [claudeProfiles, t]
+  );
 
   const hasInitialConfigPreset = Boolean(
     initialMachineConfig ||
@@ -529,6 +570,7 @@ export function MachineSkillsSection({
               discovery={config.binaryDiscovery}
               cliStatus={cli.cliStatusLegacyUnsupported ? null : cli.cliStatus}
               apiKeys={apiKeys}
+              activeClaudeProviderName={activeClaudeProviderName}
               cliActionError={cli.cliInstallActionErr}
               startingInstall={cli.startingCliInstall}
               cancellingJob={cli.cancellingCliInstall}

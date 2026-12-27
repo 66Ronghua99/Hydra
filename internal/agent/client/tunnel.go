@@ -101,6 +101,15 @@ type APIKeyStore interface {
 	Delete(envKey string) (protocol.MachineAPIKeyItem, error)
 }
 
+// ClaudeProfilesService abstracts non-invasive Claude Code provider profile management
+// (implemented by *secrets.ClaudeProfilesStore).
+type ClaudeProfilesService interface {
+	List() (activeID string, profiles []protocol.ClaudeProviderProfileView, presets []protocol.ClaudeProviderPreset, err error)
+	Upsert(req protocol.UpsertClaudeProfilePayload) (activeID string, item protocol.ClaudeProviderProfileView, all []protocol.ClaudeProviderProfileView, err error)
+	Delete(id string) (activeID string, all []protocol.ClaudeProviderProfileView, err error)
+	Activate(id string) (activeID string, all []protocol.ClaudeProviderProfileView, err error)
+}
+
 type stateChangeNotifier interface {
 	NotifySessionStateChanged(ctx context.Context, agentType, sessionID string) bool
 }
@@ -207,6 +216,8 @@ type TunnelClient struct {
 	cliInstallMgr      *CLIInstallManager
 	apiKeys            APIKeyStore
 	apiKeyRecycleIdle  func(ctx context.Context, agentType string) (bool, int)
+	claudeProfiles     ClaudeProfilesService
+	claudeRecycleIdle  func(ctx context.Context, agentType string) (bool, int)
 	activeSessionCount func() int
 	machineName        string
 
@@ -454,6 +465,23 @@ func (tc *TunnelClient) apiKeyStore() (APIKeyStore, func(ctx context.Context, ag
 	tc.spMu.RLock()
 	st := tc.apiKeys
 	recycle := tc.apiKeyRecycleIdle
+	tc.spMu.RUnlock()
+	return st, recycle
+}
+
+// SetClaudeProfilesStore binds the non-invasive Claude Code provider profile store
+// and an optional idle-driver recycler callback invoked for "claude" on mutations.
+func (tc *TunnelClient) SetClaudeProfilesStore(store ClaudeProfilesService, recycleIdle func(ctx context.Context, agentType string) (bool, int)) {
+	tc.spMu.Lock()
+	tc.claudeProfiles = store
+	tc.claudeRecycleIdle = recycleIdle
+	tc.spMu.Unlock()
+}
+
+func (tc *TunnelClient) claudeProfilesStore() (ClaudeProfilesService, func(ctx context.Context, agentType string) (bool, int)) {
+	tc.spMu.RLock()
+	st := tc.claudeProfiles
+	recycle := tc.claudeRecycleIdle
 	tc.spMu.RUnlock()
 	return st, recycle
 }

@@ -162,10 +162,24 @@ var (
 			HasNativeSegmentID:      false,
 			ParserVersion:           1,
 		},
+		"claude": {
+			AgentType:               "claude",
+			SafeModes:               makeSet("default", "plan", "ask", "edit", "code", "normal", "safe", "review", "chat"),
+			PrivilegedModes:         makeSet(commonPrivilegedModes...),
+			QuestionKinds:           makeSet("AskUserQuestion", "ask_question", "ask_user_question", "ask_user", "request_user_input", "elicitation", "question", "ask"),
+			QuestionTitles:          makeSet("AskUserQuestion", "ask_question", "ask_user_question", "ask_user", "request_user_input", "elicitation"),
+			OnceOptions:             makeSet(commonACPOptionsOnce...),
+			SessionOptions:          makeSet(commonACPOptionsSession...),
+			RejectOptions:           makeSet(commonACPOptionsReject...),
+			WritesMidTurnTranscript: true,
+			HasBackgroundRunState:   false,
+			HasNativeSegmentID:      false,
+			ParserVersion:           1,
+		},
 	}
 )
 
-// NormalizeAgentType canonicalizes CLI agent identifiers (for example "kimi" -> "kimi-code", "qwen" -> "qwen-code").
+// NormalizeAgentType canonicalizes CLI agent identifiers (for example "kimi" -> "kimi-code", "qwen" -> "qwen-code", "claude-code" -> "claude").
 func NormalizeAgentType(agentType string) string {
 	norm := strings.ToLower(strings.TrimSpace(agentType))
 	switch norm {
@@ -173,6 +187,8 @@ func NormalizeAgentType(agentType string) string {
 		return "kimi-code"
 	case "qwen":
 		return "qwen-code"
+	case "claude-code":
+		return "claude"
 	default:
 		return norm
 	}

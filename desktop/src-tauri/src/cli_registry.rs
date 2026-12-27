@@ -19,6 +19,7 @@ pub const ALLOWED_CLI_IDS: &[&str] = &[
     "kimi-code",
     "opencode",
     "qwen-code",
+    "claude",
 ];
 
 /// Single source of truth for Coding CLI metadata in Hydra Companion Rust backend.
@@ -71,6 +72,14 @@ pub const CLI_SPECS: &[CliSpec] = &[
         windows_install_command: "npm install -g @qwen-code/qwen-code@latest",
         requires_git_bash_on_windows: false,
     },
+    CliSpec {
+        id: "claude",
+        display_name: "Claude Code",
+        binary_names: &["claude"],
+        extra_win_home_subdirs: &[".local/bin"],
+        windows_install_command: "npm install -g @anthropic-ai/claude-code@latest",
+        requires_git_bash_on_windows: false,
+    },
 ];
 
 /// Read-only serializable projection of [`CliSpec`] exposed in `EnvironmentSnapshot.cli_specs`
@@ -108,23 +117,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_cli_registry_matches_stage1_six_clis() {
+    fn test_cli_registry_matches_stage2_seven_clis() {
         let ids: Vec<&str> = CLI_SPECS.iter().map(|s| s.id).collect();
         assert_eq!(ids, ALLOWED_CLI_IDS);
         assert_eq!(
             ids,
-            vec!["agy", "codex", "omp", "kimi-code", "opencode", "qwen-code"]
+            vec![
+                "agy",
+                "codex",
+                "omp",
+                "kimi-code",
+                "opencode",
+                "qwen-code",
+                "claude"
+            ]
         );
 
         for id in ALLOWED_CLI_IDS {
             assert!(is_allowed_cli_id(id), "expected {id} to be allowed");
         }
-        for unknown in ["", "kimi", "qwen", "claude", "../etc"] {
+        for unknown in ["", "kimi", "qwen", "claude-code", "../etc"] {
             assert!(!is_allowed_cli_id(unknown), "expected {unknown} rejected");
         }
 
         let infos = cli_spec_infos();
-        assert_eq!(infos.len(), 6);
+        assert_eq!(infos.len(), 7);
+        let claude = infos
+            .iter()
+            .find(|i| i.id == "claude")
+            .expect("claude spec");
+        assert_eq!(claude.display_name, "Claude Code");
+        assert_eq!(claude.binary_names, vec!["claude"]);
+        assert_eq!(
+            claude.windows_install_command,
+            "npm install -g @anthropic-ai/claude-code@latest"
+        );
+        let claude_spec = CLI_SPECS.iter().find(|s| s.id == "claude").unwrap();
+        assert_eq!(claude_spec.extra_win_home_subdirs, &[".local/bin"]);
         let kimi = infos
             .iter()
             .find(|i| i.id == "kimi-code")

@@ -1771,7 +1771,15 @@ Restart=always
         let ids: Vec<&str> = detected.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(
             ids,
-            vec!["agy", "codex", "omp", "kimi-code", "opencode", "qwen-code"]
+            vec![
+                "agy",
+                "codex",
+                "omp",
+                "kimi-code",
+                "opencode",
+                "qwen-code",
+                "claude"
+            ]
         );
         let kimi = detected.iter().find(|c| c.id == "kimi-code").unwrap();
         assert!(kimi.installed, "expected kimi-code detected via kimi binary");

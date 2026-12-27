@@ -2743,3 +2743,97 @@ func TestMachineAPIKeysAndCLIDescriptorsProtocolContract(t *testing.T) {
 		t.Fatalf("unexpected GetMachineConfigResponse.CLIDescriptors: %+v", gotCfg.CLIDescriptors)
 	}
 }
+
+func TestClaudeProfilesProtocolContract(t *testing.T) {
+	if ActionListClaudeProfiles != "list_claude_profiles" {
+		t.Fatalf("ActionListClaudeProfiles = %q", ActionListClaudeProfiles)
+	}
+	if IsControlWriteAction(ActionListClaudeProfiles) {
+		t.Fatalf("read action %q must not be in IsControlWriteAction", ActionListClaudeProfiles)
+	}
+	for _, tc := range []struct {
+		name string
+		val  string
+		want string
+	}{
+		{"ActionUpsertClaudeProfile", ActionUpsertClaudeProfile, "upsert_claude_profile"},
+		{"ActionDeleteClaudeProfile", ActionDeleteClaudeProfile, "delete_claude_profile"},
+		{"ActionActivateClaudeProfile", ActionActivateClaudeProfile, "activate_claude_profile"},
+	} {
+		if tc.val != tc.want {
+			t.Fatalf("%s = %q, want %q", tc.name, tc.val, tc.want)
+		}
+		if !IsControlWriteAction(tc.val) {
+			t.Fatalf("write action %q must be in IsControlWriteAction", tc.val)
+		}
+	}
+
+	rawUpsert, err := json.Marshal(UpsertClaudeProfilePayload{
+		ID:                         "minimax-prod",
+		Name:                       "MiniMax",
+		PresetID:                   "minimax",
+		BaseURL:                    "https://api.minimaxi.com/anthropic",
+		AuthMode:                   "auth_token",
+		AuthToken:                  "sk-mm-secret-9999",
+		DisableNonessentialTraffic: true,
+		Activate:                   true,
+	})
+	if err != nil {
+		t.Fatalf("marshal UpsertClaudeProfilePayload: %v", err)
+	}
+	canonUpsert, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-cp-1",
+		MachineID: "m-01",
+		Action:    ActionUpsertClaudeProfile,
+		IssuedAt:  1796221600,
+		Nonce:     "nonce-cp-1",
+		Payload:   rawUpsert,
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(upsert_claude_profile): %v", err)
+	}
+	wantUpsert := `{"action":"upsert_claude_profile","issued_at":1796221600,"machine_id":"m-01","nonce":"nonce-cp-1","payload":{"activate":true,"auth_mode":"auth_token","auth_token":"sk-mm-secret-9999","base_url":"https://api.minimaxi.com/anthropic","disable_nonessential_traffic":true,"id":"minimax-prod","name":"MiniMax","preset_id":"minimax"},"req_id":"req-cp-1"}`
+	if string(canonUpsert) != wantUpsert {
+		t.Fatalf("canonical upsert_claude_profile mismatch:\ngot:  %s\nwant: %s", string(canonUpsert), wantUpsert)
+	}
+
+	rawAct, err := json.Marshal(ActivateClaudeProfilePayload{ID: "minimax-prod"})
+	if err != nil {
+		t.Fatalf("marshal ActivateClaudeProfilePayload: %v", err)
+	}
+	canonAct, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-cp-2",
+		MachineID: "m-01",
+		Action:    ActionActivateClaudeProfile,
+		IssuedAt:  1796221601,
+		Nonce:     "nonce-cp-2",
+		Payload:   rawAct,
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(activate_claude_profile): %v", err)
+	}
+	wantAct := `{"action":"activate_claude_profile","issued_at":1796221601,"machine_id":"m-01","nonce":"nonce-cp-2","payload":{"id":"minimax-prod"},"req_id":"req-cp-2"}`
+	if string(canonAct) != wantAct {
+		t.Fatalf("canonical activate_claude_profile mismatch:\ngot:  %s\nwant: %s", string(canonAct), wantAct)
+	}
+
+	rawDel, err := json.Marshal(DeleteClaudeProfilePayload{ID: "minimax-prod"})
+	if err != nil {
+		t.Fatalf("marshal DeleteClaudeProfilePayload: %v", err)
+	}
+	canonDel, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-cp-3",
+		MachineID: "m-01",
+		Action:    ActionDeleteClaudeProfile,
+		IssuedAt:  1796221602,
+		Nonce:     "nonce-cp-3",
+		Payload:   rawDel,
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(delete_claude_profile): %v", err)
+	}
+	wantDel := `{"action":"delete_claude_profile","issued_at":1796221602,"machine_id":"m-01","nonce":"nonce-cp-3","payload":{"id":"minimax-prod"},"req_id":"req-cp-3"}`
+	if string(canonDel) != wantDel {
+		t.Fatalf("canonical delete_claude_profile mismatch:\ngot:  %s\nwant: %s", string(canonDel), wantDel)
+	}
+}

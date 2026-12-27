@@ -154,6 +154,12 @@ const (
 	ActionSetMachineAPIKey    = "set_machine_api_key"
 	ActionDeleteMachineAPIKey = "delete_machine_api_key"
 
+	// Non-invasive Claude Code Provider Profiles management
+	ActionListClaudeProfiles    = "list_claude_profiles"
+	ActionUpsertClaudeProfile   = "upsert_claude_profile"
+	ActionDeleteClaudeProfile   = "delete_claude_profile"
+	ActionActivateClaudeProfile = "activate_claude_profile"
+
 	// CLI Account Manager read actions
 	ActionListCLIAccounts   = "list_cli_accounts"
 	ActionGetCLILoginStatus = "get_cli_login_status"
@@ -767,6 +773,9 @@ func IsControlWriteAction(action string) bool {
 		ActionRestartMachineAgent,
 		ActionSetMachineAPIKey,
 		ActionDeleteMachineAPIKey,
+		ActionUpsertClaudeProfile,
+		ActionDeleteClaudeProfile,
+		ActionActivateClaudeProfile,
 		ActionStartCLILogin,
 		ActionSubmitCLILoginCode,
 		ActionCancelCLILogin,

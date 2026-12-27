@@ -1822,4 +1822,90 @@ export interface DeleteMachineAPIKeyResponse {
   item: MachineAPIKeyItem;
 }
 
+// ---- Non-Invasive Claude Code Provider Profiles ----
+
+export const ActionListClaudeProfiles = "list_claude_profiles" as const;
+export const ActionUpsertClaudeProfile = "upsert_claude_profile" as const;
+export const ActionDeleteClaudeProfile = "delete_claude_profile" as const;
+export const ActionActivateClaudeProfile = "activate_claude_profile" as const;
+
+export type ClaudeProviderAuthMode = "auth_token" | "api_key";
+
+export interface ClaudeProviderPreset {
+  preset_id: string;
+  name: string;
+  base_url?: string;
+  auth_mode: ClaudeProviderAuthMode | (string & {});
+  default_model_hint?: string;
+  disable_nonessential_traffic?: boolean;
+}
+
+export interface ClaudeProviderProfileView {
+  id: string;
+  name: string;
+  preset_id?: string;
+  built_in?: boolean;
+  active: boolean;
+  base_url?: string;
+  auth_mode?: ClaudeProviderAuthMode | (string & {});
+  has_token?: boolean;
+  token_masked?: string;
+  model?: string;
+  sonnet_model?: string;
+  opus_model?: string;
+  haiku_model?: string;
+  disable_nonessential_traffic?: boolean;
+  updated_at?: number;
+}
+
+export interface ListClaudeProfilesResponse {
+  machine_id: string;
+  active_profile_id: string;
+  profiles: ClaudeProviderProfileView[];
+  presets: ClaudeProviderPreset[];
+}
+
+export interface UpsertClaudeProfilePayload {
+  id?: string;
+  name: string;
+  preset_id?: string;
+  base_url: string;
+  auth_mode?: ClaudeProviderAuthMode | (string & {});
+  auth_token?: string;
+  preserve_token?: boolean;
+  model?: string;
+  sonnet_model?: string;
+  opus_model?: string;
+  haiku_model?: string;
+  disable_nonessential_traffic?: boolean;
+  activate?: boolean;
+}
+
+export interface UpsertClaudeProfileResponse {
+  ok: boolean;
+  active_profile_id: string;
+  profile: ClaudeProviderProfileView;
+  profiles: ClaudeProviderProfileView[];
+}
+
+export interface DeleteClaudeProfilePayload {
+  id: string;
+}
+
+export interface DeleteClaudeProfileResponse {
+  ok: boolean;
+  active_profile_id: string;
+  profiles: ClaudeProviderProfileView[];
+}
+
+export interface ActivateClaudeProfilePayload {
+  id: string;
+}
+
+export interface ActivateClaudeProfileResponse {
+  ok: boolean;
+  active_profile_id: string;
+  profiles: ClaudeProviderProfileView[];
+}
+
 export * from "./accounts.js";
