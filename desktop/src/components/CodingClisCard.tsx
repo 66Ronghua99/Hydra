@@ -864,7 +864,7 @@ export function CodingClisCard({
                     : t.codingClis.logEmptyPlaceholder}
               </pre>
               {progressEvent.error && (
-                <div className="alert alert-error" style={{ marginTop: 6, marginBottom: 0 }}>
+                <div className="alert alert-danger" style={{ marginTop: 6, marginBottom: 0 }}>
                   {progressEvent.error}
                 </div>
               )}
@@ -922,14 +922,17 @@ export function CodingClisCard({
           }}
         >
           <div
-            className="modal-card"
+            className="modal-sheet"
             role="alertdialog"
             aria-modal="true"
             data-testid="companion-cli-major-confirm"
           >
-            <h3>
-              {t.codingClis.majorConfirmTitle}: {confirmMajorItem.display_name}
-            </h3>
+            <div className="modal-header">
+              <strong>
+                {t.codingClis.majorConfirmTitle}: {confirmMajorItem.display_name}
+              </strong>
+              <span className="pill pill-warn">{t.codingClis.majorBadge}</span>
+            </div>
             <p className="muted" style={{ marginTop: 8 }}>
               {t.codingClis.majorConfirmDescPrefix} <strong>{confirmMajorItem.display_name}</strong>{" "}
               {t.codingClis.majorConfirmDescMiddle}{" "}

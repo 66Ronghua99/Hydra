@@ -464,6 +464,7 @@ describe("CodingClisCard interactive orchestration — Major Confirm, Serial Upd
     );
     expect(majorDialog).toHaveLength(1);
     expect(majorDialog[0]!.props.role).toBe("alertdialog");
+    expect(majorDialog[0]!.props.className).toBe("modal-sheet");
     expect(calledClis).toEqual([]);
 
     // Cancel major confirm modal -> still zero IPC calls
