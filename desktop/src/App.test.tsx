@@ -17,8 +17,8 @@ import {
   runAgentRestartWithDirtyGuard,
   runSaveWorkerConfig,
   type WorkerConfigDraft,
-} from "./components/RoleDashboard";
-import { runLocalStandaloneSetup, runOneClickWorkerEnroll } from "./components/WelcomeWizard";
+} from "./utils/workerConfigHelpers";
+import { runLocalStandaloneSetup, runOneClickWorkerEnroll } from "./utils/wizardOrchestration";
 import { en } from "./i18n/en";
 import {
   COMPANION_ONBOARDING_GUIDE_VERSION,

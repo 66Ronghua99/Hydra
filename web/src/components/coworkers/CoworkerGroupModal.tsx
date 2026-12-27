@@ -1,16 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
-  ArrowDown,
-  ArrowUp,
-  Check,
   ChevronDown,
   ChevronRight,
-  FolderGit2,
   Info,
   Loader2,
-  ShieldAlert,
-  Star,
   Users,
   X,
 } from "lucide-react";
@@ -19,7 +13,6 @@ import {
   ActionUpdateCoworkerGroup,
   type CoworkerGroup,
   type CoworkerGroupMemberSpec,
-  type WorkroomMemberRoleTag,
   type CoworkerSummary,
   type CreateCoworkerGroupRequest,
   type CreateCoworkerGroupResponse,
@@ -28,13 +21,9 @@ import {
   type UpdateCoworkerGroupResponse,
   type VaultKeyManager,
 } from "@hydra/protocol";
-import { normalizeDirPath, pathBaseName } from "../../utils/pathUtils.js";
-import {
-  coworkerCompositeKey,
-  dispatchSignedCoworkerAction,
-  getCoworkerColorToken,
-  getCoworkerInitials,
-} from "./coworkerUtils.js";
+import { normalizeDirPath } from "../../utils/pathUtils.js";
+import { dispatchSignedCoworkerAction } from "./coworkerUtils.js";
+import { renderGroupMemberEditor } from "./CoworkerGroupMemberEditor.js";
 import {
   MAX_GROUP_CHARTER_BYTES,
   MAX_GROUP_DESC_BYTES,
@@ -45,8 +34,6 @@ import {
   validateCoworkerGroupDraft,
 } from "./workGroupHelpers.js";
 import {
-  MAX_ROOM_MANDATE_BYTES,
-  getAllowedReportsToCandidates,
   normalizeOrgRoleTag,
   reconcileOrgDraftOnLeadChange,
   validateOrgHierarchy,
@@ -450,322 +437,29 @@ export function CoworkerGroupModal({
             </label>
           </div>
 
-          {/* Selected Members Order & Access */}
-          {members.length > 0 && (
-            <section className="space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-fg">
-                  {t("groups.selectedMembersHeading", {
-                    count: members.length,
-                    max: MAX_MEMBERS_PER_GROUP,
-                  })}
-                </span>
-                <span className="text-[10.5px] text-fg-muted">
-                  {t("groups.selectedMembersOrderHint")}
-                </span>
-              </div>
-              <div
-                data-testid="group-modal-selected-list"
-                className="rounded-xl border border-line bg-canvas divide-y divide-line-subtle"
-              >
-                {members.map((m, idx) => {
-                  const live = coworkers.find(
-                    (c) =>
-                      c.id === m.coworker_id &&
-                      normalizeDirPath(c.scope_root) === normalizeDirPath(m.scope_root ?? "")
-                  );
-                  const isMissing = !live;
-                  const isUntrusted = live && live.trust_status !== "trusted";
-                  const isLead = effectiveLeadId === m.coworker_id;
-                  const effectiveRole = normalizeOrgRoleTag(m.role_tag, isLead);
-                  const allowedManagers = getAllowedReportsToCandidates(
-                    m.coworker_id,
-                    orgNodesForValidation,
-                    effectiveLeadId
-                  );
-                  const mandateBytes = utf8ByteLength(m.default_mandate ?? "");
-
-                  return (
-                    <div
-                      key={`${m.scope_root ?? ""}::${m.coworker_id}`}
-                      data-testid={`group-selected-member-${m.coworker_id}`}
-                      className="px-2.5 py-2 space-y-2"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 min-w-0 flex-1">
-                          <span className="text-[10px] font-mono text-fg-faint w-4 shrink-0">
-                            {idx + 1}.
-                          </span>
-                          <span className="text-xs font-medium text-fg truncate">
-                            {live?.name ?? `@${m.coworker_id}`}
-                          </span>
-                          <span className="text-[10.5px] font-mono text-fg-muted truncate">
-                            @{m.coworker_id}
-                          </span>
-                          {isLead && (
-                            <span className="inline-flex items-center gap-0.5 rounded border border-warning-line bg-warning-subtle px-1.5 py-0.25 text-[10px] font-medium text-warning shrink-0">
-                              <Star className="h-2.5 w-2.5 fill-current" />
-                              <span>{t("org.role.lead")}</span>
-                            </span>
-                          )}
-                          {(isMissing || isUntrusted) && (
-                            <span className="inline-flex items-center gap-0.5 rounded border border-warning-line bg-warning-subtle px-1.5 py-0.25 text-[10px] text-warning shrink-0">
-                              <ShieldAlert className="h-2.5 w-2.5" />
-                              <span>
-                                {isMissing ? t("groups.memberMissing") : t("roster.needsTrust")}
-                              </span>
-                            </span>
-                          )}
-                        </div>
-
-                        <div className="flex items-center gap-1 shrink-0">
-                          <button
-                            type="button"
-                            data-testid={`group-member-access-${m.coworker_id}`}
-                            disabled={writesDisabled || submitting}
-                            onClick={() => toggleMemberAccess(m.coworker_id)}
-                            className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium transition ${
-                              m.default_access === "rw"
-                                ? "border-info-line bg-info-subtle text-info"
-                                : "border-line bg-elevated text-fg-secondary"
-                            }`}
-                          >
-                            {(m.default_access ?? "ro").toUpperCase()}
-                          </button>
-                          <button
-                            type="button"
-                            data-testid={`group-member-up-${m.coworker_id}`}
-                            disabled={idx === 0 || writesDisabled || submitting}
-                            onClick={() => moveMember(idx, -1)}
-                            aria-label={t("groups.moveUpAria", { id: m.coworker_id })}
-                            className="h-6 w-6 inline-flex items-center justify-center rounded border border-line bg-surface hover:bg-hover disabled:opacity-35 text-fg-secondary"
-                          >
-                            <ArrowUp className="h-3 w-3" />
-                          </button>
-                          <button
-                            type="button"
-                            data-testid={`group-member-down-${m.coworker_id}`}
-                            disabled={idx === members.length - 1 || writesDisabled || submitting}
-                            onClick={() => moveMember(idx, 1)}
-                            aria-label={t("groups.moveDownAria", { id: m.coworker_id })}
-                            className="h-6 w-6 inline-flex items-center justify-center rounded border border-line bg-surface hover:bg-hover disabled:opacity-35 text-fg-secondary"
-                          >
-                            <ArrowDown className="h-3 w-3" />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={writesDisabled || submitting}
-                            onClick={() =>
-                              setMembers((prev) =>
-                                prev
-                                  .filter((item) => item.coworker_id !== m.coworker_id)
-                                  .map((item) =>
-                                    item.default_reports_to === m.coworker_id
-                                      ? { ...item, default_reports_to: "" }
-                                      : item
-                                  )
-                              )
-                            }
-                            aria-label={t("groups.removeMemberAria", { id: m.coworker_id })}
-                            className="h-6 w-6 inline-flex items-center justify-center rounded border border-transparent hover:border-danger-line hover:bg-danger-subtle text-fg-muted hover:text-danger"
-                          >
-                            <X className="h-3 w-3" />
-                          </button>
-                        </div>
-                      </div>
-
-                      {/* Phase B: Default Role Tag, Reports To & Room Mandate */}
-                      <div className="pl-5 grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                        <label className="flex items-center gap-1.5 text-[10.5px] text-fg-muted min-w-0">
-                          <span className="shrink-0">{t("org.fieldRoleTag")}</span>
-                          {isLead ? (
-                            <span
-                              data-testid={`group-member-role-${m.coworker_id}`}
-                              className="inline-flex items-center gap-1 rounded-md border border-warning-line bg-warning-subtle px-2 py-0.5 text-[10.5px] font-medium text-warning"
-                            >
-                              <Star className="h-2.5 w-2.5 fill-current" />
-                              <span>{t("org.role.lead")}</span>
-                            </span>
-                          ) : (
-                            <select
-                              data-testid={`group-member-role-${m.coworker_id}`}
-                              aria-label={t("org.fieldRoleTagAria", { id: m.coworker_id })}
-                              disabled={writesDisabled || submitting}
-                              value={effectiveRole}
-                              onChange={(e) =>
-                                updateMemberOrgField(m.coworker_id, {
-                                  role_tag: e.target.value as WorkroomMemberRoleTag,
-                                })
-                              }
-                              className="flex-1 min-w-0 rounded-md border border-line bg-input px-2 py-0.5 text-[11px] text-fg focus:outline-none focus:border-accent-line disabled:opacity-50"
-                            >
-                              <option value="member">{t("org.role.member")}</option>
-                              <option value="sub_lead">{t("org.role.subLead")}</option>
-                              <option value="assistant">{t("org.role.assistant")}</option>
-                            </select>
-                          )}
-                        </label>
-
-                        <label className="flex items-center gap-1.5 text-[10.5px] text-fg-muted min-w-0">
-                          <span className="shrink-0">{t("org.fieldReportsTo")}</span>
-                          {isLead ? (
-                            <span className="text-[10.5px] font-mono text-fg-secondary truncate">
-                              {t("org.reportsToOwner")}
-                            </span>
-                          ) : (
-                            <select
-                              data-testid={`group-member-reports-to-${m.coworker_id}`}
-                              aria-label={t("org.fieldReportsToAria", { id: m.coworker_id })}
-                              disabled={writesDisabled || submitting}
-                              value={m.default_reports_to ?? ""}
-                              onChange={(e) =>
-                                updateMemberOrgField(m.coworker_id, {
-                                  default_reports_to: e.target.value,
-                                })
-                              }
-                              className="flex-1 min-w-0 rounded-md border border-line bg-input px-2 py-0.5 text-[11px] text-fg focus:outline-none focus:border-accent-line disabled:opacity-50"
-                            >
-                              <option value="">
-                                {effectiveLeadId
-                                  ? t("org.reportsToDefaultLead", { lead: `@${effectiveLeadId}` })
-                                  : t("org.reportsToNone")}
-                              </option>
-                              {allowedManagers.map((mgrId) => (
-                                <option key={mgrId} value={mgrId}>
-                                  @{mgrId}
-                                </option>
-                              ))}
-                            </select>
-                          )}
-                        </label>
-
-                        <div className="sm:col-span-2 flex flex-col gap-0.5">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-[10px] text-fg-muted">
-                              {t("org.fieldDefaultMandateHint")}
-                            </span>
-                            <span
-                              className={`text-[9.5px] font-mono ${
-                                mandateBytes > MAX_ROOM_MANDATE_BYTES
-                                  ? "text-danger"
-                                  : "text-fg-faint"
-                              }`}
-                            >
-                              {mandateBytes}/{MAX_ROOM_MANDATE_BYTES}B
-                            </span>
-                          </div>
-                          <input
-                            type="text"
-                            data-testid={`group-member-mandate-${m.coworker_id}`}
-                            aria-label={t("org.fieldDefaultMandateAria", { id: m.coworker_id })}
-                            disabled={writesDisabled || submitting}
-                            value={m.default_mandate ?? ""}
-                            onChange={(e) =>
-                              updateMemberOrgField(m.coworker_id, {
-                                default_mandate: e.target.value,
-                              })
-                            }
-                            placeholder={t("org.fieldMandatePlaceholder")}
-                            className="w-full rounded-md border border-line bg-input px-2 py-1 text-[11px] text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line disabled:opacity-50"
-                          />
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </section>
-          )}
-
-          {/* Available Coworkers Picker */}
-          <section className="space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-fg">
-                {t("groups.pickMembersHeading", {
-                  count: members.length,
-                  max: MAX_MEMBERS_PER_GROUP,
-                })}
-              </span>
-            </div>
-
-            {coworkers.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-line bg-surface-subtle p-4 text-center text-xs text-fg-muted">
-                {t("groups.noCoworkersAvailable")}
-              </div>
-            ) : (
-              <div
-                data-testid="group-modal-members-list"
-                className="grid grid-cols-1 sm:grid-cols-2 gap-2"
-              >
-                {coworkers.map((c) => {
-                  const selected = members.some(
-                    (m) =>
-                      m.coworker_id === c.id &&
-                      normalizeDirPath(m.scope_root ?? "") === normalizeDirPath(c.scope_root)
-                  );
-                  const untrusted = c.trust_status !== "trusted";
-                  const isProjectLocal = Boolean(c.scope_root);
-                  const token = getCoworkerColorToken(c.color, c.id);
-
-                  return (
-                    <button
-                      key={coworkerCompositeKey(c)}
-                      type="button"
-                      data-testid={`group-member-option-${c.id}`}
-                      disabled={writesDisabled || submitting}
-                      onClick={() => toggleMember(c)}
-                      className={`rounded-xl border p-2.5 flex items-center justify-between gap-2 text-left transition ${
-                        selected
-                          ? "border-accent-line bg-accent-subtle/40"
-                          : untrusted
-                            ? "border-warning-line/60 bg-surface-subtle"
-                            : "border-line bg-canvas hover:bg-hover"
-                      }`}
-                    >
-                      <div className="flex items-center gap-2 min-w-0 flex-1">
-                        <div
-                          className={`h-7 w-7 rounded-lg border flex items-center justify-center text-xs font-semibold shrink-0 ${token.avatar}`}
-                        >
-                          {c.avatar?.trim() || getCoworkerInitials(c.name, c.id)}
-                        </div>
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1 min-w-0">
-                            <span className="text-xs font-medium text-fg truncate">
-                              {c.name}
-                            </span>
-                            {selected && (
-                              <Check className="h-3 w-3 text-accent-text shrink-0" />
-                            )}
-                          </div>
-                          <div className="text-[10.5px] text-fg-muted truncate">
-                            @{c.id} · {c.runtime.cli}
-                          </div>
-                          {isProjectLocal && (
-                            <div
-                              title={c.scope_root}
-                              className="mt-0.5 inline-flex items-center gap-1 rounded border border-info-line/60 bg-info-subtle/60 px-1.5 py-0.25 text-[9.5px] font-medium text-info max-w-full"
-                            >
-                              <FolderGit2 className="h-2.5 w-2.5 shrink-0" />
-                              <span className="truncate">
-                                {pathBaseName(c.scope_root, c.scope_root)}
-                              </span>
-                            </div>
-                          )}
-                        </div>
-                      </div>
-
-                      {untrusted && (
-                        <span className="inline-flex items-center gap-0.5 rounded border border-warning-line bg-warning-subtle px-1.5 py-0.5 text-[10px] text-warning shrink-0">
-                          <ShieldAlert className="h-2.5 w-2.5" />
-                          <span>{t("roster.needsTrust")}</span>
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </section>
+          {renderGroupMemberEditor({
+            t,
+            coworkers,
+            members,
+            effectiveLeadId,
+            orgNodesForValidation,
+            writesDisabled,
+            submitting,
+            onToggleMember: toggleMember,
+            onToggleMemberAccess: toggleMemberAccess,
+            onMoveMember: moveMember,
+            onRemoveMember: (coworkerId) =>
+              setMembers((prev) =>
+                prev
+                  .filter((item) => item.coworker_id !== coworkerId)
+                  .map((item) =>
+                    item.default_reports_to === coworkerId
+                      ? { ...item, default_reports_to: "" }
+                      : item
+                  )
+              ),
+            onUpdateMemberOrgField: updateMemberOrgField,
+          })}
 
           {/* Default Lead Select */}
           <label className="flex flex-col gap-1">

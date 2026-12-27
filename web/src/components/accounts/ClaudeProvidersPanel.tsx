@@ -1,22 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
-  Check,
   CheckCircle2,
-  ChevronDown,
-  ChevronRight,
-  Cpu,
-  Globe,
-  KeyRound,
   Loader2,
   Lock,
-  Pencil,
   Plus,
   RefreshCw,
   Shield,
-  Sparkles,
-  Trash2,
-  X,
 } from "lucide-react";
 import {
   ActionActivateClaudeProfile,
@@ -35,160 +25,29 @@ import {
   type UpsertClaudeProfileResponse,
   type VaultKeyManager,
 } from "@hydra/protocol";
+import {
+  DEFAULT_CLAUDE_PROVIDER_PRESETS,
+  isUnsupportedClaudeProfilesError,
+  normalizeClaudeAuthMode,
+  sortClaudeProfiles,
+  validateClaudeBaseURL,
+  validateClaudeModelOverride,
+  validateClaudeProfileName,
+} from "./claudeProviderHelpers.js";
+import { renderClaudeProfileCard } from "./ClaudeProfileCardRenderer.js";
+import { renderClaudeProfileForm } from "./ClaudeProfileFormRenderer.js";
 import { validateAPIKeyDraft } from "./OfficialAPIKeysPanel.js";
 import { useTranslation } from "../../i18n/index.js";
 
-export const CLAUDE_MODEL_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/;
-export const CLAUDE_BASE_URL_MAX_BYTES = 256;
-
-export const DEFAULT_CLAUDE_PROVIDER_PRESETS: ReadonlyArray<ClaudeProviderPreset> = [
-  {
-    preset_id: "anthropic_api",
-    name: "Anthropic Official API",
-    base_url: "https://api.anthropic.com",
-    auth_mode: "api_key",
-    disable_nonessential_traffic: false,
-  },
-  {
-    preset_id: "minimax",
-    name: "MiniMax",
-    base_url: "https://api.minimaxi.com/anthropic",
-    auth_mode: "auth_token",
-    disable_nonessential_traffic: true,
-  },
-  {
-    preset_id: "qwen_dashscope",
-    name: "Qwen / DashScope",
-    base_url: "https://dashscope.aliyuncs.com/apps/anthropic",
-    auth_mode: "auth_token",
-    disable_nonessential_traffic: true,
-  },
-  {
-    preset_id: "kimi",
-    name: "Kimi for Coding",
-    base_url: "https://api.kimi.com/coding",
-    auth_mode: "auth_token",
-    disable_nonessential_traffic: true,
-  },
-  {
-    preset_id: "deepseek",
-    name: "DeepSeek",
-    base_url: "https://api.deepseek.com/anthropic",
-    auth_mode: "auth_token",
-    disable_nonessential_traffic: true,
-  },
-  {
-    preset_id: "custom",
-    name: "Custom Anthropic-Compatible",
-    base_url: "",
-    auth_mode: "auth_token",
-    disable_nonessential_traffic: true,
-  },
-];
-
-export function isUnsupportedClaudeProfilesError(code?: string, message?: string): boolean {
-  if (code === "ERR_NOT_SUPPORTED") return true;
-  if (code === "ERR_BAD_REQUEST") {
-    return /unknown action|not supported|unsupported/i.test(message ?? "");
-  }
-  return false;
-}
-
-function isBlockedSSRFHost(rawHost: string): boolean {
-  const host = rawHost
-    .trim()
-    .toLowerCase()
-    .replace(/^\[|\]$/g, "")
-    .replace(/\.+$/, "");
-  if (!host) return true;
-  if (
-    host === "metadata.google.internal" ||
-    host === "metadata.goog" ||
-    host === "metadata" ||
-    host === "instance-data"
-  ) {
-    return true;
-  }
-  if (host === "0.0.0.0" || host === "::" || host === "::0") return true;
-  if (
-    host.startsWith("169.254.") ||
-    host.startsWith("0.") ||
-    host.startsWith("::ffff:169.254.") ||
-    host.startsWith("::ffff:a9fe:") ||
-    host.startsWith("::ffff:0.") ||
-    host === "::ffff:0:0"
-  ) {
-    return true;
-  }
-  // IPv6 link-local fe80::/10 (fe80..febf)
-  if (/^fe[89ab][0-9a-f]:/i.test(host)) return true;
-  return false;
-}
-
-export function validateClaudeBaseURL(
-  raw: string
-): "empty" | "invalid_https" | "blocked_host" | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return "empty";
-  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return "invalid_https";
-  const byteLen =
-    typeof TextEncoder !== "undefined"
-      ? new TextEncoder().encode(trimmed).length
-      : trimmed.length;
-  if (byteLen > CLAUDE_BASE_URL_MAX_BYTES) return "invalid_https";
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    return "invalid_https";
-  }
-  if (parsed.protocol !== "https:") return "invalid_https";
-  if (!parsed.hostname || parsed.username || parsed.password || parsed.search || parsed.hash) {
-    return "invalid_https";
-  }
-  if (isBlockedSSRFHost(parsed.hostname)) return "blocked_host";
-  return null;
-}
-
-export function validateClaudeModelOverride(raw: string): boolean {
-  const trimmed = raw.trim();
-  if (!trimmed) return true;
-  return CLAUDE_MODEL_NAME_RE.test(trimmed);
-}
-
-export function normalizeClaudeAuthMode(raw?: string): ClaudeProviderAuthMode {
-  return raw === "api_key" ? "api_key" : "auth_token";
-}
-
-export function validateClaudeProfileName(raw: string): boolean {
-  const trimmed = raw.trim();
-  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return false;
-  return Array.from(trimmed).length <= 64;
-}
-
-export function sortClaudeProfiles(
-  profiles: ReadonlyArray<ClaudeProviderProfileView>
-): ClaudeProviderProfileView[] {
-  return [...profiles].sort((a, b) => {
-    const aBuiltIn = Boolean(a.built_in || a.id === "official");
-    const bBuiltIn = Boolean(b.built_in || b.id === "official");
-    if (aBuiltIn !== bBuiltIn) return aBuiltIn ? -1 : 1;
-    return 0;
-  });
-}
-
-export function getActiveClaudeProviderDisplayName(
-  resp: ListClaudeProfilesResponse | null | undefined,
-  officialLabel: string
-): string | null {
-  if (!resp || !Array.isArray(resp.profiles) || resp.profiles.length === 0) return null;
-  const active =
-    resp.profiles.find((p) => p.active || p.id === resp.active_profile_id) ??
-    resp.profiles.find((p) => p.id === "official");
-  if (!active) return null;
-  if (active.built_in || active.id === "official") return officialLabel;
-  return active.name || active.id;
-}
+export {
+  DEFAULT_CLAUDE_PROVIDER_PRESETS,
+  getActiveClaudeProviderDisplayName,
+  isUnsupportedClaudeProfilesError,
+  sortClaudeProfiles,
+  validateClaudeBaseURL,
+  validateClaudeModelOverride,
+  validateClaudeProfileName,
+} from "./claudeProviderHelpers.js";
 
 export interface ClaudeProvidersPanelProps {
   client: HydraClient;
@@ -432,10 +291,7 @@ export function ClaudeProvidersPanel({
 
   const applyPreset = (preset: ClaudeProviderPreset) => {
     setPresetId(preset.preset_id);
-    if (
-      !editingProfile &&
-      (!name.trim() || presetNamesSet.has(name.trim().toLowerCase()))
-    ) {
+    if (!editingProfile && (!name.trim() || presetNamesSet.has(name.trim().toLowerCase()))) {
       setName(preset.preset_id === "custom" ? "" : preset.name);
     }
     setBaseUrl(preset.base_url ?? "");
@@ -588,16 +444,10 @@ export function ClaudeProvidersPanel({
       if (Array.isArray(resp.payload?.profiles)) {
         setProfiles(sortClaudeProfiles(resp.payload.profiles));
       }
-      setNotice(
-        t("accounts.claudeProviders.noticeActivated", {
-          name: profile.name,
-        })
-      );
+      setNotice(t("accounts.claudeProviders.noticeActivated", { name: profile.name }));
     } catch (err) {
       if (!mountedRef.current || activeMachineIdRef.current !== targetMachineId) return;
-      setActionErr(
-        err instanceof Error ? err.message : t("accounts.claudeProviders.errActivate")
-      );
+      setActionErr(err instanceof Error ? err.message : t("accounts.claudeProviders.errActivate"));
     } finally {
       if (mountedRef.current && activeMachineIdRef.current === targetMachineId) {
         setBusyKey(null);
@@ -768,290 +618,42 @@ export function ClaudeProvidersPanel({
         </div>
       )}
 
-      {/* Add / Edit Form */}
-      {formOpen && (
-        <form
-          data-testid="claude-profile-form"
-          onSubmit={(e) => void handleSave(e)}
-          className="rounded-xl border border-accent-line/60 bg-surface-subtle p-4 space-y-3.5"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 text-xs font-semibold text-fg min-w-0">
-              <Sparkles className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
-              <span className="truncate">
-                {editingProfile
-                  ? t("accounts.claudeProviders.formEditTitle", { name: editingProfile.name })
-                  : t("accounts.claudeProviders.formCreateTitle")}
-              </span>
-            </div>
-            <button
-              type="button"
-              onClick={resetForm}
-              aria-label={t("common.close")}
-              className="h-6 w-6 inline-flex items-center justify-center rounded-md text-fg-muted hover:text-fg hover:bg-hover transition shrink-0"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          </div>
+      {formOpen &&
+        renderClaudeProfileForm({
+          t,
+          editingProfile,
+          presets,
+          presetId,
+          name,
+          baseUrl,
+          authMode,
+          authToken,
+          modelHint,
+          model,
+          sonnetModel,
+          opusModel,
+          haikuModel,
+          disableTraffic,
+          activateNow,
+          advancedOpen,
+          isRO,
+          busyKey,
+          onApplyPreset: applyPreset,
+          onNameChange: setName,
+          onAuthModeChange: setAuthMode,
+          onBaseUrlChange: setBaseUrl,
+          onAuthTokenChange: setAuthToken,
+          onToggleAdvanced: () => setAdvancedOpen((v) => !v),
+          onModelChange: setModel,
+          onSonnetModelChange: setSonnetModel,
+          onOpusModelChange: setOpusModel,
+          onHaikuModelChange: setHaikuModel,
+          onDisableTrafficChange: setDisableTraffic,
+          onActivateNowChange: setActivateNow,
+          onCancel: resetForm,
+          onSubmit: (e) => void handleSave(e),
+        })}
 
-          {/* 6 Quick Preset Chips */}
-          <div className="space-y-1.5">
-            <div className="text-[11px] font-medium text-fg-muted">
-              {t("accounts.claudeProviders.presetsLabel")}
-            </div>
-            <div className="flex flex-wrap gap-1.5" data-testid="claude-preset-chips">
-              {presets.map((preset) => {
-                const selected = presetId === preset.preset_id;
-                return (
-                  <button
-                    key={preset.preset_id}
-                    type="button"
-                    data-testid={`claude-preset-btn-${preset.preset_id}`}
-                    onClick={() => applyPreset(preset)}
-                    className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
-                      selected
-                        ? "border-accent-line bg-accent/15 text-accent-text"
-                        : "border-line bg-surface text-fg-secondary hover:bg-hover hover:text-fg"
-                    }`}
-                  >
-                    {preset.name}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <label className="block space-y-1">
-              <span className="text-[11px] font-medium text-fg-secondary">
-                {t("accounts.claudeProviders.nameLabel")}
-              </span>
-              <input
-                type="text"
-                data-testid="claude-profile-name-input"
-                maxLength={64}
-                disabled={busyKey === "save"}
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder={t("accounts.claudeProviders.namePlaceholder")}
-                className="w-full rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg placeholder:text-fg-faint focus:border-accent-line focus:outline-none disabled:opacity-50"
-              />
-            </label>
-
-            <label className="block space-y-1">
-              <span className="text-[11px] font-medium text-fg-secondary">
-                {t("accounts.claudeProviders.authModeLabel")}
-              </span>
-              <select
-                data-testid="claude-profile-authmode-select"
-                disabled={busyKey === "save"}
-                value={authMode}
-                onChange={(e) => setAuthMode(e.target.value as ClaudeProviderAuthMode)}
-                className="w-full rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg focus:border-accent-line focus:outline-none disabled:opacity-50"
-              >
-                <option value="auth_token">
-                  {t("accounts.claudeProviders.authModeTokenOption")}
-                </option>
-                <option value="api_key">
-                  {t("accounts.claudeProviders.authModeApiKeyOption")}
-                </option>
-              </select>
-            </label>
-          </div>
-
-          <label className="block space-y-1">
-            <span className="text-[11px] font-medium text-fg-secondary">
-              {t("accounts.claudeProviders.baseUrlLabel")}
-            </span>
-            <input
-              type="url"
-              data-testid="claude-profile-baseurl-input"
-              maxLength={256}
-              disabled={busyKey === "save"}
-              value={baseUrl}
-              onChange={(e) => setBaseUrl(e.target.value)}
-              placeholder={t("accounts.claudeProviders.baseUrlPlaceholder")}
-              className="w-full rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs font-mono text-fg placeholder:text-fg-faint focus:border-accent-line focus:outline-none disabled:opacity-50"
-            />
-            <span className="block text-[10.5px] text-fg-muted leading-snug">
-              {t("accounts.claudeProviders.baseUrlHint")}
-            </span>
-          </label>
-
-          <label className="block space-y-1">
-            <span className="text-[11px] font-medium text-fg-secondary">
-              {t("accounts.claudeProviders.tokenInputLabel")}
-            </span>
-            <input
-              type="password"
-              autoComplete="new-password"
-              data-testid="claude-profile-token-input"
-              disabled={busyKey === "save"}
-              value={authToken}
-              onChange={(e) => setAuthToken(e.target.value)}
-              placeholder={
-                editingProfile
-                  ? t("accounts.claudeProviders.tokenPlaceholderEdit", {
-                      mask: editingProfile.token_masked || "••••",
-                    })
-                  : t("accounts.claudeProviders.tokenPlaceholderNew")
-              }
-              className="w-full rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs font-mono text-fg placeholder:text-fg-faint focus:border-accent-line focus:outline-none disabled:opacity-50"
-            />
-            {editingProfile && (
-              <span className="block text-[10.5px] text-fg-muted leading-snug">
-                {t("accounts.claudeProviders.tokenEditHint", {
-                  mask: editingProfile.token_masked || "••••",
-                })}
-              </span>
-            )}
-          </label>
-
-          {/* Collapsible Advanced Model Overrides */}
-          <div className="border-t border-line-subtle pt-2.5 space-y-2.5">
-            <button
-              type="button"
-              data-testid="claude-profile-advanced-toggle"
-              aria-expanded={advancedOpen}
-              onClick={() => setAdvancedOpen((v) => !v)}
-              className="inline-flex items-center gap-1 text-[11px] font-medium text-fg-muted hover:text-fg transition"
-            >
-              {advancedOpen ? (
-                <ChevronDown className="h-3.5 w-3.5" />
-              ) : (
-                <ChevronRight className="h-3.5 w-3.5" />
-              )}
-              <span>{t("accounts.claudeProviders.advancedToggle")}</span>
-            </button>
-
-            {advancedOpen && (
-              <div
-                data-testid="claude-profile-advanced-section"
-                className="space-y-2.5 rounded-lg border border-line-subtle bg-canvas p-3"
-              >
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <label className="block space-y-1">
-                    <span className="text-[10.5px] font-medium text-fg-muted">
-                      {t("accounts.claudeProviders.modelLabel")}
-                    </span>
-                    <input
-                      type="text"
-                      data-testid="claude-profile-model-input"
-                      disabled={busyKey === "save"}
-                      value={model}
-                      onChange={(e) => setModel(e.target.value)}
-                      placeholder={modelHint || "e.g. MiniMax-M2.5"}
-                      className="w-full rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs font-mono text-fg placeholder:text-fg-faint focus:border-accent-line focus:outline-none disabled:opacity-50"
-                    />
-                  </label>
-
-                  <label className="block space-y-1">
-                    <span className="text-[10.5px] font-medium text-fg-muted">
-                      {t("accounts.claudeProviders.sonnetLabel")}
-                    </span>
-                    <input
-                      type="text"
-                      data-testid="claude-profile-sonnet-input"
-                      disabled={busyKey === "save"}
-                      value={sonnetModel}
-                      onChange={(e) => setSonnetModel(e.target.value)}
-                      className="w-full rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs font-mono text-fg placeholder:text-fg-faint focus:border-accent-line focus:outline-none disabled:opacity-50"
-                    />
-                  </label>
-
-                  <label className="block space-y-1">
-                    <span className="text-[10.5px] font-medium text-fg-muted">
-                      {t("accounts.claudeProviders.opusLabel")}
-                    </span>
-                    <input
-                      type="text"
-                      data-testid="claude-profile-opus-input"
-                      disabled={busyKey === "save"}
-                      value={opusModel}
-                      onChange={(e) => setOpusModel(e.target.value)}
-                      className="w-full rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs font-mono text-fg placeholder:text-fg-faint focus:border-accent-line focus:outline-none disabled:opacity-50"
-                    />
-                  </label>
-
-                  <label className="block space-y-1">
-                    <span className="text-[10.5px] font-medium text-fg-muted">
-                      {t("accounts.claudeProviders.haikuLabel")}
-                    </span>
-                    <input
-                      type="text"
-                      data-testid="claude-profile-haiku-input"
-                      disabled={busyKey === "save"}
-                      value={haikuModel}
-                      onChange={(e) => setHaikuModel(e.target.value)}
-                      className="w-full rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs font-mono text-fg placeholder:text-fg-faint focus:border-accent-line focus:outline-none disabled:opacity-50"
-                    />
-                  </label>
-                </div>
-
-                <label className="flex items-start gap-2 cursor-pointer pt-1">
-                  <input
-                    type="checkbox"
-                    data-testid="claude-profile-disable-traffic"
-                    disabled={busyKey === "save"}
-                    checked={disableTraffic}
-                    onChange={(e) => setDisableTraffic(e.target.checked)}
-                    className="mt-0.5 h-3.5 w-3.5 rounded border-line-strong bg-input accent-accent shrink-0"
-                  />
-                  <div className="min-w-0">
-                    <div className="text-[11px] font-medium text-fg">
-                      {t("accounts.claudeProviders.disableTrafficLabel")}
-                    </div>
-                    <p className="text-[10.5px] text-fg-muted leading-snug">
-                      {t("accounts.claudeProviders.disableTrafficHint")}
-                    </p>
-                  </div>
-                </label>
-              </div>
-            )}
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-line-subtle">
-            <label className="inline-flex items-center gap-2 text-xs text-fg-secondary cursor-pointer">
-              <input
-                type="checkbox"
-                data-testid="claude-profile-activate-checkbox"
-                disabled={busyKey === "save"}
-                checked={activateNow}
-                onChange={(e) => setActivateNow(e.target.checked)}
-                className="h-3.5 w-3.5 rounded border-line-strong bg-input accent-accent shrink-0"
-              />
-              <span>{t("accounts.claudeProviders.activateNowLabel")}</span>
-            </label>
-
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                data-testid="claude-profile-cancel-btn"
-                disabled={busyKey === "save"}
-                onClick={resetForm}
-                className="h-7 px-3 rounded-lg border border-line bg-surface hover:bg-hover disabled:opacity-40 text-xs font-medium text-fg-secondary transition"
-              >
-                {t("common.cancel")}
-              </button>
-              <button
-                type="submit"
-                data-testid="claude-profile-save-btn"
-                disabled={isRO || busyKey !== null}
-                className="h-7 px-3 inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 text-xs font-semibold text-accent-fg transition"
-              >
-                {busyKey === "save" && <Loader2 className="h-3 w-3 animate-spin" />}
-                <span>
-                  {busyKey === "save"
-                    ? t("accounts.claudeProviders.savingBtn")
-                    : t("accounts.claudeProviders.saveBtn")}
-                </span>
-              </button>
-            </div>
-          </div>
-        </form>
-      )}
-
-      {/* Profiles List */}
       {loading && !profiles ? (
         <div className="flex items-center gap-2 py-6 text-xs text-fg-muted">
           <Loader2 className="h-4 w-4 animate-spin" />
@@ -1059,182 +661,19 @@ export function ClaudeProvidersPanel({
         </div>
       ) : (
         <div className="space-y-2.5">
-          {(profiles ?? []).map((profile) => {
-            const isBuiltIn = Boolean(profile.built_in || profile.id === "official");
-            const isActivating = busyKey === `activate:${profile.id}`;
-            const isDeleting = busyKey === `delete:${profile.id}`;
-            const isConfirmingDelete = confirmDeleteId === profile.id;
-
-            return (
-              <div
-                key={profile.id}
-                data-testid={`claude-profile-card-${profile.id}`}
-                className={`rounded-xl border p-3.5 space-y-2 transition min-w-0 ${
-                  profile.active
-                    ? "border-success-line bg-success-subtle/20"
-                    : "border-line bg-surface-subtle"
-                }`}
-              >
-                <div className="flex flex-wrap items-start justify-between gap-2">
-                  <div className="min-w-0 space-y-1">
-                    <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                      <span className="text-xs font-semibold text-fg break-words">
-                        {profile.name}
-                      </span>
-                      {isBuiltIn && (
-                        <span
-                          data-testid={`claude-profile-builtin-${profile.id}`}
-                          className="rounded border border-line bg-hover px-1.5 py-0.25 text-[10px] font-medium text-fg-secondary shrink-0"
-                        >
-                          {t("accounts.claudeProviders.builtInBadge")}
-                        </span>
-                      )}
-                      {profile.active && (
-                        <span
-                          data-testid={`claude-profile-active-${profile.id}`}
-                          className="inline-flex items-center gap-1 rounded border border-success-line bg-success-subtle px-1.5 py-0.25 text-[10px] font-semibold text-success shrink-0"
-                        >
-                          <Check className="h-2.5 w-2.5 shrink-0" />
-                          <span>{t("accounts.claudeProviders.activeBadge")}</span>
-                        </span>
-                      )}
-                    </div>
-
-                    {isBuiltIn ? (
-                      <p className="text-[11px] text-fg-muted leading-snug">
-                        {t("accounts.claudeProviders.officialDesc")}
-                      </p>
-                    ) : (
-                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-fg-secondary min-w-0">
-                        {profile.base_url && (
-                          <span className="inline-flex items-center gap-1 font-mono text-[10.5px] break-all min-w-0">
-                            <Globe className="h-3 w-3 text-fg-muted shrink-0" />
-                            <span>{profile.base_url}</span>
-                          </span>
-                        )}
-                        {profile.has_token && (
-                          <span className="inline-flex items-center gap-1 font-mono text-[10.5px] text-fg-muted shrink-0">
-                            <KeyRound className="h-3 w-3 shrink-0" />
-                            <span>{t("accounts.claudeProviders.tokenLabel")}</span>
-                            <code
-                              data-testid={`claude-profile-mask-${profile.id}`}
-                              className="rounded bg-canvas border border-line-subtle px-1 py-0.25 text-fg"
-                            >
-                              {profile.token_masked || "••••"}
-                            </code>
-                          </span>
-                        )}
-                      </div>
-                    )}
-
-                    {!isBuiltIn && (
-                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                        <span className="rounded border border-line-subtle bg-canvas px-1.5 py-0.25 font-mono text-[10px] text-fg-muted">
-                          {profile.auth_mode === "api_key"
-                            ? t("accounts.claudeProviders.authModeApiKey")
-                            : t("accounts.claudeProviders.authModeAuthToken")}
-                        </span>
-                        {profile.model && (
-                          <span className="inline-flex items-center gap-1 rounded border border-line-subtle bg-canvas px-1.5 py-0.25 font-mono text-[10px] text-fg-secondary">
-                            <Cpu className="h-2.5 w-2.5 shrink-0 text-fg-muted" />
-                            <span>
-                              {t("accounts.claudeProviders.modelBadge", {
-                                model: profile.model,
-                              })}
-                            </span>
-                          </span>
-                        )}
-                        {profile.disable_nonessential_traffic && (
-                          <span className="rounded border border-line-subtle bg-canvas px-1.5 py-0.25 text-[10px] text-fg-muted">
-                            {t("accounts.claudeProviders.nonEssentialOffBadge")}
-                          </span>
-                        )}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Row Actions */}
-                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                    {!profile.active && (
-                      <button
-                        type="button"
-                        data-testid={`claude-profile-use-${profile.id}`}
-                        disabled={isRO || busyKey !== null}
-                        onClick={() => void handleActivate(profile)}
-                        className="h-7 px-2.5 inline-flex items-center gap-1 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 text-[11px] font-semibold text-accent-fg transition"
-                      >
-                        {isActivating && <Loader2 className="h-3 w-3 animate-spin" />}
-                        <span>{t("accounts.claudeProviders.useBtn")}</span>
-                      </button>
-                    )}
-
-                    {!isBuiltIn && (
-                      <>
-                        <button
-                          type="button"
-                          data-testid={`claude-profile-edit-${profile.id}`}
-                          disabled={isRO || busyKey !== null}
-                          onClick={() => openEditForm(profile)}
-                          className="h-7 px-2 inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover disabled:opacity-40 text-[11px] font-medium text-fg-secondary hover:text-fg transition"
-                        >
-                          <Pencil className="h-3 w-3 shrink-0" />
-                          <span>{t("accounts.claudeProviders.editBtn")}</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          data-testid={`claude-profile-delete-${profile.id}`}
-                          disabled={isRO || busyKey !== null}
-                          onClick={() =>
-                            setConfirmDeleteId(isConfirmingDelete ? null : profile.id)
-                          }
-                          className="h-7 px-2 inline-flex items-center gap-1 rounded-lg border border-danger-line/60 bg-danger-subtle/50 hover:bg-danger-subtle disabled:opacity-40 text-[11px] font-medium text-danger transition"
-                        >
-                          <Trash2 className="h-3 w-3 shrink-0" />
-                          <span>{t("accounts.claudeProviders.deleteBtn")}</span>
-                        </button>
-                      </>
-                    )}
-                  </div>
-                </div>
-
-                {/* Inline Delete Confirmation */}
-                {isConfirmingDelete && !isBuiltIn && (
-                  <div
-                    role="alertdialog"
-                    data-testid={`claude-profile-delete-confirm-${profile.id}`}
-                    className="rounded-lg border border-danger-line bg-danger-subtle/70 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]"
-                  >
-                    <span className="text-danger leading-snug">
-                      {t("accounts.claudeProviders.deleteConfirmDesc", {
-                        name: profile.name,
-                      })}
-                    </span>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        disabled={isDeleting}
-                        onClick={() => setConfirmDeleteId(null)}
-                        className="h-6.5 px-2.5 rounded-md border border-line bg-surface hover:bg-hover text-[11px] font-medium text-fg-secondary transition"
-                      >
-                        {t("common.cancel")}
-                      </button>
-                      <button
-                        type="button"
-                        data-testid={`claude-profile-delete-confirm-btn-${profile.id}`}
-                        disabled={isRO || isDeleting}
-                        onClick={() => void handleDelete(profile)}
-                        className="h-6.5 px-2.5 inline-flex items-center gap-1 rounded-md bg-danger-solid hover:opacity-90 disabled:opacity-40 text-[11px] font-semibold text-white transition"
-                      >
-                        {isDeleting && <Loader2 className="h-3 w-3 animate-spin" />}
-                        <span>{t("accounts.claudeProviders.deleteConfirmBtn")}</span>
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </div>
-            );
-          })}
+          {(profiles ?? []).map((profile) =>
+            renderClaudeProfileCard({
+              t,
+              profile,
+              isRO,
+              busyKey,
+              confirmDeleteId,
+              onActivate: (p) => void handleActivate(p),
+              onEdit: openEditForm,
+              onToggleDeleteConfirm: setConfirmDeleteId,
+              onConfirmDelete: (p) => void handleDelete(p),
+            })
+          )}
         </div>
       )}
     </div>
