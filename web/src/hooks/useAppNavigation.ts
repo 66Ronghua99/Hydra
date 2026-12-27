@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { MachineInfo, SessionSummary } from "@hydra/protocol";
+import {
+  MOBILE_BACK_PRIORITY,
+  useMobileBackLayer,
+} from "../components/mobile/MobileBackStackContext.js";
 import { sessionCompositeKey } from "../views/sorting.js";
 import {
   closeProjectNav,
@@ -228,48 +232,18 @@ export function useAppNavigation({
   const mainScrollRef = useRef<HTMLDivElement | null>(null);
   const savedScrollTopRef = useRef<Record<string, number>>({});
   const prevMainViewKeyRef = useRef<string>("");
-  const fromHistoryEventRef = useRef<boolean>(false);
-  const prevStructuralKeyRef = useRef<string>("");
 
-  // Sync mobile navigation state to URL hash using pushState for structural view transitions
-  // (so Android hardware Back steps cleanly out of chat -> project -> workspace).
+  // Sync mobile navigation state to URL hash using replaceState ONLY (never pushState),
+  // preserving window.history.state (including __hydraMobileDepth).
+  // Hierarchical Back navigation is owned exclusively by MobileBackStackProvider, so
+  // pressing Back on mobile NEVER reverts selectedMachineId or jumps to stale tabs.
   useEffect(() => {
     if (typeof window === "undefined" || isDesktop) return;
     const nextHash = serializeNavToHash(nav);
-    const structuralKey = computeMobileStructuralKey(nav);
-
-    if (fromHistoryEventRef.current) {
-      fromHistoryEventRef.current = false;
-      prevStructuralKeyRef.current = structuralKey;
-      return;
-    }
-
-    const isInitial = prevStructuralKeyRef.current === "";
-    const isStructuralChange = !isInitial && prevStructuralKeyRef.current !== structuralKey;
-    prevStructuralKeyRef.current = structuralKey;
-
     if (window.location.hash !== nextHash) {
-      if (isStructuralChange) {
-        window.history.pushState(null, "", nextHash);
-      } else {
-        window.history.replaceState(null, "", nextHash);
-      }
+      window.history.replaceState(window.history.state, "", nextHash);
     }
   }, [nav, isDesktop]);
-
-  useEffect(() => {
-    if (typeof window === "undefined" || isDesktop) return;
-    const onHistoryNav = () => {
-      fromHistoryEventRef.current = true;
-      setNav(parseNavFromHash(window.location.hash));
-    };
-    window.addEventListener("popstate", onHistoryNav);
-    window.addEventListener("hashchange", onHistoryNav);
-    return () => {
-      window.removeEventListener("popstate", onHistoryNav);
-      window.removeEventListener("hashchange", onHistoryNav);
-    };
-  }, [isDesktop]);
 
   const activeMachine = useMemo(() => {
     if (machines.length === 0) return null;
@@ -360,6 +334,7 @@ export function useAppNavigation({
   }, [currentMainViewKey, isDesktop]);
 
   const selectMachine = useCallback((id: string) => {
+    setCoworkersMobileImmersive(false);
     setNav((prev) => ({
       ...prev,
       selectedMachineId: id,
@@ -367,6 +342,10 @@ export function useAppNavigation({
         prev.focusedProject && prev.focusedProject.machineId !== id
           ? null
           : prev.focusedProject,
+      activeSessionKey:
+        prev.activeSessionKey && !prev.activeSessionKey.startsWith(`${id}:`)
+          ? null
+          : prev.activeSessionKey,
     }));
   }, []);
 
@@ -415,6 +394,26 @@ export function useAppNavigation({
   const backFromSession = useCallback(() => {
     setNav((prev) => closeSessionNav(prev));
   }, []);
+
+  const hasFocusedProjectLayer =
+    !isDesktop &&
+    Boolean(nav.focusedProject) &&
+    (nav.section === "workspace" ||
+      (Boolean(syncedActiveSession) && nav.returnTo === "project"));
+
+  useMobileBackLayer({
+    id: "nav:focused-project",
+    active: hasFocusedProjectLayer,
+    priority: MOBILE_BACK_PRIORITY.project,
+    onBack: closeProject,
+  });
+
+  useMobileBackLayer({
+    id: "nav:active-session",
+    active: !isDesktop && Boolean(syncedActiveSession),
+    priority: MOBILE_BACK_PRIORITY.view,
+    onBack: backFromSession,
+  });
 
   const openTasksForMachine = useCallback(
     (machineId: string) => {

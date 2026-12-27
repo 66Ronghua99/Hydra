@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import {
   ArrowUpCircle,
   ChevronRight,
@@ -32,6 +32,10 @@ import {
   type AccountsSubTab,
 } from "./accounts/AccountsSettingsSection.js";
 import { MobileTopBar } from "./mobile/MobileTopBar.js";
+import {
+  MOBILE_BACK_PRIORITY,
+  useMobileBackLayer,
+} from "./mobile/MobileBackStackContext.js";
 import { useIsCompactMobile } from "./mobile/useIsMobile.js";
 import { useTranslation } from "../i18n/index.js";
 
@@ -131,6 +135,24 @@ export function SettingsModal({
     setSection("machine_skills");
     setMobileView("detail");
   };
+
+  const handleBackToMobileIndex = useCallback(() => {
+    setMobileView("index");
+  }, []);
+
+  useMobileBackLayer({
+    id: "settings-modal:index",
+    active: true,
+    priority: MOBILE_BACK_PRIORITY.settings_index,
+    onBack: onClose,
+  });
+
+  useMobileBackLayer({
+    id: "settings-modal:detail",
+    active: isMobile && mobileView === "detail",
+    priority: MOBILE_BACK_PRIORITY.settings_detail,
+    onBack: handleBackToMobileIndex,
+  });
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {

@@ -44,6 +44,10 @@ import { WorkroomStageHeader } from "../components/coworkers/WorkroomStageHeader
 import { WorkroomsListRail } from "../components/coworkers/WorkroomsListRail.js";
 import { getRightRailToggleIndicator } from "../components/coworkers/coworkersRailLayout.js";
 import { MobileTopBar } from "../components/mobile/MobileTopBar.js";
+import {
+  MOBILE_BACK_PRIORITY,
+  useMobileBackLayer,
+} from "../components/mobile/MobileBackStackContext.js";
 import { useIsCompactMobile, useIsMobile } from "../components/mobile/useIsMobile.js";
 import {
   getWorkroomPrimaryWorkspace,
@@ -594,6 +598,77 @@ function CoworkersViewInner({
     },
     [closeRightDrawer]
   );
+
+  const handleExitMobileWorkroom = useCallback(() => {
+    setPerspective("feed");
+    setInspectedMemberId(null);
+    closeRightDrawer();
+    closeLeftDrawer();
+    setMobileInRoom(false);
+  }, [closeLeftDrawer, closeRightDrawer]);
+
+  const handleBackToFeed = useCallback(() => {
+    setPerspective("feed");
+  }, []);
+
+  const handleCloseInlineFileModal = useCallback(
+    () => setInlineFileModal(null),
+    [setInlineFileModal]
+  );
+  const handleCloseInlineDiffModal = useCallback(
+    () => setInlineDiffModal(null),
+    [setInlineDiffModal]
+  );
+  const handleCloseRosterProfile = useCallback(() => setSelectedRosterKey(null), []);
+
+  useMobileBackLayer({
+    id: "coworkers:workroom-feed",
+    active: isTabVisible && isWorkroomMobileImmersive,
+    priority: MOBILE_BACK_PRIORITY.view,
+    onBack: handleExitMobileWorkroom,
+  });
+
+  useMobileBackLayer({
+    id: "coworkers:member-perspective",
+    active: isTabVisible && isMobile && isMemberPerspective,
+    priority: MOBILE_BACK_PRIORITY.subview,
+    onBack: handleBackToFeed,
+  });
+
+  useMobileBackLayer({
+    id: "coworkers:right-drawer",
+    active: isTabVisible && isMobile && mobileRightOpen && Boolean(selectedWorkroom),
+    priority: MOBILE_BACK_PRIORITY.drawer,
+    onBack: closeRightDrawer,
+  });
+
+  useMobileBackLayer({
+    id: "coworkers:left-drawer",
+    active: isTabVisible && isMobile && mobileLeftOpen,
+    priority: MOBILE_BACK_PRIORITY.drawer,
+    onBack: closeLeftDrawer,
+  });
+
+  useMobileBackLayer({
+    id: "coworkers:inline-file-modal",
+    active: isTabVisible && isMobile && Boolean(inlineFileModal),
+    priority: MOBILE_BACK_PRIORITY.drawer,
+    onBack: handleCloseInlineFileModal,
+  });
+
+  useMobileBackLayer({
+    id: "coworkers:inline-diff-modal",
+    active: isTabVisible && isMobile && Boolean(inlineDiffModal),
+    priority: MOBILE_BACK_PRIORITY.drawer,
+    onBack: handleCloseInlineDiffModal,
+  });
+
+  useMobileBackLayer({
+    id: "coworkers:roster-profile-drawer",
+    active: isTabVisible && isMobile && Boolean(selectedRosterCoworker),
+    priority: MOBILE_BACK_PRIORITY.drawer,
+    onBack: handleCloseRosterProfile,
+  });
 
   const handleLoadMoreFeed = useCallback(() => {
     void handleLoadMoreMessages();
@@ -1170,7 +1245,7 @@ function CoworkersViewInner({
                     <MobileTopBar
                       testId="mobile-workroom-top-bar"
                       backTestId="mobile-workroom-back-btn"
-                      onBack={() => setMobileInRoom(false)}
+                      onBack={handleExitMobileWorkroom}
                       backAriaLabel={t("mobile.workroom.backToListAria")}
                       title={selectedWorkroom.title}
                       subtitle={mobileWorkroomSubtitle}

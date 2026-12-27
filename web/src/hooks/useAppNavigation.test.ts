@@ -305,17 +305,22 @@ describe("navigation & scroll key invariants", () => {
 });
 
 describe("useAppNavigation hook integration", () => {
-  it("syncs mobile URL hash via pushState/replaceState, saves/restores scroll, and handles pruning/rebind/reset", () => {
+  it("syncs mobile URL hash strictly via replaceState (preserving history.state), ignores popstate machine rollbacks, saves/restores scroll, and handles pruning/rebind/reset", () => {
     const pushState = vi.fn((_data: unknown, _unused: string, url?: string | URL | null) => {
       if (typeof url === "string") fakeWindow.location.hash = url;
     });
-    const replaceState = vi.fn((_data: unknown, _unused: string, url?: string | URL | null) => {
+    const replaceState = vi.fn((data: unknown, _unused: string, url?: string | URL | null) => {
+      fakeWindow.history.state = data;
       if (typeof url === "string") fakeWindow.location.hash = url;
     });
     const listeners = new Map<string, Set<() => void>>();
     const fakeWindow = {
       location: { hash: "" },
-      history: { pushState, replaceState },
+      history: {
+        state: { __hydraMobileDepth: 0 } as unknown,
+        pushState,
+        replaceState,
+      },
       addEventListener: (ev: string, cb: () => void) => {
         const set = listeners.get(ev) ?? new Set();
         set.add(cb);
@@ -345,26 +350,63 @@ describe("useAppNavigation hook integration", () => {
 
     const scrollEl = { scrollTop: 0 } as HTMLDivElement;
 
-    // Initial render: replaces initial hash, selects online machine m1
+    // Initial render: replaces initial hash while preserving __hydraMobileDepth, selects online machine m1
     let state = renderHook(() => useAppNavigation(params));
     state.mainScrollRef.current = scrollEl;
     expect(state.activeMachineId).toBe("m1");
     expect(state.mountedMobileSections).toEqual(["inbox"]);
     expect(replaceState).toHaveBeenCalledTimes(1);
+    expect(replaceState.mock.calls[0]?.[0]).toEqual({ __hydraMobileDepth: 0 });
     expect(pushState).not.toHaveBeenCalled();
 
-    // User scrolls inbox to 240px, then opens session s1 -> structural change triggers pushState
+    // Switching tabs & machines ONLY uses replaceState (never pushState) and preserves history.state
+    fakeWindow.history.state = { __hydraMobileDepth: 2 };
+    state.setSection("workspace");
+    state = renderHook(() => useAppNavigation(params));
+    state.selectMachine("m2");
+    state = renderHook(() => useAppNavigation(params));
+    expect(state.activeMachineId).toBe("m2");
+    expect(pushState).not.toHaveBeenCalled();
+    expect(fakeWindow.history.state).toEqual({ __hydraMobileDepth: 2 });
+
+    // Even if a popstate event occurs while location.hash still shows m1, useAppNavigation
+    // MUST NOT blindly revert selectedMachineId back to m1 (MobileBackStackProvider owns Back).
+    expect(listeners.get("popstate")?.size ?? 0).toBe(0);
+    expect(listeners.get("hashchange")?.size ?? 0).toBe(0);
+
+    // Switch back to inbox on m1 and scroll to 240px, then open session s1 -> still replaceState only
+    state.setSection("inbox");
+    state.selectMachine("m1");
+    state = renderHook(() => useAppNavigation(params));
     scrollEl.scrollTop = 240;
     state.selectSession(s1, "inbox");
     state = renderHook(() => useAppNavigation(params));
     expect(state.syncedActiveSession).toBe(s1);
-    expect(pushState).toHaveBeenCalledTimes(1);
+    expect(pushState).not.toHaveBeenCalled();
     expect(fakeWindow.location.hash).toContain("chat=m1%3Aagy%3As1");
+    expect(fakeWindow.history.state).toEqual({ __hydraMobileDepth: 2 });
 
     // Re-render to flush LRU snapshot reconciliation
     state = renderHook(() => useAppNavigation(params));
     expect(state.mobileKeepAliveSessionKeys).toEqual(["m1:agy:s1"]);
     expect(state.mobileKeepAliveSnapshots["m1:agy:s1"]).toBe(s1);
+
+    // Switching machine clears coworkersMobileImmersive & cross-machine activeSessionKey
+    state.setCoworkersMobileImmersive(true);
+    state = renderHook(() => useAppNavigation(params));
+    expect(state.coworkersMobileImmersive).toBe(true);
+    state.selectMachine("m2");
+    state = renderHook(() => useAppNavigation(params));
+    expect(state.coworkersMobileImmersive).toBe(false);
+    expect(state.nav.activeSessionKey).toBeNull();
+    expect(state.activeMachineId).toBe("m2");
+
+    // Re-open s1 on m1 for rebind & scroll restore tests
+    state.selectMachine("m1");
+    state = renderHook(() => useAppNavigation(params));
+    state.selectSession(s1, "inbox");
+    state = renderHook(() => useAppNavigation(params));
+    state = renderHook(() => useAppNavigation(params));
 
     // Rebind active session s1 -> s1-bound
     const s1Bound = makeSession("m1", "s1-bound", { title: "Bound" });
@@ -398,6 +440,7 @@ describe("useAppNavigation hook integration", () => {
     expect(state.nav.section).toBe("tasks");
     expect(state.activeMachineId).toBe("m2");
     expect(state.mountedMobileSections).toContain("tasks");
+    expect(pushState).not.toHaveBeenCalled();
 
     // Revoking m1 prunes m1 keep-alive keys & snapshots
     state.pruneForRevokedMachine("m1", [m2]);
