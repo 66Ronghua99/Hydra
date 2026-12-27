@@ -2649,3 +2649,97 @@ func TestCoworkerWorkGroupsProtocolContracts(t *testing.T) {
 		t.Fatalf("canonical update_workroom_org mismatch:\ngot:  %s\nwant: %s", string(canonOrg), wantOrg)
 	}
 }
+
+func TestMachineAPIKeysAndCLIDescriptorsProtocolContract(t *testing.T) {
+	if ActionListMachineAPIKeys != "list_machine_api_keys" {
+		t.Fatalf("ActionListMachineAPIKeys = %q", ActionListMachineAPIKeys)
+	}
+	if IsControlWriteAction(ActionListMachineAPIKeys) {
+		t.Fatalf("read action %q must not be in IsControlWriteAction", ActionListMachineAPIKeys)
+	}
+	for _, tc := range []struct {
+		name string
+		val  string
+		want string
+	}{
+		{"ActionSetMachineAPIKey", ActionSetMachineAPIKey, "set_machine_api_key"},
+		{"ActionDeleteMachineAPIKey", ActionDeleteMachineAPIKey, "delete_machine_api_key"},
+	} {
+		if tc.val != tc.want {
+			t.Fatalf("%s = %q, want %q", tc.name, tc.val, tc.want)
+		}
+		if !IsControlWriteAction(tc.val) {
+			t.Fatalf("write action %q must be in IsControlWriteAction", tc.val)
+		}
+	}
+
+	rawSet, err := json.Marshal(SetMachineAPIKeyPayload{
+		EnvKey: "OPENAI_API_KEY",
+		Value:  "sk-test-1234567890",
+	})
+	if err != nil {
+		t.Fatalf("marshal SetMachineAPIKeyPayload: %v", err)
+	}
+	canonSet, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-key-1",
+		MachineID: "m-01",
+		Action:    ActionSetMachineAPIKey,
+		IssuedAt:  1796221500,
+		Nonce:     "nonce-key-1",
+		Payload:   rawSet,
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(set_machine_api_key): %v", err)
+	}
+	wantSet := `{"action":"set_machine_api_key","issued_at":1796221500,"machine_id":"m-01","nonce":"nonce-key-1","payload":{"env_key":"OPENAI_API_KEY","value":"sk-test-1234567890"},"req_id":"req-key-1"}`
+	if string(canonSet) != wantSet {
+		t.Fatalf("canonical set_machine_api_key mismatch:\ngot:  %s\nwant: %s", string(canonSet), wantSet)
+	}
+
+	rawDel, err := json.Marshal(DeleteMachineAPIKeyPayload{
+		EnvKey: "OPENAI_API_KEY",
+	})
+	if err != nil {
+		t.Fatalf("marshal DeleteMachineAPIKeyPayload: %v", err)
+	}
+	canonDel, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-key-2",
+		MachineID: "m-01",
+		Action:    ActionDeleteMachineAPIKey,
+		IssuedAt:  1796221501,
+		Nonce:     "nonce-key-2",
+		Payload:   rawDel,
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(delete_machine_api_key): %v", err)
+	}
+	wantDel := `{"action":"delete_machine_api_key","issued_at":1796221501,"machine_id":"m-01","nonce":"nonce-key-2","payload":{"env_key":"OPENAI_API_KEY"},"req_id":"req-key-2"}`
+	if string(canonDel) != wantDel {
+		t.Fatalf("canonical delete_machine_api_key mismatch:\ngot:  %s\nwant: %s", string(canonDel), wantDel)
+	}
+
+	// Verify CLIDescriptorView round-trip inside GetMachineConfigResponse and GetMachineCLIStatusResponse.
+	desc := CLIDescriptorView{
+		ID:                   "codex",
+		DisplayName:          "Codex",
+		ShortLabel:           "codex",
+		SingleCWD:            false,
+		AuthModes:            []string{"oauth", "api_key"},
+		APIKeyEnvs:           []string{"OPENAI_API_KEY"},
+		SupportsOAuthAccount: true,
+	}
+	rawCfg, err := json.Marshal(GetMachineConfigResponse{
+		MachineID:      "m-01",
+		CLIDescriptors: []CLIDescriptorView{desc},
+	})
+	if err != nil {
+		t.Fatalf("marshal GetMachineConfigResponse: %v", err)
+	}
+	var gotCfg GetMachineConfigResponse
+	if err := json.Unmarshal(rawCfg, &gotCfg); err != nil {
+		t.Fatalf("unmarshal GetMachineConfigResponse: %v", err)
+	}
+	if len(gotCfg.CLIDescriptors) != 1 || gotCfg.CLIDescriptors[0].ID != "codex" || !gotCfg.CLIDescriptors[0].SupportsOAuthAccount {
+		t.Fatalf("unexpected GetMachineConfigResponse.CLIDescriptors: %+v", gotCfg.CLIDescriptors)
+	}
+}

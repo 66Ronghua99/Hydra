@@ -306,11 +306,15 @@ export async function runAgentRestartWithDirtyGuard(
   };
 }
 
-const WINDOWS_CLI_INSTALL_GUIDES: Array<{ id: (typeof ALL_CLIS)[number]; command: string }> = [
-  { id: "codex", command: "npm install -g @openai/codex" },
-  { id: "agy", command: "irm https://antigravity.google/install.ps1 | iex" },
-  { id: "kimi-code", command: "irm https://code.kimi.com/install.ps1 | iex" },
-  { id: "omp", command: "npm install -g @oh-my-pi/pi-coding-agent" },
+const WINDOWS_CLI_INSTALL_GUIDES: Array<{
+  id: (typeof ALL_CLIS)[number];
+  command: string;
+  requiresGitBash: boolean;
+}> = [
+  { id: "codex", command: "npm install -g @openai/codex", requiresGitBash: false },
+  { id: "agy", command: "irm https://antigravity.google/install.ps1 | iex", requiresGitBash: false },
+  { id: "kimi-code", command: "irm https://code.kimi.com/install.ps1 | iex", requiresGitBash: true },
+  { id: "omp", command: "npm install -g @oh-my-pi/pi-coding-agent", requiresGitBash: false },
 ];
 
 export interface RoleDashboardProps {
@@ -409,6 +413,28 @@ export function RoleDashboard({
     () => computeWorkerConfigDiff({ allowedRoots, enabledClis, machineMode }, baselineConfig),
     [allowedRoots, enabledClis, machineMode, baselineConfig]
   );
+
+  const availableCliIds = useMemo<string[]>(() => {
+    if (snapshot.cli_specs && snapshot.cli_specs.length > 0) {
+      return snapshot.cli_specs.map((spec) => spec.id);
+    }
+    return [...ALL_CLIS];
+  }, [snapshot.cli_specs]);
+
+  const windowsInstallGuides = useMemo<
+    Array<{ id: string; command: string; requiresGitBash: boolean }>
+  >(() => {
+    if (snapshot.cli_specs && snapshot.cli_specs.length > 0) {
+      return snapshot.cli_specs
+        .filter((spec) => Boolean(spec.windows_install_command))
+        .map((spec) => ({
+          id: spec.id,
+          command: spec.windows_install_command,
+          requiresGitBash: Boolean(spec.requires_git_bash_on_windows),
+        }));
+    }
+    return WINDOWS_CLI_INSTALL_GUIDES;
+  }, [snapshot.cli_specs]);
   const addedRootSet = useMemo(
     () => new Set(workerConfigDiff.addedRoots),
     [workerConfigDiff.addedRoots]
@@ -1448,7 +1474,7 @@ export function RoleDashboard({
             >
               <summary>{t.dashboard.windowsCliInstallTitle}</summary>
               <div className="cli-guide-list">
-                {WINDOWS_CLI_INSTALL_GUIDES.map((guide) => (
+                {windowsInstallGuides.map((guide) => (
                   <div key={guide.id} className="cmd-box" style={{ margin: 0 }}>
                     <div className="cmd-row">
                       <span>
@@ -1462,7 +1488,7 @@ export function RoleDashboard({
                         {copiedKey === `cli-${guide.id}` ? t.copied : t.copy}
                       </button>
                     </div>
-                    {guide.id === "kimi-code" && (
+                    {guide.requiresGitBash && (
                       <p className="muted" style={{ marginTop: 4, marginBottom: 0 }}>
                         {t.dashboard.kimiGitBashHint}
                       </p>
@@ -1664,7 +1690,7 @@ export function RoleDashboard({
                   )}
                 </div>
                 <div className="cli-checks">
-                  {ALL_CLIS.map((cli) => (
+                  {availableCliIds.map((cli) => (
                     <label key={cli} className="checkbox-row">
                       <input
                         type="checkbox"

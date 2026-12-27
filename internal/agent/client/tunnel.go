@@ -94,6 +94,13 @@ type ServiceRestarter interface {
 	ScheduleServiceRestart(ctx context.Context, params updater.ServiceRestartParams) (*updater.ServiceRestartResult, error)
 }
 
+// APIKeyStore abstracts the write-only local official API key vault (implemented by *secrets.Store).
+type APIKeyStore interface {
+	List() ([]protocol.MachineAPIKeyItem, error)
+	Set(envKey, value string) (protocol.MachineAPIKeyItem, error)
+	Delete(envKey string) (protocol.MachineAPIKeyItem, error)
+}
+
 type stateChangeNotifier interface {
 	NotifySessionStateChanged(ctx context.Context, agentType, sessionID string) bool
 }
@@ -198,6 +205,8 @@ type TunnelClient struct {
 	netSet             NetworkConfigSetter
 	machineCfgMgr      *MachineConfigManager
 	cliInstallMgr      *CLIInstallManager
+	apiKeys            APIKeyStore
+	apiKeyRecycleIdle  func(ctx context.Context, agentType string) (bool, int)
 	activeSessionCount func() int
 	machineName        string
 
@@ -430,6 +439,23 @@ func (tc *TunnelClient) cliInstallManager() *CLIInstallManager {
 	mgr := tc.cliInstallMgr
 	tc.spMu.RUnlock()
 	return mgr
+}
+
+// SetAPIKeyStore binds the write-only local official API key store and an optional
+// idle-driver recycler callback invoked for affected consumer CLIs on set/delete.
+func (tc *TunnelClient) SetAPIKeyStore(store APIKeyStore, recycleIdle func(ctx context.Context, agentType string) (bool, int)) {
+	tc.spMu.Lock()
+	tc.apiKeys = store
+	tc.apiKeyRecycleIdle = recycleIdle
+	tc.spMu.Unlock()
+}
+
+func (tc *TunnelClient) apiKeyStore() (APIKeyStore, func(ctx context.Context, agentType string) (bool, int)) {
+	tc.spMu.RLock()
+	st := tc.apiKeys
+	recycle := tc.apiKeyRecycleIdle
+	tc.spMu.RUnlock()
+	return st, recycle
 }
 
 // SetActiveSessionCounter binds a callback returning the current active runtime session count.

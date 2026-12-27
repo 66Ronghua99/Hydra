@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -12,16 +12,20 @@ import {
   Sparkles,
   Terminal,
 } from "lucide-react";
-import type {
-  CLIBinaryDiscoveryItem,
-  GetMachineCLIStatusResponse,
-  GetMachineConfigResponse,
-  HydraClient,
-  MachineInfo,
-  MachineSkillsStatusResponse,
-  NetworkAccelConfigView,
-  VaultKeyManager,
+import {
+  ActionListMachineAPIKeys,
+  type CLIBinaryDiscoveryItem,
+  type GetMachineCLIStatusResponse,
+  type GetMachineConfigResponse,
+  type HydraClient,
+  type ListMachineAPIKeysResponse,
+  type MachineAPIKeyItem,
+  type MachineInfo,
+  type MachineSkillsStatusResponse,
+  type NetworkAccelConfigView,
+  type VaultKeyManager,
 } from "@hydra/protocol";
+import type { AccountsSubTab } from "./accounts/AccountsSettingsSection.js";
 import { NetworkAccelCard } from "./NetworkAccelCard.js";
 import {
   MachineCLIEnginesPanel,
@@ -63,8 +67,9 @@ export interface MachineSkillsSectionProps {
   onRequestUnlock: () => void;
   onStatusUpdated?: (machineId: string, status: MachineSkillsStatusResponse) => void;
   onMachineRevoked?: (machineId: string) => void;
-  onOpenAccountsTab?: () => void;
+  onOpenAccountsTab?: (subtab?: AccountsSubTab) => void;
   initialSubTab?: MachineSkillsSubTab;
+  initialApiKeys?: MachineAPIKeyItem[] | null;
   initialStatus?: MachineSkillsStatusResponse | null;
   initialNetworkConfig?: NetworkAccelConfigView | null;
   initialMachineConfig?: GetMachineConfigResponse | null;
@@ -87,6 +92,7 @@ export function MachineSkillsSection({
   onMachineRevoked,
   onOpenAccountsTab,
   initialSubTab = "general",
+  initialApiKeys = null,
   initialStatus = null,
   initialNetworkConfig = null,
   initialMachineConfig = null,
@@ -100,6 +106,31 @@ export function MachineSkillsSection({
   const { t } = useTranslation();
   const [subTab, setSubTab] = useState<MachineSkillsSubTab>(initialSubTab);
   const [revokeNotice, setRevokeNotice] = useState("");
+  const [apiKeys, setApiKeys] = useState<MachineAPIKeyItem[] | null>(initialApiKeys);
+
+  useEffect(() => {
+    if (initialApiKeys !== null) return;
+    const targetMachineId = machine?.machine_id ?? "";
+    setApiKeys(null);
+    if (!targetMachineId || !machine?.online || subTab !== "clis") {
+      return;
+    }
+    let cancelled = false;
+    void client
+      .rpc<ListMachineAPIKeysResponse>(targetMachineId, ActionListMachineAPIKeys, {})
+      .then((resp) => {
+        if (cancelled) return;
+        if (!resp.error && Array.isArray(resp.payload?.keys)) {
+          setApiKeys(resp.payload.keys);
+        }
+      })
+      .catch(() => {
+        // Silently degrade for legacy agents without API keys support
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, initialApiKeys, machine?.machine_id, machine?.online, subTab]);
 
   const hasInitialConfigPreset = Boolean(
     initialMachineConfig ||
@@ -497,6 +528,7 @@ export function MachineSkillsSection({
               draft={config.configDraft}
               discovery={config.binaryDiscovery}
               cliStatus={cli.cliStatusLegacyUnsupported ? null : cli.cliStatus}
+              apiKeys={apiKeys}
               cliActionError={cli.cliInstallActionErr}
               startingInstall={cli.startingCliInstall}
               cancellingJob={cli.cancellingCliInstall}

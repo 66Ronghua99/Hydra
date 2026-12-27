@@ -1902,4 +1902,66 @@ describe("Hydra Desktop Companion v2 — State-Aware UI & Security Invariants", 
     expect(blockedSaveRestart.restarted).toBe(false);
     expect(blockedRestartSpy).not.toHaveBeenCalled();
   });
+
+  it("renders dynamic snapshot.cli_specs in RoleDashboard and falls back cleanly when omitted (Stage 0)", () => {
+    const customCliSnap = makeSnapshot({
+      platform: "windows",
+      managed_mode: true,
+      effective_mode: "hub",
+      effective_hub_url: "https://win.tail1234.ts.net",
+      pinned_workbench_url: "https://win.tail1234.ts.net",
+      hub_db: {
+        path: "C:\\Users\\alice\\.hydra\\hub.db",
+        initialized: true,
+        is_laptop: false,
+        laptop_detail: "",
+      },
+      config: {
+        config_exists: true,
+        config_path: "C:\\Users\\alice\\.hydra\\config.yaml",
+        hub_url: "https://win.tail1234.ts.net",
+        machine_id: "m-win",
+        machine_name: "DESKTOP-WIN11",
+        owner_pubkey: "ed25519:abcd1234",
+        mode: "control",
+        allowed_roots: ["C:\\Users\\alice\\projects"],
+        enabled_clis: ["codex", "opencode"],
+        hub_transport_mode: "direct",
+        has_unrestricted_root: false,
+      },
+      cli_specs: [
+        {
+          id: "codex",
+          display_name: "Codex",
+          windows_install_command: "npm install -g @openai/codex",
+          requires_git_bash_on_windows: false,
+        },
+        {
+          id: "opencode",
+          display_name: "OpenCode",
+          windows_install_command: "npm install -g opencode-ai",
+          requires_git_bash_on_windows: false,
+        },
+      ],
+    });
+
+    const dynamicHtml = renderToStaticMarkup(
+      <App initialSnapshot={customCliSnap} initialLocale="en" initialSettingsOpen />
+    );
+    expect(dynamicHtml).toContain("<code>opencode</code>");
+    expect(dynamicHtml).toContain("npm install -g opencode-ai");
+    expect(dynamicHtml).toContain(
+      '<div class="cli-checks"><label class="checkbox-row"><input type="checkbox" checked=""/><code>codex</code></label><label class="checkbox-row"><input type="checkbox" checked=""/><code>opencode</code></label></div>'
+    );
+
+    // When cli_specs is omitted (legacy backend), RoleDashboard falls back to built-in 4 CLIs
+    const fallbackSnap = { ...customCliSnap, cli_specs: undefined };
+    const fallbackHtml = renderToStaticMarkup(
+      <App initialSnapshot={fallbackSnap} initialLocale="en" initialSettingsOpen />
+    );
+    expect(fallbackHtml).toContain("<code>agy</code>");
+    expect(fallbackHtml).toContain("<code>codex</code>");
+    expect(fallbackHtml).toContain("<code>omp</code>");
+    expect(fallbackHtml).toContain("<code>kimi-code</code>");
+  });
 });

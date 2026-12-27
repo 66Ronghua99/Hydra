@@ -23,6 +23,10 @@ import {
 } from "../../i18n/index.js";
 import { permissionModeBadgeClass } from "../../utils/permissionModes.js";
 import { pathBaseName, shortenPathTail } from "../../utils/pathUtils.js";
+import {
+  BUILTIN_CLI_ORDER,
+  isSingleCwdCLI,
+} from "../../cli/registry.js";
 
 const MEMBER_STATUS_KEYS: Record<string, MessageKey> = {
   idle: "workrooms.memberStatus.idle",
@@ -126,11 +130,13 @@ export function formatContextHealthTooltip(
   });
 }
 
-export const COWORKER_CLI_OPTIONS = ["agy", "codex", "kimi-code", "omp"] as const;
+export const COWORKER_CLI_OPTIONS = [...BUILTIN_CLI_ORDER].sort() as readonly string[];
 
 export const COWORKER_PERMISSION_OPTIONS = PERMISSION_MODES;
 
-export const SINGLE_CWD_CLIS = new Set<string>(["kimi-code", "omp"]);
+export const SINGLE_CWD_CLIS = new Set<string>(
+  BUILTIN_CLI_ORDER.filter((cli) => isSingleCwdCLI(cli))
+);
 
 export interface CoworkerColorToken {
   key: string;
@@ -285,7 +291,7 @@ export function formatRelativeTime(
 export function hasSingleCwdCli(
   clis: ReadonlyArray<string | undefined>
 ): boolean {
-  return clis.some((cli) => Boolean(cli && SINGLE_CWD_CLIS.has(cli.trim())));
+  return clis.some((cli) => isSingleCwdCLI(cli));
 }
 
 export function shouldRefreshCoworkersOnEvent(action?: string): boolean {

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
 	"github.com/66Ronghua99/Hydra/internal/agent/fspolicy"
 	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
 	"github.com/66Ronghua99/Hydra/internal/fssec"
@@ -28,61 +29,27 @@ const (
 )
 
 // SupportedCLIs lists all coding agent CLIs supported by Hydra in display order.
-var SupportedCLIs = []string{"codex", "omp", "kimi-code", "agy"}
+var SupportedCLIs = clidesc.SupportedIDs()
 
-// IsSupportedCLI reports whether cli is one of the 4 official supported CLIs.
+// IsSupportedCLI reports whether cli is an official supported CLI.
 func IsSupportedCLI(cli string) bool {
-	for _, s := range SupportedCLIs {
-		if cli == s {
-			return true
-		}
-	}
-	return false
+	return clidesc.IsSupportedCLI(cli)
 }
 
 // DefaultBinaryNameForCLI returns the canonical executable basename for a supported CLI.
 func DefaultBinaryNameForCLI(cli string) string {
-	switch cli {
-	case "codex":
-		return "codex"
-	case "omp":
-		return "omp"
-	case "kimi-code":
-		return "kimi"
-	case "agy":
-		return "agy"
-	default:
+	if !clidesc.IsSupportedCLI(cli) {
 		return ""
 	}
+	spec, ok := clidesc.LookupSpec(cli)
+	if !ok {
+		return ""
+	}
+	return spec.DefaultBinary
 }
 
 func allowedBinaryNamesForCLI(cli, goos string) []string {
-	if goos == "windows" {
-		switch cli {
-		case "codex":
-			return []string{"codex.exe", "codex.cmd", "codex.bat", "codex.com"}
-		case "omp":
-			return []string{"omp.exe", "omp.cmd", "omp.bat", "omp.com"}
-		case "kimi-code":
-			return []string{"kimi.exe", "kimi.cmd", "kimi.bat", "kimi.com", "kimi-code.exe", "kimi-code.cmd"}
-		case "agy":
-			return []string{"agy.exe", "agy.cmd", "agy.bat", "agy.com"}
-		default:
-			return nil
-		}
-	}
-	switch cli {
-	case "codex":
-		return []string{"codex"}
-	case "omp":
-		return []string{"omp"}
-	case "kimi-code":
-		return []string{"kimi", "kimi-code"}
-	case "agy":
-		return []string{"agy"}
-	default:
-		return nil
-	}
+	return clidesc.AllowedBinaryNames(cli, goos)
 }
 
 func matchesAllowedBinaryName(baseName, cli, goos string) bool {

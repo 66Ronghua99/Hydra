@@ -21,6 +21,7 @@ type GetMachineConfigResponse struct {
 	UnrestrictedRootWarning bool                            `json:"unrestricted_root_warning"`
 	EnabledCLIs             []string                        `json:"enabled_clis"`
 	SupportedCLIs           []string                        `json:"supported_clis"`
+	CLIDescriptors          []CLIDescriptorView             `json:"cli_descriptors,omitempty"`
 	CLIPolicies             map[string]MachineCLIPolicyView `json:"cli_policies"`
 	RestartCapability       *AgentRestartCapability         `json:"restart_capability,omitempty"`
 }

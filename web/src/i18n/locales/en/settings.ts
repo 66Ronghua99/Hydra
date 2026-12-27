@@ -699,4 +699,50 @@ export const EN_SETTINGS = {
   "machineConfig.restartStatusReconnected": "Agent reconnected and configuration refreshed.",
   "machineConfig.restartStatusTimeout": "Timed out waiting for agent to reconnect (45s). Check host logs or click Refresh.",
   "machineConfig.restartErrGeneric": "Failed to restart agent-server.",
+
+  // Stage 0: Accounts Subtabs, Write-Only Official API Keys & CLI Auth Hints
+  "accounts.subtabs.aria": "CLI credential sections",
+  "accounts.subtabs.oauth": "OAuth Accounts",
+  "accounts.subtabs.apiKeys": "Official API Keys",
+  "accounts.apiKeys.securityTitle": "Write-only local API keys",
+  "accounts.apiKeys.securityDesc":
+    "Keys are saved locally on {{name}} in a private 0600 secrets file, never persisted on the Hub, and never shown in plaintext again after saving.",
+  "accounts.apiKeys.roBanner":
+    "Machine is in read-only mode. Switch to Control mode to set or clear API keys.",
+  "accounts.apiKeys.offlineHint":
+    "Bring {{name}} online to view or update its local official API keys.",
+  "accounts.apiKeys.unsupportedTitle": "Official API Keys Not Supported on This Agent",
+  "accounts.apiKeys.unsupportedDesc":
+    "The agent-server running on {{name}} does not support list_machine_api_keys yet. Upgrade agent-server to manage official API keys.",
+  "accounts.apiKeys.loading": "Loading official API key status...",
+  "accounts.apiKeys.emptyHint": "No official API key providers reported by this machine.",
+  "accounts.apiKeys.sourceHydra": "Configured (Hydra)",
+  "accounts.apiKeys.sourceHostEnv": "Host Env",
+  "accounts.apiKeys.sourceUnset": "Not Set",
+  "accounts.apiKeys.consumersLabel": "Used by:",
+  "accounts.apiKeys.reservedConsumersHint": "Reserved for upcoming CLIs",
+  "accounts.apiKeys.setKeyBtn": "Set Key",
+  "accounts.apiKeys.updateBtn": "Update",
+  "accounts.apiKeys.clearBtn": "Clear",
+  "accounts.apiKeys.inputAria": "Enter {{provider}} ({{envKey}})",
+  "accounts.apiKeys.inputPlaceholder": "Paste {{envKey}} value (write-only)...",
+  "accounts.apiKeys.clearConfirmDesc":
+    "Remove the Hydra-saved {{provider}} key from this machine? CLIs will fall back to host env or OAuth.",
+  "accounts.apiKeys.clearConfirmBtn": "Confirm Clear",
+  "accounts.apiKeys.noticeSaved": "Saved {{provider}} key ({{mask}}). Takes effect on next idle turn.",
+  "accounts.apiKeys.noticeCleared": "Cleared Hydra-saved {{provider}} key.",
+  "accounts.apiKeys.noticeClearedFallbackHost":
+    "Cleared Hydra-saved {{provider}} key; falling back to Host Env.",
+  "accounts.apiKeys.errEmpty": "Enter an API key value.",
+  "accounts.apiKeys.errTooShort": "API key must be at least 8 bytes long.",
+  "accounts.apiKeys.errTooLong": "API key exceeds the 512-byte limit.",
+  "accounts.apiKeys.errControlChars": "API key cannot contain newlines or control characters.",
+  "accounts.apiKeys.errLoad": "Failed to load official API keys.",
+  "accounts.apiKeys.errSave": "Failed to save official API key.",
+  "accounts.apiKeys.errClear": "Failed to clear official API key.",
+  "machineConfig.cliAuthApiKeyReady": "API Key Ready",
+  "machineConfig.cliAuthOAuthLabel": "OAuth Accounts",
+  "machineConfig.cliAuthApiKeySupported": "Supports Official API Keys",
+  "machineConfig.cliAuthOpenOAuthBtn": "OAuth Accounts",
+  "machineConfig.cliAuthOpenApiKeysBtn": "API Keys",
 } as const;

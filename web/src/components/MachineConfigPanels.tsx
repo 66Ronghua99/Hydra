@@ -19,14 +19,19 @@ import {
 } from "lucide-react";
 import type {
   CLIBinaryDiscoveryItem,
+  CLIDescriptorView,
   CLIInstallJobSnapshot,
   GetMachineCLIStatusResponse,
   GetMachineConfigResponse,
   HydraClient,
+  MachineAPIKeyItem,
   MachineInfo,
 } from "@hydra/protocol";
+import type { AccountsSubTab } from "./accounts/AccountsSettingsSection.js";
+import { getCLIVisualMeta } from "../cli/registry.js";
 import { DirectoryPicker } from "./DirectoryPicker.js";
 import {
+  MachineCLIAuthHintRow,
   MachineCLIEnvSummaryBar,
   MachineCLIInstallCardSection,
 } from "./MachineCLIInstallControls.js";
@@ -388,6 +393,7 @@ interface MachineCLIEnginesPanelProps {
   draft: MachineConfigDraft | null;
   discovery: ReadonlyArray<CLIBinaryDiscoveryItem>;
   cliStatus?: GetMachineCLIStatusResponse | null;
+  apiKeys?: ReadonlyArray<MachineAPIKeyItem> | null;
   cliActionError?: string;
   startingInstall?: boolean;
   cancellingJob?: boolean;
@@ -404,7 +410,7 @@ interface MachineCLIEnginesPanelProps {
   onCancelInstall?: (jobId?: string) => void;
   onQuickEnableCLI?: (cli: string, job: CLIInstallJobSnapshot) => void;
   onOpenGeneralTab?: () => void;
-  onOpenAccountsTab?: () => void;
+  onOpenAccountsTab?: (subtab?: AccountsSubTab) => void;
 }
 
 export function MachineCLIEnginesPanel({
@@ -413,6 +419,7 @@ export function MachineCLIEnginesPanel({
   draft,
   discovery,
   cliStatus = null,
+  apiKeys = null,
   cliActionError = "",
   startingInstall = false,
   cancellingJob = false,
@@ -504,6 +511,13 @@ export function MachineCLIEnginesPanel({
   };
 
   const clis = config ? orderedCLIsForConfig(config) : [];
+  const descriptorMap = new Map<string, CLIDescriptorView>();
+  for (const d of cliStatus?.cli_descriptors ?? []) {
+    descriptorMap.set(d.id, d);
+  }
+  for (const d of config?.cli_descriptors ?? []) {
+    descriptorMap.set(d.id, d);
+  }
 
   return (
     <div data-testid="machine-cli-engines-panel" className="space-y-3.5">
@@ -581,7 +595,8 @@ export function MachineCLIEnginesPanel({
       ) : draft && config ? (
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           {clis.map((cli) => {
-            const label = MACHINE_CLI_LABELS[cli] ?? cli;
+            const descriptor = descriptorMap.get(cli);
+            const label = getCLIVisualMeta(cli, descriptor).displayName;
             const enabled = draft.enabledClis.includes(cli);
             const policy = draft.cliPolicies[cli] ?? {
               binary_path: "",
@@ -854,10 +869,19 @@ export function MachineCLIEnginesPanel({
                   )}
                 </div>
 
+                {/* Stage 0: Compact Auth Readiness & Direct Jump to CLI Accounts */}
+                <MachineCLIAuthHintRow
+                  cli={cli}
+                  descriptor={descriptor}
+                  apiKeys={apiKeys}
+                  onOpenAccountsTab={onOpenAccountsTab}
+                />
+
                 {/* Phase 2: One-Click Install / Guided Copy / Streaming Logs / Post-Install Guide */}
                 {(cliStatusItem || cliJob) && onStartInstall && onCancelInstall && onQuickEnableCLI && (
                   <MachineCLIInstallCardSection
                     cli={cli}
+                    descriptor={descriptor}
                     cliItem={cliStatusItem}
                     proxy={cliStatus?.proxy}
                     job={cliJob}

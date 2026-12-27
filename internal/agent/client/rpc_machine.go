@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/secrets"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 	"github.com/66Ronghua99/Hydra/internal/updater"
 )
@@ -74,6 +75,20 @@ func (tc *TunnelClient) dispatchMachineRead(action string, rawPayload json.RawMe
 			return nil, rpcErr, true
 		}
 		return resp, nil, true
+
+	case protocol.ActionListMachineAPIKeys:
+		ks, _ := tc.apiKeyStore()
+		if ks == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrNotSupported, Message: "official API key store not configured"}, true
+		}
+		items, err := ks.List()
+		if err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}, true
+		}
+		return &protocol.ListMachineAPIKeysResponse{
+			MachineID: tc.cfg.MachineID,
+			Keys:      items,
+		}, nil, true
 
 	default:
 		return nil, nil, false
@@ -400,6 +415,82 @@ func (tc *TunnelClient) dispatchMachineWrite(ctx context.Context, env protocol.S
 			DelaySec: res.DelaySec,
 		}, nil, true
 
+	case protocol.ActionSetMachineAPIKey:
+		ks, recycleIdle := tc.apiKeyStore()
+		if ks == nil {
+			tc.guard.RecordAudit(protocol.ActionSetMachineAPIKey, "rejected", "api_key_store_not_configured")
+			return nil, &protocol.RPCError{Code: protocol.ErrNotSupported, Message: "official API key store not configured"}, true
+		}
+		var req protocol.SetMachineAPIKeyPayload
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			tc.guard.RecordAudit(protocol.ActionSetMachineAPIKey, "failed", "invalid_payload")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid set_machine_api_key payload"}, true
+		}
+		safeKey := sanitizeAPIKeyAuditField(req.EnvKey)
+		if tc.guard.Mode() == config.ModeReadOnly {
+			tc.guard.RecordAudit(protocol.ActionSetMachineAPIKey, "rejected", fmt.Sprintf("readonly_mode env_key=%s", safeKey))
+			return nil, &protocol.RPCError{Code: protocol.ErrMachineReadOnly, Message: "machine is in read-only kill-switch mode"}, true
+		}
+		item, err := ks.Set(req.EnvKey, req.Value)
+		if err != nil {
+			code := protocol.ErrInternal
+			if errors.Is(err, secrets.ErrInvalidInput) {
+				code = protocol.ErrBadRequest
+			}
+			safeMsg := redactSecretFromText(err.Error(), req.Value)
+			if trimmed := strings.TrimSpace(req.Value); trimmed != "" && trimmed != req.Value {
+				safeMsg = redactSecretFromText(safeMsg, trimmed)
+			}
+			tc.guard.RecordAudit(protocol.ActionSetMachineAPIKey, "failed", fmt.Sprintf("env_key=%s code=%s", safeKey, code))
+			return nil, &protocol.RPCError{Code: code, Message: safeMsg}, true
+		}
+		if recycleIdle != nil {
+			for _, cli := range item.Consumers {
+				_, _ = recycleIdle(ctx, cli)
+			}
+		}
+		tc.guard.RecordAudit(protocol.ActionSetMachineAPIKey, "ok", fmt.Sprintf("env_key=%s masked=%s", item.EnvKey, item.MaskedHint))
+		return &protocol.SetMachineAPIKeyResponse{
+			OK:   true,
+			Item: item,
+		}, nil, true
+
+	case protocol.ActionDeleteMachineAPIKey:
+		ks, recycleIdle := tc.apiKeyStore()
+		if ks == nil {
+			tc.guard.RecordAudit(protocol.ActionDeleteMachineAPIKey, "rejected", "api_key_store_not_configured")
+			return nil, &protocol.RPCError{Code: protocol.ErrNotSupported, Message: "official API key store not configured"}, true
+		}
+		var req protocol.DeleteMachineAPIKeyPayload
+		if err := json.Unmarshal(env.Payload, &req); err != nil {
+			tc.guard.RecordAudit(protocol.ActionDeleteMachineAPIKey, "failed", "invalid_payload")
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid delete_machine_api_key payload"}, true
+		}
+		safeKey := sanitizeAPIKeyAuditField(req.EnvKey)
+		if tc.guard.Mode() == config.ModeReadOnly {
+			tc.guard.RecordAudit(protocol.ActionDeleteMachineAPIKey, "rejected", fmt.Sprintf("readonly_mode env_key=%s", safeKey))
+			return nil, &protocol.RPCError{Code: protocol.ErrMachineReadOnly, Message: "machine is in read-only kill-switch mode"}, true
+		}
+		item, err := ks.Delete(req.EnvKey)
+		if err != nil {
+			code := protocol.ErrInternal
+			if errors.Is(err, secrets.ErrInvalidInput) {
+				code = protocol.ErrBadRequest
+			}
+			tc.guard.RecordAudit(protocol.ActionDeleteMachineAPIKey, "failed", fmt.Sprintf("action=delete env_key=%s code=%s", safeKey, code))
+			return nil, &protocol.RPCError{Code: code, Message: err.Error()}, true
+		}
+		if recycleIdle != nil {
+			for _, cli := range item.Consumers {
+				_, _ = recycleIdle(ctx, cli)
+			}
+		}
+		tc.guard.RecordAudit(protocol.ActionDeleteMachineAPIKey, "ok", fmt.Sprintf("action=delete env_key=%s source=%s", item.EnvKey, item.Source))
+		return &protocol.DeleteMachineAPIKeyResponse{
+			OK:   true,
+			Item: item,
+		}, nil, true
+
 	default:
 		return nil, nil, false
 	}
@@ -419,4 +510,20 @@ func validateRestartReason(raw string) (string, error) {
 		}
 	}
 	return trimmed, nil
+}
+
+func sanitizeAPIKeyAuditField(raw string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == ' ' || r == '\t' {
+			return -1
+		}
+		return r
+	}, strings.TrimSpace(raw))
+	if cleaned == "" {
+		return "<empty>"
+	}
+	if len(cleaned) > 64 {
+		return cleaned[:64]
+	}
+	return cleaned
 }

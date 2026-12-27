@@ -1555,6 +1555,7 @@ export interface GetMachineConfigResponse {
   unrestricted_root_warning: boolean;
   enabled_clis: string[];
   supported_clis: string[];
+  cli_descriptors?: CLIDescriptorView[];
   cli_policies: Record<string, MachineCLIPolicyView>;
   restart_capability?: AgentRestartCapability;
 }
@@ -1722,6 +1723,7 @@ export interface GetMachineCLIStatusResponse {
   prereqs: Record<string, MachinePrereqStatus>;
   proxy: MachineProxySummary;
   clis: MachineCLIItemStatus[];
+  cli_descriptors?: CLIDescriptorView[];
   active_job?: CLIInstallJobSnapshot;
   last_job?: CLIInstallJobSnapshot;
   checked_at: number;
@@ -1764,6 +1766,60 @@ export interface RestartMachineAgentResponse {
   status: "restarting" | (string & {});
   strategy: Exclude<AgentRestartStrategy, "unsupported"> | (string & {});
   delay_sec: number;
+}
+
+// ---- CLI Descriptors & Write-Only Official API Keys ----
+
+export const ActionListMachineAPIKeys = "list_machine_api_keys" as const;
+export const ActionSetMachineAPIKey = "set_machine_api_key" as const;
+export const ActionDeleteMachineAPIKey = "delete_machine_api_key" as const;
+
+export type CLIAuthMode = "oauth" | "api_key" | (string & {});
+
+export interface CLIDescriptorView {
+  id: string;
+  display_name: string;
+  short_label: string;
+  single_cwd?: boolean;
+  auth_modes?: CLIAuthMode[];
+  api_key_envs?: string[];
+  supports_oauth_account?: boolean;
+}
+
+export type MachineAPIKeySource = "hydra_secret" | "host_env" | "unset";
+
+export interface MachineAPIKeyItem {
+  env_key: string;
+  provider_id: string;
+  display_name: string;
+  source: MachineAPIKeySource;
+  masked_hint?: string;
+  consumers: string[];
+  updated_at?: number;
+}
+
+export interface ListMachineAPIKeysResponse {
+  machine_id: string;
+  keys: MachineAPIKeyItem[];
+}
+
+export interface SetMachineAPIKeyPayload {
+  env_key: string;
+  value: string;
+}
+
+export interface SetMachineAPIKeyResponse {
+  ok: boolean;
+  item: MachineAPIKeyItem;
+}
+
+export interface DeleteMachineAPIKeyPayload {
+  env_key: string;
+}
+
+export interface DeleteMachineAPIKeyResponse {
+  ok: boolean;
+  item: MachineAPIKeyItem;
 }
 
 export * from "./accounts.js";

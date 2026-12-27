@@ -149,6 +149,11 @@ const (
 	ActionRestartMachineAgent     = "restart_machine_agent"
 	EventMachineCLIInstallUpdated = "machine.cli_install_updated"
 
+	// Machine write-only official API keys management
+	ActionListMachineAPIKeys  = "list_machine_api_keys"
+	ActionSetMachineAPIKey    = "set_machine_api_key"
+	ActionDeleteMachineAPIKey = "delete_machine_api_key"
+
 	// CLI Account Manager read actions
 	ActionListCLIAccounts   = "list_cli_accounts"
 	ActionGetCLILoginStatus = "get_cli_login_status"
@@ -760,6 +765,8 @@ func IsControlWriteAction(action string) bool {
 		ActionInstallMachineCLI,
 		ActionCancelMachineCLIInstall,
 		ActionRestartMachineAgent,
+		ActionSetMachineAPIKey,
+		ActionDeleteMachineAPIKey,
 		ActionStartCLILogin,
 		ActionSubmitCLILoginCode,
 		ActionCancelCLILogin,

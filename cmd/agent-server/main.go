@@ -31,6 +31,7 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/agent/hubdial"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime/broker"
+	"github.com/66Ronghua99/Hydra/internal/agent/secrets"
 	"github.com/66Ronghua99/Hydra/internal/agent/skillsmgr"
 	"github.com/66Ronghua99/Hydra/internal/agent/store"
 	"github.com/66Ronghua99/Hydra/internal/agent/taskhub"
@@ -355,6 +356,7 @@ func runServe(args []string) {
 	cpMgr := checkpoint.NewManager(filepath.Join(*dir, "checkpoints"), cfg.EffectiveCheckpoints(), g, cfg.SecretDenyGlobs)
 	mgr.SetCheckpoints(cpMgr)
 
+	secretStore := secrets.NewStore(*dir)
 	sockPath := filepath.Join(*dir, "run", "control.sock")
 	runSockPath := filepath.Join(*dir, "run", "run.sock")
 	driverExtraEnv := []string{"HYDRA_SOCK=" + sockPath, "ACTRL_SOCK=" + sockPath}
@@ -363,10 +365,10 @@ func runServe(args []string) {
 		agyExtraEnv = append(agyExtraEnv, accounts.AgyLinuxSSHConnectionEnv)
 	}
 	rtDrivers := []runtime.Driver{
-		runtime.NewCodexDriver(runtime.CodexDriverOptions{DefaultBinary: "codex", ExtraEnv: driverExtraEnv, EnvProvider: netMgr.RuntimeProxyEnv}),
-		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "agy", DefaultBinary: "agy", ExtraEnv: agyExtraEnv, EnvProvider: netMgr.RuntimeProxyEnv}),
-		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "omp", DefaultBinary: "omp", ExtraEnv: driverExtraEnv, EnvProvider: netMgr.RuntimeProxyEnv}),
-		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "kimi-code", DefaultBinary: "kimi", ExtraEnv: driverExtraEnv, EnvProvider: netMgr.RuntimeProxyEnv}),
+		runtime.NewCodexDriver(runtime.CodexDriverOptions{DefaultBinary: "codex", ExtraEnv: driverExtraEnv, EnvProvider: buildDriverEnvProvider("codex", netMgr.RuntimeProxyEnv, secretStore)}),
+		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "agy", DefaultBinary: "agy", ExtraEnv: agyExtraEnv, EnvProvider: buildDriverEnvProvider("agy", netMgr.RuntimeProxyEnv, secretStore)}),
+		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "omp", DefaultBinary: "omp", ExtraEnv: driverExtraEnv, EnvProvider: buildDriverEnvProvider("omp", netMgr.RuntimeProxyEnv, secretStore)}),
+		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "kimi-code", DefaultBinary: "kimi", ExtraEnv: driverExtraEnv, EnvProvider: buildDriverEnvProvider("kimi-code", netMgr.RuntimeProxyEnv, secretStore)}),
 	}
 	var (
 		rtMgr    *runtime.Manager
@@ -471,6 +473,7 @@ func runServe(args []string) {
 		EmitEvent:       tc.EmitEvent,
 	})
 	tc.SetCLIInstallManager(cliInstMgr)
+	tc.SetAPIKeyStore(secretStore, rtMgr.RecycleIdleDriver)
 	accMgr := accounts.NewManager(accounts.ManagerOptions{
 		MachineID:        cfg.MachineID,
 		VaultDir:         filepath.Join(*dir, "accounts"),
@@ -670,6 +673,22 @@ func getenvFallback(primary, legacy string) string {
 		return v
 	}
 	return strings.TrimSpace(os.Getenv(legacy))
+}
+
+// buildDriverEnvProvider merges machine runtime proxy env with least-privilege
+// per-CLI official API keys from secretStore so keys for CLI A are never
+// exposed to CLI B.
+func buildDriverEnvProvider(cliID string, proxyProvider func() []string, secretStore *secrets.Store) func() []string {
+	return func() []string {
+		var out []string
+		if proxyProvider != nil {
+			out = append(out, proxyProvider()...)
+		}
+		if secretStore != nil {
+			out = append(out, secretStore.EnvForCLI(cliID)...)
+		}
+		return out
+	}
 }
 
 // classifyCoworkerInternalSession determines whether a runtime callback event

@@ -1,37 +1,7 @@
 import React from "react";
-import type { SessionSummary } from "@hydra/protocol";
+import type { CLIDescriptorView, SessionSummary } from "@hydra/protocol";
+import { getCLIVisualMeta } from "../cli/registry.js";
 import { useTranslation } from "../i18n/index.js";
-
-const AGENT_STYLES: Record<string, { label: string; icon: string; badge: string }> = {
-  codex: {
-    label: "codex",
-    icon: "text-fg-secondary",
-    badge: "bg-elevated text-fg-secondary border-line",
-  },
-  agy: {
-    label: "agy",
-    icon: "text-violet-600 dark:text-violet-400",
-    badge:
-      "bg-violet-500/12 text-violet-700 dark:text-violet-300 border-violet-500/25 dark:border-violet-400/20",
-  },
-  "kimi-code": {
-    label: "kimi",
-    icon: "text-indigo-600 dark:text-indigo-400",
-    badge:
-      "bg-indigo-500/12 text-indigo-700 dark:text-indigo-300 border-indigo-500/25 dark:border-indigo-400/20",
-  },
-  omp: {
-    label: "omp",
-    icon: "text-teal-600 dark:text-teal-400",
-    badge:
-      "bg-teal-500/12 text-teal-700 dark:text-teal-300 border-teal-500/25 dark:border-teal-400/20",
-  },
-};
-
-const FALLBACK_AGENT = {
-  icon: "text-fg-muted",
-  badge: "bg-hover text-fg-secondary border-line",
-};
 
 const ICON_SIZE_CLASSES = {
   xs: "h-3 w-3",
@@ -43,14 +13,18 @@ export type AgentIconSize = keyof typeof ICON_SIZE_CLASSES;
 
 export interface AgentIconProps {
   agent: string;
+  descriptor?: CLIDescriptorView | null;
   size?: AgentIconSize;
   className?: string;
   /** Set true when rendered immediately next to a visible text label for the same agent. */
   decorative?: boolean;
 }
 
-export function shortAgentLabel(agent: string): string {
-  return AGENT_STYLES[agent]?.label ?? agent;
+export function shortAgentLabel(
+  agent: string,
+  descriptor?: CLIDescriptorView | null
+): string {
+  return getCLIVisualMeta(agent, descriptor).shortLabel;
 }
 
 function renderAgentMark(agent: string): React.ReactNode {
@@ -158,11 +132,13 @@ function renderAgentMark(agent: string): React.ReactNode {
 
 export function AgentIcon({
   agent,
+  descriptor,
   size = "sm",
   className = "",
   decorative = false,
 }: AgentIconProps) {
-  const colorClass = AGENT_STYLES[agent]?.icon ?? FALLBACK_AGENT.icon;
+  const meta = getCLIVisualMeta(agent, descriptor);
+  const colorClass = meta.iconClass;
   const sizeClass = ICON_SIZE_CLASSES[size];
   const a11yProps = decorative
     ? { "aria-hidden": true as const }
@@ -183,17 +159,25 @@ export function AgentIcon({
   );
 }
 
-export function AgentBadge({ agent, compact = false }: { agent: string; compact?: boolean }) {
-  const style = AGENT_STYLES[agent];
-  const label = style?.label ?? agent;
-  const badgeClass = style?.badge ?? FALLBACK_AGENT.badge;
+export function AgentBadge({
+  agent,
+  descriptor,
+  compact = false,
+}: {
+  agent: string;
+  descriptor?: CLIDescriptorView | null;
+  compact?: boolean;
+}) {
+  const meta = getCLIVisualMeta(agent, descriptor);
+  const label = meta.shortLabel;
+  const badgeClass = meta.badgeClass;
   return (
     <span
       className={`inline-flex items-center gap-1 rounded border font-mono leading-none shrink-0 ${badgeClass} ${
         compact ? "px-1.5 py-0.5 text-[10px]" : "px-2 py-0.5 text-[11px]"
       }`}
     >
-      <AgentIcon agent={agent} size={compact ? "xs" : "sm"} decorative />
+      <AgentIcon agent={agent} descriptor={descriptor} size={compact ? "xs" : "sm"} decorative />
       <span>{label}</span>
     </span>
   );

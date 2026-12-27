@@ -384,3 +384,53 @@ func TestLookPathInEnvForOSWindowsRejectsUNCAndADS(t *testing.T) {
 		t.Fatalf("expected unsafe Windows PATH entries to be rejected")
 	}
 }
+
+func TestValidateEnvOverridesPerCLIAPIKeysAndGlobalSyncRejection(t *testing.T) {
+	// Allowed per-CLI official API keys pass.
+	if got, err := validateEnvOverrides("codex", []string{"OPENAI_API_KEY=sk-valid-openai-1234"}); err != nil || len(got) != 1 {
+		t.Fatalf("codex OPENAI_API_KEY should be allowed, got (%v, %v)", got, err)
+	}
+	if got, err := validateEnvOverrides("omp", []string{
+		"OPENAI_API_KEY=sk-valid-openai-1234",
+		"ANTHROPIC_API_KEY=sk-ant-valid-1234",
+		"MOONSHOT_API_KEY=sk-moon-valid-1234",
+		"DEEPSEEK_API_KEY=sk-deep-valid-1234",
+		"OPENROUTER_API_KEY=sk-or-valid-1234",
+	}); err != nil || len(got) != 5 {
+		t.Fatalf("omp official API keys should be allowed, got (%v, %v)", got, err)
+	}
+	if got, err := validateEnvOverrides("kimi-code", []string{"MOONSHOT_API_KEY=sk-moon-valid-1234"}); err != nil || len(got) != 1 {
+		t.Fatalf("kimi-code MOONSHOT_API_KEY should be allowed, got (%v, %v)", got, err)
+	}
+
+	// Cross-CLI injection and disallowed keys are hard-rejected.
+	crossCases := []struct {
+		cli string
+		kv  string
+	}{
+		{"codex", "ANTHROPIC_API_KEY=sk-ant-valid-1234"},
+		{"codex", "MOONSHOT_API_KEY=sk-moon-valid-1234"},
+		{"agy", "OPENAI_API_KEY=sk-valid-openai-1234"},
+		{"agy", "ANTHROPIC_API_KEY=sk-ant-valid-1234"},
+		{"kimi-code", "OPENAI_API_KEY=sk-valid-openai-1234"},
+		{"omp", "DASHSCOPE_API_KEY=sk-dash-valid-1234"},
+		{"codex", "PATH=/evil"},
+		{"codex", "LD_PRELOAD=/evil.so"},
+		{"codex", "OPENAI_API_KEY=short7"},
+		{"codex", "OPENAI_API_KEY=sk-ctrl\n12345678"},
+		{"codex", "OPENAI_API_KEY=" + strings.Repeat("a", 513)},
+	}
+	for _, tc := range crossCases {
+		if _, err := validateEnvOverrides(tc.cli, []string{tc.kv}); err == nil {
+			t.Fatalf("expected validateEnvOverrides(%q, %q) to be rejected", tc.cli, tc.kv)
+		}
+	}
+
+	// API keys must NEVER be accepted into global syncableSpawnEnvKeys.
+	if _, err := validateSyncableSpawnEnv([]string{"OPENAI_API_KEY=sk-valid-openai-1234"}); err == nil {
+		t.Fatalf("validateSyncableSpawnEnv must reject OPENAI_API_KEY")
+	}
+	if collected := collectSyncableSpawnEnv([]string{"PATH=/usr/bin", "OPENAI_API_KEY=sk-valid-openai-1234"}); len(collected) != 1 || collected[0] != "PATH=/usr/bin" {
+		t.Fatalf("collectSyncableSpawnEnv must ignore API keys, got %v", collected)
+	}
+}

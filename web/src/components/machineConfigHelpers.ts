@@ -5,17 +5,13 @@ import type {
   MachineCLIPolicyView,
   UpdateMachineConfigPayload,
 } from "@hydra/protocol";
+import { BUILTIN_CLI_ORDER, buildCLILabelMap, mergeSupportedCLIs } from "../cli/registry.js";
 import { isFilesystemRootPath } from "./DirectoryPicker.js";
 
-export const MACHINE_CLI_ORDER = ["codex", "omp", "kimi-code", "agy"] as const;
+export const MACHINE_CLI_ORDER = BUILTIN_CLI_ORDER;
 export type SupportedMachineCLI = (typeof MACHINE_CLI_ORDER)[number];
 
-export const MACHINE_CLI_LABELS: Record<string, string> = {
-  codex: "Codex",
-  omp: "OMP",
-  "kimi-code": "Kimi Code",
-  agy: "AGY",
-};
+export const MACHINE_CLI_LABELS: Record<string, string> = buildCLILabelMap();
 
 export interface MachineCLIPolicyDraft {
   binary_path: string;
@@ -126,16 +122,16 @@ function defaultPolicyView(): MachineCLIPolicyView {
 }
 
 export function orderedCLIsForConfig(
-  cfg: Pick<GetMachineConfigResponse, "supported_clis">
+  cfg: Pick<GetMachineConfigResponse, "supported_clis" | "cli_descriptors">
 ): string[] {
-  const supported = cfg.supported_clis ?? [];
+  const merged = mergeSupportedCLIs(cfg.supported_clis, cfg.cli_descriptors);
   const ordered: string[] = [];
   for (const cli of MACHINE_CLI_ORDER) {
-    if (supported.length === 0 || supported.includes(cli)) {
+    if (merged.includes(cli)) {
       ordered.push(cli);
     }
   }
-  for (const cli of supported) {
+  for (const cli of merged) {
     if (!ordered.includes(cli)) ordered.push(cli);
   }
   return ordered;
