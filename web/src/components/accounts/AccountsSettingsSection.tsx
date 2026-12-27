@@ -27,6 +27,7 @@ import {
   type CLIAccountUpdatedEvent,
   type HydraClient,
   type ListCLIAccountsResponse,
+  type MachineAPIKeyItem,
   type MachineInfo,
   type VaultKeyManager,
 } from "@hydra/protocol";
@@ -38,7 +39,11 @@ import {
   storageBackendLabel,
 } from "./AccountQuotaBadges.js";
 import { HeadlessLoginModal } from "./HeadlessLoginModal.js";
+import { OfficialAPIKeysPanel } from "./OfficialAPIKeysPanel.js";
+import { getCLIVisualMeta } from "../../cli/registry.js";
 import { DEFAULT_LOCALE, useTranslation, type Locale } from "../../i18n/index.js";
+
+export type AccountsSubTab = "oauth" | "api_keys";
 
 function formatRelativeOrDate(unixSec?: number, locale: Locale = DEFAULT_LOCALE): string {
   if (!unixSec || unixSec <= 0) return "";
@@ -48,14 +53,8 @@ function formatRelativeOrDate(unixSec?: number, locale: Locale = DEFAULT_LOCALE)
 }
 
 export function cliDisplayName(cli: CLIAccountCLI): string {
-  switch (cli) {
-    case "codex":
-      return "Codex";
-    case "agy":
-      return "Antigravity (agy)";
-    default:
-      return cli;
-  }
+  const meta = getCLIVisualMeta(cli);
+  return meta.accountDisplayName ?? meta.displayName;
 }
 
 function normalizeCLIStatus(status: CLIAccountCLIStatus): CLIAccountCLIStatus {
@@ -110,6 +109,8 @@ export interface AccountsSettingsSectionProps {
   machine: MachineInfo | null;
   onRequestUnlock: () => void;
   initialData?: ListCLIAccountsResponse | null;
+  initialSubtab?: AccountsSubTab;
+  initialAPIKeys?: MachineAPIKeyItem[] | null;
 }
 
 export function AccountsSettingsSection({
@@ -118,8 +119,14 @@ export function AccountsSettingsSection({
   machine,
   onRequestUnlock,
   initialData = null,
+  initialSubtab = "oauth",
+  initialAPIKeys = null,
 }: AccountsSettingsSectionProps) {
   const { t, locale } = useTranslation();
+  const [subTab, setSubTab] = useState<AccountsSubTab>(initialSubtab);
+  useEffect(() => {
+    setSubTab(initialSubtab);
+  }, [initialSubtab]);
   const [data, setData] = useState<ListCLIAccountsResponse | null>(() =>
     normalizeListAccountsResponse(initialData)
   );
@@ -604,7 +611,7 @@ export function AccountsSettingsSection({
           </div>
         </div>
 
-        {machine.online && data?.enabled && activeCLIStatus?.supported && (
+        {subTab === "oauth" && machine.online && data?.enabled && activeCLIStatus?.supported && (
           <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
@@ -654,8 +661,56 @@ export function AccountsSettingsSection({
         )}
       </div>
 
+      {/* Subtab Bar: OAuth Accounts (default) | Official API Keys */}
+      <div className="shrink-0 border-b border-line-subtle bg-surface px-5 py-2">
+        <div
+          role="tablist"
+          aria-label={t("accounts.subtabs.aria")}
+          className="inline-flex items-center gap-1 rounded-lg border border-line-subtle bg-surface-subtle p-1"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subTab === "oauth"}
+            data-testid="accounts-tab-oauth"
+            onClick={() => setSubTab("oauth")}
+            className={`px-3 py-1 rounded-md text-xs font-medium transition ${
+              subTab === "oauth"
+                ? "bg-surface text-fg shadow-xs"
+                : "text-fg-muted hover:text-fg-secondary"
+            }`}
+          >
+            {t("accounts.subtabs.oauth")}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subTab === "api_keys"}
+            data-testid="accounts-tab-api-keys"
+            onClick={() => setSubTab("api_keys")}
+            className={`px-3 py-1 rounded-md text-xs font-medium transition ${
+              subTab === "api_keys"
+                ? "bg-surface text-fg shadow-xs"
+                : "text-fg-muted hover:text-fg-secondary"
+            }`}
+          >
+            {t("accounts.subtabs.apiKeys")}
+          </button>
+        </div>
+      </div>
+
       {/* Scrollable Body */}
       <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-4">
+        {subTab === "api_keys" ? (
+          <OfficialAPIKeysPanel
+            client={client}
+            vault={vault}
+            machine={machine}
+            onRequestUnlock={onRequestUnlock}
+            initialKeys={initialAPIKeys}
+          />
+        ) : (
+          <>
         {isRO && machine.online && (
           <div className="rounded-xl border border-warning-line bg-warning-subtle px-3.5 py-2.5 text-xs text-warning flex items-center gap-2">
             <Shield className="h-3.5 w-3.5 shrink-0" />
@@ -1114,6 +1169,8 @@ export function AccountsSettingsSection({
             )}
           </>
         )}
+          </>
+        )}
       </div>
 
       {/* Footer */}
@@ -1121,7 +1178,7 @@ export function AccountsSettingsSection({
         <span>
           {isRO ? t("accounts.section.footerRO") : t("accounts.section.footerControl")}
         </span>
-        {machine.online && (
+        {subTab === "oauth" && machine.online && (
           <button
             type="button"
             disabled={loading}

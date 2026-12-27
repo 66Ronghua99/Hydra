@@ -17,11 +17,15 @@ import {
   XCircle,
 } from "lucide-react";
 import type {
+  CLIDescriptorView,
   CLIInstallJobSnapshot,
   GetMachineCLIStatusResponse,
+  MachineAPIKeyItem,
   MachineCLIItemStatus,
   MachineProxySummary,
 } from "@hydra/protocol";
+import type { AccountsSubTab } from "./accounts/AccountsSettingsSection.js";
+import { getCLIVisualMeta } from "../cli/registry.js";
 import {
   formatCLIVersionBadge,
   sanitizeSafeHttpsUrl,
@@ -127,8 +131,88 @@ export function MachineCLIEnvSummaryBar({
   );
 }
 
+export interface MachineCLIAuthHintRowProps {
+  cli: string;
+  descriptor?: CLIDescriptorView | null;
+  apiKeys?: ReadonlyArray<MachineAPIKeyItem> | null;
+  onOpenAccountsTab?: (subtab?: AccountsSubTab) => void;
+}
+
+export function MachineCLIAuthHintRow({
+  cli,
+  descriptor,
+  apiKeys,
+  onOpenAccountsTab,
+}: MachineCLIAuthHintRowProps) {
+  const { t } = useTranslation();
+  const meta = getCLIVisualMeta(cli, descriptor);
+  const supportsApiKey =
+    meta.apiKeyEnvs.length > 0 || meta.authModes.includes("api_key");
+  const supportsOAuth = meta.supportsOAuthAccount;
+  if (!supportsApiKey && !supportsOAuth) return null;
+
+  const hasReadyApiKey =
+    supportsApiKey &&
+    Array.isArray(apiKeys) &&
+    apiKeys.some(
+      (k) =>
+        (k.source === "hydra_secret" || k.source === "host_env") &&
+        (meta.apiKeyEnvs.includes(k.env_key) || k.consumers.includes(cli))
+    );
+
+  return (
+    <div
+      data-testid={`cli-auth-hint-${cli}`}
+      className="flex flex-wrap items-center justify-between gap-1.5 rounded-lg border border-line-subtle bg-canvas px-2.5 py-1.5 text-[10.5px]"
+    >
+      <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+        <KeyRound className="h-3 w-3 text-fg-muted shrink-0" />
+        {hasReadyApiKey ? (
+          <span
+            data-testid={`cli-auth-api-key-ready-${cli}`}
+            className="inline-flex items-center gap-1 rounded border border-success-line bg-success-subtle px-1.5 py-0.25 text-[10px] font-medium text-success"
+          >
+            <Check className="h-2.5 w-2.5 shrink-0" />
+            <span>{t("machineConfig.cliAuthApiKeyReady")}</span>
+          </span>
+        ) : supportsOAuth ? (
+          <span className="text-fg-secondary">{t("machineConfig.cliAuthOAuthLabel")}</span>
+        ) : (
+          <span className="text-fg-muted">{t("machineConfig.cliAuthApiKeySupported")}</span>
+        )}
+      </div>
+
+      {onOpenAccountsTab && (
+        <div className="flex items-center gap-2 shrink-0">
+          {supportsOAuth && (
+            <button
+              type="button"
+              data-testid={`cli-auth-open-oauth-${cli}`}
+              onClick={() => onOpenAccountsTab("oauth")}
+              className="text-[10.5px] font-medium text-accent-text hover:underline"
+            >
+              {t("machineConfig.cliAuthOpenOAuthBtn")}
+            </button>
+          )}
+          {supportsApiKey && (
+            <button
+              type="button"
+              data-testid={`cli-auth-open-api-keys-${cli}`}
+              onClick={() => onOpenAccountsTab("api_keys")}
+              className="text-[10.5px] font-medium text-accent-text hover:underline"
+            >
+              {t("machineConfig.cliAuthOpenApiKeysBtn")}
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export interface MachineCLIInstallCardSectionProps {
   cli: string;
+  descriptor?: CLIDescriptorView | null;
   cliItem?: MachineCLIItemStatus;
   proxy?: MachineProxySummary;
   job: CLIInstallJobSnapshot | null;
@@ -143,11 +227,12 @@ export interface MachineCLIInstallCardSectionProps {
   onCancelInstall: (jobId?: string) => void;
   onRedetect: () => void;
   onQuickEnable: (cli: string, job: CLIInstallJobSnapshot) => void;
-  onOpenAccountsTab?: () => void;
+  onOpenAccountsTab?: (subtab?: AccountsSubTab) => void;
 }
 
 export function MachineCLIInstallCardSection({
   cli,
+  descriptor,
   cliItem,
   proxy,
   job,
@@ -610,7 +695,16 @@ export function MachineCLIInstallCardSection({
               <button
                 type="button"
                 data-testid={`cli-post-install-signin-${cli}`}
-                onClick={onOpenAccountsTab}
+                onClick={() => {
+                  const meta = getCLIVisualMeta(cli, descriptor);
+                  onOpenAccountsTab(
+                    meta.supportsOAuthAccount
+                      ? "oauth"
+                      : meta.apiKeyEnvs.length > 0 || meta.authModes.includes("api_key")
+                        ? "api_keys"
+                        : "oauth"
+                  );
+                }}
                 className="h-7 inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2.5 text-[11px] font-medium text-fg transition"
               >
                 <KeyRound className="h-3 w-3 shrink-0" />

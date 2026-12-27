@@ -58,8 +58,9 @@ import {
   permissionModeDescriptionKey,
   permissionModeLabelKey,
 } from "../utils/permissionModes.js";
+import { BUILTIN_CLI_ORDER } from "../cli/registry.js";
 
-const SUPPORTED_CLIS = ["codex", "agy", "omp", "kimi-code"] as const;
+const SUPPORTED_CLIS = BUILTIN_CLI_ORDER;
 
 interface Props {
   client: HydraClient;

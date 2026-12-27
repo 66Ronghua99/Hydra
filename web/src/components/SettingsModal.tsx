@@ -18,7 +18,10 @@ import {
 } from "./MachineSkillsSection.js";
 import { MobileTailscaleSection } from "./MobileTailscaleSection.js";
 import { SystemUpdatesSection, type UpdateTab } from "./SystemUpdatesSection.js";
-import { AccountsSettingsSection } from "./accounts/AccountsSettingsSection.js";
+import {
+  AccountsSettingsSection,
+  type AccountsSubTab,
+} from "./accounts/AccountsSettingsSection.js";
 import { useTranslation } from "../i18n/index.js";
 
 export type SettingsSection =
@@ -36,6 +39,7 @@ export interface SettingsModalProps {
   sessions: SessionSummary[];
   initialSection?: SettingsSection;
   initialMachineSubTab?: MachineSkillsSubTab;
+  initialAccountsSubtab?: AccountsSubTab;
   skillsNeedsUpdate?: boolean;
   releaseUpdateAvailable?: boolean;
   onToggleMode: (machineId: string, nextMode: "control" | "readonly") => void;
@@ -65,6 +69,7 @@ export function SettingsModal({
   sessions,
   initialSection = "machine_skills",
   initialMachineSubTab,
+  initialAccountsSubtab = "oauth",
   skillsNeedsUpdate = false,
   releaseUpdateAvailable = false,
   onToggleMode,
@@ -87,6 +92,12 @@ export function SettingsModal({
 }: SettingsModalProps) {
   const { t } = useTranslation();
   const [section, setSection] = useState<SettingsSection>(initialSection);
+  const [accountsSubtab, setAccountsSubtab] = useState<AccountsSubTab>(initialAccountsSubtab);
+
+  const handleOpenAccountsTab = (subtab?: AccountsSubTab) => {
+    setAccountsSubtab(subtab ?? "oauth");
+    setSection("accounts");
+  };
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -271,7 +282,7 @@ export function SettingsModal({
                 onRequestUnlock={onRequestUnlock}
                 onStatusUpdated={onSkillsStatusUpdated}
                 onMachineRevoked={onMachineRevoked}
-                onOpenAccountsTab={() => setSection("accounts")}
+                onOpenAccountsTab={handleOpenAccountsTab}
                 initialSubTab={initialMachineSubTab}
                 initialStatus={initialSkillsStatus}
                 initialNetworkConfig={initialMachineNetworkConfig}
@@ -283,6 +294,7 @@ export function SettingsModal({
                 machine={activeMachine}
                 onRequestUnlock={onRequestUnlock}
                 initialData={initialAccountsData}
+                initialSubtab={accountsSubtab}
               />
             ) : (
               <SystemUpdatesSection

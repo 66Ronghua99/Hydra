@@ -304,6 +304,14 @@ export interface InstallNetworkOptions {
   proxyUrl?: string;
 }
 
+export interface CliSpecInfo {
+  id: string;
+  display_name: string;
+  binary_names?: string[];
+  windows_install_command: string;
+  requires_git_bash_on_windows: boolean;
+}
+
 export interface EnvironmentSnapshot {
   platform: string;
   hostname?: string;
@@ -317,6 +325,7 @@ export interface EnvironmentSnapshot {
   agent_managed?: ManagedProcessStatus;
   hydra_binaries: BinaryCheck[];
   coding_clis: BinaryCheck[];
+  cli_specs?: CliSpecInfo[];
   pinned_workbench_url: string;
   effective_mode?: EffectiveCompanionMode | string;
   effective_hub_url?: string;
