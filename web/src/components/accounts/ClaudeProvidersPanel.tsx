@@ -95,11 +95,31 @@ export function isUnsupportedClaudeProfilesError(code?: string, message?: string
 }
 
 function isBlockedSSRFHost(rawHost: string): boolean {
-  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  const host = rawHost
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
   if (!host) return true;
-  if (host === "metadata.google.internal" || host === "metadata.goog") return true;
+  if (
+    host === "metadata.google.internal" ||
+    host === "metadata.goog" ||
+    host === "metadata" ||
+    host === "instance-data"
+  ) {
+    return true;
+  }
   if (host === "0.0.0.0" || host === "::" || host === "::0") return true;
-  if (host.startsWith("169.254.") || host.startsWith("0.")) return true;
+  if (
+    host.startsWith("169.254.") ||
+    host.startsWith("0.") ||
+    host.startsWith("::ffff:169.254.") ||
+    host.startsWith("::ffff:a9fe:") ||
+    host.startsWith("::ffff:0.") ||
+    host === "::ffff:0:0"
+  ) {
+    return true;
+  }
   // IPv6 link-local fe80::/10 (fe80..febf)
   if (/^fe[89ab][0-9a-f]:/i.test(host)) return true;
   return false;
@@ -668,7 +688,7 @@ export function ClaudeProvidersPanel({
       {/* Zero-Pollution Local Security Notice */}
       <div
         data-testid="claude-providers-security-banner"
-        className="rounded-xl border border-info-line/70 bg-info-subtle/35 px-3.5 py-2.5 flex items-start justify-between gap-2.5"
+        className="rounded-xl border border-info-line/70 bg-info-subtle/35 px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
       >
         <div className="flex items-start gap-2.5 min-w-0">
           <Lock className="h-3.5 w-3.5 text-info shrink-0 mt-0.5" />

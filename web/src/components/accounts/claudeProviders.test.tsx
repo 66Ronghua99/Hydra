@@ -248,6 +248,10 @@ describe("ClaudeProvidersPanel pure validators and helpers", () => {
     expect(validateClaudeBaseURL("https://169.254.169.254/latest")).toBe("blocked_host");
     expect(validateClaudeBaseURL("https://0.0.0.0/anthropic")).toBe("blocked_host");
     expect(validateClaudeBaseURL("https://metadata.google.internal/v1")).toBe("blocked_host");
+    expect(validateClaudeBaseURL("https://metadata.google.internal./v1")).toBe("blocked_host");
+    expect(validateClaudeBaseURL("https://metadata/v1")).toBe("blocked_host");
+    expect(validateClaudeBaseURL("https://instance-data./latest")).toBe("blocked_host");
+    expect(validateClaudeBaseURL("https://[::ffff:169.254.169.254]/latest")).toBe("blocked_host");
     expect(validateClaudeBaseURL("https://[fe80::1]/anthropic")).toBe("blocked_host");
     expect(validateClaudeBaseURL("https://api.minimaxi.com/anthropic")).toBeNull();
     expect(validateClaudeBaseURL("https://gateway.tail1234.ts.net/anthropic")).toBeNull();
