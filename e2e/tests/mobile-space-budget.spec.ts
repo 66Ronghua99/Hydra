@@ -460,15 +460,20 @@ test.describe("Mobile Space Budget Gate (Phase 1 — 10-Member Stress Workroom +
       window.localStorage.setItem("hydra.locale", "zh-CN");
     });
     await page.reload();
-    await expect(page.getByTestId("mobile-nav-workspace")).toBeVisible({ timeout: 15_000 });
-    await page.getByTestId("mobile-nav-workspace").click();
-    const expandRepoZh = page.getByRole("button", { name: /Expand demo-repo|展开 demo-repo/i }).first();
-    if (await expandRepoZh.isVisible({ timeout: 2_000 }).catch(() => false)) {
-      await expandRepoZh.click();
+    const zhConfigTrigger = page.getByTestId("mobile-session-config-trigger");
+    if (!(await zhConfigTrigger.isVisible({ timeout: 8_000 }).catch(() => false))) {
+      await expect(page.getByTestId("mobile-nav-workspace")).toBeVisible({ timeout: 15_000 });
+      await page.getByTestId("mobile-nav-workspace").click();
+      const expandRepoZh = page
+        .getByRole("button", { name: /Expand demo-repo|展开 demo-repo/i })
+        .first();
+      if (await expandRepoZh.isVisible({ timeout: 2_000 }).catch(() => false)) {
+        await expandRepoZh.click();
+      }
+      await page.getByText("Phase 2 mobile coding session space budget baseline").first().click();
     }
-    await page.getByText("Phase 2 mobile coding session space budget baseline").first().click();
 
-    await expect(page.getByTestId("mobile-session-config-trigger")).toBeVisible({ timeout: 15_000 });
+    await expect(zhConfigTrigger).toBeVisible({ timeout: 15_000 });
     await expect(page.getByTestId("mobile-session-plus-btn")).toBeVisible();
     await expectZeroHorizontalOverflow(page, "390×844 Coding Session (zh-CN)");
     const bodyTextZh = await page.locator("body").innerText();

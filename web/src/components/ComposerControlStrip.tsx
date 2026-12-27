@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   Check,
@@ -41,8 +41,11 @@ export interface ComposerControlStripProps {
   controlMode: "native" | "managed" | "local_tmux" | "local_readonly";
   agentType?: string;
   paneId?: string;
+  sessionKey?: string;
+  machineId?: string;
   config: SessionConfigState | null;
   busy?: boolean;
+  writesDisabled?: boolean;
   takeoverBusy?: boolean;
   forceMobile?: boolean;
   initialMobileSheetOpen?: boolean;
@@ -96,8 +99,11 @@ export function ComposerControlStrip({
   controlMode,
   agentType,
   paneId,
+  sessionKey,
+  machineId,
   config,
   busy = false,
+  writesDisabled = false,
   takeoverBusy = false,
   forceMobile,
   initialMobileSheetOpen = false,
@@ -110,6 +116,8 @@ export function ComposerControlStrip({
   const isMobile = forceMobile ?? detectedCompactMobile;
   const [openPicker, setOpenPicker] = useState<PickerKind>(null);
   const [mobileSheetOpen, setMobileSheetOpen] = useState(initialMobileSheetOpen);
+  const targetKey = `${machineId ?? ""}::${sessionKey ?? ""}`;
+  const prevTargetKeyRef = useRef<string>(targetKey);
 
   useEffect(() => {
     if (!isTabVisible) {
@@ -117,6 +125,14 @@ export function ComposerControlStrip({
       setMobileSheetOpen(false);
     }
   }, [isTabVisible]);
+
+  useEffect(() => {
+    if (prevTargetKeyRef.current !== targetKey) {
+      prevTargetKeyRef.current = targetKey;
+      setOpenPicker(null);
+      setMobileSheetOpen(false);
+    }
+  }, [targetKey]);
 
   useEffect(() => {
     if (!openPicker || !isTabVisible) return;
@@ -171,6 +187,7 @@ export function ComposerControlStrip({
   const effortLabel = config?.current_effort ? formatEffortLabel(config.current_effort, locale) : "";
 
   if (isMobile) {
+    const mutationDisabled = busy || writesDisabled;
     const summaryParts = [
       models.length > 0 || config?.current_model ? modelLabel : "",
       permLabel,
@@ -206,7 +223,7 @@ export function ComposerControlStrip({
         </button>
 
         <MobileBottomSheet
-          open={mobileSheetOpen}
+          open={mobileSheetOpen && isTabVisible}
           title={t("chat.controls.mobileSheetTitle")}
           closeAriaLabel={t("common.close")}
           testId="mobile-session-config-sheet"
@@ -231,6 +248,7 @@ export function ComposerControlStrip({
                 {PERMISSION_MODE_ORDER.map((mode) => {
                   const selected = mode === permMode;
                   const disabledByPolicy = mode === "full-access" && !allowFull;
+                  const optionDisabled = mutationDisabled || disabledByPolicy;
                   return (
                     <button
                       key={mode}
@@ -238,10 +256,10 @@ export function ComposerControlStrip({
                       role="option"
                       data-testid={`permission-option-${mode}`}
                       aria-selected={selected}
-                      aria-disabled={disabledByPolicy}
-                      disabled={busy || disabledByPolicy}
+                      aria-disabled={optionDisabled}
+                      disabled={optionDisabled}
                       onClick={() => {
-                        if (busy || disabledByPolicy) return;
+                        if (optionDisabled) return;
                         if (mode !== permMode) {
                           onUpdateConfig({ permission_mode: mode });
                         }
@@ -286,11 +304,11 @@ export function ComposerControlStrip({
                 <button
                   type="button"
                   data-testid="composer-plan-toggle"
-                  disabled={busy}
+                  disabled={mutationDisabled}
                   aria-label={t("chat.controls.planAria")}
                   aria-pressed={planActive}
                   onClick={() => {
-                    if (busy) return;
+                    if (mutationDisabled) return;
                     onUpdateConfig({ agent_mode: planActive ? "" : planOption.id });
                   }}
                   className={`w-full min-h-[44px] flex items-center justify-between gap-3 rounded-xl border px-3 py-2.5 text-left transition ${
@@ -341,9 +359,9 @@ export function ComposerControlStrip({
                         role="option"
                         data-testid={`mobile-model-option-${m.id}`}
                         aria-selected={selected}
-                        disabled={busy}
+                        disabled={mutationDisabled}
                         onClick={() => {
-                          if (busy) return;
+                          if (mutationDisabled) return;
                           onUpdateConfig({ model: m.id });
                         }}
                         className={`w-full min-h-[42px] flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left text-xs transition ${
@@ -383,9 +401,9 @@ export function ComposerControlStrip({
                         type="button"
                         data-testid={`mobile-effort-option-${eff}`}
                         aria-pressed={selected}
-                        disabled={busy}
+                        disabled={mutationDisabled}
                         onClick={() => {
-                          if (busy) return;
+                          if (mutationDisabled) return;
                           onUpdateConfig({ effort: eff });
                         }}
                         className={`min-h-[38px] rounded-xl border px-3 py-1.5 text-xs font-medium transition ${

@@ -1,4 +1,4 @@
-import React, { useId, useState } from "react";
+import React, { useEffect, useId, useRef, useState } from "react";
 import {
   ArrowUp,
   AtSign,
@@ -37,6 +37,7 @@ import { Tooltip } from "../Tooltip.js";
 import { MobileBottomSheet } from "../mobile/MobileBottomSheet.js";
 import { useIsCompactMobile } from "../mobile/useIsMobile.js";
 import { useMobileKeyboard } from "../mobile/useMobileKeyboard.js";
+import { useTabVisibility } from "../../workbench/tabVisibilityContext.js";
 import { useTranslation } from "../../i18n/index.js";
 import type { useChatComposerKeyboard } from "../../utils/composerKeyboard.js";
 import type { ActiveFileMention } from "../../utils/fileMention.js";
@@ -88,8 +89,33 @@ function useSafeBooleanState(
   }
 }
 
+function useSafeTabVisibility(): boolean {
+  try {
+    return useTabVisibility();
+  } catch {
+    return true;
+  }
+}
+
+function useSafeRef<T>(initial: T): React.MutableRefObject<T> {
+  try {
+    return useRef<T>(initial);
+  } catch {
+    return { current: initial };
+  }
+}
+
+function useSafeEffect(effect: React.EffectCallback, deps?: React.DependencyList): void {
+  try {
+    useEffect(effect, deps);
+  } catch {
+    // Graceful no-op when invoked outside a React render dispatcher in direct-call tests.
+  }
+}
+
 export interface SessionChatComposerDockProps {
   client: HydraClient;
+  sessionKey?: string;
   machineId: string;
   projectPath: string;
   controlMode: SessionSummary["control_mode"];
@@ -182,6 +208,7 @@ export interface SessionChatComposerDockProps {
 
 export function SessionChatComposerDock({
   client,
+  sessionKey,
   machineId,
   projectPath,
   controlMode,
@@ -277,7 +304,26 @@ export function SessionChatComposerDock({
   const detectedCompactMobile = useSafeCompactMobile();
   const isMobile = forceMobile ?? detectedCompactMobile;
   const { isKeyboardOpen } = useSafeMobileKeyboard();
+  const isTabVisible = useSafeTabVisibility();
   const [actionsSheetOpen, setActionsSheetOpen] = useSafeBooleanState(initialActionsSheetOpen);
+
+  const shouldSuppressActionsSheet =
+    !isTabVisible || Boolean(composerDisabled) || pendingInteractions.length > 0;
+  const targetKey = `${machineId}::${sessionKey ?? ""}`;
+  const prevTargetKeyRef = useSafeRef<string>(targetKey);
+
+  useSafeEffect(() => {
+    if (shouldSuppressActionsSheet) {
+      setActionsSheetOpen(false);
+    }
+  }, [shouldSuppressActionsSheet]);
+
+  useSafeEffect(() => {
+    if (prevTargetKeyRef.current !== targetKey) {
+      prevTargetKeyRef.current = targetKey;
+      setActionsSheetOpen(false);
+    }
+  }, [targetKey]);
 
   const imageAttachDisabled =
     !supportsImages ||
@@ -475,8 +521,11 @@ export function SessionChatComposerDock({
           controlMode={controlMode}
           agentType={agentType}
           paneId={paneId}
+          sessionKey={sessionKey}
+          machineId={machineId}
           config={liveConfig}
           busy={configBusy || sending}
+          writesDisabled={queueActionsDisabled || Boolean(composerDisabled)}
           takeoverBusy={takeoverBusy}
           forceMobile={forceMobile}
           onUpdateConfig={onUpdateConfig}
@@ -716,7 +765,7 @@ export function SessionChatComposerDock({
         {/* Mobile `+` Composer Actions Bottom Sheet */}
         {isMobile && (
           <MobileBottomSheet
-            open={actionsSheetOpen}
+            open={actionsSheetOpen && !shouldSuppressActionsSheet}
             title={t("chat.composer.mobileActionsTitle")}
             closeAriaLabel={t("common.close")}
             testId="mobile-session-actions-sheet"

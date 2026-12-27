@@ -8,6 +8,7 @@ import {
 } from "./SessionChatComposerDock.js";
 import { EMPTY_PROMPT_QUEUE_STATE, getComposerQueuePresentation } from "../../utils/promptQueue.js";
 import { computeStallState } from "../../utils/stallDetection.js";
+import { TabVisibilityContext } from "../../workbench/tabVisibilityContext.js";
 
 const mockClient = {
   rpc: async () => ({ type: "rpc_response", payload: {} }),
@@ -424,5 +425,55 @@ describe("SessionChatComposerDock", () => {
     expect(readonlyHtml).toMatch(
       /<button[^>]*data-testid="mobile-session-attach-file-btn"[^>]*disabled=""/
     );
+  });
+
+  it("auto-suppresses mobile actions sheet when tab is hidden, composerDisabled=true, or pendingInteractions is active", () => {
+    const hiddenTabHtml = renderToStaticMarkup(
+      <TabVisibilityContext.Provider value={false}>
+        <SessionChatComposerDock
+          {...makeProps({
+            sessionKey: "m-1:s-1",
+            forceMobile: true,
+            initialActionsSheetOpen: true,
+          })}
+        />
+      </TabVisibilityContext.Provider>
+    );
+    expect(hiddenTabHtml).not.toContain('data-testid="mobile-session-actions-sheet"');
+
+    const disabledComposerHtml = renderToStaticMarkup(
+      <SessionChatComposerDock
+        {...makeProps({
+          sessionKey: "m-1:s-1",
+          forceMobile: true,
+          initialActionsSheetOpen: true,
+          composerDisabled: true,
+        })}
+      />
+    );
+    expect(disabledComposerHtml).not.toContain('data-testid="mobile-session-actions-sheet"');
+
+    const pendingApprovalHtml = renderToStaticMarkup(
+      <SessionChatComposerDock
+        {...makeProps({
+          sessionKey: "m-1:s-1",
+          forceMobile: true,
+          initialActionsSheetOpen: true,
+          pendingInteractions: [
+            {
+              interaction_id: "int-1",
+              machine_id: "m-1",
+              agent_type: "agy",
+              session_id: "s-1",
+              kind: "approval",
+              title: "Allow shell command?",
+              options: [{ id: "allow_once", label: "Allow once" }],
+              created_at: 1000,
+            },
+          ],
+        })}
+      />
+    );
+    expect(pendingApprovalHtml).not.toContain('data-testid="mobile-session-actions-sheet"');
   });
 });

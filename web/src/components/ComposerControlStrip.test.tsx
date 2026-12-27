@@ -148,4 +148,51 @@ describe("ComposerControlStrip 4-tier permission & orthogonal Plan toggle", () =
     expect(html).toContain("Take over natively");
     expect(html).not.toContain('data-testid="mobile-session-config-trigger"');
   });
+
+  it("disables all 4 mobile config sheet write controls while keeping trigger readable when writesDisabled=true", () => {
+    const html = renderToStaticMarkup(
+      <I18nProvider initialLocale="en">
+        <ComposerControlStrip
+          controlMode="native"
+          agentType="agy"
+          sessionKey="m1:sess-1"
+          machineId="m1"
+          writesDisabled={true}
+          forceMobile={true}
+          initialMobileSheetOpen={true}
+          config={baseConfig({
+            permission_mode: "workspace-write",
+            allow_full_access: true,
+            current_model: "gemini-4",
+            current_effort: "medium",
+            current_agent_mode: "default",
+          })}
+          onUpdateConfig={vi.fn()}
+        />
+      </I18nProvider>
+    );
+
+    // Trigger stays clickable for read-only inspection
+    const triggerTag =
+      html.match(/<button[^>]*data-testid="mobile-session-config-trigger"[^>]*>/)?.[0] ?? "";
+    expect(triggerTag).toBeTruthy();
+    expect(triggerTag).not.toMatch(/\sdisabled(?:=""|\s|>)/);
+
+    // All 4 sections' write controls are explicitly disabled
+    for (const tid of [
+      "permission-option-read-only",
+      "permission-option-default",
+      "permission-option-workspace-write",
+      "permission-option-full-access",
+      "composer-plan-toggle",
+      "mobile-model-option-gemini-4",
+      "mobile-effort-option-low",
+      "mobile-effort-option-medium",
+      "mobile-effort-option-high",
+    ]) {
+      expect(html, `${tid} must be disabled under writesDisabled=true`).toMatch(
+        new RegExp(`<button[^>]*data-testid="${tid}"[^>]*disabled=""`)
+      );
+    }
+  });
 });

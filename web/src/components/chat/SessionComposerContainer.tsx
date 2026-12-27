@@ -340,6 +340,7 @@ export const SessionComposerContainer = React.memo(function SessionComposerConta
   return (
     <SessionChatComposerDock
       client={client}
+      sessionKey={sessionKey}
       machineId={machineId}
       projectPath={projectPath}
       controlMode={controlMode}
