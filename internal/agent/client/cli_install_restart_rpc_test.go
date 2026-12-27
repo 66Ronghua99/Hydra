@@ -572,6 +572,98 @@ func TestInstallMachineCLIConcurrencyConflictCancelAndReadOnlyCancel(t *testing.
 	}
 }
 
+func TestInstallMachineCLICancelBeforeStartAlwaysFinishesCancelled(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("POSIX shell fake binary test")
+	}
+	testBinDir := t.TempDir()
+	t.Setenv(config.EnvCLIInstallTestBinDir, testBinDir)
+	sentinel := filepath.Join(testBinDir, "must-not-run")
+	npmPath := writeFakeExecScript(t, testBinDir, "npm", `touch "`+sentinel+`"`)
+
+	_, _, _, _, cliMgr, _, _, _ := setupPhase2TestHarness(t, updater.NetworkConfig{Mode: updater.NetworkModeDirect}, nil)
+
+	// Case 1: Context already cancelled before runInstallJob executes (e.g., mode flipped
+	// to read-only before the worker goroutine reached cmd.Start).
+	jobCtx1, cancel1 := context.WithCancel(context.Background())
+	job1 := &activeCLIInstallJob{
+		snapshot: protocol.CLIInstallJobSnapshot{
+			JobID:     "job-cancel-before-start-ro",
+			MachineID: "m-p2-test",
+			CLI:       "omp",
+			Action:    "install",
+			Status:    "running",
+		},
+		cancel: cancel1,
+	}
+	job1.setCancelReason("cancelled: machine switched to read-only mode")
+	job1.cancelled.Store(true)
+	cancel1()
+
+	cliMgr.mu.Lock()
+	cliMgr.activeJob = job1
+	cliMgr.wg.Add(1)
+	cliMgr.mu.Unlock()
+	cliMgr.runInstallJob(jobCtx1, job1, npmPath, []string{"install"}, nil)
+
+	snap1 := waitForCLIInstallStatus(t, cliMgr, job1.snapshot.JobID, "cancelled", 2*time.Second)
+	if !strings.Contains(snap1.Error, "read-only") {
+		t.Fatalf("expected read-only cancel reason for pre-cancelled job, got %+v", snap1)
+	}
+	if _, err := os.Stat(sentinel); !os.IsNotExist(err) {
+		t.Fatalf("pre-cancelled job must not spawn tool binary, sentinel stat err=%v", err)
+	}
+
+	// Case 2: Cancel arrives right in the window before StartProcessGroup returns context.Canceled.
+	jobCtx2, cancel2 := context.WithCancel(context.Background())
+	job2 := &activeCLIInstallJob{
+		snapshot: protocol.CLIInstallJobSnapshot{
+			JobID:     "job-cancel-at-start",
+			MachineID: "m-p2-test",
+			CLI:       "codex",
+			Action:    "install",
+			Status:    "running",
+		},
+		cancel: cancel2,
+	}
+	job2.setCancelReason("cancelled by owner")
+	job2.cancelled.Store(true)
+	cancel2()
+
+	cliMgr.mu.Lock()
+	cliMgr.activeJob = job2
+	cliMgr.mu.Unlock()
+	cliMgr.finishInstallFailure(jobCtx2, job2, context.Canceled, nil, "start npm: context canceled")
+
+	snap2 := waitForCLIInstallStatus(t, cliMgr, job2.snapshot.JobID, "cancelled", 2*time.Second)
+	if snap2.Error != "cancelled by owner" {
+		t.Fatalf("expected owner cancel reason for start-time cancel, got %+v", snap2)
+	}
+
+	// Case 3: Pure context.Canceled without explicit reason still maps to cancelled, never failed.
+	jobCtx3, cancel3 := context.WithCancel(context.Background())
+	cancel3()
+	job3 := &activeCLIInstallJob{
+		snapshot: protocol.CLIInstallJobSnapshot{
+			JobID:     "job-ctx-canceled-only",
+			MachineID: "m-p2-test",
+			CLI:       "codex",
+			Action:    "install",
+			Status:    "running",
+		},
+		cancel: cancel3,
+	}
+	cliMgr.mu.Lock()
+	cliMgr.activeJob = job3
+	cliMgr.mu.Unlock()
+	cliMgr.finishInstallFailure(jobCtx3, job3, context.Canceled, nil, "start npm: context canceled")
+
+	snap3 := waitForCLIInstallStatus(t, cliMgr, job3.snapshot.JobID, "cancelled", 2*time.Second)
+	if snap3.Error != "cancelled" {
+		t.Fatalf("expected fallback cancelled reason, got %+v", snap3)
+	}
+}
+
 func TestRestartMachineAgentRPCAndConfigRestartCapability(t *testing.T) {
 	ctx := context.Background()
 

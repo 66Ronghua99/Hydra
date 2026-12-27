@@ -142,7 +142,7 @@ func TestFileStreamBackToBackCancelZeroLeakAndDecoupledStreamSem(t *testing.T) {
 		}
 
 		// Drain incoming binary/text frames from agent concurrently.
-		respCh := make(chan protocol.WireFrame, 64)
+		respCh := make(chan protocol.WireFrame, 256)
 		go func() {
 			for {
 				mt, raw, rerr := conn.Read(ctx)
@@ -187,19 +187,57 @@ func TestFileStreamBackToBackCancelZeroLeakAndDecoupledStreamSem(t *testing.T) {
 			_ = conn.Write(ctx, websocket.MessageText, cancelFrame)
 		}
 
-		// Wait briefly for all 20 back-to-back cancelled streams to drain to 0 before Step 2.
+		// Send a FIFO fence RPC after all 20 Range+Cancel pairs so we know for certain
+		// the agent read loop has processed every scrub-* frame before checking drain.
+		treePayload, _ := json.Marshal(map[string]any{"project_path": proj, "rel_dir": "."})
+		fenceFrame, _ := json.Marshal(protocol.WireFrame{
+			Type:    protocol.FrameTypeRPCRequest,
+			ID:      "fence-step1",
+			Action:  protocol.ActionFileTree,
+			Payload: treePayload,
+		})
+		_ = conn.Write(ctx, websocket.MessageText, fenceFrame)
+		fenceDeadline := time.After(10 * time.Second)
+		for {
+			select {
+			case f := <-respCh:
+				if f.ID == "fence-step1" {
+					goto step1FenceDone
+				}
+			case <-fenceDeadline:
+				select {
+				case errCh <- "timed out waiting for step-1 FIFO fence RPC":
+				default:
+				}
+				finishTest()
+				return
+			}
+		}
+	step1FenceDone:
+
+		// Wait for all 20 back-to-back cancelled streams to drain cleanly to 0 before Step 2.
 		// (Proves [HIGH-2] synchronous pre-registration caught every immediate cancel.)
-		step1Deadline := time.Now().Add(3 * time.Second)
+		step1Drained := false
+		step1Deadline := time.Now().Add(5 * time.Second)
 		for time.Now().Before(step1Deadline) {
 			if len(tc.getStreamSem()) == 0 {
 				tc.streamMu.Lock()
 				n := len(tc.activeStreams)
 				tc.streamMu.Unlock()
 				if n == 0 {
+					step1Drained = true
 					break
 				}
 			}
 			time.Sleep(10 * time.Millisecond)
+		}
+		if !step1Drained {
+			select {
+			case errCh <- "step-1 back-to-back cancelled streams failed to drain to 0":
+			default:
+			}
+			finishTest()
+			return
 		}
 
 		// 2. Saturate streamSem (6 streams with InitCredits=1 that stall waiting for ACKs),
@@ -215,8 +253,30 @@ func TestFileStreamBackToBackCancelZeroLeakAndDecoupledStreamSem(t *testing.T) {
 			})
 			_ = conn.Write(ctx, websocket.MessageText, rangeFrame)
 		}
-		// Give held streams a tiny moment to occupy streamSem.
-		time.Sleep(150 * time.Millisecond)
+		// Deterministically wait until all 6 held streams occupy streamSem and activeStreams
+		// instead of using a fixed sleep that can race under -race on 2-vCPU runners.
+		saturated := false
+		satDeadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(satDeadline) {
+			if len(tc.getStreamSem()) == maxConcurrentFileStreams {
+				tc.streamMu.Lock()
+				n := len(tc.activeStreams)
+				tc.streamMu.Unlock()
+				if n == maxConcurrentFileStreams {
+					saturated = true
+					break
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !saturated {
+			select {
+			case errCh <- "timed out waiting for hold-* streams to saturate streamSem":
+			default:
+			}
+			finishTest()
+			return
+		}
 
 		// 7th stream MUST be rejected immediately.
 		overflowFrame, _ := json.Marshal(protocol.WireFrame{
@@ -228,7 +288,6 @@ func TestFileStreamBackToBackCancelZeroLeakAndDecoupledStreamSem(t *testing.T) {
 		_ = conn.Write(ctx, websocket.MessageText, overflowFrame)
 
 		// Control-plane RPC (file_tree) MUST succeed even with streamSem 100% saturated!
-		treePayload, _ := json.Marshal(map[string]any{"project_path": proj, "rel_dir": "."})
 		treeFrame, _ := json.Marshal(protocol.WireFrame{
 			Type:    protocol.FrameTypeRPCRequest,
 			ID:      "ctrl-tree-1",
@@ -240,7 +299,7 @@ func TestFileStreamBackToBackCancelZeroLeakAndDecoupledStreamSem(t *testing.T) {
 		sawOverflow := false
 		sawTreeOK := false
 		var seen []string
-		deadline := time.After(5 * time.Second)
+		deadline := time.After(10 * time.Second)
 		for !sawOverflow || !sawTreeOK {
 			select {
 			case f := <-respCh:
@@ -292,7 +351,7 @@ func TestFileStreamBackToBackCancelZeroLeakAndDecoupledStreamSem(t *testing.T) {
 
 	select {
 	case <-testDone:
-	case <-time.After(10 * time.Second):
+	case <-time.After(20 * time.Second):
 		t.Fatalf("test timed out")
 	}
 	select {
@@ -302,7 +361,7 @@ func TestFileStreamBackToBackCancelZeroLeakAndDecoupledStreamSem(t *testing.T) {
 	}
 
 	// Verify activeStreams drains completely to 0 (no leaked streams or FDs).
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		tc.streamMu.Lock()
 		n := len(tc.activeStreams)

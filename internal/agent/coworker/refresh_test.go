@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,13 +23,13 @@ func bootstrapIdleMember(t *testing.T, h *testHarness, roomID, coworkerID string
 	}); err != nil {
 		t.Fatalf("PostMessage(%s): %v", coworkerID, err)
 	}
-	call := h.rt.WaitForCall(t, 3*time.Second)
+	call := h.rt.WaitForCall(t, 10*time.Second)
 	key := runtime.SessionKey{AgentType: call.AgentType, SessionID: call.SessionID}
 	if err := h.mgr.MarkCoworkerIdle(roomID, coworkerID); err != nil {
 		t.Fatalf("MarkCoworkerIdle(%s): %v", coworkerID, err)
 	}
 	h.rt.EmitTurnFinished(key, nil)
-	waitUntil(t, 3*time.Second, coworkerID+" idle after bootstrap", func() bool {
+	waitUntil(t, 10*time.Second, coworkerID+" idle after bootstrap", func() bool {
 		m, _ := h.store.GetWorkroomMember(roomID, coworkerID)
 		return m.Status == MemberStatusIdle && m.SessionID == call.SessionID
 	})
@@ -391,18 +392,60 @@ func TestGracefulRefreshPassesRoomMemoryBytesForLeadVsNonLeadBranching(t *testin
 	h.createCoworker(t, "worker", "agy", PermissionWorkspaceWrite)
 	room := h.createRoom(t, "RoomMem Compact Room", "lead", []string{"lead", "worker"}, 20, 10, nil)
 
-	// Bootstrap both members to active idle sessions.
-	leadKey := bootstrapIdleMember(t, h, room.ID, "lead")
-	workerKey := bootstrapIdleMember(t, h, room.ID, "worker")
+	// Start both members before finishing either turn so maybeTriggerIdleWatchdog cannot
+	// race with lead's bootstrap idle transition while worker is still unstarted/idle.
+	if _, _, err := h.mgr.PostMessage(context.Background(), PostMessageInput{
+		RoomID:     room.ID,
+		SenderType: SenderTypeOwner,
+		SenderID:   "owner",
+		Recipients: []string{"lead"},
+		BodyMD:     "Bootstrap lead",
+	}); err != nil {
+		t.Fatalf("PostMessage(lead): %v", err)
+	}
+	leadBoot := h.rt.WaitForCall(t, 10*time.Second)
+	leadKey := runtime.SessionKey{AgentType: leadBoot.AgentType, SessionID: leadBoot.SessionID}
+
+	if _, _, err := h.mgr.PostMessage(context.Background(), PostMessageInput{
+		RoomID:     room.ID,
+		SenderType: SenderTypeOwner,
+		SenderID:   "owner",
+		Recipients: []string{"worker"},
+		BodyMD:     "Bootstrap worker",
+	}); err != nil {
+		t.Fatalf("PostMessage(worker): %v", err)
+	}
+	workerBoot := h.rt.WaitForCall(t, 10*time.Second)
+	workerKey := runtime.SessionKey{AgentType: workerBoot.AgentType, SessionID: workerBoot.SessionID}
+
+	// Finish lead while worker is still running -> watchdog must not fire yet.
+	if err := h.mgr.MarkCoworkerIdle(room.ID, "lead"); err != nil {
+		t.Fatalf("MarkCoworkerIdle(lead): %v", err)
+	}
+	h.rt.EmitTurnFinished(leadKey, nil)
+	waitUntil(t, 10*time.Second, "lead idle after bootstrap", func() bool {
+		m, _ := h.store.GetWorkroomMember(room.ID, "lead")
+		return m.Status == MemberStatusIdle && m.SessionID == leadKey.SessionID
+	})
+
+	// Finish worker -> both members are now idle, deterministically firing the one-shot watchdog on lead.
+	if err := h.mgr.MarkCoworkerIdle(room.ID, "worker"); err != nil {
+		t.Fatalf("MarkCoworkerIdle(worker): %v", err)
+	}
+	h.rt.EmitTurnFinished(workerKey, nil)
+	waitUntil(t, 10*time.Second, "worker idle after bootstrap", func() bool {
+		m, _ := h.store.GetWorkroomMember(room.ID, "worker")
+		return m.Status == MemberStatusIdle && m.SessionID == workerKey.SessionID
+	})
 
 	// Drain the one-shot idle-room watchdog turn sent to Lead after all members settle idle.
-	wdCall := h.rt.WaitForCall(t, 3*time.Second)
+	wdCall := h.rt.WaitForCall(t, 10*time.Second)
 	if !strings.Contains(wdCall.Prompt, "[Idle Room Watchdog") {
 		t.Fatalf("expected idle-room watchdog turn on lead, got:\n%s", wdCall.Prompt)
 	}
 	_ = h.mgr.MarkCoworkerIdle(room.ID, "lead")
 	h.rt.EmitTurnFinished(leadKey, nil)
-	waitUntil(t, 3*time.Second, "lead idle after watchdog", func() bool {
+	waitUntil(t, 10*time.Second, "lead idle after watchdog", func() bool {
 		m, _ := h.store.GetWorkroomMember(room.ID, "lead")
 		return m.Status == MemberStatusIdle
 	})
@@ -427,7 +470,7 @@ func TestGracefulRefreshPassesRoomMemoryBytesForLeadVsNonLeadBranching(t *testin
 	}); err != nil {
 		t.Fatalf("RefreshWorkroomMember lead: %v", err)
 	}
-	leadCall := h.rt.WaitForCall(t, 3*time.Second)
+	leadCall := h.rt.WaitForCall(t, 10*time.Second)
 	if leadCall.SessionID != leadKey.SessionID || !strings.Contains(leadCall.Prompt, "Compact Shared Workroom Memory (`ROOM_MEMORY.md`") || !strings.Contains(leadCall.Prompt, "room-memory edit") {
 		t.Fatalf("expected Lead wrap-up prompt to include ROOM_MEMORY.md compaction, got:\n%s", leadCall.Prompt)
 	}
@@ -440,7 +483,7 @@ func TestGracefulRefreshPassesRoomMemoryBytesForLeadVsNonLeadBranching(t *testin
 	}); err != nil {
 		t.Fatalf("RefreshWorkroomMember worker: %v", err)
 	}
-	workerCall := h.rt.WaitForCall(t, 3*time.Second)
+	workerCall := h.rt.WaitForCall(t, 10*time.Second)
 	if workerCall.SessionID != workerKey.SessionID || !strings.Contains(workerCall.Prompt, "**Skip** updating `ROOM_MEMORY.md`") || strings.Contains(workerCall.Prompt, "room-memory edit") || strings.Contains(workerCall.Prompt, "room-memory replace") {
 		t.Fatalf("expected non-lead worker wrap-up prompt to skip ROOM_MEMORY.md compaction, got:\n%s", workerCall.Prompt)
 	}
@@ -450,13 +493,27 @@ func TestRefreshWorkroomAllEmitsWorkroomUpdatedBeforeWrapupRotation(t *testing.T
 	h := newTestHarness(t)
 	h.createCoworker(t, "gr-dev", "agy", PermissionWorkspaceWrite)
 	room := h.createRoom(t, "Event Ordering Room", "", []string{"gr-dev"}, 20, 10, nil)
-	oldKey := bootstrapIdleMember(t, h, room.ID, "gr-dev")
 
+	// Register onEvent BEFORE spawning any member goroutine to avoid racing with
+	// async emitMemberStatus calls during bootstrap.
 	var (
-		evMu   sync.Mutex
-		events []string
+		recordEvents   atomic.Bool
+		bootIdleOnce   sync.Once
+		bootIdleSignal = make(chan struct{})
+		evMu           sync.Mutex
+		events         []string
 	)
 	h.mgr.onEvent = func(action string, payload any) {
+		if !recordEvents.Load() {
+			if action == protocol.EventWorkroomMemberStatus {
+				if ev, ok := payload.(protocol.WorkroomMemberStatusEvent); ok &&
+					ev.Member.CoworkerID == "gr-dev" &&
+					ev.Member.Status == MemberStatusIdle {
+					bootIdleOnce.Do(func() { close(bootIdleSignal) })
+				}
+			}
+			return
+		}
 		evMu.Lock()
 		defer evMu.Unlock()
 		switch action {
@@ -475,6 +532,14 @@ func TestRefreshWorkroomAllEmitsWorkroomUpdatedBeforeWrapupRotation(t *testing.T
 		}
 	}
 
+	oldKey := bootstrapIdleMember(t, h, room.ID, "gr-dev")
+	select {
+	case <-bootIdleSignal:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for bootstrap idle status event")
+	}
+	recordEvents.Store(true)
+
 	allResp, err := h.mgr.RefreshWorkroomAll(context.Background(), protocol.RefreshWorkroomAllRequest{
 		RoomID: room.ID,
 		Mode:   RefreshModeGraceful,
@@ -487,7 +552,7 @@ func TestRefreshWorkroomAllEmitsWorkroomUpdatedBeforeWrapupRotation(t *testing.T
 	}
 
 	// Wait for wrap-up prompt to dispatch, then simulate instant completion.
-	call := h.rt.WaitForCall(t, 3*time.Second)
+	call := h.rt.WaitForCall(t, 10*time.Second)
 	if call.SessionID != oldKey.SessionID {
 		t.Fatalf("expected wrap-up on %s, got %s", oldKey.SessionID, call.SessionID)
 	}
@@ -496,7 +561,7 @@ func TestRefreshWorkroomAllEmitsWorkroomUpdatedBeforeWrapupRotation(t *testing.T
 	}
 	h.rt.EmitTurnFinished(oldKey, nil)
 
-	waitUntil(t, 3*time.Second, "gr-dev rotated to idle", func() bool {
+	waitUntil(t, 10*time.Second, "gr-dev rotated to idle", func() bool {
 		m, err := h.store.GetWorkroomMember(room.ID, "gr-dev")
 		return err == nil && m.Status == MemberStatusIdle && m.SessionID == ""
 	})
