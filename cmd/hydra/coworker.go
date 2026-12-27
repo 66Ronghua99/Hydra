@@ -225,7 +225,7 @@ func runCoworkerCmd(args []string, overrides coworkerGlobalOverrides) error {
 	}
 	rem := fs.Args()
 	if len(rem) < 1 {
-		return fmt.Errorf("usage: hydra coworker [--ctx <path>] <send|inbox|history|show|refresh|memory|room-memory|schedule|skill|idle|complete> [flags]")
+		return fmt.Errorf("usage: hydra coworker [--ctx <path>] <send|inbox|history|show|roster|refresh|memory|room-memory|schedule|skill|idle|complete> [flags]")
 	}
 
 	explicit := make(map[string]bool)
@@ -347,6 +347,8 @@ func runCoworkerCmd(args []string, overrides coworkerGlobalOverrides) error {
 		return cc.cmdHistory(subArgs)
 	case "show":
 		return cc.cmdShow(subArgs)
+	case "roster":
+		return cc.cmdRoster(subArgs)
 	case "refresh":
 		return cc.cmdRefresh(subArgs)
 	case "memory":
@@ -1483,4 +1485,67 @@ func (c *coworkerClient) cmdSkill(args []string) error {
 	default:
 		return fmt.Errorf("unknown skill action %q (expected list or read)", sub)
 	}
+}
+
+func (c *coworkerClient) cmdRoster(args []string) error {
+	fs := flag.NewFlagSet("coworker roster", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	jsonFlag := fs.Bool("json", c.asJSON, "JSON output")
+	pos, err := parseInterspersedFlags(fs, args)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if len(pos) > 0 {
+		return fmt.Errorf("usage: hydra coworker roster [--json]")
+	}
+	raw, err := c.doPost("/v1/coworker/roster", map[string]any{})
+	if err != nil {
+		return err
+	}
+	if *jsonFlag {
+		c.writeRawJSON(raw)
+		return nil
+	}
+	var resp struct {
+		OK             bool   `json:"ok"`
+		RoomID         string `json:"room_id"`
+		Title          string `json:"title"`
+		RosterRev      int64  `json:"roster_rev"`
+		LeadCoworkerID string `json:"lead_coworker_id"`
+		Charter        string `json:"charter"`
+		Members        []struct {
+			CoworkerID    string `json:"coworker_id"`
+			DisplayName   string `json:"display_name"`
+			Title         string `json:"title"`
+			Status        string `json:"status"`
+			IsLead        bool   `json:"is_lead"`
+			AccessSummary string `json:"access_summary"`
+		} `json:"members"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return fmt.Errorf("parse roster response: %w", err)
+	}
+	fmt.Fprintf(c.stdout, "Workroom %s (%s) — rev %d (%d members)\n", resp.Title, resp.RoomID, resp.RosterRev, len(resp.Members))
+	if resp.LeadCoworkerID != "" {
+		fmt.Fprintf(c.stdout, "Lead: @%s\n", resp.LeadCoworkerID)
+	}
+	for _, m := range resp.Members {
+		leadMark := ""
+		if m.IsLead {
+			leadMark = " ★ Lead"
+		}
+		titlePart := ""
+		if strings.TrimSpace(m.Title) != "" {
+			titlePart = fmt.Sprintf(" (%s)", strings.TrimSpace(m.Title))
+		}
+		fmt.Fprintf(c.stdout, "- @%s — %s%s%s [%s] access: %s\n",
+			m.CoworkerID, m.DisplayName, titlePart, leadMark, m.Status, m.AccessSummary)
+	}
+	if strings.TrimSpace(resp.Charter) != "" {
+		fmt.Fprintf(c.stdout, "\nCharter:\n%s\n", strings.TrimSpace(resp.Charter))
+	}
+	return nil
 }

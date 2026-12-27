@@ -87,13 +87,13 @@ func (s *Store) CreateWorkroom(in CreateWorkroomInput) (protocol.WorkroomSummary
 
 	_, err = tx.Exec(
 		`INSERT INTO workrooms (
-			id, title, goal, status, pause_reason, lead_coworker_id,
+			id, title, goal, charter, roster_rev, status, pause_reason, lead_coworker_id,
 			workspaces_json, max_autonomous_turns, soft_escalate_turns,
 			turn_stall_warn_sec, turn_stall_hard_sec,
 			autonomous_turns_since_owner, needs_owner_attention, auto_rotate_on_idle,
 			completion_summary, room_token, created_at, updated_at, archived_at
-		) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, 0, 0, ?, '', ?, ?, ?, 0)`,
-		roomID, title, strings.TrimSpace(in.Goal), WorkroomStatusActive,
+		) VALUES (?, ?, ?, ?, 1, ?, '', ?, ?, ?, ?, ?, ?, 0, 0, ?, '', ?, ?, ?, 0)`,
+		roomID, title, strings.TrimSpace(in.Goal), strings.TrimSpace(in.Charter), WorkroomStatusActive,
 		leadID, string(wsJSON),
 		maxTurns, softTurns, stallWarnSec, stallHardSec, autoRotateVal, roomToken, now, now,
 	)
@@ -122,7 +122,7 @@ func (s *Store) GetWorkroom(roomID string) (protocol.WorkroomSummary, error) {
 		return protocol.WorkroomSummary{}, err
 	}
 	row := s.db.QueryRow(
-		`SELECT id, title, goal, status, pause_reason, lead_coworker_id,
+		`SELECT id, title, goal, charter, roster_rev, status, pause_reason, lead_coworker_id,
 		        workspaces_json, max_autonomous_turns, soft_escalate_turns,
 		        turn_stall_warn_sec, turn_stall_hard_sec,
 		        autonomous_turns_since_owner, needs_owner_attention, auto_rotate_on_idle,
@@ -218,7 +218,7 @@ func (s *Store) ListWorkrooms(statusFilter string, includeArchived bool) ([]prot
 		return nil, 0, fmt.Errorf("count needs_owner_attention: %w", err)
 	}
 
-	query := `SELECT id, title, goal, status, pause_reason, lead_coworker_id,
+	query := `SELECT id, title, goal, charter, roster_rev, status, pause_reason, lead_coworker_id,
 		        workspaces_json, max_autonomous_turns, soft_escalate_turns,
 		        turn_stall_warn_sec, turn_stall_hard_sec,
 		        autonomous_turns_since_owner, needs_owner_attention, auto_rotate_on_idle,
@@ -287,6 +287,14 @@ func (s *Store) UpdateWorkroom(roomID string, patch WorkroomPatch) (protocol.Wor
 	if patch.Goal != nil {
 		setClauses = append(setClauses, "goal = ?")
 		args = append(args, strings.TrimSpace(*patch.Goal))
+	}
+	if patch.Charter != nil {
+		ch := strings.TrimSpace(*patch.Charter)
+		if len(ch) > MaxGroupCharterBytes {
+			return protocol.WorkroomSummary{}, fmt.Errorf("%w: charter exceeds maximum length (%d > %d bytes)", ErrInvalidInput, len(ch), MaxGroupCharterBytes)
+		}
+		setClauses = append(setClauses, "charter = ?")
+		args = append(args, ch)
 	}
 	if patch.Status != nil {
 		if err := ValidateWorkroomStatus(*patch.Status); err != nil {
@@ -615,7 +623,7 @@ func (s *Store) hydrateWorkroomBatch(rooms []protocol.WorkroomSummary, maxMsgIDB
 	memRows, err := s.db.Query(
 		`SELECT room_id, coworker_id, scope_root, display_name, title, avatar, color,
 		        workspace_access_json, session_agent_type, session_id, status,
-		        last_error, consecutive_failures, last_read_msg_id, pending_refresh_summary,
+		        last_error, consecutive_failures, last_read_msg_id, seen_roster_rev, pending_refresh_summary,
 		        joined_at, last_active_at
 		 FROM workroom_members
 		 WHERE room_id IN (`+inClause+`)
@@ -731,6 +739,11 @@ func (s *Store) hydrateWorkroomBatch(rooms []protocol.WorkroomSummary, maxMsgIDB
 	}
 	if err := schRows.Err(); err != nil {
 		return fmt.Errorf("iterate active workroom schedule counts: %w", err)
+	}
+
+	// 3c. Batch-hydrate linked work groups and out-of-sync pending counts.
+	if err := s.hydrateLinkedGroupsBatch(rooms, idxByID, inClause, idArgs); err != nil {
+		return err
 	}
 
 	// 4. Populate member unread counts ONLY for rooms with messages newer than min(last_read_msg_id),
@@ -990,7 +1003,7 @@ func scanWorkroomSummaryWithMeta(sc rowScanner) (protocol.WorkroomSummary, int64
 		lastMsgID  int64
 	)
 	if err := sc.Scan(
-		&w.ID, &w.Title, &w.Goal, &w.Status, &w.PauseReason, &w.LeadCoworkerID,
+		&w.ID, &w.Title, &w.Goal, &w.Charter, &w.RosterRev, &w.Status, &w.PauseReason, &w.LeadCoworkerID,
 		&wsJSON, &w.MaxAutonomousTurns, &w.SoftEscalateTurns,
 		&w.TurnStallWarnSec, &w.TurnStallHardSec,
 		&w.AutonomousTurnsSinceOwner, &needsOwner, &autoRotate,

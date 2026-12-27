@@ -111,6 +111,7 @@ type WorkroomMember struct {
 	LastError             string                       `json:"last_error,omitempty"`
 	ConsecutiveFailures   int                          `json:"consecutive_failures,omitempty"`
 	LastReadMsgID         int64                        `json:"last_read_msg_id"`
+	SeenRosterRev         int64                        `json:"seen_roster_rev,omitempty"`
 	UnreadCount           int                          `json:"unread_count"`
 	PendingRefreshSummary string                       `json:"pending_refresh_summary,omitempty"`
 	ContextHealth         *WorkroomMemberContextHealth `json:"context_health,omitempty"`
@@ -121,13 +122,16 @@ type WorkroomMember struct {
 
 // WorkroomSummary is the wire DTO for a Workroom. It MUST NEVER include room_token.
 type WorkroomSummary struct {
-	ID                        string                   `json:"id"`
-	Title                     string                   `json:"title"`
-	Goal                      string                   `json:"goal,omitempty"`
-	Status                    string                   `json:"status"`       // "active" | "paused" | "completed" | "archived"
-	PauseReason               string                   `json:"pause_reason"` // "" | "owner_paused" | "hard_fuse" | "needs_owner" | "readonly_mode"
-	LeadCoworkerID            string                   `json:"lead_coworker_id,omitempty"`
-	Workspaces                []WorkroomWorkspaceMount `json:"workspaces"`
+	ID                        string                       `json:"id"`
+	Title                     string                       `json:"title"`
+	Goal                      string                       `json:"goal,omitempty"`
+	Charter                   string                       `json:"charter,omitempty"`
+	RosterRev                 int64                        `json:"roster_rev,omitempty"`
+	Status                    string                       `json:"status"`       // "active" | "paused" | "completed" | "archived"
+	PauseReason               string                       `json:"pause_reason"` // "" | "owner_paused" | "hard_fuse" | "needs_owner" | "readonly_mode"
+	LeadCoworkerID            string                       `json:"lead_coworker_id,omitempty"`
+	Workspaces                []WorkroomWorkspaceMount     `json:"workspaces"`
+	LinkedGroups              []WorkroomLinkedGroupSummary `json:"linked_groups,omitempty"`
 	MaxAutonomousTurns        int                      `json:"max_autonomous_turns"`
 	SoftEscalateTurns         int                      `json:"soft_escalate_turns"`
 	TurnStallWarnSec          int                      `json:"turn_stall_warn_sec"`
@@ -147,13 +151,20 @@ type WorkroomSummary struct {
 	ArchivedAt                int64                    `json:"archived_at,omitempty"`
 }
 
-// WorkroomMessageMeta carries optional structured origin metadata (e.g. scheduled trigger).
+// WorkroomMessageMeta carries optional structured origin metadata (e.g. scheduled trigger or roster event).
 type WorkroomMessageMeta struct {
-	ScheduleID    string `json:"schedule_id,omitempty"`
-	ScheduleName  string `json:"schedule_name,omitempty"`
-	CronExpr      string `json:"cron_expr,omitempty"`
-	Timezone      string `json:"timezone,omitempty"`
-	ManualTrigger bool   `json:"manual_trigger,omitempty"`
+	ScheduleID      string   `json:"schedule_id,omitempty"`
+	ScheduleName    string   `json:"schedule_name,omitempty"`
+	CronExpr        string   `json:"cron_expr,omitempty"`
+	Timezone        string   `json:"timezone,omitempty"`
+	ManualTrigger   bool     `json:"manual_trigger,omitempty"`
+	RosterEventKind string   `json:"roster_event_kind,omitempty"` // "member_joined" | "member_left" | "group_imported" | "group_synced" | "lead_changed"
+	RosterRev       int64    `json:"roster_rev,omitempty"`
+	GroupID         string   `json:"group_id,omitempty"`
+	GroupName       string   `json:"group_name,omitempty"`
+	AddedMembers    []string `json:"added_members,omitempty"`
+	RemovedMembers  []string `json:"removed_members,omitempty"`
+	LeadCoworkerID  string   `json:"lead_coworker_id,omitempty"`
 }
 
 // WorkroomMessage represents a message posted in a Workroom timeline.
@@ -373,9 +384,11 @@ type WorkroomMemberInviteSpec struct {
 type CreateWorkroomRequest struct {
 	Title              string                     `json:"title"`
 	Goal               string                     `json:"goal,omitempty"`
+	Charter            string                     `json:"charter,omitempty"`
 	LeadCoworkerID     string                     `json:"lead_coworker_id,omitempty"`
 	Workspaces         []WorkroomWorkspaceMount   `json:"workspaces"`
 	Members            []WorkroomMemberInviteSpec `json:"members,omitempty"`
+	LinkedGroups       []WorkroomLinkedGroupSpec  `json:"linked_groups,omitempty"`
 	MaxAutonomousTurns int                        `json:"max_autonomous_turns,omitempty"`
 	SoftEscalateTurns  int                        `json:"soft_escalate_turns,omitempty"`
 	TurnStallWarnSec   *int                       `json:"turn_stall_warn_sec,omitempty"`
@@ -385,8 +398,9 @@ type CreateWorkroomRequest struct {
 
 // CreateWorkroomResponse returns the newly created Workroom summary.
 type CreateWorkroomResponse struct {
-	OK       bool            `json:"ok"`
-	Workroom WorkroomSummary `json:"workroom"`
+	OK            bool              `json:"ok"`
+	Workroom      WorkroomSummary   `json:"workroom"`
+	ImportReports []GroupSyncReport `json:"import_reports,omitempty"`
 }
 
 // UpdateWorkroomRequest updates mutable settings on an existing Workroom.
@@ -491,6 +505,7 @@ type InviteWorkroomMemberRequest struct {
 	ScopeRoot       string            `json:"scope_root,omitempty"`
 	WorkspaceAccess map[string]string `json:"workspace_access,omitempty"`
 	SetAsLead       bool              `json:"set_as_lead,omitempty"`
+	NotifyLead      *bool             `json:"notify_lead,omitempty"`
 }
 
 // InviteWorkroomMemberResponse returns the added member and updated Workroom summary.
@@ -504,6 +519,7 @@ type InviteWorkroomMemberResponse struct {
 type RemoveWorkroomMemberRequest struct {
 	RoomID     string `json:"room_id"`
 	CoworkerID string `json:"coworker_id"`
+	NotifyLead *bool  `json:"notify_lead,omitempty"`
 }
 
 // RemoveWorkroomMemberResponse returns the updated Workroom summary.
@@ -1014,4 +1030,186 @@ type CoworkerSetupSessionUpdatedEvent struct {
 	ScopeRoot  string                     `json:"scope_root"`
 	Closed     bool                       `json:"closed,omitempty"`
 	Session    *CoworkerSetupSessionState `json:"session,omitempty"`
+}
+
+// --- Work Groups & Dynamic Sync DTOs ---
+
+type CoworkerGroupMemberSpec struct {
+	CoworkerID    string `json:"coworker_id"`
+	ScopeRoot     string `json:"scope_root,omitempty"`
+	DefaultAccess string `json:"default_access,omitempty"` // "ro" (default) | "rw"
+}
+
+type CoworkerGroupMemberView struct {
+	CoworkerID    string `json:"coworker_id"`
+	ScopeRoot     string `json:"scope_root,omitempty"`
+	DefaultAccess string `json:"default_access"`
+	SortOrder     int    `json:"sort_order"`
+	DisplayName   string `json:"display_name,omitempty"`
+	Title         string `json:"title,omitempty"`
+	Avatar        string `json:"avatar,omitempty"`
+	Color         string `json:"color,omitempty"`
+	TrustStatus   string `json:"trust_status,omitempty"` // "trusted" | "untrusted" | "modified" | "missing"
+	CLI           string `json:"cli,omitempty"`
+}
+
+type CoworkerGroup struct {
+	ID              string                    `json:"id"`
+	Name            string                    `json:"name"`
+	Description     string                    `json:"description,omitempty"`
+	DefaultLeadID   string                    `json:"default_lead_id,omitempty"`
+	DefaultCharter  string                    `json:"default_charter,omitempty"`
+	Revision        int64                     `json:"revision"`
+	Members         []CoworkerGroupMemberView `json:"members"`
+	LinkedRoomCount int                       `json:"linked_room_count,omitempty"`
+	CreatedAt       int64                     `json:"created_at"`
+	UpdatedAt       int64                     `json:"updated_at"`
+}
+
+type WorkroomLinkedGroupSpec struct {
+	GroupID  string `json:"group_id"`
+	SyncMode string `json:"sync_mode,omitempty"` // "manual" (default) | "auto"
+}
+
+type WorkroomLinkedGroupSummary struct {
+	GroupID                string `json:"group_id"`
+	GroupName              string `json:"group_name"`
+	SyncMode               string `json:"sync_mode"` // "manual" | "auto"
+	LastSyncedRev          int64  `json:"last_synced_rev"`
+	CurrentRev             int64  `json:"current_rev"`
+	OutOfSync              bool   `json:"out_of_sync"`
+	PendingAdditions       int    `json:"pending_additions,omitempty"`
+	PendingRemovals        int    `json:"pending_removals,omitempty"`
+	PendingRemovalsRunning int    `json:"pending_removals_running,omitempty"`
+	LinkedAt               int64  `json:"linked_at"`
+	UpdatedAt              int64  `json:"updated_at"`
+}
+
+type GroupSyncSkippedMember struct {
+	CoworkerID string `json:"coworker_id"`
+	ScopeRoot  string `json:"scope_root,omitempty"`
+	Reason     string `json:"reason"`
+}
+
+type GroupSyncReport struct {
+	GroupID                string                   `json:"group_id"`
+	GroupName              string                   `json:"group_name"`
+	DryRun                 bool                     `json:"dry_run,omitempty"`
+	TargetRev              int64                    `json:"target_rev"`
+	Added                  []string                 `json:"added,omitempty"`
+	Removed                []string                 `json:"removed,omitempty"`
+	SkippedUntrusted       []GroupSyncSkippedMember `json:"skipped_untrusted,omitempty"`
+	SkippedScopeMismatch   []GroupSyncSkippedMember `json:"skipped_scope_mismatch,omitempty"`
+	SkippedConflict        []GroupSyncSkippedMember `json:"skipped_conflict,omitempty"`
+	SkippedExisting        []string                 `json:"skipped_existing,omitempty"`
+	SkippedCapacity        []GroupSyncSkippedMember `json:"skipped_capacity,omitempty"`
+	PendingRemovalsRunning []string                 `json:"pending_removals_running,omitempty"`
+}
+
+type ListCoworkerGroupsRequest struct{}
+
+type ListCoworkerGroupsResponse struct {
+	MachineID string          `json:"machine_id"`
+	Groups    []CoworkerGroup `json:"groups"`
+}
+
+type GetCoworkerGroupRequest struct {
+	GroupID string `json:"group_id"`
+}
+
+type GetCoworkerGroupResponse struct {
+	Group CoworkerGroup `json:"group"`
+}
+
+type PreviewWorkroomGroupSyncRequest struct {
+	RoomID  string `json:"room_id"`
+	GroupID string `json:"group_id"`
+}
+
+type PreviewWorkroomGroupSyncResponse struct {
+	Report GroupSyncReport `json:"report"`
+}
+
+type CreateCoworkerGroupRequest struct {
+	ID             string                    `json:"id,omitempty"`
+	Name           string                    `json:"name"`
+	Description    string                    `json:"description,omitempty"`
+	DefaultLeadID  string                    `json:"default_lead_id,omitempty"`
+	DefaultCharter string                    `json:"default_charter,omitempty"`
+	Members        []CoworkerGroupMemberSpec `json:"members"`
+}
+
+type CreateCoworkerGroupResponse struct {
+	OK    bool          `json:"ok"`
+	Group CoworkerGroup `json:"group"`
+}
+
+type UpdateCoworkerGroupRequest struct {
+	GroupID        string                     `json:"group_id"`
+	Name           *string                    `json:"name,omitempty"`
+	Description    *string                    `json:"description,omitempty"`
+	DefaultLeadID  *string                    `json:"default_lead_id,omitempty"`
+	DefaultCharter *string                    `json:"default_charter,omitempty"`
+	Members        *[]CoworkerGroupMemberSpec `json:"members,omitempty"`
+}
+
+type UpdateCoworkerGroupResponse struct {
+	OK             bool                       `json:"ok"`
+	Group          CoworkerGroup              `json:"group"`
+	SyncedRoomIDs  []string                   `json:"synced_room_ids,omitempty"`
+	PendingRoomIDs []string                   `json:"pending_room_ids,omitempty"`
+	RoomReports    map[string]GroupSyncReport `json:"room_reports,omitempty"`
+}
+
+type DeleteCoworkerGroupRequest struct {
+	GroupID string `json:"group_id"`
+}
+
+type DeleteCoworkerGroupResponse struct {
+	OK bool `json:"ok"`
+}
+
+type ImportGroupToWorkroomRequest struct {
+	RoomID     string `json:"room_id"`
+	GroupID    string `json:"group_id"`
+	SyncMode   string `json:"sync_mode,omitempty"` // "manual" (default) | "auto"
+	ApplyLead  bool   `json:"apply_lead,omitempty"`
+	NotifyLead *bool  `json:"notify_lead,omitempty"`
+}
+
+type ImportGroupToWorkroomResponse struct {
+	OK       bool            `json:"ok"`
+	Workroom WorkroomSummary `json:"workroom"`
+	Report   GroupSyncReport `json:"report"`
+}
+
+type SyncWorkroomGroupRequest struct {
+	RoomID             string `json:"room_id"`
+	GroupID            string `json:"group_id"`
+	ApplyRemovals      bool   `json:"apply_removals,omitempty"`
+	ForceRemoveRunning bool   `json:"force_remove_running,omitempty"`
+	NotifyLead         *bool  `json:"notify_lead,omitempty"`
+}
+
+type SyncWorkroomGroupResponse struct {
+	OK       bool            `json:"ok"`
+	Workroom WorkroomSummary `json:"workroom"`
+	Report   GroupSyncReport `json:"report"`
+}
+
+type UpdateWorkroomGroupLinkRequest struct {
+	RoomID   string  `json:"room_id"`
+	GroupID  string  `json:"group_id"`
+	SyncMode *string `json:"sync_mode,omitempty"` // "manual" | "auto"
+	Unbind   bool    `json:"unbind,omitempty"`
+}
+
+type UpdateWorkroomGroupLinkResponse struct {
+	OK       bool            `json:"ok"`
+	Workroom WorkroomSummary `json:"workroom"`
+}
+
+type CoworkerGroupsUpdatedEvent struct {
+	MachineID string          `json:"machine_id"`
+	Groups    []CoworkerGroup `json:"groups"`
 }

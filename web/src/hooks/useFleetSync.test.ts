@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   EventCoworkerDraftJobUpdated,
+  EventCoworkerGroupsUpdated,
   EventCoworkerRosterUpdated,
   EventCoworkerSetupSessionUpdated,
   EventMachineCLIInstallUpdated,
@@ -1131,6 +1132,41 @@ describe("PR-2 visibilitychange debounce & M1 cold-start parallelization", () =>
         updated_at: 1700000005,
         log_tail: "added 10 packages",
       },
+    });
+
+    expect(scheduleRefresh).not.toHaveBeenCalled();
+    stop();
+  });
+
+  it("classifies coworker.groups_updated as a local coworker event and does not trigger session refresh", () => {
+    expect(isCoworkerOrWorkroomEvent(EventCoworkerGroupsUpdated)).toBe(true);
+    const wsHolder: { onEvent: ((frame: WireFrame) => void) | null } = { onEvent: null };
+    const scheduleRefresh = vi.fn();
+    const stop = startFleetSyncSession({
+      client: {
+        loadCachedSnapshot: vi.fn().mockResolvedValue(null),
+        connectWS: (onEvent) => {
+          wsHolder.onEvent = onEvent;
+          return () => {};
+        },
+      },
+      getSessions: () => ({}),
+      applyCachedSnapshot: vi.fn(),
+      refreshAll: vi.fn().mockResolvedValue(undefined),
+      scheduleRefresh,
+      incrementSyncGeneration: vi.fn(),
+      applySessionUpdatedEvent: vi.fn().mockReturnValue(false),
+      applyMachineStatusEvent: vi.fn().mockReturnValue(false),
+      applySessionQueueUpdatedEvent: vi.fn(),
+      handleSessionRebound: vi.fn(),
+      onStopCleanup: vi.fn(),
+    });
+
+    wsHolder.onEvent?.({
+      type: "event",
+      action: EventCoworkerGroupsUpdated,
+      machine_id: "m-1",
+      payload: { machine_id: "m-1", groups: [] },
     });
 
     expect(scheduleRefresh).not.toHaveBeenCalled();

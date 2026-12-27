@@ -143,9 +143,13 @@ export function mergeWorkroomSummary(
       ? (incoming.earlier_message_count ?? 0)
       : Math.max(prev.earlier_message_count ?? 0, incoming.earlier_message_count ?? 0);
 
+  const mergedRosterRev = Math.max(prev.roster_rev ?? 0, incoming.roster_rev ?? 0);
+
   return {
     ...incoming,
     members: mergedMembers,
+    roster_rev: mergedRosterRev || undefined,
+    linked_groups: incoming.linked_groups ?? prev.linked_groups,
     message_count: prevEpochNewer
       ? Math.max(prev.message_count, incoming.message_count)
       : incoming.message_count,

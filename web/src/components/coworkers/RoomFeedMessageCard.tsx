@@ -12,6 +12,9 @@ import {
   Play,
   RefreshCw,
   Star,
+  UserMinus,
+  UserPlus,
+  Users,
 } from "lucide-react";
 import {
   extractMessageFileReferences,
@@ -35,6 +38,10 @@ import {
   kindBadgeLabel,
   resolveSenderLabel,
 } from "./roomFeedHelpers.js";
+import {
+  formatRosterEventCopy,
+  isRosterSystemNoticeMessage,
+} from "./workGroupHelpers.js";
 import type { Locale, TranslateFn } from "../../i18n/index.js";
 
 const NOOP_OPEN_FILE_LINK = (_link: ParsedFileLink, _preferredWorkspaceId?: string) => {};
@@ -334,6 +341,53 @@ function RoomFeedMessageCardInner({
             />
           </div>
         )}
+      </div>
+    );
+  }
+
+  if (msg.kind === "system_notice" && isRosterSystemNoticeMessage(msg)) {
+    const copy = formatRosterEventCopy(msg, t);
+    const icon = (() => {
+      switch (copy.kind) {
+        case "member_left":
+          return <UserMinus className="h-3 w-3 text-warning shrink-0" />;
+        case "group_imported":
+          return <Users className="h-3 w-3 text-accent-text shrink-0" />;
+        case "group_synced":
+          return <RefreshCw className="h-3 w-3 text-info shrink-0" />;
+        case "lead_changed":
+          return <Star className="h-3 w-3 text-accent-text fill-current shrink-0" />;
+        default:
+          return <UserPlus className="h-3 w-3 text-success shrink-0" />;
+      }
+    })();
+
+    return (
+      <div
+        ref={(node) => registerMessageNode(msg.id, node)}
+        data-testid={`roster-notice-card-${msg.id}`}
+        data-workroom-msg-id={msg.id}
+        data-roster-event-kind={copy.kind}
+        className="hydra-card-contain py-1 flex items-center gap-2.5"
+      >
+        <div className="h-px flex-1 bg-line-subtle" />
+        <div className="inline-flex flex-wrap items-center justify-center gap-1.5 rounded-full border border-line-subtle bg-surface-subtle px-3 py-1 text-[11px] text-fg-secondary max-w-[90%]">
+          {icon}
+          <span className="font-medium text-fg break-words">{copy.headline}</span>
+          {copy.notifiedLead && (
+            <span
+              data-testid={`roster-notice-notified-lead-${msg.id}`}
+              className="inline-flex items-center gap-0.5 rounded-full border border-accent-line/70 bg-accent-subtle/60 px-1.5 py-0.25 text-[10px] font-medium text-accent-text"
+            >
+              <Star className="h-2.5 w-2.5 fill-current shrink-0" />
+              <span>{t("groups.rosterEvent.notifiedLead", { lead: `@${copy.notifiedLead}` })}</span>
+            </span>
+          )}
+          <span className="text-[10px] text-fg-muted">
+            · {formatRelativeTime(msg.created_at, Date.now(), locale)}
+          </span>
+        </div>
+        <div className="h-px flex-1 bg-line-subtle" />
       </div>
     );
   }

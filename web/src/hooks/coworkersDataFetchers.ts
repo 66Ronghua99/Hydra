@@ -1,15 +1,19 @@
 import {
+  ActionListCoworkerGroups,
   ActionListWorkroomSchedules,
   type CoworkerDraftJob,
+  type CoworkerGroup,
   type CoworkerScopeSummary,
   type CoworkerSummary,
   type CoworkerTemplate,
   type HydraClient,
+  type ListCoworkerGroupsResponse,
   type ListWorkroomSchedulesResponse,
   type WorkroomMessage,
   type WorkroomSchedule,
   type WorkroomSummary,
 } from "@hydra/protocol";
+import { isGroupsUnsupportedError } from "../components/coworkers/workGroupHelpers.js";
 import { coworkerCompositeKey } from "../components/coworkers/coworkerUtils.js";
 import { normalizeDirPath } from "../utils/pathUtils.js";
 import {
@@ -77,7 +81,8 @@ export function mergeKnownScopeSummaries(
 }
 
 export async function fetchCoworkersSnapshot(opts: {
-  client: Pick<HydraClient, "listWorkrooms" | "listCoworkers">;
+  client: Pick<HydraClient, "listWorkrooms" | "listCoworkers"> &
+    Partial<Pick<HydraClient, "rpc">>;
   activeMachineId: string;
   isOnline: boolean;
   includeTemplates?: boolean;
@@ -95,6 +100,8 @@ export async function fetchCoworkersSnapshot(opts: {
   setKnownScopes?: (scopes: CoworkerScopeSummary[]) => void;
   setTemplates: (templates: CoworkerTemplate[]) => void;
   setDraftJobs?: (jobs: CoworkerDraftJob[]) => void;
+  setGroups?: (groups: CoworkerGroup[]) => void;
+  setGroupsSupported?: (supported: boolean) => void;
 }): Promise<void> {
   const {
     client,
@@ -112,6 +119,8 @@ export async function fetchCoworkersSnapshot(opts: {
     setKnownScopes,
     setTemplates,
     setDraftJobs,
+    setGroups,
+    setGroupsSupported,
   } = opts;
   const seq = ++refs.loadAllSeqRef.current;
   if (!activeMachineId || !isOnline) {
@@ -135,9 +144,16 @@ export async function fetchCoworkersSnapshot(opts: {
                 : { payload: undefined, error: { message: "Failed to load workrooms" } }
             )
           : client.listWorkrooms(activeMachineId, { include_archived: true });
-    const [roomsResp, rosterResp] = await Promise.all([
+    const groupsPromise =
+      setGroups && typeof client.rpc === "function"
+        ? client
+            .rpc<ListCoworkerGroupsResponse>(activeMachineId, ActionListCoworkerGroups, {})
+            .catch(() => null)
+        : Promise.resolve(null);
+    const [roomsResp, rosterResp, groupsResp] = await Promise.all([
       workroomsPromise,
       client.listCoworkers(activeMachineId, { include_templates: includeTemplates }),
+      groupsPromise,
     ]);
     if (
       refs.unmountedRef.current ||
@@ -165,6 +181,17 @@ export async function fetchCoworkersSnapshot(opts: {
         setTemplates(rosterResp.payload.templates);
       }
       setDraftJobs?.(rosterResp.payload.draft_jobs ?? []);
+    }
+    if (groupsResp && setGroups) {
+      if (groupsResp.error) {
+        if (isGroupsUnsupportedError(groupsResp.error.code, groupsResp.error.message)) {
+          setGroupsSupported?.(false);
+          setGroups([]);
+        }
+      } else if (groupsResp.payload) {
+        setGroupsSupported?.(true);
+        setGroups(groupsResp.payload.groups ?? []);
+      }
     }
   } catch (e: unknown) {
     if (refs.unmountedRef.current || refs.loadAllSeqRef.current !== seq) return;

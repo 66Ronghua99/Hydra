@@ -1,5 +1,6 @@
 import {
   EventCoworkerDraftJobUpdated,
+  EventCoworkerGroupsUpdated,
   EventCoworkerRosterUpdated,
   EventWorkroomMemberStatus,
   EventWorkroomMessage,
@@ -7,6 +8,8 @@ import {
   EventWorkroomUpdated,
   type CoworkerDraftJob,
   type CoworkerDraftJobEvent,
+  type CoworkerGroup,
+  type CoworkerGroupsUpdatedEvent,
   type CoworkerRosterUpdatedEvent,
   type CoworkerScopeSummary,
   type CoworkerSummary,
@@ -35,6 +38,8 @@ export interface CoworkersEventHandlers {
   seenMessageIdsByRoom: Map<string, Set<number>>;
   markWorkroomsInitialized: (machineId: string) => void;
   setCoworkers: (coworkers: CoworkerSummary[]) => void;
+  setGroups?: (groups: CoworkerGroup[]) => void;
+  setGroupsSupported?: (supported: boolean) => void;
   setKnownScopes?: (scopes: CoworkerScopeSummary[]) => void;
   setDraftJobs?: (updater: (prev: CoworkerDraftJob[]) => CoworkerDraftJob[]) => void;
   onDraftJobCompleted?: (coworker: CoworkerSummary) => void;
@@ -73,6 +78,16 @@ export function dispatchCoworkersEventFrame(
       if (Array.isArray(payload.known_scopes)) {
         handlers.setKnownScopes?.(payload.known_scopes);
       }
+      return true;
+    }
+    return false;
+  }
+
+  if (frame.action === EventCoworkerGroupsUpdated) {
+    const payload = frame.payload as CoworkerGroupsUpdatedEvent | undefined;
+    if (Array.isArray(payload?.groups)) {
+      handlers.setGroupsSupported?.(true);
+      handlers.setGroups?.(payload.groups);
       return true;
     }
     return false;

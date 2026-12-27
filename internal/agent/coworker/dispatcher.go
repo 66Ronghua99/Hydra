@@ -186,6 +186,9 @@ type Manager struct {
 
 	mu                       sync.Mutex
 	roomMemMu                sync.Mutex
+	// groupSyncMu serializes Workroom <-> Group sync evaluations & mutations.
+	// Lock ordering invariant: groupSyncMu -> m.mu (never acquire groupSyncMu while holding m.mu).
+	groupSyncMu              sync.Mutex
 	ctx                      context.Context
 	cancel                   context.CancelFunc
 	wg                       sync.WaitGroup
@@ -1404,8 +1407,9 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 		batchUnread, batchImages, batchFiles, formatOpts = m.collectBatchAttachments(room, unread, member.CoworkerID)
 	}
 
-	// Build prompt: one-time bootstrap preamble + unread batch, or incremental unread batch only.
+	// Build prompt: one-time bootstrap preamble + unread batch, or incremental [Roster Delta] + unread batch.
 	var promptParts []string
+	targetRosterRev := room.RosterRev
 	needsBootstrap := !memberRT.BootstrapSent || member.SessionID == ""
 	if needsBootstrap && strings.TrimSpace(handoffSummary) == "" && strings.TrimSpace(memberRT.PendingRefreshSummary) != "" {
 		handoffSummary = strings.TrimSpace(memberRT.PendingRefreshSummary)
@@ -1448,6 +1452,11 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 	}
 	if strings.TrimSpace(extraPrompt) != "" {
 		promptParts = append(promptParts, strings.TrimSpace(extraPrompt))
+	}
+	if !needsBootstrap && targetRosterRev > 0 && member.SeenRosterRev < targetRosterRev {
+		if delta := m.BuildRosterDeltaPrompt(room, member.SeenRosterRev, targetRosterRev); delta != "" {
+			promptParts = append(promptParts, delta)
+		}
 	}
 	if len(batchUnread) > 0 {
 		promptParts = append(promptParts, FormatInboxBatchWithOptions(batchUnread, formatOpts))
@@ -1629,11 +1638,14 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 	}
 
 	// Mark bootstrap_sent = true (clearing consumed handoff summary) and advance
-	// last_read_msg_id ONLY after CreateSession/SendPrompt succeeds!
+	// seen_roster_rev & last_read_msg_id ONLY after CreateSession/SendPrompt succeeds!
 	if needsBootstrap {
 		bootTrue := true
 		emptySummary := ""
 		_ = m.store.UpdateMemberRuntimeState(room.ID, member.CoworkerID, &bootTrue, &emptySummary, nil)
+	}
+	if targetRosterRev > 0 && member.SeenRosterRev < targetRosterRev {
+		_ = m.store.AdvanceMemberSeenRosterRev(room.ID, member.CoworkerID, targetRosterRev)
 	}
 	// Record Layer 1 cross-CLI prompt telemetry & mark one-shot heavy reminder sent.
 	embeddedFileBytes := 0

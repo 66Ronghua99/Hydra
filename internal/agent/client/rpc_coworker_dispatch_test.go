@@ -90,6 +90,8 @@ func TestCoworkerDispatchNilServiceRejectionAndAudit(t *testing.T) {
 		protocol.ActionListCoworkerSkills,
 		protocol.ActionListWorkrooms,
 		protocol.ActionGetWorkroomMemory,
+		protocol.ActionListCoworkerGroups,
+		protocol.ActionPreviewWorkroomGroupSync,
 	}
 	for _, action := range readActions {
 		res, rpcErr, handled := tc.dispatchCoworkerRead(ctx, action, json.RawMessage(`{}`))
@@ -106,6 +108,8 @@ func TestCoworkerDispatchNilServiceRejectionAndAudit(t *testing.T) {
 		protocol.ActionDeleteCoworkerSkill,
 		protocol.ActionCreateWorkroom,
 		protocol.ActionUpdateWorkroomMemory,
+		protocol.ActionCreateCoworkerGroup,
+		protocol.ActionImportGroupToWorkroom,
 	}
 	for _, action := range writeActions {
 		res, rpcErr, handled := tc.dispatchCoworkerWrite(ctx, protocol.SignedWriteEnvelope{
@@ -144,6 +148,7 @@ func TestCoworkerDispatchInvalidPayloadAndAudit(t *testing.T) {
 		protocol.ActionListCoworkers,
 		protocol.ActionListWorkrooms,
 		protocol.ActionListMemoryCandidates,
+		protocol.ActionListCoworkerGroups,
 	} {
 		for _, payload := range []json.RawMessage{nil, json.RawMessage(``), json.RawMessage(`null`)} {
 			res, rpcErr, handled := tc.dispatchCoworkerRead(ctx, action, payload)
@@ -160,6 +165,9 @@ func TestCoworkerDispatchInvalidPayloadAndAudit(t *testing.T) {
 		protocol.ActionListCoworkerSkills,
 		protocol.ActionGetWorkroom,
 		protocol.ActionListWorkroomSchedules,
+		protocol.ActionListCoworkerGroups,
+		protocol.ActionGetCoworkerGroup,
+		protocol.ActionPreviewWorkroomGroupSync,
 	}
 	for _, action := range readMalformed {
 		res, rpcErr, handled := tc.dispatchCoworkerRead(ctx, action, json.RawMessage(`{invalid`))
@@ -178,6 +186,8 @@ func TestCoworkerDispatchInvalidPayloadAndAudit(t *testing.T) {
 		protocol.ActionDeleteCoworkerSkill,
 		protocol.ActionCreateWorkroom,
 		protocol.ActionCreateWorkroomSchedule,
+		protocol.ActionCreateCoworkerGroup,
+		protocol.ActionSyncWorkroomGroup,
 	}
 	for _, action := range writeMalformed {
 		res, rpcErr, handled := tc.dispatchCoworkerWrite(ctx, protocol.SignedWriteEnvelope{

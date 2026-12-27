@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import {
   ActionCreateWorkroom,
+  type CoworkerGroup,
   type CoworkerScopeSummary,
   type CoworkerSummary,
   type CreateWorkroomRequest,
@@ -24,10 +25,15 @@ import {
   type DirListResponse,
   type HydraClient,
   type VaultKeyManager,
+  type WorkroomLinkedGroupSpec,
   type WorkroomMemberSpec,
   type WorkroomWorkspaceMount,
 } from "@hydra/protocol";
 import { DirectoryPicker } from "../DirectoryPicker.js";
+import {
+  analyzeLinkedGroupsForCreate,
+  type LinkedGroupDraft,
+} from "./workGroupHelpers.js";
 import {
   normalizeDirPath,
   pathBaseName,
@@ -175,6 +181,7 @@ export function buildCreateWorkroomPayload(opts: {
   members: ReadonlyArray<SelectedMemberDraft>;
   leadCoworkerId: string;
   workspaces: ReadonlyArray<WorkspaceMountDraft>;
+  linkedGroups?: ReadonlyArray<WorkroomLinkedGroupSpec>;
   autoRotateOnIdle?: boolean;
   turnStallWarnSec?: number;
   turnStallHardSec?: number;
@@ -207,6 +214,14 @@ export function buildCreateWorkroomPayload(opts: {
       ? { turn_stall_hard_sec: opts.turnStallHardSec }
       : {}),
     ...(opts.autoRotateOnIdle ? { auto_rotate_on_idle: true } : {}),
+    ...(opts.linkedGroups && opts.linkedGroups.length > 0
+      ? {
+          linked_groups: opts.linkedGroups.map((lg) => ({
+            group_id: lg.group_id,
+            sync_mode: lg.sync_mode ?? "manual",
+          })),
+        }
+      : {}),
     workspaces: normalizedWorkspaces.length > 0 ? normalizedWorkspaces : undefined,
     members: memberSpecs,
   };
@@ -290,6 +305,9 @@ export interface NewWorkroomModalProps {
   vault: VaultKeyManager;
   machineId: string;
   coworkers: ReadonlyArray<CoworkerSummary>;
+  groups?: ReadonlyArray<CoworkerGroup>;
+  groupsSupported?: boolean;
+  initialGroupId?: string | null;
   knownScopes?: ReadonlyArray<CoworkerScopeSummary>;
   recentPaths?: string[];
   initialMemberIds?: string[];
@@ -307,6 +325,9 @@ export function NewWorkroomModal({
   vault,
   machineId,
   coworkers,
+  groups = [],
+  groupsSupported = true,
+  initialGroupId = null,
   knownScopes = [],
   recentPaths = [],
   initialMemberIds = [],
@@ -318,11 +339,50 @@ export function NewWorkroomModal({
   onRequestUnlock,
 }: NewWorkroomModalProps) {
   const { t } = useTranslation();
+  const initialGroup = useMemo(
+    () =>
+      initialGroupId ? (groups.find((g) => g.id === initialGroupId) ?? null) : null,
+    [groups, initialGroupId]
+  );
+
   const [title, setTitle] = useState("");
   const [goal, setGoal] = useState("");
+  const [linkedGroups, setLinkedGroups] = useState<LinkedGroupDraft[]>(() =>
+    initialGroup
+      ? [
+          {
+            group_id: initialGroup.id,
+            group_name: initialGroup.name,
+            sync_mode: "manual",
+            default_lead_id: initialGroup.default_lead_id,
+          },
+        ]
+      : []
+  );
+  const [importGroupSelectId, setImportGroupSelectId] = useState("");
   const [selectedMembers, setSelectedMembers] = useState<SelectedMemberDraft[]>(() => {
     const initial: SelectedMemberDraft[] = [];
     const seenIds = new Set<string>();
+    if (initialGroup) {
+      for (const gm of initialGroup.members) {
+        if (seenIds.has(gm.coworker_id)) continue;
+        const found = coworkers.find(
+          (c) =>
+            c.id === gm.coworker_id &&
+            normalizeWorkspacePath(c.scope_root) ===
+              normalizeWorkspacePath(gm.scope_root ?? "") &&
+            c.trust_status === "trusted"
+        );
+        if (found) {
+          seenIds.add(found.id);
+          initial.push({
+            coworker_id: found.id,
+            scope_root: found.scope_root,
+            workspace_access: gm.default_access === "rw" ? "rw" : "ro",
+          });
+        }
+      }
+    }
     for (const compositeKey of initialMemberKeys) {
       const found = coworkers.find(
         (c) => coworkerCompositeKey(c) === compositeKey && c.trust_status === "trusted"
@@ -353,7 +413,7 @@ export function NewWorkroomModal({
   const [leadCoworkerId, setLeadCoworkerId] = useState<string>(() =>
     reconcileLeadSelection(
       selectedMembers.map((m) => m.coworker_id),
-      ""
+      initialGroup?.default_lead_id ?? ""
     )
   );
   const [workspaces, setWorkspaces] = useState<WorkspaceMountDraft[]>(initialWorkspaces);
@@ -395,6 +455,81 @@ export function NewWorkroomModal({
     () => computeMissingBoundScopes(selectedMembers, workspaces, knownScopes),
     [selectedMembers, workspaces, knownScopes]
   );
+
+  const availableGroupsToImport = useMemo(() => {
+    const linkedSet = new Set(linkedGroups.map((lg) => lg.group_id));
+    return groups.filter((g) => !linkedSet.has(g.id));
+  }, [groups, linkedGroups]);
+
+  const linkedGroupAnalysis = useMemo(
+    () =>
+      analyzeLinkedGroupsForCreate(
+        linkedGroups,
+        groups,
+        coworkers,
+        selectedMembers.map((m) => m.coworker_id)
+      ),
+    [linkedGroups, groups, coworkers, selectedMembers]
+  );
+
+  const handleImportGroup = (groupId?: string) => {
+    const targetId = groupId || importGroupSelectId || availableGroupsToImport[0]?.id || "";
+    const group = groups.find((g) => g.id === targetId);
+    if (!group) return;
+    if (linkedGroups.some((lg) => lg.group_id === group.id)) return;
+
+    const nextLinked: LinkedGroupDraft = {
+      group_id: group.id,
+      group_name: group.name,
+      sync_mode: "manual",
+      default_lead_id: group.default_lead_id,
+    };
+    setLinkedGroups((prev) => [...prev, nextLinked]);
+    setImportGroupSelectId("");
+
+    setSelectedMembers((prev) => {
+      const seenIds = new Set(prev.map((m) => m.coworker_id));
+      const next = [...prev];
+      for (const gm of group.members) {
+        if (seenIds.has(gm.coworker_id)) continue;
+        const live = coworkers.find(
+          (c) =>
+            c.id === gm.coworker_id &&
+            normalizeWorkspacePath(c.scope_root) ===
+              normalizeWorkspacePath(gm.scope_root ?? "") &&
+            c.trust_status === "trusted"
+        );
+        if (live) {
+          seenIds.add(live.id);
+          next.push({
+            coworker_id: live.id,
+            scope_root: live.scope_root,
+            workspace_access: gm.default_access === "rw" ? "rw" : "ro",
+          });
+        }
+      }
+      return next;
+    });
+
+    // If this is the first group and no explicit lead was chosen yet, adopt its default_lead_id
+    if (linkedGroups.length === 0 && !leadCoworkerId && group.default_lead_id) {
+      setLeadCoworkerId(group.default_lead_id);
+    }
+  };
+
+  const toggleLinkedGroupSyncMode = (groupId: string) => {
+    setLinkedGroups((prev) =>
+      prev.map((lg) =>
+        lg.group_id === groupId
+          ? { ...lg, sync_mode: lg.sync_mode === "auto" ? "manual" : "auto" }
+          : lg
+      )
+    );
+  };
+
+  const removeLinkedGroup = (groupId: string) => {
+    setLinkedGroups((prev) => prev.filter((lg) => lg.group_id !== groupId));
+  };
 
   const toggleMember = (coworker: CoworkerSummary) => {
     if (coworker.trust_status !== "trusted") return;
@@ -539,6 +674,10 @@ export function NewWorkroomModal({
       members: selectedMembers,
       leadCoworkerId: effectiveLeadId,
       workspaces,
+      linkedGroups: linkedGroups.map((lg) => ({
+        group_id: lg.group_id,
+        sync_mode: lg.sync_mode,
+      })),
       autoRotateOnIdle,
       turnStallWarnSec: stallValidation.warnSec,
       turnStallHardSec: stallValidation.hardSec,
@@ -644,6 +783,145 @@ export function NewWorkroomModal({
                 </span>
               )}
             </div>
+
+            {/* Import Work Group quick bar */}
+            {groupsSupported && groups.length > 0 && (
+              <div
+                data-testid="new-workroom-import-group-bar"
+                className="rounded-xl border border-line-subtle bg-surface-subtle p-2.5 space-y-2"
+              >
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] font-medium text-fg-secondary shrink-0">
+                    {t("groups.importGroupLabel")}
+                  </span>
+                  {availableGroupsToImport.length > 0 ? (
+                    <>
+                      <select
+                        data-testid="new-workroom-import-group-select"
+                        aria-label={t("groups.importGroupAria")}
+                        value={
+                          importGroupSelectId &&
+                          availableGroupsToImport.some((g) => g.id === importGroupSelectId)
+                            ? importGroupSelectId
+                            : (availableGroupsToImport[0]?.id ?? "")
+                        }
+                        onChange={(e) => setImportGroupSelectId(e.target.value)}
+                        className="flex-1 min-w-[140px] rounded-lg border border-line bg-input px-2 py-1 text-xs text-fg focus:outline-none focus:border-accent-line"
+                      >
+                        {availableGroupsToImport.map((g) => (
+                          <option key={g.id} value={g.id}>
+                            {g.name} ({g.members.length})
+                            {g.default_lead_id ? ` · ★ @${g.default_lead_id}` : ""}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        data-testid="new-workroom-import-group-btn"
+                        onClick={() => handleImportGroup()}
+                        className="h-7 inline-flex items-center gap-1 rounded-lg border border-accent-line bg-accent-subtle hover:opacity-90 px-2.5 text-[11px] font-medium text-accent-text shrink-0 transition"
+                      >
+                        <Plus className="h-3 w-3" />
+                        <span>{t("groups.importBtn")}</span>
+                      </button>
+                    </>
+                  ) : (
+                    <span className="text-[11px] text-fg-muted">
+                      {t("groups.allGroupsImported")}
+                    </span>
+                  )}
+                </div>
+
+                {linkedGroups.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {linkedGroups.map((lg) => (
+                      <div
+                        key={lg.group_id}
+                        data-testid={`new-workroom-linked-group-${lg.group_id}`}
+                        className="inline-flex items-center gap-1 rounded-lg border border-line bg-canvas px-2 py-1 text-[11px]"
+                      >
+                        <Users className="h-3 w-3 text-accent-text shrink-0" />
+                        <span className="font-medium text-fg">{lg.group_name}</span>
+                        <button
+                          type="button"
+                          data-testid={`new-workroom-linked-group-mode-${lg.group_id}`}
+                          title={t("groups.syncModeToggleTitle")}
+                          onClick={() => toggleLinkedGroupSyncMode(lg.group_id)}
+                          className={`rounded border px-1.5 py-0.25 text-[10px] font-medium transition ${
+                            lg.sync_mode === "auto"
+                              ? "border-info-line bg-info-subtle text-info"
+                              : "border-line bg-surface-subtle text-fg-secondary"
+                          }`}
+                        >
+                          {lg.sync_mode === "auto"
+                            ? t("groups.syncModeAuto")
+                            : t("groups.syncModeManual")}
+                        </button>
+                        <button
+                          type="button"
+                          data-testid={`new-workroom-linked-group-remove-${lg.group_id}`}
+                          aria-label={t("groups.removeLinkedGroupAria", { name: lg.group_name })}
+                          onClick={() => removeLinkedGroup(lg.group_id)}
+                          className="text-fg-muted hover:text-danger"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {linkedGroupAnalysis.conflictingLeadIds.length > 1 && (
+                  <div
+                    role="status"
+                    data-testid="new-workroom-multi-lead-conflict"
+                    className="rounded-lg border border-warning-line bg-warning-subtle px-2.5 py-2 space-y-1.5"
+                  >
+                    <div className="flex items-start gap-1.5 text-[11px] font-medium text-warning">
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                      <span>{t("groups.multiLeadConflictDesc")}</span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 pl-5">
+                      {linkedGroupAnalysis.conflictingLeadIds.map((item) => {
+                        const active = effectiveLeadId === item.leadId;
+                        return (
+                          <button
+                            key={item.leadId}
+                            type="button"
+                            data-testid={`new-workroom-pick-lead-${item.leadId}`}
+                            onClick={() => setLeadCoworkerId(item.leadId)}
+                            className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10.5px] font-medium transition ${
+                              active
+                                ? "border-accent-line bg-accent text-accent-fg"
+                                : "border-warning-line bg-surface text-fg hover:bg-hover"
+                            }`}
+                          >
+                            <Star className={`h-2.5 w-2.5 ${active ? "fill-current" : ""}`} />
+                            <span>
+                              @{item.leadId} ({item.groupNames.join(", ")})
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {linkedGroupAnalysis.skippedUntrustedNames.length > 0 && (
+                  <div
+                    data-testid="new-workroom-group-untrusted-warning"
+                    className="rounded-lg border border-warning-line bg-warning-subtle/60 px-2.5 py-1.5 text-[10.5px] text-warning flex items-start gap-1.5"
+                  >
+                    <ShieldAlert className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                    <span>
+                      {t("groups.importUntrustedSkippedHint", {
+                        members: linkedGroupAnalysis.skippedUntrustedNames.join(", "),
+                      })}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
 
             {coworkers.length === 0 ? (
               <div className="rounded-xl border border-dashed border-line bg-surface-subtle p-4 text-center text-xs text-fg-muted">

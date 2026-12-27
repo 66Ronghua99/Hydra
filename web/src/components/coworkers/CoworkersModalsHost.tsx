@@ -2,6 +2,7 @@ import React from "react";
 import type {
   CoworkerDetail,
   CoworkerDraftJob,
+  CoworkerGroup,
   CoworkerScopeSummary,
   CoworkerSummary,
   CoworkerTemplate,
@@ -14,6 +15,7 @@ import type {
   WorkroomSchedule,
   WorkroomSummary,
 } from "@hydra/protocol";
+import { CoworkerGroupModal } from "./CoworkerGroupModal.js";
 import {
   CoworkerProfileDrawer,
   type CoworkerProfileDocTab,
@@ -28,6 +30,7 @@ import {
 } from "./coworkerTransfer.js";
 import { NewWorkroomModal } from "./NewWorkroomModal.js";
 import { RecruitCoworkerModal } from "./RecruitCoworkerModal.js";
+import { WorkroomGroupSyncModal } from "./WorkroomGroupSyncModal.js";
 import { WorkroomScheduleModal } from "./WorkroomScheduleModal.js";
 import type {
   CoworkersSubView,
@@ -58,6 +61,8 @@ export interface CoworkersModalsHostProps {
   writesDisabled: boolean;
   writableOtherMachines: MachineInfo[];
   coworkers: CoworkerSummary[];
+  groups?: CoworkerGroup[];
+  groupsSupported?: boolean;
   knownScopes?: CoworkerScopeSummary[];
   templates: CoworkerTemplate[];
   selectedRosterCoworker: CoworkerSummary | null;
@@ -67,6 +72,13 @@ export interface CoworkersModalsHostProps {
   showNewWorkroomModal: boolean;
   newWorkroomInitialMemberIds: string[];
   newWorkroomInitialMemberKeys?: string[];
+  newWorkroomInitialGroupId?: string | null;
+  groupModal?: { open: boolean; group: CoworkerGroup | null } | null;
+  onCloseGroupModal?: () => void;
+  onGroupSaved?: (group: CoworkerGroup) => void;
+  groupSyncModal?: { groupId: string; groupName: string } | null;
+  onCloseGroupSyncModal?: () => void;
+  onWorkroomUpdated?: (workroom: WorkroomSummary) => void;
   showRecruitModal: boolean;
   recruitDefaultScopeRoot?: string;
   inlineFileModal: InlineFileModalState | null;
@@ -104,6 +116,8 @@ export function CoworkersModalsHost({
   writesDisabled,
   writableOtherMachines,
   coworkers,
+  groups = [],
+  groupsSupported = true,
   knownScopes = [],
   templates,
   selectedRosterCoworker,
@@ -113,6 +127,13 @@ export function CoworkersModalsHost({
   showNewWorkroomModal,
   newWorkroomInitialMemberIds,
   newWorkroomInitialMemberKeys = [],
+  newWorkroomInitialGroupId = null,
+  groupModal = null,
+  onCloseGroupModal,
+  onGroupSaved,
+  groupSyncModal = null,
+  onCloseGroupSyncModal,
+  onWorkroomUpdated,
   showRecruitModal,
   recruitDefaultScopeRoot = "",
   inlineFileModal,
@@ -258,6 +279,9 @@ export function CoworkersModalsHost({
           vault={vault}
           machineId={activeMachineId}
           coworkers={coworkers}
+          groups={groups}
+          groupsSupported={groupsSupported}
+          initialGroupId={newWorkroomInitialGroupId}
           knownScopes={knownScopes}
           initialMemberIds={newWorkroomInitialMemberIds}
           initialMemberKeys={newWorkroomInitialMemberKeys}
@@ -270,6 +294,41 @@ export function CoworkersModalsHost({
               setSubView("workrooms");
               setPerspective("feed");
             }
+          }}
+          onRequestUnlock={onRequestUnlock}
+        />
+      )}
+
+      {/* Work Group Create / Edit Modal */}
+      {groupModal?.open && activeMachineId && onCloseGroupModal && (
+        <CoworkerGroupModal
+          client={client}
+          vault={vault}
+          machineId={activeMachineId}
+          coworkers={coworkers}
+          group={groupModal.group}
+          writesDisabled={writesDisabled}
+          onClose={onCloseGroupModal}
+          onSaved={(saved) => {
+            onGroupSaved?.(saved);
+          }}
+          onRequestUnlock={onRequestUnlock}
+        />
+      )}
+
+      {/* Workroom Linked Group Sync Preview & Apply Modal */}
+      {groupSyncModal && selectedWorkroom && activeMachineId && onCloseGroupSyncModal && (
+        <WorkroomGroupSyncModal
+          client={client}
+          vault={vault}
+          machineId={activeMachineId}
+          workroom={selectedWorkroom}
+          groupId={groupSyncModal.groupId}
+          groupName={groupSyncModal.groupName}
+          writesDisabled={writesDisabled}
+          onClose={onCloseGroupSyncModal}
+          onSynced={(updatedRoom) => {
+            onWorkroomUpdated?.(updatedRoom);
           }}
           onRequestUnlock={onRequestUnlock}
         />

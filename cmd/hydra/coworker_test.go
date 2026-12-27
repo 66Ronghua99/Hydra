@@ -838,3 +838,60 @@ func TestCoworkerCLISkillListAndRead(t *testing.T) {
 		t.Fatalf("expected traversal error when reading ../../SOUL.md")
 	}
 }
+
+func TestCoworkerCLIRosterReadOnly(t *testing.T) {
+	sockPath, roomID, _, leadTokenFile, devTokenFile, mgr := setupCoworkerUDSFixture(t)
+
+	// Set a charter on the room so we verify charter & roster_rev are returned.
+	charter := "Ship Phase A with zero regressions."
+	if _, err := mgr.UpdateWorkroom(context.Background(), protocol.UpdateWorkroomRequest{
+		RoomID: roomID,
+		// UpdateWorkroom updates title/goal; update charter via store to simulate room created with charter.
+	}); err != nil {
+		t.Fatalf("UpdateWorkroom: %v", err)
+	}
+	if _, err := mgr.Store().UpdateWorkroom(roomID, coworker.WorkroomPatch{Charter: &charter}); err != nil {
+		t.Fatalf("Store.UpdateWorkroom(charter): %v", err)
+	}
+
+	runAs := func(coworkerID, tokenFile string, args ...string) (string, error) {
+		var out bytes.Buffer
+		full := append([]string{"--sock", sockPath, "--room", roomID, "--coworker", coworkerID, "--token-file", tokenFile}, args...)
+		err := runCoworkerCmd(full, coworkerGlobalOverrides{
+			stdout: &out,
+			stdin:  strings.NewReader(""),
+		})
+		return out.String(), err
+	}
+
+	// 1. Human-readable output
+	textOut, err := runAs("dev", devTokenFile, "roster")
+	if err != nil {
+		t.Fatalf("dev roster failed: %v", err)
+	}
+	for _, want := range []string{"Workroom CLI Test Room", roomID, "rev 1", "Lead: @lead", "Charter:", "Ship Phase A", "@lead", "@dev", "★ Lead"} {
+		if !strings.Contains(textOut, want) {
+			t.Fatalf("roster text output missing %q:\n%s", want, textOut)
+		}
+	}
+
+	// 2. JSON output
+	jsonOut, err := runAs("lead", leadTokenFile, "roster", "--json")
+	if err != nil {
+		t.Fatalf("lead roster --json failed: %v", err)
+	}
+	var parsed struct {
+		OK             bool                      `json:"ok"`
+		RoomID         string                    `json:"room_id"`
+		RosterRev      int64                     `json:"roster_rev"`
+		LeadCoworkerID string                    `json:"lead_coworker_id"`
+		Charter        string                    `json:"charter"`
+		Members        []protocol.WorkroomMember `json:"members"`
+	}
+	if err := json.Unmarshal([]byte(jsonOut), &parsed); err != nil {
+		t.Fatalf("unmarshal roster json: %v (raw=%q)", err, jsonOut)
+	}
+	if !parsed.OK || parsed.RoomID != roomID || parsed.LeadCoworkerID != "lead" || parsed.Charter != charter || len(parsed.Members) != 2 {
+		t.Fatalf("unexpected roster --json response: %+v", parsed)
+	}
+}

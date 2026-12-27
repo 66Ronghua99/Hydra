@@ -175,9 +175,12 @@ const (
 	ActionListMemoryCandidates   = "list_memory_candidates"
 	ActionListMemoryRevisions    = "list_memory_revisions"
 	ActionListWorkroomSchedules  = "list_workroom_schedules"
-	ActionListCoworkerSkills     = "list_coworker_skills"
-	ActionGetCoworkerSkill       = "get_coworker_skill"
+	ActionListCoworkerSkills      = "list_coworker_skills"
+	ActionGetCoworkerSkill        = "get_coworker_skill"
 	ActionGetCoworkerSetupSession = "get_coworker_setup_session"
+	ActionListCoworkerGroups      = "list_coworker_groups"
+	ActionGetCoworkerGroup        = "get_coworker_group"
+	ActionPreviewWorkroomGroupSync = "preview_workroom_group_sync"
 
 	// Coworkers & Workrooms signed write actions
 	ActionCreateCoworker                 = "create_coworker"
@@ -213,11 +216,18 @@ const (
 	ActionStartCoworkerSetupSession      = "start_coworker_setup_session"
 	ActionSendCoworkerSetupPrompt        = "send_coworker_setup_prompt"
 	ActionRespondCoworkerSetupInteraction = "respond_coworker_setup_interaction"
-	ActionAbortCoworkerSetupTurn         = "abort_coworker_setup_turn"
-	ActionCloseCoworkerSetupSession      = "close_coworker_setup_session"
+	ActionAbortCoworkerSetupTurn          = "abort_coworker_setup_turn"
+	ActionCloseCoworkerSetupSession       = "close_coworker_setup_session"
+	ActionCreateCoworkerGroup             = "create_coworker_group"
+	ActionUpdateCoworkerGroup             = "update_coworker_group"
+	ActionDeleteCoworkerGroup             = "delete_coworker_group"
+	ActionImportGroupToWorkroom           = "import_group_to_workroom"
+	ActionSyncWorkroomGroup               = "sync_workroom_group"
+	ActionUpdateWorkroomGroupLink         = "update_workroom_group_link"
 
 	// Coworkers & Workrooms ephemeral live events
 	EventCoworkerRosterUpdated       = "coworker.roster_updated"
+	EventCoworkerGroupsUpdated       = "coworker.groups_updated"
 	EventCoworkerDraftJobUpdated     = "coworker.draft_job_updated"
 	EventCoworkerSetupSessionUpdated = "coworker.setup_session_updated"
 	EventWorkroomUpdated             = "workroom.updated"
@@ -783,6 +793,12 @@ func IsControlWriteAction(action string) bool {
 		ActionRollbackMemoryRevision,
 		ActionCreateWorkroomSchedule,
 		ActionUpdateWorkroomSchedule,
+		ActionCreateCoworkerGroup,
+		ActionUpdateCoworkerGroup,
+		ActionDeleteCoworkerGroup,
+		ActionImportGroupToWorkroom,
+		ActionSyncWorkroomGroup,
+		ActionUpdateWorkroomGroupLink,
 		ActionDeleteWorkroomSchedule,
 		ActionTriggerWorkroomSchedule,
 		ActionDeleteCoworkerSkill,

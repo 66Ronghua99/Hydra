@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   CoworkerDraftJob,
+  CoworkerGroup,
   CoworkerScopeSummary,
   CoworkerSummary,
   CoworkerTemplate,
@@ -56,6 +57,8 @@ export interface UseCoworkersDataOptions {
   fetchWorkroomsShared?: (machineId: string) => Promise<WorkroomSummary[] | null>;
   initialWorkrooms?: WorkroomSummary[];
   initialCoworkers?: CoworkerSummary[];
+  initialGroups?: CoworkerGroup[];
+  initialGroupsSupported?: boolean;
   initialKnownScopes?: CoworkerScopeSummary[];
   initialSelectedWorkroomId?: string | null;
   initialMessages?: WorkroomMessage[];
@@ -74,6 +77,8 @@ export function useCoworkersData({
   fetchWorkroomsShared,
   initialWorkrooms,
   initialCoworkers,
+  initialGroups,
+  initialGroupsSupported,
   initialKnownScopes,
   initialSelectedWorkroomId,
   initialMessages,
@@ -100,6 +105,10 @@ export function useCoworkersData({
 
   const [workrooms, setWorkrooms] = useState<WorkroomSummary[]>(seedWorkrooms ?? []);
   const [coworkers, setCoworkers] = useState<CoworkerSummary[]>(initialCoworkers ?? []);
+  const [groups, setGroups] = useState<CoworkerGroup[]>(initialGroups ?? []);
+  const [groupsSupported, setGroupsSupported] = useState<boolean>(
+    initialGroupsSupported ?? true
+  );
   const [knownScopes, setKnownScopes] = useState<CoworkerScopeSummary[]>(
     initialKnownScopes ?? []
   );
@@ -297,6 +306,8 @@ export function useCoworkersData({
         setKnownScopes,
         setTemplates,
         setDraftJobs,
+        setGroups,
+        setGroupsSupported,
       });
     },
     [client, activeMachineId, isOnline, fetchWorkroomsShared]
@@ -625,7 +636,7 @@ export function useCoworkersData({
     initialSelectedWorkroomId,
   ]);
 
-  // Clear schedules & knownScopes strictly on machine switch to avoid cross-machine state leakage.
+  // Clear schedules, knownScopes & groups strictly on machine switch to avoid cross-machine state leakage.
   useEffect(() => {
     if (prevMachineIdForSchedulesRef.current !== activeMachineId) {
       prevMachineIdForSchedulesRef.current = activeMachineId;
@@ -633,6 +644,8 @@ export function useCoworkersData({
       setWorkroomSchedules([]);
       setLoadingSchedules(false);
       setKnownScopes([]);
+      setGroups([]);
+      setGroupsSupported(true);
     }
   }, [activeMachineId]);
 
@@ -673,6 +686,8 @@ export function useCoworkersData({
           workroomsInitializedForMachineRef.current = machineId;
         },
         setCoworkers,
+        setGroups,
+        setGroupsSupported,
         setKnownScopes,
         setDraftJobs,
         onDraftJobCompleted: (coworker) => {
@@ -838,6 +853,9 @@ export function useCoworkersData({
     workrooms,
     coworkers,
     setCoworkers,
+    groups,
+    setGroups,
+    groupsSupported,
     knownScopes,
     setKnownScopes,
     scanProjectScope,

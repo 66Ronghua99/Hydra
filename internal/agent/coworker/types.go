@@ -62,6 +62,24 @@ const (
 	MaxScheduleCronBytes    = 128
 	MinScheduleGapMinutes   = 5
 
+	MaxGroupsPerMachine        = 64
+	MaxMembersPerGroup         = 12
+	MaxMembersPerWorkroom      = 16
+	MaxGroupNameRunes          = 64
+	MaxGroupDescriptionBytes   = 512
+	MaxGroupCharterBytes       = 4 * 1024
+	MaxRosterEventsPerWorkroom = 32
+	MaxRosterDeltaBytes        = 1024
+
+	GroupSyncModeManual = "manual"
+	GroupSyncModeAuto   = "auto"
+
+	RosterEventKindMemberJoined  = "member_joined"
+	RosterEventKindMemberLeft    = "member_left"
+	RosterEventKindGroupImported = "group_imported"
+	RosterEventKindGroupSynced   = "group_synced"
+	RosterEventKindLeadChanged   = "lead_changed"
+
 	MessageKindMessage        = "message"
 	MessageKindHandoff        = "handoff"
 	MessageKindEscalation     = "escalation"

@@ -6,6 +6,7 @@ import {
   FolderOpen,
   GitBranch,
   GitCompareArrows,
+  Link2,
   Loader2,
   Pause,
   Play,
@@ -13,12 +14,14 @@ import {
   RotateCcw,
   Square,
   Star,
+  Unlink,
   UserMinus,
   UserPlus,
   Users,
 } from "lucide-react";
 import {
   ActionAbortWorkroomMember,
+  ActionImportGroupToWorkroom,
   ActionInviteWorkroomMember,
   ActionPauseWorkroom,
   ActionRefreshWorkroomAll,
@@ -26,16 +29,22 @@ import {
   ActionRemoveWorkroomMember,
   ActionResumeWorkroom,
   ActionSetWorkroomLead,
+  ActionUpdateWorkroomGroupLink,
+  type CoworkerGroup,
   type CoworkerSummary,
   type HydraClient,
+  type ImportGroupToWorkroomResponse,
+  type UpdateWorkroomGroupLinkResponse,
   type VaultKeyManager,
   type WorkroomActionResponse,
+  type WorkroomGroupSyncMode,
   type WorkroomMember,
   type WorkroomMessage,
   type WorkroomSchedule,
   type WorkroomSummary,
   type WorkroomWorkspaceMount,
 } from "@hydra/protocol";
+import { formatRosterDeltaCounts } from "./workGroupHelpers.js";
 import { getAddressedMembersForMessage } from "./roomFeedHelpers.js";
 import {
   applyMemberStatusToWorkroom,
@@ -137,8 +146,11 @@ export interface WorkroomRightRailProps {
   workroom: WorkroomSummary;
   messages?: ReadonlyArray<WorkroomMessage>;
   availableCoworkers: ReadonlyArray<CoworkerSummary>;
+  groups?: ReadonlyArray<CoworkerGroup>;
+  groupsSupported?: boolean;
   onInspectMember: (member: WorkroomMember) => void;
   onWorkroomUpdated?: (room: WorkroomSummary) => void;
+  onOpenGroupSync?: (groupId: string, groupName: string) => void;
   onBrowseWorkspace?: (mount: WorkroomWorkspaceMount) => void;
   onOpenWorkspaceDiff?: (mount: WorkroomWorkspaceMount) => void;
   activeWorkspaceMountId?: string | null;
@@ -163,7 +175,8 @@ type RightRailPendingConfirm =
   | { kind: "refresh_member"; memberId: string; memberName: string }
   | { kind: "force_reset"; memberId: string; memberName: string }
   | { kind: "abort_member"; memberId: string; memberName: string }
-  | { kind: "remove_member"; memberId: string; memberName: string };
+  | { kind: "remove_member"; memberId: string; memberName: string }
+  | { kind: "unbind_group"; groupId: string; groupName: string };
 
 function WorkroomRightRailInner({
   client,
@@ -172,8 +185,11 @@ function WorkroomRightRailInner({
   workroom,
   messages,
   availableCoworkers,
+  groups = [],
+  groupsSupported = true,
   onInspectMember,
   onWorkroomUpdated,
+  onOpenGroupSync,
   onBrowseWorkspace,
   onOpenWorkspaceDiff,
   activeWorkspaceMountId = null,
@@ -191,15 +207,24 @@ function WorkroomRightRailInner({
   const { t, locale } = useTranslation();
   const isTabVisible = useTabVisibility();
   const [inviteOpen, setInviteOpen] = useState(false);
+  const [inviteMode, setInviteMode] = useState<"individual" | "group">("individual");
   const [inviteId, setInviteId] = useState("");
   const [inviteAccess, setInviteAccess] = useState<"rw" | "ro">("rw");
+  const [inviteGroupId, setInviteGroupId] = useState("");
+  const [inviteGroupSyncMode, setInviteGroupSyncMode] =
+    useState<WorkroomGroupSyncMode>("manual");
+  const [inviteNotifyLead, setInviteNotifyLead] = useState(true);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [pendingConfirm, setPendingConfirm] = useState<RightRailPendingConfirm | null>(null);
 
   useEffect(() => {
     setInviteOpen(false);
+    setInviteMode("individual");
     setInviteId("");
+    setInviteGroupId("");
+    setInviteGroupSyncMode("manual");
+    setInviteNotifyLead(true);
     setError("");
     setPendingConfirm(null);
   }, [workroom.id, machineId]);
@@ -208,6 +233,13 @@ function WorkroomRightRailInner({
     () => getInvitableCoworkers(availableCoworkers, workroom.members),
     [availableCoworkers, workroom.members]
   );
+
+  const importableGroups = useMemo(() => {
+    if (!groupsSupported) return [];
+    return groups;
+  }, [groups, groupsSupported]);
+
+  const linkedGroups = workroom.linked_groups ?? [];
 
   const unreadCountsByMember = useMemo(
     () => computeWorkroomUnreadCountsByMember(workroom, messages),
@@ -230,6 +262,12 @@ function WorkroomRightRailInner({
     }
     if (pendingConfirm.kind === "pause") {
       if (workroom.status === "paused") setPendingConfirm(null);
+      return;
+    }
+    if (pendingConfirm.kind === "unbind_group") {
+      if (!linkedGroups.some((lg) => lg.group_id === pendingConfirm.groupId)) {
+        setPendingConfirm(null);
+      }
       return;
     }
     const targetMember = workroom.members.find((m) => m.coworker_id === pendingConfirm.memberId);
@@ -298,10 +336,73 @@ function WorkroomRightRailInner({
       coworker_id: selected.id,
       scope_root: selected.scope_root || undefined,
       workspace_access: accessMap,
+      notify_lead: inviteNotifyLead,
     });
     if (ok) {
       setInviteOpen(false);
       setInviteId("");
+    }
+  };
+
+  const handleImportGroup = async () => {
+    const selected =
+      importableGroups.find((g) => g.id === inviteGroupId) ?? importableGroups[0];
+    if (!selected) return;
+    setBusyKey("import-group");
+    setError("");
+    const res = await dispatchSignedCoworkerAction<ImportGroupToWorkroomResponse>({
+      client,
+      vault,
+      machineId,
+      action: ActionImportGroupToWorkroom,
+      payload: {
+        room_id: workroom.id,
+        group_id: selected.id,
+        sync_mode: inviteGroupSyncMode,
+        apply_lead: !workroom.lead_coworker_id,
+        notify_lead: inviteNotifyLead,
+      },
+      onRequestUnlock,
+    });
+    setBusyKey(null);
+    if (res.locked) return;
+    if (!res.ok) {
+      setError(res.error ?? t("groups.errImportToRoom"));
+      return;
+    }
+    if (res.payload?.workroom) {
+      onWorkroomUpdated?.(res.payload.workroom);
+    }
+    setInviteOpen(false);
+    setInviteGroupId("");
+  };
+
+  const handleUpdateGroupLink = async (
+    groupId: string,
+    opts: { sync_mode?: WorkroomGroupSyncMode; unbind?: boolean }
+  ) => {
+    setBusyKey(`group-link-${groupId}`);
+    setError("");
+    const res = await dispatchSignedCoworkerAction<UpdateWorkroomGroupLinkResponse>({
+      client,
+      vault,
+      machineId,
+      action: ActionUpdateWorkroomGroupLink,
+      payload: {
+        room_id: workroom.id,
+        group_id: groupId,
+        ...opts,
+      },
+      onRequestUnlock,
+    });
+    setBusyKey(null);
+    if (res.locked) return;
+    if (!res.ok) {
+      setError(res.error ?? t("groups.errUpdateLink"));
+      return;
+    }
+    if (res.payload?.workroom) {
+      onWorkroomUpdated?.(res.payload.workroom);
     }
   };
 
@@ -365,10 +466,105 @@ function WorkroomRightRailInner({
           )}
         </div>
 
-        {/* Inline Invite Picker */}
+        {/* Inline Invite Picker (Individual | Group inside expanded panel so header stays <= 32px) */}
         {inviteOpen && !isArchived && (
-          <div className="rounded-xl border border-line bg-canvas p-2.5 flex flex-col gap-2">
-            {invitable.length === 0 ? (
+          <div
+            data-testid="right-rail-invite-panel"
+            className="rounded-xl border border-line bg-canvas p-2.5 flex flex-col gap-2"
+          >
+            {importableGroups.length > 0 && (
+              <div className="inline-flex items-center rounded-lg border border-line-subtle bg-surface-subtle p-0.5 self-start">
+                <button
+                  type="button"
+                  data-testid="invite-mode-individual"
+                  onClick={() => setInviteMode("individual")}
+                  className={`rounded-md px-2 py-0.5 text-[10.5px] font-medium transition ${
+                    inviteMode === "individual"
+                      ? "bg-surface text-fg border border-line-subtle"
+                      : "text-fg-muted hover:text-fg"
+                  }`}
+                >
+                  {t("groups.inviteModeIndividual")}
+                </button>
+                <button
+                  type="button"
+                  data-testid="invite-mode-group"
+                  onClick={() => setInviteMode("group")}
+                  className={`rounded-md px-2 py-0.5 text-[10.5px] font-medium transition ${
+                    inviteMode === "group"
+                      ? "bg-surface text-fg border border-line-subtle"
+                      : "text-fg-muted hover:text-fg"
+                  }`}
+                >
+                  {t("groups.inviteModeGroup")}
+                </button>
+              </div>
+            )}
+
+            {inviteMode === "group" && importableGroups.length > 0 ? (
+              <>
+                <select
+                  aria-label={t("groups.importGroupAria")}
+                  data-testid="invite-group-select"
+                  value={
+                    inviteGroupId && importableGroups.some((g) => g.id === inviteGroupId)
+                      ? inviteGroupId
+                      : (importableGroups[0]?.id ?? "")
+                  }
+                  onChange={(e) => setInviteGroupId(e.target.value)}
+                  className="w-full rounded-lg border border-line bg-input px-2 py-1.5 text-xs text-fg focus:outline-none focus:border-accent-line"
+                >
+                  {importableGroups.map((g) => (
+                    <option key={g.id} value={g.id}>
+                      {g.name} ({g.members.length})
+                      {g.default_lead_id ? ` · ★ @${g.default_lead_id}` : ""}
+                    </option>
+                  ))}
+                </select>
+
+                <label className="flex items-center gap-1.5 text-[11px] text-fg-secondary cursor-pointer">
+                  <input
+                    type="checkbox"
+                    data-testid="invite-notify-lead-checkbox"
+                    checked={inviteNotifyLead}
+                    onChange={(e) => setInviteNotifyLead(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-line-strong accent-accent shrink-0"
+                  />
+                  <span>{t("groups.notifyLeadLabel")}</span>
+                </label>
+
+                <div className="flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    data-testid="invite-group-sync-mode"
+                    onClick={() =>
+                      setInviteGroupSyncMode((prev) => (prev === "manual" ? "auto" : "manual"))
+                    }
+                    className={`rounded-md border px-2 py-1 text-[10.5px] font-medium ${
+                      inviteGroupSyncMode === "auto"
+                        ? "border-info-line bg-info-subtle text-info"
+                        : "border-line bg-elevated text-fg-secondary"
+                    }`}
+                  >
+                    {inviteGroupSyncMode === "auto"
+                      ? t("groups.syncModeAuto")
+                      : t("groups.syncModeManual")}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="invite-group-submit-btn"
+                    disabled={busyKey === "import-group"}
+                    onClick={() => void handleImportGroup()}
+                    className="inline-flex items-center gap-1 rounded-lg bg-accent hover:bg-accent-hover px-2.5 py-1 text-xs font-medium text-accent-fg disabled:opacity-50"
+                  >
+                    {busyKey === "import-group" && (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    )}
+                    <span>{t("groups.importBtn")}</span>
+                  </button>
+                </div>
+              </>
+            ) : invitable.length === 0 ? (
               <p className="text-[11px] text-fg-muted">{t("rightRail.allInvited")}</p>
             ) : (
               <>
@@ -397,6 +593,16 @@ function WorkroomRightRailInner({
                     );
                   })}
                 </select>
+                <label className="flex items-center gap-1.5 text-[11px] text-fg-secondary cursor-pointer">
+                  <input
+                    type="checkbox"
+                    data-testid="invite-notify-lead-checkbox"
+                    checked={inviteNotifyLead}
+                    onChange={(e) => setInviteNotifyLead(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-line-strong accent-accent shrink-0"
+                  />
+                  <span>{t("groups.notifyLeadLabel")}</span>
+                </label>
                 <div className="flex items-center justify-between gap-2">
                   <button
                     type="button"
@@ -655,6 +861,106 @@ function WorkroomRightRailInner({
         </div>
       </section>
 
+      {/* Linked Work Groups Section */}
+      {linkedGroups.length > 0 && (
+        <section
+          data-testid="right-rail-linked-groups"
+          className="shrink-0 flex flex-col gap-2 pt-2 border-t border-line-subtle"
+        >
+          <div className="flex items-center gap-1.5">
+            <Link2 className="h-3.5 w-3.5 text-accent-text shrink-0" />
+            <h3 className="text-xs font-semibold text-fg">
+              {t("groups.linkedGroupsHeading", { count: linkedGroups.length })}
+            </h3>
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            {linkedGroups.map((lg) => {
+              const deltaText = formatRosterDeltaCounts(lg);
+              const isAuto = lg.sync_mode === "auto";
+              return (
+                <div
+                  key={lg.group_id}
+                  data-testid={`rail-linked-group-${lg.group_id}`}
+                  className={`rounded-xl border p-2.5 flex flex-col gap-1.5 ${
+                    lg.out_of_sync
+                      ? "border-warning-line bg-warning-subtle/25"
+                      : "border-line bg-canvas"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-1.5 min-w-0">
+                    <span className="text-xs font-medium text-fg truncate">
+                      {lg.group_name}
+                    </span>
+                    {!isArchived && (
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          data-testid={`rail-linked-group-mode-${lg.group_id}`}
+                          disabled={busyKey !== null || writesDisabled}
+                          title={t("groups.syncModeToggleTitle")}
+                          onClick={() =>
+                            void handleUpdateGroupLink(lg.group_id, {
+                              sync_mode: isAuto ? "manual" : "auto",
+                            })
+                          }
+                          className={`rounded border px-1.5 py-0.5 text-[10px] font-medium disabled:opacity-40 transition ${
+                            isAuto
+                              ? "border-info-line bg-info-subtle text-info"
+                              : "border-line bg-surface-subtle text-fg-secondary"
+                          }`}
+                        >
+                          {isAuto ? t("groups.syncModeAuto") : t("groups.syncModeManual")}
+                        </button>
+                        <button
+                          type="button"
+                          data-testid={`rail-linked-group-unbind-${lg.group_id}`}
+                          disabled={busyKey !== null || writesDisabled}
+                          title={t("groups.unbindGroupTitle")}
+                          aria-label={t("groups.unbindGroupAria", { name: lg.group_name })}
+                          onClick={() =>
+                            setPendingConfirm({
+                              kind: "unbind_group",
+                              groupId: lg.group_id,
+                              groupName: lg.group_name,
+                            })
+                          }
+                          className="h-5 w-5 inline-flex items-center justify-center rounded border border-transparent hover:border-danger-line hover:bg-danger-subtle text-fg-muted hover:text-danger disabled:opacity-40 transition"
+                        >
+                          <Unlink className="h-3 w-3" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {lg.out_of_sync && !isArchived && (
+                    <div className="flex items-center justify-between gap-1.5 pt-1 border-t border-warning-line/40">
+                      <span className="text-[10.5px] font-medium text-warning truncate">
+                        {deltaText
+                          ? t("groups.outOfSyncBadgeDelta", { delta: deltaText })
+                          : t("groups.outOfSyncBadge")}
+                      </span>
+                      {onOpenGroupSync && (
+                        <button
+                          type="button"
+                          data-testid={`rail-linked-group-sync-${lg.group_id}`}
+                          disabled={writesDisabled}
+                          onClick={() => onOpenGroupSync(lg.group_id, lg.group_name)}
+                          className="inline-flex items-center gap-1 rounded-md border border-warning-line bg-surface hover:bg-hover disabled:opacity-40 px-2 py-0.5 text-[10.5px] font-medium text-warning shrink-0 transition"
+                        >
+                          <RefreshCw className="h-2.5 w-2.5" />
+                          <span>{t("groups.previewAndSyncBtn")}</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       {/* Workspaces Section (0 / 1 / N) */}
       <section className="shrink-0 flex flex-col gap-2 pt-2 border-t border-line-subtle">
         <div className="flex items-center justify-between gap-2">
@@ -907,7 +1213,14 @@ function WorkroomRightRailInner({
                     { kind: "pause", workroomTitle: workroom.title },
                     t
                   )
-                : pendingConfirm.kind === "remove_member"
+                : pendingConfirm.kind === "unbind_group"
+                  ? {
+                      title: t("groups.unbindConfirmTitle", { name: pendingConfirm.groupName }),
+                      description: t("groups.unbindConfirmDesc"),
+                      confirmLabel: t("groups.unbindConfirmBtn"),
+                      tone: "warning" as const,
+                    }
+                  : pendingConfirm.kind === "remove_member"
                   ? buildWorkroomConfirmation(
                       {
                         kind: "remove_member",
@@ -983,6 +1296,9 @@ function WorkroomRightRailInner({
                         coworker_id: action.memberId,
                       }
                     );
+                    break;
+                  case "unbind_group":
+                    void handleUpdateGroupLink(action.groupId, { unbind: true });
                     break;
                 }
               }}
