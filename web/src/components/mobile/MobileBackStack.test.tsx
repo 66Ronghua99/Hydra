@@ -21,14 +21,20 @@ interface FakeBrowserEnv {
   goCalls: number[];
   listenerCount: () => number;
   flushPendingGo: () => void;
+  flushTimers: () => void;
   userBack: () => void;
   userForward: () => void;
 }
 
-function createFakeBrowserEnv(opts?: { autoFlushGo?: boolean }): FakeBrowserEnv {
+function createFakeBrowserEnv(opts?: {
+  autoFlushGo?: boolean;
+  throwOnPushState?: boolean;
+}): FakeBrowserEnv {
   const autoFlushGo = opts?.autoFlushGo ?? false;
+  const throwOnPushState = opts?.throwOnPushState ?? false;
   const entries: unknown[] = [null];
   let cursor = 0;
+  let scrollRestoration: ScrollRestoration = "auto";
   const listeners = new Set<(ev: PopStateEvent) => void>();
   const pendingGoQueue: Array<() => void> = [];
   let timerId = 0;
@@ -59,6 +65,13 @@ function createFakeBrowserEnv(opts?: { autoFlushGo?: boolean }): FakeBrowserEnv 
         pendingGoQueue.shift()?.();
       }
     },
+    flushTimers: () => {
+      const fns = Array.from(timers.values());
+      timers.clear();
+      for (const fn of fns) {
+        fn();
+      }
+    },
     userBack: () => {
       if (cursor <= 0) return;
       cursor -= 1;
@@ -74,8 +87,17 @@ function createFakeBrowserEnv(opts?: { autoFlushGo?: boolean }): FakeBrowserEnv 
         get state() {
           return entries[cursor] ?? null;
         },
+        get scrollRestoration() {
+          return scrollRestoration;
+        },
+        set scrollRestoration(next: ScrollRestoration) {
+          scrollRestoration = next;
+        },
         pushState(data: unknown) {
           env.pushCalls += 1;
+          if (throwOnPushState) {
+            throw new Error("SecurityError: pushState blocked");
+          }
           entries.splice(cursor + 1);
           entries.push(data);
           cursor = entries.length - 1;
@@ -346,17 +368,62 @@ describe("createMobileBackStackEngine", () => {
     expect(env.goCalls).toEqual([]);
     expect(env.listenerCount()).toBe(0);
 
-    // Switching to mobile enables stack and syncs already-active layer
+    // Switching to mobile enables stack, sets manual scrollRestoration, and syncs already-active layer
+    expect(env.win.history.scrollRestoration).toBe("auto");
     engine.enable();
     await flushMicrotasks();
+    expect(env.win.history.scrollRestoration).toBe("manual");
     expect(env.replaceCalls).toBe(1);
     expect(env.pushCalls).toBe(1);
     expect(env.listenerCount()).toBe(1);
 
-    // Switching back to desktop detaches listener cleanly without mutating history
+    // Switching back to desktop detaches listener and restores scrollRestoration without mutating history
     engine.disable();
     expect(env.listenerCount()).toBe(0);
     expect(env.goCalls).toEqual([]);
+    expect(env.win.history.scrollRestoration).toBe("auto");
+  });
+
+  it("recovers cleanly via pendingGoTimer fallback when browser swallows popstate after history.go", async () => {
+    const env = createFakeBrowserEnv({ autoFlushGo: false });
+    const engine = createMobileBackStackEngine(env.win, { pendingGoFallbackMs: 300 });
+    engine.enable();
+
+    const onBack = vi.fn(() => engine.unregister("drawer"));
+    engine.register("drawer", MOBILE_BACK_PRIORITY.drawer, { current: onBack });
+    await flushMicrotasks();
+    expect(env.cursor).toBe(1);
+
+    // Close in-app -> schedules history.go(-1) + 300ms fallback timer, but popstate never arrives
+    engine.unregister("drawer");
+    await flushMicrotasks();
+    expect(engine.getDebugState().pendingGoTarget).toBe(0);
+
+    // Re-open while pendingGoTarget is still set
+    engine.register("drawer", MOBILE_BACK_PRIORITY.drawer, { current: onBack });
+    await flushMicrotasks();
+
+    // 300ms fallback fires -> clears pendingGoTarget and reconciles cleanly without calling onBack
+    env.flushTimers();
+    await flushMicrotasks();
+    expect(engine.getDebugState().pendingGoTarget).toBeNull();
+    expect(onBack).not.toHaveBeenCalled();
+
+    // Subsequent real user Back still works
+    env.userBack();
+    await flushMicrotasks();
+    expect(onBack).toHaveBeenCalledTimes(1);
+  });
+
+  it("degrades gracefully without throwing when history.pushState throws in restricted contexts", async () => {
+    const env = createFakeBrowserEnv({ throwOnPushState: true });
+    const engine = createMobileBackStackEngine(env.win);
+    engine.enable();
+
+    engine.register("sheet", MOBILE_BACK_PRIORITY.sheet, { current: () => {} });
+    await expect(flushMicrotasks()).resolves.toBeUndefined();
+    expect(engine.getDebugState().syncedDepth).toBe(0);
+    expect(engine.getDebugState().desiredDepth).toBe(1);
   });
 
   it("renders SSR cleanly both with and without MobileBackStackProvider", () => {

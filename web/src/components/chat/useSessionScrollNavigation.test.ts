@@ -371,4 +371,45 @@ describe("useSessionScrollNavigation", () => {
     expect(containerBcrSpy).not.toHaveBeenCalled();
     expect(nodeBcrSpy).not.toHaveBeenCalled();
   });
+
+  it("reports isStickyFollowingBottom accurately and guards notifyVirtualSizeChange against false scroll-away", () => {
+    const msgs = makeMessages(6);
+    let state = renderHook({
+      sessionKey: "m1:agy:sticky-1",
+      locale: "en",
+      messageState: { key: "m1:agy:sticky-1", list: msgs },
+      messages: msgs,
+      visibleOptimisticUserMsgs: [],
+      displayTail: [],
+    });
+
+    const container = makeScrollContainer({ scrollHeight: 2000, scrollTop: 1500, clientHeight: 500 });
+    state.scrollContainerRef.current = container;
+    expect(state.isStickyFollowingBottom()).toBe(true);
+
+    // When virtualizer expands totalSize while sticky-following bottom, notifyVirtualSizeChange
+    // pins scrollTop to bottom and sets a short programmatic lock so intermediate scroll events
+    // cannot flip isNearBottom false or pop the "Latest" pill.
+    (container as unknown as { scrollHeight: number }).scrollHeight = 2600;
+    state.notifyVirtualSizeChange();
+    expect(container.scrollTop).toBe(2600);
+
+    // Simulated intermediate scroll event before final layout settles stays locked near bottom.
+    container.scrollTop = 1900;
+    state.handleScroll();
+    state = renderHook({
+      sessionKey: "m1:agy:sticky-1",
+      locale: "en",
+      messageState: { key: "m1:agy:sticky-1", list: msgs },
+      messages: msgs,
+      visibleOptimisticUserMsgs: [],
+      displayTail: [],
+    });
+    expect(state.showJumpLatest).toBe(false);
+    expect(state.isStickyFollowingBottom()).toBe(true);
+
+    // Explicit user wheel-up interrupt breaks sticky follow so virtualizer anchor preservation applies.
+    state.handleUserScrollInterrupt({ deltaX: 0, deltaY: -80 } as React.WheelEvent<HTMLDivElement>);
+    expect(state.isStickyFollowingBottom()).toBe(false);
+  });
 });

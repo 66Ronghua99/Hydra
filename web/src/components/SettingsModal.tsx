@@ -142,7 +142,7 @@ export function SettingsModal({
 
   useMobileBackLayer({
     id: "settings-modal:index",
-    active: isMobile,
+    active: true,
     priority: MOBILE_BACK_PRIORITY.settings_index,
     onBack: onClose,
   });

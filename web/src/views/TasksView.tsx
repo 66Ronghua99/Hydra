@@ -162,7 +162,7 @@ export function TasksView({
 
   useMobileBackLayer({
     id: "tasks:detail-drawer",
-    active: isTabVisible && isMobile && Boolean(detailTaskId),
+    active: isTabVisible && Boolean(detailTaskId),
     priority: MOBILE_BACK_PRIORITY.drawer,
     onBack: closeTaskDetailDrawer,
   });

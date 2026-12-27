@@ -27,6 +27,7 @@ interface VirtualizedSessionMessagesProps {
   scrollContainerRef: React.RefObject<HTMLDivElement | null>;
   virtualizerBridgeRef?: React.RefObject<SessionMessageVirtualizerBridge | null>;
   onVirtualSizeChange?: () => void;
+  isStickyFollowingBottom?: () => boolean;
   renderItem: (m: ContentMessage, idx: number) => React.ReactNode;
 }
 
@@ -35,6 +36,7 @@ function VirtualizedSessionMessages({
   scrollContainerRef,
   virtualizerBridgeRef,
   onVirtualSizeChange,
+  isStickyFollowingBottom,
   renderItem,
 }: VirtualizedSessionMessagesProps) {
   const virtualizer = useVirtualizer({
@@ -48,8 +50,11 @@ function VirtualizedSessionMessages({
   });
 
   // Preserve viewport stability when items above the current scroll offset expand/collapse
-  // (e.g., CodeBlock toggle, KaTeX/Mermaid async render, or image load).
+  // while reading scrolled-up history. Never adjust scrollTop backwards while sticky-following
+  // the bottom, otherwise measuring newly arrived replies cancels smooth scroll and falsely
+  // trips scroll-away ("Latest" pill).
   virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) => {
+    if (isStickyFollowingBottom?.()) return false;
     return item.start < (instance.scrollOffset ?? 0);
   };
 
@@ -282,6 +287,7 @@ export interface SessionMessageListProps {
   userMsgRefs: React.MutableRefObject<Map<number, HTMLDivElement>>;
   virtualizerBridgeRef?: React.RefObject<SessionMessageVirtualizerBridge | null>;
   onVirtualSizeChange?: () => void;
+  isStickyFollowingBottom?: () => boolean;
   turnJumpItems: TurnJumpItem[];
   activeTurnSeq: number | null;
   highlightedTurnSeq: number | null;
@@ -314,6 +320,7 @@ function SessionMessageListInner({
   userMsgRefs,
   virtualizerBridgeRef,
   onVirtualSizeChange,
+  isStickyFollowingBottom,
   turnJumpItems,
   activeTurnSeq,
   highlightedTurnSeq,
@@ -592,6 +599,7 @@ function SessionMessageListInner({
                 scrollContainerRef={scrollContainerRef}
                 virtualizerBridgeRef={virtualizerBridgeRef}
                 onVirtualSizeChange={onVirtualSizeChange}
+                isStickyFollowingBottom={isStickyFollowingBottom}
                 renderItem={renderMessageItem}
               />
             ) : (

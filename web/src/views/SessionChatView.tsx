@@ -270,6 +270,7 @@ function SessionChatViewInner({
     jumpToTop,
     markOwnSendScroll,
     notifyVirtualSizeChange,
+    isStickyFollowingBottom,
   } = useSessionScrollNavigation({
     sessionKey,
     locale,
@@ -698,6 +699,7 @@ function SessionChatViewInner({
         userMsgRefs={userMsgRefs}
         virtualizerBridgeRef={virtualizerBridgeRef}
         onVirtualSizeChange={notifyVirtualSizeChange}
+        isStickyFollowingBottom={isStickyFollowingBottom}
         turnJumpItems={turnJumpItems}
         activeTurnSeq={activeTurnSeq}
         highlightedTurnSeq={highlightedTurnSeq}

@@ -24,7 +24,9 @@ export interface MobileBackLayerConfig {
 }
 
 export interface MobileBackStackWindow {
-  history: Pick<History, "state" | "pushState" | "replaceState" | "go">;
+  history: Pick<History, "state" | "pushState" | "replaceState" | "go"> & {
+    scrollRestoration?: ScrollRestoration;
+  };
   addEventListener: (type: "popstate", listener: (ev: PopStateEvent) => void) => void;
   removeEventListener: (type: "popstate", listener: (ev: PopStateEvent) => void) => void;
   setTimeout: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
@@ -93,6 +95,7 @@ export function createMobileBackStackEngine(
   let pendingGoTarget: number | null = null;
   let pendingGoTimer: ReturnType<typeof setTimeout> | null = null;
   let reconcileScheduled = false;
+  let prevScrollRestoration: ScrollRestoration | null = null;
 
   const clearPendingGoTimer = () => {
     if (pendingGoTimer !== null && win) {
@@ -197,6 +200,14 @@ export function createMobileBackStackEngine(
     if (enabled) return;
     enabled = true;
     if (!win) return;
+    if (prevScrollRestoration === null && "scrollRestoration" in win.history) {
+      try {
+        prevScrollRestoration = win.history.scrollRestoration ?? null;
+        win.history.scrollRestoration = "manual";
+      } catch {
+        prevScrollRestoration = null;
+      }
+    }
     if (!initialized) {
       try {
         win.history.replaceState(withMobileHistoryDepth(win.history.state, 0), "");
@@ -220,7 +231,15 @@ export function createMobileBackStackEngine(
     clearPendingGoTimer();
     if (win) {
       win.removeEventListener("popstate", onPopState);
+      if (prevScrollRestoration !== null && "scrollRestoration" in win.history) {
+        try {
+          win.history.scrollRestoration = prevScrollRestoration;
+        } catch {
+          // Ignore History API errors in restricted browsing contexts.
+        }
+      }
     }
+    prevScrollRestoration = null;
   };
 
   const register = (

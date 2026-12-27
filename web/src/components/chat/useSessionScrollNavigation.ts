@@ -87,6 +87,7 @@ export interface UseSessionScrollNavigationResult {
   jumpToTop: () => void;
   markOwnSendScroll: (scrollNow?: boolean) => void;
   notifyVirtualSizeChange: () => void;
+  isStickyFollowingBottom: () => boolean;
 }
 
 export function useSessionScrollNavigation({
@@ -156,9 +157,21 @@ export function useSessionScrollNavigation({
     if (!el || (el.clientHeight === 0 && el.scrollHeight === 0)) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     if (distanceFromBottom > 1) {
+      programmaticBottomScrollUntilRef.current = Math.max(
+        programmaticBottomScrollUntilRef.current,
+        Date.now() + 180
+      );
       el.scrollTop = el.scrollHeight;
     }
   }, []);
+
+  const isStickyFollowingBottom = useCallback(
+    () =>
+      isNearBottomRef.current ||
+      pendingOwnSendScrollRef.current ||
+      Date.now() < programmaticBottomScrollUntilRef.current,
+    []
+  );
 
   const handleUserScrollInterrupt = useCallback(
     (e?: React.WheelEvent<HTMLDivElement> | React.TouchEvent<HTMLDivElement>) => {
@@ -471,5 +484,6 @@ export function useSessionScrollNavigation({
     jumpToTop,
     markOwnSendScroll,
     notifyVirtualSizeChange,
+    isStickyFollowingBottom,
   };
 }
