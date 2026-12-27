@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -34,13 +35,14 @@ import (
 )
 
 const (
-	cliStatusCacheTTL        = 15 * time.Second
-	cliVersionProbeTimeout   = 3 * time.Second
-	cliVersionMaxOutputBytes = 4096
-	cliVersionMaxRunes       = 120
-	cliInstallHardTimeout    = 5 * time.Minute
-	cliInstallLogMaxBytes    = 64 * 1024
-	cliInstallEmitThrottle   = 250 * time.Millisecond
+	cliStatusCacheTTL          = 15 * time.Second
+	cliVersionProbeTimeout     = 5 * time.Second
+	maxVersionProbeConcurrency = 4
+	cliVersionMaxOutputBytes   = 4096
+	cliVersionMaxRunes         = 120
+	cliInstallHardTimeout      = 5 * time.Minute
+	cliInstallLogMaxBytes      = 64 * 1024
+	cliInstallEmitThrottle     = 250 * time.Millisecond
 )
 
 var (
@@ -145,6 +147,7 @@ type CLIInstallManager struct {
 	emitThrottle                 time.Duration
 	nowFn                        func() time.Time
 	baseEnv                      func() []string
+	probeBinaryVersionFn         func(ctx context.Context, binPath string) (string, error)
 
 	mu              sync.Mutex
 	shuttingDown    bool
@@ -341,9 +344,11 @@ func (m *CLIInstallManager) GetStatus(ctx context.Context, req protocol.GetMachi
 
 	if probe == nil {
 		probe = m.probeAll(ctx, now)
-		m.mu.Lock()
-		m.cached = cloneCachedCLIProbe(probe)
-		m.mu.Unlock()
+		if !probeHasIncompleteVersions(probe) {
+			m.mu.Lock()
+			m.cached = cloneCachedCLIProbe(probe)
+			m.mu.Unlock()
+		}
 	}
 
 	netCfg := m.currentNetworkConfig()
@@ -406,6 +411,17 @@ func (m *CLIInstallManager) probeAll(ctx context.Context, now time.Time) *cached
 	prereqs := make(map[string]protocol.MachinePrereqStatus, len(prereqNames))
 	var prereqMu sync.Mutex
 	var wg sync.WaitGroup
+	// Bound concurrent --version subprocess forks so parallel status probes
+	// do not trigger macOS syspolicyd/execve contention timeouts.
+	probeSem := make(chan struct{}, maxVersionProbeConcurrency)
+	acquireProbeSlot := func() bool {
+		select {
+		case probeSem <- struct{}{}:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
 
 	for _, tool := range prereqNames {
 		tool := tool
@@ -420,7 +436,10 @@ func (m *CLIInstallManager) probeAll(ctx context.Context, now time.Time) *cached
 			st := protocol.MachinePrereqStatus{Available: ok}
 			if ok {
 				st.Path = binPath
-				st.Version = m.probeBinaryVersion(ctx, binPath)
+				if acquireProbeSlot() {
+					st.Version = m.probeBinaryVersion(ctx, binPath)
+					<-probeSem
+				}
 			}
 			prereqMu.Lock()
 			prereqs[tool] = st
@@ -459,6 +478,10 @@ func (m *CLIInstallManager) probeAll(ctx context.Context, now time.Time) *cached
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
+				if !acquireProbeSlot() {
+					return
+				}
+				defer func() { <-probeSem }()
 				cliProbes[i].version = m.probeBinaryVersion(ctx, resolvedPath)
 			}()
 		}
@@ -471,6 +494,27 @@ func (m *CLIInstallManager) probeAll(ctx context.Context, now time.Time) *cached
 		checkedAt: now.Unix(),
 		cachedAt:  now,
 	}
+}
+
+// probeHasIncompleteVersions reports whether any discovered prerequisite or CLI
+// returned an empty version string (e.g., transient timeout under fork load).
+// Incomplete probes are returned to the caller but skipped from the 15s cache
+// so subsequent status checks immediately recover without waiting for TTL expiry.
+func probeHasIncompleteVersions(probe *cachedCLIProbe) bool {
+	if probe == nil {
+		return true
+	}
+	for _, st := range probe.prereqs {
+		if st.Available && strings.TrimSpace(st.Version) == "" {
+			return true
+		}
+	}
+	for _, item := range probe.clis {
+		if item.installed && strings.TrimSpace(item.version) == "" {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *CLIInstallManager) probeSingleCLI(ctx context.Context, cli string) (resolvedPath, version string, needsPin bool) {
@@ -506,7 +550,18 @@ func resolveBestCLIPath(disc protocol.CLIBinaryDiscoveryItem) (resolvedPath stri
 }
 
 func (m *CLIInstallManager) probeBinaryVersion(ctx context.Context, binPath string) string {
-	ver, _ := m.probeBinaryVersionWithErr(ctx, binPath)
+	probeFn := m.probeBinaryVersionFn
+	if probeFn == nil {
+		probeFn = m.probeBinaryVersionWithErr
+	}
+	ver, err := probeFn(ctx, binPath)
+	if err != nil && errors.Is(err, context.DeadlineExceeded) && (ctx == nil || ctx.Err() == nil) {
+		// Retry once on transient first-exec / fork-contention timeout.
+		ver, err = probeFn(ctx, binPath)
+	}
+	if err != nil {
+		log.Printf("cli_installer: version probe failed for %s: %v", filepath.Base(binPath), err)
+	}
 	return ver
 }
 
