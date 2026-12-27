@@ -578,3 +578,224 @@ func TestMediaStreamIncrementalFlushAndCancelPropagation(t *testing.T) {
 		t.Fatalf("timed out waiting for ActionFileStreamCancel on agent after client disconnect")
 	}
 }
+
+// TestMediaStreamDeviceRevocationAbortsInFlightStream proves [MEDIUM-2]:
+// revoking/disconnecting the owning device immediately terminates an in-flight
+// HTTP video stream and propagates ActionFileStreamCancel to the Agent.
+func TestMediaStreamDeviceRevocationAbortsInFlightStream(t *testing.T) {
+	env := newTestHubEnv(t)
+	cookies := env.loginOwner(t)
+
+	agentCtx, agentCancel := context.WithCancel(context.Background())
+	t.Cleanup(agentCancel)
+
+	machineID, _, mPriv := env.enrollMachine(t, cookies, "mock-revoke-stream")
+	wsConn, err := dialAndAuthAgent(t, agentCtx, env.srv.URL, machineID, mPriv)
+	if err != nil {
+		t.Fatalf("dialAndAuthAgent: %v", err)
+	}
+	t.Cleanup(func() { _ = wsConn.CloseNow() })
+
+	chunk0 := bytes.Repeat([]byte("R"), protocol.MediaStreamChunkSize)
+	cancelReceived := make(chan string, 1)
+	go func() {
+		for {
+			_, raw, err := wsConn.Read(agentCtx)
+			if err != nil {
+				return
+			}
+			var f protocol.WireFrame
+			if json.Unmarshal(raw, &f) != nil {
+				continue
+			}
+			switch f.Action {
+			case protocol.ActionFileStreamRange:
+				hdr := protocol.MediaStreamFrameHeader{
+					ID:         f.ID,
+					Path:       "live.mp4",
+					MIMEType:   "video/mp4",
+					TotalSize:  int64(protocol.MediaStreamChunkSize * 4),
+					RangeStart: 0,
+					RangeEnd:   int64(protocol.MediaStreamChunkSize*4 - 1),
+					StatusCode: http.StatusOK,
+					ChunkIndex: 0,
+					Final:      false,
+				}
+				bin, _ := protocol.EncodeMediaStreamFrame(hdr, chunk0)
+				_ = wsConn.Write(agentCtx, websocket.MessageBinary, bin)
+			case protocol.ActionFileStreamCancel:
+				var cp protocol.FileStreamCancelRequest
+				if json.Unmarshal(f.Payload, &cp) == nil && cp.StreamID != "" {
+					select {
+					case cancelReceived <- cp.StreamID:
+					default:
+					}
+				}
+			}
+		}
+	}()
+
+	ticket := issueTestMediaTicket(t, env.srv.URL, cookies, machineID, "/proj", "live.mp4")
+	req, _ := http.NewRequest(http.MethodGet, env.srv.URL+"/api/machines/"+machineID+"/files/stream?ticket="+url.QueryEscape(ticket), nil)
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("Sec-Fetch-Dest", "video")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("stream request: %v", err)
+	}
+	defer resp.Body.Close()
+
+	// Read chunk 0 to confirm stream is actively in flight.
+	gotChunk0 := make([]byte, len(chunk0))
+	if _, err := io.ReadFull(resp.Body, gotChunk0); err != nil {
+		t.Fatalf("read chunk 0: %v", err)
+	}
+
+	// Trigger device logout (which calls rt.DisconnectDevice(deviceID)) while stream is in flight.
+	logoutReq, _ := http.NewRequest(http.MethodPost, env.srv.URL+"/api/auth/logout", nil)
+	for _, c := range cookies {
+		logoutReq.AddCookie(c)
+	}
+	logoutResp, err := http.DefaultClient.Do(logoutReq)
+	if err != nil {
+		t.Fatalf("logout: %v", err)
+	}
+	_ = logoutResp.Body.Close()
+	if logoutResp.StatusCode != http.StatusOK {
+		t.Fatalf("logout status=%d, want 200", logoutResp.StatusCode)
+	}
+
+	// 1. Agent MUST receive ActionFileStreamCancel immediately.
+	select {
+	case cancelledID := <-cancelReceived:
+		if cancelledID == "" {
+			t.Fatalf("expected non-empty cancelled stream_id")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("in-flight stream was NOT cancelled on device logout/revocation")
+	}
+
+	// 2. Client reading the remaining body MUST terminate immediately with unexpected EOF/error.
+	readRestDone := make(chan error, 1)
+	go func() {
+		_, rerr := io.ReadAll(resp.Body)
+		readRestDone <- rerr
+	}()
+	select {
+	case rerr := <-readRestDone:
+		if rerr == nil {
+			t.Fatalf("expected truncated/aborted stream read error after revocation")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("in-flight HTTP stream body did not terminate after device revocation")
+	}
+}
+
+// TestMediaStreamHubPerMachineConcurrencyCap proves [HIGH-1]:
+// Hub enforces maxConcurrentMediaStreamsPerMachine (6) independently per machine,
+// returning 429 Too Many Requests for excess concurrent streams and releasing slots cleanly.
+func TestMediaStreamHubPerMachineConcurrencyCap(t *testing.T) {
+	env := newTestHubEnv(t)
+	cookies := env.loginOwner(t)
+
+	agentCtx, agentCancel := context.WithCancel(context.Background())
+	t.Cleanup(agentCancel)
+
+	machineID, _, mPriv := env.enrollMachine(t, cookies, "mock-cap-stream")
+	wsConn, err := dialAndAuthAgent(t, agentCtx, env.srv.URL, machineID, mPriv)
+	if err != nil {
+		t.Fatalf("dialAndAuthAgent: %v", err)
+	}
+	t.Cleanup(func() { _ = wsConn.CloseNow() })
+
+	chunk0 := bytes.Repeat([]byte("C"), 1024)
+	go func() {
+		for {
+			_, raw, err := wsConn.Read(agentCtx)
+			if err != nil {
+				return
+			}
+			var f protocol.WireFrame
+			if json.Unmarshal(raw, &f) != nil {
+				continue
+			}
+			if f.Action == protocol.ActionFileStreamRange {
+				hdr := protocol.MediaStreamFrameHeader{
+					ID:         f.ID,
+					Path:       "hold.mp4",
+					MIMEType:   "video/mp4",
+					TotalSize:  4096,
+					RangeStart: 0,
+					RangeEnd:   4095,
+					StatusCode: http.StatusOK,
+					ChunkIndex: 0,
+					Final:      false,
+				}
+				bin, _ := protocol.EncodeMediaStreamFrame(hdr, chunk0)
+				_ = wsConn.Write(agentCtx, websocket.MessageBinary, bin)
+			}
+		}
+	}()
+
+	ticket := issueTestMediaTicket(t, env.srv.URL, cookies, machineID, "/proj", "hold.mp4")
+	streamURL := env.srv.URL + "/api/machines/" + machineID + "/files/stream?ticket=" + url.QueryEscape(ticket)
+
+	var cancels []context.CancelFunc
+	var resps []*http.Response
+	t.Cleanup(func() {
+		for _, c := range cancels {
+			c()
+		}
+		for _, r := range resps {
+			_ = r.Body.Close()
+		}
+	})
+
+	// Hold 6 concurrent streams open (each reads chunk 0 and pauses waiting for chunk 1).
+	for i := 0; i < maxConcurrentMediaStreamsPerMachine; i++ {
+		rctx, rcancel := context.WithCancel(context.Background())
+		cancels = append(cancels, rcancel)
+		req, _ := http.NewRequestWithContext(rctx, http.MethodGet, streamURL, nil)
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.Header.Set("Sec-Fetch-Dest", "video")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("stream %d: %v", i, err)
+		}
+		resps = append(resps, resp)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("stream %d status=%d, want 200", i, resp.StatusCode)
+		}
+		buf := make([]byte, len(chunk0))
+		if _, err := io.ReadFull(resp.Body, buf); err != nil {
+			t.Fatalf("stream %d read chunk 0: %v", i, err)
+		}
+	}
+
+	// 7th concurrent stream MUST be rejected immediately with 429 Too Many Requests.
+	overReq, _ := http.NewRequest(http.MethodGet, streamURL, nil)
+	overReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	overReq.Header.Set("Sec-Fetch-Dest", "video")
+	overResp, err := http.DefaultClient.Do(overReq)
+	if err != nil {
+		t.Fatalf("7th stream: %v", err)
+	}
+	_ = overResp.Body.Close()
+	if overResp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("7th stream status=%d, want 429", overResp.StatusCode)
+	}
+}
+
+func TestBuildAttachmentContentDispositionSanitizesBiDiAndRFC5987(t *testing.T) {
+	got := buildAttachmentContentDisposition("dir/clip\u202e_a'b*c\u2066.mp4", "video/mp4")
+	if strings.ContainsAny(got, "\u202e\u2066") {
+		t.Fatalf("BiDi control characters were not stripped: %q", got)
+	}
+	if !strings.Contains(got, `filename="clip_a'b*c.mp4"`) {
+		t.Fatalf("unexpected ascii filename in %q", got)
+	}
+	if !strings.Contains(got, "filename*=UTF-8''clip_a%27b%2Ac.mp4") {
+		t.Fatalf("RFC 5987 must percent-encode ' and *: got %q", got)
+	}
+}

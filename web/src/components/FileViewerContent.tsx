@@ -128,6 +128,7 @@ export function FileViewerContent({
   const loadFile = useCallback(
     async (force = false) => {
       if (isVideoCandidate) {
+        reqSeqRef.current += 1;
         setLoadedFile(null);
         setLoadedErr(null);
         setLoading(false);

@@ -12,7 +12,11 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
-const fileStreamRPCTimeout = 10 * time.Minute
+const (
+	fileStreamRPCTimeout     = 10 * time.Minute
+	maxConcurrentFileStreams = 6
+	maxMediaStreamCredits    = 64
+)
 
 type activeFileStream struct {
 	cancel     context.CancelFunc
@@ -24,10 +28,54 @@ func (s *activeFileStream) addCredits(n int) {
 	if n <= 0 {
 		return
 	}
-	s.credits.Add(int64(n))
+	if n > maxMediaStreamCredits {
+		n = maxMediaStreamCredits
+	}
+	for {
+		cur := s.credits.Load()
+		next := cur + int64(n)
+		if next > maxMediaStreamCredits {
+			next = maxMediaStreamCredits
+		}
+		if next == cur {
+			break
+		}
+		if s.credits.CompareAndSwap(cur, next) {
+			break
+		}
+	}
 	select {
 	case s.creditWake <- struct{}{}:
 	default:
+	}
+}
+
+func (s *activeFileStream) adjustInitialCredits(requested int) {
+	if requested <= 0 || requested > maxMediaStreamCredits {
+		return
+	}
+	delta := int64(requested - protocol.MediaStreamInitialCredits)
+	if delta == 0 {
+		return
+	}
+	for {
+		cur := s.credits.Load()
+		next := cur + delta
+		if next < 1 {
+			next = 1
+		}
+		if next > maxMediaStreamCredits {
+			next = maxMediaStreamCredits
+		}
+		if s.credits.CompareAndSwap(cur, next) {
+			break
+		}
+	}
+	if delta > 0 {
+		select {
+		case s.creditWake <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -48,8 +96,17 @@ func (s *activeFileStream) acquireCredit(ctx context.Context) bool {
 	}
 }
 
+func (tc *TunnelClient) getStreamSem() chan struct{} {
+	tc.streamMu.Lock()
+	defer tc.streamMu.Unlock()
+	if tc.streamSem == nil {
+		tc.streamSem = make(chan struct{}, maxConcurrentFileStreams)
+	}
+	return tc.streamSem
+}
+
 func (tc *TunnelClient) registerActiveStream(id string, cancel context.CancelFunc, initCredits int) *activeFileStream {
-	if initCredits <= 0 {
+	if initCredits <= 0 || initCredits > maxMediaStreamCredits {
 		initCredits = protocol.MediaStreamInitialCredits
 	}
 	st := &activeFileStream{
@@ -81,11 +138,15 @@ func (tc *TunnelClient) handleFileStreamAck(payload json.RawMessage) {
 	if streamID == "" || p.Grant <= 0 {
 		return
 	}
+	grant := p.Grant
+	if grant > maxMediaStreamCredits {
+		grant = maxMediaStreamCredits
+	}
 	tc.streamMu.Lock()
 	st := tc.activeStreams[streamID]
 	tc.streamMu.Unlock()
 	if st != nil {
-		st.addCredits(p.Grant)
+		st.addCredits(grant)
 	}
 }
 
@@ -106,18 +167,27 @@ func (tc *TunnelClient) handleFileStreamCancel(payload json.RawMessage) {
 	}
 }
 
-func (tc *TunnelClient) handleFileStreamRangeRPC(rpcCtx, connCtx context.Context, ac *activeConn, req protocol.WireFrame) {
+func (tc *TunnelClient) handleFileStreamRangeRPC(
+	streamCtx, connCtx context.Context,
+	ac *activeConn,
+	req protocol.WireFrame,
+	activeStream *activeFileStream,
+) {
 	sendError := func(rpcErr *protocol.RPCError) {
-		if rpcCtx.Err() != nil || connCtx.Err() != nil {
+		if streamCtx.Err() != nil || connCtx.Err() != nil {
 			return
 		}
-		_ = tc.writeFrameTo(rpcCtx, ac, protocol.WireFrame{
+		_ = tc.writeFrameTo(streamCtx, ac, protocol.WireFrame{
 			Type:      protocol.FrameTypeRPCResponse,
 			ID:        req.ID,
 			Action:    req.Action,
 			MachineID: tc.cfg.MachineID,
 			Error:     rpcErr,
 		})
+	}
+
+	if streamCtx.Err() != nil || connCtx.Err() != nil {
+		return
 	}
 
 	var p protocol.FileStreamRangeRequest
@@ -135,15 +205,19 @@ func (tc *TunnelClient) handleFileStreamRangeRPC(rpcCtx, connCtx context.Context
 		return
 	}
 
-	streamCtx, streamCancel := context.WithCancel(rpcCtx)
-	defer streamCancel()
-
-	initCredits := p.InitCredits
-	if initCredits <= 0 || initCredits > 64 {
-		initCredits = protocol.MediaStreamInitialCredits
+	if activeStream == nil {
+		var cancel context.CancelFunc
+		streamCtx, cancel = context.WithCancel(streamCtx)
+		defer cancel()
+		activeStream = tc.registerActiveStream(req.ID, cancel, p.InitCredits)
+		defer tc.unregisterActiveStream(req.ID)
+	} else {
+		activeStream.adjustInitialCredits(p.InitCredits)
 	}
-	activeStream := tc.registerActiveStream(req.ID, streamCancel, initCredits)
-	defer tc.unregisterActiveStream(req.ID)
+
+	if streamCtx.Err() != nil || connCtx.Err() != nil {
+		return
+	}
 
 	opened, rpcErr := tc.files.OpenVideoRange(p.ProjectPath, p.Path, p)
 	if streamCtx.Err() != nil || connCtx.Err() != nil {
@@ -198,13 +272,15 @@ func (tc *TunnelClient) handleFileStreamRangeRPC(rpcCtx, connCtx context.Context
 			toRead = remaining
 		}
 		n, rerr := io.ReadFull(opened.File, buf[:toRead])
-		if rerr != nil && rerr != io.EOF && rerr != io.ErrUnexpectedEOF {
-			if chunkIdx == 0 {
-				sendError(&protocol.RPCError{Code: protocol.ErrInternal, Message: rerr.Error()})
-			}
+		if rerr != nil {
+			// Any read error (including external mid-stream truncation yielding io.EOF /
+			// io.ErrUnexpectedEOF while remaining > 0) notifies Hub immediately so it does
+			// not wait 60s for idle timeout.
+			sendError(&protocol.RPCError{Code: protocol.ErrInternal, Message: rerr.Error()})
 			return
 		}
 		if n <= 0 {
+			sendError(&protocol.RPCError{Code: protocol.ErrInternal, Message: "unexpected zero-byte read during media stream"})
 			return
 		}
 		remaining -= int64(n)
@@ -223,9 +299,7 @@ func (tc *TunnelClient) handleFileStreamRangeRPC(rpcCtx, connCtx context.Context
 			Final:      isFinal,
 		}, buf[:n])
 		if err != nil {
-			if chunkIdx == 0 {
-				sendError(&protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()})
-			}
+			sendError(&protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()})
 			return
 		}
 		if err := tc.writeBinaryTo(streamCtx, ac, frameBytes); err != nil {

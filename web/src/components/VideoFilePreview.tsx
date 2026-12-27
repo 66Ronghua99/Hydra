@@ -26,8 +26,21 @@ export interface VideoFilePreviewProps {
 export interface ReadyVideoStream {
   streamUrl: string;
   downloadUrl: string;
+  expiresAt: number;
   mimeType: string;
   size: number;
+}
+
+export const MEDIA_TICKET_REFRESH_MARGIN_SEC = 60;
+
+export function isMediaTicketExpiringSoon(
+  expiresAtUnixSec: number,
+  nowMs: number = Date.now()
+): boolean {
+  if (!Number.isFinite(expiresAtUnixSec) || expiresAtUnixSec <= 0) {
+    return true;
+  }
+  return nowMs / 1000 >= expiresAtUnixSec - MEDIA_TICKET_REFRESH_MARGIN_SEC;
 }
 
 export type VideoStreamProbeResult =
@@ -139,6 +152,7 @@ export async function probeVideoStreamSource(params: {
       stream: {
         streamUrl,
         downloadUrl,
+        expiresAt: ticketRes.expiresAt,
         mimeType,
         size,
       },
@@ -164,6 +178,7 @@ export interface VideoFilePreviewViewProps {
   onRetry: () => void;
   onLoadedMetadata: () => void;
   onPlaybackError: () => void;
+  onDownloadClick?: (e: React.MouseEvent<HTMLAnchorElement>) => void;
 }
 
 export function VideoFilePreviewView({
@@ -176,6 +191,7 @@ export function VideoFilePreviewView({
   onRetry,
   onLoadedMetadata,
   onPlaybackError,
+  onDownloadClick,
 }: VideoFilePreviewViewProps) {
   const { t } = useTranslation();
   const basename = getFileBasename(filePath);
@@ -252,6 +268,7 @@ export function VideoFilePreviewView({
             href={ready.downloadUrl}
             download={basename}
             data-testid="video-download-btn"
+            onClick={onDownloadClick}
             title={t("media.downloadTitle", { name: basename })}
             className="h-6 inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 text-[11px] text-fg-secondary hover:text-fg transition"
           >
@@ -306,10 +323,19 @@ export function VideoFilePreview({
   const [localRetry, setLocalRetry] = useState(0);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const refreshingDownloadRef = useRef(false);
+  const unmountedRef = useRef(false);
   const onMetadataLoadedRef = useRef(onMetadataLoaded);
   onMetadataLoadedRef.current = onMetadataLoaded;
   const tRef = useRef(t);
   tRef.current = t;
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+    };
+  }, []);
 
   useEffect(() => {
     if (!isTabVisible && videoRef.current && !videoRef.current.paused) {
@@ -361,6 +387,56 @@ export function VideoFilePreview({
     };
   }, [client, machineId, projectPath, filePath, reloadToken, localRetry]);
 
+  const handleDownloadClick = (e: React.MouseEvent<HTMLAnchorElement>) => {
+    if (!ready || !isMediaTicketExpiringSoon(ready.expiresAt)) {
+      return;
+    }
+    e.preventDefault();
+    if (refreshingDownloadRef.current) {
+      return;
+    }
+    refreshingDownloadRef.current = true;
+    void client
+      .createMediaStreamTicket(machineId, projectPath, filePath)
+      .then((res) => {
+        if (unmountedRef.current) return;
+        if (res.status !== "ok") {
+          setProbeError(`${res.error.code}: ${res.error.message}`);
+          return;
+        }
+        const freshStreamUrl = client.buildMediaStreamUrl(machineId, res.ticket);
+        const freshDownloadUrl = client.buildMediaStreamUrl(machineId, res.ticket, {
+          download: true,
+        });
+        setReady((prev) =>
+          prev
+            ? {
+                ...prev,
+                streamUrl: freshStreamUrl,
+                downloadUrl: freshDownloadUrl,
+                expiresAt: res.expiresAt,
+              }
+            : prev
+        );
+        if (typeof document !== "undefined") {
+          const anchor = document.createElement("a");
+          anchor.href = freshDownloadUrl;
+          anchor.download = getFileBasename(filePath);
+          anchor.rel = "noopener noreferrer";
+          anchor.style.display = "none";
+          document.body.appendChild(anchor);
+          try {
+            anchor.click();
+          } finally {
+            anchor.remove();
+          }
+        }
+      })
+      .finally(() => {
+        refreshingDownloadRef.current = false;
+      });
+  };
+
   return (
     <VideoFilePreviewView
       filePath={filePath}
@@ -372,6 +448,7 @@ export function VideoFilePreview({
       onRetry={() => setLocalRetry((n) => n + 1)}
       onLoadedMetadata={() => setPlaybackError(false)}
       onPlaybackError={() => setPlaybackError(true)}
+      onDownloadClick={handleDownloadClick}
     />
   );
 }

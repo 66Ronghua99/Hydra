@@ -21,11 +21,85 @@ import (
 )
 
 const (
-	mediaStreamWaiterBufSize = 24
-	mediaStreamIdleTimeout   = 60 * time.Second
-	mediaStreamMaxDuration   = 10 * time.Minute
-	mediaTicketBodyLimit     = 16 << 10
+	mediaStreamWaiterBufSize            = 24
+	mediaStreamIdleTimeout              = 60 * time.Second
+	mediaStreamMaxDuration              = 10 * time.Minute
+	mediaTicketBodyLimit                = 16 << 10
+	maxConcurrentMediaStreamsPerMachine = 6
 )
+
+type activeMediaStreamEntry struct {
+	deviceID   string
+	cancel     context.CancelFunc
+	abortWrite func()
+}
+
+func (rt *Router) registerActiveMediaStream(streamID, deviceID string, cancel context.CancelFunc, abortWrite func()) {
+	rt.mediaStreamMu.Lock()
+	if rt.activeMediaStreams == nil {
+		rt.activeMediaStreams = make(map[string]activeMediaStreamEntry)
+	}
+	rt.activeMediaStreams[streamID] = activeMediaStreamEntry{
+		deviceID:   deviceID,
+		cancel:     cancel,
+		abortWrite: abortWrite,
+	}
+	rt.mediaStreamMu.Unlock()
+}
+
+func (rt *Router) unregisterActiveMediaStream(streamID string) {
+	rt.mediaStreamMu.Lock()
+	delete(rt.activeMediaStreams, streamID)
+	rt.mediaStreamMu.Unlock()
+}
+
+func (rt *Router) cancelDeviceMediaStreams(deviceID string) {
+	rt.mediaStreamMu.Lock()
+	var toCancel []activeMediaStreamEntry
+	for id, entry := range rt.activeMediaStreams {
+		if deviceID == "" || entry.deviceID == deviceID {
+			toCancel = append(toCancel, entry)
+			delete(rt.activeMediaStreams, id)
+		}
+	}
+	rt.mediaStreamMu.Unlock()
+	for _, entry := range toCancel {
+		if entry.cancel != nil {
+			entry.cancel()
+		}
+		if entry.abortWrite != nil {
+			entry.abortWrite()
+		}
+	}
+}
+
+func (mc *machineConn) tryAcquireStreamSlot() bool {
+	mc.pendMu.Lock()
+	if mc.streamSem == nil {
+		mc.streamSem = make(chan struct{}, maxConcurrentMediaStreamsPerMachine)
+	}
+	sem := mc.streamSem
+	mc.pendMu.Unlock()
+	select {
+	case sem <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (mc *machineConn) releaseStreamSlot() {
+	mc.pendMu.Lock()
+	sem := mc.streamSem
+	mc.pendMu.Unlock()
+	if sem == nil {
+		return
+	}
+	select {
+	case <-sem:
+	default:
+	}
+}
 
 var errMediaStreamInvalid = errors.New("invalid streaming media response from agent")
 
@@ -209,6 +283,12 @@ func (rt *Router) handleMediaStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !mc.tryAcquireStreamSlot() {
+		writeRawFileError(w, http.StatusTooManyRequests, protocol.ErrInternal, "too many concurrent media streams for this machine")
+		return
+	}
+	defer mc.releaseStreamSlot()
+
 	streamReq := protocol.FileStreamRangeRequest{
 		ProjectPath: ticket.ProjectPath,
 		Path:        ticket.Path,
@@ -227,6 +307,23 @@ func (rt *Router) handleMediaStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	reqID := uuid.NewString()
+	rc := http.NewResponseController(w)
+	streamCtx, streamCancel := context.WithTimeout(r.Context(), rt.effectiveMediaStreamMaxDuration())
+	defer streamCancel()
+
+	// Register active stream by DeviceID BEFORE re-verifying device liveliness so
+	// DisconnectDevice can never miss an in-flight stream due to a race.
+	rt.registerActiveMediaStream(reqID, ticket.DeviceID, streamCancel, func() {
+		_ = rc.SetWriteDeadline(time.Unix(1, 0))
+	})
+	defer rt.unregisterActiveMediaStream(reqID)
+
+	if active, err := rt.store.IsDeviceActive(ticket.DeviceID); err != nil || !active {
+		rt.mediaTickets.RevokeDevice(ticket.DeviceID)
+		writeRawFileError(w, http.StatusUnauthorized, protocol.ErrUnauthorized, "session revoked")
+		return
+	}
+
 	waiter := newMediaStreamWaiter()
 	mc.pendMu.Lock()
 	if mc.pendingStream == nil {
@@ -244,6 +341,9 @@ func (rt *Router) handleMediaStream(w http.ResponseWriter, r *http.Request) {
 			mc.sendMediaStreamControl(protocol.ActionFileStreamCancel, protocol.FileStreamCancelRequest{
 				StreamID: reqID,
 			})
+		} else {
+			// Clear per-chunk write deadline so pooled keep-alive HTTP connections stay healthy.
+			_ = rc.SetWriteDeadline(time.Time{})
 		}
 	}()
 
@@ -258,9 +358,6 @@ func (rt *Router) handleMediaStream(w http.ResponseWriter, r *http.Request) {
 		writeRawFileError(w, http.StatusServiceUnavailable, protocol.ErrMachineOffline, "machine disconnected")
 		return
 	}
-
-	streamCtx, streamCancel := context.WithTimeout(r.Context(), rt.effectiveMediaStreamMaxDuration())
-	defer streamCancel()
 
 	idleTimeout := rt.effectiveMediaStreamIdleTimeout()
 	nextReply := func() (mediaStreamReply, error) {
@@ -348,11 +445,26 @@ func (rt *Router) handleMediaStream(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(hdr.StatusCode)
 
 	flusher, _ := w.(http.Flusher)
-	if _, err := w.Write(first.body); err != nil {
-		return
+	writeChunk := func(p []byte) error {
+		if streamCtx.Err() != nil {
+			return streamCtx.Err()
+		}
+		deadline := time.Now().Add(idleTimeout)
+		if ctxDeadline, hasDeadline := streamCtx.Deadline(); hasDeadline && ctxDeadline.Before(deadline) {
+			deadline = ctxDeadline
+		}
+		_ = rc.SetWriteDeadline(deadline)
+		if _, err := w.Write(p); err != nil {
+			return err
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+		return nil
 	}
-	if flusher != nil {
-		flusher.Flush()
+
+	if err := writeChunk(first.body); err != nil {
+		return
 	}
 
 	bytesWritten := int64(len(first.body))
@@ -396,11 +508,8 @@ func (rt *Router) handleMediaStream(w http.ResponseWriter, r *http.Request) {
 			bytesWritten+int64(len(chunk.body)) > expectedLen {
 			return
 		}
-		if _, err := w.Write(chunk.body); err != nil {
+		if err := writeChunk(chunk.body); err != nil {
 			return
-		}
-		if flusher != nil {
-			flusher.Flush()
 		}
 		bytesWritten += int64(len(chunk.body))
 		expectedIdx++
@@ -519,7 +628,10 @@ func buildAttachmentContentDisposition(relPath, mimeType string) string {
 	var utf8Clean strings.Builder
 	var asciiClean strings.Builder
 	for _, r := range base {
-		if r < 0x20 || r == 0x7f || r == '"' || r == '\\' || r == '/' || r == ';' {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) ||
+			r == '"' || r == '\\' || r == '/' || r == ';' ||
+			(r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) ||
+			r == 0x200E || r == 0x200F || r == 0x061C {
 			continue
 		}
 		utf8Clean.WriteRune(r)
@@ -537,7 +649,31 @@ func buildAttachmentContentDisposition(relPath, mimeType string) string {
 	if cleanASCII == "" || cleanASCII == "." || cleanASCII == ".." {
 		cleanASCII = "video.mp4"
 	}
-	return fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, cleanASCII, url.PathEscape(cleanUTF8))
+	return fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, cleanASCII, encodeRFC5987(cleanUTF8))
+}
+
+// encodeRFC5987 percent-encodes a UTF-8 string strictly per RFC 5987 attr-char
+// (notably escaping `'`, `*`, `%`, and all non-ASCII bytes).
+func encodeRFC5987(s string) string {
+	const hexDigits = "0123456789ABCDEF"
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAttrChar := (c >= 'a' && c <= 'z') ||
+			(c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') ||
+			c == '!' || c == '#' || c == '$' || c == '&' || c == '+' ||
+			c == '-' || c == '.' || c == '^' || c == '_' || c == '`' || c == '|' || c == '~'
+		if isAttrChar {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('%')
+			b.WriteByte(hexDigits[c>>4])
+			b.WriteByte(hexDigits[c&0x0f])
+		}
+	}
+	return b.String()
 }
 
 type parsedByteRange struct {

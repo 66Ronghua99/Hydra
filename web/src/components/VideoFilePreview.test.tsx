@@ -3,7 +3,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type { HydraClient } from "@hydra/protocol";
 import {
+  MEDIA_TICKET_REFRESH_MARGIN_SEC,
   VideoFilePreviewView,
+  isMediaTicketExpiringSoon,
   probeVideoStreamSource,
 } from "./VideoFilePreview.js";
 import { isVideoMediaCandidatePath } from "../utils/mediaPreview.js";
@@ -66,15 +68,16 @@ describe("probeVideoStreamSource", () => {
       fetchImpl: fetchMock as unknown as typeof fetch,
     });
 
-    expect(result).toEqual({
-      status: "ok",
-      stream: {
-        streamUrl: "/api/machines/m1/files/stream?ticket=tok_abc123",
-        downloadUrl: "/api/machines/m1/files/stream?ticket=tok_abc123&download=1",
-        mimeType: "video/mp4",
-        size: 204800,
-      },
-    });
+    expect(result.status).toBe("ok");
+    if (result.status === "ok") {
+      expect(result.stream.streamUrl).toBe("/api/machines/m1/files/stream?ticket=tok_abc123");
+      expect(result.stream.downloadUrl).toBe(
+        "/api/machines/m1/files/stream?ticket=tok_abc123&download=1"
+      );
+      expect(result.stream.mimeType).toBe("video/mp4");
+      expect(result.stream.size).toBe(204800);
+      expect(result.stream.expiresAt).toBeGreaterThan(Math.floor(Date.now() / 1000));
+    }
     expect(fetchMock).toHaveBeenCalledWith(
       "/api/machines/m1/files/stream?ticket=tok_abc123",
       expect.objectContaining({ method: "HEAD", credentials: "same-origin" })
@@ -135,6 +138,7 @@ describe("VideoFilePreviewView", () => {
           ready={{
             streamUrl: "/api/machines/m1/files/stream?ticket=tok_1",
             downloadUrl: "/api/machines/m1/files/stream?ticket=tok_1&download=1",
+            expiresAt: 1999999999,
             mimeType: "video/mp4",
             size: 1048576,
           }}
@@ -185,6 +189,7 @@ describe("VideoFilePreviewView", () => {
           ready={{
             streamUrl: "/api/machines/m1/files/stream?ticket=tok_2",
             downloadUrl: "/api/machines/m1/files/stream?ticket=tok_2&download=1",
+            expiresAt: 1999999999,
             mimeType: "video/quicktime",
             size: 512000,
           }}
@@ -199,5 +204,18 @@ describe("VideoFilePreviewView", () => {
     expect(fallbackHtml).toContain('data-testid="video-playback-error"');
     expect(fallbackHtml).toContain('data-testid="video-retry-btn"');
     expect(fallbackHtml).toContain('data-testid="video-download-btn"');
+  });
+
+  it("detects media tickets nearing or past expiry so Download can mint a fresh ticket", () => {
+    const nowSec = 1_700_000_000;
+    const nowMs = nowSec * 1000;
+    expect(isMediaTicketExpiringSoon(nowSec + MEDIA_TICKET_REFRESH_MARGIN_SEC + 120, nowMs)).toBe(
+      false
+    );
+    expect(isMediaTicketExpiringSoon(nowSec + MEDIA_TICKET_REFRESH_MARGIN_SEC - 1, nowMs)).toBe(
+      true
+    );
+    expect(isMediaTicketExpiringSoon(nowSec - 10, nowMs)).toBe(true);
+    expect(isMediaTicketExpiringSoon(0, nowMs)).toBe(true);
   });
 });

@@ -50,6 +50,51 @@ func TestDetectAllowedVideoMIME(t *testing.T) {
 		{name: "m4v", probe: buildMinimalFTYP("M4V ", "M4A ", "mp42", "isom"), wantMIME: "video/mp4", wantOK: true},
 		{name: "mov_qt", probe: buildMinimalFTYP("qt  ", "qt  "), wantMIME: "video/quicktime", wantOK: true},
 		{name: "webm", probe: buildMinimalWebMHeader(), wantMIME: "video/webm", wantOK: true},
+		{
+			name: "webm_with_ebml_void_padding_before_doctype",
+			probe: []byte{
+				0x1a, 0x45, 0xdf, 0xa3, 0x99, // EBML header, size = 25
+				0xec, 0x86, 'p', 'a', 'd', 'd', 'i', 'n', // Void element (6 bytes)
+				0x42, 0x86, 0x81, 0x01, // EBMLVersion = 1
+				0x42, 0x82, 0x84, 'w', 'e', 'b', 'm', // DocType = "webm"
+				0x42, 0x87, 0x81, 0x02, // DocTypeVersion = 2
+			},
+			wantMIME: "video/webm",
+			wantOK:   true,
+		},
+		{
+			name: "spoof_mkv_with_webm_in_void_padding",
+			probe: []byte{
+				0x1a, 0x45, 0xdf, 0xa3, 0x9c, // EBML header, size = 28
+				0xec, 0x88, 'w', 'e', 'b', 'm', 'f', 'a', 'k', 'e', // Void containing "webm"
+				0x42, 0x82, 0x88, 'm', 'a', 't', 'r', 'o', 's', 'k', 'a', // Real DocType = "matroska"
+				0x42, 0x87, 0x81, 0x04,
+			},
+			wantOK: false,
+		},
+		{
+			name: "spoof_ebml_uppercase_WEBM_doctype",
+			probe: []byte{
+				0x1a, 0x45, 0xdf, 0xa3, 0x87, // EBML header, size = 7
+				0x42, 0x82, 0x84, 'W', 'E', 'B', 'M', // Uppercase must fail
+			},
+			wantOK: false,
+		},
+		{
+			name: "spoof_ebml_doctype_wrong_length",
+			probe: []byte{
+				0x1a, 0x45, 0xdf, 0xa3, 0x88, // EBML header, size = 8
+				0x42, 0x82, 0x85, 'w', 'e', 'b', 'm', '2',
+			},
+			wantOK: false,
+		},
+		{
+			name: "spoof_truncated_12byte_ftyp",
+			probe: []byte{
+				0x00, 0x00, 0x00, 0x0c, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm',
+			},
+			wantOK: false,
+		},
 		{name: "spoof_html", probe: []byte("<html><script>alert(1)</script></html>"), wantOK: false},
 		{name: "spoof_png", probe: []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 0}, wantOK: false},
 		{name: "spoof_avif", probe: buildMinimalFTYP("avif", "mif1", "miaf"), wantOK: false},

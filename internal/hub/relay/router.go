@@ -90,6 +90,7 @@ type machineConn struct {
 	pending       map[string]chan protocol.WireFrame
 	pendingRaw    map[string]*rawFileWaiter
 	pendingStream map[string]*mediaStreamWaiter
+	streamSem     chan struct{}
 	closed        chan struct{}
 	closeOnce    sync.Once
 
@@ -253,6 +254,8 @@ type Router struct {
 	clients            map[string]*clientConn
 	clientsSnap        atomic.Pointer[[]*clientConn]
 	mediaTickets       *mediaTicketStore
+	mediaStreamMu      sync.Mutex
+	activeMediaStreams map[string]activeMediaStreamEntry
 	onMachineConnected func(MachineRuntimeMeta)
 
 	// Optional test timing overrides (zero means package defaults).
@@ -368,6 +371,7 @@ func (rt *Router) DisconnectDevice(deviceID string) {
 	if rt.mediaTickets != nil {
 		rt.mediaTickets.RevokeDevice(deviceID)
 	}
+	rt.cancelDeviceMediaStreams(deviceID)
 	rt.mu.Lock()
 	var toClose []*clientConn
 	for id, cc := range rt.clients {

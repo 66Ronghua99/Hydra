@@ -49,8 +49,10 @@ func detectAllowedVideoMIME(probe []byte) (string, bool) {
 	return "", false
 }
 
-// isWebMHeader checks for the EBML magic header (0x1A 0x45 0xDF 0xA3) with the
-// WebM DocType marker so Matroska (.mkv) or arbitrary binary files cannot spoof WebM.
+// isWebMHeader parses the leading EBML Header element (0x1A 0x45 0xDF 0xA3)
+// and strictly requires a child DocType element (ID 0x42 0x82) with VINT
+// length 4 and exact lowercase payload "webm", preventing Matroska (.mkv) or
+// arbitrary EBML containers with "webm" padding bytes from spoofing WebM.
 func isWebMHeader(probe []byte) bool {
 	if len(probe) < 8 {
 		return false
@@ -58,18 +60,96 @@ func isWebMHeader(probe []byte) bool {
 	if probe[0] != 0x1a || probe[1] != 0x45 || probe[2] != 0xdf || probe[3] != 0xa3 {
 		return false
 	}
-	scanLen := len(probe)
-	if scanLen > 64 {
-		scanLen = 64
+	hdrSize, sizeWidth, unknownSize, ok := readEBMLVintSize(probe[4:])
+	if !ok {
+		return false
 	}
-	return bytes.Contains(bytes.ToLower(probe[:scanLen]), []byte("webm"))
+	pos := 4 + sizeWidth
+	headerEnd := len(probe)
+	if !unknownSize {
+		if hdrSize > uint64(len(probe)-pos) {
+			headerEnd = len(probe)
+		} else {
+			headerEnd = pos + int(hdrSize)
+		}
+	}
+
+	// Traverse direct child elements inside the EBML Header (bounded by headerEnd).
+	for steps := 0; pos < headerEnd && steps < 64; steps++ {
+		elemID, idWidth, idOK := readEBMLVintID(probe[pos:headerEnd])
+		if !idOK {
+			return false
+		}
+		pos += idWidth
+		if pos >= headerEnd {
+			return false
+		}
+		elemSize, elemSizeWidth, elemUnknown, szOK := readEBMLVintSize(probe[pos:headerEnd])
+		if !szOK || elemUnknown {
+			return false
+		}
+		pos += elemSizeWidth
+		if elemSize > uint64(headerEnd-pos) {
+			return false
+		}
+		dataEnd := pos + int(elemSize)
+		if elemID == 0x4282 { // DocType
+			return elemSize == 4 && bytes.Equal(probe[pos:dataEnd], []byte("webm"))
+		}
+		pos = dataEnd
+	}
+	return false
+}
+
+// readEBMLVintID reads a 1-4 byte EBML Element ID (preserving the VINT_MARKER bit).
+func readEBMLVintID(b []byte) (id uint32, width int, ok bool) {
+	if len(b) == 0 || b[0] == 0 {
+		return 0, 0, false
+	}
+	first := b[0]
+	lz := 0
+	for mask := byte(0x80); mask != 0 && (first&mask) == 0; mask >>= 1 {
+		lz++
+	}
+	width = lz + 1
+	if width > 4 || width > len(b) {
+		return 0, 0, false
+	}
+	for i := 0; i < width; i++ {
+		id = (id << 8) | uint32(b[i])
+	}
+	return id, width, true
+}
+
+// readEBMLVintSize reads a 1-8 byte EBML VINT data size (stripping the VINT_MARKER bit).
+func readEBMLVintSize(b []byte) (val uint64, width int, unknown bool, ok bool) {
+	if len(b) == 0 || b[0] == 0 {
+		return 0, 0, false, false
+	}
+	first := b[0]
+	lz := 0
+	for mask := byte(0x80); mask != 0 && (first&mask) == 0; mask >>= 1 {
+		lz++
+	}
+	width = lz + 1
+	if width > 8 || width > len(b) {
+		return 0, 0, false, false
+	}
+	marker := byte(0x80 >> lz)
+	val = uint64(first &^ marker)
+	allOnes := uint64(marker - 1)
+	for i := 1; i < width; i++ {
+		val = (val << 8) | uint64(b[i])
+		allOnes = (allOnes << 8) | 0xff
+	}
+	return val, width, val == allOnes, true
 }
 
 // detectISOBMFFVideoMIME inspects an ISO BMFF `ftyp` box and distinguishes
 // QuickTime (`qt  `) vs allowlisted MP4 video brands while rejecting image-only
 // ISO BMFF containers (AVIF/HEIC/MIF1).
 func detectISOBMFFVideoMIME(probe []byte) (string, bool) {
-	if len(probe) < 12 || !bytes.Equal(probe[4:8], []byte("ftyp")) {
+	if len(probe) < 16 || !bytes.Equal(probe[4:8], []byte("ftyp")) {
 		return "", false
 	}
 	boxSize := binary.BigEndian.Uint32(probe[0:4])
@@ -80,7 +160,7 @@ func detectISOBMFFVideoMIME(probe []byte) (string, bool) {
 		return "", false
 	}
 	if boxSize != 0 {
-		if boxSize < 12 {
+		if boxSize < 16 {
 			return "", false
 		}
 		if uint64(boxSize) < uint64(end) {
@@ -95,7 +175,7 @@ func detectISOBMFFVideoMIME(probe []byte) (string, bool) {
 	if isMP4VideoBrand(major) {
 		return "video/mp4", true
 	}
-	// Reject image-only major brands unless an explicit video compatible brand exists.
+	// Allow compatible video brands only when the major brand is not an image-only container (AVIF/HEIC/MIF1).
 	hasMP4 := false
 	hasQT := false
 	for off := 16; off+4 <= end; off += 4 {
