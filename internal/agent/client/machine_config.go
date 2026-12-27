@@ -450,7 +450,7 @@ func (m *MachineConfigManager) validateAllowedRootsLocked(rawRoots []string, con
 		cleanAbs := filepath.Clean(absPath)
 
 		// Check raw path sensitivity before resolving symlinks.
-		if config.IsSensitivePath(cleanAbs) || probePolicy.IsHostHardDenied(cleanAbs) {
+		if fspolicy.IsSensitivePath(cleanAbs) || probePolicy.IsHostHardDenied(cleanAbs) {
 			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: fmt.Sprintf("sensitive or system directory is forbidden in allowed_roots: %q", trimmed)}
 		}
 
@@ -462,16 +462,16 @@ func (m *MachineConfigManager) validateAllowedRootsLocked(rawRoots []string, con
 					resolvedLink = filepath.Join(filepath.Dir(cleanAbs), resolvedLink)
 				}
 				resolvedLink = filepath.Clean(resolvedLink)
-				if config.IsSensitivePath(resolvedLink) || probePolicy.IsHostHardDenied(resolvedLink) {
+				if fspolicy.IsSensitivePath(resolvedLink) || probePolicy.IsHostHardDenied(resolvedLink) {
 					return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: fmt.Sprintf("symlink targets forbidden directory: %q", trimmed)}
 				}
 			}
 		}
 
 		// Check deepest-ancestor resolution as well (blocks symlink-escaped non-existent targets).
-		if deepResolved, ok := config.ResolvePathWithDeepestAncestor(cleanAbs); !ok {
+		if deepResolved, ok := fspolicy.ResolvePathWithDeepestAncestor(cleanAbs); !ok {
 			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: fmt.Sprintf("failed to resolve allowed_root safely: %q", trimmed)}
-		} else if config.IsSensitivePath(deepResolved) || probePolicy.IsHostHardDenied(deepResolved) {
+		} else if fspolicy.IsSensitivePath(deepResolved) || probePolicy.IsHostHardDenied(deepResolved) {
 			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: fmt.Sprintf("sensitive or system directory is forbidden in allowed_roots: %q", trimmed)}
 		}
 
@@ -491,7 +491,7 @@ func (m *MachineConfigManager) validateAllowedRootsLocked(rawRoots []string, con
 		}
 		resolved = filepath.Clean(resolved)
 
-		if config.IsSensitivePath(resolved) || probePolicy.IsHostHardDenied(resolved) {
+		if fspolicy.IsSensitivePath(resolved) || probePolicy.IsHostHardDenied(resolved) {
 			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: fmt.Sprintf("sensitive or system directory is forbidden in allowed_roots: %q", trimmed)}
 		}
 

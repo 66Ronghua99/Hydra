@@ -1535,3 +1535,80 @@ func TestFileServiceBlocksAccountsVault(t *testing.T) {
 		}
 	}
 }
+
+func TestSearchFilesOSRootDeterministicOrderAndSymlinkGuards(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink test requires unix")
+	}
+	base := t.TempDir()
+	proj := filepath.Join(base, "proj")
+	outside := filepath.Join(base, "outside")
+	for _, dir := range []string{
+		filepath.Join(proj, "z_dir"),
+		filepath.Join(proj, "a_dir"),
+		filepath.Join(proj, "m_dir"),
+		filepath.Join(proj, ".ssh"),
+		outside,
+	} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+	writeFile := func(p, body string) {
+		t.Helper()
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+	writeFile(filepath.Join(proj, "a_dir", "alpha.txt"), "a")
+	writeFile(filepath.Join(proj, "m_dir", "middle.txt"), "m")
+	writeFile(filepath.Join(proj, "z_dir", "zeta.txt"), "z")
+	writeFile(filepath.Join(proj, ".env"), "SECRET=1")
+	writeFile(filepath.Join(proj, ".ssh", "id_rsa"), "KEY")
+	writeFile(filepath.Join(outside, "escaped.txt"), "outside")
+
+	// Symlinked directory pointing inside or outside MUST NOT be traversed via OpenRoot.
+	if err := os.Symlink(outside, filepath.Join(proj, "link_outside_dir")); err != nil {
+		t.Fatalf("symlink outside dir: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(proj, "a_dir"), filepath.Join(proj, "link_inside_dir")); err != nil {
+		t.Fatalf("symlink inside dir: %v", err)
+	}
+	// Symlinked regular file inside project IS searchable; symlink to .env or outside is blocked.
+	if err := os.Symlink(filepath.Join(proj, "a_dir", "alpha.txt"), filepath.Join(proj, "alias_alpha.txt")); err != nil {
+		t.Fatalf("symlink alias_alpha: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(proj, ".env"), filepath.Join(proj, "alias_secret.txt")); err != nil {
+		t.Fatalf("symlink alias_secret: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "escaped.txt"), filepath.Join(proj, "alias_escaped.txt")); err != nil {
+		t.Fatalf("symlink alias_escaped: %v", err)
+	}
+
+	svc := newTestService(t, base)
+	resp, rpcErr := svc.SearchFiles(proj, "", 50)
+	if rpcErr != nil {
+		t.Fatalf("SearchFiles: %+v", rpcErr)
+	}
+	got := make(map[string]bool, len(resp.Entries))
+	for _, e := range resp.Entries {
+		got[e.Path] = true
+	}
+	for _, want := range []string{"a_dir/alpha.txt", "m_dir/middle.txt", "z_dir/zeta.txt", "alias_alpha.txt"} {
+		if !got[want] {
+			t.Fatalf("expected %q in SearchFiles results, got %+v", want, resp.Entries)
+		}
+	}
+	for _, forbidden := range []string{
+		".env",
+		".ssh/id_rsa",
+		"alias_secret.txt",
+		"alias_escaped.txt",
+		"link_outside_dir/escaped.txt",
+		"link_inside_dir/alpha.txt",
+	} {
+		if got[forbidden] {
+			t.Fatalf("forbidden path %q leaked into SearchFiles results: %+v", forbidden, resp.Entries)
+		}
+	}
+}

@@ -10,7 +10,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/agent/fspolicy"
 	"github.com/66Ronghua99/Hydra/internal/agent/guard"
 	"github.com/66Ronghua99/Hydra/internal/fssec"
@@ -62,7 +61,7 @@ func CreateProjectDir(ctx context.Context, g *guard.Guard, req protocol.CreatePr
 		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "parent_path must be absolute"}
 	}
 	cleanParent := filepath.Clean(rawParent)
-	if config.IsSensitivePath(cleanParent) || policy.IsHostHardDenied(cleanParent) {
+	if fspolicy.IsSensitivePath(cleanParent) || policy.IsHostHardDenied(cleanParent) {
 		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "parent_path is in a forbidden directory"}
 	}
 
@@ -80,7 +79,7 @@ func CreateProjectDir(ctx context.Context, g *guard.Guard, req protocol.CreatePr
 	if fspolicy.IsFilesystemRoot(realParent) {
 		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "creating projects directly under filesystem root is not allowed"}
 	}
-	if config.IsSensitivePath(realParent) || policy.IsHostHardDenied(realParent) || !policy.IsPathAllowed(realParent) {
+	if fspolicy.IsSensitivePath(realParent) || policy.IsHostHardDenied(realParent) || !policy.IsPathAllowed(realParent) {
 		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "parent_path is outside allowed_roots or forbidden"}
 	}
 	parentInfo, err := os.Stat(realParent)

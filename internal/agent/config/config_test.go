@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/fspolicy"
 	"github.com/66Ronghua99/Hydra/internal/crypto"
 	"github.com/66Ronghua99/Hydra/internal/updater"
 )
@@ -500,8 +501,8 @@ func TestDefaultAllowedRootsAndSensitivePaths(t *testing.T) {
 		)
 	}
 	for _, p := range sensitivePaths {
-		if !IsSensitivePath(p) {
-			t.Fatalf("expected IsSensitivePath(%q) == true", p)
+		if !fspolicy.IsSensitivePath(p) {
+			t.Fatalf("expected fspolicy.IsSensitivePath(%q) == true", p)
 		}
 	}
 
@@ -512,8 +513,8 @@ func TestDefaultAllowedRootsAndSensitivePaths(t *testing.T) {
 		filepath.Join(base, "etcetera"),
 		filepath.Join(base, ".config"),
 	} {
-		if IsSensitivePath(p) {
-			t.Fatalf("expected IsSensitivePath(%q) == false", p)
+		if fspolicy.IsSensitivePath(p) {
+			t.Fatalf("expected fspolicy.IsSensitivePath(%q) == false", p)
 		}
 	}
 }

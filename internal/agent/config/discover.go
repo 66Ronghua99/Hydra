@@ -482,7 +482,7 @@ func validateVettedBinary(
 	if !inTestBinDir && (isUnderAnyPrefix(rawPath, tempDirs, goos) || isUnderAnyPrefix(resolved, tempDirs, goos)) {
 		return "", false
 	}
-	if IsSensitivePath(rawPath) || IsSensitivePath(resolved) {
+	if fspolicy.IsSensitivePath(rawPath) || fspolicy.IsSensitivePath(resolved) {
 		return "", false
 	}
 	if policy != nil && (policy.IsHostHardDenied(rawPath) || policy.IsHostHardDenied(resolved)) {
@@ -532,7 +532,7 @@ func validateConfiguredBinary(
 	if !inTestBinDir && (isUnderAnyPrefix(rawPath, tempDirs, goos) || isUnderAnyPrefix(resolved, tempDirs, goos)) {
 		return false
 	}
-	if IsSensitivePath(rawPath) || IsSensitivePath(resolved) {
+	if fspolicy.IsSensitivePath(rawPath) || fspolicy.IsSensitivePath(resolved) {
 		return false
 	}
 	if policy != nil && (policy.IsHostHardDenied(rawPath) || policy.IsHostHardDenied(resolved)) {
@@ -739,7 +739,7 @@ func resolveTestBinDirPrefixes(envLookup func(string) string, goos string, polic
 		}
 	}
 	clean := filepath.Clean(raw)
-	if IsSensitivePath(clean) {
+	if fspolicy.IsSensitivePath(clean) {
 		return nil
 	}
 	if policy != nil && policy.IsHostHardDenied(clean) {
@@ -748,7 +748,7 @@ func resolveTestBinDirPrefixes(envLookup func(string) string, goos string, polic
 	out := []string{clean}
 	if eval, err := filepath.EvalSymlinks(clean); err == nil {
 		evalClean := filepath.Clean(eval)
-		if evalClean != "" && !IsSensitivePath(evalClean) && (policy == nil || !policy.IsHostHardDenied(evalClean)) {
+		if evalClean != "" && !fspolicy.IsSensitivePath(evalClean) && (policy == nil || !policy.IsHostHardDenied(evalClean)) {
 			if candidateDedupKey(evalClean, goos) != candidateDedupKey(clean, goos) {
 				out = append(out, evalClean)
 			}
@@ -778,7 +778,7 @@ func filterAndDedupeScanDirs(dirs []DiscoverScanDir, goos string, tempDirs []str
 		if isUnderAnyPrefix(clean, tempDirs, goos) && !(len(testBinPrefixes) > 0 && isUnderAnyPrefix(clean, testBinPrefixes, goos)) {
 			continue
 		}
-		if IsSensitivePath(clean) {
+		if fspolicy.IsSensitivePath(clean) {
 			continue
 		}
 		if policy != nil && policy.IsHostHardDenied(clean) {
