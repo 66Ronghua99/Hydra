@@ -28,6 +28,9 @@ import {
   writeStoredTasksViewMode,
 } from "./TasksView.js";
 import tasksViewSource from "./TasksView.tsx?raw";
+import tasksHeaderBarSource from "../components/tasks/TasksHeaderBar.tsx?raw";
+import tasksGlobalContentSource from "../components/tasks/TasksGlobalContent.tsx?raw";
+import tasksProjectContentSource from "../components/tasks/TasksProjectContent.tsx?raw";
 import taskDetailDrawerSource from "../components/TaskDetailDrawer.tsx?raw";
 import {
   botTrustBadgeClass,
@@ -1672,12 +1675,21 @@ describe("TasksView [Blocks | Workflow] switcher & localStorage persistence", ()
 
   it("wires WorkflowGraphPanel callbacks and compactCollapsible NeedsYouBanner in TasksView", () => {
     expect(tasksViewSource).toContain("compactCollapsible={isWorkflowActive}");
-    expect(tasksViewSource).toContain("includeProjectBadge");
-    expect(tasksViewSource).toContain("onSelectTask={setDetailTaskId}");
-    expect(tasksViewSource).toContain("onOpenBotSession={onOpenBotSession}");
-    expect(tasksViewSource).toContain("onSignedAction={sendSigned}");
-    expect(tasksViewSource).toContain("onCreateTask={() => setNewTaskDefaults({ scopeRoot: selectedScope })}");
-    expect(tasksViewSource).toContain("onClearFilters={clearFilters}");
+    expect(tasksGlobalContentSource).toContain("includeProjectBadge");
+    expect(tasksGlobalContentSource).toContain("onSelectTask={onSelectTask}");
+    expect(tasksGlobalContentSource).toContain("onOpenBotSession={onOpenBotSession}");
+    expect(tasksGlobalContentSource).toContain("onSignedAction={onSignedAction}");
+    expect(tasksGlobalContentSource).toContain(
+      "onCreateTask={() => onCreateTask({ scopeRoot: selectedScope })}"
+    );
+    expect(tasksGlobalContentSource).toContain("onClearFilters={onClearFilters}");
+    expect(tasksProjectContentSource).toContain("onSelectTask={onSelectTask}");
+    expect(tasksProjectContentSource).toContain("onOpenBotSession={onOpenBotSession}");
+    expect(tasksProjectContentSource).toContain("onSignedAction={onSignedAction}");
+    expect(tasksProjectContentSource).toContain(
+      "onCreateTask={() => onCreateTask({ scopeRoot: selectedScope })}"
+    );
+    expect(tasksProjectContentSource).toContain("onClearFilters={onClearFilters}");
   });
 });
 
@@ -2003,16 +2015,16 @@ describe("Tasks & Bots mobile responsive layout regressions", () => {
     expect(html).toContain('<span class="hidden sm:inline">New Task</span>');
 
     // Confirm-archive state allows wrapping on narrow mobile viewports to avoid clipping New Task
-    expect(tasksViewSource).toContain('confirmArchive ? "flex-wrap" : ""');
+    expect(tasksHeaderBarSource).toContain('confirmArchive ? "flex-wrap" : ""');
 
     // Insights strip horizontally scrollable on mobile and keyboard accessible
-    expect(tasksViewSource).toContain('role="region"');
-    expect(tasksViewSource).toContain('aria-label={t("tasks.insights.regionAria")}');
-    expect(tasksViewSource).toContain("tabIndex={0}");
-    expect(tasksViewSource).toContain(
+    expect(tasksHeaderBarSource).toContain('role="region"');
+    expect(tasksHeaderBarSource).toContain('aria-label={t("tasks.insights.regionAria")}');
+    expect(tasksHeaderBarSource).toContain("tabIndex={0}");
+    expect(tasksHeaderBarSource).toContain(
       "px-3 sm:px-4 py-1.5 border-b border-line-subtle bg-surface flex flex-nowrap sm:flex-wrap items-center gap-3 sm:gap-4 overflow-x-auto text-[11px] text-fg-muted shrink-0"
     );
-    expect(tasksViewSource).toContain("shrink-0 whitespace-nowrap");
+    expect(tasksHeaderBarSource).toContain("shrink-0 whitespace-nowrap");
 
     // TaskDetailDrawer rendered responsive header padding & compact mobile button label
     const drawerHtml = renderToStaticMarkup(
@@ -2067,10 +2079,10 @@ describe("Tasks & Bots mobile responsive layout regressions", () => {
 
     expect(filterActiveWorktrees(sample)).toEqual([sample[0]]);
     expect(filterActiveWorktrees([sample[1]])).toEqual([]);
-    expect(tasksViewSource).toContain(
+    expect(tasksProjectContentSource).toContain(
       't("tasks.subtab.worktrees", { count: activeWorktrees.length })'
     );
-    expect(tasksViewSource).toContain("activeWorktrees.map((wt) =>");
-    expect(tasksViewSource).not.toContain("(cleaned)");
+    expect(tasksProjectContentSource).toContain("activeWorktrees.map((wt) =>");
+    expect(tasksProjectContentSource).not.toContain("(cleaned)");
   });
 });
