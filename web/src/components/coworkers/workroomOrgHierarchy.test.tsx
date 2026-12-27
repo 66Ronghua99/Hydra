@@ -25,6 +25,11 @@ import {
 } from "./workroomOrgHelpers.js";
 import { CoworkerGroupModal } from "./CoworkerGroupModal.js";
 import { WorkroomRightRail } from "./WorkroomRightRail.js";
+import { WorkroomRightRailInvitePanel } from "./WorkroomRightRailInvitePanel.js";
+import { WorkroomRightRailOrgTree } from "./WorkroomRightRailOrgTree.js";
+import { WorkroomRightRailMemberList } from "./WorkroomRightRailMemberList.js";
+import { WorkroomRightRailLinkedGroups } from "./WorkroomRightRailLinkedGroups.js";
+import { WorkroomRightRailWorkspaces } from "./WorkroomRightRailWorkspaces.js";
 import { WorkroomOrgModal } from "./WorkroomOrgModal.js";
 import { RoomFeedMessageCard } from "./RoomFeedMessageCard.js";
 import { WorkroomRosterToast } from "./WorkroomRosterToast.js";
@@ -163,6 +168,14 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+const STATELESS_RIGHT_RAIL_SUBPANELS = new Set<unknown>([
+  WorkroomRightRailInvitePanel,
+  WorkroomRightRailOrgTree,
+  WorkroomRightRailMemberList,
+  WorkroomRightRailLinkedGroups,
+  WorkroomRightRailWorkspaces,
+]);
+
 function findElements(
   node: React.ReactNode,
   pred: (el: React.ReactElement<Record<string, unknown>>) => boolean
@@ -176,6 +189,10 @@ function findElements(
     if (!React.isValidElement(n)) return;
     const el = n as React.ReactElement<Record<string, unknown>>;
     if (pred(el)) out.push(el);
+    if (typeof el.type === "function" && STATELESS_RIGHT_RAIL_SUBPANELS.has(el.type)) {
+      walk((el.type as (props: Record<string, unknown>) => React.ReactNode)(el.props));
+      return;
+    }
     walk(el.props.children as React.ReactNode);
   };
   walk(node);
