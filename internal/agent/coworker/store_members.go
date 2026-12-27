@@ -14,6 +14,9 @@ import (
 // --- Workroom Member & Session CRUD ---
 
 // AddWorkroomMember adds a Coworker to an existing Workroom.
+// When member.LastReadMsgID <= 0, it atomically initializes last_read_msg_id to
+// the room's current latest message ID within the same SQLite transaction so
+// newly invited or re-invited members never inherit historical unread backlogs.
 func (s *Store) AddWorkroomMember(member protocol.WorkroomMember) (protocol.WorkroomMember, error) {
 	if err := ValidateRoomID(member.RoomID); err != nil {
 		return protocol.WorkroomMember{}, err
@@ -31,6 +34,14 @@ func (s *Store) AddWorkroomMember(member protocol.WorkroomMember) (protocol.Work
 	}
 	if memberCount >= MaxMembersPerWorkroom {
 		return protocol.WorkroomMember{}, fmt.Errorf("%w: workroom %q has reached the maximum member limit (%d)", ErrInvalidInput, member.RoomID, MaxMembersPerWorkroom)
+	}
+
+	if member.LastReadMsgID <= 0 {
+		var latestMsgID int64
+		if err := tx.QueryRow(`SELECT COALESCE(MAX(id), 0) FROM workroom_messages WHERE room_id = ?`, member.RoomID).Scan(&latestMsgID); err != nil {
+			return protocol.WorkroomMember{}, fmt.Errorf("query latest workroom message id: %w", err)
+		}
+		member.LastReadMsgID = latestMsgID
 	}
 
 	if err := insertMemberTx(tx, member.RoomID, member, now); err != nil {
