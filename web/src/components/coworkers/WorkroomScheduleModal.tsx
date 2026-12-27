@@ -407,6 +407,7 @@ export function WorkroomScheduleModal({
   if (!open) return null;
 
   const hasLead = Boolean(workroom.lead_coworker_id);
+  const controlsDisabled = writesDisabled || submitting;
 
   const modalNode = (
     <div
@@ -524,8 +525,9 @@ export function WorkroomScheduleModal({
                     role="tab"
                     aria-selected={isSelected}
                     data-testid={`schedule-mode-${opt.mode}`}
+                    disabled={controlsDisabled}
                     onClick={() => handleModeChange(opt.mode)}
-                    className={`min-h-9 sm:min-h-8 rounded-lg px-2 py-1 text-xs font-medium whitespace-nowrap transition ${
+                    className={`min-h-9 sm:min-h-8 rounded-lg px-2 py-1 text-xs font-medium whitespace-nowrap disabled:opacity-40 transition ${
                       isSelected
                         ? "bg-accent text-accent-fg shadow-xs"
                         : "text-fg-secondary hover:text-fg hover:bg-hover"
@@ -568,8 +570,9 @@ export function WorkroomScheduleModal({
                           type="button"
                           aria-pressed={active}
                           data-testid={`schedule-weekday-${day}`}
+                          disabled={controlsDisabled}
                           onClick={() => handleToggleWeekday(day)}
-                          className={`h-9 w-9 rounded-full border text-xs font-semibold transition inline-flex items-center justify-center ${
+                          className={`h-9 w-9 rounded-full border text-xs font-semibold disabled:opacity-40 transition inline-flex items-center justify-center ${
                             active
                               ? "border-accent bg-accent text-accent-fg shadow-xs"
                               : "border-line bg-surface text-fg-secondary hover:text-fg hover:bg-hover"
@@ -586,6 +589,7 @@ export function WorkroomScheduleModal({
                     <button
                       type="button"
                       data-testid="schedule-weekly-quick-weekdays"
+                      disabled={controlsDisabled}
                       onClick={() =>
                         applyVisualUpdate((prev) => ({
                           ...prev,
@@ -593,7 +597,7 @@ export function WorkroomScheduleModal({
                           weekdays: [1, 2, 3, 4, 5],
                         }))
                       }
-                      className="hover:text-accent-text hover:underline transition"
+                      className="hover:text-accent-text hover:underline disabled:opacity-40 transition"
                     >
                       {t("schedules.visual.quickWeekdays")}
                     </button>
@@ -603,6 +607,7 @@ export function WorkroomScheduleModal({
                     <button
                       type="button"
                       data-testid="schedule-weekly-quick-everyday"
+                      disabled={controlsDisabled}
                       onClick={() =>
                         applyVisualUpdate((prev) => ({
                           ...prev,
@@ -610,7 +615,7 @@ export function WorkroomScheduleModal({
                           weekdays: [1, 2, 3, 4, 5, 6, 0],
                         }))
                       }
-                      className="hover:text-accent-text hover:underline transition"
+                      className="hover:text-accent-text hover:underline disabled:opacity-40 transition"
                     >
                       {t("schedules.visual.quickEveryday")}
                     </button>
@@ -620,6 +625,7 @@ export function WorkroomScheduleModal({
                     <button
                       type="button"
                       data-testid="schedule-weekly-quick-weekends"
+                      disabled={controlsDisabled}
                       onClick={() =>
                         applyVisualUpdate((prev) => ({
                           ...prev,
@@ -627,7 +633,7 @@ export function WorkroomScheduleModal({
                           weekdays: [6, 0],
                         }))
                       }
-                      className="hover:text-accent-text hover:underline transition"
+                      className="hover:text-accent-text hover:underline disabled:opacity-40 transition"
                     >
                       {t("schedules.visual.quickWeekends")}
                     </button>
@@ -663,6 +669,7 @@ export function WorkroomScheduleModal({
                         type="button"
                         data-testid="schedule-monthly-day-dec"
                         aria-label={t("schedules.visual.monthlyDayDecAria")}
+                        disabled={controlsDisabled}
                         onClick={() =>
                           applyVisualUpdate((prev) => ({
                             ...prev,
@@ -670,13 +677,14 @@ export function WorkroomScheduleModal({
                             dayOfMonth: prev.dayOfMonth <= 1 ? 31 : prev.dayOfMonth - 1,
                           }))
                         }
-                        className="h-8 w-8 inline-flex items-center justify-center rounded-lg border border-line bg-surface hover:bg-hover text-fg-secondary hover:text-fg transition"
+                        className="h-8 w-8 inline-flex items-center justify-center rounded-lg border border-line bg-surface hover:bg-hover text-fg-secondary hover:text-fg disabled:opacity-40 transition"
                       >
                         <Minus className="h-3.5 w-3.5" />
                       </button>
                       <select
                         id="schedule-monthly-day-select"
                         data-testid="schedule-monthly-day-select"
+                        disabled={controlsDisabled}
                         value={visualState.dayOfMonth}
                         onChange={(e) =>
                           applyVisualUpdate((prev) => ({
@@ -685,7 +693,7 @@ export function WorkroomScheduleModal({
                             dayOfMonth: Number(e.target.value),
                           }))
                         }
-                        className="min-h-8 rounded-lg border border-line bg-input px-2.5 py-1 text-xs font-medium text-fg tabular-nums focus:outline-none focus:border-accent-line"
+                        className="min-h-8 rounded-lg border border-line bg-input px-2.5 py-1 text-xs font-medium text-fg tabular-nums focus:outline-none focus:border-accent-line disabled:opacity-40"
                       >
                         {DAYS_OF_MONTH.map((d) => (
                           <option key={d} value={d}>
@@ -697,6 +705,7 @@ export function WorkroomScheduleModal({
                         type="button"
                         data-testid="schedule-monthly-day-inc"
                         aria-label={t("schedules.visual.monthlyDayIncAria")}
+                        disabled={controlsDisabled}
                         onClick={() =>
                           applyVisualUpdate((prev) => ({
                             ...prev,
@@ -704,7 +713,7 @@ export function WorkroomScheduleModal({
                             dayOfMonth: prev.dayOfMonth >= 31 ? 1 : prev.dayOfMonth + 1,
                           }))
                         }
-                        className="h-8 w-8 inline-flex items-center justify-center rounded-lg border border-line bg-surface hover:bg-hover text-fg-secondary hover:text-fg transition"
+                        className="h-8 w-8 inline-flex items-center justify-center rounded-lg border border-line bg-surface hover:bg-hover text-fg-secondary hover:text-fg disabled:opacity-40 transition"
                       >
                         <Plus className="h-3.5 w-3.5" />
                       </button>
@@ -748,6 +757,7 @@ export function WorkroomScheduleModal({
                       type="button"
                       data-testid="schedule-interval-unit-minutes"
                       aria-pressed={visualState.intervalUnit === "minutes"}
+                      disabled={controlsDisabled}
                       onClick={() =>
                         applyVisualUpdate((prev) => ({
                           ...prev,
@@ -755,7 +765,7 @@ export function WorkroomScheduleModal({
                           intervalUnit: "minutes",
                         }))
                       }
-                      className={`min-h-7 rounded-md px-2.5 text-[11px] font-medium transition ${
+                      className={`min-h-7 rounded-md px-2.5 text-[11px] font-medium disabled:opacity-40 transition ${
                         visualState.intervalUnit === "minutes"
                           ? "bg-accent text-accent-fg"
                           : "text-fg-secondary hover:text-fg"
@@ -767,6 +777,7 @@ export function WorkroomScheduleModal({
                       type="button"
                       data-testid="schedule-interval-unit-hours"
                       aria-pressed={visualState.intervalUnit === "hours"}
+                      disabled={controlsDisabled}
                       onClick={() =>
                         applyVisualUpdate((prev) => ({
                           ...prev,
@@ -774,7 +785,7 @@ export function WorkroomScheduleModal({
                           intervalUnit: "hours",
                         }))
                       }
-                      className={`min-h-7 rounded-md px-2.5 text-[11px] font-medium transition ${
+                      className={`min-h-7 rounded-md px-2.5 text-[11px] font-medium disabled:opacity-40 transition ${
                         visualState.intervalUnit === "hours"
                           ? "bg-accent text-accent-fg"
                           : "text-fg-secondary hover:text-fg"
@@ -795,6 +806,7 @@ export function WorkroomScheduleModal({
                           type="button"
                           aria-pressed={active}
                           data-testid={`schedule-interval-min-${step}`}
+                          disabled={controlsDisabled}
                           onClick={() =>
                             applyVisualUpdate((prev) => ({
                               ...prev,
@@ -803,7 +815,7 @@ export function WorkroomScheduleModal({
                               intervalMinutes: step,
                             }))
                           }
-                          className={`min-h-9 rounded-lg border text-xs font-medium tabular-nums transition ${
+                          className={`min-h-9 rounded-lg border text-xs font-medium tabular-nums disabled:opacity-40 transition ${
                             active
                               ? "border-accent-line bg-accent-subtle text-accent-text"
                               : "border-line bg-surface text-fg-secondary hover:text-fg hover:bg-hover"
@@ -825,6 +837,7 @@ export function WorkroomScheduleModal({
                             type="button"
                             aria-pressed={active}
                             data-testid={`schedule-interval-hour-${step}`}
+                            disabled={controlsDisabled}
                             onClick={() =>
                               applyVisualUpdate((prev) => ({
                                 ...prev,
@@ -833,7 +846,7 @@ export function WorkroomScheduleModal({
                                 intervalHours: step,
                               }))
                             }
-                            className={`min-h-9 rounded-lg border text-xs font-medium tabular-nums transition ${
+                            className={`min-h-9 rounded-lg border text-xs font-medium tabular-nums disabled:opacity-40 transition ${
                               active
                                 ? "border-accent-line bg-accent-subtle text-accent-text"
                                 : "border-line bg-surface text-fg-secondary hover:text-fg hover:bg-hover"
@@ -858,6 +871,7 @@ export function WorkroomScheduleModal({
                               key={m}
                               type="button"
                               data-testid={`schedule-interval-hour-min-${pad2(m)}`}
+                              disabled={controlsDisabled}
                               onClick={() =>
                                 applyVisualUpdate((prev) => ({
                                   ...prev,
@@ -866,7 +880,7 @@ export function WorkroomScheduleModal({
                                   intervalHourMinute: m,
                                 }))
                               }
-                              className={`min-h-7 rounded-md border px-2 font-mono text-[11px] tabular-nums transition ${
+                              className={`min-h-7 rounded-md border px-2 font-mono text-[11px] tabular-nums disabled:opacity-40 transition ${
                                 active
                                   ? "border-accent-line bg-accent-subtle text-accent-text font-semibold"
                                   : "border-line bg-surface text-fg-secondary hover:text-fg hover:bg-hover"
@@ -879,6 +893,7 @@ export function WorkroomScheduleModal({
                         <select
                           aria-label={t("schedules.visual.intervalHourMinuteCustomAria")}
                           data-testid="schedule-interval-hour-min-select"
+                          disabled={controlsDisabled}
                           value={visualState.intervalHourMinute}
                           onChange={(e) =>
                             applyVisualUpdate((prev) => ({
@@ -888,7 +903,7 @@ export function WorkroomScheduleModal({
                               intervalHourMinute: Number(e.target.value),
                             }))
                           }
-                          className="min-h-7 rounded-md border border-line bg-input px-1.5 font-mono text-[11px] text-fg tabular-nums focus:outline-none focus:border-accent-line"
+                          className="min-h-7 rounded-md border border-line bg-input px-1.5 font-mono text-[11px] text-fg tabular-nums focus:outline-none focus:border-accent-line disabled:opacity-40"
                         >
                           {MINUTES_0_59.map((m) => (
                             <option key={m} value={m}>
@@ -1052,8 +1067,9 @@ export function WorkroomScheduleModal({
                       <button
                         type="button"
                         data-testid="schedule-return-visual-btn"
+                        disabled={controlsDisabled}
                         onClick={() => handleModeChange(visualState.mode)}
-                        className="text-[10.5px] font-medium text-accent-text hover:underline"
+                        className="text-[10.5px] font-medium text-accent-text hover:underline disabled:opacity-40"
                       >
                         {t("schedules.visual.returnToVisualBtn")}
                       </button>
@@ -1063,11 +1079,12 @@ export function WorkroomScheduleModal({
                     id="schedule-cron-input"
                     data-testid="schedule-cron-input"
                     type="text"
+                    disabled={controlsDisabled}
                     value={cronExpr}
                     onChange={(e) => handleCronInputChange(e.target.value)}
                     placeholder="0 9 * * 1-5"
                     spellCheck={false}
-                    className="w-full min-h-9 rounded-lg border border-line bg-input px-3 py-1.5 font-mono text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line"
+                    className="w-full min-h-9 rounded-lg border border-line bg-input px-3 py-1.5 font-mono text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-accent-line disabled:opacity-40"
                   />
                   {usingCustomCron && (
                     <p

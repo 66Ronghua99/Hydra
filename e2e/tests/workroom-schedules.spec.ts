@@ -115,12 +115,44 @@ test.describe("Workroom Scheduled Triggers Visual Picker E2E", () => {
     await expect(page.getByTestId("workroom-schedules-header-badge")).toBeHidden();
 
     // 6. Edit schedule -> verify 03:45 echoes automatically in visual mode (Advanced still collapsed!),
-    //    test Advanced Custom Cron <5m block, then switch to Weekly Weekdays 09:00, re-enable & save.
+    //    AND assert physical wheel scrollTop alignment on initial open AND across Weekly/Monthly switches,
+    //    then test Advanced Custom Cron <5m block, switch to Weekly Weekdays 09:00, re-enable & save.
     await firstItem.locator('[data-testid^="schedule-edit-"]').click();
     const editModal = page.getByTestId("workroom-schedule-modal");
     await expect(editModal).toBeVisible();
     await expect(editModal.getByTestId("schedule-time-readout")).toHaveText("03:45");
     await expect(editModal.getByTestId("schedule-cron-input")).toBeHidden();
+
+    const assertWheelAligned = async (expectedHour: number, expectedMinute: number) => {
+      const hh = expectedHour < 10 ? `0${expectedHour}` : String(expectedHour);
+      const mm = expectedMinute < 10 ? `0${expectedMinute}` : String(expectedMinute);
+      await expect(editModal.getByTestId(`wheel-hour-${hh}`)).toHaveAttribute(
+        "aria-selected",
+        "true"
+      );
+      await expect(editModal.getByTestId(`wheel-minute-${mm}`)).toHaveAttribute(
+        "aria-selected",
+        "true"
+      );
+      const hourScrollTop = await editModal
+        .getByTestId("wheel-hour-list")
+        .evaluate((el) => el.scrollTop);
+      const minuteScrollTop = await editModal
+        .getByTestId("wheel-minute-list")
+        .evaluate((el) => el.scrollTop);
+      expect(Math.abs(hourScrollTop - expectedHour * 32)).toBeLessThanOrEqual(2);
+      expect(Math.abs(minuteScrollTop - expectedMinute * 32)).toBeLessThanOrEqual(2);
+    };
+
+    // Initial mount on edit (03:45) must align immediately without smooth-scroll drift
+    await assertWheelAligned(3, 45);
+    // Switching Daily -> Weekly -> Monthly -> Daily must preserve exact 03:45 wheel scroll alignment
+    await editModal.getByTestId("schedule-mode-weekly").click();
+    await assertWheelAligned(3, 45);
+    await editModal.getByTestId("schedule-mode-monthly").click();
+    await assertWheelAligned(3, 45);
+    await editModal.getByTestId("schedule-mode-daily").click();
+    await assertWheelAligned(3, 45);
 
     // Expand Advanced Custom Cron and verify <5m guard blocks submission
     await editModal.getByTestId("schedule-advanced-cron-toggle").click();

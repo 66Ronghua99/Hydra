@@ -145,6 +145,15 @@ describe("scheduleVisual — bidirectional Cron <-> Visual parser & human summar
     expect(parseCronToVisualState("not a cron").matched).toBe(false);
   });
 
+  it("rejects oversized 10 KiB malicious Cron input immediately without stalling", () => {
+    const malicious = "*/1 ".repeat(2500); // ~10 KiB
+    const t0 = Date.now();
+    const res = parseCronToVisualState(malicious);
+    const elapsedMs = Date.now() - t0;
+    expect(res.matched).toBe(false);
+    expect(elapsedMs).toBeLessThan(100);
+  });
+
   it("compiles all 7 selected weekdays to canonical daily cron", () => {
     const state: VisualScheduleState = {
       ...DEFAULT_VISUAL_SCHEDULE_STATE,

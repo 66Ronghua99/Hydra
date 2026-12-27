@@ -1,11 +1,17 @@
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useLayoutEffect, useRef } from "react";
 import { ChevronDown, ChevronUp } from "lucide-react";
 
 const ITEM_HEIGHT_PX = 32;
 const WHEEL_HEIGHT_PX = ITEM_HEIGHT_PX * 5; // 160px: 2 above + 1 center + 2 below
 const SPACER_HEIGHT_PX = ITEM_HEIGHT_PX * 2; // 64px top & bottom padding
+const LARGE_JUMP_THRESHOLD_PX = ITEM_HEIGHT_PX * 6;
+const INSTANT_GUARD_MS = 180;
+const SMOOTH_GUARD_MS = 600;
 const HOURS = Array.from({ length: 24 }, (_, i) => i);
 const MINUTES = Array.from({ length: 60 }, (_, i) => i);
+
+const useIsomorphicLayoutEffect =
+  typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 function pad2(n: number): string {
   return n < 10 ? `0${n}` : String(n);
@@ -31,17 +37,75 @@ function WheelColumn({
   onChange,
 }: WheelColumnProps) {
   const listRef = useRef<HTMLDivElement | null>(null);
+  const hasMountedRef = useRef<boolean>(false);
   const scrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const programmaticClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const programmaticTargetRef = useRef<number | null>(null);
   const ignoreScrollUntilRef = useRef<number>(0);
   const maxVal = values.length - 1;
 
-  // Keep scroll position aligned whenever `value` changes externally or via click/steppers.
-  useEffect(() => {
+  const clearProgrammaticGuard = () => {
+    programmaticTargetRef.current = null;
+    ignoreScrollUntilRef.current = 0;
+    if (programmaticClearTimerRef.current !== null) {
+      clearTimeout(programmaticClearTimerRef.current);
+      programmaticClearTimerRef.current = null;
+    }
+  };
+
+  const armProgrammaticGuard = (targetTop: number, durationMs: number) => {
+    programmaticTargetRef.current = targetTop;
+    ignoreScrollUntilRef.current = Date.now() + durationMs;
+    if (programmaticClearTimerRef.current !== null) {
+      clearTimeout(programmaticClearTimerRef.current);
+    }
+    programmaticClearTimerRef.current = setTimeout(() => {
+      programmaticClearTimerRef.current = null;
+      const el = listRef.current;
+      if (el && programmaticTargetRef.current !== null) {
+        if (Math.abs(el.scrollTop - programmaticTargetRef.current) > 1) {
+          el.scrollTop = programmaticTargetRef.current;
+        }
+      }
+      programmaticTargetRef.current = null;
+      ignoreScrollUntilRef.current = 0;
+    }, durationMs);
+  };
+
+  // Synchronize scroll position with `value`:
+  // - Initial mount: instant `scrollTop = targetTop` in layout effect (zero smooth-scroll lag).
+  // - Large jumps (> 6 rows): instant `scrollTop = targetTop` to avoid scroll-snap fighting.
+  // - Small steps (<= 6 rows): smooth scroll guarded by `programmaticTargetRef` + `scrollend` + 600ms fallback.
+  useIsomorphicLayoutEffect(() => {
     const el = listRef.current;
-    if (!el) return;
     const targetTop = value * ITEM_HEIGHT_PX;
-    if (Math.abs(el.scrollTop - targetTop) < 1) return;
-    ignoreScrollUntilRef.current = Date.now() + 140;
+    const isInitialMount = !hasMountedRef.current;
+    hasMountedRef.current = true;
+
+    if (scrollTimerRef.current !== null) {
+      clearTimeout(scrollTimerRef.current);
+      scrollTimerRef.current = null;
+    }
+
+    if (!el) return;
+
+    const delta = Math.abs(el.scrollTop - targetTop);
+    if (isInitialMount || delta > LARGE_JUMP_THRESHOLD_PX) {
+      if (delta >= 1) {
+        armProgrammaticGuard(targetTop, INSTANT_GUARD_MS);
+        el.scrollTop = targetTop;
+      } else {
+        clearProgrammaticGuard();
+      }
+      return;
+    }
+
+    if (delta < 1) {
+      clearProgrammaticGuard();
+      return;
+    }
+
+    armProgrammaticGuard(targetTop, SMOOTH_GUARD_MS);
     if (typeof el.scrollTo === "function") {
       try {
         el.scrollTo({ top: targetTop, behavior: "smooth" });
@@ -53,11 +117,33 @@ function WheelColumn({
     }
   }, [value]);
 
+  // Release programmatic guard promptly once browser reports `scrollend` at target.
+  useEffect(() => {
+    const el = listRef.current;
+    if (!el || typeof el.addEventListener !== "function") return;
+    const onScrollEnd = () => {
+      const target = programmaticTargetRef.current;
+      if (target === null) return;
+      if (Math.abs(el.scrollTop - target) <= 2) {
+        if (Math.abs(el.scrollTop - target) >= 0.5) {
+          el.scrollTop = target;
+        }
+        clearProgrammaticGuard();
+      }
+    };
+    el.addEventListener("scrollend", onScrollEnd);
+    return () => {
+      el.removeEventListener("scrollend", onScrollEnd);
+    };
+  }, []);
+
   useEffect(() => {
     return () => {
       if (scrollTimerRef.current !== null) {
         clearTimeout(scrollTimerRef.current);
+        scrollTimerRef.current = null;
       }
+      clearProgrammaticGuard();
     };
   }, []);
 
@@ -70,15 +156,33 @@ function WheelColumn({
 
   const handleScroll = () => {
     if (disabled) return;
-    if (Date.now() < ignoreScrollUntilRef.current) return;
+    const el = listRef.current;
+    if (!el) return;
+
+    const now = Date.now();
+    const progTarget = programmaticTargetRef.current;
+    if (progTarget !== null) {
+      if (Math.abs(el.scrollTop - progTarget) <= 1) {
+        // Arrived at programmatic target; consume this event without writing back.
+        clearProgrammaticGuard();
+        return;
+      }
+      if (now < ignoreScrollUntilRef.current) {
+        return;
+      }
+      clearProgrammaticGuard();
+    } else if (now < ignoreScrollUntilRef.current) {
+      return;
+    }
+
     if (scrollTimerRef.current !== null) {
       clearTimeout(scrollTimerRef.current);
     }
     scrollTimerRef.current = setTimeout(() => {
       scrollTimerRef.current = null;
-      const el = listRef.current;
-      if (!el) return;
-      const idx = Math.min(maxVal, Math.max(0, Math.round(el.scrollTop / ITEM_HEIGHT_PX)));
+      const curEl = listRef.current;
+      if (!curEl || programmaticTargetRef.current !== null) return;
+      const idx = Math.min(maxVal, Math.max(0, Math.round(curEl.scrollTop / ITEM_HEIGHT_PX)));
       if (idx !== value) {
         onChange(idx);
       }

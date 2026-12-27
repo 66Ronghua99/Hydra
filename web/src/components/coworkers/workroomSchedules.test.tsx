@@ -483,6 +483,21 @@ describe("Workroom Schedules UI & Event Flows", () => {
     expect(editBadHtml).toContain('data-testid="schedule-cron-error"');
     expect(editBadHtml).toContain("Minimum interval is 5 minutes");
     expect(editBadHtml).toMatch(/data-testid="schedule-submit-btn"[^>]*disabled=""/);
+
+    // Read-only mode disables frequency tabs and advanced cron input consistently
+    const readonlyHtml = renderToStaticMarkup(
+      <WorkroomScheduleModal
+        open={true}
+        workroom={room}
+        schedule={complexSchedule}
+        writesDisabled={true}
+        onClose={vi.fn()}
+        onSubmitCreate={vi.fn(async () => ({ ok: true }))}
+        onSubmitUpdate={vi.fn(async () => ({ ok: true }))}
+      />
+    );
+    expect(readonlyHtml).toMatch(/data-testid="schedule-mode-daily"[^>]*disabled=""/);
+    expect(readonlyHtml).toMatch(/data-testid="schedule-cron-input"[^>]*disabled=""/);
   });
 
   it("supports interactive visual mode switching, scroll-wheel selection, monthly 31 hint, interval modes, and <5m advanced guard", () => {
