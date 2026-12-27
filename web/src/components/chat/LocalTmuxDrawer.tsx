@@ -1,5 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import type { HydraClient, VaultKeyManager } from "@hydra/protocol";
+import {
+  ActionTmuxSendKeys,
+  ActionTmuxTail,
+  type HydraClient,
+  type VaultKeyManager,
+} from "@hydra/protocol";
 import { useTranslation } from "../../i18n/index.js";
 
 export const TMUX_QUICK_KEYS = ["y", "n", "Enter", "C-c"] as const;
@@ -52,7 +57,7 @@ export function LocalTmuxDrawer({
     const reqId = ++tmuxReqSeqRef.current;
     setTmuxLoading(true);
     try {
-      const resp = await client.rpc<{ output: string }>(machineId, "tmux_tail", {
+      const resp = await client.rpc<{ output: string }>(machineId, ActionTmuxTail, {
         pane_id: paneId,
         lines: 20,
       });
@@ -89,7 +94,7 @@ export function LocalTmuxDrawer({
         pane_id: paneId,
         key,
       });
-      const resp = await client.rpc(machineId, "tmux_send_keys", signed);
+      const resp = await client.rpc(machineId, ActionTmuxSendKeys, signed);
       if (unmountedRef.current) return;
       if (resp.error) {
         onError(`${resp.error.code}: ${resp.error.message}`);

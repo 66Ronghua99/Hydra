@@ -1,4 +1,4 @@
-import type { FileContentResponse, HydraClient } from "@hydra/protocol";
+import { ActionFileRead, type FileContentResponse, type HydraClient } from "@hydra/protocol";
 import {
   isEvictingFileErrorCode,
   runtimeMemoryCache,
@@ -139,7 +139,7 @@ export async function loadViewerFile(params: {
   }
 
   try {
-    const resp = await client.rpc<FileContentResponse>(machineId, "file_read", {
+    const resp = await client.rpc<FileContentResponse>(machineId, ActionFileRead, {
       project_path: projectPath,
       path: filePath,
     });

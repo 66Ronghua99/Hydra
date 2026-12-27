@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import {
   ActionCreateWorkroom,
+  ActionListDirs,
   type CoworkerGroup,
   type CoworkerScopeSummary,
   type CoworkerSummary,
@@ -236,7 +237,7 @@ async function probePathIsGitRepo(
   if (!cleaned) return false;
   try {
     const parent = parentDir(cleaned);
-    const resp = await client.rpc<DirListResponse>(machineId, "list_dirs", {
+    const resp = await client.rpc<DirListResponse>(machineId, ActionListDirs, {
       path: parent,
       show_hidden: true,
     });
@@ -246,7 +247,7 @@ async function probePathIsGitRepo(
       );
       if (match) return Boolean(match.is_git_repo);
     }
-    const selfResp = await client.rpc<DirListResponse>(machineId, "list_dirs", {
+    const selfResp = await client.rpc<DirListResponse>(machineId, ActionListDirs, {
       path: cleaned,
       show_hidden: true,
     });

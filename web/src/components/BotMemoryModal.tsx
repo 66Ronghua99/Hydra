@@ -1,6 +1,12 @@
 import React, { useEffect, useState } from "react";
 import { BookOpen, Save, X } from "lucide-react";
-import type { HydraClient, BotMemoryResponse, VaultKeyManager } from "@hydra/protocol";
+import {
+  ActionGetBotMemory,
+  ActionSaveBotMemory,
+  type BotMemoryResponse,
+  type HydraClient,
+  type VaultKeyManager,
+} from "@hydra/protocol";
 import { useTranslation } from "../i18n/index.js";
 
 interface Props {
@@ -34,7 +40,7 @@ export function BotMemoryModal({
     let alive = true;
     setLoading(true);
     void client
-      .rpc<BotMemoryResponse>(machineId, "get_bot_memory", {
+      .rpc<BotMemoryResponse>(machineId, ActionGetBotMemory, {
         scope_root: scopeRoot,
         bot_id: botId,
       })
@@ -72,7 +78,7 @@ export function BotMemoryModal({
         bot_id: botId,
         content,
       });
-      const resp = await client.rpc<BotMemoryResponse>(machineId, "save_bot_memory", env);
+      const resp = await client.rpc<BotMemoryResponse>(machineId, ActionSaveBotMemory, env);
       if (resp.error) {
         setErr(resp.error.message);
         return;

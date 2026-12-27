@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ActionGetMachineSkillsStatus,
+  ActionSetMachineMode,
   HydraClient,
   VaultKeyManager,
   type MachineSkillsStatusResponse,
@@ -441,7 +443,7 @@ function AppContent({ isDesktop }: { isDesktop: boolean }) {
     if (!authMeta || !activeMachineId || !activeMachine?.online) return;
     let cancelled = false;
     void client
-      .rpc<MachineSkillsStatusResponse>(activeMachineId, "get_machine_skills_status", {})
+      .rpc<MachineSkillsStatusResponse>(activeMachineId, ActionGetMachineSkillsStatus, {})
       .then((resp) => {
         if (cancelled || resp.error || !resp.payload) return;
         setSkillsNeedsUpdateByMachine((prev) => ({
@@ -709,7 +711,7 @@ function AppContent({ isDesktop }: { isDesktop: boolean }) {
       const signed = await vault.signWriteEnvelope(machineId, "set_machine_mode", {
         mode: nextMode,
       });
-      const resp = await client.rpc(machineId, "set_machine_mode", signed);
+      const resp = await client.rpc(machineId, ActionSetMachineMode, signed);
       if (resp.error) {
         setBannerErr(`${resp.error.code}: ${resp.error.message}`);
         return;

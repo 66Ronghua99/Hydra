@@ -1,10 +1,11 @@
 import React, { useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, FolderGit2, Loader2, RotateCcw, X } from "lucide-react";
-import type {
-  HydraClient,
-  CheckpointDiffResponse,
-  ContentMessage,
-  SessionSummary,
+import {
+  ActionCheckpointDiff,
+  type CheckpointDiffResponse,
+  type ContentMessage,
+  type HydraClient,
+  type SessionSummary,
 } from "@hydra/protocol";
 import { translate, useTranslation, type Locale } from "../i18n/index.js";
 import { useTabVisibility } from "../workbench/tabVisibilityContext.js";
@@ -100,7 +101,7 @@ export function RewindSessionModal({
       try {
         const resp = await client.rpc<CheckpointDiffResponse>(
           session.machine_id,
-          "checkpoint_diff",
+          ActionCheckpointDiff,
           {
             agent_type: session.agent_type,
             session_id: session.session_id,

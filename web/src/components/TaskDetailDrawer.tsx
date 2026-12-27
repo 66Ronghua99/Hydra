@@ -18,12 +18,13 @@ import {
   X,
   XCircle,
 } from "lucide-react";
-import type {
-  HydraClient,
-  SessionSummary,
-  TaskDetailResponse,
-  TaskEventItem,
-  VaultKeyManager,
+import {
+  ActionGetTaskDetail,
+  type HydraClient,
+  type SessionSummary,
+  type TaskDetailResponse,
+  type TaskEventItem,
+  type VaultKeyManager,
 } from "@hydra/protocol";
 import {
   formatPermissionVerdict,
@@ -355,7 +356,7 @@ export function TaskDetailDrawer({
     setLoading(true);
     setErr("");
     try {
-      const resp = await client.rpc<TaskDetailResponse>(machineId, "get_task_detail", {
+      const resp = await client.rpc<TaskDetailResponse>(machineId, ActionGetTaskDetail, {
         task_id: taskId,
       });
       if (seq !== reqSeqRef.current) return;

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActionListTaskGroups,
+  ActionListTasks,
   type HydraClient,
   type ListTaskGroupsResponse,
   type ListTasksResponse,
@@ -150,7 +151,7 @@ export function useTaskNotifications(
       needsYouReqSeqRef.current[machineId] = seq;
       try {
         const [tResp, tgResp] = await Promise.all([
-          client.rpc<ListTasksResponse>(machineId, "list_tasks", {
+          client.rpc<ListTasksResponse>(machineId, ActionListTasks, {
             scope: "all",
             status: "needs_you",
             limit: 1,

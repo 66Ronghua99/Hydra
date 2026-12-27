@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { RefreshCw } from "lucide-react";
-import type { HydraClient, GitDiffResponse } from "@hydra/protocol";
+import { ActionGitDiff, type GitDiffResponse, type HydraClient } from "@hydra/protocol";
 import { shortenPath } from "../views/sorting.js";
 import { useTranslation } from "../i18n/index.js";
 import { useTabVisibility } from "../workbench/tabVisibilityContext.js";
@@ -80,7 +80,7 @@ export function GitDiffContent({ client, machineId, projectPath }: Props) {
     setLoading(true);
     setErr("");
     try {
-      const resp = await client.rpc<GitDiffResponse>(machineId, "git_diff", {
+      const resp = await client.rpc<GitDiffResponse>(machineId, ActionGitDiff, {
         project_path: projectPath,
       });
       if (reqId !== reqSeqRef.current) return;

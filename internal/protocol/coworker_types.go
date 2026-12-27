@@ -25,7 +25,7 @@ type CoworkerSummary struct {
 	Runtime         CoworkerRuntimeSpec     `json:"runtime"`
 	Permissions     CoworkerPermissionsSpec `json:"permissions"`
 	Skills          []string                `json:"skills,omitempty"`
-	TrustStatus     string                  `json:"trust_status"` // "trusted" | "untrusted" | "modified"
+	TrustStatus     string                  `json:"trust_status" tstype:"'trusted' | 'untrusted' | 'modified'"` // "trusted" | "untrusted" | "modified"
 	ConfigHash      string                  `json:"config_hash"`
 	SoulPreview             string                  `json:"soul_preview,omitempty"`
 	ValidationError         string                  `json:"validation_error,omitempty"`
@@ -69,9 +69,9 @@ type WorkroomWorkspaceMount struct {
 	ID          string               `json:"id"`
 	Path        string               `json:"path"`
 	Label       string               `json:"label,omitempty"`
-	Access      string               `json:"access"` // "rw" | "ro"
+	Access      string               `json:"access" tstype:"'rw' | 'ro'"` // "rw" | "ro"
 	IsPrimary   bool                 `json:"is_primary,omitempty"`
-	GitWorktree *WorkroomGitWorktree `json:"git_worktree,omitempty"`
+	GitWorktree *WorkroomGitWorktree `json:"git_worktree,omitempty" tstype:"WorkroomGitWorktree | null"`
 }
 
 // WorkroomMemberSession records a historical or active CLI session bound to a Workroom member.
@@ -107,10 +107,10 @@ type WorkroomMember struct {
 	RoleTag               string                       `json:"role_tag,omitempty"` // "lead" | "sub_lead" | "assistant" | "member"
 	ReportsTo             string                       `json:"reports_to,omitempty"`
 	RoomMandate           string                       `json:"room_mandate,omitempty"`
-	WorkspaceAccess       map[string]string            `json:"workspace_access,omitempty"`
+	WorkspaceAccess       map[string]string            `json:"workspace_access,omitempty" tstype:"{ [key: string]: 'rw' | 'ro' }"`
 	SessionAgentType      string                       `json:"session_agent_type,omitempty"`
 	SessionID             string                       `json:"session_id,omitempty"`
-	Status                string                       `json:"status"` // "idle" | "running" | "waiting_input" | "error"
+	Status                string                       `json:"status" tstype:"'idle' | 'running' | 'waiting_input' | 'error'"` // "idle" | "running" | "waiting_input" | "error"
 	LastError             string                       `json:"last_error,omitempty"`
 	ConsecutiveFailures   int                          `json:"consecutive_failures,omitempty"`
 	LastReadMsgID         int64                        `json:"last_read_msg_id"`
@@ -130,8 +130,8 @@ type WorkroomSummary struct {
 	Goal                      string                       `json:"goal,omitempty"`
 	Charter                   string                       `json:"charter,omitempty"`
 	RosterRev                 int64                        `json:"roster_rev,omitempty"`
-	Status                    string                       `json:"status"`       // "active" | "paused" | "completed" | "archived"
-	PauseReason               string                       `json:"pause_reason"` // "" | "owner_paused" | "hard_fuse" | "needs_owner" | "readonly_mode"
+	Status                    string                       `json:"status" tstype:"'active' | 'paused' | 'completed' | 'archived'"`       // "active" | "paused" | "completed" | "archived"
+	PauseReason               string                       `json:"pause_reason" tstype:"'' | 'owner_paused' | 'hard_fuse' | 'needs_owner' | 'readonly_mode'"` // "" | "owner_paused" | "hard_fuse" | "needs_owner" | "readonly_mode"
 	LeadCoworkerID            string                       `json:"lead_coworker_id,omitempty"`
 	Workspaces                []WorkroomWorkspaceMount     `json:"workspaces"`
 	LinkedGroups              []WorkroomLinkedGroupSummary `json:"linked_groups,omitempty"`
@@ -182,7 +182,7 @@ type WorkroomMessage struct {
 	Kind        string               `json:"kind"` // "message" | "handoff" | "escalation" | "completion" | "context_refresh" | "system_notice" | "fallback_reply"
 	RefMsgID    int64                `json:"ref_msg_id,omitempty"`
 	BodyMD      string               `json:"body_md"`
-	Attachments []PromptAttachment   `json:"attachments,omitempty"`
+	Attachments []PromptAttachment   `json:"attachments,omitempty" tstype:"Array<PromptImageAttachment | PromptProjectFileAttachment>"`
 	Meta        *WorkroomMessageMeta `json:"meta,omitempty"`
 	CreatedAt   int64                `json:"created_at"`
 }
@@ -382,7 +382,7 @@ type DismissCoworkerDraftResponse struct {
 type WorkroomMemberInviteSpec struct {
 	CoworkerID      string            `json:"coworker_id"`
 	ScopeRoot       string            `json:"scope_root,omitempty"`
-	WorkspaceAccess map[string]string `json:"workspace_access,omitempty"`
+	WorkspaceAccess map[string]string `json:"workspace_access,omitempty" tstype:"{ [key: string]: 'rw' | 'ro' }"`
 	RoleTag         string            `json:"role_tag,omitempty"`
 	ReportsTo       string            `json:"reports_to,omitempty"`
 	RoomMandate     string            `json:"room_mandate,omitempty"`
@@ -437,7 +437,7 @@ type PostWorkroomMessageRequest struct {
 	Kind        string             `json:"kind,omitempty"`
 	RefMsgID    int64              `json:"ref_msg_id,omitempty"`
 	BodyMD      string             `json:"body_md"`
-	Attachments []PromptAttachment `json:"attachments,omitempty"`
+	Attachments []PromptAttachment `json:"attachments,omitempty" tstype:"Array<PromptImageAttachment | PromptProjectFileAttachment>"`
 }
 
 // PostWorkroomMessageResponse returns the persisted message and updated Workroom summary.
@@ -511,7 +511,7 @@ type InviteWorkroomMemberRequest struct {
 	RoomID          string            `json:"room_id"`
 	CoworkerID      string            `json:"coworker_id"`
 	ScopeRoot       string            `json:"scope_root,omitempty"`
-	WorkspaceAccess map[string]string `json:"workspace_access,omitempty"`
+	WorkspaceAccess map[string]string `json:"workspace_access,omitempty" tstype:"{ [key: string]: 'rw' | 'ro' }"`
 	RoleTag         string            `json:"role_tag,omitempty"`
 	ReportsTo       string            `json:"reports_to,omitempty"`
 	RoomMandate     string            `json:"room_mandate,omitempty"`

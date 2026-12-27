@@ -6,16 +6,19 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 cd "${ROOT_DIR}"
 
-echo "==> [1/5] Go native architecture & ratchet tests (internal/archtest)"
+echo "==> [1/6] Go native architecture & ratchet tests (internal/archtest)"
 HYDRA_NO_SERVICE_CTL=1 go test ./internal/archtest/...
 
-echo "==> [2/5] TypeScript dead-code & unused-export check (knip)"
+echo "==> [2/6] Protocol schema codegen drift check (tygo)"
+bash scripts/gen-protocol.sh --check
+
+echo "==> [3/6] TypeScript dead-code & unused-export check (knip)"
 pnpm exec knip
 
-echo "==> [3/5] TypeScript module boundary & cycle check (dependency-cruiser)"
+echo "==> [4/6] TypeScript module boundary & cycle check (dependency-cruiser)"
 pnpm exec depcruise --config .dependency-cruiser.cjs packages/protocol-ts/src web/src
 
-echo "==> [4/5] Raw string-literal .rpc() ratchet guard (TODO(R1.1): burn down to 0)"
+echo "==> [5/6] Raw string-literal .rpc() ratchet guard (remaining R1.2 files only)"
 python3 - <<'PYEOF'
 import os
 import re
@@ -24,31 +27,9 @@ import sys
 # Grandfathered production TS files still calling client.rpc(..., "literal").
 # Ratchet rule: counts may only shrink; zero new files or additional literal calls allowed.
 RATCHET = {
-    "web/src/App.tsx": 2,
-    "web/src/components/BotMemoryModal.tsx": 2,
-    "web/src/components/DirectoryPicker.tsx": 2,
-    "web/src/components/FileMentionPopover.tsx": 1,
     "web/src/components/FileViewerContent.tsx": 2,
     "web/src/components/FileViewerModal.tsx": 3,
-    "web/src/components/GitDiffContent.tsx": 1,
-    "web/src/components/GitDiffModal.tsx": 1,
-    "web/src/components/NewSessionModal.tsx": 3,
-    "web/src/components/NewTaskModal.tsx": 1,
-    "web/src/components/RewindSessionModal.tsx": 1,
     "web/src/components/RightFileTreeSidebar.tsx": 1,
-    "web/src/components/TaskDetailDrawer.tsx": 1,
-    "web/src/components/chat/LocalTmuxDrawer.tsx": 2,
-    "web/src/components/chat/useSessionActions.ts": 10,
-    "web/src/components/chat/useSessionLiveSync.ts": 3,
-    "web/src/components/coworkers/FeedFilePickerPopover.tsx": 1,
-    "web/src/components/coworkers/NewWorkroomModal.tsx": 2,
-    "web/src/components/coworkers/useCoworkerCliCatalog.ts": 1,
-    "web/src/components/tasks/useTasksData.ts": 4,
-    "web/src/components/useMachineSkillsState.ts": 1,
-    "web/src/hooks/useFleetSync.ts": 1,
-    "web/src/hooks/useTaskNotifications.ts": 1,
-    "web/src/utils/loadViewerFile.ts": 1,
-    "web/src/utils/resolveProjectFileLink.ts": 1,
 }
 
 rpc_call_re = re.compile(r'\.rpc\s*(?:<|(?=\())')
@@ -201,7 +182,7 @@ if violations:
 print(f"OK: raw string-literal .rpc() within ratchet ({total_calls} calls across {total_files} grandfathered files)")
 PYEOF
 
-echo "==> [5/5] E2E waitForTimeout telemetry report"
+echo "==> [6/6] E2E waitForTimeout telemetry report"
 python3 - <<'PYEOF'
 import os
 

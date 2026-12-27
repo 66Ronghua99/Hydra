@@ -1,6 +1,11 @@
 import React, { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { FileCode2, FileText, Loader2 } from "lucide-react";
-import type { HydraClient, FileSearchResponse, FileTreeEntry } from "@hydra/protocol";
+import {
+  ActionFileSearch,
+  type FileSearchResponse,
+  type FileTreeEntry,
+  type HydraClient,
+} from "@hydra/protocol";
 import { hasModifierKey } from "../utils/composerKeyboard.js";
 import { formatAttachmentBytes } from "../utils/imageAttachment.js";
 import { useTranslation } from "../i18n/index.js";
@@ -81,7 +86,7 @@ export const FileMentionPopover = forwardRef<FileMentionPopoverHandle, Props>(
       const timer = setTimeout(() => {
         void (async () => {
           try {
-            const resp = await client.rpc<FileSearchResponse>(machineId, "file_search", {
+            const resp = await client.rpc<FileSearchResponse>(machineId, ActionFileSearch, {
               project_path: projectPath,
               query,
               limit: 20,

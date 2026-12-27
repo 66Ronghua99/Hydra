@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import {
   ActionCreateProjectDir,
+  ActionListDirs,
   type CreateProjectDirResponse,
   type DirEntry,
   type DirListResponse,
@@ -177,14 +178,14 @@ export function DirectoryPicker({
       setLoading(true);
       setErr("");
       try {
-        const resp = await client.rpc<DirListResponse>(machineId, "list_dirs", {
+        const resp = await client.rpc<DirListResponse>(machineId, ActionListDirs, {
           path: targetPath,
           show_hidden: hidden,
         });
         if (reqSeqRef.current !== reqID) return;
         if (resp.error) {
           if (fallbackToDefault && targetPath !== "") {
-            const fallbackResp = await client.rpc<DirListResponse>(machineId, "list_dirs", {
+            const fallbackResp = await client.rpc<DirListResponse>(machineId, ActionListDirs, {
               path: "",
               show_hidden: hidden,
             });

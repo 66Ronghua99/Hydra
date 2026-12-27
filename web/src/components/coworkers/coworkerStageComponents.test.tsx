@@ -54,7 +54,7 @@ function makeMember(overrides: Partial<WorkroomMember> = {}): WorkroomMember {
     last_active_at: 1700000500,
     sessions: [
       {
-        id: 1,
+        id: "1",
         session_agent_type: "agy",
         session_id: "sess-old-0",
         handoff_summary: "Completed API migration",
@@ -62,7 +62,7 @@ function makeMember(overrides: Partial<WorkroomMember> = {}): WorkroomMember {
         ended_at: 1700000000,
       },
       {
-        id: 2,
+        id: "2",
         session_agent_type: "agy",
         session_id: "sess-live-1",
         started_at: 1700000000,

@@ -308,7 +308,7 @@ type MachineInfo struct {
 	Name       string `json:"name"`
 	OS         string `json:"os"`
 	Arch       string `json:"arch,omitempty"`
-	Mode       string `json:"mode,omitempty"`
+	Mode       string `json:"mode,omitempty" tstype:"'control' | 'readonly'"`
 	Version    string `json:"version,omitempty"`
 	Channel    string `json:"channel,omitempty"`
 	Commit     string `json:"commit,omitempty"`
@@ -326,7 +326,7 @@ type SessionSummary struct {
 	SessionID               string `json:"session_id"`
 	Title                   string `json:"title"`
 	Status                  string `json:"status"`
-	ControlMode             string `json:"control_mode"`
+	ControlMode             string `json:"control_mode" tstype:"'native' | 'managed' | 'local_tmux' | 'local_readonly'"`
 	ExternalSource          string `json:"external_source,omitempty"`
 	PaneID                  string `json:"pane_id,omitempty"`
 	PermissionMode          string `json:"permission_mode,omitempty"`
@@ -516,7 +516,7 @@ type SessionLiveState struct {
 }
 
 type InteractionRequestedEvent struct {
-	PendingInteraction
+	PendingInteraction `tstype:",extends"`
 	MachineName  string `json:"machine_name,omitempty"`
 	ProjectName  string `json:"project_name,omitempty"`
 	SessionTitle string `json:"session_title,omitempty"`

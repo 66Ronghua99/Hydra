@@ -1,9 +1,17 @@
 import type React from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  ActionAbortSession,
   ActionCancelQueuedPrompt,
+  ActionForkSession,
   ActionInsertQueuedPrompt,
   ActionRenameSession,
+  ActionRespondInteraction,
+  ActionRewindSession,
+  ActionSendPrompt,
+  ActionSetSessionConfig,
+  ActionSetWatch,
+  ActionTakeoverNative,
   type ContentMessage,
   type ForkSessionResponse,
   type HydraClient,
@@ -342,7 +350,7 @@ export function useSessionActions({
     setWatchBusy(true);
     setErr("");
     try {
-      const resp = await client.rpc(session.machine_id, "set_watch", {
+      const resp = await client.rpc(session.machine_id, ActionSetWatch, {
         agent: session.agent_type,
         session_id: session.session_id,
         watched: !session.watched,
@@ -399,7 +407,7 @@ export function useSessionActions({
       );
       const resp = await client.rpc<SessionConfigState>(
         session.machine_id,
-        "set_session_config",
+        ActionSetSessionConfig,
         signed
       );
       if (unmountedRef.current) return false;
@@ -443,7 +451,7 @@ export function useSessionActions({
       });
       const resp = await client.rpc<SessionSummary>(
         session.machine_id,
-        "takeover_native",
+        ActionTakeoverNative,
         signed
       );
       if (unmountedRef.current || activeSessionKeyRef.current !== startedSessionKey) {
@@ -489,7 +497,7 @@ export function useSessionActions({
         "respond_interaction",
         payload
       );
-      const resp = await client.rpc(session.machine_id, "respond_interaction", signed);
+      const resp = await client.rpc(session.machine_id, ActionRespondInteraction, signed);
       if (resp.error) {
         setErr(`${resp.error.code}: ${resp.error.message}`);
       } else {
@@ -667,7 +675,7 @@ export function useSessionActions({
         payload.permission_mode = liveConfig.permission_mode;
       }
       const signed = await vault.signWriteEnvelope(session.machine_id, "send_prompt", payload);
-      const resp = await client.rpc<SendPromptResponse>(session.machine_id, "send_prompt", signed);
+      const resp = await client.rpc<SendPromptResponse>(session.machine_id, ActionSendPrompt, signed);
       if (unmountedRef.current || activeSessionKeyRef.current !== sentSessionKey) {
         if (!resp.payload?.queued) {
           onSessionChanged();
@@ -819,7 +827,7 @@ export function useSessionActions({
       });
       const resp = await client.rpc<RewindSessionResponse>(
         session.machine_id,
-        "rewind_session",
+        ActionRewindSession,
         signed
       );
       if (resp.error) {
@@ -873,7 +881,7 @@ export function useSessionActions({
       });
       const resp = await client.rpc<RewindSessionResponse>(
         session.machine_id,
-        "rewind_session",
+        ActionRewindSession,
         signed
       );
       if (resp.error) {
@@ -910,7 +918,7 @@ export function useSessionActions({
       });
       const resp = await client.rpc<RewindSessionResponse>(
         session.machine_id,
-        "rewind_session",
+        ActionRewindSession,
         signed
       );
       if (resp.error) {
@@ -944,7 +952,7 @@ export function useSessionActions({
       const signed = await vault.signWriteEnvelope(session.machine_id, "fork_session", payload);
       const resp = await client.rpc<ForkSessionResponse>(
         session.machine_id,
-        "fork_session",
+        ActionForkSession,
         signed
       );
       if (unmountedRef.current || activeSessionKeyRef.current !== startedSessionKey) {
@@ -1003,7 +1011,7 @@ export function useSessionActions({
         agent: session.agent_type,
         session_id: session.session_id,
       });
-      const resp = await client.rpc(session.machine_id, "abort_session", signed);
+      const resp = await client.rpc(session.machine_id, ActionAbortSession, signed);
       if (
         unmountedRef.current ||
         activeSessionKeyRef.current !== startedSessionKey ||
