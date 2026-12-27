@@ -1,5 +1,14 @@
-import React, { useId } from "react";
-import { ArrowUp, AtSign, History, ImagePlus, Loader2, RotateCcw, Slash } from "lucide-react";
+import React, { useEffect, useId, useRef, useState } from "react";
+import {
+  ArrowUp,
+  AtSign,
+  History,
+  ImagePlus,
+  Loader2,
+  Plus,
+  RotateCcw,
+  Slash,
+} from "lucide-react";
 import type {
   FileTreeEntry,
   HydraClient,
@@ -25,6 +34,10 @@ import {
   type SlashSelectMode,
 } from "../SlashCommandPopover.js";
 import { Tooltip } from "../Tooltip.js";
+import { MobileBottomSheet } from "../mobile/MobileBottomSheet.js";
+import { useIsCompactMobile } from "../mobile/useIsMobile.js";
+import { useMobileKeyboard } from "../mobile/useMobileKeyboard.js";
+import { useTabVisibility } from "../../workbench/tabVisibilityContext.js";
 import { useTranslation } from "../../i18n/index.js";
 import type { useChatComposerKeyboard } from "../../utils/composerKeyboard.js";
 import type { ActiveFileMention } from "../../utils/fileMention.js";
@@ -50,8 +63,59 @@ function useSafeSessionImageInputId(): string {
   }
 }
 
+function useSafeCompactMobile(): boolean {
+  try {
+    return useIsCompactMobile();
+  } catch {
+    return false;
+  }
+}
+
+function useSafeMobileKeyboard(): { isKeyboardOpen: boolean; viewportHeight: number } {
+  try {
+    return useMobileKeyboard();
+  } catch {
+    return { isKeyboardOpen: false, viewportHeight: 0 };
+  }
+}
+
+function useSafeBooleanState(
+  initial: boolean
+): [boolean, React.Dispatch<React.SetStateAction<boolean>>] {
+  try {
+    return useState<boolean>(initial);
+  } catch {
+    return [initial, () => {}];
+  }
+}
+
+function useSafeTabVisibility(): boolean {
+  try {
+    return useTabVisibility();
+  } catch {
+    return true;
+  }
+}
+
+function useSafeRef<T>(initial: T): React.MutableRefObject<T> {
+  try {
+    return useRef<T>(initial);
+  } catch {
+    return { current: initial };
+  }
+}
+
+function useSafeEffect(effect: React.EffectCallback, deps?: React.DependencyList): void {
+  try {
+    useEffect(effect, deps);
+  } catch {
+    // Graceful no-op when invoked outside a React render dispatcher in direct-call tests.
+  }
+}
+
 export interface SessionChatComposerDockProps {
   client: HydraClient;
+  sessionKey?: string;
   machineId: string;
   projectPath: string;
   controlMode: SessionSummary["control_mode"];
@@ -107,6 +171,8 @@ export interface SessionChatComposerDockProps {
   composerPlaceholder?: string;
   composerQueue: ReturnType<typeof getComposerQueuePresentation>;
   composerKeyboard: ReturnType<typeof useChatComposerKeyboard>;
+  forceMobile?: boolean;
+  initialActionsSheetOpen?: boolean;
   imageInputRef: React.RefObject<HTMLInputElement | null>;
   textareaRef: React.RefObject<HTMLTextAreaElement | null>;
   mentionPopoverRef: React.RefObject<FileMentionPopoverHandle | null>;
@@ -142,6 +208,7 @@ export interface SessionChatComposerDockProps {
 
 export function SessionChatComposerDock({
   client,
+  sessionKey,
   machineId,
   projectPath,
   controlMode,
@@ -197,6 +264,8 @@ export function SessionChatComposerDock({
   composerPlaceholder,
   composerQueue,
   composerKeyboard,
+  forceMobile,
+  initialActionsSheetOpen = false,
   imageInputRef,
   textareaRef,
   mentionPopoverRef,
@@ -232,6 +301,30 @@ export function SessionChatComposerDock({
   const { t } = useTranslation();
 
   const imageInputId = useSafeSessionImageInputId();
+  const detectedCompactMobile = useSafeCompactMobile();
+  const isMobile = forceMobile ?? detectedCompactMobile;
+  const { isKeyboardOpen } = useSafeMobileKeyboard();
+  const isTabVisible = useSafeTabVisibility();
+  const [actionsSheetOpen, setActionsSheetOpen] = useSafeBooleanState(initialActionsSheetOpen);
+
+  const shouldSuppressActionsSheet =
+    !isTabVisible || Boolean(composerDisabled) || pendingInteractions.length > 0;
+  const targetKey = `${machineId}::${sessionKey ?? ""}`;
+  const prevTargetKeyRef = useSafeRef<string>(targetKey);
+
+  useSafeEffect(() => {
+    if (shouldSuppressActionsSheet) {
+      setActionsSheetOpen(false);
+    }
+  }, [shouldSuppressActionsSheet]);
+
+  useSafeEffect(() => {
+    if (prevTargetKeyRef.current !== targetKey) {
+      prevTargetKeyRef.current = targetKey;
+      setActionsSheetOpen(false);
+    }
+  }, [targetKey]);
+
   const imageAttachDisabled =
     !supportsImages ||
     attachmentsDisabled ||
@@ -240,11 +333,32 @@ export function SessionChatComposerDock({
     pendingInteractions.length > 0 ||
     attachedImages.length >= MAX_PROMPT_IMAGES;
 
+  const fileAttachDisabled =
+    !supportsFileContext ||
+    attachmentsDisabled ||
+    sending ||
+    pendingInteractions.length > 0 ||
+    attachedFiles.length >= MAX_PROMPT_FILES;
+
+  const slashDisabled =
+    !supportsSlashCommands ||
+    Boolean(composerDisabled) ||
+    sending ||
+    pendingInteractions.length > 0;
+
+  const resolvedPlaceholder =
+    pendingInteractions.length > 0
+      ? composerQueue.placeholder
+      : composerPlaceholder ??
+        (isMobile ? t("chat.composer.mobilePlaceholder") : composerQueue.placeholder);
+
   return (
     <div
-      className={`shrink-0 border-t border-line-subtle bg-surface-subtle px-3 pt-2 safe-pb transition ${
-        dragActive ? "ring-2 ring-inset ring-accent bg-accent-subtle" : ""
-      }`}
+      className={`shrink-0 border-t border-line-subtle bg-surface-subtle transition ${
+        isMobile
+          ? `px-2.5 pt-1.5 ${isKeyboardOpen ? "pb-1.5" : "safe-pb"}`
+          : "px-3 pt-2 safe-pb"
+      } ${dragActive ? "ring-2 ring-inset ring-accent bg-accent-subtle" : ""}`}
       onDragOver={(e) => {
         if (
           sending ||
@@ -283,7 +397,7 @@ export function SessionChatComposerDock({
         }
       }}
     >
-      <div className="max-w-3xl mx-auto space-y-2">
+      <div className={`max-w-3xl mx-auto ${isMobile ? "space-y-1.5" : "space-y-2"}`}>
         {err && (
           <div
             role="alert"
@@ -385,7 +499,7 @@ export function SessionChatComposerDock({
           onCancel={onCancelQueuedPrompt}
         />
 
-        {ctrlNotice && (
+        {ctrlNotice && !(isMobile && isKeyboardOpen) && (
           <div
             role="status"
             data-testid="session-control-notice"
@@ -407,9 +521,13 @@ export function SessionChatComposerDock({
           controlMode={controlMode}
           agentType={agentType}
           paneId={paneId}
+          sessionKey={sessionKey}
+          machineId={machineId}
           config={liveConfig}
           busy={configBusy || sending}
+          writesDisabled={queueActionsDisabled || Boolean(composerDisabled)}
           takeoverBusy={takeoverBusy}
+          forceMobile={forceMobile}
           onUpdateConfig={onUpdateConfig}
           onTakeoverNative={onTakeoverNative}
         />
@@ -418,12 +536,14 @@ export function SessionChatComposerDock({
           images={attachedImages}
           files={attachedFiles}
           disabled={sending}
+          compact={isMobile}
           onRemoveImage={onRemoveImage}
           onRemoveFile={onRemoveFile}
         />
 
         <input
           id={imageInputId}
+          data-testid="session-image-input"
           ref={imageInputRef}
           type="file"
           accept={ALLOWED_IMAGE_MIMES.join(",")}
@@ -434,6 +554,7 @@ export function SessionChatComposerDock({
           className="sr-only"
           onChange={(e) => {
             if (e.target.files && e.target.files.length > 0) {
+              setActionsSheetOpen(false);
               onAddImageFiles(e.target.files);
             }
             e.target.value = "";
@@ -463,103 +584,113 @@ export function SessionChatComposerDock({
               onClose={onCloseMention}
             />
           )}
-          <Tooltip
-            content={
-              !supportsSlashCommands
-                ? !isNativeControl
-                  ? t("chat.view.slashRequiresNative")
-                  : t("chat.view.noSlashReported")
-                : allowDollarSkill && isNativeControl
-                  ? t("chat.view.slashAndDollarTitle")
-                  : t("chat.view.slashTitle")
-            }
-            side="top"
-          >
+          {isMobile ? (
             <button
               type="button"
-              disabled={
-                !supportsSlashCommands ||
-                Boolean(composerDisabled) ||
-                sending ||
-                pendingInteractions.length > 0
-              }
-              onClick={onTriggerSlashMenu}
-              aria-label={t("chat.view.slashAria")}
-              className="h-11 w-8 sm:w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface hover:bg-hover text-fg-muted hover:text-fg disabled:opacity-40 transition"
-            >
-              <Slash className="h-4 w-4" />
-            </button>
-          </Tooltip>
-          <Tooltip
-            content={
-              !isNativeControl
-                ? t("chat.view.imageRequiresNative")
-                : !supportsImages
-                  ? t("chat.view.imageUnsupported")
-                  : t("chat.view.attachImageCount", {
-                      count: attachedImages.length,
-                      max: MAX_PROMPT_IMAGES,
-                    })
-            }
-            side="top"
-          >
-            <label
-              htmlFor={imageAttachDisabled ? undefined : imageInputId}
-              role="button"
-              tabIndex={imageAttachDisabled ? -1 : 0}
-              aria-disabled={imageAttachDisabled || undefined}
-              aria-label={t("chat.view.attachImageAria")}
-              onClick={(e) => {
-                if (imageAttachDisabled) e.preventDefault();
-              }}
-              onKeyDown={(e) => {
-                if (!imageAttachDisabled && (e.key === "Enter" || e.key === " ")) {
-                  e.preventDefault();
-                  imageInputRef.current?.click();
-                }
-              }}
-              className={`h-11 w-8 sm:w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface text-fg-muted transition ${
-                imageAttachDisabled
-                  ? "opacity-40 cursor-not-allowed"
-                  : "cursor-pointer hover:bg-hover hover:text-fg"
-              }`}
+              data-testid="mobile-session-plus-btn"
+              disabled={Boolean(composerDisabled) || sending || pendingInteractions.length > 0}
+              onClick={() => setActionsSheetOpen(true)}
+              aria-label={t("chat.composer.mobileMoreActionsAria")}
+              className="h-10 w-10 shrink-0 inline-flex items-center justify-center rounded-full border border-line bg-surface hover:bg-hover text-fg-secondary hover:text-fg disabled:opacity-40 transition"
             >
               {processingImages ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
               ) : (
-                <ImagePlus className="h-4 w-4" />
+                <Plus className="h-4.5 w-4.5" />
               )}
-            </label>
-          </Tooltip>
-          <Tooltip
-            content={
-              !supportsFileContext
-                ? t("chat.view.fileRequiresNative")
-                : t("chat.view.mentionFileCount", {
-                    count: attachedFiles.length,
-                    max: MAX_PROMPT_FILES,
-                  })
-            }
-            side="top"
-          >
-            <button
-              type="button"
-              disabled={
-                !supportsFileContext ||
-                attachmentsDisabled ||
-                sending ||
-                pendingInteractions.length > 0 ||
-                attachedFiles.length >= MAX_PROMPT_FILES
-              }
-              onClick={onTriggerAtMention}
-              aria-label={t("chat.view.attachFileAria")}
-              className="h-11 w-8 sm:w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface hover:bg-hover text-fg-muted hover:text-fg disabled:opacity-40 transition"
-            >
-              <AtSign className="h-4 w-4" />
             </button>
-          </Tooltip>
+          ) : (
+            <>
+              <Tooltip
+                content={
+                  !supportsSlashCommands
+                    ? !isNativeControl
+                      ? t("chat.view.slashRequiresNative")
+                      : t("chat.view.noSlashReported")
+                    : allowDollarSkill && isNativeControl
+                      ? t("chat.view.slashAndDollarTitle")
+                      : t("chat.view.slashTitle")
+                }
+                side="top"
+              >
+                <button
+                  type="button"
+                  disabled={slashDisabled}
+                  onClick={onTriggerSlashMenu}
+                  aria-label={t("chat.view.slashAria")}
+                  className="h-11 w-8 sm:w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface hover:bg-hover text-fg-muted hover:text-fg disabled:opacity-40 transition"
+                >
+                  <Slash className="h-4 w-4" />
+                </button>
+              </Tooltip>
+              <Tooltip
+                content={
+                  !isNativeControl
+                    ? t("chat.view.imageRequiresNative")
+                    : !supportsImages
+                      ? t("chat.view.imageUnsupported")
+                      : t("chat.view.attachImageCount", {
+                          count: attachedImages.length,
+                          max: MAX_PROMPT_IMAGES,
+                        })
+                }
+                side="top"
+              >
+                <label
+                  htmlFor={imageAttachDisabled ? undefined : imageInputId}
+                  role="button"
+                  tabIndex={imageAttachDisabled ? -1 : 0}
+                  aria-disabled={imageAttachDisabled || undefined}
+                  aria-label={t("chat.view.attachImageAria")}
+                  onClick={(e) => {
+                    if (imageAttachDisabled) e.preventDefault();
+                  }}
+                  onKeyDown={(e) => {
+                    if (!imageAttachDisabled && (e.key === "Enter" || e.key === " ")) {
+                      e.preventDefault();
+                      imageInputRef.current?.click();
+                    }
+                  }}
+                  className={`h-11 w-8 sm:w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface text-fg-muted transition ${
+                    imageAttachDisabled
+                      ? "opacity-40 cursor-not-allowed"
+                      : "cursor-pointer hover:bg-hover hover:text-fg"
+                  }`}
+                >
+                  {processingImages ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <ImagePlus className="h-4 w-4" />
+                  )}
+                </label>
+              </Tooltip>
+              <Tooltip
+                content={
+                  !supportsFileContext
+                    ? t("chat.view.fileRequiresNative")
+                    : t("chat.view.mentionFileCount", {
+                        count: attachedFiles.length,
+                        max: MAX_PROMPT_FILES,
+                      })
+                }
+                side="top"
+              >
+                <button
+                  type="button"
+                  disabled={fileAttachDisabled}
+                  onClick={onTriggerAtMention}
+                  aria-label={t("chat.view.attachFileAria")}
+                  className="h-11 w-8 sm:w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface hover:bg-hover text-fg-muted hover:text-fg disabled:opacity-40 transition"
+                >
+                  <AtSign className="h-4 w-4" />
+                </button>
+              </Tooltip>
+            </>
+          )}
           <div
-            className={`flex-1 min-w-0 flex rounded-xl border border-line bg-input overflow-hidden focus-within:border-line-strong ${
+            className={`flex-1 min-w-0 flex ${
+              isMobile ? "rounded-2xl" : "rounded-xl"
+            } border border-line bg-input overflow-hidden focus-within:border-line-strong ${
               pendingInteractions.length > 0 || composerDisabled ? "opacity-50" : ""
             }`}
           >
@@ -596,8 +727,10 @@ export function SessionChatComposerDock({
               onCompositionEnd={composerKeyboard.onCompositionEnd}
               onBlur={composerKeyboard.onBlur}
               onKeyDown={composerKeyboard.onKeyDown}
-              placeholder={composerPlaceholder ?? composerQueue.placeholder}
-              className="w-full min-w-0 resize-none border-0 bg-transparent px-3.5 py-2.5 text-sm text-fg placeholder:text-fg-faint focus:outline-none leading-snug overflow-y-hidden composer-textarea-scrollbar"
+              placeholder={resolvedPlaceholder}
+              className={`w-full min-w-0 resize-none border-0 bg-transparent text-[16px] md:text-sm text-fg placeholder:text-fg-faint focus:outline-none leading-snug overflow-y-hidden composer-textarea-scrollbar ${
+                isMobile ? "px-3 py-2 min-h-[40px]" : "px-3.5 py-2.5"
+              }`}
             />
           </div>
           <Tooltip content={queueDisabledReason ?? composerQueue.submitTitle} side="top">
@@ -607,19 +740,137 @@ export function SessionChatComposerDock({
               disabled={!composerCanSubmit}
               onClick={onSubmit}
               aria-label={composerQueue.submitLabel}
-              className={`h-11 shrink-0 inline-flex items-center justify-center gap-1 rounded-xl font-medium transition ${
-                composerQueue.willQueue
-                  ? "w-11 sm:w-auto sm:px-3 bg-info-solid hover:opacity-90 disabled:bg-hover disabled:text-fg-faint text-accent-fg text-xs"
-                  : "w-11 bg-accent hover:bg-accent-hover disabled:bg-hover disabled:text-fg-faint text-accent-fg"
+              className={`shrink-0 inline-flex items-center justify-center gap-1 font-medium transition ${
+                isMobile
+                  ? `h-10 w-10 rounded-full ${
+                      composerQueue.willQueue
+                        ? "bg-info-solid hover:opacity-90 disabled:bg-hover disabled:text-fg-faint text-accent-fg text-xs"
+                        : "bg-accent hover:bg-accent-hover disabled:bg-hover disabled:text-fg-faint text-accent-fg"
+                    }`
+                  : `h-11 rounded-xl ${
+                      composerQueue.willQueue
+                        ? "w-11 sm:w-auto sm:px-3 bg-info-solid hover:opacity-90 disabled:bg-hover disabled:text-fg-faint text-accent-fg text-xs"
+                        : "w-11 bg-accent hover:bg-accent-hover disabled:bg-hover disabled:text-fg-faint text-accent-fg"
+                    }`
               }`}
             >
               <ArrowUp className="h-4 w-4 stroke-[2.25] shrink-0" />
-              {composerQueue.willQueue && (
+              {!isMobile && composerQueue.willQueue && (
                 <span className="hidden sm:inline">{t("chat.composer.queueLabel")}</span>
               )}
             </button>
           </Tooltip>
         </div>
+
+        {/* Mobile `+` Composer Actions Bottom Sheet */}
+        {isMobile && (
+          <MobileBottomSheet
+            open={actionsSheetOpen && !shouldSuppressActionsSheet}
+            title={t("chat.composer.mobileActionsTitle")}
+            closeAriaLabel={t("common.close")}
+            testId="mobile-session-actions-sheet"
+            onClose={() => setActionsSheetOpen(false)}
+          >
+            <div className="space-y-2">
+              <label
+                htmlFor={imageAttachDisabled ? undefined : imageInputId}
+                data-testid="mobile-session-attach-image-label"
+                role="button"
+                tabIndex={imageAttachDisabled ? -1 : 0}
+                aria-disabled={imageAttachDisabled || undefined}
+                onClick={(e) => {
+                  if (imageAttachDisabled) e.preventDefault();
+                }}
+                onKeyDown={(e) => {
+                  if (imageAttachDisabled) return;
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    imageInputRef.current?.click();
+                  }
+                }}
+                className={`w-full min-h-[44px] flex items-center gap-3 rounded-xl border border-line bg-surface-subtle px-3.5 py-2.5 text-left transition ${
+                  imageAttachDisabled
+                    ? "opacity-45 cursor-not-allowed"
+                    : "cursor-pointer hover:bg-hover active:bg-active"
+                }`}
+              >
+                <span className="h-9 w-9 rounded-lg border border-line bg-surface inline-flex items-center justify-center shrink-0 text-accent-text">
+                  <ImagePlus className="h-4.5 w-4.5" />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block text-xs font-semibold text-fg">
+                    {t("chat.composer.mobileAttachImage")}
+                  </span>
+                  <span className="block text-[11px] text-fg-muted truncate">
+                    {!isNativeControl
+                      ? t("chat.view.imageRequiresNative")
+                      : !supportsImages
+                        ? t("chat.view.imageUnsupported")
+                        : t("chat.composer.mobileAttachImageHint", {
+                            count: attachedImages.length,
+                            max: MAX_PROMPT_IMAGES,
+                          })}
+                  </span>
+                </span>
+              </label>
+
+              <button
+                type="button"
+                data-testid="mobile-session-attach-file-btn"
+                disabled={fileAttachDisabled}
+                onClick={() => {
+                  setActionsSheetOpen(false);
+                  onTriggerAtMention();
+                }}
+                className="w-full min-h-[44px] flex items-center gap-3 rounded-xl border border-line bg-surface-subtle hover:bg-hover active:bg-active disabled:opacity-45 px-3.5 py-2.5 text-left transition"
+              >
+                <span className="h-9 w-9 rounded-lg border border-line bg-surface inline-flex items-center justify-center shrink-0 text-accent-text">
+                  <AtSign className="h-4.5 w-4.5" />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block text-xs font-semibold text-fg">
+                    {t("chat.composer.mobileAttachFile")}
+                  </span>
+                  <span className="block text-[11px] text-fg-muted truncate">
+                    {!supportsFileContext
+                      ? t("chat.view.fileRequiresNative")
+                      : t("chat.composer.mobileAttachFileHint", {
+                          count: attachedFiles.length,
+                          max: MAX_PROMPT_FILES,
+                        })}
+                  </span>
+                </span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="mobile-session-slash-btn"
+                disabled={slashDisabled}
+                onClick={() => {
+                  setActionsSheetOpen(false);
+                  onTriggerSlashMenu();
+                }}
+                className="w-full min-h-[44px] flex items-center gap-3 rounded-xl border border-line bg-surface-subtle hover:bg-hover active:bg-active disabled:opacity-45 px-3.5 py-2.5 text-left transition"
+              >
+                <span className="h-9 w-9 rounded-lg border border-line bg-surface inline-flex items-center justify-center shrink-0 text-accent-text">
+                  <Slash className="h-4.5 w-4.5" />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block text-xs font-semibold text-fg">
+                    {t("chat.composer.mobileSlashCommands")}
+                  </span>
+                  <span className="block text-[11px] text-fg-muted truncate">
+                    {!supportsSlashCommands
+                      ? !isNativeControl
+                        ? t("chat.view.slashRequiresNative")
+                        : t("chat.view.noSlashReported")
+                      : t("chat.composer.mobileSlashHint")}
+                  </span>
+                </span>
+              </button>
+            </div>
+          </MobileBottomSheet>
+        )}
       </div>
     </div>
   );

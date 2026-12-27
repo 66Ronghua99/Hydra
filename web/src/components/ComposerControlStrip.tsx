@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   Check,
@@ -16,6 +16,8 @@ import {
 } from "lucide-react";
 import type { PermissionMode, SessionConfigState } from "@hydra/protocol";
 import { Tooltip } from "./Tooltip.js";
+import { MobileBottomSheet } from "./mobile/MobileBottomSheet.js";
+import { useIsCompactMobile } from "./mobile/useIsMobile.js";
 import { translate, useTranslation, type Locale, type MessageKey } from "../i18n/index.js";
 import { useTabVisibility } from "../workbench/tabVisibilityContext.js";
 import {
@@ -35,13 +37,18 @@ export interface ConfigUpdatePatch {
   agent_mode?: string;
 }
 
-interface Props {
+export interface ComposerControlStripProps {
   controlMode: "native" | "managed" | "local_tmux" | "local_readonly";
   agentType?: string;
   paneId?: string;
+  sessionKey?: string;
+  machineId?: string;
   config: SessionConfigState | null;
   busy?: boolean;
+  writesDisabled?: boolean;
   takeoverBusy?: boolean;
+  forceMobile?: boolean;
+  initialMobileSheetOpen?: boolean;
   onUpdateConfig: (patch: ConfigUpdatePatch) => void;
   onTakeoverNative?: () => void;
 }
@@ -92,21 +99,40 @@ export function ComposerControlStrip({
   controlMode,
   agentType,
   paneId,
+  sessionKey,
+  machineId,
   config,
   busy = false,
+  writesDisabled = false,
   takeoverBusy = false,
+  forceMobile,
+  initialMobileSheetOpen = false,
   onUpdateConfig,
   onTakeoverNative,
-}: Props) {
+}: ComposerControlStripProps) {
   const { t, locale } = useTranslation();
   const isTabVisible = useTabVisibility();
+  const detectedCompactMobile = useIsCompactMobile();
+  const isMobile = forceMobile ?? detectedCompactMobile;
   const [openPicker, setOpenPicker] = useState<PickerKind>(null);
+  const [mobileSheetOpen, setMobileSheetOpen] = useState(initialMobileSheetOpen);
+  const targetKey = `${machineId ?? ""}::${sessionKey ?? ""}`;
+  const prevTargetKeyRef = useRef<string>(targetKey);
 
   useEffect(() => {
     if (!isTabVisible) {
       setOpenPicker(null);
+      setMobileSheetOpen(false);
     }
   }, [isTabVisible]);
+
+  useEffect(() => {
+    if (prevTargetKeyRef.current !== targetKey) {
+      prevTargetKeyRef.current = targetKey;
+      setOpenPicker(null);
+      setMobileSheetOpen(false);
+    }
+  }, [targetKey]);
 
   useEffect(() => {
     if (!openPicker || !isTabVisible) return;
@@ -159,6 +185,245 @@ export function ComposerControlStrip({
   const activeModelObj = models.find((m) => m.id === config?.current_model);
   const modelLabel = activeModelObj?.name || config?.current_model || t("chat.controls.defaultModel");
   const effortLabel = config?.current_effort ? formatEffortLabel(config.current_effort, locale) : "";
+
+  if (isMobile) {
+    const mutationDisabled = busy || writesDisabled;
+    const summaryParts = [
+      models.length > 0 || config?.current_model ? modelLabel : "",
+      permLabel,
+      efforts.length > 0 && effortLabel ? effortLabel : "",
+    ].filter(Boolean);
+    const summaryText = summaryParts.join(" · ");
+
+    return (
+      <div className="w-full min-w-0">
+        <button
+          type="button"
+          data-testid="mobile-session-config-trigger"
+          disabled={busy}
+          aria-label={t("chat.controls.mobileConfigTriggerAria", { summary: summaryText })}
+          aria-expanded={mobileSheetOpen}
+          onClick={() => setMobileSheetOpen(true)}
+          className={`h-8 w-full min-w-0 max-w-full overflow-hidden flex items-center justify-between gap-1.5 rounded-full border px-2.5 text-[11.5px] font-medium transition ${permissionModePillClass(permMode)} disabled:opacity-50`}
+        >
+          <span className="flex items-center gap-1.5 min-w-0 flex-1 overflow-hidden">
+            <PermissionModeIcon mode={permMode} className="h-3.5 w-3.5 shrink-0" />
+            <span className="min-w-0 truncate">{summaryText}</span>
+            {planOption && planActive && (
+              <span
+                data-testid="mobile-session-plan-badge"
+                className="shrink-0 inline-flex items-center gap-0.5 rounded-full border border-accent-line bg-accent-subtle px-1.5 py-0.25 text-[10px] font-semibold text-accent-text"
+              >
+                <Compass className="h-2.5 w-2.5 shrink-0" />
+                <span>{t("chat.controls.planLabel")}</span>
+              </span>
+            )}
+          </span>
+          <ChevronDown className="h-3.5 w-3.5 opacity-60 shrink-0" />
+        </button>
+
+        <MobileBottomSheet
+          open={mobileSheetOpen && isTabVisible}
+          title={t("chat.controls.mobileSheetTitle")}
+          closeAriaLabel={t("common.close")}
+          testId="mobile-session-config-sheet"
+          onClose={() => setMobileSheetOpen(false)}
+          headerExtra={
+            <button
+              type="button"
+              onClick={() => setMobileSheetOpen(false)}
+              className="h-7 px-2.5 rounded-lg bg-accent text-accent-fg text-xs font-semibold"
+            >
+              {t("chat.controls.mobileDone")}
+            </button>
+          }
+        >
+          <div className="space-y-4">
+            {/* 1. Permission Mode */}
+            <section className="space-y-1.5">
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-fg-muted px-0.5">
+                {t("chat.controls.pickerPermissionTitle")}
+              </div>
+              <div className="space-y-1">
+                {PERMISSION_MODE_ORDER.map((mode) => {
+                  const selected = mode === permMode;
+                  const disabledByPolicy = mode === "full-access" && !allowFull;
+                  const optionDisabled = mutationDisabled || disabledByPolicy;
+                  return (
+                    <button
+                      key={mode}
+                      type="button"
+                      role="option"
+                      data-testid={`permission-option-${mode}`}
+                      aria-selected={selected}
+                      aria-disabled={optionDisabled}
+                      disabled={optionDisabled}
+                      onClick={() => {
+                        if (optionDisabled) return;
+                        if (mode !== permMode) {
+                          onUpdateConfig({ permission_mode: mode });
+                        }
+                      }}
+                      className={`w-full min-h-[44px] flex items-start justify-between gap-2 rounded-xl border px-3 py-2 text-left text-xs transition ${
+                        selected
+                          ? "border-accent-line bg-active text-fg"
+                          : "border-line-subtle bg-surface-subtle text-fg-secondary hover:bg-hover hover:text-fg"
+                      } disabled:opacity-45 disabled:cursor-not-allowed`}
+                    >
+                      <div className="flex items-start gap-2 min-w-0">
+                        <PermissionModeIcon mode={mode} className="h-4 w-4 shrink-0 mt-0.5" />
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="font-medium">{t(permissionModeLabelKey(mode))}</span>
+                            {disabledByPolicy && (
+                              <span className="rounded bg-elevated border border-line px-1.5 py-0.5 text-[10px] text-fg-muted">
+                                {t("chat.controls.fullAccessDisabledBadge")}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-fg-muted leading-snug mt-0.5">
+                            {disabledByPolicy
+                              ? t("chat.controls.permDisabledByPolicy")
+                              : t(permissionModeDescriptionKey(mode, agentType))}
+                          </div>
+                        </div>
+                      </div>
+                      {selected && <Check className="h-4 w-4 text-success shrink-0 mt-0.5" />}
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+
+            {/* 2. Plan Mode */}
+            {planOption && (
+              <section className="space-y-1.5">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-fg-muted px-0.5">
+                  {t("chat.controls.mobilePlanSectionTitle")}
+                </div>
+                <button
+                  type="button"
+                  data-testid="composer-plan-toggle"
+                  disabled={mutationDisabled}
+                  aria-label={t("chat.controls.planAria")}
+                  aria-pressed={planActive}
+                  onClick={() => {
+                    if (mutationDisabled) return;
+                    onUpdateConfig({ agent_mode: planActive ? "" : planOption.id });
+                  }}
+                  className={`w-full min-h-[44px] flex items-center justify-between gap-3 rounded-xl border px-3 py-2.5 text-left transition ${
+                    planActive
+                      ? "border-accent-line bg-accent-subtle text-accent-text"
+                      : "border-line-subtle bg-surface-subtle text-fg-secondary hover:bg-hover hover:text-fg"
+                  } disabled:opacity-50`}
+                >
+                  <div className="flex items-start gap-2 min-w-0">
+                    <Compass className="h-4 w-4 shrink-0 mt-0.5" />
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold">{t("chat.controls.planLabel")}</div>
+                      <div className="text-[11px] text-fg-muted leading-snug mt-0.5">
+                        {planActive
+                          ? t("chat.controls.planOnTooltip")
+                          : t("chat.controls.planOffTooltip")}
+                      </div>
+                    </div>
+                  </div>
+                  <span
+                    className={`shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
+                      planActive
+                        ? "border-accent-line bg-accent text-accent-fg"
+                        : "border-line bg-surface text-fg-muted"
+                    }`}
+                  >
+                    {planActive
+                      ? t("chat.controls.mobilePlanToggleOn")
+                      : t("chat.controls.mobilePlanToggleOff")}
+                  </span>
+                </button>
+              </section>
+            )}
+
+            {/* 3. Model */}
+            {models.length > 0 && (
+              <section className="space-y-1.5">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-fg-muted px-0.5">
+                  {t("chat.controls.pickerModelTitle")}
+                </div>
+                <div className="space-y-1">
+                  {models.map((m) => {
+                    const selected = m.id === config?.current_model;
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        role="option"
+                        data-testid={`mobile-model-option-${m.id}`}
+                        aria-selected={selected}
+                        disabled={mutationDisabled}
+                        onClick={() => {
+                          if (mutationDisabled) return;
+                          onUpdateConfig({ model: m.id });
+                        }}
+                        className={`w-full min-h-[42px] flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left text-xs transition ${
+                          selected
+                            ? "border-accent-line bg-active text-fg"
+                            : "border-line-subtle bg-surface-subtle text-fg-secondary hover:bg-hover hover:text-fg"
+                        } disabled:opacity-50`}
+                      >
+                        <div className="min-w-0">
+                          <div className="font-medium truncate">{m.name}</div>
+                          {m.name !== m.id && (
+                            <div className="text-[10.5px] font-mono text-fg-muted truncate">
+                              {m.id}
+                            </div>
+                          )}
+                        </div>
+                        {selected && <Check className="h-4 w-4 text-success shrink-0" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
+
+            {/* 4. Reasoning Effort */}
+            {efforts.length > 0 && (
+              <section className="space-y-1.5">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-fg-muted px-0.5">
+                  {t("chat.controls.pickerEffortTitle")}
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {efforts.map((eff) => {
+                    const selected = eff === config?.current_effort;
+                    return (
+                      <button
+                        key={eff}
+                        type="button"
+                        data-testid={`mobile-effort-option-${eff}`}
+                        aria-pressed={selected}
+                        disabled={mutationDisabled}
+                        onClick={() => {
+                          if (mutationDisabled) return;
+                          onUpdateConfig({ effort: eff });
+                        }}
+                        className={`min-h-[38px] rounded-xl border px-3 py-1.5 text-xs font-medium transition ${
+                          selected
+                            ? "border-accent-line bg-accent-subtle text-accent-text"
+                            : "border-line bg-surface-subtle text-fg-secondary hover:bg-hover hover:text-fg"
+                        } disabled:opacity-50`}
+                      >
+                        {formatEffortLabel(eff, locale)}
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
+          </div>
+        </MobileBottomSheet>
+      </div>
+    );
+  }
 
   return (
     <div className="relative">

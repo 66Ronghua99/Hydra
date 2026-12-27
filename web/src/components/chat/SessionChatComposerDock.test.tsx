@@ -8,6 +8,7 @@ import {
 } from "./SessionChatComposerDock.js";
 import { EMPTY_PROMPT_QUEUE_STATE, getComposerQueuePresentation } from "../../utils/promptQueue.js";
 import { computeStallState } from "../../utils/stallDetection.js";
+import { TabVisibilityContext } from "../../workbench/tabVisibilityContext.js";
 
 const mockClient = {
   rpc: async () => ({ type: "rpc_response", payload: {} }),
@@ -346,5 +347,133 @@ describe("SessionChatComposerDock", () => {
     // Two mounted keep-alive sessions on the same machine MUST NOT collide on DOM id
     expect(inputIds[0]).not.toBe(inputIds[1]);
     expect(html).not.toMatch(/<input[^>]*id="hydra-session-image-input-[^"]*"[^>]*class="hidden"/);
+  });
+
+  it("renders mobile compact + button (40x40), 16px short-placeholder textarea, and MobileBottomSheet with native <label htmlFor> + sr-only input", () => {
+    const html = renderToStaticMarkup(
+      <SessionChatComposerDock
+        {...makeProps({
+          forceMobile: true,
+          initialActionsSheetOpen: true,
+          supportsImages: true,
+          supportsFileContext: true,
+          supportsSlashCommands: true,
+        })}
+      />
+    );
+
+    // Compact mobile single + button replaces desktop 3 left action buttons
+    expect(html).toContain('data-testid="mobile-session-plus-btn"');
+    expect(html).toContain("h-10 w-10");
+    expect(html).not.toContain('aria-label="Slash commands and skills"');
+    // Textarea uses 16px on mobile + short placeholder
+    expect(html).toContain("text-[16px] md:text-sm");
+    expect(html).toContain('placeholder="Message..."');
+    // Single-row mobile config trigger rendered inside dock
+    expect(html).toContain('data-testid="mobile-session-config-trigger"');
+
+    // Actions BottomSheet renders 3 >=44px actions and binds native <label htmlFor> to unique sr-only <input>
+    expect(html).toContain('data-testid="mobile-session-actions-sheet"');
+    expect(html).toContain('data-testid="mobile-session-attach-file-btn"');
+    expect(html).toContain('data-testid="mobile-session-slash-btn"');
+
+    const inputMatch = html.match(
+      /<input[^>]*id="(hydra-session-image-input-[^"]+)"[^>]*data-testid="session-image-input"[^>]*class="sr-only"/
+    );
+    const labelMatch = html.match(
+      /<label[^>]*for="(hydra-session-image-input-[^"]+)"[^>]*data-testid="mobile-session-attach-image-label"/
+    );
+    expect(inputMatch).not.toBeNull();
+    expect(labelMatch).not.toBeNull();
+    expect(labelMatch![1]).toBe(inputMatch![1]);
+  });
+
+  it("disables mobile sheet image <label> and <input> when supportsImages=false or attachmentsDisabled=true", () => {
+    const unsupportedHtml = renderToStaticMarkup(
+      <SessionChatComposerDock
+        {...makeProps({
+          forceMobile: true,
+          initialActionsSheetOpen: true,
+          supportsImages: false,
+          attachmentsDisabled: false,
+        })}
+      />
+    );
+    expect(unsupportedHtml).toMatch(
+      /<input[^>]*data-testid="session-image-input"[^>]*disabled=""[^>]*class="sr-only"/
+    );
+    expect(unsupportedHtml).toMatch(
+      /<label[^>]*data-testid="mobile-session-attach-image-label"[^>]*aria-disabled="true"/
+    );
+    expect(unsupportedHtml).not.toMatch(
+      /<label[^>]*for="hydra-session-image-input-[^"]*"[^>]*data-testid="mobile-session-attach-image-label"/
+    );
+
+    const readonlyHtml = renderToStaticMarkup(
+      <SessionChatComposerDock
+        {...makeProps({
+          forceMobile: true,
+          initialActionsSheetOpen: true,
+          supportsImages: true,
+          attachmentsDisabled: true,
+        })}
+      />
+    );
+    expect(readonlyHtml).toMatch(
+      /<label[^>]*data-testid="mobile-session-attach-image-label"[^>]*aria-disabled="true"/
+    );
+    expect(readonlyHtml).toMatch(
+      /<button[^>]*data-testid="mobile-session-attach-file-btn"[^>]*disabled=""/
+    );
+  });
+
+  it("auto-suppresses mobile actions sheet when tab is hidden, composerDisabled=true, or pendingInteractions is active", () => {
+    const hiddenTabHtml = renderToStaticMarkup(
+      <TabVisibilityContext.Provider value={false}>
+        <SessionChatComposerDock
+          {...makeProps({
+            sessionKey: "m-1:s-1",
+            forceMobile: true,
+            initialActionsSheetOpen: true,
+          })}
+        />
+      </TabVisibilityContext.Provider>
+    );
+    expect(hiddenTabHtml).not.toContain('data-testid="mobile-session-actions-sheet"');
+
+    const disabledComposerHtml = renderToStaticMarkup(
+      <SessionChatComposerDock
+        {...makeProps({
+          sessionKey: "m-1:s-1",
+          forceMobile: true,
+          initialActionsSheetOpen: true,
+          composerDisabled: true,
+        })}
+      />
+    );
+    expect(disabledComposerHtml).not.toContain('data-testid="mobile-session-actions-sheet"');
+
+    const pendingApprovalHtml = renderToStaticMarkup(
+      <SessionChatComposerDock
+        {...makeProps({
+          sessionKey: "m-1:s-1",
+          forceMobile: true,
+          initialActionsSheetOpen: true,
+          pendingInteractions: [
+            {
+              interaction_id: "int-1",
+              machine_id: "m-1",
+              agent_type: "agy",
+              session_id: "s-1",
+              kind: "approval",
+              title: "Allow shell command?",
+              options: [{ id: "allow_once", label: "Allow once" }],
+              created_at: 1000,
+            },
+          ],
+        })}
+      />
+    );
+    expect(pendingApprovalHtml).not.toContain('data-testid="mobile-session-actions-sheet"');
   });
 });
