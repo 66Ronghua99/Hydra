@@ -429,6 +429,8 @@ export function SessionChatComposerDock({
           accept={ALLOWED_IMAGE_MIMES.join(",")}
           multiple
           disabled={imageAttachDisabled}
+          aria-hidden="true"
+          tabIndex={-1}
           className="sr-only"
           onChange={(e) => {
             if (e.target.files && e.target.files.length > 0) {
