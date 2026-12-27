@@ -189,7 +189,12 @@ test.describe("Phase B: Workroom Multi-Level Org Hierarchy, Charter & Composer @
     await openCoworkersView(page);
     await page.getByTestId("coworkers-tab-workrooms").click();
 
-    // Open mobile room info drawer via the real WorkroomStageHeader toggle button (no silent skip)
+    // Enter the workroom from the mobile Workrooms list to open immersive MobileTopBar
+    const mobileList = page.getByTestId("mobile-workrooms-list");
+    await expect(mobileList).toBeVisible({ timeout: 15_000 });
+    await mobileList.getByText("Org Hierarchy Sprint").first().click();
+
+    // Open mobile room info drawer via the MobileTopBar toggle button (no silent skip)
     const mobileRailBtn = page.getByTestId("toggle-right-rail-btn");
     await expect(mobileRailBtn).toBeVisible({ timeout: 15_000 });
     await mobileRailBtn.click();

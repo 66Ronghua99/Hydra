@@ -176,54 +176,73 @@ test.describe("Mobile 390×844 Coworkers & Embedded Member Live View Layout", ()
     await expect(roomModal).toBeHidden();
 
     // =========================================================================
-    // 1. Feed top bars stay single-row (<= 48px) with zero internal or document
-    //    horizontal overflow in BOTH English and Simplified Chinese (zh-CN).
+    // 1. Creating a workroom on mobile enters True Immersive Workroom Chat:
+    //    - mobile-global-header, mobile-bottom-nav, coworkers-top-bar hidden
+    //    - mobile-workroom-top-bar stays single-row (<= 48px), 0px horizontal overflow
+    //    - Tapping Back returns to Workrooms List and restores global chrome
+    //      where headers stay single-row (<= 48px) in BOTH EN and zh-CN.
     // =========================================================================
     const coworkersTopBar = page.getByTestId("coworkers-top-bar");
-    const stageHeader = page.getByTestId("workroom-stage-header");
+    const mobileWorkroomTopBar = page.getByTestId("mobile-workroom-top-bar");
 
+    await expectSingleRowBar(mobileWorkroomTopBar, "mobile-workroom-top-bar (EN)", 48);
+    await expect(globalHeader).toBeHidden();
+    await expect(bottomNav).toBeHidden();
+    await expect(coworkersTopBar).toBeHidden();
+    await expectNoHorizontalOverflow(page, "Immersive Workroom Feed (EN)");
+
+    // Back to Workrooms List restores global chrome; verify single-row EN & zh-CN headers.
+    await page.getByTestId("mobile-workroom-back-btn").click();
+    await expect(page.getByTestId("mobile-workrooms-list")).toBeVisible();
     await expectSingleRowBar(globalHeader, "mobile-global-header (EN)", 48);
     await expectSingleRowBar(coworkersTopBar, "coworkers-top-bar (EN)", 48);
-    await expectSingleRowBar(stageHeader, "workroom-stage-header (EN)", 48);
-    await expectNoHorizontalOverflow(page, "Room Feed view (EN)");
+    await expectNoHorizontalOverflow(page, "Workrooms List view (EN)");
 
-    // Switch to zh-CN and re-verify single-row top bars & zero overflow.
     const localeToggle = page.getByTestId("mobile-header-locale-toggle");
     await localeToggle.click();
     await expect(coworkersTopBar).toContainText("协作室");
     await expectSingleRowBar(globalHeader, "mobile-global-header (zh-CN)", 48);
     await expectSingleRowBar(coworkersTopBar, "coworkers-top-bar (zh-CN)", 48);
-    await expectSingleRowBar(stageHeader, "workroom-stage-header (zh-CN)", 48);
-    await expectNoHorizontalOverflow(page, "Room Feed view (zh-CN)");
+    await expectNoHorizontalOverflow(page, "Workrooms List view (zh-CN)");
 
-    // Switch back to EN for the remaining assertions.
+    // Enter workroom in zh-CN and verify immersive top bar <= 48px, then back & restore EN.
+    await page
+      .getByTestId("mobile-workrooms-list")
+      .getByText("Mobile Layout Verification")
+      .first()
+      .click();
+    await expectSingleRowBar(mobileWorkroomTopBar, "mobile-workroom-top-bar (zh-CN)", 48);
+    await expectNoHorizontalOverflow(page, "Immersive Workroom Feed (zh-CN)");
+
+    await page.getByTestId("mobile-workroom-back-btn").click();
     await localeToggle.click();
     await expect(coworkersTopBar).toContainText("Workrooms");
 
+    // Re-enter the immersive Workroom in EN for the remaining assertions.
+    await page
+      .getByTestId("mobile-workrooms-list")
+      .getByText("Mobile Layout Verification")
+      .first()
+      .click();
+    await expect(mobileWorkroomTopBar).toBeVisible();
+
     // =========================================================================
-    // 2. Feed Composer sits cleanly above mobile-bottom-nav with zero overlap
-    //    and zero double-padding gap.
+    // 2. Immersive Feed Composer sits cleanly inside 844px viewport with
+    //    single-row To: trigger (<= 36px) and 16px textarea.
     // =========================================================================
-    const bottomNavBox = await mustBoundingBox(bottomNav, "mobile-bottom-nav");
-    const feedMainBox = await mustBoundingBox(page.locator("main").first(), "mobile main (Feed)");
     const feedInput = page.getByLabel("Workroom message input");
-    const feedSendBtn = page.getByRole("button", { name: "Send", exact: true });
+    const feedSendBtn = page.getByTestId("feed-send-btn");
     const feedInputBox = await mustBoundingBox(feedInput, "Feed composer input");
     const feedSendBox = await mustBoundingBox(feedSendBtn, "Feed send button");
 
-    expect(bottomNavBox.y + bottomNavBox.height).toBeLessThanOrEqual(MOBILE_VIEWPORT.height + 1);
-    expect(
-      Math.abs(bottomNavBox.y - (feedMainBox.y + feedMainBox.height)),
-      "Feed main container must meet mobile-bottom-nav flush with zero overlap or double gap",
-    ).toBeLessThanOrEqual(1);
     expect(
       feedInputBox.y + feedInputBox.height,
-      "Feed input must not be occluded by mobile-bottom-nav",
-    ).toBeLessThanOrEqual(bottomNavBox.y + 1);
+      "Feed input must fit cleanly inside 844px viewport",
+    ).toBeLessThanOrEqual(MOBILE_VIEWPORT.height);
     expect(
       feedSendBox.y + feedSendBox.height,
-      "Feed send button must not be occluded by mobile-bottom-nav",
-    ).toBeLessThanOrEqual(bottomNavBox.y + 1);
+      "Feed send button must fit cleanly inside 844px viewport",
+    ).toBeLessThanOrEqual(MOBILE_VIEWPORT.height);
 
     // Kick off @mob-dev session so Member Live View mounts embedded SessionChatView.
     await feedInput.fill("@mob-dev seed mobile session [cw-send:@owner:MOBILE_SEED_ACK]");
@@ -238,18 +257,22 @@ test.describe("Mobile 390×844 Coworkers & Embedded Member Live View Layout", ()
     ).toBeVisible({ timeout: 25_000 });
 
     // =========================================================================
-    // 3. Member Live View enters mobile immersive mode:
-    //    - mobile-global-header, mobile-bottom-nav, coworkers-top-bar, workroom-stage-header hidden
+    // 3. Member Live View enters mobile immersive mode (via right-rail member click):
+    //    - mobile-global-header, mobile-bottom-nav, coworkers-top-bar hidden
     //    - member-view-control-bar + embedded SessionChatHeader combined height <= 96px
     // =========================================================================
-    await page.getByTestId("perspective-tab-member").click();
+    await page.getByTestId("toggle-right-rail-btn").click();
+    const openMemberCard = page.locator('[data-testid="rail-member-mob-dev"]:visible');
+    await expect(openMemberCard).toBeVisible({ timeout: 10_000 });
+    await openMemberCard.click();
+
     const memberView = page.getByTestId("coworkers-member-view");
     await expect(memberView).toBeVisible();
 
     await expect(globalHeader).toBeHidden();
     await expect(bottomNav).toBeHidden();
     await expect(coworkersTopBar).toBeHidden();
-    await expect(stageHeader).toBeHidden();
+    await expect(mobileWorkroomTopBar).toBeHidden();
 
     const memberControlBar = page.getByTestId("member-view-control-bar");
     const embeddedChatHeader = memberView.locator("header").first();
@@ -409,15 +432,16 @@ test.describe("Mobile 390×844 Coworkers & Embedded Member Live View Layout", ()
     await expect(page.getByTestId("session-stop-button")).toHaveCount(0);
 
     // =========================================================================
-    // 7. Returning to Feed restores global chrome & all 4 tabs switch cleanly
-    //    (even when tabs display numeric badges) with zero overlap & zero gap.
+    // 7. Returning to Feed stays immersive; tapping mobile-workroom-back-btn
+    //    restores global chrome & all 4 tabs switch cleanly with zero overlap/gap.
     // =========================================================================
     await page.getByTestId("member-view-back-btn").click();
+    await expect(mobileWorkroomTopBar).toBeVisible();
+    await page.getByTestId("mobile-workroom-back-btn").click();
 
     await expect(globalHeader).toBeVisible();
     await expect(bottomNav).toBeVisible();
     await expect(coworkersTopBar).toBeVisible();
-    await expect(stageHeader).toBeVisible();
 
     const tabChecks: Array<{ testId: string; name: string }> = [
       { testId: "mobile-nav-inbox", name: "Inbox" },
@@ -469,25 +493,20 @@ test.describe("Mobile 390×844 Coworkers & Embedded Member Live View Layout", ()
 
     // =========================================================================
     // 8. Completed workroom banner with long bilingual summary at 390x844:
-    //    text takes full width (never squashed into a narrow vertical ribbon),
-    //    3 action buttons stack cleanly below text inside 390px, and both the
-    //    Feed timeline and bottom Composer remain fully visible above bottom nav.
+    //    stays compact single-row (<= 44px) on mobile, full summary opens cleanly
+    //    in MobileBottomSheet on tap, and Feed timeline + Composer keep ample room.
     // =========================================================================
     await page.getByTestId("mobile-nav-coworkers").click();
-    // Explicitly select this test's own workroom via the mobile drawer so multi-spec
-    // shared-worker runs cannot accidentally target a workroom created by a prior spec.
-    await page.getByTestId("mobile-workrooms-drawer-btn").click();
-    const drawerAside = page.getByRole("complementary", { name: "Workrooms mobile drawer" });
-    await expect(drawerAside).toBeVisible();
-    await drawerAside.getByText("Mobile Layout Verification").first().click();
-    await expect(drawerAside).toBeHidden();
+    const mobileList = page.getByTestId("mobile-workrooms-list");
+    await expect(mobileList).toBeVisible();
+    await mobileList.getByText("Mobile Layout Verification").first().click();
 
     const bannerFeedInput = page.getByLabel("Workroom message input");
     await expect(bannerFeedInput).toBeVisible();
     const longBilingualSummary =
       "工作已完成：移动端布局修复 PR #86、协作室图片与文件附件 PR #87 以及 RoomFeedPanel 拆分重构 PR #85 均已通过完整单测与真机视口回归测试，所有横幅与按钮在 390px 宽度下应保持可读且不挤压下方消息流与输入框。All deliverables verified end-to-end across Go, TypeScript, Web, and Playwright regression suites without regressions.";
     await bannerFeedInput.fill(`Finalize workroom [cw-complete:${longBilingualSummary}] [cw-idle]`);
-    await page.getByRole("button", { name: "Send", exact: true }).click();
+    await page.getByTestId("feed-send-btn").click();
     await expect(bannerFeedInput).toHaveValue("");
 
     const actionBanner = page.getByTestId("workroom-action-banner");
@@ -501,29 +520,11 @@ test.describe("Mobile 390×844 Coworkers & Embedded Member Live View Layout", ()
     await expect(continueBtn).toBeVisible();
     await expect(archiveBtn).toBeVisible();
 
-    // Banner must not horizontally overflow its container or the 390px viewport.
-    const bannerScrollMetrics = await actionBanner.evaluate((el) => ({
-      scrollWidth: el.scrollWidth,
-      clientWidth: el.clientWidth,
-    }));
-    expect(
-      bannerScrollMetrics.scrollWidth,
-      `workroom-action-banner internal overflow: scrollWidth=${bannerScrollMetrics.scrollWidth}, clientWidth=${bannerScrollMetrics.clientWidth}`,
-    ).toBeLessThanOrEqual(bannerScrollMetrics.clientWidth + 1);
+    // Compact single-row mobile banner <= 44px and zero horizontal overflow.
+    await expectSingleRowBar(actionBanner, "workroom-action-banner (mobile compact)", 44);
     await expectNoHorizontalOverflow(page, "Completed long-summary banner");
 
-    // Text block must occupy full mobile width (>= 260px) and stay bounded in height (<= 180px).
-    const textBox = await mustBoundingBox(actionBannerText, "workroom-action-banner-text");
-    expect(
-      textBox.width,
-      `workroom-action-banner-text width (${textBox.width}px) must not be squashed into a narrow ribbon`,
-    ).toBeGreaterThanOrEqual(260);
-    expect(
-      textBox.height,
-      `workroom-action-banner-text height (${textBox.height}px) must stay bounded with max-h scrolling`,
-    ).toBeLessThanOrEqual(180);
-
-    // All 3 action buttons must sit cleanly below the text block and stay within 390px width.
+    // All 3 action buttons sit cleanly inside 390px viewport.
     for (const [label, btn] of [
       ["Acknowledge", ackBtn],
       ["Continue", continueBtn],
@@ -531,17 +532,20 @@ test.describe("Mobile 390×844 Coworkers & Embedded Member Live View Layout", ()
     ] as const) {
       const btnBox = await mustBoundingBox(btn, `workroom banner ${label} button`);
       expect(
-        btnBox.y,
-        `${label} button (y=${btnBox.y}) must stack below banner text (bottom=${textBox.y + textBox.height})`,
-      ).toBeGreaterThanOrEqual(textBox.y + textBox.height - 2);
-      expect(
         btnBox.x + btnBox.width,
         `${label} button must stay inside 390px viewport`,
       ).toBeLessThanOrEqual(MOBILE_VIEWPORT.width + 0.5);
     }
 
-    // Feed timeline and bottom Composer must remain clearly visible above mobile-bottom-nav.
-    const navBoxAfterBanner = await mustBoundingBox(bottomNav, "mobile-bottom-nav (completed banner)");
+    // Tapping the banner title opens the details BottomSheet displaying the full bilingual summary.
+    await actionBannerText.click();
+    const detailsSheet = page.getByTestId("mobile-banner-details-sheet");
+    await expect(detailsSheet).toBeVisible();
+    await expect(detailsSheet).toContainText("RoomFeedPanel");
+    await page.keyboard.press("Escape");
+    await expect(detailsSheet).toBeHidden();
+
+    // Feed timeline retains generous height (>= 500px) and Composer stays inside 844px viewport.
     const timelineBox = await mustBoundingBox(
       page.getByTestId("room-feed-timeline"),
       "room-feed-timeline (completed banner)",
@@ -552,12 +556,12 @@ test.describe("Mobile 390×844 Coworkers & Embedded Member Live View Layout", ()
     );
     expect(
       timelineBox.height,
-      "Feed timeline must retain visible height below completed long-summary banner",
-    ).toBeGreaterThan(80);
+      "Feed timeline must retain generous visible height below compact mobile completed banner",
+    ).toBeGreaterThanOrEqual(500);
     expect(
       composerBoxAfterBanner.y + composerBoxAfterBanner.height,
-      "Feed composer must remain fully visible above mobile-bottom-nav when completed banner is shown",
-    ).toBeLessThanOrEqual(navBoxAfterBanner.y + 1);
+      "Feed composer must remain fully visible inside 844px viewport when completed banner is shown",
+    ).toBeLessThanOrEqual(MOBILE_VIEWPORT.height);
   });
 
   test("verifies CoworkerProfileDrawer SOUL.md/MEMORY.md editor and memory panels stay uncollapsed and scrollable at 390×844", async ({

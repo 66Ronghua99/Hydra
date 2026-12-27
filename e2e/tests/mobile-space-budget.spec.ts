@@ -1,0 +1,307 @@
+import { expect, loginAndUnlock, setMachineMode, test } from "../src/fixtures.js";
+import type { Locator, Page } from "@playwright/test";
+
+// Minimal 1×1 valid PNG (67 bytes) for zero-network keyboard-state image attachment testing.
+const TINY_PNG_BUFFER = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+  "base64"
+);
+
+async function mustBox(locator: Locator, label: string) {
+  await expect(locator, `${label} should be visible`).toBeVisible({ timeout: 15_000 });
+  const box = await locator.boundingBox();
+  expect(box, `${label} should have a boundingBox`).not.toBeNull();
+  return box!;
+}
+
+async function expectZeroHorizontalOverflow(page: Page, context: string): Promise<void> {
+  const metrics = await page.evaluate(() => ({
+    scrollWidth: document.documentElement.scrollWidth,
+    innerWidth: window.innerWidth,
+  }));
+  expect(
+    metrics.scrollWidth,
+    `Horizontal overflow in ${context}: scrollWidth=${metrics.scrollWidth} > innerWidth=${metrics.innerWidth}`
+  ).toBeLessThanOrEqual(metrics.innerWidth);
+}
+
+async function openCoworkersView(page: Page): Promise<void> {
+  const mobileNav = page.getByTestId("mobile-nav-coworkers");
+  if (await mobileNav.isVisible().catch(() => false)) {
+    await mobileNav.click();
+  } else {
+    const navBtn = page.getByRole("button", { name: /Coworkers|Co-Workers|AI 同事/i }).first();
+    await expect(navBtn).toBeVisible();
+    await navBtn.click();
+  }
+  await expect(page.getByTestId("coworkers-view")).toBeVisible({ timeout: 15_000 });
+}
+
+async function ensureStressCoworker(
+  page: Page,
+  opts: { id: string; name: string; title: string }
+): Promise<void> {
+  if (await page.getByTestId(`coworker-card-${opts.id}`).isVisible().catch(() => false)) {
+    return;
+  }
+  await page.getByTestId("btn-recruit-coworker").click();
+  const dialog = page.getByRole("dialog", { name: "Recruit Coworker" });
+  await expect(dialog).toBeVisible();
+  await dialog.getByRole("button", { name: "Custom Form" }).click();
+  await dialog.getByLabel("Name", { exact: true }).fill(opts.name);
+  await dialog.getByLabel("Slug ID", { exact: true }).fill(opts.id);
+  await dialog.getByLabel("Title", { exact: true }).fill(opts.title);
+  await dialog.getByRole("combobox", { name: "Runtime CLI" }).selectOption("agy");
+  await dialog.getByRole("combobox", { name: "CLI Permission" }).selectOption("default");
+  await dialog
+    .getByRole("textbox", { name: "SOUL.md content" })
+    .fill(`# ${opts.name}\nDeterministic E2E member for mobile space budget verification.`);
+  await dialog.getByTestId("recruit-custom-submit-btn").click();
+  await expect(dialog).toBeHidden({ timeout: 15_000 });
+
+  const closeDrawerBtn = page.getByRole("button", { name: "Close coworker drawer" });
+  if (await closeDrawerBtn.isVisible().catch(() => false)) {
+    await closeDrawerBtn.click();
+  }
+  await expect(page.getByTestId(`coworker-card-${opts.id}`)).toBeVisible({ timeout: 15_000 });
+}
+
+test.describe("Mobile Space Budget Gate (Phase 1 — 10-Member Stress Workroom + iOS Bug Guards)", () => {
+  test("enforces >=65% (390×844), >=55% (375×667), >=42% (390×480 keyboard + image), 16px input, recipient & + sheets, native label file input, and EN/zh-CN zero raw keys", async ({
+    page,
+    qaEnv,
+  }) => {
+    test.setTimeout(180_000);
+
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => {
+      pageErrors.push(err.message);
+    });
+
+    await loginAndUnlock(page, qaEnv);
+    await setMachineMode(page, "control");
+    await openCoworkersView(page);
+
+    // 1. Recruit 10 coworkers for heavy multi-member stress testing
+    await page.getByTestId("coworkers-tab-roster").click();
+    const memberIds = Array.from({ length: 10 }, (_, idx) => {
+      const n = String(idx + 1).padStart(2, "0");
+      return {
+        id: `sb-dev-${n}`,
+        name: `Stress Dev ${n}`,
+        title: idx === 0 ? "Lead Architect" : `Engineer ${n}`,
+      };
+    });
+    for (const m of memberIds) {
+      await ensureStressCoworker(page, m);
+    }
+
+    // 2. Create 10-member Workroom with action banner + long messages
+    const roomTitle = "10-Member Space Budget Room";
+    await page.getByTestId("coworkers-tab-workrooms").click();
+    await page.getByTestId("btn-new-workroom").click();
+    const roomModal = page.getByRole("dialog", { name: "New Workroom" });
+    await expect(roomModal).toBeVisible();
+    await roomModal.getByLabel("Workroom Title").fill(roomTitle);
+    await roomModal
+      .getByLabel(/Goal/i)
+      .fill("Verify strict mobile space budgets across 390x844, 375x667, and 390x480.");
+
+    for (const m of memberIds) {
+      await roomModal
+        .getByTestId(`workroom-member-option-${m.id}`)
+        .getByRole("button")
+        .first()
+        .click();
+    }
+    await roomModal.getByRole("button", { name: "Create Workroom" }).click();
+    await expect(roomModal).toBeHidden({ timeout: 20_000 });
+
+    // Seed long message + owner-attention completion banner so worst-case chrome is active
+    const desktopComposer = page.getByLabel("Workroom message input");
+    await expect(desktopComposer).toBeVisible({ timeout: 15_000 });
+    const longParagraph = Array.from(
+      { length: 6 },
+      (_, i) =>
+        `Paragraph ${i + 1}: Verifying multi-paragraph readable timeline height under 10-member stress on mobile viewports.`
+    ).join("\n\n");
+    await desktopComposer.fill(
+      `@sb-dev-01 ${longParagraph}\n[cw-complete:Release milestone ready for Owner review across all 10 mobile stress agents.] [cw-send:@owner:OWNER_SIGN_OFF_PING] [cw-idle]`
+    );
+    await page.getByTestId("feed-send-btn").click();
+    await expect(page.getByTestId("workroom-action-banner")).toBeVisible({ timeout: 25_000 });
+    await expect(
+      page
+        .locator('article[data-testid^="workroom-message-"]')
+        .filter({ hasText: "OWNER_SIGN_OFF_PING" })
+        .first()
+    ).toBeVisible({ timeout: 25_000 });
+
+    // =========================================================================
+    // 3. Viewport A: 390×844 (iPhone 14/15/16) — >= 65% (>= 548px) timeline
+    // =========================================================================
+    await page.setViewportSize({ width: 390, height: 844 });
+    await openCoworkersView(page);
+    const mobileList = page.getByTestId("mobile-workrooms-list");
+    await expect(mobileList).toBeVisible({ timeout: 15_000 });
+    await mobileList.getByText(roomTitle).first().click();
+
+    const topBar = page.getByTestId("mobile-workroom-top-bar");
+    const actionBanner = page.getByTestId("workroom-action-banner");
+    const recipientTrigger = page.getByTestId("mobile-recipient-trigger");
+    const timeline = page.getByTestId("room-feed-timeline");
+
+    // Global nav & redundant bars MUST be hidden in immersive Workroom mode
+    await expect(page.getByTestId("mobile-bottom-nav")).toBeHidden();
+    await expect(page.getByTestId("mobile-global-header")).toBeHidden();
+    await expect(page.getByTestId("coworkers-top-bar")).toBeHidden();
+
+    const topBarBox = await mustBox(topBar, "mobile-workroom-top-bar (390×844)");
+    expect(topBarBox.height, "MobileTopBar must be <= 48px").toBeLessThanOrEqual(48);
+
+    const bannerBox = await mustBox(actionBanner, "workroom-action-banner (390×844)");
+    expect(bannerBox.height, "Mobile compact action banner must be <= 44px").toBeLessThanOrEqual(44);
+
+    // Ensure @owner floating jump pill never overlaps the action banner
+    const ownerJumpNav = page.getByTestId("owner-jump-nav");
+    if (await ownerJumpNav.isVisible().catch(() => false)) {
+      const jumpBox = await ownerJumpNav.boundingBox();
+      if (jumpBox) {
+        expect(
+          jumpBox.y,
+          "@owner floating pill must never overlap workroom-action-banner"
+        ).toBeGreaterThanOrEqual(bannerBox.y + bannerBox.height);
+      }
+    }
+
+    const recipientBox = await mustBox(recipientTrigger, "mobile-recipient-trigger (390×844)");
+    expect(recipientBox.height, "To: trigger bar must be <= 36px even with 10 members").toBeLessThanOrEqual(36);
+
+    const timelineBox844 = await mustBox(timeline, "room-feed-timeline (390×844)");
+    expect(
+      timelineBox844.height,
+      `390×844 timeline height (${timelineBox844.height}px) must be >= 548px (>= 65%)`
+    ).toBeGreaterThanOrEqual(548);
+    await expectZeroHorizontalOverflow(page, "390×844 immersive 10-member workroom (EN)");
+
+    // =========================================================================
+    // 4. Recipient BottomSheet (10 members: search + toggle) -> To: stays <= 36px
+    // =========================================================================
+    await recipientTrigger.click();
+    const recipientSheet = page.getByTestId("mobile-recipient-sheet");
+    await expect(recipientSheet).toBeVisible();
+    const searchInput = recipientSheet.getByTestId("mobile-recipient-search");
+    await expect(searchInput).toBeVisible();
+    await searchInput.fill("sb-dev-09");
+    const dev09Option = recipientSheet.getByTestId("mobile-recipient-option-sb-dev-09");
+    await expect(dev09Option).toBeVisible();
+    await dev09Option.click();
+    await page.keyboard.press("Escape");
+    await expect(recipientSheet).toBeHidden();
+
+    const recipientBoxAfter = await mustBox(recipientTrigger, "mobile-recipient-trigger after multi-select");
+    expect(recipientBoxAfter.height, "To: trigger bar must remain <= 36px after multi-select").toBeLessThanOrEqual(36);
+
+    // =========================================================================
+    // 5. `+` Attachment Actions BottomSheet & Bug B (native <label> + display !== none)
+    // =========================================================================
+    const fileInputDisplay = await page
+      .getByTestId("feed-image-input")
+      .evaluate((el) => window.getComputedStyle(el).display);
+    expect(
+      fileInputDisplay,
+      "feed-image-input must use sr-only (computed display !== 'none') for iOS WebKit"
+    ).not.toBe("none");
+
+    await page.getByTestId("mobile-composer-plus-btn").click();
+    const actionsSheet = page.getByTestId("mobile-composer-actions-sheet");
+    await expect(actionsSheet).toBeVisible();
+    const attachLabel = actionsSheet.getByTestId("mobile-attach-image-label");
+    await expect(attachLabel).toBeVisible();
+    const labelMeta = await attachLabel.evaluate((el) => ({
+      tagName: el.tagName,
+      htmlFor: (el as HTMLLabelElement).htmlFor,
+    }));
+    expect(labelMeta.tagName).toBe("LABEL");
+    expect(labelMeta.htmlFor.length).toBeGreaterThan(0);
+    await page.keyboard.press("Escape");
+    await expect(actionsSheet).toBeHidden();
+
+    // =========================================================================
+    // 6. Viewport B: 375×667 (iPhone SE) — >= 55% (>= 366px) timeline
+    // =========================================================================
+    await page.setViewportSize({ width: 375, height: 667 });
+    const timelineBox667 = await mustBox(timeline, "room-feed-timeline (375×667)");
+    expect(
+      timelineBox667.height,
+      `375×667 timeline height (${timelineBox667.height}px) must be >= 366px (>= 55%)`
+    ).toBeGreaterThanOrEqual(366);
+    await expectZeroHorizontalOverflow(page, "375×667 immersive 10-member workroom (EN)");
+
+    // =========================================================================
+    // 7. Viewport C: 390×480 (Keyboard Open + 1 Attached Image) — >= 42% (>= 200px)
+    //    AND textarea computed fontSize >= 16px (prevents iOS Safari zoom)
+    // =========================================================================
+    await page.setViewportSize({ width: 390, height: 480 });
+    const mobileTextarea = page.getByLabel("Workroom message input");
+    await mobileTextarea.click();
+
+    const textareaFontSize = await mobileTextarea.evaluate((el) =>
+      parseFloat(window.getComputedStyle(el).fontSize)
+    );
+    expect(
+      textareaFontSize,
+      `Mobile composer textarea fontSize (${textareaFontSize}px) must be >= 16px to prevent iOS zoom`
+    ).toBeGreaterThanOrEqual(16);
+
+    const timelineBox480 = await mustBox(timeline, "room-feed-timeline (390×480 keyboard)");
+    expect(
+      timelineBox480.height,
+      `390×480 timeline height (${timelineBox480.height}px) must be >= 200px (>= 42%)`
+    ).toBeGreaterThanOrEqual(200);
+
+    // Attach 1 PNG image while keyboard is open and verify budget + composer stay inside 480px
+    await page.getByTestId("feed-image-input").setInputFiles({
+      name: "mobile-budget.png",
+      mimeType: "image/png",
+      buffer: TINY_PNG_BUFFER,
+    });
+    await expect(page.getByTestId("composer-attachment-bar")).toBeVisible({ timeout: 10_000 });
+
+    const timelineBox480Img = await mustBox(timeline, "room-feed-timeline (390×480 keyboard + image)");
+    expect(
+      timelineBox480Img.height,
+      `390×480 + image timeline height (${timelineBox480Img.height}px) must stay >= 200px (>= 42%)`
+    ).toBeGreaterThanOrEqual(200);
+
+    const textareaBox480 = await mustBox(mobileTextarea, "textarea (390×480 + image)");
+    const sendBtnBox480 = await mustBox(page.getByTestId("feed-send-btn"), "send btn (390×480 + image)");
+    expect(textareaBox480.y + textareaBox480.height).toBeLessThanOrEqual(480);
+    expect(sendBtnBox480.y + sendBtnBox480.height).toBeLessThanOrEqual(480);
+    await expectZeroHorizontalOverflow(page, "390×480 keyboard + image");
+
+    // =========================================================================
+    // 8. Bilingual EN & zh-CN zero raw keys + 0 pageerror
+    // =========================================================================
+    const bodyTextEn = await page.locator("body").innerText();
+    expect(bodyTextEn).not.toContain("mobile.workroom.");
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.evaluate(() => {
+      window.localStorage.setItem("hydra.locale", "zh-CN");
+    });
+    await page.reload();
+    await openCoworkersView(page);
+    await expect(page.getByTestId("mobile-workrooms-list")).toBeVisible({ timeout: 15_000 });
+    await page.getByTestId("mobile-workrooms-list").getByText(roomTitle).first().click();
+    await expect(page.getByTestId("mobile-workroom-top-bar")).toBeVisible();
+    await expect(page.getByTestId("mobile-recipient-trigger")).toBeVisible();
+
+    const bodyTextZh = await page.locator("body").innerText();
+    expect(bodyTextZh).not.toContain("mobile.workroom.");
+    expect(bodyTextZh).not.toContain("feed.banner.");
+    await expectZeroHorizontalOverflow(page, "390×844 immersive 10-member workroom (zh-CN)");
+
+    expect(pageErrors, `Unexpected page errors: ${pageErrors.join("; ")}`).toEqual([]);
+  });
+});

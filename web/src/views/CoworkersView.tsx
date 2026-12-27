@@ -1,9 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckCircle2,
+  Clock,
   Loader2,
   Menu,
   MessageSquare,
+  PanelRightClose,
+  PanelRightOpen,
   Plus,
   RefreshCw,
   ShieldAlert,
@@ -16,6 +19,7 @@ import {
   ActionDeleteCoworkerGroup,
   type CoworkerGroup,
   type CoworkerSummary,
+  type CreateWorkroomResponse,
   type DeleteCoworkerGroupResponse,
   type HydraClient,
   type MachineInfo,
@@ -38,6 +42,9 @@ import { WorkroomMemberView } from "../components/coworkers/WorkroomMemberView.j
 import { WorkroomRightRail } from "../components/coworkers/WorkroomRightRail.js";
 import { WorkroomStageHeader } from "../components/coworkers/WorkroomStageHeader.js";
 import { WorkroomsListRail } from "../components/coworkers/WorkroomsListRail.js";
+import { getRightRailToggleIndicator } from "../components/coworkers/coworkersRailLayout.js";
+import { MobileTopBar } from "../components/mobile/MobileTopBar.js";
+import { useIsMobile } from "../components/mobile/useIsMobile.js";
 import {
   getWorkroomPrimaryWorkspace,
   type CoworkersSubView,
@@ -195,6 +202,8 @@ function CoworkersViewInner({
 }: CoworkersViewProps) {
   const { t } = useTranslation();
   const isTabVisible = useTabVisibility();
+  const isMobile = useIsMobile();
+  const [mobileInRoom, setMobileInRoom] = useState(false);
   const activeMachine = useMemo(() => {
     if (machines.length === 0) return null;
     if (selectedMachineId) {
@@ -391,7 +400,14 @@ function CoworkersViewInner({
 
   useEffect(() => {
     setGroupModal(null);
+    setMobileInRoom(false);
   }, [activeMachineId]);
+
+  useEffect(() => {
+    if (workrooms.length === 0) {
+      setMobileInRoom(false);
+    }
+  }, [workrooms.length]);
 
   // M13: Fetch starter templates lazily on first Recruit modal open (RAM-cached per machine).
   useEffect(() => {
@@ -440,6 +456,17 @@ function CoworkersViewInner({
   const isMemberImmersive = hasMeasuredContainer
     ? isMemberPerspective && railLayout.isNarrowContainer
     : isMemberPerspective;
+
+  const isWorkroomMobileImmersive =
+    machines.length > 0 &&
+    isMobile &&
+    subView === "workrooms" &&
+    Boolean(selectedWorkroom) &&
+    mobileInRoom;
+
+  const isMobileImmersive = isMemberImmersive || isWorkroomMobileImmersive;
+  const showMobileWorkroomsListOnly =
+    isMobile && subView === "workrooms" && !mobileInRoom;
 
   const isRightRailVisible =
     Boolean(selectedWorkroom) &&
@@ -526,8 +553,8 @@ function CoworkersViewInner({
 
   useEffect(() => {
     if (!isTabVisible) return;
-    onMobileImmersiveChange?.(isMemberImmersive);
-  }, [isMemberImmersive, isTabVisible, onMobileImmersiveChange]);
+    onMobileImmersiveChange?.(isMobileImmersive);
+  }, [isMobileImmersive, isTabVisible, onMobileImmersiveChange]);
 
   useEffect(() => {
     return () => {
@@ -545,9 +572,18 @@ function CoworkersViewInner({
       selectWorkroom(roomId);
       setPerspective("feed");
       setInspectedMemberId(null);
+      setMobileInRoom(true);
       closeLeftDrawer();
     },
     [selectWorkroom, closeLeftDrawer]
+  );
+
+  const handleWorkroomCreatedAndEnter = useCallback(
+    (resp: CreateWorkroomResponse) => {
+      handleWorkroomCreated(resp);
+      setMobileInRoom(true);
+    },
+    [handleWorkroomCreated]
   );
 
   const handleInspectMember = useCallback(
@@ -650,6 +686,26 @@ function CoworkersViewInner({
     return selectedWorkroom.active_schedule_count ?? 0;
   }, [selectedWorkroom, workroomSchedules]);
 
+  const mobileRightToggleIndicator = useMemo(
+    () => (selectedWorkroom ? getRightRailToggleIndicator(selectedWorkroom.members) : null),
+    [selectedWorkroom]
+  );
+
+  const mobileWorkroomSubtitle = useMemo(() => {
+    if (!selectedWorkroom) return "";
+    const statusText =
+      selectedWorkroom.needs_owner_attention && selectedWorkroom.status !== "archived"
+        ? t("workrooms.group.needsBoss")
+        : selectedWorkroom.status === "paused"
+          ? t("workrooms.status.paused")
+          : selectedWorkroom.status === "completed"
+            ? t("workrooms.status.completed")
+            : selectedWorkroom.status === "archived"
+              ? t("workrooms.status.archived")
+              : t("workrooms.status.active");
+    return `${t("rightRail.members", { count: selectedWorkroom.members.length })} · ${statusText}`;
+  }, [selectedWorkroom, t]);
+
   // Empty state: no machines enrolled
   if (machines.length === 0) {
     return (
@@ -681,8 +737,8 @@ function CoworkersViewInner({
       <header
         data-testid="coworkers-top-bar"
         className={`shrink-0 border-b border-line-subtle bg-surface-subtle px-2.5 sm:px-3 py-1.5 flex-nowrap items-center justify-between gap-1.5 ${
-          isMemberImmersive
-            ? hasMeasuredContainer
+          isMobileImmersive
+            ? hasMeasuredContainer || isWorkroomMobileImmersive
               ? "hidden"
               : "hidden lg:flex"
             : "flex"
@@ -690,6 +746,7 @@ function CoworkersViewInner({
       >
         <div className="flex items-center gap-1.5 sm:gap-2.5 min-w-0">
           {subView === "workrooms" &&
+            !showMobileWorkroomsListOnly &&
             (!hasMeasuredContainer || railLayout.showLeftDrawerTrigger) && (
               <button
                 type="button"
@@ -1058,7 +1115,21 @@ function CoworkersViewInner({
 
           {/* Center Stage */}
           <main className="flex-1 min-w-0 min-h-0 flex flex-col h-full overflow-hidden bg-canvas">
-            {!selectedWorkroom ? (
+            {showMobileWorkroomsListOnly ? (
+              <div
+                data-testid="mobile-workrooms-list"
+                className="flex-1 min-h-0 overflow-hidden bg-surface-subtle"
+              >
+                <WorkroomsListRail
+                  workrooms={workrooms}
+                  groupedWorkrooms={groupedWorkrooms}
+                  selectedWorkroomId={selectedWorkroomId}
+                  writesDisabled={writesDisabled}
+                  onSelectWorkroom={handleSelectWorkroom}
+                  onNewWorkroom={openNewWorkroomModal}
+                />
+              </div>
+            ) : !selectedWorkroom ? (
               <div className="flex-1 flex items-center justify-center p-6">
                 <div className="max-w-sm text-center space-y-2.5">
                   <MessageSquare className="h-6 w-6 text-fg-muted mx-auto" />
@@ -1079,39 +1150,147 @@ function CoworkersViewInner({
               </div>
             ) : (
               <>
-                <WorkroomStageHeader
-                  client={client}
-                  vault={vault}
-                  machineId={activeMachineId}
-                  workroom={selectedWorkroom}
-                  perspective={perspective}
-                  inspectedMember={inspectedMember}
-                  writesDisabled={writesDisabled}
-                  roomActionBusy={roomActionBusy}
-                  roomActionErr={roomActionErr}
-                  onSelectFeed={() => setPerspective("feed")}
-                  onSelectMemberView={() => {
-                    if (!inspectedMemberId && selectedWorkroom.members[0]) {
-                      setInspectedMemberId(selectedWorkroom.members[0].coworker_id);
-                    }
-                    setPerspective("member");
-                  }}
-                  onOpenMobileRightRail={openRightDrawer}
-                  activeScheduleCount={activeScheduleCount}
-                  onOpenSchedules={handleOpenSchedules}
-                  isRightRailVisible={isRightRailVisible}
-                  onToggleRightRail={handleToggleRightRail}
-                  onRunLifecycleAction={runRoomLifecycleAction}
-                  onWorkroomUpdated={handleWorkroomUpdated}
-                  onRoomActionErr={setRoomActionErr}
-                  onRequestUnlock={onRequestUnlock}
-                  hideBarOnMobile={!hasMeasuredContainer && isMemberImmersive}
-                  hideBarCompletely={hasMeasuredContainer && isMemberImmersive}
-                />
+                {isWorkroomMobileImmersive && perspective === "feed" ? (
+                  <>
+                    <MobileTopBar
+                      testId="mobile-workroom-top-bar"
+                      backTestId="mobile-workroom-back-btn"
+                      onBack={() => setMobileInRoom(false)}
+                      backAriaLabel={t("mobile.workroom.backToListAria")}
+                      title={selectedWorkroom.title}
+                      subtitle={mobileWorkroomSubtitle}
+                      rightActions={
+                        <>
+                          <button
+                            type="button"
+                            data-testid="workroom-schedules-header-btn"
+                            onClick={handleOpenSchedules}
+                            aria-label={
+                              activeScheduleCount > 0
+                                ? t("schedules.headerBtnWithCountAria", {
+                                    count: activeScheduleCount,
+                                  })
+                                : t("schedules.headerBtnAria")
+                            }
+                            className={`h-8 inline-flex items-center justify-center rounded-lg border text-[11px] font-medium transition shrink-0 ${
+                              activeScheduleCount > 0
+                                ? "gap-1 px-1.5 border-info-line bg-info-subtle text-info"
+                                : "w-8 px-0 border-line bg-surface hover:bg-hover text-fg-secondary"
+                            }`}
+                          >
+                            <Clock className="h-4 w-4 shrink-0" />
+                            {activeScheduleCount > 0 && (
+                              <span
+                                data-testid="workroom-schedules-header-badge"
+                                className="tabular-nums text-[10.5px] leading-none font-semibold"
+                              >
+                                {activeScheduleCount}
+                              </span>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="toggle-right-rail-btn"
+                            onClick={handleToggleRightRail}
+                            aria-label={
+                              isRightRailVisible
+                                ? t("workroom.collapseRightRail")
+                                : t("workroom.expandRightRail")
+                            }
+                            aria-pressed={isRightRailVisible}
+                            className={`h-8 inline-flex items-center justify-center rounded-lg border text-[11px] font-medium transition shrink-0 ${
+                              isRightRailVisible
+                                ? "w-8 px-0 border-accent-line bg-active text-fg"
+                                : "gap-1 px-1.5 border-line bg-surface hover:bg-hover text-fg-secondary"
+                            }`}
+                          >
+                            {isRightRailVisible ? (
+                              <PanelRightClose className="h-4 w-4 shrink-0" />
+                            ) : (
+                              <>
+                                <PanelRightOpen className="h-4 w-4 shrink-0" />
+                                <span
+                                  data-testid="toggle-right-rail-member-count"
+                                  className="tabular-nums text-[10.5px] leading-none"
+                                >
+                                  {mobileRightToggleIndicator?.memberCount ??
+                                    selectedWorkroom.members.length}
+                                </span>
+                                {mobileRightToggleIndicator?.statusTone && (
+                                  <span
+                                    aria-hidden="true"
+                                    data-testid={`toggle-right-rail-dot-${mobileRightToggleIndicator.statusTone}`}
+                                    className={`h-1.5 w-1.5 rounded-full shrink-0 ${
+                                      mobileRightToggleIndicator.statusTone === "error"
+                                        ? "bg-danger-solid"
+                                        : mobileRightToggleIndicator.statusTone === "running"
+                                          ? "bg-info-solid animate-pulse"
+                                          : "bg-warning-solid"
+                                    }`}
+                                  />
+                                )}
+                              </>
+                            )}
+                          </button>
+                        </>
+                      }
+                    />
+                    {roomActionErr && (
+                      <div
+                        role="alert"
+                        className="shrink-0 flex items-center justify-between gap-2 border-b border-danger-line bg-danger-subtle px-3 py-1.5 text-xs text-danger"
+                      >
+                        <span className="truncate">{roomActionErr}</span>
+                        <button
+                          type="button"
+                          onClick={() => setRoomActionErr("")}
+                          aria-label={t("coworkers.dismissErrorAria")}
+                          className="shrink-0 text-danger hover:opacity-80"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <WorkroomStageHeader
+                    client={client}
+                    vault={vault}
+                    machineId={activeMachineId}
+                    workroom={selectedWorkroom}
+                    perspective={perspective}
+                    inspectedMember={inspectedMember}
+                    writesDisabled={writesDisabled}
+                    roomActionBusy={roomActionBusy}
+                    roomActionErr={roomActionErr}
+                    onSelectFeed={() => setPerspective("feed")}
+                    onSelectMemberView={() => {
+                      if (!inspectedMemberId && selectedWorkroom.members[0]) {
+                        setInspectedMemberId(selectedWorkroom.members[0].coworker_id);
+                      }
+                      setPerspective("member");
+                    }}
+                    onOpenMobileRightRail={openRightDrawer}
+                    activeScheduleCount={activeScheduleCount}
+                    onOpenSchedules={handleOpenSchedules}
+                    isRightRailVisible={isRightRailVisible}
+                    onToggleRightRail={handleToggleRightRail}
+                    onRunLifecycleAction={runRoomLifecycleAction}
+                    onWorkroomUpdated={handleWorkroomUpdated}
+                    onRoomActionErr={setRoomActionErr}
+                    onRequestUnlock={onRequestUnlock}
+                    hideBarOnMobile={!hasMeasuredContainer && isMemberImmersive}
+                    hideBarCompletely={hasMeasuredContainer && isMemberImmersive}
+                  />
+                )}
 
                 {/* Center Body: Room Feed OR Live Member View */}
                 {perspective === "feed" ? (
-                  <div className="flex-1 min-h-0 overflow-hidden p-2 sm:p-3">
+                  <div
+                    className={`flex-1 min-h-0 overflow-hidden ${
+                      isWorkroomMobileImmersive ? "p-0" : "p-2 sm:p-3"
+                    }`}
+                  >
                     {loadingRoom && messages.length === 0 ? (
                       <div className="h-full flex items-center justify-center text-xs text-fg-muted gap-2">
                         <Loader2 className="h-4 w-4 animate-spin" />
@@ -1130,6 +1309,7 @@ function CoworkersViewInner({
                           hasMore={hasMoreMessages}
                           loadingMore={loadingMoreMessages}
                           writesDisabled={writesDisabled}
+                          isMobileImmersive={isWorkroomMobileImmersive}
                           onLoadMore={handleLoadMoreFeed}
                           onCollapseHistory={handleCollapseHistory}
                           onMessagePosted={handleMessagePosted}
@@ -1325,7 +1505,7 @@ function CoworkersViewInner({
         setSubView={setSubView}
         setPerspective={setPerspective}
         loadAll={loadAll}
-        handleWorkroomCreated={handleWorkroomCreated}
+        handleWorkroomCreated={handleWorkroomCreatedAndEnter}
         onRequestUnlock={onRequestUnlock}
       />
     </div>

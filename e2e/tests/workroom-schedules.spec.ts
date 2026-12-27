@@ -190,6 +190,10 @@ test.describe("Workroom Scheduled Triggers Visual Picker E2E", () => {
     await openCoworkersView(page);
     await page.getByTestId("coworkers-tab-workrooms").click();
 
+    const mobileList = page.getByTestId("mobile-workrooms-list");
+    await expect(mobileList).toBeVisible({ timeout: 15_000 });
+    await mobileList.getByText("Schedules E2E Room").first().click();
+
     const headerClockBtn = page.getByTestId("workroom-schedules-header-btn");
     await expect(headerClockBtn).toBeVisible({ timeout: 15_000 });
     await headerClockBtn.click();

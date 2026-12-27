@@ -321,4 +321,17 @@ describe("SessionChatComposerDock", () => {
     )[0];
     expect(disabledSubmitBtn.props.disabled).toBe(true);
   });
+
+  it("uses native <label htmlFor> + sr-only file input (never display:none hidden) for iOS WebKit image attach", () => {
+    const html = renderToStaticMarkup(<SessionChatComposerDock {...makeProps()} />);
+    expect(html).toMatch(
+      /<label[^>]*for="hydra-session-image-input-m-1"[^>]*aria-label="Attach image"/
+    );
+    expect(html).toMatch(
+      /<input[^>]*id="hydra-session-image-input-m-1"[^>]*class="sr-only"/
+    );
+    expect(html).not.toMatch(
+      /<input[^>]*id="hydra-session-image-input-m-1"[^>]*class="hidden"/
+    );
+  });
 });

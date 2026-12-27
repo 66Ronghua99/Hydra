@@ -18,6 +18,7 @@ import {
   MediaFilePreview,
   MediaFilePreviewView,
   bindMediaPreviewObjectUrl,
+  openBlobUrlInNewTab,
 } from "./MediaFilePreview.js";
 
 const SAMPLE_PNG_BASE64 = "iVBORw0KGgo="; // PNG 8-byte magic header: 89 50 4E 47 0D 0A 1A 0A
@@ -562,5 +563,55 @@ describe("File viewer stale-file target-key scoping", () => {
     expect(modalLoading.activeFile).toBeNull();
     expect(modalLoading.isBinaryMedia).toBe(false);
     expect(modalLoading.showMediaPreview).toBe(false);
+  });
+});
+
+describe("openBlobUrlInNewTab (iOS Safari / PWA Bug A fix)", () => {
+  it("opens blob URL via window.open(url, '_blank') WITHOUT noopener or noreferrer", () => {
+    const fakePopup = {} as Window;
+    const openSpy = vi.fn(() => fakePopup);
+    const fakeWin = { open: openSpy } as unknown as Pick<Window, "open">;
+
+    const opened = openBlobUrlInNewTab("blob:https://hydra.local/pdf-123", fakeWin);
+
+    expect(opened).toBe(true);
+    expect(openSpy).toHaveBeenCalledTimes(1);
+    expect(openSpy).toHaveBeenCalledWith("blob:https://hydra.local/pdf-123", "_blank");
+    // Must NEVER pass a 3rd windowFeatures arg containing noopener/noreferrer
+    expect(openSpy.mock.calls[0]?.length).toBe(2);
+  });
+
+  it("falls back to synthetic same-origin <a target='_blank'> when window.open returns null (iOS PWA block)", () => {
+    const openSpy = vi.fn(() => null);
+    const clickSpy = vi.fn();
+    const removeSpy = vi.fn();
+    const appendSpy = vi.fn();
+    const createdAnchor: Record<string, unknown> = {
+      href: "",
+      target: "",
+      rel: "",
+      style: { display: "" },
+      click: clickSpy,
+      remove: removeSpy,
+    };
+    const fakeDoc = {
+      createElement: vi.fn(() => createdAnchor),
+      body: { appendChild: appendSpy, removeChild: removeSpy },
+    } as unknown as Pick<Document, "createElement" | "body">;
+
+    const opened = openBlobUrlInNewTab(
+      "blob:https://hydra.local/pdf-ios-pwa",
+      { open: openSpy },
+      fakeDoc
+    );
+
+    expect(opened).toBe(true);
+    expect(openSpy).toHaveBeenCalledWith("blob:https://hydra.local/pdf-ios-pwa", "_blank");
+    expect(createdAnchor.href).toBe("blob:https://hydra.local/pdf-ios-pwa");
+    expect(createdAnchor.target).toBe("_blank");
+    expect(createdAnchor.rel).toBe("");
+    expect(appendSpy).toHaveBeenCalledWith(createdAnchor);
+    expect(clickSpy).toHaveBeenCalledTimes(1);
+    expect(removeSpy).toHaveBeenCalledTimes(1);
   });
 });

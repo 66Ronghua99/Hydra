@@ -270,6 +270,41 @@ export function MediaFilePreviewView({
   );
 }
 
+/**
+ * Opens a same-origin `blob:` URL in a new tab safely on iOS Safari / PWA.
+ * CRITICAL: Never pass `"noopener,noreferrer"` for `blob:` URLs — doing so severs
+ * the browsing context on iOS WebKit and causes a blank white tab.
+ * Falls back to a synthetic same-origin `<a target="_blank">` click if `window.open`
+ * returns `null` (e.g., iOS standalone PWA popup suppression).
+ */
+export function openBlobUrlInNewTab(
+  blobUrl: string,
+  win: Pick<Window, "open"> | undefined = typeof window !== "undefined" ? window : undefined,
+  doc: Pick<Document, "createElement" | "body"> | undefined = typeof document !== "undefined"
+    ? document
+    : undefined
+): boolean {
+  if (!blobUrl) return false;
+  if (win && typeof win.open === "function") {
+    const opened = win.open(blobUrl, "_blank");
+    if (opened) return true;
+  }
+  if (doc && typeof doc.createElement === "function" && doc.body) {
+    const a = doc.createElement("a");
+    a.href = blobUrl;
+    a.target = "_blank";
+    a.style.display = "none";
+    doc.body.appendChild(a);
+    try {
+      a.click();
+    } finally {
+      doc.body.removeChild(a);
+    }
+    return true;
+  }
+  return false;
+}
+
 export function MediaFilePreview({
   file,
   filePath,
@@ -324,8 +359,8 @@ export function MediaFilePreview({
   };
 
   const handleOpenNewTab = () => {
-    if (!blobUrl || typeof window === "undefined") return;
-    window.open(blobUrl, "_blank", "noopener,noreferrer");
+    if (!blobUrl) return;
+    openBlobUrlInNewTab(blobUrl);
   };
 
   return (

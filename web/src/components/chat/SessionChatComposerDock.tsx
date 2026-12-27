@@ -223,6 +223,15 @@ export function SessionChatComposerDock({
 }: SessionChatComposerDockProps) {
   const { t } = useTranslation();
 
+  const imageInputId = `hydra-session-image-input-${(machineId || "active").replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+  const imageAttachDisabled =
+    !supportsImages ||
+    attachmentsDisabled ||
+    sending ||
+    processingImages ||
+    pendingInteractions.length > 0 ||
+    attachedImages.length >= MAX_PROMPT_IMAGES;
+
   return (
     <div
       className={`shrink-0 border-t border-line-subtle bg-surface-subtle px-3 pt-2 safe-pb transition ${
@@ -406,11 +415,13 @@ export function SessionChatComposerDock({
         />
 
         <input
+          id={imageInputId}
           ref={imageInputRef}
           type="file"
           accept={ALLOWED_IMAGE_MIMES.join(",")}
           multiple
-          className="hidden"
+          disabled={imageAttachDisabled}
+          className="sr-only"
           onChange={(e) => {
             if (e.target.files && e.target.files.length > 0) {
               onAddImageFiles(e.target.files);
@@ -482,26 +493,30 @@ export function SessionChatComposerDock({
             }
             side="top"
           >
-            <button
-              type="button"
-              disabled={
-                !supportsImages ||
-                attachmentsDisabled ||
-                sending ||
-                processingImages ||
-                pendingInteractions.length > 0 ||
-                attachedImages.length >= MAX_PROMPT_IMAGES
-              }
-              onClick={() => imageInputRef.current?.click()}
+            <label
+              htmlFor={imageAttachDisabled ? undefined : imageInputId}
+              role="button"
+              tabIndex={imageAttachDisabled ? -1 : 0}
+              aria-disabled={imageAttachDisabled || undefined}
               aria-label={t("chat.view.attachImageAria")}
-              className="h-11 w-8 sm:w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface hover:bg-hover text-fg-muted hover:text-fg disabled:opacity-40 transition"
+              onKeyDown={(e) => {
+                if (!imageAttachDisabled && (e.key === "Enter" || e.key === " ")) {
+                  e.preventDefault();
+                  imageInputRef.current?.click();
+                }
+              }}
+              className={`h-11 w-8 sm:w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface text-fg-muted transition ${
+                imageAttachDisabled
+                  ? "opacity-40 pointer-events-none"
+                  : "cursor-pointer hover:bg-hover hover:text-fg"
+              }`}
             >
               {processingImages ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
               ) : (
                 <ImagePlus className="h-4 w-4" />
               )}
-            </button>
+            </label>
           </Tooltip>
           <Tooltip
             content={
