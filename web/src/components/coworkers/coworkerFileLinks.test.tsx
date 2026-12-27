@@ -373,6 +373,30 @@ describe("RoomFeedMessageCard Referenced Files chip bar", () => {
     expect(html).not.toContain('data-testid="feed-file-workspace-select-77"');
   });
 
+  it("clamps long inline file paths and referenced file chips inside narrow RoomFeedMessageCard containers", () => {
+    const room = makeWorkroom();
+    const longAbsPath =
+      "/Users/cory/Movies/Temp/very_long_subdirectory_name/measure_ab_tokens_comparison_report.py";
+    const html = renderCard(`Check \`${longAbsPath}\` please.`, room, "/Users/dev/codes/app");
+
+    // Card body wrapper clamps overflow on narrow screens
+    expect(html).toContain(
+      'class="min-w-0 overflow-hidden text-xs text-fg leading-relaxed [overflow-wrap:anywhere]"'
+    );
+    // Inline file chip truncates cleanly inside card width
+    expect(html).toMatch(
+      /<button[^>]*data-testid="inline-file-link"[^>]*class="[^"]*max-w-full min-w-0[^"]*"/
+    );
+    expect(html).toContain(`<span class="truncate min-w-0">${longAbsPath}</span>`);
+    // Referenced file chip bar also bounds and truncates long filenames
+    expect(html).toMatch(
+      /<button[^>]*data-testid="feed-file-chip"[^>]*class="[^"]*max-w-full min-w-0[^"]*"/
+    );
+    expect(html).toContain(
+      '<span class="font-mono font-medium truncate min-w-0 max-w-[180px] sm:max-w-[220px]">measure_ab_tokens_comparison_report.py</span>'
+    );
+  });
+
   it("memoizes extractMessageFileReferences across unrelated workroom updates (MF-1 perf regression)", () => {
     const spy = protocolSpy.extractMessageFileReferences!;
     spy.mockClear();
