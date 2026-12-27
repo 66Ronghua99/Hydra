@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { DesktopMessages } from "../i18n/en";
 import {
-  allCodingClisMissing,
   getBinaryCheck,
   isNonTailscaleRemoteUrl,
   redactProxyUrlForDisplay,
@@ -35,6 +34,7 @@ import {
   type ServiceStatus,
   type UpdateCheckResult,
 } from "../utils/tauriApi";
+import { CodingClisCard } from "./CodingClisCard";
 import { UpdateCard } from "./UpdateCard";
 
 const ALL_CLIS = ["agy", "codex", "omp", "kimi-code", "opencode", "qwen-code", "claude"] as const;
@@ -1444,64 +1444,20 @@ export function RoleDashboard({
                 </button>
               )}
             </div>
-
-            <div>
-              <h3>{t.dashboard.codingClisTitle}</h3>
-              <ul className="check-list" data-testid="coding-clis-list">
-                {snapshot.coding_clis.map((cli) => (
-                  <li key={cli.id}>
-                    <code>{cli.id}</code>
-                    <span
-                      className={`pill ${cli.installed ? "pill-ok" : "pill-neutral"}`}
-                      data-testid={`cli-pill-${cli.id}`}
-                    >
-                      {cli.installed ? t.status.installed : t.status.optionalNotInstalled}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            </div>
           </div>
-
-          {allCodingClisMissing(snapshot) && (
-            <div className="alert alert-info" style={{ marginTop: 10, marginBottom: 0 }}>
-              {t.dashboard.codingClisAllMissingHint}
-            </div>
-          )}
-
-          {isManaged && (
-            <details
-              className="advanced-details"
-              style={{ marginTop: 10 }}
-              data-testid="windows-cli-install-guides"
-            >
-              <summary>{t.dashboard.windowsCliInstallTitle}</summary>
-              <div className="cli-guide-list">
-                {windowsInstallGuides.map((guide) => (
-                  <div key={guide.id} className="cmd-box" style={{ margin: 0 }}>
-                    <div className="cmd-row">
-                      <span>
-                        <strong>{guide.id}:</strong> <code>{guide.command}</code>
-                      </span>
-                      <button
-                        type="button"
-                        className="btn btn-secondary"
-                        onClick={() => void handleCopyText(`cli-${guide.id}`, guide.command)}
-                      >
-                        {copiedKey === `cli-${guide.id}` ? t.copied : t.copy}
-                      </button>
-                    </div>
-                    {guide.requiresGitBash && (
-                      <p className="muted" style={{ marginTop: 4, marginBottom: 0 }}>
-                        {t.dashboard.kimiGitBashHint}
-                      </p>
-                    )}
-                  </div>
-                ))}
-              </div>
-            </details>
-          )}
         </section>
+      )}
+
+      {/* Coding CLIs Auto-Update & Controlled Install Card (next to UpdateCard) */}
+      {hasWorkerOnHost && (
+        <CodingClisCard
+          snapshot={snapshot}
+          isManaged={isManaged}
+          windowsInstallGuides={windowsInstallGuides}
+          t={t}
+          onBanner={onBanner}
+          onRefresh={onRefresh}
+        />
       )}
 
       {/* Companion Self-Update Card */}
