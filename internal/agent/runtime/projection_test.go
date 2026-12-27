@@ -433,6 +433,7 @@ func TestHandleTurnFinishedCancelWatchdogAndDriverRaceNoDuplicateOrClobber(t *te
 	var turnFinishedCount atomic.Int32
 	var listenerCount atomic.Int32
 	turnFinishedCh := make(chan struct{}, 4)
+	listenerCh := make(chan struct{}, 4)
 
 	var scanCallNum atomic.Int32
 	scan1Entered := make(chan struct{})
@@ -466,6 +467,7 @@ func TestHandleTurnFinishedCancelWatchdogAndDriverRaceNoDuplicateOrClobber(t *te
 
 	mgr.AddTurnFinishedListener(func(_ SessionKey, _ error) {
 		listenerCount.Add(1)
+		listenerCh <- struct{}{}
 	})
 
 	ctx := context.Background()
@@ -504,12 +506,17 @@ func TestHandleTurnFinishedCancelWatchdogAndDriverRaceNoDuplicateOrClobber(t *te
 		t.Fatalf("timed out waiting for driver OnTurnFinished to enter ScanSessionNow")
 	}
 
-	// Let watchdog finish first -> transitions session to idle and emits OnTurnFinished once.
+	// Let watchdog finish first -> transitions session to idle and emits OnTurnFinished + listeners once.
 	close(releaseScan1)
 	select {
 	case <-turnFinishedCh:
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for watchdog OnTurnFinished")
+	}
+	select {
+	case <-listenerCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for watchdog turnFinishedListener")
 	}
 
 	// Start Turn 2 immediately while the concurrent driver OnTurnFinished is still paused in ScanSessionNow.

@@ -244,3 +244,58 @@ func matchesAnyActiveRuntimePath(activePaths []string, candidate string) bool {
 	}
 	return false
 }
+
+func samePath(a, b string) bool {
+	if strings.TrimSpace(a) == "" || strings.TrimSpace(b) == "" {
+		return false
+	}
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if ca == cb {
+		return true
+	}
+	ra, errA := filepath.EvalSymlinks(ca)
+	rb, errB := filepath.EvalSymlinks(cb)
+	return errA == nil && errB == nil && filepath.Clean(ra) == filepath.Clean(rb)
+}
+
+func sameOrSubPath(parent, child string) bool {
+	if samePath(parent, child) {
+		return true
+	}
+	cp, cc := filepath.Clean(parent), filepath.Clean(child)
+	if rp, err := filepath.EvalSymlinks(cp); err == nil {
+		cp = filepath.Clean(rp)
+	}
+	if rc, err := filepath.EvalSymlinks(cc); err == nil {
+		cc = filepath.Clean(rc)
+	}
+	if cp == cc {
+		return true
+	}
+	return strings.HasPrefix(cc, cp+string(filepath.Separator))
+}
+
+func projectName(projectPath string) string {
+	trimmed := strings.TrimSpace(projectPath)
+	if trimmed == "" {
+		return ""
+	}
+	return filepath.Base(filepath.Clean(trimmed))
+}
+
+func projectID(projectPath string) string {
+	trimmed := strings.TrimSpace(projectPath)
+	if trimmed == "" {
+		return ""
+	}
+	return adapters.ProjectID(trimmed)
+}
+
+func isGitRepo(projectPath string) bool {
+	trimmed := strings.TrimSpace(projectPath)
+	if trimmed == "" {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(trimmed, ".git"))
+	return err == nil
+}

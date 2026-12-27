@@ -284,6 +284,115 @@ func (g *Guard) ValidateEffort(effort string) *protocol.RPCError {
 	return ValidateEffort(effort)
 }
 
+// PromptConfig carries optional per-session / per-prompt runtime overrides
+// validated against local CLI policy rules.
+type PromptConfig struct {
+	PermissionMode *string
+	Model          *string
+	Effort         *string
+	AgentMode      *string
+}
+
+// ValidatePromptConfig validates optional permission_mode, model, effort, and
+// agent_mode overrides against a single CLI's local policy.
+func ValidatePromptConfig(agentType string, policy config.CLIPolicy, cfg PromptConfig) *protocol.RPCError {
+	effectivePM := ""
+	if cfg.PermissionMode != nil {
+		pm := strings.ToLower(strings.TrimSpace(*cfg.PermissionMode))
+		if pm != "" && !protocol.IsValidPermissionMode(pm) {
+			return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid permission_mode: " + pm}
+		}
+		if pm == protocol.PermissionModeFullAccess && !policy.AllowFullAccess {
+			return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "full-access permission mode is disabled by local machine policy"}
+		}
+		effectivePM = pm
+	}
+	if cfg.Model != nil {
+		model := strings.TrimSpace(*cfg.Model)
+		if model != "" {
+			if strings.ContainsAny(model, "\x00\r\n") || len(model) > 256 {
+				return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid model identifier"}
+			}
+			if len(policy.AllowedModels) > 0 {
+				allowed := false
+				for _, am := range policy.AllowedModels {
+					if strings.TrimSpace(am) == model {
+						allowed = true
+						break
+					}
+				}
+				if !allowed {
+					return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "model not in local allowed_models policy: " + model}
+				}
+			}
+		}
+	}
+	if cfg.Effort != nil {
+		if rpcErr := ValidateEffort(*cfg.Effort); rpcErr != nil {
+			return rpcErr
+		}
+	}
+	if cfg.AgentMode != nil {
+		mode := strings.TrimSpace(*cfg.AgentMode)
+		if mode != "" {
+			if strings.ContainsAny(mode, "\x00\r\n") || len(mode) > 128 {
+				return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid agent_mode identifier"}
+			}
+			if effectivePM == protocol.PermissionModeReadOnly && clidesc.IsPrivilegedAgentMode(agentType, mode) {
+				return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "privileged agent_mode is not allowed with read-only permission_mode"}
+			}
+			if clidesc.IsPrivilegedAgentMode(agentType, mode) && !policy.AllowFullAccess {
+				return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "auto-approval agent_mode is disabled by local machine policy"}
+			}
+		}
+	}
+	return nil
+}
+
+// ValidatePromptPolicyFromConfig validates machine read-only mode, CLI allowlist,
+// and per-CLI prompt overrides directly against a config snapshot when no Guard
+// instance is attached (e.g. unit tests).
+func ValidatePromptPolicyFromConfig(cfg *config.Config, agentType string, promptCfg PromptConfig) *protocol.RPCError {
+	var policy config.CLIPolicy
+	if cfg != nil {
+		if cfg.Mode == config.ModeReadOnly {
+			return &protocol.RPCError{Code: protocol.ErrMachineReadOnly, Message: "machine is in read-only kill-switch mode"}
+		}
+		if agentType != "" {
+			enabled := false
+			for _, c := range cfg.EnabledCLIs {
+				if strings.TrimSpace(c) == agentType {
+					enabled = true
+					break
+				}
+			}
+			if !enabled {
+				return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "cli not in allowlist: " + agentType}
+			}
+		}
+		policy = cfg.CLIPolicies[agentType]
+	}
+	return ValidatePromptConfig(agentType, policy, promptCfg)
+}
+
+// ValidatePromptPolicy re-verifies machine read-only mode, CLI/path allowlists,
+// and per-CLI prompt configuration overrides against the Guard's active config.
+func (g *Guard) ValidatePromptPolicy(agentType, projectPath string, promptCfg PromptConfig) *protocol.RPCError {
+	if g.Mode() == config.ModeReadOnly {
+		return &protocol.RPCError{Code: protocol.ErrMachineReadOnly, Message: "machine is in read-only kill-switch mode"}
+	}
+	if rpcErr := g.ValidateCLIAndPath(agentType, projectPath); rpcErr != nil {
+		return rpcErr
+	}
+	g.mu.Lock()
+	p := g.cliPolicies[agentType]
+	if len(p.AllowedModels) > 0 {
+		p.AllowedModels = append([]string(nil), p.AllowedModels...)
+	}
+	g.mu.Unlock()
+	return ValidatePromptConfig(agentType, p, promptCfg)
+}
+
 // ValidateAgentMode verifies that agentMode (when non-empty) is well-formed and does not
 // bypass allow_full_access=false by selecting a privileged/auto-approval CLI mode.
 func (g *Guard) ValidateAgentMode(agentType, mode string) *protocol.RPCError {
