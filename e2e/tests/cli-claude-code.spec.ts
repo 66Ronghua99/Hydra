@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { test as baseTest, expect } from "@playwright/test";
 import { loginAndUnlock, setMachineMode } from "../src/fixtures.js";
-import { startQAEnv, stopQAEnv } from "../src/qa-env.js";
+import { startQAEnv, stopQAEnv, type QAEnvHandle } from "../src/qa-env.js";
 
 function writeExecutable(filePath: string, content: string): void {
   fs.writeFileSync(filePath, content, { mode: 0o755 });
@@ -110,25 +110,26 @@ baseTest.describe("Stage 2: Native Claude Code & Non-Invasive Provider Profiles 
       baseTest.setTimeout(150_000);
       const { rootDir, binDir } = createFakeStage2BinDir();
       const claudeProjectsDir = path.join(rootDir, "claude-projects");
-
-      const env = await startQAEnv({
-        mode: "fake",
-        skipBuild: process.env.HYDRA_QA_SKIP_BUILD === "1",
-        extraAgentEnv: {
-          HYDRA_CLI_INSTALL_TEST_BIN_DIR: binDir,
-          HYDRA_CLAUDE_DIR: claudeProjectsDir,
-        },
-      });
+      let env: QAEnvHandle | undefined;
 
       const providerSecret = "sk-minimax-stage2-e2e-secret-9e4d";
       const expectedMask = "••••9e4d";
-      const profilesFilePath = path.join(env.agentConfigDir, "secrets", "claude_profiles.json");
-      const configYamlPath = path.join(env.agentConfigDir, "config.yaml");
-      const hostClaudeSettingsPath = env.qaHomeDir
-        ? path.join(env.qaHomeDir, ".claude", "settings.json")
-        : "";
 
       try {
+        env = await startQAEnv({
+          mode: "fake",
+          skipBuild: process.env.HYDRA_QA_SKIP_BUILD === "1",
+          extraAgentEnv: {
+            HYDRA_CLI_INSTALL_TEST_BIN_DIR: binDir,
+            HYDRA_CLAUDE_DIR: claudeProjectsDir,
+          },
+        });
+        const profilesFilePath = path.join(env.agentConfigDir, "secrets", "claude_profiles.json");
+        const configYamlPath = path.join(env.agentConfigDir, "config.yaml");
+        const hostClaudeSettingsPath = env.qaHomeDir
+          ? path.join(env.qaHomeDir, ".claude", "settings.json")
+          : "";
+
         seedClaudeJsonlSession(claudeProjectsDir, env.repoDir);
 
         await loginAndUnlock(page, env);
@@ -283,7 +284,9 @@ baseTest.describe("Stage 2: Native Claude Code & Non-Invasive Provider Profiles 
         );
         expect(hasOverflow).toBe(false);
       } finally {
-        await stopQAEnv(env);
+        if (env) {
+          await stopQAEnv(env);
+        }
         fs.rmSync(rootDir, { recursive: true, force: true });
       }
     }

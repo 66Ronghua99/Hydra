@@ -38,16 +38,17 @@ const (
 	wsPingInterval            = 25 * time.Second
 	wsPingTimeout             = 20 * time.Second
 	wsMaxMissedPings          = 3
-	agentWriteTimeout         = 45 * time.Second
-	rpcTimeout                = 20 * time.Second
-	fileTreeRPCTimeout        = 45 * time.Second
-	fileReadRPCTimeout        = 60 * time.Second
-	rawFileRPCTimeout         = 90 * time.Second
-	refreshAccountRPCTimeout  = 65 * time.Second
-	aiDraftCoworkerRPCTimeout = 125 * time.Second
-	selfUpdateRPCTimeout      = 6*time.Minute + 15*time.Second
-	streamSessionTimeout      = 12 * time.Second
-	notifyTimeout         = 15 * time.Second
+	agentWriteTimeout            = 45 * time.Second
+	rpcTimeout                   = 30 * time.Second
+	fileTreeRPCTimeout           = 50 * time.Second
+	fileReadRPCTimeout           = 65 * time.Second
+	rawFileRPCTimeout            = 95 * time.Second
+	refreshAccountRPCTimeout     = 65 * time.Second
+	aiDraftCoworkerRPCTimeout    = 125 * time.Second
+	selfUpdateRPCTimeout         = 6*time.Minute + 15*time.Second
+	streamSessionTimeout         = 12 * time.Second
+	maxStreamSessionsConcurrency = 16
+	notifyTimeout                = 15 * time.Second
 	clientSendBuffer           = 64
 	clientWriteTimeout         = 5 * time.Second
 	clientCompressionThreshold = 8 << 10
@@ -258,14 +259,15 @@ type Router struct {
 	activeMediaStreams map[string]activeMediaStreamEntry
 	onMachineConnected func(MachineRuntimeMeta)
 
-	// Optional test timing overrides (zero means package defaults).
-	wsPingIntervalOverride         time.Duration
-	wsPingTimeoutOverride          time.Duration
-	wsMaxMissedPingsOverride       int
-	agentWriteTimeoutOverride      time.Duration
-	rawFileTimeoutOverride         time.Duration
-	mediaStreamIdleTimeoutOverride time.Duration
-	mediaStreamMaxDurationOverride time.Duration
+	// Optional test timing/concurrency overrides (zero means package defaults).
+	wsPingIntervalOverride            time.Duration
+	wsPingTimeoutOverride             time.Duration
+	wsMaxMissedPingsOverride          int
+	agentWriteTimeoutOverride         time.Duration
+	rawFileTimeoutOverride            time.Duration
+	mediaStreamIdleTimeoutOverride    time.Duration
+	mediaStreamMaxDurationOverride    time.Duration
+	streamSessionsConcurrencyOverride int
 }
 
 func (rt *Router) effectiveWSPingInterval() time.Duration {
@@ -315,6 +317,13 @@ func (rt *Router) effectiveMediaStreamMaxDuration() time.Duration {
 		return rt.mediaStreamMaxDurationOverride
 	}
 	return mediaStreamMaxDuration
+}
+
+func (rt *Router) effectiveStreamSessionsConcurrency() int {
+	if rt.streamSessionsConcurrencyOverride > 0 {
+		return rt.streamSessionsConcurrencyOverride
+	}
+	return maxStreamSessionsConcurrency
 }
 
 func NewRouter(st *store.Store, authSvc *auth.Service, disp *notify.Dispatcher, publicBaseURL string) *Router {
@@ -695,56 +704,6 @@ func (rt *Router) handleMachineRPC(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeRelayJSON(w, http.StatusOK, resp)
-}
-
-func (rt *Router) handleStreamSessions(w http.ResponseWriter, r *http.Request) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		writeRelayError(w, http.StatusInternalServerError, "streaming unsupported")
-		return
-	}
-	w.Header().Set("Content-Type", "application/x-ndjson")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	flusher.Flush()
-
-	rt.mu.RLock()
-	conns := make([]*machineConn, 0, len(rt.machines))
-	for _, mc := range rt.machines {
-		conns = append(conns, mc)
-	}
-	rt.mu.RUnlock()
-
-	var writeMu sync.Mutex
-	var wg sync.WaitGroup
-	for _, mc := range conns {
-		wg.Add(1)
-		go func(m *machineConn) {
-			defer wg.Done()
-			ctx, cancel := context.WithTimeout(r.Context(), streamSessionTimeout)
-			defer cancel()
-			resp, err := m.callRPC(ctx, protocol.ActionListSessions, json.RawMessage(`{}`))
-			line := map[string]any{"machine_id": m.id}
-			if err != nil {
-				line["error"] = err.Error()
-			} else if resp.Error != nil {
-				line["error"] = resp.Error.Message
-			} else if len(bytes.TrimSpace(resp.Payload)) > 0 {
-				line["data"] = resp.Payload
-			} else {
-				line["data"] = json.RawMessage("null")
-			}
-			b, marshalErr := marshalNoEscape(line)
-			if marshalErr != nil {
-				return
-			}
-			writeMu.Lock()
-			_, _ = w.Write(append(b, '\n'))
-			flusher.Flush()
-			writeMu.Unlock()
-		}(mc)
-	}
-	wg.Wait()
 }
 
 func (rt *Router) handleAgentWS(w http.ResponseWriter, r *http.Request) {
@@ -1904,23 +1863,6 @@ func isKnownAction(action string) bool {
 		return true
 	default:
 		return false
-	}
-}
-
-func rpcTimeoutForAction(action string) time.Duration {
-	switch action {
-	case protocol.ActionSelfUpdate:
-		return selfUpdateRPCTimeout
-	case protocol.ActionAIDraftCoworker:
-		return aiDraftCoworkerRPCTimeout
-	case protocol.ActionRefreshCLIAccount:
-		return refreshAccountRPCTimeout
-	case protocol.ActionFileRead:
-		return fileReadRPCTimeout
-	case protocol.ActionFileTree, protocol.ActionFileDelete:
-		return fileTreeRPCTimeout
-	default:
-		return rpcTimeout
 	}
 }
 

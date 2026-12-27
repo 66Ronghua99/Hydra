@@ -2639,3 +2639,33 @@ func TestMachineNetworkConfigRPCsSecurityRedactionAndPersistence(t *testing.T) {
 			sawRedactedOK, sawFailed, sawReadOnly, sawReplay, auditText)
 	}
 }
+
+func TestHubAgentRPCTimeoutContract(t *testing.T) {
+	const minMargin = 5 * time.Second
+	tc := &TunnelClient{}
+
+	actions := []string{
+		protocol.ActionListSessions,
+		protocol.ActionSendPrompt,
+		protocol.ActionFileWrite,
+		protocol.ActionFileTree,
+		protocol.ActionFileDelete,
+		protocol.ActionFileRead,
+		protocol.ActionRefreshCLIAccount,
+		protocol.ActionAIDraftCoworker,
+		protocol.ActionSelfUpdate,
+	}
+	for _, action := range actions {
+		agentTO := tc.rpcTimeoutForAction(action)
+		hubTO := relay.RPCTimeoutForAction(action)
+		if hubTO < agentTO+minMargin {
+			t.Errorf("timeout inversion/insufficient margin for %q: hub=%v agent=%v (want hub >= agent + %v)", action, hubTO, agentTO, minMargin)
+		}
+	}
+
+	rawAgentTO := tc.rpcTimeoutForAction(protocol.ActionFileReadRaw)
+	rawHubTO := relay.RawFileRPCTimeout()
+	if rawHubTO < rawAgentTO+minMargin {
+		t.Errorf("raw file timeout inversion/insufficient margin: hub=%v agent=%v (want hub >= agent + %v)", rawHubTO, rawAgentTO, minMargin)
+	}
+}

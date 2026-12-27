@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { test as baseTest } from "@playwright/test";
 import { expect, loginAndUnlock, setMachineMode, test } from "../src/fixtures.js";
-import { startQAEnv, stopQAEnv } from "../src/qa-env.js";
+import { startQAEnv, stopQAEnv, type QAEnvHandle } from "../src/qa-env.js";
 
 function createFakePackageManagerDir(): { rootDir: string; binDir: string } {
   const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "hydra-cli-install-e2e-"));
@@ -51,16 +51,16 @@ baseTest.describe("Phase 2: Coding CLI Proxy-Aware Install & Sandbox Fail-Closed
     async ({ page }) => {
       baseTest.setTimeout(150_000);
       const { rootDir, binDir } = createFakePackageManagerDir();
-      const env = await startQAEnv({
-        mode: "fake",
-        skipBuild: process.env.HYDRA_QA_SKIP_BUILD === "1",
-        extraAgentEnv: {
-          HYDRA_CLI_INSTALL_TEST_BIN_DIR: binDir,
-        },
-      });
-
+      let env: QAEnvHandle | undefined;
       const proxySecret = "supersecretpass99";
       try {
+        env = await startQAEnv({
+          mode: "fake",
+          skipBuild: process.env.HYDRA_QA_SKIP_BUILD === "1",
+          extraAgentEnv: {
+            HYDRA_CLI_INSTALL_TEST_BIN_DIR: binDir,
+          },
+        });
         await loginAndUnlock(page, env);
         await setMachineMode(page, "control");
 
@@ -179,7 +179,9 @@ baseTest.describe("Phase 2: Coding CLI Proxy-Aware Install & Sandbox Fail-Closed
         );
         expect(hasOverflow).toBe(false);
       } finally {
-        await stopQAEnv(env);
+        if (env) {
+          await stopQAEnv(env);
+        }
         fs.rmSync(rootDir, { recursive: true, force: true });
       }
     }

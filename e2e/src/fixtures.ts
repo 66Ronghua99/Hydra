@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { test as base, expect, type Page } from "@playwright/test";
@@ -24,10 +25,12 @@ type TestFixtures = {
 
 export const test = base.extend<TestFixtures, WorkerFixtures>({
   qaEnv: [
-    async ({}, use) => {
+    async ({}, use, workerInfo) => {
+      const runId = `w${workerInfo.workerIndex}-${new Date().toISOString().replace(/[:.]/g, "-")}-${crypto.randomBytes(3).toString("hex")}`;
       const handle = await startQAEnv({
         mode: (process.env.HYDRA_QA_MODE as "fake" | "live-agy") || "fake",
         skipBuild: process.env.HYDRA_QA_SKIP_BUILD === "1",
+        runId,
       });
       try {
         await use(handle);
@@ -162,6 +165,13 @@ export async function loginAndUnlock(
     name: /^(Unlock Key|Unlocked|Unlock Signing Key|Signing Key Unlocked)$/i,
   });
   await expect(unlockBtn).toBeVisible();
+
+  // Exercise one legitimate authenticated refresh so consecutive isolated E2E
+  // browser contexts sharing a worker-scoped Hub do not accumulate >15
+  // unauthenticated boot probes on 127.0.0.1 into a 429 refreshLimiter lockout.
+  await page.evaluate(async () => {
+    await fetch("/api/auth/refresh", { method: "POST", credentials: "include" }).catch(() => {});
+  });
 
   // When testing first-time onboarding guide auto-open, return before clicking
   // the header unlock button behind the modal overlay.

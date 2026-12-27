@@ -462,21 +462,29 @@ test.describe("Mobile Space Budget Gate (Phase 1 — 10-Member Stress Workroom +
     await page.reload();
     const zhConfigTrigger = page.getByTestId("mobile-session-config-trigger");
     const navWorkspace = page.getByTestId("mobile-nav-workspace");
-    await expect(zhConfigTrigger.or(navWorkspace)).toBeVisible({ timeout: 15_000 });
-    if (!(await zhConfigTrigger.isVisible())) {
-      await navWorkspace.click();
-      const expandRepoZh = page
-        .getByRole("button", { name: /Expand demo-repo|展开 demo-repo/i })
-        .first();
-      if (
-        await expandRepoZh
-          .waitFor({ state: "visible", timeout: 2_000 })
-          .then(() => true, () => false)
-      ) {
-        await expandRepoZh.click();
+    // Avoid reload hydration TOCTOU: mobile-nav-workspace may render momentarily
+    // before the active coding session auto-restores and unmounts bottom nav.
+    await expect(async () => {
+      if (await zhConfigTrigger.isVisible().catch(() => false)) {
+        return;
       }
-      await page.getByText("Phase 2 mobile coding session space budget baseline").first().click();
-    }
+      if (await navWorkspace.isVisible().catch(() => false)) {
+        await navWorkspace.click({ timeout: 2_000 }).catch(() => {});
+        const expandRepoZh = page
+          .getByRole("button", { name: /Expand demo-repo|展开 demo-repo/i })
+          .first();
+        if (await expandRepoZh.isVisible().catch(() => false)) {
+          await expandRepoZh.click({ timeout: 2_000 }).catch(() => {});
+        }
+        const sessionItem = page
+          .getByText("Phase 2 mobile coding session space budget baseline")
+          .first();
+        if (await sessionItem.isVisible().catch(() => false)) {
+          await sessionItem.click({ timeout: 2_000 }).catch(() => {});
+        }
+      }
+      await expect(zhConfigTrigger).toBeVisible({ timeout: 2_000 });
+    }).toPass({ timeout: 25_000, intervals: [250, 500, 1000] });
 
     await expect(zhConfigTrigger).toBeVisible({ timeout: 15_000 });
     await expect(page.getByTestId("mobile-session-plus-btn")).toBeVisible();

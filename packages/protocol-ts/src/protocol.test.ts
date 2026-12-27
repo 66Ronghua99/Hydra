@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { canonicalWriteBytes } from "./canonical.js";
-import { HydraClient } from "./client.js";
+import {
+  computeWSReconnectDelay,
+  HydraClient,
+  WS_RECONNECT_INITIAL_MS,
+  WS_RECONNECT_MAX_MS,
+} from "./client.js";
 import { parseProjectFileLink } from "./markdownLinks.js";
 import { VaultKeyManager } from "./signer.js";
 import {
@@ -1207,11 +1212,96 @@ describe("HydraClient", () => {
 
     created[0].onclose?.();
     await vi.advanceTimersByTimeAsync(0);
-    await vi.advanceTimersByTimeAsync(1100);
+    await vi.advanceTimersByTimeAsync(1300);
     expect(created).toHaveLength(2);
 
     created[1].onopen?.();
     expect(onReconnect).toHaveBeenCalledTimes(1);
+    disconnect();
+  });
+
+  it("applies ±25% randomized jitter and 1s->15s exponential backoff cap on WebSocket reconnect", async () => {
+    // 1. Verify computeWSReconnectDelay bounds, clamp, and randomized spread
+    expect(computeWSReconnectDelay(0, () => 0.5)).toBe(0);
+    expect(computeWSReconnectDelay(1000, () => 0)).toBe(750);
+    expect(computeWSReconnectDelay(1000, () => 0.5)).toBe(1000);
+    expect(computeWSReconnectDelay(1000, () => 1)).toBe(1250);
+    expect(computeWSReconnectDelay(30000, () => 0)).toBe(11250);
+    expect(computeWSReconnectDelay(30000, () => 1)).toBe(18750);
+
+    for (const base of [WS_RECONNECT_INITIAL_MS, 4000, WS_RECONNECT_MAX_MS]) {
+      const minWant = Math.round(base * 0.75);
+      const maxWant = Math.round(base * 1.25);
+      const distinct = new Set<number>();
+      for (let i = 0; i < 200; i++) {
+        const d = computeWSReconnectDelay(base);
+        expect(d).toBeGreaterThanOrEqual(minWant);
+        expect(d).toBeLessThanOrEqual(maxWant);
+        distinct.add(d);
+      }
+      expect(distinct.size).toBeGreaterThan(10);
+    }
+
+    // 2. Verify connectWS schedules jittered exponential delays capped at 15s and resets on open
+    vi.useFakeTimers();
+    const created: FakeWebSocket[] = [];
+    class FakeWebSocket {
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(public url: string) {
+        created.push(this);
+      }
+      close() {}
+    }
+
+    vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ status: "refreshed" }), { status: 200 })
+    );
+
+    const observedDelays: number[] = [];
+    const origSetTimeout = globalThis.setTimeout;
+    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+      fn: TimerHandler,
+      delay?: number,
+      ...args: unknown[]
+    ) => {
+      if (typeof delay === "number") {
+        observedDelays.push(delay);
+      }
+      return origSetTimeout(fn, delay, ...args);
+    }) as typeof setTimeout);
+
+    // Deterministic random sequence exercising low (0.0 -> -25%), mid (0.5 -> 0%), high (1.0 -> +25%)
+    const randSeq = [0.0, 1.0, 0.5, 0.0, 1.0, 0.5, 0.0];
+    let randIdx = 0;
+    vi.spyOn(Math, "random").mockImplementation(() => randSeq[randIdx++ % randSeq.length]!);
+
+    const client = new HydraClient("https://hub.example.com");
+    const disconnect = client.connectWS(() => {});
+    expect(created).toHaveLength(1);
+
+    // Expected bases: 1000, 2000, 4000, 8000, 15000, 15000
+    // Expected delays: 750, 2500, 4000, 6000, 18750, 15000
+    const expectedDelays = [750, 2500, 4000, 6000, 18750, 15000];
+    for (let i = 0; i < expectedDelays.length; i++) {
+      const sock = created[created.length - 1]!;
+      sock.onclose?.();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(observedDelays[i]).toBe(expectedDelays[i]);
+      await vi.advanceTimersByTimeAsync(expectedDelays[i]!);
+      expect(created).toHaveLength(i + 2);
+    }
+
+    // Successful open must reset backoff back to 1000ms (next rand=0.0 -> 750ms)
+    created[created.length - 1]!.onopen?.();
+    created[created.length - 1]!.onclose?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(observedDelays[expectedDelays.length]).toBe(750);
+
+    setTimeoutSpy.mockRestore();
     disconnect();
   });
 

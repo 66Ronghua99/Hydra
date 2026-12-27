@@ -134,10 +134,21 @@ test.describe("Suite 3: Async State Machine, Error Visibility, Interactions & Re
     await expect(page.getByText(`FAKE_ACP_REPLY: ${seed}`)).toBeVisible();
     await waitForTurnIdle(page);
 
-    // Simulate transient network drop and restore.
+    // Simulate transient network drop, confirm browser observes offline state, then restore.
     await context.setOffline(true);
-    await page.waitForTimeout(1500);
+    await expect.poll(() => page.evaluate(() => navigator.onLine)).toBe(false);
+    await expect
+      .poll(() =>
+        page.evaluate(() =>
+          fetch("/healthz", { cache: "no-store" }).then(
+            () => true,
+            () => false,
+          ),
+        ),
+      )
+      .toBe(false);
     await context.setOffline(false);
+    await expect.poll(() => page.evaluate(() => navigator.onLine)).toBe(true);
 
     // Wait for reconnect and send a fresh turn over the restored tunnel.
     const afterReconnect = "AFTER_RECONNECT_OK [delay:20]";

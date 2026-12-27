@@ -11,6 +11,7 @@ import (
 	goruntime "runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -971,5 +972,104 @@ echo "installed ok"
 	argsStr := string(rawArgs)
 	if !strings.Contains(argsStr, "install -g @opencode/cli@latest") || !strings.Contains(argsStr, "install -g @qwen-code/qwen-code@latest") {
 		t.Fatalf("unexpected npm install invocations:\n%s", argsStr)
+	}
+}
+
+func TestCLIInstallVersionProbeTimeoutRetryAndNoIncompleteCachePoison(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("POSIX shell fake binary test")
+	}
+	testBinDir := t.TempDir()
+	t.Setenv(config.EnvCLIInstallTestBinDir, testBinDir)
+	stateDir := t.TempDir()
+
+	// 1. Verify probeBinaryVersion retries once on transient timeout and succeeds on 2nd attempt,
+	//    and does not retry on non-timeout errors.
+	cliMgr := NewCLIInstallManager(CLIInstallManagerOptions{
+		MachineID: "m_probe_retry",
+		HomeDir:   t.TempDir(),
+		CacheDir:  t.TempDir(),
+	})
+	defer cliMgr.Shutdown()
+
+	var timeoutAttempts atomic.Int32
+	cliMgr.probeBinaryVersionFn = func(_ context.Context, _ string) (string, error) {
+		if timeoutAttempts.Add(1) == 1 {
+			return "", fmt.Errorf("timeout: %w", context.DeadlineExceeded)
+		}
+		return "codex-cli 0.42.0", nil
+	}
+	if got := cliMgr.probeBinaryVersion(context.Background(), "/fake/codex"); got != "codex-cli 0.42.0" {
+		t.Fatalf("expected timeout retry to recover version \"codex-cli 0.42.0\", got %q", got)
+	}
+	if got := timeoutAttempts.Load(); got != 2 {
+		t.Fatalf("expected exactly 2 attempts on transient timeout, got %d", got)
+	}
+
+	var hardErrAttempts atomic.Int32
+	cliMgr.probeBinaryVersionFn = func(_ context.Context, _ string) (string, error) {
+		hardErrAttempts.Add(1)
+		return "", fmt.Errorf("wait: exit status 1")
+	}
+	if got := cliMgr.probeBinaryVersion(context.Background(), "/fake/codex"); got != "" {
+		t.Fatalf("expected empty version on hard error, got %q", got)
+	}
+	if got := hardErrAttempts.Load(); got != 1 {
+		t.Fatalf("expected no retry on non-timeout error, got %d attempts", got)
+	}
+
+	// 2. Verify GetStatus does NOT poison the 15s cache when an installed binary returns an empty version.
+	gateFile := filepath.Join(stateDir, "ready.flag")
+	_ = writeFakeExecScript(t, testBinDir, "opencode", fmt.Sprintf(`
+if [ ! -f %q ]; then
+  exit 0
+fi
+echo "0.15.2"
+`, gateFile))
+
+	now := time.Now()
+	statusMgr := NewCLIInstallManager(CLIInstallManagerOptions{
+		MachineID:      "m_no_poison",
+		HomeDir:        t.TempDir(),
+		CacheDir:       t.TempDir(),
+		VersionTimeout: 5 * time.Second,
+		NowFn:          func() time.Time { return now },
+		BaseEnv: func() []string {
+			return []string{"PATH=" + testBinDir + ":/usr/bin:/bin"}
+		},
+	})
+	defer statusMgr.Shutdown()
+
+	first, rpcErr := statusMgr.GetStatus(context.Background(), protocol.GetMachineCLIStatusRequest{})
+	if rpcErr != nil {
+		t.Fatalf("first GetStatus failed: %+v", rpcErr)
+	}
+	var firstOC string
+	for _, c := range first.CLIs {
+		if c.CLI == "opencode" {
+			firstOC = c.Version
+		}
+	}
+	if firstOC != "" {
+		t.Fatalf("expected empty opencode version before gate, got %q", firstOC)
+	}
+
+	// Enable version output without advancing clock or passing Refresh=true:
+	// incomplete first probe must not have been cached for 15s.
+	if err := os.WriteFile(gateFile, []byte("ok"), 0o600); err != nil {
+		t.Fatalf("write gateFile: %v", err)
+	}
+	second, rpcErr := statusMgr.GetStatus(context.Background(), protocol.GetMachineCLIStatusRequest{})
+	if rpcErr != nil {
+		t.Fatalf("second GetStatus failed: %+v", rpcErr)
+	}
+	var secondOC string
+	for _, c := range second.CLIs {
+		if c.CLI == "opencode" {
+			secondOC = c.Version
+		}
+	}
+	if secondOC != "0.15.2" {
+		t.Fatalf("expected uncached re-probe to return opencode \"0.15.2\", got %q", secondOC)
 	}
 }

@@ -1,20 +1,27 @@
 import fs from "node:fs";
 import path from "node:path";
-import { expect, loginAndUnlock, setMachineMode, test } from "../src/fixtures.js";
+import { test as baseTest } from "@playwright/test";
+import { expect, loginAndUnlock, setMachineMode } from "../src/fixtures.js";
+import { startQAEnv, stopQAEnv, type QAEnvHandle } from "../src/qa-env.js";
 
-test.describe("Machine Hot Config & DirectoryPicker + New Project E2E", () => {
-  test("hot-reloads machine name, allowed_roots, and CLI policies; creates new git project in DirectoryPicker; handles ERR_CONFLICT and zh-CN + 390x844 layout", async ({
-    page,
-    qaEnv,
-  }) => {
-    test.setTimeout(120_000);
+baseTest.describe("Machine Hot Config & DirectoryPicker + New Project E2E", () => {
+  baseTest(
+    "hot-reloads machine name, allowed_roots, and CLI policies; creates new git project in DirectoryPicker; handles ERR_CONFLICT and zh-CN + 390x844 layout",
+    async ({ page }) => {
+      baseTest.setTimeout(150_000);
+      let qaEnv: QAEnvHandle | undefined;
+      try {
+        qaEnv = await startQAEnv({
+          mode: "fake",
+          skipBuild: process.env.HYDRA_QA_SKIP_BUILD === "1",
+        });
 
-    // Prepare an extra real directory outside demo-repo to test adding a new allowed_root
-    const extraRoot = path.join(qaEnv.qaDir, "extra-workspace");
-    fs.mkdirSync(extraRoot, { recursive: true });
-    fs.writeFileSync(path.join(extraRoot, "README.md"), "# Extra Workspace\n", "utf8");
+        // Prepare an extra real directory outside demo-repo to test adding a new allowed_root
+        const extraRoot = path.join(qaEnv.qaDir, "extra-workspace");
+        fs.mkdirSync(extraRoot, { recursive: true });
+        fs.writeFileSync(path.join(extraRoot, "README.md"), "# Extra Workspace\n", "utf8");
 
-    await loginAndUnlock(page, qaEnv);
+        await loginAndUnlock(page, qaEnv);
     await setMachineMode(page, "control");
 
     // 1. Open Settings -> Machine & Skills -> verify default General & Paths keeps NetworkAccelCard & Machine Config visible
@@ -157,5 +164,11 @@ test.describe("Machine Hot Config & DirectoryPicker + New Project E2E", () => {
       () => document.documentElement.scrollWidth > document.documentElement.clientWidth
     );
     expect(hasOverflowCLIs).toBe(false);
-  });
+      } finally {
+        if (qaEnv) {
+          await stopQAEnv(qaEnv);
+        }
+      }
+    }
+  );
 });

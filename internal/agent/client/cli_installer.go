@@ -34,13 +34,14 @@ import (
 )
 
 const (
-	cliStatusCacheTTL        = 15 * time.Second
-	cliVersionProbeTimeout   = 3 * time.Second
-	cliVersionMaxOutputBytes = 4096
-	cliVersionMaxRunes       = 120
-	cliInstallHardTimeout    = 5 * time.Minute
-	cliInstallLogMaxBytes    = 64 * 1024
-	cliInstallEmitThrottle   = 250 * time.Millisecond
+	cliStatusCacheTTL          = 15 * time.Second
+	cliVersionProbeTimeout     = 5 * time.Second
+	maxVersionProbeConcurrency = 4
+	cliVersionMaxOutputBytes   = 4096
+	cliVersionMaxRunes         = 120
+	cliInstallHardTimeout      = 5 * time.Minute
+	cliInstallLogMaxBytes      = 64 * 1024
+	cliInstallEmitThrottle     = 250 * time.Millisecond
 )
 
 var (
@@ -145,6 +146,7 @@ type CLIInstallManager struct {
 	emitThrottle                 time.Duration
 	nowFn                        func() time.Time
 	baseEnv                      func() []string
+	probeBinaryVersionFn         func(ctx context.Context, binPath string) (string, error)
 
 	mu              sync.Mutex
 	shuttingDown    bool
@@ -341,9 +343,11 @@ func (m *CLIInstallManager) GetStatus(ctx context.Context, req protocol.GetMachi
 
 	if probe == nil {
 		probe = m.probeAll(ctx, now)
-		m.mu.Lock()
-		m.cached = cloneCachedCLIProbe(probe)
-		m.mu.Unlock()
+		if !probeHasIncompleteVersions(probe) {
+			m.mu.Lock()
+			m.cached = cloneCachedCLIProbe(probe)
+			m.mu.Unlock()
+		}
 	}
 
 	netCfg := m.currentNetworkConfig()
@@ -393,193 +397,6 @@ func (m *CLIInstallManager) GetStatus(ctx context.Context, req protocol.GetMachi
 		UpdateAvailableCount:     updateAvailCount,
 		SafeUpdateAvailableCount: safeUpdateAvailCount,
 	}, nil
-}
-
-func (m *CLIInstallManager) probeAll(ctx context.Context, now time.Time) *cachedCLIProbe {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	_, policies := m.currentEnabledAndPolicies()
-	policy := m.fsPolicy()
-
-	prereqNames := []string{"npm", "node", "uv", "git"}
-	prereqs := make(map[string]protocol.MachinePrereqStatus, len(prereqNames))
-	var prereqMu sync.Mutex
-	var wg sync.WaitGroup
-
-	for _, tool := range prereqNames {
-		tool := tool
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			binPath, ok := m.discoverPrereqFn(tool, config.DiscoverPrereqOptions{
-				GOOS:     m.goos,
-				HomeDir:  m.homeDir,
-				FSPolicy: policy,
-			})
-			st := protocol.MachinePrereqStatus{Available: ok}
-			if ok {
-				st.Path = binPath
-				st.Version = m.probeBinaryVersion(ctx, binPath)
-			}
-			prereqMu.Lock()
-			prereqs[tool] = st
-			prereqMu.Unlock()
-		}()
-	}
-
-	discResp, _ := m.discoverCLIsFn(config.DiscoverCLIBinariesOptions{
-		GOOS:               m.goos,
-		HomeDir:            m.homeDir,
-		FSPolicy:           policy,
-		ConfiguredPolicies: policies,
-	})
-	supportedIDs := clidesc.SupportedIDs()
-	discByCLI := make(map[string]protocol.CLIBinaryDiscoveryItem, len(supportedIDs))
-	if discResp != nil {
-		for _, item := range discResp.CLIs {
-			discByCLI[item.CLI] = item
-		}
-	}
-
-	cliProbes := make([]cachedCLIItemProbe, len(supportedIDs))
-	for i, cli := range supportedIDs {
-		i, cli := i, cli
-		disc := discByCLI[cli]
-		resolvedPath, needsPin := resolveBestCLIPath(disc)
-		cliProbes[i] = cachedCLIItemProbe{
-			cli:                  cli,
-			installed:            resolvedPath != "",
-			resolvedPath:         resolvedPath,
-			configuredBinaryPath: disc.ConfiguredBinaryPath,
-			autoResolvedPath:     disc.AutoResolvedPath,
-			needsBinaryPathPin:   needsPin,
-		}
-		if resolvedPath != "" {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				cliProbes[i].version = m.probeBinaryVersion(ctx, resolvedPath)
-			}()
-		}
-	}
-	wg.Wait()
-
-	return &cachedCLIProbe{
-		prereqs:   prereqs,
-		clis:      cliProbes,
-		checkedAt: now.Unix(),
-		cachedAt:  now,
-	}
-}
-
-func (m *CLIInstallManager) probeSingleCLI(ctx context.Context, cli string) (resolvedPath, version string, needsPin bool) {
-	_, policies := m.currentEnabledAndPolicies()
-	discResp, err := m.discoverCLIsFn(config.DiscoverCLIBinariesOptions{
-		CLI:                cli,
-		GOOS:               m.goos,
-		HomeDir:            m.homeDir,
-		FSPolicy:           m.fsPolicy(),
-		ConfiguredPolicies: policies,
-	})
-	if err != nil || discResp == nil || len(discResp.CLIs) == 0 {
-		return "", "", false
-	}
-	resolvedPath, needsPin = resolveBestCLIPath(discResp.CLIs[0])
-	if resolvedPath != "" {
-		version = m.probeBinaryVersion(ctx, resolvedPath)
-	}
-	return resolvedPath, version, needsPin
-}
-
-func resolveBestCLIPath(disc protocol.CLIBinaryDiscoveryItem) (resolvedPath string, needsPin bool) {
-	if disc.ConfiguredBinaryPath != "" && disc.ConfiguredValid {
-		return disc.ConfiguredBinaryPath, false
-	}
-	if disc.AutoResolvedPath != "" {
-		return disc.AutoResolvedPath, false
-	}
-	if len(disc.Candidates) > 0 {
-		return disc.Candidates[0].Path, disc.ConfiguredBinaryPath == ""
-	}
-	return "", false
-}
-
-func (m *CLIInstallManager) probeBinaryVersion(ctx context.Context, binPath string) string {
-	ver, _ := m.probeBinaryVersionWithErr(ctx, binPath)
-	return ver
-}
-
-func (m *CLIInstallManager) probeBinaryVersionWithErr(ctx context.Context, binPath string) (string, error) {
-	if strings.TrimSpace(binPath) == "" {
-		return "", nil
-	}
-	probeCtx, cancel := context.WithTimeout(ctx, m.versionTimeout)
-	defer cancel()
-
-	cmd, err := prepareDirectToolCommand(probeCtx, binPath, []string{"--version"})
-	if err != nil {
-		return "", fmt.Errorf("prepare: %w", err)
-	}
-	cmd.Stdin = nil
-	cmd.Env = m.baseEnv()
-	procutil.ConfigureProcessGroup(cmd)
-
-	buf := &limitedBuffer{maxBytes: cliVersionMaxOutputBytes}
-	cmd.Stdout = buf
-	cmd.Stderr = buf
-
-	pg, err := procutil.StartProcessGroup(cmd)
-	if err != nil {
-		return "", fmt.Errorf("start: %w", err)
-	}
-	defer func() { _ = pg.Close() }()
-
-	done := make(chan error, 1)
-	go func() {
-		done <- cmd.Wait()
-	}()
-
-	select {
-	case <-probeCtx.Done():
-		_ = pg.Kill()
-		<-done
-		return "", fmt.Errorf("timeout: %w (buf=%q)", probeCtx.Err(), buf.String())
-	case waitErr := <-done:
-		if waitErr != nil && buf.Len() == 0 {
-			return "", fmt.Errorf("wait: %w", waitErr)
-		}
-		return extractCleanVersionLine(buf.String()), nil
-	}
-}
-
-func extractCleanVersionLine(raw string) string {
-	clean := ansiEscapeRE.ReplaceAllString(raw, "")
-	clean = strings.ReplaceAll(clean, "\r\n", "\n")
-	clean = strings.ReplaceAll(clean, "\r", "\n")
-	for _, line := range strings.Split(clean, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			continue
-		}
-		// Strip remaining non-printable control characters.
-		trimmed = strings.Map(func(r rune) rune {
-			if r < 0x20 || r == 0x7f {
-				return -1
-			}
-			return r
-		}, trimmed)
-		trimmed = strings.TrimSpace(trimmed)
-		if trimmed == "" {
-			continue
-		}
-		if utf8.RuneCountInString(trimmed) > cliVersionMaxRunes {
-			runes := []rune(trimmed)
-			trimmed = string(runes[:cliVersionMaxRunes])
-		}
-		return trimmed
-	}
-	return ""
 }
 
 func buildMachineProxySummary(netCfg updater.NetworkConfig) protocol.MachineProxySummary {

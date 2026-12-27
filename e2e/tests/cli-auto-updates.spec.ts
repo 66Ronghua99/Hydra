@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test as baseTest, expect } from "@playwright/test";
 import { loginAndUnlock, setMachineMode } from "../src/fixtures.js";
-import { startQAEnv, stopQAEnv } from "../src/qa-env.js";
+import { startQAEnv, stopQAEnv, type QAEnvHandle } from "../src/qa-env.js";
 
 function writeExecutable(filePath: string, content: string): void {
   fs.writeFileSync(filePath, content, { mode: 0o755 });
@@ -140,17 +140,17 @@ baseTest.describe("PR 2: Coding CLI Auto-Update Check, Safe Update All & Major G
       baseTest.setTimeout(150_000);
       const mockRegistry = await startMockRegistryServer();
       const { rootDir, binDir } = createFakeAutoUpdateBinDir();
-
-      const env = await startQAEnv({
-        mode: "fake",
-        skipBuild: process.env.HYDRA_QA_SKIP_BUILD === "1",
-        extraAgentEnv: {
-          HYDRA_CLI_INSTALL_TEST_BIN_DIR: binDir,
-          HYDRA_CLI_UPDATE_TEST_REGISTRY_URL: mockRegistry.url,
-        },
-      });
+      let env: QAEnvHandle | undefined;
 
       try {
+        env = await startQAEnv({
+          mode: "fake",
+          skipBuild: process.env.HYDRA_QA_SKIP_BUILD === "1",
+          extraAgentEnv: {
+            HYDRA_CLI_INSTALL_TEST_BIN_DIR: binDir,
+            HYDRA_CLI_UPDATE_TEST_REGISTRY_URL: mockRegistry.url,
+          },
+        });
         await loginAndUnlock(page, env);
         await setMachineMode(page, "control");
 
@@ -163,6 +163,14 @@ baseTest.describe("PR 2: Coding CLI Auto-Update Check, Safe Update All & Major G
 
         const checkBtn = settingsDialog.getByTestId("cli-check-updates-btn");
         await expect(checkBtn).toBeVisible({ timeout: 15_000 });
+        await expect(settingsDialog.getByTestId("cli-engine-version-codex")).toContainText(
+          "v0.42.0",
+          { timeout: 15_000 }
+        );
+        await expect(settingsDialog.getByTestId("cli-engine-version-claude")).toContainText(
+          "v1.9.0",
+          { timeout: 15_000 }
+        );
         await checkBtn.click();
 
         // 2. Verify codex (patch), claude (major + Major badge), agy (managed externally, zero error)
@@ -229,7 +237,10 @@ baseTest.describe("PR 2: Coding CLI Auto-Update Check, Safe Update All & Major G
         await page.evaluate(() => {
           window.localStorage.setItem("hydra.locale", "zh-CN");
         });
-        await page.reload();
+        await page.reload({ waitUntil: "domcontentloaded" });
+        await expect(page.getByRole("button", { name: "选择当前主机" })).toBeVisible({
+          timeout: 15_000,
+        });
 
         await page.getByRole("button", { name: /设置|Settings/i }).first().click();
         const zhSettings = page.getByRole("dialog", { name: /设置|Settings/i });
@@ -261,7 +272,9 @@ baseTest.describe("PR 2: Coding CLI Auto-Update Check, Safe Update All & Major G
         );
         expect(hasOverflowUpdates).toBe(false);
       } finally {
-        await stopQAEnv(env);
+        if (env) {
+          await stopQAEnv(env);
+        }
         await mockRegistry.close();
         fs.rmSync(rootDir, { recursive: true, force: true });
       }

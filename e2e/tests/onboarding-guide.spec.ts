@@ -134,9 +134,13 @@ test.describe("Hub Dashboard Interactive Spotlight Tour (8 Steps + /#tour=1 Hand
     await expect(page.getByRole("dialog", { name: /Settings|设置/i })).toBeHidden();
 
     // Reload must NOT auto-open the tour again
+    const machinesReloaded = page.waitForResponse(
+      (resp) => resp.url().includes("/api/machines") && resp.status() === 200,
+    );
     await page.reload({ waitUntil: "domcontentloaded" });
+    await machinesReloaded;
     await expect(page.getByTestId("header-guide-btn")).toBeVisible();
-    await page.waitForTimeout(300);
+    await expect(page.getByRole("button", { name: "New Session" })).toBeVisible();
     await expect(bubble).toHaveCount(0);
 
     // Re-open via permanent header button, jump to Finish via Next, verify replay anchor & Finish button
