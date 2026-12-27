@@ -1656,6 +1656,7 @@ export const EventMachineCLIInstallUpdated = "machine.cli_install_updated" as co
 
 export interface GetMachineCLIStatusRequest {
   refresh?: boolean;
+  check_updates?: boolean;
 }
 
 export interface MachinePrereqStatus {
@@ -1673,6 +1674,8 @@ export interface MachineProxySummary {
 
 export type MachineCLIInstallStrategy = "auto_package" | "guided_copy";
 export type MachineCLIPackageManager = "npm" | "uv" | "";
+export type CLIUpdateBumpKind = "patch" | "minor" | "major" | "none" | "unknown";
+export type CLIUpdateCheckStatus = "ok" | "unsupported" | "error" | "unchecked";
 
 export interface MachineCLIItemStatus {
   cli: string;
@@ -1691,6 +1694,12 @@ export interface MachineCLIItemStatus {
   guided_command?: string;
   guided_command_with_proxy?: string;
   docs_url?: string;
+  latest_version?: string;
+  update_available?: boolean;
+  update_bump_kind?: CLIUpdateBumpKind;
+  update_check_status?: CLIUpdateCheckStatus;
+  update_checked_at?: number;
+  update_check_error?: string;
 }
 
 export type CLIInstallJobAction = "install" | "update";
@@ -1727,6 +1736,9 @@ export interface GetMachineCLIStatusResponse {
   active_job?: CLIInstallJobSnapshot;
   last_job?: CLIInstallJobSnapshot;
   checked_at: number;
+  updates_checked_at?: number;
+  update_available_count?: number;
+  safe_update_available_count?: number;
 }
 
 export interface InstallMachineCLIPayload {

@@ -477,10 +477,14 @@ func runServe(args []string) {
 	cliInstMgr := client.NewCLIInstallManager(client.CLIInstallManagerOptions{
 		MachineID:       cfg.MachineID,
 		HubURL:          cfg.HubURL,
+		CacheDir:        *dir,
 		ConfigManager:   cfgMgr,
 		NetworkProvider: netMgr.Current,
 		Guard:           g,
 		EmitEvent:       tc.EmitEvent,
+		OnCLIUpdated: func(cli string) {
+			_, _ = rtMgr.RecycleIdleDriver(context.Background(), cli)
+		},
 	})
 	tc.SetCLIInstallManager(cliInstMgr)
 	tc.SetAPIKeyStore(secretStore, rtMgr.RecycleIdleDriver)
@@ -613,9 +617,11 @@ func runServe(args []string) {
 	if err := rtMgr.AttachExisting(ctx); err != nil {
 		log.Printf("warning: runtime broker attach: %v", err)
 	}
-	// 3. Start runtime background idle-eviction loop and CLI account keep-alive loop.
+	// 3. Start runtime background idle-eviction loop, CLI account keep-alive loop,
+	//    and low-frequency 24h CLI update checker (cache-backed, disabled in test mode).
 	rtMgr.Start(ctx)
 	accMgr.Start(ctx)
+	cliInstMgr.StartBackgroundUpdateChecker()
 	// 4. Start TaskHub & Coworker Manager: rehydrates surviving Bot runs, tokens,
 	//    active worktrees, and Workroom sessions (or aborts/freezes if ModeReadOnly).
 	thMgr.Start(ctx)

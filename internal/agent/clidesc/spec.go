@@ -21,6 +21,8 @@ type CLISpec struct {
 	AllowedAPIKeyEnvs    []string // least-privilege official API key env allowlist
 	DefaultSkillsDirRel  []string // relative to $HOME
 	DocsURL              string
+	UpstreamRegistry     string // "npm" | "pypi" | ""
+	UpstreamPackage      string // e.g. "@openai/codex", "kimi-cli", ""
 }
 
 // supportedCLISpecs defines all official CLIs in canonical display order.
@@ -40,6 +42,8 @@ var supportedCLISpecs = []CLISpec{
 		AllowedAPIKeyEnvs:    []string{"OPENAI_API_KEY"},
 		DefaultSkillsDirRel:  []string{".codex", "skills"},
 		DocsURL:              "https://github.com/openai/codex",
+		UpstreamRegistry:     "npm",
+		UpstreamPackage:      "@openai/codex",
 	},
 	{
 		ID:                   "omp",
@@ -62,6 +66,8 @@ var supportedCLISpecs = []CLISpec{
 		},
 		DefaultSkillsDirRel: []string{".omp", "agent", "skills"},
 		DocsURL:             "https://github.com/can1357/oh-my-pi",
+		UpstreamRegistry:    "npm",
+		UpstreamPackage:     "@oh-my-pi/pi-coding-agent",
 	},
 	{
 		ID:                   "kimi-code",
@@ -78,6 +84,8 @@ var supportedCLISpecs = []CLISpec{
 		AllowedAPIKeyEnvs:    []string{"MOONSHOT_API_KEY"},
 		DefaultSkillsDirRel:  []string{".kimi-code", "skills"},
 		DocsURL:              "https://github.com/MoonshotAI/kimi-cli",
+		UpstreamRegistry:     "pypi",
+		UpstreamPackage:      "kimi-cli",
 	},
 	{
 		ID:                   "agy",
@@ -94,6 +102,8 @@ var supportedCLISpecs = []CLISpec{
 		AllowedAPIKeyEnvs:    nil,
 		DefaultSkillsDirRel:  []string{".gemini", "skills"},
 		DocsURL:              "https://antigravity.google",
+		UpstreamRegistry:     "",
+		UpstreamPackage:      "",
 	},
 	{
 		ID:                   "opencode",
@@ -117,6 +127,8 @@ var supportedCLISpecs = []CLISpec{
 		},
 		DefaultSkillsDirRel: []string{".config", "opencode", "skills"},
 		DocsURL:             "https://opencode.ai/docs",
+		UpstreamRegistry:    "npm",
+		UpstreamPackage:     "@opencode/cli",
 	},
 	{
 		ID:                   "qwen-code",
@@ -136,6 +148,8 @@ var supportedCLISpecs = []CLISpec{
 		},
 		DefaultSkillsDirRel: []string{".qwen", "skills"},
 		DocsURL:             "https://github.com/QwenLM/qwen-code",
+		UpstreamRegistry:    "npm",
+		UpstreamPackage:     "@qwen-code/qwen-code",
 	},
 	{
 		ID:                   "claude",
@@ -152,6 +166,8 @@ var supportedCLISpecs = []CLISpec{
 		AllowedAPIKeyEnvs:    []string{"ANTHROPIC_API_KEY"},
 		DefaultSkillsDirRel:  []string{".claude", "skills"},
 		DocsURL:              "https://docs.anthropic.com/en/docs/claude-code",
+		UpstreamRegistry:     "npm",
+		UpstreamPackage:      "@anthropic-ai/claude-code",
 	},
 }
 

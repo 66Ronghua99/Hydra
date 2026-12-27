@@ -4425,7 +4425,7 @@ describe("PR-F2 protocol-ts NDJSON cursor & persistent IDB cache", () => {
       expect(valid).toBe(true);
     }
 
-    const statusReq: GetMachineCLIStatusRequest = { refresh: true };
+    const statusReq: GetMachineCLIStatusRequest = { refresh: true, check_updates: true };
     const job: CLIInstallJobSnapshot = {
       job_id: "cliinst-abc123",
       machine_id: "m-01",
@@ -4448,14 +4448,36 @@ describe("PR-F2 protocol-ts NDJSON cursor & persistent IDB cache", () => {
         {
           cli: "codex",
           enabled: true,
-          installed: false,
+          installed: true,
+          version: "0.42.0",
           install_strategy: "auto_package",
           package_manager: "npm",
           guided_command: "npm install -g @openai/codex@latest",
+          latest_version: "0.43.0",
+          update_available: true,
+          update_bump_kind: "minor",
+          update_check_status: "ok",
+          update_checked_at: 1796221301,
+        },
+        {
+          cli: "claude",
+          enabled: true,
+          installed: true,
+          version: "2.1.149",
+          install_strategy: "auto_package",
+          package_manager: "npm",
+          latest_version: "3.0.0",
+          update_available: true,
+          update_bump_kind: "major",
+          update_check_status: "ok",
+          update_checked_at: 1796221301,
         },
       ],
       active_job: job,
       checked_at: 1796221301,
+      updates_checked_at: 1796221301,
+      update_available_count: 2,
+      safe_update_available_count: 1,
     };
     const instResp: InstallMachineCLIResponse = { job };
     const cancelResp: CancelMachineCLIInstallResponse = { cancelled: true, job: { ...job, status: "cancelled" } };
@@ -4470,7 +4492,12 @@ describe("PR-F2 protocol-ts NDJSON cursor & persistent IDB cache", () => {
       delay_sec: 3,
     };
     expect(statusReq.refresh).toBe(true);
+    expect(statusReq.check_updates).toBe(true);
     expect(statusResp.clis[0].install_strategy).toBe("auto_package");
+    expect(statusResp.clis[0].update_bump_kind).toBe("minor");
+    expect(statusResp.clis[1].update_bump_kind).toBe("major");
+    expect(statusResp.update_available_count).toBe(2);
+    expect(statusResp.safe_update_available_count).toBe(1);
     expect(instResp.job.job_id).toBe("cliinst-abc123");
     expect(cancelResp.cancelled).toBe(true);
     expect(cap.strategy).toBe("launchd");

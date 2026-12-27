@@ -77,6 +77,26 @@ func TestSupportedCLISpecsRegistryConsistency(t *testing.T) {
 	if views[6].ID != "claude" || views[6].SupportsOAuthAccount || views[6].SingleCWD || !reflect.DeepEqual(views[6].APIKeyEnvs, []string{"ANTHROPIC_API_KEY"}) {
 		t.Fatalf("unexpected claude descriptor view: %+v", views[6])
 	}
+
+	// Upstream registry metadata parity across all 7 CLIs.
+	wantUpstream := map[string][2]string{
+		"codex":     {"npm", "@openai/codex"},
+		"omp":       {"npm", "@oh-my-pi/pi-coding-agent"},
+		"kimi-code": {"pypi", "kimi-cli"},
+		"agy":       {"", ""},
+		"opencode":  {"npm", "@opencode/cli"},
+		"qwen-code": {"npm", "@qwen-code/qwen-code"},
+		"claude":    {"npm", "@anthropic-ai/claude-code"},
+	}
+	for id, want := range wantUpstream {
+		spec, ok := LookupSpec(id)
+		if !ok {
+			t.Fatalf("LookupSpec(%q) failed", id)
+		}
+		if spec.UpstreamRegistry != want[0] || spec.UpstreamPackage != want[1] {
+			t.Fatalf("spec %q upstream = (%q, %q), want (%q, %q)", id, spec.UpstreamRegistry, spec.UpstreamPackage, want[0], want[1])
+		}
+	}
 }
 
 func TestAllowedAPIKeysAndLeastPrivilegeMatrix(t *testing.T) {
