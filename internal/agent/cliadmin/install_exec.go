@@ -297,6 +297,13 @@ func (m *CLIInstallManager) runInstallJob(jobCtx context.Context, job *activeCLI
 
 	waitErr := cmd.Wait()
 	close(watchDone)
+	// Guarantee whole-process-group termination before waiting on stdout pipe EOF:
+	// exec.CommandContext's built-in cancel kills only the direct child PID, which
+	// can let cmd.Wait() return before watchDone selects <-jobCtx.Done(), leaving
+	// grandchildren holding the pipe open until they exit naturally.
+	if job.cancelled.Load() || jobCtx.Err() != nil {
+		_ = pg.Kill()
+	}
 	<-readerDone
 
 	var exitCodePtr *int
