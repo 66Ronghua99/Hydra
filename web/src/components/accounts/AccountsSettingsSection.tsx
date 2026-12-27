@@ -1,20 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  AlertTriangle,
-  Check,
-  CheckCircle2,
-  Clock,
-  Info,
-  KeyRound,
-  Loader2,
-  Pencil,
-  Plus,
-  RefreshCw,
-  Server,
-  Shield,
-  Trash2,
-  X,
-} from "lucide-react";
+import { Info, Loader2, Shield } from "lucide-react";
 import {
   ActionDeleteCLIAccount,
   ActionRefreshCLIAccount,
@@ -32,78 +17,32 @@ import {
   type MachineInfo,
   type VaultKeyManager,
 } from "@hydra/protocol";
+import { isUnsupportedAccountsError } from "./AccountQuotaBadges.js";
 import {
-  AccountQuotaBadges,
-  AccountStatusBadge,
-  AccountTierChip,
-  isUnsupportedAccountsError,
-  storageBackendLabel,
-} from "./AccountQuotaBadges.js";
+  renderOAuthAccountCard,
+  renderOAuthCLITabsHeader,
+  renderOAuthEmptyAccountsState,
+  type OAuthLoginTarget,
+} from "./AccountCardRenderer.js";
+import {
+  renderAccountsFooter,
+  renderAccountsNoMachineState,
+  renderAccountsSubHeader,
+  renderAccountsSubtabBar,
+  renderMobileOAuthActions,
+  type AccountsSubTab,
+} from "./AccountsHeaderBars.js";
+import {
+  cliDisplayName,
+  mergeRefreshedAccounts,
+  normalizeListAccountsResponse,
+} from "./accountsHelpers.js";
 import { ClaudeProvidersPanel } from "./ClaudeProvidersPanel.js";
 import { HeadlessLoginModal } from "./HeadlessLoginModal.js";
 import { OfficialAPIKeysPanel } from "./OfficialAPIKeysPanel.js";
-import { getCLIVisualMeta } from "../../cli/registry.js";
-import { DEFAULT_LOCALE, useTranslation, type Locale } from "../../i18n/index.js";
+import { useTranslation } from "../../i18n/index.js";
 
-export type AccountsSubTab = "oauth" | "api_keys" | "claude_providers";
-
-function formatRelativeOrDate(unixSec?: number, locale: Locale = DEFAULT_LOCALE): string {
-  if (!unixSec || unixSec <= 0) return "";
-  const date = new Date(unixSec * 1000);
-  if (Number.isNaN(date.getTime())) return "";
-  return date.toLocaleString(locale);
-}
-
-export function cliDisplayName(cli: CLIAccountCLI): string {
-  const meta = getCLIVisualMeta(cli);
-  return meta.accountDisplayName ?? meta.displayName;
-}
-
-function normalizeCLIStatus(status: CLIAccountCLIStatus): CLIAccountCLIStatus {
-  return {
-    ...status,
-    accounts: Array.isArray(status.accounts) ? status.accounts : [],
-  };
-}
-
-function normalizeListAccountsResponse(
-  resp: ListCLIAccountsResponse | null | undefined
-): ListCLIAccountsResponse | null {
-  if (!resp) return null;
-  const clis = Array.isArray(resp.clis) ? resp.clis.map(normalizeCLIStatus) : [];
-  return { ...resp, clis };
-}
-
-export function mergeRefreshedAccounts(
-  existing: CLIAccountSummary[],
-  updated: CLIAccountSummary[],
-  singleAccountId?: string
-): CLIAccountSummary[] {
-  const safeUpdated = Array.isArray(updated) ? updated : [];
-  if (!singleAccountId) {
-    return safeUpdated;
-  }
-  const safeExisting = Array.isArray(existing) ? existing : [];
-  const updatedById = new Map<string, CLIAccountSummary>();
-  for (const acc of safeUpdated) {
-    updatedById.set(acc.account_id, acc);
-  }
-  const seen = new Set<string>();
-  const merged = safeExisting.map((acc) => {
-    const replacement = updatedById.get(acc.account_id);
-    if (replacement) {
-      seen.add(acc.account_id);
-      return replacement;
-    }
-    return acc;
-  });
-  for (const acc of safeUpdated) {
-    if (!seen.has(acc.account_id)) {
-      merged.push(acc);
-    }
-  }
-  return merged;
-}
+export type { AccountsSubTab } from "./AccountsHeaderBars.js";
 
 export interface AccountsSettingsSectionProps {
   client: HydraClient;
@@ -145,20 +84,10 @@ export function AccountsSettingsSection({
   const [err, setErr] = useState("");
   const [notice, setNotice] = useState("");
 
-  // Inline rename state
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState("");
-
-  // Inline delete confirmation state
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
-
-  // HeadlessLoginModal state
-  const [loginTarget, setLoginTarget] = useState<{
-    cli: CLIAccountCLI;
-    accountId?: string;
-    initialLabel?: string;
-    activateOnSuccess: boolean;
-  } | null>(null);
+  const [loginTarget, setLoginTarget] = useState<OAuthLoginTarget | null>(null);
 
   const reqSeqRef = useRef(0);
   const initialDataRef = useRef(normalizeListAccountsResponse(initialData));
@@ -426,11 +355,10 @@ export function AccountsSettingsSection({
     setErr("");
     setNotice("");
     try {
-      const nextKeepalive = !acc.keepalive_enabled;
       const env = await vault.signWriteEnvelope(targetMachineId, ActionUpdateCLIAccount, {
         cli,
         account_id: acc.account_id,
-        keepalive_enabled: nextKeepalive,
+        keepalive_enabled: !acc.keepalive_enabled,
       });
       if (!isCurrentMachine(targetMachineId)) return;
       const resp = await client.updateCLIAccount(targetMachineId, env);
@@ -581,151 +509,31 @@ export function AccountsSettingsSection({
   };
 
   if (!machine) {
-    return (
-      <div className="flex-1 min-h-0 flex flex-col">
-        <div className="flex-1 min-h-0 overflow-y-auto px-5 py-8 flex items-center justify-center">
-          <div className="max-w-sm text-center space-y-2 rounded-xl border border-dashed border-line bg-surface-subtle p-6">
-            <Server className="h-6 w-6 text-fg-muted mx-auto" />
-            <div className="text-xs font-semibold text-fg">{t("accounts.section.noMachineTitle")}</div>
-            <p className="text-[11.5px] text-fg-muted leading-relaxed">
-              {t("accounts.section.noMachineDesc")}
-            </p>
-          </div>
-        </div>
-      </div>
-    );
+    return renderAccountsNoMachineState(t);
   }
 
   return (
     <div className="flex-1 min-h-0 flex flex-col" data-testid="accounts-settings-section">
-      {/* Sub-header (hidden in compact mobile detail mode where MobileTopBar carries machine name) */}
-      {!compactMobileHeader && (
-      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2.5 border-b border-line-subtle px-5 py-3 bg-surface-subtle">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <span
-            className={`h-2 w-2 rounded-full shrink-0 ${
-              machine.online ? "bg-success-solid" : "bg-fg-faint"
-            }`}
-          />
-          <KeyRound className="h-3.5 w-3.5 text-accent-text shrink-0" />
-          <div className="min-w-0">
-            <h3 className="text-xs font-semibold tracking-tight text-fg truncate">
-              {t("accounts.section.heading", { name: machine.name })}
-            </h3>
-            <p className="text-[11px] text-fg-muted truncate">
-              {t("accounts.section.subtitle", { name: machine.name })}
-            </p>
-          </div>
-        </div>
+      {!compactMobileHeader &&
+        renderAccountsSubHeader({
+          t,
+          machine,
+          subTab,
+          data,
+          activeCLIStatus,
+          isRO,
+          busyKey,
+          loading,
+          onRefreshAll: (cli) => void handleRefresh(cli),
+          onStartLogin: setLoginTarget,
+        })}
 
-        {subTab === "oauth" && machine.online && data?.enabled && activeCLIStatus?.supported && (
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              disabled={isRO || busyKey !== null || loading}
-              title={
-                isRO
-                  ? t("accounts.section.roRefreshTitle")
-                  : t("accounts.section.refreshAllTitle", {
-                      cli: cliDisplayName(activeCLIStatus.cli),
-                    })
-              }
-              onClick={() => void handleRefresh(activeCLIStatus.cli)}
-              className="h-7 px-2.5 inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface text-[11px] font-medium text-fg-secondary hover:bg-hover hover:text-fg disabled:opacity-40 transition"
-            >
-              <RefreshCw
-                className={`h-3 w-3 ${
-                  busyKey === `refresh-all:${activeCLIStatus.cli}` ? "animate-spin" : ""
-                }`}
-              />
-              <span>{t("accounts.section.refreshAll")}</span>
-            </button>
-
-            {data.allow_remote_login && (
-              <button
-                type="button"
-                disabled={isRO || busyKey !== null}
-                title={
-                  isRO
-                    ? t("accounts.section.roAddTitle")
-                    : t("accounts.section.addAccountTitle", {
-                        cli: cliDisplayName(activeCLIStatus.cli),
-                      })
-                }
-                onClick={() =>
-                  setLoginTarget({
-                    cli: activeCLIStatus.cli,
-                    activateOnSuccess: activeCLIStatus.accounts.length === 0,
-                  })
-                }
-                className="h-7 px-2.5 inline-flex items-center gap-1 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 text-[11px] font-semibold text-accent-fg transition"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                <span>{t("accounts.section.addAccount")}</span>
-              </button>
-            )}
-          </div>
-        )}
-      </div>
-      )}
-
-      {/* Subtab Bar: OAuth Accounts (default) | Official API Keys | Claude Providers */}
-      <div
-        className={`shrink-0 border-b border-line-subtle bg-surface ${
-          compactMobileHeader ? "px-3 py-1.5 overflow-x-auto no-scrollbar" : "px-5 py-2"
-        }`}
-      >
-        <div
-          role="tablist"
-          aria-label={t("accounts.subtabs.aria")}
-          className={`inline-flex items-center gap-1 rounded-lg border border-line-subtle bg-surface-subtle p-1 ${
-            compactMobileHeader ? "flex-nowrap whitespace-nowrap" : "flex-wrap max-w-full"
-          }`}
-        >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subTab === "oauth"}
-            data-testid="accounts-tab-oauth"
-            onClick={() => setSubTab("oauth")}
-            className={`px-3 py-1 rounded-md text-xs font-medium transition ${
-              subTab === "oauth"
-                ? "bg-surface text-fg shadow-xs"
-                : "text-fg-muted hover:text-fg-secondary"
-            }`}
-          >
-            {t("accounts.subtabs.oauth")}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subTab === "api_keys"}
-            data-testid="accounts-tab-api-keys"
-            onClick={() => setSubTab("api_keys")}
-            className={`px-3 py-1 rounded-md text-xs font-medium transition ${
-              subTab === "api_keys"
-                ? "bg-surface text-fg shadow-xs"
-                : "text-fg-muted hover:text-fg-secondary"
-            }`}
-          >
-            {t("accounts.subtabs.apiKeys")}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subTab === "claude_providers"}
-            data-testid="accounts-tab-claude-providers"
-            onClick={() => setSubTab("claude_providers")}
-            className={`px-3 py-1 rounded-md text-xs font-medium transition ${
-              subTab === "claude_providers"
-                ? "bg-surface text-fg shadow-xs"
-                : "text-fg-muted hover:text-fg-secondary"
-            }`}
-          >
-            {t("accounts.subtabs.claudeProviders")}
-          </button>
-        </div>
-      </div>
+      {renderAccountsSubtabBar({
+        t,
+        subTab,
+        compactMobileHeader,
+        onSelectSubTab: setSubTab,
+      })}
 
       {/* Scrollable Body */}
       <div
@@ -752,546 +560,169 @@ export function AccountsSettingsSection({
           />
         ) : (
           <>
-        {compactMobileHeader &&
-          machine.online &&
-          data?.enabled &&
-          activeCLIStatus?.supported && (
-            <div
-              data-testid="mobile-accounts-oauth-actions"
-              className="flex items-center justify-end gap-1.5"
-            >
-              <button
-                type="button"
-                data-testid="mobile-accounts-refresh-all-btn"
-                disabled={isRO || busyKey !== null || loading}
-                title={
-                  isRO
-                    ? t("accounts.section.roRefreshTitle")
-                    : t("accounts.section.refreshAllTitle", {
-                        cli: cliDisplayName(activeCLIStatus.cli),
-                      })
-                }
-                onClick={() => void handleRefresh(activeCLIStatus.cli)}
-                className="h-7 px-2.5 whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface text-[11px] font-medium text-fg-secondary hover:bg-hover hover:text-fg disabled:opacity-40 transition"
-              >
-                <RefreshCw
-                  className={`h-3 w-3 shrink-0 ${
-                    busyKey === `refresh-all:${activeCLIStatus.cli}` ? "animate-spin" : ""
-                  }`}
-                />
-                <span>{t("accounts.section.refreshAll")}</span>
-              </button>
+            {compactMobileHeader &&
+              machine.online &&
+              data?.enabled &&
+              activeCLIStatus?.supported &&
+              renderMobileOAuthActions({
+                t,
+                data,
+                activeCLIStatus,
+                isRO,
+                busyKey,
+                loading,
+                onRefreshAll: (cli) => void handleRefresh(cli),
+                onStartLogin: setLoginTarget,
+              })}
 
-              {data.allow_remote_login && (
-                <button
-                  type="button"
-                  data-testid="mobile-accounts-add-btn"
-                  disabled={isRO || busyKey !== null}
-                  title={
-                    isRO
-                      ? t("accounts.section.roAddTitle")
-                      : t("accounts.section.addAccountTitle", {
-                          cli: cliDisplayName(activeCLIStatus.cli),
-                        })
-                  }
-                  onClick={() =>
-                    setLoginTarget({
-                      cli: activeCLIStatus.cli,
-                      activateOnSuccess: activeCLIStatus.accounts.length === 0,
-                    })
-                  }
-                  className="h-7 px-2.5 whitespace-nowrap shrink-0 inline-flex items-center gap-1 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 text-[11px] font-semibold text-accent-fg transition"
-                >
-                  <Plus className="h-3.5 w-3.5 shrink-0" />
-                  <span>{t("accounts.section.addAccount")}</span>
-                </button>
-              )}
-            </div>
-          )}
-
-        {isRO && machine.online && (
-          <div className="rounded-xl border border-warning-line bg-warning-subtle px-3.5 py-2.5 text-xs text-warning flex items-center gap-2">
-            <Shield className="h-3.5 w-3.5 shrink-0" />
-            <span>{t("accounts.section.roBanner")}</span>
-          </div>
-        )}
-
-        {err && (
-          <div
-            role="alert"
-            className="rounded-xl border border-danger-line bg-danger-subtle px-3.5 py-2.5 text-xs text-danger break-words"
-          >
-            {err}
-          </div>
-        )}
-
-        {notice && (
-          <div
-            role="status"
-            className="rounded-xl border border-info-line bg-info-subtle px-3.5 py-2.5 text-xs text-info flex items-center gap-2"
-          >
-            <Info className="h-3.5 w-3.5 shrink-0" />
-            <span>{notice}</span>
-          </div>
-        )}
-
-        {!machine.online ? (
-          <div className="rounded-xl border border-dashed border-line p-6 text-center text-xs text-fg-muted">
-            {t("accounts.section.offlinePromptPrefix")}
-            <strong>{machine.name}</strong>
-            {t("accounts.section.offlinePromptSuffix")}
-          </div>
-        ) : unsupported ? (
-          <div className="rounded-xl border border-dashed border-line bg-surface-subtle p-6 text-center space-y-1.5">
-            <div className="text-xs font-semibold text-fg">
-              {t("accounts.section.unsupportedTitle")}
-            </div>
-            <p className="text-[11.5px] text-fg-muted max-w-md mx-auto">
-              {t("accounts.section.unsupportedPrefix")}
-              <code className="font-mono">agent-server</code>
-              {t("accounts.section.unsupportedMid1")}
-              <code className="font-mono">list_cli_accounts</code>
-              {t("accounts.section.unsupportedMid2")}
-              <strong>{machine.name}</strong>
-              {t("accounts.section.unsupportedSuffix")}
-            </p>
-          </div>
-        ) : !data ? (
-          <div className="rounded-xl border border-line-subtle bg-surface-subtle p-6 text-center text-xs text-fg-muted flex items-center justify-center gap-2">
-            {loading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-            <span>{loading ? t("accounts.section.loading") : t("accounts.section.noData")}</span>
-          </div>
-        ) : !data.enabled ? (
-          <div className="rounded-xl border border-dashed border-line bg-surface-subtle p-6 text-center space-y-1.5">
-            <div className="text-xs font-semibold text-fg">
-              {t("accounts.section.disabledTitle")}
-            </div>
-            <p className="text-[11.5px] text-fg-muted max-w-md mx-auto">
-              {t("accounts.section.disabledPrefix")}
-              <code className="font-mono">~/.hydra/config.yaml</code>
-              {t("accounts.section.disabledMid")}
-              <strong>{machine.name}</strong>
-              {t("accounts.section.disabledSuffix")}
-            </p>
-          </div>
-        ) : (
-          <>
-            {/* CLI Tabs + Storage Backend Badge */}
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div
-                role="tablist"
-                aria-label={t("accounts.section.providersAria")}
-                className="inline-flex items-center gap-1 rounded-lg border border-line-subtle bg-surface-subtle p-1"
-              >
-                {data.clis.map((cliEntry) => {
-                  const active = activeCLIStatus?.cli === cliEntry.cli;
-                  return (
-                    <button
-                      key={cliEntry.cli}
-                      type="button"
-                      role="tab"
-                      aria-selected={active}
-                      onClick={() => {
-                        setSelectedCLI(cliEntry.cli);
-                        setRenamingId(null);
-                        setConfirmDeleteId(null);
-                        setNotice("");
-                        setErr("");
-                      }}
-                      className={`h-7 inline-flex items-center gap-1.5 rounded-md px-3 text-xs font-medium transition ${
-                        active
-                          ? "bg-active text-fg shadow-xs"
-                          : "text-fg-muted hover:text-fg-secondary"
-                      }`}
-                    >
-                      <span>{cliDisplayName(cliEntry.cli)}</span>
-                      <span className="rounded bg-surface px-1.5 py-0.2 text-[10px] font-mono text-fg-muted">
-                        {cliEntry.accounts.length}
-                      </span>
-                    </button>
-                  );
-                })}
+            {isRO && machine.online && (
+              <div className="rounded-xl border border-warning-line bg-warning-subtle px-3.5 py-2.5 text-xs text-warning flex items-center gap-2">
+                <Shield className="h-3.5 w-3.5 shrink-0" />
+                <span>{t("accounts.section.roBanner")}</span>
               </div>
+            )}
 
-              {activeCLIStatus && (
-                <div className="flex items-center gap-2 text-[11px] text-fg-muted">
-                  <span className="inline-flex items-center gap-1 rounded-md border border-line bg-surface-subtle px-2 py-0.5 font-medium text-fg-secondary">
-                    {t("accounts.section.storageLabel", {
-                      backend: storageBackendLabel(activeCLIStatus.storage_backend, locale),
-                    })}
-                  </span>
-                  {data.keepalive_interval_sec > 0 && (
-                    <span className="hidden sm:inline-flex items-center gap-1 text-[10.5px] text-fg-muted">
-                      <Clock className="h-3 w-3" />
-                      {t("accounts.section.keepaliveEvery", {
-                        minutes: Math.round(data.keepalive_interval_sec / 60),
-                      })}
-                    </span>
-                  )}
-                </div>
-              )}
-            </div>
-
-            {/* Backend Warning */}
-            {activeCLIStatus?.warning && (
+            {err && (
               <div
                 role="alert"
-                className="rounded-xl border border-warning-line bg-warning-subtle px-3.5 py-2.5 text-xs text-warning flex items-start gap-2"
+                className="rounded-xl border border-danger-line bg-danger-subtle px-3.5 py-2.5 text-xs text-danger break-words"
               >
-                <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
-                <span>{activeCLIStatus.warning}</span>
+                {err}
               </div>
             )}
 
-            {/* Account List */}
-            {activeCLIStatus && !activeCLIStatus.supported ? (
-              <div className="rounded-xl border border-dashed border-line bg-surface-subtle p-6 text-center text-xs text-fg-muted">
-                {t("accounts.section.cliUnsupported", {
-                  cli: cliDisplayName(activeCLIStatus.cli),
-                })}
+            {notice && (
+              <div
+                role="status"
+                className="rounded-xl border border-info-line bg-info-subtle px-3.5 py-2.5 text-xs text-info flex items-center gap-2"
+              >
+                <Info className="h-3.5 w-3.5 shrink-0" />
+                <span>{notice}</span>
               </div>
-            ) : activeCLIStatus && activeCLIStatus.accounts.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-line bg-surface-subtle p-6 text-center space-y-2.5">
+            )}
+
+            {!machine.online ? (
+              <div className="rounded-xl border border-dashed border-line p-6 text-center text-xs text-fg-muted">
+                {t("accounts.section.offlinePromptPrefix")}
+                <strong>{machine.name}</strong>
+                {t("accounts.section.offlinePromptSuffix")}
+              </div>
+            ) : unsupported ? (
+              <div className="rounded-xl border border-dashed border-line bg-surface-subtle p-6 text-center space-y-1.5">
                 <div className="text-xs font-semibold text-fg">
-                  {t("accounts.section.noAccountsSaved", {
-                    cli: cliDisplayName(activeCLIStatus.cli),
-                  })}
+                  {t("accounts.section.unsupportedTitle")}
                 </div>
-                <p className="text-[11.5px] text-fg-muted max-w-sm mx-auto">
-                  {t("accounts.section.noAccountsDesc", { name: machine.name })}
+                <p className="text-[11.5px] text-fg-muted max-w-md mx-auto">
+                  {t("accounts.section.unsupportedPrefix")}
+                  <code className="font-mono">agent-server</code>
+                  {t("accounts.section.unsupportedMid1")}
+                  <code className="font-mono">list_cli_accounts</code>
+                  {t("accounts.section.unsupportedMid2")}
+                  <strong>{machine.name}</strong>
+                  {t("accounts.section.unsupportedSuffix")}
                 </p>
-                {data.allow_remote_login && (
-                  <button
-                    type="button"
-                    disabled={isRO}
-                    onClick={() =>
-                      setLoginTarget({
-                        cli: activeCLIStatus.cli,
-                        activateOnSuccess: activeCLIStatus.accounts.length === 0,
-                      })
-                    }
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-3 py-1.5 text-xs font-semibold text-accent-fg transition"
-                  >
-                    <Plus className="h-3.5 w-3.5" />
-                    <span>
-                      {t("accounts.section.addCliAccount", {
-                        cli: cliDisplayName(activeCLIStatus.cli),
-                      })}
-                    </span>
-                  </button>
-                )}
+              </div>
+            ) : !data ? (
+              <div className="rounded-xl border border-line-subtle bg-surface-subtle p-6 text-center text-xs text-fg-muted flex items-center justify-center gap-2">
+                {loading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                <span>{loading ? t("accounts.section.loading") : t("accounts.section.noData")}</span>
+              </div>
+            ) : !data.enabled ? (
+              <div className="rounded-xl border border-dashed border-line bg-surface-subtle p-6 text-center space-y-1.5">
+                <div className="text-xs font-semibold text-fg">
+                  {t("accounts.section.disabledTitle")}
+                </div>
+                <p className="text-[11.5px] text-fg-muted max-w-md mx-auto">
+                  {t("accounts.section.disabledPrefix")}
+                  <code className="font-mono">~/.hydra/config.yaml</code>
+                  {t("accounts.section.disabledMid")}
+                  <strong>{machine.name}</strong>
+                  {t("accounts.section.disabledSuffix")}
+                </p>
               </div>
             ) : (
-              <div className="space-y-2.5">
-                {(activeCLIStatus?.accounts ?? []).map((acc) => {
-                  const isActive =
-                    acc.active || acc.account_id === activeCLIStatus?.active_account_id;
-                  const isRenaming = renamingId === acc.account_id;
-                  const isConfirmingDelete = confirmDeleteId === acc.account_id;
-                  const needsRelogin = acc.status === "expired" || acc.status === "error";
-                  const rowBusy = busyKey !== null;
-
-                  return (
-                    <div
-                      key={acc.account_id}
-                      data-testid={`account-card-${acc.account_id}`}
-                      className={`rounded-xl border p-3.5 space-y-2.5 transition ${
-                        isActive
-                          ? "border-accent-line bg-accent-subtle/40"
-                          : "border-line-subtle bg-surface-subtle"
-                      }`}
-                    >
-                      {/* Top row: identity + status + primary actions */}
-                      <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2.5">
-                        <div className="min-w-0 flex-1 space-y-1">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            {isRenaming ? (
-                              <div className="flex items-center gap-1.5">
-                                <input
-                                  type="text"
-                                  aria-label={t("accounts.section.labelAria")}
-                                  value={renameValue}
-                                  onChange={(e) => setRenameValue(e.target.value)}
-                                  onKeyDown={(e) => {
-                                    if (e.key === "Enter") {
-                                      e.preventDefault();
-                                      void handleSaveRename(activeCLIStatus!.cli, acc.account_id);
-                                    } else if (e.key === "Escape") {
-                                      e.preventDefault();
-                                      e.stopPropagation();
-                                      setRenamingId(null);
-                                      setRenameValue("");
-                                    }
-                                  }}
-                                  className="rounded-md bg-input border border-line-strong px-2 py-0.5 text-xs text-fg focus:outline-none"
-                                />
-                                <button
-                                  type="button"
-                                  disabled={rowBusy}
-                                  onClick={() =>
-                                    void handleSaveRename(activeCLIStatus!.cli, acc.account_id)
-                                  }
-                                  aria-label={t("accounts.section.saveLabelAria")}
-                                  className="h-6 px-2 inline-flex items-center rounded-md bg-accent text-accent-fg text-[11px] font-medium disabled:opacity-40"
-                                >
-                                  <Check className="h-3 w-3" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setRenamingId(null);
-                                    setRenameValue("");
-                                  }}
-                                  aria-label={t("accounts.section.cancelRenameAria")}
-                                  className="h-6 px-1.5 inline-flex items-center rounded-md border border-line text-fg-muted hover:text-fg text-[11px]"
-                                >
-                                  <X className="h-3 w-3" />
-                                </button>
-                              </div>
-                            ) : (
-                              <span className="text-xs font-semibold text-fg truncate max-w-full">
-                                {acc.label || acc.email || acc.account_id}
-                              </span>
-                            )}
-
-                            {isActive && (
-                              <span className="inline-flex items-center gap-1 rounded-md border border-success-line bg-success-subtle px-1.5 py-0.5 text-[10px] font-semibold text-success">
-                                <CheckCircle2 className="h-2.5 w-2.5" />
-                                <span>{t("common.active")}</span>
-                              </span>
-                            )}
-                            <AccountTierChip tier={acc.tier} />
-                            <AccountStatusBadge
-                              status={acc.status}
-                              message={acc.status_message}
-                            />
-                          </div>
-
-                          <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-fg-muted">
-                            {acc.email && <span className="font-mono truncate max-w-full">{acc.email}</span>}
-                            {acc.auth_method && (
-                              <span className="text-[10.5px] text-fg-faint">{acc.auth_method}</span>
-                            )}
-                            {acc.last_refreshed_at ? (
-                              <span className="text-[10.5px] text-fg-faint">
-                                {t("accounts.section.refreshedAt", {
-                                  time: formatRelativeOrDate(acc.last_refreshed_at, locale),
-                                })}
-                              </span>
-                            ) : acc.last_checked_at ? (
-                              <span className="text-[10.5px] text-fg-faint">
-                                {t("accounts.section.checkedAt", {
-                                  time: formatRelativeOrDate(acc.last_checked_at, locale),
-                                })}
-                              </span>
-                            ) : null}
-                          </div>
-
-                          {acc.status_message && (
-                            <p className="text-[11px] text-danger break-words">
-                              {acc.status_message}
-                            </p>
-                          )}
-                        </div>
-
-                        {/* Action buttons */}
-                        <div className="flex flex-wrap items-center gap-1.5 sm:shrink-0">
-                          {!isActive && (
-                            <button
-                              type="button"
-                              disabled={isRO || rowBusy}
-                              title={
-                                isRO
-                                  ? t("accounts.section.roTitle")
-                                  : t("accounts.section.switchTitle")
-                              }
-                              onClick={() => void handleSwitch(activeCLIStatus!.cli, acc.account_id)}
-                              className="h-7 px-2.5 inline-flex items-center gap-1 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 text-[11px] font-semibold text-accent-fg transition"
-                            >
-                              {busyKey === `switch:${acc.account_id}` && (
-                                <Loader2 className="h-3 w-3 animate-spin" />
-                              )}
-                              <span>{t("accounts.section.use")}</span>
-                            </button>
-                          )}
-
-                          <button
-                            type="button"
-                            disabled={isRO || rowBusy}
-                            title={
-                              isRO
-                                ? t("accounts.section.roTitle")
-                                : t("accounts.section.refreshTitle")
-                            }
-                            onClick={() => void handleRefresh(activeCLIStatus!.cli, acc.account_id)}
-                            className="h-7 px-2 inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover disabled:opacity-40 text-[11px] text-fg-secondary hover:text-fg transition"
-                          >
-                            <RefreshCw
-                              className={`h-3 w-3 ${
-                                busyKey === `refresh:${acc.account_id}` ? "animate-spin" : ""
-                              }`}
-                            />
-                            <span>{t("common.refresh")}</span>
-                          </button>
-
-                          {data.allow_remote_login && (
-                            <button
-                              type="button"
-                              disabled={isRO || rowBusy}
-                              title={
-                                isRO
-                                  ? t("accounts.section.roTitle")
-                                  : t("accounts.section.reauthTitle")
-                              }
-                              onClick={() =>
-                                setLoginTarget({
-                                  cli: activeCLIStatus!.cli,
-                                  accountId: acc.account_id,
-                                  initialLabel: acc.label,
-                                  activateOnSuccess: isActive,
-                                })
-                              }
-                              className={`h-7 px-2 inline-flex items-center gap-1 rounded-lg border disabled:opacity-40 text-[11px] font-medium transition ${
-                                needsRelogin
-                                  ? "border-warning-line bg-warning-subtle text-warning hover:opacity-90"
-                                  : "border-line bg-surface text-fg-secondary hover:bg-hover hover:text-fg"
-                              }`}
-                            >
-                              <KeyRound className="h-3 w-3" />
-                              <span>{t("accounts.section.relogin")}</span>
-                            </button>
-                          )}
-
-                          {!isRenaming && (
-                            <button
-                              type="button"
-                              disabled={isRO || rowBusy}
-                              title={
-                                isRO
-                                  ? t("accounts.section.roTitle")
-                                  : t("accounts.section.renameTitle")
-                              }
-                              aria-label={t("accounts.section.renameAria", {
-                                name: acc.label || acc.account_id,
-                              })}
-                              onClick={() => {
-                                setRenamingId(acc.account_id);
-                                setRenameValue(acc.label || "");
-                              }}
-                              className="h-7 w-7 inline-flex items-center justify-center rounded-lg border border-line bg-surface hover:bg-hover disabled:opacity-40 text-fg-muted hover:text-fg transition"
-                            >
-                              <Pencil className="h-3 w-3" />
-                            </button>
-                          )}
-
-                          {!isConfirmingDelete && (
-                            <button
-                              type="button"
-                              disabled={isRO || rowBusy}
-                              title={
-                                isRO
-                                  ? t("accounts.section.roTitle")
-                                  : t("accounts.section.deleteTitle")
-                              }
-                              aria-label={t("accounts.section.deleteAria", {
-                                name: acc.label || acc.account_id,
-                              })}
-                              onClick={() => setConfirmDeleteId(acc.account_id)}
-                              className="h-7 w-7 inline-flex items-center justify-center rounded-lg border border-danger-line bg-danger-subtle hover:opacity-90 disabled:opacity-40 text-danger transition"
-                            >
-                              <Trash2 className="h-3 w-3" />
-                            </button>
-                          )}
-                        </div>
-                      </div>
-
-                      {/* Quota section */}
-                      {acc.quota && (
-                        <div className="pt-1 border-t border-line-subtle/70">
-                          <AccountQuotaBadges quota={acc.quota} />
-                        </div>
-                      )}
-
-                      {/* Keep-Alive toggle row */}
-                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-line-subtle/70">
-                        <label className="inline-flex items-center gap-2 text-[11px] text-fg-secondary cursor-pointer select-none">
-                          <input
-                            type="checkbox"
-                            checked={acc.keepalive_enabled}
-                            disabled={isRO || rowBusy}
-                            onChange={() => void handleToggleKeepalive(activeCLIStatus!.cli, acc)}
-                            className="h-3.5 w-3.5 rounded border-line-strong bg-input accent-accent disabled:opacity-40"
-                          />
-                          <span>{t("accounts.section.backgroundKeepalive")}</span>
-                        </label>
-                        <span className="text-[10.5px] font-mono text-fg-faint">
-                          {acc.storage_format}
-                        </span>
-                      </div>
-
-                      {/* Inline delete confirmation */}
-                      {isConfirmingDelete && (
-                        <div className="rounded-lg border border-danger-line bg-danger-subtle px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-danger">
-                          <span>
-                            {isActive
-                              ? t("accounts.section.deleteActiveConfirm")
-                              : t("accounts.section.deleteConfirm")}
-                          </span>
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              disabled={rowBusy}
-                              onClick={() => setConfirmDeleteId(null)}
-                              className="rounded-md border border-line bg-surface px-2.5 py-1 text-[11px] font-medium text-fg-secondary hover:text-fg"
-                            >
-                              {t("common.cancel")}
-                            </button>
-                            <button
-                              type="button"
-                              disabled={rowBusy}
-                              onClick={() => void handleDelete(activeCLIStatus!.cli, acc, isActive)}
-                              className="inline-flex items-center gap-1 rounded-md bg-danger-solid px-2.5 py-1 text-[11px] font-semibold text-white hover:opacity-90 disabled:opacity-40"
-                            >
-                              {busyKey === `delete:${acc.account_id}` && (
-                                <Loader2 className="h-3 w-3 animate-spin" />
-                              )}
-                              <span>{t("accounts.section.confirmDelete")}</span>
-                            </button>
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  );
+              <>
+                {renderOAuthCLITabsHeader({
+                  t,
+                  locale,
+                  data,
+                  activeCLIStatus,
+                  onSelectCLI: (cli) => {
+                    setSelectedCLI(cli);
+                    setRenamingId(null);
+                    setConfirmDeleteId(null);
+                    setNotice("");
+                    setErr("");
+                  },
                 })}
-              </div>
+
+                {activeCLIStatus && !activeCLIStatus.supported ? (
+                  <div className="rounded-xl border border-dashed border-line bg-surface-subtle p-6 text-center text-xs text-fg-muted">
+                    {t("accounts.section.cliUnsupported", {
+                      cli: cliDisplayName(activeCLIStatus.cli),
+                    })}
+                  </div>
+                ) : activeCLIStatus && activeCLIStatus.accounts.length === 0 ? (
+                  renderOAuthEmptyAccountsState({
+                    t,
+                    machine,
+                    data,
+                    activeCLIStatus,
+                    isRO,
+                    onStartLogin: setLoginTarget,
+                  })
+                ) : (
+                  <div className="space-y-2.5">
+                    {(activeCLIStatus?.accounts ?? []).map((acc) =>
+                      renderOAuthAccountCard({
+                        t,
+                        locale,
+                        acc,
+                        cli: activeCLIStatus!.cli,
+                        activeAccountId: activeCLIStatus?.active_account_id,
+                        allowRemoteLogin: data.allow_remote_login,
+                        isRO,
+                        busyKey,
+                        renamingId,
+                        renameValue,
+                        confirmDeleteId,
+                        onRenameValueChange: setRenameValue,
+                        onStartRename: (target) => {
+                          setRenamingId(target.account_id);
+                          setRenameValue(target.label || "");
+                        },
+                        onSaveRename: (cli, accountId) => void handleSaveRename(cli, accountId),
+                        onCancelRename: () => {
+                          setRenamingId(null);
+                          setRenameValue("");
+                        },
+                        onSwitch: (cli, accountId) => void handleSwitch(cli, accountId),
+                        onRefresh: (cli, accountId) => void handleRefresh(cli, accountId),
+                        onRelogin: setLoginTarget,
+                        onToggleKeepalive: (cli, target) => void handleToggleKeepalive(cli, target),
+                        onRequestDelete: setConfirmDeleteId,
+                        onCancelDelete: () => setConfirmDeleteId(null),
+                        onConfirmDelete: (cli, target, isActive) =>
+                          void handleDelete(cli, target, isActive),
+                      })
+                    )}
+                  </div>
+                )}
+              </>
             )}
           </>
         )}
-          </>
-        )}
       </div>
 
-      {/* Footer */}
-      <div
-        className={`shrink-0 flex items-center justify-between gap-2 border-t border-line-subtle bg-surface-subtle text-[11px] text-fg-muted ${
-          compactMobileHeader ? "px-3 py-2" : "px-5 py-2.5"
-        }`}
-      >
-        <span className="min-w-0 leading-snug">
-          {isRO ? t("accounts.section.footerRO") : t("accounts.section.footerControl")}
-        </span>
-        {subTab === "oauth" && machine.online && (
-          <button
-            type="button"
-            disabled={loading}
-            onClick={() => void loadAccounts()}
-            className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 text-[11px] text-fg-secondary hover:text-fg disabled:opacity-40"
-          >
-            <RefreshCw className={`h-3 w-3 shrink-0 ${loading ? "animate-spin" : ""}`} />
-            <span>{t("accounts.section.reload")}</span>
-          </button>
-        )}
-      </div>
+      {renderAccountsFooter({
+        t,
+        machine,
+        subTab,
+        isRO,
+        loading,
+        compactMobileHeader,
+        onReload: () => void loadAccounts(),
+      })}
 
       {loginTarget && machineId && (
         <HeadlessLoginModal

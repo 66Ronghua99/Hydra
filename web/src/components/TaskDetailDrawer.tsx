@@ -1,20 +1,12 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
-  AlertTriangle,
-  ArrowRight,
   Bot,
   CheckCircle2,
   Clock,
   ExternalLink,
-  FileCode2,
   GitBranch,
-  Layers,
-  Lock,
   Play,
   RotateCcw,
-  ShieldAlert,
-  ShieldCheck,
-  Terminal,
   X,
   XCircle,
 } from "lucide-react";
@@ -23,60 +15,40 @@ import {
   type HydraClient,
   type SessionSummary,
   type TaskDetailResponse,
-  type TaskEventItem,
   type VaultKeyManager,
 } from "@hydra/protocol";
 import {
-  formatPermissionVerdict,
-  formatTaskAskKind,
-  formatTaskEventKind,
   formatTaskStatus,
   statusBadgeClass,
   waitingReasonBadgeClass,
-  type WaitingReasonKind,
 } from "./tasks/tasksUtils.js";
-import { InteractionCard, type InteractionAnswerPayload } from "./InteractionCard.js";
 import { Tooltip } from "./Tooltip.js";
-import { DEFAULT_LOCALE, translate, useTranslation, type Locale } from "../i18n/index.js";
+import {
+  canResumeTask,
+  classifyGateEvent,
+  deriveBotSessionStatus,
+  formatWaitingReason,
+} from "./tasks/taskDetailHelpers.js";
+import {
+  TaskDetailWaitingCallout,
+  TaskGroupBadge,
+  renderTaskDetailAuditTimeline,
+  renderTaskDetailOpenAsks,
+} from "./tasks/TaskDetailSections.js";
+import { useTranslation } from "../i18n/index.js";
 
-export { statusBadgeClass, waitingReasonBadgeClass };
-
-export function buildRuntimeInteractionResolvePayload(
-  askId: string,
-  interactionKind: string,
-  payload: InteractionAnswerPayload
-): Record<string, unknown> {
-  const isQuestionCancel = interactionKind === "question" && payload.decision === "cancel";
-  const out: Record<string, unknown> = {
-    ask_id: askId,
-    decision: payload.decision ?? "submit_answers",
-  };
-  if (payload.decision && !isQuestionCancel) {
-    out.option_id = payload.decision;
-  }
-  if (payload.answers) {
-    out.answers = payload.answers;
-  }
-  if (payload.custom_texts) {
-    out.custom_texts = payload.custom_texts;
-  }
-  return out;
-}
-
-export function deriveBotSessionStatus(
-  runStatus?: string,
-  taskStatus?: string
-): SessionSummary["status"] {
-  if (runStatus === "running") {
-    if (!taskStatus || taskStatus === "running" || taskStatus === "gate_checking") {
-      return "running";
-    }
-  }
-  if (runStatus === "failed" || runStatus === "interrupted") {
-    return "error";
-  }
-  return "idle";
-}
+export { statusBadgeClass };
+export {
+  buildRuntimeInteractionResolvePayload,
+  canResumeTask,
+  classifyGateEvent,
+  deriveBotSessionStatus,
+  extractPermissionDecision,
+  formatWaitingReason,
+  permissionVerdictTone,
+  type WaitingReasonMeta,
+} from "./tasks/taskDetailHelpers.js";
+export { TaskDetailWaitingCallout, TaskGroupBadge } from "./tasks/TaskDetailSections.js";
 
 interface Props {
   client: HydraClient;
@@ -95,240 +67,6 @@ interface Props {
   }) => void;
   onRequestUnlock: () => void;
   onMutated: () => void;
-}
-
-export function canResumeTask(
-  taskStatus: string,
-  taskType: string,
-  runs: ReadonlyArray<{ session_id?: string }>
-): boolean {
-  return (
-    taskStatus !== "running" &&
-    taskStatus !== "gate_checking" &&
-    taskStatus !== "ready" &&
-    taskType !== "finish" &&
-    runs.some((r) => Boolean(r.session_id))
-  );
-}
-
-export interface WaitingReasonMeta {
-  label: string;
-  kind: WaitingReasonKind;
-}
-
-export function formatWaitingReason(
-  reason?: string,
-  locale: Locale = DEFAULT_LOCALE
-): WaitingReasonMeta | null {
-  const raw = (reason ?? "").trim();
-  if (!raw) return null;
-  if (raw.startsWith("waiting_lock:")) {
-    return {
-      label: translate(locale, "tasks.waiting.lock", {
-        lock: raw.slice("waiting_lock:".length),
-      }),
-      kind: "lock",
-    };
-  }
-  if (raw.startsWith("lock:")) {
-    return {
-      label: translate(locale, "tasks.waiting.lock", {
-        lock: raw.slice("lock:".length),
-      }),
-      kind: "lock",
-    };
-  }
-  if (raw === "waiting_dependencies") {
-    return { label: translate(locale, "tasks.waiting.deps"), kind: "deps" };
-  }
-  if (raw === "waiting_group_paused") {
-    return { label: translate(locale, "tasks.waiting.groupPaused"), kind: "group" };
-  }
-  if (raw === "waiting_group_limit") {
-    return { label: translate(locale, "tasks.waiting.groupLimit"), kind: "group" };
-  }
-  if (raw === "waiting_group_approval") {
-    return { label: translate(locale, "tasks.waiting.groupApproval"), kind: "group" };
-  }
-  return { label: raw, kind: "other" };
-}
-
-export function TaskDetailWaitingCallout({
-  task,
-}: {
-  task: TaskDetailResponse["task"];
-}) {
-  const { t, locale } = useTranslation();
-  if (task.status !== "ready") return null;
-  const waiting = formatWaitingReason(task.waiting_reason, locale);
-  if (!waiting) return null;
-  return (
-    <div
-      data-testid="task-waiting-callout"
-      className={`rounded-xl border px-3 py-2.5 flex items-start gap-2.5 text-xs ${waitingReasonBadgeClass(
-        waiting.kind
-      )}`}
-    >
-      {waiting.kind === "lock" ? (
-        <Lock className="h-4 w-4 shrink-0 mt-0.5" />
-      ) : (
-        <Clock className="h-4 w-4 shrink-0 mt-0.5" />
-      )}
-      <div className="min-w-0 flex-1 space-y-0.5">
-        <div className="font-semibold">{waiting.label}</div>
-        <div className="text-[11px] opacity-85">
-          {t("tasks.waiting.calloutPrefix")}
-          <span className="font-mono">{formatTaskStatus("ready", locale)}</span>
-          {t("tasks.waiting.calloutSuffix")}
-          {waiting.kind === "deps" && task.depends_on && task.depends_on.length > 0 && (
-            <span className="ml-1 font-mono">
-              {t("tasks.waiting.depsInline", {
-                deps: task.depends_on.join(", "),
-                chain: task.depends_mode === "chain" ? t("tasks.waiting.depsChainSuffix") : "",
-              })}
-            </span>
-          )}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-export function TaskGroupBadge({ taskGroupId }: { taskGroupId?: string }) {
-  if (!taskGroupId) return null;
-  return (
-    <span
-      data-testid="task-group-badge"
-      className="inline-flex items-center gap-1 rounded border border-accent-line bg-accent-subtle px-1.5 py-0.5 font-mono text-[10.5px] text-accent-text"
-    >
-      <Layers className="h-3 w-3 shrink-0" />
-      {taskGroupId}
-    </span>
-  );
-}
-
-export type GateEventStatus = "passed" | "failed" | "skipped";
-
-export function classifyGateEvent(g: TaskEventItem): GateEventStatus {
-  if (g.detail?.skipped === true) return "skipped";
-  if (typeof g.detail?.passed === "boolean") {
-    return g.detail.passed ? "passed" : "failed";
-  }
-  if (typeof g.detail?.exit_code === "number") {
-    return g.detail.exit_code === 0 ? "passed" : "failed";
-  }
-  return "failed";
-}
-
-export interface PermissionDecisionDetail {
-  toolTitle?: string;
-  toolKind?: string;
-  verdict?: string;
-  optionId?: string;
-  reason?: string;
-}
-
-function readDetailString(detail: Record<string, unknown> | undefined, key: string): string | undefined {
-  const val = detail?.[key];
-  if (typeof val !== "string") return undefined;
-  const trimmed = val.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
-}
-
-export function extractPermissionDecision(ev: TaskEventItem): PermissionDecisionDetail | null {
-  if (ev.kind !== "permission.decision") return null;
-  const d = ev.detail;
-  const parsed: PermissionDecisionDetail = {
-    toolTitle: readDetailString(d, "tool_title"),
-    toolKind: readDetailString(d, "tool_kind"),
-    verdict: readDetailString(d, "verdict"),
-    optionId: readDetailString(d, "option_id"),
-    reason: readDetailString(d, "reason"),
-  };
-  if (
-    !parsed.toolTitle &&
-    !parsed.toolKind &&
-    !parsed.verdict &&
-    !parsed.optionId &&
-    !parsed.reason
-  ) {
-    return null;
-  }
-  return parsed;
-}
-
-export function permissionVerdictTone(verdict?: string): "allow" | "deny" | "other" {
-  const v = (verdict ?? "").trim().toLowerCase();
-  if (
-    v === "allow" ||
-    v === "allowed" ||
-    v === "approve" ||
-    v === "approved" ||
-    v === "auto_approved" ||
-    v === "auto-approved"
-  ) {
-    return "allow";
-  }
-  if (
-    v === "deny" ||
-    v === "denied" ||
-    v === "reject" ||
-    v === "rejected" ||
-    v === "cancel" ||
-    v === "cancelled"
-  ) {
-    return "deny";
-  }
-  return "other";
-}
-
-function permissionVerdictBadgeClass(verdict?: string): string {
-  const tone = permissionVerdictTone(verdict);
-  if (tone === "allow") return "border-success-line bg-success-subtle text-success";
-  if (tone === "deny") return "border-danger-line bg-danger-subtle text-danger";
-  return "border-warning-line bg-warning-subtle text-warning";
-}
-
-function eventIcon(ev: TaskEventItem) {
-  switch (ev.kind) {
-    case "command":
-      return <Terminal className="h-3.5 w-3.5 text-info shrink-0" />;
-    case "file":
-      return <FileCode2 className="h-3.5 w-3.5 text-accent-text shrink-0" />;
-    case "gate": {
-      const status = classifyGateEvent(ev);
-      if (status === "skipped") return <Clock className="h-3.5 w-3.5 text-info shrink-0" />;
-      if (status === "passed") return <CheckCircle2 className="h-3.5 w-3.5 text-success shrink-0" />;
-      return <XCircle className="h-3.5 w-3.5 text-danger shrink-0" />;
-    }
-    case "permission.decision": {
-      const tone = permissionVerdictTone(readDetailString(ev.detail, "verdict"));
-      if (tone === "allow") return <ShieldCheck className="h-3.5 w-3.5 text-success shrink-0" />;
-      if (tone === "deny") return <ShieldAlert className="h-3.5 w-3.5 text-danger shrink-0" />;
-      return <ShieldCheck className="h-3.5 w-3.5 text-warning shrink-0" />;
-    }
-    case "ask":
-      return <AlertTriangle className="h-3.5 w-3.5 text-warning shrink-0" />;
-    case "error":
-      return <XCircle className="h-3.5 w-3.5 text-danger shrink-0" />;
-    case "emit":
-      return <ArrowRight className="h-3.5 w-3.5 text-accent-text shrink-0" />;
-    default:
-      return <Clock className="h-3.5 w-3.5 text-fg-muted shrink-0" />;
-  }
-}
-
-function formatTime(unixSec?: number, locale: Locale = DEFAULT_LOCALE): string {
-  if (!unixSec) return "";
-  try {
-    return new Date(unixSec * 1000).toLocaleTimeString(locale, {
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-    });
-  } catch {
-    return "";
-  }
 }
 
 export function TaskDetailDrawer({
@@ -360,18 +98,13 @@ export function TaskDetailDrawer({
         task_id: taskId,
       });
       if (seq !== reqSeqRef.current) return;
-      if (resp.error) {
-        setErr(resp.error.message);
-      } else if (resp.payload) {
-        setDetail(resp.payload);
-      }
+      if (resp.error) setErr(resp.error.message);
+      else if (resp.payload) setDetail(resp.payload);
     } catch (e) {
       if (seq !== reqSeqRef.current) return;
       setErr(e instanceof Error ? e.message : t("tasks.detail.loadFailed"));
     } finally {
-      if (seq === reqSeqRef.current) {
-        setLoading(false);
-      }
+      if (seq === reqSeqRef.current) setLoading(false);
     }
   };
 
@@ -412,17 +145,13 @@ export function TaskDetailDrawer({
   const gateEvents = (detail?.events ?? []).filter((e) => e.kind === "gate");
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex justify-end bg-overlay"
-      onClick={onClose}
-    >
+    <div className="fixed inset-0 z-50 flex justify-end bg-overlay" onClick={onClose}>
       <div
         role="dialog"
         aria-label={t("tasks.detail.dialogAria")}
         onClick={(e) => e.stopPropagation()}
         className="w-full max-w-2xl h-full bg-surface border-l border-line flex flex-col overflow-hidden shadow-2xl"
       >
-        {/* Header */}
         <div className="px-3 sm:px-4 py-2.5 sm:py-3 border-b border-line-subtle flex items-center justify-between gap-2 shrink-0 bg-surface-subtle">
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
@@ -485,7 +214,6 @@ export function TaskDetailDrawer({
           </div>
         </div>
 
-        {/* Body */}
         <div className="flex-1 overflow-y-auto p-4 space-y-4">
           {err && (
             <div className="rounded-lg border border-danger-line bg-danger-subtle px-3 py-2 text-xs text-danger">
@@ -501,210 +229,19 @@ export function TaskDetailDrawer({
 
           {detail && (
             <>
-              {/* Open Needs You Asks */}
-              {openAsks.length > 0 && (
-                <div className="space-y-2">
-                  {openAsks.map((ask) => {
-                    if (ask.kind === "runtime_interaction" && ask.interaction) {
-                      const interaction = ask.interaction;
-                      return (
-                        <div
-                          key={ask.id}
-                          data-testid={`runtime-interaction-ask-${ask.id}`}
-                          className="rounded-xl border border-warning-line bg-warning-subtle p-3 space-y-2.5"
-                        >
-                          <div className="flex items-center gap-2 text-xs font-semibold text-warning">
-                            <ShieldAlert className="h-4 w-4 text-warning shrink-0" />
-                            <span>
-                              {t("tasks.detail.needsYouKind", {
-                                kind: formatTaskAskKind(ask.kind, locale),
-                              })}
-                            </span>
-                          </div>
-                          <InteractionCard
-                            interactions={[interaction]}
-                            submittingId={busy ? interaction.interaction_id : null}
-                            onRespond={(payload) =>
-                              void sendSigned(
-                                "resolve_task_ask",
-                                buildRuntimeInteractionResolvePayload(
-                                  ask.id,
-                                  interaction.kind,
-                                  payload
-                                )
-                              )
-                            }
-                          />
-                        </div>
-                      );
-                    }
-                    const isRemoteFetchAsk =
-                      ask.kind === "bot_question" && ask.context?.reason === "remote_fetch_failed";
-                    return (
-                    <div
-                      key={ask.id}
-                      className="rounded-xl border border-warning-line bg-warning-subtle p-3 space-y-2.5"
-                    >
-                      <div className="flex items-center gap-2 text-xs font-semibold text-warning">
-                        <ShieldAlert className="h-4 w-4 text-warning shrink-0" />
-                        <span>
-                          {t("tasks.detail.needsYouKind", {
-                            kind: formatTaskAskKind(ask.kind, locale),
-                          })}
-                        </span>
-                      </div>
-                      <p className="text-xs text-fg whitespace-pre-wrap">{ask.prompt}</p>
-                      <input
-                        type="text"
-                        placeholder={t("tasks.detail.feedbackPlaceholder")}
-                        value={noteByAsk[ask.id] ?? ""}
-                        onChange={(e) =>
-                          setNoteByAsk((prev) => ({ ...prev, [ask.id]: e.target.value }))
-                        }
-                        className="w-full rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg placeholder:text-fg-faint focus:outline-none focus:border-warning-line"
-                      />
-                      <div className="flex flex-wrap gap-2">
-                        {isRemoteFetchAsk ? (
-                          <>
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() =>
-                                void sendSigned("resolve_task_ask", {
-                                  ask_id: ask.id,
-                                  decision: "retry",
-                                  note: noteByAsk[ask.id] ?? "",
-                                })
-                              }
-                              className="h-7 rounded-md bg-success-solid hover:opacity-90 px-3 text-xs font-medium text-accent-fg disabled:opacity-50"
-                            >
-                              {t("tasks.detail.retryRemote")}
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() =>
-                                void sendSigned("resolve_task_ask", {
-                                  ask_id: ask.id,
-                                  decision: "approve",
-                                  note: noteByAsk[ask.id] ?? "",
-                                })
-                              }
-                              className="h-7 rounded-md border border-accent-line bg-accent-subtle hover:opacity-90 px-3 text-xs font-medium text-accent-text disabled:opacity-50"
-                            >
-                              {t("tasks.detail.useLocalBranch")}
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() =>
-                                void sendSigned("resolve_task_ask", {
-                                  ask_id: ask.id,
-                                  decision: "cancel",
-                                  note: noteByAsk[ask.id] ?? "",
-                                })
-                              }
-                              className="h-7 rounded-md border border-danger-line bg-danger-subtle hover:opacity-90 px-3 text-xs font-medium text-danger disabled:opacity-50"
-                            >
-                              {t("common.cancel")}
-                            </button>
-                          </>
-                        ) : (
-                          <>
-                            {ask.kind === "gate_exhausted" ? (
-                              <Tooltip content={t("tasks.detail.retryTitle")} side="top">
-                                <button
-                                  type="button"
-                                  disabled={busy}
-                                  onClick={() =>
-                                    void sendSigned("resolve_task_ask", {
-                                      ask_id: ask.id,
-                                      decision: "retry",
-                                      note: noteByAsk[ask.id] ?? "",
-                                    })
-                                  }
-                                  className="h-7 rounded-md bg-success-solid hover:opacity-90 px-3 text-xs font-medium text-accent-fg disabled:opacity-50"
-                                >
-                                  {t("tasks.detail.retryTask")}
-                                </button>
-                              </Tooltip>
-                            ) : (
-                              <Tooltip
-                                content={
-                                  ask.kind === "human_finish"
-                                    ? t("tasks.detail.acknowledgeTooltip")
-                                    : t("tasks.detail.approveTooltip")
-                                }
-                                side="top"
-                              >
-                                <button
-                                  type="button"
-                                  disabled={busy}
-                                  onClick={() =>
-                                    void sendSigned("resolve_task_ask", {
-                                      ask_id: ask.id,
-                                      decision:
-                                        ask.kind === "human_finish" ? "acknowledge" : "approve",
-                                      note: noteByAsk[ask.id] ?? "",
-                                    })
-                                  }
-                                  className="h-7 rounded-md bg-success-solid hover:opacity-90 px-3 text-xs font-medium text-accent-fg disabled:opacity-50"
-                                >
-                                  {ask.kind === "human_finish"
-                                    ? t("tasks.detail.acknowledge")
-                                    : t("tasks.detail.approve")}
-                                </button>
-                              </Tooltip>
-                            )}
-                            {(ask.kind === "approval_complete" || ask.kind === "bot_question") && (
-                              <Tooltip content={t("tasks.detail.rejectTooltip")} side="top">
-                                <button
-                                  type="button"
-                                  disabled={busy}
-                                  onClick={() =>
-                                    void sendSigned("resolve_task_ask", {
-                                      ask_id: ask.id,
-                                      decision: "reject",
-                                      note: noteByAsk[ask.id] ?? "",
-                                    })
-                                  }
-                                  className="h-7 rounded-md border border-warning-line bg-surface hover:bg-hover px-3 text-xs font-medium text-warning disabled:opacity-50"
-                                >
-                                  {ask.kind === "approval_complete"
-                                    ? t("tasks.detail.rejectRetry")
-                                    : t("tasks.detail.reject")}
-                                </button>
-                              </Tooltip>
-                            )}
-                            <Tooltip content={t("tasks.detail.cancelTooltip")} side="top">
-                              <button
-                                type="button"
-                                disabled={busy}
-                                onClick={() =>
-                                  void sendSigned("resolve_task_ask", {
-                                    ask_id: ask.id,
-                                    decision: "cancel",
-                                    note: noteByAsk[ask.id] ?? "",
-                                  })
-                                }
-                                className="h-7 rounded-md border border-danger-line bg-danger-subtle hover:opacity-90 px-3 text-xs font-medium text-danger disabled:opacity-50"
-                              >
-                                {t("tasks.detail.cancelTask")}
-                              </button>
-                            </Tooltip>
-                          </>
-                        )}
-                      </div>
-                    </div>
-                    );
-                  })}
-                </div>
-              )}
+              {renderTaskDetailOpenAsks({
+                t,
+                locale,
+                openAsks,
+                busy,
+                noteByAsk,
+                onNoteChange: (askId, val) =>
+                  setNoteByAsk((prev) => ({ ...prev, [askId]: val })),
+                onSendSigned: (action, payload) => void sendSigned(action, payload),
+              })}
 
-              {/* Waiting Reason Callout */}
               <TaskDetailWaitingCallout task={detail.task} />
 
-              {/* Decision Summary Card */}
               <div className="rounded-xl border border-line-subtle bg-elevated p-3.5 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2 text-xs text-fg-secondary">
@@ -746,9 +283,7 @@ export function TaskDetailDrawer({
                         <button
                           type="button"
                           disabled={busy}
-                          onClick={() =>
-                            void sendSigned("resume_task", { task_id: detail.task.id })
-                          }
+                          onClick={() => void sendSigned("resume_task", { task_id: detail.task.id })}
                           className="h-6 inline-flex items-center gap-1 rounded border border-success-line bg-success-subtle hover:opacity-90 px-2 text-[11px] font-medium text-success disabled:opacity-50"
                         >
                           <Play className="h-3 w-3" />
@@ -885,7 +420,6 @@ export function TaskDetailDrawer({
                 )}
               </div>
 
-              {/* Downstream Children */}
               {detail.children && detail.children.length > 0 && (
                 <div className="space-y-1.5">
                   <div className="text-[11px] font-medium uppercase tracking-wider text-fg-muted">
@@ -917,103 +451,14 @@ export function TaskDetailDrawer({
                 </div>
               )}
 
-              {/* Compact Behavior Audit Timeline */}
-              <div className="space-y-2">
-                <div className="text-[11px] font-medium uppercase tracking-wider text-fg-muted">
-                  {t("tasks.detail.auditTimeline", { count: detail.events.length })}
-                </div>
-                {detail.events.length === 0 ? (
-                  <div className="text-xs text-fg-muted py-3">{t("tasks.detail.noEvents")}</div>
-                ) : (
-                  <div className="space-y-1.5">
-                    {detail.events.map((ev: TaskEventItem) => {
-                      const hasDetail = ev.detail && Object.keys(ev.detail).length > 0;
-                      const isExpanded = Boolean(expandedEventIds[ev.id]);
-                      const permDecision = extractPermissionDecision(ev);
-                      return (
-                        <div
-                          key={ev.id}
-                          className="rounded-lg border border-line-subtle bg-elevated px-3 py-2 text-xs"
-                        >
-                          <div className="flex items-start justify-between gap-2">
-                            <div className="flex items-start gap-2 min-w-0">
-                              <span className="mt-0.5">{eventIcon(ev)}</span>
-                              <div className="min-w-0">
-                                <span className="font-mono text-[10px] uppercase text-fg-muted mr-1.5">
-                                  {formatTaskEventKind(ev.kind, locale)}
-                                </span>
-                                <span className="text-fg break-words">{ev.summary}</span>
-                              </div>
-                            </div>
-                            <span className="text-[10.5px] text-fg-muted tabular-nums shrink-0">
-                              {formatTime(ev.created_at, locale)}
-                            </span>
-                          </div>
-                          {permDecision && (
-                            <div
-                              data-testid={`permission-decision-${ev.id}`}
-                              className="mt-1.5 pl-5 flex flex-wrap items-center gap-1.5 text-[11px]"
-                            >
-                              {permDecision.verdict && (
-                                <span
-                                  className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium ${permissionVerdictBadgeClass(
-                                    permDecision.verdict
-                                  )}`}
-                                >
-                                  {formatPermissionVerdict(permDecision.verdict, locale)}
-                                </span>
-                              )}
-                              {permDecision.toolKind && (
-                                <span className="rounded border border-line-subtle bg-surface px-1.5 py-0.5 font-mono text-[10px] text-fg-secondary">
-                                  {permDecision.toolKind}
-                                </span>
-                              )}
-                              {permDecision.toolTitle && (
-                                <span className="font-medium text-fg break-all">
-                                  {permDecision.toolTitle}
-                                </span>
-                              )}
-                              {permDecision.optionId && (
-                                <span className="rounded border border-line-subtle bg-surface px-1.5 py-0.5 font-mono text-[10px] text-fg-muted">
-                                  {t("tasks.detail.optionLabel", { id: permDecision.optionId })}
-                                </span>
-                              )}
-                              {permDecision.reason && (
-                                <span className="text-fg-muted break-words">
-                                  — {permDecision.reason}
-                                </span>
-                              )}
-                            </div>
-                          )}
-                          {hasDetail && (
-                            <div className="mt-1 pl-5">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setExpandedEventIds((prev) => ({
-                                    ...prev,
-                                    [ev.id]: !prev[ev.id],
-                                  }))
-                                }
-                                className="text-[10.5px] text-fg-muted hover:text-fg underline"
-                              >
-                                {isExpanded
-                                  ? t("tasks.detail.hideDetail")
-                                  : t("tasks.detail.showDetail")}
-                              </button>
-                              {isExpanded && (
-                                <pre className="mt-1 font-mono text-[10.5px] text-code-fg bg-code border border-line-subtle rounded p-2 overflow-x-auto max-h-48">
-                                  {JSON.stringify(ev.detail, null, 2)}
-                                </pre>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
+              {renderTaskDetailAuditTimeline({
+                t,
+                locale,
+                events: detail.events,
+                expandedEventIds,
+                onToggleExpand: (eventId) =>
+                  setExpandedEventIds((prev) => ({ ...prev, [eventId]: !prev[eventId] })),
+              })}
             </>
           )}
         </div>

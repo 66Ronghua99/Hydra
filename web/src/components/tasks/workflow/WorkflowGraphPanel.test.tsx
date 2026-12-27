@@ -24,8 +24,11 @@ import {
 } from "./workflowLayout.js";
 import edgeLayerSource from "./WorkflowEdgeLayer.tsx?raw";
 import graphPanelSource from "./WorkflowGraphPanel.tsx?raw";
+import groupFrameCardSource from "./WorkflowGroupFrameCard.tsx?raw";
 import miniMapSource from "./WorkflowMiniMap.tsx?raw";
 import nodeCardSource from "./WorkflowNodeCard.tsx?raw";
+import overlaysSource from "./WorkflowOverlays.tsx?raw";
+import viewportControllerSource from "./useWorkflowViewportController.ts?raw";
 
 function makeTask(overrides: Partial<TaskSummary> & { id: string }): TaskSummary {
   return {
@@ -706,13 +709,14 @@ describe("Viewport & MiniMap geometry helpers", () => {
     // GraphPanel ignores wheel events when empty, blocks non-touch secondary pointer-downs during drag/pinch,
     // supports multi-touch pinch-to-zoom with mobile browser gesture prevention,
     // wires onLostPointerCapture, and resets drag state when transitioning to empty
-    expect(graphPanelSource).toMatch(/if\s*\(isEmpty\)\s*return;[\s\S]*addEventListener\("wheel"/);
-    expect(graphPanelSource).toContain('addEventListener("touchmove", handleTouchMove, { passive: false })');
-    expect(graphPanelSource).toContain('addEventListener("gesturestart", handleGesture, { passive: false })');
-    expect(graphPanelSource).toContain("if (dragRef.current || pinchRef.current) return;");
-    expect(graphPanelSource).toContain("pinchViewportTransform(");
+    const combinedGraphSource = `${graphPanelSource}\n${viewportControllerSource}`;
+    expect(combinedGraphSource).toMatch(/if\s*\(isEmpty\)\s*return;[\s\S]*addEventListener\("wheel"/);
+    expect(combinedGraphSource).toContain('addEventListener("touchmove", handleTouchMove, { passive: false })');
+    expect(combinedGraphSource).toContain('addEventListener("gesturestart", handleGesture, { passive: false })');
+    expect(combinedGraphSource).toContain("if (dragRef.current || pinchRef.current) return;");
+    expect(combinedGraphSource).toContain("pinchViewportTransform(");
     expect(graphPanelSource).toContain("onLostPointerCapture={isEmpty ? undefined : finishDrag}");
-    expect(graphPanelSource).toContain("resetDragState()");
+    expect(combinedGraphSource).toContain("resetDragState()");
   });
 
   it("computes tight bounds for active nodes", () => {
@@ -739,6 +743,8 @@ describe("Strict --wf-* theme-token discipline", () => {
       ["WorkflowEdgeLayer.tsx", edgeLayerSource],
       ["WorkflowMiniMap.tsx", miniMapSource],
       ["WorkflowGraphPanel.tsx", graphPanelSource],
+      ["WorkflowGroupFrameCard.tsx", groupFrameCardSource],
+      ["WorkflowOverlays.tsx", overlaysSource],
     ];
 
     const hexPattern = /#[0-9a-fA-F]{3,8}\b/g;
