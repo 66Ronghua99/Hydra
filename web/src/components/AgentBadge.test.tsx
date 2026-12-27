@@ -48,8 +48,16 @@ function makeSession(overrides: Partial<SessionSummary>): SessionSummary {
 }
 
 describe("AgentIcon", () => {
-  it("renders distinct inline SVG marks for codex, agy, kimi-code, omp, and fallback", () => {
-    const agents = ["codex", "agy", "kimi-code", "omp", "unknown-cli"] as const;
+  it("renders distinct inline SVG marks for all 6 built-in CLIs and fallback", () => {
+    const agents = [
+      "codex",
+      "agy",
+      "kimi-code",
+      "omp",
+      "opencode",
+      "qwen-code",
+      "unknown-cli",
+    ] as const;
     const bodies = new Map<string, string>();
 
     for (const agent of agents) {
@@ -88,6 +96,12 @@ describe("AgentIcon", () => {
     expect(renderToStaticMarkup(<AgentIcon agent="omp" />)).toContain(
       "text-teal-600 dark:text-teal-400"
     );
+    expect(renderToStaticMarkup(<AgentIcon agent="opencode" />)).toContain(
+      "text-emerald-600 dark:text-emerald-400"
+    );
+    expect(renderToStaticMarkup(<AgentIcon agent="qwen-code" />)).toContain(
+      "text-sky-600 dark:text-sky-400"
+    );
     expect(renderToStaticMarkup(<AgentIcon agent="custom" className="opacity-70" />)).toContain(
       "text-fg-muted opacity-70"
     );
@@ -108,6 +122,14 @@ describe("AgentBadge", () => {
     expect(regularHtml).toContain("h-3.5 w-3.5");
     expect(regularHtml).toContain(">omp<");
     expect(regularHtml).not.toContain("rounded-full");
+
+    const opencodeHtml = renderToStaticMarkup(<AgentBadge agent="opencode" compact />);
+    expect(opencodeHtml).toContain('data-agent-icon="opencode"');
+    expect(opencodeHtml).toContain(">opencode<");
+
+    const qwenHtml = renderToStaticMarkup(<AgentBadge agent="qwen-code" compact />);
+    expect(qwenHtml).toContain('data-agent-icon="qwen-code"');
+    expect(qwenHtml).toContain(">qwen<");
   });
 });
 

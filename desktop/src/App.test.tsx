@@ -1954,7 +1954,7 @@ describe("Hydra Desktop Companion v2 — State-Aware UI & Security Invariants", 
       '<div class="cli-checks"><label class="checkbox-row"><input type="checkbox" checked=""/><code>codex</code></label><label class="checkbox-row"><input type="checkbox" checked=""/><code>opencode</code></label></div>'
     );
 
-    // When cli_specs is omitted (legacy backend), RoleDashboard falls back to built-in 4 CLIs
+    // When cli_specs is omitted (legacy backend), RoleDashboard falls back to built-in 6 CLIs
     const fallbackSnap = { ...customCliSnap, cli_specs: undefined };
     const fallbackHtml = renderToStaticMarkup(
       <App initialSnapshot={fallbackSnap} initialLocale="en" initialSettingsOpen />
@@ -1963,5 +1963,8 @@ describe("Hydra Desktop Companion v2 — State-Aware UI & Security Invariants", 
     expect(fallbackHtml).toContain("<code>codex</code>");
     expect(fallbackHtml).toContain("<code>omp</code>");
     expect(fallbackHtml).toContain("<code>kimi-code</code>");
+    expect(fallbackHtml).toContain("<code>opencode</code>");
+    expect(fallbackHtml).toContain("<code>qwen-code</code>");
+    expect(fallbackHtml).toContain("npm install -g @qwen-code/qwen-code@latest");
   });
 });

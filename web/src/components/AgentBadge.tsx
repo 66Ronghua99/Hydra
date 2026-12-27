@@ -108,6 +108,47 @@ function renderAgentMark(agent: string): React.ReactNode {
           />
         </>
       );
+    case "opencode":
+      // OpenCode framed geometric terminal window mark
+      return (
+        <>
+          <rect
+            x="2.25"
+            y="2.75"
+            width="11.5"
+            height="10.5"
+            rx="2.2"
+            stroke="currentColor"
+            strokeWidth="1.45"
+          />
+          <path
+            d="M5.1 6.1L7.55 8L5.1 9.9"
+            stroke="currentColor"
+            strokeWidth="1.5"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+          <path
+            d="M8.6 9.9h2.35"
+            stroke="currentColor"
+            strokeWidth="1.5"
+            strokeLinecap="round"
+          />
+        </>
+      );
+    case "qwen-code":
+      // Qwen Code geometric four-point star prism mark
+      return (
+        <>
+          <path
+            d="M8 1.9L10.05 5.95L14.1 8L10.05 10.05L8 14.1L5.95 10.05L1.9 8L5.95 5.95Z"
+            stroke="currentColor"
+            strokeWidth="1.45"
+            strokeLinejoin="round"
+          />
+          <circle cx="8" cy="8" r="1.45" fill="currentColor" />
+        </>
+      );
     default:
       // Generic CLI terminal prompt fallback ( >_ )
       return (
