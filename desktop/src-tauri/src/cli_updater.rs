@@ -588,21 +588,21 @@ mod tests {
 if [ "$1" != "cli-admin" ]; then exit 2; fi
 case "$2" in
   check-updates)
-    echo '{"platform":"macos","checked_at":1735280000,"update_available_count":0,"safe_update_available_count":0,"proxy_active":false,"proxy_summary":null,"prereqs":{},"clis":[]}'
+    printf '%s\n' '{"platform":"macos","checked_at":1735280000,"update_available_count":0,"safe_update_available_count":0,"proxy_active":false,"proxy_summary":null,"prereqs":{},"clis":[]}'
     exit 0
     ;;
   update)
     if [ "$3" = "sleep-cli" ]; then
-      echo '{"type":"progress","event":{"cli":"sleep-cli","action":"update","status":"running","log_tail":"working\n","error":null,"exit_code":null}}'
+      printf '%s\n' '{"type":"progress","event":{"cli":"sleep-cli","action":"update","status":"running","log_tail":"working\n","error":null,"exit_code":null}}'
       sleep 15
       exit 0
     fi
-    echo '{"type":"progress","event":{"cli":"codex","action":"update","status":"running","log_tail":"step 1\n","error":null,"exit_code":null}}'
-    echo '{"type":"result","result":{"ok":true,"cli":"codex","action":"update","status":"succeeded","exit_code":0,"error":null,"log_tail":"step 1\n","snapshot":null}}'
+    printf '%s\n' '{"type":"progress","event":{"cli":"codex","action":"update","status":"running","log_tail":"step 1\n","error":null,"exit_code":null}}'
+    printf '%s\n' '{"type":"result","result":{"ok":true,"cli":"codex","action":"update","status":"succeeded","exit_code":0,"error":null,"log_tail":"step 1\n","snapshot":null}}'
     exit 0
     ;;
 esac
-echo "error: unsupported subcommand" >&2
+printf '%s\n' "error: unsupported subcommand" >&2
 exit 1
 "#;
         fs::write(&fake_agent, script).expect("write fake agent-server");
