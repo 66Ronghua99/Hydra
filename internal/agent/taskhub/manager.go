@@ -11,6 +11,7 @@ import (
 
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/agent/guard"
+	"github.com/66Ronghua99/Hydra/internal/agent/orch"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
@@ -143,6 +144,7 @@ type ManagerOptions struct {
 	NowFunc                  func() time.Time
 	LookPath                 func(file string) (string, error)
 	CLISearchDirs            []string // optional non-PATH fallback dirs (defaults to ~/.local/bin and executable dir)
+	SessionRegistry          *orch.SessionRegistry
 }
 
 type drainingSession struct {
@@ -165,11 +167,11 @@ type Manager struct {
 	cfg       *config.Config
 	cfgAtomic atomic.Pointer[config.Config]
 	guard     *guard.Guard
-	store   *Store
-	rt      RuntimeExecutor
-	wt      *WorktreeManager
-	opts    ManagerOptions
-	nowFunc func() time.Time
+	store     *Store
+	rt        RuntimeExecutor
+	wt        *WorktreeManager
+	opts      ManagerOptions
+	nowFunc   func() time.Time
 
 	wakeCh chan struct{}
 
@@ -188,16 +190,11 @@ type Manager struct {
 	untrustedAlert       map[string]string // scope|botID -> alerted hash
 	knownProjects        map[string]bool
 	internalRoots        []string
-	draftJobs            map[string]*taskHubDraftJobRecord
-	draftQueue           []string
-	draftActiveCount     int
-	draftSessions        map[runtime.SessionKey]*draftSessionState
-	knownDraftSessions   map[runtime.SessionKey]struct{}
-	pendingDraftCreates  int
-	earlyDraftTurnFinish map[runtime.SessionKey]error
-	earlyDraftInteract   map[runtime.SessionKey][]protocol.PendingInteraction
-	earlyDraftPermDec    map[runtime.SessionKey][]runtime.PermissionDecision
-	regCacheMu           sync.Mutex
+	draftJobs          map[string]*taskHubDraftJobRecord
+	draftQueue         []string
+	draftActiveCount   int
+	draftRunner        *orch.HeadlessDraftRunner
+	regCacheMu         sync.Mutex
 	regCache             map[string]*cachedScopeRegistry
 	started              bool
 	shuttingDown         bool
@@ -303,16 +300,27 @@ func NewManager(
 		knownProjects:        make(map[string]bool),
 		internalRoots:        buildTaskHubInternalRoots(opts.GlobalDir),
 		draftJobs:            make(map[string]*taskHubDraftJobRecord),
-		draftSessions:        make(map[runtime.SessionKey]*draftSessionState),
-		knownDraftSessions:   make(map[runtime.SessionKey]struct{}),
-		earlyDraftTurnFinish: make(map[runtime.SessionKey]error),
-		earlyDraftInteract:   make(map[runtime.SessionKey][]protocol.PendingInteraction),
-		earlyDraftPermDec:    make(map[runtime.SessionKey][]runtime.PermissionDecision),
 		regCache:             make(map[string]*cachedScopeRegistry),
 		baseCtx:              baseCtx,
 		baseCancel:           baseCancel,
 	}
 	m.wt = NewWorktreeManager(opts.WorktreeDir, m.isPathAllowed)
+	var draftAudit func(action, status, detail string)
+	if g != nil {
+		draftAudit = g.RecordAudit
+	}
+	m.draftRunner = orch.NewHeadlessDraftRunner(orch.HeadlessDraftOptions{
+		Runtime:     rt,
+		AuditAction: "taskhub_draft_interaction",
+		AuditFn:     draftAudit,
+		MaxDenies:   maxDraftAutoDenies,
+	})
+	if opts.SessionRegistry != nil {
+		opts.SessionRegistry.RegisterWorktreeDirs(m.WorktreeDir())
+		opts.SessionRegistry.AddFallbackLookup(m.IsBotSession)
+		opts.SessionRegistry.AddFallbackResolver(m.LookupBotSession)
+		opts.SessionRegistry.AddInternalPathMatcher(m.IsInternalPath)
+	}
 
 	if rt != nil {
 		rt.AddActivityListener(m.onRuntimeActivity)
@@ -455,10 +463,8 @@ func (m *Manager) IsBotSession(agentType, sessionID string) bool {
 	key := runtime.SessionKey{AgentType: agentType, SessionID: sessionID}
 	m.mu.Lock()
 	_, activeRun := m.runsBySession[key]
-	_, activeDraft := m.draftSessions[key]
-	_, knownDraft := m.knownDraftSessions[key]
 	m.mu.Unlock()
-	if activeRun || activeDraft || knownDraft {
+	if activeRun || (m.draftRunner != nil && m.draftRunner.IsKnownSession(key)) {
 		return true
 	}
 	if m.store == nil {
@@ -694,6 +700,9 @@ func (m *Manager) Shutdown() {
 		ds.signal()
 		m.finishDrainingSession(context.Background(), k, ds, false)
 	}
+	if m.draftRunner != nil {
+		m.draftRunner.Shutdown()
+	}
 	m.wg.Wait()
 }
 
@@ -731,6 +740,9 @@ func (m *Manager) DetachShutdown() {
 	for k, ds := range draining {
 		ds.signal()
 		m.finishDrainingSession(context.Background(), k, ds, false)
+	}
+	if m.draftRunner != nil {
+		m.draftRunner.Shutdown()
 	}
 	m.wg.Wait()
 }

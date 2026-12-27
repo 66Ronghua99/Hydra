@@ -6,14 +6,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
-	_ "modernc.org/sqlite"
-
+	"github.com/66Ronghua99/Hydra/internal/agent/orch"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
@@ -104,70 +101,15 @@ func (s *Store) getContextHealthThresholds() ContextHealthThresholds {
 	return normalizeContextHealthThresholds(th)
 }
 
-func isFileDBPath(dbPath string) bool {
-	return dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file:")
-}
-
 // OpenStore opens or initializes the dedicated Coworkers SQLite database at dbPath.
 func OpenStore(dbPath string) (*Store, error) {
 	if strings.TrimSpace(dbPath) == "" {
 		return nil, fmt.Errorf("%w: db path must not be empty", ErrInvalidInput)
 	}
-
-	created := false
-	if isFileDBPath(dbPath) {
-		dir := filepath.Dir(dbPath)
-		if dir != "" && dir != "." {
-			if err := os.MkdirAll(dir, 0o700); err != nil {
-				return nil, fmt.Errorf("create coworker db directory: %w", err)
-			}
-		}
-		f, err := os.OpenFile(dbPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
-		if err == nil {
-			created = true
-			if closeErr := f.Close(); closeErr != nil {
-				_ = os.Remove(dbPath)
-				return nil, fmt.Errorf("close new coworker db file: %w", closeErr)
-			}
-			if chmodErr := os.Chmod(dbPath, 0o600); chmodErr != nil {
-				_ = os.Remove(dbPath)
-				return nil, fmt.Errorf("chmod new coworker db file: %w", chmodErr)
-			}
-		} else if !errors.Is(err, os.ErrExist) {
-			return nil, fmt.Errorf("create coworker db file: %w", err)
-		}
-	}
-
-	cleanupOnErr := func() {
-		if created {
-			_ = os.Remove(dbPath)
-			_ = os.Remove(dbPath + "-wal")
-			_ = os.Remove(dbPath + "-shm")
-		}
-	}
-
-	db, err := sql.Open("sqlite", dbPath)
+	db, cleanupOnErr, err := orch.OpenSQLiteDB(dbPath, orch.OpenSQLiteOpts{CreateExclusive0600: true})
 	if err != nil {
-		cleanupOnErr()
 		return nil, err
 	}
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
-
-	if _, err := db.Exec(`
-		PRAGMA journal_mode=WAL;
-		PRAGMA synchronous=NORMAL;
-		PRAGMA foreign_keys=ON;
-		PRAGMA busy_timeout=5000;
-		PRAGMA cache_size=-16000;
-		PRAGMA temp_store=MEMORY;
-		PRAGMA journal_size_limit=33554432;
-	`); err != nil {
-		_ = db.Close()
-		cleanupOnErr()
-		return nil, fmt.Errorf("configure coworker sqlite pragmas: %w", err)
-	}
-
 	s := &Store{db: db}
 	if err := s.initSchema(); err != nil {
 		_ = db.Close()
@@ -179,11 +121,10 @@ func OpenStore(dbPath string) (*Store, error) {
 
 // Close flushes SQLite planner stats / passive WAL checkpoint and closes the connection.
 func (s *Store) Close() error {
-	if s == nil || s.db == nil {
+	if s == nil {
 		return nil
 	}
-	_, _ = s.db.Exec(`PRAGMA optimize; PRAGMA wal_checkpoint(PASSIVE);`)
-	return s.db.Close()
+	return orch.CloseSQLiteDB(s.db)
 }
 
 func (s *Store) initSchema() error {
@@ -564,67 +505,11 @@ END;
 }
 
 func (s *Store) ensureColumnExists(table, column, colDef string) error {
-	rows, err := s.db.Query(fmt.Sprintf(`PRAGMA table_info(%s)`, table))
-	if err != nil {
-		return fmt.Errorf("inspect %s columns: %w", table, err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var (
-			cid       int
-			name      string
-			colType   string
-			notNull   int
-			dfltValue sql.NullString
-			pk        int
-		)
-		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
-			return fmt.Errorf("scan %s column: %w", table, err)
-		}
-		if name == column {
-			return nil
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("iterate %s columns: %w", table, err)
-	}
-	rows.Close()
-	if _, err := s.db.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, table, column, colDef)); err != nil {
-		return fmt.Errorf("alter table %s add %s: %w", table, column, err)
-	}
-	return nil
+	return orch.EnsureColumnExists(s.db, table, column, colDef)
 }
 
 func (s *Store) ensureColumnExistsReport(table, column, colDef string) (bool, error) {
-	rows, err := s.db.Query(fmt.Sprintf(`PRAGMA table_info(%s)`, table))
-	if err != nil {
-		return false, fmt.Errorf("inspect %s columns: %w", table, err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var (
-			cid       int
-			name      string
-			colType   string
-			notNull   int
-			dfltValue sql.NullString
-			pk        int
-		)
-		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
-			return false, fmt.Errorf("scan %s column: %w", table, err)
-		}
-		if name == column {
-			return false, nil
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return false, fmt.Errorf("iterate %s columns: %w", table, err)
-	}
-	rows.Close()
-	if _, err := s.db.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, table, column, colDef)); err != nil {
-		return false, fmt.Errorf("alter table %s add %s: %w", table, column, err)
-	}
-	return true, nil
+	return orch.EnsureColumnExistsReport(s.db, table, column, colDef)
 }
 
 // --- Coworker Trust CRUD ---

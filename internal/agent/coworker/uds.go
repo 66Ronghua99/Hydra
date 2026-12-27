@@ -3,25 +3,18 @@ package coworker
 import (
 	"context"
 	"crypto/subtle"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
-	"time"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/orch"
 	"github.com/66Ronghua99/Hydra/internal/agent/udsauth"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
 const (
-	maxCoworkerUDSBodyBytes = 1 << 20 // 1 MiB
-
 	HeaderRoomToken  = "X-Hydra-Room-Token"
 	HeaderRoomID     = "X-Hydra-Room-Id"
 	HeaderCoworkerID = "X-Hydra-Coworker-Id"
@@ -34,10 +27,7 @@ type UDSServer struct {
 	mgr          *Manager
 	peerVerifier udsauth.PeerVerifier
 	mu           sync.Mutex
-	ln           net.Listener
-	srv          *http.Server
-	closedCh     chan struct{}
-	closeOnce    sync.Once
+	srv          *orch.UDSServer
 }
 
 // NewUDSServer constructs a Coworker UDS server bound to sockPath (defaulting to mgr.SockPath()).
@@ -49,7 +39,6 @@ func NewUDSServer(sockPath string, mgr *Manager) *UDSServer {
 	return &UDSServer{
 		sockPath: sp,
 		mgr:      mgr,
-		closedCh: make(chan struct{}),
 	}
 }
 
@@ -85,80 +74,24 @@ func (u *UDSServer) Start(ctx context.Context) error {
 	if u.mgr == nil {
 		return fmt.Errorf("%w: coworker manager is required", ErrInvalidInput)
 	}
-	dir := filepath.Dir(u.sockPath)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("mkdir coworker uds dir: %w", err)
+	srv := orch.NewUDSServer(u.sockPath, u.Handler(), u.peerVerifier)
+	if err := srv.Start(ctx); err != nil {
+		return err
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		return fmt.Errorf("chmod coworker uds dir: %w", err)
-	}
-	if info, err := os.Lstat(u.sockPath); err == nil {
-		if info.Mode()&os.ModeSocket == 0 {
-			return fmt.Errorf("refusing to overwrite non-socket file at %q", u.sockPath)
-		}
-		if err := os.Remove(u.sockPath); err != nil {
-			return fmt.Errorf("remove stale coworker socket: %w", err)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("lstat coworker socket: %w", err)
-	}
-
-	ln, err := net.Listen("unix", u.sockPath)
-	if err != nil {
-		return fmt.Errorf("listen unix %s: %w", u.sockPath, err)
-	}
-	if err := os.Chmod(u.sockPath, 0o600); err != nil {
-		_ = ln.Close()
-		_ = os.Remove(u.sockPath)
-		return fmt.Errorf("chmod coworker unix socket: %w", err)
-	}
-	ln = udsauth.WrapListener(ln, u.peerVerifier)
-
-	srv := &http.Server{
-		Handler:           u.Handler(),
-		ReadHeaderTimeout: 5 * time.Second,
-	}
-
 	u.mu.Lock()
-	u.ln = ln
 	u.srv = srv
 	u.mu.Unlock()
-
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = u.Close()
-		case <-u.closedCh:
-		}
-	}()
-	go func() {
-		_ = srv.Serve(ln)
-	}()
 	return nil
 }
 
 // Close gracefully shuts down the UDS server and removes its socket file.
 func (u *UDSServer) Close() error {
-	u.closeOnce.Do(func() {
-		close(u.closedCh)
-	})
 	u.mu.Lock()
 	srv := u.srv
-	ln := u.ln
 	u.srv = nil
-	u.ln = nil
 	u.mu.Unlock()
-
 	if srv != nil {
-		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = srv.Shutdown(shutCtx)
-		cancel()
-	}
-	if ln != nil {
-		_ = ln.Close()
-	}
-	if info, err := os.Lstat(u.sockPath); err == nil && info.Mode()&os.ModeSocket != 0 {
-		_ = os.Remove(u.sockPath)
+		return srv.Close()
 	}
 	return nil
 }
@@ -578,26 +511,11 @@ func (u *UDSServer) handleRoster(w http.ResponseWriter, r *http.Request) {
 }
 
 func decodeCoworkerUDSJSON(r *http.Request, dst any) error {
-	defer r.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxCoworkerUDSBodyBytes+1))
-	if err != nil {
-		return err
-	}
-	if len(body) > maxCoworkerUDSBodyBytes {
-		return fmt.Errorf("request body exceeds 1 MiB limit")
-	}
-	if len(strings.TrimSpace(string(body))) == 0 {
-		return nil
-	}
-	return json.Unmarshal(body, dst)
+	return orch.DecodeJSONBody(r, dst, orch.DefaultMaxUDSBodyBytes)
 }
 
 func writeCoworkerUDSJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	enc := json.NewEncoder(w)
-	enc.SetEscapeHTML(false)
-	_ = enc.Encode(v)
+	orch.WriteJSON(w, status, v)
 }
 
 func writeCoworkerUDSError(w http.ResponseWriter, err error) {
