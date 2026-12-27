@@ -3426,3 +3426,25 @@ func TestMachineStatusUpdatesMachineNameInMemoryAndStore(t *testing.T) {
 		t.Fatalf("invalid machine.status name must not overwrite valid name, got %+v", rec2)
 	}
 }
+
+func TestIsKnownActionCoversCoworkerWorkGroups(t *testing.T) {
+	actions := []string{
+		protocol.ActionListCoworkerGroups,
+		protocol.ActionGetCoworkerGroup,
+		protocol.ActionPreviewWorkroomGroupSync,
+		protocol.ActionCreateCoworkerGroup,
+		protocol.ActionUpdateCoworkerGroup,
+		protocol.ActionDeleteCoworkerGroup,
+		protocol.ActionImportGroupToWorkroom,
+		protocol.ActionSyncWorkroomGroup,
+		protocol.ActionUpdateWorkroomGroupLink,
+	}
+	for _, a := range actions {
+		if !isKnownAction(a) {
+			t.Fatalf("expected relay isKnownAction(%q) == true", a)
+		}
+	}
+	if isKnownAction(protocol.EventCoworkerGroupsUpdated) {
+		t.Fatalf("event %q must not be listed in isKnownAction", protocol.EventCoworkerGroupsUpdated)
+	}
+}

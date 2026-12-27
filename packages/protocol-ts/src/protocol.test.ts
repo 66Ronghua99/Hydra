@@ -72,6 +72,25 @@ import {
   ActionRespondCoworkerSetupInteraction,
   ActionAbortCoworkerSetupTurn,
   ActionCloseCoworkerSetupSession,
+  ActionListCoworkerGroups,
+  ActionGetCoworkerGroup,
+  ActionPreviewWorkroomGroupSync,
+  ActionCreateCoworkerGroup,
+  ActionUpdateCoworkerGroup,
+  ActionDeleteCoworkerGroup,
+  ActionImportGroupToWorkroom,
+  ActionSyncWorkroomGroup,
+  ActionUpdateWorkroomGroupLink,
+  EventCoworkerGroupsUpdated,
+  type CreateCoworkerGroupRequest,
+  type UpdateCoworkerGroupRequest,
+  type DeleteCoworkerGroupRequest,
+  type ImportGroupToWorkroomRequest,
+  type SyncWorkroomGroupRequest,
+  type UpdateWorkroomGroupLinkRequest,
+  type CoworkerGroup,
+  type GroupSyncReport,
+  type WorkroomLinkedGroupSummary,
   ActionListMemoryCandidates,
   ActionListMemoryRevisions,
   ActionListTaskGroups,
@@ -4430,5 +4449,140 @@ describe("PR-F2 protocol-ts NDJSON cursor & persistent IDB cache", () => {
     expect(cancelResp.cancelled).toBe(true);
     expect(cap.strategy).toBe("launchd");
     expect(restartResp.delay_sec).toBe(3);
+  });
+
+  it("mirrors Go Work Groups actions, canonical bytes, and Ed25519 signing", async () => {
+    expect(ActionListCoworkerGroups).toBe("list_coworker_groups");
+    expect(ActionGetCoworkerGroup).toBe("get_coworker_group");
+    expect(ActionPreviewWorkroomGroupSync).toBe("preview_workroom_group_sync");
+    expect(ActionCreateCoworkerGroup).toBe("create_coworker_group");
+    expect(ActionUpdateCoworkerGroup).toBe("update_coworker_group");
+    expect(ActionDeleteCoworkerGroup).toBe("delete_coworker_group");
+    expect(ActionImportGroupToWorkroom).toBe("import_group_to_workroom");
+    expect(ActionSyncWorkroomGroup).toBe("sync_workroom_group");
+    expect(ActionUpdateWorkroomGroupLink).toBe("update_workroom_group_link");
+    expect(EventCoworkerGroupsUpdated).toBe("coworker.groups_updated");
+
+    const createPayload: CreateCoworkerGroupRequest = {
+      id: "dev-core",
+      name: "Dev Core",
+      default_lead_id: "xqc",
+      members: [{ coworker_id: "xqc", default_access: "rw" }],
+    };
+    const canonCreate = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-grp-1",
+        machine_id: "m-01",
+        action: ActionCreateCoworkerGroup,
+        issued_at: 1796221400,
+        nonce: "nonce-grp-1",
+        payload: createPayload,
+      })
+    );
+    expect(canonCreate).toBe(
+      '{"action":"create_coworker_group","issued_at":1796221400,"machine_id":"m-01","nonce":"nonce-grp-1","payload":{"default_lead_id":"xqc","id":"dev-core","members":[{"coworker_id":"xqc","default_access":"rw"}],"name":"Dev Core"},"req_id":"req-grp-1"}'
+    );
+
+    const syncPayload: SyncWorkroomGroupRequest = {
+      room_id: "rm-01",
+      group_id: "dev-core",
+      apply_removals: true,
+      notify_lead: true,
+    };
+    const canonSync = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-sync-1",
+        machine_id: "m-01",
+        action: ActionSyncWorkroomGroup,
+        issued_at: 1796221401,
+        nonce: "nonce-sync-1",
+        payload: syncPayload,
+      })
+    );
+    expect(canonSync).toBe(
+      '{"action":"sync_workroom_group","issued_at":1796221401,"machine_id":"m-01","nonce":"nonce-sync-1","payload":{"apply_removals":true,"group_id":"dev-core","notify_lead":true,"room_id":"rm-01"},"req_id":"req-sync-1"}'
+    );
+
+    const vm = new VaultKeyManager();
+    await vm.unlockWithPassphrase(
+      GO_VECTOR_PASSPHRASE,
+      GO_VECTOR_SALT_B64,
+      false,
+      GO_VECTOR_PUBKEY_B64
+    );
+    const pubKey = await crypto.subtle.importKey(
+      "raw",
+      base64ToUint8Array(GO_VECTOR_PUBKEY_B64),
+      { name: "Ed25519" },
+      false,
+      ["verify"]
+    );
+
+    const updatePayload: UpdateCoworkerGroupRequest = {
+      group_id: "dev-core",
+      name: "Dev Core v2",
+    };
+    const deletePayload: DeleteCoworkerGroupRequest = { group_id: "dev-core" };
+    const importPayload: ImportGroupToWorkroomRequest = {
+      room_id: "rm-01",
+      group_id: "dev-core",
+      sync_mode: "manual",
+      apply_lead: true,
+      notify_lead: true,
+    };
+    const linkPayload: UpdateWorkroomGroupLinkRequest = {
+      room_id: "rm-01",
+      group_id: "dev-core",
+      sync_mode: "auto",
+    };
+
+    for (const [action, payload] of [
+      [ActionCreateCoworkerGroup, createPayload],
+      [ActionUpdateCoworkerGroup, updatePayload],
+      [ActionDeleteCoworkerGroup, deletePayload],
+      [ActionImportGroupToWorkroom, importPayload],
+      [ActionSyncWorkroomGroup, syncPayload],
+      [ActionUpdateWorkroomGroupLink, linkPayload],
+    ] as const) {
+      const env = await vm.signWriteEnvelope("m-01", action, payload);
+      const { owner_sig, ...unsigned } = env;
+      const valid = await crypto.subtle.verify(
+        { name: "Ed25519" },
+        pubKey,
+        base64ToUint8Array(owner_sig),
+        new Uint8Array(canonicalWriteBytes(unsigned))
+      );
+      expect(valid).toBe(true);
+    }
+
+    const grp: CoworkerGroup = {
+      id: "dev-core",
+      name: "Dev Core",
+      revision: 1,
+      members: [{ coworker_id: "xqc", default_access: "rw", sort_order: 0 }],
+      created_at: 1796221400,
+      updated_at: 1796221400,
+    };
+    const linked: WorkroomLinkedGroupSummary = {
+      group_id: "dev-core",
+      group_name: "Dev Core",
+      sync_mode: "manual",
+      last_synced_rev: 1,
+      current_rev: 2,
+      out_of_sync: true,
+      pending_additions: 1,
+      linked_at: 1796221400,
+      updated_at: 1796221401,
+    };
+    const report: GroupSyncReport = {
+      group_id: "dev-core",
+      group_name: "Dev Core",
+      dry_run: true,
+      target_rev: 2,
+      added: ["swarm"],
+    };
+    expect(grp.id).toBe("dev-core");
+    expect(linked.out_of_sync).toBe(true);
+    expect(report.added).toEqual(["swarm"]);
   });
 });

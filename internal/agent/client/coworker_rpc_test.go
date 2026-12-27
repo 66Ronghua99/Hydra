@@ -346,6 +346,102 @@ func (s *stubCoworkerService) CloseCoworkerSetupSession(_ context.Context, req p
 	}, nil
 }
 
+func (s *stubCoworkerService) ListCoworkerGroups(_ context.Context, _ protocol.ListCoworkerGroupsRequest) (*protocol.ListCoworkerGroupsResponse, error) {
+	s.record("list_coworker_groups")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.ListCoworkerGroupsResponse{
+		MachineID: "m1",
+		Groups:    []protocol.CoworkerGroup{{ID: "grp-1", Name: "Core Team", Revision: 1}},
+	}, nil
+}
+
+func (s *stubCoworkerService) GetCoworkerGroup(_ context.Context, req protocol.GetCoworkerGroupRequest) (*protocol.GetCoworkerGroupResponse, error) {
+	s.record("get_coworker_group")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.GetCoworkerGroupResponse{
+		Group: protocol.CoworkerGroup{ID: req.GroupID, Name: "Core Team", Revision: 1},
+	}, nil
+}
+
+func (s *stubCoworkerService) PreviewWorkroomGroupSync(_ context.Context, req protocol.PreviewWorkroomGroupSyncRequest) (*protocol.PreviewWorkroomGroupSyncResponse, error) {
+	s.record("preview_workroom_group_sync")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.PreviewWorkroomGroupSyncResponse{
+		Report: protocol.GroupSyncReport{GroupID: req.GroupID, DryRun: true, TargetRev: 1},
+	}, nil
+}
+
+func (s *stubCoworkerService) CreateCoworkerGroup(_ context.Context, req protocol.CreateCoworkerGroupRequest) (*protocol.CreateCoworkerGroupResponse, error) {
+	s.record("create_coworker_group")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.CreateCoworkerGroupResponse{
+		OK:    true,
+		Group: protocol.CoworkerGroup{ID: "grp-new", Name: req.Name, Revision: 1},
+	}, nil
+}
+
+func (s *stubCoworkerService) UpdateCoworkerGroup(_ context.Context, req protocol.UpdateCoworkerGroupRequest) (*protocol.UpdateCoworkerGroupResponse, error) {
+	s.record("update_coworker_group")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.UpdateCoworkerGroupResponse{
+		OK:    true,
+		Group: protocol.CoworkerGroup{ID: req.GroupID, Name: "Updated", Revision: 2},
+	}, nil
+}
+
+func (s *stubCoworkerService) DeleteCoworkerGroup(_ context.Context, _ protocol.DeleteCoworkerGroupRequest) (*protocol.DeleteCoworkerGroupResponse, error) {
+	s.record("delete_coworker_group")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.DeleteCoworkerGroupResponse{OK: true}, nil
+}
+
+func (s *stubCoworkerService) ImportGroupToWorkroom(_ context.Context, req protocol.ImportGroupToWorkroomRequest) (*protocol.ImportGroupToWorkroomResponse, error) {
+	s.record("import_group_to_workroom")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.ImportGroupToWorkroomResponse{
+		OK:       true,
+		Workroom: protocol.WorkroomSummary{ID: req.RoomID},
+		Report:   protocol.GroupSyncReport{GroupID: req.GroupID},
+	}, nil
+}
+
+func (s *stubCoworkerService) SyncWorkroomGroup(_ context.Context, req protocol.SyncWorkroomGroupRequest) (*protocol.SyncWorkroomGroupResponse, error) {
+	s.record("sync_workroom_group")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.SyncWorkroomGroupResponse{
+		OK:       true,
+		Workroom: protocol.WorkroomSummary{ID: req.RoomID},
+		Report:   protocol.GroupSyncReport{GroupID: req.GroupID},
+	}, nil
+}
+
+func (s *stubCoworkerService) UpdateWorkroomGroupLink(_ context.Context, req protocol.UpdateWorkroomGroupLinkRequest) (*protocol.UpdateWorkroomGroupLinkResponse, error) {
+	s.record("update_workroom_group_link")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.UpdateWorkroomGroupLinkResponse{
+		OK:       true,
+		Workroom: protocol.WorkroomSummary{ID: req.RoomID},
+	}, nil
+}
+
 func (s *stubCoworkerService) TrustCoworker(_ context.Context, req protocol.TrustCoworkerRequest) (*protocol.TrustCoworkerResponse, error) {
 	s.record("trust_coworker")
 	if s.errOverride != nil {
@@ -636,6 +732,9 @@ func TestCoworkerRPC_All4ReadAnd16SignedWrites(t *testing.T) {
 		{protocol.ActionListCoworkerSkills, protocol.ListCoworkerSkillsRequest{ID: "dev"}},
 		{protocol.ActionGetCoworkerSkill, protocol.GetCoworkerSkillRequest{ID: "dev", SkillName: "release"}},
 		{protocol.ActionGetCoworkerSetupSession, protocol.GetCoworkerSetupSessionRequest{ID: "dev"}},
+		{protocol.ActionListCoworkerGroups, protocol.ListCoworkerGroupsRequest{}},
+		{protocol.ActionGetCoworkerGroup, protocol.GetCoworkerGroupRequest{GroupID: "grp-1"}},
+		{protocol.ActionPreviewWorkroomGroupSync, protocol.PreviewWorkroomGroupSyncRequest{RoomID: "rm-1", GroupID: "grp-1"}},
 	}
 	for _, rc := range readCases {
 		raw, _ := json.Marshal(rc.payload)
@@ -667,6 +766,7 @@ func TestCoworkerRPC_All4ReadAnd16SignedWrites(t *testing.T) {
 	// --- 16 Signed Write RPCs ---
 	title := "Updated Title"
 	name := "Dev Updated"
+	syncAuto := "auto"
 	writeCases := []struct {
 		action  string
 		payload any
@@ -711,10 +811,21 @@ func TestCoworkerRPC_All4ReadAnd16SignedWrites(t *testing.T) {
 		{protocol.ActionRespondCoworkerSetupInteraction, protocol.RespondCoworkerSetupInteractionRequest{ID: "dev", InteractionID: "int-1", Decision: "allow_once"}},
 		{protocol.ActionAbortCoworkerSetupTurn, protocol.AbortCoworkerSetupTurnRequest{ID: "dev"}},
 		{protocol.ActionCloseCoworkerSetupSession, protocol.CloseCoworkerSetupSessionRequest{ID: "dev"}},
+		{protocol.ActionCreateCoworkerGroup, protocol.CreateCoworkerGroupRequest{
+			Name: "Core Team",
+			Members: []protocol.CoworkerGroupMemberSpec{
+				{CoworkerID: "dev"},
+			},
+		}},
+		{protocol.ActionUpdateCoworkerGroup, protocol.UpdateCoworkerGroupRequest{GroupID: "grp-1", Name: &name}},
+		{protocol.ActionDeleteCoworkerGroup, protocol.DeleteCoworkerGroupRequest{GroupID: "grp-1"}},
+		{protocol.ActionImportGroupToWorkroom, protocol.ImportGroupToWorkroomRequest{RoomID: "rm-1", GroupID: "grp-1", SyncMode: "manual"}},
+		{protocol.ActionSyncWorkroomGroup, protocol.SyncWorkroomGroupRequest{RoomID: "rm-1", GroupID: "grp-1"}},
+		{protocol.ActionUpdateWorkroomGroupLink, protocol.UpdateWorkroomGroupLinkRequest{RoomID: "rm-1", GroupID: "grp-1", SyncMode: &syncAuto}},
 	}
 
-	if len(writeCases) != 33 {
-		t.Fatalf("expected 33 write actions, got %d", len(writeCases))
+	if len(writeCases) != 39 {
+		t.Fatalf("expected 39 write actions, got %d", len(writeCases))
 	}
 
 	for i, wc := range writeCases {

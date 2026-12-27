@@ -66,6 +66,9 @@ func (m *Manager) InviteWorkroomMember(_ context.Context, req protocol.InviteWor
 	if room.Status == WorkroomStatusArchived {
 		return nil, fmt.Errorf("%w: workroom %q is archived", ErrConflict, req.RoomID)
 	}
+	if len(room.Members) >= MaxMembersPerWorkroom {
+		return nil, fmt.Errorf("%w: workroom %q reached maximum member limit (%d)", ErrInvalidInput, req.RoomID, MaxMembersPerWorkroom)
+	}
 
 	memberSpec := protocol.WorkroomMemberInviteSpec{
 		CoworkerID:      req.CoworkerID,
@@ -85,12 +88,19 @@ func (m *Manager) InviteWorkroomMember(_ context.Context, req protocol.InviteWor
 		_, _, _ = m.writeMemberAuthFiles(room.ID, added.CoworkerID, tok)
 	}
 
+	meta := protocol.WorkroomMessageMeta{
+		RosterEventKind: RosterEventKindMemberJoined,
+		AddedMembers:    []string{added.CoworkerID},
+	}
 	if req.SetAsLead {
 		leadID := added.CoworkerID
 		if _, err := m.store.UpdateWorkroom(room.ID, WorkroomPatch{LeadCoworkerID: &leadID}); err != nil {
 			return nil, err
 		}
+		meta.LeadCoworkerID = leadID
 	}
+
+	m.recordRosterChangeAndNotify(room.ID, RosterEventKindMemberJoined, meta, boolOrDefault(req.NotifyLead, true))
 
 	updated, err := m.store.GetWorkroom(room.ID)
 	if err != nil {
@@ -132,6 +142,11 @@ func (m *Manager) RemoveWorkroomMember(ctx context.Context, req protocol.RemoveW
 		_, _ = m.store.UpdateWorkroom(room.ID, WorkroomPatch{LeadCoworkerID: &empty})
 	}
 
+	m.recordRosterChangeAndNotify(room.ID, RosterEventKindMemberLeft, protocol.WorkroomMessageMeta{
+		RosterEventKind: RosterEventKindMemberLeft,
+		RemovedMembers:  []string{member.CoworkerID},
+	}, boolOrDefault(req.NotifyLead, true))
+
 	updated, err := m.store.GetWorkroom(room.ID)
 	if err != nil {
 		return nil, err
@@ -159,9 +174,19 @@ func (m *Manager) SetWorkroomLead(_ context.Context, req protocol.SetWorkroomLea
 		}
 	}
 
+	changed := leadID != room.LeadCoworkerID
 	updated, err := m.store.UpdateWorkroom(room.ID, WorkroomPatch{LeadCoworkerID: &leadID})
 	if err != nil {
 		return nil, err
+	}
+	if changed {
+		m.recordRosterChangeAndNotify(room.ID, RosterEventKindLeadChanged, protocol.WorkroomMessageMeta{
+			RosterEventKind: RosterEventKindLeadChanged,
+			LeadCoworkerID:  leadID,
+		}, false)
+		if fresh, ferr := m.store.GetWorkroom(room.ID); ferr == nil {
+			updated = fresh
+		}
 	}
 	m.emitWorkroomUpdated(updated)
 	return &protocol.SetWorkroomLeadResponse{

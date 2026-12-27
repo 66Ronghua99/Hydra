@@ -76,12 +76,12 @@ func insertMemberTx(tx *sql.Tx, roomID string, m protocol.WorkroomMember, now in
 		`INSERT INTO workroom_members (
 			room_id, coworker_id, scope_root, display_name, title, avatar, color,
 			workspace_access_json, session_agent_type, session_id, status,
-			last_error, consecutive_failures, last_read_msg_id, pending_refresh_summary,
+			last_error, consecutive_failures, last_read_msg_id, seen_roster_rev, pending_refresh_summary,
 			joined_at, last_active_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		roomID, m.CoworkerID, m.ScopeRoot, displayName, m.Title, m.Avatar, m.Color,
 		string(accessJSON), m.SessionAgentType, m.SessionID, status,
-		m.LastError, m.ConsecutiveFailures, m.LastReadMsgID, m.PendingRefreshSummary,
+		m.LastError, m.ConsecutiveFailures, m.LastReadMsgID, m.SeenRosterRev, m.PendingRefreshSummary,
 		joinedAt, m.LastActiveAt,
 	)
 	if err != nil {
@@ -107,7 +107,7 @@ func (s *Store) GetWorkroomMember(roomID, coworkerID string) (protocol.WorkroomM
 	row := s.db.QueryRow(
 		`SELECT room_id, coworker_id, scope_root, display_name, title, avatar, color,
 		        workspace_access_json, session_agent_type, session_id, status,
-		        last_error, consecutive_failures, last_read_msg_id, pending_refresh_summary,
+		        last_error, consecutive_failures, last_read_msg_id, seen_roster_rev, pending_refresh_summary,
 		        joined_at, last_active_at
 		 FROM workroom_members WHERE room_id = ? AND coworker_id = ?`,
 		roomID, coworkerID,
@@ -546,7 +546,7 @@ func scanWorkroomMember(sc rowScanner) (protocol.WorkroomMember, error) {
 	if err := sc.Scan(
 		&m.RoomID, &m.CoworkerID, &m.ScopeRoot, &m.DisplayName, &m.Title, &m.Avatar, &m.Color,
 		&accessJSON, &m.SessionAgentType, &m.SessionID, &m.Status,
-		&m.LastError, &m.ConsecutiveFailures, &m.LastReadMsgID, &m.PendingRefreshSummary,
+		&m.LastError, &m.ConsecutiveFailures, &m.LastReadMsgID, &m.SeenRosterRev, &m.PendingRefreshSummary,
 		&m.JoinedAt, &m.LastActiveAt,
 	); err != nil {
 		return protocol.WorkroomMember{}, err

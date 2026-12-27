@@ -70,6 +70,7 @@ func (u *UDSServer) Handler() http.Handler {
 	mux.HandleFunc("/v1/coworker/room-memory", u.handleRoomMemory)
 	mux.HandleFunc("/v1/coworker/schedules", u.handleSchedules)
 	mux.HandleFunc("/v1/coworker/skills", u.handleSkills)
+	mux.HandleFunc("/v1/coworker/roster", u.handleRoster)
 	mux.HandleFunc("/v1/coworker/idle", u.handleIdle)
 	mux.HandleFunc("/v1/coworker/complete", u.handleComplete)
 	return mux
@@ -552,6 +553,27 @@ func (u *UDSServer) handleComplete(w http.ResponseWriter, r *http.Request) {
 	writeCoworkerUDSJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
 		"workroom": room,
+	})
+}
+
+func (u *UDSServer) handleRoster(w http.ResponseWriter, r *http.Request) {
+	auth, ok := u.authenticate(w, r)
+	if !ok {
+		return
+	}
+	view, err := u.mgr.RosterForCoworker(auth.roomID, auth.coworkerID)
+	if err != nil {
+		writeCoworkerUDSError(w, err)
+		return
+	}
+	writeCoworkerUDSJSON(w, http.StatusOK, map[string]any{
+		"ok":               true,
+		"room_id":          view.RoomID,
+		"title":            view.Title,
+		"roster_rev":       view.RosterRev,
+		"lead_coworker_id": view.LeadCoworkerID,
+		"charter":          view.Charter,
+		"members":          view.Members,
 	})
 }
 

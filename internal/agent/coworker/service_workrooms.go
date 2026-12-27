@@ -130,10 +130,46 @@ func (m *Manager) CreateWorkroom(ctx context.Context, req protocol.CreateWorkroo
 	if title == "" {
 		return nil, fmt.Errorf("%w: title is required", ErrInvalidInput)
 	}
+	charter, err := ValidateGroupCharter(req.Charter)
+	if err != nil {
+		return nil, err
+	}
 	stallWarnSec, stallHardSec, err := ResolveTurnStallConfig(req.TurnStallWarnSec, req.TurnStallHardSec, m.defaultTurnStallHardSec)
 	if err != nil {
 		return nil, err
 	}
+
+	// Pre-validate linked groups before creating worktrees so invalid group IDs or sync modes fail fast.
+	type resolvedGroupLink struct {
+		group           StoredCoworkerGroup
+		syncMode        string
+		syncedMemberIDs []string
+	}
+	linkedPlans := make([]resolvedGroupLink, 0, len(req.LinkedGroups))
+	seenLinkedGroups := make(map[string]struct{}, len(req.LinkedGroups))
+	for _, spec := range req.LinkedGroups {
+		gid := strings.TrimSpace(spec.GroupID)
+		if gid == "" {
+			return nil, fmt.Errorf("%w: linked_groups.group_id is required", ErrInvalidInput)
+		}
+		if _, dup := seenLinkedGroups[gid]; dup {
+			continue
+		}
+		seenLinkedGroups[gid] = struct{}{}
+		syncMode, smErr := ValidateGroupSyncMode(spec.SyncMode)
+		if smErr != nil {
+			return nil, smErr
+		}
+		grp, gErr := m.store.GetCoworkerGroup(gid)
+		if gErr != nil {
+			return nil, gErr
+		}
+		linkedPlans = append(linkedPlans, resolvedGroupLink{
+			group:    grp,
+			syncMode: syncMode,
+		})
+	}
+
 	roomID, err := newWorkroomID()
 	if err != nil {
 		return nil, err
@@ -150,7 +186,7 @@ func (m *Manager) CreateWorkroom(ctx context.Context, req protocol.CreateWorkroo
 	}
 
 	members := make([]protocol.WorkroomMember, 0, len(req.Members))
-	seenMembers := make(map[string]struct{}, len(req.Members))
+	seenMembers := make(map[string]protocol.WorkroomMember, len(req.Members))
 	for _, spec := range req.Members {
 		member, err := m.validateAndBuildMember(roomID, spec)
 		if err != nil {
@@ -160,11 +196,122 @@ func (m *Manager) CreateWorkroom(ctx context.Context, req protocol.CreateWorkroo
 		if _, dup := seenMembers[member.CoworkerID]; dup {
 			continue
 		}
-		seenMembers[member.CoworkerID] = struct{}{}
+		if len(members) >= MaxMembersPerWorkroom {
+			cleanupWorktrees()
+			return nil, fmt.Errorf("%w: workroom exceeds maximum member limit (%d)", ErrInvalidInput, MaxMembersPerWorkroom)
+		}
+		seenMembers[member.CoworkerID] = member
 		members = append(members, member)
 	}
 
+	// Merge linked_groups members with exact deduplication, real-time Trust + Project-Local
+	// same-scope verification, capacity cap, and Charter inheritance.
+	wsScopeKeys := buildRoomWorkspaceScopeKeys(mounts)
+	var importReports []protocol.GroupSyncReport
+	var groupLeadCandidates []string
+	seenLeadCandidates := make(map[string]struct{})
+
+	for idx := range linkedPlans {
+		lp := &linkedPlans[idx]
+		report := protocol.GroupSyncReport{
+			GroupID:   lp.group.ID,
+			GroupName: lp.group.Name,
+			TargetRev: lp.group.Revision,
+		}
+		if charter == "" && strings.TrimSpace(lp.group.DefaultCharter) != "" {
+			charter = strings.TrimSpace(lp.group.DefaultCharter)
+		}
+		for _, gm := range lp.group.Members {
+			if existing, exists := seenMembers[gm.CoworkerID]; exists {
+				if sameCanonicalScope(existing.ScopeRoot, gm.ScopeRoot) {
+					report.SkippedExisting = append(report.SkippedExisting, gm.CoworkerID)
+					// Explicit member matches this linked group's member; track under synced_member_ids_json.
+					lp.syncedMemberIDs = append(lp.syncedMemberIDs, gm.CoworkerID)
+				} else {
+					report.SkippedConflict = append(report.SkippedConflict, protocol.GroupSyncSkippedMember{
+						CoworkerID: gm.CoworkerID,
+						ScopeRoot:  gm.ScopeRoot,
+						Reason:     "coworker id already exists in workroom under a different scope",
+					})
+				}
+				continue
+			}
+
+			detail, gerr := m.roster.Get(gm.ScopeRoot, gm.CoworkerID)
+			if gerr != nil {
+				report.SkippedUntrusted = append(report.SkippedUntrusted, protocol.GroupSyncSkippedMember{
+					CoworkerID: gm.CoworkerID,
+					ScopeRoot:  gm.ScopeRoot,
+					Reason:     "coworker blueprint not found on disk",
+				})
+				continue
+			}
+			if detail.Summary.TrustStatus != TrustStatusTrusted {
+				report.SkippedUntrusted = append(report.SkippedUntrusted, protocol.GroupSyncSkippedMember{
+					CoworkerID: gm.CoworkerID,
+					ScopeRoot:  gm.ScopeRoot,
+					Reason:     fmt.Sprintf("coworker trust_status is %s", detail.Summary.TrustStatus),
+				})
+				continue
+			}
+			if rerr := m.validateRuntimeSpec(detail.Summary.Runtime.CLI, detail.Summary.Runtime.Model, detail.Summary.Runtime.Effort, detail.Summary.Runtime.AgentMode); rerr != nil {
+				report.SkippedUntrusted = append(report.SkippedUntrusted, protocol.GroupSyncSkippedMember{
+					CoworkerID: gm.CoworkerID,
+					ScopeRoot:  gm.ScopeRoot,
+					Reason:     "runtime policy restricted: " + rerr.Error(),
+				})
+				continue
+			}
+			if strings.TrimSpace(detail.Summary.ScopeRoot) != "" {
+				if _, ok := wsScopeKeys[canonicalScopeKey(detail.Summary.ScopeRoot)]; !ok {
+					report.SkippedScopeMismatch = append(report.SkippedScopeMismatch, protocol.GroupSyncSkippedMember{
+						CoworkerID: gm.CoworkerID,
+						ScopeRoot:  detail.Summary.ScopeRoot,
+						Reason:     "project-local coworker scope does not match any mounted workroom workspace",
+					})
+					continue
+				}
+			}
+			if len(members) >= MaxMembersPerWorkroom {
+				report.SkippedCapacity = append(report.SkippedCapacity, protocol.GroupSyncSkippedMember{
+					CoworkerID: gm.CoworkerID,
+					ScopeRoot:  detail.Summary.ScopeRoot,
+					Reason:     fmt.Sprintf("workroom member limit (%d) reached", MaxMembersPerWorkroom),
+				})
+				continue
+			}
+
+			mem := protocol.WorkroomMember{
+				RoomID:          roomID,
+				CoworkerID:      detail.Summary.ID,
+				ScopeRoot:       detail.Summary.ScopeRoot,
+				DisplayName:     detail.Summary.Name,
+				Title:           detail.Summary.Title,
+				Avatar:          detail.Summary.Avatar,
+				Color:           detail.Summary.Color,
+				WorkspaceAccess: buildMemberWorkspaceAccessForRoom(mounts, gm.DefaultAccess),
+				Status:          MemberStatusIdle,
+			}
+			seenMembers[mem.CoworkerID] = mem
+			members = append(members, mem)
+			report.Added = append(report.Added, mem.CoworkerID)
+			lp.syncedMemberIDs = append(lp.syncedMemberIDs, mem.CoworkerID)
+		}
+		if lp.group.DefaultLeadID != "" {
+			if _, inRoom := seenMembers[lp.group.DefaultLeadID]; inRoom {
+				if _, dup := seenLeadCandidates[lp.group.DefaultLeadID]; !dup {
+					seenLeadCandidates[lp.group.DefaultLeadID] = struct{}{}
+					groupLeadCandidates = append(groupLeadCandidates, lp.group.DefaultLeadID)
+				}
+			}
+		}
+		importReports = append(importReports, report)
+	}
+
 	leadID := strings.TrimSpace(req.LeadCoworkerID)
+	if leadID == "" && len(groupLeadCandidates) == 1 {
+		leadID = groupLeadCandidates[0]
+	}
 	if leadID != "" {
 		if _, ok := seenMembers[leadID]; !ok {
 			cleanupWorktrees()
@@ -176,6 +323,7 @@ func (m *Manager) CreateWorkroom(ctx context.Context, req protocol.CreateWorkroo
 		ID:                 roomID,
 		Title:              title,
 		Goal:               strings.TrimSpace(req.Goal),
+		Charter:            charter,
 		LeadCoworkerID:     leadID,
 		Workspaces:         mounts,
 		Members:            members,
@@ -189,6 +337,18 @@ func (m *Manager) CreateWorkroom(ctx context.Context, req protocol.CreateWorkroo
 		cleanupWorktrees()
 		return nil, err
 	}
+	for _, lp := range linkedPlans {
+		if lerr := m.store.UpsertWorkroomGroupLink(room.ID, lp.group.ID, lp.syncMode, lp.group.Revision, lp.syncedMemberIDs); lerr != nil {
+			_ = m.store.DeleteWorkroom(room.ID)
+			cleanupWorktrees()
+			return nil, lerr
+		}
+	}
+	if len(linkedPlans) > 0 {
+		if hydrated, herr := m.store.GetWorkroom(room.ID); herr == nil {
+			room = hydrated
+		}
+	}
 	if tok, terr := m.store.GetWorkroomToken(room.ID); terr == nil && strings.TrimSpace(tok) != "" {
 		for _, mem := range room.Members {
 			_, _, _ = m.writeMemberAuthFiles(room.ID, mem.CoworkerID, tok)
@@ -199,9 +359,13 @@ func (m *Manager) CreateWorkroom(ctx context.Context, req protocol.CreateWorkroo
 	}
 
 	m.emitWorkroomUpdated(room)
+	if len(linkedPlans) > 0 {
+		m.emitGroupsUpdated()
+	}
 	return &protocol.CreateWorkroomResponse{
-		OK:       true,
-		Workroom: room,
+		OK:            true,
+		Workroom:      room,
+		ImportReports: importReports,
 	}, nil
 }
 

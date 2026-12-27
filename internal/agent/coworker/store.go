@@ -31,6 +31,7 @@ type CreateWorkroomInput struct {
 	ID                 string
 	Title              string
 	Goal               string
+	Charter            string
 	LeadCoworkerID     string
 	Workspaces         []protocol.WorkroomWorkspaceMount
 	Members            []protocol.WorkroomMember
@@ -45,6 +46,7 @@ type CreateWorkroomInput struct {
 type WorkroomPatch struct {
 	Title                     *string
 	Goal                      *string
+	Charter                   *string
 	Status                    *string
 	PauseReason               *string
 	LeadCoworkerID            *string
@@ -372,6 +374,52 @@ CREATE TABLE IF NOT EXISTS coworker_memory_revisions (
 
 CREATE INDEX IF NOT EXISTS idx_coworker_memory_revisions_target
 	ON coworker_memory_revisions(target_type, scope_root, coworker_id, room_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS coworker_groups (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	description TEXT NOT NULL DEFAULT '',
+	default_lead_id TEXT NOT NULL DEFAULT '',
+	default_charter TEXT NOT NULL DEFAULT '',
+	revision INTEGER NOT NULL DEFAULT 1,
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS coworker_group_members (
+	group_id TEXT NOT NULL REFERENCES coworker_groups(id) ON DELETE CASCADE,
+	coworker_id TEXT NOT NULL,
+	scope_root TEXT NOT NULL DEFAULT '',
+	default_access TEXT NOT NULL DEFAULT 'ro',
+	sort_order INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (group_id, coworker_id, scope_root)
+);
+
+CREATE INDEX IF NOT EXISTS idx_group_members_group_sort
+	ON coworker_group_members(group_id, sort_order);
+
+CREATE TABLE IF NOT EXISTS workroom_linked_groups (
+	room_id TEXT NOT NULL REFERENCES workrooms(id) ON DELETE CASCADE,
+	group_id TEXT NOT NULL REFERENCES coworker_groups(id) ON DELETE CASCADE,
+	sync_mode TEXT NOT NULL DEFAULT 'manual',
+	last_synced_rev INTEGER NOT NULL DEFAULT 1,
+	synced_member_ids_json TEXT NOT NULL DEFAULT '[]',
+	linked_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL,
+	PRIMARY KEY (room_id, group_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_linked_groups_group
+	ON workroom_linked_groups(group_id);
+
+CREATE TABLE IF NOT EXISTS workroom_roster_events (
+	room_id TEXT NOT NULL REFERENCES workrooms(id) ON DELETE CASCADE,
+	rev INTEGER NOT NULL,
+	kind TEXT NOT NULL,
+	payload_json TEXT NOT NULL DEFAULT '{}',
+	created_at INTEGER NOT NULL,
+	PRIMARY KEY (room_id, rev)
+);
 `
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("init coworker schema: %w", err)
@@ -395,6 +443,18 @@ CREATE INDEX IF NOT EXISTS idx_coworker_memory_revisions_target
 		return err
 	}
 	if err := s.ensureColumnExists("workrooms", "turn_stall_hard_sec", "INTEGER NOT NULL DEFAULT 3600"); err != nil {
+		return err
+	}
+	if err := s.ensureColumnExists("workrooms", "roster_rev", "INTEGER NOT NULL DEFAULT 1"); err != nil {
+		return err
+	}
+	if err := s.ensureColumnExists("workrooms", "charter", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := s.ensureColumnExists("workroom_members", "seen_roster_rev", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := s.ensureColumnExists("workroom_linked_groups", "synced_member_ids_json", "TEXT NOT NULL DEFAULT '[]'"); err != nil {
 		return err
 	}
 	addedMsgCount, err := s.ensureColumnExistsReport("workrooms", "message_count", "INTEGER NOT NULL DEFAULT 0")

@@ -27,6 +27,9 @@ type CoworkerService interface {
 	ListMemoryCandidates(ctx context.Context, req protocol.ListMemoryCandidatesRequest) (*protocol.ListMemoryCandidatesResponse, error)
 	ListMemoryRevisions(ctx context.Context, req protocol.ListMemoryRevisionsRequest) (*protocol.ListMemoryRevisionsResponse, error)
 	ListWorkroomSchedules(ctx context.Context, req protocol.ListWorkroomSchedulesRequest) (*protocol.ListWorkroomSchedulesResponse, error)
+	ListCoworkerGroups(ctx context.Context, req protocol.ListCoworkerGroupsRequest) (*protocol.ListCoworkerGroupsResponse, error)
+	GetCoworkerGroup(ctx context.Context, req protocol.GetCoworkerGroupRequest) (*protocol.GetCoworkerGroupResponse, error)
+	PreviewWorkroomGroupSync(ctx context.Context, req protocol.PreviewWorkroomGroupSyncRequest) (*protocol.PreviewWorkroomGroupSyncResponse, error)
 
 	// Signed Write RPCs (35)
 	CreateCoworker(ctx context.Context, req protocol.CreateCoworkerRequest) (*protocol.CreateCoworkerResponse, error)
@@ -64,6 +67,12 @@ type CoworkerService interface {
 	UpdateWorkroomSchedule(ctx context.Context, req protocol.UpdateWorkroomScheduleRequest) (*protocol.UpdateWorkroomScheduleResponse, error)
 	DeleteWorkroomSchedule(ctx context.Context, req protocol.DeleteWorkroomScheduleRequest) (*protocol.DeleteWorkroomScheduleResponse, error)
 	TriggerWorkroomSchedule(ctx context.Context, req protocol.TriggerWorkroomScheduleRequest) (*protocol.TriggerWorkroomScheduleResponse, error)
+	CreateCoworkerGroup(ctx context.Context, req protocol.CreateCoworkerGroupRequest) (*protocol.CreateCoworkerGroupResponse, error)
+	UpdateCoworkerGroup(ctx context.Context, req protocol.UpdateCoworkerGroupRequest) (*protocol.UpdateCoworkerGroupResponse, error)
+	DeleteCoworkerGroup(ctx context.Context, req protocol.DeleteCoworkerGroupRequest) (*protocol.DeleteCoworkerGroupResponse, error)
+	ImportGroupToWorkroom(ctx context.Context, req protocol.ImportGroupToWorkroomRequest) (*protocol.ImportGroupToWorkroomResponse, error)
+	SyncWorkroomGroup(ctx context.Context, req protocol.SyncWorkroomGroupRequest) (*protocol.SyncWorkroomGroupResponse, error)
+	UpdateWorkroomGroupLink(ctx context.Context, req protocol.UpdateWorkroomGroupLinkRequest) (*protocol.UpdateWorkroomGroupLinkResponse, error)
 }
 
 // Compile-time check that *coworker.Manager implements CoworkerService.
@@ -207,6 +216,9 @@ func (tc *TunnelClient) dispatchCoworkerRead(ctx context.Context, action string,
 	if res, rpcErr, handled := tc.dispatchCoworkerMemoryScheduleRead(ctx, action, rawPayload); handled {
 		return res, rpcErr, true
 	}
+	if res, rpcErr, handled := tc.dispatchCoworkerGroupsRead(ctx, action, rawPayload); handled {
+		return res, rpcErr, true
+	}
 	return nil, nil, false
 }
 
@@ -221,6 +233,9 @@ func (tc *TunnelClient) dispatchCoworkerWrite(ctx context.Context, env protocol.
 		return res, rpcErr, true
 	}
 	if res, rpcErr, handled := tc.dispatchCoworkerMemoryScheduleWrite(ctx, env); handled {
+		return res, rpcErr, true
+	}
+	if res, rpcErr, handled := tc.dispatchCoworkerGroupsWrite(ctx, env); handled {
 		return res, rpcErr, true
 	}
 	return nil, nil, false

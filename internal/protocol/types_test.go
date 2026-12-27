@@ -2515,3 +2515,105 @@ func TestMachineCLIInstallAndRestartProtocolContracts(t *testing.T) {
 		t.Fatalf("canonical restart_machine_agent mismatch:\ngot:  %s\nwant: %s", string(canonRestart), wantRestart)
 	}
 }
+
+func TestCoworkerWorkGroupsProtocolContracts(t *testing.T) {
+	readActions := []struct {
+		name string
+		val  string
+		want string
+	}{
+		{"ActionListCoworkerGroups", ActionListCoworkerGroups, "list_coworker_groups"},
+		{"ActionGetCoworkerGroup", ActionGetCoworkerGroup, "get_coworker_group"},
+		{"ActionPreviewWorkroomGroupSync", ActionPreviewWorkroomGroupSync, "preview_workroom_group_sync"},
+	}
+	for _, tc := range readActions {
+		if tc.val != tc.want {
+			t.Fatalf("%s = %q, want %q", tc.name, tc.val, tc.want)
+		}
+		if IsControlWriteAction(tc.val) {
+			t.Fatalf("read action %q must not be a control write action", tc.val)
+		}
+	}
+
+	writeActions := []struct {
+		name string
+		val  string
+		want string
+	}{
+		{"ActionCreateCoworkerGroup", ActionCreateCoworkerGroup, "create_coworker_group"},
+		{"ActionUpdateCoworkerGroup", ActionUpdateCoworkerGroup, "update_coworker_group"},
+		{"ActionDeleteCoworkerGroup", ActionDeleteCoworkerGroup, "delete_coworker_group"},
+		{"ActionImportGroupToWorkroom", ActionImportGroupToWorkroom, "import_group_to_workroom"},
+		{"ActionSyncWorkroomGroup", ActionSyncWorkroomGroup, "sync_workroom_group"},
+		{"ActionUpdateWorkroomGroupLink", ActionUpdateWorkroomGroupLink, "update_workroom_group_link"},
+	}
+	for _, tc := range writeActions {
+		if tc.val != tc.want {
+			t.Fatalf("%s = %q, want %q", tc.name, tc.val, tc.want)
+		}
+		if !IsControlWriteAction(tc.val) {
+			t.Fatalf("write action %q must be in IsControlWriteAction", tc.val)
+		}
+	}
+
+	if EventCoworkerGroupsUpdated != "coworker.groups_updated" {
+		t.Fatalf("EventCoworkerGroupsUpdated = %q", EventCoworkerGroupsUpdated)
+	}
+	if IsControlWriteAction(EventCoworkerGroupsUpdated) {
+		t.Fatalf("event %q must not be a control write action", EventCoworkerGroupsUpdated)
+	}
+
+	rawCreate, err := json.Marshal(CreateCoworkerGroupRequest{
+		ID:            "dev-core",
+		Name:          "Dev Core",
+		DefaultLeadID: "xqc",
+		Members: []CoworkerGroupMemberSpec{
+			{CoworkerID: "xqc", DefaultAccess: "rw"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal CreateCoworkerGroupRequest: %v", err)
+	}
+	canonCreate, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-grp-1",
+		MachineID: "m-01",
+		Action:    ActionCreateCoworkerGroup,
+		IssuedAt:  1796221400,
+		Nonce:     "nonce-grp-1",
+		Payload:   rawCreate,
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(create_coworker_group): %v", err)
+	}
+	wantCreate := `{"action":"create_coworker_group","issued_at":1796221400,"machine_id":"m-01","nonce":"nonce-grp-1","payload":{"default_lead_id":"xqc","id":"dev-core","members":[{"coworker_id":"xqc","default_access":"rw"}],"name":"Dev Core"},"req_id":"req-grp-1"}`
+	if string(canonCreate) != wantCreate {
+		t.Fatalf("canonical create_coworker_group mismatch:\ngot:  %s\nwant: %s", string(canonCreate), wantCreate)
+	}
+
+	notify := true
+	rawSync, err := json.Marshal(SyncWorkroomGroupRequest{
+		RoomID:             "rm-01",
+		GroupID:            "dev-core",
+		ApplyRemovals:      true,
+		ForceRemoveRunning: false,
+		NotifyLead:         &notify,
+	})
+	if err != nil {
+		t.Fatalf("marshal SyncWorkroomGroupRequest: %v", err)
+	}
+	canonSync, err := CanonicalWriteBytes(SignedWriteEnvelope{
+		ReqID:     "req-sync-1",
+		MachineID: "m-01",
+		Action:    ActionSyncWorkroomGroup,
+		IssuedAt:  1796221401,
+		Nonce:     "nonce-sync-1",
+		Payload:   rawSync,
+	})
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(sync_workroom_group): %v", err)
+	}
+	wantSync := `{"action":"sync_workroom_group","issued_at":1796221401,"machine_id":"m-01","nonce":"nonce-sync-1","payload":{"apply_removals":true,"group_id":"dev-core","notify_lead":true,"room_id":"rm-01"},"req_id":"req-sync-1"}`
+	if string(canonSync) != wantSync {
+		t.Fatalf("canonical sync_workroom_group mismatch:\ngot:  %s\nwant: %s", string(canonSync), wantSync)
+	}
+}
