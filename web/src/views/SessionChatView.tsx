@@ -642,20 +642,12 @@ function SessionChatViewInner({
     }
   }, []);
 
-  const handleCloseFileModal = useCallback(() => setFileModal(null), []);
   const handleCloseDiffModal = useCallback(() => setShowDiff(false), []);
   const handleCloseTmuxDrawer = useCallback(() => setShowTmux(false), []);
   const handleCloseRewindModal = useCallback(() => {
     setRewindErr("");
     setRewindTarget(null);
   }, [setRewindErr, setRewindTarget]);
-
-  useMobileBackLayer({
-    id: `session:${sessionKey}:file-modal`,
-    active: !embeddedInTab && isTabVisible && Boolean(fileModal),
-    priority: MOBILE_BACK_PRIORITY.drawer,
-    onBack: handleCloseFileModal,
-  });
 
   useMobileBackLayer({
     id: `session:${sessionKey}:diff-modal`,
@@ -906,11 +898,14 @@ function SessionChatViewInner({
       {fileModal && (
         <FileViewerModal
           client={client}
+          vault={vault}
+          machine={machine}
           machineId={session.machine_id}
           projectPath={session.project_path}
           initialPath={fileModal.path}
           highlightStart={"startLine" in fileModal ? fileModal.startLine : undefined}
           highlightEnd={"endLine" in fileModal ? fileModal.endLine : undefined}
+          onRequestUnlock={onRequestUnlock}
           onClose={() => setFileModal(null)}
         />
       )}

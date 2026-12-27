@@ -2,6 +2,11 @@ import {
   ActionCancelCLILogin,
   ActionDeleteCLIAccount,
   ActionDismissError,
+  ActionFileCreate,
+  ActionFileDelete,
+  ActionFileMkdir,
+  ActionFileRename,
+  ActionFileWrite,
   ActionGetCLILoginStatus,
   ActionGetMachineNetworkConfig,
   ActionListCLIAccounts,
@@ -19,6 +24,16 @@ import {
   type DismissErrorPayload,
   type DismissErrorResponse,
   type ErrorCode,
+  type FileCreateRequest,
+  type FileCreateResponse,
+  type FileDeleteRequest,
+  type FileDeleteResponse,
+  type FileMkdirRequest,
+  type FileMkdirResponse,
+  type FileRenameRequest,
+  type FileRenameResponse,
+  type FileWriteRequest,
+  type FileWriteResponse,
   type FleetUpdateRequest,
   type FleetUpdateSnapshot,
   type GetCLILoginStatusRequest,
@@ -87,6 +102,7 @@ const KNOWN_ERROR_CODES = new Set<ErrorCode>([
   "ERR_UNAUTHORIZED",
   "ERR_BAD_REQUEST",
   "ERR_NOT_FOUND",
+  "ERR_CONFLICT",
   "ERR_NOT_SUPPORTED",
   "ERR_UNSUPPORTED_MEDIA",
   "ERR_PAYLOAD_TOO_LARGE",
@@ -513,6 +529,61 @@ export class HydraClient {
     envelope: SignedWriteEnvelope<P>
   ): Promise<WireFrame<T>> {
     return this.rpc<T>(machineId, action, envelope);
+  }
+
+  async writeFile(
+    machineId: string,
+    envelope: SignedWriteEnvelope<FileWriteRequest>
+  ): Promise<WireFrame<FileWriteResponse>> {
+    return this.signedWriteRPC<FileWriteResponse, FileWriteRequest>(
+      machineId,
+      ActionFileWrite,
+      envelope
+    );
+  }
+
+  async createFile(
+    machineId: string,
+    envelope: SignedWriteEnvelope<FileCreateRequest>
+  ): Promise<WireFrame<FileCreateResponse>> {
+    return this.signedWriteRPC<FileCreateResponse, FileCreateRequest>(
+      machineId,
+      ActionFileCreate,
+      envelope
+    );
+  }
+
+  async mkdir(
+    machineId: string,
+    envelope: SignedWriteEnvelope<FileMkdirRequest>
+  ): Promise<WireFrame<FileMkdirResponse>> {
+    return this.signedWriteRPC<FileMkdirResponse, FileMkdirRequest>(
+      machineId,
+      ActionFileMkdir,
+      envelope
+    );
+  }
+
+  async renameFile(
+    machineId: string,
+    envelope: SignedWriteEnvelope<FileRenameRequest>
+  ): Promise<WireFrame<FileRenameResponse>> {
+    return this.signedWriteRPC<FileRenameResponse, FileRenameRequest>(
+      machineId,
+      ActionFileRename,
+      envelope
+    );
+  }
+
+  async deleteFile(
+    machineId: string,
+    envelope: SignedWriteEnvelope<FileDeleteRequest>
+  ): Promise<WireFrame<FileDeleteResponse>> {
+    return this.signedWriteRPC<FileDeleteResponse, FileDeleteRequest>(
+      machineId,
+      ActionFileDelete,
+      envelope
+    );
   }
 
   async listCLIAccounts(

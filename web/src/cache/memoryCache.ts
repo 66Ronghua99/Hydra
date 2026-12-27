@@ -276,6 +276,19 @@ class RuntimeMemoryCacheStore {
     this.evictFileKeyInternal(key, false, api);
   }
 
+  evictFilesByPrefix(prefix: string, api?: URLRevokeApi | null): void {
+    if (!prefix) return;
+    const toEvict: string[] = [];
+    for (const key of this.files.keys()) {
+      if (key.startsWith(prefix)) {
+        toEvict.push(key);
+      }
+    }
+    for (const key of toEvict) {
+      this.evictFileKeyInternal(key, false, api);
+    }
+  }
+
   /**
    * Stores a zero-Base64 binary media Blob fetched from GET /api/machines/{id}/files/raw,
    * creating and owning its `blob:` URL under the standard RAM LRU + ref-counted lifecycle.

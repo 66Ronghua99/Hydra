@@ -94,6 +94,7 @@ export function createMobileBackStackEngine(
   let syncedDepth = 0;
   let pendingGoTarget: number | null = null;
   let pendingGoTimer: ReturnType<typeof setTimeout> | null = null;
+  let postBackReconcileTimer: ReturnType<typeof setTimeout> | null = null;
   let reconcileScheduled = false;
   let prevScrollRestoration: ScrollRestoration | null = null;
 
@@ -102,6 +103,13 @@ export function createMobileBackStackEngine(
       win.clearTimeout(pendingGoTimer);
     }
     pendingGoTimer = null;
+  };
+
+  const clearPostBackReconcileTimer = () => {
+    if (postBackReconcileTimer !== null && win) {
+      win.clearTimeout(postBackReconcileTimer);
+    }
+    postBackReconcileTimer = null;
   };
 
   const pickTopLayer = (): RegisteredLayer | null => {
@@ -188,11 +196,20 @@ export function createMobileBackStackEngine(
 
     // 3. Real user Back gesture / hardware Back / page.goBack():
     //    sync depth down and pop the single highest-priority (LIFO) active layer.
+    clearPostBackReconcileTimer();
     const prevSynced = syncedDepth;
     syncedDepth = eventDepth !== null ? eventDepth : Math.max(0, prevSynced - 1);
     const top = pickTopLayer();
     if (top) {
       top.onBackRef.current();
+      // Safety reconcile on the next turn: if onBack() intercepted closing (e.g. unsaved-changes
+      // confirmation) without unmounting the layer, restore the consumed history entry so
+      // repeated Back gestures never leak depth down to 0 and exit the app.
+      // Normal unmounts call unregister() first, which clears this timer with zero bounce.
+      postBackReconcileTimer = win.setTimeout(() => {
+        postBackReconcileTimer = null;
+        reconcileNow();
+      }, 0);
     }
   };
 
@@ -229,6 +246,7 @@ export function createMobileBackStackEngine(
     pendingGoTarget = null;
     reconcileScheduled = false;
     clearPendingGoTimer();
+    clearPostBackReconcileTimer();
     if (win) {
       win.removeEventListener("popstate", onPopState);
       if (prevScrollRestoration !== null && "scrollRestoration" in win.history) {
@@ -247,6 +265,7 @@ export function createMobileBackStackEngine(
     priority: number,
     onBackRef: React.MutableRefObject<() => void>
   ) => {
+    clearPostBackReconcileTimer();
     const existing = layers.get(id);
     if (existing) {
       existing.priority = priority;
@@ -265,6 +284,7 @@ export function createMobileBackStackEngine(
   };
 
   const unregister = (id: string) => {
+    clearPostBackReconcileTimer();
     if (layers.delete(id) && enabled) {
       scheduleReconcile();
     }

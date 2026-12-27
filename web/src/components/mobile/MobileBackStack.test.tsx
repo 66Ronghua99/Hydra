@@ -443,4 +443,48 @@ describe("createMobileBackStackEngine", () => {
     );
     expect(withProvider).toContain("Desktop Sheet");
   });
+
+  it("restores consumed history depth when onBack intercepts closing without leaking depth across repeated Back gestures", async () => {
+    const env = createFakeBrowserEnv({ autoFlushGo: true });
+    const engine = createMobileBackStackEngine(env.win);
+    engine.enable();
+
+    const onSessionBack = vi.fn();
+    const onGuardedModalBack = vi.fn();
+    engine.register("session", MOBILE_BACK_PRIORITY.view, { current: onSessionBack });
+    engine.register("file-modal", MOBILE_BACK_PRIORITY.drawer, { current: onGuardedModalBack });
+    await flushMicrotasks();
+    expect(env.cursor).toBe(2);
+    expect(engine.getDebugState()).toMatchObject({ syncedDepth: 2, desiredDepth: 2 });
+
+    // Back #1 intercepted (modal stays mounted without calling unregister)
+    env.userBack();
+    expect(onGuardedModalBack).toHaveBeenCalledTimes(1);
+    expect(onSessionBack).not.toHaveBeenCalled();
+    env.flushTimers();
+    await flushMicrotasks();
+    expect(env.cursor).toBe(2);
+    expect(engine.getDebugState()).toMatchObject({ syncedDepth: 2, desiredDepth: 2 });
+
+    // Back #2 intercepted again — depth must remain 2 and never leak down to session or exit app
+    env.userBack();
+    expect(onGuardedModalBack).toHaveBeenCalledTimes(2);
+    expect(onSessionBack).not.toHaveBeenCalled();
+    env.flushTimers();
+    await flushMicrotasks();
+    expect(env.cursor).toBe(2);
+    expect(engine.getDebugState()).toMatchObject({ syncedDepth: 2, desiredDepth: 2 });
+
+    // Normal close when onBack unregisters the layer must NOT bounce pushState
+    const pushesBeforeCleanClose = env.pushCalls;
+    engine.register("file-modal", MOBILE_BACK_PRIORITY.drawer, {
+      current: () => engine.unregister("file-modal"),
+    });
+    env.userBack();
+    env.flushTimers();
+    await flushMicrotasks();
+    expect(env.pushCalls).toBe(pushesBeforeCleanClose);
+    expect(env.cursor).toBe(1);
+    expect(engine.getDebugState()).toMatchObject({ syncedDepth: 1, desiredDepth: 1 });
+  });
 });

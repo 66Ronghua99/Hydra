@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 
 	"github.com/66Ronghua99/Hydra/internal/protocol"
@@ -201,4 +202,161 @@ func (m *Manager) ResolveAllowedWorkroomRoot(resolvedPath string) (string, bool)
 	}
 
 	return "", false
+}
+
+func isPathWithinFold(base, target string) bool {
+	b := filepath.Clean(base)
+	t := filepath.Clean(target)
+	if goruntime.GOOS == "darwin" || goruntime.GOOS == "windows" {
+		b = strings.ToLower(b)
+		t = strings.ToLower(t)
+	}
+	return isPathWithin(b, t)
+}
+
+func samePathFold(a, b string) bool {
+	ca := filepath.Clean(a)
+	cb := filepath.Clean(b)
+	if goruntime.GOOS == "darwin" || goruntime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
+}
+
+// CheckWorkroomPathWritable enforces backend write denial for Workroom workspaces
+// mounted read-only ("ro") or archived workrooms. It checks:
+//  1. Managed workroom worktree paths (<globalDir>/workroom-worktrees/<roomID>/<mountID>)
+//     unconditionally (even when workroomID is omitted by a forged RPC).
+//  2. Managed workroom scratch/root paths (<globalDir>/workrooms/<roomID>/...)
+//     unconditionally (blocks unknown or archived workrooms even without workroomID).
+//  3. Explicit workroomID mounts matching targetReal (including ancestor protection on
+//     Rename/Delete when blockAncestorOfRO is true).
+func (m *Manager) CheckWorkroomPathWritable(targetReal, workroomID string, blockAncestorOfRO bool) *protocol.RPCError {
+	if m == nil || m.store == nil || strings.TrimSpace(targetReal) == "" {
+		return nil
+	}
+	cleanTarget := filepath.Clean(targetReal)
+	globalResolved := filepath.Clean(m.globalDir)
+	if eval, err := filepath.EvalSymlinks(m.globalDir); err == nil {
+		globalResolved = filepath.Clean(eval)
+	}
+
+	// 1. Unconditional check for managed workroom worktrees.
+	wtRoot := filepath.Join(globalResolved, workroomWorktreesDirName)
+	if blockAncestorOfRO && isPathWithinFold(cleanTarget, wtRoot) {
+		return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "mutating parent of managed workroom worktrees is forbidden"}
+	}
+	if isPathWithinFold(wtRoot, cleanTarget) && !samePathFold(cleanTarget, wtRoot) {
+		rel, err := filepath.Rel(wtRoot, cleanTarget)
+		if err != nil && (goruntime.GOOS == "darwin" || goruntime.GOOS == "windows") {
+			rel, err = filepath.Rel(strings.ToLower(wtRoot), strings.ToLower(cleanTarget))
+		}
+		if err == nil {
+			parts := strings.Split(filepath.ToSlash(rel), "/")
+			if len(parts) == 1 && blockAncestorOfRO {
+				return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "mutating workroom worktree container is forbidden"}
+			}
+			if len(parts) >= 2 {
+				roomID := parts[0]
+				mountID := parts[1]
+				if ValidateRoomID(roomID) != nil || ValidateMountID(mountID) != nil {
+					return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "workroom workspace is not writable"}
+				}
+				room, getErr := m.store.GetWorkroom(roomID)
+				if getErr != nil {
+					return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "workroom workspace is not writable"}
+				}
+				if room.Status == WorkroomStatusArchived {
+					return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "archived workroom workspace is read-only"}
+				}
+				foundMount := false
+				for _, ws := range room.Workspaces {
+					if ws.ID == mountID {
+						foundMount = true
+						if strings.EqualFold(strings.TrimSpace(ws.Access), WorkspaceAccessRO) {
+							return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "workroom workspace is mounted read-only"}
+						}
+						break
+					}
+				}
+				if !foundMount {
+					return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "workroom workspace mount not found"}
+				}
+			}
+		}
+	}
+
+	// 2. Unconditional check for managed workroom scratch/root directories (<globalDir>/workrooms/<roomID>/...).
+	roomsRoot := filepath.Join(globalResolved, "workrooms")
+	if blockAncestorOfRO && isPathWithinFold(cleanTarget, roomsRoot) {
+		return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "mutating parent of managed workrooms directory is forbidden"}
+	}
+	if isPathWithinFold(roomsRoot, cleanTarget) && !samePathFold(cleanTarget, roomsRoot) {
+		rel, err := filepath.Rel(roomsRoot, cleanTarget)
+		if err != nil && (goruntime.GOOS == "darwin" || goruntime.GOOS == "windows") {
+			rel, err = filepath.Rel(strings.ToLower(roomsRoot), strings.ToLower(cleanTarget))
+		}
+		if err == nil {
+			parts := strings.Split(filepath.ToSlash(rel), "/")
+			if len(parts) >= 1 && parts[0] != "" {
+				roomID := parts[0]
+				if ValidateRoomID(roomID) != nil {
+					return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "workroom internal directory is not writable"}
+				}
+				room, getErr := m.store.GetWorkroom(roomID)
+				if getErr != nil {
+					return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "workroom directory is not writable"}
+				}
+				if room.Status == WorkroomStatusArchived {
+					return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "archived workroom workspace is read-only"}
+				}
+				// Block mutating the room root container itself (only scratch contents are writable).
+				if len(parts) == 1 || (len(parts) >= 2 && !strings.EqualFold(parts[1], "scratch")) {
+					return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "workroom metadata directory is read-only"}
+				}
+			}
+		}
+	}
+
+	// 3. Explicit workroomID mount check (blocks writing inside or mutating an ancestor of
+	// any read-only mount in that Workroom context, or writing in an archived workroom).
+	trimmedRoomID := strings.TrimSpace(workroomID)
+	if trimmedRoomID != "" {
+		if err := ValidateRoomID(trimmedRoomID); err != nil {
+			return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid workroom_id"}
+		}
+		room, getErr := m.store.GetWorkroom(trimmedRoomID)
+		if getErr != nil {
+			return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "workroom not found for write check"}
+		}
+		if room.Status == WorkroomStatusArchived {
+			return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "archived workroom workspace is read-only"}
+		}
+		for _, ws := range room.Workspaces {
+			if !strings.EqualFold(strings.TrimSpace(ws.Access), WorkspaceAccessRO) {
+				continue
+			}
+			candidates := []string{strings.TrimSpace(ws.Path)}
+			if ws.GitWorktree != nil && ws.GitWorktree.Enabled && strings.TrimSpace(ws.GitWorktree.WorktreePath) != "" {
+				candidates = append(candidates, strings.TrimSpace(ws.GitWorktree.WorktreePath))
+			}
+			for _, rawMount := range candidates {
+				if rawMount == "" {
+					continue
+				}
+				mountResolved := filepath.Clean(rawMount)
+				if eval, err := filepath.EvalSymlinks(mountResolved); err == nil {
+					mountResolved = filepath.Clean(eval)
+				}
+				if isPathWithinFold(mountResolved, cleanTarget) {
+					return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "workroom workspace is mounted read-only"}
+				}
+				if blockAncestorOfRO && isPathWithinFold(cleanTarget, mountResolved) {
+					return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "cannot mutate directory containing a read-only workroom workspace"}
+				}
+			}
+		}
+	}
+
+	return nil
 }

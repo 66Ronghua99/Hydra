@@ -75,6 +75,11 @@ const (
 	ActionFileStreamAck       = "file_stream_ack"
 	ActionFileStreamCancel    = "file_stream_cancel"
 	ActionFileSearch          = "file_search"
+	ActionFileWrite           = "file_write"
+	ActionFileCreate          = "file_create"
+	ActionFileMkdir           = "file_mkdir"
+	ActionFileRename          = "file_rename"
+	ActionFileDelete          = "file_delete"
 	ActionListDirs            = "list_dirs"
 	ActionTmuxTail            = "tmux_tail"
 	ActionGetCLICatalog       = "get_cli_catalog"
@@ -719,6 +724,7 @@ type FileContentResponse struct {
 	MIMEType  string `json:"mime_type,omitempty"` // canonical MIME type (e.g. "image/png", "application/pdf", "image/svg+xml")
 	Truncated bool   `json:"truncated"`
 	Size      int64  `json:"size"`
+	SHA256    string `json:"sha256,omitempty"` // lowercase hex SHA-256 of UTF-8 file content (for CAS file_write)
 }
 
 type GitDiffResponse struct {
@@ -771,6 +777,11 @@ func IsControlWriteAction(action string) bool {
 		ActionSetMachineNetworkConfig,
 		ActionUpdateMachineConfig,
 		ActionCreateProjectDir,
+		ActionFileWrite,
+		ActionFileCreate,
+		ActionFileMkdir,
+		ActionFileRename,
+		ActionFileDelete,
 		ActionInstallMachineCLI,
 		ActionCancelMachineCLIInstall,
 		ActionRestartMachineAgent,

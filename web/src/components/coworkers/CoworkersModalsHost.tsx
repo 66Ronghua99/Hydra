@@ -401,11 +401,25 @@ export function CoworkersModalsHost({
       {inlineFileModal && activeMachineId && (
         <FileViewerModal
           client={client}
+          vault={vault}
+          machine={activeMachine}
           machineId={activeMachineId}
           projectPath={inlineFileModal.projectPath}
+          workroomId={selectedWorkroom?.id}
+          mountAccess={
+            selectedWorkroom?.status === "archived" ||
+            selectedWorkroom?.workspaces?.find(
+              (ws) =>
+                ws.path === inlineFileModal.projectPath ||
+                ws.git_worktree?.worktree_path === inlineFileModal.projectPath
+            )?.access === "ro"
+              ? "ro"
+              : "rw"
+          }
           initialPath={inlineFileModal.filePath}
           highlightStart={inlineFileModal.highlightStart}
           highlightEnd={inlineFileModal.highlightEnd}
+          onRequestUnlock={onRequestUnlock}
           onClose={() => setInlineFileModal(null)}
         />
       )}

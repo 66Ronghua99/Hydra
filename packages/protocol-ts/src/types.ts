@@ -488,6 +488,77 @@ export interface FileContentResponse {
   mime_type?: string;
   truncated: boolean;
   size: number;
+  sha256?: string;
+}
+
+export const ActionFileWrite = "file_write" as const;
+export const ActionFileCreate = "file_create" as const;
+export const ActionFileMkdir = "file_mkdir" as const;
+export const ActionFileRename = "file_rename" as const;
+export const ActionFileDelete = "file_delete" as const;
+
+export interface FileWriteRequest {
+  project_path: string;
+  path: string;
+  content: string;
+  expected_sha256: string;
+  workroom_id?: string;
+}
+
+export interface FileWriteResponse {
+  sha256: string;
+  size_bytes: number;
+  modified_at: number;
+}
+
+export interface FileCreateRequest {
+  project_path: string;
+  path: string;
+  content?: string;
+  workroom_id?: string;
+}
+
+export interface FileCreateResponse {
+  sha256: string;
+  size_bytes: number;
+  modified_at: number;
+}
+
+export interface FileMkdirRequest {
+  project_path: string;
+  path: string;
+  workroom_id?: string;
+}
+
+export interface FileMkdirResponse {
+  ok: boolean;
+  path: string;
+}
+
+export interface FileRenameRequest {
+  project_path: string;
+  from_path: string;
+  to_path: string;
+  workroom_id?: string;
+}
+
+export interface FileRenameResponse {
+  ok: boolean;
+  from_path: string;
+  to_path: string;
+}
+
+export interface FileDeleteRequest {
+  project_path: string;
+  path: string;
+  recursive?: boolean;
+  workroom_id?: string;
+}
+
+export interface FileDeleteResponse {
+  ok: boolean;
+  path: string;
+  deleted_count: number;
 }
 
 export type RawMediaFileResult =

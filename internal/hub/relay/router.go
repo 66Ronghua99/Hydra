@@ -1774,6 +1774,11 @@ func isKnownAction(action string) bool {
 		protocol.ActionFileTree,
 		protocol.ActionFileRead,
 		protocol.ActionFileSearch,
+		protocol.ActionFileWrite,
+		protocol.ActionFileCreate,
+		protocol.ActionFileMkdir,
+		protocol.ActionFileRename,
+		protocol.ActionFileDelete,
 		protocol.ActionListDirs,
 		protocol.ActionTmuxTail,
 		protocol.ActionGetCLICatalog,
@@ -1912,7 +1917,7 @@ func rpcTimeoutForAction(action string) time.Duration {
 		return refreshAccountRPCTimeout
 	case protocol.ActionFileRead:
 		return fileReadRPCTimeout
-	case protocol.ActionFileTree:
+	case protocol.ActionFileTree, protocol.ActionFileDelete:
 		return fileTreeRPCTimeout
 	default:
 		return rpcTimeout

@@ -617,10 +617,6 @@ function CoworkersViewInner({
     setPerspective("feed");
   }, []);
 
-  const handleCloseInlineFileModal = useCallback(
-    () => setInlineFileModal(null),
-    [setInlineFileModal]
-  );
   const handleCloseInlineDiffModal = useCallback(
     () => setInlineDiffModal(null),
     [setInlineDiffModal]
@@ -653,13 +649,6 @@ function CoworkersViewInner({
     active: isTabVisible && isMobile && mobileLeftOpen,
     priority: MOBILE_BACK_PRIORITY.drawer,
     onBack: closeLeftDrawer,
-  });
-
-  useMobileBackLayer({
-    id: "coworkers:inline-file-modal",
-    active: isTabVisible && isMobile && Boolean(inlineFileModal),
-    priority: MOBILE_BACK_PRIORITY.drawer,
-    onBack: handleCloseInlineFileModal,
   });
 
   useMobileBackLayer({
