@@ -139,21 +139,45 @@ export function applyCLIInstallJobEventToStatus(
   if (mergedTerminal.status === "succeeded") {
     nextClis = prevStatus.clis.map((item) => {
       if (item.cli !== mergedTerminal.cli) return item;
+      const nextVersion = mergedTerminal.version || item.version;
+      const reachedLatest =
+        Boolean(item.latest_version) &&
+        Boolean(nextVersion) &&
+        formatCLIVersionBadge(nextVersion) === formatCLIVersionBadge(item.latest_version);
       return {
         ...item,
         installed: true,
         resolved_path: mergedTerminal.resolved_path || item.resolved_path,
-        version: mergedTerminal.version || item.version,
+        version: nextVersion,
         needs_binary_path_pin:
           typeof mergedTerminal.needs_binary_path_pin === "boolean"
             ? mergedTerminal.needs_binary_path_pin
             : item.needs_binary_path_pin,
+        ...(reachedLatest
+          ? {
+              update_available: false,
+              update_bump_kind: "none" as const,
+            }
+          : {}),
       };
     });
   }
 
+  const recomputedCounts =
+    mergedTerminal.status === "succeeded" &&
+    (typeof prevStatus.update_available_count === "number" ||
+      typeof prevStatus.safe_update_available_count === "number")
+      ? {
+          update_available_count: nextClis.filter(
+            (item) => item.installed && Boolean(item.update_available)
+          ).length,
+          safe_update_available_count: selectSafeUpdateAllCLIs(nextClis).length,
+        }
+      : {};
+
   return {
     ...prevStatus,
+    ...recomputedCounts,
     clis: nextClis,
     active_job: nextActive,
     last_job: mergedTerminal,
@@ -269,4 +293,112 @@ export function sanitizeSafeHttpsUrl(raw?: string): string | null {
   } catch {
     return null;
   }
+}
+
+export interface BatchCLIUpdateFailure {
+  cli: string;
+  error: string;
+}
+
+export interface BatchCLIUpdateState {
+  running: boolean;
+  queue: string[];
+  total: number;
+  currentIndex: number;
+  currentCli: string | null;
+  succeeded: string[];
+  failed: BatchCLIUpdateFailure[];
+  cancelled: boolean;
+  skippedMajorCount: number;
+  finished: boolean;
+}
+
+/**
+ * Returns true iff a CLI item is eligible for unattended batch "Update All":
+ * installed, auto_package strategy, update available, and strictly patch or minor bump.
+ * Never includes major, unknown, guided_copy (agy), or missing-prereq items.
+ */
+export function isSafeAutoUpdateCLI(item: MachineCLIItemStatus): boolean {
+  return Boolean(
+    item.installed &&
+      item.install_strategy === "auto_package" &&
+      !item.install_prereq_missing &&
+      item.update_available &&
+      (item.update_bump_kind === "patch" || item.update_bump_kind === "minor")
+  );
+}
+
+/**
+ * Strictly filters the safe queue for `Update All` (patch/minor auto_package only).
+ */
+export function selectSafeUpdateAllCLIs(
+  clis: ReadonlyArray<MachineCLIItemStatus> | null | undefined
+): MachineCLIItemStatus[] {
+  if (!Array.isArray(clis)) return [];
+  return clis.filter(isSafeAutoUpdateCLI);
+}
+
+/**
+ * Counts installed CLIs with a major update available (skipped by `Update All`).
+ */
+export function countSkippedMajorUpdates(
+  clis: ReadonlyArray<MachineCLIItemStatus> | null | undefined
+): number {
+  if (!Array.isArray(clis)) return 0;
+  return clis.filter(
+    (item) =>
+      item.installed &&
+      Boolean(item.update_available) &&
+      item.update_bump_kind === "major"
+  ).length;
+}
+
+/**
+ * Counts total installed CLIs with any available update (patch, minor, or major).
+ */
+export function countUpdateAvailableCLIs(
+  cliStatus: GetMachineCLIStatusResponse | null | undefined
+): number {
+  if (!cliStatus || !Array.isArray(cliStatus.clis)) return 0;
+  const computed = cliStatus.clis.filter(
+    (item) => item.installed && Boolean(item.update_available)
+  ).length;
+  if (computed > 0) return computed;
+  return typeof cliStatus.update_available_count === "number" &&
+    cliStatus.update_available_count > 0
+    ? cliStatus.update_available_count
+    : 0;
+}
+
+/**
+ * Counts installed CLIs eligible for safe `Update All`.
+ */
+export function countSafeUpdateAllCLIs(
+  cliStatus: GetMachineCLIStatusResponse | null | undefined
+): number {
+  if (!cliStatus || !Array.isArray(cliStatus.clis)) return 0;
+  return selectSafeUpdateAllCLIs(cliStatus.clis).length;
+}
+
+export type RelativeUpdateCheckPart =
+  | { kind: "none" }
+  | { kind: "just_now" }
+  | { kind: "minutes"; count: number }
+  | { kind: "hours"; count: number }
+  | { kind: "days"; count: number };
+
+export function computeRelativeUpdateCheckPart(
+  unixSec?: number,
+  nowMs: number = Date.now()
+): RelativeUpdateCheckPart {
+  if (typeof unixSec !== "number" || !Number.isFinite(unixSec) || unixSec <= 0) {
+    return { kind: "none" };
+  }
+  const diffSec = Math.max(0, Math.floor(nowMs / 1000) - Math.floor(unixSec));
+  if (diffSec < 60) return { kind: "just_now" };
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return { kind: "minutes", count: mins };
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return { kind: "hours", count: hours };
+  return { kind: "days", count: Math.floor(hours / 24) };
 }

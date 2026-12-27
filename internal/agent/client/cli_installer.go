@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -56,16 +57,24 @@ type CLIInstallManagerOptions struct {
 	NetworkProvider  func() updater.NetworkConfig
 	Guard            *guard.Guard
 	EmitEvent        func(ctx context.Context, action string, payload any) error
-	GOOS             string
-	GOARCH           string
-	HomeDir          string
-	DiscoverPrereqFn func(tool string, opts config.DiscoverPrereqOptions) (string, bool)
-	DiscoverCLIsFn   func(opts config.DiscoverCLIBinariesOptions) (*protocol.DiscoverCLIBinariesResponse, error)
-	VersionTimeout   time.Duration
-	InstallTimeout   time.Duration
-	EmitThrottle     time.Duration
-	NowFn            func() time.Time
-	BaseEnv          func() []string
+	GOOS                         string
+	GOARCH                       string
+	HomeDir                      string
+	CacheDir                     string
+	DiscoverPrereqFn             func(tool string, opts config.DiscoverPrereqOptions) (string, bool)
+	DiscoverCLIsFn               func(opts config.DiscoverCLIBinariesOptions) (*protocol.DiscoverCLIBinariesResponse, error)
+	OnCLIUpdated                 func(cli string)
+	UpdateHTTPClient             *http.Client
+	NPMRegistryBaseURL           string
+	PyPIBaseURL                  string
+	DisableBackgroundUpdateCheck bool
+	BackgroundInitialDelay       time.Duration
+	BackgroundPollInterval       time.Duration
+	VersionTimeout               time.Duration
+	InstallTimeout               time.Duration
+	EmitThrottle                 time.Duration
+	NowFn                        func() time.Time
+	BaseEnv                      func() []string
 }
 
 type cachedCLIProbe struct {
@@ -118,22 +127,33 @@ type CLIInstallManager struct {
 	netProvider      func() updater.NetworkConfig
 	guard            *guard.Guard
 	emitEvent        func(ctx context.Context, action string, payload any) error
-	goos             string
-	goarch           string
-	homeDir          string
-	discoverPrereqFn func(tool string, opts config.DiscoverPrereqOptions) (string, bool)
-	discoverCLIsFn   func(opts config.DiscoverCLIBinariesOptions) (*protocol.DiscoverCLIBinariesResponse, error)
-	versionTimeout   time.Duration
-	installTimeout   time.Duration
-	emitThrottle     time.Duration
-	nowFn            func() time.Time
-	baseEnv          func() []string
+	goos                         string
+	goarch                       string
+	homeDir                      string
+	cacheDir                     string
+	discoverPrereqFn             func(tool string, opts config.DiscoverPrereqOptions) (string, bool)
+	discoverCLIsFn               func(opts config.DiscoverCLIBinariesOptions) (*protocol.DiscoverCLIBinariesResponse, error)
+	onCLIUpdated                 func(cli string)
+	updateHTTPClient             *http.Client
+	npmRegistryBaseURL           string
+	pypiBaseURL                  string
+	disableBackgroundUpdateCheck bool
+	bgInitialDelay               time.Duration
+	bgPollInterval               time.Duration
+	versionTimeout               time.Duration
+	installTimeout               time.Duration
+	emitThrottle                 time.Duration
+	nowFn                        func() time.Time
+	baseEnv                      func() []string
 
-	mu           sync.Mutex
-	shuttingDown bool
-	cached       *cachedCLIProbe
-	activeJob    *activeCLIInstallJob
-	lastJob      *protocol.CLIInstallJobSnapshot
+	mu              sync.Mutex
+	shuttingDown    bool
+	bgUpdateStarted bool
+	cached          *cachedCLIProbe
+	activeJob       *activeCLIInstallJob
+	lastJob         *protocol.CLIInstallJobSnapshot
+
+	updateCacheMu sync.Mutex
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -156,6 +176,21 @@ func NewCLIInstallManager(opts CLIInstallManagerOptions) *CLIInstallManager {
 	}
 	if home != "" {
 		home = filepath.Clean(home)
+	}
+	cacheDir := strings.TrimSpace(opts.CacheDir)
+	if cacheDir == "" && home != "" {
+		cacheDir = filepath.Join(home, ".hydra")
+	}
+	if cacheDir != "" {
+		cacheDir = filepath.Clean(cacheDir)
+	}
+	npmBase := strings.TrimSpace(opts.NPMRegistryBaseURL)
+	pypiBase := strings.TrimSpace(opts.PyPIBaseURL)
+	if npmBase == "" && pypiBase == "" {
+		if testBase := parseLoopbackTestRegistryBase(os.Getenv(cliUpdateTestRegistryEnvKey)); testBase != "" {
+			npmBase = testBase + "/npm"
+			pypiBase = testBase + "/pypi"
+		}
 	}
 	discoverPrereq := opts.DiscoverPrereqFn
 	if discoverPrereq == nil {
@@ -189,18 +224,26 @@ func NewCLIInstallManager(opts CLIInstallManagerOptions) *CLIInstallManager {
 		netProvider:      opts.NetworkProvider,
 		guard:            opts.Guard,
 		emitEvent:        opts.EmitEvent,
-		goos:             goos,
-		goarch:           goarch,
-		homeDir:          home,
-		discoverPrereqFn: discoverPrereq,
-		discoverCLIsFn:   discoverCLIs,
-		versionTimeout:   verTimeout,
-		installTimeout:   instTimeout,
-		emitThrottle:     emitThrottle,
-		nowFn:            opts.NowFn,
-		baseEnv:          baseEnv,
-		baseCtx:          baseCtx,
-		baseCancel:       baseCancel,
+		goos:                         goos,
+		goarch:                       goarch,
+		homeDir:                      home,
+		cacheDir:                     cacheDir,
+		discoverPrereqFn:             discoverPrereq,
+		discoverCLIsFn:               discoverCLIs,
+		onCLIUpdated:                 opts.OnCLIUpdated,
+		updateHTTPClient:             opts.UpdateHTTPClient,
+		npmRegistryBaseURL:           npmBase,
+		pypiBaseURL:                  pypiBase,
+		disableBackgroundUpdateCheck: opts.DisableBackgroundUpdateCheck,
+		bgInitialDelay:               opts.BackgroundInitialDelay,
+		bgPollInterval:               opts.BackgroundPollInterval,
+		versionTimeout:               verTimeout,
+		installTimeout:               instTimeout,
+		emitThrottle:                 emitThrottle,
+		nowFn:                        opts.NowFn,
+		baseEnv:                      baseEnv,
+		baseCtx:                      baseCtx,
+		baseCancel:                   baseCancel,
 	}
 }
 
@@ -307,10 +350,20 @@ func (m *CLIInstallManager) GetStatus(ctx context.Context, req protocol.GetMachi
 	proxySummary := buildMachineProxySummary(netCfg)
 	enabledMap, _ := m.currentEnabledAndPolicies()
 
+	var updateCache *CLIUpdateCache
+	if req.CheckUpdates {
+		updateCache = m.refreshCLIUpdates(ctx, true)
+	} else {
+		updateCache = m.readCLIUpdateCacheSafe()
+	}
+
 	clis := make([]protocol.MachineCLIItemStatus, 0, len(probe.clis))
 	for _, item := range probe.clis {
-		clis = append(clis, m.buildCLIItemStatus(item, enabledMap[item.cli], probe.prereqs, netCfg))
+		st := m.buildCLIItemStatus(item, enabledMap[item.cli], probe.prereqs, netCfg)
+		applyCLIUpdateCacheToItem(&st, updateCache)
+		clis = append(clis, st)
 	}
+	updatesCheckedAt, updateAvailCount, safeUpdateAvailCount := summarizeCLIUpdates(clis, updateCache)
 
 	m.mu.Lock()
 	var activeSnap *protocol.CLIInstallJobSnapshot
@@ -326,16 +379,19 @@ func (m *CLIInstallManager) GetStatus(ctx context.Context, req protocol.GetMachi
 	m.mu.Unlock()
 
 	return &protocol.GetMachineCLIStatusResponse{
-		MachineID:      m.machineID,
-		OS:             m.goos,
-		Arch:           m.goarch,
-		Prereqs:        probe.prereqs,
-		Proxy:          proxySummary,
-		CLIs:           clis,
-		CLIDescriptors: clidesc.DescriptorViews(),
-		ActiveJob:      activeSnap,
-		LastJob:        lastSnap,
-		CheckedAt:      probe.checkedAt,
+		MachineID:                m.machineID,
+		OS:                       m.goos,
+		Arch:                     m.goarch,
+		Prereqs:                  probe.prereqs,
+		Proxy:                    proxySummary,
+		CLIs:                     clis,
+		CLIDescriptors:           clidesc.DescriptorViews(),
+		ActiveJob:                activeSnap,
+		LastJob:                  lastSnap,
+		CheckedAt:                probe.checkedAt,
+		UpdatesCheckedAt:         updatesCheckedAt,
+		UpdateAvailableCount:     updateAvailCount,
+		SafeUpdateAvailableCount: safeUpdateAvailCount,
 	}, nil
 }
 
@@ -1191,6 +1247,10 @@ func (m *CLIInstallManager) finishInstallJob(job *activeCLIInstallJob, status st
 		probeCtx, cancel := context.WithTimeout(m.baseCtx, m.versionTimeout+2*time.Second)
 		resolvedPath, version, needsPin = m.probeSingleCLI(probeCtx, job.snapshot.CLI)
 		cancel()
+		if m.onCLIUpdated != nil {
+			m.onCLIUpdated(job.snapshot.CLI)
+		}
+		m.reconcileCacheAfterCLIUpdate(job.snapshot.CLI, version)
 	}
 
 	nowSec := m.now().Unix()

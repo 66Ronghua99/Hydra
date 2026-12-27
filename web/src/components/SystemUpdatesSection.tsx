@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowUpCircle, Loader2, RefreshCw, Server } from "lucide-react";
 import type {
+  GetMachineCLIStatusResponse,
   HydraClient,
   FleetUpdateSnapshot,
   MachineInfo,
@@ -27,6 +28,7 @@ import {
   type RolloutSnapshotSource,
   type UpdateTab,
 } from "../utils/systemUpdates.js";
+import { CodingCLIsUpdateCard } from "./system-updates/CodingCLIsUpdateCard.js";
 import { FleetRolloutProgressCard } from "./system-updates/FleetRolloutProgressCard.js";
 import { FleetTargetsChecklist } from "./system-updates/FleetTargetsChecklist.js";
 import { UpdateAccelerationPanel } from "./system-updates/UpdateAccelerationPanel.js";
@@ -48,8 +50,10 @@ export interface SystemUpdatesSectionProps {
   client: HydraClient;
   vault: VaultKeyManager;
   machines: MachineInfo[];
+  activeMachine?: MachineInfo | null;
   sessions: SessionSummary[];
   onRequestUnlock: () => void;
+  onOpenCLIEngines?: () => void;
   onReleaseStatusChange?: (available: boolean, resp?: SystemUpdatesResponse) => void;
   onFleetUpdated?: () => void;
   initialTab?: UpdateTab;
@@ -58,6 +62,7 @@ export interface SystemUpdatesSectionProps {
   initialRollout?: FleetUpdateSnapshot | null;
   initialHubNetworkConfig?: NetworkAccelConfigView | null;
   initialMachineNetworkConfigs?: Record<string, NetworkAccelConfigView>;
+  initialCodingCliStatus?: GetMachineCLIStatusResponse | null;
 }
 
 interface ChannelState {
@@ -70,8 +75,10 @@ export function SystemUpdatesSection({
   client,
   vault,
   machines,
+  activeMachine = null,
   sessions,
   onRequestUnlock,
+  onOpenCLIEngines,
   onReleaseStatusChange,
   onFleetUpdated,
   initialTab = "release",
@@ -80,6 +87,7 @@ export function SystemUpdatesSection({
   initialRollout = null,
   initialHubNetworkConfig = null,
   initialMachineNetworkConfigs,
+  initialCodingCliStatus = null,
 }: SystemUpdatesSectionProps) {
   const { t, locale } = useTranslation();
   const formatChannel = (ch: string) =>
@@ -578,6 +586,16 @@ export function SystemUpdatesSection({
             onContinueOnAgentErrorChange={setContinueOnAgentError}
           />
         )}
+
+        {/* Coding CLIs Update Summary (active machine, non-blocking) */}
+        <CodingCLIsUpdateCard
+          client={client}
+          vault={vault}
+          machine={activeMachine ?? machines[0] ?? null}
+          onRequestUnlock={onRequestUnlock}
+          onOpenCLIEngines={onOpenCLIEngines}
+          initialCliStatus={initialCodingCliStatus}
+        />
 
         {/* Update Acceleration — Hub & Machines */}
         <UpdateAccelerationPanel

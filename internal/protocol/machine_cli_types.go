@@ -3,7 +3,8 @@ package protocol
 // GetMachineCLIStatusRequest asks agent-server to inspect CLI health, prereqs,
 // proxy summary, and active/recent async install job status.
 type GetMachineCLIStatusRequest struct {
-	Refresh bool `json:"refresh,omitempty"`
+	Refresh      bool `json:"refresh,omitempty"`
+	CheckUpdates bool `json:"check_updates,omitempty"`
 }
 
 // MachinePrereqStatus describes availability and detected version of a prerequisite tool (npm, uv, git).
@@ -39,6 +40,12 @@ type MachineCLIItemStatus struct {
 	GuidedCommand          string `json:"guided_command,omitempty"`
 	GuidedCommandWithProxy string `json:"guided_command_with_proxy,omitempty"`
 	DocsURL                string `json:"docs_url,omitempty"`
+	LatestVersion          string `json:"latest_version,omitempty"`
+	UpdateAvailable        bool   `json:"update_available,omitempty"`
+	UpdateBumpKind         string `json:"update_bump_kind,omitempty"`    // "patch" | "minor" | "major" | "none" | "unknown"
+	UpdateCheckStatus      string `json:"update_check_status,omitempty"` // "ok" | "unsupported" | "error" | "unchecked"
+	UpdateCheckedAt        int64  `json:"update_checked_at,omitempty"`
+	UpdateCheckError       string `json:"update_check_error,omitempty"`
 }
 
 // CLIInstallJobSnapshot is the live or terminal snapshot of an async controlled CLI install/update job.
@@ -206,16 +213,19 @@ type ActivateClaudeProfileResponse struct {
 
 // GetMachineCLIStatusResponse returns full read-only CLI health and install state for a machine.
 type GetMachineCLIStatusResponse struct {
-	MachineID      string                         `json:"machine_id"`
-	OS             string                         `json:"os"`
-	Arch           string                         `json:"arch"`
-	Prereqs        map[string]MachinePrereqStatus `json:"prereqs"`
-	Proxy          MachineProxySummary            `json:"proxy"`
-	CLIs           []MachineCLIItemStatus         `json:"clis"`
-	CLIDescriptors []CLIDescriptorView            `json:"cli_descriptors,omitempty"`
-	ActiveJob      *CLIInstallJobSnapshot         `json:"active_job,omitempty"`
-	LastJob        *CLIInstallJobSnapshot         `json:"last_job,omitempty"`
-	CheckedAt      int64                          `json:"checked_at"`
+	MachineID                string                         `json:"machine_id"`
+	OS                       string                         `json:"os"`
+	Arch                     string                         `json:"arch"`
+	Prereqs                  map[string]MachinePrereqStatus `json:"prereqs"`
+	Proxy                    MachineProxySummary            `json:"proxy"`
+	CLIs                     []MachineCLIItemStatus         `json:"clis"`
+	CLIDescriptors           []CLIDescriptorView            `json:"cli_descriptors,omitempty"`
+	ActiveJob                *CLIInstallJobSnapshot         `json:"active_job,omitempty"`
+	LastJob                  *CLIInstallJobSnapshot         `json:"last_job,omitempty"`
+	CheckedAt                int64                          `json:"checked_at"`
+	UpdatesCheckedAt         int64                          `json:"updates_checked_at,omitempty"`
+	UpdateAvailableCount     int                            `json:"update_available_count,omitempty"`
+	SafeUpdateAvailableCount int                            `json:"safe_update_available_count,omitempty"`
 }
 
 // InstallMachineCLIPayload is the signed-write payload for ActionInstallMachineCLI.

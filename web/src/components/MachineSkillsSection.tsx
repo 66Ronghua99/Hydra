@@ -110,6 +110,9 @@ export function MachineSkillsSection({
 }: MachineSkillsSectionProps) {
   const { t } = useTranslation();
   const [subTab, setSubTab] = useState<MachineSkillsSubTab>(initialSubTab);
+  useEffect(() => {
+    setSubTab(initialSubTab);
+  }, [initialSubTab]);
   const [revokeNotice, setRevokeNotice] = useState("");
   const [apiKeys, setApiKeys] = useState<MachineAPIKeyItem[] | null>(initialApiKeys);
   const [claudeProfiles, setClaudeProfiles] = useState<ListClaudeProfilesResponse | null>(
@@ -572,6 +575,8 @@ export function MachineSkillsSection({
               apiKeys={apiKeys}
               activeClaudeProviderName={activeClaudeProviderName}
               cliActionError={cli.cliInstallActionErr}
+              checkingUpdates={cli.checkingCliUpdates}
+              batchUpdate={cli.batchUpdate}
               startingInstall={cli.startingCliInstall}
               cancellingJob={cli.cancellingCliInstall}
               quickEnablingCli={cli.quickEnablingCli}
@@ -587,6 +592,10 @@ export function MachineSkillsSection({
                   void cli.loadCliStatus(true);
                 }
               }}
+              onCheckUpdates={() => void cli.handleCheckCLIUpdates()}
+              onStartBatchUpdateAll={() => void cli.handleStartBatchUpdateAll()}
+              onCancelBatchUpdate={() => void cli.handleCancelBatchUpdate()}
+              onDismissBatchUpdate={cli.dismissBatchUpdate}
               onChangeDraft={config.setConfigDraft}
               onStartInstall={(cliName, action, useProxy) =>
                 void cli.handleStartCLIInstall(cliName, action, useProxy)

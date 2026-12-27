@@ -2450,6 +2450,63 @@ func TestMachineCLIInstallAndRestartProtocolContracts(t *testing.T) {
 		t.Fatalf("event %q must not be a control write action", EventMachineCLIInstallUpdated)
 	}
 
+	// Verify GetMachineCLIStatusRequest / Response PR 2 update-check extensions round-trip cleanly.
+	rawStatusReq, err := json.Marshal(GetMachineCLIStatusRequest{Refresh: true, CheckUpdates: true})
+	if err != nil {
+		t.Fatalf("marshal GetMachineCLIStatusRequest: %v", err)
+	}
+	var decodedStatusReq GetMachineCLIStatusRequest
+	if err := json.Unmarshal(rawStatusReq, &decodedStatusReq); err != nil || !decodedStatusReq.Refresh || !decodedStatusReq.CheckUpdates {
+		t.Fatalf("decode GetMachineCLIStatusRequest = (%+v, %v)", decodedStatusReq, err)
+	}
+	rawStatusResp, err := json.Marshal(GetMachineCLIStatusResponse{
+		MachineID: "m-01",
+		OS:        "darwin",
+		Arch:      "arm64",
+		CLIs: []MachineCLIItemStatus{
+			{
+				CLI:               "codex",
+				Enabled:           true,
+				Installed:         true,
+				Version:           "0.42.0",
+				InstallStrategy:   "auto_package",
+				PackageManager:    "npm",
+				LatestVersion:     "0.43.0",
+				UpdateAvailable:   true,
+				UpdateBumpKind:    "minor",
+				UpdateCheckStatus: "ok",
+				UpdateCheckedAt:   1735280000,
+			},
+			{
+				CLI:               "agy",
+				Enabled:           true,
+				Installed:         true,
+				InstallStrategy:   "guided_copy",
+				UpdateCheckStatus: "unsupported",
+			},
+		},
+		CheckedAt:                1735280000,
+		UpdatesCheckedAt:         1735280000,
+		UpdateAvailableCount:     1,
+		SafeUpdateAvailableCount: 1,
+	})
+	if err != nil {
+		t.Fatalf("marshal GetMachineCLIStatusResponse: %v", err)
+	}
+	var decodedStatusResp GetMachineCLIStatusResponse
+	if err := json.Unmarshal(rawStatusResp, &decodedStatusResp); err != nil {
+		t.Fatalf("unmarshal GetMachineCLIStatusResponse: %v", err)
+	}
+	if decodedStatusResp.UpdatesCheckedAt != 1735280000 ||
+		decodedStatusResp.UpdateAvailableCount != 1 ||
+		decodedStatusResp.SafeUpdateAvailableCount != 1 ||
+		decodedStatusResp.CLIs[0].LatestVersion != "0.43.0" ||
+		decodedStatusResp.CLIs[0].UpdateBumpKind != "minor" ||
+		!decodedStatusResp.CLIs[0].UpdateAvailable ||
+		decodedStatusResp.CLIs[1].UpdateCheckStatus != "unsupported" {
+		t.Fatalf("decoded GetMachineCLIStatusResponse mismatch: %+v", decodedStatusResp)
+	}
+
 	useProxy := true
 	rawInst, err := json.Marshal(InstallMachineCLIPayload{
 		CLI:             "codex",
