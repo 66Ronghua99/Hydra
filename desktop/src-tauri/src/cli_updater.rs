@@ -399,16 +399,53 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
     s[..end].to_string()
 }
 
-/// Redacts explicit proxy URLs, raw proxy passwords, and generic `scheme://user:pass@` tokens.
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Redacts explicit proxy URLs, raw and percent-decoded proxy credentials (`user:pass` and
+/// `password`), and generic `scheme://user:pass@` tokens.
 pub fn redact_proxy_secrets(raw: &str, raw_proxy_url: Option<&str>) -> String {
     let mut out = strip_ansi(raw);
     if let Some(proxy) = raw_proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
         let redacted = redact_proxy_url(proxy);
         out = out.replace(proxy, &redacted);
+        let decoded_proxy = percent_decode_utf8(proxy);
+        if decoded_proxy != proxy && decoded_proxy.len() >= 4 {
+            out = out.replace(&decoded_proxy, &redacted);
+        }
         if let Ok(parsed) = Url::parse(proxy) {
-            if let Some(pass) = parsed.password() {
-                if !pass.is_empty() {
-                    out = out.replace(pass, "***");
+            let user_raw = parsed.username();
+            let user_dec = percent_decode_utf8(user_raw);
+            if let Some(pass_raw) = parsed.password().filter(|p| !p.is_empty()) {
+                let pass_dec = percent_decode_utf8(pass_raw);
+                if !user_raw.is_empty() {
+                    let pair_raw = format!("{user_raw}:{pass_raw}");
+                    out = out.replace(&pair_raw, "***:***");
+                    let pair_dec = format!("{user_dec}:{pass_dec}");
+                    if pair_dec != pair_raw && pair_dec.len() >= 4 {
+                        out = out.replace(&pair_dec, "***:***");
+                    }
+                }
+                out = out.replace(pass_raw, "***");
+                if pass_dec != pass_raw && pass_dec.len() >= 4 {
+                    out = out.replace(&pass_dec, "***");
                 }
             }
         }
@@ -825,6 +862,14 @@ fn rename_cache_atomic(src: &Path, dst: &Path) -> Result<(), String> {
             match fs::rename(src, dst) {
                 Ok(()) => return Ok(()),
                 Err(e) => {
+                    if let Ok(meta) = fs::symlink_metadata(dst) {
+                        if is_reparse_or_symlink(&meta) {
+                            return Err(format!(
+                                "Refusing to remove symlink or reparse point '{}'",
+                                dst.display()
+                            ));
+                        }
+                    }
                     let _ = fs::remove_file(dst);
                     if fs::rename(src, dst).is_ok() {
                         return Ok(());
@@ -1050,7 +1095,11 @@ fn extract_clean_version_line(raw: &str) -> Option<String> {
 pub fn resolve_windows_npm_direct_target(npm_path: &Path) -> Result<(PathBuf, PathBuf), String> {
     #[cfg(windows)]
     {
-        crate::win_api::validate_windows_local_abs_path(&npm_path.to_string_lossy())?;
+        let _ = crate::win_api::validate_windows_local_abs_path(&npm_path.to_string_lossy())?;
+    }
+    let npm_meta = assert_not_reparse_or_symlink(npm_path)?;
+    if !npm_meta.is_file() {
+        return Err(format!("'{}' is not a regular file", npm_path.display()));
     }
     let resolved_bin = fs::canonicalize(npm_path)
         .map_err(|e| format!("Canonicalize npm path '{}': {e}", npm_path.display()))?;
@@ -1687,7 +1736,9 @@ fn check_coding_cli_updates_with_context(
 }
 
 fn append_redacted_log_tail(existing: &mut String, addition: &str, raw_proxy_url: Option<&str>) {
-    let seam_start = existing.len().saturating_sub(256);
+    let proxy_len = raw_proxy_url.map(|s| s.trim().len()).unwrap_or(0);
+    let seam_window = std::cmp::max(512, proxy_len.saturating_mul(2).saturating_add(128));
+    let seam_start = existing.len().saturating_sub(seam_window);
     let mut cut = seam_start;
     while cut > 0 && !existing.is_char_boundary(cut) {
         cut -= 1;
@@ -1879,6 +1930,16 @@ where
         )
     })?;
 
+    #[cfg(windows)]
+    let mut win_job: Option<crate::win_api::WinJobObject> =
+        match crate::win_api::WinJobObject::new_kill_on_close() {
+            Ok(job) => {
+                let _ = job.assign_child(&child);
+                Some(job)
+            }
+            Err(_) => None,
+        };
+
     let child_pid = child.id();
     if let Ok(mut pid_guard) = handle.pid.lock() {
         *pid_guard = Some(child_pid);
@@ -1933,6 +1994,8 @@ where
             terminate_process_tree_by_pid(child_pid);
             thread::sleep(Duration::from_millis(120));
             force_kill_process_tree(&mut child, Some(child_pid));
+            #[cfg(windows)]
+            let _ = win_job.take();
             if let Ok(st) = child.wait() {
                 exit_code = st.code();
             }
@@ -1950,6 +2013,8 @@ where
                     terminate_process_tree_by_pid(child_pid);
                     thread::sleep(Duration::from_millis(120));
                     force_kill_process_tree(&mut child, Some(child_pid));
+                    #[cfg(windows)]
+                    drop(win_job.take());
                     if let Ok(st) = child.wait() {
                         exit_code = st.code();
                     }
@@ -1977,6 +2042,9 @@ where
         }
         thread::sleep(Duration::from_millis(40));
     }
+
+    #[cfg(windows)]
+    let _ = win_job.take();
 
     let _ = out_reader.join();
     let _ = err_reader.join();
@@ -2189,6 +2257,26 @@ mod tests {
         assert!(!scrubbed.contains("s3cr3t-pass"));
         assert!(!scrubbed.contains("alice:"));
         assert!(scrubbed.contains("***:***@127.0.0.1:7890"));
+
+        // Percent-encoded password and user:pass decoded variants must also be scrubbed.
+        let encoded_proxy = "http://alice%2B1:p%40ss%21word@127.0.0.1:7890";
+        let mixed = "auth failed for alice+1:p@ss!word and raw p%40ss%21word and decoded p@ss!word";
+        let scrubbed_encoded = redact_proxy_secrets(mixed, Some(encoded_proxy));
+        assert!(!scrubbed_encoded.contains("p@ss!word"));
+        assert!(!scrubbed_encoded.contains("p%40ss%21word"));
+        assert!(!scrubbed_encoded.contains("alice+1:"));
+
+        // Long proxy URL (>256B) split across a 4 KiB chunk boundary must be fully redacted.
+        let long_pass = "L".repeat(260) + "SECRET99";
+        let long_proxy = format!("http://longuser:{long_pass}@127.0.0.1:7890");
+        assert!(long_proxy.len() > 280);
+        let split_at = long_proxy.len() - 40;
+        let mut tail = "prefix ".repeat(600);
+        tail.push_str(&long_proxy[..split_at]);
+        append_redacted_log_tail(&mut tail, &long_proxy[split_at..], Some(&long_proxy));
+        assert!(!tail.contains("SECRET99"));
+        assert!(!tail.contains(&long_pass));
+        assert!(tail.contains("***:***@127.0.0.1:7890"));
     }
 
     #[test]
@@ -2277,6 +2365,27 @@ mod tests {
 
         #[cfg(unix)]
         {
+            // Leaf npm.cmd symlink pointing to an attacker-controlled directory with its own
+            // node.exe and npm-cli.js MUST be rejected fail-closed (`[MF-1]`).
+            let evil_dir = make_temp_dir("win-npm-leaf-symlink-target");
+            let evil_npm_cmd = evil_dir.join("npm.cmd");
+            let evil_node = evil_dir.join("node.exe");
+            let evil_npm_bin = evil_dir.join("node_modules").join("npm").join("bin");
+            fs::create_dir_all(&evil_npm_bin).unwrap();
+            fs::write(&evil_npm_cmd, "@echo off\n").unwrap();
+            fs::write(&evil_node, "evil-node").unwrap();
+            fs::write(evil_npm_bin.join("npm-cli.js"), "evil()").unwrap();
+
+            let link_dir = make_temp_dir("win-npm-leaf-symlink");
+            let linked_npm_cmd = link_dir.join("npm.cmd");
+            std::os::unix::fs::symlink(&evil_npm_cmd, &linked_npm_cmd).unwrap();
+            assert!(
+                resolve_windows_npm_direct_target(&linked_npm_cmd).is_err(),
+                "symlinked leaf npm.cmd must be rejected fail-closed"
+            );
+            let _ = fs::remove_dir_all(&evil_dir);
+            let _ = fs::remove_dir_all(&link_dir);
+
             let outside = make_temp_dir("win-npm-outside");
             let evil_js = outside.join("evil.js");
             fs::write(&evil_js, "evil").unwrap();
