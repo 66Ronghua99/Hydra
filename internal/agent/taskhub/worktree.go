@@ -12,6 +12,8 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+
+	"github.com/66Ronghua99/Hydra/internal/agent/fspolicy"
 )
 
 var safeRefRe = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
@@ -135,7 +137,10 @@ func parseCheckedOutBranchWorktree(porcelainOutput, targetBranch string) (string
 }
 
 func findCheckedOutBranchWorktree(ctx context.Context, resolvedRepo, targetBranch string) (string, bool, error) {
-	cmd := exec.CommandContext(ctx, "git", "-C", resolvedRepo, "worktree", "list", "--porcelain")
+	cmd, err := fspolicy.SafeGitCommand(ctx, resolvedRepo, "", nil, "worktree", "list", "--porcelain")
+	if err != nil {
+		return "", false, fmt.Errorf("git worktree list failed: %w", err)
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -212,7 +217,10 @@ func (w *WorktreeManager) Provision(
 		return "", "", err
 	}
 
-	cmd := exec.CommandContext(ctx, "git", "-C", resolvedRepo, "worktree", "add", "--no-track", "-b", branchName, wtDir, res.Ref)
+	cmd, err := fspolicy.SafeGitCommand(ctx, resolvedRepo, resolvedBase, nil, "worktree", "add", "--no-track", "-b", branchName, wtDir, res.Ref)
+	if err != nil {
+		return "", "", fmt.Errorf("git worktree add failed: %w", err)
+	}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return "", "", fmt.Errorf("git worktree add failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
@@ -277,7 +285,10 @@ func (w *WorktreeManager) ProvisionDetached(
 		return "", err
 	}
 
-	cmd := exec.CommandContext(ctx, "git", "-C", resolvedRepo, "worktree", "add", "--detach", wtDir, res.Ref)
+	cmd, err := fspolicy.SafeGitCommand(ctx, resolvedRepo, resolvedBase, nil, "worktree", "add", "--detach", wtDir, res.Ref)
+	if err != nil {
+		return "", fmt.Errorf("git worktree add --detach failed: %w", err)
+	}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("git worktree add --detach failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
@@ -379,19 +390,23 @@ func (w *WorktreeManager) ProvisionBranch(
 
 	var (
 		addCmd *exec.Cmd
+		cmdErr error
 		base   ResolvedBase
 	)
 	switch plan.Mode {
 	case branchPlanExistingLocal:
-		addCmd = exec.CommandContext(ctx, "git", "-C", resolvedRepo, "worktree", "add", wtDir, targetBranch)
+		addCmd, cmdErr = fspolicy.SafeGitCommand(ctx, resolvedRepo, resolvedBase, nil, "worktree", "add", wtDir, targetBranch)
 		base.Ref = targetBranch
 	case branchPlanTrackRemote:
-		addCmd = exec.CommandContext(ctx, "git", "-C", resolvedRepo, "worktree", "add", "-b", targetBranch, "--track", wtDir, plan.Tracking)
+		addCmd, cmdErr = fspolicy.SafeGitCommand(ctx, resolvedRepo, resolvedBase, nil, "worktree", "add", "-b", targetBranch, "--track", wtDir, plan.Tracking)
 		base.Ref = options.remoteName() + "/" + targetBranch
 	case branchPlanCreateFrom:
-		addCmd = exec.CommandContext(ctx, "git", "-C", resolvedRepo, "worktree", "add", "--no-track", "-b", targetBranch, wtDir, plan.CreateFrom.Ref)
+		addCmd, cmdErr = fspolicy.SafeGitCommand(ctx, resolvedRepo, resolvedBase, nil, "worktree", "add", "--no-track", "-b", targetBranch, wtDir, plan.CreateFrom.Ref)
 		base.Ref = plan.CreateFrom.DisplayRef
 		base.Commit = plan.CreateFrom.Commit
+	}
+	if cmdErr != nil {
+		return "", "", fmt.Errorf("git worktree add failed: %w", cmdErr)
 	}
 	if out, err := addCmd.CombinedOutput(); err != nil {
 		if checkedOutPath, checkedOut, listErr := findCheckedOutBranchWorktree(ctx, resolvedRepo, targetBranch); listErr == nil && checkedOut {
@@ -429,7 +444,10 @@ func (w *WorktreeManager) IsWorktreeClean(ctx context.Context, wtDir string) (bo
 		return false, fmt.Errorf("worktree path %q outside managed worktrees and allowed_roots", resolvedWT)
 	}
 
-	cmd := exec.CommandContext(ctx, "git", "-C", resolvedWT, "status", "--porcelain", "--untracked-files=all")
+	cmd, err := fspolicy.SafeGitCommand(ctx, resolvedWT, resolvedBase, nil, "status", "--porcelain", "--untracked-files=all")
+	if err != nil {
+		return false, fmt.Errorf("git status failed: %w", err)
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -533,8 +551,12 @@ func (w *WorktreeManager) Cleanup(ctx context.Context, repoRoot, worktreePath st
 
 	if strings.TrimSpace(repoRoot) != "" {
 		if resolvedRepo, err := filepath.EvalSymlinks(repoRoot); err == nil && w.isPathAllowed(resolvedRepo) {
-			_ = exec.CommandContext(ctx, "git", "-C", resolvedRepo, "worktree", "remove", "--force", cleanWT).Run()
-			_ = exec.CommandContext(ctx, "git", "-C", resolvedRepo, "worktree", "prune").Run()
+			if rmCmd, rmErr := fspolicy.SafeGitCommand(ctx, resolvedRepo, resolvedBase, nil, "worktree", "remove", "--force", cleanWT); rmErr == nil {
+				_ = rmCmd.Run()
+			}
+			if prCmd, prErr := fspolicy.SafeGitCommand(ctx, resolvedRepo, resolvedBase, nil, "worktree", "prune"); prErr == nil {
+				_ = prCmd.Run()
+			}
 		}
 	}
 	if err := os.RemoveAll(cleanWT); err != nil && !os.IsNotExist(err) {

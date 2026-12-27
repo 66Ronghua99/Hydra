@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/orch"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
@@ -61,7 +62,7 @@ func TestIsPathWithin(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := isPathWithin(tc.root, tc.target); got != tc.want {
+			if got := orch.IsPathWithin(tc.root, tc.target); got != tc.want {
 				t.Fatalf("isPathWithin(%q, %q) = %v, want %v", tc.root, tc.target, got, tc.want)
 			}
 		})
@@ -69,7 +70,7 @@ func TestIsPathWithin(t *testing.T) {
 }
 
 func TestExtractDraftLiveStateText(t *testing.T) {
-	if got := extractDraftLiveStateText(nil); got != "" {
+	if got := orch.ExtractLiveStateText(nil); got != "" {
 		t.Fatalf("nil live state = %q, want empty", got)
 	}
 
@@ -81,7 +82,7 @@ func TestExtractDraftLiveStateText(t *testing.T) {
 		},
 		StreamingMarkdown: "fallback should not be used",
 	}
-	if got := extractDraftLiveStateText(live); got != "first part\n\nsecond part" {
+	if got := orch.ExtractLiveStateText(live); got != "first part\n\nsecond part" {
 		t.Fatalf("LiveSegments extraction = %q, want %q", got, "first part\n\nsecond part")
 	}
 
@@ -89,7 +90,7 @@ func TestExtractDraftLiveStateText(t *testing.T) {
 		LiveSegments:      []protocol.LiveSegment{{Markdown: "  "}},
 		StreamingMarkdown: "  streamed json  ",
 	}
-	if got := extractDraftLiveStateText(fallbackLive); got != "streamed json" {
+	if got := orch.ExtractLiveStateText(fallbackLive); got != "streamed json" {
 		t.Fatalf("StreamingMarkdown fallback = %q, want %q", got, "streamed json")
 	}
 }
@@ -102,8 +103,8 @@ func TestPickDraftRejectOption(t *testing.T) {
 				{ID: "reject_once", Scope: "reject"},
 			},
 		}
-		if got := pickDraftRejectOption("codex", item); got != "" {
-			t.Fatalf("question pickDraftRejectOption() = %q, want empty", got)
+		if got := orch.PickDraftRejectOption("codex", item); got != "" {
+			t.Fatalf("question orch.PickDraftRejectOption() = %q, want empty", got)
 		}
 	})
 
@@ -116,8 +117,8 @@ func TestPickDraftRejectOption(t *testing.T) {
 				{ID: "reject_once", Scope: "reject"},
 			},
 		}
-		if got := pickDraftRejectOption("agy", item); got != "reject_once" {
-			t.Fatalf("pickDraftRejectOption() = %q, want %q", got, "reject_once")
+		if got := orch.PickDraftRejectOption("agy", item); got != "reject_once" {
+			t.Fatalf("orch.PickDraftRejectOption() = %q, want %q", got, "reject_once")
 		}
 	})
 
@@ -129,8 +130,8 @@ func TestPickDraftRejectOption(t *testing.T) {
 				{ID: "reject_always", Scope: "reject"},
 			},
 		}
-		if got := pickDraftRejectOption("agy", item); got != "reject_always" {
-			t.Fatalf("pickDraftRejectOption() = %q, want %q", got, "reject_always")
+		if got := orch.PickDraftRejectOption("agy", item); got != "reject_always" {
+			t.Fatalf("orch.PickDraftRejectOption() = %q, want %q", got, "reject_always")
 		}
 	})
 
@@ -142,8 +143,8 @@ func TestPickDraftRejectOption(t *testing.T) {
 				{ID: "decline"},
 			},
 		}
-		if got := pickDraftRejectOption("codex", item); got != "decline" {
-			t.Fatalf("pickDraftRejectOption() = %q, want %q", got, "decline")
+		if got := orch.PickDraftRejectOption("codex", item); got != "decline" {
+			t.Fatalf("orch.PickDraftRejectOption() = %q, want %q", got, "decline")
 		}
 	})
 
@@ -154,8 +155,8 @@ func TestPickDraftRejectOption(t *testing.T) {
 				{ID: "allow_once", Scope: "allow"},
 			},
 		}
-		if got := pickDraftRejectOption("agy", item); got != "" {
-			t.Fatalf("pickDraftRejectOption() = %q, want empty", got)
+		if got := orch.PickDraftRejectOption("agy", item); got != "" {
+			t.Fatalf("orch.PickDraftRejectOption() = %q, want empty", got)
 		}
 	})
 }

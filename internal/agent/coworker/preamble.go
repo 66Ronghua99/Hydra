@@ -8,7 +8,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
@@ -749,57 +748,4 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 		cut--
 	}
 	return s[:cut]
-}
-
-func effectiveMountPath(ws protocol.WorkroomWorkspaceMount) string {
-	if ws.GitWorktree != nil && ws.GitWorktree.Enabled && strings.TrimSpace(ws.GitWorktree.WorktreePath) != "" {
-		return strings.TrimSpace(ws.GitWorktree.WorktreePath)
-	}
-	return strings.TrimSpace(ws.Path)
-}
-
-func effectiveMemberMountAccess(ws protocol.WorkroomWorkspaceMount, member protocol.WorkroomMember) string {
-	if member.WorkspaceAccess != nil {
-		if a, ok := member.WorkspaceAccess[ws.ID]; ok && (a == WorkspaceAccessRW || a == WorkspaceAccessRO) {
-			if ws.Access == WorkspaceAccessRO {
-				return WorkspaceAccessRO
-			}
-			return a
-		}
-	}
-	if ws.Access == WorkspaceAccessRO {
-		return WorkspaceAccessRO
-	}
-	return WorkspaceAccessRW
-}
-
-func formatMemberAccessSummary(workspaces []protocol.WorkroomWorkspaceMount, member protocol.WorkroomMember) string {
-	if len(workspaces) == 0 {
-		return WorkspaceAccessRW
-	}
-	parts := make([]string, 0, len(workspaces))
-	for _, ws := range workspaces {
-		parts = append(parts, fmt.Sprintf("%s=%s", ws.ID, effectiveMemberMountAccess(ws, member)))
-	}
-	return strings.Join(parts, ", ")
-}
-
-func isSingleCWDCLI(cli string) bool {
-	return clidesc.IsSingleCWD(cli)
-}
-
-func formatWorkroomMessageSender(msg protocol.WorkroomMessage) string {
-	if msg.SenderType == SenderTypeSchedule && msg.Meta != nil && strings.TrimSpace(msg.Meta.ScheduleName) != "" {
-		return "schedule:" + strings.TrimSpace(msg.Meta.ScheduleName)
-	}
-	return fmt.Sprintf("%s:%s", msg.SenderType, msg.SenderID)
-}
-
-func singleLinePreview(s string, maxRunes int) string {
-	flat := strings.Join(strings.Fields(s), " ")
-	runes := []rune(flat)
-	if len(runes) <= maxRunes {
-		return flat
-	}
-	return string(runes[:maxRunes]) + "..."
 }

@@ -44,6 +44,11 @@ var layerBoundaryRules = []layerBoundaryRule{
 		ForbiddenPrefixes: []string{"internal/agent/taskhub"},
 	},
 	{
+		Name:              "orch-must-not-import-taskhub-coworker-watcher-or-client",
+		SourcePrefixes:    []string{"internal/agent/orch"},
+		ForbiddenPrefixes: []string{"internal/agent/taskhub", "internal/agent/coworker", "internal/agent/watcher", "internal/agent/client"},
+	},
+	{
 		Name:              "runtime-and-watcher-must-not-import-taskhub-or-coworker",
 		SourcePrefixes:    []string{"internal/agent/runtime", "internal/agent/watcher"},
 		ForbiddenPrefixes: []string{"internal/agent/taskhub", "internal/agent/coworker"},
@@ -77,25 +82,12 @@ var fileLOCRatchet = map[string]int{
 	"internal/agent/adapters/opencode/adapter.go": 860,
 	"internal/agent/checkpoint/manager.go":      878,
 	"internal/agent/config/discover.go":         952,
-	"internal/agent/coworker/dispatcher.go":     2090,
-	"internal/agent/coworker/groups.go":         1216,
-	"internal/agent/coworker/preamble.go":       805,
-	"internal/agent/coworker/runtime_events.go": 1069,
-	"internal/agent/coworker/schedules.go":      810,
-	"internal/agent/coworker/setup_session.go":  1028,
-	"internal/agent/coworker/store_groups.go":   1094,
-	"internal/agent/coworker/store_workrooms.go": 1029,
 	"internal/agent/files/write.go":             809,
 	"internal/agent/runtime/broker/client.go":   909,
 	"internal/agent/runtime/broker/server.go":   1766,
 	"internal/agent/runtime/jsonrpc.go":         1144,
 	"internal/agent/skillsmgr/manager.go":       971,
 	"internal/agent/store/state.go":             1451,
-	"internal/agent/taskhub/draft.go":           873,
-	"internal/agent/taskhub/draft_validate.go":  802,
-	"internal/agent/taskhub/manager_runtime.go": 932,
-	"internal/agent/taskhub/manager_scheduler.go": 1060,
-	"internal/agent/taskhub/store.go":           1305,
 	"internal/agent/watcher/rewind.go":          1091,
 	"internal/agent/watcher/scan.go":            970,
 	"internal/agent/watcher/session_rpcs.go":    887,
@@ -444,6 +436,18 @@ func TestGuardrailCatchesSyntheticLayerViolations(t *testing.T) {
 		{
 			ImportPath: modulePrefix + "internal/fssec",
 			Imports:    []string{modulePrefix + "internal/agent/runtime"},
+		},
+		{
+			ImportPath: modulePrefix + "internal/agent/orch",
+			Imports:    []string{modulePrefix + "internal/agent/taskhub"},
+		},
+		{
+			ImportPath: modulePrefix + "internal/agent/orch",
+			Imports:    []string{modulePrefix + "internal/agent/coworker"},
+		},
+		{
+			ImportPath: modulePrefix + "internal/agent/orch",
+			Imports:    []string{modulePrefix + "internal/agent/watcher"},
 		},
 	}
 

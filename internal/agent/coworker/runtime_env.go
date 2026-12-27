@@ -5,13 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
-	"github.com/66Ronghua99/Hydra/internal/agent/guard"
-	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
+	"github.com/66Ronghua99/Hydra/internal/agent/orch"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
@@ -75,72 +73,20 @@ func (m *Manager) resolveRuntimeWorkspaces(room protocol.WorkroomSummary, member
 }
 
 func (m *Manager) buildRuntimePatch(detail protocol.CoworkerDetail, cli string, isMemberRO bool, additionalDirs []string) runtime.ConfigPatch {
-	patch := runtime.ConfigPatch{
-		UseBotBroker:   true,
+	var policy orch.RuntimePatchPolicy
+	if m.guard != nil {
+		policy = m.guard
+	}
+	return orch.BuildRuntimeConfigPatch(orch.RuntimePatchInput{
+		CLI:            cli,
+		CLIPermission:  detail.Summary.Permissions.CLIPermission,
+		Model:          detail.Summary.Runtime.Model,
+		Effort:         detail.Summary.Runtime.Effort,
+		AgentMode:      detail.Summary.Runtime.AgentMode,
+		ForceReadOnly:  isMemberRO,
 		AdditionalDirs: additionalDirs,
-	}
-
-	if model := strings.TrimSpace(detail.Summary.Runtime.Model); model != "" {
-		if m.guard == nil || m.guard.ValidateModel(cli, model) == nil {
-			patch.Model = &model
-		}
-	}
-	if effort := detail.Summary.Runtime.Effort; effort != "" {
-		if guard.ValidateEffort(effort) == nil {
-			patch.Effort = &effort
-		}
-	}
-	if agentMode := strings.TrimSpace(detail.Summary.Runtime.AgentMode); agentMode != "" {
-		if m.guard == nil || m.guard.ValidateAgentMode(cli, agentMode) == nil {
-			patch.AgentMode = &agentMode
-		}
-	}
-
-	if isMemberRO {
-		roPerm := PermissionReadOnly
-		patch.PermissionMode = &roPerm
-		patch.AutoApproveTools = false
-		patch.ToolApprovalMode = runtime.ToolApprovalNone
-		if patch.AgentMode != nil && clidesc.IsPrivilegedAgentMode(cli, *patch.AgentMode) {
-			patch.AgentMode = nil
-		}
-		return patch
-	}
-
-	switch detail.Summary.Permissions.CLIPermission {
-	case PermissionReadOnly:
-		roPerm := PermissionReadOnly
-		patch.PermissionMode = &roPerm
-		patch.AutoApproveTools = false
-		patch.ToolApprovalMode = runtime.ToolApprovalNone
-		if patch.AgentMode != nil && clidesc.IsPrivilegedAgentMode(cli, *patch.AgentMode) {
-			patch.AgentMode = nil
-		}
-	case PermissionFullAccess:
-		if m.guard == nil || m.guard.AllowFullAccess(cli) {
-			full := PermissionFullAccess
-			patch.PermissionMode = &full
-			patch.AutoApproveTools = true
-			patch.ToolApprovalMode = runtime.ToolApprovalAll
-		} else {
-			def := PermissionDefault
-			patch.PermissionMode = &def
-			patch.AutoApproveTools = false
-			patch.ToolApprovalMode = runtime.ToolApprovalNone
-			if patch.AgentMode != nil && clidesc.IsPrivilegedAgentMode(cli, *patch.AgentMode) {
-				patch.AgentMode = nil
-			}
-		}
-	case PermissionWorkspaceWrite:
-		ws := PermissionWorkspaceWrite
-		patch.PermissionMode = &ws
-		patch.AutoApproveTools = true
-		patch.ToolApprovalMode = runtime.ToolApprovalAll
-	default:
-		def := PermissionDefault
-		patch.PermissionMode = &def
-	}
-	return patch
+		Policy:         policy,
+	})
 }
 
 func primaryWorkspaceDir(room protocol.WorkroomSummary) string {
@@ -187,52 +133,11 @@ func (m *Manager) writeMemberTokenFile(roomID, coworkerID, roomToken string) (st
 	if err := ValidateCoworkerID(coworkerID); err != nil {
 		return "", err
 	}
-	workroomsDir := filepath.Join(m.globalDir, "workrooms")
-	if err := ensureDirNoSymlink(workroomsDir); err != nil {
+	if err := orch.EnsureDirNoSymlink(filepath.Join(m.globalDir, "workrooms")); err != nil {
 		return "", err
 	}
-	tokenDir := m.roomTokenDir()
-	if err := ensureDirNoSymlink(tokenDir); err != nil {
-		return "", err
-	}
-	target := filepath.Join(tokenDir, memberTokenFilename(roomID, coworkerID))
-	if err := ensureContainedPath(tokenDir, target); err != nil {
-		return "", err
-	}
-	if info, err := os.Lstat(target); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			return "", fmt.Errorf("symlink or non-regular token file not permitted at %q", target)
-		}
-	} else if !os.IsNotExist(err) {
-		return "", err
-	}
-
 	derived := DeriveMemberToken(roomToken, coworkerID)
-	tmp, err := os.CreateTemp(tokenDir, ".tok-*")
-	if err != nil {
-		return "", err
-	}
-	tmpPath := tmp.Name()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return "", err
-	}
-	if _, err := tmp.WriteString(derived + "\n"); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return "", err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return "", err
-	}
-	if err := os.Rename(tmpPath, target); err != nil {
-		_ = os.Remove(tmpPath)
-		return "", err
-	}
-	_ = os.Chmod(target, 0o600)
-	return target, nil
+	return orch.WriteTokenFile(m.roomTokenDir(), memberTokenFilename(roomID, coworkerID), []byte(derived+"\n"))
 }
 
 // writeMemberContextFile writes a 0600 per-member JSON context file inside the 0700
@@ -246,26 +151,9 @@ func (m *Manager) writeMemberContextFile(roomID, coworkerID, roomToken string) (
 	if err := ValidateCoworkerID(coworkerID); err != nil {
 		return "", err
 	}
-	workroomsDir := filepath.Join(m.globalDir, "workrooms")
-	if err := ensureDirNoSymlink(workroomsDir); err != nil {
+	if err := orch.EnsureDirNoSymlink(filepath.Join(m.globalDir, "workrooms")); err != nil {
 		return "", err
 	}
-	tokenDir := m.roomTokenDir()
-	if err := ensureDirNoSymlink(tokenDir); err != nil {
-		return "", err
-	}
-	target := filepath.Join(tokenDir, memberContextFilename(roomID, coworkerID))
-	if err := ensureContainedPath(tokenDir, target); err != nil {
-		return "", err
-	}
-	if info, err := os.Lstat(target); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			return "", fmt.Errorf("symlink or non-regular context file not permitted at %q", target)
-		}
-	} else if !os.IsNotExist(err) {
-		return "", err
-	}
-
 	sockPath := strings.TrimSpace(m.sockPath)
 	if sockPath == "" && strings.TrimSpace(m.globalDir) != "" {
 		sockPath = filepath.Join(m.globalDir, "coworker.sock")
@@ -283,32 +171,7 @@ func (m *Manager) writeMemberContextFile(roomID, coworkerID, roomToken string) (
 	if err := enc.Encode(payload); err != nil {
 		return "", err
 	}
-
-	tmp, err := os.CreateTemp(tokenDir, ".ctx-*")
-	if err != nil {
-		return "", err
-	}
-	tmpPath := tmp.Name()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return "", err
-	}
-	if _, err := tmp.Write(buf.Bytes()); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return "", err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return "", err
-	}
-	if err := os.Rename(tmpPath, target); err != nil {
-		_ = os.Remove(tmpPath)
-		return "", err
-	}
-	_ = os.Chmod(target, 0o600)
-	return target, nil
+	return orch.WriteTokenFile(m.roomTokenDir(), memberContextFilename(roomID, coworkerID), buf.Bytes())
 }
 
 // writeMemberAuthFiles writes both the legacy .tok file (for zero-disruption hot updates)
@@ -376,17 +239,7 @@ func (m *Manager) CleanupRoomTokenFile(roomID string) {
 }
 
 func (m *Manager) cleanupStaleRoomTokenFiles(keepRoomIDs map[string]bool) {
-	dir := m.roomTokenDir()
-	info, err := os.Lstat(dir)
-	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return
-	}
-	for _, e := range entries {
-		name := e.Name()
+	orch.CleanupStaleTokenFiles(m.roomTokenDir(), func(name string) bool {
 		var base string
 		switch {
 		case strings.HasSuffix(name, ".tok"):
@@ -394,41 +247,15 @@ func (m *Manager) cleanupStaleRoomTokenFiles(keepRoomIDs map[string]bool) {
 		case strings.HasSuffix(name, ".ctx"):
 			base = strings.TrimSuffix(name, ".ctx")
 		default:
-			continue
+			return true
 		}
-		sepIdx := strings.Index(base, "__")
-		if sepIdx > 0 {
-			roomID := base[:sepIdx]
-			if keepRoomIDs[roomID] {
-				continue
+		if sepIdx := strings.Index(base, "__"); sepIdx > 0 {
+			if keepRoomIDs[base[:sepIdx]] {
+				return true
 			}
 		}
-		// Remove stale room token/context files as well as any legacy bare `<roomID>.tok` files.
-		full := filepath.Join(dir, name)
-		if fi, statErr := os.Lstat(full); statErr == nil && fi.Mode().IsRegular() {
-			_ = os.Remove(full)
-		}
-	}
-}
-
-func ensureDirNoSymlink(dir string) error {
-	if info, err := os.Lstat(dir); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("symlink directory not permitted at %q", dir)
-		}
-		if !info.IsDir() {
-			return fmt.Errorf("expected directory at %q", dir)
-		}
-		_ = os.Chmod(dir, 0o700)
-		return nil
-	} else if !os.IsNotExist(err) {
-		return err
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	_ = os.Chmod(dir, 0o700)
-	return nil
+		return false
+	})
 }
 
 // IsCoworkerSession reports whether (agentType, sessionID) belongs to a Coworker
@@ -446,12 +273,10 @@ func (m *Manager) IsCoworkerSession(agentType, sessionID string) bool {
 	key := runtime.SessionKey{AgentType: agentType, SessionID: sessionID}
 	m.mu.Lock()
 	_, inRoom := m.sessionIndex[key]
-	_, inDraft := m.draftSessions[key]
-	_, knownDraft := m.knownDraftSessions[key]
 	_, inKnown := m.knownSessions[key]
 	hydrated := m.knownSessionsHydrated
 	m.mu.Unlock()
-	if inRoom || inDraft || knownDraft || inKnown {
+	if inRoom || inKnown || (m.draftRunner != nil && m.draftRunner.IsKnownSession(key)) {
 		return true
 	}
 	if hydrated || m.store == nil {
@@ -617,63 +442,17 @@ func (m *Manager) IsCoworkerConfigPath(projectPath string) bool {
 }
 
 func shellQuoteArg(s string) string {
-	if s == "" {
-		return "''"
-	}
-	safe := true
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-			c == '/' || c == '.' || c == '_' || c == '-' || c == ':' || c == '+' || c == '@' {
-			continue
-		}
-		safe = false
-		break
-	}
-	if safe {
-		return s
-	}
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
-
-func isExecutableFile(p string) bool {
-	return procutil.IsRunnableBinary(p)
+	return orch.ShellQuoteArg(s)
 }
 
 // resolveHydraBinary locates a runnable absolute path to the `hydra` CLI binary
-// (preferring a sibling next to the running agent-server binary, then exec.LookPath,
-// then common user/system bin dirs) and shell-quotes it if needed. Returning an
-// absolute path prevents `command not found: hydra` inside CLI subshells whose PATH
-// omits ~/.local/bin or the agent-server install directory.
+// and shell-quotes it if needed so CLI subshells never hit `command not found: hydra`.
 func resolveHydraBinary(override string) string {
 	if trimmed := strings.TrimSpace(override); trimmed != "" {
-		return shellQuoteArg(trimmed)
+		return orch.ShellQuoteArg(trimmed)
 	}
-	var candidates []string
-	if exe, err := os.Executable(); err == nil && strings.TrimSpace(exe) != "" {
-		candidates = append(candidates, filepath.Join(filepath.Dir(exe), "hydra"))
-	}
-	if found, err := exec.LookPath("hydra"); err == nil && strings.TrimSpace(found) != "" {
-		if abs, err := filepath.Abs(found); err == nil {
-			candidates = append(candidates, abs)
-		} else {
-			candidates = append(candidates, found)
-		}
-	}
-	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
-		candidates = append(candidates, filepath.Join(home, ".local", "bin", "hydra"))
-	}
-	candidates = append(candidates, "/opt/homebrew/bin/hydra", "/usr/local/bin/hydra")
-
-	for _, c := range candidates {
-		if abs, err := filepath.Abs(c); err == nil {
-			c = abs
-		} else {
-			c = filepath.Clean(c)
-		}
-		if isExecutableFile(c) {
-			return shellQuoteArg(c)
-		}
+	if bin, ok := orch.ResolveCLIBinary("hydra"); ok {
+		return orch.ShellQuoteArg(bin)
 	}
 	return "hydra"
 }
@@ -742,4 +521,57 @@ func (m *Manager) LookupCoworkerSession(agentType, sessionID string) (workDir, p
 		}
 	}
 	return effectiveMountPath(primary), strings.TrimSpace(primary.Path), true
+}
+
+func effectiveMountPath(ws protocol.WorkroomWorkspaceMount) string {
+	if ws.GitWorktree != nil && ws.GitWorktree.Enabled && strings.TrimSpace(ws.GitWorktree.WorktreePath) != "" {
+		return strings.TrimSpace(ws.GitWorktree.WorktreePath)
+	}
+	return strings.TrimSpace(ws.Path)
+}
+
+func effectiveMemberMountAccess(ws protocol.WorkroomWorkspaceMount, member protocol.WorkroomMember) string {
+	if member.WorkspaceAccess != nil {
+		if a, ok := member.WorkspaceAccess[ws.ID]; ok && (a == WorkspaceAccessRW || a == WorkspaceAccessRO) {
+			if ws.Access == WorkspaceAccessRO {
+				return WorkspaceAccessRO
+			}
+			return a
+		}
+	}
+	if ws.Access == WorkspaceAccessRO {
+		return WorkspaceAccessRO
+	}
+	return WorkspaceAccessRW
+}
+
+func formatMemberAccessSummary(workspaces []protocol.WorkroomWorkspaceMount, member protocol.WorkroomMember) string {
+	if len(workspaces) == 0 {
+		return WorkspaceAccessRW
+	}
+	parts := make([]string, 0, len(workspaces))
+	for _, ws := range workspaces {
+		parts = append(parts, fmt.Sprintf("%s=%s", ws.ID, effectiveMemberMountAccess(ws, member)))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func isSingleCWDCLI(cli string) bool {
+	return clidesc.IsSingleCWD(cli)
+}
+
+func formatWorkroomMessageSender(msg protocol.WorkroomMessage) string {
+	if msg.SenderType == SenderTypeSchedule && msg.Meta != nil && strings.TrimSpace(msg.Meta.ScheduleName) != "" {
+		return "schedule:" + strings.TrimSpace(msg.Meta.ScheduleName)
+	}
+	return fmt.Sprintf("%s:%s", msg.SenderType, msg.SenderID)
+}
+
+func singleLinePreview(s string, maxRunes int) string {
+	flat := strings.Join(strings.Fields(s), " ")
+	runes := []rune(flat)
+	if len(runes) <= maxRunes {
+		return flat
+	}
+	return string(runes[:maxRunes]) + "..."
 }

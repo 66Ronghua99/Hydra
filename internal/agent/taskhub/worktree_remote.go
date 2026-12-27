@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/fspolicy"
 	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
 )
 
@@ -122,8 +123,10 @@ func gitExitCode(err error) int {
 func runGitRemote(ctx context.Context, resolvedRepo string, args ...string) (string, error) {
 	rctx, cancel, timeout := withRemoteGitTimeout(ctx)
 	defer cancel()
-	cmd := exec.CommandContext(rctx, "git", append([]string{"-C", resolvedRepo}, args...)...)
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	cmd, err := fspolicy.SafeGitCommand(rctx, resolvedRepo, "", nil, args...)
+	if err != nil {
+		return "", err
+	}
 	procutil.ConfigureProcessGroup(cmd)
 	cmd.Cancel = func() error {
 		if cmd.Process == nil || cmd.Process.Pid <= 0 {
@@ -155,7 +158,10 @@ func runGitRemote(ctx context.Context, resolvedRepo string, args ...string) (str
 }
 
 func runGitLocal(ctx context.Context, resolvedRepo string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", resolvedRepo}, args...)...)
+	cmd, err := fspolicy.SafeGitCommand(ctx, resolvedRepo, "", nil, args...)
+	if err != nil {
+		return "", err
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

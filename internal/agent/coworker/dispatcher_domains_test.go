@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/orch"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
@@ -495,7 +496,7 @@ func TestWriteRoomTokenFileAndEnsureDirNoSymlink(t *testing.T) {
 		if err := os.WriteFile(regFile, []byte("x"), 0o600); err != nil {
 			t.Fatalf("WriteFile error = %v", err)
 		}
-		if err := ensureDirNoSymlink(regFile); err == nil {
+		if err := orch.EnsureDirNoSymlink(regFile); err == nil {
 			t.Fatalf("expected error for regular file at dir path")
 		}
 
@@ -507,7 +508,7 @@ func TestWriteRoomTokenFileAndEnsureDirNoSymlink(t *testing.T) {
 		if err := os.Symlink(targetDir, symDir); err != nil {
 			t.Fatalf("Symlink error = %v", err)
 		}
-		if err := ensureDirNoSymlink(symDir); err == nil {
+		if err := orch.EnsureDirNoSymlink(symDir); err == nil {
 			t.Fatalf("expected error for symlink dir")
 		}
 	})

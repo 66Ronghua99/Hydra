@@ -33,6 +33,7 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/agent/files"
 	"github.com/66Ronghua99/Hydra/internal/agent/guard"
 	"github.com/66Ronghua99/Hydra/internal/agent/hubdial"
+	"github.com/66Ronghua99/Hydra/internal/agent/orch"
 	"github.com/66Ronghua99/Hydra/internal/agent/rpcwiring"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime/broker"
@@ -451,6 +452,8 @@ func runServe(args []string) {
 	}
 	defer taskStore.Close()
 
+	sessionReg := orch.NewSessionRegistry()
+
 	thMgr := taskhub.NewManager(cfg, g, taskStore, rtMgr, taskhub.ManagerOptions{
 		GlobalDir:                *dir,
 		WorktreeDir:              filepath.Join(*dir, "worktrees"),
@@ -458,13 +461,12 @@ func runServe(args []string) {
 		RunSockPath:              runSockPath,
 		TokenDir:                 filepath.Join(*dir, "run", "tokens"),
 		CheckAdapterStillRunning: mgr.IsAdapterBackgroundRunning,
+		SessionRegistry:          sessionReg,
 		OnEvent: func(action string, payload any) {
 			_ = tc.EmitEvent(context.Background(), action, payload)
 		},
 	})
 	mgr.AddBackgroundIdleListener(thMgr.OnAdapterBackgroundIdle)
-	mgr.SetBotSessionLookup(thMgr.IsBotSession)
-	mgr.SetBotSessionResolver(thMgr.WorktreeDir(), thMgr.LookupBotSession)
 	skillsMgr := skillsmgr.NewManager(cfg, skillsmgr.Options{
 		ManagedDir: filepath.Join(*dir, "skills"),
 	})
@@ -519,6 +521,7 @@ func runServe(args []string) {
 		Runtime:          rtMgr,
 		Files:            fileSvc,
 		Guard:            g,
+		SessionRegistry:  sessionReg,
 		KnownProjectRoots: func() []string {
 			var roots []string
 			roots = append(roots, mgr.KnownProjectPaths()...)
@@ -561,20 +564,11 @@ func runServe(args []string) {
 		cliInstMgr.OnModeChange(mode)
 	})
 	fileSvc.SetMountPolicy(cwMgr)
-	rtMgr.SetProtectedSessionLookup(cwMgr.IsActiveLeadSession)
-	mgr.SetBotSessionLookup(func(agentType, sessionID string) bool {
-		return thMgr.IsBotSession(agentType, sessionID) || cwMgr.IsCoworkerSession(agentType, sessionID)
-	})
-	mgr.SetBotSessionResolver(thMgr.WorktreeDir(), func(agentType, sessionID string) (string, string, bool) {
-		if wd, pr, ok := thMgr.LookupBotSession(agentType, sessionID); ok {
-			return wd, pr, true
-		}
-		return cwMgr.LookupCoworkerSession(agentType, sessionID)
-	})
-	mgr.AddManagedWorktreeDirs(cwMgr.ManagedWorkspaceDirs()...)
-	mgr.SetInternalPathLookup(func(p string) bool {
-		return thMgr.IsInternalPath(p) || cwMgr.IsInternalPath(p)
-	})
+	rtMgr.SetProtectedSessionLookup(sessionReg.IsProtected)
+	mgr.SetBotSessionLookup(sessionReg.IsOwnedSession)
+	mgr.SetBotSessionResolver(thMgr.WorktreeDir(), sessionReg.ResolveSession)
+	mgr.AddManagedWorktreeDirs(sessionReg.WorktreeDirs()...)
+	mgr.SetInternalPathLookup(sessionReg.IsInternalPath)
 	rpcwiring.RegisterAll(tc, rpcwiring.Dependencies{
 		Config:             cfg,
 		Guard:              g,
