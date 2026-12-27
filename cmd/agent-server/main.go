@@ -26,17 +26,20 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/agent/adapters/opencode"
 	"github.com/66Ronghua99/Hydra/internal/agent/adapters/qwencode"
 	"github.com/66Ronghua99/Hydra/internal/agent/checkpoint"
+	"github.com/66Ronghua99/Hydra/internal/agent/cliadmin"
 	"github.com/66Ronghua99/Hydra/internal/agent/client"
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/agent/coworker"
 	"github.com/66Ronghua99/Hydra/internal/agent/files"
 	"github.com/66Ronghua99/Hydra/internal/agent/guard"
 	"github.com/66Ronghua99/Hydra/internal/agent/hubdial"
+	"github.com/66Ronghua99/Hydra/internal/agent/rpcwiring"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime/broker"
 	"github.com/66Ronghua99/Hydra/internal/agent/secrets"
 	"github.com/66Ronghua99/Hydra/internal/agent/skillsmgr"
 	"github.com/66Ronghua99/Hydra/internal/agent/store"
+	"github.com/66Ronghua99/Hydra/internal/agent/sysconfig"
 	"github.com/66Ronghua99/Hydra/internal/agent/taskhub"
 	"github.com/66Ronghua99/Hydra/internal/agent/tmux"
 	"github.com/66Ronghua99/Hydra/internal/agent/watcher"
@@ -315,7 +318,7 @@ func runServe(args []string) {
 	if err != nil {
 		log.Fatalf("init guard: %v", err)
 	}
-	cfgMgr := client.NewMachineConfigManager(client.MachineConfigManagerOptions{
+	cfgMgr := sysconfig.NewMachineConfigManager(sysconfig.MachineConfigManagerOptions{
 		ConfigPath: cfgPath,
 		Initial:    cfg,
 		Guard:      g,
@@ -329,7 +332,7 @@ func runServe(args []string) {
 		LogPath:       filepath.Join(*dir, "logs", "self-update.log"),
 		NetworkConfig: effectiveNetCfg,
 	})
-	netMgr := client.NewMachineNetworkManager(
+	netMgr := sysconfig.NewMachineNetworkManager(
 		cfg.HubURL,
 		effectiveNetCfg,
 		netSource,
@@ -344,7 +347,7 @@ func runServe(args []string) {
 
 	tb := tmux.NewBridge()
 	fileSvc := files.NewService(g, cfg.SecretDenyGlobs)
-	tc := client.NewTunnelClient(cfg, priv, g, st, tb, fileSvc, nil)
+	tc := client.NewTunnelClient(cfg, priv, g, fileSvc)
 
 	adapterList := []adapters.AgentAdapter{
 		codex.New(getenvFallback("HYDRA_CODEX_SESSIONS_DIR", "ACTRLS_CODEX_SESSIONS_DIR"), ""),
@@ -439,7 +442,6 @@ func runServe(args []string) {
 		})
 	}
 	mgr.SetRuntime(rtMgr)
-	tc.SetSessionProvider(mgr)
 
 	taskStore, err := taskhub.OpenStore(filepath.Join(*dir, "tasks.db"))
 	if err != nil {
@@ -464,17 +466,11 @@ func runServe(args []string) {
 	skillsMgr := skillsmgr.NewManager(cfg, skillsmgr.Options{
 		ManagedDir: filepath.Join(*dir, "skills"),
 	})
-	tc.SetTaskHub(thMgr)
-	tc.SetSkillsManager(skillsMgr)
-	tc.SetUpdater(upd)
-	tc.SetActiveSessionCounter(rtMgr.ActiveSessionCount)
-	tc.SetNetworkConfigHandlers(netMgr.View, netMgr.Update)
 	cfgMgr.SetRestartCapFn(func() *protocol.AgentRestartCapability {
 		capView := upd.RestartCapability(rtMgr.ActiveSessionCount())
 		return &capView
 	})
-	tc.SetMachineConfigManager(cfgMgr)
-	cliInstMgr := client.NewCLIInstallManager(client.CLIInstallManagerOptions{
+	cliInstMgr := cliadmin.NewCLIInstallManager(cliadmin.CLIInstallManagerOptions{
 		MachineID:       cfg.MachineID,
 		HubURL:          cfg.HubURL,
 		CacheDir:        *dir,
@@ -486,9 +482,6 @@ func runServe(args []string) {
 			_, _ = rtMgr.RecycleIdleDriver(context.Background(), cli)
 		},
 	})
-	tc.SetCLIInstallManager(cliInstMgr)
-	tc.SetAPIKeyStore(secretStore, rtMgr.RecycleIdleDriver)
-	tc.SetClaudeProfilesStore(claudeProfilesStore, rtMgr.RecycleIdleDriver)
 	accMgr := accounts.NewManager(accounts.ManagerOptions{
 		MachineID:        cfg.MachineID,
 		VaultDir:         filepath.Join(*dir, "accounts"),
@@ -505,7 +498,6 @@ func runServe(args []string) {
 		},
 		EmitEvent: tc.EmitEvent,
 	})
-	tc.SetAccountsManager(accMgr)
 
 	cwStore, err := coworker.OpenStore(filepath.Join(*dir, "coworkers.db"))
 	if err != nil {
@@ -581,7 +573,28 @@ func runServe(args []string) {
 	mgr.SetInternalPathLookup(func(p string) bool {
 		return thMgr.IsInternalPath(p) || cwMgr.IsInternalPath(p)
 	})
-	tc.SetCoworker(cwMgr)
+	rpcwiring.RegisterAll(tc, rpcwiring.Dependencies{
+		Config:             cfg,
+		Guard:              g,
+		State:              st,
+		Tmux:               tb,
+		Files:              fileSvc,
+		Sessions:           mgr,
+		Tasks:              thMgr,
+		Skills:             skillsMgr,
+		Accounts:           accMgr,
+		Coworkers:          cwMgr,
+		Updater:            upd,
+		NetGet:             netMgr.View,
+		NetSet:             netMgr.Update,
+		MachineCfg:         cfgMgr,
+		CLIInstall:         cliInstMgr,
+		APIKeys:            secretStore,
+		APIKeyRecycleIdle:  rtMgr.RecycleIdleDriver,
+		ClaudeProfiles:     claudeProfilesStore,
+		ClaudeRecycleIdle:  rtMgr.RecycleIdleDriver,
+		ActiveSessionCount: rtMgr.ActiveSessionCount,
+	})
 	cwUdsSrv := coworker.NewUDSServer(cwSockPath, cwMgr)
 
 	udsSrv := taskhub.NewUDSServer(sockPath, thMgr)

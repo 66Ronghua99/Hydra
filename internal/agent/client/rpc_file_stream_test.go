@@ -187,8 +187,7 @@ func TestFileStreamBackToBackCancelZeroLeakAndDecoupledStreamSem(t *testing.T) {
 			_ = conn.Write(ctx, websocket.MessageText, cancelFrame)
 		}
 
-		// Send a FIFO fence RPC after all 20 Range+Cancel pairs so we know for certain
-		// the agent read loop has processed every scrub-* frame before checking drain.
+		// FIFO fence RPC confirms agent read loop has dispatched all 40 scrub-* frames.
 		treePayload, _ := json.Marshal(map[string]any{"project_path": proj, "rel_dir": "."})
 		fenceFrame, _ := json.Marshal(protocol.WireFrame{
 			Type:    protocol.FrameTypeRPCRequest,
@@ -216,7 +215,6 @@ func TestFileStreamBackToBackCancelZeroLeakAndDecoupledStreamSem(t *testing.T) {
 	step1FenceDone:
 
 		// Wait for all 20 back-to-back cancelled streams to drain cleanly to 0 before Step 2.
-		// (Proves [HIGH-2] synchronous pre-registration caught every immediate cancel.)
 		step1Drained := false
 		step1Deadline := time.Now().Add(5 * time.Second)
 		for time.Now().Before(step1Deadline) {
@@ -253,8 +251,6 @@ func TestFileStreamBackToBackCancelZeroLeakAndDecoupledStreamSem(t *testing.T) {
 			})
 			_ = conn.Write(ctx, websocket.MessageText, rangeFrame)
 		}
-		// Deterministically wait until all 6 held streams occupy streamSem and activeStreams
-		// instead of using a fixed sleep that can race under -race on 2-vCPU runners.
 		saturated := false
 		satDeadline := time.Now().Add(5 * time.Second)
 		for time.Now().Before(satDeadline) {
@@ -341,7 +337,19 @@ func TestFileStreamBackToBackCancelZeroLeakAndDecoupledStreamSem(t *testing.T) {
 		HubURL:      srv.URL,
 		MachineID:   "m_stream_test",
 		MachineName: "stream-test",
-	}, mPriv, g, nil, nil, filesSvc, nil)
+	}, mPriv, g, filesSvc)
+	tc.RegisterRead(protocol.ActionFileTree, fileTreeRPCTimeout, func(_ context.Context, raw json.RawMessage) (any, *protocol.RPCError) {
+		var p struct {
+			ProjectPath string `json:"project_path"`
+			RelDir      string `json:"rel_dir"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		entries, rpcErr := filesSvc.ListTree(p.ProjectPath, p.RelDir, false)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		return map[string]any{"entries": entries}, nil
+	})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

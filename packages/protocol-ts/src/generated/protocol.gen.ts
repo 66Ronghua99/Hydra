@@ -2027,6 +2027,31 @@ export interface MachineConfigUpdatedEvent {
 }
 
 //////////
+// source: relay_types.go
+
+/**
+ * PushNotificationMeta carries agent-formatted offline push notification
+ * metadata attached to event WireFrames so the Pure Relay Hub can dispatch
+ * offline push alerts without parsing domain-specific event payloads.
+ */
+export interface PushNotificationMeta {
+  title?: string;
+  body?: string;
+  path?: string;
+  notify?: boolean;
+}
+/**
+ * AgentCapabilities declares the RPC actions supported by an agent-server
+ * during WebSocket handshake so the Pure Relay Hub can validate action names
+ * and write-envelope requirements without hardcoding domain action tables.
+ */
+export interface AgentCapabilities {
+  read_actions?: string[];
+  write_actions?: string[];
+  action_timeouts?: { [key: string]: number /* int */};
+}
+
+//////////
 // source: skills_types.go
 
 export interface BundledSkillStatus {
@@ -3052,6 +3077,7 @@ export interface WireFrame {
   machine_id?: string;
   payload?: unknown;
   error?: RPCError;
+  notification?: PushNotificationMeta;
 }
 export interface AuthChallenge {
   nonce: string;
@@ -3068,6 +3094,7 @@ export interface AuthResponse {
   os?: string;
   arch?: string;
   mode?: string;
+  capabilities?: AgentCapabilities;
 }
 export interface SignedWriteEnvelope {
   req_id: string;
