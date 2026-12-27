@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useId } from "react";
 import { ArrowUp, AtSign, History, ImagePlus, Loader2, RotateCcw, Slash } from "lucide-react";
 import type {
   FileTreeEntry,
@@ -41,6 +41,14 @@ import type {
 } from "../../utils/promptQueue.js";
 import type { ActiveSlashTrigger } from "../../utils/slashCommand.js";
 import type { computeStallState } from "../../utils/stallDetection.js";
+
+function useSafeSessionImageInputId(): string {
+  try {
+    return `hydra-session-image-input-${useId()}`;
+  } catch {
+    return "hydra-session-image-input-fallback";
+  }
+}
 
 export interface SessionChatComposerDockProps {
   client: HydraClient;
@@ -222,6 +230,15 @@ export function SessionChatComposerDock({
   onSubmit,
 }: SessionChatComposerDockProps) {
   const { t } = useTranslation();
+
+  const imageInputId = useSafeSessionImageInputId();
+  const imageAttachDisabled =
+    !supportsImages ||
+    attachmentsDisabled ||
+    sending ||
+    processingImages ||
+    pendingInteractions.length > 0 ||
+    attachedImages.length >= MAX_PROMPT_IMAGES;
 
   return (
     <div
@@ -406,11 +423,15 @@ export function SessionChatComposerDock({
         />
 
         <input
+          id={imageInputId}
           ref={imageInputRef}
           type="file"
           accept={ALLOWED_IMAGE_MIMES.join(",")}
           multiple
-          className="hidden"
+          disabled={imageAttachDisabled}
+          aria-hidden="true"
+          tabIndex={-1}
+          className="sr-only"
           onChange={(e) => {
             if (e.target.files && e.target.files.length > 0) {
               onAddImageFiles(e.target.files);
@@ -482,26 +503,33 @@ export function SessionChatComposerDock({
             }
             side="top"
           >
-            <button
-              type="button"
-              disabled={
-                !supportsImages ||
-                attachmentsDisabled ||
-                sending ||
-                processingImages ||
-                pendingInteractions.length > 0 ||
-                attachedImages.length >= MAX_PROMPT_IMAGES
-              }
-              onClick={() => imageInputRef.current?.click()}
+            <label
+              htmlFor={imageAttachDisabled ? undefined : imageInputId}
+              role="button"
+              tabIndex={imageAttachDisabled ? -1 : 0}
+              aria-disabled={imageAttachDisabled || undefined}
               aria-label={t("chat.view.attachImageAria")}
-              className="h-11 w-8 sm:w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface hover:bg-hover text-fg-muted hover:text-fg disabled:opacity-40 transition"
+              onClick={(e) => {
+                if (imageAttachDisabled) e.preventDefault();
+              }}
+              onKeyDown={(e) => {
+                if (!imageAttachDisabled && (e.key === "Enter" || e.key === " ")) {
+                  e.preventDefault();
+                  imageInputRef.current?.click();
+                }
+              }}
+              className={`h-11 w-8 sm:w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface text-fg-muted transition ${
+                imageAttachDisabled
+                  ? "opacity-40 cursor-not-allowed"
+                  : "cursor-pointer hover:bg-hover hover:text-fg"
+              }`}
             >
               {processingImages ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
               ) : (
                 <ImagePlus className="h-4 w-4" />
               )}
-            </button>
+            </label>
           </Tooltip>
           <Tooltip
             content={

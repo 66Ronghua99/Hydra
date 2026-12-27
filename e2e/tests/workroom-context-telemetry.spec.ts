@@ -241,6 +241,9 @@ test.describe("Workroom Context Telemetry & Auto-Rotate Setting", () => {
     await expect(mobileCoworkersTab).toBeVisible({ timeout: 5_000 });
     await mobileCoworkersTab.click();
     await expect(page.getByTestId("coworkers-view")).toBeVisible({ timeout: 5_000 });
+    const mobileList = page.getByTestId("mobile-workrooms-list");
+    await expect(mobileList).toBeVisible({ timeout: 10_000 });
+    await mobileList.getByText("Context Telemetry E2E").first().click();
     const mobileRightRailBtn = page.getByTestId("toggle-right-rail-btn");
     await expect(mobileRightRailBtn).toBeVisible({ timeout: 10_000 });
     await mobileRightRailBtn.click();

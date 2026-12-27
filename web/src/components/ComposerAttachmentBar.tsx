@@ -11,6 +11,7 @@ interface Props {
   images: ComposerImageDraft[];
   files: ComposerFileDraft[];
   disabled?: boolean;
+  compact?: boolean;
   onRemoveImage: (id: string) => void;
   onRemoveFile: (id: string) => void;
 }
@@ -19,6 +20,7 @@ export function ComposerAttachmentBar({
   images,
   files,
   disabled = false,
+  compact = false,
   onRemoveImage,
   onRemoveFile,
 }: Props) {
@@ -27,30 +29,45 @@ export function ComposerAttachmentBar({
 
   return (
     <div
-      className="flex flex-wrap items-center gap-2 px-0.5 pb-1"
+      data-testid="composer-attachment-bar"
+      className={
+        compact
+          ? "flex flex-nowrap items-center gap-1.5 overflow-x-auto px-0.5 py-0.5"
+          : "flex flex-wrap items-center gap-2 px-0.5 pb-1"
+      }
       aria-label={t("chat.attachments.aria")}
     >
       {images.map((img) => (
         <div
           key={img.id}
-          className="group relative flex items-center gap-2 rounded-lg border border-line bg-elevated p-1 pr-6 max-w-[200px]"
+          className={`group relative flex items-center gap-1.5 rounded-lg border border-line bg-elevated shrink-0 ${
+            compact ? "p-0.5 pr-5 max-w-[140px]" : "gap-2 p-1 pr-6 max-w-[200px]"
+          }`}
         >
           {img.previewUrl ? (
             <img
               src={img.previewUrl}
               alt={img.name}
-              className="h-10 w-10 rounded-md object-cover border border-line-subtle shrink-0 bg-surface-subtle"
+              className={`rounded-md object-cover border border-line-subtle shrink-0 bg-surface-subtle ${
+                compact ? "h-7 w-7" : "h-10 w-10"
+              }`}
             />
           ) : (
-            <div className="h-10 w-10 rounded-md bg-hover shrink-0" />
+            <div
+              className={`rounded-md bg-hover shrink-0 ${
+                compact ? "h-7 w-7" : "h-10 w-10"
+              }`}
+            />
           )}
           <div className="min-w-0 leading-tight">
-            <div className="truncate text-[11px] text-fg" title={img.name}>
+            <div className="truncate text-[10.5px] text-fg" title={img.name}>
               {img.name}
             </div>
-            <div className="text-[10px] text-fg-muted tabular-nums">
-              {formatAttachmentBytes(img.sizeBytes)}
-            </div>
+            {!compact && (
+              <div className="text-[10px] text-fg-muted tabular-nums">
+                {formatAttachmentBytes(img.sizeBytes)}
+              </div>
+            )}
           </div>
           <button
             type="button"

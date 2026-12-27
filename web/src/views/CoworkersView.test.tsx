@@ -679,17 +679,29 @@ describe("CoworkersView state helpers", () => {
   });
 
   it("disables room/member write controls when offline and enables Member View attachments appropriately when online", () => {
-    const expectDisabledTag = (html: string, tag: "button" | "input", attrFragment: string) => {
+    const expectDisabledTag = (
+      html: string,
+      tag: "button" | "input" | "label",
+      attrFragment: string
+    ) => {
       const re = new RegExp(`<${tag}\\b[^>]*${attrFragment}[^>]*>`, "g");
       const matches = html.match(re);
       expect(matches && matches.length > 0).toBe(true);
-      expect(matches!.every((m) => /\bdisabled=""/.test(m))).toBe(true);
+      expect(
+        matches!.every((m) => /\b(?:disabled=""|aria-disabled="true")/.test(m))
+      ).toBe(true);
     };
-    const expectEnabledTag = (html: string, tag: "button" | "input", attrFragment: string) => {
+    const expectEnabledTag = (
+      html: string,
+      tag: "button" | "input" | "label",
+      attrFragment: string
+    ) => {
       const re = new RegExp(`<${tag}\\b[^>]*${attrFragment}[^>]*>`, "g");
       const matches = html.match(re);
       expect(matches && matches.length > 0).toBe(true);
-      expect(matches!.every((m) => !/\bdisabled=""/.test(m))).toBe(true);
+      expect(
+        matches!.every((m) => !/\b(?:disabled=""|aria-disabled="true")/.test(m))
+      ).toBe(true);
     };
 
     // 1. Offline machine disables Resume, Archive, Settings, Abort, Refresh Context, and composer controls
@@ -714,7 +726,7 @@ describe("CoworkersView state helpers", () => {
     expectDisabledTag(offlineMemberHtml, "button", 'data-testid="member-view-abort-btn"');
     expectDisabledTag(offlineMemberHtml, "button", 'data-testid="member-view-refresh-btn"');
     expectDisabledTag(offlineMemberHtml, "button", 'aria-label="Slash commands and skills"');
-    expectDisabledTag(offlineMemberHtml, "button", 'aria-label="Attach image"');
+    expectDisabledTag(offlineMemberHtml, "label", 'aria-label="Attach image"');
     expectDisabledTag(offlineMemberHtml, "button", 'aria-label="Attach project file"');
 
     // 2. Online Member View (with customSendSupportsAttachments=true & mounted workspace) enables Attach Image and Attach File buttons
@@ -733,7 +745,7 @@ describe("CoworkersView state helpers", () => {
         initialInspectedMemberId="staff-eng"
       />
     );
-    expectEnabledTag(onlineMemberHtml, "button", 'aria-label="Attach image"');
+    expectEnabledTag(onlineMemberHtml, "label", 'aria-label="Attach image"');
     expectEnabledTag(onlineMemberHtml, "button", 'aria-label="Attach project file"');
 
     // 2b. Online Member View in a 0-workspace workroom keeps Attach Image enabled but disables Attach File
@@ -757,7 +769,7 @@ describe("CoworkersView state helpers", () => {
         initialInspectedMemberId="staff-eng"
       />
     );
-    expectEnabledTag(onlineNoWsMemberHtml, "button", 'aria-label="Attach image"');
+    expectEnabledTag(onlineNoWsMemberHtml, "label", 'aria-label="Attach image"');
     expectDisabledTag(onlineNoWsMemberHtml, "button", 'aria-label="Attach project file"');
 
     // 3. Offline member-wake form (when member has no session yet) disables input and send button

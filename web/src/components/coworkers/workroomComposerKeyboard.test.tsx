@@ -39,14 +39,22 @@ vi.mock("react", async (importOriginal) => {
   }) as unknown as typeof actual.useRef;
   const useCallback = ((fn: unknown) => fn) as unknown as typeof actual.useCallback;
   const useMemo = ((fn: () => unknown) => fn()) as unknown as typeof actual.useMemo;
+  const useId = (() => {
+    const idx = hookState.cursor++;
+    if (idx >= hookState.slots.length) {
+      hookState.slots.push(`:r${idx}:`);
+    }
+    return hookState.slots[idx] as string;
+  }) as unknown as typeof actual.useId;
   const useEffect = (() => {}) as unknown as typeof actual.useEffect;
   return {
     ...actual,
-    default: { ...actual, useState, useRef, useCallback, useMemo, useEffect },
+    default: { ...actual, useState, useRef, useCallback, useMemo, useId, useEffect },
     useState,
     useRef,
     useCallback,
     useMemo,
+    useId,
     useEffect,
   };
 });

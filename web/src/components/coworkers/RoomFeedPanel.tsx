@@ -51,6 +51,7 @@ import { useTabVisibility } from "../../workbench/tabVisibilityContext.js";
 import { RoomFeedMessageCard } from "./RoomFeedMessageCard.js";
 import { RoomFeedComposer } from "./RoomFeedComposer.js";
 import { WorkroomRosterToast } from "./WorkroomRosterToast.js";
+import { useIsMobile } from "../mobile/useIsMobile.js";
 import {
   formatRosterDeltaCounts,
   getOutOfSyncLinkedGroups,
@@ -69,6 +70,7 @@ export interface RoomFeedPanelProps {
   hasMore?: boolean;
   loadingMore?: boolean;
   writesDisabled?: boolean;
+  isMobileImmersive?: boolean;
   onLoadMore?: () => void;
   onCollapseHistory?: () => void;
   onMessagePosted?: (resp: PostWorkroomMessageResponse) => void;
@@ -220,6 +222,7 @@ interface RoomFeedComposerContainerProps {
   primaryPath: string;
   isArchived: boolean;
   writesDisabled: boolean;
+  isMobile: boolean;
   t: TranslateFn;
   markPendingOwnSendScroll: () => void;
   onMessagePosted?: (resp: PostWorkroomMessageResponse) => void;
@@ -240,6 +243,7 @@ function RoomFeedComposerContainer({
   primaryPath,
   isArchived,
   writesDisabled,
+  isMobile,
   t,
   markPendingOwnSendScroll,
   onMessagePosted,
@@ -611,6 +615,7 @@ function RoomFeedComposerContainer({
       composerKeyboard={composerKeyboard}
       imageInputRef={imageInputRef}
       textareaRef={textareaRef}
+      isMobile={isMobile}
       t={t}
       onDraftBodyChange={setDraftBody}
       onClearQuote={() => setQuotedMsg(null)}
@@ -642,6 +647,7 @@ function RoomFeedPanelInner({
   hasMore = false,
   loadingMore = false,
   writesDisabled = false,
+  isMobileImmersive = false,
   onLoadMore,
   onCollapseHistory,
   onMessagePosted,
@@ -651,6 +657,8 @@ function RoomFeedPanelInner({
   onRequestUnlock,
 }: RoomFeedPanelProps) {
   const { t, locale } = useTranslation();
+  const isMobileViewport = useIsMobile();
+  const isMobile = isMobileImmersive || isMobileViewport;
   const [expandedRefreshes, setExpandedRefreshes] = useState<Record<number, boolean>>({});
   const isTabVisible = useTabVisibility();
   const [bannerBusy, setBannerBusy] = useState<WorkroomBannerActionKind | null>(null);
@@ -891,7 +899,11 @@ function RoomFeedPanelInner({
   const outOfSyncGroups = useMemo(() => getOutOfSyncLinkedGroups(workroom), [workroom]);
 
   return (
-    <div className="flex flex-col h-full min-h-0 bg-canvas rounded-2xl border border-line overflow-hidden">
+    <div
+      className={`flex flex-col h-full min-h-0 bg-canvas overflow-hidden ${
+        isMobileImmersive ? "" : "rounded-2xl border border-line"
+      }`}
+    >
       <RoomFeedBanners
         workroom={workroom}
         showActionBanner={showActionBanner}
@@ -899,6 +911,7 @@ function RoomFeedPanelInner({
         writesDisabled={writesDisabled}
         bannerBusy={bannerBusy}
         bannerError={bannerError}
+        isMobile={isMobile}
         t={t}
         onBannerAction={onBannerActionStable}
         onDismissBannerError={handleDismissBannerError}
@@ -980,7 +993,9 @@ function RoomFeedPanelInner({
           onWheel={handleUserScrollInterrupt}
           onTouchStart={handleUserScrollInterrupt}
           onTouchMove={handleUserScrollInterrupt}
-          className="flex-1 overflow-y-auto p-4 pb-14 flex flex-col gap-3 min-h-0"
+          className={`flex-1 overflow-y-auto flex flex-col min-h-0 ${
+            isMobile ? "p-2.5 pb-12 gap-2.5" : "p-4 pb-14 gap-3"
+          }`}
         >
           {/* Non-sticky top history controls: Load older / Earlier epoch bar / Collapse history */}
           {(hasMore || showEarlierEpochBar || (historyExpanded && feedEpochMsgId > 0 && onCollapseHistory)) && (
@@ -1144,7 +1159,11 @@ function RoomFeedPanelInner({
 
         {/* Floating @owner Jump Navigation & Jump-to-Latest Pill Bar */}
         {(ownerMessageIds.length > 0 || showJumpBottom) && (
-          <div className="pointer-events-none absolute inset-x-3 bottom-3 z-10 flex items-center justify-end gap-2">
+          <div
+            className={`pointer-events-none absolute z-10 flex items-center justify-end gap-2 ${
+              isMobile ? "inset-x-2 bottom-2" : "inset-x-3 bottom-3"
+            }`}
+          >
             {ownerMessageIds.length > 0 && (
               <div
                 data-testid="owner-jump-nav"
@@ -1209,6 +1228,7 @@ function RoomFeedPanelInner({
         primaryPath={primaryPath}
         isArchived={isArchived}
         writesDisabled={writesDisabled}
+        isMobile={isMobile}
         t={t}
         markPendingOwnSendScroll={markPendingOwnSendScroll}
         onMessagePosted={onMessagePosted}

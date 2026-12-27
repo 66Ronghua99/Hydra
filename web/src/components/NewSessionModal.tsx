@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { AtSign, FolderOpen, ImagePlus, Loader2, Slash, X } from "lucide-react";
 import type {
   HydraClient,
@@ -267,7 +267,10 @@ export function NewSessionModal({
   const nativeSupported = catalog ? catalog.native_supported : true;
   const supportsImages =
     nativeSupported && (catalog?.prompt_capabilities ? catalog.prompt_capabilities.image : true);
+  const imageInputId = `hydra-new-session-image-input-${useId()}`;
   const supportsFiles = nativeSupported && isAbsolutePath(projectPath);
+  const imageAttachDisabled =
+    !supportsImages || busy || processingImages || attachedImages.length >= MAX_PROMPT_IMAGES;
 
   useEffect(() => {
     if (!supportsImages && attachedImagesRef.current.length > 0) {
@@ -655,11 +658,15 @@ export function NewSessionModal({
                 </span>
                 <div className="flex items-center gap-1">
                   <input
+                    id={imageInputId}
                     ref={imageInputRef}
                     type="file"
                     accept={ALLOWED_IMAGE_MIMES.join(",")}
                     multiple
-                    className="hidden"
+                    disabled={imageAttachDisabled}
+                    aria-hidden="true"
+                    tabIndex={-1}
+                    className="sr-only"
                     onChange={(e) => {
                       if (e.target.files && e.target.files.length > 0) {
                         void addImageFiles(e.target.files);
@@ -703,20 +710,30 @@ export function NewSessionModal({
                     <Slash className="h-3 w-3" />
                     <span>{t("newSession.cmdLabel")}</span>
                   </button>
-                  <button
-                    type="button"
-                    disabled={
-                      !supportsImages ||
-                      busy ||
-                      processingImages ||
-                      attachedImages.length >= MAX_PROMPT_IMAGES
-                    }
-                    onClick={() => imageInputRef.current?.click()}
+                  <label
+                    htmlFor={imageAttachDisabled ? undefined : imageInputId}
+                    role="button"
+                    tabIndex={imageAttachDisabled ? -1 : 0}
+                    aria-disabled={imageAttachDisabled || undefined}
+                    onClick={(e) => {
+                      if (imageAttachDisabled) e.preventDefault();
+                    }}
+                    onKeyDown={(e) => {
+                      if (imageAttachDisabled) return;
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        imageInputRef.current?.click();
+                      }
+                    }}
                     title={t("newSession.attachImageTitle", {
                       count: attachedImages.length,
                       max: MAX_PROMPT_IMAGES,
                     })}
-                    className="inline-flex items-center gap-1 rounded-md border border-line bg-surface-subtle hover:bg-hover px-2 py-0.5 text-[11px] text-fg-secondary hover:text-fg disabled:opacity-40 transition"
+                    className={`inline-flex items-center gap-1 rounded-md border border-line bg-surface-subtle px-2 py-0.5 text-[11px] text-fg-secondary transition ${
+                      imageAttachDisabled
+                        ? "opacity-40 cursor-not-allowed"
+                        : "cursor-pointer hover:bg-hover hover:text-fg"
+                    }`}
                   >
                     {processingImages ? (
                       <Loader2 className="h-3 w-3 animate-spin" />
@@ -724,7 +741,7 @@ export function NewSessionModal({
                       <ImagePlus className="h-3 w-3" />
                     )}
                     <span>{t("newSession.imageLabel")}</span>
-                  </button>
+                  </label>
                   <button
                     type="button"
                     disabled={!supportsFiles || busy || attachedFiles.length >= MAX_PROMPT_FILES}
