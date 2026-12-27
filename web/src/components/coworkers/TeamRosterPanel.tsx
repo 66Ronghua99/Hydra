@@ -20,6 +20,7 @@ import {
   Share2,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Upload,
   Users,
@@ -35,6 +36,8 @@ import type {
   MachineInfo,
 } from "@hydra/protocol";
 import { DirectoryPicker } from "../DirectoryPicker.js";
+import { MobileBottomSheet } from "../mobile/MobileBottomSheet.js";
+import { useIsCompactMobile } from "../mobile/useIsMobile.js";
 import { TeamRosterGroupsTab } from "./TeamRosterGroupsTab.js";
 import { normalizeDirPath, pathBaseName } from "../../utils/pathUtils.js";
 import {
@@ -140,6 +143,9 @@ export interface TeamRosterPanelProps {
   selectedCoworkerKey?: string | null;
   writesDisabled?: boolean;
   writableOtherMachines?: ReadonlyArray<MachineInfo>;
+  hideHeaderRecruitButton?: boolean;
+  forceMobile?: boolean;
+  initialMobileFilterSheetOpen?: boolean;
   onSelectCoworker: (
     coworker: CoworkerSummary,
     opts?: { initialDoc?: "soul" | "memory" | "skills" | "setup" }
@@ -178,6 +184,9 @@ export function TeamRosterPanel({
   selectedCoworkerKey,
   writesDisabled = false,
   writableOtherMachines = [],
+  hideHeaderRecruitButton = false,
+  forceMobile,
+  initialMobileFilterSheetOpen = false,
   onSelectCoworker,
   onRecruitClick,
   onCreateGroupClick,
@@ -193,7 +202,11 @@ export function TeamRosterPanel({
   onRetryDraftJob,
 }: TeamRosterPanelProps) {
   const { t, locale } = useTranslation();
+  const detectedCompactMobile = useIsCompactMobile();
+  const isMobile = forceMobile ?? detectedCompactMobile;
   const [rosterTab, setRosterTab] = useState<TeamRosterSectionTab>(initialRosterTab);
+  const [mobileFilterOpen, setMobileFilterOpen] = useState(initialMobileFilterSheetOpen);
+  const prevMachineIdRef = useRef<string | undefined>(machineId);
   const [scopeFilter, setScopeFilter] = useState<RosterScopeFilter>("all");
   const [selectedProjectScope, setSelectedProjectScope] = useState<string>("");
   const [scanPickerOpen, setScanPickerOpen] = useState(false);
@@ -214,8 +227,16 @@ export function TeamRosterPanel({
   useEffect(() => {
     if (!isTabVisible) {
       setPushMenuOpen(false);
+      setMobileFilterOpen(false);
     }
   }, [isTabVisible]);
+
+  useEffect(() => {
+    if (prevMachineIdRef.current !== machineId) {
+      prevMachineIdRef.current = machineId;
+      setMobileFilterOpen(false);
+    }
+  }, [machineId]);
 
   useEffect(() => {
     if (!pushMenuOpen || !isTabVisible || typeof document === "undefined") return;
@@ -420,12 +441,116 @@ export function TeamRosterPanel({
   const effectiveRosterTab: TeamRosterSectionTab =
     groupsSupported ? rosterTab : "coworkers";
 
+  const mobileActiveFilterCount =
+    (scopeFilter !== "all" ? 1 : 0) +
+    (scopeFilter === "repo" && selectedProjectScope ? 1 : 0) +
+    (selectMode ? 1 : 0);
+
   return (
     <section
       aria-label={t("roster.title")}
-      className="flex flex-col gap-3 rounded-2xl border border-line bg-surface p-4"
+      className={
+        isMobile
+          ? "flex-1 min-h-0 flex flex-col bg-canvas overflow-hidden"
+          : "flex flex-col gap-3 rounded-2xl border border-line bg-surface p-4"
+      }
     >
       {/* Header */}
+      {isMobile ? (
+        <div
+          data-testid="mobile-roster-toolbar"
+          className="h-11 shrink-0 border-b border-line-subtle bg-surface-subtle px-2.5 flex items-center gap-1.5 min-w-0"
+        >
+          {groupsSupported && (
+            <div
+              role="tablist"
+              aria-label={t("groups.rosterTabsAria")}
+              className="inline-flex items-center rounded-lg border border-line-subtle bg-canvas p-0.5 shrink-0"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={effectiveRosterTab === "coworkers"}
+                data-testid="roster-tab-coworkers"
+                onClick={() => setRosterTab("coworkers")}
+                className={`rounded-md px-2 py-1 text-[11px] font-medium whitespace-nowrap transition ${
+                  effectiveRosterTab === "coworkers"
+                    ? "bg-surface text-fg shadow-xs"
+                    : "text-fg-muted hover:text-fg"
+                }`}
+              >
+                {t("groups.tabCoworkers", { count: coworkers.length })}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={effectiveRosterTab === "groups"}
+                data-testid="roster-tab-groups"
+                onClick={() => {
+                  setSelectMode(false);
+                  setRosterTab("groups");
+                }}
+                className={`rounded-md px-2 py-1 text-[11px] font-medium whitespace-nowrap transition ${
+                  effectiveRosterTab === "groups"
+                    ? "bg-surface text-fg shadow-xs"
+                    : "text-fg-muted hover:text-fg"
+                }`}
+              >
+                {t("groups.tabGroups", { count: groups.length })}
+              </button>
+            </div>
+          )}
+
+          {effectiveRosterTab === "groups" ? (
+            <div className="flex-1 flex items-center justify-end min-w-0">
+              {onCreateGroupClick && (
+                <button
+                  type="button"
+                  data-testid="btn-new-group"
+                  disabled={writesDisabled}
+                  onClick={onCreateGroupClick}
+                  className="h-7 inline-flex items-center gap-1 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-2.5 text-xs font-medium text-accent-fg transition shrink-0"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>{t("groups.newGroupBtn")}</span>
+                </button>
+              )}
+            </div>
+          ) : (
+            <>
+              <div className="relative flex-1 min-w-0">
+                <Search className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-fg-faint" />
+                <input
+                  type="text"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder={t("roster.filterPlaceholder")}
+                  aria-label={t("roster.filterAria")}
+                  className="h-8 w-full min-w-0 rounded-lg border border-line bg-input pl-7 pr-2 text-[16px] leading-none text-fg placeholder:text-xs placeholder:text-fg-faint focus:outline-none focus:border-accent-line"
+                />
+              </div>
+
+              <button
+                type="button"
+                data-testid="mobile-roster-filter-btn"
+                onClick={() => setMobileFilterOpen(true)}
+                className={`h-8 shrink-0 inline-flex items-center gap-1 rounded-lg border px-2 text-[11px] font-medium whitespace-nowrap transition ${
+                  mobileActiveFilterCount > 0
+                    ? "border-accent-line bg-accent-subtle text-accent-text"
+                    : "border-line bg-surface text-fg-secondary hover:bg-hover"
+                }`}
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  {mobileActiveFilterCount > 0
+                    ? t("mobile.roster.filterBtnCount", { count: mobileActiveFilterCount })
+                    : t("mobile.roster.filterBtn")}
+                </span>
+              </button>
+            </>
+          )}
+        </div>
+      ) : (
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2 min-w-0">
           <Users className="h-4 w-4 text-accent-text shrink-0" />
@@ -541,19 +666,28 @@ export function TeamRosterPanel({
                   <span>{t("transfer.rosterImportBtn")}</span>
                 </button>
               )}
-              <button
-                type="button"
-                disabled={writesDisabled}
-                onClick={() => onRecruitClick(effectiveDefaultRecruitScope || undefined)}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-3 py-1.5 text-xs font-medium text-accent-fg transition shrink-0"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                <span>{t("coworkers.recruitCoworker")}</span>
-              </button>
+              {!hideHeaderRecruitButton && (
+                <button
+                  type="button"
+                  data-testid="roster-header-recruit-btn"
+                  disabled={writesDisabled}
+                  onClick={() => onRecruitClick(effectiveDefaultRecruitScope || undefined)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-3 py-1.5 text-xs font-medium text-accent-fg transition shrink-0"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>{t("coworkers.recruitCoworker")}</span>
+                </button>
+              )}
             </>
           )}
         </div>
       </div>
+      )}
+
+      <div
+        data-testid="roster-list-scroll"
+        className={isMobile ? "flex-1 min-h-0 overflow-y-auto p-2.5 space-y-2.5" : "space-y-3"}
+      >
 
       {effectiveRosterTab === "groups" ? (
         <TeamRosterGroupsTab
@@ -715,7 +849,8 @@ export function TeamRosterPanel({
         </div>
       )}
 
-      {/* Filters */}
+      {/* Desktop Inline Filters (Mobile uses Filter Bottom Sheet) */}
+      {!isMobile && (
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="inline-flex items-center rounded-lg border border-line-subtle bg-surface-subtle p-0.5">
           {(
@@ -781,9 +916,10 @@ export function TeamRosterPanel({
           )}
         </div>
       </div>
+      )}
 
-      {/* Per-Project Sub-Filter Bar (only populated projects with coworker_count > 0) */}
-      {scopeFilter === "repo" && populatedProjectScopes.length > 0 && (
+      {/* Per-Project Sub-Filter Bar (Desktop inline; Mobile shows inside Filter Bottom Sheet) */}
+      {!isMobile && scopeFilter === "repo" && populatedProjectScopes.length > 0 && (
         <div
           data-testid="roster-project-filter-bar"
           className="flex flex-wrap items-center gap-1.5"
@@ -1263,6 +1399,177 @@ export function TeamRosterPanel({
         </div>
       )}
         </>
+      )}
+      </div>
+
+      {/* Mobile Filter & Actions Bottom Sheet */}
+      {isMobile && (
+        <MobileBottomSheet
+          open={mobileFilterOpen && isTabVisible}
+          title={t("mobile.roster.filterSheetTitle")}
+          closeAriaLabel={t("common.close")}
+          testId="mobile-roster-filter-sheet"
+          onClose={() => setMobileFilterOpen(false)}
+          headerExtra={
+            mobileActiveFilterCount > 0 ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setScopeFilter("all");
+                  setSelectedProjectScope("");
+                  if (selectMode) exitSelectMode();
+                }}
+                className="text-xs font-medium text-accent-text hover:underline"
+              >
+                {t("mobile.roster.resetFilters")}
+              </button>
+            ) : undefined
+          }
+        >
+          <div className="space-y-4">
+            {/* Scope Filter */}
+            <section className="space-y-1.5">
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-fg-muted px-0.5">
+                {t("mobile.roster.scopeSection")}
+              </div>
+              <div className="grid grid-cols-3 gap-1.5">
+                {(
+                  [
+                    { id: "all", label: t("roster.scopeAll") },
+                    { id: "global", label: t("roster.scopeGlobal") },
+                    { id: "repo", label: t("roster.scopeRepo") },
+                  ] as const
+                ).map((tab) => {
+                  const active = scopeFilter === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      data-testid={`roster-scope-tab-${tab.id}`}
+                      onClick={() => {
+                        setScopeFilter(tab.id);
+                        if (tab.id !== "repo") {
+                          setSelectedProjectScope("");
+                        }
+                      }}
+                      className={`min-h-[38px] rounded-xl border px-2.5 py-1.5 text-xs font-medium transition ${
+                        active
+                          ? "border-accent-line bg-accent-subtle text-accent-text"
+                          : "border-line bg-surface-subtle text-fg-secondary hover:bg-hover"
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+
+            {/* Per-Project Sub-Filter */}
+            {scopeFilter === "repo" && populatedProjectScopes.length > 0 && (
+              <section className="space-y-1.5">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-fg-muted px-0.5">
+                  {t("mobile.roster.projectSection")}
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="roster-project-chip-all"
+                    onClick={() => setSelectedProjectScope("")}
+                    className={`min-h-[34px] inline-flex items-center gap-1 rounded-full border px-3 py-1 text-xs font-medium transition ${
+                      !selectedProjectScope
+                        ? "border-accent-line bg-accent-subtle text-accent-text"
+                        : "border-line bg-surface-subtle text-fg-muted"
+                    }`}
+                  >
+                    <span>{t("roster.allProjects")}</span>
+                  </button>
+                  {populatedProjectScopes.map((proj) => {
+                    const active = selectedProjectScope === proj.scope_root;
+                    return (
+                      <button
+                        key={proj.scope_root}
+                        type="button"
+                        data-testid={`roster-project-chip-${proj.name}`}
+                        onClick={() => setSelectedProjectScope(proj.scope_root)}
+                        className={`min-h-[34px] inline-flex items-center gap-1 rounded-full border px-3 py-1 text-xs font-medium transition max-w-full ${
+                          active
+                            ? "border-accent-line bg-accent-subtle text-accent-text"
+                            : "border-line bg-surface-subtle text-fg-secondary"
+                        }`}
+                      >
+                        <FolderGit2 className="h-3.5 w-3.5 shrink-0" />
+                        <span className="truncate">{proj.name}</span>
+                        <span className="text-[10px] opacity-80 tabular-nums">
+                          ({proj.coworker_count})
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
+
+            {/* Quick Actions */}
+            <section className="space-y-1.5">
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-fg-muted px-0.5">
+                {t("mobile.roster.actionsSection")}
+              </div>
+              <div className="space-y-1.5">
+                {client && machineId && onScanProjectScope && (
+                  <button
+                    type="button"
+                    data-testid="roster-scan-project-btn"
+                    disabled={scanningProject}
+                    onClick={() => {
+                      setMobileFilterOpen(false);
+                      setScanPickerOpen((o) => !o);
+                    }}
+                    className="w-full min-h-[44px] flex items-center gap-3 rounded-xl border border-line bg-surface-subtle hover:bg-hover disabled:opacity-45 px-3.5 py-2.5 text-left text-xs font-medium text-fg transition"
+                  >
+                    <FolderSearch className="h-4 w-4 text-accent-text shrink-0" />
+                    <span>{t("roster.scanProjectBtn")}</span>
+                  </button>
+                )}
+                {onOpenImport && (
+                  <button
+                    type="button"
+                    data-testid="roster-import-btn"
+                    disabled={writesDisabled}
+                    onClick={() => {
+                      setMobileFilterOpen(false);
+                      onOpenImport();
+                    }}
+                    className="w-full min-h-[44px] flex items-center gap-3 rounded-xl border border-line bg-surface-subtle hover:bg-hover disabled:opacity-45 px-3.5 py-2.5 text-left text-xs font-medium text-fg transition"
+                  >
+                    <Upload className="h-4 w-4 text-accent-text shrink-0" />
+                    <span>{t("transfer.rosterImportBtn")}</span>
+                  </button>
+                )}
+                {onExportCoworkers && coworkers.length > 0 && (
+                  <button
+                    type="button"
+                    data-testid="roster-export-sync-btn"
+                    onClick={() => {
+                      setMobileFilterOpen(false);
+                      if (selectMode) {
+                        exitSelectMode();
+                      } else {
+                        enterSelectMode();
+                      }
+                    }}
+                    className="w-full min-h-[44px] flex items-center gap-3 rounded-xl border border-line bg-surface-subtle hover:bg-hover px-3.5 py-2.5 text-left text-xs font-medium text-fg transition"
+                  >
+                    <Share2 className="h-4 w-4 text-accent-text shrink-0" />
+                    <span>
+                      {selectMode ? t("transfer.doneBtn") : t("transfer.rosterExportSyncBtn")}
+                    </span>
+                  </button>
+                )}
+              </div>
+            </section>
+          </div>
+        </MobileBottomSheet>
       )}
     </section>
   );

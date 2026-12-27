@@ -946,4 +946,13 @@ export const EN_COWORKERS = {
   "mobile.workroom.bannerDetailsTitle": "Workroom Status",
   "mobile.workroom.bannerViewSummary": "Details",
   "mobile.workroom.composerPlaceholder": "Message the room...",
+
+  // Mobile Phase 3: Roster List Compaction & Filter Sheet
+  "mobile.roster.filterBtn": "Filter",
+  "mobile.roster.filterBtnCount": "Filter ({{count}})",
+  "mobile.roster.filterSheetTitle": "Roster Filters & Actions",
+  "mobile.roster.scopeSection": "Scope",
+  "mobile.roster.projectSection": "Project",
+  "mobile.roster.actionsSection": "Actions",
+  "mobile.roster.resetFilters": "Reset",
 } as const;

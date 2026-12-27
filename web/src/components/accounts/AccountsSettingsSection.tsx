@@ -114,6 +114,7 @@ export interface AccountsSettingsSectionProps {
   initialSubtab?: AccountsSubTab;
   initialAPIKeys?: MachineAPIKeyItem[] | null;
   initialClaudeProfiles?: ListClaudeProfilesResponse | null;
+  compactMobileHeader?: boolean;
 }
 
 export function AccountsSettingsSection({
@@ -125,6 +126,7 @@ export function AccountsSettingsSection({
   initialSubtab = "oauth",
   initialAPIKeys = null,
   initialClaudeProfiles = null,
+  compactMobileHeader = false,
 }: AccountsSettingsSectionProps) {
   const { t, locale } = useTranslation();
   const [subTab, setSubTab] = useState<AccountsSubTab>(initialSubtab);
@@ -596,7 +598,8 @@ export function AccountsSettingsSection({
 
   return (
     <div className="flex-1 min-h-0 flex flex-col" data-testid="accounts-settings-section">
-      {/* Sub-header */}
+      {/* Sub-header (hidden in compact mobile detail mode where MobileTopBar carries machine name) */}
+      {!compactMobileHeader && (
       <div className="shrink-0 flex flex-wrap items-center justify-between gap-2.5 border-b border-line-subtle px-5 py-3 bg-surface-subtle">
         <div className="flex items-center gap-2.5 min-w-0">
           <span
@@ -664,13 +667,20 @@ export function AccountsSettingsSection({
           </div>
         )}
       </div>
+      )}
 
       {/* Subtab Bar: OAuth Accounts (default) | Official API Keys | Claude Providers */}
-      <div className="shrink-0 border-b border-line-subtle bg-surface px-5 py-2">
+      <div
+        className={`shrink-0 border-b border-line-subtle bg-surface ${
+          compactMobileHeader ? "px-3 py-1.5 overflow-x-auto no-scrollbar" : "px-5 py-2"
+        }`}
+      >
         <div
           role="tablist"
           aria-label={t("accounts.subtabs.aria")}
-          className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-line-subtle bg-surface-subtle p-1 max-w-full"
+          className={`inline-flex items-center gap-1 rounded-lg border border-line-subtle bg-surface-subtle p-1 ${
+            compactMobileHeader ? "flex-nowrap whitespace-nowrap" : "flex-wrap max-w-full"
+          }`}
         >
           <button
             type="button"
@@ -718,7 +728,12 @@ export function AccountsSettingsSection({
       </div>
 
       {/* Scrollable Body */}
-      <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-4">
+      <div
+        data-testid="accounts-settings-body"
+        className={`flex-1 min-h-0 overflow-y-auto space-y-4 ${
+          compactMobileHeader ? "px-3 py-3" : "px-5 py-4"
+        }`}
+      >
         {subTab === "api_keys" ? (
           <OfficialAPIKeysPanel
             client={client}

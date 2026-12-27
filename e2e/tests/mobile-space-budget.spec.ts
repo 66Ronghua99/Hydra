@@ -487,4 +487,175 @@ test.describe("Mobile Space Budget Gate (Phase 1 — 10-Member Stress Workroom +
 
     expect(pageErrors, `Unexpected page errors: ${pageErrors.join("; ")}`).toEqual([]);
   });
+
+  test("Phase 3 mobile budget @ 375×667: full-screen 2-level Settings (>=75% detail body, 0px overlay), 10-member Roster (>=65% list, single Recruit CTA), Tasks (>=68% list, Filter sheet), EN/zh-CN zero raw keys", async ({
+    page,
+    qaEnv,
+  }) => {
+    test.setTimeout(180_000);
+
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => {
+      pageErrors.push(err.message);
+    });
+
+    await loginAndUnlock(page, qaEnv);
+    await setMachineMode(page, "control");
+
+    // Ensure 10 coworkers exist for Roster stress verification
+    await openCoworkersView(page);
+    await page.getByTestId("coworkers-tab-roster").click();
+    for (let idx = 1; idx <= 10; idx += 1) {
+      const n = String(idx).padStart(2, "0");
+      await ensureStressCoworker(page, {
+        id: `sb-dev-${n}`,
+        name: `Stress Dev ${n}`,
+        title: idx === 1 ? "Lead Architect" : `Engineer ${n}`,
+      });
+    }
+
+    // Switch to iPhone SE 375×667 viewport
+    await page.setViewportSize({ width: 375, height: 667 });
+    await page.reload();
+
+    // =========================================================================
+    // 1. Mobile Settings @ 375×667: full-screen (top === 0, height === 667),
+    //    Index -> Detail (>= 75% / >= 500px body) -> Back to Index across 3 sections
+    // =========================================================================
+    await page.getByRole("button", { name: /^Settings$/i }).first().click();
+    const settingsDialog = page.getByRole("dialog", { name: /^Settings$/i });
+    const dialogBox = await mustBox(settingsDialog, "Settings dialog (375×667)");
+    const shellBox = await mustBox(
+      settingsDialog.getByTestId("settings-modal-shell"),
+      "Settings modal shell (375×667)"
+    );
+    expect(dialogBox.y, "Mobile Settings dialog must start at top=0").toBeLessThanOrEqual(0.5);
+    expect(dialogBox.height, "Mobile Settings dialog must fill full 667px height").toBeGreaterThanOrEqual(666);
+    expect(shellBox.y, "Mobile Settings shell must have 0px top black overlay").toBeLessThanOrEqual(0.5);
+    expect(shellBox.height, "Mobile Settings shell must fill full 667px height").toBeGreaterThanOrEqual(666);
+
+    const indexList = settingsDialog.getByTestId("mobile-settings-index");
+    await expect(indexList).toBeVisible();
+    await expectZeroHorizontalOverflow(page, "375×667 Mobile Settings Index (EN)");
+
+    const sectionChecks: Array<{ tabName: string; bodyTestId: string }> = [
+      { tabName: "Machine & Skills", bodyTestId: "machine-skills-body" },
+      { tabName: "Accounts", bodyTestId: "accounts-settings-body" },
+      { tabName: "System Updates", bodyTestId: "system-updates-body" },
+    ];
+
+    for (const check of sectionChecks) {
+      await indexList.getByRole("tab", { name: check.tabName }).click();
+      await expect(settingsDialog.getByTestId("mobile-settings-detail")).toBeVisible();
+      const bodyBox = await mustBox(
+        settingsDialog.getByTestId(check.bodyTestId),
+        `${check.tabName} detail body (375×667)`
+      );
+      expect(
+        bodyBox.height,
+        `${check.tabName} detail body (${bodyBox.height}px) must be >= 500px (>= 75% of 667)`
+      ).toBeGreaterThanOrEqual(500);
+      await expectZeroHorizontalOverflow(page, `375×667 Settings ${check.tabName} (EN)`);
+
+      await settingsDialog.getByTestId("mobile-settings-back-btn").click();
+      await expect(indexList).toBeVisible();
+    }
+
+    await settingsDialog.getByRole("button", { name: /Close settings/i }).click();
+    await expect(settingsDialog).toBeHidden();
+
+    // =========================================================================
+    // 2. Coworkers Roster (10-member stress @ 375×667):
+    //    scrollable list >= 65% (>= 433px), visible Recruit CTA strictly === 1
+    // =========================================================================
+    await openCoworkersView(page);
+    await page.getByTestId("coworkers-tab-roster").click();
+
+    const rosterScroll = page.getByTestId("roster-list-scroll");
+    const rosterScrollBox = await mustBox(rosterScroll, "roster-list-scroll (375×667)");
+    expect(
+      rosterScrollBox.height,
+      `375×667 Roster list height (${rosterScrollBox.height}px) must be >= 433px (>= 65%)`
+    ).toBeGreaterThanOrEqual(433);
+
+    // Strictly 1 visible Recruit CTA on screen (no duplicate purple buttons)
+    const visibleRecruitCount = await page
+      .locator("button:visible")
+      .filter({ hasText: /^Recruit( Coworker)?$|^招募(同事)?$/ })
+      .count();
+    expect(
+      visibleRecruitCount,
+      "Mobile Roster must render strictly 1 visible Recruit CTA button"
+    ).toBe(1);
+    await expect(page.getByTestId("roster-header-recruit-btn")).toHaveCount(0);
+
+    // Open & close Roster Filter BottomSheet
+    await page.getByTestId("mobile-roster-filter-btn").click();
+    const rosterFilterSheet = page.getByTestId("mobile-roster-filter-sheet");
+    await expect(rosterFilterSheet).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(rosterFilterSheet).toBeHidden();
+    await expectZeroHorizontalOverflow(page, "375×667 10-member Roster (EN)");
+
+    // =========================================================================
+    // 3. Tasks View @ 375×667: list scroll >= 68% (>= 453px), compact 2-row bar,
+    //    Filter BottomSheet, 0px horizontal overflow
+    // =========================================================================
+    await page.getByTestId("mobile-nav-tasks").click();
+    const tasksHeader = page.getByTestId("mobile-tasks-header");
+    const tasksHeaderBox = await mustBox(tasksHeader, "mobile-tasks-header (375×667)");
+    expect(
+      tasksHeaderBox.height,
+      `mobile-tasks-header height (${tasksHeaderBox.height}px) must stay compact <= 82px`
+    ).toBeLessThanOrEqual(82);
+
+    const tasksMainPane = page.getByTestId("tasks-main-pane");
+    const tasksPaneBox = await mustBox(tasksMainPane, "tasks-main-pane (375×667)");
+    expect(
+      tasksPaneBox.height,
+      `375×667 Tasks list height (${tasksPaneBox.height}px) must be >= 453px (>= 68%)`
+    ).toBeGreaterThanOrEqual(453);
+
+    await page.getByTestId("mobile-tasks-filter-btn").click();
+    const tasksFilterSheet = page.getByTestId("mobile-tasks-filter-sheet");
+    await expect(tasksFilterSheet).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(tasksFilterSheet).toBeHidden();
+    await expectZeroHorizontalOverflow(page, "375×667 Tasks View (EN)");
+
+    // =========================================================================
+    // 4. Bilingual EN & zh-CN zero raw keys + 0 pageerror
+    // =========================================================================
+    const bodyTextEn = await page.locator("body").innerText();
+    expect(bodyTextEn).not.toContain("tasks.mobile.");
+    expect(bodyTextEn).not.toContain("mobile.roster.");
+    expect(bodyTextEn).not.toContain("settings.mobileSummary.");
+
+    await page.evaluate(() => {
+      window.localStorage.setItem("hydra.locale", "zh-CN");
+    });
+    await page.reload();
+    await page.getByRole("button", { name: /^设置$/ }).first().click();
+    const zhSettings = page.getByRole("dialog", { name: /^设置$/ });
+    await expect(zhSettings.getByTestId("mobile-settings-index")).toBeVisible();
+    const zhSettingsText = await zhSettings.innerText();
+    expect(zhSettingsText).not.toContain("settings.mobileSummary.");
+    await expectZeroHorizontalOverflow(page, "375×667 Mobile Settings Index (zh-CN)");
+    await zhSettings.getByRole("button", { name: /关闭设置/i }).click();
+
+    await page.getByTestId("mobile-nav-tasks").click();
+    await expect(page.getByTestId("mobile-tasks-header")).toBeVisible();
+    const zhTasksText = await page.locator("body").innerText();
+    expect(zhTasksText).not.toContain("tasks.mobile.");
+    await expectZeroHorizontalOverflow(page, "375×667 Tasks View (zh-CN)");
+
+    await openCoworkersView(page);
+    await page.getByTestId("coworkers-tab-roster").click();
+    await expect(page.getByTestId("mobile-roster-toolbar")).toBeVisible();
+    const zhRosterText = await page.locator("body").innerText();
+    expect(zhRosterText).not.toContain("mobile.roster.");
+    await expectZeroHorizontalOverflow(page, "375×667 Roster View (zh-CN)");
+
+    expect(pageErrors, `Unexpected page errors: ${pageErrors.join("; ")}`).toEqual([]);
+  });
 });

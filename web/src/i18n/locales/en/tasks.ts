@@ -555,4 +555,17 @@ export const EN_TASKS = {
   "tasks.aiDraft.preview.startFailed": "Failed to start AI draft.",
   "tasks.aiDraft.preview.cancelFailed": "Failed to cancel draft.",
   "tasks.aiDraft.preview.dismissFailed": "Failed to dismiss draft.",
+
+  // Mobile Phase 3: Compact Tasks Bar & Filter Sheet
+  "tasks.mobile.scopeAria": "Select task scope",
+  "tasks.mobile.filterBtn": "Filter",
+  "tasks.mobile.filterBtnCount": "Filter ({{count}})",
+  "tasks.mobile.filterSheetTitle": "Filters & View",
+  "tasks.mobile.summaryLine": "Run {{running}} · Queue {{queued}} · Needs You {{needsYou}}",
+  "tasks.mobile.sectionSubtab": "Section",
+  "tasks.mobile.sectionStatus": "Status",
+  "tasks.mobile.sectionPipeline": "Bot Pipeline",
+  "tasks.mobile.sectionView": "View Mode",
+  "tasks.mobile.sectionActions": "Actions",
+  "tasks.mobile.resetFilters": "Reset",
 } as const;

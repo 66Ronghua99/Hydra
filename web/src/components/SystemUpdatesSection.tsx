@@ -63,6 +63,7 @@ export interface SystemUpdatesSectionProps {
   initialHubNetworkConfig?: NetworkAccelConfigView | null;
   initialMachineNetworkConfigs?: Record<string, NetworkAccelConfigView>;
   initialCodingCliStatus?: GetMachineCLIStatusResponse | null;
+  compactMobileHeader?: boolean;
 }
 
 interface ChannelState {
@@ -88,6 +89,7 @@ export function SystemUpdatesSection({
   initialHubNetworkConfig = null,
   initialMachineNetworkConfigs,
   initialCodingCliStatus = null,
+  compactMobileHeader = false,
 }: SystemUpdatesSectionProps) {
   const { t, locale } = useTranslation();
   const formatChannel = (ch: string) =>
@@ -433,7 +435,11 @@ export function SystemUpdatesSection({
   return (
     <div className="flex-1 min-h-0 flex flex-col">
       {/* Section Header + Channel Tabs */}
-      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-line-subtle px-5 py-3 bg-surface-subtle">
+      <div
+        className={`shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-line-subtle bg-surface-subtle ${
+          compactMobileHeader ? "px-3 py-1.5" : "px-5 py-3"
+        }`}
+      >
         <div className="inline-flex items-center rounded-lg border border-line bg-canvas p-0.5">
           {(["release", "dev"] as const).map((tab) => {
             const isRelease = tab === "release";
@@ -495,7 +501,12 @@ export function SystemUpdatesSection({
       </div>
 
       {/* Scrollable Body */}
-      <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-4">
+      <div
+        data-testid="system-updates-body"
+        className={`flex-1 min-h-0 overflow-y-auto space-y-4 ${
+          compactMobileHeader ? "px-3 py-3" : "px-5 py-4"
+        }`}
+      >
         {/* Current Fleet Banner */}
         {hubSummaryNode && (
           <div className="rounded-xl border border-line-subtle bg-surface-subtle px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">

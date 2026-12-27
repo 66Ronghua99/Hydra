@@ -124,6 +124,7 @@ export function App() {
   const [unlocked, setUnlocked] = useState(false);
   const [showUnlock, setShowUnlock] = useState(false);
   const [settingsModalSection, setSettingsModalSection] = useState<SettingsSection | null>(null);
+  const [settingsModalExplicit, setSettingsModalExplicit] = useState(false);
   const [releaseUpdateAvailable, setReleaseUpdateAvailable] = useState(false);
   const [skillsNeedsUpdateByMachine, setSkillsNeedsUpdateByMachine] = useState<
     Record<string, boolean>
@@ -264,6 +265,7 @@ export function App() {
     setUnlocked(false);
     setShowUnlock(false);
     setSettingsModalSection(null);
+    setSettingsModalExplicit(false);
     setReleaseUpdateAvailable(false);
     setEnrollModal(null);
     setNewSessionDefaults(null);
@@ -481,9 +483,11 @@ export function App() {
   const openSettings = useCallback(
     (section?: SettingsSection) => {
       if (section) {
+        setSettingsModalExplicit(true);
         setSettingsModalSection(section);
         return;
       }
+      setSettingsModalExplicit(false);
       if (releaseUpdateAvailable && (!activeMachine || !activeMachineSkillsNeedsUpdate)) {
         setSettingsModalSection("system_updates");
         return;
@@ -647,6 +651,7 @@ export function App() {
 
   const handleGuideOpenSettingsSkills = useCallback(() => {
     finishOrSkipGuide();
+    setSettingsModalExplicit(true);
     setSettingsModalSection("machine_skills");
   }, [finishOrSkipGuide]);
 
@@ -966,6 +971,7 @@ export function App() {
             activeMachine={activeMachine}
             sessions={allSessions}
             initialSection={settingsModalSection}
+            initialMobileView={settingsModalExplicit ? "detail" : "index"}
             skillsNeedsUpdate={activeMachineSkillsNeedsUpdate}
             releaseUpdateAvailable={releaseUpdateAvailable}
             onToggleMode={(id, mode) => void toggleMachineMode(id, mode)}

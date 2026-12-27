@@ -83,6 +83,7 @@ export interface MachineSkillsSectionProps {
   initialConfirmRevokeId?: string | null;
   initialRevokeError?: string;
   restartTimeoutMs?: number;
+  compactMobileHeader?: boolean;
 }
 
 export function MachineSkillsSection({
@@ -107,6 +108,7 @@ export function MachineSkillsSection({
   initialConfirmRevokeId = null,
   initialRevokeError = "",
   restartTimeoutMs = 45_000,
+  compactMobileHeader = false,
 }: MachineSkillsSectionProps) {
   const { t } = useTranslation();
   const [subTab, setSubTab] = useState<MachineSkillsSubTab>(initialSubTab);
@@ -286,7 +288,8 @@ export function MachineSkillsSection({
 
   return (
     <div className="flex-1 min-h-0 flex flex-col">
-      {/* Section sub-header */}
+      {/* Section sub-header (hidden in compact mobile detail mode where MobileTopBar carries machine name) */}
+      {!compactMobileHeader && (
       <div className="shrink-0 flex items-center justify-between gap-3 border-b border-line-subtle px-5 py-3 bg-surface-subtle">
         <div className="flex items-center gap-2.5 min-w-0">
           <span
@@ -343,13 +346,18 @@ export function MachineSkillsSection({
           </button>
         )}
       </div>
+      )}
 
       {/* Segmented Sub-Tabs: General & Paths | CLI Engines | Skills */}
       <div
         role="tablist"
         aria-label={t("machineConfig.subtabsAria")}
         data-testid="machine-skills-subtabs"
-        className="shrink-0 flex flex-wrap items-center gap-1 border-b border-line-subtle bg-surface px-5 py-2"
+        className={`shrink-0 flex items-center gap-1 border-b border-line-subtle bg-surface ${
+          compactMobileHeader
+            ? "flex-nowrap overflow-x-auto no-scrollbar px-3 py-1.5"
+            : "flex-wrap px-5 py-2"
+        }`}
       >
         {(
           [
@@ -404,7 +412,12 @@ export function MachineSkillsSection({
       </div>
 
       {/* Scrollable Body */}
-      <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-4">
+      <div
+        data-testid="machine-skills-body"
+        className={`flex-1 min-h-0 overflow-y-auto space-y-4 ${
+          compactMobileHeader ? "px-3 py-3" : "px-5 py-4"
+        }`}
+      >
         {subTab === "general" && (
           <>
             {/* Machine Control & CLI Health */}

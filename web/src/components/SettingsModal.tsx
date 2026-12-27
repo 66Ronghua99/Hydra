@@ -1,5 +1,14 @@
 import React, { useEffect, useState } from "react";
-import { ArrowUpCircle, KeyRound, Palette, Server, Settings, Smartphone, X } from "lucide-react";
+import {
+  ArrowUpCircle,
+  ChevronRight,
+  KeyRound,
+  Palette,
+  Server,
+  Settings,
+  Smartphone,
+  X,
+} from "lucide-react";
 import type {
   HydraClient,
   FleetUpdateSnapshot,
@@ -22,6 +31,8 @@ import {
   AccountsSettingsSection,
   type AccountsSubTab,
 } from "./accounts/AccountsSettingsSection.js";
+import { MobileTopBar } from "./mobile/MobileTopBar.js";
+import { useIsCompactMobile } from "./mobile/useIsMobile.js";
 import { useTranslation } from "../i18n/index.js";
 
 export type SettingsSection =
@@ -38,6 +49,8 @@ export interface SettingsModalProps {
   activeMachine: MachineInfo | null;
   sessions: SessionSummary[];
   initialSection?: SettingsSection;
+  initialMobileView?: "index" | "detail";
+  forceMobile?: boolean;
   initialMachineSubTab?: MachineSkillsSubTab;
   initialAccountsSubtab?: AccountsSubTab;
   skillsNeedsUpdate?: boolean;
@@ -67,7 +80,9 @@ export function SettingsModal({
   machines,
   activeMachine,
   sessions,
-  initialSection = "machine_skills",
+  initialSection: initialSectionProp,
+  initialMobileView,
+  forceMobile,
   initialMachineSubTab,
   initialAccountsSubtab = "oauth",
   skillsNeedsUpdate = false,
@@ -91,7 +106,15 @@ export function SettingsModal({
   mobileHubOriginOverride,
 }: SettingsModalProps) {
   const { t } = useTranslation();
+  const initialSection: SettingsSection = initialSectionProp ?? "machine_skills";
+  const detectedCompactMobile = useIsCompactMobile();
+  const isMobile = forceMobile ?? detectedCompactMobile;
   const [section, setSection] = useState<SettingsSection>(initialSection);
+  const [mobileView, setMobileView] = useState<"index" | "detail">(() => {
+    if (!isMobile) return "detail";
+    if (initialMobileView) return initialMobileView;
+    return initialSectionProp ? "detail" : "index";
+  });
   const [machineSubTab, setMachineSubTab] = useState<MachineSkillsSubTab | undefined>(
     initialMachineSubTab
   );
@@ -100,11 +123,13 @@ export function SettingsModal({
   const handleOpenAccountsTab = (subtab?: AccountsSubTab) => {
     setAccountsSubtab(subtab ?? "oauth");
     setSection("accounts");
+    setMobileView("detail");
   };
 
   const handleOpenCLIEngines = () => {
     setMachineSubTab("clis");
     setSection("machine_skills");
+    setMobileView("detail");
   };
 
   useEffect(() => {
@@ -123,40 +148,52 @@ export function SettingsModal({
   const navItems: Array<{
     id: SettingsSection;
     label: string;
+    summary: string;
     icon: React.ReactNode;
     hasDot: boolean;
   }> = [
     {
       id: "appearance",
       label: t("settings.nav.appearance"),
+      summary: t("settings.mobileSummary.appearance"),
       icon: <Palette className="h-3.5 w-3.5 shrink-0" />,
       hasDot: false,
     },
     {
       id: "mobile_tailscale",
       label: t("settings.nav.mobileTailscale"),
+      summary: t("settings.mobileSummary.mobileTailscale"),
       icon: <Smartphone className="h-3.5 w-3.5 shrink-0" />,
       hasDot: false,
     },
     {
       id: "machine_skills",
       label: t("settings.nav.machineSkills"),
+      summary: activeMachine
+        ? `${activeMachine.name} · ${t("settings.mobileSummary.machineSkills")}`
+        : t("settings.mobileSummary.machineSkills"),
       icon: <Server className="h-3.5 w-3.5 shrink-0" />,
       hasDot: showSkillsDot,
     },
     {
       id: "accounts",
       label: t("settings.nav.accounts"),
+      summary: activeMachine
+        ? `${activeMachine.name} · ${t("settings.mobileSummary.accounts")}`
+        : t("settings.mobileSummary.accounts"),
       icon: <KeyRound className="h-3.5 w-3.5 shrink-0" />,
       hasDot: false,
     },
     {
       id: "system_updates",
       label: t("settings.nav.systemUpdates"),
+      summary: t("settings.mobileSummary.systemUpdates"),
       icon: <ArrowUpCircle className="h-3.5 w-3.5 shrink-0" />,
       hasDot: releaseUpdateAvailable,
     },
   ];
+
+  const activeNavItem = navItems.find((item) => item.id === section) ?? navItems[0]!;
 
   const sectionSubtitle =
     section === "appearance"
@@ -173,9 +210,70 @@ export function SettingsModal({
         : t("settings.subtitle.accounts")
       : t("settings.subtitle.systemUpdates");
 
+  const renderSectionContent = (compactMobileHeader: boolean) => {
+    if (section === "appearance") {
+      return <AppearanceSection />;
+    }
+    if (section === "mobile_tailscale") {
+      return <MobileTailscaleSection hubOriginOverride={mobileHubOriginOverride} />;
+    }
+    if (section === "machine_skills") {
+      return (
+        <MachineSkillsSection
+          client={client}
+          vault={vault}
+          machine={activeMachine}
+          machines={machines}
+          onToggleMode={onToggleMode}
+          onRequestUnlock={onRequestUnlock}
+          onStatusUpdated={onSkillsStatusUpdated}
+          onMachineRevoked={onMachineRevoked}
+          onOpenAccountsTab={handleOpenAccountsTab}
+          initialSubTab={machineSubTab}
+          initialStatus={initialSkillsStatus}
+          initialNetworkConfig={initialMachineNetworkConfig}
+          compactMobileHeader={compactMobileHeader}
+        />
+      );
+    }
+    if (section === "accounts") {
+      return (
+        <AccountsSettingsSection
+          client={client}
+          vault={vault}
+          machine={activeMachine}
+          onRequestUnlock={onRequestUnlock}
+          initialData={initialAccountsData}
+          initialSubtab={accountsSubtab}
+          compactMobileHeader={compactMobileHeader}
+        />
+      );
+    }
+    return (
+      <SystemUpdatesSection
+        client={client}
+        vault={vault}
+        machines={machines}
+        activeMachine={activeMachine}
+        sessions={sessions}
+        onRequestUnlock={onRequestUnlock}
+        onOpenCLIEngines={handleOpenCLIEngines}
+        onReleaseStatusChange={onReleaseStatusChange}
+        onFleetUpdated={onFleetUpdated}
+        initialTab={initialUpdatesTab}
+        initialReleaseData={initialReleaseData}
+        initialDevData={initialDevData}
+        initialRollout={initialRollout}
+        initialHubNetworkConfig={initialHubNetworkConfig}
+        initialMachineNetworkConfigs={initialMachineNetworkConfigs}
+        compactMobileHeader={compactMobileHeader}
+      />
+    );
+  };
+
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-overlay p-0 sm:p-4"
+      className="fixed inset-0 z-50 flex items-stretch sm:items-center justify-center bg-overlay p-0 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-label={t("settings.title")}
@@ -183,148 +281,171 @@ export function SettingsModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full sm:max-w-4xl h-[90dvh] sm:h-[82dvh] max-h-[760px] flex flex-col rounded-t-2xl sm:rounded-2xl border border-line bg-surface text-fg shadow-2xl overflow-hidden safe-pb">
-        {/* Top Modal Header */}
-        <div className="shrink-0 flex items-center justify-between gap-3 border-b border-line-subtle px-5 py-3.5 bg-surface-subtle">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <Settings className="h-4 w-4 text-accent-text shrink-0" />
-            <div className="min-w-0">
-              <h2 className="text-sm font-semibold tracking-tight text-fg truncate">
-                {t("settings.title")}
-              </h2>
-              <p className="text-[11px] text-fg-muted truncate">{sectionSubtitle}</p>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label={t("settings.closeAria")}
-            className="h-7 w-7 inline-flex items-center justify-center rounded-lg border border-line text-fg-muted hover:bg-hover hover:text-fg transition shrink-0"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
-
-        {/* Mobile Pill Section Switcher */}
-        <div
-          role="tablist"
-          aria-label={t("settings.sectionsAria")}
-          className="md:hidden shrink-0 flex items-center gap-1.5 border-b border-line-subtle bg-surface-subtle px-4 py-2 overflow-x-auto no-scrollbar"
-        >
-          {navItems.map((item) => {
-            const active = section === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                onClick={() => setSection(item.id)}
-                className={`relative flex-1 min-w-fit h-8 inline-flex items-center justify-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition ${
-                  active
-                    ? "border-accent-line bg-accent-subtle text-fg"
-                    : "border-line-subtle bg-surface text-fg-muted hover:text-fg-secondary"
-                }`}
+      <div
+        data-testid="settings-modal-shell"
+        className="w-full sm:max-w-4xl h-dvh sm:h-[82dvh] sm:max-h-[760px] flex flex-col rounded-none sm:rounded-2xl border-0 sm:border border-line bg-surface text-fg shadow-2xl overflow-hidden safe-pb"
+      >
+        {isMobile ? (
+          mobileView === "index" ? (
+            <>
+              <MobileTopBar
+                testId="mobile-settings-top-bar"
+                title={t("settings.title")}
+                rightActions={
+                  <button
+                    type="button"
+                    onClick={onClose}
+                    aria-label={t("settings.closeAria")}
+                    className="h-8 w-8 inline-flex items-center justify-center rounded-lg border border-line text-fg-muted hover:bg-hover hover:text-fg transition shrink-0"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                }
+              />
+              <div
+                data-testid="mobile-settings-index"
+                role="tablist"
+                aria-label={t("settings.sectionsAria")}
+                className="flex-1 min-h-0 overflow-y-auto px-3 py-3 space-y-2"
               >
-                {item.icon}
-                <span className="truncate">{item.label}</span>
-                {item.hasDot && (
-                  <span
-                    aria-hidden="true"
-                    className="h-1.5 w-1.5 rounded-full bg-warning-solid shrink-0"
-                  />
-                )}
+                {navItems.map((item) => {
+                  const active = section === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      aria-label={item.label}
+                      data-testid={`mobile-settings-row-${item.id}`}
+                      onClick={() => {
+                        setSection(item.id);
+                        setMobileView("detail");
+                      }}
+                      className="w-full min-h-[56px] flex items-center justify-between gap-3 rounded-xl border border-line-subtle bg-surface-subtle hover:bg-hover active:bg-active px-3.5 py-2.5 text-left transition"
+                    >
+                      <span className="h-9 w-9 rounded-lg border border-line bg-surface inline-flex items-center justify-center shrink-0 text-accent-text">
+                        {item.icon}
+                      </span>
+                      <span className="min-w-0 flex-1">
+                        <span className="block text-sm font-semibold text-fg truncate">
+                          {item.label}
+                        </span>
+                        <span className="block text-[11.5px] text-fg-muted truncate">
+                          {item.summary}
+                        </span>
+                      </span>
+                      <span className="flex items-center gap-1.5 shrink-0">
+                        {item.hasDot && (
+                          <span
+                            aria-hidden="true"
+                            className="h-2 w-2 rounded-full bg-warning-solid shrink-0"
+                          />
+                        )}
+                        <ChevronRight className="h-4 w-4 text-fg-faint shrink-0" />
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          ) : (
+            <>
+              <MobileTopBar
+                testId="mobile-settings-top-bar"
+                backTestId="mobile-settings-back-btn"
+                backAriaLabel={t("settings.mobileBackToIndexAria")}
+                onBack={() => setMobileView("index")}
+                title={activeNavItem.label}
+                subtitle={
+                  (section === "machine_skills" || section === "accounts") && activeMachine
+                    ? activeMachine.name
+                    : undefined
+                }
+                rightActions={
+                  <button
+                    type="button"
+                    onClick={onClose}
+                    aria-label={t("settings.closeAria")}
+                    className="h-8 w-8 inline-flex items-center justify-center rounded-lg border border-line text-fg-muted hover:bg-hover hover:text-fg transition shrink-0"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                }
+              />
+              <div
+                data-testid="mobile-settings-detail"
+                className="flex-1 min-h-0 flex flex-col overflow-hidden"
+              >
+                {renderSectionContent(true)}
+              </div>
+            </>
+          )
+        ) : (
+          <>
+            {/* Desktop Top Modal Header */}
+            <div className="shrink-0 flex items-center justify-between gap-3 border-b border-line-subtle px-5 py-3.5 bg-surface-subtle">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Settings className="h-4 w-4 text-accent-text shrink-0" />
+                <div className="min-w-0">
+                  <h2 className="text-sm font-semibold tracking-tight text-fg truncate">
+                    {t("settings.title")}
+                  </h2>
+                  <p className="text-[11px] text-fg-muted truncate">{sectionSubtitle}</p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label={t("settings.closeAria")}
+                className="h-7 w-7 inline-flex items-center justify-center rounded-lg border border-line text-fg-muted hover:bg-hover hover:text-fg transition shrink-0"
+              >
+                <X className="h-4 w-4" />
               </button>
-            );
-          })}
-        </div>
+            </div>
 
-        {/* Main Split Layout (Desktop Left Nav + Active Section Body) */}
-        <div className="flex-1 min-h-0 flex flex-col md:flex-row overflow-hidden">
-          <nav
-            aria-label={t("settings.navAria")}
-            className="hidden md:flex md:flex-col w-52 shrink-0 border-r border-line-subtle bg-surface-subtle p-2.5 gap-1"
-          >
-            {navItems.map((item) => {
-              const active = section === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  aria-current={active ? "page" : undefined}
-                  onClick={() => setSection(item.id)}
-                  className={`w-full flex items-center justify-between gap-2 rounded-lg px-3 py-2 text-xs font-medium transition text-left ${
-                    active
-                      ? "bg-active text-fg"
-                      : "text-fg-muted hover:bg-hover hover:text-fg-secondary"
-                  }`}
-                >
-                  <span className="flex items-center gap-2 min-w-0">
-                    {item.icon}
-                    <span className="truncate">{item.label}</span>
-                  </span>
-                  {item.hasDot && (
-                    <span
-                      aria-hidden="true"
-                      className="h-2 w-2 rounded-full bg-warning-solid shrink-0"
-                    />
-                  )}
-                </button>
-              );
-            })}
-          </nav>
+            {/* Desktop Main Split Layout (Left Nav + Active Section Body) */}
+            <div className="flex-1 min-h-0 flex flex-col md:flex-row overflow-hidden">
+              <nav
+                aria-label={t("settings.navAria")}
+                className="hidden md:flex md:flex-col w-52 shrink-0 border-r border-line-subtle bg-surface-subtle p-2.5 gap-1"
+              >
+                {navItems.map((item) => {
+                  const active = section === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      aria-current={active ? "page" : undefined}
+                      onClick={() => setSection(item.id)}
+                      className={`w-full flex items-center justify-between gap-2 rounded-lg px-3 py-2 text-xs font-medium transition text-left ${
+                        active
+                          ? "bg-active text-fg"
+                          : "text-fg-muted hover:bg-hover hover:text-fg-secondary"
+                      }`}
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        {item.icon}
+                        <span className="truncate">{item.label}</span>
+                      </span>
+                      {item.hasDot && (
+                        <span
+                          aria-hidden="true"
+                          className="h-2 w-2 rounded-full bg-warning-solid shrink-0"
+                        />
+                      )}
+                    </button>
+                  );
+                })}
+              </nav>
 
-          <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
-            {section === "appearance" ? (
-              <AppearanceSection />
-            ) : section === "mobile_tailscale" ? (
-              <MobileTailscaleSection hubOriginOverride={mobileHubOriginOverride} />
-            ) : section === "machine_skills" ? (
-              <MachineSkillsSection
-                client={client}
-                vault={vault}
-                machine={activeMachine}
-                machines={machines}
-                onToggleMode={onToggleMode}
-                onRequestUnlock={onRequestUnlock}
-                onStatusUpdated={onSkillsStatusUpdated}
-                onMachineRevoked={onMachineRevoked}
-                onOpenAccountsTab={handleOpenAccountsTab}
-                initialSubTab={machineSubTab}
-                initialStatus={initialSkillsStatus}
-                initialNetworkConfig={initialMachineNetworkConfig}
-              />
-            ) : section === "accounts" ? (
-              <AccountsSettingsSection
-                client={client}
-                vault={vault}
-                machine={activeMachine}
-                onRequestUnlock={onRequestUnlock}
-                initialData={initialAccountsData}
-                initialSubtab={accountsSubtab}
-              />
-            ) : (
-              <SystemUpdatesSection
-                client={client}
-                vault={vault}
-                machines={machines}
-                activeMachine={activeMachine}
-                sessions={sessions}
-                onRequestUnlock={onRequestUnlock}
-                onOpenCLIEngines={handleOpenCLIEngines}
-                onReleaseStatusChange={onReleaseStatusChange}
-                onFleetUpdated={onFleetUpdated}
-                initialTab={initialUpdatesTab}
-                initialReleaseData={initialReleaseData}
-                initialDevData={initialDevData}
-                initialRollout={initialRollout}
-                initialHubNetworkConfig={initialHubNetworkConfig}
-                initialMachineNetworkConfigs={initialMachineNetworkConfigs}
-              />
-            )}
-          </div>
-        </div>
+              <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
+                {renderSectionContent(false)}
+              </div>
+            </div>
+          </>
+        )}
       </div>
     </div>
   );

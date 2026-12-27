@@ -44,7 +44,7 @@ import { WorkroomStageHeader } from "../components/coworkers/WorkroomStageHeader
 import { WorkroomsListRail } from "../components/coworkers/WorkroomsListRail.js";
 import { getRightRailToggleIndicator } from "../components/coworkers/coworkersRailLayout.js";
 import { MobileTopBar } from "../components/mobile/MobileTopBar.js";
-import { useIsMobile } from "../components/mobile/useIsMobile.js";
+import { useIsCompactMobile, useIsMobile } from "../components/mobile/useIsMobile.js";
 import {
   getWorkroomPrimaryWorkspace,
   type CoworkersSubView,
@@ -203,6 +203,7 @@ function CoworkersViewInner({
   const { t } = useTranslation();
   const isTabVisible = useTabVisibility();
   const isMobile = useIsMobile();
+  const isCompactMobile = useIsCompactMobile();
   const [mobileInRoom, setMobileInRoom] = useState(false);
   const activeMachine = useMemo(() => {
     if (machines.length === 0) return null;
@@ -988,8 +989,20 @@ function CoworkersViewInner({
 
       {/* Main Content */}
       {subView === "roster" ? (
-        <div className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-4">
-          <div className="max-w-6xl mx-auto">
+        <div
+          className={
+            isCompactMobile
+              ? "flex-1 min-h-0 flex flex-col overflow-hidden"
+              : "flex-1 min-h-0 overflow-y-auto p-3 sm:p-4"
+          }
+        >
+          <div
+            className={
+              isCompactMobile
+                ? "flex-1 min-h-0 flex flex-col overflow-hidden"
+                : "max-w-6xl mx-auto"
+            }
+          >
             <TeamRosterPanel
               client={client}
               machineId={activeMachineId}
@@ -1003,6 +1016,7 @@ function CoworkersViewInner({
               selectedCoworkerKey={selectedRosterKey}
               writesDisabled={writesDisabled}
               writableOtherMachines={writableOtherMachines}
+              hideHeaderRecruitButton={isCompactMobile}
               onSelectCoworker={(c, opts) => {
                 setSelectedRosterInitialDoc(opts?.initialDoc ?? "soul");
                 setSelectedRosterKey(coworkerCompositeKey(c));
