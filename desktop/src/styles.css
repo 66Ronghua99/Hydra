@@ -972,3 +972,188 @@ select {
   flex-wrap: wrap;
   margin-top: 14px;
 }
+
+/* PR 3: Coding CLIs Auto-Update Card (620px narrow-window safe) */
+.coding-clis-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.coding-clis-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.coding-clis-title-group h2 {
+  margin: 0;
+}
+
+.coding-clis-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.coding-clis-checked-at {
+  font-size: 11px;
+}
+
+.coding-clis-prereqs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+  font-size: 11px;
+}
+
+.coding-clis-batch-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+  margin-bottom: 0;
+}
+
+.coding-clis-rows {
+  margin-top: 10px;
+  gap: 8px;
+}
+
+.coding-cli-row {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch !important;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-subtle);
+  min-width: 0;
+}
+
+.coding-cli-row-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.coding-cli-row-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.coding-cli-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.coding-cli-managed-note {
+  font-size: 11px;
+}
+
+.coding-cli-doc-link {
+  font-size: 11px;
+  color: var(--primary);
+  text-decoration: none;
+}
+
+.coding-cli-doc-link:hover {
+  text-decoration: underline;
+}
+
+.coding-cli-prereq-note {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--warn-text);
+  background: var(--warn-bg);
+  border-radius: 6px;
+  padding: 5px 8px;
+  word-break: break-word;
+}
+
+.coding-cli-guided-cmd {
+  display: block;
+  font-size: 11px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  word-break: break-all;
+  white-space: pre-wrap;
+}
+
+.coding-cli-log-panel {
+  margin-top: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-subtle);
+  overflow: hidden;
+  min-width: 0;
+}
+
+.coding-cli-log-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+
+.coding-cli-log-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  padding: 0;
+}
+
+.coding-cli-log-body {
+  padding: 8px 10px;
+  min-width: 0;
+}
+
+.coding-cli-log-pre {
+  margin: 0;
+  max-height: 180px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.pill-info {
+  background: color-mix(in srgb, var(--primary) 16%, transparent);
+  color: var(--primary);
+}

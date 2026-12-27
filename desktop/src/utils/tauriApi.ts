@@ -583,3 +583,102 @@ export function listenCompanionEvent<T>(
 ): Promise<UnlistenFn> {
   return listen<T>(eventName, (ev) => handler(ev.payload));
 }
+
+// ---- PR 3: Coding CLI Auto-Update Check & Controlled Install/Update IPC ----
+
+export const EventCodingCliInstallProgress = "coding-cli-install-progress" as const;
+
+export type CliUpdateBumpKind = "patch" | "minor" | "major" | "none" | "unknown";
+export type CliUpdateCheckStatus = "ok" | "unsupported" | "error" | "unchecked";
+
+export interface CodingCliPrereqStatus {
+  available: boolean;
+  path?: string;
+  version?: string;
+}
+
+export interface CodingCliUpdateItem {
+  cli: string;
+  display_name: string;
+  installed: boolean;
+  binary_path?: string;
+  version?: string;
+  latest_version?: string;
+  update_available: boolean;
+  bump_kind: CliUpdateBumpKind;
+  check_status: CliUpdateCheckStatus;
+  checked_at?: number;
+  check_error?: string;
+  install_strategy: "auto_package" | "guided_copy";
+  package_manager?: string;
+  install_command_preview?: string;
+  guided_command?: string;
+  prereq_missing?: string;
+  prereq_hint?: string;
+  prereq_docs_url?: string;
+  docs_url?: string;
+}
+
+export interface CodingCliUpdatesSnapshot {
+  platform: string;
+  checked_at: number;
+  update_available_count: number;
+  safe_update_available_count: number;
+  proxy_active: boolean;
+  proxy_summary?: string;
+  prereqs: Record<string, CodingCliPrereqStatus>;
+  clis: CodingCliUpdateItem[];
+}
+
+export interface CodingCliInstallResult {
+  ok: boolean;
+  cli: string;
+  action: "install" | "update";
+  status: "succeeded" | "failed" | "canceled";
+  exit_code?: number;
+  error?: string;
+  log_tail?: string;
+  snapshot?: CodingCliUpdatesSnapshot;
+}
+
+export interface CodingCliInstallProgressEvent {
+  cli: string;
+  action: "install" | "update";
+  status: "running" | "succeeded" | "failed" | "canceled";
+  log_tail: string;
+  error?: string;
+  exit_code?: number;
+}
+
+export function checkCodingCliUpdates(
+  forceRefresh = false
+): Promise<CodingCliUpdatesSnapshot> {
+  return invoke<CodingCliUpdatesSnapshot>("check_coding_cli_updates", {
+    forceRefresh,
+  });
+}
+
+export function installOrUpdateCodingCli(params: {
+  cli: string;
+  action: "install" | "update";
+  useProxy?: boolean;
+}): Promise<CodingCliInstallResult> {
+  return invoke<CodingCliInstallResult>("install_or_update_coding_cli", {
+    cli: params.cli,
+    action: params.action,
+    useProxy: params.useProxy,
+  });
+}
+
+export function cancelCodingCliInstall(): Promise<boolean> {
+  return invoke<boolean>("cancel_coding_cli_install");
+}
+
+export function listenCodingCliInstallProgress(
+  handler: (payload: CodingCliInstallProgressEvent) => void
+): Promise<UnlistenFn> {
+  return listenCompanionEvent<CodingCliInstallProgressEvent>(
+    EventCodingCliInstallProgress,
+    handler
+  );
+}
