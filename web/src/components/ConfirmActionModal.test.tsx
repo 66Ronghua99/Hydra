@@ -5,6 +5,11 @@ import { TabVisibilityContext } from "../workbench/tabVisibilityContext.js";
 import { ConfirmActionModal, type ConfirmActionModalProps } from "./ConfirmActionModal.js";
 import { WorkroomStageHeader } from "./coworkers/WorkroomStageHeader.js";
 import { WorkroomRightRail } from "./coworkers/WorkroomRightRail.js";
+import { WorkroomRightRailInvitePanel } from "./coworkers/WorkroomRightRailInvitePanel.js";
+import { WorkroomRightRailOrgTree } from "./coworkers/WorkroomRightRailOrgTree.js";
+import { WorkroomRightRailMemberList } from "./coworkers/WorkroomRightRailMemberList.js";
+import { WorkroomRightRailLinkedGroups } from "./coworkers/WorkroomRightRailLinkedGroups.js";
+import { WorkroomRightRailWorkspaces } from "./coworkers/WorkroomRightRailWorkspaces.js";
 import { WorkroomMemberView } from "./coworkers/WorkroomMemberView.js";
 
 const harness = vi.hoisted(() => ({
@@ -127,6 +132,14 @@ function resetHarness() {
   harness.tabVisible = true;
 }
 
+const STATELESS_RIGHT_RAIL_SUBPANELS = new Set<unknown>([
+  WorkroomRightRailInvitePanel,
+  WorkroomRightRailOrgTree,
+  WorkroomRightRailMemberList,
+  WorkroomRightRailLinkedGroups,
+  WorkroomRightRailWorkspaces,
+]);
+
 function findElement(
   node: React.ReactNode,
   predicate: (el: React.ReactElement<Record<string, unknown>>) => boolean
@@ -142,6 +155,12 @@ function findElement(
   if (React.isValidElement(node)) {
     const el = node as React.ReactElement<Record<string, unknown>>;
     if (predicate(el)) return el;
+    if (typeof el.type === "function" && STATELESS_RIGHT_RAIL_SUBPANELS.has(el.type)) {
+      return findElement(
+        (el.type as (props: Record<string, unknown>) => React.ReactNode)(el.props),
+        predicate
+      );
+    }
     return findElement(el.props.children as React.ReactNode, predicate);
   }
   return null;
