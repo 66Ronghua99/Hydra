@@ -19,6 +19,7 @@ GO_PATHS=(
   internal/
   go.mod
   go.sum
+  .golangci.yml
   scripts/
   .github/workflows/ci.yml
 )
@@ -26,8 +27,12 @@ GO_PATHS=(
 WEB_PATHS=(
   web/
   packages/
+  package.json
   pnpm-lock.yaml
   pnpm-workspace.yaml
+  knip.json
+  .dependency-cruiser.cjs
+  scripts/arch-check.sh
   scripts/ci-detect-changes.sh
   .github/workflows/ci.yml
 )

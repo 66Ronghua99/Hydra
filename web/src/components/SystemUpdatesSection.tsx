@@ -33,10 +33,7 @@ import { FleetRolloutProgressCard } from "./system-updates/FleetRolloutProgressC
 import { FleetTargetsChecklist } from "./system-updates/FleetTargetsChecklist.js";
 import { UpdateAccelerationPanel } from "./system-updates/UpdateAccelerationPanel.js";
 import { UpdateChannelDetails } from "./system-updates/UpdateChannelDetails.js";
-import {
-  useHubReconnectMonitor,
-  type ReconnectState,
-} from "./system-updates/useHubReconnectMonitor.js";
+import { useHubReconnectMonitor } from "./system-updates/useHubReconnectMonitor.js";
 import { useTranslation, type MessageKey } from "../i18n/index.js";
 
 const CHANNEL_LABEL_KEYS: Record<string, MessageKey> = {
@@ -44,7 +41,7 @@ const CHANNEL_LABEL_KEYS: Record<string, MessageKey> = {
   dev: "updates.channel.dev",
 };
 
-export type { ReconnectState, UpdateTab };
+export type { UpdateTab };
 
 export interface SystemUpdatesSectionProps {
   client: HydraClient;

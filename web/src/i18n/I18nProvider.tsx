@@ -124,10 +124,6 @@ function readI18nContext(): I18nContextValue {
   }
 }
 
-export function useI18n(): I18nContextValue {
-  return readI18nContext();
-}
-
 export function useTranslation(): I18nContextValue {
   return readI18nContext();
 }

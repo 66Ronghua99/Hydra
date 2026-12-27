@@ -10,9 +10,7 @@ import type {
 import { normalizeDirPath } from "../../utils/pathUtils.js";
 import type { TranslateFn } from "../../i18n/index.js";
 
-export const MAX_GROUPS_PER_MACHINE = 64;
 export const MAX_MEMBERS_PER_GROUP = 12;
-export const MAX_MEMBERS_PER_WORKROOM = 16;
 export const MAX_GROUP_NAME_RUNES = 64;
 export const MAX_GROUP_DESC_BYTES = 512;
 export const MAX_GROUP_CHARTER_BYTES = 4 * 1024;

@@ -134,10 +134,6 @@ export const COWORKER_CLI_OPTIONS = [...BUILTIN_CLI_ORDER].sort() as readonly st
 
 export const COWORKER_PERMISSION_OPTIONS = PERMISSION_MODES;
 
-export const SINGLE_CWD_CLIS = new Set<string>(
-  BUILTIN_CLI_ORDER.filter((cli) => isSingleCwdCLI(cli))
-);
-
 export interface CoworkerColorToken {
   key: string;
   badge: string;

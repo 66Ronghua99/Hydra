@@ -31,10 +31,7 @@ import {
   type WorkroomSummary,
   type WorkroomWorkspaceMount,
 } from "@hydra/protocol";
-import {
-  CoworkersModalsHost,
-  type CoworkerTransferModalState,
-} from "../components/coworkers/CoworkersModalsHost.js";
+import { CoworkersModalsHost } from "../components/coworkers/CoworkersModalsHost.js";
 import { getWritableTargetMachines } from "../components/coworkers/coworkerTransfer.js";
 import { RoomFeedPanel } from "../components/coworkers/RoomFeedPanel.js";
 import { TeamRosterPanel } from "../components/coworkers/TeamRosterPanel.js";
@@ -58,7 +55,10 @@ import {
   coworkerCompositeKey,
   dispatchSignedCoworkerAction,
 } from "../components/coworkers/coworkerUtils.js";
-import { useCoworkersActions } from "../components/coworkers/useCoworkersActions.js";
+import {
+  useCoworkersActions,
+  type CoworkerTransferModalState,
+} from "../components/coworkers/useCoworkersActions.js";
 import { useCoworkersRailController } from "../components/coworkers/useCoworkersRailController.js";
 import {
   useCoworkersData,
@@ -74,19 +74,13 @@ export {
   applyWorkroomMessageToList,
   buildMemberSessionSummary,
   getHistoricalMemberSessions,
-  getWorkroomPrimaryWorkspace,
   markRoomMessageSeen,
   mergeWorkroomInList,
-  resolveEffectiveWorkspacePath,
   type CoworkersSubView,
-  type HistoricalMemberSessionOption,
   type WorkroomCenterPerspective,
 } from "../components/coworkers/coworkersState.js";
 
 export {
-  COWORKERS_MEDIUM_MIN_WIDTH,
-  COWORKERS_WIDE_MIN_WIDTH,
-  DEFAULT_COWORKERS_RAIL_PREFS,
   LEFT_RAIL_COLLAPSED_STORAGE_KEY,
   RIGHT_RAIL_COLLAPSED_STORAGE_KEY,
   getRightRailToggleIndicator,
@@ -95,13 +89,6 @@ export {
   loadCoworkersRailPrefs,
   resolveCoworkersRailLayout,
   saveCoworkersRailPref,
-  type CoworkersContainerTier,
-  type CoworkersLeftRailMode,
-  type CoworkersRailLayout,
-  type CoworkersRailPrefs,
-  type CoworkersRightRailMode,
-  type RightRailStatusTone,
-  type RightRailToggleIndicator,
 } from "../components/coworkers/coworkersRailLayout.js";
 
 export async function refreshCoworkersView(opts: {

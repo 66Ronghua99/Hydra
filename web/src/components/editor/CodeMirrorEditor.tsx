@@ -258,7 +258,7 @@ const hydraEditorTheme = EditorView.theme({
   },
 });
 
-export function CodeMirrorEditor({
+function CodeMirrorEditor({
   value,
   filePath,
   readOnly = false,

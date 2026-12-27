@@ -31,7 +31,6 @@ import {
   formatTaskEventKind,
   formatTaskStatus,
   statusBadgeClass,
-  taskGroupStatusBadgeClass,
   waitingReasonBadgeClass,
   type WaitingReasonKind,
 } from "./tasks/tasksUtils.js";
@@ -39,7 +38,7 @@ import { InteractionCard, type InteractionAnswerPayload } from "./InteractionCar
 import { Tooltip } from "./Tooltip.js";
 import { DEFAULT_LOCALE, translate, useTranslation, type Locale } from "../i18n/index.js";
 
-export { statusBadgeClass, taskGroupStatusBadgeClass, waitingReasonBadgeClass };
+export { statusBadgeClass, waitingReasonBadgeClass };
 
 export function buildRuntimeInteractionResolvePayload(
   askId: string,

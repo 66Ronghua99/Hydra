@@ -37,8 +37,9 @@ import {
   dedupeCoworkersForExport,
   downloadPortableBundleFile,
   mapWithConcurrency,
+  type PortableCoworkerBundle,
 } from "./coworkerTransfer.js";
-import type { CoworkerTransferModalState } from "./CoworkersModalsHost.js";
+import type { CoworkerTransferModalMode } from "./CoworkerTransferModal.js";
 import type { RosterExportAction } from "./TeamRosterPanel.js";
 import {
   getWorkroomPrimaryWorkspace,
@@ -57,6 +58,14 @@ import {
 } from "../../utils/resolveProjectFileLink.js";
 import type { FileLinkCandidatesModalState } from "../FileLinkCandidatesModal.js";
 import type { TranslateFn } from "../../i18n/index.js";
+
+export interface CoworkerTransferModalState {
+  mode: CoworkerTransferModalMode;
+  targetMachine: MachineInfo;
+  expectedCoworkerId?: string;
+  initialBundle?: PortableCoworkerBundle;
+  sourceMachineName?: string;
+}
 
 export interface InlineFileModalState {
   projectPath: string;

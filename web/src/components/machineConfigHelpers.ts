@@ -9,7 +9,6 @@ import { BUILTIN_CLI_ORDER, buildCLILabelMap, mergeSupportedCLIs } from "../cli/
 import { isFilesystemRootPath } from "./DirectoryPicker.js";
 
 export const MACHINE_CLI_ORDER = BUILTIN_CLI_ORDER;
-export type SupportedMachineCLI = (typeof MACHINE_CLI_ORDER)[number];
 
 export const MACHINE_CLI_LABELS: Record<string, string> = buildCLILabelMap();
 
