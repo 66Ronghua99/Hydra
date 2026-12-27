@@ -180,32 +180,69 @@ test.describe("Phase B: Workroom Multi-Level Org Hierarchy, Charter & Composer @
     await expect(mentionPopover.getByTestId("mention-alias-manager")).toBeVisible();
     await composer.fill("");
 
-    // 7. Verify zh-CN & 390x844 mobile viewport (zero overflow + right-rail-members-header <= 32px)
+    // 7. Verify zh-CN & 390x844 mobile viewport (hard assertions: zero overflow + right-rail-members-header <= 32px + Org Tree)
+    await page.setViewportSize({ width: 390, height: 844 });
     await page.evaluate(() => {
       window.localStorage.setItem("hydra.locale", "zh-CN");
     });
     await page.reload();
-    await page.setViewportSize({ width: 390, height: 844 });
     await openCoworkersView(page);
+    await page.getByTestId("coworkers-tab-workrooms").click();
 
-    // Open mobile room members drawer and verify Org Tree + <= 32px header height
-    const mobileRailBtn = page.getByTestId("workroom-mobile-rail-btn");
-    if (await mobileRailBtn.isVisible().catch(() => false)) {
-      await mobileRailBtn.click();
-      const mobileHeader = page.getByTestId("right-rail-members-header").last();
-      await expect(mobileHeader).toBeVisible({ timeout: 10_000 });
-      const mobileHeaderBox = await mobileHeader.boundingBox();
-      expect(mobileHeaderBox).not.toBeNull();
-      expect(mobileHeaderBox!.height).toBeLessThanOrEqual(32);
+    // Open mobile room info drawer via the real WorkroomStageHeader toggle button (no silent skip)
+    const mobileRailBtn = page.getByTestId("toggle-right-rail-btn");
+    await expect(mobileRailBtn).toBeVisible({ timeout: 15_000 });
+    await mobileRailBtn.click();
 
-      await page.getByTestId("right-rail-view-org-tree").last().click();
-      await expect(page.getByTestId("right-rail-org-tree").last()).toBeVisible();
-      await expect(page.locator("body")).toContainText("组织树");
-      await expect(page.locator("body")).not.toContainText("org.viewOrgTree");
-    }
+    const mobileHeader = page.locator('[data-testid="right-rail-members-header"]:visible');
+    await expect(mobileHeader).toBeVisible({ timeout: 10_000 });
+    const mobileHeaderBox = await mobileHeader.boundingBox();
+    expect(mobileHeaderBox).not.toBeNull();
+    expect(mobileHeaderBox!.height).toBeLessThanOrEqual(32);
+
+    const mobileRefreshBtn = mobileHeader.getByTestId("right-rail-refresh-all-btn");
+    await expect(mobileRefreshBtn).toBeVisible();
+    const mobileRefreshBox = await mobileRefreshBtn.boundingBox();
+    expect(mobileRefreshBox).not.toBeNull();
+    expect(mobileRefreshBox!.height).toBeLessThanOrEqual(28);
+
+    const mobileInviteBtn = mobileHeader.getByRole("button", { name: /邀请同事|Invite Coworker/i });
+    await expect(mobileInviteBtn).toBeVisible();
+    const mobileInviteBox = await mobileInviteBtn.boundingBox();
+    expect(mobileInviteBox).not.toBeNull();
+    expect(mobileInviteBox!.height).toBeLessThanOrEqual(28);
+
+    const mobileOrgTreeTab = page.locator('[data-testid="right-rail-view-org-tree"]:visible');
+    await expect(mobileOrgTreeTab).toBeVisible();
+    await mobileOrgTreeTab.click();
+
+    const mobileOrgTree = page.locator('[data-testid="right-rail-org-tree"]:visible');
+    await expect(mobileOrgTree).toBeVisible();
+    await expect(mobileOrgTree.getByTestId("org-tree-node-org-lead")).toHaveAttribute(
+      "data-org-depth",
+      "0"
+    );
+    await expect(mobileOrgTree.getByTestId("org-tree-node-org-dev")).toHaveAttribute(
+      "data-org-depth",
+      "1"
+    );
+    await expect(page.locator("body")).toContainText("组织树");
+    await expect(page.locator("body")).not.toContainText("org.viewOrgTree");
+
+    const hasOverflowMobileDrawer = await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth
+    );
+    expect(hasOverflowMobileDrawer).toBe(false);
+
+    const closeDrawerBtn = page.getByRole("button", {
+      name: /关闭协作室信息抽屉|Close room info drawer/i,
+    });
+    await expect(closeDrawerBtn).toBeVisible();
+    await closeDrawerBtn.click();
+    await expect(closeDrawerBtn).toBeHidden();
 
     const hasOverflowMobile = await page.evaluate(
-      () => document.documentElement.scrollWidth > document.documentElement.clientWidth
+      () => document.documentElement.scrollWidth > window.innerWidth
     );
     expect(hasOverflowMobile).toBe(false);
   });
