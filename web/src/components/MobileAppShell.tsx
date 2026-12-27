@@ -105,6 +105,14 @@ export interface MobileAppShellProps {
   onCoworkersNeedsBossCountChange: (machineId: string, count: number) => void;
 }
 
+const defaultSetCoworkersMobileImmersive = (v: boolean) => {
+  useNavigationStore.getState().setCoworkersMobileImmersive(v);
+};
+
+const defaultDismissBannerErr = () => {
+  useUiModalStore.getState().setBannerErr("");
+};
+
 export function MobileAppShell({
   client,
   vault,
@@ -193,12 +201,10 @@ export function MobileAppShell({
   const mobileKeepAliveSnapshots = mobileKeepAliveSnapshotsProp ?? storeMobileKeepAliveSnapshots;
   const coworkersMobileImmersive = coworkersMobileImmersiveProp ?? storeCoworkersMobileImmersive;
   const onCoworkersMobileImmersiveChange =
-    onCoworkersMobileImmersiveChangeProp ??
-    ((v: boolean) => useNavigationStore.getState().setCoworkersMobileImmersive(v));
+    onCoworkersMobileImmersiveChangeProp ?? defaultSetCoworkersMobileImmersive;
   const unlocked = unlockedProp ?? storeUnlocked;
   const bannerErr = bannerErrProp ?? storeBannerErr;
-  const onDismissBannerErr =
-    onDismissBannerErrProp ?? (() => useUiModalStore.getState().setBannerErr(""));
+  const onDismissBannerErr = onDismissBannerErrProp ?? defaultDismissBannerErr;
   const releaseUpdateAvailable = releaseUpdateAvailableProp ?? storeReleaseUpdateAvailable;
   const syncGeneration = syncGenerationProp ?? storeSyncGeneration;
   const { t, locale, setLocale } = useTranslation();

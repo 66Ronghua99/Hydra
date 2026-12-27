@@ -40,6 +40,7 @@ export interface NotificationsState {
     workroomsSyncGenByMachine: Record<string, number>
   ) => void;
   registerHandlers: (patch: NotificationRuntimeHandlers) => void;
+  clearHandlers: (expected: NotificationRuntimeHandlers) => void;
   pruneAllMachines: (validIds: ReadonlySet<string>) => void;
   resetAllNotifications: () => void;
 }
@@ -67,7 +68,10 @@ export const useNotificationsStore = create<NotificationsState>((set, get) => ({
     }),
 
   registerHandlers: (patch) =>
-    set((state) => ({ handlers: { ...state.handlers, ...patch } })),
+    set((state) => (state.handlers === patch ? state : { handlers: patch })),
+
+  clearHandlers: (expected) =>
+    set((state) => (state.handlers === expected ? { handlers: {} } : state)),
 
   pruneAllMachines: (validIds) => {
     const { handlers } = get();

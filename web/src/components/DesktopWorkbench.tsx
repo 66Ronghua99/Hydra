@@ -99,6 +99,10 @@ interface Props {
   tourHandleRef?: React.MutableRefObject<DesktopWorkbenchTourHandle | null>;
 }
 
+const defaultDismissBannerErr = () => useUiModalStore.getState().setBannerErr("");
+const defaultConsumeExternalOpenSession = () =>
+  useUiModalStore.getState().setCreatedSessionForDesktop(null);
+
 export function DesktopWorkbench({
   client,
   vault,
@@ -165,16 +169,14 @@ export function DesktopWorkbench({
   const machines = machinesProp ?? storeMachines;
   const unlocked = unlockedProp ?? storeUnlocked;
   const bannerErr = bannerErrProp ?? storeBannerErr;
-  const onDismissBannerErr =
-    onDismissBannerErrProp ?? (() => useUiModalStore.getState().setBannerErr(""));
+  const onDismissBannerErr = onDismissBannerErrProp ?? defaultDismissBannerErr;
   const releaseUpdateAvailable = releaseUpdateAvailableProp ?? storeReleaseUpdateAvailable;
   const reboundEvent = reboundEventProp !== undefined ? reboundEventProp : storeReboundEvent;
   const syncGeneration = syncGenerationProp ?? storeSyncGeneration;
   const externalOpenSession =
     externalOpenSessionProp !== undefined ? externalOpenSessionProp : storeCreatedSession;
   const onConsumeExternalOpenSession =
-    onConsumeExternalOpenSessionProp ??
-    (() => useUiModalStore.getState().setCreatedSessionForDesktop(null));
+    onConsumeExternalOpenSessionProp ?? defaultConsumeExternalOpenSession;
   const tasksNeedsYouByMachine = tasksNeedsYouByMachineProp ?? storeTasksNeedsYouByMachine;
   const externalOpenTasksSeq = externalOpenTasksSeqProp ?? storeExternalOpenTasksSeq;
   const externalOpenCoworkersSeq = externalOpenCoworkersSeqProp ?? storeExternalOpenCoworkersSeq;

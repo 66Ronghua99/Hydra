@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import {
   ActionGetMachineSkillsStatus,
   ActionSetMachineMode,
@@ -195,24 +195,62 @@ export function useAppOrchestration(isDesktop: boolean) {
     coworkerNotifications.workroomsSyncGenByMachine,
   ]);
 
-  useEffect(() => {
-    useNotificationsStore.getState().registerHandlers({
-      pruneTaskMachines: taskNotifications.pruneRemovedMachines,
-      pruneCoworkerMachines: coworkerNotifications.pruneRemovedMachines,
-      syncStreamNeedsYou: taskNotifications.syncStreamNeedsYou,
-      scheduleMachineNeedsYouRefresh: taskNotifications.scheduleMachineNeedsYouRefresh,
-      handleLiveTaskNotification: taskNotifications.handleLiveTaskNotification,
-      clearNeedsYouTimers: taskNotifications.clearNeedsYouTimers,
-      resetTasks: taskNotifications.reset,
-      resetCoworkers: coworkerNotifications.reset,
-      handleTasksNeedsYouCountChange: taskNotifications.handleTasksNeedsYouCountChange,
-      dismissApprovalToast: taskNotifications.dismissApprovalToast,
-      setDesktopTasksVisible: taskNotifications.setDesktopTasksVisible,
-      handleCoworkersNeedsBossCountChange:
-        coworkerNotifications.handleCoworkersNeedsBossCountChange,
-      fetchWorkroomsShared: coworkerNotifications.fetchWorkroomsShared,
-    });
-  }, [taskNotifications, coworkerNotifications]);
+  const {
+    pruneRemovedMachines: pruneTaskMachines,
+    syncStreamNeedsYou,
+    scheduleMachineNeedsYouRefresh,
+    handleLiveTaskNotification,
+    clearNeedsYouTimers,
+    reset: resetTasks,
+    handleTasksNeedsYouCountChange,
+    dismissApprovalToast,
+    setDesktopTasksVisible,
+  } = taskNotifications;
+  const {
+    pruneRemovedMachines: pruneCoworkerMachines,
+    reset: resetCoworkers,
+    handleCoworkersNeedsBossCountChange,
+    fetchWorkroomsShared,
+  } = coworkerNotifications;
+
+  // Register notification handlers in useLayoutEffect so they are active before useFleetSync's
+  // useEffect begins streaming/WS subscriptions, and depend strictly on the 13 stable callbacks
+  // (avoiding per-render churn) with identity-checked unmount cleanup for StrictMode safety.
+  useLayoutEffect(() => {
+    const registered = {
+      pruneTaskMachines,
+      pruneCoworkerMachines,
+      syncStreamNeedsYou,
+      scheduleMachineNeedsYouRefresh,
+      handleLiveTaskNotification,
+      clearNeedsYouTimers,
+      resetTasks,
+      resetCoworkers,
+      handleTasksNeedsYouCountChange,
+      dismissApprovalToast,
+      setDesktopTasksVisible,
+      handleCoworkersNeedsBossCountChange,
+      fetchWorkroomsShared,
+    };
+    useNotificationsStore.getState().registerHandlers(registered);
+    return () => {
+      useNotificationsStore.getState().clearHandlers(registered);
+    };
+  }, [
+    pruneTaskMachines,
+    pruneCoworkerMachines,
+    syncStreamNeedsYou,
+    scheduleMachineNeedsYouRefresh,
+    handleLiveTaskNotification,
+    clearNeedsYouTimers,
+    resetTasks,
+    resetCoworkers,
+    handleTasksNeedsYouCountChange,
+    dismissApprovalToast,
+    setDesktopTasksVisible,
+    handleCoworkersNeedsBossCountChange,
+    fetchWorkroomsShared,
+  ]);
 
   const clearLocalSessionState = useCallback(() => {
     useUiModalStore.getState().resetModals();

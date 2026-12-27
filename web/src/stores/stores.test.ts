@@ -184,26 +184,135 @@ describe("Headless Zustand stores (R2.3a)", () => {
     });
 
     await Promise.resolve();
+    await Promise.resolve();
     expect(refreshAll).toHaveBeenCalledTimes(1);
 
     // Advance 90 seconds while WS is healthy: 0 extra polls!
     for (let i = 0; i < 3; i += 1) {
       now += FLEET_DISCONNECTED_POLL_INTERVAL_MS;
       vi.advanceTimersByTime(FLEET_DISCONNECTED_POLL_INTERVAL_MS);
+      await Promise.resolve();
     }
     expect(refreshAll).toHaveBeenCalledTimes(1);
 
     // Advance past 5m safety-net reconcile window: triggers 1 low-frequency reconcile!
     now += FLEET_CONNECTED_SAFETY_RECONCILE_MS;
     vi.advanceTimersByTime(FLEET_DISCONNECTED_POLL_INTERVAL_MS);
+    await Promise.resolve();
     expect(refreshAll).toHaveBeenCalledTimes(2);
 
     // When WS disconnects, 30s fallback polling resumes automatically.
     wsConnected = false;
     now += FLEET_DISCONNECTED_POLL_INTERVAL_MS;
     vi.advanceTimersByTime(FLEET_DISCONNECTED_POLL_INTERVAL_MS);
+    await Promise.resolve();
     expect(refreshAll).toHaveBeenCalledTimes(3);
 
     stop();
+  });
+
+  it("retries on the next 30s tick when refreshAll fails (returns false or rejects) even while WS is healthy", async () => {
+    vi.useFakeTimers();
+    let now = 2_000_000;
+    const outcomes: Array<boolean | Error> = [
+      false,
+      new Error("transient listMachines failure"),
+      true,
+    ];
+    const refreshAll = vi.fn(async () => {
+      const next = outcomes.shift();
+      if (next instanceof Error) throw next;
+      return next ?? true;
+    });
+
+    const stop = startFleetSyncSession({
+      client: {
+        loadCachedSnapshot: vi.fn(async () => null),
+        connectWS: vi.fn(() => () => {}),
+        isWSConnected: () => true,
+      },
+      getSessions: () => ({}),
+      applyCachedSnapshot: vi.fn(),
+      refreshAll,
+      scheduleRefresh: vi.fn(),
+      incrementSyncGeneration: vi.fn(),
+      applySessionUpdatedEvent: vi.fn(() => false),
+      applyMachineStatusEvent: vi.fn(() => false),
+      applySessionQueueUpdatedEvent: vi.fn(),
+      handleSessionRebound: vi.fn(),
+      onStopCleanup: vi.fn(),
+      now: () => now,
+    });
+
+    // Initial refresh fails with `false`.
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(refreshAll).toHaveBeenCalledTimes(1);
+
+    // Next 30s tick retries immediately (does NOT stall for 5 minutes) and rejects.
+    now += FLEET_DISCONNECTED_POLL_INTERVAL_MS;
+    vi.advanceTimersByTime(FLEET_DISCONNECTED_POLL_INTERVAL_MS);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(refreshAll).toHaveBeenCalledTimes(2);
+
+    // Next 30s tick retries again and succeeds (`true`).
+    now += FLEET_DISCONNECTED_POLL_INTERVAL_MS;
+    vi.advanceTimersByTime(FLEET_DISCONNECTED_POLL_INTERVAL_MS);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(refreshAll).toHaveBeenCalledTimes(3);
+
+    // Once a refresh has succeeded while WS is healthy, subsequent 30s ticks are skipped.
+    now += FLEET_DISCONNECTED_POLL_INTERVAL_MS;
+    vi.advanceTimersByTime(FLEET_DISCONNECTED_POLL_INTERVAL_MS);
+    await Promise.resolve();
+    expect(refreshAll).toHaveBeenCalledTimes(3);
+
+    stop();
+  });
+
+  it("short-circuits no-op store updates, deduplicates rebounded keep-alive keys, and honors identity-checked handler cleanup", () => {
+    // Low #2: fleetStore Object.is short-circuit
+    const m1 = makeMachine("m1");
+    useFleetStore.getState().setMachines([m1]);
+    let fleetNotifies = 0;
+    const unsubFleet = useFleetStore.subscribe(() => {
+      fleetNotifies += 1;
+    });
+    useFleetStore.getState().setMachines((prev) => prev);
+    useFleetStore.getState().setSessionsByMachine((prev) => prev);
+    expect(fleetNotifies).toBe(0);
+    unsubFleet();
+
+    // Medium #3 + Low #1: navigationStore equality short-circuit & dedupe on rebind
+    let navNotifies = 0;
+    const unsubNav = useNavigationStore.subscribe(() => {
+      navNotifies += 1;
+    });
+    useNavigationStore.getState().setCoworkersMobileImmersive(false);
+    expect(navNotifies).toBe(0);
+    unsubNav();
+
+    const sOld = makeSession("m1", "old-s");
+    const sNew = makeSession("m1", "new-s");
+    useNavigationStore.getState().selectSession(sOld, "inbox");
+    useNavigationStore.getState().syncKeepAliveSession("m1:codex:old-s", sOld);
+    useNavigationStore.getState().syncKeepAliveSession("m1:codex:new-s", sNew);
+    useNavigationStore
+      .getState()
+      .applySessionRebound("m1:codex:old-s", "m1:codex:new-s", sNew);
+    expect(useNavigationStore.getState().mobileKeepAliveSessionKeys).toEqual(["m1:codex:new-s"]);
+
+    // Medium #2: StrictMode-safe clearHandlers identity check
+    const h1 = { resetTasks: vi.fn() };
+    const h2 = { resetTasks: vi.fn() };
+    useNotificationsStore.getState().registerHandlers(h1);
+    useNotificationsStore.getState().registerHandlers(h2);
+    useNotificationsStore.getState().clearHandlers(h1);
+    expect(useNotificationsStore.getState().handlers).toBe(h2);
+    useNotificationsStore.getState().clearHandlers(h2);
+    expect(useNotificationsStore.getState().handlers).toEqual({});
   });
 });

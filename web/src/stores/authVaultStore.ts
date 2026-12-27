@@ -80,7 +80,11 @@ export const useAuthVaultStore = create<AuthVaultState>((set, get) => ({
       void vault
         .lock(true)
         .catch(() => {})
-        .then(() => set({ unlocked: false }));
+        .then(() => {
+          if (!vault.isUnlocked()) {
+            set({ unlocked: false });
+          }
+        });
     } else {
       set({ showUnlock: true });
     }

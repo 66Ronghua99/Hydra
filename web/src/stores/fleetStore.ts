@@ -36,14 +36,18 @@ export const useFleetStore = create<FleetState>((set) => ({
   releaseUpdateAvailable: false,
 
   setMachines: (next) =>
-    set((state) => ({
-      machines: typeof next === "function" ? next(state.machines) : next,
-    })),
+    set((state) => {
+      const resolved = typeof next === "function" ? next(state.machines) : next;
+      return Object.is(resolved, state.machines) ? state : { machines: resolved };
+    }),
 
   setSessionsByMachine: (next) =>
-    set((state) => ({
-      sessionsByMachine: typeof next === "function" ? next(state.sessionsByMachine) : next,
-    })),
+    set((state) => {
+      const resolved = typeof next === "function" ? next(state.sessionsByMachine) : next;
+      return Object.is(resolved, state.sessionsByMachine)
+        ? state
+        : { sessionsByMachine: resolved };
+    }),
 
   incrementSyncGeneration: () =>
     set((state) => ({ syncGeneration: state.syncGeneration + 1 })),

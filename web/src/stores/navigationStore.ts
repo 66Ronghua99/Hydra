@@ -178,7 +178,12 @@ export const useNavigationStore = create<NavigationState>((set) => ({
   mobileKeepAliveSnapshots: {},
   coworkersMobileImmersive: false,
 
-  setCoworkersMobileImmersive: (coworkersMobileImmersive) => set({ coworkersMobileImmersive }),
+  setCoworkersMobileImmersive: (coworkersMobileImmersive) =>
+    set((state) =>
+      state.coworkersMobileImmersive === coworkersMobileImmersive
+        ? state
+        : { coworkersMobileImmersive }
+    ),
 
   selectMachine: (id) =>
     set((state) => ({
@@ -292,26 +297,35 @@ export const useNavigationStore = create<NavigationState>((set) => ({
     })),
 
   applySessionRebound: (oldSessionKey, newSessionKey, nextSummary) =>
-    set((state) => ({
-      nav:
-        state.nav.activeSessionKey === oldSessionKey
-          ? { ...state.nav, activeSessionKey: newSessionKey }
-          : state.nav,
-      fallbackActiveSession:
-        state.fallbackActiveSession &&
-        sessionCompositeKey(state.fallbackActiveSession) === oldSessionKey
-          ? nextSummary
-          : state.fallbackActiveSession,
-      mobileKeepAliveSessionKeys: state.mobileKeepAliveSessionKeys.map((key) =>
-        key === oldSessionKey ? newSessionKey : key
-      ),
-      mobileKeepAliveSnapshots: rebindMobileKeepAliveSnapshots(
-        state.mobileKeepAliveSnapshots,
-        oldSessionKey,
-        newSessionKey,
-        nextSummary
-      ),
-    })),
+    set((state) => {
+      const nextKeepAliveKeys = state.mobileKeepAliveSessionKeys.includes(oldSessionKey)
+        ? Array.from(
+            new Set(
+              state.mobileKeepAliveSessionKeys.map((key) =>
+                key === oldSessionKey ? newSessionKey : key
+              )
+            )
+          )
+        : state.mobileKeepAliveSessionKeys;
+      return {
+        nav:
+          state.nav.activeSessionKey === oldSessionKey
+            ? { ...state.nav, activeSessionKey: newSessionKey }
+            : state.nav,
+        fallbackActiveSession:
+          state.fallbackActiveSession &&
+          sessionCompositeKey(state.fallbackActiveSession) === oldSessionKey
+            ? nextSummary
+            : state.fallbackActiveSession,
+        mobileKeepAliveSessionKeys: nextKeepAliveKeys,
+        mobileKeepAliveSnapshots: rebindMobileKeepAliveSnapshots(
+          state.mobileKeepAliveSnapshots,
+          oldSessionKey,
+          newSessionKey,
+          nextSummary
+        ),
+      };
+    }),
 
   applySessionRenamed: (sessionKey, nextTitle, summary) =>
     set((state) => ({

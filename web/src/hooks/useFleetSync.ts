@@ -59,7 +59,7 @@ export interface FleetSyncSessionDeps {
     machines: MachineInfo[];
     sessions_by_machine: Record<string, SessionSummary[]>;
   }) => void;
-  refreshAll: () => Promise<void>;
+  refreshAll: () => Promise<boolean | void>;
   scheduleRefresh: () => void;
   incrementSyncGeneration: () => void;
   applySessionUpdatedEvent: (frameMachineId: string | undefined, payload: unknown) => boolean;
@@ -90,14 +90,27 @@ export function startFleetSyncSession(deps: FleetSyncSessionDeps): () => void {
   let cancelled = false;
   let hiddenAt: number | null = null;
   const nowFn = deps.now ?? Date.now;
-  let lastRefreshAt = nowFn();
+  let lastSuccessfulRefreshAt: number | null = null;
+  let refreshAttemptSeq = 0;
   const minAwayMs = deps.visibilityResyncMinAwayMs ?? VISIBILITY_RESYNC_MIN_AWAY_MS;
   const safetyReconcileMs =
     deps.connectedSafetyReconcileMs ?? FLEET_CONNECTED_SAFETY_RECONCILE_MS;
 
   const runRefresh = () => {
-    lastRefreshAt = nowFn();
-    void deps.refreshAll();
+    const attemptId = ++refreshAttemptSeq;
+    void Promise.resolve(deps.refreshAll())
+      .then((ok) => {
+        if (cancelled || attemptId !== refreshAttemptSeq) return;
+        if (ok === false) {
+          lastSuccessfulRefreshAt = null;
+        } else {
+          lastSuccessfulRefreshAt = nowFn();
+        }
+      })
+      .catch(() => {
+        if (cancelled || attemptId !== refreshAttemptSeq) return;
+        lastSuccessfulRefreshAt = null;
+      });
   };
 
   void (async () => {
@@ -234,8 +247,12 @@ export function startFleetSyncSession(deps: FleetSyncSessionDeps): () => void {
     }
     const wsConnected =
       typeof deps.client.isWSConnected === "function" ? deps.client.isWSConnected() : false;
-    if (wsConnected && nowFn() - lastRefreshAt < safetyReconcileMs) {
-      // WS is healthy: skip redundant 30s full fleet poll until the 5m safety-net window.
+    if (
+      wsConnected &&
+      lastSuccessfulRefreshAt !== null &&
+      nowFn() - lastSuccessfulRefreshAt < safetyReconcileMs
+    ) {
+      // WS is healthy and the last refresh succeeded within the 5m safety-net window.
       return;
     }
     runRefresh();
@@ -279,7 +296,7 @@ export interface UseFleetSyncResult {
   sessionsByMachine: Record<string, SessionSummary[]>;
   syncGeneration: number;
   reboundEvent: ReboundEventState | null;
-  refreshAll: () => Promise<void>;
+  refreshAll: () => Promise<boolean>;
   togglePin: (session: SessionSummary) => Promise<void>;
   handleSessionChanged: () => void;
   handleSessionRebound: (oldSessionKey: string, nextSummary: SessionSummary) => void;
@@ -307,7 +324,7 @@ export function useFleetSync(options: UseFleetSyncOptions): UseFleetSyncResult {
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const streamAbortRef = useRef<AbortController | null>(null);
   const stopActiveSyncRef = useRef<(() => void) | null>(null);
-  const refreshAllRef = useRef<() => Promise<void>>(async () => {});
+  const refreshAllRef = useRef<() => Promise<boolean>>(async () => false);
   const hasSavedSnapshotRef = useRef(false);
 
   const pinControllerRef = useRef<PinMutationController | null>(null);
@@ -341,17 +358,18 @@ export function useFleetSync(options: UseFleetSyncOptions): UseFleetSyncResult {
     });
   }
 
-  const refreshAll = useCallback(async () => {
+  const refreshAll = useCallback(async (): Promise<boolean> => {
     const epoch = refreshEpochRef.current;
     if (refreshInFlightRef.current) {
       refreshQueuedEpochRef.current = epoch;
-      return;
+      return false;
     }
     refreshInFlightRef.current = true;
     const myRefreshSeq = ++refreshSeqRef.current;
     activeRefreshSeqRef.current = myRefreshSeq;
     const abortCtrl = new AbortController();
     streamAbortRef.current = abortCtrl;
+    let succeeded = false;
 
     try {
       const { aborted, snapshotDirty } = await executeParallelFleetRefresh({
@@ -375,18 +393,22 @@ export function useFleetSync(options: UseFleetSyncOptions): UseFleetSyncResult {
         initialDirty: !hasSavedSnapshotRef.current,
       });
 
-      if (!aborted && snapshotDirty) {
-        hasSavedSnapshotRef.current = true;
-        const latest = useFleetStore.getState();
-        await client
-          .saveCachedSnapshot({
-            updated_at: Date.now(),
-            machines: latest.machines,
-            sessions_by_machine: latest.sessionsByMachine,
-          })
-          .catch(() => {});
+      if (!aborted) {
+        succeeded = true;
+        if (snapshotDirty) {
+          hasSavedSnapshotRef.current = true;
+          const latest = useFleetStore.getState();
+          await client
+            .saveCachedSnapshot({
+              updated_at: Date.now(),
+              machines: latest.machines,
+              sessions_by_machine: latest.sessionsByMachine,
+            })
+            .catch(() => {});
+        }
       }
     } catch (e) {
+      succeeded = false;
       const wasAbortedBeforeCatch = abortCtrl.signal.aborted;
       abortCtrl.abort();
       if (!wasAbortedBeforeCatch && epoch === refreshEpochRef.current) {
@@ -411,6 +433,7 @@ export function useFleetSync(options: UseFleetSyncOptions): UseFleetSyncResult {
         }
       }
     }
+    return succeeded;
   }, [client]);
   refreshAllRef.current = refreshAll;
 
