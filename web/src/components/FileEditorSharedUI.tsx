@@ -46,8 +46,8 @@ export function FileEditorModeButtons({
     ? "inline-flex items-center rounded-md border border-line bg-surface p-0.5"
     : "inline-flex items-center rounded-lg border border-line bg-surface p-0.5";
   const btnBase = compact
-    ? "h-5 inline-flex items-center gap-1 rounded px-1.5 text-[11px] transition"
-    : "h-6 inline-flex items-center gap-1 rounded-md px-2 text-xs transition";
+    ? "h-5 items-center gap-1 rounded px-1.5 text-[11px] transition"
+    : "h-6 items-center gap-1 rounded-md px-2 text-xs transition";
   const inactiveCls = compact ? "text-fg-muted hover:text-fg" : "text-fg-secondary";
 
   if (isMarkdown) {
@@ -57,7 +57,7 @@ export function FileEditorModeButtons({
           type="button"
           data-testid={`${testIdPrefix}-mode-preview`}
           onClick={onSelectPreview}
-          className={`${btnBase} ${showMarkdownPreviewOnly ? "bg-active text-fg font-medium" : inactiveCls}`}
+          className={`inline-flex ${btnBase} ${showMarkdownPreviewOnly ? "bg-active text-fg font-medium" : inactiveCls}`}
         >
           <Eye className="h-3 w-3" />
           <span>{t("files.editor.previewMode")}</span>
@@ -81,7 +81,7 @@ export function FileEditorModeButtons({
           disabled={!canEditFile}
           title={editDisabledReasonTitle}
           onClick={() => onSelectMode("edit")}
-          className={`${btnBase} disabled:opacity-40 ${
+          className={`inline-flex ${btnBase} disabled:opacity-40 ${
             editMode === "edit" ? "bg-active text-fg font-medium" : inactiveCls
           }`}
         >
@@ -98,7 +98,7 @@ export function FileEditorModeButtons({
         type="button"
         data-testid={`${testIdPrefix}-mode-view`}
         onClick={() => onSelectMode("view")}
-        className={`${btnBase} ${!isEditing ? "bg-active text-fg font-medium" : inactiveCls}`}
+        className={`inline-flex ${btnBase} ${!isEditing ? "bg-active text-fg font-medium" : inactiveCls}`}
       >
         <Code2 className="h-3 w-3" />
         <span>{t("files.editor.viewMode")}</span>
@@ -109,7 +109,7 @@ export function FileEditorModeButtons({
         disabled={!canEditFile}
         title={editDisabledReasonTitle}
         onClick={() => onSelectMode("edit")}
-        className={`${btnBase} disabled:opacity-40 ${
+        className={`inline-flex ${btnBase} disabled:opacity-40 ${
           isEditing ? "bg-active text-fg font-medium" : inactiveCls
         }`}
       >
