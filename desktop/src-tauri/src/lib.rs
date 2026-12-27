@@ -1,4 +1,5 @@
 pub mod bundled_binaries;
+pub mod cli_registry;
 pub mod companion_state;
 pub mod config;
 pub mod enroll_parse;
@@ -994,6 +995,7 @@ mod tests {
             agent_managed: ManagedProcessStatus::default(),
             hydra_binaries: vec![],
             coding_clis: vec![],
+            cli_specs: vec![],
             pinned_workbench_url: url.to_string(),
             effective_mode: mode.to_string(),
             effective_hub_url: url.to_string(),

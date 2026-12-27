@@ -225,6 +225,7 @@ func (m *MachineConfigManager) buildViewLocked(cfg *config.Config) protocol.GetM
 		UnrestrictedRootWarning: cfg.HasUnrestrictedRoot(),
 		EnabledCLIs:             enabled,
 		SupportedCLIs:           supported,
+		CLIDescriptors:          clidesc.DescriptorViews(),
 		CLIPolicies:             policies,
 	}
 }

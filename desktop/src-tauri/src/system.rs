@@ -9,6 +9,7 @@ use std::process::{Command, Stdio};
 use serde::{Deserialize, Serialize};
 
 use crate::bundled_binaries::{inspect_bundled_binaries_readonly, StagedBinaryItem};
+use crate::cli_registry::{cli_spec_infos, CliSpecInfo, CLI_SPECS};
 use crate::companion_state::{
     companion_prefs_path, derive_effective_mode_and_url_with_signals, read_companion_preferences,
     CompanionPreferences,
@@ -69,6 +70,8 @@ pub struct EnvironmentSnapshot {
     pub agent_managed: ManagedProcessStatus,
     pub hydra_binaries: Vec<BinaryCheck>,
     pub coding_clis: Vec<BinaryCheck>,
+    #[serde(default)]
+    pub cli_specs: Vec<CliSpecInfo>,
     pub pinned_workbench_url: String,
     pub effective_mode: String,
     pub effective_hub_url: String,
@@ -152,7 +155,17 @@ pub fn augmented_search_dirs() -> Vec<PathBuf> {
             push_win(PathBuf::from(raw).join("npm"));
         }
         if let Some(ref home_dir) = home {
-            push_win(home_dir.join(".kimi-code").join("bin"));
+            for spec in CLI_SPECS {
+                for rel in spec.extra_win_home_subdirs {
+                    let mut p = home_dir.clone();
+                    for seg in rel.split('/') {
+                        if !seg.is_empty() {
+                            p.push(seg);
+                        }
+                    }
+                    push_win(p);
+                }
+            }
             push_win(home_dir.join(".cargo").join("bin"));
             push_win(home_dir.join(".bun").join("bin"));
         }
@@ -990,24 +1003,8 @@ pub fn collect_environment_snapshot_with_manager(
             .collect()
     };
 
-    let coding_clis = [
-        ("agy", "agy"),
-        ("codex", "codex"),
-        ("omp", "omp"),
-        ("kimi-code", "kimi"),
-    ]
-    .into_iter()
-    .map(|(id, bin_name)| {
-        let found = find_in_dirs(&search_dirs, bin_name).or_else(|| find_in_dirs(&search_dirs, id));
-        BinaryCheck {
-            id: id.to_string(),
-            installed: found.is_some(),
-            path: found
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-        }
-    })
-    .collect();
+    let coding_clis = detect_coding_clis(&search_dirs);
+    let cli_specs = cli_spec_infos();
 
     let hub_unit_has_ts = env::var_os("HOME")
         .map(PathBuf::from)
@@ -1047,6 +1044,7 @@ pub fn collect_environment_snapshot_with_manager(
         agent_managed,
         hydra_binaries,
         coding_clis,
+        cli_specs,
         pinned_workbench_url,
         effective_mode,
         effective_hub_url,
@@ -1056,6 +1054,25 @@ pub fn collect_environment_snapshot_with_manager(
         companion_prefs,
         companion_version: crate::installer::embedded_companion_version().to_string(),
     })
+}
+
+fn detect_coding_clis(search_dirs: &[PathBuf]) -> Vec<BinaryCheck> {
+    CLI_SPECS
+        .iter()
+        .map(|spec| {
+            let found = spec
+                .binary_names
+                .iter()
+                .find_map(|bin_name| find_in_dirs(search_dirs, bin_name));
+            BinaryCheck {
+                id: spec.id.to_string(),
+                installed: found.is_some(),
+                path: found
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            }
+        })
+        .collect()
 }
 
 /// Builds a strictly redacted, support-safe plain-text diagnostic summary (ZERO tokens,
@@ -1679,6 +1696,7 @@ Restart=always
             agent_managed: ManagedProcessStatus::default(),
             hydra_binaries: vec![],
             coding_clis: vec![],
+            cli_specs: cli_spec_infos(),
             pinned_workbench_url: "https://win.tail1234.ts.net".to_string(),
             effective_mode: "hub".to_string(),
             effective_hub_url: "https://win.tail1234.ts.net".to_string(),
@@ -1724,5 +1742,37 @@ Restart=always
             hydra_idx < local_idx,
             "~/.hydra/bin (idx {hydra_idx}) must precede ~/.local/bin (idx {local_idx})"
         );
+    }
+
+    #[test]
+    fn test_detect_coding_clis_uses_cli_registry_specs() {
+        let tmp = env::temp_dir().join(format!(
+            "hydra-detect-clis-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("create temp bin dir");
+
+        #[cfg(windows)]
+        let kimi_bin = tmp.join("kimi.exe");
+        #[cfg(not(windows))]
+        let kimi_bin = tmp.join("kimi");
+
+        fs::write(&kimi_bin, b"#!/bin/sh\necho ok\n").expect("write fake kimi");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&kimi_bin, fs::Permissions::from_mode(0o755))
+                .expect("chmod fake kimi");
+        }
+
+        let detected = detect_coding_clis(std::slice::from_ref(&tmp));
+        let ids: Vec<&str> = detected.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["agy", "codex", "omp", "kimi-code"]);
+        let kimi = detected.iter().find(|c| c.id == "kimi-code").unwrap();
+        assert!(kimi.installed, "expected kimi-code detected via kimi binary");
+        assert_eq!(PathBuf::from(&kimi.path), kimi_bin);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -17,7 +17,7 @@ use crate::security::{
     validate_cli_arg,
 };
 
-pub const ALLOWED_CLI_IDS: &[&str] = &["agy", "codex", "omp", "kimi-code"];
+pub const ALLOWED_CLI_IDS: &[&str] = crate::cli_registry::ALLOWED_CLI_IDS;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AgentConfigSummary {
@@ -316,7 +316,7 @@ pub fn update_config_fields(
         let mut seen = std::collections::HashSet::new();
         for cli in clis {
             let clean = validate_cli_arg("enabled_cli", &cli)?;
-            if !ALLOWED_CLI_IDS.contains(&clean.as_str()) {
+            if !crate::cli_registry::is_allowed_cli_id(&clean) {
                 return Err(format!("Unsupported CLI adapter '{clean}'"));
             }
             if seen.insert(clean.clone()) {

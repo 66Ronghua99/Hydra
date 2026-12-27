@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
 	"github.com/66Ronghua99/Hydra/internal/fssec"
@@ -33,11 +34,43 @@ type targetDef struct {
 	RelPath []string // relative to homeDir
 }
 
-var defaultTargetDefs = []targetDef{
-	{Agent: "agy", Label: "Antigravity (agy)", RelPath: []string{".gemini", "skills"}},
-	{Agent: "codex", Label: "Codex CLI", RelPath: []string{".codex", "skills"}},
-	{Agent: "omp", Label: "Oh My Pi (omp)", RelPath: []string{".omp", "agent", "skills"}},
-	{Agent: "kimi-code", Label: "Kimi Code", RelPath: []string{".kimi-code", "skills"}},
+var defaultTargetDefs = buildDefaultTargetDefs()
+
+func buildDefaultTargetDefs() []targetDef {
+	specs := clidesc.SupportedSpecs()
+	byID := make(map[string]clidesc.CLISpec, len(specs))
+	for _, s := range specs {
+		byID[s.ID] = s
+	}
+	// Preserve existing target display ordering (agy, codex, omp, kimi-code)
+	// while automatically picking up any future CLIs registered in clidesc.
+	preferredOrder := []string{"agy", "codex", "omp", "kimi-code"}
+	out := make([]targetDef, 0, len(specs))
+	added := make(map[string]bool, len(specs))
+	appendSpec := func(s clidesc.CLISpec) {
+		if len(s.DefaultSkillsDirRel) == 0 || added[s.ID] {
+			return
+		}
+		added[s.ID] = true
+		label := s.SkillsTargetLabel
+		if label == "" {
+			label = s.DisplayName
+		}
+		out = append(out, targetDef{
+			Agent:   s.ID,
+			Label:   label,
+			RelPath: append([]string(nil), s.DefaultSkillsDirRel...),
+		})
+	}
+	for _, id := range preferredOrder {
+		if s, ok := byID[id]; ok {
+			appendSpec(s)
+		}
+	}
+	for _, s := range specs {
+		appendSpec(s)
+	}
+	return out
 }
 
 type manifestSkillRecord struct {
@@ -126,15 +159,11 @@ func (m *Manager) UpdateEnabledCLIs(clis []string) {
 }
 
 func normalizeAgentID(raw string) (string, bool) {
-	id := strings.ToLower(strings.TrimSpace(raw))
-	switch id {
-	case "agy", "codex", "omp", "kimi-code":
-		return id, true
-	case "kimi":
-		return "kimi-code", true
-	default:
-		return "", false
+	norm := clidesc.NormalizeAgentType(raw)
+	if clidesc.IsSupportedCLI(norm) {
+		return norm, true
 	}
+	return "", false
 }
 
 func (m *Manager) enabledSet() map[string]bool {

@@ -8,6 +8,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
@@ -784,12 +785,7 @@ func formatMemberAccessSummary(workspaces []protocol.WorkroomWorkspaceMount, mem
 }
 
 func isSingleCWDCLI(cli string) bool {
-	switch strings.ToLower(strings.TrimSpace(cli)) {
-	case "kimi-code", "kimi", "omp":
-		return true
-	default:
-		return false
-	}
+	return clidesc.IsSingleCWD(cli)
 }
 
 func formatWorkroomMessageSender(msg protocol.WorkroomMessage) string {

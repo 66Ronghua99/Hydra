@@ -271,6 +271,16 @@ import {
   type TriggerWorkroomScheduleResponse,
   type WorkroomSummary,
   type WorkroomUpdatedEvent,
+  ActionListMachineAPIKeys,
+  ActionSetMachineAPIKey,
+  ActionDeleteMachineAPIKey,
+  type CLIDescriptorView,
+  type MachineAPIKeyItem,
+  type ListMachineAPIKeysResponse,
+  type SetMachineAPIKeyPayload,
+  type SetMachineAPIKeyResponse,
+  type DeleteMachineAPIKeyPayload,
+  type DeleteMachineAPIKeyResponse,
 } from "./index.js";
 
 // Cross-check vectors generated directly from Go internal/crypto/ed25519.go
@@ -4624,5 +4634,105 @@ describe("PR-F2 protocol-ts NDJSON cursor & persistent IDB cache", () => {
       new Uint8Array(canonicalWriteBytes(orgUnsigned))
     );
     expect(orgValid).toBe(true);
+  });
+
+  it("canonicalizes and signs Stage 0 official API key RPCs identically to Go", async () => {
+    expect(ActionListMachineAPIKeys).toBe("list_machine_api_keys");
+    expect(ActionSetMachineAPIKey).toBe("set_machine_api_key");
+    expect(ActionDeleteMachineAPIKey).toBe("delete_machine_api_key");
+
+    const setPayload: SetMachineAPIKeyPayload = {
+      env_key: "OPENAI_API_KEY",
+      value: "sk-test-1234567890",
+    };
+    const canonSet = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-key-1",
+        machine_id: "m-01",
+        action: ActionSetMachineAPIKey,
+        issued_at: 1796221500,
+        nonce: "nonce-key-1",
+        payload: setPayload,
+      })
+    );
+    expect(canonSet).toBe(
+      '{"action":"set_machine_api_key","issued_at":1796221500,"machine_id":"m-01","nonce":"nonce-key-1","payload":{"env_key":"OPENAI_API_KEY","value":"sk-test-1234567890"},"req_id":"req-key-1"}'
+    );
+
+    const delPayload: DeleteMachineAPIKeyPayload = {
+      env_key: "OPENAI_API_KEY",
+    };
+    const canonDel = new TextDecoder().decode(
+      canonicalWriteBytes({
+        req_id: "req-key-2",
+        machine_id: "m-01",
+        action: ActionDeleteMachineAPIKey,
+        issued_at: 1796221501,
+        nonce: "nonce-key-2",
+        payload: delPayload,
+      })
+    );
+    expect(canonDel).toBe(
+      '{"action":"delete_machine_api_key","issued_at":1796221501,"machine_id":"m-01","nonce":"nonce-key-2","payload":{"env_key":"OPENAI_API_KEY"},"req_id":"req-key-2"}'
+    );
+
+    const vm = new VaultKeyManager();
+    await vm.unlockWithPassphrase(
+      GO_VECTOR_PASSPHRASE,
+      GO_VECTOR_SALT_B64,
+      false,
+      GO_VECTOR_PUBKEY_B64
+    );
+    const pubKey = await crypto.subtle.importKey(
+      "raw",
+      base64ToUint8Array(GO_VECTOR_PUBKEY_B64),
+      { name: "Ed25519" },
+      false,
+      ["verify"]
+    );
+
+    for (const [action, payload] of [
+      [ActionSetMachineAPIKey, setPayload],
+      [ActionDeleteMachineAPIKey, delPayload],
+    ] as const) {
+      const env = await vm.signWriteEnvelope("m-01", action, payload);
+      const { owner_sig, ...unsigned } = env;
+      const valid = await crypto.subtle.verify(
+        { name: "Ed25519" },
+        pubKey,
+        base64ToUint8Array(owner_sig),
+        new Uint8Array(canonicalWriteBytes(unsigned))
+      );
+      expect(valid).toBe(true);
+    }
+
+    const desc: CLIDescriptorView = {
+      id: "codex",
+      display_name: "Codex",
+      short_label: "codex",
+      single_cwd: false,
+      auth_modes: ["oauth", "api_key"],
+      api_key_envs: ["OPENAI_API_KEY"],
+      supports_oauth_account: true,
+    };
+    const item: MachineAPIKeyItem = {
+      env_key: "OPENAI_API_KEY",
+      provider_id: "openai",
+      display_name: "OpenAI",
+      source: "hydra_secret",
+      masked_hint: "••••7890",
+      consumers: ["codex", "omp"],
+      updated_at: 1796221500,
+    };
+    const listResp: ListMachineAPIKeysResponse = { machine_id: "m-01", keys: [item] };
+    const setResp: SetMachineAPIKeyResponse = { ok: true, item };
+    const delResp: DeleteMachineAPIKeyResponse = {
+      ok: true,
+      item: { ...item, source: "unset", masked_hint: undefined },
+    };
+    expect(desc.api_key_envs).toEqual(["OPENAI_API_KEY"]);
+    expect(listResp.keys[0].masked_hint).toBe("••••7890");
+    expect(setResp.ok).toBe(true);
+    expect(delResp.item.source).toBe("unset");
   });
 });

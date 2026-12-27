@@ -9,6 +9,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
 	"github.com/66Ronghua99/Hydra/internal/fssec"
@@ -19,12 +20,17 @@ type agentSpec struct {
 	baseArgs      []string
 }
 
-var allowedAgentSpecs = map[string]agentSpec{
-	"agy":       {defaultBinary: "agy", baseArgs: []string{"acp"}},
-	"omp":       {defaultBinary: "omp", baseArgs: []string{"acp"}},
-	"kimi-code": {defaultBinary: "kimi", baseArgs: []string{"acp"}},
-	"codex":     {defaultBinary: "codex", baseArgs: []string{"app-server", "--stdio"}},
-}
+var allowedAgentSpecs = func() map[string]agentSpec {
+	specs := clidesc.SupportedSpecs()
+	m := make(map[string]agentSpec, len(specs))
+	for _, s := range specs {
+		m[s.ID] = agentSpec{
+			defaultBinary: s.DefaultBinary,
+			baseArgs:      append([]string(nil), s.BrokerBaseArgs...),
+		}
+	}
+	return m
+}()
 
 var allowedEnvOverrideKeys = map[string]struct{}{
 	"HYDRA_SOCK":               {},
@@ -463,10 +469,18 @@ func validateEnvOverrides(agentType string, overrides []string) ([]string, error
 			out = append(out, kv)
 			continue
 		}
-		if _, ok := allowedEnvOverrideKeys[key]; !ok {
-			return nil, fmt.Errorf("disallowed env_override key %q", key)
+		if _, ok := allowedEnvOverrideKeys[key]; ok {
+			out = append(out, kv)
+			continue
 		}
-		out = append(out, kv)
+		if clidesc.CLIAllowsAPIKeyEnv(agentType, key) {
+			if err := clidesc.ValidateAPIKeyEnvValue(val); err != nil {
+				return nil, fmt.Errorf("invalid env_override %q: %w", key, err)
+			}
+			out = append(out, kv)
+			continue
+		}
+		return nil, fmt.Errorf("disallowed env_override key %q for agent_type %q", key, agentType)
 	}
 	return out, nil
 }

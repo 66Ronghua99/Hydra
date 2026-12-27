@@ -62,17 +62,72 @@ type CLIInstallJobSnapshot struct {
 	NeedsBinaryPathPin bool   `json:"needs_binary_path_pin,omitempty"`
 }
 
+// CLIDescriptorView exposes safe read-only CLI capability metadata from agent-server.
+type CLIDescriptorView struct {
+	ID                   string   `json:"id"`
+	DisplayName          string   `json:"display_name"`
+	ShortLabel           string   `json:"short_label"`
+	SingleCWD            bool     `json:"single_cwd,omitempty"`
+	AuthModes            []string `json:"auth_modes,omitempty"` // "oauth" | "api_key"
+	APIKeyEnvs           []string `json:"api_key_envs,omitempty"`
+	SupportsOAuthAccount bool     `json:"supports_oauth_account,omitempty"`
+}
+
+// MachineAPIKeyItem describes one allowlisted official provider API key slot
+// without ever returning plaintext key values.
+type MachineAPIKeyItem struct {
+	EnvKey      string   `json:"env_key"`
+	ProviderID  string   `json:"provider_id"`
+	DisplayName string   `json:"display_name"`
+	Source      string   `json:"source"` // "hydra_secret" | "host_env" | "unset"
+	MaskedHint  string   `json:"masked_hint,omitempty"`
+	Consumers   []string `json:"consumers"`
+	UpdatedAt   int64    `json:"updated_at,omitempty"`
+}
+
+// ListMachineAPIKeysResponse returns the write-only status of all allowlisted official API keys.
+type ListMachineAPIKeysResponse struct {
+	MachineID string              `json:"machine_id"`
+	Keys      []MachineAPIKeyItem `json:"keys"`
+}
+
+// SetMachineAPIKeyPayload is the signed-write payload for ActionSetMachineAPIKey.
+// Value is write-only and must never be echoed or logged.
+type SetMachineAPIKeyPayload struct {
+	EnvKey string `json:"env_key"`
+	Value  string `json:"value"`
+}
+
+// SetMachineAPIKeyResponse confirms an official API key was saved and returns its masked status.
+type SetMachineAPIKeyResponse struct {
+	OK   bool              `json:"ok"`
+	Item MachineAPIKeyItem `json:"item"`
+}
+
+// DeleteMachineAPIKeyPayload is the signed-write payload for ActionDeleteMachineAPIKey.
+type DeleteMachineAPIKeyPayload struct {
+	EnvKey string `json:"env_key"`
+}
+
+// DeleteMachineAPIKeyResponse confirms an official API key was deleted from Hydra local secrets
+// and returns the effective fallback status ("host_env" or "unset").
+type DeleteMachineAPIKeyResponse struct {
+	OK   bool              `json:"ok"`
+	Item MachineAPIKeyItem `json:"item"`
+}
+
 // GetMachineCLIStatusResponse returns full read-only CLI health and install state for a machine.
 type GetMachineCLIStatusResponse struct {
-	MachineID string                         `json:"machine_id"`
-	OS        string                         `json:"os"`
-	Arch      string                         `json:"arch"`
-	Prereqs   map[string]MachinePrereqStatus `json:"prereqs"`
-	Proxy     MachineProxySummary            `json:"proxy"`
-	CLIs      []MachineCLIItemStatus         `json:"clis"`
-	ActiveJob *CLIInstallJobSnapshot         `json:"active_job,omitempty"`
-	LastJob   *CLIInstallJobSnapshot         `json:"last_job,omitempty"`
-	CheckedAt int64                          `json:"checked_at"`
+	MachineID      string                         `json:"machine_id"`
+	OS             string                         `json:"os"`
+	Arch           string                         `json:"arch"`
+	Prereqs        map[string]MachinePrereqStatus `json:"prereqs"`
+	Proxy          MachineProxySummary            `json:"proxy"`
+	CLIs           []MachineCLIItemStatus         `json:"clis"`
+	CLIDescriptors []CLIDescriptorView            `json:"cli_descriptors,omitempty"`
+	ActiveJob      *CLIInstallJobSnapshot         `json:"active_job,omitempty"`
+	LastJob        *CLIInstallJobSnapshot         `json:"last_job,omitempty"`
+	CheckedAt      int64                          `json:"checked_at"`
 }
 
 // InstallMachineCLIPayload is the signed-write payload for ActionInstallMachineCLI.

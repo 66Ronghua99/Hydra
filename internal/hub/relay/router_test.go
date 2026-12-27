@@ -3449,3 +3449,18 @@ func TestIsKnownActionCoversCoworkerWorkGroups(t *testing.T) {
 		t.Fatalf("event %q must not be listed in isKnownAction", protocol.EventCoworkerGroupsUpdated)
 	}
 }
+
+func TestIsKnownActionCoversMachineAPIKeys(t *testing.T) {
+	for _, a := range []string{
+		protocol.ActionListMachineAPIKeys,
+		protocol.ActionSetMachineAPIKey,
+		protocol.ActionDeleteMachineAPIKey,
+	} {
+		if !isKnownAction(a) {
+			t.Fatalf("expected relay isKnownAction(%q) == true", a)
+		}
+		if got := rpcTimeoutForAction(a); got != rpcTimeout {
+			t.Fatalf("rpcTimeoutForAction(%q) = %v, want %v", a, got, rpcTimeout)
+		}
+	}
+}

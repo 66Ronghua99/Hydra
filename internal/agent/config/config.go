@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
 	"github.com/66Ronghua99/Hydra/internal/agent/fspolicy"
 	"github.com/66Ronghua99/Hydra/internal/agent/hubdial"
 	"github.com/66Ronghua99/Hydra/internal/crypto"
@@ -604,11 +605,10 @@ func validateAndApplyDefaults(cfg *Config, strictGlobs bool, sourcePath string) 
 	}
 	cfg.SecretDenyGlobs = mergedGlobs
 	if cfg.CLIPolicies == nil {
-		cfg.CLIPolicies = map[string]CLIPolicy{
-			"codex":     {DefaultPermission: "default", AllowFullAccess: true},
-			"omp":       {DefaultPermission: "default", AllowFullAccess: true},
-			"kimi-code": {DefaultPermission: "default", AllowFullAccess: true},
-			"agy":       {DefaultPermission: "default", AllowFullAccess: true},
+		ids := clidesc.SupportedIDs()
+		cfg.CLIPolicies = make(map[string]CLIPolicy, len(ids))
+		for _, id := range ids {
+			cfg.CLIPolicies[id] = CLIPolicy{DefaultPermission: "default", AllowFullAccess: true}
 		}
 	}
 	cfg.UpdateRepo = strings.TrimSpace(cfg.UpdateRepo)
@@ -844,7 +844,7 @@ func Enroll(ctx context.Context, opts EnrollOptions) (*Config, error) {
 	}
 	clis := opts.EnabledCLIs
 	if len(clis) == 0 {
-		clis = []string{"codex", "omp", "kimi-code", "agy"}
+		clis = clidesc.SupportedIDs()
 	}
 
 	var hubTransport hubdial.TransportConfig

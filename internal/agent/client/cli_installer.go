@@ -21,6 +21,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/agent/fspolicy"
 	"github.com/66Ronghua99/Hydra/internal/agent/guard"
@@ -324,15 +325,16 @@ func (m *CLIInstallManager) GetStatus(ctx context.Context, req protocol.GetMachi
 	m.mu.Unlock()
 
 	return &protocol.GetMachineCLIStatusResponse{
-		MachineID: m.machineID,
-		OS:        m.goos,
-		Arch:      m.goarch,
-		Prereqs:   probe.prereqs,
-		Proxy:     proxySummary,
-		CLIs:      clis,
-		ActiveJob: activeSnap,
-		LastJob:   lastSnap,
-		CheckedAt: probe.checkedAt,
+		MachineID:      m.machineID,
+		OS:             m.goos,
+		Arch:           m.goarch,
+		Prereqs:        probe.prereqs,
+		Proxy:          proxySummary,
+		CLIs:           clis,
+		CLIDescriptors: clidesc.DescriptorViews(),
+		ActiveJob:      activeSnap,
+		LastJob:        lastSnap,
+		CheckedAt:      probe.checkedAt,
 	}, nil
 }
 
@@ -375,15 +377,16 @@ func (m *CLIInstallManager) probeAll(ctx context.Context, now time.Time) *cached
 		FSPolicy:           policy,
 		ConfiguredPolicies: policies,
 	})
-	discByCLI := make(map[string]protocol.CLIBinaryDiscoveryItem, len(config.SupportedCLIs))
+	supportedIDs := clidesc.SupportedIDs()
+	discByCLI := make(map[string]protocol.CLIBinaryDiscoveryItem, len(supportedIDs))
 	if discResp != nil {
 		for _, item := range discResp.CLIs {
 			discByCLI[item.CLI] = item
 		}
 	}
 
-	cliProbes := make([]cachedCLIItemProbe, len(config.SupportedCLIs))
-	for i, cli := range config.SupportedCLIs {
+	cliProbes := make([]cachedCLIItemProbe, len(supportedIDs))
+	for i, cli := range supportedIDs {
 		i, cli := i, cli
 		disc := discByCLI[cli]
 		resolvedPath, needsPin := resolveBestCLIPath(disc)
@@ -554,10 +557,13 @@ func (m *CLIInstallManager) buildCLIItemStatus(
 		Version:              probe.version,
 	}
 
+	if spec, ok := clidesc.LookupSpec(probe.cli); ok && spec.DocsURL != "" {
+		item.DocsURL = spec.DocsURL
+	}
+
 	isWin := m.goos == "windows"
 	switch probe.cli {
 	case "codex":
-		item.DocsURL = "https://github.com/openai/codex"
 		item.GuidedCommand = "npm install -g @openai/codex@latest"
 		if prereqs["npm"].Available {
 			item.InstallStrategy = "auto_package"
@@ -569,7 +575,6 @@ func (m *CLIInstallManager) buildCLIItemStatus(
 			item.InstallPrereqDocsURL = "https://nodejs.org"
 		}
 	case "omp":
-		item.DocsURL = "https://github.com/can1357/oh-my-pi"
 		item.GuidedCommand = "npm install -g @oh-my-pi/pi-coding-agent@latest"
 		if prereqs["npm"].Available {
 			item.InstallStrategy = "auto_package"
@@ -581,7 +586,6 @@ func (m *CLIInstallManager) buildCLIItemStatus(
 			item.InstallPrereqDocsURL = "https://nodejs.org"
 		}
 	case "kimi-code":
-		item.DocsURL = "https://github.com/MoonshotAI/kimi-cli"
 		if isWin {
 			item.GuidedCommand = "irm https://code.kimi.com/install.ps1 | iex"
 		} else {
@@ -598,7 +602,6 @@ func (m *CLIInstallManager) buildCLIItemStatus(
 		}
 	case "agy":
 		item.InstallStrategy = "guided_copy"
-		item.DocsURL = "https://antigravity.google"
 		if isWin {
 			item.GuidedCommand = "irm https://antigravity.google/install.ps1 | iex"
 		} else {
