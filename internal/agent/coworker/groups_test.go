@@ -1057,3 +1057,261 @@ func TestCoworkerGroups_UDSRosterReadOnlyOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestCoworkerGroups_WaitingInputAndInFlightProtectedFromRemoval(t *testing.T) {
+	env := newGroupTestEnv(t)
+	ctx := context.Background()
+
+	env.createCoworker(t, "", "lead", "Lead", true)
+	env.createCoworker(t, "", "waiter", "Waiter", true)
+	env.createCoworker(t, "", "inflight", "InFlight", true)
+
+	grp, err := env.mgr.CreateCoworkerGroup(ctx, protocol.CreateCoworkerGroupRequest{
+		Name:          "Active Guard Squad",
+		DefaultLeadID: "lead",
+		Members: []protocol.CoworkerGroupMemberSpec{
+			{CoworkerID: "lead", DefaultAccess: "rw"},
+			{CoworkerID: "waiter", DefaultAccess: "rw"},
+			{CoworkerID: "inflight", DefaultAccess: "rw"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCoworkerGroup: %v", err)
+	}
+
+	roomRes, err := env.mgr.CreateWorkroom(ctx, protocol.CreateWorkroomRequest{
+		Title: "Active Guard Room",
+		LinkedGroups: []protocol.WorkroomLinkedGroupSpec{
+			{GroupID: grp.Group.ID, SyncMode: GroupSyncModeAuto},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkroom: %v", err)
+	}
+	roomID := roomRes.Workroom.ID
+
+	// Put `waiter` into DB `waiting_input` status, and leave `inflight` as DB `idle`
+	// while setting its in-memory turn state `inFlight=true` (microsecond pre-DB window).
+	waitingStatus := MemberStatusWaitingInput
+	if _, err := env.store.UpdateWorkroomMember(roomID, "waiter", MemberPatch{Status: &waitingStatus}); err != nil {
+		t.Fatalf("UpdateWorkroomMember(waiter waiting_input): %v", err)
+	}
+	env.mgr.mu.Lock()
+	env.mgr.ensureMemberStateLocked(memberKey{roomID: roomID, coworkerID: "inflight"}).inFlight = true
+	env.mgr.mu.Unlock()
+
+	// Remove both `waiter` and `inflight` from the group -> auto-sync MUST protect BOTH!
+	leadOnly := []protocol.CoworkerGroupMemberSpec{{CoworkerID: "lead", DefaultAccess: "rw"}}
+	updRes, err := env.mgr.UpdateCoworkerGroup(ctx, protocol.UpdateCoworkerGroupRequest{
+		GroupID: grp.Group.ID,
+		Members: &leadOnly,
+	})
+	if err != nil {
+		t.Fatalf("UpdateCoworkerGroup: %v", err)
+	}
+	rep, ok := updRes.RoomReports[roomID]
+	if !ok {
+		t.Fatalf("expected auto-sync report for room %s", roomID)
+	}
+	if len(rep.Removed) != 0 {
+		t.Fatalf("auto-sync must NOT kill waiting_input or inFlight members, got removed=%v", rep.Removed)
+	}
+	if len(rep.PendingRemovalsRunning) != 2 {
+		t.Fatalf("expected both waiter and inflight in PendingRemovalsRunning, got %+v", rep.PendingRemovalsRunning)
+	}
+
+	// Verify hydrateLinkedGroupsBatch counts DB `waiting_input` in PendingRemovalsRunning (NOT idle PendingRemovals).
+	gotRoom, err := env.mgr.GetWorkroom(ctx, protocol.GetWorkroomRequest{RoomID: roomID})
+	if err != nil {
+		t.Fatalf("GetWorkroom: %v", err)
+	}
+	if len(gotRoom.Workroom.LinkedGroups) != 1 {
+		t.Fatalf("expected 1 linked group, got %+v", gotRoom.Workroom.LinkedGroups)
+	}
+	lg := gotRoom.Workroom.LinkedGroups[0]
+	if !lg.OutOfSync || lg.PendingRemovalsRunning != 1 {
+		t.Fatalf("expected OutOfSync=true and PendingRemovalsRunning=1 for waiting_input member, got %+v", lg)
+	}
+
+	// Clear inFlight on `inflight` while keeping `waiter` in `waiting_input`.
+	// SyncWorkroomGroup with ForceRemoveRunning=false removes idle `inflight` but STILL protects `waiter`!
+	env.mgr.mu.Lock()
+	env.mgr.ensureMemberStateLocked(memberKey{roomID: roomID, coworkerID: "inflight"}).inFlight = false
+	env.mgr.mu.Unlock()
+
+	notifyFalse := false
+	syncNoForce, err := env.mgr.SyncWorkroomGroup(ctx, protocol.SyncWorkroomGroupRequest{
+		RoomID:             roomID,
+		GroupID:            grp.Group.ID,
+		ApplyRemovals:      true,
+		ForceRemoveRunning: false,
+		NotifyLead:         &notifyFalse,
+	})
+	if err != nil {
+		t.Fatalf("SyncWorkroomGroup(force=false): %v", err)
+	}
+	if len(syncNoForce.Report.Removed) != 1 || syncNoForce.Report.Removed[0] != "inflight" {
+		t.Fatalf("expected only idle inflight removed, got %+v", syncNoForce.Report)
+	}
+	if len(syncNoForce.Report.PendingRemovalsRunning) != 1 || syncNoForce.Report.PendingRemovalsRunning[0] != "waiter" {
+		t.Fatalf("expected waiting_input waiter still protected in PendingRemovalsRunning, got %+v", syncNoForce.Report)
+	}
+
+	// Only explicit ForceRemoveRunning=true removes the waiting_input member and clears OutOfSync!
+	syncForce, err := env.mgr.SyncWorkroomGroup(ctx, protocol.SyncWorkroomGroupRequest{
+		RoomID:             roomID,
+		GroupID:            grp.Group.ID,
+		ApplyRemovals:      true,
+		ForceRemoveRunning: true,
+		NotifyLead:         &notifyFalse,
+	})
+	if err != nil {
+		t.Fatalf("SyncWorkroomGroup(force=true): %v", err)
+	}
+	if len(syncForce.Report.Removed) != 1 || syncForce.Report.Removed[0] != "waiter" {
+		t.Fatalf("expected waiter removed with force_remove_running=true, got %+v", syncForce.Report)
+	}
+	if len(syncForce.Workroom.LinkedGroups) != 1 || syncForce.Workroom.LinkedGroups[0].OutOfSync {
+		t.Fatalf("expected link in sync after forced removal, got %+v", syncForce.Workroom.LinkedGroups)
+	}
+}
+
+func TestCoworkerGroups_ConcurrentSyncAndInviteCapAndRace(t *testing.T) {
+	env := newGroupTestEnv(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// Create 26 global coworkers (> MaxMembersPerWorkroom=16).
+	for i := 1; i <= 26; i++ {
+		env.createCoworker(t, "", fmt.Sprintf("cc-%02d", i), fmt.Sprintf("CC %02d", i), true)
+	}
+
+	roomRes, err := env.mgr.CreateWorkroom(ctx, protocol.CreateWorkroomRequest{
+		Title: "Concurrency Stress Room",
+		Members: []protocol.WorkroomMemberInviteSpec{
+			{CoworkerID: "cc-01"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkroom: %v", err)
+	}
+	roomID := roomRes.Workroom.ID
+
+	// Build two overlapping groups of 10 members each + 6 direct invites -> 25 concurrent additions competing for 15 free slots.
+	grp1Members := make([]protocol.CoworkerGroupMemberSpec, 0, 10)
+	for i := 2; i <= 11; i++ {
+		grp1Members = append(grp1Members, protocol.CoworkerGroupMemberSpec{CoworkerID: fmt.Sprintf("cc-%02d", i)})
+	}
+	grp2Members := make([]protocol.CoworkerGroupMemberSpec, 0, 10)
+	for i := 10; i <= 19; i++ {
+		grp2Members = append(grp2Members, protocol.CoworkerGroupMemberSpec{CoworkerID: fmt.Sprintf("cc-%02d", i)})
+	}
+
+	grp1, err := env.mgr.CreateCoworkerGroup(ctx, protocol.CreateCoworkerGroupRequest{
+		Name:    "Concurrent Group 1",
+		Members: grp1Members,
+	})
+	if err != nil {
+		t.Fatalf("CreateCoworkerGroup 1: %v", err)
+	}
+	grp2, err := env.mgr.CreateCoworkerGroup(ctx, protocol.CreateCoworkerGroupRequest{
+		Name:    "Concurrent Group 2",
+		Members: grp2Members,
+	})
+	if err != nil {
+		t.Fatalf("CreateCoworkerGroup 2: %v", err)
+	}
+
+	notifyFalse := false
+	var wg sync.WaitGroup
+	// Goroutine 1 & 2: concurrent ImportGroupToWorkroom + SyncWorkroomGroup on grp1 & grp2.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = env.mgr.ImportGroupToWorkroom(ctx, protocol.ImportGroupToWorkroomRequest{
+			RoomID:     roomID,
+			GroupID:    grp1.Group.ID,
+			SyncMode:   GroupSyncModeAuto,
+			NotifyLead: &notifyFalse,
+		})
+		_, _ = env.mgr.SyncWorkroomGroup(ctx, protocol.SyncWorkroomGroupRequest{
+			RoomID:        roomID,
+			GroupID:       grp1.Group.ID,
+			ApplyRemovals: false,
+			NotifyLead:    &notifyFalse,
+		})
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = env.mgr.ImportGroupToWorkroom(ctx, protocol.ImportGroupToWorkroomRequest{
+			RoomID:     roomID,
+			GroupID:    grp2.Group.ID,
+			SyncMode:   GroupSyncModeAuto,
+			NotifyLead: &notifyFalse,
+		})
+		_, _ = env.mgr.SyncWorkroomGroup(ctx, protocol.SyncWorkroomGroupRequest{
+			RoomID:        roomID,
+			GroupID:       grp2.Group.ID,
+			ApplyRemovals: false,
+			NotifyLead:    &notifyFalse,
+		})
+	}()
+	// Goroutine 3: concurrent UpdateCoworkerGroup (auto-sync propagation).
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		updated := append([]protocol.CoworkerGroupMemberSpec{}, grp1Members...)
+		updated = append(updated, protocol.CoworkerGroupMemberSpec{CoworkerID: "cc-20"})
+		_, _ = env.mgr.UpdateCoworkerGroup(ctx, protocol.UpdateCoworkerGroupRequest{
+			GroupID: grp1.Group.ID,
+			Members: &updated,
+		})
+	}()
+	// Goroutines 4..9: concurrent InviteWorkroomMember for cc-21..cc-26.
+	for i := 21; i <= 26; i++ {
+		cid := fmt.Sprintf("cc-%02d", i)
+		wg.Add(1)
+		go func(coworkerID string) {
+			defer wg.Done()
+			_, _ = env.mgr.InviteWorkroomMember(ctx, protocol.InviteWorkroomMemberRequest{
+				RoomID:     roomID,
+				CoworkerID: coworkerID,
+				NotifyLead: &notifyFalse,
+			})
+		}(cid)
+	}
+
+	doneCh := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(doneCh)
+	}()
+	select {
+	case <-doneCh:
+	case <-ctx.Done():
+		t.Fatalf("concurrent group sync + invite deadlocked: %v", ctx.Err())
+	}
+
+	got, err := env.mgr.GetWorkroom(ctx, protocol.GetWorkroomRequest{RoomID: roomID})
+	if err != nil {
+		t.Fatalf("GetWorkroom after stress: %v", err)
+	}
+	if len(got.Workroom.Members) > MaxMembersPerWorkroom {
+		t.Fatalf("workroom exceeded MaxMembersPerWorkroom (%d): got %d members", MaxMembersPerWorkroom, len(got.Workroom.Members))
+	}
+	if len(got.Workroom.Members) != MaxMembersPerWorkroom {
+		t.Fatalf("expected room to fill exactly to %d under 26 concurrent candidates, got %d", MaxMembersPerWorkroom, len(got.Workroom.Members))
+	}
+
+	// Direct Store.AddWorkroomMember on a full (16-member) room must fail atomically with ErrInvalidInput.
+	env.createCoworker(t, "", "cc-overflow", "Overflow", true)
+	if _, err := env.store.AddWorkroomMember(protocol.WorkroomMember{
+		RoomID:      roomID,
+		CoworkerID:  "cc-overflow",
+		DisplayName: "Overflow",
+		Status:      MemberStatusIdle,
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected Store.AddWorkroomMember to enforce MaxMembersPerWorkroom with ErrInvalidInput, got %v", err)
+	}
+}

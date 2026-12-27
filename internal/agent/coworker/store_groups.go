@@ -868,7 +868,7 @@ func (s *Store) hydrateLinkedGroupsBatch(rooms []protocol.WorkroomSummary, idxBy
 				if _, inOther := otherUnion[syncedID]; inOther {
 					continue
 				}
-				if mem.Status == MemberStatusRunning {
+				if isMemberStatusActive(mem.Status) {
 					pendingRemRunning++
 				} else {
 					pendingRemIdle++

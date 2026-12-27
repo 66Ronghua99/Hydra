@@ -25,6 +25,14 @@ func (s *Store) AddWorkroomMember(member protocol.WorkroomMember) (protocol.Work
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	var memberCount int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM workroom_members WHERE room_id = ?`, member.RoomID).Scan(&memberCount); err != nil {
+		return protocol.WorkroomMember{}, fmt.Errorf("count workroom members: %w", err)
+	}
+	if memberCount >= MaxMembersPerWorkroom {
+		return protocol.WorkroomMember{}, fmt.Errorf("%w: workroom %q has reached the maximum member limit (%d)", ErrInvalidInput, member.RoomID, MaxMembersPerWorkroom)
+	}
+
 	if err := insertMemberTx(tx, member.RoomID, member, now); err != nil {
 		return protocol.WorkroomMember{}, err
 	}

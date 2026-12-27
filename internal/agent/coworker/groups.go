@@ -2,6 +2,7 @@ package coworker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	goruntime "runtime"
@@ -10,6 +11,17 @@ import (
 
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
+
+func isMemberStatusActive(status string) bool {
+	return status == MemberStatusRunning || status == MemberStatusWaitingInput
+}
+
+func (m *Manager) isMemberInFlight(roomID, coworkerID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st, ok := m.members[memberKey{roomID: roomID, coworkerID: coworkerID}]
+	return ok && st.inFlight
+}
 
 func boolOrDefault(ptr *bool, fallback bool) bool {
 	if ptr == nil {
@@ -279,15 +291,29 @@ func (m *Manager) UpdateCoworkerGroup(ctx context.Context, req protocol.UpdateCo
 
 	// Propagate per linked room in isolated transactions (never touch archived/completed or read-only).
 	for _, link := range links {
+		m.groupSyncMu.Lock()
 		room, rerr := m.store.GetWorkroom(link.RoomID)
 		if rerr != nil {
+			m.groupSyncMu.Unlock()
 			continue
 		}
 		if room.Status != WorkroomStatusActive && room.Status != WorkroomStatusPaused {
+			m.groupSyncMu.Unlock()
 			continue
 		}
-		if link.SyncMode == GroupSyncModeAuto && !m.isReadOnly() {
-			syncedRoom, report, serr := m.evaluateAndApplyGroupSync(ctx, room, updated, groupSyncOptions{
+		// Re-check latest link & group state under groupSyncMu to prevent stale snapshots.
+		freshLink, hasLink, lerr := m.store.GetWorkroomGroupLink(room.ID, updated.ID)
+		if lerr != nil || !hasLink {
+			m.groupSyncMu.Unlock()
+			continue
+		}
+		freshGroup, gerr := m.store.GetCoworkerGroup(updated.ID)
+		if gerr != nil {
+			m.groupSyncMu.Unlock()
+			continue
+		}
+		if freshLink.SyncMode == GroupSyncModeAuto && !m.isReadOnly() {
+			syncedRoom, report, serr := m.evaluateAndApplyGroupSync(ctx, room, freshGroup, groupSyncOptions{
 				DryRun:             false,
 				SyncMode:           GroupSyncModeAuto,
 				ApplyRemovals:      true,
@@ -296,6 +322,7 @@ func (m *Manager) UpdateCoworkerGroup(ctx context.Context, req protocol.UpdateCo
 				EventKind:          RosterEventKindGroupSynced,
 				UpdateLink:         true,
 			})
+			m.groupSyncMu.Unlock()
 			if serr != nil {
 				continue
 			}
@@ -303,6 +330,7 @@ func (m *Manager) UpdateCoworkerGroup(ctx context.Context, req protocol.UpdateCo
 			resp.RoomReports[room.ID] = report
 			m.emitWorkroomUpdated(syncedRoom)
 		} else {
+			m.groupSyncMu.Unlock()
 			// Manual mode: zero member mutation; re-read room so hydrated LinkedGroups
 			// reflects out_of_sync=true & pending counts, and push workroom.updated.
 			resp.PendingRoomIDs = append(resp.PendingRoomIDs, room.ID)
@@ -338,15 +366,20 @@ func (m *Manager) ImportGroupToWorkroom(ctx context.Context, req protocol.Import
 	if err != nil {
 		return nil, err
 	}
+
+	m.groupSyncMu.Lock()
 	room, err := m.store.GetWorkroom(req.RoomID)
 	if err != nil {
+		m.groupSyncMu.Unlock()
 		return nil, err
 	}
 	if room.Status == WorkroomStatusArchived || room.Status == WorkroomStatusCompleted {
+		m.groupSyncMu.Unlock()
 		return nil, fmt.Errorf("%w: workroom %q is %s", ErrConflict, req.RoomID, room.Status)
 	}
 	group, err := m.store.GetCoworkerGroup(req.GroupID)
 	if err != nil {
+		m.groupSyncMu.Unlock()
 		return nil, err
 	}
 
@@ -360,6 +393,7 @@ func (m *Manager) ImportGroupToWorkroom(ctx context.Context, req protocol.Import
 		EventKind:     RosterEventKindGroupImported,
 		UpdateLink:    true,
 	})
+	m.groupSyncMu.Unlock()
 	if err != nil {
 		return nil, err
 	}
@@ -376,22 +410,29 @@ func (m *Manager) SyncWorkroomGroup(ctx context.Context, req protocol.SyncWorkro
 	if m.isReadOnly() {
 		return nil, fmt.Errorf("%w: machine is in read-only mode", ErrReadOnly)
 	}
+
+	m.groupSyncMu.Lock()
 	room, err := m.store.GetWorkroom(req.RoomID)
 	if err != nil {
+		m.groupSyncMu.Unlock()
 		return nil, err
 	}
 	if room.Status == WorkroomStatusArchived || room.Status == WorkroomStatusCompleted {
+		m.groupSyncMu.Unlock()
 		return nil, fmt.Errorf("%w: workroom %q is %s", ErrConflict, req.RoomID, room.Status)
 	}
 	group, err := m.store.GetCoworkerGroup(req.GroupID)
 	if err != nil {
+		m.groupSyncMu.Unlock()
 		return nil, err
 	}
 	link, hasLink, err := m.store.GetWorkroomGroupLink(room.ID, group.ID)
 	if err != nil {
+		m.groupSyncMu.Unlock()
 		return nil, err
 	}
 	if !hasLink {
+		m.groupSyncMu.Unlock()
 		return nil, fmt.Errorf("%w: group %q is not linked to workroom %q", ErrNotFound, group.ID, room.ID)
 	}
 
@@ -404,6 +445,7 @@ func (m *Manager) SyncWorkroomGroup(ctx context.Context, req protocol.SyncWorkro
 		EventKind:          RosterEventKindGroupSynced,
 		UpdateLink:         true,
 	})
+	m.groupSyncMu.Unlock()
 	if err != nil {
 		return nil, err
 	}
@@ -587,7 +629,7 @@ func (m *Manager) evaluateAndApplyGroupSync(
 				delete(nextSyncedSet, syncedID)
 				continue
 			}
-			if mem.Status == MemberStatusRunning {
+			if isMemberStatusActive(mem.Status) || m.isMemberInFlight(room.ID, syncedID) {
 				if opts.ForceRemoveRunning && !opts.DryRun {
 					toRemove = append(toRemove, mem)
 					report.Removed = append(report.Removed, syncedID)
@@ -708,16 +750,35 @@ func (m *Manager) evaluateAndApplyGroupSync(
 	}
 
 	// 4. Apply additions (new members remain strictly idle; zero cold-start processes spawned).
+	// If a concurrent InviteWorkroomMember filled the 16-member cap or inserted the same coworker
+	// between evaluation and DB insert, degrade cleanly to SkippedCapacity / SkippedExisting so
+	// report.Added and synced_member_ids_json stay strictly consistent with SQLite.
 	roomToken, _ := m.store.GetWorkroomToken(room.ID)
+	actualAdded := make([]string, 0, len(toAdd))
 	for _, mem := range toAdd {
 		added, err := m.store.AddWorkroomMember(mem)
 		if err != nil {
+			delete(nextSyncedSet, mem.CoworkerID)
+			if errors.Is(err, ErrInvalidInput) && strings.Contains(err.Error(), "maximum member limit") {
+				report.SkippedCapacity = append(report.SkippedCapacity, protocol.GroupSyncSkippedMember{
+					CoworkerID: mem.CoworkerID,
+					ScopeRoot:  mem.ScopeRoot,
+					Reason:     fmt.Sprintf("workroom member limit (%d) reached", MaxMembersPerWorkroom),
+				})
+				continue
+			}
+			if errors.Is(err, ErrConflict) {
+				report.SkippedExisting = append(report.SkippedExisting, mem.CoworkerID)
+				continue
+			}
 			return protocol.WorkroomSummary{}, report, err
 		}
+		actualAdded = append(actualAdded, added.CoworkerID)
 		if strings.TrimSpace(roomToken) != "" {
 			_, _, _ = m.writeMemberAuthFiles(room.ID, added.CoworkerID, roomToken)
 		}
 	}
+	report.Added = actualAdded
 
 	// 5. Optional Lead & Charter inheritance on import.
 	leadChanged := false

@@ -186,6 +186,9 @@ type Manager struct {
 
 	mu                       sync.Mutex
 	roomMemMu                sync.Mutex
+	// groupSyncMu serializes Workroom <-> Group sync evaluations & mutations.
+	// Lock ordering invariant: groupSyncMu -> m.mu (never acquire groupSyncMu while holding m.mu).
+	groupSyncMu              sync.Mutex
 	ctx                      context.Context
 	cancel                   context.CancelFunc
 	wg                       sync.WaitGroup
