@@ -1,0 +1,122 @@
+version: "2"
+
+run:
+  timeout: 5m
+
+linters:
+  default: none
+  enable:
+    - depguard
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+  settings:
+    depguard:
+      rules:
+        taskhub_no_coworker:
+          list-mode: lax
+          files:
+            - "**/internal/agent/taskhub/*.go"
+            - "**/internal/agent/taskhub/**/*.go"
+            - "!$test"
+          deny:
+            - pkg: github.com/66Ronghua99/Hydra/internal/agent/coworker
+              desc: "taskhub must not depend on coworker (layer boundary enforced by internal/archtest)"
+        coworker_no_taskhub:
+          list-mode: lax
+          files:
+            - "**/internal/agent/coworker/*.go"
+            - "**/internal/agent/coworker/**/*.go"
+            - "!$test"
+          deny:
+            - pkg: github.com/66Ronghua99/Hydra/internal/agent/taskhub
+              desc: "coworker must not depend on taskhub (layer boundary enforced by internal/archtest)"
+        runtime_watcher_no_orchestrators:
+          list-mode: lax
+          files:
+            - "**/internal/agent/runtime/*.go"
+            - "**/internal/agent/runtime/**/*.go"
+            - "**/internal/agent/watcher/*.go"
+            - "**/internal/agent/watcher/**/*.go"
+            - "!$test"
+          deny:
+            - pkg: github.com/66Ronghua99/Hydra/internal/agent/taskhub
+              desc: "runtime and watcher must not depend on taskhub"
+            - pkg: github.com/66Ronghua99/Hydra/internal/agent/coworker
+              desc: "runtime and watcher must not depend on coworker"
+        hub_no_agent:
+          list-mode: lax
+          files:
+            - "**/internal/hub/*.go"
+            - "**/internal/hub/**/*.go"
+            - "!$test"
+          deny:
+            - pkg: github.com/66Ronghua99/Hydra/internal/agent
+              desc: "hub must remain decoupled from agent packages"
+        protocol_no_agent_or_hub:
+          list-mode: lax
+          files:
+            - "**/internal/protocol/*.go"
+            - "**/internal/protocol/**/*.go"
+            - "!$test"
+          deny:
+            - pkg: github.com/66Ronghua99/Hydra/internal/agent
+              desc: "protocol must not depend on agent"
+            - pkg: github.com/66Ronghua99/Hydra/internal/hub
+              desc: "protocol must not depend on hub"
+        fspolicy_fssec_no_higher_layers:
+          list-mode: lax
+          files:
+            - "**/internal/agent/fspolicy/*.go"
+            - "**/internal/agent/fspolicy/**/*.go"
+            - "**/internal/fssec/*.go"
+            - "**/internal/fssec/**/*.go"
+            - "!$test"
+          deny:
+            - pkg: github.com/66Ronghua99/Hydra/internal/agent/files
+              desc: "fspolicy and fssec must not depend on files"
+            - pkg: github.com/66Ronghua99/Hydra/internal/agent/coworker
+              desc: "fspolicy and fssec must not depend on coworker"
+            - pkg: github.com/66Ronghua99/Hydra/internal/agent/taskhub
+              desc: "fspolicy and fssec must not depend on taskhub"
+            - pkg: github.com/66Ronghua99/Hydra/internal/agent/runtime
+              desc: "fspolicy and fssec must not depend on runtime"
+    staticcheck:
+      checks:
+        - all
+        - -ST1000
+        - -ST1003
+        - -ST1005
+        - -ST1016
+        - -ST1020
+        - -ST1021
+        - -ST1022
+        - -QF1001
+        - -QF1003
+        - -QF1006
+        - -QF1008
+        - -QF1011
+        - -QF1012
+  exclusions:
+    generated: lax
+    presets:
+      - common-false-positives
+      - std-error-handling
+    rules:
+      # Intentional determinism assertion: HashToken(tok1) != HashToken(tok1)
+      - path: internal/crypto/crypto_test\.go
+        linters:
+          - staticcheck
+        text: "SA4000"
+      # TODO(Phase 1-2): Remove narrow grandfathered exclusions below as each mega-package is decomposed.
+      - path: internal/agent/(adapters/codex/adapter_test|coworker/room_memory|coworker/roster_memory|runtime/acp|runtime/manager|skillsmgr/manager)\.go
+        linters:
+          - ineffassign
+      - path: (internal/agent/adapters/codex/adapter_test|internal/agent/files/service|internal/agent/runtime/broker/broker_test|internal/agent/runtime/broker_reattach_test|internal/agent/runtime/manager|internal/hub/store/store_test)\.go
+        linters:
+          - staticcheck
+        text: "(S1005|S1008|S1021|SA4006)"
+      - path: (cmd/hydra/coworker|internal/agent/adapters/agy/hydration|internal/agent/client/raw_file_chunk_test|internal/agent/client/tunnel|internal/agent/coworker/preamble|internal/agent/coworker/store_workrooms|internal/agent/runtime/acp|internal/agent/runtime/broker/buffer|internal/agent/runtime/broker/server|internal/agent/runtime/manager|internal/agent/taskhub/manager_scheduler|internal/agent/watcher/manager_test|internal/agent/watcher/prompt_queue_test)\.go
+        linters:
+          - unused

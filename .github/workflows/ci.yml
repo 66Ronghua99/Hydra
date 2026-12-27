@@ -48,6 +48,50 @@ jobs:
           PR_LABELS_JSON: ${{ toJson(github.event.pull_request.labels.*.name) }}
         run: ./scripts/ci-detect-changes.sh
 
+  arch-guardrails:
+    name: Architecture & Dead-Code Guardrails
+    needs: [changes]
+    if: >-
+      needs.changes.outputs.run_go == 'true' ||
+      needs.changes.outputs.run_web == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run golangci-lint
+        if: needs.changes.outputs.run_go == 'true'
+        uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.11
+
+      - name: Run architecture & dead-code guardrails
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+        run: bash scripts/arch-check.sh
+
   test:
     name: Go & TypeScript Verification
     needs: [changes]
@@ -124,7 +168,7 @@ jobs:
         if: needs.changes.outputs.run_packaging_check == 'true'
         run: |
           set -euo pipefail
-          bash -n scripts/package-desktop.sh scripts/test-package-desktop.sh scripts/build-release.sh scripts/ci-detect-changes.sh scripts/dev-build-detect-changes.sh scripts/test-ci-workflows.sh scripts/macos-sign-and-notarize.sh scripts/overlay-signed-core-darwin.sh
+          bash -n scripts/arch-check.sh scripts/package-desktop.sh scripts/test-package-desktop.sh scripts/build-release.sh scripts/ci-detect-changes.sh scripts/dev-build-detect-changes.sh scripts/test-ci-workflows.sh scripts/macos-sign-and-notarize.sh scripts/overlay-signed-core-darwin.sh
           python3 - <<'PYEOF'
           import json
 

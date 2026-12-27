@@ -1,0 +1,15 @@
+{
+  "name": "hydra-workspace",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "arch:knip": "knip",
+    "arch:deps": "depcruise --config .dependency-cruiser.cjs packages/protocol-ts/src web/src",
+    "arch:check": "bash scripts/arch-check.sh"
+  },
+  "devDependencies": {
+    "dependency-cruiser": "^18.9.1",
+    "knip": "^6.59.0",
+    "typescript": "^5.9.3"
+  }
+}

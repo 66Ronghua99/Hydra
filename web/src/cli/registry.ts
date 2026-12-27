@@ -9,7 +9,6 @@ export const BUILTIN_CLI_ORDER = [
   "qwen-code",
   "claude",
 ] as const;
-export type BuiltinCLIId = (typeof BUILTIN_CLI_ORDER)[number];
 
 export interface CLIVisualMeta {
   id: string;

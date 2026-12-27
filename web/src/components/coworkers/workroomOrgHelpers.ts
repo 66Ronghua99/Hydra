@@ -10,13 +10,6 @@ export const MAX_ROOM_MANDATE_BYTES = 1024;
 export const MAX_WORKROOM_CHARTER_BYTES = MAX_GROUP_CHARTER_BYTES;
 export const DEFAULT_MAX_CONCURRENT_MEMBER_TURNS = 6;
 
-export const ORG_ROLE_TAGS: ReadonlyArray<WorkroomMemberRoleTag> = [
-  "lead",
-  "sub_lead",
-  "assistant",
-  "member",
-];
-
 export const ORG_ROLE_PRIORITY: Record<WorkroomMemberRoleTag, number> = {
   lead: 0,
   sub_lead: 1,

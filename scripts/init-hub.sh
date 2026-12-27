@@ -92,5 +92,5 @@ echo "  and store the 8 recovery codes offline (shown once)."
 echo
 echo "  Next steps:"
 echo "    Dev / SSH-tunnel mode:  ./scripts/start-hub-dev.sh"
-echo "    Production HTTPS mode:  ./scripts/start-hub-prod.sh <your-domain>"
+echo "    Production service:     ./scripts/install-hub-service.sh"
 echo "=============================================="

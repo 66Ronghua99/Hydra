@@ -6,11 +6,8 @@ export {
   getThemesByAppearance,
   resolveAppearanceFallback,
   resolveValidThemeId,
-  type BuiltinThemeId,
   type ThemeAppearance,
   type ThemeDefinition,
-  type ThemeId,
-  type ThemePreviewSwatches,
 } from "./registry.js";
 
 export {
@@ -21,13 +18,10 @@ export {
   resolveEffectiveTheme,
   sanitizeThemePreference,
   saveThemePreference,
-  type ThemeMode,
   type ThemePreference,
 } from "./storage.js";
 
 export {
   ThemeProvider,
   useTheme,
-  type ThemeContextValue,
-  type ThemeProviderProps,
 } from "./ThemeProvider.js";

@@ -21,10 +21,7 @@ import type {
   VaultKeyManager,
 } from "@hydra/protocol";
 import { CoworkerSkillsTab } from "./CoworkerSkillsTab.js";
-import {
-  CoworkerSetupChatPanel,
-  mergeCoworkerSetupSession,
-} from "./CoworkerSetupChatPanel.js";
+import { CoworkerSetupChatPanel } from "./CoworkerSetupChatPanel.js";
 import {
   CoworkerProfileTransferMenu,
   useTransferMenu,
@@ -38,7 +35,6 @@ import {
   canSaveCoworkerProfile,
   resolveTrustPreviewSoul,
   useCoworkerProfileState,
-  type CoworkerEditorFields,
 } from "./useCoworkerProfileState.js";
 import { useCoworkerSetupLifecycle } from "./useCoworkerSetupLifecycle.js";
 import {
@@ -52,9 +48,7 @@ export {
   buildTrustCoworkerPayload,
   buildUpdateCoworkerPayload,
   canSaveCoworkerProfile,
-  mergeCoworkerSetupSession,
   resolveTrustPreviewSoul,
-  type CoworkerEditorFields,
 };
 
 export type CoworkerProfileDocTab = "soul" | "memory" | "skills" | "setup";

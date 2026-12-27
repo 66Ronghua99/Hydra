@@ -21,14 +21,8 @@ import {
   CoworkerProfileDrawer,
   type CoworkerProfileDocTab,
 } from "./CoworkerProfileDrawer.js";
-import {
-  CoworkerTransferModal,
-  type CoworkerTransferModalMode,
-} from "./CoworkerTransferModal.js";
-import {
-  buildPortableCoworkerBundle,
-  type PortableCoworkerBundle,
-} from "./coworkerTransfer.js";
+import { CoworkerTransferModal } from "./CoworkerTransferModal.js";
+import { buildPortableCoworkerBundle } from "./coworkerTransfer.js";
 import { NewWorkroomModal } from "./NewWorkroomModal.js";
 import { RecruitCoworkerModal } from "./RecruitCoworkerModal.js";
 import { WorkroomGroupSyncModal } from "./WorkroomGroupSyncModal.js";
@@ -40,6 +34,7 @@ import type {
 } from "./coworkersState.js";
 import { coworkerCompositeKey } from "./coworkerUtils.js";
 import type {
+  CoworkerTransferModalState,
   InlineDiffModalState,
   InlineFileModalState,
 } from "./useCoworkersActions.js";
@@ -51,14 +46,6 @@ import {
 import { GitDiffModal } from "../GitDiffModal.js";
 import type { FileLinkCandidate } from "../../utils/resolveProjectFileLink.js";
 import { upsertDraftJobInList } from "../../hooks/coworkersDataHelpers.js";
-
-export interface CoworkerTransferModalState {
-  mode: CoworkerTransferModalMode;
-  targetMachine: MachineInfo;
-  expectedCoworkerId?: string;
-  initialBundle?: PortableCoworkerBundle;
-  sourceMachineName?: string;
-}
 
 export interface CoworkersModalsHostProps {
   client: HydraClient;

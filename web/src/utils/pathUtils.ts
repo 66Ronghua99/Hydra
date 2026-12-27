@@ -4,7 +4,6 @@ export interface PathBreadcrumb {
 }
 
 const WIN_DRIVE_PREFIX_RE = /^([A-Za-z]):([\\/])(.*)$/;
-const WIN_DRIVE_ROOT_RE = /^[A-Za-z]:[\\/]*$/;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const WIN_RESERVED_DEVICE_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
 
@@ -54,13 +53,6 @@ function collapsePathSegments(rawSegments: string[]): string[] {
  */
 export function isWindowsDrivePath(p: string): boolean {
   return WIN_DRIVE_PREFIX_RE.test(p.trim());
-}
-
-/**
- * Returns true if `p` is a Windows volume root such as `C:\`, `C:/`, or `C:`.
- */
-export function isWindowsDriveRoot(p: string): boolean {
-  return WIN_DRIVE_ROOT_RE.test(p.trim());
 }
 
 /**

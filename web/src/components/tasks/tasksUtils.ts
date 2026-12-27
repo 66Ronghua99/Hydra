@@ -198,38 +198,6 @@ export function getTaskStatusFilterOptions(
   ];
 }
 
-export const STARTER_PACKS: Array<{
-  id: InitBotPackRequest["pack"];
-  title: string;
-  desc: string;
-}> = [
-  {
-    id: "solo",
-    title: "Solo Assistant",
-    desc: "1 general.task + 1 readonly bot (agy · gemini-4-neon · high). Ready in 5 seconds.",
-  },
-  {
-    id: "dev-pr-flow",
-    title: "Dev → Review → Merge",
-    desc: "3-bot pipeline with isolated git worktrees, independent review, and Owner merge approval.",
-  },
-  {
-    id: "feature-branch-flow",
-    title: "Feature Branch Flow",
-    desc: "Multi-feature parallel branch development with per-branch serial merge and Owner-approved release merge into dev.",
-  },
-  {
-    id: "cron-ops",
-    title: "Scheduled Ops Watcher",
-    desc: "Weekday cron read-only health check bot with Needs You escalation.",
-  },
-  {
-    id: "pr-ci-hardened",
-    title: "Hardened PR + CI Queue",
-    desc: "Full Dev/Review/Merge team + hourly CI/PR watcher with rate limits & strict hop caps.",
-  },
-];
-
 export const TASK_STATUS_FILTER_OPTIONS: ReadonlyArray<{
   value: string;
   label: string;

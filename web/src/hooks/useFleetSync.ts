@@ -523,13 +523,6 @@ export function reduceSessionRebound(
   };
 }
 
-export interface ParallelFleetRefreshResult {
-  machines: MachineInfo[];
-  sessionsByMachine: Record<string, SessionSummary[]>;
-  validIds: Set<string>;
-  snapshotDirty: boolean;
-}
-
 /**
  * M1: Runs `listMachines()` and `streamSessions()` concurrently while guaranteeing
  * deterministic pruning and capability merging regardless of which settles first:

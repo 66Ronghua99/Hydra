@@ -64,8 +64,6 @@ export {
 export {
   OptimisticUserMessageBubble,
   LiveStreamTail,
-  type OptimisticUserMessageBubbleProps,
-  type LiveStreamTailProps,
 } from "../components/chat/SessionMessageList.js";
 
 export {
