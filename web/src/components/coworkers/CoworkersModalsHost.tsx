@@ -31,6 +31,7 @@ import {
 import { NewWorkroomModal } from "./NewWorkroomModal.js";
 import { RecruitCoworkerModal } from "./RecruitCoworkerModal.js";
 import { WorkroomGroupSyncModal } from "./WorkroomGroupSyncModal.js";
+import { WorkroomOrgModal } from "./WorkroomOrgModal.js";
 import { WorkroomScheduleModal } from "./WorkroomScheduleModal.js";
 import type {
   CoworkersSubView,
@@ -78,6 +79,8 @@ export interface CoworkersModalsHostProps {
   onGroupSaved?: (group: CoworkerGroup) => void;
   groupSyncModal?: { groupId: string; groupName: string } | null;
   onCloseGroupSyncModal?: () => void;
+  showOrgModal?: boolean;
+  onCloseOrgModal?: () => void;
   onWorkroomUpdated?: (workroom: WorkroomSummary) => void;
   showRecruitModal: boolean;
   recruitDefaultScopeRoot?: string;
@@ -133,6 +136,8 @@ export function CoworkersModalsHost({
   onGroupSaved,
   groupSyncModal = null,
   onCloseGroupSyncModal,
+  showOrgModal = false,
+  onCloseOrgModal,
   onWorkroomUpdated,
   showRecruitModal,
   recruitDefaultScopeRoot = "",
@@ -359,6 +364,22 @@ export function CoworkersModalsHost({
             });
             setSubView("roster");
             setSelectedRosterKey(coworkerCompositeKey(detail.summary));
+          }}
+          onRequestUnlock={onRequestUnlock}
+        />
+      )}
+
+      {/* Workroom Org Hierarchy & Charter Modal */}
+      {showOrgModal && selectedWorkroom && activeMachineId && onCloseOrgModal && (
+        <WorkroomOrgModal
+          client={client}
+          vault={vault}
+          machineId={activeMachineId}
+          workroom={selectedWorkroom}
+          writesDisabled={writesDisabled}
+          onClose={onCloseOrgModal}
+          onUpdated={(updatedRoom) => {
+            onWorkroomUpdated?.(updatedRoom);
           }}
           onRequestUnlock={onRequestUnlock}
         />

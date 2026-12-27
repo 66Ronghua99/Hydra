@@ -9,6 +9,7 @@ import {
   FileText,
   FolderOpen,
   Image as ImageIcon,
+  Network,
   Play,
   RefreshCw,
   Star,
@@ -357,6 +358,8 @@ function RoomFeedMessageCardInner({
           return <RefreshCw className="h-3 w-3 text-info shrink-0" />;
         case "lead_changed":
           return <Star className="h-3 w-3 text-accent-text fill-current shrink-0" />;
+        case "org_updated":
+          return <Network className="h-3 w-3 text-accent-text shrink-0" />;
         default:
           return <UserPlus className="h-3 w-3 text-success shrink-0" />;
       }

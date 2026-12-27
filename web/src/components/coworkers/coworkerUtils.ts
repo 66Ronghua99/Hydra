@@ -413,7 +413,7 @@ export async function dispatchSignedCoworkerAction<T = unknown>(opts: {
   action: string;
   payload: unknown;
   onRequestUnlock: () => void;
-}): Promise<{ ok: boolean; payload?: T; error?: string; locked?: boolean }> {
+}): Promise<{ ok: boolean; payload?: T; code?: string; error?: string; locked?: boolean }> {
   if (!opts.machineId) return { ok: false, error: "No machine selected" };
   if (!opts.vault.isUnlocked()) {
     opts.onRequestUnlock();
@@ -423,7 +423,7 @@ export async function dispatchSignedCoworkerAction<T = unknown>(opts: {
     const env = await opts.vault.signWriteEnvelope(opts.machineId, opts.action, opts.payload);
     const resp = await opts.client.rpc<T>(opts.machineId, opts.action, env);
     if (resp.error) {
-      return { ok: false, error: resp.error.message };
+      return { ok: false, code: resp.error.code, error: resp.error.message };
     }
     return { ok: true, payload: resp.payload };
   } catch (e) {
