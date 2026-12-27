@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { HydraClient, VaultKeyManager } from "@hydra/protocol";
+import {
+  ActionCancelTaskHubDraft,
+  ActionDismissTaskHubDraft,
+  type HydraClient,
+  type TaskHubDraftJob,
+  type VaultKeyManager,
+} from "@hydra/protocol";
 import { translate, type TranslateFn } from "../../i18n/index.js";
 import {
   useTasksActions,
@@ -55,15 +61,31 @@ vi.mock("react", async (importOriginal) => {
     return (hookState.slots[idx] as { fn: unknown }).fn;
   }) as unknown as typeof actual.useCallback;
 
+  const useEffect = ((fn: () => void | (() => void), deps?: unknown[]) => {
+    const idx = hookState.cursor++;
+    const prev = hookState.slots[idx] as
+      | { deps?: unknown[]; cleanup?: void | (() => void) }
+      | undefined;
+    if (!prev || depsChanged(prev.deps, deps)) {
+      if (typeof prev?.cleanup === "function") {
+        prev.cleanup();
+      }
+      const cleanup = fn();
+      hookState.slots[idx] = { deps, cleanup };
+    }
+  }) as unknown as typeof actual.useEffect;
+
   return {
     ...actual,
     default: {
       ...actual,
       useState,
       useCallback,
+      useEffect,
     },
     useState,
     useCallback,
+    useEffect,
   };
 });
 
@@ -273,5 +295,165 @@ describe("useTasksActions", () => {
     expect(vault.signWriteEnvelope).toHaveBeenCalledTimes(2);
     expect(rpc).toHaveBeenCalledTimes(1);
     expect(refreshAll).toHaveBeenCalledTimes(1);
+  });
+
+  it("gates cancelDraftJob and dismissDraftJob on vault unlock", async () => {
+    const rpc = vi.fn();
+    const onRequestUnlock = vi.fn();
+    const opts: UseTasksActionsOptions = {
+      client: { rpc } as unknown as HydraClient,
+      vault: makeVault(false),
+      machineId: "m-1",
+      refreshAll: vi.fn(async () => {}),
+      onRequestUnlock,
+      setErr: vi.fn(),
+      t: tEn,
+    };
+
+    const { cancelDraftJob, dismissDraftJob } = renderHook(() => useTasksActions(opts));
+    await cancelDraftJob("job-1");
+    await dismissDraftJob("job-2");
+
+    expect(onRequestUnlock).toHaveBeenCalledTimes(2);
+    expect(rpc).not.toHaveBeenCalled();
+  });
+
+  it("signs cancelDraftJob RPC, upserts returned job, and clears busyDraftJobId", async () => {
+    const cancelledJob = {
+      id: "job-cancel-1",
+      status: "cancelled",
+      mode: "task",
+      scope_root: "",
+    } as unknown as TaskHubDraftJob;
+    const rpc = vi.fn(async () => ({ payload: { job: cancelledJob } }));
+    const vault = makeVault(true);
+    const setErr = vi.fn();
+    const upsertDraftJob = vi.fn();
+
+    const opts: UseTasksActionsOptions = {
+      client: { rpc } as unknown as HydraClient,
+      vault,
+      machineId: "m-1",
+      refreshAll: vi.fn(async () => {}),
+      onRequestUnlock: vi.fn(),
+      setErr,
+      t: tEn,
+      upsertDraftJob,
+    };
+
+    const { cancelDraftJob } = renderHook(() => useTasksActions(opts));
+    await cancelDraftJob("job-cancel-1");
+
+    expect(vault.signWriteEnvelope).toHaveBeenCalledWith("m-1", ActionCancelTaskHubDraft, {
+      job_id: "job-cancel-1",
+    });
+    expect(rpc).toHaveBeenCalledWith(
+      "m-1",
+      ActionCancelTaskHubDraft,
+      expect.objectContaining({ action: ActionCancelTaskHubDraft })
+    );
+    expect(setErr).toHaveBeenCalledWith("");
+    expect(upsertDraftJob).toHaveBeenCalledWith(cancelledJob);
+    expect(renderHook(() => useTasksActions(opts)).busyDraftJobId).toBeNull();
+  });
+
+  it("reports RPC error and thrown error on cancelDraftJob without calling upsertDraftJob", async () => {
+    const rpc = vi
+      .fn()
+      .mockResolvedValueOnce({ error: { code: "denied", message: "cannot cancel" } })
+      .mockRejectedValueOnce("non-error-value");
+    const setErr = vi.fn();
+    const upsertDraftJob = vi.fn();
+
+    const opts: UseTasksActionsOptions = {
+      client: { rpc } as unknown as HydraClient,
+      vault: makeVault(true),
+      machineId: "m-1",
+      refreshAll: vi.fn(async () => {}),
+      onRequestUnlock: vi.fn(),
+      setErr,
+      t: tEn,
+      upsertDraftJob,
+    };
+
+    const { cancelDraftJob } = renderHook(() => useTasksActions(opts));
+    await cancelDraftJob("job-err-1");
+    expect(setErr).toHaveBeenCalledWith("cannot cancel");
+
+    await cancelDraftJob("job-err-2");
+    expect(setErr).toHaveBeenCalledWith(tEn("tasks.aiDraft.preview.cancelFailed"));
+    expect(upsertDraftJob).not.toHaveBeenCalled();
+    expect(renderHook(() => useTasksActions(opts)).busyDraftJobId).toBeNull();
+  });
+
+  it("signs dismissDraftJob RPC, calls removeDraftJob on success, and reports errors", async () => {
+    const rpc = vi
+      .fn()
+      .mockResolvedValueOnce({ payload: { ok: true } })
+      .mockResolvedValueOnce({ error: { code: "denied", message: "cannot dismiss" } })
+      .mockRejectedValueOnce(new Error("network down"));
+    const vault = makeVault(true);
+    const setErr = vi.fn();
+    const removeDraftJob = vi.fn();
+
+    const opts: UseTasksActionsOptions = {
+      client: { rpc } as unknown as HydraClient,
+      vault,
+      machineId: "m-1",
+      refreshAll: vi.fn(async () => {}),
+      onRequestUnlock: vi.fn(),
+      setErr,
+      t: tEn,
+      removeDraftJob,
+    };
+
+    const { dismissDraftJob } = renderHook(() => useTasksActions(opts));
+    await dismissDraftJob("job-dismiss-1");
+
+    expect(vault.signWriteEnvelope).toHaveBeenCalledWith("m-1", ActionDismissTaskHubDraft, {
+      job_id: "job-dismiss-1",
+    });
+    expect(removeDraftJob).toHaveBeenCalledWith("job-dismiss-1");
+
+    await dismissDraftJob("job-dismiss-2");
+    expect(setErr).toHaveBeenCalledWith("cannot dismiss");
+
+    await dismissDraftJob("job-dismiss-3");
+    expect(setErr).toHaveBeenCalledWith("network down");
+    expect(removeDraftJob).toHaveBeenCalledTimes(1);
+    expect(renderHook(() => useTasksActions(opts)).busyDraftJobId).toBeNull();
+  });
+
+  it("resets busyDraftJobId cleanly when machineId switches mid-flight", async () => {
+    let resolveRpc!: (val: unknown) => void;
+    const rpc = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveRpc = resolve;
+        })
+    );
+    const baseOpts: UseTasksActionsOptions = {
+      client: { rpc } as unknown as HydraClient,
+      vault: makeVault(true),
+      machineId: "m-1",
+      refreshAll: vi.fn(async () => {}),
+      onRequestUnlock: vi.fn(),
+      setErr: vi.fn(),
+      t: tEn,
+    };
+
+    const { cancelDraftJob } = renderHook(() => useTasksActions(baseOpts));
+    const pending = cancelDraftJob("job-in-flight");
+    await Promise.resolve();
+    expect(renderHook(() => useTasksActions(baseOpts)).busyDraftJobId).toBe("job-in-flight");
+
+    // Switching machines clears busyDraftJobId via effect
+    renderHook(() => useTasksActions({ ...baseOpts, machineId: "m-2" }));
+    expect(
+      renderHook(() => useTasksActions({ ...baseOpts, machineId: "m-2" })).busyDraftJobId
+    ).toBeNull();
+
+    resolveRpc({ payload: {} });
+    await pending;
   });
 });
