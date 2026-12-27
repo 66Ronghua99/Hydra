@@ -60,7 +60,7 @@ export function ConfirmActionModal({
     };
   }, [open, isTabVisible, busy]);
 
-  if (!open) return null;
+  if (!open || !isTabVisible) return null;
 
   const handleConfirmClick = () => {
     if (busy || confirmingRef.current) return;

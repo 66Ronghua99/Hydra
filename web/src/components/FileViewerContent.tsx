@@ -132,12 +132,17 @@ export function FileViewerContent({
   const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const savingRef = useRef(false);
   const initializedEditKeyRef = useRef<string>("");
+  const expectedSHA256Ref = useRef(expectedSHA256);
+  expectedSHA256Ref.current = expectedSHA256;
+  const activeTargetKeyRef = useRef(initialKey);
+  const saveEpochRef = useRef(0);
 
   useEffect(() => {
     unmountedRef.current = false;
     return () => {
       unmountedRef.current = true;
       reqSeqRef.current += 1;
+      saveEpochRef.current += 1;
       if (attachedTimerRef.current !== null) {
         clearTimeout(attachedTimerRef.current);
       }
@@ -165,6 +170,10 @@ export function FileViewerContent({
   const activeErr = loadedErr?.key === targetKey ? loadedErr.message : "";
   const activeVideoMeta = videoMeta?.key === targetKey ? videoMeta : null;
   const isMarkdown = !isVideoCandidate && previewKind === "markdown";
+  if (activeTargetKeyRef.current !== targetKey) {
+    activeTargetKeyRef.current = targetKey;
+    saveEpochRef.current += 1;
+  }
 
   const writeGate = useMemo(
     () =>
@@ -316,12 +325,17 @@ export function FileViewerContent({
         } else {
           setLoadedFile({ key: reqKey, data: result.data, blobUrl: result.blobUrl });
           if (resetDraft) {
+            saveEpochRef.current += 1;
             setDraftContent(result.data.content);
             setSavedContent(result.data.content);
             setExpectedSHA256(result.data.sha256 ?? "");
             setConflictState(null);
             setSaveErr("");
-          } else if (initializedEditKeyRef.current === reqKey && result.data.sha256 && !expectedSHA256) {
+          } else if (
+            initializedEditKeyRef.current === reqKey &&
+            result.data.sha256 &&
+            !expectedSHA256Ref.current
+          ) {
             setExpectedSHA256(result.data.sha256);
           }
         }
@@ -331,7 +345,7 @@ export function FileViewerContent({
         }
       }
     },
-    [client, machineId, projectPath, filePath, isVideoCandidate, t, expectedSHA256]
+    [client, machineId, projectPath, filePath, isVideoCandidate, t]
   );
 
   useEffect(() => {
@@ -351,23 +365,44 @@ export function FileViewerContent({
         return;
       }
 
+      const saveTargetKey = targetKey;
+      const saveEpoch = saveEpochRef.current;
+      const isSaveStillCurrent = () =>
+        !unmountedRef.current &&
+        activeTargetKeyRef.current === saveTargetKey &&
+        saveEpochRef.current === saveEpoch;
+
       savingRef.current = true;
       setSaving(true);
       setSaveErr("");
 
       try {
-        let shaToUse = overrideExpectedSha ?? expectedSHA256;
+        let shaToUse = overrideExpectedSha ?? expectedSHA256Ref.current;
         if (!shaToUse) {
-          // Ensure we have a valid SHA256 from server before writing (e.g. legacy cached read).
-          const fresh = await client.rpc<{ sha256?: string }>(machineId, "file_read", {
-            project_path: projectPath,
-            rel_path: filePath,
-          });
+          // Legacy cached read without sha256: verify disk content still matches our
+          // baseline before adopting server sha256; never silently bypass CAS.
+          const fresh = await client.rpc<{ sha256?: string; content?: string }>(
+            machineId,
+            "file_read",
+            {
+              project_path: projectPath,
+              rel_path: filePath,
+            }
+          );
+          if (!isSaveStillCurrent()) return;
           if (fresh.error) {
             setSaveErr(`${fresh.error.code}: ${fresh.error.message}`);
             return;
           }
-          shaToUse = fresh.payload?.sha256 ?? "";
+          const freshSha = fresh.payload?.sha256 ?? "";
+          if (!freshSha || fresh.payload?.content !== savedContent) {
+            setConflictState({
+              message: "file was modified externally",
+              currentSha256: freshSha || null,
+            });
+            return;
+          }
+          shaToUse = freshSha;
         }
 
         const payload: FileWriteRequest = {
@@ -380,7 +415,7 @@ export function FileViewerContent({
         const envelope = await vault.signWriteEnvelope(machineId, ActionFileWrite, payload);
         const resp = await client.writeFile(machineId, envelope);
 
-        if (unmountedRef.current) return;
+        if (!isSaveStillCurrent()) return;
 
         if (resp.error) {
           if (resp.error.code === "ERR_CONFLICT") {
@@ -403,11 +438,11 @@ export function FileViewerContent({
           sha256: nextSha,
           truncated: false,
         };
-        runtimeMemoryCache.setFile(targetKey, {
+        runtimeMemoryCache.setFile(saveTargetKey, {
           machineId,
           data: nextFileData,
         });
-        setLoadedFile({ key: targetKey, data: nextFileData });
+        setLoadedFile({ key: saveTargetKey, data: nextFileData });
         setSavedContent(draftContent);
         setExpectedSHA256(nextSha);
         setConflictState(null);
@@ -420,7 +455,7 @@ export function FileViewerContent({
         }, 1800);
         onSaved?.(filePath);
       } catch (err) {
-        if (!unmountedRef.current) {
+        if (isSaveStillCurrent()) {
           setSaveErr(err instanceof Error ? err.message : t("files.editor.saveFailed"));
         }
       } finally {
@@ -435,12 +470,12 @@ export function FileViewerContent({
       activeFile,
       writeGate.canEditFile,
       onRequestUnlock,
-      expectedSHA256,
       client,
       machineId,
       projectPath,
       filePath,
       draftContent,
+      savedContent,
       workroomId,
       targetKey,
       onSaved,
@@ -913,7 +948,7 @@ export function FileViewerContent({
                 <div
                   className={
                     editMode === "split" && isMarkdown
-                      ? "w-1/2 min-w-0 h-full border-r border-line-subtle overflow-hidden"
+                      ? "w-full md:w-1/2 min-w-0 h-full md:border-r border-line-subtle overflow-hidden"
                       : "w-full min-w-0 h-full overflow-hidden"
                   }
                 >

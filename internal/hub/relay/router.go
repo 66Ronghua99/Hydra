@@ -1917,7 +1917,7 @@ func rpcTimeoutForAction(action string) time.Duration {
 		return refreshAccountRPCTimeout
 	case protocol.ActionFileRead:
 		return fileReadRPCTimeout
-	case protocol.ActionFileTree:
+	case protocol.ActionFileTree, protocol.ActionFileDelete:
 		return fileTreeRPCTimeout
 	default:
 		return rpcTimeout

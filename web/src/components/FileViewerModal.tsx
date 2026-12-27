@@ -99,7 +99,8 @@ interface HighlightRange {
 type PendingDiscardAction =
   | { kind: "close" }
   | { kind: "open_file"; path: string; range?: HighlightRange; initialEditMode?: boolean }
-  | { kind: "reload" };
+  | { kind: "reload" }
+  | { kind: "new_file"; parentDir: string };
 
 export function FileViewerModal({
   client,
@@ -151,6 +152,9 @@ export function FileViewerModal({
 
   const lineRef = useRef<HTMLDivElement | null>(null);
   const fileReqSeqRef = useRef(0);
+  const dirEpochRef = useRef(0);
+  const activeTargetKeyRef = useRef("");
+  const saveEpochRef = useRef(0);
   const unmountedRef = useRef(false);
   const savingRef = useRef(false);
   const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -161,6 +165,8 @@ export function FileViewerModal({
     return () => {
       unmountedRef.current = true;
       fileReqSeqRef.current += 1;
+      dirEpochRef.current += 1;
+      saveEpochRef.current += 1;
       if (savedTimerRef.current !== null) {
         clearTimeout(savedTimerRef.current);
       }
@@ -169,6 +175,7 @@ export function FileViewerModal({
 
   const loadDir = useCallback(
     async (relDir: string) => {
+      const epoch = dirEpochRef.current;
       setLoadingDirs((prev) => ({ ...prev, [relDir]: true }));
       setTreeErr("");
       try {
@@ -177,15 +184,19 @@ export function FileViewerModal({
           rel_dir: relDir,
           include_ignored: false,
         });
+        if (unmountedRef.current || epoch !== dirEpochRef.current) return;
         if (resp.error) {
           setTreeErr(`${resp.error.code}: ${resp.error.message}`);
         } else if (resp.payload?.entries) {
           setTreeMap((m) => ({ ...m, [relDir]: resp.payload!.entries }));
         }
       } catch (err) {
+        if (unmountedRef.current || epoch !== dirEpochRef.current) return;
         setTreeErr(err instanceof Error ? err.message : t("files.loadDirTreeFailed"));
       } finally {
-        setLoadingDirs((prev) => ({ ...prev, [relDir]: false }));
+        if (!unmountedRef.current && epoch === dirEpochRef.current) {
+          setLoadingDirs((prev) => ({ ...prev, [relDir]: false }));
+        }
       }
     },
     [client, machineId, projectPath, t]
@@ -289,6 +300,8 @@ export function FileViewerModal({
   );
 
   useEffect(() => {
+    dirEpochRef.current += 1;
+    saveEpochRef.current += 1;
     setTreeMap({});
     setExpanded({ ".": true });
     void loadDir(".");
@@ -328,6 +341,10 @@ export function FileViewerModal({
   const activeVideoMeta = videoMeta?.key === targetKey ? videoMeta : null;
   const activeFileErr = loadedErr?.key === targetKey ? loadedErr.message : "";
   const isMarkdown = !isVideoCandidate && previewKind === "markdown";
+  if (activeTargetKeyRef.current !== targetKey) {
+    activeTargetKeyRef.current = targetKey;
+    saveEpochRef.current += 1;
+  }
 
   const writeGate = useMemo(
     () =>
@@ -378,18 +395,6 @@ export function FileViewerModal({
     active: isTabVisible,
     priority: MOBILE_BACK_PRIORITY.drawer,
     onBack: requestClose,
-  });
-
-  const handleBackCloseDialog = useCallback(() => {
-    setDialog(null);
-    setDialogErr("");
-  }, []);
-
-  useMobileBackLayer({
-    id: `file-viewer-modal-dialog:${machineId}:${projectPath}`,
-    active: isTabVisible && Boolean(dialog) && !dialogBusy,
-    priority: MOBILE_BACK_PRIORITY.sheet,
-    onBack: handleBackCloseDialog,
   });
 
   const handleBackDismissDiscard = useCallback(() => {
@@ -463,6 +468,13 @@ export function FileViewerModal({
         return;
       }
 
+      const saveTargetKey = targetKey;
+      const saveEpoch = saveEpochRef.current;
+      const isSaveStillCurrent = () =>
+        !unmountedRef.current &&
+        activeTargetKeyRef.current === saveTargetKey &&
+        saveEpochRef.current === saveEpoch;
+
       savingRef.current = true;
       setSaving(true);
       setSaveErr("");
@@ -470,15 +482,28 @@ export function FileViewerModal({
       try {
         let shaToUse = overrideExpectedSha ?? expectedSHA256;
         if (!shaToUse) {
-          const fresh = await client.rpc<{ sha256?: string }>(machineId, "file_read", {
-            project_path: projectPath,
-            rel_path: selectedPath,
-          });
+          const fresh = await client.rpc<{ sha256?: string; content?: string }>(
+            machineId,
+            "file_read",
+            {
+              project_path: projectPath,
+              rel_path: selectedPath,
+            }
+          );
+          if (!isSaveStillCurrent()) return;
           if (fresh.error) {
             setSaveErr(`${fresh.error.code}: ${fresh.error.message}`);
             return;
           }
-          shaToUse = fresh.payload?.sha256 ?? "";
+          const freshSha = fresh.payload?.sha256 ?? "";
+          if (!freshSha || fresh.payload?.content !== savedContent) {
+            setConflictState({
+              message: "file was modified externally",
+              currentSha256: freshSha || null,
+            });
+            return;
+          }
+          shaToUse = freshSha;
         }
 
         const payload: FileWriteRequest = {
@@ -491,7 +516,7 @@ export function FileViewerModal({
         const env = await vault.signWriteEnvelope(machineId, ActionFileWrite, payload);
         const resp = await client.writeFile(machineId, env);
 
-        if (unmountedRef.current) return;
+        if (!isSaveStillCurrent()) return;
         if (resp.error) {
           if (resp.error.code === "ERR_CONFLICT") {
             setConflictState({
@@ -513,8 +538,8 @@ export function FileViewerModal({
           sha256: nextSha,
           truncated: false,
         };
-        runtimeMemoryCache.setFile(targetKey, { machineId, data: nextData });
-        setLoadedFile({ key: targetKey, data: nextData });
+        runtimeMemoryCache.setFile(saveTargetKey, { machineId, data: nextData });
+        setLoadedFile({ key: saveTargetKey, data: nextData });
         setSavedContent(draftContent);
         setExpectedSHA256(nextSha);
         setConflictState(null);
@@ -526,7 +551,7 @@ export function FileViewerModal({
           setJustSaved(false);
         }, 1800);
       } catch (err) {
-        if (!unmountedRef.current) {
+        if (isSaveStillCurrent()) {
           setSaveErr(err instanceof Error ? err.message : t("files.editor.saveFailed"));
         }
       } finally {
@@ -547,6 +572,7 @@ export function FileViewerModal({
       machineId,
       projectPath,
       draftContent,
+      savedContent,
       workroomId,
       targetKey,
       t,
@@ -678,9 +704,14 @@ export function FileViewerModal({
         evictCachedFileAndDescendants(machineId, projectPath, fromPath);
         evictCachedFileAndDescendants(machineId, projectPath, toPath);
         setDialog(null);
-        await loadDir(".");
+        for (const dir of Array.from(new Set([".", parentRelDir(fromPath), parentRelDir(toPath)]))) {
+          await loadDir(dir);
+        }
         if (selectedPath === fromPath) {
           void openFileNow(toPath, undefined, true, false);
+        } else if (selectedPath.startsWith(`${fromPath}/`)) {
+          const remapped = `${toPath}/${selectedPath.slice(fromPath.length + 1)}`;
+          void openFileNow(remapped, undefined, true, false);
         }
       } catch (e) {
         setDialogErr(e instanceof Error ? e.message : t("files.crud.actionFailed"));
@@ -1053,6 +1084,10 @@ export function FileViewerModal({
                   type="button"
                   disabled={!writeGate.canTreeMutate}
                   onClick={() => {
+                    if (isDirty) {
+                      setPendingDiscard({ kind: "new_file", parentDir: "." });
+                      return;
+                    }
                     setDialogErr("");
                     setDialog({ kind: "new_file", parentDir: "." });
                   }}
@@ -1215,7 +1250,7 @@ export function FileViewerModal({
                   <div
                     className={
                       editMode === "split" && isMarkdown
-                        ? "w-1/2 min-w-0 h-full border-r border-line-subtle overflow-hidden"
+                        ? "w-full md:w-1/2 min-w-0 h-full md:border-r border-line-subtle overflow-hidden"
                         : "w-full min-w-0 h-full overflow-hidden"
                     }
                   >
@@ -1308,6 +1343,9 @@ export function FileViewerModal({
             void openFileNow(selectedPath, activeHighlight, true, isEditing);
           } else if (action.kind === "open_file") {
             void openFileNow(action.path, action.range, false, Boolean(action.initialEditMode));
+          } else if (action.kind === "new_file") {
+            setDialogErr("");
+            setDialog({ kind: "new_file", parentDir: action.parentDir });
           }
         }}
         onCancel={() => setPendingDiscard(null)}

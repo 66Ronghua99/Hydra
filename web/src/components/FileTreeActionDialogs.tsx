@@ -3,6 +3,10 @@ import { createPortal } from "react-dom";
 import { AlertTriangle, FilePlus2, FolderPlus, Loader2, Pencil } from "lucide-react";
 import { useTranslation } from "../i18n/index.js";
 import { useTabVisibility } from "../workbench/tabVisibilityContext.js";
+import {
+  MOBILE_BACK_PRIORITY,
+  useMobileBackLayer,
+} from "./mobile/MobileBackStackContext.js";
 
 export type FileTreeDialogState =
   | {
@@ -84,7 +88,14 @@ export function FileTreeActionDialog({
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [dialog, isTabVisible, busy, onCancel]);
 
-  if (!dialog) return null;
+  useMobileBackLayer({
+    id: `file-tree-action-dialog:${titleId}`,
+    active: Boolean(dialog && isTabVisible && !busy),
+    priority: MOBILE_BACK_PRIORITY.sheet + 5,
+    onBack: onCancel,
+  });
+
+  if (!dialog || !isTabVisible) return null;
 
   const isDelete = dialog.kind === "delete";
   const needsTypeConfirm = isDelete && dialog.isDir && dialog.requireRecursiveConfirm;

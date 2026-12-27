@@ -74,7 +74,7 @@ type Service struct {
 	basePolicy           *fspolicy.Policy
 	derivedPolicy        *fspolicy.Policy
 	workroomRootResolver func(resolvedPath string) (string, bool)
-	workroomWriteGuard   func(projReal, workroomID string) *protocol.RPCError
+	workroomWriteGuard   func(targetReal, workroomID string, blockAncestorOfRO bool) *protocol.RPCError
 }
 
 func (s *Service) activePolicy() *fspolicy.Policy {

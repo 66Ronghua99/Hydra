@@ -526,16 +526,36 @@ export function DesktopWorkbench({
     }));
   }, [machineSessions, activeMachineId]);
 
-  const rightFileTreeResolved = useMemo(
-    () =>
-      resolveRightFileTreeState({
-        state: wb,
-        coworkersCtx,
-        selectedMountByRoomId,
-        manualProjectCtx,
-      }),
-    [wb, coworkersCtx, selectedMountByRoomId, manualProjectCtx]
-  );
+  const workroomsByMachineRef = useRef(workroomsByMachine);
+  workroomsByMachineRef.current = workroomsByMachine;
+
+  const isWorkroomArchived = useCallback((machineId: string, roomId?: string): boolean => {
+    if (!roomId) return false;
+    const list = workroomsByMachineRef.current?.[machineId];
+    return Boolean(list?.some((r) => r.id === roomId && r.status === "archived"));
+  }, []);
+
+  const rightFileTreeResolved = useMemo(() => {
+    const resolved = resolveRightFileTreeState({
+      state: wb,
+      coworkersCtx,
+      selectedMountByRoomId,
+      manualProjectCtx,
+    });
+    if (
+      resolved.project?.roomId &&
+      resolved.project.mountAccess !== "ro" &&
+      workroomsByMachine?.[resolved.project.machineId]?.some(
+        (r) => r.id === resolved.project!.roomId && r.status === "archived"
+      )
+    ) {
+      return {
+        ...resolved,
+        project: { ...resolved.project, mountAccess: "ro" as const },
+      };
+    }
+    return resolved;
+  }, [wb, coworkersCtx, selectedMountByRoomId, manualProjectCtx, workroomsByMachine]);
 
   const rightFileTreeProject = rightFileTreeResolved.project;
 
@@ -611,6 +631,9 @@ export function DesktopWorkbench({
           roomId = aw.roomId;
           mountAccess = matchedMount.access === "ro" ? "ro" : "rw";
         }
+      }
+      if (roomId && isWorkroomArchived(proj.machineId, roomId)) {
+        mountAccess = "ro";
       }
       const tab = fileTab({
         machineId: proj.machineId,

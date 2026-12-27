@@ -283,8 +283,56 @@ func TestFileWriteSecurityHardBlocks(t *testing.T) {
 		t.Fatalf("expected ERR_PAYLOAD_TOO_LARGE on >1MiB content, got %+v", err)
 	}
 
-	// 7. Workroom read-only write guard blocks writes.
-	svc.SetWorkroomWriteGuard(func(_, workroomID string) *protocol.RPCError {
+	// 7. [CRITICAL-1] project_path targeting .git or .git/hooks MUST be rejected fail-closed.
+	gitHooksDir := filepath.Join(proj, ".git", "hooks")
+	if err := os.MkdirAll(gitHooksDir, 0o755); err != nil {
+		t.Fatalf("mkdir .git/hooks: %v", err)
+	}
+	for _, gitProj := range []string{filepath.Join(proj, ".git"), gitHooksDir} {
+		if _, err := svc.CreateFile(protocol.FileCreateRequest{
+			ProjectPath: gitProj,
+			Path:        "pre-commit",
+			Content:     "#!/bin/sh\necho pwned\n",
+		}); err == nil || err.Code != protocol.ErrPathForbidden {
+			t.Fatalf("expected ERR_PATH_FORBIDDEN when project_path=%s, got %+v", gitProj, err)
+		}
+	}
+
+	// 8. [HIGH-2] Dangling symlink, symlink to .env, and renaming dir containing symlink are all blocked fail-closed.
+	if runtime.GOOS != "windows" {
+		// 8a. Dangling symlink in recursive delete fails closed.
+		dirDangling := filepath.Join(proj, "dir_dangling_sym")
+		_ = os.MkdirAll(dirDangling, 0o755)
+		_ = os.Symlink("/nonexistent/outside/target", filepath.Join(dirDangling, "broken"))
+		if _, err := svc.Delete(protocol.FileDeleteRequest{ProjectPath: proj, Path: "dir_dangling_sym", Recursive: true}); err == nil || err.Code != protocol.ErrPathForbidden {
+			t.Fatalf("expected ERR_PATH_FORBIDDEN deleting dir with dangling symlink, got %+v", err)
+		}
+
+		// 8b. Symlink pointing to .env inside project fails closed in recursive delete.
+		_ = os.WriteFile(filepath.Join(proj, ".env"), []byte("SECRET=1\n"), 0o600)
+		dirSymEnv := filepath.Join(proj, "dir_sym_env")
+		_ = os.MkdirAll(dirSymEnv, 0o755)
+		_ = os.Symlink(filepath.Join(proj, ".env"), filepath.Join(dirSymEnv, "alias.txt"))
+		if _, err := svc.Delete(protocol.FileDeleteRequest{ProjectPath: proj, Path: "dir_sym_env", Recursive: true}); err == nil || err.Code != protocol.ErrPathForbidden {
+			t.Fatalf("expected ERR_PATH_FORBIDDEN deleting dir with symlink to .env, got %+v", err)
+		}
+
+		// 8c. Renaming a directory containing an internal symlink is blocked fail-closed.
+		_ = os.WriteFile(filepath.Join(proj, "plain.txt"), []byte("ok\n"), 0o644)
+		dirRenameSym := filepath.Join(proj, "dir_rename_sym")
+		_ = os.MkdirAll(dirRenameSym, 0o755)
+		_ = os.Symlink(filepath.Join(proj, "plain.txt"), filepath.Join(dirRenameSym, "internal_link"))
+		if _, err := svc.Rename(protocol.FileRenameRequest{ProjectPath: proj, FromPath: "dir_rename_sym", ToPath: "dir_rename_sym_moved"}); err == nil || err.Code != protocol.ErrPathForbidden {
+			t.Fatalf("expected ERR_PATH_FORBIDDEN renaming dir containing symlink, got %+v", err)
+		}
+	}
+
+	// 9. Workroom read-only write guard receives full target path & ancestor flag.
+	var seenTargets []string
+	var seenBlockAncestor []bool
+	svc.SetWorkroomWriteGuard(func(targetReal, workroomID string, blockAncestorOfRO bool) *protocol.RPCError {
+		seenTargets = append(seenTargets, targetReal)
+		seenBlockAncestor = append(seenBlockAncestor, blockAncestorOfRO)
 		if workroomID == "rm-ro" {
 			return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "workroom workspace is mounted read-only"}
 		}
@@ -293,8 +341,11 @@ func TestFileWriteSecurityHardBlocks(t *testing.T) {
 	if _, err := svc.CreateFile(protocol.FileCreateRequest{ProjectPath: proj, Path: "ro.txt", Content: "x", WorkroomID: "rm-ro"}); err == nil || err.Code != protocol.ErrPathForbidden {
 		t.Fatalf("expected ERR_PATH_FORBIDDEN on ro workroom mount, got %+v", err)
 	}
+	if len(seenTargets) == 0 || len(seenBlockAncestor) == 0 {
+		t.Fatalf("expected workroomWriteGuard to be invoked")
+	}
 
-	// 8. ModeReadOnly blocks writes in Service layer too.
+	// 10. ModeReadOnly blocks writes in Service layer too.
 	if err := g.SetMode(config.ModeReadOnly); err != nil {
 		t.Fatalf("SetMode(read_only): %v", err)
 	}

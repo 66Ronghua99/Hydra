@@ -27,8 +27,18 @@ const (
 
 // SetWorkroomWriteGuard registers an optional backend guard that blocks write
 // operations targeting Workroom read-only ("ro") mounts or archived workrooms.
-func (s *Service) SetWorkroomWriteGuard(fn func(projReal, workroomID string) *protocol.RPCError) {
+func (s *Service) SetWorkroomWriteGuard(fn func(targetReal, workroomID string, blockAncestorOfRO bool) *protocol.RPCError) {
 	s.workroomWriteGuard = fn
+}
+
+func pathHasGitDirSegment(p string) bool {
+	cleaned := filepath.ToSlash(filepath.Clean(strings.TrimSpace(p)))
+	for _, seg := range strings.Split(cleaned, "/") {
+		if isGitDirSegment(seg) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) resolveWritableProject(projectPath, workroomID string) (string, *protocol.RPCError) {
@@ -38,16 +48,30 @@ func (s *Service) resolveWritableProject(projectPath, workroomID string) (string
 	if s.guard.Mode() == config.ModeReadOnly {
 		return "", &protocol.RPCError{Code: protocol.ErrMachineReadOnly, Message: "machine is in read-only mode"}
 	}
+	if pathHasGitDirSegment(projectPath) {
+		return "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "writing inside .git directory is forbidden"}
+	}
 	projReal, _, rpcErr := s.resolveSafePath(projectPath, "")
 	if rpcErr != nil {
 		return "", rpcErr
 	}
+	if pathHasGitDirSegment(projReal) {
+		return "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "writing inside .git directory is forbidden"}
+	}
 	if s.workroomWriteGuard != nil {
-		if wgErr := s.workroomWriteGuard(projReal, strings.TrimSpace(workroomID)); wgErr != nil {
+		if wgErr := s.workroomWriteGuard(projReal, strings.TrimSpace(workroomID), false); wgErr != nil {
 			return "", wgErr
 		}
 	}
 	return projReal, nil
+}
+
+func (s *Service) checkWorkroomTargetWritable(projReal, cleanRel, workroomID string, blockAncestorOfRO bool) *protocol.RPCError {
+	if s == nil || s.workroomWriteGuard == nil {
+		return nil
+	}
+	targetAbs := filepath.Clean(filepath.Join(projReal, cleanRel))
+	return s.workroomWriteGuard(targetAbs, strings.TrimSpace(workroomID), blockAncestorOfRO)
 }
 
 func isGitDirSegment(seg string) bool {
@@ -201,6 +225,9 @@ func (s *Service) WriteFile(req protocol.FileWriteRequest) (*protocol.FileWriteR
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
+	if wgErr := s.checkWorkroomTargetWritable(projReal, cleanRel, req.WorkroomID, false); wgErr != nil {
+		return nil, wgErr
+	}
 	expectedSHA, rpcErr := parseExpectedSHA256(req.ExpectedSHA256)
 	if rpcErr != nil {
 		return nil, rpcErr
@@ -271,7 +298,11 @@ func (s *Service) WriteFile(req protocol.FileWriteRequest) (*protocol.FileWriteR
 	cleanupTmp := true
 	defer func() {
 		if cleanupTmp {
-			_ = dirRoot.Remove(tmpName)
+			if err := dirRoot.Remove(tmpName); err != nil {
+				// On Windows a read-only source permission bit can block removing the temp file.
+				_ = os.Chmod(filepath.Join(projReal, dirRel, tmpName), 0o600)
+				_ = dirRoot.Remove(tmpName)
+			}
 		}
 	}()
 
@@ -325,6 +356,9 @@ func (s *Service) CreateFile(req protocol.FileCreateRequest) (*protocol.FileCrea
 	cleanRel, rpcErr := s.validateRelativeWritePath(projReal, req.Path)
 	if rpcErr != nil {
 		return nil, rpcErr
+	}
+	if wgErr := s.checkWorkroomTargetWritable(projReal, cleanRel, req.WorkroomID, false); wgErr != nil {
+		return nil, wgErr
 	}
 	rawBytes, contentSHA, rpcErr := validateTextWriteContent(req.Content)
 	if rpcErr != nil {
@@ -395,6 +429,9 @@ func (s *Service) Mkdir(req protocol.FileMkdirRequest) (*protocol.FileMkdirRespo
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
+	if wgErr := s.checkWorkroomTargetWritable(projReal, cleanRel, req.WorkroomID, false); wgErr != nil {
+		return nil, wgErr
+	}
 
 	dirRel := filepath.Dir(cleanRel)
 	base := filepath.Base(cleanRel)
@@ -434,6 +471,12 @@ func (s *Service) Rename(req protocol.FileRenameRequest) (*protocol.FileRenameRe
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
+	if wgErr := s.checkWorkroomTargetWritable(projReal, fromRel, req.WorkroomID, true); wgErr != nil {
+		return nil, wgErr
+	}
+	if wgErr := s.checkWorkroomTargetWritable(projReal, toRel, req.WorkroomID, true); wgErr != nil {
+		return nil, wgErr
+	}
 	fromSlash := filepath.ToSlash(fromRel)
 	toSlash := filepath.ToSlash(toRel)
 	if fromSlash == toSlash {
@@ -459,10 +502,10 @@ func (s *Service) Rename(req protocol.FileRenameRequest) (*protocol.FileRenameRe
 		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "renaming symlinks is blocked"}
 	}
 
-	// If renaming a directory, preflight its subtree so hidden .git or secret files
-	// cannot be moved out from under their protection.
+	// If renaming a directory, preflight its subtree so hidden .git, secret files,
+	// or symlinks cannot be moved out from under their protection or shift boundary.
 	if fromInfo.IsDir() {
-		if _, scanErr := s.preflightSubtreeForMutation(projReal, fromRel); scanErr != nil {
+		if _, scanErr := s.preflightSubtreeForMutation(projReal, fromRel, true); scanErr != nil {
 			return nil, scanErr
 		}
 	}
@@ -510,6 +553,9 @@ func (s *Service) Delete(req protocol.FileDeleteRequest) (*protocol.FileDeleteRe
 	cleanRel, rpcErr := s.validateRelativeWritePath(projReal, req.Path)
 	if rpcErr != nil {
 		return nil, rpcErr
+	}
+	if wgErr := s.checkWorkroomTargetWritable(projReal, cleanRel, req.WorkroomID, true); wgErr != nil {
+		return nil, wgErr
 	}
 
 	dirRel := filepath.Dir(cleanRel)
@@ -576,16 +622,18 @@ func (s *Service) Delete(req protocol.FileDeleteRequest) (*protocol.FileDeleteRe
 	}
 
 	// Phase 1: Full read-only preflight traversal of subtree before deleting anything.
-	if _, scanErr := s.preflightSubtreeForMutation(projReal, cleanRel); scanErr != nil {
+	if _, scanErr := s.preflightSubtreeForMutation(projReal, cleanRel, false); scanErr != nil {
 		return nil, scanErr
 	}
 
-	// Phase 2: Confined post-order deletion inside *os.Root (never follows symlinks).
+	// Phase 2: Confined post-order deletion inside *os.Root (never follows symlinks)
+	// with inline per-entry re-validation to eliminate Phase 1 -> Phase 2 TOCTOU.
 	subRoot, err := dirRoot.OpenRoot(base)
 	if err != nil {
 		return nil, mapRootFSErr(err, "")
 	}
-	deleted, delErr := deleteSubtreeConfined(subRoot, 0)
+	totalDeleted := 0
+	deleted, delErr := s.deleteSubtreeConfined(projReal, subRoot, filepath.ToSlash(cleanRel), 0, &totalDeleted)
 	_ = subRoot.Close()
 	if delErr != nil {
 		return nil, delErr
@@ -601,21 +649,22 @@ func (s *Service) Delete(req protocol.FileDeleteRequest) (*protocol.FileDeleteRe
 }
 
 // preflightSubtreeForMutation walks a directory strictly via *os.Root without following
-// symlinks and blocks any .git entry, secret path, or symlink escaping projReal.
-func (s *Service) preflightSubtreeForMutation(projReal, relDir string) (int, *protocol.RPCError) {
+// symlinks and blocks any .git entry, secret path, dangling symlink, or symlink escaping projReal.
+// When forbidAllSymlinks is true (directory Rename), any symlink inside the subtree is blocked.
+func (s *Service) preflightSubtreeForMutation(projReal, relDir string, forbidAllSymlinks bool) (int, *protocol.RPCError) {
 	root, rpcErr := openDirRootStepByStep(projReal, relDir)
 	if rpcErr != nil {
 		return 0, rpcErr
 	}
 	defer root.Close()
 	count := 0
-	if err := s.preflightWalk(projReal, root, filepath.ToSlash(relDir), 0, &count); err != nil {
+	if err := s.preflightWalk(projReal, root, filepath.ToSlash(relDir), 0, &count, forbidAllSymlinks); err != nil {
 		return 0, err
 	}
 	return count, nil
 }
 
-func (s *Service) preflightWalk(projReal string, cur *os.Root, curRelSlash string, depth int, count *int) *protocol.RPCError {
+func (s *Service) preflightWalk(projReal string, cur *os.Root, curRelSlash string, depth int, count *int, forbidAllSymlinks bool) *protocol.RPCError {
 	if depth > maxRecursiveDeleteDepth {
 		return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "directory nesting depth exceeds safety limit"}
 	}
@@ -655,14 +704,23 @@ func (s *Service) preflightWalk(projReal string, cur *os.Root, curRelSlash strin
 			return mapRootFSErr(lerr, "")
 		}
 		if fssec.IsReparseOrSymlink(info) {
-			// Verify symlink does not point outside project root; never recurse into symlinks.
-			if resolved, evalErr := filepath.EvalSymlinks(childAbs); evalErr == nil {
-				resolved = filepath.Clean(resolved)
-				if !isWithinDir(resolved, projReal) || !s.isPathAllowed(resolved) {
-					return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "directory contains symlink escaping project boundary"}
-				}
+			if forbidAllSymlinks {
+				return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "renaming directory containing symlinks is blocked"}
 			}
-			// Even internal symlinks inside recursive delete are NOT followed — only unlinked.
+			// Fail-closed on dangling/unresolvable symlinks and verify target stays inside project
+			// and does not point to .git or a protected secret file.
+			resolved, evalErr := filepath.EvalSymlinks(childAbs)
+			if evalErr != nil {
+				return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "directory contains unresolvable symlink"}
+			}
+			resolved = filepath.Clean(resolved)
+			if !isWithinDir(resolved, projReal) || !s.isPathAllowed(resolved) {
+				return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "directory contains symlink escaping project boundary"}
+			}
+			if pathHasGitDirSegment(resolved) || s.isSecretTarget(projReal, projReal, childRel, resolved) {
+				return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "directory contains symlink targeting protected path"}
+			}
+			// Internal symlinks inside recursive delete are NOT followed — only unlinked.
 			continue
 		}
 		if info.IsDir() {
@@ -670,7 +728,7 @@ func (s *Service) preflightWalk(projReal string, cur *os.Root, curRelSlash strin
 			if oerr != nil {
 				return mapRootFSErr(oerr, "")
 			}
-			werr := s.preflightWalk(projReal, sub, childRel, depth+1, count)
+			werr := s.preflightWalk(projReal, sub, childRel, depth+1, count, forbidAllSymlinks)
 			_ = sub.Close()
 			if werr != nil {
 				return werr
@@ -680,7 +738,7 @@ func (s *Service) preflightWalk(projReal string, cur *os.Root, curRelSlash strin
 	return nil
 }
 
-func deleteSubtreeConfined(cur *os.Root, depth int) (int, *protocol.RPCError) {
+func (s *Service) deleteSubtreeConfined(projReal string, cur *os.Root, curRelSlash string, depth int, totalCount *int) (int, *protocol.RPCError) {
 	if depth > maxRecursiveDeleteDepth {
 		return 0, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "directory nesting depth exceeds safety limit"}
 	}
@@ -696,7 +754,25 @@ func deleteSubtreeConfined(cur *os.Root, depth int) (int, *protocol.RPCError) {
 
 	deleted := 0
 	for _, e := range entries {
+		*totalCount++
+		if *totalCount > maxRecursiveDeleteEntries {
+			return deleted, &protocol.RPCError{
+				Code:    protocol.ErrBadRequest,
+				Message: fmt.Sprintf("directory contains more than %d entries; recursive mutation refused", maxRecursiveDeleteEntries),
+			}
+		}
 		name := e.Name()
+		if isGitDirSegment(name) {
+			return deleted, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "directory contains protected .git entries"}
+		}
+		childRel := name
+		if curRelSlash != "" && curRelSlash != "." {
+			childRel = curRelSlash + "/" + name
+		}
+		childAbs := filepath.Join(projReal, filepath.FromSlash(childRel))
+		if s.isSecretName(name) || s.hasSecretSegment(childRel) || s.isSecretTarget(projReal, projReal, childRel, childAbs) {
+			return deleted, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "directory contains protected secret files"}
+		}
 		info, lerr := cur.Lstat(name)
 		if lerr != nil {
 			return deleted, mapRootFSErr(lerr, "")
@@ -714,7 +790,7 @@ func deleteSubtreeConfined(cur *os.Root, depth int) (int, *protocol.RPCError) {
 			if oerr != nil {
 				return deleted, mapRootFSErr(oerr, "")
 			}
-			n, derr := deleteSubtreeConfined(sub, depth+1)
+			n, derr := s.deleteSubtreeConfined(projReal, sub, childRel, depth+1, totalCount)
 			_ = sub.Close()
 			deleted += n
 			if derr != nil {

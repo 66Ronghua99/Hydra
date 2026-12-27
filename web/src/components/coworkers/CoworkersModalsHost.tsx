@@ -407,6 +407,7 @@ export function CoworkersModalsHost({
           projectPath={inlineFileModal.projectPath}
           workroomId={selectedWorkroom?.id}
           mountAccess={
+            selectedWorkroom?.status === "archived" ||
             selectedWorkroom?.workspaces?.find(
               (ws) =>
                 ws.path === inlineFileModal.projectPath ||
