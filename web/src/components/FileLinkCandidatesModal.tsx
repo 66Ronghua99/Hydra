@@ -2,6 +2,7 @@ import React, { useEffect, useId, useMemo, useRef } from "react";
 import {
   FileCode2,
   FileText,
+  Film,
   FolderOpen,
   Image as ImageIcon,
   Sparkles,
@@ -40,6 +41,8 @@ function renderKindIcon(kind: FileRefMediaKind): React.ReactNode {
       return <FileText className="h-4 w-4 shrink-0 text-danger" />;
     case "image":
       return <ImageIcon className="h-4 w-4 shrink-0 text-info" />;
+    case "video":
+      return <Film className="h-4 w-4 shrink-0 text-accent-text" />;
     case "markdown":
       return <FileCode2 className="h-4 w-4 shrink-0 text-success" />;
     case "code":

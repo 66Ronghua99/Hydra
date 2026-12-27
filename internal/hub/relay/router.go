@@ -86,10 +86,12 @@ type machineConn struct {
 	connCtx      context.Context
 	writeTimeout time.Duration
 	writeMu      sync.Mutex
-	pendMu       sync.Mutex
-	pending      map[string]chan protocol.WireFrame
-	pendingRaw   map[string]*rawFileWaiter
-	closed       chan struct{}
+	pendMu        sync.Mutex
+	pending       map[string]chan protocol.WireFrame
+	pendingRaw    map[string]*rawFileWaiter
+	pendingStream map[string]*mediaStreamWaiter
+	streamSem     chan struct{}
+	closed        chan struct{}
 	closeOnce    sync.Once
 
 	lastRecvNano       atomic.Int64
@@ -251,14 +253,19 @@ type Router struct {
 	machines           map[string]*machineConn
 	clients            map[string]*clientConn
 	clientsSnap        atomic.Pointer[[]*clientConn]
+	mediaTickets       *mediaTicketStore
+	mediaStreamMu      sync.Mutex
+	activeMediaStreams map[string]activeMediaStreamEntry
 	onMachineConnected func(MachineRuntimeMeta)
 
 	// Optional test timing overrides (zero means package defaults).
-	wsPingIntervalOverride    time.Duration
-	wsPingTimeoutOverride     time.Duration
-	wsMaxMissedPingsOverride  int
-	agentWriteTimeoutOverride time.Duration
-	rawFileTimeoutOverride    time.Duration
+	wsPingIntervalOverride         time.Duration
+	wsPingTimeoutOverride          time.Duration
+	wsMaxMissedPingsOverride       int
+	agentWriteTimeoutOverride      time.Duration
+	rawFileTimeoutOverride         time.Duration
+	mediaStreamIdleTimeoutOverride time.Duration
+	mediaStreamMaxDurationOverride time.Duration
 }
 
 func (rt *Router) effectiveWSPingInterval() time.Duration {
@@ -296,6 +303,20 @@ func (rt *Router) effectiveRawFileTimeout() time.Duration {
 	return rawFileRPCTimeout
 }
 
+func (rt *Router) effectiveMediaStreamIdleTimeout() time.Duration {
+	if rt.mediaStreamIdleTimeoutOverride > 0 {
+		return rt.mediaStreamIdleTimeoutOverride
+	}
+	return mediaStreamIdleTimeout
+}
+
+func (rt *Router) effectiveMediaStreamMaxDuration() time.Duration {
+	if rt.mediaStreamMaxDurationOverride > 0 {
+		return rt.mediaStreamMaxDurationOverride
+	}
+	return mediaStreamMaxDuration
+}
+
 func NewRouter(st *store.Store, authSvc *auth.Service, disp *notify.Dispatcher, publicBaseURL string) *Router {
 	rt := &Router{
 		store:         st,
@@ -304,6 +325,7 @@ func NewRouter(st *store.Store, authSvc *auth.Service, disp *notify.Dispatcher, 
 		publicBaseURL: strings.TrimRight(publicBaseURL, "/"),
 		machines:      make(map[string]*machineConn),
 		clients:       make(map[string]*clientConn),
+		mediaTickets:  newMediaTicketStore(),
 	}
 	if authSvc != nil {
 		authSvc.SetOnDeviceRevoked(rt.DisconnectDevice)
@@ -346,6 +368,10 @@ func (rt *Router) refreshClientsSnapLocked() {
 // DisconnectDevice immediately closes and unregisters all active /ws/client
 // connections for deviceID (or all active clients when deviceID is empty).
 func (rt *Router) DisconnectDevice(deviceID string) {
+	if rt.mediaTickets != nil {
+		rt.mediaTickets.RevokeDevice(deviceID)
+	}
+	rt.cancelDeviceMediaStreams(deviceID)
 	rt.mu.Lock()
 	var toClose []*clientConn
 	for id, cc := range rt.clients {
@@ -370,6 +396,9 @@ func (rt *Router) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("DELETE /api/machines/{id}", rt.auth.RequireAuth(http.HandlerFunc(rt.handleRevokeMachine)))
 	mux.Handle("GET /api/machines/sessions/stream", rt.auth.RequireAuth(http.HandlerFunc(rt.handleStreamSessions)))
 	mux.Handle("GET /api/machines/{id}/files/raw", rt.auth.RequireAuth(http.HandlerFunc(rt.handleRawFile)))
+	mux.Handle("POST /api/machines/{id}/files/media-ticket", rt.auth.RequireAuth(http.HandlerFunc(rt.handleCreateMediaTicket)))
+	mux.HandleFunc("GET /api/machines/{id}/files/stream", rt.handleMediaStream)
+	mux.HandleFunc("HEAD /api/machines/{id}/files/stream", rt.handleMediaStream)
 	mux.Handle("POST /api/machines/{id}/rpc", rt.auth.RequireAuth(http.HandlerFunc(rt.handleMachineRPC)))
 	mux.HandleFunc("GET /ws/agent", rt.handleAgentWS)
 	mux.Handle("GET /ws/client", rt.auth.RequireAuth(http.HandlerFunc(rt.handleClientWS)))
@@ -997,6 +1026,14 @@ func (rt *Router) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 		}
 		mc.lastRecvNano.Store(time.Now().UnixNano())
 		if msgType == websocket.MessageBinary {
+			if len(raw) >= 4 && string(raw[:4]) == protocol.MediaStreamFrameMagic {
+				hdr, body, decErr := protocol.DecodeMediaStreamFrame(raw)
+				if decErr != nil {
+					continue
+				}
+				mc.deliverMediaStreamChunk(hdr, body)
+				continue
+			}
 			hdr, body, decErr := protocol.DecodeRawFileFrame(raw)
 			if decErr != nil {
 				continue
@@ -1027,8 +1064,14 @@ func (rt *Router) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 			mc.pendMu.Lock()
 			ch, ok := mc.pending[frame.ID]
 			var rawWaiter *rawFileWaiter
-			if !ok && mc.pendingRaw != nil {
-				rawWaiter = mc.pendingRaw[frame.ID]
+			var streamWaiter *mediaStreamWaiter
+			if !ok {
+				if mc.pendingRaw != nil {
+					rawWaiter = mc.pendingRaw[frame.ID]
+				}
+				if rawWaiter == nil && mc.pendingStream != nil {
+					streamWaiter = mc.pendingStream[frame.ID]
+				}
 			}
 			mc.pendMu.Unlock()
 			if ok {
@@ -1039,6 +1082,9 @@ func (rt *Router) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 			} else if rawWaiter != nil {
 				fCopy := frame
 				rawWaiter.deliver(rawFileReply{textFrame: &fCopy})
+			} else if streamWaiter != nil {
+				fCopy := frame
+				streamWaiter.deliver(mediaStreamReply{textFrame: &fCopy})
 			}
 		case protocol.FrameTypeEvent:
 			rt.handleAgentEvent(frame)

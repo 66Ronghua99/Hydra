@@ -26,6 +26,7 @@ import {
   type ListCLIAccountsRequest,
   type ListCLIAccountsResponse,
   type MachineInfo,
+  type MediaStreamTicketResult,
   type NetworkAccelConfigView,
   type RawMediaFileResult,
   type RefreshCLIAccountRequest,
@@ -780,6 +781,85 @@ export class HydraClient {
       httpStatus: resp.status,
       error: { code, message },
     };
+  }
+
+  async createMediaStreamTicket(
+    machineId: string,
+    projectPath: string,
+    filePath: string,
+    opts?: { signal?: AbortSignal }
+  ): Promise<MediaStreamTicketResult> {
+    const resp = await this.fetchWithAuth(
+      `${this.baseURL}/api/machines/${encodeURIComponent(machineId)}/files/media-ticket`,
+      {
+        method: "POST",
+        credentials: "same-origin",
+        cache: "no-store",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          project_path: projectPath,
+          path: filePath,
+        }),
+        signal: opts?.signal,
+      }
+    );
+
+    const text = await resp.text();
+    let parsed: { ticket?: unknown; expires_at?: unknown; code?: unknown; error?: unknown } | null =
+      null;
+    try {
+      const val = text ? JSON.parse(text) : null;
+      if (val !== null && typeof val === "object") {
+        parsed = val as {
+          ticket?: unknown;
+          expires_at?: unknown;
+          code?: unknown;
+          error?: unknown;
+        };
+      }
+    } catch {
+      parsed = null;
+    }
+
+    if (
+      resp.status === 200 &&
+      parsed &&
+      typeof parsed.ticket === "string" &&
+      parsed.ticket.trim() !== "" &&
+      typeof parsed.expires_at === "number"
+    ) {
+      return {
+        status: "ok",
+        ticket: parsed.ticket,
+        expiresAt: parsed.expires_at,
+      };
+    }
+
+    const code: ErrorCode =
+      parsed && isErrorCode(parsed.code)
+        ? parsed.code
+        : mapStatusToErrorCode(resp.status);
+    const message =
+      parsed && typeof parsed.error === "string" && parsed.error.trim()
+        ? parsed.error.trim()
+        : text.trim() || `HTTP ${resp.status} ${resp.statusText}`.trim();
+    return {
+      status: "error",
+      httpStatus: resp.status,
+      error: { code, message },
+    };
+  }
+
+  buildMediaStreamUrl(
+    machineId: string,
+    ticket: string,
+    opts?: { download?: boolean }
+  ): string {
+    const params = new URLSearchParams({ ticket });
+    if (opts?.download) {
+      params.set("download", "1");
+    }
+    return `${this.baseURL}/api/machines/${encodeURIComponent(machineId)}/files/stream?${params.toString()}`;
   }
 
   async rpc<T = unknown>(

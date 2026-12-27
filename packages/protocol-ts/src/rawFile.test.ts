@@ -120,4 +120,37 @@ describe("HydraClient.readRawMediaFile", () => {
     expect(r401.status).toBe("error");
     expect(onUnauthorized).toHaveBeenCalledTimes(1);
   });
+
+  it("issues media stream tickets and builds playback/download stream URLs", async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(JSON.stringify({ ticket: "tok_video_123", expires_at: 1999999999 }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const client = new HydraClient("https://hub.example.com");
+    const res = await client.createMediaStreamTicket("m_1", "/repo", "clips/demo.mp4");
+    expect(res).toEqual({
+      status: "ok",
+      ticket: "tok_video_123",
+      expiresAt: 1999999999,
+    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      "https://hub.example.com/api/machines/m_1/files/media-ticket",
+      expect.objectContaining({
+        method: "POST",
+        credentials: "same-origin",
+        body: JSON.stringify({ project_path: "/repo", path: "clips/demo.mp4" }),
+      })
+    );
+
+    expect(client.buildMediaStreamUrl("m_1", "tok_video_123")).toBe(
+      "https://hub.example.com/api/machines/m_1/files/stream?ticket=tok_video_123"
+    );
+    expect(client.buildMediaStreamUrl("m_1", "tok_video_123", { download: true })).toBe(
+      "https://hub.example.com/api/machines/m_1/files/stream?ticket=tok_video_123&download=1"
+    );
+  });
 });

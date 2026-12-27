@@ -676,6 +676,63 @@ func ValidateRawFileFetch(publicURL string, tailscaleServe bool, r *http.Request
 	return "", true
 }
 
+// ValidateMediaStreamFetch enforces fail-closed same-origin Fetch Metadata and
+// header-smuggling checks for GET/HEAD /api/machines/{id}/files/stream.
+// Unlike ValidateRawFileFetch, native <video> and <a download> requests cannot
+// attach custom headers and instead authorize via a short-lived opaque ticket,
+// so Sec-Fetch-Dest permits "video", "audio", "empty" (HEAD/fetch probes), and
+// "document" strictly when isDownload is true.
+func ValidateMediaStreamFetch(publicURL string, tailscaleServe bool, r *http.Request, isDownload bool) (string, bool) {
+	if r == nil {
+		return "invalid request", false
+	}
+	rawSecSite, siteOK := SingleHeaderValue(r.Header, "Sec-Fetch-Site")
+	if !siteOK {
+		return "duplicate Sec-Fetch-Site header", false
+	}
+	rawSecMode, modeOK := SingleHeaderValue(r.Header, "Sec-Fetch-Mode")
+	if !modeOK {
+		return "duplicate Sec-Fetch-Mode header", false
+	}
+	rawSecDest, destOK := SingleHeaderValue(r.Header, "Sec-Fetch-Dest")
+	if !destOK {
+		return "duplicate Sec-Fetch-Dest header", false
+	}
+	rawOrigin, originOK := SingleHeaderValue(r.Header, "Origin")
+	if !originOK {
+		return "duplicate Origin header", false
+	}
+	if _, rangeOK := SingleHeaderValue(r.Header, "Range"); !rangeOK {
+		return "duplicate Range header", false
+	}
+
+	secSite := strings.ToLower(rawSecSite)
+	if secSite != "" && secSite != "same-origin" {
+		return "cross-site request blocked", false
+	}
+	secMode := strings.ToLower(rawSecMode)
+	if secMode == "nested-navigate" || (!isDownload && secMode == "navigate") {
+		return "navigation request blocked", false
+	}
+	secDest := strings.ToLower(rawSecDest)
+	switch secDest {
+	case "", "video", "audio", "empty":
+	case "document":
+		if !isDownload {
+			return "non-media destination blocked", false
+		}
+	default:
+		return "non-media destination blocked", false
+	}
+
+	if rawOrigin != "" {
+		if _, ok := ValidateClientWSOrigin(publicURL, tailscaleServe, r.Host, r.Header); !ok {
+			return "origin not allowed", false
+		}
+	}
+	return "", true
+}
+
 // IsLoopbackRemoteAddr reports whether remoteAddr is a loopback IP address.
 func IsLoopbackRemoteAddr(remoteAddr string) bool {
 	host := rawRemoteAddrHost(remoteAddr)

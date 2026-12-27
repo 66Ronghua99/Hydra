@@ -7,10 +7,12 @@ import type {
 } from "@hydra/protocol";
 import { MarkdownContent } from "./MarkdownContent.js";
 import { MediaFilePreview } from "./MediaFilePreview.js";
+import { VideoFilePreview, type VideoFileMetadata } from "./VideoFilePreview.js";
 import {
   buildFileTargetKey,
   deriveFileViewerState,
   formatFileSize,
+  isVideoMediaCandidatePath,
   type MediaPreviewKind,
   type ScopedFileContent,
 } from "../utils/mediaPreview.js";
@@ -40,13 +42,19 @@ export function FileViewerContent({
   onAttachToChat,
 }: Props) {
   const { t } = useTranslation();
+  const isVideoCandidate = Boolean(filePath) && isVideoMediaCandidatePath(filePath);
   const initialKey = buildFileTargetKey(machineId, projectPath, filePath);
   const [loadedFile, setLoadedFile] = useState<ScopedFileContent | null>(() => {
+    if (isVideoCandidate) return null;
     const cached = runtimeMemoryCache.getFile(initialKey);
     return cached ? { key: initialKey, data: cached.data, blobUrl: cached.blobUrl } : null;
   });
-  const [loading, setLoading] = useState<boolean>(() => !runtimeMemoryCache.getFile(initialKey));
+  const [loading, setLoading] = useState<boolean>(() =>
+    isVideoCandidate ? false : !runtimeMemoryCache.getFile(initialKey)
+  );
   const [loadedErr, setLoadedErr] = useState<{ key: string; message: string } | null>(null);
+  const [videoMeta, setVideoMeta] = useState<(VideoFileMetadata & { key: string }) | null>(null);
+  const [videoReloadToken, setVideoReloadToken] = useState(0);
   const [previewMode, setPreviewMode] = useState(highlightStart === undefined);
   const [copied, setCopied] = useState(false);
   const [attached, setAttached] = useState(false);
@@ -119,6 +127,16 @@ export function FileViewerContent({
 
   const loadFile = useCallback(
     async (force = false) => {
+      if (isVideoCandidate) {
+        reqSeqRef.current += 1;
+        setLoadedFile(null);
+        setLoadedErr(null);
+        setLoading(false);
+        if (force) {
+          setVideoReloadToken((n) => n + 1);
+        }
+        return;
+      }
       const reqId = ++reqSeqRef.current;
       const reqKey = buildFileTargetKey(machineId, projectPath, filePath);
       if (!force) {
@@ -157,8 +175,10 @@ export function FileViewerContent({
         }
       }
     },
-    [client, machineId, projectPath, filePath, t]
+    [client, machineId, projectPath, filePath, isVideoCandidate, t]
   );
+
+  const activeVideoMeta = videoMeta?.key === targetKey ? videoMeta : null;
 
   useEffect(() => {
     setPreviewMode(highlightStart === undefined);
@@ -218,15 +238,24 @@ export function FileViewerContent({
           <span className="font-mono text-fg truncate" title={filePath}>
             {filePath}
           </span>
-          {activeFile && (
+          {isVideoCandidate && activeVideoMeta ? (
             <span className="text-fg-muted tabular-nums shrink-0">
-              {isBinaryMedia || isUnsupportedBinary
-                ? t("files.binaryMetaReadOnly", {
-                    mime: activeFile.mime_type || "application/octet-stream",
-                    size: formatFileSize(activeFile.size),
-                  })
-                : t("files.linesReadOnly", { count: lines.length })}
+              {t("files.binaryMetaReadOnly", {
+                mime: activeVideoMeta.mimeType,
+                size: formatFileSize(activeVideoMeta.size),
+              })}
             </span>
+          ) : (
+            activeFile && (
+              <span className="text-fg-muted tabular-nums shrink-0">
+                {isBinaryMedia || isUnsupportedBinary
+                  ? t("files.binaryMetaReadOnly", {
+                      mime: activeFile.mime_type || "application/octet-stream",
+                      size: formatFileSize(activeFile.size),
+                    })
+                  : t("files.linesReadOnly", { count: lines.length })}
+              </span>
+            )
           )}
         </div>
         <div className="flex items-center gap-1 shrink-0">
@@ -314,10 +343,22 @@ export function FileViewerContent({
       <div
         ref={scrollContainerRef}
         className={`flex-1 min-h-0 ${
-          showMediaPreview ? "flex flex-col overflow-hidden" : "overflow-auto"
+          isVideoCandidate || showMediaPreview ? "flex flex-col overflow-hidden" : "overflow-auto"
         }`}
       >
-        {activeErr && (
+        {isVideoCandidate ? (
+          <VideoFilePreview
+            key={targetKey}
+            client={client}
+            machineId={machineId}
+            projectPath={projectPath}
+            filePath={filePath}
+            reloadToken={videoReloadToken}
+            onMetadataLoaded={(meta) => setVideoMeta({ key: targetKey, ...meta })}
+          />
+        ) : (
+          <>
+            {activeErr && (
           <div className="p-4">
             <div
               role="alert"
@@ -411,6 +452,8 @@ export function FileViewerContent({
                 </div>
               </div>
             )}
+          </>
+        )}
           </>
         )}
       </div>

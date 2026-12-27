@@ -78,6 +78,8 @@ func TestExcludedPathsAndBREACHBypass(t *testing.T) {
 		{http.MethodPost, "/api/machines/enroll"},
 		{http.MethodGet, "/api/machines/m_123/files/raw"},
 		{http.MethodGet, "/api/machines/m_123/files/raw/"},
+		{http.MethodGet, "/api/machines/m_123/files/stream"},
+		{http.MethodGet, "/api/machines/m_123/files/stream/"},
 		{http.MethodGet, "/ws/client"},
 		{http.MethodGet, "/ws/agent"},
 		{http.MethodGet, "/healthz"},

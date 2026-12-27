@@ -230,6 +230,10 @@ type TunnelClient struct {
 	active *activeConn
 	rpcSem chan struct{}
 
+	streamMu      sync.Mutex
+	streamSem     chan struct{}
+	activeStreams map[string]*activeFileStream
+
 	// Optional test timing overrides (zero means package defaults).
 	rpcTimeoutOverride      time.Duration
 	writeTimeoutOverride    time.Duration
@@ -898,6 +902,7 @@ func (tc *TunnelClient) connectAndServe(ctx context.Context) (bool, error) {
 	}()
 
 	sem := tc.getRPCSem()
+	streamSem := tc.getStreamSem()
 	for {
 		_, msg, err := conn.Read(connCtx)
 		if err != nil {
@@ -912,6 +917,47 @@ func (tc *TunnelClient) connectAndServe(ctx context.Context) (bool, error) {
 			continue
 		}
 		if frame.Type != protocol.FrameTypeRPCRequest {
+			continue
+		}
+		// Stream flow-control ACKs and cancellations bypass rpcSem so active
+		// transfers can never deadlock or stall under concurrent RPC load.
+		switch frame.Action {
+		case protocol.ActionFileStreamAck:
+			tc.handleFileStreamAck(frame.Payload)
+			continue
+		case protocol.ActionFileStreamCancel:
+			tc.handleFileStreamCancel(frame.Payload)
+			continue
+		case protocol.ActionFileStreamRange:
+			// Media streams use a dedicated semaphore decoupled from control-plane rpcSem
+			// and pre-register synchronously before spawning the worker goroutine so a
+			// back-to-back cancel frame can never arrive before registration.
+			select {
+			case streamSem <- struct{}{}:
+				sCtx, sCancel := context.WithTimeout(connCtx, tc.rpcTimeoutForAction(protocol.ActionFileStreamRange))
+				st := tc.registerActiveStream(frame.ID, sCancel, protocol.MediaStreamInitialCredits)
+				rpcTracker.add()
+				go func(req protocol.WireFrame, streamCtx context.Context, streamCancel context.CancelFunc, activeStream *activeFileStream) {
+					defer func() {
+						streamCancel()
+						tc.unregisterActiveStream(req.ID)
+						<-streamSem
+						rpcTracker.done()
+					}()
+					tc.handleFileStreamRangeRPC(streamCtx, connCtx, ac, req, activeStream)
+				}(frame, sCtx, sCancel, st)
+			default:
+				_ = tc.writeFrameTo(connCtx, ac, protocol.WireFrame{
+					Type:      protocol.FrameTypeRPCResponse,
+					ID:        frame.ID,
+					Action:    frame.Action,
+					MachineID: tc.cfg.MachineID,
+					Error: &protocol.RPCError{
+						Code:    protocol.ErrInternal,
+						Message: "too many concurrent media streams",
+					},
+				})
+			}
 			continue
 		}
 		select {
@@ -947,6 +993,8 @@ func (tc *TunnelClient) rpcTimeoutForAction(action string) time.Duration {
 		return tc.rpcTimeoutOverride
 	}
 	switch action {
+	case protocol.ActionFileStreamRange:
+		return fileStreamRPCTimeout
 	case protocol.ActionFileReadRaw:
 		return rawFileRPCTimeout
 	case protocol.ActionFileRead:
@@ -969,6 +1017,10 @@ func (tc *TunnelClient) handleRPC(connCtx context.Context, ac *activeConn, req p
 
 	if req.Action == protocol.ActionFileReadRaw {
 		tc.handleFileReadRawRPC(rpcCtx, connCtx, ac, req)
+		return
+	}
+	if req.Action == protocol.ActionFileStreamRange {
+		tc.handleFileStreamRangeRPC(rpcCtx, connCtx, ac, req, nil)
 		return
 	}
 

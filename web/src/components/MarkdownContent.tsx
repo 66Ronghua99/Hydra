@@ -2,7 +2,7 @@ import React, { useCallback, useMemo, useRef, useState } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
-import { FileCode2, FileText, Image as ImageIcon } from "lucide-react";
+import { FileCode2, FileText, Film, Image as ImageIcon } from "lucide-react";
 import {
   classifyFileRefKind,
   parseInlineCodeFileLink,
@@ -60,6 +60,8 @@ function renderInlineFileKindIcon(kind: FileRefMediaKind): React.ReactNode {
       return <FileText className="h-3 w-3 shrink-0 text-danger" />;
     case "image":
       return <ImageIcon className="h-3 w-3 shrink-0 text-info" />;
+    case "video":
+      return <Film className="h-3 w-3 shrink-0 text-accent-text" />;
     case "markdown":
       return <FileCode2 className="h-3 w-3 shrink-0 text-success" />;
     case "code":

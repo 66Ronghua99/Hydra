@@ -110,6 +110,19 @@ export const ZH_CN_SETTINGS = {
   "media.actualTitle": "按 100% 原始尺寸查看",
   "media.imageRenderFailed": "无法渲染 {{name}} 的图片预览，你仍可下载文件在本地查看。",
   "media.preparingImage": "正在准备图片预览...",
+  "media.preparingVideo": "正在准备流式视频预览...",
+  "media.videoRetry": "重试",
+  "media.videoUnsupportedFormat": "不支持的视频格式，仅支持魔数校验通过的 MP4、WebM 与 MOV 视频。",
+  "media.videoTooLarge": "视频文件超过 512 MiB 流式播放上限。",
+  "media.videoForbidden": "无权访问该视频文件。",
+  "media.videoNotFound": "未找到该视频文件。",
+  "media.videoTicketExpired": "视频播放凭证已过期，请点击重试刷新。",
+  "media.videoNotSupported": "当前主机的 agent-server 尚未支持视频流式传输。",
+  "media.videoMachineOffline": "目标主机离线。",
+  "media.videoLoadFailed": "打开视频流失败（HTTP {{status}}）。",
+  "media.videoLoadFailedGeneric": "打开视频流失败。",
+  "media.videoPlaybackFailed":
+    "当前浏览器无法直接播放 {{name}}（可能缺少编码器或播放凭证已过期），可点击重试或下载到本地播放。",
 
   // MermaidBlock
   "mermaid.renderFailed": "渲染 Mermaid 图表失败",
