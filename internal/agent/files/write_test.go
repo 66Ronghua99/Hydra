@@ -327,22 +327,14 @@ func TestFileWriteSecurityHardBlocks(t *testing.T) {
 		}
 	}
 
-	// 9. Workroom read-only write guard receives full target path & ancestor flag.
-	var seenTargets []string
-	var seenBlockAncestor []bool
-	svc.SetWorkroomWriteGuard(func(targetReal, workroomID string, blockAncestorOfRO bool) *protocol.RPCError {
-		seenTargets = append(seenTargets, targetReal)
-		seenBlockAncestor = append(seenBlockAncestor, blockAncestorOfRO)
-		if workroomID == "rm-ro" {
-			return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "workroom workspace is mounted read-only"}
-		}
-		return nil
-	})
+	// 9. MountPolicy write guard receives full target path & ancestor flag.
+	mp := &stubMountPolicy{}
+	svc.SetMountPolicy(mp)
 	if _, err := svc.CreateFile(protocol.FileCreateRequest{ProjectPath: proj, Path: "ro.txt", Content: "x", WorkroomID: "rm-ro"}); err == nil || err.Code != protocol.ErrPathForbidden {
 		t.Fatalf("expected ERR_PATH_FORBIDDEN on ro workroom mount, got %+v", err)
 	}
-	if len(seenTargets) == 0 || len(seenBlockAncestor) == 0 {
-		t.Fatalf("expected workroomWriteGuard to be invoked")
+	if len(mp.seenTargets) == 0 || len(mp.seenBlockAncestor) == 0 {
+		t.Fatalf("expected MountPolicy.CheckPathWritable to be invoked")
 	}
 
 	// 10. ModeReadOnly blocks writes in Service layer too.
@@ -352,4 +344,22 @@ func TestFileWriteSecurityHardBlocks(t *testing.T) {
 	if _, err := svc.CreateFile(protocol.FileCreateRequest{ProjectPath: proj, Path: "ro2.txt", Content: "x"}); err == nil || err.Code != protocol.ErrMachineReadOnly {
 		t.Fatalf("expected ERR_MACHINE_READONLY in ModeReadOnly, got %+v", err)
 	}
+}
+
+type stubMountPolicy struct {
+	seenTargets       []string
+	seenBlockAncestor []bool
+}
+
+func (m *stubMountPolicy) ResolveAllowedRoot(string) (string, bool) {
+	return "", false
+}
+
+func (m *stubMountPolicy) CheckPathWritable(targetReal, scopeID string, blockAncestorOfRO bool) *protocol.RPCError {
+	m.seenTargets = append(m.seenTargets, targetReal)
+	m.seenBlockAncestor = append(m.seenBlockAncestor, blockAncestorOfRO)
+	if scopeID == "rm-ro" {
+		return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "workroom workspace is mounted read-only"}
+	}
+	return nil
 }

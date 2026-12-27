@@ -149,11 +149,11 @@ func (m *Manager) validateWorkroomWorkspacesForUnarchive(ctx context.Context, ro
 	return nil
 }
 
-// ResolveAllowedWorkroomRoot reports whether resolvedPath (already symlink-resolved)
+// ResolveAllowedRoot reports whether resolvedPath (already symlink-resolved)
 // lies within an existing managed Workroom worktree (<globalDir>/workroom-worktrees/<roomID>/<mountID>)
 // or Workroom scratch directory (<globalDir>/workrooms/<roomID>/scratch), returning
-// that workroom root directory for read-only file browsing.
-func (m *Manager) ResolveAllowedWorkroomRoot(resolvedPath string) (string, bool) {
+// that workroom root directory for read-only file browsing. Implements files.MountPolicy.
+func (m *Manager) ResolveAllowedRoot(resolvedPath string) (string, bool) {
 	if m == nil || m.store == nil || strings.TrimSpace(resolvedPath) == "" {
 		return "", false
 	}
@@ -223,15 +223,15 @@ func samePathFold(a, b string) bool {
 	return ca == cb
 }
 
-// CheckWorkroomPathWritable enforces backend write denial for Workroom workspaces
-// mounted read-only ("ro") or archived workrooms. It checks:
+// CheckPathWritable enforces backend write denial for Workroom workspaces
+// mounted read-only ("ro") or archived workrooms. Implements files.MountPolicy. It checks:
 //  1. Managed workroom worktree paths (<globalDir>/workroom-worktrees/<roomID>/<mountID>)
 //     unconditionally (even when workroomID is omitted by a forged RPC).
 //  2. Managed workroom scratch/root paths (<globalDir>/workrooms/<roomID>/...)
 //     unconditionally (blocks unknown or archived workrooms even without workroomID).
 //  3. Explicit workroomID mounts matching targetReal (including ancestor protection on
 //     Rename/Delete when blockAncestorOfRO is true).
-func (m *Manager) CheckWorkroomPathWritable(targetReal, workroomID string, blockAncestorOfRO bool) *protocol.RPCError {
+func (m *Manager) CheckPathWritable(targetReal, workroomID string, blockAncestorOfRO bool) *protocol.RPCError {
 	if m == nil || m.store == nil || strings.TrimSpace(targetReal) == "" {
 		return nil
 	}

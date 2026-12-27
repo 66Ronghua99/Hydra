@@ -40,13 +40,13 @@ func TestBuildFileURIWindowsAndUnix(t *testing.T) {
 }
 
 func TestIsWithinDirCaseSensitivity(t *testing.T) {
-	if !isWithinDirWithCase("/Users/Alice/Code/Proj", "/users/alice/code", true) {
+	if !fspolicy.IsSameOrUnderWithCase("/Users/Alice/Code/Proj", "/users/alice/code", true) {
 		t.Fatalf("expected case-insensitive match to succeed")
 	}
-	if isWithinDirWithCase("/Users/Alice/Code/Proj", "/users/alice/code", false) {
+	if fspolicy.IsSameOrUnderWithCase("/Users/Alice/Code/Proj", "/users/alice/code", false) {
 		t.Fatalf("expected case-sensitive mismatch to fail")
 	}
-	if isWithinDirWithCase("/Users/Alice/Code2", "/Users/Alice/Code", true) {
+	if fspolicy.IsSameOrUnderWithCase("/Users/Alice/Code2", "/Users/Alice/Code", true) {
 		t.Fatalf("expected sibling prefix directory not to match")
 	}
 }

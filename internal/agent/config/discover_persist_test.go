@@ -281,8 +281,8 @@ func TestOpenCodeBinDiscoveryAndSensitivePaths(t *testing.T) {
 		filepath.Join(home, "AppData", "Roaming", "opencode", "auth.json"),
 		filepath.Join(home, ".qwen", "oauth_creds.json"),
 	} {
-		if !IsSensitivePath(sensitive) {
-			t.Fatalf("expected config.IsSensitivePath(%q) == true", sensitive)
+		if !fspolicy.IsSensitivePath(sensitive) {
+			t.Fatalf("expected fspolicy.IsSensitivePath(%q) == true", sensitive)
 		}
 	}
 

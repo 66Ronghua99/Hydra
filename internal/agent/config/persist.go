@@ -19,13 +19,6 @@ func ValidateCandidate(cfg *Config) error {
 	return validateAndApplyDefaults(cfg, true, "")
 }
 
-// ResolvePathWithDeepestAncestor resolves symlinks on cleanAbs or, when cleanAbs
-// does not yet exist, resolves its deepest existing ancestor and re-appends the
-// remaining suffix. Returns (resolved, false) on symlink loops or errors.
-func ResolvePathWithDeepestAncestor(cleanAbs string) (string, bool) {
-	return resolvePathWithDeepestAncestor(cleanAbs, 0)
-}
-
 // Clone returns a deep copy of cfg safe to mutate independently of live state.
 func Clone(cfg *Config) *Config {
 	if cfg == nil {

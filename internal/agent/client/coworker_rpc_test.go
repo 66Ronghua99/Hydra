@@ -1017,7 +1017,7 @@ func TestCoworkerRPC_RealManagerEndToEndAndZeroTokenLeak(t *testing.T) {
 	defer mgr.Shutdown()
 
 	tc.SetCoworker(mgr)
-	tc.files.SetWorkroomRootResolver(mgr.ResolveAllowedWorkroomRoot)
+	tc.files.SetMountPolicy(mgr)
 	ctx := context.Background()
 
 	// 1. Create a global coworker via signed RPC.
@@ -1144,7 +1144,7 @@ func TestCoworkerRPC_FileBrowsingUnderRealHomeHydra(t *testing.T) {
 	defer mgr.Shutdown()
 
 	tc.SetCoworker(mgr)
-	tc.files.SetWorkroomRootResolver(mgr.ResolveAllowedWorkroomRoot)
+	tc.files.SetMountPolicy(mgr)
 	ctx := context.Background()
 
 	// Create coworker + workroom.
@@ -1510,7 +1510,7 @@ func TestCoworkerRPC_WorkroomHomeAllowedRootGitDiffAndIngress(t *testing.T) {
 			defer mgr.Shutdown()
 
 			tc.SetCoworker(mgr)
-			tc.files.SetWorkroomRootResolver(mgr.ResolveAllowedWorkroomRoot)
+			tc.files.SetMountPolicy(mgr)
 			ctx := context.Background()
 
 			// Create coworker + workroom with a real Git worktree under $HOME/.hydra/workroom-worktrees/<roomID>/repo.

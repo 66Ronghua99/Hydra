@@ -408,7 +408,7 @@ func IsProjectPathAllowed(path string, roots []string) bool {
 	if !IsUnderAnyRoot(trimmed, roots) {
 		return false
 	}
-	return !config.IsSensitivePath(trimmed)
+	return !fspolicy.IsSensitivePath(trimmed)
 }
 
 // IsProjectPathAllowedInContext reports whether path is allowed under roots
@@ -505,7 +505,7 @@ func (m *AllowedPathMatcher) evaluate(trimmed string) bool {
 					break
 				}
 			}
-			if under && !config.IsSensitivePath(trimmed) {
+			if under && !fspolicy.IsSensitivePath(trimmed) {
 				return true
 			}
 		}
