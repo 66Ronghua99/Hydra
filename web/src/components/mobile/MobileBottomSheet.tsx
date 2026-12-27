@@ -1,5 +1,7 @@
 import React, { useEffect, useId } from "react";
 import { X } from "lucide-react";
+import { useTabVisibility } from "../../workbench/tabVisibilityContext.js";
+import { MOBILE_BACK_PRIORITY, useMobileBackLayer } from "./MobileBackStackContext.js";
 
 export interface MobileBottomSheetProps {
   open: boolean;
@@ -26,6 +28,14 @@ export function MobileBottomSheet({
   children,
 }: MobileBottomSheetProps) {
   const titleId = useId();
+  const isTabVisible = useTabVisibility();
+
+  useMobileBackLayer({
+    id: `mobile-bottom-sheet:${testId}:${titleId}`,
+    active: open && isTabVisible,
+    priority: MOBILE_BACK_PRIORITY.sheet,
+    onBack: onClose,
+  });
 
   useEffect(() => {
     if (!open || typeof window === "undefined") return;

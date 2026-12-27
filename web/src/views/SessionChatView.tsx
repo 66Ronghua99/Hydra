@@ -35,6 +35,10 @@ import { sessionCompositeKey } from "./sorting.js";
 import { IDLE_ABORT_STATE, type AbortState } from "../utils/abortControl.js";
 import { useTranslation } from "../i18n/index.js";
 import { useTabVisibility } from "../workbench/tabVisibilityContext.js";
+import {
+  MOBILE_BACK_PRIORITY,
+  useMobileBackLayer,
+} from "../components/mobile/MobileBackStackContext.js";
 
 export {
   SMOOTH_SCROLL_LOCK_MS,
@@ -520,6 +524,42 @@ function SessionChatViewInner({
       setFileModal({});
     }
   }, []);
+
+  const handleCloseFileModal = useCallback(() => setFileModal(null), []);
+  const handleCloseDiffModal = useCallback(() => setShowDiff(false), []);
+  const handleCloseTmuxDrawer = useCallback(() => setShowTmux(false), []);
+  const handleCloseRewindModal = useCallback(() => {
+    setRewindErr("");
+    setRewindTarget(null);
+  }, [setRewindErr, setRewindTarget]);
+
+  useMobileBackLayer({
+    id: `session:${sessionKey}:file-modal`,
+    active: !embeddedInTab && isTabVisible && Boolean(fileModal),
+    priority: MOBILE_BACK_PRIORITY.drawer,
+    onBack: handleCloseFileModal,
+  });
+
+  useMobileBackLayer({
+    id: `session:${sessionKey}:diff-modal`,
+    active: !embeddedInTab && isTabVisible && showDiff,
+    priority: MOBILE_BACK_PRIORITY.drawer,
+    onBack: handleCloseDiffModal,
+  });
+
+  useMobileBackLayer({
+    id: `session:${sessionKey}:tmux-drawer`,
+    active: !embeddedInTab && isTabVisible && showTmux,
+    priority: MOBILE_BACK_PRIORITY.drawer,
+    onBack: handleCloseTmuxDrawer,
+  });
+
+  useMobileBackLayer({
+    id: `session:${sessionKey}:rewind-modal`,
+    active: !embeddedInTab && isTabVisible && Boolean(rewindTarget),
+    priority: MOBILE_BACK_PRIORITY.drawer,
+    onBack: handleCloseRewindModal,
+  });
   const handleOpenFilesMobile = useCallback(() => setFileModal({}), []);
   const handleOpenDiffDesktop = useCallback(() => {
     if (actionsRef.current.onOpenDiffTab) {

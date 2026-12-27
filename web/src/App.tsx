@@ -15,6 +15,11 @@ import {
   type DesktopWorkbenchTourHandle,
 } from "./components/DesktopWorkbench.js";
 import { MobileAppShell } from "./components/MobileAppShell.js";
+import {
+  MOBILE_BACK_PRIORITY,
+  MobileBackStackProvider,
+  useMobileBackLayer,
+} from "./components/mobile/MobileBackStackContext.js";
 import { TaskApprovalToast, type TaskApprovalToastItem } from "./components/TaskApprovalToast.js";
 import { EnrollMachineModal, type EnrollModalState } from "./components/EnrollMachineModal.js";
 import { DashboardSpotlightTour } from "./components/tour/DashboardSpotlightTour.js";
@@ -112,10 +117,18 @@ function useIsDesktop(): boolean {
 }
 
 export function App() {
+  const isDesktop = useIsDesktop();
+  return (
+    <MobileBackStackProvider enabled={!isDesktop}>
+      <AppContent isDesktop={isDesktop} />
+    </MobileBackStackProvider>
+  );
+}
+
+function AppContent({ isDesktop }: { isDesktop: boolean }) {
   const { t } = useTranslation();
   const client = useMemo(() => new HydraClient(), []);
   const vault = useMemo(() => new VaultKeyManager(), []);
-  const isDesktop = useIsDesktop();
 
   const [authMeta, setAuthMeta] = useState<{ vault_salt: string; owner_pubkey: string } | null>(
     null
@@ -805,6 +818,31 @@ export function App() {
       setShowUnlock(true);
     }
   };
+
+  const closeNewSessionModal = useCallback(() => setNewSessionDefaults(null), []);
+  const closeUnlockModal = useCallback(() => setShowUnlock(false), []);
+  const closeEnrollModal = useCallback(() => setEnrollModal(null), []);
+
+  useMobileBackLayer({
+    id: "app:new-session-modal",
+    active: !isDesktop && Boolean(newSessionDefaults),
+    priority: MOBILE_BACK_PRIORITY.drawer,
+    onBack: closeNewSessionModal,
+  });
+
+  useMobileBackLayer({
+    id: "app:vault-unlock-modal",
+    active: !isDesktop && showUnlock,
+    priority: MOBILE_BACK_PRIORITY.sheet,
+    onBack: closeUnlockModal,
+  });
+
+  useMobileBackLayer({
+    id: "app:enroll-machine-modal",
+    active: !isDesktop && Boolean(enrollModal),
+    priority: MOBILE_BACK_PRIORITY.drawer,
+    onBack: closeEnrollModal,
+  });
 
   if (!checkedAuth) {
     return (

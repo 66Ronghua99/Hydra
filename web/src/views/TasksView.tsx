@@ -55,6 +55,10 @@ import {
   getTaskStatusFilterOptions,
 } from "../components/tasks/tasksUtils.js";
 import { useTranslation } from "../i18n/index.js";
+import {
+  MOBILE_BACK_PRIORITY,
+  useMobileBackLayer,
+} from "../components/mobile/MobileBackStackContext.js";
 
 export {
   filterActiveWorktrees,
@@ -154,6 +158,14 @@ export function TasksView({
   const [bulkTrustTarget, setBulkTrustTarget] = useState<string | null>(null);
 
   const [detailTaskId, setDetailTaskId] = useState<string | null>(null);
+  const closeTaskDetailDrawer = useCallback(() => setDetailTaskId(null), []);
+
+  useMobileBackLayer({
+    id: "tasks:detail-drawer",
+    active: isTabVisible && isMobile && Boolean(detailTaskId),
+    priority: MOBILE_BACK_PRIORITY.drawer,
+    onBack: closeTaskDetailDrawer,
+  });
   const [newTaskDefaults, setNewTaskDefaults] = useState<{
     scopeRoot: string;
     taskType?: string;
