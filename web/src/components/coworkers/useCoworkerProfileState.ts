@@ -98,7 +98,7 @@ export function initFieldsFromSummary(
 ): CoworkerEditorFields {
   return {
     name: summary.name,
-    title: summary.title,
+    title: summary.title ?? "",
     avatar: summary.avatar ?? "",
     color: summary.color ?? "",
     description: summary.description ?? "",

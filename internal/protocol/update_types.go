@@ -141,7 +141,7 @@ type FleetUpdateSnapshot struct {
 // agent-server (get_machine_network_config / set_machine_network_config).
 // Stored proxy credentials are never returned in plaintext.
 type NetworkAccelConfigView struct {
-	Mode                string `json:"mode"` // "direct" | "proxy" | "mirror"
+	Mode                string `json:"mode" tstype:"'direct' | 'proxy' | 'mirror'"` // "direct" | "proxy" | "mirror"
 	ProxyURL            string `json:"proxy_url,omitempty"`
 	HasProxyCredentials bool   `json:"has_proxy_credentials,omitempty"`
 	MirrorURL           string `json:"mirror_url,omitempty"`
@@ -153,7 +153,7 @@ type NetworkAccelConfigView struct {
 
 // SetMachineNetworkConfigPayload is the Ed25519-signed write payload for ActionSetMachineNetworkConfig.
 type SetMachineNetworkConfigPayload struct {
-	Mode                     string `json:"mode"`
+	Mode                     string `json:"mode" tstype:"'direct' | 'proxy' | 'mirror'"`
 	ProxyURL                 string `json:"proxy_url,omitempty"`
 	PreserveProxyCredentials bool   `json:"preserve_proxy_credentials,omitempty"`
 	MirrorURL                string `json:"mirror_url,omitempty"`
@@ -164,7 +164,7 @@ type SetMachineNetworkConfigPayload struct {
 // SetHubNetworkConfigPayload is the Ed25519-signed write payload for ActionSetHubNetworkConfig
 // (signed with machine_id="hub" and action="set_hub_network_config").
 type SetHubNetworkConfigPayload struct {
-	Mode                     string `json:"mode"`
+	Mode                     string `json:"mode" tstype:"'direct' | 'proxy' | 'mirror'"`
 	ProxyURL                 string `json:"proxy_url,omitempty"`
 	PreserveProxyCredentials bool   `json:"preserve_proxy_credentials,omitempty"`
 	MirrorURL                string `json:"mirror_url,omitempty"`

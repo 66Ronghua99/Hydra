@@ -1,4 +1,5 @@
 import {
+  ActionFileSearch,
   extractMessageFileReferences,
   type FileSearchResponse,
   type HydraClient,
@@ -289,7 +290,7 @@ export async function resolveProjectFileLink({
   const taskResults = await Promise.all(
     tasks.map(async (task) => {
       try {
-        const resp = await client.rpc<FileSearchResponse>(machineId, "file_search", {
+        const resp = await client.rpc<FileSearchResponse>(machineId, ActionFileSearch, {
           project_path: task.root.projectPath,
           query: task.query,
           limit: FILE_LINK_SEARCH_LIMIT,

@@ -1,11 +1,12 @@
 import React, { useMemo, useState } from "react";
 import { Plus, Wand2, X } from "lucide-react";
-import type {
-  HydraClient,
-  ProjectScopeSummary,
-  TaskGroupSummary,
-  TaskTypeSummary,
-  VaultKeyManager,
+import {
+  ActionCreateTask,
+  type HydraClient,
+  type ProjectScopeSummary,
+  type TaskGroupSummary,
+  type TaskTypeSummary,
+  type VaultKeyManager,
 } from "@hydra/protocol";
 import { useTranslation } from "../i18n/index.js";
 import { formatTaskGroupStatus } from "./tasks/tasksUtils.js";
@@ -195,7 +196,7 @@ export function NewTaskModal({
     setErr("");
     try {
       const env = await vault.signWriteEnvelope(machineId, "create_task", payload);
-      const resp = await client.rpc(machineId, "create_task", env);
+      const resp = await client.rpc(machineId, ActionCreateTask, env);
       if (resp.error) {
         setErr(resp.error.message);
         return;

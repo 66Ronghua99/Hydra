@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import {
+  ActionGetTaskMetrics,
+  ActionListBots,
   ActionListTaskGroups,
   ActionListTaskHubDrafts,
+  ActionListTasks,
+  ActionListWorktrees,
   EventTaskHubDraftJobUpdated,
   type HydraClient,
   type ListBotsResponse,
@@ -107,13 +111,13 @@ export function useTasksData({
     setErr("");
     try {
       const [bResp, tResp, tgResp, mResp, wResp, dResp] = await Promise.all([
-        client.rpc<ListBotsResponse>(machineId, "list_bots", {}),
-        client.rpc<ListTasksResponse>(machineId, "list_tasks", { scope: "all", limit: 300 }),
+        client.rpc<ListBotsResponse>(machineId, ActionListBots, {}),
+        client.rpc<ListTasksResponse>(machineId, ActionListTasks, { scope: "all", limit: 300 }),
         client.rpc<ListTaskGroupsResponse>(machineId, ActionListTaskGroups, { scope: "all" }),
-        client.rpc<TaskMetricsResponse>(machineId, "get_task_metrics", {
+        client.rpc<TaskMetricsResponse>(machineId, ActionGetTaskMetrics, {
           project_root: selectedScope || undefined,
         }),
-        client.rpc<ListWorktreesResponse>(machineId, "list_worktrees", {
+        client.rpc<ListWorktreesResponse>(machineId, ActionListWorktrees, {
           project_root: selectedScope || undefined,
         }),
         client

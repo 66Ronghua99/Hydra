@@ -142,7 +142,7 @@ type TaskSummary struct {
 	TargetBotID     string               `json:"target_bot_id,omitempty"`
 	AssignedBotID   string               `json:"assigned_bot_id,omitempty"`
 	AssignedCLI     string               `json:"assigned_cli,omitempty"`
-	Status          string               `json:"status"`
+	Status          string               `json:"status" tstype:"'staged' | 'pending_approval' | 'ready' | 'running' | 'gate_checking' | 'needs_you' | 'completed' | 'failed' | 'cancelled'"`
 	WaitingReason   string               `json:"waiting_reason,omitempty"`
 	ActiveRunID     string               `json:"active_run_id,omitempty"`
 	ActiveSessionID string               `json:"active_session_id,omitempty"`

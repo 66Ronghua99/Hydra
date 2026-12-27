@@ -1,6 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { FileCode2, FileText, Loader2, Search, X } from "lucide-react";
-import type { FileSearchResponse, FileTreeEntry, HydraClient } from "@hydra/protocol";
+import {
+  ActionFileSearch,
+  type FileSearchResponse,
+  type FileTreeEntry,
+  type HydraClient,
+} from "@hydra/protocol";
 import { resolveFileMentionPopoverKeyAction } from "../FileMentionPopover.js";
 import { hasModifierKey } from "../../utils/composerKeyboard.js";
 import { formatAttachmentBytes } from "../../utils/imageAttachment.js";
@@ -54,7 +59,7 @@ export function FeedFilePickerPopover({
     const timer = setTimeout(() => {
       void (async () => {
         try {
-          const resp = await client.rpc<FileSearchResponse>(machineId, "file_search", {
+          const resp = await client.rpc<FileSearchResponse>(machineId, ActionFileSearch, {
             project_path: projectPath,
             query: query.trim(),
             limit: 20,

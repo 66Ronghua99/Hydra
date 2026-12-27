@@ -1,14 +1,16 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { AtSign, FolderOpen, ImagePlus, Loader2, Slash, X } from "lucide-react";
-import type {
-  HydraClient,
-  CLICatalog,
-  FileTreeEntry,
-  MachineInfo,
-  PermissionMode,
-  SessionSummary,
-  SlashCommand,
-  VaultKeyManager,
+import {
+  ActionCreateSession,
+  ActionGetCLICatalog,
+  type CLICatalog,
+  type FileTreeEntry,
+  type HydraClient,
+  type MachineInfo,
+  type PermissionMode,
+  type SessionSummary,
+  type SlashCommand,
+  type VaultKeyManager,
 } from "@hydra/protocol";
 import { groupProjectsForMachine, splitProjectsByActivity } from "../views/sorting.js";
 import { DirectoryPicker } from "./DirectoryPicker.js";
@@ -167,7 +169,7 @@ export function NewSessionModal({
     setEffort("");
     void (async () => {
       try {
-        const resp = await client.rpc<CLICatalog>(machineId, "get_cli_catalog", { agent });
+        const resp = await client.rpc<CLICatalog>(machineId, ActionGetCLICatalog, { agent });
         if (cancelled) return;
         if (!resp.error && resp.payload) {
           const payload = resp.payload;
@@ -208,7 +210,7 @@ export function NewSessionModal({
     const timer = setTimeout(() => {
       void (async () => {
         try {
-          const resp = await client.rpc<CLICatalog>(machineId, "get_cli_catalog", {
+          const resp = await client.rpc<CLICatalog>(machineId, ActionGetCLICatalog, {
             agent,
             project_path: trimmedPath,
           });
@@ -425,7 +427,7 @@ export function NewSessionModal({
         payload.effort = effort.trim();
       }
       const signed = await vault.signWriteEnvelope(machineId, "create_session", payload);
-      const resp = await client.rpc<SessionSummary>(machineId, "create_session", signed);
+      const resp = await client.rpc<SessionSummary>(machineId, ActionCreateSession, signed);
       if (resp.error) {
         setErr(`${resp.error.code}: ${resp.error.message}`);
       } else {

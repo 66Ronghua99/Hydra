@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  ActionSetPin,
   EventCoworkerDraftJobUpdated,
   EventCoworkerGroupsUpdated,
   EventCoworkerRosterUpdated,
@@ -922,7 +923,7 @@ export function useFleetSync(options: UseFleetSyncOptions): UseFleetSyncResult {
       getCurrentRefreshSeq: () => refreshSeqRef.current,
       getActiveRefreshSeq: () => activeRefreshSeqRef.current,
       sendSetPin: (session, pinned) =>
-        callbacksRef.current.client.rpc(session.machine_id, "set_pin", {
+        callbacksRef.current.client.rpc(session.machine_id, ActionSetPin, {
           agent: session.agent_type,
           session_id: session.session_id,
           pinned,

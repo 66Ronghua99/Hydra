@@ -159,7 +159,7 @@ const mockWorkrooms: WorkroomSummary[] = [
         last_active_at: 1700000500,
         sessions: [
           {
-            id: 1,
+            id: "1",
             session_agent_type: "agy",
             session_id: "sess-old-0",
             handoff_summary: "Finished initial audit",
@@ -512,21 +512,21 @@ describe("CoworkersView state helpers", () => {
       session_id: "sess-live-3",
       sessions: [
         {
-          id: 10,
+          id: "10",
           session_agent_type: "agy",
           session_id: "sess-old-1",
           started_at: 1700000100,
           ended_at: 1700000200,
         },
         {
-          id: 11,
+          id: "11",
           session_agent_type: "agy",
           session_id: "sess-old-2",
           started_at: 1700000200,
           ended_at: 1700000300,
         },
         {
-          id: 12,
+          id: "12",
           session_agent_type: "agy",
           session_id: "sess-live-3",
           started_at: 1700000300,
@@ -561,21 +561,21 @@ describe("CoworkersView state helpers", () => {
           session_id: "sess-live-3",
           sessions: [
             {
-              id: 1,
+              id: "1",
               session_agent_type: "agy",
               session_id: "sess-old-1",
               started_at: 1699998000,
               ended_at: 1699999000,
             },
             {
-              id: 2,
+              id: "2",
               session_agent_type: "agy",
               session_id: "sess-old-2",
               started_at: 1699999000,
               ended_at: 1700000000,
             },
             {
-              id: 3,
+              id: "3",
               session_agent_type: "agy",
               session_id: "sess-live-3",
               started_at: 1700000000,
@@ -617,7 +617,7 @@ describe("CoworkersView state helpers", () => {
           session_id: "sess-live-3",
           sessions: [
             {
-              id: 3,
+              id: "3",
               session_agent_type: "agy",
               session_id: "sess-live-3",
               started_at: 1700000000,

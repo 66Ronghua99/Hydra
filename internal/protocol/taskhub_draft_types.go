@@ -108,7 +108,7 @@ type DismissTaskHubDraftResponse struct {
 type TaskHubDraftJob struct {
 	JobID           string                   `json:"job_id"` // "thdraft-" + 12 hex
 	MachineID       string                   `json:"machine_id"`
-	Mode            string                   `json:"mode"`
+	Mode            string                   `json:"mode" tstype:"'task' | 'bot' | 'workflow'"`
 	ScopeRoot       string                   `json:"scope_root"`
 	ProjectName     string                   `json:"project_name,omitempty"`
 	Status          string                   `json:"status"`

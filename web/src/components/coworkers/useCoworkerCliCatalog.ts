@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { CLICatalog, HydraClient } from "@hydra/protocol";
+import { ActionGetCLICatalog, type CLICatalog, type HydraClient } from "@hydra/protocol";
 
 export interface RuntimeSelectOption {
   value: string;
@@ -222,7 +222,7 @@ export function useCoworkerCliCatalog(
       try {
         const resp = await client.rpc<CLICatalog>(
           trimmedMachine,
-          "get_cli_catalog",
+          ActionGetCLICatalog,
           { agent: trimmedCli }
         );
         if (cancelled || requestSeqRef.current !== reqId) return;

@@ -2,6 +2,9 @@ import type React from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActionDismissError,
+  ActionGetSessionLiveState,
+  ActionMarkRead,
+  ActionReadMessages,
   EventSessionQueueUpdated,
   type ContentMessage,
   type HydraClient,
@@ -435,7 +438,7 @@ export function useSessionLiveSync({
       try {
         const resp = await client.rpc<{ messages: ContentMessage[] }>(
           session.machine_id,
-          "read_messages",
+          ActionReadMessages,
           {
             agent: session.agent_type,
             session_id: session.session_id,
@@ -542,7 +545,7 @@ export function useSessionLiveSync({
     try {
       const resp = await client.rpc<SessionLiveState>(
         session.machine_id,
-        "get_session_live_state",
+        ActionGetSessionLiveState,
         {
           agent: session.agent_type,
           session_id: session.session_id,
@@ -976,7 +979,7 @@ export function useSessionLiveSync({
 
     void (async () => {
       try {
-        const markResp = await client.rpc(session.machine_id, "mark_read", {
+        const markResp = await client.rpc(session.machine_id, ActionMarkRead, {
           agent: session.agent_type,
           session_id: session.session_id,
           seq: targetSeq,

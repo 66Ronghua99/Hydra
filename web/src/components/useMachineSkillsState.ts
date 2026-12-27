@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type {
-  AgentSkillsTargetStatus,
-  HydraClient,
-  MachineInfo,
-  MachineSkillsStatusResponse,
-  VaultKeyManager,
+import {
+  ActionGetMachineSkillsStatus,
+  type AgentSkillsTargetStatus,
+  type HydraClient,
+  type MachineInfo,
+  type MachineSkillsStatusResponse,
+  type VaultKeyManager,
 } from "@hydra/protocol";
 import { useTranslation } from "../i18n/index.js";
 
@@ -95,7 +96,7 @@ export function useMachineSkillsState({
     try {
       const resp = await client.rpc<MachineSkillsStatusResponse>(
         machineId,
-        "get_machine_skills_status",
+        ActionGetMachineSkillsStatus,
         {}
       );
       if (seq !== reqSeqRef.current || activeMachineIdRef.current !== machineId) return;
