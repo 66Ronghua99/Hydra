@@ -396,7 +396,9 @@ export function useSessionComposerDraft({
           const el = textareaRef.current;
           if (el) {
             el.focus();
-            el.setSelectionRange(next.caret, next.caret);
+            if (el.value === next.text) {
+              el.setSelectionRange(next.caret, next.caret);
+            }
           }
         });
       } else {
@@ -431,7 +433,9 @@ export function useSessionComposerDraft({
         const el = textareaRef.current;
         if (el) {
           el.focus();
-          el.setSelectionRange(next.caret, next.caret);
+          if (el.value === next.text) {
+            el.setSelectionRange(next.caret, next.caret);
+          }
         }
       });
     },
@@ -505,7 +509,9 @@ export function useSessionComposerDraft({
     requestAnimationFrame(() => {
       if (el) {
         el.focus();
-        el.setSelectionRange(nextCaret, nextCaret);
+        if (el.value === nextVal) {
+          el.setSelectionRange(nextCaret, nextCaret);
+        }
       }
     });
   }, [allowDollarSkill, input, supportsSlashCommands]);
@@ -526,7 +532,9 @@ export function useSessionComposerDraft({
     requestAnimationFrame(() => {
       if (el) {
         el.focus();
-        el.setSelectionRange(nextCaret, nextCaret);
+        if (el.value === nextVal) {
+          el.setSelectionRange(nextCaret, nextCaret);
+        }
       }
     });
   }, [input, supportsFileContext]);

@@ -1,7 +1,6 @@
 package taskhub
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -15,6 +14,8 @@ import (
 
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/testkit/fakeacp"
+	"github.com/66Ronghua99/Hydra/internal/testkit/fakecodex"
 )
 
 func setupRuntimeInteractionManager(
@@ -893,182 +894,11 @@ func TestHelperTaskHubInteractionServer(t *testing.T) {
 		return
 	}
 	resultLog := os.Getenv("HELPER_RESULT_LOG")
-	logLine := func(v any) {
-		b, _ := json.Marshal(v)
-		f, err := os.OpenFile(resultLog, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-		if err == nil {
-			_, _ = f.Write(append(b, '\n'))
-			_ = f.Close()
-		}
-	}
-
-	enc := json.NewEncoder(os.Stdout)
-	var writeMu sync.Mutex
-	sendMsg := func(v any) {
-		writeMu.Lock()
-		_ = enc.Encode(v)
-		writeMu.Unlock()
-	}
-
-	respCh := make(chan map[string]any, 16)
-	var nextSrvID atomic.Int64
-	callClient := func(method string, params any) map[string]any {
-		id := nextSrvID.Add(1)
-		sendMsg(map[string]any{
-			"jsonrpc": "2.0",
-			"id":      id,
-			"method":  method,
-			"params":  params,
-		})
-		return <-respCh
-	}
-
-	scanner := bufio.NewScanner(os.Stdin)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		var msg map[string]any
-		if json.Unmarshal([]byte(line), &msg) != nil {
-			continue
-		}
-		method, _ := msg["method"].(string)
-		if method == "" {
-			// Response to a server-initiated request.
-			if res, ok := msg["result"].(map[string]any); ok {
-				respCh <- res
-			} else {
-				respCh <- map[string]any{"raw": msg}
-			}
-			continue
-		}
-		id := msg["id"]
-		switch mode {
-		case "acp":
-			switch method {
-			case "initialize":
-				sendMsg(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{
-					"protocolVersion": 1,
-					"agentInfo":       map[string]any{"name": "fake-agy", "version": "1.0"},
-				}})
-			case "session/new":
-				sendMsg(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{
-					"sessionId": "acp-real-sess-1",
-				}})
-			case "session/prompt":
-				reqID := id
-				go func() {
-					// 1. session/request_permission question -> expect submit_answers selects opt_yes
-					r1 := callClient("session/request_permission", map[string]any{
-						"sessionId": "acp-real-sess-1",
-						"toolCall":  map[string]any{"title": "Pick approach", "kind": "question"},
-						"options": []map[string]any{
-							{"optionId": "opt_yes", "name": "Proceed", "kind": "allow_once"},
-							{"optionId": "opt_no", "name": "Abort", "kind": "reject_once"},
-						},
-					})
-					logLine(map[string]any{"step": "perm_submit", "result": r1})
-
-					// 2. session/request_permission question -> expect cancel returns cancelled
-					r2 := callClient("session/request_permission", map[string]any{
-						"sessionId": "acp-real-sess-1",
-						"toolCall":  map[string]any{"title": "Cancelable permission", "kind": "question"},
-						"options": []map[string]any{
-							{"optionId": "opt_yes", "name": "Proceed", "kind": "allow_once"},
-						},
-					})
-					logLine(map[string]any{"step": "perm_cancel", "result": r2})
-
-					// 3. elicitation/create -> expect submit_answers returns action=accept with content
-					r3 := callClient("elicitation/create", map[string]any{
-						"sessionId": "acp-real-sess-1",
-						"mode":      "form",
-						"message":   "Choose mode",
-						"requestedSchema": map[string]any{
-							"type": "object",
-							"properties": map[string]any{
-								"choice": map[string]any{
-									"type":  "string",
-									"title": "Mode",
-									"oneOf": []map[string]any{
-										{"const": "fast", "title": "Fast"},
-										{"const": "safe", "title": "Safe"},
-									},
-								},
-							},
-						},
-					})
-					logLine(map[string]any{"step": "elicit_submit", "result": r3})
-
-					// 4. elicitation/create -> expect cancel returns action=cancel
-					r4 := callClient("elicitation/create", map[string]any{
-						"sessionId": "acp-real-sess-1",
-						"mode":      "form",
-						"message":   "Optional notes",
-						"requestedSchema": map[string]any{
-							"type": "object",
-							"properties": map[string]any{
-								"note": map[string]any{"type": "string", "title": "Note"},
-							},
-						},
-					})
-					logLine(map[string]any{"step": "elicit_cancel", "result": r4})
-
-					sendMsg(map[string]any{"jsonrpc": "2.0", "id": reqID, "result": map[string]any{"stopReason": "end_turn"}})
-				}()
-			}
-		case "codex":
-			switch method {
-			case "initialize":
-				sendMsg(map[string]any{"id": id, "result": map[string]any{"userAgent": "fake-codex"}})
-			case "initialized":
-				// notification
-			case "model/list":
-				sendMsg(map[string]any{"id": id, "result": map[string]any{"data": []any{}}})
-			case "skills/list":
-				sendMsg(map[string]any{"id": id, "result": map[string]any{"data": []any{}}})
-			case "thread/start":
-				sendMsg(map[string]any{"id": id, "result": map[string]any{
-					"thread": map[string]any{"id": "codex-real-thread-1"},
-				}})
-			case "turn/start":
-				sendMsg(map[string]any{"id": id, "result": map[string]any{
-					"turn": map[string]any{"id": "codex-turn-1", "status": "inProgress"},
-				}})
-				go func() {
-					r1 := callClient("item/tool/requestUserInput", map[string]any{
-						"threadId": "codex-real-thread-1",
-						"turnId":   "codex-turn-1",
-						"itemId":   "item-q-1",
-						"questions": []map[string]any{
-							{
-								"id":       "env",
-								"header":   "Target",
-								"question": "Which env?",
-								"options": []map[string]any{
-									{"label": "staging", "description": "Staging"},
-									{"label": "prod", "description": "Prod"},
-								},
-							},
-						},
-					})
-					logLine(map[string]any{"step": "codex_submit", "result": r1})
-					sendMsg(map[string]any{
-						"method": "turn/completed",
-						"params": map[string]any{
-							"threadId": "codex-real-thread-1",
-							"turn":     map[string]any{"id": "codex-turn-1", "status": "completed"},
-						},
-					})
-				}()
-			default:
-				if id != nil {
-					sendMsg(map[string]any{"id": id, "result": map[string]any{}})
-				}
-			}
-		}
+	switch mode {
+	case "acp":
+		fakeacp.RunTaskHubInteractionServer(os.Stdin, os.Stdout, resultLog)
+	case "codex":
+		fakecodex.RunTaskHubInteractionServer(os.Stdin, os.Stdout, resultLog)
 	}
 	os.Exit(0)
 }

@@ -178,8 +178,8 @@ test.describe("Pure-Relay Video Streaming & Download", () => {
     if (!(await inlineWebmChip.isVisible().catch(() => false))) {
       const nav = page.getByRole("navigation", { name: "Primary navigation" });
       await nav.getByRole("button", { name: "Workspace" }).click();
-      await page.getByRole("button", { name: /demo-repo/i }).first().click();
-      await page.getByText(/Check.*demo\.webm/i).first().click();
+      await page.getByRole("button", { name: /demo-repo/i }).filter({ visible: true }).first().click();
+      await page.getByRole("button", { name: /Check.*demo\.webm/i }).filter({ visible: true }).first().click();
     }
     await expect(inlineWebmChip).toBeVisible({ timeout: 15_000 });
     await inlineWebmChip.click();

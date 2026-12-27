@@ -416,6 +416,20 @@ func TestBuildReleaseScriptSmoke(t *testing.T) {
 	}
 }
 
+type workflowStep struct {
+	Name string `yaml:"name"`
+	Uses string `yaml:"uses"`
+	Run  string `yaml:"run"`
+}
+
+type compositeActionFile struct {
+	Name string `yaml:"name"`
+	Runs struct {
+		Using string         `yaml:"using"`
+		Steps []workflowStep `yaml:"steps"`
+	} `yaml:"runs"`
+}
+
 type workflowFile struct {
 	Name        string            `yaml:"name"`
 	On          any               `yaml:"on"`
@@ -426,17 +440,62 @@ type workflowFile struct {
 		If          string            `yaml:"if"`
 		Concurrency map[string]any    `yaml:"concurrency"`
 		Permissions map[string]string `yaml:"permissions"`
-		Steps       []struct {
-			Name string `yaml:"name"`
-			Uses string `yaml:"uses"`
-			Run  string `yaml:"run"`
-		} `yaml:"steps"`
+		Steps       []workflowStep    `yaml:"steps"`
 	} `yaml:"jobs"`
 }
 
 func TestGitHubWorkflowsYAMLAndGuards(t *testing.T) {
 	root := repoRoot(t)
 	workflowsDir := filepath.Join(root, ".github", "workflows")
+	actionsDir := filepath.Join(root, ".github", "actions")
+
+	// Validate all composite action YAML files.
+	actionMatches, err := filepath.Glob(filepath.Join(actionsDir, "*", "action.yml"))
+	if err != nil {
+		t.Fatalf("glob composite actions: %v", err)
+	}
+	if len(actionMatches) == 0 {
+		t.Fatal("expected composite actions under .github/actions/*/action.yml")
+	}
+	for _, actionPath := range actionMatches {
+		raw, err := os.ReadFile(actionPath)
+		if err != nil {
+			t.Fatalf("read %s: %v", actionPath, err)
+		}
+		var act compositeActionFile
+		if err := yaml.Unmarshal(raw, &act); err != nil {
+			t.Fatalf("parse %s as YAML: %v", actionPath, err)
+		}
+		if act.Runs.Using != "composite" || len(act.Runs.Steps) == 0 {
+			t.Fatalf("%s must define runs.using=composite with non-empty steps", actionPath)
+		}
+	}
+
+	collectStepRuns := func(steps []workflowStep) string {
+		t.Helper()
+		var b strings.Builder
+		for _, step := range steps {
+			if strings.HasPrefix(step.Uses, "./.github/actions/") {
+				rel := strings.TrimPrefix(step.Uses, "./")
+				actPath := filepath.Join(root, rel, "action.yml")
+				raw, err := os.ReadFile(actPath)
+				if err != nil {
+					t.Fatalf("read referenced composite action %s: %v", actPath, err)
+				}
+				var act compositeActionFile
+				if err := yaml.Unmarshal(raw, &act); err != nil {
+					t.Fatalf("parse referenced composite action %s: %v", actPath, err)
+				}
+				for _, sub := range act.Runs.Steps {
+					b.WriteString(sub.Run)
+					b.WriteByte('\n')
+				}
+			}
+			b.WriteString(step.Run)
+			b.WriteByte('\n')
+		}
+		return b.String()
+	}
 
 	parseWorkflow := func(filename string) workflowFile {
 		t.Helper()
@@ -466,12 +525,7 @@ func TestGitHubWorkflowsYAMLAndGuards(t *testing.T) {
 		if testJob.Permissions["contents"] != "read" || len(testJob.Permissions) != 1 {
 			t.Fatalf("%s test job permissions = %v, want {contents: read}", filename, testJob.Permissions)
 		}
-		var combinedRun strings.Builder
-		for _, step := range testJob.Steps {
-			combinedRun.WriteString(step.Run)
-			combinedRun.WriteByte('\n')
-		}
-		scriptText := combinedRun.String()
+		scriptText := collectStepRuns(testJob.Steps)
 		required := []string{
 			"go vet ./...",
 			"go test -race ./...",
@@ -592,11 +646,17 @@ func TestAllShellScriptsSyntaxAndCaddyBlockMigration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("glob scripts/*.sh: %v", err)
 	}
+	libMatches, err := filepath.Glob(filepath.Join(root, "scripts", "lib", "*.sh"))
+	if err != nil {
+		t.Fatalf("glob scripts/lib/*.sh: %v", err)
+	}
+	matches = append(matches, libMatches...)
 	if len(matches) == 0 {
 		t.Fatal("expected at least one scripts/*.sh file")
 	}
 	for _, script := range matches {
-		t.Run("syntax/"+filepath.Base(script), func(t *testing.T) {
+		rel, _ := filepath.Rel(filepath.Join(root, "scripts"), script)
+		t.Run("syntax/"+rel, func(t *testing.T) {
 			runCmd(t, root, "bash", "-n", script)
 		})
 	}

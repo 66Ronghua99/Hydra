@@ -1,7 +1,6 @@
 package broker
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -21,6 +20,7 @@ import (
 
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
+	"github.com/66Ronghua99/Hydra/internal/testkit/fakeacp"
 )
 
 // TestHelperFakeCLI acts as a deterministic fake ACP / Codex JSON-RPC stdio CLI
@@ -37,150 +37,7 @@ func TestHelperFakeCLI(t *testing.T) {
 			break
 		}
 	}
-
-	var writeMu sync.Mutex
-	writeJSON := func(v any) {
-		b, err := json.Marshal(v)
-		if err != nil {
-			return
-		}
-		writeMu.Lock()
-		_, _ = os.Stdout.Write(append(b, '\n'))
-		writeMu.Unlock()
-	}
-
-	scanner := bufio.NewScanner(os.Stdin)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		var req struct {
-			ID     json.RawMessage `json:"id"`
-			Method string          `json:"method"`
-			Params json.RawMessage `json:"params"`
-		}
-		if err := json.Unmarshal([]byte(line), &req); err != nil {
-			continue
-		}
-		if req.Method == "" {
-			// Client response to a server-initiated request; ignore.
-			continue
-		}
-		switch req.Method {
-		case "initialize":
-			writeJSON(map[string]any{
-				"jsonrpc": "2.0",
-				"id":      req.ID,
-				"result": map[string]any{
-					"pid":        os.Getpid(),
-					"args":       cliArgs,
-					"hydra_sock": os.Getenv("HYDRA_SOCK"),
-					"actrl_sock": os.Getenv("ACTRL_SOCK"),
-					"http_proxy": os.Getenv("HTTP_PROXY"),
-				},
-			})
-
-		case "echo":
-			writeJSON(map[string]any{
-				"jsonrpc": "2.0",
-				"id":      req.ID,
-				"result":  json.RawMessage(req.Params),
-			})
-
-		case "emit_stderr":
-			var p struct {
-				Line string `json:"line"`
-			}
-			_ = json.Unmarshal(req.Params, &p)
-			_, _ = fmt.Fprintln(os.Stderr, p.Line)
-			writeJSON(map[string]any{
-				"jsonrpc": "2.0",
-				"id":      req.ID,
-				"result":  map[string]bool{"ok": true},
-			})
-
-		case "delayed_burst":
-			var p struct {
-				DelayMS   int    `json:"delay_ms"`
-				Count     int    `json:"count"`
-				PadBytes  int    `json:"pad_bytes"`
-				ServerReq string `json:"server_req_id"`
-			}
-			_ = json.Unmarshal(req.Params, &p)
-			idCopy := append(json.RawMessage(nil), req.ID...)
-			go func() {
-				if p.DelayMS > 0 {
-					time.Sleep(time.Duration(p.DelayMS) * time.Millisecond)
-				}
-				pad := strings.Repeat("x", p.PadBytes)
-				if p.ServerReq != "" {
-					writeJSON(map[string]any{
-						"jsonrpc": "2.0",
-						"id":      p.ServerReq,
-						"method":  "approval/request",
-						"params":  map[string]string{"tool": "shell"},
-					})
-				}
-				for i := 0; i < p.Count; i++ {
-					writeJSON(map[string]any{
-						"jsonrpc": "2.0",
-						"method":  "item/delta",
-						"params":  map[string]any{"i": i, "pad": pad},
-					})
-				}
-				writeJSON(map[string]any{
-					"jsonrpc": "2.0",
-					"method":  "turn/completed",
-					"params":  map[string]string{"turn_id": "t-1"},
-				})
-				writeJSON(map[string]any{
-					"jsonrpc": "2.0",
-					"id":      idCopy,
-					"result":  map[string]any{"burst_done": true, "count": p.Count},
-				})
-			}()
-
-		case "delayed_crash":
-			var p struct {
-				DelayMS int `json:"delay_ms"`
-			}
-			_ = json.Unmarshal(req.Params, &p)
-			writeJSON(map[string]any{
-				"jsonrpc": "2.0",
-				"id":      req.ID,
-				"result":  map[string]bool{"scheduled": true},
-			})
-			go func() {
-				if p.DelayMS > 0 {
-					time.Sleep(time.Duration(p.DelayMS) * time.Millisecond)
-				}
-				_, _ = fmt.Fprintln(os.Stderr, "simulated fatal crash")
-				os.Exit(1)
-			}()
-
-		case "burst_and_exit":
-			var p struct {
-				Count int `json:"count"`
-			}
-			_ = json.Unmarshal(req.Params, &p)
-			for i := 0; i < p.Count; i++ {
-				writeJSON(map[string]any{
-					"jsonrpc": "2.0",
-					"method":  "item/delta",
-					"params":  map[string]int{"i": i},
-				})
-			}
-			writeJSON(map[string]any{
-				"jsonrpc": "2.0",
-				"id":      req.ID,
-				"result":  map[string]any{"final_marker": true, "count": p.Count},
-			})
-			_, _ = fmt.Fprintln(os.Stderr, "final-stderr-before-exit")
-			os.Exit(1)
-		}
-	}
+	fakeacp.RunBrokerFakeCLI(os.Stdin, os.Stdout, cliArgs, []string{"ACTRL_SOCK"})
 	os.Exit(0)
 }
 

@@ -401,7 +401,10 @@ test.describe("Issue #76: Workroom Feed Auto-Scroll, @owner Highlighting & Quick
 
     // 3. Scroll up (> 100px from bottom): Latest button appears, new live message must NOT yank scrollTop,
     //    and clicking Latest returns to bottom.
+    //    Dispatch a wheel event first so useRoomFeedScrollNavigation releases any 180ms
+    //    programmatic-bottom-scroll lock left over from the preceding live-message stickiness.
     await timeline.evaluate((el) => {
+      el.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true }));
       el.scrollTop = 100;
       el.dispatchEvent(new Event("scroll", { bubbles: false }));
     });

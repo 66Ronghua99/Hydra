@@ -12,16 +12,17 @@ import (
 	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/adapters/agy"
+	"github.com/66Ronghua99/Hydra/internal/testkit/fakeacp"
 )
 
 func startTestServer(t *testing.T, brainDir string) (io.WriteCloser, *bufio.Scanner, <-chan error) {
 	t.Helper()
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
-	srv := newServer(inR, outW, brainDir, func(int) {})
+	srv := fakeacp.NewServer(inR, outW, brainDir, func(int) {})
 	done := make(chan error, 1)
 	go func() {
-		err := srv.run()
+		err := srv.Run()
 		_ = outW.Close()
 		done <- err
 	}()
@@ -45,12 +46,12 @@ func sendRPC(t *testing.T, w io.Writer, msg map[string]any) {
 	}
 }
 
-func readRPC(t *testing.T, sc *bufio.Scanner) rpcEnvelope {
+func readRPC(t *testing.T, sc *bufio.Scanner) fakeacp.RPCEnvelope {
 	t.Helper()
 	if !sc.Scan() {
 		t.Fatalf("unexpected EOF reading rpc (err=%v)", sc.Err())
 	}
-	var env rpcEnvelope
+	var env fakeacp.RPCEnvelope
 	if err := json.Unmarshal(sc.Bytes(), &env); err != nil {
 		t.Fatalf("unmarshal rpc %q: %v", sc.Text(), err)
 	}
@@ -175,7 +176,7 @@ func TestFakeACPStreamErrorCancelAndPermission(t *testing.T) {
 			"prompt":    []map[string]any{{"type": "text", "text": "[delay:5] [rpc-error:simulated boom]"}},
 		},
 	})
-	var gotErr *rpcError
+	var gotErr *fakeacp.RPCError
 	for gotErr == nil {
 		env := readRPC(t, sc)
 		if string(env.ID) == "2" {
@@ -241,7 +242,7 @@ func TestFakeACPStreamErrorCancelAndPermission(t *testing.T) {
 	}
 
 	// 4. Path traversal must be rejected.
-	if err := safeWriteInsideDir(workDir, "../escape.txt", "bad"); err == nil {
+	if err := fakeacp.SafeWriteInsideDir(workDir, "../escape.txt", "bad"); err == nil {
 		t.Fatalf("expected path traversal rejection")
 	}
 }
@@ -431,8 +432,8 @@ func TestExtractCoworkerCLIPrefixSupportsCtxAndLegacyFormats(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := extractCoworkerCLIPrefix(tc.prompt); got != tc.want {
-				t.Fatalf("extractCoworkerCLIPrefix() =\n  %q\nwant:\n  %q", got, tc.want)
+			if got := fakeacp.ExtractCoworkerCLIPrefix(tc.prompt); got != tc.want {
+				t.Fatalf("ExtractCoworkerCLIPrefix() =\n  %q\nwant:\n  %q", got, tc.want)
 			}
 		})
 	}

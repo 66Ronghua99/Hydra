@@ -74,8 +74,7 @@ var layerBoundaryRules = []layerBoundaryRule{
 // current line count so large files can only shrink monotonically across Phase 1-2.
 // Any newly created non-test Go file MUST be <= 800 LOC.
 var fileLOCRatchet = map[string]int{
-	"cmd/fake-acp/main.go":                      960,
-	"cmd/hydra/main.go":                         1181,
+	"cmd/hydra/main.go":                         1171,
 	"cmd/hydra/setup.go":                        1173,
 	"internal/agent/adapters/opencode/adapter.go": 860,
 	"internal/agent/checkpoint/manager.go":      878,

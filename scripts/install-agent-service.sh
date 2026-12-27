@@ -3,6 +3,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# shellcheck source=scripts/lib/service-common.sh
+source "${SCRIPT_DIR}/lib/service-common.sh"
 
 OS_NAME="$(uname -s)"
 AGENT_BIN="${AGENT_BIN:-${ROOT_DIR}/bin/agent-server}"
@@ -92,68 +94,7 @@ if [[ ! "${DELAY_SEC}" =~ ^[0-9]+$ ]]; then
   exit 1
 fi
 
-if [[ ! "${SERVICE_LABEL}" =~ ^[A-Za-z0-9._-]+$ ]]; then
-  echo "Error: invalid launchd label '${SERVICE_LABEL}'" >&2
-  exit 1
-fi
-
-if [[ ! "${SERVICE_NAME}" =~ ^[A-Za-z0-9@._-]+$ ]]; then
-  echo "Error: invalid systemd service name '${SERVICE_NAME}'" >&2
-  exit 1
-fi
-
-xml_escape() {
-  local s="$1"
-  s="${s//&/&amp;}"
-  s="${s//</&lt;}"
-  s="${s//>/&gt;}"
-  s="${s//\"/&quot;}"
-  s="${s//\'/&apos;}"
-  printf '%s' "$s"
-}
-
-systemd_escape() {
-  local s="$1"
-  s="${s//\\/\\\\}"
-  s="${s//\"/\\\"}"
-  s="${s//%/%%}"
-  printf '%s' "$s"
-}
-
-build_effective_path() {
-  if [[ -n "${SERVICE_PATH}" ]]; then
-    printf '%s' "${SERVICE_PATH}"
-    return
-  fi
-
-  local login_path=""
-  if [[ -n "${SHELL:-}" && -x "${SHELL}" ]]; then
-    login_path="$("${SHELL}" -lc 'printf "\n__HYDRA_PATH__=%s\n" "$PATH"' 2>/dev/null | awk -F'__HYDRA_PATH__=' 'NF>1 {p=$2} END {printf "%s", p}' || true)"
-  fi
-
-  local combined="${PATH:-}:${login_path}:${HOME}/.local/bin:${HOME}/.kimi-code/bin:${HOME}/.gemini/antigravity-cli/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-  local IFS=':'
-  local -a entries=()
-  local seen=":"
-  local dir
-  for dir in ${combined}; do
-    [[ -z "${dir}" ]] && continue
-    if [[ "${seen}" == *":${dir}:"* ]]; then
-      continue
-    fi
-    seen="${seen}${dir}:"
-    entries+=("${dir}")
-  done
-  local joined=""
-  for dir in "${entries[@]}"; do
-    if [[ -z "${joined}" ]]; then
-      joined="${dir}"
-    else
-      joined="${joined}:${dir}"
-    fi
-  done
-  printf '%s' "${joined}"
-}
+validate_service_identifiers "${SERVICE_LABEL}" "${SERVICE_NAME}"
 
 if [[ "${DO_BUILD}" == "1" ]]; then
   mkdir -p "$(dirname "${AGENT_BIN}")"
@@ -287,9 +228,9 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=%h
-Environment="HOME=$(systemd_escape "${HOME}")"
-Environment="PATH=$(systemd_escape "${EFFECTIVE_PATH}")"
-Environment="LANG=$(systemd_escape "${LANG:-C.UTF-8}")"
+Environment="HOME=$(systemd_env_escape "${HOME}")"
+Environment="PATH=$(systemd_env_escape "${EFFECTIVE_PATH}")"
+Environment="LANG=$(systemd_env_escape "${LANG:-C.UTF-8}")"
 ExecStart="$(systemd_escape "${AGENT_BIN}")" serve --config-dir "$(systemd_escape "${CONFIG_DIR}")"
 KillMode=process
 Restart=always

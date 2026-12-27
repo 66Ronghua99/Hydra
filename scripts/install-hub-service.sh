@@ -3,6 +3,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# shellcheck source=scripts/lib/service-common.sh
+source "${SCRIPT_DIR}/lib/service-common.sh"
 
 OS_NAME="$(uname -s)"
 HUB_BIN="${HUB_BIN:-${ROOT_DIR}/bin/hub}"
@@ -151,15 +153,6 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-reject_control_chars() {
-  local name="$1"
-  local val="$2"
-  if [[ "${val}" == *$'\n'* || "${val}" == *$'\r'* ]]; then
-    echo "Error: ${name} must not contain newline characters" >&2
-    exit 1
-  fi
-}
-
 reject_control_chars "--bin" "${HUB_BIN}"
 reject_control_chars "--db" "${DB_PATH}"
 reject_control_chars "--addr" "${ADDR}"
@@ -169,15 +162,7 @@ reject_control_chars "--tls-cert" "${TLS_CERT}"
 reject_control_chars "--tls-key" "${TLS_KEY}"
 reject_control_chars "--allowed-tailscale-users" "${ALLOWED_TAILSCALE_USERS}"
 
-if [[ ! "${SERVICE_LABEL}" =~ ^[A-Za-z0-9._-]+$ ]]; then
-  echo "Error: invalid launchd label '${SERVICE_LABEL}'" >&2
-  exit 1
-fi
-
-if [[ ! "${SERVICE_NAME}" =~ ^[A-Za-z0-9@._-]+$ ]]; then
-  echo "Error: invalid systemd service name '${SERVICE_NAME}'" >&2
-  exit 1
-fi
+validate_service_identifiers "${SERVICE_LABEL}" "${SERVICE_NAME}"
 
 if [[ "${SECURE_COOKIES}" != "true" && "${SECURE_COOKIES}" != "false" ]]; then
   echo "Error: --secure-cookies must be 'true' or 'false' (got '${SECURE_COOKIES}')" >&2
@@ -226,15 +211,6 @@ if [[ "${TAILSCALE_SERVE}" == "1" ]]; then
   fi
 fi
 
-abs_path() {
-  local p="$1"
-  if [[ "${p}" == /* ]]; then
-    printf '%s' "${p}"
-  else
-    printf '%s/%s' "$(pwd)" "${p}"
-  fi
-}
-
 HUB_BIN="$(abs_path "${HUB_BIN}")"
 DB_PATH="$(abs_path "${DB_PATH}")"
 LOG_DIR="$(abs_path "${LOG_DIR}")"
@@ -242,40 +218,6 @@ if [[ -n "${TLS_CERT}" ]]; then
   TLS_CERT="$(abs_path "${TLS_CERT}")"
   TLS_KEY="$(abs_path "${TLS_KEY}")"
 fi
-
-xml_escape() {
-  shopt -u patsub_replacement 2>/dev/null || true
-  local s="$1"
-  s="${s//&/&amp;}"
-  s="${s//</&lt;}"
-  s="${s//>/&gt;}"
-  s="${s//\"/&quot;}"
-  s="${s//\'/&apos;}"
-  printf '%s' "$s"
-}
-
-systemd_escape() {
-  local s="$1"
-  s="${s//\\/\\\\}"
-  s="${s//\"/\\\"}"
-  s="${s//%/%%}"
-  s="${s//\$/\$\$}"
-  printf '%s' "$s"
-}
-
-systemd_env_escape() {
-  local s="$1"
-  s="${s//\\/\\\\}"
-  s="${s//\"/\\\"}"
-  s="${s//%/%%}"
-  printf '%s' "$s"
-}
-
-systemd_path_escape() {
-  local s="$1"
-  s="${s//%/%%}"
-  printf '%s' "$s"
-}
 
 if [[ "${DO_BUILD}" == "1" ]]; then
   mkdir -p "$(dirname "${HUB_BIN}")"

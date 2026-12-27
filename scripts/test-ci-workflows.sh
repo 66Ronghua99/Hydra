@@ -371,9 +371,9 @@ assert_kv "dev_manual_overrides_trump_auto" "${DEV_OUT}" \
   core_unix=true desktop_darwin=false desktop_linux=false desktop_windows=false
 
 # ---------------------------------------------------------------------------
-# 4. All workflow YAML validity & zero direct secrets interpolation in run:
+# 4. All workflow & composite action YAML validity + zero direct secrets/inputs interpolation in run:
 # ---------------------------------------------------------------------------
-python3 - "${ROOT_DIR}/.github/workflows" <<'PYEOF'
+python3 - "${ROOT_DIR}/.github/workflows" "${ROOT_DIR}/.github/actions" <<'PYEOF'
 import glob
 import os
 import re
@@ -382,11 +382,14 @@ import subprocess
 import sys
 
 wf_dir = sys.argv[1]
-files = sorted(glob.glob(os.path.join(wf_dir, "*.yml")))
-assert files, "no workflow files found"
+actions_dir = sys.argv[2]
+files = sorted(glob.glob(os.path.join(wf_dir, "*.yml"))) + sorted(
+    glob.glob(os.path.join(actions_dir, "*", "action.yml"))
+)
+assert files, "no workflow or composite action files found"
 
 has_ruby = shutil.which("ruby") is not None
-secret_interp_re = re.compile(r"\$\{\{\s*secrets\.[A-Za-z0-9_]+\s*\}\}")
+secret_interp_re = re.compile(r"\$\{\{\s*(?:secrets|inputs)\.[A-Za-z0-9_-]+\s*\}\}")
 for path in files:
     raw = open(path, "r", encoding="utf-8").read()
     if has_ruby:
@@ -395,7 +398,7 @@ for path in files:
     else:
         import yaml
         yaml.safe_load(raw)
-    # Ensure no run: block directly interpolates ${{ secrets.* }} (must pass via env:).
+    # Ensure no run: block directly interpolates ${{ secrets.* }} or ${{ inputs.* }} (must pass via env:).
     lines = raw.splitlines()
     in_run = False
     run_indent = 0
@@ -409,7 +412,7 @@ for path in files:
                 in_run = False
             else:
                 if secret_interp_re.search(line):
-                    raise SystemExit(f"Direct secrets interpolation in run: block at {path}:{idx}")
+                    raise SystemExit(f"Direct secrets/inputs interpolation in run: block at {path}:{idx}")
                 continue
         if stripped.startswith("run:"):
             rest = stripped[4:].strip()
@@ -417,7 +420,7 @@ for path in files:
                 in_run = True
                 run_indent = indent
             elif secret_interp_re.search(rest):
-                raise SystemExit(f"Direct secrets interpolation in inline run: at {path}:{idx}")
+                raise SystemExit(f"Direct secrets/inputs interpolation in inline run: at {path}:{idx}")
 print(f"WORKFLOW_SECURITY_OK ({len(files)} files)")
 PYEOF
 pass "all_workflows_yaml_and_no_secret_shell_interpolation"

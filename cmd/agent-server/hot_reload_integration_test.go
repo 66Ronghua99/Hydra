@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
@@ -31,6 +30,7 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime/broker"
 	"github.com/66Ronghua99/Hydra/internal/agent/taskhub"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/testkit/fakeacp"
 )
 
 // TestHelperHotReloadACP is an executable fake ACP v1 stdio CLI invoked by the
@@ -40,179 +40,7 @@ func TestHelperHotReloadACP(t *testing.T) {
 	if os.Getenv("GO_WANT_HOT_RELOAD_ACP_HELPER") != "1" {
 		return
 	}
-
-	pidFile := strings.TrimSpace(os.Getenv("HOT_RELOAD_ACP_PID_FILE"))
-	turnStartedFile := strings.TrimSpace(os.Getenv("HOT_RELOAD_ACP_TURN_STARTED_FILE"))
-	detachedEmitFile := strings.TrimSpace(os.Getenv("HOT_RELOAD_ACP_DETACHED_EMIT_FILE"))
-	detachedEmittedFile := strings.TrimSpace(os.Getenv("HOT_RELOAD_ACP_DETACHED_EMITTED_FILE"))
-	finishTurnFile := strings.TrimSpace(os.Getenv("HOT_RELOAD_ACP_FINISH_TURN_FILE"))
-
-	if pidFile != "" {
-		_ = os.WriteFile(pidFile, []byte(strconv.Itoa(os.Getpid())), 0o600)
-	}
-
-	var writeMu sync.Mutex
-	writeJSON := func(v any) {
-		b, err := json.Marshal(v)
-		if err != nil {
-			return
-		}
-		writeMu.Lock()
-		_, _ = os.Stdout.Write(append(b, '\n'))
-		writeMu.Unlock()
-	}
-
-	waitForFile := func(path string, maxWait time.Duration) bool {
-		if path == "" {
-			return true
-		}
-		deadline := time.Now().Add(maxWait)
-		for time.Now().Before(deadline) {
-			if _, err := os.Stat(path); err == nil {
-				return true
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-		return false
-	}
-
-	scanner := bufio.NewScanner(os.Stdin)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	sessionCounter := 0
-
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		var env struct {
-			ID     json.RawMessage `json:"id"`
-			Method string          `json:"method"`
-			Params json.RawMessage `json:"params"`
-		}
-		if json.Unmarshal([]byte(line), &env) != nil || env.Method == "" {
-			continue
-		}
-
-		switch env.Method {
-		case "initialize":
-			writeJSON(map[string]any{
-				"jsonrpc": "2.0",
-				"id":      json.RawMessage(env.ID),
-				"result": map[string]any{
-					"protocolVersion": 1,
-					"agentCapabilities": map[string]any{
-						"loadSession": true,
-						"promptCapabilities": map[string]any{
-							"image":           true,
-							"embeddedContext": true,
-						},
-					},
-				},
-			})
-
-		case "session/new":
-			sessionCounter++
-			sid := fmt.Sprintf("acp-hr-sess-%d", sessionCounter)
-			writeJSON(map[string]any{
-				"jsonrpc": "2.0",
-				"id":      json.RawMessage(env.ID),
-				"result": map[string]any{
-					"sessionId": sid,
-					"configOptions": []map[string]any{
-						{
-							"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "gemini-4-neon",
-							"options": []map[string]any{
-								{"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
-							},
-						},
-					},
-				},
-			})
-
-		case "session/resume", "session/load":
-			var p struct {
-				SessionID string `json:"sessionId"`
-			}
-			_ = json.Unmarshal(env.Params, &p)
-			writeJSON(map[string]any{
-				"jsonrpc": "2.0",
-				"id":      json.RawMessage(env.ID),
-				"result": map[string]any{
-					"sessionId": p.SessionID,
-				},
-			})
-
-		case "session/close":
-			writeJSON(map[string]any{
-				"jsonrpc": "2.0",
-				"id":      json.RawMessage(env.ID),
-				"result":  map[string]any{},
-			})
-
-		case "session/prompt":
-			var p struct {
-				SessionID string `json:"sessionId"`
-			}
-			_ = json.Unmarshal(env.Params, &p)
-			reqID := append(json.RawMessage(nil), env.ID...)
-			sid := p.SessionID
-
-			go func() {
-				writeJSON(map[string]any{
-					"jsonrpc": "2.0",
-					"method":  "session/update",
-					"params": map[string]any{
-						"sessionId": sid,
-						"update": map[string]any{
-							"sessionUpdate": "agent_message_chunk",
-							"content":       map[string]any{"type": "text", "text": "initial-chunk-"},
-						},
-					},
-				})
-				if turnStartedFile != "" {
-					_ = os.WriteFile(turnStartedFile, []byte("started"), 0o600)
-				}
-
-				if detachedEmitFile != "" && waitForFile(detachedEmitFile, 30*time.Second) {
-					writeJSON(map[string]any{
-						"jsonrpc": "2.0",
-						"method":  "session/update",
-						"params": map[string]any{
-							"sessionId": sid,
-							"update": map[string]any{
-								"sessionUpdate": "agent_message_chunk",
-								"content":       map[string]any{"type": "text", "text": "detached-delta-1-"},
-							},
-						},
-					})
-					writeJSON(map[string]any{
-						"jsonrpc": "2.0",
-						"method":  "session/update",
-						"params": map[string]any{
-							"sessionId": sid,
-							"update": map[string]any{
-								"sessionUpdate": "agent_message_chunk",
-								"content":       map[string]any{"type": "text", "text": "detached-delta-2"},
-							},
-						},
-					})
-					if detachedEmittedFile != "" {
-						_ = os.WriteFile(detachedEmittedFile, []byte("emitted"), 0o600)
-					}
-				}
-
-				if finishTurnFile != "" {
-					waitForFile(finishTurnFile, 30*time.Second)
-				}
-				writeJSON(map[string]any{
-					"jsonrpc": "2.0",
-					"id":      reqID,
-					"result":  map[string]any{"stopReason": "end_turn"},
-				})
-			}()
-		}
-	}
+	fakeacp.RunHotReloadServer(os.Stdin, os.Stdout)
 	os.Exit(0)
 }
 

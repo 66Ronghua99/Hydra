@@ -1,0 +1,40 @@
+name: Verify Go & TypeScript
+description: Run protocol-ts tests, web tests/build, go vet, and go test -race.
+
+inputs:
+  run-go:
+    description: Run Go vet and race tests
+    required: false
+    default: "true"
+  run-web:
+    description: Run protocol-ts and web unit tests
+    required: false
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - name: Test protocol-ts
+      if: inputs.run-web == 'true'
+      shell: bash
+      run: pnpm --dir packages/protocol-ts test
+
+    - name: Test web
+      if: inputs.run-web == 'true'
+      shell: bash
+      run: pnpm --dir web test
+
+    - name: Build web
+      if: inputs.run-web == 'true' || inputs.run-go == 'true'
+      shell: bash
+      run: pnpm --dir web build
+
+    - name: Go vet
+      if: inputs.run-go == 'true'
+      shell: bash
+      run: go vet ./...
+
+    - name: Go test (with race detector)
+      if: inputs.run-go == 'true'
+      shell: bash
+      run: go test -race ./...

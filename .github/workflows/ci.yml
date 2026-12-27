@@ -61,25 +61,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Set up pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 10
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: pnpm
-
-      - name: Install workspace dependencies
-        run: pnpm install --frozen-lockfile
+      - name: Setup Go & Node workspace
+        uses: ./.github/actions/setup-workspace
 
       - name: Run golangci-lint
         if: needs.changes.outputs.run_go == 'true'
@@ -106,49 +89,18 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Go
-        if: needs.changes.outputs.run_go == 'true'
-        uses: actions/setup-go@v5
+      - name: Setup Go & Node workspace
+        uses: ./.github/actions/setup-workspace
         with:
-          go-version-file: go.mod
-          cache: true
+          setup-go: ${{ needs.changes.outputs.run_go }}
+          setup-node: ${{ needs.changes.outputs.run_web == 'true' || needs.changes.outputs.run_go == 'true' }}
+          install-deps: ${{ needs.changes.outputs.run_web == 'true' || needs.changes.outputs.run_go == 'true' }}
 
-      - name: Set up pnpm
-        if: needs.changes.outputs.run_web == 'true' || needs.changes.outputs.run_go == 'true'
-        uses: pnpm/action-setup@v4
+      - name: Verify Go & TypeScript
+        uses: ./.github/actions/verify-go-ts
         with:
-          version: 10
-
-      - name: Set up Node.js
-        if: needs.changes.outputs.run_web == 'true' || needs.changes.outputs.run_go == 'true'
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: pnpm
-
-      - name: Install workspace dependencies
-        if: needs.changes.outputs.run_web == 'true' || needs.changes.outputs.run_go == 'true'
-        run: pnpm install --frozen-lockfile
-
-      - name: Test protocol-ts
-        if: needs.changes.outputs.run_web == 'true'
-        run: pnpm --dir packages/protocol-ts test
-
-      - name: Test web
-        if: needs.changes.outputs.run_web == 'true'
-        run: pnpm --dir web test
-
-      - name: Build web
-        if: needs.changes.outputs.run_web == 'true' || needs.changes.outputs.run_go == 'true'
-        run: pnpm --dir web build
-
-      - name: Go vet
-        if: needs.changes.outputs.run_go == 'true'
-        run: go vet ./...
-
-      - name: Go test (with race detector)
-        if: needs.changes.outputs.run_go == 'true'
-        run: go test -race ./...
+          run-go: ${{ needs.changes.outputs.run_go }}
+          run-web: ${{ needs.changes.outputs.run_web }}
 
       - name: Go Windows cross-compile & vet gate
         if: needs.changes.outputs.run_go == 'true'
@@ -168,7 +120,7 @@ jobs:
         if: needs.changes.outputs.run_packaging_check == 'true'
         run: |
           set -euo pipefail
-          bash -n scripts/arch-check.sh scripts/package-desktop.sh scripts/test-package-desktop.sh scripts/build-release.sh scripts/ci-detect-changes.sh scripts/dev-build-detect-changes.sh scripts/test-ci-workflows.sh scripts/macos-sign-and-notarize.sh scripts/overlay-signed-core-darwin.sh
+          bash -n scripts/lib/*.sh scripts/arch-check.sh scripts/package-desktop.sh scripts/test-package-desktop.sh scripts/build-release.sh scripts/ci-detect-changes.sh scripts/dev-build-detect-changes.sh scripts/test-ci-workflows.sh scripts/macos-sign-and-notarize.sh scripts/overlay-signed-core-darwin.sh
           python3 - <<'PYEOF'
           import json
 
@@ -208,25 +160,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Set up pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 10
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: pnpm
-
-      - name: Install workspace dependencies
-        run: pnpm install --frozen-lockfile
+      - name: Setup Go & Node workspace
+        uses: ./.github/actions/setup-workspace
 
       - name: Typecheck E2E package
         run: pnpm --dir e2e typecheck
@@ -262,26 +197,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Setup desktop toolchain
+        uses: ./.github/actions/setup-desktop-toolchain
         with:
-          components: clippy
-
-      - name: Cache Cargo registry and target
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: desktop/src-tauri
-
-      - name: Set up pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 10
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: pnpm
+          setup-go: ${{ needs.changes.outputs.desktop_package }}
 
       - name: Install desktop dependencies
         run: pnpm --dir desktop install --frozen-lockfile
@@ -302,13 +221,6 @@ jobs:
           HYDRA_NO_SERVICE_CTL: "1"
         run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
 
-      - name: Set up Go (packaging mode)
-        if: needs.changes.outputs.desktop_package == 'true'
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-
       - name: Install workspace dependencies & build embedded Web UI (packaging mode)
         if: needs.changes.outputs.desktop_package == 'true'
         run: |
@@ -318,30 +230,12 @@ jobs:
 
       - name: Build bundled macOS sidecars (hydra-hub, hydra-agent-server, hydra)
         if: needs.changes.outputs.desktop_package == 'true'
-        run: |
-          set -euo pipefail
-          COMMIT="$(git rev-parse HEAD)"
-          SHORT_SHA="${COMMIT:0:7}"
-          VERSION="ci-$(date -u +%Y%m%d)-${SHORT_SHA}"
-          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          VERSION_PKG="github.com/66Ronghua99/Hydra/internal/version"
-          LDFLAGS="-s -w -X ${VERSION_PKG}.Version=${VERSION} -X ${VERSION_PKG}.Channel=dev -X ${VERSION_PKG}.Commit=${COMMIT} -X ${VERSION_PKG}.BuildTime=${BUILD_TIME}"
-
-          rm -rf dist/sidecars
-          mkdir -p dist/sidecars
-          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 \
-            go build -trimpath -ldflags "${LDFLAGS}" \
-            -o dist/sidecars/hydra-hub-aarch64-apple-darwin ./cmd/hub
-          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 \
-            go build -trimpath -ldflags "${LDFLAGS}" \
-            -o dist/sidecars/hydra-agent-server-aarch64-apple-darwin ./cmd/agent-server
-          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 \
-            go build -trimpath -ldflags "${LDFLAGS}" \
-            -o dist/sidecars/hydra-aarch64-apple-darwin ./cmd/hydra
-          chmod 0755 dist/sidecars/*
-          dist/sidecars/hydra-hub-aarch64-apple-darwin version
-          dist/sidecars/hydra-agent-server-aarch64-apple-darwin version
-          dist/sidecars/hydra-aarch64-apple-darwin version
+        uses: ./.github/actions/build-sidecars
+        with:
+          goos: darwin
+          goarch: arm64
+          triple: aarch64-apple-darwin
+          channel: dev
 
       - name: Package self-contained desktop companion (darwin-arm64)
         if: needs.changes.outputs.desktop_package == 'true'
@@ -362,36 +256,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Linux Tauri system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            libssl-dev \
-            patchelf
-
-      - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Setup desktop toolchain
+        uses: ./.github/actions/setup-desktop-toolchain
         with:
-          components: clippy
-
-      - name: Cache Cargo registry and target
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: desktop/src-tauri
-
-      - name: Set up pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 10
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: pnpm
+          install-linux-deps: "true"
+          setup-go: ${{ needs.changes.outputs.desktop_package }}
 
       - name: Install desktop dependencies
         run: pnpm --dir desktop install --frozen-lockfile
@@ -412,13 +281,6 @@ jobs:
           HYDRA_NO_SERVICE_CTL: "1"
         run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
 
-      - name: Set up Go (packaging mode)
-        if: needs.changes.outputs.desktop_package == 'true'
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-
       - name: Install workspace dependencies & build embedded Web UI (packaging mode)
         if: needs.changes.outputs.desktop_package == 'true'
         run: |
@@ -428,30 +290,12 @@ jobs:
 
       - name: Build bundled Linux sidecars (hydra-hub, hydra-agent-server, hydra)
         if: needs.changes.outputs.desktop_package == 'true'
-        run: |
-          set -euo pipefail
-          COMMIT="$(git rev-parse HEAD)"
-          SHORT_SHA="${COMMIT:0:7}"
-          VERSION="ci-$(date -u +%Y%m%d)-${SHORT_SHA}"
-          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          VERSION_PKG="github.com/66Ronghua99/Hydra/internal/version"
-          LDFLAGS="-s -w -X ${VERSION_PKG}.Version=${VERSION} -X ${VERSION_PKG}.Channel=dev -X ${VERSION_PKG}.Commit=${COMMIT} -X ${VERSION_PKG}.BuildTime=${BUILD_TIME}"
-
-          rm -rf dist/sidecars
-          mkdir -p dist/sidecars
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-            go build -trimpath -ldflags "${LDFLAGS}" \
-            -o dist/sidecars/hydra-hub-x86_64-unknown-linux-gnu ./cmd/hub
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-            go build -trimpath -ldflags "${LDFLAGS}" \
-            -o dist/sidecars/hydra-agent-server-x86_64-unknown-linux-gnu ./cmd/agent-server
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-            go build -trimpath -ldflags "${LDFLAGS}" \
-            -o dist/sidecars/hydra-x86_64-unknown-linux-gnu ./cmd/hydra
-          chmod 0755 dist/sidecars/*
-          dist/sidecars/hydra-hub-x86_64-unknown-linux-gnu version
-          dist/sidecars/hydra-agent-server-x86_64-unknown-linux-gnu version
-          dist/sidecars/hydra-x86_64-unknown-linux-gnu version
+        uses: ./.github/actions/build-sidecars
+        with:
+          goos: linux
+          goarch: amd64
+          triple: x86_64-unknown-linux-gnu
+          channel: dev
 
       - name: Package self-contained desktop companion (linux-amd64)
         if: needs.changes.outputs.desktop_package == 'true'
@@ -475,37 +319,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Go
-        if: needs.changes.outputs.desktop_windows_go == 'true' || needs.changes.outputs.desktop_package == 'true'
-        uses: actions/setup-go@v5
+      - name: Setup desktop toolchain
+        uses: ./.github/actions/setup-desktop-toolchain
         with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Set up Rust toolchain
-        if: needs.changes.outputs.desktop_windows_rust == 'true' || needs.changes.outputs.desktop_package == 'true'
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-
-      - name: Cache Cargo registry and target
-        if: needs.changes.outputs.desktop_windows_rust == 'true' || needs.changes.outputs.desktop_package == 'true'
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: desktop/src-tauri
-
-      - name: Set up pnpm
-        if: needs.changes.outputs.desktop_windows_rust == 'true' || needs.changes.outputs.desktop_package == 'true'
-        uses: pnpm/action-setup@v4
-        with:
-          version: 10
-
-      - name: Set up Node.js
-        if: needs.changes.outputs.desktop_windows_rust == 'true' || needs.changes.outputs.desktop_package == 'true'
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: pnpm
+          setup-go: ${{ needs.changes.outputs.desktop_windows_go == 'true' || needs.changes.outputs.desktop_package == 'true' }}
+          setup-rust: ${{ needs.changes.outputs.desktop_windows_rust == 'true' || needs.changes.outputs.desktop_package == 'true' }}
+          setup-node: ${{ needs.changes.outputs.desktop_windows_rust == 'true' || needs.changes.outputs.desktop_package == 'true' }}
 
       - name: Native Windows Go security & runtime tests
         if: needs.changes.outputs.desktop_windows_go == 'true' || needs.changes.outputs.desktop_package == 'true'
@@ -539,26 +358,14 @@ jobs:
 
       - name: Build bundled Windows sidecars (hydra-hub & hydra-agent-server)
         if: needs.changes.outputs.desktop_package == 'true'
-        run: |
-          set -euo pipefail
-          COMMIT="$(git rev-parse HEAD)"
-          SHORT_SHA="${COMMIT:0:7}"
-          VERSION="ci-$(date -u +%Y%m%d)-${SHORT_SHA}"
-          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          VERSION_PKG="github.com/66Ronghua99/Hydra/internal/version"
-          LDFLAGS="-s -w -X ${VERSION_PKG}.Version=${VERSION} -X ${VERSION_PKG}.Channel=dev -X ${VERSION_PKG}.Commit=${COMMIT} -X ${VERSION_PKG}.BuildTime=${BUILD_TIME}"
-
-          mkdir -p desktop/src-tauri/binaries
-          rm -f desktop/src-tauri/binaries/*.exe
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
-            go build -trimpath -ldflags "${LDFLAGS}" \
-            -o desktop/src-tauri/binaries/hydra-hub-x86_64-pc-windows-msvc.exe \
-            ./cmd/hub
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
-            go build -trimpath -ldflags "${LDFLAGS}" \
-            -o desktop/src-tauri/binaries/hydra-agent-server-x86_64-pc-windows-msvc.exe \
-            ./cmd/agent-server
-          ls -lh desktop/src-tauri/binaries/
+        uses: ./.github/actions/build-sidecars
+        with:
+          goos: windows
+          goarch: amd64
+          triple: x86_64-pc-windows-msvc
+          channel: dev
+          out-dir: desktop/src-tauri/binaries
+          smoke-check: "false"
 
       - name: Stage placeholder Windows sidecars for tauri_build check (non-packaging mode)
         if: needs.changes.outputs.desktop_package != 'true' && needs.changes.outputs.desktop_windows_rust == 'true'

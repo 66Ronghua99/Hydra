@@ -3,6 +3,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# shellcheck source=scripts/lib/service-common.sh
+source "${SCRIPT_DIR}/lib/service-common.sh"
 
 OS_NAME="$(uname -s)"
 AGENT_BIN="${AGENT_BIN:-${ROOT_DIR}/bin/agent-server}"
@@ -91,24 +93,54 @@ if [[ ! "${DELAY_SEC}" =~ ^[0-9]+$ ]]; then
   exit 1
 fi
 
-if [[ ! "${SERVICE_LABEL}" =~ ^[A-Za-z0-9._-]+$ ]]; then
-  echo "Error: invalid launchd label '${SERVICE_LABEL}'" >&2
-  exit 1
-fi
+validate_service_identifiers "${SERVICE_LABEL}" "${SERVICE_NAME}"
 
-if [[ ! "${SERVICE_NAME}" =~ ^[A-Za-z0-9@._-]+$ ]]; then
-  echo "Error: invalid systemd service name '${SERVICE_NAME}'" >&2
-  exit 1
-fi
+emit_updater_common_helpers() {
+  local ps_bin="$1"
+  local pgrep_bin="$2"
+  cat <<EOF
+log() {
+  printf '[%s] %s\n' "\$(date '+%Y-%m-%d %H:%M:%S')" "\$*" >> "\${UPDATE_LOG}"
+}
 
-xml_escape() {
-  local s="$1"
-  s="${s//&/&amp;}"
-  s="${s//</&lt;}"
-  s="${s//>/&gt;}"
-  s="${s//\"/&quot;}"
-  s="${s//\'/&apos;}"
-  printf '%s' "$s"
+stop_legacy_unmanaged() {
+  local uid_num="\${UID_NUM:-\$(id -u)}"
+  local pids=()
+  local pid cmd
+  while IFS= read -r pid; do
+    [[ -z "\${pid}" || "\${pid}" == "\$\$" || "\${pid}" == "\${PPID}" ]] && continue
+    cmd="\$("${ps_bin}" -o args= -p "\${pid}" 2>/dev/null || true)"
+    case "\${cmd}" in
+      *agent-server\\ serve*|*agent-server\\ *\\ serve*)
+        pids+=("\${pid}")
+        ;;
+    esac
+  done < <("${pgrep_bin}" -u "\${uid_num}" -f 'agent-server.*serve' 2>/dev/null || true)
+
+  if [[ \${#pids[@]} -eq 0 ]]; then
+    return 0
+  fi
+
+  log "Stopping legacy unmanaged agent-server PID(s): \${pids[*]}"
+  kill -TERM "\${pids[@]}" 2>/dev/null || true
+  for _ in \$(seq 1 40); do
+    local alive=0
+    for pid in "\${pids[@]}"; do
+      if kill -0 "\${pid}" 2>/dev/null; then
+        alive=1
+        break
+      fi
+    done
+    if [[ "\${alive}" == "0" ]]; then
+      return 0
+    fi
+    sleep 0.2
+  done
+  log "Legacy PID(s) still running after 8s; sending SIGKILL"
+  kill -KILL "\${pids[@]}" 2>/dev/null || true
+  sleep 0.5
+}
+EOF
 }
 
 if [[ ! -f "${CONFIG_DIR}/config.yaml" || ! -f "${CONFIG_DIR}/machine.key" ]]; then
@@ -215,52 +247,13 @@ CAN_ROLLBACK=$(printf '%q' "${CAN_ROLLBACK}")
 DOMAIN="gui/\${UID_NUM}"
 TARGET="\${DOMAIN}/\${SERVICE_LABEL}"
 
-log() {
-  printf '[%s] %s\n' "\$(date '+%Y-%m-%d %H:%M:%S')" "\$*" >> "\${UPDATE_LOG}"
-}
+$(emit_updater_common_helpers /bin/ps /usr/bin/pgrep)
 
 cleanup() {
   rm -f "\${RESTART_PLIST}" "\${HELPER_SCRIPT}"
   /bin/launchctl bootout "\${DOMAIN}/\${RESTART_LABEL}" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
-
-stop_legacy_unmanaged() {
-  local pids=()
-  local pid cmd
-  while IFS= read -r pid; do
-    [[ -z "\${pid}" || "\${pid}" == "\$\$" || "\${pid}" == "\${PPID}" ]] && continue
-    cmd="\$(/bin/ps -o args= -p "\${pid}" 2>/dev/null || true)"
-    case "\${cmd}" in
-      *agent-server\ serve*|*agent-server\ *\ serve*)
-        pids+=("\${pid}")
-        ;;
-    esac
-  done < <(/usr/bin/pgrep -u "\${UID_NUM}" -f 'agent-server.*serve' 2>/dev/null || true)
-
-  if [[ \${#pids[@]} -eq 0 ]]; then
-    return 0
-  fi
-
-  log "Stopping legacy unmanaged agent-server PID(s): \${pids[*]}"
-  kill -TERM "\${pids[@]}" 2>/dev/null || true
-  for _ in \$(seq 1 40); do
-    local alive=0
-    for pid in "\${pids[@]}"; do
-      if kill -0 "\${pid}" 2>/dev/null; then
-        alive=1
-        break
-      fi
-    done
-    if [[ "\${alive}" == "0" ]]; then
-      return 0
-    fi
-    sleep 0.2
-  done
-  log "Legacy PID(s) still running after 8s; sending SIGKILL"
-  kill -KILL "\${pids[@]}" 2>/dev/null || true
-  sleep 0.5
-}
 
 get_running_pid() {
   local out pid
@@ -430,51 +423,12 @@ DELAY_SEC=$(printf '%q' "${DELAY_SEC}")
 CAN_ROLLBACK=$(printf '%q' "${CAN_ROLLBACK}")
 USE_INTERNAL_SLEEP="\${1:-0}"
 
-log() {
-  printf '[%s] %s\n' "\$(date '+%Y-%m-%d %H:%M:%S')" "\$*" >> "\${UPDATE_LOG}"
-}
+$(emit_updater_common_helpers ps pgrep)
 
 cleanup() {
   rm -f "\${HELPER_SCRIPT}"
 }
 trap cleanup EXIT
-
-stop_legacy_unmanaged() {
-  local uid_num="\$(id -u)"
-  local pids=()
-  local pid cmd
-  while IFS= read -r pid; do
-    [[ -z "\${pid}" || "\${pid}" == "\$\$" || "\${pid}" == "\${PPID}" ]] && continue
-    cmd="\$(ps -o args= -p "\${pid}" 2>/dev/null || true)"
-    case "\${cmd}" in
-      *agent-server\ serve*|*agent-server\ *\ serve*)
-        pids+=("\${pid}")
-        ;;
-    esac
-  done < <(pgrep -u "\${uid_num}" -f 'agent-server.*serve' 2>/dev/null || true)
-
-  if [[ \${#pids[@]} -eq 0 ]]; then
-    return 0
-  fi
-
-  log "Stopping legacy unmanaged agent-server PID(s): \${pids[*]}"
-  kill -TERM "\${pids[@]}" 2>/dev/null || true
-  for _ in \$(seq 1 40); do
-    local alive=0
-    for pid in "\${pids[@]}"; do
-      if kill -0 "\${pid}" 2>/dev/null; then
-        alive=1
-        break
-      fi
-    done
-    if [[ "\${alive}" == "0" ]]; then
-      return 0
-    fi
-    sleep 0.2
-  done
-  kill -KILL "\${pids[@]}" 2>/dev/null || true
-  sleep 0.5
-}
 
 verify_stable_active() {
   sleep 2

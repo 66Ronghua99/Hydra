@@ -1022,7 +1022,7 @@ export async function stopQAEnv(
   // Hard 0-leak assertion scoped strictly to this QA run's unique qaDir.
   if (handle.qaDir) {
     let leaks = findResidualQAProcesses(handle.qaDir);
-    if (leaks.length > 0) {
+    for (let attempt = 0; attempt < 5 && leaks.length > 0; attempt++) {
       await sleep(300);
       leaks = findResidualQAProcesses(handle.qaDir);
     }
