@@ -188,6 +188,8 @@ func allowedBinaryNamesForPrereq(tool, goos string) []string {
 		switch tool {
 		case "npm":
 			return []string{"npm.cmd", "npm.exe"}
+		case "node":
+			return []string{"node.exe"}
 		case "uv":
 			return []string{"uv.exe"}
 		case "git":
@@ -199,6 +201,8 @@ func allowedBinaryNamesForPrereq(tool, goos string) []string {
 	switch tool {
 	case "npm":
 		return []string{"npm"}
+	case "node":
+		return []string{"node"}
 	case "uv":
 		return []string{"uv"}
 	case "git":
@@ -584,6 +588,7 @@ func collectTrustedScanDirs(goos, homeDir, pathEnv string, envLookup func(string
 			add(filepath.Join(homeDir, ".volta", "bin"), "volta", false)
 			add(filepath.Join(homeDir, ".cargo", "bin"), "cargo", false)
 			add(filepath.Join(homeDir, ".kimi-code", "bin"), "local_bin", false)
+			add(filepath.Join(homeDir, ".opencode", "bin"), "local_bin", false)
 		}
 		if progFiles := strings.TrimSpace(envLookup("ProgramFiles")); progFiles != "" {
 			add(progFiles, "program_files", false)
@@ -596,6 +601,7 @@ func collectTrustedScanDirs(goos, homeDir, pathEnv string, envLookup func(string
 	add("/usr/bin", "usr_local", false)
 	if homeDir != "" {
 		add(filepath.Join(homeDir, ".local", "bin"), "local_bin", false)
+		add(filepath.Join(homeDir, ".opencode", "bin"), "local_bin", false)
 		add(filepath.Join(homeDir, ".npm-global", "bin"), "npm_global", false)
 		add(filepath.Join(homeDir, ".volta", "bin"), "volta", false)
 		add(filepath.Join(homeDir, ".asdf", "shims"), "asdf", false)

@@ -64,7 +64,7 @@ func TestStoreSetListDeletePermissionsAndFallback(t *testing.T) {
 	if setItem.Source != SourceHydraSecret || setItem.MaskedHint != "••••a9f2" || setItem.UpdatedAt != fixedNow.Unix() {
 		t.Fatalf("unexpected set item: %+v", setItem)
 	}
-	if !reflect.DeepEqual(setItem.Consumers, []string{"codex", "omp"}) {
+	if !reflect.DeepEqual(setItem.Consumers, []string{"codex", "omp", "opencode", "qwen-code"}) {
 		t.Fatalf("unexpected OPENAI_API_KEY consumers: %v", setItem.Consumers)
 	}
 

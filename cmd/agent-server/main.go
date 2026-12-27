@@ -22,6 +22,8 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/agent/adapters/codex"
 	"github.com/66Ronghua99/Hydra/internal/agent/adapters/kimi"
 	"github.com/66Ronghua99/Hydra/internal/agent/adapters/omp"
+	"github.com/66Ronghua99/Hydra/internal/agent/adapters/opencode"
+	"github.com/66Ronghua99/Hydra/internal/agent/adapters/qwencode"
 	"github.com/66Ronghua99/Hydra/internal/agent/checkpoint"
 	"github.com/66Ronghua99/Hydra/internal/agent/client"
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
@@ -348,6 +350,8 @@ func runServe(args []string) {
 		omp.New(getenvFallback("HYDRA_OMP_SESSIONS_DIR", "ACTRLS_OMP_SESSIONS_DIR"), ""),
 		kimi.New(getenvFallback("HYDRA_KIMI_DIR", "ACTRLS_KIMI_DIR"), ""),
 		agy.New(getenvFallback("HYDRA_AGY_BRAIN_DIR", "ACTRLS_AGY_BRAIN_DIR"), "").WithOrcaSessionsRoot(getenvFallback("HYDRA_ORCA_AGY_SESSIONS_DIR", "ACTRLS_ORCA_AGY_SESSIONS_DIR")),
+		opencode.New(getenvFallback("HYDRA_OPENCODE_DB_PATH", ""), ""),
+		qwencode.New(getenvFallback("HYDRA_QWEN_DIR", ""), ""),
 	}
 	mgr := watcher.NewManager(cfg, st, tb, adapterList, tc.EmitEvent)
 	mgr.SetAuditFunc(g.RecordAudit)
@@ -369,6 +373,8 @@ func runServe(args []string) {
 		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "agy", DefaultBinary: "agy", ExtraEnv: agyExtraEnv, EnvProvider: buildDriverEnvProvider("agy", netMgr.RuntimeProxyEnv, secretStore)}),
 		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "omp", DefaultBinary: "omp", ExtraEnv: driverExtraEnv, EnvProvider: buildDriverEnvProvider("omp", netMgr.RuntimeProxyEnv, secretStore)}),
 		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "kimi-code", DefaultBinary: "kimi", ExtraEnv: driverExtraEnv, EnvProvider: buildDriverEnvProvider("kimi-code", netMgr.RuntimeProxyEnv, secretStore)}),
+		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "opencode", DefaultBinary: "opencode", ACPArgs: []string{"acp"}, ExtraEnv: driverExtraEnv, EnvProvider: buildDriverEnvProvider("opencode", netMgr.RuntimeProxyEnv, secretStore)}),
+		runtime.NewACPDriver(runtime.ACPDriverOptions{AgentType: "qwen-code", DefaultBinary: "qwen", ACPArgs: []string{"--acp"}, ExtraEnv: driverExtraEnv, EnvProvider: buildDriverEnvProvider("qwen-code", netMgr.RuntimeProxyEnv, secretStore)}),
 	}
 	var (
 		rtMgr    *runtime.Manager

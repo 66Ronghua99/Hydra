@@ -828,3 +828,148 @@ func TestCLIInstallRedactionChunkBoundaryAndPercentEncoding(t *testing.T) {
 		t.Fatalf("expected trailing non-secret output preserved, got tail=%q", job.snapshot.LogTail[max(0, len(job.snapshot.LogTail)-80):])
 	}
 }
+
+func TestCLIInstallOpenCodeAndQwenCodeNode20GateAndAutoInstall(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("shell fake script test is unix-only")
+	}
+	ctx := context.Background()
+	binDir := t.TempDir()
+	nodeVerFile := filepath.Join(binDir, "node-version.txt")
+	if err := os.WriteFile(nodeVerFile, []byte("v18.20.0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nodeBin := writeFakeExecScript(t, binDir, "node", fmt.Sprintf(`cat %q`, nodeVerFile))
+	argsLog := filepath.Join(binDir, "npm-args.log")
+	npmBin := writeFakeExecScript(t, binDir, "npm", fmt.Sprintf(`
+if [ "$1" = "--version" ]; then
+  echo "10.8.2"
+  exit 0
+fi
+printf '%%s\n' "$*" >> %q
+if echo "$*" | grep -q "@opencode/cli@latest"; then
+  cat > %q <<'EOS'
+#!/bin/sh
+echo "opencode 2.6.7"
+EOS
+  chmod 0755 %q
+fi
+if echo "$*" | grep -q "@qwen-code/qwen-code@latest"; then
+  cat > %q <<'EOS'
+#!/bin/sh
+echo "qwen-code 0.32.0"
+EOS
+  chmod 0755 %q
+fi
+echo "installed ok"
+`, argsLog, filepath.Join(binDir, "opencode"), filepath.Join(binDir, "opencode"), filepath.Join(binDir, "qwen"), filepath.Join(binDir, "qwen")))
+
+	_, _, cfgMgr, netMgr, _, _, _, _ := setupPhase2TestHarness(t, updater.NetworkConfig{
+		Mode:     updater.NetworkModeProxy,
+		ProxyURL: "http://127.0.0.1:7890",
+	}, nil)
+
+	discoverPrereq := func(tool string, _ config.DiscoverPrereqOptions) (string, bool) {
+		switch tool {
+		case "npm":
+			return npmBin, true
+		case "node":
+			return nodeBin, true
+		default:
+			return "", false
+		}
+	}
+	discoverCLIs := func(opts config.DiscoverCLIBinariesOptions) (*protocol.DiscoverCLIBinariesResponse, error) {
+		opts.SkipDefaultScanDirs = true
+		opts.TempDirs = []string{"/nonexistent-tmp-sentinel"}
+		opts.ExtraScanDirs = []config.DiscoverScanDir{{Dir: binDir, Source: "path", FromPathEnv: true}}
+		return config.DiscoverCLIBinaries(opts)
+	}
+
+	mgr := NewCLIInstallManager(CLIInstallManagerOptions{
+		MachineID:        "m-stage1",
+		HubURL:           "https://hub.example.test",
+		ConfigManager:    cfgMgr,
+		NetworkProvider:  netMgr.Current,
+		DiscoverPrereqFn: discoverPrereq,
+		DiscoverCLIsFn:   discoverCLIs,
+		VersionTimeout:   5 * time.Second,
+		InstallTimeout:   15 * time.Second,
+		EmitThrottle:     10 * time.Millisecond,
+	})
+	defer mgr.Shutdown()
+
+	// 1. With Node v18.20.0: qwen-code degrades to guided_copy with install_prereq_missing="node20",
+	//    while opencode is auto_package with npm.
+	st18, rpcErr := mgr.GetStatus(ctx, protocol.GetMachineCLIStatusRequest{Refresh: true})
+	if rpcErr != nil {
+		t.Fatalf("GetStatus(node18) failed: %+v", rpcErr)
+	}
+	if !st18.Prereqs["node"].Available || st18.Prereqs["node"].Version != "v18.20.0" {
+		t.Fatalf("expected prereqs[node] v18.20.0, got %+v", st18.Prereqs["node"])
+	}
+	findCLI := func(resp *protocol.GetMachineCLIStatusResponse, id string) protocol.MachineCLIItemStatus {
+		for _, c := range resp.CLIs {
+			if c.CLI == id {
+				return c
+			}
+		}
+		t.Fatalf("CLI %q not found in status response", id)
+		return protocol.MachineCLIItemStatus{}
+	}
+	oc18 := findCLI(st18, "opencode")
+	if oc18.InstallStrategy != "auto_package" || oc18.PackageManager != "npm" {
+		t.Fatalf("expected opencode auto_package/npm, got %+v", oc18)
+	}
+	qw18 := findCLI(st18, "qwen-code")
+	if qw18.InstallStrategy != "guided_copy" || qw18.InstallPrereqMissing != "node20" || qw18.InstallPrereqDocsURL != "https://nodejs.org/" {
+		t.Fatalf("expected qwen-code guided_copy + node20 under Node 18, got %+v", qw18)
+	}
+	// Server-side StartInstall must also reject qwen-code under Node 18.
+	if _, err := mgr.StartInstall(protocol.InstallMachineCLIPayload{CLI: "qwen-code", Action: "install"}); err == nil || err.Code != protocol.ErrNotSupported {
+		t.Fatalf("expected StartInstall(qwen-code) rejected under Node 18, got %+v", err)
+	}
+
+	// 2. Upgrade fake node to v20.11.0 -> qwen-code becomes auto_package and installs cleanly.
+	if err := os.WriteFile(nodeVerFile, []byte("v20.11.0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st20, rpcErr := mgr.GetStatus(ctx, protocol.GetMachineCLIStatusRequest{Refresh: true})
+	if rpcErr != nil {
+		t.Fatalf("GetStatus(node20) failed: %+v", rpcErr)
+	}
+	qw20 := findCLI(st20, "qwen-code")
+	if qw20.InstallStrategy != "auto_package" || qw20.PackageManager != "npm" {
+		t.Fatalf("expected qwen-code auto_package/npm under Node 20, got %+v", qw20)
+	}
+
+	// Install opencode and verify auto-reprobe of path and version.
+	ocStart, ocErr := mgr.StartInstall(protocol.InstallMachineCLIPayload{CLI: "opencode", Action: "install"})
+	if ocErr != nil {
+		t.Fatalf("StartInstall(opencode) failed: %+v", ocErr)
+	}
+	ocDone := waitForCLIInstallStatus(t, mgr, ocStart.Job.JobID, "succeeded", 10*time.Second)
+	if ocDone.ResolvedPath != filepath.Join(binDir, "opencode") || ocDone.Version != "opencode 2.6.7" {
+		t.Fatalf("unexpected opencode post-install probe: %+v", ocDone)
+	}
+
+	// Install qwen-code and verify auto-reprobe of path and version.
+	qwStart, qwErr := mgr.StartInstall(protocol.InstallMachineCLIPayload{CLI: "qwen-code", Action: "install"})
+	if qwErr != nil {
+		t.Fatalf("StartInstall(qwen-code) failed: %+v", qwErr)
+	}
+	qwDone := waitForCLIInstallStatus(t, mgr, qwStart.Job.JobID, "succeeded", 10*time.Second)
+	if qwDone.ResolvedPath != filepath.Join(binDir, "qwen") || qwDone.Version != "qwen-code 0.32.0" {
+		t.Fatalf("unexpected qwen-code post-install probe: %+v", qwDone)
+	}
+
+	// Confirm exact hardcoded npm package names were passed.
+	rawArgs, err := os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatalf("read npm args log: %v", err)
+	}
+	argsStr := string(rawArgs)
+	if !strings.Contains(argsStr, "install -g @opencode/cli@latest") || !strings.Contains(argsStr, "install -g @qwen-code/qwen-code@latest") {
+		t.Fatalf("unexpected npm install invocations:\n%s", argsStr)
+	}
+}

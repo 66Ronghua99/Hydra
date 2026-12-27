@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 
 /// Static metadata for a single official Coding CLI recognized by Hydra Companion.
-/// Stage 0 registers strictly the 4 existing official CLIs (`agy`, `codex`, `omp`, `kimi-code`).
 #[derive(Debug, Clone, Copy)]
 pub struct CliSpec {
     pub id: &'static str,
@@ -13,7 +12,14 @@ pub struct CliSpec {
 }
 
 /// Ordered allowlist of official CLI IDs (preserves existing Companion order & zero breaking changes).
-pub const ALLOWED_CLI_IDS: &[&str] = &["agy", "codex", "omp", "kimi-code"];
+pub const ALLOWED_CLI_IDS: &[&str] = &[
+    "agy",
+    "codex",
+    "omp",
+    "kimi-code",
+    "opencode",
+    "qwen-code",
+];
 
 /// Single source of truth for Coding CLI metadata in Hydra Companion Rust backend.
 pub const CLI_SPECS: &[CliSpec] = &[
@@ -48,6 +54,22 @@ pub const CLI_SPECS: &[CliSpec] = &[
         extra_win_home_subdirs: &[".kimi-code/bin"],
         windows_install_command: "irm https://code.kimi.com/install.ps1 | iex",
         requires_git_bash_on_windows: true,
+    },
+    CliSpec {
+        id: "opencode",
+        display_name: "OpenCode",
+        binary_names: &["opencode"],
+        extra_win_home_subdirs: &[".opencode/bin"],
+        windows_install_command: "npm install -g @opencode/cli@latest",
+        requires_git_bash_on_windows: false,
+    },
+    CliSpec {
+        id: "qwen-code",
+        display_name: "Qwen Code",
+        binary_names: &["qwen", "qwen-code"],
+        extra_win_home_subdirs: &[],
+        windows_install_command: "npm install -g @qwen-code/qwen-code@latest",
+        requires_git_bash_on_windows: false,
     },
 ];
 
@@ -86,20 +108,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_cli_registry_matches_stage0_four_clis() {
+    fn test_cli_registry_matches_stage1_six_clis() {
         let ids: Vec<&str> = CLI_SPECS.iter().map(|s| s.id).collect();
         assert_eq!(ids, ALLOWED_CLI_IDS);
-        assert_eq!(ids, vec!["agy", "codex", "omp", "kimi-code"]);
+        assert_eq!(
+            ids,
+            vec!["agy", "codex", "omp", "kimi-code", "opencode", "qwen-code"]
+        );
 
         for id in ALLOWED_CLI_IDS {
             assert!(is_allowed_cli_id(id), "expected {id} to be allowed");
         }
-        for unknown in ["", "kimi", "claude", "opencode", "../etc"] {
+        for unknown in ["", "kimi", "qwen", "claude", "../etc"] {
             assert!(!is_allowed_cli_id(unknown), "expected {unknown} rejected");
         }
 
         let infos = cli_spec_infos();
-        assert_eq!(infos.len(), 4);
+        assert_eq!(infos.len(), 6);
         let kimi = infos
             .iter()
             .find(|i| i.id == "kimi-code")
@@ -107,6 +132,30 @@ mod tests {
         assert!(kimi.requires_git_bash_on_windows);
         assert_eq!(kimi.binary_names, vec!["kimi", "kimi-code"]);
         assert!(kimi.windows_install_command.contains("code.kimi.com"));
+
+        let opencode = infos
+            .iter()
+            .find(|i| i.id == "opencode")
+            .expect("opencode spec");
+        assert_eq!(opencode.display_name, "OpenCode");
+        assert_eq!(opencode.binary_names, vec!["opencode"]);
+        assert_eq!(
+            opencode.windows_install_command,
+            "npm install -g @opencode/cli@latest"
+        );
+        let opencode_spec = CLI_SPECS.iter().find(|s| s.id == "opencode").unwrap();
+        assert_eq!(opencode_spec.extra_win_home_subdirs, &[".opencode/bin"]);
+
+        let qwen = infos
+            .iter()
+            .find(|i| i.id == "qwen-code")
+            .expect("qwen-code spec");
+        assert_eq!(qwen.display_name, "Qwen Code");
+        assert_eq!(qwen.binary_names, vec!["qwen", "qwen-code"]);
+        assert_eq!(
+            qwen.windows_install_command,
+            "npm install -g @qwen-code/qwen-code@latest"
+        );
 
         let kimi_spec = CLI_SPECS.iter().find(|s| s.id == "kimi-code").unwrap();
         assert_eq!(kimi_spec.extra_win_home_subdirs, &[".kimi-code/bin"]);

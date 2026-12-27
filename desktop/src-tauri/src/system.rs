@@ -246,6 +246,7 @@ pub fn collect_augmented_search_dirs(
     if let Some(home_dir) = home {
         for rel in [
             ".local/bin",
+            ".opencode/bin",
             "bin",
             ".npm-global/bin",
             "Library/pnpm",
@@ -1768,10 +1769,19 @@ Restart=always
 
         let detected = detect_coding_clis(std::slice::from_ref(&tmp));
         let ids: Vec<&str> = detected.iter().map(|c| c.id.as_str()).collect();
-        assert_eq!(ids, vec!["agy", "codex", "omp", "kimi-code"]);
+        assert_eq!(
+            ids,
+            vec!["agy", "codex", "omp", "kimi-code", "opencode", "qwen-code"]
+        );
         let kimi = detected.iter().find(|c| c.id == "kimi-code").unwrap();
         assert!(kimi.installed, "expected kimi-code detected via kimi binary");
         assert_eq!(PathBuf::from(&kimi.path), kimi_bin);
+
+        let dirs = collect_augmented_search_dirs(None, Some(&tmp), None);
+        assert!(
+            dirs.contains(&tmp.join(".opencode/bin")),
+            "expected ~/.opencode/bin in collect_augmented_search_dirs"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

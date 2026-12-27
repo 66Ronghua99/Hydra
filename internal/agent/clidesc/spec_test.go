@@ -7,7 +7,7 @@ import (
 )
 
 func TestSupportedCLISpecsRegistryConsistency(t *testing.T) {
-	wantIDs := []string{"codex", "omp", "kimi-code", "agy"}
+	wantIDs := []string{"codex", "omp", "kimi-code", "agy", "opencode", "qwen-code"}
 	gotIDs := SupportedIDs()
 	if !reflect.DeepEqual(gotIDs, wantIDs) {
 		t.Fatalf("SupportedIDs() = %v, want %v", gotIDs, wantIDs)
@@ -20,8 +20,8 @@ func TestSupportedCLISpecsRegistryConsistency(t *testing.T) {
 	}
 
 	specs := SupportedSpecs()
-	if len(specs) != 4 {
-		t.Fatalf("len(SupportedSpecs()) = %d, want 4", len(specs))
+	if len(specs) != 6 {
+		t.Fatalf("len(SupportedSpecs()) = %d, want 6", len(specs))
 	}
 	for _, spec := range specs {
 		if !IsSupportedCLI(spec.ID) {
@@ -40,7 +40,7 @@ func TestSupportedCLISpecsRegistryConsistency(t *testing.T) {
 	}
 
 	// Unknown CLIs fail closed.
-	for _, bad := range []string{"", "unknown", "kimi", "claude", "../etc"} {
+	for _, bad := range []string{"", "unknown", "kimi", "qwen", "claude", "../etc"} {
 		if IsSupportedCLI(bad) {
 			t.Fatalf("IsSupportedCLI(%q) = true, want false", bad)
 		}
@@ -51,10 +51,16 @@ func TestSupportedCLISpecsRegistryConsistency(t *testing.T) {
 	if s, ok := LookupSpec("kimi"); !ok || s.ID != "kimi-code" {
 		t.Fatalf("LookupSpec(kimi) = (%+v, %v), want kimi-code", s, ok)
 	}
+	if s, ok := LookupSpec("qwen"); !ok || s.ID != "qwen-code" {
+		t.Fatalf("LookupSpec(qwen) = (%+v, %v), want qwen-code", s, ok)
+	}
+	if NormalizeAgentType("qwen") != "qwen-code" || NormalizeAgentType("QWEN") != "qwen-code" {
+		t.Fatalf("NormalizeAgentType(qwen) failed")
+	}
 
-	// SingleCWD semantics match legacy behavior.
-	if !IsSingleCWD("omp") || !IsSingleCWD("kimi-code") || !IsSingleCWD("kimi") {
-		t.Fatalf("expected omp and kimi-code to be SingleCWD")
+	// SingleCWD semantics match legacy + Stage 1 behavior.
+	if !IsSingleCWD("omp") || !IsSingleCWD("kimi-code") || !IsSingleCWD("kimi") || !IsSingleCWD("opencode") || !IsSingleCWD("qwen-code") || !IsSingleCWD("qwen") {
+		t.Fatalf("expected omp, kimi-code, opencode, and qwen-code to be SingleCWD")
 	}
 	if IsSingleCWD("codex") || IsSingleCWD("agy") || IsSingleCWD("unknown") {
 		t.Fatalf("expected codex, agy, and unknown to not be SingleCWD")
@@ -62,14 +68,20 @@ func TestSupportedCLISpecsRegistryConsistency(t *testing.T) {
 
 	// DescriptorViews parity.
 	views := DescriptorViews()
-	if len(views) != 4 {
-		t.Fatalf("len(DescriptorViews()) = %d, want 4", len(views))
+	if len(views) != 6 {
+		t.Fatalf("len(DescriptorViews()) = %d, want 6", len(views))
 	}
 	if views[0].ID != "codex" || !views[0].SupportsOAuthAccount || !reflect.DeepEqual(views[0].APIKeyEnvs, []string{"OPENAI_API_KEY"}) {
 		t.Fatalf("unexpected codex descriptor view: %+v", views[0])
 	}
 	if views[3].ID != "agy" || !views[3].SupportsOAuthAccount || len(views[3].APIKeyEnvs) != 0 {
 		t.Fatalf("unexpected agy descriptor view: %+v", views[3])
+	}
+	if views[4].ID != "opencode" || views[4].SupportsOAuthAccount || !views[4].SingleCWD || len(views[4].APIKeyEnvs) != 6 {
+		t.Fatalf("unexpected opencode descriptor view: %+v", views[4])
+	}
+	if views[5].ID != "qwen-code" || views[5].SupportsOAuthAccount || !views[5].SingleCWD || !reflect.DeepEqual(views[5].APIKeyEnvs, []string{"DASHSCOPE_API_KEY", "OPENAI_API_KEY"}) {
+		t.Fatalf("unexpected qwen-code descriptor view: %+v", views[5])
 	}
 }
 
@@ -80,12 +92,12 @@ func TestAllowedAPIKeysAndLeastPrivilegeMatrix(t *testing.T) {
 	}
 
 	wantConsumers := map[string][]string{
-		"OPENAI_API_KEY":     {"codex", "omp"},
-		"ANTHROPIC_API_KEY":  {"omp"},
-		"MOONSHOT_API_KEY":   {"omp", "kimi-code"},
-		"DEEPSEEK_API_KEY":   {"omp"},
-		"OPENROUTER_API_KEY": {"omp"},
-		"DASHSCOPE_API_KEY":  {},
+		"OPENAI_API_KEY":     {"codex", "omp", "opencode", "qwen-code"},
+		"ANTHROPIC_API_KEY":  {"omp", "opencode"},
+		"MOONSHOT_API_KEY":   {"omp", "kimi-code", "opencode"},
+		"DEEPSEEK_API_KEY":   {"omp", "opencode"},
+		"OPENROUTER_API_KEY": {"omp", "opencode"},
+		"DASHSCOPE_API_KEY":  {"opencode", "qwen-code"},
 	}
 	for _, spec := range specs {
 		want, ok := wantConsumers[spec.EnvKey]
@@ -122,6 +134,15 @@ func TestAllowedAPIKeysAndLeastPrivilegeMatrix(t *testing.T) {
 	}
 	if !CLIAllowsAPIKeyEnv("omp", "OPENROUTER_API_KEY") || CLIAllowsAPIKeyEnv("omp", "DASHSCOPE_API_KEY") {
 		t.Fatalf("omp API key allowlist mismatch")
+	}
+	if !CLIAllowsAPIKeyEnv("opencode", "DASHSCOPE_API_KEY") || !CLIAllowsAPIKeyEnv("opencode", "ANTHROPIC_API_KEY") {
+		t.Fatalf("opencode should allow all 6 official API keys")
+	}
+	if !CLIAllowsAPIKeyEnv("qwen-code", "DASHSCOPE_API_KEY") || !CLIAllowsAPIKeyEnv("qwen-code", "OPENAI_API_KEY") {
+		t.Fatalf("qwen-code should allow DASHSCOPE_API_KEY and OPENAI_API_KEY")
+	}
+	if CLIAllowsAPIKeyEnv("qwen-code", "ANTHROPIC_API_KEY") || CLIAllowsAPIKeyEnv("qwen-code", "MOONSHOT_API_KEY") {
+		t.Fatalf("qwen-code must reject ANTHROPIC_API_KEY and MOONSHOT_API_KEY")
 	}
 	if CLIAllowsAPIKeyEnv("unknown", "OPENAI_API_KEY") {
 		t.Fatalf("unknown CLI must fail closed")
