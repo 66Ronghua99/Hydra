@@ -530,8 +530,16 @@ test.describe("Mobile Space Budget Gate (Phase 1 — 10-Member Stress Workroom +
     // 1. Mobile Settings @ 375×667: full-screen (top === 0, height === 667),
     //    Index -> Detail (>= 75% / >= 500px body) -> Back to Index across 3 sections
     // =========================================================================
-    await page.getByRole("button", { name: /^Settings$/i }).first().click();
+    // Wait for post-reload mobile shell hydration & retry click if initial hash/state sync absorbs it
+    const settingsBtn = page.getByRole("button", { name: /^Settings$/i }).first();
     const settingsDialog = page.getByRole("dialog", { name: /^Settings$/i });
+    await expect(settingsBtn).toBeVisible({ timeout: 15_000 });
+    await expect(async () => {
+      if (!(await settingsDialog.isVisible())) {
+        await settingsBtn.click();
+      }
+      await expect(settingsDialog).toBeVisible({ timeout: 2_000 });
+    }).toPass({ timeout: 15_000 });
     const dialogBox = await mustBox(settingsDialog, "Settings dialog (375×667)");
     const shellBox = await mustBox(
       settingsDialog.getByTestId("settings-modal-shell"),

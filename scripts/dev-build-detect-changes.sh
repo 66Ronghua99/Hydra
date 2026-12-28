@@ -22,11 +22,13 @@ CORE_UNIX_PATHS=(
   packages/
   go.mod
   go.sum
+  scripts/lib/
   scripts/build-release.sh
   scripts/macos-sign-and-notarize.sh
   scripts/overlay-signed-core-darwin.sh
   scripts/dev-build-detect-changes.sh
   .github/workflows/dev-build.yml
+  .github/actions/
 )
 
 # Unix self-contained desktop (macOS / Linux): embeds hydra-hub + hydra-agent-server + hydra + Web UI;
@@ -40,10 +42,12 @@ UNIX_DESKTOP_PATHS=(
   go.sum
   desktop/
   desktop/src-tauri/tauri.unix.conf.json
+  scripts/lib/
   scripts/package-desktop.sh
   scripts/macos-sign-and-notarize.sh
   scripts/dev-build-detect-changes.sh
   .github/workflows/dev-build.yml
+  .github/actions/
   ":(exclude)desktop/src-tauri/src/win_api.rs"
   ":(exclude)desktop/src-tauri/tauri.windows.conf.json"
   ":(exclude)desktop/src-tauri/binaries/**"
@@ -60,10 +64,12 @@ WIN_DESKTOP_PATHS=(
   go.mod
   go.sum
   desktop/
+  scripts/lib/
   scripts/package-desktop.sh
   scripts/package-desktop.ps1
   scripts/dev-build-detect-changes.sh
   .github/workflows/dev-build.yml
+  .github/actions/
 )
 
 resolve_toggle() {

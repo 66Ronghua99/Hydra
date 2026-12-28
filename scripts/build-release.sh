@@ -3,6 +3,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# shellcheck source=scripts/lib/service-common.sh
+source "${SCRIPT_DIR}/lib/service-common.sh"
 
 CHANNEL=""
 VERSION=""
@@ -131,17 +133,6 @@ if [[ ! "${TAG}" =~ ^[A-Za-z0-9._+-]+$ ]]; then
   echo "Error: invalid --tag '${TAG}'" >&2
   exit 1
 fi
-
-sha256_file() {
-  local file="$1"
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "${file}" | awk '{print $1}'
-  elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "${file}" | awk '{print $1}'
-  else
-    python3 -c 'import hashlib, sys; h=hashlib.sha256(); f=open(sys.argv[1],"rb"); [h.update(c) for c in iter(lambda: f.read(1<<20), b"")]; print(h.hexdigest())' "${file}"
-  fi
-}
 
 if [[ "${SKIP_WEB_BUILD}" != "1" ]]; then
   echo "Building embedded Web UI..."

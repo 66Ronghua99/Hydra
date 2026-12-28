@@ -22,6 +22,7 @@ GO_PATHS=(
   .golangci.yml
   scripts/
   .github/workflows/ci.yml
+  .github/actions/
 )
 
 WEB_PATHS=(
@@ -35,6 +36,7 @@ WEB_PATHS=(
   scripts/arch-check.sh
   scripts/ci-detect-changes.sh
   .github/workflows/ci.yml
+  .github/actions/
 )
 
 E2E_ONLY_PATHS=(
@@ -42,6 +44,7 @@ E2E_ONLY_PATHS=(
 )
 
 PACKAGING_CHECK_PATHS=(
+  scripts/lib/
   scripts/package-desktop.sh
   scripts/package-desktop.ps1
   scripts/test-package-desktop.sh
@@ -54,16 +57,19 @@ PACKAGING_CHECK_PATHS=(
   desktop/src-tauri/tauri.unix.conf.json
   desktop/src-tauri/tauri.windows.conf.json
   .github/workflows/
+  .github/actions/
 )
 
 # Unix desktop (macOS/Linux): shared desktop/ + Unix packaging scripts;
 # exclude pure Windows-only files so Windows fixes never queue macOS/Linux.
 UNIX_DESKTOP_PATHS=(
   desktop/
+  scripts/lib/
   scripts/package-desktop.sh
   scripts/test-package-desktop.sh
   scripts/ci-detect-changes.sh
   .github/workflows/ci.yml
+  .github/actions/
   ":(exclude)desktop/src-tauri/src/win_api.rs"
   ":(exclude)desktop/src-tauri/tauri.windows.conf.json"
   ":(exclude)desktop/src-tauri/binaries/**"
@@ -78,18 +84,22 @@ WIN_GO_PATHS=(
   ":(glob)**/*_windows.go"
   scripts/ci-detect-changes.sh
   .github/workflows/ci.yml
+  .github/actions/
 )
 
 WIN_RUST_PATHS=(
   desktop/
+  scripts/lib/
   scripts/package-desktop.sh
   scripts/package-desktop.ps1
   scripts/test-package-desktop.sh
   scripts/ci-detect-changes.sh
   .github/workflows/ci.yml
+  .github/actions/
 )
 
 DESKTOP_PACKAGE_PATHS=(
+  scripts/lib/
   scripts/package-desktop.sh
   scripts/package-desktop.ps1
   desktop/src-tauri/tauri.conf.json
@@ -97,6 +107,7 @@ DESKTOP_PACKAGE_PATHS=(
   desktop/src-tauri/tauri.windows.conf.json
   scripts/ci-detect-changes.sh
   .github/workflows/ci.yml
+  .github/actions/
 )
 
 has_pr_label() {

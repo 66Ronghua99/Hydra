@@ -125,7 +125,9 @@ mkdir -p \
   "${REPO}/desktop/src" \
   "${REPO}/desktop/src-tauri/src" \
   "${REPO}/scripts" \
-  "${REPO}/.github/workflows"
+  "${REPO}/scripts/lib" \
+  "${REPO}/.github/workflows" \
+  "${REPO}/.github/actions/verify-go-ts"
 
 echo "# Hydra" > "${REPO}/README.md"
 echo "package main" > "${REPO}/cmd/hub/main.go"
@@ -138,8 +140,10 @@ echo "{}" > "${REPO}/desktop/src-tauri/tauri.conf.json"
 echo "{}" > "${REPO}/desktop/src-tauri/tauri.unix.conf.json"
 echo "{}" > "${REPO}/desktop/src-tauri/tauri.windows.conf.json"
 echo "#!/bin/sh" > "${REPO}/scripts/package-desktop.sh"
+echo "#!/bin/sh" > "${REPO}/scripts/lib/service-common.sh"
 echo "name: CI" > "${REPO}/.github/workflows/ci.yml"
 echo "name: Dev Build" > "${REPO}/.github/workflows/dev-build.yml"
+echo "name: Verify" > "${REPO}/.github/actions/verify-go-ts/action.yml"
 
 git -C "${REPO}" add -A
 git -C "${REPO}" commit -q -m "base"
@@ -204,6 +208,8 @@ WINAPI_SHA="$(make_branch_commit pr-winapi desktop/src-tauri/src/win_api.rs "// 
 PKG_SHA="$(make_branch_commit pr-pkg scripts/package-desktop.sh "# pkg change")"
 WINCONF_SHA="$(make_branch_commit pr-winconf desktop/src-tauri/tauri.windows.conf.json " ")"
 CIYML_SHA="$(make_branch_commit pr-ciyml .github/workflows/ci.yml "# ci change")"
+ACTION_SHA="$(make_branch_commit pr-action .github/actions/verify-go-ts/action.yml "# action change")"
+LIB_SHA="$(make_branch_commit pr-lib scripts/lib/service-common.sh "# common lib change")"
 
 OUT="${TMP_ROOT}/ci.out"
 
@@ -254,6 +260,16 @@ run_ci_detect "${OUT}" pull_request dev "${CIYML_SHA}"
 assert_kv "ci_workflow_self_change_runs_full_matrix" "${OUT}" \
   run_go=true run_web=true run_e2e=true run_packaging_check=true \
   desktop_darwin=true desktop_linux=true desktop_windows_go=true desktop_windows_rust=true desktop_windows=true desktop_package=true
+
+run_ci_detect "${OUT}" pull_request dev "${ACTION_SHA}"
+assert_kv "ci_composite_action_change_runs_full_matrix" "${OUT}" \
+  run_go=true run_web=true run_e2e=true run_packaging_check=true \
+  desktop_darwin=true desktop_linux=true desktop_windows_go=true desktop_windows_rust=true desktop_windows=true desktop_package=true
+
+run_ci_detect "${OUT}" pull_request dev "${LIB_SHA}"
+assert_kv "ci_scripts_lib_change_triggers_packaging_and_desktop" "${OUT}" \
+  run_go=true run_e2e=true run_packaging_check=true \
+  desktop_darwin=true desktop_linux=true desktop_windows_rust=true desktop_windows=true desktop_package=true
 
 run_ci_detect "${OUT}" push main "${DOCS_SHA}"
 assert_kv "ci_push_main_runs_full_matrix" "${OUT}" \
@@ -370,10 +386,21 @@ run_dev_detect "${DEV_OUT}" "${WINAPI_SHA}" "${ASSETS_ALL}" "true" "auto" "auto"
 assert_kv "dev_manual_overrides_trump_auto" "${DEV_OUT}" \
   core_unix=true desktop_darwin=false desktop_linux=false desktop_windows=false
 
+# 3i. Composite action or scripts/lib/ changes trigger all 4 dev-build targets
+write_meta "${BASE_SHA}" "${BASE_SHORT}" "${BASE_SHORT}" "${BASE_SHORT}"
+run_dev_detect "${DEV_OUT}" "${ACTION_SHA}" "${ASSETS_ALL}"
+assert_kv "dev_composite_action_change_rebuilds_all_4" "${DEV_OUT}" \
+  core_unix=true desktop_darwin=true desktop_linux=true desktop_windows=true
+
+write_meta "${BASE_SHA}" "${BASE_SHORT}" "${BASE_SHORT}" "${BASE_SHORT}"
+run_dev_detect "${DEV_OUT}" "${LIB_SHA}" "${ASSETS_ALL}"
+assert_kv "dev_scripts_lib_change_rebuilds_all_4" "${DEV_OUT}" \
+  core_unix=true desktop_darwin=true desktop_linux=true desktop_windows=true
+
 # ---------------------------------------------------------------------------
-# 4. All workflow YAML validity & zero direct secrets interpolation in run:
+# 4. All workflow & composite action YAML validity + zero direct secrets/inputs interpolation in run:
 # ---------------------------------------------------------------------------
-python3 - "${ROOT_DIR}/.github/workflows" <<'PYEOF'
+python3 - "${ROOT_DIR}/.github/workflows" "${ROOT_DIR}/.github/actions" <<'PYEOF'
 import glob
 import os
 import re
@@ -382,11 +409,14 @@ import subprocess
 import sys
 
 wf_dir = sys.argv[1]
-files = sorted(glob.glob(os.path.join(wf_dir, "*.yml")))
-assert files, "no workflow files found"
+actions_dir = sys.argv[2]
+files = sorted(glob.glob(os.path.join(wf_dir, "*.yml"))) + sorted(
+    glob.glob(os.path.join(actions_dir, "*", "action.yml"))
+)
+assert files, "no workflow or composite action files found"
 
 has_ruby = shutil.which("ruby") is not None
-secret_interp_re = re.compile(r"\$\{\{\s*secrets\.[A-Za-z0-9_]+\s*\}\}")
+secret_interp_re = re.compile(r"\$\{\{\s*(?:secrets|inputs|github)\.[A-Za-z0-9_.-]+\s*\}\}")
 for path in files:
     raw = open(path, "r", encoding="utf-8").read()
     if has_ruby:
@@ -395,7 +425,7 @@ for path in files:
     else:
         import yaml
         yaml.safe_load(raw)
-    # Ensure no run: block directly interpolates ${{ secrets.* }} (must pass via env:).
+    # Ensure no run: block directly interpolates ${{ secrets.* }} or ${{ inputs.* }} (must pass via env:).
     lines = raw.splitlines()
     in_run = False
     run_indent = 0
@@ -409,7 +439,7 @@ for path in files:
                 in_run = False
             else:
                 if secret_interp_re.search(line):
-                    raise SystemExit(f"Direct secrets interpolation in run: block at {path}:{idx}")
+                    raise SystemExit(f"Direct secrets/inputs interpolation in run: block at {path}:{idx}")
                 continue
         if stripped.startswith("run:"):
             rest = stripped[4:].strip()
@@ -417,7 +447,7 @@ for path in files:
                 in_run = True
                 run_indent = indent
             elif secret_interp_re.search(rest):
-                raise SystemExit(f"Direct secrets interpolation in inline run: at {path}:{idx}")
+                raise SystemExit(f"Direct secrets/inputs interpolation in inline run: at {path}:{idx}")
 print(f"WORKFLOW_SECURITY_OK ({len(files)} files)")
 PYEOF
 pass "all_workflows_yaml_and_no_secret_shell_interpolation"

@@ -58,7 +58,7 @@ async function createWorkroom(
     .click();
 
   await roomModal.getByRole("button", { name: "Mount Directory" }).click();
-  await expect(roomModal.getByRole("button", { name: /demo-repo/ })).toBeVisible();
+  await expect(roomModal.getByRole("button", { name: /^demo-repo(?:\s+git)?$/i })).toBeVisible();
   await roomModal.getByRole("button", { name: "Select", exact: true }).first().click();
 
   await roomModal.getByRole("button", { name: "Create Workroom" }).click();

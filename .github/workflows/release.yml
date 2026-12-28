@@ -32,40 +32,11 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
+      - name: Setup Go & Node workspace
+        uses: ./.github/actions/setup-workspace
 
-      - name: Set up pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 10
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: pnpm
-
-      - name: Install workspace dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Test protocol-ts
-        run: pnpm --dir packages/protocol-ts test
-
-      - name: Test web
-        run: pnpm --dir web test
-
-      - name: Build web
-        run: pnpm --dir web build
-
-      - name: Go vet
-        run: go vet ./...
-
-      - name: Go test (with race detector)
-        run: go test -race ./...
+      - name: Verify Go & TypeScript
+        uses: ./.github/actions/verify-go-ts
 
   build-desktop-darwin:
     name: Build Desktop Companion (darwin-arm64)
@@ -80,32 +51,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
+      - name: Setup desktop toolchain
+        uses: ./.github/actions/setup-desktop-toolchain
         with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-
-      - name: Cache Cargo registry and target
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: desktop/src-tauri
-
-      - name: Set up pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 10
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: pnpm
+          setup-go: "true"
 
       - name: Install workspace dependencies & build embedded Web UI
         run: |
@@ -113,7 +62,7 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm --dir web build
 
-      - name: Resolve release version & build bundled macOS sidecars
+      - name: Resolve release version
         id: ver
         env:
           REF_TYPE: ${{ github.ref_type }}
@@ -135,28 +84,19 @@ jobs:
             exit 1
           fi
           BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "tag=${VERSION}" >> "${GITHUB_OUTPUT}"
           echo "version=${VERSION#v}" >> "${GITHUB_OUTPUT}"
           echo "built_at=${BUILD_TIME}" >> "${GITHUB_OUTPUT}"
 
-          COMMIT="$(git rev-parse HEAD)"
-          VERSION_PKG="github.com/66Ronghua99/Hydra/internal/version"
-          LDFLAGS="-s -w -X ${VERSION_PKG}.Version=${VERSION} -X ${VERSION_PKG}.Channel=release -X ${VERSION_PKG}.Commit=${COMMIT} -X ${VERSION_PKG}.BuildTime=${BUILD_TIME}"
-
-          rm -rf dist/sidecars
-          mkdir -p dist/sidecars
-          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 \
-            go build -trimpath -ldflags "${LDFLAGS}" \
-            -o dist/sidecars/hydra-hub-aarch64-apple-darwin ./cmd/hub
-          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 \
-            go build -trimpath -ldflags "${LDFLAGS}" \
-            -o dist/sidecars/hydra-agent-server-aarch64-apple-darwin ./cmd/agent-server
-          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 \
-            go build -trimpath -ldflags "${LDFLAGS}" \
-            -o dist/sidecars/hydra-aarch64-apple-darwin ./cmd/hydra
-          chmod 0755 dist/sidecars/*
-          dist/sidecars/hydra-hub-aarch64-apple-darwin version
-          dist/sidecars/hydra-agent-server-aarch64-apple-darwin version
-          dist/sidecars/hydra-aarch64-apple-darwin version
+      - name: Build bundled macOS sidecars
+        uses: ./.github/actions/build-sidecars
+        with:
+          goos: darwin
+          goarch: arm64
+          triple: aarch64-apple-darwin
+          channel: release
+          version: ${{ steps.ver.outputs.tag }}
+          build-time: ${{ steps.ver.outputs.built_at }}
 
       - name: Install desktop dependencies
         run: pnpm --dir desktop install --frozen-lockfile
@@ -204,42 +144,17 @@ jobs:
 
       - name: Sign, notarize, and package signed Core darwin-arm64 OTA tarballs
         id: core_sign
-        env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          set -euo pipefail
-          if [[ -z "${APPLE_CERTIFICATE:-}" ]]; then
-            echo "signed_core_darwin=false" >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
-
-          rm -rf dist/core-darwin-stage dist/core-darwin
-          mkdir -p dist/core-darwin-stage/hub dist/core-darwin-stage/agent dist/core-darwin
-          cp -f dist/sidecars/hydra-hub-aarch64-apple-darwin dist/core-darwin-stage/hub/hub
-          cp -f dist/sidecars/hydra-agent-server-aarch64-apple-darwin dist/core-darwin-stage/agent/agent-server
-          cp -f dist/sidecars/hydra-aarch64-apple-darwin dist/core-darwin-stage/agent/hydra
-          chmod 0755 dist/core-darwin-stage/hub/hub dist/core-darwin-stage/agent/agent-server dist/core-darwin-stage/agent/hydra
-
-          ./scripts/macos-sign-and-notarize.sh --sign-binaries \
-            dist/core-darwin-stage/hub/hub \
-            dist/core-darwin-stage/agent/agent-server \
-            dist/core-darwin-stage/agent/hydra
-
-          COPYFILE_DISABLE=1 tar -czf dist/core-darwin/hydra-hub-darwin-arm64.tar.gz -C dist/core-darwin-stage/hub hub
-          COPYFILE_DISABLE=1 tar -czf dist/core-darwin/hydra-agent-darwin-arm64.tar.gz -C dist/core-darwin-stage/agent agent-server hydra
-          (
-            cd dist/core-darwin
-            shasum -a 256 hydra-agent-darwin-arm64.tar.gz hydra-hub-darwin-arm64.tar.gz > checksums-core-darwin-arm64.sha256
-          )
-          echo "signed_core_darwin=true" >> "${GITHUB_OUTPUT}"
+        uses: ./.github/actions/sign-core-darwin
+        with:
+          apple-certificate: ${{ secrets.APPLE_CERTIFICATE }}
+          apple-certificate-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          apple-signing-identity: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          apple-api-key: ${{ secrets.APPLE_API_KEY }}
+          apple-api-key-id: ${{ secrets.APPLE_API_KEY_ID }}
+          apple-api-issuer: ${{ secrets.APPLE_API_ISSUER }}
+          apple-id: ${{ secrets.APPLE_ID }}
+          apple-password: ${{ secrets.APPLE_PASSWORD }}
+          apple-team-id: ${{ secrets.APPLE_TEAM_ID }}
 
       - name: Upload macOS desktop companion artifact
         uses: actions/upload-artifact@v4
@@ -269,42 +184,11 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Install Linux Tauri system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            libssl-dev \
-            patchelf
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
+      - name: Setup desktop toolchain
+        uses: ./.github/actions/setup-desktop-toolchain
         with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-
-      - name: Cache Cargo registry and target
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: desktop/src-tauri
-
-      - name: Set up pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 10
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: pnpm
+          install-linux-deps: "true"
+          setup-go: "true"
 
       - name: Install workspace dependencies & build embedded Web UI
         run: |
@@ -312,7 +196,7 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm --dir web build
 
-      - name: Resolve release version & build bundled Linux sidecars
+      - name: Resolve release version
         id: ver
         env:
           REF_TYPE: ${{ github.ref_type }}
@@ -334,28 +218,19 @@ jobs:
             exit 1
           fi
           BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "tag=${VERSION}" >> "${GITHUB_OUTPUT}"
           echo "version=${VERSION#v}" >> "${GITHUB_OUTPUT}"
           echo "built_at=${BUILD_TIME}" >> "${GITHUB_OUTPUT}"
 
-          COMMIT="$(git rev-parse HEAD)"
-          VERSION_PKG="github.com/66Ronghua99/Hydra/internal/version"
-          LDFLAGS="-s -w -X ${VERSION_PKG}.Version=${VERSION} -X ${VERSION_PKG}.Channel=release -X ${VERSION_PKG}.Commit=${COMMIT} -X ${VERSION_PKG}.BuildTime=${BUILD_TIME}"
-
-          rm -rf dist/sidecars
-          mkdir -p dist/sidecars
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-            go build -trimpath -ldflags "${LDFLAGS}" \
-            -o dist/sidecars/hydra-hub-x86_64-unknown-linux-gnu ./cmd/hub
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-            go build -trimpath -ldflags "${LDFLAGS}" \
-            -o dist/sidecars/hydra-agent-server-x86_64-unknown-linux-gnu ./cmd/agent-server
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-            go build -trimpath -ldflags "${LDFLAGS}" \
-            -o dist/sidecars/hydra-x86_64-unknown-linux-gnu ./cmd/hydra
-          chmod 0755 dist/sidecars/*
-          dist/sidecars/hydra-hub-x86_64-unknown-linux-gnu version
-          dist/sidecars/hydra-agent-server-x86_64-unknown-linux-gnu version
-          dist/sidecars/hydra-x86_64-unknown-linux-gnu version
+      - name: Build bundled Linux sidecars
+        uses: ./.github/actions/build-sidecars
+        with:
+          goos: linux
+          goarch: amd64
+          triple: x86_64-unknown-linux-gnu
+          channel: release
+          version: ${{ steps.ver.outputs.tag }}
+          build-time: ${{ steps.ver.outputs.built_at }}
 
       - name: Install desktop dependencies
         run: pnpm --dir desktop install --frozen-lockfile
@@ -414,32 +289,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
+      - name: Setup desktop toolchain
+        uses: ./.github/actions/setup-desktop-toolchain
         with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-
-      - name: Cache Cargo registry and target
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: desktop/src-tauri
-
-      - name: Set up pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 10
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: pnpm
+          setup-go: "true"
 
       - name: Install workspace dependencies & build embedded Web UI
         run: |
@@ -469,7 +322,7 @@ jobs:
             ./internal/agent/hubdial/... \
             ./cmd/hub/...
 
-      - name: Build bundled Windows sidecars (hydra-hub & hydra-agent-server)
+      - name: Resolve release version
         id: winver
         env:
           REF_TYPE: ${{ github.ref_type }}
@@ -490,24 +343,22 @@ jobs:
             echo "Error: resolved release version '${VERSION}' is not valid SemVer" >&2
             exit 1
           fi
-          echo "version=${VERSION#v}" >> "${GITHUB_OUTPUT}"
-
-          COMMIT="$(git rev-parse HEAD)"
           BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          VERSION_PKG="github.com/66Ronghua99/Hydra/internal/version"
-          LDFLAGS="-s -w -X ${VERSION_PKG}.Version=${VERSION} -X ${VERSION_PKG}.Channel=release -X ${VERSION_PKG}.Commit=${COMMIT} -X ${VERSION_PKG}.BuildTime=${BUILD_TIME}"
+          echo "tag=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION#v}" >> "${GITHUB_OUTPUT}"
+          echo "built_at=${BUILD_TIME}" >> "${GITHUB_OUTPUT}"
 
-          mkdir -p desktop/src-tauri/binaries
-          rm -f desktop/src-tauri/binaries/*.exe
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
-            go build -trimpath -ldflags "${LDFLAGS}" \
-            -o desktop/src-tauri/binaries/hydra-hub-x86_64-pc-windows-msvc.exe \
-            ./cmd/hub
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
-            go build -trimpath -ldflags "${LDFLAGS}" \
-            -o desktop/src-tauri/binaries/hydra-agent-server-x86_64-pc-windows-msvc.exe \
-            ./cmd/agent-server
-          ls -lh desktop/src-tauri/binaries/
+      - name: Build bundled Windows sidecars (hydra-hub & hydra-agent-server)
+        uses: ./.github/actions/build-sidecars
+        with:
+          goos: windows
+          goarch: amd64
+          triple: x86_64-pc-windows-msvc
+          channel: release
+          version: ${{ steps.winver.outputs.tag }}
+          build-time: ${{ steps.winver.outputs.built_at }}
+          out-dir: desktop/src-tauri/binaries
+          smoke-check: "false"
 
       - name: Install, test & build desktop frontend
         run: |
@@ -534,10 +385,10 @@ jobs:
         env:
           HYDRA_COMPANION_VERSION: ${{ steps.winver.outputs.version }}
           HYDRA_COMPANION_COMMIT: ${{ github.sha }}
+          BUILT_AT: ${{ steps.winver.outputs.built_at }}
         run: |
           set -euo pipefail
           export SHORT_SHA="$(git rev-parse --short=7 HEAD)"
-          export BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           ./scripts/package-desktop.sh --out dist/desktop
           node -e 'console.log(JSON.stringify({ platform: "windows-amd64", version: process.env.HYDRA_COMPANION_VERSION, commit: process.env.SHORT_SHA, built_at: process.env.BUILT_AT }, null, 2))' \
             > dist/desktop/build-meta-windows-amd64.json
@@ -630,29 +481,9 @@ jobs:
           echo "create_tag=${CREATE_TAG}" >> "${GITHUB_OUTPUT}"
           echo "skip=${SKIP}" >> "${GITHUB_OUTPUT}"
 
-      - name: Set up Go
+      - name: Setup Go & Node workspace
         if: steps.tag.outputs.skip != 'true'
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Set up pnpm
-        if: steps.tag.outputs.skip != 'true'
-        uses: pnpm/action-setup@v4
-        with:
-          version: 10
-
-      - name: Set up Node.js
-        if: steps.tag.outputs.skip != 'true'
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: pnpm
-
-      - name: Install workspace dependencies
-        if: steps.tag.outputs.skip != 'true'
-        run: pnpm install --frozen-lockfile
+        uses: ./.github/actions/setup-workspace
 
       - name: Build multi-platform release artifacts
         if: steps.tag.outputs.skip != 'true'

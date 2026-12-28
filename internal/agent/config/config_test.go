@@ -483,6 +483,7 @@ func TestDefaultAllowedRootsAndSensitivePaths(t *testing.T) {
 	}
 	if runtime.GOOS == "windows" {
 		sensitivePaths = append(sensitivePaths,
+			"/",
 			filepath.Join(base, "AppData", "Roaming", "Microsoft", "Credentials"),
 			filepath.Join(base, "AppData", "Local", "Microsoft", "Vault"),
 			filepath.Join(base, "ProgramData", "Microsoft", "Crypto"),
@@ -506,13 +507,16 @@ func TestDefaultAllowedRootsAndSensitivePaths(t *testing.T) {
 		}
 	}
 
-	for _, p := range []string{
-		"/",
+	nonSensitivePaths := []string{
 		base,
 		normalDir,
 		filepath.Join(base, "etcetera"),
 		filepath.Join(base, ".config"),
-	} {
+	}
+	if runtime.GOOS != "windows" {
+		nonSensitivePaths = append(nonSensitivePaths, "/")
+	}
+	for _, p := range nonSensitivePaths {
 		if fspolicy.IsSensitivePath(p) {
 			t.Fatalf("expected fspolicy.IsSensitivePath(%q) == false", p)
 		}

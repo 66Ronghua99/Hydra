@@ -3,6 +3,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# shellcheck source=scripts/lib/service-common.sh
+source "${SCRIPT_DIR}/lib/service-common.sh"
 DESKTOP_DIR="${ROOT_DIR}/desktop"
 BUNDLE_DIR="${DESKTOP_DIR}/src-tauri/target/release/bundle"
 BINARIES_DIR="${DESKTOP_DIR}/src-tauri/binaries"
@@ -95,14 +97,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ "${OUT_DIR}" == *$'\n'* || "${OUT_DIR}" == *$'\r'* ]]; then
-  echo "Error: --out must not contain newline characters" >&2
-  exit 1
-fi
-if [[ "${BINARIES_FROM}" == *$'\n'* || "${BINARIES_FROM}" == *$'\r'* ]]; then
-  echo "Error: --binaries-from must not contain newline characters" >&2
-  exit 1
-fi
+reject_control_chars "--out" "${OUT_DIR}"
+reject_control_chars "--binaries-from" "${BINARIES_FROM}"
 if [[ -n "${BINARIES_FROM}" && "${BUILD_SIDECARS}" == "1" ]]; then
   echo "Error: --binaries-from and --build-sidecars cannot be used together" >&2
   exit 1
@@ -431,20 +427,6 @@ validate_sidecar_binaries "${BINARIES_DIR}" "${OS_ID}" "${TARGET_TRIPLE}"
 
 mkdir -p "${OUT_DIR}"
 OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
-
-sha256_file() {
-  local file="$1"
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "${file}" | awk '{print $1}'
-  elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "${file}" | awk '{print $1}'
-  elif command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import hashlib, sys; h=hashlib.sha256(); f=open(sys.argv[1],"rb"); [h.update(c) for c in iter(lambda: f.read(1<<20), b"")]; print(h.hexdigest())' "${file}"
-  else
-    echo "Error: neither sha256sum, shasum, nor python3 found" >&2
-    exit 1
-  fi
-}
 
 CHECKSUM_FILE="${OUT_DIR}/checksums-${PLATFORM}.sha256"
 : > "${CHECKSUM_FILE}"

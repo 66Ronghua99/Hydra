@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/66Ronghua99/Hydra/internal/protocol"
@@ -16,6 +17,7 @@ func TestFeedEpochRefreshAllAtomicityIdempotencyAndIsolation(t *testing.T) {
 	room := h.createRoom(t, "Epoch Room", "", []string{"alice", "bob"}, 20, 10, nil)
 
 	// Record emitted events to verify [E3]: no separate workroom.message for system epoch marker.
+	var eventMu sync.Mutex
 	var emittedEvents []string
 	var emittedSystemMarker bool
 	origOnEvent := h.mgr.onEvent
@@ -23,6 +25,7 @@ func TestFeedEpochRefreshAllAtomicityIdempotencyAndIsolation(t *testing.T) {
 		if origOnEvent != nil {
 			origOnEvent(action, payload)
 		}
+		eventMu.Lock()
 		emittedEvents = append(emittedEvents, action)
 		if action == protocol.EventWorkroomMessage {
 			if ev, ok := payload.(protocol.WorkroomMessageEvent); ok {
@@ -31,6 +34,7 @@ func TestFeedEpochRefreshAllAtomicityIdempotencyAndIsolation(t *testing.T) {
 				}
 			}
 		}
+		eventMu.Unlock()
 	}
 
 	// Bootstrap idle alice so RefreshAll force mode produces a member context_refresh marker too.
@@ -83,8 +87,10 @@ func TestFeedEpochRefreshAllAtomicityIdempotencyAndIsolation(t *testing.T) {
 	bootstrapIdleMember(t, h, room.ID, "alice")
 
 	// Reset event tracker and call RefreshWorkroomAll (force).
+	eventMu.Lock()
 	emittedEvents = nil
 	emittedSystemMarker = false
+	eventMu.Unlock()
 	refAllResp, err := h.mgr.RefreshWorkroomAll(context.Background(), protocol.RefreshWorkroomAllRequest{
 		RoomID: room.ID,
 		Mode:   RefreshModeForce,
@@ -105,11 +111,15 @@ func TestFeedEpochRefreshAllAtomicityIdempotencyAndIsolation(t *testing.T) {
 	if refAllResp.Workroom.EarlierMessageCount != 3 { // 2 bootstrap + 1 refTarget (excludes context_refresh)
 		t.Fatalf("expected EarlierMessageCount=3, got %d", refAllResp.Workroom.EarlierMessageCount)
 	}
-	if emittedSystemMarker {
+	eventMu.Lock()
+	gotSystemMarker := emittedSystemMarker
+	eventsSnap := append([]string(nil), emittedEvents...)
+	eventMu.Unlock()
+	if gotSystemMarker {
 		t.Fatalf("must NOT emit separate workroom.message event for system epoch marker [E3]")
 	}
 	foundUpdated := false
-	for _, ev := range emittedEvents {
+	for _, ev := range eventsSnap {
 		if ev == protocol.EventWorkroomUpdated {
 			foundUpdated = true
 			break
