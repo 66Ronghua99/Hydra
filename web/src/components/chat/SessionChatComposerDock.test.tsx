@@ -336,7 +336,7 @@ describe("SessionChatComposerDock", () => {
     );
     const directInputs = Array.from(
       html.matchAll(
-        /<input[^>]*type="file"[^>]*data-testid="session-image-input"[^>]*accept="image\/\*"[^>]*multiple=""[^>]*aria-label="Attach image"[^>]*>/g
+        /<input[^>]*type="file"[^>]*data-testid="session-image-input"[^>]*accept="image\/\*"[^>]*multiple=""[^>]*aria-label="Attach image"[^>]*title=""[^>]*>/g
       )
     );
 

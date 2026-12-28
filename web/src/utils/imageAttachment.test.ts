@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   IMAGE_FILE_INPUT_ACCEPT,
+  MAX_DECODED_IMAGE_DIMENSION,
+  MAX_RAW_IMAGE_INPUT_BYTES,
   MAX_SINGLE_IMAGE_BYTES,
   arrayBufferToBase64,
   fileDraftKey,
@@ -114,19 +116,24 @@ describe("imageAttachment utilities", () => {
     expect(IMAGE_FILE_INPUT_ACCEPT).toBe("image/*");
     expect(isAllowedImageMime("image/png")).toBe(true);
     expect(isAllowedImageMime("IMAGE/JPEG")).toBe(true);
-    expect(isAllowedImageMime("image/webp")).toBe(true);
+    expect(isAllowedImageMime("image/webp; charset=binary")).toBe(true);
     expect(isAllowedImageMime("image/gif")).toBe(true);
     expect(isAllowedImageMime("image/svg+xml")).toBe(false);
+    expect(isAllowedImageMime("image/svg+xml; charset=utf-8")).toBe(false);
     expect(isAllowedImageMime("image/heic")).toBe(false);
     expect(isAllowedImageMime("application/pdf")).toBe(false);
   });
 
-  it("filters selectable image files while rejecting SVG and non-images", () => {
+  it("filters selectable image files while rejecting SVG (including MIME params) and non-images", () => {
     expect(isSelectableImageFile({ type: "image/png", name: "a.png" })).toBe(true);
     expect(isSelectableImageFile({ type: "image/heic", name: "IMG_1.HEIC" })).toBe(true);
     expect(isSelectableImageFile({ type: "", name: "IMG_2.heif" })).toBe(true);
     expect(isSelectableImageFile({ type: "", name: "shot.avif" })).toBe(true);
     expect(isSelectableImageFile({ type: "image/svg+xml", name: "icon.svg" })).toBe(false);
+    expect(
+      isSelectableImageFile({ type: "image/svg+xml; charset=utf-8", name: "icon.png" })
+    ).toBe(false);
+    expect(isSelectableImageFile({ type: "image/xml", name: "x.png" })).toBe(false);
     expect(isSelectableImageFile({ type: "", name: "icon.svg" })).toBe(false);
     expect(isSelectableImageFile({ type: "application/pdf", name: "doc.pdf" })).toBe(false);
     expect(isSelectableImageFile({ type: "", name: "notes.txt" })).toBe(false);
@@ -222,15 +229,80 @@ describe("imageAttachment utilities", () => {
     }
   });
 
-  it("rejects SVG, HTML/XML disguises, non-image files, empty files, and undecodable images", async () => {
+  it("blocks SVG MIME parameters, UTF-8/UTF-16 BOM, comment-prefixed SVG, whitespace-padded SVG, and spoofed image/gif payloads", async () => {
+    // 1. Parameterized SVG MIME bypass attempt
     await expect(
-      processImageFile(new File(["<svg></svg>"], "evil.svg", { type: "image/svg+xml" }))
+      processImageFile(
+        new File([PNG_MAGIC], "bypass.png", { type: "image/svg+xml; charset=utf-8" })
+      )
     ).rejects.toThrow(/Unsupported image format/);
 
+    // 2. UTF-8 BOM + <svg>
+    const utf8BomSvg = new Uint8Array([
+      0xef, 0xbb, 0xbf,
+      ...Array.from(new TextEncoder().encode("<svg xmlns='http://www.w3.org/2000/svg'></svg>")),
+    ]);
     await expect(
-      processImageFile(new File(["<svg onload=alert(1)></svg>"], "disguised.png", { type: "" }))
+      processImageFile(new File([utf8BomSvg], "bom.png", { type: "" }))
     ).rejects.toThrow(/Unsupported image format/);
 
+    // 3. UTF-16LE BOM + <svg>
+    const svgText = "<svg></svg>";
+    const utf16LeBytes = new Uint8Array(2 + svgText.length * 2);
+    utf16LeBytes[0] = 0xff;
+    utf16LeBytes[1] = 0xfe;
+    for (let i = 0; i < svgText.length; i += 1) {
+      utf16LeBytes[2 + i * 2] = svgText.charCodeAt(i);
+      utf16LeBytes[2 + i * 2 + 1] = 0;
+    }
+    await expect(
+      processImageFile(new File([utf16LeBytes], "bom16.png", { type: "" }))
+    ).rejects.toThrow(/Unsupported image format/);
+
+    // 4. HTML/XML comment prefix before <svg>
+    await expect(
+      processImageFile(
+        new File(["<!-- benign comment --><svg onload=alert(1)></svg>"], "comment.png", { type: "" })
+      )
+    ).rejects.toThrow(/Unsupported image format/);
+
+    // 5. > 64B leading whitespace padding before <svg>
+    await expect(
+      processImageFile(
+        new File([`${" ".repeat(120)}<svg></svg>`], "padded.png", { type: "" })
+      )
+    ).rejects.toThrow(/Unsupported image format/);
+
+    // 6. Spoofed `image/gif` MIME with non-GIF bytes MUST NOT take the GIF passthrough fast path
+    await expect(
+      processImageFile(
+        new File([new Uint8Array([0x01, 0x02, 0x03, 0x04, 0x05, 0x06])], "spoof.gif", {
+          type: "image/gif",
+        })
+      )
+    ).rejects.toThrow(/Unsupported image format/);
+
+    // Even in a browser environment, spoofed `image/gif` with undecodable bytes fails decode instead of passing through
+    const decodeFailEnv = mockBrowserDecodeEnvironment({ decodeError: true });
+    try {
+      await expect(
+        processImageFile(
+          new File([new Uint8Array([0x01, 0x02, 0x03, 0x04, 0x05, 0x06])], "spoof.gif", {
+            type: "image/gif",
+          })
+        )
+      ).rejects.toThrow(/Could not decode image/);
+    } finally {
+      decodeFailEnv.restore();
+    }
+
+    // Spoofed `image/jpeg` on genuine PNG bytes obeys magic bytes and emits `image/png`
+    const pngClaimedJpeg = new File([PNG_MAGIC], "actually-png.jpg", { type: "image/jpeg" });
+    const sniffedDraft = await processImageFile(pngClaimedJpeg);
+    expect(sniffedDraft.mimeType).toBe("image/png");
+  });
+
+  it("enforces raw file size ceiling (25 MiB), decoded pixel-bomb ceilings, and standard rejections", async () => {
     await expect(
       processImageFile(new File(["%PDF-1.7"], "manual.pdf", { type: "application/pdf" }))
     ).rejects.toThrow(/Unsupported image format/);
@@ -243,19 +315,47 @@ describe("imageAttachment utilities", () => {
       processImageFile(new File([], "empty.png", { type: "image/png" }))
     ).rejects.toThrow(/empty/i);
 
-    const env = mockBrowserDecodeEnvironment({ decodeError: true });
+    // Oversized raw input (> 25 MiB) rejected before decode
+    const hugeFile = {
+      name: "huge-camera.heic",
+      type: "image/heic",
+      size: MAX_RAW_IMAGE_INPUT_BYTES + 1,
+    } as File;
+    await expect(processImageFile(hugeFile)).rejects.toThrow(/25 MB/);
+
+    // Genuine GIF > 2 MiB rejected
+    const oversizedGifBytes = new Uint8Array(MAX_SINGLE_IMAGE_BYTES + 1);
+    oversizedGifBytes.set(GIF_MAGIC, 0);
+    await expect(
+      processImageFile(new File([oversizedGifBytes], "huge.gif", { type: "image/gif" }))
+    ).rejects.toThrow(/2 MB/);
+
+    // Decoded single-edge dimension bomb (> 16,384px) rejected before canvas draw
+    const dimBombEnv = mockBrowserDecodeEnvironment({
+      naturalWidth: MAX_DECODED_IMAGE_DIMENSION + 1,
+      naturalHeight: 100,
+    });
     try {
-      const brokenHeic = new File([new Uint8Array([0x01, 0x02, 0x03])], "corrupt.heic", {
-        type: "image/heic",
-      });
-      await expect(processImageFile(brokenHeic)).rejects.toThrow(/Could not decode image/);
+      await expect(
+        processImageFile(new File([PNG_MAGIC], "wide-bomb.png", { type: "image/png" }))
+      ).rejects.toThrow(/dimensions .* exceed/i);
+      expect(dimBombEnv.fakeCanvas.getContext).not.toHaveBeenCalled();
     } finally {
-      env.restore();
+      dimBombEnv.restore();
     }
 
-    const oversizedGif = new File([new Uint8Array(MAX_SINGLE_IMAGE_BYTES + 1)], "huge.gif", {
-      type: "image/gif",
+    // Decoded total pixel area bomb (10,000 x 10,000 = 100 MP > 64 MP) rejected before canvas draw
+    const areaBombEnv = mockBrowserDecodeEnvironment({
+      naturalWidth: 10_000,
+      naturalHeight: 10_000,
     });
-    await expect(processImageFile(oversizedGif)).rejects.toThrow(/2 MB/);
+    try {
+      await expect(
+        processImageFile(new File([PNG_MAGIC], "area-bomb.png", { type: "image/png" }))
+      ).rejects.toThrow(/dimensions .* exceed/i);
+      expect(areaBombEnv.fakeCanvas.getContext).not.toHaveBeenCalled();
+    } finally {
+      areaBombEnv.restore();
+    }
   });
 });

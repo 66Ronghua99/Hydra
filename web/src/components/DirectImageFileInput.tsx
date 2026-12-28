@@ -3,10 +3,11 @@ import { IMAGE_FILE_INPUT_ACCEPT } from "../utils/imageAttachment.js";
 
 const FOCUS_RECOVERY_DELAY_MS = 400;
 const IDLE_FALLBACK_DELAY_MS = 2500;
+const MAX_PENDING_DELAY_MS = 20_000;
 
 export interface FilePickerReentryEnv {
-  addWindowListener: (type: "blur" | "focus", fn: () => void) => void;
-  removeWindowListener: (type: "blur" | "focus", fn: () => void) => void;
+  addWindowListener: (type: "blur" | "focus" | "pageshow", fn: () => void) => void;
+  removeWindowListener: (type: "blur" | "focus" | "pageshow", fn: () => void) => void;
   addDocumentVisibilityListener: (fn: () => void) => void;
   removeDocumentVisibilityListener: (fn: () => void) => void;
   getVisibilityState: () => DocumentVisibilityState;
@@ -41,8 +42,10 @@ function createBrowserEnv(): FilePickerReentryEnv | null {
  * while the OS photo picker is launching or open. Automatically releases on:
  *  - `change` (via `complete()`)
  *  - native `<input>` `cancel` event
- *  - `window` `focus` / `document` `visibilitychange` (`visible`) after a short grace window
+ *  - `window` `focus` / `pageshow` / `document` `visibilitychange` (`visible`) after a short grace window
  *  - an idle fallback if the browser never blurs/hides (e.g. blocked picker)
+ *  - a bounded max-pending ceiling (20s) so WebViews/tablets that omit both `cancel` and `focus`
+ *    can NEVER deadlock permanently (late `change` events still deliver because `<input>` is never disabled).
  */
 export function createFilePickerReentryController(
   onPendingChange: (pending: boolean) => void,
@@ -50,16 +53,19 @@ export function createFilePickerReentryController(
     env?: FilePickerReentryEnv | null;
     focusRecoveryDelayMs?: number;
     idleFallbackDelayMs?: number;
+    maxPendingDelayMs?: number;
   }
 ): FilePickerReentryController {
   const env = opts && "env" in opts ? opts.env : createBrowserEnv();
   const focusDelayMs = opts?.focusRecoveryDelayMs ?? FOCUS_RECOVERY_DELAY_MS;
   const idleDelayMs = opts?.idleFallbackDelayMs ?? IDLE_FALLBACK_DELAY_MS;
+  const maxPendingDelayMs = opts?.maxPendingDelayMs ?? MAX_PENDING_DELAY_MS;
 
   let pending = false;
   let leftPage = false;
   let focusTimer: ReturnType<typeof setTimeout> | null = null;
   let idleTimer: ReturnType<typeof setTimeout> | null = null;
+  let maxPendingTimer: ReturnType<typeof setTimeout> | null = null;
   let activeInput: Pick<HTMLInputElement, "addEventListener" | "removeEventListener"> | null = null;
 
   const clearTimers = () => {
@@ -69,8 +75,12 @@ export function createFilePickerReentryController(
     if (env && idleTimer !== null) {
       env.clearTimeout(idleTimer);
     }
+    if (env && maxPendingTimer !== null) {
+      env.clearTimeout(maxPendingTimer);
+    }
     focusTimer = null;
     idleTimer = null;
+    maxPendingTimer = null;
   };
 
   const onCancel = () => {
@@ -103,6 +113,10 @@ export function createFilePickerReentryController(
     scheduleFocusRecovery();
   };
 
+  const onPageShow = () => {
+    scheduleFocusRecovery();
+  };
+
   const onVisibilityChange = () => {
     if (!pending || !env) return;
     if (env.getVisibilityState() === "hidden") {
@@ -121,6 +135,7 @@ export function createFilePickerReentryController(
     if (env) {
       env.removeWindowListener("blur", onWindowBlur);
       env.removeWindowListener("focus", onWindowFocus);
+      env.removeWindowListener("pageshow", onPageShow);
       env.removeDocumentVisibilityListener(onVisibilityChange);
     }
   };
@@ -150,6 +165,7 @@ export function createFilePickerReentryController(
     if (env) {
       env.addWindowListener("blur", onWindowBlur);
       env.addWindowListener("focus", onWindowFocus);
+      env.addWindowListener("pageshow", onPageShow);
       env.addDocumentVisibilityListener(onVisibilityChange);
       idleTimer = env.setTimeout(() => {
         idleTimer = null;
@@ -157,6 +173,12 @@ export function createFilePickerReentryController(
           complete();
         }
       }, idleDelayMs);
+      maxPendingTimer = env.setTimeout(() => {
+        maxPendingTimer = null;
+        if (pending) {
+          complete();
+        }
+      }, maxPendingDelayMs);
     }
     return true;
   };
@@ -201,7 +223,9 @@ export interface DirectImageFileInputProps
  *   `e.preventDefault()` instead.
  * - Snapshots `Array.from(e.target.files)` before resetting `e.target.value = ""`.
  * - Forwards `ref` and container pointer/focus/ARIA props cleanly so `<Tooltip>` wraps it
- *   without interfering with direct `<input type="file">` clicks or keyboard accessibility.
+ *   without interfering with direct `<input type="file">` clicks or keyboard accessibility;
+ *   passes `title={title ?? ""}` to suppress native `"No file chosen"` hover tooltips and
+ *   forwards `aria-describedby` onto the focusable `<input type="file">`.
  */
 export const DirectImageFileInput = forwardRef<HTMLDivElement, DirectImageFileInputProps>(
   function DirectImageFileInput(
@@ -219,6 +243,7 @@ export const DirectImageFileInput = forwardRef<HTMLDivElement, DirectImageFileIn
     },
     ref
   ) {
+    const { "aria-describedby": ariaDescribedBy, ...divRest } = containerRest;
     const [pickerPending, setPickerPending] = useState(false);
     const controllerRef = useRef<FilePickerReentryController | null>(null);
     if (!controllerRef.current) {
@@ -267,7 +292,7 @@ export const DirectImageFileInput = forwardRef<HTMLDivElement, DirectImageFileIn
     return (
       <div
         ref={ref}
-        {...containerRest}
+        {...divRest}
         data-testid={containerTestId}
         aria-disabled={disabled || undefined}
         aria-busy={pickerPending || undefined}
@@ -283,7 +308,8 @@ export const DirectImageFileInput = forwardRef<HTMLDivElement, DirectImageFileIn
           multiple
           disabled={disabled}
           aria-label={ariaLabel}
-          title={title}
+          aria-describedby={ariaDescribedBy}
+          title={title ?? ""}
           onClick={handleClick}
           onChange={handleChange}
           className={`absolute inset-0 z-10 h-full w-full opacity-0 text-transparent file:h-full file:w-full file:border-0 file:bg-transparent ${

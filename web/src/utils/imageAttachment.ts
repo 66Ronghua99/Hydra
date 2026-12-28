@@ -25,8 +25,17 @@ export const MAX_SINGLE_IMAGE_BYTES = 2 * 1024 * 1024;
 export const MAX_TOTAL_IMAGE_BYTES = 6 * 1024 * 1024;
 export const MAX_PROMPT_FILES = 10;
 
+/**
+ * Hard safety ceilings before image decode / canvas allocation to protect mobile
+ * browsers against OOM and decompression bombs.
+ */
+export const MAX_RAW_IMAGE_INPUT_BYTES = 25 * 1024 * 1024;
+export const MAX_DECODED_IMAGE_DIMENSION = 16_384;
+export const MAX_DECODED_IMAGE_PIXELS = 64_000_000;
+
 const IMAGE_COMPRESS_THRESHOLD_BYTES = Math.floor(1.5 * 1024 * 1024);
 const IMAGE_MAX_EDGE_PX = 2048;
+const HEADER_SNIFF_BYTES = 1024;
 
 const KNOWN_RASTER_IMAGE_EXTENSIONS = new Set([
   ".png",
@@ -100,8 +109,20 @@ export interface ComposerFileDraft {
   endLine?: number;
 }
 
+function normalizeMimeType(mime: string): string {
+  return (mime || "").split(";")[0]!.trim().toLowerCase();
+}
+
+function isBlockedImageMime(normMime: string): boolean {
+  return (
+    BLOCKED_IMAGE_MIMES.has(normMime) ||
+    normMime.includes("svg") ||
+    normMime.includes("xml")
+  );
+}
+
 export function isAllowedImageMime(mime: string): mime is AllowedImageMime {
-  const norm = mime.trim().toLowerCase();
+  const norm = normalizeMimeType(mime);
   return (ALLOWED_IMAGE_MIMES as readonly string[]).includes(norm);
 }
 
@@ -114,12 +135,12 @@ function getFileExtension(name: string): string {
 
 /**
  * Checks whether a dropped/pasted File is a plausible raster image candidate
- * (accepts `image/*` excluding SVG, plus empty-MIME files with known raster extensions).
+ * (accepts `image/*` excluding SVG/XML, plus empty-MIME files with known raster extensions).
  */
 export function isSelectableImageFile(file: Pick<File, "type" | "name">): boolean {
-  const rawMime = (file.type || "").trim().toLowerCase();
+  const rawMime = normalizeMimeType(file.type || "");
   const ext = getFileExtension(file.name || "");
-  if (BLOCKED_IMAGE_MIMES.has(rawMime) || ext === ".svg" || ext === ".svgz") {
+  if (isBlockedImageMime(rawMime) || ext === ".svg" || ext === ".svgz") {
     return false;
   }
   if (rawMime) {
@@ -175,22 +196,55 @@ export function sniffAllowedImageMime(bytes: Uint8Array): AllowedImageMime | nul
   return null;
 }
 
-function looksLikeMarkupPayload(bytes: Uint8Array): boolean {
-  let text = "";
-  const len = Math.min(bytes.length, 64);
-  for (let i = 0; i < len; i += 1) {
-    text += String.fromCharCode(bytes[i]!);
+function decodeHeaderPrefixForMarkupCheck(bytes: Uint8Array): string {
+  if (bytes.length === 0) return "";
+  let slice = bytes;
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    slice = bytes.subarray(3);
+  } else if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    let out = "";
+    for (let i = 2; i + 1 < bytes.length; i += 2) {
+      out += String.fromCharCode(bytes[i]! | (bytes[i + 1]! << 8));
+    }
+    return out;
+  } else if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    let out = "";
+    for (let i = 2; i + 1 < bytes.length; i += 2) {
+      out += String.fromCharCode((bytes[i]! << 8) | bytes[i + 1]!);
+    }
+    return out;
   }
-  const trimmed = text.replace(/^\uFEFF/, "").trimStart().toLowerCase();
-  return (
-    trimmed.startsWith("<svg") ||
-    trimmed.startsWith("<?xml") ||
-    trimmed.startsWith("<!doctype") ||
-    trimmed.startsWith("<html")
-  );
+  if (typeof TextDecoder !== "undefined") {
+    return new TextDecoder("utf-8", { fatal: false }).decode(slice);
+  }
+  let out = "";
+  for (let i = 0; i < slice.length; i += 1) {
+    out += String.fromCharCode(slice[i]!);
+  }
+  return out;
 }
 
-async function readFileHeaderBytes(file: File, maxBytes = 64): Promise<Uint8Array> {
+function looksLikeMarkupPayload(bytes: Uint8Array): boolean {
+  const decoded = decodeHeaderPrefixForMarkupCheck(bytes);
+  const rest = decoded.replace(/^\uFEFF/, "").trimStart().toLowerCase();
+
+  // Reject HTML/XML comments, SVG/XML/HTML/script declarations, or pure-whitespace
+  // header padding (>= 64B of leading whitespace before markup).
+  if (
+    rest.startsWith("<!--") ||
+    rest.startsWith("<svg") ||
+    rest.startsWith("<?xml") ||
+    rest.startsWith("<!doctype") ||
+    rest.startsWith("<html") ||
+    rest.startsWith("<script") ||
+    rest.startsWith("<!entity")
+  ) {
+    return true;
+  }
+  return bytes.length >= 64 && rest.length === 0;
+}
+
+async function readFileHeaderBytes(file: File, maxBytes = HEADER_SNIFF_BYTES): Promise<Uint8Array> {
   try {
     const slice = typeof file.slice === "function" ? file.slice(0, maxBytes) : file;
     const buf = await slice.arrayBuffer();
@@ -290,7 +344,7 @@ async function canvasToBlob(
 }
 
 function preferJpegTranscode(rawMime: string, fileName: string): boolean {
-  const lowerMime = rawMime.toLowerCase();
+  const lowerMime = normalizeMimeType(rawMime);
   const ext = getFileExtension(fileName);
   return (
     lowerMime === "image/jpeg" ||
@@ -318,13 +372,13 @@ function normalizeTranscodedFileName(name: string, mimeType: AllowedImageMime): 
 
 async function maybeCompressOrTranscodeImage(
   file: File,
-  resolvedMime: AllowedImageMime | null,
+  verifiedMagicMime: AllowedImageMime | null,
   rawMime: string
 ): Promise<{ blob: Blob; mimeType: AllowedImageMime; transcoded: boolean }> {
-  const needsTranscode = resolvedMime === null;
+  const needsTranscode = verifiedMagicMime === null;
 
-  // Preserve animated/small GIFs as-is when within the 2 MiB hard cap.
-  if (!needsTranscode && resolvedMime === "image/gif") {
+  // Preserve animated/small GIFs as-is ONLY when verified by genuine GIF87a/GIF89a magic bytes.
+  if (!needsTranscode && verifiedMagicMime === "image/gif") {
     if (file.size <= MAX_SINGLE_IMAGE_BYTES) {
       return { blob: file, mimeType: "image/gif", transcoded: false };
     }
@@ -340,7 +394,7 @@ async function maybeCompressOrTranscodeImage(
     if (file.size > MAX_SINGLE_IMAGE_BYTES) {
       throw new Error(`Image "${file.name || "image"}" exceeds the 2 MB single-image limit.`);
     }
-    return { blob: file, mimeType: resolvedMime, transcoded: false };
+    return { blob: file, mimeType: verifiedMagicMime, transcoded: false };
   }
 
   let img: HTMLImageElement;
@@ -352,22 +406,30 @@ async function maybeCompressOrTranscodeImage(
     );
   }
 
-  const maxDim = Math.max(img.naturalWidth, img.naturalHeight);
-  if (maxDim <= 0) {
+  const width = img.naturalWidth;
+  const height = img.naturalHeight;
+  const maxDim = Math.max(width, height);
+  if (width <= 0 || height <= 0 || !Number.isFinite(maxDim)) {
     throw new Error(
       `Could not decode image "${file.name || file.type || "file"}". Please choose a PNG, JPEG, WebP, or GIF image.`
     );
   }
+  if (maxDim > MAX_DECODED_IMAGE_DIMENSION || width * height > MAX_DECODED_IMAGE_PIXELS) {
+    throw new Error(
+      `Image "${file.name || "image"}" dimensions (${width}×${height}) exceed the maximum supported size.`
+    );
+  }
+
   const needsResize = maxDim > IMAGE_MAX_EDGE_PX;
   const needsCompress = file.size > IMAGE_COMPRESS_THRESHOLD_BYTES;
 
   if (!needsTranscode && !needsResize && !needsCompress && file.size <= MAX_SINGLE_IMAGE_BYTES) {
-    return { blob: file, mimeType: resolvedMime, transcoded: false };
+    return { blob: file, mimeType: verifiedMagicMime, transcoded: false };
   }
 
   const scale = needsResize ? IMAGE_MAX_EDGE_PX / maxDim : 1;
-  const targetW = Math.max(1, Math.round(img.naturalWidth * scale));
-  const targetH = Math.max(1, Math.round(img.naturalHeight * scale));
+  const targetW = Math.max(1, Math.round(width * scale));
+  const targetH = Math.max(1, Math.round(height * scale));
 
   const canvas = document.createElement("canvas");
   canvas.width = targetW;
@@ -375,7 +437,7 @@ async function maybeCompressOrTranscodeImage(
   const ctx = canvas.getContext("2d");
   if (!ctx) {
     if (!needsTranscode && file.size <= MAX_SINGLE_IMAGE_BYTES) {
-      return { blob: file, mimeType: resolvedMime, transcoded: false };
+      return { blob: file, mimeType: verifiedMagicMime, transcoded: false };
     }
     throw new Error("Canvas 2D context unavailable for image compression.");
   }
@@ -384,7 +446,7 @@ async function maybeCompressOrTranscodeImage(
   // Prefer JPEG for photo-oriented formats (JPEG/HEIC/HEIF) and WebP first for alpha-capable
   // sources, falling back across both to stay strictly within protocol-allowed MIME types.
   const targetMimes: AllowedImageMime[] = preferJpegTranscode(
-    resolvedMime ?? rawMime,
+    verifiedMagicMime ?? rawMime,
     file.name || ""
   )
     ? ["image/jpeg", "image/webp"]
@@ -418,19 +480,25 @@ async function maybeCompressOrTranscodeImage(
 /**
  * Validates and optionally downscales/compresses/transcodes an image File for inline base64
  * transmission. Guarantees the emitted MIME type is strictly one of PNG, JPEG, WebP, or GIF
- * and respects the 2 MiB single-image cap, while tolerating mobile gallery formats (HEIC,
- * HEIF, AVIF, BMP, `image/jpg`, or empty `file.type`) whenever the browser can decode them.
+ * (verified by magic bytes or canvas re-encoding, never trusting spoofed `file.type`) and
+ * respects raw/decoded/output limits, while tolerating mobile gallery formats (HEIC, HEIF,
+ * AVIF, BMP, `image/jpg`, or empty `file.type`) whenever the browser can decode them.
  */
 export async function processImageFile(file: File): Promise<ComposerImageDraft> {
   if (file.size === 0) {
     throw new Error(`Image "${file.name || "image"}" is empty.`);
   }
+  if (file.size > MAX_RAW_IMAGE_INPUT_BYTES) {
+    throw new Error(
+      `Image "${file.name || "image"}" exceeds the 25 MB maximum upload size.`
+    );
+  }
 
-  const rawMime = (file.type || "").trim().toLowerCase();
+  const rawMime = normalizeMimeType(file.type || "");
   const ext = getFileExtension(file.name || "");
 
-  // Reject SVG and explicit non-image MIME types/extensions up front (never decode SVG on canvas).
-  if (BLOCKED_IMAGE_MIMES.has(rawMime) || ext === ".svg" || ext === ".svgz") {
+  // Reject SVG/XML and explicit non-image MIME types/extensions up front (never decode SVG on canvas).
+  if (isBlockedImageMime(rawMime) || ext === ".svg" || ext === ".svgz") {
     throw new Error(
       `Unsupported image format "${file.type || file.name}". Allowed: PNG, JPEG, WebP, GIF.`
     );
@@ -446,26 +514,20 @@ export async function processImageFile(file: File): Promise<ComposerImageDraft> 
     );
   }
 
-  const headerBytes = await readFileHeaderBytes(file, 64);
+  const headerBytes = await readFileHeaderBytes(file, HEADER_SNIFF_BYTES);
   if (looksLikeMarkupPayload(headerBytes)) {
     throw new Error(
       `Unsupported image format "${file.type || file.name}". Allowed: PNG, JPEG, WebP, GIF.`
     );
   }
 
-  const sniffedMime = sniffAllowedImageMime(headerBytes);
-  let resolvedMime: AllowedImageMime | null = null;
-  if (isAllowedImageMime(rawMime)) {
-    resolvedMime = rawMime;
-  } else if (rawMime === "image/jpg" || rawMime === "image/pjpeg") {
-    resolvedMime = sniffedMime === "image/jpeg" || headerBytes.length === 0 ? "image/jpeg" : sniffedMime;
-  } else if (sniffedMime) {
-    resolvedMime = sniffedMime;
-  }
+  // Magic bytes are authoritative (fail-closed): never trust a spoofed `file.type`
+  // (e.g. `image/gif` or `image/jpeg` on non-matching bytes) to bypass decoding or transcoding.
+  const verifiedMagicMime = sniffAllowedImageMime(headerBytes);
 
   const { blob, mimeType, transcoded } = await maybeCompressOrTranscodeImage(
     file,
-    resolvedMime,
+    verifiedMagicMime,
     rawMime
   );
   if (!isAllowedImageMime(mimeType)) {
