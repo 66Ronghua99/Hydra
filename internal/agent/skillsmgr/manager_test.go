@@ -326,6 +326,10 @@ func TestFindHydraCLIDetectsHydraOnly(t *testing.T) {
 	if !stPrimary.HydraCLIAvailable || stPrimary.HydraCLIPath != "/usr/local/bin/hydra" {
 		t.Fatalf("expected primary hydra CLI, got available=%v path=%q", stPrimary.HydraCLIAvailable, stPrimary.HydraCLIPath)
 	}
+	// Transitional rolling-OTA mirror fields stay populated identically.
+	if !stPrimary.ActrlCLIAvailable || stPrimary.ActrlCLIPath != "/usr/local/bin/hydra" {
+		t.Fatalf("expected transitional mirror fields populated, got available=%v path=%q", stPrimary.ActrlCLIAvailable, stPrimary.ActrlCLIPath)
+	}
 
 	// 2. When hydra is absent, status reports unavailable.
 	mgrMissing := NewManager(&config.Config{EnabledCLIs: []string{"agy"}}, Options{

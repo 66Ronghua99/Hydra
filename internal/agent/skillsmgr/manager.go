@@ -627,12 +627,15 @@ func (m *Manager) statusLocked() (*protocol.MachineSkillsStatusResponse, error) 
 	}
 
 	cliPath := m.findHydraCLI()
+	cliAvail := cliPath != ""
 	return &protocol.MachineSkillsStatusResponse{
 		ManagedDir:        m.managedDir,
 		BundleHash:        bundleHash,
 		ManifestUpdatedAt: mf.UpdatedAt,
 		HydraCLIPath:      cliPath,
-		HydraCLIAvailable: cliPath != "",
+		HydraCLIAvailable: cliAvail,
+		ActrlCLIPath:      cliPath,
+		ActrlCLIAvailable: cliAvail,
 		EnabledCLIs:       m.enabledList(),
 		Skills:            skillStatuses,
 		Targets:           targets,

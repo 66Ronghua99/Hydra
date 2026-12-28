@@ -391,7 +391,6 @@ func (s *Server) handleConn(raw net.Conn) {
 	}
 	oldConn = s.activeConn
 	s.activeConn = sc
-	s.connGen++
 	s.disconnectedAt = time.Time{}
 	if shouldSyncSpawnEnv {
 		s.applySpawnEnvLocked(validatedSpawnEnv)

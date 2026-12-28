@@ -686,7 +686,7 @@ func TestHotReloadRestartSurvivalE2E(t *testing.T) {
 		t.Fatalf("timed out waiting for Instance #2 OnTurnFinished")
 	}
 
-	// Verify tasks.db state: completed on attempt 1 with zero false RecoverInterruptedRuns retries and released locks.
+	// Verify tasks.db state: completed on attempt 1 with zero false RecoverInterruptedRunsExcept retries and released locks.
 	gotTask, err := st2.GetTask(ctx2, task.ID)
 	if err != nil || gotTask == nil {
 		t.Fatalf("GetTask after completion: %v", err)

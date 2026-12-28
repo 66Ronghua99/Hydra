@@ -99,16 +99,20 @@ var fileLOCRatchet = map[string]int{
 // legacy ACtrls/actrl migration or compatibility identifiers. No newly created
 // non-test Go file may introduce legacy actrl/ACtrl identifiers or paths.
 var legacyActrlAllowlist = map[string]struct{}{
-	"cmd/hub/pair_local.go":                   {},
-	"internal/agent/checkpoint/manager.go":    {},
-	"internal/agent/fspolicy/managed_root.go": {},
-	"internal/agent/fspolicy/sensitive.go":    {},
-	"internal/agent/sysconfig/project_dir.go": {},
-	"internal/agent/watcher/rewind.go":        {},
-	"internal/crypto/ed25519.go":              {},
-	"internal/hub/auth/handler.go":            {},
-	"internal/hub/relay/router.go":            {},
-	"internal/tailscale/tailscale.go":         {},
+	"cmd/hub/pair_local.go":                       {},
+	"internal/agent/checkpoint/manager.go":        {},
+	"internal/agent/config/config.go":             {}, // rolling-OTA persisted update_repo normalization
+	"internal/agent/fspolicy/managed_root.go":     {},
+	"internal/agent/fspolicy/sensitive.go":        {},
+	"internal/agent/runtime/broker/allowlist.go":  {}, // rollback safety for ACTRL_SOCK env override
+	"internal/agent/skillsmgr/manager.go":         {}, // rolling-OTA dual-write for ActrlCLI*
+	"internal/agent/sysconfig/project_dir.go":     {},
+	"internal/agent/watcher/rewind.go":            {},
+	"internal/crypto/ed25519.go":                  {},
+	"internal/hub/auth/handler.go":                {},
+	"internal/hub/relay/router.go":                {},
+	"internal/protocol/skills_types.go":           {}, // rolling-OTA transitional ActrlCLI* fields
+	"internal/tailscale/tailscale.go":             {},
 }
 
 var legacyActrlPattern = regexp.MustCompile(`(?i)actrl`)

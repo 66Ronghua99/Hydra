@@ -38,7 +38,6 @@ type Server struct {
 	mu                sync.Mutex
 	ln                net.Listener
 	activeConn        *serverConn
-	connGen           uint64
 	procs             map[string]*managedProc
 	tombstones        []ExitedTombstone
 	spawnEnvOverrides []string
@@ -293,9 +292,9 @@ func (s *Server) reapOnce(now time.Time) {
 	shouldIdleExit := false
 
 	s.mu.Lock()
-	// s.mu serializes reapOnce with handleConn (which promotes a new controller,
-	// increments s.connGen, and clears s.disconnectedAt), so an active reconnect
-	// atomically cancels orphan eviction.
+	// s.mu serializes reapOnce with handleConn (which promotes a new controller
+	// and clears s.disconnectedAt), so an active reconnect atomically cancels
+	// orphan eviction.
 	if len(s.procs) == 0 {
 		if s.activeConn == nil && !s.zeroProcsSince.IsZero() && now.Sub(s.zeroProcsSince) >= s.opts.IdleExitTTL {
 			s.stopped = true

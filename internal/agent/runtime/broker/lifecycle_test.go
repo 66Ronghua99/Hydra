@@ -268,7 +268,7 @@ exec sleep 60
 	}
 	_ = c1.Close()
 
-	// Reconnect before OrphanEvictTTL expires -> connGen increments and disconnectedAt resets.
+	// Reconnect before OrphanEvictTTL expires -> activeConn updates and disconnectedAt resets.
 	time.Sleep(120 * time.Millisecond)
 	c2, welcome, err := Dial(context.Background(), sockPath, ClientHandlers{})
 	if err != nil {

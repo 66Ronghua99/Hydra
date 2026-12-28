@@ -411,7 +411,7 @@ func validateAndApplyDefaults(cfg *Config, strictGlobs bool, sourcePath string) 
 		}
 	}
 	cfg.UpdateRepo = strings.TrimSpace(cfg.UpdateRepo)
-	if cfg.UpdateRepo == "" {
+	if cfg.UpdateRepo == "" || strings.EqualFold(cfg.UpdateRepo, "66Ronghua99/ACtrls") {
 		cfg.UpdateRepo = DefaultUpdateRepo
 	}
 	cfg.ServiceLabel = strings.TrimSpace(cfg.ServiceLabel)

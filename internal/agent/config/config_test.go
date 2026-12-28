@@ -592,6 +592,19 @@ func TestSelfUpdateConfigDefaultsAndCustomOverrides(t *testing.T) {
 		t.Fatalf("unexpected update defaults: repo=%q label=%q service=%q", loaded.UpdateRepo, loaded.ServiceLabel, loaded.ServiceName)
 	}
 
+	// Legacy persisted 66Ronghua99/ACtrls normalizes to DefaultUpdateRepo (66Ronghua99/Hydra) so OTA stays functional.
+	legacyPath := filepath.Join(t.TempDir(), "legacy-repo.yaml")
+	if err := os.WriteFile(legacyPath, []byte("hub_url: https://hub.example.com\nmachine_id: m_legacy\nupdate_repo: 66Ronghua99/ACtrls\n"), 0o600); err != nil {
+		t.Fatalf("write legacy yaml: %v", err)
+	}
+	migrated, err := Load(legacyPath)
+	if err != nil {
+		t.Fatalf("Load legacy yaml: %v", err)
+	}
+	if migrated.UpdateRepo != DefaultUpdateRepo {
+		t.Fatalf("legacy update_repo = %q, want normalized %q", migrated.UpdateRepo, DefaultUpdateRepo)
+	}
+
 	loaded.UpdateRepo = "example/custom-hydra"
 	loaded.ServiceLabel = "com.example.hydra.agent"
 	loaded.ServiceName = "custom-hydra-agent"
