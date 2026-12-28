@@ -193,22 +193,6 @@ func ReadFileNoSymlink(baseDir, target string, maxBytes int64) ([]byte, error) {
 	return io.ReadAll(f)
 }
 
-// WriteFileNoSymlink verifies containment under baseDir, refuses overwriting an
-// existing symlink or non-regular file, and writes data atomically with perm.
-func WriteFileNoSymlink(baseDir, target string, data []byte, perm os.FileMode) error {
-	if err := EnsureContainedPath(baseDir, target); err != nil {
-		return err
-	}
-	if info, err := os.Lstat(target); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			return fmt.Errorf("symlink or non-regular file not permitted at %q", target)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	return AtomicWriteFile(target, data, perm)
-}
-
 // AtomicWriteFile writes data to a temporary sibling file, chmods, fsyncs, and
 // atomically renames it into place at path.
 func AtomicWriteFile(path string, data []byte, perm os.FileMode) error {

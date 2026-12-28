@@ -120,8 +120,8 @@ func TestSyncUpdateSharedSymlinkDirAndUninstall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Status() error: %v", err)
 	}
-	if !st0.NeedsUpdate || !st0.ActrlCLIAvailable {
-		t.Fatalf("unexpected initial status: needs_update=%v cli=%v", st0.NeedsUpdate, st0.ActrlCLIAvailable)
+	if !st0.NeedsUpdate || !st0.HydraCLIAvailable {
+		t.Fatalf("unexpected initial status: needs_update=%v cli=%v", st0.NeedsUpdate, st0.HydraCLIAvailable)
 	}
 	var agyTarget, ompTarget, codexTarget int = -1, -1, -1
 	for i, tg := range st0.Targets {
@@ -307,17 +307,14 @@ func TestTamperedManifestTraversalKeyNeverDeletesOutsideManagedDir(t *testing.T)
 	}
 }
 
-func TestFindHydraCLIFallbackToLegacyActrl(t *testing.T) {
+func TestFindHydraCLIDetectsHydraOnly(t *testing.T) {
 	home := t.TempDir()
-	// 1. Primary hydra preferred over legacy actrl.
+	// 1. Primary hydra binary is detected.
 	mgrPrimary := NewManager(&config.Config{EnabledCLIs: []string{"agy"}}, Options{
 		HomeDir: home,
 		LookPath: func(name string) (string, error) {
 			if name == "hydra" {
 				return "/usr/local/bin/hydra", nil
-			}
-			if name == "actrl" {
-				return "/usr/local/bin/actrl", nil
 			}
 			return "", errors.New("not found")
 		},
@@ -326,26 +323,23 @@ func TestFindHydraCLIFallbackToLegacyActrl(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Status() error: %v", err)
 	}
-	if !stPrimary.ActrlCLIAvailable || stPrimary.ActrlCLIPath != "/usr/local/bin/hydra" {
-		t.Fatalf("expected primary hydra CLI, got available=%v path=%q", stPrimary.ActrlCLIAvailable, stPrimary.ActrlCLIPath)
+	if !stPrimary.HydraCLIAvailable || stPrimary.HydraCLIPath != "/usr/local/bin/hydra" {
+		t.Fatalf("expected primary hydra CLI, got available=%v path=%q", stPrimary.HydraCLIAvailable, stPrimary.HydraCLIPath)
 	}
 
-	// 2. Legacy actrl detected as fallback when hydra is absent.
-	mgrLegacy := NewManager(&config.Config{EnabledCLIs: []string{"agy"}}, Options{
+	// 2. When hydra is absent, status reports unavailable.
+	mgrMissing := NewManager(&config.Config{EnabledCLIs: []string{"agy"}}, Options{
 		HomeDir: home,
 		LookPath: func(name string) (string, error) {
-			if name == "actrl" {
-				return "/usr/local/bin/actrl", nil
-			}
 			return "", errors.New("not found")
 		},
 	})
-	stLegacy, err := mgrLegacy.Status()
+	stMissing, err := mgrMissing.Status()
 	if err != nil {
 		t.Fatalf("Status() error: %v", err)
 	}
-	if !stLegacy.ActrlCLIAvailable || stLegacy.ActrlCLIPath != "/usr/local/bin/actrl" {
-		t.Fatalf("expected legacy actrl CLI fallback, got available=%v path=%q", stLegacy.ActrlCLIAvailable, stLegacy.ActrlCLIPath)
+	if stMissing.HydraCLIAvailable || stMissing.HydraCLIPath != "" {
+		t.Fatalf("expected missing hydra CLI, got available=%v path=%q", stMissing.HydraCLIAvailable, stMissing.HydraCLIPath)
 	}
 }
 

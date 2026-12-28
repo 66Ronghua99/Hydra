@@ -2,7 +2,6 @@ package orch
 
 import (
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -156,13 +155,4 @@ func EnsureColumnExistsReport(db *sql.DB, table, column, colDef string) (bool, e
 		return false, fmt.Errorf("add column %s.%s: %w", table, column, err)
 	}
 	return true, nil
-}
-
-// MarshalJSONString marshals v to JSON or returns fallback when marshaling fails.
-func MarshalJSONString(v any, fallback string) string {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return fallback
-	}
-	return string(b)
 }

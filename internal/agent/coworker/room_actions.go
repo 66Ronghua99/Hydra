@@ -284,18 +284,6 @@ func (m *Manager) RequestRefresh(ctx context.Context, roomID, coworkerID, summar
 	return nil
 }
 
-// CoworkerMemory reads ("show") or appends ("append") to a coworker's own MEMORY.md.
-func (m *Manager) CoworkerMemory(roomID, coworkerID, action, entry string) (string, error) {
-	res, err := m.CoworkerMemoryOp(roomID, coworkerID, CoworkerMemoryInput{
-		Action: action,
-		Entry:  entry,
-	})
-	if err != nil {
-		return "", err
-	}
-	return res.MemoryMD, nil
-}
-
 // CompleteWorkroom marks a Workroom completed. Authorized only for the Room Lead
 // or the sole member in a 1-member room.
 func (m *Manager) CompleteWorkroom(ctx context.Context, roomID, coworkerID, summary string) (protocol.WorkroomSummary, error) {

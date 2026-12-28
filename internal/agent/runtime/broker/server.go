@@ -454,7 +454,6 @@ func (s *Server) handleEnsureProc(req EnsureProcRequest) (*ProcSnapshot, error) 
 		runSock := DefaultRunSocketPath(s.opts.ConfigDir)
 		resolved.EnvOverrides = mergeEnv(resolved.EnvOverrides, []string{
 			"HYDRA_SOCK=" + runSock,
-			"ACTRL_SOCK=" + runSock,
 		})
 	}
 	if defaultEnv := defaultAgentEnvOverrides(resolved.AgentType, baseEnv, resolved.EnvOverrides); len(defaultEnv) > 0 {

@@ -43,7 +43,6 @@ type ResolvedBase struct {
 }
 
 type worktreeOptions struct {
-	remote             string
 	allowLocalFallback bool
 	resolvedBase       *ResolvedBase
 }
@@ -58,13 +57,6 @@ func WithAllowLocalFallback(allow bool) WorktreeOption {
 	}
 }
 
-// WithWorktreeRemote overrides the default remote name ("origin").
-func WithWorktreeRemote(remote string) WorktreeOption {
-	return func(o *worktreeOptions) {
-		o.remote = remote
-	}
-}
-
 // WithResolvedBase records the resolved base ref and commit SHA into out when provisioning succeeds.
 func WithResolvedBase(out *ResolvedBase) WorktreeOption {
 	return func(o *worktreeOptions) {
@@ -73,10 +65,7 @@ func WithResolvedBase(out *ResolvedBase) WorktreeOption {
 }
 
 func (o *worktreeOptions) remoteName() string {
-	if strings.TrimSpace(o.remote) == "" {
-		return "origin"
-	}
-	return strings.TrimSpace(o.remote)
+	return "origin"
 }
 
 func (o *worktreeOptions) recordBase(b *ResolvedBase) {

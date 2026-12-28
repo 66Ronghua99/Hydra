@@ -699,8 +699,8 @@ func (m *Manager) prepareAdapterRecords(
 		hasLiveError := false
 		if rt := m.runtimeMgr(); rt != nil {
 			ov, hasOverlay = rt.OverlaySummary(rec.AgentType, rec.SessionID)
-			// If an external isolated host (e.g. Orca) started a newer turn on disk while ACtrls
-			// still held a stale idle handle, release ACtrls's idle handle and honor disk "running".
+			// If an external isolated host (e.g. Orca) started a newer turn on disk while Hydra
+			// still held a stale idle handle, release Hydra's idle handle and honor disk "running".
 			if rec.AppDataDir != "" && hasOverlay && ov.Status == "idle" && rec.Status == "running" && rec.UpdatedAt > ov.LastActivityAt {
 				rt.CloseSession(ctx, rec.AgentType, rec.SessionID)
 				hasOverlay = false

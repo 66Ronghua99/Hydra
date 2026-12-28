@@ -555,88 +555,31 @@ describe("VaultKeyManager", () => {
     }
   });
 
-  it("migrates non-extractable Ed25519 key from legacy actrls_vault_v1 to hydra_vault_v1 on read", async () => {
-    const dbs = new Map<string, Map<string, Map<string, unknown>>>();
-    vi.stubGlobal("indexedDB", makeNamedFakeIDB(dbs));
-    try {
-      // Seed legacy actrls_vault_v1 with a genuine non-extractable key from Go vector
-      const seedVm = new VaultKeyManager();
-      await seedVm.unlockWithPassphrase(
-        GO_VECTOR_PASSPHRASE,
-        GO_VECTOR_SALT_B64,
-        true,
-        GO_VECTOR_PUBKEY_B64
-      );
-      const migratedSourceKey = dbs.get("hydra_vault_v1")?.get("keys")?.get("owner_signing_key");
-      expect(migratedSourceKey).toBeDefined();
-      dbs.delete("hydra_vault_v1");
-      dbs.set(
-        "actrls_vault_v1",
-        new Map([["keys", new Map([["owner_signing_key", migratedSourceKey]])]])
-      );
-
-      // Fresh VaultKeyManager loads legacy key, migrates to hydra_vault_v1, and clears legacy entry
-      const vm = new VaultKeyManager();
-      await expect(vm.tryLoadPersisted(GO_VECTOR_PUBKEY_B64)).resolves.toBe(true);
-      expect(vm.isUnlocked()).toBe(true);
-
-      const migratedKey = dbs
-        .get("hydra_vault_v1")
-        ?.get("keys")
-        ?.get("owner_signing_key") as CryptoKey | undefined;
-      expect(migratedKey).toBeDefined();
-      expect(migratedKey?.extractable).toBe(false);
-      expect(dbs.get("actrls_vault_v1")?.get("keys")?.has("owner_signing_key")).toBe(false);
-
-      // Verify migrated key signs validly against Go pubkey
-      const env = await vm.signWriteEnvelope("m-01", "abort_session", { session_id: "s-mig" });
-      const goPubKey = await crypto.subtle.importKey(
-        "raw",
-        base64ToUint8Array(GO_VECTOR_PUBKEY_B64),
-        { name: "Ed25519" },
-        false,
-        ["verify"]
-      );
-      const { owner_sig, ...unsigned } = env;
-      const verified = await crypto.subtle.verify(
-        { name: "Ed25519" },
-        goPubKey,
-        base64ToUint8Array(owner_sig),
-        new Uint8Array(canonicalWriteBytes(unsigned))
-      );
-      expect(verified).toBe(true);
-    } finally {
-      vi.unstubAllGlobals();
-    }
-  });
-
-  it("clears legacy actrls_vault_v1 on RAM-only unlock and lock(true), rejects extractable legacy keys, and skips legacy open on fresh browsers", async () => {
+  it("rejects extractable persisted keys and clears hydra_vault_v1 on RAM-only unlock and lock(true)", async () => {
     const dbs = new Map<string, Map<string, Map<string, unknown>>>();
     const openedNames: string[] = [];
     vi.stubGlobal("indexedDB", makeNamedFakeIDB(dbs, { openedNames }));
     try {
-      // Fresh browser (no actrls_vault_v1 in databases()): tryLoadPersisted must not create legacy DB
+      // Fresh browser: tryLoadPersisted only inspects hydra_vault_v1
       const freshVm = new VaultKeyManager();
       await expect(freshVm.tryLoadPersisted(GO_VECTOR_PUBKEY_B64)).resolves.toBe(false);
       expect(openedNames).toEqual(["hydra_vault_v1"]);
-      expect(dbs.has("actrls_vault_v1")).toBe(false);
 
-      // Extractable legacy key is rejected and never migrated
+      // Extractable persisted key is rejected
       const extractableKeyPair = (await crypto.subtle.generateKey(
         { name: "Ed25519" },
         true,
         ["sign", "verify"]
       )) as CryptoKeyPair;
       dbs.set(
-        "actrls_vault_v1",
+        "hydra_vault_v1",
         new Map([["keys", new Map([["owner_signing_key", extractableKeyPair.privateKey]])]])
       );
       const rejectVm = new VaultKeyManager();
       await expect(rejectVm.tryLoadPersisted(GO_VECTOR_PUBKEY_B64)).resolves.toBe(false);
       expect(rejectVm.isUnlocked()).toBe(false);
-      expect(dbs.get("hydra_vault_v1")?.get("keys")?.has("owner_signing_key")).toBe(false);
 
-      // RAM-only unlock clears legacy actrls_vault_v1 so reload cannot auto-unlock
+      // RAM-only unlock clears hydra_vault_v1 so reload cannot auto-unlock
       const ramVm = new VaultKeyManager();
       await ramVm.unlockWithPassphrase(
         GO_VECTOR_PASSPHRASE,
@@ -644,30 +587,18 @@ describe("VaultKeyManager", () => {
         false,
         GO_VECTOR_PUBKEY_B64
       );
-      expect(dbs.get("actrls_vault_v1")?.get("keys")?.has("owner_signing_key")).toBe(false);
       expect(dbs.get("hydra_vault_v1")?.get("keys")?.has("owner_signing_key")).toBe(false);
 
-      // Trusted unlock clears stale legacy key
-      dbs.set(
-        "actrls_vault_v1",
-        new Map([["keys", new Map([["owner_signing_key", extractableKeyPair.privateKey]])]])
-      );
+      // Trusted unlock persists and lock(true) clears hydra_vault_v1
       await ramVm.unlockWithPassphrase(
         GO_VECTOR_PASSPHRASE,
         GO_VECTOR_SALT_B64,
         true,
         GO_VECTOR_PUBKEY_B64
       );
-      expect(dbs.get("actrls_vault_v1")?.get("keys")?.has("owner_signing_key")).toBe(false);
-
-      // Re-seed legacy DB and verify lock(true) clears both DBs
-      dbs.set(
-        "actrls_vault_v1",
-        new Map([["keys", new Map([["owner_signing_key", extractableKeyPair.privateKey]])]])
-      );
+      expect(dbs.get("hydra_vault_v1")?.get("keys")?.has("owner_signing_key")).toBe(true);
       await ramVm.lock(true);
       expect(dbs.get("hydra_vault_v1")?.get("keys")?.has("owner_signing_key")).toBe(false);
-      expect(dbs.get("actrls_vault_v1")?.get("keys")?.has("owner_signing_key")).toBe(false);
     } finally {
       vi.unstubAllGlobals();
     }
@@ -1047,7 +978,7 @@ describe("HydraClient", () => {
     disconnect();
   });
 
-  it("saves, loads, migrates legacy actrls_cache_v1, and clears cached snapshot in hydra_cache_v1 IndexedDB", async () => {
+  it("saves, loads, and clears cached snapshot in hydra_cache_v1 IndexedDB", async () => {
     const dbs = new Map<string, Map<string, Map<string, unknown>>>();
     vi.stubGlobal("indexedDB", makeNamedFakeIDB(dbs));
 
@@ -1067,24 +998,15 @@ describe("HydraClient", () => {
       sessions_by_machine: {},
     };
 
-    // Legacy snapshot in actrls_cache_v1 migrates cleanly into hydra_cache_v1 on read
-    dbs.set("actrls_cache_v1", new Map([["snapshots", new Map([["latest", snapshot]])]]));
-    await expect(client.loadCachedSnapshot()).resolves.toEqual(snapshot);
-    expect(dbs.get("hydra_cache_v1")?.get("snapshots")?.has("latest")).toBe(true);
-    expect(dbs.get("actrls_cache_v1")?.get("snapshots")?.has("latest")).toBe(false);
+    await expect(client.loadCachedSnapshot()).resolves.toBeNull();
 
-    // Save + load + clear across both primary and legacy DBs
-    dbs.set("actrls_cache_v1", new Map([["snapshots", new Map([["latest", snapshot]])]]));
     await client.saveCachedSnapshot(snapshot);
     await expect(client.loadCachedSnapshot()).resolves.toEqual(snapshot);
     expect(dbs.get("hydra_cache_v1")?.get("snapshots")?.has("latest")).toBe(true);
-    expect(dbs.get("actrls_cache_v1")?.get("snapshots")?.has("latest")).toBe(false);
 
-    dbs.set("actrls_cache_v1", new Map([["snapshots", new Map([["latest", snapshot]])]]));
     await client.clearCachedSnapshot();
     await expect(client.loadCachedSnapshot()).resolves.toBeNull();
     expect(dbs.get("hydra_cache_v1")?.get("snapshots")?.has("latest")).toBe(false);
-    expect(dbs.get("actrls_cache_v1")?.get("snapshots")?.has("latest")).toBe(false);
   });
 
   it("delivers WebSocket event frames to subscribeEvent listeners independently", async () => {

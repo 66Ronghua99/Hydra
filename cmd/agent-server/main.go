@@ -130,8 +130,8 @@ func runSkills(args []string) {
 		shortHash = shortHash[:12]
 	}
 	fmt.Printf("Managed dir: %s (bundle=%s, needs_update=%v)\n", st.ManagedDir, shortHash, st.NeedsUpdate)
-	if st.ActrlCLIAvailable {
-		fmt.Printf("hydra CLI: %s\n", st.ActrlCLIPath)
+	if st.HydraCLIAvailable {
+		fmt.Printf("hydra CLI: %s\n", st.HydraCLIPath)
 	} else {
 		fmt.Printf("hydra CLI: NOT FOUND in PATH\n")
 	}
@@ -300,13 +300,13 @@ func runServe(args []string) {
 		}
 		effMode := updater.NetworkMode(strings.TrimSpace(string(cliNetOverride.Mode)))
 		if effMode == updater.NetworkModeProxy && strings.TrimSpace(cliNetOverride.ProxyURL) == "" {
-			cliNetOverride.ProxyURL = getenvFallback("HYDRA_UPDATE_PROXY", "ACTRLS_UPDATE_PROXY")
+			cliNetOverride.ProxyURL = strings.TrimSpace(os.Getenv("HYDRA_UPDATE_PROXY"))
 		}
 		if effMode == updater.NetworkModeMirror && strings.TrimSpace(cliNetOverride.MirrorURL) == "" {
-			cliNetOverride.MirrorURL = getenvFallback("HYDRA_UPDATE_MIRROR", "ACTRLS_UPDATE_MIRROR")
+			cliNetOverride.MirrorURL = strings.TrimSpace(os.Getenv("HYDRA_UPDATE_MIRROR"))
 		}
 		if strings.TrimSpace(cliNetOverride.NoProxy) == "" {
-			cliNetOverride.NoProxy = getenvFallback("HYDRA_NO_PROXY", "ACTRLS_NO_PROXY")
+			cliNetOverride.NoProxy = strings.TrimSpace(os.Getenv("HYDRA_NO_PROXY"))
 		}
 	}
 	effectiveNetCfg, netSource := cfg.EffectiveNetworkConfig(cliNetOverride)
@@ -353,13 +353,13 @@ func runServe(args []string) {
 	tc := client.NewTunnelClient(cfg, priv, g, fileSvc)
 
 	adapterList := []adapters.AgentAdapter{
-		codex.New(getenvFallback("HYDRA_CODEX_SESSIONS_DIR", "ACTRLS_CODEX_SESSIONS_DIR"), ""),
-		omp.New(getenvFallback("HYDRA_OMP_SESSIONS_DIR", "ACTRLS_OMP_SESSIONS_DIR"), ""),
-		kimi.New(getenvFallback("HYDRA_KIMI_DIR", "ACTRLS_KIMI_DIR"), ""),
-		agy.New(getenvFallback("HYDRA_AGY_BRAIN_DIR", "ACTRLS_AGY_BRAIN_DIR"), "").WithOrcaSessionsRoot(getenvFallback("HYDRA_ORCA_AGY_SESSIONS_DIR", "ACTRLS_ORCA_AGY_SESSIONS_DIR")),
-		opencode.New(getenvFallback("HYDRA_OPENCODE_DB_PATH", ""), ""),
-		qwencode.New(getenvFallback("HYDRA_QWEN_DIR", ""), ""),
-		claudeadapter.New(getenvFallback("HYDRA_CLAUDE_DIR", ""), ""),
+		codex.New(strings.TrimSpace(os.Getenv("HYDRA_CODEX_SESSIONS_DIR")), ""),
+		omp.New(strings.TrimSpace(os.Getenv("HYDRA_OMP_SESSIONS_DIR")), ""),
+		kimi.New(strings.TrimSpace(os.Getenv("HYDRA_KIMI_DIR")), ""),
+		agy.New(strings.TrimSpace(os.Getenv("HYDRA_AGY_BRAIN_DIR")), "").WithOrcaSessionsRoot(strings.TrimSpace(os.Getenv("HYDRA_ORCA_AGY_SESSIONS_DIR"))),
+		opencode.New(strings.TrimSpace(os.Getenv("HYDRA_OPENCODE_DB_PATH")), ""),
+		qwencode.New(strings.TrimSpace(os.Getenv("HYDRA_QWEN_DIR")), ""),
+		claudeadapter.New(strings.TrimSpace(os.Getenv("HYDRA_CLAUDE_DIR")), ""),
 	}
 	mgr := watcher.NewManager(cfg, st, tb, adapterList, tc.EmitEvent)
 	mgr.SetAuditFunc(g.RecordAudit)
@@ -372,7 +372,7 @@ func runServe(args []string) {
 	claudeProfilesStore := secrets.NewClaudeProfilesStore(*dir)
 	sockPath := filepath.Join(*dir, "run", "control.sock")
 	runSockPath := filepath.Join(*dir, "run", "run.sock")
-	driverExtraEnv := []string{"HYDRA_SOCK=" + sockPath, "ACTRL_SOCK=" + sockPath}
+	driverExtraEnv := []string{"HYDRA_SOCK=" + sockPath}
 	agyExtraEnv := append([]string(nil), driverExtraEnv...)
 	if goruntime.GOOS == "linux" {
 		agyExtraEnv = append(agyExtraEnv, accounts.AgyLinuxSSHConnectionEnv)
@@ -692,13 +692,6 @@ func runServe(args []string) {
 	if runErr != nil && sigCtx.Err() == nil {
 		log.Fatalf("tunnel stopped: %v", runErr)
 	}
-}
-
-func getenvFallback(primary, legacy string) string {
-	if v := strings.TrimSpace(os.Getenv(primary)); v != "" {
-		return v
-	}
-	return strings.TrimSpace(os.Getenv(legacy))
 }
 
 // buildDriverEnvProvider merges machine runtime proxy env with least-privilege

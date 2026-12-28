@@ -48,8 +48,8 @@ func executeInit(args []string, stdin io.Reader, stdout io.Writer, getenv func(s
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	dbPath := fs.String("db", "hub.db", "SQLite database path")
-	password := fs.String("password", "", "Owner login password (8..1024 bytes; falls back to HYDRA_PASSWORD / ACTRLS_PASSWORD)")
-	vaultPass := fs.String("vault-passphrase", "", "Owner vault passphrase for signing key derivation (8..1024 bytes; falls back to HYDRA_VAULT_PASSPHRASE / ACTRLS_VAULT_PASSPHRASE)")
+	password := fs.String("password", "", "Owner login password (8..1024 bytes; falls back to HYDRA_PASSWORD)")
+	vaultPass := fs.String("vault-passphrase", "", "Owner vault passphrase for signing key derivation (8..1024 bytes; falls back to HYDRA_VAULT_PASSPHRASE)")
 	stdinJSON := fs.Bool("stdin-json", false, "Read {\"password\",\"vault_passphrase\"} JSON from stdin (<= 8 KiB) and emit initialization JSON to stdout")
 	if err := fs.Parse(args); err != nil {
 		return fmt.Errorf("parse flags: %w", err)
@@ -76,12 +76,12 @@ func executeInit(args []string, stdin io.Reader, stdout io.Writer, getenv func(s
 		}
 	} else {
 		pwVal := *password
-		if pwVal == "" {
-			pwVal = getenvRawFallback(getenv, "HYDRA_PASSWORD", "ACTRLS_PASSWORD")
+		if pwVal == "" && getenv != nil {
+			pwVal = getenv("HYDRA_PASSWORD")
 		}
 		vaultVal := *vaultPass
-		if vaultVal == "" {
-			vaultVal = getenvRawFallback(getenv, "HYDRA_VAULT_PASSPHRASE", "ACTRLS_VAULT_PASSPHRASE")
+		if vaultVal == "" && getenv != nil {
+			vaultVal = getenv("HYDRA_VAULT_PASSPHRASE")
 		}
 		pwBytes = []byte(pwVal)
 		vaultBytes = []byte(vaultVal)

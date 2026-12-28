@@ -310,7 +310,7 @@ func TestManifestServiceMirrorModeRewritesRejectsBadMirrorsAndInvalidatesCache(t
 	}
 }
 
-func TestLookupArtifactSupportsCanonicalHydraAndLegacyActrlsKeys(t *testing.T) {
+func TestLookupArtifactSupportsCanonicalAndHydraPrefixedKeys(t *testing.T) {
 	canonical := protocol.ReleaseArtifact{
 		Filename: "hydra-hub-linux-amd64.tar.gz",
 		URL:      "https://github.com/66Ronghua99/Hydra/releases/download/v1.0.0/hydra-hub-linux-amd64.tar.gz",
@@ -321,16 +321,10 @@ func TestLookupArtifactSupportsCanonicalHydraAndLegacyActrlsKeys(t *testing.T) {
 		URL:      "https://github.com/66Ronghua99/Hydra/releases/download/v1.0.0/hydra-agent-darwin-arm64.tar.gz",
 		SHA256:   testSHA256,
 	}
-	legacyPrefixed := protocol.ReleaseArtifact{
-		Filename: "actrls-agent-linux-arm64.tar.gz",
-		URL:      "https://github.com/66Ronghua99/Hydra/releases/download/v0.9.0/actrls-agent-linux-arm64.tar.gz",
-		SHA256:   testSHA256,
-	}
 
 	artifacts := map[string]protocol.ReleaseArtifact{
 		"hub-linux-amd64":          canonical,
 		"hydra-agent-darwin-arm64": hydraPrefixed,
-		"actrls-agent-linux-arm64": legacyPrefixed,
 	}
 
 	if got, ok := lookupArtifact(artifacts, "hub", "linux", "amd64"); !ok || got.Filename != canonical.Filename {
@@ -338,9 +332,6 @@ func TestLookupArtifactSupportsCanonicalHydraAndLegacyActrlsKeys(t *testing.T) {
 	}
 	if got, ok := lookupArtifact(artifacts, "agent", "darwin", "arm64"); !ok || got.Filename != hydraPrefixed.Filename {
 		t.Fatalf("hydra-* prefixed key lookup failed: got=%+v ok=%v", got, ok)
-	}
-	if got, ok := lookupArtifact(artifacts, "agent", "linux", "arm64"); !ok || got.Filename != legacyPrefixed.Filename {
-		t.Fatalf("legacy actrls-* fallback key lookup failed: got=%+v ok=%v", got, ok)
 	}
 }
 

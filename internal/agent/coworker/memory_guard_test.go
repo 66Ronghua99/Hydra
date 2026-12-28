@@ -207,7 +207,7 @@ func TestRosterReplaceMemoryCASPinnedBackupAndCaps(t *testing.T) {
 	}
 
 	// 5. Append > 2 KiB rejected; disk size > 32 KiB / expansion rejected.
-	if _, err := r.AppendMemory("", "dev", strings.Repeat("a", MaxMemoryAppendBytes+1)); !errors.Is(err, ErrInvalidInput) {
+	if _, _, err := r.AppendMemoryWithPrev("", "dev", strings.Repeat("a", MaxMemoryAppendBytes+1)); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("expected ErrInvalidInput for append > 2 KiB, got %v", err)
 	}
 	oversized := pinned + "\n" + strings.Repeat("x", MaxMemoryFileBytes)
@@ -237,8 +237,8 @@ func TestPinnedMarkerForgeryBlockedOnAppendAndReplace(t *testing.T) {
 		}); !errors.Is(err, ErrInvalidInput) {
 			t.Fatalf("CoworkerMemoryOp(append) allowed forged pinned marker %q: err=%v", payload, err)
 		}
-		if _, err := h.roster.AppendMemory("", "dev", payload); !errors.Is(err, ErrInvalidInput) {
-			t.Fatalf("Roster.AppendMemory allowed forged pinned marker %q: err=%v", payload, err)
+		if _, _, err := h.roster.AppendMemoryWithPrev("", "dev", payload); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("Roster.AppendMemoryWithPrev allowed forged pinned marker %q: err=%v", payload, err)
 		}
 	}
 
@@ -258,8 +258,8 @@ func TestPinnedMarkerForgeryBlockedOnAppendAndReplace(t *testing.T) {
 
 	// 3. When Owner writes a legitimate pinned block, `replace` adding a second or dangling marker MUST fail.
 	ownerPinned := PinnedMemoryStartMarker + "\n- Owner immutable rule\n" + PinnedMemoryEndMarker + "\n\n- Old note\n"
-	if err := h.roster.WriteMemory("", "dev", ownerPinned); err != nil {
-		t.Fatalf("WriteMemory: %v", err)
+	if _, _, _, err := h.roster.RestoreMemory("", "dev", ownerPinned); err != nil {
+		t.Fatalf("RestoreMemory: %v", err)
 	}
 	ownerHash := MemoryHash(ownerPinned)
 	if _, err := h.mgr.CoworkerMemoryOp(room.ID, "dev", CoworkerMemoryInput{

@@ -325,8 +325,7 @@ func LoadScopeRegistry(globalRootDir, projectRoot string) (*ScopeRegistry, error
 			}
 		}
 	} else {
-		// Resolve project bot config directory: prefer .hydra, fall back to legacy .actrl.
-		// Reject symlinked .hydra or .actrl directories inside project repo.
+		// Resolve project bot config directory (.hydra) and reject symlinks.
 		projRel, err := resolveProjectBotConfigRelDir(canonicalProj)
 		if err != nil {
 			return nil, err
@@ -376,20 +375,18 @@ func LoadScopeRegistry(globalRootDir, projectRoot string) (*ScopeRegistry, error
 }
 
 func resolveProjectBotConfigRelDir(canonicalProj string) (string, error) {
-	for _, rel := range []string{".hydra", ".actrl"} {
-		info, err := os.Lstat(filepath.Join(canonicalProj, rel))
-		if os.IsNotExist(err) {
-			continue
-		}
-		if err != nil {
-			return "", err
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return "", fmt.Errorf("symlinked %s directory is not permitted in %q", rel, canonicalProj)
-		}
-		return rel, nil
+	const rel = ".hydra"
+	info, err := os.Lstat(filepath.Join(canonicalProj, rel))
+	if os.IsNotExist(err) {
+		return "", nil
 	}
-	return "", nil
+	if err != nil {
+		return "", err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("symlinked %s directory is not permitted in %q", rel, canonicalProj)
+	}
+	return rel, nil
 }
 
 func loadTaskTypesInto(baseDir, relPath, scopeRoot string, dst map[string]TaskTypeSpec) error {

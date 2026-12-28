@@ -173,11 +173,6 @@ func (tc *TunnelClient) Dispatch(ctx context.Context, action string, rawPayload 
 	return tc.ensureRegistry().Dispatch(ctx, tc.guard, action, rawPayload)
 }
 
-// SetRPCTimeoutOverride overrides the default per-RPC timeout in tests.
-func (tc *TunnelClient) SetRPCTimeoutOverride(d time.Duration) {
-	tc.rpcTimeoutOverride = d
-}
-
 // SetHubTLSConfig configures a custom TLS configuration for dialing the Hub (tests).
 func (tc *TunnelClient) SetHubTLSConfig(cfg *tls.Config) {
 	tc.hubTLSConfig = cfg

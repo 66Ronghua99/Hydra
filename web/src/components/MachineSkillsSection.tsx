@@ -522,11 +522,11 @@ export function MachineSkillsSection({
                   <div className="text-xs text-fg-muted mt-0.5">
                     {skills.loading ? t("skills.checking") : t("skills.unavailable")}
                   </div>
-                ) : skills.status.actrl_cli_available ? (
+                ) : skills.status.hydra_cli_available ? (
                   <div className="flex items-center gap-1.5 text-xs text-success mt-0.5 truncate">
                     <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                    <span className="font-mono truncate" title={skills.status.actrl_cli_path}>
-                      {skills.status.actrl_cli_path}
+                    <span className="font-mono truncate" title={skills.status.hydra_cli_path}>
+                      {skills.status.hydra_cli_path}
                     </span>
                   </div>
                 ) : machine.os?.toLowerCase() === "windows" ? (

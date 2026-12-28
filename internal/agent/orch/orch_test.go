@@ -10,7 +10,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
@@ -47,9 +46,6 @@ func TestOpenSQLiteDBAndEnsureColumn(t *testing.T) {
 	added2, err := EnsureColumnExistsReport(db, "items", "meta", "TEXT NOT NULL DEFAULT ''")
 	if err != nil || added2 {
 		t.Fatalf("expected second EnsureColumnExistsReport added=false, got (%v, %v)", added2, err)
-	}
-	if got := MarshalJSONString(map[string]int{"a": 1}, "{}"); got != `{"a":1}` {
-		t.Fatalf("unexpected MarshalJSONString: %q", got)
 	}
 }
 
@@ -104,9 +100,9 @@ func TestUDSServerAndTokenFileLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("WriteTokenFile: %v", err)
 	}
-	raw, err := ReadVerifiedTokenFile(tokDir, "r1.tok", 1024)
+	raw, err := ReadFileNoSymlink(tokDir, tokPath, 1024)
 	if err != nil || string(raw) != "secret\n" {
-		t.Fatalf("ReadVerifiedTokenFile: raw=%q err=%v", string(raw), err)
+		t.Fatalf("ReadFileNoSymlink: raw=%q err=%v", string(raw), err)
 	}
 	if _, err := WriteTokenFile(tokDir, "r2.tok", []byte("old\n")); err != nil {
 		t.Fatalf("WriteTokenFile r2: %v", err)
@@ -137,8 +133,8 @@ func TestPathSecContainmentAndNoSymlink(t *testing.T) {
 		t.Fatalf("expected escaping symlink rejected")
 	}
 	okFile := filepath.Join(base, "safe.txt")
-	if err := WriteFileNoSymlink(base, okFile, []byte("ok"), 0o600); err != nil {
-		t.Fatalf("WriteFileNoSymlink: %v", err)
+	if err := AtomicWriteFile(okFile, []byte("ok"), 0o600); err != nil {
+		t.Fatalf("AtomicWriteFile: %v", err)
 	}
 	got, err := ReadFileNoSymlink(base, okFile, 1024)
 	if err != nil || string(got) != "ok" {
@@ -293,37 +289,6 @@ func TestHeadlessDraftRunnerCircuitBreakerAndAbort(t *testing.T) {
 	rt.mu.Unlock()
 	if gotCancel < 1 || gotClose < 1 {
 		t.Fatalf("expected CancelTurn and CloseSession invoked, got cancel=%d close=%d", gotCancel, gotClose)
-	}
-
-	res := AbortSessionTurn(context.Background(), rt, runtime.SessionKey{AgentType: "codex", SessionID: "s1"}, 100*time.Millisecond, true)
-	if !res.Settled {
-		t.Fatalf("expected AbortSessionTurn settled, got %+v", res)
-	}
-}
-
-func TestTurnFenceStateMachine(t *testing.T) {
-	var f TurnFence
-	if f.DeferIfDelivering(nil) {
-		t.Fatalf("expected DeferIfDelivering=false when idle")
-	}
-	g1 := f.BeginDelivery()
-	if g1 != 1 || !f.Delivering {
-		t.Fatalf("unexpected BeginDelivery state: gen=%d delivering=%v", g1, f.Delivering)
-	}
-	if !f.DeferIfDelivering(context.DeadlineExceeded) {
-		t.Fatalf("expected DeferIfDelivering=true while delivering")
-	}
-	deferred, err := f.EndDelivery()
-	if !deferred || err != context.DeadlineExceeded || f.Delivering {
-		t.Fatalf("unexpected EndDelivery result: deferred=%v err=%v delivering=%v", deferred, err, f.Delivering)
-	}
-	g2 := f.BeginAbort()
-	if g2 != 2 || !f.Aborting {
-		t.Fatalf("unexpected BeginAbort state: gen=%d aborting=%v", g2, f.Aborting)
-	}
-	f.EndAbort()
-	if f.Aborting {
-		t.Fatalf("expected Aborting=false after EndAbort")
 	}
 }
 

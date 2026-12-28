@@ -236,11 +236,11 @@ budget:
     - key: "slot:{{fields.slot}}"
       limit: 1
 `
-	botDir := filepath.Join(repoDir, ".actrl", "bots", "worker-bot")
+	botDir := filepath.Join(repoDir, ".hydra", "bots", "worker-bot")
 	if err := os.MkdirAll(botDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(repoDir, ".actrl", "task-types.yaml"), []byte(taskTypesYAML), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(repoDir, ".hydra", "task-types.yaml"), []byte(taskTypesYAML), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(botDir, "bot.yaml"), []byte(botYAML), 0o600); err != nil {

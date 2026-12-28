@@ -276,9 +276,9 @@ func resolveInitialNetworkConfig(
 	fMode := strings.TrimSpace(flagMode)
 	fProxy := strings.TrimSpace(flagProxy)
 	fMirror := strings.TrimSpace(flagMirror)
-	eMode := getenvTrimFallback(getenv, "HYDRA_HUB_UPDATE_MODE", "ACTRLS_HUB_UPDATE_MODE")
-	eProxy := getenvTrimFallback(getenv, "HYDRA_HUB_UPDATE_PROXY", "ACTRLS_HUB_UPDATE_PROXY")
-	eMirror := getenvTrimFallback(getenv, "HYDRA_HUB_UPDATE_MIRROR", "ACTRLS_HUB_UPDATE_MIRROR")
+	eMode := strings.TrimSpace(getenv("HYDRA_HUB_UPDATE_MODE"))
+	eProxy := strings.TrimSpace(getenv("HYDRA_HUB_UPDATE_PROXY"))
+	eMirror := strings.TrimSpace(getenv("HYDRA_HUB_UPDATE_MIRROR"))
 
 	hasFlag := fMode != "" || fProxy != "" || fMirror != ""
 	hasEnv := eMode != "" || eProxy != "" || eMirror != ""
@@ -331,18 +331,4 @@ func resolveInitialNetworkConfig(
 		return updater.NetworkConfig{}, "", 0, fmt.Errorf("source=%s: %w", source, err)
 	}
 	return updater.NormalizeNetworkConfig(cfg), source, 0, nil
-}
-
-func getenvRawFallback(getenv func(string) string, primary, legacy string) string {
-	if v := getenv(primary); v != "" {
-		return v
-	}
-	return getenv(legacy)
-}
-
-func getenvTrimFallback(getenv func(string) string, primary, legacy string) string {
-	if v := strings.TrimSpace(getenv(primary)); v != "" {
-		return v
-	}
-	return strings.TrimSpace(getenv(legacy))
 }

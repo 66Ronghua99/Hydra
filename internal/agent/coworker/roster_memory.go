@@ -43,28 +43,6 @@ func (r *Roster) ReadMemory(scopeRoot, id string) (string, error) {
 	return string(b), nil
 }
 
-// WriteMemory atomically replaces a Coworker's MEMORY.md content.
-func (r *Roster) WriteMemory(scopeRoot, id, content string) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	_, dir, err := r.existingCoworkerDirLocked(scopeRoot, id)
-	if err != nil {
-		return err
-	}
-	memPath := filepath.Join(dir, coworkerMemoryFile)
-	if err := ensureContainedPath(dir, memPath); err != nil {
-		return err
-	}
-	return atomicWriteFile(memPath, []byte(content), 0o600)
-}
-
-// AppendMemory atomically appends an entry to a Coworker's MEMORY.md and returns the updated content.
-func (r *Roster) AppendMemory(scopeRoot, id, entry string) (string, error) {
-	_, next, err := r.AppendMemoryWithPrev(scopeRoot, id, entry)
-	return next, err
-}
-
 // AppendMemoryWithPrev atomically appends an entry to a Coworker's MEMORY.md under r.mu
 // and returns both the previous content and the updated content.
 func (r *Roster) AppendMemoryWithPrev(scopeRoot, id, entry string) (oldContent string, updated string, err error) {

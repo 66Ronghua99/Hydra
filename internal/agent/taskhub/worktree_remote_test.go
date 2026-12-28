@@ -507,17 +507,6 @@ func TestWorktreeRemoteSecurityGuards(t *testing.T) {
 		}
 	}
 
-	// Unconfigured remote override falls back to local HEAD without contacting arbitrary URLs.
-	var base ResolvedBase
-	wtDir, _, err := wtMgr.Provision(ctx, repo, "dev-bot", "tsk-unconfigured", "HEAD", nil,
-		WithWorktreeRemote("upstream"), WithResolvedBase(&base))
-	if err != nil || base.Ref != "HEAD" {
-		t.Fatalf("expected local fallback for unconfigured remote, base=%+v err=%v", base, err)
-	}
-	if _, err := os.Stat(wtDir); err != nil {
-		t.Fatal(err)
-	}
-
 	// Explicit refs/remotes/<unconfigured>/... must be rejected.
 	if _, _, err := wtMgr.Provision(ctx, repo, "dev-bot", "tsk-unconfigured-tracking", "refs/remotes/upstream/main", nil); err == nil {
 		t.Fatal("expected unconfigured remote in refs/remotes/... to be rejected")
@@ -730,7 +719,7 @@ func TestManagerRemoteFetchFailedNeedsYouRetryAndOneShotFallback(t *testing.T) {
 	}
 	defer st.Close()
 
-	actrlDir := filepath.Join(repo, ".actrl")
+	actrlDir := filepath.Join(repo, ".hydra")
 	if err := os.MkdirAll(filepath.Join(actrlDir, "bots", "dev-bot"), 0o700); err != nil {
 		t.Fatal(err)
 	}

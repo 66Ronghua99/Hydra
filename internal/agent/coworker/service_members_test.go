@@ -209,9 +209,19 @@ func TestStoreAddWorkroomMemberInitializesWatermark(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AppendMessage(after): %v", err)
 	}
-	unreadMsgs, err := st.UnreadMessagesForMember(room.ID, "carol", 10)
+	curRoom, err := st.GetWorkroom(room.ID)
 	if err != nil {
-		t.Fatalf("UnreadMessagesForMember(carol): %v", err)
+		t.Fatalf("GetWorkroom: %v", err)
+	}
+	var carolWM int64
+	for _, mb := range curRoom.Members {
+		if mb.CoworkerID == "carol" {
+			carolWM = mb.LastReadMsgID
+		}
+	}
+	unreadMsgs, err := st.MessagesAfterID(room.ID, carolWM, 10)
+	if err != nil {
+		t.Fatalf("MessagesAfterID(carol): %v", err)
 	}
 	if len(unreadMsgs) != 1 || unreadMsgs[0].ID != afterMsg.ID {
 		t.Fatalf("expected only afterMsg #%d for carol, got %+v", afterMsg.ID, unreadMsgs)

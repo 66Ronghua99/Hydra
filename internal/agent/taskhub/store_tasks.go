@@ -422,25 +422,6 @@ func (s *Store) IncrementTaskExtraHops(ctx context.Context, taskID string, delta
 	return updated, nil
 }
 
-func (s *Store) UpdateTaskResult(ctx context.Context, taskID, status, summary string, deliverables map[string]string) error {
-	delivJSON, err := marshalJSONString(deliverables, "{}")
-	if err != nil {
-		return err
-	}
-	res, err := s.db.ExecContext(ctx, `
-		UPDATE tasks SET status = ?, result_summary = ?, deliverables_json = ?, updated_at = ? WHERE id = ?`,
-		status, summary, delivJSON, time.Now().Unix(), taskID,
-	)
-	if err != nil {
-		return err
-	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return ErrNotFound
-	}
-	return nil
-}
-
 func (s *Store) UpdateTaskRunBinding(ctx context.Context, taskID, runID, sessionID, branchName, cli string) error {
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE tasks SET active_run_id = ?, active_session_id = ?, branch_name = ?, assigned_cli = ?, updated_at = ? WHERE id = ?`,

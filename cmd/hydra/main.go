@@ -45,31 +45,16 @@ type cliClient struct {
 	hc       *http.Client
 }
 
-func getenvFallback(primary, legacy string) string {
-	if v := strings.TrimSpace(os.Getenv(primary)); v != "" {
-		return v
-	}
-	return strings.TrimSpace(os.Getenv(legacy))
-}
-
 func defaultSockPath() string {
-	if env := getenvFallback("HYDRA_SOCK", "ACTRL_SOCK"); env != "" {
+	if env := strings.TrimSpace(os.Getenv("HYDRA_SOCK")); env != "" {
 		return env
 	}
 	home, _ := os.UserHomeDir()
-	hydraSock := filepath.Join(home, ".hydra", "run", "control.sock")
-	if _, err := os.Stat(hydraSock); err == nil {
-		return hydraSock
-	}
-	legacySock := filepath.Join(home, ".actrl", "run", "control.sock")
-	if _, err := os.Stat(legacySock); err == nil {
-		return legacySock
-	}
-	return hydraSock
+	return filepath.Join(home, ".hydra", "run", "control.sock")
 }
 
 func dialRetryMaxWait() time.Duration {
-	raw := getenvFallback("HYDRA_DIAL_RETRY_MS", "ACTRL_DIAL_RETRY_MS")
+	raw := strings.TrimSpace(os.Getenv("HYDRA_DIAL_RETRY_MS"))
 	if raw == "" {
 		return defaultDialRetryMaxWait
 	}
@@ -203,7 +188,7 @@ func usage() {
 	fmt.Fprintf(os.Stderr, `hydra — Local CLI for Hydra Autonomous Bots & Typed Task Hub
 
 Global flags (before subcommand):
-  --sock <path>        Path to agent-server Unix socket (default: $HYDRA_SOCK or ~/.hydra/run/control.sock; falls back to legacy $ACTRL_SOCK / ~/.actrl/run/control.sock)
+  --sock <path>        Path to agent-server Unix socket (default: $HYDRA_SOCK or ~/.hydra/run/control.sock)
   --token-file <path>  Path to 0600 Bot run token file (default: $HYDRA_RUN_TOKEN_FILE; recommended over --token)
   --token <token>      Bot run token (default: $HYDRA_RUN_TOKEN)
   --json               Emit raw JSON output
@@ -331,8 +316,8 @@ func main() {
 	}
 	globalFS := flag.NewFlagSet("hydra", flag.ContinueOnError)
 	sock := globalFS.String("sock", defaultSockPath(), "Unix socket path")
-	tokenFile := globalFS.String("token-file", getenvFallback("HYDRA_RUN_TOKEN_FILE", "ACTRL_RUN_TOKEN_FILE"), "Path to Bot run token file")
-	token := globalFS.String("token", getenvFallback("HYDRA_RUN_TOKEN", "ACTRL_RUN_TOKEN"), "Bot run token")
+	tokenFile := globalFS.String("token-file", strings.TrimSpace(os.Getenv("HYDRA_RUN_TOKEN_FILE")), "Path to Bot run token file")
+	token := globalFS.String("token", strings.TrimSpace(os.Getenv("HYDRA_RUN_TOKEN")), "Bot run token")
 	asJSON := globalFS.Bool("json", false, "JSON output")
 	showVersion := globalFS.Bool("version", false, "Print version information")
 	globalFS.Usage = usage

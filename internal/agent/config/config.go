@@ -42,7 +42,6 @@ const (
 	DefaultAccountsKeepAliveIntervalSec = 14400 // 4 hours
 
 	DefaultUpdateRepo   = "66Ronghua99/Hydra"
-	legacyUpdateRepo    = "66Ronghua99/ACtrls"
 	DefaultServiceLabel = "com.hydra.agent"
 	DefaultServiceName  = "hydra-agent"
 
@@ -193,10 +192,10 @@ func (c *Config) EffectiveNetworkConfig(cliOverride *updater.NetworkConfig) (upd
 		return normalizeIfValidNetworkConfig(*cliOverride), "flag"
 	}
 	envCfg := updater.NetworkConfig{
-		Mode:      updater.NetworkMode(getenvFallback("HYDRA_UPDATE_MODE", "ACTRLS_UPDATE_MODE")),
-		ProxyURL:  getenvFallback("HYDRA_UPDATE_PROXY", "ACTRLS_UPDATE_PROXY"),
-		MirrorURL: getenvFallback("HYDRA_UPDATE_MIRROR", "ACTRLS_UPDATE_MIRROR"),
-		NoProxy:   getenvFallback("HYDRA_NO_PROXY", "ACTRLS_NO_PROXY"),
+		Mode:      updater.NetworkMode(strings.TrimSpace(os.Getenv("HYDRA_UPDATE_MODE"))),
+		ProxyURL:  strings.TrimSpace(os.Getenv("HYDRA_UPDATE_PROXY")),
+		MirrorURL: strings.TrimSpace(os.Getenv("HYDRA_UPDATE_MIRROR")),
+		NoProxy:   strings.TrimSpace(os.Getenv("HYDRA_NO_PROXY")),
 	}
 	if hasNetworkConfigOverride(envCfg) {
 		return normalizeIfValidNetworkConfig(envCfg), "env"
@@ -331,31 +330,13 @@ func (c *Config) HasUnrestrictedRoot() bool {
 	return false
 }
 
-func getenvFallback(primary, legacy string) string {
-	if v := strings.TrimSpace(os.Getenv(primary)); v != "" {
-		return v
-	}
-	return strings.TrimSpace(os.Getenv(legacy))
-}
-
 // DefaultConfigDir returns the Hydra agent data directory (~/.hydra).
-// For backward compatibility during migration from ACtrls, if ~/.hydra/config.yaml
-// does not exist while legacy ~/.actrl/config.yaml does exist, it returns ~/.actrl
-// so existing enrolled hosts continue operating seamlessly on upgrade.
 func DefaultConfigDir() string {
 	home, err := os.UserHomeDir()
 	if err != nil || strings.TrimSpace(home) == "" {
 		return ".hydra"
 	}
-	hydraDir := filepath.Join(home, ".hydra")
-	if _, err := os.Stat(filepath.Join(hydraDir, "config.yaml")); err == nil {
-		return hydraDir
-	}
-	legacyDir := filepath.Join(home, ".actrl")
-	if _, err := os.Stat(filepath.Join(legacyDir, "config.yaml")); err == nil {
-		return legacyDir
-	}
-	return hydraDir
+	return filepath.Join(home, ".hydra")
 }
 
 func Load(path string) (*Config, error) {
@@ -430,7 +411,7 @@ func validateAndApplyDefaults(cfg *Config, strictGlobs bool, sourcePath string) 
 		}
 	}
 	cfg.UpdateRepo = strings.TrimSpace(cfg.UpdateRepo)
-	if cfg.UpdateRepo == "" || strings.EqualFold(cfg.UpdateRepo, legacyUpdateRepo) {
+	if cfg.UpdateRepo == "" {
 		cfg.UpdateRepo = DefaultUpdateRepo
 	}
 	cfg.ServiceLabel = strings.TrimSpace(cfg.ServiceLabel)

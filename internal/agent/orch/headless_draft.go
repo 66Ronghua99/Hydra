@@ -212,16 +212,6 @@ func (r *HeadlessDraftRunner) IsKnownSession(key runtime.SessionKey) bool {
 	return ok
 }
 
-// MarkKnownSession records a restored/historical draft session key.
-func (r *HeadlessDraftRunner) MarkKnownSession(key runtime.SessionKey) {
-	if strings.TrimSpace(key.AgentType) == "" || strings.TrimSpace(key.SessionID) == "" {
-		return
-	}
-	r.mu.Lock()
-	r.known[key] = struct{}{}
-	r.mu.Unlock()
-}
-
 // RunInput configures one headless single-shot draft execution.
 type RunDraftInput struct {
 	CLI        string

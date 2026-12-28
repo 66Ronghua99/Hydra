@@ -98,8 +98,8 @@ func TestStoreDependenciesConcurrencyStagedAndRecovery(t *testing.T) {
 	if err := st.FinishRun(ctx, runA.ID, RunStatusCompleted, ""); err != nil {
 		t.Fatalf("FinishRun: %v", err)
 	}
-	if err := st.UpdateTaskResult(ctx, taskA.ID, TaskStatusCompleted, "done", map[string]string{"pr": "https://example/pr/1"}); err != nil {
-		t.Fatalf("UpdateTaskResult: %v", err)
+	if ok, err := st.UpdateTaskResultIfStatus(ctx, taskA.ID, TaskStatusRunning, TaskStatusCompleted, "done", map[string]string{"pr": "https://example/pr/1"}); err != nil || !ok {
+		t.Fatalf("UpdateTaskResultIfStatus: ok=%v err=%v", ok, err)
 	}
 	promoted, err := st.PromoteStagedChildren(ctx, taskA.ID, nil)
 	if err != nil {
@@ -131,9 +131,9 @@ func TestStoreDependenciesConcurrencyStagedAndRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateTask D: %v", err)
 	}
-	stale, err := st.RecoverInterruptedRuns(ctx)
+	stale, err := st.RecoverInterruptedRunsExcept(ctx, nil)
 	if err != nil {
-		t.Fatalf("RecoverInterruptedRuns: %v", err)
+		t.Fatalf("RecoverInterruptedRunsExcept: %v", err)
 	}
 	if len(stale) != 1 || stale[0].ID != runB.ID {
 		t.Fatalf("expected run B recovered, got %+v", stale)
@@ -623,15 +623,15 @@ func TestStoreCrossBotResourceLocksAndNoHeadOfLineStarvation(t *testing.T) {
 		t.Fatalf("expected mergeSame unlocked after run1 finished, got c=%+v err=%v", cMergeSame, err)
 	}
 
-	// RecoverInterruptedRuns releases all remaining active locks.
+	// RecoverInterruptedRunsExcept(nil) releases all remaining active locks.
 	_ = run2
 	_ = runFree
-	if _, err := st.RecoverInterruptedRuns(ctx); err != nil {
+	if _, err := st.RecoverInterruptedRunsExcept(ctx, nil); err != nil {
 		t.Fatal(err)
 	}
 	countsRecovered, err := st.ActiveLockCounts(ctx, "/repo/x")
 	if err != nil || len(countsRecovered) != 0 {
-		t.Fatalf("expected all locks released after RecoverInterruptedRuns, got %+v err=%v", countsRecovered, err)
+		t.Fatalf("expected all locks released after RecoverInterruptedRunsExcept, got %+v err=%v", countsRecovered, err)
 	}
 }
 

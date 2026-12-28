@@ -339,7 +339,7 @@ type managedWorktreeDirsKey struct{}
 
 // WithManagedWorktreeDir attaches a single canonical managed worktree base
 // directory to ctx so adapter discovery can recognize Bot/Workroom worktree sessions
-// without relaxing global sensitive-directory protections on ~/.hydra or ~/.actrl.
+// without relaxing global sensitive-directory protections on ~/.hydra.
 func WithManagedWorktreeDir(ctx context.Context, dir string) context.Context {
 	trimmed := strings.TrimSpace(dir)
 	if trimmed == "" {

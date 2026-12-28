@@ -110,13 +110,13 @@ linters:
           - staticcheck
         text: "SA4000"
       # TODO(Phase 1-2): Remove narrow grandfathered exclusions below as each mega-package is decomposed.
-      - path: internal/agent/(adapters/codex/adapter_test|coworker/room_memory|coworker/roster_memory|runtime/acp|runtime/manager|skillsmgr/manager)\.go
+      - path: internal/agent/(adapters/codex/adapter_test|coworker/room_memory|coworker/roster_memory|runtime/manager|skillsmgr/manager)\.go
         linters:
           - ineffassign
       - path: (internal/agent/adapters/codex/adapter_test|internal/agent/files/service|internal/agent/runtime/broker/broker_test|internal/agent/runtime/broker_reattach_test|internal/agent/runtime/manager|internal/hub/store/store_test)\.go
         linters:
           - staticcheck
         text: "(S1005|S1008|S1021|SA4006)"
-      - path: (cmd/hydra/coworker|internal/agent/adapters/agy/hydration|internal/agent/client/raw_file_chunk_test|internal/agent/client/tunnel|internal/agent/coworker/preamble|internal/agent/coworker/store_workrooms|internal/agent/runtime/acp|internal/agent/runtime/broker/buffer|internal/agent/runtime/broker/server|internal/agent/runtime/manager|internal/agent/taskhub/manager_scheduler|internal/agent/watcher/manager_test|internal/agent/watcher/prompt_queue_test)\.go
+      - path: (internal/agent/adapters/agy/hydration|internal/agent/client/raw_file_chunk_test|internal/agent/client/tunnel|internal/agent/coworker/preamble|internal/agent/runtime/manager|internal/agent/watcher/manager_test|internal/agent/watcher/prompt_queue_test)\.go
         linters:
           - unused

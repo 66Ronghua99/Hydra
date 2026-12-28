@@ -357,11 +357,11 @@ func TestManagerEndToEndGateRetryStagedEmitAndApproval(t *testing.T) {
 	defer st.Close()
 
 	// Initialize dev-pr-flow pack and add a deterministic command gate to dev-bot that fails on attempt 1 and passes on attempt 2.
-	if _, err := InitStarterPack(filepath.Join(repo, ".actrl"), PackDevPRFlow, cfg.EnabledCLIs); err != nil {
+	if _, err := InitStarterPack(filepath.Join(repo, ".hydra"), PackDevPRFlow, cfg.EnabledCLIs); err != nil {
 		t.Fatal(err)
 	}
 	gateFlagFile := filepath.Join(t.TempDir(), "gate-pass-flag")
-	devYAMLPath := filepath.Join(repo, ".actrl", "bots", "dev-bot", "bot.yaml")
+	devYAMLPath := filepath.Join(repo, ".hydra", "bots", "dev-bot", "bot.yaml")
 	rawDev, err := os.ReadFile(devYAMLPath)
 	if err != nil {
 		t.Fatal(err)
@@ -551,7 +551,7 @@ func TestManagerCronTriggerFiresOnceAndSkipsIfRunning(t *testing.T) {
 	}
 	defer st.Close()
 
-	if _, err := InitStarterPack(filepath.Join(repo, ".actrl"), PackCronOps, cfg.EnabledCLIs); err != nil {
+	if _, err := InitStarterPack(filepath.Join(repo, ".hydra"), PackCronOps, cfg.EnabledCLIs); err != nil {
 		t.Fatal(err)
 	}
 	mgr := NewManager(cfg, g, st, nil, ManagerOptions{GlobalDir: globalDir})
@@ -586,7 +586,7 @@ func TestManagerFinishTaskDeliversToHuman(t *testing.T) {
 	}
 	defer st.Close()
 
-	if _, err := InitStarterPack(filepath.Join(repo, ".actrl"), PackSolo, cfg.EnabledCLIs); err != nil {
+	if _, err := InitStarterPack(filepath.Join(repo, ".hydra"), PackSolo, cfg.EnabledCLIs); err != nil {
 		t.Fatal(err)
 	}
 
@@ -743,7 +743,7 @@ func TestManagerResumeTaskInPlacePreservesSessionAndWorktree(t *testing.T) {
 	}
 	defer st.Close()
 
-	if _, err := InitStarterPack(filepath.Join(repo, ".actrl"), PackDevPRFlow, cfg.EnabledCLIs); err != nil {
+	if _, err := InitStarterPack(filepath.Join(repo, ".hydra"), PackDevPRFlow, cfg.EnabledCLIs); err != nil {
 		t.Fatal(err)
 	}
 
@@ -877,7 +877,7 @@ func TestWorkspaceWriteAutoApproveLookupAndInteractionEvent(t *testing.T) {
 	}
 	defer st.Close()
 
-	if _, err := InitStarterPack(filepath.Join(repo, ".actrl"), PackDevPRFlow, []string{"agy"}); err != nil {
+	if _, err := InitStarterPack(filepath.Join(repo, ".hydra"), PackDevPRFlow, []string{"agy"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -989,7 +989,7 @@ func TestWorkspaceWriteAutoApproveLookupAndInteractionEvent(t *testing.T) {
 func TestCompleteRunGracefulSessionDrain(t *testing.T) {
 	ctx := context.Background()
 	repo := initTempGitRepo(t)
-	globalDir := filepath.Join(t.TempDir(), ".actrl")
+	globalDir := filepath.Join(t.TempDir(), ".hydra")
 	wtDir := filepath.Join(globalDir, "worktrees")
 	cfg, g := newTestGuard(t, []string{repo})
 	st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
@@ -998,7 +998,7 @@ func TestCompleteRunGracefulSessionDrain(t *testing.T) {
 	}
 	defer st.Close()
 
-	if _, err := InitStarterPack(filepath.Join(repo, ".actrl"), PackDevPRFlow, []string{"agy"}); err != nil {
+	if _, err := InitStarterPack(filepath.Join(repo, ".hydra"), PackDevPRFlow, []string{"agy"}); err != nil {
 		t.Fatalf("InitStarterPack: %v", err)
 	}
 
@@ -1122,11 +1122,11 @@ func TestResumeFirstAutoRetryTimeoutRestartFallbacksAndManualRetry(t *testing.T)
 		}
 		defer st.Close()
 
-		if _, err := InitStarterPack(filepath.Join(repo, ".actrl"), PackDevPRFlow, cfg.EnabledCLIs); err != nil {
+		if _, err := InitStarterPack(filepath.Join(repo, ".hydra"), PackDevPRFlow, cfg.EnabledCLIs); err != nil {
 			t.Fatal(err)
 		}
 		// Set very short timeout_sec=1 on dev-bot to trigger real timeout watchdog.
-		botYAMLPath := filepath.Join(repo, ".actrl", "bots", "dev-bot", "bot.yaml")
+		botYAMLPath := filepath.Join(repo, ".hydra", "bots", "dev-bot", "bot.yaml")
 		raw, err := os.ReadFile(botYAMLPath)
 		if err != nil {
 			t.Fatal(err)
@@ -1245,7 +1245,7 @@ func TestResumeFirstAutoRetryTimeoutRestartFallbacksAndManualRetry(t *testing.T)
 		}
 		defer st.Close()
 
-		if _, err := InitStarterPack(filepath.Join(repo, ".actrl"), PackDevPRFlow, cfg.EnabledCLIs); err != nil {
+		if _, err := InitStarterPack(filepath.Join(repo, ".hydra"), PackDevPRFlow, cfg.EnabledCLIs); err != nil {
 			t.Fatal(err)
 		}
 		wtMgr := NewWorktreeManager(wtDir, g.IsPathAllowed)
@@ -1379,10 +1379,10 @@ func TestResumeFirstAutoRetryTimeoutRestartFallbacksAndManualRetry(t *testing.T)
 		}
 		defer st.Close()
 
-		if _, err := InitStarterPack(filepath.Join(repo, ".actrl"), PackDevPRFlow, cfg.EnabledCLIs); err != nil {
+		if _, err := InitStarterPack(filepath.Join(repo, ".hydra"), PackDevPRFlow, cfg.EnabledCLIs); err != nil {
 			t.Fatal(err)
 		}
-		botYAMLPath := filepath.Join(repo, ".actrl", "bots", "dev-bot", "bot.yaml")
+		botYAMLPath := filepath.Join(repo, ".hydra", "bots", "dev-bot", "bot.yaml")
 		raw, err := os.ReadFile(botYAMLPath)
 		if err != nil {
 			t.Fatal(err)
@@ -1471,7 +1471,7 @@ func TestInheritWorktreeReadOnlyAutoGCProtectionAndCleanTreeCheck(t *testing.T) 
 	}
 	defer st.Close()
 
-	if _, err := InitStarterPack(filepath.Join(repo, ".actrl"), PackDevPRFlow, cfg.EnabledCLIs); err != nil {
+	if _, err := InitStarterPack(filepath.Join(repo, ".hydra"), PackDevPRFlow, cfg.EnabledCLIs); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1728,7 +1728,7 @@ func TestManagerChainDependsOnHoldsWave2UntilHumanFinishAck(t *testing.T) {
 	}
 	defer st.Close()
 
-	if _, err := InitStarterPack(filepath.Join(repo, ".actrl"), PackSolo, cfg.EnabledCLIs); err != nil {
+	if _, err := InitStarterPack(filepath.Join(repo, ".hydra"), PackSolo, cfg.EnabledCLIs); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1874,7 +1874,7 @@ func TestInheritWorktreeConcurrentSiblingsNoCollisionAndParentRetryExclusion(t *
 	}
 	defer st.Close()
 
-	if _, err := InitStarterPack(filepath.Join(repo, ".actrl"), PackDevPRFlow, cfg.EnabledCLIs); err != nil {
+	if _, err := InitStarterPack(filepath.Join(repo, ".hydra"), PackDevPRFlow, cfg.EnabledCLIs); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1991,7 +1991,7 @@ func TestInheritWorktreeConcurrentSiblingsNoCollisionAndParentRetryExclusion(t *
 
 func setupSingleConcurrencyDirectMergeBot(t *testing.T, repo string) {
 	t.Helper()
-	actrlDir := filepath.Join(repo, ".actrl")
+	actrlDir := filepath.Join(repo, ".hydra")
 	botDir := filepath.Join(actrlDir, "bots", "merge-bot")
 	if err := os.MkdirAll(botDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -2535,7 +2535,7 @@ func TestTaskGroupLifecycleContextInheritanceStageEmitAndWaitingReasons(t *testi
 	defer st.Close()
 
 	// Configure a project with dev-bot (worktree + lock), review-bot (inherit_worktree, base_branch field), and solo-bot (readonly).
-	actrlDir := filepath.Join(repo, ".actrl")
+	actrlDir := filepath.Join(repo, ".hydra")
 	if err := os.MkdirAll(filepath.Join(actrlDir, "bots", "dev-bot"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -2979,7 +2979,7 @@ func TestBranchWorktreeExecutionCheckedOutNeedsYouAndCleanRelease(t *testing.T) 
 	}
 	defer st.Close()
 
-	actrlDir := filepath.Join(repo, ".actrl")
+	actrlDir := filepath.Join(repo, ".hydra")
 	if err := os.MkdirAll(filepath.Join(actrlDir, "bots", "branch-bot"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -3222,7 +3222,7 @@ func TestTaskGroupWaitingLockApproveCancelAndCancelAbortsActiveRun(t *testing.T)
 	}
 	defer st.Close()
 
-	actrlDir := filepath.Join(repo, ".actrl")
+	actrlDir := filepath.Join(repo, ".hydra")
 	if err := os.MkdirAll(filepath.Join(actrlDir, "bots", "branch-bot"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -3403,7 +3403,7 @@ func TestBranchWorktreeCleanReleaseOnApprovalCancelAndNonResumableFailures(t *te
 	}
 	defer st.Close()
 
-	actrlDir := filepath.Join(repo, ".actrl")
+	actrlDir := filepath.Join(repo, ".hydra")
 	for _, bid := range []string{"approval-branch-bot", "cancel-branch-bot", "fail-branch-bot"} {
 		if err := os.MkdirAll(filepath.Join(actrlDir, "bots", bid), 0o700); err != nil {
 			t.Fatal(err)
@@ -3769,7 +3769,7 @@ func TestCancelTaskGroupNotFoundErrorRecoveryPreservesCompletedAndStagedWaitingR
 	}
 	defer st.Close()
 
-	if _, err := InitStarterPack(filepath.Join(repo, ".actrl"), PackDevPRFlow, cfg.EnabledCLIs); err != nil {
+	if _, err := InitStarterPack(filepath.Join(repo, ".hydra"), PackDevPRFlow, cfg.EnabledCLIs); err != nil {
 		t.Fatal(err)
 	}
 
@@ -4035,36 +4035,6 @@ func TestBuildBotPreambleForbidsBuiltinQuestionTools(t *testing.T) {
 			t.Fatalf("expected buildBotPreamble to contain %q, got:\n%s", want, preamble)
 		}
 	}
-
-	// 2. Fallback to legacy actrl CLI when hydra is absent from PATH.
-	legacyMgr := NewManager(cfg, g, st, &fakeRuntime{}, ManagerOptions{
-		GlobalDir:   globalDir,
-		WorktreeDir: filepath.Join(globalDir, "worktrees"),
-		TokenDir:    filepath.Join(globalDir, "tokens"),
-		RunSockPath: filepath.Join(globalDir, "run.sock"),
-		LookPath: func(name string) (string, error) {
-			if name == "actrl" {
-				return "/usr/local/bin/actrl", nil
-			}
-			return "", fmt.Errorf("not found")
-		},
-	})
-	legacyPreamble := legacyMgr.buildBotPreamble(
-		Task{ID: "tsk-2", RootID: "tsk-2", Type: "dev.code", Title: "Fix bug", ProjectRoot: globalDir},
-		TaskRun{ID: "run-2", Attempt: 1},
-		BotSpec{ID: "dev-bot", SoulMD: "Test soul"},
-		nil,
-		&RunTokenContext{TokenFile: filepath.Join(globalDir, "run-2.tok")},
-	)
-	for _, want := range []string{
-		"## Hydra Task Control CLI (Mandatory Protocol)",
-		"actrl task ask",
-		"actrl --sock ",
-	} {
-		if !strings.Contains(legacyPreamble, want) {
-			t.Fatalf("expected legacy fallback buildBotPreamble to contain %q, got:\n%s", want, legacyPreamble)
-		}
-	}
 }
 
 func TestResolveCLIBinaryNonPATHAndReadOnlyPolicy(t *testing.T) {
@@ -4166,59 +4136,10 @@ func TestResolveCLIBinaryNonPATHAndReadOnlyPolicy(t *testing.T) {
 		assertPrefixValid(t, "spaced hydra path", prefix)
 	})
 
-	// 3. Fallback to non-PATH legacy actrl when neither hydra nor actrl is in PATH.
-	t.Run("NonPATHLegacyActrlFallback", func(t *testing.T) {
-		legacyDir := filepath.Join(t.TempDir(), "legacy bin")
-		actrlPath := makeExec(t, legacyDir, "actrl", 0o755)
-		wantQuoted := "'" + actrlPath + "'"
-
-		mgr := NewManager(cfg, g, st, &fakeRuntime{}, ManagerOptions{
-			GlobalDir:     globalDir,
-			RunSockPath:   sockPath,
-			CLISearchDirs: []string{legacyDir},
-			LookPath: func(string) (string, error) {
-				return "", fmt.Errorf("not found")
-			},
-		})
-
-		gotCmd, gotDisplay := mgr.resolveCLIBinary()
-		if gotCmd != wantQuoted || gotDisplay != "actrl" {
-			t.Fatalf("resolveCLIBinary() = (%q, %q), want (%q, %q)", gotCmd, gotDisplay, wantQuoted, "actrl")
-		}
-		prefix := mgr.runCLIPrefix(tokenFile)
-		assertPrefixValid(t, "non-PATH actrl", prefix)
-
-		preamble := mgr.buildBotPreamble(
-			Task{ID: "tsk-2", RootID: "tsk-2", Type: "dev.code", Title: "Fix", ProjectRoot: globalDir},
-			TaskRun{ID: "run-2", Attempt: 1},
-			BotSpec{ID: "dev-bot", SoulMD: "Test"},
-			nil,
-			&RunTokenContext{TokenFile: tokenFile},
-		)
-		if !strings.Contains(preamble, "always use `actrl task ask`") {
-			t.Fatalf("expected legacy prose to use short display name `actrl task ask`, got:\n%s", preamble)
-		}
-	})
-
-	// 4. Non-executable hydra file is ignored, falling back to PATH actrl; when neither exists, default to bare hydra.
+	// 3. Non-executable hydra file is ignored and falls back to bare hydra when none found.
 	t.Run("NonExecutableIgnoredAndDefaultHydra", func(t *testing.T) {
 		dir := t.TempDir()
 		makeExec(t, dir, "hydra", 0o644) // not executable
-
-		mgrFallback := NewManager(cfg, g, st, &fakeRuntime{}, ManagerOptions{
-			GlobalDir:     globalDir,
-			RunSockPath:   sockPath,
-			CLISearchDirs: []string{dir},
-			LookPath: func(name string) (string, error) {
-				if name == "actrl" {
-					return "/usr/local/bin/actrl", nil
-				}
-				return "", fmt.Errorf("not found")
-			},
-		})
-		if cmd, display := mgrFallback.resolveCLIBinary(); cmd != "actrl" || display != "actrl" {
-			t.Fatalf("expected non-executable hydra to fall back to PATH actrl, got (%q, %q)", cmd, display)
-		}
 
 		mgrDefault := NewManager(cfg, g, st, &fakeRuntime{}, ManagerOptions{
 			GlobalDir:     globalDir,
@@ -4229,7 +4150,7 @@ func TestResolveCLIBinaryNonPATHAndReadOnlyPolicy(t *testing.T) {
 			},
 		})
 		if cmd, display := mgrDefault.resolveCLIBinary(); cmd != "hydra" || display != "hydra" {
-			t.Fatalf("expected default (hydra, hydra) when no CLI binary found, got (%q, %q)", cmd, display)
+			t.Fatalf("expected default (hydra, hydra) when no executable hydra binary found, got (%q, %q)", cmd, display)
 		}
 	})
 
@@ -4419,7 +4340,7 @@ func TestSubmitTaskGroupPendingApprovalNotifyOnceAndCountNeedsYou(t *testing.T) 
 	}
 	defer st.Close()
 
-	actrlDir := filepath.Join(repo, ".actrl")
+	actrlDir := filepath.Join(repo, ".hydra")
 	if err := os.MkdirAll(filepath.Join(actrlDir, "bots", "dev-bot"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -5216,7 +5137,7 @@ func TestBuildBotPreambleProvenanceAndTaskGroupDescription(t *testing.T) {
 func setupIssue45TestRepo(t *testing.T, devMaxHops, reviewMaxHops int) string {
 	t.Helper()
 	repo := initTempGitRepo(t)
-	actrlDir := filepath.Join(repo, ".actrl")
+	actrlDir := filepath.Join(repo, ".hydra")
 	for _, botID := range []string{"dev-bot", "review-bot", "merge-bot", "pr-bot", "solo-bot"} {
 		if err := os.MkdirAll(filepath.Join(actrlDir, "bots", botID), 0o700); err != nil {
 			t.Fatal(err)
@@ -6654,7 +6575,7 @@ func TestResolveAskFallbackCancelledCtxAndBranchWorktreeCleanup(t *testing.T) {
 	setupBranchBotRepo := func(t *testing.T) string {
 		t.Helper()
 		repo := initTempGitRepo(t)
-		actrlDir := filepath.Join(repo, ".actrl")
+		actrlDir := filepath.Join(repo, ".hydra")
 		if err := os.MkdirAll(filepath.Join(actrlDir, "bots", "branch-bot"), 0o700); err != nil {
 			t.Fatal(err)
 		}

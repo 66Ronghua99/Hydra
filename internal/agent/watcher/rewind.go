@@ -944,7 +944,7 @@ func (m *Manager) ForkSession(ctx context.Context, req protocol.ForkSessionPaylo
 
 	// Attempt native driver fork first (Codex tail/mid-history, ACP tail).
 	// For external isolated sessions (e.g. Orca agy-sessions), use the context-seeded fork path
-	// so explicit forks land cleanly in ACtrls's default CLI data dir without stranding an isolated subprocess.
+	// so explicit forks land cleanly in Hydra's default CLI data dir without stranding an isolated subprocess.
 	var newID string
 	var native bool
 	if cs.rec.AppDataDir == "" {

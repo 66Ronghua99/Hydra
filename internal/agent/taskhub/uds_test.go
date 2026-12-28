@@ -36,7 +36,7 @@ func TestUDSPermissionsAndRunTokenEnforcement(t *testing.T) {
 	}
 	defer st.Close()
 
-	if _, err := InitStarterPack(filepath.Join(repo, ".actrl"), PackDevPRFlow, cfg.EnabledCLIs); err != nil {
+	if _, err := InitStarterPack(filepath.Join(repo, ".hydra"), PackDevPRFlow, cfg.EnabledCLIs); err != nil {
 		t.Fatal(err)
 	}
 	mgr := NewManager(cfg, g, st, nil, ManagerOptions{GlobalDir: globalDir, SockPath: sockPath})
@@ -146,7 +146,7 @@ func TestUDSBotSchemaAndTaskGroupDraftFlow(t *testing.T) {
 	}
 	defer st.Close()
 
-	if _, err := InitStarterPack(filepath.Join(repo, ".actrl"), PackDevPRFlow, cfg.EnabledCLIs); err != nil {
+	if _, err := InitStarterPack(filepath.Join(repo, ".hydra"), PackDevPRFlow, cfg.EnabledCLIs); err != nil {
 		t.Fatal(err)
 	}
 	mgr := NewManager(cfg, g, st, nil, ManagerOptions{GlobalDir: globalDir})

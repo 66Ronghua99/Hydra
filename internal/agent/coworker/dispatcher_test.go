@@ -1671,12 +1671,12 @@ func TestEdgeCasesRehydrationSessionAgentTypeAndReadOnlyMemory(t *testing.T) {
 		t.Fatalf("expected resume on SessionAgentType=codex, got %+v", resumeCall)
 	}
 
-	// 4. CoworkerMemory append must return ErrReadOnly in readonly mode (while show still works).
+	// 4. CoworkerMemoryOp append must return ErrReadOnly in readonly mode (while show still works).
 	h.mgr.OnModeChange(config.ModeReadOnly)
-	if _, err := h.mgr.CoworkerMemory(room.ID, "lead", "append", "blocked note"); !errors.Is(err, ErrReadOnly) {
+	if _, err := h.mgr.CoworkerMemoryOp(room.ID, "lead", CoworkerMemoryInput{Action: "append", Entry: "blocked note"}); !errors.Is(err, ErrReadOnly) {
 		t.Fatalf("expected ErrReadOnly on memory append in readonly mode, got %v", err)
 	}
-	if _, err := h.mgr.CoworkerMemory(room.ID, "lead", "show", ""); err != nil {
+	if _, err := h.mgr.CoworkerMemoryOp(room.ID, "lead", CoworkerMemoryInput{Action: "show"}); err != nil {
 		t.Fatalf("expected memory show to succeed in readonly mode, got %v", err)
 	}
 }

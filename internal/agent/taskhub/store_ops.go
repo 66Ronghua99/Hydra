@@ -159,10 +159,6 @@ func (s *Store) UpsertCronCursor(ctx context.Context, c CronCursor) error {
 	return err
 }
 
-func (s *Store) RecoverInterruptedRuns(ctx context.Context) ([]TaskRun, error) {
-	return s.RecoverInterruptedRunsExcept(ctx, nil)
-}
-
 func (s *Store) RecoverInterruptedRunsExcept(ctx context.Context, keepRunIDs map[string]bool) ([]TaskRun, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

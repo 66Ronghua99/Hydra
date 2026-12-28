@@ -87,7 +87,6 @@ import {
 } from "./coworkers.js";
 
 const CACHE_IDB_NAME = "hydra_cache_v1";
-const LEGACY_CACHE_IDB_NAME = "actrls_cache_v1";
 const CACHE_IDB_STORE = "snapshots";
 const CACHE_IDB_KEY = "latest";
 
@@ -178,26 +177,13 @@ async function extractErrorText(resp: Response): Promise<string> {
   return trimmed || `HTTP ${resp.status} ${resp.statusText}`.trim();
 }
 
-async function hasCacheDB(dbName: string): Promise<boolean> {
-  if (typeof indexedDB === "undefined") return false;
-  if (typeof indexedDB.databases === "function") {
-    try {
-      const dbs = await indexedDB.databases();
-      return dbs.some((db) => db.name === dbName);
-    } catch {
-      // Fall back to direct open when databases() is unsupported or blocked.
-    }
-  }
-  return true;
-}
-
 // Reuse one long-lived IndexedDB handle per IDBFactory for the primary cache DB
 // so 30s fleet syncs avoid repeated open/close churn (WeakMap isolates test stubs).
 const sharedCacheDBs = new WeakMap<IDBFactory, Promise<IDBDatabase>>();
 
-function openCacheDB(dbName = CACHE_IDB_NAME): Promise<IDBDatabase> {
+function openCacheDB(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(dbName, 1);
+    const req = indexedDB.open(CACHE_IDB_NAME, 1);
     req.onupgradeneeded = () => {
       if (!req.result.objectStoreNames.contains(CACHE_IDB_STORE)) {
         req.result.createObjectStore(CACHE_IDB_STORE);
@@ -214,7 +200,7 @@ function getPersistentCacheDB(): Promise<IDBDatabase> {
   if (existing) {
     return existing;
   }
-  const opening = openCacheDB(CACHE_IDB_NAME)
+  const opening = openCacheDB()
     .then((db) => {
       const evict = () => {
         if (sharedCacheDBs.get(factory) === opening) {
@@ -242,34 +228,26 @@ function getPersistentCacheDB(): Promise<IDBDatabase> {
   return opening;
 }
 
-async function withCacheDB<T>(dbName: string, fn: (db: IDBDatabase) => Promise<T>): Promise<T> {
-  if (dbName === CACHE_IDB_NAME) {
-    const factory = indexedDB;
-    const db = await getPersistentCacheDB();
-    try {
-      return await fn(db);
-    } catch (err) {
-      if (
-        err !== null &&
-        typeof err === "object" &&
-        "name" in err &&
-        (err as { name?: unknown }).name === "InvalidStateError"
-      ) {
-        sharedCacheDBs.delete(factory);
-      }
-      throw err;
-    }
-  }
-  const db = await openCacheDB(dbName);
+async function withCacheDB<T>(fn: (db: IDBDatabase) => Promise<T>): Promise<T> {
+  const factory = indexedDB;
+  const db = await getPersistentCacheDB();
   try {
     return await fn(db);
-  } finally {
-    db.close();
+  } catch (err) {
+    if (
+      err !== null &&
+      typeof err === "object" &&
+      "name" in err &&
+      (err as { name?: unknown }).name === "InvalidStateError"
+    ) {
+      sharedCacheDBs.delete(factory);
+    }
+    throw err;
   }
 }
 
-async function loadSnapshotFromDB(dbName: string): Promise<CachedSnapshot | null> {
-  return withCacheDB(dbName, async (db) => {
+async function loadSnapshotFromDB(): Promise<CachedSnapshot | null> {
+  return withCacheDB(async (db) => {
     if (!db.objectStoreNames.contains(CACHE_IDB_STORE)) {
       return null;
     }
@@ -282,8 +260,8 @@ async function loadSnapshotFromDB(dbName: string): Promise<CachedSnapshot | null
   });
 }
 
-async function saveSnapshotToDB(snapshot: CachedSnapshot, dbName: string): Promise<void> {
-  return withCacheDB(dbName, async (db) => {
+async function saveSnapshotToDB(snapshot: CachedSnapshot): Promise<void> {
+  return withCacheDB(async (db) => {
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(CACHE_IDB_STORE, "readwrite");
       tx.objectStore(CACHE_IDB_STORE).put(snapshot, CACHE_IDB_KEY);
@@ -294,8 +272,8 @@ async function saveSnapshotToDB(snapshot: CachedSnapshot, dbName: string): Promi
   });
 }
 
-async function clearSnapshotFromDB(dbName: string): Promise<void> {
-  return withCacheDB(dbName, async (db) => {
+async function clearSnapshotFromDB(): Promise<void> {
+  return withCacheDB(async (db) => {
     if (!db.objectStoreNames.contains(CACHE_IDB_STORE)) {
       return;
     }
@@ -1197,47 +1175,16 @@ export class HydraClient {
 
   async loadCachedSnapshot(): Promise<CachedSnapshot | null> {
     if (typeof indexedDB === "undefined") return null;
-    const current = await loadSnapshotFromDB(CACHE_IDB_NAME);
-    if (current) {
-      return current;
-    }
-    if (!(await hasCacheDB(LEGACY_CACHE_IDB_NAME))) {
-      return null;
-    }
-    const legacy = await loadSnapshotFromDB(LEGACY_CACHE_IDB_NAME);
-    if (!legacy) {
-      return null;
-    }
-    try {
-      await saveSnapshotToDB(legacy, CACHE_IDB_NAME);
-      try {
-        await clearSnapshotFromDB(LEGACY_CACHE_IDB_NAME);
-      } catch {
-        // Ignore legacy cleanup error once migrated to hydra_cache_v1.
-      }
-    } catch {
-      // Keep legacy cache intact if migration write fails; still return cached snapshot.
-    }
-    return legacy;
+    return loadSnapshotFromDB();
   }
 
   async saveCachedSnapshot(snapshot: CachedSnapshot): Promise<void> {
     if (typeof indexedDB === "undefined") return;
-    await saveSnapshotToDB(snapshot, CACHE_IDB_NAME);
-    if (await hasCacheDB(LEGACY_CACHE_IDB_NAME)) {
-      try {
-        await clearSnapshotFromDB(LEGACY_CACHE_IDB_NAME);
-      } catch {
-        // Ignore legacy cache cleanup error after saving to hydra_cache_v1.
-      }
-    }
+    await saveSnapshotToDB(snapshot);
   }
 
   async clearCachedSnapshot(): Promise<void> {
     if (typeof indexedDB === "undefined") return;
-    await clearSnapshotFromDB(CACHE_IDB_NAME);
-    if (await hasCacheDB(LEGACY_CACHE_IDB_NAME)) {
-      await clearSnapshotFromDB(LEGACY_CACHE_IDB_NAME);
-    }
+    await clearSnapshotFromDB();
   }
 }
