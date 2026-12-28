@@ -323,7 +323,7 @@ describe("SessionChatComposerDock", () => {
     expect(disabledSubmitBtn.props.disabled).toBe(true);
   });
 
-  it("uses native <label htmlFor> + sr-only file input with unique useId() per instance on same machineId", () => {
+  it("renders direct overlay <input type=file accept=image/*> inside desktop toolbar without DOM id/htmlFor coupling across keep-alive instances", () => {
     const html = renderToStaticMarkup(
       <>
         <SessionChatComposerDock {...makeProps({ machineId: "m-1" })} />
@@ -331,24 +331,25 @@ describe("SessionChatComposerDock", () => {
       </>
     );
 
-    const inputIds = Array.from(
-      html.matchAll(
-        /<input[^>]*id="(hydra-session-image-input-[^"]+)"[^>]*accept="image\/\*"[^>]*class="sr-only"/g
-      ),
-      (m) => m[1]
+    const directContainers = Array.from(
+      html.matchAll(/<div[^>]*data-testid="session-attach-image-btn"[^>]*>/g)
     );
-    const labelFors = Array.from(
-      html.matchAll(/<label[^>]*for="(hydra-session-image-input-[^"]+)"[^>]*aria-label="Attach image"/g),
-      (m) => m[1]
+    const directInputs = Array.from(
+      html.matchAll(
+        /<input[^>]*type="file"[^>]*data-testid="session-image-input"[^>]*accept="image\/\*"[^>]*multiple=""[^>]*aria-label="Attach image"[^>]*>/g
+      )
     );
 
-    expect(inputIds).toHaveLength(2);
-    expect(labelFors).toHaveLength(2);
-    expect(inputIds[0]).toBe(labelFors[0]);
-    expect(inputIds[1]).toBe(labelFors[1]);
-    // Two mounted keep-alive sessions on the same machine MUST NOT collide on DOM id
-    expect(inputIds[0]).not.toBe(inputIds[1]);
-    expect(html).not.toMatch(/<input[^>]*id="hydra-session-image-input-[^"]*"[^>]*class="hidden"/);
+    expect(directContainers).toHaveLength(2);
+    expect(directInputs).toHaveLength(2);
+    // Tooltip forwards data-tooltip onto the DirectImageFileInput container cleanly.
+    expect(html).toContain('data-tooltip="Attach image (0/4)"');
+    expect(html).toContain("absolute inset-0 z-10 h-full w-full opacity-0");
+    // No cross-layer htmlFor or hidden/sr-only/aria-hidden file inputs across instances.
+    expect(html).not.toMatch(/<input[^>]*data-testid="session-image-input"[^>]*sr-only/);
+    expect(html).not.toMatch(/<input[^>]*data-testid="session-image-input"[^>]*aria-hidden="true"/);
+    expect(html).not.toMatch(/<input[^>]*data-testid="session-image-input"[^>]*class="hidden"/);
+    expect(html).not.toContain("hydra-session-image-input-");
   });
 
   it("renders mobile compact + button (40x40), blurs textarea on + tap, and uses direct overlay <input type=file accept=image/*> inside MobileBottomSheet", () => {

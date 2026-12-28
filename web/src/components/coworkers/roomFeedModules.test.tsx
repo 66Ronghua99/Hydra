@@ -469,6 +469,8 @@ describe("RoomFeed stateless presentational subcomponents", () => {
     expect(noWsHtml).toContain('data-testid="feed-attach-image-btn"');
     expect(noWsHtml).toContain('data-testid="feed-image-input"');
     expect(noWsHtml).toContain('accept="image/*"');
+    expect(noWsHtml).toContain("absolute inset-0 z-10 h-full w-full opacity-0");
+    expect(noWsHtml).not.toMatch(/<input[^>]*data-testid="feed-image-input"[^>]*aria-hidden="true"/);
     expect(noWsHtml).toContain('data-testid="feed-attach-file-btn"');
     expect(noWsHtml).toMatch(
       /<button[^>]*data-testid="feed-attach-file-btn"[^>]*disabled=""|<button[^>]*disabled=""[^>]*data-testid="feed-attach-file-btn"/

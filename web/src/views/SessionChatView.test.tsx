@@ -665,7 +665,7 @@ describe("SessionChatView composer textarea sizing and scrollbar containment", (
 
   it("gates composer attachment buttons on customSendSupportsAttachments and session.project_path", () => {
     const isButtonDisabled = (html: string, ariaLabel: string): boolean => {
-      const re = new RegExp(`<(?:button|label)\\b[^>]*aria-label="${ariaLabel}"[^>]*>`);
+      const re = new RegExp(`<(?:button|input)\\b[^>]*aria-label="${ariaLabel}"[^>]*>`);
       const match = html.match(re);
       expect(match).not.toBeNull();
       return /\b(?:disabled=""|aria-disabled="true")/.test(match![0]);

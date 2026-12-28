@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useId, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AtSign,
   ImagePlus,
@@ -15,6 +15,7 @@ import type {
   WorkroomSummary,
 } from "@hydra/protocol";
 import { ComposerAttachmentBar } from "../ComposerAttachmentBar.js";
+import { DirectImageFileInput } from "../DirectImageFileInput.js";
 import { useMobileKeyboard } from "../mobile/useMobileKeyboard.js";
 import { FeedFilePickerPopover } from "./FeedFilePickerPopover.js";
 import {
@@ -30,7 +31,6 @@ import {
 } from "./workroomOrgHelpers.js";
 import type { ChatComposerKeyboardHandlers } from "../../utils/composerKeyboard.js";
 import {
-  IMAGE_FILE_INPUT_ACCEPT,
   MAX_PROMPT_FILES,
   MAX_PROMPT_IMAGES,
   isSelectableImageFile,
@@ -162,7 +162,6 @@ export function RoomFeedComposer({
   onDropNonImageError,
   onSend,
 }: RoomFeedComposerProps) {
-  const imageInputId = `hydra-feed-image-input-${useId()}`;
   const { isKeyboardOpen } = useMobileKeyboard();
   const [recipientSheetOpen, setRecipientSheetOpen] = useState(false);
   const [recipientQuery, setRecipientQuery] = useState("");
@@ -465,29 +464,6 @@ export function RoomFeedComposer({
         onRemoveFile={onRemoveAttachedFile ?? NOOP}
       />
 
-      {/* Desktop hidden file input paired with toolbar <label htmlFor>; mobile uses DirectImageFileInput inside MobileBottomSheet */}
-      {!isMobile && (
-        <input
-          id={imageInputId}
-          ref={imageInputRef}
-          type="file"
-          data-testid="feed-image-input"
-          accept={IMAGE_FILE_INPUT_ACCEPT}
-          multiple
-          disabled={imageAttachDisabled}
-          aria-hidden="true"
-          tabIndex={-1}
-          className="sr-only"
-          onChange={(e) => {
-            const picked = e.target.files ? Array.from(e.target.files) : [];
-            e.target.value = "";
-            if (picked.length > 0) {
-              onAddImageFiles?.(picked);
-            }
-          }}
-        />
-      )}
-
       {/* Input & Send */}
       <div className="relative flex items-end gap-1.5 sm:gap-2">
         {mentionPopoverOpen && mentionMenu && (
@@ -532,38 +508,33 @@ export function RoomFeedComposer({
           </button>
         ) : (
           <>
-            <label
-              htmlFor={imageAttachDisabled ? undefined : imageInputId}
-              role="button"
-              tabIndex={imageAttachDisabled ? -1 : 0}
-              data-testid="feed-attach-image-btn"
-              aria-disabled={imageAttachDisabled || undefined}
+            <DirectImageFileInput
+              disabled={imageAttachDisabled}
+              ariaLabel={t("chat.view.attachImageAria")}
               title={t("chat.view.attachImageCount", {
                 count: attachedImages.length,
                 max: MAX_PROMPT_IMAGES,
               })}
-              aria-label={t("chat.view.attachImageAria")}
-              onClick={(e) => {
-                if (imageAttachDisabled) e.preventDefault();
-              }}
-              onKeyDown={(e) => {
-                if (!imageAttachDisabled && (e.key === "Enter" || e.key === " ")) {
-                  e.preventDefault();
-                  imageInputRef?.current?.click();
-                }
-              }}
+              containerTestId="feed-attach-image-btn"
+              inputTestId="feed-image-input"
+              inputRef={imageInputRef}
+              onFilesSelected={(files) => onAddImageFiles?.(files)}
               className={`h-9 w-8 sm:w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface-subtle text-fg-muted transition ${
                 imageAttachDisabled
                   ? "opacity-40 cursor-not-allowed"
-                  : "cursor-pointer hover:bg-hover hover:text-fg"
+                  : "hover:bg-hover active:bg-active hover:text-fg"
               }`}
             >
-              {processingImages ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
-                <ImagePlus className="h-4 w-4" />
+              {({ pickerPending }) => (
+                <span className="pointer-events-none inline-flex items-center justify-center">
+                  {pickerPending || processingImages ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <ImagePlus className="h-4 w-4" />
+                  )}
+                </span>
               )}
-            </label>
+            </DirectImageFileInput>
 
             <button
               type="button"

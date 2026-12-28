@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   ArrowUp,
   AtSign,
@@ -43,7 +43,6 @@ import { useTranslation } from "../../i18n/index.js";
 import type { useChatComposerKeyboard } from "../../utils/composerKeyboard.js";
 import type { ActiveFileMention } from "../../utils/fileMention.js";
 import {
-  IMAGE_FILE_INPUT_ACCEPT,
   MAX_PROMPT_FILES,
   MAX_PROMPT_IMAGES,
   isSelectableImageFile,
@@ -56,14 +55,6 @@ import type {
 } from "../../utils/promptQueue.js";
 import type { ActiveSlashTrigger } from "../../utils/slashCommand.js";
 import type { computeStallState } from "../../utils/stallDetection.js";
-
-function useSafeSessionImageInputId(): string {
-  try {
-    return `hydra-session-image-input-${useId()}`;
-  } catch {
-    return "hydra-session-image-input-fallback";
-  }
-}
 
 function useSafeCompactMobile(): boolean {
   try {
@@ -302,7 +293,6 @@ export function SessionChatComposerDock({
 }: SessionChatComposerDockProps) {
   const { t } = useTranslation();
 
-  const imageInputId = useSafeSessionImageInputId();
   const detectedCompactMobile = useSafeCompactMobile();
   const isMobile = forceMobile ?? detectedCompactMobile;
   const { isKeyboardOpen } = useSafeMobileKeyboard();
@@ -543,28 +533,6 @@ export function SessionChatComposerDock({
           onRemoveFile={onRemoveFile}
         />
 
-        {!isMobile && (
-          <input
-            id={imageInputId}
-            data-testid="session-image-input"
-            ref={imageInputRef}
-            type="file"
-            accept={IMAGE_FILE_INPUT_ACCEPT}
-            multiple
-            disabled={imageAttachDisabled}
-            aria-hidden="true"
-            tabIndex={-1}
-            className="sr-only"
-            onChange={(e) => {
-              const picked = e.target.files ? Array.from(e.target.files) : [];
-              e.target.value = "";
-              if (picked.length > 0) {
-                onAddImageFiles(picked);
-              }
-            }}
-          />
-        )}
-
         <div className="relative flex items-end gap-1.5">
           {activeSlash && supportsSlashCommands && (
             <SlashCommandPopover
@@ -643,33 +611,29 @@ export function SessionChatComposerDock({
                 }
                 side="top"
               >
-                <label
-                  htmlFor={imageAttachDisabled ? undefined : imageInputId}
-                  role="button"
-                  tabIndex={imageAttachDisabled ? -1 : 0}
-                  aria-disabled={imageAttachDisabled || undefined}
-                  aria-label={t("chat.view.attachImageAria")}
-                  onClick={(e) => {
-                    if (imageAttachDisabled) e.preventDefault();
-                  }}
-                  onKeyDown={(e) => {
-                    if (!imageAttachDisabled && (e.key === "Enter" || e.key === " ")) {
-                      e.preventDefault();
-                      imageInputRef.current?.click();
-                    }
-                  }}
+                <DirectImageFileInput
+                  disabled={imageAttachDisabled}
+                  ariaLabel={t("chat.view.attachImageAria")}
+                  containerTestId="session-attach-image-btn"
+                  inputTestId="session-image-input"
+                  inputRef={imageInputRef}
+                  onFilesSelected={onAddImageFiles}
                   className={`h-11 w-8 sm:w-9 shrink-0 inline-flex items-center justify-center rounded-xl border border-line bg-surface text-fg-muted transition ${
                     imageAttachDisabled
                       ? "opacity-40 cursor-not-allowed"
-                      : "cursor-pointer hover:bg-hover hover:text-fg"
+                      : "hover:bg-hover active:bg-active hover:text-fg"
                   }`}
                 >
-                  {processingImages ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <ImagePlus className="h-4 w-4" />
+                  {({ pickerPending }) => (
+                    <span className="pointer-events-none inline-flex items-center justify-center">
+                      {pickerPending || processingImages ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <ImagePlus className="h-4 w-4" />
+                      )}
+                    </span>
                   )}
-                </label>
+                </DirectImageFileInput>
               </Tooltip>
               <Tooltip
                 content={

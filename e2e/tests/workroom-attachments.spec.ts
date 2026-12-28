@@ -162,13 +162,31 @@ test.describe("Workroom Image & @file Attachments End-to-End", () => {
     await expect(rightRail.getByTestId("rail-member-att-lead")).toBeVisible();
 
     // =========================================================================
-    // CASE A: Room Feed real PNG + @file picker + viewer + fake-acp + SQLite + reload
+    // CASE A: Room Feed real PNG (direct overlay button click + reentry guard) + @file picker + viewer + fake-acp + SQLite + reload
     // =========================================================================
-    await page.getByTestId("feed-image-input").setInputFiles({
-      name: "probe.png",
-      mimeType: "image/png",
-      buffer: TINY_PNG_BYTES,
-    });
+    const feedAttachBtn = page.getByTestId("feed-attach-image-btn");
+    await expect(feedAttachBtn).toBeVisible();
+    let desktopChooserCount = 0;
+    const countDesktopChooser = () => {
+      desktopChooserCount += 1;
+    };
+    page.on("filechooser", countDesktopChooser);
+    try {
+      const [desktopChooser] = await Promise.all([
+        page.waitForEvent("filechooser", { timeout: 5_000 }),
+        feedAttachBtn.click(),
+      ]);
+      // Rapid second click while chooser is open MUST be blocked by reentry guard.
+      await feedAttachBtn.click();
+      await desktopChooser.setFiles({
+        name: "probe.png",
+        mimeType: "image/png",
+        buffer: TINY_PNG_BYTES,
+      });
+      expect(desktopChooserCount).toBe(1);
+    } finally {
+      page.off("filechooser", countDesktopChooser);
+    }
     await expect(page.getByText("probe.png").first()).toBeVisible();
 
     // Open Feed @file picker, confirm secret .env is hidden, then pick hello-att.ts.

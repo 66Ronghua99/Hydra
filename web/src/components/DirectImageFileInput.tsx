@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { forwardRef, useCallback, useEffect, useRef, useState } from "react";
 import { IMAGE_FILE_INPUT_ACCEPT } from "../utils/imageAttachment.js";
 
 const FOCUS_RECOVERY_DELAY_MS = 400;
@@ -173,7 +173,8 @@ export function createFilePickerReentryController(
   };
 }
 
-export interface DirectImageFileInputProps {
+export interface DirectImageFileInputProps
+  extends Omit<React.HTMLAttributes<HTMLDivElement>, "children" | "onChange"> {
   disabled: boolean;
   ariaLabel: string;
   title?: string;
@@ -190,99 +191,110 @@ export interface DirectImageFileInputProps {
  *
  * Eliminates cross-layer `<label htmlFor>` -> remote `sr-only`/`aria-hidden` forwarding
  * that drops touch activation or queues delayed/duplicate system photo pickers on mobile
- * browsers (Android Chromium/WebView & iOS Safari).
+ * and older tablet Chromium/WebView/Safari browsers (both portrait sheets and landscape
+ * desktop-width toolbars).
  *
  * Important invariants:
- * - Never sets `aria-hidden="true"` or `display: none` or `sr-only` on the input.
+ * - Never sets `aria-hidden="true"`, `display: none`, or `sr-only` on the input.
  * - Never sets `input.disabled = true` while `pickerPending` (would cause browsers to drop
  *   the pending `change` event when the OS gallery returns); blocks re-entrant taps via
  *   `e.preventDefault()` instead.
  * - Snapshots `Array.from(e.target.files)` before resetting `e.target.value = ""`.
+ * - Forwards `ref` and container pointer/focus/ARIA props cleanly so `<Tooltip>` wraps it
+ *   without interfering with direct `<input type="file">` clicks or keyboard accessibility.
  */
-export function DirectImageFileInput({
-  disabled,
-  ariaLabel,
-  title,
-  containerTestId,
-  inputTestId,
-  inputRef,
-  className = "",
-  onFilesSelected,
-  children,
-}: DirectImageFileInputProps) {
-  const [pickerPending, setPickerPending] = useState(false);
-  const controllerRef = useRef<FilePickerReentryController | null>(null);
-  if (!controllerRef.current) {
-    controllerRef.current = createFilePickerReentryController(setPickerPending);
-  }
-
-  useEffect(() => {
-    const controller = controllerRef.current;
-    return () => {
-      controller?.dispose();
-    };
-  }, []);
-
-  useEffect(() => {
-    if (disabled) {
-      controllerRef.current?.complete();
+export const DirectImageFileInput = forwardRef<HTMLDivElement, DirectImageFileInputProps>(
+  function DirectImageFileInput(
+    {
+      disabled,
+      ariaLabel,
+      title,
+      containerTestId,
+      inputTestId,
+      inputRef,
+      className = "",
+      onFilesSelected,
+      children,
+      ...containerRest
+    },
+    ref
+  ) {
+    const [pickerPending, setPickerPending] = useState(false);
+    const controllerRef = useRef<FilePickerReentryController | null>(null);
+    if (!controllerRef.current) {
+      controllerRef.current = createFilePickerReentryController(setPickerPending);
     }
-  }, [disabled]);
 
-  const handleClick = useCallback(
-    (e: React.MouseEvent<HTMLInputElement>) => {
+    useEffect(() => {
+      const controller = controllerRef.current;
+      return () => {
+        controller?.dispose();
+      };
+    }, []);
+
+    useEffect(() => {
       if (disabled) {
-        e.preventDefault();
-        return;
+        controllerRef.current?.complete();
       }
-      const allowed = controllerRef.current?.tryBegin(e.currentTarget) ?? true;
-      if (!allowed) {
-        e.preventDefault();
-      }
-    },
-    [disabled]
-  );
+    }, [disabled]);
 
-  const handleChange = useCallback(
-    (e: React.ChangeEvent<HTMLInputElement>) => {
-      controllerRef.current?.complete();
-      const picked = e.target.files ? Array.from(e.target.files) : [];
-      e.target.value = "";
-      if (picked.length > 0) {
-        onFilesSelected(picked);
-      }
-    },
-    [onFilesSelected]
-  );
+    const handleClick = useCallback(
+      (e: React.MouseEvent<HTMLInputElement>) => {
+        if (disabled) {
+          e.preventDefault();
+          return;
+        }
+        const allowed = controllerRef.current?.tryBegin(e.currentTarget) ?? true;
+        if (!allowed) {
+          e.preventDefault();
+        }
+      },
+      [disabled]
+    );
 
-  return (
-    <div
-      data-testid={containerTestId}
-      aria-disabled={disabled || undefined}
-      aria-busy={pickerPending || undefined}
-      title={title}
-      className={`relative overflow-hidden focus-within:ring-2 focus-within:ring-accent-line ${className}`}
-    >
-      {children({ pickerPending })}
-      <input
-        ref={inputRef}
-        type="file"
-        data-testid={inputTestId}
-        accept={IMAGE_FILE_INPUT_ACCEPT}
-        multiple
-        disabled={disabled}
-        aria-label={ariaLabel}
+    const handleChange = useCallback(
+      (e: React.ChangeEvent<HTMLInputElement>) => {
+        controllerRef.current?.complete();
+        const picked = e.target.files ? Array.from(e.target.files) : [];
+        e.target.value = "";
+        if (picked.length > 0) {
+          onFilesSelected(picked);
+        }
+      },
+      [onFilesSelected]
+    );
+
+    return (
+      <div
+        ref={ref}
+        {...containerRest}
+        data-testid={containerTestId}
+        aria-disabled={disabled || undefined}
+        aria-busy={pickerPending || undefined}
         title={title}
-        onClick={handleClick}
-        onChange={handleChange}
-        className={`absolute inset-0 z-10 h-full w-full opacity-0 file:h-full file:w-full file:border-0 file:bg-transparent ${
-          disabled
-            ? "pointer-events-none cursor-not-allowed file:cursor-not-allowed"
-            : pickerPending
-              ? "cursor-wait file:cursor-wait"
-              : "cursor-pointer file:cursor-pointer"
-        }`}
-      />
-    </div>
-  );
-}
+        className={`relative overflow-hidden focus-within:ring-2 focus-within:ring-accent-line ${className}`}
+      >
+        {children({ pickerPending })}
+        <input
+          ref={inputRef}
+          type="file"
+          data-testid={inputTestId}
+          accept={IMAGE_FILE_INPUT_ACCEPT}
+          multiple
+          disabled={disabled}
+          aria-label={ariaLabel}
+          title={title}
+          onClick={handleClick}
+          onChange={handleChange}
+          className={`absolute inset-0 z-10 h-full w-full opacity-0 text-transparent file:h-full file:w-full file:border-0 file:bg-transparent ${
+            disabled
+              ? "pointer-events-none cursor-not-allowed file:cursor-not-allowed"
+              : pickerPending
+                ? "cursor-wait file:cursor-wait"
+                : "cursor-pointer file:cursor-pointer"
+          }`}
+        />
+      </div>
+    );
+  }
+);

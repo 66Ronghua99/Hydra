@@ -216,7 +216,7 @@ describe("Mobile Workroom Composer & Direct Overlay Image Picker", () => {
     expect(html).not.toMatch(/<label[^>]*data-testid="mobile-attach-image-label"/);
   });
 
-  it("renders desktop RoomFeedComposer with native <label htmlFor> + sr-only input accepting image/*", () => {
+  it("renders desktop RoomFeedComposer with direct overlay <input type=file accept=image/*> inside feed-attach-image-btn (no sr-only or htmlFor)", () => {
     const room = makeTenMemberWorkroom();
     const feedDesktopHtml = renderToStaticMarkup(
       <RoomFeedComposer
@@ -240,15 +240,16 @@ describe("Mobile Workroom Composer & Direct Overlay Image Picker", () => {
         onSend={vi.fn()}
       />
     );
-    const labelMatch = feedDesktopHtml.match(
-      /<label[^>]*for="(hydra-feed-image-input-[^"]+)"[^>]*data-testid="feed-attach-image-btn"/
+    expect(feedDesktopHtml).toContain('data-testid="feed-attach-image-btn"');
+    expect(feedDesktopHtml).toMatch(
+      /<input[^>]*type="file"[^>]*data-testid="feed-image-input"[^>]*accept="image\/\*"[^>]*multiple=""/
     );
-    const inputMatch = feedDesktopHtml.match(
-      /<input[^>]*id="(hydra-feed-image-input-[^"]+)"[^>]*accept="image\/\*"[^>]*class="sr-only"/
+    expect(feedDesktopHtml).toContain("absolute inset-0 z-10 h-full w-full opacity-0");
+    expect(feedDesktopHtml).not.toMatch(/<input[^>]*data-testid="feed-image-input"[^>]*sr-only/);
+    expect(feedDesktopHtml).not.toMatch(
+      /<input[^>]*data-testid="feed-image-input"[^>]*aria-hidden="true"/
     );
-    expect(labelMatch).not.toBeNull();
-    expect(inputMatch).not.toBeNull();
-    expect(labelMatch![1]).toBe(inputMatch![1]);
+    expect(feedDesktopHtml).not.toMatch(/<label[^>]*data-testid="feed-attach-image-btn"/);
   });
 
   it("renders RoomFeedBanners as compact single-row (h-10 max-h-11) on mobile", () => {
