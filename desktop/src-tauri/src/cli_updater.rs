@@ -39,7 +39,11 @@ pub struct CodingCliUpdateItem {
     pub check_status: String, // "ok" | "unsupported" | "error" | "unchecked"
     pub checked_at: Option<i64>,
     pub check_error: Option<String>,
-    pub install_strategy: String, // "auto_package" | "guided_copy"
+    pub install_strategy: String, // "auto_package" | "auto_native" | "guided_copy"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadowed_warning: Option<String>,
     pub package_manager: Option<String>,
     pub install_command_preview: Option<String>,
     pub guided_command: Option<String>,

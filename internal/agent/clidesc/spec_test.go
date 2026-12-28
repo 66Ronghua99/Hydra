@@ -82,7 +82,7 @@ func TestSupportedCLISpecsRegistryConsistency(t *testing.T) {
 	wantUpstream := map[string][2]string{
 		"codex":     {"npm", "@openai/codex"},
 		"omp":       {"npm", "@oh-my-pi/pi-coding-agent"},
-		"kimi-code": {"pypi", "kimi-cli"},
+		"kimi-code": {"", ""},
 		"agy":       {"", ""},
 		"opencode":  {"npm", "@opencode/cli"},
 		"qwen-code": {"npm", "@qwen-code/qwen-code"},
@@ -103,7 +103,7 @@ func TestSupportedCLISpecsRegistryConsistency(t *testing.T) {
 	if !kimiSpec.RequiresGitBashOnWindows || !reflect.DeepEqual(kimiSpec.ExtraWinHomeSubdirs, []string{".kimi-code/bin"}) {
 		t.Fatalf("unexpected kimi-code windows metadata: %+v", kimiSpec)
 	}
-	if kimiSpec.InstallRecipe.Tool != "uv" || !reflect.DeepEqual(kimiSpec.InstallRecipe.Args, []string{"tool", "install", "--upgrade", "kimi-cli"}) {
+	if kimiSpec.InstallRecipe.Tool != "" || !strings.Contains(kimiSpec.InstallRecipe.GuidedUnixCommand, "code.kimi.com/kimi-code/install.sh") {
 		t.Fatalf("unexpected kimi-code install recipe: %+v", kimiSpec.InstallRecipe)
 	}
 	qwenSpec, _ := LookupSpec("qwen-code")
@@ -119,16 +119,22 @@ func TestSupportedCLISpecsRegistryConsistency(t *testing.T) {
 		t.Fatalf("unexpected opencode extra win subdirs: %v", opencodeSpec.ExtraWinHomeSubdirs)
 	}
 	claudeSpec, _ := LookupSpec("claude")
-	if !reflect.DeepEqual(claudeSpec.ExtraWinHomeSubdirs, []string{".local/bin"}) {
-		t.Fatalf("unexpected claude extra win subdirs: %v", claudeSpec.ExtraWinHomeSubdirs)
+	if !reflect.DeepEqual(claudeSpec.ExtraWinHomeSubdirs, []string{".local/bin"}) || !reflect.DeepEqual(claudeSpec.InstallRecipe.SelfUpdateArgs, []string{"update"}) {
+		t.Fatalf("unexpected claude spec metadata: %+v", claudeSpec)
+	}
+	ompSpec, _ := LookupSpec("omp")
+	if !reflect.DeepEqual(ompSpec.InstallRecipe.SelfUpdateArgs, []string{"update"}) {
+		t.Fatalf("unexpected omp self-update args: %+v", ompSpec.InstallRecipe.SelfUpdateArgs)
 	}
 
 	// Mutating returned slices must never mutate the global registry.
 	kimiSpec.ExtraWinHomeSubdirs[0] = "mutated"
-	kimiSpec.InstallRecipe.Args[0] = "mutated"
+	claudeSpec.InstallRecipe.Args[0] = "mutated"
+	claudeSpec.InstallRecipe.SelfUpdateArgs[0] = "mutated"
 	freshKimi, _ := LookupSpec("kimi-code")
-	if freshKimi.ExtraWinHomeSubdirs[0] != ".kimi-code/bin" || freshKimi.InstallRecipe.Args[0] != "tool" {
-		t.Fatalf("cloneCLISpec leaked mutable slices: %+v", freshKimi)
+	freshClaude, _ := LookupSpec("claude")
+	if freshKimi.ExtraWinHomeSubdirs[0] != ".kimi-code/bin" || freshClaude.InstallRecipe.Args[0] != "install" || freshClaude.InstallRecipe.SelfUpdateArgs[0] != "update" {
+		t.Fatalf("cloneCLISpec leaked mutable slices: kimi=%+v claude=%+v", freshKimi, freshClaude)
 	}
 }
 

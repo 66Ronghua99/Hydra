@@ -284,8 +284,8 @@ func TestGetMachineCLIStatusProbesVersionsCacheProxyRedactionAndStrategies(t *te
 	if byCLI["codex"].Version != "codex-cli 0.42.0" || byCLI["codex"].ResolvedPath != codexPath || byCLI["codex"].InstallStrategy != "auto_package" || !byCLI["codex"].Enabled {
 		t.Fatalf("unexpected codex status: %+v", byCLI["codex"])
 	}
-	if byCLI["kimi-code"].InstallStrategy != "auto_package" || byCLI["kimi-code"].PackageManager != "uv" {
-		t.Fatalf("expected kimi-code auto_package via uv, got %+v", byCLI["kimi-code"])
+	if byCLI["kimi-code"].InstallStrategy != "guided_copy" || !strings.Contains(byCLI["kimi-code"].GuidedCommand, "code.kimi.com/kimi-code/install.sh") {
+		t.Fatalf("expected kimi-code guided_copy official installer, got %+v", byCLI["kimi-code"])
 	}
 	if byCLI["agy"].InstallStrategy != "guided_copy" {
 		t.Fatalf("expected agy always guided_copy, got %+v", byCLI["agy"])
@@ -308,7 +308,7 @@ func TestGetMachineCLIStatusProbesVersionsCacheProxyRedactionAndStrategies(t *te
 		t.Fatalf("expected 15s cache hit (probeCount=1), got %d", probeCount)
 	}
 
-	// Refresh=true bypasses cache and reflects missing uv -> kimi-code falls back to guided_copy.
+	// Refresh=true bypasses cache; kimi-code remains guided_copy regardless of uv availability.
 	uvEnabled = false
 	resp2, rpcErr := cliMgr.GetStatus(context.Background(), protocol.GetMachineCLIStatusRequest{Refresh: true})
 	if rpcErr != nil {
@@ -319,8 +319,8 @@ func TestGetMachineCLIStatusProbesVersionsCacheProxyRedactionAndStrategies(t *te
 	}
 	for _, c := range resp2.CLIs {
 		if c.CLI == "kimi-code" {
-			if c.InstallStrategy != "guided_copy" || c.InstallPrereqMissing != "uv" {
-				t.Fatalf("expected kimi-code guided_copy when uv missing, got %+v", c)
+			if c.InstallStrategy != "guided_copy" {
+				t.Fatalf("expected kimi-code guided_copy, got %+v", c)
 			}
 		}
 	}
@@ -469,26 +469,18 @@ echo "installed kimi-cli"
 		t.Fatalf("expected streaming + terminal machine.cli_install_updated events, got count=%d last=%+v", evCount, lastEv)
 	}
 
-	// Verify kimi-code invokes uv with exact hardcoded args.
+	// Verify kimi-code (official native installer only) fails closed with ERR_NOT_SUPPORTED.
 	useProxyFalse := false
 	uvEnv := signUpdateEnvelope(t, ownerPriv, "m-p2-test", protocol.ActionInstallMachineCLI, "inst-kimi-1", protocol.InstallMachineCLIPayload{
 		CLI:             "kimi-code",
 		Action:          "update",
 		UseMachineProxy: &useProxyFalse,
 	})
-	uvRaw, rpcErr := tc.dispatch(context.Background(), protocol.ActionInstallMachineCLI, uvEnv)
-	if rpcErr != nil {
-		t.Fatalf("install_machine_cli kimi-code failed: %+v", rpcErr)
+	_, rpcErr = tc.dispatch(context.Background(), protocol.ActionInstallMachineCLI, uvEnv)
+	if rpcErr == nil || rpcErr.Code != protocol.ErrNotSupported {
+		t.Fatalf("expected ERR_NOT_SUPPORTED for guided-only kimi-code, got %+v", rpcErr)
 	}
-	uvJob := uvRaw.(*protocol.InstallMachineCLIResponse).Job
-	waitForCLIInstallStatus(t, cliMgr, uvJob.JobID, "succeeded", 10*time.Second)
-	gotUVArgs, err := os.ReadFile(uvArgsFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.TrimSpace(string(gotUVArgs)) != "tool\ninstall\n--upgrade\nkimi-cli" {
-		t.Fatalf("unexpected uv args: %q", string(gotUVArgs))
-	}
+	_ = uvArgsFile
 }
 
 func TestInstallMachineCLIConcurrencyConflictCancelAndReadOnlyCancel(t *testing.T) {

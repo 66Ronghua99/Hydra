@@ -32,8 +32,10 @@ type MachineCLIItemStatus struct {
 	AutoResolvedPath       string `json:"auto_resolved_path,omitempty"`
 	NeedsBinaryPathPin     bool   `json:"needs_binary_path_pin,omitempty"`
 	Version                string `json:"version,omitempty"`
-	InstallStrategy        string `json:"install_strategy"`                 // "auto_package" | "guided_copy"
-	PackageManager         string `json:"package_manager,omitempty"`        // "npm" | "uv" | ""
+	InstallOrigin          string `json:"install_origin,omitempty"`         // "npm_global" | "uv_tool" | "native_self_update" | "native_installer" | "homebrew" | "pinned_custom" | "unknown"
+	ShadowedWarning        string `json:"shadowed_warning,omitempty"`       // non-empty when active binary shadows package-manager install target
+	InstallStrategy        string `json:"install_strategy"`                 // "auto_package" | "auto_native" | "guided_copy"
+	PackageManager         string `json:"package_manager,omitempty"`        // "npm" | "uv" | "native" | ""
 	InstallPrereqMissing   string `json:"install_prereq_missing,omitempty"` // "npm" | "uv"
 	InstallPrereqHint      string `json:"install_prereq_hint,omitempty"`
 	InstallPrereqDocsURL   string `json:"install_prereq_docs_url,omitempty"`

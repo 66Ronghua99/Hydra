@@ -378,7 +378,8 @@ func summarizeCLIUpdates(clis []protocol.MachineCLIItemStatus, cache *CLIUpdateC
 		}
 		if item.Installed && item.UpdateAvailable {
 			totalAvailable++
-			if item.InstallStrategy == "auto_package" && (item.UpdateBumpKind == "patch" || item.UpdateBumpKind == "minor") {
+			if (item.InstallStrategy == "auto_package" || item.InstallStrategy == "auto_native") &&
+				(item.UpdateBumpKind == "patch" || item.UpdateBumpKind == "minor") {
 				safeAvailable++
 			}
 		}

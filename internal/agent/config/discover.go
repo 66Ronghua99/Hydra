@@ -152,7 +152,7 @@ func DiscoverCLIBinaries(opts DiscoverCLIBinariesOptions) (*protocol.DiscoverCLI
 		scanDirs = append(scanDirs, collectTrustedScanDirs(goos, homeDir, pathEnv, envLookup)...)
 	}
 	scanDirs = append(scanDirs, opts.ExtraScanDirs...)
-	scanDirs = filterAndDedupeScanDirs(scanDirs, goos, tempDirs, testBinPrefixes, opts.FSPolicy)
+	scanDirs = filterAndDedupeScanDirs(scanDirs, homeDir, goos, tempDirs, testBinPrefixes, opts.FSPolicy)
 
 	items := make([]protocol.CLIBinaryDiscoveryItem, 0, len(targetCLIs))
 	for _, cli := range targetCLIs {
@@ -160,7 +160,7 @@ func DiscoverCLIBinaries(opts DiscoverCLIBinariesOptions) (*protocol.DiscoverCLI
 		if opts.ConfiguredPolicies != nil {
 			configuredPath = strings.TrimSpace(opts.ConfiguredPolicies[cli].BinaryPath)
 		}
-		item := discoverSingleCLI(cli, configuredPath, goos, scanDirs, tempDirs, testBinPrefixes, trustedStopRoots, opts.FSPolicy, isRunnable)
+		item := discoverSingleCLI(cli, configuredPath, homeDir, goos, scanDirs, tempDirs, testBinPrefixes, trustedStopRoots, opts.FSPolicy, isRunnable)
 		items = append(items, item)
 	}
 
@@ -295,12 +295,12 @@ func DiscoverPrereqBinary(tool string, opts DiscoverPrereqOptions) (string, bool
 		}
 	}
 	scanDirs = append(scanDirs, opts.ExtraScanDirs...)
-	scanDirs = filterAndDedupeScanDirs(scanDirs, goos, tempDirs, testBinPrefixes, opts.FSPolicy)
+	scanDirs = filterAndDedupeScanDirs(scanDirs, homeDir, goos, tempDirs, testBinPrefixes, opts.FSPolicy)
 
 	for _, sd := range scanDirs {
 		for _, binName := range allowedNames {
 			candPath := filepath.Join(sd.Dir, binName)
-			if _, ok := validateVettedBinary(candPath, allowedNames, goos, tempDirs, testBinPrefixes, trustedStopRoots, opts.FSPolicy, isRunnable); ok {
+			if _, ok := validateVettedBinary(candPath, allowedNames, homeDir, goos, tempDirs, testBinPrefixes, trustedStopRoots, opts.FSPolicy, isRunnable); ok {
 				return candPath, true
 			}
 		}
@@ -309,7 +309,7 @@ func DiscoverPrereqBinary(tool string, opts DiscoverPrereqOptions) (string, bool
 }
 
 func discoverSingleCLI(
-	cli, configuredPath, goos string,
+	cli, configuredPath, homeDir, goos string,
 	scanDirs []DiscoverScanDir,
 	tempDirs []string,
 	testBinPrefixes []string,
@@ -340,7 +340,7 @@ func discoverSingleCLI(
 				break
 			}
 			candPath := filepath.Join(sd.Dir, binName)
-			resolved, ok := validateVettedBinary(candPath, allowedNames, goos, tempDirs, testBinPrefixes, trustedStopRoots, policy, isRunnable)
+			resolved, ok := validateVettedBinary(candPath, allowedNames, homeDir, goos, tempDirs, testBinPrefixes, trustedStopRoots, policy, isRunnable)
 			if !ok {
 				continue
 			}
@@ -395,7 +395,7 @@ func discoverSingleCLI(
 
 	configuredValid := true
 	if configuredPath != "" {
-		configuredValid = validateConfiguredBinary(configuredPath, goos, tempDirs, testBinPrefixes, policy, isRunnable)
+		configuredValid = validateConfiguredBinary(configuredPath, homeDir, goos, tempDirs, testBinPrefixes, policy, isRunnable)
 	}
 
 	return protocol.CLIBinaryDiscoveryItem{
@@ -424,12 +424,14 @@ func validateCandidateBinary(
 	policy *fspolicy.Policy,
 	isRunnable func(string) bool,
 ) (string, bool) {
-	return validateVettedBinary(rawPath, allowedBinaryNamesForCLI(cli, goos), goos, tempDirs, nil, trustedStopRoots, policy, isRunnable)
+	homeDir, _ := os.UserHomeDir()
+	return validateVettedBinary(rawPath, allowedBinaryNamesForCLI(cli, goos), homeDir, goos, tempDirs, nil, trustedStopRoots, policy, isRunnable)
 }
 
 func validateVettedBinary(
 	rawPath string,
 	allowedNames []string,
+	homeDir string,
 	goos string,
 	tempDirs []string,
 	testBinPrefixes []string,
@@ -482,10 +484,7 @@ func validateVettedBinary(
 	if !inTestBinDir && (isUnderAnyPrefix(rawPath, tempDirs, goos) || isUnderAnyPrefix(resolved, tempDirs, goos)) {
 		return "", false
 	}
-	if fspolicy.IsSensitivePath(rawPath) || fspolicy.IsSensitivePath(resolved) {
-		return "", false
-	}
-	if policy != nil && (policy.IsHostHardDenied(rawPath) || policy.IsHostHardDenied(resolved)) {
+	if isBlockedBySensitivityOrPolicy(rawPath, resolved, homeDir, goos, policy) {
 		return "", false
 	}
 	if hasGitAncestor(filepath.Dir(rawPath), trustedStopRoots, goos) ||
@@ -496,7 +495,7 @@ func validateVettedBinary(
 }
 
 func validateConfiguredBinary(
-	rawPath, goos string,
+	rawPath, homeDir, goos string,
 	tempDirs []string,
 	testBinPrefixes []string,
 	policy *fspolicy.Policy,
@@ -532,10 +531,7 @@ func validateConfiguredBinary(
 	if !inTestBinDir && (isUnderAnyPrefix(rawPath, tempDirs, goos) || isUnderAnyPrefix(resolved, tempDirs, goos)) {
 		return false
 	}
-	if fspolicy.IsSensitivePath(rawPath) || fspolicy.IsSensitivePath(resolved) {
-		return false
-	}
-	if policy != nil && (policy.IsHostHardDenied(rawPath) || policy.IsHostHardDenied(resolved)) {
+	if isBlockedBySensitivityOrPolicy(rawPath, resolved, homeDir, goos, policy) {
 		return false
 	}
 	return true
@@ -601,6 +597,7 @@ func collectTrustedScanDirs(goos, homeDir, pathEnv string, envLookup func(string
 	add("/usr/bin", "usr_local", false)
 	if homeDir != "" {
 		add(filepath.Join(homeDir, ".local", "bin"), "local_bin", false)
+		add(filepath.Join(homeDir, ".kimi-code", "bin"), "local_bin", false)
 		add(filepath.Join(homeDir, ".opencode", "bin"), "local_bin", false)
 		add(filepath.Join(homeDir, ".npm-global", "bin"), "npm_global", false)
 		add(filepath.Join(homeDir, ".volta", "bin"), "volta", false)
@@ -689,7 +686,7 @@ func classifyDirSource(dir, homeDir, goos string, envLookup func(string) string)
 		if strings.Contains(lower, `\.cargo\`) {
 			return "cargo"
 		}
-		if strings.Contains(lower, `\.local\bin`) {
+		if strings.Contains(lower, `\.local\bin`) || strings.Contains(lower, `\.kimi-code\bin`) || strings.Contains(lower, `\.opencode\bin`) {
 			return "local_bin"
 		}
 		return "path"
@@ -714,7 +711,9 @@ func classifyDirSource(dir, homeDir, goos string, envLookup func(string) string)
 		return "cargo"
 	case homeDir != "" && strings.HasPrefix(clean, filepath.Join(homeDir, ".npm-global")):
 		return "npm_global"
-	case homeDir != "" && clean == filepath.Join(homeDir, ".local", "bin"):
+	case homeDir != "" && (clean == filepath.Join(homeDir, ".local", "bin") ||
+		clean == filepath.Join(homeDir, ".kimi-code", "bin") ||
+		clean == filepath.Join(homeDir, ".opencode", "bin")):
 		return "local_bin"
 	default:
 		return "path"
@@ -757,7 +756,7 @@ func resolveTestBinDirPrefixes(envLookup func(string) string, goos string, polic
 	return out
 }
 
-func filterAndDedupeScanDirs(dirs []DiscoverScanDir, goos string, tempDirs []string, testBinPrefixes []string, policy *fspolicy.Policy) []DiscoverScanDir {
+func filterAndDedupeScanDirs(dirs []DiscoverScanDir, homeDir, goos string, tempDirs []string, testBinPrefixes []string, policy *fspolicy.Policy) []DiscoverScanDir {
 	seen := make(map[string]struct{}, len(dirs))
 	out := make([]DiscoverScanDir, 0, len(dirs))
 	for _, sd := range dirs {
@@ -778,11 +777,10 @@ func filterAndDedupeScanDirs(dirs []DiscoverScanDir, goos string, tempDirs []str
 		if isUnderAnyPrefix(clean, tempDirs, goos) && !(len(testBinPrefixes) > 0 && isUnderAnyPrefix(clean, testBinPrefixes, goos)) {
 			continue
 		}
-		if fspolicy.IsSensitivePath(clean) {
-			continue
-		}
-		if policy != nil && policy.IsHostHardDenied(clean) {
-			continue
+		if !isAllowlistedOfficialCLIBinDir(clean, homeDir, goos, policy) {
+			if fspolicy.IsSensitivePath(clean) || (policy != nil && policy.IsHostHardDenied(clean)) {
+				continue
+			}
 		}
 		key := candidateDedupKey(clean, goos)
 		if _, dup := seen[key]; dup {
@@ -856,6 +854,8 @@ func buildTrustedPackageRoots(homeDir, goos string, envLookup func(string) strin
 				filepath.Join(homeDir, ".fnm"),
 				filepath.Join(homeDir, ".npm-global"),
 				filepath.Join(homeDir, ".local"),
+				filepath.Join(homeDir, ".kimi-code", "bin"),
+				filepath.Join(homeDir, ".opencode", "bin"),
 				filepath.Join(homeDir, ".volta"),
 				filepath.Join(homeDir, ".asdf"),
 				filepath.Join(homeDir, ".cargo"),

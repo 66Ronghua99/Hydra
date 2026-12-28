@@ -40,6 +40,17 @@ func (m *CLIInstallManager) probeAll(ctx context.Context, now time.Time) *cached
 		}
 	}
 
+	// Discover node once up front so every --version probe reuses its bin dir
+	// without repeatedly scanning PATH.
+	nodeDir := ""
+	if nodeBin, ok := m.discoverPrereqFn("node", config.DiscoverPrereqOptions{
+		GOOS:     m.goos,
+		HomeDir:  m.homeDir,
+		FSPolicy: policy,
+	}); ok && strings.TrimSpace(nodeBin) != "" {
+		nodeDir = filepath.Dir(nodeBin)
+	}
+
 	for _, tool := range prereqNames {
 		tool := tool
 		wg.Add(1)
@@ -54,7 +65,7 @@ func (m *CLIInstallManager) probeAll(ctx context.Context, now time.Time) *cached
 			if ok {
 				st.Path = binPath
 				if acquireProbeSlot() {
-					st.Version = m.probeBinaryVersion(ctx, binPath)
+					st.Version = m.probeBinaryVersionWithDirs(ctx, binPath, nodeDir)
 					<-probeSem
 				}
 			}
@@ -79,6 +90,7 @@ func (m *CLIInstallManager) probeAll(ctx context.Context, now time.Time) *cached
 	}
 
 	cliProbes := make([]cachedCLIItemProbe, len(supportedIDs))
+	baseEnv := m.baseEnv()
 	for i, cli := range supportedIDs {
 		i, cli := i, cli
 		disc := discByCLI[cli]
@@ -99,11 +111,28 @@ func (m *CLIInstallManager) probeAll(ctx context.Context, now time.Time) *cached
 					return
 				}
 				defer func() { <-probeSem }()
-				cliProbes[i].version = m.probeBinaryVersion(ctx, resolvedPath)
+				cliProbes[i].version = m.probeBinaryVersionWithDirs(ctx, resolvedPath, nodeDir)
 			}()
 		}
 	}
 	wg.Wait()
+
+	// Re-evaluate install origin once prereqs (including npm/uv) have finished probing.
+	for i := range cliProbes {
+		if cliProbes[i].resolvedPath == "" {
+			continue
+		}
+		spec, _ := clidesc.LookupSpec(cliProbes[i].cli)
+		cliProbes[i].installOrigin = detectInstallOrigin(
+			spec,
+			cliProbes[i].resolvedPath,
+			cliProbes[i].configuredBinaryPath,
+			prereqs,
+			baseEnv,
+			m.homeDir,
+			m.goos,
+		)
+	}
 
 	return &cachedCLIProbe{
 		prereqs:   prereqs,
@@ -167,9 +196,25 @@ func resolveBestCLIPath(disc protocol.CLIBinaryDiscoveryItem) (resolvedPath stri
 }
 
 func (m *CLIInstallManager) probeBinaryVersion(ctx context.Context, binPath string) string {
+	nodeDir := ""
+	if m.probeBinaryVersionFn == nil {
+		if nodeBin, ok := m.discoverPrereqFn("node", config.DiscoverPrereqOptions{
+			GOOS:     m.goos,
+			HomeDir:  m.homeDir,
+			FSPolicy: m.fsPolicy(),
+		}); ok && strings.TrimSpace(nodeBin) != "" {
+			nodeDir = filepath.Dir(nodeBin)
+		}
+	}
+	return m.probeBinaryVersionWithDirs(ctx, binPath, nodeDir)
+}
+
+func (m *CLIInstallManager) probeBinaryVersionWithDirs(ctx context.Context, binPath string, extraDirs ...string) string {
 	probeFn := m.probeBinaryVersionFn
 	if probeFn == nil {
-		probeFn = m.probeBinaryVersionWithErr
+		probeFn = func(pCtx context.Context, pBin string) (string, error) {
+			return m.probeBinaryVersionWithErrDirs(pCtx, pBin, extraDirs...)
+		}
 	}
 	ver, err := probeFn(ctx, binPath)
 	if err != nil && errors.Is(err, context.DeadlineExceeded) && (ctx == nil || ctx.Err() == nil) {
@@ -183,6 +228,18 @@ func (m *CLIInstallManager) probeBinaryVersion(ctx context.Context, binPath stri
 }
 
 func (m *CLIInstallManager) probeBinaryVersionWithErr(ctx context.Context, binPath string) (string, error) {
+	nodeDir := ""
+	if nodeBin, ok := m.discoverPrereqFn("node", config.DiscoverPrereqOptions{
+		GOOS:     m.goos,
+		HomeDir:  m.homeDir,
+		FSPolicy: m.fsPolicy(),
+	}); ok && strings.TrimSpace(nodeBin) != "" {
+		nodeDir = filepath.Dir(nodeBin)
+	}
+	return m.probeBinaryVersionWithErrDirs(ctx, binPath, nodeDir)
+}
+
+func (m *CLIInstallManager) probeBinaryVersionWithErrDirs(ctx context.Context, binPath string, extraDirs ...string) (string, error) {
 	if strings.TrimSpace(binPath) == "" {
 		return "", nil
 	}
@@ -194,12 +251,14 @@ func (m *CLIInstallManager) probeBinaryVersionWithErr(ctx context.Context, binPa
 		return "", fmt.Errorf("prepare: %w", err)
 	}
 	cmd.Stdin = nil
-	cmd.Env = m.baseEnv()
+	dirs := append([]string{filepath.Dir(binPath)}, extraDirs...)
+	cmd.Env = prependPathsToEnv(m.baseEnv(), m.goos, dirs...)
 	procutil.ConfigureProcessGroup(cmd)
 
-	buf := &limitedBuffer{maxBytes: cliVersionMaxOutputBytes}
-	cmd.Stdout = buf
-	cmd.Stderr = buf
+	stdoutBuf := &limitedBuffer{maxBytes: cliVersionMaxOutputBytes}
+	stderrBuf := &limitedBuffer{maxBytes: cliVersionMaxOutputBytes}
+	cmd.Stdout = stdoutBuf
+	cmd.Stderr = stderrBuf
 
 	pg, err := procutil.StartProcessGroup(cmd)
 	if err != nil {
@@ -216,25 +275,34 @@ func (m *CLIInstallManager) probeBinaryVersionWithErr(ctx context.Context, binPa
 	case <-probeCtx.Done():
 		_ = pg.Kill()
 		<-done
-		return "", fmt.Errorf("timeout: %w (buf=%q)", probeCtx.Err(), buf.String())
+		return "", fmt.Errorf("timeout: %w (stdout=%q stderr=%q)", probeCtx.Err(), stdoutBuf.String(), stderrBuf.String())
 	case waitErr := <-done:
-		if waitErr != nil && buf.Len() == 0 {
+		if waitErr != nil && stdoutBuf.Len() == 0 && stderrBuf.Len() == 0 {
 			return "", fmt.Errorf("wait: %w", waitErr)
 		}
-		return extractCleanVersionLine(buf.String()), nil
+		return extractBestVersionLine(stdoutBuf.String(), stderrBuf.String()), nil
 	}
 }
 
-func extractCleanVersionLine(raw string) string {
+func isVersionNoiseLine(line string) bool {
+	lower := strings.ToLower(strings.TrimSpace(line))
+	return strings.HasPrefix(lower, "warning:") ||
+		strings.HasPrefix(lower, "warn:") ||
+		strings.HasPrefix(lower, "deprecationwarning") ||
+		strings.HasPrefix(lower, "(node:") ||
+		strings.Contains(lower, "deprecationwarning:")
+}
+
+func cleanOutputLines(raw string) []string {
 	clean := ansiEscapeRE.ReplaceAllString(raw, "")
 	clean = strings.ReplaceAll(clean, "\r\n", "\n")
 	clean = strings.ReplaceAll(clean, "\r", "\n")
+	var out []string
 	for _, line := range strings.Split(clean, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
 			continue
 		}
-		// Strip remaining non-printable control characters.
 		trimmed = strings.Map(func(r rune) rune {
 			if r < 0x20 || r == 0x7f {
 				return -1
@@ -249,7 +317,48 @@ func extractCleanVersionLine(raw string) string {
 			runes := []rune(trimmed)
 			trimmed = string(runes[:cliVersionMaxRunes])
 		}
-		return trimmed
+		out = append(out, trimmed)
+	}
+	return out
+}
+
+// extractBestVersionLine prefers the first non-noise stdout line containing a
+// valid SemVer, then stderr with SemVer, then non-noise stdout/stderr fallback.
+func extractBestVersionLine(stdoutRaw, stderrRaw string) string {
+	stdoutLines := cleanOutputLines(stdoutRaw)
+	stderrLines := cleanOutputLines(stderrRaw)
+
+	for _, line := range stdoutLines {
+		if isVersionNoiseLine(line) {
+			continue
+		}
+		if _, ok := ExtractSemver(line); ok {
+			return line
+		}
+	}
+	for _, line := range stderrLines {
+		if isVersionNoiseLine(line) {
+			continue
+		}
+		if _, ok := ExtractSemver(line); ok {
+			return line
+		}
+	}
+	for _, line := range stdoutLines {
+		if !isVersionNoiseLine(line) {
+			return line
+		}
+	}
+	for _, line := range stderrLines {
+		if !isVersionNoiseLine(line) {
+			return line
+		}
+	}
+	if len(stdoutLines) > 0 {
+		return stdoutLines[0]
+	}
+	if len(stderrLines) > 0 {
+		return stderrLines[0]
 	}
 	return ""
 }

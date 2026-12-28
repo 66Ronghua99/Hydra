@@ -4,8 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -14,16 +12,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	goruntime "runtime"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
 	"github.com/66Ronghua99/Hydra/internal/agent/sysconfig"
-	"github.com/66Ronghua99/Hydra/internal/fssec"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 	"github.com/66Ronghua99/Hydra/internal/updater"
 )
@@ -33,15 +29,19 @@ var (
 	proxyCredsFallbackRE = regexp.MustCompile(`(?i)(https?|socks5h?)://[^:@\s/]+:[^@\s/]+@`)
 )
 
-// StartInstall validates inputs, resolves the vetted package manager (npm or uv),
-// acquires the single-concurrency install lock, and launches an asynchronous,
-// shell-free installation job returning immediately with the initial job snapshot.
+// StartInstall validates inputs, resolves either a native self-updater
+// (`auto_native`) or the vetted package manager (`auto_package`), acquires the
+// single-concurrency install lock, and launches an asynchronous, shell-free
+// installation job returning immediately with the initial job snapshot.
 func (m *CLIInstallManager) StartInstall(req protocol.InstallMachineCLIPayload) (*protocol.InstallMachineCLIResponse, *protocol.RPCError) {
 	cli := strings.TrimSpace(req.CLI)
-	recipe, rpcErr := lookupInstallRecipe(cli)
-	if rpcErr != nil {
-		return nil, rpcErr
+	if !clidesc.IsSupportedCLI(cli) {
+		return nil, &protocol.RPCError{
+			Code:    protocol.ErrBadRequest,
+			Message: fmt.Sprintf("unsupported cli %q", req.CLI),
+		}
 	}
+	spec, _ := clidesc.LookupSpec(cli)
 	action := strings.TrimSpace(req.Action)
 	if action != "install" && action != "update" {
 		return nil, &protocol.RPCError{
@@ -50,36 +50,106 @@ func (m *CLIInstallManager) StartInstall(req protocol.InstallMachineCLIPayload) 
 		}
 	}
 
-	toolBin, ok := m.discoverPrereqFn(recipe.tool, config.DiscoverPrereqOptions{
-		GOOS:     m.goos,
-		HomeDir:  m.homeDir,
-		FSPolicy: m.fsPolicy(),
-	})
-	if !ok || strings.TrimSpace(toolBin) == "" {
-		return nil, &protocol.RPCError{
-			Code:    protocol.ErrNotSupported,
-			Message: fmt.Sprintf("required package manager %q was not found in trusted directories", recipe.tool),
-		}
+	_, policies := m.currentEnabledAndPolicies()
+	configuredPath := ""
+	if policies != nil {
+		configuredPath = strings.TrimSpace(policies[cli].BinaryPath)
 	}
-	if recipe.minNodeMajor > 0 {
-		nodeBin, nodeFound := m.discoverPrereqFn("node", config.DiscoverPrereqOptions{
+	beforePath, beforeVersion, _ := m.probeSingleCLI(m.baseCtx, cli)
+
+	prereqs := make(map[string]protocol.MachinePrereqStatus, 3)
+	for _, toolName := range []string{"npm", "node", "uv"} {
+		if p, ok := m.discoverPrereqFn(toolName, config.DiscoverPrereqOptions{
 			GOOS:     m.goos,
 			HomeDir:  m.homeDir,
 			FSPolicy: m.fsPolicy(),
-		})
-		if !nodeFound || strings.TrimSpace(nodeBin) == "" {
-			return nil, &protocol.RPCError{
-				Code:    protocol.ErrNotSupported,
-				Message: fmt.Sprintf("%s requires Node.js >= %d, which was not found in trusted directories", cli, recipe.minNodeMajor),
+		}); ok && strings.TrimSpace(p) != "" {
+			prereqs[toolName] = protocol.MachinePrereqStatus{Available: true, Path: p}
+		}
+	}
+	origin := detectInstallOrigin(spec, beforePath, configuredPath, prereqs, m.baseEnv(), m.homeDir, m.goos)
+
+	var (
+		execTool   string
+		toolBin    string
+		execArgs   []string
+		extraPaths []string
+	)
+	if beforePath != "" && len(spec.InstallRecipe.SelfUpdateArgs) > 0 &&
+		(origin == InstallOriginNativeSelfUpdate || origin == InstallOriginPinnedCustom) {
+		execTool = "native"
+		toolBin = beforePath
+		execArgs = append([]string(nil), spec.InstallRecipe.SelfUpdateArgs...)
+		extraPaths = append(extraPaths, filepath.Dir(beforePath))
+	} else {
+		if beforePath != "" {
+			switch origin {
+			case InstallOriginHomebrew:
+				return nil, &protocol.RPCError{
+					Code:    protocol.ErrNotSupported,
+					Message: fmt.Sprintf("active %s (%s) is managed by Homebrew; run 'brew upgrade %s' instead", cli, beforePath, spec.DefaultBinary),
+				}
+			case InstallOriginPinnedCustom:
+				return nil, &protocol.RPCError{
+					Code:    protocol.ErrNotSupported,
+					Message: fmt.Sprintf("active %s is pinned to a custom binary (%s); update it directly", cli, beforePath),
+				}
+			case InstallOriginNativeInstaller:
+				if spec.InstallRecipe.Tool != "" {
+					return nil, &protocol.RPCError{
+						Code:    protocol.ErrNotSupported,
+						Message: fmt.Sprintf("active %s (%s) was installed via native installer; use the guided installer command instead of %s", cli, beforePath, spec.InstallRecipe.Tool),
+					}
+				}
 			}
 		}
-		nodeVer := m.probeBinaryVersion(m.baseCtx, nodeBin)
-		major, okVer := parseNodeMajorVersion(nodeVer)
-		if !okVer || major < recipe.minNodeMajor {
+		recipe, rpcErr := lookupInstallRecipe(cli)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		if shadowWarn := m.detectPathShadowing(spec, beforePath, configuredPath, recipe.tool, prereqs); shadowWarn != "" {
 			return nil, &protocol.RPCError{
 				Code:    protocol.ErrNotSupported,
-				Message: fmt.Sprintf("%s requires Node.js >= %d (detected %q)", cli, recipe.minNodeMajor, nodeVer),
+				Message: shadowWarn,
 			}
+		}
+		toolSt := prereqs[recipe.tool]
+		if !toolSt.Available || strings.TrimSpace(toolSt.Path) == "" {
+			return nil, &protocol.RPCError{
+				Code:    protocol.ErrNotSupported,
+				Message: fmt.Sprintf("required package manager %q was not found in trusted directories", recipe.tool),
+			}
+		}
+		if recipe.minNodeMajor > 0 {
+			nodeSt := prereqs["node"]
+			if !nodeSt.Available || strings.TrimSpace(nodeSt.Path) == "" {
+				return nil, &protocol.RPCError{
+					Code:    protocol.ErrNotSupported,
+					Message: fmt.Sprintf("%s requires Node.js >= %d, which was not found in trusted directories", cli, recipe.minNodeMajor),
+				}
+			}
+			nodeVer := m.probeBinaryVersion(m.baseCtx, nodeSt.Path)
+			major, okVer := parseNodeMajorVersion(nodeVer)
+			if !okVer || major < recipe.minNodeMajor {
+				return nil, &protocol.RPCError{
+					Code:    protocol.ErrNotSupported,
+					Message: fmt.Sprintf("%s requires Node.js >= %d (detected %q)", cli, recipe.minNodeMajor, nodeVer),
+				}
+			}
+		}
+		execTool = recipe.tool
+		toolBin = toolSt.Path
+		execArgs = recipe.args
+		extraPaths = append(extraPaths, filepath.Dir(toolBin))
+		if prereqs["node"].Path != "" {
+			extraPaths = append(extraPaths, filepath.Dir(prereqs["node"].Path))
+		}
+	}
+
+	expectedLatest := ""
+	if cache := m.readCLIUpdateCacheSafe(); cache != nil {
+		if entry, exists := cache.Entries[cli]; exists && entry.Status == "ok" {
+			expectedLatest = strings.TrimSpace(entry.LatestVersion)
 		}
 	}
 
@@ -140,8 +210,12 @@ func (m *CLIInstallManager) StartInstall(req protocol.InstallMachineCLIPayload) 
 			StartedAt:        nowSec,
 			UpdatedAt:        nowSec,
 		},
-		cancel:      cancel,
-		rawProxyURL: rawProxyURL,
+		cancel:                cancel,
+		rawProxyURL:           rawProxyURL,
+		beforeInstalled:       beforePath != "",
+		beforeVersion:         beforeVersion,
+		beforePath:            beforePath,
+		expectedLatestVersion: expectedLatest,
 	}
 	m.activeJob = job
 	initialSnap := cloneJobSnapshot(job.snapshot)
@@ -157,8 +231,8 @@ func (m *CLIInstallManager) StartInstall(req protocol.InstallMachineCLIPayload) 
 	}
 	m.emitJobUpdate(initialSnap)
 
-	env := m.buildInstallProcessEnv(recipe.tool, netCfg, useProxy)
-	go m.runInstallJob(jobCtx, job, toolBin, recipe.args, env)
+	env := m.buildInstallProcessEnv(execTool, netCfg, useProxy, extraPaths...)
+	go m.runInstallJob(jobCtx, job, toolBin, execArgs, env)
 
 	return &protocol.InstallMachineCLIResponse{Job: initialSnap}, nil
 }
@@ -210,14 +284,19 @@ func (m *CLIInstallManager) CancelInstall(req protocol.CancelMachineCLIInstallPa
 	}, nil
 }
 
-func (m *CLIInstallManager) buildInstallProcessEnv(tool string, netCfg updater.NetworkConfig, useProxy bool) []string {
-	stripped := procutil.StripEnvKeys(
-		m.baseEnv(),
+func (m *CLIInstallManager) buildInstallProcessEnv(tool string, netCfg updater.NetworkConfig, useProxy bool, extraPaths ...string) []string {
+	base := m.baseEnv()
+	stripKeys := []string{
 		"HTTP_PROXY", "http_proxy",
 		"HTTPS_PROXY", "https_proxy",
 		"ALL_PROXY", "all_proxy",
 		"NO_PROXY", "no_proxy",
-	)
+	}
+	if tool == "npm" && isInPackageScriptLifecycle(base, m.goos) {
+		stripKeys = append(stripKeys, "npm_config_prefix", "NPM_CONFIG_PREFIX", "npm_lifecycle_event", "npm_lifecycle_script", "npm_package_json")
+	}
+	stripped := procutil.StripEnvKeys(base, stripKeys...)
+	stripped = prependPathsToEnv(stripped, m.goos, extraPaths...)
 	overrides := []string{
 		"CI=1",
 		"NO_COLOR=1",
@@ -473,10 +552,34 @@ func (m *CLIInstallManager) finishInstallJob(job *activeCLIInstallJob, status st
 		probeCtx, cancel := context.WithTimeout(m.baseCtx, m.versionTimeout+2*time.Second)
 		resolvedPath, version, needsPin = m.probeSingleCLI(probeCtx, job.snapshot.CLI)
 		cancel()
-		if m.onCLIUpdated != nil {
-			m.onCLIUpdated(job.snapshot.CLI)
+		if job.snapshot.Action == "update" && job.beforeInstalled && job.beforeVersion != "" && job.expectedLatestVersion != "" {
+			befSem, okBef := ExtractSemver(job.beforeVersion)
+			expSem, okExp := ExtractSemver(job.expectedLatestVersion)
+			if okBef && okExp && CompareSemver(expSem, befSem) > 0 {
+				aftSem, okAft := ExtractSemver(version)
+				if !okAft || CompareSemver(aftSem, befSem) <= 0 {
+					status = "failed"
+					afterPath := resolvedPath
+					if afterPath == "" {
+						afterPath = job.beforePath
+					}
+					afterVer := version
+					if afterVer == "" {
+						afterVer = "(empty)"
+					}
+					errMsg = fmt.Sprintf(
+						"Update command exited 0, but active %s at %s is still %s (expected %s). Check PATH shadowing or update the active binary directly.",
+						job.snapshot.CLI, afterPath, afterVer, job.expectedLatestVersion,
+					)
+				}
+			}
 		}
-		m.reconcileCacheAfterCLIUpdate(job.snapshot.CLI, version)
+		if status == "succeeded" {
+			if m.onCLIUpdated != nil {
+				m.onCLIUpdated(job.snapshot.CLI)
+			}
+			m.reconcileCacheAfterCLIUpdate(job.snapshot.CLI, version)
+		}
 	}
 
 	nowSec := m.now().Unix()
@@ -529,220 +632,4 @@ func formatCLIInstallAuditDetail(cli, action string, usedProxy bool, redactedPro
 		parts = append(parts, fmt.Sprintf("exit_code=%d", *exitCode))
 	}
 	return strings.Join(parts, " ")
-}
-
-// prepareDirectToolCommand invokes bin directly with ZERO shell (no sh -c / cmd /c).
-// On Windows, if bin is npm.cmd, it resolves sibling node.exe + npm-cli.js directly
-// with strict symlink/reparse and containment validation and fails closed on error
-// (never falling back to cmd.exe).
-func prepareDirectToolCommand(ctx context.Context, bin string, args []string) (*exec.Cmd, error) {
-	if goruntime.GOOS == "windows" && strings.EqualFold(filepath.Base(bin), "npm.cmd") {
-		nodeExe, npmCLI, err := resolveWindowsNPMDirectTarget(bin)
-		if err != nil {
-			return nil, err
-		}
-		cmdArgs := append([]string{npmCLI}, args...)
-		cmd := exec.CommandContext(ctx, nodeExe, cmdArgs...)
-		procutil.ConfigureNoWindow(cmd)
-		return cmd, nil
-	}
-	return procutil.PrepareCommandContext(ctx, bin, args, procutil.LaunchOptions{AllowCmdFallback: false})
-}
-
-// resolveWindowsNPMDirectTarget validates a Windows npm.cmd path and resolves its
-// sibling node.exe and node_modules/npm/bin/npm-cli.js targets with zero-symlink/reparse
-// traversal and strict containment inside npm.cmd's canonical directory.
-func resolveWindowsNPMDirectTarget(bin string) (nodeExe string, npmCLI string, err error) {
-	return resolveWindowsNPMDirectTargetForOS(bin, "windows")
-}
-
-func resolveWindowsNPMDirectTargetForOS(bin, goos string) (string, string, error) {
-	trimmed := strings.TrimSpace(bin)
-	if trimmed == "" || strings.ContainsAny(trimmed, "\x00\r\n") {
-		return "", "", fmt.Errorf("invalid npm.cmd path")
-	}
-	validateBinPath := func(p string) error {
-		if goos == "windows" {
-			return procutil.ValidateWindowsBinaryPath(p)
-		}
-		if !filepath.IsAbs(p) {
-			return fmt.Errorf("path %q must be absolute", p)
-		}
-		return fssec.ValidateHostPathSyntax(p)
-	}
-	validateFilePath := func(p string) error {
-		if goos == "windows" {
-			return fssec.ValidateWindowsPathSyntax(p)
-		}
-		if !filepath.IsAbs(p) {
-			return fmt.Errorf("path %q must be absolute", p)
-		}
-		return fssec.ValidateHostPathSyntax(p)
-	}
-
-	if err := validateBinPath(trimmed); err != nil {
-		return "", "", fmt.Errorf("unsafe npm.cmd path: %w", err)
-	}
-	resolvedBin, err := filepath.EvalSymlinks(trimmed)
-	if err != nil {
-		return "", "", fmt.Errorf("resolve npm.cmd path: %w", err)
-	}
-	resolvedBin = filepath.Clean(resolvedBin)
-	if err := validateBinPath(resolvedBin); err != nil {
-		return "", "", fmt.Errorf("unsafe resolved npm.cmd path: %w", err)
-	}
-	binInfo, err := os.Lstat(resolvedBin)
-	if err != nil || fssec.IsReparseOrSymlink(binInfo) || !binInfo.Mode().IsRegular() {
-		return "", "", fmt.Errorf("resolved npm.cmd is not a regular file")
-	}
-	dir := filepath.Dir(resolvedBin)
-
-	// 1. Validate sibling node.exe (Lstat regular + non-symlink/reparse + EvalSymlinks containment).
-	nodeExe := filepath.Join(dir, "node.exe")
-	if err := validateBinPath(nodeExe); err != nil {
-		return "", "", fmt.Errorf("unsafe node.exe path: %w", err)
-	}
-	nInfo, err := os.Lstat(nodeExe)
-	if err != nil {
-		return "", "", fmt.Errorf("stat node.exe: %w", err)
-	}
-	if fssec.IsReparseOrSymlink(nInfo) || !nInfo.Mode().IsRegular() {
-		return "", "", fmt.Errorf("node.exe must be a regular non-symlink file")
-	}
-	resolvedNode, err := filepath.EvalSymlinks(nodeExe)
-	if err != nil {
-		return "", "", fmt.Errorf("resolve node.exe: %w", err)
-	}
-	resolvedNode = filepath.Clean(resolvedNode)
-	if err := validateBinPath(resolvedNode); err != nil {
-		return "", "", fmt.Errorf("unsafe resolved node.exe path: %w", err)
-	}
-	if !isPathStrictlyContainedInDir(resolvedNode, dir, goos) {
-		return "", "", fmt.Errorf("node.exe escapes npm directory")
-	}
-
-	// 2. Validate every parent directory along node_modules/npm/bin against symlink/reparse points.
-	curDir := dir
-	for _, seg := range []string{"node_modules", "npm", "bin"} {
-		curDir = filepath.Join(curDir, seg)
-		if err := validateFilePath(curDir); err != nil {
-			return "", "", fmt.Errorf("unsafe npm directory %s: %w", seg, err)
-		}
-		dInfo, err := os.Lstat(curDir)
-		if err != nil {
-			return "", "", fmt.Errorf("stat npm directory %s: %w", seg, err)
-		}
-		if fssec.IsReparseOrSymlink(dInfo) || !dInfo.IsDir() {
-			return "", "", fmt.Errorf("npm directory %s must be a non-symlink directory", seg)
-		}
-	}
-
-	// 3. Validate npm-cli.js (syntax + Lstat regular + non-symlink/reparse + EvalSymlinks containment).
-	npmCLI := filepath.Join(curDir, "npm-cli.js")
-	if err := validateFilePath(npmCLI); err != nil {
-		return "", "", fmt.Errorf("unsafe npm-cli.js path: %w", err)
-	}
-	sInfo, err := os.Lstat(npmCLI)
-	if err != nil {
-		return "", "", fmt.Errorf("stat npm-cli.js: %w", err)
-	}
-	if fssec.IsReparseOrSymlink(sInfo) || !sInfo.Mode().IsRegular() {
-		return "", "", fmt.Errorf("npm-cli.js must be a regular non-symlink file")
-	}
-	resolvedCLI, err := filepath.EvalSymlinks(npmCLI)
-	if err != nil {
-		return "", "", fmt.Errorf("resolve npm-cli.js: %w", err)
-	}
-	resolvedCLI = filepath.Clean(resolvedCLI)
-	if err := validateFilePath(resolvedCLI); err != nil {
-		return "", "", fmt.Errorf("unsafe resolved npm-cli.js path: %w", err)
-	}
-	if !isPathStrictlyContainedInDir(resolvedCLI, dir, goos) {
-		return "", "", fmt.Errorf("npm-cli.js escapes npm directory")
-	}
-
-	return resolvedNode, resolvedCLI, nil
-}
-
-func isPathStrictlyContainedInDir(target, dir, goos string) bool {
-	norm := func(p string) string {
-		s := filepath.ToSlash(filepath.Clean(p))
-		if goos == "windows" || goos == "darwin" {
-			s = strings.ToLower(s)
-		}
-		return strings.TrimRight(s, "/")
-	}
-	nTarget := norm(target)
-	nDir := norm(dir)
-	if nTarget == "" || nDir == "" || nTarget == nDir {
-		return false
-	}
-	return strings.HasPrefix(nTarget, nDir+"/")
-}
-
-func newCLIInstallJobID() string {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return fmt.Sprintf("cli-inst-%d", time.Now().UnixNano())
-	}
-	return "cli-inst-" + hex.EncodeToString(b[:])
-}
-
-func cloneJobSnapshot(in protocol.CLIInstallJobSnapshot) protocol.CLIInstallJobSnapshot {
-	out := in
-	if in.ExitCode != nil {
-		v := *in.ExitCode
-		out.ExitCode = &v
-	}
-	return out
-}
-
-func cloneCachedCLIProbe(in *cachedCLIProbe) *cachedCLIProbe {
-	if in == nil {
-		return nil
-	}
-	prereqs := make(map[string]protocol.MachinePrereqStatus, len(in.prereqs))
-	for k, v := range in.prereqs {
-		prereqs[k] = v
-	}
-	clis := make([]cachedCLIItemProbe, len(in.clis))
-	copy(clis, in.clis)
-	return &cachedCLIProbe{
-		prereqs:   prereqs,
-		clis:      clis,
-		checkedAt: in.checkedAt,
-		cachedAt:  in.cachedAt,
-	}
-}
-
-type limitedBuffer struct {
-	mu       sync.Mutex
-	buf      bytes.Buffer
-	maxBytes int
-}
-
-func (l *limitedBuffer) Write(p []byte) (int, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	rem := l.maxBytes - l.buf.Len()
-	if rem > 0 {
-		if len(p) > rem {
-			_, _ = l.buf.Write(p[:rem])
-		} else {
-			_, _ = l.buf.Write(p)
-		}
-	}
-	return len(p), nil
-}
-
-func (l *limitedBuffer) Len() int {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.buf.Len()
-}
-
-func (l *limitedBuffer) String() string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.buf.String()
 }

@@ -246,6 +246,7 @@ pub fn collect_augmented_search_dirs(
     if let Some(home_dir) = home {
         for rel in [
             ".local/bin",
+            ".kimi-code/bin",
             ".opencode/bin",
             "bin",
             ".npm-global/bin",

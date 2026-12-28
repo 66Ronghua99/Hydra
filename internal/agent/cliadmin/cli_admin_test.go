@@ -71,7 +71,7 @@ func TestRunCLIAdminSpecsAndCheckUpdatesAndInstallCancel(t *testing.T) {
 		t.Fatalf("unexpected specs order/count: %+v", specsResp.CLISpecs)
 	}
 
-	// 2. check-updates against loopback mock registry + companion_prefs proxy redaction
+	// 2. check-updates against loopback mock registry + companion.json proxy redaction
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
@@ -79,8 +79,6 @@ func TestRunCLIAdminSpecsAndCheckUpdatesAndInstallCancel(t *testing.T) {
 		switch {
 		case strings.Contains(r.URL.Path, "codex"):
 			_, _ = w.Write([]byte(`{"version":"0.43.0"}`))
-		case strings.Contains(r.URL.Path, "kimi-cli"):
-			_, _ = w.Write([]byte(`{"info":{"version":"1.53.0"}}`))
 		default:
 			_, _ = w.Write([]byte(`{"version":"1.0.0"}`))
 		}
@@ -89,13 +87,14 @@ func TestRunCLIAdminSpecsAndCheckUpdatesAndInstallCancel(t *testing.T) {
 
 	hydraDir := t.TempDir()
 	binDir := t.TempDir()
+	codexPath := filepath.Join(binDir, "codex")
 	writeFakeTool(t, binDir, "node", "echo 'v22.14.0'")
-	writeFakeTool(t, binDir, "npm", `if [ "$1" = "--version" ]; then echo '10.9.1'; exit 0; fi; echo "upgraded $*"; exit 0`)
+	writeFakeTool(t, binDir, "npm", `if [ "$1" = "--version" ]; then echo '10.9.1'; exit 0; fi; printf '#!/bin/sh\necho "codex-cli 0.43.0"\n' > "`+codexPath+`"; chmod 0755 "`+codexPath+`"; echo "upgraded $*"; exit 0`)
 	writeFakeTool(t, binDir, "codex", "echo 'codex-cli 0.42.0'")
 
-	// Write companion_prefs.json with credentials in proxy URL to confirm redaction.
+	// Write companion.json (matching Desktop Companion companion_state.rs) with credentials in proxy URL to confirm redaction.
 	prefsJSON := `{"update_proxy_url":"http://alice:s3cr3t@127.0.0.1:7890","pinned_hub_url":"https://hub.example.ts.net"}`
-	if err := os.WriteFile(filepath.Join(hydraDir, "companion_prefs.json"), []byte(prefsJSON), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(hydraDir, "companion.json"), []byte(prefsJSON), 0o600); err != nil {
 		t.Fatalf("write prefs: %v", err)
 	}
 
@@ -148,8 +147,8 @@ func TestRunCLIAdminSpecsAndCheckUpdatesAndInstallCancel(t *testing.T) {
 	if !snap.ProxyActive || snap.ProxySummary == nil || strings.Contains(*snap.ProxySummary, "s3cr3t") {
 		t.Fatalf("proxy redaction failed: active=%v summary=%v", snap.ProxyActive, snap.ProxySummary)
 	}
-	if hits.Load() != 6 {
-		t.Fatalf("expected 6 upstream registry hits, got %d", hits.Load())
+	if hits.Load() != 5 {
+		t.Fatalf("expected 5 upstream registry hits (codex/omp/opencode/qwen-code/claude), got %d", hits.Load())
 	}
 	var codexItem *CLIAdminUpdateItem
 	for i := range snap.CLIs {
@@ -172,7 +171,7 @@ func TestRunCLIAdminSpecsAndCheckUpdatesAndInstallCancel(t *testing.T) {
 	); err != nil {
 		t.Fatalf("cached check-updates failed: %v", err)
 	}
-	if hits.Load() != 6 {
+	if hits.Load() != 5 {
 		t.Fatalf("expected cached check-updates to make 0 new requests, got total %d", hits.Load())
 	}
 
