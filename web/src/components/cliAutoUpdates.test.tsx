@@ -16,6 +16,10 @@ import {
   type WireFrame,
 } from "@hydra/protocol";
 import { I18nProvider } from "../i18n/index.js";
+import {
+  clearAllRuntimeMemoryCaches,
+  clearMachineRuntimeMemoryCaches,
+} from "../cache/cacheLifecycle.js";
 import { useCliInstallStore } from "../stores/cliInstallStore.js";
 import {
   applyCLIInstallJobEventToStatus,
@@ -23,7 +27,9 @@ import {
   countSafeUpdateAllCLIs,
   countSkippedMajorUpdates,
   countUpdateAvailableCLIs,
+  getCLIInstallOriginI18nKey,
   selectSafeUpdateAllCLIs,
+  shouldShowCLIOriginBadge,
   type ExtendedMachineCLIItemStatus,
 } from "./machineCliHelpers.js";
 import { useMachineCLIInstall } from "./useMachineCLIInstall.js";
@@ -161,6 +167,7 @@ function resetHarness() {
 afterEach(() => {
   vi.useRealTimers();
   resetHarness();
+  clearAllRuntimeMemoryCaches();
   useCliInstallStore.getState().resetAll();
 });
 
@@ -846,7 +853,31 @@ describe("PR 2 Interactive Orchestration — Major Confirm, Serial Update All, C
     expect(cancelledIds).toEqual(["job-running-1"]);
   });
 
-  it("supports auto_native in Update All and renders install_origin & shadowed_warning in EN and zh-CN", () => {
+  it("supports auto_native in Update All and enforces CLI-Fix-1 install_origin enum + badge dedup in EN and zh-CN", () => {
+    // Exact 7 CLI-Fix-1 origin values + dedup matrix
+    expect(getCLIInstallOriginI18nKey("npm_global")).toBe("machineConfig.cliOrigin.npm_global");
+    expect(getCLIInstallOriginI18nKey("uv_tool")).toBe("machineConfig.cliOrigin.uv_tool");
+    expect(getCLIInstallOriginI18nKey("native_self_update")).toBe(
+      "machineConfig.cliOrigin.native_self_update"
+    );
+    expect(getCLIInstallOriginI18nKey("native_installer")).toBe(
+      "machineConfig.cliOrigin.native_installer"
+    );
+    expect(getCLIInstallOriginI18nKey("homebrew")).toBe("machineConfig.cliOrigin.homebrew");
+    expect(getCLIInstallOriginI18nKey("pinned_custom")).toBe(
+      "machineConfig.cliOrigin.pinned_custom"
+    );
+    expect(getCLIInstallOriginI18nKey("unknown")).toBeNull();
+
+    // Dedup hides only exact duplicates; preserves pinned_custom alongside auto_native
+    expect(shouldShowCLIOriginBadge("auto_native", undefined, "native_self_update")).toBe(false);
+    expect(shouldShowCLIOriginBadge("auto_native", undefined, "pinned_custom")).toBe(true);
+    expect(shouldShowCLIOriginBadge("auto_package", "npm", "npm_global")).toBe(false);
+    expect(shouldShowCLIOriginBadge("auto_package", "uv", "uv_tool")).toBe(false);
+    expect(shouldShowCLIOriginBadge("guided_copy", undefined, "homebrew")).toBe(true);
+    expect(shouldShowCLIOriginBadge("guided_copy", undefined, "native_installer")).toBe(true);
+    expect(shouldShowCLIOriginBadge("guided_copy", undefined, "unknown")).toBe(false);
+
     const extendedClis: ExtendedMachineCLIItemStatus[] = [
       {
         cli: "claude",
@@ -858,8 +889,20 @@ describe("PR 2 Interactive Orchestration — Major Confirm, Serial Update All, C
         update_bump_kind: "patch",
         update_check_status: "ok",
         install_strategy: "auto_native",
-        install_origin: "native_installer",
+        install_origin: "native_self_update",
         shadowed_warning: "Another claude binary in /opt/homebrew/bin/claude shadows ~/.local/bin/claude",
+      },
+      {
+        cli: "omp",
+        enabled: true,
+        installed: true,
+        version: "0.8.0",
+        latest_version: "0.9.0",
+        update_available: true,
+        update_bump_kind: "minor",
+        update_check_status: "ok",
+        install_strategy: "auto_native",
+        install_origin: "pinned_custom",
       },
       {
         cli: "codex",
@@ -876,13 +919,13 @@ describe("PR 2 Interactive Orchestration — Major Confirm, Serial Update All, C
       },
     ];
     const safe = selectSafeUpdateAllCLIs(extendedClis as MachineCLIItemStatus[]);
-    expect(safe.map((c) => c.cli)).toEqual(["claude"]);
+    expect(safe.map((c) => c.cli)).toEqual(["claude", "omp"]);
 
     const extStatus: GetMachineCLIStatusResponse = {
       ...sampleCliStatus,
       clis: extendedClis as MachineCLIItemStatus[],
-      update_available_count: 2,
-      safe_update_available_count: 1,
+      update_available_count: 3,
+      safe_update_available_count: 2,
     };
     const client = {
       rpc: vi.fn().mockResolvedValue({ type: "rpc_response", payload: {} }),
@@ -903,6 +946,11 @@ describe("PR 2 Interactive Orchestration — Major Confirm, Serial Update All, C
     expect(cardZhHtml).toContain('data-testid="sys-updates-cli-update-btn-claude"');
     expect(cardZhHtml).toContain('data-testid="sys-updates-cli-source-claude"');
     expect(cardZhHtml).toContain("通过内置更新器");
+    // auto_native + native_self_update suppresses duplicate origin pill
+    expect(cardZhHtml).not.toContain('data-testid="sys-updates-cli-origin-claude"');
+    // auto_native + pinned_custom preserves Pinned path pill
+    expect(cardZhHtml).toContain('data-testid="sys-updates-cli-origin-omp"');
+    expect(cardZhHtml).toContain("自定义路径");
     expect(cardZhHtml).toContain('data-testid="sys-updates-cli-shadowed-claude"');
     expect(cardZhHtml).toContain("PATH 冲突提示：");
     expect(cardZhHtml).toContain('data-testid="sys-updates-cli-origin-codex"');
@@ -929,6 +977,9 @@ describe("PR 2 Interactive Orchestration — Major Confirm, Serial Update All, C
     expect(skillsEnHtml).toContain('data-testid="cli-install-btn-claude"');
     expect(skillsEnHtml).toContain('data-testid="cli-install-source-claude"');
     expect(skillsEnHtml).toContain("via native updater");
+    expect(skillsEnHtml).not.toContain('data-testid="cli-install-origin-claude"');
+    expect(skillsEnHtml).toContain('data-testid="cli-install-origin-omp"');
+    expect(skillsEnHtml).toContain("Pinned path");
     expect(skillsEnHtml).toContain('data-testid="cli-shadowed-warning-claude"');
     expect(skillsEnHtml).toContain("PATH warning:");
     expect(skillsEnHtml).toContain('data-testid="cli-install-origin-codex"');
@@ -1120,5 +1171,287 @@ describe("PR 2 Interactive Orchestration — Major Confirm, Serial Update All, C
     expect(views.machineSkillsHook.cliStatus?.active_job?.job_id).toBe("job-shared-1");
     expect(views.systemUpdatesHook.cliStatus?.active_job?.job_id).toBe("job-shared-1");
     expect(views.otherMachineHook.cliStatus).toBeNull();
+  });
+
+  it("keeps headless batch Update All running across tab unmount without orphaning running=true, and fences in-flight RPCs against logout/revocation ([C2-1])", async () => {
+    vi.useFakeTimers();
+    let pollStage = 0;
+    const rpc = vi.fn().mockImplementation(async (_m: string, action: string, payload: unknown) => {
+      if (action === ActionInstallMachineCLI) {
+        const inner = (payload as { signed_payload: { cli: string } }).signed_payload;
+        return {
+          type: "rpc_response",
+          payload: {
+            job: {
+              job_id: `job-bg-${inner.cli}`,
+              machine_id: "m-1",
+              cli: inner.cli,
+              action: "update",
+              status: "running",
+              used_proxy: false,
+              started_at: 800,
+              updated_at: 800,
+            },
+          },
+        };
+      }
+      if (action === ActionGetMachineCLIStatus) {
+        pollStage += 1;
+        if (pollStage === 1) {
+          return {
+            type: "rpc_response",
+            payload: {
+              ...sampleCliStatus,
+              active_job: undefined,
+              last_job: {
+                job_id: "job-bg-codex",
+                machine_id: "m-1",
+                cli: "codex",
+                action: "update",
+                status: "succeeded",
+                used_proxy: false,
+                started_at: 800,
+                updated_at: 810,
+                version: "0.42.2",
+              },
+            },
+          };
+        }
+        return {
+          type: "rpc_response",
+          payload: {
+            ...sampleCliStatus,
+            active_job: undefined,
+            last_job: {
+              job_id: "job-bg-omp",
+              machine_id: "m-1",
+              cli: "omp",
+              action: "update",
+              status: "succeeded",
+              used_proxy: false,
+              started_at: 811,
+              updated_at: 820,
+              version: "0.9.0",
+            },
+          },
+        };
+      }
+      return { type: "rpc_response", payload: sampleCliStatus };
+    });
+
+    const client = {
+      rpc,
+      subscribeEvent: vi.fn().mockReturnValue(() => {}),
+    } as unknown as HydraClient;
+
+    const hook = renderWithHarness(() =>
+      useMachineCLIInstall({
+        client,
+        vault: makeStubVault(true),
+        machine: machineA,
+        onRequestUnlock: vi.fn(),
+        initialCliStatus: sampleCliStatus,
+        skipInitialFetch: true,
+        batchPollIntervalMs: 500,
+      })
+    );
+
+    const batchPromise = hook.handleStartBatchUpdateAll();
+    await flushMicrotasks();
+    expect(useCliInstallStore.getState().byMachine["m-1"]?.batchUpdate?.running).toBe(true);
+
+    // Unmount Settings tab mid-batch -> runner continues headlessly and settles cleanly (never stuck running: true)
+    resetHarness();
+
+    vi.advanceTimersByTime(500);
+    await flushMicrotasks();
+    vi.advanceTimersByTime(500);
+    await flushMicrotasks();
+    await batchPromise;
+
+    const settled = useCliInstallStore.getState().byMachine["m-1"]?.batchUpdate;
+    expect(settled?.running).toBe(false);
+    expect(settled?.finished).toBe(true);
+    expect(settled?.succeeded).toEqual(["codex", "omp"]);
+
+    // [C2-1] Cache-epoch fence: in-flight loadCliStatus resolving after machine revocation/logout must NOT resurrect cache
+    let resolveLateLoad!: (val: unknown) => void;
+    const lateClient = {
+      rpc: vi.fn().mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolveLateLoad = resolve;
+          })
+      ),
+      subscribeEvent: vi.fn().mockReturnValue(() => {}),
+    } as unknown as HydraClient;
+
+    const hook2 = renderWithHarness(() =>
+      useMachineCLIInstall({
+        client: lateClient,
+        vault: makeStubVault(true),
+        machine: machineA,
+        onRequestUnlock: vi.fn(),
+        skipInitialFetch: true,
+      })
+    );
+    const loadPromise = hook2.loadCliStatus(false);
+    await flushMicrotasks(2);
+
+    // Revoke machine / logout before RPC resolves
+    clearMachineRuntimeMemoryCaches("m-1");
+    expect(useCliInstallStore.getState().byMachine["m-1"]).toBeUndefined();
+
+    resolveLateLoad({ type: "rpc_response", payload: sampleCliStatus });
+    await loadPromise;
+    await flushMicrotasks();
+    expect(useCliInstallStore.getState().byMachine["m-1"]).toBeUndefined();
+  });
+
+  it("handles replaced active_job, auth error stop, stale terminal last_job guard, and machine-switch modal reset", async () => {
+    vi.useFakeTimers();
+
+    // LOW #7: stale older terminal job must never overwrite newer last_job
+    const statusWithNewerLast: GetMachineCLIStatusResponse = {
+      ...sampleCliStatus,
+      last_job: {
+        job_id: "job-newer",
+        machine_id: "m-1",
+        cli: "codex",
+        action: "update",
+        status: "succeeded",
+        used_proxy: false,
+        started_at: 200,
+        updated_at: 210,
+      },
+    };
+    const merged = applyCLIInstallJobEventToStatus(
+      statusWithNewerLast,
+      {
+        job_id: "job-older",
+        machine_id: "m-1",
+        cli: "codex",
+        action: "update",
+        status: "failed",
+        used_proxy: false,
+        started_at: 100,
+        updated_at: 110,
+        error: "stale failure",
+      },
+      "m-1"
+    );
+    expect(merged?.last_job?.job_id).toBe("job-newer");
+
+    // MEDIUM #4: single-task polling syncs replaced active_job and stops immediately on ERR_UNAUTHORIZED
+    let pollCount = 0;
+    const rpc = vi.fn().mockImplementation(async (_m: string, action: string) => {
+      if (action === ActionGetMachineCLIStatus) {
+        pollCount += 1;
+        if (pollCount === 1) {
+          return {
+            type: "rpc_response",
+            payload: {
+              ...sampleCliStatus,
+              active_job: {
+                job_id: "job-replaced-2",
+                machine_id: "m-1",
+                cli: "omp",
+                action: "update",
+                status: "running",
+                used_proxy: false,
+                started_at: 910,
+                updated_at: 910,
+              },
+            },
+          };
+        }
+        return {
+          type: "rpc_response",
+          error: { code: "ERR_UNAUTHORIZED", message: "session expired" },
+        };
+      }
+      return { type: "rpc_response", payload: {} };
+    });
+
+    const client = {
+      rpc,
+      subscribeEvent: vi.fn().mockReturnValue(() => {}),
+    } as unknown as HydraClient;
+
+    const initialRunning: GetMachineCLIStatusResponse = {
+      ...sampleCliStatus,
+      active_job: {
+        job_id: "job-old-1",
+        machine_id: "m-1",
+        cli: "codex",
+        action: "update",
+        status: "running",
+        used_proxy: false,
+        started_at: 900,
+        updated_at: 900,
+      },
+    };
+    const renderPollHook = () =>
+      renderWithHarness(() =>
+        useMachineCLIInstall({
+          client,
+          vault: makeStubVault(true),
+          machine: machineA,
+          onRequestUnlock: vi.fn(),
+          initialCliStatus: initialRunning,
+          skipInitialFetch: true,
+          singlePollIntervalMs: 1000,
+        })
+      );
+
+    let h = renderPollHook();
+    expect(h.cliStatus?.active_job?.job_id).toBe("job-old-1");
+
+    // Tick 1: server reports replaced active_job -> store adopts job-replaced-2
+    vi.advanceTimersByTime(1000);
+    await flushMicrotasks();
+    h = renderPollHook();
+    expect(h.cliStatus?.active_job?.job_id).toBe("job-replaced-2");
+
+    // Tick 2: ERR_UNAUTHORIZED stops polling permanently
+    vi.advanceTimersByTime(1000);
+    await flushMicrotasks();
+    expect(pollCount).toBe(2);
+
+    vi.advanceTimersByTime(30_000);
+    await flushMicrotasks();
+    expect(pollCount).toBe(2);
+
+    // LOW #6: switching machine in CodingCLIsUpdateCard clears open Major confirmation modal
+    resetHarness();
+    let activeMachine = machineA;
+    const renderCard = () =>
+      renderWithHarness(() =>
+        CodingCLIsUpdateCard({
+          client,
+          vault: makeStubVault(true),
+          machine: activeMachine,
+          onRequestUnlock: vi.fn(),
+          initialCliStatus: activeMachine.machine_id === "m-1" ? sampleCliStatus : null,
+          singlePollIntervalMs: 60_000,
+        })
+      );
+    let cardTree = renderCard();
+    const claudeBtn = findElements(
+      cardTree,
+      (el) => el.props["data-testid"] === "sys-updates-cli-update-btn-claude"
+    )[0]!;
+    (claudeBtn.props.onClick as () => void)();
+    cardTree = renderCard();
+    expect(
+      findElements(cardTree, (el) => el.type === MajorCLIUpdateConfirmDialog)[0]!.props.open
+    ).toBe(true);
+
+    activeMachine = machineB;
+    cardTree = renderCard();
+    cardTree = renderCard();
+    expect(
+      findElements(cardTree, (el) => el.type === MajorCLIUpdateConfirmDialog)[0]!.props.open
+    ).toBe(false);
   });
 });

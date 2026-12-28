@@ -6,6 +6,7 @@ import {
   getCompanionCliOriginLabel,
   isAutoManagedCompanionStrategy,
   sanitizeSafeHttpsUrl,
+  shouldShowCompanionCLIOriginBadge,
 } from "./codingClisHelpers";
 
 export interface CodingCliRowProps {
@@ -54,10 +55,12 @@ export function CodingCliRow({
         : null;
   const originRaw = (item.install_origin ?? "").trim().toLowerCase();
   const originLabel = getCompanionCliOriginLabel(originRaw, t);
-  const showOriginPill =
-    Boolean(originLabel) &&
-    !(item.install_strategy === "auto_native" && originRaw === "native_installer") &&
-    !(item.install_strategy === "auto_package" && item.package_manager === originRaw);
+  const showOriginPill = shouldShowCompanionCLIOriginBadge(
+    item.install_strategy,
+    item.package_manager,
+    originRaw,
+    t
+  );
   const shadowedWarning = (item.shadowed_warning ?? "").trim();
 
   return (

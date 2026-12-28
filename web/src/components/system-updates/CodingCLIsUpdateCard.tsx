@@ -38,6 +38,7 @@ import {
   getCLIInstallOriginI18nKey,
   getCLIShadowedWarning,
   isAutoManagedCLIStrategy,
+  shouldShowCLIOriginBadge,
   type ExtendedMachineCLIItemStatus,
 } from "../machineCliHelpers.js";
 import { useMachineCLIInstall } from "../useMachineCLIInstall.js";
@@ -90,6 +91,11 @@ export function CodingCLIsUpdateCard({
   const lastJobIdRef = useRef<string | null>(displayedJob?.job_id ?? null);
   const lastJobStatusRef = useRef<string | null>(displayedJob?.status ?? null);
   const jobLogRef = useRef<HTMLPreElement | null>(null);
+
+  useEffect(() => {
+    setConfirmMajorItem(null);
+    setDismissedJobId(null);
+  }, [machine?.machine_id]);
 
   useEffect(() => {
     const nextId = displayedJob?.job_id ?? null;
@@ -504,10 +510,11 @@ export function CodingCLIsUpdateCard({
                   : null;
             const origin = getCLIInstallOrigin(extItem);
             const originKey = getCLIInstallOriginI18nKey(origin);
-            const showOriginPill =
-              Boolean(originKey) &&
-              !(strategy === "auto_native" && origin === "native_installer") &&
-              !(strategy === "auto_package" && item.package_manager === origin);
+            const showOriginPill = shouldShowCLIOriginBadge(
+              strategy,
+              item.package_manager,
+              origin
+            );
             const shadowedWarning = getCLIShadowedWarning(extItem);
 
             return (

@@ -128,6 +128,10 @@ import {
   sanitizeSafeHttpsUrl,
   selectSafeCompanionUpdateAll,
 } from "./CodingClisCard";
+import {
+  getCompanionCliOriginLabel,
+  shouldShowCompanionCLIOriginBadge,
+} from "./codingClisHelpers";
 
 function renderWithHarness<T>(fn: () => T): T {
   hookHarness.active = true;
@@ -575,7 +579,27 @@ describe("CodingClisCard interactive orchestration — Major Confirm, Serial Upd
     ).toHaveLength(1);
   });
 
-  it("supports auto_native in Companion Update All and renders install_origin & shadowed_warning in EN and zh-CN", () => {
+  it("supports auto_native in Companion Update All and enforces CLI-Fix-1 install_origin enum + badge dedup in EN and zh-CN", () => {
+    // Exact 7 CLI-Fix-1 origin values + dedup matrix
+    expect(getCompanionCliOriginLabel("npm_global", en)).toBe(en.codingClis.originNpmGlobal);
+    expect(getCompanionCliOriginLabel("uv_tool", en)).toBe(en.codingClis.originUvTool);
+    expect(getCompanionCliOriginLabel("native_self_update", en)).toBe(
+      en.codingClis.originNativeSelfUpdate
+    );
+    expect(getCompanionCliOriginLabel("native_installer", en)).toBe(
+      en.codingClis.originNativeInstaller
+    );
+    expect(getCompanionCliOriginLabel("homebrew", en)).toBe(en.codingClis.originHomebrew);
+    expect(getCompanionCliOriginLabel("pinned_custom", en)).toBe(en.codingClis.originPinnedCustom);
+    expect(getCompanionCliOriginLabel("unknown", en)).toBeNull();
+
+    expect(shouldShowCompanionCLIOriginBadge("auto_native", undefined, "native_self_update", en)).toBe(false);
+    expect(shouldShowCompanionCLIOriginBadge("auto_native", undefined, "pinned_custom", en)).toBe(true);
+    expect(shouldShowCompanionCLIOriginBadge("auto_package", "npm", "npm_global", en)).toBe(false);
+    expect(shouldShowCompanionCLIOriginBadge("auto_package", "uv", "uv_tool", en)).toBe(false);
+    expect(shouldShowCompanionCLIOriginBadge("guided_copy", undefined, "homebrew", en)).toBe(true);
+    expect(shouldShowCompanionCLIOriginBadge("guided_copy", undefined, "native_installer", en)).toBe(true);
+
     const extClis: CodingCliUpdateItem[] = [
       {
         cli: "claude",
@@ -588,8 +612,21 @@ describe("CodingClisCard interactive orchestration — Major Confirm, Serial Upd
         bump_kind: "patch",
         check_status: "ok",
         install_strategy: "auto_native",
-        install_origin: "native_installer",
+        install_origin: "native_self_update",
         shadowed_warning: "Found another claude in /opt/homebrew/bin/claude",
+      },
+      {
+        cli: "omp",
+        display_name: "OMP",
+        installed: true,
+        binary_path: "/opt/custom/bin/omp",
+        version: "0.8.0",
+        latest_version: "0.9.0",
+        update_available: true,
+        bump_kind: "minor",
+        check_status: "ok",
+        install_strategy: "auto_native",
+        install_origin: "pinned_custom",
       },
       {
         cli: "codex",
@@ -607,13 +644,13 @@ describe("CodingClisCard interactive orchestration — Major Confirm, Serial Upd
       },
     ];
 
-    expect(selectSafeCompanionUpdateAll(extClis).map((c) => c.cli)).toEqual(["claude"]);
+    expect(selectSafeCompanionUpdateAll(extClis).map((c) => c.cli)).toEqual(["claude", "omp"]);
 
     const extSnap: CodingCliUpdatesSnapshot = {
       ...sampleUpdatesSnap,
       clis: extClis,
-      update_available_count: 2,
-      safe_update_available_count: 1,
+      update_available_count: 3,
+      safe_update_available_count: 2,
     };
 
     const enHtml = renderToStaticMarkup(
@@ -630,6 +667,9 @@ describe("CodingClisCard interactive orchestration — Major Confirm, Serial Upd
     expect(enHtml).toContain('data-testid="companion-cli-action-btn-claude"');
     expect(enHtml).toContain('data-testid="companion-cli-source-claude"');
     expect(enHtml).toContain("via native updater");
+    expect(enHtml).not.toContain('data-testid="companion-cli-origin-claude"');
+    expect(enHtml).toContain('data-testid="companion-cli-origin-omp"');
+    expect(enHtml).toContain("Pinned path");
     expect(enHtml).toContain('data-testid="companion-cli-shadowed-claude"');
     expect(enHtml).toContain("PATH warning:");
     expect(enHtml).toContain('data-testid="companion-cli-origin-codex"');
@@ -647,6 +687,7 @@ describe("CodingClisCard interactive orchestration — Major Confirm, Serial Upd
       />
     );
     expect(zhHtml).toContain("通过内置更新器");
+    expect(zhHtml).toContain("自定义路径");
     expect(zhHtml).toContain("PATH 冲突提示：");
     expect(zhHtml).toContain("Homebrew");
   });

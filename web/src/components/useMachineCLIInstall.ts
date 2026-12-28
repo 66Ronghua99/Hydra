@@ -18,6 +18,10 @@ import {
   type VaultKeyManager,
 } from "@hydra/protocol";
 import {
+  captureCacheEpoch,
+  isCacheEpochCurrent,
+} from "../cache/cacheLifecycle.js";
+import {
   applyCLIInstallJobEventToStatus,
   buildQuickEnableCLIPayload,
   countSkippedMajorUpdates,
@@ -25,7 +29,6 @@ import {
   isCLIInstallJobEventPayload,
   isTerminalCLIInstallStatus,
   selectSafeUpdateAllCLIs,
-  type BatchCLIUpdateFailure,
   type BatchCLIUpdateState,
 } from "./machineCliHelpers.js";
 import { isLegacyUnsupportedError } from "./machineConfigHelpers.js";
@@ -37,6 +40,13 @@ import {
   EMPTY_CLI_INSTALL_ENTRY,
   useCliInstallStore,
 } from "../stores/cliInstallStore.js";
+import {
+  cancelMachineCLIBatchUpdate,
+  hasActiveMachineCLIBatchRun,
+  notifyBatchRunnerJobSnapshot,
+  startMachineCLIBatchUpdate,
+  startSingleCLIInstallPoll,
+} from "../stores/cliInstallBatchRunner.js";
 import { useTranslation } from "../i18n/index.js";
 
 export interface UseMachineCLIInstallOptions {
@@ -86,11 +96,6 @@ export interface UseMachineCLIInstallResult {
   dismissBatchUpdate: () => void;
 }
 
-interface PendingJobWaiter {
-  jobId: string;
-  resolve: (job: CLIInstallJobSnapshot | null) => void;
-}
-
 export function useMachineCLIInstall({
   client,
   vault,
@@ -136,14 +141,6 @@ export function useMachineCLIInstall({
   const refreshedSucceededJobIdRef = useRef<string | null>(null);
   const initialCliStatusRef = useRef(initialCliStatus);
   const skipInitialFetchRef = useRef(skipInitialFetch);
-  const prevMachineIdRef = useRef<string | null>(machineId);
-
-  // Batch serial update orchestrator refs (strictly scoped to active machine + runId)
-  const batchRunIdRef = useRef(0);
-  const batchCancelRequestedRef = useRef(false);
-  const batchActiveJobIdRef = useRef<string | null>(null);
-  const pendingJobWaiterRef = useRef<PendingJobWaiter | null>(null);
-  const batchPollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const activeMachineIdRef = useRef<string | null>(machineId);
   activeMachineIdRef.current = machineId;
@@ -185,36 +182,16 @@ export function useMachineCLIInstall({
     []
   );
 
-  const setBatchUpdateForMachine = useCallback(
-    (
-      targetMachineId: string | null,
-      next:
-        | BatchCLIUpdateState
-        | null
-        | ((prev: BatchCLIUpdateState | null) => BatchCLIUpdateState | null)
-    ) => {
-      if (!targetMachineId) {
-        setBatchUpdateLocal(next);
-        return;
-      }
-      useCliInstallStore.getState().setBatchUpdate(targetMachineId, next);
-      if (activeMachineIdRef.current === targetMachineId) {
-        const latest =
-          useCliInstallStore.getState().byMachine[targetMachineId]?.batchUpdate ?? null;
-        setBatchUpdateLocal(latest);
-      }
-    },
-    []
-  );
-
   const setCliStatusForMachineRef = useRef(setCliStatusForMachine);
   setCliStatusForMachineRef.current = setCliStatusForMachine;
   const setLegacyUnsupportedForMachineRef = useRef(setLegacyUnsupportedForMachine);
   setLegacyUnsupportedForMachineRef.current = setLegacyUnsupportedForMachine;
+  const onDiscoveryNeededRef = useRef(onDiscoveryNeeded);
+  onDiscoveryNeededRef.current = onDiscoveryNeeded;
 
   // Keep local state synchronized with shared per-machine Zustand store
   // (enables instant sync across Machine & Skills and System Updates tabs,
-  // and automatic wipe on executeSessionTeardown without needing useSyncExternalStore).
+  // and automatic wipe on executeSessionTeardown without requiring useSyncExternalStore).
   useEffect(() => {
     if (!machineId) return;
     return useCliInstallStore.subscribe((state) => {
@@ -227,30 +204,11 @@ export function useMachineCLIInstall({
     });
   }, [machineId]);
 
-  const clearBatchWaiter = useCallback((resolvedJob: CLIInstallJobSnapshot | null = null) => {
-    if (batchPollTimerRef.current !== null) {
-      clearInterval(batchPollTimerRef.current);
-      batchPollTimerRef.current = null;
-    }
-    const waiter = pendingJobWaiterRef.current;
-    pendingJobWaiterRef.current = null;
-    waiter?.resolve(resolvedJob);
-  }, []);
-
-  const clearBatchWaiterRef = useRef(clearBatchWaiter);
-  clearBatchWaiterRef.current = clearBatchWaiter;
-  const onDiscoveryNeededRef = useRef(onDiscoveryNeeded);
-  onDiscoveryNeededRef.current = onDiscoveryNeeded;
-
   useEffect(() => {
     return () => {
       activeMachineIdRef.current = null;
       cliStatusReqSeqRef.current += 1;
       cliActionSeqRef.current += 1;
-      batchRunIdRef.current += 1;
-      batchCancelRequestedRef.current = true;
-      batchActiveJobIdRef.current = null;
-      clearBatchWaiterRef.current(null);
     };
   }, []);
 
@@ -265,6 +223,7 @@ export function useMachineCLIInstall({
       };
       const targetMachineId = machineId;
       const seq = ++cliStatusReqSeqRef.current;
+      const epoch = captureCacheEpoch(targetMachineId);
       setLoadingCliStatus(true);
       if (normalized.checkUpdates) {
         setCheckingCliUpdates(true);
@@ -275,27 +234,35 @@ export function useMachineCLIInstall({
           ActionGetMachineCLIStatus,
           reqPayload
         );
-        if (seq !== cliStatusReqSeqRef.current || activeMachineIdRef.current !== targetMachineId) {
+        if (
+          seq !== cliStatusReqSeqRef.current ||
+          activeMachineIdRef.current !== targetMachineId ||
+          !isCacheEpochCurrent(targetMachineId, epoch)
+        ) {
           return;
         }
         if (resp.error) {
           if (isLegacyUnsupportedError(resp.error.code, resp.error.message)) {
-            setLegacyUnsupportedForMachine(targetMachineId, true);
-            setCliStatusForMachine(targetMachineId, null);
+            setLegacyUnsupportedForMachineRef.current(targetMachineId, true);
+            setCliStatusForMachineRef.current(targetMachineId, null);
           }
           return;
         }
         if (resp.payload) {
-          setLegacyUnsupportedForMachine(targetMachineId, false);
+          setLegacyUnsupportedForMachineRef.current(targetMachineId, false);
           const incoming = resp.payload;
-          setCliStatusForMachine(targetMachineId, (prev) => {
+          setCliStatusForMachineRef.current(targetMachineId, (prev) => {
             if (prev && prev.machine_id === incoming.machine_id) {
               let next = incoming;
               if (prev.last_job) {
-                next = applyCLIInstallJobEventToStatus(next, prev.last_job, targetMachineId) ?? next;
+                next =
+                  applyCLIInstallJobEventToStatus(next, prev.last_job, targetMachineId) ??
+                  next;
               }
               if (prev.active_job && !next.active_job && !next.last_job) {
-                next = applyCLIInstallJobEventToStatus(next, prev.active_job, targetMachineId) ?? next;
+                next =
+                  applyCLIInstallJobEventToStatus(next, prev.active_job, targetMachineId) ??
+                  next;
               }
               return next;
             }
@@ -313,7 +280,7 @@ export function useMachineCLIInstall({
         }
       }
     },
-    [client, machineId, machineOnline, setCliStatusForMachine, setLegacyUnsupportedForMachine]
+    [client, machineId, machineOnline]
   );
 
   const loadCliStatusRef = useRef(loadCliStatus);
@@ -324,21 +291,12 @@ export function useMachineCLIInstall({
   }, [loadCliStatus]);
 
   useEffect(() => {
-    const switchedMachine = prevMachineIdRef.current !== machineId;
-    prevMachineIdRef.current = machineId;
-
     setLoadingCliStatus(false);
     setCheckingCliUpdates(false);
     setStartingCliInstall(false);
     setCancellingCliInstall(false);
     setCliInstallActionErr("");
     setQuickEnablingCli(null);
-    if (switchedMachine) {
-      batchRunIdRef.current += 1;
-      batchCancelRequestedRef.current = true;
-      batchActiveJobIdRef.current = null;
-      clearBatchWaiterRef.current(null);
-    }
 
     if (!machineId) {
       cliStatusReqSeqRef.current += 1;
@@ -385,6 +343,7 @@ export function useMachineCLIInstall({
   // Subscribe to live `machine.cli_install_updated` events for the active machine
   useEffect(() => {
     if (!machineId || typeof client.subscribeEvent !== "function") return;
+    const subEpoch = captureCacheEpoch(machineId);
     return client.subscribeEvent((frame) => {
       if (frame.type !== "event" || frame.action !== EventMachineCLIInstallUpdated) {
         return;
@@ -393,6 +352,7 @@ export function useMachineCLIInstall({
       const evMachineId = frame.payload.machine_id || frame.machine_id || "";
       if (evMachineId && evMachineId !== machineId) return;
       if (activeMachineIdRef.current !== machineId) return;
+      if (!isCacheEpochCurrent(machineId, subEpoch)) return;
 
       const snapshot: CLIInstallJobSnapshot = {
         ...frame.payload,
@@ -401,14 +361,7 @@ export function useMachineCLIInstall({
       setCliStatusForMachineRef.current(machineId, (prev) =>
         applyCLIInstallJobEventToStatus(prev, snapshot, machineId)
       );
-
-      if (
-        pendingJobWaiterRef.current &&
-        pendingJobWaiterRef.current.jobId === snapshot.job_id &&
-        isTerminalCLIInstallStatus(snapshot.status)
-      ) {
-        clearBatchWaiterRef.current(snapshot);
-      }
+      notifyBatchRunnerJobSnapshot(machineId, snapshot, isTerminalCLIInstallStatus);
 
       if (
         snapshot.status === "succeeded" &&
@@ -421,8 +374,9 @@ export function useMachineCLIInstall({
     });
   }, [client, machineId]);
 
-  // Lightweight polling fallback for single-CLI install/update jobs so a dropped
-  // WebSocket event never leaves the UI spinning or stuck on stale status.
+  // Lightweight chained-timeout polling fallback with exponential backoff for
+  // single-CLI install/update jobs so dropped WS events never leave spinners stuck,
+  // while terminal/auth/legacy errors or logout/revocation stop polling immediately.
   const activeSingleJobId =
     cliStatus?.active_job?.status === "running" ? cliStatus.active_job.job_id : null;
   const isBatchRunning = Boolean(batchUpdate?.running);
@@ -438,68 +392,23 @@ export function useMachineCLIInstall({
       return;
     }
 
-    let cancelled = false;
-    let pollInFlight = false;
-    let timer: ReturnType<typeof setInterval> | null = null;
-
-    const stopPolling = () => {
-      cancelled = true;
-      if (timer !== null) {
-        clearInterval(timer);
-        timer = null;
-      }
-    };
-
-    timer = setInterval(() => {
-      if (cancelled || pollInFlight || activeMachineIdRef.current !== machineId) {
-        return;
-      }
-      pollInFlight = true;
-      void client
-        .rpc<GetMachineCLIStatusResponse>(machineId, ActionGetMachineCLIStatus, {})
-        .then((resp) => {
-          if (cancelled || activeMachineIdRef.current !== machineId) return;
-          const payload = resp.payload;
-          if (!payload) return;
-
-          const matched =
-            payload.last_job?.job_id === activeSingleJobId
-              ? payload.last_job
-              : payload.active_job?.job_id === activeSingleJobId
-                ? payload.active_job
-                : !payload.active_job && payload.last_job
-                  ? payload.last_job
-                  : null;
-
-          if (matched) {
-            setCliStatusForMachineRef.current(machineId, (prev) =>
-              applyCLIInstallJobEventToStatus(prev ?? payload, matched, machineId)
-            );
-            if (isTerminalCLIInstallStatus(matched.status)) {
-              stopPolling();
-              if (
-                matched.status === "succeeded" &&
-                refreshedSucceededJobIdRef.current !== matched.job_id
-              ) {
-                refreshedSucceededJobIdRef.current = matched.job_id;
-                void onDiscoveryNeededRef.current?.();
-                void loadCliStatusRef.current(false);
-              }
-            }
-          } else if (!payload.active_job) {
-            setCliStatusForMachineRef.current(machineId, payload);
-            stopPolling();
-          }
-        })
-        .catch(() => {
-          // Transient poll failure; next tick or WS event will retry
-        })
-        .finally(() => {
-          pollInFlight = false;
-        });
-    }, singlePollIntervalMs);
-
-    return stopPolling;
+    return startSingleCLIInstallPoll({
+      client,
+      machineId,
+      activeJobId: activeSingleJobId,
+      baseIntervalMs: singlePollIntervalMs,
+      isMachineStillActive: () => activeMachineIdRef.current === machineId,
+      isLegacyUnsupported: isLegacyUnsupportedError,
+      isTerminalStatus: isTerminalCLIInstallStatus,
+      applyJobEvent: applyCLIInstallJobEventToStatus,
+      onJobSucceeded: (jobId) => {
+        if (refreshedSucceededJobIdRef.current !== jobId) {
+          refreshedSucceededJobIdRef.current = jobId;
+          void onDiscoveryNeededRef.current?.();
+          void loadCliStatusRef.current(false);
+        }
+      },
+    });
   }, [
     client,
     machineId,
@@ -509,68 +418,6 @@ export function useMachineCLIInstall({
     singlePollIntervalMs,
   ]);
 
-  const waitForJobTerminal = useCallback(
-    (
-      targetMachineId: string,
-      runId: number,
-      initialJob: CLIInstallJobSnapshot
-    ): Promise<CLIInstallJobSnapshot | null> => {
-      if (isTerminalCLIInstallStatus(initialJob.status)) {
-        return Promise.resolve(initialJob);
-      }
-      return new Promise((resolve) => {
-        pendingJobWaiterRef.current = {
-          jobId: initialJob.job_id,
-          resolve,
-        };
-        if (batchPollTimerRef.current !== null) {
-          clearInterval(batchPollTimerRef.current);
-        }
-        batchPollTimerRef.current = setInterval(() => {
-          if (
-            activeMachineIdRef.current !== targetMachineId ||
-            batchRunIdRef.current !== runId ||
-            batchCancelRequestedRef.current
-          ) {
-            clearBatchWaiter(null);
-            return;
-          }
-          if (typeof client.rpc !== "function") return;
-          void client
-            .rpc<GetMachineCLIStatusResponse>(targetMachineId, ActionGetMachineCLIStatus, {})
-            .then((resp) => {
-              if (
-                activeMachineIdRef.current !== targetMachineId ||
-                batchRunIdRef.current !== runId
-              ) {
-                return;
-              }
-              const payload = resp.payload;
-              if (!payload) return;
-              const matched =
-                payload.last_job?.job_id === initialJob.job_id
-                  ? payload.last_job
-                  : payload.active_job?.job_id === initialJob.job_id
-                    ? payload.active_job
-                    : null;
-              if (matched) {
-                setCliStatusForMachine(targetMachineId, (prev) =>
-                  applyCLIInstallJobEventToStatus(prev, matched, targetMachineId)
-                );
-                if (isTerminalCLIInstallStatus(matched.status)) {
-                  clearBatchWaiter(matched);
-                }
-              }
-            })
-            .catch(() => {
-              // Transient poll error; WS or next poll tick will resolve
-            });
-        }, batchPollIntervalMs);
-      });
-    },
-    [client, batchPollIntervalMs, clearBatchWaiter, setCliStatusForMachine]
-  );
-
   const handleStartCLIInstall = useCallback(
     async (cli: string, action: "install" | "update", useMachineProxy?: boolean) => {
       if (
@@ -578,7 +425,8 @@ export function useMachineCLIInstall({
         !machine.online ||
         machine.mode === "readonly" ||
         startingCliInstall ||
-        batchUpdate?.running
+        batchUpdate?.running ||
+        hasActiveMachineCLIBatchRun(machine.machine_id)
       ) {
         return;
       }
@@ -588,9 +436,11 @@ export function useMachineCLIInstall({
       }
       const targetMachineId = machine.machine_id;
       const actionSeq = ++cliActionSeqRef.current;
+      const epoch = captureCacheEpoch(targetMachineId);
       const isStillCurrent = () =>
         activeMachineIdRef.current === targetMachineId &&
-        cliActionSeqRef.current === actionSeq;
+        cliActionSeqRef.current === actionSeq &&
+        isCacheEpochCurrent(targetMachineId, epoch);
 
       setStartingCliInstall(true);
       setCliInstallActionErr("");
@@ -619,7 +469,7 @@ export function useMachineCLIInstall({
           return;
         }
         if (resp.payload?.job) {
-          setCliStatusForMachine(targetMachineId, (prev) =>
+          setCliStatusForMachineRef.current(targetMachineId, (prev) =>
             applyCLIInstallJobEventToStatus(prev, resp.payload!.job, targetMachineId)
           );
         }
@@ -629,21 +479,15 @@ export function useMachineCLIInstall({
           e instanceof Error ? e.message : t("machineConfig.cliInstallErrStart")
         );
       } finally {
-        if (isStillCurrent()) {
+        if (
+          activeMachineIdRef.current === targetMachineId &&
+          cliActionSeqRef.current === actionSeq
+        ) {
           setStartingCliInstall(false);
         }
       }
     },
-    [
-      client,
-      vault,
-      machine,
-      startingCliInstall,
-      batchUpdate?.running,
-      onRequestUnlock,
-      setCliStatusForMachine,
-      t,
-    ]
+    [client, vault, machine, startingCliInstall, batchUpdate?.running, onRequestUnlock, t]
   );
 
   const handleCancelCLIInstall = useCallback(
@@ -657,9 +501,11 @@ export function useMachineCLIInstall({
       }
       const targetMachineId = machine.machine_id;
       const actionSeq = ++cliActionSeqRef.current;
+      const epoch = captureCacheEpoch(targetMachineId);
       const isStillCurrent = () =>
         activeMachineIdRef.current === targetMachineId &&
-        cliActionSeqRef.current === actionSeq;
+        cliActionSeqRef.current === actionSeq &&
+        isCacheEpochCurrent(targetMachineId, epoch);
 
       setCancellingCliInstall(true);
       setCliInstallActionErr("");
@@ -682,7 +528,7 @@ export function useMachineCLIInstall({
           return;
         }
         if (resp.payload?.job) {
-          setCliStatusForMachine(targetMachineId, (prev) =>
+          setCliStatusForMachineRef.current(targetMachineId, (prev) =>
             applyCLIInstallJobEventToStatus(prev, resp.payload!.job, targetMachineId)
           );
         }
@@ -692,12 +538,15 @@ export function useMachineCLIInstall({
           e instanceof Error ? e.message : t("machineConfig.cliInstallErrCancel")
         );
       } finally {
-        if (isStillCurrent()) {
+        if (
+          activeMachineIdRef.current === targetMachineId &&
+          cliActionSeqRef.current === actionSeq
+        ) {
           setCancellingCliInstall(false);
         }
       }
     },
-    [client, vault, machine, cancellingCliInstall, onRequestUnlock, setCliStatusForMachine, t]
+    [client, vault, machine, cancellingCliInstall, onRequestUnlock, t]
   );
 
   const handleStartBatchUpdateAll = useCallback(
@@ -710,6 +559,7 @@ export function useMachineCLIInstall({
         !currentStatus ||
         startingCliInstall ||
         batchUpdate?.running ||
+        hasActiveMachineCLIBatchRun(machine.machine_id) ||
         currentStatus.active_job?.status === "running"
       ) {
         return;
@@ -723,193 +573,52 @@ export function useMachineCLIInstall({
       }
 
       const targetMachineId = machine.machine_id;
-      const runId = ++batchRunIdRef.current;
-      batchCancelRequestedRef.current = false;
-      batchActiveJobIdRef.current = null;
-      const skippedMajorCount = countSkippedMajorUpdates(currentStatus.clis);
-      const queue = targets.map((item) => item.cli);
-      const succeeded: string[] = [];
-      const failed: BatchCLIUpdateFailure[] = [];
-      let cancelled = false;
-
-      const isRunCurrent = () =>
-        activeMachineIdRef.current === targetMachineId && batchRunIdRef.current === runId;
-
       setCliInstallActionErr("");
-      setBatchUpdateForMachine(targetMachineId, {
-        running: true,
-        queue,
-        total: queue.length,
-        currentIndex: 0,
-        currentCli: queue[0] ?? null,
-        succeeded: [],
-        failed: [],
-        cancelled: false,
-        skippedMajorCount,
-        finished: false,
+
+      await startMachineCLIBatchUpdate({
+        machineId: targetMachineId,
+        queue: targets.map((item) => item.cli),
+        skippedMajorCount: countSkippedMajorUpdates(currentStatus.clis),
+        useMachineProxy,
+        client,
+        vault,
+        batchPollIntervalMs,
+        errStartFallback: t("machineConfig.cliInstallErrStart"),
+        errFailedFallback: t("machineConfig.cliJobStatusFailed"),
+        onRequestUnlock,
+        onActionError: (msg) => {
+          if (activeMachineIdRef.current === targetMachineId) {
+            setCliInstallActionErr(msg);
+          }
+        },
+        onDiscoveryNeeded: () => onDiscoveryNeededRef.current?.() ?? Promise.resolve(),
+        onReloadStatus: () =>
+          activeMachineIdRef.current === targetMachineId
+            ? loadCliStatusRef.current(false)
+            : Promise.resolve(),
+        applyJobEvent: applyCLIInstallJobEventToStatus,
+        isTerminalStatus: isTerminalCLIInstallStatus,
       });
-
-      for (let i = 0; i < queue.length; i++) {
-        if (!isRunCurrent() || batchCancelRequestedRef.current) {
-          cancelled = true;
-          break;
-        }
-        const cli = queue[i]!;
-        setBatchUpdateForMachine(targetMachineId, {
-          running: true,
-          queue,
-          total: queue.length,
-          currentIndex: i,
-          currentCli: cli,
-          succeeded: [...succeeded],
-          failed: [...failed],
-          cancelled: false,
-          skippedMajorCount,
-          finished: false,
-        });
-
-        if (!vault.isUnlocked()) {
-          onRequestUnlock();
-          cancelled = true;
-          break;
-        }
-
-        try {
-          const payload: InstallMachineCLIPayload = {
-            cli,
-            action: "update",
-            ...(typeof useMachineProxy === "boolean"
-              ? { use_machine_proxy: useMachineProxy }
-              : {}),
-          };
-          const env = await vault.signWriteEnvelope(
-            targetMachineId,
-            ActionInstallMachineCLI,
-            payload
-          );
-          if (!isRunCurrent() || batchCancelRequestedRef.current) {
-            cancelled = true;
-            break;
-          }
-          const resp = await client.rpc<InstallMachineCLIResponse>(
-            targetMachineId,
-            ActionInstallMachineCLI,
-            env
-          );
-          if (!isRunCurrent() || batchCancelRequestedRef.current) {
-            cancelled = true;
-            break;
-          }
-          if (resp.error) {
-            const errMsg = resp.error.message || t("machineConfig.cliInstallErrStart");
-            if (resp.error.code === "ERR_MACHINE_READONLY") {
-              setCliInstallActionErr(errMsg);
-              failed.push({ cli, error: errMsg });
-              cancelled = true;
-              break;
-            }
-            failed.push({ cli, error: errMsg });
-            continue;
-          }
-          const job = resp.payload?.job;
-          if (!job) {
-            failed.push({ cli, error: t("machineConfig.cliInstallErrStart") });
-            continue;
-          }
-          batchActiveJobIdRef.current = job.job_id;
-          setCliStatusForMachine(targetMachineId, (prev) =>
-            applyCLIInstallJobEventToStatus(prev, job, targetMachineId)
-          );
-
-          const finalJob = await waitForJobTerminal(targetMachineId, runId, job);
-          batchActiveJobIdRef.current = null;
-          if (!isRunCurrent() || batchCancelRequestedRef.current) {
-            cancelled = true;
-            break;
-          }
-          if (!finalJob || finalJob.status === "cancelled") {
-            cancelled = true;
-            break;
-          }
-          if (finalJob.status === "succeeded") {
-            succeeded.push(cli);
-          } else {
-            failed.push({
-              cli,
-              error: finalJob.error || t("machineConfig.cliJobStatusFailed"),
-            });
-          }
-        } catch (e) {
-          batchActiveJobIdRef.current = null;
-          if (!isRunCurrent() || batchCancelRequestedRef.current) {
-            cancelled = true;
-            break;
-          }
-          failed.push({
-            cli,
-            error: e instanceof Error ? e.message : t("machineConfig.cliInstallErrStart"),
-          });
-        }
-      }
-
-      batchActiveJobIdRef.current = null;
-      if (!isRunCurrent()) return;
-
-      setBatchUpdateForMachine(targetMachineId, {
-        running: false,
-        queue,
-        total: queue.length,
-        currentIndex: queue.length,
-        currentCli: null,
-        succeeded,
-        failed,
-        cancelled,
-        skippedMajorCount,
-        finished: true,
-      });
-
-      void onDiscoveryNeeded?.();
-      void loadCliStatus(false);
     },
-    [
-      machine,
-      startingCliInstall,
-      batchUpdate?.running,
-      vault,
-      onRequestUnlock,
-      client,
-      t,
-      waitForJobTerminal,
-      onDiscoveryNeeded,
-      loadCliStatus,
-      setCliStatusForMachine,
-      setBatchUpdateForMachine,
-    ]
+    [machine, startingCliInstall, batchUpdate?.running, vault, onRequestUnlock, client, batchPollIntervalMs, t]
   );
 
   const handleCancelBatchUpdate = useCallback(async () => {
-    batchCancelRequestedRef.current = true;
-    const activeJobId = batchActiveJobIdRef.current ?? cliStatusRef.current?.active_job?.job_id;
-    clearBatchWaiter(null);
-    setBatchUpdateForMachine(activeMachineIdRef.current, (prev) =>
-      prev
-        ? {
-            ...prev,
-            running: false,
-            currentCli: null,
-            cancelled: true,
-            finished: true,
-          }
-        : null
-    );
+    const activeJobId = cancelMachineCLIBatchUpdate(activeMachineIdRef.current);
     if (activeJobId) {
       await handleCancelCLIInstall(activeJobId);
     }
-  }, [clearBatchWaiter, handleCancelCLIInstall, setBatchUpdateForMachine]);
+  }, [handleCancelCLIInstall]);
 
   const dismissBatchUpdate = useCallback(() => {
-    setBatchUpdateForMachine(activeMachineIdRef.current, null);
-  }, [setBatchUpdateForMachine]);
+    const targetMachineId = activeMachineIdRef.current;
+    if (!targetMachineId) {
+      setBatchUpdateLocal(null);
+      return;
+    }
+    useCliInstallStore.getState().setBatchUpdate(targetMachineId, null);
+    setBatchUpdateLocal(null);
+  }, []);
 
   const handleQuickEnableCLI = useCallback(
     async (cli: string, job: CLIInstallJobSnapshot) => {

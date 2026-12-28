@@ -85,7 +85,11 @@ export function CodingCliLogPanel({
                 : t.codingClis.logEmptyPlaceholder}
           </pre>
           {progressEvent.error && (
-            <div className="alert alert-danger" style={{ marginTop: 6, marginBottom: 0 }}>
+            <div
+              role="alert"
+              className="alert alert-danger"
+              style={{ marginTop: 6, marginBottom: 0 }}
+            >
               {progressEvent.error}
             </div>
           )}

@@ -31,6 +31,7 @@ import {
   getCLIShadowedWarning,
   isAutoManagedCLIStrategy,
   sanitizeSafeHttpsUrl,
+  shouldShowCLIOriginBadge,
   type ExtendedMachineCLIItemStatus,
 } from "./machineCliHelpers.js";
 import { useTranslation } from "../i18n/index.js";
@@ -132,10 +133,11 @@ export function MachineCLIInstallCardSection({
   const isGuided = strategy === "guided_copy";
   const origin = getCLIInstallOrigin(extCliItem);
   const originKey = getCLIInstallOriginI18nKey(origin);
-  const showOriginBadge =
-    Boolean(originKey) &&
-    !(strategy === "auto_native" && origin === "native_installer") &&
-    !(strategy === "auto_package" && cliItem?.package_manager === origin);
+  const showOriginBadge = shouldShowCLIOriginBadge(
+    strategy,
+    cliItem?.package_manager,
+    origin
+  );
   const shadowedWarning = getCLIShadowedWarning(extCliItem);
   const hasGuidedProxy = Boolean(cliItem?.guided_command_with_proxy);
   const safePrereqDocsUrl = sanitizeSafeHttpsUrl(cliItem?.install_prereq_docs_url);

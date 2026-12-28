@@ -518,13 +518,14 @@ export const en = {
     retryBtn: "Retry",
     viaNativeUpdater: "via native updater",
     viaPkgMgrPrefix: "via",
-    originNpm: "npm",
-    originUv: "uv",
+    originNpmGlobal: "npm global",
+    originUvTool: "uv tool",
+    originNativeSelfUpdate: "Native updater",
     originNativeInstaller: "Native installer",
     originHomebrew: "Homebrew",
     originPinnedCustom: "Pinned path",
-    originSystemPackage: "System package",
     shadowedWarningLabel: "PATH warning:",
+    batchDismissAria: "Dismiss batch update summary",
   },
 };
 

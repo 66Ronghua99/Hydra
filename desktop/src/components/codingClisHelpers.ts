@@ -62,21 +62,42 @@ export function getCompanionCliOriginLabel(
   t: DesktopMessages
 ): string | null {
   switch ((origin ?? "").trim().toLowerCase()) {
-    case "npm":
-      return t.codingClis.originNpm;
-    case "uv":
-      return t.codingClis.originUv;
+    case "npm_global":
+      return t.codingClis.originNpmGlobal;
+    case "uv_tool":
+      return t.codingClis.originUvTool;
+    case "native_self_update":
+      return t.codingClis.originNativeSelfUpdate;
     case "native_installer":
       return t.codingClis.originNativeInstaller;
     case "homebrew":
       return t.codingClis.originHomebrew;
     case "pinned_custom":
       return t.codingClis.originPinnedCustom;
-    case "system_package":
-      return t.codingClis.originSystemPackage;
     default:
       return null;
   }
+}
+
+export function shouldShowCompanionCLIOriginBadge(
+  strategy: string | undefined,
+  packageManager: string | undefined,
+  origin: string | undefined,
+  t: DesktopMessages
+): boolean {
+  const normOrigin = (origin ?? "").trim().toLowerCase();
+  if (!getCompanionCliOriginLabel(normOrigin, t)) return false;
+  const normPm = (packageManager ?? "").trim().toLowerCase();
+  if (strategy === "auto_native" && normOrigin === "native_self_update") {
+    return false;
+  }
+  if (strategy === "auto_package" && normPm === "npm" && normOrigin === "npm_global") {
+    return false;
+  }
+  if (strategy === "auto_package" && normPm === "uv" && normOrigin === "uv_tool") {
+    return false;
+  }
+  return true;
 }
 
 /**

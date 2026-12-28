@@ -34,8 +34,6 @@ export {
   formatCompanionRelativeChecked,
   sanitizeSafeHttpsUrl,
   selectSafeCompanionUpdateAll,
-  type CompanionBatchUpdateState,
-  type WindowsCliInstallGuideItem,
 } from "./codingClisHelpers";
 
 export interface CodingClisCardProps {
@@ -553,6 +551,7 @@ export function CodingClisCard({
             <button
               type="button"
               className="btn btn-secondary"
+              aria-label={t.codingClis.batchDismissAria}
               onClick={() => setBatchState(null)}
               data-testid="companion-cli-batch-dismiss-btn"
             >

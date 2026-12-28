@@ -118,9 +118,7 @@ export function applyCLIInstallJobEventToStatus(
   const baseForMerge =
     prevStatus.active_job?.job_id === incomingJob.job_id
       ? prevStatus.active_job
-      : prevStatus.last_job?.job_id === incomingJob.job_id
-        ? prevStatus.last_job
-        : null;
+      : prevStatus.last_job;
   const mergedTerminal = mergeCLIInstallJobSnapshot(
     baseForMerge,
     incomingJob,
@@ -295,20 +293,17 @@ export function sanitizeSafeHttpsUrl(raw?: string): string | null {
   }
 }
 
-export type {
-  BatchCLIUpdateFailure,
-  BatchCLIUpdateState,
-} from "../stores/cliInstallStore.js";
+export type { BatchCLIUpdateState } from "../stores/cliInstallStore.js";
 
 export type ExtendedCLIInstallStrategy = "auto_package" | "auto_native" | "guided_copy";
 
 export type CLIInstallOrigin =
-  | "npm"
-  | "uv"
+  | "npm_global"
+  | "uv_tool"
+  | "native_self_update"
   | "native_installer"
   | "homebrew"
   | "pinned_custom"
-  | "system_package"
   | "unknown"
   | (string & {});
 
@@ -346,30 +341,55 @@ export function getCLIShadowedWarning(
 }
 
 export type CLIOriginI18nKey =
-  | "machineConfig.cliOrigin.npm"
-  | "machineConfig.cliOrigin.uv"
+  | "machineConfig.cliOrigin.npm_global"
+  | "machineConfig.cliOrigin.uv_tool"
+  | "machineConfig.cliOrigin.native_self_update"
   | "machineConfig.cliOrigin.native_installer"
   | "machineConfig.cliOrigin.homebrew"
-  | "machineConfig.cliOrigin.pinned_custom"
-  | "machineConfig.cliOrigin.system_package";
+  | "machineConfig.cliOrigin.pinned_custom";
 
 export function getCLIInstallOriginI18nKey(origin?: string): CLIOriginI18nKey | null {
   switch ((origin ?? "").trim().toLowerCase()) {
-    case "npm":
-      return "machineConfig.cliOrigin.npm";
-    case "uv":
-      return "machineConfig.cliOrigin.uv";
+    case "npm_global":
+      return "machineConfig.cliOrigin.npm_global";
+    case "uv_tool":
+      return "machineConfig.cliOrigin.uv_tool";
+    case "native_self_update":
+      return "machineConfig.cliOrigin.native_self_update";
     case "native_installer":
       return "machineConfig.cliOrigin.native_installer";
     case "homebrew":
       return "machineConfig.cliOrigin.homebrew";
     case "pinned_custom":
       return "machineConfig.cliOrigin.pinned_custom";
-    case "system_package":
-      return "machineConfig.cliOrigin.system_package";
     default:
       return null;
   }
+}
+
+/**
+ * Determines whether the `install_origin` pill adds non-redundant information beyond
+ * the primary update source label (`via native updater`, `via npm`, `via uv`).
+ * Preserves `pinned_custom` alongside `auto_native`, and suppresses only exact duplicates.
+ */
+export function shouldShowCLIOriginBadge(
+  strategy?: string,
+  packageManager?: string,
+  origin?: string
+): boolean {
+  const normOrigin = (origin ?? "").trim().toLowerCase();
+  if (!getCLIInstallOriginI18nKey(normOrigin)) return false;
+  const normPm = (packageManager ?? "").trim().toLowerCase();
+  if (strategy === "auto_native" && normOrigin === "native_self_update") {
+    return false;
+  }
+  if (strategy === "auto_package" && normPm === "npm" && normOrigin === "npm_global") {
+    return false;
+  }
+  if (strategy === "auto_package" && normPm === "uv" && normOrigin === "uv_tool") {
+    return false;
+  }
+  return true;
 }
 
 /**
