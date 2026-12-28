@@ -141,7 +141,7 @@ describe("Mobile-APP Phase 1 primitives", () => {
   });
 });
 
-describe("Mobile Workroom Composer & Bug B (iOS WebKit native <label htmlFor> + sr-only)", () => {
+describe("Mobile Workroom Composer & Direct Overlay Image Picker", () => {
   const noopKeyboard = {
     onKeyDown: () => {},
     onCompositionStart: () => {},
@@ -169,7 +169,7 @@ describe("Mobile Workroom Composer & Bug B (iOS WebKit native <label htmlFor> + 
     });
   });
 
-  it("renders mobile RoomFeedComposer with single-row To: trigger, 16px 1-row textarea, + button, and sr-only file input (NOT hidden)", () => {
+  it("renders mobile RoomFeedComposer with single-row To: trigger, 16px 1-row textarea, + button, and direct overlay <input type=file accept=image/*> inside MobileBottomSheet", () => {
     const room = makeTenMemberWorkroom();
     const html = renderToStaticMarkup(
       <RoomFeedComposer
@@ -186,6 +186,7 @@ describe("Mobile Workroom Composer & Bug B (iOS WebKit native <label htmlFor> + 
         busyTargetedMembers={[]}
         composerKeyboard={noopKeyboard}
         isMobile={true}
+        initialActionsSheetOpen={true}
         t={t}
         onDraftBodyChange={vi.fn()}
         onClearQuote={vi.fn()}
@@ -202,12 +203,20 @@ describe("Mobile Workroom Composer & Bug B (iOS WebKit native <label htmlFor> + 
     expect(html).toContain('placeholder="Message the room..."');
     // Must NOT render desktop multi-row recipient chips wall
     expect(html).not.toContain("@dev-10");
-    // Bug B: file input MUST use sr-only, NEVER display:none (`hidden`)
-    expect(html).toMatch(/<input[^>]*data-testid="feed-image-input"[^>]*class="sr-only"/);
-    expect(html).not.toMatch(/<input[^>]*data-testid="feed-image-input"[^>]*class="hidden"/);
+    // Mobile actions sheet uses a direct-hit full-bleed transparent <input type="file" accept="image/*">
+    // instead of cross-layer <label htmlFor> -> remote sr-only/aria-hidden input.
+    expect(html).toContain('data-testid="mobile-composer-actions-sheet"');
+    expect(html).toContain('data-testid="mobile-attach-image-label"');
+    expect(html).toMatch(
+      /<input[^>]*type="file"[^>]*data-testid="feed-image-input"[^>]*accept="image\/\*"[^>]*multiple=""/
+    );
+    expect(html).toContain("absolute inset-0 z-10 h-full w-full opacity-0");
+    expect(html).not.toMatch(/<input[^>]*data-testid="feed-image-input"[^>]*sr-only/);
+    expect(html).not.toMatch(/<input[^>]*data-testid="feed-image-input"[^>]*aria-hidden="true"/);
+    expect(html).not.toMatch(/<label[^>]*data-testid="mobile-attach-image-label"/);
   });
 
-  it("renders desktop RoomFeedComposer with native <label htmlFor> + sr-only input", () => {
+  it("renders desktop RoomFeedComposer with direct overlay <input type=file accept=image/*> inside feed-attach-image-btn (no sr-only or htmlFor)", () => {
     const room = makeTenMemberWorkroom();
     const feedDesktopHtml = renderToStaticMarkup(
       <RoomFeedComposer
@@ -231,15 +240,16 @@ describe("Mobile Workroom Composer & Bug B (iOS WebKit native <label htmlFor> + 
         onSend={vi.fn()}
       />
     );
-    const labelMatch = feedDesktopHtml.match(
-      /<label[^>]*for="(hydra-feed-image-input-[^"]+)"[^>]*data-testid="feed-attach-image-btn"/
+    expect(feedDesktopHtml).toContain('data-testid="feed-attach-image-btn"');
+    expect(feedDesktopHtml).toMatch(
+      /<input[^>]*type="file"[^>]*data-testid="feed-image-input"[^>]*accept="image\/\*"[^>]*multiple=""/
     );
-    const inputMatch = feedDesktopHtml.match(
-      /<input[^>]*id="(hydra-feed-image-input-[^"]+)"[^>]*class="sr-only"/
+    expect(feedDesktopHtml).toContain("absolute inset-0 z-10 h-full w-full opacity-0");
+    expect(feedDesktopHtml).not.toMatch(/<input[^>]*data-testid="feed-image-input"[^>]*sr-only/);
+    expect(feedDesktopHtml).not.toMatch(
+      /<input[^>]*data-testid="feed-image-input"[^>]*aria-hidden="true"/
     );
-    expect(labelMatch).not.toBeNull();
-    expect(inputMatch).not.toBeNull();
-    expect(labelMatch![1]).toBe(inputMatch![1]);
+    expect(feedDesktopHtml).not.toMatch(/<label[^>]*data-testid="feed-attach-image-btn"/);
   });
 
   it("renders RoomFeedBanners as compact single-row (h-10 max-h-11) on mobile", () => {

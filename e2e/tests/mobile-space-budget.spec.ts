@@ -67,7 +67,7 @@ async function ensureStressCoworker(
 }
 
 test.describe("Mobile Space Budget Gate (Phase 1 — 10-Member Stress Workroom + iOS Bug Guards)", () => {
-  test("enforces >=65% (390×844), >=55% (375×667), >=42% (390×480 keyboard + image), 16px input, recipient & + sheets, native label file input, and EN/zh-CN zero raw keys", async ({
+  test("enforces >=65% (390×844), >=55% (375×667), >=42% (390×480 keyboard + image), 16px input, recipient & + sheets, direct overlay image picker (no duplicate chooser), and EN/zh-CN zero raw keys", async ({
     page,
     qaEnv,
   }) => {
@@ -203,29 +203,65 @@ test.describe("Mobile Space Budget Gate (Phase 1 — 10-Member Stress Workroom +
     expect(recipientBoxAfter.height, "To: trigger bar must remain <= 36px after multi-select").toBeLessThanOrEqual(36);
 
     // =========================================================================
-    // 5. `+` Attachment Actions BottomSheet & Bug B (native <label> + display !== none)
+    // 5. `+` Attachment Actions BottomSheet & Direct Overlay Image Picker (390×844)
     // =========================================================================
-    const fileInputDisplay = await page
-      .getByTestId("feed-image-input")
-      .evaluate((el) => window.getComputedStyle(el).display);
-    expect(
-      fileInputDisplay,
-      "feed-image-input must use sr-only (computed display !== 'none') for iOS WebKit"
-    ).not.toBe("none");
-
     await page.getByTestId("mobile-composer-plus-btn").click();
     const actionsSheet = page.getByTestId("mobile-composer-actions-sheet");
     await expect(actionsSheet).toBeVisible();
-    const attachLabel = actionsSheet.getByTestId("mobile-attach-image-label");
-    await expect(attachLabel).toBeVisible();
-    const labelMeta = await attachLabel.evaluate((el) => ({
+    const attachRow = actionsSheet.getByTestId("mobile-attach-image-label");
+    await expect(attachRow).toBeVisible();
+    const feedInput = actionsSheet.getByTestId("feed-image-input");
+    const feedInputMeta = await feedInput.evaluate((el) => ({
       tagName: el.tagName,
-      htmlFor: (el as HTMLLabelElement).htmlFor,
+      type: (el as HTMLInputElement).type,
+      accept: (el as HTMLInputElement).accept,
+      ariaHidden: el.getAttribute("aria-hidden"),
+      display: window.getComputedStyle(el).display,
     }));
-    expect(labelMeta.tagName).toBe("LABEL");
-    expect(labelMeta.htmlFor.length).toBeGreaterThan(0);
-    await page.keyboard.press("Escape");
-    await expect(actionsSheet).toBeHidden();
+    expect(feedInputMeta.tagName).toBe("INPUT");
+    expect(feedInputMeta.type).toBe("file");
+    expect(feedInputMeta.accept).toBe("image/*");
+    expect(feedInputMeta.ariaHidden).toBeNull();
+    expect(feedInputMeta.display).not.toBe("none");
+
+    const attachRowBox = await mustBox(attachRow, "mobile-attach-image-label (390×844)");
+    const feedInputBox = await mustBox(feedInput, "feed-image-input overlay (390×844)");
+    expect(Math.abs(feedInputBox.width - attachRowBox.width)).toBeLessThanOrEqual(4);
+    expect(Math.abs(feedInputBox.height - attachRowBox.height)).toBeLessThanOrEqual(4);
+
+    // Single tap on the photo row MUST immediately open a single native filechooser;
+    // a rapid duplicate tap while the picker is pending MUST be blocked by the reentry guard;
+    // selecting a file attaches the preview and auto-closes the actions sheet with zero stray popups.
+    let workroomChooserCount = 0;
+    const countWorkroomChooser = () => {
+      workroomChooserCount += 1;
+    };
+    page.on("filechooser", countWorkroomChooser);
+    try {
+      const [workroomChooser] = await Promise.all([
+        page.waitForEvent("filechooser", { timeout: 5_000 }),
+        attachRow.click(),
+      ]);
+      // Rapid second tap before OS gallery returns must NOT open a second filechooser.
+      await attachRow.click();
+      await workroomChooser.setFiles({
+        name: "mobile-workroom-direct.png",
+        mimeType: "image/png",
+        buffer: TINY_PNG_BUFFER,
+      });
+      await expect(page.getByTestId("composer-attachment-bar")).toBeVisible({ timeout: 10_000 });
+      await expect(actionsSheet).toBeHidden({ timeout: 5_000 });
+      expect(workroomChooserCount).toBe(1);
+    } finally {
+      page.off("filechooser", countWorkroomChooser);
+    }
+
+    // Clear preview so step 7 starts from empty attachment state before keyboard-open test.
+    await page
+      .getByTestId("composer-attachment-bar")
+      .getByRole("button", { name: /Remove mobile-workroom-direct\.png/i })
+      .click();
+    await expect(page.getByTestId("composer-attachment-bar")).toBeHidden();
 
     // =========================================================================
     // 6. Viewport B: 375×667 (iPhone SE) — >= 55% (>= 366px) timeline
@@ -260,13 +296,26 @@ test.describe("Mobile Space Budget Gate (Phase 1 — 10-Member Stress Workroom +
       `390×480 timeline height (${timelineBox480.height}px) must be >= 200px (>= 42%)`
     ).toBeGreaterThanOrEqual(200);
 
-    // Attach 1 PNG image while keyboard is open and verify budget + composer stay inside 480px
-    await page.getByTestId("feed-image-input").setInputFiles({
+    // Attach 1 PNG image via `+` -> direct overlay filechooser while keyboard is open,
+    // verify textarea blurs on `+` tap, then re-focus textarea to assert keyboard+image budget.
+    await page.getByTestId("mobile-composer-plus-btn").click();
+    await expect(actionsSheet).toBeVisible();
+    const isTextareaFocusedAfterPlus = await mobileTextarea.evaluate(
+      (el) => document.activeElement === el
+    );
+    expect(isTextareaFocusedAfterPlus).toBe(false);
+    const [kbdWorkroomChooser] = await Promise.all([
+      page.waitForEvent("filechooser", { timeout: 5_000 }),
+      actionsSheet.getByTestId("mobile-attach-image-label").click(),
+    ]);
+    await kbdWorkroomChooser.setFiles({
       name: "mobile-budget.png",
       mimeType: "image/png",
       buffer: TINY_PNG_BUFFER,
     });
     await expect(page.getByTestId("composer-attachment-bar")).toBeVisible({ timeout: 10_000 });
+    await expect(actionsSheet).toBeHidden({ timeout: 5_000 });
+    await mobileTextarea.click();
 
     const timelineBox480Img = await mustBox(timeline, "room-feed-timeline (390×480 keyboard + image)");
     expect(
@@ -305,7 +354,7 @@ test.describe("Mobile Space Budget Gate (Phase 1 — 10-Member Stress Workroom +
     expect(pageErrors, `Unexpected page errors: ${pageErrors.join("; ")}`).toEqual([]);
   });
 
-  test("Coding Session Phase 2 mobile budget: >=70% (390×844), >=48% (390×480 keyboard), single-row <=34px config trigger (0 right clipping), unified config sheet, >=40px + sheet with native <label> + sr-only input, 16px <=48px textarea, and EN/zh-CN zero raw keys", async ({
+  test("Coding Session Phase 2 mobile budget: >=70% (390×844), >=48% (390×480 keyboard), single-row <=34px config trigger (0 right clipping), unified config sheet, >=40px + sheet with direct overlay image picker, 16px <=48px textarea, and EN/zh-CN zero raw keys", async ({
     page,
     qaEnv,
   }) => {
@@ -330,6 +379,27 @@ test.describe("Mobile Space Budget Gate (Phase 1 — 10-Member Stress Workroom +
     await newSessionDialog
       .locator("textarea")
       .fill("Phase 2 mobile coding session space budget baseline [delay:20]");
+    // Verify NewSessionModal direct overlay image picker also opens cleanly on mobile (390×844)
+    const newSessionAttachBtn = newSessionDialog.getByTestId("new-session-attach-image-btn");
+    await expect(newSessionAttachBtn).toBeVisible();
+    const [newSessionChooser] = await Promise.all([
+      page.waitForEvent("filechooser", { timeout: 5_000 }),
+      newSessionAttachBtn.click(),
+    ]);
+    await newSessionChooser.setFiles({
+      name: "new-session-mobile.png",
+      mimeType: "image/png",
+      buffer: TINY_PNG_BUFFER,
+    });
+    await expect(newSessionDialog.getByTestId("composer-attachment-bar")).toBeVisible({
+      timeout: 10_000,
+    });
+    await newSessionDialog
+      .getByTestId("composer-attachment-bar")
+      .getByRole("button", { name: /Remove new-session-mobile\.png/i })
+      .click();
+    await expect(newSessionDialog.getByTestId("composer-attachment-bar")).toBeHidden();
+
     await newSessionDialog.getByRole("button", { name: "Create Session" }).click();
     await expect(newSessionDialog).toBeHidden({ timeout: 15_000 });
 
@@ -401,32 +471,64 @@ test.describe("Mobile Space Budget Gate (Phase 1 — 10-Member Stress Workroom +
     await expect(page.getByTestId("mobile-session-plan-badge")).toBeVisible();
 
     // =========================================================================
-    // 4. `+` Actions BottomSheet: native <label htmlFor> + sr-only <input>
+    // 4. `+` Actions BottomSheet: direct overlay <input type="file" accept="image/*">
     // =========================================================================
-    const fileInput = page.getByTestId("session-image-input");
-    const fileInputMeta = await fileInput.evaluate((el) => ({
-      id: el.id,
-      display: window.getComputedStyle(el).display,
-    }));
-    expect(fileInputMeta.id.length).toBeGreaterThan(0);
-    expect(fileInputMeta.display).not.toBe("none");
-
     await plusBtn.click();
     const actionsSheet = page.getByTestId("mobile-session-actions-sheet");
     await expect(actionsSheet).toBeVisible();
-    const attachImgLabel = actionsSheet.getByTestId("mobile-session-attach-image-label");
-    await expect(attachImgLabel).toBeVisible();
-    const labelMeta = await attachImgLabel.evaluate((el) => ({
+    const attachImgRow = actionsSheet.getByTestId("mobile-session-attach-image-label");
+    await expect(attachImgRow).toBeVisible();
+    const fileInput = actionsSheet.getByTestId("session-image-input");
+    const fileInputMeta = await fileInput.evaluate((el) => ({
       tagName: el.tagName,
-      htmlFor: (el as HTMLLabelElement).htmlFor,
+      type: (el as HTMLInputElement).type,
+      accept: (el as HTMLInputElement).accept,
+      ariaHidden: el.getAttribute("aria-hidden"),
+      display: window.getComputedStyle(el).display,
     }));
-    expect(labelMeta.tagName).toBe("LABEL");
-    expect(labelMeta.htmlFor).toBe(fileInputMeta.id);
+    expect(fileInputMeta.tagName).toBe("INPUT");
+    expect(fileInputMeta.type).toBe("file");
+    expect(fileInputMeta.accept).toBe("image/*");
+    expect(fileInputMeta.ariaHidden).toBeNull();
+    expect(fileInputMeta.display).not.toBe("none");
+
+    const sessionRowBox = await mustBox(attachImgRow, "mobile-session-attach-image-label (390×844)");
+    const sessionInputBox = await mustBox(fileInput, "session-image-input overlay (390×844)");
+    expect(Math.abs(sessionInputBox.width - sessionRowBox.width)).toBeLessThanOrEqual(4);
+    expect(Math.abs(sessionInputBox.height - sessionRowBox.height)).toBeLessThanOrEqual(4);
 
     await expect(actionsSheet.getByTestId("mobile-session-attach-file-btn")).toBeVisible();
     await expect(actionsSheet.getByTestId("mobile-session-slash-btn")).toBeVisible();
-    await page.keyboard.press("Escape");
-    await expect(actionsSheet).toBeHidden();
+
+    let sessionChooserCount = 0;
+    const countSessionChooser = () => {
+      sessionChooserCount += 1;
+    };
+    page.on("filechooser", countSessionChooser);
+    try {
+      const [sessionChooser] = await Promise.all([
+        page.waitForEvent("filechooser", { timeout: 5_000 }),
+        attachImgRow.click(),
+      ]);
+      // Rapid second tap while picker is pending must NOT spawn a duplicate chooser.
+      await attachImgRow.click();
+      await sessionChooser.setFiles({
+        name: "mobile-session-direct.png",
+        mimeType: "image/png",
+        buffer: TINY_PNG_BUFFER,
+      });
+      await expect(page.getByTestId("composer-attachment-bar")).toBeVisible({ timeout: 10_000 });
+      await expect(actionsSheet).toBeHidden({ timeout: 5_000 });
+      expect(sessionChooserCount).toBe(1);
+    } finally {
+      page.off("filechooser", countSessionChooser);
+    }
+
+    await page
+      .getByTestId("composer-attachment-bar")
+      .getByRole("button", { name: /Remove mobile-session-direct\.png/i })
+      .click();
+    await expect(page.getByTestId("composer-attachment-bar")).toBeHidden();
 
     // =========================================================================
     // 5. 390×480 Keyboard-Open Budget: message list >= 48% (>= 230px)

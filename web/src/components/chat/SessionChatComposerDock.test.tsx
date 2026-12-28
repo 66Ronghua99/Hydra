@@ -323,7 +323,7 @@ describe("SessionChatComposerDock", () => {
     expect(disabledSubmitBtn.props.disabled).toBe(true);
   });
 
-  it("uses native <label htmlFor> + sr-only file input with unique useId() per instance on same machineId", () => {
+  it("renders direct overlay <input type=file accept=image/*> inside desktop toolbar without DOM id/htmlFor coupling across keep-alive instances", () => {
     const html = renderToStaticMarkup(
       <>
         <SessionChatComposerDock {...makeProps({ machineId: "m-1" })} />
@@ -331,25 +331,43 @@ describe("SessionChatComposerDock", () => {
       </>
     );
 
-    const inputIds = Array.from(
-      html.matchAll(/<input[^>]*id="(hydra-session-image-input-[^"]+)"[^>]*class="sr-only"/g),
-      (m) => m[1]
+    const directContainers = Array.from(
+      html.matchAll(/<div[^>]*data-testid="session-attach-image-btn"[^>]*>/g)
     );
-    const labelFors = Array.from(
-      html.matchAll(/<label[^>]*for="(hydra-session-image-input-[^"]+)"[^>]*aria-label="Attach image"/g),
-      (m) => m[1]
+    const directInputs = Array.from(
+      html.matchAll(
+        /<input[^>]*type="file"[^>]*data-testid="session-image-input"[^>]*accept="image\/\*"[^>]*multiple=""[^>]*aria-label="Attach image"[^>]*title=""[^>]*>/g
+      )
     );
 
-    expect(inputIds).toHaveLength(2);
-    expect(labelFors).toHaveLength(2);
-    expect(inputIds[0]).toBe(labelFors[0]);
-    expect(inputIds[1]).toBe(labelFors[1]);
-    // Two mounted keep-alive sessions on the same machine MUST NOT collide on DOM id
-    expect(inputIds[0]).not.toBe(inputIds[1]);
-    expect(html).not.toMatch(/<input[^>]*id="hydra-session-image-input-[^"]*"[^>]*class="hidden"/);
+    expect(directContainers).toHaveLength(2);
+    expect(directInputs).toHaveLength(2);
+    // Tooltip forwards data-tooltip onto the DirectImageFileInput container cleanly.
+    expect(html).toContain('data-tooltip="Attach image (0/4)"');
+    expect(html).toContain("absolute inset-0 z-10 h-full w-full opacity-0");
+    // No cross-layer htmlFor or hidden/sr-only/aria-hidden file inputs across instances.
+    expect(html).not.toMatch(/<input[^>]*data-testid="session-image-input"[^>]*sr-only/);
+    expect(html).not.toMatch(/<input[^>]*data-testid="session-image-input"[^>]*aria-hidden="true"/);
+    expect(html).not.toMatch(/<input[^>]*data-testid="session-image-input"[^>]*class="hidden"/);
+    expect(html).not.toContain("hydra-session-image-input-");
   });
 
-  it("renders mobile compact + button (40x40), 16px short-placeholder textarea, and MobileBottomSheet with native <label htmlFor> + sr-only input", () => {
+  it("renders mobile compact + button (40x40), blurs textarea on + tap, and uses direct overlay <input type=file accept=image/*> inside MobileBottomSheet", () => {
+    const blurSpy = vi.fn();
+    const mobileTree = SessionChatComposerDock(
+      makeProps({
+        forceMobile: true,
+        textareaRef: { current: { blur: blurSpy } as unknown as HTMLTextAreaElement },
+      })
+    ) as React.ReactElement;
+    const plusBtn = findElements(
+      mobileTree,
+      (el) => el.type === "button" && el.props["data-testid"] === "mobile-session-plus-btn"
+    )[0];
+    expect(plusBtn).toBeDefined();
+    (plusBtn.props.onClick as () => void)();
+    expect(blurSpy).toHaveBeenCalledTimes(1);
+
     const html = renderToStaticMarkup(
       <SessionChatComposerDock
         {...makeProps({
@@ -372,23 +390,21 @@ describe("SessionChatComposerDock", () => {
     // Single-row mobile config trigger rendered inside dock
     expect(html).toContain('data-testid="mobile-session-config-trigger"');
 
-    // Actions BottomSheet renders 3 >=44px actions and binds native <label htmlFor> to unique sr-only <input>
+    // Actions BottomSheet renders 3 >=44px actions and uses direct overlay <input type="file" accept="image/*">
     expect(html).toContain('data-testid="mobile-session-actions-sheet"');
+    expect(html).toContain('data-testid="mobile-session-attach-image-label"');
     expect(html).toContain('data-testid="mobile-session-attach-file-btn"');
     expect(html).toContain('data-testid="mobile-session-slash-btn"');
-
-    const inputMatch = html.match(
-      /<input[^>]*id="(hydra-session-image-input-[^"]+)"[^>]*data-testid="session-image-input"[^>]*class="sr-only"/
+    expect(html).toMatch(
+      /<input[^>]*type="file"[^>]*data-testid="session-image-input"[^>]*accept="image\/\*"[^>]*multiple=""/
     );
-    const labelMatch = html.match(
-      /<label[^>]*for="(hydra-session-image-input-[^"]+)"[^>]*data-testid="mobile-session-attach-image-label"/
-    );
-    expect(inputMatch).not.toBeNull();
-    expect(labelMatch).not.toBeNull();
-    expect(labelMatch![1]).toBe(inputMatch![1]);
+    expect(html).toContain("absolute inset-0 z-10 h-full w-full opacity-0");
+    expect(html).not.toMatch(/<input[^>]*data-testid="session-image-input"[^>]*sr-only/);
+    expect(html).not.toMatch(/<input[^>]*data-testid="session-image-input"[^>]*aria-hidden="true"/);
+    expect(html).not.toMatch(/<label[^>]*data-testid="mobile-session-attach-image-label"/);
   });
 
-  it("disables mobile sheet image <label> and <input> when supportsImages=false or attachmentsDisabled=true", () => {
+  it("disables mobile sheet direct image input and container when supportsImages=false or attachmentsDisabled=true", () => {
     const unsupportedHtml = renderToStaticMarkup(
       <SessionChatComposerDock
         {...makeProps({
@@ -400,13 +416,10 @@ describe("SessionChatComposerDock", () => {
       />
     );
     expect(unsupportedHtml).toMatch(
-      /<input[^>]*data-testid="session-image-input"[^>]*disabled=""[^>]*class="sr-only"/
+      /<input[^>]*data-testid="session-image-input"[^>]*disabled=""/
     );
     expect(unsupportedHtml).toMatch(
-      /<label[^>]*data-testid="mobile-session-attach-image-label"[^>]*aria-disabled="true"/
-    );
-    expect(unsupportedHtml).not.toMatch(
-      /<label[^>]*for="hydra-session-image-input-[^"]*"[^>]*data-testid="mobile-session-attach-image-label"/
+      /<div[^>]*data-testid="mobile-session-attach-image-label"[^>]*aria-disabled="true"/
     );
 
     const readonlyHtml = renderToStaticMarkup(
@@ -420,7 +433,10 @@ describe("SessionChatComposerDock", () => {
       />
     );
     expect(readonlyHtml).toMatch(
-      /<label[^>]*data-testid="mobile-session-attach-image-label"[^>]*aria-disabled="true"/
+      /<div[^>]*data-testid="mobile-session-attach-image-label"[^>]*aria-disabled="true"/
+    );
+    expect(readonlyHtml).toMatch(
+      /<input[^>]*data-testid="session-image-input"[^>]*disabled=""/
     );
     expect(readonlyHtml).toMatch(
       /<button[^>]*data-testid="mobile-session-attach-file-btn"[^>]*disabled=""/

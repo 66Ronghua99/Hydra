@@ -726,7 +726,7 @@ describe("CoworkersView state helpers", () => {
     expectDisabledTag(offlineMemberHtml, "button", 'data-testid="member-view-abort-btn"');
     expectDisabledTag(offlineMemberHtml, "button", 'data-testid="member-view-refresh-btn"');
     expectDisabledTag(offlineMemberHtml, "button", 'aria-label="Slash commands and skills"');
-    expectDisabledTag(offlineMemberHtml, "label", 'aria-label="Attach image"');
+    expectDisabledTag(offlineMemberHtml, "input", 'aria-label="Attach image"');
     expectDisabledTag(offlineMemberHtml, "button", 'aria-label="Attach project file"');
 
     // 2. Online Member View (with customSendSupportsAttachments=true & mounted workspace) enables Attach Image and Attach File buttons
@@ -745,7 +745,7 @@ describe("CoworkersView state helpers", () => {
         initialInspectedMemberId="staff-eng"
       />
     );
-    expectEnabledTag(onlineMemberHtml, "label", 'aria-label="Attach image"');
+    expectEnabledTag(onlineMemberHtml, "input", 'aria-label="Attach image"');
     expectEnabledTag(onlineMemberHtml, "button", 'aria-label="Attach project file"');
 
     // 2b. Online Member View in a 0-workspace workroom keeps Attach Image enabled but disables Attach File
@@ -769,7 +769,7 @@ describe("CoworkersView state helpers", () => {
         initialInspectedMemberId="staff-eng"
       />
     );
-    expectEnabledTag(onlineNoWsMemberHtml, "label", 'aria-label="Attach image"');
+    expectEnabledTag(onlineNoWsMemberHtml, "input", 'aria-label="Attach image"');
     expectDisabledTag(onlineNoWsMemberHtml, "button", 'aria-label="Attach project file"');
 
     // 3. Offline member-wake form (when member has no session yet) disables input and send button

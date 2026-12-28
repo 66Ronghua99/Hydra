@@ -468,6 +468,9 @@ describe("RoomFeed stateless presentational subcomponents", () => {
     );
     expect(noWsHtml).toContain('data-testid="feed-attach-image-btn"');
     expect(noWsHtml).toContain('data-testid="feed-image-input"');
+    expect(noWsHtml).toContain('accept="image/*"');
+    expect(noWsHtml).toContain("absolute inset-0 z-10 h-full w-full opacity-0");
+    expect(noWsHtml).not.toMatch(/<input[^>]*data-testid="feed-image-input"[^>]*aria-hidden="true"/);
     expect(noWsHtml).toContain('data-testid="feed-attach-file-btn"');
     expect(noWsHtml).toMatch(
       /<button[^>]*data-testid="feed-attach-file-btn"[^>]*disabled=""|<button[^>]*disabled=""[^>]*data-testid="feed-attach-file-btn"/
@@ -476,6 +479,37 @@ describe("RoomFeed stateless presentational subcomponents", () => {
     expect(noWsHtml).toContain("Drop images to attach");
     // Pure attachment enables Send button even when draftBody is empty.
     expect(noWsHtml).not.toMatch(/<button[^>]*disabled=""[^>]*title="Send \(Enter\)"/);
+
+    // Mobile RoomFeedComposer sheet renders direct overlay <input type="file" accept="image/*">
+    const mobileSheetHtml = renderToStaticMarkup(
+      <RoomFeedComposer
+        workroom={room}
+        primaryPath="/repo/hydra-wt"
+        isArchived={false}
+        writesDisabled={false}
+        sending={false}
+        error=""
+        quotedMsg={null}
+        draftBody=""
+        effectiveRecipients={["lead"]}
+        recipientsFromMention={false}
+        busyTargetedMembers={[]}
+        composerKeyboard={kb}
+        isMobile={true}
+        initialActionsSheetOpen={true}
+        t={tEn}
+        onDraftBodyChange={vi.fn()}
+        onClearQuote={vi.fn()}
+        onToggleRecipient={vi.fn()}
+        onSend={vi.fn()}
+      />
+    );
+    expect(mobileSheetHtml).toContain('data-testid="mobile-attach-image-label"');
+    expect(mobileSheetHtml).toMatch(
+      /<input[^>]*data-testid="feed-image-input"[^>]*accept="image\/\*"[^>]*multiple=""/
+    );
+    expect(mobileSheetHtml).toContain("absolute inset-0 z-10 h-full w-full opacity-0");
+    expect(mobileSheetHtml).not.toMatch(/<input[^>]*data-testid="feed-image-input"[^>]*aria-hidden="true"/);
 
     // getBusyTargetedMembers respects hasAttachments when draftBody is empty.
     expect(

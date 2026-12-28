@@ -180,8 +180,9 @@ test.describe("Issue #9: Rich Workbench Tab & Action Button Tooltips", () => {
     ).toHaveCount(0);
 
     // 9C. Composer attach image button -> shows tooltip, closes on Escape.
+    // Note: <input type="file" title=""> intentionally sets an empty title to suppress Chromium's native "No file chosen" hover tooltip.
     const attachImgBtn = page.getByRole("button", { name: "Attach image" }).first();
-    expect(await attachImgBtn.getAttribute("title")).toBeNull();
+    expect((await attachImgBtn.getAttribute("title")) ?? "").toBe("");
     await attachImgBtn.hover();
     const attachImgTooltip = await expectTooltipInsideViewport(page, "Composer Attach image tooltip");
     await expect(attachImgTooltip).toContainText(/Attach image/i);
