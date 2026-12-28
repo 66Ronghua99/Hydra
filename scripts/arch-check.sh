@@ -77,6 +77,10 @@ for mod in data.get("modules", []):
         if fanout < cap:
             tightenable.append((fanout, cap, src))
 
+if total_modules == 0:
+    print("FAIL: TS fan-out check scanned 0 production modules (check depcruise config/paths).", file=sys.stderr)
+    sys.exit(1)
+
 if violations:
     print(
         f"FAIL: TS internal relative import fan-out ratchet violated (default max={DEFAULT_MAX_FANOUT}):",
@@ -117,6 +121,14 @@ clones = int(total["clones"])
 dup_lines = int(total["duplicatedLines"])
 pct = float(total["percentage"])
 sources = int(total["sources"])
+total_lines = int(total["lines"])
+
+if sources == 0 or total_lines == 0:
+    print(
+        f"FAIL: jscpd scanned 0 production files/lines (sources={sources}, lines={total_lines}); check .jscpd.json paths/ignores.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 
 if clones > MAX_CLONES or dup_lines > MAX_DUPLICATED_LINES:
     print(

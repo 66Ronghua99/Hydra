@@ -26,13 +26,9 @@ module.exports = {
       name: "stores-must-not-import-ui",
       severity: "error",
       comment:
-        "web/src/stores/** must not import web/src/(components|views|workbench)/** (grandfathered 3 stores are locked down by grandfathered-stores-no-new-ui-imports).",
+        "web/src/stores/** must not import web/src/(components|views|workbench)/** (grandfathered 3 stores are locked down individually below).",
       from: {
         path: "^web/src/stores/",
-        // Grandfathered existing coupling (strictly frozen by the rule below):
-        // - navigationStore.ts -> views/sorting.ts, views/workspaceState.ts (pure TS nav helpers)
-        // - notificationsStore.ts -> components/TaskApprovalToast.tsx (type-only TaskApprovalToastItem)
-        // - uiModalStore.ts -> components/EnrollMachineModal.tsx (type-only EnrollModalState)
         pathNot: "^web/src/stores/(navigationStore|notificationsStore|uiModalStore)\\.ts$",
       },
       to: {
@@ -40,17 +36,42 @@ module.exports = {
       },
     },
     {
-      name: "grandfathered-stores-no-new-ui-imports",
+      name: "grandfathered-navigation-store-frozen",
       severity: "error",
       comment:
-        "Grandfathered stores (navigationStore, notificationsStore, uiModalStore) may not add any new imports from web/src/(components|views|workbench)/** beyond their 4 frozen existing targets.",
+        "navigationStore.ts may only keep its existing pure TS nav helper imports (views/sorting.ts, views/workspaceState.ts); zero new UI imports allowed.",
       from: {
-        path: "^web/src/stores/(navigationStore|notificationsStore|uiModalStore)\\.ts$",
+        path: "^web/src/stores/navigationStore\\.ts$",
       },
       to: {
         path: "^web/src/(components|views|workbench)/",
-        pathNot:
-          "^web/src/(views/(sorting|workspaceState)\\.ts|components/(TaskApprovalToast|EnrollMachineModal)\\.tsx)$",
+        pathNot: "^web/src/views/(sorting|workspaceState)\\.ts$",
+      },
+    },
+    {
+      name: "grandfathered-notifications-store-frozen",
+      severity: "error",
+      comment:
+        "notificationsStore.ts may only keep its existing type-only import of components/TaskApprovalToast.tsx; zero new UI imports allowed.",
+      from: {
+        path: "^web/src/stores/notificationsStore\\.ts$",
+      },
+      to: {
+        path: "^web/src/(components|views|workbench)/",
+        pathNot: "^web/src/components/TaskApprovalToast\\.tsx$",
+      },
+    },
+    {
+      name: "grandfathered-ui-modal-store-frozen",
+      severity: "error",
+      comment:
+        "uiModalStore.ts may only keep its existing type-only import of components/EnrollMachineModal.tsx; zero new UI imports allowed.",
+      from: {
+        path: "^web/src/stores/uiModalStore\\.ts$",
+      },
+      to: {
+        path: "^web/src/(components|views|workbench)/",
+        pathNot: "^web/src/components/EnrollMachineModal\\.tsx$",
       },
     },
     {
@@ -68,24 +89,52 @@ module.exports = {
       name: "protocol-compat-encapsulated",
       severity: "error",
       comment:
-        "Legacy Ed25519 compat and vault IndexedDB storage internals must remain encapsulated inside packages/protocol-ts; web/ and desktop/ must import via @hydra/protocol.",
+        "web/ and desktop/ must import @hydra/protocol strictly through packages/protocol-ts/src/index.ts, never reaching into internal files (ed25519Compat.ts, vaultStorage.ts, generated/, etc.).",
       from: {
         path: "^(web|desktop)/",
       },
       to: {
-        path: "^packages/protocol-ts/src/(ed25519Compat|vaultStorage)\\.ts$",
+        path: "^packages/protocol-ts/",
+        pathNot: "^packages/protocol-ts/src/index\\.ts$",
       },
     },
     {
       name: "pdf-internals-encapsulated",
       severity: "error",
       comment:
-        "PDF viewer internals and pdfjs-dist must only be imported inside web/src/components/pdf/ so external callers cannot bypass React.lazy and pull pdfjs-dist into the main bundle.",
+        "Only web/src/components/pdf/PdfCanvasViewer.tsx may be referenced from outside web/src/components/pdf/; all other PDF viewer modules remain strictly internal.",
       from: {
         pathNot: "^web/src/components/pdf/",
       },
       to: {
-        path: "^web/src/components/pdf/(pdfDocumentLoader|pdfViewerState|PdfPageCanvas|PdfToolbar)\\.(ts|tsx)$|(^|/)pdfjs-dist(/|$)",
+        path: "^web/src/components/pdf/",
+        pathNot: "^web/src/components/pdf/PdfCanvasViewer\\.tsx$",
+      },
+    },
+    {
+      name: "pdfjs-dist-encapsulated",
+      severity: "error",
+      comment:
+        "pdfjs-dist must only be imported inside web/src/components/pdf/ so it stays isolated in the lazy-loaded PDF chunk.",
+      from: {
+        pathNot: "^web/src/components/pdf/",
+      },
+      to: {
+        path: "(^|/)pdfjs-dist(/|$)",
+      },
+    },
+    {
+      name: "pdf-viewer-must-be-lazy",
+      severity: "error",
+      comment:
+        "External callers must load PdfCanvasViewer.tsx dynamically (e.g. React.lazy(() => import(...))) or via type-only import; static runtime imports pull pdfjs-dist into the main bundle.",
+      from: {
+        pathNot: "^web/src/components/pdf/",
+      },
+      to: {
+        path: "^web/src/components/pdf/PdfCanvasViewer\\.tsx$",
+        dynamic: false,
+        dependencyTypesNot: ["type-only"],
       },
     },
     {
