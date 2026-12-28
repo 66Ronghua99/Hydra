@@ -118,6 +118,9 @@ func startClaudeBrokerTestEnv(t *testing.T, scriptBody string, withBot bool) *cl
 
 func makeShortBrokerTestDir(t *testing.T) string {
 	t.Helper()
+	if goruntime.GOOS == "windows" {
+		t.Skip("runtime-broker UDS tests require Unix")
+	}
 	dir, err := os.MkdirTemp("/tmp", "hcb-*")
 	if err != nil {
 		t.Fatalf("MkdirTemp: %v", err)
