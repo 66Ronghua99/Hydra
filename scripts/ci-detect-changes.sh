@@ -33,6 +33,7 @@ WEB_PATHS=(
   pnpm-workspace.yaml
   knip.json
   .dependency-cruiser.cjs
+  .jscpd.json
   scripts/arch-check.sh
   scripts/ci-detect-changes.sh
   .github/workflows/ci.yml

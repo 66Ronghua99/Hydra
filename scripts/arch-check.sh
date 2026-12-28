@@ -6,19 +6,146 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 cd "${ROOT_DIR}"
 
-echo "==> [1/6] Go native architecture & ratchet tests (internal/archtest)"
+ARCH_TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/hydra-arch-check.XXXXXX")"
+cleanup() {
+  rm -rf "${ARCH_TMP_DIR}"
+}
+trap cleanup EXIT
+
+echo "==> [1/8] Go native architecture & ratchet tests (internal/archtest)"
 HYDRA_NO_SERVICE_CTL=1 go test ./internal/archtest/...
 
-echo "==> [2/6] Protocol schema codegen drift check (tygo)"
+echo "==> [2/8] Protocol schema codegen drift check (tygo)"
 bash scripts/gen-protocol.sh --check
 
-echo "==> [3/6] TypeScript dead-code & unused-export check (knip)"
+echo "==> [3/8] TypeScript dead-code & unused-export check (knip)"
 pnpm exec knip
 
-echo "==> [4/6] TypeScript module boundary & cycle check (dependency-cruiser)"
+echo "==> [4/8] TypeScript module boundary, encapsulation & cycle check (dependency-cruiser)"
 pnpm exec depcruise --config .dependency-cruiser.cjs packages/protocol-ts/src web/src
 
-echo "==> [5/6] Raw string-literal .rpc() guard (zero tolerance)"
+echo "==> [5/8] TypeScript internal relative import fan-out ratchet"
+DEPCRUISE_JSON="${ARCH_TMP_DIR}/depcruise.json"
+pnpm exec depcruise --config .dependency-cruiser.cjs --output-type json \
+  packages/protocol-ts/src web/src > "${DEPCRUISE_JSON}"
+python3 - "${DEPCRUISE_JSON}" <<'PYEOF'
+import json
+import sys
+
+DEFAULT_MAX_FANOUT = 15
+
+# Monotonic ratchet for existing orchestrator files exceeding DEFAULT_MAX_FANOUT.
+# Values may only move DOWN (delete entry once <= 15); never add new entries.
+FANOUT_RATCHET = {
+    "web/src/components/DesktopWorkbench.tsx": 20,
+    "web/src/components/chat/SessionChatComposerDock.tsx": 20,
+    "web/src/views/TasksView.tsx": 20,
+    "web/src/components/MobileAppShell.tsx": 18,
+    "web/src/App.tsx": 17,
+    "web/src/components/coworkers/CoworkersModalsHost.tsx": 17,
+    "web/src/views/CoworkersView.tsx": 17,
+    "web/src/views/SessionChatView.tsx": 17,
+    "web/src/components/NewSessionModal.tsx": 16,
+}
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+
+violations = []
+tightenable = []
+total_modules = 0
+grandfathered_over = 0
+
+for mod in data.get("modules", []):
+    src = mod.get("source", "")
+    if not src.startswith(("packages/protocol-ts/src/", "web/src/")):
+        continue
+    if not (src.endswith(".ts") or src.endswith(".tsx")):
+        continue
+    total_modules += 1
+    rel_targets = set()
+    for dep in mod.get("dependencies", []):
+        if dep.get("module", "").startswith(".") and not dep.get("couldNotResolve"):
+            rel_targets.add(dep.get("resolved") or dep.get("module"))
+    fanout = len(rel_targets)
+    cap = FANOUT_RATCHET.get(src, DEFAULT_MAX_FANOUT)
+    if fanout > cap:
+        violations.append((fanout, cap, src))
+    elif src in FANOUT_RATCHET:
+        if fanout > DEFAULT_MAX_FANOUT:
+            grandfathered_over += 1
+        if fanout < cap:
+            tightenable.append((fanout, cap, src))
+
+if violations:
+    print(
+        f"FAIL: TS internal relative import fan-out ratchet violated (default max={DEFAULT_MAX_FANOUT}):",
+        file=sys.stderr,
+    )
+    for fanout, cap, src in sorted(violations, reverse=True):
+        print(f"  - {src}: fan-out={fanout} > cap={cap} (split responsibilities into focused modules)", file=sys.stderr)
+    sys.exit(1)
+
+print(
+    f"OK: TS internal import fan-out within ratchet ({total_modules} prod modules checked; "
+    f"default max={DEFAULT_MAX_FANOUT}, grandfathered={grandfathered_over})"
+)
+if tightenable:
+    print("INFO: fan-out ratchet can be tightened for:")
+    for fanout, cap, src in sorted(tightenable):
+        print(f"  - {src}: {cap} -> {fanout}")
+PYEOF
+
+echo "==> [6/8] Production code duplication / copy-paste ratchet (jscpd)"
+JSCPD_OUT="${ARCH_TMP_DIR}/jscpd"
+mkdir -p "${JSCPD_OUT}"
+pnpm exec jscpd --config .jscpd.json --silent --reporters json --output "${JSCPD_OUT}"
+python3 - "${JSCPD_OUT}/jscpd-report.json" <<'PYEOF'
+import json
+import sys
+
+# Monotonic duplication ratchet (exact baseline on dev @ 4e412b8).
+# Values may only move DOWN as duplicated blocks are extracted into shared modules.
+MAX_CLONES = 240
+MAX_DUPLICATED_LINES = 4141
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    report = json.load(fh)
+
+total = report["statistics"]["total"]
+clones = int(total["clones"])
+dup_lines = int(total["duplicatedLines"])
+pct = float(total["percentage"])
+sources = int(total["sources"])
+
+if clones > MAX_CLONES or dup_lines > MAX_DUPLICATED_LINES:
+    print(
+        f"FAIL: jscpd duplication ratchet exceeded: clones={clones} (cap={MAX_CLONES}), "
+        f"duplicatedLines={dup_lines} (cap={MAX_DUPLICATED_LINES}, {pct:.2f}% across {sources} files).",
+        file=sys.stderr,
+    )
+    print("Extract duplicated logic into shared helpers instead of copy-pasting. Largest clones:", file=sys.stderr)
+    dups = sorted(report.get("duplicates", []), key=lambda d: (-int(d["lines"]), d["firstFile"]["name"]))
+    for d in dups[:15]:
+        f1, f2 = d["firstFile"], d["secondFile"]
+        print(
+            f"  - {d['lines']}L ({d['tokens']}t) [{d['format']}]: "
+            f"{f1['name']}:{f1['start']}-{f1['end']} <-> {f2['name']}:{f2['start']}-{f2['end']}",
+            file=sys.stderr,
+        )
+    sys.exit(1)
+
+print(
+    f"OK: jscpd duplication within ratchet (clones={clones}/{MAX_CLONES}, "
+    f"duplicatedLines={dup_lines}/{MAX_DUPLICATED_LINES}, {pct:.2f}% across {sources} files)"
+)
+if clones < MAX_CLONES or dup_lines < MAX_DUPLICATED_LINES:
+    print(
+        f"INFO: jscpd ratchet can be tightened to MAX_CLONES={clones}, MAX_DUPLICATED_LINES={dup_lines}"
+    )
+PYEOF
+
+echo "==> [7/8] Raw string-literal .rpc() guard (zero tolerance)"
 python3 - <<'PYEOF'
 import os
 import re
@@ -178,7 +305,7 @@ if violations:
 print(f"OK: raw string-literal .rpc() within ratchet ({total_calls} calls across {total_files} grandfathered files)")
 PYEOF
 
-echo "==> [6/6] E2E waitForTimeout telemetry report"
+echo "==> [8/8] E2E waitForTimeout telemetry report"
 python3 - <<'PYEOF'
 import os
 
@@ -200,4 +327,4 @@ for rel, c in files_hit:
     print(f"  - {rel}: {c}")
 PYEOF
 
-echo "All architecture & dead-code guardrails passed."
+echo "All architecture, duplication & dead-code guardrails passed."
