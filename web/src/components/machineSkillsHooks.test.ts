@@ -326,8 +326,8 @@ describe("useMachineSkillsState", () => {
     managed_dir: "/Users/a/.hydra/skills",
     bundle_hash: "aaaa1111",
     needs_update: true,
-    actrl_cli_available: true,
-    actrl_cli_path: "/usr/local/bin/hydra",
+    hydra_cli_available: true,
+    hydra_cli_path: "/usr/local/bin/hydra",
     skills: [
       {
         name: "hydra-dispatch",
@@ -366,8 +366,8 @@ describe("useMachineSkillsState", () => {
     managed_dir: "/home/b/.hydra/skills",
     bundle_hash: "bbbb2222",
     needs_update: false,
-    actrl_cli_available: true,
-    actrl_cli_path: "/usr/bin/hydra",
+    hydra_cli_available: true,
+    hydra_cli_path: "/usr/bin/hydra",
     skills: [],
     targets: [
       {

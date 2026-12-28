@@ -54,16 +54,6 @@ func (u *UDSServer) SockPath() string {
 	return u.sockPath
 }
 
-// SetPeerVerifier overrides the peer credential verifier prior to Start (primarily for tests).
-func (u *UDSServer) SetPeerVerifier(v udsauth.PeerVerifier) {
-	if u == nil {
-		return
-	}
-	u.mu.Lock()
-	u.peerVerifier = v
-	u.mu.Unlock()
-}
-
 // Start creates the 0700 parent directory and 0600 Unix domain socket (refusing to
 // overwrite any existing non-socket file) and begins serving requests until ctx or Close.
 func (u *UDSServer) Start(ctx context.Context) error {
@@ -265,12 +255,6 @@ func WriteTokenFile(dir, filename string, data []byte) (string, error) {
 		return "", err
 	}
 	return target, nil
-}
-
-// ReadVerifiedTokenFile reads a regular non-symlink token/context file strictly contained in dir.
-func ReadVerifiedTokenFile(dir, filename string, maxBytes int64) ([]byte, error) {
-	target := filepath.Join(dir, filename)
-	return ReadFileNoSymlink(dir, target, maxBytes)
 }
 
 // CleanupStaleTokenFiles removes stale regular files in dir for which keep(name) returns false.

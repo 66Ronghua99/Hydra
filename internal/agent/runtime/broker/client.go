@@ -455,7 +455,6 @@ func spawnDetachedBroker(exe, cfgDir, sockPath, lockPath, logPath string, botMod
 		envOverrides = append(envOverrides,
 			envBrokerRole+"=bot",
 			"HYDRA_SOCK="+runSock,
-			"ACTRL_SOCK="+runSock,
 		)
 	} else {
 		envOverrides = append(envOverrides, envBrokerRole+"=human")

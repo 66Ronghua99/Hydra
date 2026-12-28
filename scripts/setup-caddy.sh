@@ -26,10 +26,10 @@ TMP_FILE="$(mktemp)"
 trap 'rm -f "${TMP_FILE}"' EXIT
 
 if [[ -f "${CADDYFILE}" ]]; then
-  # Idempotently replace managed HYDRA (and any legacy ACTRLS) blocks while keeping existing sites intact.
+  # Idempotently replace managed HYDRA blocks while keeping existing sites intact.
   awk '
-    /^# BEGIN (HYDRA|ACTRLS)$/ { skip=1; next }
-    /^# END (HYDRA|ACTRLS)$/ { skip=0; next }
+    /^# BEGIN HYDRA$/ { skip=1; next }
+    /^# END HYDRA$/ { skip=0; next }
     !skip { print }
   ' "${CADDYFILE}" > "${TMP_FILE}"
   echo "" >> "${TMP_FILE}"

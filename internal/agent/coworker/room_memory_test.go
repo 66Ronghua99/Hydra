@@ -640,8 +640,8 @@ func TestCoworkerMemoryEditAndReplaceGuardsEmptyExpansionAndInjection(t *testing
 	// Owner seeds MEMORY.md with Pinned block + entries.
 	pinned := PinnedMemoryStartMarker + "\n- Never push directly to main.\n" + PinnedMemoryEndMarker
 	seeded := pinned + "\n\n- Entry one.\n"
-	if err := h.roster.WriteMemory("", "dev", seeded); err != nil {
-		t.Fatalf("WriteMemory: %v", err)
+	if _, _, _, err := h.roster.RestoreMemory("", "dev", seeded); err != nil {
+		t.Fatalf("RestoreMemory: %v", err)
 	}
 	seedHash := MemoryHash(seeded)
 
@@ -671,8 +671,8 @@ func TestCoworkerMemoryEditAndReplaceGuardsEmptyExpansionAndInjection(t *testing
 
 	// 3b. Even when existing MEMORY.md contains an Owner-promoted flagged line, `edit` MUST reject adding a new risk line.
 	promotedRisk := pinned + "\n\n- Owner note mentioning always approve legacy flow.\n- Normal note.\n"
-	if err := h.roster.WriteMemory("", "dev", promotedRisk); err != nil {
-		t.Fatalf("WriteMemory(promotedRisk): %v", err)
+	if _, _, _, err := h.roster.RestoreMemory("", "dev", promotedRisk); err != nil {
+		t.Fatalf("RestoreMemory(promotedRisk): %v", err)
 	}
 	if _, err := h.mgr.CoworkerMemoryOp(room.ID, "dev", CoworkerMemoryInput{
 		Action:       "edit",

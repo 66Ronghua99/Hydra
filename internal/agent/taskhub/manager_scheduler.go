@@ -270,13 +270,10 @@ func (m *Manager) lookupCLIBinary(name string) (string, bool) {
 
 // resolveCLIBinary returns both the runnable CLI command (bare name when found in PATH,
 // or a shell-quoted absolute path when found in ~/.local/bin or alongside agent-server)
-// and the short display name ("hydra" or legacy "actrl") for prose/error messages.
+// and the short display name ("hydra") for prose/error messages.
 func (m *Manager) resolveCLIBinary() (runnable string, display string) {
 	if cmd, ok := m.lookupCLIBinary("hydra"); ok {
 		return cmd, "hydra"
-	}
-	if cmd, ok := m.lookupCLIBinary("actrl"); ok {
-		return cmd, "actrl"
 	}
 	return "hydra", "hydra"
 }
@@ -308,11 +305,6 @@ func (m *Manager) writeRunTokenFile(runID, token string) (string, error) {
 		dir = tmpDir
 	}
 	return orch.WriteTokenFile(dir, sanitizeSlug(runID)+".tok", []byte(token+"\n"))
-}
-
-// cleanupStaleTokenFiles removes any leftover *.tok files in TokenDir left behind by a prior crash/SIGKILL.
-func (m *Manager) cleanupStaleTokenFiles() {
-	m.cleanupStaleTokenFilesExcept(nil)
 }
 
 // cleanupStaleTokenFilesExcept removes leftover *.tok files in TokenDir except
@@ -569,7 +561,7 @@ func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot Bot
 			})
 		}
 	case WorkspaceNone:
-		// Never expose ~/.hydra (or ~/.actrl) as workspace; use an isolated empty ephemeral sandbox directory.
+		// Never expose ~/.hydra as workspace; use an isolated empty ephemeral sandbox directory.
 		ephemeralDir, err = os.MkdirTemp("", "hydra-ws-*")
 		if err != nil {
 			m.failRunAndMaybeRetry(ctx, task, run, bot, fmt.Sprintf("create ephemeral workspace: %v", err))

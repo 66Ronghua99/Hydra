@@ -38,33 +38,6 @@ func defaultScriptHooks() scriptHooks {
 	}
 }
 
-const (
-	legacyHubLabel     = "com.actrls.hub"
-	legacyAgentLabel   = "com.actrls.agent"
-	legacyHubService   = "actrls-hub"
-	legacyAgentService = "actrls-agent"
-)
-
-func (u *Updater) legacyDefaultLabel() string {
-	if u.opts.Role == RoleHub && u.serviceLabel == DefaultHubLabel {
-		return legacyHubLabel
-	}
-	if u.opts.Role == RoleAgent && u.serviceLabel == DefaultAgentLabel {
-		return legacyAgentLabel
-	}
-	return ""
-}
-
-func (u *Updater) legacyDefaultService() string {
-	if u.opts.Role == RoleHub && u.serviceName == DefaultHubService {
-		return legacyHubService
-	}
-	if u.opts.Role == RoleAgent && u.serviceName == DefaultAgentService {
-		return legacyAgentService
-	}
-	return ""
-}
-
 func darwinPlistInstalled(home, label string) (string, bool) {
 	plistPath := filepath.Join(home, "Library", "LaunchAgents", label+".plist")
 	info, err := os.Stat(plistPath)
@@ -197,18 +170,11 @@ func isPathWithinSandboxPrefix(target, prefix string) bool {
 }
 
 // ResolveInstalledService verifies that the configured OS service is installed.
-// When using the default Hydra service identifiers on an upgraded host that still
-// runs the legacy ACtrls LaunchAgent/systemd unit, it falls back cleanly to that
-// installed legacy service so self-updates and managed restarts keep working
-// without interruption.
 func (u *Updater) ResolveInstalledService() (label, serviceName string, ok bool, reason string) {
 	return u.resolveInstalledService()
 }
 
 // resolveInstalledService verifies that the configured OS service is installed.
-// When using the default Hydra service identifiers on an upgraded host that still
-// runs the legacy ACtrls LaunchAgent/systemd unit, it falls back cleanly to that
-// installed legacy service so self-updates keep working without interruption.
 func (u *Updater) resolveInstalledService() (label, serviceName string, ok bool, reason string) {
 	label = u.serviceLabel
 	serviceName = u.serviceName
@@ -222,22 +188,12 @@ func (u *Updater) resolveInstalledService() (label, serviceName string, ok bool,
 		if installed {
 			return label, serviceName, true, ""
 		}
-		if leg := u.legacyDefaultLabel(); leg != "" {
-			if _, legInstalled := darwinPlistInstalled(home, leg); legInstalled {
-				return leg, serviceName, true, ""
-			}
-		}
 		return label, serviceName, false, fmt.Sprintf("macOS LaunchAgent plist not found at %s; install the service first with %s", plistPath, u.installScriptHint())
 
 	case "linux":
 		unitFile := serviceName + ".service"
 		if linuxUnitInstalled(unitFile, u.opts.SystemdSystem) {
 			return label, serviceName, true, ""
-		}
-		if leg := u.legacyDefaultService(); leg != "" {
-			if linuxUnitInstalled(leg+".service", u.opts.SystemdSystem) {
-				return label, leg, true, ""
-			}
 		}
 		scope := "user"
 		if u.opts.SystemdSystem {

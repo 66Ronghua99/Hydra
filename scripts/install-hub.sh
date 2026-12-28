@@ -489,8 +489,8 @@ fi
 if [[ "${NEED_INIT}" == "1" ]]; then
   echo
   echo "3. Initializing Hydra Hub Owner account..."
-  OWNER_PASS="${HYDRA_PASSWORD:-${ACTRLS_PASSWORD:-}}"
-  VAULT_PASS="${HYDRA_VAULT_PASSPHRASE:-${ACTRLS_VAULT_PASSPHRASE:-}}"
+  OWNER_PASS="${HYDRA_PASSWORD:-}"
+  VAULT_PASS="${HYDRA_VAULT_PASSPHRASE:-}"
   if [[ -z "${OWNER_PASS}" || -z "${VAULT_PASS}" ]]; then
     if ! has_tty; then
       echo "Error: interactive terminal (/dev/tty) unavailable. Set HYDRA_PASSWORD and HYDRA_VAULT_PASSPHRASE env vars for headless init." >&2
@@ -571,8 +571,8 @@ if [[ "${INSTALL_CADDY}" == "1" ]]; then
   TMP_CADDY="${TMP_DIR}/Caddyfile"
   if [[ -f "${CADDYFILE}" ]]; then
     awk '
-      /^# BEGIN (HYDRA|ACTRLS)$/ { skip=1; next }
-      /^# END (HYDRA|ACTRLS)$/ { skip=0; next }
+      /^# BEGIN HYDRA$/ { skip=1; next }
+      /^# END HYDRA$/ { skip=0; next }
       !skip { print }
     ' "${CADDYFILE}" > "${TMP_CADDY}"
     echo "" >> "${TMP_CADDY}"

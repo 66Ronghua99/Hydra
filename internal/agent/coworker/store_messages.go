@@ -416,34 +416,6 @@ func (s *Store) GetMessageForRoom(roomID string, msgID int64) (protocol.Workroom
 	return m, nil
 }
 
-// UnreadMessagesForMember returns all messages in roomID with id > member.last_read_msg_id,
-// ordered ascending by id.
-func (s *Store) UnreadMessagesForMember(roomID, coworkerID string, limit int) ([]protocol.WorkroomMessage, error) {
-	if err := ValidateRoomID(roomID); err != nil {
-		return nil, err
-	}
-	if err := ValidateCoworkerID(coworkerID); err != nil {
-		return nil, err
-	}
-	if limit <= 0 {
-		limit = MaxMessagePageLimit
-	}
-
-	var lastRead int64
-	err := s.db.QueryRow(
-		`SELECT last_read_msg_id FROM workroom_members WHERE room_id = ? AND coworker_id = ?`,
-		roomID, coworkerID,
-	).Scan(&lastRead)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, fmt.Errorf("%w: member %q in workroom %q", ErrNotFound, coworkerID, roomID)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("read member watermark: %w", err)
-	}
-
-	return s.listMessagesAfterID(roomID, lastRead, limit)
-}
-
 // MessagesAfterID returns up to limit messages in roomID with id > afterID,
 // ordered ascending by id. Unlike ListMessages, afterID == 0 starts from the
 // beginning of the room timeline in ascending order.

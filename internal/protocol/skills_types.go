@@ -31,8 +31,11 @@ type MachineSkillsStatusResponse struct {
 	ManagedDir        string                    `json:"managed_dir"`
 	BundleHash        string                    `json:"bundle_hash"`
 	ManifestUpdatedAt int64                     `json:"manifest_updated_at,omitempty"`
+	HydraCLIPath      string                    `json:"hydra_cli_path,omitempty"`
+	HydraCLIAvailable bool                      `json:"hydra_cli_available"`
+	// Transitional rolling-OTA compatibility mirrors for older Hub/Agent pairs.
 	ActrlCLIPath      string                    `json:"actrl_cli_path,omitempty"`
-	ActrlCLIAvailable bool                      `json:"actrl_cli_available"`
+	ActrlCLIAvailable bool                      `json:"actrl_cli_available,omitempty"`
 	EnabledCLIs       []string                  `json:"enabled_clis,omitempty"`
 	Skills            []BundledSkillStatus      `json:"skills"`
 	Targets           []AgentSkillsTargetStatus `json:"targets"`

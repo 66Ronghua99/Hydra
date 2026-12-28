@@ -323,13 +323,6 @@ func (c *jsonrpcConn) isDone() bool {
 	}
 }
 
-func (c *jsonrpcConn) LastSeq() uint64 {
-	if c == nil {
-		return 0
-	}
-	return c.lastSeq.Load()
-}
-
 func (c *jsonrpcConn) AckedSeq() uint64 {
 	if c == nil {
 		return 0

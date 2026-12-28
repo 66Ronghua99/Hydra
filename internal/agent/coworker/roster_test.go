@@ -136,16 +136,16 @@ func TestRosterGlobalCRUDAndMemory(t *testing.T) {
 	}
 
 	// Memory read/write/append (including concurrent appends under -race).
-	if err := roster.WriteMemory("", "tech-lead", "Line 0\n"); err != nil {
-		t.Fatalf("WriteMemory: %v", err)
+	if _, _, _, err := roster.RestoreMemory("", "tech-lead", "Line 0\n"); err != nil {
+		t.Fatalf("RestoreMemory: %v", err)
 	}
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			if _, err := roster.AppendMemory("", "tech-lead", "Entry"); err != nil {
-				t.Errorf("AppendMemory %d: %v", idx, err)
+			if _, _, err := roster.AppendMemoryWithPrev("", "tech-lead", "Entry"); err != nil {
+				t.Errorf("AppendMemoryWithPrev %d: %v", idx, err)
 			}
 		}(i)
 	}
@@ -383,11 +383,11 @@ func TestRosterRejectsRepoLocalAndGlobalSymlinkEscapes(t *testing.T) {
 		if _, err := r.ReadMemory(scope, existingID); !errors.Is(err, ErrInvalidInput) {
 			t.Fatalf("ReadMemory(%q, %q) = %v, want ErrInvalidInput", scope, existingID, err)
 		}
-		if err := r.WriteMemory(scope, existingID, "pwned"); !errors.Is(err, ErrInvalidInput) {
-			t.Fatalf("WriteMemory(%q, %q) = %v, want ErrInvalidInput", scope, existingID, err)
+		if _, _, _, err := r.RestoreMemory(scope, existingID, "pwned"); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("RestoreMemory(%q, %q) = %v, want ErrInvalidInput", scope, existingID, err)
 		}
-		if _, err := r.AppendMemory(scope, existingID, "pwned"); !errors.Is(err, ErrInvalidInput) {
-			t.Fatalf("AppendMemory(%q, %q) = %v, want ErrInvalidInput", scope, existingID, err)
+		if _, _, err := r.AppendMemoryWithPrev(scope, existingID, "pwned"); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("AppendMemoryWithPrev(%q, %q) = %v, want ErrInvalidInput", scope, existingID, err)
 		}
 	}
 
@@ -473,11 +473,11 @@ func TestRosterRejectsDanglingSymlinks(t *testing.T) {
 	if _, err := roster.ReadMemory("", "real-bot"); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("ReadMemory(dangling MEMORY.md) = %v, want ErrInvalidInput", err)
 	}
-	if err := roster.WriteMemory("", "real-bot", "hello"); !errors.Is(err, ErrInvalidInput) {
-		t.Fatalf("WriteMemory(dangling MEMORY.md) = %v, want ErrInvalidInput", err)
+	if _, _, _, err := roster.RestoreMemory("", "real-bot", "hello"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("RestoreMemory(dangling MEMORY.md) = %v, want ErrInvalidInput", err)
 	}
-	if _, err := roster.AppendMemory("", "real-bot", "hello"); !errors.Is(err, ErrInvalidInput) {
-		t.Fatalf("AppendMemory(dangling MEMORY.md) = %v, want ErrInvalidInput", err)
+	if _, _, err := roster.AppendMemoryWithPrev("", "real-bot", "hello"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("AppendMemoryWithPrev(dangling MEMORY.md) = %v, want ErrInvalidInput", err)
 	}
 
 	// Dangling repo-local .hydra symlink.

@@ -2082,8 +2082,13 @@ export interface MachineSkillsStatusResponse {
   managed_dir: string;
   bundle_hash: string;
   manifest_updated_at?: number /* int64 */;
+  hydra_cli_path?: string;
+  hydra_cli_available: boolean;
+  /**
+   * Transitional rolling-OTA compatibility mirrors for older Hub/Agent pairs.
+   */
   actrl_cli_path?: string;
-  actrl_cli_available: boolean;
+  actrl_cli_available?: boolean;
   enabled_clis?: string[];
   skills: BundledSkillStatus[];
   targets: AgentSkillsTargetStatus[];

@@ -47,21 +47,13 @@ func TestStoreWorkroomLifecycleAndTokenIsolation(t *testing.T) {
 		t.Fatalf("unexpected created workroom: %+v", room)
 	}
 
-	// Verify 32-byte hex room_token exists in DB and validates in constant time.
+	// Verify 32-byte hex room_token exists in DB.
 	tok, err := st.GetWorkroomToken(room.ID)
 	if err != nil {
 		t.Fatalf("GetWorkroomToken: %v", err)
 	}
 	if len(tok) != 64 {
 		t.Fatalf("expected 64-char hex room_token, got len=%d", len(tok))
-	}
-	ok, err := st.VerifyWorkroomToken(room.ID, tok)
-	if err != nil || !ok {
-		t.Fatalf("VerifyWorkroomToken(valid) = (%v, %v), want (true, nil)", ok, err)
-	}
-	ok, err = st.VerifyWorkroomToken(room.ID, "wrong-token")
-	if err != nil || ok {
-		t.Fatalf("VerifyWorkroomToken(wrong) = (%v, %v), want (false, nil)", ok, err)
 	}
 
 	// Ensure room_token NEVER appears in serialized WorkroomSummary.
@@ -215,12 +207,6 @@ func TestStoreMessagesPaginationWatermarksAndSessions(t *testing.T) {
 		t.Fatalf("unexpected after page: %+v hasMore=%v", afterPage, hasMore)
 	}
 
-	// Unread messages start with all 5.
-	unread, err := st.UnreadMessagesForMember(room.ID, "se", 20)
-	if err != nil || len(unread) != 5 {
-		t.Fatalf("expected 5 unread messages, got (%d, %v)", len(unread), err)
-	}
-
 	// Advance watermark concurrently with out-of-order IDs; must end at max (ids[3]).
 	var wg sync.WaitGroup
 	for _, target := range []int64{ids[1], ids[3], ids[0], ids[2]} {
@@ -242,7 +228,7 @@ func TestStoreMessagesPaginationWatermarksAndSessions(t *testing.T) {
 		t.Fatalf("watermark regressed: got %d, want %d", wm, ids[3])
 	}
 
-	unread, err = st.UnreadMessagesForMember(room.ID, "se", 20)
+	unread, err := st.MessagesAfterID(room.ID, wm, 20)
 	if err != nil || len(unread) != 1 || unread[0].ID != ids[4] {
 		t.Fatalf("expected only last unread msg %d, got %+v (err=%v)", ids[4], unread, err)
 	}
@@ -345,39 +331,20 @@ func TestStoreMessagesAfterIDAndUnreadEquivalence(t *testing.T) {
 		t.Fatalf("expected stripped attachment base64, got %+v", allFromNeg[0].Attachments)
 	}
 
-	// UnreadMessagesForMember at watermark 0 matches MessagesAfterID(0) with limit applied.
-	unreadLim, err := st.UnreadMessagesForMember(room.ID, "alice", 2)
-	if err != nil {
-		t.Fatalf("UnreadMessagesForMember(limit=2): %v", err)
-	}
+	// MessagesAfterID(0, 2) respects limit and after ids[1] returns ids[2], ids[3].
 	afterLim, err := st.MessagesAfterID(room.ID, 0, 2)
 	if err != nil {
 		t.Fatalf("MessagesAfterID(0, 2): %v", err)
 	}
-	if len(unreadLim) != 2 || len(afterLim) != 2 || unreadLim[0].ID != afterLim[0].ID || unreadLim[1].ID != afterLim[1].ID {
-		t.Fatalf("limit mismatch: unread=%+v after=%+v", unreadLim, afterLim)
-	}
-
-	// Advance watermark to ids[1]; both APIs return ids[2], ids[3].
-	if _, err := st.AdvanceMemberWatermark(room.ID, "alice", ids[1]); err != nil {
-		t.Fatalf("AdvanceMemberWatermark: %v", err)
-	}
-	unreadAfter, err := st.UnreadMessagesForMember(room.ID, "alice", 10)
-	if err != nil {
-		t.Fatalf("UnreadMessagesForMember after advance: %v", err)
+	if len(afterLim) != 2 || afterLim[0].ID != ids[0] || afterLim[1].ID != ids[1] {
+		t.Fatalf("limit mismatch: after=%+v", afterLim)
 	}
 	directAfter, err := st.MessagesAfterID(room.ID, ids[1], 10)
 	if err != nil {
 		t.Fatalf("MessagesAfterID after ids[1]: %v", err)
 	}
-	if len(unreadAfter) != 2 || len(directAfter) != 2 ||
-		unreadAfter[0].ID != ids[2] || unreadAfter[1].ID != ids[3] ||
-		directAfter[0].ID != ids[2] || directAfter[1].ID != ids[3] {
-		t.Fatalf("post-watermark mismatch: unread=%+v direct=%+v", unreadAfter, directAfter)
-	}
-
-	if _, err := st.UnreadMessagesForMember(room.ID, "ghost", 10); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("UnreadMessagesForMember(ghost) = %v, want ErrNotFound", err)
+	if len(directAfter) != 2 || directAfter[0].ID != ids[2] || directAfter[1].ID != ids[3] {
+		t.Fatalf("post-watermark mismatch: direct=%+v", directAfter)
 	}
 }
 

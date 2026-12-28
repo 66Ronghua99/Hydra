@@ -1029,8 +1029,8 @@ describe("i18n component switchers & zh-CN rendering boundary", () => {
             managed_dir: "/Users/cory/.hydra/skills",
             bundle_hash: "1234567890",
             needs_update: true,
-            actrl_cli_available: true,
-            actrl_cli_path: "/usr/local/bin/hydra",
+            hydra_cli_available: true,
+            hydra_cli_path: "/usr/local/bin/hydra",
             skills: [
               {
                 name: "hydra-dispatch",

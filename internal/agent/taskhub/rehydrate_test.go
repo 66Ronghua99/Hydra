@@ -132,16 +132,16 @@ budget:
   retry_strategy: resume
 %s`, timeoutSec, maxConcurrency, maxRetries, locksYAML)
 
-	if err := os.MkdirAll(filepath.Join(repo, ".actrl", "bots", "worker-bot"), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Join(repo, ".hydra", "bots", "worker-bot"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(repo, ".actrl", "task-types.yaml"), []byte(taskTypesYAML), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(repo, ".hydra", "task-types.yaml"), []byte(taskTypesYAML), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(repo, ".actrl", "bots", "worker-bot", "bot.yaml"), []byte(botYAML), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(repo, ".hydra", "bots", "worker-bot", "bot.yaml"), []byte(botYAML), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(repo, ".actrl", "bots", "worker-bot", "SOUL.md"), []byte("Do work cleanly."), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(repo, ".hydra", "bots", "worker-bot", "SOUL.md"), []byte("Do work cleanly."), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return repo
@@ -1061,16 +1061,16 @@ types:
         type: string
         required: true
 `
-	if err := os.MkdirAll(filepath.Join(repo, ".actrl", "bots", "worker-bot"), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Join(repo, ".hydra", "bots", "worker-bot"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(repo, ".actrl", "task-types.yaml"), []byte(taskTypesYAML), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(repo, ".hydra", "task-types.yaml"), []byte(taskTypesYAML), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(repo, ".actrl", "bots", "worker-bot", "bot.yaml"), []byte(botYAML), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(repo, ".hydra", "bots", "worker-bot", "bot.yaml"), []byte(botYAML), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(repo, ".actrl", "bots", "worker-bot", "SOUL.md"), []byte("Do work cleanly."), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(repo, ".hydra", "bots", "worker-bot", "SOUL.md"), []byte("Do work cleanly."), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return repo
@@ -2272,12 +2272,6 @@ func TestValidateEphemeralDir(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(hydraDir) })
 
-	legacyDir, err := os.MkdirTemp("", "actrl-ws-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(legacyDir) })
-
 	unrelatedDir, err := os.MkdirTemp("", "other-ws-*")
 	if err != nil {
 		t.Fatal(err)
@@ -2318,9 +2312,6 @@ func TestValidateEphemeralDir(t *testing.T) {
 
 	if got := validateEphemeralDir(hydraDir); got != filepath.Clean(hydraDir) {
 		t.Fatalf("expected hydra-ws-* dir %q to be accepted, got %q", hydraDir, got)
-	}
-	if got := validateEphemeralDir(legacyDir); got != filepath.Clean(legacyDir) {
-		t.Fatalf("expected legacy actrl-ws-* dir %q to be accepted, got %q", legacyDir, got)
 	}
 
 	rejected := []struct {
@@ -2372,11 +2363,9 @@ budget:
 `
 
 	cases := []struct {
-		name         string
-		legacyPrefix bool
+		name string
 	}{
-		{name: "hydra_ws_prefix", legacyPrefix: false},
-		{name: "legacy_actrl_ws_prefix", legacyPrefix: true},
+		{name: "hydra_ws_prefix"},
 	}
 
 	for _, tc := range cases {
@@ -2442,23 +2431,6 @@ budget:
 			}
 
 			expectedEphDir := cp.EphemeralDir
-			if tc.legacyPrefix {
-				legacyDir, err := os.MkdirTemp("", "actrl-ws-*")
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { _ = os.RemoveAll(legacyDir) })
-				cp.EphemeralDir = legacyDir
-				cp.WorkDir = legacyDir
-				updatedCP, err := json.Marshal(cp)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := st.UpdateRunCheckpoint(ctx, run.ID, string(updatedCP)); err != nil {
-					t.Fatal(err)
-				}
-				expectedEphDir = legacyDir
-			}
 
 			mgr2 := NewManager(cfg, g, st, rt, opts)
 			mgr2.Start(ctx)
@@ -2633,7 +2605,7 @@ func TestRehydrateHonorsPersistedExtraHopsWithoutDoubleCounting(t *testing.T) {
 	tokenDir := filepath.Join(globalDir, "tokens")
 
 	// Set up a bot with max_hops=1 and emits=[work.next, finish] so we can test StageEmit + CompleteRun.
-	actrlDir := filepath.Join(repo, ".actrl")
+	actrlDir := filepath.Join(repo, ".hydra")
 	if err := os.MkdirAll(filepath.Join(actrlDir, "bots", "hop-bot"), 0o700); err != nil {
 		t.Fatal(err)
 	}

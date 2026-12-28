@@ -204,23 +204,9 @@ func TestDialRetryContextCancelAndEnvParsing(t *testing.T) {
 		if got := dialRetryMaxWait(); got != 250*time.Millisecond {
 			t.Fatalf("valid HYDRA env: got %v, want 250ms", got)
 		}
-
-		// Legacy ACTRL_DIAL_RETRY_MS fallback when HYDRA_DIAL_RETRY_MS is unset.
-		t.Setenv("HYDRA_DIAL_RETRY_MS", "")
-		t.Setenv("ACTRL_DIAL_RETRY_MS", "400")
-		if got := dialRetryMaxWait(); got != 400*time.Millisecond {
-			t.Fatalf("legacy ACTRL fallback: got %v, want 400ms", got)
-		}
-		t.Setenv("ACTRL_DIAL_RETRY_MS", "0")
+		t.Setenv("HYDRA_DIAL_RETRY_MS", "0")
 		if got := dialRetryMaxWait(); got != 0 {
-			t.Fatalf("legacy ACTRL fallback=0: got %v, want 0", got)
-		}
-
-		// HYDRA_DIAL_RETRY_MS takes precedence over ACTRL_DIAL_RETRY_MS.
-		t.Setenv("HYDRA_DIAL_RETRY_MS", "150")
-		t.Setenv("ACTRL_DIAL_RETRY_MS", "500")
-		if got := dialRetryMaxWait(); got != 150*time.Millisecond {
-			t.Fatalf("HYDRA precedence over ACTRL: got %v, want 150ms", got)
+			t.Fatalf("HYDRA env=0: got %v, want 0", got)
 		}
 	})
 }

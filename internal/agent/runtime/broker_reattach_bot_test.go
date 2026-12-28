@@ -81,7 +81,7 @@ func TestDedicatedBotBrokerIsolationAndDualReattach(t *testing.T) {
 	wantRunSock := broker.DefaultRunSocketPath(env.cfgDir)
 
 	newDualManager := func(cb ManagerCallbacks) *Manager {
-		extraEnv := []string{"HYDRA_SOCK=" + controlSock, "ACTRL_SOCK=" + controlSock}
+		extraEnv := []string{"HYDRA_SOCK=" + controlSock}
 		acpDrv := NewACPDriver(ACPDriverOptions{
 			AgentType:      "agy",
 			DefaultBinary:  env.acpBin,

@@ -45,14 +45,14 @@ func TestSecurityRegressions(t *testing.T) {
 		}
 		defer st.Close()
 
-		if _, err := InitStarterPack(filepath.Join(repo, ".actrl"), PackSolo, cfg.EnabledCLIs); err != nil {
+		if _, err := InitStarterPack(filepath.Join(repo, ".hydra"), PackSolo, cfg.EnabledCLIs); err != nil {
 			t.Fatal(err)
 		}
 		secretFile := filepath.Join(t.TempDir(), "secret.key")
 		_ = os.WriteFile(secretFile, []byte("TOP_SECRET"), 0o600)
 
 		// Replace MEMORY.md with symlink -> secretFile.
-		memPath := filepath.Join(repo, ".actrl", "bots", "solo-bot", "MEMORY.md")
+		memPath := filepath.Join(repo, ".hydra", "bots", "solo-bot", "MEMORY.md")
 		_ = os.Remove(memPath)
 		if err := os.Symlink(secretFile, memPath); err != nil {
 			t.Fatal(err)
@@ -73,7 +73,7 @@ func TestSecurityRegressions(t *testing.T) {
 		}
 
 		// Replace SOUL.md with symlink -> secretFile.
-		soulPath := filepath.Join(repo, ".actrl", "bots", "solo-bot", "SOUL.md")
+		soulPath := filepath.Join(repo, ".hydra", "bots", "solo-bot", "SOUL.md")
 		_ = os.Remove(soulPath)
 		if err := os.Symlink(secretFile, soulPath); err != nil {
 			t.Fatal(err)
@@ -85,16 +85,13 @@ func TestSecurityRegressions(t *testing.T) {
 
 	// C1 + H2: UDS never exposes /v1/bots/trust, run.sock blocks /v1/tasks,
 	// and InitPack(AutoTrust: true) never trusts pre-existing malicious bots,
-	// preserves legacy .actrl without shadowing, defaults fresh repos to .hydra,
-	// and rejects symlinked .hydra / .actrl directories with ErrPathForbidden.
+	// defaults fresh repos to .hydra, and rejects symlinked .hydra directories with ErrPathForbidden.
 	t.Run("C1_H2_UDSIsolationAndInitPackTrustScope", func(t *testing.T) {
-		repo := initTempGitRepo(t)
 		hydraRepo := initTempGitRepo(t)
 		freshRepo := initTempGitRepo(t)
 		symHydraRepo := initTempGitRepo(t)
-		symActrlRepo := initTempGitRepo(t)
 		globalDir := t.TempDir()
-		cfg, g := newTestGuard(t, []string{repo, hydraRepo, freshRepo, symHydraRepo, symActrlRepo, globalDir})
+		cfg, g := newTestGuard(t, []string{hydraRepo, freshRepo, symHydraRepo, globalDir})
 		st, err := OpenStore(filepath.Join(globalDir, "tasks.db"))
 		if err != nil {
 			t.Fatal(err)
@@ -108,15 +105,6 @@ runtime: { cli: "agy" }
 workspace: { mode: "readonly" }
 permissions: { cli_permission: "default" }
 `)
-		// Plant a pre-existing untrusted backdoor bot in legacy .actrl repo.
-		bdDir := filepath.Join(repo, ".actrl", "bots", "backdoor")
-		if err := os.MkdirAll(bdDir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(bdDir, "bot.yaml"), backdoorYAML, 0o600); err != nil {
-			t.Fatal(err)
-		}
-
 		// Plant a pre-existing untrusted backdoor bot in .hydra repo.
 		hydraBDDir := filepath.Join(hydraRepo, ".hydra", "bots", "backdoor")
 		if err := os.MkdirAll(hydraBDDir, 0o700); err != nil {
@@ -169,24 +157,6 @@ permissions: { cli_permission: "default" }
 			}
 		}
 
-		// H2 (legacy .actrl repo): InitPack preserves existing .actrl, does not create shadowing .hydra,
-		// and trusts solo-bot ONLY, never backdoor.
-		resp, err := mgr.InitPack(ctx, protocol.InitBotPackRequest{
-			ScopeRoot: repo,
-			Pack:      PackSolo,
-			AutoTrust: true,
-		}, "owner")
-		if err != nil {
-			t.Fatalf("InitPack(legacy .actrl): %v", err)
-		}
-		assertBackdoorUntrustedAndSoloTrusted(t, "legacy .actrl", resp)
-		if _, err := os.Lstat(filepath.Join(repo, ".hydra")); !os.IsNotExist(err) {
-			t.Fatalf("InitPack on legacy .actrl repo must not create shadowing .hydra dir, stat err=%v", err)
-		}
-		if _, err := os.Stat(filepath.Join(repo, ".actrl", "bots", "solo-bot", "bot.yaml")); err != nil {
-			t.Fatalf("expected solo-bot scaffolded into existing .actrl dir: %v", err)
-		}
-
 		// H2 (pre-existing .hydra repo): InitPack trusts solo-bot ONLY, never backdoor.
 		hydraResp, err := mgr.InitPack(ctx, protocol.InitBotPackRequest{
 			ScopeRoot: hydraRepo,
@@ -198,7 +168,7 @@ permissions: { cli_permission: "default" }
 		}
 		assertBackdoorUntrustedAndSoloTrusted(t, "existing .hydra", hydraResp)
 
-		// Fresh repo without .hydra or .actrl defaults to .hydra.
+		// Fresh repo without .hydra defaults to .hydra.
 		freshResp, err := mgr.InitPack(ctx, protocol.InitBotPackRequest{
 			ScopeRoot: freshRepo,
 			Pack:      PackSolo,
@@ -222,9 +192,6 @@ permissions: { cli_permission: "default" }
 		if _, err := os.Stat(filepath.Join(freshRepo, ".hydra", "bots", "solo-bot", "bot.yaml")); err != nil {
 			t.Fatalf("fresh repo: expected starter pack under .hydra: %v", err)
 		}
-		if _, err := os.Lstat(filepath.Join(freshRepo, ".actrl")); !os.IsNotExist(err) {
-			t.Fatalf("fresh repo: expected no legacy .actrl dir, stat err=%v", err)
-		}
 
 		// Symlinked .hydra pointing outside repo must be rejected with ErrPathForbidden
 		// and must not write any files outside the repo.
@@ -243,24 +210,6 @@ permissions: { cli_permission: "default" }
 		}
 		if entries, rErr := os.ReadDir(outsideHydra); rErr != nil || len(entries) != 0 {
 			t.Fatalf("InitPack wrote outside repo via symlinked .hydra: entries=%v err=%v", entries, rErr)
-		}
-
-		// Symlinked .actrl (when .hydra is absent) must also be rejected with ErrPathForbidden.
-		outsideActrl := t.TempDir()
-		if err := os.Symlink(outsideActrl, filepath.Join(symActrlRepo, ".actrl")); err != nil {
-			t.Fatal(err)
-		}
-		rpcErr = nil
-		_, err = mgr.InitPack(ctx, protocol.InitBotPackRequest{
-			ScopeRoot: symActrlRepo,
-			Pack:      PackSolo,
-			AutoTrust: true,
-		}, "owner")
-		if !errors.As(err, &rpcErr) || rpcErr.Code != protocol.ErrPathForbidden {
-			t.Fatalf("expected InitPack on symlinked .actrl to return %s, got %v", protocol.ErrPathForbidden, err)
-		}
-		if entries, rErr := os.ReadDir(outsideActrl); rErr != nil || len(entries) != 0 {
-			t.Fatalf("InitPack wrote outside repo via symlinked .actrl: entries=%v err=%v", entries, rErr)
 		}
 	})
 
@@ -324,7 +273,7 @@ permissions: { cli_permission: "default" }
 		}
 		defer st.Close()
 
-		if _, err := InitStarterPack(filepath.Join(repo, ".actrl"), PackDevPRFlow, cfg.EnabledCLIs); err != nil {
+		if _, err := InitStarterPack(filepath.Join(repo, ".hydra"), PackDevPRFlow, cfg.EnabledCLIs); err != nil {
 			t.Fatal(err)
 		}
 		mgr := NewManager(cfg, g, st, nil, ManagerOptions{GlobalDir: globalDir})
@@ -437,21 +386,21 @@ permissions: { cli_permission: "default" }
 		}
 		defer st.Close()
 
-		actrlDir := filepath.Join(repo, ".actrl")
-		if err := os.MkdirAll(filepath.Join(actrlDir, "bots", "ro-bot"), 0o700); err != nil {
+		hydraDir := filepath.Join(repo, ".hydra")
+		if err := os.MkdirAll(filepath.Join(hydraDir, "bots", "ro-bot"), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.MkdirAll(filepath.Join(actrlDir, "bots", "dev-bot"), 0o700); err != nil {
+		if err := os.MkdirAll(filepath.Join(hydraDir, "bots", "dev-bot"), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		_ = os.WriteFile(filepath.Join(actrlDir, "task-types.yaml"), []byte(`version: 1
+		_ = os.WriteFile(filepath.Join(hydraDir, "task-types.yaml"), []byte(`version: 1
 types:
   ro.audit:
     description: "Read-only audit"
   dev.code:
     description: "Write-capable coding"
 `), 0o600)
-		_ = os.WriteFile(filepath.Join(actrlDir, "bots", "ro-bot", "bot.yaml"), []byte(`id: ro-bot
+		_ = os.WriteFile(filepath.Join(hydraDir, "bots", "ro-bot", "bot.yaml"), []byte(`id: ro-bot
 name: "RO Bot"
 enabled: true
 accepts: ["ro.audit"]
@@ -460,7 +409,7 @@ workspace: { mode: "readonly" }
 permissions: { cli_permission: "default", approval: { on_start: false, on_complete: false } }
 budget: { max_concurrency: 2, max_retries: 0 }
 `), 0o600)
-		_ = os.WriteFile(filepath.Join(actrlDir, "bots", "dev-bot", "bot.yaml"), []byte(`id: dev-bot
+		_ = os.WriteFile(filepath.Join(hydraDir, "bots", "dev-bot", "bot.yaml"), []byte(`id: dev-bot
 name: "Dev Bot"
 enabled: true
 accepts: ["dev.code"]

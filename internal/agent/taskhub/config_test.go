@@ -74,7 +74,7 @@ func TestStarterPacksValidateAndGroupBots(t *testing.T) {
 	for _, pack := range []string{PackSolo, PackDevPRFlow, PackCronOps, PackPRCIHardened} {
 		t.Run(pack, func(t *testing.T) {
 			repo := initTempGitRepo(t)
-			if _, err := InitStarterPack(filepath.Join(repo, ".actrl"), pack, cfg.EnabledCLIs); err != nil {
+			if _, err := InitStarterPack(filepath.Join(repo, ".hydra"), pack, cfg.EnabledCLIs); err != nil {
 				t.Fatalf("InitStarterPack(%s): %v", pack, err)
 			}
 			reg, err := LoadScopeRegistry(t.TempDir(), repo)
@@ -101,7 +101,7 @@ func TestStarterPacksValidateAndGroupBots(t *testing.T) {
 
 func TestConfigHashDetectsTamperingAndCycleRequiresMaxHops(t *testing.T) {
 	repo := initTempGitRepo(t)
-	if _, err := InitStarterPack(filepath.Join(repo, ".actrl"), PackDevPRFlow, []string{"agy"}); err != nil {
+	if _, err := InitStarterPack(filepath.Join(repo, ".hydra"), PackDevPRFlow, []string{"agy"}); err != nil {
 		t.Fatal(err)
 	}
 	reg1, err := LoadScopeRegistry(t.TempDir(), repo)
@@ -111,7 +111,7 @@ func TestConfigHashDetectsTamperingAndCycleRequiresMaxHops(t *testing.T) {
 	h1 := reg1.Bots["dev-bot"].ConfigHash
 
 	// Modify SOUL.md and verify hash changes.
-	soulPath := filepath.Join(repo, ".actrl", "bots", "dev-bot", "SOUL.md")
+	soulPath := filepath.Join(repo, ".hydra", "bots", "dev-bot", "SOUL.md")
 	if err := os.WriteFile(soulPath, []byte("# Tampered\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -135,7 +135,7 @@ func TestConfigHashDetectsTamperingAndCycleRequiresMaxHops(t *testing.T) {
 
 func TestBuiltinFinishTaskTypeValidationAndHumanFlowEdge(t *testing.T) {
 	repo := initTempGitRepo(t)
-	if _, err := InitStarterPack(filepath.Join(repo, ".actrl"), PackDevPRFlow, []string{"agy"}); err != nil {
+	if _, err := InitStarterPack(filepath.Join(repo, ".hydra"), PackDevPRFlow, []string{"agy"}); err != nil {
 		t.Fatal(err)
 	}
 	reg, err := LoadScopeRegistry(t.TempDir(), repo)
@@ -261,38 +261,23 @@ func TestInitStarterPack_FeatureBranchFlowValidatesCleanly(t *testing.T) {
 	}
 }
 
-func TestLoadScopeRegistryPrefersHydraAndFallsBackToLegacyActrl(t *testing.T) {
+func TestLoadScopeRegistryUsesHydraAndRejectsSymlink(t *testing.T) {
 	globalDir := t.TempDir()
 
-	// 1. Legacy .actrl directory loads cleanly when .hydra is absent.
-	legacyRepo := initTempGitRepo(t)
-	if _, err := InitStarterPack(filepath.Join(legacyRepo, ".actrl"), PackSolo, []string{"agy"}); err != nil {
-		t.Fatalf("InitStarterPack(.actrl): %v", err)
-	}
-	legacyReg, err := LoadScopeRegistry(globalDir, legacyRepo)
-	if err != nil {
-		t.Fatalf("LoadScopeRegistry(legacy .actrl): %v", err)
-	}
-	if _, ok := legacyReg.Bots["solo-bot"]; !ok {
-		t.Fatalf("expected solo-bot loaded from legacy .actrl dir")
-	}
-
-	// 2. Primary .hydra directory takes precedence over legacy .actrl when both exist.
-	if _, err := InitStarterPack(filepath.Join(legacyRepo, ".hydra"), PackCronOps, []string{"agy"}); err != nil {
+	// 1. Canonical .hydra directory loads cleanly.
+	repo := initTempGitRepo(t)
+	if _, err := InitStarterPack(filepath.Join(repo, ".hydra"), PackCronOps, []string{"agy"}); err != nil {
 		t.Fatalf("InitStarterPack(.hydra): %v", err)
 	}
-	hydraReg, err := LoadScopeRegistry(globalDir, legacyRepo)
+	hydraReg, err := LoadScopeRegistry(globalDir, repo)
 	if err != nil {
-		t.Fatalf("LoadScopeRegistry(.hydra precedence): %v", err)
+		t.Fatalf("LoadScopeRegistry(.hydra): %v", err)
 	}
 	if _, ok := hydraReg.Bots["ops-watch-bot"]; !ok {
 		t.Fatalf("expected ops-watch-bot loaded from .hydra dir, got bots=%v", hydraReg.Bots)
 	}
-	if _, ok := hydraReg.Bots["solo-bot"]; ok {
-		t.Fatalf("expected .hydra dir to take precedence over legacy .actrl dir")
-	}
 
-	// 3. Symlinked .hydra directory is rejected (fail closed without falling back to .actrl).
+	// 2. Symlinked .hydra directory is rejected (fail closed).
 	symRepo := initTempGitRepo(t)
 	outside := t.TempDir()
 	if err := os.Symlink(outside, filepath.Join(symRepo, ".hydra")); err != nil {

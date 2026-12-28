@@ -1602,8 +1602,8 @@ describe("SettingsModal — Appearance section", () => {
         initialSkillsStatus={{
           managed_dir: "C:\\Users\\alice\\.hydra\\skills",
           bundle_hash: "abcdef1234567890",
-          actrl_cli_available: false,
-          actrl_cli_path: "",
+          hydra_cli_available: false,
+          hydra_cli_path: "",
           skills: [],
           targets: [],
           needs_update: false,

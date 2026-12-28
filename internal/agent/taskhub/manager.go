@@ -437,7 +437,7 @@ func (m *Manager) lockAsk(askID string) func() {
 	}
 }
 
-// RegisterProject remembers an allowed project root so ListBots and Cron discover its `.hydra/bots/` (or legacy `.actrl/bots/`).
+// RegisterProject remembers an allowed project root so ListBots and Cron discover its `.hydra/bots/`.
 func (m *Manager) RegisterProject(projectPath string) {
 	canon, _, err := CanonicalProjectRoot(projectPath)
 	if err != nil || canon == "" || !m.isPathAllowed(canon) {

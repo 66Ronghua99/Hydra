@@ -73,20 +73,6 @@ func (r *SessionRegistry) Register(tag SessionTag) {
 	r.mu.Unlock()
 }
 
-// Unregister removes (agentType, sessionID) from the in-memory tag map.
-func (r *SessionRegistry) Unregister(agentType, sessionID string) {
-	if r == nil {
-		return
-	}
-	key := normalizeKey(agentType, sessionID)
-	if key.AgentType == "" || key.SessionID == "" {
-		return
-	}
-	r.mu.Lock()
-	delete(r.tags, key)
-	r.mu.Unlock()
-}
-
 // Lookup returns the registered SessionTag for (agentType, sessionID), if any.
 func (r *SessionRegistry) Lookup(agentType, sessionID string) (SessionTag, bool) {
 	if r == nil {

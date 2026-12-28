@@ -661,17 +661,17 @@ func TestAllShellScriptsSyntaxAndCaddyBlockMigration(t *testing.T) {
 		})
 	}
 
-	// Verify both Caddy-managing scripts strip both # BEGIN HYDRA and legacy # BEGIN ACTRLS blocks.
+	// Verify both Caddy-managing scripts strip managed # BEGIN HYDRA / # END HYDRA blocks.
 	for _, name := range []string{"setup-caddy.sh", "install-hub.sh"} {
-		t.Run("caddy-migration/"+name, func(t *testing.T) {
+		t.Run("caddy-block/"+name, func(t *testing.T) {
 			raw, err := os.ReadFile(filepath.Join(root, "scripts", name))
 			if err != nil {
 				t.Fatalf("read %s: %v", name, err)
 			}
 			src := string(raw)
-			if !strings.Contains(src, `/^# BEGIN (HYDRA|ACTRLS)$/ { skip=1; next }`) ||
-				!strings.Contains(src, `/^# END (HYDRA|ACTRLS)$/ { skip=0; next }`) {
-				t.Fatalf("%s must strip both # BEGIN HYDRA and legacy # BEGIN ACTRLS blocks", name)
+			if !strings.Contains(src, `/^# BEGIN HYDRA$/ { skip=1; next }`) ||
+				!strings.Contains(src, `/^# END HYDRA$/ { skip=0; next }`) {
+				t.Fatalf("%s must strip managed # BEGIN HYDRA / # END HYDRA blocks", name)
 			}
 			if !strings.Contains(src, "# BEGIN HYDRA\n") || !strings.Contains(src, "# END HYDRA\n") {
 				t.Fatalf("%s must write # BEGIN HYDRA / # END HYDRA markers", name)
@@ -680,16 +680,11 @@ func TestAllShellScriptsSyntaxAndCaddyBlockMigration(t *testing.T) {
 	}
 
 	// Smoke-test the exact awk block-stripping filter against a Caddyfile containing
-	// an unrelated site, a legacy ACTRLS block, and an existing HYDRA block.
+	// unrelated sites and an existing HYDRA block.
 	sample := strings.Join([]string{
 		"other.example.com {",
 		"\trespond \"keep\"",
 		"}",
-		"# BEGIN ACTRLS",
-		"old.example.com {",
-		"\treverse_proxy 127.0.0.1:8080",
-		"}",
-		"# END ACTRLS",
 		"# BEGIN HYDRA",
 		"hub.example.com {",
 		"\treverse_proxy 127.0.0.1:8080",
@@ -704,10 +699,9 @@ func TestAllShellScriptsSyntaxAndCaddyBlockMigration(t *testing.T) {
 	if err := os.WriteFile(samplePath, []byte(sample), 0o644); err != nil {
 		t.Fatalf("write sample Caddyfile: %v", err)
 	}
-	out := runCmd(t, root, "awk", `/^# BEGIN (HYDRA|ACTRLS)$/ { skip=1; next } /^# END (HYDRA|ACTRLS)$/ { skip=0; next } !skip { print }`, samplePath)
-	if strings.Contains(out, "old.example.com") || strings.Contains(out, "hub.example.com") ||
-		strings.Contains(out, "BEGIN ACTRLS") || strings.Contains(out, "BEGIN HYDRA") {
-		t.Fatalf("awk filter failed to strip managed blocks:\n%s", out)
+	out := runCmd(t, root, "awk", `/^# BEGIN HYDRA$/ { skip=1; next } /^# END HYDRA$/ { skip=0; next } !skip { print }`, samplePath)
+	if strings.Contains(out, "hub.example.com") || strings.Contains(out, "BEGIN HYDRA") {
+		t.Fatalf("awk filter failed to strip managed block:\n%s", out)
 	}
 	if !strings.Contains(out, "other.example.com") || !strings.Contains(out, "tail.example.com") {
 		t.Fatalf("awk filter accidentally removed unrelated site blocks:\n%s", out)

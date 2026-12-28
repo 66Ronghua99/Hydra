@@ -145,7 +145,7 @@ func TestBotBrokerPathsWelcomeAndRunSockIsolation(t *testing.T) {
 	// Even if a caller passes control.sock in EnvOverrides, the Bot Broker must enforce run.sock!
 	snap, err := client.EnsureProc(context.Background(), EnsureProcRequest{
 		AgentType:    "agy",
-		EnvOverrides: []string{"HYDRA_SOCK=/tmp/control.sock", "ACTRL_SOCK=/tmp/control.sock"},
+		EnvOverrides: []string{"HYDRA_SOCK=/tmp/control.sock"},
 	})
 	if err != nil {
 		t.Fatalf("EnsureProc on bot broker: %v", err)
@@ -163,16 +163,14 @@ func TestBotBrokerPathsWelcomeAndRunSockIsolation(t *testing.T) {
 		var env struct {
 			Result struct {
 				HydraSock string `json:"hydra_sock"`
-				ActrlSock string `json:"actrl_sock"`
 			} `json:"result"`
 		}
 		if err := json.Unmarshal(line, &env); err != nil {
 			t.Fatalf("unmarshal stdout %q: %v", string(line), err)
 		}
 		wantRunSock := DefaultRunSocketPath(cfgDir)
-		if env.Result.HydraSock != wantRunSock || env.Result.ActrlSock != wantRunSock {
-			t.Fatalf("bot broker child env = (HYDRA_SOCK=%q, ACTRL_SOCK=%q), want %q",
-				env.Result.HydraSock, env.Result.ActrlSock, wantRunSock)
+		if env.Result.HydraSock != wantRunSock {
+			t.Fatalf("bot broker child env HYDRA_SOCK=%q, want %q", env.Result.HydraSock, wantRunSock)
 		}
 		if !strings.HasSuffix(env.Result.HydraSock, "run.sock") {
 			t.Fatalf("expected HYDRA_SOCK to end with run.sock, got %q", env.Result.HydraSock)

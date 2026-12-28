@@ -155,7 +155,6 @@ type Updater struct {
 	repo                  string
 	binaryPath            string
 	companionCLIPath      string
-	legacyCompanionPath   string
 	serviceLabel          string
 	serviceName           string
 	restartDelay          time.Duration
@@ -225,15 +224,11 @@ func New(opts Options) *Updater {
 	}
 
 	companionPath := strings.TrimSpace(opts.CompanionCLIPath)
-	legacyCompanionPath := ""
 	if opts.Role == RoleAgent {
 		if companionPath == "" && binPath != "" {
 			companionPath = filepath.Join(filepath.Dir(binPath), "hydra")
 		} else if companionPath != "" {
 			companionPath = filepath.Clean(companionPath)
-		}
-		if companionPath != "" {
-			legacyCompanionPath = filepath.Join(filepath.Dir(companionPath), "actrl")
 		}
 	} else if companionPath != "" {
 		companionPath = filepath.Clean(companionPath)
@@ -242,14 +237,7 @@ func New(opts Options) *Updater {
 	logPath := strings.TrimSpace(opts.LogPath)
 	if logPath == "" {
 		if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
-			dataDir := filepath.Join(home, ".hydra")
-			if _, err := os.Stat(filepath.Join(dataDir, "config.yaml")); err != nil {
-				legacyDir := filepath.Join(home, ".actrl")
-				if _, legErr := os.Stat(filepath.Join(legacyDir, "config.yaml")); legErr == nil {
-					dataDir = legacyDir
-				}
-			}
-			logPath = filepath.Join(dataDir, "logs", "self-update.log")
+			logPath = filepath.Join(home, ".hydra", "logs", "self-update.log")
 		} else if binPath != "" {
 			logPath = filepath.Join(filepath.Dir(binPath), "self-update.log")
 		}
@@ -303,7 +291,6 @@ func New(opts Options) *Updater {
 		repo:                  repo,
 		binaryPath:            binPath,
 		companionCLIPath:      companionPath,
-		legacyCompanionPath:   legacyCompanionPath,
 		serviceLabel:          label,
 		serviceName:           serviceName,
 		restartDelay:          delay,
@@ -562,9 +549,6 @@ func (u *Updater) allowlistedTarEntries() (allowed map[string]string, required s
 		if u.companionCLIPath != "" {
 			entries["hydra"] = u.companionCLIPath
 		}
-		if u.legacyCompanionPath != "" {
-			entries["actrl"] = u.legacyCompanionPath
-		}
 		return entries, "agent-server"
 	default:
 		return nil, ""
@@ -671,7 +655,7 @@ func (u *Updater) extractAllowlisted(archivePath string) (stagedMain, stagedComp
 
 		if cleanName == required {
 			stagedMain = stagedPath
-		} else if cleanName == "hydra" || cleanName == "actrl" {
+		} else if cleanName == "hydra" {
 			stagedCompName = cleanName
 			stagedComp = stagedPath
 			compTargetPath = targetPath

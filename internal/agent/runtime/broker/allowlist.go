@@ -35,7 +35,7 @@ var allowedAgentSpecs = func() map[string]agentSpec {
 
 var allowedEnvOverrideKeys = map[string]struct{}{
 	"HYDRA_SOCK":               {},
-	"ACTRL_SOCK":               {},
+	"ACTRL_SOCK":               {}, // rollback compatibility for older agent-server binaries
 	"PI_NO_PTY":                {},
 	"KIMI_CODE_NO_AUTO_UPDATE": {},
 	"HTTP_PROXY":               {},

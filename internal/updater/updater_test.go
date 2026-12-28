@@ -158,14 +158,13 @@ func TestUpdaterApplyHubHappyPath(t *testing.T) {
 	}
 }
 
-func TestUpdaterApplyAgentHappyPathWithCompanionHydraAndLegacyActrl(t *testing.T) {
+func TestUpdaterApplyAgentHappyPathWithCompanionHydra(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		compName string
 		tarName  string
 	}{
 		{name: "hydra companion", compName: "hydra", tarName: "hydra-agent.tar.gz"},
-		{name: "legacy actrl companion", compName: "actrl", tarName: "actrls-agent.tar.gz"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			binDir := t.TempDir()
@@ -663,15 +662,15 @@ func TestUpdaterConcurrentApplyReturnsErrInProgress(t *testing.T) {
 func TestUpdaterRestartFailureRestoresBackupImmediately(t *testing.T) {
 	binDir := t.TempDir()
 	agentBin := filepath.Join(binDir, "agent-server")
-	actrlBin := filepath.Join(binDir, "actrl")
+	hydraBin := filepath.Join(binDir, "hydra")
 	origAgent := fakeExecutableScript("agent-orig", 0)
-	origActrl := fakeExecutableScript("actrl-orig", 0)
+	origHydra := fakeExecutableScript("hydra-orig", 0)
 	writeFakeBinary(t, agentBin, origAgent)
-	writeFakeBinary(t, actrlBin, origActrl)
+	writeFakeBinary(t, hydraBin, origHydra)
 
 	archiveBytes, archiveSHA := makeTarGz(t, []tarItem{
 		{Name: "agent-server", Body: fakeExecutableScript("agent-new", 0)},
-		{Name: "actrl", Body: fakeExecutableScript("actrl-new", 0)},
+		{Name: "hydra", Body: fakeExecutableScript("hydra-new", 0)},
 	})
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(archiveBytes)
@@ -701,12 +700,12 @@ func TestUpdaterRestartFailureRestoresBackupImmediately(t *testing.T) {
 	}
 
 	gotAgent, _ := os.ReadFile(agentBin)
-	gotActrl, _ := os.ReadFile(actrlBin)
+	gotHydra, _ := os.ReadFile(hydraBin)
 	if !bytes.Equal(gotAgent, origAgent) {
 		t.Fatalf("expected agent-server restored to original bytes on restart failure")
 	}
-	if !bytes.Equal(gotActrl, origActrl) {
-		t.Fatalf("expected actrl restored to original bytes on restart failure")
+	if !bytes.Equal(gotHydra, origHydra) {
+		t.Fatalf("expected hydra restored to original bytes on restart failure")
 	}
 }
 
@@ -773,7 +772,7 @@ func TestUpdaterNonServiceEnvironmentReturnsErrNotSupported(t *testing.T) {
 	}
 }
 
-func TestUpdaterDefaultServiceFallsBackToLegacyInstalledService(t *testing.T) {
+func TestUpdaterDefaultServiceDetection(t *testing.T) {
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		t.Skip("OS service checks only apply on darwin/linux")
 	}
@@ -784,13 +783,22 @@ func TestUpdaterDefaultServiceFallsBackToLegacyInstalledService(t *testing.T) {
 	agentBin := filepath.Join(binDir, "agent-server")
 	writeFakeBinary(t, agentBin, fakeExecutableScript("agent", 0))
 
-	// Create ONLY the legacy ACtrls service definition in the isolated HOME.
+	upd := New(Options{
+		Role:             RoleAgent,
+		BinaryPath:       agentBin,
+		SkipServiceCheck: false,
+	})
+	if ok, _ := upd.Eligible(); ok {
+		t.Fatalf("expected updater ineligible before Hydra service is installed")
+	}
+
+	// Installing the Hydra service makes the updater eligible.
 	if runtime.GOOS == "darwin" {
 		laDir := filepath.Join(home, "Library", "LaunchAgents")
 		if err := os.MkdirAll(laDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(laDir, legacyAgentLabel+".plist"), []byte("<plist/>"), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(laDir, DefaultAgentLabel+".plist"), []byte("<plist/>"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	} else {
@@ -798,42 +806,15 @@ func TestUpdaterDefaultServiceFallsBackToLegacyInstalledService(t *testing.T) {
 		if err := os.MkdirAll(unitDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(unitDir, legacyAgentService+".service"), []byte("[Unit]\n"), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(unitDir, DefaultAgentService+".service"), []byte("[Unit]\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
-
-	upd := New(Options{
-		Role:             RoleAgent,
-		BinaryPath:       agentBin,
-		SkipServiceCheck: false,
-	})
 	ok, reason := upd.Eligible()
 	if !ok {
-		t.Fatalf("expected default updater to detect legacy installed service, got ineligible: %q", reason)
+		t.Fatalf("expected default updater eligible after hydra service install, got ineligible: %q", reason)
 	}
 	label, svc, resolvedOK, _ := upd.resolveInstalledService()
-	if !resolvedOK {
-		t.Fatalf("expected resolveInstalledService ok=true")
-	}
-	if runtime.GOOS == "darwin" && label != legacyAgentLabel {
-		t.Fatalf("resolved darwin label = %q, want %q", label, legacyAgentLabel)
-	}
-	if runtime.GOOS == "linux" && svc != legacyAgentService {
-		t.Fatalf("resolved linux service = %q, want %q", svc, legacyAgentService)
-	}
-
-	// Primary Hydra service takes precedence once installed.
-	if runtime.GOOS == "darwin" {
-		if err := os.WriteFile(filepath.Join(home, "Library", "LaunchAgents", DefaultAgentLabel+".plist"), []byte("<plist/>"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	} else {
-		if err := os.WriteFile(filepath.Join(home, ".config", "systemd", "user", DefaultAgentService+".service"), []byte("[Unit]\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	label, svc, resolvedOK, _ = upd.resolveInstalledService()
 	if !resolvedOK {
 		t.Fatalf("expected resolveInstalledService ok=true after hydra service install")
 	}

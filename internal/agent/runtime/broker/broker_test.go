@@ -381,7 +381,7 @@ func TestAllowlistValidation(t *testing.T) {
 	// Valid agy default.
 	spec, err := resolveSpawnSpec(cfgDir, geminiDir, nil, EnsureProcRequest{
 		AgentType:    "agy",
-		EnvOverrides: []string{"HYDRA_SOCK=/tmp/hydra-run.sock", "ACTRL_SOCK=/tmp/run.sock", "HTTP_PROXY=http://127.0.0.1:8080", "no_proxy=localhost"},
+		EnvOverrides: []string{"HYDRA_SOCK=/tmp/hydra-run.sock", "HTTP_PROXY=http://127.0.0.1:8080", "no_proxy=localhost"},
 	})
 	if err != nil {
 		t.Fatalf("valid agy failed: %v", err)
@@ -555,7 +555,7 @@ func TestClientReconnectReplayAndControllerHandoff(t *testing.T) {
 
 	snap, err := client1.EnsureProc(context.Background(), EnsureProcRequest{
 		AgentType:    "agy",
-		EnvOverrides: []string{"HYDRA_SOCK=/tmp/test-hydra.sock", "ACTRL_SOCK=/tmp/test-run.sock", "HTTP_PROXY=http://127.0.0.1:9999"},
+		EnvOverrides: []string{"HYDRA_SOCK=/tmp/test-hydra.sock", "HTTP_PROXY=http://127.0.0.1:9999"},
 	})
 	if err != nil {
 		t.Fatalf("EnsureProc: %v", err)
@@ -572,7 +572,7 @@ func TestClientReconnectReplayAndControllerHandoff(t *testing.T) {
 	select {
 	case ev := <-stdoutCh:
 		lastSeq = ev.seq
-		if !strings.Contains(ev.line, `"hydra_sock":"/tmp/test-hydra.sock"`) || !strings.Contains(ev.line, `"actrl_sock":"/tmp/test-run.sock"`) || !strings.Contains(ev.line, `"args":["acp"]`) {
+		if !strings.Contains(ev.line, `"hydra_sock":"/tmp/test-hydra.sock"`) || !strings.Contains(ev.line, `"args":["acp"]`) {
 			t.Fatalf("unexpected initialize response: %s", ev.line)
 		}
 	case <-time.After(10 * time.Second):

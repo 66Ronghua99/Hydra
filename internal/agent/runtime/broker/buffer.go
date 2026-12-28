@@ -35,7 +35,6 @@ type claudeControlResponsePeek struct {
 }
 
 type pendingReqEntry struct {
-	key   string
 	seq   uint64
 	bytes int
 	req   PendingServerRequest
@@ -327,7 +326,6 @@ func (b *tieredBuffer) appendClassified(trimmed []byte, hdr scannedFrameHeader) 
 				b.pendingSeqs[seq] = struct{}{}
 			} else {
 				entry := &pendingReqEntry{
-					key:   key,
 					seq:   seq,
 					bytes: entryBytes,
 					req: PendingServerRequest{

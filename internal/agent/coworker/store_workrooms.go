@@ -1,7 +1,6 @@
 package coworker
 
 import (
-	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -180,24 +179,6 @@ func (s *Store) GetWorkroomToken(roomID string) (string, error) {
 		return "", fmt.Errorf("get workroom token: %w", err)
 	}
 	return token, nil
-}
-
-// VerifyWorkroomToken checks whether candidate matches the stored room_token in constant time.
-func (s *Store) VerifyWorkroomToken(roomID, candidate string) (bool, error) {
-	if strings.TrimSpace(candidate) == "" {
-		return false, nil
-	}
-	expected, err := s.GetWorkroomToken(roomID)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return false, nil
-		}
-		return false, err
-	}
-	if len(expected) != len(candidate) {
-		return false, nil
-	}
-	return subtle.ConstantTimeCompare([]byte(expected), []byte(candidate)) == 1, nil
 }
 
 // ListWorkrooms returns all Workrooms matching statusFilter (optional) and includeArchived,

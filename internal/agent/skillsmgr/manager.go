@@ -222,13 +222,9 @@ func (m *Manager) findCLIBinary(name string) string {
 	return ""
 }
 
-// findHydraCLI locates the primary `hydra` CLI binary, falling back to legacy `actrl`
-// during transition if `hydra` is not yet installed.
+// findHydraCLI locates the `hydra` CLI binary.
 func (m *Manager) findHydraCLI() string {
-	if p := m.findCLIBinary("hydra"); p != "" {
-		return p
-	}
-	return m.findCLIBinary("actrl")
+	return m.findCLIBinary("hydra")
 }
 
 const maxLinkResolveHops = 16
@@ -631,12 +627,15 @@ func (m *Manager) statusLocked() (*protocol.MachineSkillsStatusResponse, error) 
 	}
 
 	cliPath := m.findHydraCLI()
+	cliAvail := cliPath != ""
 	return &protocol.MachineSkillsStatusResponse{
 		ManagedDir:        m.managedDir,
 		BundleHash:        bundleHash,
 		ManifestUpdatedAt: mf.UpdatedAt,
+		HydraCLIPath:      cliPath,
+		HydraCLIAvailable: cliAvail,
 		ActrlCLIPath:      cliPath,
-		ActrlCLIAvailable: cliPath != "",
+		ActrlCLIAvailable: cliAvail,
 		EnabledCLIs:       m.enabledList(),
 		Skills:            skillStatuses,
 		Targets:           targets,

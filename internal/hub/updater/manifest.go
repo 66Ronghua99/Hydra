@@ -555,7 +555,6 @@ func lookupArtifact(artifacts map[string]protocol.ReleaseArtifact, role, osName,
 	candidates := []string{
 		fmt.Sprintf("%s-%s-%s", role, osName, arch),
 		fmt.Sprintf("hydra-%s-%s-%s", role, osName, arch),
-		fmt.Sprintf("actrls-%s-%s-%s", role, osName, arch),
 	}
 	for _, key := range candidates {
 		art, ok := artifacts[key]
