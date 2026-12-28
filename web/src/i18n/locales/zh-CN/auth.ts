@@ -21,6 +21,7 @@ export const ZH_CN_AUTH: Record<keyof typeof EN_AUTH, string> = {
   "vault.deriving": "派生密钥中...",
   "vault.unlock": "解锁",
   "vault.deriveFailed": "派生签名密钥失败",
+  "vault.webCryptoUnavailable": "当前页面处于非安全上下文，浏览器禁用了 Web Crypto 加密接口。请改用 HTTPS（或 localhost）访问 Hydra 后再解锁签名密钥。",
 
   // EnrollMachineModal
   "enroll.ariaLabel": "接入新主机",

@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { getPublicKeyAsync, signAsync, verifyAsync } from "@noble/ed25519";
 import { describe, expect, it } from "vitest";
 import { canonicalWriteBytes } from "./canonical.js";
 import * as Protocol from "./index.js";
@@ -89,6 +90,23 @@ describe("Shared Go <-> TS Golden JSON Contract Vectors", () => {
         crypto.verify(null, Buffer.from(gotBytes), pubKey, sig),
         `ed25519 verify failed for ${vec.name}`
       ).toBe(true);
+    }
+  });
+
+  it("matches Go golden Ed25519 public key and every signature byte-for-byte with @noble/ed25519 fallback", async () => {
+    const seedBytes = Uint8Array.from(Buffer.from(golden.ed25519_test_vector.seed_hex, "hex"));
+    const derivedPub = await getPublicKeyAsync(seedBytes);
+    expect(Buffer.from(derivedPub).toString("base64")).toBe(
+      golden.ed25519_test_vector.public_key_b64
+    );
+
+    for (const vec of golden.canonical_write_vectors) {
+      const gotBytes = canonicalWriteBytes(vec.envelope);
+      const sig = await signAsync(gotBytes, seedBytes);
+      expect(Buffer.from(sig).toString("base64"), `noble ed25519 sig mismatch for ${vec.name}`).toBe(
+        vec.expected_ed25519_sig_b64
+      );
+      await expect(verifyAsync(sig, gotBytes, derivedPub)).resolves.toBe(true);
     }
   });
 

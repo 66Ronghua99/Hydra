@@ -1,3 +1,5 @@
+import nodeCrypto from "node:crypto";
+import { argon2id } from "hash-wasm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { canonicalWriteBytes } from "./canonical.js";
 import {
@@ -7,7 +9,7 @@ import {
   WS_RECONNECT_MAX_MS,
 } from "./client.js";
 import { parseProjectFileLink } from "./markdownLinks.js";
-import { VaultKeyManager } from "./signer.js";
+import { VaultKeyManager, VaultWebCryptoUnavailableError } from "./signer.js";
 import {
   ActionCancelCLILogin,
   ActionDeleteCLIAccount,
@@ -602,6 +604,426 @@ describe("VaultKeyManager", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  describe("Web Crypto Ed25519 unsupported fallback", () => {
+    function mockUnsupportedEd25519ImportKey() {
+      const realImportKey = crypto.subtle.importKey.bind(crypto.subtle);
+      const isEd25519Algo = (algorithm: AlgorithmIdentifier | RsaHashedImportParams | EcKeyImportParams | HmacImportParams | AesKeyAlgorithm): boolean => {
+        if (typeof algorithm === "string") {
+          return algorithm.toLowerCase() === "ed25519";
+        }
+        return typeof algorithm?.name === "string" && algorithm.name.toLowerCase() === "ed25519";
+      };
+      return vi.spyOn(crypto.subtle, "importKey").mockImplementation(((
+        format: KeyFormat,
+        keyData: BufferSource | JsonWebKey,
+        algorithm: AlgorithmIdentifier | RsaHashedImportParams | EcKeyImportParams | HmacImportParams | AesKeyAlgorithm,
+        extractable: boolean,
+        keyUsages: readonly KeyUsage[]
+      ) => {
+        if (isEd25519Algo(algorithm)) {
+          return Promise.reject(
+            new DOMException(
+              "Failed to execute 'importKey' on 'SubtleCrypto': Algorithm: Unrecognized name",
+              "NotSupportedError"
+            )
+          );
+        }
+        if (format === "jwk") {
+          return realImportKey(
+            "jwk",
+            keyData as JsonWebKey,
+            algorithm,
+            extractable,
+            keyUsages
+          );
+        }
+        return realImportKey(
+          format,
+          keyData as BufferSource,
+          algorithm,
+          extractable,
+          [...keyUsages]
+        );
+      }) as typeof crypto.subtle.importKey);
+    }
+
+    it("unlocks via @noble/ed25519 fallback and produces byte-for-byte identical signatures to native Ed25519 and Go vectors", async () => {
+      // First produce a deterministic reference signature using the native Ed25519 path
+      const fixedUuid = "11111111-2222-4333-8444-555555555555";
+      const fixedNowMs = 1796220000 * 1000;
+      const fixedNonceBytes = Uint8Array.from([
+        0xaa, 0xbb, 0xcc, 0xdd, 0x01, 0x02, 0x03, 0x04,
+        0x10, 0x20, 0x30, 0x40, 0x55, 0x66, 0x77, 0x88,
+      ]);
+      const realGetRandomValues = crypto.getRandomValues.bind(crypto);
+
+      const nativeVm = new VaultKeyManager();
+      await nativeVm.unlockWithPassphrase(
+        GO_VECTOR_PASSPHRASE,
+        GO_VECTOR_SALT_B64,
+        false,
+        GO_VECTOR_PUBKEY_B64
+      );
+
+      vi.spyOn(crypto, "randomUUID").mockReturnValue(fixedUuid);
+      vi.spyOn(Date, "now").mockReturnValue(fixedNowMs);
+      const grvSpy = vi.spyOn(crypto, "getRandomValues").mockImplementation(((arr: ArrayBufferView) => {
+        if (arr instanceof Uint8Array && arr.length === 16) {
+          arr.set(fixedNonceBytes);
+          return arr;
+        }
+        return realGetRandomValues(arr);
+      }) as typeof crypto.getRandomValues);
+
+      const nativeEnv = await nativeVm.signWriteEnvelope("m-01", "send_prompt", {
+        text: "hello <world> & fallback",
+        nested: { b: 2, a: 1 },
+      });
+      grvSpy.mockRestore();
+
+      // Now simulate Chromium < 137 / Android WebView throwing NotSupportedError on Ed25519 importKey
+      const importSpy = mockUnsupportedEd25519ImportKey();
+      const fallbackVm = new VaultKeyManager();
+      await fallbackVm.unlockWithPassphrase(
+        GO_VECTOR_PASSPHRASE,
+        GO_VECTOR_SALT_B64,
+        false,
+        GO_VECTOR_PUBKEY_B64
+      );
+      expect(fallbackVm.isUnlocked()).toBe(true);
+      expect(importSpy).toHaveBeenCalled();
+
+      vi.spyOn(crypto, "getRandomValues").mockImplementation(((arr: ArrayBufferView) => {
+        if (arr instanceof Uint8Array && arr.length === 16) {
+          arr.set(fixedNonceBytes);
+          return arr;
+        }
+        return realGetRandomValues(arr);
+      }) as typeof crypto.getRandomValues);
+
+      const fallbackEnv = await fallbackVm.signWriteEnvelope("m-01", "send_prompt", {
+        text: "hello <world> & fallback",
+        nested: { b: 2, a: 1 },
+      });
+
+      // Exact byte-for-byte deterministic RFC 8032 signature parity!
+      expect(fallbackEnv).toEqual(nativeEnv);
+
+      // Independently verify with Node/OpenSSL Ed25519 public key matching Go GO_VECTOR_PUBKEY_B64
+      const spkiPrefix = Buffer.from("302a300506032b6570032100", "hex");
+      const goPubKeyObj = nodeCrypto.createPublicKey({
+        key: Buffer.concat([spkiPrefix, Buffer.from(GO_VECTOR_PUBKEY_B64, "base64")]),
+        format: "der",
+        type: "spki",
+      });
+      const { owner_sig, ...unsigned } = fallbackEnv;
+      expect(
+        nodeCrypto.verify(
+          null,
+          Buffer.from(canonicalWriteBytes(unsigned)),
+          goPubKeyObj,
+          Buffer.from(owner_sig, "base64")
+        )
+      ).toBe(true);
+    });
+
+    it("rejects wrong vault passphrase in fallback mode without unlocking or persisting", async () => {
+      const dbs = new Map<string, Map<string, Map<string, unknown>>>();
+      vi.stubGlobal("indexedDB", makeNamedFakeIDB(dbs));
+      mockUnsupportedEd25519ImportKey();
+      try {
+        const vm = new VaultKeyManager();
+        await expect(
+          vm.unlockWithPassphrase(
+            "wrong-vault-passphrase",
+            GO_VECTOR_SALT_B64,
+            true,
+            GO_VECTOR_PUBKEY_B64
+          )
+        ).rejects.toThrow("Invalid vault passphrase");
+        expect(vm.isUnlocked()).toBe(false);
+        expect(dbs.get("hydra_vault_v1")?.get("keys")?.has("owner_signing_key") ?? false).toBe(
+          false
+        );
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it("persists non-extractable AES-GCM wrapped key (never plaintext seed) and reloads seamlessly across fallback and native upgrades", async () => {
+      const dbs = new Map<string, Map<string, Map<string, unknown>>>();
+      vi.stubGlobal("indexedDB", makeNamedFakeIDB(dbs));
+      const importSpy = mockUnsupportedEd25519ImportKey();
+      try {
+        const expectedSeed = await argon2id({
+          password: GO_VECTOR_PASSPHRASE,
+          salt: base64ToUint8Array(GO_VECTOR_SALT_B64),
+          parallelism: 4,
+          iterations: 3,
+          memorySize: 64 * 1024,
+          hashLength: 32,
+          outputType: "binary",
+        });
+
+        const vm = new VaultKeyManager();
+        await vm.unlockWithPassphrase(
+          GO_VECTOR_PASSPHRASE,
+          GO_VECTOR_SALT_B64,
+          true,
+          GO_VECTOR_PUBKEY_B64
+        );
+
+        const saved = dbs
+          .get("hydra_vault_v1")
+          ?.get("keys")
+          ?.get("owner_signing_key") as
+          | {
+              format: string;
+              wrappingKey: CryptoKey;
+              iv: Uint8Array;
+              ciphertext: Uint8Array;
+            }
+          | undefined;
+        expect(saved).toBeDefined();
+        expect(saved?.format).toBe("aes-gcm-wrapped-ed25519-v1");
+        expect(saved?.wrappingKey.extractable).toBe(false);
+        expect(saved?.wrappingKey.algorithm.name).toBe("AES-GCM");
+        await expect(crypto.subtle.exportKey("raw", saved!.wrappingKey)).rejects.toThrow();
+        expect(saved?.iv).toBeInstanceOf(Uint8Array);
+        expect(saved?.iv.byteLength).toBe(12);
+        expect(saved?.ciphertext).toBeInstanceOf(Uint8Array);
+        expect(saved?.ciphertext.byteLength).toBe(48); // 32-byte seed + 16-byte GCM tag
+        // Ciphertext must never contain plaintext seed bytes
+        expect(Buffer.from(saved!.ciphertext).includes(Buffer.from(expectedSeed))).toBe(false);
+
+        // Reload in fallback browser (Ed25519 still unsupported) and sign
+        const reloadedFallback = new VaultKeyManager();
+        await expect(reloadedFallback.tryLoadPersisted(GO_VECTOR_PUBKEY_B64)).resolves.toBe(true);
+        expect(reloadedFallback.isUnlocked()).toBe(true);
+        const env1 = await reloadedFallback.signWriteEnvelope("m-01", "abort_session", {
+          session_id: "s-fb",
+        });
+        expect(env1.owner_sig.length).toBeGreaterThan(20);
+
+        // Verify signature against real Go pubkey
+        const spkiPrefix = Buffer.from("302a300506032b6570032100", "hex");
+        const goPubKeyObj = nodeCrypto.createPublicKey({
+          key: Buffer.concat([spkiPrefix, Buffer.from(GO_VECTOR_PUBKEY_B64, "base64")]),
+          format: "der",
+          type: "spki",
+        });
+        const { owner_sig: sig1, ...unsigned1 } = env1;
+        expect(
+          nodeCrypto.verify(
+            null,
+            Buffer.from(canonicalWriteBytes(unsigned1)),
+            goPubKeyObj,
+            Buffer.from(sig1, "base64")
+          )
+        ).toBe(true);
+
+        // Browser upgrade: restore native Ed25519 support; persisted wrapped record still loads seamlessly
+        importSpy.mockRestore();
+        const reloadedAfterUpgrade = new VaultKeyManager();
+        await expect(reloadedAfterUpgrade.tryLoadPersisted(GO_VECTOR_PUBKEY_B64)).resolves.toBe(
+          true
+        );
+        const env2 = await reloadedAfterUpgrade.signWriteEnvelope("m-01", "abort_session", {
+          session_id: "s-upg",
+        });
+        const { owner_sig: sig2, ...unsigned2 } = env2;
+        expect(
+          nodeCrypto.verify(
+            null,
+            Buffer.from(canonicalWriteBytes(unsigned2)),
+            goPubKeyObj,
+            Buffer.from(sig2, "base64")
+          )
+        ).toBe(true);
+
+        // Reject tampered ciphertext, wrong pubkey, extractable wrappingKey, and unknown format
+        const wrongPubVm = new VaultKeyManager();
+        const wrongPubB64 = Buffer.alloc(32, 7).toString("base64");
+        await expect(wrongPubVm.tryLoadPersisted(wrongPubB64)).resolves.toBe(false);
+
+        const tampered = {
+          ...saved!,
+          ciphertext: new Uint8Array(saved!.ciphertext),
+        };
+        tampered.ciphertext[0] ^= 0xff;
+        dbs.get("hydra_vault_v1")!.get("keys")!.set("owner_signing_key", tampered);
+        const tamperedVm = new VaultKeyManager();
+        await expect(tamperedVm.tryLoadPersisted(GO_VECTOR_PUBKEY_B64)).resolves.toBe(false);
+
+        const extractableAes = await crypto.subtle.generateKey(
+          { name: "AES-GCM", length: 256 },
+          true,
+          ["encrypt", "decrypt"]
+        );
+        dbs.get("hydra_vault_v1")!.get("keys")!.set("owner_signing_key", {
+          format: "aes-gcm-wrapped-ed25519-v1",
+          wrappingKey: extractableAes,
+          iv: saved!.iv,
+          ciphertext: saved!.ciphertext,
+        });
+        const extractableWrapVm = new VaultKeyManager();
+        await expect(extractableWrapVm.tryLoadPersisted(GO_VECTOR_PUBKEY_B64)).resolves.toBe(false);
+
+        dbs.get("hydra_vault_v1")!.get("keys")!.set("owner_signing_key", {
+          format: "legacy-unknown-v0",
+        });
+        const unknownFormatVm = new VaultKeyManager();
+        await expect(unknownFormatVm.tryLoadPersisted(GO_VECTOR_PUBKEY_B64)).resolves.toBe(false);
+
+        expectedSeed.fill(0);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it("gracefully returns false when a persisted native Ed25519 key is loaded on a runtime without Ed25519 support", async () => {
+      const dbs = new Map<string, Map<string, Map<string, unknown>>>();
+      vi.stubGlobal("indexedDB", makeNamedFakeIDB(dbs));
+      try {
+        // Persist using native Ed25519 first
+        const nativeVm = new VaultKeyManager();
+        await nativeVm.unlockWithPassphrase(
+          GO_VECTOR_PASSPHRASE,
+          GO_VECTOR_SALT_B64,
+          true,
+          GO_VECTOR_PUBKEY_B64
+        );
+        const saved = dbs.get("hydra_vault_v1")?.get("keys")?.get("owner_signing_key");
+        expect(saved).toBeInstanceOf(CryptoKey);
+
+        // Now simulate Ed25519 becoming unsupported
+        mockUnsupportedEd25519ImportKey();
+        const downgradeVm = new VaultKeyManager();
+        await expect(downgradeVm.tryLoadPersisted(GO_VECTOR_PUBKEY_B64)).resolves.toBe(false);
+        expect(downgradeVm.isUnlocked()).toBe(false);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it("keeps RAM-only fallback keys off IndexedDB and zeroes in-memory buffers on lock()", async () => {
+      const dbs = new Map<string, Map<string, Map<string, unknown>>>();
+      vi.stubGlobal("indexedDB", makeNamedFakeIDB(dbs));
+      mockUnsupportedEd25519ImportKey();
+      try {
+        // First persist a wrapped key
+        const persistedVm = new VaultKeyManager();
+        await persistedVm.unlockWithPassphrase(
+          GO_VECTOR_PASSPHRASE,
+          GO_VECTOR_SALT_B64,
+          true,
+          GO_VECTOR_PUBKEY_B64
+        );
+        expect(dbs.get("hydra_vault_v1")?.get("keys")?.has("owner_signing_key")).toBe(true);
+
+        // RAM-only unlock clears IndexedDB and holds wrapped record strictly in RAM
+        const ramVm = new VaultKeyManager();
+        await ramVm.unlockWithPassphrase(
+          GO_VECTOR_PASSPHRASE,
+          GO_VECTOR_SALT_B64,
+          false,
+          GO_VECTOR_PUBKEY_B64
+        );
+        expect(ramVm.isUnlocked()).toBe(true);
+        expect(dbs.get("hydra_vault_v1")?.get("keys")?.has("owner_signing_key")).toBe(false);
+
+        const internalRecord = (
+          ramVm as unknown as {
+            signingKey: { kind: string; record: { iv: Uint8Array; ciphertext: Uint8Array } } | null;
+          }
+        ).signingKey?.record;
+        expect(internalRecord).toBeDefined();
+        const ivRef = internalRecord!.iv;
+        const ctRef = internalRecord!.ciphertext;
+        expect(ctRef.some((b) => b !== 0)).toBe(true);
+
+        // lock() zeroes in-memory iv & ciphertext and locks signing
+        await ramVm.lock(false);
+        expect(ramVm.isUnlocked()).toBe(false);
+        expect(ivRef.every((b) => b === 0)).toBe(true);
+        expect(ctRef.every((b) => b === 0)).toBe(true);
+        await expect(ramVm.signWriteEnvelope("m-01", "send_prompt", { text: "x" })).rejects.toThrow(
+          "Vault signing key is locked"
+        );
+
+        // Re-persist and verify lock(true) clears persisted wrapped record
+        await persistedVm.unlockWithPassphrase(
+          GO_VECTOR_PASSPHRASE,
+          GO_VECTOR_SALT_B64,
+          true,
+          GO_VECTOR_PUBKEY_B64
+        );
+        expect(dbs.get("hydra_vault_v1")?.get("keys")?.has("owner_signing_key")).toBe(true);
+        await persistedVm.lock(true);
+        expect(dbs.get("hydra_vault_v1")?.get("keys")?.has("owner_signing_key")).toBe(false);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it("keeps native Ed25519 CryptoKey path strictly preferred when SubtleCrypto supports Ed25519", async () => {
+      const dbs = new Map<string, Map<string, Map<string, unknown>>>();
+      vi.stubGlobal("indexedDB", makeNamedFakeIDB(dbs));
+      const generateKeySpy = vi.spyOn(crypto.subtle, "generateKey");
+      try {
+        const vm = new VaultKeyManager();
+        await vm.unlockWithPassphrase(
+          GO_VECTOR_PASSPHRASE,
+          GO_VECTOR_SALT_B64,
+          true,
+          GO_VECTOR_PUBKEY_B64
+        );
+        const saved = dbs.get("hydra_vault_v1")?.get("keys")?.get("owner_signing_key") as
+          | CryptoKey
+          | undefined;
+        expect(saved).toBeInstanceOf(CryptoKey);
+        expect(saved?.extractable).toBe(false);
+        expect(saved?.algorithm.name).toBe("Ed25519");
+        // AES-GCM fallback wrapping must NOT run on native-capable runtimes
+        expect(generateKeySpy).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it("throws clear HTTPS error when crypto.subtle is unavailable instead of silently degrading", async () => {
+      const originalCrypto = globalThis.crypto;
+      vi.stubGlobal("crypto", {
+        getRandomValues: originalCrypto.getRandomValues.bind(originalCrypto),
+        randomUUID: originalCrypto.randomUUID.bind(originalCrypto),
+        subtle: undefined,
+      });
+      try {
+        const vm = new VaultKeyManager();
+        await expect(vm.tryLoadPersisted(GO_VECTOR_PUBKEY_B64)).resolves.toBe(false);
+        await expect(
+          vm.unlockWithPassphrase(
+            GO_VECTOR_PASSPHRASE,
+            GO_VECTOR_SALT_B64,
+            false,
+            GO_VECTOR_PUBKEY_B64
+          )
+        ).rejects.toThrow(VaultWebCryptoUnavailableError);
+        await expect(
+          vm.unlockWithPassphrase(
+            GO_VECTOR_PASSPHRASE,
+            GO_VECTOR_SALT_B64,
+            false,
+            GO_VECTOR_PUBKEY_B64
+          )
+        ).rejects.toThrow(/HTTPS/i);
+        expect(vm.isUnlocked()).toBe(false);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
   });
 });
 
