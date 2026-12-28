@@ -45,7 +45,7 @@ func (d *Dispatcher) registerCoworkerMemoryScheduleHandlers(tc *client.TunnelCli
 	registerCoworkerWrite(d, tc, protocol.ActionUpdateWorkroomMemory, 0, func(ctx context.Context, cw CoworkerService, env protocol.SignedWriteEnvelope, req protocol.UpdateWorkroomMemoryRequest) (*protocol.UpdateWorkroomMemoryResponse, *protocol.RPCError) {
 		req.RoomID = strings.TrimSpace(req.RoomID)
 		if req.RoomID == "" {
-			return nil, d.coworkerWriteBadRequest(env.Action, "missing_room_id", "room_id is required")
+			return nil, d.auditedBadRequest(env.Action, "missing_room_id", "room_id is required")
 		}
 		resp, err := cw.UpdateWorkroomMemory(ctx, req)
 		if err != nil {
@@ -57,7 +57,7 @@ func (d *Dispatcher) registerCoworkerMemoryScheduleHandlers(tc *client.TunnelCli
 
 	registerCoworkerWrite(d, tc, protocol.ActionPromoteMemoryCandidate, 0, func(ctx context.Context, cw CoworkerService, env protocol.SignedWriteEnvelope, req protocol.PromoteMemoryCandidateRequest) (*protocol.PromoteMemoryCandidateResponse, *protocol.RPCError) {
 		if req.CandidateID <= 0 {
-			return nil, d.coworkerWriteBadRequest(env.Action, "missing_candidate_id", "candidate_id is required")
+			return nil, d.auditedBadRequest(env.Action, "missing_candidate_id", "candidate_id is required")
 		}
 		resp, err := cw.PromoteMemoryCandidate(ctx, req)
 		if err != nil {
@@ -69,7 +69,7 @@ func (d *Dispatcher) registerCoworkerMemoryScheduleHandlers(tc *client.TunnelCli
 
 	registerCoworkerWrite(d, tc, protocol.ActionDismissMemoryCandidate, 0, func(ctx context.Context, cw CoworkerService, env protocol.SignedWriteEnvelope, req protocol.DismissMemoryCandidateRequest) (*protocol.DismissMemoryCandidateResponse, *protocol.RPCError) {
 		if req.CandidateID <= 0 {
-			return nil, d.coworkerWriteBadRequest(env.Action, "missing_candidate_id", "candidate_id is required")
+			return nil, d.auditedBadRequest(env.Action, "missing_candidate_id", "candidate_id is required")
 		}
 		resp, err := cw.DismissMemoryCandidate(ctx, req)
 		if err != nil {
@@ -81,7 +81,7 @@ func (d *Dispatcher) registerCoworkerMemoryScheduleHandlers(tc *client.TunnelCli
 
 	registerCoworkerWrite(d, tc, protocol.ActionRollbackMemoryRevision, 0, func(ctx context.Context, cw CoworkerService, env protocol.SignedWriteEnvelope, req protocol.RollbackMemoryRevisionRequest) (*protocol.RollbackMemoryRevisionResponse, *protocol.RPCError) {
 		if req.RevisionID <= 0 {
-			return nil, d.coworkerWriteBadRequest(env.Action, "missing_revision_id", "revision_id is required")
+			return nil, d.auditedBadRequest(env.Action, "missing_revision_id", "revision_id is required")
 		}
 		resp, err := cw.RollbackMemoryRevision(ctx, req)
 		if err != nil {
@@ -94,7 +94,7 @@ func (d *Dispatcher) registerCoworkerMemoryScheduleHandlers(tc *client.TunnelCli
 	registerCoworkerWrite(d, tc, protocol.ActionCreateWorkroomSchedule, 0, func(ctx context.Context, cw CoworkerService, env protocol.SignedWriteEnvelope, req protocol.CreateWorkroomScheduleRequest) (*protocol.CreateWorkroomScheduleResponse, *protocol.RPCError) {
 		req.RoomID = strings.TrimSpace(req.RoomID)
 		if req.RoomID == "" {
-			return nil, d.coworkerWriteBadRequest(env.Action, "missing_room_id", "room_id is required")
+			return nil, d.auditedBadRequest(env.Action, "missing_room_id", "room_id is required")
 		}
 		resp, err := cw.CreateWorkroomSchedule(ctx, req)
 		if err != nil {
@@ -108,7 +108,7 @@ func (d *Dispatcher) registerCoworkerMemoryScheduleHandlers(tc *client.TunnelCli
 		req.RoomID = strings.TrimSpace(req.RoomID)
 		req.ScheduleID = strings.TrimSpace(req.ScheduleID)
 		if req.RoomID == "" || req.ScheduleID == "" {
-			return nil, d.coworkerWriteBadRequest(env.Action, "missing_required_fields", "room_id and schedule_id are required")
+			return nil, d.auditedBadRequest(env.Action, "missing_required_fields", "room_id and schedule_id are required")
 		}
 		auditPrefix := fmt.Sprintf("room_id=%s schedule_id=%s", req.RoomID, req.ScheduleID)
 		resp, err := cw.UpdateWorkroomSchedule(ctx, req)
@@ -123,7 +123,7 @@ func (d *Dispatcher) registerCoworkerMemoryScheduleHandlers(tc *client.TunnelCli
 		req.RoomID = strings.TrimSpace(req.RoomID)
 		req.ScheduleID = strings.TrimSpace(req.ScheduleID)
 		if req.RoomID == "" || req.ScheduleID == "" {
-			return nil, d.coworkerWriteBadRequest(env.Action, "missing_required_fields", "room_id and schedule_id are required")
+			return nil, d.auditedBadRequest(env.Action, "missing_required_fields", "room_id and schedule_id are required")
 		}
 		auditPrefix := fmt.Sprintf("room_id=%s schedule_id=%s", req.RoomID, req.ScheduleID)
 		resp, err := cw.DeleteWorkroomSchedule(ctx, req)
@@ -138,7 +138,7 @@ func (d *Dispatcher) registerCoworkerMemoryScheduleHandlers(tc *client.TunnelCli
 		req.RoomID = strings.TrimSpace(req.RoomID)
 		req.ScheduleID = strings.TrimSpace(req.ScheduleID)
 		if req.RoomID == "" || req.ScheduleID == "" {
-			return nil, d.coworkerWriteBadRequest(env.Action, "missing_required_fields", "room_id and schedule_id are required")
+			return nil, d.auditedBadRequest(env.Action, "missing_required_fields", "room_id and schedule_id are required")
 		}
 		auditPrefix := fmt.Sprintf("room_id=%s schedule_id=%s", req.RoomID, req.ScheduleID)
 		resp, err := cw.TriggerWorkroomSchedule(ctx, req)

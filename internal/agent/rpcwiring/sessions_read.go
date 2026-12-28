@@ -79,7 +79,7 @@ func registerGuardedSessionRead[Req, Resp any](
 	d *Dispatcher,
 	r client.ReadRegistrar,
 	action string,
-	fn func(ctx context.Context, sp client.SessionProvider, req Req) (Resp, *protocol.RPCError),
+	fn func(ctx context.Context, req Req) (Resp, *protocol.RPCError),
 ) {
 	r.RegisterRead(action, 0, func(ctx context.Context, raw json.RawMessage) (any, *protocol.RPCError) {
 		if d.guard == nil {
@@ -89,11 +89,7 @@ func registerGuardedSessionRead[Req, Resp any](
 		if rpcErr != nil {
 			return nil, rpcErr
 		}
-		sp, rpcErr := d.requireSessionProvider()
-		if rpcErr != nil {
-			return nil, rpcErr
-		}
-		resp, rpcErr := fn(ctx, sp, req)
+		resp, rpcErr := fn(ctx, req)
 		if rpcErr != nil {
 			return nil, rpcErr
 		}
@@ -132,7 +128,7 @@ func (d *Dispatcher) registerSessionReadHandlers(r client.ReadRegistrar) {
 		return resp, nil
 	})
 
-	registerGuardedSessionRead(d, r, protocol.ActionGetCLICatalog, func(ctx context.Context, sp client.SessionProvider, p struct {
+	registerGuardedSessionRead(d, r, protocol.ActionGetCLICatalog, func(ctx context.Context, p struct {
 		Agent       string `json:"agent"`
 		ProjectPath string `json:"project_path"`
 	}) (*protocol.CLICatalog, *protocol.RPCError) {
@@ -144,10 +140,14 @@ func (d *Dispatcher) registerSessionReadHandlers(r client.ReadRegistrar) {
 		if rpcErr := d.guard.ValidateCLIAndPath(agent, projectPath); rpcErr != nil {
 			return nil, rpcErr
 		}
+		sp, rpcErr := d.requireSessionProvider()
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
 		return sp.GetCLICatalog(ctx, agent, projectPath)
 	})
 
-	registerGuardedSessionRead(d, r, protocol.ActionGetSessionLiveState, func(ctx context.Context, sp client.SessionProvider, p struct {
+	registerGuardedSessionRead(d, r, protocol.ActionGetSessionLiveState, func(ctx context.Context, p struct {
 		Agent     string `json:"agent"`
 		SessionID string `json:"session_id"`
 	}) (*protocol.SessionLiveState, *protocol.RPCError) {
@@ -156,6 +156,10 @@ func (d *Dispatcher) registerSessionReadHandlers(r client.ReadRegistrar) {
 			return nil, rpcErr
 		}
 		if rpcErr := d.guard.ValidateCLIAndPath(agent, ""); rpcErr != nil {
+			return nil, rpcErr
+		}
+		sp, rpcErr := d.requireSessionProvider()
+		if rpcErr != nil {
 			return nil, rpcErr
 		}
 		return sp.GetSessionLiveState(ctx, agent, sid)

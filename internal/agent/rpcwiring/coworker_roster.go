@@ -35,7 +35,7 @@ func (d *Dispatcher) registerCoworkerRosterHandlers(tc *client.TunnelClient) {
 		req.ScopeRoot = strings.TrimSpace(req.ScopeRoot)
 		req.Runtime.CLI = strings.TrimSpace(req.Runtime.CLI)
 		if req.ID == "" || req.Runtime.CLI == "" {
-			return nil, d.coworkerWriteBadRequest(env.Action, "missing_required_fields", "id and runtime.cli are required")
+			return nil, d.auditedBadRequest(env.Action, "missing_required_fields", "id and runtime.cli are required")
 		}
 		if rpcErr := d.validateCoworkerScopeAndCLI(req.Runtime.CLI, req.ScopeRoot); rpcErr != nil {
 			d.guard.RecordAudit(env.Action, "rejected", fmt.Sprintf("id=%s cli=%s", req.ID, req.Runtime.CLI))
@@ -65,7 +65,7 @@ func (d *Dispatcher) registerCoworkerRosterHandlers(tc *client.TunnelClient) {
 		req.ID = strings.TrimSpace(req.ID)
 		req.ScopeRoot = strings.TrimSpace(req.ScopeRoot)
 		if req.ID == "" {
-			return nil, d.coworkerWriteBadRequest(env.Action, "missing_id", "id is required")
+			return nil, d.auditedBadRequest(env.Action, "missing_id", "id is required")
 		}
 		if rpcErr := d.validateOptionalScopeRootAudit(env.Action, req.ScopeRoot, fmt.Sprintf("id=%s scope_forbidden", req.ID)); rpcErr != nil {
 			return nil, rpcErr
@@ -84,7 +84,7 @@ func (d *Dispatcher) registerCoworkerRosterHandlers(tc *client.TunnelClient) {
 				}
 				cli = strings.TrimSpace(existing.Coworker.Summary.Runtime.CLI)
 				if cli == "" {
-					return nil, d.coworkerWriteBadRequest(env.Action, fmt.Sprintf("id=%s missing_cli", req.ID), "runtime.cli is required")
+					return nil, d.auditedBadRequest(env.Action, fmt.Sprintf("id=%s missing_cli", req.ID), "runtime.cli is required")
 				}
 			}
 			if rpcErr := d.validateCoworkerScopeAndCLI(cli, ""); rpcErr != nil {
@@ -112,7 +112,7 @@ func (d *Dispatcher) registerCoworkerRosterHandlers(tc *client.TunnelClient) {
 		req.ID = strings.TrimSpace(req.ID)
 		req.ScopeRoot = strings.TrimSpace(req.ScopeRoot)
 		if req.ID == "" {
-			return nil, d.coworkerWriteBadRequest(env.Action, "missing_id", "id is required")
+			return nil, d.auditedBadRequest(env.Action, "missing_id", "id is required")
 		}
 		if rpcErr := d.validateOptionalScopeRootAudit(env.Action, req.ScopeRoot, "id="+req.ID); rpcErr != nil {
 			return nil, rpcErr
@@ -130,7 +130,7 @@ func (d *Dispatcher) registerCoworkerRosterHandlers(tc *client.TunnelClient) {
 		req.ScopeRoot = strings.TrimSpace(req.ScopeRoot)
 		req.ConfigHash = strings.TrimSpace(req.ConfigHash)
 		if req.ID == "" || req.ScopeRoot == "" {
-			return nil, d.coworkerWriteBadRequest(env.Action, "missing_required_fields", "id and scope_root are required")
+			return nil, d.auditedBadRequest(env.Action, "missing_required_fields", "id and scope_root are required")
 		}
 		if rpcErr := d.validateCoworkerScopeAndCLI("", req.ScopeRoot); rpcErr != nil {
 			d.guard.RecordAudit(env.Action, "rejected", "id="+req.ID)
@@ -150,7 +150,7 @@ func (d *Dispatcher) registerCoworkerRosterHandlers(tc *client.TunnelClient) {
 		req.Model = strings.TrimSpace(req.Model)
 		req.ScopeRoot = strings.TrimSpace(req.ScopeRoot)
 		if req.Prompt == "" {
-			return nil, d.coworkerWriteBadRequest(env.Action, "missing_prompt", "prompt is required")
+			return nil, d.auditedBadRequest(env.Action, "missing_prompt", "prompt is required")
 		}
 		effectiveCLI := req.CLI
 		if effectiveCLI == "" {
@@ -179,7 +179,7 @@ func (d *Dispatcher) registerCoworkerRosterHandlers(tc *client.TunnelClient) {
 	registerCoworkerWrite(d, tc, protocol.ActionCancelCoworkerDraft, 0, func(ctx context.Context, cw CoworkerService, env protocol.SignedWriteEnvelope, req protocol.CancelCoworkerDraftRequest) (*protocol.CancelCoworkerDraftResponse, *protocol.RPCError) {
 		req.JobID = strings.TrimSpace(req.JobID)
 		if req.JobID == "" {
-			return nil, d.coworkerWriteBadRequest(env.Action, "missing_job_id", "job_id is required")
+			return nil, d.auditedBadRequest(env.Action, "missing_job_id", "job_id is required")
 		}
 		resp, err := cw.CancelCoworkerDraftRPC(ctx, req)
 		if err != nil {
@@ -192,7 +192,7 @@ func (d *Dispatcher) registerCoworkerRosterHandlers(tc *client.TunnelClient) {
 	registerCoworkerWrite(d, tc, protocol.ActionDismissCoworkerDraft, 0, func(ctx context.Context, cw CoworkerService, env protocol.SignedWriteEnvelope, req protocol.DismissCoworkerDraftRequest) (*protocol.DismissCoworkerDraftResponse, *protocol.RPCError) {
 		req.JobID = strings.TrimSpace(req.JobID)
 		if req.JobID == "" {
-			return nil, d.coworkerWriteBadRequest(env.Action, "missing_job_id", "job_id is required")
+			return nil, d.auditedBadRequest(env.Action, "missing_job_id", "job_id is required")
 		}
 		resp, err := cw.DismissCoworkerDraftRPC(ctx, req)
 		if err != nil {

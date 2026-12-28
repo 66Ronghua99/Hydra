@@ -171,11 +171,6 @@ func coworkerReadResult[Resp any](resp Resp, err error) (Resp, *protocol.RPCErro
 	return resp, nil
 }
 
-func (d *Dispatcher) coworkerWriteBadRequest(action, auditDetail, msg string) *protocol.RPCError {
-	d.guard.RecordAudit(action, "failed", auditDetail)
-	return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: msg}
-}
-
 func (d *Dispatcher) coworkerWriteError(action, auditPrefix string, err error) *protocol.RPCError {
 	rpcErr := mapCoworkerError(err)
 	detail := "err=" + string(rpcErr.Code)

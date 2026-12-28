@@ -53,7 +53,7 @@ func (d *Dispatcher) registerCoworkerSkillsSetupHandlers(tc *client.TunnelClient
 		req.ScopeRoot = strings.TrimSpace(req.ScopeRoot)
 		req.SkillName = strings.TrimSpace(req.SkillName)
 		if req.ID == "" || req.SkillName == "" {
-			return nil, d.coworkerWriteBadRequest(env.Action, "missing_required_fields", "id and skill_name are required")
+			return nil, d.auditedBadRequest(env.Action, "missing_required_fields", "id and skill_name are required")
 		}
 		auditPrefix := fmt.Sprintf("id=%s skill=%s", req.ID, req.SkillName)
 		if rpcErr := d.validateOptionalScopeRootAudit(env.Action, req.ScopeRoot, auditPrefix); rpcErr != nil {
@@ -72,7 +72,7 @@ func (d *Dispatcher) registerCoworkerSkillsSetupHandlers(tc *client.TunnelClient
 		req.ScopeRoot = strings.TrimSpace(req.ScopeRoot)
 		req.Prompt = strings.TrimSpace(req.Prompt)
 		if req.ID == "" || req.Prompt == "" {
-			return nil, d.coworkerWriteBadRequest(env.Action, "missing_required_fields", "id and prompt are required")
+			return nil, d.auditedBadRequest(env.Action, "missing_required_fields", "id and prompt are required")
 		}
 		if rpcErr := d.validateOptionalScopeRootAudit(env.Action, req.ScopeRoot, "id="+req.ID); rpcErr != nil {
 			return nil, rpcErr
@@ -90,7 +90,7 @@ func (d *Dispatcher) registerCoworkerSkillsSetupHandlers(tc *client.TunnelClient
 		req.ScopeRoot = strings.TrimSpace(req.ScopeRoot)
 		req.Prompt = strings.TrimSpace(req.Prompt)
 		if req.ID == "" || req.Prompt == "" {
-			return nil, d.coworkerWriteBadRequest(env.Action, "missing_required_fields", "id and prompt are required")
+			return nil, d.auditedBadRequest(env.Action, "missing_required_fields", "id and prompt are required")
 		}
 		if rpcErr := d.validateOptionalScopeRootAudit(env.Action, req.ScopeRoot, "id="+req.ID); rpcErr != nil {
 			return nil, rpcErr
@@ -108,7 +108,7 @@ func (d *Dispatcher) registerCoworkerSkillsSetupHandlers(tc *client.TunnelClient
 		req.ScopeRoot = strings.TrimSpace(req.ScopeRoot)
 		req.InteractionID = strings.TrimSpace(req.InteractionID)
 		if req.ID == "" || req.InteractionID == "" {
-			return nil, d.coworkerWriteBadRequest(env.Action, "missing_required_fields", "id and interaction_id are required")
+			return nil, d.auditedBadRequest(env.Action, "missing_required_fields", "id and interaction_id are required")
 		}
 		if rpcErr := d.validateOptionalScopeRootAudit(env.Action, req.ScopeRoot, "id="+req.ID); rpcErr != nil {
 			return nil, rpcErr
@@ -126,7 +126,7 @@ func (d *Dispatcher) registerCoworkerSkillsSetupHandlers(tc *client.TunnelClient
 		req.ID = strings.TrimSpace(req.ID)
 		req.ScopeRoot = strings.TrimSpace(req.ScopeRoot)
 		if req.ID == "" {
-			return nil, d.coworkerWriteBadRequest(env.Action, "missing_id", "id is required")
+			return nil, d.auditedBadRequest(env.Action, "missing_id", "id is required")
 		}
 		if rpcErr := d.validateOptionalScopeRootAudit(env.Action, req.ScopeRoot, "id="+req.ID); rpcErr != nil {
 			return nil, rpcErr
@@ -143,7 +143,7 @@ func (d *Dispatcher) registerCoworkerSkillsSetupHandlers(tc *client.TunnelClient
 		req.ID = strings.TrimSpace(req.ID)
 		req.ScopeRoot = strings.TrimSpace(req.ScopeRoot)
 		if req.ID == "" {
-			return nil, d.coworkerWriteBadRequest(env.Action, "missing_id", "id is required")
+			return nil, d.auditedBadRequest(env.Action, "missing_id", "id is required")
 		}
 		if rpcErr := d.validateOptionalScopeRootAudit(env.Action, req.ScopeRoot, "id="+req.ID); rpcErr != nil {
 			return nil, rpcErr

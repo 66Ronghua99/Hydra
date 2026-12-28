@@ -294,6 +294,13 @@ func (d *Dispatcher) currentActiveSessionCount() int {
 	return n
 }
 
+func (d *Dispatcher) auditedBadRequest(action, auditDetail, msg string) *protocol.RPCError {
+	if d.guard != nil {
+		d.guard.RecordAudit(action, "failed", auditDetail)
+	}
+	return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: msg}
+}
+
 func toRPCError(err error) *protocol.RPCError {
 	if err == nil {
 		return nil

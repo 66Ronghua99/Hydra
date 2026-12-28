@@ -308,3 +308,79 @@ func TestCoworkerWriteErrorHelperAuditAndRedaction(t *testing.T) {
 		t.Fatalf("audit line 1 = %s, want detail=id=dev err=ERR_NOT_FOUND", lines[1])
 	}
 }
+
+type capturingCoworkerService struct {
+	*stubCoworkerService
+	pauseReq  protocol.PauseWorkroomRequest
+	resumeReq protocol.ResumeWorkroomRequest
+	removeReq protocol.RemoveWorkroomMemberRequest
+}
+
+func (c *capturingCoworkerService) PauseWorkroom(ctx context.Context, req protocol.PauseWorkroomRequest) (*protocol.PauseWorkroomResponse, error) {
+	c.pauseReq = req
+	return c.stubCoworkerService.PauseWorkroom(ctx, req)
+}
+
+func (c *capturingCoworkerService) ResumeWorkroom(ctx context.Context, req protocol.ResumeWorkroomRequest) (*protocol.ResumeWorkroomResponse, error) {
+	c.resumeReq = req
+	return c.stubCoworkerService.ResumeWorkroom(ctx, req)
+}
+
+func (c *capturingCoworkerService) RemoveWorkroomMember(ctx context.Context, req protocol.RemoveWorkroomMemberRequest) (*protocol.RemoveWorkroomMemberResponse, error) {
+	c.removeReq = req
+	return c.stubCoworkerService.RemoveWorkroomMember(ctx, req)
+}
+
+func TestWorkroomWritesPreserveOptionalFieldsAndSessionGuardOrdering(t *testing.T) {
+	tc, ownerPriv, _ := newCoworkerAuditTestTunnel(t)
+	capSvc := &capturingCoworkerService{stubCoworkerService: &stubCoworkerService{}}
+	tc.SetCoworker(capSvc)
+	ctx := context.Background()
+
+	// 1. PauseWorkroom must preserve Reason.
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionPauseWorkroom, signAuditWrite(t, ownerPriv,
+		protocol.ActionPauseWorkroom, "pause-reason", json.RawMessage(`{"room_id":"rm-1","reason":"owner pause"}`))); rpcErr != nil {
+		t.Fatalf("PauseWorkroom failed: %+v", rpcErr)
+	}
+	if capSvc.pauseReq.RoomID != "rm-1" || capSvc.pauseReq.Reason != "owner pause" {
+		t.Fatalf("PauseWorkroom dropped Reason: %+v", capSvc.pauseReq)
+	}
+
+	// 2. ResumeWorkroom must preserve Prompt.
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionResumeWorkroom, signAuditWrite(t, ownerPriv,
+		protocol.ActionResumeWorkroom, "resume-prompt", json.RawMessage(`{"room_id":"rm-1","prompt":"continue step 2"}`))); rpcErr != nil {
+		t.Fatalf("ResumeWorkroom failed: %+v", rpcErr)
+	}
+	if capSvc.resumeReq.RoomID != "rm-1" || capSvc.resumeReq.Prompt != "continue step 2" {
+		t.Fatalf("ResumeWorkroom dropped Prompt: %+v", capSvc.resumeReq)
+	}
+
+	// 3. RemoveWorkroomMember must preserve NotifyLead=false (*bool non-nil false).
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionRemoveWorkroomMember, signAuditWrite(t, ownerPriv,
+		protocol.ActionRemoveWorkroomMember, "remove-notify-false", json.RawMessage(`{"room_id":"rm-1","coworker_id":"alice","notify_lead":false}`))); rpcErr != nil {
+		t.Fatalf("RemoveWorkroomMember failed: %+v", rpcErr)
+	}
+	if capSvc.removeReq.NotifyLead == nil || *capSvc.removeReq.NotifyLead {
+		t.Fatalf("RemoveWorkroomMember dropped NotifyLead=false: %+v", capSvc.removeReq)
+	}
+
+	// 4. get_cli_catalog / get_session_live_state with nil SessionProvider must still validate
+	// required fields and CLI/path allowlists BEFORE returning session-provider-not-configured.
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionGetCLICatalog, json.RawMessage(`{"agent":"disallowed_cli"}`)); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("get_cli_catalog disallowed CLI with nil SessionProvider = %+v, want ERR_PATH_FORBIDDEN", rpcErr)
+	}
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionGetSessionLiveState, json.RawMessage(`{"agent":"disallowed_cli","session_id":"s1"}`)); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("get_session_live_state disallowed CLI with nil SessionProvider = %+v, want ERR_PATH_FORBIDDEN", rpcErr)
+	}
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionGetCLICatalog, json.RawMessage(`{}`)); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("get_cli_catalog missing agent with nil SessionProvider = %+v, want ERR_BAD_REQUEST", rpcErr)
+	}
+
+	// 5. sync/uninstall_machine_skills with nil skillsManager must return ERR_INTERNAL before decoding payload.
+	for i, action := range []string{protocol.ActionSyncMachineSkills, protocol.ActionUninstallMachineSkills} {
+		raw := signAuditWrite(t, ownerPriv, action, fmt.Sprintf("skills-nil-%d", i), json.RawMessage(`{"agents":123}`))
+		if _, rpcErr := tc.dispatch(ctx, action, raw); rpcErr == nil || rpcErr.Code != protocol.ErrInternal {
+			t.Fatalf("%s with nil skillsManager = %+v, want ERR_INTERNAL before decode", action, rpcErr)
+		}
+	}
+}

@@ -156,7 +156,7 @@ func (d *Dispatcher) registerAccountHandlers(tc *client.TunnelClient) {
 	registerAccountWrite(d, tc, protocol.ActionStartCLILogin, 0, func(ctx context.Context, am AccountsService, env protocol.SignedWriteEnvelope, req protocol.StartCLILoginRequest) (*protocol.StartCLILoginResponse, *protocol.RPCError) {
 		req.CLI, req.Label, req.AccountID = strings.TrimSpace(req.CLI), strings.TrimSpace(req.Label), strings.TrimSpace(req.AccountID)
 		if req.CLI == "" {
-			return nil, d.coworkerWriteBadRequest(env.Action, "missing_cli", "cli is required")
+			return nil, d.auditedBadRequest(env.Action, "missing_cli", "cli is required")
 		}
 		if rpcErr := d.validateAccountCLI(env.Action, req.CLI); rpcErr != nil {
 			return nil, rpcErr
@@ -172,7 +172,7 @@ func (d *Dispatcher) registerAccountHandlers(tc *client.TunnelClient) {
 	registerAccountWrite(d, tc, protocol.ActionSubmitCLILoginCode, 0, func(ctx context.Context, am AccountsService, env protocol.SignedWriteEnvelope, req protocol.SubmitCLILoginCodeRequest) (*protocol.SubmitCLILoginCodeResponse, *protocol.RPCError) {
 		req.FlowID = strings.TrimSpace(req.FlowID)
 		if req.FlowID == "" || strings.TrimSpace(req.Code) == "" {
-			return nil, d.coworkerWriteBadRequest(env.Action, "missing_required_fields", "flow_id and code are required")
+			return nil, d.auditedBadRequest(env.Action, "missing_required_fields", "flow_id and code are required")
 		}
 		resp, err := am.SubmitLoginCode(ctx, req)
 		if err != nil {
@@ -186,7 +186,7 @@ func (d *Dispatcher) registerAccountHandlers(tc *client.TunnelClient) {
 	registerAccountWrite(d, tc, protocol.ActionCancelCLILogin, 0, func(ctx context.Context, am AccountsService, env protocol.SignedWriteEnvelope, req protocol.CancelCLILoginRequest) (*protocol.CancelCLILoginResponse, *protocol.RPCError) {
 		req.FlowID = strings.TrimSpace(req.FlowID)
 		if req.FlowID == "" {
-			return nil, d.coworkerWriteBadRequest(env.Action, "missing_flow_id", "flow_id is required")
+			return nil, d.auditedBadRequest(env.Action, "missing_flow_id", "flow_id is required")
 		}
 		resp, err := am.CancelLogin(ctx, req)
 		if err != nil {
@@ -199,7 +199,7 @@ func (d *Dispatcher) registerAccountHandlers(tc *client.TunnelClient) {
 	registerAccountWrite(d, tc, protocol.ActionSwitchCLIAccount, 0, func(ctx context.Context, am AccountsService, env protocol.SignedWriteEnvelope, req protocol.SwitchCLIAccountRequest) (*protocol.SwitchCLIAccountResponse, *protocol.RPCError) {
 		req.CLI, req.AccountID = strings.TrimSpace(req.CLI), strings.TrimSpace(req.AccountID)
 		if req.CLI == "" || req.AccountID == "" {
-			return nil, d.coworkerWriteBadRequest(env.Action, "missing_required_fields", "cli and account_id are required")
+			return nil, d.auditedBadRequest(env.Action, "missing_required_fields", "cli and account_id are required")
 		}
 		if rpcErr := d.validateAccountCLI(env.Action, req.CLI); rpcErr != nil {
 			return nil, rpcErr
@@ -215,7 +215,7 @@ func (d *Dispatcher) registerAccountHandlers(tc *client.TunnelClient) {
 	registerAccountWrite(d, tc, protocol.ActionRefreshCLIAccount, refreshAccountTimeout, func(ctx context.Context, am AccountsService, env protocol.SignedWriteEnvelope, req protocol.RefreshCLIAccountRequest) (*protocol.RefreshCLIAccountResponse, *protocol.RPCError) {
 		req.CLI, req.AccountID = strings.TrimSpace(req.CLI), strings.TrimSpace(req.AccountID)
 		if req.CLI == "" {
-			return nil, d.coworkerWriteBadRequest(env.Action, "missing_cli", "cli is required")
+			return nil, d.auditedBadRequest(env.Action, "missing_cli", "cli is required")
 		}
 		if rpcErr := d.validateAccountCLI(env.Action, req.CLI); rpcErr != nil {
 			return nil, rpcErr
@@ -231,7 +231,7 @@ func (d *Dispatcher) registerAccountHandlers(tc *client.TunnelClient) {
 	registerAccountWrite(d, tc, protocol.ActionUpdateCLIAccount, 0, func(ctx context.Context, am AccountsService, env protocol.SignedWriteEnvelope, req protocol.UpdateCLIAccountRequest) (*protocol.UpdateCLIAccountResponse, *protocol.RPCError) {
 		req.CLI, req.AccountID = strings.TrimSpace(req.CLI), strings.TrimSpace(req.AccountID)
 		if req.CLI == "" || req.AccountID == "" {
-			return nil, d.coworkerWriteBadRequest(env.Action, "missing_required_fields", "cli and account_id are required")
+			return nil, d.auditedBadRequest(env.Action, "missing_required_fields", "cli and account_id are required")
 		}
 		if rpcErr := d.validateAccountCLI(env.Action, req.CLI); rpcErr != nil {
 			return nil, rpcErr
@@ -247,7 +247,7 @@ func (d *Dispatcher) registerAccountHandlers(tc *client.TunnelClient) {
 	registerAccountWrite(d, tc, protocol.ActionDeleteCLIAccount, 0, func(ctx context.Context, am AccountsService, env protocol.SignedWriteEnvelope, req protocol.DeleteCLIAccountRequest) (*protocol.DeleteCLIAccountResponse, *protocol.RPCError) {
 		req.CLI, req.AccountID = strings.TrimSpace(req.CLI), strings.TrimSpace(req.AccountID)
 		if req.CLI == "" || req.AccountID == "" {
-			return nil, d.coworkerWriteBadRequest(env.Action, "missing_required_fields", "cli and account_id are required")
+			return nil, d.auditedBadRequest(env.Action, "missing_required_fields", "cli and account_id are required")
 		}
 		if rpcErr := d.validateAccountCLI(env.Action, req.CLI); rpcErr != nil {
 			return nil, rpcErr

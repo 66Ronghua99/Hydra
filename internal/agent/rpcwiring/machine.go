@@ -9,26 +9,41 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/cliadmin"
 	"github.com/66Ronghua99/Hydra/internal/agent/client"
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/agent/secrets"
+	"github.com/66Ronghua99/Hydra/internal/agent/skillsmgr"
 	"github.com/66Ronghua99/Hydra/internal/agent/sysconfig"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 	"github.com/66Ronghua99/Hydra/internal/updater"
 )
 
-func registerAuditedWrite[Req, Resp any](
+type apiKeyHandle struct {
+	store   APIKeyStore
+	recycle func(ctx context.Context, agentType string) (bool, int)
+}
+
+type claudeProfilesHandle struct {
+	store   ClaudeProfilesService
+	recycle func(ctx context.Context, agentType string) (bool, int)
+}
+
+func registerAuditedServiceWrite[Svc, Req, Resp any](
 	d *Dispatcher,
 	r client.WriteRegistrar,
 	action string,
 	timeout time.Duration,
 	optional bool,
-	preCheck func() *protocol.RPCError,
-	fn func(ctx context.Context, req Req) (Resp, *protocol.RPCError),
+	resolve func() (Svc, *protocol.RPCError),
+	fn func(ctx context.Context, svc Svc, req Req) (Resp, *protocol.RPCError),
 ) {
 	r.RegisterSignedWrite(action, timeout, func(ctx context.Context, env protocol.SignedWriteEnvelope) (any, *protocol.RPCError) {
-		if preCheck != nil {
-			if rpcErr := preCheck(); rpcErr != nil {
+		var svc Svc
+		if resolve != nil {
+			var rpcErr *protocol.RPCError
+			svc, rpcErr = resolve()
+			if rpcErr != nil {
 				return nil, rpcErr
 			}
 		}
@@ -37,7 +52,7 @@ func registerAuditedWrite[Req, Resp any](
 			d.guard.RecordAudit(action, "failed", "invalid_payload")
 			return nil, rpcErr
 		}
-		resp, rpcErr := fn(ctx, req)
+		resp, rpcErr := fn(ctx, svc, req)
 		if rpcErr != nil {
 			return nil, rpcErr
 		}
@@ -133,6 +148,29 @@ func (d *Dispatcher) registerMachineReadHandlers(r client.ReadRegistrar) {
 	})
 }
 
+func registerSkillsWrite[Req any](
+	d *Dispatcher,
+	r client.WriteRegistrar,
+	action string,
+	fn func(sm *skillsmgr.Manager, req Req) (*protocol.MachineSkillsStatusResponse, error),
+) {
+	r.RegisterSignedWrite(action, 0, func(_ context.Context, env protocol.SignedWriteEnvelope) (any, *protocol.RPCError) {
+		sm := d.skillsManager()
+		if sm == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "skills manager not configured"}
+		}
+		req, rpcErr := client.DecodePayload[Req](action, env.Payload, true)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		resp, err := fn(sm, req)
+		if err != nil {
+			return nil, toRPCError(err)
+		}
+		return resp, nil
+	})
+}
+
 func (d *Dispatcher) registerMachineWriteHandlers(r client.WriteRegistrar) {
 	client.RegisterTypedWrite(r, protocol.ActionSetMachineMode, 0, func(ctx context.Context, _ protocol.SignedWriteEnvelope, p struct {
 		Mode string `json:"mode"`
@@ -164,40 +202,23 @@ func (d *Dispatcher) registerMachineWriteHandlers(r client.WriteRegistrar) {
 		return map[string]any{"mode": mode}, nil
 	})
 
-	client.RegisterOptionalWrite(r, protocol.ActionSyncMachineSkills, 0, func(_ context.Context, _ protocol.SignedWriteEnvelope, req protocol.SyncMachineSkillsRequest) (*protocol.MachineSkillsStatusResponse, *protocol.RPCError) {
-		sm := d.skillsManager()
-		if sm == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "skills manager not configured"}
-		}
-		resp, err := sm.Sync(req.Agents)
-		if err != nil {
-			return nil, toRPCError(err)
-		}
-		return resp, nil
+	registerSkillsWrite(d, r, protocol.ActionSyncMachineSkills, func(sm *skillsmgr.Manager, req protocol.SyncMachineSkillsRequest) (*protocol.MachineSkillsStatusResponse, error) {
+		return sm.Sync(req.Agents)
+	})
+	registerSkillsWrite(d, r, protocol.ActionUninstallMachineSkills, func(sm *skillsmgr.Manager, req protocol.UninstallMachineSkillsRequest) (*protocol.MachineSkillsStatusResponse, error) {
+		return sm.Uninstall(req.Agents)
 	})
 
-	client.RegisterOptionalWrite(r, protocol.ActionUninstallMachineSkills, 0, func(_ context.Context, _ protocol.SignedWriteEnvelope, req protocol.UninstallMachineSkillsRequest) (*protocol.MachineSkillsStatusResponse, *protocol.RPCError) {
-		sm := d.skillsManager()
-		if sm == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "skills manager not configured"}
-		}
-		resp, err := sm.Uninstall(req.Agents)
-		if err != nil {
-			return nil, toRPCError(err)
-		}
-		return resp, nil
-	})
-
-	registerAuditedWrite(d, r, protocol.ActionSelfUpdate, selfUpdateTimeout, false,
-		func() *protocol.RPCError {
-			if d.selfUpdater() == nil {
-				d.guard.RecordAudit(protocol.ActionSelfUpdate, "rejected", "updater_not_configured")
-				return &protocol.RPCError{Code: protocol.ErrUpdateNotSupported, Message: "self-updater not configured"}
-			}
-			return nil
-		},
-		func(ctx context.Context, req protocol.SelfUpdateRequest) (*protocol.SelfUpdateResponse, *protocol.RPCError) {
+	registerAuditedServiceWrite(d, r, protocol.ActionSelfUpdate, selfUpdateTimeout, false,
+		func() (SelfUpdater, *protocol.RPCError) {
 			upd := d.selfUpdater()
+			if upd == nil {
+				d.guard.RecordAudit(protocol.ActionSelfUpdate, "rejected", "updater_not_configured")
+				return nil, &protocol.RPCError{Code: protocol.ErrUpdateNotSupported, Message: "self-updater not configured"}
+			}
+			return upd, nil
+		},
+		func(ctx context.Context, upd SelfUpdater, req protocol.SelfUpdateRequest) (*protocol.SelfUpdateResponse, *protocol.RPCError) {
 			req.Channel = strings.TrimSpace(req.Channel)
 			req.Version = strings.TrimSpace(req.Version)
 			req.Commit = strings.TrimSpace(req.Commit)
@@ -232,16 +253,17 @@ func (d *Dispatcher) registerMachineWriteHandlers(r client.WriteRegistrar) {
 		},
 	)
 
-	registerAuditedWrite(d, r, protocol.ActionSetMachineNetworkConfig, 0, false,
-		func() *protocol.RPCError {
-			if d.networkConfigSetter() == nil {
+	registerAuditedServiceWrite(d, r, protocol.ActionSetMachineNetworkConfig, 0, false,
+		func() (sysconfig.NetworkConfigSetter, *protocol.RPCError) {
+			set := d.networkConfigSetter()
+			if set == nil {
 				d.guard.RecordAudit(protocol.ActionSetMachineNetworkConfig, "rejected", "network_config_not_configured")
-				return &protocol.RPCError{Code: protocol.ErrInternal, Message: "network config not configured"}
+				return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "network config not configured"}
 			}
-			return nil
+			return set, nil
 		},
-		func(_ context.Context, req protocol.SetMachineNetworkConfigPayload) (protocol.NetworkAccelConfigView, *protocol.RPCError) {
-			view, rpcErr := d.networkConfigSetter()(req)
+		func(_ context.Context, set sysconfig.NetworkConfigSetter, req protocol.SetMachineNetworkConfigPayload) (protocol.NetworkAccelConfigView, *protocol.RPCError) {
+			view, rpcErr := set(req)
 			if rpcErr != nil {
 				maskedProxy, _ := updater.RedactProxyURL(req.ProxyURL)
 				safeErr := sysconfig.RedactSecretFromText(rpcErr.Message, req.ProxyURL)
@@ -259,16 +281,17 @@ func (d *Dispatcher) registerMachineWriteHandlers(r client.WriteRegistrar) {
 		},
 	)
 
-	registerAuditedWrite(d, r, protocol.ActionUpdateMachineConfig, 0, false,
-		func() *protocol.RPCError {
-			if d.machineConfigManager() == nil {
+	registerAuditedServiceWrite(d, r, protocol.ActionUpdateMachineConfig, 0, false,
+		func() (*sysconfig.MachineConfigManager, *protocol.RPCError) {
+			mgr := d.machineConfigManager()
+			if mgr == nil {
 				d.guard.RecordAudit(protocol.ActionUpdateMachineConfig, "rejected", "machine_config_not_configured")
-				return &protocol.RPCError{Code: protocol.ErrNotSupported, Message: "machine config manager not configured"}
+				return nil, &protocol.RPCError{Code: protocol.ErrNotSupported, Message: "machine config manager not configured"}
 			}
-			return nil
+			return mgr, nil
 		},
-		func(ctx context.Context, req protocol.UpdateMachineConfigPayload) (*protocol.UpdateMachineConfigResponse, *protocol.RPCError) {
-			resp, rpcErr := d.machineConfigManager().UpdateMachineConfig(ctx, req)
+		func(ctx context.Context, mgr *sysconfig.MachineConfigManager, req protocol.UpdateMachineConfigPayload) (*protocol.UpdateMachineConfigResponse, *protocol.RPCError) {
+			resp, rpcErr := mgr.UpdateMachineConfig(ctx, req)
 			if rpcErr != nil {
 				d.guard.RecordAudit(protocol.ActionUpdateMachineConfig, "failed", fmt.Sprintf("code=%s", rpcErr.Code))
 				return nil, rpcErr
@@ -293,8 +316,8 @@ func (d *Dispatcher) registerMachineWriteHandlers(r client.WriteRegistrar) {
 		},
 	)
 
-	registerAuditedWrite(d, r, protocol.ActionCreateProjectDir, 0, false, nil,
-		func(ctx context.Context, req protocol.CreateProjectDirPayload) (*protocol.CreateProjectDirResponse, *protocol.RPCError) {
+	registerAuditedServiceWrite(d, r, protocol.ActionCreateProjectDir, 0, false, nil,
+		func(ctx context.Context, _ struct{}, req protocol.CreateProjectDirPayload) (*protocol.CreateProjectDirResponse, *protocol.RPCError) {
 			resp, rpcErr := sysconfig.CreateProjectDir(ctx, d.guard, req)
 			if rpcErr != nil {
 				d.guard.RecordAudit(protocol.ActionCreateProjectDir, "failed", fmt.Sprintf("code=%s init_git=%t", rpcErr.Code, req.InitGit))
@@ -305,18 +328,19 @@ func (d *Dispatcher) registerMachineWriteHandlers(r client.WriteRegistrar) {
 		},
 	)
 
-	requireCLIInstaller := func(action string) func() *protocol.RPCError {
-		return func() *protocol.RPCError {
-			if d.cliInstallManager() == nil {
+	resolveCLIInstaller := func(action string) func() (*cliadmin.CLIInstallManager, *protocol.RPCError) {
+		return func() (*cliadmin.CLIInstallManager, *protocol.RPCError) {
+			ci := d.cliInstallManager()
+			if ci == nil {
 				d.guard.RecordAudit(action, "rejected", "cli_installer_not_configured")
-				return &protocol.RPCError{Code: protocol.ErrNotSupported, Message: "CLI install manager not configured"}
+				return nil, &protocol.RPCError{Code: protocol.ErrNotSupported, Message: "CLI install manager not configured"}
 			}
-			return nil
+			return ci, nil
 		}
 	}
-	registerAuditedWrite(d, r, protocol.ActionInstallMachineCLI, 0, false, requireCLIInstaller(protocol.ActionInstallMachineCLI),
-		func(_ context.Context, req protocol.InstallMachineCLIPayload) (*protocol.InstallMachineCLIResponse, *protocol.RPCError) {
-			resp, rpcErr := d.cliInstallManager().StartInstall(req)
+	registerAuditedServiceWrite(d, r, protocol.ActionInstallMachineCLI, 0, false, resolveCLIInstaller(protocol.ActionInstallMachineCLI),
+		func(_ context.Context, ci *cliadmin.CLIInstallManager, req protocol.InstallMachineCLIPayload) (*protocol.InstallMachineCLIResponse, *protocol.RPCError) {
+			resp, rpcErr := ci.StartInstall(req)
 			if rpcErr != nil {
 				d.guard.RecordAudit(protocol.ActionInstallMachineCLI, "rejected", fmt.Sprintf("cli=%s action=%s code=%s", strings.TrimSpace(req.CLI), strings.TrimSpace(req.Action), rpcErr.Code))
 				return nil, rpcErr
@@ -324,9 +348,9 @@ func (d *Dispatcher) registerMachineWriteHandlers(r client.WriteRegistrar) {
 			return resp, nil
 		},
 	)
-	registerAuditedWrite(d, r, protocol.ActionCancelMachineCLIInstall, 0, true, requireCLIInstaller(protocol.ActionCancelMachineCLIInstall),
-		func(_ context.Context, req protocol.CancelMachineCLIInstallPayload) (*protocol.CancelMachineCLIInstallResponse, *protocol.RPCError) {
-			resp, rpcErr := d.cliInstallManager().CancelInstall(req)
+	registerAuditedServiceWrite(d, r, protocol.ActionCancelMachineCLIInstall, 0, true, resolveCLIInstaller(protocol.ActionCancelMachineCLIInstall),
+		func(_ context.Context, ci *cliadmin.CLIInstallManager, req protocol.CancelMachineCLIInstallPayload) (*protocol.CancelMachineCLIInstallResponse, *protocol.RPCError) {
+			resp, rpcErr := ci.CancelInstall(req)
 			if rpcErr != nil {
 				d.guard.RecordAudit(protocol.ActionCancelMachineCLIInstall, "failed", fmt.Sprintf("code=%s", rpcErr.Code))
 				return nil, rpcErr
@@ -335,17 +359,16 @@ func (d *Dispatcher) registerMachineWriteHandlers(r client.WriteRegistrar) {
 		},
 	)
 
-	registerAuditedWrite(d, r, protocol.ActionRestartMachineAgent, 0, true,
-		func() *protocol.RPCError {
+	registerAuditedServiceWrite(d, r, protocol.ActionRestartMachineAgent, 0, true,
+		func() (ServiceRestarter, *protocol.RPCError) {
 			restarter, ok := d.selfUpdater().(ServiceRestarter)
 			if !ok || restarter == nil {
 				d.guard.RecordAudit(protocol.ActionRestartMachineAgent, "rejected", "restarter_not_configured")
-				return &protocol.RPCError{Code: protocol.ErrNotSupported, Message: "managed service restart is not configured"}
+				return nil, &protocol.RPCError{Code: protocol.ErrNotSupported, Message: "managed service restart is not configured"}
 			}
-			return nil
+			return restarter, nil
 		},
-		func(ctx context.Context, req protocol.RestartMachineAgentPayload) (*protocol.RestartMachineAgentResponse, *protocol.RPCError) {
-			restarter := d.selfUpdater().(ServiceRestarter)
+		func(ctx context.Context, restarter ServiceRestarter, req protocol.RestartMachineAgentPayload) (*protocol.RestartMachineAgentResponse, *protocol.RPCError) {
 			reason, reasonErr := validateRestartReason(req.Reason)
 			if reasonErr != nil {
 				d.guard.RecordAudit(protocol.ActionRestartMachineAgent, "failed", "invalid_reason")
@@ -388,25 +411,24 @@ func (d *Dispatcher) registerMachineWriteHandlers(r client.WriteRegistrar) {
 		},
 	)
 
-	requireAPIKeys := func(action string) func() *protocol.RPCError {
-		return func() *protocol.RPCError {
-			ks, _ := d.apiKeyStore()
+	resolveAPIKeys := func(action string) func() (apiKeyHandle, *protocol.RPCError) {
+		return func() (apiKeyHandle, *protocol.RPCError) {
+			ks, recycle := d.apiKeyStore()
 			if ks == nil {
 				d.guard.RecordAudit(action, "rejected", "api_key_store_not_configured")
-				return &protocol.RPCError{Code: protocol.ErrNotSupported, Message: "official API key store not configured"}
+				return apiKeyHandle{}, &protocol.RPCError{Code: protocol.ErrNotSupported, Message: "official API key store not configured"}
 			}
-			return nil
+			return apiKeyHandle{store: ks, recycle: recycle}, nil
 		}
 	}
-	registerAuditedWrite(d, r, protocol.ActionSetMachineAPIKey, 0, false, requireAPIKeys(protocol.ActionSetMachineAPIKey),
-		func(ctx context.Context, req protocol.SetMachineAPIKeyPayload) (*protocol.SetMachineAPIKeyResponse, *protocol.RPCError) {
-			ks, recycleIdle := d.apiKeyStore()
+	registerAuditedServiceWrite(d, r, protocol.ActionSetMachineAPIKey, 0, false, resolveAPIKeys(protocol.ActionSetMachineAPIKey),
+		func(ctx context.Context, h apiKeyHandle, req protocol.SetMachineAPIKeyPayload) (*protocol.SetMachineAPIKeyResponse, *protocol.RPCError) {
 			safeKey := sanitizeAPIKeyAuditField(req.EnvKey)
 			if d.guard.Mode() == config.ModeReadOnly {
 				d.guard.RecordAudit(protocol.ActionSetMachineAPIKey, "rejected", fmt.Sprintf("readonly_mode env_key=%s", safeKey))
 				return nil, &protocol.RPCError{Code: protocol.ErrMachineReadOnly, Message: "machine is in read-only kill-switch mode"}
 			}
-			item, err := ks.Set(req.EnvKey, req.Value)
+			item, err := h.store.Set(req.EnvKey, req.Value)
 			if err != nil {
 				code := protocol.ErrInternal
 				if errors.Is(err, secrets.ErrInvalidInput) {
@@ -419,24 +441,23 @@ func (d *Dispatcher) registerMachineWriteHandlers(r client.WriteRegistrar) {
 				d.guard.RecordAudit(protocol.ActionSetMachineAPIKey, "failed", fmt.Sprintf("env_key=%s code=%s", safeKey, code))
 				return nil, &protocol.RPCError{Code: code, Message: safeMsg}
 			}
-			if recycleIdle != nil {
+			if h.recycle != nil {
 				for _, cli := range item.Consumers {
-					_, _ = recycleIdle(ctx, cli)
+					_, _ = h.recycle(ctx, cli)
 				}
 			}
 			d.guard.RecordAudit(protocol.ActionSetMachineAPIKey, "ok", fmt.Sprintf("env_key=%s masked=%s", item.EnvKey, item.MaskedHint))
 			return &protocol.SetMachineAPIKeyResponse{OK: true, Item: item}, nil
 		},
 	)
-	registerAuditedWrite(d, r, protocol.ActionDeleteMachineAPIKey, 0, false, requireAPIKeys(protocol.ActionDeleteMachineAPIKey),
-		func(ctx context.Context, req protocol.DeleteMachineAPIKeyPayload) (*protocol.DeleteMachineAPIKeyResponse, *protocol.RPCError) {
-			ks, recycleIdle := d.apiKeyStore()
+	registerAuditedServiceWrite(d, r, protocol.ActionDeleteMachineAPIKey, 0, false, resolveAPIKeys(protocol.ActionDeleteMachineAPIKey),
+		func(ctx context.Context, h apiKeyHandle, req protocol.DeleteMachineAPIKeyPayload) (*protocol.DeleteMachineAPIKeyResponse, *protocol.RPCError) {
 			safeKey := sanitizeAPIKeyAuditField(req.EnvKey)
 			if d.guard.Mode() == config.ModeReadOnly {
 				d.guard.RecordAudit(protocol.ActionDeleteMachineAPIKey, "rejected", fmt.Sprintf("readonly_mode env_key=%s", safeKey))
 				return nil, &protocol.RPCError{Code: protocol.ErrMachineReadOnly, Message: "machine is in read-only kill-switch mode"}
 			}
-			item, err := ks.Delete(req.EnvKey)
+			item, err := h.store.Delete(req.EnvKey)
 			if err != nil {
 				code := protocol.ErrInternal
 				if errors.Is(err, secrets.ErrInvalidInput) {
@@ -445,9 +466,9 @@ func (d *Dispatcher) registerMachineWriteHandlers(r client.WriteRegistrar) {
 				d.guard.RecordAudit(protocol.ActionDeleteMachineAPIKey, "failed", fmt.Sprintf("action=delete env_key=%s code=%s", safeKey, code))
 				return nil, &protocol.RPCError{Code: code, Message: err.Error()}
 			}
-			if recycleIdle != nil {
+			if h.recycle != nil {
 				for _, cli := range item.Consumers {
-					_, _ = recycleIdle(ctx, cli)
+					_, _ = h.recycle(ctx, cli)
 				}
 			}
 			d.guard.RecordAudit(protocol.ActionDeleteMachineAPIKey, "ok", fmt.Sprintf("action=delete env_key=%s source=%s", item.EnvKey, item.Source))
@@ -455,14 +476,14 @@ func (d *Dispatcher) registerMachineWriteHandlers(r client.WriteRegistrar) {
 		},
 	)
 
-	requireClaudeProfiles := func(action string) func() *protocol.RPCError {
-		return func() *protocol.RPCError {
-			ps, _ := d.claudeProfilesStore()
+	resolveClaudeProfiles := func(action string) func() (claudeProfilesHandle, *protocol.RPCError) {
+		return func() (claudeProfilesHandle, *protocol.RPCError) {
+			ps, recycle := d.claudeProfilesStore()
 			if ps == nil {
 				d.guard.RecordAudit(action, "rejected", "claude_profiles_not_configured")
-				return &protocol.RPCError{Code: protocol.ErrNotSupported, Message: "claude provider profiles not configured"}
+				return claudeProfilesHandle{}, &protocol.RPCError{Code: protocol.ErrNotSupported, Message: "claude provider profiles not configured"}
 			}
-			return nil
+			return claudeProfilesHandle{store: ps, recycle: recycle}, nil
 		}
 	}
 	mapSecretErrCode := func(err error) protocol.ErrorCode {
@@ -477,15 +498,14 @@ func (d *Dispatcher) registerMachineWriteHandlers(r client.WriteRegistrar) {
 			return protocol.ErrInternal
 		}
 	}
-	registerAuditedWrite(d, r, protocol.ActionUpsertClaudeProfile, 0, false, requireClaudeProfiles(protocol.ActionUpsertClaudeProfile),
-		func(ctx context.Context, req protocol.UpsertClaudeProfilePayload) (*protocol.UpsertClaudeProfileResponse, *protocol.RPCError) {
-			ps, recycleIdle := d.claudeProfilesStore()
+	registerAuditedServiceWrite(d, r, protocol.ActionUpsertClaudeProfile, 0, false, resolveClaudeProfiles(protocol.ActionUpsertClaudeProfile),
+		func(ctx context.Context, h claudeProfilesHandle, req protocol.UpsertClaudeProfilePayload) (*protocol.UpsertClaudeProfileResponse, *protocol.RPCError) {
 			safeID := sanitizeAPIKeyAuditField(req.ID)
 			if d.guard.Mode() == config.ModeReadOnly {
 				d.guard.RecordAudit(protocol.ActionUpsertClaudeProfile, "rejected", fmt.Sprintf("readonly_mode id=%s", safeID))
 				return nil, &protocol.RPCError{Code: protocol.ErrMachineReadOnly, Message: "machine is in read-only kill-switch mode"}
 			}
-			activeID, view, profiles, err := ps.Upsert(req)
+			activeID, view, profiles, err := h.store.Upsert(req)
 			if err != nil {
 				code := mapSecretErrCode(err)
 				safeMsg := sysconfig.RedactSecretFromText(err.Error(), req.AuthToken)
@@ -495,51 +515,49 @@ func (d *Dispatcher) registerMachineWriteHandlers(r client.WriteRegistrar) {
 				d.guard.RecordAudit(protocol.ActionUpsertClaudeProfile, "failed", fmt.Sprintf("id=%s code=%s", safeID, code))
 				return nil, &protocol.RPCError{Code: code, Message: safeMsg}
 			}
-			if recycleIdle != nil {
-				_, _ = recycleIdle(ctx, "claude")
+			if h.recycle != nil {
+				_, _ = h.recycle(ctx, "claude")
 			}
 			d.guard.RecordAudit(protocol.ActionUpsertClaudeProfile, "ok",
 				fmt.Sprintf("id=%s base_url=%s auth_mode=%s token_masked=%s activate=%t", view.ID, view.BaseURL, view.AuthMode, view.TokenMasked, req.Activate))
 			return &protocol.UpsertClaudeProfileResponse{OK: true, ActiveProfileID: activeID, Profile: view, Profiles: profiles}, nil
 		},
 	)
-	registerAuditedWrite(d, r, protocol.ActionDeleteClaudeProfile, 0, false, requireClaudeProfiles(protocol.ActionDeleteClaudeProfile),
-		func(ctx context.Context, req protocol.DeleteClaudeProfilePayload) (*protocol.DeleteClaudeProfileResponse, *protocol.RPCError) {
-			ps, recycleIdle := d.claudeProfilesStore()
+	registerAuditedServiceWrite(d, r, protocol.ActionDeleteClaudeProfile, 0, false, resolveClaudeProfiles(protocol.ActionDeleteClaudeProfile),
+		func(ctx context.Context, h claudeProfilesHandle, req protocol.DeleteClaudeProfilePayload) (*protocol.DeleteClaudeProfileResponse, *protocol.RPCError) {
 			safeID := sanitizeAPIKeyAuditField(req.ID)
 			if d.guard.Mode() == config.ModeReadOnly {
 				d.guard.RecordAudit(protocol.ActionDeleteClaudeProfile, "rejected", fmt.Sprintf("readonly_mode id=%s", safeID))
 				return nil, &protocol.RPCError{Code: protocol.ErrMachineReadOnly, Message: "machine is in read-only kill-switch mode"}
 			}
-			activeID, profiles, err := ps.Delete(req.ID)
+			activeID, profiles, err := h.store.Delete(req.ID)
 			if err != nil {
 				code := mapSecretErrCode(err)
 				d.guard.RecordAudit(protocol.ActionDeleteClaudeProfile, "failed", fmt.Sprintf("id=%s code=%s", safeID, code))
 				return nil, &protocol.RPCError{Code: code, Message: err.Error()}
 			}
-			if recycleIdle != nil {
-				_, _ = recycleIdle(ctx, "claude")
+			if h.recycle != nil {
+				_, _ = h.recycle(ctx, "claude")
 			}
 			d.guard.RecordAudit(protocol.ActionDeleteClaudeProfile, "ok", fmt.Sprintf("id=%s active=%s", safeID, activeID))
 			return &protocol.DeleteClaudeProfileResponse{OK: true, ActiveProfileID: activeID, Profiles: profiles}, nil
 		},
 	)
-	registerAuditedWrite(d, r, protocol.ActionActivateClaudeProfile, 0, false, requireClaudeProfiles(protocol.ActionActivateClaudeProfile),
-		func(ctx context.Context, req protocol.ActivateClaudeProfilePayload) (*protocol.ActivateClaudeProfileResponse, *protocol.RPCError) {
-			ps, recycleIdle := d.claudeProfilesStore()
+	registerAuditedServiceWrite(d, r, protocol.ActionActivateClaudeProfile, 0, false, resolveClaudeProfiles(protocol.ActionActivateClaudeProfile),
+		func(ctx context.Context, h claudeProfilesHandle, req protocol.ActivateClaudeProfilePayload) (*protocol.ActivateClaudeProfileResponse, *protocol.RPCError) {
 			safeID := sanitizeAPIKeyAuditField(req.ID)
 			if d.guard.Mode() == config.ModeReadOnly {
 				d.guard.RecordAudit(protocol.ActionActivateClaudeProfile, "rejected", fmt.Sprintf("readonly_mode id=%s", safeID))
 				return nil, &protocol.RPCError{Code: protocol.ErrMachineReadOnly, Message: "machine is in read-only kill-switch mode"}
 			}
-			activeID, profiles, err := ps.Activate(req.ID)
+			activeID, profiles, err := h.store.Activate(req.ID)
 			if err != nil {
 				code := mapSecretErrCode(err)
 				d.guard.RecordAudit(protocol.ActionActivateClaudeProfile, "failed", fmt.Sprintf("id=%s code=%s", safeID, code))
 				return nil, &protocol.RPCError{Code: code, Message: err.Error()}
 			}
-			if recycleIdle != nil {
-				_, _ = recycleIdle(ctx, "claude")
+			if h.recycle != nil {
+				_, _ = h.recycle(ctx, "claude")
 			}
 			d.guard.RecordAudit(protocol.ActionActivateClaudeProfile, "ok", fmt.Sprintf("id=%s", activeID))
 			return &protocol.ActivateClaudeProfileResponse{OK: true, ActiveProfileID: activeID, Profiles: profiles}, nil

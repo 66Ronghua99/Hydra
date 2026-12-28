@@ -44,7 +44,7 @@ func (d *Dispatcher) registerCoworkerGroupHandlers(tc *client.TunnelClient) {
 
 	registerCoworkerWrite(d, tc, protocol.ActionUpdateCoworkerGroup, 0, func(ctx context.Context, cw CoworkerService, env protocol.SignedWriteEnvelope, req protocol.UpdateCoworkerGroupRequest) (*protocol.UpdateCoworkerGroupResponse, *protocol.RPCError) {
 		if strings.TrimSpace(req.GroupID) == "" {
-			return nil, d.coworkerWriteBadRequest(env.Action, "missing_group_id", "group_id is required")
+			return nil, d.auditedBadRequest(env.Action, "missing_group_id", "group_id is required")
 		}
 		if req.Members != nil {
 			for _, m := range *req.Members {
@@ -67,7 +67,7 @@ func (d *Dispatcher) registerCoworkerGroupHandlers(tc *client.TunnelClient) {
 	registerCoworkerWrite(d, tc, protocol.ActionDeleteCoworkerGroup, 0, func(ctx context.Context, cw CoworkerService, env protocol.SignedWriteEnvelope, req protocol.DeleteCoworkerGroupRequest) (*protocol.DeleteCoworkerGroupResponse, *protocol.RPCError) {
 		groupID := strings.TrimSpace(req.GroupID)
 		if groupID == "" {
-			return nil, d.coworkerWriteBadRequest(env.Action, "missing_group_id", "group_id is required")
+			return nil, d.auditedBadRequest(env.Action, "missing_group_id", "group_id is required")
 		}
 		resp, err := cw.DeleteCoworkerGroup(ctx, req)
 		if err != nil {
@@ -80,7 +80,7 @@ func (d *Dispatcher) registerCoworkerGroupHandlers(tc *client.TunnelClient) {
 	registerCoworkerWrite(d, tc, protocol.ActionImportGroupToWorkroom, 0, func(ctx context.Context, cw CoworkerService, env protocol.SignedWriteEnvelope, req protocol.ImportGroupToWorkroomRequest) (*protocol.ImportGroupToWorkroomResponse, *protocol.RPCError) {
 		roomID, groupID := strings.TrimSpace(req.RoomID), strings.TrimSpace(req.GroupID)
 		if roomID == "" || groupID == "" {
-			return nil, d.coworkerWriteBadRequest(env.Action, "missing_room_or_group", "room_id and group_id are required")
+			return nil, d.auditedBadRequest(env.Action, "missing_room_or_group", "room_id and group_id are required")
 		}
 		resp, err := cw.ImportGroupToWorkroom(ctx, req)
 		if err != nil {
@@ -96,7 +96,7 @@ func (d *Dispatcher) registerCoworkerGroupHandlers(tc *client.TunnelClient) {
 	registerCoworkerWrite(d, tc, protocol.ActionSyncWorkroomGroup, 0, func(ctx context.Context, cw CoworkerService, env protocol.SignedWriteEnvelope, req protocol.SyncWorkroomGroupRequest) (*protocol.SyncWorkroomGroupResponse, *protocol.RPCError) {
 		roomID, groupID := strings.TrimSpace(req.RoomID), strings.TrimSpace(req.GroupID)
 		if roomID == "" || groupID == "" {
-			return nil, d.coworkerWriteBadRequest(env.Action, "missing_room_or_group", "room_id and group_id are required")
+			return nil, d.auditedBadRequest(env.Action, "missing_room_or_group", "room_id and group_id are required")
 		}
 		resp, err := cw.SyncWorkroomGroup(ctx, req)
 		if err != nil {
@@ -112,7 +112,7 @@ func (d *Dispatcher) registerCoworkerGroupHandlers(tc *client.TunnelClient) {
 	registerCoworkerWrite(d, tc, protocol.ActionUpdateWorkroomGroupLink, 0, func(ctx context.Context, cw CoworkerService, env protocol.SignedWriteEnvelope, req protocol.UpdateWorkroomGroupLinkRequest) (*protocol.UpdateWorkroomGroupLinkResponse, *protocol.RPCError) {
 		roomID, groupID := strings.TrimSpace(req.RoomID), strings.TrimSpace(req.GroupID)
 		if roomID == "" || groupID == "" {
-			return nil, d.coworkerWriteBadRequest(env.Action, "missing_room_or_group", "room_id and group_id are required")
+			return nil, d.auditedBadRequest(env.Action, "missing_room_or_group", "room_id and group_id are required")
 		}
 		resp, err := cw.UpdateWorkroomGroupLink(ctx, req)
 		if err != nil {
@@ -125,7 +125,7 @@ func (d *Dispatcher) registerCoworkerGroupHandlers(tc *client.TunnelClient) {
 	registerCoworkerWrite(d, tc, protocol.ActionUpdateWorkroomOrg, 0, func(ctx context.Context, cw CoworkerService, env protocol.SignedWriteEnvelope, req protocol.UpdateWorkroomOrgRequest) (*protocol.UpdateWorkroomOrgResponse, *protocol.RPCError) {
 		roomID := strings.TrimSpace(req.RoomID)
 		if roomID == "" {
-			return nil, d.coworkerWriteBadRequest(env.Action, "missing_room_id", "room_id is required")
+			return nil, d.auditedBadRequest(env.Action, "missing_room_id", "room_id is required")
 		}
 		resp, err := cw.UpdateWorkroomOrg(ctx, req)
 		if err != nil {
