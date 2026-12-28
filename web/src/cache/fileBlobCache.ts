@@ -58,6 +58,7 @@ class FileBlobCacheStore {
   // revoked blob URL mid-render, while logout / 401 / machine revoke force-revokes all.
   private readonly blobRefCounts = new Map<string, number>();
   private readonly blobMachineByUrl = new Map<string, string>();
+  private readonly blobByUrl = new Map<string, Blob>();
   private readonly pendingRevokeBlobUrls = new Set<string>();
 
   private safeRevoke(url: string, api?: URLRevokeApi | null): void {
@@ -69,6 +70,7 @@ class FileBlobCacheStore {
     }
     this.blobRefCounts.delete(url);
     this.blobMachineByUrl.delete(url);
+    this.blobByUrl.delete(url);
     this.pendingRevokeBlobUrls.delete(url);
   }
 
@@ -211,6 +213,7 @@ class FileBlobCacheStore {
     }
     const createdUrl = resolvedApi.createObjectURL(input.blob);
     this.blobMachineByUrl.set(createdUrl, input.machineId);
+    this.blobByUrl.set(createdUrl, input.blob);
     const byteSize = estimateFileCacheByteSize(input.data, input.blob.size);
     return this.setFile(
       key,
@@ -264,6 +267,7 @@ class FileBlobCacheStore {
     const blob = createMediaPreviewBlob(file, kind);
     const createdUrl = resolvedApi.createObjectURL(blob);
     this.blobMachineByUrl.set(createdUrl, machineId);
+    this.blobByUrl.set(createdUrl, blob);
     const nextByteSize = estimateFileCacheByteSize(file, blob.size);
     if (existing && existing.data === file) {
       if (existing.blobUrl && existing.blobUrl !== createdUrl) {
@@ -288,6 +292,11 @@ class FileBlobCacheStore {
       );
     }
     return createdUrl;
+  }
+
+  getBlobByUrl(url: string | null | undefined): Blob | null {
+    if (!url) return null;
+    return this.blobByUrl.get(url) ?? null;
   }
 
   pinBlobUrl(url: string | null | undefined, machineId?: string): () => void {
@@ -370,6 +379,7 @@ class FileBlobCacheStore {
     this.totalFileBytes = 0;
     this.blobRefCounts.clear();
     this.blobMachineByUrl.clear();
+    this.blobByUrl.clear();
     this.pendingRevokeBlobUrls.clear();
 
     const resolved = api ?? defaultUrlApi();
