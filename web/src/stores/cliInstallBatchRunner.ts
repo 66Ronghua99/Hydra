@@ -214,7 +214,14 @@ function waitForBatchJobTerminal(
                 clearRunWaiter(run, matched);
                 return;
               }
-            } else if (!payload.active_job && payload.last_job) {
+            } else if (
+              !payload.active_job &&
+              payload.last_job &&
+              (payload.last_job.cli === initialJob.cli ||
+                (typeof payload.last_job.started_at === "number" &&
+                  typeof initialJob.started_at === "number" &&
+                  payload.last_job.started_at >= initialJob.started_at))
+            ) {
               useCliInstallStore
                 .getState()
                 .setCliStatus(run.machineId, (prev) =>
