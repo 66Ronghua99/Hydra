@@ -119,6 +119,9 @@ func HandlerWithOptions(opts Options) http.Handler {
 					case clean == "theme-init.js":
 						w.Header().Set("Cache-Control", "no-cache")
 					case strings.HasPrefix(clean, "assets/"):
+						if strings.HasSuffix(clean, ".mjs") {
+							w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+						}
 						w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 					}
 					fileServer.ServeHTTP(w, r)

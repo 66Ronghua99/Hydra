@@ -104,6 +104,18 @@ export const ZH_CN_SETTINGS = {
   "media.downloadTitle": "下载 {{name}}",
   "media.download": "下载",
   "media.preparingPdf": "正在准备 PDF 预览...",
+  "media.pdfZoomControlsAria": "PDF 缩放控制",
+  "media.pdfZoomOutTitle": "缩小",
+  "media.pdfZoomOutAria": "缩小 PDF",
+  "media.pdfZoomInTitle": "放大",
+  "media.pdfZoomInAria": "放大 PDF",
+  "media.pdfFitWidthTitle": "重置为适应宽度",
+  "media.pdfFitWidthAria": "重置 PDF 缩放为适应宽度",
+  "media.pdfPageAria": "PDF 第 {{page}} 页",
+  "media.pdfRenderFailed":
+    "无法内嵌渲染 {{name}}（文件可能已损坏或格式不受支持），可直接下载到本地查看。",
+  "media.pdfPasswordProtected":
+    "{{name}} 受密码保护，暂不支持内嵌预览，请下载后在本地打开。",
   "media.imageZoomModeAria": "图片缩放模式",
   "media.fitTitle": "缩放以适应视口",
   "media.fit": "适应窗口",

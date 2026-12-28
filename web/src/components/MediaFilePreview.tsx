@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from "react";
-import { Download, ExternalLink, Maximize2, Minimize2 } from "lucide-react";
+import React, { Suspense, useEffect, useState } from "react";
+import { Download, Loader2, Maximize2, Minimize2 } from "lucide-react";
 import type { FileContentResponse } from "@hydra/protocol";
 import {
   createMediaPreviewBlob,
@@ -10,6 +10,11 @@ import {
 } from "../utils/mediaPreview.js";
 import { fileBlobCache } from "../cache/fileBlobCache.js";
 import { DEFAULT_LOCALE, translate, useTranslation, type Locale } from "../i18n/index.js";
+import type { PdfCanvasViewerProps } from "./PdfCanvasViewer.js";
+
+const LazyPdfCanvasViewer = React.lazy(() =>
+  import("./PdfCanvasViewer.js").then((m) => ({ default: m.PdfCanvasViewer }))
+);
 
 export type ImageZoomMode = "fit" | "actual";
 
@@ -38,6 +43,7 @@ export interface MediaFilePreviewViewProps {
   file: FileContentResponse;
   filePath: string;
   kind: MediaPreviewKind;
+  blob?: Blob | null;
   blobUrl: string | null;
   decodeErr: string;
   imgLoadErr: boolean;
@@ -48,6 +54,8 @@ export interface MediaFilePreviewViewProps {
   onImageError: () => void;
   onDownload: () => void;
   onOpenNewTab: () => void;
+  /** Optional override for synchronous unit tests of PDF rendering without React.lazy suspense. */
+  pdfViewerComponent?: React.ComponentType<PdfCanvasViewerProps>;
 }
 
 const CHECKERBOARD_STYLE: React.CSSProperties = {
@@ -65,6 +73,7 @@ export function bindMediaPreviewObjectUrl(
   kind: MediaPreviewKind,
   callbacks: {
     onUrl: (url: string) => void;
+    onBlob?: (blob: Blob) => void;
     onError: (message: string) => void;
   },
   urlApi: Pick<typeof URL, "createObjectURL" | "revokeObjectURL"> = URL,
@@ -74,6 +83,7 @@ export function bindMediaPreviewObjectUrl(
   try {
     const blob = createMediaPreviewBlob(file, kind);
     createdUrl = urlApi.createObjectURL(blob);
+    callbacks.onBlob?.(blob);
     callbacks.onUrl(createdUrl);
   } catch (err) {
     if (createdUrl !== null) {
@@ -98,6 +108,7 @@ export function MediaFilePreviewView({
   file,
   filePath,
   kind,
+  blob = null,
   blobUrl,
   decodeErr,
   imgLoadErr,
@@ -108,6 +119,7 @@ export function MediaFilePreviewView({
   onImageError,
   onDownload,
   onOpenNewTab,
+  pdfViewerComponent,
 }: MediaFilePreviewViewProps) {
   const { t } = useTranslation();
   const basename = getFileBasename(filePath);
@@ -127,48 +139,32 @@ export function MediaFilePreviewView({
   }
 
   if (kind === "pdf") {
-    return (
-      <div className="flex flex-col h-full min-h-0 bg-canvas">
-        <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-line-subtle bg-surface-subtle px-3 py-1.5 text-[11px]">
-          <div className="flex items-center gap-2 min-w-0 text-fg-muted">
-            <span className="tabular-nums shrink-0">{formattedSize}</span>
-            <span className="truncate">{t("media.pdfFallbackHint")}</span>
-          </div>
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              disabled={!blobUrl}
-              onClick={onOpenNewTab}
-              title={t("media.openPdfNewTabTitle")}
-              className="h-6 inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 text-[11px] text-fg-secondary hover:text-fg disabled:opacity-40 transition"
-            >
-              <ExternalLink className="h-3 w-3" />
-              <span>{t("media.openInNewTab")}</span>
-            </button>
-            <button
-              type="button"
-              disabled={!blobUrl}
-              onClick={onDownload}
-              title={t("media.downloadTitle", { name: basename })}
-              className="h-6 inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 text-[11px] text-fg-secondary hover:text-fg disabled:opacity-40 transition"
-            >
-              <Download className="h-3 w-3" />
-              <span>{t("media.download")}</span>
-            </button>
-          </div>
-        </div>
-        <div className="flex-1 min-h-0 flex flex-col">
-          {blobUrl ? (
-            <iframe
-              src={blobUrl}
-              title={filePath}
-              className="w-full h-full flex-1 min-h-[60vh] border-0 bg-surface"
-            />
-          ) : (
-            <p className="p-5 text-xs text-fg-muted">{t("media.preparingPdf")}</p>
-          )}
-        </div>
+    const PdfViewer = pdfViewerComponent ?? LazyPdfCanvasViewer;
+    const loadingFallback = (
+      <div
+        data-testid="media-pdf-preview"
+        className="flex flex-col h-full min-h-0 bg-canvas items-center justify-center gap-2 p-6 text-xs text-fg-muted"
+      >
+        <Loader2 className="h-5 w-5 animate-spin text-accent-text" />
+        <span>{t("media.preparingPdf")}</span>
       </div>
+    );
+
+    if (!blob && !blobUrl && file.encoding !== "base64") {
+      return loadingFallback;
+    }
+
+    return (
+      <Suspense fallback={loadingFallback}>
+        <PdfViewer
+          file={file}
+          filePath={filePath}
+          blob={blob}
+          blobUrl={blobUrl}
+          onDownload={onDownload}
+          onOpenNewTab={onOpenNewTab}
+        />
+      </Suspense>
     );
   }
 
@@ -323,6 +319,7 @@ export function MediaFilePreview({
   const { locale } = useTranslation();
   const usesExternalCache = cachedBlobUrl !== undefined || cachedDecodeErr !== undefined;
   const [localBlobUrl, setLocalBlobUrl] = useState<string | null>(null);
+  const [localBlob, setLocalBlob] = useState<Blob | null>(null);
   const [localDecodeErr, setLocalDecodeErr] = useState("");
   const [imgLoadErr, setImgLoadErr] = useState(false);
   const [zoomMode, setZoomMode] = useState<ImageZoomMode>("fit");
@@ -335,6 +332,7 @@ export function MediaFilePreview({
 
     if (usesExternalCache) {
       setLocalBlobUrl(null);
+      setLocalBlob(null);
       setLocalDecodeErr("");
       if (!cachedBlobUrl) {
         return;
@@ -343,6 +341,7 @@ export function MediaFilePreview({
     }
 
     setLocalBlobUrl(null);
+    setLocalBlob(null);
     setLocalDecodeErr("");
 
     return bindMediaPreviewObjectUrl(
@@ -350,6 +349,7 @@ export function MediaFilePreview({
       kind,
       {
         onUrl: setLocalBlobUrl,
+        onBlob: setLocalBlob,
         onError: setLocalDecodeErr,
       },
       URL,
@@ -358,6 +358,7 @@ export function MediaFilePreview({
   }, [cachedBlobUrl, cachedDecodeErr, file, kind, locale, machineId, usesExternalCache]);
 
   const blobUrl = usesExternalCache ? (cachedBlobUrl ?? null) : localBlobUrl;
+  const blob = usesExternalCache ? fileBlobCache.getBlobByUrl(cachedBlobUrl) : localBlob;
   const decodeErr = usesExternalCache ? (cachedDecodeErr ?? "") : localDecodeErr;
 
   const handleDownload = () => {
@@ -375,6 +376,7 @@ export function MediaFilePreview({
       file={file}
       filePath={filePath}
       kind={kind}
+      blob={blob}
       blobUrl={blobUrl}
       decodeErr={decodeErr}
       imgLoadErr={imgLoadErr}

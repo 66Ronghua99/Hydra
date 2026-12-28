@@ -20,6 +20,8 @@ import {
   bindMediaPreviewObjectUrl,
   openBlobUrlInNewTab,
 } from "./MediaFilePreview.js";
+import { fileBlobCache } from "../cache/fileBlobCache.js";
+import type { PdfCanvasViewerProps } from "./PdfCanvasViewer.js";
 
 const SAMPLE_PNG_BASE64 = "iVBORw0KGgo="; // PNG 8-byte magic header: 89 50 4E 47 0D 0A 1A 0A
 const SAMPLE_PDF_BASE64 = "JVBERi0xLjcK"; // "%PDF-1.7\n"
@@ -357,7 +359,7 @@ describe("MediaFilePreview rendering", () => {
     expect(ssrWrapperHtml).not.toContain("<script");
   });
 
-  it("renders PDF via native <iframe> with Open in New Tab and Download controls", () => {
+  it("renders PDF via inline PdfCanvasViewer (never native <iframe>) and wires Download + blob access", () => {
     const pdfFile = makeFile({
       path: "docs/architecture.pdf",
       content: SAMPLE_PDF_BASE64,
@@ -365,12 +367,25 @@ describe("MediaFilePreview rendering", () => {
       mime_type: PREVIEWABLE_PDF_MIME,
       size: 2_202_010,
     });
+    const pdfBlob = new Blob(["%PDF-1.7\n"], { type: PREVIEWABLE_PDF_MIME });
+
+    const StubPdfViewer = (props: PdfCanvasViewerProps) =>
+      React.createElement(
+        "div",
+        {
+          "data-testid": "media-pdf-preview",
+          "data-path": props.filePath,
+          "data-has-blob": props.blob ? "true" : "false",
+        },
+        `Inline PDF ${props.file.size}`
+      );
 
     const html = renderToStaticMarkup(
       React.createElement(MediaFilePreviewView, {
         file: pdfFile,
         filePath: "docs/architecture.pdf",
         kind: "pdf",
+        blob: pdfBlob,
         blobUrl: "blob:https://hydra.local/pdf-1",
         decodeErr: "",
         imgLoadErr: false,
@@ -381,15 +396,31 @@ describe("MediaFilePreview rendering", () => {
         onImageError: noop,
         onDownload: noop,
         onOpenNewTab: noop,
+        pdfViewerComponent: StubPdfViewer,
       })
     );
 
-    expect(html).toContain(
-      '<iframe src="blob:https://hydra.local/pdf-1" title="docs/architecture.pdf"'
+    expect(html).toContain('data-testid="media-pdf-preview"');
+    expect(html).toContain('data-path="docs/architecture.pdf"');
+    expect(html).toContain('data-has-blob="true"');
+    expect(html).not.toContain("<iframe");
+
+    // fileBlobCache stores and revokes the raw Blob reference alongside its object URL
+    const createObjectURL = vi.fn(() => "blob:https://hydra.local/raw-pdf-1");
+    const revokeObjectURL = vi.fn();
+    const rawEntry = fileBlobCache.setRawMediaBlob(
+      "m1\0/repo\0docs/architecture.pdf",
+      {
+        machineId: "m1",
+        data: makeFile({ encoding: "raw", content: "", mime_type: PREVIEWABLE_PDF_MIME }),
+        blob: pdfBlob,
+        blobKind: "pdf",
+      },
+      { createObjectURL, revokeObjectURL }
     );
-    expect(html).toContain("Open in New Tab");
-    expect(html).toContain("Download");
-    expect(html).toContain("2.1 MB");
+    expect(fileBlobCache.getBlobByUrl(rawEntry.blobUrl)).toBe(pdfBlob);
+    fileBlobCache.clearAll({ createObjectURL, revokeObjectURL });
+    expect(fileBlobCache.getBlobByUrl(rawEntry.blobUrl)).toBeNull();
   });
 
   it("renders accessible error fallbacks on decode or image load failure", () => {

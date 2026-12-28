@@ -143,4 +143,26 @@ func TestSPAFallbackAndAPIIsolation(t *testing.T) {
 	if recIcon.Code != http.StatusOK || !strings.HasPrefix(recIcon.Body.String(), "\x89PNG") {
 		t.Fatalf("GET /icons/icon-192.png expected valid PNG, got status=%d len=%d", recIcon.Code, recIcon.Body.Len())
 	}
+
+	// Self-hosted PDF.js module worker (.mjs) under /assets/ MUST always serve with
+	// explicit JavaScript Content-Type so X-Content-Type-Options: nosniff never blocks Workers.
+	entries, err := distFS.ReadDir("dist/assets")
+	if err == nil {
+		for _, entry := range entries {
+			if strings.HasSuffix(entry.Name(), ".mjs") {
+				reqMjs := httptest.NewRequest(http.MethodGet, "/assets/"+entry.Name(), nil)
+				recMjs := httptest.NewRecorder()
+				h.ServeHTTP(recMjs, reqMjs)
+				if recMjs.Code != http.StatusOK {
+					t.Fatalf("GET /assets/%s expected 200, got %d", entry.Name(), recMjs.Code)
+				}
+				if ct := recMjs.Header().Get("Content-Type"); !strings.Contains(ct, "javascript") {
+					t.Fatalf("GET /assets/%s Content-Type expected javascript, got %q", entry.Name(), ct)
+				}
+				if cc := recMjs.Header().Get("Cache-Control"); !strings.Contains(cc, "immutable") {
+					t.Fatalf("GET /assets/%s Cache-Control expected immutable, got %q", entry.Name(), cc)
+				}
+			}
+		}
+	}
 }

@@ -104,6 +104,18 @@ export const EN_SETTINGS = {
   "media.downloadTitle": "Download {{name}}",
   "media.download": "Download",
   "media.preparingPdf": "Preparing PDF preview...",
+  "media.pdfZoomControlsAria": "PDF zoom controls",
+  "media.pdfZoomOutTitle": "Zoom out",
+  "media.pdfZoomOutAria": "Zoom out PDF",
+  "media.pdfZoomInTitle": "Zoom in",
+  "media.pdfZoomInAria": "Zoom in PDF",
+  "media.pdfFitWidthTitle": "Reset to fit width",
+  "media.pdfFitWidthAria": "Reset PDF zoom to fit width",
+  "media.pdfPageAria": "PDF page {{page}}",
+  "media.pdfRenderFailed":
+    "Unable to render {{name}} inline. The PDF may be corrupted or unsupported — download it to inspect locally.",
+  "media.pdfPasswordProtected":
+    "{{name}} is password-protected and cannot be previewed inline. Download the file to open it locally.",
   "media.imageZoomModeAria": "Image zoom mode",
   "media.fitTitle": "Fit image to viewport",
   "media.fit": "Fit",
