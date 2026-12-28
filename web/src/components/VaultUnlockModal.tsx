@@ -1,5 +1,8 @@
 import React, { useEffect, useState } from "react";
-import type { VaultKeyManager } from "@hydra/protocol";
+import {
+  VaultWebCryptoUnavailableError,
+  type VaultKeyManager,
+} from "@hydra/protocol";
 import { useTranslation } from "../i18n/index.js";
 
 interface Props {
@@ -22,6 +25,8 @@ export function VaultUnlockModal({
   const [remember, setRemember] = useState(true);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
+  const webCryptoUnavailable = !globalThis.crypto?.subtle;
+  const displayErr = err || (webCryptoUnavailable ? t("vault.webCryptoUnavailable") : "");
 
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
@@ -42,7 +47,11 @@ export function VaultUnlockModal({
       setPassphrase("");
       onUnlocked();
     } catch (e2) {
-      setErr(e2 instanceof Error ? e2.message : t("vault.deriveFailed"));
+      if (e2 instanceof VaultWebCryptoUnavailableError) {
+        setErr(t("vault.webCryptoUnavailable"));
+      } else {
+        setErr(e2 instanceof Error ? e2.message : t("vault.deriveFailed"));
+      }
     } finally {
       setBusy(false);
     }
@@ -65,12 +74,12 @@ export function VaultUnlockModal({
         <p className="text-xs text-fg-muted leading-relaxed">
           {t("vault.description")}
         </p>
-        {err && (
+        {displayErr && (
           <div
             role="alert"
             className="rounded-lg bg-danger-subtle border border-danger-line px-3 py-2 text-xs text-danger"
           >
-            {err}
+            {displayErr}
           </div>
         )}
         <input
@@ -103,7 +112,7 @@ export function VaultUnlockModal({
           </button>
           <button
             type="submit"
-            disabled={busy}
+            disabled={busy || webCryptoUnavailable}
             className="rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-4 py-2 text-xs font-semibold text-accent-fg transition"
           >
             {busy ? t("vault.deriving") : t("vault.unlock")}

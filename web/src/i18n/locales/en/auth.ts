@@ -19,6 +19,7 @@ export const EN_AUTH = {
   "vault.deriving": "Deriving...",
   "vault.unlock": "Unlock",
   "vault.deriveFailed": "Failed to derive signing key",
+  "vault.webCryptoUnavailable": "Web Crypto API is unavailable in this insecure context. Open Hydra over HTTPS (or localhost) to unlock the signing key.",
 
   // EnrollMachineModal
   "enroll.ariaLabel": "Enroll New Machine",
