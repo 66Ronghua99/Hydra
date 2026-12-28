@@ -43,12 +43,12 @@
         "display_name": "Kimi Code",
         "binary_names": ["kimi", "kimi-code"],
         "extra_win_home_subdirs": [".kimi-code/bin"],
-        "windows_install_command": "irm https://code.kimi.com/install.ps1 | iex",
+        "windows_install_command": "irm https://code.kimi.com/kimi-code/install.ps1 | iex",
         "requires_git_bash_on_windows": true,
-        "upstream_registry": "pypi",
-        "upstream_package": "kimi-cli",
+        "upstream_registry": "",
+        "upstream_package": "",
         "min_node_major": 0,
-        "docs_url": "https://github.com/MoonshotAI/kimi-cli"
+        "docs_url": "https://code.kimi.com/docs"
       },
       {
         "id": "opencode",

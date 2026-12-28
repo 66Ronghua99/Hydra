@@ -16,6 +16,7 @@ import (
 
 	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/sysconfig"
 	"github.com/66Ronghua99/Hydra/internal/fssec"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 	"github.com/66Ronghua99/Hydra/internal/updater"
@@ -77,6 +78,8 @@ type CLIAdminUpdateItem struct {
 	CheckedAt             *int64  `json:"checked_at"`
 	CheckError            *string `json:"check_error"`
 	InstallStrategy       string  `json:"install_strategy"`
+	InstallOrigin         *string `json:"install_origin,omitempty"`
+	ShadowedWarning       *string `json:"shadowed_warning,omitempty"`
 	PackageManager        *string `json:"package_manager"`
 	InstallCommandPreview *string `json:"install_command_preview"`
 	GuidedCommand         *string `json:"guided_command"`
@@ -499,10 +502,11 @@ func buildHeadlessCLIAdminManager(
 		cleanDir = config.DefaultConfigDir()
 	}
 	cleanDir = filepath.Clean(cleanDir)
-	netCfg, hubURL := resolveCompanionNetworkAndHub(cleanDir)
+	netCfg, hubURL, cfgMgr := resolveCompanionNetworkAndHub(cleanDir)
 
 	opts := CLIInstallManagerOptions{
 		HubURL:                       hubURL,
+		ConfigManager:                cfgMgr,
 		CacheDir:                     cleanDir,
 		NetworkProvider:              func() updater.NetworkConfig { return netCfg },
 		EmitEvent:                    emitEvent,
@@ -520,13 +524,20 @@ type companionPrefsSubset struct {
 }
 
 // resolveCompanionNetworkAndHub reads Desktop Companion preferences
-// (~/.hydra/companion_prefs.json) first, then falls back to ~/.hydra/config.yaml
-// network.proxy_url and hub_url, with fail-closed symlink/reparse checks.
-func resolveCompanionNetworkAndHub(hydraDir string) (updater.NetworkConfig, string) {
+// (~/.hydra/companion.json) first, then falls back to ~/.hydra/config.yaml
+// network.proxy_url and hub_url (and builds a read-only MachineConfigManager
+// snapshot when config.yaml exists), with fail-closed symlink/reparse checks.
+func resolveCompanionNetworkAndHub(hydraDir string) (updater.NetworkConfig, string, *sysconfig.MachineConfigManager) {
 	netCfg := updater.NetworkConfig{Mode: updater.NetworkModeDirect}
 	hubURL := ""
 
-	if prefs, ok := readCompanionPrefsSafe(filepath.Join(hydraDir, "companion_prefs.json")); ok {
+	if dirInfo, err := os.Lstat(hydraDir); err == nil {
+		if fssec.IsReparseOrSymlink(dirInfo) || !dirInfo.IsDir() {
+			return netCfg, hubURL, nil
+		}
+	}
+
+	if prefs, ok := readCompanionPrefsSafe(filepath.Join(hydraDir, "companion.json")); ok {
 		if u := strings.TrimSpace(prefs.PinnedHubURL); u != "" {
 			hubURL = u
 		}
@@ -538,9 +549,14 @@ func resolveCompanionNetworkAndHub(hydraDir string) (updater.NetworkConfig, stri
 		}
 	}
 
+	var cfgMgr *sysconfig.MachineConfigManager
 	cfgPath := filepath.Join(hydraDir, "config.yaml")
 	if info, err := os.Lstat(cfgPath); err == nil && !fssec.IsReparseOrSymlink(info) && info.Mode().IsRegular() {
 		if cfg, err := config.Load(cfgPath); err == nil && cfg != nil {
+			cfgMgr = sysconfig.NewMachineConfigManager(sysconfig.MachineConfigManagerOptions{
+				ConfigPath: cfgPath,
+				Initial:    cfg,
+			})
 			if hubURL == "" {
 				hubURL = strings.TrimSpace(cfg.HubURL)
 			}
@@ -555,7 +571,7 @@ func resolveCompanionNetworkAndHub(hydraDir string) (updater.NetworkConfig, stri
 		}
 	}
 
-	return netCfg, hubURL
+	return netCfg, hubURL, cfgMgr
 }
 
 func readCompanionPrefsSafe(path string) (companionPrefsSubset, bool) {
@@ -623,7 +639,7 @@ func buildDesktopUpdatesSnapshot(
 			ts := src.UpdateCheckedAt
 			checkedAtPtr = &ts
 		}
-		preview := installCommandPreviewForSpec(spec)
+		preview := installCommandPreviewForItem(spec, src)
 		items = append(items, CLIAdminUpdateItem{
 			CLI:                   spec.ID,
 			DisplayName:           spec.DisplayName,
@@ -637,6 +653,8 @@ func buildDesktopUpdatesSnapshot(
 			CheckedAt:             checkedAtPtr,
 			CheckError:            nonEmptyStrPtr(src.UpdateCheckError),
 			InstallStrategy:       src.InstallStrategy,
+			InstallOrigin:         nonEmptyStrPtr(src.InstallOrigin),
+			ShadowedWarning:       nonEmptyStrPtr(src.ShadowedWarning),
 			PackageManager:        nonEmptyStrPtr(src.PackageManager),
 			InstallCommandPreview: nonEmptyStrPtr(preview),
 			GuidedCommand:         nonEmptyStrPtr(src.GuidedCommand),
@@ -674,18 +692,28 @@ func buildDesktopUpdatesSnapshot(
 	}
 }
 
-func installCommandPreviewForSpec(spec clidesc.CLISpec) string {
-	r := spec.InstallRecipe
-	if r.Tool == "" {
+func installCommandPreviewForItem(spec clidesc.CLISpec, src protocol.MachineCLIItemStatus) string {
+	switch src.InstallStrategy {
+	case "auto_native":
+		if len(spec.InstallRecipe.SelfUpdateArgs) > 0 {
+			return spec.DefaultBinary + " " + strings.Join(spec.InstallRecipe.SelfUpdateArgs, " ")
+		}
 		return ""
-	}
-	if r.GuidedPkgCommand != "" {
-		return r.GuidedPkgCommand
-	}
-	if len(r.Args) == 0 {
+	case "guided_copy":
 		return ""
+	default:
+		r := spec.InstallRecipe
+		if r.Tool == "" {
+			return ""
+		}
+		if r.GuidedPkgCommand != "" {
+			return r.GuidedPkgCommand
+		}
+		if len(r.Args) == 0 {
+			return ""
+		}
+		return r.Tool + " " + strings.Join(r.Args, " ")
 	}
-	return r.Tool + " " + strings.Join(r.Args, " ")
 }
 
 func nonEmptyStrPtr(s string) *string {

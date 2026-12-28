@@ -44,6 +44,11 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Set up Bun (required by omp 19.8.15+)
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
       - name: Validate workflow input
         id: validate
         env:
@@ -156,6 +161,28 @@ jobs:
                   throw new Error(`Expected uv tool binary not found: ${spec.binary}`);
                 }
                 binMap[id] = binPath;
+              } else if (spec.registry === "installer") {
+                if (!spec.installer_unix) {
+                  throw new Error(`Missing installer_unix URL for ${id}`);
+                }
+                execFileSync(
+                  "bash",
+                  ["-c", `curl -fsSL "$HYDRA_SENTINEL_INSTALLER_URL" | bash`],
+                  {
+                    env: { ...baseEnv, HYDRA_SENTINEL_INSTALLER_URL: spec.installer_unix },
+                    stdio: "inherit",
+                    timeout: 300_000,
+                  },
+                );
+                const candidates = [
+                  path.join(installHome, ".kimi-code", "bin", spec.binary),
+                  path.join(installHome, ".local", "bin", spec.binary),
+                ];
+                const foundBin = candidates.find((p) => existsSync(p));
+                if (!foundBin) {
+                  throw new Error(`Expected official installer binary not found: ${spec.binary}`);
+                }
+                binMap[id] = foundBin;
               }
             } catch (err) {
               console.error(`Install failed for ${id}: ${err.message}`);

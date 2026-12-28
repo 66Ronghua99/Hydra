@@ -1640,8 +1640,10 @@ export interface MachineCLIItemStatus {
   auto_resolved_path?: string;
   needs_binary_path_pin?: boolean;
   version?: string;
-  install_strategy: string; // "auto_package" | "guided_copy"
-  package_manager?: string; // "npm" | "uv" | ""
+  install_origin?: string; // "npm_global" | "uv_tool" | "native_self_update" | "native_installer" | "homebrew" | "pinned_custom" | "unknown"
+  shadowed_warning?: string; // non-empty when active binary shadows package-manager install target
+  install_strategy: string; // "auto_package" | "auto_native" | "guided_copy"
+  package_manager?: string; // "npm" | "uv" | "native" | ""
   install_prereq_missing?: string; // "npm" | "uv"
   install_prereq_hint?: string;
   install_prereq_docs_url?: string;

@@ -8,9 +8,10 @@ import (
 // across Unix and Windows hosts so Agent, Hydra CLI, and Desktop Companion
 // share a single source of truth.
 type InstallRecipe struct {
-	Tool                      string   // "npm" | "uv" | "" ("" = guided-only, e.g. agy)
-	Package                   string   // e.g. "@openai/codex@latest", "kimi-cli"
+	Tool                      string   // "npm" | "uv" | "" ("" = guided-only, e.g. agy, kimi-code)
+	Package                   string   // e.g. "@openai/codex@latest"
 	Args                      []string // e.g. ["install", "-g", "@openai/codex@latest"]
+	SelfUpdateArgs            []string // e.g. ["update"] for native self-updating CLIs (claude, omp)
 	MinNodeMajor              int      // e.g. 20 for qwen-code; 0 otherwise
 	GuidedPkgCommand          string   // package-manager guided command (e.g. "npm install -g ...")
 	GuidedUnixCommand         string   // fallback guided command on Unix
@@ -103,6 +104,7 @@ var supportedCLISpecs = []CLISpec{
 			Tool:                      "npm",
 			Package:                   "@oh-my-pi/pi-coding-agent@latest",
 			Args:                      []string{"install", "-g", "@oh-my-pi/pi-coding-agent@latest"},
+			SelfUpdateArgs:            []string{"update"},
 			GuidedPkgCommand:          "npm install -g @oh-my-pi/pi-coding-agent@latest",
 			GuidedUnixCommand:         "npm install -g @oh-my-pi/pi-coding-agent@latest",
 			GuidedWinCommand:          "npm install -g @oh-my-pi/pi-coding-agent@latest",
@@ -127,17 +129,12 @@ var supportedCLISpecs = []CLISpec{
 		SupportsOAuthAccount:     false,
 		AllowedAPIKeyEnvs:        []string{"MOONSHOT_API_KEY"},
 		DefaultSkillsDirRel:      []string{".kimi-code", "skills"},
-		DocsURL:                  "https://github.com/MoonshotAI/kimi-cli",
-		UpstreamRegistry:         "pypi",
-		UpstreamPackage:          "kimi-cli",
+		DocsURL:                  "https://code.kimi.com/docs",
+		UpstreamRegistry:         "",
+		UpstreamPackage:          "",
 		InstallRecipe: InstallRecipe{
-			Tool:              "uv",
-			Package:           "kimi-cli",
-			Args:              []string{"tool", "install", "--upgrade", "kimi-cli"},
-			GuidedUnixCommand: "curl -L code.kimi.com/install.sh | bash",
-			GuidedWinCommand:  "irm https://code.kimi.com/install.ps1 | iex",
-			PrereqHint:        "Install uv to enable one-click install for kimi-code",
-			PrereqDocsURL:     "https://docs.astral.sh/uv/getting-started/installation/",
+			GuidedUnixCommand: "curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash",
+			GuidedWinCommand:  "irm https://code.kimi.com/kimi-code/install.ps1 | iex",
 		},
 	},
 	{
@@ -254,6 +251,7 @@ var supportedCLISpecs = []CLISpec{
 			Tool:              "npm",
 			Package:           "@anthropic-ai/claude-code@latest",
 			Args:              []string{"install", "-g", "@anthropic-ai/claude-code@latest"},
+			SelfUpdateArgs:    []string{"update"},
 			GuidedPkgCommand:  "npm install -g @anthropic-ai/claude-code@latest",
 			GuidedUnixCommand: "curl -fsSL https://claude.ai/install.sh | bash",
 			GuidedWinCommand:  "irm https://claude.ai/install.ps1 | iex",
@@ -287,6 +285,9 @@ func cloneCLISpec(spec CLISpec) CLISpec {
 	}
 	if len(spec.InstallRecipe.Args) > 0 {
 		cp.InstallRecipe.Args = append([]string(nil), spec.InstallRecipe.Args...)
+	}
+	if len(spec.InstallRecipe.SelfUpdateArgs) > 0 {
+		cp.InstallRecipe.SelfUpdateArgs = append([]string(nil), spec.InstallRecipe.SelfUpdateArgs...)
 	}
 	if len(spec.AuthModes) > 0 {
 		cp.AuthModes = append([]string(nil), spec.AuthModes...)

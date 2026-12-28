@@ -78,15 +78,20 @@ type cachedCLIItemProbe struct {
 	autoResolvedPath     string
 	needsBinaryPathPin   bool
 	version              string
+	installOrigin        string
 }
 
 type activeCLIInstallJob struct {
-	snapshot      protocol.CLIInstallJobSnapshot
-	cancel        context.CancelFunc
-	cancelled     atomic.Bool
-	cancelReasonM sync.Mutex
-	cancelReason  string
-	rawProxyURL   string
+	snapshot              protocol.CLIInstallJobSnapshot
+	cancel                context.CancelFunc
+	cancelled             atomic.Bool
+	cancelReasonM         sync.Mutex
+	cancelReason          string
+	rawProxyURL           string
+	beforeInstalled       bool
+	beforeVersion         string
+	beforePath            string
+	expectedLatestVersion string
 }
 
 func (j *activeCLIInstallJob) setCancelReason(reason string) {
@@ -432,6 +437,7 @@ func (m *CLIInstallManager) buildCLIItemStatus(
 		AutoResolvedPath:     probe.autoResolvedPath,
 		NeedsBinaryPathPin:   probe.needsBinaryPathPin,
 		Version:              probe.version,
+		InstallOrigin:        probe.installOrigin,
 	}
 
 	spec, ok := clidesc.LookupSpec(probe.cli)
@@ -446,10 +452,54 @@ func (m *CLIInstallManager) buildCLIItemStatus(
 		if isWin {
 			fallbackGuided = r.GuidedWinCommand
 		}
-		if r.Tool == "" {
+		nativeCmd := ""
+		if len(r.SelfUpdateArgs) > 0 {
+			nativeCmd = spec.DefaultBinary + " " + strings.Join(r.SelfUpdateArgs, " ")
+		}
+
+		switch {
+		case probe.installed && probe.installOrigin == InstallOriginNativeSelfUpdate && len(r.SelfUpdateArgs) > 0:
+			item.InstallStrategy = "auto_native"
+			item.PackageManager = "native"
+			item.GuidedCommand = nativeCmd
+
+		case probe.installed && probe.installOrigin == InstallOriginHomebrew:
+			item.InstallStrategy = "guided_copy"
+			item.GuidedCommand = "brew upgrade " + spec.DefaultBinary
+			item.ShadowedWarning = fmt.Sprintf(
+				"Active %s (%s) is managed by Homebrew; update via Homebrew instead of %s to avoid PATH shadowing.",
+				spec.ID, probe.resolvedPath, nonEmptyToolLabel(r.Tool),
+			)
+
+		case probe.installed && probe.installOrigin == InstallOriginPinnedCustom:
+			if len(r.SelfUpdateArgs) > 0 {
+				item.InstallStrategy = "auto_native"
+				item.PackageManager = "native"
+				item.GuidedCommand = nativeCmd
+			} else {
+				item.InstallStrategy = "guided_copy"
+				item.GuidedCommand = fallbackGuided
+				if r.Tool != "" {
+					item.ShadowedWarning = fmt.Sprintf(
+						"Active %s is pinned to a custom binary (%s); update it directly to avoid PATH shadowing.",
+						spec.ID, probe.resolvedPath,
+					)
+				}
+			}
+
+		case probe.installed && probe.installOrigin == InstallOriginNativeInstaller && r.Tool != "":
 			item.InstallStrategy = "guided_copy"
 			item.GuidedCommand = fallbackGuided
-		} else {
+			item.ShadowedWarning = fmt.Sprintf(
+				"Active %s (%s) was installed via native installer; use the native installer instead of %s to avoid PATH shadowing.",
+				spec.ID, probe.resolvedPath, r.Tool,
+			)
+
+		case r.Tool == "":
+			item.InstallStrategy = "guided_copy"
+			item.GuidedCommand = fallbackGuided
+
+		default:
 			toolOK := prereqs[r.Tool].Available
 			nodeOK := true
 			if r.MinNodeMajor > 0 {
@@ -457,12 +507,18 @@ func (m *CLIInstallManager) buildCLIItemStatus(
 				nodeOK = prereqs["node"].Available && parsed && major >= r.MinNodeMajor
 			}
 			if toolOK && nodeOK {
-				item.InstallStrategy = "auto_package"
-				item.PackageManager = r.Tool
-				if r.GuidedPkgCommand != "" {
-					item.GuidedCommand = r.GuidedPkgCommand
-				} else {
+				if shadowWarn := m.detectPathShadowing(spec, probe.resolvedPath, probe.configuredBinaryPath, r.Tool, prereqs); shadowWarn != "" {
+					item.InstallStrategy = "guided_copy"
+					item.ShadowedWarning = shadowWarn
 					item.GuidedCommand = fallbackGuided
+				} else {
+					item.InstallStrategy = "auto_package"
+					item.PackageManager = r.Tool
+					if r.GuidedPkgCommand != "" {
+						item.GuidedCommand = r.GuidedPkgCommand
+					} else {
+						item.GuidedCommand = fallbackGuided
+					}
 				}
 			} else {
 				item.InstallStrategy = "guided_copy"

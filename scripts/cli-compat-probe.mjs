@@ -902,6 +902,7 @@ export async function probeSingleCLI(
     fetchImpl = fetch,
   } = {},
 ) {
+  const effectiveSkipRegistry = skipRegistry || spec.registry === "installer";
   const result = {
     cli: cliId,
     display_name: spec.display_name || cliId,
@@ -914,7 +915,7 @@ export async function probeSingleCLI(
     has_major_bump: false,
     install_error: installError ? sanitizeText(installError) : null,
     registry_check: {
-      skipped: skipRegistry,
+      skipped: effectiveSkipRegistry,
       ok: true,
       error: null,
     },
@@ -925,7 +926,7 @@ export async function probeSingleCLI(
   };
 
   // Stage 1: Registry latest version & major-bump detection
-  if (!skipRegistry) {
+  if (!effectiveSkipRegistry) {
     try {
       const reg = await fetchRegistryLatestVersion(spec.registry, spec.package, {
         timeoutMs,
@@ -971,7 +972,7 @@ export async function probeSingleCLI(
     const parsedInstalled = extractSemver(verRaw);
     result.installed_version = parsedInstalled ? parsedInstalled.normalized : null;
 
-    if (skipRegistry && result.installed_version) {
+    if (effectiveSkipRegistry && result.installed_version) {
       result.bump = classifyBump(spec.baseline_version, result.installed_version);
       if (result.bump === "major") {
         result.has_major_bump = true;

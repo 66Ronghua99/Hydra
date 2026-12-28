@@ -285,8 +285,8 @@ func TestCLIUpdateRegistryFetchSecurityAndTTL(t *testing.T) {
 	if rpcErr != nil {
 		t.Fatalf("GetStatus check_updates=true failed: %+v", rpcErr)
 	}
-	if hitCount.Load() != 6 {
-		t.Fatalf("expected 6 HTTP hits for 6 public CLIs, got %d", hitCount.Load())
+	if hitCount.Load() != 5 {
+		t.Fatalf("expected 5 HTTP hits for 5 npm-registry CLIs, got %d", hitCount.Load())
 	}
 	itemByID = mapCLIItems(respFresh.CLIs)
 
@@ -306,9 +306,9 @@ func TestCLIUpdateRegistryFetchSecurityAndTTL(t *testing.T) {
 	if itemByID["opencode"].UpdateCheckStatus != "error" || !strings.Contains(itemByID["opencode"].UpdateCheckError, "byte limit") {
 		t.Fatalf("expected opencode size limit error, got %+v", itemByID["opencode"])
 	}
-	// kimi-code: HTTP 502 -> error
-	if itemByID["kimi-code"].UpdateCheckStatus != "error" {
-		t.Fatalf("expected kimi-code error, got %+v", itemByID["kimi-code"])
+	// kimi-code: official native installer (no public PyPI/npm registry) -> unsupported
+	if itemByID["kimi-code"].UpdateCheckStatus != "unsupported" {
+		t.Fatalf("expected kimi-code unsupported, got %+v", itemByID["kimi-code"])
 	}
 	// Summary counts: codex (minor) + claude (major) => total=2, safe=1
 	if respFresh.UpdateAvailableCount != 2 || respFresh.SafeUpdateAvailableCount != 1 {
@@ -326,16 +326,16 @@ func TestCLIUpdateRegistryFetchSecurityAndTTL(t *testing.T) {
 		t.Fatalf("expected 0 hits within 15m error backoff / 24h ok TTL, got %d", hitCount.Load())
 	}
 
-	// Step 4: After 16m (> 15m error backoff, < 24h ok TTL), ONLY the 3 errored CLIs retry (omp, opencode, kimi-code)!
+	// Step 4: After 16m (> 15m error backoff, < 24h ok TTL), ONLY the 2 errored CLIs retry (omp, opencode)!
 	advance(6 * time.Minute)
 	failKimi.Store(false)
 	hitCount.Store(0)
 	cacheAfterBackoff := mgr.refreshCLIUpdates(context.Background(), false)
-	if hitCount.Load() != 3 {
-		t.Fatalf("expected exactly 3 retries for errored CLIs after 15m backoff, got %d", hitCount.Load())
+	if hitCount.Load() != 2 {
+		t.Fatalf("expected exactly 2 retries for errored CLIs after 15m backoff, got %d", hitCount.Load())
 	}
-	if cacheAfterBackoff.Entries["kimi-code"].Status != "ok" || cacheAfterBackoff.Entries["kimi-code"].LatestVersion != "1.53.0" {
-		t.Fatalf("expected kimi-code to recover after 15m backoff, got %+v", cacheAfterBackoff.Entries["kimi-code"])
+	if cacheAfterBackoff.Entries["kimi-code"].Status != "unsupported" {
+		t.Fatalf("expected kimi-code to remain unsupported, got %+v", cacheAfterBackoff.Entries["kimi-code"])
 	}
 
 	// Step 5: Verify cache JSON matches shared cross-platform schema on disk.
@@ -582,7 +582,7 @@ func TestBackgroundUpdateCheckerLifecycleAndGuard(t *testing.T) {
 
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if hits.Load() >= 6 {
+		if hits.Load() >= 5 {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
@@ -591,8 +591,8 @@ func TestBackgroundUpdateCheckerLifecycleAndGuard(t *testing.T) {
 	time.Sleep(80 * time.Millisecond)
 	mgrActive.Shutdown()
 
-	if got := hits.Load(); got != 6 {
-		t.Fatalf("expected exactly 6 hits (1 initial pass, 0 duplicate within 24h TTL), got %d", got)
+	if got := hits.Load(); got != 5 {
+		t.Fatalf("expected exactly 5 hits (1 initial pass, 0 duplicate within 24h TTL), got %d", got)
 	}
 	if _, err := os.Stat(filepath.Join(cacheDir, cliUpdateCacheFileName)); err != nil {
 		t.Fatalf("expected background checker to write cache file: %v", err)

@@ -59,10 +59,13 @@ describe("baseline JSON schema", () => {
       "qwen-code",
     ]);
     for (const [id, spec] of Object.entries(baseline.clis)) {
-      assert.ok(["npm", "pypi"].includes(spec.registry), `${id} invalid registry`);
+      assert.ok(["npm", "pypi", "installer"].includes(spec.registry), `${id} invalid registry`);
       assert.ok(extractSemver(spec.baseline_version), `${id} baseline_version must be semver`);
       assert.ok(Array.isArray(spec.required_help_flags) && spec.required_help_flags.length > 0);
       assert.ok(["acp", "codex-app-server", "claude-stream-json"].includes(spec.probe_type));
+      if (spec.registry === "installer") {
+        assert.ok(typeof spec.installer_unix === "string" && spec.installer_unix.startsWith("https://"), `${id} installer_unix must be https URL`);
+      }
     }
   });
 });
@@ -472,10 +475,11 @@ describe("end-to-end runSentinel, sanitization & Markdown report", () => {
           },
           "kimi-code": {
             display_name: "Kimi Code",
-            registry: "pypi",
-            package: "kimi-cli",
+            registry: "installer",
+            package: "code.kimi.com/kimi-code",
+            installer_unix: "https://code.kimi.com/kimi-code/install.sh",
             binary: "kimi",
-            baseline_version: "1.52.0",
+            baseline_version: "2.10.0",
             version_args: ["--version"],
             help_args: ["--help"],
             required_help_flags: ["acp"],
@@ -511,10 +515,35 @@ describe("end-to-end runSentinel, sanitization & Markdown report", () => {
         assert.match(warnMd, /Unverified major version jump: 19\.8\.14 -> 20\.0\.0/);
         assert.match(warnMd, /Skipped Proprietary CLIs/);
 
-        // Case 2: Install error on kimi-code triggers overall fail
+        // Case 2: Installer-backed CLI (kimi-code) skips registry HTTP check and runs --help + ACP probe cleanly
+        const fakeKimi = createFakeExecutable(
+          tmp,
+          "fake-kimi",
+          `
+          if (process.argv.includes("--version")) { console.log("2.10.0"); process.exit(0); }
+          if (process.argv.includes("--help")) { console.log("Usage: kimi\\n  acp   Run ACP server\\n"); process.exit(0); }
+          process.stdin.once("data", (d) => {
+            const req = JSON.parse(d.toString().trim());
+            process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: 1, agentCapabilities: {} } }) + "\\n");
+          });
+          `,
+        );
+        const installerSummary = await runSentinel(miniBaseline, {
+          selectedClis: ["kimi-code"],
+          binMap: { "kimi-code": fakeKimi },
+          registryOverride: baseUrl,
+          timeoutMs: 3000,
+        });
+        assert.equal(installerSummary.overall_status, "pass");
+        assert.equal(installerSummary.results[0].registry_check.skipped, true);
+        assert.equal(installerSummary.results[0].installed_version, "2.10.0");
+        assert.equal(installerSummary.results[0].help_check.ok, true);
+        assert.equal(installerSummary.results[0].protocol_probe.ok, true);
+
+        // Case 3: Install error on kimi-code triggers overall fail
         const failSummary = await runSentinel(miniBaseline, {
           binMap: { omp: fakeAcp },
-          installErrors: { "kimi-code": "uv tool install failed: network timeout" },
+          installErrors: { "kimi-code": "official installer failed: network timeout" },
           registryOverride: baseUrl,
           timeoutMs: 3000,
         });
