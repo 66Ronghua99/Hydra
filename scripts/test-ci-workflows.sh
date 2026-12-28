@@ -453,6 +453,142 @@ PYEOF
 pass "all_workflows_yaml_and_no_secret_shell_interpolation"
 
 # ---------------------------------------------------------------------------
+# 4b. Two-phase release upload invariant (binaries/scripts MUST land before metadata)
+# ---------------------------------------------------------------------------
+python3 - "${ROOT_DIR}/.github/workflows/dev-build.yml" "${ROOT_DIR}/.github/workflows/release.yml" <<'PYEOF'
+import os
+import re
+import shlex
+import sys
+
+METADATA_FILES = {
+    "checksums.txt",
+    "manifest.json",
+    "hydra-companion-checksums.txt",
+    "desktop-builds.json",
+}
+BINARY_SUFFIXES = (".tar.gz", ".dmg", ".deb", ".exe", ".sh")
+
+def extract_run_blocks(text):
+    lines = text.splitlines()
+    blocks = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.lstrip(" ")
+        indent = len(line) - len(stripped)
+        if stripped.startswith("run:"):
+            rest = stripped[4:].strip()
+            if rest in ("|", "|-", ">", ">-"):
+                block_lines = []
+                i += 1
+                while i < len(lines):
+                    cur = lines[i]
+                    cur_stripped = cur.lstrip(" ")
+                    cur_indent = len(cur) - len(cur_stripped)
+                    if cur_stripped and cur_indent <= indent:
+                        break
+                    block_lines.append(cur)
+                    i += 1
+                blocks.append("\n".join(block_lines))
+                continue
+            blocks.append(rest)
+        i += 1
+    return blocks
+
+def logical_commands(block):
+    out = []
+    buf = ""
+    for raw in block.splitlines():
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            if buf:
+                out.append(buf.strip())
+                buf = ""
+            continue
+        if s.endswith("\\"):
+            buf += " " + s[:-1].strip()
+        else:
+            buf += " " + s
+            out.append(buf.strip())
+            buf = ""
+    if buf.strip():
+        out.append(buf.strip())
+    return out
+
+def classify_cmd(cmd):
+    tokens = shlex.split(cmd, posix=True)
+    has_bin = False
+    has_meta = False
+    for tok in tokens:
+        if tok.startswith("-"):
+            continue
+        base = os.path.basename(tok)
+        if base in METADATA_FILES:
+            has_meta = True
+        elif base.endswith(BINARY_SUFFIXES) or "UPLOAD_FILES" in tok:
+            has_bin = True
+    return has_bin, has_meta
+
+total_binary_cmds = 0
+total_meta_cmds = 0
+
+for wf_path in sys.argv[1:]:
+    wf_name = os.path.basename(wf_path)
+    raw = open(wf_path, "r", encoding="utf-8").read()
+    wf_bin_cmds = 0
+    wf_meta_cmds = 0
+    for block in extract_run_blocks(raw):
+        cmds = logical_commands(block)
+        # Track binary vs metadata phases per shell branch (`else` resets branch state).
+        branch_has_bin = False
+        branch_has_meta = False
+        for cmd in cmds:
+            if re.match(r"^(?:else|elif\b|fi)\b", cmd):
+                if branch_has_meta and not branch_has_bin:
+                    raise SystemExit(f"{wf_name}: metadata upload without preceding binary upload")
+                branch_has_bin = False
+                branch_has_meta = False
+                continue
+            if not re.match(r"^gh\s+release\s+(?:upload|create)\b", cmd):
+                continue
+            has_bin, has_meta = classify_cmd(cmd)
+            if has_bin and has_meta:
+                raise SystemExit(
+                    f"{wf_name}: forbidden mixed binary+metadata release upload in single command: {cmd}"
+                )
+            if has_bin:
+                if branch_has_meta:
+                    raise SystemExit(
+                        f"{wf_name}: binary release upload appears AFTER metadata upload: {cmd}"
+                    )
+                branch_has_bin = True
+                wf_bin_cmds += 1
+            if has_meta:
+                if not branch_has_bin:
+                    raise SystemExit(
+                        f"{wf_name}: metadata release upload appears BEFORE binary upload: {cmd}"
+                    )
+                branch_has_meta = True
+                wf_meta_cmds += 1
+        if branch_has_meta and not branch_has_bin:
+            raise SystemExit(f"{wf_name}: metadata upload without preceding binary upload")
+    if wf_name == "dev-build.yml":
+        assert wf_bin_cmds == 3 and wf_meta_cmds == 3, (
+            f"dev-build.yml expected 3 binary & 3 metadata publish commands (publish-dev if/else + publish-dev-desktop), got bin={wf_bin_cmds}, meta={wf_meta_cmds}"
+        )
+    elif wf_name == "release.yml":
+        assert wf_bin_cmds == 1 and wf_meta_cmds == 1, (
+            f"release.yml expected 1 binary & 1 metadata publish command, got bin={wf_bin_cmds}, meta={wf_meta_cmds}"
+        )
+    total_binary_cmds += wf_bin_cmds
+    total_meta_cmds += wf_meta_cmds
+
+print(f"TWO_PHASE_UPLOAD_OK (binary={total_binary_cmds}, metadata={total_meta_cmds})")
+PYEOF
+pass "release_two_phase_upload_order"
+
+# ---------------------------------------------------------------------------
 # 5. macos-sign-and-notarize.sh offline dry-run & fail-closed checks
 # ---------------------------------------------------------------------------
 SIGN_SCRIPT="${SCRIPT_DIR}/macos-sign-and-notarize.sh"
@@ -514,6 +650,153 @@ fi
 leftovers="$(find "${SIGN_TMP}" -maxdepth 1 -name 'hydra-macos-sign.*' 2>/dev/null || true)"
 [[ -z "${leftovers}" ]] || fail "macos_sign_invalid_base64_cleanup" "leftover temp dirs found: ${leftovers}"
 pass "macos_sign_invalid_base64_cleanup"
+
+# 5f. Real /bin/bash (macOS Bash 3.2 + set -u) end-to-end stubbed execution for
+#     --sign-app-and-build-dmg (0 nested .dylib/.framework + empty ORIG_KEYCHAINS)
+#     and --sign-binaries (with populated ORIG_KEYCHAINS).
+STUB_BIN="${TMP_ROOT}/macos-stubs"
+STUB_LOG="${TMP_ROOT}/macos-stubs.log"
+mkdir -p "${STUB_BIN}"
+
+cat > "${STUB_BIN}/uname" <<'STUBEOF'
+#!/bin/sh
+echo Darwin
+STUBEOF
+
+cat > "${STUB_BIN}/security" <<'STUBEOF'
+#!/bin/sh
+cmd="$1"
+case "${cmd}" in
+  list-keychains)
+    if [ -n "${STUB_ORIG_KEYCHAIN:-}" ] && [ "$2" = "-d" ] && [ "$3" = "user" ] && [ $# -eq 3 ]; then
+      printf '    "%s"\n' "${STUB_ORIG_KEYCHAIN}"
+    fi
+    exit 0
+    ;;
+  find-identity)
+    printf '  1) 0123456789ABCDEF0123456789ABCDEF01234567 "Developer ID Application: Hydra Test (TEAM123456)"\n'
+    printf '     1 valid identities found\n'
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+STUBEOF
+
+cat > "${STUB_BIN}/codesign" <<'STUBEOF'
+#!/bin/sh
+printf 'codesign' >> "${STUB_LOG}"
+for arg in "$@"; do
+  printf ' %s' "${arg}" >> "${STUB_LOG}"
+done
+printf '\n' >> "${STUB_LOG}"
+exit 0
+STUBEOF
+
+cat > "${STUB_BIN}/ditto" <<'STUBEOF'
+#!/bin/sh
+if [ "$1" = "-c" ]; then
+  last=""
+  for arg in "$@"; do last="${arg}"; done
+  printf 'FAKE-ZIP' > "${last}"
+  exit 0
+fi
+cp -R "$1" "$2"
+STUBEOF
+
+cat > "${STUB_BIN}/hdiutil" <<'STUBEOF'
+#!/bin/sh
+last=""
+for arg in "$@"; do last="${arg}"; done
+printf 'FAKE-UDZO-DMG' > "${last}"
+exit 0
+STUBEOF
+
+cat > "${STUB_BIN}/xcrun" <<'STUBEOF'
+#!/bin/sh
+exit 0
+STUBEOF
+
+cat > "${STUB_BIN}/spctl" <<'STUBEOF'
+#!/bin/sh
+exit 0
+STUBEOF
+
+cat > "${STUB_BIN}/file" <<'STUBEOF'
+#!/bin/sh
+echo "Mach-O 64-bit executable arm64"
+STUBEOF
+
+chmod 0755 \
+  "${STUB_BIN}/uname" \
+  "${STUB_BIN}/security" \
+  "${STUB_BIN}/codesign" \
+  "${STUB_BIN}/ditto" \
+  "${STUB_BIN}/hdiutil" \
+  "${STUB_BIN}/xcrun" \
+  "${STUB_BIN}/spctl" \
+  "${STUB_BIN}/file"
+
+# Construct a minimal .app bundle with ZERO nested .dylib/.so/.framework/.app/.xpc
+# so NESTED_ITEMS=() stays empty under Bash 3.2 set -u.
+FAKE_APP="${SIGN_TMP}/Hydra.app"
+mkdir -p "${FAKE_APP}/Contents/MacOS" "${FAKE_APP}/Contents/Resources"
+cat > "${FAKE_APP}/Contents/Info.plist" <<'PLISTEOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key>
+  <string>Hydra</string>
+</dict>
+</plist>
+PLISTEOF
+printf 'fake-main-macho' > "${FAKE_APP}/Contents/MacOS/Hydra"
+printf 'fake-sidecar-macho' > "${FAKE_APP}/Contents/MacOS/hydra-hub"
+chmod 0755 "${FAKE_APP}/Contents/MacOS/Hydra" "${FAKE_APP}/Contents/MacOS/hydra-hub"
+FAKE_DMG="${SIGN_TMP}/Hydra.dmg"
+
+BASH_BIN="/bin/bash"
+if [[ ! -x "${BASH_BIN}" ]]; then
+  BASH_BIN="$(command -v bash)"
+fi
+
+: > "${STUB_LOG}"
+out="$(env -u APPLE_SIGNING_IDENTITY PATH="${STUB_BIN}:${PATH}" STUB_LOG="${STUB_LOG}" TMPDIR="${SIGN_TMP}" \
+  APPLE_CERTIFICATE="${SECRET_CERT}" APPLE_CERTIFICATE_PASSWORD="${SECRET_PASS}" \
+  HYDRA_MACOS_SKIP_NOTARIZE=1 \
+  "${BASH_BIN}" "${SIGN_SCRIPT}" --sign-app-and-build-dmg "${FAKE_APP}" "${FAKE_DMG}" 2>&1)" \
+  || fail "macos_sign_bash32_empty_nested_app_and_dmg" "failed under ${BASH_BIN}: ${out}"
+
+[[ -s "${FAKE_DMG}" ]] || fail "macos_sign_bash32_empty_nested_app_and_dmg" "expected DMG output at ${FAKE_DMG}"
+grep -Fq -- "${FAKE_APP}/Contents/MacOS/hydra-hub" "${STUB_LOG}" || fail "macos_sign_bash32_empty_nested_app_and_dmg" "sidecar not signed"
+grep -Fq -- "${FAKE_APP}/Contents/MacOS/Hydra" "${STUB_LOG}" || fail "macos_sign_bash32_empty_nested_app_and_dmg" "main executable not signed"
+grep -Fq -- "--verify --deep --strict --verbose=2 ${FAKE_APP}" "${STUB_LOG}" || fail "macos_sign_bash32_empty_nested_app_and_dmg" ".app not deep-verified"
+grep -Fq -- "--verify --strict --verbose=2 ${FAKE_DMG}" "${STUB_LOG}" || fail "macos_sign_bash32_empty_nested_app_and_dmg" ".dmg not verified"
+leftovers="$(find "${SIGN_TMP}" -maxdepth 1 -name 'hydra-macos-sign.*' 2>/dev/null || true)"
+[[ -z "${leftovers}" ]] || fail "macos_sign_bash32_empty_nested_app_and_dmg" "leftover temp dirs: ${leftovers}"
+pass "macos_sign_bash32_empty_nested_app_and_dmg"
+
+# 5g. Real /bin/bash --sign-binaries path (with non-empty ORIG_KEYCHAINS).
+FAKE_CORE_1="${SIGN_TMP}/hydra-hub"
+FAKE_CORE_2="${SIGN_TMP}/hydra-agent-server"
+printf 'fake-hub-macho' > "${FAKE_CORE_1}"
+printf 'fake-agent-macho' > "${FAKE_CORE_2}"
+chmod 0755 "${FAKE_CORE_1}" "${FAKE_CORE_2}"
+
+: > "${STUB_LOG}"
+out="$(env -u APPLE_SIGNING_IDENTITY PATH="${STUB_BIN}:${PATH}" STUB_LOG="${STUB_LOG}" STUB_ORIG_KEYCHAIN="/tmp/login.keychain-db" TMPDIR="${SIGN_TMP}" \
+  APPLE_CERTIFICATE="${SECRET_CERT}" APPLE_CERTIFICATE_PASSWORD="${SECRET_PASS}" \
+  HYDRA_MACOS_SKIP_NOTARIZE=1 \
+  "${BASH_BIN}" "${SIGN_SCRIPT}" --sign-binaries "${FAKE_CORE_1}" "${FAKE_CORE_2}" 2>&1)" \
+  || fail "macos_sign_bash32_sign_binaries" "failed under ${BASH_BIN}: ${out}"
+
+grep -Fq -- "--verify --strict --verbose=2 ${FAKE_CORE_1}" "${STUB_LOG}" || fail "macos_sign_bash32_sign_binaries" "first binary not verified"
+grep -Fq -- "--verify --strict --verbose=2 ${FAKE_CORE_2}" "${STUB_LOG}" || fail "macos_sign_bash32_sign_binaries" "second binary not verified"
+leftovers="$(find "${SIGN_TMP}" -maxdepth 1 -name 'hydra-macos-sign.*' 2>/dev/null || true)"
+[[ -z "${leftovers}" ]] || fail "macos_sign_bash32_sign_binaries" "leftover temp dirs: ${leftovers}"
+pass "macos_sign_bash32_sign_binaries"
 
 # ---------------------------------------------------------------------------
 # 6. overlay-signed-core-darwin.sh checksums.txt & manifest.json consistency
