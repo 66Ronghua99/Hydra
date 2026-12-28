@@ -128,6 +128,10 @@ import {
   sanitizeSafeHttpsUrl,
   selectSafeCompanionUpdateAll,
 } from "./CodingClisCard";
+import {
+  getCompanionCliOriginLabel,
+  shouldShowCompanionCLIOriginBadge,
+} from "./codingClisHelpers";
 
 function renderWithHarness<T>(fn: () => T): T {
   hookHarness.active = true;
@@ -183,6 +187,10 @@ function findElements(
     if (!React.isValidElement(n)) return;
     const el = n as React.ReactElement<Record<string, unknown>>;
     if (pred(el)) out.push(el);
+    if (typeof el.type === "function") {
+      walk((el.type as (props: Record<string, unknown>) => React.ReactNode)(el.props));
+      return;
+    }
     walk(el.props.children as React.ReactNode);
   };
   walk(node);
@@ -519,5 +527,168 @@ describe("CodingClisCard interactive orchestration — Major Confirm, Serial Upd
     expect(batchBar).toHaveLength(1);
     expect(JSON.stringify(batchBar[0])).toContain("Cancelled");
     expect(onRefresh).toHaveBeenCalled();
+  });
+
+  it("surfaces mount check_coding_cli_updates error inline with Retry instead of silently degrading", async () => {
+    tauriMocks.listenCodingCliInstallProgress.mockResolvedValue(tauriMocks.unlistenMock);
+    tauriMocks.checkCodingCliUpdates
+      .mockRejectedValueOnce(new Error("agent-server cli-admin exited with status 1"))
+      .mockResolvedValueOnce(sampleUpdatesSnap);
+
+    const onBanner = vi.fn();
+    const renderCard = () =>
+      renderWithHarness(() =>
+        CodingClisCard({
+          snapshot: baseEnvSnapshot,
+          isManaged: false,
+          windowsInstallGuides: [],
+          t: en,
+          onBanner,
+          onRefresh: vi.fn().mockResolvedValue(undefined),
+        })
+      );
+
+    let tree = renderCard();
+    await flushMicrotasks();
+    tree = renderCard();
+
+    const loadErr = findElements(
+      tree,
+      (el) => el.props["data-testid"] === "companion-cli-load-error"
+    );
+    expect(loadErr).toHaveLength(1);
+    expect(loadErr[0]!.props.role).toBe("alert");
+    expect(JSON.stringify(loadErr[0])).toContain("agent-server cli-admin exited with status 1");
+    // Mount probe was silent -> did not spam global banner, but DID surface inline retry bar
+    expect(onBanner).not.toHaveBeenCalled();
+
+    // Clicking Retry recovers cleanly and clears inline error bar
+    const retryBtn = findElements(
+      tree,
+      (el) => el.props["data-testid"] === "companion-cli-load-retry-btn"
+    )[0]!;
+    (retryBtn.props.onClick as () => void)();
+    await flushMicrotasks();
+    tree = renderCard();
+
+    expect(
+      findElements(tree, (el) => el.props["data-testid"] === "companion-cli-load-error")
+    ).toHaveLength(0);
+    expect(
+      findElements(tree, (el) => el.props["data-testid"] === "companion-cli-update-all-btn")
+    ).toHaveLength(1);
+  });
+
+  it("supports auto_native in Companion Update All and enforces CLI-Fix-1 install_origin enum + badge dedup in EN and zh-CN", () => {
+    // Exact 7 CLI-Fix-1 origin values + dedup matrix
+    expect(getCompanionCliOriginLabel("npm_global", en)).toBe(en.codingClis.originNpmGlobal);
+    expect(getCompanionCliOriginLabel("uv_tool", en)).toBe(en.codingClis.originUvTool);
+    expect(getCompanionCliOriginLabel("native_self_update", en)).toBe(
+      en.codingClis.originNativeSelfUpdate
+    );
+    expect(getCompanionCliOriginLabel("native_installer", en)).toBe(
+      en.codingClis.originNativeInstaller
+    );
+    expect(getCompanionCliOriginLabel("homebrew", en)).toBe(en.codingClis.originHomebrew);
+    expect(getCompanionCliOriginLabel("pinned_custom", en)).toBe(en.codingClis.originPinnedCustom);
+    expect(getCompanionCliOriginLabel("unknown", en)).toBeNull();
+
+    expect(shouldShowCompanionCLIOriginBadge("auto_native", undefined, "native_self_update", en)).toBe(false);
+    expect(shouldShowCompanionCLIOriginBadge("auto_native", undefined, "pinned_custom", en)).toBe(true);
+    expect(shouldShowCompanionCLIOriginBadge("auto_package", "npm", "npm_global", en)).toBe(false);
+    expect(shouldShowCompanionCLIOriginBadge("auto_package", "uv", "uv_tool", en)).toBe(false);
+    expect(shouldShowCompanionCLIOriginBadge("guided_copy", undefined, "homebrew", en)).toBe(true);
+    expect(shouldShowCompanionCLIOriginBadge("guided_copy", undefined, "native_installer", en)).toBe(true);
+
+    const extClis: CodingCliUpdateItem[] = [
+      {
+        cli: "claude",
+        display_name: "Claude Code",
+        installed: true,
+        binary_path: "/Users/alice/.local/bin/claude",
+        version: "2.1.0",
+        latest_version: "2.1.3",
+        update_available: true,
+        bump_kind: "patch",
+        check_status: "ok",
+        install_strategy: "auto_native",
+        install_origin: "native_self_update",
+        shadowed_warning: "Found another claude in /opt/homebrew/bin/claude",
+      },
+      {
+        cli: "omp",
+        display_name: "OMP",
+        installed: true,
+        binary_path: "/opt/custom/bin/omp",
+        version: "0.8.0",
+        latest_version: "0.9.0",
+        update_available: true,
+        bump_kind: "minor",
+        check_status: "ok",
+        install_strategy: "auto_native",
+        install_origin: "pinned_custom",
+      },
+      {
+        cli: "codex",
+        display_name: "Codex",
+        installed: true,
+        binary_path: "/opt/homebrew/bin/codex",
+        version: "0.42.0",
+        latest_version: "0.43.0",
+        update_available: true,
+        bump_kind: "minor",
+        check_status: "ok",
+        install_strategy: "guided_copy",
+        install_origin: "homebrew",
+        guided_command: "brew upgrade codex",
+      },
+    ];
+
+    expect(selectSafeCompanionUpdateAll(extClis).map((c) => c.cli)).toEqual(["claude", "omp"]);
+
+    const extSnap: CodingCliUpdatesSnapshot = {
+      ...sampleUpdatesSnap,
+      clis: extClis,
+      update_available_count: 3,
+      safe_update_available_count: 2,
+    };
+
+    const enHtml = renderToStaticMarkup(
+      <CodingClisCard
+        snapshot={baseEnvSnapshot}
+        isManaged={false}
+        windowsInstallGuides={[]}
+        t={en}
+        onBanner={vi.fn()}
+        onRefresh={vi.fn().mockResolvedValue(undefined)}
+        initialUpdatesSnapshot={extSnap}
+      />
+    );
+    expect(enHtml).toContain('data-testid="companion-cli-action-btn-claude"');
+    expect(enHtml).toContain('data-testid="companion-cli-source-claude"');
+    expect(enHtml).toContain("via native updater");
+    expect(enHtml).not.toContain('data-testid="companion-cli-origin-claude"');
+    expect(enHtml).toContain('data-testid="companion-cli-origin-omp"');
+    expect(enHtml).toContain("Pinned path");
+    expect(enHtml).toContain('data-testid="companion-cli-shadowed-claude"');
+    expect(enHtml).toContain("PATH warning:");
+    expect(enHtml).toContain('data-testid="companion-cli-origin-codex"');
+    expect(enHtml).toContain("Homebrew");
+
+    const zhHtml = renderToStaticMarkup(
+      <CodingClisCard
+        snapshot={baseEnvSnapshot}
+        isManaged={false}
+        windowsInstallGuides={[]}
+        t={zhCN}
+        onBanner={vi.fn()}
+        onRefresh={vi.fn().mockResolvedValue(undefined)}
+        initialUpdatesSnapshot={extSnap}
+      />
+    );
+    expect(zhHtml).toContain("通过内置更新器");
+    expect(zhHtml).toContain("自定义路径");
+    expect(zhHtml).toContain("PATH 冲突提示：");
+    expect(zhHtml).toContain("Homebrew");
   });
 });

@@ -24,7 +24,16 @@ import type {
 } from "@hydra/protocol";
 import type { AccountsSubTab } from "./accounts/AccountsSettingsSection.js";
 import { getCLIVisualMeta } from "../cli/registry.js";
-import { formatCLIVersionBadge, sanitizeSafeHttpsUrl } from "./machineCliHelpers.js";
+import {
+  formatCLIVersionBadge,
+  getCLIInstallOrigin,
+  getCLIInstallOriginI18nKey,
+  getCLIShadowedWarning,
+  isAutoManagedCLIStrategy,
+  sanitizeSafeHttpsUrl,
+  shouldShowCLIOriginBadge,
+  type ExtendedMachineCLIItemStatus,
+} from "./machineCliHelpers.js";
 import { useTranslation } from "../i18n/index.js";
 
 export interface MachineCLIInstallCardSectionProps {
@@ -117,9 +126,19 @@ export function MachineCLIInstallCardSection({
     return null;
   }
 
+  const extCliItem = cliItem as ExtendedMachineCLIItemStatus | undefined;
+  const strategy = extCliItem?.install_strategy;
   const isRunningThis = job?.status === "running";
-  const canAutoPackage = cliItem?.install_strategy === "auto_package";
-  const isGuided = cliItem?.install_strategy === "guided_copy";
+  const canAutoManage = isAutoManagedCLIStrategy(strategy);
+  const isGuided = strategy === "guided_copy";
+  const origin = getCLIInstallOrigin(extCliItem);
+  const originKey = getCLIInstallOriginI18nKey(origin);
+  const showOriginBadge = shouldShowCLIOriginBadge(
+    strategy,
+    cliItem?.package_manager,
+    origin
+  );
+  const shadowedWarning = getCLIShadowedWarning(extCliItem);
   const hasGuidedProxy = Boolean(cliItem?.guided_command_with_proxy);
   const safePrereqDocsUrl = sanitizeSafeHttpsUrl(cliItem?.install_prereq_docs_url);
   const safeDocsUrl = sanitizeSafeHttpsUrl(cliItem?.docs_url);
@@ -185,8 +204,24 @@ export function MachineCLIInstallCardSection({
       data-testid={`cli-install-section-${cli}`}
       className="border-t border-line-subtle pt-2.5 space-y-2 min-w-0"
     >
+      {/* Shadowed binary / PATH conflict warning */}
+      {shadowedWarning && (
+        <div
+          data-testid={`cli-shadowed-warning-${cli}`}
+          className="rounded-lg border border-warning-line bg-warning-subtle px-2.5 py-1.5 text-[10.5px] text-warning flex items-start gap-1.5"
+        >
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+          <span className="break-words leading-snug">
+            <strong className="font-semibold">
+              {t("machineConfig.cliShadowedWarningLabel")}
+            </strong>{" "}
+            {shadowedWarning}
+          </span>
+        </div>
+      )}
+
       {/* Strategy-specific action controls */}
-      {canAutoPackage && cliItem && (
+      {canAutoManage && cliItem && (
         <div className="space-y-1.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2 min-w-0">
@@ -236,9 +271,28 @@ export function MachineCLIInstallCardSection({
                 </span>
               </button>
 
-              {cliItem.package_manager && (
-                <span className="text-[10px] font-mono text-fg-muted">
+              {strategy === "auto_native" ? (
+                <span
+                  data-testid={`cli-install-source-${cli}`}
+                  className="text-[10px] font-mono text-fg-muted"
+                >
+                  {t("machineConfig.cliViaNativeUpdater")}
+                </span>
+              ) : cliItem.package_manager ? (
+                <span
+                  data-testid={`cli-install-source-${cli}`}
+                  className="text-[10px] font-mono text-fg-muted"
+                >
                   {t("machineConfig.cliViaPkgMgr", { pm: cliItem.package_manager })}
+                </span>
+              ) : null}
+
+              {showOriginBadge && originKey && (
+                <span
+                  data-testid={`cli-install-origin-${cli}`}
+                  className="rounded border border-line-subtle bg-canvas px-1.5 py-0.5 text-[10px] text-fg-secondary shrink-0"
+                >
+                  {t(originKey)}
                 </span>
               )}
             </div>
@@ -279,6 +333,16 @@ export function MachineCLIInstallCardSection({
 
       {isGuided && cliItem && (
         <div data-testid={`cli-guided-section-${cli}`} className="space-y-2 min-w-0">
+          {showOriginBadge && originKey && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span
+                data-testid={`cli-install-origin-${cli}`}
+                className="rounded border border-line-subtle bg-canvas px-1.5 py-0.5 text-[10px] text-fg-secondary shrink-0"
+              >
+                {t(originKey)}
+              </span>
+            </div>
+          )}
           {cliItem.install_prereq_missing ? (
             <div
               data-testid={`cli-prereq-missing-${cli}`}

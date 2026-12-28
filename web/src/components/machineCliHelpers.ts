@@ -118,9 +118,7 @@ export function applyCLIInstallJobEventToStatus(
   const baseForMerge =
     prevStatus.active_job?.job_id === incomingJob.job_id
       ? prevStatus.active_job
-      : prevStatus.last_job?.job_id === incomingJob.job_id
-        ? prevStatus.last_job
-        : null;
+      : prevStatus.last_job;
   const mergedTerminal = mergeCLIInstallJobSnapshot(
     baseForMerge,
     incomingJob,
@@ -295,33 +293,117 @@ export function sanitizeSafeHttpsUrl(raw?: string): string | null {
   }
 }
 
-export interface BatchCLIUpdateFailure {
-  cli: string;
-  error: string;
+export type { BatchCLIUpdateState } from "../stores/cliInstallStore.js";
+
+export type ExtendedCLIInstallStrategy = "auto_package" | "auto_native" | "guided_copy";
+
+export type CLIInstallOrigin =
+  | "npm_global"
+  | "uv_tool"
+  | "native_self_update"
+  | "native_installer"
+  | "homebrew"
+  | "pinned_custom"
+  | "unknown"
+  | (string & {});
+
+/**
+ * Backward-compatible extension of `MachineCLIItemStatus` for the `auto_native`,
+ * `install_origin`, and `shadowed_warning` fields emitted by newer agents.
+ */
+export type ExtendedMachineCLIItemStatus = Omit<
+  MachineCLIItemStatus,
+  "install_strategy"
+> & {
+  install_strategy?: ExtendedCLIInstallStrategy | (string & {});
+  install_origin?: CLIInstallOrigin;
+  shadowed_warning?: string;
+};
+
+export function isAutoManagedCLIStrategy(strategy?: string): boolean {
+  return strategy === "auto_package" || strategy === "auto_native";
 }
 
-export interface BatchCLIUpdateState {
-  running: boolean;
-  queue: string[];
-  total: number;
-  currentIndex: number;
-  currentCli: string | null;
-  succeeded: string[];
-  failed: BatchCLIUpdateFailure[];
-  cancelled: boolean;
-  skippedMajorCount: number;
-  finished: boolean;
+export function getCLIInstallOrigin(
+  item: MachineCLIItemStatus | ExtendedMachineCLIItemStatus | null | undefined
+): string {
+  if (!item) return "";
+  const raw = (item as ExtendedMachineCLIItemStatus).install_origin;
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
+export function getCLIShadowedWarning(
+  item: MachineCLIItemStatus | ExtendedMachineCLIItemStatus | null | undefined
+): string {
+  if (!item) return "";
+  const raw = (item as ExtendedMachineCLIItemStatus).shadowed_warning;
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
+export type CLIOriginI18nKey =
+  | "machineConfig.cliOrigin.npm_global"
+  | "machineConfig.cliOrigin.uv_tool"
+  | "machineConfig.cliOrigin.native_self_update"
+  | "machineConfig.cliOrigin.native_installer"
+  | "machineConfig.cliOrigin.homebrew"
+  | "machineConfig.cliOrigin.pinned_custom";
+
+export function getCLIInstallOriginI18nKey(origin?: string): CLIOriginI18nKey | null {
+  switch ((origin ?? "").trim().toLowerCase()) {
+    case "npm_global":
+      return "machineConfig.cliOrigin.npm_global";
+    case "uv_tool":
+      return "machineConfig.cliOrigin.uv_tool";
+    case "native_self_update":
+      return "machineConfig.cliOrigin.native_self_update";
+    case "native_installer":
+      return "machineConfig.cliOrigin.native_installer";
+    case "homebrew":
+      return "machineConfig.cliOrigin.homebrew";
+    case "pinned_custom":
+      return "machineConfig.cliOrigin.pinned_custom";
+    default:
+      return null;
+  }
+}
+
+/**
+ * Determines whether the `install_origin` pill adds non-redundant information beyond
+ * the primary update source label (`via native updater`, `via npm`, `via uv`).
+ * Preserves `pinned_custom` alongside `auto_native`, and suppresses only exact duplicates.
+ */
+export function shouldShowCLIOriginBadge(
+  strategy?: string,
+  packageManager?: string,
+  origin?: string
+): boolean {
+  const normOrigin = (origin ?? "").trim().toLowerCase();
+  if (!getCLIInstallOriginI18nKey(normOrigin)) return false;
+  const normPm = (packageManager ?? "").trim().toLowerCase();
+  if (strategy === "auto_native" && normOrigin === "native_self_update") {
+    return false;
+  }
+  if (strategy === "auto_package" && normPm === "npm" && normOrigin === "npm_global") {
+    return false;
+  }
+  if (strategy === "auto_package" && normPm === "uv" && normOrigin === "uv_tool") {
+    return false;
+  }
+  return true;
 }
 
 /**
  * Returns true iff a CLI item is eligible for unattended batch "Update All":
- * installed, auto_package strategy, update available, and strictly patch or minor bump.
+ * installed, auto-managed (`auto_package` or `auto_native`), update available,
+ * and strictly patch or minor bump.
  * Never includes major, unknown, guided_copy (agy), or missing-prereq items.
  */
-export function isSafeAutoUpdateCLI(item: MachineCLIItemStatus): boolean {
+export function isSafeAutoUpdateCLI(
+  item: MachineCLIItemStatus | ExtendedMachineCLIItemStatus
+): boolean {
   return Boolean(
     item.installed &&
-      item.install_strategy === "auto_package" &&
+      isAutoManagedCLIStrategy(item.install_strategy) &&
       !item.install_prereq_missing &&
       item.update_available &&
       (item.update_bump_kind === "patch" || item.update_bump_kind === "minor")
