@@ -609,8 +609,10 @@ export interface CodingCliUpdateItem {
   check_status: CliUpdateCheckStatus;
   checked_at?: number;
   check_error?: string;
-  install_strategy: "auto_package" | "guided_copy";
+  install_strategy: "auto_package" | "auto_native" | "guided_copy";
   package_manager?: string;
+  install_origin?: string;
+  shadowed_warning?: string;
   install_command_preview?: string;
   guided_command?: string;
   prereq_missing?: string;

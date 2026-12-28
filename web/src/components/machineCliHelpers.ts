@@ -295,33 +295,95 @@ export function sanitizeSafeHttpsUrl(raw?: string): string | null {
   }
 }
 
-export interface BatchCLIUpdateFailure {
-  cli: string;
-  error: string;
+export type {
+  BatchCLIUpdateFailure,
+  BatchCLIUpdateState,
+} from "../stores/cliInstallStore.js";
+
+export type ExtendedCLIInstallStrategy = "auto_package" | "auto_native" | "guided_copy";
+
+export type CLIInstallOrigin =
+  | "npm"
+  | "uv"
+  | "native_installer"
+  | "homebrew"
+  | "pinned_custom"
+  | "system_package"
+  | "unknown"
+  | (string & {});
+
+/**
+ * Backward-compatible extension of `MachineCLIItemStatus` for the `auto_native`,
+ * `install_origin`, and `shadowed_warning` fields emitted by newer agents.
+ */
+export type ExtendedMachineCLIItemStatus = Omit<
+  MachineCLIItemStatus,
+  "install_strategy"
+> & {
+  install_strategy?: ExtendedCLIInstallStrategy | (string & {});
+  install_origin?: CLIInstallOrigin;
+  shadowed_warning?: string;
+};
+
+export function isAutoManagedCLIStrategy(strategy?: string): boolean {
+  return strategy === "auto_package" || strategy === "auto_native";
 }
 
-export interface BatchCLIUpdateState {
-  running: boolean;
-  queue: string[];
-  total: number;
-  currentIndex: number;
-  currentCli: string | null;
-  succeeded: string[];
-  failed: BatchCLIUpdateFailure[];
-  cancelled: boolean;
-  skippedMajorCount: number;
-  finished: boolean;
+export function getCLIInstallOrigin(
+  item: MachineCLIItemStatus | ExtendedMachineCLIItemStatus | null | undefined
+): string {
+  if (!item) return "";
+  const raw = (item as ExtendedMachineCLIItemStatus).install_origin;
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
+export function getCLIShadowedWarning(
+  item: MachineCLIItemStatus | ExtendedMachineCLIItemStatus | null | undefined
+): string {
+  if (!item) return "";
+  const raw = (item as ExtendedMachineCLIItemStatus).shadowed_warning;
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
+export type CLIOriginI18nKey =
+  | "machineConfig.cliOrigin.npm"
+  | "machineConfig.cliOrigin.uv"
+  | "machineConfig.cliOrigin.native_installer"
+  | "machineConfig.cliOrigin.homebrew"
+  | "machineConfig.cliOrigin.pinned_custom"
+  | "machineConfig.cliOrigin.system_package";
+
+export function getCLIInstallOriginI18nKey(origin?: string): CLIOriginI18nKey | null {
+  switch ((origin ?? "").trim().toLowerCase()) {
+    case "npm":
+      return "machineConfig.cliOrigin.npm";
+    case "uv":
+      return "machineConfig.cliOrigin.uv";
+    case "native_installer":
+      return "machineConfig.cliOrigin.native_installer";
+    case "homebrew":
+      return "machineConfig.cliOrigin.homebrew";
+    case "pinned_custom":
+      return "machineConfig.cliOrigin.pinned_custom";
+    case "system_package":
+      return "machineConfig.cliOrigin.system_package";
+    default:
+      return null;
+  }
 }
 
 /**
  * Returns true iff a CLI item is eligible for unattended batch "Update All":
- * installed, auto_package strategy, update available, and strictly patch or minor bump.
+ * installed, auto-managed (`auto_package` or `auto_native`), update available,
+ * and strictly patch or minor bump.
  * Never includes major, unknown, guided_copy (agy), or missing-prereq items.
  */
-export function isSafeAutoUpdateCLI(item: MachineCLIItemStatus): boolean {
+export function isSafeAutoUpdateCLI(
+  item: MachineCLIItemStatus | ExtendedMachineCLIItemStatus
+): boolean {
   return Boolean(
     item.installed &&
-      item.install_strategy === "auto_package" &&
+      isAutoManagedCLIStrategy(item.install_strategy) &&
       !item.install_prereq_missing &&
       item.update_available &&
       (item.update_bump_kind === "patch" || item.update_bump_kind === "minor")

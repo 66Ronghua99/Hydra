@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { DesktopMessages } from "../i18n/en";
-import { allCodingClisMissing, redactProxyUrlForDisplay } from "../utils/companionHelpers";
+import { allCodingClisMissing } from "../utils/companionHelpers";
 import {
   cancelCodingCliInstall,
   checkCodingCliUpdates,
@@ -11,140 +11,32 @@ import {
   type CodingCliUpdatesSnapshot,
   type EnvironmentSnapshot,
 } from "../utils/tauriApi";
+import {
+  buildFallbackCodingClisSnapshot,
+  countCompanionSkippedMajor,
+  formatCliVersionBadge,
+  formatCompanionRelativeChecked,
+  selectSafeCompanionUpdateAll,
+  type CompanionBatchUpdateState,
+  type WindowsCliInstallGuideItem,
+} from "./codingClisHelpers";
+import { CodingCliRow } from "./CodingCliRow";
+import {
+  CodingCliLogPanel,
+  CodingCliMajorConfirmModal,
+  CodingCliWindowsGuides,
+} from "./CodingCliAuxPanels";
 
-export interface WindowsCliInstallGuideItem {
-  id: string;
-  command: string;
-  requiresGitBash: boolean;
-}
-
-export interface CompanionBatchUpdateState {
-  running: boolean;
-  total: number;
-  currentIndex: number;
-  currentCli: string | null;
-  succeeded: string[];
-  failed: Array<{ cli: string; error: string }>;
-  cancelled: boolean;
-  skippedMajorCount: number;
-  finished: boolean;
-}
-
-/**
- * Strictly allows only `https://` documentation links with a valid hostname.
- * Rejects `javascript:`, `data:`, `http:`, control characters, and malformed URLs.
- */
-export function sanitizeSafeHttpsUrl(raw?: string): string | null {
-  if (!raw) return null;
-  const trimmed = raw.trim();
-  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
-  if (!/^https:\/\//i.test(trimmed)) return null;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== "https:" || !parsed.hostname) return null;
-    return trimmed;
-  } catch {
-    return null;
-  }
-}
-
-export function formatCliVersionBadge(rawVersion?: string): string {
-  const firstLine = (rawVersion ?? "").split(/\r?\n/)[0]?.trim() ?? "";
-  if (!firstLine) return "";
-  const match = firstLine.match(/\b(v?\d+\.\d+(?:\.\d+)?(?:[-+][\w.-]+)?)\b/i);
-  if (match?.[1]) {
-    const tok = match[1];
-    return /^[vV]/.test(tok) ? `v${tok.slice(1)}` : `v${tok}`;
-  }
-  return firstLine.length > 24 ? `${firstLine.slice(0, 21)}...` : firstLine;
-}
-
-/**
- * Strict filter for Companion "Update All":
- * only installed, auto_package, no missing prereq, update_available, and patch/minor bump.
- * Never includes major, unknown, agy (guided_copy), or missing-prereq items.
- */
-export function isSafeCompanionUpdateAllItem(item: CodingCliUpdateItem): boolean {
-  return Boolean(
-    item.installed &&
-      item.install_strategy === "auto_package" &&
-      !item.prereq_missing &&
-      item.update_available &&
-      (item.bump_kind === "patch" || item.bump_kind === "minor")
-  );
-}
-
-export function selectSafeCompanionUpdateAll(
-  clis: ReadonlyArray<CodingCliUpdateItem> | null | undefined
-): CodingCliUpdateItem[] {
-  if (!Array.isArray(clis)) return [];
-  return clis.filter(isSafeCompanionUpdateAllItem);
-}
-
-export function countCompanionSkippedMajor(
-  clis: ReadonlyArray<CodingCliUpdateItem> | null | undefined
-): number {
-  if (!Array.isArray(clis)) return 0;
-  return clis.filter(
-    (item) => item.installed && item.update_available && item.bump_kind === "major"
-  ).length;
-}
-
-export function formatCompanionRelativeChecked(
-  unixSec: number | undefined,
-  t: DesktopMessages,
-  nowMs: number = Date.now()
-): string {
-  if (typeof unixSec !== "number" || !Number.isFinite(unixSec) || unixSec <= 0) {
-    return "";
-  }
-  const diffSec = Math.max(0, Math.floor(nowMs / 1000) - Math.floor(unixSec));
-  if (diffSec < 60) return t.codingClis.relJustNow;
-  const mins = Math.floor(diffSec / 60);
-  if (mins < 60) return `${mins}${t.codingClis.relMinutesSuffix}`;
-  const hours = Math.floor(mins / 60);
-  if (hours < 24) return `${hours}${t.codingClis.relHoursSuffix}`;
-  return `${Math.floor(hours / 24)}${t.codingClis.relDaysSuffix}`;
-}
-
-/**
- * Builds a zero-regression fallback snapshot from legacy `EnvironmentSnapshot.coding_clis`
- * and `cli_specs` before or when `check_coding_cli_updates` IPC is unavailable.
- */
-export function buildFallbackCodingClisSnapshot(
-  snapshot: EnvironmentSnapshot
-): CodingCliUpdatesSnapshot {
-  const specById = new Map((snapshot.cli_specs ?? []).map((s) => [s.id, s]));
-  const proxyRaw = snapshot.companion_prefs?.update_proxy_url?.trim() ?? "";
-  const proxyActive = Boolean(proxyRaw);
-
-  const clis: CodingCliUpdateItem[] = (snapshot.coding_clis ?? []).map((c) => {
-    const spec = specById.get(c.id);
-    const isAgy = c.id === "agy";
-    return {
-      cli: c.id,
-      display_name: spec?.display_name || c.id,
-      installed: c.installed,
-      binary_path: c.path || undefined,
-      update_available: false,
-      bump_kind: "none",
-      check_status: isAgy ? "unsupported" : "unchecked",
-      install_strategy: "guided_copy",
-      guided_command: spec?.windows_install_command || undefined,
-    };
-  });
-
-  return {
-    platform: snapshot.platform || "unknown",
-    checked_at: 0,
-    update_available_count: 0,
-    safe_update_available_count: 0,
-    proxy_active: proxyActive,
-    proxy_summary: proxyActive ? redactProxyUrlForDisplay(proxyRaw) : undefined,
-    prereqs: {},
-    clis,
-  };
-}
+export {
+  buildFallbackCodingClisSnapshot,
+  countCompanionSkippedMajor,
+  formatCliVersionBadge,
+  formatCompanionRelativeChecked,
+  sanitizeSafeHttpsUrl,
+  selectSafeCompanionUpdateAll,
+  type CompanionBatchUpdateState,
+  type WindowsCliInstallGuideItem,
+} from "./codingClisHelpers";
 
 export interface CodingClisCardProps {
   snapshot: EnvironmentSnapshot;
@@ -172,6 +64,7 @@ export function CodingClisCard({
   const [updatesSnap, setUpdatesSnap] = useState<CodingCliUpdatesSnapshot | null>(
     initialUpdatesSnapshot
   );
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
   const [runningCli, setRunningCli] = useState<string | null>(null);
   const [runningAction, setRunningAction] = useState<"install" | "update" | null>(null);
@@ -238,11 +131,14 @@ export function CodingClisCard({
       try {
         const res = await checkCodingCliUpdates(forceRefresh);
         if (!mountedRef.current) return;
+        setLoadError(null);
         setUpdatesSnap(res);
       } catch (err) {
         if (!mountedRef.current) return;
+        const errMsg = err instanceof Error ? err.message : String(err);
+        setLoadError(errMsg);
         if (!silent) {
-          onBanner("error", String(err));
+          onBanner("error", errMsg);
         }
       } finally {
         if (mountedRef.current) {
@@ -253,7 +149,8 @@ export function CodingClisCard({
     [onBanner]
   );
 
-  // Auto-load cached 24h update status on mount (silent fallback on legacy backend)
+  // Auto-load cached 24h update status on mount; surface errors inline with retry
+  // rather than silently degrading every CLI to guided_copy.
   useEffect(() => {
     if (initialProvidedRef.current) return;
     initialProvidedRef.current = true;
@@ -316,6 +213,7 @@ export function CodingClisCard({
         exit_code: res.exit_code,
       });
       if (res.snapshot) {
+        setLoadError(null);
         setUpdatesSnap(res.snapshot);
       } else if (res.ok) {
         await fetchUpdates(false, true);
@@ -327,7 +225,7 @@ export function CodingClisCard({
       }
     } catch (err) {
       if (!mountedRef.current) return;
-      const msg = String(err);
+      const msg = err instanceof Error ? err.message : String(err);
       setProgressEvent((prev) => ({
         cli: item.cli,
         action,
@@ -421,6 +319,7 @@ export function CodingClisCard({
           exit_code: res.exit_code,
         });
         if (res.snapshot) {
+          setLoadError(null);
           setUpdatesSnap(res.snapshot);
         }
         if (res.status === "canceled" || batchCancelRef.current) {
@@ -571,6 +470,28 @@ export function CodingClisCard({
         </div>
       </div>
 
+      {/* Inline retryable error bar when agent-server cli-admin probe fails */}
+      {loadError && (
+        <div
+          className="alert alert-danger coding-clis-batch-bar"
+          role="alert"
+          data-testid="companion-cli-load-error"
+        >
+          <span>
+            <strong>{t.codingClis.loadErrorPrefix}</strong> {loadError}
+          </span>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={checking || isBusy}
+            onClick={() => void fetchUpdates(true, false)}
+            data-testid="companion-cli-load-retry-btn"
+          >
+            {t.codingClis.retryBtn}
+          </button>
+        </div>
+      )}
+
       {/* Prerequisite tools summary strip (when reported by backend) */}
       {prereqKeys.length > 0 && (
         <div className="coding-clis-prereqs" data-testid="companion-cli-prereqs">
@@ -643,234 +564,33 @@ export function CodingClisCard({
 
       {/* CLI Rows */}
       <ul className="check-list coding-clis-rows" data-testid="coding-clis-list">
-        {activeSnap.clis.map((item) => {
-          const curVer = formatCliVersionBadge(item.version);
-          const latestVer = formatCliVersionBadge(item.latest_version);
-          const hasUpdate = Boolean(item.installed && item.update_available && latestVer);
-          const isMajor = hasUpdate && item.bump_kind === "major";
-          const isThisRunning = runningCli === item.cli;
-          const canAutoPackage =
-            item.install_strategy === "auto_package" && !item.prereq_missing;
-          const isAgyManaged =
-            item.cli === "agy" &&
-            item.install_strategy === "guided_copy" &&
-            item.check_status === "unsupported";
-          const safeDocsUrl = sanitizeSafeHttpsUrl(item.docs_url);
-          const safePrereqDocsUrl = sanitizeSafeHttpsUrl(item.prereq_docs_url);
-
-          return (
-            <li
-              key={item.cli}
-              className="coding-cli-row"
-              data-testid={`companion-cli-row-${item.cli}`}
-            >
-              <div className="coding-cli-row-main">
-                <div className="coding-cli-row-left">
-                  <code>{item.cli}</code>
-                  <span
-                    className={`pill ${item.installed ? "pill-ok" : "pill-neutral"}`}
-                    data-testid={`cli-pill-${item.cli}`}
-                  >
-                    {item.installed ? t.status.installed : t.status.optionalNotInstalled}
-                  </span>
-
-                  {hasUpdate ? (
-                    <span
-                      className={`pill ${isMajor ? "pill-warn" : "pill-info"}`}
-                      data-testid={`companion-cli-update-badge-${item.cli}`}
-                    >
-                      {curVer || item.version} → {latestVer}
-                    </span>
-                  ) : curVer ? (
-                    <span
-                      className="pill pill-neutral"
-                      data-testid={`companion-cli-version-${item.cli}`}
-                    >
-                      {curVer}
-                    </span>
-                  ) : null}
-
-                  {isMajor && (
-                    <span
-                      className="pill pill-warn"
-                      data-testid={`companion-cli-major-badge-${item.cli}`}
-                    >
-                      {t.codingClis.majorBadge}
-                    </span>
-                  )}
-
-                  {isAgyManaged && (
-                    <span
-                      className="muted coding-cli-managed-note"
-                      data-testid="companion-cli-managed-agy"
-                    >
-                      {t.codingClis.managedExternally}
-                    </span>
-                  )}
-                </div>
-
-                <div className="coding-cli-row-actions">
-                  {canAutoPackage && (
-                    <button
-                      type="button"
-                      className={`btn ${
-                        hasUpdate && !isMajor ? "btn-primary" : "btn-secondary"
-                      }`}
-                      disabled={isBusy || checking}
-                      onClick={() => handleCliActionClick(item)}
-                      data-testid={`companion-cli-action-btn-${item.cli}`}
-                    >
-                      {isThisRunning
-                        ? runningAction === "update"
-                          ? t.codingClis.updatingBtn
-                          : t.codingClis.installingBtn
-                        : item.installed
-                          ? t.codingClis.updateBtn
-                          : t.codingClis.installBtn}
-                    </button>
-                  )}
-
-                  {!canAutoPackage && item.guided_command && (
-                    <button
-                      type="button"
-                      className="btn btn-secondary"
-                      onClick={() =>
-                        void handleCopyText(`guided-${item.cli}`, item.guided_command!)
-                      }
-                      data-testid={`companion-cli-copy-btn-${item.cli}`}
-                    >
-                      {copiedKey === `guided-${item.cli}`
-                        ? t.copied
-                        : t.codingClis.copyCommandBtn}
-                    </button>
-                  )}
-
-                  {!canAutoPackage && (
-                    <button
-                      type="button"
-                      className="btn btn-secondary"
-                      disabled={checking || isBusy}
-                      onClick={() => void fetchUpdates(true, false)}
-                      data-testid={`companion-cli-redetect-btn-${item.cli}`}
-                    >
-                      {t.codingClis.redetectBtn}
-                    </button>
-                  )}
-
-                  {safeDocsUrl && (
-                    <a
-                      href={safeDocsUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="coding-cli-doc-link"
-                      data-testid={`companion-cli-docs-${item.cli}`}
-                    >
-                      {t.codingClis.docsLink}
-                    </a>
-                  )}
-                </div>
-              </div>
-
-              {item.prereq_missing && (
-                <div
-                  className="coding-cli-prereq-note"
-                  data-testid={`companion-cli-prereq-missing-${item.cli}`}
-                >
-                  <span>
-                    {item.prereq_missing === "node20"
-                      ? t.codingClis.prereqMissingNode20
-                      : item.prereq_hint ||
-                        `${t.codingClis.prereqMissingFallback} ${item.prereq_missing}`}
-                  </span>
-                  {safePrereqDocsUrl && (
-                    <a
-                      href={safePrereqDocsUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="coding-cli-doc-link"
-                      data-testid={`companion-cli-prereq-docs-${item.cli}`}
-                    >
-                      {t.codingClis.installGuideLink}
-                    </a>
-                  )}
-                </div>
-              )}
-
-              {!canAutoPackage && item.guided_command && (
-                <code className="coding-cli-guided-cmd">{item.guided_command}</code>
-              )}
-            </li>
-          );
-        })}
+        {activeSnap.clis.map((item) => (
+          <CodingCliRow
+            key={item.cli}
+            item={item}
+            t={t}
+            isBusy={isBusy}
+            checking={checking}
+            isThisRunning={runningCli === item.cli}
+            runningAction={runningAction}
+            copiedKey={copiedKey}
+            onActionClick={handleCliActionClick}
+            onCopyText={(key, text) => void handleCopyText(key, text)}
+            onRedetect={() => void fetchUpdates(true, false)}
+          />
+        ))}
       </ul>
 
       {/* Collapsible Live Install / Update Log Panel */}
       {progressEvent && (
-        <div className="coding-cli-log-panel" data-testid="companion-cli-log-panel">
-          <div className="coding-cli-log-header">
-            <button
-              type="button"
-              className="coding-cli-log-toggle"
-              aria-expanded={logExpanded}
-              onClick={() => setLogExpanded((v) => !v)}
-              data-testid="companion-cli-log-toggle"
-            >
-              <span>{logExpanded ? "▾" : "▸"}</span>
-              <span>
-                {t.codingClis.logToggleLabel}: <code>{progressEvent.cli}</code>
-              </span>
-              <span
-                className={`pill ${
-                  progressEvent.status === "succeeded"
-                    ? "pill-ok"
-                    : progressEvent.status === "failed"
-                      ? "pill-warn"
-                      : progressEvent.status === "running"
-                        ? "pill-info"
-                        : "pill-neutral"
-                }`}
-                data-testid="companion-cli-log-status"
-              >
-                {progressEvent.status === "running"
-                  ? t.codingClis.logRunningStatus
-                  : progressEvent.status === "succeeded"
-                    ? t.codingClis.logSucceededStatus
-                    : progressEvent.status === "canceled"
-                      ? t.codingClis.logCanceledStatus
-                      : t.codingClis.logFailedStatus}
-              </span>
-            </button>
-
-            {progressEvent.status === "running" && (
-              <button
-                type="button"
-                className="btn btn-secondary"
-                disabled={cancelling}
-                onClick={() => void handleCancelRunning()}
-                data-testid="companion-cli-log-cancel-btn"
-              >
-                {cancelling ? t.codingClis.batchCancellingBtn : t.codingClis.batchCancelBtn}
-              </button>
-            )}
-          </div>
-
-          {logExpanded && (
-            <div className="coding-cli-log-body">
-              <pre className="coding-cli-log-pre" data-testid="companion-cli-log-output">
-                {progressEvent.log_tail?.trim()
-                  ? progressEvent.log_tail
-                  : progressEvent.status === "running"
-                    ? t.codingClis.logWaitingPlaceholder
-                    : t.codingClis.logEmptyPlaceholder}
-              </pre>
-              {progressEvent.error && (
-                <div className="alert alert-danger" style={{ marginTop: 6, marginBottom: 0 }}>
-                  {progressEvent.error}
-                </div>
-              )}
-            </div>
-          )}
-        </div>
+        <CodingCliLogPanel
+          progressEvent={progressEvent}
+          logExpanded={logExpanded}
+          cancelling={cancelling}
+          t={t}
+          onToggleExpanded={() => setLogExpanded((v) => !v)}
+          onCancel={() => void handleCancelRunning()}
+        />
       )}
 
       {allCodingClisMissing(snapshot) && (
@@ -880,94 +600,26 @@ export function CodingClisCard({
       )}
 
       {isManaged && (
-        <details
-          className="advanced-details"
-          style={{ marginTop: 10 }}
-          data-testid="windows-cli-install-guides"
-        >
-          <summary>{t.dashboard.windowsCliInstallTitle}</summary>
-          <div className="cli-guide-list">
-            {windowsInstallGuides.map((guide) => (
-              <div key={guide.id} className="cmd-box" style={{ margin: 0 }}>
-                <div className="cmd-row">
-                  <span>
-                    <strong>{guide.id}:</strong> <code>{guide.command}</code>
-                  </span>
-                  <button
-                    type="button"
-                    className="btn btn-secondary"
-                    onClick={() => void handleCopyText(`cli-${guide.id}`, guide.command)}
-                  >
-                    {copiedKey === `cli-${guide.id}` ? t.copied : t.copy}
-                  </button>
-                </div>
-                {guide.requiresGitBash && (
-                  <p className="muted" style={{ marginTop: 4, marginBottom: 0 }}>
-                    {t.dashboard.kimiGitBashHint}
-                  </p>
-                )}
-              </div>
-            ))}
-          </div>
-        </details>
+        <CodingCliWindowsGuides
+          guides={windowsInstallGuides}
+          copiedKey={copiedKey}
+          t={t}
+          onCopyText={(key, text) => void handleCopyText(key, text)}
+        />
       )}
 
       {/* Major Version Update Confirmation Modal */}
       {confirmMajorItem && (
-        <div
-          className="modal-backdrop"
-          data-testid="companion-cli-major-backdrop"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setConfirmMajorItem(null);
+        <CodingCliMajorConfirmModal
+          item={confirmMajorItem}
+          t={t}
+          onCancel={() => setConfirmMajorItem(null)}
+          onConfirm={() => {
+            const target = confirmMajorItem;
+            setConfirmMajorItem(null);
+            void runSingleCliAction(target, "update");
           }}
-        >
-          <div
-            className="modal-sheet"
-            role="alertdialog"
-            aria-modal="true"
-            data-testid="companion-cli-major-confirm"
-          >
-            <div className="modal-header">
-              <strong>
-                {t.codingClis.majorConfirmTitle}: {confirmMajorItem.display_name}
-              </strong>
-              <span className="pill pill-warn">{t.codingClis.majorBadge}</span>
-            </div>
-            <p className="muted" style={{ marginTop: 8 }}>
-              {t.codingClis.majorConfirmDescPrefix} <strong>{confirmMajorItem.display_name}</strong>{" "}
-              {t.codingClis.majorConfirmDescMiddle}{" "}
-              <code>{formatCliVersionBadge(confirmMajorItem.version) || confirmMajorItem.version}</code>{" "}
-              {t.codingClis.majorConfirmDescTo}{" "}
-              <code>
-                {formatCliVersionBadge(confirmMajorItem.latest_version) ||
-                  confirmMajorItem.latest_version}
-              </code>
-              {t.codingClis.majorConfirmDescSuffix}
-            </p>
-            <div className="modal-actions">
-              <button
-                type="button"
-                className="btn btn-secondary"
-                onClick={() => setConfirmMajorItem(null)}
-                data-testid="companion-cli-major-cancel-btn"
-              >
-                {t.codingClis.majorCancelBtn}
-              </button>
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => {
-                  const target = confirmMajorItem;
-                  setConfirmMajorItem(null);
-                  void runSingleCliAction(target, "update");
-                }}
-                data-testid="companion-cli-major-confirm-btn"
-              >
-                {t.codingClis.majorConfirmBtn}
-              </button>
-            </div>
-          </div>
-        </div>
+        />
       )}
     </section>
   );

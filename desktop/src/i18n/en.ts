@@ -514,6 +514,17 @@ export const en = {
       "? Major releases may introduce breaking CLI flag or protocol changes. Active sessions are not interrupted.",
     majorConfirmBtn: "Confirm Major Update",
     majorCancelBtn: "Cancel",
+    loadErrorPrefix: "Failed to check Coding CLI status:",
+    retryBtn: "Retry",
+    viaNativeUpdater: "via native updater",
+    viaPkgMgrPrefix: "via",
+    originNpm: "npm",
+    originUv: "uv",
+    originNativeInstaller: "Native installer",
+    originHomebrew: "Homebrew",
+    originPinnedCustom: "Pinned path",
+    originSystemPackage: "System package",
+    shadowedWarningLabel: "PATH warning:",
   },
 };
 

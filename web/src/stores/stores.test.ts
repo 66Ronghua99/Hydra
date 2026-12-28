@@ -10,6 +10,7 @@ import {
   startFleetSyncSession,
 } from "../hooks/useFleetSync.js";
 import { executeSessionTeardown, useAuthVaultStore } from "./authVaultStore.js";
+import { useCliInstallStore } from "./cliInstallStore.js";
 import { useFleetStore } from "./fleetStore.js";
 import { useNavigationStore } from "./navigationStore.js";
 import { useNotificationsStore } from "./notificationsStore.js";
@@ -130,6 +131,30 @@ describe("Headless Zustand stores (R2.3a)", () => {
       appliedEpochCount: 0,
       historyExpanded: false,
     });
+    useCliInstallStore.getState().setCliStatus("m1", {
+      machine_id: "m1",
+      os: "darwin",
+      arch: "arm64",
+      prereqs: {
+        npm: { available: true },
+        uv: { available: false },
+      },
+      proxy: { mode: "direct" },
+      clis: [],
+      checked_at: 1000,
+    });
+    useCliInstallStore.getState().setBatchUpdate("m1", {
+      running: false,
+      queue: ["codex"],
+      total: 1,
+      currentIndex: 1,
+      currentCli: null,
+      succeeded: ["codex"],
+      failed: [],
+      cancelled: false,
+      skippedMajorCount: 0,
+      finished: true,
+    });
 
     const resetTasks = vi.fn();
     useNotificationsStore.getState().registerHandlers({ resetTasks });
@@ -153,9 +178,11 @@ describe("Headless Zustand stores (R2.3a)", () => {
     expect(fileBlobCache.fileCacheSize).toBe(0);
     expect(sessionMessagesCache.sessionCacheSize).toBe(0);
     expect(workroomCache.workroomCacheSize).toBe(0);
+    expect(useCliInstallStore.getState().byMachine).toEqual({});
     expect(resetTasks).toHaveBeenCalledTimes(2);
-    // Client Key Hygiene: signing keys are NEVER persisted in Zustand or localStorage.
+    // Client Key Hygiene: signing keys & CLI state are NEVER persisted in Zustand or localStorage.
     expect("persist" in useAuthVaultStore).toBe(false);
+    expect("persist" in useCliInstallStore).toBe(false);
   });
 
   it("skips 30s unconditional fleet poll while WebSocket is healthy, and falls back when disconnected or at 5m safety net", async () => {

@@ -16,6 +16,7 @@ import {
   type WireFrame,
 } from "@hydra/protocol";
 import { I18nProvider } from "../i18n/index.js";
+import { useCliInstallStore } from "../stores/cliInstallStore.js";
 import {
   applyCLIInstallJobEventToStatus,
   computeRelativeUpdateCheckPart,
@@ -23,7 +24,9 @@ import {
   countSkippedMajorUpdates,
   countUpdateAvailableCLIs,
   selectSafeUpdateAllCLIs,
+  type ExtendedMachineCLIItemStatus,
 } from "./machineCliHelpers.js";
+import { useMachineCLIInstall } from "./useMachineCLIInstall.js";
 import { MachineSkillsSection } from "./MachineSkillsSection.js";
 import {
   BatchCLIUpdateBanner,
@@ -156,7 +159,9 @@ function resetHarness() {
 }
 
 afterEach(() => {
+  vi.useRealTimers();
   resetHarness();
+  useCliInstallStore.getState().resetAll();
 });
 
 async function flushMicrotasks(ticks = 10): Promise<void> {
@@ -738,5 +743,382 @@ describe("PR 2 Interactive Orchestration — Major Confirm, Serial Update All, C
     await flushMicrotasks();
     tree = renderUnlocked();
     expect(tree).toBeNull();
+  });
+
+  it("renders last_job async failure with explicit error alert and tail log, and supports active_job cancel in CodingCLIsUpdateCard", async () => {
+    const cancelledIds: string[] = [];
+    const client = {
+      rpc: vi.fn().mockImplementation(async (_m: string, action: string, payload: unknown) => {
+        if (action === ActionCancelMachineCLIInstall) {
+          const inner = (payload as { signed_payload: { job_id?: string } }).signed_payload;
+          cancelledIds.push(inner.job_id ?? "");
+          return {
+            type: "rpc_response",
+            payload: {
+              job: {
+                job_id: inner.job_id ?? "job-running-1",
+                machine_id: "m-1",
+                cli: "claude",
+                action: "update",
+                status: "cancelled",
+                used_proxy: false,
+                started_at: 200,
+                updated_at: 210,
+              },
+            },
+          };
+        }
+        return { type: "rpc_response", payload: {} };
+      }),
+      subscribeEvent: vi.fn().mockReturnValue(() => {}),
+    } as unknown as HydraClient;
+
+    // 1. Failed last_job must stay visible even when no updates are listed (never masked by Up to Date)
+    const failedStatus: GetMachineCLIStatusResponse = {
+      ...sampleCliStatus,
+      clis: sampleClis.map((c) => ({ ...c, update_available: false, update_bump_kind: "none" })),
+      update_available_count: 0,
+      safe_update_available_count: 0,
+      last_job: {
+        job_id: "job-fail-42",
+        machine_id: "m-1",
+        cli: "codex",
+        action: "update",
+        status: "failed",
+        used_proxy: false,
+        started_at: 100,
+        updated_at: 115,
+        error: "EACCES: permission denied, mkdir '/usr/local/lib/node_modules'",
+        log_tail: "npm ERR! code EACCES\nnpm ERR! syscall mkdir",
+      },
+    };
+
+    const failedHtml = renderToStaticMarkup(
+      <I18nProvider initialLocale="en">
+        <CodingCLIsUpdateCard
+          client={client}
+          vault={makeStubVault()}
+          machine={machineA}
+          onRequestUnlock={vi.fn()}
+          initialCliStatus={failedStatus}
+        />
+      </I18nProvider>
+    );
+    expect(failedHtml).toContain('data-testid="sys-updates-cli-job-panel"');
+    expect(failedHtml).toContain('data-testid="sys-updates-cli-job-status"');
+    expect(failedHtml).toContain('data-testid="sys-updates-cli-job-error"');
+    expect(failedHtml).toContain("EACCES: permission denied");
+    expect(failedHtml).toContain('data-testid="sys-updates-cli-job-log"');
+    expect(failedHtml).toContain("npm ERR! code EACCES");
+    expect(failedHtml).not.toContain('data-testid="sys-updates-cli-up-to-date"');
+
+    // 2. Running active_job renders Cancel button and dispatches signed cancel RPC
+    const runningStatus: GetMachineCLIStatusResponse = {
+      ...sampleCliStatus,
+      active_job: {
+        job_id: "job-running-1",
+        machine_id: "m-1",
+        cli: "claude",
+        action: "update",
+        status: "running",
+        used_proxy: false,
+        started_at: 200,
+        updated_at: 205,
+        log_tail: "Downloading native updater...",
+      },
+    };
+    const tree = renderWithHarness(() =>
+      CodingCLIsUpdateCard({
+        client,
+        vault: makeStubVault(true),
+        machine: machineA,
+        onRequestUnlock: vi.fn(),
+        initialCliStatus: runningStatus,
+        singlePollIntervalMs: 60_000,
+      })
+    );
+    const cancelBtn = findElements(
+      tree,
+      (el) => el.props["data-testid"] === "sys-updates-cli-job-cancel-btn"
+    )[0]!;
+    await (cancelBtn.props.onClick as () => Promise<void>)();
+    await flushMicrotasks();
+    expect(cancelledIds).toEqual(["job-running-1"]);
+  });
+
+  it("supports auto_native in Update All and renders install_origin & shadowed_warning in EN and zh-CN", () => {
+    const extendedClis: ExtendedMachineCLIItemStatus[] = [
+      {
+        cli: "claude",
+        enabled: true,
+        installed: true,
+        version: "2.1.0",
+        latest_version: "2.1.4",
+        update_available: true,
+        update_bump_kind: "patch",
+        update_check_status: "ok",
+        install_strategy: "auto_native",
+        install_origin: "native_installer",
+        shadowed_warning: "Another claude binary in /opt/homebrew/bin/claude shadows ~/.local/bin/claude",
+      },
+      {
+        cli: "codex",
+        enabled: true,
+        installed: true,
+        version: "0.42.0",
+        latest_version: "0.43.0",
+        update_available: true,
+        update_bump_kind: "minor",
+        update_check_status: "ok",
+        install_strategy: "guided_copy",
+        install_origin: "homebrew",
+        guided_command: "brew upgrade codex",
+      },
+    ];
+    const safe = selectSafeUpdateAllCLIs(extendedClis as MachineCLIItemStatus[]);
+    expect(safe.map((c) => c.cli)).toEqual(["claude"]);
+
+    const extStatus: GetMachineCLIStatusResponse = {
+      ...sampleCliStatus,
+      clis: extendedClis as MachineCLIItemStatus[],
+      update_available_count: 2,
+      safe_update_available_count: 1,
+    };
+    const client = {
+      rpc: vi.fn().mockResolvedValue({ type: "rpc_response", payload: {} }),
+      subscribeEvent: vi.fn().mockReturnValue(() => {}),
+    } as unknown as HydraClient;
+
+    const cardZhHtml = renderToStaticMarkup(
+      <I18nProvider initialLocale="zh-CN">
+        <CodingCLIsUpdateCard
+          client={client}
+          vault={makeStubVault()}
+          machine={machineA}
+          onRequestUnlock={vi.fn()}
+          initialCliStatus={extStatus}
+        />
+      </I18nProvider>
+    );
+    expect(cardZhHtml).toContain('data-testid="sys-updates-cli-update-btn-claude"');
+    expect(cardZhHtml).toContain('data-testid="sys-updates-cli-source-claude"');
+    expect(cardZhHtml).toContain("通过内置更新器");
+    expect(cardZhHtml).toContain('data-testid="sys-updates-cli-shadowed-claude"');
+    expect(cardZhHtml).toContain("PATH 冲突提示：");
+    expect(cardZhHtml).toContain('data-testid="sys-updates-cli-origin-codex"');
+    expect(cardZhHtml).toContain("Homebrew");
+    expect(cardZhHtml).not.toContain("machineConfig.");
+    expect(cardZhHtml).not.toContain("updates.codingClis.");
+
+    const skillsEnHtml = renderToStaticMarkup(
+      <I18nProvider initialLocale="en">
+        <MachineSkillsSection
+          client={client}
+          vault={makeStubVault()}
+          machine={machineA}
+          machines={[machineA]}
+          onToggleMode={vi.fn()}
+          onRequestUnlock={vi.fn()}
+          initialSubTab="clis"
+          initialMachineConfig={sampleConfig}
+          initialBinaryDiscovery={[]}
+          initialCliStatus={extStatus}
+        />
+      </I18nProvider>
+    );
+    expect(skillsEnHtml).toContain('data-testid="cli-install-btn-claude"');
+    expect(skillsEnHtml).toContain('data-testid="cli-install-source-claude"');
+    expect(skillsEnHtml).toContain("via native updater");
+    expect(skillsEnHtml).toContain('data-testid="cli-shadowed-warning-claude"');
+    expect(skillsEnHtml).toContain("PATH warning:");
+    expect(skillsEnHtml).toContain('data-testid="cli-install-origin-codex"');
+    expect(skillsEnHtml).toContain("Homebrew");
+    expect(skillsEnHtml).not.toContain("machineConfig.");
+  });
+
+  it("polls single-CLI install status when WS events are dropped, converges to terminal failed state, and clears timer", async () => {
+    vi.useFakeTimers();
+    let pollCalls = 0;
+    const rpc = vi.fn().mockImplementation(async (_m: string, action: string) => {
+      if (action === ActionInstallMachineCLI) {
+        return {
+          type: "rpc_response",
+          payload: {
+            job: {
+              job_id: "job-single-poll-1",
+              machine_id: "m-1",
+              cli: "codex",
+              action: "update",
+              status: "running",
+              used_proxy: false,
+              started_at: 500,
+              updated_at: 500,
+              log_tail: "Starting update...",
+            },
+          },
+        };
+      }
+      if (action === ActionGetMachineCLIStatus) {
+        pollCalls += 1;
+        if (pollCalls === 1) {
+          return {
+            type: "rpc_response",
+            payload: {
+              ...sampleCliStatus,
+              active_job: {
+                job_id: "job-single-poll-1",
+                machine_id: "m-1",
+                cli: "codex",
+                action: "update",
+                status: "running",
+                used_proxy: false,
+                started_at: 500,
+                updated_at: 505,
+                log_tail: "Starting update...\nFetching tarball...",
+              },
+            },
+          };
+        }
+        return {
+          type: "rpc_response",
+          payload: {
+            ...sampleCliStatus,
+            active_job: undefined,
+            last_job: {
+              job_id: "job-single-poll-1",
+              machine_id: "m-1",
+              cli: "codex",
+              action: "update",
+              status: "failed",
+              used_proxy: false,
+              started_at: 500,
+              updated_at: 510,
+              error: "exit status 1: network unreachable",
+              log_tail: "Starting update...\nFetching tarball...\nERR network unreachable",
+            },
+          },
+        };
+      }
+      return { type: "rpc_response", payload: {} };
+    });
+
+    const client = {
+      rpc,
+      // Intentionally emits zero WS events
+      subscribeEvent: vi.fn().mockReturnValue(() => {}),
+    } as unknown as HydraClient;
+
+    const renderHook = () =>
+      renderWithHarness(() =>
+        useMachineCLIInstall({
+          client,
+          vault: makeStubVault(true),
+          machine: machineA,
+          onRequestUnlock: vi.fn(),
+          initialCliStatus: sampleCliStatus,
+          skipInitialFetch: true,
+          singlePollIntervalMs: 1500,
+        })
+      );
+
+    let hook = renderHook();
+    await hook.handleStartCLIInstall("codex", "update");
+    await flushMicrotasks();
+    hook = renderHook();
+    expect(hook.cliStatus?.active_job?.job_id).toBe("job-single-poll-1");
+    expect(pollCalls).toBe(0);
+
+    // Tick 1: still running with appended log
+    vi.advanceTimersByTime(1500);
+    await flushMicrotasks();
+    hook = renderHook();
+    expect(pollCalls).toBe(1);
+    expect(hook.cliStatus?.active_job?.log_tail).toContain("Fetching tarball...");
+
+    // Tick 2: converges to terminal failed state and stops polling
+    vi.advanceTimersByTime(1500);
+    await flushMicrotasks();
+    hook = renderHook();
+    expect(pollCalls).toBe(2);
+    expect(hook.cliStatus?.active_job).toBeUndefined();
+    expect(hook.cliStatus?.last_job?.status).toBe("failed");
+    expect(hook.cliStatus?.last_job?.error).toContain("network unreachable");
+
+    // Further timer ticks must NOT fire extra RPC polls
+    vi.advanceTimersByTime(6000);
+    await flushMicrotasks();
+    expect(pollCalls).toBe(2);
+  });
+
+  it("synchronizes CLI status and active/last jobs across Settings views via shared Zustand cliInstallStore", async () => {
+    const client = {
+      rpc: vi.fn().mockImplementation(async (_m: string, action: string) => {
+        if (action === ActionInstallMachineCLI) {
+          return {
+            type: "rpc_response",
+            payload: {
+              job: {
+                job_id: "job-shared-1",
+                machine_id: "m-1",
+                cli: "codex",
+                action: "update",
+                status: "running",
+                used_proxy: false,
+                started_at: 700,
+                updated_at: 700,
+                log_tail: "Shared install started",
+              },
+            },
+          };
+        }
+        return { type: "rpc_response", payload: sampleCliStatus };
+      }),
+      subscribeEvent: vi.fn().mockReturnValue(() => {}),
+    } as unknown as HydraClient;
+
+    // Mount two independent views/hooks for the same machine m-1 (simulating Machine & Skills + System Updates)
+    const renderBoth = () =>
+      renderWithHarness(() => {
+        const machineSkillsHook = useMachineCLIInstall({
+          client,
+          vault: makeStubVault(true),
+          machine: machineA,
+          onRequestUnlock: vi.fn(),
+          initialCliStatus: sampleCliStatus,
+          skipInitialFetch: true,
+          singlePollIntervalMs: 60_000,
+        });
+        const systemUpdatesHook = useMachineCLIInstall({
+          client,
+          vault: makeStubVault(true),
+          machine: machineA,
+          onRequestUnlock: vi.fn(),
+          skipInitialFetch: true,
+          singlePollIntervalMs: 60_000,
+        });
+        const otherMachineHook = useMachineCLIInstall({
+          client,
+          vault: makeStubVault(true),
+          machine: machineB,
+          onRequestUnlock: vi.fn(),
+          skipInitialFetch: true,
+          singlePollIntervalMs: 60_000,
+        });
+        return { machineSkillsHook, systemUpdatesHook, otherMachineHook };
+      });
+
+    // Mount effects write initialCliStatus into cliInstallStore; commit next render so sibling hook reflects it
+    let views = renderBoth();
+    views = renderBoth();
+    expect(views.systemUpdatesHook.cliStatus?.machine_id).toBe("m-1");
+    expect(views.otherMachineHook.cliStatus).toBeNull();
+
+    // Start update in Machine & Skills -> System Updates immediately reflects active_job, while m-2 remains isolated
+    await views.machineSkillsHook.handleStartCLIInstall("codex", "update");
+    await flushMicrotasks();
+    views = renderBoth();
+    expect(views.machineSkillsHook.cliStatus?.active_job?.job_id).toBe("job-shared-1");
+    expect(views.systemUpdatesHook.cliStatus?.active_job?.job_id).toBe("job-shared-1");
+    expect(views.otherMachineHook.cliStatus).toBeNull();
   });
 });
