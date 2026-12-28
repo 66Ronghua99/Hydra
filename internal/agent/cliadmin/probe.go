@@ -40,6 +40,17 @@ func (m *CLIInstallManager) probeAll(ctx context.Context, now time.Time) *cached
 		}
 	}
 
+	// Discover node once up front so every --version probe reuses its bin dir
+	// without repeatedly scanning PATH.
+	nodeDir := ""
+	if nodeBin, ok := m.discoverPrereqFn("node", config.DiscoverPrereqOptions{
+		GOOS:     m.goos,
+		HomeDir:  m.homeDir,
+		FSPolicy: policy,
+	}); ok && strings.TrimSpace(nodeBin) != "" {
+		nodeDir = filepath.Dir(nodeBin)
+	}
+
 	for _, tool := range prereqNames {
 		tool := tool
 		wg.Add(1)
@@ -54,7 +65,7 @@ func (m *CLIInstallManager) probeAll(ctx context.Context, now time.Time) *cached
 			if ok {
 				st.Path = binPath
 				if acquireProbeSlot() {
-					st.Version = m.probeBinaryVersion(ctx, binPath)
+					st.Version = m.probeBinaryVersionWithDirs(ctx, binPath, nodeDir)
 					<-probeSem
 				}
 			}
@@ -100,7 +111,7 @@ func (m *CLIInstallManager) probeAll(ctx context.Context, now time.Time) *cached
 					return
 				}
 				defer func() { <-probeSem }()
-				cliProbes[i].version = m.probeBinaryVersion(ctx, resolvedPath)
+				cliProbes[i].version = m.probeBinaryVersionWithDirs(ctx, resolvedPath, nodeDir)
 			}()
 		}
 	}
@@ -185,9 +196,25 @@ func resolveBestCLIPath(disc protocol.CLIBinaryDiscoveryItem) (resolvedPath stri
 }
 
 func (m *CLIInstallManager) probeBinaryVersion(ctx context.Context, binPath string) string {
+	nodeDir := ""
+	if m.probeBinaryVersionFn == nil {
+		if nodeBin, ok := m.discoverPrereqFn("node", config.DiscoverPrereqOptions{
+			GOOS:     m.goos,
+			HomeDir:  m.homeDir,
+			FSPolicy: m.fsPolicy(),
+		}); ok && strings.TrimSpace(nodeBin) != "" {
+			nodeDir = filepath.Dir(nodeBin)
+		}
+	}
+	return m.probeBinaryVersionWithDirs(ctx, binPath, nodeDir)
+}
+
+func (m *CLIInstallManager) probeBinaryVersionWithDirs(ctx context.Context, binPath string, extraDirs ...string) string {
 	probeFn := m.probeBinaryVersionFn
 	if probeFn == nil {
-		probeFn = m.probeBinaryVersionWithErr
+		probeFn = func(pCtx context.Context, pBin string) (string, error) {
+			return m.probeBinaryVersionWithErrDirs(pCtx, pBin, extraDirs...)
+		}
 	}
 	ver, err := probeFn(ctx, binPath)
 	if err != nil && errors.Is(err, context.DeadlineExceeded) && (ctx == nil || ctx.Err() == nil) {
@@ -201,6 +228,18 @@ func (m *CLIInstallManager) probeBinaryVersion(ctx context.Context, binPath stri
 }
 
 func (m *CLIInstallManager) probeBinaryVersionWithErr(ctx context.Context, binPath string) (string, error) {
+	nodeDir := ""
+	if nodeBin, ok := m.discoverPrereqFn("node", config.DiscoverPrereqOptions{
+		GOOS:     m.goos,
+		HomeDir:  m.homeDir,
+		FSPolicy: m.fsPolicy(),
+	}); ok && strings.TrimSpace(nodeBin) != "" {
+		nodeDir = filepath.Dir(nodeBin)
+	}
+	return m.probeBinaryVersionWithErrDirs(ctx, binPath, nodeDir)
+}
+
+func (m *CLIInstallManager) probeBinaryVersionWithErrDirs(ctx context.Context, binPath string, extraDirs ...string) (string, error) {
 	if strings.TrimSpace(binPath) == "" {
 		return "", nil
 	}
@@ -212,15 +251,8 @@ func (m *CLIInstallManager) probeBinaryVersionWithErr(ctx context.Context, binPa
 		return "", fmt.Errorf("prepare: %w", err)
 	}
 	cmd.Stdin = nil
-	extraDirs := []string{filepath.Dir(binPath)}
-	if nodeBin, ok := m.discoverPrereqFn("node", config.DiscoverPrereqOptions{
-		GOOS:     m.goos,
-		HomeDir:  m.homeDir,
-		FSPolicy: m.fsPolicy(),
-	}); ok && strings.TrimSpace(nodeBin) != "" {
-		extraDirs = append(extraDirs, filepath.Dir(nodeBin))
-	}
-	cmd.Env = prependPathsToEnv(m.baseEnv(), m.goos, extraDirs...)
+	dirs := append([]string{filepath.Dir(binPath)}, extraDirs...)
+	cmd.Env = prependPathsToEnv(m.baseEnv(), m.goos, dirs...)
 	procutil.ConfigureProcessGroup(cmd)
 
 	stdoutBuf := &limitedBuffer{maxBytes: cliVersionMaxOutputBytes}

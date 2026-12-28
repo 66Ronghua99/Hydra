@@ -95,4 +95,54 @@ func TestDiscoverOfficialCLIBinDirsWithFSPolicyActiveAndSymlinkEscapeBlocked(t *
 	if codexItem.ConfiguredValid {
 		t.Fatalf("expected configured binary directly inside ~/.kimi-code/ (outside bin/) to be rejected")
 	}
+
+	// 4. HIGH-2(b): Sensitive subdirectory segments inside allowlisted bin dirs (.ssh / .git) MUST be rejected.
+	for _, sub := range []string{".ssh", ".git"} {
+		subDir := filepath.Join(kimiBinDir, sub)
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(subDir, "kimi")
+		if err := os.WriteFile(target, []byte("#!/bin/sh\necho bad\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if isAllowlistedOfficialCLIBinary(filepath.Join(kimiBinDir, "kimi"), target, home, runtime.GOOS, policy) {
+			t.Fatalf("expected target inside %s subdir (%q) to be rejected", sub, target)
+		}
+	}
+
+	// 5. HIGH-2(a): Policy IsHostHardDenied MUST still block resolved targets outside officialCLITargetDirs
+	//    (e.g., symlink from ~/.local/bin/codex pointing to ~/Library/Keychains/codex or /etc/hosts).
+	localBinDir := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(localBinDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hardDeniedDir := filepath.Join(home, "Library", "Keychains")
+	if err := os.MkdirAll(hardDeniedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hardDeniedBin := filepath.Join(hardDeniedDir, "codex")
+	if err := os.WriteFile(hardDeniedBin, []byte("#!/bin/sh\necho evil\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if isAllowlistedOfficialCLIBinary(filepath.Join(localBinDir, "codex"), hardDeniedBin, home, runtime.GOOS, policy) {
+		t.Fatalf("expected policy hard-denied target %q to be rejected", hardDeniedBin)
+	}
+	if !isBlockedBySensitivityOrPolicy(filepath.Join(localBinDir, "codex"), hardDeniedBin, home, runtime.GOOS, policy) {
+		t.Fatalf("expected isBlockedBySensitivityOrPolicy to reject hard-denied target %q", hardDeniedBin)
+	}
+
+	// 6. HIGH-2(a) symlinked bin dir pointing to hard-denied dir MUST be rejected.
+	symHome := t.TempDir()
+	symPolicy := fspolicy.New(fspolicy.Options{HomeDir: symHome})
+	symTarget := filepath.Join(symHome, "Library", "Keychains")
+	_ = os.MkdirAll(symTarget, 0o755)
+	_ = os.MkdirAll(filepath.Join(symHome, ".kimi-code"), 0o755)
+	symKimiBin := filepath.Join(symHome, ".kimi-code", "bin")
+	if err := os.Symlink(symTarget, symKimiBin); err != nil {
+		t.Fatal(err)
+	}
+	if isAllowlistedOfficialCLIBinDir(symKimiBin, symHome, runtime.GOOS, symPolicy) {
+		t.Fatalf("expected symlinked ~/.kimi-code/bin -> Library/Keychains to be rejected")
+	}
 }

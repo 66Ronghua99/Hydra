@@ -308,7 +308,7 @@ func TestGetMachineCLIStatusProbesVersionsCacheProxyRedactionAndStrategies(t *te
 		t.Fatalf("expected 15s cache hit (probeCount=1), got %d", probeCount)
 	}
 
-	// Refresh=true bypasses cache and reflects missing npm -> codex falls back to guided_copy.
+	// Refresh=true bypasses cache; kimi-code remains guided_copy regardless of uv availability.
 	uvEnabled = false
 	resp2, rpcErr := cliMgr.GetStatus(context.Background(), protocol.GetMachineCLIStatusRequest{Refresh: true})
 	if rpcErr != nil {

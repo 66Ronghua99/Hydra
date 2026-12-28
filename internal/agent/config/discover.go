@@ -686,7 +686,7 @@ func classifyDirSource(dir, homeDir, goos string, envLookup func(string) string)
 		if strings.Contains(lower, `\.cargo\`) {
 			return "cargo"
 		}
-		if strings.Contains(lower, `\.local\bin`) {
+		if strings.Contains(lower, `\.local\bin`) || strings.Contains(lower, `\.kimi-code\bin`) || strings.Contains(lower, `\.opencode\bin`) {
 			return "local_bin"
 		}
 		return "path"
@@ -777,7 +777,7 @@ func filterAndDedupeScanDirs(dirs []DiscoverScanDir, homeDir, goos string, tempD
 		if isUnderAnyPrefix(clean, tempDirs, goos) && !(len(testBinPrefixes) > 0 && isUnderAnyPrefix(clean, testBinPrefixes, goos)) {
 			continue
 		}
-		if !isAllowlistedOfficialCLIBinDir(clean, homeDir, goos) {
+		if !isAllowlistedOfficialCLIBinDir(clean, homeDir, goos, policy) {
 			if fspolicy.IsSensitivePath(clean) || (policy != nil && policy.IsHostHardDenied(clean)) {
 				continue
 			}

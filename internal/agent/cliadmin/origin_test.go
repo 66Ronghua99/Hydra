@@ -433,3 +433,82 @@ func TestResolveCompanionNetworkAndHubReadsCompanionJSONRejectsSymlinkAndLoadsCo
 		t.Fatalf("expected symlinked hydraDir rejected fail-closed, got net=%+v hub=%q cfgMgr=%v", symNet, symHub, symCfgMgr)
 	}
 }
+
+func TestDetectInstallOriginHomebrewNodeCoexistence(t *testing.T) {
+	codexSpec, _ := clidesc.LookupSpec("codex")
+	claudeSpec, _ := clidesc.LookupSpec("claude")
+
+	// Apple Silicon Mac with Homebrew Node at /opt/homebrew/bin/npm.
+	hbPrereqs := map[string]protocol.MachinePrereqStatus{
+		"npm": {Available: true, Path: "/opt/homebrew/bin/npm"},
+	}
+	env := []string{"PATH=/opt/homebrew/bin:/usr/bin:/bin"}
+
+	// Homebrew formula/cask CLIs sharing /opt/homebrew/bin with Homebrew npm MUST be classified as homebrew (NEVER npm_global!).
+	for _, tc := range []struct {
+		name string
+		spec clidesc.CLISpec
+		path string
+		want string
+	}{
+		{name: "homebrew codex bin", spec: codexSpec, path: "/opt/homebrew/bin/codex", want: InstallOriginHomebrew},
+		{name: "homebrew codex cellar", spec: codexSpec, path: "/opt/homebrew/Cellar/codex/0.173.0/bin/codex", want: InstallOriginHomebrew},
+		{name: "homebrew claude cask", spec: claudeSpec, path: "/opt/homebrew/Caskroom/claude-code/2.1.149/claude", want: InstallOriginHomebrew},
+		{name: "homebrew claude bin", spec: claudeSpec, path: "/opt/homebrew/bin/claude", want: InstallOriginHomebrew},
+		{name: "homebrew-hosted npm global codex", spec: codexSpec, path: "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js", want: InstallOriginNPMGlobal},
+		{name: "homebrew-hosted npm global claude", spec: claudeSpec, path: "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js", want: InstallOriginNPMGlobal},
+	} {
+		if got := detectInstallOrigin(tc.spec, tc.path, "", hbPrereqs, env, "/Users/test", "darwin"); got != tc.want {
+			t.Fatalf("%s: detectInstallOrigin(%q) = %q, want %q", tc.name, tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestNormOriginPathWindowsPrependSafetyAndMinimalPATHShadowing(t *testing.T) {
+	// MEDIUM-1: Windows path.Clean normalization (.., //, drive roots).
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{in: `C:\Users\Dev\..\Dev\AppData\Roaming\npm\\`, want: "c:/users/dev/appdata/roaming/npm"},
+		{in: `C:\`, want: "c:/"},
+		{in: `C:`, want: "c:/"},
+		{in: `D:\Tools\bin\.\`, want: "d:/tools/bin"},
+	} {
+		if got := normOriginPath(tc.in, "windows"); got != tc.want {
+			t.Fatalf("normOriginPath(%q, windows) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	// LOW-3: prependPathsToEnv rejects control chars and PATH separator injection.
+	env := prependPathsToEnv([]string{"PATH=/usr/bin:/bin"}, "darwin", "/opt/good/bin", "/evil:/injected", "/bad\nline", "/bad\x00nul")
+	gotPath := envValueFromSlice(env, "PATH", "darwin")
+	if gotPath != "/opt/good/bin:/usr/bin:/bin" {
+		t.Fatalf("prependPathsToEnv did not sanitize injected dirs: got %q", gotPath)
+	}
+
+	// LOW-1: Minimal launchd PATH (neither activeDir nor targetDir in PATH) still warns on mismatch.
+	codexSpec, _ := clidesc.LookupSpec("codex")
+	mgr := NewCLIInstallManager(CLIInstallManagerOptions{
+		MachineID:                    "m-min-path",
+		GOOS:                         "darwin",
+		HomeDir:                      "/Users/dev",
+		CacheDir:                     t.TempDir(),
+		DisableBackgroundUpdateCheck: true,
+		BaseEnv:                      func() []string { return []string{"PATH=/usr/bin:/bin"} },
+	})
+	defer mgr.Shutdown()
+
+	warn := mgr.detectPathShadowing(
+		codexSpec,
+		"/usr/local/bin/codex",
+		"",
+		"npm",
+		map[string]protocol.MachinePrereqStatus{
+			"npm": {Available: true, Path: "/Users/dev/.nvm/versions/node/v24.14.0/bin/npm"},
+		},
+	)
+	if warn == "" {
+		t.Fatalf("expected shadowed_warning under minimal launchd PATH when activeDir != npm targetDir")
+	}
+}

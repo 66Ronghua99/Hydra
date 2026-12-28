@@ -162,12 +162,12 @@ jobs:
                 }
                 binMap[id] = binPath;
               } else if (spec.registry === "installer") {
-                if (!spec.installer_unix) {
-                  throw new Error(`Missing installer_unix URL for ${id}`);
+                if (typeof spec.installer_unix !== "string" || !spec.installer_unix.startsWith("https://")) {
+                  throw new Error(`Invalid or non-HTTPS installer_unix URL for ${id}`);
                 }
                 execFileSync(
                   "bash",
-                  ["-c", `curl -fsSL "$HYDRA_SENTINEL_INSTALLER_URL" | bash`],
+                  ["-euo", "pipefail", "-c", 'curl -fsSL "$HYDRA_SENTINEL_INSTALLER_URL" | bash'],
                   {
                     env: { ...baseEnv, HYDRA_SENTINEL_INSTALLER_URL: spec.installer_unix },
                     stdio: "inherit",

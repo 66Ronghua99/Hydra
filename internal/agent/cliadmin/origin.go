@@ -3,6 +3,7 @@ package cliadmin
 import (
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -21,40 +22,40 @@ const (
 )
 
 func normOriginPath(p, goos string) string {
-	clean := filepath.Clean(strings.TrimSpace(p))
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return ""
+	}
+	if goos == "windows" {
+		slash := strings.ReplaceAll(trimmed, "\\", "/")
+		if len(slash) >= 2 && slash[1] == ':' &&
+			((slash[0] >= 'a' && slash[0] <= 'z') || (slash[0] >= 'A' && slash[0] <= 'Z')) {
+			drive := strings.ToLower(slash[:2])
+			rest := slash[2:]
+			if rest == "" || rest == "/" {
+				return drive + "/"
+			}
+			cleaned := path.Clean("/" + strings.TrimLeft(rest, "/"))
+			return strings.ToLower(drive + cleaned)
+		}
+		cleaned := path.Clean(slash)
+		if cleaned == "." {
+			return ""
+		}
+		return strings.ToLower(strings.TrimRight(cleaned, "/"))
+	}
+	clean := filepath.Clean(trimmed)
 	if clean == "" || clean == "." {
 		return ""
 	}
 	slash := filepath.ToSlash(clean)
-	if goos == "windows" {
-		slash = strings.ReplaceAll(strings.TrimSpace(p), "\\", "/")
-		slash = strings.TrimRight(slash, "/")
-		return strings.ToLower(slash)
-	}
 	if goos == "darwin" {
 		return strings.ToLower(slash)
 	}
 	return slash
 }
 
-func sameDirPath(a, b, goos string) bool {
-	na := normOriginPath(a, goos)
-	nb := normOriginPath(b, goos)
-	if na == "" || nb == "" {
-		return false
-	}
-	if na == nb {
-		return true
-	}
-	ea, errA := filepath.EvalSymlinks(a)
-	eb, errB := filepath.EvalSymlinks(b)
-	if errA == nil && errB == nil {
-		return normOriginPath(ea, goos) == normOriginPath(eb, goos)
-	}
-	return false
-}
-
-func sameFilePath(a, b, goos string) bool {
+func samePath(a, b, goos string) bool {
 	na := normOriginPath(a, goos)
 	nb := normOriginPath(b, goos)
 	if na == "" || nb == "" {
@@ -180,46 +181,50 @@ func detectInstallOrigin(
 	normResolved := normOriginPath(resolvedPath, goos)
 	normEval := normOriginPath(evalPath, goos)
 
-	// 1. npm global (check node_modules before Homebrew so Homebrew-hosted Node's npm packages
-	//    are classified as npm_global rather than Homebrew formulae).
+	// 1. Definite npm global via node_modules path (checked BEFORE Homebrew so
+	//    Homebrew-hosted Node's /opt/homebrew/lib/node_modules/... stays npm_global).
 	if strings.Contains(normEval, "/node_modules/") || strings.Contains(normResolved, "/node_modules/") {
 		return InstallOriginNPMGlobal
 	}
-	if spec.InstallRecipe.Tool == "npm" {
-		npmDir := npmGlobalBinDir(prereqs["npm"].Path, env, goos)
-		if npmDir != "" && sameDirPath(filepath.Dir(resolvedPath), npmDir, goos) {
-			return InstallOriginNPMGlobal
-		}
-		if prereqs["npm"].Path != "" && sameDirPath(filepath.Dir(resolvedPath), filepath.Dir(prereqs["npm"].Path), goos) {
-			return InstallOriginNPMGlobal
-		}
-	}
 
-	// 2. uv tool
+	// 2. Definite uv tool via uv tools directory.
 	if strings.Contains(normEval, "/uv/tools/") || strings.Contains(normEval, "/.local/share/uv/") {
 		return InstallOriginUVTool
 	}
-	if spec.InstallRecipe.Tool == "uv" && prereqs["uv"].Path != "" &&
-		sameDirPath(filepath.Dir(resolvedPath), filepath.Dir(prereqs["uv"].Path), goos) {
-		return InstallOriginUVTool
-	}
 
-	// 3. Homebrew formula / cask
+	// 3. Homebrew formula / cask (checked BEFORE same-dir npm heuristic so
+	//    /opt/homebrew/bin/codex -> Cellar/... is never misclassified as npm_global
+	//    when Homebrew Node /opt/homebrew/bin/npm coexists!).
 	if isHomebrewPath(normEval) || isHomebrewPath(normResolved) {
 		return InstallOriginHomebrew
 	}
 
-	// 4. Explicitly pinned custom binary path in config.yaml
-	if strings.TrimSpace(configuredPath) != "" && sameFilePath(resolvedPath, configuredPath, goos) {
+	// 4. Same-dir fallback for non-Homebrew npm/uv shims and test environments.
+	if spec.InstallRecipe.Tool == "npm" {
+		npmDir := npmGlobalBinDir(prereqs["npm"].Path, env, goos)
+		if npmDir != "" && samePath(filepath.Dir(resolvedPath), npmDir, goos) {
+			return InstallOriginNPMGlobal
+		}
+		if prereqs["npm"].Path != "" && samePath(filepath.Dir(resolvedPath), filepath.Dir(prereqs["npm"].Path), goos) {
+			return InstallOriginNPMGlobal
+		}
+	}
+	if spec.InstallRecipe.Tool == "uv" && prereqs["uv"].Path != "" &&
+		samePath(filepath.Dir(resolvedPath), filepath.Dir(prereqs["uv"].Path), goos) {
+		return InstallOriginUVTool
+	}
+
+	// 5. Explicitly pinned custom binary path in config.yaml
+	if strings.TrimSpace(configuredPath) != "" && samePath(resolvedPath, configuredPath, goos) {
 		return InstallOriginPinnedCustom
 	}
 
-	// 5. Native binary with built-in self-updater (e.g. ~/.local/bin/claude, ~/.local/bin/omp)
+	// 6. Native binary with built-in self-updater (e.g. ~/.local/bin/claude, ~/.local/bin/omp)
 	if len(spec.InstallRecipe.SelfUpdateArgs) > 0 {
 		return InstallOriginNativeSelfUpdate
 	}
 
-	// 6. Official native installer directory or guided-only CLI
+	// 7. Official native installer directory or guided-only CLI
 	if spec.InstallRecipe.Tool == "" || isOfficialNativeInstallPath(normResolved, normEval, homeDir, goos) {
 		return InstallOriginNativeInstaller
 	}
@@ -252,10 +257,10 @@ func (m *CLIInstallManager) detectPathShadowing(
 		return ""
 	}
 	activeDir := filepath.Dir(filepath.Clean(resolvedPath))
-	if sameDirPath(activeDir, targetDir, m.goos) {
+	if samePath(activeDir, targetDir, m.goos) {
 		return ""
 	}
-	if strings.TrimSpace(configuredPath) != "" && sameFilePath(resolvedPath, configuredPath, m.goos) {
+	if strings.TrimSpace(configuredPath) != "" && samePath(resolvedPath, configuredPath, m.goos) {
 		return fmt.Sprintf("Active %s is pinned to %s while %s installs to %s; updating via %s would not replace the active binary.", spec.ID, resolvedPath, tool, targetDir, tool)
 	}
 
@@ -273,14 +278,14 @@ func (m *CLIInstallManager) detectPathShadowing(
 		if entry == "" {
 			continue
 		}
-		if activeIdx < 0 && sameDirPath(entry, activeDir, m.goos) {
+		if activeIdx < 0 && samePath(entry, activeDir, m.goos) {
 			activeIdx = idx
 		}
-		if targetIdx < 0 && sameDirPath(entry, targetDir, m.goos) {
+		if targetIdx < 0 && samePath(entry, targetDir, m.goos) {
 			targetIdx = idx
 		}
 	}
-	if activeIdx >= 0 && (targetIdx < 0 || activeIdx < targetIdx) {
+	if (activeIdx >= 0 && (targetIdx < 0 || activeIdx < targetIdx)) || (activeIdx < 0 && targetIdx < 0) {
 		return fmt.Sprintf("Active %s at %s shadows %s install target (%s) in PATH; updating via %s would install a shadowed copy.", spec.ID, resolvedPath, tool, targetDir, tool)
 	}
 	return ""
@@ -294,7 +299,8 @@ func nonEmptyToolLabel(tool string) string {
 }
 
 // prependPathsToEnv prepends one or more absolute directories to PATH in env,
-// deduplicating entries and preserving the platform's PATH key casing.
+// deduplicating entries, rejecting control/separator injection, and preserving
+// the platform's PATH key casing.
 func prependPathsToEnv(env []string, goos string, dirs ...string) []string {
 	sep := ":"
 	if goos == "windows" {
@@ -303,7 +309,11 @@ func prependPathsToEnv(env []string, goos string, dirs ...string) []string {
 	var prepend []string
 	seen := make(map[string]struct{})
 	for _, d := range dirs {
-		clean := filepath.Clean(strings.TrimSpace(d))
+		trimmed := strings.TrimSpace(d)
+		if trimmed == "" || strings.ContainsAny(trimmed, "\x00\r\n"+sep) {
+			continue
+		}
+		clean := filepath.Clean(trimmed)
 		if clean == "" || clean == "." {
 			continue
 		}
