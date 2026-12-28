@@ -524,6 +524,15 @@ func TestNormOriginPathWindowsPrependSafetyAndMinimalPATHShadowing(t *testing.T)
 	if got := npmGlobalBinDir("/tmp/test-bins/npm", lifecycleEnv, "darwin"); got != "/tmp/test-bins" {
 		t.Fatalf("npmGlobalBinDir under lifecycle = %q, want /tmp/test-bins", got)
 	}
+	// Windows case-insensitive env lookup must also ignore npm_config_prefix / NPM_CONFIG_PREFIX inside lifecycle.
+	winLifecycleEnv := []string{
+		`APPDATA=C:\Users\dev\AppData\Roaming`,
+		"npm_lifecycle_event=test",
+		`npm_config_prefix=C:\repo\e2e`,
+	}
+	if got := npmGlobalBinDir(`C:\Program Files\nodejs\npm.cmd`, winLifecycleEnv, "windows"); got != filepath.Join(`C:\Users\dev\AppData\Roaming`, "npm") {
+		t.Fatalf("npmGlobalBinDir windows under lifecycle = %q, want APPDATA/npm", got)
+	}
 	// Outside lifecycle, explicit npm_config_prefix is still respected.
 	if got := npmGlobalBinDir("/usr/bin/npm", []string{"npm_config_prefix=/Users/dev/.npm-global"}, "darwin"); got != "/Users/dev/.npm-global/bin" {
 		t.Fatalf("npmGlobalBinDir outside lifecycle = %q, want /Users/dev/.npm-global/bin", got)
