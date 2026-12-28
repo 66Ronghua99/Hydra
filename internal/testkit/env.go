@@ -19,12 +19,24 @@ import (
 )
 
 // ShortSocketPath returns a short Unix domain socket path under /tmp to stay
-// well beneath macOS's 104-byte sun_path limit, and removes it on test cleanup.
+// well beneath macOS's 104-byte sun_path limit (even when $TMPDIR is long),
+// and removes it on test cleanup.
 func ShortSocketPath(tb testing.TB, prefix string) string {
 	tb.Helper()
 	var rnd [4]byte
 	_, _ = rand.Read(rnd[:])
-	dir, err := os.MkdirTemp("", prefix+"-")
+	var (
+		dir string
+		err error
+	)
+	if runtime.GOOS != "windows" {
+		if st, statErr := os.Stat("/tmp"); statErr == nil && st.IsDir() {
+			dir, err = os.MkdirTemp("/tmp", prefix+"-")
+		}
+	}
+	if dir == "" {
+		dir, err = os.MkdirTemp("", prefix+"-")
+	}
 	if err != nil {
 		tb.Fatalf("create short socket dir: %v", err)
 	}

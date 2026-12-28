@@ -9,6 +9,7 @@ import (
 	goruntime "runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -889,11 +890,24 @@ done
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	turnFinished := make(chan error, 4)
+	firstFinished := make(chan error, 4)
+	recoveryFinished := make(chan error, 4)
+	var inRecovery atomic.Bool
+	var recoveredTextSeen atomic.Bool
+
 	drv := NewClaudeDriver(ClaudeDriverOptions{DefaultBinary: env.fakeBin})
 	mgr := NewManager(env.cfg, nil, []Driver{drv}, ManagerCallbacks{
+		OnLiveUpdate: func(_ context.Context, ev protocol.SessionLiveUpdateEvent) {
+			if strings.Contains(joinLiveSegments(ev.LiveSegments), "RecoveredOK") {
+				recoveredTextSeen.Store(true)
+			}
+		},
 		OnTurnFinished: func(_ context.Context, _, _ string, err error) {
-			turnFinished <- err
+			if inRecovery.Load() {
+				recoveryFinished <- err
+			} else {
+				firstFinished <- err
+			}
 		},
 	})
 	mgr.SetBrokerConfig(broker.SpawnOptions{
@@ -914,7 +928,7 @@ done
 	firstRPCErr := mgr.SendPrompt(ctx, "claude", sid, env.projDir, PromptInput{Text: "boom"}, ConfigPatch{})
 	if firstRPCErr == nil {
 		select {
-		case err := <-turnFinished:
+		case err := <-firstFinished:
 			if err == nil {
 				t.Fatalf("expected non-nil turn error after immediate startup crash")
 			}
@@ -927,16 +941,36 @@ done
 		return !mgr.IsSessionBusy("claude", sid)
 	}, "session not stuck busy after immediate startup crash")
 
+	// Switch to recovery channel before sending the second prompt so any buffered
+	// turn-1 failure cannot pollute the recovery turn assertion.
+	inRecovery.Store(true)
+
 	// Subsequent SendPrompt must succeed cleanly!
 	if rpcErr := mgr.SendPrompt(ctx, "claude", sid, env.projDir, PromptInput{Text: "recover"}, ConfigPatch{}); rpcErr != nil {
 		t.Fatalf("second SendPrompt after startup crash failed: %v", rpcErr)
 	}
-	select {
-	case err := <-turnFinished:
-		if err != nil {
+
+	// If firstRPCErr != nil raced with handleTurnFinished releasing m.mu before
+	// invoking OnTurnFinished, at most one stale turn-1 error may arrive before
+	// RecoveredOK streams; any error after RecoveredOK or second error fails.
+	staleSkipped := false
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case err := <-recoveryFinished:
+			if err == nil {
+				waitCondition(t, 2*time.Second, func() bool {
+					return recoveredTextSeen.Load()
+				}, "recovery turn streamed RecoveredOK")
+				return
+			}
+			if firstRPCErr != nil && !staleSkipped && !recoveredTextSeen.Load() {
+				staleSkipped = true
+				continue
+			}
 			t.Fatalf("recovery turn failed: %v", err)
+		case <-deadline:
+			t.Fatalf("timed out waiting for recovery turn")
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatalf("timed out waiting for recovery turn")
 	}
 }

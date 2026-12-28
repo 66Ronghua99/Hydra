@@ -109,7 +109,7 @@ func (s *Server) handlePrompt(ctx context.Context, cancel context.CancelFunc, st
 		directiveText = promptText[idx:]
 	}
 
-	_ = s.appendTranscript(st.ID, cwd, map[string]any{
+	_ = s.appendTranscript(st.ID, map[string]any{
 		"type":         "USER_INPUT",
 		"content":      promptText,
 		"project_path": cwd,
@@ -126,12 +126,12 @@ func (s *Server) handlePrompt(ctx context.Context, cancel context.CancelFunc, st
 		"title":         "Inspect QA workspace",
 		"kind":          "read",
 	})
-	_ = s.appendTranscript(st.ID, cwd, map[string]any{
+	_ = s.appendTranscript(st.ID, map[string]any{
 		"type":         "SYSTEM_MESSAGE",
 		"content":      "FAKE_SYSTEM_MESSAGE_MUST_NOT_LEAK",
 		"project_path": cwd,
 	})
-	_ = s.appendTranscript(st.ID, cwd, map[string]any{
+	_ = s.appendTranscript(st.ID, map[string]any{
 		"type":         "GENERIC",
 		"content":      "FAKE_TOOL_STDOUT_MUST_NOT_LEAK",
 		"project_path": cwd,
@@ -267,7 +267,7 @@ func (s *Server) handlePrompt(ctx context.Context, cancel context.CancelFunc, st
 			"sessionUpdate": "agent_message_chunk",
 			"content":       map[string]any{"type": "text", "text": partial},
 		})
-		_ = s.appendTranscript(st.ID, cwd, map[string]any{
+		_ = s.appendTranscript(st.ID, map[string]any{
 			"type":         "PLANNER_RESPONSE",
 			"thinking":     "FAKE_INTERNAL_THOUGHT_MUST_NOT_LEAK",
 			"tool_calls":   []map[string]any{{"name": "fake_tool"}},
@@ -331,7 +331,7 @@ func (s *Server) handlePrompt(ctx context.Context, cancel context.CancelFunc, st
 		return
 	}
 
-	_ = s.appendTranscript(st.ID, cwd, map[string]any{
+	_ = s.appendTranscript(st.ID, map[string]any{
 		"type":         "PLANNER_RESPONSE",
 		"thinking":     "FAKE_INTERNAL_THOUGHT_MUST_NOT_LEAK",
 		"tool_calls":   []map[string]any{{"name": "fake_tool"}},
@@ -434,7 +434,7 @@ func (s *Server) emitMessageAndPersist(sessionID, cwd, text string) {
 		"sessionUpdate": "agent_message_chunk",
 		"content":       map[string]any{"type": "text", "text": text},
 	})
-	_ = s.appendTranscript(sessionID, cwd, map[string]any{
+	_ = s.appendTranscript(sessionID, map[string]any{
 		"type":         "PLANNER_RESPONSE",
 		"thinking":     "FAKE_INTERNAL_THOUGHT_MUST_NOT_LEAK",
 		"tool_calls":   []map[string]any{{"name": "fake_tool"}},
@@ -444,7 +444,7 @@ func (s *Server) emitMessageAndPersist(sessionID, cwd, text string) {
 	})
 }
 
-func (s *Server) appendTranscript(sessionID, cwd string, row map[string]any) error {
+func (s *Server) appendTranscript(sessionID string, row map[string]any) error {
 	if s.brainDir == "" || strings.TrimSpace(sessionID) == "" {
 		return nil
 	}

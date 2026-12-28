@@ -15,11 +15,18 @@ import (
 )
 
 func TestShortSocketPathAndFileHelpers(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		longTmp := filepath.Join(t.TempDir(), strings.Repeat("a", 80))
+		if err := os.MkdirAll(longTmp, 0o700); err != nil {
+			t.Fatalf("mkdir longTmp: %v", err)
+		}
+		t.Setenv("TMPDIR", longTmp)
+	}
 	sock := ShortSocketPath(t, "tk")
 	if !strings.HasSuffix(sock, ".sock") {
 		t.Fatalf("unexpected socket path: %q", sock)
 	}
-	if len(sock) >= 104 {
+	if runtime.GOOS != "windows" && len(sock) >= 104 {
 		t.Fatalf("socket path exceeds macOS sun_path limit: %d (%q)", len(sock), sock)
 	}
 
