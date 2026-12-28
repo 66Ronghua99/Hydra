@@ -157,6 +157,9 @@ const STRIPPED_QA_ENV_KEYS = new Set([
   "ACTRL_SOCK",
   "TMUX",
   "TMUX_PANE",
+  "npm_config_prefix",
+  "NPM_CONFIG_PREFIX",
+  "npm_lifecycle_event",
 ]);
 
 const STRIPPED_QA_ENV_PREFIXES = [

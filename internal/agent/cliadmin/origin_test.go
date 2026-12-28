@@ -519,6 +519,7 @@ func TestNormOriginPathWindowsPrependSafetyAndMinimalPATHShadowing(t *testing.T)
 		"PATH=/usr/bin:/bin",
 		"npm_lifecycle_event=test",
 		"npm_config_prefix=/Users/dev/repo/e2e",
+		"NPM_CONFIG_PREFIX=/Users/dev/repo/e2e",
 	}
 	if got := npmGlobalBinDir("/tmp/test-bins/npm", lifecycleEnv, "darwin"); got != "/tmp/test-bins" {
 		t.Fatalf("npmGlobalBinDir under lifecycle = %q, want /tmp/test-bins", got)

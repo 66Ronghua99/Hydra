@@ -293,7 +293,7 @@ func (m *CLIInstallManager) buildInstallProcessEnv(tool string, netCfg updater.N
 		"NO_PROXY", "no_proxy",
 	}
 	if tool == "npm" && isInPackageScriptLifecycle(base, m.goos) {
-		stripKeys = append(stripKeys, "npm_config_prefix", "npm_lifecycle_event", "npm_lifecycle_script", "npm_package_json")
+		stripKeys = append(stripKeys, "npm_config_prefix", "NPM_CONFIG_PREFIX", "npm_lifecycle_event", "npm_lifecycle_script", "npm_package_json")
 	}
 	stripped := procutil.StripEnvKeys(base, stripKeys...)
 	stripped = prependPathsToEnv(stripped, m.goos, extraPaths...)
