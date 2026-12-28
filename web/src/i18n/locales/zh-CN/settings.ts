@@ -98,7 +98,6 @@ export const ZH_CN_SETTINGS = {
   // MediaFilePreview
   "media.decodeFailed": "解码媒体预览文件失败",
   "media.unableToPreview": "无法预览 {{name}}：{{error}}",
-  "media.pdfFallbackHint": "如果当前浏览器不支持内嵌预览，请在新标签页打开或下载查看。",
   "media.openPdfNewTabTitle": "在新标签页打开 PDF",
   "media.openInNewTab": "在新标签页打开",
   "media.downloadTitle": "下载 {{name}}",
@@ -116,6 +115,8 @@ export const ZH_CN_SETTINGS = {
     "无法内嵌渲染 {{name}}（文件可能已损坏或格式不受支持），可直接下载到本地查看。",
   "media.pdfPasswordProtected":
     "{{name}} 受密码保护，暂不支持内嵌预览，请下载后在本地打开。",
+  "media.pdfPagesTruncated":
+    "为避免内存占用过高，当前仅内嵌预览前 {{shown}} 页（共 {{total}} 页）。请下载文件查看完整内容。",
   "media.imageZoomModeAria": "图片缩放模式",
   "media.fitTitle": "缩放以适应视口",
   "media.fit": "适应窗口",

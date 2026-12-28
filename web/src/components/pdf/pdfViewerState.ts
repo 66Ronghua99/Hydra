@@ -10,6 +10,8 @@ export const PDF_ZOOM_DEFAULT = 1;
 export const PDF_MAX_DPR = 2;
 export const PDF_MAX_CANVAS_PIXELS = 8_388_608;
 export const PDF_RENDER_BUFFER_PAGES = 1;
+/** Hard cap on inline rendered page nodes to prevent DOM / IntersectionObserver amplification DoS. */
+export const PDF_MAX_INLINE_PAGES = 500;
 
 export const PDF_DEFAULT_CONTAINER_WIDTH_PX = 640;
 export const PDF_CONTAINER_HORIZONTAL_PADDING_PX = 24;
@@ -106,6 +108,24 @@ export function computePdfPageRenderMetrics(opts: {
     renderScale,
     effectiveDpr,
   };
+}
+
+/**
+ * Bounds the number of inline page containers mounted in the DOM so a crafted PDF
+ * declaring tens of thousands of pages cannot freeze mobile/tablet browsers.
+ */
+export function getInlinePdfPageCount(numPages: number): {
+  renderedPages: number;
+  truncated: boolean;
+} {
+  if (!Number.isFinite(numPages) || numPages <= 0) {
+    return { renderedPages: 0, truncated: false };
+  }
+  const safeTotal = Math.floor(numPages);
+  if (safeTotal > PDF_MAX_INLINE_PAGES) {
+    return { renderedPages: PDF_MAX_INLINE_PAGES, truncated: true };
+  }
+  return { renderedPages: safeTotal, truncated: false };
 }
 
 /**

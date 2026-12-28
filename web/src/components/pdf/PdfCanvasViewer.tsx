@@ -17,6 +17,7 @@ import {
   classifyPdfError,
   computeActivePdfPage,
   computeRenderedPageWindow,
+  getInlinePdfPageCount,
   resolvePdfBytes,
   stepPdfZoomIn,
   stepPdfZoomOut,
@@ -24,6 +25,15 @@ import {
   type PdfErrorKind,
   type PdfPageDimensions,
 } from "./pdfViewerState.js";
+
+function safeDestroy(target: { destroy: () => Promise<void> | void } | null | undefined): void {
+  if (!target) return;
+  try {
+    void Promise.resolve(target.destroy()).catch(() => {});
+  } catch {
+    // Ignore synchronous teardown errors.
+  }
+}
 
 export interface PdfCanvasViewerProps {
   file: FileContentResponse;
@@ -72,6 +82,11 @@ export function PdfCanvasViewer({
   const [errorKind, setErrorKind] = useState<PdfErrorKind | null>(null);
   const [errorDetail, setErrorDetail] = useState("");
 
+  const { renderedPages, truncated: pagesTruncated } = useMemo(
+    () => getInlinePdfPageCount(numPages),
+    [numPages]
+  );
+
   useEffect(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
@@ -117,7 +132,7 @@ export function PdfCanvasViewer({
         activeTask = documentLoader.load(bytes);
         const doc = await activeTask.promise;
         if (cancelled) {
-          void doc.destroy();
+          safeDestroy(doc);
           return;
         }
         loadedDoc = doc;
@@ -127,7 +142,8 @@ export function PdfCanvasViewer({
 
         const firstPage = await doc.getPage(1);
         if (cancelled) {
-          void doc.destroy();
+          safeDestroy(doc);
+          loadedDoc = null;
           return;
         }
         const vp = firstPage.getViewport({ scale: 1 });
@@ -141,6 +157,11 @@ export function PdfCanvasViewer({
         setPdfDoc(doc);
         setLoading(false);
       } catch (err) {
+        if (loadedDoc) {
+          safeDestroy(loadedDoc);
+          loadedDoc = null;
+          activeTask = null;
+        }
         if (cancelled) return;
         setErrorKind(classifyPdfError(err));
         setErrorDetail(err instanceof Error ? err.message : "");
@@ -152,22 +173,16 @@ export function PdfCanvasViewer({
 
     return () => {
       cancelled = true;
-      try {
-        void activeTask?.destroy();
-      } catch {
-        // Ignore teardown errors on already-settled loading tasks.
-      }
-      try {
-        void loadedDoc?.destroy();
-      } catch {
-        // Ignore teardown errors on already-destroyed documents.
-      }
+      const target = loadedDoc ?? activeTask;
+      loadedDoc = null;
+      activeTask = null;
+      safeDestroy(target);
     };
   }, [blob, documentLoader, file]);
 
   useEffect(() => {
     const root = scrollContainerRef.current;
-    if (!root || numPages <= 0 || typeof IntersectionObserver === "undefined") {
+    if (!root || renderedPages <= 0 || typeof IntersectionObserver === "undefined") {
       return;
     }
 
@@ -189,7 +204,9 @@ export function PdfCanvasViewer({
             ? prev
             : nextVisible
         );
-        setActivePage((prev) => computeActivePdfPage(visibilityRatiosRef.current, prev, numPages));
+        setActivePage((prev) =>
+          computeActivePdfPage(visibilityRatiosRef.current, prev, renderedPages)
+        );
       },
       { root, rootMargin: "300px 0px", threshold: [0, 0.1, 0.25, 0.5, 0.75, 1] }
     );
@@ -202,7 +219,7 @@ export function PdfCanvasViewer({
       observer.disconnect();
       if (observerRef.current === observer) observerRef.current = null;
     };
-  }, [numPages]);
+  }, [renderedPages]);
 
   const registerPageNode = useCallback((pageNumber: number, node: HTMLDivElement | null) => {
     const prev = pageNodesRef.current.get(pageNumber);
@@ -217,12 +234,12 @@ export function PdfCanvasViewer({
   }, []);
 
   const renderedWindow = useMemo(
-    () => computeRenderedPageWindow(visiblePages, activePage, numPages),
-    [activePage, numPages, visiblePages]
+    () => computeRenderedPageWindow(visiblePages, activePage, renderedPages),
+    [activePage, renderedPages, visiblePages]
   );
   const pageNumbers = useMemo(
-    () => Array.from({ length: numPages }, (_, idx) => idx + 1),
-    [numPages]
+    () => Array.from({ length: renderedPages }, (_, idx) => idx + 1),
+    [renderedPages]
   );
 
   return (
@@ -286,6 +303,26 @@ export function PdfCanvasViewer({
           </div>
         ) : pdfDoc ? (
           <div className="flex flex-col items-center gap-3">
+            {pagesTruncated && (
+              <div
+                role="status"
+                data-testid="pdf-truncated-banner"
+                className="w-full max-w-2xl flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warning-line bg-warning-subtle px-3 py-2 text-[11px] text-warning"
+              >
+                <span className="min-w-0">
+                  {t("media.pdfPagesTruncated", { shown: renderedPages, total: numPages })}
+                </span>
+                <button
+                  type="button"
+                  disabled={!blobUrl}
+                  onClick={onDownload}
+                  className="shrink-0 inline-flex items-center gap-1 rounded-md border border-warning-line bg-surface hover:bg-hover px-2 py-1 text-[11px] font-medium text-fg disabled:opacity-40 transition"
+                >
+                  <Download className="h-3 w-3" />
+                  <span>{t("media.download")}</span>
+                </button>
+              </div>
+            )}
             {pageNumbers.map((pageNum) => (
               <PdfPageCanvas
                 key={pageNum}

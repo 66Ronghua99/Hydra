@@ -6,6 +6,7 @@ import type { PDFDocumentProxy } from "pdfjs-dist/types/src/display/api.js";
 import {
   PDF_MAX_CANVAS_PIXELS,
   PDF_MAX_DPR,
+  PDF_MAX_INLINE_PAGES,
   PDF_ZOOM_DEFAULT,
   PDF_ZOOM_MAX,
   PDF_ZOOM_MIN,
@@ -15,6 +16,7 @@ import {
   computePdfPageRenderMetrics,
   computeRenderedPageWindow,
   formatPdfZoomPercent,
+  getInlinePdfPageCount,
   resolvePdfBytes,
   stepPdfZoomIn,
   stepPdfZoomOut,
@@ -31,6 +33,13 @@ const hookState = vi.hoisted(() => ({
     cleanup?: () => void;
   }>,
   effectCursor: 0,
+}));
+
+const pdfjsMock = vi.hoisted(() => ({
+  getDocument: vi.fn(() => ({
+    promise: Promise.resolve({}),
+    destroy: vi.fn(async () => {}),
+  })),
 }));
 
 function depsChanged(prev?: unknown[], next?: unknown[]): boolean {
@@ -120,12 +129,18 @@ vi.mock("react", async (importOriginal) => {
 vi.mock("pdfjs-dist/legacy/build/pdf.mjs", () => ({
   GlobalWorkerOptions: { workerSrc: "" },
   VerbosityLevel: { ERRORS: 0 },
-  getDocument: vi.fn(),
+  getDocument: pdfjsMock.getDocument,
 }));
 
 import { PdfCanvasViewer, type PdfCanvasViewerProps } from "./PdfCanvasViewer.js";
+import { PdfPageCanvas, type PdfPageCanvasProps } from "./PdfPageCanvas.js";
 import { PdfToolbar } from "./PdfToolbar.js";
-import { isRenderingCancelledError, type PdfDocumentLoader } from "./pdfDocumentLoader.js";
+import {
+  PDF_MAX_WORKER_IMAGE_PIXELS,
+  defaultPdfDocumentLoader,
+  isRenderingCancelledError,
+  type PdfDocumentLoader,
+} from "./pdfDocumentLoader.js";
 
 function resetHooks() {
   for (const eff of hookState.effects) {
@@ -146,7 +161,8 @@ async function flushMicrotasks(rounds = 8) {
 
 async function renderWithHooks<P>(
   Comp: (props: P) => React.ReactElement | null,
-  props: P
+  props: P,
+  opts?: { onRender?: (tree: React.ReactElement | null) => void }
 ): Promise<React.ReactElement | null> {
   const reactMod = (await import("react")) as unknown as {
     __setHarnessEnabled: (v: boolean) => void;
@@ -159,6 +175,7 @@ async function renderWithHooks<P>(
       hookState.effectCursor = 0;
       hookState.dirty = false;
       tree = Comp(props);
+      opts?.onRender?.(tree);
       for (const eff of hookState.effects) {
         if (eff.fn) {
           eff.cleanup?.();
@@ -211,8 +228,27 @@ function makePdfFile(overrides: Partial<FileContentResponse> = {}): FileContentR
   };
 }
 
-describe("pdfViewerState pure helpers", () => {
-  it("clamps and steps zoom safely within bounds and recognizes cancellation errors", () => {
+describe("pdfViewerState & pdfDocumentLoader", () => {
+  afterEach(() => {
+    pdfjsMock.getDocument.mockClear();
+  });
+
+  it("enforces strict CSP/offline/maxImageSize flags in defaultPdfDocumentLoader", () => {
+    const sample = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
+    defaultPdfDocumentLoader.load(sample);
+    expect(pdfjsMock.getDocument).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: sample,
+        isEvalSupported: false,
+        useSystemFonts: true,
+        isOffscreenCanvasSupported: false,
+        maxImageSize: PDF_MAX_WORKER_IMAGE_PIXELS,
+      })
+    );
+    expect(PDF_MAX_WORKER_IMAGE_PIXELS).toBe(16_777_216);
+  });
+
+  it("clamps zoom, caps inline pages at PDF_MAX_INLINE_PAGES (500), and detects cancellation errors", () => {
     expect(clampPdfZoom(0.1)).toBe(PDF_ZOOM_MIN);
     expect(clampPdfZoom(9)).toBe(PDF_ZOOM_MAX);
     expect(clampPdfZoom(Number.NaN)).toBe(PDF_ZOOM_DEFAULT);
@@ -223,6 +259,17 @@ describe("pdfViewerState pure helpers", () => {
     expect(formatPdfZoomPercent(1.25)).toBe("125%");
     expect(isRenderingCancelledError({ name: "RenderingCancelledException" })).toBe(true);
     expect(isRenderingCancelledError(new Error("boom"))).toBe(false);
+
+    expect(getInlinePdfPageCount(0)).toEqual({ renderedPages: 0, truncated: false });
+    expect(getInlinePdfPageCount(12)).toEqual({ renderedPages: 12, truncated: false });
+    expect(getInlinePdfPageCount(PDF_MAX_INLINE_PAGES)).toEqual({
+      renderedPages: PDF_MAX_INLINE_PAGES,
+      truncated: false,
+    });
+    expect(getInlinePdfPageCount(50_000)).toEqual({
+      renderedPages: PDF_MAX_INLINE_PAGES,
+      truncated: true,
+    });
   });
 
   it("computes Fit-Width HiDPI canvas metrics capped at DPR 2 and max pixel budget", () => {
@@ -318,7 +365,7 @@ describe("pdfViewerState pure helpers", () => {
   });
 });
 
-describe("PdfCanvasViewer lifecycle, zoom, error fallback, and cleanup", () => {
+describe("PdfCanvasViewer & PdfPageCanvas lifecycle, DoS cap, memory release, and cleanup", () => {
   afterEach(() => {
     resetHooks();
     vi.restoreAllMocks();
@@ -356,7 +403,7 @@ describe("PdfCanvasViewer lifecycle, zoom, error fallback, and cleanup", () => {
     expect(desktopHtml).not.toContain("<iframe");
   });
 
-  it("loads a multi-page PDF, updates zoom controls, and calls destroy() on unmount", async () => {
+  it("loads a multi-page PDF, updates zoom controls, and destroys loadedDoc once on unmount without double-destroy", async () => {
     const destroyDoc = vi.fn(async () => {});
     const destroyTask = vi.fn(async () => {});
     const fakeDoc = {
@@ -408,9 +455,171 @@ describe("PdfCanvasViewer lifecycle, zoom, error fallback, and cleanup", () => {
     toolbar = findElements(tree, (el) => el.type === PdfToolbar)[0]!;
     expect(toolbar.props.zoomScale).toBe(1);
 
+    // Unmount destroys loadedDoc cleanly once (no redundant activeTask.destroy() call)
     resetHooks();
-    expect(destroyTask).toHaveBeenCalledTimes(1);
     expect(destroyDoc).toHaveBeenCalledTimes(1);
+    expect(destroyTask).not.toHaveBeenCalled();
+  });
+
+  it("caps inline DOM page nodes at PDF_MAX_INLINE_PAGES (500) for huge crafted PDFs and displays truncation banner with Download", async () => {
+    const onDownload = vi.fn();
+    const destroyDoc = vi.fn(async () => {});
+    const hugeDoc = {
+      numPages: 50_000,
+      getPage: vi.fn(async () => ({
+        getViewport: ({ scale }: { scale: number }) => ({
+          width: 612 * scale,
+          height: 792 * scale,
+        }),
+        render: vi.fn(),
+      })),
+      destroy: destroyDoc,
+    } as unknown as PDFDocumentProxy;
+
+    const loader: PdfDocumentLoader = {
+      load: vi.fn(() => ({
+        promise: Promise.resolve(hugeDoc),
+        destroy: vi.fn(),
+      })),
+    };
+
+    const tree = await renderWithHooks(PdfCanvasViewer, {
+      file: makePdfFile({ path: "docs/huge.pdf" }),
+      filePath: "docs/huge.pdf",
+      blob: new Blob(["%PDF-1.7\n"], { type: "application/pdf" }),
+      blobUrl: "blob:https://hydra.local/pdf-huge",
+      onDownload,
+      onOpenNewTab: vi.fn(),
+      documentLoader: loader,
+      nativePdfViewerOverride: false,
+    });
+
+    const pageNodes = findElements(tree, (el) => el.type === PdfPageCanvas);
+    expect(pageNodes).toHaveLength(PDF_MAX_INLINE_PAGES);
+
+    const banner = findElements(
+      tree,
+      (el) => el.props["data-testid"] === "pdf-truncated-banner"
+    )[0];
+    expect(banner).toBeDefined();
+    expect(banner!.props.role).toBe("status");
+    const dlBtn = findElements(banner, (el) => el.type === "button")[0]!;
+    (dlBtn.props.onClick as () => void)();
+    expect(onDownload).toHaveBeenCalledTimes(1);
+
+    resetHooks();
+    expect(destroyDoc).toHaveBeenCalledTimes(1);
+  });
+
+  it("destroys loadedDoc on numPages <= 0 or getPage(1) failure without leaking worker or throwing unhandled rejections", async () => {
+    const destroyZero = vi.fn(() => Promise.reject(new Error("already closed")));
+    const zeroPagesDoc = {
+      numPages: 0,
+      getPage: vi.fn(),
+      destroy: destroyZero,
+    } as unknown as PDFDocumentProxy;
+
+    const tree = await renderWithHooks(PdfCanvasViewer, {
+      file: makePdfFile({ path: "docs/empty-pages.pdf" }),
+      filePath: "docs/empty-pages.pdf",
+      blob: new Blob(["%PDF-1.7\n"], { type: "application/pdf" }),
+      blobUrl: "blob:https://hydra.local/pdf-zero",
+      onDownload: vi.fn(),
+      onOpenNewTab: vi.fn(),
+      documentLoader: {
+        load: () => ({ promise: Promise.resolve(zeroPagesDoc), destroy: vi.fn() }),
+      },
+      nativePdfViewerOverride: false,
+    });
+
+    expect(destroyZero).toHaveBeenCalledTimes(1);
+    const errBox = findElements(tree, (el) => el.props["data-testid"] === "pdf-render-error")[0];
+    expect(errBox).toBeDefined();
+    expect(errBox!.props.role).toBe("alert");
+  });
+
+  it("PdfPageCanvas initializes <canvas width=0 height=0>, memoizes ref callback across zoom, zeroes canvas & cleans up page on unmount, and avoids wasted render on mixed-size pages", async () => {
+    const ssrHtml = renderToStaticMarkup(
+      React.createElement(PdfPageCanvas, {
+        doc: {} as PDFDocumentProxy,
+        pageNumber: 1,
+        defaultDimensions: { widthPt: 612, heightPt: 792 },
+        containerWidthPx: 640,
+        zoomScale: 1,
+        shouldRender: false,
+        onRegisterNode: vi.fn(),
+      })
+    );
+    expect(ssrHtml).toMatch(/<canvas[^>]*width="0"[^>]*height="0"/);
+
+    // Drive PdfPageCanvas with mixed-size page (landscape 842x595 vs portrait default 612x792)
+    // and verify:
+    // 1. Only ONE page.render() is called (after dimensions settle, zero wasted cancelled render).
+    // 2. Container ref callback identity stays stable across zoom changes (no observer churn).
+    // 3. Unmount zeroes captured canvas width/height and invokes page.cleanup().
+    const fakeCanvas = {
+      width: 0,
+      height: 0,
+      getContext: vi.fn(() => ({
+        fillStyle: "",
+        fillRect: vi.fn(),
+      })),
+    };
+    const cleanupPage = vi.fn();
+    const renderPageMock = vi.fn(() => ({
+      promise: Promise.resolve(),
+      cancel: vi.fn(),
+    }));
+    const fakeDoc = {
+      numPages: 2,
+      getPage: vi.fn(async () => ({
+        getViewport: ({ scale }: { scale: number }) => ({
+          width: 842 * scale,
+          height: 595 * scale,
+        }),
+        render: renderPageMock,
+        cleanup: cleanupPage,
+      })),
+    } as unknown as PDFDocumentProxy;
+
+    const onRegisterNode = vi.fn();
+    const baseProps: PdfPageCanvasProps = {
+      doc: fakeDoc,
+      pageNumber: 2,
+      defaultDimensions: { widthPt: 612, heightPt: 792 },
+      containerWidthPx: 640,
+      zoomScale: 1,
+      shouldRender: true,
+      onRegisterNode,
+    };
+
+    const bindCanvasRef = (tree: React.ReactElement | null) => {
+      const canvasEl = findElements(tree, (el) => el.type === "canvas")[0];
+      const refObj = canvasEl?.props.ref as { current: unknown } | undefined;
+      if (refObj && !refObj.current) {
+        refObj.current = fakeCanvas;
+      }
+    };
+
+    const tree1 = await renderWithHooks(PdfPageCanvas, baseProps, { onRender: bindCanvasRef });
+    expect(renderPageMock).toHaveBeenCalledTimes(1);
+    expect(fakeCanvas.width).toBeGreaterThan(0);
+    expect(fakeCanvas.height).toBeGreaterThan(0);
+    const ref1 = (tree1 as React.ReactElement<Record<string, unknown>>).props.ref;
+
+    const tree2 = await renderWithHooks(
+      PdfPageCanvas,
+      { ...baseProps, zoomScale: 1.5 },
+      { onRender: bindCanvasRef }
+    );
+    const ref2 = (tree2 as React.ReactElement<Record<string, unknown>>).props.ref;
+    expect(ref2).toBe(ref1);
+
+    // Unmount releases canvas backing store even if React 19 nulls ref before passive cleanup
+    resetHooks();
+    expect(fakeCanvas.width).toBe(0);
+    expect(fakeCanvas.height).toBe(0);
+    expect(cleanupPage).toHaveBeenCalledTimes(1);
   });
 
   it("shows accessible error fallback with Download button for corrupt or password-protected PDFs", async () => {

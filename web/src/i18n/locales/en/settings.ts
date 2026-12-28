@@ -97,8 +97,6 @@ export const EN_SETTINGS = {
   // MediaFilePreview
   "media.decodeFailed": "Failed to decode media file for preview",
   "media.unableToPreview": "Unable to preview {{name}}: {{error}}",
-  "media.pdfFallbackHint":
-    "If inline preview is unavailable on your browser, open in a new tab or download.",
   "media.openPdfNewTabTitle": "Open PDF in a new browser tab",
   "media.openInNewTab": "Open in New Tab",
   "media.downloadTitle": "Download {{name}}",
@@ -116,6 +114,8 @@ export const EN_SETTINGS = {
     "Unable to render {{name}} inline. The PDF may be corrupted or unsupported — download it to inspect locally.",
   "media.pdfPasswordProtected":
     "{{name}} is password-protected and cannot be previewed inline. Download the file to open it locally.",
+  "media.pdfPagesTruncated":
+    "Showing the first {{shown}} of {{total}} pages inline to keep memory usage low. Download the file to view all pages.",
   "media.imageZoomModeAria": "Image zoom mode",
   "media.fitTitle": "Fit image to viewport",
   "media.fit": "Fit",

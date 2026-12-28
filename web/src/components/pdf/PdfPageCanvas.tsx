@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Loader2 } from "lucide-react";
 import type {
   PDFDocumentProxy,
@@ -24,8 +24,8 @@ export interface PdfPageCanvasProps {
 
 /**
  * Single-page lazy PDF `<canvas>` renderer with HiDPI scaling, active `renderTask.cancel()`
- * teardown on zoom/resize/unmount, and offscreen canvas bitmap eviction when scrolled out
- * of the active viewport buffer window.
+ * teardown on zoom/resize/unmount, offscreen canvas bitmap & worker page resource eviction,
+ * and guaranteed canvas GPU backing-store release on unmount.
  */
 export function PdfPageCanvas({
   doc,
@@ -39,9 +39,38 @@ export function PdfPageCanvas({
   const { t } = useTranslation();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const renderTaskRef = useRef<RenderTask | null>(null);
+  const pageProxyRef = useRef<PDFPageProxy | null>(null);
   const [dimensions, setDimensions] = useState<PdfPageDimensions>(defaultDimensions);
   const [rendered, setRendered] = useState(false);
   const [pageError, setPageError] = useState(false);
+
+  // Memoize ref callback so zoom/re-renders never churn IntersectionObserver unobserve/observe.
+  const handleContainerRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      onRegisterNode(pageNumber, node);
+    },
+    [onRegisterNode, pageNumber]
+  );
+
+  // Capture canvas node before React 19 passive cleanup nulls canvasRef.current so
+  // switching files or closing FileViewerModal always releases GPU/RAM bitmap backing stores.
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    return () => {
+      if (canvas) {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
+      if (pageProxyRef.current) {
+        try {
+          pageProxyRef.current.cleanup();
+        } catch {
+          // Ignore cleanup errors during teardown.
+        }
+        pageProxyRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     setDimensions(defaultDimensions);
@@ -73,6 +102,17 @@ export function PdfPageCanvas({
       }
     };
 
+    const releasePageProxy = () => {
+      if (pageProxyRef.current) {
+        try {
+          pageProxyRef.current.cleanup();
+        } catch {
+          // Ignore cleanup errors on already-released page proxies.
+        }
+        pageProxyRef.current = null;
+      }
+    };
+
     if (!shouldRender) {
       cancelActiveRender();
       const canvas = canvasRef.current;
@@ -80,6 +120,7 @@ export function PdfPageCanvas({
         canvas.width = 0;
         canvas.height = 0;
       }
+      releasePageProxy();
       setRendered(false);
       setPageError(false);
       return;
@@ -90,34 +131,30 @@ export function PdfPageCanvas({
       try {
         const page: PDFPageProxy = await doc.getPage(pageNumber);
         if (cancelled) return;
+        pageProxyRef.current = page;
 
         const baseViewport = page.getViewport({ scale: 1 });
         const nextDims: PdfPageDimensions = {
           widthPt: baseViewport.width,
           heightPt: baseViewport.height,
         };
+        // If a mixed-size page differs from the current box dimensions, update state and let
+        // the re-render trigger a single clean page.render() instead of starting one to cancel.
         if (
           Math.abs(nextDims.widthPt - dimensions.widthPt) > 1 ||
           Math.abs(nextDims.heightPt - dimensions.heightPt) > 1
         ) {
           setDimensions(nextDims);
+          return;
         }
-
-        const pageMetrics = computePdfPageRenderMetrics({
-          pageWidthPt: nextDims.widthPt,
-          pageHeightPt: nextDims.heightPt,
-          containerWidthPx,
-          zoomScale,
-          devicePixelRatio: typeof window !== "undefined" ? window.devicePixelRatio : 1,
-        });
 
         const canvas = canvasRef.current;
         if (!canvas || cancelled) return;
 
         cancelActiveRender();
 
-        canvas.width = pageMetrics.canvasWidth;
-        canvas.height = pageMetrics.canvasHeight;
+        canvas.width = metrics.canvasWidth;
+        canvas.height = metrics.canvasHeight;
         const ctx = canvas.getContext("2d", { alpha: false });
         if (!ctx || cancelled) return;
 
@@ -125,7 +162,7 @@ export function PdfPageCanvas({
         ctx.fillStyle = "#ffffff";
         ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-        const renderViewport = page.getViewport({ scale: pageMetrics.renderScale });
+        const renderViewport = page.getViewport({ scale: metrics.renderScale });
         const task = page.render({
           canvasContext: ctx,
           viewport: renderViewport,
@@ -152,18 +189,19 @@ export function PdfPageCanvas({
       cancelActiveRender();
     };
   }, [
-    containerWidthPx,
+    doc,
+    metrics.canvasHeight,
+    metrics.canvasWidth,
+    metrics.renderScale,
     dimensions.heightPt,
     dimensions.widthPt,
-    doc,
     pageNumber,
     shouldRender,
-    zoomScale,
   ]);
 
   return (
     <div
-      ref={(node) => onRegisterNode(pageNumber, node)}
+      ref={handleContainerRef}
       data-testid={`pdf-page-${pageNumber}`}
       data-pdf-page={pageNumber}
       data-pdf-rendered={rendered ? "true" : "false"}
@@ -175,6 +213,8 @@ export function PdfPageCanvas({
     >
       <canvas
         ref={canvasRef}
+        width={0}
+        height={0}
         data-testid={`pdf-canvas-${pageNumber}`}
         aria-label={t("media.pdfPageAria", { page: pageNumber })}
         style={{

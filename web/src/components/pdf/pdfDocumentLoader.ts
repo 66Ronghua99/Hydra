@@ -29,10 +29,14 @@ export function isRenderingCancelledError(err: unknown): boolean {
   return (err as { name?: unknown }).name === "RenderingCancelledException";
 }
 
+/** Cap individual embedded raster images decoded inside the PDF.js worker to 16 MP. */
+export const PDF_MAX_WORKER_IMAGE_PIXELS = 16_777_216;
+
 /**
  * Isolated pdfjs-dist/legacy engine adapter. Keeps worker URL, strict CSP flags
- * (`isEvalSupported: false`), offline font settings, and older Chromium workarounds
- * encapsulated in a single module so future engine upgrades touch only this file.
+ * (`isEvalSupported: false`), offline font settings, worker image pixel cap, and
+ * older Chromium workarounds encapsulated in a single module so future engine
+ * upgrades touch only this file.
  */
 export const defaultPdfDocumentLoader: PdfDocumentLoader = {
   load(data: Uint8Array): PdfLoadingHandle {
@@ -44,6 +48,8 @@ export const defaultPdfDocumentLoader: PdfDocumentLoader = {
       useSystemFonts: true,
       // Avoid older Android Chromium OffscreenCanvas 2D bugs inside Web Workers.
       isOffscreenCanvasSupported: false,
+      // Guard worker heap against decompression-bomb raster images inside malicious PDFs.
+      maxImageSize: PDF_MAX_WORKER_IMAGE_PIXELS,
       verbosity: pdfjsLib.VerbosityLevel.ERRORS,
     });
     return {
