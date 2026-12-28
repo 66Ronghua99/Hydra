@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AtSign, FolderOpen, ImagePlus, Loader2, Slash, X } from "lucide-react";
 import {
   ActionCreateSession,
@@ -22,6 +22,7 @@ import {
   resolveInitialRuntimeFromCatalog,
 } from "./coworkers/useCoworkerCliCatalog.js";
 import { ComposerAttachmentBar } from "./ComposerAttachmentBar.js";
+import { DirectImageFileInput } from "./DirectImageFileInput.js";
 import {
   FileMentionPopover,
   type FileMentionPopoverHandle,
@@ -42,11 +43,11 @@ import {
   type ActiveSlashTrigger,
 } from "../utils/slashCommand.js";
 import {
-  ALLOWED_IMAGE_MIMES,
   MAX_PROMPT_FILES,
   MAX_PROMPT_IMAGES,
   MAX_TOTAL_IMAGE_BYTES,
   fileDraftKey,
+  isSelectableImageFile,
   processImageFile,
   revokeImageDraft,
   revokeImageDrafts,
@@ -269,7 +270,6 @@ export function NewSessionModal({
   const nativeSupported = catalog ? catalog.native_supported : true;
   const supportsImages =
     nativeSupported && (catalog?.prompt_capabilities ? catalog.prompt_capabilities.image : true);
-  const imageInputId = `hydra-new-session-image-input-${useId()}`;
   const supportsFiles = nativeSupported && isAbsolutePath(projectPath);
   const imageAttachDisabled =
     !supportsImages || busy || processingImages || attachedImages.length >= MAX_PROMPT_IMAGES;
@@ -659,23 +659,6 @@ export function NewSessionModal({
                   {t("newSession.initialPrompt")}
                 </span>
                 <div className="flex items-center gap-1">
-                  <input
-                    id={imageInputId}
-                    ref={imageInputRef}
-                    type="file"
-                    accept={ALLOWED_IMAGE_MIMES.join(",")}
-                    multiple
-                    disabled={imageAttachDisabled}
-                    aria-hidden="true"
-                    tabIndex={-1}
-                    className="sr-only"
-                    onChange={(e) => {
-                      if (e.target.files && e.target.files.length > 0) {
-                        void addImageFiles(e.target.files);
-                      }
-                      e.target.value = "";
-                    }}
-                  />
                   <button
                     type="button"
                     disabled={!supportsSlashCommands || busy}
@@ -712,38 +695,38 @@ export function NewSessionModal({
                     <Slash className="h-3 w-3" />
                     <span>{t("newSession.cmdLabel")}</span>
                   </button>
-                  <label
-                    htmlFor={imageAttachDisabled ? undefined : imageInputId}
-                    role="button"
-                    tabIndex={imageAttachDisabled ? -1 : 0}
-                    aria-disabled={imageAttachDisabled || undefined}
-                    onClick={(e) => {
-                      if (imageAttachDisabled) e.preventDefault();
-                    }}
-                    onKeyDown={(e) => {
-                      if (imageAttachDisabled) return;
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        imageInputRef.current?.click();
-                      }
-                    }}
+                  <DirectImageFileInput
+                    disabled={imageAttachDisabled}
+                    ariaLabel={t("newSession.imageLabel")}
                     title={t("newSession.attachImageTitle", {
                       count: attachedImages.length,
                       max: MAX_PROMPT_IMAGES,
                     })}
+                    containerTestId="new-session-attach-image-btn"
+                    inputTestId="new-session-image-input"
+                    inputRef={imageInputRef}
+                    onFilesSelected={(files) => {
+                      void addImageFiles(files);
+                    }}
                     className={`inline-flex items-center gap-1 rounded-md border border-line bg-surface-subtle px-2 py-0.5 text-[11px] text-fg-secondary transition ${
                       imageAttachDisabled
                         ? "opacity-40 cursor-not-allowed"
-                        : "cursor-pointer hover:bg-hover hover:text-fg"
+                        : "hover:bg-hover hover:text-fg"
                     }`}
                   >
-                    {processingImages ? (
-                      <Loader2 className="h-3 w-3 animate-spin" />
-                    ) : (
-                      <ImagePlus className="h-3 w-3" />
+                    {({ pickerPending }) => (
+                      <>
+                        <span className="pointer-events-none inline-flex items-center">
+                          {pickerPending || processingImages ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <ImagePlus className="h-3 w-3" />
+                          )}
+                        </span>
+                        <span className="pointer-events-none">{t("newSession.imageLabel")}</span>
+                      </>
                     )}
-                    <span>{t("newSession.imageLabel")}</span>
-                  </label>
+                  </DirectImageFileInput>
                   <button
                     type="button"
                     disabled={!supportsFiles || busy || attachedFiles.length >= MAX_PROMPT_FILES}
@@ -893,7 +876,7 @@ export function NewSessionModal({
                   }}
                   onPaste={(e) => {
                     const items = Array.from(e.clipboardData?.files ?? []).filter((f) =>
-                      f.type.startsWith("image/")
+                      isSelectableImageFile(f)
                     );
                     if (items.length > 0) {
                       e.preventDefault();

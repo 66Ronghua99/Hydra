@@ -21,6 +21,7 @@ import type {
 } from "@hydra/protocol";
 import { ComposerAttachmentBar } from "../ComposerAttachmentBar.js";
 import { ComposerControlStrip, type ConfigUpdatePatch } from "../ComposerControlStrip.js";
+import { DirectImageFileInput } from "../DirectImageFileInput.js";
 import {
   FileMentionPopover,
   type FileMentionPopoverHandle,
@@ -42,9 +43,10 @@ import { useTranslation } from "../../i18n/index.js";
 import type { useChatComposerKeyboard } from "../../utils/composerKeyboard.js";
 import type { ActiveFileMention } from "../../utils/fileMention.js";
 import {
-  ALLOWED_IMAGE_MIMES,
+  IMAGE_FILE_INPUT_ACCEPT,
   MAX_PROMPT_FILES,
   MAX_PROMPT_IMAGES,
+  isSelectableImageFile,
   type ComposerFileDraft,
   type ComposerImageDraft,
 } from "../../utils/imageAttachment.js";
@@ -388,7 +390,7 @@ export function SessionChatComposerDock({
         e.preventDefault();
         onDragActiveChange(false);
         const dropped = Array.from(e.dataTransfer.files).filter((f) =>
-          f.type.startsWith("image/")
+          isSelectableImageFile(f)
         );
         if (dropped.length > 0) {
           onAddImageFiles(dropped);
@@ -541,25 +543,27 @@ export function SessionChatComposerDock({
           onRemoveFile={onRemoveFile}
         />
 
-        <input
-          id={imageInputId}
-          data-testid="session-image-input"
-          ref={imageInputRef}
-          type="file"
-          accept={ALLOWED_IMAGE_MIMES.join(",")}
-          multiple
-          disabled={imageAttachDisabled}
-          aria-hidden="true"
-          tabIndex={-1}
-          className="sr-only"
-          onChange={(e) => {
-            if (e.target.files && e.target.files.length > 0) {
-              setActionsSheetOpen(false);
-              onAddImageFiles(e.target.files);
-            }
-            e.target.value = "";
-          }}
-        />
+        {!isMobile && (
+          <input
+            id={imageInputId}
+            data-testid="session-image-input"
+            ref={imageInputRef}
+            type="file"
+            accept={IMAGE_FILE_INPUT_ACCEPT}
+            multiple
+            disabled={imageAttachDisabled}
+            aria-hidden="true"
+            tabIndex={-1}
+            className="sr-only"
+            onChange={(e) => {
+              const picked = e.target.files ? Array.from(e.target.files) : [];
+              e.target.value = "";
+              if (picked.length > 0) {
+                onAddImageFiles(picked);
+              }
+            }}
+          />
+        )}
 
         <div className="relative flex items-end gap-1.5">
           {activeSlash && supportsSlashCommands && (
@@ -589,7 +593,10 @@ export function SessionChatComposerDock({
               type="button"
               data-testid="mobile-session-plus-btn"
               disabled={Boolean(composerDisabled) || sending || pendingInteractions.length > 0}
-              onClick={() => setActionsSheetOpen(true)}
+              onClick={() => {
+                textareaRef.current?.blur();
+                setActionsSheetOpen(true);
+              }}
               aria-label={t("chat.composer.mobileMoreActionsAria")}
               className="h-10 w-10 shrink-0 inline-flex items-center justify-center rounded-full border border-line bg-surface hover:bg-hover text-fg-secondary hover:text-fg disabled:opacity-40 transition"
             >
@@ -716,7 +723,7 @@ export function SessionChatComposerDock({
               onPaste={(e) => {
                 if (sending || attachmentsDisabled) return;
                 const items = Array.from(e.clipboardData?.files ?? []).filter((f) =>
-                  f.type.startsWith("image/")
+                  isSelectableImageFile(f)
                 );
                 if (items.length > 0) {
                   e.preventDefault();
@@ -772,47 +779,51 @@ export function SessionChatComposerDock({
             onClose={() => setActionsSheetOpen(false)}
           >
             <div className="space-y-2">
-              <label
-                htmlFor={imageAttachDisabled ? undefined : imageInputId}
-                data-testid="mobile-session-attach-image-label"
-                role="button"
-                tabIndex={imageAttachDisabled ? -1 : 0}
-                aria-disabled={imageAttachDisabled || undefined}
-                onClick={(e) => {
-                  if (imageAttachDisabled) e.preventDefault();
-                }}
-                onKeyDown={(e) => {
-                  if (imageAttachDisabled) return;
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    imageInputRef.current?.click();
-                  }
+              <DirectImageFileInput
+                disabled={imageAttachDisabled}
+                ariaLabel={t("chat.composer.mobileAttachImage")}
+                containerTestId="mobile-session-attach-image-label"
+                inputTestId="session-image-input"
+                inputRef={imageInputRef}
+                onFilesSelected={(files) => {
+                  onAddImageFiles(files);
+                  setActionsSheetOpen(false);
                 }}
                 className={`w-full min-h-[44px] flex items-center gap-3 rounded-xl border border-line bg-surface-subtle px-3.5 py-2.5 text-left transition ${
                   imageAttachDisabled
                     ? "opacity-45 cursor-not-allowed"
-                    : "cursor-pointer hover:bg-hover active:bg-active"
+                    : "hover:bg-hover active:bg-active"
                 }`}
               >
-                <span className="h-9 w-9 rounded-lg border border-line bg-surface inline-flex items-center justify-center shrink-0 text-accent-text">
-                  <ImagePlus className="h-4.5 w-4.5" />
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className="block text-xs font-semibold text-fg">
-                    {t("chat.composer.mobileAttachImage")}
-                  </span>
-                  <span className="block text-[11px] text-fg-muted truncate">
-                    {!isNativeControl
-                      ? t("chat.view.imageRequiresNative")
-                      : !supportsImages
-                        ? t("chat.view.imageUnsupported")
-                        : t("chat.composer.mobileAttachImageHint", {
-                            count: attachedImages.length,
-                            max: MAX_PROMPT_IMAGES,
-                          })}
-                  </span>
-                </span>
-              </label>
+                {({ pickerPending }) => (
+                  <>
+                    <span className="pointer-events-none h-9 w-9 rounded-lg border border-line bg-surface inline-flex items-center justify-center shrink-0 text-accent-text">
+                      {pickerPending || processingImages ? (
+                        <Loader2 className="h-4.5 w-4.5 animate-spin" />
+                      ) : (
+                        <ImagePlus className="h-4.5 w-4.5" />
+                      )}
+                    </span>
+                    <span className="pointer-events-none min-w-0 flex-1">
+                      <span className="block text-xs font-semibold text-fg">
+                        {t("chat.composer.mobileAttachImage")}
+                      </span>
+                      <span className="block text-[11px] text-fg-muted truncate">
+                        {pickerPending
+                          ? t("chat.composer.openingPhotoPicker")
+                          : !isNativeControl
+                            ? t("chat.view.imageRequiresNative")
+                            : !supportsImages
+                              ? t("chat.view.imageUnsupported")
+                              : t("chat.composer.mobileAttachImageHint", {
+                                  count: attachedImages.length,
+                                  max: MAX_PROMPT_IMAGES,
+                                })}
+                      </span>
+                    </span>
+                  </>
+                )}
+              </DirectImageFileInput>
 
               <button
                 type="button"

@@ -21,6 +21,7 @@ export const EN_CHAT = {
   "chat.composer.mobileActionsTitle": "Actions",
   "chat.composer.mobileAttachImage": "Upload Image",
   "chat.composer.mobileAttachImageHint": "Choose from photo library or files ({{count}}/{{max}})",
+  "chat.composer.openingPhotoPicker": "Opening photo picker...",
   "chat.composer.mobileAttachFile": "Reference Project File (@)",
   "chat.composer.mobileAttachFileHint": "Insert workspace file context ({{count}}/{{max}})",
   "chat.composer.mobileSlashCommands": "Slash Commands (/)",

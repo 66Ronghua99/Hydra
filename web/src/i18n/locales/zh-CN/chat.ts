@@ -23,6 +23,7 @@ export const ZH_CN_CHAT: Record<keyof typeof EN_CHAT, string> = {
   "chat.composer.mobileActionsTitle": "快捷操作",
   "chat.composer.mobileAttachImage": "上传图片",
   "chat.composer.mobileAttachImageHint": "从相册或文件选择图片（{{count}}/{{max}}）",
+  "chat.composer.openingPhotoPicker": "正在打开相册...",
   "chat.composer.mobileAttachFile": "引用项目文件 (@)",
   "chat.composer.mobileAttachFileHint": "插入工作区文件上下文（{{count}}/{{max}}）",
   "chat.composer.mobileSlashCommands": "Slash 指令 (/)",

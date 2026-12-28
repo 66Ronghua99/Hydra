@@ -1,6 +1,7 @@
 import React from "react";
-import { AtSign, Check, ChevronDown, ImagePlus, Search, Star } from "lucide-react";
+import { AtSign, Check, ChevronDown, ImagePlus, Loader2, Search, Star } from "lucide-react";
 import type { WorkroomMember, WorkroomSummary } from "@hydra/protocol";
+import { DirectImageFileInput } from "../DirectImageFileInput.js";
 import { MobileBottomSheet } from "../mobile/MobileBottomSheet.js";
 import { MAX_PROMPT_FILES, MAX_PROMPT_IMAGES } from "../../utils/imageAttachment.js";
 import type { TranslateFn } from "../../i18n/index.js";
@@ -140,8 +141,9 @@ export function renderRoomFeedComposerMobileSheets(opts: {
   t: TranslateFn;
   workroom: WorkroomSummary;
   primaryPath: string;
-  imageInputId: string;
+  imageInputRef?: React.RefObject<HTMLInputElement | null>;
   imageAttachDisabled: boolean;
+  processingImages?: boolean;
   fileAttachDisabled: boolean;
   attachedImagesCount: number;
   attachedFilesCount: number;
@@ -154,14 +156,16 @@ export function renderRoomFeedComposerMobileSheets(opts: {
   onRecipientQueryChange: (q: string) => void;
   onToggleRecipient: (id: string) => void;
   onCloseActionsSheet: () => void;
+  onSelectImageFiles: (files: File[]) => void;
   onOpenFilePicker: () => void;
 }) {
   const {
     t,
     workroom,
     primaryPath,
-    imageInputId,
+    imageInputRef,
     imageAttachDisabled,
+    processingImages = false,
     fileAttachDisabled,
     attachedImagesCount,
     attachedFilesCount,
@@ -174,6 +178,7 @@ export function renderRoomFeedComposerMobileSheets(opts: {
     onRecipientQueryChange,
     onToggleRecipient,
     onCloseActionsSheet,
+    onSelectImageFiles,
     onOpenFilePicker,
   } = opts;
 
@@ -320,34 +325,47 @@ export function renderRoomFeedComposerMobileSheets(opts: {
         onClose={onCloseActionsSheet}
       >
         <div className="space-y-2">
-          <label
-            htmlFor={imageAttachDisabled ? undefined : imageInputId}
-            data-testid="mobile-attach-image-label"
-            aria-disabled={imageAttachDisabled || undefined}
-            onClick={(e) => {
-              if (imageAttachDisabled) e.preventDefault();
+          <DirectImageFileInput
+            disabled={imageAttachDisabled}
+            ariaLabel={t("mobile.workroom.attachImageAction")}
+            containerTestId="mobile-attach-image-label"
+            inputTestId="feed-image-input"
+            inputRef={imageInputRef}
+            onFilesSelected={(files) => {
+              onSelectImageFiles(files);
+              onCloseActionsSheet();
             }}
-            className={`w-full flex items-center gap-3 rounded-xl border border-line bg-surface-subtle px-3.5 py-3 text-left transition ${
+            className={`w-full min-h-[44px] flex items-center gap-3 rounded-xl border border-line bg-surface-subtle px-3.5 py-3 text-left transition ${
               imageAttachDisabled
                 ? "opacity-45 cursor-not-allowed"
-                : "cursor-pointer hover:bg-hover active:bg-active"
+                : "hover:bg-hover active:bg-active"
             }`}
           >
-            <span className="h-9 w-9 rounded-lg border border-line bg-surface inline-flex items-center justify-center shrink-0 text-accent-text">
-              <ImagePlus className="h-4.5 w-4.5" />
-            </span>
-            <span className="min-w-0 flex-1">
-              <span className="block text-xs font-semibold text-fg">
-                {t("mobile.workroom.attachImageAction")}
-              </span>
-              <span className="block text-[11px] text-fg-muted truncate">
-                {t("mobile.workroom.attachImageHint", {
-                  count: attachedImagesCount,
-                  max: MAX_PROMPT_IMAGES,
-                })}
-              </span>
-            </span>
-          </label>
+            {({ pickerPending }) => (
+              <>
+                <span className="pointer-events-none h-9 w-9 rounded-lg border border-line bg-surface inline-flex items-center justify-center shrink-0 text-accent-text">
+                  {pickerPending || processingImages ? (
+                    <Loader2 className="h-4.5 w-4.5 animate-spin" />
+                  ) : (
+                    <ImagePlus className="h-4.5 w-4.5" />
+                  )}
+                </span>
+                <span className="pointer-events-none min-w-0 flex-1">
+                  <span className="block text-xs font-semibold text-fg">
+                    {t("mobile.workroom.attachImageAction")}
+                  </span>
+                  <span className="block text-[11px] text-fg-muted truncate">
+                    {pickerPending
+                      ? t("chat.composer.openingPhotoPicker")
+                      : t("mobile.workroom.attachImageHint", {
+                          count: attachedImagesCount,
+                          max: MAX_PROMPT_IMAGES,
+                        })}
+                  </span>
+                </span>
+              </>
+            )}
+          </DirectImageFileInput>
 
           <button
             type="button"

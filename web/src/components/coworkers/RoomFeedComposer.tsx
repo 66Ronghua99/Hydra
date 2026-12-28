@@ -30,9 +30,10 @@ import {
 } from "./workroomOrgHelpers.js";
 import type { ChatComposerKeyboardHandlers } from "../../utils/composerKeyboard.js";
 import {
-  ALLOWED_IMAGE_MIMES,
+  IMAGE_FILE_INPUT_ACCEPT,
   MAX_PROMPT_FILES,
   MAX_PROMPT_IMAGES,
+  isSelectableImageFile,
   type ComposerFileDraft,
   type ComposerImageDraft,
 } from "../../utils/imageAttachment.js";
@@ -105,6 +106,7 @@ export interface RoomFeedComposerProps {
   imageInputRef?: React.RefObject<HTMLInputElement | null>;
   textareaRef?: React.RefObject<HTMLTextAreaElement | null>;
   isMobile?: boolean;
+  initialActionsSheetOpen?: boolean;
   t: TranslateFn;
   onDraftBodyChange: (value: string) => void;
   onClearQuote: () => void;
@@ -145,6 +147,7 @@ export function RoomFeedComposer({
   imageInputRef,
   textareaRef,
   isMobile = false,
+  initialActionsSheetOpen = false,
   t,
   onDraftBodyChange,
   onClearQuote,
@@ -163,7 +166,7 @@ export function RoomFeedComposer({
   const { isKeyboardOpen } = useMobileKeyboard();
   const [recipientSheetOpen, setRecipientSheetOpen] = useState(false);
   const [recipientQuery, setRecipientQuery] = useState("");
-  const [actionsSheetOpen, setActionsSheetOpen] = useState(false);
+  const [actionsSheetOpen, setActionsSheetOpen] = useState(initialActionsSheetOpen);
 
   const canSend =
     hasSendableContent ??
@@ -392,7 +395,7 @@ export function RoomFeedComposer({
         e.preventDefault();
         onDragActiveChange?.(false);
         const dropped = Array.from(e.dataTransfer.files).filter((f) =>
-          f.type.startsWith("image/")
+          isSelectableImageFile(f)
         );
         if (dropped.length > 0) {
           onAddImageFiles?.(dropped);
@@ -462,26 +465,28 @@ export function RoomFeedComposer({
         onRemoveFile={onRemoveAttachedFile ?? NOOP}
       />
 
-      {/* iOS WebKit Safe File Input: ALWAYS sr-only (NEVER display:none / hidden) */}
-      <input
-        id={imageInputId}
-        ref={imageInputRef}
-        type="file"
-        data-testid="feed-image-input"
-        accept={ALLOWED_IMAGE_MIMES.join(",")}
-        multiple
-        disabled={imageAttachDisabled}
-        aria-hidden="true"
-        tabIndex={-1}
-        className="sr-only"
-        onChange={(e) => {
-          if (e.target.files && e.target.files.length > 0) {
-            onAddImageFiles?.(e.target.files);
-            setActionsSheetOpen(false);
-          }
-          e.target.value = "";
-        }}
-      />
+      {/* Desktop hidden file input paired with toolbar <label htmlFor>; mobile uses DirectImageFileInput inside MobileBottomSheet */}
+      {!isMobile && (
+        <input
+          id={imageInputId}
+          ref={imageInputRef}
+          type="file"
+          data-testid="feed-image-input"
+          accept={IMAGE_FILE_INPUT_ACCEPT}
+          multiple
+          disabled={imageAttachDisabled}
+          aria-hidden="true"
+          tabIndex={-1}
+          className="sr-only"
+          onChange={(e) => {
+            const picked = e.target.files ? Array.from(e.target.files) : [];
+            e.target.value = "";
+            if (picked.length > 0) {
+              onAddImageFiles?.(picked);
+            }
+          }}
+        />
+      )}
 
       {/* Input & Send */}
       <div className="relative flex items-end gap-1.5 sm:gap-2">
@@ -511,7 +516,10 @@ export function RoomFeedComposer({
             type="button"
             data-testid="mobile-composer-plus-btn"
             disabled={isArchived || writesDisabled || sending}
-            onClick={() => setActionsSheetOpen(true)}
+            onClick={() => {
+              textareaRef?.current?.blur();
+              setActionsSheetOpen(true);
+            }}
             aria-label={t("mobile.workroom.moreActionsAria")}
             title={t("mobile.workroom.moreActionsAria")}
             className="h-10 w-10 shrink-0 inline-flex items-center justify-center rounded-full border border-line bg-surface-subtle hover:bg-hover text-fg-secondary hover:text-fg disabled:opacity-40 transition"
@@ -602,7 +610,7 @@ export function RoomFeedComposer({
           onPaste={(e) => {
             if (isArchived || writesDisabled || sending) return;
             const pasted = Array.from(e.clipboardData?.files ?? []).filter((f) =>
-              f.type.startsWith("image/")
+              isSelectableImageFile(f)
             );
             if (pasted.length > 0) {
               e.preventDefault();
@@ -671,8 +679,9 @@ export function RoomFeedComposer({
           t,
           workroom,
           primaryPath,
-          imageInputId,
+          imageInputRef,
           imageAttachDisabled,
+          processingImages,
           fileAttachDisabled,
           attachedImagesCount: attachedImages.length,
           attachedFilesCount: attachedFiles.length,
@@ -685,6 +694,7 @@ export function RoomFeedComposer({
           onRecipientQueryChange: setRecipientQuery,
           onToggleRecipient,
           onCloseActionsSheet: () => setActionsSheetOpen(false),
+          onSelectImageFiles: (files) => onAddImageFiles?.(files),
           onOpenFilePicker: () => onToggleFilePicker?.(),
         })}
     </div>
