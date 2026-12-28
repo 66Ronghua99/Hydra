@@ -2,218 +2,187 @@ package rpcwiring
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/client"
 	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
 	"github.com/66Ronghua99/Hydra/internal/agent/tmux"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
-func (d *Dispatcher) dispatchSessionWrite(ctx context.Context, env protocol.SignedWriteEnvelope) (any, *protocol.RPCError, bool) {
-	switch env.Action {
-	case protocol.ActionTmuxSendKeys:
-		var p struct {
-			PaneID string `json:"pane_id"`
-			Key    string `json:"key"`
+func (d *Dispatcher) registerSessionWriteHandlers(r client.WriteRegistrar) {
+	client.RegisterTypedWrite(r, protocol.ActionTmuxSendKeys, 0, func(ctx context.Context, _ protocol.SignedWriteEnvelope, p struct {
+		PaneID string `json:"pane_id"`
+		Key    string `json:"key"`
+	}) (map[string]any, *protocol.RPCError) {
+		paneID := strings.TrimSpace(p.PaneID)
+		key := strings.TrimSpace(p.Key)
+		if paneID == "" || key == "" {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "pane_id and key are required"}
 		}
-		if err := json.Unmarshal(env.Payload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid tmux_send_keys"}, true
+		if err := tmux.ValidatePaneID(paneID); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
 		}
-		p.PaneID = strings.TrimSpace(p.PaneID)
-		p.Key = strings.TrimSpace(p.Key)
-		if p.PaneID == "" || p.Key == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "pane_id and key are required"}, true
+		if rpcErr := d.verifyTmuxPaneAllowed(ctx, paneID); rpcErr != nil {
+			return nil, rpcErr
 		}
-		if err := tmux.ValidatePaneID(p.PaneID); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}, true
+		if err := d.tmux.SendQuickKey(ctx, paneID, key); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
 		}
-		if rpcErr := d.verifyTmuxPaneAllowed(ctx, p.PaneID); rpcErr != nil {
-			return nil, rpcErr, true
-		}
-		if err := d.tmux.SendQuickKey(ctx, p.PaneID, p.Key); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}, true
-		}
-		return map[string]any{"ok": true}, nil, true
+		return map[string]any{"ok": true}, nil
+	})
 
-	case protocol.ActionSetSessionConfig:
-		var p struct {
-			Agent          string  `json:"agent"`
-			SessionID      string  `json:"session_id"`
-			ProjectPath    string  `json:"project_path"`
-			PermissionMode *string `json:"permission_mode,omitempty"`
-			Model          *string `json:"model,omitempty"`
-			Effort         *string `json:"effort,omitempty"`
-			AgentMode      *string `json:"agent_mode,omitempty"`
+	client.RegisterTypedWrite(r, protocol.ActionSetSessionConfig, 0, func(ctx context.Context, _ protocol.SignedWriteEnvelope, p struct {
+		Agent          string  `json:"agent"`
+		SessionID      string  `json:"session_id"`
+		ProjectPath    string  `json:"project_path"`
+		PermissionMode *string `json:"permission_mode,omitempty"`
+		Model          *string `json:"model,omitempty"`
+		Effort         *string `json:"effort,omitempty"`
+		AgentMode      *string `json:"agent_mode,omitempty"`
+	}) (*protocol.SessionConfigState, *protocol.RPCError) {
+		agent, sid, rpcErr := requireAgentAndSession(p.Agent, p.SessionID)
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
-		if err := json.Unmarshal(env.Payload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid set_session_config"}, true
+		projectPath := strings.TrimSpace(p.ProjectPath)
+		if rpcErr := d.guard.ValidateCLIAndPath(agent, projectPath); rpcErr != nil {
+			return nil, rpcErr
 		}
-		p.Agent = strings.TrimSpace(p.Agent)
-		p.SessionID = strings.TrimSpace(p.SessionID)
-		p.ProjectPath = strings.TrimSpace(p.ProjectPath)
-		if p.Agent == "" || p.SessionID == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent and session_id are required"}, true
+		if rpcErr := d.validateSessionConfigPatch(agent, p.PermissionMode, p.Model, p.Effort, p.AgentMode); rpcErr != nil {
+			return nil, rpcErr
 		}
-		if rpcErr := d.guard.ValidateCLIAndPath(p.Agent, p.ProjectPath); rpcErr != nil {
-			return nil, rpcErr, true
+		sp, rpcErr := d.requireSessionProvider()
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
-		if rpcErr := d.validateSessionConfigPatch(p.Agent, p.PermissionMode, p.Model, p.Effort, p.AgentMode); rpcErr != nil {
-			return nil, rpcErr, true
-		}
-		sp := d.sessionProvider()
-		if sp == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}, true
-		}
-		res, rpcErr := sp.SetSessionConfig(ctx, p.Agent, p.SessionID, p.ProjectPath, runtime.ConfigPatch{
+		return sp.SetSessionConfig(ctx, agent, sid, projectPath, runtime.ConfigPatch{
 			PermissionMode: p.PermissionMode,
 			Model:          p.Model,
 			Effort:         p.Effort,
 			AgentMode:      p.AgentMode,
 		})
-		return res, rpcErr, true
+	})
 
-	case protocol.ActionRespondInteraction:
-		var p struct {
-			Agent         string              `json:"agent"`
-			SessionID     string              `json:"session_id"`
-			InteractionID string              `json:"interaction_id"`
-			Decision      string              `json:"decision,omitempty"`
-			Answers       map[string][]string `json:"answers,omitempty"`
-			CustomTexts   map[string]string   `json:"custom_texts,omitempty"`
+	client.RegisterTypedWrite(r, protocol.ActionRespondInteraction, 0, func(ctx context.Context, _ protocol.SignedWriteEnvelope, p struct {
+		Agent         string              `json:"agent"`
+		SessionID     string              `json:"session_id"`
+		InteractionID string              `json:"interaction_id"`
+		Decision      string              `json:"decision,omitempty"`
+		Answers       map[string][]string `json:"answers,omitempty"`
+		CustomTexts   map[string]string   `json:"custom_texts,omitempty"`
+	}) (map[string]any, *protocol.RPCError) {
+		agent := strings.TrimSpace(p.Agent)
+		sid := strings.TrimSpace(p.SessionID)
+		iid := strings.TrimSpace(p.InteractionID)
+		if agent == "" || sid == "" || iid == "" {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent, session_id, and interaction_id are required"}
 		}
-		if err := json.Unmarshal(env.Payload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid respond_interaction"}, true
+		if rpcErr := d.guard.ValidateCLIAndPath(agent, ""); rpcErr != nil {
+			return nil, rpcErr
 		}
-		p.Agent = strings.TrimSpace(p.Agent)
-		p.SessionID = strings.TrimSpace(p.SessionID)
-		p.InteractionID = strings.TrimSpace(p.InteractionID)
-		if p.Agent == "" || p.SessionID == "" || p.InteractionID == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent, session_id, and interaction_id are required"}, true
+		sp, rpcErr := d.requireSessionProvider()
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
-		if rpcErr := d.guard.ValidateCLIAndPath(p.Agent, ""); rpcErr != nil {
-			return nil, rpcErr, true
-		}
-		sp := d.sessionProvider()
-		if sp == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}, true
-		}
-		if rpcErr := sp.RespondInteraction(ctx, p.Agent, p.SessionID, runtime.InteractionResponse{
-			InteractionID: p.InteractionID,
+		if rpcErr := sp.RespondInteraction(ctx, agent, sid, runtime.InteractionResponse{
+			InteractionID: iid,
 			Decision:      p.Decision,
 			Answers:       p.Answers,
 			CustomTexts:   p.CustomTexts,
 		}); rpcErr != nil {
-			return nil, rpcErr, true
+			return nil, rpcErr
 		}
-		return map[string]any{"ok": true}, nil, true
+		return map[string]any{"ok": true}, nil
+	})
 
-	case protocol.ActionTakeoverNative:
-		var p struct {
-			Agent       string `json:"agent"`
-			SessionID   string `json:"session_id"`
-			ProjectPath string `json:"project_path"`
+	client.RegisterTypedWrite(r, protocol.ActionTakeoverNative, 0, func(ctx context.Context, _ protocol.SignedWriteEnvelope, p struct {
+		Agent       string `json:"agent"`
+		SessionID   string `json:"session_id"`
+		ProjectPath string `json:"project_path"`
+	}) (*protocol.SessionSummary, *protocol.RPCError) {
+		agent, sid, rpcErr := requireAgentAndSession(p.Agent, p.SessionID)
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
-		if err := json.Unmarshal(env.Payload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid takeover_native"}, true
+		projectPath := strings.TrimSpace(p.ProjectPath)
+		if rpcErr := d.guard.ValidateCLIAndPath(agent, projectPath); rpcErr != nil {
+			return nil, rpcErr
 		}
-		p.Agent = strings.TrimSpace(p.Agent)
-		p.SessionID = strings.TrimSpace(p.SessionID)
-		p.ProjectPath = strings.TrimSpace(p.ProjectPath)
-		if p.Agent == "" || p.SessionID == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent and session_id are required"}, true
+		sp, rpcErr := d.requireSessionProvider()
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
-		if rpcErr := d.guard.ValidateCLIAndPath(p.Agent, p.ProjectPath); rpcErr != nil {
-			return nil, rpcErr, true
-		}
-		sp := d.sessionProvider()
-		if sp == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}, true
-		}
-		res, rpcErr := sp.TakeoverNative(ctx, p.Agent, p.SessionID, p.ProjectPath)
-		return res, rpcErr, true
+		return sp.TakeoverNative(ctx, agent, sid, projectPath)
+	})
 
-	case protocol.ActionRewindSession:
-		var p protocol.RewindSessionPayload
-		if err := json.Unmarshal(env.Payload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid rewind_session"}, true
+	client.RegisterTypedWrite(r, protocol.ActionRewindSession, 0, func(ctx context.Context, _ protocol.SignedWriteEnvelope, p protocol.RewindSessionPayload) (*protocol.RewindSessionResponse, *protocol.RPCError) {
+		agent, sid, rpcErr := requireAgentAndSession(p.Agent, p.SessionID)
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
-		p.Agent = strings.TrimSpace(p.Agent)
-		p.SessionID = strings.TrimSpace(p.SessionID)
-		p.RestoreCheckpointID = strings.TrimSpace(p.RestoreCheckpointID)
-		if p.Agent == "" || p.SessionID == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent and session_id are required"}, true
-		}
+		p.Agent, p.SessionID, p.RestoreCheckpointID = agent, sid, strings.TrimSpace(p.RestoreCheckpointID)
 		if rpcErr := d.guard.ValidateCLIAndPath(p.Agent, ""); rpcErr != nil {
-			return nil, rpcErr, true
+			return nil, rpcErr
 		}
-		sp := d.sessionProvider()
-		if sp == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}, true
+		sp, rpcErr := d.requireSessionProvider()
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
-		res, rpcErr := sp.RewindSession(ctx, p)
-		return res, rpcErr, true
+		return sp.RewindSession(ctx, p)
+	})
 
-	case protocol.ActionForkSession:
-		var p protocol.ForkSessionPayload
-		if err := json.Unmarshal(env.Payload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid fork_session"}, true
+	client.RegisterTypedWrite(r, protocol.ActionForkSession, 0, func(ctx context.Context, _ protocol.SignedWriteEnvelope, p protocol.ForkSessionPayload) (*protocol.ForkSessionResponse, *protocol.RPCError) {
+		agent, sid, rpcErr := requireAgentAndSession(p.Agent, p.SessionID)
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
-		p.Agent = strings.TrimSpace(p.Agent)
-		p.SessionID = strings.TrimSpace(p.SessionID)
-		if p.Agent == "" || p.SessionID == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent and session_id are required"}, true
-		}
+		p.Agent, p.SessionID = agent, sid
 		if rpcErr := d.guard.ValidateCLIAndPath(p.Agent, ""); rpcErr != nil {
-			return nil, rpcErr, true
+			return nil, rpcErr
 		}
-		sp := d.sessionProvider()
-		if sp == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}, true
+		sp, rpcErr := d.requireSessionProvider()
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
-		res, rpcErr := sp.ForkSession(ctx, p)
-		return res, rpcErr, true
+		return sp.ForkSession(ctx, p)
+	})
 
-	case protocol.ActionRenameSession:
-		var p protocol.RenameSessionPayload
-		if err := json.Unmarshal(env.Payload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid rename_session"}, true
+	client.RegisterTypedWrite(r, protocol.ActionRenameSession, 0, func(ctx context.Context, _ protocol.SignedWriteEnvelope, p protocol.RenameSessionPayload) (*protocol.RenameSessionResponse, *protocol.RPCError) {
+		agent, sid, rpcErr := requireAgentAndSession(p.Agent, p.SessionID)
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
-		p.Agent = strings.TrimSpace(p.Agent)
-		p.SessionID = strings.TrimSpace(p.SessionID)
-		if p.Agent == "" || p.SessionID == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent and session_id are required"}, true
-		}
-		if rpcErr := d.guard.ValidateCLIAndPath(p.Agent, ""); rpcErr != nil {
-			return nil, rpcErr, true
+		if rpcErr := d.guard.ValidateCLIAndPath(agent, ""); rpcErr != nil {
+			return nil, rpcErr
 		}
 		cleanedTitle, err := normalizeSessionCustomTitle(p.Title)
 		if err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}, true
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
 		}
-		if d.state == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "state store not configured"}, true
+		if rpcErr := d.requireStateStore(); rpcErr != nil {
+			return nil, rpcErr
 		}
-		if err := d.state.SetCustomTitle(p.Agent, p.SessionID, cleanedTitle); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}, true
+		if err := d.state.SetCustomTitle(agent, sid, cleanedTitle); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
 		}
 		emitted := false
 		sp := d.sessionProvider()
 		if notifier, ok := sp.(stateChangeNotifier); ok {
-			emitted = notifier.NotifySessionStateChanged(ctx, p.Agent, p.SessionID)
+			emitted = notifier.NotifySessionStateChanged(ctx, agent, sid)
 		}
 		var summaryPtr *protocol.SessionSummary
 		effectiveTitle := cleanedTitle
 		if getter, ok := sp.(sessionSummaryGetter); ok {
-			if sum, found := getter.GetSessionSummary(p.Agent, p.SessionID); found {
+			if sum, found := getter.GetSessionSummary(agent, sid); found {
 				summaryPtr = &sum
 				effectiveTitle = sum.Title
 			}
 		}
 		if !emitted {
 			_ = d.EmitEvent(ctx, "session.updated", map[string]any{
-				"agent_type": p.Agent,
-				"session_id": p.SessionID,
+				"agent_type": agent,
+				"session_id": sid,
 				"title":      effectiveTitle,
 			})
 		}
@@ -222,172 +191,141 @@ func (d *Dispatcher) dispatchSessionWrite(ctx context.Context, env protocol.Sign
 			Title:       effectiveTitle,
 			CustomTitle: cleanedTitle,
 			Summary:     summaryPtr,
-		}, nil, true
+		}, nil
+	})
 
-	case protocol.ActionSendPrompt:
-		var p struct {
-			Agent          string                      `json:"agent"`
-			SessionID      string                      `json:"session_id"`
-			ProjectPath    string                      `json:"project_path"`
-			Text           string                      `json:"text"`
-			Attachments    []protocol.PromptAttachment `json:"attachments,omitempty"`
-			PermissionMode *string                     `json:"permission_mode,omitempty"`
-			Model          *string                     `json:"model,omitempty"`
-			Effort         *string                     `json:"effort,omitempty"`
-			AgentMode      *string                     `json:"agent_mode,omitempty"`
+	client.RegisterTypedWrite(r, protocol.ActionSendPrompt, 0, func(ctx context.Context, _ protocol.SignedWriteEnvelope, p struct {
+		Agent          string                      `json:"agent"`
+		SessionID      string                      `json:"session_id"`
+		ProjectPath    string                      `json:"project_path"`
+		Text           string                      `json:"text"`
+		Attachments    []protocol.PromptAttachment `json:"attachments,omitempty"`
+		PermissionMode *string                     `json:"permission_mode,omitempty"`
+		Model          *string                     `json:"model,omitempty"`
+		Effort         *string                     `json:"effort,omitempty"`
+		AgentMode      *string                     `json:"agent_mode,omitempty"`
+	}) (*protocol.SendPromptResponse, *protocol.RPCError) {
+		agent := strings.TrimSpace(p.Agent)
+		sid := strings.TrimSpace(p.SessionID)
+		projectPath := strings.TrimSpace(p.ProjectPath)
+		if agent == "" || sid == "" || (strings.TrimSpace(p.Text) == "" && len(p.Attachments) == 0) {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent, session_id, and text or attachments are required"}
 		}
-		if err := json.Unmarshal(env.Payload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid send_prompt"}, true
+		if rpcErr := d.guard.ValidateCLIAndPath(agent, projectPath); rpcErr != nil {
+			return nil, rpcErr
 		}
-		p.Agent = strings.TrimSpace(p.Agent)
-		p.SessionID = strings.TrimSpace(p.SessionID)
-		p.ProjectPath = strings.TrimSpace(p.ProjectPath)
-		if p.Agent == "" || p.SessionID == "" || (strings.TrimSpace(p.Text) == "" && len(p.Attachments) == 0) {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent, session_id, and text or attachments are required"}, true
+		if rpcErr := d.validateSessionConfigPatch(agent, p.PermissionMode, p.Model, p.Effort, p.AgentMode); rpcErr != nil {
+			return nil, rpcErr
 		}
-		if rpcErr := d.guard.ValidateCLIAndPath(p.Agent, p.ProjectPath); rpcErr != nil {
-			return nil, rpcErr, true
+		sp, rpcErr := d.requireSessionProvider()
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
-		if rpcErr := d.validateSessionConfigPatch(p.Agent, p.PermissionMode, p.Model, p.Effort, p.AgentMode); rpcErr != nil {
-			return nil, rpcErr, true
-		}
-		sp := d.sessionProvider()
-		if sp == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}, true
-		}
-		resp, rpcErr := sp.SendPrompt(ctx, p.Agent, p.SessionID, p.Text, p.Attachments, runtime.ConfigPatch{
+		resp, rpcErr := sp.SendPrompt(ctx, agent, sid, p.Text, p.Attachments, runtime.ConfigPatch{
 			PermissionMode: p.PermissionMode,
 			Model:          p.Model,
 			Effort:         p.Effort,
 			AgentMode:      p.AgentMode,
 		})
 		if rpcErr != nil {
-			return nil, rpcErr, true
+			return nil, rpcErr
 		}
-		targetID := p.SessionID
+		targetID := sid
 		if resp != nil && strings.TrimSpace(resp.ReboundSessionID) != "" {
 			targetID = strings.TrimSpace(resp.ReboundSessionID)
 		}
 		if d.state != nil {
-			_ = d.state.MarkRemoteOrigin(p.Agent, targetID, true)
+			_ = d.state.MarkRemoteOrigin(agent, targetID, true)
 		}
 		if resp == nil {
 			resp = &protocol.SendPromptResponse{OK: true}
 		}
-		return resp, nil, true
+		return resp, nil
+	})
 
-	case protocol.ActionCreateSession:
-		var p struct {
-			Agent          string                      `json:"agent"`
-			ProjectPath    string                      `json:"project_path"`
-			Text           string                      `json:"text"`
-			Attachments    []protocol.PromptAttachment `json:"attachments,omitempty"`
-			PermissionMode *string                     `json:"permission_mode,omitempty"`
-			Model          *string                     `json:"model,omitempty"`
-			Effort         *string                     `json:"effort,omitempty"`
-			AgentMode      *string                     `json:"agent_mode,omitempty"`
+	client.RegisterTypedWrite(r, protocol.ActionCreateSession, 0, func(ctx context.Context, _ protocol.SignedWriteEnvelope, p struct {
+		Agent          string                      `json:"agent"`
+		ProjectPath    string                      `json:"project_path"`
+		Text           string                      `json:"text"`
+		Attachments    []protocol.PromptAttachment `json:"attachments,omitempty"`
+		PermissionMode *string                     `json:"permission_mode,omitempty"`
+		Model          *string                     `json:"model,omitempty"`
+		Effort         *string                     `json:"effort,omitempty"`
+		AgentMode      *string                     `json:"agent_mode,omitempty"`
+	}) (*protocol.SessionSummary, *protocol.RPCError) {
+		agent := strings.TrimSpace(p.Agent)
+		projectPath := strings.TrimSpace(p.ProjectPath)
+		if agent == "" || projectPath == "" || (strings.TrimSpace(p.Text) == "" && len(p.Attachments) == 0) {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent, project_path, and text or attachments are required"}
 		}
-		if err := json.Unmarshal(env.Payload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid create_session"}, true
+		if rpcErr := d.guard.ValidateCLIAndPath(agent, projectPath); rpcErr != nil {
+			return nil, rpcErr
 		}
-		p.Agent = strings.TrimSpace(p.Agent)
-		p.ProjectPath = strings.TrimSpace(p.ProjectPath)
-		if p.Agent == "" || p.ProjectPath == "" || (strings.TrimSpace(p.Text) == "" && len(p.Attachments) == 0) {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent, project_path, and text or attachments are required"}, true
+		if rpcErr := d.validateSessionConfigPatch(agent, p.PermissionMode, p.Model, p.Effort, p.AgentMode); rpcErr != nil {
+			return nil, rpcErr
 		}
-		if rpcErr := d.guard.ValidateCLIAndPath(p.Agent, p.ProjectPath); rpcErr != nil {
-			return nil, rpcErr, true
+		sp, rpcErr := d.requireSessionProvider()
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
-		if rpcErr := d.validateSessionConfigPatch(p.Agent, p.PermissionMode, p.Model, p.Effort, p.AgentMode); rpcErr != nil {
-			return nil, rpcErr, true
-		}
-		sp := d.sessionProvider()
-		if sp == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}, true
-		}
-		sess, rpcErr := sp.CreateSession(ctx, p.Agent, p.ProjectPath, p.Text, p.Attachments, runtime.ConfigPatch{
+		sess, rpcErr := sp.CreateSession(ctx, agent, projectPath, p.Text, p.Attachments, runtime.ConfigPatch{
 			PermissionMode: p.PermissionMode,
 			Model:          p.Model,
 			Effort:         p.Effort,
 			AgentMode:      p.AgentMode,
 		})
 		if rpcErr != nil {
-			return nil, rpcErr, true
+			return nil, rpcErr
 		}
 		if d.state != nil && sess != nil && sess.SessionID != "" {
-			_ = d.state.MarkRemoteOrigin(p.Agent, sess.SessionID, true)
+			_ = d.state.MarkRemoteOrigin(agent, sess.SessionID, true)
 		}
-		return sess, nil, true
+		return sess, nil
+	})
 
-	case protocol.ActionAbortSession:
-		var p struct {
-			Agent     string `json:"agent"`
-			SessionID string `json:"session_id"`
+	client.RegisterTypedWrite(r, protocol.ActionAbortSession, 0, func(ctx context.Context, _ protocol.SignedWriteEnvelope, p struct {
+		Agent     string `json:"agent"`
+		SessionID string `json:"session_id"`
+	}) (map[string]any, *protocol.RPCError) {
+		agent, sid, rpcErr := requireAgentAndSession(p.Agent, p.SessionID)
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
-		if err := json.Unmarshal(env.Payload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid abort_session"}, true
+		if rpcErr := d.guard.ValidateCLIAndPath(agent, ""); rpcErr != nil {
+			return nil, rpcErr
 		}
-		p.Agent = strings.TrimSpace(p.Agent)
-		p.SessionID = strings.TrimSpace(p.SessionID)
-		if p.Agent == "" || p.SessionID == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent and session_id are required"}, true
+		sp, rpcErr := d.requireSessionProvider()
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
-		if rpcErr := d.guard.ValidateCLIAndPath(p.Agent, ""); rpcErr != nil {
-			return nil, rpcErr, true
+		if rpcErr := sp.AbortSession(ctx, agent, sid); rpcErr != nil {
+			return nil, rpcErr
 		}
-		sp := d.sessionProvider()
-		if sp == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}, true
-		}
-		if rpcErr := sp.AbortSession(ctx, p.Agent, p.SessionID); rpcErr != nil {
-			return nil, rpcErr, true
-		}
-		return map[string]any{"ok": true}, nil, true
+		return map[string]any{"ok": true}, nil
+	})
 
-	case protocol.ActionCancelQueuedPrompt:
-		var p protocol.QueuedPromptActionRequest
-		if err := json.Unmarshal(env.Payload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid cancel_queued_prompt"}, true
-		}
-		p.Agent = strings.TrimSpace(p.Agent)
-		p.SessionID = strings.TrimSpace(p.SessionID)
-		p.QueueID = strings.TrimSpace(p.QueueID)
-		if p.Agent == "" || p.SessionID == "" || p.QueueID == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent, session_id, and queue_id are required"}, true
-		}
-		if rpcErr := d.guard.ValidateCLIAndPath(p.Agent, ""); rpcErr != nil {
-			return nil, rpcErr, true
-		}
-		sp := d.sessionProvider()
-		if sp == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}, true
-		}
-		res, rpcErr := sp.CancelQueuedPrompt(ctx, p.Agent, p.SessionID, p.QueueID)
-		return res, rpcErr, true
-
-	case protocol.ActionInsertQueuedPrompt:
-		var p protocol.QueuedPromptActionRequest
-		if err := json.Unmarshal(env.Payload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid insert_queued_prompt"}, true
-		}
-		p.Agent = strings.TrimSpace(p.Agent)
-		p.SessionID = strings.TrimSpace(p.SessionID)
-		p.QueueID = strings.TrimSpace(p.QueueID)
-		if p.Agent == "" || p.SessionID == "" || p.QueueID == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent, session_id, and queue_id are required"}, true
-		}
-		if rpcErr := d.guard.ValidateCLIAndPath(p.Agent, ""); rpcErr != nil {
-			return nil, rpcErr, true
-		}
-		sp := d.sessionProvider()
-		if sp == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}, true
-		}
-		res, rpcErr := sp.InsertQueuedPrompt(ctx, p.Agent, p.SessionID, p.QueueID)
-		return res, rpcErr, true
-
-	default:
-		return nil, nil, false
+	registerQueuedPromptAction := func(action string, fn func(client.SessionProvider, context.Context, string, string, string) (*protocol.QueuedPromptActionResponse, *protocol.RPCError)) {
+		client.RegisterTypedWrite(r, action, 0, func(ctx context.Context, _ protocol.SignedWriteEnvelope, p protocol.QueuedPromptActionRequest) (*protocol.QueuedPromptActionResponse, *protocol.RPCError) {
+			agent := strings.TrimSpace(p.Agent)
+			sid := strings.TrimSpace(p.SessionID)
+			qid := strings.TrimSpace(p.QueueID)
+			if agent == "" || sid == "" || qid == "" {
+				return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent, session_id, and queue_id are required"}
+			}
+			if rpcErr := d.guard.ValidateCLIAndPath(agent, ""); rpcErr != nil {
+				return nil, rpcErr
+			}
+			sp, rpcErr := d.requireSessionProvider()
+			if rpcErr != nil {
+				return nil, rpcErr
+			}
+			return fn(sp, ctx, agent, sid, qid)
+		})
 	}
+	registerQueuedPromptAction(protocol.ActionCancelQueuedPrompt, func(sp client.SessionProvider, ctx context.Context, a, s, q string) (*protocol.QueuedPromptActionResponse, *protocol.RPCError) {
+		return sp.CancelQueuedPrompt(ctx, a, s, q)
+	})
+	registerQueuedPromptAction(protocol.ActionInsertQueuedPrompt, func(sp client.SessionProvider, ctx context.Context, a, s, q string) (*protocol.QueuedPromptActionResponse, *protocol.RPCError) {
+		return sp.InsertQueuedPrompt(ctx, a, s, q)
+	})
 }
-

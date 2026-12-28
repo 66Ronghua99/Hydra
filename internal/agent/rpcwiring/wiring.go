@@ -2,7 +2,6 @@ package rpcwiring
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"sync"
 	"time"
@@ -155,126 +154,13 @@ func RegisterAll(tc *client.TunnelClient, deps Dependencies) *Dispatcher {
 }
 
 func (d *Dispatcher) registerAllHandlers(tc *client.TunnelClient) {
-	regRead := func(actions []string, timeouts map[string]time.Duration, fn func(context.Context, string, json.RawMessage) (any, *protocol.RPCError, bool)) {
-		for _, a := range actions {
-			act := a
-			tc.RegisterRead(act, timeouts[act], func(ctx context.Context, raw json.RawMessage) (any, *protocol.RPCError) {
-				res, rpcErr, _ := fn(ctx, act, raw)
-				return res, rpcErr
-			})
-		}
-	}
-	regWrite := func(actions []string, timeouts map[string]time.Duration, fn func(context.Context, protocol.SignedWriteEnvelope) (any, *protocol.RPCError, bool)) {
-		for _, a := range actions {
-			act := a
-			tc.RegisterSignedWrite(act, timeouts[act], func(ctx context.Context, env protocol.SignedWriteEnvelope) (any, *protocol.RPCError) {
-				res, rpcErr, _ := fn(ctx, env)
-				return res, rpcErr
-			})
-		}
-	}
-
-	regRead([]string{
-		protocol.ActionListSessions, protocol.ActionGetCLICatalog, protocol.ActionGetSessionLiveState,
-		protocol.ActionReadMessages, protocol.ActionMarkRead, protocol.ActionSetWatch,
-		protocol.ActionSetPin, protocol.ActionDismissError, protocol.ActionFileTree,
-		protocol.ActionFileRead, protocol.ActionFileSearch, protocol.ActionListDirs,
-		protocol.ActionGitDiff, protocol.ActionCheckpointDiff, protocol.ActionTmuxTail,
-	}, map[string]time.Duration{
-		protocol.ActionFileTree: fileTreeTimeout,
-		protocol.ActionFileRead: fileReadTimeout,
-	}, d.dispatchSessionRead)
-
-	regWrite([]string{
-		protocol.ActionTmuxSendKeys, protocol.ActionSetSessionConfig, protocol.ActionRespondInteraction,
-		protocol.ActionTakeoverNative, protocol.ActionRewindSession, protocol.ActionForkSession,
-		protocol.ActionRenameSession, protocol.ActionSendPrompt, protocol.ActionCreateSession,
-		protocol.ActionAbortSession, protocol.ActionCancelQueuedPrompt, protocol.ActionInsertQueuedPrompt,
-	}, nil, d.dispatchSessionWrite)
-
-	regWrite([]string{
-		protocol.ActionFileWrite, protocol.ActionFileCreate, protocol.ActionFileMkdir,
-		protocol.ActionFileRename, protocol.ActionFileDelete,
-	}, map[string]time.Duration{
-		protocol.ActionFileDelete: fileTreeTimeout,
-	}, d.dispatchFileWrite)
-
-	regRead([]string{
-		protocol.ActionListBots, protocol.ActionListTasks, protocol.ActionGetTaskDetail,
-		protocol.ActionListWorktrees, protocol.ActionGetBotMemory, protocol.ActionGetTaskMetrics,
-		protocol.ActionListTaskGroups, protocol.ActionGetTaskGroupDetail, protocol.ActionGetBotSchema,
-		protocol.ActionListTaskHubDrafts, protocol.ActionGetTaskHubDraft,
-	}, nil, d.dispatchTaskHubRead)
-
-	regWrite([]string{
-		protocol.ActionCreateTask, protocol.ActionCancelTask, protocol.ActionRetryTask,
-		protocol.ActionResumeTask, protocol.ActionResolveTaskAsk, protocol.ActionTrustBot,
-		protocol.ActionSetBotEnabled, protocol.ActionInitBotPack, protocol.ActionCleanupWorktree,
-		protocol.ActionSaveBotMemory, protocol.ActionArchiveTasks, protocol.ActionCreateTaskGroup,
-		protocol.ActionApproveTaskGroup, protocol.ActionUpdateTaskGroup, protocol.ActionCancelTaskGroup,
-		protocol.ActionArchiveTaskGroup, protocol.ActionStartTaskHubDraft, protocol.ActionCancelTaskHubDraft,
-		protocol.ActionRetryTaskHubDraft, protocol.ActionApplyTaskHubDraft, protocol.ActionDismissTaskHubDraft,
-	}, nil, d.dispatchTaskHubWrite)
-
-	regRead([]string{
-		protocol.ActionGetMachineSkillsStatus, protocol.ActionGetMachineNetworkConfig,
-		protocol.ActionGetMachineConfig, protocol.ActionDiscoverCLIBinaries,
-		protocol.ActionGetMachineCLIStatus, protocol.ActionListMachineAPIKeys,
-		protocol.ActionListClaudeProfiles,
-	}, nil, func(ctx context.Context, action string, raw json.RawMessage) (any, *protocol.RPCError, bool) {
-		return d.dispatchMachineRead(action, raw)
-	})
-
-	regWrite([]string{
-		protocol.ActionSetMachineMode, protocol.ActionSyncMachineSkills, protocol.ActionUninstallMachineSkills,
-		protocol.ActionSelfUpdate, protocol.ActionSetMachineNetworkConfig, protocol.ActionUpdateMachineConfig,
-		protocol.ActionCreateProjectDir, protocol.ActionInstallMachineCLI, protocol.ActionCancelMachineCLIInstall,
-		protocol.ActionRestartMachineAgent, protocol.ActionSetMachineAPIKey, protocol.ActionDeleteMachineAPIKey,
-		protocol.ActionUpsertClaudeProfile, protocol.ActionDeleteClaudeProfile, protocol.ActionActivateClaudeProfile,
-	}, map[string]time.Duration{
-		protocol.ActionSelfUpdate: selfUpdateTimeout,
-	}, d.dispatchMachineWrite)
-
-	regRead([]string{
-		protocol.ActionListCLIAccounts, protocol.ActionGetCLILoginStatus,
-	}, nil, d.dispatchAccountsRead)
-
-	regWrite([]string{
-		protocol.ActionStartCLILogin, protocol.ActionSubmitCLILoginCode, protocol.ActionCancelCLILogin,
-		protocol.ActionSwitchCLIAccount, protocol.ActionRefreshCLIAccount, protocol.ActionUpdateCLIAccount,
-		protocol.ActionDeleteCLIAccount,
-	}, map[string]time.Duration{
-		protocol.ActionRefreshCLIAccount: refreshAccountTimeout,
-	}, d.dispatchAccountsWrite)
-
-	regRead([]string{
-		protocol.ActionListCoworkers, protocol.ActionGetCoworker,
-		protocol.ActionListWorkrooms, protocol.ActionGetWorkroom,
-		protocol.ActionGetWorkroomMemory, protocol.ActionListMemoryCandidates,
-		protocol.ActionListMemoryRevisions, protocol.ActionListWorkroomSchedules,
-		protocol.ActionListCoworkerSkills, protocol.ActionGetCoworkerSkill,
-		protocol.ActionGetCoworkerSetupSession, protocol.ActionListCoworkerGroups,
-		protocol.ActionGetCoworkerGroup, protocol.ActionPreviewWorkroomGroupSync,
-	}, nil, d.dispatchCoworkerRead)
-
-	regWrite([]string{
-		protocol.ActionCreateCoworker, protocol.ActionUpdateCoworker, protocol.ActionDeleteCoworker,
-		protocol.ActionTrustCoworker, protocol.ActionAIDraftCoworker, protocol.ActionCancelCoworkerDraft,
-		protocol.ActionDismissCoworkerDraft, protocol.ActionCreateWorkroom, protocol.ActionUpdateWorkroom,
-		protocol.ActionPostWorkroomMessage, protocol.ActionPauseWorkroom, protocol.ActionResumeWorkroom,
-		protocol.ActionAcknowledgeWorkroom, protocol.ActionArchiveWorkroom, protocol.ActionUnarchiveWorkroom,
-		protocol.ActionInviteWorkroomMember, protocol.ActionRemoveWorkroomMember, protocol.ActionSetWorkroomLead,
-		protocol.ActionRefreshWorkroomMember, protocol.ActionRefreshWorkroomAll, protocol.ActionAbortWorkroomMember,
-		protocol.ActionUpdateWorkroomMemory, protocol.ActionPromoteMemoryCandidate, protocol.ActionDismissMemoryCandidate,
-		protocol.ActionRollbackMemoryRevision, protocol.ActionCreateWorkroomSchedule, protocol.ActionUpdateWorkroomSchedule,
-		protocol.ActionDeleteWorkroomSchedule, protocol.ActionTriggerWorkroomSchedule, protocol.ActionDeleteCoworkerSkill,
-		protocol.ActionCreateCoworkerGroup, protocol.ActionUpdateCoworkerGroup, protocol.ActionDeleteCoworkerGroup,
-		protocol.ActionImportGroupToWorkroom, protocol.ActionSyncWorkroomGroup, protocol.ActionUpdateWorkroomGroupLink,
-		protocol.ActionUpdateWorkroomOrg, protocol.ActionStartCoworkerSetupSession, protocol.ActionSendCoworkerSetupPrompt,
-		protocol.ActionRespondCoworkerSetupInteraction, protocol.ActionAbortCoworkerSetupTurn, protocol.ActionCloseCoworkerSetupSession,
-	}, map[string]time.Duration{
-		protocol.ActionAIDraftCoworker: aiDraftTimeout,
-	}, d.dispatchCoworkerWrite)
+	d.registerSessionReadHandlers(tc)
+	d.registerSessionWriteHandlers(tc)
+	d.registerFileWriteHandlers(tc)
+	d.registerTaskHubHandlers(tc)
+	d.registerMachineHandlers(tc)
+	d.registerAccountHandlers(tc)
+	d.registerCoworkerHandlers(tc)
 }
 
 func (d *Dispatcher) EmitEvent(ctx context.Context, action string, payload any) error {

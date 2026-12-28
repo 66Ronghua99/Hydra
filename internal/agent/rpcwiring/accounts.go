@@ -1,14 +1,15 @@
 package rpcwiring
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/accounts"
+	"github.com/66Ronghua99/Hydra/internal/agent/client"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
@@ -52,28 +53,81 @@ func mapAccountError(err error, extraSecrets ...string) *protocol.RPCError {
 	}
 }
 
-func (d *Dispatcher) dispatchAccountsRead(ctx context.Context, action string, rawPayload json.RawMessage) (any, *protocol.RPCError, bool) {
-	switch action {
-	case protocol.ActionListCLIAccounts:
+func registerAccountRead[Req, Resp any](
+	d *Dispatcher,
+	r client.ReadRegistrar,
+	action string,
+	optional bool,
+	fn func(ctx context.Context, am AccountsService, req Req) (Resp, *protocol.RPCError),
+) {
+	r.RegisterRead(action, 0, func(ctx context.Context, raw json.RawMessage) (any, *protocol.RPCError) {
 		am := d.accountsManager()
 		if am == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "cli account manager not configured"}, true
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "cli account manager not configured"}
 		}
-		var req protocol.ListCLIAccountsRequest
-		if len(rawPayload) > 0 && string(bytes.TrimSpace(rawPayload)) != "null" {
-			if err := json.Unmarshal(rawPayload, &req); err != nil {
-				return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid list_cli_accounts payload"}, true
-			}
+		req, rpcErr := client.DecodePayload[Req](action, raw, optional)
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
+		resp, rpcErr := fn(ctx, am, req)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		return resp, nil
+	})
+}
+
+func registerAccountWrite[Req, Resp any](
+	d *Dispatcher,
+	r client.WriteRegistrar,
+	action string,
+	timeout time.Duration,
+	fn func(ctx context.Context, am AccountsService, env protocol.SignedWriteEnvelope, req Req) (Resp, *protocol.RPCError),
+) {
+	r.RegisterSignedWrite(action, timeout, func(ctx context.Context, env protocol.SignedWriteEnvelope) (any, *protocol.RPCError) {
+		am := d.accountsManager()
+		if am == nil {
+			d.guard.RecordAudit(env.Action, "rejected", "accounts_not_configured")
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "cli account manager not configured"}
+		}
+		req, rpcErr := client.DecodePayload[Req](env.Action, env.Payload, false)
+		if rpcErr != nil {
+			d.guard.RecordAudit(env.Action, "failed", "invalid_payload")
+			return nil, rpcErr
+		}
+		resp, rpcErr := fn(ctx, am, env, req)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		return resp, nil
+	})
+}
+
+func (d *Dispatcher) validateAccountCLI(action, cli string) *protocol.RPCError {
+	if rpcErr := d.guard.ValidateCLIAndPath(cli, ""); rpcErr != nil {
+		d.guard.RecordAudit(action, "rejected", "cli="+cli)
+		return rpcErr
+	}
+	return nil
+}
+
+func (d *Dispatcher) auditAccountError(action, detailPrefix string, err error, extraSecrets ...string) *protocol.RPCError {
+	rpcErr := mapAccountError(err, extraSecrets...)
+	d.guard.RecordAudit(action, "failed", fmt.Sprintf("%s err=%s", detailPrefix, rpcErr.Code))
+	return rpcErr
+}
+
+func (d *Dispatcher) registerAccountHandlers(tc *client.TunnelClient) {
+	registerAccountRead(d, tc, protocol.ActionListCLIAccounts, true, func(ctx context.Context, am AccountsService, req protocol.ListCLIAccountsRequest) (*protocol.ListCLIAccountsResponse, *protocol.RPCError) {
 		req.CLI = strings.TrimSpace(req.CLI)
 		if req.CLI != "" && d.guard != nil {
 			if rpcErr := d.guard.ValidateCLIAndPath(req.CLI, ""); rpcErr != nil {
-				return nil, rpcErr, true
+				return nil, rpcErr
 			}
 		}
 		resp, err := am.List(ctx, req.CLI)
 		if err != nil {
-			return nil, mapAccountError(err), true
+			return nil, mapAccountError(err)
 		}
 		if d.guard != nil && resp != nil && req.CLI == "" {
 			filtered := make([]protocol.CLIAccountCLIStatus, 0, len(resp.CLIs))
@@ -84,237 +138,125 @@ func (d *Dispatcher) dispatchAccountsRead(ctx context.Context, action string, ra
 			}
 			resp.CLIs = filtered
 		}
-		return resp, nil, true
+		return resp, nil
+	})
 
-	case protocol.ActionGetCLILoginStatus:
-		am := d.accountsManager()
-		if am == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "cli account manager not configured"}, true
-		}
-		var req protocol.GetCLILoginStatusRequest
-		if err := json.Unmarshal(rawPayload, &req); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid get_cli_login_status payload"}, true
-		}
+	registerAccountRead(d, tc, protocol.ActionGetCLILoginStatus, false, func(ctx context.Context, am AccountsService, req protocol.GetCLILoginStatusRequest) (*protocol.GetCLILoginStatusResponse, *protocol.RPCError) {
 		req.FlowID = strings.TrimSpace(req.FlowID)
 		if req.FlowID == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "flow_id is required"}, true
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "flow_id is required"}
 		}
 		resp, err := am.GetLoginStatus(ctx, req)
 		if err != nil {
-			return nil, mapAccountError(err), true
+			return nil, mapAccountError(err)
 		}
-		return resp, nil, true
+		return resp, nil
+	})
 
-	default:
-		return nil, nil, false
-	}
-}
-
-func (d *Dispatcher) dispatchAccountsWrite(ctx context.Context, env protocol.SignedWriteEnvelope) (any, *protocol.RPCError, bool) {
-	switch env.Action {
-	case protocol.ActionStartCLILogin:
-		am := d.accountsManager()
-		if am == nil {
-			d.guard.RecordAudit(env.Action, "rejected", "accounts_not_configured")
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "cli account manager not configured"}, true
-		}
-		var req protocol.StartCLILoginRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil {
-			d.guard.RecordAudit(env.Action, "failed", "invalid_payload")
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid start_cli_login payload"}, true
-		}
-		req.CLI = strings.TrimSpace(req.CLI)
-		req.Label = strings.TrimSpace(req.Label)
-		req.AccountID = strings.TrimSpace(req.AccountID)
+	registerAccountWrite(d, tc, protocol.ActionStartCLILogin, 0, func(ctx context.Context, am AccountsService, env protocol.SignedWriteEnvelope, req protocol.StartCLILoginRequest) (*protocol.StartCLILoginResponse, *protocol.RPCError) {
+		req.CLI, req.Label, req.AccountID = strings.TrimSpace(req.CLI), strings.TrimSpace(req.Label), strings.TrimSpace(req.AccountID)
 		if req.CLI == "" {
-			d.guard.RecordAudit(env.Action, "failed", "missing_cli")
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "cli is required"}, true
+			return nil, d.coworkerWriteBadRequest(env.Action, "missing_cli", "cli is required")
 		}
-		if rpcErr := d.guard.ValidateCLIAndPath(req.CLI, ""); rpcErr != nil {
-			d.guard.RecordAudit(env.Action, "rejected", "cli="+req.CLI)
-			return nil, rpcErr, true
+		if rpcErr := d.validateAccountCLI(env.Action, req.CLI); rpcErr != nil {
+			return nil, rpcErr
 		}
 		resp, err := am.StartLogin(ctx, req)
 		if err != nil {
-			rpcErr := mapAccountError(err)
-			d.guard.RecordAudit(env.Action, "failed", fmt.Sprintf("cli=%s err=%s", req.CLI, rpcErr.Code))
-			return nil, rpcErr, true
+			return nil, d.auditAccountError(env.Action, "cli="+req.CLI, err)
 		}
 		d.guard.RecordAudit(env.Action, "ok", fmt.Sprintf("cli=%s flow_id=%s", req.CLI, resp.Flow.FlowID))
-		return resp, nil, true
+		return resp, nil
+	})
 
-	case protocol.ActionSubmitCLILoginCode:
-		am := d.accountsManager()
-		if am == nil {
-			d.guard.RecordAudit(env.Action, "rejected", "accounts_not_configured")
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "cli account manager not configured"}, true
-		}
-		var req protocol.SubmitCLILoginCodeRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil {
-			d.guard.RecordAudit(env.Action, "failed", "invalid_payload")
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid submit_cli_login_code payload"}, true
-		}
+	registerAccountWrite(d, tc, protocol.ActionSubmitCLILoginCode, 0, func(ctx context.Context, am AccountsService, env protocol.SignedWriteEnvelope, req protocol.SubmitCLILoginCodeRequest) (*protocol.SubmitCLILoginCodeResponse, *protocol.RPCError) {
 		req.FlowID = strings.TrimSpace(req.FlowID)
 		if req.FlowID == "" || strings.TrimSpace(req.Code) == "" {
-			d.guard.RecordAudit(env.Action, "failed", "missing_required_fields")
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "flow_id and code are required"}, true
+			return nil, d.coworkerWriteBadRequest(env.Action, "missing_required_fields", "flow_id and code are required")
 		}
 		resp, err := am.SubmitLoginCode(ctx, req)
 		if err != nil {
 			// Strictly scrub req.Code from any error message and never log it in audit!
-			rpcErr := mapAccountError(err, req.Code)
-			d.guard.RecordAudit(env.Action, "failed", fmt.Sprintf("flow_id=%s err=%s", req.FlowID, rpcErr.Code))
-			return nil, rpcErr, true
+			return nil, d.auditAccountError(env.Action, "flow_id="+req.FlowID, err, req.Code)
 		}
 		d.guard.RecordAudit(env.Action, "ok", "flow_id="+req.FlowID)
-		return resp, nil, true
+		return resp, nil
+	})
 
-	case protocol.ActionCancelCLILogin:
-		am := d.accountsManager()
-		if am == nil {
-			d.guard.RecordAudit(env.Action, "rejected", "accounts_not_configured")
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "cli account manager not configured"}, true
-		}
-		var req protocol.CancelCLILoginRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil {
-			d.guard.RecordAudit(env.Action, "failed", "invalid_payload")
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid cancel_cli_login payload"}, true
-		}
+	registerAccountWrite(d, tc, protocol.ActionCancelCLILogin, 0, func(ctx context.Context, am AccountsService, env protocol.SignedWriteEnvelope, req protocol.CancelCLILoginRequest) (*protocol.CancelCLILoginResponse, *protocol.RPCError) {
 		req.FlowID = strings.TrimSpace(req.FlowID)
 		if req.FlowID == "" {
-			d.guard.RecordAudit(env.Action, "failed", "missing_flow_id")
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "flow_id is required"}, true
+			return nil, d.coworkerWriteBadRequest(env.Action, "missing_flow_id", "flow_id is required")
 		}
 		resp, err := am.CancelLogin(ctx, req)
 		if err != nil {
-			rpcErr := mapAccountError(err)
-			d.guard.RecordAudit(env.Action, "failed", fmt.Sprintf("flow_id=%s err=%s", req.FlowID, rpcErr.Code))
-			return nil, rpcErr, true
+			return nil, d.auditAccountError(env.Action, "flow_id="+req.FlowID, err)
 		}
 		d.guard.RecordAudit(env.Action, "ok", "flow_id="+req.FlowID)
-		return resp, nil, true
+		return resp, nil
+	})
 
-	case protocol.ActionSwitchCLIAccount:
-		am := d.accountsManager()
-		if am == nil {
-			d.guard.RecordAudit(env.Action, "rejected", "accounts_not_configured")
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "cli account manager not configured"}, true
-		}
-		var req protocol.SwitchCLIAccountRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil {
-			d.guard.RecordAudit(env.Action, "failed", "invalid_payload")
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid switch_cli_account payload"}, true
-		}
-		req.CLI = strings.TrimSpace(req.CLI)
-		req.AccountID = strings.TrimSpace(req.AccountID)
+	registerAccountWrite(d, tc, protocol.ActionSwitchCLIAccount, 0, func(ctx context.Context, am AccountsService, env protocol.SignedWriteEnvelope, req protocol.SwitchCLIAccountRequest) (*protocol.SwitchCLIAccountResponse, *protocol.RPCError) {
+		req.CLI, req.AccountID = strings.TrimSpace(req.CLI), strings.TrimSpace(req.AccountID)
 		if req.CLI == "" || req.AccountID == "" {
-			d.guard.RecordAudit(env.Action, "failed", "missing_required_fields")
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "cli and account_id are required"}, true
+			return nil, d.coworkerWriteBadRequest(env.Action, "missing_required_fields", "cli and account_id are required")
 		}
-		if rpcErr := d.guard.ValidateCLIAndPath(req.CLI, ""); rpcErr != nil {
-			d.guard.RecordAudit(env.Action, "rejected", "cli="+req.CLI)
-			return nil, rpcErr, true
+		if rpcErr := d.validateAccountCLI(env.Action, req.CLI); rpcErr != nil {
+			return nil, rpcErr
 		}
 		resp, err := am.Switch(ctx, req)
 		if err != nil {
-			rpcErr := mapAccountError(err)
-			d.guard.RecordAudit(env.Action, "failed", fmt.Sprintf("cli=%s account_id=%s err=%s", req.CLI, req.AccountID, rpcErr.Code))
-			return nil, rpcErr, true
+			return nil, d.auditAccountError(env.Action, fmt.Sprintf("cli=%s account_id=%s", req.CLI, req.AccountID), err)
 		}
 		d.guard.RecordAudit(env.Action, "ok", fmt.Sprintf("cli=%s account_id=%s recycled=%v", req.CLI, req.AccountID, resp.RuntimeRecycled))
-		return resp, nil, true
+		return resp, nil
+	})
 
-	case protocol.ActionRefreshCLIAccount:
-		am := d.accountsManager()
-		if am == nil {
-			d.guard.RecordAudit(env.Action, "rejected", "accounts_not_configured")
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "cli account manager not configured"}, true
-		}
-		var req protocol.RefreshCLIAccountRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil {
-			d.guard.RecordAudit(env.Action, "failed", "invalid_payload")
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid refresh_cli_account payload"}, true
-		}
-		req.CLI = strings.TrimSpace(req.CLI)
-		req.AccountID = strings.TrimSpace(req.AccountID)
+	registerAccountWrite(d, tc, protocol.ActionRefreshCLIAccount, refreshAccountTimeout, func(ctx context.Context, am AccountsService, env protocol.SignedWriteEnvelope, req protocol.RefreshCLIAccountRequest) (*protocol.RefreshCLIAccountResponse, *protocol.RPCError) {
+		req.CLI, req.AccountID = strings.TrimSpace(req.CLI), strings.TrimSpace(req.AccountID)
 		if req.CLI == "" {
-			d.guard.RecordAudit(env.Action, "failed", "missing_cli")
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "cli is required"}, true
+			return nil, d.coworkerWriteBadRequest(env.Action, "missing_cli", "cli is required")
 		}
-		if rpcErr := d.guard.ValidateCLIAndPath(req.CLI, ""); rpcErr != nil {
-			d.guard.RecordAudit(env.Action, "rejected", "cli="+req.CLI)
-			return nil, rpcErr, true
+		if rpcErr := d.validateAccountCLI(env.Action, req.CLI); rpcErr != nil {
+			return nil, rpcErr
 		}
 		resp, err := am.Refresh(ctx, req)
 		if err != nil {
-			rpcErr := mapAccountError(err)
-			d.guard.RecordAudit(env.Action, "failed", fmt.Sprintf("cli=%s account_id=%s err=%s", req.CLI, req.AccountID, rpcErr.Code))
-			return nil, rpcErr, true
+			return nil, d.auditAccountError(env.Action, fmt.Sprintf("cli=%s account_id=%s", req.CLI, req.AccountID), err)
 		}
 		d.guard.RecordAudit(env.Action, "ok", fmt.Sprintf("cli=%s account_id=%s", req.CLI, req.AccountID))
-		return resp, nil, true
+		return resp, nil
+	})
 
-	case protocol.ActionUpdateCLIAccount:
-		am := d.accountsManager()
-		if am == nil {
-			d.guard.RecordAudit(env.Action, "rejected", "accounts_not_configured")
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "cli account manager not configured"}, true
-		}
-		var req protocol.UpdateCLIAccountRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil {
-			d.guard.RecordAudit(env.Action, "failed", "invalid_payload")
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid update_cli_account payload"}, true
-		}
-		req.CLI = strings.TrimSpace(req.CLI)
-		req.AccountID = strings.TrimSpace(req.AccountID)
+	registerAccountWrite(d, tc, protocol.ActionUpdateCLIAccount, 0, func(ctx context.Context, am AccountsService, env protocol.SignedWriteEnvelope, req protocol.UpdateCLIAccountRequest) (*protocol.UpdateCLIAccountResponse, *protocol.RPCError) {
+		req.CLI, req.AccountID = strings.TrimSpace(req.CLI), strings.TrimSpace(req.AccountID)
 		if req.CLI == "" || req.AccountID == "" {
-			d.guard.RecordAudit(env.Action, "failed", "missing_required_fields")
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "cli and account_id are required"}, true
+			return nil, d.coworkerWriteBadRequest(env.Action, "missing_required_fields", "cli and account_id are required")
 		}
-		if rpcErr := d.guard.ValidateCLIAndPath(req.CLI, ""); rpcErr != nil {
-			d.guard.RecordAudit(env.Action, "rejected", "cli="+req.CLI)
-			return nil, rpcErr, true
+		if rpcErr := d.validateAccountCLI(env.Action, req.CLI); rpcErr != nil {
+			return nil, rpcErr
 		}
 		resp, err := am.Update(ctx, req)
 		if err != nil {
-			rpcErr := mapAccountError(err)
-			d.guard.RecordAudit(env.Action, "failed", fmt.Sprintf("cli=%s account_id=%s err=%s", req.CLI, req.AccountID, rpcErr.Code))
-			return nil, rpcErr, true
+			return nil, d.auditAccountError(env.Action, fmt.Sprintf("cli=%s account_id=%s", req.CLI, req.AccountID), err)
 		}
 		d.guard.RecordAudit(env.Action, "ok", fmt.Sprintf("cli=%s account_id=%s", req.CLI, req.AccountID))
-		return resp, nil, true
+		return resp, nil
+	})
 
-	case protocol.ActionDeleteCLIAccount:
-		am := d.accountsManager()
-		if am == nil {
-			d.guard.RecordAudit(env.Action, "rejected", "accounts_not_configured")
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "cli account manager not configured"}, true
-		}
-		var req protocol.DeleteCLIAccountRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil {
-			d.guard.RecordAudit(env.Action, "failed", "invalid_payload")
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid delete_cli_account payload"}, true
-		}
-		req.CLI = strings.TrimSpace(req.CLI)
-		req.AccountID = strings.TrimSpace(req.AccountID)
+	registerAccountWrite(d, tc, protocol.ActionDeleteCLIAccount, 0, func(ctx context.Context, am AccountsService, env protocol.SignedWriteEnvelope, req protocol.DeleteCLIAccountRequest) (*protocol.DeleteCLIAccountResponse, *protocol.RPCError) {
+		req.CLI, req.AccountID = strings.TrimSpace(req.CLI), strings.TrimSpace(req.AccountID)
 		if req.CLI == "" || req.AccountID == "" {
-			d.guard.RecordAudit(env.Action, "failed", "missing_required_fields")
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "cli and account_id are required"}, true
+			return nil, d.coworkerWriteBadRequest(env.Action, "missing_required_fields", "cli and account_id are required")
 		}
-		if rpcErr := d.guard.ValidateCLIAndPath(req.CLI, ""); rpcErr != nil {
-			d.guard.RecordAudit(env.Action, "rejected", "cli="+req.CLI)
-			return nil, rpcErr, true
+		if rpcErr := d.validateAccountCLI(env.Action, req.CLI); rpcErr != nil {
+			return nil, rpcErr
 		}
 		resp, err := am.Delete(ctx, req)
 		if err != nil {
-			rpcErr := mapAccountError(err)
-			d.guard.RecordAudit(env.Action, "failed", fmt.Sprintf("cli=%s account_id=%s err=%s", req.CLI, req.AccountID, rpcErr.Code))
-			return nil, rpcErr, true
+			return nil, d.auditAccountError(env.Action, fmt.Sprintf("cli=%s account_id=%s", req.CLI, req.AccountID), err)
 		}
 		d.guard.RecordAudit(env.Action, "ok", fmt.Sprintf("cli=%s account_id=%s force=%v", req.CLI, req.AccountID, req.Force))
-		return resp, nil, true
-
-	default:
-		return nil, nil, false
-	}
+		return resp, nil
+	})
 }

@@ -2,227 +2,139 @@ package rpcwiring
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/client"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
-func (d *Dispatcher) dispatchCoworkerGroupsRead(ctx context.Context, action string, rawPayload json.RawMessage) (any, *protocol.RPCError, bool) {
-	switch action {
-	case protocol.ActionListCoworkerGroups:
-		cw, rpcErr := d.requireCoworkerReadService()
-		if rpcErr != nil {
-			return nil, rpcErr, true
-		}
-		req, rpcErr := unmarshalCoworkerReadPayload[protocol.ListCoworkerGroupsRequest](action, rawPayload, true)
-		if rpcErr != nil {
-			return nil, rpcErr, true
-		}
-		resp, err := cw.ListCoworkerGroups(ctx, req)
-		return coworkerReadResult(resp, err)
+func (d *Dispatcher) registerCoworkerGroupHandlers(tc *client.TunnelClient) {
+	registerCoworkerRead(d, tc, protocol.ActionListCoworkerGroups, true, func(ctx context.Context, cw CoworkerService, req protocol.ListCoworkerGroupsRequest) (*protocol.ListCoworkerGroupsResponse, *protocol.RPCError) {
+		return coworkerReadResult(cw.ListCoworkerGroups(ctx, req))
+	})
 
-	case protocol.ActionGetCoworkerGroup:
-		cw, rpcErr := d.requireCoworkerReadService()
-		if rpcErr != nil {
-			return nil, rpcErr, true
-		}
-		req, rpcErr := unmarshalCoworkerReadPayload[protocol.GetCoworkerGroupRequest](action, rawPayload, false)
-		if rpcErr != nil {
-			return nil, rpcErr, true
-		}
+	registerCoworkerRead(d, tc, protocol.ActionGetCoworkerGroup, false, func(ctx context.Context, cw CoworkerService, req protocol.GetCoworkerGroupRequest) (*protocol.GetCoworkerGroupResponse, *protocol.RPCError) {
 		if strings.TrimSpace(req.GroupID) == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "group_id is required"}, true
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "group_id is required"}
 		}
-		resp, err := cw.GetCoworkerGroup(ctx, req)
-		return coworkerReadResult(resp, err)
+		return coworkerReadResult(cw.GetCoworkerGroup(ctx, req))
+	})
 
-	case protocol.ActionPreviewWorkroomGroupSync:
-		cw, rpcErr := d.requireCoworkerReadService()
-		if rpcErr != nil {
-			return nil, rpcErr, true
-		}
-		req, rpcErr := unmarshalCoworkerReadPayload[protocol.PreviewWorkroomGroupSyncRequest](action, rawPayload, false)
-		if rpcErr != nil {
-			return nil, rpcErr, true
-		}
+	registerCoworkerRead(d, tc, protocol.ActionPreviewWorkroomGroupSync, false, func(ctx context.Context, cw CoworkerService, req protocol.PreviewWorkroomGroupSyncRequest) (*protocol.PreviewWorkroomGroupSyncResponse, *protocol.RPCError) {
 		if strings.TrimSpace(req.RoomID) == "" || strings.TrimSpace(req.GroupID) == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "room_id and group_id are required"}, true
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "room_id and group_id are required"}
 		}
-		resp, err := cw.PreviewWorkroomGroupSync(ctx, req)
-		return coworkerReadResult(resp, err)
+		return coworkerReadResult(cw.PreviewWorkroomGroupSync(ctx, req))
+	})
 
-	default:
-		return nil, nil, false
-	}
-}
-
-func (d *Dispatcher) dispatchCoworkerGroupsWrite(ctx context.Context, env protocol.SignedWriteEnvelope) (any, *protocol.RPCError, bool) {
-	switch env.Action {
-	case protocol.ActionCreateCoworkerGroup:
-		cw, rpcErr := d.requireCoworkerWriteService(env.Action)
-		if rpcErr != nil {
-			return nil, rpcErr, true
-		}
-		req, rpcErr := unmarshalCoworkerWritePayload[protocol.CreateCoworkerGroupRequest](d, env)
-		if rpcErr != nil {
-			return nil, rpcErr, true
-		}
+	registerCoworkerWrite(d, tc, protocol.ActionCreateCoworkerGroup, 0, func(ctx context.Context, cw CoworkerService, env protocol.SignedWriteEnvelope, req protocol.CreateCoworkerGroupRequest) (*protocol.CreateCoworkerGroupResponse, *protocol.RPCError) {
 		for _, m := range req.Members {
 			if rpcErr := d.validateOptionalScopeRootAudit(env.Action, m.ScopeRoot, "invalid_member_scope"); rpcErr != nil {
-				return nil, rpcErr, true
+				return nil, rpcErr
 			}
 		}
 		resp, err := cw.CreateCoworkerGroup(ctx, req)
 		if err != nil {
-			return d.coworkerWriteError(env.Action, "name_len="+fmt.Sprintf("%d", len(req.Name)), err)
+			return nil, d.coworkerWriteError(env.Action, fmt.Sprintf("name_len=%d", len(req.Name)), err)
 		}
 		d.guard.RecordAudit(env.Action, "ok", fmt.Sprintf("group=%s members=%d", resp.Group.ID, len(resp.Group.Members)))
-		return resp, nil, true
+		return resp, nil
+	})
 
-	case protocol.ActionUpdateCoworkerGroup:
-		cw, rpcErr := d.requireCoworkerWriteService(env.Action)
-		if rpcErr != nil {
-			return nil, rpcErr, true
-		}
-		req, rpcErr := unmarshalCoworkerWritePayload[protocol.UpdateCoworkerGroupRequest](d, env)
-		if rpcErr != nil {
-			return nil, rpcErr, true
-		}
+	registerCoworkerWrite(d, tc, protocol.ActionUpdateCoworkerGroup, 0, func(ctx context.Context, cw CoworkerService, env protocol.SignedWriteEnvelope, req protocol.UpdateCoworkerGroupRequest) (*protocol.UpdateCoworkerGroupResponse, *protocol.RPCError) {
 		if strings.TrimSpace(req.GroupID) == "" {
-			return d.coworkerWriteBadRequest(env.Action, "missing_group_id", "group_id is required")
+			return nil, d.coworkerWriteBadRequest(env.Action, "missing_group_id", "group_id is required")
 		}
 		if req.Members != nil {
 			for _, m := range *req.Members {
 				if rpcErr := d.validateOptionalScopeRootAudit(env.Action, m.ScopeRoot, "invalid_member_scope"); rpcErr != nil {
-					return nil, rpcErr, true
+					return nil, rpcErr
 				}
 			}
 		}
 		resp, err := cw.UpdateCoworkerGroup(ctx, req)
 		if err != nil {
-			return d.coworkerWriteError(env.Action, "group="+strings.TrimSpace(req.GroupID), err)
+			return nil, d.coworkerWriteError(env.Action, "group="+strings.TrimSpace(req.GroupID), err)
 		}
-		d.guard.RecordAudit(
-			env.Action,
-			"ok",
-			fmt.Sprintf("group=%s rev=%d synced=%d pending=%d", resp.Group.ID, resp.Group.Revision, len(resp.SyncedRoomIDs), len(resp.PendingRoomIDs)),
-		)
-		return resp, nil, true
+		d.guard.RecordAudit(env.Action, "ok", fmt.Sprintf(
+			"group=%s rev=%d synced=%d pending=%d",
+			resp.Group.ID, resp.Group.Revision, len(resp.SyncedRoomIDs), len(resp.PendingRoomIDs),
+		))
+		return resp, nil
+	})
 
-	case protocol.ActionDeleteCoworkerGroup:
-		cw, rpcErr := d.requireCoworkerWriteService(env.Action)
-		if rpcErr != nil {
-			return nil, rpcErr, true
-		}
-		req, rpcErr := unmarshalCoworkerWritePayload[protocol.DeleteCoworkerGroupRequest](d, env)
-		if rpcErr != nil {
-			return nil, rpcErr, true
-		}
-		if strings.TrimSpace(req.GroupID) == "" {
-			return d.coworkerWriteBadRequest(env.Action, "missing_group_id", "group_id is required")
+	registerCoworkerWrite(d, tc, protocol.ActionDeleteCoworkerGroup, 0, func(ctx context.Context, cw CoworkerService, env protocol.SignedWriteEnvelope, req protocol.DeleteCoworkerGroupRequest) (*protocol.DeleteCoworkerGroupResponse, *protocol.RPCError) {
+		groupID := strings.TrimSpace(req.GroupID)
+		if groupID == "" {
+			return nil, d.coworkerWriteBadRequest(env.Action, "missing_group_id", "group_id is required")
 		}
 		resp, err := cw.DeleteCoworkerGroup(ctx, req)
 		if err != nil {
-			return d.coworkerWriteError(env.Action, "group="+strings.TrimSpace(req.GroupID), err)
+			return nil, d.coworkerWriteError(env.Action, "group="+groupID, err)
 		}
-		d.guard.RecordAudit(env.Action, "ok", "group="+strings.TrimSpace(req.GroupID))
-		return resp, nil, true
+		d.guard.RecordAudit(env.Action, "ok", "group="+groupID)
+		return resp, nil
+	})
 
-	case protocol.ActionImportGroupToWorkroom:
-		cw, rpcErr := d.requireCoworkerWriteService(env.Action)
-		if rpcErr != nil {
-			return nil, rpcErr, true
-		}
-		req, rpcErr := unmarshalCoworkerWritePayload[protocol.ImportGroupToWorkroomRequest](d, env)
-		if rpcErr != nil {
-			return nil, rpcErr, true
-		}
-		if strings.TrimSpace(req.RoomID) == "" || strings.TrimSpace(req.GroupID) == "" {
-			return d.coworkerWriteBadRequest(env.Action, "missing_room_or_group", "room_id and group_id are required")
+	registerCoworkerWrite(d, tc, protocol.ActionImportGroupToWorkroom, 0, func(ctx context.Context, cw CoworkerService, env protocol.SignedWriteEnvelope, req protocol.ImportGroupToWorkroomRequest) (*protocol.ImportGroupToWorkroomResponse, *protocol.RPCError) {
+		roomID, groupID := strings.TrimSpace(req.RoomID), strings.TrimSpace(req.GroupID)
+		if roomID == "" || groupID == "" {
+			return nil, d.coworkerWriteBadRequest(env.Action, "missing_room_or_group", "room_id and group_id are required")
 		}
 		resp, err := cw.ImportGroupToWorkroom(ctx, req)
 		if err != nil {
-			return d.coworkerWriteError(env.Action, fmt.Sprintf("room=%s group=%s", strings.TrimSpace(req.RoomID), strings.TrimSpace(req.GroupID)), err)
+			return nil, d.coworkerWriteError(env.Action, fmt.Sprintf("room=%s group=%s", roomID, groupID), err)
 		}
-		d.guard.RecordAudit(
-			env.Action,
-			"ok",
-			fmt.Sprintf("room=%s group=%s added=%d skipped_untrusted=%d", resp.Workroom.ID, resp.Report.GroupID, len(resp.Report.Added), len(resp.Report.SkippedUntrusted)),
-		)
-		return resp, nil, true
+		d.guard.RecordAudit(env.Action, "ok", fmt.Sprintf(
+			"room=%s group=%s added=%d skipped_untrusted=%d",
+			resp.Workroom.ID, resp.Report.GroupID, len(resp.Report.Added), len(resp.Report.SkippedUntrusted),
+		))
+		return resp, nil
+	})
 
-	case protocol.ActionSyncWorkroomGroup:
-		cw, rpcErr := d.requireCoworkerWriteService(env.Action)
-		if rpcErr != nil {
-			return nil, rpcErr, true
-		}
-		req, rpcErr := unmarshalCoworkerWritePayload[protocol.SyncWorkroomGroupRequest](d, env)
-		if rpcErr != nil {
-			return nil, rpcErr, true
-		}
-		if strings.TrimSpace(req.RoomID) == "" || strings.TrimSpace(req.GroupID) == "" {
-			return d.coworkerWriteBadRequest(env.Action, "missing_room_or_group", "room_id and group_id are required")
+	registerCoworkerWrite(d, tc, protocol.ActionSyncWorkroomGroup, 0, func(ctx context.Context, cw CoworkerService, env protocol.SignedWriteEnvelope, req protocol.SyncWorkroomGroupRequest) (*protocol.SyncWorkroomGroupResponse, *protocol.RPCError) {
+		roomID, groupID := strings.TrimSpace(req.RoomID), strings.TrimSpace(req.GroupID)
+		if roomID == "" || groupID == "" {
+			return nil, d.coworkerWriteBadRequest(env.Action, "missing_room_or_group", "room_id and group_id are required")
 		}
 		resp, err := cw.SyncWorkroomGroup(ctx, req)
 		if err != nil {
-			return d.coworkerWriteError(env.Action, fmt.Sprintf("room=%s group=%s", strings.TrimSpace(req.RoomID), strings.TrimSpace(req.GroupID)), err)
+			return nil, d.coworkerWriteError(env.Action, fmt.Sprintf("room=%s group=%s", roomID, groupID), err)
 		}
-		d.guard.RecordAudit(
-			env.Action,
-			"ok",
-			fmt.Sprintf("room=%s group=%s added=%d removed=%d pending_running=%d", resp.Workroom.ID, resp.Report.GroupID, len(resp.Report.Added), len(resp.Report.Removed), len(resp.Report.PendingRemovalsRunning)),
-		)
-		return resp, nil, true
+		d.guard.RecordAudit(env.Action, "ok", fmt.Sprintf(
+			"room=%s group=%s added=%d removed=%d pending_running=%d",
+			resp.Workroom.ID, resp.Report.GroupID, len(resp.Report.Added), len(resp.Report.Removed), len(resp.Report.PendingRemovalsRunning),
+		))
+		return resp, nil
+	})
 
-	case protocol.ActionUpdateWorkroomGroupLink:
-		cw, rpcErr := d.requireCoworkerWriteService(env.Action)
-		if rpcErr != nil {
-			return nil, rpcErr, true
-		}
-		req, rpcErr := unmarshalCoworkerWritePayload[protocol.UpdateWorkroomGroupLinkRequest](d, env)
-		if rpcErr != nil {
-			return nil, rpcErr, true
-		}
-		if strings.TrimSpace(req.RoomID) == "" || strings.TrimSpace(req.GroupID) == "" {
-			return d.coworkerWriteBadRequest(env.Action, "missing_room_or_group", "room_id and group_id are required")
+	registerCoworkerWrite(d, tc, protocol.ActionUpdateWorkroomGroupLink, 0, func(ctx context.Context, cw CoworkerService, env protocol.SignedWriteEnvelope, req protocol.UpdateWorkroomGroupLinkRequest) (*protocol.UpdateWorkroomGroupLinkResponse, *protocol.RPCError) {
+		roomID, groupID := strings.TrimSpace(req.RoomID), strings.TrimSpace(req.GroupID)
+		if roomID == "" || groupID == "" {
+			return nil, d.coworkerWriteBadRequest(env.Action, "missing_room_or_group", "room_id and group_id are required")
 		}
 		resp, err := cw.UpdateWorkroomGroupLink(ctx, req)
 		if err != nil {
-			return d.coworkerWriteError(env.Action, fmt.Sprintf("room=%s group=%s", strings.TrimSpace(req.RoomID), strings.TrimSpace(req.GroupID)), err)
+			return nil, d.coworkerWriteError(env.Action, fmt.Sprintf("room=%s group=%s", roomID, groupID), err)
 		}
-		d.guard.RecordAudit(
-			env.Action,
-			"ok",
-			fmt.Sprintf("room=%s group=%s unbind=%t", resp.Workroom.ID, strings.TrimSpace(req.GroupID), req.Unbind),
-		)
-		return resp, nil, true
+		d.guard.RecordAudit(env.Action, "ok", fmt.Sprintf("room=%s group=%s unbind=%t", resp.Workroom.ID, groupID, req.Unbind))
+		return resp, nil
+	})
 
-	case protocol.ActionUpdateWorkroomOrg:
-		cw, rpcErr := d.requireCoworkerWriteService(env.Action)
-		if rpcErr != nil {
-			return nil, rpcErr, true
-		}
-		req, rpcErr := unmarshalCoworkerWritePayload[protocol.UpdateWorkroomOrgRequest](d, env)
-		if rpcErr != nil {
-			return nil, rpcErr, true
-		}
-		if strings.TrimSpace(req.RoomID) == "" {
-			return d.coworkerWriteBadRequest(env.Action, "missing_room_id", "room_id is required")
+	registerCoworkerWrite(d, tc, protocol.ActionUpdateWorkroomOrg, 0, func(ctx context.Context, cw CoworkerService, env protocol.SignedWriteEnvelope, req protocol.UpdateWorkroomOrgRequest) (*protocol.UpdateWorkroomOrgResponse, *protocol.RPCError) {
+		roomID := strings.TrimSpace(req.RoomID)
+		if roomID == "" {
+			return nil, d.coworkerWriteBadRequest(env.Action, "missing_room_id", "room_id is required")
 		}
 		resp, err := cw.UpdateWorkroomOrg(ctx, req)
 		if err != nil {
-			return d.coworkerWriteError(env.Action, fmt.Sprintf("room=%s", strings.TrimSpace(req.RoomID)), err)
+			return nil, d.coworkerWriteError(env.Action, "room="+roomID, err)
 		}
-		d.guard.RecordAudit(
-			env.Action,
-			"ok",
-			fmt.Sprintf("room=%s members=%d notify_lead=%t", resp.Workroom.ID, len(req.Members), req.NotifyLeadDoubleCheck),
-		)
-		return resp, nil, true
-
-	default:
-		return nil, nil, false
-	}
+		d.guard.RecordAudit(env.Action, "ok", fmt.Sprintf(
+			"room=%s members=%d notify_lead=%t",
+			resp.Workroom.ID, len(req.Members), req.NotifyLeadDoubleCheck,
+		))
+		return resp, nil
+	})
 }

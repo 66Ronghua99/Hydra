@@ -2,12 +2,15 @@ package rpcwiring
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/agent/coworker"
@@ -16,14 +19,14 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
-func newCoworkerAuditTestTunnel(t *testing.T) (*testTunnelClient, string) {
+func newCoworkerAuditTestTunnel(t *testing.T) (*testTunnelClient, ed25519.PrivateKey, string) {
 	t.Helper()
 	tmp := t.TempDir()
 	allowedDir := filepath.Join(tmp, "workspace")
 	if err := os.MkdirAll(allowedDir, 0o755); err != nil {
 		t.Fatalf("mkdir allowedDir: %v", err)
 	}
-	ownerPub, _, err := crypto.GenerateEd25519Keypair()
+	ownerPub, ownerPriv, err := crypto.GenerateEd25519Keypair()
 	if err != nil {
 		t.Fatalf("GenerateEd25519Keypair owner: %v", err)
 	}
@@ -45,7 +48,29 @@ func newCoworkerAuditTestTunnel(t *testing.T) (*testTunnelClient, string) {
 		t.Fatalf("guard.New: %v", err)
 	}
 	tc := newTestTunnelClient(cfg, machinePriv, g, nil, nil, nil, nil)
-	return tc, auditPath
+	return tc, ownerPriv, auditPath
+}
+
+func signAuditWrite(t *testing.T, ownerPriv ed25519.PrivateKey, action, nonce string, payload json.RawMessage) json.RawMessage {
+	t.Helper()
+	env := protocol.SignedWriteEnvelope{
+		ReqID:     "req-" + nonce,
+		MachineID: "m1",
+		Action:    action,
+		IssuedAt:  time.Now().Unix(),
+		Nonce:     nonce,
+		Payload:   payload,
+	}
+	canon, err := protocol.CanonicalWriteBytes(env)
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes(%s): %v", action, err)
+	}
+	env.OwnerSig = crypto.SignBytes(ownerPriv, canon)
+	raw, err := json.Marshal(env)
+	if err != nil {
+		t.Fatalf("marshal signed envelope: %v", err)
+	}
+	return raw
 }
 
 func readAuditLines(t *testing.T, auditPath string) []string {
@@ -61,28 +86,57 @@ func readAuditLines(t *testing.T, auditPath string) []string {
 	return strings.Split(trimmed, "\n")
 }
 
-func TestCoworkerDispatchUnknownActionPassThrough(t *testing.T) {
-	tc, _ := newCoworkerAuditTestTunnel(t)
+func TestRegisteredCapabilitiesParityAndUnknownAction(t *testing.T) {
+	tc, _, _ := newCoworkerAuditTestTunnel(t)
 	tc.SetCoworker(&stubCoworkerService{})
-	ctx := context.Background()
 
-	for _, action := range []string{"unknown_action", protocol.ActionSendPrompt, ""} {
-		res, rpcErr, handled := tc.dispatchCoworkerRead(ctx, action, json.RawMessage(`{}`))
-		if handled || res != nil || rpcErr != nil {
-			t.Fatalf("dispatchCoworkerRead(%q) = (%v, %+v, %v), want (nil, nil, false)", action, res, rpcErr, handled)
+	caps := tc.Capabilities()
+	if caps == nil {
+		t.Fatal("expected non-nil Capabilities")
+	}
+	if len(caps.ReadActions) != 49 {
+		t.Fatalf("registered read actions = %d, want 49: %v", len(caps.ReadActions), caps.ReadActions)
+	}
+	if len(caps.WriteActions) != 102 {
+		t.Fatalf("registered write actions = %d, want 102: %v", len(caps.WriteActions), caps.WriteActions)
+	}
+	for _, a := range caps.ReadActions {
+		if protocol.IsControlWriteAction(a) {
+			t.Fatalf("read action %q is classified as control write action", a)
 		}
-		res, rpcErr, handled = tc.dispatchCoworkerWrite(ctx, protocol.SignedWriteEnvelope{
-			Action:  action,
-			Payload: json.RawMessage(`{}`),
-		})
-		if handled || res != nil || rpcErr != nil {
-			t.Fatalf("dispatchCoworkerWrite(%q) = (%v, %+v, %v), want (nil, nil, false)", action, res, rpcErr, handled)
+	}
+	for _, a := range caps.WriteActions {
+		if !protocol.IsControlWriteAction(a) {
+			t.Fatalf("write action %q is NOT classified as control write action", a)
+		}
+	}
+	wantTimeouts := map[string]int{
+		protocol.ActionFileTree:          50,
+		protocol.ActionFileRead:          65,
+		protocol.ActionFileDelete:        50,
+		protocol.ActionRefreshCLIAccount: 65,
+		protocol.ActionAIDraftCoworker:   125,
+		protocol.ActionSelfUpdate:        375,
+	}
+	if len(caps.ActionTimeouts) != len(wantTimeouts) {
+		t.Fatalf("ActionTimeouts = %+v, want %+v", caps.ActionTimeouts, wantTimeouts)
+	}
+	for a, want := range wantTimeouts {
+		if got := caps.ActionTimeouts[a]; got != want {
+			t.Fatalf("ActionTimeouts[%q] = %d, want %d", a, got, want)
+		}
+	}
+
+	for _, action := range []string{"unknown_action", ""} {
+		res, rpcErr := tc.dispatch(context.Background(), action, json.RawMessage(`{}`))
+		if res != nil || rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+			t.Fatalf("dispatch(%q) = (%v, %+v), want ERR_BAD_REQUEST", action, res, rpcErr)
 		}
 	}
 }
 
 func TestCoworkerDispatchNilServiceRejectionAndAudit(t *testing.T) {
-	tc, auditPath := newCoworkerAuditTestTunnel(t)
+	tc, ownerPriv, auditPath := newCoworkerAuditTestTunnel(t)
 	ctx := context.Background()
 
 	readActions := []string{
@@ -94,9 +148,9 @@ func TestCoworkerDispatchNilServiceRejectionAndAudit(t *testing.T) {
 		protocol.ActionPreviewWorkroomGroupSync,
 	}
 	for _, action := range readActions {
-		res, rpcErr, handled := tc.dispatchCoworkerRead(ctx, action, json.RawMessage(`{}`))
-		if !handled || res != nil || rpcErr == nil {
-			t.Fatalf("read(%s) with nil service = (%v, %+v, %v), want handled error", action, res, rpcErr, handled)
+		res, rpcErr := tc.dispatch(ctx, action, json.RawMessage(`{}`))
+		if res != nil || rpcErr == nil {
+			t.Fatalf("read(%s) with nil service = (%v, %+v), want error", action, res, rpcErr)
 		}
 		if rpcErr.Code != protocol.ErrInternal || rpcErr.Message != "coworker manager not configured" {
 			t.Fatalf("read(%s) rpcErr = %+v, want ERR_INTERNAL / coworker manager not configured", action, rpcErr)
@@ -112,13 +166,11 @@ func TestCoworkerDispatchNilServiceRejectionAndAudit(t *testing.T) {
 		protocol.ActionImportGroupToWorkroom,
 		protocol.ActionUpdateWorkroomOrg,
 	}
-	for _, action := range writeActions {
-		res, rpcErr, handled := tc.dispatchCoworkerWrite(ctx, protocol.SignedWriteEnvelope{
-			Action:  action,
-			Payload: json.RawMessage(`{}`),
-		})
-		if !handled || res != nil || rpcErr == nil {
-			t.Fatalf("write(%s) with nil service = (%v, %+v, %v), want handled error", action, res, rpcErr, handled)
+	for i, action := range writeActions {
+		raw := signAuditWrite(t, ownerPriv, action, fmt.Sprintf("nil-%d", i), json.RawMessage(`{}`))
+		res, rpcErr := tc.dispatch(ctx, action, raw)
+		if res != nil || rpcErr == nil {
+			t.Fatalf("write(%s) with nil service = (%v, %+v), want error", action, res, rpcErr)
 		}
 		if rpcErr.Code != protocol.ErrInternal || rpcErr.Message != "coworker manager not configured" {
 			t.Fatalf("write(%s) rpcErr = %+v, want ERR_INTERNAL / coworker manager not configured", action, rpcErr)
@@ -126,20 +178,25 @@ func TestCoworkerDispatchNilServiceRejectionAndAudit(t *testing.T) {
 	}
 
 	lines := readAuditLines(t, auditPath)
-	if len(lines) != len(writeActions) {
-		t.Fatalf("got %d audit lines, want %d: %v", len(lines), len(writeActions), lines)
+	if len(lines) != 2*len(writeActions) {
+		t.Fatalf("got %d audit lines, want %d: %v", len(lines), 2*len(writeActions), lines)
 	}
 	for i, action := range writeActions {
-		if !strings.Contains(lines[i], `"action":"`+action+`"`) ||
-			!strings.Contains(lines[i], `"status":"rejected"`) ||
-			!strings.Contains(lines[i], `"detail":"coworker_not_configured"`) {
-			t.Fatalf("audit line %d = %s, want action=%s status=rejected detail=coworker_not_configured", i, lines[i], action)
+		acceptedLine := lines[2*i]
+		rejectedLine := lines[2*i+1]
+		if !strings.Contains(acceptedLine, `"action":"`+action+`"`) || !strings.Contains(acceptedLine, `"status":"accepted"`) {
+			t.Fatalf("audit line %d = %s, want accepted for %s", 2*i, acceptedLine, action)
+		}
+		if !strings.Contains(rejectedLine, `"action":"`+action+`"`) ||
+			!strings.Contains(rejectedLine, `"status":"rejected"`) ||
+			!strings.Contains(rejectedLine, `"detail":"coworker_not_configured"`) {
+			t.Fatalf("audit line %d = %s, want action=%s status=rejected detail=coworker_not_configured", 2*i+1, rejectedLine, action)
 		}
 	}
 }
 
 func TestCoworkerDispatchInvalidPayloadAndAudit(t *testing.T) {
-	tc, auditPath := newCoworkerAuditTestTunnel(t)
+	tc, ownerPriv, auditPath := newCoworkerAuditTestTunnel(t)
 	stub := &stubCoworkerService{}
 	tc.SetCoworker(stub)
 	ctx := context.Background()
@@ -152,9 +209,9 @@ func TestCoworkerDispatchInvalidPayloadAndAudit(t *testing.T) {
 		protocol.ActionListCoworkerGroups,
 	} {
 		for _, payload := range []json.RawMessage{nil, json.RawMessage(``), json.RawMessage(`null`)} {
-			res, rpcErr, handled := tc.dispatchCoworkerRead(ctx, action, payload)
-			if !handled || rpcErr != nil || res == nil {
-				t.Fatalf("optional read(%s, %q) = (%v, %+v, %v), want success", action, string(payload), res, rpcErr, handled)
+			res, rpcErr := tc.dispatch(ctx, action, payload)
+			if rpcErr != nil || res == nil {
+				t.Fatalf("optional read(%s, %q) = (%v, %+v), want success", action, string(payload), res, rpcErr)
 			}
 		}
 	}
@@ -171,9 +228,9 @@ func TestCoworkerDispatchInvalidPayloadAndAudit(t *testing.T) {
 		protocol.ActionPreviewWorkroomGroupSync,
 	}
 	for _, action := range readMalformed {
-		res, rpcErr, handled := tc.dispatchCoworkerRead(ctx, action, json.RawMessage(`{invalid`))
-		if !handled || res != nil || rpcErr == nil {
-			t.Fatalf("malformed read(%s) = (%v, %+v, %v), want handled error", action, res, rpcErr, handled)
+		res, rpcErr := tc.dispatch(ctx, action, json.RawMessage(`{invalid`))
+		if res != nil || rpcErr == nil {
+			t.Fatalf("malformed read(%s) = (%v, %+v), want error", action, res, rpcErr)
 		}
 		wantMsg := "invalid " + action + " payload"
 		if rpcErr.Code != protocol.ErrBadRequest || rpcErr.Message != wantMsg {
@@ -181,57 +238,63 @@ func TestCoworkerDispatchInvalidPayloadAndAudit(t *testing.T) {
 		}
 	}
 
-	// Write actions reject malformed JSON and record failed/invalid_payload audit entries.
-	writeMalformed := []string{
-		protocol.ActionCreateCoworker,
-		protocol.ActionDeleteCoworkerSkill,
-		protocol.ActionCreateWorkroom,
-		protocol.ActionCreateWorkroomSchedule,
-		protocol.ActionCreateCoworkerGroup,
-		protocol.ActionSyncWorkroomGroup,
-		protocol.ActionUpdateWorkroomOrg,
+	// Write actions reject schema-mismatched JSON payloads and record failed/invalid_payload audit entries.
+	writeMalformed := []struct {
+		action  string
+		payload string
+	}{
+		{protocol.ActionCreateCoworker, `{"id":123}`},
+		{protocol.ActionDeleteCoworkerSkill, `{"id":123}`},
+		{protocol.ActionCreateWorkroom, `{"title":123}`},
+		{protocol.ActionCreateWorkroomSchedule, `{"room_id":123}`},
+		{protocol.ActionCreateCoworkerGroup, `{"name":123}`},
+		{protocol.ActionSyncWorkroomGroup, `{"room_id":123}`},
+		{protocol.ActionUpdateWorkroomOrg, `{"room_id":123}`},
 	}
-	for _, action := range writeMalformed {
-		res, rpcErr, handled := tc.dispatchCoworkerWrite(ctx, protocol.SignedWriteEnvelope{
-			Action:  action,
-			Payload: json.RawMessage(`{invalid`),
-		})
-		if !handled || res != nil || rpcErr == nil {
-			t.Fatalf("malformed write(%s) = (%v, %+v, %v), want handled error", action, res, rpcErr, handled)
+	for i, tcCase := range writeMalformed {
+		raw := signAuditWrite(t, ownerPriv, tcCase.action, fmt.Sprintf("bad-%d", i), json.RawMessage(tcCase.payload))
+		res, rpcErr := tc.dispatch(ctx, tcCase.action, raw)
+		if res != nil || rpcErr == nil {
+			t.Fatalf("malformed write(%s) = (%v, %+v), want error", tcCase.action, res, rpcErr)
 		}
-		wantMsg := "invalid " + action + " payload"
+		wantMsg := "invalid " + tcCase.action + " payload"
 		if rpcErr.Code != protocol.ErrBadRequest || rpcErr.Message != wantMsg {
-			t.Fatalf("malformed write(%s) rpcErr = %+v, want ERR_BAD_REQUEST / %q", action, rpcErr, wantMsg)
+			t.Fatalf("malformed write(%s) rpcErr = %+v, want ERR_BAD_REQUEST / %q", tcCase.action, rpcErr, wantMsg)
 		}
 	}
 
 	lines := readAuditLines(t, auditPath)
-	if len(lines) != len(writeMalformed) {
-		t.Fatalf("got %d audit lines, want %d: %v", len(lines), len(writeMalformed), lines)
+	if len(lines) != 2*len(writeMalformed) {
+		t.Fatalf("got %d audit lines, want %d: %v", len(lines), 2*len(writeMalformed), lines)
 	}
-	for i, action := range writeMalformed {
-		if !strings.Contains(lines[i], `"action":"`+action+`"`) ||
-			!strings.Contains(lines[i], `"status":"failed"`) ||
-			!strings.Contains(lines[i], `"detail":"invalid_payload"`) {
-			t.Fatalf("audit line %d = %s, want action=%s status=failed detail=invalid_payload", i, lines[i], action)
+	for i, tcCase := range writeMalformed {
+		acceptedLine := lines[2*i]
+		failedLine := lines[2*i+1]
+		if !strings.Contains(acceptedLine, `"action":"`+tcCase.action+`"`) || !strings.Contains(acceptedLine, `"status":"accepted"`) {
+			t.Fatalf("audit line %d = %s, want accepted for %s", 2*i, acceptedLine, tcCase.action)
+		}
+		if !strings.Contains(failedLine, `"action":"`+tcCase.action+`"`) ||
+			!strings.Contains(failedLine, `"status":"failed"`) ||
+			!strings.Contains(failedLine, `"detail":"invalid_payload"`) {
+			t.Fatalf("audit line %d = %s, want action=%s status=failed detail=invalid_payload", 2*i+1, failedLine, tcCase.action)
 		}
 	}
 }
 
 func TestCoworkerWriteErrorHelperAuditAndRedaction(t *testing.T) {
-	tc, auditPath := newCoworkerAuditTestTunnel(t)
+	tc, _, auditPath := newCoworkerAuditTestTunnel(t)
 
-	_, rpcErr, handled := tc.coworkerWriteError(protocol.ActionCreateWorkroom, "", errors.New("boom room_token=secret123"))
-	if !handled || rpcErr == nil || rpcErr.Code != protocol.ErrInternal {
-		t.Fatalf("coworkerWriteError empty prefix = %+v, handled=%v", rpcErr, handled)
+	rpcErr := tc.coworkerWriteError(protocol.ActionCreateWorkroom, "", errors.New("boom room_token=secret123"))
+	if rpcErr == nil || rpcErr.Code != protocol.ErrInternal {
+		t.Fatalf("coworkerWriteError empty prefix = %+v", rpcErr)
 	}
 	if strings.Contains(rpcErr.Message, "secret123") || !strings.Contains(rpcErr.Message, "room_token=[REDACTED]") {
 		t.Fatalf("expected room_token redacted, got %q", rpcErr.Message)
 	}
 
-	_, rpcErr, handled = tc.coworkerWriteError(protocol.ActionDeleteCoworker, "id=dev", coworker.ErrNotFound)
-	if !handled || rpcErr == nil || rpcErr.Code != protocol.ErrNotFound {
-		t.Fatalf("coworkerWriteError with prefix = %+v, handled=%v", rpcErr, handled)
+	rpcErr = tc.coworkerWriteError(protocol.ActionDeleteCoworker, "id=dev", coworker.ErrNotFound)
+	if rpcErr == nil || rpcErr.Code != protocol.ErrNotFound {
+		t.Fatalf("coworkerWriteError with prefix = %+v", rpcErr)
 	}
 
 	lines := readAuditLines(t, auditPath)

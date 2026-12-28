@@ -90,6 +90,114 @@ func TestRPCHandlerRegistryCapabilitiesAndSignedWriteMiddleware(t *testing.T) {
 	}
 }
 
+func TestGenericRPCRegistrationHelpers(t *testing.T) {
+	ownerPub, ownerPriv, err := crypto.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := guard.New(&config.Config{
+		MachineID:   "m_gen_test",
+		OwnerPubKey: crypto.EncodePublicKey(ownerPub),
+		Mode:        config.ModeControl,
+	}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type reqPayload struct {
+		Name string `json:"name"`
+	}
+	type valResp struct {
+		Value string
+		ReqID string
+	}
+
+	reg := NewRPCHandlerRegistry()
+	// Nil/empty guards must be no-ops and never panic.
+	RegisterEmptyRead[valResp](nil, "noop", 0, func(context.Context) (valResp, *protocol.RPCError) { return valResp{}, nil })
+	RegisterTypedRead[reqPayload, valResp](reg, "", 0, func(context.Context, reqPayload) (valResp, *protocol.RPCError) { return valResp{}, nil })
+	RegisterOptionalRead[reqPayload, valResp](reg, "noop", 0, nil)
+	RegisterTypedWrite[reqPayload, valResp](nil, "noop", 0, nil)
+	RegisterOptionalWrite[reqPayload, valResp](reg, "", 0, nil)
+
+	RegisterEmptyRead(reg, "empty_read", 0, func(context.Context) (valResp, *protocol.RPCError) {
+		return valResp{Value: "ok"}, nil
+	})
+	RegisterTypedRead(reg, "typed_read", 30*time.Second, func(_ context.Context, req reqPayload) (valResp, *protocol.RPCError) {
+		return valResp{Value: "hello:" + req.Name}, nil
+	})
+	RegisterOptionalRead(reg, "opt_read", 0, func(_ context.Context, req reqPayload) (map[string]any, *protocol.RPCError) {
+		return map[string]any{"name": req.Name}, nil
+	})
+	RegisterTypedWrite(reg, "typed_write", 0, func(_ context.Context, env protocol.SignedWriteEnvelope, req reqPayload) (valResp, *protocol.RPCError) {
+		return valResp{Value: req.Name, ReqID: env.ReqID}, nil
+	})
+	RegisterOptionalWrite(reg, "opt_write", 0, func(_ context.Context, env protocol.SignedWriteEnvelope, req reqPayload) (valResp, *protocol.RPCError) {
+		return valResp{Value: req.Name, ReqID: env.ReqID}, nil
+	})
+
+	ctx := context.Background()
+
+	// 1. Empty read returns concrete value type (not forced to pointer).
+	res, rpcErr := reg.Dispatch(ctx, g, "empty_read", nil)
+	if rpcErr != nil || res.(valResp).Value != "ok" {
+		t.Fatalf("empty_read = (%#v, %+v), want valResp{Value:\"ok\"}", res, rpcErr)
+	}
+
+	// 2. Typed read decodes JSON and rejects malformed JSON with exact message.
+	res, rpcErr = reg.Dispatch(ctx, g, "typed_read", json.RawMessage(`{"name":"hydra"}`))
+	if rpcErr != nil || res.(valResp).Value != "hello:hydra" {
+		t.Fatalf("typed_read = (%#v, %+v)", res, rpcErr)
+	}
+	if _, rpcErr = reg.Dispatch(ctx, g, "typed_read", json.RawMessage(`{bad`)); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest || rpcErr.Message != "invalid typed_read payload" {
+		t.Fatalf("typed_read malformed = %+v, want ERR_BAD_REQUEST / invalid typed_read payload", rpcErr)
+	}
+
+	// 3. Optional read accepts nil, empty, null, and valid JSON; rejects malformed JSON.
+	for _, raw := range []json.RawMessage{nil, json.RawMessage(``), json.RawMessage(`null`), json.RawMessage(`  null  `)} {
+		res, rpcErr = reg.Dispatch(ctx, g, "opt_read", raw)
+		if rpcErr != nil || res.(map[string]any)["name"] != "" {
+			t.Fatalf("opt_read(%q) = (%#v, %+v)", string(raw), res, rpcErr)
+		}
+	}
+	if _, rpcErr = reg.Dispatch(ctx, g, "opt_read", json.RawMessage(`{"name":123}`)); rpcErr == nil || rpcErr.Message != "invalid opt_read payload" {
+		t.Fatalf("opt_read type mismatch = %+v", rpcErr)
+	}
+
+	// 4. Typed & optional writes enforce ControlGuard signature and pass envelope through.
+	sign := func(action, reqID, nonce, payload string) json.RawMessage {
+		env := protocol.SignedWriteEnvelope{
+			ReqID:     reqID,
+			MachineID: "m_gen_test",
+			Action:    action,
+			IssuedAt:  time.Now().Unix(),
+			Nonce:     nonce,
+			Payload:   json.RawMessage(payload),
+		}
+		canon, err := protocol.CanonicalWriteBytes(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		env.OwnerSig = crypto.SignBytes(ownerPriv, canon)
+		b, _ := json.Marshal(env)
+		return b
+	}
+	if _, rpcErr = reg.Dispatch(ctx, g, "typed_write", json.RawMessage(`{"name":"unsigned"}`)); rpcErr == nil {
+		t.Fatalf("expected unsigned typed_write rejected")
+	}
+	res, rpcErr = reg.Dispatch(ctx, g, "typed_write", sign("typed_write", "r-1", "n-1", `{"name":"ok"}`))
+	if rpcErr != nil || res.(valResp) != (valResp{Value: "ok", ReqID: "r-1"}) {
+		t.Fatalf("typed_write = (%#v, %+v)", res, rpcErr)
+	}
+	if _, rpcErr = reg.Dispatch(ctx, g, "typed_write", sign("typed_write", "r-2", "n-2", `{"name":42}`)); rpcErr == nil || rpcErr.Message != "invalid typed_write payload" {
+		t.Fatalf("typed_write type mismatch = %+v", rpcErr)
+	}
+	res, rpcErr = reg.Dispatch(ctx, g, "opt_write", sign("opt_write", "r-3", "n-3", `{}`))
+	if rpcErr != nil || res.(valResp) != (valResp{Value: "", ReqID: "r-3"}) {
+		t.Fatalf("opt_write = (%#v, %+v)", res, rpcErr)
+	}
+}
+
 func TestFormatEventNotificationCoversAllSixNotifyingEvents(t *testing.T) {
 	cases := []struct {
 		action     string

@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"sort"
@@ -10,6 +11,16 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/agent/guard"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
+
+// ReadRegistrar registers read-only RPC handlers (implemented by *RPCHandlerRegistry and *TunnelClient).
+type ReadRegistrar interface {
+	RegisterRead(action string, timeout time.Duration, fn ReadHandler)
+}
+
+// WriteRegistrar registers signed write RPC handlers (implemented by *RPCHandlerRegistry and *TunnelClient).
+type WriteRegistrar interface {
+	RegisterSignedWrite(action string, timeout time.Duration, fn WriteHandler)
+}
 
 // ReadHandler processes a read-only RPC action after transport framing.
 type ReadHandler func(ctx context.Context, rawPayload json.RawMessage) (any, *protocol.RPCError)
@@ -179,4 +190,136 @@ func (r *RPCHandlerRegistry) Dispatch(ctx context.Context, g *guard.Guard, actio
 		return rEntry.fn(ctx, rawPayload)
 	}
 	return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "unknown action: " + action}
+}
+
+func isEmptyOrNullJSON(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null"))
+}
+
+// DecodePayload unmarshals a JSON RPC payload into Req. When optional is true,
+// empty or literal "null" payloads decode to the zero value of Req.
+func DecodePayload[Req any](action string, raw json.RawMessage, optional bool) (Req, *protocol.RPCError) {
+	var req Req
+	if optional && isEmptyOrNullJSON(raw) {
+		return req, nil
+	}
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return req, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid " + action + " payload"}
+	}
+	return req, nil
+}
+
+// RegisterEmptyRead registers a parameter-less read-only RPC handler.
+func RegisterEmptyRead[Resp any](
+	r ReadRegistrar,
+	action string,
+	timeout time.Duration,
+	fn func(ctx context.Context) (Resp, *protocol.RPCError),
+) {
+	if r == nil || action == "" || fn == nil {
+		return
+	}
+	r.RegisterRead(action, timeout, func(ctx context.Context, _ json.RawMessage) (any, *protocol.RPCError) {
+		resp, rpcErr := fn(ctx)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		return resp, nil
+	})
+}
+
+// RegisterTypedRead registers a read-only RPC handler with a required JSON payload.
+func RegisterTypedRead[Req, Resp any](
+	r ReadRegistrar,
+	action string,
+	timeout time.Duration,
+	fn func(ctx context.Context, req Req) (Resp, *protocol.RPCError),
+) {
+	if r == nil || action == "" || fn == nil {
+		return
+	}
+	r.RegisterRead(action, timeout, func(ctx context.Context, raw json.RawMessage) (any, *protocol.RPCError) {
+		req, rpcErr := DecodePayload[Req](action, raw, false)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		resp, rpcErr := fn(ctx, req)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		return resp, nil
+	})
+}
+
+// RegisterOptionalRead registers a read-only RPC handler whose JSON payload may
+// be nil, empty, or literal "null".
+func RegisterOptionalRead[Req, Resp any](
+	r ReadRegistrar,
+	action string,
+	timeout time.Duration,
+	fn func(ctx context.Context, req Req) (Resp, *protocol.RPCError),
+) {
+	if r == nil || action == "" || fn == nil {
+		return
+	}
+	r.RegisterRead(action, timeout, func(ctx context.Context, raw json.RawMessage) (any, *protocol.RPCError) {
+		req, rpcErr := DecodePayload[Req](action, raw, true)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		resp, rpcErr := fn(ctx, req)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		return resp, nil
+	})
+}
+
+// RegisterTypedWrite registers a signed control-plane write RPC handler with a
+// required JSON payload, always verified centrally through ControlGuard.
+func RegisterTypedWrite[Req, Resp any](
+	r WriteRegistrar,
+	action string,
+	timeout time.Duration,
+	fn func(ctx context.Context, env protocol.SignedWriteEnvelope, req Req) (Resp, *protocol.RPCError),
+) {
+	if r == nil || action == "" || fn == nil {
+		return
+	}
+	r.RegisterSignedWrite(action, timeout, func(ctx context.Context, env protocol.SignedWriteEnvelope) (any, *protocol.RPCError) {
+		req, rpcErr := DecodePayload[Req](action, env.Payload, false)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		resp, rpcErr := fn(ctx, env, req)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		return resp, nil
+	})
+}
+
+// RegisterOptionalWrite registers a signed control-plane write RPC handler whose
+// JSON payload may be empty or literal "null", always verified through ControlGuard.
+func RegisterOptionalWrite[Req, Resp any](
+	r WriteRegistrar,
+	action string,
+	timeout time.Duration,
+	fn func(ctx context.Context, env protocol.SignedWriteEnvelope, req Req) (Resp, *protocol.RPCError),
+) {
+	if r == nil || action == "" || fn == nil {
+		return
+	}
+	r.RegisterSignedWrite(action, timeout, func(ctx context.Context, env protocol.SignedWriteEnvelope) (any, *protocol.RPCError) {
+		req, rpcErr := DecodePayload[Req](action, env.Payload, true)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		resp, rpcErr := fn(ctx, env, req)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		return resp, nil
+	})
 }
