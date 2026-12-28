@@ -511,4 +511,45 @@ func TestNormOriginPathWindowsPrependSafetyAndMinimalPATHShadowing(t *testing.T)
 	if warn == "" {
 		t.Fatalf("expected shadowed_warning under minimal launchd PATH when activeDir != npm targetDir")
 	}
+
+	// Regression: pnpm/npm script lifecycle injects npm_config_prefix=<local-pkg-dir> alongside
+	// npm_lifecycle_event; npmGlobalBinDir must ignore it so co-located npm+codex are NOT falsely
+	// flagged as shadowed, and buildInstallProcessEnv must strip lifecycle prefix vars.
+	lifecycleEnv := []string{
+		"PATH=/usr/bin:/bin",
+		"npm_lifecycle_event=test",
+		"npm_config_prefix=/Users/dev/repo/e2e",
+	}
+	if got := npmGlobalBinDir("/tmp/test-bins/npm", lifecycleEnv, "darwin"); got != "/tmp/test-bins" {
+		t.Fatalf("npmGlobalBinDir under lifecycle = %q, want /tmp/test-bins", got)
+	}
+	// Outside lifecycle, explicit npm_config_prefix is still respected.
+	if got := npmGlobalBinDir("/usr/bin/npm", []string{"npm_config_prefix=/Users/dev/.npm-global"}, "darwin"); got != "/Users/dev/.npm-global/bin" {
+		t.Fatalf("npmGlobalBinDir outside lifecycle = %q, want /Users/dev/.npm-global/bin", got)
+	}
+
+	mgrLifecycle := NewCLIInstallManager(CLIInstallManagerOptions{
+		MachineID:                    "m-lifecycle",
+		GOOS:                         "darwin",
+		HomeDir:                      "/Users/dev",
+		CacheDir:                     t.TempDir(),
+		DisableBackgroundUpdateCheck: true,
+		BaseEnv:                      func() []string { return lifecycleEnv },
+	})
+	defer mgrLifecycle.Shutdown()
+	if warn := mgrLifecycle.detectPathShadowing(
+		codexSpec,
+		"/tmp/test-bins/codex",
+		"",
+		"npm",
+		map[string]protocol.MachinePrereqStatus{
+			"npm": {Available: true, Path: "/tmp/test-bins/npm"},
+		},
+	); warn != "" {
+		t.Fatalf("expected no false shadowing under pnpm/npm lifecycle, got %q", warn)
+	}
+	installEnv := mgrLifecycle.buildInstallProcessEnv("npm", updater.NetworkConfig{Mode: updater.NetworkModeDirect}, false, "/tmp/test-bins")
+	if v := envValueFromSlice(installEnv, "npm_config_prefix", "darwin"); v != "" {
+		t.Fatalf("expected npm_config_prefix stripped from npm install env under lifecycle, got %q", v)
+	}
 }

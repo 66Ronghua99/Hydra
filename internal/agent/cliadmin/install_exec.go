@@ -285,13 +285,17 @@ func (m *CLIInstallManager) CancelInstall(req protocol.CancelMachineCLIInstallPa
 }
 
 func (m *CLIInstallManager) buildInstallProcessEnv(tool string, netCfg updater.NetworkConfig, useProxy bool, extraPaths ...string) []string {
-	stripped := procutil.StripEnvKeys(
-		m.baseEnv(),
+	base := m.baseEnv()
+	stripKeys := []string{
 		"HTTP_PROXY", "http_proxy",
 		"HTTPS_PROXY", "https_proxy",
 		"ALL_PROXY", "all_proxy",
 		"NO_PROXY", "no_proxy",
-	)
+	}
+	if tool == "npm" && isInPackageScriptLifecycle(base, m.goos) {
+		stripKeys = append(stripKeys, "npm_config_prefix", "npm_lifecycle_event", "npm_lifecycle_script", "npm_package_json")
+	}
+	stripped := procutil.StripEnvKeys(base, stripKeys...)
 	stripped = prependPathsToEnv(stripped, m.goos, extraPaths...)
 	overrides := []string{
 		"CI=1",

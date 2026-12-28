@@ -91,12 +91,22 @@ func envValueFromSlice(env []string, key, goos string) string {
 	return ""
 }
 
+func isInPackageScriptLifecycle(env []string, goos string) bool {
+	return strings.TrimSpace(envValueFromSlice(env, "npm_lifecycle_event", goos)) != "" ||
+		strings.TrimSpace(envValueFromSlice(env, "npm_package_json", goos)) != ""
+}
+
 func npmGlobalBinDir(npmBin string, env []string, goos string) string {
-	if prefix := strings.TrimSpace(envValueFromSlice(env, "npm_config_prefix", goos)); prefix != "" {
-		if goos == "windows" {
-			return filepath.Clean(prefix)
+	// npm/pnpm inject lowercase npm_config_prefix=<local-pkg-dir> when running
+	// package scripts (e.g. `pnpm --dir e2e test`). Ignore it inside lifecycle
+	// runs so a local workspace directory is never mistaken for the global prefix.
+	if !isInPackageScriptLifecycle(env, goos) {
+		if prefix := strings.TrimSpace(envValueFromSlice(env, "npm_config_prefix", goos)); prefix != "" {
+			if goos == "windows" {
+				return filepath.Clean(prefix)
+			}
+			return filepath.Join(filepath.Clean(prefix), "bin")
 		}
-		return filepath.Join(filepath.Clean(prefix), "bin")
 	}
 	if prefix := strings.TrimSpace(envValueFromSlice(env, "NPM_CONFIG_PREFIX", goos)); prefix != "" {
 		if goos == "windows" {
