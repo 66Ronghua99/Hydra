@@ -632,17 +632,20 @@ jobs:
           trap 'rm -f "${NOTES_FILE}"' EXIT
           python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["notes"])' dist/release/manifest.json > "${NOTES_FILE}"
 
+          # Two-phase publish: upload all binaries/installers/scripts first, then metadata last.
           gh release create "${TAG}" \
             dist/release/*.tar.gz \
-            dist/release/checksums.txt \
             dist/release/uninstall.sh \
-            dist/release/manifest.json \
             dist/desktop-all/hydra-companion-darwin-arm64.dmg \
             dist/desktop-all/hydra-companion-darwin-arm64.app.tar.gz \
             dist/desktop-all/hydra-companion-linux-amd64.deb \
             dist/desktop-all/hydra-windows-amd64-setup.exe \
-            dist/desktop-all/hydra-companion-checksums.txt \
-            dist/desktop-all/desktop-builds.json \
             --title "Hydra ${TAG}" \
             --notes-file "${NOTES_FILE}" \
             --verify-tag
+          gh release upload "${TAG}" \
+            dist/release/checksums.txt \
+            dist/release/manifest.json \
+            dist/desktop-all/hydra-companion-checksums.txt \
+            dist/desktop-all/desktop-builds.json \
+            --clobber

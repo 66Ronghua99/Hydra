@@ -138,6 +138,10 @@ if [[ "${MODE}" == "app-and-dmg" ]]; then
     exit 1
   fi
 elif [[ "${MODE}" == "binaries" ]]; then
+  if [[ "${#BINARIES[@]}" -eq 0 ]]; then
+    echo "Error: --sign-binaries requires at least one binary path" >&2
+    exit 1
+  fi
   for bin in "${BINARIES[@]}"; do
     if [[ -L "${bin}" || ! -f "${bin}" || ! -s "${bin}" ]]; then
       echo "Error: binary target must be a non-symlink, non-empty regular file: ${bin}" >&2
@@ -354,6 +358,11 @@ notarize_and_wait() {
   local json_out="${WORK_DIR}/notary-result.json"
   rm -f "${json_out}"
 
+  if [[ "${#NOTARY_ARGS[@]}" -eq 0 ]]; then
+    echo "Error: notarization arguments are empty" >&2
+    exit 1
+  fi
+
   echo "[macos-sign] Submitting ${label} to Apple Notarization (timeout 20m)..."
   set +e
   xcrun notarytool submit "${artifact}" \
@@ -417,11 +426,13 @@ if [[ "${MODE}" == "app-and-dmg" ]]; then
       \( -type f \( -name '*.dylib' -o -name '*.so' \) -o -type d \( -name '*.framework' -o -name '*.app' -o -name '*.xpc' \) \) -print \
       | awk '{print length($0), $0}' | sort -rn | cut -d' ' -f2-
   )
-  for nested in "${NESTED_ITEMS[@]}"; do
-    if [[ -d "${nested}" ]] || is_macho_file "${nested}"; then
-      sign_macho_with_runtime "${nested}"
-    fi
-  done
+  if [[ "${#NESTED_ITEMS[@]}" -gt 0 ]]; then
+    for nested in "${NESTED_ITEMS[@]}"; do
+      if [[ -d "${nested}" ]] || is_macho_file "${nested}"; then
+        sign_macho_with_runtime "${nested}"
+      fi
+    done
+  fi
 
   # 2. Sign every Mach-O inside Contents/MacOS/ (sidecars first, main bundle executable last).
   MACOS_DIR="${APP_PATH}/Contents/MacOS"
