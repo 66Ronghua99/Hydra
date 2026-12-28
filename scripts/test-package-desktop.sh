@@ -172,4 +172,105 @@ assert_fail "reject_binaries_dir_without_validate_only" "--validate-only" \
 assert_fail "reject_conflicting_stage_flags" "cannot be used together" \
   "${PKG_SCRIPT}" --binaries-from "${d_win}" --build-sidecars
 
-echo "All ${PASS_COUNT} package-desktop.sh sidecar allowlist tests passed."
+# 14. Static guardrail (all OSes): darwin tauri build must strip APPLE_* signing/notarization vars
+# so Tauri's bundler never preempts scripts/macos-sign-and-notarize.sh.
+for apple_var in \
+  APPLE_CERTIFICATE \
+  APPLE_CERTIFICATE_PASSWORD \
+  APPLE_SIGNING_IDENTITY \
+  APPLE_PROVIDER_SHORT_NAME \
+  APPLE_API_KEY \
+  APPLE_API_KEY_PATH \
+  APPLE_API_KEY_ID \
+  APPLE_API_ISSUER \
+  APPLE_ID \
+  APPLE_PASSWORD \
+  APPLE_TEAM_ID; do
+  if ! grep -Eq -- "(^|[[:space:]])-u[[:space:]]+${apple_var}([[:space:]]|\\\\|$)" "${PKG_SCRIPT}"; then
+    echo "FAIL [darwin_tauri_strip_${apple_var}]: package-desktop.sh must unset ${apple_var} before tauri build" >&2
+    exit 1
+  fi
+done
+PASS_COUNT=$((PASS_COUNT + 1))
+echo "PASS [darwin_tauri_strip_apple_env_static]"
+
+# 15. Behavioral test (macOS): prove `pnpm tauri build` receives ZERO APPLE_* vars while
+# `macos-sign-and-notarize.sh` still receives the full signing/notarization environment.
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  fake_repo="${TMP_ROOT}/fake-darwin-repo"
+  fake_bin="${TMP_ROOT}/fake-bin"
+  fake_stage="${TMP_ROOT}/fake-stage-bins"
+  fake_out="${TMP_ROOT}/fake-out"
+  mkdir -p "${fake_repo}/scripts/lib" "${fake_repo}/desktop/src-tauri/binaries" "${fake_bin}" "${fake_stage}" "${fake_out}"
+
+  cp -f "${PKG_SCRIPT}" "${fake_repo}/scripts/package-desktop.sh"
+  cp -f "${SCRIPT_DIR}/lib/service-common.sh" "${fake_repo}/scripts/lib/service-common.sh"
+  chmod 0755 "${fake_repo}/scripts/package-desktop.sh"
+
+  case "$(uname -m)" in
+    arm64|aarch64) host_triple="aarch64-apple-darwin" ;;
+    x86_64|amd64)  host_triple="x86_64-apple-darwin" ;;
+    *)             host_triple="aarch64-apple-darwin" ;;
+  esac
+  make_exec "${fake_stage}/hydra-hub-${host_triple}"
+  make_exec "${fake_stage}/hydra-agent-server-${host_triple}"
+  make_exec "${fake_stage}/hydra-${host_triple}"
+
+  cat > "${fake_bin}/pnpm" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+for v in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_PROVIDER_SHORT_NAME APPLE_API_KEY APPLE_API_KEY_PATH APPLE_API_KEY_ID APPLE_API_ISSUER APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+  if [[ -n "${!v+x}" ]]; then
+    echo "LEAKED_TO_TAURI:${v}" >&2
+    exit 99
+  fi
+done
+printf '%s\n' "$*" > "${FAKE_PNPM_ARGS_LOG}"
+app_macos="${FAKE_REPO_ROOT}/desktop/src-tauri/target/release/bundle/macos/Hydra Companion.app/Contents/MacOS"
+mkdir -p "${app_macos}"
+for bin in hydra-hub hydra-agent-server hydra; do
+  printf '#!/bin/sh\necho ok\n' > "${app_macos}/${bin}"
+  chmod 0755 "${app_macos}/${bin}"
+done
+EOF
+  chmod 0755 "${fake_bin}/pnpm"
+
+  cat > "${fake_repo}/scripts/macos-sign-and-notarize.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$1" == "--sign-app-and-build-dmg" ]] || { echo "unexpected mode: $1" >&2; exit 98; }
+[[ -n "${APPLE_CERTIFICATE:-}" ]] || { echo "missing APPLE_CERTIFICATE in sign script" >&2; exit 97; }
+[[ -n "${APPLE_CERTIFICATE_PASSWORD:-}" ]] || { echo "missing APPLE_CERTIFICATE_PASSWORD in sign script" >&2; exit 97; }
+[[ -n "${APPLE_API_KEY:-}" ]] || { echo "missing APPLE_API_KEY in sign script" >&2; exit 97; }
+[[ -n "${APPLE_API_KEY_ID:-}" ]] || { echo "missing APPLE_API_KEY_ID in sign script" >&2; exit 97; }
+[[ -n "${APPLE_API_ISSUER:-}" ]] || { echo "missing APPLE_API_ISSUER in sign script" >&2; exit 97; }
+printf 'signed-dmg-placeholder' > "$3"
+EOF
+  chmod 0755 "${fake_repo}/scripts/macos-sign-and-notarize.sh"
+
+  pnpm_args_log="${TMP_ROOT}/pnpm-args.log"
+  assert_pass "darwin_tauri_strips_apple_env_behavioral" \
+    env \
+      PATH="${fake_bin}:${PATH}" \
+      FAKE_REPO_ROOT="${fake_repo}" \
+      FAKE_PNPM_ARGS_LOG="${pnpm_args_log}" \
+      APPLE_CERTIFICATE="dGVzdA==" \
+      APPLE_CERTIFICATE_PASSWORD="dummy-password" \
+      APPLE_SIGNING_IDENTITY="Developer ID Application: Test" \
+      APPLE_API_KEY="azg=" \
+      APPLE_API_KEY_ID="KEYID12345" \
+      APPLE_API_ISSUER="00000000-0000-0000-0000-000000000000" \
+      APPLE_TEAM_ID="" \
+      "${fake_repo}/scripts/package-desktop.sh" \
+        --binaries-from "${fake_stage}" \
+        --out "${fake_out}"
+
+  if ! grep -Fq -- "--bundles app" "${pnpm_args_log}"; then
+    echo "FAIL [darwin_signed_uses_app_bundle_only]: expected --bundles app in pnpm args, got: $(cat "${pnpm_args_log}")" >&2
+    exit 1
+  fi
+  PASS_COUNT=$((PASS_COUNT + 1))
+  echo "PASS [darwin_signed_uses_app_bundle_only]"
+fi
+
+echo "All ${PASS_COUNT} package-desktop.sh tests passed."

@@ -444,6 +444,28 @@ record_artifact() {
   echo "Packaged: ${artifact_path} (sha256=${hash})"
 }
 
+# Run `tauri build` on macOS without Apple signing/notarization env vars so
+# Tauri's built-in bundler never preempts `scripts/macos-sign-and-notarize.sh`
+# (which owns inside-out sidecar + .app + .dmg signing, notarization, and stapling).
+run_darwin_tauri_build() {
+  env \
+    -u APPLE_CERTIFICATE \
+    -u APPLE_CERTIFICATE_PASSWORD \
+    -u APPLE_SIGNING_IDENTITY \
+    -u APPLE_PROVIDER_SHORT_NAME \
+    -u APPLE_API_KEY \
+    -u APPLE_API_KEY_PATH \
+    -u APPLE_API_KEY_ID \
+    -u APPLE_API_ISSUER \
+    -u APPLE_ID \
+    -u APPLE_PASSWORD \
+    -u APPLE_TEAM_ID \
+    CI="${CI:-true}" \
+    pnpm --dir "${DESKTOP_DIR}" tauri build \
+      --config src-tauri/tauri.unix.conf.json \
+      "$@"
+}
+
 case "${OS_ID}" in
   darwin)
     MACOS_SIGNED=0
@@ -454,14 +476,10 @@ case "${OS_ID}" in
     if [[ "${SKIP_BUILD}" == "0" ]]; then
       if [[ "${MACOS_SIGNED}" == "1" ]]; then
         echo "Building self-contained Hydra Companion for ${PLATFORM} (bundles: app; DMG built after signing & notarization)..."
-        CI="${CI:-true}" pnpm --dir "${DESKTOP_DIR}" tauri build \
-          --config src-tauri/tauri.unix.conf.json \
-          --bundles app
+        run_darwin_tauri_build --bundles app
       else
         echo "Building self-contained Hydra Companion for ${PLATFORM} (bundles: dmg,app)..."
-        CI="${CI:-true}" pnpm --dir "${DESKTOP_DIR}" tauri build \
-          --config src-tauri/tauri.unix.conf.json \
-          --bundles dmg,app
+        run_darwin_tauri_build --bundles dmg,app
       fi
     fi
 
