@@ -123,7 +123,9 @@ vi.mock("pdfjs-dist/legacy/build/pdf.mjs", () => ({
   getDocument: vi.fn(),
 }));
 
-import { PdfCanvasViewer, type PdfCanvasViewerProps, type PdfDocumentLoader } from "./PdfCanvasViewer.js";
+import { PdfCanvasViewer, type PdfCanvasViewerProps } from "./PdfCanvasViewer.js";
+import { PdfToolbar } from "./PdfToolbar.js";
+import { isRenderingCancelledError, type PdfDocumentLoader } from "./pdfDocumentLoader.js";
 
 function resetHooks() {
   for (const eff of hookState.effects) {
@@ -210,7 +212,7 @@ function makePdfFile(overrides: Partial<FileContentResponse> = {}): FileContentR
 }
 
 describe("pdfViewerState pure helpers", () => {
-  it("clamps and steps zoom safely within bounds", () => {
+  it("clamps and steps zoom safely within bounds and recognizes cancellation errors", () => {
     expect(clampPdfZoom(0.1)).toBe(PDF_ZOOM_MIN);
     expect(clampPdfZoom(9)).toBe(PDF_ZOOM_MAX);
     expect(clampPdfZoom(Number.NaN)).toBe(PDF_ZOOM_DEFAULT);
@@ -219,6 +221,8 @@ describe("pdfViewerState pure helpers", () => {
     expect(stepPdfZoomOut(1)).toBe(0.75);
     expect(stepPdfZoomOut(PDF_ZOOM_MIN)).toBe(PDF_ZOOM_MIN);
     expect(formatPdfZoomPercent(1.25)).toBe("125%");
+    expect(isRenderingCancelledError({ name: "RenderingCancelledException" })).toBe(true);
+    expect(isRenderingCancelledError(new Error("boom"))).toBe(false);
   });
 
   it("computes Fit-Width HiDPI canvas metrics capped at DPR 2 and max pixel budget", () => {
@@ -227,14 +231,13 @@ describe("pdfViewerState pure helpers", () => {
       pageHeightPt: 792,
       containerWidthPx: 768,
       zoomScale: 1,
-      devicePixelRatio: 3, // Should cap to PDF_MAX_DPR (2)
+      devicePixelRatio: 3,
     });
     expect(tablet.cssWidth).toBe(744);
     expect(tablet.effectiveDpr).toBe(PDF_MAX_DPR);
     expect(tablet.canvasWidth).toBe(1488);
     expect(tablet.canvasWidth * tablet.canvasHeight).toBeLessThanOrEqual(PDF_MAX_CANVAS_PIXELS);
 
-    // Extremely zoomed huge page must downscale effective DPR so canvas stays within pixel budget
     const zoomedHuge = computePdfPageRenderMetrics({
       pageWidthPt: 612,
       pageHeightPt: 792,
@@ -257,7 +260,6 @@ describe("pdfViewerState pure helpers", () => {
     expect(computeActivePdfPage(ratios, 1, 20)).toBe(3);
     expect(computeActivePdfPage(new Map(), 5, 20)).toBe(5);
 
-    // Visible page 10 of 30 with buffer 1 -> renders only {9, 10, 11}, evicting pages 1..8 & 12..30
     const window = computeRenderedPageWindow(new Set([10]), 10, 30, 1);
     expect(Array.from(window).sort((a, b) => a - b)).toEqual([9, 10, 11]);
     expect(window.has(1)).toBe(false);
@@ -390,37 +392,22 @@ describe("PdfCanvasViewer lifecycle, zoom, error fallback, and cleanup", () => {
     let tree = await renderWithHooks(PdfCanvasViewer, props);
     expect(loader.load).toHaveBeenCalledTimes(1);
 
-    const indicator = findElements(
-      tree,
-      (el) => el.props["data-testid"] === "pdf-page-indicator"
-    )[0];
-    expect(indicator).toBeDefined();
-    expect(indicator!.props.children).toEqual([1, " / ", 3]);
+    let toolbar = findElements(tree, (el) => el.type === PdfToolbar)[0];
+    expect(toolbar).toBeDefined();
+    expect(toolbar!.props.activePage).toBe(1);
+    expect(toolbar!.props.numPages).toBe(3);
+    expect(toolbar!.props.zoomScale).toBe(1);
 
-    const zoomInBtn = findElements(
-      tree,
-      (el) => el.type === "button" && el.props["data-testid"] === "pdf-zoom-in-btn"
-    )[0]!;
-    (zoomInBtn.props.onClick as () => void)();
+    (toolbar!.props.onZoomIn as () => void)();
     tree = await renderWithHooks(PdfCanvasViewer, props);
+    toolbar = findElements(tree, (el) => el.type === PdfToolbar)[0]!;
+    expect(toolbar.props.zoomScale).toBe(1.25);
 
-    const zoomResetBtn = findElements(
-      tree,
-      (el) => el.type === "button" && el.props["data-testid"] === "pdf-zoom-reset-btn"
-    )[0]!;
-    const resetSpans = findElements(zoomResetBtn, (el) => el.type === "span");
-    expect(resetSpans[0]?.props.children).toBe("125%");
-
-    // Reset back to Fit Width (100%)
-    (zoomResetBtn.props.onClick as () => void)();
+    (toolbar.props.onZoomReset as () => void)();
     tree = await renderWithHooks(PdfCanvasViewer, props);
-    const resetBtnAfter = findElements(
-      tree,
-      (el) => el.type === "button" && el.props["data-testid"] === "pdf-zoom-reset-btn"
-    )[0]!;
-    expect(findElements(resetBtnAfter, (el) => el.type === "span")[0]?.props.children).toBe("100%");
+    toolbar = findElements(tree, (el) => el.type === PdfToolbar)[0]!;
+    expect(toolbar.props.zoomScale).toBe(1);
 
-    // Unmount cleans up loading task and destroys PDFDocumentProxy to prevent worker/memory leaks
     resetHooks();
     expect(destroyTask).toHaveBeenCalledTimes(1);
     expect(destroyDoc).toHaveBeenCalledTimes(1);

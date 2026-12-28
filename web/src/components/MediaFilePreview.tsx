@@ -10,10 +10,10 @@ import {
 } from "../utils/mediaPreview.js";
 import { fileBlobCache } from "../cache/fileBlobCache.js";
 import { DEFAULT_LOCALE, translate, useTranslation, type Locale } from "../i18n/index.js";
-import type { PdfCanvasViewerProps } from "./PdfCanvasViewer.js";
+import type { PdfCanvasViewerProps } from "./pdf/PdfCanvasViewer.js";
 
 const LazyPdfCanvasViewer = React.lazy(() =>
-  import("./PdfCanvasViewer.js").then((m) => ({ default: m.PdfCanvasViewer }))
+  import("./pdf/PdfCanvasViewer.js").then((m) => ({ default: m.PdfCanvasViewer }))
 );
 
 export type ImageZoomMode = "fit" | "actual";

@@ -21,7 +21,7 @@ import {
   openBlobUrlInNewTab,
 } from "./MediaFilePreview.js";
 import { fileBlobCache } from "../cache/fileBlobCache.js";
-import type { PdfCanvasViewerProps } from "./PdfCanvasViewer.js";
+import type { PdfCanvasViewerProps } from "./pdf/PdfCanvasViewer.js";
 
 const SAMPLE_PNG_BASE64 = "iVBORw0KGgo="; // PNG 8-byte magic header: 89 50 4E 47 0D 0A 1A 0A
 const SAMPLE_PDF_BASE64 = "JVBERi0xLjcK"; // "%PDF-1.7\n"

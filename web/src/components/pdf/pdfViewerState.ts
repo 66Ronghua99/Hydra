@@ -1,5 +1,5 @@
 import type { FileContentResponse } from "@hydra/protocol";
-import { decodeBase64ToBlob, PREVIEWABLE_PDF_MIME } from "../utils/mediaPreview.js";
+import { decodeBase64ToBlob, PREVIEWABLE_PDF_MIME } from "../../utils/mediaPreview.js";
 
 export const PDF_ZOOM_MIN = 0.5;
 export const PDF_ZOOM_MAX = 2.5;
@@ -59,8 +59,10 @@ export function computePdfPageRenderMetrics(opts: {
   zoomScale: number;
   devicePixelRatio?: number;
 }): PdfPageRenderMetrics {
-  const safeWidthPt = opts.pageWidthPt > 0 && Number.isFinite(opts.pageWidthPt) ? opts.pageWidthPt : 612;
-  const safeHeightPt = opts.pageHeightPt > 0 && Number.isFinite(opts.pageHeightPt) ? opts.pageHeightPt : 792;
+  const safeWidthPt =
+    opts.pageWidthPt > 0 && Number.isFinite(opts.pageWidthPt) ? opts.pageWidthPt : 612;
+  const safeHeightPt =
+    opts.pageHeightPt > 0 && Number.isFinite(opts.pageHeightPt) ? opts.pageHeightPt : 792;
   const rawContainer =
     opts.containerWidthPx > 0 && Number.isFinite(opts.containerWidthPx)
       ? opts.containerWidthPx
@@ -180,7 +182,7 @@ export type PdfErrorKind = "password" | "corrupt";
 
 export function classifyPdfError(err: unknown): PdfErrorKind {
   if (err && typeof err === "object") {
-    const rec = err as { name?: unknown; message?: unknown; code?: unknown };
+    const rec = err as { name?: unknown; message?: unknown };
     const name = typeof rec.name === "string" ? rec.name : "";
     const msg = typeof rec.message === "string" ? rec.message : "";
     if (name === "PasswordException" || /password|encrypted/i.test(msg)) {
