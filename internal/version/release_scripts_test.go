@@ -602,18 +602,18 @@ func TestGitHubWorkflowsYAMLAndGuards(t *testing.T) {
 		pubDevRun.WriteByte('\n')
 	}
 	pubScript := pubDevRun.String()
-	uploadTarIdx := strings.Index(pubScript, "gh release upload dev-latest dist/dev/*.tar.gz dist/dev/checksums.txt --clobber")
-	uploadManifestIdx := strings.Index(pubScript, "gh release upload dev-latest dist/dev/manifest.json --clobber")
+	uploadBinariesIdx := strings.Index(pubScript, "gh release upload dev-latest dist/dev/*.tar.gz dist/dev/uninstall.sh --clobber")
+	uploadMetaIdx := strings.Index(pubScript, "gh release upload dev-latest dist/dev/checksums.txt dist/dev/manifest.json --clobber")
 	gitTagIdx := strings.Index(pubScript, "git tag -f dev-latest")
 	gitPushTagIdx := strings.Index(pubScript, "git push origin refs/tags/dev-latest --force")
 	releaseEditIdx := strings.Index(pubScript, "gh release edit dev-latest")
-	if uploadTarIdx < 0 || uploadManifestIdx < 0 || gitTagIdx < 0 || gitPushTagIdx < 0 || releaseEditIdx < 0 {
-		t.Fatalf("dev-build.yml publish-dev missing expected upload/tag/edit commands (indices: tar=%d manifest=%d tag=%d push=%d edit=%d)",
-			uploadTarIdx, uploadManifestIdx, gitTagIdx, gitPushTagIdx, releaseEditIdx)
+	if uploadBinariesIdx < 0 || uploadMetaIdx < 0 || gitTagIdx < 0 || gitPushTagIdx < 0 || releaseEditIdx < 0 {
+		t.Fatalf("dev-build.yml publish-dev missing expected two-phase upload/tag/edit commands (indices: binaries=%d metadata=%d tag=%d push=%d edit=%d)",
+			uploadBinariesIdx, uploadMetaIdx, gitTagIdx, gitPushTagIdx, releaseEditIdx)
 	}
-	if !(uploadTarIdx < uploadManifestIdx && uploadManifestIdx < gitTagIdx && gitTagIdx < gitPushTagIdx && gitPushTagIdx < releaseEditIdx) {
-		t.Fatalf("dev-build.yml publish-dev must upload tarballs/checksums, then manifest.json, then move dev-latest tag and edit release metadata (indices: tar=%d manifest=%d tag=%d push=%d edit=%d)",
-			uploadTarIdx, uploadManifestIdx, gitTagIdx, gitPushTagIdx, releaseEditIdx)
+	if !(uploadBinariesIdx < uploadMetaIdx && uploadMetaIdx < gitTagIdx && gitTagIdx < gitPushTagIdx && gitPushTagIdx < releaseEditIdx) {
+		t.Fatalf("dev-build.yml publish-dev must upload tarballs/uninstall.sh first, then checksums.txt/manifest.json, then move dev-latest tag and edit release metadata (indices: binaries=%d metadata=%d tag=%d push=%d edit=%d)",
+			uploadBinariesIdx, uploadMetaIdx, gitTagIdx, gitPushTagIdx, releaseEditIdx)
 	}
 
 	// 3. release.yml

@@ -266,12 +266,14 @@ cleanup_staged_binaries() {
   if [[ "${KEEP_BINARIES}" == "1" || "${SKIP_BUILD}" == "1" ]]; then
     return 0
   fi
-  local f
-  for f in "${STAGED_CLEANUP_FILES[@]}"; do
-    if [[ -n "${f}" && -e "${f}" && ! -L "${f}" ]]; then
-      rm -f "${f}"
-    fi
-  done
+  if [[ "${#STAGED_CLEANUP_FILES[@]}" -gt 0 ]]; then
+    local f
+    for f in "${STAGED_CLEANUP_FILES[@]}"; do
+      if [[ -n "${f}" && -e "${f}" && ! -L "${f}" ]]; then
+        rm -f "${f}"
+      fi
+    done
+  fi
 }
 trap cleanup_staged_binaries EXIT
 

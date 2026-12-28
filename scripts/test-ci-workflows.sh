@@ -763,7 +763,7 @@ if [[ ! -x "${BASH_BIN}" ]]; then
 fi
 
 : > "${STUB_LOG}"
-out="$(PATH="${STUB_BIN}:${PATH}" STUB_LOG="${STUB_LOG}" TMPDIR="${SIGN_TMP}" \
+out="$(env -u APPLE_SIGNING_IDENTITY PATH="${STUB_BIN}:${PATH}" STUB_LOG="${STUB_LOG}" TMPDIR="${SIGN_TMP}" \
   APPLE_CERTIFICATE="${SECRET_CERT}" APPLE_CERTIFICATE_PASSWORD="${SECRET_PASS}" \
   HYDRA_MACOS_SKIP_NOTARIZE=1 \
   "${BASH_BIN}" "${SIGN_SCRIPT}" --sign-app-and-build-dmg "${FAKE_APP}" "${FAKE_DMG}" 2>&1)" \
@@ -786,7 +786,7 @@ printf 'fake-agent-macho' > "${FAKE_CORE_2}"
 chmod 0755 "${FAKE_CORE_1}" "${FAKE_CORE_2}"
 
 : > "${STUB_LOG}"
-out="$(PATH="${STUB_BIN}:${PATH}" STUB_LOG="${STUB_LOG}" STUB_ORIG_KEYCHAIN="/tmp/login.keychain-db" TMPDIR="${SIGN_TMP}" \
+out="$(env -u APPLE_SIGNING_IDENTITY PATH="${STUB_BIN}:${PATH}" STUB_LOG="${STUB_LOG}" STUB_ORIG_KEYCHAIN="/tmp/login.keychain-db" TMPDIR="${SIGN_TMP}" \
   APPLE_CERTIFICATE="${SECRET_CERT}" APPLE_CERTIFICATE_PASSWORD="${SECRET_PASS}" \
   HYDRA_MACOS_SKIP_NOTARIZE=1 \
   "${BASH_BIN}" "${SIGN_SCRIPT}" --sign-binaries "${FAKE_CORE_1}" "${FAKE_CORE_2}" 2>&1)" \
