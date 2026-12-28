@@ -75,17 +75,14 @@ var layerBoundaryRules = []layerBoundaryRule{
 // Any newly created non-test Go file MUST be <= 800 LOC.
 var fileLOCRatchet = map[string]int{
 	"cmd/fake-acp/main.go":                      960,
-	"cmd/hydra/coworker.go":                     1563,
 	"cmd/hydra/main.go":                         1181,
 	"cmd/hydra/setup.go":                        1173,
-	"internal/agent/accounts/manager.go":        1316,
 	"internal/agent/adapters/opencode/adapter.go": 860,
 	"internal/agent/checkpoint/manager.go":      878,
 	"internal/agent/config/discover.go":         952,
 	"internal/agent/files/write.go":             809,
 	"internal/agent/runtime/jsonrpc.go":         1144,
 	"internal/agent/skillsmgr/manager.go":       971,
-	"internal/agent/store/state.go":             1451,
 	"internal/agent/watcher/rewind.go":          1091,
 	"internal/agent/watcher/scan.go":            970,
 	"internal/agent/watcher/session_rpcs.go":    887,
@@ -97,7 +94,6 @@ var fileLOCRatchet = map[string]int{
 	"internal/protocol/types.go":                1159,
 	"internal/tailscale/tailscale.go":           883,
 	"internal/updater/service.go":               892,
-	"internal/updater/updater.go":               1608,
 }
 
 // legacyActrlAllowlist records existing non-test Go files that still contain
