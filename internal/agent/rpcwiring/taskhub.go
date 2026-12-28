@@ -1,534 +1,289 @@
 package rpcwiring
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"strings"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/client"
+	"github.com/66Ronghua99/Hydra/internal/agent/taskhub"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
-func (d *Dispatcher) dispatchTaskHubRead(ctx context.Context, action string, rawPayload json.RawMessage) (any, *protocol.RPCError, bool) {
-	switch action {
-	case protocol.ActionListBots:
+func registerTaskHubRead[Req, Resp any](
+	d *Dispatcher,
+	r client.ReadRegistrar,
+	action string,
+	optional bool,
+	fn func(ctx context.Context, th *taskhub.Manager, req Req) (Resp, error),
+) {
+	r.RegisterRead(action, 0, func(ctx context.Context, raw json.RawMessage) (any, *protocol.RPCError) {
 		th := d.taskHub()
 		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}
 		}
-		var p struct {
-			ProjectRoot string `json:"project_root"`
+		req, rpcErr := client.DecodePayload[Req](action, raw, optional)
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
-		_ = json.Unmarshal(rawPayload, &p)
-		resp, err := th.ListBots(ctx, p.ProjectRoot)
+		resp, err := fn(ctx, th, req)
 		if err != nil {
-			return nil, toRPCError(err), true
+			return nil, toRPCError(err)
 		}
-		return resp, nil, true
-
-	case protocol.ActionListTasks:
-		th := d.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
-		}
-		var req protocol.ListTasksRequest
-		if len(rawPayload) > 0 {
-			if err := json.Unmarshal(rawPayload, &req); err != nil {
-				return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid list_tasks payload"}, true
-			}
-		}
-		resp, err := th.ListTasks(ctx, req)
-		if err != nil {
-			return nil, toRPCError(err), true
-		}
-		return resp, nil, true
-
-	case protocol.ActionGetTaskDetail:
-		th := d.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
-		}
-		var req protocol.GetTaskDetailRequest
-		if err := json.Unmarshal(rawPayload, &req); err != nil || strings.TrimSpace(req.TaskID) == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "task_id is required"}, true
-		}
-		resp, err := th.GetTaskDetail(ctx, strings.TrimSpace(req.TaskID))
-		if err != nil {
-			return nil, toRPCError(err), true
-		}
-		return resp, nil, true
-
-	case protocol.ActionListWorktrees:
-		th := d.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
-		}
-		var req protocol.ListWorktreesRequest
-		_ = json.Unmarshal(rawPayload, &req)
-		resp, err := th.ListWorktrees(ctx, req.ProjectRoot)
-		if err != nil {
-			return nil, toRPCError(err), true
-		}
-		return resp, nil, true
-
-	case protocol.ActionGetBotMemory:
-		th := d.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
-		}
-		var req protocol.GetBotMemoryRequest
-		if err := json.Unmarshal(rawPayload, &req); err != nil || strings.TrimSpace(req.BotID) == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "bot_id is required"}, true
-		}
-		resp, err := th.GetBotMemory(ctx, req.ScopeRoot, strings.TrimSpace(req.BotID))
-		if err != nil {
-			return nil, toRPCError(err), true
-		}
-		return resp, nil, true
-
-	case protocol.ActionGetTaskMetrics:
-		th := d.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
-		}
-		var req protocol.GetTaskMetricsRequest
-		_ = json.Unmarshal(rawPayload, &req)
-		resp, err := th.GetTaskMetrics(ctx, req)
-		if err != nil {
-			return nil, toRPCError(err), true
-		}
-		return resp, nil, true
-
-	case protocol.ActionListTaskGroups:
-		th := d.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
-		}
-		var req protocol.ListTaskGroupsRequest
-		if len(bytes.TrimSpace(rawPayload)) > 0 {
-			if err := json.Unmarshal(rawPayload, &req); err != nil {
-				return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid list_task_groups payload"}, true
-			}
-		}
-		resp, err := th.ListTaskGroups(ctx, req)
-		if err != nil {
-			return nil, toRPCError(err), true
-		}
-		return resp, nil, true
-
-	case protocol.ActionGetTaskGroupDetail:
-		th := d.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
-		}
-		var req protocol.GetTaskGroupDetailRequest
-		if err := json.Unmarshal(rawPayload, &req); err != nil || strings.TrimSpace(req.TaskGroupID) == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "task_group_id is required"}, true
-		}
-		resp, err := th.GetTaskGroupDetail(ctx, strings.TrimSpace(req.TaskGroupID))
-		if err != nil {
-			return nil, toRPCError(err), true
-		}
-		return resp, nil, true
-
-	case protocol.ActionGetBotSchema:
-		th := d.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
-		}
-		return th.GetBotSchema(), nil, true
-
-	case protocol.ActionListTaskHubDrafts:
-		th := d.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
-		}
-		var req protocol.ListTaskHubDraftsRequest
-		if len(bytes.TrimSpace(rawPayload)) > 0 {
-			if err := json.Unmarshal(rawPayload, &req); err != nil {
-				return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid list_taskhub_drafts payload"}, true
-			}
-		}
-		resp, err := th.ListTaskHubDrafts(ctx, req)
-		if err != nil {
-			return nil, toRPCError(err), true
-		}
-		return resp, nil, true
-
-	case protocol.ActionGetTaskHubDraft:
-		th := d.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
-		}
-		var req protocol.GetTaskHubDraftRequest
-		if err := json.Unmarshal(rawPayload, &req); err != nil || strings.TrimSpace(req.JobID) == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "job_id is required"}, true
-		}
-		resp, err := th.GetTaskHubDraft(ctx, strings.TrimSpace(req.JobID))
-		if err != nil {
-			return nil, toRPCError(err), true
-		}
-		return resp, nil, true
-
-	default:
-		return nil, nil, false
-	}
+		return resp, nil
+	})
 }
 
-func (d *Dispatcher) dispatchTaskHubWrite(ctx context.Context, env protocol.SignedWriteEnvelope) (any, *protocol.RPCError, bool) {
-	switch env.Action {
-	case protocol.ActionCreateTask:
+func registerTaskHubWrite[Req, Resp any](
+	d *Dispatcher,
+	r client.WriteRegistrar,
+	action string,
+	fn func(ctx context.Context, th *taskhub.Manager, req Req) (Resp, error),
+) {
+	r.RegisterSignedWrite(action, 0, func(ctx context.Context, env protocol.SignedWriteEnvelope) (any, *protocol.RPCError) {
 		th := d.taskHub()
 		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}
 		}
-		var req protocol.CreateTaskRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid create_task payload"}, true
+		req, rpcErr := client.DecodePayload[Req](action, env.Payload, false)
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
-		t, err := th.CreateTask(ctx, req, "owner")
+		resp, err := fn(ctx, th, req)
 		if err != nil {
-			return nil, toRPCError(err), true
+			return nil, toRPCError(err)
 		}
-		return t, nil, true
+		return resp, nil
+	})
+}
 
-	case protocol.ActionCancelTask:
+func requireField(val, fieldName string) (string, *protocol.RPCError) {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
+		return "", &protocol.RPCError{Code: protocol.ErrBadRequest, Message: fieldName + " is required"}
+	}
+	return trimmed, nil
+}
+
+func (d *Dispatcher) registerTaskHubHandlers(tc *client.TunnelClient) {
+	// --- Read handlers (11) ---
+	registerTaskHubRead(d, tc, protocol.ActionListBots, true, func(ctx context.Context, th *taskhub.Manager, req struct {
+		ProjectRoot string `json:"project_root"`
+	}) (*protocol.ListBotsResponse, error) {
+		return th.ListBots(ctx, req.ProjectRoot)
+	})
+	registerTaskHubRead(d, tc, protocol.ActionListTasks, true, func(ctx context.Context, th *taskhub.Manager, req protocol.ListTasksRequest) (*protocol.ListTasksResponse, error) {
+		return th.ListTasks(ctx, req)
+	})
+	registerTaskHubRead(d, tc, protocol.ActionGetTaskDetail, false, func(ctx context.Context, th *taskhub.Manager, req protocol.GetTaskDetailRequest) (*protocol.TaskDetailResponse, error) {
+		id, rpcErr := requireField(req.TaskID, "task_id")
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		return th.GetTaskDetail(ctx, id)
+	})
+	registerTaskHubRead(d, tc, protocol.ActionListWorktrees, true, func(ctx context.Context, th *taskhub.Manager, req protocol.ListWorktreesRequest) (*protocol.ListWorktreesResponse, error) {
+		return th.ListWorktrees(ctx, req.ProjectRoot)
+	})
+	registerTaskHubRead(d, tc, protocol.ActionGetBotMemory, false, func(ctx context.Context, th *taskhub.Manager, req protocol.GetBotMemoryRequest) (*protocol.BotMemoryResponse, error) {
+		botID, rpcErr := requireField(req.BotID, "bot_id")
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		return th.GetBotMemory(ctx, req.ScopeRoot, botID)
+	})
+	registerTaskHubRead(d, tc, protocol.ActionGetTaskMetrics, true, func(ctx context.Context, th *taskhub.Manager, req protocol.GetTaskMetricsRequest) (*protocol.TaskMetricsResponse, error) {
+		return th.GetTaskMetrics(ctx, req)
+	})
+	registerTaskHubRead(d, tc, protocol.ActionListTaskGroups, true, func(ctx context.Context, th *taskhub.Manager, req protocol.ListTaskGroupsRequest) (*protocol.ListTaskGroupsResponse, error) {
+		return th.ListTaskGroups(ctx, req)
+	})
+	registerTaskHubRead(d, tc, protocol.ActionGetTaskGroupDetail, false, func(ctx context.Context, th *taskhub.Manager, req protocol.GetTaskGroupDetailRequest) (*protocol.TaskGroupDetailResponse, error) {
+		id, rpcErr := requireField(req.TaskGroupID, "task_group_id")
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		return th.GetTaskGroupDetail(ctx, id)
+	})
+	client.RegisterEmptyRead(tc, protocol.ActionGetBotSchema, 0, func(_ context.Context) (protocol.BotSchemaResponse, *protocol.RPCError) {
 		th := d.taskHub()
 		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
+			return protocol.BotSchemaResponse{}, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}
 		}
-		var req protocol.CancelTaskRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil || strings.TrimSpace(req.TaskID) == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "task_id is required"}, true
+		return th.GetBotSchema(), nil
+	})
+	registerTaskHubRead(d, tc, protocol.ActionListTaskHubDrafts, true, func(ctx context.Context, th *taskhub.Manager, req protocol.ListTaskHubDraftsRequest) (*protocol.ListTaskHubDraftsResponse, error) {
+		return th.ListTaskHubDrafts(ctx, req)
+	})
+	registerTaskHubRead(d, tc, protocol.ActionGetTaskHubDraft, false, func(ctx context.Context, th *taskhub.Manager, req protocol.GetTaskHubDraftRequest) (*protocol.GetTaskHubDraftResponse, error) {
+		id, rpcErr := requireField(req.JobID, "job_id")
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
-		t, err := th.CancelTask(ctx, strings.TrimSpace(req.TaskID), req.Reason)
-		if err != nil {
-			return nil, toRPCError(err), true
-		}
-		return t, nil, true
+		return th.GetTaskHubDraft(ctx, id)
+	})
 
-	case protocol.ActionRetryTask:
-		th := d.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
+	// --- Signed Write handlers (21) ---
+	registerTaskHubWrite(d, tc, protocol.ActionCreateTask, func(ctx context.Context, th *taskhub.Manager, req protocol.CreateTaskRequest) (*taskhub.Task, error) {
+		return th.CreateTask(ctx, req, "owner")
+	})
+	registerTaskHubWrite(d, tc, protocol.ActionCancelTask, func(ctx context.Context, th *taskhub.Manager, req protocol.CancelTaskRequest) (*taskhub.Task, error) {
+		id, rpcErr := requireField(req.TaskID, "task_id")
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
-		var req protocol.RetryTaskRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil || strings.TrimSpace(req.TaskID) == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "task_id is required"}, true
+		return th.CancelTask(ctx, id, req.Reason)
+	})
+	registerTaskHubWrite(d, tc, protocol.ActionRetryTask, func(ctx context.Context, th *taskhub.Manager, req protocol.RetryTaskRequest) (*taskhub.Task, error) {
+		id, rpcErr := requireField(req.TaskID, "task_id")
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
-		t, err := th.RetryTask(ctx, strings.TrimSpace(req.TaskID))
-		if err != nil {
-			return nil, toRPCError(err), true
+		return th.RetryTask(ctx, id)
+	})
+	registerTaskHubWrite(d, tc, protocol.ActionResumeTask, func(ctx context.Context, th *taskhub.Manager, req protocol.ResumeTaskRequest) (*taskhub.Task, error) {
+		id, rpcErr := requireField(req.TaskID, "task_id")
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
-		return t, nil, true
-
-	case protocol.ActionResumeTask:
-		th := d.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
+		return th.ResumeTask(ctx, id, req.Note)
+	})
+	registerTaskHubWrite(d, tc, protocol.ActionResolveTaskAsk, func(ctx context.Context, th *taskhub.Manager, req protocol.ResolveTaskAskRequest) (*taskhub.Task, error) {
+		if _, rpcErr := requireField(req.AskID, "ask_id"); rpcErr != nil {
+			return nil, rpcErr
 		}
-		var req protocol.ResumeTaskRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil || strings.TrimSpace(req.TaskID) == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "task_id is required"}, true
+		return th.ResolveAsk(ctx, req, "owner")
+	})
+	registerTaskHubWrite(d, tc, protocol.ActionTrustBot, func(ctx context.Context, th *taskhub.Manager, req protocol.TrustBotRequest) (*protocol.BotSummary, error) {
+		if _, rpcErr := requireField(req.BotID, "bot_id"); rpcErr != nil {
+			return nil, rpcErr
 		}
-		t, err := th.ResumeTask(ctx, strings.TrimSpace(req.TaskID), req.Note)
-		if err != nil {
-			return nil, toRPCError(err), true
-		}
-		return t, nil, true
-
-	case protocol.ActionResolveTaskAsk:
-		th := d.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
-		}
-		var req protocol.ResolveTaskAskRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil || strings.TrimSpace(req.AskID) == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "ask_id is required"}, true
-		}
-		t, err := th.ResolveAsk(ctx, req, "owner")
-		if err != nil {
-			return nil, toRPCError(err), true
-		}
-		return t, nil, true
-
-	case protocol.ActionTrustBot:
-		th := d.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
-		}
-		var req protocol.TrustBotRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil || strings.TrimSpace(req.BotID) == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "bot_id is required"}, true
-		}
-		summary, err := th.TrustBot(ctx, req, "owner")
-		if err != nil {
-			return nil, toRPCError(err), true
-		}
-		return summary, nil, true
-
-	case protocol.ActionSetBotEnabled:
-		th := d.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
-		}
-		var req protocol.SetBotEnabledRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil || strings.TrimSpace(req.BotID) == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "bot_id is required"}, true
+		return th.TrustBot(ctx, req, "owner")
+	})
+	registerTaskHubWrite(d, tc, protocol.ActionSetBotEnabled, func(ctx context.Context, th *taskhub.Manager, req protocol.SetBotEnabledRequest) (map[string]any, error) {
+		if _, rpcErr := requireField(req.BotID, "bot_id"); rpcErr != nil {
+			return nil, rpcErr
 		}
 		if err := th.SetBotEnabled(ctx, req); err != nil {
-			return nil, toRPCError(err), true
+			return nil, err
 		}
-		return map[string]any{"ok": true}, nil, true
-
-	case protocol.ActionInitBotPack:
-		th := d.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
+		return map[string]any{"ok": true}, nil
+	})
+	registerTaskHubWrite(d, tc, protocol.ActionInitBotPack, func(ctx context.Context, th *taskhub.Manager, req protocol.InitBotPackRequest) (*protocol.ListBotsResponse, error) {
+		if _, rpcErr := requireField(req.Pack, "pack"); rpcErr != nil {
+			return nil, rpcErr
 		}
-		var req protocol.InitBotPackRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil || strings.TrimSpace(req.Pack) == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "pack is required"}, true
-		}
-		resp, err := th.InitPack(ctx, req, "owner")
-		if err != nil {
-			return nil, toRPCError(err), true
-		}
-		return resp, nil, true
-
-	case protocol.ActionCleanupWorktree:
-		th := d.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
-		}
-		var req protocol.CleanupWorktreeRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil || strings.TrimSpace(req.WorktreePath) == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "worktree_path is required"}, true
+		return th.InitPack(ctx, req, "owner")
+	})
+	registerTaskHubWrite(d, tc, protocol.ActionCleanupWorktree, func(ctx context.Context, th *taskhub.Manager, req protocol.CleanupWorktreeRequest) (map[string]any, error) {
+		if _, rpcErr := requireField(req.WorktreePath, "worktree_path"); rpcErr != nil {
+			return nil, rpcErr
 		}
 		if err := th.CleanupWorktree(ctx, req); err != nil {
-			return nil, toRPCError(err), true
+			return nil, err
 		}
-		return map[string]any{"ok": true}, nil, true
-
-	case protocol.ActionSaveBotMemory:
-		th := d.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
+		return map[string]any{"ok": true}, nil
+	})
+	registerTaskHubWrite(d, tc, protocol.ActionSaveBotMemory, func(ctx context.Context, th *taskhub.Manager, req protocol.SaveBotMemoryRequest) (*protocol.BotMemoryResponse, error) {
+		if _, rpcErr := requireField(req.BotID, "bot_id"); rpcErr != nil {
+			return nil, rpcErr
 		}
-		var req protocol.SaveBotMemoryRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil || strings.TrimSpace(req.BotID) == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "bot_id is required"}, true
+		return th.SaveBotMemory(ctx, req)
+	})
+	registerTaskHubWrite(d, tc, protocol.ActionArchiveTasks, func(ctx context.Context, th *taskhub.Manager, req protocol.ArchiveTasksRequest) (*protocol.ArchiveTasksResponse, error) {
+		return th.ArchiveTasks(ctx, req)
+	})
+	registerTaskHubWrite(d, tc, protocol.ActionCreateTaskGroup, func(ctx context.Context, th *taskhub.Manager, req protocol.CreateTaskGroupRequest) (*protocol.TaskGroupSummary, error) {
+		return th.CreateTaskGroup(ctx, req, "owner")
+	})
+	registerTaskHubWrite(d, tc, protocol.ActionApproveTaskGroup, func(ctx context.Context, th *taskhub.Manager, req protocol.ApproveTaskGroupRequest) (*protocol.TaskGroupSummary, error) {
+		if _, rpcErr := requireField(req.TaskGroupID, "task_group_id"); rpcErr != nil {
+			return nil, rpcErr
 		}
-		resp, err := th.SaveBotMemory(ctx, req)
-		if err != nil {
-			return nil, toRPCError(err), true
+		return th.ApproveTaskGroup(ctx, req, "owner")
+	})
+	registerTaskHubWrite(d, tc, protocol.ActionUpdateTaskGroup, func(ctx context.Context, th *taskhub.Manager, req protocol.UpdateTaskGroupRequest) (*protocol.TaskGroupSummary, error) {
+		if _, rpcErr := requireField(req.TaskGroupID, "task_group_id"); rpcErr != nil {
+			return nil, rpcErr
 		}
-		return resp, nil, true
-
-	case protocol.ActionArchiveTasks:
-		th := d.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
+		return th.UpdateTaskGroup(ctx, req)
+	})
+	registerTaskHubWrite(d, tc, protocol.ActionCancelTaskGroup, func(ctx context.Context, th *taskhub.Manager, req protocol.CancelTaskGroupRequest) (*protocol.TaskGroupSummary, error) {
+		if _, rpcErr := requireField(req.TaskGroupID, "task_group_id"); rpcErr != nil {
+			return nil, rpcErr
 		}
-		var req protocol.ArchiveTasksRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid archive_tasks payload"}, true
+		return th.CancelTaskGroup(ctx, req)
+	})
+	registerTaskHubWrite(d, tc, protocol.ActionArchiveTaskGroup, func(ctx context.Context, th *taskhub.Manager, req protocol.ArchiveTaskGroupRequest) (*protocol.TaskGroupSummary, error) {
+		if _, rpcErr := requireField(req.TaskGroupID, "task_group_id"); rpcErr != nil {
+			return nil, rpcErr
 		}
-		resp, err := th.ArchiveTasks(ctx, req)
-		if err != nil {
-			return nil, toRPCError(err), true
-		}
-		return resp, nil, true
-
-	case protocol.ActionCreateTaskGroup:
-		th := d.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
-		}
-		var req protocol.CreateTaskGroupRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid create_task_group payload"}, true
-		}
-		resp, err := th.CreateTaskGroup(ctx, req, "owner")
-		if err != nil {
-			return nil, toRPCError(err), true
-		}
-		return resp, nil, true
-
-	case protocol.ActionApproveTaskGroup:
-		th := d.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
-		}
-		var req protocol.ApproveTaskGroupRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil || strings.TrimSpace(req.TaskGroupID) == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "task_group_id is required"}, true
-		}
-		resp, err := th.ApproveTaskGroup(ctx, req, "owner")
-		if err != nil {
-			return nil, toRPCError(err), true
-		}
-		return resp, nil, true
-
-	case protocol.ActionUpdateTaskGroup:
-		th := d.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
-		}
-		var req protocol.UpdateTaskGroupRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil || strings.TrimSpace(req.TaskGroupID) == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "task_group_id is required"}, true
-		}
-		resp, err := th.UpdateTaskGroup(ctx, req)
-		if err != nil {
-			return nil, toRPCError(err), true
-		}
-		return resp, nil, true
-
-	case protocol.ActionCancelTaskGroup:
-		th := d.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
-		}
-		var req protocol.CancelTaskGroupRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil || strings.TrimSpace(req.TaskGroupID) == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "task_group_id is required"}, true
-		}
-		resp, err := th.CancelTaskGroup(ctx, req)
-		if err != nil {
-			return nil, toRPCError(err), true
-		}
-		return resp, nil, true
-
-	case protocol.ActionArchiveTaskGroup:
-		th := d.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
-		}
-		var req protocol.ArchiveTaskGroupRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil || strings.TrimSpace(req.TaskGroupID) == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "task_group_id is required"}, true
-		}
-		resp, err := th.ArchiveTaskGroup(ctx, req)
-		if err != nil {
-			return nil, toRPCError(err), true
-		}
-		return resp, nil, true
-
-	case protocol.ActionStartTaskHubDraft:
-		th := d.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
-		}
-		var req protocol.StartTaskHubDraftRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid start_taskhub_draft payload"}, true
-		}
+		return th.ArchiveTaskGroup(ctx, req)
+	})
+	registerTaskHubWrite(d, tc, protocol.ActionStartTaskHubDraft, func(ctx context.Context, th *taskhub.Manager, req protocol.StartTaskHubDraftRequest) (*protocol.StartTaskHubDraftResponse, error) {
 		if d.guard != nil {
 			if rpcErr := d.guard.ValidateEffort(req.Effort); rpcErr != nil {
-				return nil, rpcErr, true
+				return nil, rpcErr
 			}
 			cli := strings.TrimSpace(req.CLI)
 			scopeRoot := strings.TrimSpace(req.ScopeRoot)
 			if cli != "" {
 				if rpcErr := d.guard.ValidateCLIAndPath(cli, ""); rpcErr != nil {
-					return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: rpcErr.Message}, true
+					return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: rpcErr.Message}
 				}
 				if rpcErr := d.guard.ValidateModel(cli, strings.TrimSpace(req.Model)); rpcErr != nil {
-					return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: rpcErr.Message}, true
+					return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: rpcErr.Message}
 				}
 			}
 			if scopeRoot != "" {
 				if rpcErr := d.guard.ValidateCLIAndPath("", scopeRoot); rpcErr != nil {
-					return nil, rpcErr, true
+					return nil, rpcErr
 				}
 			}
 		}
-		resp, err := th.StartTaskHubDraft(ctx, req)
-		if err != nil {
-			return nil, toRPCError(err), true
+		return th.StartTaskHubDraft(ctx, req)
+	})
+	registerTaskHubWrite(d, tc, protocol.ActionCancelTaskHubDraft, func(ctx context.Context, th *taskhub.Manager, req protocol.CancelTaskHubDraftRequest) (*protocol.CancelTaskHubDraftResponse, error) {
+		id, rpcErr := requireField(req.JobID, "job_id")
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
-		return resp, nil, true
-
-	case protocol.ActionCancelTaskHubDraft:
-		th := d.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
-		}
-		var req protocol.CancelTaskHubDraftRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil || strings.TrimSpace(req.JobID) == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "job_id is required"}, true
-		}
-		resp, err := th.CancelTaskHubDraft(ctx, strings.TrimSpace(req.JobID))
-		if err != nil {
-			return nil, toRPCError(err), true
-		}
-		return resp, nil, true
-
-	case protocol.ActionRetryTaskHubDraft:
-		th := d.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
-		}
-		var req protocol.RetryTaskHubDraftRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil || strings.TrimSpace(req.JobID) == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "job_id is required"}, true
+		return th.CancelTaskHubDraft(ctx, id)
+	})
+	registerTaskHubWrite(d, tc, protocol.ActionRetryTaskHubDraft, func(ctx context.Context, th *taskhub.Manager, req protocol.RetryTaskHubDraftRequest) (*protocol.RetryTaskHubDraftResponse, error) {
+		if _, rpcErr := requireField(req.JobID, "job_id"); rpcErr != nil {
+			return nil, rpcErr
 		}
 		if d.guard != nil {
 			if req.Effort != nil {
 				if rpcErr := d.guard.ValidateEffort(*req.Effort); rpcErr != nil {
-					return nil, rpcErr, true
+					return nil, rpcErr
 				}
 			}
-			cli := strings.TrimSpace(req.CLI)
-			if cli != "" {
+			if cli := strings.TrimSpace(req.CLI); cli != "" {
 				if rpcErr := d.guard.ValidateCLIAndPath(cli, ""); rpcErr != nil {
-					return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: rpcErr.Message}, true
+					return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: rpcErr.Message}
 				}
 				if req.Model != nil {
 					if rpcErr := d.guard.ValidateModel(cli, strings.TrimSpace(*req.Model)); rpcErr != nil {
-						return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: rpcErr.Message}, true
+						return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: rpcErr.Message}
 					}
 				}
 			}
 		}
-		resp, err := th.RetryTaskHubDraft(ctx, req)
-		if err != nil {
-			return nil, toRPCError(err), true
+		return th.RetryTaskHubDraft(ctx, req)
+	})
+	registerTaskHubWrite(d, tc, protocol.ActionApplyTaskHubDraft, func(ctx context.Context, th *taskhub.Manager, req protocol.ApplyTaskHubDraftRequest) (*protocol.ApplyTaskHubDraftResponse, error) {
+		if _, rpcErr := requireField(req.JobID, "job_id"); rpcErr != nil {
+			return nil, rpcErr
 		}
-		return resp, nil, true
-
-	case protocol.ActionApplyTaskHubDraft:
-		th := d.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
+		return th.ApplyTaskHubDraft(ctx, req, "owner")
+	})
+	registerTaskHubWrite(d, tc, protocol.ActionDismissTaskHubDraft, func(ctx context.Context, th *taskhub.Manager, req protocol.DismissTaskHubDraftRequest) (*protocol.DismissTaskHubDraftResponse, error) {
+		id, rpcErr := requireField(req.JobID, "job_id")
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
-		var req protocol.ApplyTaskHubDraftRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil || strings.TrimSpace(req.JobID) == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "job_id is required"}, true
-		}
-		resp, err := th.ApplyTaskHubDraft(ctx, req, "owner")
-		if err != nil {
-			return nil, toRPCError(err), true
-		}
-		return resp, nil, true
-
-	case protocol.ActionDismissTaskHubDraft:
-		th := d.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}, true
-		}
-		var req protocol.DismissTaskHubDraftRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil || strings.TrimSpace(req.JobID) == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "job_id is required"}, true
-		}
-		resp, err := th.DismissTaskHubDraft(ctx, strings.TrimSpace(req.JobID))
-		if err != nil {
-			return nil, toRPCError(err), true
-		}
-		return resp, nil, true
-
-	default:
-		return nil, nil, false
-	}
+		return th.DismissTaskHubDraft(ctx, id)
+	})
 }

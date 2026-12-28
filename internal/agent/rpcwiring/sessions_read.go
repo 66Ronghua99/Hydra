@@ -1,7 +1,6 @@
 package rpcwiring
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -11,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
+	"github.com/66Ronghua99/Hydra/internal/agent/client"
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/agent/tmux"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
@@ -44,9 +44,61 @@ func normalizeSessionCustomTitle(raw string) (string, error) {
 	return cleaned, nil
 }
 
-func (d *Dispatcher) dispatchSessionRead(ctx context.Context, action string, rawPayload json.RawMessage) (any, *protocol.RPCError, bool) {
-	switch action {
-	case protocol.ActionListSessions:
+func (d *Dispatcher) requireSessionProvider() (client.SessionProvider, *protocol.RPCError) {
+	sp := d.sessionProvider()
+	if sp == nil {
+		return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}
+	}
+	return sp, nil
+}
+
+func (d *Dispatcher) requireStateStore() *protocol.RPCError {
+	if d.state == nil {
+		return &protocol.RPCError{Code: protocol.ErrInternal, Message: "state store not configured"}
+	}
+	return nil
+}
+
+func (d *Dispatcher) requireFilesService() *protocol.RPCError {
+	if d.files == nil {
+		return &protocol.RPCError{Code: protocol.ErrInternal, Message: "files service not configured"}
+	}
+	return nil
+}
+
+func requireAgentAndSession(agent, sessionID string) (string, string, *protocol.RPCError) {
+	agent = strings.TrimSpace(agent)
+	sessionID = strings.TrimSpace(sessionID)
+	if agent == "" || sessionID == "" {
+		return "", "", &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent and session_id are required"}
+	}
+	return agent, sessionID, nil
+}
+
+func registerGuardedSessionRead[Req, Resp any](
+	d *Dispatcher,
+	r client.ReadRegistrar,
+	action string,
+	fn func(ctx context.Context, req Req) (Resp, *protocol.RPCError),
+) {
+	r.RegisterRead(action, 0, func(ctx context.Context, raw json.RawMessage) (any, *protocol.RPCError) {
+		if d.guard == nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "control guard not configured"}
+		}
+		req, rpcErr := client.DecodePayload[Req](action, raw, false)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		resp, rpcErr := fn(ctx, req)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		return resp, nil
+	})
+}
+
+func (d *Dispatcher) registerSessionReadHandlers(r client.ReadRegistrar) {
+	client.RegisterEmptyRead(r, protocol.ActionListSessions, 0, func(ctx context.Context) (map[string]any, *protocol.RPCError) {
 		mode := config.ModeControl
 		if d.guard != nil {
 			mode = d.guard.Mode()
@@ -57,7 +109,7 @@ func (d *Dispatcher) dispatchSessionRead(ctx context.Context, action string, raw
 			var err error
 			list, err = sp.ListSessions(ctx)
 			if err != nil {
-				return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}, true
+				return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
 			}
 		}
 		if list == nil {
@@ -73,346 +125,280 @@ func (d *Dispatcher) dispatchSessionRead(ctx context.Context, action string, raw
 				resp["tasks_needs_you"] = tasksNeedsYou
 			}
 		}
-		return resp, nil, true
+		return resp, nil
+	})
 
-	case protocol.ActionGetCLICatalog:
-		if d.guard == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "control guard not configured"}, true
+	registerGuardedSessionRead(d, r, protocol.ActionGetCLICatalog, func(ctx context.Context, p struct {
+		Agent       string `json:"agent"`
+		ProjectPath string `json:"project_path"`
+	}) (*protocol.CLICatalog, *protocol.RPCError) {
+		agent := strings.TrimSpace(p.Agent)
+		projectPath := strings.TrimSpace(p.ProjectPath)
+		if agent == "" {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent is required"}
 		}
-		var p struct {
-			Agent       string `json:"agent"`
-			ProjectPath string `json:"project_path"`
+		if rpcErr := d.guard.ValidateCLIAndPath(agent, projectPath); rpcErr != nil {
+			return nil, rpcErr
 		}
-		if err := json.Unmarshal(rawPayload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid get_cli_catalog"}, true
+		sp, rpcErr := d.requireSessionProvider()
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
-		p.Agent = strings.TrimSpace(p.Agent)
-		p.ProjectPath = strings.TrimSpace(p.ProjectPath)
-		if p.Agent == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent is required"}, true
-		}
-		if rpcErr := d.guard.ValidateCLIAndPath(p.Agent, p.ProjectPath); rpcErr != nil {
-			return nil, rpcErr, true
-		}
-		sp := d.sessionProvider()
-		if sp == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}, true
-		}
-		res, rpcErr := sp.GetCLICatalog(ctx, p.Agent, p.ProjectPath)
-		return res, rpcErr, true
+		return sp.GetCLICatalog(ctx, agent, projectPath)
+	})
 
-	case protocol.ActionGetSessionLiveState:
-		if d.guard == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "control guard not configured"}, true
+	registerGuardedSessionRead(d, r, protocol.ActionGetSessionLiveState, func(ctx context.Context, p struct {
+		Agent     string `json:"agent"`
+		SessionID string `json:"session_id"`
+	}) (*protocol.SessionLiveState, *protocol.RPCError) {
+		agent, sid, rpcErr := requireAgentAndSession(p.Agent, p.SessionID)
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
-		var p struct {
-			Agent     string `json:"agent"`
-			SessionID string `json:"session_id"`
+		if rpcErr := d.guard.ValidateCLIAndPath(agent, ""); rpcErr != nil {
+			return nil, rpcErr
 		}
-		if err := json.Unmarshal(rawPayload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid get_session_live_state"}, true
+		sp, rpcErr := d.requireSessionProvider()
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
-		p.Agent = strings.TrimSpace(p.Agent)
-		p.SessionID = strings.TrimSpace(p.SessionID)
-		if p.Agent == "" || p.SessionID == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent and session_id are required"}, true
-		}
-		if rpcErr := d.guard.ValidateCLIAndPath(p.Agent, ""); rpcErr != nil {
-			return nil, rpcErr, true
-		}
-		sp := d.sessionProvider()
-		if sp == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}, true
-		}
-		res, rpcErr := sp.GetSessionLiveState(ctx, p.Agent, p.SessionID)
-		return res, rpcErr, true
+		return sp.GetSessionLiveState(ctx, agent, sid)
+	})
 
-	case protocol.ActionReadMessages:
-		var p struct {
-			Agent     string `json:"agent"`
-			SessionID string `json:"session_id"`
-			BeforeSeq int64  `json:"before_seq"`
-			Limit     int    `json:"limit"`
+	client.RegisterTypedRead(r, protocol.ActionReadMessages, 0, func(ctx context.Context, p struct {
+		Agent     string `json:"agent"`
+		SessionID string `json:"session_id"`
+		BeforeSeq int64  `json:"before_seq"`
+		Limit     int    `json:"limit"`
+	}) (map[string]any, *protocol.RPCError) {
+		agent, sid, rpcErr := requireAgentAndSession(p.Agent, p.SessionID)
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
-		if err := json.Unmarshal(rawPayload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid read_messages request"}, true
+		sp, rpcErr := d.requireSessionProvider()
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
-		p.Agent = strings.TrimSpace(p.Agent)
-		p.SessionID = strings.TrimSpace(p.SessionID)
-		if p.Agent == "" || p.SessionID == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent and session_id are required"}, true
-		}
-		sp := d.sessionProvider()
-		if sp == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}, true
-		}
-		msgs, err := sp.ReadMessages(ctx, p.Agent, p.SessionID, p.BeforeSeq, p.Limit)
+		msgs, err := sp.ReadMessages(ctx, agent, sid, p.BeforeSeq, p.Limit)
 		if err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}, true
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
 		}
 		if msgs == nil {
 			msgs = []protocol.ContentMessage{}
 		}
-		return map[string]any{"messages": msgs}, nil, true
+		return map[string]any{"messages": msgs}, nil
+	})
 
-	case protocol.ActionMarkRead:
-		var p struct {
-			Agent     string `json:"agent"`
-			SessionID string `json:"session_id"`
-			Seq       int64  `json:"seq"`
+	client.RegisterTypedRead(r, protocol.ActionMarkRead, 0, func(ctx context.Context, p struct {
+		Agent     string `json:"agent"`
+		SessionID string `json:"session_id"`
+		Seq       int64  `json:"seq"`
+	}) (map[string]any, *protocol.RPCError) {
+		agent, sid, rpcErr := requireAgentAndSession(p.Agent, p.SessionID)
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
-		if err := json.Unmarshal(rawPayload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid mark_read"}, true
+		if rpcErr := d.requireStateStore(); rpcErr != nil {
+			return nil, rpcErr
 		}
-		p.Agent = strings.TrimSpace(p.Agent)
-		p.SessionID = strings.TrimSpace(p.SessionID)
-		if p.Agent == "" || p.SessionID == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent and session_id are required"}, true
-		}
-		if d.state == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "state store not configured"}, true
-		}
-		if err := d.state.MarkRead(p.Agent, p.SessionID, p.Seq); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}, true
+		if err := d.state.MarkRead(agent, sid, p.Seq); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
 		}
 		if notifier, ok := d.sessionProvider().(stateChangeNotifier); ok {
-			notifier.NotifySessionStateChanged(ctx, p.Agent, p.SessionID)
+			notifier.NotifySessionStateChanged(ctx, agent, sid)
 		}
-		return map[string]any{"ok": true}, nil, true
+		return map[string]any{"ok": true}, nil
+	})
 
-	case protocol.ActionSetWatch:
-		var p struct {
-			Agent     string `json:"agent"`
-			SessionID string `json:"session_id"`
-			Watched   bool   `json:"watched"`
+	client.RegisterTypedRead(r, protocol.ActionSetWatch, 0, func(ctx context.Context, p struct {
+		Agent     string `json:"agent"`
+		SessionID string `json:"session_id"`
+		Watched   bool   `json:"watched"`
+	}) (map[string]any, *protocol.RPCError) {
+		agent, sid, rpcErr := requireAgentAndSession(p.Agent, p.SessionID)
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
-		if err := json.Unmarshal(rawPayload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid set_watch"}, true
+		if rpcErr := d.requireStateStore(); rpcErr != nil {
+			return nil, rpcErr
 		}
-		p.Agent = strings.TrimSpace(p.Agent)
-		p.SessionID = strings.TrimSpace(p.SessionID)
-		if p.Agent == "" || p.SessionID == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent and session_id are required"}, true
-		}
-		if d.state == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "state store not configured"}, true
-		}
-		if err := d.state.SetWatched(p.Agent, p.SessionID, p.Watched); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}, true
+		if err := d.state.SetWatched(agent, sid, p.Watched); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
 		}
 		if notifier, ok := d.sessionProvider().(stateChangeNotifier); ok {
-			notifier.NotifySessionStateChanged(ctx, p.Agent, p.SessionID)
+			notifier.NotifySessionStateChanged(ctx, agent, sid)
 		}
-		return map[string]any{"ok": true}, nil, true
+		return map[string]any{"ok": true}, nil
+	})
 
-	case protocol.ActionSetPin:
-		var p struct {
-			Agent     string `json:"agent"`
-			SessionID string `json:"session_id"`
-			Pinned    bool   `json:"pinned"`
+	client.RegisterTypedRead(r, protocol.ActionSetPin, 0, func(ctx context.Context, p struct {
+		Agent     string `json:"agent"`
+		SessionID string `json:"session_id"`
+		Pinned    bool   `json:"pinned"`
+	}) (map[string]any, *protocol.RPCError) {
+		agent, sid, rpcErr := requireAgentAndSession(p.Agent, p.SessionID)
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
-		if err := json.Unmarshal(rawPayload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid set_pin"}, true
+		if rpcErr := d.requireStateStore(); rpcErr != nil {
+			return nil, rpcErr
 		}
-		p.Agent = strings.TrimSpace(p.Agent)
-		p.SessionID = strings.TrimSpace(p.SessionID)
-		if p.Agent == "" || p.SessionID == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent and session_id are required"}, true
-		}
-		if d.state == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "state store not configured"}, true
-		}
-		if err := d.state.SetPinned(p.Agent, p.SessionID, p.Pinned); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}, true
+		if err := d.state.SetPinned(agent, sid, p.Pinned); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
 		}
 		emitted := false
 		if notifier, ok := d.sessionProvider().(stateChangeNotifier); ok {
-			emitted = notifier.NotifySessionStateChanged(ctx, p.Agent, p.SessionID)
+			emitted = notifier.NotifySessionStateChanged(ctx, agent, sid)
 		}
 		if !emitted {
 			_ = d.EmitEvent(ctx, "session.updated", map[string]any{
-				"agent_type": p.Agent,
-				"session_id": p.SessionID,
+				"agent_type": agent,
+				"session_id": sid,
 				"pinned":     p.Pinned,
 			})
 		}
-		return map[string]any{"ok": true}, nil, true
+		return map[string]any{"ok": true}, nil
+	})
 
-	case protocol.ActionDismissError:
-		var p struct {
-			Agent     string `json:"agent"`
-			SessionID string `json:"session_id"`
+	client.RegisterTypedRead(r, protocol.ActionDismissError, 0, func(ctx context.Context, p struct {
+		Agent     string `json:"agent"`
+		SessionID string `json:"session_id"`
+	}) (map[string]any, *protocol.RPCError) {
+		agent, sid, rpcErr := requireAgentAndSession(p.Agent, p.SessionID)
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
-		if err := json.Unmarshal(rawPayload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid dismiss_error"}, true
-		}
-		p.Agent = strings.TrimSpace(p.Agent)
-		p.SessionID = strings.TrimSpace(p.SessionID)
-		if p.Agent == "" || p.SessionID == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent and session_id are required"}, true
-		}
-		if d.state == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "state store not configured"}, true
+		if rpcErr := d.requireStateStore(); rpcErr != nil {
+			return nil, rpcErr
 		}
 		sp := d.sessionProvider()
 		if dismisser, ok := sp.(errorDismisser); ok {
-			if err := dismisser.DismissSessionError(ctx, p.Agent, p.SessionID); err != nil {
-				return nil, toRPCError(err), true
+			if err := dismisser.DismissSessionError(ctx, agent, sid); err != nil {
+				return nil, toRPCError(err)
 			}
-			return map[string]any{"ok": true}, nil, true
+			return map[string]any{"ok": true}, nil
 		}
-		if err := d.state.DismissError(p.Agent, p.SessionID, time.Now().Unix()); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}, true
+		if err := d.state.DismissError(agent, sid, time.Now().Unix()); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
 		}
 		if notifier, ok := sp.(stateChangeNotifier); ok {
-			notifier.NotifySessionStateChanged(ctx, p.Agent, p.SessionID)
+			notifier.NotifySessionStateChanged(ctx, agent, sid)
 		}
-		return map[string]any{"ok": true}, nil, true
+		return map[string]any{"ok": true}, nil
+	})
 
-	case protocol.ActionFileTree:
-		var p struct {
-			ProjectPath    string `json:"project_path"`
-			RelDir         string `json:"rel_dir"`
-			IncludeIgnored bool   `json:"include_ignored"`
-		}
-		if err := json.Unmarshal(rawPayload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid file_tree"}, true
-		}
-		p.ProjectPath = strings.TrimSpace(p.ProjectPath)
-		if p.ProjectPath == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "project_path is required"}, true
-		}
-		if d.files == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "files service not configured"}, true
-		}
-		entries, rpcErr := d.files.ListTree(p.ProjectPath, p.RelDir, p.IncludeIgnored)
+	client.RegisterTypedRead(r, protocol.ActionFileTree, fileTreeTimeout, func(_ context.Context, p struct {
+		ProjectPath    string `json:"project_path"`
+		RelDir         string `json:"rel_dir"`
+		IncludeIgnored bool   `json:"include_ignored"`
+	}) (map[string]any, *protocol.RPCError) {
+		projectPath, rpcErr := requireField(p.ProjectPath, "project_path")
 		if rpcErr != nil {
-			return nil, rpcErr, true
+			return nil, rpcErr
+		}
+		if rpcErr := d.requireFilesService(); rpcErr != nil {
+			return nil, rpcErr
+		}
+		entries, rpcErr := d.files.ListTree(projectPath, p.RelDir, p.IncludeIgnored)
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
 		if entries == nil {
 			entries = []protocol.FileTreeEntry{}
 		}
-		return map[string]any{"entries": entries}, nil, true
+		return map[string]any{"entries": entries}, nil
+	})
 
-	case protocol.ActionFileRead:
-		var p struct {
-			ProjectPath string `json:"project_path"`
-			Path        string `json:"path"`
+	client.RegisterTypedRead(r, protocol.ActionFileRead, fileReadTimeout, func(_ context.Context, p struct {
+		ProjectPath string `json:"project_path"`
+		Path        string `json:"path"`
+	}) (*protocol.FileContentResponse, *protocol.RPCError) {
+		projectPath := strings.TrimSpace(p.ProjectPath)
+		if projectPath == "" || strings.TrimSpace(p.Path) == "" {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "project_path and path are required"}
 		}
-		if err := json.Unmarshal(rawPayload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid file_read"}, true
+		if rpcErr := d.requireFilesService(); rpcErr != nil {
+			return nil, rpcErr
 		}
-		p.ProjectPath = strings.TrimSpace(p.ProjectPath)
-		if p.ProjectPath == "" || strings.TrimSpace(p.Path) == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "project_path and path are required"}, true
-		}
-		if d.files == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "files service not configured"}, true
-		}
-		res, rpcErr := d.files.ReadFile(p.ProjectPath, p.Path)
-		return res, rpcErr, true
+		return d.files.ReadFile(projectPath, p.Path)
+	})
 
-	case protocol.ActionFileSearch:
-		var p struct {
-			ProjectPath string `json:"project_path"`
-			Query       string `json:"query"`
-			Limit       int    `json:"limit"`
+	client.RegisterTypedRead(r, protocol.ActionFileSearch, 0, func(_ context.Context, p struct {
+		ProjectPath string `json:"project_path"`
+		Query       string `json:"query"`
+		Limit       int    `json:"limit"`
+	}) (*protocol.FileSearchResponse, *protocol.RPCError) {
+		projectPath, rpcErr := requireField(p.ProjectPath, "project_path")
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
-		if err := json.Unmarshal(rawPayload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid file_search"}, true
+		if rpcErr := d.requireFilesService(); rpcErr != nil {
+			return nil, rpcErr
 		}
-		p.ProjectPath = strings.TrimSpace(p.ProjectPath)
-		if p.ProjectPath == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "project_path is required"}, true
-		}
-		if d.files == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "files service not configured"}, true
-		}
-		res, rpcErr := d.files.SearchFiles(p.ProjectPath, p.Query, p.Limit)
-		return res, rpcErr, true
+		return d.files.SearchFiles(projectPath, p.Query, p.Limit)
+	})
 
-	case protocol.ActionListDirs:
-		var p struct {
-			Path       string `json:"path"`
-			ShowHidden bool   `json:"show_hidden"`
+	client.RegisterOptionalRead(r, protocol.ActionListDirs, 0, func(_ context.Context, p struct {
+		Path       string `json:"path"`
+		ShowHidden bool   `json:"show_hidden"`
+	}) (*protocol.DirListResponse, *protocol.RPCError) {
+		if rpcErr := d.requireFilesService(); rpcErr != nil {
+			return nil, rpcErr
 		}
-		if len(bytes.TrimSpace(rawPayload)) > 0 {
-			if err := json.Unmarshal(rawPayload, &p); err != nil {
-				return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid list_dirs"}, true
-			}
-		}
-		if d.files == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "files service not configured"}, true
-		}
-		res, rpcErr := d.files.ListDirs(p.Path, p.ShowHidden)
-		return res, rpcErr, true
+		return d.files.ListDirs(p.Path, p.ShowHidden)
+	})
 
-	case protocol.ActionGitDiff:
-		var p struct {
-			ProjectPath string `json:"project_path"`
+	client.RegisterTypedRead(r, protocol.ActionGitDiff, 0, func(ctx context.Context, p struct {
+		ProjectPath string `json:"project_path"`
+	}) (*protocol.GitDiffResponse, *protocol.RPCError) {
+		projectPath, rpcErr := requireField(p.ProjectPath, "project_path")
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
-		if err := json.Unmarshal(rawPayload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid git_diff"}, true
+		if rpcErr := d.requireFilesService(); rpcErr != nil {
+			return nil, rpcErr
 		}
-		p.ProjectPath = strings.TrimSpace(p.ProjectPath)
-		if p.ProjectPath == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "project_path is required"}, true
-		}
-		if d.files == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "files service not configured"}, true
-		}
-		res, rpcErr := d.files.GitDiff(ctx, p.ProjectPath)
-		return res, rpcErr, true
+		return d.files.GitDiff(ctx, projectPath)
+	})
 
-	case protocol.ActionCheckpointDiff:
-		var p struct {
-			Agent     string `json:"agent"`
-			AgentType string `json:"agent_type"`
-			SessionID string `json:"session_id"`
-			TargetSeq int64  `json:"target_seq"`
-		}
-		if err := json.Unmarshal(rawPayload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid checkpoint_diff"}, true
-		}
+	client.RegisterTypedRead(r, protocol.ActionCheckpointDiff, 0, func(ctx context.Context, p struct {
+		Agent     string `json:"agent"`
+		AgentType string `json:"agent_type"`
+		SessionID string `json:"session_id"`
+		TargetSeq int64  `json:"target_seq"`
+	}) (*protocol.CheckpointDiffResponse, *protocol.RPCError) {
 		agent := strings.TrimSpace(p.AgentType)
 		if agent == "" {
 			agent = strings.TrimSpace(p.Agent)
 		}
-		p.SessionID = strings.TrimSpace(p.SessionID)
-		if agent == "" || p.SessionID == "" || p.TargetSeq <= 0 {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent_type, session_id, and target_seq are required"}, true
+		sid := strings.TrimSpace(p.SessionID)
+		if agent == "" || sid == "" || p.TargetSeq <= 0 {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent_type, session_id, and target_seq are required"}
 		}
-		sp := d.sessionProvider()
-		if sp == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}, true
+		sp, rpcErr := d.requireSessionProvider()
+		if rpcErr != nil {
+			return nil, rpcErr
 		}
-		res, rpcErr := sp.CheckpointDiff(ctx, agent, p.SessionID, p.TargetSeq)
-		return res, rpcErr, true
+		return sp.CheckpointDiff(ctx, agent, sid, p.TargetSeq)
+	})
 
-	case protocol.ActionTmuxTail:
-		var p struct {
-			PaneID string `json:"pane_id"`
-			Lines  int    `json:"lines"`
+	client.RegisterTypedRead(r, protocol.ActionTmuxTail, 0, func(ctx context.Context, p struct {
+		PaneID string `json:"pane_id"`
+		Lines  int    `json:"lines"`
+	}) (map[string]any, *protocol.RPCError) {
+		paneID := strings.TrimSpace(p.PaneID)
+		if err := tmux.ValidatePaneID(paneID); err != nil {
+			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
 		}
-		if err := json.Unmarshal(rawPayload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid tmux_tail"}, true
+		if rpcErr := d.verifyTmuxPaneAllowed(ctx, paneID); rpcErr != nil {
+			return nil, rpcErr
 		}
-		p.PaneID = strings.TrimSpace(p.PaneID)
-		if err := tmux.ValidatePaneID(p.PaneID); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}, true
-		}
-		if rpcErr := d.verifyTmuxPaneAllowed(ctx, p.PaneID); rpcErr != nil {
-			return nil, rpcErr, true
-		}
-		txt, err := d.tmux.CaptureTail(ctx, p.PaneID, p.Lines)
+		txt, err := d.tmux.CaptureTail(ctx, paneID, p.Lines)
 		if err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}, true
+			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
 		}
-		return map[string]any{"output": txt}, nil, true
-
-	default:
-		return nil, nil, false
-	}
+		return map[string]any{"output": txt}, nil
+	})
 }
 
 func (d *Dispatcher) verifyTmuxPaneAllowed(ctx context.Context, paneID string) *protocol.RPCError {
@@ -482,4 +468,3 @@ func (d *Dispatcher) validateSessionConfigPatch(agent string, permissionMode, mo
 	}
 	return nil
 }
-

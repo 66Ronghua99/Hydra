@@ -1,13 +1,14 @@
 package rpcwiring
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"regexp"
 	"strings"
+	"time"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/client"
 	"github.com/66Ronghua99/Hydra/internal/agent/coworker"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
@@ -15,7 +16,7 @@ import (
 // CoworkerService abstracts Coworker blueprint & Workroom RPC operations
 // (implemented by *coworker.Manager).
 type CoworkerService interface {
-	// Read RPCs (11)
+	// Read RPCs (14)
 	ListCoworkers(ctx context.Context, req protocol.ListCoworkersRequest) (*protocol.ListCoworkersResponse, error)
 	GetCoworker(ctx context.Context, req protocol.GetCoworkerRequest) (*protocol.GetCoworkerResponse, error)
 	ListCoworkerSkills(ctx context.Context, req protocol.ListCoworkerSkillsRequest) (*protocol.ListCoworkerSkillsResponse, error)
@@ -31,7 +32,7 @@ type CoworkerService interface {
 	GetCoworkerGroup(ctx context.Context, req protocol.GetCoworkerGroupRequest) (*protocol.GetCoworkerGroupResponse, error)
 	PreviewWorkroomGroupSync(ctx context.Context, req protocol.PreviewWorkroomGroupSyncRequest) (*protocol.PreviewWorkroomGroupSyncResponse, error)
 
-	// Signed Write RPCs (35)
+	// Signed Write RPCs (42)
 	CreateCoworker(ctx context.Context, req protocol.CreateCoworkerRequest) (*protocol.CreateCoworkerResponse, error)
 	UpdateCoworker(ctx context.Context, req protocol.UpdateCoworkerRequest) (*protocol.UpdateCoworkerResponse, error)
 	DeleteCoworker(ctx context.Context, req protocol.DeleteCoworkerRequest) (*protocol.DeleteCoworkerResponse, error)
@@ -162,82 +163,77 @@ func (d *Dispatcher) requireCoworkerWriteService(action string) (CoworkerService
 	return cw, nil
 }
 
-func unmarshalCoworkerReadPayload[T any](action string, rawPayload json.RawMessage, optional bool) (T, *protocol.RPCError) {
-	var req T
-	if optional && (len(rawPayload) == 0 || string(bytes.TrimSpace(rawPayload)) == "null") {
-		return req, nil
-	}
-	if err := json.Unmarshal(rawPayload, &req); err != nil {
-		return req, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid " + action + " payload"}
-	}
-	return req, nil
-}
-
-func unmarshalCoworkerWritePayload[T any](d *Dispatcher, env protocol.SignedWriteEnvelope) (T, *protocol.RPCError) {
-	var req T
-	if err := json.Unmarshal(env.Payload, &req); err != nil {
-		d.guard.RecordAudit(env.Action, "failed", "invalid_payload")
-		return req, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid " + env.Action + " payload"}
-	}
-	return req, nil
-}
-
-func coworkerReadResult(resp any, err error) (any, *protocol.RPCError, bool) {
+func coworkerReadResult[Resp any](resp Resp, err error) (Resp, *protocol.RPCError) {
 	if err != nil {
-		return nil, mapCoworkerError(err), true
+		var zero Resp
+		return zero, mapCoworkerError(err)
 	}
-	return resp, nil, true
+	return resp, nil
 }
 
-func (d *Dispatcher) coworkerWriteBadRequest(action, auditDetail, msg string) (any, *protocol.RPCError, bool) {
-	d.guard.RecordAudit(action, "failed", auditDetail)
-	return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: msg}, true
-}
-
-func (d *Dispatcher) coworkerWriteError(action, auditPrefix string, err error) (any, *protocol.RPCError, bool) {
+func (d *Dispatcher) coworkerWriteError(action, auditPrefix string, err error) *protocol.RPCError {
 	rpcErr := mapCoworkerError(err)
 	detail := "err=" + string(rpcErr.Code)
 	if auditPrefix != "" {
 		detail = auditPrefix + " " + detail
 	}
 	d.guard.RecordAudit(action, "failed", detail)
-	return nil, rpcErr, true
+	return rpcErr
 }
 
-func (d *Dispatcher) dispatchCoworkerRead(ctx context.Context, action string, rawPayload json.RawMessage) (any, *protocol.RPCError, bool) {
-	if res, rpcErr, handled := d.dispatchCoworkerRosterRead(ctx, action, rawPayload); handled {
-		return res, rpcErr, true
-	}
-	if res, rpcErr, handled := d.dispatchCoworkerSkillsSetupRead(ctx, action, rawPayload); handled {
-		return res, rpcErr, true
-	}
-	if res, rpcErr, handled := d.dispatchCoworkerWorkroomRead(ctx, action, rawPayload); handled {
-		return res, rpcErr, true
-	}
-	if res, rpcErr, handled := d.dispatchCoworkerMemoryScheduleRead(ctx, action, rawPayload); handled {
-		return res, rpcErr, true
-	}
-	if res, rpcErr, handled := d.dispatchCoworkerGroupsRead(ctx, action, rawPayload); handled {
-		return res, rpcErr, true
-	}
-	return nil, nil, false
+func registerCoworkerRead[Req, Resp any](
+	d *Dispatcher,
+	r client.ReadRegistrar,
+	action string,
+	optional bool,
+	fn func(ctx context.Context, cw CoworkerService, req Req) (Resp, *protocol.RPCError),
+) {
+	r.RegisterRead(action, 0, func(ctx context.Context, raw json.RawMessage) (any, *protocol.RPCError) {
+		cw, rpcErr := d.requireCoworkerReadService()
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		req, rpcErr := client.DecodePayload[Req](action, raw, optional)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		resp, rpcErr := fn(ctx, cw, req)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		return resp, nil
+	})
 }
 
-func (d *Dispatcher) dispatchCoworkerWrite(ctx context.Context, env protocol.SignedWriteEnvelope) (any, *protocol.RPCError, bool) {
-	if res, rpcErr, handled := d.dispatchCoworkerRosterWrite(ctx, env); handled {
-		return res, rpcErr, true
-	}
-	if res, rpcErr, handled := d.dispatchCoworkerSkillsSetupWrite(ctx, env); handled {
-		return res, rpcErr, true
-	}
-	if res, rpcErr, handled := d.dispatchCoworkerWorkroomWrite(ctx, env); handled {
-		return res, rpcErr, true
-	}
-	if res, rpcErr, handled := d.dispatchCoworkerMemoryScheduleWrite(ctx, env); handled {
-		return res, rpcErr, true
-	}
-	if res, rpcErr, handled := d.dispatchCoworkerGroupsWrite(ctx, env); handled {
-		return res, rpcErr, true
-	}
-	return nil, nil, false
+func registerCoworkerWrite[Req, Resp any](
+	d *Dispatcher,
+	r client.WriteRegistrar,
+	action string,
+	timeout time.Duration,
+	fn func(ctx context.Context, cw CoworkerService, env protocol.SignedWriteEnvelope, req Req) (Resp, *protocol.RPCError),
+) {
+	r.RegisterSignedWrite(action, timeout, func(ctx context.Context, env protocol.SignedWriteEnvelope) (any, *protocol.RPCError) {
+		cw, rpcErr := d.requireCoworkerWriteService(env.Action)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		req, rpcErr := client.DecodePayload[Req](env.Action, env.Payload, false)
+		if rpcErr != nil {
+			d.guard.RecordAudit(env.Action, "failed", "invalid_payload")
+			return nil, rpcErr
+		}
+		resp, rpcErr := fn(ctx, cw, env, req)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		return resp, nil
+	})
+}
+
+func (d *Dispatcher) registerCoworkerHandlers(tc *client.TunnelClient) {
+	d.registerCoworkerRosterHandlers(tc)
+	d.registerCoworkerSkillsSetupHandlers(tc)
+	d.registerCoworkerWorkroomHandlers(tc)
+	d.registerCoworkerMemoryScheduleHandlers(tc)
+	d.registerCoworkerGroupHandlers(tc)
 }
