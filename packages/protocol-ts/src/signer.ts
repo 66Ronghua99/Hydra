@@ -27,6 +27,7 @@ const ARGON2_MEMORY_KIB = 64 * 1024;
 const ED25519_SEED_BYTES = 32;
 const ED25519_PUBKEY_BYTES = 32;
 const MIN_SALT_BYTES = 16;
+const ABORTED_UNLOCK_ERROR = "Vault unlock aborted: signing key was locked";
 
 export class VaultWebCryptoUnavailableError extends Error {
   readonly code = "WEBCRYPTO_UNAVAILABLE";
@@ -166,8 +167,7 @@ function isValidAesGcmWrappingKey(value: unknown): value is CryptoKey {
   ) {
     return false;
   }
-  const length = (value.algorithm as Partial<AesKeyAlgorithm>).length;
-  return length === undefined || length === 256;
+  return (value.algorithm as Partial<AesKeyAlgorithm>).length === 256;
 }
 
 function cloneWrappedRecord(record: WrappedEd25519KeyRecord): WrappedEd25519KeyRecord {
@@ -377,6 +377,8 @@ async function signWithWrappedKey(
 
 export class VaultKeyManager {
   private signingKey: ActiveSigningKey | null = null;
+  private stateEpoch = 0;
+  private idbQueue: Promise<void> = Promise.resolve();
 
   private replaceSigningKey(next: ActiveSigningKey | null): void {
     if (this.signingKey?.kind === "wrapped") {
@@ -385,11 +387,21 @@ export class VaultKeyManager {
     this.signingKey = next;
   }
 
+  private enqueueIDB<T>(op: () => Promise<T>): Promise<T> {
+    const run = this.idbQueue.then(op, op);
+    this.idbQueue = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  }
+
   isUnlocked(): boolean {
     return this.signingKey !== null;
   }
 
   async tryLoadPersisted(expectedOwnerPubKeyB64?: string): Promise<boolean> {
+    const epoch = this.stateEpoch;
     const subtle = getSubtleCrypto();
     if (!subtle) {
       return false;
@@ -400,11 +412,11 @@ export class VaultKeyManager {
 
     let stored: unknown;
     try {
-      stored = await loadKeyFromIDB(IDB_NAME);
+      stored = await this.enqueueIDB(() => loadKeyFromIDB(IDB_NAME));
     } catch {
       return false;
     }
-    if (!stored) {
+    if (!stored || this.stateEpoch !== epoch) {
       return false;
     }
 
@@ -430,6 +442,9 @@ export class VaultKeyManager {
       } catch {
         return false;
       }
+      if (this.stateEpoch !== epoch) {
+        return false;
+      }
       this.replaceSigningKey({ kind: "native", key: stored });
       return true;
     }
@@ -439,6 +454,10 @@ export class VaultKeyManager {
       let seed: Uint8Array<ArrayBuffer> | null = null;
       try {
         seed = await unwrapEd25519Seed(subtle, wrapped);
+        if (this.stateEpoch !== epoch) {
+          zeroWrappedRecord(wrapped);
+          return false;
+        }
         if (expectedPubBytes) {
           const derivedPub = await getPublicKeyAsync(seed);
           if (!constantTimeEqual(derivedPub, expectedPubBytes)) {
@@ -451,6 +470,10 @@ export class VaultKeyManager {
         return false;
       } finally {
         seed?.fill(0);
+      }
+      if (this.stateEpoch !== epoch) {
+        zeroWrappedRecord(wrapped);
+        return false;
       }
       this.replaceSigningKey({ kind: "wrapped", record: wrapped });
       return true;
@@ -465,6 +488,7 @@ export class VaultKeyManager {
     persistIndexedDB: boolean,
     expectedOwnerPubKeyB64?: string
   ): Promise<void> {
+    const epoch = ++this.stateEpoch;
     const subtle = requireSubtleCrypto();
 
     if (!passphrase) {
@@ -494,6 +518,10 @@ export class VaultKeyManager {
 
     const pkcs8 = new Uint8Array(new ArrayBuffer(ED25519_PKCS8_PREFIX.length + seed.length));
     try {
+      if (this.stateEpoch !== epoch) {
+        throw new Error(ABORTED_UNLOCK_ERROR);
+      }
+
       pkcs8.set(ED25519_PKCS8_PREFIX, 0);
       pkcs8.set(seed, ED25519_PKCS8_PREFIX.length);
 
@@ -508,6 +536,10 @@ export class VaultKeyManager {
           ["sign"]
         );
         pkcs8.fill(0);
+
+        if (this.stateEpoch !== epoch) {
+          throw new Error(ABORTED_UNLOCK_ERROR);
+        }
 
         if (expectedPubBytes) {
           const valid = await verifyNativeKeyMatchesPublicKey(
@@ -529,12 +561,23 @@ export class VaultKeyManager {
 
       if (nativeKey) {
         seed.fill(0);
-        if (persistIndexedDB) {
-          if (typeof indexedDB !== "undefined") {
-            await saveKeyToIDB(nativeKey, IDB_NAME);
+        if (this.stateEpoch !== epoch) {
+          throw new Error(ABORTED_UNLOCK_ERROR);
+        }
+        await this.enqueueIDB(async () => {
+          if (this.stateEpoch !== epoch) {
+            throw new Error(ABORTED_UNLOCK_ERROR);
           }
-        } else {
-          await clearKeyFromIDB(IDB_NAME);
+          if (persistIndexedDB) {
+            if (typeof indexedDB !== "undefined") {
+              await saveKeyToIDB(nativeKey, IDB_NAME);
+            }
+          } else {
+            await clearKeyFromIDB(IDB_NAME);
+          }
+        });
+        if (this.stateEpoch !== epoch) {
+          throw new Error(ABORTED_UNLOCK_ERROR);
         }
         this.replaceSigningKey({ kind: "native", key: nativeKey });
         return;
@@ -543,8 +586,14 @@ export class VaultKeyManager {
       // Fallback path when SubtleCrypto does not support Ed25519:
       // verify/sign with audited @noble/ed25519 and protect the 32-byte seed at rest
       // under a non-extractable AES-256-GCM CryptoKey.
+      if (this.stateEpoch !== epoch) {
+        throw new Error(ABORTED_UNLOCK_ERROR);
+      }
       if (expectedPubBytes) {
         const derivedPub = await getPublicKeyAsync(seed);
+        if (this.stateEpoch !== epoch) {
+          throw new Error(ABORTED_UNLOCK_ERROR);
+        }
         if (!constantTimeEqual(derivedPub, expectedPubBytes)) {
           throw new Error("Invalid vault passphrase");
         }
@@ -553,12 +602,23 @@ export class VaultKeyManager {
       const wrapped = await wrapEd25519Seed(subtle, seed);
       seed.fill(0);
       try {
-        if (persistIndexedDB) {
-          if (typeof indexedDB !== "undefined") {
-            await saveKeyToIDB(cloneWrappedRecord(wrapped), IDB_NAME);
+        if (this.stateEpoch !== epoch) {
+          throw new Error(ABORTED_UNLOCK_ERROR);
+        }
+        await this.enqueueIDB(async () => {
+          if (this.stateEpoch !== epoch) {
+            throw new Error(ABORTED_UNLOCK_ERROR);
           }
-        } else {
-          await clearKeyFromIDB(IDB_NAME);
+          if (persistIndexedDB) {
+            if (typeof indexedDB !== "undefined") {
+              await saveKeyToIDB(cloneWrappedRecord(wrapped), IDB_NAME);
+            }
+          } else {
+            await clearKeyFromIDB(IDB_NAME);
+          }
+        });
+        if (this.stateEpoch !== epoch) {
+          throw new Error(ABORTED_UNLOCK_ERROR);
         }
       } catch (err) {
         zeroWrappedRecord(wrapped);
@@ -572,9 +632,12 @@ export class VaultKeyManager {
   }
 
   async lock(clearPersisted = false): Promise<void> {
+    this.stateEpoch += 1;
     this.replaceSigningKey(null);
     if (clearPersisted) {
-      await clearKeyFromIDB(IDB_NAME);
+      await this.enqueueIDB(async () => {
+        await clearKeyFromIDB(IDB_NAME);
+      });
     }
   }
 
@@ -583,7 +646,9 @@ export class VaultKeyManager {
     action: string,
     payload: P
   ): Promise<SignedWriteEnvelope<P>> {
-    if (!this.signingKey) {
+    const epoch = this.stateEpoch;
+    const activeKey = this.signingKey;
+    if (!activeKey) {
       throw new Error("Vault signing key is locked");
     }
     const subtle = requireSubtleCrypto();
@@ -597,15 +662,26 @@ export class VaultKeyManager {
     };
     const msg = canonicalWriteBytes(unsigned);
     let sigBytes: Uint8Array;
-    if (this.signingKey.kind === "native") {
+    if (activeKey.kind === "native") {
       const sigBuf = await subtle.sign(
         { name: "Ed25519" },
-        this.signingKey.key,
+        activeKey.key,
         toArrayBufferView(msg)
       );
       sigBytes = new Uint8Array(sigBuf);
     } else {
-      sigBytes = await signWithWrappedKey(subtle, this.signingKey.record, msg);
+      // Snapshot iv/ciphertext synchronously so a concurrent lock() zeroing the
+      // stored record cannot corrupt the in-flight AES-GCM decrypt buffers.
+      const snapshot = cloneWrappedRecord(activeKey.record);
+      try {
+        sigBytes = await signWithWrappedKey(subtle, snapshot, msg);
+      } finally {
+        zeroWrappedRecord(snapshot);
+      }
+    }
+    if (this.stateEpoch !== epoch || this.signingKey === null) {
+      sigBytes.fill(0);
+      throw new Error("Vault signing key is locked");
     }
     return {
       ...unsigned,

@@ -871,6 +871,20 @@ describe("VaultKeyManager", () => {
         const extractableWrapVm = new VaultKeyManager();
         await expect(extractableWrapVm.tryLoadPersisted(GO_VECTOR_PUBKEY_B64)).resolves.toBe(false);
 
+        const aes128Key = await crypto.subtle.generateKey(
+          { name: "AES-GCM", length: 128 },
+          false,
+          ["encrypt", "decrypt"]
+        );
+        dbs.get("hydra_vault_v1")!.get("keys")!.set("owner_signing_key", {
+          format: "aes-gcm-wrapped-ed25519-v1",
+          wrappingKey: aes128Key,
+          iv: saved!.iv,
+          ciphertext: saved!.ciphertext,
+        });
+        const aes128WrapVm = new VaultKeyManager();
+        await expect(aes128WrapVm.tryLoadPersisted(GO_VECTOR_PUBKEY_B64)).resolves.toBe(false);
+
         dbs.get("hydra_vault_v1")!.get("keys")!.set("owner_signing_key", {
           format: "legacy-unknown-v0",
         });
@@ -1020,6 +1034,243 @@ describe("VaultKeyManager", () => {
           )
         ).rejects.toThrow(/HTTPS/i);
         expect(vm.isUnlocked()).toBe(false);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it("aborts in-flight unlockWithPassphrase(..., persistIndexedDB=true) when lock(true) runs concurrently without writing IDB or unlocking RAM", async () => {
+      const dbs = new Map<string, Map<string, Map<string, unknown>>>();
+      vi.stubGlobal("indexedDB", makeNamedFakeIDB(dbs));
+      mockUnsupportedEd25519ImportKey();
+
+      const realGenerateKey = crypto.subtle.generateKey.bind(crypto.subtle);
+      let enteredGenerateKey!: () => void;
+      const enteredPromise = new Promise<void>((resolve) => {
+        enteredGenerateKey = resolve;
+      });
+      let releaseGenerateKey!: () => void;
+      const releasePromise = new Promise<void>((resolve) => {
+        releaseGenerateKey = resolve;
+      });
+
+      vi.spyOn(crypto.subtle, "generateKey").mockImplementation((async (
+        algorithm: Parameters<SubtleCrypto["generateKey"]>[0],
+        extractable: boolean,
+        keyUsages: readonly KeyUsage[]
+      ) => {
+        enteredGenerateKey();
+        await releasePromise;
+        return realGenerateKey(algorithm, extractable, [...keyUsages]);
+      }) as typeof crypto.subtle.generateKey);
+
+      try {
+        const vm = new VaultKeyManager();
+        const unlockPromise = vm.unlockWithPassphrase(
+          GO_VECTOR_PASSPHRASE,
+          GO_VECTOR_SALT_B64,
+          true,
+          GO_VECTOR_PUBKEY_B64
+        );
+
+        await enteredPromise;
+        // Simulate logout / lock(true) arriving while unlock is mid-flight
+        const lockPromise = vm.lock(true);
+        releaseGenerateKey();
+
+        await expect(unlockPromise).rejects.toThrow(
+          "Vault unlock aborted: signing key was locked"
+        );
+        await lockPromise;
+
+        expect(vm.isUnlocked()).toBe(false);
+        expect(dbs.get("hydra_vault_v1")?.get("keys")?.has("owner_signing_key") ?? false).toBe(
+          false
+        );
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it("returns false and stays locked when tryLoadPersisted() is interrupted in-flight by lock(false)", async () => {
+      const dbs = new Map<string, Map<string, Map<string, unknown>>>();
+      vi.stubGlobal("indexedDB", makeNamedFakeIDB(dbs));
+      mockUnsupportedEd25519ImportKey();
+
+      try {
+        const seedVm = new VaultKeyManager();
+        await seedVm.unlockWithPassphrase(
+          GO_VECTOR_PASSPHRASE,
+          GO_VECTOR_SALT_B64,
+          true,
+          GO_VECTOR_PUBKEY_B64
+        );
+        expect(dbs.get("hydra_vault_v1")?.get("keys")?.has("owner_signing_key")).toBe(true);
+
+        const realDecrypt = crypto.subtle.decrypt.bind(crypto.subtle);
+        let enteredDecrypt!: () => void;
+        const enteredPromise = new Promise<void>((resolve) => {
+          enteredDecrypt = resolve;
+        });
+        let releaseDecrypt!: () => void;
+        const releasePromise = new Promise<void>((resolve) => {
+          releaseDecrypt = resolve;
+        });
+
+        vi.spyOn(crypto.subtle, "decrypt").mockImplementation((async (
+          algorithm: Parameters<SubtleCrypto["decrypt"]>[0],
+          key: CryptoKey,
+          data: BufferSource
+        ) => {
+          enteredDecrypt();
+          await releasePromise;
+          return realDecrypt(algorithm, key, data);
+        }) as typeof crypto.subtle.decrypt);
+
+        const loadVm = new VaultKeyManager();
+        const loadPromise = loadVm.tryLoadPersisted(GO_VECTOR_PUBKEY_B64);
+
+        await enteredPromise;
+        await loadVm.lock(false);
+        releaseDecrypt();
+
+        await expect(loadPromise).resolves.toBe(false);
+        expect(loadVm.isUnlocked()).toBe(false);
+        // lock(false) preserves persisted IDB record while keeping RAM locked
+        expect(dbs.get("hydra_vault_v1")?.get("keys")?.has("owner_signing_key")).toBe(true);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it("rejects in-flight signWriteEnvelope() with locked error when lock(false) runs concurrently without corrupting decrypt buffers or returning a signature", async () => {
+      mockUnsupportedEd25519ImportKey();
+      const vm = new VaultKeyManager();
+      await vm.unlockWithPassphrase(
+        GO_VECTOR_PASSPHRASE,
+        GO_VECTOR_SALT_B64,
+        false,
+        GO_VECTOR_PUBKEY_B64
+      );
+
+      const realDecrypt = crypto.subtle.decrypt.bind(crypto.subtle);
+      let enteredDecrypt!: () => void;
+      const enteredPromise = new Promise<void>((resolve) => {
+        enteredDecrypt = resolve;
+      });
+      let releaseDecrypt!: () => void;
+      const releasePromise = new Promise<void>((resolve) => {
+        releaseDecrypt = resolve;
+      });
+      let decryptSucceeded = false;
+
+      vi.spyOn(crypto.subtle, "decrypt").mockImplementation((async (
+        algorithm: Parameters<SubtleCrypto["decrypt"]>[0],
+        key: CryptoKey,
+        data: BufferSource
+      ) => {
+        enteredDecrypt();
+        await releasePromise;
+        const out = await realDecrypt(algorithm, key, data);
+        decryptSucceeded = true;
+        return out;
+      }) as typeof crypto.subtle.decrypt);
+
+      const signPromise = vm.signWriteEnvelope("m-01", "send_prompt", { text: "race-check" });
+
+      await enteredPromise;
+      await vm.lock(false);
+      releaseDecrypt();
+
+      await expect(signPromise).rejects.toThrow("Vault signing key is locked");
+      // Snapshot isolated the decrypt buffers from lock()'s zeroWrappedRecord(), and post-sign epoch fence rejected delivery
+      expect(decryptSucceeded).toBe(true);
+      expect(vm.isUnlocked()).toBe(false);
+    });
+
+    it("serializes IDB put/delete so lock(true) arriving mid-put still leaves IDB empty and Vault locked", async () => {
+      const dbs = new Map<string, Map<string, Map<string, unknown>>>();
+      const baseIdb = makeNamedFakeIDB(dbs);
+      let enteredPut!: () => void;
+      const enteredPutPromise = new Promise<void>((resolve) => {
+        enteredPut = resolve;
+      });
+      let releasePut!: () => void;
+      const releasePutPromise = new Promise<void>((resolve) => {
+        releasePut = resolve;
+      });
+
+      const gatedIdb = {
+        ...baseIdb,
+        open(name: string, version?: number) {
+          const req = baseIdb.open(name, version) as unknown as {
+            result: { transaction: (store: string, mode: string) => { objectStore: () => { put: (v: unknown, k: string) => void; get: (k: string) => unknown; delete: (k: string) => void }; oncomplete?: () => void } };
+            onsuccess?: () => void;
+            onupgradeneeded?: () => void;
+          };
+          const origSetSuccess = Object.getOwnPropertyDescriptor(req, "onsuccess");
+          void origSetSuccess;
+          const wrapDb = () => {
+            const db = req.result;
+            const origTx = db.transaction.bind(db);
+            db.transaction = (store: string, mode: string) => {
+              const tx = origTx(store, mode);
+              const origOs = tx.objectStore.bind(tx);
+              tx.objectStore = () => {
+                const os = origOs();
+                const origPut = os.put.bind(os);
+                os.put = (value: unknown, key: string) => {
+                  enteredPut();
+                  void releasePutPromise.then(() => {
+                    origPut(value, key);
+                  });
+                };
+                return os;
+              };
+              return tx;
+            };
+          };
+          const origOnSuccessSetter = (fn: (() => void) | undefined) => {
+            if (!fn) return;
+            Object.defineProperty(req, "onsuccess", {
+              configurable: true,
+              value: () => {
+                wrapDb();
+                fn();
+              },
+            });
+          };
+          Object.defineProperty(req, "onsuccess", {
+            configurable: true,
+            set: origOnSuccessSetter,
+          });
+          return req;
+        },
+      } as unknown as IDBFactory;
+
+      vi.stubGlobal("indexedDB", gatedIdb);
+      mockUnsupportedEd25519ImportKey();
+      try {
+        const vm = new VaultKeyManager();
+        const unlockPromise = vm.unlockWithPassphrase(
+          GO_VECTOR_PASSPHRASE,
+          GO_VECTOR_SALT_B64,
+          true,
+          GO_VECTOR_PUBKEY_B64
+        );
+        await enteredPutPromise;
+        // lock(true) arrives while saveKeyToIDB's put is already executing!
+        const lockPromise = vm.lock(true);
+        releasePut();
+
+        await expect(unlockPromise).rejects.toThrow(
+          "Vault unlock aborted: signing key was locked"
+        );
+        await lockPromise;
+        expect(vm.isUnlocked()).toBe(false);
+        expect(dbs.get("hydra_vault_v1")?.get("keys")?.has("owner_signing_key") ?? false).toBe(
+          false
+        );
       } finally {
         vi.unstubAllGlobals();
       }

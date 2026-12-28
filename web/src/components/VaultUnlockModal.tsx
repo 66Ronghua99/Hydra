@@ -25,7 +25,7 @@ export function VaultUnlockModal({
   const [remember, setRemember] = useState(true);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
-  const webCryptoUnavailable = typeof globalThis.crypto?.subtle === "undefined";
+  const webCryptoUnavailable = !globalThis.crypto?.subtle;
   const displayErr = err || (webCryptoUnavailable ? t("vault.webCryptoUnavailable") : "");
 
   useEffect(() => {
