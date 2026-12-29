@@ -4,6 +4,8 @@ import {
   EventCoworkerRosterUpdated,
   EventWorkroomMemberStatus,
   EventWorkroomMessage,
+  EventWorkroomMessageDeleted,
+  EventWorkroomMessageUpdated,
   EventWorkroomSchedulesUpdated,
   EventWorkroomUpdated,
   type CoworkerDraftJob,
@@ -16,7 +18,9 @@ import {
   type WireFrame,
   type WorkroomMemberStatusEvent,
   type WorkroomMessage,
+  type WorkroomMessageDeletedEvent,
   type WorkroomMessageEvent,
+  type WorkroomMessageUpdatedEvent,
   type WorkroomSchedule,
   type WorkroomSchedulesUpdatedEvent,
   type WorkroomSummary,
@@ -29,6 +33,9 @@ import {
   markRoomMessageSeen,
   mergeWorkroomInList,
   mergeWorkroomSummary,
+  removeWorkroomMessage,
+  replaceWorkroomMessage,
+  unmarkRoomMessageSeen,
 } from "../lib/workroomState.js";
 import { workroomCache } from "../cache/workroomCache.js";
 import { upsertDraftJobInList } from "./coworkersDataHelpers.js";
@@ -144,6 +151,39 @@ export function dispatchCoworkersEventFrame(
     handlers.setWorkrooms((prev) =>
       applyWorkroomMessageToList(prev, payload.room_id, payload.message, isNewMessage)
     );
+    return true;
+  }
+
+  if (frame.action === EventWorkroomMessageUpdated) {
+    const payload = frame.payload as WorkroomMessageUpdatedEvent | undefined;
+    if (!payload?.message || !payload.room_id) return false;
+    workroomCache.applyWorkroomMessageUpdatedEvent(
+      activeMachineId,
+      payload.room_id,
+      payload.message
+    );
+    if (handlers.getSelectedWorkroomId() === payload.room_id) {
+      handlers.setMessages((prev) => replaceWorkroomMessage(prev, payload.message));
+    }
+    return true;
+  }
+
+  if (frame.action === EventWorkroomMessageDeleted) {
+    const payload = frame.payload as WorkroomMessageDeletedEvent | undefined;
+    if (!payload?.room_id || !payload.message_id) return false;
+    unmarkRoomMessageSeen(
+      handlers.seenMessageIdsByRoom,
+      payload.room_id,
+      payload.message_id
+    );
+    workroomCache.applyWorkroomMessageDeletedEvent(
+      activeMachineId,
+      payload.room_id,
+      payload.message_id
+    );
+    if (handlers.getSelectedWorkroomId() === payload.room_id) {
+      handlers.setMessages((prev) => removeWorkroomMessage(prev, payload.message_id));
+    }
     return true;
   }
 

@@ -11,12 +11,14 @@ import {
   FolderOpen,
   Image as ImageIcon,
   Network,
+  Pencil,
   Play,
   RefreshCw,
   Star,
   UserMinus,
   UserPlus,
   Users,
+  X,
 } from "lucide-react";
 import {
   extractMessageFileReferences,
@@ -44,6 +46,7 @@ import {
   formatRosterEventCopy,
   isRosterSystemNoticeMessage,
 } from "./workGroupHelpers.js";
+import { isEditableQueuedWorkroomMessage } from "./workroomQueuedMessages.js";
 import type { Locale, TranslateFn } from "../../i18n/index.js";
 
 const NOOP_OPEN_FILE_LINK = (_link: ParsedFileLink, _preferredWorkspaceId?: string) => {};
@@ -224,6 +227,7 @@ export interface RoomFeedMessageCardProps {
   workroom: WorkroomSummary;
   primaryPath: string;
   isArchived: boolean;
+  writesDisabled?: boolean;
   expanded: boolean;
   cycleNumber?: number;
   referencedMsg?: WorkroomMessage;
@@ -232,6 +236,8 @@ export interface RoomFeedMessageCardProps {
   t: TranslateFn;
   onToggleRefreshMarker: (msgId: number) => void;
   onQuoteForward: (msg: WorkroomMessage) => void;
+  onEditQueuedMessage?: (msg: WorkroomMessage) => void;
+  onWithdrawQueuedMessage?: (msg: WorkroomMessage) => void;
   onJumpToRef?: (refMsgId: number) => void;
   onOpenFileLink?: (link: ParsedFileLink, preferredWorkspaceId?: string) => void;
   registerMessageNode: (msgId: number, node: HTMLElement | null) => void;
@@ -242,6 +248,7 @@ function RoomFeedMessageCardInner({
   workroom,
   primaryPath,
   isArchived,
+  writesDisabled = false,
   expanded,
   cycleNumber,
   referencedMsg,
@@ -250,6 +257,8 @@ function RoomFeedMessageCardInner({
   t,
   onToggleRefreshMarker,
   onQuoteForward,
+  onEditQueuedMessage,
+  onWithdrawQueuedMessage,
   onJumpToRef,
   onOpenFileLink,
   registerMessageNode,
@@ -406,6 +415,8 @@ function RoomFeedMessageCardInner({
   const senderToken = getCoworkerColorToken(sender.color, msg.sender_id);
   const kindBadge = kindBadgeLabel(msg.kind, locale);
   const deliveryStatus = getMessageDeliveryStatus(msg, workroom, locale);
+  const canModifyQueued =
+    !isArchived && !writesDisabled && isEditableQueuedWorkroomMessage(msg, workroom);
   const isOwner = msg.sender_type === "owner";
   const isSchedule = msg.sender_type === "schedule";
   const isToOwner = isMessageAddressedToOwner(msg);
@@ -550,11 +561,45 @@ function RoomFeedMessageCardInner({
           )}
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 shrink-0">
           <span className="font-mono text-[10px] text-fg-faint">#{msg.id}</span>
           <span className="text-[10.5px] text-fg-muted">
             {formatRelativeTime(msg.created_at, Date.now(), locale)}
           </span>
+          {Boolean(msg.meta?.edited_at) && (
+            <span
+              data-testid={`msg-edited-badge-${msg.id}`}
+              className="text-[10px] text-fg-muted"
+            >
+              ({t("feed.editedBadge")})
+            </span>
+          )}
+          {canModifyQueued && onEditQueuedMessage && (
+            <button
+              type="button"
+              data-testid={`msg-card-edit-${msg.id}`}
+              onClick={() => onEditQueuedMessage(msg)}
+              aria-label={t("feed.queuedDock.editAria", { id: msg.id })}
+              title={t("feed.queuedDock.edit")}
+              className="inline-flex items-center gap-0.5 rounded-md border border-line-subtle bg-canvas hover:bg-hover px-1.5 py-0.5 text-[10.5px] text-fg-muted hover:text-fg transition"
+            >
+              <Pencil className="h-2.5 w-2.5" />
+              <span className="hidden sm:inline">{t("feed.queuedDock.edit")}</span>
+            </button>
+          )}
+          {canModifyQueued && onWithdrawQueuedMessage && (
+            <button
+              type="button"
+              data-testid={`msg-card-withdraw-${msg.id}`}
+              onClick={() => onWithdrawQueuedMessage(msg)}
+              aria-label={t("feed.queuedDock.withdrawAria", { id: msg.id })}
+              title={t("feed.queuedDock.withdraw")}
+              className="inline-flex items-center gap-0.5 rounded-md border border-line-subtle bg-canvas hover:bg-danger-subtle hover:border-danger-line hover:text-danger px-1.5 py-0.5 text-[10.5px] text-fg-muted transition"
+            >
+              <X className="h-2.5 w-2.5" />
+              <span className="hidden sm:inline">{t("feed.queuedDock.withdraw")}</span>
+            </button>
+          )}
           {!isArchived && (
             <button
               type="button"

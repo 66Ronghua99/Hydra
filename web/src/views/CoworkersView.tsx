@@ -242,6 +242,8 @@ function CoworkersViewInner({
     handleCollapseHistory,
     handleWorkroomUpdated,
     handleMessagePosted,
+    handleMessageUpdated,
+    handleMessageDeleted,
     handleWorkroomCreated,
     selectWorkroom,
   } = useCoworkersData({
@@ -684,6 +686,8 @@ function CoworkersViewInner({
           onRunLifecycleAction: runRoomLifecycleAction,
           onWorkroomUpdated: handleWorkroomUpdated,
           onMessagePosted: handleMessagePosted,
+          onMessageUpdated: handleMessageUpdated,
+          onMessageDeleted: handleMessageDeleted,
           onRoomActionErr: setRoomActionErr,
           onReloadWorkroom: () => {
             if (selectedWorkroomId) void loadWorkroomDetail(selectedWorkroomId);

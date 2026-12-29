@@ -5,10 +5,12 @@ import {
   ActionArchiveWorkroom,
   ActionResumeWorkroom,
   ActionUnarchiveWorkroom,
+  type EditWorkroomMessageResponse,
   type HydraClient,
   type ParsedFileLink,
   type PostWorkroomMessageResponse,
   type VaultKeyManager,
+  type WithdrawWorkroomMessageResponse,
   type WorkroomActionResponse,
   type WorkroomMessage,
   type WorkroomSummary,
@@ -46,6 +48,8 @@ export interface RoomFeedPanelProps {
   onLoadMore?: () => void;
   onCollapseHistory?: () => void;
   onMessagePosted?: (resp: PostWorkroomMessageResponse) => void;
+  onMessageUpdated?: (resp: EditWorkroomMessageResponse) => void;
+  onMessageDeleted?: (resp: WithdrawWorkroomMessageResponse) => void;
   onWorkroomUpdated?: (room: WorkroomSummary) => void;
   onOpenGroupSync?: (groupId: string, groupName: string) => void;
   onOpenFileLink?: (link: ParsedFileLink, preferredWorkspaceId?: string) => void;
@@ -67,6 +71,8 @@ function RoomFeedPanelInner({
   onLoadMore,
   onCollapseHistory,
   onMessagePosted,
+  onMessageUpdated,
+  onMessageDeleted,
   onWorkroomUpdated,
   onOpenGroupSync,
   onOpenFileLink,
@@ -86,6 +92,8 @@ function RoomFeedPanelInner({
   activeRoomIdRef.current = workroom.id;
   const unmountedRef = useRef<boolean>(false);
   const quoteHandlerRef = useRef<((msg: WorkroomMessage) => void) | null>(null);
+  const editQueuedHandlerRef = useRef<((msg: WorkroomMessage) => void) | null>(null);
+  const withdrawQueuedHandlerRef = useRef<((msg: WorkroomMessage) => void) | null>(null);
   const pendingJumpRefIdRef = useRef<number | null>(null);
   const refNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -243,6 +251,14 @@ function RoomFeedPanelInner({
     quoteHandlerRef.current?.(msg);
   }, []);
 
+  const handleEditQueuedMessage = useCallback((msg: WorkroomMessage) => {
+    editQueuedHandlerRef.current?.(msg);
+  }, []);
+
+  const handleWithdrawQueuedMessage = useCallback((msg: WorkroomMessage) => {
+    withdrawQueuedHandlerRef.current?.(msg);
+  }, []);
+
   const handleDismissBannerError = useCallback(() => setBannerError(""), []);
 
   const handleBannerAction = useCallback(
@@ -303,6 +319,7 @@ function RoomFeedPanelInner({
       workroom={workroom}
       primaryPath={primaryPath}
       isArchived={isArchived}
+      writesDisabled={writesDisabled}
       expanded={Boolean(expandedRefreshes[msg.id])}
       cycleNumber={cycleNumberByMarkerId.get(msg.id)}
       referencedMsg={
@@ -315,6 +332,8 @@ function RoomFeedPanelInner({
       t={t}
       onToggleRefreshMarker={toggleRefreshMarker}
       onQuoteForward={handleQuoteForward}
+      onEditQueuedMessage={handleEditQueuedMessage}
+      onWithdrawQueuedMessage={handleWithdrawQueuedMessage}
       onJumpToRef={handleJumpToRef}
       onOpenFileLink={onOpenFileLink}
       registerMessageNode={registerMessageNode}
@@ -594,6 +613,7 @@ function RoomFeedPanelInner({
         vault={vault}
         machineId={machineId}
         workroom={workroom}
+        messages={messages}
         primaryPath={primaryPath}
         isArchived={isArchived}
         writesDisabled={writesDisabled}
@@ -601,9 +621,13 @@ function RoomFeedPanelInner({
         t={t}
         markPendingOwnSendScroll={markPendingOwnSendScroll}
         onMessagePosted={onMessagePosted}
+        onMessageUpdated={onMessageUpdated}
+        onMessageDeleted={onMessageDeleted}
         onWorkroomUpdated={onWorkroomUpdated}
         onRequestUnlock={onRequestUnlock}
         quoteHandlerRef={quoteHandlerRef}
+        editQueuedHandlerRef={editQueuedHandlerRef}
+        withdrawQueuedHandlerRef={withdrawQueuedHandlerRef}
       />
     </div>
   );

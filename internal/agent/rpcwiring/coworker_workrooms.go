@@ -80,6 +80,34 @@ func (d *Dispatcher) registerCoworkerWorkroomHandlers(tc *client.TunnelClient) {
 		return resp, nil
 	})
 
+	registerCoworkerWrite(d, tc, protocol.ActionEditWorkroomMessage, 0, func(ctx context.Context, cw CoworkerService, env protocol.SignedWriteEnvelope, req protocol.EditWorkroomMessageRequest) (*protocol.EditWorkroomMessageResponse, *protocol.RPCError) {
+		req.RoomID = strings.TrimSpace(req.RoomID)
+		if req.RoomID == "" || req.MessageID <= 0 {
+			return nil, d.auditedBadRequest(env.Action, "missing_required_fields", "room_id and message_id are required")
+		}
+		auditPrefix := fmt.Sprintf("room_id=%s msg_id=%d", req.RoomID, req.MessageID)
+		resp, err := cw.EditWorkroomMessage(ctx, req)
+		if err != nil {
+			return nil, d.coworkerWriteError(env.Action, auditPrefix, err)
+		}
+		d.guard.RecordAudit(env.Action, "ok", auditPrefix)
+		return resp, nil
+	})
+
+	registerCoworkerWrite(d, tc, protocol.ActionWithdrawWorkroomMessage, 0, func(ctx context.Context, cw CoworkerService, env protocol.SignedWriteEnvelope, req protocol.WithdrawWorkroomMessageRequest) (*protocol.WithdrawWorkroomMessageResponse, *protocol.RPCError) {
+		req.RoomID = strings.TrimSpace(req.RoomID)
+		if req.RoomID == "" || req.MessageID <= 0 {
+			return nil, d.auditedBadRequest(env.Action, "missing_required_fields", "room_id and message_id are required")
+		}
+		auditPrefix := fmt.Sprintf("room_id=%s msg_id=%d", req.RoomID, req.MessageID)
+		resp, err := cw.WithdrawWorkroomMessage(ctx, req)
+		if err != nil {
+			return nil, d.coworkerWriteError(env.Action, auditPrefix, err)
+		}
+		d.guard.RecordAudit(env.Action, "ok", auditPrefix)
+		return resp, nil
+	})
+
 	registerCoworkerWrite(d, tc, protocol.ActionPauseWorkroom, 0, func(ctx context.Context, cw CoworkerService, env protocol.SignedWriteEnvelope, req protocol.PauseWorkroomRequest) (*protocol.PauseWorkroomResponse, *protocol.RPCError) {
 		req.RoomID = strings.TrimSpace(req.RoomID)
 		if req.RoomID == "" {

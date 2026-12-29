@@ -203,6 +203,48 @@ func (m *Manager) releaseEphemeralImagesForMember(roomID, coworkerID string) {
 	}
 }
 
+func (m *Manager) deleteEphemeralImagesForMessage(msgID int64) {
+	if msgID <= 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	entry, ok := m.ephemeralImages[msgID]
+	if !ok {
+		return
+	}
+	m.ephemeralImageTotalBytes -= entry.totalBytes
+	if m.ephemeralImageTotalBytes < 0 {
+		m.ephemeralImageTotalBytes = 0
+	}
+	delete(m.ephemeralImages, msgID)
+}
+
+func (m *Manager) updateEphemeralImageTargets(msgID int64, targets []string) {
+	if msgID <= 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	entry, ok := m.ephemeralImages[msgID]
+	if !ok {
+		return
+	}
+	if len(targets) == 0 {
+		m.ephemeralImageTotalBytes -= entry.totalBytes
+		if m.ephemeralImageTotalBytes < 0 {
+			m.ephemeralImageTotalBytes = 0
+		}
+		delete(m.ephemeralImages, msgID)
+		return
+	}
+	nextPending := make(map[string]struct{}, len(targets))
+	for _, t := range targets {
+		nextPending[t] = struct{}{}
+	}
+	entry.pendingTargets = nextPending
+}
+
 func (m *Manager) clearEphemeralImagesForRoom(roomID string) {
 	if strings.TrimSpace(roomID) == "" {
 		return

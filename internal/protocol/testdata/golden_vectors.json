@@ -737,6 +737,14 @@
         "value": "post_workroom_message"
       },
       {
+        "name": "ActionEditWorkroomMessage",
+        "value": "edit_workroom_message"
+      },
+      {
+        "name": "ActionWithdrawWorkroomMessage",
+        "value": "withdraw_workroom_message"
+      },
+      {
         "name": "ActionPauseWorkroom",
         "value": "pause_workroom"
       },
@@ -1163,6 +1171,14 @@
       {
         "name": "EventWorkroomMessage",
         "value": "workroom.message"
+      },
+      {
+        "name": "EventWorkroomMessageUpdated",
+        "value": "workroom.message_updated"
+      },
+      {
+        "name": "EventWorkroomMessageDeleted",
+        "value": "workroom.message_deleted"
       },
       {
         "name": "EventWorkroomMemberStatus",

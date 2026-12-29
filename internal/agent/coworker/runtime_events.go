@@ -113,6 +113,7 @@ func (m *Manager) handleTurnFinishedInternal(key runtime.SessionKey, turnErr err
 		if !st.aborting {
 			st.inFlight = false
 			st.turnDispatched = false
+			st.claimedMsgIDs = nil
 			releasedSlot = true
 		}
 		m.mu.Unlock()

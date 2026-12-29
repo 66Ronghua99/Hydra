@@ -185,29 +185,49 @@ func (m *Manager) SendFromCoworker(ctx context.Context, roomID, coworkerID strin
 // InboxForCoworker returns unread addressed messages for a coworker and atomically
 // advances last_read_msg_id when peek is false.
 func (m *Manager) InboxForCoworker(roomID, coworkerID string, peek bool, limit int) (InboxResult, error) {
+	if !peek {
+		m.mailboxMu.Lock()
+	}
 	room, err := m.store.GetWorkroom(roomID)
 	if err != nil {
+		if !peek {
+			m.mailboxMu.Unlock()
+		}
 		return InboxResult{}, err
 	}
 	member, err := m.store.GetWorkroomMember(roomID, coworkerID)
 	if err != nil {
+		if !peek {
+			m.mailboxMu.Unlock()
+		}
 		return InboxResult{}, err
 	}
 	unread, err := m.unreadAddressedMessages(room, coworkerID, limit)
 	if err != nil {
+		if !peek {
+			m.mailboxMu.Unlock()
+		}
 		return InboxResult{}, err
 	}
 	lastRead := member.LastReadMsgID
+	var updatedMember *protocol.WorkroomMember
 	if !peek && len(unread) > 0 {
-		advanced, err := m.store.AdvanceMemberWatermark(roomID, coworkerID, unread[len(unread)-1].ID)
-		if err != nil {
-			return InboxResult{}, err
+		advanced, advErr := m.store.AdvanceMemberWatermark(roomID, coworkerID, unread[len(unread)-1].ID)
+		if advErr != nil {
+			m.mailboxMu.Unlock()
+			return InboxResult{}, advErr
 		}
 		lastRead = advanced
 		m.releaseEphemeralImagesForTarget(unread, coworkerID)
-		if updatedMember, gerr := m.store.GetWorkroomMember(roomID, coworkerID); gerr == nil {
-			m.emitMemberStatus(roomID, updatedMember)
+		if refreshed, gerr := m.store.GetWorkroomMember(roomID, coworkerID); gerr == nil {
+			updatedMember = &refreshed
 		}
+	}
+	if !peek {
+		m.mailboxMu.Unlock()
+	}
+	if updatedMember != nil {
+		m.emitMemberStatus(roomID, *updatedMember)
 	}
 	return InboxResult{
 		Messages:      unread,

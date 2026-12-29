@@ -527,6 +527,29 @@ func (s *stubCoworkerService) PostWorkroomMessage(_ context.Context, req protoco
 	}, nil
 }
 
+func (s *stubCoworkerService) EditWorkroomMessage(_ context.Context, req protocol.EditWorkroomMessageRequest) (*protocol.EditWorkroomMessageResponse, error) {
+	s.record("edit_workroom_message")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.EditWorkroomMessageResponse{
+		OK:      true,
+		Message: protocol.WorkroomMessage{ID: req.MessageID, RoomID: req.RoomID, BodyMD: req.BodyMD},
+	}, nil
+}
+
+func (s *stubCoworkerService) WithdrawWorkroomMessage(_ context.Context, req protocol.WithdrawWorkroomMessageRequest) (*protocol.WithdrawWorkroomMessageResponse, error) {
+	s.record("withdraw_workroom_message")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.WithdrawWorkroomMessageResponse{
+		OK:        true,
+		RoomID:    req.RoomID,
+		MessageID: req.MessageID,
+	}, nil
+}
+
 func (s *stubCoworkerService) PauseWorkroom(_ context.Context, req protocol.PauseWorkroomRequest) (*protocol.PauseWorkroomResponse, error) {
 	s.record("pause_workroom")
 	if s.errOverride != nil {
@@ -795,6 +818,8 @@ func TestCoworkerRPC_All4ReadAnd16SignedWrites(t *testing.T) {
 		}},
 		{protocol.ActionUpdateWorkroom, protocol.UpdateWorkroomRequest{RoomID: "rm-1", Title: &title}},
 		{protocol.ActionPostWorkroomMessage, protocol.PostWorkroomMessageRequest{RoomID: "rm-1", BodyMD: "Hello team"}},
+		{protocol.ActionEditWorkroomMessage, protocol.EditWorkroomMessageRequest{RoomID: "rm-1", MessageID: 5, BodyMD: "Updated hello"}},
+		{protocol.ActionWithdrawWorkroomMessage, protocol.WithdrawWorkroomMessageRequest{RoomID: "rm-1", MessageID: 5}},
 		{protocol.ActionPauseWorkroom, protocol.PauseWorkroomRequest{RoomID: "rm-1"}},
 		{protocol.ActionResumeWorkroom, protocol.ResumeWorkroomRequest{RoomID: "rm-1"}},
 		{protocol.ActionAcknowledgeWorkroom, protocol.AcknowledgeWorkroomRequest{RoomID: "rm-1"}},
@@ -836,8 +861,8 @@ func TestCoworkerRPC_All4ReadAnd16SignedWrites(t *testing.T) {
 		{protocol.ActionUpdateWorkroomOrg, protocol.UpdateWorkroomOrgRequest{RoomID: "rm-1", Charter: &title, NotifyLeadDoubleCheck: true}},
 	}
 
-	if len(writeCases) != 40 {
-		t.Fatalf("expected 40 write actions, got %d", len(writeCases))
+	if len(writeCases) != 42 {
+		t.Fatalf("expected 42 write actions, got %d", len(writeCases))
 	}
 
 	for i, wc := range writeCases {
@@ -1797,5 +1822,47 @@ func TestCoworkerRPCEffortAndRuntimeGuards(t *testing.T) {
 	})
 	if _, rpcErr := tc.dispatch(ctx, protocol.ActionAIDraftCoworker, okDraftEffort); rpcErr != nil {
 		t.Fatalf("ai_draft_coworker(minimal effort) unexpected error: %+v", rpcErr)
+	}
+}
+
+func TestCoworkerRPC_EditAndWithdrawMessageValidationAndConflict(t *testing.T) {
+	tc, ownerPriv, _ := newCoworkerAuditTestTunnel(t)
+	stub := &stubCoworkerService{}
+	tc.SetCoworker(stub)
+	ctx := context.Background()
+
+	// Missing room_id or non-positive message_id rejected as ERR_BAD_REQUEST.
+	badEdit := signCoworkerRPC(t, ownerPriv, "m1", protocol.ActionEditWorkroomMessage, 301, protocol.EditWorkroomMessageRequest{
+		RoomID:    "rm-1",
+		MessageID: 0,
+		BodyMD:    "updated",
+	})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionEditWorkroomMessage, badEdit); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("edit_workroom_message(msg_id=0) = %+v, want ERR_BAD_REQUEST", rpcErr)
+	}
+	badWithdraw := signCoworkerRPC(t, ownerPriv, "m1", protocol.ActionWithdrawWorkroomMessage, 302, protocol.WithdrawWorkroomMessageRequest{
+		RoomID:    "",
+		MessageID: 9,
+	})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionWithdrawWorkroomMessage, badWithdraw); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("withdraw_workroom_message(empty room_id) = %+v, want ERR_BAD_REQUEST", rpcErr)
+	}
+
+	// ErrAlreadyDelivered maps cleanly to ERR_CONFLICT.
+	stub.errOverride = fmt.Errorf("%w: message #9 already delivered", coworker.ErrAlreadyDelivered)
+	conflictEdit := signCoworkerRPC(t, ownerPriv, "m1", protocol.ActionEditWorkroomMessage, 303, protocol.EditWorkroomMessageRequest{
+		RoomID:    "rm-1",
+		MessageID: 9,
+		BodyMD:    "too late",
+	})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionEditWorkroomMessage, conflictEdit); rpcErr == nil || rpcErr.Code != protocol.ErrConflict {
+		t.Fatalf("edit_workroom_message(already delivered) = %+v, want ERR_CONFLICT", rpcErr)
+	}
+	conflictWithdraw := signCoworkerRPC(t, ownerPriv, "m1", protocol.ActionWithdrawWorkroomMessage, 304, protocol.WithdrawWorkroomMessageRequest{
+		RoomID:    "rm-1",
+		MessageID: 9,
+	})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionWithdrawWorkroomMessage, conflictWithdraw); rpcErr == nil || rpcErr.Code != protocol.ErrConflict {
+		t.Fatalf("withdraw_workroom_message(already delivered) = %+v, want ERR_CONFLICT", rpcErr)
 	}
 }
