@@ -10,16 +10,16 @@ Deploy Hydra Hub on any Linux VPS with a domain pointed at it. `scripts/install-
 
 ```bash
 # Automatic Caddy HTTPS/WSS setup:
-curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/dev/scripts/install-hub.sh | bash -s -- --domain hub.example.com
+curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install-hub.sh | bash -s -- --domain hub.example.com
 
 # Dev channel without Caddy (e.g., behind your own HTTPS reverse proxy):
-curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/dev/scripts/install-hub.sh | bash -s -- --channel dev --no-caddy
+curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install-hub.sh | bash -s -- --channel dev --no-caddy
 ```
 
 Save the printed **TOTP Secret**, **Owner Public Key Fingerprint**, and **8 Recovery Codes**, then open `https://hub.example.com` and enroll dev machines with:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/dev/scripts/install.sh | bash -s -- \
+curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install.sh | bash -s -- \
   --role worker --hub https://hub.example.com
 ```
 

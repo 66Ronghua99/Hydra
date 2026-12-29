@@ -36,7 +36,7 @@ First generate a one-time **Pairing Token** in your Hub Web UI (**Settings → M
 Then run on the shared Linux server:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/dev/scripts/install.sh | bash -s -- --role worker --rootless
+curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install.sh | bash -s -- --role worker --rootless
 ```
 
 *(Pass `--channel dev` to pin the `dev-latest` pre-release channel explicitly.)*

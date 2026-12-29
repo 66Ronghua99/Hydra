@@ -13,7 +13,7 @@ Every **Hydra Companion** installer is self-contained with all required binaries
 
 ### Download & Install
 Download the installer for your platform from [GitHub Releases](https://github.com/66Ronghua99/Hydra/releases):
-- **macOS (Apple Silicon)**: [`hydra-companion-darwin-arm64.dmg`](https://github.com/66Ronghua99/Hydra/releases/download/dev-latest/hydra-companion-darwin-arm64.dmg)
+- **macOS (Apple Silicon)**: [`hydra-companion-darwin-arm64.dmg`](https://github.com/66Ronghua99/Hydra/releases/latest/download/hydra-companion-darwin-arm64.dmg)
   - Open the DMG and drag **Hydra Companion.app** into `/Applications`.
   - Official releases built with Apple Developer ID signing and notarization open directly under Gatekeeper. If you are running an unsigned local or fork build, clear the browser quarantine flag first:
     ```bash
@@ -22,10 +22,10 @@ Download the installer for your platform from [GitHub Releases](https://github.c
     *(Alternatively, run `xattr -cr ~/Downloads/hydra-companion-darwin-arm64.dmg` before opening the DMG, or allow it via **System Settings → Privacy & Security → Open Anyway**.)*
   - Once launched, **Hydra Companion** lives in your **top menu bar tray**—click the Hydra tray icon anytime to reopen or hide the window.
   - *(Subsequent upgrades via the built-in self-updater replace the `.app` locally without quarantine flags.)*
-- **Windows (x64)**: [`hydra-windows-amd64-setup.exe`](https://github.com/66Ronghua99/Hydra/releases/download/dev-latest/hydra-windows-amd64-setup.exe)
+- **Windows (x64)**: [`hydra-windows-amd64-setup.exe`](https://github.com/66Ronghua99/Hydra/releases/latest/download/hydra-windows-amd64-setup.exe)
   - Runs as a single current-user installer with no admin/UAC prompt required.
   - Because open-source builds are not EV code-signed, Windows SmartScreen may show *"Windows protected your PC"*—click **More info → Run anyway** (you can verify the installer's SHA-256 against `hydra-companion-checksums.txt` first).
-- **Linux (x64)**: [`hydra-companion-linux-amd64.deb`](https://github.com/66Ronghua99/Hydra/releases/download/dev-latest/hydra-companion-linux-amd64.deb)
+- **Linux (x64)**: [`hydra-companion-linux-amd64.deb`](https://github.com/66Ronghua99/Hydra/releases/latest/download/hydra-companion-linux-amd64.deb)
   - Install via `sudo dpkg -i ~/Downloads/hydra-companion-linux-amd64.deb` (or your desktop software installer). If `dpkg` reports missing dependencies, run `sudo apt-get install -f`.
 
 If the app still won't open on first launch, see [Troubleshooting: App Won't Open After Installing](#troubleshooting-app-wont-open-after-installing).
@@ -69,10 +69,10 @@ You can switch back to **Local Standalone** anytime from the Companion dashboard
 
 ```bash
 # Interactive setup wizard (choose Hub, Worker, or Rootless Shared Linux):
-curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/dev/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install.sh | bash
 
 # Dedicated Hub + also enroll this same machine as a local Worker:
-curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/dev/scripts/install.sh | bash -s -- --role hub --with-worker
+curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install.sh | bash -s -- --role hub --with-worker
 ```
 
 By default `--channel auto` selects the latest stable release and falls back to `dev-latest` when no stable release is published yet (`--channel release` or `--channel dev` pins explicitly). Optional flags: `--https-port <port>`, `--addr <host:port>`, `--allowed-tailscale-users <csv>`.
@@ -89,7 +89,7 @@ By default `--channel auto` selects the latest stable release and falls back to 
 
 ### CLI Worker Installer (macOS & Linux)
 ```bash
-curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/dev/scripts/install.sh | bash -s -- --role worker
+curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install.sh | bash -s -- --role worker
 ```
 
 For shared multi-user Linux servers without `sudo`, follow [Shared Linux Servers](shared-linux.md).
@@ -128,11 +128,11 @@ Both `scripts/install.sh` and **Hydra Companion** support optional proxy and HTT
 
 ```bash
 # Download via proxy:
-curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/dev/scripts/install.sh | bash -s -- \
+curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install.sh | bash -s -- \
   --role worker --proxy http://127.0.0.1:7890
 
 # Download via an HTTPS GitHub mirror:
-curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/dev/scripts/install.sh | bash -s -- \
+curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install.sh | bash -s -- \
   --role worker --mirror https://your-https-mirror.example.com
 ```
 
