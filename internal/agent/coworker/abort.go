@@ -147,6 +147,7 @@ func (m *Manager) abortMemberInternal(ctx context.Context, roomID, coworkerID st
 		cur.aborted = false
 		cur.inFlight = false
 		cur.turnDispatched = false
+		cur.claimedMsgIDs = nil
 		cur.nudgeAttempted = false
 		cur.explicitIdle = false
 	}

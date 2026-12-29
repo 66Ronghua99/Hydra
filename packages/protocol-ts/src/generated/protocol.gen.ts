@@ -246,6 +246,90 @@ export interface CLILoginUpdatedEvent {
 }
 
 //////////
+// source: coworker_message_ops_types.go
+
+/**
+ * Workroom queued message control signed write actions
+ */
+export const ActionEditWorkroomMessage = "edit_workroom_message";
+export const ActionWithdrawWorkroomMessage = "withdraw_workroom_message";
+/**
+ * Workroom queued message control ephemeral live events
+ */
+export const EventWorkroomMessageUpdated = "workroom.message_updated";
+export const EventWorkroomMessageDeleted = "workroom.message_deleted";
+/**
+ * WorkroomMessageMeta carries optional structured origin or edit metadata
+ * (e.g. scheduled trigger, roster event, or Owner edit timestamp).
+ */
+export interface WorkroomMessageMeta {
+  schedule_id?: string;
+  schedule_name?: string;
+  cron_expr?: string;
+  timezone?: string;
+  manual_trigger?: boolean;
+  roster_event_kind?: string; // "member_joined" | "member_left" | "group_imported" | "group_synced" | "lead_changed" | "org_updated"
+  roster_rev?: number /* int64 */;
+  group_id?: string;
+  group_name?: string;
+  added_members?: string[];
+  removed_members?: string[];
+  updated_members?: string[];
+  charter_updated?: boolean;
+  lead_coworker_id?: string;
+  edited_at?: number /* int64 */;
+}
+/**
+ * EditWorkroomMessageRequest edits an undelivered queued Owner message in a Workroom.
+ */
+export interface EditWorkroomMessageRequest {
+  room_id: string;
+  message_id: number /* int64 */;
+  body_md: string;
+  recipients?: string[];
+}
+/**
+ * EditWorkroomMessageResponse returns the updated message and refreshed Workroom summary.
+ */
+export interface EditWorkroomMessageResponse {
+  ok: boolean;
+  message: WorkroomMessage;
+  workroom?: WorkroomSummary;
+}
+/**
+ * WithdrawWorkroomMessageRequest deletes an undelivered queued Owner message in a Workroom.
+ */
+export interface WithdrawWorkroomMessageRequest {
+  room_id: string;
+  message_id: number /* int64 */;
+}
+/**
+ * WithdrawWorkroomMessageResponse confirms deletion of an undelivered Workroom message.
+ */
+export interface WithdrawWorkroomMessageResponse {
+  ok: boolean;
+  room_id: string;
+  message_id: number /* int64 */;
+  workroom?: WorkroomSummary;
+}
+/**
+ * WorkroomMessageUpdatedEvent notifies clients when a queued Workroom message is edited in place.
+ */
+export interface WorkroomMessageUpdatedEvent {
+  machine_id: string;
+  room_id: string;
+  message: WorkroomMessage;
+}
+/**
+ * WorkroomMessageDeletedEvent notifies clients when a queued Workroom message is withdrawn.
+ */
+export interface WorkroomMessageDeletedEvent {
+  machine_id: string;
+  room_id: string;
+  message_id: number /* int64 */;
+}
+
+//////////
 // source: coworker_types.go
 
 /**
@@ -412,25 +496,6 @@ export interface WorkroomSummary {
   created_at: number /* int64 */;
   updated_at: number /* int64 */;
   archived_at?: number /* int64 */;
-}
-/**
- * WorkroomMessageMeta carries optional structured origin metadata (e.g. scheduled trigger or roster event).
- */
-export interface WorkroomMessageMeta {
-  schedule_id?: string;
-  schedule_name?: string;
-  cron_expr?: string;
-  timezone?: string;
-  manual_trigger?: boolean;
-  roster_event_kind?: string; // "member_joined" | "member_left" | "group_imported" | "group_synced" | "lead_changed" | "org_updated"
-  roster_rev?: number /* int64 */;
-  group_id?: string;
-  group_name?: string;
-  added_members?: string[];
-  removed_members?: string[];
-  updated_members?: string[];
-  charter_updated?: boolean;
-  lead_coworker_id?: string;
 }
 /**
  * WorkroomMessage represents a message posted in a Workroom timeline.

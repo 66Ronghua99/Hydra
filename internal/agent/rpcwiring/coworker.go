@@ -32,7 +32,7 @@ type CoworkerService interface {
 	GetCoworkerGroup(ctx context.Context, req protocol.GetCoworkerGroupRequest) (*protocol.GetCoworkerGroupResponse, error)
 	PreviewWorkroomGroupSync(ctx context.Context, req protocol.PreviewWorkroomGroupSyncRequest) (*protocol.PreviewWorkroomGroupSyncResponse, error)
 
-	// Signed Write RPCs (42)
+	// Signed Write RPCs (44)
 	CreateCoworker(ctx context.Context, req protocol.CreateCoworkerRequest) (*protocol.CreateCoworkerResponse, error)
 	UpdateCoworker(ctx context.Context, req protocol.UpdateCoworkerRequest) (*protocol.UpdateCoworkerResponse, error)
 	DeleteCoworker(ctx context.Context, req protocol.DeleteCoworkerRequest) (*protocol.DeleteCoworkerResponse, error)
@@ -49,6 +49,8 @@ type CoworkerService interface {
 	CreateWorkroom(ctx context.Context, req protocol.CreateWorkroomRequest) (*protocol.CreateWorkroomResponse, error)
 	UpdateWorkroom(ctx context.Context, req protocol.UpdateWorkroomRequest) (*protocol.UpdateWorkroomResponse, error)
 	PostWorkroomMessage(ctx context.Context, req protocol.PostWorkroomMessageRequest) (*protocol.PostWorkroomMessageResponse, error)
+	EditWorkroomMessage(ctx context.Context, req protocol.EditWorkroomMessageRequest) (*protocol.EditWorkroomMessageResponse, error)
+	WithdrawWorkroomMessage(ctx context.Context, req protocol.WithdrawWorkroomMessageRequest) (*protocol.WithdrawWorkroomMessageResponse, error)
 	PauseWorkroom(ctx context.Context, req protocol.PauseWorkroomRequest) (*protocol.PauseWorkroomResponse, error)
 	ResumeWorkroom(ctx context.Context, req protocol.ResumeWorkroomRequest) (*protocol.ResumeWorkroomResponse, error)
 	AcknowledgeWorkroom(ctx context.Context, req protocol.AcknowledgeWorkroomRequest) (*protocol.AcknowledgeWorkroomResponse, error)
@@ -112,6 +114,8 @@ func mapCoworkerError(err error) *protocol.RPCError {
 		return &protocol.RPCError{Code: protocol.ErrMachineReadOnly, Message: safeMsg}
 	case errors.Is(err, coworker.ErrUntrusted):
 		return &protocol.RPCError{Code: protocol.ErrUnauthorized, Message: safeMsg}
+	case errors.Is(err, coworker.ErrAlreadyDelivered):
+		return &protocol.RPCError{Code: protocol.ErrConflict, Message: safeMsg}
 	case errors.Is(err, coworker.ErrConflict):
 		return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: safeMsg}
 	default:

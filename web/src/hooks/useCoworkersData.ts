@@ -6,8 +6,10 @@ import type {
   CoworkerSummary,
   CoworkerTemplate,
   CreateWorkroomResponse,
+  EditWorkroomMessageResponse,
   HydraClient,
   PostWorkroomMessageResponse,
+  WithdrawWorkroomMessageResponse,
   WorkroomMessage,
   WorkroomSchedule,
   WorkroomSummary,
@@ -18,6 +20,9 @@ import {
   mergePostMessageWorkroomSnapshot,
   mergeWorkroomInList,
   mergeWorkroomSummary,
+  removeWorkroomMessage,
+  replaceWorkroomMessage,
+  unmarkRoomMessageSeen,
 } from "../lib/workroomState.js";
 import { groupWorkroomsByAttention } from "../components/coworkers/coworkerUtils.js";
 import { countNeedsBossWorkrooms } from "./useCoworkerNotifications.js";
@@ -760,6 +765,49 @@ export function useCoworkersData({
     [activeMachineId]
   );
 
+  const handleMessageUpdated = useCallback(
+    (resp: EditWorkroomMessageResponse) => {
+      if (resp.message) {
+        workroomCache.applyWorkroomMessageUpdatedEvent(
+          activeMachineId,
+          resp.message.room_id,
+          resp.message
+        );
+        if (selectedWorkroomIdRef.current === resp.message.room_id) {
+          setMessages((prev) => replaceWorkroomMessage(prev, resp.message));
+        }
+      }
+      if (resp.workroom) {
+        handleWorkroomUpdated(resp.workroom);
+      }
+    },
+    [activeMachineId, handleWorkroomUpdated]
+  );
+
+  const handleMessageDeleted = useCallback(
+    (resp: WithdrawWorkroomMessageResponse) => {
+      if (resp.room_id && resp.message_id) {
+        unmarkRoomMessageSeen(
+          seenMessageIdsByRoomRef.current,
+          resp.room_id,
+          resp.message_id
+        );
+        workroomCache.applyWorkroomMessageDeletedEvent(
+          activeMachineId,
+          resp.room_id,
+          resp.message_id
+        );
+        if (selectedWorkroomIdRef.current === resp.room_id) {
+          setMessages((prev) => removeWorkroomMessage(prev, resp.message_id));
+        }
+      }
+      if (resp.workroom) {
+        handleWorkroomUpdated(resp.workroom);
+      }
+    },
+    [activeMachineId, handleWorkroomUpdated]
+  );
+
   const handleWorkroomCreated = useCallback(
     (resp: CreateWorkroomResponse) => {
       if (!resp.workroom) return;
@@ -891,6 +939,8 @@ export function useCoworkersData({
     handleCollapseHistory,
     handleWorkroomUpdated,
     handleMessagePosted,
+    handleMessageUpdated,
+    handleMessageDeleted,
     handleWorkroomCreated,
     selectWorkroom,
   };

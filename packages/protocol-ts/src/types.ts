@@ -136,6 +136,16 @@ export interface UpdateWorkroomResponse extends Omit<Gen.UpdateWorkroomResponse,
   workroom: WorkroomSummary;
 }
 
+export interface EditWorkroomMessageResponse
+  extends Omit<Gen.EditWorkroomMessageResponse, "workroom"> {
+  workroom?: WorkroomSummary;
+}
+
+export interface WithdrawWorkroomMessageResponse
+  extends Omit<Gen.WithdrawWorkroomMessageResponse, "workroom"> {
+  workroom?: WorkroomSummary;
+}
+
 export interface WorkroomMemberStatusEvent
   extends Omit<Gen.WorkroomMemberStatusEvent, "member"> {
   member: WorkroomMember;

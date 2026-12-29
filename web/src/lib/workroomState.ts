@@ -309,6 +309,32 @@ export function appendUniqueWorkroomMessage(
   return next;
 }
 
+export function replaceWorkroomMessage(
+  prev: ReadonlyArray<WorkroomMessage>,
+  msg: WorkroomMessage
+): WorkroomMessage[] {
+  const idx = prev.findIndex((m) => m.id === msg.id);
+  if (idx < 0) {
+    return prev as WorkroomMessage[];
+  }
+  const next = prev.slice();
+  next[idx] = msg;
+  return next;
+}
+
+export function removeWorkroomMessage(
+  prev: ReadonlyArray<WorkroomMessage>,
+  messageId: number
+): WorkroomMessage[] {
+  const idx = prev.findIndex((m) => m.id === messageId);
+  if (idx < 0) {
+    return prev as WorkroomMessage[];
+  }
+  const next = prev.slice();
+  next.splice(idx, 1);
+  return next;
+}
+
 export interface HistoricalMemberSessionOption {
   session: WorkroomMemberSession;
   sessionNumber: number;
@@ -344,6 +370,17 @@ export function markRoomMessageSeen(
   }
   seen.add(messageId);
   return true;
+}
+
+export function unmarkRoomMessageSeen(
+  seenByRoom: Map<string, Set<number>>,
+  roomId: string,
+  messageId: number
+): void {
+  const seen = seenByRoom.get(roomId);
+  if (seen) {
+    seen.delete(messageId);
+  }
 }
 
 export function applyWorkroomMessageToList(

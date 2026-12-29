@@ -806,7 +806,7 @@ func IsControlWriteAction(action string) bool {
 		ActionDismissCoworkerDraft,
 		ActionCreateWorkroom,
 		ActionUpdateWorkroom,
-		ActionPostWorkroomMessage,
+		ActionPostWorkroomMessage, ActionEditWorkroomMessage, ActionWithdrawWorkroomMessage,
 		ActionPauseWorkroom,
 		ActionResumeWorkroom,
 		ActionAcknowledgeWorkroom,

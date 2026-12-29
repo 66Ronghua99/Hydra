@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActionPostWorkroomMessage,
+  type EditWorkroomMessageResponse,
   type FileTreeEntry,
   type HydraClient,
   type PostWorkroomMessageRequest,
   type PostWorkroomMessageResponse,
   type VaultKeyManager,
+  type WithdrawWorkroomMessageResponse,
   type WorkroomMessage,
   type WorkroomSummary,
 } from "@hydra/protocol";
@@ -31,6 +33,9 @@ import {
   resolveComposerRecipients,
 } from "./roomFeedHelpers.js";
 import { RoomFeedComposer } from "./RoomFeedComposer.js";
+import { WorkroomQueuedMessagesDock } from "./WorkroomQueuedMessagesDock.js";
+import { selectQueuedWorkroomMessages } from "./workroomQueuedMessages.js";
+import { useWorkroomQueuedMessageActions } from "./useWorkroomQueuedMessageActions.js";
 import type { TranslateFn } from "../../i18n/index.js";
 
 export interface RoomFeedComposerContainerProps {
@@ -38,6 +43,7 @@ export interface RoomFeedComposerContainerProps {
   vault: VaultKeyManager;
   machineId: string;
   workroom: WorkroomSummary;
+  messages: ReadonlyArray<WorkroomMessage>;
   primaryPath: string;
   isArchived: boolean;
   writesDisabled: boolean;
@@ -45,9 +51,13 @@ export interface RoomFeedComposerContainerProps {
   t: TranslateFn;
   markPendingOwnSendScroll: () => void;
   onMessagePosted?: (resp: PostWorkroomMessageResponse) => void;
+  onMessageUpdated?: (resp: EditWorkroomMessageResponse) => void;
+  onMessageDeleted?: (resp: WithdrawWorkroomMessageResponse) => void;
   onWorkroomUpdated?: (room: WorkroomSummary) => void;
   onRequestUnlock: () => void;
   quoteHandlerRef: React.MutableRefObject<((msg: WorkroomMessage) => void) | null>;
+  editQueuedHandlerRef: React.MutableRefObject<((msg: WorkroomMessage) => void) | null>;
+  withdrawQueuedHandlerRef: React.MutableRefObject<((msg: WorkroomMessage) => void) | null>;
 }
 
 /**
@@ -59,6 +69,7 @@ export function RoomFeedComposerContainer({
   vault,
   machineId,
   workroom,
+  messages,
   primaryPath,
   isArchived,
   writesDisabled,
@@ -66,9 +77,13 @@ export function RoomFeedComposerContainer({
   t,
   markPendingOwnSendScroll,
   onMessagePosted,
+  onMessageUpdated,
+  onMessageDeleted,
   onWorkroomUpdated,
   onRequestUnlock,
   quoteHandlerRef,
+  editQueuedHandlerRef,
+  withdrawQueuedHandlerRef,
 }: RoomFeedComposerContainerProps) {
   const [recipients, setRecipients] = useState<string[]>(() =>
     getDefaultComposerRecipients(workroom)
@@ -76,6 +91,8 @@ export function RoomFeedComposerContainer({
   const [recipientsManuallySet, setRecipientsManuallySet] = useState(false);
   const [quotedMsg, setQuotedMsg] = useState<WorkroomMessage | null>(null);
   const [draftBody, setDraftBody] = useState("");
+  const draftBodyRef = useRef(draftBody);
+  draftBodyRef.current = draftBody;
   const [attachedImages, setAttachedImages] = useState<ComposerImageDraft[]>([]);
   const attachedImagesRef = useRef<ComposerImageDraft[]>([]);
   const [attachedFiles, setAttachedFiles] = useState<ComposerFileDraft[]>([]);
@@ -392,53 +409,114 @@ export function RoomFeedComposerContainer({
     }
   };
 
+  const queuedItems = useMemo(
+    () => selectQueuedWorkroomMessages(messages, workroom),
+    [messages, workroom]
+  );
+
+  const queuedActions = useWorkroomQueuedMessageActions({
+    client,
+    vault,
+    machineId,
+    workroom,
+    queuedItems,
+    writesDisabled,
+    isArchived,
+    draftBodyRef,
+    textareaRef,
+    onDraftBodyChange: setDraftBody,
+    onMessageUpdated,
+    onMessageDeleted,
+    onRequestUnlock,
+    t,
+  });
+
+  editQueuedHandlerRef.current = queuedActions.startEditMessage;
+  withdrawQueuedHandlerRef.current = (msg: WorkroomMessage) => {
+    void queuedActions.withdrawMessage(msg);
+  };
+
+  useEffect(() => {
+    return () => {
+      editQueuedHandlerRef.current = null;
+      withdrawQueuedHandlerRef.current = null;
+    };
+  }, [editQueuedHandlerRef, withdrawQueuedHandlerRef]);
+
   const composerKeyboard = useChatComposerKeyboard({
     canSubmit: !isArchived && !writesDisabled && !sending && !processingImages && hasSendableContent,
     onSubmit: () => void handleSend(),
   });
 
   return (
-    <RoomFeedComposer
-      client={client}
-      machineId={machineId}
-      workroom={workroom}
-      primaryPath={primaryPath}
-      isArchived={isArchived}
-      writesDisabled={writesDisabled}
-      sending={sending}
-      processingImages={processingImages}
-      error={error}
-      quotedMsg={quotedMsg}
-      draftBody={draftBody}
-      attachedImages={attachedImages}
-      attachedFiles={attachedFiles}
-      attachedFilePathSet={attachedFilePathSet}
-      filePickerOpen={filePickerOpen}
-      dragActive={dragActive}
-      hasSendableContent={hasSendableContent}
-      effectiveRecipients={effectiveRecipients}
-      recipientsFromMention={recipientsFromMention}
-      busyTargetedMembers={busyTargetedMembers}
-      composerKeyboard={composerKeyboard}
-      imageInputRef={imageInputRef}
-      textareaRef={textareaRef}
-      isMobile={isMobile}
-      t={t}
-      onDraftBodyChange={setDraftBody}
-      onClearQuote={() => setQuotedMsg(null)}
-      onToggleRecipient={toggleRecipient}
-      onAddImageFiles={(files) => void addImageFiles(files)}
-      onRemoveAttachedImage={removeAttachedImage}
-      onAddProjectFile={addProjectFile}
-      onRemoveAttachedFile={removeAttachedFile}
-      onToggleFilePicker={() => setFilePickerOpen((v) => !v)}
-      onCloseFilePicker={() => {
-        setFilePickerOpen(false);
-        requestAnimationFrame(() => textareaRef.current?.focus());
-      }}
-      onDragActiveChange={setDragActive}
-      onDropNonImageError={() => setError(t("chat.view.errOnlyImagesDrop"))}
-      onSend={() => void handleSend()}
-    />
+    <>
+      <WorkroomQueuedMessagesDock
+        workroom={workroom}
+        items={queuedItems}
+        editingMessageId={queuedActions.editingMessageId}
+        editingDraft={queuedActions.editingDraft}
+        busyIds={queuedActions.busyIds}
+        dockError={queuedActions.dockError}
+        withdrawNotice={queuedActions.withdrawNotice}
+        interruptConfirmItem={queuedActions.interruptConfirmItem}
+        interruptBusy={queuedActions.interruptBusy}
+        writesDisabled={writesDisabled}
+        isMobile={isMobile}
+        t={t}
+        onEditingDraftChange={queuedActions.setEditingDraft}
+        onStartEdit={queuedActions.startEditMessage}
+        onCancelEdit={queuedActions.cancelEditMessage}
+        onSaveEdit={(msg) => void queuedActions.saveEditMessage(msg)}
+        onWithdraw={(msg) => void queuedActions.withdrawMessage(msg)}
+        onRequestInterrupt={queuedActions.requestInterruptDeliver}
+        onCancelInterrupt={queuedActions.cancelInterruptDeliver}
+        onConfirmInterrupt={() => void queuedActions.confirmInterruptDeliver()}
+        onDismissError={queuedActions.dismissDockError}
+        onDismissNotice={queuedActions.dismissWithdrawNotice}
+        onLoadWithdrawnIntoDraft={queuedActions.loadWithdrawnIntoDraft}
+      />
+      <RoomFeedComposer
+        client={client}
+        machineId={machineId}
+        workroom={workroom}
+        primaryPath={primaryPath}
+        isArchived={isArchived}
+        writesDisabled={writesDisabled}
+        sending={sending}
+        processingImages={processingImages}
+        error={error}
+        quotedMsg={quotedMsg}
+        draftBody={draftBody}
+        attachedImages={attachedImages}
+        attachedFiles={attachedFiles}
+        attachedFilePathSet={attachedFilePathSet}
+        filePickerOpen={filePickerOpen}
+        dragActive={dragActive}
+        hasSendableContent={hasSendableContent}
+        effectiveRecipients={effectiveRecipients}
+        recipientsFromMention={recipientsFromMention}
+        busyTargetedMembers={busyTargetedMembers}
+        composerKeyboard={composerKeyboard}
+        imageInputRef={imageInputRef}
+        textareaRef={textareaRef}
+        isMobile={isMobile}
+        t={t}
+        onDraftBodyChange={setDraftBody}
+        onClearQuote={() => setQuotedMsg(null)}
+        onToggleRecipient={toggleRecipient}
+        onAddImageFiles={(files) => void addImageFiles(files)}
+        onRemoveAttachedImage={removeAttachedImage}
+        onAddProjectFile={addProjectFile}
+        onRemoveAttachedFile={removeAttachedFile}
+        onToggleFilePicker={() => setFilePickerOpen((v) => !v)}
+        onCloseFilePicker={() => {
+          setFilePickerOpen(false);
+          requestAnimationFrame(() => textareaRef.current?.focus());
+        }}
+        onDragActiveChange={setDragActive}
+        onDropNonImageError={() => setError(t("chat.view.errOnlyImagesDrop"))}
+        onSend={() => void handleSend()}
+      />
+    </>
   );
 }

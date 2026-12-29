@@ -154,24 +154,6 @@ type WorkroomSummary struct {
 	ArchivedAt                int64                    `json:"archived_at,omitempty"`
 }
 
-// WorkroomMessageMeta carries optional structured origin metadata (e.g. scheduled trigger or roster event).
-type WorkroomMessageMeta struct {
-	ScheduleID      string   `json:"schedule_id,omitempty"`
-	ScheduleName    string   `json:"schedule_name,omitempty"`
-	CronExpr        string   `json:"cron_expr,omitempty"`
-	Timezone        string   `json:"timezone,omitempty"`
-	ManualTrigger   bool     `json:"manual_trigger,omitempty"`
-	RosterEventKind string   `json:"roster_event_kind,omitempty"` // "member_joined" | "member_left" | "group_imported" | "group_synced" | "lead_changed" | "org_updated"
-	RosterRev       int64    `json:"roster_rev,omitempty"`
-	GroupID         string   `json:"group_id,omitempty"`
-	GroupName       string   `json:"group_name,omitempty"`
-	AddedMembers    []string `json:"added_members,omitempty"`
-	RemovedMembers  []string `json:"removed_members,omitempty"`
-	UpdatedMembers  []string `json:"updated_members,omitempty"`
-	CharterUpdated  bool     `json:"charter_updated,omitempty"`
-	LeadCoworkerID  string   `json:"lead_coworker_id,omitempty"`
-}
-
 // WorkroomMessage represents a message posted in a Workroom timeline.
 type WorkroomMessage struct {
 	ID          int64                `json:"id"`

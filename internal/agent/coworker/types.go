@@ -113,11 +113,12 @@ const (
 
 // Sentinel errors for the coworker subsystem.
 var (
-	ErrNotFound     = errors.New("coworker: not found")
-	ErrInvalidInput = errors.New("coworker: invalid input")
-	ErrUntrusted    = errors.New("coworker: untrusted")
-	ErrReadOnly     = errors.New("coworker: read-only")
-	ErrConflict     = errors.New("coworker: conflict")
+	ErrNotFound         = errors.New("coworker: not found")
+	ErrInvalidInput     = errors.New("coworker: invalid input")
+	ErrUntrusted        = errors.New("coworker: untrusted")
+	ErrReadOnly         = errors.New("coworker: read-only")
+	ErrConflict         = errors.New("coworker: conflict")
+	ErrAlreadyDelivered = errors.New("coworker: message already delivered")
 )
 
 var (

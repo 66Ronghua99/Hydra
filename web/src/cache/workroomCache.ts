@@ -8,6 +8,8 @@ import {
   appendUniqueWorkroomMessage,
   applyMemberStatusToWorkroom,
   mergeWorkroomSummary,
+  removeWorkroomMessage,
+  replaceWorkroomMessage,
 } from "../lib/workroomState.js";
 import { registerCacheClearer } from "./cacheLifecycle.js";
 
@@ -87,6 +89,33 @@ class WorkroomCacheStore {
     }
     existing.messages = nextMsgs;
     existing.hasMore = hasMore;
+    existing.updatedAt = Date.now();
+  }
+
+  applyWorkroomMessageUpdatedEvent(machineId: string, roomId: string, msg: WorkroomMessage): void {
+    const key = buildWorkroomCacheKey(machineId, roomId);
+    const existing = this.workrooms.get(key);
+    if (!existing) return;
+    existing.messages = replaceWorkroomMessage(existing.messages, msg);
+    if (existing.referencedMessagesById[msg.id]) {
+      existing.referencedMessagesById = {
+        ...existing.referencedMessagesById,
+        [msg.id]: msg,
+      };
+    }
+    existing.updatedAt = Date.now();
+  }
+
+  applyWorkroomMessageDeletedEvent(machineId: string, roomId: string, messageId: number): void {
+    const key = buildWorkroomCacheKey(machineId, roomId);
+    const existing = this.workrooms.get(key);
+    if (!existing) return;
+    existing.messages = removeWorkroomMessage(existing.messages, messageId);
+    if (existing.referencedMessagesById[messageId]) {
+      const nextRefs = { ...existing.referencedMessagesById };
+      delete nextRefs[messageId];
+      existing.referencedMessagesById = nextRefs;
+    }
     existing.updatedAt = Date.now();
   }
 

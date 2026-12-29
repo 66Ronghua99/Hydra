@@ -22,83 +22,14 @@ func (m *Manager) scheduleDeliveryWithOptions(roomID, coworkerID string, coworke
 	if m.rt == nil || m.isReadOnly() {
 		return
 	}
-	room, err := m.store.GetWorkroom(roomID)
-	if err != nil || room.Status != WorkroomStatusActive {
+	slot, ok := m.claimDeliverySlot(roomID, coworkerID, coworkerTriggered, handoffSummary, extraPrompt, watchdogTurn)
+	if !ok {
 		return
 	}
-	member, err := m.store.GetWorkroomMember(roomID, coworkerID)
-	if err != nil {
-		return
-	}
-
-	var unread []protocol.WorkroomMessage
-	if extraPrompt == "" {
-		unread, err = m.unreadAddressedMessages(room, coworkerID, MaxMessagePageLimit)
-		if err != nil || len(unread) == 0 {
-			return
-		}
-	} else {
-		// Also include any unread addressed messages alongside continuation/watchdog prompt when not watchdog.
-		if !watchdogTurn {
-			unread, _ = m.unreadAddressedMessages(room, coworkerID, MaxMessagePageLimit)
-		}
-	}
-
+	room := slot.room
+	unread := slot.unread
+	turnGen := slot.turnGen
 	mk := memberKey{roomID: roomID, coworkerID: coworkerID}
-	priority := RoleDispatchPriority(coworkerID, room.LeadCoworkerID, member.RoleTag)
-	m.mu.Lock()
-	if m.ctx.Err() != nil || m.readOnly {
-		m.mu.Unlock()
-		return
-	}
-	if room.Status == WorkroomStatusActive && strings.TrimSpace(room.LeadCoworkerID) != "" {
-		m.activeRoomLead[room.ID] = strings.TrimSpace(room.LeadCoworkerID)
-	} else {
-		delete(m.activeRoomLead, room.ID)
-	}
-	st := m.ensureMemberStateLocked(mk)
-	if st.inFlight || member.Status == MemberStatusRunning || member.Status == MemberStatusWaitingInput {
-		m.mu.Unlock()
-		return
-	}
-
-	// Enforce per-room concurrent turn gate (default 6, priority: lead > sub_lead > assistant > member > FIFO).
-	activeInRoom := m.activeRoomTurnsLocked(roomID)
-	if m.maxConcurrentMemberTurns > 0 && activeInRoom >= m.maxConcurrentMemberTurns {
-		m.enqueuePendingDeliveryLocked(&queuedDelivery{
-			roomID:            roomID,
-			coworkerID:        coworkerID,
-			priority:          priority,
-			coworkerTriggered: coworkerTriggered,
-			handoffSummary:    handoffSummary,
-			extraPrompt:       extraPrompt,
-			watchdogTurn:      watchdogTurn,
-		})
-		m.mu.Unlock()
-		return
-	}
-
-	// Remove any stale queued entry for this member now that it claimed a slot.
-	if roomQ, ok := m.pendingDeliveries[roomID]; ok {
-		delete(roomQ, coworkerID)
-		if len(roomQ) == 0 {
-			delete(m.pendingDeliveries, roomID)
-		}
-	}
-
-	// Reserve execution slot before releasing lock.
-	m.stopAutoRotateTimerLocked(st)
-	st.inFlight = true
-	st.turnDispatched = false
-	st.turnGen++
-	st.turnStartedAt = m.nowTime()
-	st.sentInCurrentTurn = 0
-	st.explicitIdle = false
-	st.nudgeAttempted = false
-	st.watchdogTurn = watchdogTurn
-	st.aborted = false
-	turnGen := st.turnGen
-	m.mu.Unlock()
 
 	// Two-Level Autonomy Fuse check for coworker-triggered automatic wakeups.
 	if coworkerTriggered && !watchdogTurn {
@@ -108,6 +39,7 @@ func (m *Manager) scheduleDeliveryWithOptions(roomID, coworkerID string, coworke
 			if cur, ok := m.members[mk]; ok && cur.turnGen == turnGen {
 				cur.inFlight = false
 				cur.turnDispatched = false
+				cur.claimedMsgIDs = nil
 			}
 			delete(m.pendingDeliveries, roomID)
 			delete(m.activeRoomLead, roomID)
@@ -115,8 +47,9 @@ func (m *Manager) scheduleDeliveryWithOptions(roomID, coworkerID string, coworke
 			return
 		}
 		if softNoticeForTarget {
-			// Re-query unread so the Room Lead receives the soft-escalation notice on this turn.
-			if refreshed, rerr := m.unreadAddressedMessages(room, coworkerID, MaxMessagePageLimit); rerr == nil && len(refreshed) > 0 {
+			// Re-query unread under mailboxMu -> m.mu so the Room Lead receives the
+			// soft-escalation notice and claims any newly included message IDs.
+			if refreshed := m.refreshClaimedUnreadForGen(room, coworkerID, turnGen); len(refreshed) > 0 {
 				unread = refreshed
 			}
 		}
@@ -135,6 +68,7 @@ func (m *Manager) scheduleDeliveryWithOptions(roomID, coworkerID string, coworke
 		if cur, ok := m.members[mk]; ok && cur.turnGen == turnGen {
 			cur.inFlight = false
 			cur.turnDispatched = false
+			cur.claimedMsgIDs = nil
 		}
 		m.mu.Unlock()
 		m.drainPendingRoomDeliveries(roomID)
@@ -297,6 +231,9 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 	)
 	if len(unread) > 0 {
 		batchUnread, batchImages, batchFiles, formatOpts = m.collectBatchAttachments(room, unread, member.CoworkerID)
+		if len(batchUnread) < len(unread) {
+			m.narrowClaimedMsgIDsForGen(room.ID, member.CoworkerID, turnGen, batchUnread)
+		}
 	}
 
 	// Build prompt: one-time bootstrap preamble + unread batch, or incremental [Roster Delta] + unread batch.
@@ -496,6 +433,7 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 					cur.inFlight = true
 					cur.turnDispatched = true
 					cur.aborted = false
+					cur.claimedMsgIDs = nil
 					seqBefore = cur.turnFinishedSeq
 					active = true
 				}
@@ -552,11 +490,7 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 		_ = m.store.MarkSessionHeavyReminded(room.ID, member.CoworkerID, sessionID, m.nowTime().Unix())
 	}
 
-	if len(batchUnread) > 0 {
-		if _, advErr := m.store.AdvanceMemberWatermark(room.ID, member.CoworkerID, batchUnread[len(batchUnread)-1].ID); advErr == nil {
-			m.releaseEphemeralImagesForTarget(batchUnread, member.CoworkerID)
-		}
-	}
+	m.finishBatchWatermarkAdvance(room.ID, member.CoworkerID, turnGen, batchUnread)
 	if updatedMember, gerr := m.store.GetWorkroomMember(room.ID, member.CoworkerID); gerr == nil {
 		m.emitMemberStatus(room.ID, updatedMember)
 	}
@@ -689,6 +623,7 @@ func (m *Manager) clearInFlight(roomID, coworkerID string) {
 		m.stopWrapupWatchLocked(st)
 		st.inFlight = false
 		st.turnDispatched = false
+		st.claimedMsgIDs = nil
 	}
 	m.mu.Unlock()
 	m.drainPendingRoomDeliveries(roomID)

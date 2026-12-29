@@ -142,6 +142,7 @@ type memberTurnState struct {
 	nudgeAttempted            bool
 	watchdogTurn              bool
 	aborted                   bool
+	claimedMsgIDs             map[int64]struct{}
 	sessionKey                runtime.SessionKey
 	refreshPhase              refreshPhase
 	pendingRefreshNote        string
@@ -200,6 +201,10 @@ type Manager struct {
 
 	mu        sync.Mutex
 	roomMemMu sync.Mutex
+	// mailboxMu serializes unread snapshot/claim, inbox watermark advancement,
+	// and queued Owner message edit/withdraw operations.
+	// Lock ordering invariant: mailboxMu -> m.mu (never acquire mailboxMu while holding m.mu).
+	mailboxMu sync.Mutex
 	// groupSyncMu serializes Workroom <-> Group sync evaluations & mutations.
 	// Lock ordering invariant: groupSyncMu -> m.mu (never acquire groupSyncMu while holding m.mu).
 	groupSyncMu                 sync.Mutex

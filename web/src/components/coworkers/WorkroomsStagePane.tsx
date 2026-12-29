@@ -3,11 +3,13 @@ import { Loader2, MessageSquare, Plus, X } from "lucide-react";
 import type {
   CoworkerGroup,
   CoworkerSummary,
+  EditWorkroomMessageResponse,
   HydraClient,
   MachineInfo,
   ParsedFileLink,
   PostWorkroomMessageResponse,
   VaultKeyManager,
+  WithdrawWorkroomMessageResponse,
   WorkroomMember,
   WorkroomMessage,
   WorkroomSchedule,
@@ -85,6 +87,8 @@ export interface WorkroomsStagePaneProps {
   onRunLifecycleAction: (key: string, action: string, payload: unknown) => Promise<boolean>;
   onWorkroomUpdated: (room: WorkroomSummary) => void;
   onMessagePosted: (resp: PostWorkroomMessageResponse) => void;
+  onMessageUpdated?: (resp: EditWorkroomMessageResponse) => void;
+  onMessageDeleted?: (resp: WithdrawWorkroomMessageResponse) => void;
   onRoomActionErr: (msg: string) => void;
   onReloadWorkroom: () => void;
   onLoadMoreFeed: () => void;
@@ -165,6 +169,8 @@ export function renderWorkroomsStagePane(props: WorkroomsStagePaneProps) {
     onRunLifecycleAction,
     onWorkroomUpdated,
     onMessagePosted,
+    onMessageUpdated,
+    onMessageDeleted,
     onRoomActionErr,
     onReloadWorkroom,
     onLoadMoreFeed,
@@ -384,6 +390,8 @@ export function renderWorkroomsStagePane(props: WorkroomsStagePaneProps) {
                       onLoadMore={onLoadMoreFeed}
                       onCollapseHistory={onCollapseHistory}
                       onMessagePosted={onMessagePosted}
+                      onMessageUpdated={onMessageUpdated}
+                      onMessageDeleted={onMessageDeleted}
                       onWorkroomUpdated={onWorkroomUpdated}
                       onOpenGroupSync={onOpenGroupSync}
                       onOpenFileLink={onOpenFeedFileLink}
