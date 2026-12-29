@@ -44,6 +44,7 @@ import {
   type LoadWorkroomDetailOptions,
 } from "./coworkersDataFetchers.js";
 import { normalizeDirPath, pathBaseName } from "../utils/pathUtils.js";
+import { useUiModalStore } from "../stores/uiModalStore.js";
 
 export type { LoadWorkroomDetailOptions } from "./coworkersDataFetchers.js";
 
@@ -58,6 +59,7 @@ export interface UseCoworkersDataOptions {
     rooms?: ReadonlyArray<WorkroomSummary>
   ) => void;
   onDraftJobCompleted?: (coworker: CoworkerSummary) => void;
+  onExternalWorkroomSelected?: () => void;
   sharedWorkrooms?: WorkroomSummary[];
   sharedWorkroomsSyncGeneration?: number;
   fetchWorkroomsShared?: (machineId: string) => Promise<WorkroomSummary[] | null>;
@@ -78,6 +80,7 @@ export function useCoworkersData({
   syncGeneration,
   onNeedsBossCountChange,
   onDraftJobCompleted,
+  onExternalWorkroomSelected,
   sharedWorkrooms,
   sharedWorkroomsSyncGeneration,
   fetchWorkroomsShared,
@@ -162,6 +165,8 @@ export function useCoworkersData({
   onNeedsBossCountChangeRef.current = onNeedsBossCountChange;
   const onDraftJobCompletedRef = useRef(onDraftJobCompleted);
   onDraftJobCompletedRef.current = onDraftJobCompleted;
+  const onExternalWorkroomSelectedRef = useRef(onExternalWorkroomSelected);
+  onExternalWorkroomSelectedRef.current = onExternalWorkroomSelected;
   const selectedWorkroomIdRef = useRef(selectedWorkroomId);
   selectedWorkroomIdRef.current = selectedWorkroomId;
   const selectedWorkroomDetailRef = useRef(selectedWorkroomDetail);
@@ -897,6 +902,22 @@ export function useCoworkersData({
     },
     [activeMachineId, recordSeenMessages]
   );
+
+  useEffect(() => {
+    if (!activeMachineId) return;
+    const applyPendingTarget = (
+      target: ReturnType<typeof useUiModalStore.getState>["pendingWorkroomTarget"]
+    ) => {
+      if (!target || target.machineId !== activeMachineId) return;
+      selectWorkroom(target.roomId);
+      onExternalWorkroomSelectedRef.current?.();
+      useUiModalStore.getState().consumePendingWorkroomTarget(target.seq);
+    };
+    applyPendingTarget(useUiModalStore.getState().pendingWorkroomTarget);
+    return useUiModalStore.subscribe((state) => {
+      applyPendingTarget(state.pendingWorkroomTarget);
+    });
+  }, [activeMachineId, selectWorkroom]);
 
   return {
     workrooms,

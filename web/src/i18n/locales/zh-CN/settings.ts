@@ -872,8 +872,56 @@ export const ZH_CN_SETTINGS = {
   // Mobile Phase 3: Full-Screen 2-Level Settings Navigation
   "settings.mobileBackToIndexAria": "返回设置列表",
   "settings.mobileSummary.appearance": "主题、排版密度与语言",
+  "settings.mobileSummary.notifications": "桌面弹窗提醒、失焦策略与测试",
   "settings.mobileSummary.mobileTailscale": "PWA 安装、扫码直连与 Tailscale",
   "settings.mobileSummary.machineSkills": "目录白名单、CLI 引擎与平台技能",
   "settings.mobileSummary.accounts": "OAuth 账号、API Key 与 Claude 供应商",
   "settings.mobileSummary.systemUpdates": "Hub、主机集群与 Coding CLI 更新",
+
+  // Browser & Desktop PWA Notifications Settings
+  "notifications.headerTitle": "浏览器与桌面通知",
+  "notifications.headerDesc": "为群聊升级告警、会话审批与 Bot 任务提供系统原生弹窗提醒。",
+  "notifications.status.default": "未授权",
+  "notifications.status.granted": "已开启",
+  "notifications.status.denied": "已被浏览器拦截",
+  "notifications.status.unsupported": "当前环境不支持",
+  "notifications.permissionCardTitle": "浏览器通知权限",
+  "notifications.permissionCardDesc":
+    "Hydra 不会在页面加载时自动弹窗打扰，仅在你点击下方按钮时向浏览器申请权限。",
+  "notifications.enablePermissionBtn": "开启桌面通知",
+  "notifications.requestingPermission": "正在请求权限...",
+  "notifications.deniedTitle": "当前站点的桌面通知已被浏览器拦截",
+  "notifications.deniedGuide":
+    "请点击浏览器地址栏左侧的站点设置图标，将“通知”权限修改为“允许”，然后返回当前标签页即可生效。",
+  "notifications.unsupportedTitle": "当前环境不支持桌面通知",
+  "notifications.unsupportedInsecure":
+    "浏览器原生通知要求安全上下文（HTTPS，如 Tailscale MagicDNS 或 localhost）。",
+  "notifications.unsupportedNoApi":
+    "当前浏览器或内嵌视图未提供 Web Notifications API。",
+  "notifications.sendTestBtn": "发送测试通知",
+  "notifications.testTitle": "Hydra 桌面通知测试",
+  "notifications.testBody": "当前设备的浏览器桌面通知已就绪。",
+  "notifications.testSentSuccess": "已发送测试通知。",
+  "notifications.testErrNotGranted": "请先授予浏览器通知权限后再发送测试通知。",
+  "notifications.testErrUnsupported": "当前浏览器不支持 Notification API。",
+  "notifications.testErrGeneric": "未知浏览器异常",
+  "notifications.testErrWithReason": "发送测试通知失败：{{reason}}",
+  "notifications.behaviorHeading": "提醒行为",
+  "notifications.masterSwitchTitle": "启用桌面通知",
+  "notifications.masterSwitchDesc": "在浏览器已授权的前提下，弹出系统原生桌面通知。",
+  "notifications.unfocusedSwitchTitle": "仅在后台标签页或窗口失焦时提醒",
+  "notifications.unfocusedSwitchDesc":
+    "当你正在前台聚焦浏览 Hydra 时静默抑制弹窗，避免重复打扰。",
+  "notifications.categoriesHeading": "通知分类",
+  "notifications.categoriesDesc":
+    "仅对高信噪比关键事件弹窗，常规群聊内部讨论绝不打扰。",
+  "notifications.category.coworkersTitle": "群聊 @你 与告警",
+  "notifications.category.coworkersDesc": "工作间升级求助、熔断暂停及需要你介入的提醒。",
+  "notifications.category.sessionsTitle": "会话审批与完成",
+  "notifications.category.sessionsDesc": "待审批操作、交互提问以及 Agent 回合完成提醒。",
+  "notifications.category.tasksTitle": "Bot 任务提醒",
+  "notifications.category.tasksDesc": "任务需要你处理（Needs You）、任务组待审批及任务链完成。",
+  "notifications.deliveryFallbackNote":
+    "浏览器或 PWA 打开期间（含切至后台或最小化）将实时弹出系统原生通知；完全关闭浏览器后，将由已配置的离线推送渠道（ntfy / Bark / Webhook）自动兜底。",
+  "notifications.footerNote": "通知开关仅保存在当前浏览器本地，绝不落盘任何消息正文或会话数据。",
 } satisfies Record<keyof typeof EN_SETTINGS, string>;

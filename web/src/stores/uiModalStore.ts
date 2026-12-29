@@ -5,10 +5,17 @@ import { capturePendingTourHandoffFromLocation } from "../utils/onboardingGuideS
 
 export type SettingsSection =
   | "appearance"
+  | "notifications"
   | "mobile_tailscale"
   | "machine_skills"
   | "accounts"
   | "system_updates";
+
+export interface PendingWorkroomTarget {
+  machineId: string;
+  roomId: string;
+  seq: number;
+}
 
 export interface NewSessionDefaults {
   machineId?: string;
@@ -28,6 +35,7 @@ export interface UiModalState {
   pendingTourHandoff: boolean;
   externalOpenTasksSeq: number;
   externalOpenCoworkersSeq: number;
+  pendingWorkroomTarget: PendingWorkroomTarget | null;
 
   setSettingsModal: (section: SettingsSection | null, explicit?: boolean) => void;
   setNewSessionDefaults: (defaults: NewSessionDefaults | null) => void;
@@ -39,6 +47,8 @@ export interface UiModalState {
   setPendingTourHandoff: (pending: boolean) => void;
   bumpExternalOpenTasksSeq: () => void;
   bumpExternalOpenCoworkersSeq: () => void;
+  requestOpenWorkroom: (machineId: string, roomId: string) => void;
+  consumePendingWorkroomTarget: (seq: number) => void;
   resetModals: () => void;
 }
 
@@ -54,6 +64,7 @@ export const useUiModalStore = create<UiModalState>((set) => ({
   pendingTourHandoff: capturePendingTourHandoffFromLocation(),
   externalOpenTasksSeq: 0,
   externalOpenCoworkersSeq: 0,
+  pendingWorkroomTarget: null,
 
   setSettingsModal: (settingsModalSection, explicit = false) =>
     set({
@@ -75,6 +86,22 @@ export const useUiModalStore = create<UiModalState>((set) => ({
   bumpExternalOpenCoworkersSeq: () =>
     set((state) => ({ externalOpenCoworkersSeq: state.externalOpenCoworkersSeq + 1 })),
 
+  requestOpenWorkroom: (machineId, roomId) =>
+    set((state) => ({
+      pendingWorkroomTarget: {
+        machineId,
+        roomId,
+        seq: (state.pendingWorkroomTarget?.seq ?? 0) + 1,
+      },
+    })),
+
+  consumePendingWorkroomTarget: (seq) =>
+    set((state) =>
+      state.pendingWorkroomTarget && state.pendingWorkroomTarget.seq === seq
+        ? { pendingWorkroomTarget: null }
+        : state
+    ),
+
   resetModals: () =>
     set({
       settingsModalSection: null,
@@ -82,6 +109,7 @@ export const useUiModalStore = create<UiModalState>((set) => ({
       enrollModal: null,
       newSessionDefaults: null,
       createdSessionForDesktop: null,
+      pendingWorkroomTarget: null,
       guideOpen: false,
       bannerErr: "",
     }),

@@ -192,6 +192,7 @@ function CoworkersViewInner({
     [machines, activeMachineId]
   );
 
+  const [subView, setSubView] = useState<CoworkersSubView>(initialSubView);
   const [profileReloadTrigger, setProfileReloadTrigger] = useState(0);
   const [transferModal, setTransferModal] = useState<CoworkerTransferModalState | null>(null);
   const [completedDraftToast, setCompletedDraftToast] = useState<CoworkerSummary | null>(null);
@@ -255,6 +256,12 @@ function CoworkersViewInner({
     onDraftJobCompleted: (created) => {
       setCompletedDraftToast(created);
     },
+    onExternalWorkroomSelected: () => {
+      setSubView("workrooms");
+      if (isMobile) {
+        setMobileInRoom(true);
+      }
+    },
     sharedWorkrooms,
     sharedWorkroomsSyncGeneration,
     fetchWorkroomsShared,
@@ -279,8 +286,6 @@ function CoworkersViewInner({
     () => coworkers.reduce((sum, c) => sum + (c.pending_memory_candidates ?? 0), 0),
     [coworkers]
   );
-
-  const [subView, setSubView] = useState<CoworkersSubView>(initialSubView);
 
   const {
     roomActionBusy,

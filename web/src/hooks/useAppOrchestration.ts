@@ -7,7 +7,6 @@ import {
 } from "@hydra/protocol";
 import { useTranslation } from "../i18n/index.js";
 import type { DesktopWorkbenchTourHandle } from "../components/DesktopWorkbench.js";
-import type { TaskApprovalToastItem } from "../components/TaskApprovalToast.js";
 import {
   attachTourHashChangeListener,
   clearPendingTourHandoff,
@@ -31,8 +30,9 @@ import { useNavigationStore } from "../stores/navigationStore.js";
 import { useNotificationsStore } from "../stores/notificationsStore.js";
 import { useUiModalStore, type SettingsSection } from "../stores/uiModalStore.js";
 import { useAppNavigation } from "./useAppNavigation.js";
+import { useBrowserNotifications } from "./useBrowserNotifications.js";
 import { useFleetSync } from "./useFleetSync.js";
-import { useTaskNotifications } from "./useTaskNotifications.js";
+import { useTaskNotifications, type TaskApprovalToastItem } from "./useTaskNotifications.js";
 import { useCoworkerNotifications } from "./useCoworkerNotifications.js";
 
 export function useAppOrchestration(isDesktop: boolean) {
@@ -131,6 +131,7 @@ export function useAppOrchestration(isDesktop: boolean) {
     openTasksForMachine,
     resetNavigationState,
     selectMachine,
+    selectSession,
     setCoworkersMobileImmersive,
     setSection,
   } = navigation;
@@ -173,6 +174,21 @@ export function useAppOrchestration(isDesktop: boolean) {
     activeMachineOnline: Boolean(activeMachine?.online),
     onlineMachineIds,
     syncGeneration,
+  });
+
+  useBrowserNotifications({
+    client,
+    authenticated: Boolean(authMeta),
+    isDesktopRef,
+    allSessions,
+    tasksNeedsYouByMachine: taskNotifications.tasksNeedsYouByMachine,
+    coworkersNeedsBossByMachine: coworkerNotifications.coworkersNeedsBossByMachine,
+    selectMachine,
+    selectSession,
+    backFromSession,
+    closeProject,
+    setSection,
+    openTasksForMachine,
   });
 
   useEffect(() => {
