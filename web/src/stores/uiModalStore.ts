@@ -49,6 +49,9 @@ export interface UiModalState {
   bumpExternalOpenCoworkersSeq: () => void;
   requestOpenWorkroom: (machineId: string, roomId: string) => void;
   consumePendingWorkroomTarget: (seq: number) => void;
+  prunePendingWorkroomTarget: (validIds: ReadonlySet<string>) => void;
+  clearPendingWorkroomTargetForMachine: (machineId: string) => void;
+  clearPendingWorkroomTargetIfOtherMachine: (selectedMachineId: string) => void;
   resetModals: () => void;
 }
 
@@ -98,6 +101,27 @@ export const useUiModalStore = create<UiModalState>((set) => ({
   consumePendingWorkroomTarget: (seq) =>
     set((state) =>
       state.pendingWorkroomTarget && state.pendingWorkroomTarget.seq === seq
+        ? { pendingWorkroomTarget: null }
+        : state
+    ),
+
+  prunePendingWorkroomTarget: (validIds) =>
+    set((state) =>
+      state.pendingWorkroomTarget && !validIds.has(state.pendingWorkroomTarget.machineId)
+        ? { pendingWorkroomTarget: null }
+        : state
+    ),
+
+  clearPendingWorkroomTargetForMachine: (machineId) =>
+    set((state) =>
+      state.pendingWorkroomTarget && state.pendingWorkroomTarget.machineId === machineId
+        ? { pendingWorkroomTarget: null }
+        : state
+    ),
+
+  clearPendingWorkroomTargetIfOtherMachine: (selectedMachineId) =>
+    set((state) =>
+      state.pendingWorkroomTarget && state.pendingWorkroomTarget.machineId !== selectedMachineId
         ? { pendingWorkroomTarget: null }
         : state
     ),

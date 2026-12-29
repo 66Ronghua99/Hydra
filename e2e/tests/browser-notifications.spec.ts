@@ -622,5 +622,99 @@ test.describe("Browser & Desktop PWA Native Notifications", () => {
     await expect(page.getByText(/APPROVAL_RESULT:.*allow_once/)).toBeVisible({ timeout: 20_000 });
     await waitForTurnIdle(page);
     await expect.poll(() => page.title()).toBe("Hydra");
+
+    // --- PART 4: Mobile (390x844) cold-mount notification click enters target workroom feed directly ---
+    // Load the main page at Mobile 390x844 on #s=inbox so CoworkersView is completely unmounted,
+    // then trigger a real escalation from a focused helper page (which stays silent under
+    // onlyWhenUnfocused=true) and click the notification on the unfocused mobile page.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(`${qaEnv.hubUrl}/#s=inbox&m=${encodeURIComponent(qaEnv.machineId)}`, {
+      waitUntil: "domcontentloaded",
+    });
+    await expect(page.getByRole("button", { name: /Coworkers/i }).first()).toBeVisible({
+      timeout: 15_000,
+    });
+    await expect(page.getByTestId("coworkers-view")).toHaveCount(0);
+    await page.evaluate(() => {
+      if (window.__hydraNotifMock) {
+        window.__hydraNotifMock.unfocused = true;
+        window.__hydraNotifMock.clear();
+      }
+    });
+
+    const helperPage = await page.context().newPage();
+    try {
+      await helperPage.setViewportSize({ width: 1440, height: 900 });
+      await installNotificationMock(helperPage, "granted");
+      await helperPage.goto(`${qaEnv.hubUrl}/#s=coworkers&m=${encodeURIComponent(qaEnv.machineId)}`, {
+        waitUntil: "domcontentloaded",
+      });
+      await expect(helperPage.getByTestId("coworkers-view")).toBeVisible({ timeout: 15_000 });
+      // Keep helperPage focused so it never claims cross-tab BroadcastChannel dedupe.
+      await helperPage.evaluate(() => {
+        if (window.__hydraNotifMock) {
+          window.__hydraNotifMock.unfocused = false;
+        }
+      });
+      const helperUnlock = helperPage.getByRole("button", {
+        name: /^(Unlock Key|Unlock Signing Key)$/i,
+      });
+      if (await helperUnlock.isVisible().catch(() => false)) {
+        await helperUnlock.click();
+        const unlockDialog = helperPage.getByRole("dialog", { name: "Unlock Control Signing Key" });
+        await expect(unlockDialog).toBeVisible();
+        await unlockDialog.getByPlaceholder("Vault Passphrase").fill(qaEnv.vaultPassphrase);
+        await unlockDialog.getByRole("button", { name: "Unlock", exact: true }).click();
+        await expect(unlockDialog).toBeHidden();
+      }
+      const helperRoomBtn = helperPage.getByRole("button", { name: /Browser Notif Room/i }).first();
+      if (await helperRoomBtn.isVisible().catch(() => false)) {
+        await helperRoomBtn.click();
+      }
+      await expect(helperPage.getByLabel("Workroom message input")).toBeVisible({
+        timeout: 15_000,
+      });
+      await helperPage.getByRole("button", { name: "@bn-lead", exact: true }).click();
+      await sendFeedMessage(
+        helperPage,
+        "Mobile cold-mount jump [cw-send:@owner|escalation:MOBILE_COLD_MOUNT_ESC] [cw-idle]",
+      );
+
+      await expect
+        .poll(
+          async () =>
+            page.evaluate(
+              () =>
+                window.__hydraNotifMock?.notifications.find(
+                  (n) =>
+                    n.tag.startsWith("hydra-coworkers-") &&
+                    n.body.includes("MOBILE_COLD_MOUNT_ESC"),
+                ) ?? null,
+            ),
+          { timeout: 25_000 },
+        )
+        .toMatchObject({
+          icon: "/icons/icon-192.png",
+          body: expect.stringContaining("MOBILE_COLD_MOUNT_ESC"),
+        });
+
+      // Click the mobile coworkers notification -> MUST cold-mount CoworkersView and enter the
+      // target room feed directly (mobileInRoom=true), NOT get reset back to the workrooms list!
+      const mobileCwClickOk = await page.evaluate(() => {
+        const m = window.__hydraNotifMock;
+        if (!m) return false;
+        const idx = m.notifications.findIndex(
+          (n) =>
+            n.tag.startsWith("hydra-coworkers-") && n.body.includes("MOBILE_COLD_MOUNT_ESC"),
+        );
+        return idx >= 0 ? m.triggerClick(idx) : false;
+      });
+      expect(mobileCwClickOk).toBe(true);
+      await expect(page.getByTestId("coworkers-view")).toBeVisible({ timeout: 15_000 });
+      await expect(page.getByLabel("Workroom message input")).toBeVisible({ timeout: 15_000 });
+      await expect(page.getByTestId("workroom-acknowledge-btn")).toBeVisible({ timeout: 15_000 });
+    } finally {
+      await helperPage.close();
+    }
   });
 });

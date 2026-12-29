@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   type CoworkerGroup,
   type CoworkerSummary,
@@ -193,6 +193,13 @@ function CoworkersViewInner({
   );
 
   const [subView, setSubView] = useState<CoworkersSubView>(initialSubView);
+  const [perspective, setPerspective] = useState<WorkroomCenterPerspective>(initialPerspective);
+  const [inspectedMemberId, setInspectedMemberId] = useState<string | null>(
+    initialInspectedMemberId
+  );
+  const prevActiveMachineIdRef = useRef<string>(activeMachineId);
+  const externalRoomSelectMachineRef = useRef<string | null>(null);
+  const closeLeftDrawerRef = useRef<() => void>(() => {});
   const [profileReloadTrigger, setProfileReloadTrigger] = useState(0);
   const [transferModal, setTransferModal] = useState<CoworkerTransferModalState | null>(null);
   const [completedDraftToast, setCompletedDraftToast] = useState<CoworkerSummary | null>(null);
@@ -257,7 +264,13 @@ function CoworkersViewInner({
       setCompletedDraftToast(created);
     },
     onExternalWorkroomSelected: () => {
+      if (prevActiveMachineIdRef.current !== activeMachineId) {
+        externalRoomSelectMachineRef.current = activeMachineId;
+      }
       setSubView("workrooms");
+      setPerspective("feed");
+      setInspectedMemberId(null);
+      closeLeftDrawerRef.current();
       if (isMobile) {
         setMobileInRoom(true);
       }
@@ -331,18 +344,24 @@ function CoworkersViewInner({
     t,
   });
 
-  const [perspective, setPerspective] = useState<WorkroomCenterPerspective>(initialPerspective);
-  const [inspectedMemberId, setInspectedMemberId] = useState<string | null>(
-    initialInspectedMemberId
-  );
-
   useEffect(() => {
-    setMobileInRoom(false);
+    const prev = prevActiveMachineIdRef.current;
+    prevActiveMachineIdRef.current = activeMachineId;
+    if (externalRoomSelectMachineRef.current === activeMachineId) {
+      externalRoomSelectMachineRef.current = null;
+      return;
+    }
+    externalRoomSelectMachineRef.current = null;
+    if (prev !== activeMachineId) {
+      setMobileInRoom(false);
+    }
   }, [activeMachineId]);
 
   useEffect(() => {
-    if (workrooms.length === 0) setMobileInRoom(false);
-  }, [workrooms.length]);
+    if (!loading && !loadingRoom && workrooms.length === 0 && !selectedWorkroom && !selectedWorkroomId) {
+      setMobileInRoom(false);
+    }
+  }, [loading, loadingRoom, workrooms.length, selectedWorkroom, selectedWorkroomId]);
 
   const {
     rootContainerRef,
@@ -364,6 +383,7 @@ function CoworkersViewInner({
     initialLeftRailCollapsed,
     initialRightRailCollapsed,
   });
+  closeLeftDrawerRef.current = closeLeftDrawer;
 
   const modalState = useCoworkersModalState({
     client,

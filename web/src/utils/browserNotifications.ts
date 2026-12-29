@@ -325,6 +325,109 @@ function buildNotificationTag(category: BrowserNotificationCategory, dedupeKey: 
 }
 
 /**
+ * Always prefer the Hub-authenticated wire envelope `frame.machine_id` over an untrusted
+ * agent payload `machine_id` to prevent cross-machine spoofing.
+ */
+function resolveAuthoritativeMachineId(
+  frame: Pick<WireFrame, "machine_id">,
+  payloadMachineId: unknown
+): string {
+  return firstNonEmpty(frame.machine_id, payloadMachineId);
+}
+
+export interface SpawnBrowserNotificationOptions {
+  title: string;
+  body: string;
+  tag?: string;
+  icon?: string;
+  onClick?: (notification: Notification) => void;
+  onClose?: (notification: Notification) => void;
+  createNotification?: (title: string, options: NotificationOptions) => Notification | null;
+}
+
+export type SpawnBrowserNotificationResult =
+  | { ok: true; notification: Notification }
+  | { ok: false; error?: unknown };
+
+export function focusBrowserWindow(): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.focus();
+  } catch {
+    // Ignore focus restrictions
+  }
+}
+
+export function safeCloseBrowserNotification(notification: Notification): void {
+  try {
+    notification.close();
+  } catch {
+    // Ignore close errors on already-closed notifications
+  }
+}
+
+/**
+ * Constructs a native browser Notification and binds optional onclick/onclose handlers
+ * in isolated try/catch blocks so handler restrictions never mask successful dispatch.
+ */
+export function spawnBrowserNotification(
+  opts: SpawnBrowserNotificationOptions
+): SpawnBrowserNotificationResult {
+  const notifOpts: NotificationOptions = {
+    body: opts.body,
+    icon: opts.icon ?? BROWSER_NOTIFICATION_ICON,
+    tag: opts.tag,
+  };
+
+  let notification: Notification | null = null;
+  try {
+    if (opts.createNotification) {
+      notification = opts.createNotification(opts.title, notifOpts);
+    } else {
+      if (typeof window === "undefined") {
+        return { ok: false };
+      }
+      const NotificationCtor = (window as unknown as { Notification?: typeof Notification })
+        .Notification;
+      if (typeof NotificationCtor !== "function") {
+        return { ok: false };
+      }
+      notification = new NotificationCtor(opts.title, notifOpts);
+    }
+  } catch (error) {
+    return { ok: false, error };
+  }
+
+  if (!notification) {
+    return { ok: false };
+  }
+
+  if (opts.onClose) {
+    const onClose = opts.onClose;
+    try {
+      notification.onclose = () => {
+        onClose(notification);
+      };
+    } catch {
+      // Ignore environments where onclose assignment is restricted
+    }
+  }
+
+  if (opts.onClick) {
+    const onClick = opts.onClick;
+    try {
+      notification.onclick = () => {
+        onClick(notification);
+      };
+    } catch {
+      // Ignore environments where onclick assignment is restricted
+    }
+  }
+
+  return { ok: true, notification };
+}
+
+/**
  * Extracts a sanitized desktop notification descriptor strictly from the 6 high-SNR
  * `notify === true` event contracts aligned with `internal/agent/client/notify_meta.go`.
  * All other wire frames (including routine workroom chat & status updates) return null.
@@ -344,7 +447,7 @@ export function extractBrowserNotification(
     case EventWorkroomNeedsAttention: {
       const ev = frame.payload as Partial<WorkroomNeedsAttentionEvent>;
       if (ev.notify !== true) return null;
-      const machineId = firstNonEmpty(ev.machine_id, frame.machine_id);
+      const machineId = resolveAuthoritativeMachineId(frame, ev.machine_id);
       if (!machineId) return null;
       const roomId = firstNonEmpty(ev.room_id) || undefined;
       const mLabel = resolveMachineLabel(machineId, ev.machine_name);
@@ -373,7 +476,7 @@ export function extractBrowserNotification(
     case "session.interaction_requested": {
       const ev = frame.payload as Partial<InteractionRequestedEvent>;
       if (ev.notify !== true) return null;
-      const machineId = firstNonEmpty(ev.machine_id, frame.machine_id);
+      const machineId = resolveAuthoritativeMachineId(frame, ev.machine_id);
       const agentType = firstNonEmpty(ev.agent_type);
       const sessionId = firstNonEmpty(ev.session_id);
       if (!machineId || !agentType || !sessionId) return null;
@@ -404,7 +507,7 @@ export function extractBrowserNotification(
     case "session.turn_completed": {
       const ev = frame.payload as Partial<TurnCompletedEvent>;
       if (ev.notify !== true) return null;
-      const machineId = firstNonEmpty(ev.machine_id, frame.machine_id);
+      const machineId = resolveAuthoritativeMachineId(frame, ev.machine_id);
       const agentType = firstNonEmpty(ev.agent_type);
       const sessionId = firstNonEmpty(ev.session_id);
       if (!machineId || !agentType || !sessionId) return null;
@@ -435,7 +538,7 @@ export function extractBrowserNotification(
     case EventTaskAskOpened: {
       const ev = frame.payload as Partial<TaskAskOpenedEvent>;
       if (ev.notify !== true) return null;
-      const machineId = firstNonEmpty(ev.machine_id, frame.machine_id);
+      const machineId = resolveAuthoritativeMachineId(frame, ev.machine_id);
       if (!machineId) return null;
       const mLabel = resolveMachineLabel(machineId, ev.machine_name);
       const projName = firstNonEmpty(ev.project_name);
@@ -460,7 +563,7 @@ export function extractBrowserNotification(
     case EventTaskGroupUpdated: {
       const ev = frame.payload as Partial<TaskGroupSummary>;
       if (ev.status !== "pending_approval" || ev.notify !== true) return null;
-      const machineId = firstNonEmpty(ev.machine_id, frame.machine_id);
+      const machineId = resolveAuthoritativeMachineId(frame, ev.machine_id);
       if (!machineId) return null;
       const mLabel = resolveMachineLabel(machineId, ev.machine_name);
       const projName = firstNonEmpty(ev.project_name);
@@ -493,7 +596,7 @@ export function extractBrowserNotification(
     case EventTaskChainCompleted: {
       const ev = frame.payload as Partial<TaskChainCompletedEvent>;
       if (ev.notify !== true) return null;
-      const machineId = firstNonEmpty(ev.machine_id, frame.machine_id);
+      const machineId = resolveAuthoritativeMachineId(frame, ev.machine_id);
       if (!machineId) return null;
       const mLabel = resolveMachineLabel(machineId, ev.machine_name);
       const projName = firstNonEmpty(ev.project_name);

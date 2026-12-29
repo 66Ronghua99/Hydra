@@ -9,11 +9,14 @@ import {
   computeTotalAttentionBadgeCount,
   createBrowserNotificationDeduplicator,
   extractBrowserNotification,
+  focusBrowserWindow,
   formatDocumentTitleWithBadge,
   getBrowserNotificationSupport,
   isDocumentUnfocused,
   loadBrowserNotificationPreferences,
+  safeCloseBrowserNotification,
   shouldDispatchBrowserNotification,
+  spawnBrowserNotification,
   subscribeBrowserNotificationPreferences,
   syncAppBadge,
   type BrowserNotificationDescriptor,
@@ -26,44 +29,30 @@ export interface BrowserNotificationRuntimeDeps {
   client: Pick<HydraClient, "subscribeEvent">;
   getMachineName: (machineId: string) => string | undefined;
   onNavigateTarget: (target: BrowserNotificationTarget, descriptor: BrowserNotificationDescriptor) => void;
+  isActive?: () => boolean;
   baseTitle?: string;
   isUnfocused?: () => boolean;
   createNotification?: (title: string, options: NotificationOptions) => Notification | null;
   focusWindow?: () => void;
 }
 
-function defaultCreateNotification(title: string, options: NotificationOptions): Notification | null {
-  if (typeof window === "undefined") return null;
-  const Ctor = (window as unknown as { Notification?: typeof Notification }).Notification;
-  if (typeof Ctor !== "function") return null;
-  try {
-    return new Ctor(title, options);
-  } catch {
-    return null;
-  }
-}
-
-function defaultFocusWindow(): void {
-  if (typeof window === "undefined") return;
-  try {
-    window.focus();
-  } catch {
-    // Ignore focus restrictions
-  }
-}
-
 export function startBrowserNotificationSubscription(deps: BrowserNotificationRuntimeDeps): () => void {
+  let disposed = false;
   let prefs: BrowserNotificationPreferences = loadBrowserNotificationPreferences();
   const dedupe = createBrowserNotificationDeduplicator();
+  const activeNotifications = new Set<Notification>();
   const unsubPrefs = subscribeBrowserNotificationPreferences((next) => {
     prefs = next;
   });
   const baseTitle = deps.baseTitle ?? DEFAULT_BROWSER_NOTIFICATION_BASE_TITLE;
   const checkUnfocused = deps.isUnfocused ?? (() => isDocumentUnfocused());
-  const makeNotification = deps.createNotification ?? defaultCreateNotification;
-  const focusWindow = deps.focusWindow ?? defaultFocusWindow;
+  const focusWindow = deps.focusWindow ?? focusBrowserWindow;
+
+  const isRuntimeActive = (): boolean => !disposed && (deps.isActive ? deps.isActive() : true);
 
   const unsubEvent = deps.client.subscribeEvent((frame: WireFrame) => {
+    if (!isRuntimeActive()) return;
+
     const descriptor = extractBrowserNotification(frame, {
       getMachineName: deps.getMachineName,
     });
@@ -80,32 +69,51 @@ export function startBrowserNotificationSubscription(deps: BrowserNotificationRu
 
     if (!dedupe.claim(descriptor.dedupeKey)) return;
 
-    const notif = makeNotification(descriptor.title, {
+    const spawned = spawnBrowserNotification({
+      title: descriptor.title,
       body: descriptor.body,
       icon: BROWSER_NOTIFICATION_ICON,
       tag: descriptor.tag,
-    });
-    if (!notif) return;
-
-    try {
-      notif.onclick = () => {
-        focusWindow();
-        try {
-          notif.close();
-        } catch {
-          // Ignore close errors on already-closed notifications
+      createNotification: deps.createNotification,
+      onClose: (notif) => {
+        activeNotifications.delete(notif);
+      },
+      onClick: (notif) => {
+        activeNotifications.delete(notif);
+        if (!isRuntimeActive()) {
+          safeCloseBrowserNotification(notif);
+          return;
         }
+        focusWindow();
+        safeCloseBrowserNotification(notif);
         deps.onNavigateTarget(descriptor.target, descriptor);
-      };
-    } catch {
-      // Ignore environments where onclick assignment is restricted
+      },
+    });
+
+    if (spawned.ok) {
+      activeNotifications.add(spawned.notification);
     }
   });
 
   return () => {
+    disposed = true;
     unsubEvent();
     unsubPrefs();
     dedupe.close();
+    for (const notif of activeNotifications) {
+      try {
+        notif.onclick = null;
+      } catch {
+        // Ignore restricted notification instances
+      }
+      try {
+        notif.onclose = null;
+      } catch {
+        // Ignore restricted notification instances
+      }
+      safeCloseBrowserNotification(notif);
+    }
+    activeNotifications.clear();
     if (typeof document !== "undefined") {
       document.title = formatDocumentTitleWithBadge(baseTitle, 0);
     }
@@ -133,6 +141,83 @@ function buildFallbackSessionSummary(
     has_unread: false,
     watched: false,
   };
+}
+
+export interface NotificationNavigationContext {
+  authenticated: boolean;
+  isDesktop: boolean;
+  hasMachine: (machineId: string) => boolean;
+  findSession: (
+    machineId: string,
+    agentType: string,
+    sessionId: string
+  ) => SessionSummary | undefined;
+  closeSettingsIfOpen: () => void;
+  selectMachine: (machineId: string) => void;
+  selectSession: (session: SessionSummary, source: ReturnTarget) => void;
+  backFromSession: () => void;
+  closeProject: () => void;
+  setSection: (section: MainSection) => void;
+  openTasksForMachine: (machineId: string) => void;
+  bumpExternalOpenTasksSeq: () => void;
+  bumpExternalOpenCoworkersSeq: () => void;
+  setCreatedSessionForDesktop: (session: SessionSummary) => void;
+  rememberWorkroom: (machineId: string, roomId: string) => void;
+  requestOpenWorkroom: (machineId: string, roomId: string) => void;
+}
+
+/**
+ * Pure, guard-enforced notification click router:
+ * - Refuses navigation when unauthenticated (prevents post-logout [C2-1] store/cache pollution)
+ * - Refuses navigation for removed/revoked machines (prevents orphan workroomCache entries & ghost tabs)
+ */
+export function navigateBrowserNotificationTarget(
+  target: BrowserNotificationTarget,
+  descriptor: Pick<BrowserNotificationDescriptor, "title">,
+  ctx: NotificationNavigationContext
+): boolean {
+  if (!ctx.authenticated || !ctx.hasMachine(target.machineId)) {
+    return false;
+  }
+
+  ctx.closeSettingsIfOpen();
+
+  if (target.kind === "tasks") {
+    if (ctx.isDesktop) {
+      ctx.selectMachine(target.machineId);
+      ctx.bumpExternalOpenTasksSeq();
+    } else {
+      ctx.openTasksForMachine(target.machineId);
+    }
+    return true;
+  }
+
+  if (target.kind === "coworkers") {
+    ctx.selectMachine(target.machineId);
+    if (target.roomId) {
+      ctx.rememberWorkroom(target.machineId, target.roomId);
+      ctx.requestOpenWorkroom(target.machineId, target.roomId);
+    }
+    if (ctx.isDesktop) {
+      ctx.bumpExternalOpenCoworkersSeq();
+    } else {
+      ctx.backFromSession();
+      ctx.closeProject();
+      ctx.setSection("coworkers");
+    }
+    return true;
+  }
+
+  // target.kind === "session"
+  ctx.selectMachine(target.machineId);
+  const existing = ctx.findSession(target.machineId, target.agentType, target.sessionId);
+  const summary = existing ?? buildFallbackSessionSummary(target, descriptor.title);
+  if (ctx.isDesktop) {
+    ctx.setCreatedSessionForDesktop(summary);
+  } else {
+    ctx.selectSession(summary, "inbox");
+  }
+  return true;
 }
 
 export interface UseBrowserNotificationsOptions {
@@ -201,54 +286,39 @@ export function useBrowserNotifications(options: UseBrowserNotificationsOptions)
     }
     return startBrowserNotificationSubscription({
       client,
+      isActive: () => optionsRef.current.authenticated,
       getMachineName: (machineId) =>
         useFleetStore.getState().machines.find((m) => m.machine_id === machineId)?.name,
       onNavigateTarget: (target, descriptor) => {
         const cur = optionsRef.current;
+        const fleet = useFleetStore.getState();
         const uiModal = useUiModalStore.getState();
-        if (uiModal.settingsModalSection) {
-          uiModal.setSettingsModal(null);
-        }
-
-        if (target.kind === "tasks") {
-          if (cur.isDesktopRef.current) {
-            cur.selectMachine(target.machineId);
-            uiModal.bumpExternalOpenTasksSeq();
-          } else {
-            cur.openTasksForMachine(target.machineId);
-          }
-          return;
-        }
-
-        if (target.kind === "coworkers") {
-          cur.selectMachine(target.machineId);
-          if (target.roomId) {
-            workroomCache.setLastSelectedWorkroom(target.machineId, target.roomId);
-            uiModal.requestOpenWorkroom(target.machineId, target.roomId);
-          }
-          if (cur.isDesktopRef.current) {
-            uiModal.bumpExternalOpenCoworkersSeq();
-          } else {
-            cur.backFromSession();
-            cur.closeProject();
-            cur.setSection("coworkers");
-          }
-          return;
-        }
-
-        // target.kind === "session"
-        cur.selectMachine(target.machineId);
-        const existing = useFleetStore
-          .getState()
-          .sessionsByMachine[target.machineId]?.find(
-            (s) => s.agent_type === target.agentType && s.session_id === target.sessionId
-          );
-        const summary = existing ?? buildFallbackSessionSummary(target, descriptor.title);
-        if (cur.isDesktopRef.current) {
-          uiModal.setCreatedSessionForDesktop(summary);
-        } else {
-          cur.selectSession(summary, "inbox");
-        }
+        navigateBrowserNotificationTarget(target, descriptor, {
+          authenticated: cur.authenticated,
+          isDesktop: cur.isDesktopRef.current,
+          hasMachine: (machineId) => fleet.machines.some((m) => m.machine_id === machineId),
+          findSession: (machineId, agentType, sessionId) =>
+            fleet.sessionsByMachine[machineId]?.find(
+              (s) => s.agent_type === agentType && s.session_id === sessionId
+            ),
+          closeSettingsIfOpen: () => {
+            if (uiModal.settingsModalSection) {
+              uiModal.setSettingsModal(null);
+            }
+          },
+          selectMachine: cur.selectMachine,
+          selectSession: cur.selectSession,
+          backFromSession: cur.backFromSession,
+          closeProject: cur.closeProject,
+          setSection: cur.setSection,
+          openTasksForMachine: cur.openTasksForMachine,
+          bumpExternalOpenTasksSeq: uiModal.bumpExternalOpenTasksSeq,
+          bumpExternalOpenCoworkersSeq: uiModal.bumpExternalOpenCoworkersSeq,
+          setCreatedSessionForDesktop: uiModal.setCreatedSessionForDesktop,
+          rememberWorkroom: (machineId, roomId) =>
+            workroomCache.setLastSelectedWorkroom(machineId, roomId),
+          requestOpenWorkroom: uiModal.requestOpenWorkroom,
+        });
       },
     });
   }, [client, authenticated]);

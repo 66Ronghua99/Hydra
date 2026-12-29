@@ -64,6 +64,7 @@ export function useAppOrchestration(isDesktop: boolean) {
       useNotificationsStore.getState().pruneAllMachines(validIds);
       pruneRuntimeMemoryCaches(validIds);
       useNavigationStore.getState().pruneForValidMachines(validIds);
+      useUiModalStore.getState().prunePendingWorkroomTarget(validIds);
     },
     onStreamMachineCaps: (machineId, caps) => {
       useNotificationsStore.getState().handlers.syncStreamNeedsYou?.(
@@ -395,6 +396,7 @@ export function useAppOrchestration(isDesktop: boolean) {
       removeMachine(revokedId);
       clearMachineRuntimeMemoryCaches(revokedId);
       useNavigationStore.getState().pruneForRevokedMachine(revokedId, remaining);
+      useUiModalStore.getState().clearPendingWorkroomTargetForMachine(revokedId);
       void refreshAll();
     },
     [removeMachine, refreshAll]

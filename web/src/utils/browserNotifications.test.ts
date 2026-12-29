@@ -26,6 +26,7 @@ import {
   sanitizeNotificationText,
   saveBrowserNotificationPreferences,
   shouldDispatchBrowserNotification,
+  spawnBrowserNotification,
   subscribeBrowserNotificationPreferences,
   syncAppBadge,
 } from "./browserNotifications.js";
@@ -472,6 +473,137 @@ describe("extractBrowserNotification 6 high-SNR events & anti-noise contract", (
   it("strips control characters and truncates long strings cleanly by Unicode code points", () => {
     expect(sanitizeNotificationText("a\u0000b\r\nc\td", 20)).toBe("ab c d");
     expect(sanitizeNotificationText("🚀".repeat(10), 4)).toBe("🚀🚀🚀🚀...");
+  });
+
+  it("prefers Hub-authenticated envelope frame.machine_id over spoofed payload machine_id across all 6 events", () => {
+    const spoofedFrames: WireFrame[] = [
+      {
+        type: "event",
+        machine_id: "m-auth",
+        action: EventWorkroomNeedsAttention,
+        payload: {
+          machine_id: "m-spoofed",
+          room_id: "rm-1",
+          title: "Escalation",
+          body: "Need Boss",
+          notify: true,
+        },
+      },
+      {
+        type: "event",
+        machine_id: "m-auth",
+        action: "session.interaction_requested",
+        payload: {
+          interaction_id: "int-1",
+          machine_id: "m-spoofed",
+          agent_type: "agy",
+          session_id: "s-1",
+          kind: "approval",
+          title: "Approve",
+          created_at: 1000,
+          notify: true,
+        },
+      },
+      {
+        type: "event",
+        machine_id: "m-auth",
+        action: "session.turn_completed",
+        payload: {
+          machine_id: "m-spoofed",
+          machine_name: "Spoof",
+          agent_type: "codex",
+          project_name: "Repo",
+          session_id: "s-2",
+          title: "Done",
+          status: "completed",
+          preview: "Finished",
+          completed_at: 2000,
+          notify: true,
+        },
+      },
+      {
+        type: "event",
+        machine_id: "m-auth",
+        action: EventTaskAskOpened,
+        payload: {
+          machine_id: "m-spoofed",
+          task_title: "Task",
+          ask: { id: "ask-1", prompt: "Approve?" },
+          notify: true,
+        },
+      },
+      {
+        type: "event",
+        machine_id: "m-auth",
+        action: EventTaskGroupUpdated,
+        payload: {
+          id: "tg-1",
+          machine_id: "m-spoofed",
+          title: "Group",
+          status: "pending_approval",
+          updated_at: 3000,
+          notify: true,
+        },
+      },
+      {
+        type: "event",
+        machine_id: "m-auth",
+        action: EventTaskChainCompleted,
+        payload: {
+          machine_id: "m-spoofed",
+          root_id: "root-1",
+          title: "Chain",
+          status: "completed",
+          task_count: 2,
+          notify: true,
+        },
+      },
+    ];
+
+    for (const frame of spoofedFrames) {
+      const desc = extractBrowserNotification(frame);
+      expect(desc).not.toBeNull();
+      expect(desc?.target.machineId).toBe("m-auth");
+    }
+  });
+});
+
+describe("spawnBrowserNotification error isolation", () => {
+  it("returns ok=true even if binding onclick/onclose throws on a successfully constructed notification", () => {
+    const restrictedNotif = {
+      close: vi.fn(),
+    };
+    Object.defineProperty(restrictedNotif, "onclick", {
+      set() {
+        throw new Error("onclick setter blocked");
+      },
+    });
+    Object.defineProperty(restrictedNotif, "onclose", {
+      set() {
+        throw new Error("onclose setter blocked");
+      },
+    });
+
+    const result = spawnBrowserNotification({
+      title: "Test",
+      body: "Body",
+      createNotification: () => restrictedNotif as unknown as Notification,
+      onClick: vi.fn(),
+      onClose: vi.fn(),
+    });
+    expect(result.ok).toBe(true);
+  });
+
+  it("returns ok=false with error when notification construction throws", () => {
+    const boom = new Error("constructor failed");
+    const result = spawnBrowserNotification({
+      title: "Test",
+      body: "Body",
+      createNotification: () => {
+        throw boom;
+      },
+    });
+    expect(result).toEqual({ ok: false, error: boom });
   });
 });
 

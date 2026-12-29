@@ -10,7 +10,12 @@ import {
   DEFAULT_BROWSER_NOTIFICATION_PREFERENCES,
   saveBrowserNotificationPreferences,
 } from "../utils/browserNotifications.js";
-import { startBrowserNotificationSubscription } from "./useBrowserNotifications.js";
+import {
+  navigateBrowserNotificationTarget,
+  startBrowserNotificationSubscription,
+  type NotificationNavigationContext,
+} from "./useBrowserNotifications.js";
+import { useUiModalStore } from "../stores/uiModalStore.js";
 
 const origWindow = globalThis.window;
 const origDocument = globalThis.document;
@@ -214,5 +219,181 @@ describe("startBrowserNotificationSubscription", () => {
     cleanup();
     expect(unsubscribeSpy).toHaveBeenCalledTimes(1);
     expect(mockDocument.title).toBe("Hydra");
+  });
+
+  it("closes live notifications and invalidates onclick on logout/teardown so post-logout clicks cannot pollute state", () => {
+    setupRuntimeEnv("granted");
+    const wsHolder: { listener: ((frame: WireFrame) => void) | null } = { listener: null };
+    const client = {
+      subscribeEvent: vi.fn((cb: (frame: WireFrame) => void) => {
+        wsHolder.listener = cb;
+        return () => {
+          wsHolder.listener = null;
+        };
+      }),
+    };
+
+    const spawned: Array<{
+      onclick: (() => void) | null;
+      onclose: (() => void) | null;
+      savedOnClick: (() => void) | null;
+      close: ReturnType<typeof vi.fn>;
+    }> = [];
+    const onNavigateTarget = vi.fn();
+    const focusWindow = vi.fn();
+    let authenticated = true;
+
+    const cleanup = startBrowserNotificationSubscription({
+      client,
+      isActive: () => authenticated,
+      getMachineName: () => "Dev Mac",
+      onNavigateTarget,
+      isUnfocused: () => true,
+      focusWindow,
+      createNotification: () => {
+        const entry = {
+          onclick: null as (() => void) | null,
+          onclose: null as (() => void) | null,
+          savedOnClick: null as (() => void) | null,
+          close: vi.fn(),
+        };
+        spawned.push(entry);
+        return entry as unknown as Notification;
+      },
+    });
+
+    wsHolder.listener?.({
+      type: "event",
+      machine_id: "m1",
+      action: EventWorkroomNeedsAttention,
+      payload: {
+        machine_id: "m1",
+        room_id: "rm-secret",
+        title: "Secret Room",
+        body: "Decision needed",
+        notify: true,
+      },
+    });
+    expect(spawned).toHaveLength(1);
+    const liveNotif = spawned[0]!;
+    liveNotif.savedOnClick = liveNotif.onclick;
+    expect(liveNotif.savedOnClick).toBeTypeOf("function");
+
+    // Simulate logout/teardown
+    authenticated = false;
+    cleanup();
+
+    expect(liveNotif.close).toHaveBeenCalledTimes(1);
+    expect(liveNotif.onclick).toBeNull();
+    expect(liveNotif.onclose).toBeNull();
+
+    // Even if OS fires a previously captured click handler after logout, zero navigation/focus occurs
+    liveNotif.savedOnClick?.();
+    expect(focusWindow).not.toHaveBeenCalled();
+    expect(onNavigateTarget).not.toHaveBeenCalled();
+  });
+});
+
+describe("navigateBrowserNotificationTarget & pendingWorkroomTarget lifecycle", () => {
+  function makeNavCtx(overrides: Partial<NotificationNavigationContext> = {}) {
+    return {
+      authenticated: true,
+      isDesktop: true,
+      hasMachine: vi.fn((id: string) => id === "m1"),
+      findSession: vi.fn(() => undefined),
+      closeSettingsIfOpen: vi.fn(),
+      selectMachine: vi.fn(),
+      selectSession: vi.fn(),
+      backFromSession: vi.fn(),
+      closeProject: vi.fn(),
+      setSection: vi.fn(),
+      openTasksForMachine: vi.fn(),
+      bumpExternalOpenTasksSeq: vi.fn(),
+      bumpExternalOpenCoworkersSeq: vi.fn(),
+      setCreatedSessionForDesktop: vi.fn(),
+      rememberWorkroom: vi.fn(),
+      requestOpenWorkroom: vi.fn(),
+      ...overrides,
+    };
+  }
+
+  it("rejects clicks for removed/revoked machines or unauthenticated state without polluting cache or creating ghost tabs", () => {
+    const ctxRemoved = makeNavCtx({ hasMachine: vi.fn(() => false) });
+    expect(
+      navigateBrowserNotificationTarget(
+        { kind: "coworkers", machineId: "m-revoked", roomId: "rm-1" },
+        { title: "Revoked Room" },
+        ctxRemoved
+      )
+    ).toBe(false);
+    expect(
+      navigateBrowserNotificationTarget(
+        { kind: "session", machineId: "m-revoked", agentType: "agy", sessionId: "s-1" },
+        { title: "Revoked Session" },
+        ctxRemoved
+      )
+    ).toBe(false);
+    expect(ctxRemoved.selectMachine).not.toHaveBeenCalled();
+    expect(ctxRemoved.rememberWorkroom).not.toHaveBeenCalled();
+    expect(ctxRemoved.requestOpenWorkroom).not.toHaveBeenCalled();
+    expect(ctxRemoved.setCreatedSessionForDesktop).not.toHaveBeenCalled();
+    expect(ctxRemoved.bumpExternalOpenCoworkersSeq).not.toHaveBeenCalled();
+
+    const ctxLoggedOut = makeNavCtx({ authenticated: false });
+    expect(
+      navigateBrowserNotificationTarget(
+        { kind: "tasks", machineId: "m1" },
+        { title: "Task" },
+        ctxLoggedOut
+      )
+    ).toBe(false);
+    expect(ctxLoggedOut.bumpExternalOpenTasksSeq).not.toHaveBeenCalled();
+  });
+
+  it("routes mobile coworkers clicks cleanly to the target machine and room", () => {
+    const ctxMobile = makeNavCtx({ isDesktop: false });
+    expect(
+      navigateBrowserNotificationTarget(
+        { kind: "coworkers", machineId: "m1", roomId: "rm-99" },
+        { title: "Mobile Room" },
+        ctxMobile
+      )
+    ).toBe(true);
+    expect(ctxMobile.closeSettingsIfOpen).toHaveBeenCalledTimes(1);
+    expect(ctxMobile.selectMachine).toHaveBeenCalledWith("m1");
+    expect(ctxMobile.rememberWorkroom).toHaveBeenCalledWith("m1", "rm-99");
+    expect(ctxMobile.requestOpenWorkroom).toHaveBeenCalledWith("m1", "rm-99");
+    expect(ctxMobile.backFromSession).toHaveBeenCalledTimes(1);
+    expect(ctxMobile.closeProject).toHaveBeenCalledTimes(1);
+    expect(ctxMobile.setSection).toHaveBeenCalledWith("coworkers");
+  });
+
+  it("prunes and clears pendingWorkroomTarget on machine prune, revoke, and machine switch", () => {
+    const store = useUiModalStore.getState();
+    store.resetModals();
+
+    store.requestOpenWorkroom("m1", "rm-1");
+    expect(useUiModalStore.getState().pendingWorkroomTarget).toMatchObject({
+      machineId: "m1",
+      roomId: "rm-1",
+    });
+
+    // Switching to same machine preserves target
+    store.clearPendingWorkroomTargetIfOtherMachine("m1");
+    expect(useUiModalStore.getState().pendingWorkroomTarget?.roomId).toBe("rm-1");
+
+    // Switching to another machine clears stale target
+    store.clearPendingWorkroomTargetIfOtherMachine("m2");
+    expect(useUiModalStore.getState().pendingWorkroomTarget).toBeNull();
+
+    // Prune removes target for disappeared machine
+    store.requestOpenWorkroom("m-stale", "rm-2");
+    store.prunePendingWorkroomTarget(new Set(["m1", "m2"]));
+    expect(useUiModalStore.getState().pendingWorkroomTarget).toBeNull();
+
+    // Revoke clears target for revoked machine
+    store.requestOpenWorkroom("m-revoked", "rm-3");
+    store.clearPendingWorkroomTargetForMachine("m-revoked");
+    expect(useUiModalStore.getState().pendingWorkroomTarget).toBeNull();
   });
 });

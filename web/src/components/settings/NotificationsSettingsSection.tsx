@@ -14,10 +14,13 @@ import {
 import { useTranslation } from "../../i18n/index.js";
 import {
   BROWSER_NOTIFICATION_ICON,
+  focusBrowserWindow,
   getBrowserNotificationSupport,
   loadBrowserNotificationPreferences,
   requestBrowserNotificationPermission,
+  safeCloseBrowserNotification,
   saveBrowserNotificationPreferences,
+  spawnBrowserNotification,
   subscribeBrowserNotificationPreferences,
   type BrowserNotificationCategory,
   type BrowserNotificationPreferences,
@@ -164,44 +167,36 @@ export function NotificationsSettingsSection({
       });
       return;
     }
-    try {
-      const NotificationCtor = (window as unknown as { Notification?: typeof Notification })
-        .Notification;
-      if (typeof NotificationCtor !== "function") {
-        setTestFeedback({
-          kind: "error",
-          message: t("notifications.testErrUnsupported"),
-        });
-        return;
-      }
-      const notif = new NotificationCtor(t("notifications.testTitle"), {
-        body: t("notifications.testBody"),
-        icon: BROWSER_NOTIFICATION_ICON,
-        tag: "hydra-test-notification",
+    if (!current.supported) {
+      setTestFeedback({
+        kind: "error",
+        message: t("notifications.testErrUnsupported"),
       });
-      notif.onclick = () => {
-        try {
-          window.focus();
-        } catch {
-          // Ignore focus restrictions
-        }
-        try {
-          notif.close();
-        } catch {
-          // Ignore close errors
-        }
-      };
+      return;
+    }
+    const spawned = spawnBrowserNotification({
+      title: t("notifications.testTitle"),
+      body: t("notifications.testBody"),
+      icon: BROWSER_NOTIFICATION_ICON,
+      tag: "hydra-test-notification",
+      onClick: (notif) => {
+        focusBrowserWindow();
+        safeCloseBrowserNotification(notif);
+      },
+    });
+    if (spawned.ok) {
       setTestFeedback({
         kind: "success",
         message: t("notifications.testSentSuccess"),
       });
-    } catch (err) {
-      const reason = err instanceof Error && err.message ? err.message : t("notifications.testErrGeneric");
-      setTestFeedback({
-        kind: "error",
-        message: t("notifications.testErrWithReason", { reason }),
-      });
+      return;
     }
+    const err = spawned.error;
+    const reason = err instanceof Error && err.message ? err.message : t("notifications.testErrGeneric");
+    setTestFeedback({
+      kind: "error",
+      message: t("notifications.testErrWithReason", { reason }),
+    });
   }, [t]);
 
   const handleToggleCategory = useCallback(
